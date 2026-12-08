@@ -17194,10 +17194,11 @@ impl Qwen4GpuForward {
         Ok(view(&self.scratch.streams, 0, elements))
     }
 
-    /// Refuse every route a mesh forward must not take: retained replay,
-    /// expert staging/EP, lanes, developer taps, and the NPU trunk on a band
-    /// that does not own the whole model (its pairs run layer-major across
-    /// every layer).
+    /// Refuse every route a mesh forward must not take: expert staging/EP,
+    /// lanes, developer taps, and on a band that does not own the whole model
+    /// (its pairs run layer-major across every layer) the NPU trunk and a
+    /// retained replay body. A whole-model band's Decode is the Single decode
+    /// program, which records and replays the retained body itself.
     fn check_mesh_admission(
         &self,
         bundle: &Qwen4Bundle,
@@ -17227,7 +17228,9 @@ impl Qwen4GpuForward {
             Some(CUT_LAYERS_ENV)
         } else if self.lane_scope {
             Some("lane scope")
-        } else if !matches!(gpu.replay.state(), ReplayState::Hip | ReplayState::Fallback) {
+        } else if !(self.scope.input && self.scope.output)
+            && !matches!(gpu.replay.state(), ReplayState::Hip | ReplayState::Fallback)
+        {
             Some("a retained replay body")
         } else {
             None
@@ -17509,8 +17512,12 @@ impl Qwen4GpuForward {
         self.validate_tokens(bundle, tokens)?;
         let prior = (self.prefill_scope, self.mesh_route_rows);
         self.prefill_scope = route == MeshRoute::Prefill;
-        self.mesh_route_rows = Some(route_rows);
-        self.mesh_segment = Some(segment);
+        // A whole-model Decode runs as the Single decode (`forward_token_or_argmax`),
+        // so the retained body records and replays it exactly as on the legacy loop.
+        let single_decode =
+            route == MeshRoute::Decode && self.scope.input && self.scope.output && ops == full;
+        self.mesh_route_rows = (!single_decode).then_some(route_rows);
+        self.mesh_segment = (!single_decode).then_some(segment);
         let result = self.forward_chunk_inner(
             bundle,
             gpu,
