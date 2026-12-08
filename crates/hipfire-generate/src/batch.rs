@@ -3118,9 +3118,19 @@ pub(crate) fn qwen4_sampled_ar_lone_lane(
 /// arrives. Native-MTP lanes run the native MTP drafter's windows and Gemma 4
 /// lanes the EAGLE drafter's; DFlash2 requests verify on the resident state.
 pub fn engine_lanes_route(m: &LoadedModel) -> Option<GenerationRoute> {
+    engine_lanes_route_with(m, crate::engine::runs_on_engine)
+}
+
+fn engine_lanes_route_with(
+    m: &LoadedModel,
+    runs_on_engine: impl FnOnce(GenerationRoute) -> bool,
+) -> Option<GenerationRoute> {
+    if m.engine_lanes_declined {
+        return None;
+    }
     m.state.as_deref()?.engine_lanes_sampled()?;
     let route = batch_generation_route(&serde_json::Value::Null, m, None);
-    crate::engine::runs_on_engine(route).then_some(route)
+    runs_on_engine(route).then_some(route)
 }
 
 /// Qwen4 lane admission: greedy requests, or sampled ones when the store is
@@ -8763,5 +8773,60 @@ mod tests {
         attach_vmm_batch_receipts(&mut greedy, VmmLaneDecode::Ar, false, true);
         assert_eq!(greedy["continuous_batch"]["spec_mode"], "ar");
         assert_eq!(greedy["continuous_batch"]["sampling"], "greedy");
+    }
+
+    #[test]
+    fn engine_lanes_route_with_respects_engine_lanes_declined() {
+        struct StubLanesModel;
+        impl hipfire_runtime::arch_model::ArchModel for StubLanesModel {
+            fn dim(&self) -> usize {
+                64
+            }
+            fn n_layers(&self) -> usize {
+                1
+            }
+            fn vocab_size(&self) -> usize {
+                16
+            }
+            fn arch_key(&self) -> &'static str {
+                "qwen4"
+            }
+            fn eos_ids(&self) -> Vec<u32> {
+                vec![1]
+            }
+            fn engine_lanes_sampled(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
+                None
+            }
+            fn reset_session_state(&mut self, _gpu: &mut rdna_compute::Gpu) -> Result<(), String> {
+                Ok(())
+            }
+            fn free_gpu(self: Box<Self>, _gpu: &mut rdna_compute::Gpu) {}
+        }
+
+        let mut model = LoadedModel::skeleton(
+            hipfire_arch_qwen4::ARCH_ID,
+            hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+            )
+            .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        model.state = Some(Box::new(StubLanesModel));
+        assert_eq!(
+            engine_lanes_route_with(&model, |r| r == GenerationRoute::Qwen4Ar),
+            Some(GenerationRoute::Qwen4Ar)
+        );
+        model.engine_lanes_declined = true;
+        assert_eq!(
+            engine_lanes_route_with(&model, |r| r == GenerationRoute::Qwen4Ar),
+            None
+        );
     }
 }

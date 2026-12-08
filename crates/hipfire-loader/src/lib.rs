@@ -1322,6 +1322,11 @@ pub struct LoadedModel {
     /// The engine loop's execution state for this load (G12): split plans and
     /// epoch identity on the load's mesh. Created by the first engine request.
     pub engine: Option<hipfire_runtime::mesh_family::MeshRunner>,
+    /// Set once at load: the load's default route was declined by the engine
+    /// loop (for example by an explicit retained replay backend on Qwen4 or an
+    /// unsupported speculative profile), so staged lanes keep the legacy batch
+    /// driver.
+    pub engine_lanes_declined: bool,
     pub pp_dn_la_to_device: Option<Vec<u8>>,
     pub ep: Option<EpState>,
     // Shared arch state — every arch lives here as `Box<dyn ArchModel>`.
@@ -1439,6 +1444,7 @@ impl LoadedModel {
             ep: None,
             pp_gpus: None,
             engine: None,
+            engine_lanes_declined: false,
             pp_dn_la_to_device: None,
             state: None,
             deepseek4_eos_tok: 0,
