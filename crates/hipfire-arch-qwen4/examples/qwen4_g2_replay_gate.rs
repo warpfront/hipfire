@@ -1970,16 +1970,25 @@ mod tests {
     }
 
     #[test]
-    fn halo_qwen4_is_the_default_route_without_a_drafter() {
-        // Strix Halo (gfx1151) takes Redline by default for plain-AR Qwen4 of
-        // any file (2d3444197); an attached drafter keeps HIP.
+    fn halo_qwen4_is_the_default_route_with_or_without_the_native_mtp_head() {
+        // Strix Halo (gfx1151) takes Redline by default for Qwen4 of any file:
+        // plain AR (2d3444197) and the one-row AR step under the native MTP
+        // head (190477ded). gfx1150 and gfx1152 take plain AR only (4d9eb4642).
         for path in [
             "/m/flash-next-halo.mq3",
             "/m/flash-next-ctl3-hot.hfq",
             "/m/x.mq4",
         ] {
-            assert!(route("gfx1151", path, false).default_route(), "{path}");
-            assert!(!route("gfx1151", path, true).default_route(), "{path}");
+            for has_drafter in [false, true] {
+                assert!(
+                    route("gfx1151", path, has_drafter).default_route(),
+                    "{path} drafter={has_drafter}"
+                );
+            }
+            for arch in ["gfx1150", "gfx1152"] {
+                assert!(route(arch, path, false).default_route(), "{arch} {path}");
+                assert!(!route(arch, path, true).default_route(), "{arch} {path}");
+            }
         }
     }
 
