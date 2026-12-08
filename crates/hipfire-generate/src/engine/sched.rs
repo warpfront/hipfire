@@ -111,13 +111,12 @@ pub trait Batch {
     /// other queued prompts ([`Self::prefill_joint`]): its prompt rows.
     fn joins(&mut self, idx: usize) -> Option<usize>;
     /// Prefill every queued `idxs` cold into a lane of its own, the prompts
-    /// in joint forwards: each one's run and its prompt's final logits row,
-    /// in order. `Ok(None)`: refused before anything moved.
+    /// in joint forwards: each one's run and, in order, its prompt's final
+    /// logits row ([`Next::Logits`], the run picks the first token) or, in a
+    /// lane that runs windows, the lane's own pick ([`Next::Top1`], its first
+    /// window's seed). `Ok(None)`: refused before anything moved.
     #[allow(clippy::type_complexity)]
-    fn prefill_joint(
-        &mut self,
-        idxs: &[usize],
-    ) -> Result<Option<Vec<(RequestRun, Vec<f32>)>>, String>;
+    fn prefill_joint(&mut self, idxs: &[usize]) -> Result<Option<Vec<(RequestRun, Next)>>, String>;
     /// Whether `idx` may decode in a lane: an AR request in AR lanes, a
     /// speculative one in lanes that run windows.
     fn lane_takes(&mut self, idx: usize) -> bool;
@@ -380,16 +379,21 @@ impl Scheduler {
         };
         self.prompt_rows += rows;
         self.queue.retain(|idx| !picked.contains(idx));
-        for (idx, (run, row)) in picked.into_iter().zip(runs) {
+        for (idx, (run, first)) in picked.into_iter().zip(runs) {
             let req = self.reqs[idx].as_mut().expect("a queued request is live");
             req.place = Place::Lane;
             req.fresh = true;
-            req.window = false;
+            req.window = matches!(first, Next::Top1(_));
             req.run = Some(run);
             b.commit_prompt(idx);
             let run = self.run_mut(idx);
             let end = run.prompt_len;
-            if let Err(error) = run.apply_prefill(end, Some(row), b.history(idx)) {
+            let applied = match first {
+                Next::Logits(row) => run.apply_prefill(end, Some(row), b.history(idx)),
+                Next::Top1(seed) => run.apply_prefill_pick(end, seed),
+                Next::Device => Err("a joint prompt's first token stayed on the device".into()),
+            };
+            if let Err(error) = applied {
                 ended.push(self.end(idx, Exit::Failed(error)));
             }
         }
@@ -1155,14 +1159,14 @@ mod tests {
 
         fn joins(&mut self, idx: usize) -> Option<usize> {
             self.joins_asked += 1;
-            (self.joint && !self.spec.contains(&idx) && !self.no_join.contains(&idx))
+            (self.joint && self.spec.contains(&idx) == self.windows && !self.no_join.contains(&idx))
                 .then(|| self.prompts[&idx].len())
         }
 
         fn prefill_joint(
             &mut self,
             idxs: &[usize],
-        ) -> Result<Option<Vec<(RequestRun, Vec<f32>)>>, String> {
+        ) -> Result<Option<Vec<(RequestRun, Next)>>, String> {
             if self.joint_refused {
                 return Ok(None);
             }
@@ -1172,16 +1176,22 @@ mod tests {
             }
             idxs.iter()
                 .map(|&idx| {
-                    let run = self.begin(idx)?;
+                    let mut run = self.begin(idx)?;
                     let state = self.state.get_mut(&idx).unwrap();
                     state.extend_from_slice(&self.prompts[&idx]);
                     self.in_lane.insert(idx, true);
-                    let row = if self.sampled.contains(&idx) {
-                        row_of(state)
+                    let first = if self.spec.contains(&idx) {
+                        // A window lane's run holds no drafter, as a parked one.
+                        run.draft = None;
+                        let seed = pick(state);
+                        self.seeds.insert(idx, seed);
+                        Next::Top1(seed)
+                    } else if self.sampled.contains(&idx) {
+                        Next::Logits(row_of(state))
                     } else {
-                        one_hot(pick(state))
+                        Next::Logits(one_hot(pick(state)))
                     };
-                    Ok((run, row))
+                    Ok((run, first))
                 })
                 .collect::<Result<Vec<_>, String>>()
                 .map(Some)
@@ -1445,6 +1455,45 @@ mod tests {
         let emits: Vec<&Call> = b.calls[1..first_lanes].iter().collect();
         assert_eq!(emits.len(), 4);
         assert!(emits.iter().all(|c| matches!(c, Call::Emit(_))));
+    }
+
+    #[test]
+    fn cold_speculative_prompts_prefill_together_into_window_lanes() {
+        let reference = alone();
+        let (b, ended) = joint_burst(|b| {
+            b.spec = vec![0, 2, 3];
+            b.windows = true;
+        });
+        assert!(ended.iter().all(|e| matches!(e.exit, Exit::Finished(_))));
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+        // The AR request cannot take a window lane: it stays out of the joint.
+        assert_eq!(b.calls[0], Call::Joint(vec![0, 2, 3]));
+        for idx in [0, 2, 3] {
+            assert!(
+                !b.calls.contains(&Call::Prefill(idx)) && !b.calls.contains(&Call::Park(idx)),
+                "request {idx} runs no prompt on the resident state"
+            );
+        }
+        // Each lane's own pick streams before the first window epoch, which runs every joint
+        // lane its first token did not end.
+        let first = b
+            .calls
+            .iter()
+            .position(|c| matches!(c, Call::Windows(_)))
+            .unwrap();
+        let Call::Windows(lanes) = &b.calls[first] else {
+            unreachable!()
+        };
+        assert!(lanes.len() > 1 && lanes.iter().all(|idx| [0, 2, 3].contains(idx)));
+        for idx in [0, 2, 3] {
+            assert!(b.calls[..first].contains(&Call::Emit(idx)), "request {idx}");
+        }
+        assert!(ended
+            .iter()
+            .filter(|e| e.idx != 1)
+            .all(|e| e.drafting.is_none() && e.place == Place::Lane));
     }
 
     #[test]

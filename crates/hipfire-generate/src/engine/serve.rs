@@ -2084,26 +2084,48 @@ impl Batch for Ctx<'_> {
         Ok(())
     }
 
-    /// A cold AR prompt (no session reuse, no record it continues) the lanes
-    /// prefill whole.
+    /// A cold prompt (no session reuse, no record it continues) the lanes
+    /// prefill whole: an AR one on lanes that take AR requests, a speculative
+    /// one that [`Self::lane_takes`] would park on lanes that run windows,
+    /// greedy only (the lane picks its first token by argmax), while the
+    /// load's drafter is home (no resident request owns the drafter or the
+    /// capture the joint wave writes).
     fn joins(&mut self, idx: usize) -> Option<usize> {
         let live = self.lives[idx].as_ref()?;
         let rows = live.prompt.len();
-        let cold = live.spec.is_none()
-            && continued_record(&self.runner.records, &live.prompt).is_none()
-            && self.state.session_plan(&live.prompt, SessionRoute::Ar) == 0;
+        let takes = match &live.spec {
+            None => {
+                continued_record(&self.runner.records, &live.prompt).is_none()
+                    && self.state.session_plan(&live.prompt, SessionRoute::Ar) == 0
+            }
+            Some(_) => {
+                let drafter = self.speculator.as_deref()?;
+                live.sampler.temperature <= 0.0
+                    && hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) == 0
+                    && !live.wire.forces_tokens()
+                    && continued_record(&self.runner.records, &live.prompt).is_none()
+                    && Plan::reuse(&*self.state, drafter, &live.prompt) == 0
+            }
+        };
         let lanes = self.state.mesh_family()?.mesh_lanes()?;
-        let fits = lanes.ar_lanes() && (1..=lanes.joint_prompt_rows(self.gpus)).contains(&rows);
-        (cold && fits).then_some(rows)
+        let route = match live.spec {
+            None => lanes.ar_lanes(),
+            Some(_) => lanes.windows(),
+        };
+        let fits = route && (1..=lanes.joint_prompt_rows(self.gpus)).contains(&rows);
+        (takes && fits).then_some(rows)
     }
 
     /// Records give their lanes up until every prompt has one (none when the
     /// free lanes and the records cannot hold them all: the refusal then keeps
-    /// every record); the prompts' runs start cold, their prompts done.
-    fn prefill_joint(
-        &mut self,
-        idxs: &[usize],
-    ) -> Result<Option<Vec<(RequestRun, Vec<f32>)>>, String> {
+    /// every record); the prompts' runs start cold, their prompts done. A
+    /// window lane's run holds no drafter, as a parked one's: its `done`
+    /// names the load's drafter and counts the lane's windows.
+    fn prefill_joint(&mut self, idxs: &[usize]) -> Result<Option<Vec<(RequestRun, Next)>>, String> {
+        let drafter = self
+            .speculator
+            .as_deref()
+            .map(|d| (d.name(), d.block_size()));
         let lanes = self
             .state
             .mesh_family()
@@ -2124,8 +2146,8 @@ impl Batch for Ctx<'_> {
                 (live.tag, live.prompt.as_slice(), live.budget)
             })
             .collect();
-        let rows = match lanes.prefill_joint(self.gpus, &prompts) {
-            Ok(rows) => rows,
+        let outs = match lanes.prefill_joint(self.gpus, &prompts) {
+            Ok(outs) => outs,
             Err(LaneTransferError::Refused(error)) => {
                 eprintln!("[engine] joint prefill refused: {error}");
                 return Ok(None);
@@ -2138,24 +2160,36 @@ impl Batch for Ctx<'_> {
             "[engine] joint prefill: {} prompts, {total} rows",
             idxs.len()
         );
-        Ok(Some(
-            idxs.iter()
-                .zip(rows)
-                .map(|(&idx, row)| {
-                    let live = self.live(idx);
-                    live.reused = 0;
-                    live.prompt_done = Some(done);
-                    let run = RequestRun::new(
-                        live.prompt.len(),
-                        0,
-                        live.budget,
-                        live.sampler.clone(),
-                        live.seed,
-                    );
-                    (run, row)
-                })
-                .collect(),
-        ))
+        idxs.iter()
+            .zip(outs)
+            .map(|(&idx, out)| {
+                let live = self.live(idx);
+                live.reused = 0;
+                live.prompt_done = Some(done);
+                let first = match (out, live.spec.is_some(), drafter) {
+                    (DecodeOut::Logits(row), false, _) => Next::Logits(row),
+                    (DecodeOut::Top1(seed), true, Some((name, block))) => {
+                        live.lane_spec = Some(SpecDone {
+                            drafter: name,
+                            tally: Default::default(),
+                            block,
+                            stats: None,
+                        });
+                        Next::Top1(seed)
+                    }
+                    _ => return Err("a joint lane's first token does not fit its route".into()),
+                };
+                let run = RequestRun::new(
+                    live.prompt.len(),
+                    0,
+                    live.budget,
+                    live.sampler.clone(),
+                    live.seed,
+                );
+                Ok((run, first))
+            })
+            .collect::<Result<_, String>>()
+            .map(Some)
     }
 
     /// Speculative requests on lanes that run windows (their windows are the

@@ -120,6 +120,16 @@ impl Qwen4Bundle {
         result
     }
 
+    /// The most rows one joint prefill wave runs ([`crate::lane_exec::prefill_joint`]): the
+    /// forward's chunk, and on an MTP store the spec hidden buffer the wave captures into.
+    fn joint_wave_rows(&self) -> Option<usize> {
+        let chunk = self.spec_chunk_rows()?;
+        Some(match self.lanes().and_then(|store| store.spec()) {
+            Some(_) => chunk.min(self.spec_hidden_rows()),
+            None => chunk,
+        })
+    }
+
     /// Move the resident request into lane `tag` ([`Self::prepare_promotion`]
     /// with `generated` ending in its pending seed, then the swap); its
     /// context is mapped for `remaining` decode rows. A `sampling` lane
@@ -667,12 +677,12 @@ impl MeshLanes for Qwen4Bundle {
         self.promote(device(gpus)?, tag, prompt, generated, remaining, None, None)
     }
 
-    /// A Single gfx1151 Flash-Next AR store admitted on `gpus`: a prompt of at most
-    /// [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] (and the forward's chunk) rows prefills
-    /// whole in one exact wave ([`crate::lane_exec::prefill_joint`]); a longer one gets a
-    /// lower mean time to first token alone. Such a prompt never runs an NPU trunk pair (the
-    /// planner pairs only two chunks or more), so a loaded trunk does not change its singleton
-    /// program.
+    /// A Single gfx1151 Flash-Next AR or native-MTP store admitted on `gpus`: a prompt of at
+    /// most [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] (and the forward's chunk, and on an MTP
+    /// store the spec hidden buffer that captures a wave for the head fill) rows prefills whole in
+    /// one exact wave ([`crate::lane_exec::prefill_joint`]); a longer one gets a lower mean time
+    /// to first token alone. Such a prompt never runs an NPU trunk pair (the planner pairs only
+    /// two chunks or more), so a loaded trunk does not change its singleton program.
     fn joint_prompt_rows(&self, gpus: &Gpus) -> usize {
         let gfx1151 = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch_caps.is_gfx1151());
         joint_prompt_rows_for(
@@ -680,20 +690,21 @@ impl MeshLanes for Qwen4Bundle {
             self.config.profile.is_flash_next(),
             self.admit(gpus).is_ok(),
             self.lane_topology() == "single",
-            self.lanes().is_some_and(|store| store.spec().is_none()),
+            self.lanes().is_some(),
             self.dflash_windows(),
-            self.spec_chunk_rows(),
+            self.joint_wave_rows(),
         )
     }
 
-    /// Each prompt admitted into a free lane, then the prompts in waves of at most the chunk
-    /// rows; each lane is mapped ahead for its decode rows. A refused admission frees the lanes
-    /// taken so far; a failed wave frees them too and reports a transfer failure.
+    /// Each prompt admitted into a free lane, then the prompts in waves of at most
+    /// [`Self::joint_prompt_rows`] rows; each lane is mapped ahead for its decode rows. A refused
+    /// admission frees the lanes taken so far; a failed wave frees them too and reports a
+    /// transfer failure.
     fn prefill_joint(
         &mut self,
         gpus: &mut Gpus,
         prompts: &[(u64, &[u32], usize)],
-    ) -> std::result::Result<Vec<Vec<f32>>, LaneTransferError> {
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
         let most = self.joint_prompt_rows(gpus);
         if prompts
             .iter()
@@ -701,7 +712,7 @@ impl MeshLanes for Qwen4Bundle {
         {
             return Err(format!("a joint prompt must have 1..={most} rows").into());
         }
-        let rows = self.spec_chunk_rows().unwrap_or(0);
+        let rows = self.joint_wave_rows().unwrap_or(0);
         if self.free_lanes() < prompts.len() {
             return Err("no free lane for every joint prompt".into());
         }
@@ -1244,19 +1255,20 @@ fn unrun_seed(window: bool, at: usize, seed: Option<u32>, tokens: &[u32]) -> Opt
 }
 
 /// Pure admission and row ceiling for [`Qwen4Bundle::joint_prompt_rows`]: only
-/// a Single gfx1151 Flash-Next AR store whose mesh admission succeeds joins,
-/// capped at [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] and the forward chunk.
+/// a Single gfx1151 Flash-Next AR or native-MTP store whose mesh admission
+/// succeeds joins, capped at [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] and
+/// the joint wave rows.
 fn joint_prompt_rows_for(
     gfx1151: bool,
     flash_next: bool,
     admit_ok: bool,
     single_topology: bool,
-    ar_lanes: bool,
+    staged: bool,
     dflash_windows: bool,
-    chunk_rows: Option<usize>,
+    wave_rows: Option<usize>,
 ) -> usize {
-    if gfx1151 && flash_next && admit_ok && single_topology && ar_lanes && !dflash_windows {
-        chunk_rows
+    if gfx1151 && flash_next && admit_ok && single_topology && staged && !dflash_windows {
+        wave_rows
             .unwrap_or(0)
             .min(crate::lane_exec::JOINT_PROMPT_MAX_ROWS)
     } else {

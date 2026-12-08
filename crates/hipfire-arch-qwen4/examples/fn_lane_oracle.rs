@@ -64,6 +64,12 @@
 //! the singleton `mtp_prefill` + `mtp_step` replay as in every MTP run. A run of two or more
 //! lanes in which no wave ran FAILS. `--controls` adds `wave_perturb_prompt` (lane 1's prompt
 //! carries one wrong token; the replay comparison must fail).
+//! `--joint --spec mtp` (gfx1151, HIPF-892): every lane's whole prompt runs as the engine's
+//! joint lane prompt (`Qwen4Bundle::lab_prefill_joint` = `lane_exec::prefill_joint`: one exact
+//! wave under the ordinary-prefill intent with the wide-hidden capture, then each lane's head
+//! fill from its rows of it), and the lane's pick is its first seed; the comparisons are the
+//! `--wave-prefill --spec mtp` ones. A run in which no joint ran FAILS; `--controls` adds
+//! `wave_perturb_prompt`. The total prompt rows must fit the chunk and the spec hidden buffer.
 //!
 //! `--spec mtp [--k 3] [--routes cycle]`: MTP lanes (fn-batch S5). Requires
 //! `HIPFIRE_MTP_INCREMENTAL=0` so the singleton reference window
@@ -156,6 +162,7 @@ use hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter;
 use hipfire_arch_qwen4::state::Qwen4State;
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::{HfqFile, HfqModelSource};
+use hipfire_runtime::mesh_family::DecodeOut;
 use hipfire_runtime::model_source::{ModelSource as _, SourcePayload};
 use hipfire_runtime::ple_sidecar::{PleRowsChoice, PleRowsOrigin};
 use hipfire_runtime::slot_batch::{
@@ -207,6 +214,11 @@ struct Args {
     /// EVERY unfinished lane (a burst), so the executor takes its joint prefill wave; the
     /// run must have run at least one wave (`g942_wave::wave_counters`), else it fails.
     wave_prefill: bool,
+    /// `--joint` (with `--spec mtp`): the lanes' prompts run as the engine's joint lane prompt
+    /// (`Qwen4Bundle::lab_prefill_joint`, one exact wave with the wide-hidden capture and each
+    /// lane's head fill), then the windows as usual; the run must have run the joint, else it
+    /// fails.
+    joint: bool,
     /// `--decode-rows N`: plan the AR rows of at most `N` lanes per step (the lanes with the
     /// fewest AR steps first), as a serve store with `row_budget = N` does; 0 = every decoding
     /// lane in one step. Lets a 32 / 64-lane prefill wave run with serve-shaped decode steps.
@@ -249,7 +261,7 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
                  [--steps 64] [--max-seq 16384] [--policy production|per-lane|<spec>] [--g0] [--controls] [--bench N] \
                  [--control-ks 2] [--g0-probe-ks 2,8] \
                  [--spec ar|mtp] [--k K] [--routes floor|cycle|batched] [--promote P] [--lane-capacity N] \
-                 [--copy [--repeat P] [--lag-rows N]] [--wave-prefill] [--decode-rows N]";
+                 [--copy [--repeat P] [--lag-rows N]] [--wave-prefill] [--joint] [--decode-rows N]";
     let mut pos = Vec::new();
     let mut a = Args {
         model: PathBuf::new(),
@@ -270,6 +282,7 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
         promote: None,
         lane_capacity: None,
         wave_prefill: false,
+        joint: false,
         decode_rows: 0,
         copy: false,
         repeat: None,
@@ -317,6 +330,7 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
                 a.probe_ks = parse_list(&value(&mut i, "--g0-probe-ks")?, "--g0-probe-ks")?
             }
             "--wave-prefill" => a.wave_prefill = true,
+            "--joint" => a.joint = true,
             "--decode-rows" => {
                 a.decode_rows = value(&mut i, "--decode-rows")?.parse().map_err(e)?
             }
@@ -360,6 +374,9 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
     }
     if a.wave_prefill && (a.promote.is_some() || a.copy) {
         return Err("--wave-prefill drives AR lanes or MTP lanes (--spec mtp): it does not combine with --promote or --copy".into());
+    }
+    if a.joint && (!a.spec_mtp || a.wave_prefill || a.promote.is_some() || a.copy) {
+        return Err("--joint drives MTP lanes (--spec mtp): it does not combine with --wave-prefill, --promote or --copy".into());
     }
     if a.wave_prefill && a.spec_mtp && a.decode_rows > 0 {
         return Err(
@@ -1506,6 +1523,8 @@ struct App {
     copy: bool,
     /// `--wave-prefill`: every step plans the prefill tile of every unfinished lane.
     wave_prefill: bool,
+    /// `--joint`: the MTP lanes' prompts run as the engine's joint lane prompt.
+    joint: bool,
     decode_rows: usize,
 }
 
@@ -1933,6 +1952,10 @@ impl SpecLane {
 struct SpecRun {
     /// `--wave-prefill`: every step plans the prefill tile of every unfinished lane.
     wave_prefill: bool,
+    /// `--joint`: the lanes' prompts run as one joint lane prompt before any window.
+    joint: bool,
+    /// Joint lane prompts this run ran.
+    joints: u64,
     /// The wave perturbation control: request and the prompt its plan and lane carry in place
     /// of the reference prompt.
     prompt_override: Option<(usize, Vec<u32>)>,
@@ -2375,6 +2398,45 @@ fn promote_lane(
     lane_checkpoint(w, dir, l, windows)
 }
 
+/// `--joint`: every lane's whole prompt in one engine joint lane prompt
+/// (`Qwen4Bundle::lab_prefill_joint`): the wave, each lane's head fill from the wave's capture,
+/// and the lane's pick as its first seed; then each lane's prefill checkpoint.
+fn joint_prefill(
+    w: &mut World,
+    prompts: &[Vec<u32>],
+    run: &mut SpecRun,
+    ckpt_windows: &[usize],
+    dir: &Path,
+) -> R<()> {
+    let wave: Vec<(RequestEpoch, &[u32])> = run
+        .lanes
+        .iter()
+        .map(|l| {
+            let prompt = match &run.prompt_override {
+                Some((req, p)) if *req == l.req => p,
+                _ => &prompts[l.req],
+            };
+            (l.epoch, prompt.as_slice())
+        })
+        .collect();
+    let outs = w.bundle.lab_prefill_joint(&mut w.gpu, &wave)?;
+    run.joints += 1;
+    for (l, out) in run.lanes.iter_mut().zip(outs) {
+        let DecodeOut::Top1(pick) = out else {
+            return Err(format!(
+                "req {}: the joint MTP lane returned no pick",
+                l.req
+            ));
+        };
+        l.prefilled = l.prompt_len;
+        l.first = Some(pick);
+        if ckpt_windows.contains(&0) {
+            lane_checkpoint(w, dir, l, 0)?;
+        }
+    }
+    Ok(())
+}
+
 /// The lane phase: prefill tiles (one per step, first unfinished lane) with
 /// every decoding lane's window (`draft_step` + Ar / Verify rows).
 fn drive_spec(
@@ -2387,6 +2449,9 @@ fn drive_spec(
     dir: &Path,
 ) -> R<()> {
     let early_cap = EARLY_AR_STEPS.min(steps);
+    if run.joint {
+        joint_prefill(w, prompts, run, ckpt_windows, dir)?;
+    }
     loop {
         if run.diff.bad > 0 || run.error.is_some() {
             break;
@@ -2564,6 +2629,7 @@ impl App {
     fn replay_lane(&mut self, diff: &mut Diff, l: &SpecLane, k: usize) -> R<usize> {
         let prompt = self.prompts[l.req].clone();
         let max_seq = self.max_seq;
+        let joint = self.joint;
         let World { gpu, bundle, .. } = &mut self.w;
         bundle.reset(gpu).map_err(e)?;
         let mut drafter = Qwen4MtpDrafter::new(k, max_seq, None);
@@ -2580,6 +2646,12 @@ impl App {
                 .ok_or_else(|| format!("req {req}: the lane never produced its first token"))?;
             diff.ids(&format!("req {req} prompt pick"), seed, lane_first);
             if let Some(c) = l.ckpts.iter().find(|c| c.step == 0) {
+                // A joint lane's wave leaves its GDN streams sealed; the singleton's prompt end
+                // leaves them open until its first verify seals them, before anything reads the
+                // live slot. Seal here, at that fence, so both sides compare the sealed bytes.
+                if joint {
+                    bundle.seal_gdn_streams(gpu).map_err(e)?;
+                }
                 let live = singleton_items(gpu, bundle, &drafter)?;
                 compare_live(diff, &format!("req {req} prefill"), c, &live, false)?;
                 compared += 1;
@@ -2787,6 +2859,8 @@ impl App {
         let waves0 = hipfire_arch_qwen4::lane_exec::g942_wave::wave_counters();
         let mut run = SpecRun {
             wave_prefill: self.wave_prefill,
+            joint: self.joint,
+            joints: 0,
             prompt_override: None,
             lanes: Vec::new(),
             diff: Diff::default(),
@@ -2895,6 +2969,10 @@ impl App {
                 "--wave-prefill: no prefill wave ran (the serial lane tiles took every step)"
                     .to_string(),
             );
+        }
+        if self.joint && run.joints == 0 && run.error.is_none() {
+            run.diff
+                .note("--joint: no joint lane prompt ran".to_string());
         }
         for l in &run.lanes {
             if let Err(m) = write_windows(&self.lanes_dir, l) {
@@ -3026,6 +3104,8 @@ impl App {
             "spec_k": k,
             "promote": promote,
             "wave_prefill": self.wave_prefill,
+            "joint": self.joint,
+            "joints": run.joints,
             "wave_perturb": wave_perturb,
             "waves": waves.0,
             "wave_lanes": waves.1,
@@ -3072,6 +3152,8 @@ impl App {
             if skip_rollback { " control=skip_rollback" } else { "" },
             if self.wave_prefill {
                 format!(" wave_prefill waves={} wave_lanes={} wave_rows={}{}", waves.0, waves.1, waves.2, if wave_perturb { " control=wave_perturb_prompt" } else { "" })
+            } else if self.joint {
+                format!(" joint joints={}{}", run.joints, if wave_perturb { " control=wave_perturb_prompt" } else { "" })
             } else {
                 String::new()
             },
@@ -3097,7 +3179,7 @@ impl App {
             first,
             json,
             stats,
-            waves: waves.0,
+            waves: waves.0 + run.joints,
             run,
             line,
         }
@@ -3251,6 +3333,7 @@ fn spec_main(
         ar_ids: Vec::new(),
         copy: args.copy,
         wave_prefill: args.wave_prefill,
+        joint: args.joint,
         decode_rows: 0,
     };
     let short_steps = args.steps.min(16);
@@ -3361,7 +3444,7 @@ fn spec_main(
             "rejected_windows": r.stats.rejected,
             "run": r.json,
         }));
-        if args.wave_prefill {
+        if args.wave_prefill || args.joint {
             // Negative: lane 1's prompt carries one wrong token in the burst's wave; the
             // comparison with the singleton replay of the reference prompt must fail.
             let r = app.run_spec_lanes(
@@ -3983,6 +4066,7 @@ fn real_main() -> R<bool> {
         ar_ids: Vec::new(),
         copy: false,
         wave_prefill: args.wave_prefill,
+        joint: false,
         decode_rows: args.decode_rows,
     };
     let full = RunOpts { prefill_ckpt: true };
