@@ -3198,6 +3198,71 @@ pub(crate) fn combine(
 
 /// [`combine`] after its scratch preflight; the indexed arm re-enters on
 /// path 1 with the same (already validated) buffers.
+/// Which slot-order expanded combine [`combine_stage`]'s `ExpandedTop10` arms
+/// (EP unscatter, path 1) launch: the fixed ten-slot kernel (Flash-Next live
+/// top-10) or the generic k-slot kernel (A3B live top-8). A fixed reduction
+/// partition is honoured by the ten-slot arm only. Any other live top-k has no
+/// qualified kernel: refuse, never run a ten-slot launch over eight-slot tables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExpandedCombine {
+    Top10,
+    K8,
+}
+
+pub(super) fn expanded_combine_variant(
+    k_top: usize,
+    partitioned: bool,
+) -> Result<ExpandedCombine, DispatchError> {
+    match (k_top, partitioned) {
+        (10, _) => Ok(ExpandedCombine::Top10),
+        (8, false) => Ok(ExpandedCombine::K8),
+        (8, true) => Err(DispatchError::Hip(
+            "qt44 combine: the k8 expanded combine cannot fold the call's fixed reduction partition; refusing before launch".into(),
+        )),
+        (k, _) => Err(DispatchError::Hip(format!(
+            "sealed moe: grouped prefill combine has no qualified kernel for top-{k}"
+        ))),
+    }
+}
+
+/// The slot-order expanded combine of [`combine_stage`]'s `ExpandedTop10` arms
+/// (EP unscatter, path 1): the fixed ten-slot kernel (Flash-Next live top-10)
+/// or the generic k-slot kernel over the call's own `batch * k_top` expanded
+/// rows (A3B live top-8). Mirrors the decode combine's geometry dispatch; any
+/// other live top-k is refused fail-closed. A fixed reduction partition is
+/// honoured by the ten-slot arm only.
+fn expanded_combine(
+    gpu: &mut Gpu,
+    p: &MoePrefillParams<'_>,
+    partition: Option<(usize, usize)>,
+    target: &GpuTensor,
+) -> Result<(), DispatchError> {
+    let expanded = f32_view(p.down_expanded, 0, p.batch_size * p.k_top * p.down_m);
+    match expanded_combine_variant(p.k_top, partition.is_some())? {
+        ExpandedCombine::Top10 => {
+            let leaf = super::combine_leaf(super::CombineArm::ExpandedTop10, partition)?;
+            leaf.launch(
+                gpu,
+                &expanded,
+                p.topk_indices,
+                p.topk_weights,
+                target,
+                p.down_m,
+                p.batch_size,
+                p.n_exp,
+            )
+        }
+        ExpandedCombine::K8 => hip(gpu.moe_down_combine_k8_batched(
+            &expanded,
+            p.topk_weights,
+            target,
+            p.down_m,
+            p.k_top,
+            p.batch_size,
+        )),
+    }
+}
+
 fn combine_stage(
     gpu: &mut Gpu,
     p: &MoePrefillParams<'_>,
@@ -3221,19 +3286,9 @@ fn combine_stage(
     let partition = reduction_partition(p);
     if use_path2 && ep_grouped_down_unscatter(gpu, p, use_path2) {
         // The grouped down was unscattered to slot order for the EP gather: the
-        // canonical top-10 slot-order combine reads it.
-        let leaf = super::combine_leaf(super::CombineArm::ExpandedTop10, partition)?;
-        let expanded = f32_view(p.down_expanded, 0, p.batch_size * p.k_top * p.down_m);
-        leaf.launch(
-            gpu,
-            &expanded,
-            p.topk_indices,
-            p.topk_weights,
-            target,
-            p.down_m,
-            p.batch_size,
-            p.n_exp,
-        )?;
+        // canonical slot-order combine reads it (ten-slot for live top-10,
+        // k-slot for live top-8).
+        expanded_combine(gpu, p, partition, target)?;
     } else if use_path2
         && (down_wmma(gpu, p) || sym_iu4(gpu, p, use_path2) || ep_a8_wide(gpu, p, use_path2))
     {
@@ -3334,18 +3389,7 @@ fn combine_stage(
             p.n_exp,
         ))?;
     } else {
-        let leaf = super::combine_leaf(super::CombineArm::ExpandedTop10, partition)?;
-        let expanded = f32_view(p.down_expanded, 0, p.batch_size * p.k_top * p.down_m);
-        leaf.launch(
-            gpu,
-            &expanded,
-            p.topk_indices,
-            p.topk_weights,
-            target,
-            p.down_m,
-            p.batch_size,
-            p.n_exp,
-        )?;
+        expanded_combine(gpu, p, partition, target)?;
     }
     // A shared down placed after the combine rounds `target` to BF16 as its
     // first read, so the round trip is owed only when nothing follows.
@@ -4903,6 +4947,37 @@ mod scratch_tests {
             assert!(
                 bf16in_combine_variant(k).is_err(),
                 "live top-{k} must refuse: no qualified BF16-row grouped combine"
+            );
+        }
+    }
+
+    /// The live-k expanded combine selection: Flash-Next top-10 keeps the
+    /// fixed ten-slot kernel (partitioned or not), A3B top-8 takes the generic
+    /// k-slot kernel, and any other live top-k refuses instead of running a
+    /// ten-slot launch over eight-slot tables. A fixed reduction partition is
+    /// honoured by the ten-slot arm only.
+    #[test]
+    fn live_top_k_selects_the_matching_expanded_combine() {
+        assert!(matches!(
+            expanded_combine_variant(10, false),
+            Ok(ExpandedCombine::Top10)
+        ));
+        assert!(matches!(
+            expanded_combine_variant(10, true),
+            Ok(ExpandedCombine::Top10)
+        ));
+        assert!(matches!(
+            expanded_combine_variant(8, false),
+            Ok(ExpandedCombine::K8)
+        ));
+        assert!(
+            expanded_combine_variant(8, true).is_err(),
+            "partitioned top-8 must refuse: the k8 expanded combine folds unmasked"
+        );
+        for k in [0, 1, 7, 9, 11, 64] {
+            assert!(
+                expanded_combine_variant(k, false).is_err(),
+                "live top-{k} must refuse: no qualified expanded grouped combine"
             );
         }
     }

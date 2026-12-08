@@ -2570,6 +2570,45 @@ pub(super) struct RouteScatterFuse<'a> {
     pub(super) mask_written: &'a std::cell::Cell<bool>,
 }
 
+/// Which router family serves a grouped prefill call.
+///
+/// The grouped top-10 kernels (fused scatter, wide, plain) are fixed E512/top-10
+/// geometry: the launcher hardcodes `ne = 512, kt = 10` and the kernel guards on
+/// exactly that, so any other geometry would stride out of bounds (the W3 slab is
+/// 256 experts/top-8). The 256/top-8 slab runs the same k8 selection the plain
+/// route uses; anything else is refused fail-closed before any launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GroupedPrefillRouter {
+    Top10,
+    K8,
+}
+
+/// Whether the prefill route rounds through the kernel itself (the fixed
+/// top-10 kernels read each logit and store each weight BF16-rounded) rather
+/// than with explicit passes around it (the k8 kernels do neither, so the
+/// caller rounds the logits in place before and the weights after). `None`
+/// is the plain (non-grouped) route, which always rounds explicitly.
+pub(super) fn prefill_router_rounds_internally(
+    grouped_router: Option<GroupedPrefillRouter>,
+) -> bool {
+    matches!(grouped_router, Some(GroupedPrefillRouter::Top10))
+}
+
+/// Classify the grouped prefill router by the live geometry. Refuses anything
+/// the fixed-geometry kernels cannot serve instead of misrouting it.
+pub(super) fn grouped_prefill_router(
+    n_exp: usize,
+    k_top: usize,
+) -> Result<GroupedPrefillRouter, DispatchError> {
+    match (n_exp, k_top) {
+        (512, 10) => Ok(GroupedPrefillRouter::Top10),
+        (256, 8) => Ok(GroupedPrefillRouter::K8),
+        (n, k) => Err(invalid(format!(
+            "grouped prefill router needs (512, 10) or (256, 8) geometry, got ({n}, {k})"
+        ))),
+    }
+}
+
 /// Run the family-specific prefill router and mint its invocation-bound
 /// receipt.  Qwen's softmax producer and Cohere's sigmoid producer both use
 /// this boundary; model callers must not launch those operations themselves.
@@ -2633,6 +2672,15 @@ pub(super) fn produce_prefill_route<'a>(
                 ));
             }
             let grouped = route.is_some_and(MoeRouteCapability::is_sealed_grouped);
+            // The grouped top-10 kernels round each logit they read themselves; the
+            // k8 kernels need the round done for them (as does the plain route).
+            // Classify first so a geometry no kernel serves is refused fail-closed.
+            let grouped_router = if grouped {
+                Some(grouped_prefill_router(params.n_exp, params.k_top)?)
+            } else {
+                None
+            };
+            let rounds_internally = prefill_router_rounds_internally(grouped_router);
             // Fail-closed router faults name the sealed call's layer and the global
             // row (prefill chunk offset + row in this batch).
             let router_layer = params.ep_layer_idx as usize;
@@ -2667,20 +2715,142 @@ pub(super) fn produce_prefill_route<'a>(
                     params.batch_size,
                     gpu.arch_caps.is_wave32(),
                 );
-            // The grouped top-10 router rounds each logit it reads itself.
-            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt {
+            // The internally-rounding top-10 router reads each logit itself; the
+            // k8 routes need the round done for them (as does the plain route).
+            if params.recipe.bf16_round_trip() && !rounds_internally && !wave_bf16rt {
                 gpu.bf16_round_trip_f32(scores)
                     .map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
+            // The k8 prefill selection shared by the plain route and the
+            // 256-expert/top-8 grouped slab (whose fixed-geometry top-10
+            // kernels cannot serve it). The caller rounds the logits in place
+            // before and the weights after: the k8 kernels do neither.
+            let run_k8_prefill_route = |gpu: &mut Gpu| -> Result<(), DispatchError> {
+                let result = if params.k_top == 10 {
+                    #[cfg(feature = "moe-oracle")]
+                    super::router_observer::record(
+                        "prefill-guard-softmax-top10",
+                        super::router_observer::RouterScoresAfterRoute::Probabilities,
+                        false,
+                    );
+                    // Pre-softmax guard: records any NaN/Inf logit row and poisons it
+                    // so the renorm below fails it closed (ids -1, weights 0).
+                    gpu.moe_router_logits_guard_top10(
+                        scores,
+                        params.n_exp,
+                        params.batch_size,
+                        router_layer,
+                        row_base,
+                    )
+                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                    gpu.softmax_f32(scores)
+                        .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                    gpu.moe_topk_renorm_top10_batched(
+                        scores,
+                        topk_indices,
+                        params.topk_weights,
+                        params.n_exp,
+                        normalize,
+                        params.batch_size,
+                        router_layer,
+                        row_base,
+                    )
+                } else if Gpu::moe_router_fused_prefill_admitted(
+                    // Explicit `1`/`0` wins on any wave32 arch; unset follows
+                    // `prefill_route_capabilities` qualification. Decode-width
+                    // batches (1..=8) take the fused kernel on wave32 even
+                    // where gfx1201 qualification is unset: it is the same
+                    // `moe_topk_renorm_k8_batched` symbol in softmax-fuse
+                    // mode, byte-identical to softmax + topk, and it drops
+                    // the extra launch from the 4-slot PM4 tape.
+                    // Multi-slot layer body only (`slots_decode_scope`, exact
+                    // gfx1100): a single-slot prefill tail keeps the
+                    // qualification the arch already has.
+                    moe_router_fused_prefill_on(&gpu.arch)
+                        || (params.batch_size <= 8
+                            && gpu.arch_caps.is_wave32()
+                            && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    gpu.arch_caps.is_wave32(),
+                ) {
+                    // The logits were rounded in place above (every route but
+                    // the internally-rounding top-10 one).
+                    #[cfg(feature = "moe-oracle")]
+                    super::router_observer::record(
+                        "prefill-fused-softmax-topk-k8",
+                        super::router_observer::RouterScoresAfterRoute::Logits,
+                        false,
+                    );
+                    // Wave-per-row launch (unset on at exact gfx1201 by qualification), nested
+                    // under the fused route's own flag and admission: top-8, 256 experts,
+                    // wave32, non-empty batch. Decode-width also takes it:
+                    // one wave32 per live slot is the right geometry.
+                    if Gpu::moe_router_topk_multirow_admitted(
+                        moe_router_topk_multirow_on(&gpu.arch)
+                            || (params.batch_size <= 8 && gpu.slots_decode_scope),
+                        params.k_top,
+                        params.n_exp,
+                        params.batch_size,
+                        gpu.arch_caps.is_wave32(),
+                    ) {
+                        gpu.moe_router_softmax_topk_k8_multirow_prefill(
+                            scores,
+                            topk_indices,
+                            params.topk_weights,
+                            params.n_exp,
+                            normalize,
+                            params.batch_size,
+                        )
+                    } else {
+                        gpu.moe_router_softmax_topk_k8_prefill(
+                            scores,
+                            topk_indices,
+                            params.topk_weights,
+                            params.n_exp,
+                            normalize,
+                            params.batch_size,
+                            Gpu::MOE_ROUTER_FUSED_PREFILL_LANES,
+                        )
+                    }
+                } else {
+                    #[cfg(feature = "moe-oracle")]
+                    super::router_observer::record(
+                        "prefill-softmax-topk-k8",
+                        super::router_observer::RouterScoresAfterRoute::Probabilities,
+                        false,
+                    );
+                    gpu.softmax_f32(scores)
+                        .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                    gpu.moe_topk_renorm_k8_batched(
+                        scores,
+                        topk_indices,
+                        params.topk_weights,
+                        params.n_exp,
+                        normalize,
+                        params.batch_size,
+                    )
+                };
+                result.map_err(|e| DispatchError::Hip(e.to_string()))
+            };
             if keep_mask != 0 {
+                // The masked kernel is fixed E512/top-10 geometry; a grouped k8
+                // slab with a keep mask stays impossible (A3B+keep is refused at
+                // load) and is refused here rather than run mismatched.
+                if matches!(grouped_router, Some(GroupedPrefillRouter::K8)) {
+                    return Err(invalid(format!(
+                        "grouped prefill keep-mask route needs (512, 10) geometry, got ({}, {})",
+                        params.n_exp, params.k_top
+                    )));
+                }
                 // The masked kernel reads unrounded logits whenever the in-place
-                // round above was skipped (a grouped route), so the observer
-                // copy owes the same round: the exact complement of that skip.
+                // round above was skipped (an internally-rounding route), so the
+                // observer copy owes the same round: the exact complement of it.
                 #[cfg(feature = "moe-oracle")]
                 super::router_observer::record(
                     "prefill-top10-masked",
                     super::router_observer::RouterScoresAfterRoute::Logits,
-                    params.recipe.bf16_round_trip() && grouped,
+                    params.recipe.bf16_round_trip() && rounds_internally,
                 );
                 gpu.moe_router_softmax_top10_masked_f32(
                     scores,
@@ -2694,6 +2864,13 @@ pub(super) fn produce_prefill_route<'a>(
                     row_base,
                 )
                 .map_err(|e| DispatchError::Hip(e.to_string()))?;
+            } else if matches!(grouped_router, Some(GroupedPrefillRouter::K8)) {
+                // A 256-expert/top-8 slab cannot run the fixed E512/top-10
+                // kernels below (they stride 512 wide over 256-wide rows and
+                // spill [tokens,10] top-k into [tokens,8] buffers); it runs
+                // the same k8 selection as the plain route. Any other
+                // non-(512,10) geometry was refused at classification above.
+                run_k8_prefill_route(&mut *gpu)?;
             } else if grouped {
                 #[cfg(feature = "moe-oracle")]
                 super::router_observer::record(
@@ -3053,9 +3230,10 @@ pub(super) fn produce_prefill_route<'a>(
                 };
                 result.map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
-            // The grouped router already stores its weights BF16-rounded, as
-            // does the fused BF16 wave router.
-            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt {
+            // The internally-rounding top-10 router already stores its weights
+            // BF16-rounded, as does the fused BF16 wave router; the k8 routes
+            // owe the round here.
+            if params.recipe.bf16_round_trip() && !rounds_internally && !wave_bf16rt {
                 gpu.bf16_round_trip_f32(params.topk_weights)
                     .map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
@@ -7605,6 +7783,51 @@ mod tests {
         assert!(validate_grouped_m_total_max(total_slots, n_experts, bound).is_ok());
         assert!(validate_grouped_m_total_max(total_slots, n_experts, bound - 1).is_err());
         assert!(checked_grouped_m_total_bound(usize::MAX, n_experts, GROUPED_BLOCK_M).is_err());
+    }
+
+    #[test]
+    fn grouped_prefill_router_dispatches_by_live_geometry() {
+        // Flash-Next dense (512 experts, top-10) keeps the fixed-geometry
+        // top-10 kernels: behavior unchanged.
+        assert_eq!(
+            grouped_prefill_router(512, 10).unwrap(),
+            GroupedPrefillRouter::Top10
+        );
+        // Qwen4-35B-A3B W3 slab (256 experts, top-8) runs the k8 selection.
+        assert_eq!(
+            grouped_prefill_router(256, 8).unwrap(),
+            GroupedPrefillRouter::K8
+        );
+        // Anything else is refused fail-closed instead of running a
+        // mismatched kernel (the top-10 launcher hardcodes ne=512/kt=10).
+        for (n, k) in [
+            (256, 10),
+            (512, 8),
+            (128, 8),
+            (1024, 8),
+            (256, 4),
+            (512, 11),
+        ] {
+            assert!(
+                grouped_prefill_router(n, k).is_err(),
+                "grouped prefill router must refuse ({n}, {k})"
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_prefill_rounding_follows_the_kernel_taken() {
+        // The top-10 kernels round internally; every other route (plain or
+        // grouped k8) rounds the logits before and the weights after. This is
+        // the `rounds_internally` decision in `produce_prefill_route`, and it
+        // mirrors the decode k8 path (round, k8 exact, round).
+        assert!(prefill_router_rounds_internally(Some(
+            GroupedPrefillRouter::Top10
+        )));
+        assert!(!prefill_router_rounds_internally(Some(
+            GroupedPrefillRouter::K8
+        )));
+        assert!(!prefill_router_rounds_internally(None));
     }
 
     #[test]
