@@ -2088,6 +2088,23 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "dflash2-rank-head-eager-only",
+        predicates: &[IsRecording],
+        condition: "Gpu::rank_head_enabled is is_gfx1201() && !replay.is_recording() (rdna-compute/src/rank_head.rs): the Qwen4 DFlash2 ranked draft head (developer key developer.qwen4_dflash2_rank_head, default off) applies only while no Redline recording is open",
+        effect: KernelSelection,
+        switches: "no recording open: the ranked draft head (gfx12 WMMA MQ2 ranking GEMM, rank_head_select_pass/collect, rank_head_rescore_mq6g256v2_k2048, rank_head_topk_merge_f32) replaces the dense MQ6 draft head; a recording open: the dense head",
+        kernels: &[
+            "gemm_mq2g256v2_residual_wmma_gfx12",
+            "rank_head_select_pass",
+            "rank_head_select_collect",
+            "rank_head_rescore_mq6g256v2_k2048",
+            "rank_head_topk_merge_f32",
+        ],
+        verdict: NotEquivalent,
+        evidence: "the DFlash2 draft forward is eager and is never part of a Redline default program, so no default program reaches the ranked head; the excluded branch is the unchanged dense head. The ranked chain is itself record/replay-clean: the lab test rank_head_gpu pm4_record_replay_equals_eager_for_the_whole_ranked_chain records rotate, rank projection, select, rescore and merge with the manual PM4 controller at 1, 3 and 7 rows and replays them over poisoned buffers byte for byte",
+        reaches: &[],
+    },
+    Decision {
         id: "fa-prefill-pm-attention",
         predicates: &[IsRecording, CaptureMode],
         condition: "Gpu::fa_prefill_pm_admitted forwards replay.is_recording() and graphs.capture_mode (rdna-compute/src/attention.rs:5848-5849) into pure fa_prefill_pm_admission: HIPFIRE_FA_PREFILL_PM enabled, raw exact-gfx1201 inventory, !recording && !capture, H16/KV2/D256 Q8_0, rows 64..8192 and host context 1..262144. Shared by the Q8 WMMA wrapper, batched full-causal dispatch and whole-chunk resident-MoE prefill before commit-stride segmentation",
@@ -2935,6 +2952,12 @@ pub const SITES: &[Site] = &[
         function: "fa_prefill_pm_require_eager",
         occurrences: 2,
         decisions: &["fa-prefill-pm-eager-only"],
+    },
+    Site {
+        file: "rdna-compute/src/rank_head.rs",
+        function: "rank_head_enabled",
+        occurrences: 1,
+        decisions: &["dflash2-rank-head-eager-only"],
     },
     Site {
         file: "rdna-compute/src/fa_qprep_pm.rs",
