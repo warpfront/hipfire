@@ -95,7 +95,7 @@ fn select_returns_the_exact_top_n_set_with_lowest_ids_among_ties() {
     let n = RANK_HEAD_CANDIDATES;
     let mut g = Lcg(0xdf1a5);
     let mut checked = 0usize;
-    for vocab in [248_320usize, 100_003, 2_100] {
+    for vocab in [248_320usize, 100_003, 4_200] {
         for rows in [1usize, 3, 7] {
             for flavour in 0..5 {
                 let mut data = Vec::with_capacity(rows * vocab);
