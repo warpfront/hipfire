@@ -417,8 +417,8 @@ Source of truth: [`quant-formats/qt-register.txt`](quant-formats/qt-register.txt
 | 52 | MQ4G256V2L | **MQ4 V2 + per-tensor Lloyd codebook** — 136 B group + `lloyd_levels` F32[16] sidecar; product tiers `mq4l-xt` / `mq4l` / `mq4l-pro` |
 | 53 | MQ4G128V2 | Row-local MQ4 V2, per-128 groups of 68 B (4.25 bpw) — passthrough; Qwen4 routed-expert `down_proj` |
 | 54 | QwenI64 | **Reserved in the register; not a quantized weight and no `QuantType` variant.** Raw signed-I64 metadata record (the three PLE hash arrays: multipliers, vocab sizes, prefix offsets) written by the Qwen4 producer |
-| 131 | MQ3I4G128R256 | MQ3-I4 gate/up — planar `[M·K·3/8 B codes][M·K/128 f16 scales]`, R256 FWHT (seeds 42/1042); **typed-qwen4 expert-slab only, gfx1151/gfx1201** |
-| 132 | MQ3I4G128R128 | MQ3-I4 down — same planar W3 layout, R128 FWHT (seeds 43/1043); **typed-qwen4 expert-slab only, gfx1151/gfx1201** |
+| 131 | MQ3I4G128R256 | MQ3-I4 gate/up — planar `[M·K·3/8 B codes][M·K/128 f16 scales]`, R256 FWHT (seeds 42/1042); **typed-qwen4 expert-slab only, gfx1100/gfx1151/gfx1201** |
+| 132 | MQ3I4G128R128 | MQ3-I4 down — same planar W3 layout, R128 FWHT (seeds 43/1043); **typed-qwen4 expert-slab only, gfx1100/gfx1151/gfx1201** |
 | 133 | MQ2I4G128R256 | MQ2-I4 gate/up — planar `[M·K/4 B codes][M·K/128 f16 scales]`, R256 FWHT; **typed-qwen4 expert-slab only, serving refused on every arch** |
 | 134 | MQ2I4G128R128 | MQ2-I4 down — same planar W2 layout, R128 FWHT; **typed-qwen4 expert-slab only, serving refused on every arch** |
 | 135 | E8PI4G128R256 | E8P-I4 gate/up — `[M·K/8 LE u16 words][M·K/128 f16 scales]`, R256 FWHT; **typed-qwen4 expert-slab only, gfx1100/gfx1151/gfx1201** |
@@ -497,14 +497,15 @@ The CPU loader builds an O(index entries) `expert_slab_table::ExpertSlabTable`
 from the actual spans: 48 × 512 gate/up-down pairs first, canonical names and
 order, frozen shapes/qtype pairs/group sizes/byte sizes, contiguous aligned
 slabs, no trunk aggregates or stray I4 entries. The sealed slab route admits
-MQ4 (codec 0) with E8P (codec 3) on exact gfx1100, MQ4 with W3 (codec 1) or E8P
-on exact gfx1151 (E8P through the `SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED`
+MQ4 (codec 0) with W3 (codec 1) or E8P (codec 3) on exact gfx1100, gfx1151 and
+gfx1201 (gfx1151's E8P through the `SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED`
 admission switch, `true`; its earlier Halo byte-oracle receipts are pre-rc5 history and do
-not by themselves qualify the current bounded images), and MQ4 with W3 or E8P on exact gfx1201. Each
+not by themselves qualify the current bounded images). Each
 layer has at most
 one cold codec; W3 and E8P cannot share its cold bucket. W2 is refused
-everywhere, as are W3 on gfx1100 and all other slab
-architectures. Missing or malformed v1 metadata fails closed.
+everywhere, as is every other slab
+architecture. The W3 tier plan (`TierStage`) is still held on gfx1100 and gfx1151;
+the slab arena route (K1/K2/stage) serves W3 on all three. Missing or malformed v1 metadata fails closed.
 `validate_expert_slab_scales` separately checks W3/W2 payloads through the shared
 codec, including finite non-negative f16 scales, rejection of -0, and canonical
 midpoint codes for zero-scale groups; it is not run on the default load path.
@@ -557,7 +558,8 @@ dispatch). A cell is admitted only when its raw kernel inventory (read from the 
 tables, never from admission) is present and no named hold refuses it. Beta holds, all in
 `HOLD_CELLS`: tier plans refuse E8P on gfx1100/gfx1151/gfx1201 and W3 on gfx1151; the gfx1151
 E8P cells (K2, K1, stage) hold only while `SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED` is false. The
-per-arch artifact receipts flags gate the load only. W2 and gfx1100 W3 have no kernel. Stage
+per-arch artifact receipts flags gate the load only. W2 has no kernel; gfx1100 W3 has both K1 and K2 (only its
+tier plan is held). Stage
 defaults (gfx1201 always on and 2048 rows; narrow-link policy elsewhere; the gfx1100 8192-row
 narrow-link chunk) are `stage_policy` metadata read together with the measured link predicate.
 
