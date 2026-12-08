@@ -8,6 +8,9 @@
     "dflash_mode": "on",
     "draft": "~/mesh-validation/HIPF-923/fixtures/qwen4-35b-a3b-dflash2.mq4v2.hfq"
   },
+  "env": {
+    "HIPFIRE_DFLASH_DRAFT": "~/mesh-validation/HIPF-923/fixtures/qwen4-35b-a3b-dflash2.mq4v2.hfq"
+  },
   "max_tokens": 64,
   "expect_engine": true,
   "conc": {
@@ -22,9 +25,6 @@
     "ref": ["legacy", "noslots"],
     "target": ["legacy", "batch"],
     "require_overlap": true,
-    "load": {
-      "draft": "~/mesh-validation/HIPF-923/fixtures/qwen4-35b-a3b-dflash2.mq4v2.hfq"
-    },
     "args": ["--num-prompts", "16", "--max-tokens", "128", "--max-seq", "16384", "--spec", "dflash"]
   }
 }
