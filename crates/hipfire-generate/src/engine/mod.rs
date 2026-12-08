@@ -151,16 +151,19 @@ enum ReplayDefaultOutcome {
 /// Apply the load's automatic retained-Redline default, withholding it on an
 /// engine-admitted Qwen4 load so `Qwen4GpuForward::check_mesh_admission` sees
 /// HIP instead of a retained replay body. An explicit `replay.backend` or
-/// manual capture still wins.
+/// manual capture still wins. `withhold_eligible` is false on exact gfx1201,
+/// where retained PM4 via the legacy fallback is measured faster than the
+/// engine HIP route for 35B AR.
 fn apply_model_replay_default<C>(
     ctx: &mut C,
     arch: &str,
     engine_loop: bool,
     redline_default: bool,
+    withhold_eligible: bool,
     mut configure: impl FnMut(&mut C, bool) -> bool,
     admits_engine: impl FnOnce(&mut C) -> bool,
 ) -> ReplayDefaultOutcome {
-    if redline_default && arch == "qwen4" && engine_loop {
+    if redline_default && arch == "qwen4" && engine_loop && withhold_eligible {
         if !configure(ctx, false) {
             return ReplayDefaultOutcome::ExplicitOverride;
         }
@@ -180,9 +183,11 @@ fn apply_model_replay_default<C>(
 /// Configure `gpu.replay` for the newly loaded model and record whether the
 /// load's engine lanes must be declined to the legacy batch driver.
 ///
-/// On an engine-admitted Qwen4 load, the automatic retained-PM4 default is
-/// withheld so `Qwen4GpuForward::check_mesh_admission` sees HIP instead of a
-/// retained replay body. An explicit `replay.backend` or manual capture still
+/// On an engine-admitted Qwen4 load (except exact gfx1201, where retained PM4
+/// via the legacy fallback is measured faster than the engine HIP route for 35B
+/// AR), the automatic retained-PM4 default is withheld so
+/// `Qwen4GpuForward::check_mesh_admission` sees HIP instead of a retained
+/// replay body. An explicit `replay.backend` or manual capture still
 /// wins; when it arms a retained body, `m.engine_lanes_declined` is set so
 /// staged lanes fall back to the legacy batch driver instead of failing in a
 /// mesh forward. Returns whether `redline_default` remained active.
@@ -194,11 +199,15 @@ pub fn configure_load_replay_and_lanes(
     redline_default: bool,
 ) -> bool {
     let engine_loop = hipfire_runtime::config::get().engine_loop;
+    // Retained PM4 via the legacy fallback is measured faster than the engine
+    // HIP route for 35B AR on exact gfx1201, so the withhold does not apply there.
+    let withhold_eligible = !gpu.arch_caps.is_gfx1201();
     let outcome = apply_model_replay_default(
         &mut (&mut *gpu, &mut *m),
         arch,
         engine_loop,
         redline_default,
+        withhold_eligible,
         |(gpu, _), enable| gpu.replay.configure_model_default(enable),
         |(gpu, m)| load_admits_default_route(m, gpu).is_ok(),
     );
@@ -1583,6 +1592,7 @@ mod tests {
                 arch,
                 engine_loop,
                 redline_default,
+                true,
                 |s, enable| {
                     s.calls.push(enable);
                     if s.explicit {
@@ -1644,5 +1654,29 @@ mod tests {
         assert!(!state.armed);
         assert_eq!(state.calls, vec![false]);
         assert_eq!(state.admit_saw_armed, None);
+    }
+
+    #[test]
+    fn qwen4_engine_keeps_retained_default_when_not_withhold_eligible() {
+        let mut calls: Vec<bool> = Vec::new();
+        let mut admit_calls = 0u32;
+        let outcome = apply_model_replay_default(
+            &mut (),
+            "qwen4",
+            true,
+            true,
+            false,
+            |_, enable| {
+                calls.push(enable);
+                true
+            },
+            |_| {
+                admit_calls += 1;
+                true
+            },
+        );
+        assert_eq!(outcome, ReplayDefaultOutcome::EnabledDefault);
+        assert_eq!(calls, vec![true]);
+        assert_eq!(admit_calls, 0);
     }
 }
