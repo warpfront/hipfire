@@ -9,7 +9,7 @@
 //
 // The selector reads the per-row top-K of the target head's logits over the draft rows.
 // A ranked head replaces the dense MQ6 GEMM with four steps:
-//   1. an MQ2 copy of the head ranks the whole vocabulary (x-batched GEMV, not here);
+//   1. an MQ2 copy of the head ranks the whole vocabulary (the gfx12 WMMA MQ2 projection, not here);
 //   2. `rank_head_select_pass` x3 + `rank_head_select_collect`: the exact top-N (N = 2048) rows of
 //      each approximate logits row, as a SET of token ids (radix select on the order-preserving
 //      key of the F32 bits; ties at the threshold resolve to the lowest token ids, so the set is
