@@ -1,0 +1,30 @@
+{
+  "name": "qwen4-35b-a3b-dflash2",
+  "eos_ids": [248046, 248044],
+  "model": "~/mesh-validation/HIPF-843/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym",
+  "load": {
+    "max_seq": 16384,
+    "mtp_mode": "off",
+    "dflash_mode": "on",
+    "draft": "~/mesh-validation/HIPF-923/fixtures/qwen4-35b-a3b-dflash2.mq4v2.hfq"
+  },
+  "max_tokens": 64,
+  "expect_engine": true,
+  "conc": {
+    "k": "1,2,4",
+    "workloads": ["stateless", "multiturn"],
+    "runs": 3,
+    "arms": [
+      ["legacy", "noslots"],
+      ["engine", "batch"],
+      ["legacy", "batch"]
+    ],
+    "ref": ["legacy", "noslots"],
+    "target": ["legacy", "batch"],
+    "require_overlap": true,
+    "load": {
+      "draft": "~/mesh-validation/HIPF-923/fixtures/qwen4-35b-a3b-dflash2.mq4v2.hfq"
+    },
+    "args": ["--num-prompts", "16", "--max-tokens", "128", "--max-seq", "16384", "--spec", "dflash"]
+  }
+}

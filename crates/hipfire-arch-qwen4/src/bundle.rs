@@ -5900,12 +5900,6 @@ impl Qwen4Bundle {
         external_rows: usize,
         end_of_turn: Option<u32>,
     ) -> Result<(), BundleError> {
-        if external_rows > 0 && self.dflash.is_some() && self.config.profile.dflash2_mixed_read() {
-            return Err(BundleError::Forward(
-                "DFlash2 external lane windows do not support mixed-read target capture yet (HIPF-926)"
-                    .into(),
-            ));
-        }
         self.stage_lane_store(gpu, max_lanes, row_budget, None, None, external_rows)?;
         if let Some(store) = self.lanes.as_mut() {
             store.set_external_eos(end_of_turn);
@@ -7245,9 +7239,8 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
     }
 
     /// The engine's speculative target: only a profile and route the engine
-    /// verifies drafts for (`mesh_family::engine_profile`). A 35B-A3B native
-    /// MTP load runs on the engine; a 35B-A3B DFlash2 load keeps its legacy
-    /// speculative loop until HIPF-926.
+    /// verifies drafts for (`mesh_family::engine_profile`). A 35B-A3B load
+    /// runs both its native MTP and its DFlash2 route on the engine.
     fn spec_target(&mut self) -> Option<&mut dyn hipfire_runtime::spec::SpecTarget> {
         let route = if self.dflash.is_some() {
             mesh_family::EngineRoute::Dflash2

@@ -56,15 +56,13 @@ impl EngineRoute {
 }
 
 /// The profiles the engine loop runs: every Flash-Next profile on every
-/// route, and Qwen4-35B-A3B on the AR and native MTP routes. Qwen4-35B-A3B
-/// DFlash2 stays on `legacy` until HIPF-926; synthetic profiles never run on
-/// the engine. Engine admission only: the legacy PP route also reaches
-/// `check_mesh_admission` and keeps every profile.
+/// route, and Qwen4-35B-A3B on the AR, native MTP (HIPF-925) and DFlash2
+/// (HIPF-926) routes; synthetic profiles never run on the engine. Engine
+/// admission only: the legacy PP route also reaches `check_mesh_admission`
+/// and keeps every profile.
 pub(super) fn engine_profile(config: &Qwen4Config, route: EngineRoute) -> Result<()> {
     let profile = &config.profile;
-    if profile.is_flash_next()
-        || (profile.is_moe_35b() && matches!(route, EngineRoute::Ar | EngineRoute::NativeMtp))
-    {
+    if profile.is_flash_next() || profile.is_moe_35b() {
         return Ok(());
     }
     Err(format!(
@@ -338,12 +336,9 @@ impl Qwen4Bundle {
     }
 
     /// Whether the engine lanes run DFlash2 windows: an external-verify store
-    /// ([`Self::stage_lanes_external`]) under an armed DFlash2 drafter whose
-    /// capture mode lane steps support (stream mean; mixed read is HIPF-926).
+    /// ([`Self::stage_lanes_external`]) under an armed DFlash2 drafter.
     pub(crate) fn dflash_windows(&self) -> bool {
-        self.dflash.is_some()
-            && !self.config.profile.dflash2_mixed_read()
-            && self.lanes().is_some_and(|store| store.external_rows() > 1)
+        self.dflash.is_some() && self.lanes().is_some_and(|store| store.external_rows() > 1)
     }
 
     /// DFlash2 contexts of lanes released elsewhere (a poisoned step) become
@@ -1252,13 +1247,12 @@ mod tests {
     };
     use crate::lane_exec::JOINT_PROMPT_MAX_ROWS;
 
-    /// HIPF-869/HIPF-843/HIPF-925: the engine runs every Flash-Next profile
-    /// (with MTP, AR-only, stock-FP8 MTP) on all routes, and Qwen4-35B-A3B on
-    /// the AR and native MTP routes. A 35B-A3B DFlash2 load gets a decline
-    /// reason that names its profile and stays on `legacy` (HIPF-926). A
-    /// synthetic profile is declined on every route.
+    /// HIPF-869/HIPF-843/HIPF-925/HIPF-926: the engine runs every Flash-Next
+    /// profile (with MTP, AR-only, stock-FP8 MTP) and Qwen4-35B-A3B on all
+    /// routes (AR, native MTP, DFlash2). A synthetic profile is declined on
+    /// every route.
     #[test]
-    fn the_engine_runs_flash_next_and_the_35b_ar_and_native_mtp_routes() {
+    fn the_engine_runs_flash_next_and_the_35b_on_every_route() {
         let all_routes = [
             EngineRoute::Ar,
             EngineRoute::NativeMtp,
@@ -1276,12 +1270,9 @@ mod tests {
             "../../tests/fixtures/qwen4_35b_a3b_config.json"
         ))
         .expect("35B config");
-        assert_eq!(engine_profile(&moe, EngineRoute::Ar), Ok(()));
-        assert_eq!(engine_profile(&moe, EngineRoute::NativeMtp), Ok(()));
-        let reason =
-            engine_profile(&moe, EngineRoute::Dflash2).expect_err("35B-A3B DFlash2 is declined");
-        assert!(reason.contains(moe.profile.id()), "{reason}");
-        assert!(reason.contains("DFlash2"), "{reason}");
+        for route in all_routes {
+            assert_eq!(engine_profile(&moe, route), Ok(()), "{route:?}");
+        }
         let mut synthetic = flash;
         synthetic.profile = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
             id: "dev".into(),

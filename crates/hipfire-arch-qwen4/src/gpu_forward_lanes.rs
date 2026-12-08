@@ -456,15 +456,14 @@ const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151"];
 ///
 /// - Flash-Next profiles run every lane route (AR, native MTP, external verify,
 ///   single-card, PP and EP) on every arch.
-/// - Qwen4-35B-A3B runs single-card AR and native MTP lanes on gfx1151 only:
-///   other archs, external-verify lanes and PP / EP topologies are refused
-///   with a stated reason until evidenced.
+/// - Qwen4-35B-A3B runs single-card AR, native MTP and external-verify
+///   (DFlash2) lanes on gfx1151 only: other archs and PP / EP topologies are
+///   refused with a stated reason until evidenced.
 /// - Synthetic profiles never run lanes.
 pub(crate) fn admit_lane_profile(
     profile: &Qwen4Profile,
     arch: &str,
     topology: LaneTopology,
-    external_rows: usize,
 ) -> Result<(), String> {
     if profile.is_flash_next() {
         return Ok(());
@@ -479,12 +478,6 @@ pub(crate) fn admit_lane_profile(
         if topology != LaneTopology::Single {
             return Err(format!(
                 "{} lanes run only the single-card topology, not {topology:?}",
-                profile.id()
-            ));
-        }
-        if external_rows > 0 {
-            return Err(format!(
-                "{} lanes run the AR and native MTP routes only (external-verify lanes are not admitted)",
                 profile.id()
             ));
         }
@@ -2166,12 +2159,14 @@ impl MoeStepHooks for HcAllRowsScope {
 }
 
 /// The DFlash2 layer capture of a lane step ([`LaneOutputs::layer_capture`]):
-/// each `(step, slot, first row)` target is the attention HC write of the
-/// layer after a captured one, before which its rows' streams hold that
-/// layer's completed output; the write's own input rows are averaged over
-/// the HC streams into `slot` of `rows` from the target's first row.
+/// each `(step, slot, first row, mixed)` target either is the attention HC
+/// write of the layer after a captured one (`mixed` `None`), before which its
+/// rows' streams hold that layer's completed output and are averaged over the
+/// HC streams, or follows that layer's attention HC read (`mixed` its rows'
+/// mixed read, one F32 row each), copied as is. Either lands in `slot` of
+/// `rows` from the target's first row.
 struct LaneCapture<'h> {
-    targets: &'h [(*const (), usize, usize)],
+    targets: &'h [(*const (), usize, usize, Option<GpuTensor>)],
     rows: &'h GpuTensor,
     slots: usize,
     hc: usize,
@@ -2206,26 +2201,30 @@ impl MoeStepHooks for LaneStepHooks<'_> {
             return Ok(());
         };
         let at = step as *const Step<'_> as *const ();
-        for &(target, slot, begin) in capture.targets {
-            if target != at {
+        for (target, slot, begin, mixed) in capture.targets {
+            if *target != at {
                 continue;
             }
-            let Step::HyperWrite(op) = step else {
-                return Err(hipfire_dispatch::types::DispatchError::Hip(
-                    "DFlash2 lane capture point is not an HC write".into(),
-                ));
+            let (input, rows, hc, bf16) = match (mixed, step) {
+                (Some(mixed), _) => (mixed, mixed.numel() / capture.hidden, 1, false),
+                (None, Step::HyperWrite(op)) => (op.input, op.rows, capture.hc, capture.bf16),
+                (None, _) => {
+                    return Err(hipfire_dispatch::types::DispatchError::Hip(
+                        "DFlash2 lane capture point is not an HC write".into(),
+                    ));
+                }
             };
             let stride = capture.slots * capture.hidden;
             rdna_compute::tensor_ops::hc_mean_capture_f32(
                 gpu,
-                op.input,
-                &capture.rows.sub_offset(begin * stride, op.rows * stride),
-                op.rows,
-                capture.hc,
+                input,
+                &capture.rows.sub_offset(begin * stride, rows * stride),
+                rows,
+                hc,
                 capture.hidden,
                 stride,
                 slot * capture.hidden,
-                capture.bf16,
+                bf16,
             )
             .map_err(|error| {
                 hipfire_dispatch::types::DispatchError::Hip(format!(
@@ -4072,17 +4071,13 @@ fn forward_lanes_scoped(
         }
         let mut steps: Vec<Step<'_>> = Vec::with_capacity(program.len() * lanes.len() * 2);
         // DFlash2 layer capture of an AR / verify step (`LaneOutputs::layer_capture`):
-        // `(step, slot, first row)` of every capture point, see the HC write below.
+        // `(step, slot, first row, mixed read)` of every capture point, see the HC
+        // read and the HC write below.
         let capture = ar_out.and_then(|out| out.layer_capture.as_ref());
         if let Some(capture) = capture {
             if sp_views.is_some() || prefill {
                 return Err(invalid(
                     "a DFlash2 lane capture runs on a single-card AR step only",
-                ));
-            }
-            if capture.mixed_read {
-                return Err(invalid(
-                    "a DFlash2 lane step captures only the stream mean, not mixed_read",
                 ));
             }
             if capture
@@ -4093,7 +4088,7 @@ fn forward_lanes_scoped(
                 return Err(invalid("a DFlash2 lane capture of the last trunk layer"));
             }
         }
-        let mut capture_at: Vec<(usize, usize, usize)> = Vec::new();
+        let mut capture_at: Vec<(usize, usize, usize, Option<GpuTensor>)> = Vec::new();
         let mut qsa_commits: Vec<QsaCommit> = Vec::new();
         // Capture written in place (exact gfx1201): a verify lane's GDN
         // qkv in-projection that runs as its own launch over exactly that lane's rows writes the
@@ -4221,6 +4216,23 @@ fn forward_lanes_scoped(
                                 hidden: config.hidden_size,
                                 low_rank: dims.hc_lowrank,
                             }));
+                            // DFlash2 mixed-read capture (Qwen4-35B-A3B): the attention
+                            // read of the layer after a captured one, taken before the
+                            // next step as the singleton forward does (`Qwen4LayerCapture`).
+                            if let Some(capture) =
+                                capture.filter(|c| c.mixed_read && !mlp && layer > 0)
+                            {
+                                if let Some(slot) =
+                                    capture.layers.iter().position(|&l| l + 1 == layer)
+                                {
+                                    capture_at.push((
+                                        steps.len(),
+                                        slot,
+                                        seg.begin,
+                                        Some(mixed.sub_offset(0, hc_rows * config.hidden_size)),
+                                    ));
+                                }
+                            }
                             // Sequence-parallel wave: the mixer and the MoE read every row.
                             if let Some(sp) = sp {
                                 steps.push(Step::RowGather(RowGatherOp {
@@ -4267,11 +4279,13 @@ fn forward_lanes_scoped(
                             // DFlash2 capture: right before the attention write of
                             // the layer after a captured one, these rows' streams
                             // hold the captured layer's completed output.
-                            if let Some(capture) = capture.filter(|_| !mlp && layer > 0) {
+                            if let Some(capture) =
+                                capture.filter(|c| !c.mixed_read && !mlp && layer > 0)
+                            {
                                 if let Some(slot) =
                                     capture.layers.iter().position(|&l| l + 1 == layer)
                                 {
-                                    capture_at.push((steps.len(), slot, seg.begin));
+                                    capture_at.push((steps.len(), slot, seg.begin, None));
                                 }
                             }
                             steps.push(Step::HyperWrite(HyperWriteOp {
@@ -4831,9 +4845,16 @@ fn forward_lanes_scoped(
         // The all-rows HC steps run under the wide few-row scope (`HcAllRowsScope`); every other
         // step keeps the step's own.
         let prior_wide = gpu.wide_verify_rows;
-        let capture_targets: Vec<(*const (), usize, usize)> = capture_at
-            .iter()
-            .map(|&(at, slot, begin)| (&steps[at] as *const Step<'_> as *const (), slot, begin))
+        let capture_targets: Vec<(*const (), usize, usize, Option<GpuTensor>)> = capture_at
+            .into_iter()
+            .map(|(at, slot, begin, mixed)| {
+                (
+                    &steps[at] as *const Step<'_> as *const (),
+                    slot,
+                    begin,
+                    mixed,
+                )
+            })
             .collect();
         let capture_fired = std::cell::Cell::new(0usize);
         let execute = |gpu: &mut Gpu, steps: &[Step<'_>]| {
@@ -8734,10 +8755,10 @@ mod tests {
         }
     }
 
-    /// HIPF-924/HIPF-925: Flash-Next profiles run every lane route on every
-    /// arch; Qwen4-35B-A3B runs single-card AR and native MTP lanes on gfx1151
-    /// only and refuses other archs, external-verify, PP and EP with a stated
-    /// reason; synthetic profiles never run lanes.
+    /// HIPF-924/HIPF-925/HIPF-926: Flash-Next profiles run lanes on every arch
+    /// and topology; Qwen4-35B-A3B runs single-card lanes (AR, native MTP and
+    /// external verify) on gfx1151 only and refuses other archs, PP and EP with
+    /// a stated reason; synthetic profiles never run lanes.
     #[test]
     fn lane_profile_admission_guards_35b_to_gfx1151_single_card() {
         use crate::config::{Qwen4EquationSource, Qwen4SyntheticProfile};
@@ -8749,42 +8770,37 @@ mod tests {
         ] {
             for arch in ["gfx1151", "gfx1201", "gfx1100"] {
                 for &topology in &topologies {
-                    for ext in [0, 8] {
-                        assert_eq!(
-                            admit_lane_profile(&profile, arch, topology, ext),
-                            Ok(()),
-                            "{profile:?} {arch} {topology:?} ext={ext}"
-                        );
-                    }
+                    assert_eq!(
+                        admit_lane_profile(&profile, arch, topology),
+                        Ok(()),
+                        "{profile:?} {arch} {topology:?}"
+                    );
                 }
             }
         }
         let moe = Qwen4Profile::Moe35bA3b;
-        let refused = |arch, topology, ext, why: &str| {
-            let err = admit_lane_profile(&moe, arch, topology, ext).expect_err("35B route refused");
+        let refused = |arch, topology, why: &str| {
+            let err = admit_lane_profile(&moe, arch, topology).expect_err("35B route refused");
             assert!(err.contains(moe.id()) && err.contains(why), "{err}");
         };
         assert_eq!(
-            admit_lane_profile(&moe, "gfx1151", LaneTopology::Single, 0),
+            admit_lane_profile(&moe, "gfx1151", LaneTopology::Single),
             Ok(())
         );
         for arch in ["gfx1201", "gfx1150", "gfx1152", "gfx1100"] {
-            refused(arch, LaneTopology::Single, 0, arch);
+            refused(arch, LaneTopology::Single, arch);
         }
         for topology in [LaneTopology::Pp, LaneTopology::Ep] {
-            refused("gfx1151", topology, 0, "single-card");
+            refused("gfx1151", topology, "single-card");
         }
-        refused("gfx1151", LaneTopology::Single, 8, "external-verify");
         let synthetic = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
             id: "dev".into(),
             equation_source: Qwen4EquationSource::PinnedUpstream,
         });
         for &topology in &topologies {
-            for ext in [0, 8] {
-                let err = admit_lane_profile(&synthetic, "gfx1151", topology, ext)
-                    .expect_err("synthetic profile refused");
-                assert!(err.contains(synthetic.id()), "{err}");
-            }
+            let err = admit_lane_profile(&synthetic, "gfx1151", topology)
+                .expect_err("synthetic profile refused");
+            assert!(err.contains(synthetic.id()), "{err}");
         }
     }
 }
