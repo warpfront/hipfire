@@ -6120,7 +6120,10 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         add!(
             "gemm_mq2g256v2_residual_wmma_gfx12_mq5v2",
             kernels::GEMM_MQ2G256V2_RESIDUAL_WMMA_GFX12_SRC,
-            ["gemm_mq2g256v2_residual_wmma_gfx12"]
+            [
+                "gemm_mq2g256v2_residual_wmma_gfx12",
+                "gemm_mq2g256v2_residual_wmma_gfx12_ldsstage",
+            ]
         );
         add!(
             "gemm_mq2g256v2_residual_wmma_gfx12_bt4_mq5v2",
