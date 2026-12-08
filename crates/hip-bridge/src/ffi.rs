@@ -2731,12 +2731,14 @@ impl HipRuntime {
     /// Flush the GPU TLB of the devices `descs` grants access to after a VMM
     /// map, where [`vmm_tlb`] says the in-tree amdgpu needs it: `Forced` on
     /// every device; `Auto` on [`VMM_TLB_POKE_ARCHS`] devices when the map
-    /// reuses a VA unmapped before (`reuse`) or the device's compute page
-    /// tables are written by SDMA. The flush is a throwaway `hipMalloc` +
-    /// `hipFree` large enough to bypass HIP's small-block cache: KFD's unmap
-    /// ioctl waits for the VM's page-table updates and flushes its TLB.
-    /// `hipFree` also drains the device. Refused (the map fails, the capture
-    /// stays intact) while a capture that `hipMalloc` would invalidate is open.
+    /// reuses a VA unmapped before (`reuse`), when the device's compute page
+    /// tables are written by SDMA, or when the device is in
+    /// [`vmm_tlb::VMM_TLB_POKE_FRESH_ARCHS`] (`gfx1151`, HIPF-985). The flush
+    /// is a throwaway `hipMalloc` + `hipFree` large enough to bypass HIP's
+    /// small-block cache: KFD's map and unmap ioctls wait for the VM's
+    /// page-table updates and flush its TLB. `hipFree` also drains the device.
+    /// Refused (the map fails, the capture stays intact) while a capture that
+    /// `hipMalloc` would invalidate is open.
     pub(crate) fn vmm_tlb_poke(
         &self,
         descs: &[HipMemAccessDesc],
@@ -2753,8 +2755,7 @@ impl HipRuntime {
         if mode == vmm_tlb::Mode::Auto {
             let mut kept = Vec::with_capacity(devices.len());
             for device in devices {
-                let (covered, sdma) = self.vmm_tlb_device(device)?;
-                if covered && (reuse || sdma) {
+                if self.vmm_tlb_device(device)?.should_poke(reuse) {
                     kept.push(device);
                 }
             }
@@ -2799,40 +2800,36 @@ impl HipRuntime {
         })
     }
 
-    /// `(covered, sdma)` for HIP device `device`: its arch is one of
-    /// [`VMM_TLB_POKE_ARCHS`], and its compute page tables are written by
-    /// SDMA. Asked of HIP by ordinal (the startup card list's PCI order need not
-    /// be HIP's), cached per ordinal, and logged once for a covered device.
-    fn vmm_tlb_device(&self, device: i32) -> HipResult<(bool, bool)> {
-        static DEVICES: std::sync::Mutex<Vec<(i32, bool, bool)>> =
+    /// Auto-mode VMM TLB poke policy for HIP device `device`
+    /// ([`vmm_tlb::AutoPolicy`]). Asked of HIP by ordinal (the startup card
+    /// list's PCI order need not be HIP's), cached per ordinal, and logged
+    /// once for a covered device.
+    fn vmm_tlb_device(&self, device: i32) -> HipResult<vmm_tlb::AutoPolicy> {
+        static DEVICES: std::sync::Mutex<Vec<(i32, vmm_tlb::AutoPolicy)>> =
             std::sync::Mutex::new(Vec::new());
         let cached = DEVICES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|(d, _, _)| *d == device)
-            .map(|&(_, covered, sdma)| (covered, sdma));
-        if let Some(decision) = cached {
-            return Ok(decision);
+            .find(|(d, _)| *d == device)
+            .map(|&(_, policy)| policy);
+        if let Some(policy) = cached {
+            return Ok(policy);
         }
         let arch = self.get_arch(device)?;
         let covered = VMM_TLB_POKE_ARCHS.contains(&arch.as_str());
         let sdma = covered && vmm_tlb::sdma_page_tables_sysfs(&self.device_pci_bus_id(device)?);
-        if covered {
+        let policy = vmm_tlb::AutoPolicy::resolve(arch.as_str(), sdma);
+        if let Some(reason) = policy.log_reason() {
             eprintln!(
-                "  hip-bridge: VMM TLB flush poke, device {device} ({arch}, in-tree amdgpu): {} ({VMM_TLB_POKE_ENV}=0 disables, =1 forces every map)",
-                if sdma {
-                    "page tables written by SDMA, every map"
-                } else {
-                    "page tables written by the CPU, only maps over a reused VA"
-                }
+                "  hip-bridge: VMM TLB flush poke, device {device} ({arch}, in-tree amdgpu): {reason} ({VMM_TLB_POKE_ENV}=0 disables, =1 forces every map)"
             );
         }
         DEVICES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((device, covered, sdma));
-        Ok((covered, sdma))
+            .push((device, policy));
+        Ok(policy)
     }
 
     /// # Safety
