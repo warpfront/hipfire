@@ -2507,7 +2507,10 @@ pub fn hyper_read_projected(gpu: &mut Gpu, p: &HyperReadProjected<'_>) -> HipRes
     let branches = checked_i32(p.branches, "projected HC branch count")?;
     let hidden = checked_i32(p.hidden, "projected HC hidden width")?;
     let rows_i = checked_i32(rows, "projected HC row count")?;
-    let grid_x = blocks(wide)?;
+    // Only the first `hidden` columns of a row do work (the kernel's `column < hidden` arm), so the
+    // grid covers `hidden` columns, not the `branches * hidden` input width: a quarter of the
+    // threads, and 8 rows x 8192 columns no longer lands in the 65536-thread dispatch-cliff window.
+    let grid_x = blocks(p.hidden)?;
     let grid_y = checked_u32(rows, "projected HC row grid")?;
     if p.norm_weight.numel() != wide
         || p.up.numel() != input_elements

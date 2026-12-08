@@ -4674,6 +4674,13 @@ impl Gpu {
         blob_builder: impl FnOnce() -> hip_bridge::KernargBlob,
     ) -> HipResult<()> {
         self.refuse_retained_quarantine()?;
+        // A short launch inside a gfx1201 dispatch-cliff window gets one guarded extra workgroup
+        // (audited kernels only; a launch with a position-bound grid keeps its recorded grid).
+        let grid = if bindings.grid.is_none() {
+            crate::dispatch_cliff::padded_grid(self.arch_caps.is_gfx1201(), func_name, grid, block)
+        } else {
+            grid
+        };
         Self::launch_dump_note(func_name, grid, block);
         self.ensure_route_modules_preloaded()?;
         // Fail closed before the recorder / capture tapes see the launch: an
@@ -5000,6 +5007,11 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_route_modules_preloaded()?;
+        let grid = if bindings.grid.is_none() {
+            crate::dispatch_cliff::padded_grid(self.arch_caps.is_gfx1201(), func_name, grid, block)
+        } else {
+            grid
+        };
         // Fail closed before the recorder / capture tapes see the launch.
         self.hip
             .validate_launch_grid(grid)

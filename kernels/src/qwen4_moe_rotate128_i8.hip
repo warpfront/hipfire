@@ -24,6 +24,8 @@ extern "C" __global__ __launch_bounds__(32) void qwen4_moe_rotate128_i8(
     const unsigned bx = blockIdx.x;
     const int p = (int)(bx / groups);
     const int group = (int)(bx - (unsigned)p * groups);
+    // Past the last grouped row: the dispatch-cliff pad launches one extra workgroup.
+    if (p >= P) return;
     const int slot = sorted[p];
     if (slot < 0) return;
     const int tid = threadIdx.x;
