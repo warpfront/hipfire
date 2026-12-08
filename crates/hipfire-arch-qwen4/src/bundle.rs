@@ -3264,6 +3264,19 @@ impl Qwen4Bundle {
             .min(top1_rows)
     }
 
+    /// Whether the verify-tape keys are armed for every verify row count in
+    /// `rows` on this card ([`Qwen4GpuForward::verify_tapes_cover_rows`]);
+    /// false before forward resources are attached.
+    pub(crate) fn verify_tapes_cover_rows(
+        &self,
+        gpu: &Gpu,
+        rows: std::ops::RangeInclusive<usize>,
+    ) -> bool {
+        self.execution
+            .as_ref()
+            .is_some_and(|forward| forward.verify_tapes_cover_rows(gpu, rows))
+    }
+
     /// The actual AR arithmetic reference latched by the most recent
     /// multi-row verify attempt, not the replay backend requested by flags.
     /// Singleton forwards do not bind a verify reference.

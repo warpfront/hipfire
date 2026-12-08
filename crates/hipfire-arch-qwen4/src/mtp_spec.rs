@@ -8664,6 +8664,27 @@ impl Qwen4MtpDrafter {
         }
     }
 
+    /// gfx1201 with the verify tapes (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`) armed
+    /// for every verify row count this request can run (its native drafts and
+    /// n-gram takes, `2..=` the proposal capacity plus the seed, within the
+    /// load's row cap): the request runs with the AR floor off, the floor-off
+    /// chooser `HIPFIRE_MTP_AR_FLOOR=0` selects. Measured on the R9700
+    /// (Qwen4-35B-A3B, tapes 2-8): the wall-clock floor prices the keys'
+    /// record windows (13-28 ms against ~10.5 ms replayed), so near-tied
+    /// depths flip and it explores and retires on them; with the floor off
+    /// the retained windows beat AR on every measured domain, prose included.
+    /// Latched before the request's first plan; `configure_request` re-arms
+    /// the flag for the next request.
+    fn bind_tape_floor(&mut self, gpu: &Gpu, target: &mut dyn SpecTarget) -> Result<(), String> {
+        if self.floor_enabled && gpu.arch_caps.is_gfx1201() {
+            let rows = 2..=self.proposal_capacity().min(self.draft_rows_cap()) + 1;
+            if Self::bundle(target)?.verify_tapes_cover_rows(gpu, rows) {
+                self.floor_enabled = false;
+            }
+        }
+        Ok(())
+    }
+
     /// Every timing- or host-state-dependent decision of the next window,
     /// host only: the forced-route environment, the floor's retirement and
     /// calibration, the n-gram pool's hit (and its yield gate; with the copy
@@ -10621,6 +10642,7 @@ impl MtpDrafter for Qwen4MtpDrafter {
         // window's resource pass sets them again (to the same values).
         self.bind_arch(gpu);
         self.bind_spec_rows(target)?;
+        self.bind_tape_floor(gpu, target)?;
         let rows = Self::bundle(target)?.row_exact_verify_rows(gpu);
         if self.copy_lane {
             self.row_exact_rows = rows;

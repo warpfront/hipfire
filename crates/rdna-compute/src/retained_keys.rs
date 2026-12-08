@@ -233,6 +233,13 @@ impl RetainedKeys {
             && self.rows.contains(&rows)
     }
 
+    /// Whether this GPU admits keys for every verify row count in `rows`:
+    /// the knob armed them all on an admitted arch.
+    pub fn covers_rows(&self, gpu: &Gpu, rows: std::ops::RangeInclusive<usize>) -> bool {
+        verify_arch_admitted(gpu.arch_caps.is_gfx1151(), gpu.arch_caps.is_gfx1201())
+            && rows_covered(&self.rows, rows)
+    }
+
     /// Room for another identity of this `(rows, capture)`: the halves of one
     /// capture variant never crowd out another variant's keys.
     fn has_room(&self, rows: usize, capture: &CaptureKind) -> bool {
@@ -650,6 +657,11 @@ fn verify_arch_admitted(is_gfx1151: bool, is_gfx1201: bool) -> bool {
     is_gfx1151 || is_gfx1201
 }
 
+/// Every row count of `rows` is among the `armed` ones.
+fn rows_covered(armed: &[usize], rows: std::ops::RangeInclusive<usize>) -> bool {
+    rows.into_iter().all(|r| armed.contains(&r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +672,17 @@ mod tests {
         assert!(verify_arch_admitted(true, false));
         assert!(verify_arch_admitted(false, true));
         assert!(!verify_arch_admitted(false, false));
+    }
+
+    /// Coverage needs every row count of the range armed.
+    #[test]
+    fn rows_covered_needs_every_row_count() {
+        let armed = [2, 3, 4, 5, 6, 7, 8];
+        assert!(rows_covered(&armed, 2..=8));
+        assert!(rows_covered(&armed, 2..=4));
+        assert!(!rows_covered(&armed, 2..=9));
+        assert!(!rows_covered(&[2, 3, 5], 2..=5));
+        assert!(!rows_covered(&[], 2..=2));
     }
 
     fn key(prepared: bool, calibration_at: Option<usize>) -> RetainedKey {

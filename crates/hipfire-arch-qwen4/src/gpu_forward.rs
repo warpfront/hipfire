@@ -15609,6 +15609,21 @@ impl Qwen4GpuForward {
         }
     }
 
+    /// Whether the verify-tape keys (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`) are
+    /// armed for every verify row count in `rows` on this card. A mesh
+    /// segment never admits a key.
+    pub(crate) fn verify_tapes_cover_rows(
+        &self,
+        gpu: &Gpu,
+        rows: std::ops::RangeInclusive<usize>,
+    ) -> bool {
+        self.mesh_segment.is_none()
+            && self
+                .verify_tape
+                .as_ref()
+                .is_some_and(|tapes| tapes.covers_rows(gpu, rows))
+    }
+
     /// Lab: the verify keys stop admitting (`paused`) or resume; `false`
     /// when no knob armed keys. Every tile keeps the recorded QSA reference
     /// either way, so a paused window is the keys-armed eager route.
