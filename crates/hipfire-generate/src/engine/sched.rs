@@ -14,6 +14,11 @@
 //!   that is alone also decodes there exactly as the batch of one does
 //!   (device-token greedy decode, nothing drained between tokens). Requests
 //!   wait for it in arrival order.
+//! - **Joint prompts.** Two or more queued cold prompts that the lanes take
+//!   ([`Batch::joins`]) skip that wait: they prefill together in lanes of
+//!   their own, in joint forwards byte-equal to the singleton's prefill
+//!   ([`Batch::prefill_joint`]), within the free lanes and the tick's row
+//!   budget, and their first tokens stream with the tick's burst.
 //! - **Lanes.** A greedy request that decodes while others are live moves into
 //!   a lane of its own ([`Batch::park`]); every tick runs one decode epoch
 //!   over the decoding lanes, at most `lane_rows` of them, round-robin. A lane
@@ -31,7 +36,9 @@
 //!   token ends never runs it. A prompt epoch that takes the tick past its
 //!   row budget ([`Batch::row_budget`]) streams the tokens held so far
 //!   first: a held token never waits for more prompt rows than one tick
-//!   runs.
+//!   runs. While lanes decode, a resident prompt epoch runs at most that
+//!   budget (where the family's prompt bytes do not follow the cut), so a
+//!   long prompt stalls them for one budget of rows per tick, not a chunk.
 //! - A request that samples (temperature, penalties) parks like a greedy one:
 //!   its lane row comes back as logits and it draws with its own RNG, so its
 //!   tokens are the singleton's for the same seed.
@@ -100,6 +107,17 @@ pub trait Batch {
     ) -> Result<(u32, Next), String>;
     /// Move the resident `idx` into a lane; its next row runs `seed`.
     fn park(&mut self, idx: usize, seed: u32, remaining: usize) -> Result<(), String>;
+    /// Whether queued `idx` may prefill cold in a lane of its own beside
+    /// other queued prompts ([`Self::prefill_joint`]): its prompt rows.
+    fn joins(&mut self, idx: usize) -> Option<usize>;
+    /// Prefill every queued `idxs` cold into a lane of its own, the prompts
+    /// in joint forwards: each one's run and its prompt's final logits row,
+    /// in order. `Ok(None)`: refused before anything moved.
+    #[allow(clippy::type_complexity)]
+    fn prefill_joint(
+        &mut self,
+        idxs: &[usize],
+    ) -> Result<Option<Vec<(RequestRun, Vec<f32>)>>, String>;
     /// Whether `idx` may decode in a lane: an AR request in AR lanes, a
     /// speculative one in lanes that run windows.
     fn lane_takes(&mut self, idx: usize) -> bool;
@@ -289,13 +307,14 @@ impl Scheduler {
         ended
     }
 
-    /// The resident epochs of a tick. A request that left the resident state
-    /// for a lane hands it to the next in line within the tick: queued
-    /// prompts that each finish in one epoch all reach this tick's lane
-    /// epoch (their first tokens share it), a longer prompt takes one epoch
-    /// per tick. Aborts are polled again before every epoch inside the tick,
-    /// as `drive` does. While [`Self::takes_arrivals`], requests admitted
-    /// after it returned run their prompts in this tick on a further call.
+    /// The prompt epochs of a tick: [`Self::joint`], then the resident
+    /// epochs. A request that left the resident state for a lane hands it to
+    /// the next in line within the tick: queued prompts that each finish in
+    /// one epoch all reach this tick's lane epoch (their first tokens share
+    /// it), a longer prompt takes one epoch per tick. Aborts are polled again
+    /// before every epoch inside the tick, as `drive` does. While
+    /// [`Self::takes_arrivals`], requests admitted after it returned run
+    /// their prompts in this tick on a further call.
     pub fn prompts(&mut self, b: &mut impl Batch) -> Vec<Ended> {
         let mut ended = Vec::new();
         let live: Vec<usize> = (0..self.reqs.len())
@@ -306,8 +325,74 @@ impl Scheduler {
                 ended.push(self.end(idx, Exit::Aborted));
             }
         }
+        self.joint(b, &mut ended);
         while self.start(b, &mut ended) && self.resident_epoch(b, &mut ended) {}
         ended
+    }
+
+    /// One joint prompt epoch: the queued prompts [`Batch::joins`] takes, in
+    /// arrival order while they fit the free lanes and the tick's row
+    /// budget, prefill together, each into a lane of its own, when there are
+    /// two or more (one alone takes the resident state). Each one's first
+    /// token streams with the tick's burst.
+    fn joint(&mut self, b: &mut impl Batch, ended: &mut Vec<Ended>) {
+        let held = self.lanes().count() + usize::from(self.resident.is_some());
+        let free = b.lane_capacity().saturating_sub(held);
+        // A lone queued prompt never joins: it starts on the resident state
+        // without the per-prompt admission checks.
+        if self.queue.len() < 2 || free < 2 {
+            return;
+        }
+        let budget = b.row_budget().saturating_sub(self.prompt_rows);
+        let (mut picked, mut rows) = (Vec::new(), 0);
+        let queue: Vec<usize> = self.queue.iter().copied().collect();
+        for idx in queue {
+            if picked.len() == free {
+                break;
+            }
+            let Some(n) = b.joins(idx) else {
+                continue;
+            };
+            if rows + n > budget {
+                break;
+            }
+            rows += n;
+            picked.push(idx);
+        }
+        if picked.len() < 2 {
+            return;
+        }
+        let runs = match b.prefill_joint(&picked) {
+            Ok(Some(runs)) if runs.len() == picked.len() => runs,
+            Ok(None) => return,
+            failed => {
+                let error = failed.err().unwrap_or_else(|| {
+                    format!(
+                        "a joint prefill of {} prompts returned another count",
+                        picked.len()
+                    )
+                });
+                for idx in picked {
+                    ended.push(self.end(idx, Exit::Failed(error.clone())));
+                }
+                return;
+            }
+        };
+        self.prompt_rows += rows;
+        self.queue.retain(|idx| !picked.contains(idx));
+        for (idx, (run, row)) in picked.into_iter().zip(runs) {
+            let req = self.reqs[idx].as_mut().expect("a queued request is live");
+            req.place = Place::Lane;
+            req.fresh = true;
+            req.window = false;
+            req.run = Some(run);
+            b.commit_prompt(idx);
+            let run = self.run_mut(idx);
+            let end = run.prompt_len;
+            if let Err(error) = run.apply_prefill(end, Some(row), b.history(idx)) {
+                ended.push(self.end(idx, Exit::Failed(error)));
+            }
+        }
     }
 
     /// Whether a request admitted now still begins in this tick: the
@@ -382,8 +467,15 @@ impl Scheduler {
             ended.push(self.end(idx, Exit::Aborted));
             return true;
         }
+        // While lanes decode, a prompt epoch runs at most the tick's row
+        // budget, so a long prompt never stalls them past it (an AR prompt:
+        // a speculative one's drafter owns its chunking).
+        let cap = match self.lanes().next() {
+            Some(_) => b.row_budget().max(1),
+            None => usize::MAX,
+        };
         let prompt = match self.run_mut(idx).next_work() {
-            Work::Prefill { rows } => Some(rows.len()),
+            Work::Prefill { rows } => Some(rows.len().min(cap)),
             _ => None,
         };
         // The tick's first prompt streams its first token at once; later
@@ -417,6 +509,7 @@ impl Scheduler {
                 idx,
                 keep: !parks,
                 hold: parks && later,
+                cap,
             };
             if let Err(error) = step(run, &mut one) {
                 ended.push(self.end(idx, Exit::Failed(error)));
@@ -669,11 +762,14 @@ struct One<'a, B> {
     /// A speculative prompt that moves into its lane after the tick's first
     /// prompt: its first token streams with the tick's burst.
     hold: bool,
+    /// Most rows one prompt epoch runs (while lanes decode).
+    cap: usize,
 }
 
 impl<B: Batch> Forwards for One<'_, B> {
     fn prefill(&mut self, rows: Range<usize>) -> Result<(usize, Option<Vec<f32>>), String> {
-        self.b.prefill(self.idx, rows)
+        let end = rows.end.min(rows.start.saturating_add(self.cap));
+        self.b.prefill(self.idx, rows.start..end)
     }
 
     fn decode(&mut self, token: Option<u32>, top1: bool) -> Result<(u32, Next), String> {
@@ -787,6 +883,7 @@ mod tests {
         Emit(usize),
         Window(usize),
         Windows(Vec<usize>),
+        Joint(Vec<usize>),
     }
 
     #[derive(Default)]
@@ -822,6 +919,18 @@ mod tests {
         seeds: HashMap<usize, u32>,
         /// Requests whose every emit fails.
         emit_fails: Vec<usize>,
+        /// The lanes prefill cold AR prompts ([`Batch::joins`]); with
+        /// `joint_refused` they refuse every joint prefill.
+        joint: bool,
+        /// Requests the lanes never take cold.
+        no_join: Vec<usize>,
+        joint_refused: bool,
+        /// The client aborts this request while the joint prefill runs.
+        abort_during_joint: Option<usize>,
+        /// Each resident prompt epoch's `(idx, rows asked)`.
+        asks: Vec<(usize, usize)>,
+        /// [`Batch::joins`] calls.
+        joins_asked: usize,
         calls: Vec<Call>,
     }
 
@@ -988,6 +1097,7 @@ mod tests {
                 "prompts run on the resident state"
             );
             self.calls.push(Call::Prefill(idx));
+            self.asks.push((idx, rows.len()));
             if let Some((_, other)) = self.abort_during_prefill.filter(|&(a, _)| a == idx) {
                 self.aborted.insert(other, true);
             }
@@ -999,7 +1109,7 @@ mod tests {
             } else {
                 one_hot(pick(state))
             };
-            Ok((end, (end == rows.end).then_some(row)))
+            Ok((end, (end == self.prompts[&idx].len()).then_some(row)))
         }
 
         fn prefill_rerun(&mut self, _idx: usize) -> Result<Option<usize>, String> {
@@ -1041,6 +1151,40 @@ mod tests {
             self.calls.push(Call::Park(idx));
             self.in_lane.insert(idx, true);
             Ok(())
+        }
+
+        fn joins(&mut self, idx: usize) -> Option<usize> {
+            self.joins_asked += 1;
+            (self.joint && !self.spec.contains(&idx) && !self.no_join.contains(&idx))
+                .then(|| self.prompts[&idx].len())
+        }
+
+        fn prefill_joint(
+            &mut self,
+            idxs: &[usize],
+        ) -> Result<Option<Vec<(RequestRun, Vec<f32>)>>, String> {
+            if self.joint_refused {
+                return Ok(None);
+            }
+            self.calls.push(Call::Joint(idxs.to_vec()));
+            if let Some(idx) = self.abort_during_joint {
+                self.aborted.insert(idx, true);
+            }
+            idxs.iter()
+                .map(|&idx| {
+                    let run = self.begin(idx)?;
+                    let state = self.state.get_mut(&idx).unwrap();
+                    state.extend_from_slice(&self.prompts[&idx]);
+                    self.in_lane.insert(idx, true);
+                    let row = if self.sampled.contains(&idx) {
+                        row_of(state)
+                    } else {
+                        one_hot(pick(state))
+                    };
+                    Ok((run, row))
+                })
+                .collect::<Result<Vec<_>, String>>()
+                .map(Some)
         }
 
         fn lane_takes(&mut self, idx: usize) -> bool {
@@ -1250,6 +1394,211 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every request of a burst on lanes that take cold prompts, driven to
+    /// the end: the fake and what ended.
+    fn joint_burst(setup: impl FnOnce(&mut Fake)) -> (Fake, Vec<Ended>) {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        b.joint = true;
+        setup(&mut b);
+        let mut s = Scheduler::default();
+        for idx in 0..prompts.len() {
+            s.admit(idx);
+        }
+        let ended = run_all(&mut s, &mut b);
+        (b, ended)
+    }
+
+    fn joints(b: &Fake) -> Vec<Vec<usize>> {
+        b.calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Joint(idxs) => Some(idxs.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cold_prompts_prefill_together_and_keep_their_tokens() {
+        let reference = alone();
+        let (b, ended) = joint_burst(|_| {});
+        assert!(ended.iter().all(|e| matches!(e.exit, Exit::Finished(_))));
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+        assert_eq!(b.calls[0], Call::Joint(vec![0, 1, 2, 3]));
+        assert!(
+            !b.calls
+                .iter()
+                .any(|c| matches!(c, Call::Prefill(_) | Call::Park(_))),
+            "no prompt runs on the resident state"
+        );
+        // The burst's first tokens all stream before the first lane epoch.
+        let first_lanes = b
+            .calls
+            .iter()
+            .position(|c| matches!(c, Call::Lanes(_)))
+            .unwrap();
+        let emits: Vec<&Call> = b.calls[1..first_lanes].iter().collect();
+        assert_eq!(emits.len(), 4);
+        assert!(emits.iter().all(|c| matches!(c, Call::Emit(_))));
+    }
+
+    #[test]
+    fn a_lone_cold_prompt_keeps_the_resident_state() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        b.joint = true;
+        let mut s = Scheduler::default();
+        s.admit(2);
+        run_all(&mut s, &mut b);
+        assert!(joints(&b).is_empty());
+        assert_eq!(b.joins_asked, 0, "a lone prompt is never asked to join");
+        assert!(b.calls.contains(&Call::Prefill(2)));
+        assert_eq!(b.emitted[&2], alone()[2]);
+    }
+
+    #[test]
+    fn a_refused_joint_prefill_waits_for_the_resident_state() {
+        let reference = alone();
+        let (b, ended) = joint_burst(|b| b.joint_refused = true);
+        assert!(ended.iter().all(|e| matches!(e.exit, Exit::Finished(_))));
+        assert!(joints(&b).is_empty());
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert!(b.calls.contains(&Call::Prefill(idx)));
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
+    fn one_joinable_prompt_among_others_keeps_the_resident_state() {
+        let reference = alone();
+        let (b, ended) = joint_burst(|b| b.no_join = vec![0, 2, 3]);
+        assert!(ended.iter().all(|e| matches!(e.exit, Exit::Finished(_))));
+        assert!(joints(&b).is_empty(), "a joint of one: {:?}", joints(&b));
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
+    fn a_non_joinable_prompt_at_the_front_does_not_block_later_joint_prompts() {
+        let reference = alone();
+        let (b, ended) = joint_burst(|b| b.no_join = vec![0]);
+        assert!(ended.iter().all(|e| matches!(e.exit, Exit::Finished(_))));
+        assert_eq!(joints(&b), [vec![1, 2, 3]]);
+        assert!(b.calls.contains(&Call::Prefill(0)));
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
+    fn the_row_budget_and_the_free_lanes_bound_a_joint_prefill() {
+        let reference = alone();
+        // 7 + 5 rows fit 12, the next 10 do not: that prompt takes the
+        // resident state in the same tick, past the budget, so the joint
+        // prompts' first tokens stream before it runs.
+        let (b, _) = joint_burst(|b| b.row_budget = 12);
+        assert_eq!(joints(&b)[0], [0, 1]);
+        assert_eq!(
+            b.calls[1..4],
+            [Call::Emit(0), Call::Emit(1), Call::Prefill(2)]
+        );
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+        let (b, _) = joint_burst(|b| b.capacity = 2);
+        assert_eq!(joints(&b)[0], [0, 1]);
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
+    fn joint_prompts_join_in_arrival_order_up_to_the_first_that_does_not_fit() {
+        let reference = alone();
+        // 7 rows, then 10 past the 12-row budget: no smaller later prompt
+        // overtakes it, so 0 runs alone on the resident state.
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        (b.joint, b.row_budget) = (true, 12);
+        let mut s = Scheduler::default();
+        for idx in [0, 2, 1, 3] {
+            s.admit(idx);
+        }
+        run_all(&mut s, &mut b);
+        assert_eq!(b.calls[0], Call::Prefill(0));
+        assert!(!joints(&b).contains(&vec![0, 1]), "{:?}", joints(&b));
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
+    fn a_later_joint_in_the_tick_counts_the_rows_the_tick_ran() {
+        let reference = alone();
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        (b.joint, b.row_budget) = (true, 13);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        s.prompts(&mut b);
+        assert_eq!(joints(&b), [vec![0, 1]]);
+        assert!(s.takes_arrivals());
+        // Arrivals in the same tick: 12 of 13 rows are spent, so 10 + 1 rows
+        // do not join.
+        s.admit(2);
+        s.admit(3);
+        s.prompts(&mut b);
+        assert_eq!(joints(&b), [vec![0, 1]]);
+        s.lanes_step(&mut b);
+        run_all(&mut s, &mut b);
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
+    fn an_abort_during_a_joint_prefill_ends_only_its_request() {
+        let reference = alone();
+        let (b, ended) = joint_burst(|b| b.abort_during_joint = Some(2));
+        let aborted = ended.iter().find(|e| e.idx == 2).unwrap();
+        assert_eq!(aborted.exit, Exit::Aborted);
+        assert_eq!(aborted.place, Place::Lane, "its lane is freed");
+        assert_eq!(aborted.generated, 0);
+        assert!(!b.emitted.contains_key(&2), "its first token never streams");
+        for idx in [0, 1, 3] {
+            assert_eq!(b.emitted[&idx], reference[idx], "request {idx}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_beside_decoding_lanes_asks_at_most_the_row_budget() {
+        let reference = alone();
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        b.row_budget = 2;
+        let mut s = Scheduler::default();
+        // Request 2 decodes its whole budget (no EOS), so a lane decodes
+        // while every later prompt runs.
+        for idx in [2, 3, 1, 0] {
+            s.admit(idx);
+        }
+        run_all(&mut s, &mut b);
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+        // The first prompt runs before any lane decodes; once one does, no
+        // prompt epoch asks for more than the budget.
+        assert_eq!(b.asks[0], (2, prompts[2].len()));
+        let first_lane = b.asks.iter().position(|&(idx, _)| idx != 2).unwrap();
+        assert!(b.asks[first_lane..].iter().all(|&(_, rows)| rows <= 2));
+        assert!(b.asks.iter().any(|&(idx, rows)| idx == 1 && rows == 2));
     }
 
     #[test]

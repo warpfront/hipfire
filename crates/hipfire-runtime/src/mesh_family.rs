@@ -141,8 +141,11 @@ pub trait MeshFamily {
     /// continuation) or, at 0, a reset state.
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()>;
     /// Rows of the next prompt epoch from [`Self::position`]: the family's
-    /// schedule unit (session boundary, forward chunk, coprocessor pair group).
-    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32]) -> Result<usize>;
+    /// schedule unit (session boundary, forward chunk, coprocessor pair group),
+    /// at most `limit` rows where cutting the prompt there leaves every row's
+    /// bytes unchanged (a family whose prompt bytes depend on its cuts keeps
+    /// its schedule).
+    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32], limit: usize) -> Result<usize>;
     /// The prompt epoch ending at `end` is done (drained where
     /// [`Self::prompt_epoch_drains`]): capture a session boundary there, and
     /// at the prompt end seal the prompt state.
@@ -202,11 +205,13 @@ pub enum LanePick {
 }
 
 /// One decode epoch over N requests, each in its own state slot (a lane) at
-/// its own position. Prompts never run here: they run on the resident state
-/// at the singleton's prompt cadence (hybrid state is chunking-sensitive), and
-/// a request moves into a lane once it decodes ([`Self::park`]). Families
-/// whose lane rows reproduce the singleton can also keep a finished lane as
-/// its conversation's live state ([`LaneRecord`], [`Self::unpark`]).
+/// its own position. A prompt runs on the resident state at the singleton's
+/// prompt cadence (hybrid state is chunking-sensitive) and the request moves
+/// into a lane once it decodes ([`Self::park`]); only cold prompts of a family
+/// that prefills them byte-equal to the singleton run in lanes, several in
+/// one joint forward ([`Self::prefill_joint`]). Families whose lane rows
+/// reproduce the singleton can also keep a finished lane as its conversation's
+/// live state ([`LaneRecord`], [`Self::unpark`]).
 /// A `Refused` transfer error leaves owners intact; `Transferred` means they
 /// may have changed and the caller must quarantine rather than retry.
 pub trait MeshLanes {
@@ -229,6 +234,25 @@ pub trait MeshLanes {
         seed: u32,
         remaining: usize,
     ) -> std::result::Result<(), LaneTransferError>;
+    /// The most rows a cold prompt may have to prefill in a lane of its own
+    /// ([`Self::prefill_joint`]) on `gpus`; 0: these lanes take no prompt.
+    fn joint_prompt_rows(&self, _gpus: &Gpus) -> usize {
+        0
+    }
+    /// Prefill each cold `(tag, prompt, remaining)` into a free lane of its
+    /// own as `tag`, the prompts together in joint forwards, each lane's
+    /// state and final logits row byte-equal to the singleton's prefill of
+    /// that prompt; up to `remaining` decode rows follow. Returns each
+    /// prompt's final logits row, in order. The lane's next row runs the
+    /// request's first token ([`Self::step_lanes`] takes any token). The
+    /// resident state is not touched. `Refused`: no lane was taken.
+    fn prefill_joint(
+        &mut self,
+        _gpus: &mut Gpus,
+        _prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<Vec<f32>>, LaneTransferError> {
+        Err("these lanes take no prompt".into())
+    }
     /// Move `tag`'s lane, holding a prefix of `tokens` (a committed
     /// conversation; a window lane may leave its last pick unrun), back into
     /// the resident state as its live state (the session adopts it); the
@@ -533,17 +557,19 @@ impl MeshRunner {
         result
     }
 
-    /// Run the next prompt epoch; returns its end and, at the prompt end,
-    /// the final row's logits.
+    /// Run the next prompt epoch, of at most `limit` rows where the family's
+    /// prompt allows that cut ([`MeshFamily::next_prompt_rows`]); returns its
+    /// end and, at the prompt end, the final row's logits.
     pub fn prompt_epoch(
         &mut self,
         request: &MeshRequest,
         family: &mut dyn MeshFamily,
         gpus: &mut Gpus,
         prompt: &[u32],
+        limit: usize,
     ) -> Result<(usize, Option<Vec<f32>>)> {
         let start = family.position();
-        let rows = family.next_prompt_rows(gpus, prompt)?;
+        let rows = family.next_prompt_rows(gpus, prompt, limit)?;
         let end = start
             .checked_add(rows)
             .filter(|&end| rows > 0 && end <= prompt.len())

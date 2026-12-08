@@ -673,8 +673,10 @@ impl DoneMetrics {
 /// epoch per token. Model- and hardware-agnostic (the mesh implementation is
 /// [`mesh::MeshForwards`]); none rolls back on its own.
 pub trait Forwards {
-    /// Run the next prompt epoch from `rows.start`; returns its end and, on
-    /// the final one, the logits row.
+    /// Run the next prompt epoch from `rows.start`, ending at `rows.end` at
+    /// the latest where the family can cut its prompt there (a family whose
+    /// prompt bytes follow its own cuts keeps them); returns its end and, on
+    /// the prompt's final one, the logits row.
     fn prefill(&mut self, rows: Range<usize>) -> Result<(usize, Option<Vec<f32>>), String>;
     /// Run `token` (`None`: the device argmax of the last row) and return
     /// the token it ran; `top1` asks for the next token's argmax instead of

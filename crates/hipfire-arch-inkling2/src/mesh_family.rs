@@ -200,7 +200,12 @@ impl MeshFamily for Inkling2Bundle {
 
     /// The legacy chunk (the load's prefill block rows, one row without the
     /// blocked prefill), cut at the next snapshot boundary.
-    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32]) -> Result<usize> {
+    fn next_prompt_rows(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        _limit: usize,
+    ) -> Result<usize> {
         let gpu = device(gpus)?;
         let chunk = prefill_chunk_rows(self, gpu).max(1);
         let position = self.position();

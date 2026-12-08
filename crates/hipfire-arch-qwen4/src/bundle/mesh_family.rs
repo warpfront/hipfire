@@ -471,20 +471,33 @@ impl MeshFamily for Qwen4Bundle {
 
     /// The Single prompt schedule: with the NPU trunk planned, its pair
     /// groups and session cuts (`prefill_schedule_rows`); otherwise the next
-    /// session boundary, one forward chunk at most.
-    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32]) -> Result<usize> {
+    /// session boundary, one forward chunk at most. Then `limit` rows at most
+    /// where ordinary prefill runs (its bytes do not follow the outer cut:
+    /// canonical routing at every extent, the GDN stream carry) and no NPU
+    /// pair can follow: the planner pairs only a prompt of two chunks or more,
+    /// at offsets a cut epoch could step over, so such a prompt keeps its
+    /// schedule.
+    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32], limit: usize) -> Result<usize> {
         let gpu = device(gpus)?;
         self.poll_npu_trunk(gpu).map_err(text)?;
         let position = self.state.position;
         let chunk = self
             .spec_chunk_rows()
             .ok_or("Qwen4 forward resources are not attached")?;
-        let end = if self.npu_trunk_planned() {
+        let npu = self.npu_trunk_planned();
+        let end = if npu {
             position + self.prefill_schedule_rows(position, prompt.len(), chunk)
         } else {
             self.session_next_boundary()
                 .unwrap_or(prompt.len())
                 .min(position + chunk)
+        };
+        let cuts = crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch)
+            && !(npu && prompt.len() > chunk);
+        let end = if cuts {
+            end.min(position + limit.max(1))
+        } else {
+            end
         };
         self.set_ple_lookahead(&prompt[end.min(prompt.len())..]);
         Ok(end.saturating_sub(position))
@@ -613,6 +626,94 @@ impl MeshLanes for Qwen4Bundle {
         let mut generated = ran.to_vec();
         generated.push(seed);
         self.promote(device(gpus)?, tag, prompt, generated, remaining, None, None)
+    }
+
+    /// A Single gfx1151 Flash-Next AR store admitted on `gpus`: a prompt of at most
+    /// [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] (and the forward's chunk) rows prefills
+    /// whole in one exact wave ([`crate::lane_exec::prefill_joint`]); a longer one gets a
+    /// lower mean time to first token alone. Such a prompt never runs an NPU trunk pair (the
+    /// planner pairs only two chunks or more), so a loaded trunk does not change its singleton
+    /// program.
+    fn joint_prompt_rows(&self, gpus: &Gpus) -> usize {
+        let gfx1151 = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch_caps.is_gfx1151());
+        joint_prompt_rows_for(
+            gfx1151,
+            self.config.profile.is_flash_next(),
+            self.admit(gpus).is_ok(),
+            self.lane_topology() == "single",
+            self.lanes().is_some_and(|store| store.spec().is_none()),
+            self.dflash_windows(),
+            self.spec_chunk_rows(),
+        )
+    }
+
+    /// Each prompt admitted into a free lane, then the prompts in waves of at most the chunk
+    /// rows; each lane is mapped ahead for its decode rows. A refused admission frees the lanes
+    /// taken so far; a failed wave frees them too and reports a transfer failure.
+    fn prefill_joint(
+        &mut self,
+        gpus: &mut Gpus,
+        prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<Vec<f32>>, LaneTransferError> {
+        let most = self.joint_prompt_rows(gpus);
+        if prompts
+            .iter()
+            .any(|(_, prompt, _)| !(1..=most).contains(&prompt.len()))
+        {
+            return Err(format!("a joint prompt must have 1..={most} rows").into());
+        }
+        let rows = self.spec_chunk_rows().unwrap_or(0);
+        if self.free_lanes() < prompts.len() {
+            return Err("no free lane for every joint prompt".into());
+        }
+        let gpu = device(gpus)?;
+        let mut admitted = Vec::with_capacity(prompts.len());
+        for &(tag, prompt, _) in prompts {
+            let epoch = lane_epoch(tag);
+            if let Err(error) = self.admit_lane(gpu, epoch, prompt.to_vec()) {
+                for epoch in &admitted {
+                    let _ = self.release_lane(epoch);
+                }
+                return Err(LaneTransferError::Refused(format!(
+                    "joint prompt lane: {error}"
+                )));
+            }
+            admitted.push(epoch);
+        }
+        let mut out = Vec::with_capacity(prompts.len());
+        let mut start = 0;
+        while start < prompts.len() {
+            let mut end = start;
+            let mut total = 0;
+            while end < prompts.len() && total + prompts[end].1.len() <= rows {
+                total += prompts[end].1.len();
+                end += 1;
+            }
+            let wave: Vec<(RequestEpoch, &[u32])> = prompts[start..end]
+                .iter()
+                .map(|&(tag, prompt, _)| (lane_epoch(tag), prompt))
+                .collect();
+            match crate::lane_exec::prefill_joint(self, gpu, &wave) {
+                Ok(rows) => out.extend(rows),
+                Err(error) => {
+                    for epoch in &admitted {
+                        let _ = self.release_lane(epoch);
+                    }
+                    return Err(LaneTransferError::Transferred(format!(
+                        "joint prefill: {error}"
+                    )));
+                }
+            }
+            start = end;
+        }
+        for &(tag, _, remaining) in prompts {
+            if remaining > 0 {
+                self.lane_executor()
+                    .map_err(|error| lane_error(true, error))?
+                    .map_ahead_decode(gpu, &lane_epoch(tag), remaining);
+            }
+        }
+        Ok(out)
     }
 
     fn windows(&self) -> bool {
@@ -1103,12 +1204,34 @@ fn unrun_seed(window: bool, at: usize, seed: Option<u32>, tokens: &[u32]) -> Opt
     (window && at + 1 == tokens.len() && seed == Some(last)).then_some(last)
 }
 
+/// Pure admission and row ceiling for [`Qwen4Bundle::joint_prompt_rows`]: only
+/// a Single gfx1151 Flash-Next AR store whose mesh admission succeeds joins,
+/// capped at [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] and the forward chunk.
+fn joint_prompt_rows_for(
+    gfx1151: bool,
+    flash_next: bool,
+    admit_ok: bool,
+    single_topology: bool,
+    ar_lanes: bool,
+    dflash_windows: bool,
+    chunk_rows: Option<usize>,
+) -> usize {
+    if gfx1151 && flash_next && admit_ok && single_topology && ar_lanes && !dflash_windows {
+        chunk_rows
+            .unwrap_or(0)
+            .min(crate::lane_exec::JOINT_PROMPT_MAX_ROWS)
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{engine_profile, unrun_seed};
+    use super::{engine_profile, joint_prompt_rows_for, unrun_seed};
     use crate::config::{
         compact_test_config, Qwen4Config, Qwen4EquationSource, Qwen4Profile, Qwen4SyntheticProfile,
     };
+    use crate::lane_exec::JOINT_PROMPT_MAX_ROWS;
 
     /// HIPF-869/HIPF-843: the engine runs every Flash-Next profile (with MTP,
     /// AR-only, stock-FP8 MTP) on both routes, and Qwen4-35B-A3B on the AR
@@ -1153,5 +1276,46 @@ mod tests {
         assert_eq!(unrun_seed(false, 2, Some(3), &tokens), None);
         assert_eq!(unrun_seed(true, 2, Some(9), &tokens), None);
         assert_eq!(unrun_seed(true, 1, Some(2), &tokens), None);
+    }
+
+    #[test]
+    fn joint_prompt_rows_enforces_gates_and_ceiling() {
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, true, false, Some(4096)),
+            JOINT_PROMPT_MAX_ROWS
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, true, false, Some(128)),
+            128
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, true, false, None),
+            0
+        );
+        // Each admission gate must refuse joint prefill when violated.
+        assert_eq!(
+            joint_prompt_rows_for(false, true, true, true, true, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, false, true, true, true, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, false, true, true, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, false, true, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, false, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, true, true, Some(4096)),
+            0
+        );
     }
 }
