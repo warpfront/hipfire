@@ -28,7 +28,7 @@ pub const RANK_HEAD_SYMBOLS: [&str; 4] = [
     "rank_head_topk_merge_f32",
 ];
 /// Candidates per row: the size of the approximate top set that is rescored exactly.
-pub const RANK_HEAD_CANDIDATES: usize = 2048;
+pub const RANK_HEAD_CANDIDATES: usize = 4096;
 /// Row slices of the selection kernels (blocks per row).
 pub const RANK_HEAD_SLICES: usize = 32;
 /// Hidden width of the rescore kernel (the Qwen4-35B-A3B head).
@@ -266,6 +266,9 @@ mod tests {
     fn row_scratch_holds_the_state_words_and_three_histograms() {
         assert_eq!(RANK_HEAD_ROW_WORDS, 8 + 3 * 2048);
         assert!(RANK_HEAD_CANDIDATES % 8 == 0);
+        // The merge kernel holds RK_MERGE_BLOCK (256) x RK_MERGE_ITEMS (16) candidates per row.
+        assert!(RANK_HEAD_CANDIDATES <= 256 * 16);
+        assert!(RANK_HEAD_SRC.contains("#define RK_MERGE_ITEMS 16"));
         assert!(RANK_HEAD_SRC.contains("#define RK_BINS 2048"));
         for symbol in RANK_HEAD_SYMBOLS {
             assert!(RANK_HEAD_SRC.contains(symbol), "{symbol}");

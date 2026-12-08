@@ -8,7 +8,7 @@
 //! - `rank_head_select`: each row's candidate SET is the N largest entries by (key desc, index
 //!   asc) of the order-preserving float key (NaN lowest), for continuous, BF16-valued (ties),
 //!   five-level (ties everywhere), constant and NaN-planted rows, vocabularies 248,320 / 100,003
-//!   / 2,100, rows 1..=7;
+//!   / 4,200, rows 1..=7;
 //! - `rank_head_rescore`: every candidate's value is BIT-identical to the dense MQ6G256V2 dot
 //!   (the `gemm_mq6g256v2_f32_rows_split_*` arithmetic: fma weights, x1*w1 then fma x0, x2..x7,
 //!   four group streams, (a0+a1)+(a2+a3), shfl_down 16..1) computed on the host;

@@ -10,7 +10,7 @@
 // The selector reads the per-row top-K of the target head's logits over the draft rows.
 // A ranked head replaces the dense MQ6 GEMM with four steps:
 //   1. an MQ2 copy of the head ranks the whole vocabulary (the gfx12 WMMA MQ2 projection, not here);
-//   2. `rank_head_select_pass` x3 + `rank_head_select_collect`: the exact top-N (N = 2048) rows of
+//   2. `rank_head_select_pass` x3 + `rank_head_select_collect`: the exact top-N (N = 4096) rows of
 //      each approximate logits row, as a SET of token ids (radix select on the order-preserving
 //      key of the F32 bits; ties at the threshold resolve to the lowest token ids, so the set is
 //      deterministic; the order of the ids inside the list is not);
@@ -283,7 +283,7 @@ __device__ __forceinline__ bool rk_better(float va, int ia, float vb, int ib) {
 // `topk_values_regrid_f32`: K sorted values and ids, or top_idx[b*K] = -1 when any of the
 // leading K+1 values (padded with -inf) is not strictly larger than its successor.
 #define RK_MERGE_BLOCK 256
-#define RK_MERGE_ITEMS 8
+#define RK_MERGE_ITEMS 16
 #define RK_KP 17
 extern "C" __launch_bounds__(RK_MERGE_BLOCK)
 __global__ void rank_head_topk_merge_f32(
