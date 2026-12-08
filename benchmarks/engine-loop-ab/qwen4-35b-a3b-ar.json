@@ -7,5 +7,19 @@
     "mtp_mode": "off"
   },
   "max_tokens": 64,
-  "expect_engine": true
+  "expect_engine": true,
+  "conc": {
+    "k": "1,2,4",
+    "workloads": ["stateless", "multiturn"],
+    "runs": 3,
+    "arms": [
+      ["legacy", "noslots"],
+      ["engine", "batch"],
+      ["legacy", "batch"]
+    ],
+    "ref": ["legacy", "noslots"],
+    "target": ["legacy", "batch"],
+    "require_overlap": true,
+    "args": ["--num-prompts", "16", "--max-tokens", "128", "--max-seq", "16384", "--spec", "off"]
+  }
 }

@@ -2455,12 +2455,15 @@ impl Qwen4LaneStore {
         copy: Option<LaneCopyConfig>,
         external_rows: usize,
     ) -> Result<Self, String> {
-        if !bundle.config.profile.is_flash_next() {
-            return Err(format!(
-                "lane store: lanes run only the Flash-Next profile, not {}",
-                bundle.config.profile.id()
-            ));
-        }
+        crate::gpu_forward_lanes::admit_lane_profile(
+            &bundle.config.profile,
+            &gpu.arch,
+            lane_topology(bundle),
+            spec.as_ref(),
+            copy.is_some(),
+            external_rows,
+        )
+        .map_err(|error| format!("lane store: {error}"))?;
         if max_lanes == 0 || max_lanes > MAX_LANES {
             return Err(format!(
                 "lane store: max_lanes {max_lanes} outside 1..={MAX_LANES}"

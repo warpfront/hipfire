@@ -106,7 +106,7 @@
 //! scope emits exactly the operations it always did.
 
 use crate::bundle::Qwen4Bundle;
-use crate::config::LayerType;
+use crate::config::{LayerType, Qwen4Profile};
 use crate::gpu_forward::ep_wave::{
     ep_wave_expected_moe_calls, ep_wave_joint_for_lanes, ep_wave_layer_moe, ep_wave_partial_mask,
     ep_wave_policy_for, ep_wave_refusal, ep_wave_route, ep_wave_scope_rows, ep_wave_tile_exchange,
@@ -444,6 +444,64 @@ pub enum LaneTopology {
     Single,
     Pp,
     Ep,
+}
+
+/// The 35B lane recipe is evidenced on this arch only (HIPF-924 G0 and lane
+/// gate on gfx1151); other archs have no receipt yet.
+const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151"];
+
+/// Profile admission of [`crate::lane::Qwen4LaneStore::new`]. The store is
+/// the one place lanes are built, so it guards both loop drivers (engine and
+/// legacy VMM batch).
+///
+/// - Flash-Next profiles run every lane route (AR, native MTP, external verify,
+///   single-card, PP and EP) on every arch.
+/// - Qwen4-35B-A3B runs single-card AR lanes on gfx1151 only: other archs,
+///   native MTP lanes (`spec` or `copy`), external-verify lanes and PP / EP
+///   topologies are refused with a stated reason until evidenced.
+/// - Synthetic profiles never run lanes.
+pub(crate) fn admit_lane_profile(
+    profile: &Qwen4Profile,
+    arch: &str,
+    topology: LaneTopology,
+    spec: Option<&crate::lane::LaneSpecConfig>,
+    copy: bool,
+    external_rows: usize,
+) -> Result<(), String> {
+    if profile.is_flash_next() {
+        return Ok(());
+    }
+    if profile.is_moe_35b() {
+        if !MOE_35B_LANE_ARCHS.contains(&arch) {
+            return Err(format!(
+                "{} lanes run only on {MOE_35B_LANE_ARCHS:?}, not {arch} (no lane receipt)",
+                profile.id()
+            ));
+        }
+        if topology != LaneTopology::Single {
+            return Err(format!(
+                "{} lanes run only the single-card topology, not {topology:?}",
+                profile.id()
+            ));
+        }
+        if spec.is_some() || copy {
+            return Err(format!(
+                "{} lanes run the AR route only (native MTP lanes are not admitted)",
+                profile.id()
+            ));
+        }
+        if external_rows > 0 {
+            return Err(format!(
+                "{} lanes run the AR route only (external-verify lanes are not admitted)",
+                profile.id()
+            ));
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "lanes run only the Flash-Next and Qwen4-35B-A3B profiles, not {}",
+        profile.id()
+    ))
 }
 
 /// How the step's routed experts are bound.
@@ -3021,14 +3079,8 @@ fn forward_lanes_scoped(
         }
         _ => {}
     }
-    // Lanes are the Flash-Next route: the stage policy, row sharing and
-    // decode copies are evidenced for its recipe only.
-    if !bundle.config.profile.is_flash_next() {
-        return Err(invalid(format!(
-            "lane steps run only the Flash-Next profile, not {}",
-            bundle.config.profile.id()
-        )));
-    }
+    // Profile admission is the lane store's (`admit_lane_profile`): a step
+    // only runs lanes of an admitted store.
     // An automatic-default D2 split executes only on a non-prefill lane step.
     fwd.ensure_cpu_splice_eager(gpu, !out.prefill())?;
     let cpu_splice = fwd.has_cpu_deferred_experts();
@@ -3567,7 +3619,8 @@ fn forward_lanes_scoped(
     }
     // PLE rows (input band only): one fetch of every lane's ids (each hashed
     // from its own history), started now so it overlaps the program build.
-    // The lane route is Flash-Next-only, which always carries PLE.
+    // Every admitted lane profile carries PLE (Flash-Next sidecar or table
+    // rows, Qwen4-35B-A3B embedded shard rows).
     let mut ple = if band_scope.input {
         let ple_owner = bundle
             .ple
@@ -4546,7 +4599,7 @@ fn forward_lanes_scoped(
                             // prefill wave seals at its routed rows so a 1-row
                             // lane takes the prefill MoE under the profile.
                             let Qwen4FfnBinding::Moe(moe) = descs[layer - band_first].ffn else {
-                                return Err(invalid("lane steps run only the Flash-Next MoE FFN"));
+                                return Err(invalid("lane steps run only a MoE FFN"));
                             };
                             // The D2 executor is bound only on a non-prefill
                             // step over a whole narrow window (see
@@ -8686,6 +8739,83 @@ mod tests {
                 !d.hc_all && !d.all_stages && !d.moe_all,
                 "{groups:?}: {d:?}"
             );
+        }
+    }
+
+    /// HIPF-924: Flash-Next profiles run every lane route on every arch;
+    /// Qwen4-35B-A3B runs single-card AR lanes on gfx1151 only and refuses
+    /// other archs, MTP, copy, external-verify, PP and EP with a stated reason;
+    /// synthetic profiles never run lanes.
+    #[test]
+    fn lane_profile_admission_guards_35b_to_gfx1151_single_card_ar() {
+        use crate::config::{Qwen4EquationSource, Qwen4SyntheticProfile};
+        use crate::lane::LaneSpecConfig;
+        let mtp = LaneSpecConfig {
+            k: 3,
+            end_of_turn: None,
+            spec_lanes: None,
+        };
+        let topologies = [LaneTopology::Single, LaneTopology::Pp, LaneTopology::Ep];
+        // (spec, copy, external_rows): every route a store can be built for.
+        let routes = [
+            (None, false, 0),
+            (Some(&mtp), false, 0),
+            (None, true, 0),
+            (None, false, 8),
+        ];
+        for profile in [
+            Qwen4Profile::FlashNext,
+            Qwen4Profile::FlashNextArOnly,
+            Qwen4Profile::FlashNextStockMtp,
+        ] {
+            for arch in ["gfx1151", "gfx1201", "gfx1100"] {
+                for &topology in &topologies {
+                    for (spec, copy, ext) in routes {
+                        assert_eq!(
+                            admit_lane_profile(&profile, arch, topology, spec, copy, ext),
+                            Ok(()),
+                            "{profile:?} {arch} {topology:?} {spec:?} copy={copy} ext={ext}"
+                        );
+                    }
+                }
+            }
+        }
+        let moe = Qwen4Profile::Moe35bA3b;
+        let refused = |arch, topology, spec, copy, ext, why: &str| {
+            let err = admit_lane_profile(&moe, arch, topology, spec, copy, ext)
+                .expect_err("35B route refused");
+            assert!(err.contains(moe.id()) && err.contains(why), "{err}");
+        };
+        assert_eq!(
+            admit_lane_profile(&moe, "gfx1151", LaneTopology::Single, None, false, 0),
+            Ok(())
+        );
+        for arch in ["gfx1201", "gfx1150", "gfx1152", "gfx1100"] {
+            refused(arch, LaneTopology::Single, None, false, 0, arch);
+        }
+        for topology in [LaneTopology::Pp, LaneTopology::Ep] {
+            refused("gfx1151", topology, None, false, 0, "single-card");
+        }
+        refused("gfx1151", LaneTopology::Single, Some(&mtp), false, 0, "MTP");
+        refused("gfx1151", LaneTopology::Single, None, true, 0, "MTP");
+        refused(
+            "gfx1151",
+            LaneTopology::Single,
+            None,
+            false,
+            8,
+            "external-verify",
+        );
+        let synthetic = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
+            id: "dev".into(),
+            equation_source: Qwen4EquationSource::PinnedUpstream,
+        });
+        for &topology in &topologies {
+            for (spec, copy, ext) in routes {
+                let err = admit_lane_profile(&synthetic, "gfx1151", topology, spec, copy, ext)
+                    .expect_err("synthetic profile refused");
+                assert!(err.contains(synthetic.id()), "{err}");
+            }
         }
     }
 }
