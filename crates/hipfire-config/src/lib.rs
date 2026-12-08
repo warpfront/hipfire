@@ -12593,7 +12593,8 @@ mod tests {
         const ENV: &str = "HIPFIRE_QWEN4_DFLASH2_RANK_HEAD";
         assert!(is_developer_key(KEY));
         assert!(is_typed_bool_developer_key(KEY));
-        // Unset is None, which the Qwen4 DFlash2 target reads as off (the dense head).
+        // Unset is None, which the Qwen4 DFlash2 target reads as on (the ranked head, exact
+        // gfx1201); `false` opts out to the dense head.
         assert_eq!(typed_developer_bool_value(ENV, None), None);
         assert_eq!(developer_env_for_key(KEY).as_deref(), Some(ENV));
         for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {

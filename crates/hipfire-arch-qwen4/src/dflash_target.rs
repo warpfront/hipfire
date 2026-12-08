@@ -68,10 +68,11 @@ impl Qwen4DflashTarget {
 
 /// Whether the Qwen4 DFlash2 draft head ranks the vocabulary with an MQ2 copy of the target head
 /// and rescores the candidates exactly (`developer.qwen4_dflash2_rank_head`, env
-/// `HIPFIRE_QWEN4_DFLASH2_RANK_HEAD`; default off).
+/// `HIPFIRE_QWEN4_DFLASH2_RANK_HEAD`). Default on; `0`/`false` opts out. The arch gate (exact
+/// gfx1201) is `Gpu::rank_head_enabled`.
 fn rank_head_requested() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_typed_bool("HIPFIRE_QWEN4_DFLASH2_RANK_HEAD") == Some(true)
+        hipfire_config::developer_typed_bool("HIPFIRE_QWEN4_DFLASH2_RANK_HEAD") != Some(false)
     });
     *ON
 }
@@ -451,9 +452,9 @@ impl Qwen4Bundle {
         Ok(logits)
     }
 
-    /// Whether the ranked draft head applies to this target on this device: the typed key is on
-    /// (or `force`, the lab oracle), exact gfx1201, the Qwen4-35B-A3B head (hidden 2048,
-    /// MQ6G256V2 rows of the vocabulary's width) and no open Redline recording.
+    /// Whether the ranked draft head applies to this target on this device: the typed key is not
+    /// `false` (default on; `force` is the lab oracle), exact gfx1201, the Qwen4-35B-A3B head
+    /// (hidden 2048, MQ6G256V2 rows of the vocabulary's width) and no open Redline recording.
     fn rank_head_applies(&self, gpu: &Gpu, force: bool) -> bool {
         use rdna_compute::rank_head::{RANK_HEAD_CANDIDATES, RANK_HEAD_HIDDEN};
         (force || rank_head_requested())

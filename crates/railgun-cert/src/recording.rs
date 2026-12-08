@@ -2090,7 +2090,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "dflash2-rank-head-eager-only",
         predicates: &[IsRecording],
-        condition: "Gpu::rank_head_enabled is is_gfx1201() && !replay.is_recording() (rdna-compute/src/rank_head.rs): the Qwen4 DFlash2 ranked draft head (developer key developer.qwen4_dflash2_rank_head, default off) applies only while no Redline recording is open",
+        condition: "Gpu::rank_head_enabled is is_gfx1201() && !replay.is_recording() (rdna-compute/src/rank_head.rs): the Qwen4 DFlash2 ranked draft head (default on, opt-out developer key developer.qwen4_dflash2_rank_head = false) applies only while no Redline recording is open",
         effect: KernelSelection,
         switches: "no recording open: the ranked draft head (gfx12 WMMA MQ2 ranking GEMM, rank_head_select_pass/collect, rank_head_rescore_mq6g256v2_k2048, rank_head_topk_merge_f32) replaces the dense MQ6 draft head; a recording open: the dense head",
         kernels: &[
