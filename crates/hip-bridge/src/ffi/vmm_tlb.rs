@@ -343,6 +343,7 @@ mod tests {
         assert_eq!(halo_sdma, AutoPolicy::EveryMapSdma);
         assert!(halo_sdma.should_poke(false));
         assert!(halo_sdma.should_poke(true));
+        assert!(halo_sdma.log_reason().is_some());
 
         // Large-BAR discrete RDNA3/4 stay reuse-only; small-BAR / SDMA pokes every map.
         for arch in ["gfx1100", "gfx1200", "gfx1201"] {
@@ -350,11 +351,13 @@ mod tests {
             assert_eq!(cpu, AutoPolicy::ReuseOnly);
             assert!(!cpu.should_poke(false));
             assert!(cpu.should_poke(true));
+            assert!(cpu.log_reason().is_some());
 
             let sdma = AutoPolicy::resolve(arch, true);
             assert_eq!(sdma, AutoPolicy::EveryMapSdma);
             assert!(sdma.should_poke(false));
             assert!(sdma.should_poke(true));
+            assert!(sdma.log_reason().is_some());
         }
 
         // Uncovered archs stay off in auto mode regardless of SDMA state.

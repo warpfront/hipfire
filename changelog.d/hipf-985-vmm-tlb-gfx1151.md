@@ -11,5 +11,6 @@
   pokes after every VMM map on `gfx1151` under the in-tree driver (~153 us per
   map idle, ~181 us under active memset load). Large-BAR discrete cards
   (`gfx1100`, `gfx1200`, `gfx1201`) keep reuse-only behavior, and `amdgpu-dkms`
-  is unchanged. Also strengthen `vmm_va_reuse_reads_back_its_own_pages_hw` so
-  it verifies handle 0 through a fresh VA.
+  is unchanged. Also strengthen `vmm_va_reuse_reads_back_its_own_pages_hw` to
+  pre-create three handles before the reuse loop and verify handle 0 through a
+  fresh VA, so `HIPFIRE_VMM_TLB_POKE=0` fails on `gfx1151`.

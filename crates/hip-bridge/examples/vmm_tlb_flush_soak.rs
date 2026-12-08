@@ -7,9 +7,9 @@
 //! queues a device memset over the mapped prefix straight after each map, so
 //! GPU work touches freshly mapped pages with no host delay. Every map is at a
 //! fresh VA, so this exercises the fresh-map race of SDMA-written page tables
-//! (reported as page faults on a USB4-attached gfx1201); on a large-BAR card
-//! the default poke stays off here and the soak passes either way. The VA-reuse
-//! defect is `vmm::tests::vmm_va_reuse_reads_back_its_own_pages_hw`.
+//! (reported as page faults on a USB4-attached gfx1201); on a large-BAR
+//! discrete card the default poke stays off here and the soak passes either
+//! way. The VA-reuse defect is `vmm::tests::vmm_va_reuse_reads_back_its_own_pages_hw`.
 //!
 //!   HIPFIRE_VMM_SMOKE_DEVICE=1 cargo run --release -p hip-bridge --features lab --example vmm_tlb_flush_soak -- [CHUNK_BYTES] [CHUNKS] [ROUNDS] [TOUCH]
 //!   HIPFIRE_VMM_TLB_POKE=0 ...   # never poke; =1 pokes after every map
