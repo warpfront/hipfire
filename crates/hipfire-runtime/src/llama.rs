@@ -3268,6 +3268,972 @@ fn forward_prefill_chunk(
     Ok(())
 }
 
+/// Explicit dtype allowlist for [`forward_lane_rows`]: only formats with an
+/// implemented batched projection and rotation arm are admitted.
+pub fn llama_lane_dtype_supported(dt: DType, arch: &str) -> bool {
+    match dt {
+        DType::HFQ4G256
+        | DType::MQ4G256
+        | DType::HFQ4G128
+        | DType::HFQ6G256
+        | DType::MQ6G256
+        | DType::MQ3G256
+        | DType::HFP4G32
+        | DType::MFP4G32
+        | DType::Q8_0 => is_batchable_la(dt, arch),
+        DType::MQ4G256V2 => mqv2_wmma_batchable(dt, arch),
+        _ => false,
+    }
+}
+
+/// Pure per-layer eligibility check for [`forward_lane_rows`]: every projection
+/// must be in [`llama_lane_dtype_supported`], grouped projections `(wq, wk, wv)`
+/// and `(w_gate, w_up)` must have uniform dtypes, and QKV / FFN inputs must not
+/// carry AWQ sidecars (since `fused_rmsnorm_rotate_mq_batched` has no AWQ scale).
+#[allow(clippy::too_many_arguments)]
+pub fn llama_lane_layer_eligible(
+    wq: DType,
+    wk: DType,
+    wv: DType,
+    wo: DType,
+    w_gate: DType,
+    w_up: DType,
+    w_down: DType,
+    qkv_has_awq: bool,
+    ffn_has_awq: bool,
+    arch: &str,
+) -> bool {
+    wq == wk
+        && wq == wv
+        && w_gate == w_up
+        && !qkv_has_awq
+        && !ffn_has_awq
+        && llama_lane_dtype_supported(wq, arch)
+        && llama_lane_dtype_supported(wo, arch)
+        && llama_lane_dtype_supported(w_gate, arch)
+        && llama_lane_dtype_supported(w_down, arch)
+}
+
+/// Whether this LLaMA load can run the batched multi-lane decode forward
+/// ([`forward_lane_rows`]): Q8 KV and supported, uniform-group layer projections.
+pub fn llama_lane_rows_eligible(gpu: &Gpu, weights: &LlamaWeights, kv_cache: &KvCache) -> bool {
+    let arch = gpu.arch.as_str();
+    kv_cache.quant_q8
+        && !weights.layers.is_empty()
+        && weights.layers.iter().all(|l| {
+            let qkv_has_awq =
+                l.wq.awq_scale.is_some() || l.wk.awq_scale.is_some() || l.wv.awq_scale.is_some();
+            let ffn_has_awq = l.w_gate.awq_scale.is_some() || l.w_up.awq_scale.is_some();
+            llama_lane_layer_eligible(
+                l.wq.gpu_dtype,
+                l.wk.gpu_dtype,
+                l.wv.gpu_dtype,
+                l.wo.gpu_dtype,
+                l.w_gate.gpu_dtype,
+                l.w_up.gpu_dtype,
+                l.w_down.gpu_dtype,
+                qkv_has_awq,
+                ffn_has_awq,
+                arch,
+            )
+        })
+}
+
+/// Whether the LM head weight format supports [`weight_gemm`] batched execution.
+pub fn llama_output_batchable(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::Q8_0
+            | DType::HFQ4G256
+            | DType::HFQ4G128
+            | DType::MQ4G256
+            | DType::MQ4G256V2
+            | DType::MQ6G256
+            | DType::HFQ6G256
+            | DType::MQ3G256
+    )
+}
+
+/// One decode epoch over `n = tokens.len()` active LLaMA lanes in one forward
+/// pass (weights read once per epoch). Each row `r` runs `tokens[r]` at
+/// `positions[r]` against lane `row_lanes[r]` in the lane-major Q8 KV `arena`
+/// (`lane_capacity` rows per lane). Returns per-row `DecodeOut` in input order.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_lane_rows(
+    gpu: &mut Gpu,
+    weights: &LlamaWeights,
+    config: &LlamaConfig,
+    tokens: &[u32],
+    positions: &[usize],
+    row_lanes: &[usize],
+    lane_capacity: usize,
+    arena: &mut KvCache,
+    lane_views: &[&KvCache],
+    s: &ForwardScratch,
+    pbs: &PrefillBatchScratch,
+    row_lane_buf: &GpuTensor,
+    logits_batch: Option<&GpuTensor>,
+    top1_buf: &GpuTensor,
+    want_logits: &[bool],
+) -> HipResult<Vec<crate::mesh_family::DecodeOut>> {
+    use crate::mesh_family::DecodeOut;
+    let n = tokens.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if n != positions.len() || n != row_lanes.len() || n != want_logits.len() {
+        return Err(hip_bridge::HipError::new(
+            0,
+            "llama forward_lane_rows: mismatched row slice lengths",
+        ));
+    }
+    if n > pbs.max_batch || n > 64 {
+        return Err(hip_bridge::HipError::new(
+            0,
+            &format!(
+                "llama forward_lane_rows: batch {n} exceeds limit {}",
+                pbs.max_batch.min(64)
+            ),
+        ));
+    }
+    for (r, (&tok, (&pos, &lane))) in tokens
+        .iter()
+        .zip(positions.iter().zip(row_lanes.iter()))
+        .enumerate()
+    {
+        if (tok as usize) >= config.vocab_size {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "llama forward_lane_rows: row {r} token {tok} >= vocab_size {}",
+                    config.vocab_size
+                ),
+            ));
+        }
+        if pos >= lane_capacity {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "llama forward_lane_rows: row {r} position {pos} >= lane_capacity {lane_capacity}"
+                ),
+            ));
+        }
+        if lane >= lane_views.len() {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "llama forward_lane_rows: row {r} lane {lane} >= lane_views {}",
+                    lane_views.len()
+                ),
+            ));
+        }
+    }
+
+    let dim = config.dim;
+    let hidden_dim = config.hidden_dim;
+    let dim_row_bytes = dim * 4;
+    let q8_wmma_arch = gpu.arch_caps.has_wmma();
+    let any_mq = weights.layers.iter().any(|l| {
+        [
+            l.wq.gpu_dtype,
+            l.wo.gpu_dtype,
+            l.w_gate.gpu_dtype,
+            l.w_down.gpu_dtype,
+        ]
+        .iter()
+        .any(|dt| {
+            matches!(
+                dt,
+                DType::MQ4G256
+                    | DType::MQ4G256V2
+                    | DType::MQ6G256
+                    | DType::MQ3G256
+                    | DType::MFP4G32
+            )
+        })
+    });
+    if any_mq {
+        gpu.ensure_mq_signs()?;
+    }
+
+    // 1. Embed N tokens into pbs.x_batch.
+    if matches!(
+        weights.embd_format,
+        EmbeddingFormat::HFQ4G256 | EmbeddingFormat::HFQ4G128 | EmbeddingFormat::Q8_0
+    ) {
+        let tokens_host: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let tokens_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(tokens_host.as_ptr() as *const u8, n * 4) };
+        gpu.hip.memcpy_htod(&pbs.tokens.buf, tokens_bytes)?;
+        match weights.embd_format {
+            EmbeddingFormat::HFQ4G256 => gpu.embedding_lookup_hfq4g256_batched(
+                &weights.token_embd,
+                &pbs.x_batch,
+                &pbs.tokens,
+                n,
+                dim,
+            )?,
+            EmbeddingFormat::HFQ4G128 => gpu.embedding_lookup_hfq4g128_batched(
+                &weights.token_embd,
+                &pbs.x_batch,
+                &pbs.tokens,
+                n,
+                dim,
+            )?,
+            EmbeddingFormat::Q8_0 => gpu.embedding_lookup_q8_batched(
+                &weights.token_embd,
+                &pbs.x_batch,
+                &pbs.tokens,
+                n,
+                dim,
+            )?,
+            _ => unreachable!(),
+        }
+    } else {
+        for (i, &tok) in tokens.iter().enumerate() {
+            match weights.embd_format {
+                EmbeddingFormat::Q4K => {
+                    gpu.embedding_lookup_q4k(&weights.token_embd, &s.x, tok, dim)?
+                }
+                EmbeddingFormat::F32 => {
+                    gpu.embedding_lookup(&weights.token_embd, &s.x, tok, dim)?
+                }
+                EmbeddingFormat::Ggml(dtype) => {
+                    gpu.ggml_embedding_lookup(dtype, &weights.token_embd, &s.x, tok, dim)?
+                }
+                EmbeddingFormat::HFQ4G256 | EmbeddingFormat::HFQ4G128 | EmbeddingFormat::Q8_0 => {
+                    unreachable!()
+                }
+            }
+            gpu.hip.memcpy_dtod_at(
+                &pbs.x_batch.buf,
+                i * dim_row_bytes,
+                &s.x.buf,
+                0,
+                dim_row_bytes,
+            )?;
+        }
+    }
+
+    // 1b. Upload per-row positions and lane indices as i32.
+    let pos_host: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+    let pos_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(pos_host.as_ptr() as *const u8, n * 4) };
+    gpu.hip.memcpy_htod(&pbs.positions.buf, pos_bytes)?;
+
+    let rl_host: Vec<i32> = row_lanes.iter().map(|&l| l as i32).collect();
+    let rl_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(rl_host.as_ptr() as *const u8, n * 4) };
+    gpu.hip.memcpy_htod(&row_lane_buf.buf, rl_bytes)?;
+
+    let active_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let max_ctx_len = positions.iter().copied().max().unwrap_or(0) + 1;
+    let use_independent_attn =
+        lane_capacity <= gpu.attention_q8_0_kv_independent_max_lane_capacity(config.head_dim);
+    let q_dim = config.n_heads * config.head_dim;
+
+    // 2. Per-layer batched projections + per-lane attention.
+    for layer_idx in 0..config.n_layers {
+        let layer = &weights.layers[layer_idx];
+        let qkv_is_mq = matches!(
+            layer.wq.gpu_dtype,
+            DType::MQ4G256 | DType::MQ4G256V2 | DType::MQ6G256 | DType::MQ3G256 | DType::MFP4G32
+        );
+        let qkv_is_mq4v2 = layer.wq.gpu_dtype == DType::MQ4G256V2;
+        let qkv_is_6bit = matches!(layer.wq.gpu_dtype, DType::MQ6G256 | DType::HFQ6G256);
+        let qkv_is_mq3 = matches!(layer.wq.gpu_dtype, DType::MQ3G256);
+        let qkv_is_fp4 = matches!(layer.wq.gpu_dtype, DType::HFP4G32 | DType::MFP4G32);
+        let qkv_is_q8 = matches!(layer.wq.gpu_dtype, DType::Q8_0);
+        let qkv_is_hfq4g128 = matches!(layer.wq.gpu_dtype, DType::HFQ4G128);
+
+        if qkv_is_mq {
+            gpu.fused_rmsnorm_rotate_mq_batched(
+                &pbs.x_batch,
+                &layer.attn_norm,
+                &pbs.x_rot_batch,
+                dim,
+                config.norm_eps,
+                n,
+            )?;
+        } else {
+            gpu.rmsnorm_batched(
+                &pbs.x_batch,
+                &layer.attn_norm,
+                &pbs.x_rot_batch,
+                n,
+                dim,
+                config.norm_eps,
+            )?;
+        }
+
+        if qkv_is_mq4v2 {
+            gpu.gemv_mq4g256v2_xbatch(
+                &layer.wq.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_q_batch,
+                layer.wq.m,
+                layer.wq.k,
+                n,
+            )?;
+            gpu.gemv_mq4g256v2_xbatch(
+                &layer.wk.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_k_batch,
+                layer.wk.m,
+                layer.wk.k,
+                n,
+            )?;
+            gpu.gemv_mq4g256v2_xbatch(
+                &layer.wv.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_v_batch,
+                layer.wv.m,
+                layer.wv.k,
+                n,
+            )?;
+        } else if qkv_is_hfq4g128 {
+            gpu.gemm_hfq4g128(
+                &layer.wq.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_q_batch,
+                layer.wq.m,
+                layer.wq.k,
+                n,
+            )?;
+            gpu.gemm_hfq4g128(
+                &layer.wk.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_k_batch,
+                layer.wk.m,
+                layer.wk.k,
+                n,
+            )?;
+            gpu.gemm_hfq4g128(
+                &layer.wv.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_v_batch,
+                layer.wv.m,
+                layer.wv.k,
+                n,
+            )?;
+        } else if qkv_is_6bit {
+            gpu.gemm_qkv_hfq6g256(
+                &layer.wq.buf,
+                &layer.wk.buf,
+                &layer.wv.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_q_batch,
+                &pbs.fa_k_batch,
+                &pbs.fa_v_batch,
+                layer.wq.m,
+                layer.wk.m,
+                layer.wv.m,
+                layer.wq.k,
+                n,
+            )?;
+        } else if qkv_is_q8 && q8_wmma_arch {
+            gpu.gemm_qkv_q8_0_wmma(
+                &layer.wq.buf,
+                &layer.wk.buf,
+                &layer.wv.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_q_batch,
+                &pbs.fa_k_batch,
+                &pbs.fa_v_batch,
+                layer.wq.m,
+                layer.wk.m,
+                layer.wv.m,
+                layer.wq.k,
+                n,
+            )?;
+        } else if qkv_is_q8 {
+            gpu.gemm_q8_0_batched_chunked(
+                &layer.wq.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_q_batch,
+                layer.wq.m,
+                layer.wq.k,
+                n,
+            )?;
+            gpu.gemm_q8_0_batched_chunked(
+                &layer.wk.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_k_batch,
+                layer.wk.m,
+                layer.wk.k,
+                n,
+            )?;
+            gpu.gemm_q8_0_batched_chunked(
+                &layer.wv.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_v_batch,
+                layer.wv.m,
+                layer.wv.k,
+                n,
+            )?;
+        } else if qkv_is_mq3 {
+            gpu.gemm_qkv_hfq3g256_wmma(
+                &layer.wq.buf,
+                &layer.wk.buf,
+                &layer.wv.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_q_batch,
+                &pbs.fa_k_batch,
+                &pbs.fa_v_batch,
+                layer.wq.m,
+                layer.wk.m,
+                layer.wv.m,
+                layer.wq.k,
+                n,
+            )?;
+        } else if qkv_is_fp4 {
+            gpu.gemm_qkv_hfp4g32(
+                &layer.wq.buf,
+                &layer.wk.buf,
+                &layer.wv.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_q_batch,
+                &pbs.fa_k_batch,
+                &pbs.fa_v_batch,
+                layer.wq.m,
+                layer.wk.m,
+                layer.wv.m,
+                layer.wq.k,
+                n,
+            )?;
+        } else {
+            gpu.gemm_qkv_hfq4g256(
+                &layer.wq.buf,
+                &layer.wk.buf,
+                &layer.wv.buf,
+                &pbs.x_rot_batch,
+                &pbs.fa_q_batch,
+                &pbs.fa_k_batch,
+                &pbs.fa_v_batch,
+                layer.wq.m,
+                layer.wk.m,
+                layer.wv.m,
+                layer.wq.k,
+                n,
+            )?;
+        }
+
+        if config.has_qk_norm {
+            if let Some(ref qn) = layer.q_norm {
+                gpu.rmsnorm_batched(
+                    &pbs.fa_q_batch,
+                    qn,
+                    &pbs.fa_q_batch,
+                    n * config.n_heads,
+                    config.head_dim,
+                    config.norm_eps,
+                )?;
+            }
+            if let Some(ref kn) = layer.k_norm {
+                gpu.rmsnorm_batched(
+                    &pbs.fa_k_batch,
+                    kn,
+                    &pbs.fa_k_batch,
+                    n * config.n_kv_heads,
+                    config.head_dim,
+                    config.norm_eps,
+                )?;
+            }
+        }
+
+        gpu.rope_batched_scaled_f32(
+            &pbs.fa_q_batch,
+            &pbs.fa_k_batch,
+            &pbs.positions,
+            config.n_heads,
+            config.n_kv_heads,
+            config.head_dim,
+            config.rope_freq_base,
+            n,
+            config.rope_llama3,
+        )?;
+
+        gpu.kv_cache_write_q8_0_independent_masked(
+            &arena.k_gpu[layer_idx],
+            &pbs.fa_k_batch,
+            &pbs.positions,
+            config.n_kv_heads,
+            config.head_dim,
+            n,
+            lane_capacity,
+            active_mask,
+            Some(row_lane_buf),
+        )?;
+        gpu.kv_cache_write_q8_0_independent_masked(
+            &arena.v_gpu[layer_idx],
+            &pbs.fa_v_batch,
+            &pbs.positions,
+            config.n_kv_heads,
+            config.head_dim,
+            n,
+            lane_capacity,
+            active_mask,
+            Some(row_lane_buf),
+        )?;
+
+        if use_independent_attn {
+            gpu.attention_q8_0_kv_independent_masked_windowed(
+                &pbs.fa_q_batch,
+                &arena.k_gpu[layer_idx],
+                &arena.v_gpu[layer_idx],
+                &pbs.fa_attn_out_batch,
+                &pbs.positions,
+                config.n_heads,
+                config.n_kv_heads,
+                config.head_dim,
+                lane_capacity,
+                max_ctx_len,
+                n,
+                active_mask,
+                0,
+                Some(row_lane_buf),
+            )?;
+        } else {
+            for r in 0..n {
+                let q_r = pbs.fa_q_batch.sub_offset(r * q_dim, q_dim);
+                let out_r = pbs.fa_attn_out_batch.sub_offset(r * q_dim, q_dim);
+                let pos_r = pbs.positions.sub_offset(r, 1);
+                let kv_r = &lane_views[row_lanes[r]];
+                gpu.attention_flash_q8_0_batched_masked(
+                    &q_r,
+                    &kv_r.k_gpu[layer_idx],
+                    &kv_r.v_gpu[layer_idx],
+                    &out_r,
+                    &pos_r,
+                    config.n_heads,
+                    config.n_kv_heads,
+                    config.head_dim,
+                    lane_capacity,
+                    positions[r] + 1,
+                    1,
+                    &pbs.flash_partials,
+                    None,
+                    0,
+                    0,
+                )?;
+            }
+        }
+
+        // wo + residual.
+        let wo_is_mq = matches!(
+            layer.wo.gpu_dtype,
+            DType::MQ4G256 | DType::MQ4G256V2 | DType::MQ6G256 | DType::MQ3G256 | DType::MFP4G32
+        );
+        let wo_is_mq4v2 = layer.wo.gpu_dtype == DType::MQ4G256V2;
+        let wo_is_6bit = matches!(layer.wo.gpu_dtype, DType::MQ6G256 | DType::HFQ6G256);
+        let wo_is_mq3 = matches!(layer.wo.gpu_dtype, DType::MQ3G256);
+        let wo_is_fp4 = matches!(layer.wo.gpu_dtype, DType::HFP4G32 | DType::MFP4G32);
+        let wo_is_q8 = matches!(layer.wo.gpu_dtype, DType::Q8_0);
+        let wo_is_hfq4g128 = matches!(layer.wo.gpu_dtype, DType::HFQ4G128);
+        let wo_input = if wo_is_mq {
+            rotate_x_mq_batched_for(
+                gpu,
+                &layer.wo,
+                &pbs.fa_attn_out_batch,
+                &pbs.fa_attn_out_rot_batch,
+                layer.wo.k,
+                n,
+            )?;
+            &pbs.fa_attn_out_rot_batch
+        } else {
+            &pbs.fa_attn_out_batch
+        };
+        if wo_is_mq4v2 {
+            gpu.gemv_mq4g256v2_xbatch_residual(
+                &layer.wo.buf,
+                wo_input,
+                &pbs.x_batch,
+                layer.wo.m,
+                layer.wo.k,
+                n,
+            )?;
+        } else if wo_is_hfq4g128 {
+            let projected = pbs.x_rot_batch.sub_offset(0, n * layer.wo.m);
+            gpu.gemm_hfq4g128(
+                &layer.wo.buf,
+                wo_input,
+                &projected,
+                layer.wo.m,
+                layer.wo.k,
+                n,
+            )?;
+            let x_n = pbs.x_batch.sub_offset(0, n * layer.wo.m);
+            gpu.add_inplace_f32(&x_n, &projected)?;
+        } else if wo_is_6bit {
+            gpu.gemm_hfq6g256_residual(
+                &layer.wo.buf,
+                wo_input,
+                &pbs.x_batch,
+                layer.wo.m,
+                layer.wo.k,
+                n,
+            )?;
+        } else if wo_is_q8 && q8_wmma_arch {
+            let x_n = pbs.x_batch.sub_offset(0, n * layer.wo.m);
+            gpu.gemm_q8_0_residual_wmma(&layer.wo.buf, wo_input, &x_n, layer.wo.m, layer.wo.k, n)?;
+        } else if wo_is_q8 {
+            let scratch = pbs.x_rot_batch.sub_offset(0, n * layer.wo.m);
+            gpu.gemm_q8_0_batched_chunked(
+                &layer.wo.buf,
+                wo_input,
+                &scratch,
+                layer.wo.m,
+                layer.wo.k,
+                n,
+            )?;
+            let x_n = pbs.x_batch.sub_offset(0, n * layer.wo.m);
+            gpu.add_inplace_f32(&x_n, &scratch)?;
+        } else if wo_is_mq3 {
+            gpu.gemm_hfq3g256_residual_wmma(
+                &layer.wo.buf,
+                wo_input,
+                &pbs.x_batch,
+                layer.wo.m,
+                layer.wo.k,
+                n,
+            )?;
+        } else if wo_is_fp4 {
+            gpu.gemm_hfp4g32_residual(
+                &layer.wo.buf,
+                wo_input,
+                &pbs.x_batch,
+                layer.wo.m,
+                layer.wo.k,
+                n,
+            )?;
+        } else {
+            gpu.gemm_hfq4g256_residual(
+                &layer.wo.buf,
+                wo_input,
+                &pbs.x_batch,
+                layer.wo.m,
+                layer.wo.k,
+                n,
+            )?;
+        }
+
+        // FFN.
+        let ffn_is_mq = matches!(
+            layer.w_gate.gpu_dtype,
+            DType::MQ4G256 | DType::MQ4G256V2 | DType::MQ6G256 | DType::MQ3G256 | DType::MFP4G32
+        );
+        let ffn_is_mq4v2 = layer.w_gate.gpu_dtype == DType::MQ4G256V2;
+        let ffn_is_6bit = matches!(layer.w_gate.gpu_dtype, DType::MQ6G256 | DType::HFQ6G256);
+        let ffn_is_mq3 = matches!(layer.w_gate.gpu_dtype, DType::MQ3G256);
+        let ffn_is_fp4 = matches!(layer.w_gate.gpu_dtype, DType::HFP4G32 | DType::MFP4G32);
+        let ffn_is_q8 = matches!(layer.w_gate.gpu_dtype, DType::Q8_0);
+        let ffn_is_hfq4g128 = matches!(layer.w_gate.gpu_dtype, DType::HFQ4G128);
+        if ffn_is_mq {
+            gpu.fused_rmsnorm_rotate_mq_batched(
+                &pbs.x_batch,
+                &layer.ffn_norm,
+                &pbs.x_rot_batch,
+                dim,
+                config.norm_eps,
+                n,
+            )?;
+        } else {
+            gpu.rmsnorm_batched(
+                &pbs.x_batch,
+                &layer.ffn_norm,
+                &pbs.x_rot_batch,
+                n,
+                dim,
+                config.norm_eps,
+            )?;
+        }
+        if ffn_is_mq4v2 {
+            gpu.gemv_mq4g256v2_xbatch(
+                &layer.w_gate.buf,
+                &pbs.x_rot_batch,
+                &pbs.gate_ffn_batch,
+                layer.w_gate.m,
+                layer.w_gate.k,
+                n,
+            )?;
+            gpu.gemv_mq4g256v2_xbatch(
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                &pbs.up_batch,
+                layer.w_up.m,
+                layer.w_up.k,
+                n,
+            )?;
+        } else if ffn_is_hfq4g128 {
+            gpu.gemm_hfq4g128(
+                &layer.w_gate.buf,
+                &pbs.x_rot_batch,
+                &pbs.gate_ffn_batch,
+                layer.w_gate.m,
+                layer.w_gate.k,
+                n,
+            )?;
+            gpu.gemm_hfq4g128(
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                &pbs.up_batch,
+                layer.w_up.m,
+                layer.w_up.k,
+                n,
+            )?;
+        } else if ffn_is_6bit {
+            gpu.gemm_gate_up_hfq6g256(
+                &layer.w_gate.buf,
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                &pbs.gate_ffn_batch,
+                &pbs.up_batch,
+                layer.w_gate.m,
+                layer.w_up.m,
+                layer.w_gate.k,
+                n,
+            )?;
+        } else if ffn_is_q8 && q8_wmma_arch {
+            gpu.gemm_gate_up_q8_0_wmma(
+                &layer.w_gate.buf,
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                &pbs.gate_ffn_batch,
+                &pbs.up_batch,
+                layer.w_gate.m,
+                layer.w_up.m,
+                layer.w_gate.k,
+                n,
+            )?;
+        } else if ffn_is_q8 {
+            gpu.gemm_q8_0_batched_chunked(
+                &layer.w_gate.buf,
+                &pbs.x_rot_batch,
+                &pbs.gate_ffn_batch,
+                layer.w_gate.m,
+                layer.w_gate.k,
+                n,
+            )?;
+            gpu.gemm_q8_0_batched_chunked(
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                &pbs.up_batch,
+                layer.w_up.m,
+                layer.w_up.k,
+                n,
+            )?;
+        } else if ffn_is_mq3 {
+            gpu.gemm_gate_up_hfq3g256_wmma(
+                &layer.w_gate.buf,
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                &pbs.gate_ffn_batch,
+                &pbs.up_batch,
+                layer.w_gate.m,
+                layer.w_up.m,
+                layer.w_gate.k,
+                n,
+            )?;
+        } else if ffn_is_fp4 {
+            gpu.gemm_gate_up_hfp4g32(
+                &layer.w_gate.buf,
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                &pbs.gate_ffn_batch,
+                &pbs.up_batch,
+                layer.w_gate.m,
+                layer.w_up.m,
+                layer.w_gate.k,
+                n,
+            )?;
+        } else {
+            gpu.gemm_gate_up_hfq4g256(
+                &layer.w_gate.buf,
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                &pbs.gate_ffn_batch,
+                &pbs.up_batch,
+                layer.w_gate.m,
+                layer.w_up.m,
+                layer.w_gate.k,
+                n,
+            )?;
+        }
+
+        let w_down_is_mq = matches!(
+            layer.w_down.gpu_dtype,
+            DType::MQ4G256 | DType::MQ4G256V2 | DType::MQ6G256 | DType::MQ3G256 | DType::MFP4G32
+        );
+        let w_down_is_mq4v2 = layer.w_down.gpu_dtype == DType::MQ4G256V2;
+        let w_down_is_6bit = matches!(layer.w_down.gpu_dtype, DType::MQ6G256 | DType::HFQ6G256);
+        let w_down_is_mq3 = matches!(layer.w_down.gpu_dtype, DType::MQ3G256);
+        let w_down_is_fp4 = matches!(layer.w_down.gpu_dtype, DType::HFP4G32 | DType::MFP4G32);
+        let w_down_is_q8 = matches!(layer.w_down.gpu_dtype, DType::Q8_0);
+        let w_down_is_hfq4g128 = matches!(layer.w_down.gpu_dtype, DType::HFQ4G128);
+        if w_down_is_mq {
+            fused_silu_mul_rotate_mq_batched_for(
+                gpu,
+                &layer.w_down,
+                &pbs.gate_ffn_batch,
+                &pbs.up_batch,
+                &pbs.ffn_hidden_batch,
+                hidden_dim,
+                n,
+            )?;
+        } else {
+            let gate_n = pbs.gate_ffn_batch.sub_offset(0, n * hidden_dim);
+            let up_n = pbs.up_batch.sub_offset(0, n * hidden_dim);
+            let hidden_n = pbs.ffn_hidden_batch.sub_offset(0, n * hidden_dim);
+            gpu.silu_mul_f32(&gate_n, &up_n, &hidden_n)?;
+        }
+        if w_down_is_mq4v2 {
+            gpu.gemv_mq4g256v2_xbatch_residual(
+                &layer.w_down.buf,
+                &pbs.ffn_hidden_batch,
+                &pbs.x_batch,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+            )?;
+        } else if w_down_is_hfq4g128 {
+            let projected = pbs.gate_ffn_batch.sub_offset(0, n * layer.w_down.m);
+            gpu.gemm_hfq4g128(
+                &layer.w_down.buf,
+                &pbs.ffn_hidden_batch,
+                &projected,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+            )?;
+            let x_n = pbs.x_batch.sub_offset(0, n * layer.w_down.m);
+            gpu.add_inplace_f32(&x_n, &projected)?;
+        } else if w_down_is_6bit {
+            gpu.gemm_hfq6g256_residual(
+                &layer.w_down.buf,
+                &pbs.ffn_hidden_batch,
+                &pbs.x_batch,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+            )?;
+        } else if w_down_is_q8 && q8_wmma_arch {
+            let x_n = pbs.x_batch.sub_offset(0, n * layer.w_down.m);
+            gpu.gemm_q8_0_residual_wmma(
+                &layer.w_down.buf,
+                &pbs.ffn_hidden_batch,
+                &x_n,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+            )?;
+        } else if w_down_is_q8 {
+            let scratch = pbs.x_rot_batch.sub_offset(0, n * layer.w_down.m);
+            gpu.gemm_q8_0_batched_chunked(
+                &layer.w_down.buf,
+                &pbs.ffn_hidden_batch,
+                &scratch,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+            )?;
+            let x_n = pbs.x_batch.sub_offset(0, n * layer.w_down.m);
+            gpu.add_inplace_f32(&x_n, &scratch)?;
+        } else if w_down_is_mq3 {
+            gpu.gemm_hfq3g256_residual_wmma(
+                &layer.w_down.buf,
+                &pbs.ffn_hidden_batch,
+                &pbs.x_batch,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+            )?;
+        } else if w_down_is_fp4 {
+            gpu.gemm_hfp4g32_residual(
+                &layer.w_down.buf,
+                &pbs.ffn_hidden_batch,
+                &pbs.x_batch,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+            )?;
+        } else {
+            gpu.gemm_hfq4g256_residual(
+                &layer.w_down.buf,
+                &pbs.ffn_hidden_batch,
+                &pbs.x_batch,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+            )?;
+        }
+    }
+
+    // 3. Final norm + LM head across all N active rows.
+    let vocab = config.vocab_size;
+    let mut outs = Vec::with_capacity(n);
+    if let Some(logits_b) =
+        logits_batch.filter(|_| llama_output_batchable(weights.output.gpu_dtype))
+    {
+        gpu.rmsnorm_batched(
+            &pbs.x_batch,
+            &weights.output_norm,
+            &pbs.x_rot_batch,
+            n,
+            dim,
+            config.norm_eps,
+        )?;
+        match weights.output.gpu_dtype {
+            DType::Q8_0 => gpu.gemm_q8_0_batched_f32_chunked(
+                &weights.output.buf,
+                &pbs.x_rot_batch,
+                logits_b,
+                weights.output.m,
+                weights.output.k,
+                n,
+            )?,
+            _ => weight_gemm(gpu, &weights.output, &pbs.x_rot_batch, logits_b, n)?,
+        }
+        let any_top1 = want_logits.iter().any(|&w| !w);
+        let top1_vals = if any_top1 {
+            gpu.argmax_f32_batched(logits_b, top1_buf, vocab, n)?;
+            let raw = gpu.download_raw_bytes(top1_buf)?;
+            (0..n)
+                .map(|r| {
+                    u32::from_le_bytes([raw[r * 4], raw[r * 4 + 1], raw[r * 4 + 2], raw[r * 4 + 3]])
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for r in 0..n {
+            if want_logits[r] {
+                let row = logits_b.sub_offset(r * vocab, vocab);
+                outs.push(DecodeOut::Logits(gpu.download_f32(&row)?));
+            } else {
+                outs.push(DecodeOut::Top1(top1_vals[r]));
+            }
+        }
+    } else {
+        for r in 0..n {
+            gpu.hip.memcpy_dtod_at(
+                &s.x.buf,
+                0,
+                &pbs.x_batch.buf,
+                r * dim_row_bytes,
+                dim_row_bytes,
+            )?;
+            gpu.rmsnorm_f32(&s.x, &weights.output_norm, &s.tmp, config.norm_eps)?;
+            weight_gemv(gpu, &weights.output, &s.tmp, &s.logits)?;
+            if want_logits[r] {
+                outs.push(DecodeOut::Logits(gpu.download_f32(&s.logits)?));
+            } else {
+                outs.push(DecodeOut::Top1(gpu.argmax_f32(&s.logits, vocab)?));
+            }
+        }
+    }
+    Ok(outs)
+}
+
 /// Load LLaMA weights from GGUF onto GPU.
 /// Quantized weights stay quantized (Q4_K, Q6_K, Q8_0).
 /// Only norm weights and embeddings are dequantized to F32.
@@ -8430,5 +9396,147 @@ mod tests {
         }
         assert!(cases >= 200 * 3 * 5 * 2 * 3 * 2);
         sampler_rng_restore(saved);
+    }
+
+    #[test]
+    fn llama_lane_dtype_allowlist_rejects_unimplemented_and_unrotated_formats() {
+        // Supported formats on gfx1151.
+        for dt in [
+            DType::HFQ4G256,
+            DType::MQ4G256,
+            DType::HFQ4G128,
+            DType::MQ4G256V2,
+            DType::HFQ6G256,
+            DType::MQ6G256,
+            DType::MQ3G256,
+            DType::HFP4G32,
+            DType::MFP4G32,
+            DType::Q8_0,
+        ] {
+            assert!(
+                llama_lane_dtype_supported(dt, "gfx1151"),
+                "expected {dt:?} to be supported on gfx1151"
+            );
+        }
+        // Formats admitted by is_batchable_la or mqv2_wmma_batchable that have
+        // no forward_lane_rows dispatch arm or rotation path MUST be rejected.
+        for dt in [
+            DType::TQ2G128,
+            DType::BQ1G128,
+            DType::GgmlQ4K,
+            DType::GgmlQ5K,
+            DType::GgmlQ6K,
+            DType::GgmlQ8_0,
+            DType::GgmlIQ4XS,
+            DType::MQ4G256V2Lloyd,
+            DType::MQ6G256V2,
+            DType::MQ5G256V2,
+            DType::MQ3G256V2,
+            DType::MQ2G256V2,
+            DType::MQ4CG256,
+            DType::F16,
+            DType::F32,
+        ] {
+            assert!(
+                !llama_lane_dtype_supported(dt, "gfx1151"),
+                "expected {dt:?} to be rejected on gfx1151"
+            );
+        }
+        // MQ4G256V2 is refused on non-gfx11/gfx12 arches.
+        assert!(!llama_lane_dtype_supported(DType::MQ4G256V2, "gfx1030"));
+        assert!(!llama_lane_dtype_supported(DType::MQ4G256V2, "gfx942"));
+    }
+
+    #[test]
+    fn llama_lane_layer_eligible_enforces_uniform_groups_and_no_awq() {
+        // Mixed-dtype SmolLM2 pattern (HFQ4G128 QKV/O/gate/up + MQ4G256V2 down) is valid.
+        assert!(llama_lane_layer_eligible(
+            DType::HFQ4G128,
+            DType::HFQ4G128,
+            DType::HFQ4G128,
+            DType::HFQ4G128,
+            DType::HFQ4G128,
+            DType::HFQ4G128,
+            DType::MQ4G256V2,
+            false,
+            false,
+            "gfx1151",
+        ));
+        // Mixed QKV group must be rejected.
+        assert!(!llama_lane_layer_eligible(
+            DType::HFQ4G256,
+            DType::Q8_0,
+            DType::HFQ4G256,
+            DType::HFQ4G256,
+            DType::HFQ4G256,
+            DType::HFQ4G256,
+            DType::HFQ4G256,
+            false,
+            false,
+            "gfx1151",
+        ));
+        // Mixed gate/up group must be rejected.
+        assert!(!llama_lane_layer_eligible(
+            DType::HFQ4G256,
+            DType::HFQ4G256,
+            DType::HFQ4G256,
+            DType::HFQ4G256,
+            DType::HFQ4G256,
+            DType::Q8_0,
+            DType::HFQ4G256,
+            false,
+            false,
+            "gfx1151",
+        ));
+        // AWQ sidecars on QKV or FFN must be rejected.
+        assert!(!llama_lane_layer_eligible(
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            true,
+            false,
+            "gfx1151",
+        ));
+        assert!(!llama_lane_layer_eligible(
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            DType::MQ4G256,
+            false,
+            true,
+            "gfx1151",
+        ));
+    }
+
+    #[test]
+    fn llama_output_batchable_matches_supported_head_dtypes() {
+        for dt in [
+            DType::Q8_0,
+            DType::HFQ4G256,
+            DType::HFQ4G128,
+            DType::MQ4G256,
+            DType::MQ4G256V2,
+            DType::MQ6G256,
+            DType::HFQ6G256,
+            DType::MQ3G256,
+        ] {
+            assert!(llama_output_batchable(dt), "{dt:?}");
+        }
+        for dt in [
+            DType::GgmlQ4K,
+            DType::GgmlQ6K,
+            DType::TQ2G128,
+            DType::MQ4G256V2Lloyd,
+            DType::F32,
+        ] {
+            assert!(!llama_output_batchable(dt), "{dt:?}");
+        }
     }
 }

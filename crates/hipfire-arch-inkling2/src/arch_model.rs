@@ -90,6 +90,10 @@ impl ArchModel for Inkling2Bundle {
         Inkling2Bundle::engine_lanes_sampled(self)
     }
 
+    fn engine_lanes_exact(&self) -> Option<bool> {
+        Inkling2Bundle::engine_lanes_exact(self)
+    }
+
     fn session_cache_attached(&self) -> bool {
         self.session().is_some()
     }

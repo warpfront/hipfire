@@ -75,6 +75,7 @@
 pub mod arch;
 pub mod arch_model;
 pub mod carrier;
+pub mod engine;
 pub mod qwen2;
 /// Qwen2 impl of the arch-generic `hipfire_runtime::spec` seam
 /// (`impl SpecTarget for Qwen2Bundle`) — lets the model-free n-gram speculator

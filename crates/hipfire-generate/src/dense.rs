@@ -10056,6 +10056,13 @@ pub fn generate_qwen2(
             hit_eos = true;
             break;
         }
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            generated_count,
+            t0.elapsed().as_millis() as u64,
+        );
         // Emit the text this token completed: one emoji or CJK character is
         // several byte-level tokens, so a per-token decode would send U+FFFD.
         emit_dense_token_text(stdout, id, &text_stream.push(tokenizer, next_tok));
@@ -10087,14 +10094,24 @@ pub fn generate_qwen2(
     } else {
         0.0
     };
+    let prefill_tokens = prompt_ids.len();
+    let prefill_tok_s = if prefill_ms > 0 {
+        (prefill_tokens as f64 * 1000.0) / prefill_ms as f64
+    } else {
+        0.0
+    };
     let pending_done = serde_json::json!({
         "type": "done",
         "id": id,
         "tokens": generated_count,
         "tok_s": (tok_s * 100.0).round() / 100.0,
+        "prefill_tokens": prefill_tokens,
         "prefill_ms": prefill_ms,
+        "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
+        "decode_tok_s": (tok_s * 10.0).round() / 10.0,
         "decode_ms": decode_ms as f64,
         "total_ms": total_ms,
+        "cached_tokens": 0,
         "finish_reason": if hit_eos { "stop" } else { "length" },
         "attempt_id": active_attempt_id(),
     });

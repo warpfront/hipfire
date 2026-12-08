@@ -1,0 +1,3 @@
+### G12 Engine Loop: LLaMA, Qwen2, and dots-ocr with Engine Lanes
+
+- **Added:** Ported LLaMA (arch 0 and arch 1), Qwen2 (arch 7), and dots-ocr (arch 8, text and image) to the G12 engine loop behind `generation.engine_loop = "engine"`. `"legacy"` stays the default. All three families stage engine lanes (`MeshLanes`) that batch active rows in one forward per epoch. LLaMA and Qwen2 keep multi-turn KV prefix reuse across chat turns, and dots-ocr reuses same-image visual KV prefixes while isolating `<|imgpad|>` slots by image hash. Speculative routes (`LlamaSpec`, `Qwen2Spec`, and dots-ocr n-gram for text and image) stay active on the engine loop. Fixed `qwen2::forward_prefill_batch_embeds` so non-zero `base` attends to the full prior KV history.

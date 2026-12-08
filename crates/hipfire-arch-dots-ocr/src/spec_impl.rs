@@ -65,6 +65,14 @@ pub struct DotsOcrBundle {
     pub config: DotsOcrConfig,
     pub weights: DotsOcrWeights,
     pub state: Qwen2State,
+    pub(crate) engine: hipfire_arch_qwen2::engine::Qwen2EngineState,
+    /// Pending spliced `[prompt_len × dim]` F32 embeddings for the next image
+    /// prefill on the engine loop; cleared after prefill or on reset.
+    pub(crate) pending_embeds: Option<Vec<f32>>,
+    /// Hash of the preprocessed image for the pending request (`None` for text
+    /// turns), paired with `engine.live_image_hash` so different images never
+    /// collide on `<|imgpad|>` KV prefix reuse.
+    pub(crate) pending_image_hash: Option<u64>,
 }
 
 // ─── DotsOcrSpecScratch ───────────────────────────────────────────────────────
@@ -115,21 +123,60 @@ impl SpecTarget for DotsOcrBundle {
     ) -> Result<SpecAdvance, String> {
         if reset {
             self.state.reset();
+            self.engine.reset_live();
         }
         self.state.next_pos = start_pos;
-        for &tok in tokens {
-            if abort() {
-                self.state.reset();
-                return Ok(SpecAdvance::Aborted);
+        let pending_hash = self.pending_image_hash.take();
+        if let Some(all_embeds) = self.pending_embeds.take() {
+            self.engine.live_image_hash = pending_hash;
+            let dim = self.config.text.hidden_size;
+            let start = start_pos * dim;
+            let end = (start_pos + tokens.len()) * dim;
+            if !tokens.is_empty() {
+                if end > all_embeds.len() {
+                    self.state.reset();
+                    self.engine.reset_live();
+                    return Err(format!(
+                        "dots-ocr spec_advance: pending embeds too short ({} < {end})",
+                        all_embeds.len()
+                    ));
+                }
+                if abort() {
+                    self.state.reset();
+                    self.engine.reset_live();
+                    return Ok(SpecAdvance::Aborted);
+                }
+                if let Err(e) = qwen2::forward_prefill_batch_embeds(
+                    gpu,
+                    &self.weights.text,
+                    &self.config.text,
+                    &mut self.state,
+                    &all_embeds[start..end],
+                ) {
+                    self.state.reset();
+                    self.engine.reset_live();
+                    return Err(format!("{e:?}"));
+                }
             }
-            qwen2::forward_step(
-                gpu,
-                &self.weights.text,
-                &self.config.text,
-                &mut self.state,
-                tok,
-            )
-            .map_err(|e| format!("{e:?}"))?;
+        } else {
+            if reset {
+                self.engine.live_image_hash = None;
+            }
+            for &tok in tokens {
+                if abort() {
+                    self.state.reset();
+                    self.engine.reset_live();
+                    return Ok(SpecAdvance::Aborted);
+                }
+                qwen2::forward_step(
+                    gpu,
+                    &self.weights.text,
+                    &self.config.text,
+                    &mut self.state,
+                    tok,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            }
         }
         let last_argmax = gpu
             .argmax_f32(&self.state.logits, self.config.text.vocab_size)
@@ -170,13 +217,14 @@ impl SpecTarget for DotsOcrBundle {
         &mut self,
         _gpu: &mut Gpu,
         _block: &[u32],
-        _accept_len: usize,
-        _position: usize,
+        accept_len: usize,
+        position: usize,
         _scratch: &mut dyn SpecScratch,
     ) -> Result<(), String> {
         // Pure attention: verify's accepted-prefix KV is already correct;
-        // the rejected tail is overwritten by the next verify. No rewind
-        // needed. Mirrors Qwen2Bundle::commit_prefix.
+        // rewind `state.next_pos` past any rejected tail so session_commit_live
+        // records the exact committed length.
+        self.state.next_pos = position + accept_len;
         Ok(())
     }
 

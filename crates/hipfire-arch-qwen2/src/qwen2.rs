@@ -1188,6 +1188,19 @@ pub fn forward_step_greedy(
 /// KV-cache writes use a per-position F32 loop (the cache is F32 and only
 /// a single-position `kv_cache_write` exists); a batched-F32 KV kernel is
 /// the follow-up if that loop dominates prefill time.
+fn qwen2_batched_proj(
+    gpu: &mut Gpu,
+    w: &WeightTensor,
+    x: &GpuTensor,
+    y: &GpuTensor,
+    batch: usize,
+) -> HipResult<()> {
+    match w.gpu_dtype {
+        DType::Q8_0 => gpu.gemm_q8_0_batched_chunked(&w.buf, x, y, w.m, w.k, batch),
+        _ => weight_gemm(gpu, w, x, y, batch),
+    }
+}
+
 pub fn forward_prefill_batch_embeds(
     gpu: &mut Gpu,
     weights: &Qwen2Weights,
@@ -1226,18 +1239,7 @@ pub fn forward_prefill_batch_embeds(
 
     // Batched projection: Q8 weights get a true batched GEMM; other dtypes
     // fall back to weight_gemm (HFQ4 batched, else a per-row GEMV loop).
-    fn proj(
-        gpu: &mut Gpu,
-        w: &WeightTensor,
-        x: &GpuTensor,
-        y: &GpuTensor,
-        batch: usize,
-    ) -> HipResult<()> {
-        match w.gpu_dtype {
-            DType::Q8_0 => gpu.gemm_q8_0_batched_chunked(&w.buf, x, y, w.m, w.k, batch),
-            _ => weight_gemm(gpu, w, x, y, batch),
-        }
-    }
+    let proj = qwen2_batched_proj;
 
     let x_batch = gpu.upload_f32(embeds, &[batch, dim])?;
     let tmp_batch = gpu.alloc_tensor(&[batch, dim], DType::F32)?;
@@ -1251,7 +1253,8 @@ pub fn forward_prefill_batch_embeds(
     let ffn_hidden_batch = gpu.alloc_tensor(&[batch, hidden_dim], DType::F32)?;
     let ffn_out_batch = gpu.alloc_tensor(&[batch, dim], DType::F32)?;
 
-    let use_wmma_causal = (gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12())
+    let use_wmma_causal = base == 0
+        && (gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12())
         && head_dim == 128
         && batch >= 64;
     let (k_f16_batch, v_f16_batch) = if use_wmma_causal {
@@ -1318,12 +1321,41 @@ pub fn forward_prefill_batch_embeds(
             batch,
         )?;
 
-        // Attention: WMMA causal flash when head_dim=128 and batch is
-        // large enough to fill the M=64 tile. gfx11 and gfx12 use separate
-        // kernel siblings because their WMMA operand layouts differ.
-        // Keep v3-causal in production: the v4-causal V_lds transpose variant
-        // is bench-only until it is fixed for non-128-token prompt lengths.
-        if let (Some(k16), Some(v16)) = (&k_f16_batch, &v_f16_batch) {
+        // Attention: when starting cold (base == 0), intra-batch causal
+        // attention covers [0..batch). When continuing a cached prefix
+        // (base > 0), attend to the full history [0..base + r] in the KV cache.
+        if base > 0 {
+            if base + batch <= 15000 {
+                gpu.attention_decode_batched_history(
+                    &q_batch,
+                    &state.k_cache[layer_idx],
+                    &state.v_cache[layer_idx],
+                    &attn_out_batch,
+                    batch,
+                    base,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                )?;
+            } else {
+                for r in 0..batch {
+                    let q_r = q_batch.sub_offset(r * q_dim, q_dim);
+                    let out_r = attn_out_batch.sub_offset(r * q_dim, q_dim);
+                    gpu.attention_flash(
+                        &q_r,
+                        &state.k_cache[layer_idx],
+                        &state.v_cache[layer_idx],
+                        &out_r,
+                        &state.attn_partials,
+                        base + r + 1,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        state.max_seq,
+                    )?;
+                }
+            }
+        } else if let (Some(k16), Some(v16)) = (&k_f16_batch, &v_f16_batch) {
             gpu.cast_f32_to_f16(&k_batch, k16)?;
             gpu.cast_f32_to_f16(&v_batch, v16)?;
             gpu.attention_dflash_wmma_m64_n128_f16kv_v3_causal_f32(
@@ -1456,18 +1488,7 @@ pub fn forward_verify_block_batched(
         ));
     }
 
-    fn proj(
-        gpu: &mut Gpu,
-        w: &WeightTensor,
-        x: &GpuTensor,
-        y: &GpuTensor,
-        batch: usize,
-    ) -> HipResult<()> {
-        match w.gpu_dtype {
-            DType::Q8_0 => gpu.gemm_q8_0_batched_chunked(&w.buf, x, y, w.m, w.k, batch),
-            _ => weight_gemm(gpu, w, x, y, batch),
-        }
-    }
+    let proj = qwen2_batched_proj;
 
     // Build the [batch × dim] F32 embedding matrix. Q8/HFQ4G256 tables get a
     // single batched GPU lookup (no host round-trip); other formats fall back
@@ -1670,6 +1691,499 @@ pub fn forward_verify_block_batched(
         gpu.free_tensor(t)?;
     }
     Ok(out)
+}
+
+/// Persistent GPU scratch buffers for Qwen2 / dots-ocr multi-lane decode epochs
+/// (`forward_lane_rows`). Allocated once at lane staging; freed on unload.
+pub struct Qwen2LaneScratch {
+    pub max_lanes: usize,
+    x_batch: GpuTensor,
+    tmp_batch: GpuTensor,
+    q_batch: GpuTensor,
+    k_batch: GpuTensor,
+    v_batch: GpuTensor,
+    attn_out_batch: GpuTensor,
+    o_batch: GpuTensor,
+    gate_batch: GpuTensor,
+    up_batch: GpuTensor,
+    ffn_hidden_batch: GpuTensor,
+    ffn_out_batch: GpuTensor,
+    logits_batch: Option<GpuTensor>,
+    tok_buf: GpuTensor,
+    pos_array: GpuTensor,
+    top1_buf: GpuTensor,
+}
+
+/// Cap on the persistent batched logits buffer (64 MiB).
+const MAX_QWEN2_LANE_LOGITS_BYTES: usize = 64 * 1024 * 1024;
+
+impl Qwen2LaneScratch {
+    pub fn new(
+        gpu: &mut Gpu,
+        cfg: &Qwen2Config,
+        weights: &Qwen2Weights,
+        max_lanes: usize,
+    ) -> HipResult<Self> {
+        let dim = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let hidden_dim = cfg.intermediate_size;
+        let logits_bytes = max_lanes.saturating_mul(cfg.vocab_size).saturating_mul(4);
+        let logits_batch =
+            if hipfire_runtime::llama::llama_output_batchable(weights.output.gpu_dtype)
+                && logits_bytes <= MAX_QWEN2_LANE_LOGITS_BYTES
+            {
+                gpu.alloc_tensor(&[max_lanes, cfg.vocab_size], DType::F32)
+                    .ok()
+            } else {
+                None
+            };
+        let mut owned: Vec<GpuTensor> = Vec::with_capacity(15);
+        macro_rules! alloc_tracked {
+            ($expr:expr) => {
+                match $expr {
+                    Ok(t) => {
+                        owned.push(t);
+                        owned.len() - 1
+                    }
+                    Err(e) => {
+                        for t in owned {
+                            let _ = gpu.free_tensor(t);
+                        }
+                        if let Some(logits) = logits_batch {
+                            let _ = gpu.free_tensor(logits);
+                        }
+                        return Err(e);
+                    }
+                }
+            };
+        }
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, q_dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, kv_dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, kv_dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, q_dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, hidden_dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, hidden_dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, hidden_dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes, dim], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes], DType::F32));
+        let _ = alloc_tracked!(gpu.alloc_tensor(&[max_lanes], DType::F32));
+        let _ = alloc_tracked!(gpu.zeros(&[max_lanes * std::mem::size_of::<u32>()], DType::Raw));
+        let mut it = owned.into_iter();
+        Ok(Self {
+            max_lanes,
+            x_batch: it.next().unwrap(),
+            tmp_batch: it.next().unwrap(),
+            q_batch: it.next().unwrap(),
+            k_batch: it.next().unwrap(),
+            v_batch: it.next().unwrap(),
+            attn_out_batch: it.next().unwrap(),
+            o_batch: it.next().unwrap(),
+            gate_batch: it.next().unwrap(),
+            up_batch: it.next().unwrap(),
+            ffn_hidden_batch: it.next().unwrap(),
+            ffn_out_batch: it.next().unwrap(),
+            logits_batch,
+            tok_buf: it.next().unwrap(),
+            pos_array: it.next().unwrap(),
+            top1_buf: it.next().unwrap(),
+        })
+    }
+
+    pub fn free_gpu(self, gpu: &mut Gpu) {
+        for t in [
+            self.x_batch,
+            self.tmp_batch,
+            self.q_batch,
+            self.k_batch,
+            self.v_batch,
+            self.attn_out_batch,
+            self.o_batch,
+            self.gate_batch,
+            self.up_batch,
+            self.ffn_hidden_batch,
+            self.ffn_out_batch,
+            self.tok_buf,
+            self.pos_array,
+            self.top1_buf,
+        ] {
+            let _ = gpu.free_tensor(t);
+        }
+        if let Some(logits) = self.logits_batch {
+            let _ = gpu.free_tensor(logits);
+        }
+    }
+}
+
+/// One decode epoch over `batch = tokens.len()` active Qwen2 / dots-ocr lanes
+/// in one forward pass: every linear weight (Q/K/V, O, gate/up/down, LM head)
+/// is read once per epoch while each row writes and attends its own lane KV.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_lane_rows(
+    gpu: &mut Gpu,
+    weights: &Qwen2Weights,
+    cfg: &Qwen2Config,
+    state: &mut Qwen2State,
+    lane_scratch: &Qwen2LaneScratch,
+    tokens: &[u32],
+    positions: &[usize],
+    lane_caches: &[(&[GpuTensor], &[GpuTensor])],
+    want_logits: &[bool],
+) -> HipResult<Vec<hipfire_runtime::mesh_family::DecodeOut>> {
+    use hipfire_runtime::mesh_family::DecodeOut;
+    let batch = tokens.len();
+    if batch == 0 {
+        return Ok(Vec::new());
+    }
+    if batch != positions.len() || batch != lane_caches.len() || batch != want_logits.len() {
+        return Err(hip_bridge::HipError::new(
+            0,
+            "qwen2 forward_lane_rows: mismatched row slice lengths",
+        ));
+    }
+    if batch > lane_scratch.max_lanes {
+        return Err(hip_bridge::HipError::new(
+            0,
+            &format!(
+                "qwen2 forward_lane_rows: batch {batch} > max_lanes {}",
+                lane_scratch.max_lanes
+            ),
+        ));
+    }
+    for (r, (&tok, &pos)) in tokens.iter().zip(positions.iter()).enumerate() {
+        if (tok as usize) >= cfg.vocab_size {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "qwen2 forward_lane_rows: row {r} token {tok} >= vocab_size {}",
+                    cfg.vocab_size
+                ),
+            ));
+        }
+        if pos >= state.max_seq {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "qwen2 forward_lane_rows: row {r} position {pos} >= max_seq {}",
+                    state.max_seq
+                ),
+            ));
+        }
+    }
+
+    let dim = cfg.hidden_size;
+    let n_heads = cfg.num_attention_heads;
+    let n_kv_heads = cfg.num_key_value_heads;
+    let head_dim = cfg.head_dim;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+    let hidden_dim = cfg.intermediate_size;
+
+    let proj = qwen2_batched_proj;
+
+    // 1. Batched embedding lookup into x_batch[..batch].
+    match weights.embd_format {
+        EmbeddingFormat::Q8_0 | EmbeddingFormat::HFQ4G256 | EmbeddingFormat::HFQ4G128 => {
+            let tok_ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let tok_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(tok_ids.as_ptr() as *const u8, batch * 4) };
+            gpu.hip.memcpy_htod(&lane_scratch.tok_buf.buf, tok_bytes)?;
+            match weights.embd_format {
+                EmbeddingFormat::Q8_0 => gpu.embedding_lookup_q8_batched(
+                    &weights.token_embd,
+                    &lane_scratch.x_batch,
+                    &lane_scratch.tok_buf,
+                    batch,
+                    dim,
+                )?,
+                EmbeddingFormat::HFQ4G256 => gpu.embedding_lookup_hfq4g256_batched(
+                    &weights.token_embd,
+                    &lane_scratch.x_batch,
+                    &lane_scratch.tok_buf,
+                    batch,
+                    dim,
+                )?,
+                EmbeddingFormat::HFQ4G128 => gpu.embedding_lookup_hfq4g128_batched(
+                    &weights.token_embd,
+                    &lane_scratch.x_batch,
+                    &lane_scratch.tok_buf,
+                    batch,
+                    dim,
+                )?,
+                _ => unreachable!(),
+            }
+        }
+        _ => {
+            for (r, &tok) in tokens.iter().enumerate() {
+                hipfire_runtime::llama::embedding_lookup_dispatch(
+                    gpu,
+                    weights.embd_format,
+                    &weights.token_embd,
+                    &state.x,
+                    tok,
+                    dim,
+                )?;
+                gpu.hip.memcpy_dtod_at(
+                    &lane_scratch.x_batch.buf,
+                    r * dim * 4,
+                    &state.x.buf,
+                    0,
+                    dim * 4,
+                )?;
+            }
+        }
+    }
+
+    // 1b. Upload per-row positions as i32 once for the epoch.
+    let pos_host: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+    let pos_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(pos_host.as_ptr() as *const u8, batch * 4) };
+    gpu.hip
+        .memcpy_htod(&lane_scratch.pos_array.buf, pos_bytes)?;
+
+    let x_n = lane_scratch.x_batch.sub_offset(0, batch * dim);
+    let o_n = lane_scratch.o_batch.sub_offset(0, batch * dim);
+    let gate_n = lane_scratch.gate_batch.sub_offset(0, batch * hidden_dim);
+    let up_n = lane_scratch.up_batch.sub_offset(0, batch * hidden_dim);
+    let ffn_hidden_n = lane_scratch
+        .ffn_hidden_batch
+        .sub_offset(0, batch * hidden_dim);
+    let ffn_out_n = lane_scratch.ffn_out_batch.sub_offset(0, batch * dim);
+
+    let use_fused = hipfire_config::developer_var("HIPFIRE_GQA_FUSED")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+
+    // 2. Per-layer batched projections + per-lane F32 KV write & attention.
+    for layer_idx in 0..cfg.num_hidden_layers {
+        let layer = &weights.layers[layer_idx];
+
+        gpu.rmsnorm_batched(
+            &lane_scratch.x_batch,
+            &layer.attn_norm,
+            &lane_scratch.tmp_batch,
+            batch,
+            dim,
+            cfg.rms_norm_eps,
+        )?;
+
+        proj(
+            gpu,
+            &layer.wq,
+            &lane_scratch.tmp_batch,
+            &lane_scratch.q_batch,
+            batch,
+        )?;
+        proj(
+            gpu,
+            &layer.wk,
+            &lane_scratch.tmp_batch,
+            &lane_scratch.k_batch,
+            batch,
+        )?;
+        proj(
+            gpu,
+            &layer.wv,
+            &lane_scratch.tmp_batch,
+            &lane_scratch.v_batch,
+            batch,
+        )?;
+
+        gpu.bias_add_f32(&lane_scratch.q_batch, &layer.wq_bias, batch, q_dim)?;
+        gpu.bias_add_f32(&lane_scratch.k_batch, &layer.wk_bias, batch, kv_dim)?;
+        gpu.bias_add_f32(&lane_scratch.v_batch, &layer.wv_bias, batch, kv_dim)?;
+
+        gpu.rope_batched_f32(
+            &lane_scratch.q_batch,
+            &lane_scratch.k_batch,
+            &lane_scratch.pos_array,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            cfg.rope_theta,
+            batch,
+        )?;
+
+        for r in 0..batch {
+            let (k_caches, v_caches) = lane_caches[r];
+            let k_r = lane_scratch.k_batch.sub_offset(r * kv_dim, kv_dim);
+            let v_r = lane_scratch.v_batch.sub_offset(r * kv_dim, kv_dim);
+            let pos_r = lane_scratch.pos_array.sub_offset(r, 1);
+            gpu.kv_cache_write_f32_batched(&k_caches[layer_idx], &k_r, &pos_r, kv_dim, 1)?;
+            gpu.kv_cache_write_f32_batched(&v_caches[layer_idx], &v_r, &pos_r, kv_dim, 1)?;
+
+            let q_r = lane_scratch.q_batch.sub_offset(r * q_dim, q_dim);
+            let out_r = lane_scratch.attn_out_batch.sub_offset(r * q_dim, q_dim);
+            let seq_len = positions[r] + 1;
+            if use_fused && n_kv_heads < n_heads {
+                gpu.attention_flash_gqa_fused(
+                    &q_r,
+                    &k_caches[layer_idx],
+                    &v_caches[layer_idx],
+                    &out_r,
+                    seq_len,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    state.max_seq,
+                )?;
+            } else if n_kv_heads < n_heads && head_dim == 128 && seq_len >= 4096 {
+                gpu.attention_gqa_warp(
+                    &q_r,
+                    &k_caches[layer_idx],
+                    &v_caches[layer_idx],
+                    &out_r,
+                    &state.attn_partials,
+                    seq_len,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    state.max_seq,
+                )?;
+            } else if n_kv_heads < n_heads && seq_len >= 4096 {
+                Gpu::attention_flash_gqa(
+                    gpu,
+                    &q_r,
+                    &k_caches[layer_idx],
+                    &v_caches[layer_idx],
+                    &out_r,
+                    &state.attn_partials,
+                    seq_len,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    state.max_seq,
+                )?;
+            } else {
+                Gpu::attention_flash(
+                    gpu,
+                    &q_r,
+                    &k_caches[layer_idx],
+                    &v_caches[layer_idx],
+                    &out_r,
+                    &state.attn_partials,
+                    seq_len,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    state.max_seq,
+                )?;
+            }
+        }
+
+        proj(
+            gpu,
+            &layer.wo,
+            &lane_scratch.attn_out_batch,
+            &lane_scratch.o_batch,
+            batch,
+        )?;
+        gpu.add_inplace_f32(&x_n, &o_n)?;
+
+        gpu.rmsnorm_batched(
+            &lane_scratch.x_batch,
+            &layer.ffn_norm,
+            &lane_scratch.tmp_batch,
+            batch,
+            dim,
+            cfg.rms_norm_eps,
+        )?;
+
+        proj(
+            gpu,
+            &layer.w_gate,
+            &lane_scratch.tmp_batch,
+            &lane_scratch.gate_batch,
+            batch,
+        )?;
+        proj(
+            gpu,
+            &layer.w_up,
+            &lane_scratch.tmp_batch,
+            &lane_scratch.up_batch,
+            batch,
+        )?;
+        gpu.silu_mul_f32(&gate_n, &up_n, &ffn_hidden_n)?;
+        proj(
+            gpu,
+            &layer.w_down,
+            &lane_scratch.ffn_hidden_batch,
+            &lane_scratch.ffn_out_batch,
+            batch,
+        )?;
+        gpu.add_inplace_f32(&x_n, &ffn_out_n)?;
+    }
+
+    // 3. Final norm + batched LM head across all active lanes.
+    let vocab = cfg.vocab_size;
+    let mut outs = Vec::with_capacity(batch);
+    if let Some(logits_b) = lane_scratch.logits_batch.as_ref() {
+        gpu.rmsnorm_batched(
+            &lane_scratch.x_batch,
+            &weights.output_norm,
+            &lane_scratch.tmp_batch,
+            batch,
+            dim,
+            cfg.rms_norm_eps,
+        )?;
+        proj(
+            gpu,
+            &weights.output,
+            &lane_scratch.tmp_batch,
+            logits_b,
+            batch,
+        )?;
+        let any_top1 = want_logits.iter().any(|&w| !w);
+        let top1_vals = if any_top1 {
+            gpu.argmax_f32_batched(logits_b, &lane_scratch.top1_buf, vocab, batch)?;
+            let raw = gpu.download_raw_bytes(&lane_scratch.top1_buf)?;
+            (0..batch)
+                .map(|r| {
+                    u32::from_le_bytes([raw[r * 4], raw[r * 4 + 1], raw[r * 4 + 2], raw[r * 4 + 3]])
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for r in 0..batch {
+            if want_logits[r] {
+                let row = logits_b.sub_offset(r * vocab, vocab);
+                outs.push(DecodeOut::Logits(gpu.download_f32(&row)?));
+            } else {
+                outs.push(DecodeOut::Top1(top1_vals[r]));
+            }
+        }
+    } else {
+        let ctx = DispatchCtx::new(gpu);
+        let gemv = gemv_family();
+        for r in 0..batch {
+            gpu.hip.memcpy_dtod_at(
+                &state.x.buf,
+                0,
+                &lane_scratch.x_batch.buf,
+                r * dim * 4,
+                dim * 4,
+            )?;
+            gpu.rmsnorm_f32(&state.x, &weights.output_norm, &state.tmp, cfg.rms_norm_eps)?;
+            gemv.run_auto(
+                &ctx,
+                gpu,
+                &weights.output.dispatch_ref(),
+                &state.tmp,
+                &state.logits,
+            )
+            .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
+            if want_logits[r] {
+                outs.push(DecodeOut::Logits(gpu.download_f32(&state.logits)?));
+            } else {
+                outs.push(DecodeOut::Top1(gpu.argmax_f32(&state.logits, vocab)?));
+            }
+        }
+    }
+    Ok(outs)
 }
 
 /// Common tail: per-layer decode program + final RMSNorm + lm_head + bump

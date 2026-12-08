@@ -20,6 +20,7 @@
 use super::chatml::{ChatMl, ChatMlStream, Host, WireProtocol};
 use super::gemma::{Gemma4Stream, Gemma4Wire};
 use super::inkling::{InklingStream, InklingWire};
+use super::plain::PlainStream;
 use super::sched::{Batch, Ended, Place, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
 use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
@@ -165,13 +166,14 @@ impl Live {
 
 /// A request's wire protocol and its stream state, as its route declares it.
 enum Wire {
-    /// Qwen4 AR.
+    /// Qwen4 AR and LLaMA AR.
     ChatMl {
         started_in_think: bool,
         stop: Vec<String>,
         min_tokens: usize,
         max_think_tokens: usize,
-        eos: u32,
+        eos: Vec<u32>,
+        relative_pos: bool,
         stream: Box<ChatMlStream>,
     },
     /// Gemma 4 AR.
@@ -185,6 +187,12 @@ enum Wire {
     Inkling {
         spec: InklingWire<'static>,
         stream: InklingStream,
+    },
+    /// Qwen2 AR and dots-ocr text AR.
+    Plain {
+        eos: Vec<u32>,
+        include_total_ms: bool,
+        stream: PlainStream,
     },
 }
 
@@ -201,7 +209,7 @@ impl Wire {
             Wire::Gemma {
                 max_think_tokens, ..
             } => *max_think_tokens > 0,
-            Wire::Inkling { .. } => false,
+            Wire::Inkling { .. } | Wire::Plain { .. } => false,
         }
     }
 
@@ -218,6 +226,7 @@ impl Wire {
                 min_tokens,
                 max_think_tokens,
                 eos,
+                relative_pos,
                 stream,
             } => {
                 let spec = ChatMl {
@@ -226,9 +235,9 @@ impl Wire {
                     stop,
                     min_tokens: *min_tokens,
                     max_think_tokens: *max_think_tokens,
-                    eos: std::slice::from_ref(eos),
+                    eos,
                 };
-                stream.emit(&spec, host, streamed, token)
+                stream.emit_with_pos(&spec, host, streamed, token, *relative_pos)
             }
             Wire::Gemma {
                 enable_thinking,
@@ -255,6 +264,13 @@ impl Wire {
                 }
                 Ok(out)
             }
+            Wire::Plain { eos, stream, .. } => {
+                let out = stream.emit(eos, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -266,7 +282,7 @@ impl Wire {
                 stream,
                 ..
             } => stream.window_cap(*started_in_think),
-            Wire::Gemma { .. } | Wire::Inkling { .. } => None,
+            Wire::Gemma { .. } | Wire::Inkling { .. } | Wire::Plain { .. } => None,
         }
     }
 
@@ -280,6 +296,7 @@ impl Wire {
             Wire::ChatMl { stream, .. } => stream.finish(out, length),
             Wire::Gemma { stream, .. } => stream.finish(out, id, length),
             Wire::Inkling { stream, .. } => stream.finish(out, id, length),
+            Wire::Plain { stream, .. } => stream.finish(out, id, length),
         }
     }
 
@@ -292,6 +309,7 @@ impl Wire {
             max_think_tokens,
             eos,
             stream,
+            ..
         } = self
         {
             let spec = ChatMl {
@@ -300,30 +318,36 @@ impl Wire {
                 stop,
                 min_tokens: *min_tokens,
                 max_think_tokens: *max_think_tokens,
-                eos: std::slice::from_ref(eos),
+                eos,
             };
             stream.commit_turn(&spec, tokenizer, streamed, cache);
         }
     }
 
     fn stamp_done(&self, done: &mut serde_json::Value, metrics: &DoneMetrics) {
-        if let Wire::Inkling { spec, .. } = self {
-            spec.stamp_done(done, metrics);
-        }
-        if let Wire::Gemma {
-            enable_thinking,
-            max_think_tokens,
-            stop,
-            ..
-        } = self
-        {
-            Gemma4Wire {
-                enable_thinking: *enable_thinking,
-                max_think_tokens: *max_think_tokens,
-                tools: false,
+        match self {
+            Wire::Inkling { spec, .. } => spec.stamp_done(done, metrics),
+            Wire::Gemma {
+                enable_thinking,
+                max_think_tokens,
                 stop,
+                ..
+            } => {
+                Gemma4Wire {
+                    enable_thinking: *enable_thinking,
+                    max_think_tokens: *max_think_tokens,
+                    tools: false,
+                    stop,
+                }
+                .stamp_done(done, metrics);
             }
-            .stamp_done(done, metrics);
+            Wire::Plain {
+                include_total_ms: true,
+                ..
+            } => {
+                done["total_ms"] = ((metrics.total_ms * 10.0).round() / 10.0).into();
+            }
+            _ => {}
         }
     }
 }
@@ -559,6 +583,12 @@ impl Driver {
             GenerationRoute::InklingAr => {
                 super::inkling::render_request(m, &req).map(|ids| (ids, false))
             }
+            GenerationRoute::Qwen2Ar => {
+                super::plain::render_qwen2_request(m, &req).map(|ids| (ids, false))
+            }
+            GenerationRoute::DotsOcr => {
+                super::plain::render_dots_request(m, &req).map(|ids| (ids, false))
+            }
             _ => crate::fn_batch::render_request(m, &req),
         };
         let (prompt, started_in_think) = match rendered {
@@ -627,6 +657,16 @@ impl Driver {
                 max_think_tokens: spec.max_think_tokens,
                 stop: crate::dense::gemma4_stop_set(m),
             }
+        } else if matches!(route, GenerationRoute::Qwen2Ar | GenerationRoute::DotsOcr) {
+            let eos = m
+                .state
+                .as_deref()
+                .map_or_else(Vec::new, |state| state.eos_ids());
+            Wire::Plain {
+                eos,
+                include_total_ms: route == GenerationRoute::Qwen2Ar,
+                stream: PlainStream::new(),
+            }
         } else {
             let min_tokens = hipfire_runtime::stop_sequence::parse_min_tokens_field(
                 req.original_msg.get("min_tokens"),
@@ -642,11 +682,24 @@ impl Driver {
                     return Ok(());
                 }
             };
-            let eos = m
+            let mut eos = m
                 .state
                 .as_deref()
-                .and_then(|state| state.eos_ids().first().copied())
-                .ok_or("engine lanes need a model that declares its eos")?;
+                .map_or_else(Vec::new, |state| state.eos_ids());
+            if eos.is_empty() {
+                return Err("engine lanes need a model that declares its eos".into());
+            }
+            let relative_pos = route == GenerationRoute::LlamaAr;
+            if relative_pos {
+                if let Some(tok) = m.tokenizer.as_ref() {
+                    let im_end = tok.encode("<|im_end|>");
+                    if im_end.len() == 1 && !eos.contains(&im_end[0]) {
+                        eos.push(im_end[0]);
+                    }
+                }
+            } else {
+                eos.truncate(1);
+            }
             let stream = ChatMlStream::new(
                 &ChatMl {
                     started_in_think,
@@ -654,7 +707,7 @@ impl Driver {
                     stop: &stop,
                     min_tokens,
                     max_think_tokens: req.max_think_tokens,
-                    eos: &[eos],
+                    eos: &eos,
                 },
                 &key.id,
             );
@@ -664,6 +717,7 @@ impl Driver {
                 min_tokens,
                 max_think_tokens: req.max_think_tokens,
                 eos,
+                relative_pos,
                 stream: Box::new(stream),
             }
         };

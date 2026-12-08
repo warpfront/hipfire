@@ -176,12 +176,14 @@ impl SpecTarget for Qwen2Bundle {
         &mut self,
         _gpu: &mut Gpu,
         _block: &[u32],
-        _accept_len: usize,
-        _position: usize,
+        accept_len: usize,
+        position: usize,
         _scratch: &mut dyn SpecScratch,
     ) -> Result<(), String> {
-        // Pure attention: verify's accepted-prefix KV is already correct, and the
-        // rejected tail is overwritten by the next verify. Nothing to rewind.
+        // Pure attention: verify's accepted-prefix KV is already correct;
+        // rewind `state.next_pos` past any rejected tail so session_commit_live
+        // records the exact committed length.
+        self.state.next_pos = position + accept_len;
         Ok(())
     }
 

@@ -810,3 +810,99 @@ fn provision_one_owner(gpus: &mut Gpus, n_layers: usize) -> Result<()> {
     // No edge or TP group exists; the capacity only has to be valid.
     gpus.provision_mesh_edges(&admitted, &placement, 16)
 }
+
+/// Declarative whole-trunk step graph for a dense-attention KV-only transformer
+/// (`Embed`, `n_layers` x (`Attend` + `GatedMlp`), optional `Project` and
+/// `Argmax`). Shared by one-owner dense families (LLaMA, Qwen2, dots-ocr).
+pub fn dense_kv_step_graph(
+    label: &str,
+    n_layers: usize,
+    dim: usize,
+    kv_dim: usize,
+    vocab_size: usize,
+    head: bool,
+    top1: bool,
+) -> Result<StepGraph> {
+    use hipfire_dispatch::pipeline::step_graph::{
+        OpDecl, OpKind, ResourceClass, ResourceDecl, SplitRule, StateClass,
+    };
+    if n_layers == 0 {
+        return Err(format!("{label} step graph: 0 layers"));
+    }
+    if top1 && !head {
+        return Err(format!(
+            "{label} step graph: top-1 rows require the LM head"
+        ));
+    }
+    let error = |e| format!("{label} step graph: {e}");
+    let mut graph = StepGraph::new();
+    let mut resource = |class: ResourceClass, shape: &[usize]| {
+        graph
+            .add_resource(ResourceDecl {
+                class,
+                shape: shape.to_vec(),
+                alias: None,
+            })
+            .map_err(error)
+    };
+    let x = resource(ResourceClass::Activation, &[dim])?;
+    let tokens = resource(ResourceClass::Input, &[1])?;
+    let logits = resource(ResourceClass::Output, &[vocab_size])?;
+    let top1_rows = resource(ResourceClass::Output, &[1])?;
+    let mut kv = Vec::with_capacity(n_layers);
+    for layer in 0..n_layers {
+        kv.push(resource(
+            ResourceClass::State {
+                class: StateClass::Kv,
+                layer,
+            },
+            &[kv_dim],
+        )?);
+    }
+    let mut ops = Vec::with_capacity(1 + n_layers * 2 + 2);
+    let mut op = |kind, layer, reads: Vec<_>, writes: Vec<_>| {
+        ops.push(OpDecl {
+            kind,
+            layer: Some(layer),
+            rule: SplitRule::Opaque,
+            reads,
+            writes,
+        })
+    };
+    op(OpKind::Embed, 0, vec![tokens], vec![x]);
+    for (layer, &layer_kv) in kv.iter().enumerate() {
+        op(OpKind::Attend, layer, vec![x, layer_kv], vec![x, layer_kv]);
+        op(OpKind::GatedMlp, layer, vec![x], vec![x]);
+    }
+    if head {
+        op(OpKind::Project, n_layers - 1, vec![x], vec![logits]);
+        if top1 {
+            op(OpKind::Argmax, n_layers - 1, vec![logits], vec![top1_rows]);
+        }
+    }
+    for decl in ops {
+        graph.add_op(decl).map_err(error)?;
+    }
+    Ok(graph)
+}
+
+#[cfg(test)]
+mod dense_kv_graph_tests {
+    use super::dense_kv_step_graph;
+
+    #[test]
+    fn dense_kv_step_graph_rejects_zero_layers_and_headless_top1() {
+        assert!(dense_kv_step_graph("test", 0, 128, 64, 1000, true, false).is_err());
+        assert!(dense_kv_step_graph("test", 2, 128, 64, 1000, false, true).is_err());
+    }
+
+    #[test]
+    fn dense_kv_step_graph_op_counts_match_head_and_top1_flags() {
+        let no_head = dense_kv_step_graph("test", 3, 128, 64, 1000, false, false).unwrap();
+        assert_eq!(no_head.ops().len(), 1 + 3 * 2);
+        let with_head = dense_kv_step_graph("test", 3, 128, 64, 1000, true, false).unwrap();
+        assert_eq!(with_head.ops().len(), 1 + 3 * 2 + 1);
+        let with_top1 = dense_kv_step_graph("test", 3, 128, 64, 1000, true, true).unwrap();
+        assert_eq!(with_top1.ops().len(), 1 + 3 * 2 + 2);
+    }
+}

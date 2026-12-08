@@ -3853,7 +3853,11 @@ fn main() {
                     if !matches!(
                         vision_route,
                         hipfire_loader::VisionRoute::QwenVl | hipfire_loader::VisionRoute::None
-                    ) && m.seq_pos > 0
+                    ) && !(vision_route == hipfire_loader::VisionRoute::DotsOcr
+                        && hipfire_generate::engine::runs_on_engine(
+                            hipfire_generate::ar::GenerationRoute::DotsOcr,
+                        ))
+                        && m.seq_pos > 0
                     {
                         eprintln!("[daemon/vl] non-zero seq_pos ({}) at VL dispatch — resetting conversation", m.seq_pos);
                         let reset =

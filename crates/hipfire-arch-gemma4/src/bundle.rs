@@ -467,6 +467,20 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
     fn engine_lanes_sampled(&self) -> Option<bool> {
         Gemma4Bundle::engine_lanes_sampled(self)
     }
+    fn engine_lanes_exact(&self) -> Option<bool> {
+        Gemma4Bundle::engine_lanes_exact(self)
+    }
+    fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        Some(Gemma4Bundle::stage_engine_lanes(
+            self, gpu, n, sampled, drafter,
+        ))
+    }
     fn kv_cache_mut(&mut self) -> Option<&mut KvCache> {
         // Two caches (sliding + full) and no basis for preferring one.
         None

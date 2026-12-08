@@ -1367,6 +1367,7 @@ dependencies = [
  "hip-bridge",
  "hipfire-arch-qwen2",
  "hipfire-config",
+ "hipfire-dispatch",
  "hipfire-runtime",
  "image",
  "rdna-compute",
@@ -1501,6 +1502,7 @@ name = "hipfire-arch-llama"
 version = "0.4.6"
 dependencies = [
  "hip-bridge",
+ "hipfire-config",
  "hipfire-dispatch",
  "hipfire-runtime",
  "md5 0.8.1",
