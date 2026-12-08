@@ -1,0 +1,3 @@
+### Fixes: gfx1151 symmetric MQ3V2 A4 decode parity
+
+- **Fixed: symmetric MQ3V2 `HIPFIRE_MQ3V25_A4` on `gfx1151` no longer costs decode speed.** The A4 predicate now selects only the prefill GEMM on `gfx1151`. It no longer admits the `Scan64` GDN chunk scan, because `Scan64` made `gemv_mq3g256v2_residual` 4.6% slower. Calls that fit one legacy chunk (`n <= 256`) no longer query widened UMA capacity. An explicit `HIPFIRE_PREFILL_CHUNK_ROWS` at or below 512 keeps the `beta` chunk rule. On `qwen3.8-27b.mq3-xts`, decode is `1.000x-1.002x` against `HIPFIRE_MQ3V25_A4=0` (`beta`: `0.986x-0.988x`). The `pp256` and `pp4096` prefill gains stay above `3.0x`. `gfx1100`, `gfx1201` and non-MQ3 models do not change.
