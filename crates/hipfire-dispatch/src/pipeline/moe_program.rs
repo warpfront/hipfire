@@ -2057,6 +2057,9 @@ impl<'a> SealedMoeOp<'a> {
         if self.state.route_scatter_done.replace(false) {
             return Ok(());
         }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            return Ok(());
+        }
         super::prefill_scatter_stage(gpu, params, selection.path2_m_total)
     }
 
@@ -2106,6 +2109,9 @@ impl<'a> SealedMoeOp<'a> {
         }
         if self.state.wmma_chain_applies(gpu, params, selection) {
             return super::prefill_wmma_chain_gate_up_stage(gpu, params, selection.path2_m_total);
+        }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            return super::prefill_qt53_row_exact_gate_up_stage(gpu, params);
         }
         super::moe_capture::act_capture(
             gpu,
@@ -2160,6 +2166,9 @@ impl<'a> SealedMoeOp<'a> {
             // The gate/up epilogue already wrote the SwiGLU rows grouped.
             return Ok(());
         }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            return Ok(());
+        }
         super::prefill_gate_up_unscatter_stage(gpu, params, selection.path2_m_total)
     }
 
@@ -2206,6 +2215,20 @@ impl<'a> SealedMoeOp<'a> {
             // The SwiGLU is the gate/up epilogue; the unscatter and the FWHT128 rotation are the
             // down stage's one producer: nothing is owed between them.
             return Ok(());
+        }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            if self
+                .state
+                .generic_qt53_row_exact_ninepath(gpu, params, selection)
+            {
+                // `gemv_mq4g128v2_moe_ninepath_d4_bf16rt` runs SwiGLU, FWHT128,
+                // BF16 round trips, down GEMV, and combine in one launch per row.
+                return Ok(());
+            }
+            let total_slots = params.batch_size.checked_mul(params.k_top).ok_or_else(|| {
+                DispatchError::Hip("sealed moe: prefill slot count overflows".into())
+            })?;
+            return super::prefill_qt53_row_exact_activation_stage(gpu, params, total_slots);
         }
         let total_slots = params
             .batch_size
@@ -2321,6 +2344,22 @@ impl<'a> SealedMoeOp<'a> {
         }
         if self.state.wmma_chain_applies(gpu, params, selection) {
             return super::prefill_wmma_chain_down_stage(gpu, params, selection.path2_m_total);
+        }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            if self
+                .state
+                .generic_qt53_row_exact_ninepath(gpu, params, selection)
+            {
+                return super::prefill_qt53_row_exact_down_ninepath_stage(
+                    gpu,
+                    params,
+                    params.routed_out.unwrap_or(params.x_batch),
+                );
+            }
+            let total_slots = params.batch_size.checked_mul(params.k_top).ok_or_else(|| {
+                DispatchError::Hip("sealed moe: prefill slot count overflows".into())
+            })?;
+            return super::prefill_qt53_row_exact_down_stage(gpu, params, total_slots);
         }
         super::moe_capture::act_capture(
             gpu,
@@ -2443,6 +2482,20 @@ impl<'a> SealedMoeOp<'a> {
                 params,
                 &selection.resolution,
                 selection.path2_m_total,
+            );
+        }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            if self
+                .state
+                .generic_qt53_row_exact_ninepath(gpu, params, selection)
+            {
+                // The nine-path kernel already folded into `x_batch` and the shared add follows.
+                return Ok(());
+            }
+            return super::prefill_qt53_row_exact_combine_stage(
+                gpu,
+                params,
+                params.routed_out.unwrap_or(params.x_batch),
             );
         }
         let canonical_slot_order = matches!(
@@ -5759,6 +5812,103 @@ pub(super) fn wmma_chain_admits(f: &WmmaChainFacts) -> bool {
         && f.device_applies
 }
 
+/// Pure facts deciding whether a generic BF16-recipe QT44/QT53 prefill call runs the
+/// row-exact chain ([`generic_qt53_row_exact_admits`]) instead of the grouped FP16 WMMA path.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GenericQt53RowExactFacts {
+    pub(super) specialized_route: bool,
+    pub(super) cpu_split: bool,
+    pub(super) cpu_deferred: bool,
+    pub(super) down_path0: bool,
+    pub(super) ep_row_gather: bool,
+    pub(super) ep_tile_exchange: bool,
+    pub(super) canonical_slot_order: bool,
+    pub(super) staged_expert_tables: bool,
+    pub(super) bf16_recipe: bool,
+    pub(super) routed_gate_up: rdna_compute::DType,
+    pub(super) routed_down: rdna_compute::DType,
+    pub(super) mixed_or_scaled_experts: bool,
+    pub(super) mq2_lloyd: bool,
+    pub(super) batch_size: usize,
+    pub(super) k_top: usize,
+    pub(super) route_rows: usize,
+    pub(super) few_row_limit: usize,
+    pub(super) iu4_admitted: bool,
+    pub(super) wmma_chain_applies: bool,
+}
+
+/// Pure admission of the row-exact BF16-recipe QT44/QT53 prefill chain: uniform MQ4G256V2
+/// gate/up and MQ4G128V2 down under a BF16-round-trip recipe with no sealed route policy,
+/// no EP/CPU-split/deferral mode, no admitted expert IU4 or WMMA chain, and routing rows
+/// within `few_row_limit`. Keeps every verify row bitwise identical to single-row AR decode.
+pub(super) fn generic_qt53_row_exact_admits(f: &GenericQt53RowExactFacts) -> bool {
+    !(f.specialized_route
+        || f.cpu_split
+        || f.cpu_deferred
+        || f.down_path0
+        || f.ep_row_gather
+        || f.ep_tile_exchange
+        || f.canonical_slot_order
+        || f.staged_expert_tables)
+        && f.bf16_recipe
+        && f.routed_gate_up == rdna_compute::DType::MQ4G256V2
+        && f.routed_down == rdna_compute::DType::MQ4G128V2
+        && !f.mixed_or_scaled_experts
+        && !f.mq2_lloyd
+        && f.batch_size >= 1
+        && (1..=8).contains(&f.k_top)
+        && f.route_rows <= f.few_row_limit
+        && !f.iu4_admitted
+        && !f.wmma_chain_applies
+}
+
+/// Pure facts deciding whether an admitted row-exact QT44/QT53 prefill call uses the fused
+/// per-row `gemv_mq4g128v2_moe_ninepath_d4_bf16rt` kernel (identical to single-row AR decode)
+/// instead of the unfused activation + down + combine chain.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GenericQt53RowExactNinepathFacts {
+    pub(super) row_exact: bool,
+    pub(super) is_gfx1201: bool,
+    pub(super) is_gfx1100: bool,
+    pub(super) is_gfx1151: bool,
+    pub(super) shared_after_combine: bool,
+    pub(super) natural_shared: bool,
+    pub(super) skip_shared: bool,
+    pub(super) routed_out: bool,
+    pub(super) observer_hook: bool,
+    pub(super) qt53_fallback: bool,
+    pub(super) k_top: usize,
+    pub(super) mi: usize,
+    pub(super) down_m: usize,
+    pub(super) down_k: usize,
+    pub(super) n_exp: usize,
+}
+
+/// Pure admission of the per-row `gemv_mq4g128v2_moe_ninepath_d4_bf16rt` down+combine stage
+/// inside the row-exact QT44/QT53 prefill chain.
+pub(super) fn generic_qt53_row_exact_ninepath_admits(f: &GenericQt53RowExactNinepathFacts) -> bool {
+    f.row_exact
+        && !f.routed_out
+        && !f.observer_hook
+        && f.qt53_fallback
+        && f.k_top == 8
+        && f.mi == 512
+        && f.down_k == 512
+        && f.down_m > 0
+        && f.down_m % 16 == 0
+        && f.n_exp > 0
+        && ninepath_mq4g128v2_arch_recipe_ok(
+            f.is_gfx1201,
+            f.is_gfx1100,
+            f.is_gfx1151,
+            true,
+            f.shared_after_combine,
+            f.natural_shared,
+            f.skip_shared,
+            f.down_m,
+        )
+}
+
 /// Whether a hipGraph capture is active (`graphs.capture_mode`, verify capture or
 /// replay capture). Informational: the route is capture-safe (one cached plan, a
 /// preflight that never grows scratch, fixed-pointer launches) and admitted.
@@ -6152,6 +6302,77 @@ impl MoeStepState<'_> {
         })
     }
 
+    /// Whether this generic prefill call runs the row-exact BF16-recipe QT44/QT53 chain
+    /// ([`generic_qt53_row_exact_admits`]).
+    pub(super) fn generic_qt53_row_exact(
+        &self,
+        gpu: &Gpu,
+        params: &MoePrefillParams<'_>,
+        selection: &MoePrefillSelection,
+    ) -> bool {
+        let iu4_admitted = matches!(
+            self.expert_iu4_decision(gpu, params, selection),
+            ExpertIu4Decision::Admitted(_)
+        );
+        generic_qt53_row_exact_admits(&GenericQt53RowExactFacts {
+            specialized_route: params.route_policy.is_some() || selection.route.is_some(),
+            cpu_split: selection.cpu_split,
+            cpu_deferred: selection.cpu_deferred_experts || params.cpu_deferred_experts,
+            down_path0: selection.resolution.down_path0,
+            ep_row_gather: params.ep_row_gather.is_some(),
+            ep_tile_exchange: params.ep_tile_exchange.is_some(),
+            canonical_slot_order: !matches!(
+                params.prelude.route,
+                super::sealed_moe::PrefillRouteMode::Replicated
+            ),
+            staged_expert_tables: params.expert_stage_ptrs.is_some(),
+            bf16_recipe: params.recipe.bf16_round_trip(),
+            routed_gate_up: params.dtypes.routed_gate_up,
+            routed_down: params.dtypes.routed_down,
+            mixed_or_scaled_experts: params.expert_dtype_tags.is_some()
+                || params.dtypes.routed_has_mixed_experts
+                || params.expert_down_awq_ptrs.is_some()
+                || params.down_awq_scale.is_some(),
+            mq2_lloyd: params.mq2_lloyd.is_some(),
+            batch_size: params.batch_size,
+            k_top: params.k_top,
+            route_rows: gpu.route_rows(params.batch_size),
+            few_row_limit: gpu.few_row_limit(),
+            iu4_admitted,
+            wmma_chain_applies: self.wmma_chain_applies(gpu, params, selection),
+        })
+    }
+
+    /// Whether an admitted row-exact QT44/QT53 prefill call runs the fused per-row
+    /// `gemv_mq4g128v2_moe_ninepath_d4_bf16rt` kernel
+    /// ([`generic_qt53_row_exact_ninepath_admits`]).
+    pub(super) fn generic_qt53_row_exact_ninepath(
+        &self,
+        gpu: &Gpu,
+        params: &MoePrefillParams<'_>,
+        selection: &MoePrefillSelection,
+    ) -> bool {
+        let row_exact = self.generic_qt53_row_exact(gpu, params, selection);
+        generic_qt53_row_exact_ninepath_admits(&GenericQt53RowExactNinepathFacts {
+            row_exact,
+            is_gfx1201: gpu.arch_caps.is_gfx1201(),
+            is_gfx1100: gpu.arch_caps.is_gfx1100(),
+            is_gfx1151: gpu.arch_caps.is_gfx1151(),
+            shared_after_combine: params.recipe.shared_after_combine(),
+            natural_shared: super::natural_shared_prefill(params),
+            skip_shared: params.prelude.shared.is_none(),
+            routed_out: params.routed_out.is_some(),
+            observer_hook: super::moe_capture::act_capture_enabled()
+                || super::moe_capture::swiglu_tap_installed(),
+            qt53_fallback: params.dtypes.qt53_routed_down_fallback(),
+            k_top: params.k_top,
+            mi: params.mi,
+            down_m: params.down_m,
+            down_k: params.down_k,
+            n_exp: params.n_exp,
+        })
+    }
+
     /// Whether nothing reads the F32 FWHT basis `x_rot_batch` of this prefill call, so the
     /// input-basis stage may skip its `mq_rotate_x`: the 35B top-8 plan ([`a3b_row_fold_shape`])
     /// admitted through the expert IU4 verdict (its gate/up producer quantizes `x_norm_batch`
@@ -6284,6 +6505,109 @@ mod tests {
         assert!(refused(|f| f.capacity_ok = false));
         assert!(refused(|f| f.mi_aligned = false));
         assert!(refused(|f| f.device_applies = false));
+    }
+
+    fn generic_qt53_row_exact_facts() -> GenericQt53RowExactFacts {
+        GenericQt53RowExactFacts {
+            specialized_route: false,
+            cpu_split: false,
+            cpu_deferred: false,
+            down_path0: false,
+            ep_row_gather: false,
+            ep_tile_exchange: false,
+            canonical_slot_order: false,
+            staged_expert_tables: false,
+            bf16_recipe: true,
+            routed_gate_up: rdna_compute::DType::MQ4G256V2,
+            routed_down: rdna_compute::DType::MQ4G128V2,
+            mixed_or_scaled_experts: false,
+            mq2_lloyd: false,
+            batch_size: 4,
+            k_top: 8,
+            route_rows: 4,
+            few_row_limit: 8,
+            iu4_admitted: false,
+            wmma_chain_applies: false,
+        }
+    }
+
+    #[test]
+    fn generic_qt53_row_exact_admits_only_few_row_bf16_generic_qt53() {
+        assert!(generic_qt53_row_exact_admits(
+            &generic_qt53_row_exact_facts()
+        ));
+        let refused = |f: fn(&mut GenericQt53RowExactFacts)| {
+            let mut facts = generic_qt53_row_exact_facts();
+            f(&mut facts);
+            !generic_qt53_row_exact_admits(&facts)
+        };
+        assert!(refused(|f| f.specialized_route = true));
+        assert!(refused(|f| f.cpu_split = true));
+        assert!(refused(|f| f.cpu_deferred = true));
+        assert!(refused(|f| f.down_path0 = true));
+        assert!(refused(|f| f.ep_row_gather = true));
+        assert!(refused(|f| f.ep_tile_exchange = true));
+        assert!(refused(|f| f.canonical_slot_order = true));
+        assert!(refused(|f| f.staged_expert_tables = true));
+        assert!(refused(|f| f.bf16_recipe = false));
+        assert!(refused(
+            |f| f.routed_gate_up = rdna_compute::DType::MQ6G256V2
+        ));
+        assert!(refused(|f| f.routed_down = rdna_compute::DType::MQ4G256V2));
+        assert!(refused(|f| f.mixed_or_scaled_experts = true));
+        assert!(refused(|f| f.mq2_lloyd = true));
+        assert!(refused(|f| f.batch_size = 0));
+        assert!(refused(|f| f.k_top = 0));
+        assert!(refused(|f| f.k_top = 10));
+        assert!(refused(|f| f.route_rows = 9));
+        assert!(refused(|f| f.route_rows = 8192));
+        assert!(refused(|f| f.iu4_admitted = true));
+        assert!(refused(|f| f.wmma_chain_applies = true));
+    }
+
+    fn generic_qt53_row_exact_ninepath_facts() -> GenericQt53RowExactNinepathFacts {
+        GenericQt53RowExactNinepathFacts {
+            row_exact: true,
+            is_gfx1201: false,
+            is_gfx1100: false,
+            is_gfx1151: true,
+            shared_after_combine: true,
+            natural_shared: true,
+            skip_shared: false,
+            routed_out: false,
+            observer_hook: false,
+            qt53_fallback: true,
+            k_top: 8,
+            mi: 512,
+            down_m: 2048,
+            down_k: 512,
+            n_exp: 256,
+        }
+    }
+
+    #[test]
+    fn generic_qt53_row_exact_ninepath_admits_exact_shape_and_arch() {
+        assert!(generic_qt53_row_exact_ninepath_admits(
+            &generic_qt53_row_exact_ninepath_facts()
+        ));
+        let refused = |f: fn(&mut GenericQt53RowExactNinepathFacts)| {
+            let mut facts = generic_qt53_row_exact_ninepath_facts();
+            f(&mut facts);
+            !generic_qt53_row_exact_ninepath_admits(&facts)
+        };
+        assert!(refused(|f| f.row_exact = false));
+        assert!(refused(|f| f.is_gfx1151 = false));
+        assert!(refused(|f| f.shared_after_combine = false));
+        assert!(refused(|f| f.natural_shared = false));
+        assert!(refused(|f| f.skip_shared = true));
+        assert!(refused(|f| f.routed_out = true));
+        assert!(refused(|f| f.observer_hook = true));
+        assert!(refused(|f| f.qt53_fallback = false));
+        assert!(refused(|f| f.k_top = 4));
+        assert!(refused(|f| f.mi = 256));
+        assert!(refused(|f| f.down_m = 2560));
+        assert!(refused(|f| f.down_k = 256));
+        assert!(refused(|f| f.n_exp = 0));
     }
 
     #[test]
