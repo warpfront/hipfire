@@ -50,6 +50,5 @@
       "--spec",
       "off"
     ]
-  },
-  "multi_turn_more_reuse": true
+  }
 }

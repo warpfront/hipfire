@@ -54,5 +54,5 @@
     ],
     "lane_drift_max_frac": 0.3
   },
-  "multi_turn_more_reuse": true
+  "multi_turn_eos_row": true
 }

@@ -101,10 +101,11 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   judged like intended diff 4: the engine must reuse a prefix, and more reuse
   than legacy over the same prompt is `intended`. Set it on the Inkling-2
   route (HIPF-574).
-- `multi_turn_more_reuse` (default false): the legacy loop of the route reuses
-  a shorter prefix of the same `multi_turn` prompt (it does not commit the
-  terminal EOS). More engine reuse over the same prompt is then `intended`, as
-  with `legacy_cold`. Set it on the LLaMA, Qwen2 and dots-ocr routes (HIPF-986).
+- `multi_turn_eos_row` (default false): after a `multi_turn` turn that stopped
+  on EOS, the legacy loop of the route keeps one more row of the next prompt
+  (the template's row after the EOS) than the engine. The engine then reuses
+  exactly one token fewer of the same prompt, which is `intended`. Set it on
+  the LLaMA and Qwen2 routes (HIPF-986).
 - `eos_ids` (default `[]`): the terminal EOS ids of the route's model, which a
   committed-id stream ends with and the engine does not count in `tokens`
   (intended diff 2). Set it to the `eos_token_id` list of the model's
