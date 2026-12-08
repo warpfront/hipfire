@@ -1519,8 +1519,8 @@ fn production_bound(
                 "indexed_attention_attention_f32_batched_serial"
             }
         }
-        QsaDecodeAttentionPolicy::SplitKvQ8 { .. } => {
-            return Err("F32 candidate unexpectedly selected Q8 split-KV".into());
+        QsaDecodeAttentionPolicy::SplitKv { .. } => {
+            return Err("F32 candidate unexpectedly selected split-KV".into());
         }
         QsaDecodeAttentionPolicy::SplitKFp8 { .. } => {
             return Err("F32 candidate unexpectedly selected fp8 split-K".into());

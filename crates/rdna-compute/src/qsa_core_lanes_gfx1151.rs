@@ -379,7 +379,7 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesG
         // Attention: the q8 split-KV route of the lane's one row
         // (`indexed_attention_attention_batch_arena` + `qsa_decode_splitkv_q8_launch_run`).
         let splits = match qsa_decode_attention_policy_for_row(gpu, a, 0) {
-            QsaDecodeAttentionPolicy::SplitKvQ8 { splits } => splits,
+            QsaDecodeAttentionPolicy::SplitKv { splits } => splits,
             _ => return Ok(None),
         };
         check_qsa_format(
@@ -847,7 +847,7 @@ mod tests {
                 2051,
                 true,
             ),
-            QsaDecodeAttentionPolicy::SplitKvQ8 { splits } if splits > 0
+            QsaDecodeAttentionPolicy::SplitKv { splits } if splits > 0
         ));
     }
 
