@@ -1443,21 +1443,26 @@ fn wrapper_virtual_credit_bytes(
         .unwrap_or(0)
 }
 /// Whether a `gfx1151` symmetric qt49 call fits inside the legacy single-chunk
-/// ceiling (`n <= legacy_max_batch <= 512`) and should stay on the incumbent
-/// non-widened path instead of querying widened capacity or retaining a widened
-/// PBS. Short calls (`pp44`, `pp127`, `pp256`) cannot benefit from chunks wider
-/// than `n`, and skipping the widened admission avoids ~18 ms per-call UMA
-/// capacity overhead while `n > legacy_max_batch` (e.g. `pp4096`) still widens.
-/// Every other arch and non-MQ3 model returns `false`.
+/// ceiling (`n <= legacy_max_batch <= 512`) while a widened chunk request is
+/// active (`chunk_rows_requested > 512`). When true, the call stays on the
+/// incumbent non-widened path instead of querying widened capacity or retaining
+/// a widened PBS. Short calls (`pp44`, `pp127`, `pp256`) cannot benefit from
+/// chunks wider than `n`, and skipping widened admission avoids 18 ms per-call
+/// UMA capacity overhead while `n > legacy_max_batch` (e.g. `pp4096`) still
+/// widens. Requests at or below 512 rows (`chunk_rows_requested <= 512`) fall
+/// through to `ordinary_prefill_chunk_limit_with_facts` so explicit sub-256
+/// chunk limits stay enforced with no UMA capacity query.
 #[inline]
 fn gfx1151_mq3_short_call_skips_widen(
     caps: &rdna_compute::arch_caps::ArchCaps,
     mq3_wide: bool,
     n: usize,
     legacy_max_batch: usize,
+    chunk_rows_requested: usize,
 ) -> bool {
     caps.is_gfx1151()
         && mq3_wide
+        && chunk_rows_requested > WIDENED_COMMIT_ROWS
         && legacy_max_batch <= WIDENED_COMMIT_ROWS
         && n <= legacy_max_batch
 }
@@ -1472,10 +1477,17 @@ fn dense_widened_omits_physical_pbs(
     mq3_wide: bool,
     n: usize,
     legacy_max_batch: usize,
+    chunk_rows_requested: usize,
     physical: Option<usize>,
 ) -> bool {
     if physical.is_some_and(|rows| n <= rows)
-        && gfx1151_mq3_short_call_skips_widen(caps, mq3_wide, n, legacy_max_batch)
+        && gfx1151_mq3_short_call_skips_widen(
+            caps,
+            mq3_wide,
+            n,
+            legacy_max_batch,
+            chunk_rows_requested,
+        )
     {
         false
     } else {
@@ -1533,6 +1545,7 @@ fn ordinary_wrapper_pbs_prepare(
             mq3_wide_route(gpu, weights),
             n,
             prefill_max_batch_for_model(gpu, weights),
+            prefill_chunk_rows_requested(gpu),
             physical,
         ) && ordinary_dense_widen_statically_admitted(gpu, weights, config, dn_state);
     let fp8_chunk512 = fp8_chunk512_for_gpu(gpu);
@@ -4025,6 +4038,7 @@ fn forward_prefill_batch_with_pbs_opts_inner(
     // always wins. Every parameter below comes from `plan_ordinary_prefill`,
     // the same planner the CPU installed-artifact tests call.
     let moe_facts = resident_moe_static_facts(gpu, weights, config, dn_state);
+    let chunk_rows_requested = prefill_chunk_rows_requested(gpu);
     let plan = plan_ordinary_prefill(
         &OrdinaryPlanRequest {
             call: ordinary_call_facts(
@@ -4040,7 +4054,7 @@ fn forward_prefill_batch_with_pbs_opts_inner(
             n,
             max_batch,
             explicit_max_batch: explicit_prefill_max_batch(),
-            chunk_rows_requested: prefill_chunk_rows_requested(gpu),
+            chunk_rows_requested,
             moe_request: moe_facts.request,
             moe_static_admitted: resident_moe_static_decision(&moe_facts).is_some(),
         },
@@ -4050,6 +4064,7 @@ fn forward_prefill_batch_with_pbs_opts_inner(
                 mq3_wide_route(gpu, weights),
                 n,
                 max_batch,
+                chunk_rows_requested,
             ) {
                 return Ok(max_batch);
             }
@@ -8856,8 +8871,9 @@ mod tests {
 
     /// gfx1151 symmetric MQ3V2 skips widened admission (and keeps any implicit
     /// cached PBS) for calls that fit a single legacy chunk (<= 256 rows) while
-    /// still widening longer calls (> 256). Other arches, non-MQ3 models, and
-    /// explicit ceilings above 512 keep the existing rule.
+    /// a widened chunk request (> 512) is active, and still widens longer calls
+    /// (> 256). Explicit sub-512 chunk requests, explicit ceilings above 512,
+    /// other arches, and non-MQ3 models keep the existing rule.
     #[test]
     fn gfx1151_mq3_short_calls_keep_physical_pbs_while_wide_calls_widen() {
         let caps_for = |arch: &str| {
@@ -8872,56 +8888,101 @@ mod tests {
             true,
             0,
             256,
+            8192,
             Some(512)
         ));
         for n in [1, 44, 127, 128, 256] {
             assert!(
-                gfx1151_mq3_short_call_skips_widen(&halo, true, n, 256),
+                gfx1151_mq3_short_call_skips_widen(&halo, true, n, 256, 8192),
                 "gfx1151 mq3 short n={n} must skip widened admission"
             );
             assert!(
-                !dense_widened_omits_physical_pbs(&halo, true, n, 256, Some(512)),
+                !dense_widened_omits_physical_pbs(&halo, true, n, 256, 8192, Some(512)),
                 "gfx1151 mq3 short n={n} must keep cached physical PBS"
             );
         }
+        // Exact boundary: n == physical keeps cached physical PBS.
+        assert!(!dense_widened_omits_physical_pbs(
+            &halo,
+            true,
+            256,
+            256,
+            8192,
+            Some(256)
+        ));
         for n in [257, 512, 1023, 4096, 8192] {
             assert!(
-                !gfx1151_mq3_short_call_skips_widen(&halo, true, n, 256),
+                !gfx1151_mq3_short_call_skips_widen(&halo, true, n, 256, 8192),
                 "gfx1151 mq3 wide n={n} must enter widened admission"
             );
             assert!(
-                dense_widened_omits_physical_pbs(&halo, true, n, 256, Some(512)),
+                dense_widened_omits_physical_pbs(&halo, true, n, 256, 8192, Some(512)),
                 "gfx1151 mq3 wide n={n} must omit cached physical PBS to widen"
             );
         }
-        // Explicit widened max_batch above 512 does not skip widening.
-        assert!(!gfx1151_mq3_short_call_skips_widen(&halo, true, 256, 1024));
+        // Explicit chunk_rows_requested <= 512 (e.g. HIPFIRE_PREFILL_CHUNK_ROWS=64 or 512)
+        // must not skip into max_batch; > 512 (513, 8192) still skips on short calls.
+        for req in [64, 256, 512] {
+            assert!(
+                !gfx1151_mq3_short_call_skips_widen(&halo, true, 127, 256, req),
+                "chunk_rows_requested={req} must fall through to chunk-limit planner"
+            );
+            assert!(
+                dense_widened_omits_physical_pbs(&halo, true, 127, 256, req, Some(512)),
+                "chunk_rows_requested={req} must not override physical PBS rule"
+            );
+        }
+        assert!(gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 127, 256, 513
+        ));
+        // Exact boundary on legacy_max_batch <= WIDENED_COMMIT_ROWS (512 vs 513).
+        assert!(gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 256, 512, 8192
+        ));
+        assert!(gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 512, 512, 8192
+        ));
+        assert!(!gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 256, 513, 8192
+        ));
+        assert!(!gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 256, 1024, 8192
+        ));
         // Without a cached physical PBS (reuse off) or when n exceeds it, wrapper leaves it to inner.
-        assert!(dense_widened_omits_physical_pbs(&halo, true, 44, 256, None));
+        assert!(dense_widened_omits_physical_pbs(
+            &halo, true, 44, 256, 8192, None
+        ));
         assert!(dense_widened_omits_physical_pbs(
             &halo,
             true,
             256,
             256,
+            8192,
             Some(128)
         ));
         // Non-MQ3 models on gfx1151 and other arches keep existing behavior.
-        assert!(!gfx1151_mq3_short_call_skips_widen(&halo, false, 44, 512));
+        assert!(!gfx1151_mq3_short_call_skips_widen(
+            &halo, false, 44, 512, 8192
+        ));
         assert!(dense_widened_omits_physical_pbs(
             &halo,
             false,
             44,
             512,
+            8192,
             Some(512)
         ));
         for arch in ["gfx1100", "gfx1201", "gfx1200"] {
             let caps = caps_for(arch);
-            assert!(!gfx1151_mq3_short_call_skips_widen(&caps, true, 44, 256));
+            assert!(!gfx1151_mq3_short_call_skips_widen(
+                &caps, true, 44, 256, 8192
+            ));
             assert!(dense_widened_omits_physical_pbs(
                 &caps,
                 true,
                 44,
                 256,
+                8192,
                 Some(512)
             ));
             assert!(!dense_widened_omits_physical_pbs(
@@ -8929,6 +8990,7 @@ mod tests {
                 true,
                 0,
                 256,
+                8192,
                 Some(512)
             ));
         }
