@@ -2101,6 +2101,20 @@ fn slice_moe_f32_view(src: &GpuTensor, offset_elems: usize, len_elems: usize) ->
     }
 }
 
+fn slice_moe_i32_view(src: &GpuTensor, offset_elems: usize, len_elems: usize) -> GpuTensor {
+    let byte_offset = offset_elems
+        .checked_mul(4)
+        .expect("slice_moe_i32_view offset overflow");
+    let byte_len = len_elems
+        .checked_mul(4)
+        .expect("slice_moe_i32_view length overflow");
+    GpuTensor {
+        buf: src.buf.byte_view(byte_offset, byte_len),
+        shape: vec![byte_len],
+        dtype: DType::Raw,
+    }
+}
+
 /// Debug localization hook controlled by `HIPFIRE_DUMP_HIDDEN`.
 ///
 /// When enabled, append the selected absolute-position row as a `u32` layer
@@ -8538,6 +8552,157 @@ fn prefill_wmma_chain_combine_stage(
         p.batch_size,
         grouped_rows,
     ))
+}
+
+fn prefill_qt53_row_exact_gate_up_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    moe_capture::act_capture(
+        gpu,
+        moe_capture::SITE_GATE_UP,
+        p.x_rot_batch,
+        p.batch_size,
+        p.gate_up_k,
+    )?;
+    let active = p
+        .batch_size
+        .checked_mul(p.k_top)
+        .and_then(|slots| slots.checked_mul(p.mi))
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact gate/up extent overflows".into()))?;
+    hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_batched(
+        p.expert_gate_up_ptrs,
+        p.topk_indices,
+        p.x_rot_batch,
+        p.gate_batch,
+        p.up_batch,
+        2 * p.mi,
+        p.gate_up_k,
+        p.k_top,
+        p.batch_size,
+    ))?;
+    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.gate_batch, 0, active)))?;
+    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.up_batch, 0, active)))?;
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_activation_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    total_slots: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let live = total_slots
+        .checked_mul(p.mi)
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact activation extent overflows".into()))?;
+    if moe_capture::swiglu_tap_installed() {
+        moe_capture::swiglu_tap_expose(gpu, total_slots, p.mi, |gpu, destination| {
+            let gate = slice_moe_f32_view(p.gate_batch, 0, live);
+            let up = slice_moe_f32_view(p.up_batch, 0, live);
+            gpu.silu_mul_f32(&gate, &up, destination)
+                .map_err(|e| DispatchError::Hip(e.to_string()))
+        })?;
+    }
+    let gate_live = slice_moe_f32_view(p.gate_batch, 0, live);
+    let up_live = slice_moe_f32_view(p.up_batch, 0, live);
+    let rot_live = slice_moe_f32_view(p.rot_batch, 0, live);
+    hip!(gpu.silu_mul_f32(&gate_live, &up_live, &rot_live))?;
+    hip!(gpu.rotate_x_mq_128_v2(&rot_live, &rot_live, p.mi, total_slots))?;
+    hip!(gpu.bf16_round_trip_f32(&rot_live))?;
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_down_ninepath_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    target: &GpuTensor,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let row_slots = 8usize
+        .checked_mul(p.mi)
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact ninepath slot width overflows".into()))?;
+    for r in 0..p.batch_size {
+        let idx_row = slice_moe_i32_view(p.topk_indices, r * 8, 8);
+        let wt_row = slice_moe_f32_view(p.topk_weights, r * 8, 8);
+        let gate_row = slice_moe_f32_view(p.gate_batch, r * row_slots, row_slots);
+        let up_row = slice_moe_f32_view(p.up_batch, r * row_slots, row_slots);
+        let out_row = slice_moe_f32_view(target, r * p.down_m, p.down_m);
+        hip!(gpu.gemv_mq4g128v2_moe_ninepath_d4_bf16rt(
+            p.expert_down_ptrs,
+            &idx_row,
+            &wt_row,
+            &gate_row,
+            &up_row,
+            &out_row,
+            p.down_m,
+            p.down_k,
+            p.n_exp,
+        ))?;
+    }
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_down_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    total_slots: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    moe_capture::act_capture(
+        gpu,
+        moe_capture::SITE_DOWN,
+        p.rot_batch,
+        total_slots,
+        p.down_k,
+    )?;
+    let active = total_slots
+        .checked_mul(p.down_m)
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact down extent overflows".into()))?;
+    hip!(gpu.gemv_mq4g128v2_moe_down_top10_indexed_batched_expanded(
+        p.expert_down_ptrs,
+        p.topk_indices,
+        p.rot_batch,
+        p.down_expanded,
+        p.down_m,
+        p.down_k,
+        p.batch_size,
+        p.n_exp,
+        p.k_top,
+    ))?;
+    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.down_expanded, 0, active)))?;
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_combine_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    target: &GpuTensor,
+) -> Result<(), DispatchError> {
+    hip!(gpu.moe_down_combine_k8_batched(
+        p.down_expanded,
+        p.topk_weights,
+        target,
+        p.down_m,
+        p.k_top,
+        p.batch_size,
+    ))?;
+    let shared_add_follows = natural_shared_prefill(p)
+        && p.recipe.shared_after_combine()
+        && p.prelude.shared.is_some()
+        && p.routed_out.is_none();
+    if p.recipe.bf16_round_trip() && !shared_add_follows {
+        let active = p
+            .batch_size
+            .checked_mul(p.down_m)
+            .ok_or_else(|| DispatchError::Hip("qt53 row-exact combine extent overflows".into()))?;
+        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(target, 0, active)))?;
+    }
+    Ok(())
 }
 
 fn prefill_mutation_fence_stage() -> Result<(), DispatchError> {

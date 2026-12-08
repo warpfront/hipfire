@@ -103,6 +103,42 @@ fn moe_router_topk_multirow_on(arch: &str) -> bool {
         && raw_inventory(arch, PrefillRoute::MoeRouterTopkMultirow)
 }
 
+/// Per-row router route for generic BF16-recipe few-row verify windows (256 experts, top-8).
+/// Matches the single-row AR decode tie-breaking order across equal BF16-rounded logits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrefillFewRowExactRouter {
+    /// `moe_router_softmax_topk_k8_wave64_exact` per row (gfx1151, or gfx1100 in Exact mode).
+    Wave64ExactPerRow,
+    /// `softmax_f32` + `moe_topk_renorm_k8` per row (non-wave64 arches: gfx1150, gfx1152,
+    /// gfx1100 Off, gfx90c, gfx1036).
+    SoftmaxTopkPerRow,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_few_row_exact_router(
+    bf16_round_trip: bool,
+    k_top: usize,
+    n_exp: usize,
+    route_rows: usize,
+    few_row_limit: usize,
+    is_gfx1151: bool,
+    is_gfx1100: bool,
+    is_gfx1201: bool,
+    w64_mode: rdna_compute::feature_flags::RouterW64Mode,
+) -> Option<PrefillFewRowExactRouter> {
+    if !bf16_round_trip || k_top != 8 || n_exp != 256 || route_rows > few_row_limit {
+        return None;
+    }
+    if is_gfx1151 || (is_gfx1100 && w64_mode == rdna_compute::feature_flags::RouterW64Mode::Exact) {
+        return Some(PrefillFewRowExactRouter::Wave64ExactPerRow);
+    }
+    if is_gfx1201 || (is_gfx1100 && w64_mode == rdna_compute::feature_flags::RouterW64Mode::Approx)
+    {
+        return None;
+    }
+    Some(PrefillFewRowExactRouter::SoftmaxTopkPerRow)
+}
+
 /// What a model adapter's eligible-forward boundary must do with the retained
 /// body on one forward.
 ///
@@ -2907,6 +2943,95 @@ pub(super) fn produce_prefill_route<'a>(
                             params.batch_size,
                             Gpu::MOE_ROUTER_FUSED_PREFILL_LANES,
                         )
+                    }
+                } else if let Some(exact_router) = prefill_few_row_exact_router(
+                    params.recipe.bf16_round_trip(),
+                    params.k_top,
+                    params.n_exp,
+                    gpu.route_rows(params.batch_size),
+                    gpu.few_row_limit(),
+                    gpu.arch_caps.is_gfx1151(),
+                    gpu.arch_caps.is_gfx1100(),
+                    gpu.arch_caps.is_gfx1201(),
+                    gpu.flags.gfx1100_router_w64,
+                ) {
+                    match exact_router {
+                        PrefillFewRowExactRouter::Wave64ExactPerRow => {
+                            #[cfg(feature = "moe-oracle")]
+                            super::router_observer::record(
+                                "prefill-row-exact-wave64",
+                                super::router_observer::RouterScoresAfterRoute::Logits,
+                                false,
+                            );
+                            let mut r_res = Ok(());
+                            for r in 0..params.batch_size {
+                                let s_row = super::slice_moe_f32_view(
+                                    scores,
+                                    r * params.n_exp,
+                                    params.n_exp,
+                                );
+                                let i_row = super::slice_moe_i32_view(
+                                    topk_indices,
+                                    r * params.k_top,
+                                    params.k_top,
+                                );
+                                let w_row = super::slice_moe_f32_view(
+                                    params.topk_weights,
+                                    r * params.k_top,
+                                    params.k_top,
+                                );
+                                if let Err(e) = gpu.moe_router_softmax_topk_k8_wave64_exact(
+                                    &s_row,
+                                    &i_row,
+                                    &w_row,
+                                    params.n_exp,
+                                    normalize,
+                                ) {
+                                    r_res = Err(e);
+                                    break;
+                                }
+                            }
+                            r_res
+                        }
+                        PrefillFewRowExactRouter::SoftmaxTopkPerRow => {
+                            #[cfg(feature = "moe-oracle")]
+                            super::router_observer::record(
+                                "prefill-row-exact-softmax-topk",
+                                super::router_observer::RouterScoresAfterRoute::Probabilities,
+                                false,
+                            );
+                            gpu.softmax_f32(scores)
+                                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                            let mut r_res = Ok(());
+                            for r in 0..params.batch_size {
+                                let s_row = super::slice_moe_f32_view(
+                                    scores,
+                                    r * params.n_exp,
+                                    params.n_exp,
+                                );
+                                let i_row = super::slice_moe_i32_view(
+                                    topk_indices,
+                                    r * params.k_top,
+                                    params.k_top,
+                                );
+                                let w_row = super::slice_moe_f32_view(
+                                    params.topk_weights,
+                                    r * params.k_top,
+                                    params.k_top,
+                                );
+                                if let Err(e) = gpu.moe_topk_renorm_k8(
+                                    &s_row,
+                                    &i_row,
+                                    &w_row,
+                                    params.n_exp,
+                                    normalize,
+                                ) {
+                                    r_res = Err(e);
+                                    break;
+                                }
+                            }
+                            r_res
+                        }
                     }
                 } else {
                     #[cfg(feature = "moe-oracle")]
@@ -11688,5 +11813,169 @@ mod retained_route_identity_tests {
         };
         let fresh: &'static [(u64, String)] = Box::leak(fresh.into_boxed_slice());
         assert!(bound(fresh).unwrap_err().contains("not bound"));
+    }
+
+    #[test]
+    fn prefill_few_row_exact_router_selects_by_arch_and_shape() {
+        use rdna_compute::feature_flags::RouterW64Mode;
+
+        // gfx1151: wave64 exact per row inside few_row_limit, None outside.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            Some(PrefillFewRowExactRouter::Wave64ExactPerRow)
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                8,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Off
+            ),
+            Some(PrefillFewRowExactRouter::Wave64ExactPerRow)
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                9,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        // Non-BF16 recipe or wrong expert/top-k geometry returns None.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                false,
+                8,
+                256,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                10,
+                256,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                128,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        // gfx1100 follows RouterW64Mode: Exact -> wave64 exact, Approx -> None, Off -> softmax+topk.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                true,
+                false,
+                RouterW64Mode::Exact
+            ),
+            Some(PrefillFewRowExactRouter::Wave64ExactPerRow)
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                true,
+                false,
+                RouterW64Mode::Approx
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                true,
+                false,
+                RouterW64Mode::Off
+            ),
+            Some(PrefillFewRowExactRouter::SoftmaxTopkPerRow)
+        );
+        // gfx1201 stays untouched (None); other arches (gfx1150, gfx90c, gfx1036) use softmax+topk.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                false,
+                true,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            Some(PrefillFewRowExactRouter::SoftmaxTopkPerRow)
+        );
     }
 }
