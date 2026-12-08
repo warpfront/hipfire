@@ -68,7 +68,7 @@ impl ArchModel for Qwen2Bundle {
 
     fn session_commit_live(&mut self, consumed: &[u32]) {
         self.engine
-            .commit_live_prefix(consumed, None, self.state.next_pos);
+            .commit_live_prefix(consumed, None, &mut self.state.next_pos);
     }
 
     fn engine_lanes_sampled(&self) -> Option<bool> {

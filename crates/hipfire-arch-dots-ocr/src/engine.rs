@@ -160,6 +160,9 @@ impl MeshLanes for DotsOcrBundle {
         self.lane_capacity()
     }
 
+    /// Kept although off-mode lane rows drift from a cold turn's: with no host
+    /// snapshot pool the record is the only multi-turn reuse, and
+    /// `serve.batch_exact=off` accepts lane-row drift (exact modes stay row-exact).
     fn keeps_records(&self) -> bool {
         true
     }
@@ -188,6 +191,10 @@ impl MeshLanes for DotsOcrBundle {
 
     fn rewind_point(&self, tag: u64) -> Option<usize> {
         self.engine.rewind_point(tag)
+    }
+
+    fn mark_for(&self, ran: &[u32]) -> Option<usize> {
+        self.engine.mark_for(ran)
     }
 
     fn step_lanes(
@@ -256,7 +263,7 @@ mod tests {
         let cfg = sample_cfg();
         let mut eng = Qwen2EngineState::new(&cfg, true);
         let prompt = vec![10, 151665, 151665, 20, 30];
-        eng.commit_live_prefix(&prompt, Some(0x1111), prompt.len());
+        eng.commit_live_prefix(&prompt, Some(0x1111), &mut prompt.len());
         // Same image reuses prefix up to prompt.len() - 1.
         assert_eq!(
             eng.live_prefix_len(&prompt, Some(0x1111), prompt.len(), 100),

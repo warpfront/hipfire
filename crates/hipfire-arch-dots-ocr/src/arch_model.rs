@@ -71,7 +71,7 @@ impl ArchModel for DotsOcrBundle {
     fn session_commit_live(&mut self, consumed: &[u32]) {
         let image_hash = self.engine.live_image_hash;
         self.engine
-            .commit_live_prefix(consumed, image_hash, self.state.next_pos);
+            .commit_live_prefix(consumed, image_hash, &mut self.state.next_pos);
         self.pending_embeds = None;
         self.pending_image_hash = None;
     }

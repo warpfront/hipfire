@@ -115,7 +115,6 @@ pub fn stage_continuous_batch(
                     .as_deref_mut()
                     .filter(|_| req.spec)
                     .map(|spec| spec as &mut dyn hipfire_runtime::spec::Speculator);
-                let windows = drafter.is_some();
                 let staged = m.state.as_deref_mut().and_then(|state| {
                     state.stage_engine_lanes(gpu, requested, req.sampled, drafter)
                 });
@@ -123,6 +122,13 @@ pub fn stage_continuous_batch(
                 if let Some(staged) = staged {
                     return Ok(match staged {
                         Ok(()) => {
+                            // What the staged lanes run, not whether a drafter was offered.
+                            let windows = m
+                                .state
+                                .as_deref_mut()
+                                .and_then(|s| s.mesh_family())
+                                .and_then(|f| f.mesh_lanes())
+                                .is_some_and(|l| l.windows());
                             eprintln!("[daemon] {arch_key} engine lanes staged: lanes={requested} windows={windows}");
                             BatchStaging {
                                 capable: true,

@@ -179,6 +179,9 @@ class Daemon:
                     r.update(abort_sent=s["prefill_progress"] is not None,
                              prefill_progress=s["prefill_progress"])
                 out[rid] = r
+                follow = (then or {}).get(rid)
+                if follow and follow[0] not in live:  # it ended before its abort trigger
+                    generate(*follow, None)
         return out
 
     def close(self):

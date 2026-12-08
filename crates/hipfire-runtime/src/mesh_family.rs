@@ -811,6 +811,14 @@ fn provision_one_owner(gpus: &mut Gpus, n_layers: usize) -> Result<()> {
     gpus.provision_mesh_edges(&admitted, &placement, 16)
 }
 
+/// [`MeshLanes::mark_for`] of a dense-KV family that keeps only its resident
+/// turn's start (`turn_start`, the reused prefix of the turn's prompt): a
+/// park of the request that ran `ran` rewinds there. `None` on a cold turn
+/// (start 0) or a start not inside `ran`.
+pub fn dense_turn_mark(turn_start: usize, ran: &[u32]) -> Option<usize> {
+    (turn_start > 0 && turn_start < ran.len()).then_some(turn_start)
+}
+
 /// Declarative whole-trunk step graph for a dense-attention KV-only transformer
 /// (`Embed`, `n_layers` x (`Attend` + `GatedMlp`), optional `Project` and
 /// `Argmax`). Shared by one-owner dense families (LLaMA, Qwen2, dots-ocr).
@@ -888,7 +896,16 @@ pub fn dense_kv_step_graph(
 
 #[cfg(test)]
 mod dense_kv_graph_tests {
-    use super::dense_kv_step_graph;
+    use super::{dense_kv_step_graph, dense_turn_mark};
+
+    #[test]
+    fn dense_turn_mark_is_the_turn_start_inside_ran() {
+        let ran = [1, 2, 3, 4, 5];
+        assert_eq!(dense_turn_mark(3, &ran), Some(3));
+        assert_eq!(dense_turn_mark(0, &ran), None);
+        assert_eq!(dense_turn_mark(5, &ran), None);
+        assert_eq!(dense_turn_mark(4, &ran[..3]), None);
+    }
 
     #[test]
     fn dense_kv_step_graph_rejects_zero_layers_and_headless_top1() {

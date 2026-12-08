@@ -2083,6 +2083,16 @@ pub fn is_batchable_la(dt: DType, arch: &str) -> bool {
     wmma_only || mq3_gfx10_scalar
 }
 
+/// Whether every projection of every layer takes the batched WMMA prefill
+/// ([`is_batchable_la`]): the weight half of [`forward_prefill_batch`]'s gate.
+pub fn layers_batchable(weights: &LlamaWeights, arch: &str) -> bool {
+    weights.layers.iter().all(|l| {
+        [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
+            .iter()
+            .all(|w| is_batchable_la(w.gpu_dtype, arch))
+    })
+}
+
 /// Per-call scratch for `forward_prefill_batch`. Holds [N × ...] working
 /// buffers reused across the per-layer loop. Sized once per model from
 /// `LlamaConfig` and reused across cycles by callers that retain it.
@@ -2291,15 +2301,7 @@ pub fn forward_prefill_batch_capture(
     const MIN_BATCH: usize = 4;
     let arch = gpu.arch.as_str();
     let kv_ok = kv_cache.quant_q8;
-    let weights_ok = weights.layers.iter().all(|l| {
-        is_batchable_la(l.wq.gpu_dtype, arch)
-            && is_batchable_la(l.wk.gpu_dtype, arch)
-            && is_batchable_la(l.wv.gpu_dtype, arch)
-            && is_batchable_la(l.wo.gpu_dtype, arch)
-            && is_batchable_la(l.w_gate.gpu_dtype, arch)
-            && is_batchable_la(l.w_up.gpu_dtype, arch)
-            && is_batchable_la(l.w_down.gpu_dtype, arch)
-    });
+    let weights_ok = layers_batchable(weights, arch);
     let eligible = !force_fallback && n >= MIN_BATCH && kv_ok && weights_ok;
 
     if !eligible {
@@ -2412,15 +2414,7 @@ pub fn forward_prefill_batch_chunk_captured(
 
     let arch = gpu.arch.as_str();
     let kv_ok = kv_cache.quant_q8;
-    let weights_ok = weights.layers.iter().all(|l| {
-        is_batchable_la(l.wq.gpu_dtype, arch)
-            && is_batchable_la(l.wk.gpu_dtype, arch)
-            && is_batchable_la(l.wv.gpu_dtype, arch)
-            && is_batchable_la(l.wo.gpu_dtype, arch)
-            && is_batchable_la(l.w_gate.gpu_dtype, arch)
-            && is_batchable_la(l.w_up.gpu_dtype, arch)
-            && is_batchable_la(l.w_down.gpu_dtype, arch)
-    });
+    let weights_ok = layers_batchable(weights, arch);
     assert!(
         kv_ok && weights_ok,
         "forward_prefill_batch_chunk_captured requires batched-eligible weights + KV"

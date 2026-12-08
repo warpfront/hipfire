@@ -210,17 +210,20 @@ impl Qwen2EngineState {
         }
     }
 
+    /// Commit `consumed` as the live history; `next_pos` rewinds to it when a
+    /// speculative turn that ended on EOS inside an accepted window ran past it.
     pub fn commit_live_prefix(
         &mut self,
         consumed: &[u32],
         image_hash: Option<u64>,
-        next_pos: usize,
+        next_pos: &mut usize,
     ) {
         if consumed.is_empty() {
             self.reset_live();
             return;
         }
-        let keep = consumed.len().min(next_pos);
+        let keep = consumed.len().min(*next_pos);
+        *next_pos = keep;
         self.live_tokens.clear();
         self.live_tokens.extend_from_slice(&consumed[..keep]);
         self.live_image_hash = image_hash;
@@ -422,6 +425,10 @@ impl Qwen2EngineState {
             .iter()
             .find(|l| l.tag == Some(tag))?;
         (lane.turn_start > 0).then_some(lane.turn_start)
+    }
+
+    pub fn mark_for(&self, ran: &[u32]) -> Option<usize> {
+        hipfire_runtime::mesh_family::dense_turn_mark(self.resident_turn_start, ran)
     }
 
     pub fn free_lane(&mut self, tag: u64) {
@@ -914,6 +921,9 @@ impl MeshLanes for Qwen2Bundle {
         self.lane_capacity()
     }
 
+    /// Kept although off-mode lane rows drift from a cold turn's: with no host
+    /// snapshot pool the record is the only multi-turn reuse, and
+    /// `serve.batch_exact=off` accepts lane-row drift (exact modes stay row-exact).
     fn keeps_records(&self) -> bool {
         true
     }
@@ -942,6 +952,10 @@ impl MeshLanes for Qwen2Bundle {
 
     fn rewind_point(&self, tag: u64) -> Option<usize> {
         self.engine.rewind_point(tag)
+    }
+
+    fn mark_for(&self, ran: &[u32]) -> Option<usize> {
+        self.engine.mark_for(ran)
     }
 
     fn step_lanes(
@@ -1027,12 +1041,19 @@ mod tests {
         let mut eng = super::Qwen2EngineState::new(&cfg, false);
         // Turn 1 committed prompt [1, 2, 3] + generated [4, 5] + EOS [99].
         let turn1 = vec![1, 2, 3, 4, 5, 99];
-        eng.commit_live_prefix(&turn1, None, turn1.len());
+        let mut next_pos = turn1.len();
+        eng.commit_live_prefix(&turn1, None, &mut next_pos);
         // Strict extension matches all 6 tokens (including EOS).
         let turn2 = vec![1, 2, 3, 4, 5, 99, 10, 11];
         assert_eq!(eng.live_prefix_len(&turn2, None, 6, 100), 6);
         // If device next_pos drifted ahead of committed history, strict reuse refuses.
         assert_eq!(eng.live_prefix_len(&turn2, None, 7, 100), 0);
+        // A spec turn that ended on EOS inside an accepted window (rows past
+        // the history) rewinds on commit, so the next turn still reuses it.
+        let mut next_pos = turn1.len() + 2;
+        eng.commit_live_prefix(&turn1, None, &mut next_pos);
+        assert_eq!(next_pos, turn1.len());
+        assert_eq!(eng.live_prefix_len(&turn2, None, next_pos, 100), 6);
         // Unrelated prompt sharing a partial prefix reuses 0 (no isolation leak).
         let unrelated = vec![1, 2, 88, 77];
         assert_eq!(eng.live_prefix_len(&unrelated, None, 6, 100), 0);

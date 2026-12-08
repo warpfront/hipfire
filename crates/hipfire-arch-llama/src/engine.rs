@@ -242,7 +242,10 @@ impl LlamaBundle {
             self.live_tokens.clear();
             return;
         }
+        // A speculative turn that ended on EOS inside an accepted window ran
+        // rows past the committed history: rewind to it so the next turn reuses.
         let keep = consumed.len().min(self.n_tokens);
+        self.n_tokens = keep;
         self.live_tokens.clear();
         self.live_tokens.extend_from_slice(&consumed[..keep]);
     }
@@ -462,12 +465,7 @@ impl MeshStepBindings for LlamaEngineBindings<'_> {
                     hipfire_runtime::config::get().prefill_batched,
                     self.bundle.kv.quant_q8,
                     tokens.len(),
-                ) && self.bundle.weights.layers.iter().all(|l| {
-                    llama::is_batchable_la(l.wq.gpu_dtype, &gpu.arch)
-                        && llama::is_batchable_la(l.wo.gpu_dtype, &gpu.arch)
-                        && llama::is_batchable_la(l.w_gate.gpu_dtype, &gpu.arch)
-                        && llama::is_batchable_la(l.w_down.gpu_dtype, &gpu.arch)
-                });
+                ) && llama::layers_batchable(&self.bundle.weights, &gpu.arch);
                 if batched {
                     if self.bundle.prefill_scratch.is_none() {
                         let pbs = PrefillBatchScratch::new(
@@ -655,6 +653,9 @@ impl MeshLanes for LlamaBundle {
         self.lane_capacity()
     }
 
+    /// Kept although off-mode lane rows drift from a cold turn's: with no host
+    /// snapshot pool the record is the only multi-turn reuse, and
+    /// `serve.batch_exact=off` accepts lane-row drift (exact modes stay row-exact).
     fn keeps_records(&self) -> bool {
         true
     }
@@ -743,6 +744,10 @@ impl MeshLanes for LlamaBundle {
             .iter()
             .find(|l| l.tag == Some(tag))?;
         (lane.turn_start > 0).then_some(lane.turn_start)
+    }
+
+    fn mark_for(&self, ran: &[u32]) -> Option<usize> {
+        hipfire_runtime::mesh_family::dense_turn_mark(self.resident_turn_start, ran)
     }
 
     fn step_lanes(
