@@ -13,7 +13,7 @@ use crate::dense::{emit_active_attempt_error, emit_dense_token_text};
 use hipfire_engine::terminal::check_abort;
 use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::prompt_frame::{
-    AssistantPrefix, ChatFrame, JinjaChatFrame, Message, Role, ToolCall, ToolTurnSplice,
+    AssistantPrefix, ChatFrame, JinjaChatFrame, Message, Role, ToolCall,
 };
 use hipfire_runtime::sampler::SamplerConfig;
 use hipfire_runtime::tokenizer::{TokenTextStream, Tokenizer};
@@ -635,72 +635,23 @@ pub fn try_run_llama_engine(
         }
         .build_with_user_tokens(&q_tokens)
     };
-    let prompt_tokens = if let Some(history) = messages_history {
-        if let Some(template) = m.chat_template.as_ref() {
-            let tokenizer = m.tokenizer.as_ref().unwrap();
-            let frame = JinjaChatFrame {
-                tokenizer,
-                template,
-                system: system_prompt,
-                user: prompt,
-                enable_thinking,
-                bos_token: None,
-                reasoning_strength: None,
-                reasoning_effort,
-            };
-            match crate::qwen::qwen_jinja_cached_history_tokens(
-                &frame,
-                &mut m.asst_turn_cache,
-                &cold_tokens,
-                history,
-                tools,
-                ToolTurnSplice::WholeBody,
-                "llama-engine",
-                Some(&m.conversation_tokens),
-            ) {
-                Ok(tokens) => tokens,
-                Err(e) => {
-                    if reasoning_effort.is_some() {
-                        emit_active_attempt_error(
-                            stdout,
-                            Some(id),
-                            &format!("llama-engine jinja build: {e}"),
-                            "validation",
-                            false,
-                            false,
-                        );
-                        let _ = stdout.flush();
-                        return true;
-                    }
-                    cold_tokens
-                }
-            }
-        } else {
-            let tokenizer = m.tokenizer.as_ref().unwrap();
-            let model_path = m.model_path.clone();
-            let cache_ref = &mut m.asst_turn_cache;
+    // History turns render from their text, never as a splice of the generated
+    // ids: a stopped Qwen3 turn's ids hold an empty think block and the EOS that
+    // the text does not, so a splice gave turn 2 another prompt than a cold
+    // daemon. A chat template renders the whole history (`cold_tokens`).
+    let prompt_tokens = match messages_history {
+        Some(history) if m.chat_template.is_none() => {
             hipfire_runtime::prompt_frame::build_cached_history(
-                tokenizer,
+                m.tokenizer.as_ref().unwrap(),
                 system_prompt,
                 history,
                 &q_tokens,
                 assistant_prefix,
-                crate::qwen::qwen_history_tool_render(&model_path),
-                |msg| {
-                    let stripped = crate::common::strip_think_for_fingerprint(&msg.content);
-                    let normalized =
-                        hipfire_runtime::tokenizer::maybe_normalize_prompt(&stripped).into_owned();
-                    let fp = hipfire_engine::turn_cache::asst_turn_fingerprint(
-                        &normalized,
-                        &msg.tool_calls,
-                    );
-                    crate::common::lookup_echoed_asst_turn(cache_ref, fp, &normalized, msg)
-                        .and_then(|turn| turn.content.as_ref().map(|c| c.token_ids.clone()))
-                },
+                crate::qwen::qwen_history_tool_render(&m.model_path),
+                |_| None,
             )
         }
-    } else {
-        cold_tokens
+        _ => cold_tokens,
     };
     if prompt_tokens.is_empty() {
         emit_active_attempt_error(
