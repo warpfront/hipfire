@@ -37,10 +37,11 @@ use hipfire_runtime::spec::{SpecStep, Speculator};
 use std::collections::VecDeque;
 use std::ops::Range;
 
-/// Whether `route` runs on the engine loop in this process: the flag is
-/// `engine` and the route is on the allowlist.
+/// Whether `route` runs on the engine loop for the loaded model: the loop is
+/// `engine` ([`hipfire_runtime::config::engine_loop`]) and the route is on the
+/// allowlist.
 pub fn runs_on_engine(route: crate::ar::GenerationRoute) -> bool {
-    hipfire_runtime::config::get().engine_loop && ENGINE_ROUTES.contains(&route)
+    hipfire_runtime::config::engine_loop() && ENGINE_ROUTES.contains(&route)
 }
 
 const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
@@ -87,7 +88,7 @@ impl Fallback {
 /// The active singleton request `id` fell back (`step`) for `reason`: its
 /// terminals carry it (engine loop only).
 pub fn fell_back(id: &str, step: Fallback, reason: &str) {
-    if !hipfire_runtime::config::get().engine_loop {
+    if !hipfire_runtime::config::engine_loop() {
         return;
     }
     eprintln!("[engine] {id}: {} ({reason})", step.kind());
@@ -126,7 +127,7 @@ pub fn load_admits_default_route(
     m: &mut hipfire_loader::LoadedModel,
     gpu: &mut rdna_compute::Gpu,
 ) -> Result<(), String> {
-    if !hipfire_runtime::config::get().engine_loop {
+    if !hipfire_runtime::config::engine_loop() {
         return Err("generation.engine_loop is legacy".to_string());
     }
     let greedy = serde_json::json!({
@@ -142,8 +143,21 @@ pub fn load_admits_default_route(
     run::load_admits(m, gpu, spec)
 }
 
-/// Configure `gpu.replay` for the newly loaded model and record whether the
-/// load's engine lanes must be declined to the legacy batch driver. A retained
+/// Decide `generation.engine_loop = auto` for `model` (the loaded model, or
+/// `None`): the engine loop runs the families whose lane gate passed on
+/// `beta`, Qwen4 Flash-Next (AR, native MTP, DFlash2; HIPF-522/HIPF-865) and
+/// Gemma 4 (AR, EAGLE; HIPF-545/HIPF-700/HIPF-911). Every other family keeps
+/// its own loop until its lane gate passes.
+pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>) {
+    let lane_gated = model.is_some_and(|m| {
+        m.gemma4().is_some() || m.qwen4().is_some_and(|b| b.config.profile.is_flash_next())
+    });
+    hipfire_runtime::config::set_engine_loop_auto(lane_gated);
+}
+
+/// Decide the newly loaded model's loop ([`select_auto_loop`]), configure
+/// `gpu.replay` for it and record whether the load's engine lanes must be
+/// declined to the legacy batch driver. A retained
 /// default (automatic or explicit) stays armed on the engine loop: a Single
 /// Qwen4 decode records and replays it as on the legacy loop, and lanes and
 /// verify windows run HIP beside it.
@@ -154,6 +168,7 @@ pub fn configure_load_replay_and_lanes(
     drafter_label: &str,
     redline_default: bool,
 ) {
+    select_auto_loop(Some(m));
     if gpu.replay.configure_model_default(redline_default) && redline_default {
         eprintln!(
             "[redline] enabling fail-closed retained default on {} \
@@ -162,7 +177,7 @@ pub fn configure_load_replay_and_lanes(
             gpu.replay.transport_name()
         );
     }
-    if hipfire_runtime::config::get().engine_loop {
+    if hipfire_runtime::config::engine_loop() {
         if let Err(reason) = load_admits_default_route(m, gpu) {
             m.engine_lanes_declined = true;
             if matches!(arch, "qwen4" | "gemma4" | "inkling2") {
@@ -190,7 +205,7 @@ fn capabilities(
         Err(reason) => serde_json::json!({ "engine": false, "reason": reason }),
     };
     let on_engine = |route: GenerationRoute| {
-        if !hipfire_runtime::config::get().engine_loop {
+        if !hipfire_runtime::config::engine_loop() {
             Err("generation.engine_loop is legacy".to_string())
         } else if runs_on_engine(route) {
             Ok(())
@@ -256,7 +271,7 @@ fn capabilities(
             })
         });
     serde_json::json!({
-        "loop": if hipfire_runtime::config::get().engine_loop { "engine" } else { "legacy" },
+        "loop": if hipfire_runtime::config::engine_loop() { "engine" } else { "legacy" },
         "ar": ar,
         "verify": verify,
         "session_reuse": session_reuse,

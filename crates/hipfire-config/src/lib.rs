@@ -2279,11 +2279,11 @@ pub static FIELDS: &[ConfigField] = &[
         "generation.engine_loop",
         "engine_loop",
         Generation,
-        DefaultValue::String("legacy"),
-        ValueRule::Enum(&["legacy", "engine"]),
+        DefaultValue::String("auto"),
+        ValueRule::Enum(&["auto", "legacy", "engine"]),
         true,
         "HIPFIRE_ENGINE_LOOP",
-        "Which generation loop runs an allowlisted route (G12 PoC): `legacy` (default) = the route's own loop, `engine` = the shared engine loop over the mesh executor. Today only the Qwen4 single-card AR route is allowlisted; every other route keeps its own loop whatever this says. Read once per process; every done envelope reports the loop that produced it as `loop`."
+        "Which generation loop runs an allowlisted route (G12): `auto` (default) = the shared engine loop for the families whose lane gate passed (Qwen4 Flash-Next, Gemma 4), the route's own loop for every other family; `engine` = the engine loop for every allowlisted route; `legacy` = the route's own loop for every route (kept for one release). Routes off the allowlist keep their own loop whatever this says. Each load decides `auto` for its own model; every done envelope reports the loop that produced it as `loop`."
     ),
     process_field!(
         "kernel.flash_partials_batch",

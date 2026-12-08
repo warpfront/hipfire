@@ -9,6 +9,7 @@
 //! fields instead of hitting `std::env::var` on every call.
 
 use crate::route_sku::{DenseWeights, RouteSku};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 /// Exact GPU arches whose retained PM4 decode of the symmetric-expert A3B SKU
@@ -581,12 +582,30 @@ pub struct RuntimeConfig {
     /// load on a discrete GPU places its untied passthrough token embedding in
     /// pinned host RAM. Read by the loader and the capacity projection.
     pub embed_host: bool,
-    /// `generation.engine_loop` / `HIPFIRE_ENGINE_LOOP` = `engine`: allowlisted
-    /// routes run on the shared engine loop (G12 PoC). Default `legacy`.
-    pub engine_loop: bool,
+    /// `generation.engine_loop` / `HIPFIRE_ENGINE_LOOP`: `Some(true)` =
+    /// `engine`, `Some(false)` = `legacy`, `None` = `auto` (default), which
+    /// each load decides for its model ([`set_engine_loop_auto`]). Read the
+    /// effective value with [`engine_loop`].
+    pub engine_loop: Option<bool>,
 }
 
 static CONFIG: OnceLock<RuntimeConfig> = OnceLock::new();
+static ENGINE_LOOP_AUTO: AtomicBool = AtomicBool::new(false);
+
+/// Whether allowlisted routes run on the shared engine loop for the loaded
+/// model: `engine` / `legacy` as configured, `auto` as the last
+/// [`set_engine_loop_auto`] decided (`false` before any load).
+pub fn engine_loop() -> bool {
+    get()
+        .engine_loop
+        .unwrap_or_else(|| ENGINE_LOOP_AUTO.load(Ordering::Relaxed))
+}
+
+/// The `auto` decision for the model the daemon loads: whether its family
+/// passed its lane gate. The daemon holds one model, so the last load decides.
+pub fn set_engine_loop_auto(lane_gated: bool) {
+    ENGINE_LOOP_AUTO.store(lane_gated, Ordering::Relaxed);
+}
 
 pub fn get() -> &'static RuntimeConfig {
     CONFIG.get_or_init(|| {
@@ -698,7 +717,11 @@ impl RuntimeConfig {
             yarn_factor: value("HIPFIRE_YARN_FACTOR").and_then(|value| value.parse().ok()),
             npu_spillover: value("HIPFIRE_NPU_SPILLOVER").as_deref() == Some("1"),
             embed_host: value("HIPFIRE_EMBED_HOST").as_deref() != Some("0"),
-            engine_loop: value("HIPFIRE_ENGINE_LOOP").as_deref() == Some("engine"),
+            engine_loop: match value("HIPFIRE_ENGINE_LOOP").as_deref() {
+                Some("engine") => Some(true),
+                Some("legacy") => Some(false),
+                _ => None,
+            },
         }
     }
 }
