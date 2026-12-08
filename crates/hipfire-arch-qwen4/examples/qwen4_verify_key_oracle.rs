@@ -760,12 +760,12 @@ fn fault_phase(
     ))
 }
 
-/// Size the spec hidden / DFlash2 capture once for the widest consumer (prompt prefill with
-/// capture) before the verify-width scratch, and return the verify-width scratch.
-fn new_verify_scratch(rig: &mut Rig) -> Result<Box<dyn SpecScratch>, String> {
+/// Size the spec hidden / DFlash2 capture once for `sizing_rows` (the widest consumer, prompt
+/// prefill with capture) before the verify-width scratch, and return the verify-width scratch.
+fn new_verify_scratch(rig: &mut Rig, sizing_rows: usize) -> Result<Box<dyn SpecScratch>, String> {
     let sizing = rig
         .bundle
-        .new_spec_scratch(&mut rig.gpu, rig.prompt.len().max(64))
+        .new_spec_scratch(&mut rig.gpu, sizing_rows)
         .map_err(|e| format!("sizing new_spec_scratch: {e}"))?;
     sizing.free(&mut rig.gpu);
     rig.bundle
@@ -793,18 +793,25 @@ fn cross_phase(
         if let Some(old) = scratch.take() {
             old.free(&mut rig.gpu);
         }
-        rig.bundle
-            .lab_arm_dflash(if dflash { args.dflash_layers.clone() } else { Vec::new() });
-        let stage_scratch = scratch.insert(new_verify_scratch(rig)?);
-        let (stage_ok, walk) =
-            walk_phase(rig, &mut **stage_scratch, args, ring_rows, index > 0)?;
+        rig.bundle.lab_arm_dflash(if dflash {
+            args.dflash_layers.clone()
+        } else {
+            Vec::new()
+        });
+        // Sized to the verify rows: growing the verify ring (a larger sizing) is refused while
+        // the previous stage's last window still holds its retained snapshot entry.
+        let stage_scratch = scratch.insert(new_verify_scratch(rig, MAX_ROWS)?);
+        let (stage_ok, walk) = walk_phase(rig, &mut **stage_scratch, args, ring_rows, index > 0)?;
         ok &= stage_ok;
         stages.push(json!({
             "capture": if dflash { "dflash_layers" } else { "wide_hidden" },
             "ok": stage_ok, "walk": walk,
         }));
     }
-    Ok((ok, json!({"ok": ok, "first": args.cross_first, "stages": stages})))
+    Ok((
+        ok,
+        json!({"ok": ok, "first": args.cross_first, "stages": stages}),
+    ))
 }
 
 fn run() -> Result<bool, String> {
@@ -843,7 +850,8 @@ fn run() -> Result<bool, String> {
     if args.phase != "cross" {
         rig.bundle.lab_arm_dflash(args.dflash_layers.clone());
     }
-    let mut scratch = Some(new_verify_scratch(&mut rig)?);
+    let sizing_rows = rig.prompt.len().max(64);
+    let mut scratch = Some(new_verify_scratch(&mut rig, sizing_rows)?);
     let trace_len = (12 * args.windows * 2).max(args.windows * 35 + 64) + 32;
     rig.trace(trace_len)?;
     install_observer(&mut rig);
