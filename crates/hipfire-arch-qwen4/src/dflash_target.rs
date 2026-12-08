@@ -575,10 +575,9 @@ impl Qwen4Bundle {
         let hip = BundleError::Hip;
         gpu.rotate_x_mq_batched(&rows_in, &rotation, width, rows)
             .map_err(hip)?;
-        // The ranking GEMM is the gfx12 WMMA MQ2 projection (each weight row dequantized once for
-        // all rows; the logits only rank, so its F16 inputs cost nothing); it accumulates into Y.
-        gpu.zero_f32(&approx).map_err(hip)?;
-        gpu.gemm_mq2g256v2_residual_wmma_gfx12(&rank.copy, &rotation, &approx, vocab, width, rows)
+        // The ranking projection is the gfx12 WMMA MQ2 GEMM (each weight row dequantized once for
+        // all rows); it zeroes `approx` and accumulates into it.
+        gpu.rank_head_project(&rank.copy, &rotation, &approx, vocab, width, rows)
             .map_err(hip)?;
         gpu.rank_head_select(&approx, &rank.scratch, &rank.cand, vocab, rows)
             .map_err(hip)?;

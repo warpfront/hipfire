@@ -412,9 +412,8 @@ fn pm4_record_replay_equals_eager_for_the_whole_ranked_chain() {
         let chain = |gpu: &mut Gpu| {
             gpu.rotate_x_mq_batched(&hidden, &rot, width, rows)
                 .expect("rotate");
-            gpu.zero_f32(&approx).expect("zero");
-            gpu.gemm_mq2g256v2_residual_wmma_gfx12(&head2, &rot, &approx, vocab, width, rows)
-                .expect("rank gemm");
+            gpu.rank_head_project(&head2, &rot, &approx, vocab, width, rows)
+                .expect("rank projection");
             gpu.rank_head_select(&approx, &scratch, &cand, vocab, rows)
                 .expect("select");
             gpu.rank_head_rescore(&head6, &rot, &cand, &exact, rows)

@@ -45,6 +45,23 @@ impl Gpu {
         self.arch_caps.is_gfx1201() && !self.replay.is_recording()
     }
 
+    /// The ranking projection of the ranked head: `approx` (`[rows, vocab]` F32) is zeroed and
+    /// accumulates the gfx12 WMMA MQ2 projection of the FWHT-rotated `rows` rows of `rotation`
+    /// (`[rows, width]` F32) through the MQ2 copy `rank_copy` of the head. The logits only rank
+    /// the candidates, so the projection's F16 inputs cost nothing.
+    pub fn rank_head_project(
+        &mut self,
+        rank_copy: &GpuTensor,
+        rotation: &GpuTensor,
+        approx: &GpuTensor,
+        vocab: usize,
+        width: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.zero_f32(approx)?;
+        self.gemm_mq2g256v2_residual_wmma_gfx12(rank_copy, rotation, approx, vocab, width, rows)
+    }
+
     /// The exact top-[`RANK_HEAD_CANDIDATES`] token ids of each of `rows` rows of `logits`
     /// (`[rows, vocab]` F32) into `cand` (`[rows, RANK_HEAD_CANDIDATES]` i32 storage), as a set:
     /// every id whose logit is above the N-th largest, then the lowest ids among those equal to
