@@ -108,7 +108,7 @@ pub fn stage_continuous_batch(
             // scheduler over whole-step lanes (no legacy batch driver). With
             // an EAGLE drafter (`serve_vmm_batch.spec`) the lanes run its
             // windows.
-            if hipfire_runtime::config::get().engine_loop {
+            if hipfire_runtime::config::get().engine_loop && !m.engine_lanes_declined {
                 let max_seq = m.max_seq;
                 let mut speculator = m.speculator.take();
                 let drafter = speculator
@@ -724,6 +724,7 @@ fn stage_qwen4_lanes(
         }
         (None, "single")
             if hipfire_runtime::config::get().engine_loop
+                && !m.engine_lanes_declined
                 && !m.speculator.as_ref().is_some_and(|s| s.name() == "mtp") =>
         {
             Some("engine loop: speculative requests verify on the resident state".to_string())
@@ -758,6 +759,7 @@ fn stage_qwen4_lanes(
         && spec.is_none()
         && topology == "single"
         && hipfire_runtime::config::get().engine_loop
+        && !m.engine_lanes_declined
         && !bundle.config.profile.dflash2_mixed_read())
     .then(|| {
         m.speculator
@@ -906,6 +908,7 @@ fn stage_qwen4_lanes(
     // are another rule: there sampled requests stay resident.
     if topology == "single"
         && hipfire_runtime::config::get().engine_loop
+        && !m.engine_lanes_declined
         && spec_on_k.is_some()
         && req.sampled
     {

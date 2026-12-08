@@ -2616,15 +2616,14 @@ fn main() {
                                  default is withheld for this load (save-free verify keeps HIP)"
                             );
                         }
-                        if gpu.replay.configure_model_default(redline_default) && redline_default {
-                            eprintln!(
-                                "[redline] enabling fail-closed retained default on {} \
-                                 (model_arch={arch}, drafter={}, transport={})",
-                                gpu.arch,
+                        let redline_default =
+                            hipfire_generate::engine::configure_load_replay_and_lanes(
+                                &mut m,
+                                &mut gpu,
+                                arch,
                                 attached.label(),
-                                gpu.replay.transport_name()
+                                redline_default,
                             );
-                        }
                         // NOP pacing is certified for the gfx1201 Qwen3.5-dense
                         // retained tape only; MQ4R and every other retained
                         // default keep their unpaced tapes.
