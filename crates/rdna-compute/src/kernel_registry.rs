@@ -6115,6 +6115,28 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::GEMM_MQ3G256V2_RESIDUAL_WMMA_GFX12_BT_SRC,
             ["gemm_mq3g256v2_residual_wmma_gfx12_bt12"]
         );
+        // DFlash2 ranked draft head (`developer.qwen4_dflash2_rank_head`): the
+        // MQ2 rank projection launches the gfx12 MQ2 residual WMMA GEMM.
+        add!(
+            "gemm_mq2g256v2_residual_wmma_gfx12_mq5v2",
+            kernels::GEMM_MQ2G256V2_RESIDUAL_WMMA_GFX12_SRC,
+            ["gemm_mq2g256v2_residual_wmma_gfx12"]
+        );
+        add!(
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt4_mq5v2",
+            kernels::GEMM_MQ2G256V2_RESIDUAL_WMMA_GFX12_BT_SRC,
+            ["gemm_mq2g256v2_residual_wmma_gfx12_bt4"]
+        );
+        add!(
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt8_mq5v2",
+            kernels::GEMM_MQ2G256V2_RESIDUAL_WMMA_GFX12_BT_SRC,
+            ["gemm_mq2g256v2_residual_wmma_gfx12_bt8"]
+        );
+        add!(
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt12_mq5v2",
+            kernels::GEMM_MQ2G256V2_RESIDUAL_WMMA_GFX12_BT_SRC,
+            ["gemm_mq2g256v2_residual_wmma_gfx12_bt12"]
+        );
         // Discovery batch R7 (cell R7, hold frj-disc-r7-v2-01, mq4r A3B):
         // `Gpu::gemm_hfq4g256_moe_grouped_wmma*` picks the gfx12 module on
         // RDNA4 (`HIPFIRE_MOE_GROUPED_M2` developer opt-in is not registered);
@@ -13695,8 +13717,15 @@ mod tests {
         const Q8G_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_q8g"];
         // The K=2048 draft-head top-8 re-score (shares the MQ6G256V2 source family).
         const TOPK8_K2048_ADDED_MODULES: [&str; 1] = ["topk8_rescore_mq6g256v2_k2048"];
-        // The DFlash2 ranked draft head (`developer.qwen4_dflash2_rank_head`).
-        const RANK_HEAD_ADDED_MODULES: [&str; 1] = ["dflash2_rank_head"];
+        // The DFlash2 ranked draft head (`developer.qwen4_dflash2_rank_head`): its
+        // kernels and the gfx12 MQ2 residual WMMA GEMM that ranks the vocabulary.
+        const RANK_HEAD_ADDED_MODULES: [&str; 5] = [
+            "dflash2_rank_head",
+            "gemm_mq2g256v2_residual_wmma_gfx12_mq5v2",
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt4_mq5v2",
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt8_mq5v2",
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt12_mq5v2",
+        ];
         // The fp8 split-K QSA decode attention of the 35B-A3B shape (selected at
         // the first decode step, so it must compile before ready).
         const QSA_SPLITK_FP8_ADDED_MODULES: [&str; 1] = ["qsa_decode_splitk"];
