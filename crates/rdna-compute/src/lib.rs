@@ -171,6 +171,7 @@ pub mod qwen4_moe_down_a8;
 pub mod railgun_check;
 pub mod railgun_quarantine;
 pub mod railgun_window;
+pub mod rank_head;
 pub mod rdna;
 pub mod replay;
 pub mod retained_keys;

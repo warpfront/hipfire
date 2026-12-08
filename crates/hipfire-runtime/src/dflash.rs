@@ -6126,6 +6126,32 @@ pub struct SelectorReadback {
     pub rank: usize,
 }
 
+/// Where a selector walk's per-row raw top-K comes from.
+pub enum SelectorLogits<'a> {
+    /// The dense logits of the rows, each `weights.selector_logit_vocab()` wide: the readback
+    /// runs `topk_values_batched_f32` over them.
+    Dense(&'a GpuTensor),
+    /// A ranked head already enqueued the rows' top-K into `scratch.topk_ids` /
+    /// `scratch.topk_vals` (`[rows, K]`, [`rdna_compute::rank_head`]). A row it could not
+    /// certify carries `-1` in its first id; if the readback finds one, the closure produces the
+    /// dense logits of the window, the same top-K primitive runs over them and the ids and
+    /// values are read again: the walk then sees exactly what the dense head gives.
+    Ranked(&'a mut dyn FnMut(&mut Gpu) -> HipResult<GpuTensor>),
+}
+
+/// Windows whose selector input came from a ranked head, and how many of them needed the dense
+/// head after all (a row the ranked head could not certify).
+static RANKED_WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RANKED_DENSE_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(ranked windows, dense fallbacks)` since the process started ([`SelectorLogits::Ranked`]).
+pub fn ranked_head_counts() -> (u64, u64) {
+    (
+        RANKED_WINDOWS.load(std::sync::atomic::Ordering::Relaxed),
+        RANKED_DENSE_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// The device half of a selector walk: the hidden projection GEMM and the raw
 /// top-K over `rows` rows of `logits` (each `weights.selector_logit_vocab()`
 /// wide), read back with one wait. Scoring is the caller's
@@ -6137,6 +6163,25 @@ pub fn selector_readback_device(
     scratch: &DflashScratch,
     hidden: &GpuTensor,
     logits: &GpuTensor,
+    rows: usize,
+) -> HipResult<SelectorReadback> {
+    selector_readback_with(
+        gpu,
+        weights,
+        scratch,
+        hidden,
+        SelectorLogits::Dense(logits),
+        rows,
+    )
+}
+
+/// [`selector_readback_device`] over any [`SelectorLogits`] source.
+pub fn selector_readback_with(
+    gpu: &mut Gpu,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden: &GpuTensor,
+    logits: SelectorLogits<'_>,
     rows: usize,
 ) -> HipResult<SelectorReadback> {
     if rows == 0 {
@@ -6157,8 +6202,10 @@ pub fn selector_readback_device(
     if hidden.buf.size() < rows * 4 {
         return Err(hip_bridge::HipError::new(0, "hidden buffer too small"));
     }
-    if logits.buf.size() < rows * vocab * 4 {
-        return Err(hip_bridge::HipError::new(0, "logits buffer too small"));
+    if let SelectorLogits::Dense(logits) = &logits {
+        if logits.buf.size() < rows * vocab * 4 {
+            return Err(hip_bridge::HipError::new(0, "logits buffer too small"));
+        }
     }
     // Project hidden -> rank, then the raw GPU top-K; all three readbacks (projection, ids,
     // values) are enqueued behind both kernels on the decode stream and read with one wait.
@@ -6179,7 +6226,13 @@ pub fn selector_readback_device(
         let _marker = "topk_values_batched_f32";
         let _ = _marker;
     }
-    gpu.topk_values_batched_f32(logits, &ids_slice, &vals_slice, vocab, k, rows)?;
+    let mut dense = match logits {
+        SelectorLogits::Dense(logits) => {
+            gpu.topk_values_batched_f32(logits, &ids_slice, &vals_slice, vocab, k, rows)?;
+            None
+        }
+        SelectorLogits::Ranked(dense) => Some(dense),
+    };
     let mut host_proj = vec![0f32; rows * rank];
     let mut ids_bytes = vec![0u8; rows * k * 4];
     let mut vals_bytes = vec![0u8; rows * k * 4];
@@ -6188,6 +6241,30 @@ pub fn selector_readback_device(
         (&ids_slice.buf, &mut ids_bytes[..]),
         (&vals_slice.buf, &mut vals_bytes[..]),
     ])?;
+    if let Some(dense) = dense.as_mut() {
+        RANKED_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let marked = (0..rows).any(|row| {
+            let at = row * k * 4;
+            i32::from_ne_bytes([
+                ids_bytes[at],
+                ids_bytes[at + 1],
+                ids_bytes[at + 2],
+                ids_bytes[at + 3],
+            ]) == -1
+        });
+        if marked {
+            RANKED_DENSE_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let logits = dense(gpu)?;
+            if logits.buf.size() < rows * vocab * 4 {
+                return Err(hip_bridge::HipError::new(0, "logits buffer too small"));
+            }
+            gpu.topk_values_batched_f32(&logits, &ids_slice, &vals_slice, vocab, k, rows)?;
+            gpu.dtoh_stream_ordered_batch(&mut [
+                (&ids_slice.buf, &mut ids_bytes[..]),
+                (&vals_slice.buf, &mut vals_bytes[..]),
+            ])?;
+        }
+    }
     let (ids, unaries) = decode_top(&ids_bytes, &vals_bytes);
     Ok(SelectorReadback {
         projection: host_proj,
@@ -6250,12 +6327,45 @@ pub fn propose_candidates_device_penalized_traced(
     ready: &mut impl FnMut(&mut Gpu) -> HipResult<()>,
     trace: Option<&mut SelectorTrace>,
 ) -> HipResult<DflashCandidateProposal> {
+    propose_candidates_selector_traced(
+        gpu,
+        weights,
+        scratch,
+        hidden,
+        SelectorLogits::Dense(logits),
+        rows,
+        anchor,
+        temperature,
+        uniforms,
+        penalty,
+        ready,
+        trace,
+    )
+}
+
+/// [`propose_candidates_device_penalized_traced`] over any [`SelectorLogits`] source: the
+/// selector walk is the same, only where the raw top-K comes from differs.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_candidates_selector_traced(
+    gpu: &mut Gpu,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden: &GpuTensor,
+    logits: SelectorLogits<'_>,
+    rows: usize,
+    anchor: u32,
+    temperature: f32,
+    uniforms: Option<&[f32]>,
+    penalty: Option<&mut SelectorPenalty<'_>>,
+    ready: &mut impl FnMut(&mut Gpu) -> HipResult<()>,
+    trace: Option<&mut SelectorTrace>,
+) -> HipResult<DflashCandidateProposal> {
     let SelectorReadback {
         projection: host_proj,
         ids: top_ids,
         unaries: top_vals,
         ..
-    } = selector_readback_device(gpu, weights, scratch, hidden, logits, rows)?;
+    } = selector_readback_with(gpu, weights, scratch, hidden, logits, rows)?;
     ready(gpu)?;
     let mut captured = trace.is_some().then(Vec::new);
     let proposal = propose_candidates_from_rows_penalized(

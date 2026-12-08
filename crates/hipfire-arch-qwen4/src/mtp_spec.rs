@@ -1866,6 +1866,19 @@ impl SpecTarget for Qwen4Bundle {
             .map_err(|error| error.to_string())
     }
 
+    fn lm_head_topk_ranked_device(
+        &mut self,
+        gpu: &mut Gpu,
+        hidden_rows: &GpuTensor,
+        n: usize,
+        k: usize,
+        ids: &GpuTensor,
+        vals: &GpuTensor,
+    ) -> Result<bool, String> {
+        self.dflash_lm_head_topk_ranked(gpu, hidden_rows, n, k, ids, vals)
+            .map_err(|error| error.to_string())
+    }
+
     fn commit_prefix(
         &mut self,
         gpu: &mut Gpu,

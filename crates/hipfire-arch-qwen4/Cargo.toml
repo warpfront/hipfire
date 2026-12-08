@@ -89,6 +89,11 @@ required-features = ["lab", "reference-parity"]
 name = "qwen4_kld"
 required-features = ["lab"]
 
+# The ranked DFlash2 draft head against the dense head over real windows (typed key `developer.qwen4_dflash2_rank_head`).
+[[example]]
+name = "qwen4_df2_head_oracle"
+required-features = ["lab"]
+
 # Served-route (EP) twin of `qwen4_kld eval --decode`: same references, estimator and decode route, loaded through the product loader.
 [[example]]
 name = "qwen4_ep_kld"

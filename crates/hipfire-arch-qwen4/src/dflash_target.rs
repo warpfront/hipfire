@@ -26,6 +26,27 @@ pub(crate) struct Qwen4DflashTarget {
     /// Rows of the drafter's feature sink a prefill keeps (its window);
     /// `None` keeps every row.
     window: Option<usize>,
+    /// The ranked draft head ([`Qwen4Bundle::dflash_lm_head_topk_ranked`]), built on first use.
+    rank: Option<Qwen4RankHead>,
+    /// Building the ranked head failed once: the dense head stays for this target.
+    rank_unavailable: bool,
+}
+
+/// Device state of the ranked draft head: the MQ2 copy of the target's MQ6 `lm_head` and the
+/// per-row candidate, exact-logit and selection scratch ([`rdna_compute::rank_head`]).
+struct Qwen4RankHead {
+    copy: GpuTensor,
+    /// Rows the scratch below holds.
+    rows: usize,
+    cand: GpuTensor,
+    exact: GpuTensor,
+    scratch: GpuTensor,
+}
+
+impl Qwen4RankHead {
+    fn tensors(self) -> [GpuTensor; 4] {
+        [self.copy, self.cand, self.exact, self.scratch]
+    }
 }
 
 impl Qwen4DflashTarget {
@@ -35,6 +56,7 @@ impl Qwen4DflashTarget {
             .capture
             .into_iter()
             .chain(self.embed.into_iter().flatten())
+            .chain(self.rank.into_iter().flat_map(Qwen4RankHead::tensors))
         {
             if let Err(error) = gpu.free_tensor(tensor) {
                 first.get_or_insert(error);
@@ -42,6 +64,40 @@ impl Qwen4DflashTarget {
         }
         first.map_or(Ok(()), Err)
     }
+}
+
+/// Whether the Qwen4 DFlash2 draft head ranks the vocabulary with an MQ2 copy of the target head
+/// and rescores the candidates exactly (`developer.qwen4_dflash2_rank_head`, env
+/// `HIPFIRE_QWEN4_DFLASH2_RANK_HEAD`; default off).
+fn rank_head_requested() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        hipfire_config::developer_typed_bool("HIPFIRE_QWEN4_DFLASH2_RANK_HEAD") == Some(true)
+    });
+    *ON
+}
+
+/// What the ranked draft head and the dense head produced for the same draft rows, for the lab
+/// oracle ([`Qwen4Bundle::dflash_rank_head_probe`]); every matrix is row-major over `rows`.
+pub struct RankHeadProbe {
+    pub rows: usize,
+    pub vocab: usize,
+    /// Selector K of `ranked_*` / `dense_*`.
+    pub k: usize,
+    /// Candidates per row ([`rdna_compute::rank_head::RANK_HEAD_CANDIDATES`]).
+    pub candidates: usize,
+    /// MQ2-copy logits `[rows, vocab]`.
+    pub approx: Vec<f32>,
+    /// Dense MQ6 logits `[rows, vocab]`.
+    pub dense: Vec<f32>,
+    /// Candidate token ids `[rows, candidates]` and their exact logits.
+    pub cand: Vec<i32>,
+    pub exact: Vec<f32>,
+    /// The ranked head's top-K (`-1` first id: row not certified).
+    pub ranked_ids: Vec<i32>,
+    pub ranked_vals: Vec<f32>,
+    /// The selector's top-K over the dense logits (`topk_values_batched_f32`).
+    pub dense_ids: Vec<i32>,
+    pub dense_vals: Vec<f32>,
 }
 
 fn forward_error(message: impl Into<String>) -> BundleError {
@@ -106,6 +162,8 @@ impl Qwen4Bundle {
             capture_rows: 0,
             embed: None,
             window: None,
+            rank: None,
+            rank_unavailable: false,
         });
     }
 
@@ -391,6 +449,236 @@ impl Qwen4Bundle {
         gpu.lane_rows_scope = rows_scope;
         result.map_err(|error| forward_error(format!("DFlash2 head: {error:?}")))?;
         Ok(logits)
+    }
+
+    /// Whether the ranked draft head applies to this target on this device: the typed key is on
+    /// (or `force`, the lab oracle), exact gfx1201, the Qwen4-35B-A3B head (hidden 2048,
+    /// MQ6G256V2 rows of the vocabulary's width) and no open Redline recording.
+    fn rank_head_applies(&self, gpu: &Gpu, force: bool) -> bool {
+        use rdna_compute::rank_head::{RANK_HEAD_CANDIDATES, RANK_HEAD_HIDDEN};
+        (force || rank_head_requested())
+            && gpu.rank_head_enabled()
+            && self.dflash.is_some()
+            && self.config.profile.is_moe_35b()
+            && self.config.hidden_size == RANK_HEAD_HIDDEN
+            && self.config.vocab_size >= RANK_HEAD_CANDIDATES
+            && dense_ref(&self.weights, &self.weights.root.lm_head).is_ok_and(|head| {
+                head.dtype == DType::MQ6G256V2
+                    && head.m == self.config.vocab_size
+                    && head.k == RANK_HEAD_HIDDEN
+            })
+    }
+
+    /// Build the ranked head's MQ2 copy once and size its scratch for `rows` draft rows.
+    fn ensure_rank_head(&mut self, gpu: &mut Gpu, rows: usize) -> Result<(), BundleError> {
+        use rdna_compute::rank_head::{RANK_HEAD_CANDIDATES, RANK_HEAD_ROW_WORDS};
+        let vocab = self.config.vocab_size;
+        let hidden = self.config.hidden_size;
+        let have = self
+            .dflash
+            .as_ref()
+            .and_then(|target| target.rank.as_ref())
+            .map(|rank| rank.rows);
+        if have.is_some_and(|have| have >= rows) {
+            return Ok(());
+        }
+        let copy = match self.dflash.as_mut().and_then(|target| target.rank.take()) {
+            Some(old) => {
+                let [copy, cand, exact, scratch] = old.tensors();
+                for stale in [cand, exact, scratch] {
+                    gpu.free_tensor(stale).map_err(BundleError::Hip)?;
+                }
+                copy
+            }
+            None => {
+                let head = dense_ref(&self.weights, &self.weights.root.lm_head)
+                    .map_err(|error| forward_error(error.to_string()))?;
+                gpu.requant_g256(head.buf, vocab, hidden, DType::MQ2G256V2)
+                    .map_err(BundleError::Hip)?
+            }
+        };
+        let alloc = |gpu: &mut Gpu, elements: usize| {
+            gpu.zeros(&[elements], DType::F32).map_err(BundleError::Hip)
+        };
+        let mut made: Vec<GpuTensor> = Vec::with_capacity(3);
+        for elements in [
+            rows * RANK_HEAD_CANDIDATES,
+            rows * RANK_HEAD_CANDIDATES,
+            rows * RANK_HEAD_ROW_WORDS,
+        ] {
+            match alloc(gpu, elements) {
+                Ok(tensor) => made.push(tensor),
+                Err(error) => {
+                    for tensor in made.into_iter().chain(std::iter::once(copy)) {
+                        let _ = gpu.free_tensor(tensor);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let mut made = made.into_iter();
+        let (cand, exact, scratch) = (
+            made.next().expect("three"),
+            made.next().expect("three"),
+            made.next().expect("three"),
+        );
+        self.dflash.as_mut().expect("checked by rank_head_applies").rank = Some(Qwen4RankHead {
+            copy,
+            rows,
+            cand,
+            exact,
+            scratch,
+        });
+        Ok(())
+    }
+
+    /// The ranked draft head's launches over `rows` F32 rows of `hidden`: rotate, rank the
+    /// vocabulary with the MQ2 copy (the approximate logits land in the spec logits rows),
+    /// select the top candidates, rescore them exactly, merge to the top-`k` into `ids` / `vals`.
+    fn run_rank_head(
+        &mut self,
+        gpu: &mut Gpu,
+        hidden: &GpuTensor,
+        rows: usize,
+        k: usize,
+        ids: &GpuTensor,
+        vals: &GpuTensor,
+    ) -> Result<(), BundleError> {
+        let width = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        if rows == 0 || hidden.dtype != DType::F32 || hidden.numel() < rows * width {
+            return Err(forward_error(format!(
+                "DFlash2 ranked head needs {rows} F32 rows of {width}"
+            )));
+        }
+        self.ensure_rank_head(gpu, rows)?;
+        let approx = self.spec_logits_rows(0, rows)?;
+        let forward = self
+            .execution
+            .as_ref()
+            .ok_or_else(|| forward_error("Qwen4 forward resources are not attached"))?;
+        if forward.scratch.rotation.numel() < rows * width {
+            return Err(forward_error("Qwen4 head rotation scratch is too small"));
+        }
+        let rotation = forward.scratch.rotation.sub_offset(0, rows * width);
+        let rank = self
+            .dflash
+            .as_ref()
+            .and_then(|target| target.rank.as_ref())
+            .expect("ensure_rank_head");
+        let head = dense_ref(&self.weights, &self.weights.root.lm_head)
+            .map_err(|error| forward_error(error.to_string()))?;
+        let rows_in = hidden.sub_offset(0, rows * width);
+        let hip = BundleError::Hip;
+        gpu.rotate_x_mq_batched(&rows_in, &rotation, width, rows)
+            .map_err(hip)?;
+        gpu.gemv_mq2g256v2_xbatch(&rank.copy, &rotation, &approx, vocab, width, rows)
+            .map_err(hip)?;
+        gpu.rank_head_select(&approx, &rank.scratch, &rank.cand, vocab, rows)
+            .map_err(hip)?;
+        gpu.rank_head_rescore(head.buf, &rotation, &rank.cand, &rank.exact, rows)
+            .map_err(hip)?;
+        gpu.rank_head_topk_merge(&rank.exact, &rank.cand, ids, vals, k, rows)
+            .map_err(hip)
+    }
+
+    /// [`SpecTarget::lm_head_topk_ranked_device`]: the ranked draft head, when its key is on and
+    /// it applies to this target and device (`Ok(false)` otherwise, nothing enqueued).
+    pub(crate) fn dflash_lm_head_topk_ranked(
+        &mut self,
+        gpu: &mut Gpu,
+        hidden: &GpuTensor,
+        rows: usize,
+        k: usize,
+        ids: &GpuTensor,
+        vals: &GpuTensor,
+    ) -> Result<bool, BundleError> {
+        if !self.rank_head_applies(gpu, false)
+            || self.dflash.as_ref().is_some_and(|target| target.rank_unavailable)
+        {
+            return Ok(false);
+        }
+        // The copy is built on first use: a device without room for it keeps the dense head.
+        if let Err(error) = self.ensure_rank_head(gpu, rows) {
+            eprintln!("[dflash2] ranked head unavailable, keeping the dense head: {error}");
+            if let Some(target) = self.dflash.as_mut() {
+                target.rank_unavailable = true;
+            }
+            return Ok(false);
+        }
+        self.run_rank_head(gpu, hidden, rows, k, ids, vals)?;
+        Ok(true)
+    }
+
+    /// Lab oracle: run the ranked head and the dense head over the same `rows` draft rows
+    /// (`hidden`, F32) and hand back everything either produced ([`RankHeadProbe`]). Ignores the
+    /// typed key; `Ok(None)` where the ranked head does not apply (not exact gfx1201, not the
+    /// 35B MQ6 head). Leaves the spec logits rows holding the dense logits.
+    pub fn dflash_rank_head_probe(
+        &mut self,
+        gpu: &mut Gpu,
+        hidden: &GpuTensor,
+        rows: usize,
+        k: usize,
+    ) -> Result<Option<RankHeadProbe>, BundleError> {
+        use rdna_compute::rank_head::RANK_HEAD_CANDIDATES;
+        if !self.rank_head_applies(gpu, true) || !(1..=16).contains(&k) {
+            return Ok(None);
+        }
+        let vocab = self.config.vocab_size;
+        let hip = BundleError::Hip;
+        let ids = gpu.zeros(&[rows * k], DType::F32).map_err(hip)?;
+        let vals = gpu.zeros(&[rows * k], DType::F32).map_err(hip)?;
+        let dense_ids = gpu.zeros(&[rows * k], DType::F32).map_err(hip)?;
+        let dense_vals = gpu.zeros(&[rows * k], DType::F32).map_err(hip)?;
+        let probe = (|| -> Result<RankHeadProbe, BundleError> {
+            self.run_rank_head(gpu, hidden, rows, k, &ids, &vals)?;
+            let approx = gpu
+                .download_f32(&self.spec_logits_rows(0, rows)?)
+                .map_err(hip)?;
+            let rank = self
+                .dflash
+                .as_ref()
+                .and_then(|target| target.rank.as_ref())
+                .expect("run_rank_head");
+            let n = rows * RANK_HEAD_CANDIDATES;
+            let cand = gpu
+                .download_f32(&rank.cand.sub_offset(0, n))
+                .map_err(hip)?
+                .into_iter()
+                .map(|word| word.to_bits() as i32)
+                .collect();
+            let exact = gpu
+                .download_f32(&rank.exact.sub_offset(0, n))
+                .map_err(hip)?;
+            let as_ids = |words: Vec<f32>| -> Vec<i32> {
+                words.into_iter().map(|w| w.to_bits() as i32).collect()
+            };
+            let ranked_ids = as_ids(gpu.download_f32(&ids).map_err(hip)?);
+            let ranked_vals = gpu.download_f32(&vals).map_err(hip)?;
+            let dense_logits = self.dflash_lm_head(gpu, hidden, rows)?;
+            let dense = gpu.download_f32(&dense_logits).map_err(hip)?;
+            gpu.topk_values_batched_f32(&dense_logits, &dense_ids, &dense_vals, vocab, k, rows)
+                .map_err(hip)?;
+            Ok(RankHeadProbe {
+                rows,
+                vocab,
+                k,
+                candidates: RANK_HEAD_CANDIDATES,
+                approx,
+                dense,
+                cand,
+                exact,
+                ranked_ids,
+                ranked_vals,
+                dense_ids: as_ids(gpu.download_f32(&dense_ids).map_err(hip)?),
+                dense_vals: gpu.download_f32(&dense_vals).map_err(hip)?,
+            })
+        })();
+        for tensor in [ids, vals, dense_ids, dense_vals] {
+            let _ = gpu.free_tensor(tensor);
+        }
+        probe.map(Some)
     }
 }
 

@@ -482,6 +482,25 @@ pub trait SpecTarget {
         Err("target does not expose a device lm_head over hidden".into())
     }
 
+    /// A ranked draft head: enqueue the per-row top-`k` of the target's head over `n` hidden
+    /// rows into `ids` (`[n, k]` i32 stored in an F32 tensor) and `vals` (`[n, k]` F32), the
+    /// result [`lm_head_logits_device`](Self::lm_head_logits_device) followed by the raw top-K
+    /// of each row would give, without reading the whole head. `Ok(true)`: enqueued. A row the
+    /// ranked head cannot certify carries `-1` in its first id, and the caller then falls back
+    /// to the dense logits for the window. `Ok(false)` (the default): this target has no ranked
+    /// head, nothing was enqueued, the caller takes the dense logits.
+    fn lm_head_topk_ranked_device(
+        &mut self,
+        _gpu: &mut Gpu,
+        _hidden_rows: &GpuTensor,
+        _n: usize,
+        _k: usize,
+        _ids: &GpuTensor,
+        _vals: &GpuTensor,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Like [`verify_block`](Self::verify_block), but returns the FULL per-position
     /// target logits (`block.len() × vocab`, row-major) instead of the per-position
     /// argmax. The caller uses the full logits to draw from the target distribution

@@ -3345,6 +3345,16 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "topk8_rescore_mq6g256v2_k2560_rows"
             ]
         );
+        add!(
+            "dflash2_rank_head",
+            crate::rank_head::RANK_HEAD_SRC,
+            [
+                "rank_head_select_pass",
+                "rank_head_select_collect",
+                "rank_head_rescore_mq6g256v2_k2048",
+                "rank_head_topk_merge_f32"
+            ]
+        );
     }
     if matches!(arch, "gfx1201" | "gfx1100") {
         add!(
@@ -13685,6 +13695,8 @@ mod tests {
         const Q8G_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_q8g"];
         // The K=2048 draft-head top-8 re-score (shares the MQ6G256V2 source family).
         const TOPK8_K2048_ADDED_MODULES: [&str; 1] = ["topk8_rescore_mq6g256v2_k2048"];
+        // The DFlash2 ranked draft head (`developer.qwen4_dflash2_rank_head`).
+        const RANK_HEAD_ADDED_MODULES: [&str; 1] = ["dflash2_rank_head"];
         // The fp8 split-K QSA decode attention of the 35B-A3B shape (selected at
         // the first decode step, so it must compile before ready).
         const QSA_SPLITK_FP8_ADDED_MODULES: [&str; 1] = ["qsa_decode_splitk"];
@@ -13695,6 +13707,7 @@ mod tests {
         for module in Q8G_ADDED_MODULES
             .iter()
             .chain(&TOPK8_K2048_ADDED_MODULES)
+            .chain(&RANK_HEAD_ADDED_MODULES)
             .chain(&QSA_SPLITK_FP8_ADDED_MODULES)
             .chain(&EP_A8_CHAIN_ADDED_MODULES)
         {
@@ -13776,6 +13789,7 @@ mod tests {
                 + BF16_DEC35_ADDED_MODULES.len()
                 + Q8G_ADDED_MODULES.len()
                 + TOPK8_K2048_ADDED_MODULES.len()
+                + RANK_HEAD_ADDED_MODULES.len()
                 + QSA_SPLITK_FP8_ADDED_MODULES.len()
                 + EP_A8_CHAIN_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"

@@ -4479,6 +4479,7 @@ const TYPED_BOOL_DEVELOPER_KEYS: &[&str] = &[
     "developer.fa_prefill_pm_qprep",
     "developer.moe_shared_down_sigmoid_epi",
     "developer.qwen4_moe_wmma_chain",
+    "developer.qwen4_dflash2_rank_head",
 ];
 
 pub fn is_typed_bool_developer_key(key: &str) -> bool {
@@ -12567,6 +12568,32 @@ mod tests {
         assert!(is_typed_bool_developer_key(KEY));
         // Unset is None (the dispatch policy reads it as on where qualified); `0` / `false`
         // restores the F32 grouped-row chain.
+        assert_eq!(typed_developer_bool_value(ENV, None), None);
+        assert_eq!(developer_env_for_key(KEY).as_deref(), Some(ENV));
+        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
+            let mut layer = ConfigLayer::default();
+            layer.set_cli(KEY, raw).unwrap();
+            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
+            layer.validate().unwrap();
+        }
+        for bad in ["", "2", "on", "off", "yes", "maybe"] {
+            let mut layer = ConfigLayer::default();
+            assert!(matches!(
+                layer.set_cli(KEY, bad),
+                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
+            ));
+            assert!(layer.values.is_empty());
+        }
+    }
+
+    #[test]
+    fn qwen4_dflash2_rank_head_is_a_typed_bool_developer_key() {
+        const KEY: &str = "developer.qwen4_dflash2_rank_head";
+        const ENV: &str = "HIPFIRE_QWEN4_DFLASH2_RANK_HEAD";
+        assert!(is_developer_key(KEY));
+        assert!(is_typed_bool_developer_key(KEY));
+        // Unset is None, which the Qwen4 DFlash2 target reads as off (the dense head).
         assert_eq!(typed_developer_bool_value(ENV, None), None);
         assert_eq!(developer_env_for_key(KEY).as_deref(), Some(ENV));
         for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {

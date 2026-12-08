@@ -33,8 +33,8 @@
 //! Chain only: there is no tree arm (the selector is the proposal).
 
 use crate::dflash::{
-    draft_forward_based, propose_candidates_device_penalized, DflashConfig, DflashScratch,
-    SelectorPenalty,
+    draft_forward_based, propose_candidates_device_penalized, propose_candidates_selector_traced,
+    DflashCandidateProposal, DflashConfig, DflashScratch, SelectorLogits, SelectorPenalty,
 };
 use crate::dflash::{DflashWeights, DFLASH_BLOCK_MAX};
 use crate::hfq::HfqFile;
@@ -47,7 +47,7 @@ use crate::spec::{
 use crate::spec_sampling::{
     accept_sampled_prefix, PenaltyHistory, SampleSpec, SparseDist, SpecRng,
 };
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 use std::path::Path;
 
 /// One draft window as the oracle sees it: what the draft forward and the
@@ -129,6 +129,102 @@ fn fnv1a_f32_bits(v: &[f32]) -> u64 {
         }
     }
     h
+}
+
+/// Developer oracle hook ([`set_head_hook`]): called at every speculator window with the draft's
+/// final rows `1..block` (`drafts_n` of them) before the target head runs.
+pub type HeadHook =
+    Box<dyn FnMut(&mut Gpu, &mut dyn SpecTarget, &GpuTensor, usize) -> Result<(), String> + Send>;
+
+static HEAD_HOOK: std::sync::Mutex<Option<HeadHook>> = std::sync::Mutex::new(None);
+
+/// Developer oracle hook: install (or, with `None`, remove) a callback run at every speculator
+/// window right after the draft forward, with the draft's final hidden rows. The ranked-head
+/// oracle compares the dense and ranked selector inputs there. Process-wide.
+pub fn set_head_hook(hook: Option<HeadHook>) {
+    *HEAD_HOOK.lock().unwrap() = hook;
+}
+
+fn run_head_hook(
+    gpu: &mut Gpu,
+    target: &mut dyn SpecTarget,
+    hidden_rows: &GpuTensor,
+    drafts_n: usize,
+) -> Result<(), String> {
+    match HEAD_HOOK.lock().unwrap().as_mut() {
+        Some(hook) => hook(gpu, target, hidden_rows, drafts_n),
+        None => Ok(()),
+    }
+}
+
+/// The selector's proposal over the target head's draft rows: from the target's ranked head
+/// when it has one ([`SpecTarget::lm_head_topk_ranked_device`]; the dense logits are computed
+/// only for a window it cannot certify), else from the dense logits. `who` names the caller in
+/// a selector error.
+#[allow(clippy::too_many_arguments)]
+fn propose_over_head(
+    gpu: &mut Gpu,
+    target: &mut dyn SpecTarget,
+    who: &str,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden_rows: &GpuTensor,
+    drafts_n: usize,
+    anchor: u32,
+    temperature: f32,
+    uniforms: Option<&[f32]>,
+    penalty: Option<&mut SelectorPenalty<'_>>,
+) -> Result<DflashCandidateProposal, String> {
+    let k = weights.selector_top_k.unwrap_or(16);
+    let ranked = match (scratch.topk_ids.as_ref(), scratch.topk_vals.as_ref()) {
+        (Some(ids), Some(vals)) if weights.has_candidate_selector() && (1..=16).contains(&k) => {
+            target.lm_head_topk_ranked_device(
+                gpu,
+                hidden_rows,
+                drafts_n,
+                k,
+                &ids.sub_offset(0, drafts_n * k),
+                &vals.sub_offset(0, drafts_n * k),
+            )?
+        }
+        _ => false,
+    };
+    if ranked {
+        let mut dense = |gpu: &mut Gpu| {
+            target
+                .lm_head_logits_device(gpu, hidden_rows, drafts_n)
+                .map_err(|e| hip_bridge::HipError::new(0, &e))
+        };
+        return propose_candidates_selector_traced(
+            gpu,
+            weights,
+            scratch,
+            hidden_rows,
+            SelectorLogits::Ranked(&mut dense),
+            drafts_n,
+            anchor,
+            temperature,
+            uniforms,
+            penalty,
+            &mut |_| Ok(()),
+            None,
+        )
+        .map_err(|e| format!("{who} selector: {e}"));
+    }
+    let logits = target.lm_head_logits_device(gpu, hidden_rows, drafts_n)?;
+    propose_candidates_device_penalized(
+        gpu,
+        weights,
+        scratch,
+        hidden_rows,
+        &logits,
+        drafts_n,
+        anchor,
+        temperature,
+        uniforms,
+        penalty,
+    )
+    .map_err(|e| format!("{who} selector: {e}"))
 }
 
 /// Graph counters of the most recently freed speculator's scratch (oracle read-out).
@@ -606,7 +702,7 @@ impl Speculator for Dflash2Speculator {
 
         // Selector over the target head's logits of the draft rows 1..b.
         let hidden_rows = self.scratch.x.sub_offset(h, drafts_n * h);
-        let logits = target.lm_head_logits_device(gpu, &hidden_rows, drafts_n)?;
+        run_head_hook(gpu, target, &hidden_rows, drafts_n)?;
         let sampled = self.sampled();
         let uniforms: Vec<f32> = if sampled {
             (0..drafts_n).map(|_| self.rng.next_f32()).collect()
@@ -620,19 +716,19 @@ impl Speculator for Dflash2Speculator {
             cfg: &self.penalty_cfg,
             history: &mut self.history,
         });
-        let proposal = propose_candidates_device_penalized(
+        let proposal = propose_over_head(
             gpu,
+            target,
+            "Dflash2Speculator",
             &self.weights,
             &self.scratch,
             &hidden_rows,
-            &logits,
             drafts_n,
             seed,
             if sampled { temp } else { 0.0 },
             sampled.then_some(uniforms.as_slice()),
             selector_penalty.as_mut(),
-        )
-        .map_err(|e| format!("Dflash2Speculator selector: {e}"))?;
+        )?;
         if let (Some(draft_ms), Some(t_selector)) = (draft_ms, t_selector) {
             let selector_ms = t_selector.elapsed().as_secs_f64() * 1e3;
             let hidden = gpu
@@ -842,6 +938,10 @@ impl Speculator for Dflash2Speculator {
         } = *self;
         if let Ok(weights) = std::sync::Arc::try_unwrap(weights) {
             weights.free_gpu(gpu);
+        }
+        let (ranked, dense) = crate::dflash::ranked_head_counts();
+        if ranked > 0 {
+            eprintln!("[dflash2] ranked head: {ranked} windows, {dense} on the dense head");
         }
         *LAST_GRAPH_STATS.lock().unwrap() = Some(scratch.draft_graph_stats());
         scratch.free_gpu(gpu);
@@ -1209,20 +1309,19 @@ impl Dflash2Lane {
         )?;
         let h = self.config.hidden;
         let hidden_rows = self.scratch.x.sub_offset(h, drafts_n * h);
-        let logits = target.lm_head_logits_device(gpu, &hidden_rows, drafts_n)?;
-        let proposal = propose_candidates_device_penalized(
+        let proposal = propose_over_head(
             gpu,
+            target,
+            "Dflash2Lane",
             &self.weights,
             &self.scratch,
             &hidden_rows,
-            &logits,
             drafts_n,
             seed,
             0.0,
             None,
             None,
-        )
-        .map_err(|e| format!("Dflash2Lane selector: {e}"))?;
+        )?;
         let depth = verify_depth(&proposal.confidence);
         Ok(proposal.tokens[..depth].to_vec())
     }

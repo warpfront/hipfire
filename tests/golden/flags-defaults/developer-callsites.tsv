@@ -478,6 +478,7 @@ developer_callsite	*	HIPFIRE_QWEN4_D2_DEFAULT#developer_typed_bool=-
 developer_callsite	*	HIPFIRE_QWEN4_DECODE_SHARE_LOG#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_DECODE_SHARE_SYNC#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_DECODE_SHARE_VERIFY#developer_bool=false
+developer_callsite	*	HIPFIRE_QWEN4_DFLASH2_RANK_HEAD#developer_typed_bool=-
 developer_callsite	*	HIPFIRE_QWEN4_EP_LANE_AR_FLOOR#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_EP_SAMPLED_WIDE_VERIFY#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_EP_TAIL_BORROW_LOG#developer_bool=false
