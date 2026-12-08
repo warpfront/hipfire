@@ -49,7 +49,7 @@
 use crate::dots_ocr::{DotsOcrConfig, DotsOcrWeights};
 use hipfire_arch_qwen2::qwen2;
 use hipfire_arch_qwen2::qwen2::Qwen2State;
-use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTarget};
+use hipfire_runtime::spec::{dense_terminal_repair, SpecAdvance, SpecScratch, SpecTarget};
 use rdna_compute::Gpu;
 
 // ─── DotsOcrBundle ───────────────────────────────────────────────────────────
@@ -226,6 +226,21 @@ impl SpecTarget for DotsOcrBundle {
         // records the exact committed length.
         self.state.next_pos = position + accept_len;
         Ok(())
+    }
+
+    /// A terminal inside the window: its rows are the verify's, keep them.
+    fn repair_committed_prefix(
+        &mut self,
+        _gpu: &mut Gpu,
+        _scratch: &mut dyn SpecScratch,
+        position: usize,
+        replay: &[u32],
+    ) -> Result<bool, String> {
+        let end = dense_terminal_repair(position, replay.len(), self.state.next_pos);
+        if let Some(end) = end {
+            self.state.next_pos = end;
+        }
+        Ok(end.is_some())
     }
 
     fn eos_token(&self) -> u32 {

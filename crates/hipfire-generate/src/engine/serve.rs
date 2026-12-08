@@ -1380,7 +1380,8 @@ fn release_cancelled(
 /// does not drop it. `None`: the request did not move to a lane. The caller
 /// tries `keep_fed` for speculative requests, then rolls back if it cannot
 /// keep the state. If all lanes were full, a park refused after `make_room`
-/// can still cost the oldest record.
+/// can still cost the oldest record; a cold prompt without a mark never
+/// costs one (its prefix is worth less than a committed turn).
 #[allow(clippy::too_many_arguments)]
 fn park_cancelled(
     lanes: &mut dyn MeshLanes,
@@ -1394,8 +1395,13 @@ fn park_cancelled(
 ) -> Option<Result<(), String>> {
     // What the lane keeps after the park: the prompt up to its mark, or
     // without a mark `ran` itself; a park that keeps nothing frees no record.
-    let keep = lanes.mark_for(ran).unwrap_or(ran.len());
-    if !lanes.keeps_records() || ran.is_empty() || keep >= prompt.len() {
+    let mark = lanes.mark_for(ran);
+    let keep = mark.unwrap_or(ran.len());
+    if !lanes.keeps_records()
+        || ran.is_empty()
+        || keep >= prompt.len()
+        || (mark.is_none() && lanes.free_lanes() == 0)
+    {
         return None;
     }
     match park_record(lanes, gpus, &mut runner.records, tag, ran, keep, drafter) {

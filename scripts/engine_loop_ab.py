@@ -770,13 +770,16 @@ def miscounted(rows, eos_ids):
     return sorted(k for k, r in rows.items() if isinstance(r, dict) and r.get("type") == "done" and bad(r))
 
 
-def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold=False):
+def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold=False,
+            more_multi_turn=False):
     """Diff two result lists (a = legacy, b = engine). Returns (status, notes);
     notes are [kind, text]; status is diff|unexercised|intended|equal. legacy_cold:
     the legacy loop restarts every turn cold (route key `legacy_cold`), so the
-    multi_turn reuse is judged on the engine arm, as MORE_REUSE."""
+    multi_turn reuse is judged on the engine arm, as MORE_REUSE. more_multi_turn
+    (route key `multi_turn_more_reuse`): the legacy loop reuses a shorter prefix
+    (e.g. without the terminal EOS), so more engine reuse there is intended too."""
     notes = []
-    more_reuse = {**MORE_REUSE, "multi_turn": 1} if legacy_cold else MORE_REUSE
+    more_reuse = {**MORE_REUSE, "multi_turn": 1} if legacy_cold or more_multi_turn else MORE_REUSE
 
     def note(kind, text):
         notes.append([kind, text])
@@ -926,7 +929,7 @@ def judge(res, route, tvd_max, perf=None):
             continue
         status, notes = compare(sc, res["legacy"][sc], res["engine"][sc], route.get("spec_noise", False),
                                 "drafter" in route.get("load", {}), route.get("eos_ids", ()),
-                                route.get("legacy_cold", False))
+                                route.get("legacy_cold", False), route.get("multi_turn_more_reuse", False))
         scenarios[sc] = {"status": status, "notes": notes}
     sampled = sampled_checks(res)
     sampled["ok"] = (sampled["legacy_reproducible"] and sampled["engine_reproducible"]
@@ -1129,6 +1132,11 @@ def self_test():
     mw = [mc[0], r("b", cached_tokens=8, prefill_tokens=1)]
     assert st("multi_turn", mc, mw) == "diff"
     assert st("multi_turn", mc, mw, legacy_cold=True) == "intended"
+    # multi_turn_more_reuse: legacy reuses fewer tokens of the same prompt (no terminal EOS)
+    m1 = [mc[0], r("b", cached_tokens=7, prefill_tokens=2)]
+    assert st("multi_turn", m1, mw) == "diff"
+    assert st("multi_turn", m1, mw, more_multi_turn=True) == "intended"
+    assert st("multi_turn", m1, [mc[0], r("b", cached_tokens=8, prefill_tokens=2)], more_multi_turn=True) == "diff"
     assert st("multi_turn", mc, mc, legacy_cold=True) == "unexercised"
     assert st("multi_turn", mc, [mc[0], r("b", cached_tokens=8, prefill_tokens=2)], legacy_cold=True) == "diff"
 

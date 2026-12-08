@@ -17,7 +17,7 @@
 
 use crate::LlamaBundle;
 use hipfire_runtime::llama::{self, KvCache, PrefillBatchScratch};
-use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTarget};
+use hipfire_runtime::spec::{dense_terminal_repair, SpecAdvance, SpecScratch, SpecTarget};
 use rdna_compute::{Gpu, GpuTensor};
 
 /// LLaMA target-verify scratch: just the per-block batched-forward scratch
@@ -316,6 +316,21 @@ impl SpecTarget for LlamaBundle {
         // for multi-turn KV prefix reuse.
         self.n_tokens = position + accept_len;
         Ok(())
+    }
+
+    /// A terminal inside the window: its rows are the verify's, keep them.
+    fn repair_committed_prefix(
+        &mut self,
+        _gpu: &mut Gpu,
+        _scratch: &mut dyn SpecScratch,
+        position: usize,
+        replay: &[u32],
+    ) -> Result<bool, String> {
+        let end = dense_terminal_repair(position, replay.len(), self.n_tokens);
+        if let Some(end) = end {
+            self.n_tokens = end;
+        }
+        Ok(end.is_some())
     }
 
     /// Apply the target's lm_head to `n` rows of pre-norm residual hidden states
