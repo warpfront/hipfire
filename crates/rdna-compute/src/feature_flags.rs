@@ -248,7 +248,7 @@ pub struct FeatureFlags {
     /// recurrence `qwen4_gdn_lanes_step_f32_gfx942`) is on by arch and reads no env var.
     pub qwen4_gdn_lanes: bool,
     /// Multi-lane fn-lanes QSA decode core (`HIPFIRE_QWEN4_QSA_LANES`), default
-    /// on for exact gfx1201 (`=0` kills it), off elsewhere. Exact gfx942 (the batched
+    /// on for exact gfx1151 and gfx1201 (`=0` kills it), off elsewhere. Exact gfx942 (the batched
     /// F32 / E4M3-FNUZ core `qwen4_qsa_lanes_*_gfx942`) is on by arch and reads no env var.
     pub qwen4_qsa_lanes: bool,
     /// Multi-lane fn-lanes GDN verify-rows core: exact gfx1201 only, and only with
@@ -1316,7 +1316,8 @@ impl FeatureFlags {
             // oracle can run the per-lane reference).
             qwen4_gdn_lanes: arch == "gfx942"
                 || parse_bool("HIPFIRE_QWEN4_GDN_LANES").unwrap_or(matches!(arch, "gfx1151" | "gfx1201")),
-            qwen4_qsa_lanes: arch == "gfx942" || parse_bool("HIPFIRE_QWEN4_QSA_LANES").unwrap_or(arch == "gfx1201"),
+            qwen4_qsa_lanes: arch == "gfx942"
+                || parse_bool("HIPFIRE_QWEN4_QSA_LANES").unwrap_or(exact_unit_default),
             qwen4_gdn_lanes_rows: true,
             qwen4_lane_hc_allrows: true,
             qwen4_lane_allrows: true,
@@ -2113,9 +2114,9 @@ impl FeatureFlags {
     }
 
     /// Multi-lane fn-lanes QSA decode core (`HIPFIRE_QWEN4_QSA_LANES`). Exact
-    /// gfx1201 (default on, `=0` kills it); exact gfx942 on by arch (no env var read).
+    /// gfx1151 and gfx1201 (default on, `=0` kills it); exact gfx942 on by arch (no env var read).
     pub fn qwen4_qsa_lanes_enabled(&self) -> bool {
-        self.qwen4_qsa_lanes && matches!(self.arch.as_str(), "gfx1201" | "gfx942")
+        self.qwen4_qsa_lanes && matches!(self.arch.as_str(), "gfx1151" | "gfx1201" | "gfx942")
     }
 
     /// Exact gfx1100 / gfx1151 / gfx1201. gfx1100 receipt: Kaden on #1130,
@@ -2196,10 +2197,10 @@ impl FeatureFlags {
         self.arch == "gfx1201"
     }
 
-    /// Lane-wide PLE projection. Exact gfx1201 (the row-exact BF16 GEMV) and exact gfx942 (the
-    /// BF16 MFMA trunk route, whose every output row is independent of the row count).
+    /// Lane-wide PLE projection. Exact gfx1151 and gfx1201 (the row-exact BF16 GEMV) and exact
+    /// gfx942 (the BF16 MFMA trunk route, whose every output row is independent of the row count).
     pub fn qwen4_lane_ple_project_enabled(&self) -> bool {
-        matches!(self.arch.as_str(), "gfx1201" | "gfx942")
+        matches!(self.arch.as_str(), "gfx1151" | "gfx1201" | "gfx942")
     }
 
     /// E4M3 HC mixer sidecar. Exact gfx1201 only: the PeaceMaker `hc8_wmma_pm_gfx1201` module
@@ -3896,7 +3897,7 @@ mod tests {
     }
 
     /// The MTP one-launch fc_hidden projection reaches exact gfx1201 only; the lane PLE
-    /// projection reaches exact gfx1201 and gfx942 only.
+    /// projection reaches exact gfx1151, gfx1201 and gfx942 only.
     #[test]
     fn qwen4_mtp_fc_and_lane_ple_project_exact_arch() {
         for arch in [
@@ -3910,7 +3911,7 @@ mod tests {
             );
             assert_eq!(
                 unset.qwen4_lane_ple_project_enabled(),
-                arch == "gfx1201",
+                matches!(arch, "gfx1151" | "gfx1201"),
                 "{arch}: unset"
             );
         }
@@ -5073,8 +5074,8 @@ mod tests {
         }
     }
 
-    /// `HIPFIRE_QWEN4_QSA_LANES`: exact gfx1201 defaults on (`=0` kills it), exact gfx942 is always
-    /// on (the flag is not read there), no other arch ever enables it.
+    /// `HIPFIRE_QWEN4_QSA_LANES`: exact gfx1151 and gfx1201 default on (`=0` kills it), exact
+    /// gfx942 is always on (the flag is not read there), no other arch ever enables it.
     #[test]
     fn qsa_lanes_default_and_override_by_arch() {
         let flags = |arch: &str, value: Option<&str>| {
@@ -5086,7 +5087,7 @@ mod tests {
         for (arch, unset, forced_on, forced_off) in [
             ("gfx1201", true, true, false),
             ("gfx942", true, true, true),
-            ("gfx1151", false, false, false),
+            ("gfx1151", true, true, false),
             ("gfx1100", false, false, false),
             ("gfx1201:xnack-", false, false, false),
         ] {

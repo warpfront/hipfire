@@ -46,10 +46,10 @@
 //! the step interpreter's fusions apply exactly where the singleton's do.
 //!
 //! The PLE convolution splits the same way: its stateless key / value projections are the
-//! row-local stage [`StageName::PleProject`] (gated to exact gfx1201 and exact gfx942 by
+//! row-local stage [`StageName::PleProject`] (gated to exact gfx1151, gfx1201 and gfx942 by
 //! `FeatureFlags::qwen4_lane_ple_project_enabled`; BF16 weights and a total row count one
 //! row-exact launch covers: ONE launch each over every lane's rows, `gemv_bf16_xf32_x4_rows_exact`
-//! on gfx1201 and the BF16 MFMA trunk route on gfx942, written in place into the lanes' own
+//! on gfx1151 / gfx1201 and the BF16 MFMA trunk route on gfx942, written in place into the lanes' own
 //! key / value slices), and only the gate / norm / convolution tail
 //! ([`StageName::PleConv`], `GroupedDepthwiseOp::projected`) runs per lane on the lane's own
 //! convolution state.
@@ -181,7 +181,7 @@ pub enum StageName {
     /// (stateless: the grouped gate / norm / convolution tail that consumes
     /// them is [`StageName::PleConv`], per lane). Placed on its own all-rows
     /// segment when the BF16 projections run one row-exact launch over every row
-    /// (gated to exact gfx1201 and exact gfx942 by
+    /// (gated to exact gfx1151, gfx1201 and gfx942 by
     /// `FeatureFlags::qwen4_lane_ple_project_enabled`).
     PleProject,
 }
@@ -410,6 +410,15 @@ pub const GFX1201_SINGLE_MQ4XTS_RECEIPT: &str =
 pub const GFX1201_PLE_PROJECT_RECEIPT: &str =
     "g0 reread/runs/oracle1 j8313 2026-11-06 gfx1201 bf16 ple key/value lanes2-8 rows4-48";
 
+/// Byte-oracle receipt behind the gfx1151 PLE key / value projection row-twin proof
+/// (`PleProject([BF16, BF16])`, single-device domain): the lane-wide projection is ONE
+/// `gemv_bf16_xf32_x4_rows_exact` launch per weight over every lane's rows. Under the
+/// invariant prefill profile, `fn_lane_oracle --policy production` (`ple_project=once`) on the
+/// Flash-Next mq4-xts fixture (BF16 PLE weights) matched every lane's logits and state bytes
+/// with the singleton forward at 2 / 4 / 8 lanes.
+pub const GFX1151_PLE_PROJECT_RECEIPT: &str =
+    "HIPF-699 fn_lane_oracle runs/ple 2026-12-05 gfx1151 flash-next mq4-xts bf16 ple key/value lanes2-8";
+
 /// G0 oracle receipt behind the gfx942 single-device stock-FP8 row-twin proofs
 /// (`fn_lane_oracle --g0 --controls`, one MI300X, `qwen3.8-flash-next.stock-fp8.hfq`
 /// sha256 `650e7f43…`, contexts 512/2048, 64 steps): the combined production
@@ -637,6 +646,13 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
         StageRoute::Any,
         LANE_ALL_TOPOLOGIES,
         GFX1151_LANE_RECEIPT,
+    ),
+    proof(
+        "gfx1151",
+        StageName::PleProject,
+        StageRoute::PleProject([DType::BF16; 2]),
+        LANE_SINGLE_ONLY,
+        GFX1151_PLE_PROJECT_RECEIPT,
     ),
     proof(
         "gfx1201",
@@ -3445,7 +3461,7 @@ fn forward_lanes_scoped(
     }
     // The PLE key / value projections of every lane run ONCE over all `n` rows, on their own
     // all-rows segment (the lane-wide `PleProject` stage, gated by
-    // `FeatureFlags::qwen4_lane_ple_project_enabled`: exact gfx1201 and exact gfx942), instead
+    // `FeatureFlags::qwen4_lane_ple_project_enabled`: exact gfx1151, gfx1201 and gfx942), instead
     // of once per lane. The PLE rows and the key / value
     // scratch are laid out row after row in lane order (`SegViews`: dedicated fields address
     // row `begin` at `begin * width`, the compact PLE arena members at a pitch equal to their
@@ -5487,25 +5503,17 @@ mod tests {
     fn row_twin_table_has_one_row_per_shared_stage_arch_and_domain() {
         let shared = shared_stages();
         assert_eq!(shared.len(), 13);
-        // gfx1151: one all-topology row per shared stage. gfx1201: one PP row
+        // gfx1151: one all-topology row per shared stage but `ple_project`, plus one
+        // single-device `ple_project` row (its own receipt). gfx1201: one PP row
         // and one EP row per shared stage, plus the second PP MoE row (the
         // mq3 slab class), the two EP Q8F16 QSA overlay rows (qsa_in x4,
         // qsa_out) and the three EP Q8F16 trunk rows (gdn_in x4, gdn_out,
         // head), and the two EP HC8 rows (hc_read, final_hyper). gfx942: one
         // single-device row per shared stage (the stock-FP8 receipt). gfx1201
         // single card: one row per shared stage but the MoE and `ple_project`.
-        // `ple_project` (the lane-wide PLE key / value projection) has no gfx1151 row: its flag is
-        // exact-gfx1201-only, so gfx1151 carries one row per shared stage but that one.
         assert_eq!(
             LANE_ROW_TWIN_PROOFS.len(),
-            (shared.len() - 1)
-                + 2 * shared.len()
-                + 1
-                + 2
-                + 3
-                + 2
-                + shared.len()
-                + (shared.len() - 2)
+            shared.len() + 2 * shared.len() + 1 + 2 + 3 + 2 + shared.len() + (shared.len() - 2)
         );
         for arch in ["gfx1151", "gfx1201", "gfx942"] {
             for stage in StageName::ALL {
@@ -5519,6 +5527,7 @@ mod tests {
                         })
                         .collect();
                     let expected = match (arch, topology) {
+                        ("gfx1151", LaneTopology::Single) => shared.contains(&stage),
                         ("gfx1151", _) => shared.contains(&stage) && stage != StageName::PleProject,
                         ("gfx1201", LaneTopology::Pp) => shared.contains(&stage),
                         ("gfx1201", LaneTopology::Ep) => shared.contains(&stage),
@@ -5558,6 +5567,11 @@ mod tests {
                     for proof in rows {
                         assert!(!proof.receipt.is_empty());
                         match (arch, topology) {
+                            ("gfx1151", _) if stage == StageName::PleProject => {
+                                assert_eq!(proof.route, StageRoute::PleProject([DType::BF16; 2]));
+                                assert_eq!(proof.domain, [LaneTopology::Single]);
+                                assert_eq!(proof.receipt, GFX1151_PLE_PROJECT_RECEIPT);
+                            }
                             ("gfx1151", _) => {
                                 assert_eq!(proof.route, StageRoute::Any);
                                 assert_eq!(proof.domain, ALL_TOPOLOGIES);
@@ -5699,24 +5713,31 @@ mod tests {
                 (diverse.clone(), true),
             ] {
                 let resolution = LaneStagePolicy::for_bound_routes("gfx1151", topology, &routes);
-                // No gfx1151 row for the PLE project stage (exact-gfx1201 flag): the one stage
-                // that stays per lane there.
-                assert_eq!(
-                    resolution.policy,
-                    production_without(&[StageName::PleProject]),
-                    "{topology:?}"
-                );
-                assert_eq!(
-                    fallback_stages(&resolution),
-                    [StageName::PleProject],
-                    "{topology:?}"
-                );
-                assert_stateful_reasons(&resolution);
-                let expected: &[&str] = if populated {
-                    &[GFX1151_LANE_RECEIPT]
+                // The PLE project stage has a gfx1151 row only on a single device, for the BF16
+                // key / value pair: elsewhere it is the one stage that stays per lane.
+                let ple_routes = &routes[StageName::PleProject.index()];
+                let ple_shared = topology == LaneTopology::Single
+                    && ple_routes
+                        .iter()
+                        .all(|route| *route == StageRoute::PleProject([DType::BF16; 2]));
+                let (policy, fallback): (LaneStagePolicy, &[StageName]) = if ple_shared {
+                    (LaneStagePolicy::production(), &[])
                 } else {
-                    &[]
+                    (
+                        production_without(&[StageName::PleProject]),
+                        &[StageName::PleProject],
+                    )
                 };
+                assert_eq!(resolution.policy, policy, "{topology:?}");
+                assert_eq!(fallback_stages(&resolution), fallback, "{topology:?}");
+                assert_stateful_reasons(&resolution);
+                let mut expected: Vec<&str> = Vec::new();
+                if populated {
+                    expected.push(GFX1151_LANE_RECEIPT);
+                }
+                if ple_shared && !ple_routes.is_empty() {
+                    expected.push(GFX1151_PLE_PROJECT_RECEIPT);
+                }
                 assert_eq!(resolution.receipts, expected, "{topology:?}");
             }
         }
