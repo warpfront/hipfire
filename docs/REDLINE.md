@@ -556,9 +556,14 @@ decode speedup; any PM4-versus-HIP delta needs its own matched measurement (§8)
 Opt-out and fail-closed behavior are as for Qwen3.5 above. Qwen4 plain AR
 (single GPU, no drafter) takes the retained PM4 default on the RDNA3.5 APUs:
 gfx1151 (`2d3444197`, matched A/B in HIPF-270), and gfx1150 and gfx1152, which
-have no hardware run. A load with native MTP attached keeps the HIP route there.
-Qwen4 on gfx1100 stays on the HIP graph, the MQ4R SKU included (HIPF-254). Every
-other arch except gfx1201 stays on the HIP graph, the MQ4R SKU included.
+have no hardware run. On gfx1151, a load with the native MTP head attached also
+takes the one-row decode tape (`190477ded`); gfx1150 and gfx1152 keep the HIP
+route with MTP attached. Qwen4 on gfx1100 stays on the HIP graph, the MQ4R SKU
+included (HIPF-254), and refuses a forced route before it records: decode parity
+vs HIP is validated on exact gfx1151 only (HIPF-663). A forced route needs
+`HIPFIRE_REPLAY_BACKEND=redline` and `HIPFIRE_REPLAY_TRANSPORT=pm4`; the backend
+alone selects linear AQL, which refuses the Qwen4 tape, so decode runs on HIP.
+Every other arch except gfx1201 stays on the HIP graph, the MQ4R SKU included.
 
 #### LFM registry evidence (not a runtime default)
 
@@ -1488,7 +1493,7 @@ Prefer paths and symbols over line numbers.
 
 | Concern | Stable source path and symbols |
 |---|---|
-| Automatic product predicates | `crates/hipfire-runtime/src/config.rs` — `retained_redline_default` (the drafter typed as `AttachedDraft`): `mq4r_redline_default` (MQ4R SKU + exact `gfx1100`/`gfx1151`/`gfx1201` + `pp=tp=1`; model-family agnostic except the Muse Glimmer and Gemma 4 withholds), Qwen3.5 dense (`qwen3_5`) on exact gfx1201 with `pp=tp=1` and no drafter, or a DFlash drafter with symmetric MQ4G256V2 only (`dflash_pm4_weights_qualified`), Qwen4 (`qwen4`) on exact gfx1201 with `pp=tp=1` and no drafter, and on the RDNA3.5 APUs (exact gfx1150/gfx1151/gfx1152, `QWEN4_RETAINED_ARCHES`) with `pp=tp=1` and no drafter (never on gfx1100, the MQ4R SKU included), Qwen3.5 dense on exact gfx1100 with a qualified decode weight format (`gfx1100_dense_weights_qualified`: MQ3G256V2, symmetric MQ4G256V2), `pp=tp=1` and no drafter or a DFlash drafter, the A3B MQ4RS SKU on exact gfx1100 or gfx1201 (`A3B_MQ4RS_RETAINED_ARCHES`; gfx1151 stays on HIP) with `pp=tp=1` and no drafter, and DeepSeek4 MQ2R on gfx1151 AR (SKU and dense-weights identity: `crates/hipfire-runtime/src/route_sku.rs`, `identify_path`). Expert-parallel loads (`ep` > 1) and Qwen3.5 under CPU-executed partial offload are never admitted. Existing LFM `.mq4` sealed evidence has no automatic selector. |
+| Automatic product predicates | `crates/hipfire-runtime/src/config.rs` — `retained_redline_default` (the drafter typed as `AttachedDraft`): `mq4r_redline_default` (MQ4R SKU + exact `gfx1100`/`gfx1151`/`gfx1201` + `pp=tp=1`; model-family agnostic except the Muse Glimmer and Gemma 4 withholds), Qwen3.5 dense (`qwen3_5`) on exact gfx1201 with `pp=tp=1` and no drafter, or a DFlash drafter with symmetric MQ4G256V2 only (`dflash_pm4_weights_qualified`), Qwen4 (`qwen4`) on exact gfx1201 or exact gfx1151 with `pp=tp=1` and no drafter or the native MTP head, and on gfx1150/gfx1152 (`QWEN4_RETAINED_ARCHES`) with `pp=tp=1` and no drafter (never on gfx1100, the MQ4R SKU included), Qwen3.5 dense on exact gfx1100 with a qualified decode weight format (`gfx1100_dense_weights_qualified`: MQ3G256V2, symmetric MQ4G256V2), `pp=tp=1` and no drafter or a DFlash drafter, the A3B MQ4RS SKU on exact gfx1100 or gfx1201 (`A3B_MQ4RS_RETAINED_ARCHES`; gfx1151 stays on HIP) with `pp=tp=1` and no drafter, and DeepSeek4 MQ2R on gfx1151 AR (SKU and dense-weights identity: `crates/hipfire-runtime/src/route_sku.rs`, `identify_path`). Expert-parallel loads (`ep` > 1) and Qwen3.5 under CPU-executed partial offload are never admitted. Existing LFM `.mq4` sealed evidence has no automatic selector. |
 | Model-load application and diagnostic handlers | `crates/hipfire-daemon/src/main.rs` — load-time `configure_model_default`; `redline_capture`; `redline_shadow_aql`; `redline_shadow_pm4` |
 | Qwen model boundary and route | `crates/hipfire-arch-qwen35/src/qwen35.rs` — `forward_scratch`; `prepare_scratch_inputs`; `set_forward_eligible`; `should_route_aql`; `should_route_pm4`; `finish_capture`; `prepare_*` |
 | LFM decode path and registry evidence | `crates/hipfire-arch-lfm2moe/src/forward.rs` — `decode_step`; `decode_step_with_graph`. Sealed LFM retained-PM4 evidence/admission: [`admissions.yml`](admissions.yml) row `lfm25-350m-mq4-gfx1201-retained-pm4-plain-ar` (no current runtime selector). |
