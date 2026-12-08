@@ -352,3 +352,128 @@ fn merge_matches_the_regrid_contract_including_the_tie_marker() {
     eprintln!("merge: {plain} rows sorted, {marked} rows marked for the dense fallback");
     assert!(plain > 0 && marked > 0, "both outcomes must be exercised");
 }
+
+/// The whole ranked-head launch chain (rotate, zero, gfx12 WMMA MQ2 ranking GEMM, select,
+/// rescore, merge) at the production shape, eager and as one retained PM4 body: the replayed
+/// bytes of every intermediate and of the top-K equal the eager bytes, from poisoned buffers.
+#[test]
+#[ignore = "needs an exact gfx1201 GPU: run through the GPU fabric"]
+fn pm4_record_replay_equals_eager_for_the_whole_ranked_chain() {
+    use rdna_compute::replay::{ReplayBackendRequest, ReplayController, ReplayQuiescence};
+    let mut gpu = Gpu::init().expect("gpu init");
+    require_gfx1201(&gpu);
+    let (vocab, width, k) = (248_320usize, 2048usize, 16usize);
+    let n = RANK_HEAD_CANDIDATES;
+    let mut g = Lcg(0x9a4e);
+    let mut mq6 = vec![0u8; vocab * 1600];
+    for group in mq6.chunks_exact_mut(200) {
+        group[0..2].copy_from_slice(&small_half(&mut g).to_le_bytes());
+        group[2..4].copy_from_slice(&(small_half(&mut g) | 0x8000).to_le_bytes());
+        group[4..6].copy_from_slice(&small_half(&mut g).to_le_bytes());
+        group[6..8].copy_from_slice(&(small_half(&mut g) | 0x8000).to_le_bytes());
+        for b in &mut group[8..] {
+            *b = g.next() as u8;
+        }
+    }
+    let mut mq2 = vec![0u8; vocab * (width / 256) * 72];
+    for group in mq2.chunks_exact_mut(72) {
+        group[0..2].copy_from_slice(&small_half(&mut g).to_le_bytes());
+        group[2..4].copy_from_slice(&(small_half(&mut g) | 0x8000).to_le_bytes());
+        group[4..6].copy_from_slice(&small_half(&mut g).to_le_bytes());
+        group[6..8].copy_from_slice(&(small_half(&mut g) | 0x8000).to_le_bytes());
+        for b in &mut group[8..] {
+            *b = g.next() as u8;
+        }
+    }
+    let head6 = gpu.upload_raw(&mq6, &[mq6.len()]).expect("mq6");
+    let head2 = gpu.upload_raw(&mq2, &[mq2.len()]).expect("mq2");
+    for rows in [1usize, 3, 7] {
+        let x: Vec<f32> = (0..rows * width).map(|_| g.unit()).collect();
+        let hidden = gpu.upload_f32(&x, &[x.len()]).expect("hidden");
+        let rot = gpu.zeros(&[rows * width], DType::F32).expect("rot");
+        let approx = gpu.zeros(&[rows * vocab], DType::F32).expect("approx");
+        let scratch = gpu
+            .zeros(&[rows * RANK_HEAD_ROW_WORDS], DType::F32)
+            .expect("scratch");
+        let cand = gpu.zeros(&[rows * n], DType::F32).expect("cand");
+        let exact = gpu.zeros(&[rows * n], DType::F32).expect("exact");
+        let idx = gpu.zeros(&[rows * k], DType::F32).expect("idx");
+        let val = gpu.zeros(&[rows * k], DType::F32).expect("val");
+        let outs = [&rot, &approx, &scratch, &cand, &exact, &idx, &val];
+        let chain = |gpu: &mut Gpu| {
+            gpu.rotate_x_mq_batched(&hidden, &rot, width, rows).expect("rotate");
+            gpu.zero_f32(&approx).expect("zero");
+            gpu.gemm_mq2g256v2_residual_wmma_gfx12(&head2, &rot, &approx, vocab, width, rows)
+                .expect("rank gemm");
+            gpu.rank_head_select(&approx, &scratch, &cand, vocab, rows).expect("select");
+            gpu.rank_head_rescore(&head6, &rot, &cand, &exact, rows).expect("rescore");
+            gpu.rank_head_topk_merge(&exact, &cand, &idx, &val, k, rows).expect("merge");
+        };
+        let fetch = |gpu: &Gpu| -> Vec<Vec<u32>> {
+            gpu.hip.device_synchronize().expect("sync");
+            let mut bufs: Vec<Vec<u32>> = outs
+                .iter()
+                .map(|t| {
+                    gpu.download_f32(t)
+                        .expect("download")
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                })
+                .collect();
+            // The candidate list is a SET (the append order inside a row is not deterministic):
+            // compare each row's (token, exact logit) pairs sorted.
+            let (ids, vals) = (bufs[3].clone(), bufs[4].clone());
+            for r in 0..rows {
+                let mut pairs: Vec<(u32, u32)> =
+                    (0..n).map(|c| (ids[r * n + c], vals[r * n + c])).collect();
+                pairs.sort_unstable();
+                for (c, (i, v)) in pairs.into_iter().enumerate() {
+                    bufs[3][r * n + c] = i;
+                    bufs[4][r * n + c] = v;
+                }
+            }
+            bufs
+        };
+        // Eager reference; the first run also loads every module and sizes the F16 input scratch.
+        gpu.replay = ReplayController::new(ReplayBackendRequest::Hip);
+        chain(&mut gpu);
+        let eager = fetch(&gpu);
+        // Record the chain once with the manual PM4 controller.
+        gpu.replay = ReplayController::new_manual_pm4();
+        gpu.replay.set_forward_eligible(true);
+        gpu.replay.begin_capture().expect("begin capture");
+        chain(&mut gpu);
+        gpu.replay.finish_capture().expect("finish capture");
+        gpu.hip.device_synchronize().expect("sync");
+        let recorded = gpu.replay.recorded_launches().len();
+        let (dispatches, _, _) = gpu
+            .replay
+            .prepare_pm4_prefix(gpu.device_id as usize, recorded)
+            .unwrap_or_else(|e| panic!("rows {rows}: prepare_pm4_prefix: {e}"));
+        assert_eq!(dispatches, recorded, "rows {rows}: every recorded launch is a PM4 dispatch");
+        assert!(gpu.replay.prepared_pm4_plan_ready(), "rows {rows}: PM4 plan not ready");
+        eprintln!("rows {rows}: {dispatches} dispatches recorded");
+        for t in outs {
+            let poison: Vec<u8> = (0..t.numel()).flat_map(|_| 0x7fc0_beefu32.to_le_bytes()).collect();
+            gpu.hip.memcpy_htod(&t.buf, &poison).expect("poison");
+        }
+        for rep in 0..2 {
+            // SAFETY: every captured operand stays allocated and unmoved until synchronisation.
+            match unsafe { gpu.replay.replay_pm4_checked(0) } {
+                Ok(_) => {}
+                Err(f) => panic!(
+                    "rows {rows}: PM4 replay: {}; quiescence proven {}",
+                    f.error,
+                    f.quiescence == ReplayQuiescence::Proven
+                ),
+            }
+            let replayed = fetch(&gpu);
+            for (i, (a, b)) in eager.iter().zip(&replayed).enumerate() {
+                assert!(a == b, "rows {rows} rep {rep}: buffer {i} differs between eager and PM4 replay");
+            }
+        }
+        gpu.replay = ReplayController::new(ReplayBackendRequest::Hip);
+        eprintln!("rows {rows}: PM4 replay == eager on all {} buffers (x2 replays)", outs.len());
+    }
+}
