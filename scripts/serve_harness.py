@@ -1198,6 +1198,8 @@ def _startup_path_proof_failures(cfg, txt):
             or "DFlash generic speculator loaded" in txt
             # Muse Glimmer (arch 14) logs its own wording.
             or "glimmer DFlash drafter loaded:" in txt
+            # Qwen4 DFlash2 logs its own wording.
+            or "qwen4 DFlash2 speculator:" in txt
         )
         skipped = "dflash_mode=off — skipping draft load" in txt
         failed = (
@@ -1222,7 +1224,7 @@ def _startup_path_proof_failures(cfg, txt):
             failures.append(
                 "dflash=on requested but serve log lacks "
                 "'DFlash draft loaded:' / 'DFlash generic speculator loaded' / "
-                "'glimmer DFlash drafter loaded:' proof"
+                "'glimmer DFlash drafter loaded:' / 'qwen4 DFlash2 speculator:' proof"
             )
     return failures
 
