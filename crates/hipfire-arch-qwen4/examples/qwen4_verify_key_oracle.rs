@@ -626,6 +626,7 @@ fn walk_phase(
     Ok((
         ok,
         json!({"ok": ok, "per_width": cells, "windows": windows, "keys": report,
+               "compared_regions": keys.first().map(|s| s.out.regions.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()),
                "all_keys_prepared": no_pending}),
     ))
 }
@@ -779,7 +780,7 @@ fn new_verify_scratch(rig: &mut Rig) -> Result<Box<dyn SpecScratch>, String> {
 /// stage's tape (same rows, same GDN slot).
 fn cross_phase(
     rig: &mut Rig,
-    scratch: &mut Box<dyn SpecScratch>,
+    scratch: &mut Option<Box<dyn SpecScratch>>,
     args: &Args,
     ring_rows: usize,
 ) -> Result<(bool, Value), String> {
@@ -787,11 +788,16 @@ fn cross_phase(
     let mut ok = true;
     let mut stages = Vec::new();
     for (index, dflash) in [dflash_first, !dflash_first].into_iter().enumerate() {
+        // The previous stage's scratch goes first: an MTP verify scratch can still hold the
+        // snapshot arena the next scratch's sizing needs.
+        if let Some(old) = scratch.take() {
+            old.free(&mut rig.gpu);
+        }
         rig.bundle
             .lab_arm_dflash(if dflash { args.dflash_layers.clone() } else { Vec::new() });
-        let fresh = new_verify_scratch(rig)?;
-        std::mem::replace(scratch, fresh).free(&mut rig.gpu);
-        let (stage_ok, walk) = walk_phase(rig, &mut **scratch, args, ring_rows, index > 0)?;
+        let stage_scratch = scratch.insert(new_verify_scratch(rig)?);
+        let (stage_ok, walk) =
+            walk_phase(rig, &mut **stage_scratch, args, ring_rows, index > 0)?;
         ok &= stage_ok;
         stages.push(json!({
             "capture": if dflash { "dflash_layers" } else { "wide_hidden" },
@@ -837,7 +843,7 @@ fn run() -> Result<bool, String> {
     if args.phase != "cross" {
         rig.bundle.lab_arm_dflash(args.dflash_layers.clone());
     }
-    let mut scratch = new_verify_scratch(&mut rig)?;
+    let mut scratch = Some(new_verify_scratch(&mut rig)?);
     let trace_len = (12 * args.windows * 2).max(args.windows * 35 + 64) + 32;
     rig.trace(trace_len)?;
     install_observer(&mut rig);
@@ -854,14 +860,21 @@ fn run() -> Result<bool, String> {
         "replay_backend": format!("{:?}", rig.gpu.replay.request()),
     });
     let (ok, phase) = match args.phase.as_str() {
-        "walk" => walk_phase(&mut rig, &mut *scratch, &args, ring_rows, false)?,
-        "det" => det_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
         "cross" => cross_phase(&mut rig, &mut scratch, &args, ring_rows)?,
-        _ => fault_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
+        phase => {
+            let scratch = &mut **scratch.as_mut().expect("scratch is built");
+            match phase {
+                "walk" => walk_phase(&mut rig, scratch, &args, ring_rows, false)?,
+                "det" => det_phase(&mut rig, scratch, &args, ring_rows)?,
+                _ => fault_phase(&mut rig, scratch, &args, ring_rows)?,
+            }
+        }
     };
     out[args.phase.as_str()] = phase;
     out["ok"] = json!(ok);
-    scratch.free(&mut rig.gpu);
+    if let Some(scratch) = scratch {
+        scratch.free(&mut rig.gpu);
+    }
     std::fs::write(&args.out, serde_json::to_vec_pretty(&out).map_err(es)?).map_err(es)?;
     eprintln!("verify_key_oracle: ok={ok}, wrote {}", args.out.display());
     Ok(ok)
