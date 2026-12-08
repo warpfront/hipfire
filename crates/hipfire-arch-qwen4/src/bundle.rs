@@ -3289,8 +3289,17 @@ impl Qwen4Bundle {
         }
     }
 
-    /// Lab: what the verify key of `rows` at the live GDN slot does with its next
-    /// forward at the live position.
+    /// Lab: arm the DFlash2 layer capture of `layers` (zero-based trunk layers) so verify
+    /// windows capture them as a DFlash2 drafter's would; the capture rows are allocated by the
+    /// next [`SpecTarget::new_spec_scratch`]. Empty disarms.
+    #[cfg(feature = "lab")]
+    pub fn lab_arm_dflash(&mut self, layers: Vec<usize>) {
+        self.set_dflash_layers(layers);
+    }
+
+    /// Lab: what the verify key of `rows` at the live GDN slot (and the capture a verify of
+    /// this bundle carries: the DFlash2 layer capture when armed, else the MTP wide hidden)
+    /// does with its next forward at the live position.
     #[cfg(feature = "lab")]
     pub fn lab_verify_key_window(
         &self,
@@ -3302,9 +3311,18 @@ impl Qwen4Bundle {
             .gdn
             .first()
             .map(|layer| layer.recurrent.buf.as_ptr() as usize)?;
-        self.execution
-            .as_ref()?
-            .lab_verify_key_window(gpu, rows, slot, self.state.position)
+        let layer_capture = self.dflash_layer_capture(rows).ok()?;
+        let capture = crate::gpu_forward::verify_capture_kind(
+            layer_capture.is_none(),
+            layer_capture.as_ref(),
+        )?;
+        self.execution.as_ref()?.lab_verify_key_window(
+            gpu,
+            rows,
+            slot,
+            &capture,
+            self.state.position,
+        )
     }
 
     /// Lab: `(rows, identity, stats)` of every verify key and the `(rows, identity)` of the keys
@@ -3339,6 +3357,10 @@ impl Qwen4Bundle {
         }
         if let Some(t) = &self.spec_hidden {
             regions.push(("spec_hidden".into(), t.sub_offset(0, rows * wide)));
+        }
+        // An armed DFlash2 drafter's verify writes its layer capture rows instead.
+        if let Ok(Some(capture)) = self.dflash_layer_capture(rows) {
+            regions.push(("dflash_capture".into(), capture.rows));
         }
         if let Some(forward) = self.execution.as_ref() {
             for (name, t) in forward.lab_window_scratch() {

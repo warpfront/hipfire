@@ -71,6 +71,7 @@ use hipfire_runtime::multi_gpu::executor::MeshRoute;
 use hipfire_runtime::weight_manifest::ExpertSourceLayout;
 use rdna_compute::moe::{qwen4_ep_owner_pins_check, Qwen4EpOwnerTables};
 use rdna_compute::replay::{ReplayState, ShadowBodyRoute};
+use rdna_compute::retained_keys::CaptureKind;
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{DType, Gpu, GpuTensor, TrunkFamily};
 use smallvec::SmallVec;
@@ -10939,6 +10940,43 @@ pub(crate) struct Qwen4LayerCapture {
     pub(crate) mixed_read: bool,
 }
 
+/// The capture a verify forward carries, as its retained key sees it: the MTP
+/// wide hidden or the DFlash2 layer capture (mixed read, layers, capture buffer
+/// address). `None` when the forward captures nothing, captures both, or a
+/// layer-capture tile starts past row 0 (a verify window never does; the tape
+/// would bake a shifted address): such a forward is not admitted.
+pub(crate) fn verify_capture_kind(
+    wide_hidden: bool,
+    layer_capture: Option<&Qwen4LayerCapture>,
+) -> Option<CaptureKind> {
+    verify_capture_kind_of(
+        wide_hidden,
+        layer_capture.map(|capture| {
+            (
+                capture.mixed_read,
+                capture.layers.as_slice(),
+                capture.rows.buf.as_ptr() as usize,
+                capture.row,
+            )
+        }),
+    )
+}
+
+fn verify_capture_kind_of(
+    wide_hidden: bool,
+    layers: Option<(bool, &[usize], usize, usize)>,
+) -> Option<CaptureKind> {
+    match (wide_hidden, layers) {
+        (true, None) => Some(CaptureKind::WideHidden),
+        (false, Some((mixed_read, layers, base, 0))) => Some(CaptureKind::Layers {
+            mixed_read,
+            layers: layers.to_vec(),
+            base,
+        }),
+        _ => None,
+    }
+}
+
 /// The interpreter hook of a [`Qwen4LayerCapture`] forward: right before
 /// each target step (the mixer of the layer after a captured one) the
 /// streams hold the captured layer's completed output.
@@ -15580,18 +15618,19 @@ impl Qwen4GpuForward {
         self.verify_tape.is_some()
     }
 
-    /// Lab: what the verify key of this shape does with its next forward.
+    /// Lab: what the verify key of this shape and capture does with its next forward.
     #[cfg(feature = "lab")]
     pub(crate) fn lab_verify_key_window(
         &self,
         gpu: &Gpu,
         rows: usize,
         identity: usize,
+        capture: &rdna_compute::retained_keys::CaptureKind,
         position: usize,
     ) -> Option<rdna_compute::retained_keys::KeyWindow> {
         self.verify_tape
             .as_ref()
-            .map(|tapes| tapes.window(gpu, rows, identity, position))
+            .map(|tapes| tapes.window(gpu, rows, identity, capture, position))
     }
 
     /// Lab: `(rows, identity, stats)` of every verify key and the keys still
@@ -18119,19 +18158,29 @@ impl Qwen4GpuForward {
         let tapes_paused = false;
         let admitted = match (self.verify_tape.as_mut(), slot) {
             (Some(tapes), Some(slot))
-                if !tapes_paused
-                    && !self.prefill_scope
-                    && wide_hidden_capture.is_some()
-                    && self.mesh_segment.is_none() =>
+                if !tapes_paused && !self.prefill_scope && self.mesh_segment.is_none() =>
             {
-                let admitted = tapes.admit(gpu, tokens.len(), slot, position);
-                if tokens.len() >= 2 {
-                    eprintln!(
-                        "[qwen4-verify-tape] window rows={} position={position} admitted={admitted}",
-                        tokens.len()
-                    );
+                match verify_capture_kind(
+                    wide_hidden_capture.is_some(),
+                    self.layer_capture.as_ref(),
+                ) {
+                    Some(capture) => {
+                        let admitted = tapes.admit(gpu, tokens.len(), slot, &capture, position);
+                        if tokens.len() >= 2 {
+                            eprintln!(
+                                "[qwen4-verify-tape] window rows={} position={position} \
+                                 capture={} admitted={admitted}",
+                                tokens.len(),
+                                match capture {
+                                    CaptureKind::WideHidden => "wide_hidden",
+                                    CaptureKind::Layers { .. } => "layers",
+                                }
+                            );
+                        }
+                        admitted
+                    }
+                    None => false,
                 }
-                admitted
             }
             _ => false,
         };
@@ -19425,11 +19474,14 @@ impl Qwen4GpuForward {
                 && !self.lane_scope
                 && !gpu.prefill_invariant_scope
                 // The wide-hidden capture rides the tape on a one-row forward
-                // (T0) and on an admitted verify key (HIPF-297).
+                // (T0) and on an admitted verify key (HIPF-297); so does the
+                // DFlash2 layer capture, on an admitted verify key only (its
+                // capture launches are recorded between the steps and keyed by
+                // `CaptureKind::Layers`).
                 && self.qsa_tap.is_none()
                 && !mesh_run
                 && self.cut_layers.is_none()
-                && self.layer_capture.is_none()
+                && (self.layer_capture.is_none() || self.verify_tape_active)
                 && self.hessian.is_none()
                 && !hipfire_dispatch::pipeline::qsa_projection_hook_installed()
                 // A BorrowPrefill tile (a one-row prompt tail continuing a
@@ -21883,6 +21935,48 @@ mod d2_split_enabled_tests {
         assert!(!d2_split_enabled(
             false, true, true, true, true, false, true
         ));
+    }
+}
+
+#[cfg(test)]
+mod verify_capture_kind_tests {
+    use super::{verify_capture_kind_of, CaptureKind};
+
+    /// The MTP wide hidden and the DFlash2 layer capture are distinct key
+    /// identities; a forward with no capture, both captures, or a layer-capture
+    /// tile past row 0 is not admitted; every part of the layer capture
+    /// (mixed read, layers, buffer address) changes the identity.
+    #[test]
+    fn capture_kinds_are_distinct_and_fail_closed() {
+        let layers = [19usize, 23, 27];
+        let dflash = verify_capture_kind_of(false, Some((true, &layers, 0x1000, 0)));
+        assert_eq!(
+            dflash,
+            Some(CaptureKind::Layers {
+                mixed_read: true,
+                layers: layers.to_vec(),
+                base: 0x1000
+            })
+        );
+        let mtp = verify_capture_kind_of(true, None);
+        assert_eq!(mtp, Some(CaptureKind::WideHidden));
+        assert_ne!(mtp, dflash);
+        assert_eq!(verify_capture_kind_of(false, None), None);
+        assert_eq!(
+            verify_capture_kind_of(true, Some((true, &layers, 0x1000, 0))),
+            None
+        );
+        assert_eq!(
+            verify_capture_kind_of(false, Some((true, &layers, 0x1000, 3))),
+            None
+        );
+        for other in [
+            verify_capture_kind_of(false, Some((false, &layers, 0x1000, 0))),
+            verify_capture_kind_of(false, Some((true, &layers[..2], 0x1000, 0))),
+            verify_capture_kind_of(false, Some((true, &layers, 0x2000, 0))),
+        ] {
+            assert_ne!(other, dflash);
+        }
     }
 }
 

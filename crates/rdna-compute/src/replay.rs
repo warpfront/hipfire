@@ -1747,6 +1747,9 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             write(48),
         ]),
         "gated_norm_f32" => Some(vec![read(0), read(8), read(16), write(24)]),
+        // DFlash2 layer capture: streams (read), capture rows (write; one layer slot per
+        // launch), then rows, hc, hidden, out_stride, out_offset, bf16 (40 B, padded to 48).
+        "hc_mean_capture_f32" => Some(vec![read(0), write(8)]),
         "gated_norm_mq_rotate_gfx1100"
         | "gated_norm_mq_rotate_k6144_gfx1100"
         | "gated_norm_mq_rotate_gfx1151"
@@ -2050,6 +2053,7 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "indexer_top_k_buf_parallel"
             | "rope_tail_interleaved_f32"
             | "swa_ring_write_f32_buf"
+            | "hc_mean_capture_f32"
     ) {
         return Some(48);
     }
@@ -6483,6 +6487,16 @@ impl ReplayController {
         self.body_end.unwrap_or(self.recorded.len())
     }
 
+    /// Launches of the retained body recorded without a typed resource
+    /// contract (the untyped raw-snapshot path): a typed verify body has none.
+    pub fn untyped_body_launches(&self) -> usize {
+        self.recorded
+            .iter()
+            .take(self.retained_body_launches())
+            .filter(|launch| launch.accesses.is_none())
+            .count()
+    }
+
     pub fn pm4_queue_policy(&self) -> QueuePolicy {
         self.pm4_queue_policy
     }
@@ -10383,6 +10397,31 @@ mod tests {
             blob.push_ptr(std::ptr::null());
         }
         for _ in 0..4 {
+            blob.push_i32(0);
+        }
+        assert_eq!(blob.len(), 40, "explicit kernel arguments occupy 40 bytes");
+        blob.pad_to(16);
+        assert_eq!(blob.len(), 48, "recorded launches are padded to 16 bytes");
+        assert_eq!(expected_kernarg_bytes(kernel), Some(blob.len()));
+    }
+
+    /// The DFlash2 layer-capture launch records typed (not on the raw snapshot path)
+    /// so a verify key's tape carries it: it reads the HC streams and writes the
+    /// capture rows.
+    #[test]
+    fn hc_mean_capture_keeps_padded_replay_contract() {
+        let kernel = "hc_mean_capture_f32";
+        let effects = pointer_effects(kernel).expect("hc mean capture contract");
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[0].offset, 0);
+        assert_eq!(effects[0].mode, RecordedAccessMode::Read);
+        assert_eq!(effects[1].offset, 8);
+        assert_eq!(effects[1].mode, RecordedAccessMode::Write);
+
+        let mut blob = hip_bridge::KernargBlob::new();
+        blob.push_ptr(std::ptr::null());
+        blob.push_ptr(std::ptr::null());
+        for _ in 0..6 {
             blob.push_i32(0);
         }
         assert_eq!(blob.len(), 40, "explicit kernel arguments occupy 40 bytes");

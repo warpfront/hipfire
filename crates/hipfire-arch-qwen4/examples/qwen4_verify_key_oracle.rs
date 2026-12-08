@@ -37,7 +37,15 @@
 //! hipfire-arch-qwen4 --example qwen4_verify_key_oracle`.
 //! Usage (with `HIPFIRE_QWEN4_VERIFY_TAPE_ROWS=2-8`):
 //! `qwen4_verify_key_oracle --model M.hfq [--prompt-file P.txt] [--out OUT.json]
-//! [--n-ctx 4096] [--windows 12] [--phase walk|fault]`.
+//! [--n-ctx 4096] [--windows 12] [--phase walk|fault|det|cross]
+//! [--dflash-layers 19,23,27,31,35] [--cross-first mtp|dflash]`.
+//!
+//! `--dflash-layers` arms the DFlash2 layer capture (`Qwen4LayerCapture`): the verify windows
+//! are DFlash windows, and the digests of every poisoned region include the capture rows.
+//! Phase `cross` (needs the layers) builds the keys of one capture variant, then arms the
+//! other and walks again: the first window of every width of the second variant must record
+//! its own key (never replay the first variant's tape), and every window must stay
+//! byte-identical to eager.
 
 use hipfire_arch_qwen4::bundle::Qwen4Bundle;
 use hipfire_arch_qwen4::wide_verify_oracle as oracle;
@@ -74,6 +82,11 @@ struct Args {
     n_ctx: usize,
     windows: usize,
     phase: String,
+    /// Arm the DFlash2 layer capture of these zero-based trunk layers: every verify window
+    /// then captures them as a DFlash2 drafter's does (the MTP wide hidden is not written).
+    dflash_layers: Vec<usize>,
+    /// `cross` phase: the capture variant whose keys are built first.
+    cross_first: String,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -84,6 +97,8 @@ fn parse_args() -> Result<Args, String> {
         n_ctx: 4096,
         windows: 12,
         phase: "walk".into(),
+        dflash_layers: Vec::new(),
+        cross_first: "mtp".into(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -95,14 +110,27 @@ fn parse_args() -> Result<Args, String> {
             "--n-ctx" => args.n_ctx = value("--n-ctx")?.parse().map_err(es)?,
             "--windows" => args.windows = value("--windows")?.parse().map_err(es)?,
             "--phase" => args.phase = value("--phase")?,
+            "--dflash-layers" => {
+                args.dflash_layers = value("--dflash-layers")?
+                    .split(',')
+                    .map(|layer| layer.trim().parse::<usize>().map_err(es))
+                    .collect::<Result<_, _>>()?
+            }
+            "--cross-first" => args.cross_first = value("--cross-first")?,
             other => return Err(format!("unknown argument {other}")),
         }
     }
     if args.model.as_os_str().is_empty() {
         return Err("--model is required".into());
     }
-    if !matches!(args.phase.as_str(), "walk" | "fault" | "det") {
+    if !matches!(args.phase.as_str(), "walk" | "fault" | "det" | "cross") {
         return Err(format!("unknown phase {}", args.phase));
+    }
+    if args.phase == "cross" && args.dflash_layers.is_empty() {
+        return Err("--phase cross needs --dflash-layers".into());
+    }
+    if !matches!(args.cross_first.as_str(), "mtp" | "dflash") {
+        return Err(format!("unknown --cross-first {}", args.cross_first));
     }
     Ok(args)
 }
@@ -500,19 +528,24 @@ fn det_phase(
     Ok((ok, json!({"ok": ok, "windows": windows})))
 }
 
+/// `other_variant_keys`: keys of the other capture variant already exist (the `cross`
+/// phase's second stage), so every width's first window must record its own key.
 fn walk_phase(
     rig: &mut Rig,
     scratch: &mut dyn SpecScratch,
     args: &Args,
     ring_rows: usize,
+    other_variant_keys: bool,
 ) -> Result<(bool, Value), String> {
     // Warm-up pass (see `fault_phase`): reference and key pass start from the
     // ring remainder an identical eager pass leaves.
+    let baseline = rig.replays();
     pass(rig, scratch, &ROWS, args.windows, true)?;
     let eager = pass(rig, scratch, &ROWS, args.windows, true)?;
     let eager_report = rig.replays();
     let keys = pass(rig, scratch, &ROWS, args.windows, false)?;
-    let mut ok = eager_report == (0, 0);
+    // The keys-armed eager passes replay nothing.
+    let mut ok = eager_report == baseline;
     let mut windows = Vec::new();
     let mut cells = Vec::new();
     for r in ROWS {
@@ -554,10 +587,15 @@ fn walk_phase(
             }
             windows.push(step_json(&eager[i], &keys[i], &bad, ring_rows));
         }
+        // The first window of a width after another capture variant's keys exist must
+        // record its own key: a replay (or a declined window) means it matched a foreign tape.
+        let first_kind = idxs.first().map_or("none", |&i| kind_of(&keys[i]));
+        let first_ok = !other_variant_keys || first_kind == "record";
         // The launch census gates only with the HC pair fusion off
         // (`HIPFIRE_QWEN4_HC_FUSE=0`): fused eager windows launch 80 fewer
         // (bitwise-neutral) norm kernels than any recording.
         let cell_ok = identical
+            && first_ok
             && (record_census_equal || !census_strict())
             && replays > 0
             && body_hip == 0
@@ -577,6 +615,7 @@ fn walk_phase(
             "eager_window_launches": eager_launches,
             "halves_compared": {"upper": halves_compared.0, "lower": halves_compared.1},
             "halves_replayed": {"upper": halves_replayed.0, "lower": halves_replayed.1},
+            "first_window_kind": first_kind,
             "eager_hist_first": idxs.first().map(|&i| histogram(&eager[i].out.launches)),
             "replay_hist_first": idxs.iter().find(|&&i| keys[i].replayed).map(|&i| histogram(&keys[i].out.launches)),
         }));
@@ -720,6 +759,48 @@ fn fault_phase(
     ))
 }
 
+/// Size the spec hidden / DFlash2 capture once for the widest consumer (prompt prefill with
+/// capture) before the verify-width scratch, and return the verify-width scratch.
+fn new_verify_scratch(rig: &mut Rig) -> Result<Box<dyn SpecScratch>, String> {
+    let sizing = rig
+        .bundle
+        .new_spec_scratch(&mut rig.gpu, rig.prompt.len().max(64))
+        .map_err(|e| format!("sizing new_spec_scratch: {e}"))?;
+    sizing.free(&mut rig.gpu);
+    rig.bundle
+        .new_spec_scratch(&mut rig.gpu, MAX_ROWS)
+        .map_err(|e| format!("new_spec_scratch: {e}"))
+}
+
+/// Capture-variant discrimination: build the keys of one variant (the MTP wide hidden or the
+/// DFlash2 layer capture), arm the other and walk again in the same process. Each stage is
+/// the full walk (byte-identical to eager, both halves replayed, replay HIP 0); the second
+/// stage's first window of every width must record its own key, never replay the first
+/// stage's tape (same rows, same GDN slot).
+fn cross_phase(
+    rig: &mut Rig,
+    scratch: &mut Box<dyn SpecScratch>,
+    args: &Args,
+    ring_rows: usize,
+) -> Result<(bool, Value), String> {
+    let dflash_first = args.cross_first == "dflash";
+    let mut ok = true;
+    let mut stages = Vec::new();
+    for (index, dflash) in [dflash_first, !dflash_first].into_iter().enumerate() {
+        rig.bundle
+            .lab_arm_dflash(if dflash { args.dflash_layers.clone() } else { Vec::new() });
+        let fresh = new_verify_scratch(rig)?;
+        std::mem::replace(scratch, fresh).free(&mut rig.gpu);
+        let (stage_ok, walk) = walk_phase(rig, &mut **scratch, args, ring_rows, index > 0)?;
+        ok &= stage_ok;
+        stages.push(json!({
+            "capture": if dflash { "dflash_layers" } else { "wide_hidden" },
+            "ok": stage_ok, "walk": walk,
+        }));
+    }
+    Ok((ok, json!({"ok": ok, "first": args.cross_first, "stages": stages})))
+}
+
 fn run() -> Result<bool, String> {
     let args = parse_args()?;
     let (mut gpu, bundle, tokenizer) = load(&args)?;
@@ -751,17 +832,12 @@ fn run() -> Result<bool, String> {
             "row capture ring holds {ring_rows} rows, need {MAX_ROWS}"
         ));
     }
-    // Size the spec hidden once for the widest consumer (prompt prefill with
-    // capture) before the verify-width scratch.
-    let sizing = rig
-        .bundle
-        .new_spec_scratch(&mut rig.gpu, rig.prompt.len().max(64))
-        .map_err(|e| format!("sizing new_spec_scratch: {e}"))?;
-    sizing.free(&mut rig.gpu);
-    let mut scratch = rig
-        .bundle
-        .new_spec_scratch(&mut rig.gpu, MAX_ROWS)
-        .map_err(|e| format!("new_spec_scratch: {e}"))?;
+    // The capture the verify windows carry: the DFlash2 layer capture when armed (a `cross`
+    // run arms it per stage), else the MTP wide hidden.
+    if args.phase != "cross" {
+        rig.bundle.lab_arm_dflash(args.dflash_layers.clone());
+    }
+    let mut scratch = new_verify_scratch(&mut rig)?;
     let trace_len = (12 * args.windows * 2).max(args.windows * 35 + 64) + 32;
     rig.trace(trace_len)?;
     install_observer(&mut rig);
@@ -778,8 +854,9 @@ fn run() -> Result<bool, String> {
         "replay_backend": format!("{:?}", rig.gpu.replay.request()),
     });
     let (ok, phase) = match args.phase.as_str() {
-        "walk" => walk_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
+        "walk" => walk_phase(&mut rig, &mut *scratch, &args, ring_rows, false)?,
         "det" => det_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
+        "cross" => cross_phase(&mut rig, &mut scratch, &args, ring_rows)?,
         _ => fault_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
     };
     out[args.phase.as_str()] = phase;

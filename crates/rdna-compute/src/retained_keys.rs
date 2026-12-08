@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Secondary retained-PM4 bodies keyed by `(rows, identity)` (HIPF-297).
+//! Secondary retained-PM4 bodies keyed by `(rows, identity, capture)` (HIPF-297).
 //!
 //! A model's ordinary-AR tape lives in `Gpu::replay`. A speculative verify body
 //! has a different launch sequence per row count, and bakes the one moving
-//! pointer it was recorded at (the Qwen4 GDN capture-ring half, `identity`).
-//! Each `(rows, identity)` therefore owns its own [`ReplayController`], which
+//! pointer it was recorded at (the Qwen4 GDN capture-ring half, `identity`) and
+//! the capture it writes (the MTP wide hidden, or the DFlash2 layer capture and
+//! the buffer it writes: [`CaptureKind`]).
+//! Each `(rows, identity, capture)` therefore owns its own [`ReplayController`], which
 //! the model's retained-body boundary swaps into `gpu.replay` for exactly one
 //! admitted forward ([`RetainedKeys::admit`] / [`RetainedKeys::release`]), so
 //! the AR controller never sees a verify body.
@@ -41,6 +43,47 @@
 
 use crate::replay::{RecordedKernargSnapshot, ReplayController, ReplayState};
 use crate::Gpu;
+
+/// What a verify forward captures besides its logits, as part of a key's
+/// identity. The tape bakes the capture launches and the capture buffer
+/// addresses, so a key recorded for one variant must never admit another: a
+/// replay would skip (or misplace) the other variant's capture writes. A
+/// forward without a capture is not admitted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CaptureKind {
+    /// The MTP wide hidden, copied into the speculative hidden rows.
+    WideHidden,
+    /// The DFlash2 layer capture: `layers` (zero-based trunk layers) of each
+    /// row into the capture rows at `base` (the buffer address the tape
+    /// bakes, the running tile's row offset included).
+    Layers {
+        mixed_read: bool,
+        layers: Vec<usize>,
+        base: usize,
+    },
+}
+
+impl CaptureKind {
+    /// Whether `self` is a layer capture of the same drafter configuration as
+    /// `current` whose buffer has moved: the tape of `self` names freed memory.
+    fn superseded_by(&self, current: &CaptureKind) -> bool {
+        match (self, current) {
+            (
+                CaptureKind::Layers {
+                    mixed_read,
+                    layers,
+                    base,
+                },
+                CaptureKind::Layers {
+                    mixed_read: current_mixed,
+                    layers: current_layers,
+                    base: current_base,
+                },
+            ) => mixed_read == current_mixed && layers == current_layers && base != current_base,
+            _ => false,
+        }
+    }
+}
 
 /// What an admitted forward of a key does next.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,6 +120,7 @@ pub struct KeyStats {
 struct RetainedKey {
     rows: usize,
     identity: usize,
+    capture: CaptureKind,
     controller: ReplayController,
     /// The first recording, its position and the scratch-growth epoch it was
     /// taken at, until the second recording lands.
@@ -145,8 +189,8 @@ pub struct RetainedKeys {
     rows: Vec<usize>,
     routes_recordable: bool,
     cal_gap: usize,
-    /// At most two keys per row count: the compact ring gives each row count
-    /// two GDN halves; a third identity is refused.
+    /// At most two keys per row count and capture variant: the compact ring
+    /// gives each row count two GDN halves; a third identity is refused.
     keys_per_rows: usize,
     /// Last scratch-growth epoch the parked keys were brought up to date with.
     epoch: u64,
@@ -178,10 +222,10 @@ impl RetainedKeys {
         }
     }
 
-    fn find(&self, rows: usize, identity: usize) -> Option<usize> {
+    fn find(&self, rows: usize, identity: usize, capture: &CaptureKind) -> Option<usize> {
         self.keys
             .iter()
-            .position(|key| key.rows == rows && key.identity == identity)
+            .position(|key| key.rows == rows && key.identity == identity && key.capture == *capture)
     }
 
     fn admits_shape(&self, gpu: &Gpu, rows: usize) -> bool {
@@ -189,26 +233,64 @@ impl RetainedKeys {
             && self.rows.contains(&rows)
     }
 
-    fn has_room(&self, rows: usize) -> bool {
-        self.keys.iter().filter(|key| key.rows == rows).count() < self.keys_per_rows
+    /// Room for another identity of this `(rows, capture)`: the halves of one
+    /// capture variant never crowd out another variant's keys.
+    fn has_room(&self, rows: usize, capture: &CaptureKind) -> bool {
+        self.keys
+            .iter()
+            .filter(|key| key.rows == rows && key.capture == *capture)
+            .count()
+            < self.keys_per_rows
     }
 
     /// The next forward of this shape, without side effects. A key not yet
     /// created reports `Record` while there is room for it.
-    pub fn window(&self, gpu: &Gpu, rows: usize, identity: usize, position: usize) -> KeyWindow {
+    pub fn window(
+        &self,
+        gpu: &Gpu,
+        rows: usize,
+        identity: usize,
+        capture: &CaptureKind,
+        position: usize,
+    ) -> KeyWindow {
         if !self.admits_shape(gpu, rows) {
             return KeyWindow::None;
         }
-        match self.find(rows, identity) {
+        self.lookup_window(rows, identity, capture, position)
+    }
+
+    /// [`Self::window`] past the arch and row-count admission.
+    fn lookup_window(
+        &self,
+        rows: usize,
+        identity: usize,
+        capture: &CaptureKind,
+        position: usize,
+    ) -> KeyWindow {
+        match self.find(rows, identity, capture) {
             Some(index) => self.keys[index].window(position, self.cal_gap),
-            None if self.has_room(rows) => KeyWindow::Record,
+            None if self.has_room(rows, capture) => KeyWindow::Record,
             None => KeyWindow::None,
         }
     }
 
+    /// Drop the keys whose layer-capture buffer `capture` has moved off.
+    fn drop_superseded(&mut self, capture: &CaptureKind) -> usize {
+        let before = self.keys.len();
+        self.keys.retain(|key| !key.capture.superseded_by(capture));
+        before - self.keys.len()
+    }
+
     /// Swap the key of this shape into `gpu.replay` when its next forward
     /// records or replays; `false` (and nothing swapped) otherwise.
-    pub fn admit(&mut self, gpu: &mut Gpu, rows: usize, identity: usize, position: usize) -> bool {
+    pub fn admit(
+        &mut self,
+        gpu: &mut Gpu,
+        rows: usize,
+        identity: usize,
+        capture: &CaptureKind,
+        position: usize,
+    ) -> bool {
         debug_assert!(self.active.is_none(), "a retained key is already active");
         if !self.admits_shape(gpu, rows) {
             return false;
@@ -223,14 +305,21 @@ impl RetainedKeys {
             }
         }
         self.admit_epoch = epoch;
-        let index = match self.find(rows, identity) {
+        // A layer-capture buffer the capture has since moved off is freed: its
+        // keys bake a dead pointer and can never match again.
+        let dropped = self.drop_superseded(capture);
+        if dropped != 0 {
+            eprintln!("[retained-keys] dropped {dropped} keys of a moved layer-capture buffer");
+        }
+        let index = match self.find(rows, identity, capture) {
             Some(index) => index,
-            None if self.has_room(rows) => {
+            None if self.has_room(rows, capture) => {
                 let mut controller = ReplayController::new_auto_pm4();
                 controller.set_verify_routes_recordable(self.routes_recordable);
                 self.keys.push(RetainedKey {
                     rows,
                     identity,
+                    capture: capture.clone(),
                     controller,
                     calibration: None,
                     prepared: false,
@@ -240,7 +329,8 @@ impl RetainedKeys {
                     stats: KeyStats::default(),
                 });
                 eprintln!(
-                    "[retained-keys] key rows={rows} identity={identity:#x} keys={}",
+                    "[retained-keys] key rows={rows} identity={identity:#x} capture={capture:?} \
+                     keys={}",
                     self.keys.len()
                 );
                 self.keys.len() - 1
@@ -380,7 +470,7 @@ impl RetainedKeys {
         eprintln!(
             "[retained-keys] recorded rows={rows} identity={identity:#x} position={position} \
              computed={} recorded={} body={} unique_kernels={} sequence_hash={:016x} htod={} \
-             dtod={} dtoh={} memset={}",
+             dtod={} dtoh={} memset={} untyped={}",
             effects.launches,
             summary.launch_count,
             gpu.replay.retained_body_launches(),
@@ -389,7 +479,8 @@ impl RetainedKeys {
             effects.htod,
             effects.dtod,
             effects.dtoh,
-            effects.memset
+            effects.memset,
+            gpu.replay.untyped_body_launches()
         );
         let Some((earlier, earlier_position, earlier_epoch)) = key.calibration.take() else {
             key.calibration = Some((gpu.replay.snapshot_recorded_kernargs(), position, now));
@@ -575,6 +666,7 @@ mod tests {
         RetainedKey {
             rows: 3,
             identity: 1,
+            capture: CaptureKind::WideHidden,
             controller: ReplayController::new_auto_pm4(),
             calibration: calibration_at.map(|at| (RecordedKernargSnapshot::default(), at, 0)),
             prepared,
@@ -583,6 +675,120 @@ mod tests {
             allocations: Vec::new(),
             stats: KeyStats::default(),
         }
+    }
+
+    fn layers(mixed_read: bool, layers: &[usize], base: usize) -> CaptureKind {
+        CaptureKind::Layers {
+            mixed_read,
+            layers: layers.to_vec(),
+            base,
+        }
+    }
+
+    fn push(keys: &mut RetainedKeys, rows: usize, identity: usize, capture: &CaptureKind) {
+        keys.keys.push(RetainedKey {
+            rows,
+            identity,
+            capture: capture.clone(),
+            ..key(false, None)
+        });
+    }
+
+    /// An MTP key (wide hidden) never admits a DFlash2 layer-capture window of
+    /// the same rows and GDN slot, and the reverse; every part of the layer
+    /// capture (mixed read, layer list, buffer base) is identity.
+    #[test]
+    fn capture_variant_is_part_of_the_key_identity() {
+        let mut keys = RetainedKeys::new(vec![2, 3, 4], true, 1);
+        let dflash = layers(true, &[19, 23, 27], 0x1000);
+        push(&mut keys, 3, 7, &CaptureKind::WideHidden);
+        assert_eq!(keys.find(3, 7, &CaptureKind::WideHidden), Some(0));
+        assert_eq!(keys.find(3, 7, &dflash), None, "MTP key admitted DFlash");
+        push(&mut keys, 3, 7, &dflash);
+        assert_eq!(keys.find(3, 7, &CaptureKind::WideHidden), Some(0));
+        assert_eq!(keys.find(3, 7, &dflash), Some(1));
+        assert_eq!(keys.find(3, 8, &dflash), None);
+        assert_eq!(keys.find(4, 7, &dflash), None);
+        assert_eq!(keys.find(3, 7, &layers(false, &[19, 23, 27], 0x1000)), None);
+        assert_eq!(keys.find(3, 7, &layers(true, &[19, 23], 0x1000)), None);
+        assert_eq!(keys.find(3, 7, &layers(true, &[19, 23, 28], 0x1000)), None);
+        assert_eq!(keys.find(3, 7, &layers(true, &[19, 23, 27], 0x2000)), None);
+        // A DFlash-only table never admits an MTP window.
+        let mut only = RetainedKeys::new(vec![3], true, 1);
+        push(&mut only, 3, 7, &dflash);
+        assert_eq!(only.find(3, 7, &CaptureKind::WideHidden), None);
+    }
+
+    /// NEGATIVE: a prepared key recorded under one capture never replays for a
+    /// window of the other capture with identical rows and GDN slot (it
+    /// records its own key instead), in both directions; a moved layer-capture
+    /// base drops the stale prepared key so it can never replay.
+    #[test]
+    fn prepared_key_never_replays_under_a_foreign_capture() {
+        let dflash = layers(true, &[19, 23, 27], 0x1000);
+        let mut mtp_first = RetainedKeys::new(vec![3], true, 1);
+        push(&mut mtp_first, 3, 7, &CaptureKind::WideHidden);
+        mtp_first.keys[0].prepared = true;
+        assert_eq!(
+            mtp_first.lookup_window(3, 7, &CaptureKind::WideHidden, 0),
+            KeyWindow::Replay
+        );
+        assert_eq!(mtp_first.lookup_window(3, 7, &dflash, 0), KeyWindow::Record);
+
+        let mut dflash_first = RetainedKeys::new(vec![3], true, 1);
+        push(&mut dflash_first, 3, 7, &dflash);
+        dflash_first.keys[0].prepared = true;
+        assert_eq!(
+            dflash_first.lookup_window(3, 7, &dflash, 0),
+            KeyWindow::Replay
+        );
+        assert_eq!(
+            dflash_first.lookup_window(3, 7, &CaptureKind::WideHidden, 0),
+            KeyWindow::Record
+        );
+
+        // Moved base: the old prepared key is dropped; MTP's key survives.
+        let moved = layers(true, &[19, 23, 27], 0x9000);
+        push(&mut dflash_first, 3, 8, &CaptureKind::WideHidden);
+        assert_eq!(dflash_first.drop_superseded(&moved), 1);
+        assert_eq!(dflash_first.keys.len(), 1);
+        assert_eq!(dflash_first.keys[0].capture, CaptureKind::WideHidden);
+        assert_eq!(
+            dflash_first.lookup_window(3, 7, &dflash, 0),
+            KeyWindow::Record
+        );
+        assert_eq!(dflash_first.drop_superseded(&CaptureKind::WideHidden), 0);
+    }
+
+    /// The two GDN halves of one capture variant fill that variant's room
+    /// only: MTP keys never crowd out a DFlash2 key, nor the reverse.
+    #[test]
+    fn key_room_is_per_capture_variant() {
+        let mut keys = RetainedKeys::new(vec![3], true, 1);
+        let dflash = layers(true, &[19], 0x1000);
+        assert!(keys.has_room(3, &CaptureKind::WideHidden));
+        push(&mut keys, 3, 1, &CaptureKind::WideHidden);
+        push(&mut keys, 3, 2, &CaptureKind::WideHidden);
+        assert!(!keys.has_room(3, &CaptureKind::WideHidden));
+        assert!(keys.has_room(3, &dflash));
+        push(&mut keys, 3, 1, &dflash);
+        push(&mut keys, 3, 2, &dflash);
+        assert!(!keys.has_room(3, &dflash));
+        assert!(keys.has_room(4, &dflash));
+    }
+
+    /// A layer-capture buffer that moved (freed and reallocated) supersedes
+    /// the keys of the same drafter configuration at the old base only.
+    #[test]
+    fn a_moved_layer_capture_supersedes_its_own_stale_keys() {
+        let old = layers(true, &[19, 23], 0x1000);
+        let moved = layers(true, &[19, 23], 0x9000);
+        assert!(old.superseded_by(&moved));
+        assert!(!old.superseded_by(&old));
+        assert!(!old.superseded_by(&layers(false, &[19, 23], 0x9000)));
+        assert!(!old.superseded_by(&layers(true, &[19], 0x9000)));
+        assert!(!old.superseded_by(&CaptureKind::WideHidden));
+        assert!(!CaptureKind::WideHidden.superseded_by(&moved));
     }
 
     /// The S9 query: a key records until prepared, waits out the calibration
