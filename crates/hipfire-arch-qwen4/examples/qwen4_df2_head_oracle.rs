@@ -275,7 +275,16 @@ fn main() -> Result<(), String> {
         let text = std::fs::read_to_string(prompt_file).map_err(es)?;
         let prompt = tokenizer.encode(&text);
         let first = spec
-            .prefill(&mut gpu, &mut bundle, &prompt, &prompt, 0, false, None, &never)
+            .prefill(
+                &mut gpu,
+                &mut bundle,
+                &prompt,
+                &prompt,
+                0,
+                false,
+                None,
+                &never,
+            )
             .and_then(|outcome| outcome.into_first_token())?;
         let mut stream = vec![first];
         while stream.len() < args.tokens {
@@ -328,7 +337,11 @@ fn main() -> Result<(), String> {
         "total": pos_json(&[total])[0].clone(),
         "per_draft_row": pos_json(&stats),
     });
-    std::fs::write(&args.out, serde_json::to_string_pretty(&report).map_err(es)?).map_err(es)?;
+    std::fs::write(
+        &args.out,
+        serde_json::to_string_pretty(&report).map_err(es)?,
+    )
+    .map_err(es)?;
     println!("{}", serde_json::to_string_pretty(&report).map_err(es)?);
     Ok(())
 }

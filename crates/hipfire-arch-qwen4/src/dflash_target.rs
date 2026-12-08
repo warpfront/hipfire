@@ -522,7 +522,10 @@ impl Qwen4Bundle {
             made.next().expect("three"),
             made.next().expect("three"),
         );
-        self.dflash.as_mut().expect("checked by rank_head_applies").rank = Some(Qwen4RankHead {
+        self.dflash
+            .as_mut()
+            .expect("checked by rank_head_applies")
+            .rank = Some(Qwen4RankHead {
             copy,
             rows,
             cand,
@@ -597,7 +600,10 @@ impl Qwen4Bundle {
         vals: &GpuTensor,
     ) -> Result<bool, BundleError> {
         if !self.rank_head_applies(gpu, false)
-            || self.dflash.as_ref().is_some_and(|target| target.rank_unavailable)
+            || self
+                .dflash
+                .as_ref()
+                .is_some_and(|target| target.rank_unavailable)
         {
             return Ok(false);
         }

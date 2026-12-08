@@ -188,10 +188,7 @@ fn host_row_dot(head: &[u8], token: usize, x: &[f32]) -> f32 {
             acc[lane][g & 3] += dd;
         }
     }
-    let mut lanes: Vec<f32> = acc
-        .iter()
-        .map(|a| (a[0] + a[1]) + (a[2] + a[3]))
-        .collect();
+    let mut lanes: Vec<f32> = acc.iter().map(|a| (a[0] + a[1]) + (a[2] + a[3])).collect();
     let mut offset = 16;
     while offset > 0 {
         let prev = lanes.clone();
@@ -228,7 +225,9 @@ fn rescore_equals_the_host_dense_dot_bitwise() {
         }
     }
     let x: Vec<f32> = (0..rows * 2048).map(|_| g.unit()).collect();
-    let cand: Vec<i32> = (0..rows * n).map(|_| (g.next() as usize % vocab) as i32).collect();
+    let cand: Vec<i32> = (0..rows * n)
+        .map(|_| (g.next() as usize % vocab) as i32)
+        .collect();
     let head_t = gpu.upload_raw(&head, &[head.len()]).expect("head");
     let x_t = gpu.upload_f32(&x, &[x.len()]).expect("x");
     let cand_t = gpu
@@ -251,7 +250,10 @@ fn rescore_equals_the_host_dense_dot_bitwise() {
             );
         }
     }
-    eprintln!("rescore: {} candidate dots bit-identical to the host model", rows * n);
+    eprintln!(
+        "rescore: {} candidate dots bit-identical to the host model",
+        rows * n
+    );
 }
 
 fn host_merge(exact: &[f32], cand: &[i32], k: usize) -> Option<(Vec<i32>, Vec<f32>)> {
@@ -340,8 +342,15 @@ fn merge_matches_the_regrid_contract_including_the_tie_marker() {
                     }
                     Some((want_idx, want_val)) => {
                         plain += 1;
-                        assert_eq!(&idx[r * k..(r + 1) * k], &want_idx[..], "ids k {k} flavour {flavour} row {r}");
-                        let got: Vec<u32> = val[r * k..(r + 1) * k].iter().map(|v| v.to_bits()).collect();
+                        assert_eq!(
+                            &idx[r * k..(r + 1) * k],
+                            &want_idx[..],
+                            "ids k {k} flavour {flavour} row {r}"
+                        );
+                        let got: Vec<u32> = val[r * k..(r + 1) * k]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect();
                         let want: Vec<u32> = want_val.iter().map(|v| v.to_bits()).collect();
                         assert_eq!(got, want, "values k {k} flavour {flavour} row {r}");
                     }
@@ -401,13 +410,17 @@ fn pm4_record_replay_equals_eager_for_the_whole_ranked_chain() {
         let val = gpu.zeros(&[rows * k], DType::F32).expect("val");
         let outs = [&rot, &approx, &scratch, &cand, &exact, &idx, &val];
         let chain = |gpu: &mut Gpu| {
-            gpu.rotate_x_mq_batched(&hidden, &rot, width, rows).expect("rotate");
+            gpu.rotate_x_mq_batched(&hidden, &rot, width, rows)
+                .expect("rotate");
             gpu.zero_f32(&approx).expect("zero");
             gpu.gemm_mq2g256v2_residual_wmma_gfx12(&head2, &rot, &approx, vocab, width, rows)
                 .expect("rank gemm");
-            gpu.rank_head_select(&approx, &scratch, &cand, vocab, rows).expect("select");
-            gpu.rank_head_rescore(&head6, &rot, &cand, &exact, rows).expect("rescore");
-            gpu.rank_head_topk_merge(&exact, &cand, &idx, &val, k, rows).expect("merge");
+            gpu.rank_head_select(&approx, &scratch, &cand, vocab, rows)
+                .expect("select");
+            gpu.rank_head_rescore(&head6, &rot, &cand, &exact, rows)
+                .expect("rescore");
+            gpu.rank_head_topk_merge(&exact, &cand, &idx, &val, k, rows)
+                .expect("merge");
         };
         let fetch = |gpu: &Gpu| -> Vec<Vec<u32>> {
             gpu.hip.device_synchronize().expect("sync");
@@ -451,11 +464,19 @@ fn pm4_record_replay_equals_eager_for_the_whole_ranked_chain() {
             .replay
             .prepare_pm4_prefix(gpu.device_id as usize, recorded)
             .unwrap_or_else(|e| panic!("rows {rows}: prepare_pm4_prefix: {e}"));
-        assert_eq!(dispatches, recorded, "rows {rows}: every recorded launch is a PM4 dispatch");
-        assert!(gpu.replay.prepared_pm4_plan_ready(), "rows {rows}: PM4 plan not ready");
+        assert_eq!(
+            dispatches, recorded,
+            "rows {rows}: every recorded launch is a PM4 dispatch"
+        );
+        assert!(
+            gpu.replay.prepared_pm4_plan_ready(),
+            "rows {rows}: PM4 plan not ready"
+        );
         eprintln!("rows {rows}: {dispatches} dispatches recorded");
         for t in outs {
-            let poison: Vec<u8> = (0..t.numel()).flat_map(|_| 0x7fc0_beefu32.to_le_bytes()).collect();
+            let poison: Vec<u8> = (0..t.numel())
+                .flat_map(|_| 0x7fc0_beefu32.to_le_bytes())
+                .collect();
             gpu.hip.memcpy_htod(&t.buf, &poison).expect("poison");
         }
         for rep in 0..2 {
@@ -470,10 +491,16 @@ fn pm4_record_replay_equals_eager_for_the_whole_ranked_chain() {
             }
             let replayed = fetch(&gpu);
             for (i, (a, b)) in eager.iter().zip(&replayed).enumerate() {
-                assert!(a == b, "rows {rows} rep {rep}: buffer {i} differs between eager and PM4 replay");
+                assert!(
+                    a == b,
+                    "rows {rows} rep {rep}: buffer {i} differs between eager and PM4 replay"
+                );
             }
         }
         gpu.replay = ReplayController::new(ReplayBackendRequest::Hip);
-        eprintln!("rows {rows}: PM4 replay == eager on all {} buffers (x2 replays)", outs.len());
+        eprintln!(
+            "rows {rows}: PM4 replay == eager on all {} buffers (x2 replays)",
+            outs.len()
+        );
     }
 }
