@@ -288,8 +288,10 @@ impl ProtocolEmit for PlainEmit<'_> {
 }
 
 /// LLaMA wire protocol: identical to [`ChatMl`] (`EosFilter` +
-/// `ThinkOutputRouter` + `asst_turn_cache`), but stamps `committed` events at
-/// decode-relative positions (`0, 1, 2, ...`) to match legacy `ar.rs:6402`.
+/// `ThinkOutputRouter`), but stamps `committed` events at decode-relative
+/// positions (`0, 1, 2, ...`) to match legacy `ar.rs:6402`. It stores no
+/// `asst_turn_cache` turn: history renders from text (see
+/// `try_run_llama_engine`), and a stored body would make a legacy turn splice it.
 pub struct LlamaWire<'a> {
     pub chatml: ChatMl<'a>,
 }
@@ -355,10 +357,7 @@ impl ProtocolEmit for LlamaEmit<'_> {
         self.streamed.clear();
     }
 
-    fn commit_turn(&mut self, cache: &mut AsstTurnCache) {
-        self.stream
-            .commit_turn(self.spec, self.host.tokenizer, &self.streamed, cache);
-    }
+    fn commit_turn(&mut self, _cache: &mut AsstTurnCache) {}
 }
 
 /// Run a Qwen2 AR request on the engine loop when enabled. Returns `true` if
