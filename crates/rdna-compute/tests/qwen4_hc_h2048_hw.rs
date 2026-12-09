@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Byte-exactness gate and microbench for `hyper_write_norm_h2048_f32` (exact gfx1201): the Qwen4
+//! Byte-exactness gate and microbench for `hyper_write_norm_h2048_f32` (exact gfx1201, exact gfx1151): the Qwen4
 //! 35B HC write + next read norm + next write's gate quarters + absorbed clear at the stream width
 //! 2048, vs `hyper_write` + `hyper_norm` + the k4 gate GEMV + the next `hyper_write` it feeds,
 //! rows 1..=8 and wider.
@@ -11,7 +11,7 @@
 //! canary tail past every output and the absorbed clear, and (once per amplitude class) runs a
 //! negative control: one flipped stream exponent bit must change the write.
 //!
-//! `#[ignore]`d: needs an exact gfx1201 device, no model files.
+//! `#[ignore]`d: needs an exact gfx1201 or gfx1151 device, no model files.
 //!
 //!   cargo test -p rdna-compute --release --test qwen4_hc_h2048_hw -- --ignored --nocapture
 
@@ -69,8 +69,8 @@ fn mismatches(a: &[u32], b: &[u32]) -> usize {
 }
 
 fn gfx1201_or_skip(gpu: &Gpu) -> bool {
-    if !gpu.arch_caps.is_gfx1201() {
-        eprintln!("SKIP — requires exact gfx1201.");
+    if !gpu.arch_caps.is_gfx1201() && !gpu.arch_caps.is_gfx1151() {
+        eprintln!("SKIP — requires exact gfx1201 or gfx1151.");
         return false;
     }
     true
@@ -127,7 +127,7 @@ fn ab(
 }
 
 // ---------------------------------------------------------------------------
-// HC write + next read norm at hidden 2048 (exact gfx1201)
+// HC write + next read norm at hidden 2048 (exact gfx1201 and exact gfx1151)
 // ---------------------------------------------------------------------------
 
 fn bf16_bits(v: f32) -> u16 {
@@ -163,7 +163,7 @@ fn gauss_like(rng: &mut Lcg, n: usize, amp: f32) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "needs an exact gfx1201 GPU"]
+#[ignore = "needs an exact gfx1201 or gfx1151 GPU"]
 fn hyper_write_norm_h2048_matches_unfused_chain_hw() {
     let mut gpu = Gpu::init().expect("GPU required");
     if !gfx1201_or_skip(&gpu) {
@@ -411,7 +411,7 @@ fn hyper_write_norm_h2048_matches_unfused_chain_hw() {
 }
 
 #[test]
-#[ignore = "microbench: needs an exact gfx1201 GPU"]
+#[ignore = "microbench: needs an exact gfx1201 or gfx1151 GPU"]
 fn bench_hc_h2048_us() {
     let mut gpu = Gpu::init().expect("GPU required");
     if !gfx1201_or_skip(&gpu) {

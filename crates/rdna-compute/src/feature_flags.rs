@@ -2221,14 +2221,17 @@ impl FeatureFlags {
         self.arch == "gfx1201"
     }
 
-    /// Decode HC read norm + paired write k4 gate GEMV in one launch. Exact gfx1201 only.
-    pub fn qwen4_hc_pair_decode_enabled(&self) -> bool {
-        self.arch == "gfx1201"
+    /// Decode HC read norm + paired write k4 gate GEMV in one launch. Exact gfx1201 at any stream
+    /// width; exact gfx1151 only at the Qwen4 35B width (`hidden == 2048`), so the 2560-wide
+    /// Flash-Next route on gfx1151 is unchanged.
+    pub fn qwen4_hc_pair_decode_enabled(&self, hidden: usize) -> bool {
+        self.arch == "gfx1201" || (self.arch == "gfx1151" && hidden == 2048)
     }
 
-    /// Wide-verify HC read hands its paired write the gates from its own norm. Exact gfx1201 only.
-    pub fn qwen4_hc_pair_allrows_enabled(&self) -> bool {
-        self.arch == "gfx1201"
+    /// Wide-verify HC read hands its paired write the gates from its own norm. Exact gfx1201 at
+    /// any stream width; exact gfx1151 only at `hidden == 2048`.
+    pub fn qwen4_hc_pair_allrows_enabled(&self, hidden: usize) -> bool {
+        self.arch == "gfx1201" || (self.arch == "gfx1151" && hidden == 2048)
     }
 
     /// The fused PLE gate/norm/conv/stream-add tail on BF16 HC streams
@@ -3967,33 +3970,39 @@ mod tests {
         }
     }
 
-    /// The decode HC read/write pair fusion reaches exact gfx1201 only.
+    /// The decode HC read/write pair fusion reaches exact gfx1201 at any stream width and exact
+    /// gfx1151 at the 35B width (hidden 2048) only.
     #[test]
-    fn qwen4_hc_pair_decode_exact_gfx1201() {
+    fn qwen4_hc_pair_decode_exact_gfx1201_and_gfx1151_h2048() {
         for arch in [
             "gfx906", "gfx1100", "gfx1150", "gfx1151", "gfx1200", "gfx1201",
         ] {
             let unset = FeatureFlags::from_lookup(arch, |_| Err(()));
-            assert_eq!(
-                unset.qwen4_hc_pair_decode_enabled(),
-                arch == "gfx1201",
-                "{arch}: unset"
-            );
+            for hidden in [2048, 2560] {
+                assert_eq!(
+                    unset.qwen4_hc_pair_decode_enabled(hidden),
+                    arch == "gfx1201" || (arch == "gfx1151" && hidden == 2048),
+                    "{arch}/{hidden}: unset"
+                );
+            }
         }
     }
 
-    /// The wide-verify HC read/write gate pairing reaches exact gfx1201 only.
+    /// The wide-verify HC read/write gate pairing reaches exact gfx1201 at any stream width and
+    /// exact gfx1151 at the 35B width (hidden 2048) only.
     #[test]
-    fn qwen4_hc_pair_allrows_exact_gfx1201() {
+    fn qwen4_hc_pair_allrows_exact_gfx1201_and_gfx1151_h2048() {
         for arch in [
             "gfx906", "gfx1100", "gfx1150", "gfx1151", "gfx1200", "gfx1201",
         ] {
             let unset = FeatureFlags::from_lookup(arch, |_| Err(()));
-            assert_eq!(
-                unset.qwen4_hc_pair_allrows_enabled(),
-                arch == "gfx1201",
-                "{arch}: unset"
-            );
+            for hidden in [2048, 2560] {
+                assert_eq!(
+                    unset.qwen4_hc_pair_allrows_enabled(hidden),
+                    arch == "gfx1201" || (arch == "gfx1151" && hidden == 2048),
+                    "{arch}/{hidden}: unset"
+                );
+            }
         }
     }
 

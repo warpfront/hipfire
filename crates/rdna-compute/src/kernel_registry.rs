@@ -2617,6 +2617,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hc_state_bf16_to_f32",
                 "hyper_norm_f32",
                 "hyper_norm_gate_f32",
+                "hyper_norm_gate_k4_outputs_h2048_f32",
                 "hyper_norm_gate_outputs",
                 "hyper_norm_gate_outputs_f32",
                 "hyper_read_f32",
@@ -2719,6 +2720,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hc_state_bf16_to_f32",
                 "hyper_norm_f32",
                 "hyper_norm_gate_f32",
+                "hyper_norm_gate_k4_outputs_h2048_f32",
                 "hyper_norm_gate_outputs",
                 "hyper_norm_gate_outputs_f32",
                 "hyper_read_f32",
@@ -3369,6 +3371,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::GEMV_MQ2G256V2_SRC,
             ["gemv_mq2g256v2"]
         );
+        // The Qwen4 35B HC write + next read norm (+ next gate quarters) at hidden 2048.
+        add!(
+            "qwen4_hyper_write_norm_h2048",
+            kernels::QWEN4_HYPER_WRITE_NORM_H2048_SRC,
+            ["hyper_write_norm_h2048_f32"]
+        );
         add!(
             "gemv_mq6g256v2_mq6v2",
             kernels::GEMV_MQ6G256V2_SRC,
@@ -3540,12 +3548,6 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_bf16_xf32_x4_k2048_dec",
                     "gemv_bf16_xf32_bf16_scaled_add_k512_dec"
                 ]
-            );
-            // The Qwen4 35B HC write + next read norm (+ next gate quarters) at hidden 2048.
-            add!(
-                "qwen4_hyper_write_norm_h2048",
-                kernels::QWEN4_HYPER_WRITE_NORM_H2048_SRC,
-                ["hyper_write_norm_h2048_f32"]
             );
             add!(
                 "moe_route_scatter_top10_f32",
@@ -3741,6 +3743,8 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         // One module, a different symbol per launcher: the installed object's
         // index must list every kernel the source defines for the arch (the Q8
         // QSA exports included); `tensor_ops_declares_exactly_the_kernels_its_source_defines`.
+        macro_rules! tensor_ops_gfx11 {
+            ($($extra:literal),*) => {
         add!(
             "tensor_ops",
             crate::tensor_ops::TENSOR_OPS_SRC,
@@ -3841,8 +3845,21 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "indexed_attention_attention_q8_serial",
                 "indexed_attention_cache_append_q8_batched",
                 "indexed_attention_decode_prologue_q8",
+                $($extra),*
             ]
         );
+            };
+        }
+        // The 2048-wide HC read-norm gate (`hyper_norm_gate_k4_outputs_h2048_f32`, the Qwen4 35B
+        // mixer) is compiled for exact gfx1151 only; gfx1100 and the 2560-wide entry are unchanged.
+        match arch {
+            "gfx1151" => {
+                tensor_ops_gfx11!("hyper_norm_gate_k4_outputs_h2048_f32");
+            }
+            _ => {
+                tensor_ops_gfx11!();
+            }
+        }
     }
     if arch == "gfx1201" {
         // Keep the actual Q8 singleton and narrow-row HIP oracle exports.
@@ -14202,6 +14219,9 @@ mod tests {
         match arch {
             "gfx1100" | "gfx1151" => {
                 defined.insert("__GFX11__".to_owned());
+                if arch == "gfx1151" {
+                    defined.insert("__gfx1151__".to_owned());
+                }
             }
             "gfx1201" => {
                 defined.insert("__GFX12__".to_owned());
@@ -14506,7 +14526,12 @@ mod tests {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect();
-            assert_eq!(registered, current, "{arch}");
+            // Exact gfx1151 also indexes the 2048-wide HC read-norm gate; gfx1100 does not.
+            let mut expected = current.clone();
+            if arch == "gfx1151" {
+                expected.insert("hyper_norm_gate_k4_outputs_h2048_f32".to_owned());
+            }
+            assert_eq!(registered, expected, "{arch}");
         }
     }
 
@@ -14552,7 +14577,6 @@ mod tests {
             ("hyper_write_bf16x2", true, true),
             ("hyper_write_bf16x8_gfx1201", false, true),
             ("hyper_norm_gate_k4_outputs_f32", false, true),
-            ("hyper_norm_gate_k4_outputs_h2048_f32", false, true),
             ("indexed_attention_decode_prologue_fp8", false, true),
             ("gated_delta_step_pipe128_q8", false, true),
         ] {
@@ -14560,6 +14584,11 @@ mod tests {
             assert_eq!(has("gfx1151", symbol), gfx11, "gfx1151 {symbol}");
             assert_eq!(has("gfx1201", symbol), gfx12, "gfx1201 {symbol}");
         }
+        // The 2048-wide HC read-norm gate is the one gfx12 export exact gfx1151 also compiles.
+        let h2048 = "hyper_norm_gate_k4_outputs_h2048_f32";
+        assert!(!has("gfx1100", h2048), "gfx1100 {h2048}");
+        assert!(has("gfx1151", h2048), "gfx1151 {h2048}");
+        assert!(has("gfx1201", h2048), "gfx1201 {h2048}");
         // gfx942 compiles no Q8 KV (and the registry packages no `tensor_ops` there).
         assert!(!has("gfx942", "indexed_attention_decode_prologue_q8"));
         for arch in ["gfx906", "gfx942"] {

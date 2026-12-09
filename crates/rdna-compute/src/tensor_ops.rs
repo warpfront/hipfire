@@ -2681,13 +2681,13 @@ pub struct HyperNextGates<'a> {
 }
 
 /// Stream widths [`hyper_write_norm`] runs: 2560 (the Flash-Next mixer, every arch) and 2048
-/// (the Qwen4 35B mixer, exact gfx1201).
+/// (the Qwen4 35B mixer, exact gfx1201 and exact gfx1151).
 pub fn hyper_write_norm_hidden_supported(gpu: &Gpu, hidden: usize) -> bool {
-    hidden == 2560 || (hidden == 2048 && gpu.arch_caps.is_gfx1201())
+    hidden == 2560 || (hidden == 2048 && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151()))
 }
 
 /// [`hyper_write`] of up to [`crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS`]
-/// F32 token rows (`hidden == 2560`, or 2048 on exact gfx1201, four branches; rows = `input` elements /
+/// F32 token rows (`hidden == 2560`, or 2048 on exact gfx1201 / exact gfx1151, four branches; rows = `input` elements /
 /// width) followed by [`hyper_norm`] of the written streams with
 /// `norm_weight` into `normalized`, one launch; bitwise the two launches.
 /// Block `(branch, row)` is the whole computation of its row (no state shared
@@ -2744,7 +2744,7 @@ pub fn hyper_write_norm(
     {
         return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
     }
-    // Hidden 2048 (the Qwen4 35B mixer, exact gfx1201) is its own module and entry: the same
+    // Hidden 2048 (the Qwen4 35B mixer, exact gfx1201 and exact gfx1151) is its own module and entry: the same
     // kernel text at eight columns per thread, so the 2560-wide entry is unchanged.
     let symbol = if p.hidden == 2048 {
         gpu.ensure_kernel(
@@ -3121,7 +3121,8 @@ pub fn hyper_norm_gate_outputs(gpu: &mut Gpu, p: &HyperNormGateOutputs<'_>) -> H
 /// bitwise [`hyper_norm`]'s and `gates` bitwise the write's `gemv_bf16_xf32_k4` /
 /// `gemv_bf16_xf32_k4_rows_r<R>` / `_otile_r<R>` launch over that `normalized` (no
 /// `hc_act`), for 1..=64 rows (`WIDE_VERIFY_MAX_ROWS`). Four branches, hidden 2560 (the
-/// Flash-Next mixer) or 2048 (the Qwen4 35B mixer, `hyper_norm_gate_k4_outputs_h2048_f32`).
+/// Flash-Next mixer) or 2048 (the Qwen4 35B mixer, `hyper_norm_gate_k4_outputs_h2048_f32`; exact
+/// gfx1201 and exact gfx1151 compile it, the 2560-wide entry is gfx1201 only).
 pub struct HyperNormGateK4Outputs<'a> {
     pub input: &'a GpuTensor,
     pub norm_weight: &'a GpuTensor,

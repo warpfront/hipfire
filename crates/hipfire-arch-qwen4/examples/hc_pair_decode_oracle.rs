@@ -200,7 +200,9 @@ fn reference(gpu: &mut Gpu, c: &Case<'_>) -> Result<(Vec<f32>, Vec<f32>, Vec<f32
         },
     )
     .map_err(err)?;
-    if c.rows > 8 && !gpu.hc_k4_allrows_applies(wide(), c.rows) {
+    // Exact gfx1151 has no all-rows k4 arm; its reference is the arch's own k4 rows route, which
+    // is the same per-row singleton arithmetic the oracle compares against.
+    if c.rows > 8 && !gpu.arch_caps.is_gfx1151() && !gpu.hc_k4_allrows_applies(wide(), c.rows) {
         return Err(format!(
             "rows {}: the allrows k4 entry does not apply (needs exact gfx1201)",
             c.rows
@@ -434,6 +436,10 @@ fn run() -> Result<i32, String> {
             "refusing: the fused kernel is a gfx11+ route ({})",
             gpu.arch
         );
+        return Ok(2);
+    }
+    if gpu.arch_caps.is_gfx1151() && hidden() != 2048 {
+        eprintln!("refusing: exact gfx1151 compiles only the hidden-2048 fused kernel");
         return Ok(2);
     }
     if bench_mode {

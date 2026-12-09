@@ -3203,17 +3203,17 @@ fn g942_hc_quarters_gates(gpu: &Gpu, op: &HyperWriteOp<'_>) -> bool {
 }
 
 /// Whether the read's row count takes the fused `hyper_norm_gate_k4_outputs_f32` launch: 1..=8
-/// rows on exact gfx1201, 9..=64 rows (wide verify) additionally only eagerly (the kernel's
+/// rows on exact gfx1201 (or exact gfx1151 at hidden 2048), 9..=64 rows (wide verify) additionally only eagerly (the kernel's
 /// persistent counter buffer is refused under replay recording / graph capture, where the
 /// allrows pair runs instead).
 fn hyper_pair_fused_rows(gpu: &Gpu, read: &HyperReadOp<'_>) -> bool {
     HyperNormGateK4Outputs::supports(read.branches, read.hidden, read.rows)
-        && gpu.flags.qwen4_hc_pair_decode_enabled()
+        && gpu.flags.qwen4_hc_pair_decode_enabled(read.hidden)
         && (read.rows <= 8 || (!gpu.replay.is_recording() && !gpu.graphs.capture_mode))
 }
 
 /// Whether the decode read `read` also produces its paired write's gates in the same launch
-/// (exact gfx1201): the write's gate route is the k4 route and
+/// (exact gfx1201, or exact gfx1151 at hidden 2048): the write's gate route is the k4 route and
 /// the geometry is the kernel's (four branches, hidden 2560, 1..=8 rows, BF16 `block_inject`
 /// `[4, 4 * hidden]` without AWQ scale, F32 gates). `hyper_norm_gate_k4_outputs_f32` is bitwise
 /// `hyper_norm` followed by that k4 gate GEMV, so the write then runs pregated.
@@ -3233,12 +3233,12 @@ fn hyper_pair_decode_applies(gpu: &Gpu, read: &HyperReadOp<'_>, write: &HyperWri
 }
 
 /// Whether the k4-route read `read` (every wide row count [`hyper_pair_fused_rows`] does not take) hands its
-/// paired write the gates (exact gfx1201): the write's gate
+/// paired write the gates (exact gfx1201, or exact gfx1151 at hidden 2048): the write's gate
 /// route is the k4 GEMV over its own `hyper_norm` of the same streams with the same norm weight
 /// ([`hyper_read_pairs_write`]), so running that GEMV on the read's `normalized` is the write's
 /// launch on the same bytes, and the write skips its norm (`hyper_write` never reads it).
 fn hyper_pair_allrows_applies(gpu: &Gpu, read: &HyperReadOp<'_>, write: &HyperWriteOp<'_>) -> bool {
-    gpu.flags.qwen4_hc_pair_allrows_enabled()
+    gpu.flags.qwen4_hc_pair_allrows_enabled(read.hidden)
         && !(read.rows <= 8
             && HyperNormGateK4Outputs::supports(read.branches, read.hidden, read.rows))
         && !hyper_pair_fused_rows(gpu, read)

@@ -2333,7 +2333,7 @@ extern "C" __global__ __launch_bounds__(256) void hyper_norm_gate_f32(
     if (lane == 0) gates[(size_t)row * branches + wave] = sum;
 }
 
-#if defined(__GFX12__)
+#if defined(__GFX12__) || defined(__gfx1151__)
 // Decode HC read norm + the paired write's k4 gate GEMV in ONE launch, in hyper_norm_f32's
 // geometry (grid [4 branches, rows], block 256, hidden == 2560).  Block (b, row) runs
 // hyper_norm_rows' single-batch path verbatim for branch b (same loads, `partial += v * v` in
@@ -2455,6 +2455,7 @@ static __device__ __forceinline__ void hyper_norm_gate_k4_branch(
     if (tid == 0) atomicExch(&counters[row], 0u);
 }
 
+#if defined(__GFX12__)
 extern "C" __global__ __launch_bounds__(256) void hyper_norm_gate_k4_outputs_f32(
     const void* input,
     const __hip_bfloat16* norm_weight,
@@ -2473,7 +2474,9 @@ extern "C" __global__ __launch_bounds__(256) void hyper_norm_gate_k4_outputs_f32
                                   gates, scratch, counters);
 }
 
-// The 2048-wide twin (Qwen4 35B, exact gfx1201): the same kernel at HIDDEN = 2048, so the
+#endif  // __GFX12__
+
+// The 2048-wide twin (Qwen4 35B, exact gfx1201 and exact gfx1151): the same kernel at HIDDEN = 2048, so the
 // norm's partials, LDS tree and the gate quarters keep the text `hyper_norm_f32` and the k4 gate
 // GEMV (`gemv_bf16_xf32_k4*` over K = 4 * 2048) compute at that width.
 extern "C" __global__ __launch_bounds__(256) void hyper_norm_gate_k4_outputs_h2048_f32(
@@ -2493,7 +2496,7 @@ extern "C" __global__ __launch_bounds__(256) void hyper_norm_gate_k4_outputs_h20
         hyper_norm_gate_k4_branch<float, 2048>((const float*)input, norm_weight, gate_weight, normalized,
                                   gates, scratch, counters);
 }
-#endif  // __GFX12__
+#endif  // __GFX12__ || __gfx1151__
 
 // H4 read side: hyper_norm_gate_f32's exact norm + BF16 gate projection of the
 // streams, plus the normalized row for the HC down projection, in ONE launch,

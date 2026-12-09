@@ -3,7 +3,7 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 //
 // `hyper_write_norm_f32` of `qwen4_gemv_bf16_xf32.hip` at the Qwen4 35B stream width (hidden 2048,
-// four branches) on exact gfx1201: the same kernel text with eight columns per thread instead of
+// four branches) on exact gfx1201 and exact gfx1151: the same kernel text with eight columns per thread instead of
 // ten (HW_NPT = HW_HIDDEN / 256), so the write, the norm's partials in u order, the 256-wide LDS
 // tree, the normalized store, the next write's norm into LDS and the k4 gate quarters
 // (`gemv_bf16_xf32_row` over K = 2048, lane * 8 + 256 * s, s = 0..7, `(a0 + a1) + (a2 + a3)`,
