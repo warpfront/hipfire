@@ -8664,25 +8664,34 @@ impl Qwen4MtpDrafter {
         }
     }
 
-    /// gfx1201 with the verify tapes (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`) armed
-    /// for every verify row count this request can run (its native drafts and
-    /// n-gram takes, `2..=` the proposal capacity plus the seed, within the
-    /// load's row cap): the request runs with the AR floor off, the floor-off
-    /// chooser `HIPFIRE_MTP_AR_FLOOR=0` selects. Measured on the R9700
+    /// Exact gfx1201 or exact gfx1151 with the verify tapes
+    /// (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`) armed for every verify row count
+    /// this request can run (its native drafts and n-gram takes, `2..=` the
+    /// proposal capacity plus the seed, within the load's row cap): the
+    /// request runs with the AR floor off, the floor-off chooser
+    /// `HIPFIRE_MTP_AR_FLOOR=0` selects. Measured on the R9700 and on Halo
     /// (Qwen4-35B-A3B, tapes 2-8): the wall-clock floor prices the keys'
-    /// record windows (13-28 ms against ~10.5 ms replayed), so near-tied
-    /// depths flip and it explores and retires on them; with the floor off
-    /// the retained windows beat AR on every measured domain, prose included.
+    /// record windows (R9700 13-28 ms, Halo 29-47 ms, against ~10.5 / ~26 ms
+    /// replayed), so near-tied depths flip and it explores deeper row counts
+    /// on them (on the R9700 it also retires prose); with the floor off the
+    /// retained windows beat AR on every measured domain, prose included.
     /// Latched before the request's first plan; `configure_request` re-arms
     /// the flag for the next request.
     fn bind_tape_floor(&mut self, gpu: &Gpu, target: &mut dyn SpecTarget) -> Result<(), String> {
-        if self.floor_enabled && gpu.arch_caps.is_gfx1201() {
+        let caps = &gpu.arch_caps;
+        if self.floor_enabled && Self::tape_floor_off_arch(caps.is_gfx1151(), caps.is_gfx1201()) {
             let rows = 2..=self.proposal_capacity().min(self.draft_rows_cap()) + 1;
             if Self::bundle(target)?.verify_tapes_cover_rows(gpu, rows) {
                 self.floor_enabled = false;
             }
         }
         Ok(())
+    }
+
+    /// The arches [`Self::bind_tape_floor`] turns the floor off on, each
+    /// measured with tapes 2-8: exact gfx1201 (R9700) and exact gfx1151 (Halo).
+    fn tape_floor_off_arch(is_gfx1151: bool, is_gfx1201: bool) -> bool {
+        is_gfx1151 || is_gfx1201
     }
 
     /// Every timing- or host-state-dependent decision of the next window,
@@ -13630,6 +13639,15 @@ mod tests {
         assert!(!stats.mtp_retired);
         assert_eq!(stats.ar_windows, 0);
         assert_eq!(drafter.floor.diagnostics().probes, 0);
+    }
+
+    /// Tape-covered requests run with the floor off on exact gfx1151 and
+    /// exact gfx1201 only; every other arch keeps the floor.
+    #[test]
+    fn tape_floor_off_arch_is_exact_gfx1151_or_gfx1201() {
+        assert!(Qwen4MtpDrafter::tape_floor_off_arch(true, false));
+        assert!(Qwen4MtpDrafter::tape_floor_off_arch(false, true));
+        assert!(!Qwen4MtpDrafter::tape_floor_off_arch(false, false));
     }
 
     /// The first batched window a drafter runs at a drafted depth (the
