@@ -5177,6 +5177,22 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "moe_scatter_fused_k8"
                 ]
             );
+            // Its BF16-recipe twin: the router phase rounds its own logit loads and weight stores.
+            add!(
+                "moe_route_scatter_k8_wave64_exact_bf16rt",
+                kernels::moe_route_scatter_k8_wave64_exact_bf16rt_src(),
+                [
+                    "moe_route_scatter_k8_wave64_exact_bf16rt",
+                    "moe_scatter_fused_k8"
+                ]
+            );
+            // The one-row exact router of the BF16 recipe (decode, and the verify window's per-row
+            // fallback): rounds its own logit loads and weight stores.
+            add!(
+                "moe_router_softmax_topk_k8_wave64_exact_bf16rt",
+                kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC,
+                ["moe_router_softmax_topk_k8_wave64_exact_bf16rt"]
+            );
         }
         if arch == "gfx1201" {
             add!(
@@ -11164,6 +11180,58 @@ mod tests {
                     .any(|e| e.module == MODULE),
                 "{arch}"
             );
+        }
+    }
+
+    /// The exact-gfx1151 BF16-recipe router twins are the plain sources behind exactly their
+    /// macro / rename prelude (so the router body text is the incumbent's and only the two
+    /// storage-boundary rounds are new), inventoried on gfx1151 only.
+    #[test]
+    fn gfx1151_inventories_the_wave64_exact_bf16rt_twins_as_prelude_over_the_plain_sources() {
+        const ROUTER: &str = "moe_router_softmax_topk_k8_wave64_exact_bf16rt";
+        const FUSED: &str = "moe_route_scatter_k8_wave64_exact_bf16rt";
+        assert_eq!(
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC.strip_prefix(
+                "#define ROUTER_EXACT_BF16RT 1\n#define HIPFIRE_ROUTER_EXACT_KERNEL moe_router_softmax_topk_k8_wave64_exact_bf16rt\n"
+            ),
+            Some(kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC)
+        );
+        assert_eq!(
+            kernels::moe_route_scatter_k8_wave64_exact_bf16rt_src().strip_prefix(
+                "#define ROUTER_EXACT_BF16RT 1\n#define moe_route_scatter_k8_wave64_exact moe_route_scatter_k8_wave64_exact_bf16rt\n"
+            ),
+            Some(kernels::moe_route_scatter_k8_wave64_exact_src())
+        );
+        let gfx1151 = entries("gfx1151", "").unwrap();
+        for (module, symbols, source) in [
+            (
+                ROUTER,
+                vec![ROUTER],
+                kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC,
+            ),
+            (
+                FUSED,
+                vec![FUSED, "moe_scatter_fused_k8"],
+                kernels::moe_route_scatter_k8_wave64_exact_bf16rt_src(),
+            ),
+        ] {
+            let matches: Vec<_> = gfx1151.iter().filter(|e| e.module == module).collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "{module} registered exactly once on gfx1151"
+            );
+            assert_eq!(matches[0].source, source);
+            assert_eq!(matches[0].symbols, symbols);
+            for arch in ["gfx1100", "gfx1201"] {
+                assert!(
+                    !entries(arch, "")
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.module == module),
+                    "{module} on {arch}"
+                );
+            }
         }
     }
 

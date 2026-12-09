@@ -109,11 +109,14 @@ fn router_shared_fuse_allowed(
 
 /// Admission of the fused BF16 decode router: the route stage's plain wave64
 /// arm (exact gfx1201, GPU softmax top-k, no expert keep mask, not grouped, no
-/// router/shared fuse, no A3B norm fold) under a BF16 recipe, where the unfused
-/// chain rounds the logits in place before and the top-k weights after it.
+/// router/shared fuse, no A3B norm fold) or its exact wave64 arm (exact gfx1151,
+/// same conditions; the fuse and norm fold do not exist there) under a BF16
+/// recipe, where the unfused chain rounds the logits in place before and the
+/// top-k weights after it.
 #[allow(clippy::too_many_arguments)]
 fn router_bf16rt_admitted(
     is_gfx1201: bool,
+    is_gfx1151: bool,
     bf16_recipe: bool,
     use_gpu_topk: bool,
     grouped: bool,
@@ -125,17 +128,16 @@ fn router_bf16rt_admitted(
     norm_fold: bool,
     cpu_split: bool,
 ) -> bool {
-    is_gfx1201
-        && bf16_recipe
+    let common = bf16_recipe
         && softmax_router
         && use_gpu_topk
         && !grouped
         && keep_mask == 0
         && !router_shared_fuse
-        && !exact_wave64_router
-        && wave64_router
-        && !norm_fold
-        && !cpu_split
+        && !cpu_split;
+    let plain_wave64 = is_gfx1201 && !exact_wave64_router && wave64_router && !norm_fold;
+    let exact_wave64 = is_gfx1151 && exact_wave64_router;
+    common && (plain_wave64 || exact_wave64)
 }
 
 /// Admission of the A3B decode norm fold, static at
@@ -248,10 +250,11 @@ pub(super) struct MoeDecodeSelection {
     pub(super) exact_wave64_router: bool,
     pub(super) wave64_router: bool,
     /// The decode router rounds its own BF16 storage boundaries
-    /// (`moe_router_softmax_topk_k8_wave64_bf16rt`): the gate stage owes no
-    /// in-place logits round trip and the route stage no top-k weight pass.
-    /// Exact gfx1201 plain wave64 route under a BF16 recipe; see
-    /// [`router_bf16rt_admitted`].
+    /// (`moe_router_softmax_topk_k8_wave64_bf16rt` on exact gfx1201,
+    /// `moe_router_softmax_topk_k8_wave64_exact_bf16rt` on exact gfx1151): the gate
+    /// stage owes no in-place logits round trip and the route stage no top-k
+    /// weight pass. Plain (gfx1201) or exact (gfx1151) wave64 route under a BF16
+    /// recipe; see [`router_bf16rt_admitted`].
     pub(super) router_bf16rt: bool,
     pub(super) down_last_combine: bool,
     pub(super) route: Option<crate::families::moe::MoeRouteCapability>,
@@ -4338,6 +4341,7 @@ pub(super) fn select_decode(
     );
     let router_bf16rt = router_bf16rt_admitted(
         ctx.arch.is_gfx1201(),
+        ctx.arch.is_gfx1151(),
         params.recipe.bf16_round_trip(),
         resolution.use_gpu_topk,
         route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped),

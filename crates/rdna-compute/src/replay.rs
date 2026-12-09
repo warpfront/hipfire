@@ -1416,6 +1416,7 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
     if kernel == "moe_route_scatter_k8_wave"
         || kernel == "moe_route_scatter_k8_wave_bf16rt"
         || kernel == "moe_route_scatter_k8_wave64_exact"
+        || kernel == "moe_route_scatter_k8_wave64_exact_bf16rt"
     {
         return Some(vec![
             read(0),
@@ -1431,6 +1432,7 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
     if kernel == "moe_router_softmax_topk_k8_wave64"
         || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
+        || kernel == "moe_router_softmax_topk_k8_wave64_exact_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave"
         || kernel == "moe_router_softmax_topk_k8_wave_bf16rt"
     {
@@ -2417,12 +2419,14 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
     if kernel == "moe_route_scatter_k8_wave"
         || kernel == "moe_route_scatter_k8_wave_bf16rt"
         || kernel == "moe_route_scatter_k8_wave64_exact"
+        || kernel == "moe_route_scatter_k8_wave64_exact_bf16rt"
     {
         return Some(80);
     }
     if kernel == "moe_router_softmax_topk_k8_wave64"
         || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
+        || kernel == "moe_router_softmax_topk_k8_wave64_exact_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave"
         || kernel == "moe_router_softmax_topk_k8_wave_bf16rt"
     {
@@ -9625,6 +9629,7 @@ mod tests {
         "hyper_write_norm_h2048_f32",
         "hyper_norm_gate_k4_outputs_h2048_f32",
         "moe_router_softmax_topk_k8_wave64_exact",
+        "moe_router_softmax_topk_k8_wave64_exact_bf16rt",
         "moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate",
         "fused_silu_mul_mq_rotate",
         "gemv_hfq4g256_residual_sigmoid_scaled_gpu",
@@ -11235,6 +11240,7 @@ mod tests {
             "moe_route_scatter_k8_wave",
             "moe_route_scatter_k8_wave_bf16rt",
             "moe_route_scatter_k8_wave64_exact",
+            "moe_route_scatter_k8_wave64_exact_bf16rt",
         ] {
             assert_eq!(expected_kernarg_bytes(kernel), Some(b.len()));
             let modes: Vec<_> = pointer_effects(kernel)

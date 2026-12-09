@@ -5963,15 +5963,27 @@ fn decode_route_gpu_stage(
             router_observer::record(
                 "decode-fused-wave64-exact",
                 router_observer::RouterScoresAfterRoute::Logits,
-                false,
+                router_bf16rt,
             );
-            hip!(gpu.moe_router_softmax_topk_k8_wave64_exact(
-                p.router_logits,
-                p.topk_indices,
-                p.topk_weights,
-                p.n_exp,
-                p.norm_topk_prob
-            ))?;
+            if router_bf16rt {
+                // Rounds the logits as it reads them and the weights as it
+                // stores them: the in-place passes around the plain launch.
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_exact_bf16rt(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            } else {
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_exact(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            }
         } else if wave64_router {
             #[cfg(feature = "moe-oracle")]
             router_observer::record(
@@ -6412,7 +6424,8 @@ fn decode_gate_up_stage(
         // the misread is silent — fluent text, wrong numbers. Match on the
         // gate_up dtype (not only the coupled flag) so a split pair still
         // selects the V2 gate decoder.
-        if p.recipe.bf16_round_trip() && gpu.arch_caps.is_gfx1201() {
+        if p.recipe.bf16_round_trip() && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151())
+        {
             // The BF16 recipe's gate/up storage boundaries ride the GEMV's
             // store (bitwise the plain launch + the two round trips below).
             hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt(

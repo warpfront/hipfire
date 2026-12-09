@@ -2667,8 +2667,39 @@ pub(super) fn produce_prefill_route<'a>(
                     params.batch_size,
                     gpu.arch_caps.is_wave32(),
                 );
+            // Exact gfx1151 under a BF16 recipe, the few-row exact wave64 router (the verify
+            // route below, alone per row or folded with the scatter): the launch rounds each
+            // logit as it loads it and each top-k weight as it stores it
+            // (`moe_router_softmax_topk_k8_wave64_exact_bf16rt`), so the in-place passes around
+            // it are not launched.
+            let few_row_exact = prefill_few_row_exact_router(
+                params.recipe.bf16_round_trip(),
+                params.k_top,
+                params.n_exp,
+                gpu.route_rows(params.batch_size),
+                gpu.few_row_limit(),
+                gpu.arch_caps.is_gfx1151(),
+                gpu.arch_caps.is_gfx1100(),
+                gpu.arch_caps.is_gfx1201(),
+                gpu.flags.gfx1100_router_w64,
+            );
+            let w64_bf16rt = params.recipe.bf16_round_trip()
+                && !grouped
+                && keep_mask == 0
+                && gpu.arch_caps.is_gfx1151()
+                && params.k_top != 10
+                && !Gpu::moe_router_fused_prefill_admitted(
+                    moe_router_fused_prefill_on(&gpu.arch)
+                        || (params.batch_size <= 8
+                            && gpu.arch_caps.is_wave32()
+                            && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    gpu.arch_caps.is_wave32(),
+                )
+                && few_row_exact == Some(PrefillFewRowExactRouter::Wave64ExactPerRow);
             // The grouped top-10 router rounds each logit it reads itself.
-            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt {
+            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt && !w64_bf16rt {
                 gpu.bf16_round_trip_f32(scores)
                     .map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
@@ -2944,32 +2975,28 @@ pub(super) fn produce_prefill_route<'a>(
                             Gpu::MOE_ROUTER_FUSED_PREFILL_LANES,
                         )
                     }
-                } else if let Some(exact_router) = prefill_few_row_exact_router(
-                    params.recipe.bf16_round_trip(),
-                    params.k_top,
-                    params.n_exp,
-                    gpu.route_rows(params.batch_size),
-                    gpu.few_row_limit(),
-                    gpu.arch_caps.is_gfx1151(),
-                    gpu.arch_caps.is_gfx1100(),
-                    gpu.arch_caps.is_gfx1201(),
-                    gpu.flags.gfx1100_router_w64,
-                ) {
+                } else if let Some(exact_router) = few_row_exact {
                     match exact_router {
                         PrefillFewRowExactRouter::Wave64ExactPerRow => {
                             #[cfg(feature = "moe-oracle")]
                             super::router_observer::record(
                                 "prefill-row-exact-wave64",
                                 super::router_observer::RouterScoresAfterRoute::Logits,
-                                false,
+                                w64_bf16rt,
                             );
                             // Exact gfx1151, 1..=8 rows: every row's router and the grouped
                             // scatter in ONE launch when the route stage offered it and the
                             // launcher admits the call (wave64 `w` runs the very body of the
                             // one-row kernel on row `w`); else one router launch per row.
                             let fused = match fuse_scatter.as_ref() {
-                                Some(fuse) => gpu
-                                    .moe_route_scatter_k8_wave64_exact(
+                                Some(fuse) => {
+                                    let launch = if w64_bf16rt {
+                                        Gpu::moe_route_scatter_k8_wave64_exact_bf16rt
+                                    } else {
+                                        Gpu::moe_route_scatter_k8_wave64_exact
+                                    };
+                                    launch(
+                                        gpu,
                                         scores,
                                         topk_indices,
                                         params.topk_weights,
@@ -2990,7 +3017,8 @@ pub(super) fn produce_prefill_route<'a>(
                                             fuse.launched.set(true);
                                         }
                                         launched
-                                    }),
+                                    })
+                                }
                                 None => Ok(false),
                             };
                             let mut r_res = Ok(());
@@ -3014,13 +3042,24 @@ pub(super) fn produce_prefill_route<'a>(
                                             r * params.k_top,
                                             params.k_top,
                                         );
-                                        if let Err(e) = gpu.moe_router_softmax_topk_k8_wave64_exact(
-                                            &s_row,
-                                            &i_row,
-                                            &w_row,
-                                            params.n_exp,
-                                            normalize,
-                                        ) {
+                                        let launched = if w64_bf16rt {
+                                            gpu.moe_router_softmax_topk_k8_wave64_exact_bf16rt(
+                                                &s_row,
+                                                &i_row,
+                                                &w_row,
+                                                params.n_exp,
+                                                normalize,
+                                            )
+                                        } else {
+                                            gpu.moe_router_softmax_topk_k8_wave64_exact(
+                                                &s_row,
+                                                &i_row,
+                                                &w_row,
+                                                params.n_exp,
+                                                normalize,
+                                            )
+                                        };
+                                        if let Err(e) = launched {
                                             r_res = Err(e);
                                             break;
                                         }
@@ -3091,7 +3130,7 @@ pub(super) fn produce_prefill_route<'a>(
             }
             // The grouped router already stores its weights BF16-rounded, as
             // does the fused BF16 wave router.
-            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt {
+            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt && !w64_bf16rt {
                 gpu.bf16_round_trip_f32(params.topk_weights)
                     .map_err(|e| DispatchError::Hip(e.to_string()))?;
             }

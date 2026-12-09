@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Byte-exactness gates for the Qwen4 35B BF16-recipe producer fusions (exact gfx1201):
+//! Byte-exactness gates for the Qwen4 35B BF16-recipe producer fusions (exact gfx1201, and exact
+//! gfx1151 for the wave64 exact twins and the routed gate/up):
 //!
 //! * `moe_router_softmax_topk_k8_wave64_bf16rt` (decode, one row) vs the chain it replaces:
 //!   `bf16_round_trip_f32` over the logits row -> `moe_router_softmax_topk_k8_wave64` ->
@@ -24,7 +25,15 @@
 //! vacuous), (b) a canary tail past every output is untouched, and (c) the fused launch leaves
 //! its logits input unrounded (it never writes it).
 //!
-//! `#[ignore]`d: needs an exact gfx1201 device, no model files.
+//! The exact-gfx1151 twins have their own gates at the end of the file:
+//! `moe_router_softmax_topk_k8_wave64_exact_bf16rt` (decode, one row) vs round -> the plain exact
+//! router -> round, `moe_route_scatter_k8_wave64_exact` / `_bf16rt` (verify, rows 1..=8) vs one
+//! exact router launch per row + `moe_scatter_fused_k8` (with the rounds around them for the
+//! twin), and `gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt` vs the plain launch + two rounds on
+//! the LDS-staged kernel (gfx1151 has no no-LDS arm).
+//!
+//! `#[ignore]`d: needs an exact gfx1201 (or, for the gfx1151 gates, gfx1151) device, no model
+//! files.
 //!
 //!   cargo test -p rdna-compute --release --test qwen4_bf16rt_producers_hw -- --ignored --nocapture
 
@@ -844,5 +853,316 @@ fn bench_bf16rt_producers_us() {
             },
         );
         drop(keep);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact gfx1151: the wave64 exact router twins (decode, verify window) and the routed gate/up twin.
+// ---------------------------------------------------------------------------
+
+fn gfx1151_or_skip(gpu: &Gpu) -> bool {
+    if !gpu.arch_caps.is_gfx1151() {
+        eprintln!("SKIP — requires exact gfx1151.");
+        return false;
+    }
+    true
+}
+
+#[test]
+#[ignore = "needs an exact gfx1151 GPU"]
+fn wave64_exact_router_bf16rt_matches_chain_hw() {
+    let mut gpu = Gpu::init().expect("GPU required");
+    if !gfx1151_or_skip(&gpu) {
+        return;
+    }
+    const N_EXP: usize = 256;
+    const K: usize = 8;
+    let mut total = 0usize;
+    let mut differs_plain = 0usize;
+    for trial in 0..48u64 {
+        let logits = router_rows(1, 0xB16_1151 + trial, N_EXP);
+        for norm in [true, false] {
+            // Chain oracle: round the logits row, the plain exact router, round the eight weights.
+            let chain_logits = upload_f32(&mut gpu, &logits);
+            let chain_idx = upload_i32(&mut gpu, &[-7; K]);
+            let chain_w = upload_f32(&mut gpu, &[f32::from_bits(CANARY); K + 8]);
+            gpu.bf16_round_trip_f32(&chain_logits)
+                .expect("round logits");
+            gpu.moe_router_softmax_topk_k8_wave64_exact(
+                &chain_logits,
+                &chain_idx,
+                &chain_w,
+                N_EXP,
+                norm,
+            )
+            .expect("plain exact router");
+            let head = download_f32_vec(&gpu, &chain_w, K);
+            let w_head = upload_f32(&mut gpu, &head);
+            gpu.bf16_round_trip_f32(&w_head).expect("round weights");
+            let want_w = download_words(&gpu, &w_head, K);
+            let want_i = download_words(&gpu, &chain_idx, K);
+
+            // Negative control: the plain exact router on the unrounded logits.
+            let plain_logits = upload_f32(&mut gpu, &logits);
+            let plain_idx = upload_i32(&mut gpu, &[-7; K]);
+            let plain_w = upload_f32(&mut gpu, &[f32::from_bits(CANARY); K + 8]);
+            gpu.moe_router_softmax_topk_k8_wave64_exact(
+                &plain_logits,
+                &plain_idx,
+                &plain_w,
+                N_EXP,
+                norm,
+            )
+            .expect("plain exact router, unrounded");
+            let plain_words = download_words(&gpu, &plain_w, K);
+            let plain_idx_words = download_words(&gpu, &plain_idx, K);
+
+            let cand_logits = upload_f32(&mut gpu, &logits);
+            let cand_idx = upload_i32(&mut gpu, &[-7; K]);
+            let cand_w = upload_f32(&mut gpu, &[f32::from_bits(CANARY); K + 8]);
+            gpu.moe_router_softmax_topk_k8_wave64_exact_bf16rt(
+                &cand_logits,
+                &cand_idx,
+                &cand_w,
+                N_EXP,
+                norm,
+            )
+            .expect("bf16rt exact router");
+            gpu.hip.device_synchronize().expect("sync");
+            let got_w_all = download_words(&gpu, &cand_w, K + 8);
+            let got_i = download_words(&gpu, &cand_idx, K);
+            let cand_logit_words = download_words(&gpu, &cand_logits, N_EXP);
+            let logit_words: Vec<u32> = logits.iter().map(|v| v.to_bits()).collect();
+
+            assert!(
+                got_w_all[K..].iter().all(|w| *w == CANARY),
+                "trial {trial}: router wrote past topk_w[8]"
+            );
+            assert_eq!(
+                mismatches(&cand_logit_words, &logit_words),
+                0,
+                "trial {trial}: the fused router modified its logits input"
+            );
+            assert_eq!(
+                mismatches(&got_w_all[..K], &want_w) + mismatches(&got_i, &want_i),
+                0,
+                "trial {trial} norm={norm}: fused exact router != chain"
+            );
+            differs_plain +=
+                mismatches(&plain_words, &want_w) + mismatches(&plain_idx_words, &want_i);
+            total += K * 2;
+        }
+    }
+    eprintln!(
+        "wave64 exact bf16rt: {total} words equal the chain; the unrounded plain router differs from it in {differs_plain} words"
+    );
+    assert!(
+        differs_plain > 0,
+        "negative control blind: BF16 rounding never changed a router output"
+    );
+}
+
+/// Per-expert ascending slot lists of a route + scatter output (the padding rows dropped), the
+/// comparison that is order-independent inside one expert's bucket.
+fn bucket_sets(out: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    let offsets = &out[3];
+    let sorted = &out[4];
+    (0..256)
+        .map(|e| {
+            let mut members: Vec<u32> = sorted[offsets[e] as usize..offsets[e + 1] as usize]
+                .iter()
+                .copied()
+                .filter(|v| *v != u32::MAX)
+                .collect();
+            members.sort_unstable();
+            members
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs an exact gfx1151 GPU"]
+fn route_scatter_wave64_exact_matches_per_row_chain_hw() {
+    let mut gpu = Gpu::init().expect("GPU required");
+    if !gfx1151_or_skip(&gpu) {
+        return;
+    }
+    const N_EXP: usize = 256;
+    const BLOCK_M: usize = 16;
+    let mut total = 0usize;
+    let mut differs_plain = 0usize;
+    for rows in 1..=8usize {
+        let m_total_max = rows * 8 + N_EXP * BLOCK_M;
+        for trial in 0..10u64 {
+            let logits = router_rows(rows, 0xB0_1151 + trial * 811 + rows as u64, N_EXP);
+            for norm in [true, false] {
+                for bf16rt in [false, true] {
+                    // The chain the verify window launches on gfx1151: (round the logits,) one
+                    // exact router launch per row, the scatter, (round the weights).
+                    let chain_scores = upload_f32(&mut gpu, &logits);
+                    let chain = RouteScatterOut::new(&mut gpu, rows, m_total_max, BLOCK_M);
+                    if bf16rt {
+                        gpu.bf16_round_trip_f32(&chain_scores)
+                            .expect("round logits");
+                    }
+                    for r in 0..rows {
+                        let s_row = chain_scores.sub_offset(r * N_EXP, N_EXP);
+                        let i_row = chain.idx.sub_offset(r * 8, 8);
+                        let w_row = chain.w.sub_offset(r * 8, 8);
+                        gpu.moe_router_softmax_topk_k8_wave64_exact(
+                            &s_row, &i_row, &w_row, N_EXP, norm,
+                        )
+                        .expect("per-row exact router");
+                    }
+                    gpu.moe_scatter_fused_k8(
+                        &chain.idx,
+                        &chain.counts,
+                        &chain.offsets,
+                        &chain.sorted,
+                        &chain.tiles,
+                        &chain.inverse,
+                        rows * 8,
+                        N_EXP,
+                        m_total_max,
+                        BLOCK_M,
+                    )
+                    .expect("scatter");
+                    if bf16rt {
+                        gpu.bf16_round_trip_f32(&chain.w).expect("round weights");
+                    }
+                    let want = chain.download(&gpu);
+
+                    let cand_scores = upload_f32(&mut gpu, &logits);
+                    let cand = RouteScatterOut::new(&mut gpu, rows, m_total_max, BLOCK_M);
+                    let launch = if bf16rt {
+                        Gpu::moe_route_scatter_k8_wave64_exact_bf16rt
+                    } else {
+                        Gpu::moe_route_scatter_k8_wave64_exact
+                    };
+                    let launched = launch(
+                        &mut gpu,
+                        &cand_scores,
+                        &cand.idx,
+                        &cand.w,
+                        rows,
+                        norm,
+                        &cand.counts,
+                        &cand.offsets,
+                        &cand.sorted,
+                        &cand.tiles,
+                        &cand.inverse,
+                        N_EXP,
+                        8,
+                        m_total_max,
+                        BLOCK_M,
+                    )
+                    .expect("fused launch");
+                    assert!(launched, "rows {rows}: fused launch not admitted");
+                    gpu.hip.device_synchronize().expect("sync");
+                    let got = cand.download(&gpu);
+                    let got_scores = download_words(&gpu, &cand_scores, rows * N_EXP);
+                    let in_words: Vec<u32> = logits.iter().map(|v| v.to_bits()).collect();
+                    if bf16rt {
+                        assert_eq!(
+                            mismatches(&got_scores, &in_words),
+                            0,
+                            "rows {rows}: the fused launch modified its logits input"
+                        );
+                    }
+
+                    // Word for word: the router outputs, counts, offsets and tile ids.
+                    for (i, name) in [
+                        (0usize, "topk_idx"),
+                        (1, "topk_w"),
+                        (2, "expert_token_counts"),
+                        (3, "expert_offsets"),
+                        (5, "expert_tile_ids"),
+                    ] {
+                        assert_eq!(
+                            mismatches(&got[i], &want[i]),
+                            0,
+                            "rows {rows} trial {trial} norm={norm} bf16rt={bf16rt}: {name} != chain"
+                        );
+                        total += got[i].len();
+                    }
+                    // Buckets as sets (the chain's atomic fill leaves the order inside one expert's
+                    // bucket to wave arrival), ascending in the fused launch, and the inverse
+                    // permutation inverts the sorted table.
+                    let (want_sets, got_sets) = (bucket_sets(&want), bucket_sets(&got));
+                    assert_eq!(
+                        want_sets, got_sets,
+                        "rows {rows} trial {trial} norm={norm} bf16rt={bf16rt}: buckets != chain"
+                    );
+                    for e in 0..N_EXP {
+                        let (lo, hi) = (got[3][e] as usize, got[3][e + 1] as usize);
+                        let live: Vec<u32> = got[4][lo..hi]
+                            .iter()
+                            .copied()
+                            .filter(|v| *v != u32::MAX)
+                            .collect();
+                        assert!(
+                            live.windows(2).all(|w| w[0] < w[1]),
+                            "rows {rows}: expert {e} bucket not ascending: {live:?}"
+                        );
+                    }
+                    for s in 0..rows * 8 {
+                        let p = got[6][s] as usize;
+                        assert_eq!(
+                            got[4][p] as usize, s,
+                            "rows {rows}: inverse_perm[{s}] does not invert sorted_slot_index"
+                        );
+                    }
+
+                    // Negative control: the plain fused launch on unrounded logits, no rounds,
+                    // must differ from the rounded chain.
+                    if bf16rt {
+                        let plain_scores = upload_f32(&mut gpu, &logits);
+                        let plain = RouteScatterOut::new(&mut gpu, rows, m_total_max, BLOCK_M);
+                        let launched = gpu
+                            .moe_route_scatter_k8_wave64_exact(
+                                &plain_scores,
+                                &plain.idx,
+                                &plain.w,
+                                rows,
+                                norm,
+                                &plain.counts,
+                                &plain.offsets,
+                                &plain.sorted,
+                                &plain.tiles,
+                                &plain.inverse,
+                                N_EXP,
+                                8,
+                                m_total_max,
+                                BLOCK_M,
+                            )
+                            .expect("plain fused launch");
+                        assert!(launched);
+                        let plain_out = plain.download(&gpu);
+                        differs_plain += mismatches(&plain_out[0], &want[0])
+                            + mismatches(&plain_out[1], &want[1]);
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "route+scatter wave64 exact: {total} words equal the per-row chain; the unrounded plain launch differs from the rounded chain in {differs_plain} topk words"
+    );
+    assert!(
+        differs_plain > 0,
+        "negative control blind: BF16 rounding never changed a routed index or weight"
+    );
+}
+
+#[test]
+#[ignore = "needs an exact gfx1151 GPU"]
+fn mq4v2_gate_up_bf16rt_matches_chain_gfx1151_hw() {
+    let mut gpu = Gpu::init().expect("GPU required");
+    if !gfx1151_or_skip(&gpu) {
+        return;
+    }
+    // gfx1151 has no no-LDS arm: M = 1024 and M = 512 both take the LDS-staged kernel.
+    for mi in [512usize, 256] {
+        gate_up_bf16rt_matches_chain(&mut gpu, mi);
     }
 }

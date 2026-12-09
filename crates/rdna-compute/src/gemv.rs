@@ -14484,13 +14484,61 @@ impl Gpu {
         n_exp: usize,
         norm_topk: bool,
     ) -> HipResult<()> {
-        self.bind_thread()?;
-        let name = "moe_router_softmax_topk_k8_wave64_exact";
-        self.ensure_kernel(
-            name,
+        self.moe_router_softmax_topk_k8_wave64_exact_impl(
+            "moe_router_softmax_topk_k8_wave64_exact",
             kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC,
-            name,
-        )?;
+            logits,
+            topk_idx,
+            topk_w,
+            n_exp,
+            norm_topk,
+        )
+    }
+
+    /// [`Self::moe_router_softmax_topk_k8_wave64_exact`] of the Qwen4 BF16 recipe
+    /// (`moe_router_softmax_topk_k8_wave64_exact_bf16rt`): rounds each logit through
+    /// BF16 as it reads it and each stored top-k weight, so the launch is bitwise
+    /// `bf16_round_trip_f32(logits[..n_exp])` + the plain exact router +
+    /// `bf16_round_trip_f32(topk_w[..8])`. `logits` is left unrounded. Same kernarg
+    /// ABI and grid as the plain entry. Exact gfx1151 only (the router the 35B
+    /// decode and few-row verify select there).
+    pub fn moe_router_softmax_topk_k8_wave64_exact_bf16rt(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        n_exp: usize,
+        norm_topk: bool,
+    ) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1151() {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "moe_router_softmax_topk_k8_wave64_exact_bf16rt: exact gfx1151 only",
+            ));
+        }
+        self.moe_router_softmax_topk_k8_wave64_exact_impl(
+            "moe_router_softmax_topk_k8_wave64_exact_bf16rt",
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC,
+            logits,
+            topk_idx,
+            topk_w,
+            n_exp,
+            norm_topk,
+        )
+    }
+
+    fn moe_router_softmax_topk_k8_wave64_exact_impl(
+        &mut self,
+        name: &str,
+        src: &str,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        n_exp: usize,
+        norm_topk: bool,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(name, src, name)?;
         let lp = logits.buf.as_ptr();
         let ip = topk_idx.buf.as_ptr();
         let wp = topk_w.buf.as_ptr();
@@ -16755,9 +16803,9 @@ impl Gpu {
     /// accumulators are rounded through BF16 in the store, so the launch is
     /// bitwise the plain one followed by `bf16_round_trip_f32` over `y_gate` and
     /// `y_up`'s live `k_top * m / 2` words. Same kernarg ABI and grid as the
-    /// plain entry. Exact gfx1201 only; follows the plain launcher's arm there:
-    /// the no-LDS twin at M=1024, K=2048, otherwise the LDS-staged kernel with
-    /// the tight grid.
+    /// plain entry. Exact gfx1201 and gfx1151 only; follows the plain launcher's arm there:
+    /// on gfx1201 the no-LDS twin at M=1024, K=2048, otherwise (and on gfx1151, which has no
+    /// no-LDS arm) the LDS-staged kernel with the tight grid.
     pub fn gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt(
         &mut self,
         expert_ptrs: &GpuTensor,
@@ -16768,10 +16816,10 @@ impl Gpu {
         m: usize,
         k: usize,
     ) -> HipResult<()> {
-        if !self.arch_caps.is_gfx1201() {
+        if !(self.arch_caps.is_gfx1201() || self.arch_caps.is_gfx1151()) {
             return Err(hip_bridge::HipError::new(
                 0,
-                "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt: exact gfx1201 only",
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt: exact gfx1201 or gfx1151 only",
             ));
         }
         self.gemv_mq4g256v2_moe_gate_up_k8_indexed_impl(

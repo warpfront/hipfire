@@ -3076,6 +3076,15 @@ pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_BF16RT_SRC: &str = concat!(
 );
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC: &str =
     include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64_exact.hip");
+/// BF16-recipe twin of [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC`]: the same source with
+/// `ROUTER_EXACT_BF16RT` defined, which rounds each logit through BF16 as it is read and each
+/// stored top-k weight, exactly like the Qwen4 BF16 chain's `bf16_round_trip_f32` launches before
+/// and after the router. Export `moe_router_softmax_topk_k8_wave64_exact_bf16rt`.
+pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC: &str = concat!(
+    "#define ROUTER_EXACT_BF16RT 1\n",
+    "#define HIPFIRE_ROUTER_EXACT_KERNEL moe_router_softmax_topk_k8_wave64_exact_bf16rt\n",
+    include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64_exact.hip")
+);
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SHARED_SILU_MQ_ROTATE_SRC: &str = concat!(
     "#define HIPFIRE_ROUTER_SHARED_SILU_MQ_ROTATE 1\n",
     "#define HIPFIRE_ROUTER_EXACT_KERNEL moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate\n",
@@ -4605,6 +4614,20 @@ pub fn moe_route_scatter_k8_wave64_exact_src() -> &'static str {
             "../../../kernels/src/moe_route_scatter_k8_wave64_exact.gfx1151.hip"
         ));
         src
+    });
+    &SRC
+}
+/// BF16-recipe twin of [`moe_route_scatter_k8_wave64_exact_src`]: the same assembled module with
+/// `ROUTER_EXACT_BF16RT` defined (the router body rounds each logit through BF16 as it loads it
+/// and each stored top-k weight, exactly like [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC`])
+/// and the fused entry exported as `moe_route_scatter_k8_wave64_exact_bf16rt`. The scatter phase is
+/// unchanged.
+pub fn moe_route_scatter_k8_wave64_exact_bf16rt_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "#define ROUTER_EXACT_BF16RT 1\n#define moe_route_scatter_k8_wave64_exact moe_route_scatter_k8_wave64_exact_bf16rt\n{}",
+            moe_route_scatter_k8_wave64_exact_src()
+        )
     });
     &SRC
 }

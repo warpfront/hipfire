@@ -22,6 +22,23 @@
 #define ROUTER_EXACT_PER_LANE 4
 #define ROUTER_EXACT_K 8
 
+// With ROUTER_EXACT_BF16RT defined (the `_bf16rt` exports, see kernels.rs) the kernel owns the two
+// BF16 storage boundaries of the Qwen4 BF16-recipe router: every logit is rounded through BF16 as
+// it is read (the in-place `bf16_round_trip_f32` over the logits row the unfused chain launches
+// first) and every stored top-k weight is rounded (the `bf16_round_trip_f32` over the weights it
+// launches after). Same RN-even, non-finite-unchanged expression as
+// kernels/src/bf16_round_trip.hip. Without the macro the translation unit is unchanged.
+#ifdef ROUTER_EXACT_BF16RT
+static __device__ __forceinline__ float router_exact_bf16_rt(float v) {
+    if (!isfinite(v)) return v;
+    const unsigned int u = __float_as_uint(v);
+    return __uint_as_float((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
+}
+#define ROUTER_EXACT_RT(v) router_exact_bf16_rt(v)
+#else
+#define ROUTER_EXACT_RT(v) (v)
+#endif
+
 #ifndef HIPFIRE_ROUTER_EXACT_KERNEL
 #define HIPFIRE_ROUTER_EXACT_KERNEL moe_router_softmax_topk_k8_wave64_exact
 #endif
@@ -244,7 +261,7 @@ __global__ void HIPFIRE_ROUTER_EXACT_KERNEL(
     #pragma unroll
     for (int slot = 0; slot < ROUTER_EXACT_PER_LANE; ++slot) {
         const int expert = lane + slot * 64;
-        prob[slot] = expert < n_exp ? logits[expert] : -INFINITY;
+        prob[slot] = expert < n_exp ? ROUTER_EXACT_RT(logits[expert]) : -INFINITY;
     }
 
     // softmax_f32 starts every virtual thread's max at -1e30 before folding
@@ -354,6 +371,6 @@ __global__ void HIPFIRE_ROUTER_EXACT_KERNEL(
             safe_w = 0.0f;
         }
         topk_idx[lane] = safe_i;
-        topk_w[lane] = safe_w;
+        topk_w[lane] = ROUTER_EXACT_RT(safe_w);
     }
 }
