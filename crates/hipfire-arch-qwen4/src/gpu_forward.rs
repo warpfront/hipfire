@@ -17228,9 +17228,7 @@ impl Qwen4GpuForward {
             Some(CUT_LAYERS_ENV)
         } else if self.lane_scope {
             Some("lane scope")
-        } else if !(self.scope.input && self.scope.output)
-            && !matches!(gpu.replay.state(), ReplayState::Hip | ReplayState::Fallback)
-        {
+        } else if mesh_band_refuses_retained(&self.scope, gpu.replay.state()) {
             Some("a retained replay body")
         } else {
             None
@@ -17514,8 +17512,7 @@ impl Qwen4GpuForward {
         self.prefill_scope = route == MeshRoute::Prefill;
         // A whole-model Decode runs as the Single decode (`forward_token_or_argmax`),
         // so the retained body records and replays it exactly as on the legacy loop.
-        let single_decode =
-            route == MeshRoute::Decode && self.scope.input && self.scope.output && ops == full;
+        let single_decode = mesh_decode_is_single(route, &self.scope, &ops, &full);
         self.mesh_route_rows = (!single_decode).then_some(route_rows);
         self.mesh_segment = (!single_decode).then_some(segment);
         let result = self.forward_chunk_inner(
@@ -22016,6 +22013,80 @@ mod verify_capture_kind_tests {
             verify_capture_kind_of(false, Some((true, &layers, 0x2000, 0))),
         ] {
             assert_ne!(other, dflash);
+        }
+    }
+}
+
+/// Whether a mesh forward runs as the Single decode (`forward_token_or_argmax`):
+/// a Decode of the whole program on a band that owns the whole model. Only
+/// such a forward may record or replay the retained body (HIPF-1022).
+fn mesh_decode_is_single(
+    route: MeshRoute,
+    scope: &Qwen4BandScope,
+    ops: &std::ops::Range<u32>,
+    full: &std::ops::Range<u32>,
+) -> bool {
+    route == MeshRoute::Decode && scope.input && scope.output && ops == full
+}
+
+/// Whether a mesh band refuses the device's replay `state`: an armed retained
+/// body is refused only on a band that does not own the whole model.
+fn mesh_band_refuses_retained(scope: &Qwen4BandScope, state: ReplayState) -> bool {
+    !(scope.input && scope.output) && !matches!(state, ReplayState::Hip | ReplayState::Fallback)
+}
+
+#[cfg(test)]
+mod mesh_retained_tests {
+    use super::{mesh_band_refuses_retained, mesh_decode_is_single, MeshRoute, ReplayState};
+    use crate::weights::Qwen4BandScope;
+
+    const BANDS: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];
+
+    fn scope((input, output): (bool, bool)) -> Qwen4BandScope {
+        Qwen4BandScope {
+            band: 0..4,
+            input,
+            output,
+        }
+    }
+
+    #[test]
+    fn only_a_whole_model_full_program_decode_is_single() {
+        let full = 0..10;
+        for route in [MeshRoute::Decode, MeshRoute::Prefill, MeshRoute::Verify] {
+            for band in BANDS {
+                for ops in [0..10, 0..5, 5..10] {
+                    let want = route == MeshRoute::Decode && band == (true, true) && ops == full;
+                    assert_eq!(
+                        mesh_decode_is_single(route, &scope(band), &ops, &full),
+                        want,
+                        "{route:?} band {band:?} ops {ops:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_partial_band_refuses_an_armed_retained_body() {
+        use ReplayState::*;
+        for band in BANDS {
+            for state in [
+                Hip,
+                Armed,
+                RecordingWarmup,
+                Captured,
+                ShadowValidated,
+                Ready,
+                Fallback,
+            ] {
+                let want = band != (true, true) && !matches!(state, Hip | Fallback);
+                assert_eq!(
+                    mesh_band_refuses_retained(&scope(band), state),
+                    want,
+                    "band {band:?} state {state:?}"
+                );
+            }
         }
     }
 }
