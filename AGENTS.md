@@ -250,6 +250,18 @@ copy a digest or KLD value into prose. Tools read the data file
    turn it red (`8aab98f1e0`). Fix every failure before you commit. Install
    cargo-deny first with `cargo install --locked cargo-deny`; missing tools
    fail the check.
+   For a fast CPU check of a diff, `scripts/dev/test-changed.py origin/beta` runs
+   the unit tests of the crates it touches, of their dependents, of the crates
+   that embed a changed file (`include_str!` of `kernels/` or `docs/`; their
+   dependents too), of the crates whose `src/` names a changed path, and of
+   railgun-cert. The tests run in parallel with the `ci` cargo profile and the
+   GPU hidden. Install cargo-nextest first. CI still runs the full suite. On
+   halo, a selection exits 100 because of 3 known failures. A selection with
+   rdna-compute has `ar_hc_write::tests::{kernel,sp_kernel}_source_compiles_for_gfx1201`:
+   they need the gfx1201 compiler, which CI installs and halo does not have. A
+   selection with hipfire-cli has
+   `config_tui_launch_is_unaffected_by_a_child_pinning_the_historical_script_inode`:
+   it needs `/bin/true`, which NixOS does not have.
 8. **Measurement hygiene is not optional.** Every timing claim follows
    [`docs/methodology/lessons-0.4.5.md`](docs/methodology/lessons-0.4.5.md) § 4:
    distinct prompts or nonces in C>1 greedy comparisons, a checked reducer,
