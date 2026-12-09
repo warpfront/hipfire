@@ -18,10 +18,18 @@
 //! later records again, is differenced against it
 //! ([`ReplayController::synthesize_position_bindings`]) and is prepared with
 //! [`ReplayController::prepare_pm4_prefix_calibrated`]; later forwards replay.
-//! At swap-in, a scratch growth drops all prior recordings. A layout change
-//! also drops the old keys, whose slot identities no longer describe the ring.
-//! A recording that spans either change is discarded. Any synthesized
-//! position binding fails the key (HIPF-297 M4).
+//! A layout change drops the old keys, whose slot identities no longer
+//! describe the ring. A scratch growth while the keys are parked keeps a
+//! prepared key only if no allocation its tape names was touched (HIPF-677):
+//! at prepare the key resolves every pointer-like kernarg word of every
+//! recorded launch (typed and untyped) to its allocation; after a growth the
+//! key records again if one of those allocations overlaps a scratch range
+//! freed since prepare ([`crate::scratch::freed_scratch_since`]) or no longer
+//! resolves to the same base and size. A key between its two calibration
+//! recordings drops its first sample on a growth. A replay is refused while a
+//! growth since admit is unchecked ([`RetainedKeys::replay_allowed`]). A
+//! recording that spans either change is discarded. Any synthesized position
+//! binding fails the key (HIPF-297 M4).
 //! A prepared key that falls back stops every key. A prepare failure stops
 //! only its key.
 
@@ -86,6 +94,8 @@ pub enum KeyWindow {
 pub struct KeyStats {
     pub records: u32,
     pub rearms: u32,
+    /// Scratch growths the prepared tape was proven clear of.
+    pub growths_survived: u32,
     /// Host ms of the last close that prepared the key (sync + comparator +
     /// prepare).
     pub prepare_ms: f64,
@@ -107,6 +117,11 @@ struct RetainedKey {
     calibration: Option<(RecordedKernargSnapshot, usize)>,
     prepared: bool,
     poisoned: bool,
+    /// Scratch-growth epoch at prepare (or at the last growth the tape was
+    /// proven clear of), and the allocations `(base, size)` the prepared
+    /// tape's kernargs point into.
+    prepared_epoch: u64,
+    allocations: Vec<(u64, u64)>,
     stats: KeyStats,
 }
 
@@ -115,8 +130,34 @@ impl RetainedKey {
         self.controller.rearm_after_layout_growth();
         self.calibration = None;
         self.prepared = false;
+        self.allocations.clear();
         self.stats.calibrated_at = None;
         self.stats.rearms += 1;
+    }
+
+    /// After a scratch growth to `epoch`: keep the prepared tape when
+    /// `hazard` (its [`tape_hazard`] since prepare) is `None`, else record again.
+    fn check_growth(&mut self, epoch: u64, hazard: Option<String>) {
+        match hazard {
+            None => {
+                self.prepared_epoch = epoch;
+                self.stats.growths_survived += 1;
+                eprintln!(
+                    "[retained-keys] rows={} identity={:#x} kept across growth (epoch {epoch}, \
+                     {} allocations clear)",
+                    self.rows,
+                    self.identity,
+                    self.allocations.len()
+                );
+            }
+            Some(reason) => {
+                eprintln!(
+                    "[retained-keys] rows={} identity={:#x} rearmed after growth: {reason}",
+                    self.rows, self.identity
+                );
+                self.rearm();
+            }
+        }
     }
 
     fn window(&self, position: usize, cal_gap: usize) -> KeyWindow {
@@ -207,14 +248,27 @@ impl RetainedKeys {
             < self.keys_per_rows
     }
 
-    fn observe_parked_generations(&mut self, scratch: u64, layout: RetainedStorageLayout) {
+    /// Bring the parked keys up to the storage of this admission. `hazard`
+    /// is [`tape_hazard`] for a prepared tape's `(allocations, prepared_epoch)`.
+    fn observe_parked_generations(
+        &mut self,
+        scratch: u64,
+        layout: RetainedStorageLayout,
+        hazard: impl Fn(&[(u64, u64)], u64) -> Option<String>,
+    ) {
         debug_assert!(self.active.is_none());
         if let Some((old_scratch, old_layout)) = self.generations.replace((scratch, layout)) {
             if old_layout != layout {
                 self.keys.clear();
             } else if old_scratch != scratch {
                 for key in &mut self.keys {
-                    if !key.poisoned && (key.prepared || key.calibration.is_some()) {
+                    if key.poisoned {
+                        continue;
+                    }
+                    if key.prepared {
+                        let reason = hazard(&key.allocations, key.prepared_epoch);
+                        key.check_growth(scratch, reason);
+                    } else if key.calibration.is_some() {
                         key.rearm();
                     }
                 }
@@ -242,10 +296,15 @@ impl RetainedKeys {
         {
             return KeyWindow::Record;
         }
-        if self
-            .find(rows, identity, capture)
-            .is_some_and(|index| !self.keys[index].poisoned && !self.replay_allowed())
-        {
+        // A growth since the last admission: a prepared tape replays only if
+        // the check at admit will keep it.
+        if self.find(rows, identity, capture).is_some_and(|index| {
+            let key = &self.keys[index];
+            !key.poisoned
+                && !self.replay_allowed()
+                && !(key.prepared
+                    && tape_hazard(gpu, &key.allocations, key.prepared_epoch).is_none())
+        }) {
             return KeyWindow::Record;
         }
         self.lookup_window(rows, identity, capture, position)
@@ -288,7 +347,11 @@ impl RetainedKeys {
         if !self.admits_shape(gpu, rows) {
             return false;
         }
-        self.observe_parked_generations(crate::scratch::scratch_growth_epoch(), layout);
+        self.observe_parked_generations(
+            crate::scratch::scratch_growth_epoch(),
+            layout,
+            |allocations, epoch| tape_hazard(gpu, allocations, epoch),
+        );
         // A layer-capture buffer the capture has since moved off is freed: its
         // keys bake a dead pointer and can never match again.
         let dropped = self.drop_superseded(capture);
@@ -308,6 +371,8 @@ impl RetainedKeys {
                     calibration: None,
                     prepared: false,
                     poisoned: false,
+                    prepared_epoch: 0,
+                    allocations: Vec::new(),
                     stats: KeyStats::default(),
                 });
                 eprintln!(
@@ -505,17 +570,86 @@ impl RetainedKeys {
         {
             Ok(_) => {
                 key.prepared = true;
+                key.prepared_epoch = crate::scratch::scratch_growth_epoch();
+                key.allocations = tape_allocations(gpu, launches);
                 key.stats.prepare_ms = started.elapsed().as_secs_f64() * 1e3;
                 key.stats.calibrated_at = Some((earlier_position, position));
                 eprintln!(
                     "[retained-keys] prepared rows={rows} identity={identity:#x} \
-                     dispatches={launches} close_ms={:.1}",
+                     dispatches={launches} allocations={} close_ms={:.1}",
+                    key.allocations.len(),
                     key.stats.prepare_ms
                 );
             }
             Err(reason) => fail(gpu, format!("prepare failed: {reason}")),
         }
     }
+}
+
+/// Every allocation `(base, size)` a pointer-like 8-byte kernarg word of the
+/// first `launches` recorded launches resolves to (typed and untyped).
+fn tape_allocations(gpu: &Gpu, launches: usize) -> Vec<(u64, u64)> {
+    let mut allocations = std::collections::BTreeSet::new();
+    for launch in gpu.replay.recorded_launches().iter().take(launches) {
+        for word in launch.kernarg.chunks_exact(8) {
+            let value = u64::from_le_bytes(word.try_into().expect("8-byte chunk"));
+            if !crate::replay::is_plausible_device_address(value) {
+                continue;
+            }
+            if let Ok((base, size)) = gpu
+                .hip
+                .mem_get_address_range(value as usize as *mut std::ffi::c_void)
+            {
+                allocations.insert((base as usize as u64, size as u64));
+            }
+        }
+    }
+    allocations.into_iter().collect()
+}
+
+/// Why a prepared tape is not proven clear of the growths since `epoch`.
+fn tape_hazard(gpu: &Gpu, allocations: &[(u64, u64)], epoch: u64) -> Option<String> {
+    growth_hazard(
+        allocations,
+        crate::scratch::freed_scratch_since(epoch).as_deref(),
+        |base| {
+            gpu.hip
+                .mem_get_address_range(base as usize as *mut std::ffi::c_void)
+                .ok()
+                .map(|(b, s)| (b as usize as u64, s as u64))
+        },
+    )
+}
+
+/// The keep/rearm decision: `freed` is the logged frees since prepare
+/// (`None`: the log no longer reaches back), `live(base)` the allocation the
+/// base resolves to now.
+fn growth_hazard(
+    allocations: &[(u64, u64)],
+    freed: Option<&[(u64, u64)]>,
+    live: impl Fn(u64) -> Option<(u64, u64)>,
+) -> Option<String> {
+    let Some(freed) = freed else {
+        return Some("the freed-scratch log no longer reaches the prepare epoch".to_owned());
+    };
+    if let Some(hit) = overlapping(allocations, freed) {
+        return Some(format!("the tape names freed scratch {hit:#x?}"));
+    }
+    // A growth outside the scratch helpers frees without logging: every
+    // allocation must still resolve to the base and size it had at prepare.
+    allocations.iter().find_map(|&(base, size)| {
+        (live(base) != Some((base, size)))
+            .then(|| format!("allocation {base:#x}+{size:#x} changed"))
+    })
+}
+
+/// The first freed range that overlaps a tape allocation.
+fn overlapping(allocations: &[(u64, u64)], freed: &[(u64, u64)]) -> Option<(u64, u64)> {
+    freed.iter().copied().find(|&(fb, fs)| {
+        allocations
+            .iter()
+            .any(|&(ab, asz)| fb < ab.saturating_add(asz) && ab < fb.saturating_add(fs))
+    })
 }
 
 /// PM4 retained verify is admitted on exact gfx1151 (HIPF-297) and exact
@@ -561,6 +695,8 @@ mod tests {
             calibration: calibration_at.map(|at| (RecordedKernargSnapshot::default(), at)),
             prepared,
             poisoned: false,
+            prepared_epoch: 0,
+            allocations: Vec::new(),
             stats: KeyStats::default(),
         }
     }
@@ -692,6 +828,9 @@ mod tests {
         assert_eq!(poisoned.window(0, 100), KeyWindow::None);
     }
 
+    /// A parked prepared key survives a scratch growth only when its tape is
+    /// clear of the freed ranges (HIPF-677); a key between its calibration
+    /// recordings always drops its first sample.
     #[test]
     fn parked_key_records_after_scratch_growth() {
         let mut keys = RetainedKeys::new(vec![3], true, 100);
@@ -702,18 +841,42 @@ mod tests {
             output_generation: 1,
             output_base: 0x1000,
         };
-        keys.observe_parked_generations(before, layout);
+        let clear = |_: &[(u64, u64)], _: u64| None;
+        keys.observe_parked_generations(before, layout, clear);
         keys.keys.push(key(true, None));
         keys.keys.push(key(false, Some(10)));
         assert_eq!(keys.keys[0].window(11, 100), KeyWindow::Replay);
         assert_eq!(keys.keys[1].window(11, 100), KeyWindow::None);
 
         crate::scratch::note_scratch_growth();
-        keys.observe_parked_generations(crate::scratch::scratch_growth_epoch(), layout);
-        for key in &keys.keys {
-            assert_eq!(key.window(11, 100), KeyWindow::Record);
-            assert_eq!(key.stats.rearms, 1);
-        }
+        keys.observe_parked_generations(crate::scratch::scratch_growth_epoch(), layout, clear);
+        assert_eq!(keys.keys[0].window(11, 100), KeyWindow::Replay);
+        assert_eq!(keys.keys[0].stats.rearms, 0);
+        assert_eq!(keys.keys[0].stats.growths_survived, 1);
+        assert_eq!(keys.keys[1].window(11, 100), KeyWindow::Record);
+        assert_eq!(keys.keys[1].stats.rearms, 1);
+
+        crate::scratch::note_scratch_growth();
+        keys.observe_parked_generations(
+            crate::scratch::scratch_growth_epoch(),
+            layout,
+            |allocations, _| overlapping(allocations, &[(0x1000, 0x10)]).map(|_| "hit".into()),
+        );
+        assert_eq!(
+            keys.keys[0].window(11, 100),
+            KeyWindow::Replay,
+            "no allocations named"
+        );
+        keys.keys[0].allocations = vec![(0x1000, 0x100)];
+        crate::scratch::note_scratch_growth();
+        keys.observe_parked_generations(
+            crate::scratch::scratch_growth_epoch(),
+            layout,
+            |allocations, _| overlapping(allocations, &[(0x1080, 0x10)]).map(|_| "hit".into()),
+        );
+        assert_eq!(keys.keys[0].window(11, 100), KeyWindow::Record);
+        assert_eq!(keys.keys[0].stats.rearms, 1);
+        assert!(keys.keys[0].allocations.is_empty());
 
         for changed in [
             RetainedStorageLayout {
@@ -726,9 +889,9 @@ mod tests {
             },
         ] {
             let scratch = crate::scratch::scratch_growth_epoch();
-            keys.observe_parked_generations(scratch, layout);
+            keys.observe_parked_generations(scratch, layout, clear);
             keys.keys.push(key(true, None));
-            keys.observe_parked_generations(scratch, changed);
+            keys.observe_parked_generations(scratch, changed, clear);
             assert!(keys.keys.is_empty());
         }
     }
@@ -742,7 +905,7 @@ mod tests {
             output_generation: 1,
             output_base: 0x1000,
         };
-        keys.observe_parked_generations(0, layout);
+        keys.observe_parked_generations(0, layout, |_, _| None);
         for identity in [1, 2] {
             keys.keys.push(RetainedKey {
                 identity,
@@ -756,9 +919,43 @@ mod tests {
                 state_id: 2,
                 ..layout
             },
+            |_, _| None,
         );
         assert!(keys.has_room(3, &CaptureKind::WideHidden));
         assert!(keys.find(3, 1, &CaptureKind::WideHidden).is_none());
         assert!(keys.find(3, 2, &CaptureKind::WideHidden).is_none());
+    }
+
+    /// S1 (HIPF-677): a freed range touching any tape allocation (edges
+    /// included) is a hazard; a disjoint one is not.
+    #[test]
+    fn freed_range_overlap_is_exact() {
+        let tape = [(0x1000, 0x100), (0x3000, 0x100)];
+        assert_eq!(overlapping(&tape, &[(0x2000, 0x1000)]), None);
+        assert_eq!(overlapping(&tape, &[(0x1100, 0x100)]), None);
+        assert_eq!(overlapping(&tape, &[(0x10ff, 0x1)]), Some((0x10ff, 0x1)));
+        assert_eq!(
+            overlapping(&tape, &[(0x2000, 0x1001)]),
+            Some((0x2000, 0x1001))
+        );
+        assert_eq!(overlapping(&tape, &[]), None);
+    }
+
+    /// S1 (HIPF-684): the keep/rearm decision after a growth.
+    #[test]
+    fn growth_hazard_keeps_only_untouched_tapes() {
+        let tape = [(0x1000, 0x100), (0x3000, 0x100)];
+        let same = |base: u64| tape.iter().copied().find(|&(b, _)| b == base);
+        // Untouched: no overlapping free, every allocation unchanged.
+        assert_eq!(growth_hazard(&tape, Some(&[(0x2000, 0x100)]), same), None);
+        // A logged free inside a tape allocation rearms.
+        assert!(growth_hazard(&tape, Some(&[(0x3080, 0x10)]), same).is_some());
+        // A free outside the helpers: the base now resolves to another size,
+        // or to nothing.
+        let grown = |base: u64| Some((base, if base == 0x3000 { 0x200 } else { 0x100 }));
+        assert!(growth_hazard(&tape, Some(&[]), grown).is_some());
+        assert!(growth_hazard(&tape, Some(&[]), |_| None).is_some());
+        // The log no longer reaches the prepare epoch.
+        assert!(growth_hazard(&tape, None, same).is_some());
     }
 }
