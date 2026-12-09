@@ -3274,7 +3274,7 @@ impl Qwen4Bundle {
     ) -> bool {
         self.execution
             .as_ref()
-            .is_some_and(|forward| forward.verify_tapes_cover_rows(gpu, rows))
+            .is_some_and(|forward| forward.verify_tapes_cover_rows(self, gpu, rows))
     }
 
     /// The actual AR arithmetic reference latched by the most recent
