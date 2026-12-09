@@ -1,0 +1,26 @@
+{
+  "name": "qwen4-35b-a3b-mtp",
+  "eos_ids": [248046, 248044],
+  "model": "~/mesh-validation/HIPF-843/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym",
+  "load": {
+    "max_seq": 16384,
+    "mtp_mode": "on"
+  },
+  "max_tokens": 64,
+  "spec_noise": true,
+  "expect_engine": true,
+  "conc": {
+    "k": "1,2,4",
+    "workloads": ["stateless", "multiturn"],
+    "runs": 3,
+    "arms": [
+      ["legacy", "noslots"],
+      ["engine", "batch"],
+      ["legacy", "batch"]
+    ],
+    "ref": ["legacy", "noslots"],
+    "target": ["legacy", "batch"],
+    "require_overlap": true,
+    "args": ["--num-prompts", "16", "--max-tokens", "128", "--max-seq", "16384", "--spec", "mtp"]
+  }
+}

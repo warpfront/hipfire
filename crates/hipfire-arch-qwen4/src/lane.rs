@@ -2459,8 +2459,6 @@ impl Qwen4LaneStore {
             &bundle.config.profile,
             &gpu.arch,
             lane_topology(bundle),
-            spec.as_ref(),
-            copy.is_some(),
             external_rows,
         )
         .map_err(|error| format!("lane store: {error}"))?;

@@ -456,16 +456,14 @@ const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151"];
 ///
 /// - Flash-Next profiles run every lane route (AR, native MTP, external verify,
 ///   single-card, PP and EP) on every arch.
-/// - Qwen4-35B-A3B runs single-card AR lanes on gfx1151 only: other archs,
-///   native MTP lanes (`spec` or `copy`), external-verify lanes and PP / EP
-///   topologies are refused with a stated reason until evidenced.
+/// - Qwen4-35B-A3B runs single-card AR and native MTP lanes on gfx1151 only:
+///   other archs, external-verify lanes and PP / EP topologies are refused
+///   with a stated reason until evidenced.
 /// - Synthetic profiles never run lanes.
 pub(crate) fn admit_lane_profile(
     profile: &Qwen4Profile,
     arch: &str,
     topology: LaneTopology,
-    spec: Option<&crate::lane::LaneSpecConfig>,
-    copy: bool,
     external_rows: usize,
 ) -> Result<(), String> {
     if profile.is_flash_next() {
@@ -484,15 +482,9 @@ pub(crate) fn admit_lane_profile(
                 profile.id()
             ));
         }
-        if spec.is_some() || copy {
-            return Err(format!(
-                "{} lanes run the AR route only (native MTP lanes are not admitted)",
-                profile.id()
-            ));
-        }
         if external_rows > 0 {
             return Err(format!(
-                "{} lanes run the AR route only (external-verify lanes are not admitted)",
+                "{} lanes run the AR and native MTP routes only (external-verify lanes are not admitted)",
                 profile.id()
             ));
         }
@@ -8742,27 +8734,14 @@ mod tests {
         }
     }
 
-    /// HIPF-924: Flash-Next profiles run every lane route on every arch;
-    /// Qwen4-35B-A3B runs single-card AR lanes on gfx1151 only and refuses
-    /// other archs, MTP, copy, external-verify, PP and EP with a stated reason;
-    /// synthetic profiles never run lanes.
+    /// HIPF-924/HIPF-925: Flash-Next profiles run every lane route on every
+    /// arch; Qwen4-35B-A3B runs single-card AR and native MTP lanes on gfx1151
+    /// only and refuses other archs, external-verify, PP and EP with a stated
+    /// reason; synthetic profiles never run lanes.
     #[test]
-    fn lane_profile_admission_guards_35b_to_gfx1151_single_card_ar() {
+    fn lane_profile_admission_guards_35b_to_gfx1151_single_card() {
         use crate::config::{Qwen4EquationSource, Qwen4SyntheticProfile};
-        use crate::lane::LaneSpecConfig;
-        let mtp = LaneSpecConfig {
-            k: 3,
-            end_of_turn: None,
-            spec_lanes: None,
-        };
         let topologies = [LaneTopology::Single, LaneTopology::Pp, LaneTopology::Ep];
-        // (spec, copy, external_rows): every route a store can be built for.
-        let routes = [
-            (None, false, 0),
-            (Some(&mtp), false, 0),
-            (None, true, 0),
-            (None, false, 8),
-        ];
         for profile in [
             Qwen4Profile::FlashNext,
             Qwen4Profile::FlashNextArOnly,
@@ -8770,49 +8749,39 @@ mod tests {
         ] {
             for arch in ["gfx1151", "gfx1201", "gfx1100"] {
                 for &topology in &topologies {
-                    for (spec, copy, ext) in routes {
+                    for ext in [0, 8] {
                         assert_eq!(
-                            admit_lane_profile(&profile, arch, topology, spec, copy, ext),
+                            admit_lane_profile(&profile, arch, topology, ext),
                             Ok(()),
-                            "{profile:?} {arch} {topology:?} {spec:?} copy={copy} ext={ext}"
+                            "{profile:?} {arch} {topology:?} ext={ext}"
                         );
                     }
                 }
             }
         }
         let moe = Qwen4Profile::Moe35bA3b;
-        let refused = |arch, topology, spec, copy, ext, why: &str| {
-            let err = admit_lane_profile(&moe, arch, topology, spec, copy, ext)
-                .expect_err("35B route refused");
+        let refused = |arch, topology, ext, why: &str| {
+            let err = admit_lane_profile(&moe, arch, topology, ext).expect_err("35B route refused");
             assert!(err.contains(moe.id()) && err.contains(why), "{err}");
         };
         assert_eq!(
-            admit_lane_profile(&moe, "gfx1151", LaneTopology::Single, None, false, 0),
+            admit_lane_profile(&moe, "gfx1151", LaneTopology::Single, 0),
             Ok(())
         );
         for arch in ["gfx1201", "gfx1150", "gfx1152", "gfx1100"] {
-            refused(arch, LaneTopology::Single, None, false, 0, arch);
+            refused(arch, LaneTopology::Single, 0, arch);
         }
         for topology in [LaneTopology::Pp, LaneTopology::Ep] {
-            refused("gfx1151", topology, None, false, 0, "single-card");
+            refused("gfx1151", topology, 0, "single-card");
         }
-        refused("gfx1151", LaneTopology::Single, Some(&mtp), false, 0, "MTP");
-        refused("gfx1151", LaneTopology::Single, None, true, 0, "MTP");
-        refused(
-            "gfx1151",
-            LaneTopology::Single,
-            None,
-            false,
-            8,
-            "external-verify",
-        );
+        refused("gfx1151", LaneTopology::Single, 8, "external-verify");
         let synthetic = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
             id: "dev".into(),
             equation_source: Qwen4EquationSource::PinnedUpstream,
         });
         for &topology in &topologies {
-            for (spec, copy, ext) in routes {
-                let err = admit_lane_profile(&synthetic, "gfx1151", topology, spec, copy, ext)
+            for ext in [0, 8] {
+                let err = admit_lane_profile(&synthetic, "gfx1151", topology, ext)
                     .expect_err("synthetic profile refused");
                 assert!(err.contains(synthetic.id()), "{err}");
             }
