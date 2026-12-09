@@ -8,7 +8,9 @@
 //! The method is the `gptq3` arm of the Flash-Next requant kill screen, applied
 //! to Qwen4-35B-A3B (gate/up `[2I, H]` as qt44 `MQ4G256V2` in the FWHT-256
 //! basis, down `[H, I]` as qt53 `MQ4G128V2` in the FWHT-128 basis, both on a
-//! symmetric per-128 grid with `z = f16(-8 s)`):
+//! symmetric per-128 grid with `z = f16(-8 s)`). `--bits 3` runs the same
+//! method on the MQ3-I4 codec grid (levels `(2c-7) * d`, codes 0..=7) and writes R1 NPZ
+//! records (`mqi4-gptq3-v1`) for the MQ3-I4 slab packer instead of QXC1:
 //!
 //! 1. **AWQ fold on the routed hidden.** `sd = awq_scales(Σ p² h², alpha)` is
 //!    folded into the up rows (`/ sd`) and the down columns (`* sd`), so no
@@ -148,6 +150,10 @@ struct SolveArgs {
     /// Replace an existing layer receipt and every record of this layer.
     #[arg(long)]
     force: bool,
+    /// Code width of the solved grid: 4 (MQ4V2 QXC1 records, default) or 3
+    /// (MQ3-I4 NPZ records for the slab packer, same rotations and scales).
+    #[arg(long, default_value_t = 4)]
+    bits: u8,
 }
 
 pub(crate) fn run(argv: Vec<String>) -> i32 {
@@ -332,21 +338,95 @@ fn rotate_rows(w: &[f32], rows: usize, k: usize, group: usize, seeds: (u32, u32)
     out
 }
 
+/// Midpoint of the solver grid in code units: code `mid` has centered value
+/// 0. MQ4V2 uses `8` (levels `(c-8) * s`); MQ3-I4 uses `3.5` (codec levels
+/// `(2c-7) * d`, i.e. `(c-3.5) * step` with `step = 2d`).
+fn grid_mid(max_code: u8) -> f64 {
+    if max_code == 7 {
+        3.5
+    } else {
+        8.0
+    }
+}
+
+/// Canonical code of an all-zero group: MQ4V2 mid code 8, MQ3-I4 midpoint 4
+/// (the codec's zero-scale rule).
+fn grid_zero_code(max_code: u8) -> u8 {
+    if max_code == 7 {
+        4
+    } else {
+        8
+    }
+}
+
+/// Per-128 MQ3-I4 RTN search on the codec grid: levels `(c-3.5) * step` for
+/// codes 0..=7, scored by weight MSE over the same four step multipliers as
+/// [`quantize_symmetric_half`]. Returns the f16 bits of the chosen *step*
+/// (twice the stored codec scale; see `stored_scale_bits`).
+fn quantize_mqi4_half(values: &[f32], codes: &mut [u8]) -> u16 {
+    debug_assert_eq!(values.len(), GROUP);
+    debug_assert_eq!(codes.len(), GROUP);
+    let amax = values.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+    if amax == 0.0 {
+        codes.fill(4);
+        return 0;
+    }
+    let base = amax / 3.5;
+    let multipliers = [
+        1.0f32,
+        f32::from_bits(0x3fa4_9249),
+        f32::from_bits(0x3fdb_6db7),
+        2.0f32,
+    ];
+    let mut best_bits = 0u16;
+    let mut best_mse = f64::INFINITY;
+    for multiplier in multipliers {
+        let step_bits = f32_to_f16(base * multiplier);
+        let step = f16_to_f32(step_bits);
+        if step == 0.0 {
+            continue;
+        }
+        let mut mse = 0.0f64;
+        for &value in values {
+            let code = (value / step + 4.0).floor().clamp(0.0, 7.0);
+            let error = f64::from(value) - (f64::from(code) - 3.5) * f64::from(step);
+            mse += error * error;
+        }
+        if mse < best_mse {
+            best_mse = mse;
+            best_bits = step_bits;
+        }
+    }
+    if best_bits == 0 {
+        codes.fill(4);
+        return 0;
+    }
+    let step = f16_to_f32(best_bits);
+    for (code, &value) in codes.iter_mut().zip(values) {
+        *code = (value / step + 4.0).floor().clamp(0.0, 7.0) as u8;
+    }
+    best_bits
+}
+
 /// Symmetric per-128 RTN of FWHT-basis weights: f16 scale bits and unpacked
-/// codes (a zero scale carries the mid code 8).
-fn sym_grid(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
+/// codes (a zero scale carries the mid code).
+fn sym_grid(w: &[f32], rows: usize, k: usize, max_code: u8) -> (Vec<u16>, Vec<u8>) {
     let groups = rows * k / GROUP;
     let mut scales = Vec::with_capacity(groups);
     let mut codes = vec![0u8; rows * k];
     for (values, codes) in w.chunks_exact(GROUP).zip(codes.chunks_exact_mut(GROUP)) {
-        let (scale_bits, _zero_bits) = quantize_symmetric_half(values, 15, codes);
-        scales.push(scale_bits);
+        if max_code == 7 {
+            scales.push(quantize_mqi4_half(values, codes));
+        } else {
+            let (scale_bits, _zero_bits) = quantize_symmetric_half(values, max_code, codes);
+            scales.push(scale_bits);
+        }
     }
     (scales, codes)
 }
 
-/// `code * s + z` with `z = -8 s`; a zero scale reconstructs 0.
-fn dequant(scales: &[f32], codes: &[u8]) -> Vec<f32> {
+/// `code * s + z` with `z = -mid * s`; a zero scale reconstructs 0.
+fn dequant(scales: &[f32], codes: &[u8], max_code: u8) -> Vec<f32> {
     let mut out = vec![0.0f32; codes.len()];
     for ((codes, out), &scale) in codes
         .chunks_exact(GROUP)
@@ -356,7 +436,8 @@ fn dequant(scales: &[f32], codes: &[u8]) -> Vec<f32> {
         if scale == 0.0 {
             continue;
         }
-        let zero = -8.0 * scale;
+        let mid = grid_mid(max_code) as f32;
+        let zero = -mid * scale;
         for (value, &code) in out.iter_mut().zip(codes) {
             *value = f32::from(code) * scale + zero;
         }
@@ -472,6 +553,7 @@ fn gptq_solve(
     scales: &[f32],
     perm: &[usize],
     u: &Dense,
+    max_code: u8,
 ) -> Vec<u8> {
     let groups = k / GROUP;
     let mut codes = vec![0u8; rows * k];
@@ -494,12 +576,12 @@ fn gptq_solve(
                 let scale = row_scales[perm[j] / GROUP];
                 let value = row[j];
                 let (code, quantized) = if scale == 0.0 {
-                    (8u8, 0.0f64)
+                    (grid_zero_code(max_code), 0.0f64)
                 } else {
-                    let zero = -8.0f32 * scale;
+                    let zero = -(grid_mid(max_code) as f32) * scale;
                     let code = ((value as f32 - zero) / scale + 0.5)
                         .floor()
-                        .clamp(0.0, 15.0);
+                        .clamp(0.0, f32::from(max_code));
                     (code as u8, f64::from(zero + code * scale))
                 };
                 let diag = u.at(j, j);
@@ -532,7 +614,7 @@ fn gptq_solve(
 }
 
 /// Per-group scale minimizing `(w - c s) H_b (w - c s)^T` for fixed centered
-/// codes `c = code - 8`: `s = <w, H_b c> / <c, H_b c>`, floored at 0 and
+/// codes `c = code - mid`: `s = <w, H_b c> / <c, H_b c>`, floored at 0 and
 /// truncated to f16. A group with no positive denominator, or a zero scale, keeps
 /// its current value.
 fn refit_scales(
@@ -542,6 +624,7 @@ fn refit_scales(
     rows: usize,
     k: usize,
     h: &Dense,
+    mid: f64,
 ) -> Vec<u16> {
     let groups = k / GROUP;
     let mut out = current.to_vec();
@@ -555,7 +638,7 @@ fn refit_scales(
         }
         for r in 0..rows {
             for c in 0..GROUP {
-                centered[r * GROUP + c] = f64::from(codes[r * k + b * GROUP + c]) - 8.0;
+                centered[r * GROUP + c] = f64::from(codes[r * k + b * GROUP + c]) - mid;
             }
         }
         matmul(
@@ -596,21 +679,27 @@ struct Gptq3 {
 }
 
 /// `gptq3` on one rotated matrix with its rotated, normalized Hessian.
-fn gptq3_matrix(w: &[f32], rows: usize, k: usize, h: &Dense) -> Result<Gptq3, String> {
-    let (mut scales, _rtn_codes) = sym_grid(w, rows, k);
+fn gptq3_matrix(
+    w: &[f32],
+    rows: usize,
+    k: usize,
+    h: &Dense,
+    max_code: u8,
+) -> Result<Gptq3, String> {
+    let (mut scales, _rtn_codes) = sym_grid(w, rows, k, max_code);
     let perm = argsort_descending_diagonal(h);
     let u = {
         let permuted = permute_symmetric(h, &perm);
         inverse_cholesky_upper(&permuted)?
     };
     let objective = |q: &[f32]| trace_form(&weighted_error(w, q, rows, None), rows, h);
-    let mut codes = gptq_solve(w, rows, k, &scales_f32(&scales), &perm, &u);
-    let mut score = objective(&dequant(&scales_f32(&scales), &codes));
+    let mut codes = gptq_solve(w, rows, k, &scales_f32(&scales), &perm, &u, max_code);
+    let mut score = objective(&dequant(&scales_f32(&scales), &codes, max_code));
     let mut accepted = 0;
     for round in 1..=MAX_REFIT_ROUNDS {
-        let proposal = refit_scales(w, &codes, &scales, rows, k, h);
-        let candidate = gptq_solve(w, rows, k, &scales_f32(&proposal), &perm, &u);
-        let candidate_score = objective(&dequant(&scales_f32(&proposal), &candidate));
+        let proposal = refit_scales(w, &codes, &scales, rows, k, h, grid_mid(max_code));
+        let candidate = gptq_solve(w, rows, k, &scales_f32(&proposal), &perm, &u, max_code);
+        let candidate_score = objective(&dequant(&scales_f32(&proposal), &candidate, max_code));
         if candidate_score >= score {
             break;
         }
@@ -732,6 +821,8 @@ pub(crate) struct ExpertReport {
 pub(crate) struct SolverConfig {
     pub(crate) alphas: Vec<f64>,
     pub(crate) awq_groups: bool,
+    /// Top code of the symmetric grid: 15 for `--bits 4`, 7 for `--bits 3`.
+    pub(crate) max_code: u8,
 }
 
 /// The weights of one expert (BF16 source widened to f32).
@@ -779,6 +870,7 @@ pub(crate) fn rtn_record(
     layer: u32,
     expert: u32,
     weights: &ExpertWeights<'_>,
+    max_code: u8,
 ) -> Result<ExpertRecord, String> {
     weights.check()?;
     let gate_rows = weights.gate_up_rows();
@@ -789,7 +881,7 @@ pub(crate) fn rtn_record(
         GATE_UP_ROTATION,
         GATE_UP_SEEDS,
     );
-    let (gate_scales, gate_codes) = sym_grid(&gate, gate_rows, weights.hidden);
+    let (gate_scales, gate_codes) = sym_grid(&gate, gate_rows, weights.hidden, max_code);
     let down = rotate_rows(
         weights.down,
         weights.hidden,
@@ -797,7 +889,7 @@ pub(crate) fn rtn_record(
         DOWN_ROTATION,
         DOWN_SEEDS,
     );
-    let (down_scales, down_codes) = sym_grid(&down, weights.hidden, weights.inter);
+    let (down_scales, down_codes) = sym_grid(&down, weights.hidden, weights.inter, max_code);
     Ok(ExpertRecord {
         layer,
         expert,
@@ -809,9 +901,9 @@ pub(crate) fn rtn_record(
 }
 
 /// RTN `tr(E H E^T)` of unfolded weights, for the baseline column.
-fn rtn_objective(rotated: &[f32], rows: usize, k: usize, h: &Dense) -> f64 {
-    let (scales, codes) = sym_grid(rotated, rows, k);
-    let q = dequant(&scales_f32(&scales), &codes);
+fn rtn_objective(rotated: &[f32], rows: usize, k: usize, h: &Dense, max_code: u8) -> f64 {
+    let (scales, codes) = sym_grid(rotated, rows, k, max_code);
+    let q = dequant(&scales_f32(&scales), &codes, max_code);
     trace_form(&weighted_error(rotated, &q, rows, None), rows, h)
 }
 
@@ -822,6 +914,7 @@ fn folded_down_objective(
     h: &Dense,
     sd: &[f32],
     rotation: &Fwht,
+    max_code: u8,
 ) -> f64 {
     let folded = fold_down(weights.down, weights.hidden, weights.inter, sd);
     let rotated = rotate_rows(
@@ -833,7 +926,7 @@ fn folded_down_objective(
     );
     let mut hessian = fold_hessian(h, sd);
     rotation.rotate_symmetric(&mut hessian);
-    rtn_objective(&rotated, weights.hidden, weights.inter, &hessian)
+    rtn_objective(&rotated, weights.hidden, weights.inter, &hessian, max_code)
 }
 
 /// Calibrated solve of one expert; the full pipeline of the module docs.
@@ -856,7 +949,8 @@ pub(crate) fn solve_expert(
     let mut best: Option<(f64, f64, Vec<f32>)> = None;
     for &alpha in &config.alphas {
         let sd = awq_scales(&train.down_diagonal_raw, alpha);
-        let loss = folded_down_objective(weights, &train.down, &sd, &down_rotation);
+        let loss =
+            folded_down_objective(weights, &train.down, &sd, &down_rotation, config.max_code);
         awq_objective.push((alpha, loss));
         if loss.is_finite() && best.as_ref().map_or(true, |(score, _, _)| loss < *score) {
             best = Some((loss, alpha, sd));
@@ -876,7 +970,13 @@ pub(crate) fn solve_expert(
                     &train.down_diagonal_raw[slice.clone()],
                     candidate,
                 ));
-                let loss = folded_down_objective(weights, &train.down, &proposal, &down_rotation);
+                let loss = folded_down_objective(
+                    weights,
+                    &train.down,
+                    &proposal,
+                    &down_rotation,
+                    config.max_code,
+                );
                 if loss < score {
                     score = loss;
                     sd = proposal;
@@ -905,7 +1005,7 @@ pub(crate) fn solve_expert(
     drop(folded_gate);
     let mut gate_h = train.gate_up.clone();
     gate_rotation.rotate_symmetric(&mut gate_h);
-    let gate_solved = gptq3_matrix(&gate_rotated, gate_rows, hidden, &gate_h)?;
+    let gate_solved = gptq3_matrix(&gate_rotated, gate_rows, hidden, &gate_h, config.max_code)?;
     drop(gate_h);
 
     let folded_down = fold_down(weights.down, hidden, inter, &sd);
@@ -913,15 +1013,23 @@ pub(crate) fn solve_expert(
     drop(folded_down);
     let mut down_h = fold_hessian(&train.down, &sd);
     down_rotation.rotate_symmetric(&mut down_h);
-    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h)?;
+    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h, config.max_code)?;
     drop(down_h);
 
     // ── objectives, unfolded domain ──
     let gate_row_scale: Vec<f32> = (0..gate_rows)
         .map(|row| if row < inter { 1.0 } else { sd[row - inter] })
         .collect();
-    let gate_final = dequant(&scales_f32(&gate_solved.scales), &gate_solved.codes);
-    let down_final = dequant(&scales_f32(&down_solved.scales), &down_solved.codes);
+    let gate_final = dequant(
+        &scales_f32(&gate_solved.scales),
+        &gate_solved.codes,
+        config.max_code,
+    );
+    let down_final = dequant(
+        &scales_f32(&down_solved.scales),
+        &down_solved.codes,
+        config.max_code,
+    );
     let unfolded_gate = rotate_rows(
         weights.gate_up,
         gate_rows,
@@ -942,11 +1050,11 @@ pub(crate) fn solve_expert(
         down_rotation.rotate_symmetric(&mut down_folded);
         SplitObjectives {
             gate_up: Objective {
-                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h),
+                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h, config.max_code),
                 final_: trace_form(&gate_error_final, gate_rows, &gate_h),
             },
             down: Objective {
-                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain),
+                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain, config.max_code),
                 final_: trace_form(&down_error_final, hidden, &down_folded),
             },
         }
@@ -991,6 +1099,83 @@ fn objective_json(split: &Option<SplitObjectives>) -> Value {
 }
 
 // ─── CLI orchestration ─────────────────────────────────────────────────────
+
+/// Unpack a record matrix's nibbles back to one code per weight.
+fn unpack_codes(matrix: &MatrixCodes) -> Vec<u8> {
+    matrix
+        .nibbles
+        .iter()
+        .flat_map(|&byte| [byte & 0x0f, byte >> 4])
+        .collect()
+}
+
+/// Codec stored scales for NPZ emission: the solver works in grid steps, the
+/// MQ3-I4 codec stores half-steps (`(2c-7) * d`). Halving an f16 is exact
+/// outside the subnormal range, and the round-trip through f16 keeps every
+/// emitted value exactly f16-valued as the importer requires.
+fn stored_scales_f32(step_bits: &[u16]) -> Vec<f32> {
+    step_bits
+        .iter()
+        .map(|&bits| f16_to_f32(f32_to_f16(f16_to_f32(bits) * 0.5)))
+        .collect()
+}
+
+/// R1 NPZ record bytes for a bits=3 solve: the solved codes and exact-f16
+/// scales in the FWHT basis the slab codec rotates into, `sd` all ones (the
+/// AWQ fold is already in the weights). One expert per file, named
+/// `E{expert}.npz` by the caller.
+fn expert_npz_bytes(record: &ExpertRecord) -> Vec<u8> {
+    use hipfire_quantize::npz::{write_npz, NpyArray, NpyData};
+    let matrix =
+        |codes: &str, scales: &str, m: &MatrixCodes, arrays: &mut BTreeMap<String, NpyArray>| {
+            arrays.insert(
+                codes.to_string(),
+                NpyArray {
+                    shape: vec![m.rows, m.k],
+                    data: NpyData::U8(unpack_codes(m)),
+                },
+            );
+            arrays.insert(
+                scales.to_string(),
+                NpyArray {
+                    shape: vec![m.rows, m.k / GROUP],
+                    data: NpyData::F32(stored_scales_f32(&m.scales)),
+                },
+            );
+        };
+    let mut arrays = BTreeMap::new();
+    matrix("gc", "gds", &record.gate_up, &mut arrays);
+    matrix("dc", "dds", &record.down, &mut arrays);
+    arrays.insert(
+        "sd".to_string(),
+        NpyArray {
+            shape: vec![record.down.k],
+            data: NpyData::F32(vec![1.0; record.down.k]),
+        },
+    );
+    arrays.insert(
+        "bits".to_string(),
+        NpyArray {
+            shape: vec![],
+            data: NpyData::I64(vec![3]),
+        },
+    );
+    arrays.insert(
+        "grid".to_string(),
+        NpyArray {
+            shape: vec![],
+            data: NpyData::Str(vec!["uniform".to_string()]),
+        },
+    );
+    arrays.insert(
+        "scale_rule".to_string(),
+        NpyArray {
+            shape: vec![],
+            data: NpyData::Str(vec!["mqi4-gptq3-v1".to_string()]),
+        },
+    );
+    write_npz(&arrays)
+}
 
 fn parse_expert_list(text: &str, experts: usize) -> Result<Vec<usize>, String> {
     let mut out = Vec::new();
@@ -1199,6 +1384,16 @@ struct LayerContext<'a> {
     out_dir: &'a Path,
 }
 
+/// Record directory for one layer: QXC1 records use the padded `L{LL}` name,
+/// NPZ records use the slab provider's unpadded `L{layer}` name.
+fn codes_dir_name(layer: usize, max_code: u8) -> String {
+    if max_code == 7 {
+        format!("L{layer}")
+    } else {
+        record_dir_name(layer)
+    }
+}
+
 /// Solve one expert and write its record and report; returns the report JSON.
 fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String> {
     let started = Instant::now();
@@ -1275,7 +1470,7 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
     let (record, report) = match solved {
         Some(done) => done,
         None => {
-            let record = rtn_record(layer as u32, expert as u32, &weights)?;
+            let record = rtn_record(layer as u32, expert as u32, &weights, ctx.config.max_code)?;
             let report = ExpertReport {
                 status: RecordStatus::RtnFallback,
                 reason: fallback_reason,
@@ -1290,10 +1485,13 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
             (record, report)
         }
     };
-    let bytes = record.encode();
+    let (bytes, file) = if ctx.config.max_code == 7 {
+        (expert_npz_bytes(&record), format!("E{expert}.npz"))
+    } else {
+        (record.encode(), record_file_name(expert))
+    };
     let sha256 = sha256_hex(&bytes);
-    let dir = ctx.out_dir.join(record_dir_name(layer));
-    let file = record_file_name(expert);
+    let dir = ctx.out_dir.join(codes_dir_name(layer, ctx.config.max_code));
     write_atomic(&dir.join(&file), &bytes)?;
     let summary = json!({
         "expert": expert,
@@ -1325,6 +1523,9 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     }
     if args.alphas.is_empty() || args.alphas.iter().any(|a| !a.is_finite() || *a < 0.0) {
         return Err("--alphas must be non-negative finite numbers".to_string());
+    }
+    if !matches!(args.bits, 3 | 4) {
+        return Err("--bits must be 3 or 4".to_string());
     }
     // Every worker is single-threaded; faer's Cholesky follows the global setting.
     faer::set_global_parallelism(Par::Seq);
@@ -1404,7 +1605,9 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         None => (0..experts).collect(),
     };
 
-    let layer_dir = args.out.join(record_dir_name(layer));
+    let layer_dir = args
+        .out
+        .join(codes_dir_name(layer, if args.bits == 3 { 7 } else { 15 }));
     let receipt_path = args.out.join(receipt_file_name(layer));
     if receipt_path.exists() && !args.force {
         return Err(format!(
@@ -1431,6 +1634,7 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         config: SolverConfig {
             alphas: args.alphas.clone(),
             awq_groups: args.awq_groups,
+            max_code: if args.bits == 3 { 7 } else { 15 },
         },
         train,
         test,
@@ -1445,7 +1649,12 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         .iter()
         .copied()
         .filter(|&e| {
-            !(layer_dir.join(record_file_name(e)).is_file()
+            let record_file = if args.bits == 3 {
+                format!("E{e}.npz")
+            } else {
+                record_file_name(e)
+            };
+            !(layer_dir.join(record_file).is_file()
                 && layer_dir.join(format!("E{e:03}.json")).is_file())
         })
         .collect();
@@ -1551,9 +1760,10 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         "calibration": CALIBRATION,
         "layer": layer,
         "experts": experts,
-        "gate_up": {"rows": 2 * inter, "k": hidden, "format": "MQ4G256V2", "rotation": GATE_UP_ROTATION},
-        "down": {"rows": hidden, "k": inter, "format": "MQ4G128V2", "rotation": DOWN_ROTATION},
-        "grid": "symmetric, z = f16(-8 s)",
+        "gate_up": {"rows": 2 * inter, "k": hidden, "format": if args.bits == 3 { "MQ3I4G128R256" } else { "MQ4G256V2" }, "rotation": GATE_UP_ROTATION},
+        "down": {"rows": hidden, "k": inter, "format": if args.bits == 3 { "MQ3I4G128R128" } else { "MQ4G128V2" }, "rotation": DOWN_ROTATION},
+        "bits": args.bits,
+        "grid": if args.bits == 3 { "MQ3I4 levels (2c-7)*d per 128" } else { "symmetric, z = f16(-8 s)" },
         "method": {
             "awq": "fold into up rows and down columns, alpha searched on the train down quadratic form",
             "gptq": {"damping": DAMP_FRACTION, "order": "descending diagonal", "block": GPTQ_BLOCK},

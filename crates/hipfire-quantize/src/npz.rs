@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Minimal read-only NPZ reader (no dependencies beyond `std`).
+//! Minimal NPZ reader/writer (no dependencies beyond `std`).
 //!
 //! Scope is exactly what the SubQ4 calibration records need: an NPZ is a ZIP
 //! archive of `.npy` members, written by `numpy.savez` (method 0, "stored").
@@ -865,7 +865,7 @@ impl NpzArchive {
     }
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod testutil {
     use super::*;
 
@@ -1014,6 +1014,12 @@ pub(crate) mod testutil {
             .collect();
         build_zip(&members)
     }
+}
+
+/// Stored NPZ bytes for `arrays` (member names get `.npy` appended), readable
+/// by [`NpzArchive`]. The solver's 3-bit record writer emits through this.
+pub fn write_npz(arrays: &BTreeMap<String, NpyArray>) -> Vec<u8> {
+    testutil::build_npz(arrays)
 }
 
 #[cfg(test)]

@@ -37,13 +37,16 @@ use crate::npz::{NpzArchive, NpzError};
 pub const GRID_UNIFORM: &str = "uniform";
 
 /// Explicit allow-list of recipe identifiers accepted at import.
-pub const ALLOWED_SCALE_RULES: [&str; 4] = [
+pub const ALLOWED_SCALE_RULES: [&str; 5] = [
     "mqi4-canonical-v1-rne-tree128",
     "mqi4-recover-s1-v1",
     "mqi4-recover-s2-v1",
     // Plain per-128 symmetric RNE round-to-nearest (no scale search). The
     // experimental W3 capacity tier uses it; it is not the canonical recipe.
     "mqi4-rtn-v1",
+    // Calibrated 3-bit solve: AWQ fold, Hessian GPTQ and scale refit on the
+    // symmetric per-128 grid (the bits=3 arm of `qwen4-gptq3 solve`).
+    "mqi4-gptq3-v1",
 ];
 
 /// Lower-case hex of `bytes`.

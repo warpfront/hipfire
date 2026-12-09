@@ -171,6 +171,7 @@ fn rtn_record_packs_to_the_production_symmetric_encoder_bytes() {
             hidden: HIDDEN,
             inter: INTER,
         },
+        15,
     )
     .unwrap();
     assert_eq!(record.status, RecordStatus::RtnFallback);
@@ -204,6 +205,7 @@ fn solve_improves_train_and_held_out_objectives_and_keeps_a_valid_grid() {
     let config = SolverConfig {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: true,
+        max_code: 15,
     };
     let (record, report) = solve_expert(
         4,
@@ -278,6 +280,74 @@ fn solve_improves_train_and_held_out_objectives_and_keeps_a_valid_grid() {
 }
 
 #[test]
+fn bits3_solve_emits_importable_npz_records() {
+    let mut rng = Rng(23);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let config = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        max_code: 7,
+    };
+    let (record, report) = solve_expert(
+        4,
+        2,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &config,
+    )
+    .unwrap();
+    assert_eq!(record.status, RecordStatus::Measured);
+    let train = report.train.unwrap();
+    assert!(
+        train.gate_up.final_ < train.gate_up.rtn,
+        "gate_up train objective"
+    );
+    assert!(train.down.final_ < train.down.rtn, "down train objective");
+    for matrix in [&record.gate_up, &record.down] {
+        assert!(unpack_codes(matrix).iter().all(|&code| code <= 7));
+    }
+
+    // The emitted NPZ must import through the slab packer's validation path
+    // with the codes and scales the solver produced.
+    let bytes = expert_npz_bytes(&record);
+    let shapes = hipfire_quantize::i4_records::I4RecordShapes {
+        gate_up: [2 * INTER, HIDDEN],
+        down: [HIDDEN, INTER],
+    };
+    let imported = hipfire_quantize::i4_records::I4ExpertFinalCodeRecord::import_npz_bytes(
+        &bytes,
+        4,
+        2,
+        hipfire_arch_qwen4::expert_slabs::ExpertFormat::Mq3I4,
+        shapes,
+    )
+    .unwrap();
+    assert_eq!(imported.scale_rule, "mqi4-gptq3-v1");
+    assert_eq!(imported.gate_up.codes, unpack_codes(&record.gate_up));
+    assert_eq!(imported.down.codes, unpack_codes(&record.down));
+    // Stored codec scales are half the solver's grid steps.
+    let halved = |bits: &[u16]| -> Vec<u16> {
+        bits.iter()
+            .map(|&b| {
+                hipfire_quantize::float16::f32_to_f16(
+                    hipfire_quantize::float16::f16_to_f32(b) * 0.5,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(imported.gate_up.scale_bits, halved(&record.gate_up.scales));
+    assert_eq!(imported.down.scale_bits, halved(&record.down.scales));
+}
+
+#[test]
 fn scale_refit_only_lowers_the_objective_it_is_accepted_on() {
     let mut rng = Rng(31);
     let distribution = Distribution::new(&mut rng);
@@ -288,9 +358,9 @@ fn scale_refit_only_lowers_the_objective_it_is_accepted_on() {
     let rotated = rotate_rows(&gate, rows, HIDDEN, GATE_UP_ROTATION, GATE_UP_SEEDS);
     let mut h = hessians.gate_up.clone();
     Fwht::new(GATE_UP_ROTATION, GATE_UP_SEEDS).rotate_symmetric(&mut h);
-    let solved = gptq3_matrix(&rotated, rows, HIDDEN, &h).unwrap();
-    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h);
-    let q = dequant(&scales_f32(&solved.scales), &solved.codes);
+    let solved = gptq3_matrix(&rotated, rows, HIDDEN, &h, 15).unwrap();
+    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h, 15);
+    let q = dequant(&scales_f32(&solved.scales), &solved.codes, 15);
     let final_ = trace_form(&weighted_error(&rotated, &q, rows, None), rows, &h);
     assert!(final_ < rtn, "gptq {final_} !< rtn {rtn}");
     assert!(solved.refit_rounds <= MAX_REFIT_ROUNDS);
@@ -424,6 +494,7 @@ fn layer_cli_writes_records_and_a_receipt_the_apply_side_can_read() {
         awq_groups: false,
         experts: None,
         force: false,
+        bits: 4,
     };
     // A partial run writes no receipt; the rest resumes into the same layer.
     let partial = SolveArgs {
@@ -547,5 +618,6 @@ fn args_clone(args: &SolveArgs) -> SolveArgs {
         awq_groups: args.awq_groups,
         experts: args.experts.clone(),
         force: args.force,
+        bits: args.bits,
     }
 }
