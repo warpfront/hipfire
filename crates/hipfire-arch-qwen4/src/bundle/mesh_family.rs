@@ -72,6 +72,24 @@ pub(super) fn engine_profile(config: &Qwen4Config, route: EngineRoute) -> Result
     ))
 }
 
+/// From this many lanes in one DFlash2 window epoch, the lanes run AR rows
+/// (no drafts). HIPF-926 on halo gfx1151, `engine_loop_ab --conc` at k = 4:
+/// DFlash2 lanes trailed the AR lanes of `legacy batch` on Qwen4-35B-A3B
+/// (stateless 98.9 vs 104.9 tok/s, multiturn 90.1 vs 93.6) and on Flash-Next
+/// multiturn (56.2 vs 58.5): the wider verify rows cost more than the
+/// accepted drafts save. The lane contexts still take every row's features,
+/// so the lanes draft again when fewer lanes decode.
+const DFLASH_LANE_AR_FROM: usize = 4;
+
+/// The most drafts each lane of a `lanes`-lane DFlash2 window epoch drafts
+/// on an external-verify store of `external_rows` rows a lane.
+fn dflash_lane_max_drafts(external_rows: usize, lanes: usize) -> usize {
+    if lanes >= DFLASH_LANE_AR_FROM {
+        return 0;
+    }
+    external_rows.saturating_sub(1)
+}
+
 /// The one band of a one-owner mesh: device 0.
 fn device(gpus: &mut Gpus) -> Result<&mut Gpu> {
     match gpus.devices.as_mut_slice() {
@@ -365,10 +383,10 @@ impl Qwen4Bundle {
     /// lane step verifies every lane's drafts and each lane's context takes
     /// the feature rows of the rows its lane kept.
     fn dflash_step(&mut self, gpu: &mut Gpu, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
-        let max_drafts = self
-            .lanes()
-            .map_or(0, |store| store.external_rows())
-            .saturating_sub(1);
+        let max_drafts = dflash_lane_max_drafts(
+            self.lanes().map_or(0, |store| store.external_rows()),
+            rows.len(),
+        );
         let model_eos = self.config.eos_token_id;
         let eos = self
             .lanes()
@@ -1241,7 +1259,9 @@ fn joint_prompt_rows_for(
 
 #[cfg(test)]
 mod tests {
-    use super::{engine_profile, joint_prompt_rows_for, unrun_seed, EngineRoute};
+    use super::{
+        dflash_lane_max_drafts, engine_profile, joint_prompt_rows_for, unrun_seed, EngineRoute,
+    };
     use crate::config::{
         compact_test_config, Qwen4Config, Qwen4EquationSource, Qwen4Profile, Qwen4SyntheticProfile,
     };
@@ -1281,6 +1301,17 @@ mod tests {
         for route in all_routes {
             assert!(engine_profile(&synthetic, route).is_err(), "{route:?}");
         }
+    }
+
+    /// HIPF-926: DFlash2 lanes draft up to their external rows below four
+    /// lanes and run AR rows (no drafts) from four lanes.
+    #[test]
+    fn dflash_lanes_draft_below_four_lanes_and_run_ar_from_four() {
+        assert_eq!(dflash_lane_max_drafts(8, 1), 7);
+        assert_eq!(dflash_lane_max_drafts(8, 3), 7);
+        assert_eq!(dflash_lane_max_drafts(8, 4), 0);
+        assert_eq!(dflash_lane_max_drafts(8, 8), 0);
+        assert_eq!(dflash_lane_max_drafts(0, 2), 0);
     }
 
     #[test]

@@ -14,7 +14,7 @@
   "max_tokens": 64,
   "expect_engine": true,
   "conc": {
-    "k": "1,2,4",
+    "k": "1,2,3,4",
     "workloads": ["stateless", "multiturn"],
     "runs": 3,
     "arms": [
