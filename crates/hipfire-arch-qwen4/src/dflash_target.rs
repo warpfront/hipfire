@@ -295,18 +295,21 @@ impl Qwen4Bundle {
         }))
     }
 
-    /// [`Self::dflash_layer_capture`] of a lane step: `None` until a DFlash2
-    /// request allocated the capture (no lane holds a draft context before).
-    /// The lane store is taken out of the bundle for the step, so the
-    /// bundle-side store check ([`Self::dflash_windows`]) must not gate this.
+    /// [`Self::dflash_layer_capture`] of a lane step: `None` unless the step's
+    /// store runs DFlash2 windows (`windows`: an external-verify store, read by
+    /// the caller from the store it holds; the bundle's slot is empty during a
+    /// lane step) and a DFlash2 request allocated the capture. AR-only lane
+    /// stores never attach the capture.
     pub(crate) fn dflash_lane_capture(
         &self,
+        windows: bool,
         rows: usize,
     ) -> Result<Option<Qwen4LayerCapture>, BundleError> {
-        if self
-            .dflash
-            .as_ref()
-            .is_none_or(|target| target.capture.is_none())
+        if !windows
+            || self
+                .dflash
+                .as_ref()
+                .is_none_or(|target| target.capture.is_none())
         {
             return Ok(None);
         }

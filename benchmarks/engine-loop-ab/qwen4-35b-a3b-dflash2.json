@@ -24,6 +24,7 @@
     ],
     "ref": ["legacy", "noslots"],
     "target": ["legacy", "batch"],
+    "lane_tau": "qwen4-35b-a3b-dflash2.lane-tau.json",
     "require_overlap": true,
     "args": ["--num-prompts", "16", "--max-tokens", "128", "--max-seq", "16384", "--spec", "dflash"]
   }

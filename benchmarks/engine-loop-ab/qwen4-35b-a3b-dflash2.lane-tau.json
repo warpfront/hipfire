@@ -1,0 +1,115 @@
+{
+ "source": "e3d451e001ed55cc30e20a8c1dd2e39e0312bfb0",
+ "bench": {
+  "k": "1,2,3,4",
+  "runs": 3,
+  "workloads": [
+   "stateless",
+   "multiturn"
+  ],
+  "args": [
+   "--num-prompts",
+   "16",
+   "--max-tokens",
+   "128",
+   "--max-seq",
+   "16384",
+   "--spec",
+   "dflash"
+  ]
+ },
+ "receipts": [
+  {
+   "receipt": "~/mesh-validation/HIPF-926/runs/r4-35b-conc/qwen4-35b-a3b-dflash2.conc.json",
+   "daemon_md5": "c5f8afbd5244af3ff2953a9b65eb9b46",
+   "hipfire_md5": "f3da7a0e8136d8e21a3ae73b6c10f262",
+   "fixture_sha256": "a740264ef43172cf36e8e3a6618823825d8781f8da1e83dff6ecffa78bc468da",
+   "harness_sha256": "5f1f5ede490aa962106dbace829f2befa86c07cd82b4b51e5ed40f36de8cdcb1",
+   "verdict": "pass",
+   "capture_identity": {
+    "legacy-noslots": [
+     [
+      "a9470eef460c554e219622bcb975658ac772711836ed948fceb482f1c3e7ae34",
+      "34fbe91266e0c46d1f801dbc4c2b83c2b22fac731a1edcfd4a789226470ecabe"
+     ]
+    ],
+    "engine-batch": [
+     [
+      "58baa939c9aef8e07f54e6c2e159abc9f484922d05a373565993318584a45eb4",
+      "eeb88b03a2fa121776f8c3e320044a8b896aff1862d0f789c96b55114f7b9ab3"
+     ]
+    ],
+    "legacy-batch": [
+     [
+      "39f59015d0e75f3dc4f887cf60545157507fa3a4dae50a58c54df0a5e76928a5",
+      "34fbe91266e0c46d1f801dbc4c2b83c2b22fac731a1edcfd4a789226470ecabe"
+     ]
+    ]
+   }
+  }
+ ],
+ "arms": {
+  "engine-batch": {
+   "multiturn/2": {
+    "mean": 1.9434,
+    "n": 96,
+    "runs": 3,
+    "run_means": [
+     2.0034,
+     1.9491,
+     1.8778
+    ]
+   },
+   "multiturn/3": {
+    "mean": 1.9438,
+    "n": 96,
+    "runs": 3,
+    "run_means": [
+     2.0044,
+     1.9491,
+     1.8778
+    ]
+   },
+   "multiturn/4": {
+    "mean": 1.7043,
+    "n": 96,
+    "runs": 3,
+    "run_means": [
+     1.5675,
+     1.8525,
+     1.6928
+    ]
+   },
+   "stateless/2": {
+    "mean": 2.4792,
+    "n": 48,
+    "runs": 3,
+    "run_means": [
+     2.5606,
+     2.495,
+     2.3819
+    ]
+   },
+   "stateless/3": {
+    "mean": 2.4792,
+    "n": 48,
+    "runs": 3,
+    "run_means": [
+     2.5606,
+     2.495,
+     2.3819
+    ]
+   },
+   "stateless/4": {
+    "mean": 0.0,
+    "n": 48,
+    "runs": 3,
+    "run_means": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  }
+ }
+}
