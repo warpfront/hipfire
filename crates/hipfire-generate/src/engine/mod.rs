@@ -144,15 +144,25 @@ pub fn load_admits_default_route(
 }
 
 /// Decide `generation.engine_loop = auto` for `model` (the loaded model, or
-/// `None`): the engine loop runs the families whose lane gate passed on
-/// `beta`, Qwen4 Flash-Next (AR, native MTP, DFlash2; HIPF-522/HIPF-865) and
-/// Gemma 4 (AR, EAGLE; HIPF-545/HIPF-700/HIPF-911). Every other family keeps
-/// its own loop until its lane gate passes.
+/// `None`) by [`auto_runs_engine`].
 pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>) {
     let lane_gated = model.is_some_and(|m| {
-        m.gemma4().is_some() || m.qwen4().is_some_and(|b| b.config.profile.is_flash_next())
+        auto_runs_engine(m.gemma4().is_some(), m.qwen4().map(|b| &b.config.profile))
     });
     hipfire_runtime::config::set_engine_loop_auto(lane_gated);
+}
+
+/// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
+/// HIPF-545/HIPF-700/HIPF-911) and Qwen4 Flash-Next (AR, native MTP, DFlash2;
+/// HIPF-522/HIPF-865). The lane gates ran on gfx1151 with Gemma 4 26B-A4B and
+/// packed Flash-Next `mq4-xts`; Björn approved the flip by family (HIPF-1016
+/// D1). Every other family (Qwen4-35B-A3B included) keeps its own loop until
+/// its lane gate passes.
+fn auto_runs_engine(
+    gemma4: bool,
+    qwen4: Option<&hipfire_arch_qwen4::config::Qwen4Profile>,
+) -> bool {
+    gemma4 || qwen4.is_some_and(|p| p.is_flash_next())
 }
 
 /// Decide the newly loaded model's loop ([`select_auto_loop`]), configure
@@ -1119,6 +1129,28 @@ impl<F, E: Emit + ?Sized> Emit for Both<'_, F, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_runs_engine_only_for_gemma4_and_qwen4_flash_next() {
+        use hipfire_arch_qwen4::config::{
+            Qwen4EquationSource, Qwen4Profile as P, Qwen4SyntheticProfile,
+        };
+        for p in [P::FlashNext, P::FlashNextArOnly, P::FlashNextStockMtp] {
+            assert!(auto_runs_engine(false, Some(&p)), "{p:?}");
+        }
+        let synthetic = P::Synthetic(Qwen4SyntheticProfile {
+            id: "dev".into(),
+            equation_source: Qwen4EquationSource::PinnedUpstream,
+        });
+        for p in [P::Moe35bA3b, synthetic] {
+            assert!(!auto_runs_engine(false, Some(&p)), "{p:?}");
+        }
+        assert!(auto_runs_engine(true, None), "Gemma 4");
+        assert!(
+            !auto_runs_engine(false, None),
+            "Raon, Inkling-2-Mini and every other family"
+        );
+    }
 
     fn greedy() -> SamplerConfig {
         SamplerConfig {

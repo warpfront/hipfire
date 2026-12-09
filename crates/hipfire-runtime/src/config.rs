@@ -590,15 +590,25 @@ pub struct RuntimeConfig {
 }
 
 static CONFIG: OnceLock<RuntimeConfig> = OnceLock::new();
+/// The `auto` decision of the last load. A failed load can leave the decision
+/// of a model that is not loaded; no reader runs without a model, and the
+/// next load decides again.
 static ENGINE_LOOP_AUTO: AtomicBool = AtomicBool::new(false);
 
 /// Whether allowlisted routes run on the shared engine loop for the loaded
 /// model: `engine` / `legacy` as configured, `auto` as the last
 /// [`set_engine_loop_auto`] decided (`false` before any load).
 pub fn engine_loop() -> bool {
-    get()
-        .engine_loop
-        .unwrap_or_else(|| ENGINE_LOOP_AUTO.load(Ordering::Relaxed))
+    get().effective_engine_loop()
+}
+
+impl RuntimeConfig {
+    /// [`engine_loop`] for this config: an explicit `engine` / `legacy` wins
+    /// over the `auto` decision.
+    pub fn effective_engine_loop(&self) -> bool {
+        self.engine_loop
+            .unwrap_or_else(|| ENGINE_LOOP_AUTO.load(Ordering::Relaxed))
+    }
 }
 
 /// The `auto` decision for the model the daemon loads: whether its family
@@ -984,6 +994,35 @@ mod tests {
                 expected,
                 "unexpected emulation parse for {raw:?}"
             );
+        }
+    }
+
+    #[test]
+    fn engine_loop_parses_auto_legacy_engine_and_explicit_values_win_over_auto() {
+        let parse = |raw: Option<&str>| {
+            RuntimeConfig::from_lookup(|name| {
+                (name == "HIPFIRE_ENGINE_LOOP")
+                    .then(|| raw.map(str::to_owned))
+                    .flatten()
+            })
+        };
+        let (unset, auto, legacy, engine) = (
+            parse(None),
+            parse(Some("auto")),
+            parse(Some("legacy")),
+            parse(Some("engine")),
+        );
+        assert_eq!(unset.engine_loop, None);
+        assert_eq!(auto.engine_loop, None);
+        assert_eq!(legacy.engine_loop, Some(false));
+        assert_eq!(engine.engine_loop, Some(true));
+        // The only test that writes the `auto` decision, so no other test races it.
+        for decided in [true, false] {
+            super::set_engine_loop_auto(decided);
+            assert_eq!(auto.effective_engine_loop(), decided);
+            assert_eq!(unset.effective_engine_loop(), decided);
+            assert!(!legacy.effective_engine_loop());
+            assert!(engine.effective_engine_loop());
         }
     }
 
