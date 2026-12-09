@@ -3,9 +3,12 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Byte oracle and event timing of the fused E256/top-8 router + grouped scatter launch
-//! (`Gpu::moe_route_scatter_k8_wave`, symbol `moe_route_scatter_k8_wave`, exact gfx1201,
-//! 1..=8 rows: the Qwen4 35B-A3B verify window) against the two-launch incumbent chain
-//! `Gpu::moe_router_softmax_topk_k8_multirow_prefill` + `Gpu::moe_scatter_fused_k8`.
+//! (`Gpu::moe_route_scatter_k8_wave`, symbol `moe_route_scatter_k8_wave`, exact gfx1201;
+//! `Gpu::moe_route_scatter_k8_wave64_exact`, symbol `moe_route_scatter_k8_wave64_exact`, exact
+//! gfx1151; 1..=8 rows: the Qwen4 35B-A3B verify window) against the incumbent chain of the arch:
+//! `Gpu::moe_router_softmax_topk_k8_multirow_prefill` + `Gpu::moe_scatter_fused_k8` on gfx1201,
+//! one `Gpu::moe_router_softmax_topk_k8_wave64_exact` launch per row + `Gpu::moe_scatter_fused_k8`
+//! on gfx1151.
 //!
 //! Per rows 1..=8 x norm {false, true} x input variant x seed, on identical logits and
 //! sentinel-filled outputs: `topk_idx`, `topk_w`, `expert_token_counts`, `expert_offsets`,
@@ -160,9 +163,26 @@ fn download(gpu: &Gpu, b: &Buffers) -> Tables {
     }
 }
 
+/// The incumbent router of the arch: the wave-per-row multirow router on exact gfx1201, one
+/// `moe_router_softmax_topk_k8_wave64_exact` launch per row on exact gfx1151 (what the verify
+/// window launches there).
+fn router_chain(gpu: &mut Gpu, logits: &GpuTensor, b: &Buffers, rows: usize, norm: bool) {
+    if gpu.arch == "gfx1151" {
+        for r in 0..rows {
+            let l = logits.sub_offset(r * N_EXP, N_EXP);
+            let i = b.idx.sub_offset(r * TOP_K, TOP_K);
+            let w = b.w.sub_offset(r * TOP_K, TOP_K);
+            gpu.moe_router_softmax_topk_k8_wave64_exact(&l, &i, &w, N_EXP, norm)
+                .expect("wave64 exact router");
+        }
+    } else {
+        gpu.moe_router_softmax_topk_k8_multirow_prefill(logits, &b.idx, &b.w, N_EXP, norm, rows)
+            .expect("multirow router");
+    }
+}
+
 fn chain(gpu: &mut Gpu, logits: &GpuTensor, b: &Buffers, rows: usize, m_total_max: usize) {
-    gpu.moe_router_softmax_topk_k8_multirow_prefill(logits, &b.idx, &b.w, N_EXP, true, rows)
-        .expect("multirow router");
+    router_chain(gpu, logits, b, rows, true);
     scatter(gpu, b, rows, m_total_max);
 }
 
@@ -190,8 +210,7 @@ fn chain_norm(
     norm: bool,
     m_total_max: usize,
 ) {
-    gpu.moe_router_softmax_topk_k8_multirow_prefill(logits, &b.idx, &b.w, N_EXP, norm, rows)
-        .expect("multirow router");
+    router_chain(gpu, logits, b, rows, norm);
     scatter(gpu, b, rows, m_total_max);
 }
 
@@ -203,24 +222,29 @@ fn fused(
     norm: bool,
     m_total_max: usize,
 ) {
-    let launched = gpu
-        .moe_route_scatter_k8_wave(
-            logits,
-            &b.idx,
-            &b.w,
-            rows,
-            norm,
-            &b.counts,
-            &b.offsets,
-            &b.sorted,
-            &b.tiles,
-            &b.inverse,
-            N_EXP,
-            TOP_K,
-            m_total_max,
-            BLOCK_M,
-        )
-        .expect("fused launch");
+    let launch = if gpu.arch == "gfx1151" {
+        Gpu::moe_route_scatter_k8_wave64_exact
+    } else {
+        Gpu::moe_route_scatter_k8_wave
+    };
+    let launched = launch(
+        gpu,
+        logits,
+        &b.idx,
+        &b.w,
+        rows,
+        norm,
+        &b.counts,
+        &b.offsets,
+        &b.sorted,
+        &b.tiles,
+        &b.inverse,
+        N_EXP,
+        TOP_K,
+        m_total_max,
+        BLOCK_M,
+    )
+    .expect("fused launch");
     assert!(launched, "fused launch not admitted at rows={rows}");
 }
 
@@ -326,9 +350,9 @@ fn time_us(gpu: &mut Gpu, run: &mut dyn FnMut(&mut Gpu)) -> f64 {
 
 fn main() {
     let mut gpu = Gpu::init().expect("GPU init");
-    if gpu.arch != "gfx1201" {
+    if gpu.arch != "gfx1201" && gpu.arch != "gfx1151" {
         eprintln!(
-            "REJECT: moe_route_scatter_k8_oracle needs exact gfx1201, got {}",
+            "REJECT: moe_route_scatter_k8_oracle needs exact gfx1201 or gfx1151, got {}",
             gpu.arch
         );
         std::process::exit(2);

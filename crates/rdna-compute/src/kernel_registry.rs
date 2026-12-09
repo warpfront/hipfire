@@ -5163,6 +5163,21 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 ]
             );
         }
+        // The 35B-A3B verify window's few-row router + scatter on exact gfx1151: every row's wave64
+        // exact router (as a device function) and the scatter in one launch, so it compiles before
+        // ready, not inside the first verify window.
+        if is_gfx1151 {
+            add!(
+                "moe_route_scatter_k8_wave64_exact",
+                kernels::moe_route_scatter_k8_wave64_exact_src(),
+                [
+                    // The module is the wave64 exact router text (as a device function), the scatter
+                    // body and the fused entry.
+                    "moe_route_scatter_k8_wave64_exact",
+                    "moe_scatter_fused_k8"
+                ]
+            );
+        }
         if arch == "gfx1201" {
             add!(
                 "moe_scatter_stable_k8",
@@ -11102,6 +11117,45 @@ mod tests {
                 MODULE
             ]
         );
+        for arch in ["gfx1100", "gfx1201"] {
+            assert!(
+                !entries(arch, "")
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.module == MODULE),
+                "{arch}"
+            );
+        }
+    }
+
+    /// The exact-gfx1151 verify window's fused wave64 router + scatter is inventoried on gfx1151
+    /// only, and its source is the shipped wave64 exact router with exactly two edits (the kernel
+    /// header became a device function, the lane index became wave-relative) followed by the
+    /// scatter and the fused entry: undoing the two edits gives the shipped router text back as the
+    /// module's prefix, so the router bytes are the incumbent's by construction.
+    #[test]
+    fn gfx1151_inventories_the_wave64_exact_route_scatter_over_the_incumbent_router_text() {
+        const MODULE: &str = "moe_route_scatter_k8_wave64_exact";
+        let fused = kernels::moe_route_scatter_k8_wave64_exact_src();
+        let gfx1151 = entries("gfx1151", "").unwrap();
+        let matches: Vec<_> = gfx1151.iter().filter(|e| e.module == MODULE).collect();
+        assert_eq!(matches.len(), 1, "registered exactly once on gfx1151");
+        assert_eq!(matches[0].source, fused);
+        assert_eq!(matches[0].symbols, [MODULE, "moe_scatter_fused_k8"]);
+        let restored = fused
+            .replacen(
+                "__device__ __forceinline__ void moe_router_k8_wave64_exact_body(\n",
+                "extern \"C\" __launch_bounds__(64, 4)\n__global__ void HIPFIRE_ROUTER_EXACT_KERNEL(\n",
+                1,
+            )
+            .replacen(
+                "const int lane = threadIdx.x & 63;",
+                "const int lane = threadIdx.x;",
+                1,
+            );
+        assert!(restored.starts_with(kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC));
+        assert!(fused.contains("// HIPFIRE_COMPILER_FLAGS: -mwavefrontsize64\n"));
+        assert!(fused.contains(kernels::QWEN4_MOE_SCATTER_FUSED_K8_SRC));
         for arch in ["gfx1100", "gfx1201"] {
             assert!(
                 !entries(arch, "")

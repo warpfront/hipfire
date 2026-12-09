@@ -4550,6 +4550,64 @@ pub fn moe_route_scatter_k8_wave_bf16rt_src() -> &'static str {
     });
     &SRC
 }
+/// Header of the one-row kernel in [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC`] that
+/// [`moe_route_scatter_k8_wave64_exact_src`] turns into the device function
+/// `moe_router_k8_wave64_exact_body`.
+const MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER: &str = concat!(
+    "extern \"C\" __launch_bounds__(64, 4)\n",
+    "__global__ void HIPFIRE_ROUTER_EXACT_KERNEL(\n",
+);
+/// The kernel's lane index line (with the declaration after it, which makes it unique: the shared
+/// SwiGLU rotation device function carries the same `lane` line); in the fused launch a wave is
+/// one of eight in the workgroup, so the lane is wave-relative.
+const MOE_ROUTER_WAVE64_EXACT_LANE_LINE: &str =
+    "    const int lane = threadIdx.x;\n    float prob[ROUTER_EXACT_PER_LANE];\n";
+/// Fused Qwen4 E256/top-8 router + grouped scatter in one single-CTA launch (exact gfx1151,
+/// 1..=8 rows; the 35B-A3B verify window). The module is
+/// [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC`] with ONLY the header of its kernel rewritten to
+/// the device function `moe_router_k8_wave64_exact_body` and its `lane` line made wave-relative
+/// (`threadIdx.x & 63`; the body text is the incumbent kernel's, so the router bytes are the
+/// incumbent's by construction, one row per wave64), then the scatter body of
+/// [`QWEN4_MOE_SCATTER_FUSED_K8_SRC`] (the text gfx1151 launches for `moe_scatter_fused_k8`) and
+/// the fused entry `moe_route_scatter_k8_wave64_exact`, which runs one after the other behind a
+/// workgroup barrier; no arithmetic is new.
+pub fn moe_route_scatter_k8_wave64_exact_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let router = MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC;
+        assert_eq!(
+            router
+                .matches(MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER)
+                .count(),
+            1,
+            "the wave64 exact router kernel header drifted from the source"
+        );
+        assert_eq!(
+            router.matches(MOE_ROUTER_WAVE64_EXACT_LANE_LINE).count(),
+            1,
+            "the wave64 exact router lane line drifted from the source"
+        );
+        let router = router
+            .replacen(
+                MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER,
+                "__device__ __forceinline__ void moe_router_k8_wave64_exact_body(\n",
+                1,
+            )
+            .replacen(
+                MOE_ROUTER_WAVE64_EXACT_LANE_LINE,
+                "    const int lane = threadIdx.x & 63;\n    float prob[ROUTER_EXACT_PER_LANE];\n",
+                1,
+            );
+        let mut src = router;
+        src.push('\n');
+        src.push_str(QWEN4_MOE_SCATTER_FUSED_K8_SRC);
+        src.push('\n');
+        src.push_str(include_str!(
+            "../../../kernels/src/moe_route_scatter_k8_wave64_exact.gfx1151.hip"
+        ));
+        src
+    });
+    &SRC
+}
 /// Opt-in Qwen4 symmetric IU4 MoE route (fn-moe-sym, gfx1151 and gfx1201),
 /// separately named modules; no incumbent module is extended.
 /// gfx1151 hipcc GEMMs (byte-oracle anchors, not launched by the route) and the gfx1151

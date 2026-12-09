@@ -2963,32 +2963,68 @@ pub(super) fn produce_prefill_route<'a>(
                                 super::router_observer::RouterScoresAfterRoute::Logits,
                                 false,
                             );
+                            // Exact gfx1151, 1..=8 rows: every row's router and the grouped
+                            // scatter in ONE launch when the route stage offered it and the
+                            // launcher admits the call (wave64 `w` runs the very body of the
+                            // one-row kernel on row `w`); else one router launch per row.
+                            let fused = match fuse_scatter.as_ref() {
+                                Some(fuse) => gpu
+                                    .moe_route_scatter_k8_wave64_exact(
+                                        scores,
+                                        topk_indices,
+                                        params.topk_weights,
+                                        params.batch_size,
+                                        normalize,
+                                        params.expert_token_counts,
+                                        params.expert_offsets,
+                                        params.sorted_slot_index,
+                                        params.expert_tile_ids,
+                                        params.inverse_perm,
+                                        params.n_exp,
+                                        params.k_top,
+                                        fuse.grouped_rows,
+                                        crate::families::moe::MOE_GROUPED_BLOCK_M,
+                                    )
+                                    .map(|launched| {
+                                        if launched {
+                                            fuse.launched.set(true);
+                                        }
+                                        launched
+                                    }),
+                                None => Ok(false),
+                            };
                             let mut r_res = Ok(());
-                            for r in 0..params.batch_size {
-                                let s_row = super::slice_moe_f32_view(
-                                    scores,
-                                    r * params.n_exp,
-                                    params.n_exp,
-                                );
-                                let i_row = super::slice_moe_i32_view(
-                                    topk_indices,
-                                    r * params.k_top,
-                                    params.k_top,
-                                );
-                                let w_row = super::slice_moe_f32_view(
-                                    params.topk_weights,
-                                    r * params.k_top,
-                                    params.k_top,
-                                );
-                                if let Err(e) = gpu.moe_router_softmax_topk_k8_wave64_exact(
-                                    &s_row,
-                                    &i_row,
-                                    &w_row,
-                                    params.n_exp,
-                                    normalize,
-                                ) {
-                                    r_res = Err(e);
-                                    break;
+                            match fused {
+                                Ok(true) => {}
+                                Err(e) => r_res = Err(e),
+                                Ok(false) => {
+                                    for r in 0..params.batch_size {
+                                        let s_row = super::slice_moe_f32_view(
+                                            scores,
+                                            r * params.n_exp,
+                                            params.n_exp,
+                                        );
+                                        let i_row = super::slice_moe_i32_view(
+                                            topk_indices,
+                                            r * params.k_top,
+                                            params.k_top,
+                                        );
+                                        let w_row = super::slice_moe_f32_view(
+                                            params.topk_weights,
+                                            r * params.k_top,
+                                            params.k_top,
+                                        );
+                                        if let Err(e) = gpu.moe_router_softmax_topk_k8_wave64_exact(
+                                            &s_row,
+                                            &i_row,
+                                            &w_row,
+                                            params.n_exp,
+                                            normalize,
+                                        ) {
+                                            r_res = Err(e);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             r_res

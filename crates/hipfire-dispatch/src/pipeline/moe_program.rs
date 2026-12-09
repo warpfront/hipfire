@@ -1730,7 +1730,8 @@ impl<'a> SealedMoeOp<'a> {
                 // routed stage is the plain `prefill_scatter_stage` (not a sealed-grouped route,
                 // no router policy mask) and the stage's own refusals would not fire; the
                 // router branch of `produce_prefill_route` takes the fused launch when it is the
-                // multi-row wave router, else the scatter stage runs unchanged.
+                // multi-row wave router (exact gfx1201) or the exact-gfx1151 few-row wave64
+                // router, else the scatter stage runs unchanged.
                 let fuse = match fuse {
                     Some(fuse) => Some(fuse),
                     None => (self.state.route_scatter_allowed.get()
@@ -1741,11 +1742,15 @@ impl<'a> SealedMoeOp<'a> {
                         && params
                             .route_policy
                             .map_or(true, |policy| policy.expert_keep_mask == 0)
-                        && gpu.moe_route_scatter_k8_admitted(
+                        && (gpu.moe_route_scatter_k8_admitted(
                             params.batch_size,
                             params.n_exp,
                             params.k_top,
-                        )
+                        ) || gpu.moe_route_scatter_k8_w64_admitted(
+                            params.batch_size,
+                            params.n_exp,
+                            params.k_top,
+                        ))
                         && super::reject_fp8_moe(&params.dtypes).is_ok()
                         && super::check_qt53_prefill_fallback(params).is_ok())
                     .then_some(super::sealed_moe::RouteScatterFuse {

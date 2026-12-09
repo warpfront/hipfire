@@ -1413,7 +1413,10 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
     // Fused E256/top-8 router + grouped scatter (`moe_route_scatter_k8_wave`: logits, topk_idx,
     // topk_w, n_rows, norm_topk, the five scatter tables, m_total_max, block_m). topk_idx is
     // written by the router phase and re-read by the scatter phase of the same launch: a write.
-    if kernel == "moe_route_scatter_k8_wave" || kernel == "moe_route_scatter_k8_wave_bf16rt" {
+    if kernel == "moe_route_scatter_k8_wave"
+        || kernel == "moe_route_scatter_k8_wave_bf16rt"
+        || kernel == "moe_route_scatter_k8_wave64_exact"
+    {
         return Some(vec![
             read(0),
             write(8),
@@ -2411,7 +2414,10 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
         return Some(112);
     }
     // 3 ptr + n_rows, norm_topk (32 B), 5 ptr (72 B), m_total_max, block_m: 80 B.
-    if kernel == "moe_route_scatter_k8_wave" || kernel == "moe_route_scatter_k8_wave_bf16rt" {
+    if kernel == "moe_route_scatter_k8_wave"
+        || kernel == "moe_route_scatter_k8_wave_bf16rt"
+        || kernel == "moe_route_scatter_k8_wave64_exact"
+    {
         return Some(80);
     }
     if kernel == "moe_router_softmax_topk_k8_wave64"
@@ -11228,6 +11234,7 @@ mod tests {
         for kernel in [
             "moe_route_scatter_k8_wave",
             "moe_route_scatter_k8_wave_bf16rt",
+            "moe_route_scatter_k8_wave64_exact",
         ] {
             assert_eq!(expected_kernarg_bytes(kernel), Some(b.len()));
             let modes: Vec<_> = pointer_effects(kernel)
