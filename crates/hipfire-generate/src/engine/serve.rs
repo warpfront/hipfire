@@ -300,7 +300,9 @@ impl Wire {
         }
     }
 
-    /// After the client committed: store the turn for reuse (ChatML only).
+    /// After the client committed: store the turn for reuse (ChatML only; not
+    /// LLaMA's `relative_pos` wire, whose history renders from text, see
+    /// [`super::plain::render_llama_prompt`]).
     fn commit_turn(&self, tokenizer: &Tokenizer, streamed: &[u32], cache: &mut AsstTurnCache) {
         if let Wire::ChatMl {
             started_in_think,
@@ -309,6 +311,7 @@ impl Wire {
             max_think_tokens,
             eos,
             stream,
+            relative_pos: false,
             ..
         } = self
         {
@@ -589,6 +592,7 @@ impl Driver {
             GenerationRoute::DotsOcr => {
                 super::plain::render_dots_request(m, &req).map(|ids| (ids, false))
             }
+            GenerationRoute::LlamaAr => super::plain::render_llama_request(m, &req),
             _ => crate::fn_batch::render_request(m, &req),
         };
         let (prompt, started_in_think) = match rendered {

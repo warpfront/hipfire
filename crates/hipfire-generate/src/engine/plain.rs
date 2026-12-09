@@ -518,6 +518,155 @@ pub fn try_run_dots_text_engine(
     }
 }
 
+/// A LLaMA lane request's prompt ([`render_llama_prompt`]) and whether
+/// generation starts inside a think block, or its refusal and wire class.
+pub fn render_llama_request(
+    m: &LoadedModel,
+    req: &hipfire_engine::scheduler::BatchPendingRequest,
+) -> Result<(Vec<u32>, bool), (String, &'static str)> {
+    if req.max_tokens == 0 {
+        return Err(("max_tokens must be > 0".to_string(), "validation"));
+    }
+    let msg = &req.original_msg;
+    let prompt = hipfire_runtime::tokenizer::maybe_normalize_prompt(
+        msg.get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Hello"),
+    );
+    let history = hipfire_engine::prompt::parse_generate_messages(msg)
+        .map_err(|e| (format!("invalid messages field: {e}"), "validation"))?;
+    let tools = msg
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+        .map(|a| a.as_slice());
+    let raw_effort = msg
+        .get("reasoning_effort")
+        .or_else(|| msg.get("thinking_mode"))
+        .and_then(|v| v.as_str());
+    let (enabled, effort) = hipfire_engine::prompt::qwen_jinja_reasoning(
+        msg.get("thinking_enabled").and_then(|v| v.as_bool()),
+        raw_effort,
+        req.max_think_tokens,
+    );
+    render_llama_prompt(
+        m,
+        &prompt,
+        msg.get("system").and_then(|v| v.as_str()),
+        history.as_deref(),
+        tools,
+        req.assistant_prefix,
+        enabled,
+        effort.as_deref(),
+    )
+    .map_err(|e| (e, "validation"))
+}
+
+/// The prompt of a LLaMA request on the engine loop (singleton and lanes) and
+/// whether generation starts inside a think block. History turns render from
+/// their text, never as a splice of generated ids from `asst_turn_cache`: a
+/// stopped Qwen3 turn's ids hold an empty think block and the EOS that its text
+/// does not, so a splice gave turn 2 another prompt than a cold daemon. A chat
+/// template that fails to render falls back to the plain frame, unless the
+/// request set a reasoning effort (`Err`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_llama_prompt(
+    m: &LoadedModel,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    messages_history: Option<&[Message]>,
+    tools: Option<&[serde_json::Value]>,
+    assistant_prefix: AssistantPrefix,
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<(Vec<u32>, bool), String> {
+    let tokenizer = m.tokenizer.as_ref().ok_or("llama engine: no tokenizer")?;
+    let q_tokens = tokenizer.encode(prompt);
+    let plain = || {
+        ChatFrame {
+            tokenizer,
+            system: system_prompt,
+            user: "",
+            assistant_prefix,
+            raw: false,
+        }
+        .build_with_user_tokens(&q_tokens)
+    };
+    let opens_think = matches!(assistant_prefix, AssistantPrefix::OpenThink);
+    let Some(template) = m.chat_template.as_ref() else {
+        let tokens = match messages_history {
+            Some(history) => hipfire_runtime::prompt_frame::build_cached_history(
+                tokenizer,
+                system_prompt,
+                history,
+                &q_tokens,
+                assistant_prefix,
+                crate::qwen::qwen_history_tool_render(&m.model_path),
+                |_| None,
+            ),
+            None => plain(),
+        };
+        return Ok((tokens, opens_think));
+    };
+    let frame = JinjaChatFrame {
+        tokenizer,
+        template,
+        system: system_prompt,
+        user: prompt,
+        enable_thinking,
+        bos_token: None,
+        reasoning_strength: None,
+        reasoning_effort,
+    };
+    let render_result = if tools.is_some() || messages_history.is_some() {
+        let synthesized: Vec<Message>;
+        let slice: &[Message] = match messages_history {
+            Some(h) => h,
+            None => {
+                let mut v = Vec::new();
+                if let Some(sys) = system_prompt {
+                    v.push(Message {
+                        role: Role::System,
+                        content: sys.to_string(),
+                        reasoning_content: None,
+                        name: None,
+                        rendered_name: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_plan: String::new(),
+                    });
+                }
+                v.push(Message {
+                    role: Role::User,
+                    content: prompt.to_string(),
+                    reasoning_content: None,
+                    name: None,
+                    rendered_name: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_plan: String::new(),
+                });
+                synthesized = v;
+                &synthesized
+            }
+        };
+        frame.render_messages(slice, tools, None)
+    } else {
+        frame.render()
+    };
+    match render_result {
+        Ok(rendered) => Ok((
+            tokenizer.encode(&rendered),
+            hipfire_engine::emit::render_tail_opens_think(&rendered),
+        )),
+        Err(e) if reasoning_effort.is_some() => Err(format!("jinja render: {e}")),
+        Err(e) => {
+            eprintln!("[daemon] jinja render failed ({e}) — falling back to Plain");
+            Ok((plain(), opens_think))
+        }
+    }
+}
+
 /// Run a LLaMA AR request (arch 0 or arch 1) on the engine loop when enabled.
 /// Returns `true` if served or refused, or `false` to fall through to legacy.
 #[allow(clippy::too_many_arguments)]
@@ -543,114 +692,25 @@ pub fn try_run_llama_engine(
     if !super::runs_on_engine(GenerationRoute::LlamaAr) || m.llama().is_none() {
         return false;
     }
-    let Some(tokenizer) = m.tokenizer.as_ref() else {
+    if m.tokenizer.is_none() {
         return false;
-    };
-    let q_tokens = tokenizer.encode(prompt);
-    let mut started_in_think = matches!(assistant_prefix, AssistantPrefix::OpenThink);
-    let cold_tokens = if let Some(template) = m.chat_template.as_ref() {
-        let frame = JinjaChatFrame {
-            tokenizer,
-            template,
-            system: system_prompt,
-            user: prompt,
-            enable_thinking,
-            bos_token: None,
-            reasoning_strength: None,
-            reasoning_effort,
-        };
-        let render_result = if tools.is_some() || messages_history.is_some() {
-            let synthesized: Vec<Message>;
-            let slice: &[Message] = match messages_history {
-                Some(h) => h,
-                None => {
-                    let mut v = Vec::new();
-                    if let Some(sys) = system_prompt {
-                        v.push(Message {
-                            role: Role::System,
-                            content: sys.to_string(),
-                            reasoning_content: None,
-                            name: None,
-                            rendered_name: None,
-                            tool_calls: Vec::new(),
-                            tool_call_id: None,
-                            tool_plan: String::new(),
-                        });
-                    }
-                    v.push(Message {
-                        role: Role::User,
-                        content: prompt.to_string(),
-                        reasoning_content: None,
-                        name: None,
-                        rendered_name: None,
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                        tool_plan: String::new(),
-                    });
-                    synthesized = v;
-                    &synthesized
-                }
-            };
-            frame.render_messages(slice, tools, None)
-        } else {
-            frame.render()
-        };
-        match render_result {
-            Ok(rendered) => {
-                started_in_think = hipfire_engine::emit::render_tail_opens_think(&rendered);
-                tokenizer.encode(&rendered)
-            }
-            Err(e) => {
-                if reasoning_effort.is_some() {
-                    emit_active_attempt_error(
-                        stdout,
-                        Some(id),
-                        &format!("jinja render: {e}"),
-                        "validation",
-                        false,
-                        false,
-                    );
-                    let _ = stdout.flush();
-                    return true;
-                }
-                eprintln!("[daemon] jinja render failed ({e}) — falling back to Plain");
-                ChatFrame {
-                    tokenizer,
-                    system: system_prompt,
-                    user: "",
-                    assistant_prefix,
-                    raw: false,
-                }
-                .build_with_user_tokens(&q_tokens)
-            }
+    }
+    let (prompt_tokens, started_in_think) = match render_llama_prompt(
+        m,
+        prompt,
+        system_prompt,
+        messages_history,
+        tools,
+        assistant_prefix,
+        enable_thinking,
+        reasoning_effort,
+    ) {
+        Ok(rendered) => rendered,
+        Err(message) => {
+            emit_active_attempt_error(stdout, Some(id), &message, "validation", false, false);
+            let _ = stdout.flush();
+            return true;
         }
-    } else {
-        ChatFrame {
-            tokenizer,
-            system: system_prompt,
-            user: "",
-            assistant_prefix,
-            raw: false,
-        }
-        .build_with_user_tokens(&q_tokens)
-    };
-    // History turns render from their text, never as a splice of the generated
-    // ids: a stopped Qwen3 turn's ids hold an empty think block and the EOS that
-    // the text does not, so a splice gave turn 2 another prompt than a cold
-    // daemon. A chat template renders the whole history (`cold_tokens`).
-    let prompt_tokens = match messages_history {
-        Some(history) if m.chat_template.is_none() => {
-            hipfire_runtime::prompt_frame::build_cached_history(
-                m.tokenizer.as_ref().unwrap(),
-                system_prompt,
-                history,
-                &q_tokens,
-                assistant_prefix,
-                crate::qwen::qwen_history_tool_render(&m.model_path),
-                |_| None,
-            )
-        }
-        _ => cold_tokens,
     };
     if prompt_tokens.is_empty() {
         emit_active_attempt_error(
