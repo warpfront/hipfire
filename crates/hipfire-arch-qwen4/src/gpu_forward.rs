@@ -11648,13 +11648,25 @@ impl DonorLoan {
 /// (lane-rows PM, router `_fast`, MoE down r4) out of the tapes;
 /// `HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP` sets the positions between a key's two
 /// calibration recordings (default 1).
-/// Any parsed knob, even one that can never admit a key (`ROWS=9`, `ROWS=1`, or
-/// a GPU that is not exact gfx1151 or gfx1201), latches the recorded QSA reference for
-/// every decode tile: that is the keys-armed eager reference the evidence
-/// compares against.
-/// ponytail: developer knob; HIPF-298 owns the default and the pre-warm.
-fn qwen4_verify_tapes_from_env() -> Option<rdna_compute::retained_keys::RetainedKeys> {
-    let spec = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROWS").ok()?;
+/// With the knob unset, exact gfx1201 and exact gfx1151 arm rows 2..=8: measured
+/// against the knob off, greedy text and tau byte-identical, R9700 MTP mean5 169 to
+/// 197 tok/s (x1.16) and DFlash x1.06, Halo MTP +8.9%. Every other arch keeps the
+/// keys off. An explicit value wins; `off`, `0` or an empty value disarms the keys
+/// and does not latch the recorded QSA reference (today's pre-default behavior).
+/// Any other parsed value, even one that can never admit a key (`ROWS=9`, `ROWS=1`,
+/// or a GPU that is not exact gfx1151 or gfx1201), latches the recorded QSA
+/// reference for every decode tile: that is the keys-armed eager reference the
+/// evidence compares against.
+fn qwen4_verify_tape_rows(spec: Option<&str>, arch: &str) -> Option<Vec<usize>> {
+    let spec = match spec {
+        Some(spec) => spec,
+        None if matches!(arch, "gfx1201" | "gfx1151") => "2-8",
+        None => return None,
+    };
+    let spec = spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("off") || spec == "0" {
+        return None;
+    }
     let mut rows = Vec::new();
     for part in spec.split(',') {
         let (lo, hi) = part.split_once('-').unwrap_or((part, part));
@@ -11668,6 +11680,12 @@ fn qwen4_verify_tapes_from_env() -> Option<rdna_compute::retained_keys::Retained
             }
         }
     }
+    Some(rows)
+}
+
+fn qwen4_verify_tapes_from_env(arch: &str) -> Option<rdna_compute::retained_keys::RetainedKeys> {
+    let spec = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROWS").ok();
+    let rows = qwen4_verify_tape_rows(spec.as_deref(), arch)?;
     let routes = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROUTES")
         .map_or(true, |value| value != "0");
     let cal_gap = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP")
@@ -14381,7 +14399,7 @@ impl Qwen4GpuForward {
             retained_tapes: Vec::new(),
             borrow_class_rows,
             borrow_runtimes_active: false,
-            verify_tape: qwen4_verify_tapes_from_env(),
+            verify_tape: qwen4_verify_tapes_from_env(&gpu.arch),
             verify_tape_active: false,
             #[cfg(feature = "lab")]
             lab_verify_tape_paused: false,
@@ -21997,6 +22015,28 @@ mod verify_capture_kind_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verify_tape_default_rows_by_arch() {
+        let all: Vec<usize> = (2..=8).collect();
+        for (spec, arch, want) in [
+            (None, "gfx1201", Some(all.clone())),
+            (None, "gfx1151", Some(all.clone())),
+            (None, "gfx1100", None),
+            (Some("2-8"), "gfx1201", Some(all.clone())),
+            (Some("3,5"), "gfx1100", Some(vec![3, 5])),
+            (Some("4-6"), "gfx1151", Some(vec![4, 5, 6])),
+            (Some("off"), "gfx1201", None),
+            (Some("0"), "gfx1151", None),
+            (Some(""), "gfx1201", None),
+        ] {
+            assert_eq!(
+                super::qwen4_verify_tape_rows(spec, arch),
+                want,
+                "{spec:?} {arch}"
+            );
+        }
+    }
+
     /// A decode/verify forward seals open GDN streams at the top of `forward_chunk_inner`,
     /// before every route it hands off to (EP reserve / tail, expert cache, the tile whose scoped
     /// body arms the replay recorder), so no recorded body contains the one-time seal (pinned on
