@@ -7649,8 +7649,9 @@ mod tests {
 
     /// The decode copies of the Qwen4-35B-A3B (40 layers) are charged exactly where the forward
     /// builds them (`qwen4_decode_q8_copies`, a whole single-scope model) and nowhere else: on
-    /// gfx1151 all seven per layer (2 HC down + 2 HC up + shared gate / up / down) as Q8_0, on
-    /// gfx1201 those seven plus the router and the shared-expert selector as Q8G256; not on gfx1100, not for Flash-Next off gfx1151, not
+    /// gfx1151 and gfx1201 all nine per layer (2 HC down + 2 HC up + shared gate / up / down +
+    /// router + shared-expert selector) as Q8G256; not on gfx1100, not for Flash-Next off gfx1151
+    /// (Flash-Next on gfx1151 builds its own seven Q8_0 copies, not charged here), not
     /// for a band. The expectation is written from the checkpoint's geometry (hidden 2048, HC
     /// wide 4 x 2048, lowrank 256, shared intermediate 512), never from the function under test.
     #[test]
@@ -7679,7 +7680,7 @@ mod tests {
         assert_eq!(hc, 356_515_840);
         // The shared expert's three Q8G256 copies of one layer: 3 * 512 * 2048 / 32 * 34 bytes.
         assert_eq!(full - hc, 133_693_440);
-        // gfx1201 adds the router [256, 2048] and the selector [1, 2048] per layer.
+        // gfx1201 and gfx1151 add the router [256, 2048] and the selector [1, 2048] per layer.
         let g1201 = full + layers as u64 * (q8(256, 2048) + q8(1, 2048));
         assert_eq!(g1201, 512_578_560);
         let caps =
@@ -7688,7 +7689,7 @@ mod tests {
             decode_q8_charge_at(profile, &caps(arch), &manifest.weights, layers, None).unwrap()
         };
         for (arch, kind, expected) in [
-            ("gfx1151", DecodeCopyKind::Q8Full, full),
+            ("gfx1151", DecodeCopyKind::Q8g, g1201),
             ("gfx1201", DecodeCopyKind::Q8g, g1201),
         ] {
             assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), expected, "{arch}");
@@ -7771,7 +7772,12 @@ mod tests {
                 layers,
                 Some(384),
             ),
-            Ok(layers as u64 * (4 * q8(256, 8192) + 2 * q8(384, 2048) + q8(2048, 384)))
+            Ok(layers as u64
+                * (4 * q8(256, 8192)
+                    + 2 * q8(384, 2048)
+                    + q8(2048, 384)
+                    + q8(256, 2048)
+                    + q8(1, 2048)))
         );
         // The allocations the census mirrors are `Gpu::quantize_bf16_q8_0`'s and
         // `Gpu::quantize_bf16_q8g256`'s.

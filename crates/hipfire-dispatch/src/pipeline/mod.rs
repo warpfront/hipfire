@@ -4249,7 +4249,7 @@ pub(super) fn natural_f16_shared_x(
 }
 
 /// The Q8G256 counterpart of [`natural_few_row_gate_side_x4`]: the Qwen4-35B-A3B verify at
-/// 2..=[`rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS`] route rows (exact gfx1201) whose
+/// 2..=[`rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS`] route rows (exact gfx1201 / gfx1151) whose
 /// router, selector and shared gate/up are all the Q8G256 decode copies projects the four as ONE
 /// four-part `gemv_q8g_multi` launch in the shared gate/up stage, as the one-row decode does (each
 /// output row bitwise its own single-matrix launch's); the router stage then leaves its projection
@@ -4260,7 +4260,7 @@ pub(super) fn q8g_few_row_gate_side(
 ) -> bool {
     let router = &p.prelude.router;
     let rows = gpu.route_rows(p.batch_size);
-    gpu.arch_caps.is_gfx1201()
+    (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151())
         && (2..=rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&rows)
         && rows == p.batch_size
         && p.x_norm_batch.dtype == DType::F32
@@ -4654,7 +4654,7 @@ pub(super) fn prefill_shared_gate_up_stage(
             &shared.weights.up,
         );
         if q8g_few_row_gate_side(gpu, p) {
-            // Exact gfx1201, 2..=8 route rows, every member a Q8G256 decode copy: the router (its
+            // Exact gfx1201 / gfx1151, 2..=8 route rows, every member a Q8G256 decode copy: the router (its
             // stage left the projection to this launch), the selector and the shared gate/up are
             // ONE four-part launch, as the one-row decode runs them.
             let router = &p.prelude.router;
@@ -4674,7 +4674,7 @@ pub(super) fn prefill_shared_gate_up_stage(
             && Gpu::gemv_q8g_multi_admits(gate.m, gate.k, n)
             && gpu.route_rows(n) <= gpu.few_row_limit()
         {
-            // The Q8G256 decode copies (exact gfx1201) of the shared gate and up read the same
+            // The Q8G256 decode copies (exact gfx1201 / gfx1151) of the shared gate and up read the same
             // rows: one launch, each output row bitwise the one-row launch's. A Q8G256 selector
             // rides it; a BF16 one keeps its own projection.
             let q8g_selector = selector.dtype == DType::Q8G256;
@@ -5591,7 +5591,7 @@ fn decode_gate_side_stage(
             let bf16_shared = shared_gate_w.dtype == DType::BF16;
             let q8g_shared = shared_gate_w.dtype == DType::Q8G256;
             if p.router.dtype == DType::Q8G256 {
-                // The Q8G256 router and selector (exact gfx1201) with the shared gate and up: the
+                // The Q8G256 router and selector (exact gfx1201 / gfx1151) with the shared gate and up: the
                 // four projections of the natural activation in one launch, each output row
                 // bitwise the one-row Q8G256 GEMV's.
                 if !q8g_shared
@@ -5662,7 +5662,7 @@ fn decode_gate_side_stage(
                     p.router.k,
                 ))?;
                 if q8g_shared {
-                    // The Q8G256 decode copies (exact gfx1201): the shared gate and up in one
+                    // The Q8G256 decode copies (exact gfx1201 / gfx1151): the shared gate and up in one
                     // launch, each row bitwise the one-row Q8G256 GEMV's.
                     if shared_gate_w.m != shared_up_w.m
                         || !Gpu::gemv_q8g_multi_admits(shared_gate_w.m, shared_gate_w.k, 1)
@@ -6091,7 +6091,7 @@ fn decode_shared_down_stage(
             static GEMV_QT44_QT53_SHARED_DOWN: LazyLock<GemvFamily> =
                 LazyLock::new(GemvFamily::new);
             if shared_down_w.dtype == DType::Q8G256 {
-                // The Q8G256 decode copy (exact gfx1201): the GEMV folded into the residual by
+                // The Q8G256 decode copy (exact gfx1201 / gfx1151): the GEMV folded into the residual by
                 // the same BF16 scaled add, one launch, bitwise the GEMV + `bf16_scaled_add`.
                 if !p.recipe.bf16_round_trip()
                     || shared_down_w.awq_scale.is_some()

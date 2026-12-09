@@ -1221,7 +1221,7 @@ fn project_rotated(
         }
         return Ok(());
     }
-    // The Q8G256 decode copy (the Qwen4-35B-A3B HC mixers on gfx1201): one launch for the
+    // The Q8G256 decode copy (the Qwen4-35B-A3B HC mixers on gfx1201 / gfx1151): one launch for the
     // `1..=few_row_limit` route rows of a decode or verify forward (groups of eight past eight),
     // each output row bitwise the rows == 1 launch on that activation row.
     if weight.dtype == DType::Q8G256 {

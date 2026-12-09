@@ -1543,11 +1543,11 @@ pub(crate) const DECODE_Q8_BASE_SLOTS: usize = 7;
 /// Which decode copies a forward builds ([`qwen4_decode_q8_copies`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeCopyKind {
-    /// The first [`DECODE_Q8_BASE_SLOTS`] sources as `Q8_0` (gfx1151).
+    /// The first [`DECODE_Q8_BASE_SLOTS`] sources as `Q8_0` (Flash-Next on gfx1151).
     Q8Full,
     /// All [`DECODE_Q8_PER_LAYER`] sources as `Q8G256` ([`rdna_compute::gemv_q8g`]): the four HC
     /// mixers, the shared expert's gate, up and down, the router and the shared-expert selector
-    /// (exact gfx1201).
+    /// (exact gfx1201 and gfx1151).
     Q8g,
 }
 
@@ -1568,12 +1568,11 @@ impl DecodeCopyKind {
 ///
 /// - Flash-Next: gfx1151 only, all seven as `Q8_0` (the packed non-stock recipe additionally
 ///   gates the sources at the build site, and a band refuses the copies there).
-/// - Qwen4-35B-A3B on gfx1151: the same seven `Q8_0` copies, over a whole single-scope model; a
-///   pipeline-parallel band builds none (it neither errors nor charges).
-/// - Qwen4-35B-A3B on gfx1201: the four HC mixers, the shared expert's gate, up and down, the
-///   router and the shared-expert selector as `Q8G256` (the Q8_0 kernels lose to the BF16 ones
-///   there: one byte load per lane per block), over a whole single-scope model and no
-///   expert-parallel load (the lane routes admit BF16 HC mixers and shared experts on gfx1201).
+/// - Qwen4-35B-A3B on gfx1151 and gfx1201: the four HC mixers, the shared expert's gate, up and
+///   down, the router and the shared-expert selector as `Q8G256` (the Q8_0 kernels lose to the
+///   BF16 ones on gfx1201: one byte load per lane per block; on gfx1151 the Q8G256 copies replace
+///   the Q8_0 ones and add the router and selector), over a whole single-scope model and no
+///   expert-parallel load (the lane routes admit BF16 HC mixers and shared experts there).
 ///
 /// Every other profile or architecture (gfx1100 included) builds none. The build site still
 /// requires every source to be BF16 with `k % 32 == 0` (`k % 256 == 0` for `Q8G256`).
@@ -1582,9 +1581,9 @@ pub(crate) fn qwen4_decode_q8_copies(
     caps: &rdna_compute::arch_caps::ArchCaps,
     single_scope: bool,
 ) -> Option<DecodeCopyKind> {
-    if caps.is_gfx1151() && (profile.is_flash_next() || (profile.is_moe_35b() && single_scope)) {
+    if caps.is_gfx1151() && profile.is_flash_next() {
         Some(DecodeCopyKind::Q8Full)
-    } else if caps.is_gfx1201()
+    } else if (caps.is_gfx1201() || caps.is_gfx1151())
         && profile.is_moe_35b()
         && single_scope
         && !hipfire_config::topology::qwen4_ep().is_ok_and(|ep| ep >= 2)
@@ -11791,8 +11790,8 @@ pub struct Qwen4GpuForward {
     pub(crate) ep: Option<Qwen4ForwardEp>,
     /// `DECODE_Q8_PER_LAYER` slots per layer [HC attn down, attn up, mlp down, mlp
     /// up, shared gate, up, down, router, selector]: BF16 matrices requantized for single-token forwards and the
-    /// few-row verify ([`qwen4_decode_q8_copies`]: all seven as Q8_0 for Flash-Next and the
-    /// Qwen4-35B-A3B on gfx1151; all seven as Q8G256 for the Qwen4-35B-A3B on gfx1201). Batch-1
+    /// few-row verify ([`qwen4_decode_q8_copies`]: all seven as Q8_0 for Flash-Next on gfx1151;
+    /// all nine as Q8G256 for the Qwen4-35B-A3B on gfx1201 and gfx1151). Batch-1
     /// decode streams every weight
     /// once per token, and these are ~1.7 GB of it on Flash-Next; Q8_0 halves that at a
     /// decode KLD inside the noise band (Flash-Next: HC 0.0743 -> 0.0754, shared +0.0007

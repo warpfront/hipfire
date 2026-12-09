@@ -1509,7 +1509,7 @@ impl<'a> SealedMoeOp<'a> {
                             )
                         }
                     }
-                    // The exact gfx1201 Q8G256 router decode copy: the few-row launch of the verify
+                    // The exact gfx1201 / gfx1151 Q8G256 router decode copy: the few-row launch of the verify
                     // scope, each row bitwise the one-row launch's. At 2..=8 rows with the selector
                     // and the shared gate/up Q8G256 too, the shared gate/up stage projects all four
                     // in one launch and this stage leaves its projection to it.
