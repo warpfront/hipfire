@@ -7,5 +7,7 @@
   the exact 35B routed geometry (hidden 2048, 512 intermediate, top-8, qt53 down,
   one row, shared expert added after the combine). Its output is bit-identical to
   the launch chain it replaces; speed is pending measurement. The A3B kernel
-  entry and its code object are unchanged. The BF16 arm is opt-in behind
-  `HIPFIRE_QWEN4_MOE_NINEPATH=1` (default off); the F32 A3B arm is unchanged.
+  entry and its code object are unchanged. The BF16 arm is default-on on exact
+  gfx1201 (beta parity; the PR #1309 review measured AR −3% / MTP −5% decode
+  from gating it there) and opt-in behind `HIPFIRE_QWEN4_MOE_NINEPATH=1` on
+  gfx1100/gfx1151; the F32 A3B arm is unchanged.

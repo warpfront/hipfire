@@ -216,8 +216,8 @@ fn down_last_combine_allowed(
 /// chain's BF16 storage boundaries and leaves `out` unrounded: that is exact only
 /// when the shared-expert add follows the routed fold (`shared_after_combine`,
 /// natural shared layout, not skipped). gfx1100/gfx1151 are admitted for the twin
-/// where the kernel launcher admits wave32. The BF16 arm is additionally gated on
-/// the `HIPFIRE_QWEN4_MOE_NINEPATH` opt-in (default off); the F32 arm is unchanged.
+/// where the kernel launcher admits wave32. The BF16 arm is additionally
+/// gated by [`ninepath_bf16rt_gate_ok`]; the F32 arm is unchanged.
 #[allow(clippy::too_many_arguments)]
 fn ninepath_mq4g128v2_arch_recipe_ok(
     is_gfx1201: bool,
@@ -237,6 +237,15 @@ fn ninepath_mq4g128v2_arch_recipe_ok(
         && shared_after_combine
         && natural_shared
         && !skip_shared
+}
+
+/// Whether the BF16 `_bf16rt` twin may ride past the opt-in gate: the F32 arm
+/// is never gated; on exact gfx1201 the twin is the beta default (PR #1309
+/// review: gating it there cost AR −3% / MTP −5% decode, output unchanged),
+/// and elsewhere (gfx1100/gfx1151) it stays behind
+/// `HIPFIRE_QWEN4_MOE_NINEPATH=1`.
+fn ninepath_bf16rt_gate_ok(bf16_round_trip: bool, opted_in: bool, is_gfx1201: bool) -> bool {
+    !bf16_round_trip || opted_in || is_gfx1201
 }
 
 /// Static decode choices resolved while sealing, before the call is published.
@@ -4303,7 +4312,9 @@ pub(super) fn select_decode(
     // (the kernel is exact-shaped: down_k 512, down_m % 16 == 0). Under the
     // BF16 recipe the same flag selects the `_bf16rt` twin (see
     // `ninepath_mq4g128v2_arch_recipe_ok`; `decode_down_stage` picks the entry),
-    // behind the HIPFIRE_QWEN4_MOE_NINEPATH opt-in (default off).
+    // default-on on exact gfx1201 (beta parity, PR #1309 review) and opt-in
+    // behind `HIPFIRE_QWEN4_MOE_NINEPATH` elsewhere; see
+    // `ninepath_bf16rt_gate_ok`.
     static QWEN4_MOE_NINEPATH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let qwen4_moe_ninepath = *QWEN4_MOE_NINEPATH.get_or_init(|| {
         hipfire_config::developer_var("HIPFIRE_QWEN4_MOE_NINEPATH").as_deref() == Ok("1")
@@ -4320,7 +4331,11 @@ pub(super) fn select_decode(
             params.skip_shared,
             params.hidden,
         )
-        && (!params.recipe.bf16_round_trip() || qwen4_moe_ninepath)
+        && ninepath_bf16rt_gate_ok(
+            params.recipe.bf16_round_trip(),
+            qwen4_moe_ninepath,
+            ctx.arch.is_gfx1201(),
+        )
         && params.routed_down_k == 512
         && params.routed_down_m % 16 == 0
         && params.dtypes.routed_gate_up == rdna_compute::DType::MQ4G256V2
@@ -6716,6 +6731,12 @@ mod tests {
             assert!(!ok(a, b, c, true, true, true, true, 2048));
         }
         assert!(!ok(false, false, false, true, true, true, false, 2048));
+        // BF16 twin opt-in gate: F32 never gated; exact gfx1201 default-on
+        // (beta parity, PR #1309); gfx1100/gfx1151 need the knob.
+        assert!(ninepath_bf16rt_gate_ok(false, false, false));
+        assert!(ninepath_bf16rt_gate_ok(true, false, true));
+        assert!(ninepath_bf16rt_gate_ok(true, true, false));
+        assert!(!ninepath_bf16rt_gate_ok(true, false, false));
     }
 
     /// The 35B HC row fold is built for the top-8 / hidden 2048 / routed width 512 plan only, and
