@@ -10,6 +10,9 @@
 #   1) Speed gate (~30s): prefill/decode tok/s must stay within tolerance
 #      of the committed ground-floor baselines. Failure = perf regression.
 #
+# The GPU gates (speed, serve-loop, qwen2 reset, agentic, pp) are skipped on a box
+# that has ~/.halo-gpu.lock (HIPF-1073). HIPFIRE_PRECOMMIT_GPU=1|0 overrides.
+#
 # Path-gated heavy gates (only fire when the matching feature is touched):
 #
 # Do NOT bypass with --no-verify unless you have a plan to fix in the same
@@ -144,6 +147,21 @@ if echo "$CHANGED" | grep -qE 'crates/rdna-compute/src/dispatch\.rs'; then
         exit 1
     fi
     echo
+fi
+
+# ── GPU gates: serve-loop, qwen2 reset, agentic, pp, speed (everything below) ──
+# They run GPU processes under /tmp/hipfire-gpu.lock (scripts/gpu-lock.sh), not
+# under ~/.halo-gpu.lock. A box that has ~/.halo-gpu.lock queues every GPU command
+# through halo-gpu-run, so there the hook skips them: a plain `git commit` must not
+# use the GPU outside that queue (HIPF-1073). Run them on demand with
+# `halo-gpu-run … -- env HIPFIRE_PRECOMMIT_GPU=1 git commit …`.
+# HIPFIRE_PRECOMMIT_GPU=1 forces the gates on, =0 forces them off.
+GPU_GATES_DEFAULT=1
+if [ -e "$HOME/.halo-gpu.lock" ]; then GPU_GATES_DEFAULT=0; fi
+if [ "${HIPFIRE_PRECOMMIT_GPU:-$GPU_GATES_DEFAULT}" != 1 ]; then
+    echo "=== GPU gates skipped (HIPFIRE_PRECOMMIT_GPU=${HIPFIRE_PRECOMMIT_GPU:-unset; ~/.halo-gpu.lock present}) ===" >&2
+    echo "Run them under the GPU queue: HIPFIRE_PRECOMMIT_GPU=1 git commit ..." >&2
+    exit 0
 fi
 
 # ── Multi-request serve OUTPUT gate (issue #462) ─────────────────────────

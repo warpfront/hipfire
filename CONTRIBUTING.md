@@ -80,6 +80,11 @@ first load. See
 `core.hooksPath=.githooks` and makes the local pre-commit hook
 executable.
 
+The hook skips its GPU gates (speed, serve-loop, qwen2 reset, agentic, pp) on a
+box that has `~/.halo-gpu.lock`, where all GPU commands go through a queue
+(`halo-gpu-run`). Set `HIPFIRE_PRECOMMIT_GPU=1` to run them, or
+`HIPFIRE_PRECOMMIT_GPU=0` to skip them on any box.
+
 Generated files are never hand-edited: `cargo xtask regen` rebuilds them
 from the tree. The mechanical half of each crate map is not committed at
 all: it is written to the git-ignored `crates/<name>/map.generated.md` (a
