@@ -6802,8 +6802,7 @@ fn launch_tui(paths: &Paths, arguments: &[String]) -> Result<()> {
             installed.is_file().then_some(installed)
         })
         .or_else(|| {
-            let workspace =
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/hipfire-tui");
+            let workspace = build_checkout()?.join("target/release/hipfire-tui");
             workspace.is_file().then_some(workspace)
         })
         .or_else(|| find_on_path("hipfire-tui"))
@@ -8880,24 +8879,38 @@ fn profile_command(paths: &Paths, args: ProfileArgs) -> Result<()> {
     Ok(())
 }
 
+/// Checkout root of an executable at `<checkout>/target/<profile>/<exe>`.
+fn checkout_of(exe: &Path) -> Option<&Path> {
+    let target = exe.parent()?.parent()?;
+    if target.file_name()? != "target" {
+        return None;
+    }
+    target.parent()
+}
+
+/// Checkout that built the running binary, found at run time: `env!("CARGO_MANIFEST_DIR")`
+/// would embed the build path and make the binary's md5 depend on the checkout location.
+fn build_checkout() -> Option<PathBuf> {
+    checkout_of(&env::current_exe().ok()?).map(Path::to_path_buf)
+}
+
 fn version_command(paths: &Paths, output: OutputArgs) -> Result<()> {
     let installed = paths.root.join("src");
     let (source_kind, source) = if installed.join("Cargo.toml").is_file() {
-        ("managed", installed)
+        ("managed", Some(installed))
     } else {
-        (
-            "build checkout",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
-        )
+        build_checkout().map_or(("unknown", None), |path| ("build checkout", Some(path)))
     };
-    let source = fs::canonicalize(&source).unwrap_or(source);
-    let source_commit = git_output(&source, &["rev-parse", "--verify", "HEAD"]).ok();
-    let source_ref = git_output(&source, &["describe", "--tags", "--exact-match", "HEAD"])
-        .ok()
-        .or_else(|| git_output(&source, &["symbolic-ref", "--short", "HEAD"]).ok());
-    let source_dirty = git_output(&source, &["status", "--porcelain"])
-        .ok()
-        .map(|status| !status.is_empty());
+    let source = source.map(|path| fs::canonicalize(&path).unwrap_or(path));
+    let git = |args: &[&str]| {
+        source
+            .as_deref()
+            .and_then(|path| git_output(path, args).ok())
+    };
+    let source_commit = git(&["rev-parse", "--verify", "HEAD"]);
+    let source_ref = git(&["describe", "--tags", "--exact-match", "HEAD"])
+        .or_else(|| git(&["symbolic-ref", "--short", "HEAD"]));
+    let source_dirty = git(&["status", "--porcelain"]).map(|status| !status.is_empty());
     let source_matches_build = source_commit
         .as_deref()
         .filter(|_| BUILD_COMMIT != "unknown")
@@ -8949,7 +8962,13 @@ fn version_command(paths: &Paths, output: OutputArgs) -> Result<()> {
         }
     );
     println!("  build target: {BUILD_TARGET}");
-    println!("  source:       {source_kind} {}", source.display());
+    println!(
+        "  source:       {source_kind}{}",
+        source
+            .as_deref()
+            .map(|path| format!(" {}", path.display()))
+            .unwrap_or_default()
+    );
     println!(
         "  source ref:   {}",
         source_ref.as_deref().unwrap_or("unknown")
@@ -9051,7 +9070,12 @@ fn update_command(paths: &Paths, args: UpdateArgs) -> Result<()> {
                 paths.root.join("src").display()
             );
         }
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+        build_checkout().ok_or_else(|| {
+            anyhow!(
+                "this binary does not run from a build checkout's target/ directory; \
+                 update it with git or install a managed copy"
+            )
+        })?
     };
     let repo = fs::canonicalize(&repo).unwrap_or(repo);
     let current_branch = git_output(&repo, &["symbolic-ref", "--short", "HEAD"]).ok();
@@ -9973,12 +9997,11 @@ fn find_workspace_binary(paths: &Paths, name: &str) -> Option<PathBuf> {
         name.to_owned()
     };
     [
-        paths.root.join("bin").join(&exe),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/release")
-            .join(&exe),
+        Some(paths.root.join("bin").join(&exe)),
+        build_checkout().map(|checkout| checkout.join("target/release").join(&exe)),
     ]
     .into_iter()
+    .flatten()
     .find(|path| path.is_file())
     .or_else(|| find_on_path(&exe))
 }
@@ -10514,8 +10537,13 @@ pub(crate) fn find_daemon(paths: &Paths) -> Option<PathBuf> {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
-    find_daemon_in(paths, exe_dir.as_deref(), &workspace, cfg!(windows))
+    let workspace = build_checkout().map(|checkout| checkout.join("target"));
+    find_daemon_in(
+        paths,
+        exe_dir.as_deref(),
+        workspace.as_deref(),
+        cfg!(windows),
+    )
 }
 
 /// Daemon binary name candidates, most preferred first.
@@ -10541,7 +10569,7 @@ fn daemon_bin_names(windows: bool) -> &'static [&'static str] {
 fn find_daemon_in(
     paths: &Paths,
     exe_dir: Option<&std::path::Path>,
-    workspace: &std::path::Path,
+    workspace: Option<&std::path::Path>,
     windows: bool,
 ) -> Option<PathBuf> {
     let mut candidates = Vec::new();
@@ -10550,8 +10578,10 @@ fn find_daemon_in(
             candidates.push(dir.join(name));
         }
         candidates.push(paths.root.join("bin").join(name));
-        candidates.push(workspace.join("release").join(name));
-        candidates.push(workspace.join("debug").join(name));
+        if let Some(workspace) = workspace {
+            candidates.push(workspace.join("release").join(name));
+            candidates.push(workspace.join("debug").join(name));
+        }
     }
     candidates.into_iter().find(|path| path.is_file())
 }
@@ -12285,7 +12315,7 @@ mod tests {
         let workspace = paths.root.join("target");
         fs::create_dir_all(&workspace).unwrap();
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, true),
+            find_daemon_in(&paths, None, Some(&workspace), true),
             Some(bin.join("daemon.exe"))
         );
         fs::remove_dir_all(&paths.root).unwrap();
@@ -12301,7 +12331,7 @@ mod tests {
         let workspace = paths.root.join("target");
         fs::create_dir_all(&workspace).unwrap();
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, true),
+            find_daemon_in(&paths, None, Some(&workspace), true),
             Some(bin.join("daemon"))
         );
         fs::remove_dir_all(&paths.root).unwrap();
@@ -12319,7 +12349,7 @@ mod tests {
         fs::create_dir_all(workspace.join("release")).unwrap();
         fs::write(workspace.join("release").join("daemon.exe"), b"dev").unwrap();
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, true),
+            find_daemon_in(&paths, None, Some(&workspace), true),
             Some(bin.join("daemon.exe"))
         );
         fs::remove_dir_all(&paths.root).unwrap();
@@ -12334,7 +12364,7 @@ mod tests {
         fs::write(release.join("daemon"), b"").unwrap();
         let workspace = paths.root.join("target");
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, false),
+            find_daemon_in(&paths, None, Some(&workspace), false),
             Some(release.join("daemon"))
         );
         fs::remove_dir_all(&paths.root).unwrap();
@@ -12356,24 +12386,47 @@ mod tests {
         let workspace = paths.root.join("target");
         fs::create_dir_all(&workspace).unwrap();
         assert_eq!(
-            find_daemon_in(&paths, Some(&archive), &workspace, false),
+            find_daemon_in(&paths, Some(&archive), Some(&workspace), false),
             Some(archive.join("daemon"))
         );
         assert_eq!(
-            find_daemon_in(&paths, Some(&archive), &workspace, true),
+            find_daemon_in(&paths, Some(&archive), Some(&workspace), true),
             Some(archive.join("daemon.exe"))
         );
         // No sibling daemon: falls through to the hipfire home.
         let empty = paths.root.join("elsewhere");
         fs::create_dir_all(&empty).unwrap();
         assert_eq!(
-            find_daemon_in(&paths, Some(&empty), &workspace, false),
+            find_daemon_in(&paths, Some(&empty), Some(&workspace), false),
             Some(bin.join("daemon"))
         );
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, false),
+            find_daemon_in(&paths, None, Some(&workspace), false),
             Some(bin.join("daemon"))
         );
+        fs::remove_dir_all(&paths.root).unwrap();
+    }
+
+    #[test]
+    fn checkout_of_needs_a_target_profile_dir() {
+        assert_eq!(
+            checkout_of(Path::new("/w/hipfire/target/release/hipfire")),
+            Some(Path::new("/w/hipfire"))
+        );
+        assert_eq!(
+            checkout_of(Path::new("/w/hipfire/target/debug/hipfire")),
+            Some(Path::new("/w/hipfire"))
+        );
+        assert_eq!(checkout_of(Path::new("/home/u/.hipfire/bin/hipfire")), None);
+    }
+
+    #[test]
+    fn find_daemon_skips_the_source_tree_without_a_build_checkout() {
+        let paths = test_paths("daemon-no-checkout");
+        let release = paths.root.join("target").join("release");
+        fs::create_dir_all(&release).unwrap();
+        fs::write(release.join("daemon"), b"").unwrap();
+        assert_eq!(find_daemon_in(&paths, None, None, false), None);
         fs::remove_dir_all(&paths.root).unwrap();
     }
 
