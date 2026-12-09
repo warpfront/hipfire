@@ -179,6 +179,9 @@ class Daemon:
                     r.update(abort_sent=s["prefill_progress"] is not None,
                              prefill_progress=s["prefill_progress"])
                 out[rid] = r
+                follow = (then or {}).get(rid)
+                if follow and follow[0] not in live:  # it ended before its abort trigger
+                    generate(*follow, None)
         return out
 
     def close(self):
@@ -767,11 +770,15 @@ def miscounted(rows, eos_ids):
     return sorted(k for k, r in rows.items() if isinstance(r, dict) and r.get("type") == "done" and bad(r))
 
 
-def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold=False):
+def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold=False,
+            eos_row=False):
     """Diff two result lists (a = legacy, b = engine). Returns (status, notes);
     notes are [kind, text]; status is diff|unexercised|intended|equal. legacy_cold:
     the legacy loop restarts every turn cold (route key `legacy_cold`), so the
-    multi_turn reuse is judged on the engine arm, as MORE_REUSE."""
+    multi_turn reuse is judged on the engine arm, as MORE_REUSE. eos_row (route
+    key `multi_turn_eos_row`): after a turn that stopped on EOS the legacy loop
+    keeps one more row of the next prompt than the engine (the template's row
+    after the EOS), so the engine reuses exactly one token fewer."""
     notes = []
     more_reuse = {**MORE_REUSE, "multi_turn": 1} if legacy_cold else MORE_REUSE
 
@@ -810,6 +817,12 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
                 note(UNEXERCISED, f"[{i}] the engine reused no prefix")
             if cy > cx and cx + (dx.get("prefill_tokens") or 0) == cy + (dy.get("prefill_tokens") or 0):
                 note(INTENDED, f"[{i}] engine reused {cy} cached tokens, legacy {cx}")
+                dx, dy = ({k: v for k, v in d.items() if k not in PROMPT_SIDE} for d in (dx, dy))
+        if (eos_row and sc == "multi_turn" and i > 0
+                and done_view(a[i - 1]["done"]).get("finish_reason") == "stop"):
+            cx, cy = dx.get("cached_tokens") or 0, dy.get("cached_tokens") or 0
+            if cx == cy + 1 and cx + (dx.get("prefill_tokens") or 0) == cy + (dy.get("prefill_tokens") or 0):
+                note(INTENDED, f"[{i}] engine reused {cy} cached tokens, legacy {cx} (the row after EOS)")
                 dx, dy = ({k: v for k, v in d.items() if k not in PROMPT_SIDE} for d in (dx, dy))
         if sc == "abort_prefill" and i == 0 and x["events"]:
             note(UNEXERCISED, f"abort landed after {len(x['events'])} decode events, not in prefill")
@@ -923,7 +936,7 @@ def judge(res, route, tvd_max, perf=None):
             continue
         status, notes = compare(sc, res["legacy"][sc], res["engine"][sc], route.get("spec_noise", False),
                                 "drafter" in route.get("load", {}), route.get("eos_ids", ()),
-                                route.get("legacy_cold", False))
+                                route.get("legacy_cold", False), route.get("multi_turn_eos_row", False))
         scenarios[sc] = {"status": status, "notes": notes}
     sampled = sampled_checks(res)
     sampled["ok"] = (sampled["legacy_reproducible"] and sampled["engine_reproducible"]
@@ -1126,6 +1139,13 @@ def self_test():
     mw = [mc[0], r("b", cached_tokens=8, prefill_tokens=1)]
     assert st("multi_turn", mc, mw) == "diff"
     assert st("multi_turn", mc, mw, legacy_cold=True) == "intended"
+    # multi_turn_eos_row: after a turn that stopped on EOS, legacy reuses one row more
+    ms = [r("a", cached_tokens=0, prefill_tokens=5, finish_reason="stop"), r("b", cached_tokens=8, prefill_tokens=1)]
+    m1 = [ms[0], r("b", cached_tokens=7, prefill_tokens=2)]
+    assert st("multi_turn", ms, m1) == "diff"
+    assert st("multi_turn", ms, m1, eos_row=True) == "intended"
+    assert st("multi_turn", ms, [ms[0], r("b", cached_tokens=6, prefill_tokens=3)], eos_row=True) == "diff"
+    assert st("multi_turn", mw, [mw[0], r("b", cached_tokens=7, prefill_tokens=2)], eos_row=True) == "diff"
     assert st("multi_turn", mc, mc, legacy_cold=True) == "unexercised"
     assert st("multi_turn", mc, [mc[0], r("b", cached_tokens=8, prefill_tokens=2)], legacy_cold=True) == "diff"
 

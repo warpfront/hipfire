@@ -26,6 +26,7 @@ pub mod chatml;
 pub mod gemma;
 pub mod inkling;
 pub mod mesh;
+pub mod plain;
 pub mod run;
 pub mod sched;
 pub mod serve;
@@ -49,6 +50,11 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::RaonAr,
     crate::ar::GenerationRoute::RaonSpec,
     crate::ar::GenerationRoute::InklingAr,
+    crate::ar::GenerationRoute::LlamaAr,
+    crate::ar::GenerationRoute::LlamaSpec,
+    crate::ar::GenerationRoute::Qwen2Ar,
+    crate::ar::GenerationRoute::Qwen2Spec,
+    crate::ar::GenerationRoute::DotsOcr,
 ];
 
 /// How a request left the route it asked for on the engine loop. Each step is
@@ -280,7 +286,11 @@ fn capabilities(
             }
         } else if matches!(
             spec_route,
-            GenerationRoute::Qwen4Spec | GenerationRoute::RaonSpec
+            GenerationRoute::Qwen4Spec
+                | GenerationRoute::RaonSpec
+                | GenerationRoute::LlamaSpec
+                | GenerationRoute::Qwen2Spec
+                | GenerationRoute::DotsOcr
         ) {
             Ok(())
         } else {

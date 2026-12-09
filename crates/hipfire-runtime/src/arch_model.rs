@@ -195,6 +195,34 @@ pub trait ArchModel: Send + std::any::Any {
         None
     }
 
+    /// Whether every request class admitted to the staged engine lanes keeps
+    /// the singleton's exact row (`serve.batch_exact`). `None` when no engine
+    /// lanes are staged.
+    fn engine_lanes_exact(&self) -> Option<bool> {
+        None
+    }
+
+    /// Stage `n` engine lanes on `gpu` (`serve.vmm_batch` on the engine loop);
+    /// `sampled` admits sampled requests and `drafter` attaches the load's
+    /// speculator when `serve.batch_spec` is on. `None` when this family does
+    /// not stage engine lanes through `ArchModel`.
+    fn stage_engine_lanes(
+        &mut self,
+        _gpu: &mut Gpu,
+        _n: usize,
+        _sampled: bool,
+        _drafter: Option<&mut dyn crate::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        None
+    }
+
+    /// Stage spliced multimodal embeddings (with an image fingerprint for
+    /// multi-turn prefix isolation) for the next engine prefill.
+    fn set_pending_image_prefill(&mut self, _image_hash: u64, _embeds: Vec<f32>) {}
+
+    /// Clear any staged multimodal embeddings after a declined engine run.
+    fn clear_pending_image_prefill(&mut self) {}
+
     /// Whether a pipeline-parallel mesh that the bundle keeps itself is
     /// active (Qwen4 PP). Default `false`, also for a model that owns its
     /// mesh lifecycle ([`Self::owns_mesh_lifecycle`]).

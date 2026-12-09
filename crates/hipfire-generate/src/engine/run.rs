@@ -464,7 +464,10 @@ impl Job<'_> {
             |n, used, cap| {
                 if matches!(
                     route,
-                    GenerationRoute::Qwen4Spec | GenerationRoute::RaonSpec
+                    GenerationRoute::Qwen4Spec
+                        | GenerationRoute::RaonSpec
+                        | GenerationRoute::LlamaSpec
+                        | GenerationRoute::Qwen2Spec
                 ) {
                     // The DFlash handler already fitted the final prompt.
                     n

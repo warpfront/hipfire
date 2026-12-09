@@ -17,7 +17,7 @@
 
 use crate::LlamaBundle;
 use hipfire_runtime::llama::{self, KvCache, PrefillBatchScratch};
-use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTarget};
+use hipfire_runtime::spec::{dense_terminal_repair, SpecAdvance, SpecScratch, SpecTarget};
 use rdna_compute::{Gpu, GpuTensor};
 
 /// LLaMA target-verify scratch: just the per-block batched-forward scratch
@@ -77,6 +77,8 @@ impl SpecTarget for LlamaBundle {
         // forward overwrites KV at the absolute positions it writes.
         if reset {
             self.kv.compact_offset = 0;
+            self.n_tokens = 0;
+            self.live_tokens.clear();
         }
         // DFlash hidden capture: only when the drafter configured extract layers
         // AND the caller passed a sink. The two together form the gate; either
@@ -149,6 +151,7 @@ impl SpecTarget for LlamaBundle {
             };
             r.map_err(|e| format!("{e:?}"))?;
         }
+        self.n_tokens = start_pos + tokens.len();
         // Both forwards leave the final token's logits in scratch.logits. Hand
         // the host row through so Generic DFlash prefill can sample at temp>0
         // without a second D2H.
@@ -304,13 +307,30 @@ impl SpecTarget for LlamaBundle {
         &mut self,
         _gpu: &mut Gpu,
         _block: &[u32],
-        _accept_len: usize,
-        _position: usize,
+        accept_len: usize,
+        position: usize,
         _scratch: &mut dyn SpecScratch,
     ) -> Result<(), String> {
-        // Pure attention: verify's accepted-prefix KV is already correct, and the
-        // rejected tail is overwritten by the next verify. Nothing to rewind.
+        // Pure attention: verify's accepted-prefix KV is already correct;
+        // record the exact committed end so session_commit_live preserves it
+        // for multi-turn KV prefix reuse.
+        self.n_tokens = position + accept_len;
         Ok(())
+    }
+
+    /// A terminal inside the window: its rows are the verify's, keep them.
+    fn repair_committed_prefix(
+        &mut self,
+        _gpu: &mut Gpu,
+        _scratch: &mut dyn SpecScratch,
+        position: usize,
+        replay: &[u32],
+    ) -> Result<bool, String> {
+        let end = dense_terminal_repair(position, replay.len(), self.n_tokens);
+        if let Some(end) = end {
+            self.n_tokens = end;
+        }
+        Ok(end.is_some())
     }
 
     /// Apply the target's lm_head to `n` rows of pre-norm residual hidden states

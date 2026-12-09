@@ -116,6 +116,19 @@ impl ChatMlStream {
         streamed: &mut Vec<u32>,
         token: u32,
     ) -> Result<(Verdict, Vec<u32>), String> {
+        self.emit_with_pos(spec, host, streamed, token, false)
+    }
+
+    /// Like [`Self::emit`]; when `relative_pos` is true, stamps `committed`
+    /// events with decode-relative position `streamed.len() - 1` (legacy LLaMA).
+    pub fn emit_with_pos(
+        &mut self,
+        spec: &ChatMl<'_>,
+        host: &mut Host<'_>,
+        streamed: &mut Vec<u32>,
+        token: u32,
+        relative_pos: bool,
+    ) -> Result<(Verdict, Vec<u32>), String> {
         let elapsed = host.t0.elapsed().as_millis() as u64;
         let tokenizer = host.tokenizer;
         let fed = self.stream_bytes.len();
@@ -141,7 +154,12 @@ impl ChatMlStream {
                         token,
                         QwenArRawCommitDisposition::ClassifiedVisible,
                     );
-                    (position, new_bytes)
+                    let pos = if relative_pos {
+                        streamed.len() - 1
+                    } else {
+                        position
+                    };
+                    (pos, new_bytes)
                 },
                 |position, out| emit_committed_event(out, id, token, position, elapsed),
             )

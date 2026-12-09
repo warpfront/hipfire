@@ -54,6 +54,8 @@ pub mod carrier;
 pub mod cpu_reference;
 /// DSpark qwen3-8B drafter sidecar loader.
 pub mod dspark_body;
+/// G12 engine-loop family and multi-lane decode bindings.
+pub mod engine;
 /// Seeded tiny Q8F16 LLaMA-family HFQM (B2.x) for conformance rows.
 pub mod fixture;
 /// LLaMA-family implementation of the arch-generic speculative-decode seam.

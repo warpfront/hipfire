@@ -124,6 +124,20 @@ pub fn terminal_prefix_replay(window_seed: u32, consumed: &[u32]) -> SmallVec<[u
     replay
 }
 
+/// [`SpecTarget::repair_committed_prefix`] of a pure-attention target, whose
+/// verify already wrote the KV rows of every committed window token: the
+/// repaired end (`position` + `replay` rows) when `replay` fits in the window
+/// the last `commit_prefix` committed (`committed` = its `position +
+/// accept_len`, so `accept_len + 1` rows ran). `None`: nothing to repair.
+pub fn dense_terminal_repair(
+    position: usize,
+    replay_len: usize,
+    committed: usize,
+) -> Option<usize> {
+    let end = position + replay_len;
+    (replay_len > 0 && end <= committed + 1).then_some(end)
+}
+
 /// Outcome of the shared greedy accept-prefix rule ([`accept_greedy_prefix`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GreedyAccept {
@@ -2630,6 +2644,17 @@ impl PldMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_terminal_repair_keeps_only_rows_the_window_ran() {
+        // A window at 10 committed accept_len 3: rows 10..=13 ran.
+        assert_eq!(dense_terminal_repair(10, 2, 13), Some(12));
+        assert_eq!(dense_terminal_repair(10, 4, 13), Some(14));
+        assert_eq!(dense_terminal_repair(10, 5, 13), None);
+        assert_eq!(dense_terminal_repair(10, 0, 13), None);
+        // The state moved on (reset): its committed end sits before the window.
+        assert_eq!(dense_terminal_repair(10, 1, 0), None);
+    }
 
     // Locks the load-bearing loop contract: the daemon advances `position` by
     // `emit.len()`, NOT by `accepted`. For a chain window that accepted 2 of 4

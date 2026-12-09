@@ -1,0 +1,58 @@
+{
+  "name": "qwen25-0.5b-ar",
+  "model": "/home/bjoern/.hipfire/models/qwen25-0.5b-instruct.mq4",
+  "load": {
+    "max_seq": 4096
+  },
+  "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off"
+  },
+  "max_tokens": 64,
+  "expect_engine": true,
+  "chat_system": false,
+  "perf_decode_gain": true,
+  "eos_ids": [
+    151645,
+    151643
+  ],
+  "conc": {
+    "k": "1,2,3,4",
+    "workloads": [
+      "stateless",
+      "multiturn"
+    ],
+    "runs": 2,
+    "arms": [
+      [
+        "legacy",
+        "noslots"
+      ],
+      [
+        "engine",
+        "batch"
+      ]
+    ],
+    "ref": [
+      "legacy",
+      "noslots"
+    ],
+    "target": [
+      "legacy",
+      "noslots"
+    ],
+    "require_overlap": true,
+    "lane_drift": true,
+    "args": [
+      "--num-prompts",
+      "8",
+      "--max-tokens",
+      "128",
+      "--max-seq",
+      "4096",
+      "--spec",
+      "off"
+    ],
+    "lane_drift_max_frac": 0.3
+  },
+  "multi_turn_eos_row": true
+}

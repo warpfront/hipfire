@@ -72,6 +72,7 @@ pub mod arch;
 pub mod arch_model;
 pub mod carrier;
 pub mod dots_ocr;
+pub mod engine;
 pub mod image;
 pub mod rope;
 pub mod spec_impl;
