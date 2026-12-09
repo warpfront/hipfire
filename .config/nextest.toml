@@ -1,0 +1,8 @@
+# cargo-nextest settings for local verification runs (scripts/dev/test-changed.py).
+# CI keeps `cargo test`: it is the full suite and its shards are pinned to it.
+# --no-tests=pass in the script needs 0.9.85; install: cargo install --locked cargo-nextest
+nextest-version = "0.9.85"
+
+[profile.default]
+# A review needs every failure, not the first one (cargo test --no-fail-fast).
+fail-fast = false

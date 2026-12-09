@@ -96,6 +96,10 @@ cargo build --release
 # → target/release/daemon   (from crates/hipfire-daemon/src/main.rs, [[bin]] name = "daemon")
 # No-GPU local check (cargo check + Rust tests + pytest):
 ./scripts/no-gpu-ci.sh
+# Unit tests of the crates a diff touches, of their dependents and of railgun-cert,
+# via cargo-nextest (cargo install --locked cargo-nextest), built with the `ci`
+# profile, GPU hidden; --no-rdeps skips the dependents. The full suite stays in CI:
+./scripts/dev/test-changed.py origin/beta
 # Wire the pre-commit hook once per clone (sets core.hooksPath=.githooks):
 ./scripts/install-hooks.sh
 ```
