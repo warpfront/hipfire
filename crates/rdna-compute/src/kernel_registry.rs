@@ -5127,11 +5127,25 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::MOE_GATE_UP_UNSCATTER_K8_SRC,
             ["moe_gate_up_unscatter_k8"]
         );
+        let is_gfx1151 = arch == "gfx1151";
         add!(
             "moe_scatter_fused_k8",
-            kernels::moe_scatter_fused_k8_src(arch == "gfx1151"),
+            kernels::moe_scatter_fused_k8_src(is_gfx1151),
             ["moe_scatter_fused_k8"]
         );
+        // The 35B-A3B MTP verify route on exact gfx1151 launches the batched K=8 MoE gate/up
+        // GEMV (gemv.rs `gemv_mq4g256v2_moe_gate_up_k8_indexed_batched`, gfx1151 source twin),
+        // so it compiles before ready, not inside the first verify window.
+        if is_gfx1151 {
+            add!(
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
+                kernels::gemv_mq4g256v2_moe_gate_up_k8_indexed_batched_src(true),
+                [
+                    "gemv_mq4g256v2_moe_gate_up_k2560_rows8_indexed_batched",
+                    "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
+                ]
+            );
+        }
         if arch == "gfx1201" {
             add!(
                 "moe_scatter_stable_k8",
@@ -11049,6 +11063,37 @@ mod tests {
         assert!(!gfx1151
             .iter()
             .any(|e| e.module == "qwen4_slab_union_plan_gfx1100"));
+    }
+
+    /// The batched K=8 MoE gate/up GEMV of the 35B-A3B MTP verify route is inventoried on exact
+    /// gfx1151 with the gfx1151 source twin, so it compiles before ready, not in the first verify
+    /// window; the other arches' default inventories stay as they were.
+    #[test]
+    fn gfx1151_inventories_the_batched_k8_gate_up_gemv_with_its_source_twin() {
+        const MODULE: &str = "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched";
+        let gfx1151 = entries("gfx1151", "").unwrap();
+        let matches: Vec<_> = gfx1151.iter().filter(|e| e.module == MODULE).collect();
+        assert_eq!(matches.len(), 1, "registered exactly once on gfx1151");
+        assert_eq!(
+            matches[0].source,
+            kernels::gemv_mq4g256v2_moe_gate_up_k8_indexed_batched_src(true)
+        );
+        assert_eq!(
+            matches[0].symbols,
+            [
+                "gemv_mq4g256v2_moe_gate_up_k2560_rows8_indexed_batched",
+                MODULE
+            ]
+        );
+        for arch in ["gfx1100", "gfx1201"] {
+            assert!(
+                !entries(arch, "")
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.module == MODULE),
+                "{arch}"
+            );
+        }
     }
 
     /// The gfx1100 header checker is the gfx1201 source with exactly its arch guard removed and

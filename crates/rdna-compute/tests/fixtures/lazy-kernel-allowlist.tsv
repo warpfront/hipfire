@@ -879,7 +879,6 @@ module	gemv_mq4g256_lloyd_residual	codec-outside-core-rungs	Dense MQ4G256Lloyd/M
 module	gemv_mq4g256_lloyd_residual_rdna3	codec-outside-core-rungs	Dense MQ4G256Lloyd/MQ4 route absent from admitted core artifact rungs; rdna-compute/src/gemv.rs:1760
 module	gemv_mq4g256_moe_gate_up_k8_indexed_k2816	non-core-family	Non-core family route: Gemma; sandwich.rs:5-17
 module	gemv_mq4g256v2_lloyd	codec-outside-core-rungs	MQ4G256V2Lloyd/MQ4Lloyd route absent from admitted core artifact rungs; docs/QUANTIZATION.md:69
-module	gemv_mq4g256v2_moe_gate_up_k8_indexed_batched	config-opt-in	Requires speculation.mtp=on / --spec mtp; qwen35 auto stays AR; hipfire-dispatch/src/pipeline/mod.rs:5499
 module	gemv_mq4g256v2_multirow_r2_lanes_mq4v2	config-opt-in	Non-default configuration: serve.vmm_batch; hipfire-arch-qwen35/src/forward_slots/vmm/dflash.rs:793
 module	gemv_mq4g256v2_residual_lloyd	codec-outside-core-rungs	MQ4G256V2Lloyd/MQ4Lloyd route absent from admitted core artifact rungs; rdna-compute/src/gemv.rs:12088
 module	gemv_mq4g256v2_residual_lloyd_dualrow	developer-opt-in	Non-default Lloyd (qt52) weights, exact-gfx1100 dual-row decode (other arches keep the single-row twin); rdna-compute/src/gemv.rs:13749
