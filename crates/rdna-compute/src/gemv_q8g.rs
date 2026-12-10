@@ -54,24 +54,30 @@ pub fn q8g256_bytes(m: usize, k: usize) -> Option<usize> {
 }
 
 /// Records per row of the plain rows GEMV kernels (`K = 256 G`): the HC up (`K = 256`), the shared
-/// expert's down (`K = 512`) and its gate / up, the router and the selector (`K = 2048`).
+/// expert's down (`K = 512`) and its gate / up, the router, the selector and the trunk input
+/// projections (`K = 2048`), the trunk output projections (`K = 4096`).
 fn plain_records(k: usize) -> Option<usize> {
     match k {
         256 => Some(1),
         512 => Some(2),
         2048 => Some(8),
+        4096 => Some(16),
         _ => None,
     }
 }
 
-/// Output rows per wave of the plain rows GEMV for `rows` activation rows at `k` (what the
-/// microbench measured fastest: the K = 512 shared down always two weight rows per wave, the HC up
-/// (K = 256) two up to three activation rows and one past them, K = 2048 one, whose two-row tile
-/// spills registers at the narrow row counts). Every tile gives the same bits.
-fn plain_tile(k: usize, rows: usize) -> usize {
+/// Output rows per wave of the plain rows GEMV for `rows` activation rows of an `[m, k]` weight
+/// (what the microbench measured fastest: the K = 512 shared down always two weight rows per wave,
+/// the HC up (K = 256) two up to three activation rows and one past them, the K = 2048 router /
+/// selector / shared gate and up one, whose two-row tile spills registers at the narrow row
+/// counts). The trunk projections ([`trunk_tile`]) follow their own cold-cache sweep. Every tile
+/// gives the same bits.
+fn plain_tile(m: usize, k: usize, rows: usize) -> usize {
     match k {
         512 => 2,
-        Q8G_MULTI_K => 1,
+        Q8G_TRUNK_K_OUT => trunk_tile(m, k, rows),
+        Q8G_MULTI_K if m >= Q8G_TRUNK_MIN_M => trunk_tile(m, k, rows),
+        Q8G_MULTI_K => Q8G_MULTI_TILE,
         _ => {
             if rows <= 3 {
                 2
@@ -79,6 +85,33 @@ fn plain_tile(k: usize, rows: usize) -> usize {
                 1
             }
         }
+    }
+}
+
+/// Output tile of the multi-segment launch and of the short K = 2048 weights (router, selector,
+/// shared gate / up): one weight row per wave.
+const Q8G_MULTI_TILE: usize = 1;
+
+/// K of the trunk output projections (GDN and QSA output, `[2048, 4096]`).
+const Q8G_TRUNK_K_OUT: usize = 4096;
+
+/// Smallest weight height of the K = 2048 trunk input projections (QSA q and GDN qkv
+/// `[8192, 2048]`, GDN z `[4096, 2048]`); the router, selector and shared gate / up are shorter.
+// selector-receipt: receipts/selectors/q8g_trunk_tile.json
+const Q8G_TRUNK_MIN_M: usize = 2048;
+
+/// Output tile of a trunk projection: the cold-cache gfx1201 sweep (rotating >= 320 MiB of copies,
+/// receipts/selectors/q8g_trunk_tile.json). Four or more rows always two weight rows per wave; at
+/// K = 4096 one row per wave for a single activation row, two past it (the chunked x path); at
+/// K = 2048 one row per wave for two and three rows, and for a single row one per wave on the
+/// tall `[8192, 2048]` and two on `[4096, 2048]` (its one-row tile runs at a third of the rate).
+fn trunk_tile(m: usize, k: usize, rows: usize) -> usize {
+    match (k, rows) {
+        (Q8G_TRUNK_K_OUT, 1) => 1,
+        (Q8G_TRUNK_K_OUT, _) => 2,
+        (_, 4..) => 2,
+        (_, 1) if m <= 4096 => 2,
+        _ => 1,
     }
 }
 
@@ -169,6 +202,60 @@ impl Gpu {
         }
     }
 
+    /// Regroup a row-major Q8_0 `[m, k]` weight into a new Q8G256 tensor: the same f16 scales and
+    /// int8 codes, so a GEMV over the copy reads exactly the source's values. `k % 256 == 0`.
+    pub fn repack_q8_0_q8g256(
+        &mut self,
+        weight: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<GpuTensor> {
+        let bytes =
+            q8g256_bytes(m, k).ok_or_else(|| invalid("repack_q8_0_q8g256 needs K % 256 == 0"))?;
+        if weight.dtype != DType::Q8_0 || weight.buf.size() < m * (k / 32) * 34 {
+            return Err(invalid("repack_q8_0_q8g256 needs a Q8_0 [m, k]"));
+        }
+        self.bind_thread()?;
+        self.ensure_kernel(
+            Q8G_MODULE,
+            kernels::QWEN4_GEMV_Q8G_SRC,
+            "repack_q8_0_q8g256",
+        )?;
+        let blocks = (m * k / 32) as i32;
+        let blocks_per_row = (k / 32) as i32;
+        let out = self.alloc_tensor(&[bytes], DType::Q8G256)?;
+        let w_ptr = weight.buf.as_ptr();
+        let o_ptr = out.buf.as_ptr();
+        let mut params: Vec<*mut c_void> = vec![
+            &w_ptr as *const _ as *mut c_void,
+            &o_ptr as *const _ as *mut c_void,
+            &blocks as *const _ as *mut c_void,
+            &blocks_per_row as *const _ as *mut c_void,
+        ];
+        let launched = self.launch_maybe_blob(
+            "repack_q8_0_q8g256",
+            [(blocks as u32).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(w_ptr);
+                b.push_ptr(o_ptr);
+                b.push_i32(blocks);
+                b.push_i32(blocks_per_row);
+                b
+            },
+        );
+        match launched {
+            Ok(()) => Ok(out),
+            Err(error) => {
+                let _ = self.free_tensor(out);
+                Err(error)
+            }
+        }
+    }
+
     fn q8g_check(
         weight: &GpuTensor,
         x: &GpuTensor,
@@ -196,7 +283,7 @@ impl Gpu {
     }
 
     /// `y[r, row] = dot(W[row], x[r])` of a Q8G256 `[m, k]` weight over `rows` (1..=64) activation
-    /// rows, `k` in {256, 512, 2048}: one launch up to eight rows, groups of eight past them.
+    /// rows, `k` in {256, 512, 2048, 4096}: one launch up to eight rows, groups of eight past them.
     /// Row `r` is bitwise the `rows == 1` launch's on `x[r]`.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_q8g_rows(
@@ -215,11 +302,11 @@ impl Gpu {
             for (first, n) in crate::prefill_invariant::few_row_groups(rows) {
                 let xg = x.sub_offset(first * k, n * k);
                 let yg = y.sub_offset(first * m, n * m);
-                self.gemv_q8g_rows_tile(weight, &xg, &yg, m, k, n, plain_tile(k, n))?;
+                self.gemv_q8g_rows_tile(weight, &xg, &yg, m, k, n, plain_tile(m, k, n))?;
             }
             return Ok(());
         }
-        self.gemv_q8g_rows_tile(weight, x, y, m, k, rows, plain_tile(k, rows))
+        self.gemv_q8g_rows_tile(weight, x, y, m, k, rows, plain_tile(m, k, rows))
     }
 
     /// [`Gpu::gemv_q8g_rows`] with an explicit output tile `no` (weight rows per wave, 1 or 2):
@@ -237,8 +324,8 @@ impl Gpu {
     ) -> HipResult<()> {
         Self::q8g_check(weight, x, y, m, k, rows)?;
         let g = plain_records(k)
-            .ok_or_else(|| invalid("Q8G256 rows GEMV needs K in {256, 512, 2048}"))?;
-        if !matches!((g, no), (1 | 2 | 8, 1 | 2)) {
+            .ok_or_else(|| invalid("Q8G256 rows GEMV needs K in {256, 512, 2048, 4096}"))?;
+        if !matches!((g, no), (1 | 2 | 8 | 16, 1 | 2)) {
             return Err(invalid("Q8G256 rows GEMV: no such output tile"));
         }
         self.bind_thread()?;
@@ -390,11 +477,11 @@ impl Gpu {
                     .zip(&ys)
                     .map(|((w, _, m), y)| (*w, y, *m))
                     .collect();
-                self.gemv_q8g_multi_tile(&group, &xg, k, n, plain_tile(k, n))?;
+                self.gemv_q8g_multi_tile(&group, &xg, k, n, Q8G_MULTI_TILE)?;
             }
             return Ok(());
         }
-        self.gemv_q8g_multi_tile(parts, x, k, rows, plain_tile(k, rows))
+        self.gemv_q8g_multi_tile(parts, x, k, rows, Q8G_MULTI_TILE)
     }
 
     /// [`Gpu::gemv_q8g_multi`] with an explicit output tile `no` (weight rows per wave, 1 or 2):
@@ -520,5 +607,184 @@ impl Gpu {
                 b
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serialized GPU handle (see `dispatch.rs`); `None` without a GPU.
+    fn try_gpu() -> Option<(Gpu, std::sync::MutexGuard<'static, ()>)> {
+        let guard = crate::gpu_test::lock();
+        Gpu::init().ok().map(|gpu| (gpu, guard))
+    }
+
+    /// Deterministic Q8_0 bytes of an `[m, k]` weight: per 32 elements an f16 scale and 32 int8
+    /// codes in [-127, 127] (what `quantize_bf16_q8_0` writes).
+    fn q8_0_bytes(m: usize, k: usize, seed: u32) -> Vec<u8> {
+        let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        let mut out = Vec::with_capacity(m * k / 32 * 34);
+        for _ in 0..m * k / 32 {
+            let scale = half::f16::from_f32(0.001 + (next() % 1000) as f32 * 2e-5);
+            out.extend_from_slice(&scale.to_le_bytes());
+            for _ in 0..32 {
+                out.push(((next() % 255) as i32 - 127) as i8 as u8);
+            }
+        }
+        out
+    }
+
+    /// Host reference of the Q8_0 -> Q8G256 regroup: per 256 elements the offset-binary codes
+    /// (q + 128) then the eight f16 scales.
+    fn repack_reference(q8_0: &[u8], m: usize, k: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(q8g256_bytes(m, k).unwrap());
+        for row in 0..m {
+            for g in 0..k / 256 {
+                let block = |b: usize| &q8_0[((row * k / 32) + g * 8 + b) * 34..][..34];
+                for b in 0..8 {
+                    out.extend(block(b)[2..].iter().map(|&q| (q as i8 as i32 + 128) as u8));
+                }
+                for b in 0..8 {
+                    out.extend_from_slice(&block(b)[..2]);
+                }
+            }
+        }
+        out
+    }
+
+    /// The trunk projections' output tile per (shape, activation rows), what the cold-cache sweep
+    /// on gfx1201 measured fastest (receipts/selectors/q8g_trunk_tile.json).
+    #[test]
+    fn trunk_tiles_follow_the_cold_cache_sweep() {
+        for rows in 1..=8 {
+            let k2048_8192 = if rows >= 4 { 2 } else { 1 };
+            let k2048_4096 = if rows == 1 || rows >= 4 { 2 } else { 1 };
+            let k4096_2048 = if rows == 1 { 1 } else { 2 };
+            assert_eq!(
+                plain_tile(8192, 2048, rows),
+                k2048_8192,
+                "[8192, 2048] rows={rows}"
+            );
+            assert_eq!(
+                plain_tile(4096, 2048, rows),
+                k2048_4096,
+                "[4096, 2048] rows={rows}"
+            );
+            assert_eq!(
+                plain_tile(2048, 4096, rows),
+                k4096_2048,
+                "[2048, 4096] rows={rows}"
+            );
+        }
+        // The non-trunk shapes keep their tiles.
+        assert_eq!(plain_tile(512, 2048, 1), 1);
+        assert_eq!(plain_tile(2048, 512, 1), 2);
+        assert_eq!(plain_tile(8192, 256, 1), 2);
+        assert_eq!(plain_tile(8192, 256, 4), 1);
+    }
+
+    #[test]
+    fn rows_gemv_admits_the_k4096_trunk_output_projection() {
+        assert!(Gpu::gemv_q8g_rows_admits(2048, 4096, 1));
+        assert!(Gpu::gemv_q8g_rows_admits(2048, 4096, 8));
+    }
+
+    #[test]
+    fn repack_q8_0_q8g256_is_a_lossless_regroup() {
+        let Some((mut gpu, _guard)) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        for (m, k) in [(3usize, 256usize), (5, 2048), (2, 4096)] {
+            let host = q8_0_bytes(m, k, (m * k) as u32);
+            let mut src = gpu.upload_raw(&host, &[host.len()]).expect("upload");
+            src.dtype = DType::Q8_0;
+            let out = gpu.repack_q8_0_q8g256(&src, m, k).expect("repack");
+            assert_eq!(out.dtype, DType::Q8G256);
+            let mut back = vec![0u8; q8g256_bytes(m, k).unwrap()];
+            gpu.memcpy_dtoh_auto(&mut back, &out.buf).expect("dtoh");
+            assert_eq!(back, repack_reference(&host, m, k), "[{m}, {k}]");
+            gpu.free_tensor(out).ok();
+            gpu.free_tensor(src).ok();
+        }
+    }
+
+    /// The trunk projections a Q8G256 decode copy replaces: the GEMV agrees with the `gemv_q8_0`
+    /// it replaces (same values, different summation order), and row `r` of a multi-row launch is
+    /// bitwise the one-row launch (a verify row equals the decode row).
+    #[test]
+    fn rows_gemv_on_repacked_trunk_shapes_matches_q8_0_and_is_row_exact() {
+        let Some((mut gpu, _guard)) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        for (m, k) in [(8192usize, 2048usize), (4096, 2048), (2048, 4096)] {
+            let host = q8_0_bytes(m, k, 7 + m as u32);
+            let mut q8 = gpu.upload_raw(&host, &[host.len()]).expect("upload");
+            q8.dtype = DType::Q8_0;
+            let w = gpu.repack_q8_0_q8g256(&q8, m, k).expect("repack");
+            let max_rows = Q8G_MAX_ROWS;
+            let xs: Vec<f32> = (0..max_rows * k)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+                .collect();
+            let x = gpu.upload_f32(&xs, &[max_rows, k]).expect("x");
+            // The decode rows: one-row launches, checked against the Q8_0 GEMV they replace.
+            let mut one = Vec::with_capacity(max_rows);
+            for r in 0..max_rows {
+                let xr = x.sub_offset(r * k, k);
+                let y1 = gpu.zeros(&[m], DType::F32).expect("y1");
+                gpu.gemv_q8g_rows(&w, &xr, &y1, m, k, 1)
+                    .expect("one-row launch");
+                let yq = gpu.zeros(&[m], DType::F32).expect("yq");
+                gpu.gemv_q8_0(&q8, &xr, &yq, m, k).expect("q8_0");
+                let (row1, reference) = (
+                    gpu.download_f32(&y1).unwrap(),
+                    gpu.download_f32(&yq).unwrap(),
+                );
+                let scale = reference.iter().fold(0f32, |a, v| a.max(v.abs()));
+                for row in 0..m {
+                    assert!(
+                        (row1[row] - reference[row]).abs() <= 1e-5 * scale,
+                        "[{m}, {k}] row {row}: q8g {} vs q8_0 {}",
+                        row1[row],
+                        reference[row]
+                    );
+                }
+                one.push(row1);
+                for t in [y1, yq] {
+                    gpu.free_tensor(t).ok();
+                }
+            }
+            // The verify rows: every row count and every output tile is bitwise the decode row.
+            for rows in 2..=max_rows {
+                for no in [1usize, 2] {
+                    let y = gpu.zeros(&[rows, m], DType::F32).expect("y");
+                    gpu.gemv_q8g_rows_tile(&w, &x, &y, m, k, rows, no)
+                        .expect("rows launch");
+                    let multi = gpu.download_f32(&y).expect("y");
+                    for r in 0..rows {
+                        let differs = (0..m)
+                            .filter(|&row| multi[r * m + row].to_bits() != one[r][row].to_bits())
+                            .count();
+                        assert_eq!(
+                            differs, 0,
+                            "[{m}, {k}] rows={rows} tile o{no}: x row {r} differs from the one-row \
+                             launch in {differs} outputs"
+                        );
+                    }
+                    gpu.free_tensor(y).ok();
+                }
+            }
+            for t in [w, q8, x] {
+                gpu.free_tensor(t).ok();
+            }
+        }
     }
 }
