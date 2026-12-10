@@ -20,9 +20,12 @@
 
 use hipfire_arch_qwen4::npu_trunk::{
     pack_matrix, pack_shape, pack_shape_with_contract, pack_trunk, pack_trunk_with_contract,
-    Family, FamilyMask, LayerTrunkRefs, MatrixRef, Shape, PANEL_COLS, TRUNK_K,
+    Family, FamilyMask, LayerTrunkRefs, MatrixRef, Shape, FLASH_NEXT, MOE_35B, PANEL_COLS, TRUNK_K,
 };
 use hipfire_runtime::coproc::EpilogueContract;
+use peacemaker_npu::kernels::gemm_core::{Control, Epilogue};
+use peacemaker_npu::kernels::gemm_g80::{design_g80, pack_b_bf16};
+use rdna_compute::DType;
 
 mod oracle {
     //! Lab CPU oracle, see the file header for the source citation.
@@ -294,7 +297,7 @@ fn realistic_group(rng: &mut Rng, rot: usize) -> Group {
 fn check_against_oracle(label: &str, blob: &[u8], m: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
     let dec = decode_mq6(blob, m, k);
     let (w8_ref, ws_ref) = wprep_w8(&dec, m, k);
-    let (w8, ws) = pack_matrix(blob, m, k);
+    let (w8, ws) = pack_matrix(blob, DType::MQ6G256V2, m, k).unwrap();
     assert_eq!(ws.len(), m, "{label}: ws length");
     assert_eq!(w8.len(), m * k, "{label}: w8 length");
     for n in 0..m {
@@ -563,19 +566,19 @@ fn exact_round_ties_even_rows() {
 
 #[test]
 fn edge_shapes_and_invalid_arguments() {
-    let (w8, ws) = pack_matrix(&[], 0, TRUNK_K);
+    let (w8, ws) = pack_matrix(&[], DType::MQ6G256V2, 0, TRUNK_K).unwrap();
     assert!(w8.is_empty() && ws.is_empty(), "m=0 is permitted");
 
     let mut rng = Rng::new(7);
     let good = random_blob_fast(&mut rng, 2, 256);
     let short = good[..good.len() - 1].to_vec();
     assert!(
-        std::panic::catch_unwind(|| pack_matrix(&short, 2, 256)).is_err(),
-        "short blob must panic"
+        pack_matrix(&short, DType::MQ6G256V2, 2, 256).is_err(),
+        "short blob must be rejected"
     );
     assert!(
-        std::panic::catch_unwind(|| pack_matrix(&good, 2, 255)).is_err(),
-        "k not a multiple of 256 must panic"
+        pack_matrix(&good, DType::MQ6G256V2, 2, 255).is_err(),
+        "k not a multiple of 256 must be rejected"
     );
 }
 
@@ -605,7 +608,8 @@ fn refs(d: &ShapeData) -> Vec<MatrixRef<'_>> {
         .iter()
         .map(|(f, m, b)| MatrixRef {
             family: *f,
-            mq6: b,
+            data: b,
+            dtype: DType::MQ6G256V2,
             m: *m,
             k: TRUNK_K,
         })
@@ -641,7 +645,7 @@ fn pack_shape_full_mask_matches_oracle_ws_and_structure() {
         let d = shape_data(shape, 0xface + i as u64);
         let mats = refs(&d);
         let mask = FamilyMask::ALL;
-        let packed = match pack_shape(shape, &mats, mask) {
+        let packed = match pack_shape(&FLASH_NEXT, shape, &mats, mask) {
             Ok(p) => p,
             Err(e) => panic!("{shape:?}: {e}"),
         };
@@ -690,14 +694,22 @@ fn pack_shape_full_mask_matches_oracle_ws_and_structure() {
             "padding columns belong to no projection"
         );
         // Deterministic.
-        let again = pack_shape(shape, &mats, mask).ok().expect("repack");
+        let again = pack_shape(&FLASH_NEXT, shape, &mats, mask)
+            .ok()
+            .expect("repack");
         assert!(
             again.panels == packed.panels && again.ws == packed.ws,
             "{shape:?}: nondeterministic"
         );
         // The explicit contract is the default; scales are the grid15-up decomposition of `ws`.
-        let direct =
-            pack_shape_with_contract(EpilogueContract::Bf16Direct, shape, &mats, mask).unwrap();
+        let direct = pack_shape_with_contract(
+            EpilogueContract::Bf16Direct,
+            &FLASH_NEXT,
+            shape,
+            &mats,
+            mask,
+        )
+        .unwrap();
         assert!(direct.panels == packed.panels && direct.ws == packed.ws);
         assert_eq!(direct.scales.len(), map.padded_cols());
         for (&rounded, &(sm, se)) in direct.ws.iter().zip(&direct.scales) {
@@ -721,11 +733,12 @@ fn pack_shape_single_family_masks_and_validation() {
             // Unselected entries may be omitted.
             let only = vec![MatrixRef {
                 family: all[fi].family,
-                mq6: all[fi].mq6,
+                data: all[fi].data,
+                dtype: all[fi].dtype,
                 m: all[fi].m,
                 k: all[fi].k,
             }];
-            let packed = match pack_shape(shape, &only, mask) {
+            let packed = match pack_shape(&FLASH_NEXT, shape, &only, mask) {
                 Ok(p) => p,
                 Err(e) => panic!("{shape:?} family #{fi}: {e}"),
             };
@@ -749,16 +762,15 @@ fn pack_shape_single_family_masks_and_validation() {
                 );
             }
             // Full set given but only one selected: also accepted, same result.
-            let with_all = pack_shape(shape, &all, mask).ok().expect("superset refs");
+            let with_all = pack_shape(&FLASH_NEXT, shape, &all, mask)
+                .ok()
+                .expect("superset refs");
             assert!(with_all.panels == packed.panels && with_all.ws == packed.ws);
             // Selected family missing => error.
-            assert!(
-                pack_shape(shape, &[], mask).is_err(),
-                "{shape:?} #{fi}: missing selected family"
-            );
+            assert!(pack_shape(&FLASH_NEXT, shape, &[], mask).is_err(),);
         }
         // Zero selected columns => zero panels.
-        let none = pack_shape(shape, &[], FamilyMask::NONE)
+        let none = pack_shape(&FLASH_NEXT, shape, &[], FamilyMask::NONE)
             .ok()
             .expect("empty mask");
         assert!(none.panels.is_empty());
@@ -768,45 +780,28 @@ fn pack_shape_single_family_masks_and_validation() {
         let mut dup = refs(&d);
         dup.push(MatrixRef {
             family: all[0].family,
-            mq6: all[0].mq6,
+            data: all[0].data,
+            dtype: all[0].dtype,
             m: all[0].m,
             k: all[0].k,
         });
-        assert!(
-            pack_shape(shape, &dup, mask).is_err(),
-            "{shape:?}: duplicate family"
-        );
+        assert!(pack_shape(&FLASH_NEXT, shape, &dup, mask).is_err(),);
         let mut swapped = refs(&d);
         swapped.swap(0, 1);
-        assert!(
-            pack_shape(shape, &swapped, mask).is_err(),
-            "{shape:?}: out-of-fused-order"
-        );
+        assert!(pack_shape(&FLASH_NEXT, shape, &swapped, mask).is_err(),);
         let mut missing = refs(&d);
         missing.pop();
-        assert!(
-            pack_shape(shape, &missing, mask).is_err(),
-            "{shape:?}: missing selected family"
-        );
+        assert!(pack_shape(&FLASH_NEXT, shape, &missing, mask).is_err(),);
         let mut bad_m = refs(&d);
         bad_m[0].m -= 1;
-        bad_m[0].mq6 = &d.blobs[0].2[..d.blobs[0].2.len() - (TRUNK_K / 256) * GROUP_BYTES];
-        assert!(
-            pack_shape(shape, &bad_m, mask).is_err(),
-            "{shape:?}: wrong family rows"
-        );
+        bad_m[0].data = &d.blobs[0].2[..d.blobs[0].2.len() - (TRUNK_K / 256) * GROUP_BYTES];
+        assert!(pack_shape(&FLASH_NEXT, shape, &bad_m, mask).is_err(),);
         let mut bad_k = refs(&d);
         bad_k[0].k = 2048;
-        assert!(
-            pack_shape(shape, &bad_k, mask).is_err(),
-            "{shape:?}: K must be 2560"
-        );
+        assert!(pack_shape(&FLASH_NEXT, shape, &bad_k, mask).is_err(),);
         let mut short = refs(&d);
-        short[0].mq6 = &d.blobs[0].2[..d.blobs[0].2.len() - 1];
-        assert!(
-            pack_shape(shape, &short, mask).is_err(),
-            "{shape:?}: truncated blob"
-        );
+        short[0].data = &d.blobs[0].2[..d.blobs[0].2.len() - 1];
+        assert!(pack_shape(&FLASH_NEXT, shape, &short, mask).is_err(),);
     }
 }
 
@@ -829,7 +824,7 @@ fn pack_trunk_layers_share_shape_map_and_ws() {
         },
     ];
     let mask = FamilyMask::ALL;
-    let trunk = match pack_trunk(&layers, mask) {
+    let trunk = match pack_trunk(&FLASH_NEXT, &layers, mask) {
         Ok(t) => t,
         Err(e) => panic!("pack_trunk: {e}"),
     };
@@ -838,7 +833,7 @@ fn pack_trunk_layers_share_shape_map_and_ws() {
     for (l, shape) in [(0, Shape::GdnIn), (1, Shape::QsaIn), (2, Shape::GdnIn)] {
         let (s, packed) = trunk.per_layer[l].as_ref().expect("layer selected by ALL");
         assert!(*s == shape);
-        let direct = pack_shape(shape, &layers[l].matrices, mask)
+        let direct = pack_shape(&FLASH_NEXT, shape, &layers[l].matrices, mask)
             .ok()
             .expect("pack_shape");
         assert!(
@@ -858,11 +853,111 @@ fn pack_trunk_layers_share_shape_map_and_ws() {
         trunk.per_layer[0].as_ref().unwrap().1.panels
             == trunk.per_layer[2].as_ref().unwrap().1.panels
     );
-    let direct = pack_trunk_with_contract(EpilogueContract::Bf16Direct, &layers, mask).unwrap();
+    let direct =
+        pack_trunk_with_contract(EpilogueContract::Bf16Direct, &FLASH_NEXT, &layers, mask).unwrap();
     assert_eq!(direct.per_layer.len(), layers.len());
     assert_eq!(
         direct.per_layer[0].as_ref().unwrap().1.scales,
         direct.per_layer[2].as_ref().unwrap().1.scales
     );
-    assert!(pack_trunk_with_contract(EpilogueContract::Bf16Direct, &layers, mask).is_ok());
+    assert!(
+        pack_trunk_with_contract(EpilogueContract::Bf16Direct, &FLASH_NEXT, &layers, mask).is_ok()
+    );
+}
+
+fn q8_0_source(rows: usize, k: usize) -> Vec<u8> {
+    let row_bytes = k / 32 * 34;
+    let mut source = vec![0u8; rows * row_bytes];
+    for row in 0..rows {
+        if row == 1 {
+            continue;
+        }
+        for block in 0..k / 32 {
+            let at = row * row_bytes + block * 34;
+            let scale = 0.03125 * (1 + block % 8) as f32;
+            source[at..at + 2].copy_from_slice(&oracle::f32_to_f16_rne(scale).to_le_bytes());
+            for j in 0..32 {
+                let code = ((row * 13 + block * 17 + j * 7) % 255) as i32 - 127;
+                source[at + 2 + j] = code as i8 as u8;
+            }
+        }
+    }
+    source
+}
+
+fn q8_0_w8_oracle(row: &[u8]) -> (Vec<i8>, f32, (u16, i16)) {
+    let mut values = Vec::with_capacity(2048);
+    for block in row.chunks_exact(34) {
+        let scale = oracle::f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        values.extend(block[2..].iter().map(|&code| (code as i8 as f32) * scale));
+    }
+    let raw = (f64::from(values.iter().fold(0.0f32, |a, &x| a.max(x.abs()))) / 127.0) as f32;
+    if raw == 0.0 {
+        return (vec![0; values.len()], 0.0, (0, 0));
+    }
+    let mut exponent = raw.log2().floor() as i16 - 14;
+    let mut mantissa = (f64::from(raw) * 2f64.powi(-i32::from(exponent))).ceil() as u16;
+    if mantissa == 32768 {
+        mantissa = 16384;
+        exponent += 1;
+    }
+    let ws = (f64::from(mantissa) * 2f64.powi(i32::from(exponent))) as f32;
+    let codes = values
+        .into_iter()
+        .map(|x| (x / ws).round_ties_even().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (codes, ws, (mantissa, exponent))
+}
+
+#[test]
+fn q8_0_k2048_decode_pack_matches_independent_oracle_and_pads_partial_panel() {
+    const K: usize = 2048;
+    const M: usize = 32; // 35B GDN A projection; one live panel with a padded tail.
+    let source = q8_0_source(M, K);
+    let row_bytes = K / 32 * 34;
+    let (codes, ws) = pack_matrix(&source, DType::Q8_0, M, K).unwrap();
+    let mut expected_codes = Vec::with_capacity(M * K);
+    let mut expected_ws = Vec::with_capacity(M);
+    let mut expected_scales = Vec::with_capacity(M);
+    for row in source.chunks_exact(row_bytes) {
+        let (row_codes, row_ws, grid) = q8_0_w8_oracle(row);
+        expected_codes.extend(row_codes);
+        expected_ws.push(row_ws);
+        expected_scales.push(grid);
+    }
+    assert_eq!(codes, expected_codes);
+    assert_eq!(
+        ws.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        expected_ws.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+    assert!(ws[1] == 0.0);
+
+    let matrix = MatrixRef {
+        family: Family::GdnA,
+        data: &source,
+        dtype: DType::Q8_0,
+        m: M,
+        k: K,
+    };
+    let packed = pack_shape(&MOE_35B, Shape::GdnIn, &[matrix], Family::GdnA.into()).unwrap();
+    assert_eq!(
+        (packed.map.useful_cols(), packed.map.padded_cols()),
+        (M, PANEL_COLS)
+    );
+    assert_eq!(packed.panels.len(), 1);
+    assert_eq!(packed.ws[..M], expected_ws);
+    assert!(packed.ws[M..].iter().all(|&x| x == 0.0));
+    assert_eq!(packed.scales[..M], expected_scales);
+    assert!(packed.scales[M..].iter().all(|&x| x == (0, 0)));
+
+    let design = design_g80(1, PANEL_COLS, K, Epilogue::Bf16, Control::Fast);
+    let mut b = vec![0i8; K * PANEL_COLS];
+    let mut scales = vec![(0u16, 0i16); PANEL_COLS];
+    for col in 0..M {
+        scales[col] = expected_scales[col];
+        for k in 0..K {
+            b[k * PANEL_COLS + col] = expected_codes[col * K + k];
+        }
+    }
+    assert_eq!(packed.panels[0], pack_b_bf16(&design, &b, &scales));
 }

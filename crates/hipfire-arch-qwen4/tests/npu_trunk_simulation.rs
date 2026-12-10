@@ -19,7 +19,7 @@
 //! `tick_limit` as in the peacemaker-npu harness (`Config` default, per wait, so a stall is an `Err`, not a hang).
 use hipfire_arch_qwen4::npu_trunk::{
     build_out_programs, build_programs_for_families, pack_out, pack_shape, Family, FamilyMask,
-    MatrixRef, PackedB, Shape, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, TRUNK_K,
+    MatrixRef, PackedB, Shape, FLASH_NEXT, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, TRUNK_K,
 };
 use hipfire_runtime::coproc::EpilogueContract;
 use peacemaker_npu::kernels::gemm_array::ArrayDesign;
@@ -27,6 +27,7 @@ use peacemaker_npu::kernels::gemm_core::{Control, Epilogue};
 use peacemaker_npu::kernels::gemm_g80::{design_g80, pack_a_bf16, pack_b_bf16};
 use peacemaker_npu::kernels::w8a8_epi::{bf16_direct, grid15_up};
 use peacemaker_npu::sim::config::Config;
+use rdna_compute::DType;
 
 const WAVE_M: usize = 256;
 /// K of the all-families simulator runs: two 64-wide chunks.
@@ -205,7 +206,8 @@ fn refs(fams: &[Fam]) -> Vec<MatrixRef<'_>> {
     fams.iter()
         .map(|f| MatrixRef {
             family: f.family,
-            mq6: &f.mq6,
+            data: &f.mq6,
+            dtype: DType::MQ6G256V2,
             m: f.family.cols(),
             k: TRUNK_K,
         })
@@ -299,7 +301,8 @@ fn fused_scales(shape: Shape, mask: FamilyMask, fams: &[Fam], panel: usize) -> V
 }
 
 fn pack(shape: Shape, fams: &[Fam], mask: FamilyMask) -> PackedB {
-    pack_shape(shape, &refs(fams), mask).unwrap_or_else(|e| panic!("{shape:?} pack_shape: {e}"))
+    pack_shape(&FLASH_NEXT, shape, &refs(fams), mask)
+        .unwrap_or_else(|e| panic!("{shape:?} pack_shape: {e}"))
 }
 
 /// First `kc` K chunks of every column segment of a K = 2560 panel: the G80 B stream is `[col 0..8][chunk][even, odd tile]`
@@ -463,7 +466,8 @@ fn sim_masked_programs_k2560() {
     use Family::*;
     let mask = FamilyMask::from(GdnA) | FamilyMask::from(GdnB) | FamilyMask::from(QsaIdx);
     let progs =
-        build_programs_for_families(EpilogueContract::Bf16Direct, WAVE_M, mask).expect("programs");
+        build_programs_for_families(&FLASH_NEXT, EpilogueContract::Bf16Direct, WAVE_M, mask)
+            .expect("programs");
     assert_eq!(progs.rows_max, WAVE_M);
     for shape in Shape::ALL {
         let prog = progs.get(shape);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! G80 program construction: one deployment image + command stream per trunk shape, CPU only (no device is opened).
 //!
-//! Every submit of a trunk program multiplies one 256-row-wave-padded A (`rows_max` rounded up to 256 rows, `K = 2560`) by
+//! Every submit multiplies one 256-row-wave-padded A (`rows_max` rounded up to 256 rows, selected geometry K) by
 //! ONE resident 1280-column B panel, with exact int32 accumulation and the integer direct-BF16 epilogue.
 //! A shape needs `panel_count` submits per row block; the program is independent of the panel (B is an argument).
 //! Row-major programs differ only in their fused C row pitch; native-tile programs share a design.
@@ -11,7 +11,7 @@ use peacemaker_npu::kernels::gemm_core::Epilogue;
 use peacemaker_npu::kernels::gemm_g80::{build_panel_program, build_panel_program_rowmajor};
 use peacemaker_npu::kernels::gemm_g80_n512::build_panel_program_n512;
 
-use super::shapes::{FamilyMask, Shape, OUT_COLS, OUT_K};
+use super::shapes::{FamilyMask, Shape, TrunkGeometry, OUT_COLS, OUT_K};
 use hipfire_runtime::coproc::EpilogueContract;
 
 /// Rows of one G80 M wave: every program is built for a whole number of these.
@@ -24,7 +24,9 @@ const ROWS_LIMIT: usize = 256 * WAVE_ROWS;
 /// The program of one trunk shape.
 pub struct ShapeProgram {
     pub shape: Shape,
-    /// G80 PDI/TXN and argument layout: rounded M, N1280, K2560, selected epilogue, Fast control.
+    /// Reduction dimension of the selected input geometry (or `OUT_K` for the out path).
+    pub k: usize,
+    /// G80 PDI/TXN and argument layout: rounded M, N1280, this program's K, direct BF16.
     pub design: ArrayDesign,
     /// 1280-column B panels (submits per row block) of the selected families of this shape; 0 when none is selected.
     pub panel_count: usize,
@@ -78,15 +80,19 @@ impl std::fmt::Debug for NpuPrograms {
     }
 }
 
-/// Programs for every family of both shapes.
-pub fn build_programs(contract: EpilogueContract, rows_max: usize) -> Result<NpuPrograms, String> {
-    build_programs_for_families(contract, rows_max, FamilyMask::ALL)
+/// Programs for every family of both shapes at the selected geometry.
+pub fn build_programs(
+    geometry: &TrunkGeometry,
+    contract: EpilogueContract,
+    rows_max: usize,
+) -> Result<NpuPrograms, String> {
+    build_programs_for_families(geometry, contract, rows_max, FamilyMask::ALL)
 }
 
-/// Programs for the families in `families`: the panel counts and padded columns follow
-/// [`Shape::column_map`] of the mask, so they match the panels `pack_shape` produces for the same mask.
-/// `Err` for an empty mask or `rows_max` outside `1..=65536`.
+/// Programs for selected families at the load's geometry. The maps and reduction K are paired
+/// with the same geometry used to pack resident B panels.
 pub fn build_programs_for_families(
+    geometry: &TrunkGeometry,
     contract: EpilogueContract,
     rows_max: usize,
     families: FamilyMask,
@@ -104,8 +110,9 @@ pub fn build_programs_for_families(
     }
     let rows = rows_max.div_ceil(WAVE_ROWS) * WAVE_ROWS;
     let program = |shape: Shape| {
-        let map = shape.column_map(families);
-        let design = build_panel_program(rows, epilogue).expect("validated G80 rows");
+        let map = geometry.column_map(shape, families);
+        let design =
+            build_panel_program(rows, geometry.k, epilogue).expect("validated G80 rows and K");
         let arg_bytes = [
             design.args[0].bytes,
             design.args[1].bytes,
@@ -113,6 +120,7 @@ pub fn build_programs_for_families(
         ];
         ShapeProgram {
             shape,
+            k: geometry.k,
             panel_count: map.panel_count(),
             padded_cols: map.padded_cols(),
             arg_bytes,
@@ -128,8 +136,9 @@ pub fn build_programs_for_families(
     })
 }
 
-/// Compacted row-major pitches; zero-panel shapes are not submitted.
+/// Compacted row-major programs at the load's geometry; zero-panel shapes are not submitted.
 pub fn build_rowmajor_programs_for_families(
+    geometry: &TrunkGeometry,
     rows_max: usize,
     families: FamilyMask,
 ) -> Result<NpuPrograms, String> {
@@ -140,11 +149,13 @@ pub fn build_rowmajor_programs_for_families(
     }
     let rows = rows_max.div_ceil(WAVE_ROWS) * WAVE_ROWS;
     let program = |shape: Shape| -> Result<ShapeProgram, String> {
-        let map = shape.column_map(families);
+        let map = geometry.column_map(shape, families);
         // A zero-panel record carries a valid unused design, never an arena.
-        let design = build_panel_program_rowmajor(rows, map.padded_cols().max(1280), 0)?;
+        let design =
+            build_panel_program_rowmajor(rows, geometry.k, map.padded_cols().max(1280), 0)?;
         Ok(ShapeProgram {
             shape,
+            k: geometry.k,
             panel_count: map.panel_count(),
             padded_cols: map.padded_cols(),
             arg_bytes: [
@@ -207,6 +218,7 @@ pub fn build_out_programs(rows_max: usize) -> Result<NpuOutPrograms, String> {
         let design = build_panel_program_n512(rows, OUT_COLS, 0, OUT_K)?;
         Ok(ShapeProgram {
             shape,
+            k: OUT_K,
             panel_count: shape.panels(),
             padded_cols: shape.panels() * shape.panel_cols(),
             arg_bytes: [
@@ -241,6 +253,7 @@ pub fn wave_padded_rows(shape: Shape, rows: usize) -> usize {
 /// wave loop count is part of the PDI, so every row count is its own PDI (one relay hardware context) and TXN; the two input
 /// shapes of one row count share their PDI. Pure CPU; the relay builds and caches one per (shape, rows).
 pub fn build_program_for_rows(
+    geometry: &TrunkGeometry,
     shape: Shape,
     padded_cols: usize,
     padded_rows: usize,
@@ -254,7 +267,7 @@ pub fn build_program_for_rows(
     let design = if shape.is_out() {
         build_panel_program_n512(padded_rows, OUT_COLS, 0, OUT_K)?
     } else {
-        build_panel_program_rowmajor(padded_rows, padded_cols.max(1280), 0)?
+        build_panel_program_rowmajor(padded_rows, geometry.k, padded_cols.max(1280), 0)?
     };
     Ok((design.pdi, design.insts))
 }
@@ -263,10 +276,12 @@ pub fn build_program_for_rows(
 mod rowmajor_tests {
     use super::super::Family;
     use super::*;
+    use crate::npu_trunk::shapes::FLASH_NEXT;
 
     #[test]
     fn shape_programs_declare_fused_arena_sizes() {
-        let programs = build_rowmajor_programs_for_families(8192, FamilyMask::ALL).unwrap();
+        let programs =
+            build_rowmajor_programs_for_families(&FLASH_NEXT, 8192, FamilyMask::ALL).unwrap();
         for p in &programs.per_shape {
             assert_eq!(p.arg_bytes[2], 8192 * p.padded_cols * 2);
             assert_eq!(p.panel_count * 1280, p.padded_cols);
@@ -278,7 +293,8 @@ mod rowmajor_tests {
     }
     #[test]
     fn qkv_only_compacts_pitch_and_omits_qsa() {
-        let programs = build_rowmajor_programs_for_families(256, Family::GdnQkv.into()).unwrap();
+        let programs =
+            build_rowmajor_programs_for_families(&FLASH_NEXT, 256, Family::GdnQkv.into()).unwrap();
         let gdn = programs.get(Shape::GdnIn);
         assert_eq!((gdn.panel_count, gdn.padded_cols), (8, 10240));
         assert_eq!(gdn.arg_bytes[2], 256 * 10240 * 2);
@@ -287,7 +303,8 @@ mod rowmajor_tests {
     #[test]
     fn row_adaptive_programs_are_whole_wave_pdi_and_txn_pairs() {
         use std::time::Instant;
-        let full = build_rowmajor_programs_for_families(8192, FamilyMask::ALL).unwrap();
+        let full =
+            build_rowmajor_programs_for_families(&FLASH_NEXT, 8192, FamilyMask::ALL).unwrap();
         let out_full = build_out_programs(8192).unwrap();
         for (shape, rows, padded) in [
             (Shape::GdnIn, 4672, 4864),
@@ -302,13 +319,14 @@ mod rowmajor_tests {
         // The full-row program is the 8192-row case of the builder, byte for byte.
         for shape in [Shape::GdnIn, Shape::QsaIn] {
             let program = full.get(shape);
-            let (pdi, txn) = build_program_for_rows(shape, program.padded_cols, 8192).unwrap();
+            let (pdi, txn) =
+                build_program_for_rows(&FLASH_NEXT, shape, program.padded_cols, 8192).unwrap();
             assert_eq!(
                 (pdi, txn),
                 (program.design.pdi.clone(), program.design.insts.clone())
             );
         }
-        let (pdi, txn) = build_program_for_rows(Shape::QsaO, OUT_COLS, 8192).unwrap();
+        let (pdi, txn) = build_program_for_rows(&FLASH_NEXT, Shape::QsaO, OUT_COLS, 8192).unwrap();
         assert_eq!(
             (pdi, txn),
             (
@@ -325,10 +343,12 @@ mod rowmajor_tests {
         let mut previous = 0;
         for rows in [256usize, 1280, 4352, 4864, 6144] {
             let started = Instant::now();
-            let (gdn_pdi, gdn_txn) = build_program_for_rows(Shape::GdnIn, gdn_cols, rows).unwrap();
+            let (gdn_pdi, gdn_txn) =
+                build_program_for_rows(&FLASH_NEXT, Shape::GdnIn, gdn_cols, rows).unwrap();
             let gdn_ms = started.elapsed().as_secs_f64() * 1e3;
             let started = Instant::now();
-            let (qsa_pdi, qsa_txn) = build_program_for_rows(Shape::QsaIn, qsa_cols, rows).unwrap();
+            let (qsa_pdi, qsa_txn) =
+                build_program_for_rows(&FLASH_NEXT, Shape::QsaIn, qsa_cols, rows).unwrap();
             let qsa_ms = started.elapsed().as_secs_f64() * 1e3;
             println!("program rows={rows} waves={} gdn_in txn={} B build={gdn_ms:.1} ms, qsa_in txn={} B build={qsa_ms:.1} ms, pdi={} B",
                 rows / 256, gdn_txn.len(), qsa_txn.len(), gdn_pdi.len());
@@ -341,7 +361,8 @@ mod rowmajor_tests {
             previous = gdn_txn.len();
         }
         let started = Instant::now();
-        let (out_pdi, out_txn) = build_program_for_rows(Shape::QsaO, OUT_COLS, 5120).unwrap();
+        let (out_pdi, out_txn) =
+            build_program_for_rows(&FLASH_NEXT, Shape::QsaO, OUT_COLS, 5120).unwrap();
         println!(
             "program rows=5120 waves=10 qsa_o txn={} B build={:.1} ms pdi={} B",
             out_txn.len(),
@@ -351,12 +372,12 @@ mod rowmajor_tests {
         assert_ne!(out_pdi, out_full.get(Shape::QsaO).design.pdi);
         for bad in [0usize, 100, 8000, ROWS_LIMIT + 256] {
             assert!(
-                build_program_for_rows(Shape::GdnIn, 16640, bad).is_err(),
+                build_program_for_rows(&FLASH_NEXT, Shape::GdnIn, 16640, bad).is_err(),
                 "{bad}"
             );
         }
         assert!(
-            build_program_for_rows(Shape::QsaO, OUT_COLS, 4864).is_err(),
+            build_program_for_rows(&FLASH_NEXT, Shape::QsaO, OUT_COLS, 4864).is_err(),
             "out waves are 512 rows"
         );
     }

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Flash-Next calibration identity: the compiled-in measured Halo records, the model trunk index digest and the
 //! host facts a record is keyed on. The schema-4 record itself is `hipfire_runtime::coproc::calibration`.
-use super::{arch_admits_auto, shapes::FLASH_NEXT, SWITCH};
+use super::{
+    arch_admits_auto,
+    shapes::{FamilyMask, Shape, TrunkGeometry, FLASH_NEXT, MOE_35B},
+    SWITCH,
+};
 use hipfire_runtime::coproc::calibration::model_trunk_index_sha256;
 use hipfire_runtime::coproc::{Calibration, Mode};
 use std::{fs, path::Path};
@@ -14,13 +18,56 @@ pub fn builtin_record(route: &str) -> &'static str {
     }
 }
 
-/// The calibration at `path`, else the built-in record of `route`, validated against [`FLASH_NEXT`]. Only a
-/// missing file falls back; invalid/unreadable files are authoritative.
+fn builtin_record_for(geometry: &TrunkGeometry, route: &str) -> Option<&'static str> {
+    std::ptr::eq(geometry, &FLASH_NEXT).then(|| builtin_record(route))
+}
+
+fn calibration_matches_geometry(
+    calibration: &Calibration,
+    geometry: &TrunkGeometry,
+) -> Result<(), String> {
+    for group in &geometry.stage_map.groups {
+        let expected: usize = geometry
+            .stage_map
+            .families
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| group.families & (1 << index) != 0)
+            .map(|(_, family)| family.cols)
+            .sum();
+        if calibration
+            .families
+            .get(group.name)
+            .is_none_or(|family| family.cols != expected)
+        {
+            return Err(format!(
+                "calibration families.{} columns do not match selected trunk geometry",
+                group.name
+            ));
+        }
+    }
+    Ok(())
+}
+/// Load a custom record against this load's selected stage map, or the matching measured builtin.
 pub fn load_calibration(
+    geometry: &TrunkGeometry,
     path: impl AsRef<Path>,
     route: &str,
 ) -> Result<(Calibration, &'static str), String> {
-    Calibration::load_with_builtin(path, &FLASH_NEXT, builtin_record(route))
+    let path = path.as_ref();
+    let (calibration, source) = if let Some(builtin) = builtin_record_for(geometry, route) {
+        Calibration::load_with_builtin(path, geometry.stage_map, builtin)?
+    } else {
+        if !path.exists() {
+            return Err("no measured calibration for this model".into());
+        }
+        (Calibration::load(path, geometry.stage_map)?, "file")
+    };
+    if std::ptr::eq(geometry, &MOE_35B) {
+        calibration_matches_geometry(&calibration, geometry)
+            .map_err(|_| "no measured calibration for this model".to_string())?;
+    }
+    Ok((calibration, source))
 }
 
 /// Host facts the armed `npu-trunk:` line reports so stock-kernel reports are triageable:
@@ -106,16 +153,21 @@ pub(crate) const TRUNK_BANKS: usize = 2;
 /// Bytes the armed trunk pins against `RLIMIT_MEMLOCK` (userptr arenas of both banks), computed by
 /// the layout code the transport open itself uses, for the serving 8192-row, all-family programs.
 #[cfg(target_os = "linux")]
-pub fn trunk_pin_bytes() -> u64 {
-    use super::shapes::{FamilyMask, Shape};
+pub fn trunk_pin_bytes(geometry: &TrunkGeometry) -> u64 {
     use railgun::npu::trunk::{ArenaLayout, Shape as Transport};
-    let programs: Vec<(Transport, usize)> = [
+    let programs: Vec<(Transport, usize, usize)> = [
         (Shape::GdnIn, Transport::GdnIn),
         (Shape::QsaIn, Transport::QsaIn),
     ]
     .into_iter()
-    .map(|(shape, transport)| (transport, shape.column_map(FamilyMask::ALL).padded_cols()))
-    .filter(|&(_, pitch)| pitch != 0)
+    .map(|(shape, transport)| {
+        (
+            transport,
+            geometry.column_map(shape, FamilyMask::ALL).padded_cols(),
+            geometry.k,
+        )
+    })
+    .filter(|&(_, pitch, _)| pitch != 0)
     .collect();
     ArenaLayout::trunk_pinned_bytes(TRUNK_ROWS_MAX, TRUNK_BANKS, &programs)
         .expect("serving trunk rows are a valid layout") as u64
@@ -184,14 +236,38 @@ mod builtin_tests {
         }
     }
 
+    #[test]
+    fn moe_35b_has_no_builtin_and_missing_measurement_is_clear() {
+        let geometry = &MOE_35B;
+        assert!(builtin_record_for(geometry, "stock").is_none());
+        assert_eq!(
+            load_calibration(geometry, "/nonexistent/npu-trunk-calibration.json", "stock",)
+                .unwrap_err(),
+            "no measured calibration for this model"
+        );
+        let dir = std::env::temp_dir().join(format!("hipfire-moe35b-cal-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flash-next.json");
+        fs::write(&path, builtin_record("stock")).unwrap();
+        assert_eq!(
+            load_calibration(geometry, &path, "stock").unwrap_err(),
+            "no measured calibration for this model"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn builtin_with_host(
         route: &str,
         uname: &str,
         fw: &str,
         bdf: &str,
     ) -> (Calibration, CalKey, Result<Vec<&'static str>, String>) {
-        let (mut cal, source) =
-            load_calibration("/nonexistent/npu-trunk-calibration.json", route).unwrap();
+        let (mut cal, source) = load_calibration(
+            &FLASH_NEXT,
+            "/nonexistent/npu-trunk-calibration.json",
+            route,
+        )
+        .unwrap();
         assert_eq!(source, "builtin");
         let key = calibration_key("gfx1151", bdf, fw, uname, NORMALIZED_TRUNK_INDEX, route);
         let differ = cal.bind_builtin(&key);
@@ -236,7 +312,12 @@ mod builtin_tests {
     #[test]
     fn builtin_hard_fields_and_file_calibrations_stay_strict() {
         let route = "stock";
-        let (cal, _) = load_calibration("/nonexistent/npu-trunk-calibration.json", route).unwrap();
+        let (cal, _) = load_calibration(
+            &FLASH_NEXT,
+            "/nonexistent/npu-trunk-calibration.json",
+            route,
+        )
+        .unwrap();
         let base = calibration_key(
             "gfx1151",
             "0000:c0:00.0",
@@ -291,18 +372,19 @@ mod builtin_tests {
         let dir = std::env::temp_dir().join(format!("hipfire-builtin-cal-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("calibration.json");
-        let (mut builtin, source) = load_calibration(&path, "stock").unwrap();
+        let (mut builtin, source) = load_calibration(&FLASH_NEXT, &path, "stock").unwrap();
         assert_eq!(source, "builtin");
         assert_eq!(builtin.key.trunk_route, "stock");
         builtin.key.device.npu_fw_version = "custom-file".into();
         builtin.store(&path, &FLASH_NEXT).unwrap();
-        let (file, source) = load_calibration(&path, "stock").unwrap();
+        let (file, source) = load_calibration(&FLASH_NEXT, &path, "stock").unwrap();
         assert_eq!(source, "file");
         assert_eq!(file.key.device.npu_fw_version, "custom-file");
         fs::write(&path, b"{}").unwrap();
-        assert!(load_calibration(&path, "stock").is_err());
+        assert!(load_calibration(&FLASH_NEXT, &path, "stock").is_err());
         fs::remove_file(&path).unwrap();
-        let (overlay, source) = load_calibration(&path, "overlay:gfx1151-zab-v1").unwrap();
+        let (overlay, source) =
+            load_calibration(&FLASH_NEXT, &path, "overlay:gfx1151-zab-v1").unwrap();
         assert_eq!(source, "builtin");
         assert_eq!(overlay.key.trunk_route, "overlay:gfx1151-zab-v1");
         fs::remove_dir(dir).unwrap();
@@ -316,8 +398,12 @@ mod builtin_tests {
             ("stock", "overlay:gfx1151-zab-v1"),
             ("overlay:gfx1151-zab-v1", "stock"),
         ] {
-            let (cal, _) =
-                load_calibration("/nonexistent/npu-trunk-calibration.json", route).unwrap();
+            let (cal, _) = load_calibration(
+                &FLASH_NEXT,
+                "/nonexistent/npu-trunk-calibration.json",
+                route,
+            )
+            .unwrap();
             assert_eq!(cal.key.model_trunk_index_sha256, NORMALIZED_TRUNK_INDEX);
             let base = calibration_key(
                 "gfx1151",
@@ -619,9 +705,13 @@ mod trunk_index_tests {
     const ROUTES: [&str; 2] = ["stock", "overlay:gfx1151-zab-v1"];
 
     fn builtin(route: &str) -> Calibration {
-        load_calibration("/nonexistent/npu-trunk-calibration.json", route)
-            .unwrap()
-            .0
+        load_calibration(
+            &FLASH_NEXT,
+            "/nonexistent/npu-trunk-calibration.json",
+            route,
+        )
+        .unwrap()
+        .0
     }
 
     /// What the real Flash-Next MQ4 (monolithic and split base alike) resolves to: the built-in
@@ -872,9 +962,12 @@ mod pin_tests {
     use super::*;
 
     #[test]
-    fn serving_trunk_pins_two_banks_of_userptr_arenas() {
-        // 2 x (A 8192x2880 + GdnIn C 272,629,760 + QsaIn C 230,686,720 + five 4 KiB pages).
-        assert_eq!(trunk_pin_bytes(), 1_053_859_840);
-        assert_eq!(bounded_memlock_bytes(trunk_pin_bytes()), 1_318_060_032);
+    fn serving_trunk_pins_geometry_sized_userptr_arenas() {
+        assert_eq!(trunk_pin_bytes(&FLASH_NEXT), 1_053_859_840);
+        assert_eq!(
+            bounded_memlock_bytes(trunk_pin_bytes(&FLASH_NEXT)),
+            1_318_060_032
+        );
+        assert_eq!(trunk_pin_bytes(&MOE_35B), 792_764_416);
     }
 }

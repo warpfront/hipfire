@@ -14,15 +14,20 @@
 use hipfire_runtime::coproc::{
     EpilogueContract, FamilyDecl, FamilySet, GroupDecl, LayerKindDecl, StageMap,
 };
+use rdna_compute::DType;
 use std::fmt;
 use std::ops::BitOr;
+use std::ops::Deref;
 
-/// Reduction dimension of every trunk projection.
+/// Reduction dimension of the Flash-Next trunk projections.
 pub const TRUNK_K: usize = 2560;
 /// Output columns of one NPU panel (the G80 wave width).
 pub const PANEL_COLS: usize = 1280;
 
-const FAMILY_DECLS: [FamilyDecl; 8] = {
+const FLASH_NEXT_COLS: [usize; 8] = [10240, 6144, 48, 48, 12288, 512, 512, 640];
+const MOE_35B_COLS: [usize; 8] = [8192, 4096, 32, 32, 8192, 512, 512, 640];
+
+const fn family_decls(cols: [usize; 8]) -> [FamilyDecl; 8] {
     let mut decls = [FamilyDecl {
         name: "",
         kind: 0,
@@ -34,17 +39,18 @@ const FAMILY_DECLS: [FamilyDecl; 8] = {
         decls[i] = FamilyDecl {
             name: family.name(),
             kind: family.shape().index(),
-            cols: family.cols(),
+            cols: cols[i],
         };
         i += 1;
     }
     decls
-};
+}
 
-/// Flash-Next's op-level stage map: 36 GDN and 12 QSA layers (K = 2560); the NPU may own the GDN input
-/// projections `qkv` and `z|a|b` and the QSA input projections `q` and `k|v|idx`, each group a contiguous
-/// fused-column range of its shape.
-pub static FLASH_NEXT: StageMap = StageMap {
+static FLASH_NEXT_FAMILIES: [FamilyDecl; 8] = family_decls(FLASH_NEXT_COLS);
+static MOE_35B_FAMILIES: [FamilyDecl; 8] = family_decls(MOE_35B_COLS);
+
+/// Flash-Next's op-level stage map: 36 GDN and 12 QSA layers (K = 2560).
+static FLASH_NEXT_STAGE_MAP: StageMap = StageMap {
     tag: "npu-trunk",
     kinds: [
         LayerKindDecl {
@@ -60,7 +66,7 @@ pub static FLASH_NEXT: StageMap = StageMap {
             out_family: "qsa.o",
         },
     ],
-    families: &FAMILY_DECLS,
+    families: &FLASH_NEXT_FAMILIES,
     groups: [
         GroupDecl {
             name: "qkv",
@@ -84,6 +90,105 @@ pub static FLASH_NEXT: StageMap = StageMap {
         },
     ],
     contract: EpilogueContract::Bf16Direct,
+};
+
+/// Qwen4-35B-A3B's input trunk map on gfx1151: 30 GDN and 10 QSA layers (K = 2048).
+static MOE_35B_STAGE_MAP: StageMap = StageMap {
+    tag: "npu-trunk",
+    kinds: [
+        LayerKindDecl {
+            name: "gdn",
+            layers: 30,
+            in_k: 2048,
+            out_family: "gdn.out",
+        },
+        LayerKindDecl {
+            name: "qsa",
+            layers: 10,
+            in_k: 2048,
+            out_family: "qsa.o",
+        },
+    ],
+    families: &MOE_35B_FAMILIES,
+    groups: [
+        GroupDecl {
+            name: "qkv",
+            kind: 0,
+            families: 0x01,
+        },
+        GroupDecl {
+            name: "zab",
+            kind: 0,
+            families: 0x0e,
+        },
+        GroupDecl {
+            name: "q",
+            kind: 1,
+            families: 0x10,
+        },
+        GroupDecl {
+            name: "kvidx",
+            kind: 1,
+            families: 0xe0,
+        },
+    ],
+    contract: EpilogueContract::Bf16Direct,
+};
+
+/// The selected load's input-projection geometry and measured source format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrunkGeometry {
+    pub k: usize,
+    pub family_cols: [usize; 8],
+    pub source_dtype: DType,
+    pub stage_map: &'static StageMap,
+}
+
+impl TrunkGeometry {
+    pub const fn cols(&self, family: Family) -> usize {
+        self.family_cols[family.index()]
+    }
+
+    pub fn column_map(&self, shape: Shape, mask: FamilyMask) -> ColumnMap {
+        let mut parts = Vec::new();
+        let mut col0 = 0u32;
+        for &family in shape.families() {
+            if mask.contains(family) {
+                let cols = self.cols(family) as u32;
+                parts.push((family, col0, cols));
+                col0 += cols;
+            }
+        }
+        ColumnMap { parts }
+    }
+
+    pub fn panels(&self, shape: Shape) -> usize {
+        self.column_map(shape, FamilyMask::ALL).panel_count()
+    }
+}
+
+impl Deref for TrunkGeometry {
+    type Target = StageMap;
+
+    fn deref(&self) -> &Self::Target {
+        self.stage_map
+    }
+}
+
+/// Flash-Next trunk geometry, unchanged from the original NPU route.
+pub static FLASH_NEXT: TrunkGeometry = TrunkGeometry {
+    k: TRUNK_K,
+    family_cols: FLASH_NEXT_COLS,
+    source_dtype: DType::MQ6G256V2,
+    stage_map: &FLASH_NEXT_STAGE_MAP,
+};
+
+/// Qwen4-35B-A3B trunk geometry. Its Q8_0 weights require unrotated F16 activations.
+pub static MOE_35B: TrunkGeometry = TrunkGeometry {
+    k: 2048,
+    family_cols: MOE_35B_COLS,
+    source_dtype: DType::Q8_0,
+    stage_map: &MOE_35B_STAGE_MAP,
 };
 
 impl From<FamilyMask> for FamilySet {
@@ -284,7 +389,7 @@ impl ColumnMap {
     }
 }
 
-/// A fused trunk shape: the two input shapes (`GdnIn`, `QsaIn`; K = 2560, 1280-column panels) and the two out-projection
+/// A fused trunk shape: the two input shapes (`GdnIn`, `QsaIn`; selected-geometry K, 1280-column panels) and the two out-projection
 /// shapes (`GdnOut`, `QsaO`; K = 6144, N = 2560 as five 512-column panels of one pass, their own program / PDI).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
@@ -492,6 +597,74 @@ mod tests {
                 (Family::QsaV, 12800, 512),
                 (Family::QsaIdx, 13312, 640),
             ]
+        );
+    }
+
+    #[test]
+    fn moe_35b_maps_keep_resident_panel_ranges_and_compact_subsets() {
+        let gdn = MOE_35B.column_map(Shape::GdnIn, FamilyMask::ALL);
+        assert_eq!(gdn.useful_cols(), 12_352);
+        assert_eq!((gdn.panel_count(), gdn.padded_cols()), (10, 12_800));
+        assert_eq!(
+            gdn.parts,
+            [
+                (Family::GdnQkv, 0, 8192),
+                (Family::GdnZ, 8192, 4096),
+                (Family::GdnA, 12_288, 32),
+                (Family::GdnB, 12_320, 32),
+            ]
+        );
+        assert_eq!(gdn.panel_range(Family::GdnQkv.into()), Some(0..7));
+        assert_eq!(gdn.panel_range(FamilyMask::from_bits(0x0e)), Some(6..10));
+
+        let qsa = MOE_35B.column_map(Shape::QsaIn, FamilyMask::ALL);
+        assert_eq!(qsa.useful_cols(), 9856);
+        assert_eq!((qsa.panel_count(), qsa.padded_cols()), (8, 10_240));
+        assert_eq!(
+            qsa.parts,
+            [
+                (Family::QsaQ, 0, 8192),
+                (Family::QsaK, 8192, 512),
+                (Family::QsaV, 8704, 512),
+                (Family::QsaIdx, 9216, 640),
+            ]
+        );
+        assert_eq!(qsa.panel_range(Family::QsaQ.into()), Some(0..7));
+        assert_eq!(qsa.panel_range(FamilyMask::from_bits(0xe0)), Some(6..8));
+
+        let compact_gdn =
+            MOE_35B.column_map(Shape::GdnIn, FamilyMask::from(Family::GdnZ) | Family::GdnB);
+        assert_eq!(
+            compact_gdn.parts,
+            [(Family::GdnZ, 0, 4096), (Family::GdnB, 4096, 32)]
+        );
+        assert_eq!(
+            (compact_gdn.panel_count(), compact_gdn.padded_cols()),
+            (4, 5120)
+        );
+        let compact_qsa = MOE_35B.column_map(
+            Shape::QsaIn,
+            FamilyMask::from(Family::QsaK) | Family::QsaIdx,
+        );
+        assert_eq!(
+            compact_qsa.parts,
+            [(Family::QsaK, 0, 512), (Family::QsaIdx, 512, 640)]
+        );
+        assert_eq!(
+            (compact_qsa.panel_count(), compact_qsa.padded_cols()),
+            (1, 1280)
+        );
+    }
+
+    #[test]
+    fn moe_35b_stage_map_matches_30_gdn_plus_10_qsa_layers() {
+        let kinds: Vec<_> = (0..40).map(|i| usize::from(i >= 30)).collect();
+        MOE_35B.stage_map.check_model(&kinds, 2048).unwrap();
+        assert_eq!(MOE_35B.k, 2048);
+        assert_eq!(MOE_35B.source_dtype, DType::Q8_0);
+        assert_eq!(
+            (FLASH_NEXT.k, FLASH_NEXT.source_dtype),
+            (TRUNK_K, DType::MQ6G256V2)
         );
     }
 

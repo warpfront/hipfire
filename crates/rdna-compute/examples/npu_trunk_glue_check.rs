@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Halo-only byte oracle. Run: cargo run --release -p rdna-compute --features lab --example npu_trunk_glue_check
 //! Compares complete old/new packed arenas and sidecars, then reports pack/consume event timings.
-//! K = 2560: Flash-Next (N1280 pack, consume, emulate). K = 5120: qwen3.8-27b dense in-projections (N512 pack against
-//! the CPU N512 stream, N1280 pack feeding the emulate GEMM, emulate at the 27B GDN / FA fused shapes).
+//! K = 2560: Flash-Next (N1280 pack, consume, emulate). K = 2048: Qwen4-35B-A3B (N1280 scalar pack, consume, emulate).
+//! K = 5120: qwen3.8-27b dense in-projections (N512 pack against the CPU N512 stream, N1280 pack feeding the emulate GEMM,
+//! emulate at the 27B GDN / FA fused shapes).
 use half::f16;
 use peacemaker_npu::kernels::{
     gemm_core::{Control, Epilogue},
@@ -397,14 +398,22 @@ fn run() {
     eprintln!("PHASE GPU initialization");
     let mut gpu = Gpu::init().expect("GPU init");
     assert_eq!(gpu.arch, "gfx1151");
-    // Frozen S1 full ColumnMaps (Flash-Next, K2560) and the qwen3.8-27b in-projections (K5120), native projection
-    // widths in fused family order.
+    // Frozen full ColumnMaps for Flash-Next (K2560), Qwen4-35B-A3B (K2048), and qwen3.8-27b (K5120), in family order.
+    // Projection widths use the native fused family order.
     run_k(
         &mut gpu,
         2560,
         &[
             ("GdnIn", &[10240, 6144, 48, 48]),
             ("QsaIn", &[12288, 512, 512, 640]),
+        ],
+    );
+    run_k(
+        &mut gpu,
+        2048,
+        &[
+            ("GdnIn", &[8192, 4096, 32, 32]),
+            ("QsaIn", &[8192, 512, 512, 640]),
         ],
     );
     run_k(
@@ -417,7 +426,7 @@ fn run() {
     );
     println!("RESULT PASS");
 }
-/// Pack (both layouts the K has an NPU program for), then per shape: consume (K2560, the N1280 native tiles) and the
+/// Pack (both layouts the K has an NPU program for), then per shape: consume (K<=2560, the N1280 native tiles) and the
 /// emulate twin (N1280 A + IU8 GEMM + `npu_trunk_epi_bf16`) against `bf16_direct` of CPU integer dots.
 fn run_k(mut gpu: &mut Gpu, k: usize, shapes: &[(&str, &[usize])]) {
     eprintln!("PHASE CPU activation and integer-dot references k={k}");

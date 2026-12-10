@@ -5,7 +5,7 @@ use hipfire_runtime::coproc::*;
 
 const ROUTE: &str = "overlay:gfx1151-zab-v1";
 fn builtin() -> Calibration {
-    let (cal, source) = load_calibration("/nonexistent/x.json", ROUTE).unwrap();
+    let (cal, source) = load_calibration(&FLASH_NEXT, "/nonexistent/x.json", ROUTE).unwrap();
     assert_eq!(source, "builtin");
     cal
 }
@@ -43,7 +43,7 @@ fn new_snapshot_is_the_prior() {
 #[test]
 fn unit_scales_reproduce_the_prior_and_scaled_output_validates() {
     for route in [ROUTE, "stock"] {
-        let (prior, _) = load_calibration("/nonexistent/x.json", route).unwrap();
+        let (prior, _) = load_calibration(&FLASH_NEXT, "/nonexistent/x.json", route).unwrap();
         assert_eq!(json(&scaled_calibration(&prior, 1.0, 1.0)), json(&prior));
         for (g, n) in [
             (0.5, 2.0),

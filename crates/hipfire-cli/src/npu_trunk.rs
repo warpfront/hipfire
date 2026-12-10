@@ -2,7 +2,9 @@
 //! Offline calibration assembly. This command never runs a benchmark or opens a device.
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use hipfire_arch_qwen4::npu_trunk::FLASH_NEXT;
+use hipfire_arch_qwen4::npu_trunk::{
+    Family, Shape, TrunkGeometry, FLASH_NEXT, MOE_35B, PANEL_COLS,
+};
 use hipfire_runtime::coproc::{
     CalKey, Calibration, ContentionCalibration, FamilyCalibration, GlueCalibration, GpuCalibration,
     NpuCalibration, QsaOrder, CALIBRATION_SCHEMA_VERSION,
@@ -57,10 +59,54 @@ impl Measurements {
             margin: self.margin,
             qsa_order: self.qsa_order,
         };
-        cal.validate(&FLASH_NEXT).map_err(anyhow::Error::msg)?;
+        let geometry = geometry_for_calibration(&cal)?;
+        cal.validate(geometry.stage_map)
+            .map_err(anyhow::Error::msg)?;
         Ok(cal)
     }
 }
+fn geometry_for_calibration(cal: &Calibration) -> Result<&'static TrunkGeometry> {
+    let matches = |geometry: &'static TrunkGeometry| {
+        geometry.stage_map.groups.iter().all(|group| {
+            let columns: usize = geometry
+                .stage_map
+                .families
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| group.families & (1 << index) != 0)
+                .map(|(_, family)| family.cols)
+                .sum();
+            cal.families
+                .get(group.name)
+                .is_some_and(|family| family.cols == columns)
+        })
+    };
+    let flash_padded_groups = [
+        ("qkv", FLASH_NEXT.cols(Family::GdnQkv)),
+        (
+            "zab",
+            FLASH_NEXT.panels(Shape::GdnIn) * PANEL_COLS - FLASH_NEXT.cols(Family::GdnQkv),
+        ),
+        ("q", FLASH_NEXT.cols(Family::QsaQ)),
+        (
+            "kvidx",
+            FLASH_NEXT.panels(Shape::QsaIn) * PANEL_COLS - FLASH_NEXT.cols(Family::QsaQ),
+        ),
+    ];
+    let matches_flash_calibration = flash_padded_groups.iter().all(|(name, cols)| {
+        cal.families
+            .get(*name)
+            .is_some_and(|family| family.cols == *cols)
+    });
+    if matches(&MOE_35B) {
+        Ok(&MOE_35B)
+    } else if matches(&FLASH_NEXT) || matches_flash_calibration {
+        Ok(&FLASH_NEXT)
+    } else {
+        bail!("measurement family columns match neither supported trunk geometry")
+    }
+}
+
 pub(crate) fn calibrate_command(args: CalibrateArgs) -> Result<()> {
     let bytes = fs::read(&args.from).with_context(|| format!("read {}", args.from.display()))?;
     let input: Measurements =
@@ -76,7 +122,8 @@ pub(crate) fn calibrate_command(args: CalibrateArgs) -> Result<()> {
         .context("uname output is not UTF-8")?
         .trim();
     let cal = input.assemble(release)?;
-    cal.store(&args.out, &FLASH_NEXT)
+    let geometry = geometry_for_calibration(&cal)?;
+    cal.store(&args.out, geometry.stage_map)
         .map_err(anyhow::Error::msg)?;
     println!(
         "npu-trunk: calibration={} schema_version={}",
@@ -127,7 +174,10 @@ mod tests {
             let input: Measurements = serde_json::from_str(source).unwrap();
             let release = input.key.kernel.uname_release.clone();
             let cal = input.assemble(&release).unwrap();
-            assert_eq!(cal.schema_version, 4);
+            assert!(std::ptr::eq(
+                geometry_for_calibration(&cal).unwrap(),
+                &FLASH_NEXT
+            ));
             assert_eq!(cal.families["qkv"].out_dtype, "bf16");
             assert_eq!(cal.families["zab"].out_dtype, "f32");
             assert_eq!(cal.glue.consume_mode, "retile");
@@ -155,5 +205,29 @@ mod tests {
                 assert!(serde_json::from_value::<Measurements>(incomplete).is_err());
             }
         }
+    }
+    #[test]
+    fn npu_trunk_measurements_select_moe_35b_geometry_from_group_widths() {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../hipfire-arch-qwen4/tests/fixtures/npu_trunk/g80bf16-stock-v2.json"
+        ))
+        .unwrap();
+        for (name, cols) in [("qkv", 8192), ("zab", 4160), ("q", 8192), ("kvidx", 1664)] {
+            value["families"][name]["cols"] = serde_json::json!(cols);
+        }
+        let input: Measurements = serde_json::from_value(value.clone()).unwrap();
+        let release = input.key.kernel.uname_release.clone();
+        let cal = input.assemble(&release).unwrap();
+        assert!(std::ptr::eq(
+            geometry_for_calibration(&cal).unwrap(),
+            &MOE_35B
+        ));
+
+        value["families"]["qkv"]["cols"] = serde_json::json!(8193);
+        let input: Measurements = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            input.assemble(&release).unwrap_err().to_string(),
+            "measurement family columns match neither supported trunk geometry"
+        );
     }
 }

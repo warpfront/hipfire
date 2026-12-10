@@ -275,6 +275,7 @@ impl NpuTrunk {
                     .map(|&shape| {
                         program(shape, BANK_ROWS).map(|b| PanelProgram {
                             shape,
+                            k: K,
                             pdi: b.pdi,
                             txn: b.txn,
                             padded_rows: BANK_ROWS,
