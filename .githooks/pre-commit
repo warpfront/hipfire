@@ -10,8 +10,9 @@
 #   1) Speed gate (~30s): prefill/decode tok/s must stay within tolerance
 #      of the committed ground-floor baselines. Failure = perf regression.
 #
-# The GPU gates (speed, serve-loop, qwen2 reset, agentic, pp) are skipped on a box
-# that has ~/.halo-gpu.lock (HIPF-1073). HIPFIRE_PRECOMMIT_GPU=1|0 overrides.
+# The GPU gates (speed, serve-loop, qwen2 reset, agentic, pp) are skipped where the
+# halo GPU lock exists, `${HALO_GPU_LOCK:-~/.halo-gpu.lock}` (HIPF-1073).
+# HIPFIRE_PRECOMMIT_GPU=1 runs them. Any other value, an empty one too, skips them.
 #
 # Path-gated heavy gates (only fire when the matching feature is touched):
 #
@@ -151,17 +152,20 @@ fi
 
 # ── GPU gates: serve-loop, qwen2 reset, agentic, pp, speed (everything below) ──
 # They run GPU processes under /tmp/hipfire-gpu.lock (scripts/gpu-lock.sh), not
-# under the halo queue lock. A box that has that lock (${HALO_GPU_LOCK:-~/.halo-gpu.lock})
-# queues every GPU command through halo-gpu-run, so there the hook skips them: a plain
-# `git commit` must not use the GPU outside that queue (HIPF-1073). Run a gate on
-# demand inside the queue, after you build its binary outside the hold:
-#   halo-gpu-run --issue HIPF-N --class short -- ./scripts/speed-gate.sh --fast
-# HIPFIRE_PRECOMMIT_GPU=1 forces the gates on. Any other value (0, no, ...) skips them.
+# under the halo GPU lock. A box that has that lock queues every GPU command
+# through halo-gpu-run, so there the hook skips them: a plain `git commit` must not
+# use the GPU outside that queue (HIPF-1073). Build the binary outside the hold, then
+# run the gate inside it (hint below).
+# HIPFIRE_PRECOMMIT_GPU=1 forces the gates on. Any other value (0, no, empty) skips them.
 GPU_GATES_DEFAULT=1
 if [ -e "${HALO_GPU_LOCK:-$HOME/.halo-gpu.lock}" ]; then GPU_GATES_DEFAULT=0; fi
-if [ "${HIPFIRE_PRECOMMIT_GPU:-$GPU_GATES_DEFAULT}" != 1 ]; then
-    echo "=== GPU gates skipped (HIPFIRE_PRECOMMIT_GPU=${HIPFIRE_PRECOMMIT_GPU:-unset; halo GPU lock present}) ===" >&2
-    echo "Run a gate in the GPU queue: halo-gpu-run --issue HIPF-N --class short -- ./scripts/speed-gate.sh --fast" >&2
+if [ "${HIPFIRE_PRECOMMIT_GPU-$GPU_GATES_DEFAULT}" != 1 ]; then
+    echo "=== GPU gates skipped (HIPFIRE_PRECOMMIT_GPU=${HIPFIRE_PRECOMMIT_GPU-unset; halo GPU lock present}) ===" >&2
+    if [ "$GPU_GATES_DEFAULT" = 0 ]; then
+        echo "Run a gate in the GPU queue. Build first, outside the queue:" >&2
+        echo "  cargo build --release -p hipfire-daemon" >&2
+        echo "  halo-gpu-run --issue HIPF-N --class short -- ./scripts/qwen2-reset-gate.sh" >&2
+    fi
     exit 0
 fi
 

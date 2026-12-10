@@ -5,7 +5,7 @@
 # GPU-free gate stubs record in `free` and fail when STUB_FAIL names them.
 set -u
 # Env config overrides the repo-local core.quotePath pin below.
-unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT HIPFIRE_PRECOMMIT_GPU
+unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT HIPFIRE_PRECOMMIT_GPU HALO_GPU_LOCK
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 cd "$T" && git init -q . && git config core.quotePath true && mkdir -p .githooks scripts
@@ -24,7 +24,7 @@ printf 'import os, sys\nsys.exit(os.environ.get("STUB_FAIL") == "maps")\n' > scr
 printf ":\n" > scripts/leanup-ratchets.sh
 fail=0
 HOOK_ENV="HIPFIRE_PRECOMMIT_GPU=1" # VAR=val words for the hook; the halo-lock cases override it
-run() { # name expect(gates|none) paths...; WANT_RC (default 0), WANT_FREE (a GPU-free gate that must have run)
+run() { # name expect(gates|none) paths...; WANT_RC (default 0), WANT_FREE (a GPU-free gate that must have run), WANT_HINT (yes|no: queue hint in the output)
     local name=$1 expect=$2 rc reason; shift 2
     : > "$T/calls"; : > "$T/free"; git reset -q; mkdir -p benchmarks/engine-loop-ab crates/x/src
     for f in "$@"; do mkdir -p "$(dirname "$f")"; echo "$RANDOM" > "$f"; git add -f "$f"; done
@@ -34,6 +34,8 @@ run() { # name expect(gates|none) paths...; WANT_RC (default 0), WANT_FREE (a GP
     elif [ "$expect" = none ] && [ -s "$T/calls" ]; then reason="gates ran"
     elif [ "$expect" = gates ] && ! grep -q gate "$T/calls"; then reason="no gate"
     elif [ -n "${WANT_FREE:-}" ] && ! grep -q "$WANT_FREE" "$T/free"; then reason="GPU-free gate $WANT_FREE did not run"
+    elif [ "${WANT_HINT:-}" = yes ] && ! grep -q halo-gpu-run "$T/out"; then reason="no queue hint"
+    elif [ "${WANT_HINT:-}" = no ] && grep -q halo-gpu-run "$T/out"; then reason="queue hint on a box without the lock"
     else echo "ok   $name"; return; fi
     echo "FAIL $name: $reason"
     sed 's/^/    /' "$T/out"
@@ -50,10 +52,12 @@ run mixed gates crates/x/src/forward.rs benchmarks/engine-loop-ab/mq4-a.json
 # The skip comes after every GPU-free gate and before every GPU gate, so each case
 # below pins one side: GPU-free gates still run and still fail (rc 1), GPU gates do not.
 mkdir -p "$T/halo" "$T/plain"; : > "$T/halo/.halo-gpu.lock"
-HOOK_ENV="HOME=$T/plain HIPFIRE_PRECOMMIT_GPU=0" run gpu-off none crates/x/src/forward.rs
+HOOK_ENV="HOME=$T/plain HIPFIRE_PRECOMMIT_GPU=0" WANT_HINT=no run gpu-off none crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/plain HIPFIRE_PRECOMMIT_GPU=true" run gpu-other-value none crates/x/src/forward.rs
-HOOK_ENV="HOME=$T/halo" run halo-lock-default none crates/x/src/forward.rs
+HOOK_ENV="HOME=$T/plain HIPFIRE_PRECOMMIT_GPU=" run gpu-empty-value none crates/x/src/forward.rs
+HOOK_ENV="HOME=$T/halo" WANT_HINT=yes run halo-lock-default none crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/plain HALO_GPU_LOCK=$T/halo/.halo-gpu.lock" run halo-lock-env none crates/x/src/forward.rs
+HOOK_ENV="HOME=$T/halo HALO_GPU_LOCK=$T/missing.lock" run halo-lock-env-missing gates crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/halo HIPFIRE_PRECOMMIT_GPU=1" run halo-lock-forced gates crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/plain" run no-halo-lock-default gates crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/halo" run halo-lock-serve none crates/hipfire-runtime/examples/daemon.rs

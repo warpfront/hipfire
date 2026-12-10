@@ -80,13 +80,17 @@ first load. See
 `core.hooksPath=.githooks` and makes the local pre-commit hook
 executable.
 
-The hook skips its GPU gates (speed, serve-loop, qwen2 reset, agentic, pp) on a
-box where the halo queue lock exists (`${HALO_GPU_LOCK:-~/.halo-gpu.lock}`) and
-all GPU commands go through `halo-gpu-run`. `HIPFIRE_PRECOMMIT_GPU=1` runs them.
-Any other value skips them on any box. On such a box the commit does not check
-the speed floor. Build `bench_qwen35_mq4` first, then run
-`halo-gpu-run --issue HIPF-N --class short -- ./scripts/speed-gate.sh --fast`
-before you push a change to kernels, dispatch or the forward pass.
+The hook skips its GPU gates (speed, serve-loop, qwen2 reset, agentic, pp) where
+the halo GPU lock exists (`${HALO_GPU_LOCK:-~/.halo-gpu.lock}`). A box with that
+lock sends all GPU commands through `halo-gpu-run`. Set `HIPFIRE_PRECOMMIT_GPU=1`
+to run the gates. Any other value, an empty one too, skips them on any box.
+
+On halo, nothing at commit checks the speed floor. The speed gate skips there,
+because no `qwen3.5-*.mq4` model is installed. The A/B run of the PR review gives
+the perf cover. To run the qwen2 reset gate for a change to `daemon.rs` or
+`speculative.rs`, build the daemon outside the queue:
+`cargo build --release -p hipfire-daemon`. Then run
+`halo-gpu-run --issue HIPF-N --class short -- ./scripts/qwen2-reset-gate.sh`.
 
 Generated files are never hand-edited: `cargo xtask regen` rebuilds them
 from the tree. The mechanical half of each crate map is not committed at
