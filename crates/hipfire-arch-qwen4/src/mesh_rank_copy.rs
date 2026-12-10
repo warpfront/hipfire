@@ -53,6 +53,7 @@
 
 use crate::bundle::{BundleError, Qwen4Bundle};
 use crate::config::Qwen4Config;
+use crate::gpu_forward_lanes::LANE_MAX_ROWS;
 use crate::kv_backend::Qwen4ContextCommit;
 use crate::lane::census::LaneSpecBudget;
 use crate::lane::{LaneCopyConfig, LaneSpec, LaneSpecConfig, Qwen4LaneState};
@@ -65,9 +66,11 @@ use crate::mtp_lanes::{
     PendingWindow, PreparedLaneWindow,
 };
 use crate::mtp_spec::{qwen4_ngram_take_cap, HeadLag, HeadTicket, TargetTicket};
+use crate::state::Qwen4StateSnapshot;
 use hipfire_dispatch::pipeline::DraftHeadRequestState;
 use hipfire_runtime::spec::GreedyAccept;
 use rdna_compute::{DType, Gpu, GpuTensor};
+use smallvec::SmallVec;
 
 // ---------------------------------------------------------------------------
 // Host rules (pure: unit-tested on the CPU)
@@ -813,7 +816,7 @@ pub(crate) enum PreparedRankLane {
     /// A verify window finished through `prepare_native_window` (head live).
     Window(PreparedLaneWindow),
     /// A verify window of a head-free lane: the target ticket, validated.
-    TargetOnly { target: TargetTicket },
+    TargetOnly(RetainedWindow),
     /// A one-row window: only an unused head ticket (an abandoned probe) is
     /// left to consume.
     Row { head_ticket: Option<HeadTicket> },
@@ -886,9 +889,9 @@ pub(crate) fn prepare_rank_lane(
     let forced = matches!(p.plan.kind, LaneKind::Forced(_));
     match prep {
         HeadPrepare::TargetOnly if rows > 1 => {
-            let target = prepare_target_only(bundle, gpu, lane, p.decision, p.verify, p.row_begin)?;
+            let window = prepare_target_only(bundle, gpu, lane, p.decision, p.verify, p.row_begin)?;
             Ok(RankPrepared {
-                lane: PreparedRankLane::TargetOnly { target },
+                lane: PreparedRankLane::TargetOnly(window),
                 head_rows: 0,
             })
         }
@@ -1031,6 +1034,19 @@ fn take_unused_head_ticket(
     Ok(Some(ticket))
 }
 
+/// A head-free lane's verify window after its commit: the target ticket
+/// stays retained ([`Qwen4Bundle::retain_target_validated`]) with what a
+/// later rollback of the window needs, until the lane's next snapshot.
+pub(crate) struct RetainedWindow {
+    ticket: Qwen4StateSnapshot,
+    /// The seed's position.
+    position: usize,
+    /// The verify rows: the seed and the drafts.
+    rows: SmallVec<[u32; LANE_MAX_ROWS]>,
+    /// The lane's first row in the step (its PLE rows).
+    row_begin: usize,
+}
+
 /// The target half of a verify window on a head-free lane: the ring rollback
 /// to the consumed rows and the target ticket's validation (no head, no
 /// pending hidden: a head-free lane never drafts again). `row_begin`: the
@@ -1042,7 +1058,7 @@ pub(crate) fn prepare_target_only(
     decision: &LaneDecision,
     verify: &VerifyLane,
     row_begin: usize,
-) -> Result<TargetTicket, String> {
+) -> Result<RetainedWindow, String> {
     let rows = verify.rows.len();
     let consumed = decision.consumed_rows;
     if consumed == 0 || consumed > rows {
@@ -1099,7 +1115,67 @@ pub(crate) fn prepare_target_only(
     }
     lane_call(bundle.with_lane(state, None, |b| b.validate_commit(snapshot)))
         .map_err(|e| format!("target-only window: stale target ticket: {e}"))?;
-    Ok(target)
+    Ok(RetainedWindow {
+        ticket: snapshot,
+        position,
+        rows: SmallVec::from_slice(&verify.rows),
+        row_begin,
+    })
+}
+
+/// [`MeshLanes::trim_window`] of a head-free lane: a stop on the `kept`-th
+/// committed token of the window the step just committed keeps only the
+/// seed and the `kept - 1` tokens before it, by the captured-row rollback
+/// of the singleton's terminal repair
+/// (`SpecTarget::repair_committed_prefix`). Returns the stop token, the
+/// lane's unrun last pick. The ticket is consumed either way.
+///
+/// [`MeshLanes::trim_window`]: hipfire_runtime::mesh_family::MeshLanes::trim_window
+pub(crate) fn trim_target_only(
+    bundle: &mut Qwen4Bundle,
+    gpu: &mut Gpu,
+    lane: &mut Qwen4LaneState,
+    kept: usize,
+) -> Result<u32, String> {
+    let Qwen4LaneState {
+        state, retained, ..
+    } = lane;
+    let w = retained
+        .take()
+        .ok_or("terminal trim: the lane retains no window")?;
+    let consumed = state.position.wrapping_sub(w.position);
+    if kept == 0 || kept >= consumed || consumed > w.rows.len() {
+        return Err(format!(
+            "terminal trim: keep {kept} of the {consumed} rows the window kept"
+        ));
+    }
+    let ple_normed = bundle
+        .lane_ple_normed_rows(w.row_begin, w.rows.len())
+        .map_err(|e| format!("terminal trim: PLE rows: {e}"))?;
+    let rolled = lane_call(bundle.with_lane(state, None, |b| {
+        b.validate_commit(w.ticket)?;
+        let rolled = b.rollback_verify_rows_retain_with(
+            gpu,
+            w.ticket,
+            kept,
+            w.rows.len(),
+            &w.rows,
+            &ple_normed,
+        );
+        if b.validate_commit(w.ticket).is_ok() {
+            b.commit_validated(w.ticket);
+        }
+        rolled
+    }));
+    rolled.map_err(|e| format!("terminal trim: ring rollback: {e}"))?;
+    if state.position != w.position + kept {
+        return Err(format!(
+            "terminal trim ended at {}, expected {}",
+            state.position,
+            w.position + kept
+        ));
+    }
+    Ok(w.rows[kept])
 }
 
 /// Consume the tickets of a prepared lane (no GPU operation).
@@ -1113,16 +1189,17 @@ pub(crate) fn publish_rank_lane(
         PreparedRankLane::Window(window) => {
             publish_lane_window(bundle, gpu, lane, window).map(|_| ())
         }
-        PreparedRankLane::TargetOnly { target } => {
-            let TargetTicket::Local(snapshot) = target else {
-                return Err("a mesh ticket on a local lane".to_string());
-            };
-            let Qwen4LaneState { state, .. } = lane;
+        PreparedRankLane::TargetOnly(window) => {
+            let Qwen4LaneState {
+                state, retained, ..
+            } = lane;
             lane_call(bundle.with_lane(state, None, |b| {
-                b.commit_validated(snapshot);
+                b.retain_target_validated(window.ticket);
                 Ok::<(), BundleError>(())
             }))
-            .map_err(|e| format!("publish target-only window: {e}"))
+            .map_err(|e| format!("publish target-only window: {e}"))?;
+            *retained = Some(window);
+            Ok(())
         }
         PreparedRankLane::Row { head_ticket: None } => Ok(()),
         PreparedRankLane::Row {

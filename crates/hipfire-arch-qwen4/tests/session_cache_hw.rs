@@ -37,6 +37,10 @@
 //! window leaves the state byte-equal to the same history as AR decodes it
 //! and continues with AR's tokens.
 //!
+//! `dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next` checks the
+//! same on an engine-loop DFlash2 lane: the lane trims its window to the stop
+//! and its record continues on the resident state.
+//!
 //! Each test loads Flash-Next (tens of GiB of pinned host memory), so run them
 //! one per process thread and only inside a fabric hold that declares that
 //! memory and holds the Flash-Next host lock, e.g. on an R9700:
@@ -73,7 +77,9 @@ use hipfire_arch_qwen4::{admit_hfqm_artifact, GdnStateFormat, Qwen4KvBackend, Qw
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::{HfqFile, HfqModelSource};
+use hipfire_runtime::mesh_family::{LaneWindow, MeshLanes};
 use hipfire_runtime::model_source::SourcePayload;
+use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::serve_contract::CacheDomain;
 use hipfire_runtime::session_cache::{SessionCache, SessionRoute, SessionState, SnapshotParts};
 use hipfire_runtime::spec::{MtpDrafter, SpecAdvance, SpecStep, SpecTarget, Speculator};
@@ -1550,71 +1556,7 @@ fn dflash2_terminal_stop_inside_window_repairs_on_flash_next() {
         "the next window replaces the ticket"
     );
 
-    // Continue `history` live with `suffix`: the seed and the first window.
-    let continue_live =
-        |spec: &mut dyn Speculator, bundle: &mut Qwen4Bundle, gpu: &mut Gpu, history: &[u32]| {
-            let next: Vec<u32> = history.iter().chain(&suffix).copied().collect();
-            let seed = spec
-                .prefill(
-                    gpu,
-                    bundle,
-                    &next,
-                    &suffix,
-                    history.len(),
-                    true,
-                    None,
-                    &never,
-                )
-                .and_then(|outcome| outcome.into_first_token())
-                .expect("live continuation");
-            let w = spec
-                .step(
-                    gpu,
-                    bundle,
-                    next.len(),
-                    seed,
-                    &[seed],
-                    None,
-                    0.0,
-                    usize::MAX,
-                )
-                .expect("continuation window");
-            (seed, w.emit.to_vec())
-        };
-
-    // The same continuation as AR decodes it on the target alone: the suffix
-    // through the target's own forced advance (the route the drafter's
-    // continuation prefill runs it on), its pick as the seed, then `count`
-    // greedy decode rows.
     let logits = gpu.alloc_tensor(&[vocab], DType::F32).expect("AR logits");
-    let continue_ar = |bundle: &mut Qwen4Bundle, gpu: &mut Gpu, history: &[u32], count: usize| {
-        let seed = match SpecTarget::spec_advance(
-            bundle,
-            gpu,
-            &suffix,
-            history.len(),
-            false,
-            &never,
-            None,
-        )
-        .expect("AR continuation prefill")
-        {
-            SpecAdvance::Ready { last_argmax, .. } => last_argmax,
-            SpecAdvance::Aborted => panic!("AR continuation prefill aborted"),
-        };
-        bundle
-            .forward_token(gpu, seed, &logits, None)
-            .expect("AR continuation seed row");
-        let tokens: Vec<u32> = (0..count)
-            .map(|_| {
-                bundle
-                    .forward_token_or_argmax(gpu, None, &logits)
-                    .expect("AR continuation row")
-            })
-            .collect();
-        (seed, tokens)
-    };
-
     let mut mismatches = Vec::new();
     for n in 1..=emit.len() {
         rerun(spec, &mut bundle, &mut gpu);
@@ -1627,50 +1569,14 @@ fn dflash2_terminal_stop_inside_window_repairs_on_flash_next() {
                 .expect("terminal flush"),
             "n {n}: the drafter advances the flush itself"
         );
-        let history: Vec<u32> = a.iter().chain(&before).chain(&emit[..n]).copied().collect();
-        let got = state_digests(&mut bundle, &mut gpu, SessionRoute::Ar, history.len());
-        let got_next = continue_live(spec, &mut bundle, &mut gpu, &history);
-
-        // Reference: the same history as AR decodes it. The prompt prefill is
-        // the run's own; every generated row goes through the target's decode
-        // route one at a time (the DFlash2 verify's armed rows and the
-        // repair's captured-row rollback reproduce it row by row) and the stop
-        // row through the target's forced advance, the route the run's flush
-        // takes. Rows teacher-forced through the drafter are no AR reference:
-        // on gfx11 they take the canonical GDN prefill stream, not decode.
-        spec.prefill(&mut gpu, &mut bundle, &a, &a, 0, false, None, &never)
-            .expect("reference prefill");
-        for &token in before.iter().chain(&emit[..n - 1]) {
-            bundle
-                .forward_token(&mut gpu, token, &logits, None)
-                .expect("AR row");
-        }
-        SpecTarget::spec_advance(
-            &mut bundle,
-            &mut gpu,
-            &emit[n - 1..n],
-            start + n,
-            false,
-            &never,
-            None,
-        )
-        .expect("reference stop row");
-        let want = state_digests(&mut bundle, &mut gpu, SessionRoute::Ar, history.len());
-        // Greedy speculative decoding emits AR's tokens: the repaired turn's
-        // seed and first window against the AR continuation.
-        let want_next = continue_ar(&mut bundle, &mut gpu, &history, got_next.1.len());
-
-        let parts: Vec<usize> = (0..want.len().max(got.len()))
-            .filter(|&i| want.get(i) != got.get(i))
-            .collect();
-        println!(
-            "n {n}: history {} differing state parts {parts:?} of {}; next repaired {got_next:?} \
-             reference {want_next:?}",
-            history.len(),
-            want.len()
-        );
-        if !parts.is_empty() || got_next != want_next {
-            mismatches.push((n, parts, got_next, want_next));
+        let turn = DflashTurn {
+            prompt: &a,
+            before: &before,
+            window: &emit,
+            suffix: &suffix,
+        };
+        if let Some(mismatch) = turn.against_ar(spec, &mut bundle, &mut gpu, &logits, n) {
+            mismatches.push((n, mismatch));
         }
     }
     assert!(
@@ -1681,6 +1587,296 @@ fn dflash2_terminal_stop_inside_window_repairs_on_flash_next() {
     gpu.free_tensor(logits).expect("free logits");
     speculator.free(&mut gpu);
     bundle.free_gpu(&mut gpu).expect("free bundle");
+}
+
+/// A DFlash2 turn that generated `before` (ending with the window's seed)
+/// after `prompt`, then the greedy `window`; the next turn sends `suffix`.
+struct DflashTurn<'a> {
+    prompt: &'a [u32],
+    before: &'a [u32],
+    window: &'a [u32],
+    suffix: &'a [u32],
+}
+
+/// The differing state parts (0 = metadata), the live next turn (seed and
+/// first window) and AR's next turn.
+type TurnMismatch = (Vec<usize>, (u32, Vec<u32>), (u32, Vec<u32>));
+
+impl DflashTurn<'_> {
+    /// The turn stopped on `window[n - 1]` and the resident state holds its
+    /// history live: its state and the next turn, continued live, against
+    /// the same history as AR decodes it. `None`: byte-identical state and
+    /// AR's next tokens.
+    fn against_ar(
+        &self,
+        spec: &mut dyn Speculator,
+        bundle: &mut Qwen4Bundle,
+        gpu: &mut Gpu,
+        logits: &GpuTensor,
+        n: usize,
+    ) -> Option<TurnMismatch> {
+        let never = || false;
+        let history: Vec<u32> = self
+            .prompt
+            .iter()
+            .chain(self.before)
+            .chain(&self.window[..n])
+            .copied()
+            .collect();
+        let got = state_digests(bundle, gpu, SessionRoute::Ar, history.len());
+        // Continue `history` live with `suffix`: the seed and the first window.
+        let next: Vec<u32> = history.iter().chain(self.suffix).copied().collect();
+        let seed = spec
+            .prefill(
+                gpu,
+                bundle,
+                &next,
+                self.suffix,
+                history.len(),
+                true,
+                None,
+                &never,
+            )
+            .and_then(|outcome| outcome.into_first_token())
+            .expect("live continuation");
+        let w = spec
+            .step(
+                gpu,
+                bundle,
+                next.len(),
+                seed,
+                &[seed],
+                None,
+                0.0,
+                usize::MAX,
+            )
+            .expect("continuation window");
+        let got_next = (seed, w.emit.to_vec());
+
+        // Reference: the same history as AR decodes it. The prompt prefill is
+        // the run's own; every generated row goes through the target's decode
+        // route one at a time (the DFlash2 verify's armed rows and the
+        // repair's captured-row rollback reproduce it row by row) and the stop
+        // row through the target's forced advance, the route the run's flush
+        // takes. Rows teacher-forced through the drafter are no AR reference:
+        // on gfx11 they take the canonical GDN prefill stream, not decode.
+        spec.prefill(
+            gpu,
+            bundle,
+            self.prompt,
+            self.prompt,
+            0,
+            false,
+            None,
+            &never,
+        )
+        .expect("reference prefill");
+        for &token in self.before.iter().chain(&self.window[..n - 1]) {
+            bundle
+                .forward_token(gpu, token, logits, None)
+                .expect("AR row");
+        }
+        SpecTarget::spec_advance(
+            bundle,
+            gpu,
+            &self.window[n - 1..n],
+            history.len() - 1,
+            false,
+            &never,
+            None,
+        )
+        .expect("reference stop row");
+        let want = state_digests(bundle, gpu, SessionRoute::Ar, history.len());
+        // Greedy speculative decoding emits AR's tokens: the same continuation
+        // as AR decodes it on the target alone. The suffix runs through the
+        // target's own forced advance (the route the drafter's continuation
+        // prefill runs it on), its pick is the seed, then greedy decode rows.
+        let seed = match SpecTarget::spec_advance(
+            bundle,
+            gpu,
+            self.suffix,
+            history.len(),
+            false,
+            &never,
+            None,
+        )
+        .expect("AR continuation prefill")
+        {
+            SpecAdvance::Ready { last_argmax, .. } => last_argmax,
+            SpecAdvance::Aborted => panic!("AR continuation prefill aborted"),
+        };
+        bundle
+            .forward_token(gpu, seed, logits, None)
+            .expect("AR continuation seed row");
+        let tokens: Vec<u32> = (0..got_next.1.len())
+            .map(|_| {
+                bundle
+                    .forward_token_or_argmax(gpu, None, logits)
+                    .expect("AR continuation row")
+            })
+            .collect();
+        let want_next = (seed, tokens);
+
+        let parts: Vec<usize> = (0..want.len().max(got.len()))
+            .filter(|&i| want.get(i) != got.get(i))
+            .collect();
+        println!(
+            "n {n}: history {} differing state parts {parts:?} of {}; next repaired {got_next:?} \
+             reference {want_next:?}",
+            history.len(),
+            want.len()
+        );
+        (!parts.is_empty() || got_next != want_next).then_some((parts, got_next, want_next))
+    }
+}
+
+/// The engine-loop lane variant of
+/// `dflash2_terminal_stop_inside_window_repairs_on_flash_next`: the request
+/// runs its DFlash2 windows in an engine lane ([`MeshLanes::park_window`],
+/// [`MeshLanes::step_windows`]). A stop on the `n`-th token of a full window
+/// trims the lane ([`MeshLanes::trim_window`], for every token but the last),
+/// and the record continues on the resident state ([`MeshLanes::unpark`],
+/// which flushes the stop row through the drafter's forced advance). For
+/// every `n` the state is byte-identical to the same history as AR decodes
+/// it, and the next turn's seed and first window emit AR's tokens.
+///
+/// `cargo test -p hipfire-arch-qwen4 --release --test session_cache_hw --
+/// --ignored dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next`
+/// with `HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT` naming the DFlash2 draft.
+/// The control `HIPFIRE_SESSION_CACHE_LANE_TRIM=off` skips the trim and must
+/// fail.
+#[test]
+#[ignore = "needs a HIP GPU, HIPFIRE_SESSION_CACHE_MODEL and HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT"]
+fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
+    let draft = std::env::var(DFLASH2_DRAFT_ENV)
+        .unwrap_or_else(|_| panic!("{DFLASH2_DRAFT_ENV} must name the Flash-Next DFlash2 draft"));
+    let trim = std::env::var("HIPFIRE_SESSION_CACHE_LANE_TRIM").as_deref() != Ok("off");
+    let Loaded {
+        mut bundle,
+        gpu,
+        tokenizer,
+        vocab,
+        ..
+    } = load(false, u64::MAX >> 1, None);
+    let mut gpus = Gpus::single(gpu, bundle.config.num_hidden_layers);
+    let mut speculator = hipfire_runtime::dflash2_spec::build_dflash2_speculator(
+        &mut gpus.devices[0],
+        &draft,
+        &mut bundle,
+        MAX_SEQ,
+        8,
+    )
+    .expect("DFlash2 speculator");
+    // The daemon's staging: one draft block per lane window.
+    let rows = speculator
+        .block_size()
+        .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS);
+    bundle
+        .stage_lanes_external(
+            &mut gpus.devices[0],
+            1,
+            1,
+            rows,
+            tokenizer.special_token_id("<|im_end|>"),
+        )
+        .expect("DFlash2 lanes");
+    let spec = speculator.as_mut();
+    let never = || false;
+    // The text and continuation of the singleton test.
+    let text: Vec<String> = (1..=1700).map(|i| i.to_string()).collect();
+    let a = tokenizer.encode(&text.join(", "));
+    let suffix = tokenizer.encode(" And now count backwards from 50:");
+
+    // The request's prompt on the resident state, then its windows in lane
+    // `tag` until `pick`: the window's index, the generated tokens before it
+    // (ending with its seed) and its committed tokens.
+    let lane_window = |spec: &mut dyn Speculator,
+                       bundle: &mut Qwen4Bundle,
+                       gpus: &mut Gpus,
+                       tag: u64,
+                       pick: &dyn Fn(usize, &LaneWindow) -> bool| {
+        let first = spec
+            .prefill(&mut gpus.devices[0], bundle, &a, &a, 0, false, None, &never)
+            .and_then(|outcome| outcome.into_first_token())
+            .expect("DFlash2 prefill");
+        MeshLanes::park_window(bundle, gpus, tag, &a, &[first], spec, 512).expect("lane park");
+        spec.reset(&mut gpus.devices[0])
+            .expect("parked drafter reset");
+        let mut stream = vec![first];
+        for index in 0..64 {
+            let window = MeshLanes::step_windows(bundle, gpus, &[(tag, usize::MAX)])
+                .expect("lane window")
+                .pop()
+                .expect("one lane window");
+            if pick(index, &window) {
+                return (index, stream, window.committed);
+            }
+            stream.extend_from_slice(&window.committed);
+        }
+        panic!("no DFlash2 lane window in 64 matched");
+    };
+
+    // A full window: every draft accepted.
+    let (k, before, window) = lane_window(spec, &mut bundle, &mut gpus, 0, &|_, w| {
+        w.committed.len() == rows
+    });
+    MeshLanes::free_lane(&mut bundle, 0);
+    println!(
+        "lane window {k} at {}: seed {}, committed {window:?}, trim {trim}",
+        a.len() + before.len() - 1,
+        before.last().unwrap()
+    );
+    let turn = DflashTurn {
+        prompt: &a,
+        before: &before,
+        window: &window,
+        suffix: &suffix,
+    };
+    let logits = gpus.devices[0]
+        .alloc_tensor(&[vocab], DType::F32)
+        .expect("AR logits");
+    let mut mismatches = Vec::new();
+    for n in 1..=window.len() {
+        let tag = n as u64;
+        let (_, again, w) = lane_window(spec, &mut bundle, &mut gpus, tag, &|i, _| i == k);
+        assert_eq!(
+            (again.as_slice(), w.as_slice()),
+            (before.as_slice(), window.as_slice()),
+            "the rerun reproduces the window"
+        );
+        // The engine trims a window that the request stops inside.
+        if trim && n < window.len() {
+            MeshLanes::trim_window(&mut bundle, &mut gpus, tag, n).expect("terminal trim");
+        }
+        // The committed turn's lane record continues on the resident state.
+        let history: Vec<u32> = a
+            .iter()
+            .chain(&before)
+            .chain(&window[..n])
+            .copied()
+            .collect();
+        if let Err(error) =
+            MeshLanes::unpark(&mut bundle, &mut gpus, tag, &history, Some(&mut *spec))
+        {
+            println!("n {n}: the record does not continue: {error:?}");
+            MeshLanes::free_lane(&mut bundle, tag);
+            mismatches.push((n, format!("unpark: {error:?}")));
+            continue;
+        }
+        if let Some(mismatch) = turn.against_ar(spec, &mut bundle, &mut gpus.devices[0], &logits, n)
+        {
+            mismatches.push((n, format!("{mismatch:?}")));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "a trimmed DFlash2 lane terminal differs from AR \
+         (n, differing state parts (0 = metadata), repaired next, AR next): {mismatches:?}"
+    );
+    let gpu = &mut gpus.devices[0];
+    gpu.free_tensor(logits).expect("free logits");
+    speculator.free(gpu);
+    bundle.free_gpu(gpu).expect("free bundle");
 }
 
 #[cfg(feature = "reference-parity")]

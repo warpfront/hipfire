@@ -1509,6 +1509,10 @@ pub struct Qwen4LaneState {
     pub spec: Option<LaneSpec>,
     /// The routed window between `draft_step` and `commit_step`.
     pub(crate) window: Option<PendingWindow>,
+    /// The last committed verify window of a head-free lane, its target
+    /// ticket retained until the next snapshot
+    /// ([`crate::mesh_rank_copy::trim_target_only`]).
+    pub(crate) retained: Option<crate::mesh_rank_copy::RetainedWindow>,
 }
 
 /// A lane-table cell: host bookkeeping plus a device payload that outlives
@@ -1529,6 +1533,7 @@ impl LaneCell for Qwen4LaneState {
             state,
             spec,
             window: None,
+            retained: None,
         }
     }
 

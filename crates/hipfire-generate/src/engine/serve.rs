@@ -2356,6 +2356,15 @@ impl Batch for Ctx<'_> {
             .collect())
     }
 
+    fn trim_window(&mut self, idx: usize, kept: usize) -> Result<(), String> {
+        let tag = self.live(idx).tag;
+        self.state
+            .mesh_family()
+            .and_then(|family| family.mesh_lanes())
+            .ok_or("the load staged no engine lanes")?
+            .trim_window(self.gpus, tag, kept)
+    }
+
     fn commit_prompt(&mut self, idx: usize) {
         let prompt_len = self.live(idx).prompt.len();
         let BatchLane::Running(lane) = &mut self.sched.lanes[idx] else {
