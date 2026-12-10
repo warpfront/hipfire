@@ -6992,23 +6992,24 @@ fn run_retained_verify_forward(
         gpu.active_stream = Some(gpu.hip.stream_create()?);
     }
 
+    let body = |gpu: &mut Gpu| {
+        dflash_direct_verify_forward(
+            gpu,
+            target,
+            draft_tokens,
+            start_pos,
+            hidden_rb,
+            final_hidden,
+            gdn_tape.as_deref_mut(),
+            pbs,
+            fusion,
+        )
+    };
     // SAFETY: `binding` fingerprints every allocation the tape names, the
     // target and scratch stay borrowed for the window, and the inputs are staged above.
     unsafe {
         ctx.state
-            .run_window(gpu, ctx.selected, &ctx.binding, start_pos, |gpu| {
-                dflash_direct_verify_forward(
-                    gpu,
-                    target,
-                    draft_tokens,
-                    start_pos,
-                    hidden_rb,
-                    final_hidden,
-                    gdn_tape.as_deref_mut(),
-                    pbs,
-                    fusion,
-                )
-            })
+            .run_window(gpu, ctx.selected, &ctx.binding, start_pos, body)
     }
 }
 

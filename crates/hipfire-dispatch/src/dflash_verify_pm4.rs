@@ -28,6 +28,7 @@
 use hip_bridge::{HipError, HipResult};
 use rdna_compute::replay::{
     PreparedReplayIdentity, RecordedKernargSnapshot, ReplayController, ReplayQuiescence,
+    RetainedReplayFailure,
 };
 use rdna_compute::Gpu;
 use serde::Serialize;
@@ -620,6 +621,10 @@ impl DflashVerifyPm4 {
     /// Every allocation the prepared tape names must be live and in the layout
     /// that `binding` fingerprints, and the host inputs of the window must be
     /// staged, when the route is [`DflashVerifyRoute::Pm4`].
+    ///
+    /// A failed replay, and only a failed replay, adds one to
+    /// `counters().replay_failures`. The caller uses that counter to tell a
+    /// replay failure (retry on HIP after proven quiescence) from a body error.
     pub unsafe fn run_window(
         &mut self,
         gpu: &mut Gpu,
@@ -634,10 +639,7 @@ impl DflashVerifyPm4 {
             }
             DflashVerifyRoute::PrimeDirect => {
                 let result = body(gpu);
-                if result.is_ok() {
-                    self.note_prime_success(binding.clone());
-                }
-                result
+                self.record_prime(result, binding)
             }
             DflashVerifyRoute::CaptureRecord => {
                 let max_position = binding.max_position;
@@ -714,41 +716,7 @@ impl DflashVerifyPm4 {
                         })
                 })();
                 self.swap_controller(gpu)?;
-                match outcome {
-                    Ok(CaptureStep::Calibrated(snapshot)) => {
-                        self.note_calibration_capture(snapshot, start_pos);
-                        Ok(())
-                    }
-                    Ok(CaptureStep::Ready {
-                        identity,
-                        position_bindings,
-                    }) => {
-                        self.note_capture();
-                        self.note_position_bindings(position_bindings);
-                        self.note_ready(binding.clone(), identity);
-                        Ok(())
-                    }
-                    Err(CaptureFailure::Forward(error)) => {
-                        // The body failed mid-capture: KV/DeltaNet/staging may be
-                        // half-written, so there is nothing to salvage here.
-                        self.poison(format!("DFlash retained capture body failed: {error:?}"));
-                        Err(error)
-                    }
-                    Err(CaptureFailure::Record(reason)) => {
-                        self.poison(reason);
-                        Ok(())
-                    }
-                    Err(CaptureFailure::Contract(reason)) => {
-                        self.note_capture();
-                        self.note_contract_failure(reason);
-                        Ok(())
-                    }
-                    Err(CaptureFailure::Prepare(reason)) => {
-                        self.note_capture();
-                        self.note_prepare_failure(reason);
-                        Ok(())
-                    }
-                }
+                self.record_capture(outcome, start_pos, binding)
             }
             DflashVerifyRoute::Pm4 => {
                 self.swap_controller(gpu)?;
@@ -756,21 +724,7 @@ impl DflashVerifyPm4 {
                 // admitted the window against the prepared binding.
                 let replayed = unsafe { gpu.replay.replay_pm4_checked(start_pos) };
                 self.swap_controller(gpu)?;
-                match replayed {
-                    Ok(_) => {
-                        self.note_replay_success(start_pos);
-                        Ok(())
-                    }
-                    Err(failure) => {
-                        let quiescence = failure.quiescence;
-                        self.note_replay_failure(start_pos, quiescence, failure.error.clone());
-                        Err(retained_hip_error(&format!(
-                            "DFlash retained PM4 replay failed at position {start_pos} \
-                             (quiescence {quiescence:?}): {}",
-                            failure.error
-                        )))
-                    }
-                }
+                self.record_replay(start_pos, replayed.map(|_| ()))
             }
         }
     }
@@ -786,6 +740,85 @@ impl DflashVerifyPm4 {
         })?;
         std::mem::swap(&mut gpu.replay, controller);
         Ok(())
+    }
+
+    /// Record the outcome of a prime window.
+    fn record_prime(
+        &mut self,
+        result: HipResult<()>,
+        binding: &DflashVerifyBinding,
+    ) -> HipResult<()> {
+        if result.is_ok() {
+            self.note_prime_success(binding.clone());
+        }
+        result
+    }
+
+    /// Record the outcome of a recording window at `start_pos`.
+    fn record_capture(
+        &mut self,
+        outcome: Result<CaptureStep, CaptureFailure>,
+        start_pos: usize,
+        binding: &DflashVerifyBinding,
+    ) -> HipResult<()> {
+        match outcome {
+            Ok(CaptureStep::Calibrated(snapshot)) => {
+                self.note_calibration_capture(snapshot, start_pos);
+                Ok(())
+            }
+            Ok(CaptureStep::Ready {
+                identity,
+                position_bindings,
+            }) => {
+                self.note_capture();
+                self.note_position_bindings(position_bindings);
+                self.note_ready(binding.clone(), identity);
+                Ok(())
+            }
+            Err(CaptureFailure::Forward(error)) => {
+                // The body failed mid-capture: KV/DeltaNet/staging may be
+                // half-written, so there is nothing to salvage here.
+                self.poison(format!("DFlash retained capture body failed: {error:?}"));
+                Err(error)
+            }
+            Err(CaptureFailure::Record(reason)) => {
+                self.poison(reason);
+                Ok(())
+            }
+            Err(CaptureFailure::Contract(reason)) => {
+                self.note_capture();
+                self.note_contract_failure(reason);
+                Ok(())
+            }
+            Err(CaptureFailure::Prepare(reason)) => {
+                self.note_capture();
+                self.note_prepare_failure(reason);
+                Ok(())
+            }
+        }
+    }
+
+    /// Record the outcome of a replay at `start_pos`.
+    fn record_replay(
+        &mut self,
+        start_pos: usize,
+        replayed: Result<(), RetainedReplayFailure>,
+    ) -> HipResult<()> {
+        match replayed {
+            Ok(()) => {
+                self.note_replay_success(start_pos);
+                Ok(())
+            }
+            Err(failure) => {
+                let quiescence = failure.quiescence;
+                self.note_replay_failure(start_pos, quiescence, failure.error.clone());
+                Err(retained_hip_error(&format!(
+                    "DFlash retained PM4 replay failed at position {start_pos} \
+                     (quiescence {quiescence:?}): {}",
+                    failure.error
+                )))
+            }
+        }
     }
 }
 
@@ -986,5 +1019,68 @@ mod tests {
         assert_eq!(fingerprint_u64(&[1, 2, 3]), fingerprint_u64(&[1, 2, 3]));
         assert_ne!(fingerprint_u64(&[1, 2, 3]), fingerprint_u64(&[3, 2, 1]));
         assert_eq!(fingerprint_u64(&[]), 0xcbf2_9ce4_8422_2325);
+    }
+
+    /// The state each window outcome leaves on an armed route: phase,
+    /// returned `Ok`, and the counters the caller and the report read.
+    #[test]
+    fn window_outcomes_record_the_expected_state() {
+        type Outcome = Box<dyn Fn(&mut DflashVerifyPm4, &DflashVerifyBinding) -> HipResult<()>>;
+        let err = || HipError::new(7, "body");
+        let replay_failure = |quiescence| RetainedReplayFailure {
+            error: "submit".to_string(),
+            quiescence,
+        };
+        // (name, outcome, phase, ok, [captures, calibration_captures,
+        //  position_bindings, contract_failures, prepare_failures, replays,
+        //  replay_failures, poison_count])
+        #[rustfmt::skip]
+        let cases: Vec<(&str, Outcome, &str, bool, [u64; 8])> = vec![
+            ("prime ok", Box::new(|r, b| r.record_prime(Ok(()), b)), "primed", true, [0, 0, 0, 0, 0, 0, 0, 0]),
+            ("prime err", Box::new(move |r, b| r.record_prime(Err(err()), b)), "armed", false, [0, 0, 0, 0, 0, 0, 0, 0]),
+            ("calibrated", Box::new(|r, b| r.record_capture(Ok(CaptureStep::Calibrated(RecordedKernargSnapshot::default())), 40, b)), "calibrating", true, [1, 1, 0, 0, 0, 0, 0, 0]),
+            ("ready", Box::new(|r, b| r.record_capture(Ok(CaptureStep::Ready { identity: identity(9), position_bindings: 3 }), 40, b)), "ready", true, [1, 0, 3, 0, 0, 0, 0, 0]),
+            ("forward", Box::new(move |r, b| r.record_capture(Err(CaptureFailure::Forward(err())), 40, b)), "poisoned", false, [0, 0, 0, 0, 0, 0, 0, 1]),
+            ("record", Box::new(|r, b| r.record_capture(Err(CaptureFailure::Record("r".into())), 40, b)), "poisoned", true, [0, 0, 0, 0, 0, 0, 0, 1]),
+            ("contract", Box::new(|r, b| r.record_capture(Err(CaptureFailure::Contract("c".into())), 40, b)), "poisoned", true, [1, 0, 0, 1, 0, 0, 0, 1]),
+            ("prepare", Box::new(|r, b| r.record_capture(Err(CaptureFailure::Prepare("p".into())), 40, b)), "poisoned", true, [1, 0, 0, 0, 1, 0, 0, 1]),
+            ("replay ok", Box::new(|r, _| r.record_replay(40, Ok(()))), "armed", true, [0, 0, 0, 0, 0, 1, 0, 0]),
+            ("replay proven", Box::new(move |r, _| r.record_replay(40, Err(replay_failure(ReplayQuiescence::Proven)))), "poisoned", false, [0, 0, 0, 0, 0, 0, 1, 1]),
+            ("replay unknown", Box::new(move |r, _| r.record_replay(40, Err(replay_failure(ReplayQuiescence::Unknown)))), "quarantined", false, [0, 0, 0, 0, 0, 0, 1, 1]),
+        ];
+        let bound = binding(1, 4096);
+        for (name, outcome, phase, ok, counts) in cases {
+            let mut route = DflashVerifyPm4::armed();
+            let result = outcome(&mut route, &bound);
+            let c = *route.counters();
+            let got = [
+                c.captures,
+                c.calibration_captures,
+                c.position_bindings,
+                c.contract_failures,
+                c.prepare_failures,
+                c.replays,
+                c.replay_failures,
+                c.poison_count,
+            ];
+            assert_eq!(route.phase().label(), phase, "{name}: phase");
+            assert_eq!(result.is_ok(), ok, "{name}: result");
+            assert_eq!(got, counts, "{name}: counters");
+            match name {
+                "prime ok" | "ready" => assert_eq!(route.binding(), Some(&bound), "{name}"),
+                "prime err" => assert!(route.binding().is_none(), "{name}"),
+                _ => {}
+            }
+            if name == "calibrated" {
+                assert_eq!(route.calibration().map(|(_, at)| at), Some(40));
+            }
+            if name == "ready" {
+                assert_eq!(route.prepared_identity(), Some(identity(9)));
+            }
+            if name == "replay ok" {
+                assert_eq!(c.first_replay_position, Some(40));
+                assert_eq!(c.last_replay_position, Some(40));
+            }
+        }
     }
 }
