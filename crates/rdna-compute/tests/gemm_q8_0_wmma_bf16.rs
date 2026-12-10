@@ -404,9 +404,10 @@ fn batched_chunked_accepts_f16_x_only_on_the_wmma_route() {
     );
 }
 
-/// gfx1151: the 4-warp 64x64 tile that `gemm_q8_0_batched_chunked` takes for M >= 4096 equals the
-/// single-warp `gemm_q8_0_wmma` bit for bit at every N, including a partial last 64-row tile
-/// (Qwen4-35B GDN qkv / z and QSA q+gate at a 1147-row prompt).
+/// gfx1151: the 4-warp 64x64 tile `gemm_q8_0_wmma_4w` equals the single-warp `gemm_q8_0_wmma` bit
+/// for bit at every N, including a partial last 64-row tile, and `gemm_q8_0_batched_chunked`
+/// takes it for the Qwen4-35B prefill projections at a 1147-row prompt (GDN qkv / z, QSA q+gate,
+/// mixer out-projections M = 2048).
 #[test]
 #[ignore = "needs a gfx1151 GPU"]
 fn wmma_4w_equals_single_warp_at_ragged_n() {
@@ -415,25 +416,35 @@ fn wmma_4w_equals_single_warp_at_ragged_n() {
         eprintln!("skip: needs gfx1151, got {}", gpu.arch);
         return;
     }
-    let ns = [1usize, 17, 63, 64, 65, 1147];
-    for (i, &(m, k)) in [(8192usize, 2048usize), (4096, 2048)].iter().enumerate() {
+    for m in [8192usize, 4096, 2048] {
+        assert!(
+            gpu.q8_0_wmma_4w_ok(m, 1147),
+            "({m},1147) must take the 4-warp tile"
+        );
+    }
+    let ns = [1usize, 17, 63, 64, 65, 255, 256, 1147];
+    for (i, &(m, k)) in [
+        (8192usize, 2048usize),
+        (4096, 2048),
+        (2048, 4096),
+        (1024, 2048),
+    ]
+    .iter()
+    .enumerate()
+    {
         let mut rng = Rng(0x4a11_0000 + i as u64);
         let wbytes = make_weights(m, k, &mut rng);
         let w = gpu.upload_raw(&wbytes, &[wbytes.len()]).expect("w");
         for kind in [Data::Gauss, Data::NonFinite] {
             let xfull = make_x(kind, 1147, k, &mut rng);
             for &n in &ns {
-                assert!(
-                    gpu.q8_0_wmma_4w_ok(m, n),
-                    "({m},{n}) must take the 4-warp tile"
-                );
                 let x = gpu.upload_f32(&xfull[..n * k], &[n * k]).expect("x");
                 let x16 = gpu.alloc_tensor(&[n * k], DType::F16).expect("x16");
                 gpu.convert_f32_to_f16_into(&x, &x16, n * k)
                     .expect("convert");
                 let want = run_gemm(&mut gpu, Entry::Plain, &w, &x16, m, k, n);
                 let y = gpu.upload_f32(&nan_buf(n * m), &[n * m]).expect("y");
-                gpu.gemm_q8_0_batched_chunked(&w, &x16, &y, m, k, n)
+                gpu.gemm_q8_0_wmma_4w(&w, &x16, &y, m, k, n)
                     .unwrap_or_else(|e| panic!("4w ({m},{k},{n}): {e:?}"));
                 let got = gpu.download_f32(&y).expect("download y");
                 assert_bits_eq(&got, &want, &format!("4w vs 1w {kind:?} ({m},{k},{n})"));

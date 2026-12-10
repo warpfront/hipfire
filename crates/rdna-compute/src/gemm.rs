@@ -26948,8 +26948,13 @@ impl Gpu {
     /// Whether [`Self::gemm_q8_0_batched_chunked`] runs the gfx1151 4-warp 64×64 tile
     /// (`gemm_q8_0_wmma_4w`). Any `n`: the kernel clamps the X loads and skips the stores of
     /// a partial last 64-row tile, and each output is bitwise the single-warp kernel's.
+    /// M in 1024..4096 (Qwen4-35B mixer out-projections, M = 2048) takes the tile only at
+    /// prefill widths: few rows would leave the 64-row tile with too few workgroups.
     pub fn q8_0_wmma_4w_ok(&self, m: usize, n: usize) -> bool {
-        self.arch_caps.is_gfx1151() && m >= 4096 && m % 64 == 0 && n > 0
+        self.arch_caps.is_gfx1151()
+            && m % 64 == 0
+            && n > 0
+            && (m >= 4096 || (m >= 1024 && n >= 256))
     }
 
     /// Whether [`Self::gemm_q8_0_batched_chunked`] on this device and shape runs `gemm_q8_0_wmma`
