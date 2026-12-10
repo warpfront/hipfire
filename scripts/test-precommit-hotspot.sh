@@ -24,15 +24,19 @@ printf 'import os, sys\nsys.exit(os.environ.get("STUB_FAIL") == "maps")\n' > scr
 printf ":\n" > scripts/leanup-ratchets.sh
 fail=0
 HOOK_ENV="HIPFIRE_PRECOMMIT_GPU=1" # VAR=val words for the hook; the halo-lock cases override it
-run() { # name expect(gates|none) paths...; WANT_RC (default 0), WANT_FREE (a GPU-free gate that must have run), WANT_HINT (yes|no: queue hint in the output)
-    local name=$1 expect=$2 rc reason; shift 2
+run() { # name expect(gates|none) paths...; WANT_RC (default 0), WANT_FREE (a GPU-free gate that must have run), WANT_HINT (yes|no: queue hint in the output), WANT_CALL / WANT_NOT_CALL (words: gate scripts that must / must not have run)
+    local name=$1 expect=$2 rc reason miss extra c; shift 2
     : > "$T/calls"; : > "$T/free"; git reset -q; mkdir -p benchmarks/engine-loop-ab crates/x/src
     for f in "$@"; do mkdir -p "$(dirname "$f")"; echo "$RANDOM" > "$f"; git add -f "$f"; done
     env $HOOK_ENV SKIP_REGEN=1 SKIP_FMT_CHECK=1 HIPFIRE_SKIP_AGENTIC_GATE=0 bash .githooks/pre-commit >"$T/out" 2>&1
     rc=$?
+    miss=; for c in ${WANT_CALL:-}; do grep -q "$c" "$T/calls" || miss=$c; done
+    extra=; for c in ${WANT_NOT_CALL:-}; do ! grep -q "$c" "$T/calls" || extra=$c; done
     if [ "$rc" -ne "${WANT_RC:-0}" ]; then reason="hook exit $rc"
     elif [ "$expect" = none ] && [ -s "$T/calls" ]; then reason="gates ran"
     elif [ "$expect" = gates ] && ! grep -q gate "$T/calls"; then reason="no gate"
+    elif [ -n "$miss" ]; then reason="gate $miss did not run"
+    elif [ -n "$extra" ]; then reason="gate $extra ran"
     elif [ -n "${WANT_FREE:-}" ] && ! grep -q "$WANT_FREE" "$T/free"; then reason="GPU-free gate $WANT_FREE did not run"
     elif [ "${WANT_HINT:-}" = yes ] && ! grep -q halo-gpu-run "$T/out"; then reason="no queue hint"
     elif [ "${WANT_HINT:-}" = no ] && grep -q halo-gpu-run "$T/out"; then reason="queue hint on a box without the lock"
@@ -61,7 +65,13 @@ HOOK_ENV="HOME=$T/halo HALO_GPU_LOCK=$T/missing.lock" run halo-lock-env-missing 
 HOOK_ENV="HOME=$T/halo HALO_GPU_LOCK=" run halo-lock-env-empty none crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/halo HIPFIRE_PRECOMMIT_GPU=1" run halo-lock-forced gates crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/plain" run no-halo-lock-default gates crates/x/src/forward.rs
-HOOK_ENV="HOME=$T/halo" run halo-lock-serve none crates/hipfire-runtime/examples/daemon.rs
+HOOK_ENV="HOME=$T/halo" WANT_HINT=yes run halo-lock-serve none crates/hipfire-daemon/src/main.rs
+# The daemon crate moved from examples/daemon.rs (HIPF-1098): its sources start the gates.
+HOOK_ENV="HOME=$T/plain" WANT_CALL="serve-loop-gate qwen2-reset-gate" run daemon-main gates crates/hipfire-daemon/src/main.rs
+HOOK_ENV="HOME=$T/plain" WANT_CALL="serve-loop-gate qwen2-reset-gate" run daemon-slots gates crates/hipfire-daemon/src/slots.rs
+HOOK_ENV="HOME=$T/plain" WANT_CALL="serve-loop-gate qwen2-reset-gate" run daemon-request-guards gates crates/hipfire-daemon/src/request_guards.rs
+HOOK_ENV="HOME=$T/plain" WANT_NOT_CALL="serve-loop-gate qwen2-reset-gate" run daemon-bench gates crates/hipfire-daemon/src/bench.rs
+HOOK_ENV="HOME=$T/plain" WANT_CALL="serve-loop-gate qwen2-reset-gate" run speculative gates crates/hipfire-arch-qwen35/src/speculative.rs
 HOOK_ENV="HOME=$T/halo" WANT_FREE=bind run halo-lock-bind none crates/rdna-compute/src/dispatch.rs
 HOOK_ENV="HOME=$T/halo STUB_FAIL=bind" WANT_RC=1 run halo-lock-bind-fails none crates/rdna-compute/src/dispatch.rs
 HOOK_ENV="HOME=$T/halo STUB_FAIL=maps" WANT_RC=1 run halo-lock-maps-fails none crates/x/src/forward.rs
