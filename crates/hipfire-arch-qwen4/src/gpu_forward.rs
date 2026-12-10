@@ -11690,17 +11690,18 @@ fn qwen4_verify_tape_rows(spec: Option<&str>, arch: &str) -> Option<Vec<usize>> 
 /// recording closes the eager QSA split-K / split-KV decode attention (HIPF-254).
 /// On an eager AR load (DFlash2, engine-loop withhold) a `Recorded` latch and a
 /// tape thus give the singleton other ids than the AR and the lanes.
-fn qwen4_verify_tape_follows_ar(spec: Option<&str>, arch: &str) -> bool {
-    spec.is_none() && arch == "gfx1151"
+fn qwen4_verify_tape_follows_ar(spec: Option<&str>, is_gfx1151: bool) -> bool {
+    spec.is_none() && is_gfx1151
 }
 
 /// The keys, and whether they follow the AR launch reference.
 fn qwen4_verify_tapes_from_env(
     arch: &str,
+    is_gfx1151: bool,
 ) -> Option<(rdna_compute::retained_keys::RetainedKeys, bool)> {
     let spec = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROWS").ok();
     let rows = qwen4_verify_tape_rows(spec.as_deref(), arch)?;
-    let follows_ar = qwen4_verify_tape_follows_ar(spec.as_deref(), arch);
+    let follows_ar = qwen4_verify_tape_follows_ar(spec.as_deref(), is_gfx1151);
     let routes = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROUTES")
         .map_or(true, |value| value != "0");
     let cal_gap = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP")
@@ -14389,8 +14390,9 @@ impl Qwen4GpuForward {
                 gpu.arch
             );
         }
-        let (verify_tape, verify_tape_follows_ar) = qwen4_verify_tapes_from_env(&gpu.arch)
-            .map_or((None, false), |(keys, follows_ar)| (Some(keys), follows_ar));
+        let (verify_tape, verify_tape_follows_ar) =
+            qwen4_verify_tapes_from_env(&gpu.arch, gpu.arch_caps.is_gfx1151())
+                .map_or((None, false), |(keys, follows_ar)| (Some(keys), follows_ar));
         Ok(Self {
             expert_stage,
             ep,
@@ -22079,16 +22081,16 @@ mod tests {
     /// a knob value keeps the recorded latch on every arch.
     #[test]
     fn verify_tape_follows_ar_only_for_gfx1151_default() {
-        for (spec, arch, want) in [
-            (None, "gfx1151", true),
-            (None, "gfx1201", false),
-            (Some("2-8"), "gfx1151", false),
-            (Some("9"), "gfx1151", false),
+        for (spec, is_gfx1151, want) in [
+            (None, true, true),
+            (None, false, false),
+            (Some("2-8"), true, false),
+            (Some("9"), true, false),
         ] {
             assert_eq!(
-                super::qwen4_verify_tape_follows_ar(spec, arch),
+                super::qwen4_verify_tape_follows_ar(spec, is_gfx1151),
                 want,
-                "{spec:?} {arch}"
+                "{spec:?} gfx1151={is_gfx1151}"
             );
         }
     }
