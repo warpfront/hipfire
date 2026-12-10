@@ -8572,6 +8572,20 @@ fn prefill_wmma_chain_combine_stage(
             grouped_rows,
         ));
     }
+    // Exact gfx1151: the byte-identical hipcc twin in the v2 lane layout (one 16-byte BF16
+    // load per slot instead of one 2-byte load per lane).
+    if gpu.moe_combine_x8_gfx1151_ok(&y, target, p.down_m, p.k_top, p.batch_size, grouped_rows) {
+        return hip!(gpu.moe_down_combine_grouped_bf16in_x8_gfx1151(
+            &y,
+            p.inverse_perm,
+            p.topk_weights,
+            target,
+            p.down_m,
+            p.k_top,
+            p.batch_size,
+            grouped_rows,
+        ));
+    }
     hip!(gpu.moe_down_combine_grouped_bf16in_pm(
         &y,
         p.inverse_perm,

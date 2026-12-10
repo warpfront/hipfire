@@ -6363,6 +6363,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ["gemm_q8_0_wmma_4w"]
         );
         add!(
+            "moe_down_combine_grouped_bf16in_x8_gfx1151",
+            kernels::MOE_DOWN_COMBINE_BF16IN_X8_GFX1151_SRC,
+            ["moe_down_combine_grouped_bf16in_x8_gfx1151"]
+        );
+        add!(
             "gemv_hfq4g256_lm_head_r1_hybrid_buffer_gfx1151",
             kernels::GEMV_HFQ4G256_LM_HEAD_R1_HYBRID_BUFFER_GFX1151_SRC,
             ["gemv_hfq4g256_lm_head_r1_hybrid_buffer_gfx1151"]

@@ -313,6 +313,117 @@ impl Gpu {
         )
     }
 
+    /// gfx1151 hipcc twin of the v2 combine layout
+    /// (`moe_down_combine_grouped_bf16in_x8_gfx1151`): same operands, kernarg layout and
+    /// per-column arithmetic as [`Gpu::moe_down_combine_grouped_bf16in_pm`], so the residual is
+    /// byte-identical; each lane owns eight contiguous columns (one 16-byte load per slot).
+    /// Admitted on exact gfx1151 for a [`moe_combine_v2_shape_supported`] shape with 16-byte
+    /// aligned `y` and `x_residual`; `false` means the caller keeps the v1 builder kernel.
+    pub fn moe_combine_x8_gfx1151_ok(
+        &self,
+        y_grouped_bf16: &GpuTensor,
+        x_residual: &GpuTensor,
+        dim: usize,
+        k_top: usize,
+        n_tokens: usize,
+        grouped_rows: usize,
+    ) -> bool {
+        self.arch == "gfx1151"
+            && moe_combine_v2_shape_supported(dim, k_top, n_tokens, grouped_rows)
+            && (y_grouped_bf16.buf.as_ptr() as usize).is_multiple_of(16)
+            && (x_residual.buf.as_ptr() as usize).is_multiple_of(16)
+    }
+
+    /// Launch of [`Gpu::moe_combine_x8_gfx1151_ok`]'s kernel. Grid `[n_tokens, dim / 2048, 1]`,
+    /// block `[256, 1, 1]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_combine_grouped_bf16in_x8_gfx1151(
+        &mut self,
+        y_grouped_bf16: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        topk_weights: &GpuTensor,
+        x_residual: &GpuTensor,
+        dim: usize,
+        k_top: usize,
+        n_tokens: usize,
+        grouped_rows: usize,
+    ) -> HipResult<()> {
+        const NAME: &str = "moe_down_combine_grouped_bf16in_x8_gfx1151";
+        self.bind_thread()?;
+        if !self.moe_combine_x8_gfx1151_ok(
+            y_grouped_bf16,
+            x_residual,
+            dim,
+            k_top,
+            n_tokens,
+            grouped_rows,
+        ) {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "{NAME}: not admitted (arch {}, dim {dim}, k_top {k_top})",
+                    self.arch
+                ),
+            ));
+        }
+        let geometry = validate_moe_down_combine_v2(dim, k_top, n_tokens, grouped_rows)
+            .map_err(|why| hip_bridge::HipError::new(0, &format!("{NAME}: {why}")))?;
+        require_span(y_grouped_bf16, &[grouped_rows, dim, 2], "y_grouped_bf16")?;
+        require_span(inverse_perm, &[n_tokens, k_top, 4], "inverse_perm")?;
+        require_span(topk_weights, &[n_tokens, k_top, 4], "topk_weights")?;
+        require_span(x_residual, &[n_tokens, dim, 4], "x_residual")?;
+        self.ensure_kernel(NAME, kernels::MOE_DOWN_COMBINE_BF16IN_X8_GFX1151_SRC, NAME)?;
+        let y = y_grouped_bf16.buf.as_ptr();
+        let perm = inverse_perm.buf.as_ptr();
+        let weights = topk_weights.buf.as_ptr();
+        let residual = x_residual.buf.as_ptr();
+        let (dim_u32, k_top_u32, rows_u32, tokens_u32) = (
+            dim as u32,
+            k_top as u32,
+            grouped_rows as u32,
+            n_tokens as u32,
+        );
+        let mut params = [
+            &y as *const _ as *mut c_void,
+            &perm as *const _ as *mut c_void,
+            &weights as *const _ as *mut c_void,
+            &residual as *const _ as *mut c_void,
+            &dim_u32 as *const _ as *mut c_void,
+            &k_top_u32 as *const _ as *mut c_void,
+            &rows_u32 as *const _ as *mut c_void,
+            &tokens_u32 as *const _ as *mut c_void,
+        ];
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "elementwise",
+            NAME,
+            geometry.y_bytes + geometry.slot_bytes * 2 + geometry.residual_bytes * 2,
+        );
+        let result = self.launch_maybe_blob(
+            NAME,
+            [tokens_u32, geometry.grid_y, 1],
+            [MOE_DOWN_COMBINE_BF16IN_BLOCK, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(y);
+                b.push_ptr(perm);
+                b.push_ptr(weights);
+                b.push_ptr(residual);
+                b.push_u32(dim_u32);
+                b.push_u32(k_top_u32);
+                b.push_u32(rows_u32);
+                b.push_u32(tokens_u32);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// This device has the embedded v2 builder object of the combine
     /// (`kernels::MOE_SLOT_OPS_V2_PM_GFX1201` on gfx1201; every other arch: no).
     pub fn moe_combine_v2_available(&self) -> bool {
