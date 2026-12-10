@@ -316,6 +316,9 @@ impl LocalLaneRank<'_> {
         let epochs: Vec<RequestEpoch> = plan.lanes.iter().map(|l| l.key.request_epoch).collect();
         let spec_config: Option<LaneSpecConfig> = store.spec();
         let lane_eos = store.lane_eos(bundle.config.eos_token_id);
+        // DFlash2 windows run on an external-verify store only; read it from the
+        // store this rank holds (the bundle's slot is empty during the step).
+        let dflash_windows = store.external_rows() > 1;
         let parts = store.step_parts(&epochs)?;
         let crate::lane::StepParts {
             mut lanes,
@@ -340,7 +343,7 @@ impl LocalLaneRank<'_> {
 
         // An armed DFlash2 drafter reads every committed row's features.
         let layer_capture = bundle
-            .dflash_lane_capture(n_dec)
+            .dflash_lane_capture(dflash_windows, n_dec)
             .map_err(|e| e.to_string())?;
 
         // Arm the ring, then take the target ticket, of every Verify lane

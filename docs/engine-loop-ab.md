@@ -339,7 +339,8 @@ still hold it after its bench returned.
   hashes the runtime environment settings and rejects repeated captures.
   A historical steady receipt without capture identity can export alone.
   The file records source digests, bench parameters, means and counts.
-  Qwen4 MTP route and its baseline are in `benchmarks/engine-loop-ab/`.
+  The Qwen4 MTP, Flash-Next DFlash2 and Qwen4-35B-A3B DFlash2 routes and their
+  baselines are in `benchmarks/engine-loop-ab/`.
 - `require_reuse`: the cache cell is strict. Every multi-turn follow-up on the
   engine arm and on `ref` must reuse a prefix, every first turn must start cold
   (cached 0), both arms must hold the same requests and every request the

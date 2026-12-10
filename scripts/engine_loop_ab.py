@@ -3564,6 +3564,8 @@ def main():
     route["model"] = model
     # load paths (an EAGLE drafter) expand like the model, for the A/B and --batch daemons
     route["load"] = {k: os.path.expanduser(v) if isinstance(v, str) else v for k, v in route.get("load", {}).items()}
+    # and so do env paths (`HIPFIRE_DFLASH_DRAFT` of a DFlash2 route, which `hipfire bench` reads)
+    route["env"] = {k: os.path.expanduser(v) for k, v in route.get("env", {}).items()}
 
     # identify the harness when it starts: a run takes hours and the file may change under it
     me = Path(__file__).resolve()
