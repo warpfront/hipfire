@@ -1128,7 +1128,10 @@ pub(crate) fn prepare_target_only(
 /// seed and the `kept - 1` tokens before it, by the captured-row rollback
 /// of the singleton's terminal repair
 /// (`SpecTarget::repair_committed_prefix`). Returns the stop token, the
-/// lane's unrun last pick. The ticket is consumed either way.
+/// lane's unrun last pick. After the rollback the ticket is committed, also
+/// when the rollback fails. An early error (a `kept` out of range, no PLE
+/// rows) leaves the arena entry retained; the caller then frees the lane,
+/// and the next admission's reset invalidates the entry.
 ///
 /// [`MeshLanes::trim_window`]: hipfire_runtime::mesh_family::MeshLanes::trim_window
 pub(crate) fn trim_target_only(

@@ -867,7 +867,8 @@ impl MeshLanes for Qwen4Bundle {
 
     /// A DFlash2 lane keeps the stop token as its unrun pick
     /// ([`crate::mesh_rank_copy::trim_target_only`]); [`Self::unpark`] cuts its
-    /// draft context to the kept rows. Native MTP lanes keep the window.
+    /// draft context to the kept rows. Native MTP lanes still keep the whole
+    /// window: their record then does not continue (HIPF-1109).
     fn trim_window(&mut self, gpus: &mut Gpus, tag: u64, kept: usize) -> Result<()> {
         if !self.dflash_windows() {
             return Ok(());

@@ -940,6 +940,8 @@ mod tests {
         last_window: HashMap<usize, Vec<u32>>,
         /// Requests whose every emit fails.
         emit_fails: Vec<usize>,
+        /// Every [`Batch::trim_window`] fails.
+        trim_fails: bool,
         /// The lanes prefill cold AR prompts ([`Batch::joins`]); with
         /// `joint_refused` they refuse every joint prefill.
         joint: bool,
@@ -1283,6 +1285,9 @@ mod tests {
         /// ran; the stop token is its unrun pick.
         fn trim_window(&mut self, idx: usize, kept: usize) -> Result<(), String> {
             self.calls.push(Call::Trim(idx, kept));
+            if self.trim_fails {
+                return Err(format!("trim of {idx} failed"));
+            }
             let committed = &self.last_window[&idx];
             assert!((1..committed.len()).contains(&kept));
             let state = self.state.get_mut(&idx).unwrap();
@@ -1808,29 +1813,46 @@ mod tests {
         let prompts = prompts();
         let mut trims = 0;
         for eos in alone().concat() {
-            let mut b = fake(&prompts, 4, 4);
-            b.spec = vec![0, 2, 3];
-            b.windows = true;
-            b.eos = eos;
-            let mut s = Scheduler::default();
-            for idx in 0..prompts.len() {
-                s.admit(idx);
-            }
-            let ended = run_all(&mut s, &mut b);
-            trims += b
-                .calls
-                .iter()
-                .filter(|c| matches!(c, Call::Trim(..)))
-                .count();
-            for e in ended.iter().filter(|e| e.place == Place::Lane) {
-                assert!(matches!(e.exit, Exit::Finished(_)));
-                let history = &b.history[&e.idx];
-                assert_eq!(
-                    b.state[&e.idx],
-                    history[..history.len() - 1],
-                    "request {} with eos {eos}",
-                    e.idx
-                );
+            for trim_fails in [false, true] {
+                let mut b = fake(&prompts, 4, 4);
+                b.spec = vec![0, 2, 3];
+                b.windows = true;
+                b.eos = eos;
+                b.trim_fails = trim_fails;
+                let mut s = Scheduler::default();
+                for idx in 0..prompts.len() {
+                    s.admit(idx);
+                }
+                let ended = run_all(&mut s, &mut b);
+                let trimmed: Vec<usize> = b
+                    .calls
+                    .iter()
+                    .filter_map(|c| match c {
+                        Call::Trim(idx, _) => Some(*idx),
+                        _ => None,
+                    })
+                    .collect();
+                trims += trimmed.len();
+                for e in ended.iter().filter(|e| e.place == Place::Lane) {
+                    // A failed trim fails the request: its lane is no record.
+                    if trim_fails && trimmed.contains(&e.idx) {
+                        assert!(
+                            matches!(&e.exit, Exit::Failed(error) if error.contains("trim")),
+                            "request {} with eos {eos}: {:?}",
+                            e.idx,
+                            e.exit
+                        );
+                        continue;
+                    }
+                    assert!(matches!(e.exit, Exit::Finished(_)));
+                    let history = &b.history[&e.idx];
+                    assert_eq!(
+                        b.state[&e.idx],
+                        history[..history.len() - 1],
+                        "request {} with eos {eos}",
+                        e.idx
+                    );
+                }
             }
         }
         assert!(trims > 0, "no stop fell inside a lane window");
