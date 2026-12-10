@@ -230,6 +230,7 @@ pub struct Qwen4Bundle {
     /// the MTP prefill through [`Self::take_prompt_end_seed`]).
     prompt_end_seed: Option<u32>,
     pub(crate) spec_hidden: Option<GpuTensor>,
+    pub(crate) spec_hidden_generation: u64,
     pub(crate) spec_host_top1: Vec<u8>,
     /// DFlash2 drafter's target layers and capture rows (`None`: no DFlash2
     /// drafter is armed; a forward then captures the MTP wide hidden).
@@ -1075,6 +1076,7 @@ impl Qwen4Bundle {
             prompt_end_capture: None,
             prompt_end_seed: None,
             spec_hidden: None,
+            spec_hidden_generation: 0,
             spec_host_top1: Vec::new(),
             dflash: None,
             #[cfg(feature = "lab")]
@@ -2530,10 +2532,12 @@ impl Qwen4Bundle {
             }
             return Ok(());
         }
-        self.spec_hidden = Some(
-            gpu.zeros(&[elements], rdna_compute::DType::F32)
-                .map_err(BundleError::Hip)?,
-        );
+        let hidden = gpu
+            .zeros(&[elements], rdna_compute::DType::F32)
+            .map_err(BundleError::Hip)?;
+        gpu.invalidate_for_scratch_growth();
+        self.spec_hidden = Some(hidden);
+        self.spec_hidden_generation = self.spec_hidden_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -3329,12 +3333,25 @@ impl Qwen4Bundle {
             layer_capture.is_none(),
             layer_capture.as_ref(),
         )?;
+        let layout = hipfire_dispatch::retained_bodies::RetainedStorageLayout {
+            state_id: self.state.retained_state_id(),
+            ring_rows: self.state.row_capture_rows(),
+            output_generation: self.spec_hidden_generation,
+            output_base: match capture {
+                rdna_compute::retained_keys::CaptureKind::WideHidden => self
+                    .spec_hidden
+                    .as_ref()
+                    .map_or(0, |t| t.buf.as_ptr() as usize),
+                rdna_compute::retained_keys::CaptureKind::Layers { .. } => 0,
+            },
+        };
         self.execution.as_ref()?.lab_verify_key_window(
             gpu,
             rows,
             slot,
             &capture,
             self.state.position,
+            layout,
         )
     }
 
