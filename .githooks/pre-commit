@@ -162,7 +162,7 @@ if [ -e "${HALO_GPU_LOCK:-$HOME/.halo-gpu.lock}" ]; then GPU_GATES_DEFAULT=0; fi
 if [ "${HIPFIRE_PRECOMMIT_GPU-$GPU_GATES_DEFAULT}" != 1 ]; then
     echo "=== GPU gates skipped (HIPFIRE_PRECOMMIT_GPU=${HIPFIRE_PRECOMMIT_GPU-unset; halo GPU lock present}) ===" >&2
     if [ "$GPU_GATES_DEFAULT" = 0 ]; then
-        echo "Run a gate in the GPU queue. Build first, outside the queue:" >&2
+        echo "Serve state change (reset handler, speculative.rs)? Run the qwen2 reset gate in the GPU queue. Build first, outside the queue:" >&2
         echo "  cargo build --release -p hipfire-daemon" >&2
         echo "  halo-gpu-run --issue HIPF-N --class short -- ./scripts/qwen2-reset-gate.sh" >&2
     fi

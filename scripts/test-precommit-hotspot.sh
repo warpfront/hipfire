@@ -48,7 +48,7 @@ run fixture-json none fixtures/mq4.json
 run code gates crates/x/src/forward.rs
 run quoted-path gates "kernels/ü.hip"
 run mixed gates crates/x/src/forward.rs benchmarks/engine-loop-ab/mq4-a.json
-# GPU gates: off by env, and off by default where the halo lock exists (HIPF-1073).
+# GPU gates: off by env, and off by default where the halo GPU lock exists (HIPF-1073).
 # The skip comes after every GPU-free gate and before every GPU gate, so each case
 # below pins one side: GPU-free gates still run and still fail (rc 1), GPU gates do not.
 mkdir -p "$T/halo" "$T/plain"; : > "$T/halo/.halo-gpu.lock"
@@ -58,6 +58,7 @@ HOOK_ENV="HOME=$T/plain HIPFIRE_PRECOMMIT_GPU=" run gpu-empty-value none crates/
 HOOK_ENV="HOME=$T/halo" WANT_HINT=yes run halo-lock-default none crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/plain HALO_GPU_LOCK=$T/halo/.halo-gpu.lock" run halo-lock-env none crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/halo HALO_GPU_LOCK=$T/missing.lock" run halo-lock-env-missing gates crates/x/src/forward.rs
+HOOK_ENV="HOME=$T/halo HALO_GPU_LOCK=" run halo-lock-env-empty none crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/halo HIPFIRE_PRECOMMIT_GPU=1" run halo-lock-forced gates crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/plain" run no-halo-lock-default gates crates/x/src/forward.rs
 HOOK_ENV="HOME=$T/halo" run halo-lock-serve none crates/hipfire-runtime/examples/daemon.rs

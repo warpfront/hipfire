@@ -87,8 +87,8 @@ to run the gates. Any other value, an empty one too, skips them on any box.
 
 On halo, nothing at commit checks the speed floor. The speed gate skips there,
 because no `qwen3.5-*.mq4` model is installed. The A/B run of the PR review gives
-the perf cover. To run the qwen2 reset gate for a change to `daemon.rs` or
-`speculative.rs`, build the daemon outside the queue:
+the perf cover. To run the qwen2 reset gate for a change to the reset handler
+(`crates/hipfire-daemon/src/main.rs`) or to `speculative.rs`, build the daemon outside the queue:
 `cargo build --release -p hipfire-daemon`. Then run
 `halo-gpu-run --issue HIPF-N --class short -- ./scripts/qwen2-reset-gate.sh`.
 
@@ -241,7 +241,7 @@ evidence. No local planning tool is merge evidence.
 ```bash
 python3 scripts/redline_daemon_harness.py --model /path/to/model --pm4
 python3 scripts/serve_harness.py --model /path/to/model --mode battery --sampling greedy
-./scripts/speed-gate.sh --fast          # 4B prefill+decode regression vs tests/speed-baselines/<arch>.txt
+./scripts/speed-gate.sh --fast          # 4B prefill+decode regression vs tests/speed-baselines/<arch>.txt (skips on halo: no model)
 ```
 
 **Don't bypass with `--no-verify`.** A regression the gate catches is
