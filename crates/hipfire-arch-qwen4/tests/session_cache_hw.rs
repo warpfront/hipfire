@@ -1599,32 +1599,36 @@ struct DflashTurn<'a> {
 }
 
 /// The differing state parts (0 = metadata), the live next turn (seed and
-/// first window) and AR's next turn.
+/// first window) and the reference's next turn.
 type TurnMismatch = (Vec<usize>, (u32, Vec<u32>), (u32, Vec<u32>));
 
+/// The state digests of a turn and its next turn (seed and first window).
+type TurnEnd = (Vec<[u8; 32]>, (u32, Vec<u32>));
+
 impl DflashTurn<'_> {
-    /// The turn stopped on `window[n - 1]` and the resident state holds its
-    /// history live: its state and the next turn, continued live, against
-    /// the same history as AR decodes it. `None`: byte-identical state and
-    /// AR's next tokens.
-    fn against_ar(
-        &self,
-        spec: &mut dyn Speculator,
-        bundle: &mut Qwen4Bundle,
-        gpu: &mut Gpu,
-        logits: &GpuTensor,
-        n: usize,
-    ) -> Option<TurnMismatch> {
-        let never = || false;
-        let history: Vec<u32> = self
-            .prompt
+    /// The turn's history through `window[n - 1]`.
+    fn history(&self, n: usize) -> Vec<u32> {
+        self.prompt
             .iter()
             .chain(self.before)
             .chain(&self.window[..n])
             .copied()
-            .collect();
+            .collect()
+    }
+
+    /// The turn stopped on `window[n - 1]` and the resident state holds its
+    /// history live: its state digests, then the next turn continued live
+    /// with `suffix`.
+    fn live(
+        &self,
+        spec: &mut dyn Speculator,
+        bundle: &mut Qwen4Bundle,
+        gpu: &mut Gpu,
+        n: usize,
+    ) -> TurnEnd {
+        let never = || false;
+        let history = self.history(n);
         let got = state_digests(bundle, gpu, SessionRoute::Ar, history.len());
-        // Continue `history` live with `suffix`: the seed and the first window.
         let next: Vec<u32> = history.iter().chain(self.suffix).copied().collect();
         let seed = spec
             .prefill(
@@ -1651,8 +1655,38 @@ impl DflashTurn<'_> {
                 usize::MAX,
             )
             .expect("continuation window");
-        let got_next = (seed, w.emit.to_vec());
+        (got, (seed, w.emit.to_vec()))
+    }
 
+    /// `None` when `got` and `want` agree; prints the comparison.
+    fn compare(&self, n: usize, got: TurnEnd, want: TurnEnd) -> Option<TurnMismatch> {
+        let parts: Vec<usize> = (0..want.0.len().max(got.0.len()))
+            .filter(|&i| want.0.get(i) != got.0.get(i))
+            .collect();
+        println!(
+            "n {n}: history {} differing state parts {parts:?} of {}; next repaired {:?} \
+             reference {:?}",
+            self.history(n).len(),
+            want.0.len(),
+            got.1,
+            want.1
+        );
+        (!parts.is_empty() || got.1 != want.1).then_some((parts, got.1, want.1))
+    }
+
+    /// [`Self::live`] against the same history as AR decodes it. `None`:
+    /// byte-identical state and AR's next tokens.
+    fn against_ar(
+        &self,
+        spec: &mut dyn Speculator,
+        bundle: &mut Qwen4Bundle,
+        gpu: &mut Gpu,
+        logits: &GpuTensor,
+        n: usize,
+    ) -> Option<TurnMismatch> {
+        let never = || false;
+        let history = self.history(n);
+        let got = self.live(spec, bundle, gpu, n);
         // Reference: the same history as AR decodes it. The prompt prefill is
         // the run's own; every generated row goes through the target's decode
         // route one at a time (the DFlash2 verify's armed rows and the
@@ -1708,7 +1742,7 @@ impl DflashTurn<'_> {
         bundle
             .forward_token(gpu, seed, logits, None)
             .expect("AR continuation seed row");
-        let tokens: Vec<u32> = (0..got_next.1.len())
+        let tokens: Vec<u32> = (0..got.1 .1.len())
             .map(|_| {
                 bundle
                     .forward_token_or_argmax(gpu, None, logits)
@@ -1716,17 +1750,7 @@ impl DflashTurn<'_> {
             })
             .collect();
         let want_next = (seed, tokens);
-
-        let parts: Vec<usize> = (0..want.len().max(got.len()))
-            .filter(|&i| want.get(i) != got.get(i))
-            .collect();
-        println!(
-            "n {n}: history {} differing state parts {parts:?} of {}; next repaired {got_next:?} \
-             reference {want_next:?}",
-            history.len(),
-            want.len()
-        );
-        (!parts.is_empty() || got_next != want_next).then_some((parts, got_next, want_next))
+        self.compare(n, got, (want, want_next))
     }
 }
 
@@ -1737,8 +1761,11 @@ impl DflashTurn<'_> {
 /// trims the lane ([`MeshLanes::trim_window`], for every token but the last),
 /// and the record continues on the resident state ([`MeshLanes::unpark`],
 /// which flushes the stop row through the drafter's forced advance). For
-/// every `n` the state is byte-identical to the same history as AR decodes
-/// it, and the next turn's seed and first window emit AR's tokens.
+/// every `n` the state is byte-identical to the same history run through a
+/// lane window that ends at the stop (`n - 1` drafts), and the next turn's
+/// seed and first window are the same: the bytes do not depend on the window
+/// grouping. A lane row is not AR's decode row (`serve.batch_exact` off), so
+/// the full window's distance from AR is printed for reference only.
 ///
 /// `cargo test -p hipfire-arch-qwen4 --release --test session_cache_hw --
 /// --ignored dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next`
@@ -1788,12 +1815,14 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
     let suffix = tokenizer.encode(" And now count backwards from 50:");
 
     // The request's prompt on the resident state, then its windows in lane
-    // `tag` until `pick`: the window's index, the generated tokens before it
-    // (ending with its seed) and its committed tokens.
+    // `tag`, window `i` with at most `cap(i)` drafts, until `pick`: the
+    // window's index, the generated tokens before it (ending with its seed)
+    // and its committed tokens.
     let lane_window = |spec: &mut dyn Speculator,
                        bundle: &mut Qwen4Bundle,
                        gpus: &mut Gpus,
                        tag: u64,
+                       cap: &dyn Fn(usize) -> usize,
                        pick: &dyn Fn(usize, &LaneWindow) -> bool| {
         let first = spec
             .prefill(&mut gpus.devices[0], bundle, &a, &a, 0, false, None, &never)
@@ -1804,7 +1833,7 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
             .expect("parked drafter reset");
         let mut stream = vec![first];
         for index in 0..64 {
-            let window = MeshLanes::step_windows(bundle, gpus, &[(tag, usize::MAX)])
+            let window = MeshLanes::step_windows(bundle, gpus, &[(tag, cap(index))])
                 .expect("lane window")
                 .pop()
                 .expect("one lane window");
@@ -1815,9 +1844,10 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
         }
         panic!("no DFlash2 lane window in 64 matched");
     };
+    let whole = |_: usize| usize::MAX;
 
     // A full window: every draft accepted.
-    let (k, before, window) = lane_window(spec, &mut bundle, &mut gpus, 0, &|_, w| {
+    let (k, before, window) = lane_window(spec, &mut bundle, &mut gpus, 0, &whole, &|_, w| {
         w.committed.len() == rows
     });
     MeshLanes::free_lane(&mut bundle, 0);
@@ -1837,41 +1867,70 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
         .expect("AR logits");
     let mut mismatches = Vec::new();
     for n in 1..=window.len() {
-        let tag = n as u64;
-        let (_, again, w) = lane_window(spec, &mut bundle, &mut gpus, tag, &|i, _| i == k);
-        assert_eq!(
-            (again.as_slice(), w.as_slice()),
-            (before.as_slice(), window.as_slice()),
-            "the rerun reproduces the window"
-        );
-        // The engine trims a window that the request stops inside.
-        if trim && n < window.len() {
-            MeshLanes::trim_window(&mut bundle, &mut gpus, tag, n).expect("terminal trim");
-        }
-        // The committed turn's lane record continues on the resident state.
-        let history: Vec<u32> = a
-            .iter()
-            .chain(&before)
-            .chain(&window[..n])
-            .copied()
-            .collect();
-        if let Err(error) =
-            MeshLanes::unpark(&mut bundle, &mut gpus, tag, &history, Some(&mut *spec))
-        {
-            println!("n {n}: the record does not continue: {error:?}");
-            MeshLanes::free_lane(&mut bundle, tag);
-            mismatches.push((n, format!("unpark: {error:?}")));
+        if n == window.len() {
+            // No stop inside: nothing to trim, the run is its own reference.
+            // Its distance from AR (a lane row is not AR's decode row) is
+            // printed only.
+            let tag = 2 * n as u64;
+            let (_, again, w) =
+                lane_window(spec, &mut bundle, &mut gpus, tag, &whole, &|i, _| i == k);
+            assert_eq!((again, w), (before.clone(), window.clone()));
+            println!("n {n}: no trim; the lane route against AR (informational):");
+            MeshLanes::unpark(
+                &mut bundle,
+                &mut gpus,
+                tag,
+                &turn.history(n),
+                Some(&mut *spec),
+            )
+            .expect("full window record");
+            let _ = turn.against_ar(spec, &mut bundle, &mut gpus.devices[0], &logits, n);
             continue;
         }
-        if let Some(mismatch) = turn.against_ar(spec, &mut bundle, &mut gpus.devices[0], &logits, n)
-        {
+        // Run window `k` in lane `tag` with at most `drafts` drafts; its
+        // record then continues on the resident state with the first `n`
+        // committed tokens.
+        let mut lane_turn = |tag: u64, drafts: usize, trim_to: Option<usize>| {
+            let cap = |i: usize| if i == k { drafts } else { usize::MAX };
+            let (_, again, w) =
+                lane_window(spec, &mut bundle, &mut gpus, tag, &cap, &|i, _| i == k);
+            assert_eq!(
+                (again.as_slice(), w.as_slice()),
+                (
+                    before.as_slice(),
+                    &window[..drafts.min(window.len() - 1) + 1]
+                ),
+                "the rerun reproduces the window"
+            );
+            if let Some(kept) = trim_to {
+                MeshLanes::trim_window(&mut bundle, &mut gpus, tag, kept).expect("terminal trim");
+            }
+            let history = turn.history(n);
+            MeshLanes::unpark(&mut bundle, &mut gpus, tag, &history, Some(&mut *spec))
+                .map(|()| turn.live(spec, &mut bundle, &mut gpus.devices[0], n))
+                .map_err(|error| {
+                    MeshLanes::free_lane(&mut bundle, tag);
+                    format!("unpark: {error:?}")
+                })
+        };
+        // The engine trims a full window that the request stops inside.
+        let got = match lane_turn(2 * n as u64, usize::MAX, trim.then_some(n)) {
+            Ok(got) => got,
+            Err(error) => {
+                println!("n {n}: the record does not continue: {error}");
+                mismatches.push((n, error));
+                continue;
+            }
+        };
+        let want = lane_turn(2 * n as u64 + 1, n - 1, None).expect("reference lane window");
+        if let Some(mismatch) = turn.compare(n, got, want) {
             mismatches.push((n, format!("{mismatch:?}")));
         }
     }
     assert!(
         mismatches.is_empty(),
-        "a trimmed DFlash2 lane terminal differs from AR \
-         (n, differing state parts (0 = metadata), repaired next, AR next): {mismatches:?}"
+        "a trimmed DFlash2 lane terminal differs from a lane window that ends at the stop \
+         (n, differing state parts (0 = metadata), repaired next, reference next): {mismatches:?}"
     );
     let gpu = &mut gpus.devices[0];
     gpu.free_tensor(logits).expect("free logits");
