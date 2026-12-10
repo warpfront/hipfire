@@ -2046,12 +2046,12 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "qwen4-mesh-refuses-retained-replay",
         predicates: &[ReplayState],
-        condition: "hipfire-arch-qwen4 check_mesh_admission (gpu_forward.rs), run by every pipeline-parallel mesh band forward and by prepare_mesh_capacity: the band forward is refused unless `gpu.replay.state()` is Hip or Fallback, i.e. no retained replay body is armed on that band's device",
+        condition: "hipfire-arch-qwen4 check_mesh_admission (gpu_forward.rs), run by every mesh band forward and by prepare_mesh_capacity: a band that does not own the whole model (input and output) is refused unless `gpu.replay.state()` is Hip or Fallback (mesh_band_refuses_retained), i.e. no retained replay body is armed on that band's device. A whole-model band is admitted, TP ranks included; its Decode over the full op range (mesh_decode_is_single) runs as the Single decode without mesh_route_rows/mesh_segment, so it records and replays the retained body exactly as forward_token_or_argmax",
         effect: Refusal,
-        switches: "error before any launch; the mesh band forward runs only eager (HIP launches), never a retained replay body",
+        switches: "error before any launch on a partial band; a whole-model Prefill runs the Single prompt program (forward_chunk), and every other mesh forward (Verify, TP segments, a Decode over a partial op range) keeps mesh_route_rows set, so its retained shape is false and it runs eager HIP launches. Latent: a whole-model mesh Verify on an armed body latches an Eager verify reference (ar_launch_reference reads mesh_route_rows) while the singleton decode records; no production caller runs one (the engine verifies through the Single Speculator), so a future mesh verify epoch must refuse the armed body or clear mesh_route_rows",
         kernels: &[],
         verdict: Invariant,
-        evidence: "the refused branch launches nothing; topology.pp admission never arms retained replay on a band device, so a mesh forward that would reach a recorded body fails loudly instead of replaying a different program",
+        evidence: "the refused branch launches nothing; topology.pp admission never arms retained replay on a band device, so a band forward that would reach a recorded body fails loudly instead of replaying a different program; the whole-model Decode runs the Single decode program itself (HIPF-1022)",
         reaches: &[],
     },
     Decision {

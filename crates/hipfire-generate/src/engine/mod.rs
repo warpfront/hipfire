@@ -142,99 +142,27 @@ pub fn load_admits_default_route(
     run::load_admits(m, gpu, spec)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReplayDefaultOutcome {
-    /// Default-controlled and enabled.
-    EnabledDefault,
-    /// Default-controlled and disabled.
-    DisabledDefault,
-    /// Default-controlled, withheld because the Qwen4 load runs on the engine loop.
-    WithheldForQwen4Engine,
-    /// Explicit `replay.backend` or manual capture kept precedence.
-    ExplicitOverride,
-}
-
-/// Apply the load's automatic retained-Redline default, withholding it on an
-/// engine-admitted Qwen4 load so `Qwen4GpuForward::check_mesh_admission` sees
-/// HIP instead of a retained replay body. An explicit `replay.backend` or
-/// manual capture still wins. `withhold_eligible` is false on exact gfx1201,
-/// where retained PM4 via the legacy fallback is measured faster than the
-/// engine HIP route for 35B AR.
-fn apply_model_replay_default<C>(
-    ctx: &mut C,
-    arch: &str,
-    engine_loop: bool,
-    redline_default: bool,
-    withhold_eligible: bool,
-    mut configure: impl FnMut(&mut C, bool) -> bool,
-    admits_engine: impl FnOnce(&mut C) -> bool,
-) -> ReplayDefaultOutcome {
-    if redline_default && arch == "qwen4" && engine_loop && withhold_eligible {
-        if !configure(ctx, false) {
-            return ReplayDefaultOutcome::ExplicitOverride;
-        }
-        if admits_engine(ctx) {
-            return ReplayDefaultOutcome::WithheldForQwen4Engine;
-        }
-    }
-    if !configure(ctx, redline_default) {
-        ReplayDefaultOutcome::ExplicitOverride
-    } else if redline_default {
-        ReplayDefaultOutcome::EnabledDefault
-    } else {
-        ReplayDefaultOutcome::DisabledDefault
-    }
-}
-
 /// Configure `gpu.replay` for the newly loaded model and record whether the
-/// load's engine lanes must be declined to the legacy batch driver.
-///
-/// On an engine-admitted Qwen4 load (except exact gfx1201, where retained PM4
-/// via the legacy fallback is measured faster than the engine HIP route for 35B
-/// AR), the automatic retained-PM4 default is withheld so
-/// `Qwen4GpuForward::check_mesh_admission` sees HIP instead of a retained
-/// replay body. An explicit `replay.backend` or manual capture still
-/// wins; when it arms a retained body, `m.engine_lanes_declined` is set so
-/// staged lanes fall back to the legacy batch driver instead of failing in a
-/// mesh forward. Returns whether `redline_default` remained active.
+/// load's engine lanes must be declined to the legacy batch driver. A retained
+/// default (automatic or explicit) stays armed on the engine loop: a Single
+/// Qwen4 decode records and replays it as on the legacy loop, and lanes and
+/// verify windows run HIP beside it.
 pub fn configure_load_replay_and_lanes(
     m: &mut hipfire_loader::LoadedModel,
     gpu: &mut rdna_compute::Gpu,
     arch: &str,
     drafter_label: &str,
     redline_default: bool,
-) -> bool {
-    let engine_loop = hipfire_runtime::config::get().engine_loop;
-    // Retained PM4 via the legacy fallback is measured faster than the engine
-    // HIP route for 35B AR on exact gfx1201, so the withhold does not apply there.
-    let withhold_eligible = !gpu.arch_caps.is_gfx1201();
-    let outcome = apply_model_replay_default(
-        &mut (&mut *gpu, &mut *m),
-        arch,
-        engine_loop,
-        redline_default,
-        withhold_eligible,
-        |(gpu, _), enable| gpu.replay.configure_model_default(enable),
-        |(gpu, m)| load_admits_default_route(m, gpu).is_ok(),
-    );
-    match outcome {
-        ReplayDefaultOutcome::EnabledDefault => {
-            eprintln!(
-                "[redline] enabling fail-closed retained default on {} \
-                 (model_arch={arch}, drafter={drafter_label}, transport={})",
-                gpu.arch,
-                gpu.replay.transport_name()
-            );
-        }
-        ReplayDefaultOutcome::WithheldForQwen4Engine => {
-            eprintln!(
-                "[redline] engine loop active for {arch} (drafter={drafter_label}): the \
-                 retained default is withheld for this load (mesh forward keeps HIP)"
-            );
-        }
-        ReplayDefaultOutcome::DisabledDefault | ReplayDefaultOutcome::ExplicitOverride => {}
+) {
+    if gpu.replay.configure_model_default(redline_default) && redline_default {
+        eprintln!(
+            "[redline] enabling fail-closed retained default on {} \
+             (model_arch={arch}, drafter={drafter_label}, transport={})",
+            gpu.arch,
+            gpu.replay.transport_name()
+        );
     }
-    if engine_loop && outcome != ReplayDefaultOutcome::WithheldForQwen4Engine {
+    if hipfire_runtime::config::get().engine_loop {
         if let Err(reason) = load_admits_default_route(m, gpu) {
             m.engine_lanes_declined = true;
             if matches!(arch, "qwen4" | "gemma4" | "inkling2") {
@@ -242,7 +170,6 @@ pub fn configure_load_replay_and_lanes(
             }
         }
     }
-    redline_default && outcome != ReplayDefaultOutcome::WithheldForQwen4Engine
 }
 
 fn capabilities(
@@ -1574,119 +1501,5 @@ mod tests {
         let mut run = RequestRun::new(4, 0, 2, greedy(), 1);
         run.apply_prefill(4, Some(row(1)), &[]).unwrap();
         assert!(run.restart_prefill(0).is_err());
-    }
-
-    #[test]
-    fn qwen4_engine_withholds_retained_default_only_when_admitted_and_auto() {
-        struct FakeReplay {
-            armed: bool,
-            explicit: bool,
-            calls: Vec<bool>,
-            admit_saw_armed: Option<bool>,
-        }
-
-        let run = |arch: &str,
-                   engine_loop: bool,
-                   redline_default: bool,
-                   start_armed: bool,
-                   explicit: bool,
-                   admits: bool| {
-            let mut state = FakeReplay {
-                armed: start_armed,
-                explicit,
-                calls: Vec::new(),
-                admit_saw_armed: None,
-            };
-            let outcome = apply_model_replay_default(
-                &mut state,
-                arch,
-                engine_loop,
-                redline_default,
-                true,
-                |s, enable| {
-                    s.calls.push(enable);
-                    if s.explicit {
-                        return false;
-                    }
-                    s.armed = enable;
-                    true
-                },
-                |s| {
-                    s.admit_saw_armed = Some(s.armed);
-                    admits && !s.armed
-                },
-            );
-            (outcome, state)
-        };
-
-        // Legacy loop keeps the Qwen4 retained PM4 default untouched.
-        let (outcome, state) = run("qwen4", false, true, false, false, true);
-        assert_eq!(outcome, ReplayDefaultOutcome::EnabledDefault);
-        assert!(state.armed);
-        assert_eq!(state.calls, vec![true]);
-        assert_eq!(state.admit_saw_armed, None);
-
-        // Engine-admitted Qwen4 load clears any prior armed state before probing
-        // admission, then withholds the automatic retained default and stays HIP.
-        let (outcome, state) = run("qwen4", true, true, true, false, true);
-        assert_eq!(outcome, ReplayDefaultOutcome::WithheldForQwen4Engine);
-        assert!(!state.armed);
-        assert_eq!(state.calls, vec![false]);
-        assert_eq!(state.admit_saw_armed, Some(false));
-
-        // A Qwen4 load declined by the engine even on HIP (for example 35B MTP
-        // or slowlink) re-arms its retained PM4 default for the legacy loop.
-        let (outcome, state) = run("qwen4", true, true, false, false, false);
-        assert_eq!(outcome, ReplayDefaultOutcome::EnabledDefault);
-        assert!(state.armed);
-        assert_eq!(state.calls, vec![false, true]);
-        assert_eq!(state.admit_saw_armed, Some(false));
-
-        // Explicit replay.backend (for example pm4) keeps precedence without
-        // probing admission or configuring twice.
-        let (outcome, state) = run("qwen4", true, true, true, true, true);
-        assert_eq!(outcome, ReplayDefaultOutcome::ExplicitOverride);
-        assert!(state.armed);
-        assert_eq!(state.calls, vec![false]);
-        assert_eq!(state.admit_saw_armed, None);
-
-        // Non-Qwen4 families (for example Inkling-2) keep their retained default
-        // on the engine loop.
-        let (outcome, state) = run("inkling2", true, true, false, false, true);
-        assert_eq!(outcome, ReplayDefaultOutcome::EnabledDefault);
-        assert!(state.armed);
-        assert_eq!(state.calls, vec![true]);
-        assert_eq!(state.admit_saw_armed, None);
-
-        // When no retained default applies, replay resets to HIP directly.
-        let (outcome, state) = run("qwen4", true, false, true, false, true);
-        assert_eq!(outcome, ReplayDefaultOutcome::DisabledDefault);
-        assert!(!state.armed);
-        assert_eq!(state.calls, vec![false]);
-        assert_eq!(state.admit_saw_armed, None);
-    }
-
-    #[test]
-    fn qwen4_engine_keeps_retained_default_when_not_withhold_eligible() {
-        let mut calls: Vec<bool> = Vec::new();
-        let mut admit_calls = 0u32;
-        let outcome = apply_model_replay_default(
-            &mut (),
-            "qwen4",
-            true,
-            true,
-            false,
-            |_, enable| {
-                calls.push(enable);
-                true
-            },
-            |_| {
-                admit_calls += 1;
-                true
-            },
-        );
-        assert_eq!(outcome, ReplayDefaultOutcome::EnabledDefault);
-        assert_eq!(calls, vec![true]);
-        assert_eq!(admit_calls, 0);
     }
 }
