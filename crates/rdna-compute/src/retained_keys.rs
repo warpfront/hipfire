@@ -844,12 +844,24 @@ mod tests {
         let clear = |_: &[(u64, u64)], _: u64| None;
         keys.observe_parked_generations(before, layout, clear);
         keys.keys.push(key(true, None));
+        keys.keys[0].prepared_epoch = before;
         keys.keys.push(key(false, Some(10)));
         assert_eq!(keys.keys[0].window(11, 100), KeyWindow::Replay);
         assert_eq!(keys.keys[1].window(11, 100), KeyWindow::None);
 
+        // No growth: no key is checked or re-armed.
+        keys.observe_parked_generations(before, layout, |_, _| panic!("checked without growth"));
+        assert_eq!(keys.keys[1].window(11, 100), KeyWindow::None);
         crate::scratch::note_scratch_growth();
-        keys.observe_parked_generations(crate::scratch::scratch_growth_epoch(), layout, clear);
+        let grown = crate::scratch::scratch_growth_epoch();
+        let seen = std::cell::Cell::new(None);
+        keys.observe_parked_generations(grown, layout, |_, epoch| {
+            seen.set(Some(epoch));
+            None
+        });
+        // The hazard covers the frees since prepare; a kept tape moves its epoch.
+        assert_eq!(seen.get(), Some(before));
+        assert_eq!(keys.keys[0].prepared_epoch, grown);
         assert_eq!(keys.keys[0].window(11, 100), KeyWindow::Replay);
         assert_eq!(keys.keys[0].stats.rearms, 0);
         assert_eq!(keys.keys[0].stats.growths_survived, 1);
