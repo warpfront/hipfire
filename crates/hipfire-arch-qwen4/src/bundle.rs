@@ -6020,6 +6020,14 @@ impl Qwen4Bundle {
         )
         .map_err(BundleError::Forward)?;
         self.lanes = Some(store);
+        if let Some(tapes) = self
+            .execution
+            .as_mut()
+            .and_then(|forward| forward.verify_tape.as_mut())
+        {
+            // The singleton and each lane verify on their own GDN ring (HIPF-1080).
+            tapes.set_states(1 + max_lanes);
+        }
         Ok(())
     }
 

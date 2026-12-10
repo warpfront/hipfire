@@ -189,8 +189,9 @@ pub struct RetainedKeys {
     rows: Vec<usize>,
     routes_recordable: bool,
     cal_gap: usize,
-    /// At most two keys per row count and capture variant: the compact ring
-    /// gives each row count two GDN halves; a third identity is refused.
+    /// Keys per row count and capture variant: two (the two GDN ring halves)
+    /// for each GDN state that runs verify windows ([`Self::set_states`]); a
+    /// further identity is refused.
     keys_per_rows: usize,
     /// Last scratch-growth epoch the parked keys were brought up to date with.
     epoch: u64,
@@ -220,6 +221,13 @@ impl RetainedKeys {
             keys: Vec::new(),
             active: None,
         }
+    }
+
+    /// Make room for the keys of `states` GDN states (the singleton plus each
+    /// staged lane, HIPF-1080): every state verifies on its own ring, and its
+    /// two halves are two identities.
+    pub fn set_states(&mut self, states: usize) {
+        self.keys_per_rows = 2 * states.max(1);
     }
 
     fn find(&self, rows: usize, identity: usize, capture: &CaptureKind) -> Option<usize> {
@@ -798,6 +806,21 @@ mod tests {
         push(&mut keys, 3, 2, &dflash);
         assert!(!keys.has_room(3, &dflash));
         assert!(keys.has_room(4, &dflash));
+    }
+
+    /// HIPF-1080: each staged lane verifies on its own GDN ring, so the
+    /// room grows by two halves for each state; the lanes do not crowd out the
+    /// singleton's keys.
+    #[test]
+    fn key_room_holds_both_halves_of_every_state() {
+        let mut keys = RetainedKeys::new(vec![3], true, 1);
+        keys.set_states(3);
+        for identity in 1..=6 {
+            assert!(keys.has_room(3, &CaptureKind::WideHidden), "{identity}");
+            push(&mut keys, 3, identity, &CaptureKind::WideHidden);
+        }
+        assert!(!keys.has_room(3, &CaptureKind::WideHidden));
+        assert!(keys.has_room(4, &CaptureKind::WideHidden));
     }
 
     /// A layer-capture buffer that moved (freed and reallocated) supersedes
