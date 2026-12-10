@@ -17019,6 +17019,27 @@ impl Qwen4GpuForward {
         parked.push((active, ParkedTape(outgoing)));
     }
 
+    /// The QSA arithmetic reference a decode tile latches: a multi-row verify
+    /// remains eager but must reproduce the singleton AR arithmetic that would
+    /// run at this exact boundary, and so must a one-row forward the retained
+    /// route hands to HIP. HIPF-297: with the verify-tape keys armed, every
+    /// decode tile takes the recorded arithmetic its tape bakes in, so replayed
+    /// and eager windows agree (as Redline+MTP does through the AR tape).
+    /// A decode lane step binds the same reference (HIPF-1082).
+    pub(crate) fn tile_verify_reference(
+        &self,
+        bundle: &Qwen4Bundle,
+        gpu: &Gpu,
+    ) -> Option<rdna_compute::prefill_invariant::Qwen4VerifyReference> {
+        qwen4_tile_verify_reference(self.prefill_scope, || {
+            if self.retained.verify_armed() {
+                Qwen4ArLaunch::Recorded
+            } else {
+                self.ar_launch_reference(bundle, gpu)
+            }
+        })
+    }
+
     /// The singleton continuation's eligibility, not this multi-row call's.
     /// Keep the bundle terms in sync with the retained-body boundary below.
     pub(crate) fn ar_launch_reference(&self, bundle: &Qwen4Bundle, gpu: &Gpu) -> Qwen4ArLaunch {
@@ -18131,20 +18152,8 @@ impl Qwen4GpuForward {
                 )));
             }
         }
-        // Latch before installing this call's routing scopes: a multi-row
-        // verify remains eager but must reproduce the singleton AR arithmetic
-        // that would run at this exact boundary, and so must a one-row forward
-        // the retained route hands to HIP.
-        // HIPF-297: with the verify-tape knob set, every decode tile takes
-        // the recorded arithmetic its tape bakes in, so replayed and eager
-        // windows agree (as Redline+MTP does through the AR tape).
-        let verify_reference = qwen4_tile_verify_reference(self.prefill_scope, || {
-            if self.retained.verify_armed() {
-                Qwen4ArLaunch::Recorded
-            } else {
-                self.ar_launch_reference(bundle, gpu)
-            }
-        });
+        // Latch before installing this call's routing scopes.
+        let verify_reference = self.tile_verify_reference(bundle, gpu);
         #[cfg(feature = "lab")]
         if tokens.len() >= 2 && verify_reference.is_some() {
             self.last_verify_reference = verify_reference;
