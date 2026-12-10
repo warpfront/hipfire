@@ -71,6 +71,8 @@ HOOK_ENV="HOME=$T/plain" WANT_CALL="serve-loop-gate qwen2-reset-gate" run daemon
 HOOK_ENV="HOME=$T/plain" WANT_CALL="serve-loop-gate qwen2-reset-gate" run daemon-slots gates crates/hipfire-daemon/src/slots.rs
 HOOK_ENV="HOME=$T/plain" WANT_CALL="serve-loop-gate qwen2-reset-gate" run daemon-request-guards gates crates/hipfire-daemon/src/request_guards.rs
 HOOK_ENV="HOME=$T/plain" WANT_NOT_CALL="serve-loop-gate qwen2-reset-gate" run daemon-bench gates crates/hipfire-daemon/src/bench.rs
+HOOK_ENV="HOME=$T/plain" run daemon-bin gates crates/hipfire-daemon/src/bin/hipfire-weight-host.rs
+HOOK_ENV="HOME=$T/plain" WANT_NOT_CALL="serve-loop-gate qwen2-reset-gate" run forward-slots gates crates/hipfire-arch-qwen35/src/forward_slots.rs
 HOOK_ENV="HOME=$T/plain" WANT_CALL="serve-loop-gate qwen2-reset-gate" run speculative gates crates/hipfire-arch-qwen35/src/speculative.rs
 HOOK_ENV="HOME=$T/halo" WANT_FREE=bind run halo-lock-bind none crates/rdna-compute/src/dispatch.rs
 HOOK_ENV="HOME=$T/halo STUB_FAIL=bind" WANT_RC=1 run halo-lock-bind-fails none crates/rdna-compute/src/dispatch.rs
