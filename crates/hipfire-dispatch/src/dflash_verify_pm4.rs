@@ -5,11 +5,12 @@
 //! Retained-PM4 route state for the fixed **B=16** DFlash2 target-verify
 //! forward.
 //!
-//! This module owns the *pure* half of the route: phase, admission binding,
-//! counters, and the state machine that decides which forward route a verify
-//! window takes. It performs no GPU work of its own — the caller in
-//! [`crate::speculative`] owns capture, preparation, replay, and every HIP
-//! fallback, and reports each outcome back here.
+//! This module owns the route lifecycle: phase, admission binding, counters,
+//! the state machine that decides which forward route a verify window takes,
+//! and the capture, preparation and replay of a planned window
+//! ([`DflashVerifyPm4::run_window`]). The model supplies the binding and the
+//! capture-safe forward body; the model owns every HIP fallback outside the
+//! window.
 //!
 //! Scope is deliberately narrow (see the design record): the tape covers only
 //! the fixed B=16 chain target forward. Token/position upload, the recurrent
@@ -24,9 +25,11 @@
 //! [`DflashVerifyPm4::shutdown`] release it before any captured allocation is
 //! freed.
 
+use hip_bridge::{HipError, HipResult};
 use rdna_compute::replay::{
     PreparedReplayIdentity, RecordedKernargSnapshot, ReplayController, ReplayQuiescence,
 };
+use rdna_compute::Gpu;
 use serde::Serialize;
 
 /// The one admitted verify block size. Every other `b` stays on the existing
@@ -571,6 +574,218 @@ impl DflashVerifyPm4 {
             "prepared_phase_count": self.identity.map(|id| id.phase_count),
             "counters": self.counters,
         })
+    }
+}
+
+/// Why a recording capture stopped short.
+///
+/// The distinction is the whole safety argument: `Forward` means the model body
+/// itself failed and there is no valid result for this cycle, while the other
+/// three happen after a synchronized successful body and therefore only cost us
+/// the route.
+enum CaptureFailure {
+    Forward(HipError),
+    Record(String),
+    Contract(String),
+    Prepare(String),
+}
+
+/// How far a successful recording window got.
+///
+/// The first recording only calibrates: a prepared route may retain a scalar
+/// kernarg solely when a second recording at a different position proves the
+/// scalar tracks the position.
+enum CaptureStep {
+    Calibrated(RecordedKernargSnapshot),
+    Ready {
+        identity: PreparedReplayIdentity,
+        position_bindings: usize,
+    },
+}
+
+pub fn retained_hip_error(reason: &str) -> HipError {
+    HipError::new(0, reason)
+}
+
+impl DflashVerifyPm4 {
+    /// Execute one window that [`Self::plan_route`] routed off `HipAuto`, and
+    /// record the outcome in the state machine.
+    ///
+    /// `body` is the capture-safe direct forward of the window. The prime and
+    /// capture routes run it; the recorded body and the fallback body are thus
+    /// the same call. The caller uploads the host inputs before this call: they
+    /// never enter the indirect buffer.
+    ///
+    /// # Safety
+    /// Every allocation the prepared tape names must be live and in the layout
+    /// that `binding` fingerprints, and the host inputs of the window must be
+    /// staged, when the route is [`DflashVerifyRoute::Pm4`].
+    pub unsafe fn run_window(
+        &mut self,
+        gpu: &mut Gpu,
+        selected: DflashVerifyRoute,
+        binding: &DflashVerifyBinding,
+        start_pos: usize,
+        mut body: impl FnMut(&mut Gpu) -> HipResult<()>,
+    ) -> HipResult<()> {
+        match selected {
+            DflashVerifyRoute::HipAuto => {
+                Err(retained_hip_error("run_window called for a HipAuto window"))
+            }
+            DflashVerifyRoute::PrimeDirect => {
+                let result = body(gpu);
+                if result.is_ok() {
+                    self.note_prime_success(binding.clone());
+                }
+                result
+            }
+            DflashVerifyRoute::CaptureRecord => {
+                let max_position = binding.max_position;
+                self.swap_controller(gpu)?;
+                let began = gpu.replay.begin_capture();
+                if let Err(reason) = began {
+                    // Nothing was recorded and nothing ran: restore the ordinary
+                    // controller and produce this cycle's result on direct HIP.
+                    self.swap_controller(gpu)?;
+                    self.poison(format!("DFlash retained begin capture: {reason}"));
+                    return body(gpu);
+                }
+                // A prepared route may only retain a kernarg scalar that provably
+                // tracks the decode position, and one recording cannot prove that.
+                // The first eligible window records a calibration tape; the next one
+                // at a different position differences against it.
+                let earlier = self
+                    .calibration()
+                    .map(|(snapshot, at)| (snapshot.clone(), at));
+                let outcome = (|| -> Result<CaptureStep, CaptureFailure> {
+                    body(gpu).map_err(CaptureFailure::Forward)?;
+                    gpu.hip
+                        .device_synchronize()
+                        .map_err(CaptureFailure::Forward)?;
+                    gpu.replay.finish_capture().map_err(|reason| {
+                        CaptureFailure::Record(format!("finish capture: {reason}"))
+                    })?;
+                    let Some((earlier_snapshot, earlier_position)) = earlier else {
+                        return Ok(CaptureStep::Calibrated(
+                            gpu.replay.snapshot_recorded_kernargs(),
+                        ));
+                    };
+                    if start_pos <= earlier_position {
+                        // Differencing needs a strictly later position; keep the
+                        // fresher recording and wait for generation to advance.
+                        return Ok(CaptureStep::Calibrated(
+                            gpu.replay.snapshot_recorded_kernargs(),
+                        ));
+                    }
+                    let position_bindings = gpu
+                        .replay
+                        .synthesize_position_bindings(
+                            &earlier_snapshot,
+                            earlier_position,
+                            start_pos,
+                        )
+                        .map_err(|reason| {
+                            CaptureFailure::Contract(format!(
+                                "position binding synthesis: {reason}"
+                            ))
+                        })?;
+                    let launches = gpu.replay.recorded_launches().len();
+                    gpu.replay
+                        .probe_aql_contracts(gpu.device_id as usize)
+                        .map_err(|reason| {
+                            CaptureFailure::Contract(format!("AQL contract probe: {reason}"))
+                        })?;
+                    gpu.replay.set_prepared_max_position(max_position);
+                    gpu.replay
+                        .prepare_pm4_prefix_calibrated(gpu.device_id as usize, launches)
+                        .map_err(|reason| {
+                            CaptureFailure::Prepare(format!("PM4 prepare: {reason}"))
+                        })?;
+                    gpu.replay
+                        .prepared_route_identity()
+                        .map(|identity| CaptureStep::Ready {
+                            identity,
+                            position_bindings,
+                        })
+                        .ok_or_else(|| {
+                            CaptureFailure::Prepare(
+                                "prepared PM4 route reported no identity".to_string(),
+                            )
+                        })
+                })();
+                self.swap_controller(gpu)?;
+                match outcome {
+                    Ok(CaptureStep::Calibrated(snapshot)) => {
+                        self.note_calibration_capture(snapshot, start_pos);
+                        Ok(())
+                    }
+                    Ok(CaptureStep::Ready {
+                        identity,
+                        position_bindings,
+                    }) => {
+                        self.note_capture();
+                        self.note_position_bindings(position_bindings);
+                        self.note_ready(binding.clone(), identity);
+                        Ok(())
+                    }
+                    Err(CaptureFailure::Forward(error)) => {
+                        // The body failed mid-capture: KV/DeltaNet/staging may be
+                        // half-written, so there is nothing to salvage here.
+                        self.poison(format!("DFlash retained capture body failed: {error:?}"));
+                        Err(error)
+                    }
+                    Err(CaptureFailure::Record(reason)) => {
+                        self.poison(reason);
+                        Ok(())
+                    }
+                    Err(CaptureFailure::Contract(reason)) => {
+                        self.note_capture();
+                        self.note_contract_failure(reason);
+                        Ok(())
+                    }
+                    Err(CaptureFailure::Prepare(reason)) => {
+                        self.note_capture();
+                        self.note_prepare_failure(reason);
+                        Ok(())
+                    }
+                }
+            }
+            DflashVerifyRoute::Pm4 => {
+                self.swap_controller(gpu)?;
+                // SAFETY: upheld by this method's caller contract; `plan_route`
+                // admitted the window against the prepared binding.
+                let replayed = unsafe { gpu.replay.replay_pm4_checked(start_pos) };
+                self.swap_controller(gpu)?;
+                match replayed {
+                    Ok(_) => {
+                        self.note_replay_success(start_pos);
+                        Ok(())
+                    }
+                    Err(failure) => {
+                        let quiescence = failure.quiescence;
+                        self.note_replay_failure(start_pos, quiescence, failure.error.clone());
+                        Err(retained_hip_error(&format!(
+                            "DFlash retained PM4 replay failed at position {start_pos} \
+                             (quiescence {quiescence:?}): {}",
+                            failure.error
+                        )))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Swap the dedicated retained controller in or out of `gpu.replay`.
+    ///
+    /// The ordinary-AR controller must never record or replay the DFlash tape, and
+    /// the DFlash controller must never own the AR route, so the swap is always
+    /// paired around exactly the recorded or replayed body.
+    fn swap_controller(&mut self, gpu: &mut Gpu) -> HipResult<()> {
+        let controller = self.controller_mut().ok_or_else(|| {
+            retained_hip_error("retained DFlash verify route has no dedicated controller")
+        })?;
+        std::mem::swap(&mut gpu.replay, controller);
+        Ok(())
     }
 }
 

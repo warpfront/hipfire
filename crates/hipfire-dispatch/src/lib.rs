@@ -14,6 +14,7 @@ pub mod context;
 pub mod cpu_exec;
 pub mod cpu_split;
 pub mod cpwait;
+pub mod dflash_verify_pm4;
 pub mod families;
 pub mod offload_split;
 pub mod ops;
