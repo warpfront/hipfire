@@ -11650,9 +11650,10 @@ impl DonorLoan {
 /// calibration recordings (default 1).
 /// With the knob unset, exact gfx1201 and exact gfx1151 arm rows 2..=8: measured
 /// against the knob off, R9700 MTP mean5 169 to 197 tok/s (x1.16) and DFlash
-/// x1.06, Halo MTP +8.9%. On exact gfx1151 these default keys follow the AR
-/// launch reference ([`qwen4_verify_tape_follows_ar`]). Every other arch keeps the
-/// keys off. An explicit value wins; `off`, `0` or an empty value disarms the keys
+/// x1.06, Halo MTP +8.9%. On a QSA shape whose arithmetic depends on the AR
+/// reference, these default keys follow it ([`qwen4_verify_tape_follows_ar`]).
+/// Every other arch keeps the keys off. An explicit value wins; `off`, `0` or an
+/// empty value disarms the keys
 /// and does not latch the recorded QSA reference (today's pre-default behavior).
 /// Any other parsed value, even one that can never admit a key (`ROWS=9`, `ROWS=1`,
 /// or a GPU that is not exact gfx1151 or gfx1201), latches the recorded QSA
@@ -11685,23 +11686,45 @@ fn qwen4_verify_tape_rows(spec: Option<&str>, arch: &str) -> Option<Vec<usize>> 
 }
 
 /// Whether the verify keys follow the AR launch reference (HIPF-1062): the
-/// default keys on exact gfx1151. Such a tile latches what the AR forward runs,
-/// not `Recorded`, and a key admits only while that is `Recorded`. On gfx1151 a
-/// recording closes the eager QSA split-K / split-KV decode attention (HIPF-254).
-/// On an eager AR load (DFlash2, engine-loop withhold) a `Recorded` latch and a
-/// tape thus give the singleton other ids than the AR and the lanes.
-fn qwen4_verify_tape_follows_ar(spec: Option<&str>, is_gfx1151: bool) -> bool {
-    spec.is_none() && is_gfx1151
+/// default keys (knob unset) on a QSA shape whose attention arithmetic depends
+/// on the reference (`reference_sensitive`,
+/// [`rdna_compute::tensor_ops::qsa_decode_reference_changes_arithmetic`]; gfx1151
+/// Flash-Next takes the eager-only q8 split-KV). There a `Recorded` latch and a
+/// tape on an eager-AR load (DFlash2, engine-loop withhold) gave the singleton
+/// other ids than the AR and the lanes. Every other shape (35B-A3B: identical
+/// ids, tapes +10-13% DFlash2 decode on gfx1151) keeps the recorded latch.
+fn qwen4_verify_tape_follows_ar(spec: Option<&str>, reference_sensitive: bool) -> bool {
+    spec.is_none() && reference_sensitive
+}
+
+/// The launch a decode tile latches as its verify reference: `Recorded` while
+/// keys are armed and do not follow the AR, else the AR launch itself.
+fn qwen4_tile_launch(
+    keys_armed: bool,
+    follows_ar: bool,
+    ar: impl FnOnce() -> Qwen4ArLaunch,
+) -> Qwen4ArLaunch {
+    if keys_armed && !follows_ar {
+        Qwen4ArLaunch::Recorded
+    } else {
+        ar()
+    }
+}
+
+/// Whether armed keys may admit a window (and so cover rows for the AR floor)
+/// under this latched launch: keys that follow the AR need it `Recorded`.
+fn qwen4_verify_keys_follow(follows_ar: bool, launch: Qwen4ArLaunch) -> bool {
+    !follows_ar || launch == Qwen4ArLaunch::Recorded
 }
 
 /// The keys, and whether they follow the AR launch reference.
 fn qwen4_verify_tapes_from_env(
     arch: &str,
-    is_gfx1151: bool,
+    reference_sensitive: bool,
 ) -> Option<(rdna_compute::retained_keys::RetainedKeys, bool)> {
     let spec = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROWS").ok();
     let rows = qwen4_verify_tape_rows(spec.as_deref(), arch)?;
-    let follows_ar = qwen4_verify_tape_follows_ar(spec.as_deref(), is_gfx1151);
+    let follows_ar = qwen4_verify_tape_follows_ar(spec.as_deref(), reference_sensitive);
     let routes = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROUTES")
         .map_or(true, |value| value != "0");
     let cal_gap = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP")
@@ -11912,12 +11935,12 @@ pub struct Qwen4GpuForward {
     pub(crate) verify_tape: Option<rdna_compute::retained_keys::RetainedKeys>,
     /// The forward in flight runs on a `verify_tape` key's controller.
     pub(crate) verify_tape_active: bool,
-    /// The keys are armed by the exact-gfx1151 default, not by the knob: every
-    /// tile latches the AR launch reference, and the keys admit only while it is
-    /// `Recorded` ([`qwen4_verify_tape_follows_ar`]).
+    /// The default keys follow the AR launch reference on this QSA shape
+    /// ([`qwen4_verify_tape_follows_ar`]): every tile latches it, and the keys
+    /// admit only while it is `Recorded` ([`qwen4_verify_keys_follow`]).
     pub(crate) verify_tape_follows_ar: bool,
-    /// Lab oracle seam: the keys stay armed (every tile still latches the
-    /// recorded QSA reference) but admit nothing, so a window runs the
+    /// Lab oracle seam: the keys stay armed (every tile keeps its latch, see
+    /// [`Self::lab_pause_verify_keys`]) but admit nothing, so a window runs the
     /// keys-armed eager route from the same prestate.
     #[cfg(feature = "lab")]
     pub(crate) lab_verify_tape_paused: bool,
@@ -14390,8 +14413,22 @@ impl Qwen4GpuForward {
                 gpu.arch
             );
         }
+        let config = &bundle.config;
+        // The resident QSA format, and the MTP head's plain F32 one.
+        let reference_sensitive = [bundle.state_format().qsa, crate::QsaKvFormat::F32]
+            .into_iter()
+            .any(|format| {
+                rdna_compute::tensor_ops::qsa_decode_reference_changes_arithmetic(
+                    &gpu.arch_caps,
+                    format,
+                    config.head_dim,
+                    config.num_attention_heads,
+                    config.num_key_value_heads,
+                    config.qsa_selected_capacity(),
+                )
+            });
         let (verify_tape, verify_tape_follows_ar) =
-            qwen4_verify_tapes_from_env(&gpu.arch, gpu.arch_caps.is_gfx1151())
+            qwen4_verify_tapes_from_env(&gpu.arch, reference_sensitive)
                 .map_or((None, false), |(keys, follows_ar)| (Some(keys), follows_ar));
         Ok(Self {
             expert_stage,
@@ -15656,9 +15693,10 @@ impl Qwen4GpuForward {
     }
 
     /// Whether the verify-tape keys (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`) are
-    /// armed for every verify row count in `rows` on this card. A mesh
-    /// segment never admits a key, and keys that follow the AR launch
-    /// reference admit only while it is `Recorded`.
+    /// armed for every verify row count in `rows` on this card and may admit
+    /// now ([`qwen4_verify_keys_follow`]). A mesh segment never admits a key.
+    /// Keys that follow the AR can stop or start admitting mid-request (a
+    /// retained fallback or re-arm), so callers ask per window.
     pub(crate) fn verify_tapes_cover_rows(
         &self,
         bundle: &Qwen4Bundle,
@@ -15670,13 +15708,16 @@ impl Qwen4GpuForward {
                 .verify_tape
                 .as_ref()
                 .is_some_and(|tapes| tapes.covers_rows(gpu, rows))
-            && (!self.verify_tape_follows_ar
-                || self.ar_launch_reference(bundle, gpu) == Qwen4ArLaunch::Recorded)
+            && qwen4_verify_keys_follow(
+                self.verify_tape_follows_ar,
+                self.ar_launch_reference(bundle, gpu),
+            )
     }
 
     /// Lab: the verify keys stop admitting (`paused`) or resume; `false`
-    /// when no knob armed keys. Every tile keeps the recorded QSA reference
-    /// either way, so a paused window is the keys-armed eager route.
+    /// when no knob armed keys. Every tile keeps its latch either way (the
+    /// recorded QSA reference, or the AR reference for keys that follow it),
+    /// so a paused window is the keys-armed eager route.
     #[cfg(feature = "lab")]
     pub(crate) fn lab_pause_verify_keys(&mut self, paused: bool) -> bool {
         self.lab_verify_tape_paused = paused;
@@ -18182,14 +18223,17 @@ impl Qwen4GpuForward {
         // HIPF-297: with the verify-tape knob set, every decode tile takes
         // the recorded arithmetic its tape bakes in, so replayed and eager
         // windows agree (as Redline+MTP does through the AR tape). Default
-        // keys on gfx1151 take the AR arithmetic and admit only on a
-        // `Recorded` tile (HIPF-1062).
+        // keys on a reference-sensitive QSA shape take the AR arithmetic and
+        // admit only on a `Recorded` tile (HIPF-1062).
+        let tile_launch = (!self.prefill_scope).then(|| {
+            qwen4_tile_launch(
+                self.verify_tape.is_some(),
+                self.verify_tape_follows_ar,
+                || self.ar_launch_reference(bundle, gpu),
+            )
+        });
         let verify_reference = qwen4_tile_verify_reference(self.prefill_scope, || {
-            if self.verify_tape.is_some() && !self.verify_tape_follows_ar {
-                Qwen4ArLaunch::Recorded
-            } else {
-                self.ar_launch_reference(bundle, gpu)
-            }
+            tile_launch.expect("a non-prefill tile has a launch")
         });
         #[cfg(feature = "lab")]
         if tokens.len() >= 2 && verify_reference.is_some() {
@@ -18226,12 +18270,10 @@ impl Qwen4GpuForward {
         let admitted = match (self.verify_tape.as_mut(), slot) {
             (Some(tapes), Some(slot))
                 if !tapes_paused
-                    && !self.prefill_scope
                     && self.mesh_segment.is_none()
-                    && verify_reference
-                        == Some(
-                            rdna_compute::prefill_invariant::Qwen4VerifyReference::Recorded,
-                        ) =>
+                    && tile_launch.is_some_and(|launch| {
+                        qwen4_verify_keys_follow(self.verify_tape_follows_ar, launch)
+                    }) =>
             {
                 match verify_capture_kind(
                     wide_hidden_capture.is_some(),
@@ -22077,20 +22119,45 @@ mod tests {
         }
     }
 
-    /// HIPF-1062: only the gfx1151 default keys follow the AR launch reference;
-    /// a knob value keeps the recorded latch on every arch.
+    /// HIPF-1062: only the default keys on a reference-sensitive QSA shape
+    /// follow the AR launch reference; a knob value keeps the recorded latch.
     #[test]
-    fn verify_tape_follows_ar_only_for_gfx1151_default() {
-        for (spec, is_gfx1151, want) in [
+    fn verify_tape_follows_ar_only_for_sensitive_default() {
+        for (spec, sensitive, want) in [
             (None, true, true),
             (None, false, false),
             (Some("2-8"), true, false),
             (Some("9"), true, false),
         ] {
             assert_eq!(
-                super::qwen4_verify_tape_follows_ar(spec, is_gfx1151),
+                super::qwen4_verify_tape_follows_ar(spec, sensitive),
                 want,
-                "{spec:?} gfx1151={is_gfx1151}"
+                "{spec:?} sensitive={sensitive}"
+            );
+        }
+    }
+
+    /// HIPF-1062: the tile latch and the key admission / AR-floor cover rule.
+    /// Armed keys that do not follow the AR latch `Recorded` and admit; keys
+    /// that follow it latch the AR launch and admit only while it is
+    /// `Recorded`; no keys latch the AR launch.
+    #[test]
+    fn verify_tape_latch_and_admission_by_ar_launch() {
+        use super::Qwen4ArLaunch::{Eager, Recorded};
+        for (armed, follows_ar, ar, latch, admits) in [
+            (true, false, Eager, Recorded, true),
+            (true, false, Recorded, Recorded, true),
+            (true, true, Eager, Eager, false),
+            (true, true, Recorded, Recorded, true),
+            (false, false, Eager, Eager, true),
+            (false, false, Recorded, Recorded, true),
+        ] {
+            let got = super::qwen4_tile_launch(armed, follows_ar, || ar);
+            assert_eq!(got, latch, "armed={armed} follows_ar={follows_ar} {ar:?}");
+            assert_eq!(
+                super::qwen4_verify_keys_follow(follows_ar, got),
+                admits,
+                "armed={armed} follows_ar={follows_ar} {ar:?}"
             );
         }
     }

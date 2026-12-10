@@ -8707,8 +8707,11 @@ impl Qwen4MtpDrafter {
     /// replayed), so near-tied depths flip and it explores deeper row counts
     /// on them (on the R9700 it also retires prose); with the floor off the
     /// retained windows beat AR on every measured domain, prose included.
-    /// Latched before the request's first plan; `configure_request` re-arms
-    /// the flag for the next request.
+    /// Checked at each window until it turns the floor off; `configure_request`
+    /// re-arms the flag for the next request. Keys that follow the AR launch
+    /// reference (HIPF-1062) cover rows only while AR is recorded, so the floor
+    /// can go off at any window, and stays off if a retained fallback later
+    /// stops their admission (perf only: the keys then refuse).
     fn bind_tape_floor(&mut self, gpu: &Gpu, target: &mut dyn SpecTarget) -> Result<(), String> {
         let caps = &gpu.arch_caps;
         if self.floor_enabled && Self::tape_floor_off_arch(caps.is_gfx1151(), caps.is_gfx1201()) {

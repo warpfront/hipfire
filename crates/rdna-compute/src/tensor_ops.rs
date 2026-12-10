@@ -11685,12 +11685,54 @@ fn qsa_decode_per_head_parallel(
     } else {
         p.shape_selected
     };
-    gpu.arch_caps.has_qwen4_parallel_qsa_gdn()
+    qsa_per_head_parallel_fits(&gpu.arch_caps, selected)
+}
+
+fn qsa_per_head_parallel_fits(caps: &crate::arch_caps::ArchCaps, selected: usize) -> bool {
+    caps.has_qwen4_parallel_qsa_gdn()
         && selected > 0
         && selected
             .checked_mul(QSA_ATTENTION_LDS_BYTES_PER_ROW)
             .and_then(|bytes| bytes.checked_add(32))
             .is_some_and(|bytes| bytes <= QSA_ATTENTION_DYNAMIC_LDS_LIMIT_BYTES)
+}
+
+/// Whether a QSA attention call of this shape can run other arithmetic under an
+/// `Eager` AR reference than under a `Recorded` one ([`qsa_decode_reference_eager`]).
+/// Eager takes the live selection, recorded the bound `selected_capacity`
+/// (`shape_selected`); so do the kernel choices that read it: an eager-only split
+/// decode route (F32 split-K, q8 split-KV), the per-head parallel/serial choice,
+/// and the wide-row hg12 / hg4 routes. Conservative: the eager side assumes the
+/// shortest live selection, and hg12 counts whatever its other terms.
+pub fn qsa_decode_reference_changes_arithmetic(
+    caps: &crate::arch_caps::ArchCaps,
+    format: QsaKvFormat,
+    head_dim: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    selected_capacity: usize,
+) -> bool {
+    let policy = |max_selected, eager| {
+        qsa_decode_attention_policy_with(
+            caps,
+            format,
+            head_dim,
+            n_heads,
+            n_kv_heads,
+            max_selected,
+            selected_capacity,
+            eager,
+        )
+    };
+    let hg4_fits = |selected| {
+        qsa_attention_hg4_lds_bytes_for(selected, qsa_attention_hg4_lite(caps, format))
+            .is_some_and(|bytes| bytes <= QSA_ATTENTION_DYNAMIC_LDS_LIMIT_BYTES)
+    };
+    policy(1, true) != policy(selected_capacity, false)
+        || qsa_per_head_parallel_fits(caps, 1)
+            != qsa_per_head_parallel_fits(caps, selected_capacity)
+        || selected_capacity > QSA_ATTENTION_HG12_MAX_SELECTED
+        || hg4_fits(1) != hg4_fits(selected_capacity)
 }
 
 /// Metadata-only policy hook for component qualification receipts.
@@ -13898,6 +13940,33 @@ mod tests {
             ),
             per_head
         );
+    }
+
+    /// HIPF-1062: Flash-Next (24/2/256, q8 K/V) takes the eager-only q8 split-KV
+    /// on gfx1151, so its arithmetic depends on the AR reference; 35B-A3B
+    /// (16/2/256) does not at the 2051-row selected bound, and neither shape does
+    /// on gfx1201. A bound past the per-head / hg12 LDS limits always counts.
+    #[test]
+    fn qsa_decode_reference_changes_arithmetic_by_shape() {
+        use QsaKvFormat::{Fp8, F32, Q8};
+        for (arch, format, heads, kv_heads, cap, want) in [
+            ("gfx1151", Q8, 24, 2, 2051, true),
+            ("gfx1151", F32, 24, 2, 2051, true),
+            ("gfx1151", Q8, 16, 2, 2051, false),
+            ("gfx1151", F32, 16, 2, 2051, false),
+            ("gfx1151", Q8, 16, 2, 9000, true),
+            ("gfx1151", Q8, 16, 2, 2400, true),
+            ("gfx1201", Q8, 24, 2, 2051, false),
+            ("gfx1201", Fp8, 16, 2, 2051, false),
+        ] {
+            let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test(arch));
+            let caps = crate::arch_caps::ArchCaps::new(arch, flags);
+            assert_eq!(
+                qsa_decode_reference_changes_arithmetic(&caps, format, 256, heads, kv_heads, cap),
+                want,
+                "{arch} {format:?} {heads}/{kv_heads} cap {cap}"
+            );
+        }
     }
 
     /// The fp8 split-K route: exact gfx1201, fp8 K/V, head_dim 256, eight query
