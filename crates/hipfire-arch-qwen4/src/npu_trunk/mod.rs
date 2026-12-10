@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Weight preparation, program selection and thin GPU glue for the opt-in
-//! Flash-Next NPU trunk. References live in peacemaker-npu; no device opens here.
+//! Weight preparation, program selection and thin GPU glue for the Flash-Next and Qwen4-35B-A3B NPU trunks.
+//! References live in peacemaker-npu; no device opens here.
 
 #[cfg(target_os = "linux")]
 pub use calibration::{bounded_memlock_bytes, trunk_pin_bytes};
@@ -18,8 +18,7 @@ mod programs;
 pub mod route;
 mod shapes;
 
-pub(crate) use packing::pack_matrix_direct;
-pub(crate) use programs::build_rowmajor_programs_for_families;
+pub(crate) use packing::{pack_matrix_direct, source_bytes};
 
 pub use calibration::{builtin_record, load_calibration, model_index_identity};
 pub use config::{arch_admits_auto, NPU_TRUNK_DAEMON_KEY, NPU_TRUNK_ENV, SWITCH};
@@ -29,12 +28,13 @@ pub use packing::{
 };
 pub use programs::{
     build_out_programs, build_program_for_rows, build_programs, build_programs_for_families,
-    wave_padded_rows, NpuOutPrograms, NpuPrograms, ShapeProgram,
+    build_rowmajor_programs_for_families, wave_padded_rows, NpuOutPrograms, NpuPrograms,
+    ShapeProgram,
 };
 pub use route::{diagnostic_gpu_route, set_diagnostic_gpu_route};
 pub use shapes::{
-    ColumnMap, Family, FamilyMask, Shape, FLASH_NEXT, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS,
-    TRUNK_K,
+    ColumnMap, Family, FamilyMask, Shape, TrunkGeometry, FLASH_NEXT, MOE_35B, OUT_COLS, OUT_K,
+    OUT_PANEL_COLS, PANEL_COLS, TRUNK_K,
 };
 
 #[cfg(test)]

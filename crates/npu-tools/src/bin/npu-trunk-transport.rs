@@ -107,7 +107,7 @@ fn run(
         if shape.is_n512() {
             gemm_g80_n512::build_panel_program_n512(ROWS, shape.pitch(), 0, kdim)
         } else {
-            gemm_g80::build_panel_program_rowmajor(ROWS, shape.pitch(), 0)
+            gemm_g80::build_panel_program_rowmajor(ROWS, kdim, shape.pitch(), 0)
         },
     )?;
     let mut panels = Vec::with_capacity(panels_count);
@@ -136,6 +136,7 @@ fn run(
     }
     let program = PanelProgram {
         shape,
+        k: kdim,
         pdi: design.pdi.clone(),
         txn: design.insts.clone(),
         padded_rows: ROWS,
@@ -537,6 +538,7 @@ fn watchdog_negative(
         NpuTrunkRuntime::open_with_options(
             vec![PanelProgram {
                 shape,
+                k: shape.k(),
                 pdi,
                 txn,
                 padded_rows: ROWS,
@@ -789,7 +791,7 @@ fn coexistence(reps: usize) -> Result<(), String> {
     let d_in = at(
         None,
         "build-in",
-        gemm_g80::build_panel_program_rowmajor(rows, PANEL_N, 0),
+        gemm_g80::build_panel_program_rowmajor(rows, PANEL_K, PANEL_N, 0),
     )?;
     let d_out = at(
         None,

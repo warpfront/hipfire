@@ -1095,30 +1095,48 @@ pub fn design_g80_bf16_layout(
     }
 }
 
-/// CPU-only deployment builder for one K2560, N1280 panel. Pads rows to a
+/// The `k` of a deployment builder: a multiple of 64 in `64..=2560` (an error, not the design's panic).
+fn check_k(k: usize) -> Result<(), String> {
+    if k.is_multiple_of(CHUNK_K) && (CHUNK_K..=g80_core::MAX_KC * CHUNK_K).contains(&k) {
+        Ok(())
+    } else {
+        Err(format!(
+            "G80 K {k} is not a multiple of {CHUNK_K} in {CHUNK_K}..={}",
+            g80_core::MAX_KC * CHUNK_K
+        ))
+    }
+}
+
+/// CPU-only deployment builder for one N1280 panel of reduction `k` (Flash-Next 2560, Qwen4-35B 2048). Pads rows to a
 /// complete M256 wave; no Qwen-specific shape or device ownership lives here.
-pub fn build_panel_program(rows_max: usize, epilogue: Epilogue) -> Result<ArrayDesign, String> {
+pub fn build_panel_program(
+    rows_max: usize,
+    k: usize,
+    epilogue: Epilogue,
+) -> Result<ArrayDesign, String> {
     if !(1..=256 * WAVE_M).contains(&rows_max) {
         return Err(format!(
             "G80 rows_max {rows_max} outside 1..={}",
             256 * WAVE_M
         ));
     }
+    check_k(k)?;
     Ok(design_g80(
         rows_max.div_ceil(WAVE_M) * WAVE_M,
         WAVE_N,
-        2560,
+        k,
         epilogue,
         Control::Fast,
     ))
 }
 
-/// K2560 BF16 panel into a fused row-major arena (M padded to 256).
+/// BF16 panel of reduction `k` into a fused row-major arena (M padded to 256).
 /// Build once with col0=0 and advance arg2's base by `panel_col0 * 2`
 /// through `append_run_body` / `append_lean_run_body` for every panel.
 /// The caller must retain the full arena allocation behind that offset.
 pub fn build_panel_program_rowmajor(
     rows_max: usize,
+    k: usize,
     pitch: usize,
     col0: usize,
 ) -> Result<ArrayDesign, String> {
@@ -1128,6 +1146,7 @@ pub fn build_panel_program_rowmajor(
             256 * WAVE_M
         ));
     }
+    check_k(k)?;
     let rows = rows_max.div_ceil(WAVE_M) * WAVE_M;
     let layout = Bf16Layout::RowMajor {
         pitch_elems: pitch,
@@ -1137,7 +1156,7 @@ pub fn build_panel_program_rowmajor(
     Ok(design_g80_bf16_layout(
         rows,
         WAVE_N,
-        2560,
+        k,
         Epilogue::Bf16,
         Control::Fast,
         layout,

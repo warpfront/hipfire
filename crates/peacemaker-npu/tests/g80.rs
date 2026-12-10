@@ -3862,7 +3862,12 @@ fn g80_bf16_rowmajor_poison_traffic_cycles_and_reuse() {
     for (m, k, pitch, col0) in [14080, 16640]
         .into_iter()
         .flat_map(|pitch| [200, 300, 1545, 1801].map(move |m| (m, 64, pitch, 1280)))
-        .chain([(200, 2560, 14080, 2560), (300, 2560, 2624, 32)])
+        .chain([
+            (200, 2560, 14080, 2560),
+            (300, 2560, 2624, 32),
+            (19, 2048, 12800, 11520),
+            (23, 2048, 10240, 8960),
+        ])
     {
         let native = design_g80(m, N, k, Epilogue::Bf16, Control::Fast);
         let d = design_g80_bf16_layout(
@@ -3884,9 +3889,21 @@ fn g80_bf16_rowmajor_poison_traffic_cycles_and_reuse() {
         let mut sim = fresh(&d);
         let lean = d.lean_insts().unwrap();
         for seed in 0..2 {
-            let (a, b) = pattern_b(m, k, seed != 0);
+            let (a, mut b) = pattern_b(m, k, seed != 0);
             let ds = bf16_scales(m, seed);
-            let ss = bf16_scales(N, seed + 3);
+            let mut ss = bf16_scales(N, seed + 3);
+            if k == 2048 {
+                let live = match pitch {
+                    12_800 => 12_352,
+                    10_240 => 9_856,
+                    _ => unreachable!(),
+                };
+                let live_in_panel = live - col0;
+                for row in 0..k {
+                    b[row * N + live_in_panel..(row + 1) * N].fill(0);
+                }
+                ss[live_in_panel..].fill((0, 0));
+            }
             let raw = cpu_reference(&a, &b, m, N, k);
             let mut expected = vec![POISON; d.args[2].bytes];
             for row in 0..d.waves() * WAVE_M {
@@ -4032,19 +4049,26 @@ fn g80_bf16_rowmajor_adjacent_panels_one_design_base_offset() {
 
 #[test]
 fn g80_bf16_rowmajor_builder_bounds() {
-    use peacemaker_npu::kernels::gemm_g80::build_panel_program_rowmajor;
-    for (rows, pitch, col0) in [
-        (0, 16640, 0),
-        (65537, 16640, 0),
-        (256, 1278, 0),
-        (256, 16641, 0),
-        (256, 16640, 1),
-        (256, 16640, 16640),
+    use peacemaker_npu::kernels::gemm_g80::{build_panel_program, build_panel_program_rowmajor};
+    for (rows, k, pitch, col0) in [
+        (0, 2560, 16640, 0),
+        (65537, 2560, 16640, 0),
+        (256, 2560, 1278, 0),
+        (256, 2560, 16641, 0),
+        (256, 2560, 16640, 1),
+        (256, 2560, 16640, 16640),
+        (256, 2047, 12800, 0),
+        (256, 0, 12800, 0),
+        (256, 2624, 12800, 0),
     ] {
-        assert!(build_panel_program_rowmajor(rows, pitch, col0).is_err());
+        assert!(build_panel_program_rowmajor(rows, k, pitch, col0).is_err());
     }
-    for pitch in [14080, 16640] {
-        let d = build_panel_program_rowmajor(65536, pitch, 0).unwrap();
+
+    for k in [2047, 0, 2624] {
+        assert!(build_panel_program(256, k, Epilogue::Bf16).is_err());
+    }
+    for (k, pitch) in [(2560, 14080), (2560, 16640), (2048, 12800), (2048, 10240)] {
+        let d = build_panel_program_rowmajor(65536, k, pitch, 0).unwrap();
         assert_eq!(d.args[2].bytes, 65536 * pitch * 2);
         assert_eq!(d.waves(), 256);
     }
@@ -4131,20 +4155,25 @@ fn g80_bf16_rowmajor_256_waves_both_pitches() {
 fn g80_bf16_rowmajor_batch_descriptor_budget_and_instruction_counts() {
     use peacemaker_npu::kernels::gemm_g80::{design_g80_bf16_layout, Bf16Layout};
     let ids = [[1, 4, 6, 7, 8, 9, 10], [3, 5, 11, 12, 13, 14, 15]];
-    for pitch in [14080, 16640] {
+    for (k, pitch, col0) in [
+        (64, 14080, 1280),
+        (64, 16640, 1280),
+        (2048, 12_800, 11_520),
+        (2048, 10_240, 8_960),
+    ] {
         for waves in [1usize, 2, 7, 8, 32, 256] {
             let d = design_g80_bf16_layout(
                 waves * WAVE_M,
                 N,
-                64,
+                k,
                 Epilogue::Bf16,
                 Control::Fast,
                 Bf16Layout::RowMajor {
                     pitch_elems: pitch,
-                    col0_elems: 1280,
+                    col0_elems: col0,
                 },
             );
-            let native = design_g80(waves * WAVE_M, N, 64, Epilogue::Bf16, Control::Fast);
+            let native = design_g80(waves * WAVE_M, N, k, Epilogue::Bf16, Control::Fast);
             let ops = parse_txn(&d.insts).unwrap();
             let native_ops = parse_txn(&native.insts).unwrap();
             let batches = waves.div_ceil(7);
@@ -4191,7 +4220,7 @@ fn g80_bf16_rowmajor_batch_descriptor_budget_and_instruction_counts() {
                         let col = elem % pitch;
                         assert!(row < waves * WAVE_M);
                         assert!(row % 128 == 0);
-                        assert!((1280..2560).contains(&col) && (col - 1280) % 160 == 0);
+                        assert!((col0..col0 + N).contains(&col) && (col - col0) % 160 == 0);
                     }
                     TxnOp::Write(a, _) if a & 0x1ffffff == 0x1d204 || a & 0x1ffffff == 0x1d20c => {
                         c_tasks += 1
@@ -4218,7 +4247,7 @@ fn g80_bf16_rowmajor_batch_descriptor_budget_and_instruction_counts() {
             let old_ops = native_ops.len() - 50 + 82 * waves;
             assert_eq!(ops.len(), native_ops.len() - 50 + row_ops);
             assert!(ops.len() <= old_ops);
-            eprintln!("rowmajor pitch={pitch} W={waves}: {} ops / {} B; previous {old_ops} ops; native {} ops / {} B",
+            eprintln!("rowmajor K={k} pitch={pitch} col0={col0} W={waves}: {} ops / {} B; previous {old_ops} ops; native {} ops / {} B",
                 ops.len(), d.insts.len(), native_ops.len(), native.insts.len());
         }
     }

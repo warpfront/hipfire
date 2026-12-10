@@ -263,10 +263,15 @@ fn npu_firmware(probe: &dyn HostProbe) -> Check {
     }
 }
 
+fn max_supported_trunk_pin_bytes() -> u64 {
+    npu_trunk::trunk_pin_bytes(&npu_trunk::FLASH_NEXT)
+        .max(npu_trunk::trunk_pin_bytes(&npu_trunk::MOE_35B))
+}
+
 fn memlock(probe: &dyn HostProbe) -> (Check, Memlock) {
     let (soft, hard) = probe.memlock_limits();
     let cap = probe.cap_ipc_lock();
-    let required = probe.vm_pin_bytes() + npu_trunk::trunk_pin_bytes();
+    let required = probe.vm_pin_bytes() + max_supported_trunk_pin_bytes();
     let covers = |value: Option<u64>| value.is_none_or(|value| value >= required);
     // The trunk raises the soft limit itself when the hard limit allows it.
     let ok = covers(soft) || covers(hard) || cap;
@@ -948,7 +953,7 @@ mod tests {
         probe.memlock = (Some(8 << 20), Some(8 << 20));
         let outcome = run(&probe);
         let check = only_failure(&outcome, "memlock");
-        let required = npu_trunk::trunk_pin_bytes();
+        let required = max_supported_trunk_pin_bytes();
         let bounded = npu_trunk::bounded_memlock_bytes(required);
         let kib = bounded / 1024;
         let fix = check.fix.as_deref().unwrap();
@@ -962,7 +967,7 @@ mod tests {
 
     #[test]
     fn memlock_counts_vm_pin_and_passes_on_hard_limit_or_capability() {
-        let required = npu_trunk::trunk_pin_bytes();
+        let required = max_supported_trunk_pin_bytes();
         // Hard limit alone is enough: the trunk raises the soft limit itself.
         let mut probe = FakeProbe::healthy();
         probe.memlock = (Some(8 << 20), Some(required));

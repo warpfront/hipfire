@@ -21,6 +21,7 @@ use rdna_compute::tensor_ops::Bf16Arena;
 use std::{ffi::c_void, io::Write};
 
 pub(super) struct NpuForward {
+    geometry: &'static trunk::TrunkGeometry,
     mode: Mode,
     families: FamilyMask,
     request_families: FamilyMask,
@@ -37,6 +38,7 @@ pub(super) struct NpuForward {
     request_cal: Option<(u64, coproc::Calibration)>,
     layers: Vec<NpuLayer>,
     emulation: Option<EmulationScratch>,
+    activation_f16: Option<GpuTensor>,
     // The pack producer writes compact activation sidecars in both modes.
     scales: [GpuTensor; 2],
     bank_b: Option<Qwen4GpuForwardScratch>,
@@ -108,14 +110,62 @@ fn stream(gpu: &Gpu) -> *mut c_void {
         .as_ref()
         .map_or(std::ptr::null_mut(), |s| s.as_raw())
 }
-fn layout(map: &trunk::ColumnMap, rows: usize) -> NpuBf16Layout {
+fn layout(map: &trunk::ColumnMap, rows: usize, k: usize) -> NpuBf16Layout {
     NpuBf16Layout {
         padded_rows: rows.div_ceil(256) * 256,
-        k: 2560,
+        k,
         panels: map.panel_count(),
         n512: false,
     }
 }
+fn select_geometry(
+    arch: &str,
+    profile: &crate::config::Qwen4Profile,
+    hidden: usize,
+) -> Result<&'static trunk::TrunkGeometry, String> {
+    if arch != "gfx1151" {
+        return Err(format!("requires gfx1151, got {arch}"));
+    }
+    let geometry = if profile.is_flash_next() {
+        &FLASH_NEXT
+    } else if profile.is_moe_35b() {
+        &trunk::MOE_35B
+    } else {
+        return Err(format!(
+            "requires Flash-Next or Qwen4-35B-A3B profile, got {}",
+            profile.id()
+        ));
+    };
+    if hidden != geometry.k {
+        return Err(format!(
+            "{} trunk requires hidden size K={}, got {hidden}",
+            profile.id(),
+            geometry.k
+        ));
+    }
+    Ok(geometry)
+}
+
+fn projection_geometry_error(
+    name: &str,
+    shape: &[usize],
+    dtype: DType,
+    family: Family,
+    geometry: &trunk::TrunkGeometry,
+) -> Option<String> {
+    if dtype != geometry.source_dtype {
+        return Some(format!(
+            "{name} requires source dtype {:?}, got {dtype:?}",
+            geometry.source_dtype
+        ));
+    }
+    let expected = [geometry.cols(family), geometry.k];
+    if shape != expected {
+        return Some(format!("{name} requires shape {expected:?}, got {shape:?}"));
+    }
+    None
+}
+
 fn family_view<'a>(
     map: &trunk::ColumnMap,
     tensor: &'a GpuTensor,
@@ -172,11 +222,12 @@ fn family_names(mask: FamilyMask) -> String {
 
 fn registered_c_view(
     rt: &NpuTrunkRuntime,
+    geometry: &trunk::TrunkGeometry,
     bank: usize,
     shape: Shape,
     families: FamilyMask,
 ) -> Result<Option<GpuTensor>, Qwen4GpuForwardError> {
-    let map = shape.column_map(families);
+    let map = geometry.column_map(shape, families);
     if map.panel_count() == 0 {
         return Ok(None);
     }
@@ -310,13 +361,17 @@ fn bind_bank_rows(
     )
 }
 
+/// Raw source matrices, one entry per layer: its shape and `(rows, dtype, bytes)` per family in fused order.
+type RawShapeLayers = Vec<(Shape, Vec<(usize, DType, Vec<u8>)>)>;
+
 /// Auto panels are packed before the overlay swap; forced modes retain stock
 /// bytes until the successfully applied route determines their calibration.
 enum PreparedLayers {
-    Stock(Vec<(Shape, Vec<(usize, Vec<u8>)>)>),
+    Stock(RawShapeLayers),
     Packed(Vec<(Shape, trunk::PackedB, Vec<u8>)>),
 }
 pub(crate) struct PreparedTrunk {
+    geometry: &'static trunk::TrunkGeometry,
     mode: Mode,
     layers: PreparedLayers,
     download_ms: f64,
@@ -336,6 +391,7 @@ impl PreparedTrunk {
 fn match_calibration(
     gpu: &Gpu,
     bundle: &Qwen4Bundle,
+    geometry: &'static trunk::TrunkGeometry,
     route: &str,
     mode: Mode,
     firmware: Option<&str>,
@@ -348,9 +404,12 @@ fn match_calibration(
     ),
     String,
 > {
-    let (mut cal, source) =
-        trunk::load_calibration(hipfire_config::npu_trunk_calibration_path(), route)
-            .map_err(|e| format!("calibration unavailable: {e}"))?;
+    let (mut cal, source) = trunk::load_calibration(
+        geometry,
+        hipfire_config::npu_trunk_calibration_path(),
+        route,
+    )
+    .map_err(|e| format!("calibration unavailable: {e}"))?;
     let index = bundle
         .npu_model_index
         .as_ref()
@@ -382,39 +441,41 @@ fn match_calibration(
         }
     }
     let families = if mode == Mode::Auto {
-        coproc::auto_admission(&FLASH_NEXT, &cal, &key)?
+        coproc::auto_admission(geometry, &cal, &key)?
     } else {
         cal.key_matches(&key)?;
-        coproc::select_families(&FLASH_NEXT, &cal).0
+        coproc::select_families(geometry, &cal).0
     };
     Ok((cal, key, source, families.into()))
 }
 
 fn pack_stock(
     mode: Mode,
-    raw: Vec<(Shape, Vec<(usize, Vec<u8>)>)>,
+    geometry: &'static trunk::TrunkGeometry,
+    raw: RawShapeLayers,
     families: FamilyMask,
 ) -> Result<Vec<(Shape, trunk::PackedB, Vec<u8>)>, Qwen4GpuForwardError> {
     let refs: Vec<_> = raw
         .iter()
         .map(|(shape, mats)| trunk::LayerTrunkRefs {
             shape: *shape,
-            matrices: shape
-                .column_map(FamilyMask::ALL)
+            matrices: geometry
+                .column_map(*shape, FamilyMask::ALL)
                 .parts
                 .iter()
                 .zip(mats)
-                .map(|(&(family, _, _), (m, bytes))| trunk::MatrixRef {
+                .map(|(&(family, _, _), (m, dtype, bytes))| trunk::MatrixRef {
                     family,
-                    mq6: bytes,
+                    data: bytes,
+                    dtype: *dtype,
                     m: *m,
-                    k: 2560,
+                    k: geometry.k,
                 })
                 .collect(),
         })
         .collect();
     let packed_trunk =
-        trunk::pack_trunk_with_contract(EpilogueContract::Bf16Direct, &refs, families)
+        trunk::pack_trunk_with_contract(EpilogueContract::Bf16Direct, geometry, &refs, families)
             .map_err(fail)?;
     drop(refs);
     let mut packed = Vec::with_capacity(raw.len());
@@ -423,28 +484,29 @@ fn pack_stock(
             panels: Vec::new(),
             ws: Vec::new(),
             scales: Vec::new(),
-            map: shape.column_map(families),
+            map: geometry.column_map(shape, families),
         });
         let mut codes = if mode == Mode::Emulate {
-            vec![0u8; b.map.padded_cols() * 2560]
+            vec![0u8; b.map.padded_cols() * geometry.k]
         } else {
             Vec::new()
         };
         if mode == Mode::Emulate {
-            let full = shape.column_map(FamilyMask::ALL);
+            let full = geometry.column_map(shape, FamilyMask::ALL);
             for &(family, col, width) in &b.map.parts {
                 let i = full
                     .parts
                     .iter()
                     .position(|&(f, _, _)| f == family)
                     .expect("shape family");
-                let (m, bytes) = &mats[i];
+                let (m, dtype, bytes) = &mats[i];
                 debug_assert_eq!(*m, width as usize);
                 trunk::pack_matrix_direct(
                     bytes,
+                    *dtype,
                     *m,
-                    2560,
-                    &mut codes[col as usize * 2560..(col as usize + m) * 2560],
+                    geometry.k,
+                    &mut codes[col as usize * geometry.k..(col as usize + *m) * geometry.k],
                 );
             }
         }
@@ -467,6 +529,8 @@ impl NpuForward {
         if mode.is_off() {
             return Ok(None);
         }
+        let geometry =
+            select_geometry(&gpu.arch, &bundle.config.profile, bundle.config.hidden_size);
         let result = coproc::admission::prepare_after_checks(
             || {
                 if *bundle.weights.band_scope()
@@ -474,12 +538,7 @@ impl NpuForward {
                 {
                     return Err(fail("requires the whole-model scope; the NPU trunk refuses pipeline-parallel bands"));
                 }
-                if gpu.arch != "gfx1151"
-                    || !bundle.config.profile.is_flash_next()
-                    || bundle.config.hidden_size != 2560
-                {
-                    return Err(fail("requires Flash-Next family B, K=2560, gfx1151"));
-                }
+                let geometry = geometry.as_ref().copied().map_err(|e| fail(e))?;
                 if mode != Mode::Emulate
                     && (rows != 8192
                         || scratch_mode != Qwen4ForwardScratchMode::Full
@@ -491,24 +550,30 @@ impl NpuForward {
                 }
                 // Validate every source before any download, packing or NPU allocation.
                 for l in &bundle.weights.layer_refs {
-                    let (refs, widths) = if let Some(g) = &l.gdn {
-                        (
-                            [&g.qkv, &g.z, &g.in_proj_a, &g.in_proj_b],
-                            [10240, 6144, 48, 48],
-                        )
+                    let (shape, refs) = if let Some(g) = &l.gdn {
+                        (Shape::GdnIn, [&g.qkv, &g.z, &g.in_proj_a, &g.in_proj_b])
                     } else if let Some(q) = &l.attention {
-                        ([&q.q, &q.k, &q.v, &q.indexer_qk], [12288, 512, 512, 640])
+                        (Shape::QsaIn, [&q.q, &q.k, &q.v, &q.indexer_qk])
                     } else {
                         return Err(fail("layer has no trunk projections"));
                     };
-                    for (reference, width) in refs.into_iter().zip(widths) {
+                    for (reference, &family) in refs.into_iter().zip(shape.families()) {
                         let w = bundle.weights.resident(reference)?;
-                        if w.dtype != DType::MQ6G256V2
-                            || reference.shape.as_slice() != [width, 2560]
-                        {
+                        if let Some(reason) = projection_geometry_error(
+                            &reference.name,
+                            &reference.shape,
+                            w.dtype,
+                            family,
+                            geometry,
+                        ) {
+                            return Err(fail(reason));
+                        }
+                        let extent = trunk::source_bytes(w.dtype, reference.shape[0], geometry.k)
+                            .map_err(fail)?;
+                        if w.buf.size() < extent {
                             return Err(fail(format!(
-                                "{} requires stock MQ6G256V2 [{width},2560]",
-                                reference.name
+                                "{} resident buffer is shorter than its validated {:?} source extent ({extent} bytes)",
+                                reference.name, w.dtype
                             )));
                         }
                     }
@@ -520,7 +585,8 @@ impl NpuForward {
                     .iter()
                     .map(|l| usize::from(l.gdn.is_none()))
                     .collect();
-                FLASH_NEXT
+                geometry
+                    .stage_map
                     .check_model(&kinds, bundle.config.hidden_size)
                     .map_err(fail)?;
                 if mode == Mode::Auto {
@@ -556,12 +622,20 @@ impl NpuForward {
                     || "stock".to_owned(),
                     |default| format!("overlay:{}", default.marker()),
                 );
-                let (cal, key, source, _) =
-                    match_calibration(gpu, bundle, &trunk_route, mode, firmware.as_deref())
-                        .map_err(fail)?;
+                let geometry = geometry.as_ref().copied().map_err(|e| fail(e))?;
+                let (cal, key, source, _) = match_calibration(
+                    gpu,
+                    bundle,
+                    geometry,
+                    &trunk_route,
+                    mode,
+                    firmware.as_deref(),
+                )
+                .map_err(fail)?;
                 Ok((Some((cal, key, source)), FamilyMask::ALL, route))
             },
             |(matched, families, overlay_route)| {
+                let geometry = geometry.as_ref().copied().map_err(|e| fail(e))?;
                 let started = Instant::now();
                 let mut raw = Vec::with_capacity(bundle.weights.layer_refs.len());
                 for l in &bundle.weights.layer_refs {
@@ -574,28 +648,30 @@ impl NpuForward {
                     };
                     let mut mats = Vec::with_capacity(4);
                     for (reference, &family) in refs.into_iter().zip(shape.families()) {
+                        let w = bundle.weights.resident(reference)?;
                         let m = reference.shape[0];
                         let bytes = if mode != Mode::Auto || families.contains(family) {
-                            let w = bundle.weights.resident(reference)?;
-                            let mut bytes = vec![0; m * 2560 / 256 * 200];
+                            let mut bytes =
+                                vec![0; trunk::source_bytes(w.dtype, m, geometry.k).map_err(fail)?];
                             gpu.hip.memcpy_dtoh(&mut bytes, &w.buf)?;
                             bytes
                         } else {
                             Vec::new()
                         };
-                        mats.push((m, bytes));
+                        mats.push((m, w.dtype, bytes));
                     }
                     raw.push((shape, mats));
                 }
                 let download_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let packing_started = Instant::now();
                 let layers = if mode == Mode::Auto {
-                    PreparedLayers::Packed(pack_stock(mode, raw, families)?)
+                    PreparedLayers::Packed(pack_stock(mode, geometry, raw, families)?)
                 } else {
                     PreparedLayers::Stock(raw)
                 };
                 let pack_ms = packing_started.elapsed().as_secs_f64() * 1000.0;
                 Ok(Some(PreparedTrunk {
+                    geometry,
                     mode,
                     layers,
                     download_ms,
@@ -648,6 +724,7 @@ impl NpuForward {
             return Ok(None);
         };
         let PreparedTrunk {
+            geometry,
             mode,
             layers,
             download_ms,
@@ -679,7 +756,7 @@ impl NpuForward {
         let matched = if mode == Mode::Auto {
             matched
         } else {
-            match match_calibration(gpu, bundle, &trunk_route, mode, None) {
+            match match_calibration(gpu, bundle, geometry, &trunk_route, mode, None) {
                 Ok((cal, key, source, selected)) => {
                     families = selected;
                     Some((cal, key, source))
@@ -694,7 +771,7 @@ impl NpuForward {
             Some((cal, mut key, source)) => {
                 key.trunk_route.clone_from(&trunk_route);
                 cal.key_matches(&key).map_err(fail)?;
-                let n_star = coproc::crossover(&FLASH_NEXT, &cal, families.into());
+                let n_star = coproc::crossover(geometry, &cal, families.into());
                 (Some(cal), n_star, Some(key), source)
             }
             None => (None, None, None, "none"),
@@ -715,7 +792,7 @@ impl NpuForward {
         let packing_started = Instant::now();
         let packed = match layers {
             PreparedLayers::Packed(packed) => packed,
-            PreparedLayers::Stock(raw) => pack_stock(mode, raw, families)?,
+            PreparedLayers::Stock(raw) => pack_stock(mode, geometry, raw, families)?,
         };
         pack_ms += packing_started.elapsed().as_secs_f64() * 1000.0;
         let started = Instant::now();
@@ -758,10 +835,9 @@ impl NpuForward {
             let emulation = if physical {
                 None
             } else {
-                // A geometry depends only on rows and K, not selected columns.
                 let a_bytes = NpuBf16Layout {
                     padded_rows: rows.div_ceil(256) * 256,
-                    k: 2560,
+                    k: geometry.k,
                     panels: 1,
                     n512: false,
                 }
@@ -777,6 +853,13 @@ impl NpuForward {
                 let sums = gpu.zeros(&[rows * cols * 4], DType::Raw)?;
                 allocations.push(sums.sub_offset(0, sums.numel()));
                 Some(EmulationScratch { a, sums })
+            };
+            let activation_f16 = if geometry.source_dtype == DType::Q8_0 {
+                let tensor = gpu.zeros(&[rows * geometry.k], DType::F16)?;
+                allocations.push(tensor.sub_offset(0, tensor.numel()));
+                Some(tensor)
+            } else {
+                None
             };
             let d0 = gpu.zeros(&[rows * 4], DType::Raw)?;
             allocations.push(d0.sub_offset(0, d0.numel()));
@@ -799,13 +882,15 @@ impl NpuForward {
             let mut gpu_pci: Option<String> = None;
             let runtime = if physical {
                 let programs =
-                    trunk::build_rowmajor_programs_for_families(8192, families).map_err(fail)?;
+                    trunk::build_rowmajor_programs_for_families(geometry, 8192, families)
+                        .map_err(fail)?;
                 let programs = programs
                     .per_shape
                     .into_iter()
                     .filter(|p| p.panel_count != 0)
                     .map(|p| PanelProgram {
                         shape: transport_shape(p.shape),
+                        k: p.k,
                         pdi: p.design.pdi,
                         txn: p.design.insts,
                         padded_rows: 8192,
@@ -816,7 +901,7 @@ impl NpuForward {
                 // Row-adaptive chains: a bank of fewer rows runs the program of its own wave count (the cores' wave loop
                 // count is in the PDI), built on the relay thread the first time that row count is kicked.
                 let cols = [Shape::GdnIn, Shape::QsaIn]
-                    .map(|shape| shape.column_map(families).padded_cols());
+                    .map(|shape| geometry.column_map(shape, families).padded_cols());
                 let builder: TxnBuilder = std::sync::Arc::new(move |shape, rows| {
                     use railgun::npu::trunk::Shape as T;
                     let (shape, cols) = match shape {
@@ -825,10 +910,10 @@ impl NpuForward {
                         T::GdnOut => (Shape::GdnOut, 0),
                         T::QsaO => (Shape::QsaO, 0),
                         T::DenseGdnIn | T::DenseFaIn => {
-                            return Err(format!("{shape:?} is not a Flash-Next trunk shape"))
+                            return Err(format!("{shape:?} is not a selected trunk shape"))
                         }
                     };
-                    trunk::build_program_for_rows(shape, cols, rows)
+                    trunk::build_program_for_rows(geometry, shape, cols, rows)
                         .map(|(pdi, txn)| PanelBuild { pdi, txn })
                 });
                 gpu_pci = Some(pci.clone());
@@ -874,12 +959,12 @@ impl NpuForward {
                 .map(|rt| -> Result<_, Qwen4GpuForwardError> {
                     Ok([
                         [
-                            registered_c_view(rt, 0, Shape::GdnIn, families)?,
-                            registered_c_view(rt, 0, Shape::QsaIn, families)?,
+                            registered_c_view(rt, geometry, 0, Shape::GdnIn, families)?,
+                            registered_c_view(rt, geometry, 0, Shape::QsaIn, families)?,
                         ],
                         [
-                            registered_c_view(rt, 1, Shape::GdnIn, families)?,
-                            registered_c_view(rt, 1, Shape::QsaIn, families)?,
+                            registered_c_view(rt, geometry, 1, Shape::GdnIn, families)?,
+                            registered_c_view(rt, geometry, 1, Shape::QsaIn, families)?,
                         ],
                     ])
                 })
@@ -899,9 +984,9 @@ impl NpuForward {
                 (None, Vec::new(), Vec::new())
             };
             let zab_source = if pre_overlay {
-                "stock-MQ6-DtoH-before-overlay"
+                format!("{:?}-DtoH-before-overlay", geometry.source_dtype)
             } else {
-                "stock-MQ6-DtoH"
+                format!("{:?}-DtoH", geometry.source_dtype)
             };
             let bank_b_bytes = match bank_b.as_ref() {
                 Some(bank) => Qwen4GpuForwardScratch::npu_bank_plan_bytes(&bank.slots, !physical)?,
@@ -911,7 +996,7 @@ impl NpuForward {
                 eprintln!(
                     "{} cal_source={cal_source} host=[{}]",
                     coproc::load_log_line(
-                        &FLASH_NEXT,
+                        geometry.stage_map,
                         cal,
                         &coproc::LoadLogKey {
                             current: key,
@@ -919,8 +1004,8 @@ impl NpuForward {
                             families: families.into(),
                         },
                         n_star,
-                        &coproc::plan(&FLASH_NEXT, cal, families.into(), 16384),
-                        &coproc::plan(&FLASH_NEXT, cal, families.into(), 65536)
+                        &coproc::plan(geometry.stage_map, cal, families.into(), 16384),
+                        &coproc::plan(geometry.stage_map, cal, families.into(), 65536)
                     ),
                     trunk::host_facts(gpu_pci.as_deref())
                 );
@@ -941,6 +1026,7 @@ impl NpuForward {
             let request_families =
                 intersect_families(family_override.unwrap_or(families), families);
             Ok(Some(Self {
+                geometry,
                 mode,
                 families,
                 request_families,
@@ -954,6 +1040,7 @@ impl NpuForward {
                 request_cal: None,
                 layers,
                 emulation,
+                activation_f16,
                 scales: [d0, d1],
                 bank_b,
                 runtime,
@@ -1061,12 +1148,14 @@ impl NpuForward {
             .or(self.calibration.as_ref());
         let selected = self.family_override.unwrap_or_else(|| match cal {
             Some(cal) if self.mode == Mode::Auto => FamilyMask::from(coproc::choose_families(
-                &FLASH_NEXT,
+                self.geometry.stage_map,
                 cal,
                 self.families.into(),
                 rows,
             )),
-            Some(cal) => coproc::select_families(&FLASH_NEXT, cal).0.into(),
+            Some(cal) => coproc::select_families(self.geometry.stage_map, cal)
+                .0
+                .into(),
             None => self.families,
         });
         self.request_families = intersect_families(selected, self.families);
@@ -1079,7 +1168,7 @@ impl NpuForward {
             match self.n_star_cache {
                 Some((g, mask, star)) if g == generation && mask == families => star,
                 _ => {
-                    let star = coproc::crossover(&FLASH_NEXT, cal, families.into());
+                    let star = coproc::crossover(self.geometry.stage_map, cal, families.into());
                     self.n_star_cache = Some((generation, families, star));
                     star
                 }
@@ -1088,11 +1177,11 @@ impl NpuForward {
             Some(0)
         };
         let executable = admitted_plan(
-            request_plan(cal, self.mode, families, n_star, rows),
+            request_plan_for_geometry(self.geometry, cal, self.mode, families, n_star, rows),
             &mut self.adaptive,
             |planned| {
                 coproc::executable_plan_for(
-                    &FLASH_NEXT,
+                    self.geometry.stage_map,
                     cal,
                     families.into(),
                     planned,
@@ -1102,7 +1191,7 @@ impl NpuForward {
             },
         );
         if self.mode == Mode::Auto {
-            let line = coproc::request_log_line(&FLASH_NEXT, rows, &executable);
+            let line = coproc::request_log_line(self.geometry.stage_map, rows, &executable);
             let rest = line
                 .strip_prefix(&format!("npu-trunk: rows={rows}"))
                 .unwrap_or(&line);
@@ -1186,7 +1275,12 @@ impl NpuForward {
             .emulation
             .into_iter()
             .flat_map(|scratch| [scratch.a, scratch.sums]);
-        for t in twins.chain(emulation).chain(self.scales) {
+        let activation_f16 = self.activation_f16;
+        for t in twins
+            .chain(emulation)
+            .chain(activation_f16)
+            .chain(self.scales)
+        {
             if let Err(e) = gpu.free_tensor(t) {
                 first.get_or_insert(e);
             }
@@ -1196,14 +1290,18 @@ impl NpuForward {
     fn qkv_view(&self, gpu: &Gpu, step: &Step<'_>) -> Result<GpuTensor, Qwen4GpuForwardError> {
         match step {
             Step::GatedDeltaNet(op) => {
-                let mut qkv = op.projection.sub_offset(0, op.rows * 10240);
+                let mut qkv = op
+                    .projection
+                    .sub_offset(0, op.rows * self.geometry.cols(Family::GdnQkv));
                 // Match the core's native projection dtype, including chunk-off.
                 if gdn_qkv_projection_bf16(gpu, op) {
                     qkv.dtype = DType::BF16;
                 }
                 Ok(qkv)
             }
-            Step::IndexedAttention(op) => Ok(op.qgate_scratch.sub_offset(0, op.rows * 12288)),
+            Step::IndexedAttention(op) => Ok(op
+                .qgate_scratch
+                .sub_offset(0, op.rows * self.geometry.cols(Family::QsaQ))),
             _ => Err(fail("expected mixer step")),
         }
     }
@@ -1212,7 +1310,7 @@ impl NpuForward {
             .layers
             .iter()
             .find(|l| l.shape == shape)
-            .expect("Flash-Next shape")
+            .expect("selected trunk shape")
             .map
     }
     fn destinations<'a>(
@@ -1262,7 +1360,21 @@ impl NpuForward {
             _ => return Err(fail("pack expected mixer")),
         };
         let map = self.shape_map(shape);
-        let x = gpu.rotate_x_mq_batched_f16(input, 2560, rows)?;
+        let rotated = if self.geometry.source_dtype == DType::Q8_0 {
+            None
+        } else {
+            Some(gpu.rotate_x_mq_batched_f16(input, self.geometry.k, rows)?)
+        };
+        let x = if let Some(rotated) = rotated.as_ref() {
+            rotated
+        } else {
+            let activation = self
+                .activation_f16
+                .as_ref()
+                .expect("Q8_0 activation buffer");
+            gpu.convert_f32_to_f16_into(input, activation, rows * self.geometry.k)?;
+            activation
+        };
         if let Some(event) = prep_end {
             gpu.hip.event_record(event, gpu.active_stream.as_ref())?;
         }
@@ -1281,18 +1393,18 @@ impl NpuForward {
             let padded = rt.chain_rows(transport_shape(shape), rows);
             unsafe {
                 gpu.npu_trunk_pack_a_bf16_ptr(
-                    &x,
+                    x,
                     rows,
-                    layout(map, padded),
+                    layout(map, padded, self.geometry.k),
                     rt.a_arena(bank).map_err(fail)?.device as *mut c_void,
                     &self.scales[bank],
                 )?;
             }
         } else {
             gpu.npu_trunk_pack_a_bf16(
-                &x,
+                x,
                 rows,
-                layout(map, rows),
+                layout(map, rows, self.geometry.k),
                 &self.emulation.as_ref().expect("emulate scratch").a,
                 &self.scales[bank],
             )?;
@@ -1322,7 +1434,7 @@ impl NpuForward {
             &twin.scales,
             &self.scales[0],
             &scratch.sums,
-            layout(&l.map, rows),
+            layout(&l.map, rows, self.geometry.k),
             rows,
             l.map.padded_cols(),
             &outs,
@@ -1650,9 +1762,9 @@ impl NpuForward {
             let span_ms = gpu.hip.event_elapsed_ms(set.pair_start(), set.pair_end())? as f64;
             let pending = set.pending.take().expect("completed sample");
             let model = coproc::pair_model(
-                &FLASH_NEXT,
+                self.geometry.stage_map,
                 rates.prior(),
-                coproc::Moved::of(&FLASH_NEXT, pending.mask.into()),
+                coproc::Moved::of(self.geometry.stage_map, pending.mask.into()),
                 pending.rows,
                 pending.prefixes,
                 &pending.kinds,
@@ -1667,19 +1779,19 @@ impl NpuForward {
             // The pair loses to GPU-only once the GPU's measured waits on the NPU exceed what pairing saves it. Both
             // sides avoid the model's prefix-dependent terms, so the model's error at depth cannot trip the guard.
             let savings = coproc::pair_model(
-                &FLASH_NEXT,
+                self.geometry.stage_map,
                 &snapshot.calibration,
-                coproc::Moved::of(&FLASH_NEXT, pending.mask.into()),
+                coproc::Moved::of(self.geometry.stage_map, pending.mask.into()),
                 pending.rows,
                 pending.prefixes,
                 &pending.kinds,
             )
             .savings_ms;
             if self.sample_log || self.trace.is_some() {
-                let moved = coproc::Moved::of(&FLASH_NEXT, pending.mask.into());
+                let moved = coproc::Moved::of(self.geometry.stage_map, pending.mask.into());
                 let planned = pending.planned.as_ref().map_or_else(|| "planned=n/a".to_owned(), |(generation, cal)| {
-                    let m = coproc::pair_model(&FLASH_NEXT, cal, moved, pending.rows, pending.prefixes, &pending.kinds);
-                    let t = coproc::pair_time_moved(&FLASH_NEXT, cal, moved, pending.rows[0], pending.prefixes[0], pending.rows[1], pending.prefixes[1]);
+                    let m = coproc::pair_model(self.geometry.stage_map, cal, moved, pending.rows, pending.prefixes, &pending.kinds);
+                    let t = coproc::pair_time_moved(self.geometry.stage_map, cal, moved, pending.rows[0], pending.prefixes[0], pending.rows[1], pending.prefixes[1]);
                     format!("planned(gen{generation}) npu={:.1} window={:.1} wait={:.1} pair={:.1} gpu_only={:.1} saving={:.1}",
                         m.npu_ms, m.window_ms, t.stall + t.fill, t.t, m.gpu_only_ms, m.savings_ms)
                 });
@@ -2730,13 +2842,31 @@ fn request_plan(
     n_star: Option<usize>,
     rows: usize,
 ) -> coproc::Plan {
-    let planned = coproc::plan_executable(&FLASH_NEXT, cal, families.into(), rows);
+    request_plan_for_geometry(&FLASH_NEXT, cal, mode, families, n_star, rows)
+}
+
+fn request_plan_for_geometry(
+    geometry: &trunk::TrunkGeometry,
+    cal: &coproc::Calibration,
+    mode: Mode,
+    families: FamilyMask,
+    n_star: Option<usize>,
+    rows: usize,
+) -> coproc::Plan {
+    let planned = coproc::plan_executable(geometry.stage_map, cal, families.into(), rows);
     let armed = if families.is_empty() {
         None
     } else {
         armed_from(mode, n_star)
     };
-    coproc::executable_plan_for(&FLASH_NEXT, cal, families.into(), &planned, rows, armed)
+    coproc::executable_plan_for(
+        geometry.stage_map,
+        cal,
+        families.into(),
+        &planned,
+        rows,
+        armed,
+    )
 }
 /// The row the executable plan arms pairs from: the crossover `n_star` in `auto`, the first row in the forced modes.
 fn armed_from(mode: Mode, n_star: Option<usize>) -> Option<usize> {
@@ -2791,6 +2921,52 @@ mod tests {
     use super::*;
     use crate::npu_trunk::load_calibration;
     use hipfire_runtime::coproc::Calibration;
+
+    #[test]
+    fn moe_35b_geometry_admission_reports_profile_shape_and_dtype_refusals() {
+        let profile = crate::config::Qwen4Profile::Moe35bA3b;
+        let geometry = select_geometry("gfx1151", &profile, 2048).unwrap();
+        assert!(std::ptr::eq(geometry, &trunk::MOE_35B));
+        let wrong_arch = select_geometry("gfx1201", &profile, 2048).unwrap_err();
+        assert!(wrong_arch.contains("requires gfx1151"), "{wrong_arch}");
+        let wrong_hidden = select_geometry("gfx1151", &profile, 2560).unwrap_err();
+        assert!(
+            wrong_hidden.contains("hidden size K=2048"),
+            "{wrong_hidden}"
+        );
+
+        let wrong_dtype = projection_geometry_error(
+            "qkv",
+            &[8192, 2048],
+            DType::MQ6G256V2,
+            Family::GdnQkv,
+            geometry,
+        )
+        .unwrap();
+        assert!(
+            wrong_dtype.contains("requires source dtype Q8_0"),
+            "{wrong_dtype}"
+        );
+        let wrong_shape =
+            projection_geometry_error("qkv", &[8192, 2560], DType::Q8_0, Family::GdnQkv, geometry)
+                .unwrap();
+        assert!(
+            wrong_shape.contains("requires shape [8192, 2048]"),
+            "{wrong_shape}"
+        );
+    }
+
+    #[test]
+    fn moe_35b_auto_calibration_refusal_names_missing_measurement() {
+        let error = trunk::load_calibration(
+            &trunk::MOE_35B,
+            "/nonexistent/qwen4-35b-npu-calibration.json",
+            "stock",
+        )
+        .unwrap_err();
+        assert_eq!(error, "no measured calibration for this model");
+    }
+
     #[test]
     fn two_hip_runtime_guard_uses_live_symbol_identity() {
         let path = "/opt/rocm/lib/libamdhip64.so";
@@ -3389,6 +3565,7 @@ mod tests {
         // The built-in v4 overlay calibration: on and emulate take the planner's pairs
         // (rebalanced last pair included), exactly as auto does once armed.
         let (cal, _) = load_calibration(
+            &FLASH_NEXT,
             "/nonexistent/npu-trunk-calibration.json",
             "overlay:gfx1151-zab-v1",
         )
@@ -3434,6 +3611,7 @@ mod tests {
     #[test]
     fn forced_request_subsets_use_only_the_static_prior() {
         let (cal, _) = load_calibration(
+            &FLASH_NEXT,
             "/nonexistent/npu-trunk-calibration.json",
             "overlay:gfx1151-zab-v1",
         )
@@ -3469,6 +3647,7 @@ mod tests {
         // A long-lived load meets many bank sizes: the first MAX_ADAPTIVE_CONTEXTS wave counts are admitted and keep their
         // pairs; a pair needing another wave count runs GPU-native, never through a full 8192-row NPU chain.
         let (cal, _) = load_calibration(
+            &FLASH_NEXT,
             "/nonexistent/npu-trunk-calibration.json",
             "overlay:gfx1151-zab-v1",
         )
