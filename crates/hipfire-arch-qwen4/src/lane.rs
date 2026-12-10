@@ -2459,7 +2459,6 @@ impl Qwen4LaneStore {
             &bundle.config.profile,
             &gpu.arch,
             lane_topology(bundle),
-            external_rows,
         )
         .map_err(|error| format!("lane store: {error}"))?;
         if max_lanes == 0 || max_lanes > MAX_LANES {

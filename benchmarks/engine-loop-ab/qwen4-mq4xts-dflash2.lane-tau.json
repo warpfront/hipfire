@@ -1,0 +1,92 @@
+{
+ "source": "e3d451e001ed55cc30e20a8c1dd2e39e0312bfb0",
+ "bench": {
+  "k": "1,2,4",
+  "runs": 3,
+  "workloads": null,
+  "args": [
+   "--num-prompts",
+   "16",
+   "--max-tokens",
+   "128",
+   "--max-seq",
+   "16384",
+   "--spec",
+   "dflash"
+  ]
+ },
+ "receipts": [
+  {
+   "receipt": "~/mesh-validation/HIPF-926/runs/r4-fn/qwen4-mq4xts-dflash2.conc.json",
+   "daemon_md5": "c5f8afbd5244af3ff2953a9b65eb9b46",
+   "hipfire_md5": "f3da7a0e8136d8e21a3ae73b6c10f262",
+   "fixture_sha256": "eafaff94fb9c6bb51282942e0ea6441cbdc266b634bb003b5913cfe2ccb90f45",
+   "harness_sha256": "5f1f5ede490aa962106dbace829f2befa86c07cd82b4b51e5ed40f36de8cdcb1",
+   "verdict": "pass",
+   "capture_identity": {
+    "legacy-noslots": [
+     [
+      "0c8f456b35de4865c9b465e5a797347835d297b0f41e2eff444e7d37c286e49e",
+      "bd59a83099eeed052e8685934502dd896e4e2c85ba0b987944931a305496b491"
+     ]
+    ],
+    "engine-batch": [
+     [
+      "a5ccb690b37bf2d0605a8930a0e7c8415c3938db92921afb855ec0d59f5bc9a0",
+      "4de1fd3f2f3e2e0959ca48cd920a5f82dccb3efeffc76bc504bcc1bf81749627"
+     ]
+    ],
+    "legacy-batch": [
+     [
+      "073f77194fc145a7b4b0335df0923f2a015f7dea9a2cd27e1c761c3e7a74faac",
+      "bd59a83099eeed052e8685934502dd896e4e2c85ba0b987944931a305496b491"
+     ]
+    ]
+   }
+  }
+ ],
+ "arms": {
+  "engine-batch": {
+   "multiturn/2": {
+    "mean": 2.3358,
+    "n": 96,
+    "runs": 3,
+    "run_means": [
+     2.3106,
+     2.2944,
+     2.4025
+    ]
+   },
+   "multiturn/4": {
+    "mean": 1.9496,
+    "n": 96,
+    "runs": 3,
+    "run_means": [
+     2.1034,
+     1.8781,
+     1.8672
+    ]
+   },
+   "stateless/2": {
+    "mean": 2.9177,
+    "n": 48,
+    "runs": 3,
+    "run_means": [
+     2.905,
+     2.8325,
+     3.0156
+    ]
+   },
+   "stateless/4": {
+    "mean": 0.0,
+    "n": 48,
+    "runs": 3,
+    "run_means": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  }
+ }
+}
