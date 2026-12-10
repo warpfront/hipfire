@@ -120,16 +120,6 @@ impl Qwen4Bundle {
         result
     }
 
-    /// The most rows one joint prefill wave runs ([`crate::lane_exec::prefill_joint`]): the
-    /// forward's chunk, and on an MTP store the spec hidden buffer the wave captures into.
-    fn joint_wave_rows(&self) -> Option<usize> {
-        let chunk = self.spec_chunk_rows()?;
-        Some(match self.lanes().and_then(|store| store.spec()) {
-            Some(_) => chunk.min(self.spec_hidden_rows()),
-            None => chunk,
-        })
-    }
-
     /// Move the resident request into lane `tag` ([`Self::prepare_promotion`]
     /// with `generated` ending in its pending seed, then the swap); its
     /// context is mapped for `remaining` decode rows. A `sampling` lane
@@ -678,11 +668,10 @@ impl MeshLanes for Qwen4Bundle {
     }
 
     /// A Single gfx1151 Flash-Next AR or native-MTP store admitted on `gpus`: a prompt of at
-    /// most [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] (and the forward's chunk, and on an MTP
-    /// store the spec hidden buffer that captures a wave for the head fill) rows prefills whole in
-    /// one exact wave ([`crate::lane_exec::prefill_joint`]); a longer one gets a lower mean time
-    /// to first token alone. Such a prompt never runs an NPU trunk pair (the planner pairs only
-    /// two chunks or more), so a loaded trunk does not change its singleton program.
+    /// most [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] (and the forward's chunk) rows prefills
+    /// whole in one exact wave ([`crate::lane_exec::prefill_joint`]); a longer one gets a lower
+    /// mean time to first token alone. Such a prompt never runs an NPU trunk pair (the planner
+    /// pairs only two chunks or more), so a loaded trunk does not change its singleton program.
     fn joint_prompt_rows(&self, gpus: &Gpus) -> usize {
         let gfx1151 = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch_caps.is_gfx1151());
         joint_prompt_rows_for(
@@ -692,7 +681,7 @@ impl MeshLanes for Qwen4Bundle {
             self.lane_topology() == "single",
             self.lanes().is_some(),
             self.dflash_windows(),
-            self.joint_wave_rows(),
+            self.spec_chunk_rows(),
         )
     }
 
@@ -712,9 +701,19 @@ impl MeshLanes for Qwen4Bundle {
         {
             return Err(format!("a joint prompt must have 1..={most} rows").into());
         }
-        let rows = self.joint_wave_rows().unwrap_or(0);
+        let rows = self.spec_chunk_rows().unwrap_or(0);
         if self.free_lanes() < prompts.len() {
             return Err("no free lane for every joint prompt".into());
+        }
+        // An MTP wave captures its rows into the spec hidden buffer for the head fill; staging
+        // sizes it to at least the chunk, so this refusal is a guard, before any lane moves.
+        let mtp = self.lanes().is_some_and(|store| store.spec().is_some());
+        if mtp && self.spec_hidden_rows() < rows {
+            return Err(format!(
+                "a joint MTP wave of {rows} rows exceeds the spec hidden buffer's {}",
+                self.spec_hidden_rows()
+            )
+            .into());
         }
         let gpu = device(gpus)?;
         let mut admitted = Vec::with_capacity(prompts.len());

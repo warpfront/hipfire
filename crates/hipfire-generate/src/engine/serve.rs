@@ -1287,6 +1287,23 @@ fn inject_before_commit(key: &AttemptKey, admission: BatchGeneration) {
     }
 }
 
+/// Whether a cold speculative prompt may prefill in a joint window lane: the
+/// load's drafter is home, and the request is one [`Batch::lane_takes`] would
+/// park (greedy, no penalties, no forced tokens) with no record to continue
+/// and no session prefix to reuse. The drafter-home rule guards the resident
+/// spec hidden buffer the joint wave writes: a resident MTP request the floor
+/// retired reads its `HeadLag` rows from it (`catch_up_head`).
+fn spec_joins(
+    drafter_home: bool,
+    greedy: bool,
+    penalties: bool,
+    forces_tokens: bool,
+    record: bool,
+    reused: usize,
+) -> bool {
+    drafter_home && greedy && !penalties && !forces_tokens && !record && reused == 0
+}
+
 fn transfer_failure(failed: &mut Option<String>, error: LaneTransferError) -> String {
     match error {
         LaneTransferError::Refused(error) => error,
@@ -2099,12 +2116,17 @@ impl Batch for Ctx<'_> {
                     && self.state.session_plan(&live.prompt, SessionRoute::Ar) == 0
             }
             Some(_) => {
-                let drafter = self.speculator.as_deref()?;
-                live.sampler.temperature <= 0.0
-                    && hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) == 0
-                    && !live.wire.forces_tokens()
-                    && continued_record(&self.runner.records, &live.prompt).is_none()
-                    && Plan::reuse(&*self.state, drafter, &live.prompt) == 0
+                let home = self.speculator.as_deref();
+                spec_joins(
+                    home.is_some(),
+                    live.sampler.temperature <= 0.0,
+                    hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) != 0,
+                    live.wire.forces_tokens(),
+                    continued_record(&self.runner.records, &live.prompt).is_some(),
+                    home.map_or(0, |drafter| {
+                        Plan::reuse(&*self.state, drafter, &live.prompt)
+                    }),
+                )
             }
         };
         let lanes = self.state.mesh_family()?.mesh_lanes()?;
@@ -2160,36 +2182,41 @@ impl Batch for Ctx<'_> {
             "[engine] joint prefill: {} prompts, {total} rows",
             idxs.len()
         );
-        idxs.iter()
-            .zip(outs)
-            .map(|(&idx, out)| {
-                let live = self.live(idx);
-                live.reused = 0;
-                live.prompt_done = Some(done);
-                let first = match (out, live.spec.is_some(), drafter) {
-                    (DecodeOut::Logits(row), false, _) => Next::Logits(row),
-                    (DecodeOut::Top1(seed), true, Some((name, block))) => {
-                        live.lane_spec = Some(SpecDone {
-                            drafter: name,
-                            tally: Default::default(),
-                            block,
-                            stats: None,
-                        });
-                        Next::Top1(seed)
+        let mut runs = Vec::with_capacity(idxs.len());
+        for (&idx, out) in idxs.iter().zip(outs) {
+            let live = self.live(idx);
+            live.reused = 0;
+            live.prompt_done = Some(done);
+            let first = match (out, live.spec.is_some(), drafter) {
+                (DecodeOut::Logits(row), false, _) => Next::Logits(row),
+                (DecodeOut::Top1(seed), true, Some((name, block))) => {
+                    live.lane_spec = Some(SpecDone {
+                        drafter: name,
+                        tally: Default::default(),
+                        block,
+                        stats: None,
+                    });
+                    Next::Top1(seed)
+                }
+                _ => {
+                    // The requests end still queued, so nothing else frees their lanes.
+                    let tags: Vec<u64> = idxs.iter().map(|&idx| self.live(idx).tag).collect();
+                    if let Ok(lanes) = self.lanes() {
+                        tags.into_iter().for_each(|tag| lanes.free_lane(tag));
                     }
-                    _ => return Err("a joint lane's first token does not fit its route".into()),
-                };
-                let run = RequestRun::new(
-                    live.prompt.len(),
-                    0,
-                    live.budget,
-                    live.sampler.clone(),
-                    live.seed,
-                );
-                Ok((run, first))
-            })
-            .collect::<Result<_, String>>()
-            .map(Some)
+                    return Err("a joint lane's first token does not fit its route".into());
+                }
+            };
+            let run = RequestRun::new(
+                live.prompt.len(),
+                0,
+                live.budget,
+                live.sampler.clone(),
+                live.seed,
+            );
+            runs.push((run, first));
+        }
+        Ok(Some(runs))
     }
 
     /// Speculative requests on lanes that run windows (their windows are the
@@ -2421,6 +2448,26 @@ impl Batch for Ctx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HIPF-1034 S1: every rule of [`spec_joins`] alone refuses a joint
+    /// window lane; the drafter-home rule guards the resident `HeadLag` rows.
+    #[test]
+    fn a_speculative_prompt_joins_only_when_every_rule_holds() {
+        let join = |(home, greedy, penalties, forces, record, reused)| {
+            spec_joins(home, greedy, penalties, forces, record, reused)
+        };
+        assert!(join((true, true, false, false, false, 0)));
+        for (case, broken) in [
+            ("drafter out", (false, true, false, false, false, 0)),
+            ("sampled", (true, false, false, false, false, 0)),
+            ("penalties", (true, true, true, false, false, 0)),
+            ("forced tokens", (true, true, false, true, false, 0)),
+            ("lane record", (true, true, false, false, true, 0)),
+            ("session reuse", (true, true, false, false, false, 1)),
+        ] {
+            assert!(!join(broken), "{case}");
+        }
+    }
 
     #[test]
     fn qwen_spec_lane_budget_at_the_fit_margin() {
