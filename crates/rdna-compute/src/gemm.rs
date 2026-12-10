@@ -26943,7 +26943,13 @@ impl Gpu {
             && !self.arch_caps.is_rdna4()
             && k % 32 == 0
             && n > 0
-            && !(self.arch_caps.is_gfx1151() && m >= 4096 && m % 64 == 0 && n % 64 == 0)
+    }
+
+    /// Whether [`Self::gemm_q8_0_batched_chunked`] runs the gfx1151 4-warp 64×64 tile
+    /// (`gemm_q8_0_wmma_4w`). Any `n`: the kernel clamps the X loads and skips the stores of
+    /// a partial last 64-row tile, and each output is bitwise the single-warp kernel's.
+    pub fn q8_0_wmma_4w_ok(&self, m: usize, n: usize) -> bool {
+        self.arch_caps.is_gfx1151() && m >= 4096 && m % 64 == 0 && n > 0
     }
 
     /// Whether [`Self::gemm_q8_0_batched_chunked`] on this device and shape runs `gemm_q8_0_wmma`
@@ -26990,8 +26996,9 @@ impl Gpu {
             // gfx1151 prefill widths: the 4-warp 64×64 tile shares each X slice
             // across 4 row tiles. Same per-accumulator dequant and K order as
             // the single-warp kernel, so bitwise identical; 2-3.5× at
-            // M=4096 K=6656 B=64..256. Narrow M (k/v, M=256) stays single-warp.
-            if self.arch_caps.is_gfx1151() && m >= 4096 && m % 64 == 0 && n % 64 == 0 {
+            // M=4096 K=6656 B=64..256. Narrow M (k/v, M=256) stays single-warp. A ragged N
+            // (a 1147-row prompt) keeps the tile: the last 64-row tile clamps its X loads.
+            if self.q8_0_wmma_4w_ok(m, n) {
                 return self.gemm_q8_0_wmma_4w(a_raw, x, y, m, k, n);
             }
             return self.gemm_q8_0_wmma(a_raw, x, y, m, k, n);
@@ -31759,11 +31766,6 @@ impl Gpu {
             m % 64,
             0,
             "gemm_q8_0_wmma_4w: M must be a multiple of 64 (got {m})"
-        );
-        debug_assert_eq!(
-            batch_size % 64,
-            0,
-            "gemm_q8_0_wmma_4w: N must be a multiple of 64 (got {batch_size})"
         );
         self.ensure_kernel(
             "gemm_q8_0_wmma_4w",
