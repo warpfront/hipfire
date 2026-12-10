@@ -8890,8 +8890,11 @@ fn checkout_of(exe: &Path) -> Option<&Path> {
 
 /// Checkout that built the running binary, found at run time: `env!("CARGO_MANIFEST_DIR")`
 /// would embed the build path and make the binary's md5 depend on the checkout location.
+/// The `crates/hipfire-cli/Cargo.toml` filter rejects a `target/` that belongs to another project.
 fn build_checkout() -> Option<PathBuf> {
-    checkout_of(&env::current_exe().ok()?).map(Path::to_path_buf)
+    checkout_of(&env::current_exe().ok()?)
+        .filter(|checkout| checkout.join("crates/hipfire-cli/Cargo.toml").is_file())
+        .map(Path::to_path_buf)
 }
 
 fn version_command(paths: &Paths, output: OutputArgs) -> Result<()> {
