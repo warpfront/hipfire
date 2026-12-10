@@ -112,8 +112,8 @@ rustfmt-clean, and clippy fails on its deny-by-default lints). A daily
 workflow refreshes `registry/v1.json`. There is no GPU CI runner yet — the
 **GPU-bound correctness/perf gates run locally** (the pre-commit hook fires the
 relevant ones when staged files match the kernel/serve/spec/pp hotspot globs;
-`HIPFIRE_PRECOMMIT_GPU=1|0` forces them on or off, and they are off by default
-where `~/.halo-gpu.lock` exists).
+`HIPFIRE_PRECOMMIT_GPU=1` forces them on, any other value skips them, and they
+are off by default where the halo queue lock (`~/.halo-gpu.lock`) exists).
 The gate suite is documented in the sections below; `scripts/gates.sh` is the
 unified wrapper. Conventions: `scripts/pre-commit-ci.sh` on the final commit
 and `cargo test -p railgun-cert` for every Rust change ([`AGENTS.md`](AGENTS.md)
