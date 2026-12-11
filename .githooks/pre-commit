@@ -175,12 +175,26 @@ fi
 # Cross-request recurrent-state contamination (DeltaNet/KV state bleeding
 # between requests) only shows on a real, multi-request serve. Path-gated to the
 # serve state machine (hipfire-daemon main.rs / slots.rs / request_guards.rs, speculative.rs).
+# Exit 1 of a gate is a verdict and blocks. Any other exit (setup error, no model) is no
+# verdict: the hook warns and goes on.
 if echo "$CHANGED" | grep -qE "$SERVE_HOTSPOT"; then
     echo "=== Serve-loop gate (multi-request output) ==="
     echo "Serve/daemon code changed. Firing repeated + distinct greedy requests at"
     echo "one warm serve to catch cross-request state contamination (#462)..."
     echo
-    if ! ./scripts/serve-loop-gate.sh; then
+    # Both gates run target/release/{daemon,hipfire} and do not build them. Build here,
+    # or they test an old binary or find no CLI (HIPF-1116).
+    echo "=== Build daemon + CLI (release) ==="
+    if ! cargo build --release -p hipfire-daemon -p hipfire-cli >&2; then
+        echo
+        echo "COMMIT BLOCKED: cargo build of the serve gate binaries failed."
+        echo "  cargo build --release -p hipfire-daemon -p hipfire-cli"
+        exit 1
+    fi
+    echo
+    serve_rc=0
+    ./scripts/serve-loop-gate.sh || serve_rc=$?
+    if [ "$serve_rc" -eq 1 ]; then
         echo
         echo "========================================================================"
         echo "COMMIT BLOCKED: serve-loop gate detected a cross-request attractor."
@@ -194,6 +208,8 @@ if echo "$CHANGED" | grep -qE "$SERVE_HOTSPOT"; then
         echo "  ./scripts/serve-loop-gate.sh --ar    # also test the AR path"
         echo
         exit 1
+    elif [ "$serve_rc" -ne 0 ]; then
+        echo "serve-loop-gate: no verdict (exit $serve_rc: setup error). Commit continues." >&2
     fi
     echo
 
@@ -202,10 +218,12 @@ if echo "$CHANGED" | grep -qE "$SERVE_HOTSPOT"; then
     # qwen2 reset path that the Qwen2Carrier bundle migration broke — the reset
     # handler rewound the dead `m.qwen2_state` field, not the live ModelState::
     # Qwen2 bundle state, so next_pos bled across requests. Only a real reset
-    # no-op (exit 1) blocks; SKIP (3, no qwen2 model) / infra (2) warn-only.
+    # no-op (exit 1) blocks; SKIP (3, no qwen2 model) / infra (2) warn-only. `|| q2rc=$?`:
+    # under set -e a plain `cmd; q2rc=$?` would end the hook at the first non-zero exit.
     if [ -r ./scripts/qwen2-reset-gate.sh ]; then
         echo "=== qwen2 per-request reset gate ==="
-        bash ./scripts/qwen2-reset-gate.sh; q2rc=$?
+        q2rc=0
+        bash ./scripts/qwen2-reset-gate.sh || q2rc=$?
         if [ "$q2rc" -eq 1 ]; then
             echo
             echo "========================================================================"
@@ -217,6 +235,8 @@ if echo "$CHANGED" | grep -qE "$SERVE_HOTSPOT"; then
             echo "  ./scripts/qwen2-reset-gate.sh   # re-run"
             echo
             exit 1
+        elif [ "$q2rc" -ne 0 ]; then
+            echo "qwen2-reset-gate: no verdict (exit $q2rc: 2 = setup error, 3 = no qwen2 model). Commit continues." >&2
         fi
         echo
     fi
