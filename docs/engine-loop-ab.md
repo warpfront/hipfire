@@ -249,13 +249,16 @@ A run passes when all of these hold:
   `pass-partial` (unexercised `G-spec`). Set `spec_noise` only on routes whose
   counters really differ between same-binary runs (Qwen4 MTP), not EAGLE or
   DFlash2.
-- **G-perf** (`--perf`): fresh loads, interleaved legacy/engine,
-  `--perf-reps` (3) per arm. The run takes the median prefill and decode
-  tok/s. Each median engine/legacy delta must be at least −2 %. Gains of any
-  size pass, and one metric cannot offset a loss in the other. Each rep records
-  the loadavg, foreign `/dev/kfd` holders and the current gfxclk. Take perf
-  numbers only under the lock with no foreign `cargo`/`rustc`, and treat a
-  single delta under ~5 % on halo as noise until it repeats.
+- **G-perf** (`--perf`): one daemon for each arm, legacy first. It serves a
+  warm request and then `--perf-reps` (3) requests. Each request starts with
+  its rep number, so no rep reuses the prefix of another. A rep that reuses
+  more than 5 % of its prompt fails the run. The run takes the median
+  prefill and decode tok/s. Each median engine/legacy delta must be at least
+  −2 %. Gains of any size pass, and one metric cannot offset a loss in the
+  other. Each rep records the loadavg, foreign `/dev/kfd` holders and the
+  current gfxclk. Take perf numbers only under the lock with no foreign
+  `cargo`/`rustc`, and treat a single delta under ~5 % on halo as noise until
+  it repeats.
 - Both daemons exit 0.
 - With `--conc`: every concurrency gate below.
 
