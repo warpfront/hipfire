@@ -3214,8 +3214,6 @@ fn qwen4_lane_ack_fields(
         v["continuous_batch_spec_k"] = serde_json::json!(r.spec_k);
     }
     v["continuous_batch_spec_requested"] = serde_json::json!(p.spec);
-    v["continuous_batch_nonexact"] = serde_json::json!(false);
-    v["continuous_batch_exact"] = serde_json::json!(true);
     if sampled {
         v["continuous_batch_sampling"] = serde_json::json!("sampled");
         v["continuous_batch_sampled_modes"] = if spec_on {
@@ -3244,6 +3242,32 @@ fn qwen4_lane_ack_fields(
     v["fn_lanes_mapped_bytes"] = serde_json::json!(r.mapped_bytes);
     v["fn_lanes_stage_policy"] = serde_json::json!(r.stage_policy);
     v["fn_lanes_stage_evidence"] = serde_json::json!(r.stage_evidence);
+}
+
+/// The Flash-Next lane load ack's `serve.batch_exact` fields (HIPF-940).
+fn qwen4_exact_ack(
+    mode: hipfire_config::LaneRowExact,
+    sampled: bool,
+    row_budget: usize,
+) -> hipfire_runtime::batch_exact::ExactAck {
+    hipfire_runtime::batch_exact::ExactAck::of(sampled, row_budget, |phase, rows, class| {
+        hipfire_arch_qwen4::mesh_lane_protocol::lane_phase_row_exact(mode, phase, rows, class)
+    })
+}
+
+/// The Qwen3.5 VMM load ack's exactness: `VmmRoute::Exact` keeps every row
+/// the singleton's, the non-exact shared body none. The VMM route does not
+/// read `serve.batch_exact`.
+fn vmm_exact_ack(exact_route: bool) -> hipfire_runtime::batch_exact::ExactAck {
+    hipfire_runtime::batch_exact::ExactAck::of(true, 1, |_, _, _| exact_route)
+}
+
+/// `continuous_batch_exact`, `continuous_batch_exact_greedy` and
+/// `continuous_batch_nonexact` of a lane load ack.
+fn put_exact_ack(v: &mut serde_json::Value, ack: hipfire_runtime::batch_exact::ExactAck) {
+    v["continuous_batch_exact"] = serde_json::json!(ack.exact);
+    v["continuous_batch_exact_greedy"] = serde_json::json!(ack.exact_greedy);
+    v["continuous_batch_nonexact"] = serde_json::json!(!ack.exact);
 }
 
 fn qwen4_lane_device_receipt(r: &hipfire_arch_qwen4::lane::LaneStoreReceipt) -> serde_json::Value {
@@ -3321,7 +3345,11 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
-    if let Some(exact) = m.state.as_deref().and_then(|s| s.engine_lanes_exact()) {
+    let exact = m
+        .state
+        .as_deref()
+        .and_then(|s| s.engine_lanes_exact(row_budget));
+    if let Some(exact) = exact {
         let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&ack) else {
             return ack;
         };
@@ -3330,9 +3358,7 @@ pub fn vmm_loaded_ack(
         v["continuous_batch_slots"] = serde_json::json!(slots);
         v["continuous_batch_row_budget"] = serde_json::json!(row_budget);
         v["continuous_batch_row_budget_requested"] = serde_json::json!(p.max_batch_tokens);
-        let exact = row_budget == 1 || exact;
-        v["continuous_batch_exact"] = serde_json::json!(exact);
-        v["continuous_batch_nonexact"] = serde_json::json!(!exact);
+        put_exact_ack(&mut v, exact);
         let windows = m
             .state
             .as_deref_mut()
@@ -3377,6 +3403,8 @@ pub fn vmm_loaded_ack(
         qwen4_lane_ack_fields(
             &mut v, receipt, topology, &receipts, slots, row_budget, p, sampled,
         );
+        let mode = hipfire_config::qwen4_lane_row_exact();
+        put_exact_ack(&mut v, qwen4_exact_ack(mode, sampled, row_budget));
         return v.to_string();
     }
     let (receipt, spec_mode, dflash_receipt, sampling_ack) =
@@ -3418,8 +3446,7 @@ pub fn vmm_loaded_ack(
         .qwen35()
         .and_then(|b| b.vmm_store.as_ref())
         .is_some_and(|s| s.route() == hipfire_arch_qwen35::forward_slots::vmm::VmmRoute::Exact);
-    v["continuous_batch_nonexact"] = serde_json::json!(!exact);
-    v["continuous_batch_exact"] = serde_json::json!(exact);
+    put_exact_ack(&mut v, vmm_exact_ack(exact));
     attach_vmm_sampling_ack(&mut v, sampling_ack.0, sampling_ack.1, sampling_ack.2);
     match receipt {
         Some(Ok(r)) => {
@@ -6848,8 +6875,6 @@ mod tests {
         assert_eq!(v["continuous_batch_spec_mode"], "mtp");
         assert_eq!(v["continuous_batch_spec_k"], 3);
         assert_eq!(v["continuous_batch_spec_requested"], true);
-        assert_eq!(v["continuous_batch_exact"], true);
-        assert_eq!(v["continuous_batch_nonexact"], false);
         assert_eq!(v["continuous_batch_sampling"], "greedy_only");
         assert_eq!(v["fn_lanes_kv_backend"], "vmm");
         assert_eq!(v["fn_lanes_qsa_format"], "q8");
@@ -6902,6 +6927,71 @@ mod tests {
             );
             assert_eq!(mesh["fn_lanes_device_receipts"][1]["mapped_bytes"], 654_321);
         }
+    }
+
+    /// HIPF-940: the `serve.batch_exact` load ack of each lane family over the
+    /// mode, `serve.batch_sampled`, the row budget and the VMM route.
+    #[test]
+    fn exact_ack_follows_one_batch_exact_rule() {
+        use hipfire_arch_qwen4::mesh_lane_protocol::lane_phase_row_exact;
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        use hipfire_runtime::batch_exact::{
+            decode_lane_row_exact, ExactAck, LanePhase, RequestClass,
+        };
+        let ack = |exact, exact_greedy| ExactAck {
+            exact,
+            exact_greedy,
+        };
+        // Flash-Next: `off` drifts in lane prefill tiles at any budget; a
+        // greedy class stays exact with sampled lanes, the seeded one not.
+        for (mode, sampled, budget, want) in [
+            (Off, false, 1, ack(false, false)),
+            (Off, true, 4096, ack(false, false)),
+            (Greedy, false, 4096, ack(true, true)),
+            (Greedy, true, 4096, ack(false, true)),
+            (GreedySeeded, false, 4096, ack(true, true)),
+            (GreedySeeded, true, 4096, ack(true, true)),
+        ] {
+            let got = qwen4_exact_ack(mode, sampled, budget);
+            assert_eq!(
+                got, want,
+                "qwen4 {mode:?} sampled {sampled} budget {budget}"
+            );
+        }
+        // Flash-Next drift sources outside the row-exact class (rule 4).
+        let q4 = |phase, rows, class| lane_phase_row_exact(Off, phase, rows, class);
+        assert!(!q4(LanePhase::PrefillTile, 1, RequestClass::Greedy));
+        assert!(q4(LanePhase::JointWave, 8, RequestClass::Greedy));
+        assert!(!q4(LanePhase::JointWave, 9, RequestClass::Greedy));
+        assert!(!q4(LanePhase::JointWave, 64, RequestClass::Greedy));
+        assert!(q4(LanePhase::JointWave, 65, RequestClass::Greedy));
+        assert!(q4(LanePhase::Decode, 8, RequestClass::Greedy));
+        assert!(!q4(LanePhase::Verify, 9, RequestClass::Greedy));
+        assert!(!q4(LanePhase::Decode, 2, RequestClass::SeededSampled));
+        // `seeded` keeps seeded sampled rows exact, never the unseeded ones.
+        let seeded = |class| lane_phase_row_exact(GreedySeeded, LanePhase::Verify, 64, class);
+        assert!(seeded(RequestClass::SeededSampled));
+        assert!(!seeded(RequestClass::UnseededSampled));
+        // Decode-only lane families (LLaMA, Qwen2 / Qwen3, dots-ocr, Inkling-2).
+        for (mixed, mode, sampled, budget, want) in [
+            (false, Off, true, 64, ack(true, true)),
+            (true, Off, true, 1, ack(true, true)),
+            (true, Off, false, 64, ack(false, false)),
+            (true, Greedy, false, 64, ack(true, true)),
+            (true, Greedy, true, 64, ack(false, true)),
+            (true, GreedySeeded, true, 64, ack(true, true)),
+        ] {
+            let got = ExactAck::of(sampled, budget, |phase, rows, class| {
+                decode_lane_row_exact(mixed, mode, phase, rows, class)
+            });
+            assert_eq!(
+                got, want,
+                "decode lanes mixed {mixed} {mode:?} sampled {sampled}"
+            );
+        }
+        // Qwen3.5 VMM: the route alone decides.
+        assert_eq!(vmm_exact_ack(true), ack(true, true));
+        assert_eq!(vmm_exact_ack(false), ack(false, false));
     }
 
     #[test]

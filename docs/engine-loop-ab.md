@@ -260,6 +260,7 @@ still hold it after its bench returned.
   "workloads": ["stateless", "multiturn"],
   "runs": 3,
   "arms": [["legacy", "noslots"], ["engine", "batch"], ["legacy", "batch"]],
+  "ack_exact_greedy": false,
   "ref": ["legacy", "noslots"],
   "target": ["legacy", "batch"],
   "tol_pct": 2.0,
@@ -271,6 +272,17 @@ still hold it after its bench returned.
   (`noslots`, `batch` = the `serve.vmm_batch` route, fn-lanes on Qwen4, or
   `slots`). Each arm is one bench process, `--workload both` unless
   `workloads` names one. Defaults: legacy and engine on `noslots`.
+
+- `ack_exact_greedy` (required when `arms` includes `["engine", "batch"]`):
+  declares whether Greedy requests are row-exact for every phase this load
+  can run. Each receipt records the continuous-batch fields from every daemon
+  `loaded` frame. A missing `continuous_batch_exact_greedy`, a route/load
+  mismatch, or differing group acknowledgements fails `engine-batch` only;
+  `engine-noslots` and `legacy-batch` are not checked. This key never relaxes
+  strict C1 parity or lane tau. On a `lane_drift` route, an exact-true load
+  also makes every C1 != CN fail for that arm; exact-false keeps the lane
+  drift bound and HIPF-931 follow-up exemption.
+
 - `args`: extra bench arguments, e.g. `--spec mtp` for a spec route.
   `--runs`, `--concurrency`, `--backend`, `--workload` and `-j` are set by the
   harness.

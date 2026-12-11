@@ -104,6 +104,9 @@ struct Live {
     budget: usize,
     sampler: SamplerConfig,
     seed: u32,
+    /// The client sent a seed: a sampled request then has a deterministic
+    /// reference (`serve.batch_exact = seeded`).
+    client_seeded: bool,
     wire: Wire,
     /// Lane identity (unique per request).
     tag: u64,
@@ -738,6 +741,7 @@ impl Driver {
             min_p: s.min_p,
         };
         let seed = request_seed_for(&key, req.client_seed);
+        let client_seeded = req.client_seed.is_some();
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
         let spec = speculative(
             m,
@@ -768,6 +772,7 @@ impl Driver {
         }
         let live = Live {
             seed,
+            client_seeded,
             key,
             admission: ticket.admission,
             prompt,
@@ -2305,6 +2310,8 @@ impl Batch for Ctx<'_> {
                     LanePick::Top1
                 } else if live.sampler.temperature <= 0.0 {
                     LanePick::GreedyLogits
+                } else if live.client_seeded {
+                    LanePick::SeededLogits
                 } else {
                     LanePick::SampledLogits
                 };

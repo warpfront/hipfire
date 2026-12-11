@@ -201,7 +201,22 @@ pub trait MeshFamily {
 pub enum LanePick {
     Top1,
     GreedyLogits,
+    /// A sampled request with a client seed.
+    SeededLogits,
+    /// A sampled request without a client seed.
     SampledLogits,
+}
+
+impl LanePick {
+    /// The request's `serve.batch_exact` class.
+    pub fn class(self) -> crate::batch_exact::RequestClass {
+        use crate::batch_exact::RequestClass;
+        match self {
+            Self::Top1 | Self::GreedyLogits => RequestClass::Greedy,
+            Self::SeededLogits => RequestClass::SeededSampled,
+            Self::SampledLogits => RequestClass::UnseededSampled,
+        }
+    }
 }
 
 /// One decode epoch over N requests, each in its own state slot (a lane) at

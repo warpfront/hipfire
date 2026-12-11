@@ -11,6 +11,7 @@
 use crate::carrier::LlamaBundle;
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, StepGraph};
+use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
 use hipfire_runtime::llama::{self, KvCache, PrefillBatchScratch};
 use hipfire_runtime::mesh_family::{
     dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick, LaneTransferError, MeshFamily,
@@ -120,10 +121,6 @@ impl LlamaLanes {
     }
 }
 
-fn lanes_exact(mixed: bool, sampled: bool, exact: LaneRowExact) -> bool {
-    !mixed || exact == LaneRowExact::GreedySeeded || (exact == LaneRowExact::Greedy && !sampled)
-}
-
 impl LlamaBundle {
     /// Stage `n` engine lanes with a lane-major Q8 KV arena.
     pub fn stage_engine_lanes(
@@ -211,10 +208,12 @@ impl LlamaBundle {
         self.lanes.as_ref().map(|s| s.sampled)
     }
 
-    pub fn engine_lanes_exact(&self) -> Option<bool> {
-        self.lanes
-            .as_ref()
-            .map(|s| lanes_exact(s.mixed, s.sampled, s.exact))
+    pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
+        self.lanes.as_ref().map(|s| {
+            ExactAck::of(s.sampled, row_budget, |phase, rows, class| {
+                decode_lane_row_exact(s.mixed, s.exact, phase, rows, class)
+            })
+        })
     }
 
     /// Strict-extension live prefix reuse matching `SessionDriver::live_start`:
@@ -776,12 +775,9 @@ impl MeshLanes for LlamaBundle {
             })
             .collect::<Result<Vec<_>>>()?;
         let mode = staged.exact;
-        let is_exact = |pick| match mode {
-            LaneRowExact::Off => false,
-            LaneRowExact::Greedy => pick != LanePick::SampledLogits,
-            LaneRowExact::GreedySeeded => true,
-        };
-        let shared: Vec<usize> = (0..rows.len()).filter(|&i| !is_exact(rows[i].2)).collect();
+        let shared: Vec<usize> = (0..rows.len())
+            .filter(|&i| !class_row_exact(mode, rows[i].2.class()))
+            .collect();
         let mut outs: Vec<Option<DecodeOut>> = (0..rows.len()).map(|_| None).collect();
 
         if staged.mixed && shared.len() >= 2 {
@@ -868,9 +864,7 @@ impl MeshLanes for LlamaBundle {
 
 #[cfg(test)]
 mod tests {
-    use super::lanes_exact;
     use crate::Llama;
-    use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
     use hipfire_runtime::device_mesh::DeviceMesh;
     use hipfire_runtime::llama::LlamaConfig;
     use hipfire_runtime::mesh_family::dense_kv_step_graph;
@@ -914,14 +908,5 @@ mod tests {
             .unwrap();
             split_program(&graph, &planned, &mesh).unwrap();
         }
-    }
-
-    #[test]
-    fn exactness_matches_serve_batch_exact_contract() {
-        assert!(!lanes_exact(true, false, Off));
-        assert!(lanes_exact(true, false, Greedy));
-        assert!(!lanes_exact(true, true, Greedy));
-        assert!(lanes_exact(true, true, GreedySeeded));
-        assert!(lanes_exact(false, true, Off));
     }
 }

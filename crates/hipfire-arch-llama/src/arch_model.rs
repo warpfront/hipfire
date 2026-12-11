@@ -71,8 +71,11 @@ impl ArchModel for LlamaBundle {
         LlamaBundle::engine_lanes_sampled(self)
     }
 
-    fn engine_lanes_exact(&self) -> Option<bool> {
-        LlamaBundle::engine_lanes_exact(self)
+    fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        LlamaBundle::engine_lanes_exact(self, row_budget)
     }
 
     fn stage_engine_lanes(

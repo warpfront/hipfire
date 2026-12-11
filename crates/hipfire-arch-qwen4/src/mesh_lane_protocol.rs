@@ -888,6 +888,32 @@ pub fn lane_row_exact(
     }
 }
 
+/// The `serve.batch_exact` predicate of the Flash-Next lane load ack (HIPF-940): whether the
+/// lanes keep `class` on the singleton's rows in `phase` at `rows` rows. A row-exact class runs
+/// every phase under the exact scopes. Outside it, a lane prefill tile takes the product routes
+/// (`Qwen4GpuForward::enter_tile_scopes`), a lane of 9..=64 prompt rows joins the small-lane wave
+/// (`ep_wave::SMALL_LANE_MIN_ROWS`), an all-rows step of 9..=64 rows is not bitwise its <=8-row
+/// rows, and a sampled lane draws on the device (`FeatureFlags::qwen4_lane_device_sample`).
+pub fn lane_phase_row_exact(
+    mode: hipfire_config::LaneRowExact,
+    phase: hipfire_runtime::batch_exact::LanePhase,
+    rows: usize,
+    class: hipfire_runtime::batch_exact::RequestClass,
+) -> bool {
+    use hipfire_runtime::batch_exact::{class_row_exact, LanePhase, RequestClass};
+    use rdna_compute::prefill_invariant::{FEW_ROW_ROUTE_ROWS, WIDE_VERIFY_MAX_ROWS};
+    class_row_exact(mode, class)
+        || match phase {
+            LanePhase::PrefillTile => false,
+            LanePhase::JointWave => {
+                !(FEW_ROW_ROUTE_ROWS + 1..=WIDE_VERIFY_MAX_ROWS).contains(&rows)
+            }
+            LanePhase::Decode | LanePhase::Verify => {
+                class == RequestClass::Greedy && rows <= FEW_ROW_ROUTE_ROWS
+            }
+        }
+}
+
 /// One packed once-over-all-rows group: consecutive whole lanes, at most
 /// [`LANE_MAX_ROWS`] rows (row-exact class) or at most the wide cap (wide class).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

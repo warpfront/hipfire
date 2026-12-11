@@ -80,8 +80,11 @@ impl ArchModel for DotsOcrBundle {
         self.engine.engine_lanes_sampled()
     }
 
-    fn engine_lanes_exact(&self) -> Option<bool> {
-        self.engine.engine_lanes_exact()
+    fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        self.engine.engine_lanes_exact(row_budget)
     }
 
     fn stage_engine_lanes(

@@ -9,12 +9,14 @@
     "draft": "~/mesh-validation/HIPF-522/fixtures/qwen38-flash-next-dflash2.mq4v2.hfq"
   },
   "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off",
     "HIPFIRE_PLE_FORMAT": "q4",
     "HIPFIRE_DFLASH_DRAFT": "~/mesh-validation/HIPF-522/fixtures/qwen38-flash-next-dflash2.mq4v2.hfq"
   },
   "max_tokens": 64,
   "expect_engine": true,
   "conc": {
+    "ack_exact_greedy": false,
     "k": "1,2,4",
     "runs": 3,
     "arms": [

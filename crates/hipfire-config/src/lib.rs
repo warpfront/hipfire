@@ -1555,7 +1555,7 @@ pub static FIELDS: &[ConfigField] = &[
         ValueRule::Enum(&["off", "greedy", "seeded"]),
         true,
         "HIPFIRE_QWEN4_LANE_ROW_EXACT",
-        "Opt-in (default off). Flash-Next native-MTP lanes on exact gfx1201: greedy makes greedy output independent of batch composition, seeded also seeded sampled requests. Costs decode step time at C4/C8 (0.54-0.74x tok/s measured on R9700 EP2); off is the default. Gemma 4 and Inkling-2 engine lanes: greedy (seeded: every) lane row keeps the one-row decode instead of the shared lane forward."
+        "Opt-in (default off), one rule for every lane family: greedy makes the rows of greedy requests (temperature <= 0) commit the singleton's token whatever the batch, seeded also the rows of sampled requests with a client seed; other rows may drift (a sampled request without a seed is never exact). Flash-Next costs decode step time at C4/C8 (0.54-0.74x tok/s measured on R9700 EP2). The load ack reports continuous_batch_exact (every admitted deterministic class exact) and continuous_batch_exact_greedy."
     ),
     field!(
         "serve.queue_timeout_ms",

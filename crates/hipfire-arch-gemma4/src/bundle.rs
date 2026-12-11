@@ -467,8 +467,11 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
     fn engine_lanes_sampled(&self) -> Option<bool> {
         Gemma4Bundle::engine_lanes_sampled(self)
     }
-    fn engine_lanes_exact(&self) -> Option<bool> {
-        Gemma4Bundle::engine_lanes_exact(self)
+    fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        Gemma4Bundle::engine_lanes_exact(self, row_budget)
     }
     fn stage_engine_lanes(
         &mut self,
