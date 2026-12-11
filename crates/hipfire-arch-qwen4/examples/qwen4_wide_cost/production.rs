@@ -603,22 +603,12 @@ pub(super) fn preload_spec_mtp_k(max_k_given: bool, max_k: usize) -> Option<usiz
 
 /// The ordinary retained-Redline fact for a single-device Qwen4 planning
 /// load (`pp = tp = ep = 1`), via the same public
-/// `retained_redline_default` authority the loader's admission uses.
+/// `qwen4_mq4r_excludes_mtp` authority the loader's admission uses.
 pub(super) fn preload_retained_default(gpu_arch: &str, model_path: &str) -> bool {
     let route = hipfire_runtime::route_sku::resolve_path(std::path::Path::new(model_path), None)
         .unwrap_or_else(|error| panic!("route identity: {error}"))
         .map(|route| route.sku);
-    // Qwen4 is not a Qwen3.5-dense trunk: no dense-weights admission applies.
-    hipfire_runtime::config::retained_redline_default(
-        gpu_arch,
-        "qwen4",
-        route,
-        None,
-        1,
-        1,
-        1,
-        hipfire_runtime::config::AttachedDraft::NativeMtp,
-    ) && hipfire_runtime::config::mq4r_redline_default(gpu_arch, route, 1, 1)
+    hipfire_runtime::config::qwen4_mq4r_excludes_mtp(gpu_arch, route, 1, 1, 1)
 }
 
 /// The ordinary floor policy for a single-device Qwen4 planning load: the
