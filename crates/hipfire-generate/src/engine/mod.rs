@@ -519,6 +519,20 @@ impl RequestRun {
         }
     }
 
+    /// The whole prompt ran in a lane that picked the first token `seed`
+    /// itself (a window lane's first window seed).
+    fn apply_prefill_pick(&mut self, end: usize, seed: u32) -> Result<(), String> {
+        if end != self.prompt_len || self.position >= end {
+            return Err(format!(
+                "a lane's prompt pick at {end}, not after the prompt's {} rows from {}",
+                self.prompt_len, self.position
+            ));
+        }
+        self.position = end;
+        self.pending = Some(Some(seed));
+        Ok(())
+    }
+
     /// The decode of the pending token finished and the driver emitted it as
     /// `verdict`. `close` queues template tokens (think-budget close) that run
     /// before anything is sampled again.

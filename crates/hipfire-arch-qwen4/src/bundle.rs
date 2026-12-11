@@ -6726,6 +6726,17 @@ impl Qwen4Bundle {
         }
     }
 
+    /// Lab: the engine's joint lane prompt ([`crate::lane_exec::prefill_joint`]) over admitted,
+    /// cold `(epoch, prompt)` lanes, in one wave.
+    #[cfg(feature = "lab")]
+    pub fn lab_prefill_joint(
+        &mut self,
+        gpu: &mut Gpu,
+        prompts: &[(hipfire_runtime::slot_batch::RequestEpoch, &[u32])],
+    ) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, String> {
+        crate::lane_exec::prefill_joint(self, gpu, prompts)
+    }
+
     /// One prefill wave: every lane's rows forwarded together
     /// ([`crate::gpu_forward_lanes`] module docs). Each lane state's QSA
     /// arenas are mapped through its end position first; the wave then runs
