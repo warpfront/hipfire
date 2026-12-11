@@ -546,10 +546,9 @@ impl Deepseek4Bundle {
                         position as u32,
                     )
                 };
-                // SAFETY: the upload above is synchronous and covers every dynamic
-                // input of the body. `ensure_idx_score_capacity` clears the tapes
-                // before it replaces `idx_scores_batch`; the compressor cache growth
-                // in `ensure_compressor_capacity` does not clear them (as on beta).
+                // SAFETY: the upload above completes synchronously. Preflight drops
+                // tapes before it replaces the score slab or dense compressor caches.
+                // VMM growth preserves the cache base addresses.
                 let result =
                     unsafe { bodies.run_window(gpu, n_verify, position, transport, &log, body) };
                 pbs.dspark_verify_pm4 = bodies;
