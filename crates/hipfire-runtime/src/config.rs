@@ -230,6 +230,33 @@ pub fn retained_redline_default(
         && route == Some(RouteSku::Mq2r)
 }
 
+/// Whether a single-GPU Qwen4 (Flash-Next) MQ4R-SKU load keeps native MTP off:
+/// its retained default is the SKU's whole-forward replay, which runs no MTP
+/// window. On gfx1151 the MTP head shares the one-row AR tape and the verify
+/// keys with every other Qwen4 load, so the MQ4R SKU does not exclude it
+/// there (HIPF-1142; Redline+MTP receipt HIPF-299, its text accepted in
+/// HIPF-1135 D2). gfx1201 keeps the exclusion until it has its own receipt.
+pub fn qwen4_mq4r_excludes_mtp(
+    gpu_arch: &str,
+    route: Option<RouteSku>,
+    pp: usize,
+    tp: usize,
+    ep: usize,
+) -> bool {
+    !gpu_arch.eq_ignore_ascii_case("gfx1151")
+        && retained_redline_default(
+            gpu_arch,
+            "qwen4",
+            route,
+            None,
+            pp,
+            tp,
+            ep,
+            AttachedDraft::NativeMtp,
+        )
+        && mq4r_redline_default(gpu_arch, route, pp, tp)
+}
+
 /// The retained-PM4 facts of an Inkling-2-Mini load, computed once from the
 /// loaded bundle (`hipfire_arch_inkling2::retained_facts`), never from a model
 /// or file name.
