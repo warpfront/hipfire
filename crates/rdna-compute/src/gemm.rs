@@ -30542,9 +30542,15 @@ impl Gpu {
                 k,
             );
         }
+        // gfx1151, K <= 2048 (the Qwen4-35B shared expert at a ~1k-row prefill): the tiles above
+        // leave 36 (gate / up, 512 x 2048, 128 x 128) or 40 (down, 2048 x 512, auto 256 x 256)
+        // workgroups for 40 CUs; 64 x 64 and 128 x 128 give 144. Same K order per output.
+        let gfx1151 = self.arch_caps.is_gfx1151();
         let tile = match m {
             0..512 => LdsTile::new(64, 64, 32, 64, 64, false),
+            512..1024 if gfx1151 && k <= 2048 => LdsTile::new(64, 64, 32, 64, 64, false),
             512..1024 => LdsTile::new(128, 128, 32, 64, 64, false),
+            1024..4096 if gfx1151 && k <= 512 => LdsTile::new(128, 128, 32, 64, 64, false),
             _ => {
                 return self.gemm_f16_x_f16_wmma_lds_auto(&w_view, x_f16, y, None, m, k, batch_size)
             }
