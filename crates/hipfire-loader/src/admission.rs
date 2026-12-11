@@ -222,10 +222,11 @@ pub fn qwen4_kv_adaptive_requested(value: Option<&str>) -> bool {
 /// Whether a Qwen4 load attaches its native MTP head. The executable HFQM
 /// manifest always carries the validated head, and Qwen4 declares a measured
 /// AR floor ([`hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR`]), so `auto`
-/// (`None`) attaches it and `Some(false)` keeps AR. The retained Redline
-/// default (the MQ4R SKU identity, never a file name)
+/// (`None`) attaches it and `Some(false)` keeps AR. Off gfx1151 the retained
+/// Redline default (the MQ4R SKU identity, never a file name)
 /// owns the load instead: its tape is the single-row AR forward, which no MTP
-/// window runs, so `auto` stays AR there and an explicit `Some(true)` refuses.
+/// window runs, so `auto` stays AR there and an explicit `Some(true)` refuses
+/// ([`hipfire_runtime::config::qwen4_mq4r_excludes_mtp`]).
 /// Under expert parallelism (`ep` > 1) and pipeline parallelism (`pp` > 1) the
 /// head is attached only on an explicit request: `Some(true)` admits it (EP:
 /// the drafter is replicated on every rank; PP: the output band owns the one
@@ -270,20 +271,9 @@ pub(crate) fn qwen4_native_mtp_routed(
 ) -> Result<bool, String> {
     use hipfire_config::load_summary::{note, Facet};
     // Qwen4 is not a Qwen3.5-dense trunk: no dense-weights admission applies.
-    // The question is whether a native-MTP load would take the retained route.
     // The retained default admits the one-row AR step under the MTP head, so
-    // it no longer answers "does MTP lose to a retained load": that is the
-    // MQ4R SKU's whole-forward replay only.
-    let retained = hipfire_runtime::config::retained_redline_default(
-        gpu_arch,
-        "qwen4",
-        route,
-        None,
-        pp,
-        tp,
-        ep,
-        hipfire_runtime::config::AttachedDraft::NativeMtp,
-    ) && hipfire_runtime::config::mq4r_redline_default(gpu_arch, route, pp, tp);
+    // only the MQ4R SKU's whole-forward replay excludes the head.
+    let retained = hipfire_runtime::config::qwen4_mq4r_excludes_mtp(gpu_arch, route, pp, tp, ep);
     let floor = hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR;
     let verdict = qwen4_native_mtp_for_floor(spec.mtp, retained, floor);
     if verdict == Ok(false) {
@@ -4703,10 +4693,13 @@ mod tests {
         };
         assert_eq!(routed(None, "gfx1201", sku), Ok(false));
         assert!(routed(Some(true), "gfx1201", sku).is_err());
-        // gfx1100 never retains Qwen4 (HIPF-254): the head stays on. gfx1151
-        // retains the MQ4R SKU like gfx1201.
+        // gfx1100 never retains Qwen4 (HIPF-254): the head stays on. On
+        // gfx1151 the head shares the one-row AR tape, so an MQ4R load keeps
+        // MTP like any other load (HIPF-1142): `auto` and `on` attach it.
         assert_eq!(routed(None, "gfx1100", sku), Ok(true));
-        assert_eq!(routed(None, "gfx1151", sku), Ok(false));
+        assert_eq!(routed(None, "gfx1151", sku), Ok(true));
+        assert_eq!(routed(Some(true), "gfx1151", sku), Ok(true));
+        assert_eq!(routed(Some(false), "gfx1151", sku), Ok(false));
         // Off the retained-default GPUs the SKU does not claim the load.
         assert_eq!(routed(None, "gfx1030", sku), Ok(true));
         // The file name never claims it: a `.mq4r` name with no SKU is not the
