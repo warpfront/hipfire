@@ -1247,7 +1247,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1736
+**Count:** 1737
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -2043,7 +2043,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_LAB_MTP_ROUNDS_PROBE_MAX` | crates/hipfire-arch-qwen4/src/lab_draft_rounds.rs | developer |
 | `HIPFIRE_LAB_MTP_ROUNDS_PROBE_REPS` | crates/hipfire-arch-qwen4/src/lab_draft_rounds.rs | developer |
 | `HIPFIRE_LAB_MTP_STALE_FILL` | crates/hipfire-arch-qwen4/src/ep_mesh_lanes.rs, crates/hipfire-arch-qwen4/src/lab_draft_rounds.rs | developer |
-| `HIPFIRE_LAB_PLANT_WRONG_HALF_TAPE` | crates/hipfire-arch-qwen4/src/gpu_forward.rs, crates/rdna-compute/src/retained_keys.rs | developer |
+| `HIPFIRE_LAB_PLANT_WRONG_HALF_TAPE` | crates/hipfire-arch-qwen4/examples/qwen4_verify_key_oracle.rs, crates/hipfire-arch-qwen4/src/gpu_forward.rs | developer |
 | `HIPFIRE_LANE_ADMIT_COALESCE_MS` | crates/hipfire-config/src/lib.rs, crates/hipfire-generate/src/fn_batch.rs | developer |
 | `HIPFIRE_LANE_PROJ_COLGROUP` | crates/rdna-compute/examples/hip_loop.rs | harness |
 | `HIPFIRE_LANE_PROJ_KERNEL` | crates/rdna-compute/src/lane_proj.rs | developer |
