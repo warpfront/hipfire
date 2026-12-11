@@ -11639,10 +11639,11 @@ impl DonorLoan {
 /// `HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP` sets the positions between a key's two
 /// calibration recordings (default 1).
 /// With the knob unset, exact gfx1201 and exact gfx1151 arm rows 2..=8: measured
-/// against the knob off, greedy text and tau byte-identical, R9700 MTP mean5 169 to
-/// 197 tok/s (x1.16) and DFlash x1.06, Halo MTP +8.9%. Every other arch keeps the
-/// keys off. An explicit value wins; `off`, `0` or an empty value disarms the keys
-/// and does not latch the recorded QSA reference (today's pre-default behavior).
+/// against the knob off, R9700 MTP mean5 169 to 197 tok/s (x1.16) and DFlash x1.06,
+/// Halo MTP +8.9%. Greedy text is not byte-identical to the knob off on every route:
+/// gfx1151 Flash-Next DFlash2 changes ids (HIPF-1062). Every other arch keeps the
+/// keys off. An explicit value wins; `off`, `0` or an empty value disarms the keys,
+/// and each tile then latches the AR launch reference (today's pre-default behavior).
 /// Any other parsed value, even one that can never admit a key (`ROWS=9`, `ROWS=1`,
 /// or a GPU that is not exact gfx1151 or gfx1201), latches the recorded QSA
 /// reference for every decode tile: that is the keys-armed eager reference the
@@ -17019,6 +17020,27 @@ impl Qwen4GpuForward {
         parked.push((active, ParkedTape(outgoing)));
     }
 
+    /// The QSA arithmetic reference a decode tile latches: a multi-row verify
+    /// remains eager but must reproduce the singleton AR arithmetic that would
+    /// run at this exact boundary, and so must a one-row forward the retained
+    /// route hands to HIP. HIPF-297: with the verify-tape keys armed, every
+    /// decode tile takes the recorded arithmetic its tape bakes in, so replayed
+    /// and eager windows agree (as Redline+MTP does through the AR tape).
+    /// A decode lane step binds the same reference (HIPF-1082).
+    pub(crate) fn tile_verify_reference(
+        &self,
+        bundle: &Qwen4Bundle,
+        gpu: &Gpu,
+    ) -> Option<rdna_compute::prefill_invariant::Qwen4VerifyReference> {
+        qwen4_tile_verify_reference(self.prefill_scope, || {
+            if self.retained.verify_armed() {
+                Qwen4ArLaunch::Recorded
+            } else {
+                self.ar_launch_reference(bundle, gpu)
+            }
+        })
+    }
+
     /// The singleton continuation's eligibility, not this multi-row call's.
     /// Keep the bundle terms in sync with the retained-body boundary below.
     pub(crate) fn ar_launch_reference(&self, bundle: &Qwen4Bundle, gpu: &Gpu) -> Qwen4ArLaunch {
@@ -18131,20 +18153,8 @@ impl Qwen4GpuForward {
                 )));
             }
         }
-        // Latch before installing this call's routing scopes: a multi-row
-        // verify remains eager but must reproduce the singleton AR arithmetic
-        // that would run at this exact boundary, and so must a one-row forward
-        // the retained route hands to HIP.
-        // HIPF-297: with the verify-tape knob set, every decode tile takes
-        // the recorded arithmetic its tape bakes in, so replayed and eager
-        // windows agree (as Redline+MTP does through the AR tape).
-        let verify_reference = qwen4_tile_verify_reference(self.prefill_scope, || {
-            if self.retained.verify_armed() {
-                Qwen4ArLaunch::Recorded
-            } else {
-                self.ar_launch_reference(bundle, gpu)
-            }
-        });
+        // Latch before installing this call's routing scopes.
+        let verify_reference = self.tile_verify_reference(bundle, gpu);
         #[cfg(feature = "lab")]
         if tokens.len() >= 2 && verify_reference.is_some() {
             self.last_verify_reference = verify_reference;
