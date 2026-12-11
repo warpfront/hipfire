@@ -952,6 +952,8 @@ impl Qwen4MtpGpu {
                 glue_fold,
                 &view.backbone_hidden,
                 &attn.read,
+                dense_ref(weights, &mtp.fc_embedding)?,
+                dense_ref(weights, &mtp.fc_hidden)?,
             )?;
             let (in_proj, out_proj) = projections.map_or((None, None), |(i, o)| (Some(i), Some(o)));
             steps.extend(in_proj.map(Step::IndexedAttention));
@@ -1170,6 +1172,8 @@ impl Qwen4MtpGpu {
                 glue_fold,
                 &view.backbone_hidden,
                 &attn.read,
+                dense_ref(weights, &mtp.fc_embedding)?,
+                dense_ref(weights, &mtp.fc_hidden)?,
             )?;
             let mut lengths: SmallVec<[(usize, usize, usize, usize, usize); MTP_DRAFT_LANES_MAX]> =
                 SmallVec::new();

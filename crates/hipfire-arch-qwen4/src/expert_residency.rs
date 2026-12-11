@@ -1853,11 +1853,60 @@ pub fn decode_q8_copy_bytes_at(
     Ok(total)
 }
 
+/// Names of the BF16 sources of the native MTP head's decode copies
+/// (`Qwen4MtpGpu::decode_q8`), in slot order ([`crate::gpu_forward::HEAD_DECODE_Q8_SLOTS`]): the
+/// trunk layout over the head's layer, then the final HC read's down / up and the two FC
+/// projections.
+pub(crate) const HEAD_DECODE_Q8_NAMES: [&str; crate::gpu_forward::HEAD_DECODE_Q8_SLOTS] = [
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+    "mtp.layers.0.mlp.gate.weight",
+    "mtp.layers.0.mlp.shared_expert_gate.weight",
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+    "mtp.fc_embedding.weight",
+    "mtp.fc_hidden.weight",
+];
+
+/// Device bytes of the native MTP head's decode copies ([`HEAD_DECODE_Q8_NAMES`], each
+/// [`decode_q8_copy_bytes`]): all or nothing like [`decode_q8_copy_bytes_at`], 0 unless every
+/// source is a resident, non-tied, rank-2 BF16 entry.
+pub fn head_decode_q8_copy_bytes_at(weights: &[WeightEntry]) -> Result<u64, String> {
+    use rdna_compute::DType;
+    let mut total = 0u64;
+    for name in HEAD_DECODE_Q8_NAMES {
+        let Some(entry) = weights.iter().find(|entry| {
+            entry.name == name
+                && entry.dtype == DType::BF16
+                && entry.logical_shape.len() == 2
+                && !entry.residency.is_external()
+                && !matches!(entry.policy, ShardPolicy::Tied { .. })
+        }) else {
+            return Ok(0);
+        };
+        let Some(bytes) = decode_q8_copy_bytes(entry.logical_shape[0], entry.logical_shape[1])
+        else {
+            return Ok(0);
+        };
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| "MTP head Q8 decode copy bytes overflow".to_string())?;
+    }
+    Ok(total)
+}
+
 /// The census charge of the decode copies the forward builds after expert placement:
 /// [`decode_q8_copy_bytes_at`] over the slots of the kind [`crate::gpu_forward::qwen4_decode_q8_copies`]
 /// returns (the forward's own rule, over a whole single-scope model, which is what a census
-/// describes) for the Qwen4-35B-A3B profile; 0 otherwise. Flash-Next's gfx1151 copies are the
-/// existing recipe and stay as they were: not charged here.
+/// describes) for the Qwen4-35B-A3B profile, plus the native MTP head's own copies
+/// ([`head_decode_q8_copy_bytes_at`], where [`crate::gpu_forward::qwen4_head_decode_copies`]
+/// builds them: exact gfx1201, never a trunk-shard rank); 0 otherwise. Flash-Next's gfx1151
+/// copies are the existing recipe and stay as they were: not charged here.
 pub fn decode_q8_charge_at(
     profile: &crate::config::Qwen4Profile,
     caps: &rdna_compute::arch_caps::ArchCaps,
@@ -1867,7 +1916,15 @@ pub fn decode_q8_charge_at(
 ) -> Result<u64, String> {
     match crate::gpu_forward::qwen4_decode_q8_copies(profile, caps, true) {
         Some(kind) if profile.is_moe_35b() => {
-            decode_q8_copy_bytes_at(weights, num_layers, local_width, kind.slots())
+            let trunk = decode_q8_copy_bytes_at(weights, num_layers, local_width, kind.slots())?;
+            let head = if local_width.is_none()
+                && crate::gpu_forward::qwen4_head_decode_copies(profile, caps)
+            {
+                head_decode_q8_copy_bytes_at(weights)?
+            } else {
+                0
+            };
+            Ok(trunk + head)
         }
         _ => Ok(0),
     }
@@ -7683,6 +7740,15 @@ mod tests {
         // gfx1201 and gfx1151 add the router [256, 2048] and the selector [1, 2048] per layer.
         let g1201 = full + layers as u64 * (q8(256, 2048) + q8(1, 2048));
         assert_eq!(g1201, 512_578_560);
+        // The MTP head's copies (exact gfx1201 only): the two FC projections [2048, 2048], the
+        // three HC mixers' down [256, 8192] and up [8192, 256], the shared expert's gate / up
+        // [512, 2048] and down [2048, 512], the router [256, 2048] and the selector [1, 2048].
+        let head = 2 * q8(2048, 2048)
+            + 3 * (q8(256, 8192) + q8(8192, 256))
+            + 3 * q8(512, 2048)
+            + q8(256, 2048)
+            + q8(1, 2048);
+        assert_eq!(head, 26_183_808);
         let caps =
             |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
         let charge = |profile: &Qwen4Profile, arch: &str| {
@@ -7690,7 +7756,7 @@ mod tests {
         };
         for (arch, kind, expected) in [
             ("gfx1151", DecodeCopyKind::Q8g, g1201),
-            ("gfx1201", DecodeCopyKind::Q8g, g1201),
+            ("gfx1201", DecodeCopyKind::Q8g, g1201 + head),
         ] {
             assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), expected, "{arch}");
             assert_eq!(
@@ -7751,7 +7817,7 @@ mod tests {
             Ok(0)
         );
         // The gfx1201 census reads the shared expert too: the same drift builds, hence charges,
-        // none.
+        // no trunk copy (the head's own copies, a different layer's sources, are still charged).
         assert_eq!(
             decode_q8_charge_at(
                 &Qwen4Profile::Moe35bA3b,
@@ -7760,7 +7826,7 @@ mod tests {
                 layers,
                 None
             ),
-            Ok(0)
+            Ok(head)
         );
         // An EP trunk-shard rank's shared slice (384 of 512) narrows only the shared
         // projections: gate / up rows and down columns.
@@ -7784,6 +7850,99 @@ mod tests {
         assert!(include_str!("../../rdna-compute/src/gemv.rs")
             .contains("self.alloc_tensor(&[m * k / 32 * 34], DType::Q8_0)?;"));
         assert!(include_str!("../../rdna-compute/src/gemv_q8g.rs").contains("q8g256_bytes(m, k)"));
+    }
+
+    /// The native MTP head's decode copies are built on exact gfx1201 for the Qwen4-35B-A3B only,
+    /// every source named by `HEAD_DECODE_Q8_NAMES` is a BF16 matrix of the checkpoint geometry the
+    /// `Q8G256` kernels serve at its slot (`q8g_decode_slot_admits`), and the head's census bytes
+    /// are those matrices' (written from the geometry, never from the function under test).
+    #[test]
+    fn head_decode_copies_are_gfx1201_35b_only_and_cover_the_head_gemvs() {
+        use crate::config::Qwen4Profile;
+        use crate::gpu_forward::{
+            q8g_decode_slot_admits, qwen4_head_decode_copies, HEAD_DECODE_Q8_SLOTS,
+        };
+        use rdna_compute::arch_caps::ArchCaps;
+        use rdna_compute::feature_flags::FeatureFlags;
+        let config = Qwen4Config::from_nested_json(include_str!(
+            "../tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .unwrap();
+        let manifest = crate::weights::Qwen4Manifest::build(&config).unwrap();
+        let caps =
+            |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
+        for (arch, expected) in [
+            ("gfx1201", true),
+            ("gfx1151", false),
+            ("gfx1100", false),
+            ("gfx1200", false),
+            ("gfx942", false),
+        ] {
+            assert_eq!(
+                qwen4_head_decode_copies(&Qwen4Profile::Moe35bA3b, &caps(arch)),
+                expected,
+                "{arch}"
+            );
+        }
+        for profile in [
+            Qwen4Profile::FlashNext,
+            Qwen4Profile::FlashNextArOnly,
+            Qwen4Profile::FlashNextStockMtp,
+        ] {
+            assert!(!qwen4_head_decode_copies(&profile, &caps("gfx1201")));
+        }
+        // Geometry of the checkpoint: hidden 2048, HC wide 4 x 2048, lowrank 256, shared 512.
+        let shapes: [(usize, usize); HEAD_DECODE_Q8_SLOTS] = [
+            (256, 8192),
+            (8192, 256),
+            (256, 8192),
+            (8192, 256),
+            (512, 2048),
+            (512, 2048),
+            (2048, 512),
+            (256, 2048),
+            (1, 2048),
+            (256, 8192),
+            (8192, 256),
+            (2048, 2048),
+            (2048, 2048),
+        ];
+        let mut bytes = 0u64;
+        for (slot, (name, (m, k))) in HEAD_DECODE_Q8_NAMES.iter().zip(shapes).enumerate() {
+            let entry = manifest
+                .weights
+                .iter()
+                .find(|entry| entry.name == *name)
+                .unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(entry.dtype, rdna_compute::DType::BF16, "{name}");
+            assert_eq!(entry.logical_shape, vec![m, k], "{name}");
+            assert!(q8g_decode_slot_admits(slot, m, k), "slot {slot} {name}");
+            bytes += m as u64 * k as u64 / 32 * 34;
+        }
+        assert_eq!(head_decode_q8_copy_bytes_at(&manifest.weights), Ok(bytes));
+        // A shape the kernels do not serve is refused.
+        assert!(!q8g_decode_slot_admits(7, 256, 4096));
+        assert!(!q8g_decode_slot_admits(11, 2048, 2000));
+        // One source drifting off BF16 builds none, hence charges none.
+        let mut drift = manifest.weights.clone();
+        drift
+            .iter_mut()
+            .find(|entry| entry.name == "mtp.fc_hidden.weight")
+            .unwrap()
+            .dtype = rdna_compute::DType::MQ4G256V2;
+        assert_eq!(head_decode_q8_copy_bytes_at(&drift), Ok(0));
+        // An EP trunk-shard rank (a `local_width`) never builds the head's copies: gfx1201 charges
+        // what gfx1151 does there.
+        let shard = |arch: &str| {
+            decode_q8_charge_at(
+                &Qwen4Profile::Moe35bA3b,
+                &caps(arch),
+                &manifest.weights,
+                config.num_hidden_layers,
+                Some(384),
+            )
+        };
+        assert_eq!(shard("gfx1201"), shard("gfx1151"));
     }
 
     /// The shadows are physical owners DUPLICATING the original BF16 weights:

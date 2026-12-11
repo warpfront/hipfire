@@ -7560,7 +7560,7 @@ impl ProjectOp<'_> {
         }
         let rotated = match self.ladder {
             ProjectLadder::Trunk | ProjectLadder::TrunkRowExact => {
-                !matches!(self.weight.dtype, DType::BF16 | DType::Q8_0)
+                !matches!(self.weight.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
             }
             ProjectLadder::GemmQ8Fp16 | ProjectLadder::EncoderF16 => {
                 let scratch = self.rotation.ok_or_else(|| {

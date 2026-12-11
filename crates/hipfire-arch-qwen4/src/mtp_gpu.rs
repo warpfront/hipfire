@@ -11,9 +11,10 @@
 
 use crate::config::Qwen4Config;
 use crate::gpu_forward::{
-    dense_ref, hyper_desc, hyper_read_desc, program_dims, qsa_desc, seal_moe_decode, seal_moe_rows,
-    MtpEpGather, Qwen4EpDummyExpert, Qwen4GpuForwardError, Qwen4MoeLayerRuntime, Qwen4MoeScratch,
-    Qwen4PeerLayerSource,
+    decode_copy, dense_ref, head_decode_q8_sources, hyper_desc, hyper_read_desc, program_dims,
+    q8g_decode_slot_admits, qsa_desc, qwen4_head_decode_copies, seal_moe_decode, seal_moe_rows,
+    MoeDecodeCopies, MtpEpGather, Qwen4EpDummyExpert, Qwen4GpuForwardError, Qwen4MoeLayerRuntime,
+    Qwen4MoeScratch, Qwen4PeerLayerSource,
 };
 use crate::kv_backend::{Qwen4ContextCommit, Qwen4KvBackend};
 use crate::lane_token_ring::LaneTokenRing;
@@ -2563,6 +2564,13 @@ pub struct Qwen4MtpGpu {
     /// The grouped-route scratch of a stock-FP8 (qt=55) MoE head's one-row
     /// steps ([`MtpFp8MoeScratch`]); `None` for every other head.
     pub(crate) fp8_moe: Option<MtpFp8MoeScratch>,
+    /// `Q8G256` decode copies of the head's BF16 GEMV weights, [`HEAD_DECODE_Q8_SLOTS`] of them
+    /// in the slot order of [`head_decode_q8_sources`] (attn HC down / up, mlp HC down / up, shared
+    /// gate / up / down, router, selector, final HC down / up, `fc_embedding`, `fc_hidden`), read
+    /// by the one-row head step only; empty when none are built (any arch but gfx1201, an EP head,
+    /// a batched head round, a source that is not the shipped BF16 shape). The verify and the AR
+    /// trunk never bind them.
+    pub(crate) decode_q8: Vec<GpuTensor>,
 }
 
 /// Draft-head front: tokens below this id, plus EOS and the control ids
@@ -2664,6 +2672,8 @@ fn push_head_rows_front<'a>(
     fold_broadcast: bool,
     backbone_hidden: &'a GpuTensor,
     attn_read: &Qwen4HyperReadWeights<'a>,
+    fc_embedding: WeightRef<'a>,
+    fc_hidden: WeightRef<'a>,
 ) -> Result<(), MtpGpuError> {
     let hidden = config.hidden_size;
     steps.push(Step::Embed(EmbeddingOp {
@@ -2683,7 +2693,7 @@ fn push_head_rows_front<'a>(
         state_bf16: false,
     }));
     steps.push(Step::Project(ProjectOp {
-        weight: dense_ref(weights, &mtp.fc_embedding)?,
+        weight: fc_embedding,
         input: t.embedding_norm,
         output: t.projected_embedding,
         rows,
@@ -2703,7 +2713,7 @@ fn push_head_rows_front<'a>(
     if rows == 1 {
         // Both branch rows in one projection (each bitwise its own).
         steps.push(Step::Project(ProjectOp {
-            weight: dense_ref(weights, &mtp.fc_hidden)?,
+            weight: fc_hidden,
             input: t.hidden_norm,
             output: t.projected_hidden,
             rows: config.hc_count,
@@ -2723,7 +2733,7 @@ fn push_head_rows_front<'a>(
     } else {
         for (input, output, count) in &views.fc_hidden {
             steps.push(Step::Project(ProjectOp {
-                weight: dense_ref(weights, &mtp.fc_hidden)?,
+                weight: fc_hidden,
                 input,
                 output,
                 rows: *count,
@@ -3085,6 +3095,49 @@ pub(crate) fn head_d2_decision(
     }
 }
 
+/// The head's `Q8G256` decode copies ([`Qwen4MtpGpu::decode_q8`]): one requantization per source
+/// of [`head_decode_q8_sources`], or none when a source is not the shipped BF16 shape (all or
+/// nothing, as the trunk's). A failure frees what it built.
+fn build_head_decode_copies(
+    gpu: &mut Gpu,
+    weights: &Qwen4Weights,
+    head: &crate::weights::Qwen4MtpWeights,
+) -> Result<Vec<GpuTensor>, MtpGpuError> {
+    let Some(sources) = head_decode_q8_sources(head) else {
+        return Ok(Vec::new());
+    };
+    let sources = sources
+        .into_iter()
+        .map(|source| dense_ref(weights, source))
+        .collect::<Result<Vec<_>, _>>()?;
+    let admitted = sources.iter().enumerate().all(|(slot, weight)| {
+        weight.dtype == DType::BF16
+            && weight.k % 256 == 0
+            && q8g_decode_slot_admits(slot, weight.m, weight.k)
+    });
+    if !admitted {
+        return Ok(Vec::new());
+    }
+    let mut built = Vec::with_capacity(sources.len());
+    for weight in sources {
+        match gpu.quantize_bf16_q8g256(weight.buf, weight.m, weight.k) {
+            Ok(copy) => built.push(copy),
+            Err(error) => {
+                for copy in built {
+                    let _ = gpu.free_tensor(copy);
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    eprintln!(
+        "  qwen4 mtp head: {} Q8G256 decode copies ({} bytes)",
+        built.len(),
+        built.iter().map(|copy| copy.buf.size()).sum::<usize>()
+    );
+    Ok(built)
+}
+
 impl Qwen4MtpGpu {
     /// `(resident, load scratch)` device bytes [`Self::new_with_backend`]
     /// commits for QSA context storage `context` and a language head stored
@@ -3282,6 +3335,27 @@ impl Qwen4MtpGpu {
                 return Err(error);
             }
         };
+        // The `Q8G256` decode copies of the head's BF16 GEMVs (gfx1201 only, one-row steps only:
+        // an expert-parallel head and a batched head round keep the BF16 sources their row
+        // stages are bitwise-tied to).
+        let decode_q8 = if rows.is_none()
+            && !ep_bound
+            && qwen4_head_decode_copies(&config.profile, &gpu.arch_caps)
+        {
+            match build_head_decode_copies(gpu, weights, head) {
+                Ok(copies) => copies,
+                Err(error) => {
+                    let _ = fp8_moe.and_then(|fp8_moe| fp8_moe.free_gpu(gpu));
+                    let _ = draft.free_gpu(gpu);
+                    let _ = moe.map(|moe| moe.free_gpu(gpu));
+                    let _ = state.free_gpu(gpu);
+                    let _ = scratch.free_gpu(gpu);
+                    return Err(error);
+                }
+            }
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             scratch,
             state,
@@ -3296,6 +3370,7 @@ impl Qwen4MtpGpu {
             s4_owners: None,
             rows,
             fp8_moe,
+            decode_q8,
         })
     }
 
@@ -3462,6 +3537,7 @@ impl Qwen4MtpGpu {
             rows,
             fp8_moe,
             s4_owners,
+            decode_q8,
             ..
         } = self;
         let draft_error = draft.free_gpu(gpu);
@@ -3472,6 +3548,12 @@ impl Qwen4MtpGpu {
         let rows_error = rows.and_then(|rows| rows.free_gpu(gpu));
         let fp8_moe_error = fp8_moe.and_then(|fp8_moe| fp8_moe.free_gpu(gpu));
         let s4_error = s4_owners.and_then(|table| gpu.free_tensor(table).err());
+        let copies_error = decode_q8
+            .into_iter()
+            .filter_map(|copy| gpu.free_tensor(copy).err())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .next();
         draft_error
             .or(scratch_error)
             .or(state_error)
@@ -3480,6 +3562,7 @@ impl Qwen4MtpGpu {
             .or(rows_error)
             .or(fp8_moe_error)
             .or(s4_error)
+            .or(copies_error)
             .map_or(Ok(()), |error| Err(MtpGpuError::Hip(error)))
     }
     /// Deliberately dirty the reusable MoE buffers for the bounded profile
@@ -3921,9 +4004,20 @@ impl Qwen4MtpGpu {
                 });
             let hidden = config.hidden_size;
             let ctx = DispatchCtx::new(gpu);
-            let attn = hyper_desc(weights, &mtp.attn_hyper)?;
-            let mlp = hyper_desc(weights, &mtp.mlp_hyper)?;
-            let final_read = hyper_read_desc(weights, &mtp.final_hyper)?;
+            // The head's `Q8G256` decode copies (none unless built, [`Qwen4MtpGpu::decode_q8`]):
+            // the HC mixers, FC projections and the shared expert / router of this one-row step.
+            let few_row_limit = gpu.few_row_limit();
+            let copies: &[GpuTensor] = &self.decode_q8;
+            let head_copy = |slot, source| decode_copy(copies, slot, 1, few_row_limit, source);
+            let mut attn = hyper_desc(weights, &mtp.attn_hyper)?;
+            let mut mlp = hyper_desc(weights, &mtp.mlp_hyper)?;
+            let mut final_read = hyper_read_desc(weights, &mtp.final_hyper)?;
+            attn.read.input_mix_down = head_copy(0, attn.read.input_mix_down);
+            attn.read.input_mix_up = head_copy(1, attn.read.input_mix_up);
+            mlp.read.input_mix_down = head_copy(2, mlp.read.input_mix_down);
+            mlp.read.input_mix_up = head_copy(3, mlp.read.input_mix_up);
+            final_read.input_mix_down = head_copy(9, final_read.input_mix_down);
+            final_read.input_mix_up = head_copy(10, final_read.input_mix_up);
             let qsa = qsa_desc(weights, &mtp.attention)?;
             let mode = match (step, fresh_qsa_selection) {
                 (MtpStep::Append, _) => IndexedAttentionMode::AppendOnly,
@@ -4014,6 +4108,14 @@ impl Qwen4MtpGpu {
                         MtpFfnCall::Moe(seal_moe_rows(&ctx, config, 0, runtime, 1, layer, None)?)
                     }
                     (Qwen4FfnWeights::Moe(_), Some(runtime)) => {
+                        let own = runtime.own_decode_weights();
+                        let moe_copies = (!self.decode_q8.is_empty()).then(|| MoeDecodeCopies {
+                            router: head_copy(7, own.router),
+                            selector: head_copy(8, own.selector),
+                            gate: head_copy(4, own.gate),
+                            up: head_copy(5, own.up),
+                            down: head_copy(6, own.down),
+                        });
                         MtpFfnCall::Moe(seal_moe_decode(
                             &ctx,
                             config,
@@ -4042,6 +4144,7 @@ impl Qwen4MtpGpu {
                                     None => &scratch.moe_down_expanded,
                                 },
                             },
+                            moe_copies,
                             moe_ep.map(|(_, _, hook)| hook),
                         )?)
                     }
@@ -4086,6 +4189,8 @@ impl Qwen4MtpGpu {
                 gpu.flags.qwen4_draft_glue_fold_enabled(),
                 backbone_hidden,
                 &attn.read,
+                head_copy(11, dense_ref(weights, &mtp.fc_embedding)?),
+                head_copy(12, dense_ref(weights, &mtp.fc_hidden)?),
             )?;
             steps.push(Step::IndexedAttention(attention));
             push_head_rows_back(

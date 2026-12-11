@@ -1588,6 +1588,60 @@ pub(crate) fn decode_q8_layer_sources(
     ])
 }
 
+/// Decode copies of the native MTP head (`Qwen4MtpGpu::decode_q8`), `Q8G256` like the trunk's:
+/// the first [`DECODE_Q8_PER_LAYER`] slots are the trunk layout (attn HC down / up, mlp HC down /
+/// up, shared gate / up / down, router, selector), then the final HC read's down / up and the two
+/// FC projections.
+pub(crate) const HEAD_DECODE_Q8_SLOTS: usize = DECODE_Q8_PER_LAYER + 4;
+
+/// Whether the native MTP head of `profile` on `caps` builds [`HEAD_DECODE_Q8_SLOTS`] `Q8G256`
+/// decode copies of its BF16 GEMV weights: the Qwen4-35B-A3B on exact gfx1201 only (the head step
+/// reads them once per draft; the verify and AR trunk never bind them). The load additionally
+/// refuses them for an expert-parallel head and a batched head round (`MtpRowsScratch`), whose row
+/// stages stay bitwise the one-row step by reading the BF16 sources.
+pub(crate) fn qwen4_head_decode_copies(
+    profile: &Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+) -> bool {
+    caps.is_gfx1201() && profile.is_moe_35b()
+}
+
+/// The BF16 sources of the head's decode copies in slot order ([`HEAD_DECODE_Q8_SLOTS`]); `None`
+/// for a head without an MoE FFN.
+pub(crate) fn head_decode_q8_sources(
+    mtp: &crate::weights::Qwen4MtpWeights,
+) -> Option<[&TensorRef; HEAD_DECODE_Q8_SLOTS]> {
+    let moe = mtp.ffn.moe()?;
+    Some([
+        &mtp.attn_hyper.input_mix_down,
+        &mtp.attn_hyper.input_mix_up,
+        &mtp.mlp_hyper.input_mix_down,
+        &mtp.mlp_hyper.input_mix_up,
+        &moe.shared_gate,
+        &moe.shared_up,
+        &moe.shared_down,
+        &moe.gate,
+        &moe.shared_gate_scalar,
+        &mtp.final_hyper.input_mix_down,
+        &mtp.final_hyper.input_mix_up,
+        &mtp.fc_embedding,
+        &mtp.fc_hidden,
+    ])
+}
+
+/// Whether the `Q8G256` kernels serve decode-copy `slot` (the layout of [`HEAD_DECODE_Q8_SLOTS`],
+/// whose first nine are the trunk's) of an `[m, k]` source: HC down `[256, 8192]` (slots 0, 2,
+/// 9), HC up `[8192, 256]` (1, 3, 10), shared down `[2048, 512]` (6), the FC projections
+/// (11, 12) the plain rows GEMV, the rest the four-part `K = 2048` launch.
+pub(crate) fn q8g_decode_slot_admits(slot: usize, m: usize, k: usize) -> bool {
+    match slot {
+        0 | 2 | 9 => Gpu::gemv_q8g_hc_down_admits(m, k, 1),
+        1 | 3 | 10 | 11 | 12 => Gpu::gemv_q8g_rows_admits(m, k, 1),
+        6 => Gpu::gemv_q8g_sadd_admits(m, k) && Gpu::gemv_q8g_rows_admits(m, k, 1),
+        _ => Gpu::gemv_q8g_multi_admits(m, k, 1),
+    }
+}
+
 /// The placeholder of a decode-copy slot the forward does not build: an empty, non-owning tensor
 /// that [`decode_copy`] never binds and the teardown never frees.
 pub(crate) fn absent_decode_copy() -> GpuTensor {
@@ -5145,6 +5199,18 @@ impl Qwen4MoeLayerRuntime {
         self.fp8
     }
 
+    /// The layer's own router and shared-expert projections, as a decode MoE call binds them
+    /// without copies ([`MoeDecodeCopies`]).
+    pub(crate) fn own_decode_weights(&self) -> MoeDecodeCopies<'_> {
+        MoeDecodeCopies {
+            router: self.router.dispatch_ref(),
+            selector: self.shared_scalar.dispatch_ref(),
+            gate: self.shared_gate.dispatch_ref(),
+            up: self.shared_up.dispatch_ref(),
+            down: self.shared_down.dispatch_ref(),
+        }
+    }
+
     /// The sealed expert-slab layer's cold codec for its route policy
     /// ([`MoeRoutePolicy::slab_cold_codec`]): W3 (1) or E8P (3), `None` for an
     /// MQ4-only slab layer and for every non-slab layer. Read from the layer's
@@ -8129,11 +8195,24 @@ pub(crate) struct Qwen4MoeScratch<'a> {
     pub(crate) down_expanded: &'a GpuTensor,
 }
 
+/// The router, shared-expert selector and shared gate / up / down a decode MoE call reads in
+/// place of the runtime's own projections: the MTP head's `Q8G256` decode copies.
+#[derive(Clone, Copy)]
+pub(crate) struct MoeDecodeCopies<'a> {
+    pub(crate) router: WeightRef<'a>,
+    pub(crate) selector: WeightRef<'a>,
+    pub(crate) gate: WeightRef<'a>,
+    pub(crate) up: WeightRef<'a>,
+    pub(crate) down: WeightRef<'a>,
+}
+
 /// Seal the one-row decode MoE of a QT44/QT53 `runtime` for a caller's step
 /// list (the MTP head); the caller clears `output` with a preceding
 /// `Step::Clear`. A stock-FP8 runtime has no indexed decode route (its decode
 /// is the grouped prefill route, sealed by `program::seal_moe_for_layer`) and
 /// is refused here: the MTP head seals it through [`seal_moe_rows`] at one row.
+/// `copies` replaces the runtime's router and shared-expert projections.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_moe_decode<'a>(
     ctx: &'a DispatchCtx,
     config: &Qwen4Config,
@@ -8142,8 +8221,16 @@ pub(crate) fn seal_moe_decode<'a>(
     input: &'a GpuTensor,
     output: &'a GpuTensor,
     scratch: Qwen4MoeScratch<'a>,
+    copies: Option<MoeDecodeCopies<'a>>,
     row_gather: Option<&'a dyn MoeRowGather>,
 ) -> Result<SealedMoeCall<'a>, Qwen4GpuForwardError> {
+    let router_ref = copies.map_or_else(|| runtime.router.dispatch_ref(), |c| c.router);
+    let shared = MoeSharedWeights {
+        selector: copies.map_or_else(|| runtime.shared_scalar.dispatch_ref(), |c| c.selector),
+        gate: copies.map_or_else(|| runtime.shared_gate.dispatch_ref(), |c| c.gate),
+        up: copies.map_or_else(|| runtime.shared_up.dispatch_ref(), |c| c.up),
+        down: copies.map_or_else(|| runtime.shared_down.dispatch_ref(), |c| c.down),
+    };
     if runtime.fp8 {
         return Err(invalid(
             "qt=55 FP8 experts have no indexed decode route; seal them through \
@@ -8151,12 +8238,12 @@ pub(crate) fn seal_moe_decode<'a>(
         ));
     }
     let dtypes = MoeDtypes {
-        router: runtime.router.dtype,
+        router: router_ref.dtype,
         shared: Some(MoeSharedDtypes {
-            selector: runtime.shared_scalar.dtype,
-            gate: runtime.shared_gate.dtype,
-            up: runtime.shared_up.dtype,
-            down: runtime.shared_down.dtype,
+            selector: shared.selector.dtype,
+            gate: shared.gate.dtype,
+            up: shared.up.dtype,
+            down: shared.down.dtype,
         }),
         experts_all_gate_up_mq4: runtime
             .experts
@@ -8175,12 +8262,6 @@ pub(crate) fn seal_moe_decode<'a>(
         routed_has_mixed_experts: false,
         per_expert_gate_up: None,
         per_expert_down: None,
-    };
-    let shared = MoeSharedWeights {
-        selector: runtime.shared_scalar.dispatch_ref(),
-        gate: runtime.shared_gate.dispatch_ref(),
-        up: runtime.shared_up.dispatch_ref(),
-        down: runtime.shared_down.dispatch_ref(),
     };
     let params = MoeParams {
         dtypes,
@@ -8217,7 +8298,7 @@ pub(crate) fn seal_moe_decode<'a>(
         x_residual: output,
         routed_out: None,
         skip_shared: false,
-        router: runtime.router.dispatch_ref(),
+        router: router_ref,
         shared: Some(MoeSharedDecode {
             weights: shared,
             intermediate: config.shared_expert_intermediate_size,
@@ -14215,18 +14296,8 @@ impl Qwen4GpuForward {
                         && weight.k % 32 == 0
                         && match (kind, slot) {
                             (DecodeCopyKind::Q8Full, _) => true,
-                            (DecodeCopyKind::Q8g, 0 | 2) => {
-                                Gpu::gemv_q8g_hc_down_admits(weight.m, weight.k, 1)
-                            }
-                            (DecodeCopyKind::Q8g, 1 | 3) => {
-                                Gpu::gemv_q8g_rows_admits(weight.m, weight.k, 1)
-                            }
-                            (DecodeCopyKind::Q8g, 6) => {
-                                Gpu::gemv_q8g_sadd_admits(weight.m, weight.k)
-                                    && Gpu::gemv_q8g_rows_admits(weight.m, weight.k, 1)
-                            }
-                            (DecodeCopyKind::Q8g, _) => {
-                                Gpu::gemv_q8g_multi_admits(weight.m, weight.k, 1)
+                            (DecodeCopyKind::Q8g, slot) => {
+                                q8g_decode_slot_admits(slot, weight.m, weight.k)
                             }
                         }
                 })
