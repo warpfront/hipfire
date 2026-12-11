@@ -1235,9 +1235,12 @@ fn park_record(
         None => lanes.park(gpus, tag, ran, &[], 0, 0).map(|()| None),
     };
     match parked {
-        Ok(Some(drafter)) => reset_parked_drafter(&mut gpus.devices[0], drafter)
-            .map(|()| true)
-            .inspect_err(|_| lanes.free_lane(tag)),
+        Ok(Some(drafter)) => {
+            let rearm = !lanes.tapes_follow_states();
+            reset_parked_drafter(&mut gpus.devices[0], drafter, rearm)
+                .map(|()| true)
+                .inspect_err(|_| lanes.free_lane(tag))
+        }
         Ok(None) => Ok(true),
         Err(LaneTransferError::Refused(error)) => {
             eprintln!("[engine] conversation not kept in a lane: {error}");
@@ -1316,9 +1319,12 @@ fn transfer_failure(failed: &mut Option<String>, error: LaneTransferError) -> St
 
 /// The drafter after its state moved into a lane: reset for the next
 /// request, the resident graphs re-captured (the legacy promotion's release).
+/// `rearm`: also drop the retained tape, unless the family's tapes follow
+/// their states ([`MeshLanes::tapes_follow_states`]).
 fn reset_parked_drafter(
     gpu: &mut rdna_compute::Gpu,
     drafter: &mut dyn Speculator,
+    rearm: bool,
 ) -> Result<(), String> {
     #[cfg(feature = "serve-fault-inject")]
     if PARKED_DRAFTER_RESET_FAULT.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -1326,7 +1332,9 @@ fn reset_parked_drafter(
     }
     let reset = drafter.reset(gpu);
     crate::common::fail_closed_invalidate_graphs_and_replay(gpu);
-    gpu.replay.rearm_after_layout_growth();
+    if rearm {
+        gpu.replay.rearm_after_layout_growth();
+    }
     reset.map_err(|error| format!("drafter reset after its park: {error}"))
 }
 
@@ -2269,6 +2277,7 @@ impl Batch for Ctx<'_> {
             .and_then(|family| family.mesh_lanes())
             .ok_or("the load staged no engine lanes")?;
         make_room(lanes, &mut self.runner.records);
+        let rearm = !lanes.tapes_follow_states();
         if let Err(error) = lanes.park_window(
             self.gpus,
             live.tag,
@@ -2287,7 +2296,7 @@ impl Batch for Ctx<'_> {
             stats: None,
             ..SpecDone::of(&d)
         });
-        let reset = reset_parked_drafter(&mut self.gpus.devices[0], &mut *d.drafter);
+        let reset = reset_parked_drafter(&mut self.gpus.devices[0], &mut *d.drafter, rearm);
         *self.speculator = Some(d.drafter);
         if let Err(error) = reset {
             let error = LaneTransferError::Transferred(error);

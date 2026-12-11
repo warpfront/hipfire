@@ -11790,8 +11790,9 @@ fn plant_wrong_half_tape() -> bool {
     false
 }
 
-/// A retained-tape controller parked off `Gpu::replay`.
-struct ParkedTape(rdna_compute::replay::ReplayController);
+/// A retained-tape controller parked off `Gpu::replay`, with the scratch-growth
+/// epoch it was parked at.
+struct ParkedTape(rdna_compute::replay::ReplayController, u64);
 
 // SAFETY: a parked tape is only driven from the thread that owns the load's
 // `Gpu` (every entry point takes `&mut Gpu`); it crosses threads only together
@@ -17017,9 +17018,11 @@ impl Qwen4GpuForward {
         qwen4_scoped_verify_rows(rows, eligible_single_fn, self.native_mtp_cpu_window_rows())
     }
 
-    /// Most tapes parked beside the one on `Gpu::replay`: a GDN ring has two
-    /// halves, and a spare covers a slot the ring does not name.
-    const MAX_PARKED_RETAINED_TAPES: usize = 3;
+    /// Most tapes of one state, on `Gpu::replay` or parked: one per GDN ring
+    /// half, and a spare for a slot the ring does not name. The engine loop
+    /// moves the resident state through the lane cells (HIPF-1126), so a load
+    /// keeps this many for each state it holds.
+    const RETAINED_TAPES_PER_STATE: usize = 4;
 
     /// The tapes parked beside the one on `Gpu::replay`, by identity.
     #[cfg(test)]
@@ -17050,10 +17053,13 @@ impl Qwen4GpuForward {
     /// before. The active tape being unlatched means it records at this
     /// identity itself, so nothing swaps. A poisoned active tape poisons every
     /// parked one: one route per load, never a half that keeps replaying.
+    /// `room`: the most tapes parked at once. A tape that was parked across a
+    /// scratch growth takes the growth on its way in, as `Gpu::replay` does.
     fn select_retained_tape(
         parked: &mut Vec<(String, ParkedTape)>,
         gpu: &mut Gpu,
         identity: Option<&str>,
+        room: usize,
     ) {
         let Some(identity) = identity else { return };
         if plant_wrong_half_tape() {
@@ -17081,8 +17087,30 @@ impl Qwen4GpuForward {
             return;
         }
         let incoming = match parked.iter().position(|(held, _)| held == identity) {
-            Some(index) => parked.swap_remove(index).1 .0,
-            None if parked.len() < Qwen4GpuForward::MAX_PARKED_RETAINED_TAPES => {
+            Some(index) => {
+                let ParkedTape(mut tape, epoch) = parked.swap_remove(index).1;
+                // Re-resolve now: the inputs of this forward are already
+                // staged, so no launch would drain a pending refresh first.
+                let grown = epoch != rdna_compute::scratch::scratch_growth_epoch();
+                if tape.prepared_pm4_route_active() && (grown || tape.binding_refresh_pending()) {
+                    tape.arm_binding_refresh_for_scratch_growth();
+                    if let Err(reason) = tape.refresh_bindings_after_growth(&gpu.hip) {
+                        eprintln!(
+                            "[redline] PM4 binding refresh failed ({reason}); route re-armed"
+                        );
+                        tape.rearm_after_layout_growth();
+                    }
+                } else if grown
+                    && matches!(
+                        tape.state(),
+                        ReplayState::Captured | ReplayState::ShadowValidated
+                    )
+                {
+                    tape.rearm_after_layout_growth();
+                }
+                tape
+            }
+            None if parked.len() < room => {
                 let mut tape = rdna_compute::replay::ReplayController::from_config();
                 tape.configure_model_default(true);
                 tape.set_host_cpu_weights(gpu.owns_host_cpu_weights());
@@ -17091,7 +17119,10 @@ impl Qwen4GpuForward {
             None => return,
         };
         let outgoing = std::mem::replace(&mut gpu.replay, incoming);
-        parked.push((active, ParkedTape(outgoing)));
+        parked.push((
+            active,
+            ParkedTape(outgoing, rdna_compute::scratch::scratch_growth_epoch()),
+        ));
     }
 
     /// The QSA arithmetic reference a decode tile latches: a multi-row verify
@@ -19575,7 +19606,14 @@ impl Qwen4GpuForward {
             // An admitted verify key already owns `Gpu::replay` (HIPF-297):
             // the ring-half selector picks only among one-row AR tapes.
             if eligible && n == 1 && !verify {
-                Self::select_retained_tape(&mut self.retained_tapes, gpu, gdn_slot.as_deref());
+                // The resident state and every lane cell it can trade places with.
+                let states = 1 + bundle.lanes().map_or(0, |store| store.max_lanes());
+                Self::select_retained_tape(
+                    &mut self.retained_tapes,
+                    gpu,
+                    gdn_slot.as_deref(),
+                    Self::RETAINED_TAPES_PER_STATE * states - 1,
+                );
             }
             // `HIPFIRE_QWEN4_CUT_LAYERS` is the cut-safe eager schedule: refuse
             // every route that would execute the program some other way.

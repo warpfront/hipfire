@@ -773,6 +773,12 @@ impl MeshLanes for Qwen4Bundle {
     fn ar_lanes(&self) -> bool {
         self.lanes().is_some_and(|store| store.spec().is_none())
     }
+
+    /// Every Qwen4 tape is selected by the GDN slot and state it names
+    /// (`select_retained_tape`, the verify keys).
+    fn tapes_follow_states(&self) -> bool {
+        true
+    }
     fn can_park_record(
         &self,
         position: usize,
