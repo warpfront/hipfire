@@ -4270,6 +4270,82 @@ fn retained_kernarg_pool(
     host_pool.clone()
 }
 
+/// The HSA runtime handle, GPU device and kernarg pools of one device ordinal
+/// as the retained PM4 prepares use them.
+struct RetainedPm4Device {
+    device: GpuDevice,
+    host_pool: KernargPool,
+    /// [`retained_kernarg_pool`]'s answer per `(entry acquire policy,
+    /// HIPFIRE_PM4_KERNARG_POOL)`: the inputs it reads besides the device.
+    kernarg_pools: Vec<(Gfx11EntryAcquirePolicy, Option<String>, KernargPool)>,
+}
+
+/// Per-ordinal device state shared by every retained PM4 prepare of the
+/// process. A prepare used to run `Runtime::initialize` (`hsa_init`),
+/// `select_gpu` (agent enumeration), `KernargPool::discover` and the VRAM pool
+/// discovery on every call, and print the pool choice every time: a Qwen4
+/// load prepares a dozen verify keys. The device, its pools and their policy
+/// are fixed for the life of the process, and the executable cache above
+/// already keeps this runtime alive for it.
+static RETAINED_PM4_DEVICES: std::sync::Mutex<BTreeMap<usize, RetainedPm4Device>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The GPU device at `ordinal` and the CPU-agent kernarg pool, discovered on
+/// first use.
+fn retained_pm4_device(ordinal: usize) -> Result<(GpuDevice, KernargPool), String> {
+    let mut devices = RETAINED_PM4_DEVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = devices.get(&ordinal) {
+        return Ok((cached.device.clone(), cached.host_pool.clone()));
+    }
+    let runtime = Runtime::initialize(load_symbols().map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    let device = runtime
+        .select_gpu(GpuSelector::Ordinal(ordinal))
+        .map_err(|error| error.to_string())?;
+    let host_pool = KernargPool::discover(&device).map_err(|error| error.to_string())?;
+    devices.insert(
+        ordinal,
+        RetainedPm4Device {
+            device: device.clone(),
+            host_pool: host_pool.clone(),
+            kernarg_pools: Vec::new(),
+        },
+    );
+    Ok((device, host_pool))
+}
+
+/// [`retained_kernarg_pool`] for the device at `ordinal`, decided (and logged)
+/// once per distinct policy input rather than once per prepare.
+fn retained_pm4_kernarg_pool(
+    ordinal: usize,
+    device: &GpuDevice,
+    host_pool: &KernargPool,
+    entry_acquire: Gfx11EntryAcquirePolicy,
+) -> KernargPool {
+    let requested = hipfire_config::process_value("HIPFIRE_PM4_KERNARG_POOL");
+    let mut devices = RETAINED_PM4_DEVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = devices.get(&ordinal) {
+        if let Some((_, _, pool)) = cached
+            .kernarg_pools
+            .iter()
+            .find(|(policy, key, _)| *policy == entry_acquire && *key == requested)
+        {
+            return pool.clone();
+        }
+    }
+    let pool = retained_kernarg_pool(device, host_pool, entry_acquire);
+    if let Some(cached) = devices.get_mut(&ordinal) {
+        cached
+            .kernarg_pools
+            .push((entry_acquire, requested, pool.clone()));
+    }
+    pool
+}
+
 impl Pm4WaitPolicy {
     fn from_value(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
@@ -7082,11 +7158,7 @@ impl ReplayController {
             ));
         }
         self.refuse_effect_incomplete_window()?;
-        let runtime = Runtime::initialize(load_symbols().map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?;
-        let device = runtime
-            .select_gpu(GpuSelector::Ordinal(device_ordinal))
-            .map_err(|error| error.to_string())?;
+        let (device, pool) = retained_pm4_device(device_ordinal)?;
         let pm4_architecture = Pm4Architecture::from_device(&device)?;
         if dispatch_profile && pm4_architecture == Pm4Architecture::Gfx10 {
             return Err("per-dispatch PM4 profiling requires gfx11 or gfx12".to_owned());
@@ -7097,8 +7169,8 @@ impl ReplayController {
         let resource_limits_policy =
             gfx1151_resource_limits_policy(pm4_architecture, device.name());
         let entry_acquire_policy = gfx1151_entry_acquire_policy(pm4_architecture, device.name());
-        let pool = KernargPool::discover(&device).map_err(|error| error.to_string())?;
-        let kernarg_pool = retained_kernarg_pool(&device, &pool, entry_acquire_policy);
+        let kernarg_pool =
+            retained_pm4_kernarg_pool(device_ordinal, &device, &pool, entry_acquire_policy);
         let mut kernels = Vec::with_capacity(prefix);
         let mut symbols = Vec::with_capacity(prefix);
         for launch in self.recorded.iter().take(prefix) {
