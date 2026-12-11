@@ -4188,6 +4188,55 @@ fn gfx1151_entry_acquire_policy_from_value(
     }
 }
 
+/// The HSA executable of one code object on one device and the kernels resolved from it.
+struct RetainedPm4Executable {
+    executable: Executable,
+    kernels: BTreeMap<String, Kernel>,
+}
+
+/// Executables of the retained PM4 tapes, keyed by device ordinal and code-object digest, shared
+/// by every tape of the process (the AR body and each verify key). A prepare used to load every
+/// code object its tape names into a fresh executable: a Qwen4-35B-A3B verify key names 19 and
+/// spent about 7 ms of its close there, once per key. Kernel code is immutable, so one executable
+/// serves every tape that names it; a [`Kernel`] keeps its executable alive, and an entry lives
+/// for the process.
+static RETAINED_PM4_EXECUTABLES: std::sync::Mutex<
+    BTreeMap<(usize, CodeObjectId), RetainedPm4Executable>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// `symbol` (a `.kd` loader symbol) of `artifact` on the device at `ordinal`, from the shared
+/// executable cache: loaded and resolved on first use.
+fn retained_pm4_kernel(
+    device: &GpuDevice,
+    ordinal: usize,
+    artifact: &RecordedArtifact,
+    symbol: &str,
+) -> Result<Kernel, String> {
+    let mut cache = RETAINED_PM4_EXECUTABLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = match cache.entry((ordinal, artifact.id())) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let executable = Executable::load(device, artifact.image().clone())
+                .map_err(|error| format!("load {artifact}: {error}"))?;
+            entry.insert(RetainedPm4Executable {
+                executable,
+                kernels: BTreeMap::new(),
+            })
+        }
+    };
+    if let Some(kernel) = entry.kernels.get(symbol) {
+        return Ok(kernel.clone());
+    }
+    let kernel = entry
+        .executable
+        .kernel(symbol)
+        .map_err(|error| format!("resolve {symbol}: {error}"))?;
+    entry.kernels.insert(symbol.to_owned(), kernel.clone());
+    Ok(kernel)
+}
+
 /// Pool for retained PM4 kernarg segments.
 ///
 /// Default `vram`: a host-writable GPU-agent pool. Kernels whose prologue
@@ -7050,8 +7099,6 @@ impl ReplayController {
         let entry_acquire_policy = gfx1151_entry_acquire_policy(pm4_architecture, device.name());
         let pool = KernargPool::discover(&device).map_err(|error| error.to_string())?;
         let kernarg_pool = retained_kernarg_pool(&device, &pool, entry_acquire_policy);
-        let mut executables = BTreeMap::<CodeObjectId, Executable>::new();
-        let mut resolved = BTreeMap::<(CodeObjectId, String), Kernel>::new();
         let mut kernels = Vec::with_capacity(prefix);
         let mut kernargs = Vec::with_capacity(prefix);
         let mut geometries = Vec::with_capacity(prefix);
@@ -7066,21 +7113,8 @@ impl ReplayController {
                     launch.kernel
                 )
             })?;
-            let id = artifact.id();
-            if !executables.contains_key(&id) {
-                let executable = Executable::load(&device, artifact.image().clone())
-                    .map_err(|error| format!("load {artifact}: {error}"))?;
-                executables.insert(id, executable);
-            }
             let symbol = format!("{}.kd", launch.kernel);
-            let key = (id, symbol.clone());
-            if !resolved.contains_key(&key) {
-                let kernel = executables[&id]
-                    .kernel(&symbol)
-                    .map_err(|error| format!("resolve {symbol}: {error}"))?;
-                resolved.insert(key.clone(), kernel);
-            }
-            let kernel = resolved[&key].clone();
+            let kernel = retained_pm4_kernel(&device, device_ordinal, artifact, &symbol)?;
             let metadata = kernel.metadata();
             let mut kernarg = kernarg_pool
                 .allocate_for(metadata)

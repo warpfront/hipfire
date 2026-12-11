@@ -1,0 +1,3 @@
+### Retained PM4: tapes share their HSA executables
+
+- **Perf (host only): a retained PM4 prepare loads each code object once per process and device, not once per tape.** Every verify-tape key (rows x GDN ring half, 12-14 per request on a Qwen4-35B-A3B MTP load) loaded the 19 code objects its tape names into fresh HSA executables. Tapes now resolve their kernels from a process cache keyed by device ordinal and code-object digest. On an R9700 the prepare's load loop drops from about 7.4 ms to about 5.2 ms per key after the first. Tape contents are unchanged except the kernel code addresses, which point into the shared executables.
