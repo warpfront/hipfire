@@ -7051,10 +7051,19 @@ impl Qwen4MtpDrafter {
 
     /// The reverse of [`Self::promotion_parts`] for a lane record that
     /// continues live: its next row's head hidden becomes this drafter's.
+    /// A drafter that never ran a prefill holds no pending hidden yet: a load
+    /// whose first prompts all took a joint lane prefill (HIPF-892) continues
+    /// its first record here. The buffer takes the lane's shape;
+    /// `ensure_resources` keeps it and adds the rest of the request
+    /// resources at the next window.
     pub fn adopt_pending_hidden(&mut self, gpu: &mut Gpu, from: &GpuTensor) -> Result<(), String> {
-        let pending = self.pending_hidden.as_ref().ok_or_else(|| {
-            "Qwen4 MTP lane record: the drafter holds no request resources".to_string()
-        })?;
+        if self.pending_hidden.is_none() {
+            self.pending_hidden = Some(
+                gpu.zeros(&from.shape, from.dtype)
+                    .map_err(|error| format!("Qwen4 MTP pending hidden allocation: {error}"))?,
+            );
+        }
+        let pending = self.pending_hidden()?;
         if pending.byte_size() != from.byte_size() {
             return Err("Qwen4 MTP lane record: pending hidden size differs".to_string());
         }
