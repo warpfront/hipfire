@@ -27,6 +27,11 @@
 //!    launch the same kernels as the eager one (the recorded census), and a
 //!    replayed window must make zero body HIP launches.
 //!
+//! The poison byte depends on the ring half the verify writes, the region and the ring slot, so
+//! a tape bound to the wrong ring half leaves different bytes than eager. Control: with
+//! `HIPFIRE_LAB_PLANT_WRONG_HALF_TAPE=1` (lab builds) every half replays the other half's tape;
+//! the `walk` phase must then FAIL.
+//!
 //! Phases: `walk` (R = 2..=8, both ring halves, the above), `fault` (planted
 //! stale A8 scratch generation: the oracle must flag every planted window, a
 //! tape recorded from planted windows must not replay unflagged, and every
@@ -38,7 +43,8 @@
 //! Usage (with `HIPFIRE_QWEN4_VERIFY_TAPE_ROWS=2-8`):
 //! `qwen4_verify_key_oracle --model M.hfq [--prompt-file P.txt] [--out OUT.json]
 //! [--n-ctx 4096] [--windows 12] [--phase walk|fault|det|cross]
-//! [--dflash-layers 19,23,27,31,35] [--cross-first mtp|dflash]`.
+//! [--dflash-layers 19,23,27,31,35] [--cross-first mtp|dflash] [--uniform-poison]`.
+//! `--uniform-poison` restores the old half-blind uniform 0xA5 fill (gap demonstration only).
 //!
 //! `--dflash-layers` arms the DFlash2 layer capture (`Qwen4LayerCapture`): the verify windows
 //! are DFlash windows, and the digests of every poisoned region include the capture rows.
@@ -87,6 +93,7 @@ struct Args {
     dflash_layers: Vec<usize>,
     /// `cross` phase: the capture variant whose keys are built first.
     cross_first: String,
+    uniform_poison: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -99,6 +106,7 @@ fn parse_args() -> Result<Args, String> {
         phase: "walk".into(),
         dflash_layers: Vec::new(),
         cross_first: "mtp".into(),
+        uniform_poison: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -116,6 +124,7 @@ fn parse_args() -> Result<Args, String> {
                     .map(|layer| layer.trim().parse::<usize>().map_err(es))
                     .collect::<Result<_, _>>()?
             }
+            "--uniform-poison" => args.uniform_poison = true,
             "--cross-first" => args.cross_first = value("--cross-first")?,
             other => return Err(format!("unknown argument {other}")),
         }
@@ -144,6 +153,8 @@ struct Rig {
     p0: usize,
     cont: Vec<u32>,
     launch_log: Arc<Mutex<Vec<String>>>,
+    /// `--uniform-poison`: the old uniform 0xA5 fill (reproduces the half-blind gap).
+    uniform_poison: bool,
 }
 
 fn load(args: &Args) -> Result<(Gpu, Qwen4Bundle, Tokenizer), String> {
@@ -250,9 +261,60 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Poison byte of chunk `chunk` of region `name` for a verify that writes ring half `half`.
+/// Distinct per half, per region and per ring slot, so a replay that writes the wrong half
+/// (or lands a slot elsewhere) leaves different leftover bytes than the eager window instead of
+/// the same uniform fill.
+fn poison_byte(half: u8, name: &str, chunk: usize) -> u8 {
+    let tag = name
+        .bytes()
+        .fold(0x11u8, |h, b| h.wrapping_mul(31).wrapping_add(b));
+    0xA5u8
+        .wrapping_add(half.wrapping_mul(0x4B))
+        .wrapping_add((chunk as u8).wrapping_mul(0x1D))
+        ^ tag
+}
+
+/// Poison every region a `rows`-row verify writes. The capture-ring `.states` view (`rows`
+/// consecutive ring slots, the live slot of the other half included when it falls in the view)
+/// is filled slot by slot, every other region as one chunk; the pattern depends on the half
+/// the verify writes (`lab_next_verify_ring_half`), the region and the slot.
+fn poison_window(rig: &mut Rig, rows: usize) -> Result<(), String> {
+    let half = rig
+        .bundle
+        .state
+        .lab_next_verify_ring_half()
+        .ok_or("no capture ring: cannot pick a half-dependent poison")?;
+    rig.sync()?;
+    let uniform = rig.uniform_poison;
+    for (name, t) in rig.bundle.lab_window_regions(rows) {
+        let chunks = if name.ends_with(".states") { rows } else { 1 };
+        let per = t.numel() / chunks;
+        if per * chunks != t.numel() {
+            return Err(format!(
+                "poison {name}: {} elems not split in {chunks}",
+                t.numel()
+            ));
+        }
+        for chunk in 0..chunks {
+            let view = t.sub_offset(chunk * per, per);
+            let byte = if uniform {
+                0xA5
+            } else {
+                poison_byte(half, &name, chunk)
+            };
+            rig.gpu
+                .hip
+                .memset(&view.buf, i32::from(byte), view.byte_size())
+                .map_err(|e| format!("poison {name}[{chunk}]: {e}"))?;
+        }
+    }
+    rig.sync()
+}
+
 fn run_window(rig: &mut Rig, scratch: &mut dyn SpecScratch, block: &[u32]) -> Result<Out, String> {
     let rows = block.len();
-    rig.bundle.lab_window_poison(&mut rig.gpu, rows, 0xA5)?;
+    poison_window(rig, rows)?;
     rig.launch_log
         .lock()
         .map_err(|_| "launch log poisoned")?
@@ -833,6 +895,7 @@ fn run() -> Result<bool, String> {
         prompt,
         cont: Vec::new(),
         launch_log: Arc::new(Mutex::new(Vec::new())),
+        uniform_poison: args.uniform_poison,
     };
     rig.bundle
         .lab_pause_verify_keys(false)

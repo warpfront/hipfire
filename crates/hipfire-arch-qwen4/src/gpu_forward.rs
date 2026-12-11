@@ -11778,13 +11778,16 @@ pub(crate) static PLANT_WRONG_HALF_TAPE: std::sync::atomic::AtomicBool =
 
 fn plant_wrong_half_tape() -> bool {
     #[cfg(test)]
-    {
-        PLANT_WRONG_HALF_TAPE.load(std::sync::atomic::Ordering::SeqCst)
+    if PLANT_WRONG_HALF_TAPE.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
     }
-    #[cfg(not(test))]
-    {
-        false
+    // Lab builds: the verify-key oracle example plants the same fault from its environment
+    // (`rdna_compute::retained_keys` then serves each half from the other half's key).
+    #[cfg(feature = "lab")]
+    if hipfire_config::developer_bool("HIPFIRE_LAB_PLANT_WRONG_HALF_TAPE", false) {
+        return true;
     }
+    false
 }
 
 /// A retained-tape controller parked off `Gpu::replay`.

@@ -351,6 +351,7 @@ developer_callsite	*	HIPFIRE_LAB_MTP_ROUNDS_PROBE_DIR#developer_var=map_err
 developer_callsite	*	HIPFIRE_LAB_MTP_ROUNDS_PROBE_MAX#developer_var=ok.and_then.unwrap_or(usize::MAX)
 developer_callsite	*	HIPFIRE_LAB_MTP_ROUNDS_PROBE_REPS#developer_var=ok.and_then.unwrap_or(0)
 developer_callsite	*	HIPFIRE_LAB_MTP_STALE_FILL#developer_var=ok
+developer_callsite	*	HIPFIRE_LAB_PLANT_WRONG_HALF_TAPE#developer_bool=false
 developer_callsite	*	HIPFIRE_LANE_ADMIT_COALESCE_MS#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_LAUNCH_DUMP#developer_var=ok.and_then.unwrap_or(0)
 developer_callsite	*	HIPFIRE_LDS_EPI_DIRECT#developer_var=as_deref.==Ok("1")

@@ -220,9 +220,26 @@ impl RetainedKeys {
     }
 
     fn find(&self, rows: usize, identity: usize, capture: &CaptureKind) -> Option<usize> {
-        self.keys
-            .iter()
-            .position(|key| key.rows == rows && key.identity == identity && key.capture == *capture)
+        let own = self.keys.iter().position(|key| {
+            key.rows == rows && key.identity == identity && key.capture == *capture
+        })?;
+        // Lab control of the verify-key oracle: once both halves of this shape hold a prepared
+        // tape, serve each half from the other half's tape (a wrong-half replay). Recording
+        // still binds each half to its own slot, so only the replays are planted.
+        #[cfg(feature = "lab")]
+        if self.keys[own].prepared
+            && hipfire_config::developer_bool("HIPFIRE_LAB_PLANT_WRONG_HALF_TAPE", false)
+        {
+            if let Some(other) = self.keys.iter().position(|key| {
+                key.rows == rows
+                    && key.identity != identity
+                    && key.capture == *capture
+                    && key.prepared
+            }) {
+                return Some(other);
+            }
+        }
+        Some(own)
     }
 
     fn admits_shape(&self, gpu: &Gpu, rows: usize) -> bool {
