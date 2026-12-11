@@ -1,0 +1,12 @@
+{
+  "schema": "pm.selector_receipt.v1",
+  "constant": "Q8G_TRUNK_MIN_M",
+  "value": 2048,
+  "covers": true,
+  "arch": "gfx1201",
+  "card": "R9700 (standalone cold-cache hipModule sweep, >= 320 MiB rotating copies; hipGraph per-launch times)",
+  "summary": "Q8G256 decode copies of the Qwen4-35B-A3B Q8_0 trunk projections vs the Q8_0 kernels they replace (gemv_q8_0 at one row, gemv_q8_0_fast_r<R> past it), same int8 codes and f16 scales. Best tile per (shape, rows): [8192, 2048] 34.2 us vs 74.7 at 1 row (2.18x), 1.24-1.71x at 2..8 rows; [4096, 2048] 20.2 vs 60.5 at 1 row (2.99x, two weight rows per wave; one per wave runs 58.6), 1.23-1.46x at 2..8; [2048, 4096] 19.7 vs 50.7 at 1 row (2.57x), 1.14-1.47x at 2..8 (the chunked x path from two rows). Every trunk weight is at least 2048 rows tall; the shorter K = 2048 weights (router 256, selector 1, shared gate / up 512) keep their one-row-per-wave tile under Q8G_MAX_ROWS's receipt.",
+  "records": [
+    {"path": "receipts/selectors/evidence/q8g_trunk_tile.txt", "sha256": "26c0d57ef8dde066804dd782a23112d3fcf0266dd97ad1c07ed0dd9ca92212e4"}
+  ]
+}

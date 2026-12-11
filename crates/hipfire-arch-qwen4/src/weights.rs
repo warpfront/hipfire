@@ -3484,6 +3484,65 @@ impl Qwen4Weights {
         }))
     }
 
+    /// Regroup every layer's resident Q8_0 trunk projections ([`q8_trunk_regroup_refs`]) to
+    /// Q8G256 in place ([`Gpu::repack_q8_0_q8g256`]: the same f16 scales and int8 codes in the same
+    /// byte count, written into the weight's own allocation; an owned weight is swapped and freed).
+    /// Decode and the few-row verify then read them through `gemv_q8g_rows`, prefill through
+    /// `gemm_q8g256_wmma` (bitwise the Q8_0 WMMA GEMM); no second copy is kept.
+    ///
+    /// Checked first, all or nothing: every named weight must be exactly one resident Q8_0 of a
+    /// shape the Q8G256 rows GEMV serves, otherwise nothing changes and `Ok(0)` is returned. An
+    /// error once regrouping started is an `Err`. Returns the number of regrouped weights.
+    pub fn regroup_q8_trunk_q8g256(&mut self, gpu: &mut Gpu) -> Result<usize, String> {
+        let names: Vec<String> = self
+            .layer_refs
+            .iter()
+            .flat_map(|layer| {
+                q8_trunk_regroup_refs(layer)
+                    .into_iter()
+                    .map(|r| r.name.clone())
+            })
+            .collect();
+        let mut plan = Vec::with_capacity(names.len());
+        for name in &names {
+            let mut resident = self
+                .taken_by_name
+                .get(name)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&slot| matches!(self.taken[slot].handle, WeightHandle::Resident(_)));
+            let (Some(slot), None) = (resident.next(), resident.next()) else {
+                return Ok(0);
+            };
+            let WeightHandle::Resident(tensor) = &self.taken[slot].handle else {
+                return Ok(0);
+            };
+            let [m, k] = self.taken[slot].projection.logical_shape[..] else {
+                return Ok(0);
+            };
+            if tensor.dtype != DType::Q8_0
+                || !Gpu::gemv_q8g_rows_admits(m, k, 1)
+                || plan.iter().any(|&(planned, _, _)| planned == slot)
+            {
+                return Ok(0);
+            }
+            plan.push((slot, m, k));
+        }
+        for &(slot, m, k) in &plan {
+            let copy = match &self.taken[slot].handle {
+                WeightHandle::Resident(tensor) => {
+                    gpu.repack_q8_0_q8g256(tensor, m, k).map_err(|error| {
+                        format!("{}: Q8G256 regroup: {error:?}", self.taken[slot].key.name)
+                    })?
+                }
+                WeightHandle::Alias(_) => unreachable!("planned slots are resident"),
+            };
+            replace_resident(gpu, &mut self.taken[slot], Replacement::Tensor(copy))?;
+        }
+        Ok(plan.len())
+    }
+
     /// Replace the resident BF16 HC mixer weights named by a verified `.hc8`
     /// sidecar (`hipfire_runtime::hc8_sidecar`) with their E4M3 payloads.
     ///
@@ -3959,6 +4018,16 @@ impl ReplaceOps for GpuReplace<'_> {
             .map_err(|error| error.to_string())?;
         copy.dtype = DType::HC8E4M3Row;
         Ok(copy)
+    }
+}
+
+/// The Q8_0 trunk projections [`Qwen4Weights::regroup_q8_trunk_q8g256`] regroups in `layer`:
+/// GDN `in_proj_qkv`, `in_proj_z` and `out_proj`, or QSA `q_proj` and `o_proj`.
+pub(crate) fn q8_trunk_regroup_refs(layer: &Qwen4LayerWeights) -> Vec<&TensorRef> {
+    match (&layer.gdn, &layer.attention) {
+        (Some(gdn), _) => vec![&gdn.qkv, &gdn.z, &gdn.output],
+        (None, Some(qsa)) => vec![&qsa.q, &qsa.output],
+        (None, None) => Vec::new(),
     }
 }
 
@@ -9223,6 +9292,50 @@ mod moe_35b_manifest_tests {
     fn executable_profile_admission_accepts_the_35b_profile() {
         let (config, _) = manifest();
         admit_executable_profile(&config).expect("35B is an executable production profile");
+    }
+
+    /// The weights the in-place Q8G256 regroup takes: per GDN layer `in_proj_qkv`
+    /// `[8192, 2048]`, `in_proj_z` `[4096, 2048]` and `out_proj` `[2048, 4096]`; per QSA layer
+    /// `q_proj` `[8192, 2048]` and `o_proj` `[2048, 4096]`; 30 GDN and 10 QSA layers.
+    #[test]
+    fn the_q8_trunk_regroup_takes_the_wide_gdn_and_qsa_projections() {
+        let (config, _manifest) = manifest();
+        let layers = build_layer_refs(&config).expect("35B layer references");
+        let refs: Vec<_> = layers.iter().flat_map(q8_trunk_regroup_refs).collect();
+        assert_eq!(refs.len(), 30 * 3 + 10 * 2);
+        let shapes = |suffix: &str| -> Vec<Vec<usize>> {
+            refs.iter()
+                .filter(|r| r.name.ends_with(suffix))
+                .map(|r| r.shape.clone())
+                .collect()
+        };
+        assert_eq!(
+            shapes("linear_attn.in_proj_qkv.weight"),
+            vec![vec![8192, 2048]; 30]
+        );
+        assert_eq!(
+            shapes("linear_attn.in_proj_z.weight"),
+            vec![vec![4096, 2048]; 30]
+        );
+        assert_eq!(
+            shapes("linear_attn.out_proj.weight"),
+            vec![vec![2048, 4096]; 30]
+        );
+        assert_eq!(
+            shapes("self_attn.q_proj.weight"),
+            vec![vec![8192, 2048]; 10]
+        );
+        assert_eq!(
+            shapes("self_attn.o_proj.weight"),
+            vec![vec![2048, 4096]; 10]
+        );
+        for r in &refs {
+            assert!(
+                rdna_compute::Gpu::gemv_q8g_rows_admits(r.shape[0], r.shape[1], 1),
+                "{}",
+                r.name
+            );
+        }
     }
 
     /// The reserve census charges the Q8_0 decode copies of exactly the tensors the forward

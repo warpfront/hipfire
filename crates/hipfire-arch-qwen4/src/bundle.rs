@@ -1404,6 +1404,33 @@ impl Qwen4Bundle {
     /// Apply the pending hc8 sidecar, if any.  A refusal (payload digest,
     /// weight pre-check) is logged and leaves the BF16 weights; a failure
     /// after replacement started is an error.
+    /// Regroup the Q8_0 trunk projections to Q8G256 in place where
+    /// [`crate::gpu_forward::qwen4_trunk_q8g_regroup`] admits this load (before the forward
+    /// resources, which bind the weights' allocations). One line when it acts.
+    fn apply_q8_trunk_regroup(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
+        let single_scope =
+            *self.weights.band_scope() == crate::weights::Qwen4BandScope::single(&self.config);
+        if !crate::gpu_forward::qwen4_trunk_q8g_regroup(
+            &self.config,
+            &gpu.arch_caps,
+            single_scope,
+            gpu.flags.q8_batched_legacy,
+        ) {
+            return Ok(());
+        }
+        let regrouped = self
+            .weights
+            .regroup_q8_trunk_q8g256(gpu)
+            .map_err(BundleError::Forward)?;
+        if regrouped > 0 {
+            eprintln!(
+                "  qwen4 Q8 trunk: {regrouped} projections regrouped to Q8G256 in place (decode \
+                 gemv_q8g_rows, prefill gemm_q8g256_wmma)"
+            );
+        }
+        Ok(())
+    }
+
     fn apply_pending_hc8_sidecar(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
         let Some(sidecar) = self.hc8_sidecar.take() else {
             return Ok(());
@@ -1953,6 +1980,7 @@ impl Qwen4Bundle {
         .map_err(|error| BundleError::Forward(error.to_string()))?;
         let overlay_route = self.apply_pending_trunk_overlay(gpu)?;
         self.apply_pending_hc8_sidecar(gpu)?;
+        self.apply_q8_trunk_regroup(gpu)?;
         #[cfg(target_os = "linux")]
         if let Some(prepared) = &mut npu_prepared {
             prepared.set_overlay_route(overlay_route);
@@ -8198,6 +8226,7 @@ impl Qwen4Bundle {
         // The overlay and requantization the ordinary attach applies before the forward is built.
         let _overlay_route = self.apply_pending_trunk_overlay(gpu)?;
         self.apply_pending_hc8_sidecar(gpu)?;
+        self.apply_q8_trunk_regroup(gpu)?;
         self.weights
             .requant_from_env(gpu)
             .map_err(BundleError::Forward)?;

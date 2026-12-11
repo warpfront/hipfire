@@ -1568,6 +1568,28 @@ pub(crate) fn qwen4_decode_q8_copies(
     }
 }
 
+/// Whether a load of `config` on `caps` regroups its Q8_0 trunk projections to Q8G256 in place
+/// ([`crate::weights::Qwen4Weights::regroup_q8_trunk_q8g256`]): decode and the few-row verify then
+/// read them through `gemv_q8g_rows` instead of the byte-load `gemv_q8_0` (2.2-3x per launch at one
+/// row on gfx1201, receipts/selectors/q8g_trunk_tile.json) and prefill through
+/// `gemm_q8g256_wmma`, bitwise the `gemm_q8_0_wmma` the Q8_0 weight takes, with no second copy.
+/// The Qwen4-35B-A3B on exact gfx1201 over a whole single-scope model, no expert-parallel load,
+/// with the Q8 F16 prefill declared ([`q8_trunk_prefill_wmma_declared`]) and the scalar Q8 legacy
+/// GEMM not forced (`q8_batched_legacy`: the regrouped layout has no scalar prefill GEMM).
+pub(crate) fn qwen4_trunk_q8g_regroup(
+    config: &Qwen4Config,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    single_scope: bool,
+    q8_batched_legacy: bool,
+) -> bool {
+    caps.is_gfx1201()
+        && config.profile.is_moe_35b()
+        && single_scope
+        && !q8_batched_legacy
+        && q8_trunk_prefill_wmma_declared(config)
+        && !hipfire_config::topology::qwen4_ep().is_ok_and(|ep| ep >= 2)
+}
+
 /// The BF16 sources of one MoE trunk layer's decode copies, in `decode_q8` slot order (attn HC
 /// down / up, mlp HC down / up, shared gate / up / down, router, selector); `None` for a layer
 /// without an MoE FFN.
@@ -25551,6 +25573,51 @@ mod moe_35b_forward_tests {
     fn config_35b() -> Qwen4Config {
         Qwen4Config::from_nested_json(include_str!("../tests/fixtures/qwen4_35b_a3b_config.json"))
             .expect("35B fixture admits")
+    }
+
+    /// The in-place Q8G256 regroup of the Q8_0 trunk ([`qwen4_trunk_q8g_regroup`]): the 35B on
+    /// exact gfx1201 over a whole single-scope model with the Q8 F16 prefill declared, never on
+    /// another arch, for Flash-Next, for a pipeline band, or under the scalar Q8 legacy opt-out
+    /// (the regrouped weight has no scalar prefill GEMM).
+    #[test]
+    fn the_q8_trunk_regroup_is_the_35b_on_gfx1201_only() {
+        use rdna_compute::arch_caps::ArchCaps;
+        use rdna_compute::feature_flags::FeatureFlags;
+        let caps =
+            |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
+        let config = config_35b();
+        assert!(qwen4_trunk_q8g_regroup(
+            &config,
+            &caps("gfx1201"),
+            true,
+            false
+        ));
+        assert!(!qwen4_trunk_q8g_regroup(
+            &config,
+            &caps("gfx1201"),
+            false,
+            false
+        ));
+        assert!(!qwen4_trunk_q8g_regroup(
+            &config,
+            &caps("gfx1201"),
+            true,
+            true
+        ));
+        for arch in ["gfx1151", "gfx1100", "gfx1200", "gfx942"] {
+            assert!(
+                !qwen4_trunk_q8g_regroup(&config, &caps(arch), true, false),
+                "{arch}"
+            );
+        }
+        let flash_next = compact_test_config();
+        assert!(!flash_next.profile.is_moe_35b());
+        assert!(!qwen4_trunk_q8g_regroup(
+            &flash_next,
+            &caps("gfx1201"),
+            true,
+            false
+        ));
     }
 
     /// The sealed fixed-shape grouped route is declared for Flash-Next exactly as before and

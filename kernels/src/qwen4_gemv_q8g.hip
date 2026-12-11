@@ -59,9 +59,10 @@ static __device__ __forceinline__ void q8g_dot(
 #pragma unroll
         for (int r = 0; r < R; ++r) a0[o][r] = a1[o][r] = a2[o][r] = a3[o][r] = 0.0f;
     }
-    if constexpr (PIN && R > 3) {
-        // More than three activation rows: the whole-row x of the unrolled record loop spills the
-        // register file (the compiler issues every x load of every record up front). The rows go
+    if constexpr (PIN && R > (G >= 16 ? 1 : 3)) {
+        // More than three activation rows (more than one at K = 4096, sixteen records): the
+        // whole-row x of the unrolled record loop spills the register file (the compiler issues
+        // every x load of every record up front). The rows go
         // through in chunks of three instead: the lane's weights are dequantized once per record, each
         // chunk re-reads its x rows, and an empty asm on the chunk's accumulators keeps the next
         // chunk's loads below its FMAs, so one chunk of x is live at a time. Every (o, r) chain sees
@@ -284,6 +285,9 @@ Q8G_ROWS_ALL(2, 1)
 Q8G_ROWS_ALL(2, 2)
 Q8G_ROWS_ALL(8, 1)
 Q8G_ROWS_ALL(8, 2)
+// K = 4096 (the Qwen4-35B-A3B GDN and QSA output projections, decode copies of Q8_0 sources).
+Q8G_ROWS_ALL(16, 1)
+Q8G_ROWS_ALL(16, 2)
 #undef Q8G_K4_ALL
 #undef Q8G_ROWS_ALL
 #undef Q8G_ROWS
@@ -433,5 +437,28 @@ extern "C" __global__ void quantize_bf16_q8g256(
     for (int i = 0; i < 32; ++i) {
         const int q = d == 0.0f ? 0 : max(-127, min(127, (int)rintf(v[i] / d)));
         rec[(blk & 7) * 32 + i] = (unsigned char)(q + 128);
+    }
+}
+
+// Regroup a row-major Q8_0 [rows, K] weight (K % 256 == 0; per 32 elements an f16 scale then 32
+// int8 codes, 34 bytes) to Q8G256, one thread per 32-element block: the same scales and codes
+// (u = q + 128), so the copy holds exactly the source's values.
+extern "C" __global__ void repack_q8_0_q8g256(
+    const unsigned char* __restrict__ w,
+    unsigned char* __restrict__ out,
+    int blocks,
+    int blocks_per_row
+) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= blocks) return;
+    const unsigned char* src = w + (size_t)b * 34;
+    const int row = b / blocks_per_row;
+    const int blk = b - row * blocks_per_row;
+    unsigned char* rec = out + ((size_t)row * (blocks_per_row >> 3) + (blk >> 3)) * Q8G_REC;
+    rec[256 + 2 * (blk & 7)] = src[0];
+    rec[256 + 2 * (blk & 7) + 1] = src[1];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        rec[(blk & 7) * 32 + i] = (unsigned char)((int)(signed char)src[2 + i] + 128);
     }
 }
