@@ -1161,6 +1161,7 @@ mod tests {
     use super::*;
     use crate::lane_exec::LaneRoute;
     use crate::mesh_lane_protocol::{LaneWindowKey, SamplingMode};
+    use hipfire_runtime::batch_exact::RequestClass;
     use hipfire_runtime::slot_batch::RequestEpoch;
 
     fn key() -> LaneWindowKey {
@@ -1189,6 +1190,7 @@ mod tests {
             native_depth: 0,
             catch_up: None,
             sampling: SamplingMode::Greedy,
+            request_class: RequestClass::Greedy,
             eos: Some(2),
             remaining: 100,
             budget: 0,
@@ -1925,6 +1927,7 @@ mod tests {
                 context_left: 99,
                 forced,
                 sampling: SamplingMode::Greedy,
+                request_class: RequestClass::Greedy,
             };
             let start = self.root.plan_window(None, &[req], &budgets()).unwrap();
             let plan = start.lanes[0].clone();

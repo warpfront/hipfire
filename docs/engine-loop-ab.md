@@ -260,6 +260,7 @@ still hold it after its bench returned.
   "workloads": ["stateless", "multiturn"],
   "runs": 3,
   "arms": [["legacy", "noslots"], ["engine", "batch"], ["legacy", "batch"]],
+  "ack_exact_greedy": false,
   "ref": ["legacy", "noslots"],
   "target": ["legacy", "batch"],
   "tol_pct": 2.0,
@@ -271,6 +272,21 @@ still hold it after its bench returned.
   (`noslots`, `batch` = the `serve.vmm_batch` route, fn-lanes on Qwen4, or
   `slots`). Each arm is one bench process, `--workload both` unless
   `workloads` names one. Defaults: legacy and engine on `noslots`.
+
+- `ack_exact_greedy` (required when `arms` includes `["engine", "batch"]`):
+  declares whether Greedy requests are row-exact for every phase this load
+  can run. Each bench capture records the continuous-batch fields from only
+  the first daemon `loaded` frame; later `loaded` frames in that capture are
+  not recorded, and separate captures produce separate group acknowledgements.
+  A missing `continuous_batch_exact_greedy`, a non-boolean exactness flag,
+  a route/load mismatch or differing group acknowledgements fails `engine-batch` only;
+  `engine-noslots` and `legacy-batch` are not checked. Outside `lane_drift`,
+  an engine-batch C1 mismatch fails regardless of this key or cached-prefix
+  reuse. On `lane_drift`, an exact-true load makes every C1 != CN and every
+  mismatch with `ref` fail at every k; exact-false keeps the bounded lane
+  drift. A follow-up whose earlier turn drifted keeps the HIPF-931
+  per-request exemption and still counts against the drift bound.
+
 - `args`: extra bench arguments, e.g. `--spec mtp` for a spec route.
   `--runs`, `--concurrency`, `--backend`, `--workload` and `-j` are set by the
   harness.
@@ -457,10 +473,11 @@ rows; legacy fn-lanes are not row-exact by default):
   a multi-turn follow-up prefills cold, and a cold prefill is not token-exact
   with a reused prefix (Qwen4 AR mq4-xts, halo: 75 of 96 follow-ups at k=2/4
   differ from k=1, every stateless request and first turn is equal, HIPF-472).
-  An engine that keeps each conversation's prefix passes it. Exempt
-  (`c1_ne_cn_exempt`, with the reason): an earlier turn of the same
-  conversation reused a shared prefix at k>1 that k=1 ran cold (Loki HIPF-597 N1).
-  Both cells must be valid; a failure in another cell does not affect the exemption.
+  Non-batch engine arms may exempt (`c1_ne_cn_exempt`, with the reason) an
+  earlier turn of the same conversation reused a shared prefix at k>1 that
+  k=1 ran cold (Loki HIPF-597 N1). `engine-batch` never gets this prefix-reuse
+  exemption. Both cells must be valid; a failure in another cell does not
+  affect the exemption.
   Without a validated k=1 cell, C1 parity is unexercised for that workload.
 - **G-tok:** tokens and ids equal the `ref` arm's request with the same
   `cached_tokens`, at the same k first, else at another k. A request whose

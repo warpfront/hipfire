@@ -79,6 +79,7 @@ use crate::weights::{
 };
 use hip_bridge::{HipRuntime, PinnedHostBuffer};
 use hipfire_dispatch::pipeline::DraftHeadRequestState;
+use hipfire_runtime::batch_exact::RequestClass;
 use hipfire_runtime::ngram_mod::NgramModConfig;
 use hipfire_runtime::slot_batch::RequestEpoch;
 use rdna_compute::expert_capabilities::{self, ExpertQt, Route};
@@ -991,14 +992,20 @@ pub struct LaneSampling {
     /// The singleton's request seed (`request_seed_for`); the lane RNG starts
     /// where `reset_cpu_sampler_rng(seed)` leaves the sampler state (0 -> 1).
     pub seed: u32,
-    /// The request carried an explicit seed (the wire `seed`). A seeded sampled lane
-    /// keeps the row-exact groups (batch-invariant only under
-    /// `HIPFIRE_QWEN4_LANE_ROW_EXACT=seeded`, or at C1); an unseeded one
-    /// may take the wide verify pass (`HIPFIRE_QWEN4_EP_SAMPLED_WIDE_VERIFY`).
+    /// The request carried an explicit seed (wire `seed`). This client class
+    /// stays separate from wide-verify eligibility.
     pub seeded: bool,
 }
 
 impl LaneSampling {
+    /// The client's sampled request class, independent of wide-verify eligibility.
+    pub(crate) fn request_class(&self) -> RequestClass {
+        if self.seeded {
+            RequestClass::SeededSampled
+        } else {
+            RequestClass::UnseededSampled
+        }
+    }
     /// The lane RNG's initial xorshift32 state (never 0).
     pub(crate) fn initial_rng(&self) -> u32 {
         if self.seed == 0 {
@@ -1039,6 +1046,8 @@ pub struct LaneHost {
     /// `Some`: every token this lane commits is a host draw ([`LaneSampling`]);
     /// `None`: greedy device argmax. Cleared by admission and release.
     pub sampling: Option<LaneSampling>,
+    /// The client sampling class, independent of sampler ownership.
+    pub(crate) request_class: RequestClass,
     /// The lane's xorshift32 sampler state (`0` while `sampling` is `None`).
     pub rng: u32,
     /// `min_tokens` lane: the window accept never stops at EOS (the root
@@ -1053,6 +1062,7 @@ impl LaneHost {
     /// [`LaneSampling::initial_rng`].
     pub(crate) fn sample_with(&mut self, sampling: LaneSampling) {
         self.rng = sampling.initial_rng();
+        self.request_class = sampling.request_class();
         self.sampling = Some(sampling);
     }
 }
@@ -1496,6 +1506,7 @@ fn placeholder_host(slot: usize) -> LaneHost {
         status: LaneStatus::Prefilling,
         stamp: 0,
         sampling: None,
+        request_class: RequestClass::Greedy,
         rng: 0,
         ignore_eos: false,
     }
@@ -1700,6 +1711,7 @@ impl<C: LaneCell> LaneTable<C> {
             status,
             stamp: self.next_stamp,
             sampling: None,
+            request_class: RequestClass::Greedy,
             rng: 0,
             ignore_eos: false,
         };
@@ -5274,6 +5286,7 @@ mod lane_sampling_tests {
             status: LaneStatus::Prefilling,
             stamp: 0,
             sampling,
+            request_class: sampling.map_or(RequestClass::Greedy, |s| s.request_class()),
             rng: sampling.map_or(0, |s| s.initial_rng()),
             ignore_eos: false,
         }
@@ -5447,7 +5460,10 @@ mod lane_sampling_tests {
                 ..Default::default()
             };
             let mut host = host_with(None);
-            host.sample_with(crate::mtp_spec::naive_promoted_sampling(&cfg));
+            host.sample_with(crate::mtp_spec::naive_promoted_sampling(
+                &cfg,
+                s.request_class(),
+            ));
             let mut scratch = SampleScratch::new();
             let mut got = Vec::new();
             for i in ran..total {

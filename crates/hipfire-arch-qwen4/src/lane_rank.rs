@@ -64,6 +64,7 @@ use crate::mesh_rank_copy::{
 };
 use crate::mtp_lanes::{lane_call, PendingWindow};
 use crate::mtp_spec::{draft_accept_estimate, DRAFT_ACCEPT_MAX, MTP_ROW_WORTH};
+use hipfire_runtime::batch_exact::RequestClass;
 use hipfire_runtime::ngram_mod::NgramModConfig;
 use hipfire_runtime::slot_batch::RequestEpoch;
 use hipfire_runtime::spec::GreedyAccept;
@@ -998,6 +999,28 @@ pub(crate) fn plan_and_draft(
     result
 }
 
+fn lane_request(
+    host: &crate::lane::LaneHost,
+    epoch: RequestEpoch,
+    budget: usize,
+    forced: Option<Vec<u32>>,
+) -> LaneRequest {
+    let left = forced.as_ref().map_or(0, Vec::len).max(budget + 1);
+    LaneRequest {
+        wide_verify: false,
+        epoch,
+        remaining: left,
+        context_left: left,
+        forced,
+        sampling: if host.sampling.is_some() {
+            SamplingMode::NaiveSampled
+        } else {
+            SamplingMode::Greedy
+        },
+        request_class: host.request_class,
+    }
+}
+
 fn plan_and_draft_with(
     bundle: &mut Qwen4Bundle,
     gpu: &mut Gpu,
@@ -1007,8 +1030,7 @@ fn plan_and_draft_with(
     forced: &[(RequestEpoch, Vec<u32>)],
     external: &[(RequestEpoch, Vec<u32>)],
 ) -> Result<Vec<LaneDraft>, String> {
-    let mut order: Vec<(usize, RequestEpoch, usize, SamplingMode)> =
-        Vec::with_capacity(requests.len());
+    let mut order = Vec::with_capacity(requests.len());
     for (epoch, budget) in requests {
         let lane = store
             .lane(epoch)
@@ -1022,37 +1044,18 @@ fn plan_and_draft_with(
         if lane.host.pending_seed.is_none() {
             return Err(format!("draft_step: lane {epoch:?} has no pending seed"));
         }
-        let sampling = if lane.host.sampling.is_some() {
-            SamplingMode::NaiveSampled
-        } else {
-            SamplingMode::Greedy
-        };
-        order.push((lane.host.slot, *epoch, *budget, sampling));
+        let forced = forced
+            .iter()
+            .find(|(e, _)| e == epoch)
+            .map(|(_, tokens)| tokens.clone());
+        order.push((
+            lane.host.slot,
+            lane_request(&lane.host, *epoch, *budget, forced),
+        ));
     }
     // The plan's decode rows keep slot order: so does the sealed verify.
-    order.sort_by_key(|&(slot, ..)| slot);
-    // `budget` is the driver's draft allowance (tokens left and context
-    // already folded in): `budget + 1` tokens and positions remain.
-    let lane_requests: Vec<LaneRequest> = order
-        .iter()
-        .map(|&(_, epoch, budget, sampling)| {
-            let forced = forced
-                .iter()
-                .find(|(e, _)| *e == epoch)
-                .map(|(_, tokens)| tokens.clone());
-            // A forced advance verifies its own `n` rows (`n` tokens and
-            // positions remain at least).
-            let left = forced.as_ref().map_or(0, Vec::len).max(budget + 1);
-            LaneRequest {
-                wide_verify: false,
-                epoch,
-                remaining: left,
-                context_left: left,
-                forced,
-                sampling,
-            }
-        })
-        .collect();
+    order.sort_by_key(|(slot, _)| *slot);
+    let lane_requests: Vec<LaneRequest> = order.into_iter().map(|(_, request)| request).collect();
     let copy = store.copy();
     let verify_rows = store.verify_rows_per_lane();
     let budgets = WindowBudgets {
@@ -1255,7 +1258,25 @@ mod tests {
                 context_left: budget + 1,
                 forced: None,
                 sampling: SamplingMode::Greedy,
+                request_class: RequestClass::Greedy,
             }
+        }
+
+        fn plan_verify(
+            &mut self,
+            requests: &[LaneRequest],
+            lab: LabRoutes,
+        ) -> (WindowStart, VerifyPlan) {
+            let b = budgets(lab);
+            let start = self.root.plan_window(None, requests, &b).unwrap();
+            let ready = self.rank.begin_window(&start);
+            self.root.collect_ready(&[ready]).unwrap();
+            while let Some(round) = self.root.next_draft_round().unwrap() {
+                let r = self.rank.run_draft_round(&round).unwrap();
+                self.root.collect_draft(&round, &[r]).unwrap();
+            }
+            let plan = self.root.seal_verify().unwrap();
+            (start, plan)
         }
 
         /// One whole step; returns the plan, the output and the evidence
@@ -1266,15 +1287,7 @@ mod tests {
             lab: LabRoutes,
             interval: ControllerInterval,
         ) -> (WindowStart, StepOutput, MergedCostEvidence) {
-            let b = budgets(lab);
-            let start = self.root.plan_window(None, requests, &b).unwrap();
-            let ready = self.rank.begin_window(&start);
-            self.root.collect_ready(&[ready]).unwrap();
-            while let Some(round) = self.root.next_draft_round().unwrap() {
-                let r = self.rank.run_draft_round(&round).unwrap();
-                self.root.collect_draft(&round, &[r]).unwrap();
-            }
-            let plan = self.root.seal_verify().unwrap();
+            let (start, plan) = self.plan_verify(requests, lab);
             let v = self.rank.run_verify(&plan).unwrap();
             self.root.collect_verify(&[v]).unwrap();
             let decision = self.root.decide_commit(&mut GreedyRule).unwrap();
@@ -1286,6 +1299,70 @@ mod tests {
             let merged = self.root.merge_evidence(&[ev], interval).unwrap();
             self.root.settle_evidence(Some(&merged)).unwrap();
             (start, out, merged)
+        }
+    }
+
+    fn class_host(
+        tag: u64,
+        request_class: RequestClass,
+        sampling: Option<crate::lane::LaneSampling>,
+    ) -> crate::lane::LaneHost {
+        crate::lane::LaneHost {
+            epoch: epoch(tag),
+            slot: 0,
+            prompt: vec![1],
+            prefilled: 1,
+            generated: vec![2],
+            pending_seed: Some(3),
+            status: LaneStatus::Decoding,
+            stamp: tag,
+            sampling,
+            request_class,
+            rng: 1,
+            ignore_eos: false,
+        }
+    }
+
+    #[test]
+    fn ar_and_window_plan_creation_preserve_client_class() {
+        use hipfire_runtime::mesh_family::LanePick;
+
+        for (request_class, pick) in [
+            (RequestClass::SeededSampled, LanePick::SeededLogits),
+            (RequestClass::UnseededSampled, LanePick::SampledLogits),
+        ] {
+            let ar_host = class_host(1, pick.class(), None);
+            let ar_request = lane_request(&ar_host, epoch(1), 0, None);
+            assert_eq!(ar_request.request_class, request_class);
+            assert_eq!(ar_request.sampling, SamplingMode::Greedy);
+            let mut ar = Single::new(false);
+            ar.admit(1, None, None);
+            let (ar_start, ar_plan) = ar.plan_verify(&[ar_request], LabRoutes::Floor);
+            assert_eq!(ar_start.lanes[0].request_class, request_class);
+            if request_class == RequestClass::UnseededSampled {
+                assert!(!ar_plan.lanes[0].exact);
+            }
+
+            let sampler = crate::lane::LaneSampling {
+                temperature: 0.8,
+                top_p: 1.0,
+                top_k: None,
+                min_p: None,
+                seed: 7,
+                seeded: request_class == RequestClass::SeededSampled,
+            };
+            let window_host = class_host(2, sampler.request_class(), Some(sampler));
+            let window_request = lane_request(&window_host, epoch(2), 0, None);
+            assert_eq!(window_request.request_class, request_class);
+            assert_eq!(window_request.sampling, SamplingMode::NaiveSampled);
+            let mut window = Single::new(false);
+            window.admit(2, None, Some(K));
+            let (window_start, window_plan) =
+                window.plan_verify(&[window_request], LabRoutes::Floor);
+            assert_eq!(window_start.lanes[0].request_class, request_class);
+            if request_class == RequestClass::UnseededSampled {
+                assert!(!window_plan.lanes[0].exact);
+            }
         }
     }
 

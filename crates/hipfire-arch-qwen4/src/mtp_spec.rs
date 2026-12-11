@@ -24,6 +24,7 @@ use crate::mtp_gpu::{
 #[cfg(any(test, feature = "reference-parity"))]
 use crate::reference_mtp::{MtpError, Qwen4MtpState};
 use crate::state::Qwen4StateSnapshot;
+use hipfire_runtime::batch_exact::RequestClass;
 use hipfire_runtime::device_mesh::DimKind;
 use hipfire_runtime::multi_gpu::executor::MeshRoute;
 use hipfire_runtime::multi_gpu::Gpus;
@@ -5564,17 +5565,19 @@ impl Qwen4MtpDrafter {
 }
 
 /// A naive sampled request's lane sampler at its promotion: `seed` is the AR
-/// sampler RNG state its next draw takes, so the lane continues the stream.
-/// `seeded` keeps the lane in the row-exact class (a promoted lane is
-/// single-card, where it changes nothing).
-pub(crate) fn naive_promoted_sampling(cfg: &SpecRequestConfig) -> crate::lane::LaneSampling {
+/// sampler RNG state its next draw takes; `request_class` preserves the client
+/// seed class separately from sampler ownership and wide eligibility.
+pub(crate) fn naive_promoted_sampling(
+    cfg: &SpecRequestConfig,
+    request_class: RequestClass,
+) -> crate::lane::LaneSampling {
     crate::lane::LaneSampling {
         temperature: cfg.temp,
         top_p: cfg.top_p,
         top_k: cfg.top_k,
         min_p: (cfg.min_p > 0.0).then_some(cfg.min_p),
         seed: hipfire_runtime::llama::sampler_rng_snapshot(),
-        seeded: true,
+        seeded: request_class == RequestClass::SeededSampled,
     }
 }
 
@@ -5742,14 +5745,17 @@ impl Qwen4MtpDrafter {
     /// the AR sampler RNG state its next draw takes (the process-wide stream
     /// the naive verify draws from). `None`: greedy. `Err`: a Leviathan
     /// request, whose stream no lane continues.
-    pub fn naive_lane_sampling(&self) -> Result<Option<crate::lane::LaneSampling>, String> {
+    pub fn naive_lane_sampling(
+        &self,
+        request_class: RequestClass,
+    ) -> Result<Option<crate::lane::LaneSampling>, String> {
         let Some(state) = self.sampled.as_ref() else {
             return Ok(None);
         };
         if !state.naive {
             return Err("a sampled window lane needs the naive sampled verify".into());
         }
-        Ok(Some(naive_promoted_sampling(&self.request)))
+        Ok(Some(naive_promoted_sampling(&self.request, request_class)))
     }
 
     /// The configured request carries a non-neutral repeat / presence /
@@ -11906,6 +11912,21 @@ mod tests {
         drafter.ngram_active = true;
         let pool = drafter.refuse_unsupported_under_pp().unwrap_err();
         assert!(pool.contains("n-gram"), "{pool}");
+    }
+    #[test]
+    fn naive_promoted_sampling_keeps_the_client_seed_class() {
+        let cfg = SpecRequestConfig {
+            temp: 0.8,
+            ..SpecRequestConfig::default()
+        };
+        for (request_class, seeded) in [
+            (RequestClass::SeededSampled, true),
+            (RequestClass::UnseededSampled, false),
+        ] {
+            let sampling = naive_promoted_sampling(&cfg, request_class);
+            assert_eq!(sampling.seeded, seeded);
+            assert_eq!(sampling.request_class(), request_class);
+        }
     }
     use crate::reference_mtp::MtpQsaGeometry;
     use hipfire_runtime::spec_sampling::sample_residual;

@@ -6,10 +6,14 @@
     "max_seq": 16384,
     "mtp_mode": "on"
   },
+  "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off"
+  },
   "max_tokens": 64,
   "spec_noise": true,
   "expect_engine": true,
   "conc": {
+    "ack_exact_greedy": false,
     "k": "1,2,4",
     "workloads": ["stateless", "multiturn"],
     "runs": 3,

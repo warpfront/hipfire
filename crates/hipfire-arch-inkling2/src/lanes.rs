@@ -33,6 +33,7 @@ use crate::gpu_prefill::{
     prefill_supported,
 };
 use hipfire_config::LaneRowExact;
+use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
 use hipfire_runtime::mesh_family::{DecodeOut, LanePick, LaneTransferError, MeshLanes};
 use hipfire_runtime::multi_gpu::executor::Result;
 use hipfire_runtime::multi_gpu::Gpus;
@@ -82,27 +83,12 @@ fn lane_is_parkable(lane: &Lane) -> bool {
     lane.tag.is_none() && lane.state.decode_health() != DecodeHealth::Quarantined
 }
 
-/// [`Inkling2Bundle::engine_lanes_exact`] of staged lanes: whether every
-/// request admitted to the lanes runs the exact one-row forward.
-fn lanes_exact(mixed: bool, sampled: bool, exact: LaneRowExact) -> bool {
-    !mixed || exact == LaneRowExact::GreedySeeded || (exact == LaneRowExact::Greedy && !sampled)
-}
-
-/// Whether `pick` must stay on the one-row exact path under `mode`.
-fn row_is_exact(mode: LaneRowExact, pick: LanePick) -> bool {
-    match mode {
-        LaneRowExact::Off => false,
-        LaneRowExact::Greedy => pick != LanePick::SampledLogits,
-        LaneRowExact::GreedySeeded => true,
-    }
-}
-
 /// Indices into `rows` that can share a batched multi-lane forward.
 fn shared_row_indices(mode: LaneRowExact, picks: &[LanePick]) -> Vec<usize> {
     picks
         .iter()
         .enumerate()
-        .filter_map(|(i, &pick)| (!row_is_exact(mode, pick)).then_some(i))
+        .filter_map(|(i, &pick)| (!class_row_exact(mode, pick.class())).then_some(i))
         .collect()
 }
 
@@ -264,14 +250,12 @@ impl Inkling2Bundle {
         self.gpu_state.as_ref()?.lanes.as_ref().map(|l| l.sampled)
     }
 
-    /// Whether all requests admitted to the staged lanes use the exact one-row
-    /// decode; `None` without lanes.
-    pub fn engine_lanes_exact(&self) -> Option<bool> {
-        self.gpu_state
-            .as_ref()?
-            .lanes
-            .as_ref()
-            .map(|l| lanes_exact(l.mixed, l.sampled, l.exact))
+    /// The `serve.batch_exact` ack of the staged lanes; `None` without lanes.
+    pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
+        let l = self.gpu_state.as_ref()?.lanes.as_ref()?;
+        Some(ExactAck::of(l.sampled, row_budget, |phase, rows, class| {
+            decode_lane_row_exact(l.mixed, l.exact, phase, rows, class)
+        }))
     }
 
     fn staged(&self) -> Option<&Inkling2Lanes> {
@@ -453,7 +437,7 @@ impl MeshLanes for Inkling2Bundle {
                             })
                             .map(DecodeOut::Top1)
                     }
-                    LanePick::GreedyLogits | LanePick::SampledLogits => {
+                    LanePick::GreedyLogits | LanePick::SeededLogits | LanePick::SampledLogits => {
                         forward_decode_gpu(self, gpu, token, position).map(DecodeOut::Logits)
                     }
                 };
@@ -487,38 +471,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lanes_exact_matches_mixed_sampled_and_mode() {
-        for sampled in [false, true] {
-            for mode in [
-                LaneRowExact::Off,
-                LaneRowExact::Greedy,
-                LaneRowExact::GreedySeeded,
-            ] {
-                assert!(lanes_exact(false, sampled, mode));
-            }
-        }
-        assert!(!lanes_exact(true, false, LaneRowExact::Off));
-        assert!(!lanes_exact(true, true, LaneRowExact::Off));
-        assert!(lanes_exact(true, false, LaneRowExact::Greedy));
-        assert!(!lanes_exact(true, true, LaneRowExact::Greedy));
-        assert!(lanes_exact(true, false, LaneRowExact::GreedySeeded));
-        assert!(lanes_exact(true, true, LaneRowExact::GreedySeeded));
-    }
-
-    #[test]
     fn shared_row_indices_honors_batch_exact_mode() {
         let picks = [
             LanePick::Top1,
             LanePick::GreedyLogits,
+            LanePick::SeededLogits,
             LanePick::SampledLogits,
             LanePick::Top1,
         ];
         assert_eq!(
             shared_row_indices(LaneRowExact::Off, &picks),
-            vec![0, 1, 2, 3]
+            vec![0, 1, 2, 3, 4]
         );
-        assert_eq!(shared_row_indices(LaneRowExact::Greedy, &picks), vec![2]);
-        assert!(shared_row_indices(LaneRowExact::GreedySeeded, &picks).is_empty());
+        assert_eq!(shared_row_indices(LaneRowExact::Greedy, &picks), vec![2, 3]);
+        // Unseeded sampled rows have no reference: they share the forward.
+        assert_eq!(
+            shared_row_indices(LaneRowExact::GreedySeeded, &picks),
+            vec![3]
+        );
     }
 
     #[test]

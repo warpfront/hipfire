@@ -19,6 +19,7 @@ pub mod arch;
 pub mod arch_mapping;
 pub mod arch_model;
 pub mod arch_spec;
+pub mod batch_exact;
 pub mod batch_sampler;
 pub mod bf16_loader;
 pub mod cache_plan;

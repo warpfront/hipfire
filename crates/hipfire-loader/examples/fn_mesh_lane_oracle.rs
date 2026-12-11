@@ -2929,6 +2929,7 @@ fn drive_mtp_inner(
                 context_left: max_seq.saturating_sub(position),
                 forced: None,
                 sampling: SamplingMode::Greedy,
+                request_class: hipfire_runtime::batch_exact::RequestClass::Greedy,
             });
         }
         let started = Instant::now();
