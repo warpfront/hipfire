@@ -89,7 +89,8 @@ fn tiles_are_bit_identical_to_the_64x64_kernel() {
         return;
     }
     // (m, k, n): tileable, M tails, N tails (down to n = 1), K = 128 .. 5120.
-    let shapes: [(usize, usize, usize); 9] = [
+    // The last four: the Qwen4-35B trunk at a 1147-row prompt (GDN qkv / z / out, QSA q+gate).
+    let shapes: [(usize, usize, usize); 13] = [
         (576, 2560, 512),
         (5120, 2560, 512),
         (2560, 5120, 300),
@@ -99,6 +100,10 @@ fn tiles_are_bit_identical_to_the_64x64_kernel() {
         (64, 128, 1),
         (130, 640, 129),
         (7000, 1280, 1023),
+        (8192, 2048, 1147),
+        (4096, 2048, 1147),
+        (2048, 4096, 1147),
+        (1024, 2048, 1147),
     ];
     for (i, &(m, k, n)) in shapes.iter().enumerate() {
         let mut rng = Rng(0x1100_71e5 + i as u64);

@@ -1333,7 +1333,13 @@ fn project_rotated(
                     rows,
                 )
             {
-                gpu.gemm_q8_0_mmq_4w_gfx1151(weight.buf, x, output, weight.m, weight.k, rows)
+                // The tiled gfx11 W8A8 kernels (64x128 at these widths) are bitwise the 64x64
+                // kernel (`tests/gemm_q8_0_mmq_gfx11_tiles.rs`); they need a 4-byte aligned base.
+                if gpu.q8_mmq_gfx11_supported(weight.k, weight.buf.buf.as_ptr()) {
+                    gpu.gemm_q8_0_mmq_gfx11_batched(weight.buf, x, output, weight.m, weight.k, rows)
+                } else {
+                    gpu.gemm_q8_0_mmq_4w_gfx1151(weight.buf, x, output, weight.m, weight.k, rows)
+                }
             } else {
                 gpu.gemm_q8_0_batched_chunked(weight.buf, x, output, weight.m, weight.k, rows)
             }
