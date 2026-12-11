@@ -2666,7 +2666,10 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "gated_delta_step_gate_norm128_q8_lanes_fuse",
                 "gated_delta_conv_params_bf16_f32_rows_lanes",
                 "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
-                "gated_delta_gate_bf16_f32_rows_lanes"
+                "gated_delta_gate_bf16_f32_rows_lanes",
+                "gated_delta_rollback_lanes_f32",
+                "gated_delta_rollback_lanes_q8",
+                "gated_delta_rollback_lanes_q8ef"
             ]
         );
         // Exact-gfx1151 multi-lane QSA decode prologue, pool and select (HIPFIRE_QWEN4_QSA_LANES;
@@ -4262,7 +4265,10 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "gated_delta_step_gate_norm128_q8_lanes_fuse",
                 "gated_delta_conv_params_bf16_f32_rows_lanes",
                 "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
-                "gated_delta_gate_bf16_f32_rows_lanes"
+                "gated_delta_gate_bf16_f32_rows_lanes",
+                "gated_delta_rollback_lanes_f32",
+                "gated_delta_rollback_lanes_q8",
+                "gated_delta_rollback_lanes_q8ef"
             ]
         );
         // Exact-gfx1201 multi-lane fn-lanes QSA decode core (off unless HIPFIRE_QWEN4_QSA_LANES=1; qsa_core_lanes.rs qsa_core_lanes).
@@ -15921,6 +15927,9 @@ mod tests {
                     "gated_delta_conv_params_bf16_f32_lanes",
                     "gated_delta_conv_params_bf16_f32_rows_lanes",
                     "gated_delta_gate_bf16_f32_rows_lanes",
+                    "gated_delta_rollback_lanes_f32",
+                    "gated_delta_rollback_lanes_q8",
+                    "gated_delta_rollback_lanes_q8ef",
                     "gated_delta_step_gate_norm128_f32_lanes",
                     "gated_delta_step_gate_norm128_q8_lanes",
                     "gated_delta_step_gate_norm128_q8_lanes_fuse",
