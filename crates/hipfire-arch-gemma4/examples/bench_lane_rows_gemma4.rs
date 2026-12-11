@@ -30,6 +30,7 @@ use hipfire_arch_gemma4::forward_batch;
 use hipfire_arch_gemma4::gemma4::{Gemma4State, Gemma4Weights};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::llama::KvCache;
+use hipfire_runtime::mesh_family::EpochHead;
 use rdna_compute::DType;
 use std::time::Instant;
 
@@ -119,7 +120,10 @@ fn main() {
     for &n in &rows {
         let positions: Vec<usize> = (0..n).map(|r| pos + 37 * r).collect();
         let tokens: Vec<u32> = (0..n as u32).map(|r| token + r).collect();
-        let mut top1 = Vec::new();
+        let logits = gpu
+            .zeros(&[n * cfg.vocab_size], DType::F32)
+            .expect("lane logits");
+        let top1 = gpu.zeros(&[n], DType::F32).expect("lane argmax");
         let mut step = |gpu: &mut rdna_compute::Gpu| {
             forward_lane_rows(
                 &cfg,
@@ -133,12 +137,18 @@ fn main() {
                     positions: &positions,
                     active_mask: (1u64 << n) - 1,
                     row_lanes: None,
+                    head: Some(EpochHead {
+                        logits: &logits,
+                        top1: Some(&top1),
+                    }),
                 },
                 None,
-                Some(&mut top1),
+                None,
                 None,
             )
             .unwrap();
+            // The engine reads the picks back after every lane epoch.
+            gpu.download_raw_bytes(&top1).unwrap();
         };
         let ms = time(&mut gpu, &mut step);
         println!(
@@ -174,6 +184,7 @@ fn main() {
                     positions: &positions,
                     active_mask: u64::MAX >> (64 - n),
                     row_lanes: Some(&row_lanes),
+                    head: None,
                 },
                 Some(&verify_rows),
                 Some(&mut picks),

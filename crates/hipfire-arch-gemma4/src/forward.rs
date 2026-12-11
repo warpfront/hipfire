@@ -897,16 +897,20 @@ pub struct LaneRows<'a> {
     pub positions: &'a [usize],
     pub active_mask: u64,
     pub row_lanes: Option<&'a [usize]>,
+    /// The per-row head of rows without `hidden_out`: row `r`'s soft-capped
+    /// logits at `r * vocab` of `logits`, its argmax at `r` of `top1`.
+    pub head: Option<hipfire_runtime::mesh_family::EpochHead<'a>>,
 }
 
-/// One forward over `tokens.len()` engine-lane rows (weights read once):
-/// each row's argmax (`argmax_out`) and/or soft-capped logits row
-/// (`logits_out`, `[rows, vocab]`). With `hidden_out` (`[rows, dim]`) each
-/// row's post-norm hidden lands there and the rows share one batched head,
-/// as a speculative verify's do ([`forward_batch_spec`]). The resident
-/// state's position is not touched. A row is not bit-identical to the
-/// one-row decode of the same lane (batched GEMMs; grouped MoE past
-/// `LANE_ROW_MOE_MAX` rows).
+/// One forward over `tokens.len()` engine-lane rows (weights read once).
+/// Without `hidden_out` each row takes the one-row decode's head into
+/// [`LaneRows::head`]. With `hidden_out` (`[rows, dim]`) each row's
+/// post-norm hidden lands there and the rows share one batched head, as a
+/// speculative verify's do ([`forward_batch_spec`]): each row's argmax
+/// (`argmax_out`) and/or soft-capped logits row (`logits_out`,
+/// `[rows, vocab]`). The resident state's position is not touched. A row is
+/// not bit-identical to the one-row decode of the same lane (batched GEMMs;
+/// grouped MoE past `LANE_ROW_MOE_MAX` rows).
 #[allow(clippy::too_many_arguments)]
 pub fn forward_lane_rows(
     cfg: &Gemma4Config,
@@ -1210,18 +1214,20 @@ fn forward_rows(
         // Lane rows take the one-row decode's head per row (its gemv, not the
         // batched/per-row-download head below): 2.4 ms a row instead of 7.6
         // on halo 26B-A4B (HIPF-545), and the argmax stays on the device.
+        let out = lanes
+            .and_then(|l| l.head)
+            .ok_or("gemma4 lane rows without hidden rows take a head")?;
         let vocab = cfg.vocab_size;
-        let logits_b = bufs.alloc(b * vocab, "lane_logits")?;
         let lm_head = weights.lm_head.dispatch_ref();
         let geo = Geometry::eager(cfg);
-        let rows: Vec<_> = (0..b)
+        let rows = (0..b)
             .map(|i| {
-                (
+                Ok((
                     x.sub_offset(i * dim, dim),
-                    logits_b.sub_offset(i * vocab, vocab),
-                )
+                    out.logits.try_sub_offset(i * vocab, vocab)?,
+                ))
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         let mut head_steps = Vec::with_capacity(3 * b);
         for (x_row, logits_row) in &rows {
             head(
@@ -1235,25 +1241,9 @@ fn forward_rows(
             );
         }
         execute_steps(gpu, &ctx, &head_steps).map_err(|e| format!("gemma4 lane head: {e}"))?;
-        if let Some(out) = per_pos_argmax_out {
-            let idx = bufs.alloc(b, "lane_argmax")?;
-            gpu.argmax_f32_batched(&logits_b, &idx, vocab, b)
+        if let Some(top1) = out.top1 {
+            gpu.argmax_f32_batched(out.logits, top1, vocab, b)
                 .map_err(|e| format!("gemma4 lane argmax: {e:?}"))?;
-            let bytes = gpu
-                .download_raw_bytes(&idx)
-                .map_err(|e| format!("gemma4 lane argmax dtoh: {e:?}"))?;
-            out.clear();
-            out.extend(
-                bytes[..4 * b]
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-            );
-        }
-        if let Some(out) = per_pos_logits_out {
-            *out = gpu
-                .download_f32(&logits_b)
-                .map_err(|e| format!("gemma4 lane logits dtoh: {e:?}"))?;
-            out.truncate(b * vocab);
         }
         return Ok(());
     }

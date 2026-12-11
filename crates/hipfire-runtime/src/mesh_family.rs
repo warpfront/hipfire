@@ -104,7 +104,8 @@ pub struct EpochHead<'a> {
     pub top1: Option<&'a GpuTensor>,
 }
 
-/// One epoch a family binds: rows at the family's position on `route`.
+/// One epoch a family binds: rows at the family's position on `route`, or,
+/// with `lanes`, each row in its own lane at its own position.
 pub struct EpochInput<'a> {
     pub tokens: &'a [u32],
     pub route: MeshRoute,
@@ -116,6 +117,43 @@ pub struct EpochInput<'a> {
     pub device_token: Option<&'a GpuTensor>,
     /// Transport epochs of the band boundaries, in logical band order.
     pub edge_epochs: Vec<u64>,
+    /// `Some`: a lane epoch of [`crate::lane_store`] (the resident state is
+    /// not touched); `None`: an epoch on the resident state, a prompt chunk,
+    /// a decode row or a singleton verify block as `route` says.
+    pub lanes: Option<LaneRows<'a>>,
+}
+
+/// How a family runs the rows of a lane epoch ([`LaneRows::recipe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochRecipe {
+    /// One shared forward over all rows (the weights are read once), with
+    /// the family's lane-row kernel choices. Rows may drift from the
+    /// singleton's (`serve.batch_exact`).
+    LaneRows,
+    /// Rows of the row-exact class: the family runs a per-request singleton
+    /// sub-program for each row in order, on that row's lane, so every row
+    /// is byte-equal to the singleton's row. A family whose layers are not
+    /// all batch-exact runs its whole decode program per row; a family can
+    /// batch only its byte-identical super-ops.
+    ExactLaneRows,
+}
+
+/// The rows of a lane epoch ([`EpochInput::lanes`]). The family owns the
+/// lanes' state ([`crate::lane_store::LaneStateFamily`]) and addresses lane
+/// `l` by its index. The head writes row `r`'s logits at `r * vocab` of
+/// [`EpochHead::logits`] and its argmax at `r` of [`EpochHead::top1`].
+#[derive(Clone, Copy)]
+pub struct LaneRows<'a> {
+    pub recipe: EpochRecipe,
+    /// The position of each row in its lane.
+    pub positions: &'a [usize],
+    /// `None`: row `r` is lane `r` in a tile padded to the highest lane in
+    /// `active_mask` (arena lanes, [`crate::lane_store::LaneBackingPolicy::ArenaCopy`]).
+    /// `Some`: the lane of each row.
+    pub row_slot: Option<&'a [usize]>,
+    /// The live rows of a padded tile: the other rows run the GEMMs on a
+    /// placeholder token but neither write nor attend. All rows otherwise.
+    pub active_mask: u64,
 }
 
 /// What a model family supplies to the engine loop.
@@ -690,6 +728,7 @@ impl MeshRunner {
             head: None,
             device_token: None,
             edge_epochs: edge_epochs(gpus)?,
+            lanes: None,
         };
         let result = family.with_bindings(input, &mut |bindings| gpus.reset_mesh(bindings, &epoch));
         match &result {
@@ -756,6 +795,7 @@ impl MeshRunner {
             head,
             device_token,
             edge_epochs: edge_epochs(gpus)?,
+            lanes: None,
         };
         // A submission may enqueue work and then fail before its ticket exists.
         self.unsettled = true;
