@@ -1,0 +1,25 @@
+MTP_WINDOW_COST_GFX1201_35B (hipfire-arch-qwen4/src/mtp_spec.rs): window-cost prior of the Qwen4-35B-A3B native MTP
+drafter on exact gfx1201, in units of one interleaved-route emitted token.
+
+card: Radeon AI PRO R9700 (gfx1201, eGPU). model: qwen4-35b-a3b.mq4-xts-rtn-sym. daemon direct (stdin protocol), load
+{max_seq 4096, kv_mode q8, dflash off}, HIPFIRE_SPECULATION=mtp, HIPFIRE_MTP_PHASE_TIMING=1 (per-window synced phases),
+greedy 480-token generates; build = this branch with EP_A8_NT1_MAX_ROWS = 512.
+
+Warm-up: three generates (refrigerator / lighthouse / ISO-8601 parser) record every verify tape key (rows 2..=8, both
+GDN ring halves, two calibration recordings each), then one AR bench_decode, then the five measured generates
+(segments 3..7: refrigerator, lighthouse, parser, refrigerator, lighthouse). Recordings excluded: no window in the
+measured segments records a tape.
+
+Batched windows, median window_us per draft count K (n windows), plus the median inter-window gap (0.09 ms):
+  K=1 n56  14.97 ms   K=2 n544 14.83 ms   K=3 n80 18.67 ms   K=4 n46 20.45 ms   K=5 n61 21.94 ms   K=6 n47 24.58 ms
+  K=7: no batched K=7 window was chosen in any segment; extrapolated from the K=4..6 slope (+2.4 ms per draft) to ~27.4 ms.
+Interleaved route: sum(window_us) / sum(emitted) over every interleaved window of the segments + gap = 11.31 ms
+  (one single-row target forward ~10.4 ms plus one draft step ~0.85 ms per emitted token).
+
+Ratios (window + gap) / 11.31:
+  [1.0, 1.33, 1.32, 1.66, 1.82, 1.95, 2.18, 2.42]
+The three measured segments 3..5 alone give [1.0, 1.34, 1.32, 1.66, 1.79, 1.95, 2.21] (unit 11.24 ms).
+gfx1151 Flash-Next table for comparison: [1.0, 1.7, 1.87, 2.25, 2.55, 2.75, 3.0, 3.6].
+
+Unperturbed reference on the same card (Redline ledger gpu_span_ns, retained tapes): single-row decode 8.95 ms,
+verify rows 2..7: 10.25 / 11.08 / 12.41 / 13.05 / 13.87 / 15.66 ms.
