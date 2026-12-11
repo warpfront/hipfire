@@ -261,7 +261,7 @@ extern "C" __global__ void gated_delta_step_gate_norm128_q8_lanes_fuse(
 // capture ring, the per-lane chain
 //   copy_d2d projection -> capture.inputs
 //   gated_delta_conv_params_batched  (gated_delta_conv_bf16_f32_batched_k4)
-//   gated_delta_step_batched         (..._persistent256_capture_q8)
+//   gated_delta_step_batched         (F32 capture on gfx1151, Q8 capture on gfx1201)
 // as one launch per kernel for every lane. The gate that follows is row
 // independent: gated_delta_gate_bf16_f32_rows_lanes runs the same head body per
 // lane (the lanes' row scratch need not be adjacent: AR lanes of the same step
@@ -390,6 +390,35 @@ extern "C" __global__ void gated_delta_step_halves_state128_persistent256_captur
         lanes.beta[l], lanes.state[l], lanes.output[l], lanes.ring[l], lanes.rows[l], qkv_width,
         key_heads, value_heads, key_dim, value_dim, query_scale, lanes.frame[l]);
 }
+
+struct GdnStepRowsLanesF32 {
+    const float* projection[GDN_LANES_MAX];
+    const float* gate[GDN_LANES_MAX];
+    const float* beta[GDN_LANES_MAX];
+    float* state[GDN_LANES_MAX];
+    float* output[GDN_LANES_MAX];
+    float* ring[GDN_LANES_MAX];
+    int rows[GDN_LANES_MAX];
+};
+
+// F32 capture twin: the same persistent capture body as the singleton, with
+// each block selecting its lane's tables from blockIdx.z. F32 has no frame.
+__launch_bounds__(256)
+extern "C" __global__ void gated_delta_step_halves_state128_persistent256_capture_f32_lanes(
+    int qkv_width,
+    int key_heads,
+    int value_heads,
+    int key_dim,
+    int value_dim,
+    float query_scale,
+    GdnStepRowsLanesF32 lanes) {
+    const int l = (int)blockIdx.z;
+    gated_delta_step_persistent256_body<true>(
+        lanes.projection[l], lanes.gate[l], lanes.beta[l], lanes.state[l],
+        lanes.output[l], lanes.ring[l], lanes.rows[l], qkv_width, key_heads,
+        value_heads, key_dim, value_dim, query_scale);
+}
+
 
 struct GdnGateRowsLanes {
     // The lane's recurrent output rows, z rows and gdn output rows

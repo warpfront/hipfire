@@ -4,14 +4,14 @@
 
 //! Byte-exactness oracle of the multi-lane Flash-Next GDN VERIFY core
 //! (`gated_delta_core_lanes_rows`: `gated_delta_conv_params_bf16_f32_rows_lanes`
-//! + `gated_delta_step_halves_state128_persistent256_capture_q8_lanes` + the
-//! incumbent batched gate over all rows, three launches for up to 8 lanes of
-//! 2..=8 rows each) against the per-lane chain `layer_ops.rs`
-//! `execute_gated_delta_net_hc_impl` issues for one lane under the armed capture
-//! ring: `copy_d2d(projection -> capture.inputs)`,
-//! `gated_delta_conv_params_batched`, `gated_delta_step_batched` (with the
-//! ring), `gated_delta_gate_batched[_rotate]`. The reference lanes are built
-//! from the very same `GdnCoreRowsLane` arguments the candidate takes.
+//! + format-selected F32/Q8 capture lanes step + the incumbent batched gate
+//! over all rows, three launches for up to 8 lanes of 2..=8 rows each) against
+//! the per-lane chain `layer_ops.rs` `execute_gated_delta_net_hc_impl` issues
+//! for one lane under the armed capture ring: `copy_d2d(projection ->
+//! capture.inputs)`, `gated_delta_conv_params_batched`,
+//! `gated_delta_step_batched` (with the ring),
+//! `gated_delta_gate_batched[_rotate]`. The reference lanes are built from the
+//! very same `GdnCoreRowsLane` arguments the candidate takes.
 //!
 //! The groups are the interpreter's: lanes with one row are AR lanes (the
 //! per-row branch: `gated_delta_conv_params` + `gated_delta_step_gated`; two or
@@ -28,21 +28,22 @@
 //! steps) and is reported as `per_lane_steps`.
 //!
 //! One synthetic Flash-Next GDN layer: key heads 16, value heads 48, head dim
-//! 128 (q|k|v conv channels 10240, history 3 x 10240 F32, Q8 slot 48 x 128 x
-//! 132 B). Lanes share the conv weight, `a_log`, `dt_bias` and gated-norm weight,
-//! live in ONE packed row scratch per tensor (lane segments in `seg_order`),
-//! and own a history, a capture ring of two halves of `RING_ROWS` Q8 slots
-//! (live slot in one half, a verify writes slot `rows - 1` of the OTHER half and
-//! then commits it live, as `Qwen4State` does), capture `inputs` and capture
-//! `recurrence` (`[rows*qkv | rows*48 | rows*48]`).
+//! 128 (q|k|v conv channels 10240, history 3 x 10240 F32, F32 slot 48 x 128 x
+//! 128 F32 or Q8 slot 48 x 128 x 132 B). Lanes share the conv weight, `a_log`,
+//! `dt_bias` and gated-norm weight, live in ONE packed row scratch per tensor
+//! (lane segments in `seg_order`), and own a history, a capture ring of two
+//! halves of `RING_ROWS` state slots (live slot in one half, a verify writes
+//! slot `rows - 1` of the OTHER half and then commits it live, as `Qwen4State`
+//! does), capture `inputs` and capture `recurrence`
+//! (`[rows*qkv | rows*48 | rows*48]`).
 //!
 //! Per case: N lanes, rows per lane and step from a pattern (`all1`, `all2`,
 //! `all8`, `ragged` 1..=8, `mixed` AR lanes among verify lanes, `verify_ragged`
 //! 2..=8), `--steps` carried steps (state, ring halves and positions advance
 //! exactly as the arch crate commits them, every step has fresh random inputs),
-//! ragged positions (`position % 3` cursors, Q8 frames up to near `u32::MAX`), and
-//! three orderings: the lanes TABLE order, the packed memory order of the lane
-//! segments, and the order of the per-lane reference launches.
+//! ragged positions (`position % 3` cursors, Q8 frames up to near `u32::MAX`),
+//! and three orderings: the lanes TABLE order, the packed memory order of the
+//! lane segments, and the order of the per-lane reference launches.
 //!
 //! Compared as BYTES, per step: every shared scratch (projection, convolution
 //! output of AR lanes, a, b, gate / beta scratch, recurrent output, z, gdn
@@ -53,12 +54,13 @@
 //! arm's ring is also checked for writes outside the one slot a lane may write.
 //!
 //! Also: launch counts (per-lane chain = 3 kernels + 1 device copy per verify
-//! lane, 2 per AR lane; grouped = 3 per verify set, 1 per AR set under FUSE, else
-//! 2), negative controls the oracle MUST detect (two lanes' capture rings
+//! lane, 2 per AR lane; grouped = 3 per verify set, 1 per AR set under FUSE,
+//! else 2), negative controls the oracle MUST detect (two lanes' capture rings
 //! swapped, two lanes' live slots swapped, one lane's Q8 frame off by one, one
-//! lane's convolution cursor off by one, one lane's rows claimed one short, an AR
-//! lane's frame off by one), admission probes (flags included), and a timing arm
-//! (N = 8 lanes, rows 2..4 by default, `--reps` replays with event timing).
+//! lane's convolution cursor off by one, one lane's rows claimed one short, an
+//! AR lane's Q8 frame off by one), admission probes (flags included), and a
+//! timing arm (N = 8 lanes, rows 2..4 by default, `--reps` replays with event
+//! timing).
 //!
 //! `cargo run --release -p rdna-compute --features lab --example
 //!    gdn_lanes_rows_oracle -- [--out DIR] [--steps S] [--lanes 1,2,3,8]
@@ -74,7 +76,7 @@
 //! PASS|FAIL` line and a JSON summary (stdout, and `DIR/summary.json` with
 //! `--out`). Exit 0 = PASS, 1 = a mismatch / undetected control / wrong launch
 //! count / wrong admission, 2 = the GPU cannot run the route (needs exact
-//! gfx1201).
+//! gfx1151 F32 or gfx1201 Q8).
 
 use hip_bridge::memory_effects;
 use rdna_compute::tensor_ops::{
@@ -100,6 +102,53 @@ const SLOT: usize = NV * HD * (HD + 4);
 /// Rows one capture ring half holds (one more than a verify may use, so the
 /// probes can form a 9-row lane).
 const RING_ROWS: usize = GDN_CORE_LANE_ROWS + 1;
+
+const F32_SLOT_ELEMENTS: usize = NV * HD * HD;
+const F32_SLOT_BYTES: usize = F32_SLOT_ELEMENTS * 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateMode {
+    Q8,
+    F32,
+}
+
+impl StateMode {
+    fn format(self) -> GdnStateFormat {
+        match self {
+            Self::Q8 => GdnStateFormat::Q8,
+            Self::F32 => GdnStateFormat::F32,
+        }
+    }
+
+    fn slot_elements(self) -> usize {
+        match self {
+            Self::Q8 => SLOT,
+            Self::F32 => F32_SLOT_ELEMENTS,
+        }
+    }
+
+    fn slot_bytes(self) -> usize {
+        match self {
+            Self::Q8 => SLOT,
+            Self::F32 => F32_SLOT_BYTES,
+        }
+    }
+
+    fn is_raw(self) -> bool {
+        self == Self::Q8
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Q8 => "q8",
+            Self::F32 => "f32",
+        }
+    }
+
+    fn supports(self, control: Control) -> bool {
+        self == Self::Q8 || !matches!(control, Control::WrongFrame | Control::ArWrongFrame)
+    }
+}
 /// Guard elements around every F32 buffer (1 KiB), bytes around raw ones.
 const GUARD_F32: usize = 256;
 const GUARD_RAW: usize = 1024;
@@ -232,6 +281,21 @@ impl Guarded {
         }
     }
 
+    fn new_f32_bytes(gpu: &mut Gpu, len: usize, body: &[u8]) -> Self {
+        let image = Self::image_of(false, GUARD_F32, len, Some(body));
+        let mut t = gpu
+            .upload_raw(&image, &[image.len()])
+            .expect("upload f32 bytes");
+        t.dtype = DType::F32;
+        t.shape = vec![len + 2 * GUARD_F32];
+        Self {
+            t,
+            guard: GUARD_F32,
+            len,
+            raw: false,
+        }
+    }
+
     fn new_raw(gpu: &mut Gpu, body: &[u8]) -> Self {
         let image = Self::image_of(true, GUARD_RAW, body.len(), Some(body));
         Self {
@@ -351,10 +415,15 @@ fn random_q8_slot(rng: &mut Rng) -> Vec<u8> {
     state
 }
 
-fn make_lane_host(rng: &mut Rng, base_pos: usize, rows: &[usize]) -> LaneHost {
+fn make_lane_host(rng: &mut Rng, base_pos: usize, rows: &[usize], mode: StateMode) -> LaneHost {
+    let state = match mode {
+        StateMode::Q8 => random_q8_slot(rng),
+        StateMode::F32 => f32_bytes(&f32s(rng, F32_SLOT_ELEMENTS, 0.1)),
+    };
+    assert_eq!(state.len(), mode.slot_bytes());
     LaneHost {
         hist: f32s(rng, RING * QKV, 1.0),
-        state: random_q8_slot(rng),
+        state,
         base_pos,
         steps: rows
             .iter()
@@ -375,7 +444,7 @@ fn make_lane_host(rng: &mut Rng, base_pos: usize, rows: &[usize]) -> LaneHost {
 
 struct LaneBufs {
     history: Guarded,
-    /// Two halves of `RING_ROWS` Q8 slots; the live slot is one of them.
+    /// Two halves of `RING_ROWS` state slots; the live slot is one of them.
     ring: Guarded,
     inputs: Guarded,
     recurrence: Guarded,
@@ -384,6 +453,7 @@ struct LaneBufs {
 struct Arm {
     /// Row capacity of the packed scratches.
     cap: usize,
+    mode: StateMode,
     projection: Guarded,
     projection2: Guarded,
     a: Guarded,
@@ -402,18 +472,27 @@ struct Arm {
 }
 
 impl Arm {
-    fn new(gpu: &mut Gpu, cap: usize, host: &[LaneHost], alias: &[bool]) -> Self {
+    fn new(gpu: &mut Gpu, cap: usize, host: &[LaneHost], alias: &[bool], mode: StateMode) -> Self {
         let sent = |gpu: &mut Gpu, w: usize| Guarded::new_f32(gpu, cap * w, None);
         let lanes = host
             .iter()
             .map(|h| {
-                // Live slot 0 holds the lane's Q8 state; every other slot is
-                // sentinel (what a fresh ring holds that nothing ever wrote).
-                let mut ring = vec![RAW_SENTINEL; 2 * RING_ROWS * SLOT];
-                ring[..SLOT].copy_from_slice(&h.state);
+                // Only the live slot is initialized; unused capture slots stay sentinel-filled.
+                let bytes = 2 * RING_ROWS * mode.slot_bytes();
+                let mut ring = if mode.is_raw() {
+                    vec![RAW_SENTINEL; bytes]
+                } else {
+                    F32_SENTINEL.to_le_bytes().repeat(bytes / 4)
+                };
+                ring[..mode.slot_bytes()].copy_from_slice(&h.state);
+                let ring = if mode.is_raw() {
+                    Guarded::new_raw(gpu, &ring)
+                } else {
+                    Guarded::new_f32_bytes(gpu, 2 * RING_ROWS * mode.slot_elements(), &ring)
+                };
                 LaneBufs {
                     history: Guarded::new_f32(gpu, RING * QKV, Some(&h.hist)),
-                    ring: Guarded::new_raw(gpu, &ring),
+                    ring,
                     inputs: Guarded::new_f32(gpu, RING_ROWS * QKV, None),
                     recurrence: Guarded::new_f32(gpu, RING_ROWS * (QKV + 2 * NV), None),
                 }
@@ -421,6 +500,7 @@ impl Arm {
             .collect();
         Self {
             cap,
+            mode,
             projection: sent(gpu, QKV),
             projection2: sent(gpu, QKV),
             a: sent(gpu, NV),
@@ -525,7 +605,7 @@ struct LaneStep {
     rows: usize,
     /// Position of the lane's first row.
     pos: usize,
-    /// Live Q8 slot (ring index) the step reads.
+    /// Live state slot (ring index) the step reads.
     live: usize,
     /// First slot of the half a verify writes (the half without the live slot).
     base: usize,
@@ -589,6 +669,7 @@ fn commit(plan: &[LaneStep], carry: &mut [Carry]) {
 struct Vw {
     rows: usize,
     pos: usize,
+    format: GdnStateFormat,
     proj: GpuTensor,
     proj2: GpuTensor,
     q: GpuTensor,
@@ -616,10 +697,12 @@ impl Vw {
         let r = s.rows;
         assert!(s.seg + r <= arm.cap, "segment outside the scratch");
         let lb = &arm.lanes[lane];
+        let slot_elements = arm.mode.slot_elements();
         let proj2 = arm.projection2.view(s.seg * QKV, r * QKV);
         Self {
             rows: r,
             pos: s.pos,
+            format: arm.mode.format(),
             proj: if arm.alias[lane] && r >= 2 {
                 lb.inputs.view(0, r * QKV)
             } else {
@@ -644,8 +727,8 @@ impl Vw {
             conv_out: lb.recurrence.view(0, r * QKV),
             gate_c: lb.recurrence.view(r * QKV, r * NV),
             beta_c: lb.recurrence.view(r * QKV + r * NV, r * NV),
-            live: lb.ring.view(s.live * SLOT, SLOT),
-            states: lb.ring.view(s.base * SLOT, r * SLOT),
+            live: lb.ring.view(s.live * slot_elements, slot_elements),
+            states: lb.ring.view(s.base * slot_elements, r * slot_elements),
         }
     }
 }
@@ -681,7 +764,7 @@ fn ar_lane<'a>(v: &'a Vw, w: &'a Weights) -> GdnCoreLane<'a> {
             gate: &v.gate_s,
             beta: &v.beta_s,
             state: &v.live,
-            format: GdnStateFormat::Q8,
+            format: v.format,
             residual: None,
             output: &v.rec,
             key_heads: NK,
@@ -734,7 +817,7 @@ fn verify_lane<'a>(v: &'a Vw, w: &'a Weights) -> GdnCoreRowsLane<'a> {
             gate: &v.gate_c,
             beta: &v.beta_c,
             state: &v.live,
-            format: GdnStateFormat::Q8,
+            format: v.format,
             residual: None,
             output: &v.rec,
             row_states: Some(&v.states),
@@ -897,12 +980,22 @@ fn run_candidate(
                 let (l0, l1) = (verify[0].0, verify[1].0);
                 let (p0, p1) = (&plan[l0], &plan[l1]);
                 let span = p0.rows.max(p1.rows);
-                keep_states.push(bufs(l1).ring.view(p1.base * SLOT, span * SLOT));
-                keep_states.push(bufs(l0).ring.view(p0.base * SLOT, span * SLOT));
+                let slot_elements = arm.mode.slot_elements();
+                keep_states.push(
+                    bufs(l1)
+                        .ring
+                        .view(p1.base * slot_elements, span * slot_elements),
+                );
+                keep_states.push(
+                    bufs(l0)
+                        .ring
+                        .view(p0.base * slot_elements, span * slot_elements),
+                );
             }
             Some(Control::SwapLive) => {
-                keep_states.push(verify[1].1.live.sub_offset(0, SLOT));
-                keep_states.push(verify[0].1.live.sub_offset(0, SLOT));
+                let slot_elements = arm.mode.slot_elements();
+                keep_states.push(verify[1].1.live.sub_offset(0, slot_elements));
+                keep_states.push(verify[0].1.live.sub_offset(0, slot_elements));
             }
             Some(Control::WrongFrame)
             | Some(Control::RowsShort)
@@ -948,7 +1041,10 @@ fn run_candidate(
                     rows_short_views.push(v.rec.sub_offset(0, rr * VALUE));
                     rows_short_views.push(v.z.sub_offset(0, rr * VALUE));
                     rows_short_views.push(v.out.sub_offset(0, rr * VALUE));
-                    rows_short_views.push(lb.ring.view(plan[verify[0].0].base * SLOT, rr * SLOT));
+                    rows_short_views.push(lb.ring.view(
+                        plan[verify[0].0].base * arm.mode.slot_elements(),
+                        rr * arm.mode.slot_elements(),
+                    ));
                     let s = &rows_short_views;
                     let l = &mut verify_lanes[0];
                     l.projection = &s[4];
@@ -1154,11 +1250,12 @@ fn stray_ring_writes(before: &Snap, after: &Snap, plan: &[LaneStep]) -> u64 {
         } else {
             p.live
         };
+        let slot_bytes = x.len() / (2 * RING_ROWS);
         for slot in 0..2 * RING_ROWS {
             if slot == writable {
                 continue;
             }
-            let r = slot * SLOT..(slot + 1) * SLOT;
+            let r = slot * slot_bytes..(slot + 1) * slot_bytes;
             bad += x[r.clone()]
                 .iter()
                 .zip(&y[r])
@@ -1216,16 +1313,22 @@ struct CaseResult {
     detail: Value,
 }
 
-fn run_case(gpu: &mut Gpu, w: &Weights, rng: &mut Rng, spec: &CaseSpec) -> CaseResult {
+fn run_case(
+    gpu: &mut Gpu,
+    w: &Weights,
+    rng: &mut Rng,
+    spec: &CaseSpec,
+    mode: StateMode,
+) -> CaseResult {
     let host: Vec<LaneHost> = (0..spec.n)
-        .map(|l| make_lane_host(rng, spec.positions[l], &spec.rows[l]))
+        .map(|l| make_lane_host(rng, spec.positions[l], &spec.rows[l], mode))
         .collect();
     // One row of slack: the rows control lays the candidate's segments out by
     // the claimed rows, so a lane's full view may end one row past the packed total.
     let cap = spec.n * GDN_CORE_LANE_ROWS + 1;
     let alias_mask: Vec<bool> = (0..spec.n).map(|l| spec.alias && l % 2 == 0).collect();
-    let ref_arm = Arm::new(gpu, cap, &host, &alias_mask);
-    let cand_arm = Arm::new(gpu, cap, &host, &alias_mask);
+    let ref_arm = Arm::new(gpu, cap, &host, &alias_mask, mode);
+    let cand_arm = Arm::new(gpu, cap, &host, &alias_mask, mode);
     let carry0: Vec<Carry> = host
         .iter()
         .map(|h| Carry {
@@ -1382,6 +1485,8 @@ fn run_case(gpu: &mut Gpu, w: &Weights, rng: &mut Rng, spec: &CaseSpec) -> CaseR
         "table_order": spec.table_order,
         "segment_order": spec.seg_order,
         "ref_launch_order": spec.ref_order,
+        "state_format": mode.name(),
+        "state_slot_bytes": mode.slot_bytes(),
         "positions": spec.positions,
         "rotate_gate": spec.rotate,
         "control": spec.control.map(|c| c.name()),
@@ -1473,9 +1578,18 @@ struct ProbeSet {
     plan: Vec<LaneStep>,
 }
 
-fn probe_set(gpu: &mut Gpu, rng: &mut Rng, rows: &[usize]) -> ProbeSet {
-    let host: Vec<LaneHost> = rows.iter().map(|&r| make_lane_host(rng, 5, &[r])).collect();
-    let arm = Arm::new(gpu, rows.len() * RING_ROWS, &host, &vec![false; rows.len()]);
+fn probe_set(gpu: &mut Gpu, rng: &mut Rng, rows: &[usize], mode: StateMode) -> ProbeSet {
+    let host: Vec<LaneHost> = rows
+        .iter()
+        .map(|&r| make_lane_host(rng, 5, &[r], mode))
+        .collect();
+    let arm = Arm::new(
+        gpu,
+        rows.len() * RING_ROWS,
+        &host,
+        &vec![false; rows.len()],
+        mode,
+    );
     let carry: Vec<Carry> = rows
         .iter()
         .enumerate()
@@ -1511,11 +1625,17 @@ fn probe(
     ok
 }
 
-fn admission_probes(gpu: &mut Gpu, w: &Weights, w2: &Weights, rng: &mut Rng) -> (bool, Vec<Value>) {
+fn admission_probes(
+    gpu: &mut Gpu,
+    w: &Weights,
+    w2: &Weights,
+    rng: &mut Rng,
+    mode: StateMode,
+) -> (bool, Vec<Value>) {
     // Lanes 0 and 7 carry the same row count (two), so a field of one can be
     // swapped onto the other without tripping a shape check.
     let rows = [2usize, 3, 4, 5, 6, 7, 8, 2, 3];
-    let set = probe_set(gpu, rng, &rows);
+    let set = probe_set(gpu, rng, &rows, mode);
     let views: Vec<Vw> = (0..rows.len())
         .map(|l| Vw::new(&set.arm, l, &set.plan[l]))
         .collect();
@@ -1536,7 +1656,7 @@ fn admission_probes(gpu: &mut Gpu, w: &Weights, w2: &Weights, rng: &mut Rng) -> 
     check(gpu, "refuse_9_lanes", &lanes_of(9), false);
     {
         // A 9-row lane (the ring half holds 9).
-        let nine = probe_set(gpu, rng, &[9, 2]);
+        let nine = probe_set(gpu, rng, &[9, 2], mode);
         let nv: Vec<Vw> = (0..2)
             .map(|i| Vw::new(&nine.arm, i, &nine.plan[i]))
             .collect();
@@ -1548,7 +1668,7 @@ fn admission_probes(gpu: &mut Gpu, w: &Weights, w2: &Weights, rng: &mut Rng) -> 
     }
     {
         // A one-row lane is an AR lane (the per-row branch), never this route.
-        let one = probe_set(gpu, rng, &[1, 2]);
+        let one = probe_set(gpu, rng, &[1, 2], mode);
         let ov: Vec<Vw> = (0..2).map(|i| Vw::new(&one.arm, i, &one.plan[i])).collect();
         let ol: Vec<GdnCoreRowsLane<'_>> = ov.iter().map(|v| verify_lane(v, w)).collect();
         check(gpu, "refuse_1_row_lane", &ol, false);
@@ -1713,12 +1833,19 @@ fn bench(
     rows: &[usize],
     iters: usize,
     runs: usize,
+    mode: StateMode,
 ) -> Value {
     let n = rows.len();
     let host: Vec<LaneHost> = (0..n)
-        .map(|l| make_lane_host(rng, 3 + l, &[rows[l]]))
+        .map(|l| make_lane_host(rng, 3 + l, &[rows[l]], mode))
         .collect();
-    let arm = Arm::new(gpu, n * GDN_CORE_LANE_ROWS + 1, &host, &vec![false; n]);
+    let arm = Arm::new(
+        gpu,
+        n * GDN_CORE_LANE_ROWS + 1,
+        &host,
+        &vec![false; n],
+        mode,
+    );
     let carry: Vec<Carry> = (0..n)
         .map(|l| Carry {
             pos: 3 + l,
@@ -1754,6 +1881,7 @@ fn bench(
     let (per, want) = expected_counts(rows, gpu.flags.qwen4_gdn_lanes_fuse_enabled());
     let (per_us, grouped_us) = (median(&per_runs), median(&grouped_runs));
     json!({
+        "state_format": mode.name(),
         "lanes": n,
         "rows": rows,
         "total_rows": rows.iter().sum::<usize>(),
@@ -2027,16 +2155,28 @@ fn main() {
         flags.qwen4_gdn_lanes = true;
         flags.qwen4_gdn_lanes_rows = true;
     }
-    if gpu.arch != "gfx1201" || !gpu.flags.qwen4_gdn_lanes_rows_enabled() {
+    let mode = match gpu.arch.as_str() {
+        "gfx1151" => StateMode::F32,
+        "gfx1201" => StateMode::Q8,
+        _ => {
+            eprintln!(
+                "gdn_lanes_rows_oracle: unsupported architecture {} (needs exact gfx1151 F32 or gfx1201 Q8)",
+                gpu.arch
+            );
+            std::process::exit(2);
+        }
+    };
+    if !gpu.flags.qwen4_gdn_lanes_rows_enabled() {
         eprintln!(
-            "gdn_lanes_rows_oracle: the verify lanes route is not available on {} (needs exact gfx1201)",
+            "gdn_lanes_rows_oracle: verify lanes route is disabled on {}",
             gpu.arch
         );
         std::process::exit(2);
     }
     println!(
-        "arch={} lanes_default_enabled={} rows_default_enabled={} fuse_enabled={} steps={} seed={:#x}",
+        "arch={} state_format={} lanes_default_enabled={} rows_default_enabled={} fuse_enabled={} steps={} seed={:#x}",
         gpu.arch,
+        mode.name(),
         default_enabled,
         rows_default_enabled,
         gpu.flags.qwen4_gdn_lanes_fuse_enabled(),
@@ -2059,7 +2199,7 @@ fn main() {
         let mut table = Vec::new();
         let mut ok = true;
         for rows in &windows {
-            let t = bench(&mut gpu, &w, &mut rng, rows, iters, cli.bench_runs);
+            let t = bench(&mut gpu, &w, &mut rng, rows, iters, cli.bench_runs, mode);
             print_bench(&t);
             let measured = |k: &str| {
                 (
@@ -2138,7 +2278,7 @@ fn main() {
             if cli.alias {
                 spec.name.push_str(".alias");
             }
-            let r = run_case(&mut gpu, &w, &mut rng, &spec);
+            let r = run_case(&mut gpu, &w, &mut rng, &spec, mode);
             print_case(&r, false);
             counts.0 += 1;
             if !r.pass {
@@ -2167,6 +2307,9 @@ fn main() {
                 }
                 seen.push(n);
                 for control in Control::ALL {
+                    if !mode.supports(control) {
+                        continue;
+                    }
                     // The AR-lane control needs AR lanes.
                     if control == Control::ArWrongFrame && pattern == "verify_ragged" {
                         continue;
@@ -2181,7 +2324,7 @@ fn main() {
                         Some(control),
                         false,
                     );
-                    let r = run_case(&mut gpu, &w, &mut rng, &spec);
+                    let r = run_case(&mut gpu, &w, &mut rng, &spec, mode);
                     print_case(&r, true);
                     counts.1 += 1;
                     if !r.pass {
@@ -2193,7 +2336,7 @@ fn main() {
         }
     }
 
-    let (probes_ok, probe_json) = admission_probes(&mut gpu, &w, &w2, &mut rng);
+    let (probes_ok, probe_json) = admission_probes(&mut gpu, &w, &w2, &mut rng, mode);
     if !probes_ok {
         failures += 1;
     }
@@ -2208,6 +2351,7 @@ fn main() {
                 &vec![rows; GDN_CORE_LANES_MAX],
                 cli.reps,
                 5,
+                mode,
             );
             print_bench(&t);
             timing_json.push(t);
@@ -2223,9 +2367,11 @@ fn main() {
         "lanes_default_enabled": default_enabled,
         "rows_default_enabled": rows_default_enabled,
         "fuse_enabled": gpu.flags.qwen4_gdn_lanes_fuse_enabled(),
+        "state_format": mode.name(),
         "shape": {
             "key_heads": NK, "value_heads": NV, "head_dim": HD, "qkv": QKV,
-            "conv_ring": [RING, QKV], "q8_slot_bytes": SLOT, "ring_rows_per_half": RING_ROWS,
+            "conv_ring": [RING, QKV], "state_slot_bytes": mode.slot_bytes(),
+            "ring_rows_per_half": RING_ROWS,
         },
         "steps": cli.steps,
         "seed": cli.seed,
@@ -2489,19 +2635,27 @@ mod tests {
     }
 
     #[test]
-    fn slot_layout_matches_the_q8_slot() {
+    fn state_modes_match_their_slot_layouts() {
         assert_eq!(SLOT, 811_008);
+        assert_eq!(F32_SLOT_ELEMENTS, NV * HD * HD);
+        assert_eq!(F32_SLOT_BYTES, F32_SLOT_ELEMENTS * 4);
         assert_eq!(QKV, 10_240);
         let mut rng = Rng(1);
-        let host = make_lane_host(&mut rng, 3, &[2, 5]);
-        assert_eq!(host.state.len(), SLOT);
-        assert_eq!(host.hist.len(), RING * QKV);
-        assert_eq!(host.steps[1].qkv.len(), 5 * QKV);
-        assert_eq!(host.steps[0].z.len(), 2 * VALUE);
-        let scales = &host.state[NV * HD * HD..];
+        let q8 = make_lane_host(&mut rng, 3, &[2, 5], StateMode::Q8);
+        assert_eq!(q8.state.len(), SLOT);
+        assert_eq!(q8.hist.len(), RING * QKV);
+        assert_eq!(q8.steps[1].qkv.len(), 5 * QKV);
+        assert_eq!(q8.steps[0].z.len(), 2 * VALUE);
+        let scales = &q8.state[NV * HD * HD..];
         assert!(scales
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .all(|s| s > 0.0 && s.is_finite()));
+        let f32_state = make_lane_host(&mut rng, 3, &[2, 5], StateMode::F32);
+        assert_eq!(f32_state.state.len(), F32_SLOT_BYTES);
+        assert!(f32_state
+            .state
+            .chunks_exact(4)
+            .all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite()));
     }
 }
