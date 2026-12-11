@@ -1,0 +1,92 @@
+{
+ "source": "5eb9df0bb62fd928541e066c0246ce97e9bfe7a7",
+ "bench": {
+  "k": "1,2,4",
+  "runs": 3,
+  "workloads": null,
+  "args": [
+   "--num-prompts",
+   "16",
+   "--max-tokens",
+   "128",
+   "--max-seq",
+   "16384",
+   "--spec",
+   "mtp"
+  ]
+ },
+ "receipts": [
+  {
+   "receipt": "/home/bjoern/mesh-validation/HIPF-940/prometheus/runs/mtp-greedy-nobase/qwen4-mq4xts-mtp-greedy.conc.json",
+   "daemon_md5": "5f692efa96822f4fe882df3e130c3534",
+   "hipfire_md5": "8926c3277058483bb5ba65712eb3d26e",
+   "fixture_sha256": "eafaff94fb9c6bb51282942e0ea6441cbdc266b634bb003b5913cfe2ccb90f45",
+   "harness_sha256": "8e0d99ea843ea4498cc6141767e6a1d0c605abf09f345c1055e45ba009674a75",
+   "verdict": "pass",
+   "capture_identity": {
+    "legacy-noslots": [
+     [
+      "b37948676acdde6e0840c26077b6bd4cacd9f466f5f1ba2cc59e938ccd7a1776",
+      "20a0c0f602fc65b0916a3f3ec3eaf711aadb0df69eec1c80c662830d17683e3c"
+     ]
+    ],
+    "engine-batch": [
+     [
+      "9135113deeb81f8cec69569412de73a37eb9fd642fdb159468ed4fee0d7f06c6",
+      "6f20914f3b5335f3e1da42e7f7b7de5078d9f386048347f6d5c6246af6e3948e"
+     ]
+    ],
+    "legacy-batch": [
+     [
+      "ff97fd62e297bea5086882141dd143e0969e35a80b1bd706c4361ea12d915626",
+      "20a0c0f602fc65b0916a3f3ec3eaf711aadb0df69eec1c80c662830d17683e3c"
+     ]
+    ]
+   }
+  }
+ ],
+ "arms": {
+  "engine-batch": {
+   "multiturn/2": {
+    "mean": 1.944,
+    "n": 96,
+    "runs": 3,
+    "run_means": [
+     2.0294,
+     1.9641,
+     1.8384
+    ]
+   },
+   "multiturn/4": {
+    "mean": 1.8161,
+    "n": 96,
+    "runs": 3,
+    "run_means": [
+     1.92,
+     1.8219,
+     1.7066
+    ]
+   },
+   "stateless/2": {
+    "mean": 2.3967,
+    "n": 48,
+    "runs": 3,
+    "run_means": [
+     2.3969,
+     2.48,
+     2.3131
+    ]
+   },
+   "stateless/4": {
+    "mean": 2.3677,
+    "n": 48,
+    "runs": 3,
+    "run_means": [
+     2.5625,
+     2.35,
+     2.1906
+    ]
+   }
+  }
+ }
+}
