@@ -7100,12 +7100,7 @@ impl ReplayController {
         let pool = KernargPool::discover(&device).map_err(|error| error.to_string())?;
         let kernarg_pool = retained_kernarg_pool(&device, &pool, entry_acquire_policy);
         let mut kernels = Vec::with_capacity(prefix);
-        let mut kernargs = Vec::with_capacity(prefix);
-        let mut geometries = Vec::with_capacity(prefix);
-        let mut bound_explicit_lens = Vec::with_capacity(prefix);
-        let mut dynamic_gdn_frames = Vec::new();
-        let mut dynamic_grids = Vec::new();
-
+        let mut symbols = Vec::with_capacity(prefix);
         for launch in self.recorded.iter().take(prefix) {
             let artifact = launch.artifact.as_ref().ok_or_else(|| {
                 format!(
@@ -7114,15 +7109,34 @@ impl ReplayController {
                 )
             })?;
             let symbol = format!("{}.kd", launch.kernel);
-            let kernel = retained_pm4_kernel(&device, device_ordinal, artifact, &symbol)?;
-            let metadata = kernel.metadata();
-            let mut kernarg = kernarg_pool
-                .allocate_for(metadata)
-                .map_err(|error| format!("allocate {symbol} kernarg: {error}"))?;
+            kernels.push(retained_pm4_kernel(
+                &device,
+                device_ordinal,
+                artifact,
+                &symbol,
+            )?);
+            symbols.push(symbol);
+        }
+        // One pool allocation for the whole tape; every dispatch's segment is a
+        // view into it, and the arena lives until the last view is dropped (the
+        // prepared replay owns them all, after its graph has quiesced).
+        let metadata = kernels.iter().map(Kernel::metadata).collect::<Vec<_>>();
+        let mut kernargs = kernarg_pool
+            .allocate_arena_for(&metadata)
+            .map_err(|error| format!("allocate {prefix} retained kernargs: {error}"))?;
+        let mut geometries = Vec::with_capacity(prefix);
+        let mut bound_explicit_lens = Vec::with_capacity(prefix);
+        let mut dynamic_gdn_frames = Vec::new();
+        let mut dynamic_grids = Vec::new();
+
+        for (index, launch) in self.recorded.iter().take(prefix).enumerate() {
+            let symbol = &symbols[index];
+            let metadata = metadata[index];
+            let kernarg = &mut kernargs[index];
             // Slice 1: typed segments re-encode from `ReplayBindings` (byte-
             // equal to the snapshot here); untyped segments copy the snapshot.
             let explicit_len = populate_gfx12_kernarg_bound(
-                &mut kernarg,
+                kernarg,
                 launch,
                 &self.replay_bindings,
                 metadata.kernarg_segment_size as usize,
@@ -7160,7 +7174,7 @@ impl ReplayController {
                     // Keep launch.grid replaced for geometry; dynamic_grids stores prepared_grid.
                 }
             }
-            check_prepared_grid(device.name(), &symbol, geometry_grid)?;
+            check_prepared_grid(device.name(), symbol, geometry_grid)?;
             let geometry = LaunchGeometry::from_hip_workgroups(geometry_grid, workgroup)
                 .map_err(|error| format!("{symbol}: {error}"))?;
             device
@@ -7177,10 +7191,8 @@ impl ReplayController {
                 } else {
                     launch.grid
                 };
-                dynamic_grids.push((kernargs.len(), binding, grid_to_store, launch.block));
+                dynamic_grids.push((index, binding, grid_to_store, launch.block));
             }
-            kernels.push(kernel);
-            kernargs.push(kernarg);
             geometries.push(geometry);
         }
         let mut scratch_rings = Pm4ScratchRings::for_kernels(pm4_architecture, &device, &kernels)?;
