@@ -241,8 +241,10 @@ A run passes when all of these hold:
   its rep number, so no rep reuses the prefix of another. A rep that reuses
   more than 5 % of its prompt fails the run. The run takes the median
   prefill and decode tok/s. Both deltas must be within ±2 % (see intended
-  diff 7). Each rep
-  records the loadavg, foreign `/dev/kfd` holders and the current gfxclk. Take
+  diff 7). Each rep records the loadavg, foreign `/dev/kfd` holders and the
+  current gfxclk. The prompt text differs from a receipt that was made before
+  HIPF-1129, so the absolute tok/s differs too (Gemma 4 EAGLE: 64 to 69
+  decode tok/s against 79). Compare the two arms inside one receipt only. Take
   perf numbers only under the lock with no foreign `cargo`/`rustc`, and treat
   a single delta under ~5 % on halo as noise until it repeats.
 - Both daemons exit 0.
