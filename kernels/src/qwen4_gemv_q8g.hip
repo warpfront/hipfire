@@ -168,7 +168,7 @@ static __device__ __forceinline__ void q8g_dot(
 
 // Plain rows GEMV: NO consecutive weight rows per wave, WPB waves per workgroup, the whole row
 // (G records, K = 256 G) per wave. y row r at y + r * M.
-template <int R, int NO, int G, int WPB>
+template <int R, int NO, int G, int WPB, bool PIN = (G >= 8)>
 static __device__ __forceinline__ void q8g_rows_body(
     const unsigned char* __restrict__ W,
     const float* __restrict__ x,
@@ -186,7 +186,7 @@ static __device__ __forceinline__ void q8g_rows_body(
         w[o] = W + (size_t)row * G * Q8G_REC;
     }
     float s[NO][R];
-    q8g_dot<R, NO, G, (G >= 8)>(w, x, G * 256, lane, s);
+    q8g_dot<R, NO, G, PIN>(w, x, G * 256, lane, s);
 #pragma unroll
     for (int o = 0; o < NO; ++o) {
 #pragma unroll
@@ -200,7 +200,7 @@ static __device__ __forceinline__ void q8g_rows_body(
 
 // K-split rows GEMV with the HC activation epilogue (the HC read down): four waves split each
 // row's K = 1024 G in quarters of G records, NO rows per workgroup (block 128).
-template <int R, int NO, int G>
+template <int R, int NO, int G, bool PIN = false>
 static __device__ __forceinline__ void q8g_k4_rows_body(
     const unsigned char* __restrict__ W,
     const float* __restrict__ x,
@@ -220,7 +220,7 @@ static __device__ __forceinline__ void q8g_k4_rows_body(
         w[o] = W + ((size_t)row * 4 + wave) * G * Q8G_REC;
     }
     float s[NO][R];
-    q8g_dot<R, NO, G>(w, x + (size_t)wave * G * 256, 4 * G * 256, lane, s);
+    q8g_dot<R, NO, G, PIN>(w, x + (size_t)wave * G * 256, 4 * G * 256, lane, s);
 #pragma unroll
     for (int o = 0; o < NO; ++o) {
 #pragma unroll
@@ -284,6 +284,62 @@ Q8G_ROWS_ALL(2, 1)
 Q8G_ROWS_ALL(2, 2)
 Q8G_ROWS_ALL(8, 1)
 Q8G_ROWS_ALL(8, 2)
+// Output-tile variants outside the plain (o, r) grid, instantiated where the microbench found them
+// faster on gfx1201 (q8g_tile_oracle):
+//   gemv_q8g_rows_g1_o1_w1_r<R>: one wave per workgroup (block 32), the HC up at 2..=8 rows;
+//   gemv_q8g_k4_rows_o2_pin_r<R>: two weight rows per workgroup with the x rows pinned in chunks
+//   of three (PIN), the HC down at 5 and 8 rows.
+#define Q8G_ROWSX(R, G, NO, WPB, PIN, TAG)                                                    \
+    __launch_bounds__(32 * WPB) extern "C" __global__                                         \
+    void gemv_q8g_rows_g##G##_o##NO##TAG##_r##R(                                              \
+        const unsigned char* __restrict__ W, const float* __restrict__ x,                     \
+        float* __restrict__ y, int M) {                                                       \
+        q8g_rows_body<R, NO, G, WPB, PIN>(W, x, y, M);                                        \
+    }
+#define Q8G_K4X(R, NO, PIN, TAG)                                                          \
+    __launch_bounds__(128) extern "C" __global__ void gemv_q8g_k4_rows_o##NO##TAG##_r##R( \
+        const unsigned char* __restrict__ W, const float* __restrict__ x,                 \
+        float* __restrict__ y, int M, float scale, int hc_act) {                          \
+        q8g_k4_rows_body<R, NO, 8, PIN>(W, x, y, M, scale, hc_act);                       \
+    }
+Q8G_ROWSX(2, 1, 1, 1, false, _w1) Q8G_ROWSX(3, 1, 1, 1, false, _w1)
+Q8G_ROWSX(4, 1, 1, 1, false, _w1) Q8G_ROWSX(5, 1, 1, 1, false, _w1)
+Q8G_ROWSX(6, 1, 1, 1, false, _w1) Q8G_ROWSX(7, 1, 1, 1, false, _w1)
+Q8G_ROWSX(8, 1, 1, 1, false, _w1)
+Q8G_K4X(5, 2, true, _pin) Q8G_K4X(8, 2, true, _pin)
+#ifdef Q8G_SWEEP
+// Sweep-only exports (the q8g_tile_oracle example compiles the module with Q8G_SWEEP defined):
+// every other tile of the families above, so the sweep covers the whole grid.
+#define Q8G_K4X_ALL(NO, PIN, TAG) \
+    Q8G_K4X(1, NO, PIN, TAG) Q8G_K4X(2, NO, PIN, TAG) Q8G_K4X(3, NO, PIN, TAG) \
+    Q8G_K4X(4, NO, PIN, TAG) Q8G_K4X(5, NO, PIN, TAG) Q8G_K4X(6, NO, PIN, TAG) \
+    Q8G_K4X(7, NO, PIN, TAG) Q8G_K4X(8, NO, PIN, TAG)
+#define Q8G_ROWSX_ALL(G, NO, WPB, PIN, TAG) \
+    Q8G_ROWSX(1, G, NO, WPB, PIN, TAG) Q8G_ROWSX(2, G, NO, WPB, PIN, TAG) \
+    Q8G_ROWSX(3, G, NO, WPB, PIN, TAG) Q8G_ROWSX(4, G, NO, WPB, PIN, TAG) \
+    Q8G_ROWSX(5, G, NO, WPB, PIN, TAG) Q8G_ROWSX(6, G, NO, WPB, PIN, TAG) \
+    Q8G_ROWSX(7, G, NO, WPB, PIN, TAG) Q8G_ROWSX(8, G, NO, WPB, PIN, TAG)
+Q8G_K4X_ALL(2, false, )
+Q8G_K4X_ALL(1, true, _pin)
+Q8G_K4X(1, 2, true, _pin) Q8G_K4X(2, 2, true, _pin) Q8G_K4X(3, 2, true, _pin)
+Q8G_K4X(4, 2, true, _pin) Q8G_K4X(6, 2, true, _pin) Q8G_K4X(7, 2, true, _pin)
+Q8G_ROWSX(1, 1, 1, 1, false, _w1)
+Q8G_ROWSX_ALL(1, 2, 1, false, _w1)
+Q8G_ROWSX_ALL(1, 1, 4, false, _w4)
+Q8G_ROWSX_ALL(1, 2, 4, false, _w4)
+Q8G_ROWSX_ALL(1, 1, 2, true, _pin)
+Q8G_ROWSX_ALL(1, 2, 2, true, _pin)
+Q8G_ROWSX_ALL(2, 1, 4, false, _w4)
+Q8G_ROWSX_ALL(2, 2, 4, false, _w4)
+Q8G_ROWSX_ALL(2, 1, 1, false, _w1)
+Q8G_ROWSX_ALL(2, 2, 1, false, _w1)
+Q8G_ROWSX_ALL(2, 1, 2, true, _pin)
+Q8G_ROWSX_ALL(2, 2, 2, true, _pin)
+#undef Q8G_K4X_ALL
+#undef Q8G_ROWSX_ALL
+#endif
+#undef Q8G_ROWSX
+#undef Q8G_K4X
 #undef Q8G_K4_ALL
 #undef Q8G_ROWS_ALL
 #undef Q8G_ROWS

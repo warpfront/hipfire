@@ -85,6 +85,41 @@ fn plain_tile(k: usize, rows: usize) -> usize {
 /// Output rows per workgroup of the K-split HC down.
 const Q8G_K4_TILE: usize = 1;
 
+/// Weight rows per wave and waves per workgroup of the plain rows GEMV for `rows` activation rows at
+/// `k`. On exact gfx1201 the HC up (K = 256) at 2..=8 rows runs one single-wave workgroup per weight
+/// row (what `q8g_tile_oracle` measured fastest: 0.1-0.6 us under the 64-thread two-row and
+/// one-row workgroups at 3..=8 rows); every other launch the (`plain_tile`, two waves) grid. Every
+/// geometry gives the same bits.
+fn rows_geometry(k: usize, rows: usize, gfx1201: bool) -> (usize, usize) {
+    if gfx1201 && k == 256 && (2..=Q8G_MAX_ROWS).contains(&rows) {
+        (1, 1)
+    } else {
+        (plain_tile(k, rows), 2)
+    }
+}
+
+/// Weight rows per wave of the four-part K = 2048 launch: two at 5, 6 and 8 rows on exact gfx1201
+/// (the two-row tile's register use stops costing there; 0.4-1.2 us under the one-row tile), the
+/// microbench's [`plain_tile`] elsewhere.
+fn multi_tile(k: usize, rows: usize, gfx1201: bool) -> usize {
+    if gfx1201 && matches!(rows, 5 | 6 | 8) {
+        2
+    } else {
+        plain_tile(k, rows)
+    }
+}
+
+/// Weight rows per workgroup and x-row pinning of the K-split HC down: two rows with pinned x chunks
+/// at 5 and 8 rows on exact gfx1201 (0.4 and 0.6 us under the one-row tile), the one-row tile
+/// elsewhere.
+fn hc_down_geometry(rows: usize, gfx1201: bool) -> (usize, bool) {
+    if gfx1201 && matches!(rows, 5 | 8) {
+        (2, true)
+    } else {
+        (Q8G_K4_TILE, false)
+    }
+}
+
 fn invalid(msg: &str) -> HipError {
     HipError::new(1, msg)
 }
@@ -208,6 +243,7 @@ impl Gpu {
         k: usize,
         rows: usize,
     ) -> HipResult<()> {
+        let gfx1201 = self.arch_caps.is_gfx1201();
         if rows > Q8G_MAX_ROWS {
             if rows > crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS {
                 return Err(invalid("Q8G256 GEMV serves at most 64 activation rows"));
@@ -215,15 +251,17 @@ impl Gpu {
             for (first, n) in crate::prefill_invariant::few_row_groups(rows) {
                 let xg = x.sub_offset(first * k, n * k);
                 let yg = y.sub_offset(first * m, n * m);
-                self.gemv_q8g_rows_tile(weight, &xg, &yg, m, k, n, plain_tile(k, n))?;
+                let (no, wpb) = rows_geometry(k, n, gfx1201);
+                self.gemv_q8g_rows_launch(weight, &xg, &yg, m, k, n, no, wpb)?;
             }
             return Ok(());
         }
-        self.gemv_q8g_rows_tile(weight, x, y, m, k, rows, plain_tile(k, rows))
+        let (no, wpb) = rows_geometry(k, rows, gfx1201);
+        self.gemv_q8g_rows_launch(weight, x, y, m, k, rows, no, wpb)
     }
 
-    /// [`Gpu::gemv_q8g_rows`] with an explicit output tile `no` (weight rows per wave, 1 or 2):
-    /// the microbench's sweep. Every tile gives the same bits.
+    /// [`Gpu::gemv_q8g_rows`] with an explicit output tile `no` (weight rows per wave, 1 or 2) at two
+    /// waves per workgroup: the microbench's sweep. Every tile gives the same bits.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_q8g_rows_tile(
         &mut self,
@@ -235,14 +273,38 @@ impl Gpu {
         rows: usize,
         no: usize,
     ) -> HipResult<()> {
+        self.gemv_q8g_rows_launch(weight, x, y, m, k, rows, no, 2)
+    }
+
+    /// One plain rows launch: `no` weight rows per wave, `wpb` waves per workgroup (2, or 1 for the
+    /// K = 256 one-row tile).
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q8g_rows_launch(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        rows: usize,
+        no: usize,
+        wpb: usize,
+    ) -> HipResult<()> {
         Self::q8g_check(weight, x, y, m, k, rows)?;
         let g = plain_records(k)
             .ok_or_else(|| invalid("Q8G256 rows GEMV needs K in {256, 512, 2048}"))?;
-        if !matches!((g, no), (1 | 2 | 8, 1 | 2)) {
+        if !matches!((g, no, wpb), (1 | 2 | 8, 1 | 2, 2) | (1, 1, 1)) {
             return Err(invalid("Q8G256 rows GEMV: no such output tile"));
         }
         self.bind_thread()?;
-        let func = format!("gemv_q8g_rows_g{g}_o{no}_r{rows}");
+        let func = if wpb == 1 {
+            if !(2..=Q8G_MAX_ROWS).contains(&rows) {
+                return Err(invalid("Q8G256 one-wave rows GEMV serves 2..=8 rows"));
+            }
+            format!("gemv_q8g_rows_g{g}_o{no}_w1_r{rows}")
+        } else {
+            format!("gemv_q8g_rows_g{g}_o{no}_r{rows}")
+        };
         self.ensure_kernel(Q8G_MODULE, kernels::QWEN4_GEMV_Q8G_SRC, &func)?;
         let w_ptr = weight.buf.as_ptr();
         let x_ptr = x.buf.as_ptr();
@@ -256,8 +318,8 @@ impl Gpu {
         ];
         self.launch_maybe_blob(
             &func,
-            [m.div_ceil(2 * no) as u32, 1, 1],
-            [64, 1, 1],
+            [m.div_ceil(wpb * no) as u32, 1, 1],
+            [32 * wpb as u32, 1, 1],
             0,
             &mut params,
             || {
@@ -286,6 +348,7 @@ impl Gpu {
         hc_act_scale: Option<f32>,
         rows: usize,
     ) -> HipResult<()> {
+        let gfx1201 = self.arch_caps.is_gfx1201();
         if rows > Q8G_MAX_ROWS {
             if rows > crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS {
                 return Err(invalid("Q8G256 GEMV serves at most 64 activation rows"));
@@ -293,7 +356,8 @@ impl Gpu {
             for (first, n) in crate::prefill_invariant::few_row_groups(rows) {
                 let xg = x.sub_offset(first * k, n * k);
                 let yg = y.sub_offset(first * m, n * m);
-                self.gemv_q8g_hc_down_rows_tile(
+                let (no, pin) = hc_down_geometry(n, gfx1201);
+                self.gemv_q8g_hc_down_rows_launch(
                     weight,
                     &xg,
                     &yg,
@@ -301,12 +365,14 @@ impl Gpu {
                     k,
                     hc_act_scale,
                     n,
-                    Q8G_K4_TILE,
+                    no,
+                    pin,
                 )?;
             }
             return Ok(());
         }
-        self.gemv_q8g_hc_down_rows_tile(weight, x, y, m, k, hc_act_scale, rows, Q8G_K4_TILE)
+        let (no, pin) = hc_down_geometry(rows, gfx1201);
+        self.gemv_q8g_hc_down_rows_launch(weight, x, y, m, k, hc_act_scale, rows, no, pin)
     }
 
     /// [`Gpu::gemv_q8g_hc_down_rows`] with an explicit output tile `no` (weight rows per workgroup,
@@ -323,14 +389,39 @@ impl Gpu {
         rows: usize,
         no: usize,
     ) -> HipResult<()> {
-        Self::q8g_check(weight, x, y, m, k, rows)?;
-        if k != Q8G_K4_K || no != 1 {
+        if no != Q8G_K4_TILE {
             return Err(invalid(
                 "Q8G256 HC down needs K == 8192 and an output tile of 1",
             ));
         }
+        self.gemv_q8g_hc_down_rows_launch(weight, x, y, m, k, hc_act_scale, rows, no, false)
+    }
+
+    /// One HC down launch: `no` weight rows per workgroup, `pin` the x-row chunked variant (the
+    /// two-row tile at 5 and 8 rows only).
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q8g_hc_down_rows_launch(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        hc_act_scale: Option<f32>,
+        rows: usize,
+        no: usize,
+        pin: bool,
+    ) -> HipResult<()> {
+        Self::q8g_check(weight, x, y, m, k, rows)?;
+        if k != Q8G_K4_K || !(!pin && no == Q8G_K4_TILE || pin && no == 2 && matches!(rows, 5 | 8))
+        {
+            return Err(invalid("Q8G256 HC down: no such output tile"));
+        }
         self.bind_thread()?;
-        let func = format!("gemv_q8g_k4_rows_o{no}_r{rows}");
+        let func = format!(
+            "gemv_q8g_k4_rows_o{no}{}_r{rows}",
+            if pin { "_pin" } else { "" }
+        );
         self.ensure_kernel(Q8G_MODULE, kernels::QWEN4_GEMV_Q8G_SRC, &func)?;
         let w_ptr = weight.buf.as_ptr();
         let x_ptr = x.buf.as_ptr();
@@ -375,6 +466,7 @@ impl Gpu {
         k: usize,
         rows: usize,
     ) -> HipResult<()> {
+        let gfx1201 = self.arch_caps.is_gfx1201();
         if rows > Q8G_MAX_ROWS {
             if rows > crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS {
                 return Err(invalid("Q8G256 GEMV serves at most 64 activation rows"));
@@ -390,11 +482,11 @@ impl Gpu {
                     .zip(&ys)
                     .map(|((w, _, m), y)| (*w, y, *m))
                     .collect();
-                self.gemv_q8g_multi_tile(&group, &xg, k, n, plain_tile(k, n))?;
+                self.gemv_q8g_multi_tile(&group, &xg, k, n, multi_tile(k, n, gfx1201))?;
             }
             return Ok(());
         }
-        self.gemv_q8g_multi_tile(parts, x, k, rows, plain_tile(k, rows))
+        self.gemv_q8g_multi_tile(parts, x, k, rows, multi_tile(k, rows, gfx1201))
     }
 
     /// [`Gpu::gemv_q8g_multi`] with an explicit output tile `no` (weight rows per wave, 1 or 2):
