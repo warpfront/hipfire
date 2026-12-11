@@ -1,0 +1,41 @@
+Q8G256 prefill WMMA GEMM unroll per trunk shape (gemm_q8g256_wmma_gfx12 vs _u4_gfx12)
+card: AMD Radeon AI PRO R9700 (gfx1201), ROCm 7.2.2, 2026-12-11
+method: standalone hipModule harness, the shipped gemm_q8_0_wmma_gfx12 object against this branch's
+gemm_q8g256_wmma.gfx12.hip (hipcc --genco --offload-arch=gfx1201 -O3); the same int8 codes and f16
+scales in both layouts, F16 X [2048, K]; "cold" rotates the weight over >= 320 MiB of copies (each
+launch starts from DRAM, as a prefill chunk's projection does); hipGraph per-launch times; outputs
+compared bitwise against the Q8_0 kernel (0 differing in every run). Two repetitions per variant.
+unroll 1 (gemm_q8g256_wmma_gfx12): 81 VGPRs, occupancy 16; unroll 4 (_u4_gfx12): 97 VGPRs, occupancy 12.
+
+== gemm_q8g256_wmma_gfx12 (rep 1)
+  [8192, 2048] N=2048 cold: q8_0 2488.3 us | q8g256 3532.5 us | ratio 1.42
+    differing: 0
+  [4096, 2048] N=2048 cold: q8_0 1108.2 us | q8g256 1152.3 us | ratio 1.04
+    differing: 0
+  [2048, 4096] N=2048 cold: q8_0 1062.5 us | q8g256 1109.7 us | ratio 1.04
+    differing: 0
+== gemm_q8g256_wmma_gfx12 (rep 2)
+  [8192, 2048] N=2048 cold: q8_0 2502.8 us | q8g256 3462.6 us | ratio 1.38
+    differing: 0
+  [4096, 2048] N=2048 cold: q8_0 1101.0 us | q8g256 1146.3 us | ratio 1.04
+    differing: 0
+  [2048, 4096] N=2048 cold: q8_0 1063.2 us | q8g256 1099.4 us | ratio 1.03
+    differing: 0
+== gemm_q8g256_wmma_u4_gfx12 (rep 1)
+  [8192, 2048] N=2048 cold: q8_0 2498.3 us | q8g256 2599.8 us | ratio 1.04
+    differing: 0
+  [4096, 2048] N=2048 cold: q8_0 1098.7 us | q8g256 1248.3 us | ratio 1.14
+    differing: 0
+  [2048, 4096] N=2048 cold: q8_0 1071.9 us | q8g256 1253.4 us | ratio 1.17
+    differing: 0
+== gemm_q8g256_wmma_u4_gfx12 (rep 2)
+  [8192, 2048] N=2048 cold: q8_0 2511.6 us | q8g256 2611.2 us | ratio 1.04
+    differing: 0
+  [4096, 2048] N=2048 cold: q8_0 1115.2 us | q8g256 1235.6 us | ratio 1.11
+    differing: 0
+  [2048, 4096] N=2048 cold: q8_0 1076.7 us | q8g256 1253.4 us | ratio 1.16
+    differing: 0
+
+selection: m >= Q8G_WMMA_U4_MIN_M = 8192 (the [8192, 2048] GDN qkv / QSA q) takes _u4 (1.04x the
+Q8_0 kernel; unroll 1 is 1.38-1.42x); the [4096, 2048] and [2048, 4096] projections take unroll 1
+(1.03-1.04x; unroll 4 is 1.11-1.17x).

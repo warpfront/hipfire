@@ -4329,6 +4329,11 @@ pub const GEMM_HFQ4G256_MOE_GROUPED_MMQ_K4_GFX11_DGPU_SRC: &str =
 pub const GEMM_Q8_0_WMMA_GFX12_SRC: &str =
     include_str!("../../../kernels/src/gemm_q8_0_wmma.gfx12.hip");
 
+/// The Q8G256 twin of `GEMM_Q8_0_WMMA_GFX12_SRC` (gfx12): the prefill GEMM of a Q8_0 weight
+/// regrouped in place to Q8G256 (`Gpu::repack_q8_0_q8g256`), bitwise the Q8_0 kernel's outputs.
+pub const GEMM_Q8G256_WMMA_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8g256_wmma.gfx12.hip");
+
 /// Non-residual WMMA Q8_0 GEMM (RDNA3+ / gfx1100+). Generic variant
 /// using the cross-RDNA `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32`
 /// intrinsic — works on gfx1100/gfx115x/gfx1200, distinct from the

@@ -115,6 +115,12 @@ fn trunk_tile(m: usize, k: usize, rows: usize) -> usize {
     }
 }
 
+/// Smallest weight height whose Q8G256 prefill GEMM unrolls a record's four block pairs
+/// (`gemm_q8g256_wmma_u4_gfx12`); shorter weights run the one-pair body at full occupancy. Both
+/// give the same bits.
+// selector-receipt: receipts/selectors/q8g_wmma_unroll.json
+const Q8G_WMMA_U4_MIN_M: usize = 8192;
+
 /// Output rows per workgroup of the K-split HC down.
 const Q8G_K4_TILE: usize = 1;
 
@@ -254,6 +260,81 @@ impl Gpu {
                 Err(error)
             }
         }
+    }
+
+    /// `Y[n, m] = X[n, k] @ W[m, k]^T` of a Q8G256 weight over `n` activation rows on the gfx12
+    /// WMMA route: `gemm_q8g256_wmma_gfx12`, bitwise [`Gpu::gemm_q8_0_wmma`] on the Q8_0 weight
+    /// `W` regroups (F16 activations, F16 dequant, the same WMMA order). The prefill GEMM of a
+    /// trunk weight regrouped in place. Exact gfx12, `k % 256 == 0`; an F16 `x` is consumed as is.
+    pub fn gemm_q8g256_wmma(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        let func = if m >= Q8G_WMMA_U4_MIN_M {
+            "gemm_q8g256_wmma_u4_gfx12"
+        } else {
+            "gemm_q8g256_wmma_gfx12"
+        };
+        if !self.arch_caps.is_rdna4() {
+            return Err(invalid("gemm_q8g256_wmma: gfx12 (RDNA4) only"));
+        }
+        let bytes =
+            q8g256_bytes(m, k).ok_or_else(|| invalid("gemm_q8g256_wmma needs K % 256 == 0"))?;
+        if n == 0
+            || weight.dtype != DType::Q8G256
+            || weight.buf.size() < bytes
+            || !matches!(x.dtype, DType::F32 | DType::F16)
+            || y.dtype != DType::F32
+            || y.buf.size() < n * m * 4
+        {
+            return Err(invalid(
+                "gemm_q8g256_wmma needs a full Q8G256 weight, F32 / F16 [n, k] x and F32 [n, m] y",
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemm_q8g256_wmma_gfx12",
+            kernels::GEMM_Q8G256_WMMA_GFX12_SRC,
+            func,
+        )?;
+        let x_ptr = if x.dtype == DType::F16 {
+            x.buf.as_ptr()
+        } else {
+            self.convert_fp16_x_uncached(x, n * k)?
+        };
+        let w_ptr = weight.buf.as_ptr();
+        let y_ptr = y.buf.as_ptr();
+        let (m_val, k_val, n_val) = (m as i32, k as i32, n as i32);
+        let mut params: Vec<*mut c_void> = vec![
+            &w_ptr as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &y_ptr as *const _ as *mut c_void,
+            &m_val as *const _ as *mut c_void,
+            &k_val as *const _ as *mut c_void,
+            &n_val as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            func,
+            [m.div_ceil(16) as u32, n.div_ceil(16) as u32, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(w_ptr);
+                b.push_ptr(x_ptr);
+                b.push_ptr(y_ptr);
+                b.push_i32(m_val);
+                b.push_i32(k_val);
+                b.push_i32(n_val);
+                b
+            },
+        )
     }
 
     fn q8g_check(
@@ -688,6 +769,62 @@ mod tests {
         assert_eq!(plain_tile(2048, 512, 1), 2);
         assert_eq!(plain_tile(8192, 256, 1), 2);
         assert_eq!(plain_tile(8192, 256, 4), 1);
+    }
+
+    /// The prefill GEMM of a Q8G256 trunk weight (rows past the few-row window) is bitwise the
+    /// `gemm_q8_0_wmma` it replaces on the Q8_0 source: the same codes, scales, F16 dequant and
+    /// WMMA order, so prefill numerics do not move when the weight is regrouped in place.
+    #[test]
+    fn prefill_gemm_on_a_repacked_weight_is_bitwise_the_q8_0_wmma_gemm() {
+        let Some((mut gpu, _guard)) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !gpu.arch_caps.is_rdna4() {
+            eprintln!("skip: the Q8G256 prefill GEMM is gfx12 only");
+            return;
+        }
+        for (m, k) in [
+            (8192usize, 2048usize),
+            (4096, 2048),
+            (2048, 4096),
+            (32, 2048),
+        ] {
+            let host = q8_0_bytes(m, k, 11 + m as u32);
+            let mut q8 = gpu.upload_raw(&host, &[host.len()]).expect("upload");
+            q8.dtype = DType::Q8_0;
+            let w = gpu.repack_q8_0_q8g256(&q8, m, k).expect("repack");
+            for n in [9usize, 17, 64, 100, 513] {
+                let xs: Vec<f32> = (0..n * k)
+                    .map(|i| ((i * 29 % 97) as f32 - 48.0) / 31.0)
+                    .collect();
+                let x = gpu.upload_f32(&xs, &[n, k]).expect("x");
+                let (ya, yb) = (
+                    gpu.zeros(&[n, m], DType::F32).expect("ya"),
+                    gpu.zeros(&[n, m], DType::F32).expect("yb"),
+                );
+                gpu.gemm_q8_0_wmma(&q8, &x, &ya, m, k, n)
+                    .expect("q8_0 wmma");
+                gpu.gemm_q8g256_wmma(&w, &x, &yb, m, k, n)
+                    .expect("q8g256 wmma");
+                let (a, b) = (
+                    gpu.download_f32(&ya).unwrap(),
+                    gpu.download_f32(&yb).unwrap(),
+                );
+                let differs = a
+                    .iter()
+                    .zip(&b)
+                    .filter(|(p, q)| p.to_bits() != q.to_bits())
+                    .count();
+                assert_eq!(differs, 0, "[{m}, {k}] n={n}: {differs} outputs differ");
+                for t in [x, ya, yb] {
+                    gpu.free_tensor(t).ok();
+                }
+            }
+            for t in [w, q8] {
+                gpu.free_tensor(t).ok();
+            }
+        }
     }
 
     #[test]

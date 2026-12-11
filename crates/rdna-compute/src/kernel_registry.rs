@@ -5473,6 +5473,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::GEMM_Q8_0_WMMA_GFX12_SRC,
             ["gemm_q8_0_wmma_gfx12"]
         );
+        // Prefill GEMM of the Q8G256-regrouped Q8_0 trunk (Qwen4-35B-A3B), bitwise the above.
+        add!(
+            "gemm_q8g256_wmma_gfx12",
+            kernels::GEMM_Q8G256_WMMA_GFX12_SRC,
+            ["gemm_q8g256_wmma_gfx12", "gemm_q8g256_wmma_u4_gfx12"]
+        );
         add!(
             "gemm_q8_0_mmq_i8_gfx12",
             kernels::GEMM_Q8_0_MMQ_I8_GFX12_SRC,
@@ -13921,8 +13927,9 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
-        // Exact gfx1201 Qwen4 35B-A3B Q8G256 decode copies of the HC mixers.
-        const Q8G_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_q8g"];
+        // Exact gfx1201 Qwen4 35B-A3B Q8G256 decode copies of the HC mixers, and the prefill
+        // GEMM of its Q8_0 trunk regrouped to Q8G256 in place.
+        const Q8G_ADDED_MODULES: [&str; 2] = ["qwen4_gemv_q8g", "gemm_q8g256_wmma_gfx12"];
         // The K=2048 draft-head top-8 re-score (shares the MQ6G256V2 source family).
         const TOPK8_K2048_ADDED_MODULES: [&str; 1] = ["topk8_rescore_mq6g256v2_k2048"];
         // The DFlash2 ranked draft head (`developer.qwen4_dflash2_rank_head`): its

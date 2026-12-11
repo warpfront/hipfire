@@ -1853,76 +1853,6 @@ pub fn decode_q8_copy_bytes_at(
     Ok(total)
 }
 
-/// Name suffixes, below `model.language_model.layers.{i}.`, of a GDN layer's Q8_0 sources of the
-/// trunk decode copies, in trunk slot order (`crate::gpu_forward::DECODE_Q8_TRUNK_PER_LAYER`):
-/// qkv, z, out.
-pub(crate) const DECODE_Q8_TRUNK_GDN_SUFFIXES: [&str; 3] = [
-    "linear_attn.in_proj_qkv.weight",
-    "linear_attn.in_proj_z.weight",
-    "linear_attn.out_proj.weight",
-];
-
-/// The QSA layer's sources of the trunk decode copies: q and o (no z slot).
-pub(crate) const DECODE_Q8_TRUNK_QSA_SUFFIXES: [&str; 2] =
-    ["self_attn.q_proj.weight", "self_attn.o_proj.weight"];
-
-/// Device bytes of the trunk decode copies a forward over `weights` builds for trunk layers
-/// `0..num_layers` (`Gpu::repack_q8_0_q8g256`: `k / 256` records of 272 bytes per row, the
-/// source's own byte count). All or nothing, as the build is: 0 unless every layer owns its GDN
-/// (qkv, z, out) or QSA (q, o) sources resident, non-tied, rank-2 Q8_0, of a shape the Q8G256
-/// rows GEMV serves. A source is Q8_0 when its manifest entry declares it or when its payload
-/// (`bytes_of`, the artifact's bytes) is exactly the Q8_0 size of its shape: an admitted
-/// manifest may declare the recipe's MQ6G256V2 for a trunk projection whose file holds the Q8F16
-/// payload the forward loads (the published `qwen4-35b-a3b.mq4-xts-rtn-sym`).
-pub fn decode_q8_trunk_bytes_at(
-    weights: &[WeightEntry],
-    num_layers: usize,
-    bytes_of: &dyn Fn(&WeightEntry) -> Option<u64>,
-) -> Result<u64, String> {
-    use rdna_compute::DType;
-    let q8_payload = |entry: &WeightEntry| {
-        entry.dtype == DType::Q8_0
-            || decode_q8_copy_bytes(entry.logical_shape[0], entry.logical_shape[1])
-                .is_some_and(|q8| bytes_of(entry) == Some(q8))
-    };
-    let find = |name: &str| weights.iter().find(|entry| entry.name == name);
-    let mut total = 0u64;
-    for layer in 0..num_layers {
-        let prefix = format!("model.language_model.layers.{layer}.");
-        let gdn = find(&format!("{prefix}{}", DECODE_Q8_TRUNK_GDN_SUFFIXES[0])).is_some();
-        let suffixes: &[&str] = if gdn {
-            &DECODE_Q8_TRUNK_GDN_SUFFIXES
-        } else {
-            &DECODE_Q8_TRUNK_QSA_SUFFIXES
-        };
-        for suffix in suffixes {
-            let Some(entry) = find(&format!("{prefix}{suffix}")).filter(|entry| {
-                entry.logical_shape.len() == 2
-                    && q8_payload(entry)
-                    && !entry.residency.is_external()
-                    && !matches!(entry.policy, ShardPolicy::Tied { .. })
-                    && rdna_compute::Gpu::gemv_q8g_rows_admits(
-                        entry.logical_shape[0],
-                        entry.logical_shape[1],
-                        1,
-                    )
-            }) else {
-                return Ok(0);
-            };
-            let Some(bytes) = rdna_compute::gemv_q8g::q8g256_bytes(
-                entry.logical_shape[0],
-                entry.logical_shape[1],
-            ) else {
-                return Ok(0);
-            };
-            total = total
-                .checked_add(bytes as u64)
-                .ok_or_else(|| format!("trunk decode copy bytes of layer {layer} overflow"))?;
-        }
-    }
-    Ok(total)
-}
-
 /// The census charge of the decode copies the forward builds after expert placement:
 /// [`decode_q8_copy_bytes_at`] over the slots of the kind [`crate::gpu_forward::qwen4_decode_q8_copies`]
 /// returns (the forward's own rule, over a whole single-scope model, which is what a census
@@ -1934,23 +1864,13 @@ pub fn decode_q8_charge_at(
     weights: &[WeightEntry],
     num_layers: usize,
     local_width: Option<usize>,
-    bytes_of: &dyn Fn(&WeightEntry) -> Option<u64>,
 ) -> Result<u64, String> {
-    let per_layer = match crate::gpu_forward::qwen4_decode_q8_copies(profile, caps, true) {
+    match crate::gpu_forward::qwen4_decode_q8_copies(profile, caps, true) {
         Some(kind) if profile.is_moe_35b() => {
-            decode_q8_copy_bytes_at(weights, num_layers, local_width, kind.slots())?
+            decode_q8_copy_bytes_at(weights, num_layers, local_width, kind.slots())
         }
-        _ => 0,
-    };
-    // The trunk decode copies (`qwen4_trunk_q8g_copies`), their own all-or-nothing table.
-    let trunk = if crate::gpu_forward::qwen4_trunk_q8g_copies(profile, caps, true) {
-        decode_q8_trunk_bytes_at(weights, num_layers, bytes_of)?
-    } else {
-        0
-    };
-    per_layer
-        .checked_add(trunk)
-        .ok_or_else(|| "Q8 decode copy bytes overflow".to_string())
+        _ => Ok(0),
+    }
 }
 
 /// Whether `entry` is a lazily F16-shadowed BF16 owner of the trunk
@@ -5190,7 +5110,6 @@ fn placement_inputs_charged(
         weights,
         config.num_hidden_layers,
         local.shared_width,
-        bytes_of,
     )
     .map_err(|error| format!("qwen4: {error}"))?;
     // A decode-share load that keeps the shadows in the donor tail
@@ -7764,21 +7683,10 @@ mod tests {
         // gfx1201 and gfx1151 add the router [256, 2048] and the selector [1, 2048] per layer.
         let g1201 = full + layers as u64 * (q8(256, 2048) + q8(1, 2048));
         assert_eq!(g1201, 512_578_560);
-        // This manifest's trunk projections are the default recipe's MQ6G256V2, so gfx1201 builds
-        // no trunk decode copies (`qwen4_trunk_q8g_copies` regroups Q8_0 sources only; see
-        // `trunk_q8g_copies_are_charged_for_the_35b_on_gfx1201_only`).
         let caps =
             |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
         let charge = |profile: &Qwen4Profile, arch: &str| {
-            decode_q8_charge_at(
-                profile,
-                &caps(arch),
-                &manifest.weights,
-                layers,
-                None,
-                &|_| None,
-            )
-            .unwrap()
+            decode_q8_charge_at(profile, &caps(arch), &manifest.weights, layers, None).unwrap()
         };
         for (arch, kind, expected) in [
             ("gfx1151", DecodeCopyKind::Q8g, g1201),
@@ -7838,8 +7746,7 @@ mod tests {
                 &caps("gfx1151"),
                 &dtype_drift,
                 layers,
-                None,
-                &|_| None
+                None
             ),
             Ok(0)
         );
@@ -7851,8 +7758,7 @@ mod tests {
                 &caps("gfx1201"),
                 &dtype_drift,
                 layers,
-                None,
-                &|_| None
+                None
             ),
             Ok(0)
         );
@@ -7865,7 +7771,6 @@ mod tests {
                 &manifest.weights,
                 layers,
                 Some(384),
-                &|_| None,
             ),
             Ok(layers as u64
                 * (4 * q8(256, 8192)
@@ -7879,126 +7784,6 @@ mod tests {
         assert!(include_str!("../../rdna-compute/src/gemv.rs")
             .contains("self.alloc_tensor(&[m * k / 32 * 34], DType::Q8_0)?;"));
         assert!(include_str!("../../rdna-compute/src/gemv_q8g.rs").contains("q8g256_bytes(m, k)"));
-    }
-
-    /// The trunk decode copies (`qwen4_trunk_q8g_copies`): the Qwen4-35B-A3B on exact gfx1201 over
-    /// a whole single-scope model, never gfx1151 / gfx1100, Flash-Next or a band, and all or
-    /// nothing over the 30 GDN (qkv, z, out) and 10 QSA (q, o) layers' resident Q8_0 sources.
-    #[test]
-    fn trunk_q8g_copies_are_charged_for_the_35b_on_gfx1201_only() {
-        use crate::config::Qwen4Profile;
-        use crate::gpu_forward::qwen4_trunk_q8g_copies;
-        use rdna_compute::arch_caps::ArchCaps;
-        use rdna_compute::feature_flags::FeatureFlags;
-        let config = Qwen4Config::from_nested_json(include_str!(
-            "../tests/fixtures/qwen4_35b_a3b_config.json"
-        ))
-        .unwrap();
-        let manifest = crate::weights::Qwen4Manifest::build(&config).unwrap();
-        let layers = config.num_hidden_layers;
-        // The published `qwen4-35b-a3b.mq4-xts-rtn-sym` stores the attention / GDN projections as
-        // Q8_0 (Q8F16); the config's default recipe declares them MQ6G256V2 (which builds none).
-        let q8_trunk = |weights: &[WeightEntry]| -> Vec<WeightEntry> {
-            let mut weights = weights.to_vec();
-            for entry in &mut weights {
-                if DECODE_Q8_TRUNK_GDN_SUFFIXES
-                    .iter()
-                    .chain(&DECODE_Q8_TRUNK_QSA_SUFFIXES)
-                    .any(|suffix| entry.name.ends_with(suffix) && entry.name.contains(".layers."))
-                {
-                    entry.dtype = rdna_compute::DType::Q8_0;
-                }
-            }
-            weights
-        };
-        // `bytes_of`: the artifact's payload bytes. The published file declares the trunk
-        // projections MQ6G256V2 in its admitted manifest but stores Q8F16 (Q8_0) payloads, which
-        // the forward loads and copies; an MQ6G256V2 payload has 200 bytes per 256 weights.
-        let q8_bytes = |entry: &WeightEntry| -> Option<u64> {
-            let elements: usize = entry.logical_shape.iter().product();
-            Some((elements / 32 * 34) as u64)
-        };
-        let mq6_bytes = |entry: &WeightEntry| -> Option<u64> {
-            let elements: usize = entry.logical_shape.iter().product();
-            Some((elements / 256 * 200) as u64)
-        };
-        assert_eq!(
-            decode_q8_trunk_bytes_at(&manifest.weights, layers, &mq6_bytes),
-            Ok(0)
-        );
-        let declared_mq6_payload_q8 =
-            decode_q8_trunk_bytes_at(&manifest.weights, layers, &q8_bytes).unwrap();
-        let weights = q8_trunk(&manifest.weights);
-        let q8 = |m: u64, k: u64| m * k / 32 * 34;
-        // Per GDN layer qkv [8192, 2048], z [4096, 2048], out [2048, 4096]; per QSA layer
-        // q [8192, 2048] and o [2048, 4096]; 30 GDN and 10 QSA layers.
-        let trunk = 30 * (q8(8192, 2048) + q8(4096, 2048) + q8(2048, 4096))
-            + 10 * (q8(8192, 2048) + q8(2048, 4096));
-        let caps =
-            |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
-        assert!(qwen4_trunk_q8g_copies(
-            &Qwen4Profile::Moe35bA3b,
-            &caps("gfx1201"),
-            true
-        ));
-        assert!(!qwen4_trunk_q8g_copies(
-            &Qwen4Profile::Moe35bA3b,
-            &caps("gfx1201"),
-            false
-        ));
-        for arch in ["gfx1151", "gfx1100", "gfx1200", "gfx942"] {
-            assert!(
-                !qwen4_trunk_q8g_copies(&Qwen4Profile::Moe35bA3b, &caps(arch), true),
-                "{arch}"
-            );
-        }
-        for profile in [Qwen4Profile::FlashNext, Qwen4Profile::FlashNextArOnly] {
-            assert!(!qwen4_trunk_q8g_copies(&profile, &caps("gfx1201"), true));
-        }
-        assert_eq!(trunk, 1_336_934_400);
-        assert_eq!(declared_mq6_payload_q8, trunk);
-        assert_eq!(
-            decode_q8_trunk_bytes_at(&weights, layers, &mq6_bytes),
-            Ok(trunk)
-        );
-        // The census charge on gfx1201 adds them to the nine per-layer copies; gfx1151 does not.
-        let base = decode_q8_charge_at(
-            &Qwen4Profile::Moe35bA3b,
-            &caps("gfx1151"),
-            &manifest.weights,
-            layers,
-            None,
-            &q8_bytes,
-        )
-        .unwrap();
-        assert_eq!(
-            decode_q8_charge_at(
-                &Qwen4Profile::Moe35bA3b,
-                &caps("gfx1201"),
-                &manifest.weights,
-                layers,
-                None,
-                &q8_bytes,
-            ),
-            Ok(base + trunk)
-        );
-        // One trunk source that is not Q8_0 builds, hence charges, no trunk copy.
-        let mut drift = weights.clone();
-        drift
-            .iter_mut()
-            .find(|entry| entry.name == "model.language_model.layers.3.self_attn.o_proj.weight")
-            .unwrap()
-            .dtype = rdna_compute::DType::MQ4G256V2;
-        assert_eq!(decode_q8_trunk_bytes_at(&drift, layers, &mq6_bytes), Ok(0));
-        // A missing GDN z drops the whole table too.
-        let missing: Vec<_> = weights
-            .iter()
-            .filter(|entry| {
-                entry.name != "model.language_model.layers.0.linear_attn.in_proj_z.weight"
-            })
-            .cloned()
-            .collect();
-        assert_eq!(decode_q8_trunk_bytes_at(&missing, layers, &q8_bytes), Ok(0));
     }
 
     /// The shadows are physical owners DUPLICATING the original BF16 weights:
