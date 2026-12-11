@@ -535,22 +535,23 @@ impl Deepseek4Bundle {
                         == Some("1"),
                 };
                 let mut bodies = std::mem::take(&mut pbs.dspark_verify_pm4);
-                // SAFETY: the upload above is synchronous and covers every dynamic
-                // input of the body; `PrefillBatchScratch` clears the tapes before
-                // it moves a captured allocation.
-                let result = unsafe {
-                    bodies.run_window(gpu, n_verify, position, transport, &log, |gpu| {
-                        forward_prefill_batch_chunk_preuploaded(
-                            &self.config,
-                            &self.weights,
-                            &mut self.state,
-                            gpu,
-                            &pbs,
-                            block,
-                            position as u32,
-                        )
-                    })
+                let body = |gpu: &mut Gpu| {
+                    forward_prefill_batch_chunk_preuploaded(
+                        &self.config,
+                        &self.weights,
+                        &mut self.state,
+                        gpu,
+                        &pbs,
+                        block,
+                        position as u32,
+                    )
                 };
+                // SAFETY: the upload above is synchronous and covers every dynamic
+                // input of the body. `ensure_idx_score_capacity` clears the tapes
+                // before it replaces `idx_scores_batch`; the compressor cache growth
+                // in `ensure_compressor_capacity` does not clear them (as on beta).
+                let result =
+                    unsafe { bodies.run_window(gpu, n_verify, position, transport, &log, body) };
                 pbs.dspark_verify_pm4 = bodies;
                 result
             })()
