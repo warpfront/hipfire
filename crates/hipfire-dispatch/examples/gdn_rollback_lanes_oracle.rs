@@ -113,6 +113,15 @@ fn upload(gpu: &Gpu, bytes: &[u8]) -> GpuTensor {
     gpu.upload_raw(bytes, &[bytes.len()]).expect("upload")
 }
 
+/// `bytes` as a `dtype` tensor: the per-lane launchers check the dtypes Qwen4 allocates
+/// (F32 recurrence input, the state format's ring dtype, F16 residual planes).
+fn upload_as(gpu: &Gpu, bytes: &[u8], dtype: DType) -> GpuTensor {
+    let mut t = upload(gpu, bytes);
+    t.shape = vec![bytes.len() / dtype.size()];
+    t.dtype = dtype;
+    t
+}
+
 fn fill(gpu: &Gpu, t: &GpuTensor, bytes: &[u8]) {
     assert_eq!(t.byte_size(), bytes.len());
     gpu.bind_thread().expect("bind");
@@ -184,13 +193,16 @@ fn build(
             let layers: Vec<Layer> = init
                 .iter()
                 .map(|(rec, ring, history, saved, residual)| Layer {
-                    recurrence: upload(gpu, rec),
-                    ring: upload(gpu, ring),
+                    recurrence: upload_as(gpu, rec, DType::F32),
+                    ring: upload_as(gpu, ring, format.dtype()),
                     history: upload(gpu, history),
                     history_saved: upload(gpu, saved),
-                    residual: residual
-                        .as_ref()
-                        .map(|(live, entry)| (upload(gpu, live), upload(gpu, entry))),
+                    residual: residual.as_ref().map(|(live, entry)| {
+                        (
+                            upload_as(gpu, live, DType::F16),
+                            upload_as(gpu, entry, DType::F16),
+                        )
+                    }),
                 })
                 .collect();
             assert_eq!(layers[0].ring.byte_size(), (r + 2) * slot);
@@ -419,12 +431,10 @@ fn world_diff(gpu: &Gpu, a: &[Lane], b: &[Lane], keeps: Option<&[usize]>, slot: 
         for (x, y) in la.layers.iter().zip(&lb.layers) {
             total += match keeps {
                 Some(k) => {
-                    let at = (TO + k[i] - 1) * slot;
-                    diff(
-                        gpu,
-                        &x.ring.sub_offset(at, slot),
-                        &y.ring.sub_offset(at, slot),
-                    )
+                    // `slot` is bytes; the views count elements of the ring's dtype.
+                    let unit = x.ring.dtype.size();
+                    let (at, n) = ((TO + k[i] - 1) * slot / unit, slot / unit);
+                    diff(gpu, &x.ring.sub_offset(at, n), &y.ring.sub_offset(at, n))
                 }
                 None => diff(gpu, &x.ring, &y.ring),
             };
