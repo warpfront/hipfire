@@ -4321,9 +4321,11 @@ pub fn admit_dflash_verify_pm4(
     if !env_opt_in {
         return Err("HIPFIRE_DFLASH_VERIFY_PM4 is not set to 1".into());
     }
-    if arch != "gfx1201" && !(arch == "gfx1100" && gfx1100_split_verify) {
+    // gfx1151 is admitted opt-in only: HIPF-1143 measured armed decode 22-24%
+    // slower than the HIP verify route there, with byte-equal output.
+    if arch != "gfx1201" && arch != "gfx1151" && !(arch == "gfx1100" && gfx1100_split_verify) {
         return Err(format!(
-            "arch is {arch}, not exact gfx1201 or admitted gfx1100 split verifier"
+            "arch is {arch}, not exact gfx1201, gfx1151 or admitted gfx1100 split verifier"
         ));
     }
     if !single_gpu {
@@ -4945,7 +4947,7 @@ mod admit_dflash_verify_pm4_tests {
         .unwrap_err();
         assert_eq!(
             err,
-            "arch is gfx1100, not exact gfx1201 or admitted gfx1100 split verifier"
+            "arch is gfx1100, not exact gfx1201, gfx1151 or admitted gfx1100 split verifier"
         );
     }
 
@@ -4954,6 +4956,15 @@ mod admit_dflash_verify_pm4_tests {
         assert!(admit(Args {
             arch: "gfx1100",
             gfx1100_split_verify: true,
+            ..Args::default()
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn admits_gfx1151() {
+        assert!(admit(Args {
+            arch: "gfx1151",
             ..Args::default()
         })
         .is_ok());
