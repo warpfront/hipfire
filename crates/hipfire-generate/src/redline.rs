@@ -19,13 +19,13 @@ use crate::common::*;
 use hipfire_arch_deepseek4 as deepseek4;
 use hipfire_arch_lfm2moe as lfm2moe;
 use hipfire_arch_qwen35::carrier::Qwen35Bundle;
-use hipfire_arch_qwen35::dflash_verify_pm4::{
-    DflashVerifyPm4, DflashVerifyPm4Phase, DFLASH_VERIFY_PM4_BLOCK,
-};
 use hipfire_arch_qwen35::qwen35;
 use hipfire_arch_qwen35::speculative::{
     verify_dflash_block, verify_dflash_block_retained, DeltaNetSnapshot, GdnTape,
     HiddenStateRingBuffer, ModelSlot, VerifyScratch,
+};
+use hipfire_dispatch::dflash_verify_pm4::{
+    DflashVerifyPm4, DflashVerifyPm4Phase, DFLASH_VERIFY_PM4_BLOCK,
 };
 use hipfire_engine::redline::{
     redline_append_buffer, redline_append_tensor, redline_append_tensor_region,

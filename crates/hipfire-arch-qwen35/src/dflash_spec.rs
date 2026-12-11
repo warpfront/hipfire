@@ -10,7 +10,6 @@
 //! [`Speculator`] trait, and [`build_dflash_speculator`] (its env-resolving
 //! constructor). All types here are qwen35 + runtime types — no loader types —
 //! so the loader only calls in; it never owns the DFlash mechanics.
-use crate::dflash_verify_pm4::{DflashVerifyPm4, DFLASH_VERIFY_PM4_BLOCK};
 use crate::qwen35::{self, DeltaNetState, Qwen35Config, Qwen35Scratch, Qwen35Weights, StateQuant};
 use crate::speculative::{
     apply_host_ar_trunc, bytes_fit_admitted_context, sample_categorical,
@@ -22,6 +21,7 @@ use crate::speculative::{
     DflashLookup, DflashTargetParts, GdnTape, HiddenStateRingBuffer, ModelSlot, RailgunStep,
     SpecStepResult, TurnCheckpoint, VerifyScratch,
 };
+use hipfire_dispatch::dflash_verify_pm4::{DflashVerifyPm4, DFLASH_VERIFY_PM4_BLOCK};
 use hipfire_runtime::checkpoint_pool::prefix_fingerprint;
 use hipfire_runtime::dflash::{
     draft_seed_backfill_reads_host, DflashConfig, DflashScratch, DflashWeights, DraftCtxMode,
