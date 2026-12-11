@@ -22,9 +22,10 @@
 //! 64 NaN-sentinel guard floats on both sides. Exit status is nonzero on any
 //! mismatch.
 //!
-//! Timing (trunk shard shapes of the C8 AR step, K = 2560 / 3072): the weight
-//! set is replicated to > 512 MB and cycled so every launch reads cold HBM, like
-//! 36 layers back to back. Prints one `TIME` line per (shape, R, variant):
+//! Timing (trunk shard shapes of the C8 AR step, K = 2560 / 3072; the LM head at
+//! K = 2048 / 2560 and the Qwen4-35B-A3B verify in-projections): the weight set
+//! is replicated to > 512 MB (at least two copies) and cycled so every launch
+//! reads cold HBM, like 36 layers back to back. Prints one `TIME` line per (shape, R, variant):
 //! microseconds per launch (host-timed loop of back-to-back launches, median of
 //! 5 passes) and weight GB/s. Host launch cost is included; for kernel-exact
 //! numbers run the same binary under `rocprofv3 --kernel-trace`.
@@ -534,6 +535,13 @@ fn cases() -> Vec<Case> {
         quad("qsa_in_x4_shard", [1152, 6144, 256, 256], 2560, true),
         quad("gdn_in_x4_full", [10240, 6144, 48, 48], 2560, false),
         single("lm_head_like", 20000, 2560, false),
+        // LM head shapes (the public launcher takes the pk (8, 4) head route at 3..=8 rows on
+        // gfx1201): Qwen4-35B-A3B (K = 2048) and the Flash-Next width (K = 2560). The 35B
+        // verify's GDN (qkv, z, b, a) and QSA (q, k, v, indexer qk) in-projections x4.
+        single("q35_lm_head", 248320, 2048, true),
+        single("q38_lm_head", 248320, 2560, true),
+        quad("q35_gdn_in_x4", [8192, 4096, 32, 32], 2048, true),
+        quad("q35_qsa_in_x4", [8192, 512, 512, 640], 2048, true),
     ];
     for k in [256, 512, 768, 1280, 2304] {
         for m in [1, 7, 48, 1001] {
