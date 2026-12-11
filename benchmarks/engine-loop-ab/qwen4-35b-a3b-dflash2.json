@@ -9,6 +9,7 @@
     "draft": "~/mesh-validation/HIPF-923/fixtures/qwen4-35b-a3b-dflash2.mq4v2.hfq"
   },
   "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off",
     "HIPFIRE_DFLASH_DRAFT": "~/mesh-validation/HIPF-923/fixtures/qwen4-35b-a3b-dflash2.mq4v2.hfq"
   },
   "max_tokens": 64,

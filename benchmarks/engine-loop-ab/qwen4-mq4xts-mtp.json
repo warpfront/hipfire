@@ -7,6 +7,7 @@
     "mtp_mode": "on"
   },
   "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off",
     "HIPFIRE_PLE_FORMAT": "q4"
   },
   "max_tokens": 64,

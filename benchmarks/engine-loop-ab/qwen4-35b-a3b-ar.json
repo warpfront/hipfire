@@ -6,6 +6,9 @@
     "max_seq": 16384,
     "mtp_mode": "off"
   },
+  "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off"
+  },
   "max_tokens": 64,
   "expect_engine": true,
   "conc": {
