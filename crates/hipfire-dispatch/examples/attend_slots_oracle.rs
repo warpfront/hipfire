@@ -22,6 +22,12 @@
 //!      abs diff and max ULP are printed. fwht and fp8 have no one-sequence
 //!      windowed kernel, so a windowed case runs check 1 only (the CPU
 //!      reference of the fwht window is `hipverify/fwht_window_slots_test`).
+//!      A one-row lane takes the decode writer there, so only block slabs
+//!      must be BIT-equal.
+//!   2b. Q8: the slot rows are within `CPU_TOL` of an f64 CPU attention over
+//!      the lane's slab. When the one-sequence kernel is off by more than
+//!      `TOL` while the slot rows match the CPU, the line names the
+//!      one-sequence kernel as off and the case passes.
 //!
 //! Checks of `Step::SandwichAttention` (Q8 projections on the Wide ladder):
 //!   3. attend-only (KV sharing, `kv_proj: None`): both arenas stay
@@ -49,6 +55,9 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 const CAP: usize = 2048;
 const GAP: usize = 16;
 const TOL: f32 = 2e-2;
+/// Max abs diff of Q8 slot rows against the f64 CPU reference (as in
+/// `rdna-compute` `verify_gemma4_lanes`).
+const CPU_TOL: f32 = 1e-4;
 const HIDDEN: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -452,6 +461,74 @@ fn q8_weight(rng: &mut Rng, m: usize, k: usize) -> Vec<u8> {
     w
 }
 
+fn f16_to_f32(bits: u16) -> f32 {
+    let (sign, exp, mant) = (
+        (bits >> 15) as u32,
+        ((bits >> 10) & 0x1f) as i32,
+        (bits & 0x3ff) as f32,
+    );
+    let mag = match exp {
+        0 => mant * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1.0 + mant / 1024.0) * 2f32.powi(exp - 15),
+    };
+    if sign == 1 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// CPU attention (f64) of rows at `pos` over one lane's Q8_0 K/V slab, the
+/// ground truth that decides which kernel is off when two kernels disagree.
+fn cpu_q8(s: &Shape, q: &[f32], k: &[u8], v: &[u8], pos: &[usize]) -> Vec<f32> {
+    let row_bytes = s.nkv * s.hd / 32 * 34;
+    let rows = pos.iter().max().map_or(0, |p| p + 1);
+    let deq = |cache: &[u8]| -> Vec<f64> {
+        (0..rows * s.nkv * s.hd)
+            .map(|i| {
+                let (t, c) = (i / (s.nkv * s.hd), i % (s.nkv * s.hd));
+                let b = &cache[t * row_bytes + c / 32 * 34..];
+                f16_to_f32(u16::from_le_bytes([b[0], b[1]])) as f64 * (b[2 + c % 32] as i8) as f64
+            })
+            .collect()
+    };
+    let (kf, vf) = (deq(k), deq(v));
+    let at = |t: usize, kv_h: usize| (t * s.nkv + kv_h) * s.hd;
+    let scale = 1.0 / (s.hd as f64).sqrt();
+    let mut out = vec![0f32; pos.len() * s.nh * s.hd];
+    for (r, &p) in pos.iter().enumerate() {
+        let lo = if s.window > 0 {
+            (p + 1).saturating_sub(s.window)
+        } else {
+            0
+        };
+        for h in 0..s.nh {
+            let kv_h = h / (s.nh / s.nkv);
+            let qh = &q[(r * s.nh + h) * s.hd..][..s.hd];
+            let scores: Vec<f64> = (lo..=p)
+                .map(|t| {
+                    let kt = &kf[at(t, kv_h)..][..s.hd];
+                    qh.iter().zip(kt).map(|(&a, &b)| a as f64 * b).sum::<f64>() * scale
+                })
+                .collect();
+            let max = scores.iter().cloned().fold(f64::MIN, f64::max);
+            let e: Vec<f64> = scores.iter().map(|x| (x - max).exp()).collect();
+            let sum: f64 = e.iter().sum();
+            let mut acc = vec![0f64; s.hd];
+            for (t, w) in (lo..=p).zip(&e) {
+                for (a, &x) in acc.iter_mut().zip(&vf[at(t, kv_h)..][..s.hd]) {
+                    *a += w * x;
+                }
+            }
+            for (d, a) in acc.iter().enumerate() {
+                out[(r * s.nh + h) * s.hd + d] = (a / sum) as f32;
+            }
+        }
+    }
+    out
+}
+
 struct Case<'a> {
     s: &'a Shape,
     tier: Tier,
@@ -552,6 +629,8 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
     let (mut lane_bits, mut seq_bits, mut seq_abs, mut seq_ulp, mut finite) =
         (true, true, 0f32, 0i64, true);
     let mut decode_kv_diff = 0usize;
+    // Q8 only: max abs of the slot rows and of the one-sequence rows against the CPU.
+    let (mut cpu_slot, mut cpu_seq) = (0f32, 0f32);
     for (l, &(h, kn)) in lanes.iter().enumerate() {
         let idx: Vec<usize> = (0..n).filter(|&r| rows[r].0 == l).collect();
         let gather = |src: &[f32], w: usize| -> Vec<f32> {
@@ -561,6 +640,18 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
         };
         let (lq, lk, lv) = (gather(&q, q_dim), gather(&k, kv_dim), gather(&v, kv_dim));
         let want_out = gather(&got_out, q_dim);
+        let cpu = (tier == Tier::Q8).then(|| {
+            cpu_q8(
+                s,
+                &lq,
+                slab(&got_k, arena.k_slot, l, ks),
+                slab(&got_v, arena.v_slot, l, vs),
+                &(h..h + kn).collect::<Vec<_>>(),
+            )
+        });
+        if let Some(cpu) = &cpu {
+            cpu_slot = cpu_slot.max(diff(&want_out, cpu).0);
+        }
         let lpos: Vec<usize> = idx.iter().map(|&r| rows[r].1).collect();
         debug_assert_eq!(lpos, (h..h + kn).collect::<Vec<_>>());
         let lane_k = slab(&got_k, arena.k_slot, l, ks);
@@ -619,15 +710,29 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
                 seq_bits &= kv_eq || kn == 1;
                 decode_kv_diff += usize::from(!kv_eq && kn == 1);
                 seq_abs = seq_abs.max(abs);
+                if let Some(cpu) = &cpu {
+                    cpu_seq = cpu_seq.max(diff(&ref_out, cpu).0);
+                }
                 seq_ulp = seq_ulp.max(ulp);
             }
         }
     }
-    let seq_ok = !one_seq || (seq_bits && finite && seq_abs <= TOL);
-    ok &= lane_bits && seq_ok;
+    // With a CPU reference (Q8) it decides: the slot rows must match it, and a
+    // one-sequence kernel that is off it too is a finding of that kernel, not
+    // of the slot route. Without one, the one-sequence kernel is the reference.
+    let cpu_ok = cpu_slot <= CPU_TOL;
+    let seq_in_tol = seq_bits && finite && seq_abs <= TOL;
+    let seq_ok = !one_seq
+        || seq_in_tol
+        || (tier == Tier::Q8 && seq_bits && finite && cpu_ok && cpu_seq > CPU_TOL);
+    ok &= lane_bits && seq_ok && (tier != Tier::Q8 || cpu_ok);
     println!(
-        "  {} {:<11} {:<5} {lname:<9} rows {n:>2}: 1-lane bit-equal={lane_bits} | 1-seq {}",
-        if lane_bits && seq_ok { "PASS" } else { "FAIL" },
+        "  {} {:<11} {:<5} {lname:<9} rows {n:>2}: 1-lane bit-equal={lane_bits} | 1-seq {}{}",
+        if lane_bits && seq_ok && (tier != Tier::Q8 || cpu_ok) {
+            "PASS"
+        } else {
+            "FAIL"
+        },
         s.name,
         format!("{tier:?}"),
         if one_seq {
@@ -636,6 +741,18 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             )
         } else {
             "n/a (no one-sequence windowed kernel)".into()
+        },
+        if tier == Tier::Q8 {
+            format!(
+                " | cpu: slots max_abs={cpu_slot:.3e} 1-seq max_abs={cpu_seq:.3e}{}",
+                if !seq_in_tol && cpu_seq > CPU_TOL {
+                    " (ONE-SEQUENCE KERNEL OFF THE CPU REFERENCE)"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            String::new()
         }
     );
     if matches!(lname, "ar5" | "mixed64") {
