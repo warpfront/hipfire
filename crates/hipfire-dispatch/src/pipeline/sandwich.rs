@@ -18,7 +18,7 @@
 //! arms moved verbatim, so every route issues the same launches.
 
 use crate::context::DispatchCtx;
-use crate::families::attention::{AttentionFamily, AttnParams, FullAttnParams};
+use crate::families::attention::{AttentionFamily, AttnParams, AttnSlots, FullAttnParams};
 use crate::families::fused_qkv::{FusedQkvFamily, FusedQkvParams};
 use crate::families::gemm::{GemmFamily, GemmParams};
 use crate::families::gemv::{GemvFamily, GemvParams, WeightRef};
@@ -1047,6 +1047,23 @@ pub enum KvRoute<'a> {
         row_lanes: Option<RowLanes<'a>>,
         flash_partials: Option<&'a GpuTensor>,
     },
+    /// Rows of independent sequences through slot descriptors (HIPF-941), on
+    /// every KV tier with descriptor-aware kernels (`tier`): row `r` writes
+    /// its K/V row (a query-only sublayer, KV sharing, writes none) and
+    /// attends slot `slots.row_slot[r]` causally through `positions[r]`,
+    /// windowed by [`SandwichKv::window`]. The descriptors offset from
+    /// `k_cache` / `v_cache`; `physical_cap` is one slot's capacity and
+    /// `ctx_len` bounds every `positions[r] + 1`. `flash_partials` holds at
+    /// least one row of the tier's flash-tile partials; the launcher
+    /// sub-batches the rows to fit it.
+    Slots {
+        tier: KvTierInputs,
+        givens_cos: Option<&'a GpuTensor>,
+        givens_sin: Option<&'a GpuTensor>,
+        slots: AttnSlots<'a>,
+        ctx_len: usize,
+        flash_partials: &'a GpuTensor,
+    },
 }
 
 /// The lane of each row of a [`KvRoute::Lanes`] attention, so a lane can take
@@ -1213,8 +1230,20 @@ pub struct SandwichAttentionOp<'a> {
 }
 
 impl SandwichAttentionOp<'_> {
-    pub fn validate_for_gpu(&self, _gpu: &Gpu) -> Result<(), DispatchError> {
-        self.validate()
+    pub fn validate_for_gpu(&self, gpu: &Gpu) -> Result<(), DispatchError> {
+        self.validate()?;
+        if let KvRoute::Slots {
+            ctx_len,
+            flash_partials,
+            ..
+        } = &self.kv.route
+        {
+            // The flash launcher sub-batches rows to fit the partials, but
+            // never below one row: a smaller buffer would be overrun.
+            let row = self.n_heads * ctx_len.div_ceil(gpu.attn_tile_size()) * (2 + self.head_dim);
+            need(flash_partials, row, "sandwich attention", "slot partials")?;
+        }
+        Ok(())
     }
 
     /// Checks route/rows consistency, the cache bound and the scratch the
@@ -1372,6 +1401,19 @@ impl SandwichAttentionOp<'_> {
                 if rows < 64 && active_mask >> rows != 0 {
                     return Err(invalid(format!(
                         "{L}: active mask {active_mask:#x} names rows past {rows}"
+                    )));
+                }
+                Ok(())
+            }
+            KvRoute::Slots { slots, ctx_len, .. } => {
+                if !s.batched() {
+                    return Err(invalid(format!("{L}: slot rows need the batched route")));
+                }
+                need(slots.row_slot, rows, L, "row slots")?;
+                if *ctx_len == 0 || *ctx_len > kv.physical_cap {
+                    return Err(invalid(format!(
+                        "{L}: slot context {ctx_len} outside a slot of {} rows",
+                        kv.physical_cap
                     )));
                 }
                 Ok(())
@@ -1622,6 +1664,23 @@ impl SandwichAttentionOp<'_> {
                 row_lanes.map(|m| m.map),
                 *flash_partials,
             ),
+            KvRoute::Slots {
+                tier,
+                givens_cos,
+                givens_sin,
+                slots,
+                ctx_len,
+                flash_partials,
+            } => self.attend_slots(
+                gpu,
+                ctx,
+                tier,
+                *givens_cos,
+                *givens_sin,
+                *slots,
+                *ctx_len,
+                flash_partials,
+            ),
         }
     }
 
@@ -1673,6 +1732,69 @@ impl SandwichAttentionOp<'_> {
             output_gate: None,
             output_awq_scale: None,
             output: self.attn_out,
+            slots: None,
+        };
+        if self.kv_proj.is_some() {
+            ATTENTION.run_attention(ctx, gpu, &plan, &io)
+        } else {
+            ATTENTION.run_attend_only(ctx, gpu, &plan, &io)
+        }
+    }
+
+    /// [`KvRoute::Slots`]: the shared attention family's slot write (none
+    /// for a query-only sublayer) and slot attend, for any row count.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_slots(
+        &self,
+        gpu: &mut Gpu,
+        ctx: &DispatchCtx,
+        tier: &KvTierInputs,
+        givens_cos: Option<&GpuTensor>,
+        givens_sin: Option<&GpuTensor>,
+        slots: AttnSlots<'_>,
+        ctx_len: usize,
+        flash_partials: &GpuTensor,
+    ) -> Result<(), DispatchError> {
+        let kv = &self.kv;
+        let rows = self.stream.rows;
+        // The slot path keys on the tier and applies `window` on every tier,
+        // so the plan takes the plain keys (fp8 refuses the windowed ones).
+        let plan = KvTierPlan::derive(KvTierInputs {
+            pos: self.position,
+            batch_size: rows,
+            is_tree: false,
+            q8_windowed: false,
+            window: kv.window as i32,
+            ..*tier
+        })
+        .map_err(hip)?;
+        let io = AttnParams {
+            q: self.q,
+            k: self.k,
+            v: self.v,
+            k_cache: kv.k_cache,
+            v_cache: kv.v_cache,
+            k_scales: None,
+            v_scales: None,
+            pos_buf: self.pos_buf,
+            pos: self.position,
+            positions: Some(self.positions()?),
+            n_heads: self.n_heads,
+            n_kv_heads: self.n_kv_heads,
+            head_dim: self.head_dim,
+            physical_cap: kv.physical_cap,
+            batch_size: rows,
+            max_ctx_len: ctx_len,
+            flash_partials: Some(flash_partials),
+            givens_cos,
+            givens_sin,
+            tree_bias: None,
+            block_start: 0,
+            block_cols: 0,
+            output_gate: None,
+            output_awq_scale: None,
+            output: self.attn_out,
+            slots: Some(slots),
         };
         if self.kv_proj.is_some() {
             ATTENTION.run_attention(ctx, gpu, &plan, &io)
@@ -3643,6 +3765,63 @@ mod validation_tests {
         refused(
             check_kv(RowsRoute::Decode, STEPS, 0, 1, lanes(CAP, 1)),
             "lanes need 1..=64 batched rows",
+        );
+    }
+
+    #[test]
+    fn slot_rows_need_batched_rows_a_slot_each_and_a_context_inside_the_slot() {
+        let (descs, row_slot, partials) = (tensor(8), tensor(4), tensor(1));
+        let tier = KvTierInputs {
+            quant_asym4: false,
+            quant_asym3: false,
+            quant_asym2: false,
+            quant_q8: true,
+            quant_fwht: false,
+            quant_hfq4: false,
+            quant_q4: false,
+            quant_int8: false,
+            quant_hfq8: false,
+            quant_bf16: false,
+            quant_fp8: false,
+            f32_policy: crate::families::kv_tier::F32AttnPolicy::Simple,
+            v_mode_bits: 8,
+            pos: 0,
+            flash_mode: 0,
+            capture_mode: false,
+            batch_size: 1,
+            is_tree: false,
+            is_boundary: false,
+            q8_windowed: false,
+            window: 0,
+        };
+        let slots = |ctx_len| KvRoute::Slots {
+            tier,
+            givens_cos: None,
+            givens_sin: None,
+            slots: AttnSlots {
+                slot_descs: &descs,
+                row_slot: &row_slot,
+            },
+            ctx_len,
+            flash_partials: &partials,
+        };
+        assert!(check_kv(RowsRoute::Verify, STEPS, 0, 4, slots(CAP)).is_ok());
+        assert!(check_kv(RowsRoute::Prefill, SandwichRoute::Wide, 0, 1, slots(1)).is_ok());
+        refused(
+            check_kv(RowsRoute::Verify, STEPS, 0, 5, slots(CAP)),
+            "row slots holds 4 elements, needs 5",
+        );
+        refused(
+            check_kv(RowsRoute::Verify, STEPS, 0, 4, slots(CAP + 1)),
+            "slot context 65 outside a slot of 64 rows",
+        );
+        refused(
+            check_kv(RowsRoute::Verify, STEPS, 0, 4, slots(0)),
+            "slot context 0",
+        );
+        refused(
+            check_kv(RowsRoute::Decode, STEPS, 0, 1, slots(CAP)),
+            "slot rows need the batched route",
         );
     }
 

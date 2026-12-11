@@ -495,6 +495,7 @@ fn bench_slots(gpu: &mut Gpu, seq_lens: &[usize], m_per_slot: &[usize]) -> Optio
             None,
             0,
             0,
+            0,
             Some(&d_descs),
             Some(&d_row_slot),
         )

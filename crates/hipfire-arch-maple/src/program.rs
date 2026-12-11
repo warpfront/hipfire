@@ -332,6 +332,7 @@ impl<'a> LayerRefs<'a> {
                     output_gate: None,
                     output_awq_scale: None,
                     output: b.attn_out,
+                    slots: None,
                 },
             },
             b.project(wo, &ptrs.wo, b.attn_out, b.proj_out, true),

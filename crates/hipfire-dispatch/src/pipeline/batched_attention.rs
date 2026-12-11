@@ -2581,6 +2581,7 @@ pub fn execute_fa_attend_step(
         output_gate: a4_epilogue.map(|(gate, _)| gate),
         output_awq_scale: a4_epilogue.map(|(_, awq)| awq),
         output,
+        slots: None,
     };
     execute_steps(gpu, ctx, &[Step::Attend { plan, io }])
         .map_err(|e| HipError::new(0, &e.to_string()))

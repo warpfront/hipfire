@@ -155,6 +155,7 @@ impl<'a> LayerRefs<'a> {
                     output_gate: None,
                     output_awq_scale: None,
                     output: &state.fa_attn_out,
+                    slots: None,
                 },
             },
             Step::GemvResidual {
