@@ -1588,6 +1588,47 @@ pub(crate) fn decode_q8_layer_sources(
     ])
 }
 
+/// Trunk decode copies per layer, after the [`DECODE_Q8_PER_LAYER`] slots of every layer in
+/// `Qwen4GpuForward::decode_q8` ([`decode_q8_trunk_index`]): the input projection (GDN qkv / QSA q,
+/// `[8192, 2048]`), the GDN z (`[4096, 2048]`, absent on a QSA layer) and the output projection
+/// (GDN out / QSA o, `[2048, 4096]`).
+pub(crate) const DECODE_Q8_TRUNK_PER_LAYER: usize = 3;
+
+/// Index in `decode_q8` of trunk slot `slot` of layer `layer` of a `num_layers` model.
+pub(crate) fn decode_q8_trunk_index(num_layers: usize, layer: usize, slot: usize) -> usize {
+    num_layers * DECODE_Q8_PER_LAYER + layer * DECODE_Q8_TRUNK_PER_LAYER + slot
+}
+
+/// Whether a forward of `profile` on `caps` builds the trunk decode copies: `Q8G256` regroups
+/// (`Gpu::repack_q8_0_q8g256`, the same codes and scales) of the Q8_0 GDN and QSA projections,
+/// which decode and the few-row verify read through `gemv_q8g_rows` instead of the byte-load
+/// `gemv_q8_0` (2.2-3x per launch at one row on gfx1201, receipts/selectors/q8g_trunk_tile.json).
+/// The Qwen4-35B-A3B on exact gfx1201 over a whole single-scope model and no expert-parallel load.
+/// The one rule both the forward's build and the reserve census
+/// ([`crate::expert_residency::decode_q8_charge_at`]) read.
+pub(crate) fn qwen4_trunk_q8g_copies(
+    profile: &Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    single_scope: bool,
+) -> bool {
+    caps.is_gfx1201()
+        && profile.is_moe_35b()
+        && single_scope
+        && !hipfire_config::topology::qwen4_ep().is_ok_and(|ep| ep >= 2)
+}
+
+/// The Q8_0 sources of one trunk layer's decode copies in trunk slot order
+/// ([`DECODE_Q8_TRUNK_PER_LAYER`]); `None` for a slot the layer does not have.
+pub(crate) fn decode_q8_trunk_layer_sources(
+    layer: &Qwen4LayerWeights,
+) -> [Option<&TensorRef>; DECODE_Q8_TRUNK_PER_LAYER] {
+    match (&layer.gdn, &layer.attention) {
+        (Some(gdn), _) => [Some(&gdn.qkv), Some(&gdn.z), Some(&gdn.output)],
+        (None, Some(qsa)) => [Some(&qsa.q), None, Some(&qsa.output)],
+        (None, None) => [None, None, None],
+    }
+}
+
 /// The placeholder of a decode-copy slot the forward does not build: an empty, non-owning tensor
 /// that [`decode_copy`] never binds and the teardown never frees.
 pub(crate) fn absent_decode_copy() -> GpuTensor {
@@ -1750,21 +1791,42 @@ pub(crate) fn layer_desc<'a>(
     stage: Option<&'a Qwen4ExpertStage>,
     verify_window: bool,
 ) -> Result<Qwen4LayerDescription<'a>, Qwen4GpuForwardError> {
+    // The trunk decode copies ([`qwen4_trunk_q8g_copies`]) for a decode-shaped forward.
+    let trunk = |slot: usize, source: WeightRef<'a>| {
+        decode_copy(
+            decode_q8,
+            decode_q8_trunk_index(config.num_hidden_layers, layer.layer, slot),
+            rows,
+            few_row_limit,
+            source,
+        )
+    };
     let attention = match layer.kind {
-        LayerType::LinearAttention => Qwen4AttentionWeights::Linear(gdn_desc(
-            weights,
-            layer
-                .gdn
-                .as_ref()
-                .ok_or_else(|| invalid("GDN weights missing"))?,
-        )?),
-        LayerType::FullAttention => Qwen4AttentionWeights::Full(qsa_desc(
-            weights,
-            layer
-                .attention
-                .as_ref()
-                .ok_or_else(|| invalid("QSA weights missing"))?,
-        )?),
+        LayerType::LinearAttention => {
+            let mut gdn = gdn_desc(
+                weights,
+                layer
+                    .gdn
+                    .as_ref()
+                    .ok_or_else(|| invalid("GDN weights missing"))?,
+            )?;
+            gdn.qkv = trunk(0, gdn.qkv);
+            gdn.z = trunk(1, gdn.z);
+            gdn.output = trunk(2, gdn.output);
+            Qwen4AttentionWeights::Linear(gdn)
+        }
+        LayerType::FullAttention => {
+            let mut qsa = qsa_desc(
+                weights,
+                layer
+                    .attention
+                    .as_ref()
+                    .ok_or_else(|| invalid("QSA weights missing"))?,
+            )?;
+            qsa.q = trunk(0, qsa.q);
+            qsa.output = trunk(2, qsa.output);
+            Qwen4AttentionWeights::Full(qsa)
+        }
     };
     let ffn = match (&layer.ffn, moe) {
         (Qwen4FfnWeights::Dense(dense), None) => {
@@ -14251,6 +14313,43 @@ impl Qwen4GpuForward {
                     if index % built == built - 1 {
                         decode_q8
                             .extend((built..DECODE_Q8_PER_LAYER).map(|_| absent_decode_copy()));
+                    }
+                }
+            }
+            // The trunk decode copies ([`qwen4_trunk_q8g_copies`]; the census reads the same rule):
+            // after every layer's `DECODE_Q8_PER_LAYER` slots, all or nothing over every trunk
+            // layer's resident Q8_0 sources of the shapes `gemv_q8g_rows` serves.
+            if qwen4_trunk_q8g_copies(&bundle.config.profile, &gpu.arch_caps, single_scope) {
+                let num_layers = bundle.config.num_hidden_layers;
+                let layers = &bundle.weights.layer_refs;
+                let mut trunk_sources = Vec::with_capacity(num_layers * DECODE_Q8_TRUNK_PER_LAYER);
+                let mut admitted = layers.len() == num_layers;
+                for (index, layer) in layers.iter().enumerate() {
+                    admitted &= layer.layer == index;
+                    for source in decode_q8_trunk_layer_sources(layer) {
+                        let source = source.map(|r| dense_ref(&bundle.weights, r)).transpose()?;
+                        admitted &= source.as_ref().is_none_or(|w| {
+                            w.dtype == DType::Q8_0 && Gpu::gemv_q8g_rows_admits(w.m, w.k, 1)
+                        });
+                        trunk_sources.push(source);
+                    }
+                }
+                if admitted {
+                    if decode_q8.is_empty() {
+                        decode_q8.extend(
+                            (0..num_layers * DECODE_Q8_PER_LAYER).map(|_| absent_decode_copy()),
+                        );
+                    }
+                    if decode_q8.len() != num_layers * DECODE_Q8_PER_LAYER {
+                        return Err(invalid("trunk decode copies follow every layer's slots"));
+                    }
+                    for source in trunk_sources {
+                        decode_q8.push(match source {
+                            Some(weight) => {
+                                gpu.repack_q8_0_q8g256(weight.buf, weight.m, weight.k)?
+                            }
+                            None => absent_decode_copy(),
+                        });
                     }
                 }
             }

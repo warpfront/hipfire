@@ -313,6 +313,8 @@ fn bind_source(path: &std::path::Path, git_dir: &std::path::Path) -> R<(Value, b
 struct Fixture<'a> {
     config: &'a Qwen4Config,
     weights: &'a [WeightEntry],
+    /// The artifact's payload bytes of an entry (the trunk decode-copy census reads it).
+    bytes_of: &'a dyn Fn(&WeightEntry) -> Option<u64>,
     arch: &'a str,
     max_seq: usize,
 }
@@ -398,6 +400,7 @@ fn fixture_reserve(
         fx.weights,
         config.num_hidden_layers,
         None,
+        fx.bytes_of,
     )
     .map_err(|x| format!("qwen4: {x}"))?;
     let dense_gdn = dense_gdn_applies(fx.arch, gdn, config);
@@ -580,6 +583,7 @@ fn real_main() -> R<bool> {
     let fixture = Fixture {
         config: &receipt.config,
         weights: &weights,
+        bytes_of: &bytes_of,
         arch: &args.arch,
         max_seq: args.max_seq,
     };
