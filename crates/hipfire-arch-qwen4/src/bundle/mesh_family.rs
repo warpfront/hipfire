@@ -706,7 +706,8 @@ impl MeshLanes for Qwen4Bundle {
             return Err("no free lane for every joint prompt".into());
         }
         // An MTP wave captures its rows into the spec hidden buffer for the head fill; staging
-        // sizes it to at least the chunk, so this refusal is a guard, before any lane moves.
+        // sizes it to at least the chunk, so this refusal is a guard. It must stay before the
+        // first `admit_lane`: a `Refused` after admission would leak the admitted lanes.
         let mtp = self.lanes().is_some_and(|store| store.spec().is_some());
         if mtp && self.spec_hidden_rows() < rows {
             return Err(format!(

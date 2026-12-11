@@ -114,7 +114,8 @@ pub trait Batch {
     /// in joint forwards: each one's run and, in order, its prompt's final
     /// logits row ([`Next::Logits`], the run picks the first token) or, in a
     /// lane that runs windows, the lane's own pick ([`Next::Top1`], its first
-    /// window's seed). `Ok(None)`: refused before anything moved.
+    /// window's seed). `Ok(None)`: refused before any lane was taken (records
+    /// may already have given their lanes up to make room).
     #[allow(clippy::type_complexity)]
     fn prefill_joint(&mut self, idxs: &[usize]) -> Result<Option<Vec<(RequestRun, Next)>>, String>;
     /// Whether `idx` may decode in a lane: an AR request in AR lanes, a
