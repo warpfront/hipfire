@@ -1100,6 +1100,7 @@ pub fn kv_attention(
         output_gate: fused_epilogue.then_some(row.gate),
         output_awq_scale: if fused_epilogue { wo.awq_scale } else { None },
         output: row.out,
+        slots: None,
     };
     if kv_write_prewritten {
         // The prep kernel's folded epilogue already wrote the Q8_0 K/V cache

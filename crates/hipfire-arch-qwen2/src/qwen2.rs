@@ -2439,6 +2439,7 @@ impl DenseArch for Qwen2Dense<'_> {
             output_gate: None,
             output_awq_scale: None,
             output: &st.attn_out,
+            slots: None,
         };
         Ok(Some((plan, io)))
     }

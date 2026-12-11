@@ -17,6 +17,20 @@ use rdna_compute::attention::GFX12_QUERY16_MAX_CTX;
 use rdna_compute::fa_prefill_pm::FaPrefillKvCodec;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
+/// Row addressing of a multi-sequence attention: lane epochs and verify
+/// blocks (HIPF-941). Row `r` writes and attends slot `row_slot[r]` at its own
+/// position `positions[r]`; several rows of one slot form a verify block.
+#[derive(Clone, Copy)]
+pub struct AttnSlots<'a> {
+    /// `[n_slots]` `rdna_compute::kv_slots::KvSlotDesc`. A slot's K and V rows
+    /// start `legacy_k_base` / `legacy_v_base` bytes into `k_cache` / `v_cache`.
+    /// The bf16 and fp8 writers write V at `legacy_k_base`, so descriptors of
+    /// those tiers keep the two bases equal.
+    pub slot_descs: &'a GpuTensor,
+    /// `[batch_size]` i32 slot index of each row.
+    pub row_slot: &'a GpuTensor,
+}
+
 pub struct AttnParams<'a> {
     pub q: &'a GpuTensor,
     pub k: &'a GpuTensor,
@@ -75,6 +89,12 @@ pub struct AttnParams<'a> {
     /// non-Qwen constructors supply None.
     pub output_awq_scale: Option<&'a GpuTensor>,
     pub output: &'a GpuTensor,
+    /// `Some`: the rows address independent sequences through slot
+    /// descriptors ([`AttnSlots`]) on the descriptor-aware batched kernels of
+    /// the plan's tier, for any row count. It needs `positions`,
+    /// `flash_partials` and `max_ctx_len` >= every `positions[r] + 1`.
+    /// `None`: one sequence in `k_cache` / `v_cache`.
+    pub slots: Option<AttnSlots<'a>>,
 }
 
 impl<'a> AttnParams<'a> {
@@ -384,6 +404,15 @@ impl AttentionFamily {
             is_tree: io.tree_bias.is_some(),
         };
         self.resolve(plan.write_key, ctx, Some(&shape))?; // arch-gate check
+        if let Some(slots) = io.slots {
+            slot_kv_write(gpu, plan, io, slots).map_err(|error| {
+                DispatchError::Hip(format!(
+                    "slot KV write {:?} for {:?}: {error}",
+                    plan.write_key, plan.attend_key
+                ))
+            })?;
+            return self.run_attend_only(ctx, gpu, plan, io);
+        }
         if io.q.dtype == DType::Raw
             && !((plan.attend_key == KernelKey::AttnFp8E4m3KvBatchedMasked
                 && gpu.arch == "gfx1201"
@@ -437,6 +466,11 @@ impl AttentionFamily {
             is_tree: io.tree_bias.is_some(),
         };
         let attend_var = self.resolve(plan.attend_key, ctx, Some(&shape))?;
+        if let Some(slots) = io.slots {
+            return slot_attend(gpu, plan, io, slots).map_err(|error| {
+                DispatchError::Hip(format!("slot attention {:?}: {error}", plan.attend_key))
+            });
+        }
         dispatch_attend(ctx, gpu, plan.attend_key, attend_var.tile, plan, io).map_err(|error| {
             DispatchError::Hip(format!("attention {:?}: {error}", plan.attend_key))
         })
@@ -677,6 +711,167 @@ fn dispatch_full_attention(
             quant: "",
         }),
     }
+}
+
+// ── Slot addressing (HIPF-941) ─────────────────────────
+
+/// KV tier of a slot launch: the tiers with descriptor-aware batched write
+/// and attend kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotTier {
+    Q8,
+    Fp8,
+    Bf16,
+    Fwht2,
+    Fwht3,
+    Fwht4,
+}
+
+impl SlotTier {
+    fn of(attend_key: KernelKey) -> Option<Self> {
+        use KernelKey::*;
+        Some(match attend_key {
+            AttnFlashQ8_0
+            | AttnQ8_0Kv
+            | AttnFlashQ8_0Windowed
+            | AttnQ8_0KvBatchedMasked
+            | AttnQ8_0KvBatchedMaskedWindowed => Self::Q8,
+            AttnFlashFp8E4m3 | AttnFp8E4m3Kv | AttnFp8E4m3KvBatchedMasked => Self::Fp8,
+            AttnFlashBf16
+            | AttnBf16Kv
+            | AttnFlashBf16Windowed
+            | AttnBf16KvBatchedMasked
+            | AttnBf16KvBatchedMaskedWindowed => Self::Bf16,
+            AttnFlashAsym2Fwht | AttnFlashAsym2FwhtBatched => Self::Fwht2,
+            AttnFlashAsym3Fwht | AttnFlashAsym3FwhtBatchedMasked => Self::Fwht3,
+            AttnFlashAsym4Fwht | AttnFlashAsym4FwhtBatchedMasked => Self::Fwht4,
+            _ => return None,
+        })
+    }
+}
+
+/// The tier and the row positions of a slot launch. Refuses what the slot
+/// kernels cannot express instead of a silent wrong attention.
+fn slot_route<'a>(
+    plan: &crate::families::kv_tier::KvTierPlan,
+    io: &AttnParams<'a>,
+) -> Result<(SlotTier, &'a GpuTensor), DispatchError> {
+    let refuse = |why: &str| DispatchError::Hip(why.into());
+    let tier = SlotTier::of(plan.attend_key)
+        .ok_or_else(|| refuse("this KV tier has no descriptor-aware kernels"))?;
+    if io.tree_bias.is_some() {
+        return Err(refuse("tree verify has no slot addressing"));
+    }
+    if io.q.dtype == DType::Raw {
+        return Err(refuse("Raw Q has no slot kernels"));
+    }
+    if matches!(tier, SlotTier::Fwht2 | SlotTier::Fwht3 | SlotTier::Fwht4) && plan.v_mode_bits != 8
+    {
+        return Err(refuse("the fwht slot writer stores V at Q8_0 only"));
+    }
+    if io.max_ctx_len == 0 {
+        return Err(refuse("slot rows need max_ctx_len >= every position + 1"));
+    }
+    let positions = io
+        .positions
+        .ok_or_else(|| refuse("slot rows need per-row positions"))?;
+    Ok((tier, positions))
+}
+
+/// The fwht sign tables (passed in the Givens slots of [`AttnParams`]).
+fn fwht_signs<'a>(io: &AttnParams<'a>) -> Result<(&'a GpuTensor, &'a GpuTensor), DispatchError> {
+    io.givens_cos
+        .zip(io.givens_sin)
+        .ok_or_else(|| DispatchError::Hip("fwht slot rows need the sign tables".into()))
+}
+
+/// K/V write of every row into its own slot at its own position.
+fn slot_kv_write(
+    gpu: &mut Gpu,
+    plan: &crate::families::kv_tier::KvTierPlan,
+    io: &AttnParams,
+    slots: AttnSlots,
+) -> Result<(), DispatchError> {
+    let (tier, pos) = slot_route(plan, io)?;
+    let (d, r) = (Some(slots.slot_descs), Some(slots.row_slot));
+    let (kc, vc, k, v) = (io.k_cache, io.v_cache, io.k, io.v);
+    let (nkv, hd, n) = (io.n_kv_heads, io.head_dim, io.batch_size);
+    match tier {
+        SlotTier::Q8 => {
+            hip!(gpu.kv_cache_write_q8_0_batched_slots(kc, k, pos, nkv, hd, n, d, r, false))?;
+            hip!(gpu.kv_cache_write_q8_0_batched_slots(vc, v, pos, nkv, hd, n, d, r, true))
+        }
+        SlotTier::Fp8 => {
+            hip!(gpu.kv_cache_write_fp8_e4m3_batched_slots(kc, k, pos, nkv, hd, n, d, r))?;
+            hip!(gpu.kv_cache_write_fp8_e4m3_batched_slots(vc, v, pos, nkv, hd, n, d, r))
+        }
+        SlotTier::Bf16 => {
+            hip!(gpu.kv_cache_write_bf16_batched(kc, k, pos, nkv, hd, n, d, r))?;
+            hip!(gpu.kv_cache_write_bf16_batched(vc, v, pos, nkv, hd, n, d, r))
+        }
+        SlotTier::Fwht2 => {
+            let (s1, s2) = fwht_signs(io)?;
+            hip!(gpu.kv_cache_write_fwht2_batched_slots(kc, vc, k, v, pos, s1, s2, nkv, hd, n, d, r))
+        }
+        SlotTier::Fwht3 => {
+            let (s1, s2) = fwht_signs(io)?;
+            hip!(gpu.kv_cache_write_fwht3_batched_slots(kc, vc, k, v, pos, s1, s2, nkv, hd, n, d, r))
+        }
+        SlotTier::Fwht4 => {
+            let (s1, s2) = fwht_signs(io)?;
+            hip!(gpu.kv_cache_write_fwht4_batched_slots(kc, vc, k, v, pos, s1, s2, nkv, hd, n, d, r))
+        }
+    }
+}
+
+/// Attention of every row over its own slot, causal through its own
+/// position and windowed by `plan.window` on every tier: the flash tile of
+/// the tier, for one row or many.
+fn slot_attend(
+    gpu: &mut Gpu,
+    plan: &crate::families::kv_tier::KvTierPlan,
+    io: &AttnParams,
+    slots: AttnSlots,
+) -> Result<(), DispatchError> {
+    let (tier, pos) = slot_route(plan, io)?;
+    let partials = io
+        .flash_partials
+        .ok_or_else(|| DispatchError::Hip("slot rows need flash partials".into()))?;
+    let (d, r) = (Some(slots.slot_descs), Some(slots.row_slot));
+    let (q, kc, vc, out) = (io.q, io.k_cache, io.v_cache, io.output);
+    let (nh, nkv, hd) = (io.n_heads, io.n_kv_heads, io.head_dim);
+    let (cap, ctx, n, w) = (io.physical_cap, io.max_ctx_len, io.batch_size, plan.window);
+    hip!(match tier {
+        SlotTier::Q8 => gpu.attention_flash_q8_0_batched_masked_slots(
+            q, kc, vc, out, pos, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, w, d, r,
+        ),
+        SlotTier::Fp8 => gpu.attention_flash_fp8_e4m3_batched_masked_slots(
+            q, kc, vc, out, pos, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, w, d, r,
+        ),
+        SlotTier::Bf16 => gpu.attention_flash_bf16_batched_masked_windowed_slots(
+            q, kc, vc, out, pos, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, w, d, r,
+        ),
+        SlotTier::Fwht2 => {
+            let (s1, s2) = fwht_signs(io)?;
+            gpu.attention_flash_fwht2_batched_slots(
+                q, kc, vc, out, pos, s1, s2, nh, nkv, hd, cap, ctx, n, partials, w, d, r,
+            )
+        }
+        SlotTier::Fwht3 => {
+            let (s1, s2) = fwht_signs(io)?;
+            gpu.attention_flash_fwht3_batched_masked_slots(
+                q, kc, vc, out, pos, s1, s2, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, 8, w,
+                d, r,
+            )
+        }
+        SlotTier::Fwht4 => {
+            let (s1, s2) = fwht_signs(io)?;
+            gpu.attention_flash_fwht4_batched_masked_slots(
+                q, kc, vc, out, pos, s1, s2, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, w, d,
+                r,
+            )
+        }
+    })
 }
 
 // ── KV Cache Write dispatch ────────────────────────────
@@ -2762,11 +2957,87 @@ mod tests {
             output_gate: None,
             output_awq_scale: None,
             output: &x,
+            slots: None,
         };
         let row_pos = |batch_size, p| io(batch_size, p).with_row_position().pos_buf.as_ptr();
         assert_eq!(row_pos(1, Some(&positions)), positions.buf.as_ptr());
         assert_eq!(row_pos(1, None), pos_buf.buf.as_ptr());
         assert_eq!(row_pos(2, Some(&positions)), pos_buf.buf.as_ptr());
+    }
+
+    #[test]
+    fn slot_route_refuses_what_the_slot_kernels_cannot_express() {
+        use crate::families::kv_tier::KvTierPlan;
+        use KernelKey::*;
+        let t = |addr: usize| GpuTensor {
+            buf: unsafe { DeviceBuffer::from_raw(addr as *mut std::ffi::c_void, 4) },
+            shape: vec![1],
+            dtype: DType::F32,
+        };
+        let (x, positions) = (t(0x1000), t(0x2000));
+        let plan = |write_key, attend_key, v_mode_bits| KvTierPlan {
+            write_key,
+            attend_key,
+            v_mode_bits,
+            uses_givens: false,
+            batch_size: 4,
+            window: 0,
+            gemma_tiles: false,
+        };
+        let io = AttnParams {
+            q: &x,
+            k: &x,
+            v: &x,
+            k_cache: &x,
+            v_cache: &x,
+            k_scales: None,
+            v_scales: None,
+            pos_buf: &x.buf,
+            pos: 0,
+            positions: Some(&positions),
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 32,
+            physical_cap: 8,
+            batch_size: 4,
+            max_ctx_len: 8,
+            flash_partials: None,
+            givens_cos: None,
+            givens_sin: None,
+            tree_bias: None,
+            block_start: 0,
+            block_cols: 0,
+            output_gate: None,
+            output_awq_scale: None,
+            output: &x,
+            slots: None,
+        };
+        let q8 = plan(KvWriteQ8_0Batched, AttnQ8_0KvBatchedMasked, 8);
+        assert_eq!(slot_route(&q8, &io).map(|r| r.0).ok(), Some(SlotTier::Q8));
+        let refusal = |plan: &KvTierPlan, io: &AttnParams| match slot_route(plan, io) {
+            Err(DispatchError::Hip(m)) => m,
+            _ => panic!("expected a refusal"),
+        };
+        let hfq4 = plan(KvWriteHfq4, AttnHfq4Kv, 8);
+        assert!(refusal(&hfq4, &io).contains("no descriptor-aware kernels"));
+        // The slot writer stores fwht V at Q8_0 only: a lloyd V must not run.
+        let lloyd3 = plan(KvWriteAsym3FwhtBatched, AttnFlashAsym3FwhtBatchedMasked, 3);
+        assert!(refusal(&lloyd3, &io).contains("Q8_0 only"));
+        let tree = AttnParams {
+            tree_bias: Some(&x),
+            ..io
+        };
+        assert!(refusal(&q8, &tree).contains("tree verify"));
+        let no_positions = AttnParams {
+            positions: None,
+            ..io
+        };
+        assert!(refusal(&q8, &no_positions).contains("positions"));
+        let no_ctx = AttnParams {
+            max_ctx_len: 0,
+            ..io
+        };
+        assert!(refusal(&q8, &no_ctx).contains("max_ctx_len"));
     }
 
     fn gfx1100_split_model() -> Gfx1100SplitVerifyModel<'static> {
