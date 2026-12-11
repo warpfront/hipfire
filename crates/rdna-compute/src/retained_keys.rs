@@ -606,22 +606,57 @@ impl RetainedKeys {
 /// Every allocation `(base, size)` a pointer-like 8-byte kernarg word of the
 /// first `launches` recorded launches resolves to (typed and untyped).
 fn tape_allocations(gpu: &Gpu, launches: usize) -> Vec<(u64, u64)> {
-    let mut allocations = std::collections::BTreeSet::new();
-    for launch in gpu.replay.recorded_launches().iter().take(launches) {
-        for word in launch.kernarg.chunks_exact(8) {
+    allocation_census(
+        gpu.replay
+            .recorded_launches()
+            .iter()
+            .take(launches)
+            .map(|launch| launch.kernarg.as_slice()),
+        |value| {
+            gpu.hip
+                .mem_get_address_range(value as usize as *mut std::ffi::c_void)
+                .ok()
+                .map(|(base, size)| (base as usize as u64, size as u64))
+        },
+    )
+}
+
+/// [`tape_allocations`] over kernarg blocks and an `address -> (base, size)`
+/// resolver. A tape's thousand launches name a few hundred allocations over
+/// and over, and live allocations are disjoint, so a word that falls inside an
+/// allocation already found, or that is already known to resolve to nothing,
+/// costs no runtime query.
+fn allocation_census<'a>(
+    kernargs: impl Iterator<Item = &'a [u8]>,
+    mut resolve: impl FnMut(u64) -> Option<(u64, u64)>,
+) -> Vec<(u64, u64)> {
+    let mut found = std::collections::BTreeMap::<u64, u64>::new();
+    let mut unresolved = std::collections::HashSet::<u64>::new();
+    for kernarg in kernargs {
+        for word in kernarg.chunks_exact(8) {
             let value = u64::from_le_bytes(word.try_into().expect("8-byte chunk"));
             if !crate::replay::is_plausible_device_address(value) {
                 continue;
             }
-            if let Ok((base, size)) = gpu
-                .hip
-                .mem_get_address_range(value as usize as *mut std::ffi::c_void)
-            {
-                allocations.insert((base as usize as u64, size as u64));
+            if let Some((&base, &size)) = found.range(..=value).next_back() {
+                if value - base < size {
+                    continue;
+                }
+            }
+            if unresolved.contains(&value) {
+                continue;
+            }
+            match resolve(value) {
+                Some((base, size)) => {
+                    found.insert(base, size);
+                }
+                None => {
+                    unresolved.insert(value);
+                }
             }
         }
     }
-    allocations.into_iter().collect()
+    found.into_iter().collect()
 }
 
 /// Why a prepared tape is not proven clear of the growths since `epoch`.
@@ -986,5 +1021,48 @@ mod tests {
         assert!(growth_hazard(&tape, Some(&[]), |_| None).is_some());
         // The log no longer reaches the prepare epoch.
         assert!(growth_hazard(&tape, None, same).is_some());
+    }
+
+    /// The census asks the runtime once per allocation (and once per word that
+    /// resolves to nothing), and finds exactly the allocations a per-word
+    /// query finds.
+    #[test]
+    fn allocation_census_matches_a_per_word_query_with_fewer_queries() {
+        const B: u64 = 0x7f00_0000_0000;
+        let live = [(B, 0x1000_u64), (B + 0x10_0000, 0x40), (B + 0x20_0000, 0x8)];
+        let resolve = |value: u64| {
+            live.iter()
+                .copied()
+                .find(|&(base, size)| value >= base && value - base < size)
+        };
+        let words = |values: &[u64]| {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let a = words(&[B, B + 0x800, 7, B + 0x10_0010, B + 0x30_0000]);
+        let b = words(&[B + 0xfff, B + 0x10_0000, B + 0x30_0000, B + 0x20_0004, B]);
+        let mut queries = 0;
+        let census = allocation_census([a.as_slice(), b.as_slice()].into_iter(), |value| {
+            queries += 1;
+            resolve(value)
+        });
+        let expected = [
+            B,
+            B + 0x800,
+            B + 0x10_0010,
+            B + 0x30_0000,
+            B + 0xfff,
+            B + 0x10_0000,
+            B + 0x20_0004,
+        ]
+        .into_iter()
+        .filter_map(resolve)
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(census, expected.into_iter().collect::<Vec<_>>());
+        assert_eq!(census.len(), 3);
+        // B, B+0x10_0010, B+0x30_0000 (resolves to nothing; asked once) and B+0x20_0004.
+        assert_eq!(queries, 4);
     }
 }

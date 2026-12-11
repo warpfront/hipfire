@@ -2604,25 +2604,87 @@ fn apply_qwen_q8_full_attention_visibility(
     }
 }
 
-fn recorded_resource_accesses(
+/// The pointer effects of one launch: the certified radiowave effects, else
+/// the fallback table gated on the expected kernarg length. `None` for an
+/// unknown kernel or a kernarg block of the wrong size.
+fn launch_pointer_effects<'a>(
+    kernel: &str,
+    kernarg: &[u8],
+    certified_effects: Option<&'a [PointerEffect]>,
+) -> Option<std::borrow::Cow<'a, [PointerEffect]>> {
+    if let Some(effects) = certified_effects {
+        return Some(std::borrow::Cow::Borrowed(effects));
+    }
+    if kernarg.len() != expected_kernarg_bytes(kernel)? {
+        return None;
+    }
+    pointer_effects(kernel).map(std::borrow::Cow::Owned)
+}
+
+/// What the recorder derives from one launch's pointer effects: the resource
+/// accesses the wait planner schedules by, and the slice-1 binding slots
+/// `(offset, allocation_base, allocation_bytes, interior_offset)`. Either is
+/// `None` when its launch must stay on the raw path (unknown kernel, a pointer
+/// the runtime no longer recognises, ...).
+struct LaunchPointers {
+    accesses: Option<Vec<RecordedResourceAccess>>,
+    slots: Option<Vec<(usize, u64, u64, u64)>>,
+}
+
+/// Resolve one launch's pointer effects against the live allocations while
+/// they are live. Both products share one `hipMemGetAddressRange` per
+/// distinct pointer value of the launch (each product used to query every
+/// pointer itself).
+fn resolve_launch_pointers(
     hip: &HipRuntime,
     kernel: &str,
     kernarg: &[u8],
     certified_effects: Option<&[PointerEffect]>,
-) -> Option<Vec<RecordedResourceAccess>> {
-    if std::mem::size_of::<usize>() != 8 {
-        return None;
-    }
-    let fallback;
-    let effects = if let Some(effects) = certified_effects {
-        effects
-    } else {
-        if kernarg.len() != expected_kernarg_bytes(kernel)? {
-            return None;
-        }
-        fallback = pointer_effects(kernel)?;
-        &fallback
+) -> LaunchPointers {
+    resolve_launch_pointers_with(kernel, kernarg, certified_effects, |address| {
+        let (base, size) = hip.mem_get_address_range(address as usize as *mut _).ok()?;
+        Some((base as usize as u64, u64::try_from(size).ok()?))
+    })
+}
+
+/// [`resolve_launch_pointers`] over an arbitrary `address -> (base, size)`
+/// resolver, called at most once per distinct address.
+fn resolve_launch_pointers_with(
+    kernel: &str,
+    kernarg: &[u8],
+    certified_effects: Option<&[PointerEffect]>,
+    mut resolve: impl FnMut(u64) -> Option<(u64, u64)>,
+) -> LaunchPointers {
+    let none = LaunchPointers {
+        accesses: None,
+        slots: None,
     };
+    if std::mem::size_of::<usize>() != 8 {
+        return none;
+    }
+    let Some(effects) = launch_pointer_effects(kernel, kernarg, certified_effects) else {
+        return none;
+    };
+    let mut resolved = Vec::<(u64, Option<(u64, u64)>)>::with_capacity(effects.len());
+    let mut resolve_once = |address: u64| -> Option<(u64, u64)> {
+        if let Some((_, answer)) = resolved.iter().find(|(known, _)| *known == address) {
+            return *answer;
+        }
+        let answer = resolve(address);
+        resolved.push((address, answer));
+        answer
+    };
+    LaunchPointers {
+        accesses: resource_accesses(&effects, kernarg, &mut resolve_once),
+        slots: binding_pointer_slots(&effects, kernarg, &mut resolve_once),
+    }
+}
+
+fn resource_accesses(
+    effects: &[PointerEffect],
+    kernarg: &[u8],
+    resolve: &mut impl FnMut(u64) -> Option<(u64, u64)>,
+) -> Option<Vec<RecordedResourceAccess>> {
     let mut accesses = BTreeMap::<(u64, u64), (u64, RecordedAccessMode)>::new();
     for effect in effects {
         let bytes: [u8; 8] = kernarg
@@ -2633,9 +2695,7 @@ fn recorded_resource_accesses(
         if address == 0 {
             continue;
         }
-        let (base, size) = hip.mem_get_address_range(address as usize as *mut _).ok()?;
-        let base = base as usize as u64;
-        let size = u64::try_from(size).ok()?;
+        let (base, size) = resolve(address)?;
         let entry = accesses
             .entry((base, address))
             .or_insert((size, effect.mode));
@@ -2665,32 +2725,16 @@ fn recorded_resource_accesses(
 
 /// Slice-1 binding resolver: resolve one launch's pointer-effect slots to
 /// `(offset, allocation_base, allocation_bytes, interior_offset)` while the
-/// allocations are live. Mirrors the effect selection of
-/// `recorded_resource_accesses` (certified radiowave effects, else the
-/// fallback table gated on the expected kernarg length). Returns `None` when
-/// the launch must stay on the raw snapshot path: unknown kernel, an effect
-/// outside the segment, a non-8-aligned effect offset (the `KernargAbi`
-/// contract), or an address the runtime no longer recognises. Null pointers
-/// are skipped, not refused: the snapshot zeros re-encode identically.
+/// allocations are live. Returns `None` when the launch must stay on the raw
+/// snapshot path: an effect outside the segment, a non-8-aligned effect offset
+/// (the `KernargAbi` contract), or an address the runtime no longer
+/// recognises. Null pointers are skipped, not refused: the snapshot zeros
+/// re-encode identically.
 fn binding_pointer_slots(
-    hip: &HipRuntime,
-    kernel: &str,
+    effects: &[PointerEffect],
     kernarg: &[u8],
-    certified_effects: Option<&[PointerEffect]>,
+    resolve: &mut impl FnMut(u64) -> Option<(u64, u64)>,
 ) -> Option<Vec<(usize, u64, u64, u64)>> {
-    if std::mem::size_of::<usize>() != 8 {
-        return None;
-    }
-    let fallback;
-    let effects = if let Some(effects) = certified_effects {
-        effects
-    } else {
-        if kernarg.len() != expected_kernarg_bytes(kernel)? {
-            return None;
-        }
-        fallback = pointer_effects(kernel)?;
-        &fallback
-    };
     let mut seen = BTreeSet::new();
     let mut slots = Vec::new();
     for effect in effects {
@@ -2708,9 +2752,7 @@ fn binding_pointer_slots(
         if address == 0 {
             continue;
         }
-        let (base, size) = hip.mem_get_address_range(address as usize as *mut _).ok()?;
-        let base = base as usize as u64;
-        let size = u64::try_from(size).ok()?;
+        let (base, size) = resolve(address)?;
         if size == 0 {
             return None;
         }
@@ -2723,6 +2765,96 @@ fn binding_pointer_slots(
         slots.push((effect.offset, base, size, interior));
     }
     Some(slots)
+}
+
+#[cfg(test)]
+mod launch_pointer_tests {
+    use super::*;
+
+    const ALLOCATIONS: [(u64, u64); 2] = [(0x1000, 0x100), (0x2000, 0x40)];
+
+    fn kernarg(words: [u64; 3]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 32];
+        for (index, word) in words.into_iter().enumerate() {
+            bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+        }
+        bytes
+    }
+
+    fn live(queries: &mut Vec<u64>, address: u64) -> Option<(u64, u64)> {
+        queries.push(address);
+        ALLOCATIONS
+            .into_iter()
+            .find(|(base, size)| (*base..*base + *size).contains(&address))
+    }
+
+    #[test]
+    fn accesses_and_slots_share_one_query_per_distinct_pointer() {
+        // `gemv_q8g_rows_g*`: read(0), read(8), write(16).
+        let kernarg = kernarg([0x1000, 0x1010, 0x2008]);
+        let mut queries = Vec::new();
+        let pointers =
+            resolve_launch_pointers_with("gemv_q8g_rows_g1_o2_r2", &kernarg, None, |a| {
+                live(&mut queries, a)
+            });
+        assert_eq!(queries, [0x1000, 0x1010, 0x2008]);
+        let accesses = pointers.accesses.expect("accesses resolve");
+        assert_eq!(
+            accesses
+                .iter()
+                .map(|a| (a.allocation_base, a.allocation_bytes, a.access_base, a.mode))
+                .collect::<Vec<_>>(),
+            [
+                (0x1000, 0x100, 0x1000, RecordedAccessMode::Read),
+                (0x1000, 0x100, 0x1010, RecordedAccessMode::Read),
+                (0x2000, 0x40, 0x2008, RecordedAccessMode::Write),
+            ]
+        );
+        assert_eq!(
+            pointers.slots.expect("slots resolve"),
+            [
+                (0, 0x1000, 0x100, 0),
+                (8, 0x1000, 0x100, 0x10),
+                (16, 0x2000, 0x40, 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_and_null_pointers_cost_no_extra_query() {
+        let kernarg = kernarg([0x1000, 0x1000, 0]);
+        let mut queries = Vec::new();
+        let pointers =
+            resolve_launch_pointers_with("gemv_q8g_rows_g1_o2_r2", &kernarg, None, |a| {
+                live(&mut queries, a)
+            });
+        assert_eq!(queries, [0x1000]);
+        assert_eq!(pointers.accesses.expect("accesses resolve").len(), 1);
+        assert_eq!(pointers.slots.expect("slots resolve").len(), 2);
+    }
+
+    #[test]
+    fn an_unrecognised_pointer_or_kernarg_size_leaves_the_launch_raw() {
+        let mut queries = Vec::new();
+        let pointers = resolve_launch_pointers_with(
+            "gemv_q8g_rows_g1_o2_r2",
+            &kernarg([0x1000, 0x9000, 0x2008]),
+            None,
+            |a| live(&mut queries, a),
+        );
+        assert!(pointers.accesses.is_none() && pointers.slots.is_none());
+        // The failed address is asked once, not once per product.
+        assert_eq!(queries.iter().filter(|a| **a == 0x9000).count(), 1);
+        let pointers = resolve_launch_pointers_with(
+            "gemv_q8g_rows_g1_o2_r2",
+            &kernarg([0x1000, 0x1010, 0x2008])[..24],
+            None,
+            |a| live(&mut Vec::new(), a),
+        );
+        assert!(pointers.accesses.is_none() && pointers.slots.is_none());
+        let pointers = resolve_launch_pointers_with("no_such_kernel", &[0; 32], None, |_| None);
+        assert!(pointers.accesses.is_none() && pointers.slots.is_none());
+    }
 }
 
 /// Re-encode one kernarg segment from `ReplayBindings`: pointer slots take
@@ -8613,8 +8745,8 @@ impl ReplayController {
                     .collect::<Vec<_>>()
             });
         let certified = certified_effects.is_some();
-        let accesses =
-            recorded_resource_accesses(hip, kernel, kernarg, certified_effects.as_deref());
+        let pointers = resolve_launch_pointers(hip, kernel, kernarg, certified_effects.as_deref());
+        let accesses = pointers.accesses;
         if accesses.is_none() {
             self.unknown_effect_launches += 1;
         } else if certified {
@@ -8626,8 +8758,7 @@ impl ReplayController {
         // tape-global `ResourceId` now, while the allocations are live. Any
         // unresolvable slot (or unknown kernel) leaves the launch untyped on
         // the raw snapshot path — never a partial slot set.
-        let binding_layout =
-            self.build_binding_layout(hip, kernel, kernarg, certified_effects.as_deref());
+        let binding_layout = self.build_binding_layout(kernarg, pointers.slots);
         let before = self.recorded.len();
         self.record_hip_launch_with_accesses(
             kernel,
@@ -8728,12 +8859,10 @@ impl ReplayController {
     /// set: all slots resolve or the launch is untyped.
     fn build_binding_layout(
         &mut self,
-        hip: &HipRuntime,
-        kernel: &str,
         kernarg: &[u8],
-        certified_effects: Option<&[PointerEffect]>,
+        slots: Option<Vec<(usize, u64, u64, u64)>>,
     ) -> Option<LaunchBindingLayout> {
-        let slots = binding_pointer_slots(hip, kernel, kernarg, certified_effects)?;
+        let slots = slots?;
         let segment_size = u32::try_from(kernarg.len()).ok()?;
         let mut fields = Vec::with_capacity(slots.len());
         let mut bound = Vec::with_capacity(slots.len());
