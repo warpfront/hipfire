@@ -256,9 +256,11 @@ A run passes when all of these hold:
   prefill and decode tok/s. Each median engine/legacy delta must be at least
   −2 %. Gains of any size pass, and one metric cannot offset a loss in the
   other. Each rep records the loadavg, foreign `/dev/kfd` holders and the
-  current gfxclk. Take perf numbers only under the lock with no foreign
-  `cargo`/`rustc`, and treat a single delta under ~5 % on halo as noise until
-  it repeats.
+  current gfxclk. The prompt text differs from a receipt that was made before
+  HIPF-1129, so the absolute tok/s differs too (Gemma 4 EAGLE: 64 to 69
+  decode tok/s against 79). Compare the two arms inside one receipt only. Take
+  perf numbers only under the lock with no foreign `cargo`/`rustc`, and treat
+  a single delta under ~5 % on halo as noise until it repeats.
 - Both daemons exit 0.
 - With `--conc`: every concurrency gate below.
 
