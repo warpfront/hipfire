@@ -1022,6 +1022,15 @@ fn admit_compressor_growth(
     Ok(())
 }
 
+// Dense caches can move within one score bucket. VMM maps more pages at the same base.
+fn compressor_may_move(
+    plan: crate::deepseek4::CompressorCapacityPlan,
+    required_tokens: usize,
+    uses_vmm: bool,
+) -> bool {
+    required_tokens > plan.prepared_tokens() && !uses_vmm
+}
+
 /// Ensure every compressed cache covers a complete request before prefill or
 /// decode capture starts. Returns whether the launch/scratch bucket changed.
 pub fn ensure_compressor_capacity(
@@ -1043,6 +1052,16 @@ pub fn ensure_compressor_capacity(
         &state.compressor_cache_access_devices[..state.compressor_cache_access_count];
     let placement = state.compressor_cache_placement;
     let backend = state.compressor_cache_backend;
+    // Drop parked tapes before the first replacement, even if a later layer fails.
+    if let Some(pbs) = &mut state.dspark_verify_pbs {
+        if compressor_may_move(
+            state.compressor_capacity,
+            required_tokens,
+            compressor_cache_uses_vmm(gpu, backend),
+        ) {
+            pbs.dspark_verify_pm4.clear();
+        }
+    }
 
     for (layer_idx, layer) in state._indexer.iter_mut().enumerate() {
         let ratio = layer.compress_ratio as usize;
@@ -1109,6 +1128,14 @@ pub fn ensure_request_capacity(
     }
     admit_compressor_growth(cfg, state, gpu, Some(pbs), required_tokens)?;
     let scratch_grew = pbs.ensure_idx_score_capacity(gpu, target_rows)?;
+    // DSpark takes this scratch out of state for prefill and verify.
+    if compressor_may_move(
+        state.compressor_capacity,
+        required_tokens,
+        compressor_cache_uses_vmm(gpu, state.compressor_cache_backend),
+    ) {
+        pbs.dspark_verify_pm4.clear();
+    }
     let cache_grew = ensure_compressor_capacity(cfg, state, gpu, required_tokens)?;
     Ok(scratch_grew || cache_grew)
 }
@@ -9356,6 +9383,18 @@ fn bias_aware_topk_weights(scores: &[f32], bias: &[f32], k: usize) -> Option<(Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_compressor_growth_invalidates_verify_inside_one_score_bucket() {
+        let mut plan = crate::deepseek4::CompressorCapacityPlan::new(65_536).unwrap();
+        plan.activate_for_tokens(16_385).unwrap();
+        plan.mark_prepared(plan.prepared_target_for_tokens(16_385).unwrap());
+        assert_eq!(plan.prepared_tokens(), 24_576);
+        assert_eq!(plan.rows_for_tokens(24_577).unwrap(), plan.active_rows());
+        assert!(!compressor_may_move(plan, 24_576, false));
+        assert!(compressor_may_move(plan, 24_577, false));
+        assert!(!compressor_may_move(plan, 24_577, true));
+    }
 
     #[test]
     fn dense_activation_dump_writes_collector_contract_and_fails_closed() {
