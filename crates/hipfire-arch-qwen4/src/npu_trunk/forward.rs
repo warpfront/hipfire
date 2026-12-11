@@ -2958,10 +2958,11 @@ mod tests {
 
     #[test]
     fn moe_35b_auto_calibration_refusal_names_missing_measurement() {
+        // The stock route has a measured builtin; a route without a record still refuses with one reason.
         let error = trunk::load_calibration(
             &trunk::MOE_35B,
             "/nonexistent/qwen4-35b-npu-calibration.json",
-            "stock",
+            "overlay:gfx1151-zab-v1",
         )
         .unwrap_err();
         assert_eq!(error, "no measured calibration for this model");

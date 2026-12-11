@@ -19,7 +19,12 @@ pub fn builtin_record(route: &str) -> &'static str {
 }
 
 fn builtin_record_for(geometry: &TrunkGeometry, route: &str) -> Option<&'static str> {
-    std::ptr::eq(geometry, &FLASH_NEXT).then(|| builtin_record(route))
+    if std::ptr::eq(geometry, &FLASH_NEXT) {
+        return Some(builtin_record(route));
+    }
+    // Qwen4-35B-A3B has a measured record for the stock trunk only.
+    (std::ptr::eq(geometry, &MOE_35B) && route == "stock")
+        .then_some(include_str!("calibrations/halo-xdna2-35b-stock-v1.json"))
 }
 
 fn calibration_matches_geometry(
@@ -200,6 +205,9 @@ mod builtin_tests {
     /// Normalized trunk index of the real Flash-Next MQ4: the monolithic gptq3 file and its split XTS base.
     pub(super) const NORMALIZED_TRUNK_INDEX: &str =
         "098bd75fd3a6a5174d06033f2b3ec7febeb7777e7eba4696b64cecca5e3418b6";
+    /// Trunk index of the Qwen4-35B-A3B MQ4 XTS RTN-sym fixture the 35B record was measured on (HIPF-1104).
+    const MOE_35B_TRUNK_INDEX: &str =
+        "424ffd24d19383fb8300c24dbdcbefb0acd783900e2e7d9d0d28061a80e98794";
 
     #[test]
     fn measured_builtin_keys_validate_for_this_build() {
@@ -237,14 +245,34 @@ mod builtin_tests {
     }
 
     #[test]
-    fn moe_35b_has_no_builtin_and_missing_measurement_is_clear() {
+    fn moe_35b_builtin_binds_its_own_model_and_arms_auto() {
         let geometry = &MOE_35B;
-        assert!(builtin_record_for(geometry, "stock").is_none());
+        let (cal, source) =
+            load_calibration(geometry, "/nonexistent/npu-trunk-calibration.json", "stock").unwrap();
+        assert_eq!(source, "builtin");
+        assert_eq!(cal.key.build, calibration_build_identity());
+        let key = |index: &str| {
+            calibration_key(
+                "gfx1151",
+                "0000:c5:00.0",
+                "1.1.2.65",
+                "7.3.1-cachyos-lto",
+                index,
+                "stock",
+            )
+        };
+        let own = key(MOE_35B_TRUNK_INDEX);
+        cal.key_matches(&own).unwrap();
+        assert!(!auto_admission(geometry.stage_map, &cal, &own)
+            .unwrap()
+            .is_empty());
+        // The Flash-Next digest never binds the 35B record, and no 35B overlay record exists.
         assert_eq!(
-            load_calibration(geometry, "/nonexistent/npu-trunk-calibration.json", "stock",)
-                .unwrap_err(),
-            "no measured calibration for this model"
+            cal.key_matches(&key(NORMALIZED_TRUNK_INDEX)),
+            Err("calibration key mismatch: model_trunk_index_sha256".into())
         );
+        assert!(builtin_record_for(geometry, "overlay:gfx1151-zab-v1").is_none());
+        // A Flash-Next record supplied as the 35B file is refused by its family widths.
         let dir = std::env::temp_dir().join(format!("hipfire-moe35b-cal-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("flash-next.json");
