@@ -769,6 +769,18 @@ fn slot_route<'a>(
     {
         return Err(refuse("the fwht slot writer stores V at Q8_0 only"));
     }
+    // The fwht tiles hold 128-dim halves (fwht3: one 256-point rotation);
+    // the launcher asserts this envelope, so refuse it here as an error.
+    let fwht_hd_ok = match tier {
+        SlotTier::Fwht3 => io.head_dim == 256,
+        SlotTier::Fwht2 | SlotTier::Fwht4 => matches!(io.head_dim, 128 | 256),
+        _ => true,
+    };
+    if !fwht_hd_ok {
+        return Err(refuse(
+            "this fwht tier has no slot kernel for this head_dim",
+        ));
+    }
     if io.max_ctx_len == 0 {
         return Err(refuse("slot rows need max_ctx_len >= every position + 1"));
     }
@@ -3023,6 +3035,14 @@ mod tests {
         // The slot writer stores fwht V at Q8_0 only: a lloyd V must not run.
         let lloyd3 = plan(KvWriteAsym3FwhtBatched, AttnFlashAsym3FwhtBatchedMasked, 3);
         assert!(refusal(&lloyd3, &io).contains("Q8_0 only"));
+        // fwht has no hd512 tile (Gemma 4 full layers); refused, not asserted.
+        let fwht4 = plan(KvWriteAsym4FwhtBatched, AttnFlashAsym4FwhtBatchedMasked, 8);
+        let hd = |head_dim| AttnParams { head_dim, ..io };
+        assert!(refusal(&fwht4, &hd(512)).contains("head_dim"));
+        assert_eq!(
+            slot_route(&fwht4, &hd(256)).map(|r| r.0).ok(),
+            Some(SlotTier::Fwht4)
+        );
         let tree = AttnParams {
             tree_bias: Some(&x),
             ..io
