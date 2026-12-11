@@ -1288,6 +1288,7 @@ fn enc_attn_mixer(
         output_gate: None,
         output_awq_scale: None,
         output: &st.fa_attn_out,
+        slots: None,
     };
     execute_steps(gpu, &ctx, &[Step::Attend { plan, io }])
         .map_err(|e| format!("lfm3-audio L{l}: attention: {e:?}"))?;

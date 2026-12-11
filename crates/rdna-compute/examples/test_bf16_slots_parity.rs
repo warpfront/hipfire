@@ -263,6 +263,7 @@ fn fp8_attn_slots(
         None,
         0,
         0,
+        0,
         descs,
         rows,
     )
@@ -603,6 +604,7 @@ fn main() {
                 BATCH,
                 &fp8_partials,
                 None,
+                0,
                 0,
                 0,
                 Some(&descs_off),

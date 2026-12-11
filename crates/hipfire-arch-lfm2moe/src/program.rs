@@ -304,6 +304,7 @@ impl<'a> LayerRefs<'a> {
                                 output_gate: None,
                                 output_awq_scale: None,
                                 output: b.fa_attn_out,
+                                slots: None,
                             },
                         });
                     }
