@@ -1077,6 +1077,7 @@ module	railgun_copy	developer-opt-in	Registered only in kernel_registry::railgun
 module	railgun_fill	developer-opt-in	Registered only in kernel_registry::railgun_entries (kernel_registry.rs:6809-6830), not entries(); loaded by railgun_transport_digests, reached only with HIPFIRE_DFLASH_RAILGUN_WINDOW=1 (default off, hipfire-arch-qwen35/src/dflash_railgun.rs:56-61; builder dflash_railgun_builder.rs:962) or Raon railgun_decode.rs:1877; rdna-compute/src/railgun_window.rs:507
 module	raon_rda_conv_prepare	non-core-family	Raon RDA conv+prepare producer; hipfire-arch-raon/src/rda.rs:511
 module	raon_rda_prepare	non-core-family	Raon RDA prepare; hipfire-arch-raon/src/rda.rs:571
+module	recurrent_lanes	non-core-family	Lane-addressed RDA recurrence + conv scan/rollback (HIPF-942), reached by Raon DFlash2 rollback via dispatch RdaStage::Rollback; rdna-compute/src/recurrent_lanes.rs:226
 module	rmsnorm_f32_at_slot_buf	non-core-family	Non-core family route: DeepSeek4; hipfire-arch-deepseek4/src/forward.rs:2362
 module	rmsnorm_f32_staged_buf	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:19388
 module	rmsnorm_reduce_gfx1100	config-opt-in	Non-default configuration: kernel.rdna; rdna-compute/src/gemv.rs:2767-2769

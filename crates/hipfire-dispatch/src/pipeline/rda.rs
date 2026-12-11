@@ -32,7 +32,14 @@ use rdna_compute::gated_delta_vector::{
 use rdna_compute::gated_delta_vector_chunk::{
     GatedDeltaVectorChunkScratch, GATED_DELTA_VECTOR_CHUNK_MIN_ROWS,
 };
+use rdna_compute::recurrent_lanes::{
+    CausalConvLanes, CausalConvLanesEntry, GatedDeltaVectorLanes, GatedDeltaVectorLanesLayer,
+};
 use rdna_compute::{DType, Gpu, GpuTensor};
+
+/// One lane of [`RdaLanesOp`] / [`RdaRollbackOp`]: its rows in the planes and
+/// the slabs it reads and writes.
+pub use rdna_compute::recurrent_lanes::RecLane;
 
 /// Fixed RDA geometry and constants of the checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -220,10 +227,9 @@ pub struct RdaTape {
 /// The recurrence of one RDA layer: [`execute_gated_delta`] over `n` rows of
 /// `q, k, vprime, log_alpha, beta` (contiguous planes, row stride = plane
 /// width) from and into `st.state`, `output` receiving the BF16-rounded
-/// `[n, P]` result. The ONE launch shared by [`rda_forward_rows_taped`] and the
-/// rollback replay, so both run the same geometry, strides and slot.
+/// `[n, P]` result.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn rda_recurrence(
+fn rda_recurrence(
     gpu: &mut Gpu,
     geom: &RdaGeometry,
     st: &RdaLayerState<'_>,
@@ -555,34 +561,7 @@ fn rda_rows(
                 .map_err(|e| err(what, format!("{e:?}")))?;
         }
 
-        gpu.raon_rda_prepare_f32(&RdaPrepareLaunch {
-            q_out: io.q,
-            k_out: io.k,
-            vprime_out: io.vprime,
-            log_alpha_out: io.log_alpha,
-            beta_out: io.beta,
-            qconv: io.qconv,
-            kconv: io.kconv,
-            vconv: io.vconv,
-            f: io.f,
-            b: io.b,
-            delta: io.delta,
-            a_log: layer.a_log,
-            dt_bias: layer.dt_bias,
-            n_rows: n,
-            n_heads: h,
-            head_dim: kd,
-            conv_row_stride: p,
-            f_row_stride: p,
-            bd_row_stride: h,
-            out_row_stride: p,
-            beta_row_stride: h,
-            q_scale,
-            norm_eps: geom.norm_eps,
-            lower_bound: geom.gate_lower_bound,
-            round_bf16: geom.round_bf16,
-        })
-        .map_err(|e| err("prepare", format!("{e:?}")))?;
+        prepare_rows(gpu, geom, layer, io, n)?;
     }
 
     rda_recurrence(
@@ -599,11 +578,64 @@ fn rda_rows(
         chunk,
     )
     .map_err(|e| err("recurrence", e))?;
+    gate_rows(gpu, geom, layer, io, n, wave_norm)
+}
 
-    let norm = GatedRmsnormRowsGeom {
+/// `raon_rda_prepare_f32` over `n` rows of `io` (row-local: q/k norm,
+/// log_alpha, beta, vprime from the conv planes).
+fn prepare_rows(
+    gpu: &mut Gpu,
+    geom: &RdaGeometry,
+    layer: &RdaLayer<'_>,
+    io: &RowsIo<'_>,
+    n: usize,
+) -> Result<(), String> {
+    let (p, h, kd) = (geom.proj(), geom.n_heads, geom.head_dim);
+    gpu.raon_rda_prepare_f32(&RdaPrepareLaunch {
+        q_out: io.q,
+        k_out: io.k,
+        vprime_out: io.vprime,
+        log_alpha_out: io.log_alpha,
+        beta_out: io.beta,
+        qconv: io.qconv,
+        kconv: io.kconv,
+        vconv: io.vconv,
+        f: io.f,
+        b: io.b,
+        delta: io.delta,
+        a_log: layer.a_log,
+        dt_bias: layer.dt_bias,
         n_rows: n,
         n_heads: h,
         head_dim: kd,
+        conv_row_stride: p,
+        f_row_stride: p,
+        bd_row_stride: h,
+        out_row_stride: p,
+        beta_row_stride: h,
+        q_scale: (kd as f64).powf(-0.5) as f32,
+        norm_eps: geom.norm_eps,
+        lower_bound: geom.gate_lower_bound,
+        round_bf16: geom.round_bf16,
+    })
+    .map_err(|e| format!("rda_forward_rows prepare: {e:?}"))
+}
+
+/// The per-head RMSNorm times sigmoid(z) of `n` rows of `io.y` into
+/// `io.gated` (row-local).
+fn gate_rows(
+    gpu: &mut Gpu,
+    geom: &RdaGeometry,
+    layer: &RdaLayer<'_>,
+    io: &RowsIo<'_>,
+    n: usize,
+    wave_norm: bool,
+) -> Result<(), String> {
+    let p = geom.proj();
+    let norm = GatedRmsnormRowsGeom {
+        n_rows: n,
+        n_heads: geom.n_heads,
+        head_dim: geom.head_dim,
         x_row_stride: p,
         gate_row_stride: p,
         out_row_stride: p,
@@ -615,7 +647,7 @@ fn rda_rows(
     } else {
         gpu.gated_rmsnorm_sigmoid_rows_f32(io.gated, io.y, io.z, layer.o_norm_gamma, &norm)
     }
-    .map_err(|e| err("output gate", format!("{e:?}")))
+    .map_err(|e| format!("rda_forward_rows output gate: {e:?}"))
 }
 
 /// One RDA layer core over `rows` rows (the projections around it are their
@@ -636,22 +668,6 @@ pub struct RdaOp<'a> {
     pub tape: Option<&'a RdaTape>,
 }
 
-/// The recurrence of one RDA layer over `rows` rows, without the projection and
-/// gate steps. The rollback replay reruns it over a kept prefix of a tape, where
-/// those steps have already run.
-pub struct RdaRecurrenceOp<'a> {
-    pub geom: &'a RdaGeometry,
-    pub state: &'a RdaLayerState<'a>,
-    pub q: &'a GpuTensor,
-    pub k: &'a GpuTensor,
-    pub vprime: &'a GpuTensor,
-    pub log_alpha: &'a GpuTensor,
-    pub beta: &'a GpuTensor,
-    pub output: &'a GpuTensor,
-    pub rows: usize,
-    pub chunk: Option<&'a GatedDeltaVectorChunkScratch>,
-}
-
 impl RdaOp<'_> {
     /// Launch-free checks for [`execute_rda`]: rows against the scratch
     /// capacity, then the F32 extent of every plane the forward reads or writes.
@@ -664,92 +680,96 @@ impl RdaOp<'_> {
         if self.rows == 0 {
             return Ok(());
         }
-        let (geom, s, x, l) = (&self.geom, self.scratch, &self.x, &self.layer);
-        if self.rows > s.max_rows {
-            return Err(DispatchError::Hip(format!(
-                "rda_forward_rows: {} rows exceed scratch capacity {}",
-                self.rows, s.max_rows
-            )));
-        }
-        let (p, h) = (geom.proj(), geom.n_heads);
-        let rp = checked_mul(self.rows, p, "rda rows x P")?;
-        let rh = checked_mul(self.rows, h, "rda rows x H")?;
-        let sp = checked_mul(s.max_rows, p, "rda scratch rows x P")?;
-        let sh = checked_mul(s.max_rows, h, "rda scratch rows x H")?;
-        let conv = checked_mul(p, geom.conv_kernel, "rda conv weights")?;
-        require_f32_planes(&[
-            (x.q_raw, rp, "rda q_raw"),
-            (x.k_raw, rp, "rda k_raw"),
-            (x.v_raw, rp, "rda v_raw"),
-            (x.z, rp, "rda z"),
-            (x.f, rp, "rda f"),
-            (x.b, rh, "rda b"),
-            (x.delta, rh, "rda delta"),
-            (self.gated, rp, "rda gated"),
-            (l.conv_w_q, conv, "rda conv_w_q"),
-            (l.conv_w_k, conv, "rda conv_w_k"),
-            (l.conv_w_v, conv, "rda conv_w_v"),
-            (l.a_log, h, "rda a_log"),
-            (l.dt_bias, p, "rda dt_bias"),
-            (l.o_norm_gamma, geom.head_dim, "rda o_norm_gamma"),
-            (&s.qconv, sp, "rda scratch qconv"),
-            (&s.kconv, sp, "rda scratch kconv"),
-            (&s.vconv, sp, "rda scratch vconv"),
-            (&s.q, sp, "rda scratch q"),
-            (&s.k, sp, "rda scratch k"),
-            (&s.vprime, sp, "rda scratch vprime"),
-            (&s.log_alpha, sp, "rda scratch log_alpha"),
-            (&s.y, sp, "rda scratch y"),
-            (&s.beta, sh, "rda scratch beta"),
-        ])?;
-        if let Some(t) = self.tape {
-            require_f32_planes(&[
-                (&t.q_raw, rp, "rda tape q_raw"),
-                (&t.k_raw, rp, "rda tape k_raw"),
-                (&t.v_raw, rp, "rda tape v_raw"),
-                (&t.q, rp, "rda tape q"),
-                (&t.k, rp, "rda tape k"),
-                (&t.vprime, rp, "rda tape vprime"),
-                (&t.log_alpha, rp, "rda tape log_alpha"),
-                (&t.beta, rh, "rda tape beta"),
-            ])?;
-            // An armed verify projects straight into the tape: the rollback replays
-            // these planes, so projections landing elsewhere would replay stale rows.
-            let same = |a: &GpuTensor, b: &GpuTensor| a.buf.as_ptr() == b.buf.as_ptr();
-            if !(same(x.q_raw, &t.q_raw) && same(x.k_raw, &t.k_raw) && same(x.v_raw, &t.v_raw)) {
-                return Err(DispatchError::Hip(
-                    "rda: an armed verify must project q/k/v into the tape's raw planes".into(),
-                ));
-            }
-        }
-        require_layer_state(geom, &self.state)
+        validate_rows(
+            &self.geom,
+            &self.layer,
+            &self.x,
+            self.scratch,
+            self.gated,
+            self.rows,
+            self.tape,
+        )?;
+        require_layer_state(&self.geom, &self.state)
     }
 }
 
-impl RdaRecurrenceOp<'_> {
-    /// Launch-free checks for [`execute_rda_recurrence`]: the F32 extent of the
-    /// per-row planes and of the layer state.
-    pub fn validate_for_gpu(&self, _gpu: &Gpu) -> Result<(), DispatchError> {
-        self.validate()
+/// The plane checks of [`RdaOp`] and [`RdaLanesOp`] over `rows >= 1` rows:
+/// rows against the scratch capacity, the F32 extent of every plane, and an
+/// armed tape's raw planes as the projection targets.
+fn validate_rows(
+    geom: &RdaGeometry,
+    l: &RdaLayer<'_>,
+    x: &RdaProjected<'_>,
+    s: &RdaScratch,
+    gated: &GpuTensor,
+    rows: usize,
+    tape: Option<&RdaTape>,
+) -> Result<(), DispatchError> {
+    if rows > s.max_rows {
+        return Err(DispatchError::Hip(format!(
+            "rda_forward_rows: {rows} rows exceed scratch capacity {}",
+            s.max_rows
+        )));
     }
-
-    /// [`Self::validate_for_gpu`] without a device (host tests).
-    pub fn validate(&self) -> Result<(), DispatchError> {
-        if self.rows == 0 {
-            return Ok(());
+    let (p, h) = (geom.proj(), geom.n_heads);
+    let rp = checked_mul(rows, p, "rda rows x P")?;
+    let rh = checked_mul(rows, h, "rda rows x H")?;
+    let sp = checked_mul(s.max_rows, p, "rda scratch rows x P")?;
+    let sh = checked_mul(s.max_rows, h, "rda scratch rows x H")?;
+    let conv = checked_mul(p, geom.conv_kernel, "rda conv weights")?;
+    require_f32_planes(&[
+        (x.q_raw, rp, "rda q_raw"),
+        (x.k_raw, rp, "rda k_raw"),
+        (x.v_raw, rp, "rda v_raw"),
+        (x.z, rp, "rda z"),
+        (x.f, rp, "rda f"),
+        (x.b, rh, "rda b"),
+        (x.delta, rh, "rda delta"),
+        (gated, rp, "rda gated"),
+        (l.conv_w_q, conv, "rda conv_w_q"),
+        (l.conv_w_k, conv, "rda conv_w_k"),
+        (l.conv_w_v, conv, "rda conv_w_v"),
+        (l.a_log, h, "rda a_log"),
+        (l.dt_bias, p, "rda dt_bias"),
+        (l.o_norm_gamma, geom.head_dim, "rda o_norm_gamma"),
+        (&s.qconv, sp, "rda scratch qconv"),
+        (&s.kconv, sp, "rda scratch kconv"),
+        (&s.vconv, sp, "rda scratch vconv"),
+        (&s.q, sp, "rda scratch q"),
+        (&s.k, sp, "rda scratch k"),
+        (&s.vprime, sp, "rda scratch vprime"),
+        (&s.log_alpha, sp, "rda scratch log_alpha"),
+        (&s.y, sp, "rda scratch y"),
+        (&s.beta, sh, "rda scratch beta"),
+    ])?;
+    if let Some(t) = tape {
+        require_tape(geom, t, rows)?;
+        // An armed verify projects straight into the tape: the rollback replays
+        // these planes, so projections landing elsewhere would replay stale rows.
+        let same = |a: &GpuTensor, b: &GpuTensor| a.buf.as_ptr() == b.buf.as_ptr();
+        if !(same(x.q_raw, &t.q_raw) && same(x.k_raw, &t.k_raw) && same(x.v_raw, &t.v_raw)) {
+            return Err(DispatchError::Hip(
+                "rda: an armed verify must project q/k/v into the tape's raw planes".into(),
+            ));
         }
-        let rp = checked_mul(self.rows, self.geom.proj(), "rda rows x P")?;
-        let rh = checked_mul(self.rows, self.geom.n_heads, "rda rows x H")?;
-        require_f32_planes(&[
-            (self.q, rp, "rda recurrence q"),
-            (self.k, rp, "rda recurrence k"),
-            (self.vprime, rp, "rda recurrence vprime"),
-            (self.log_alpha, rp, "rda recurrence log_alpha"),
-            (self.beta, rh, "rda recurrence beta"),
-            (self.output, rp, "rda recurrence output"),
-        ])?;
-        require_layer_state(self.geom, self.state)
     }
+    Ok(())
+}
+
+/// Every plane of `t` holds `rows` rows.
+fn require_tape(geom: &RdaGeometry, t: &RdaTape, rows: usize) -> Result<(), DispatchError> {
+    let rp = checked_mul(rows, geom.proj(), "rda rows x P")?;
+    let rh = checked_mul(rows, geom.n_heads, "rda rows x H")?;
+    require_f32_planes(&[
+        (&t.q_raw, rp, "rda tape q_raw"),
+        (&t.k_raw, rp, "rda tape k_raw"),
+        (&t.v_raw, rp, "rda tape v_raw"),
+        (&t.q, rp, "rda tape q"),
+        (&t.k, rp, "rda tape k"),
+        (&t.vprime, rp, "rda tape vprime"),
+        (&t.log_alpha, rp, "rda tape log_alpha"),
+        (&t.beta, rh, "rda tape beta"),
+    ])
 }
 
 /// Each `(tensor, elements, label)` must be F32 with at least `elements` values.
@@ -790,134 +810,301 @@ pub fn execute_rda(gpu: &mut Gpu, op: &RdaOp<'_>) -> Result<(), DispatchError> {
     .map_err(DispatchError::Hip)
 }
 
-/// Validates the op, then issues the recurrence launch of [`rda_recurrence`].
-pub fn execute_rda_recurrence(
-    gpu: &mut Gpu,
-    op: &RdaRecurrenceOp<'_>,
+/// Byte offsets of one RDA layer's state in a lane slab: the F32 `[H, V, K]`
+/// recurrent matrix and the three raw `[K - 1, P]` conv histories (oldest ->
+/// newest). Every lane slab of a model has the same offsets (Raon:
+/// `RaonState::persist_tensor` and its snapshots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RdaSlabLayer {
+    pub state: usize,
+    pub hist_q: usize,
+    pub hist_k: usize,
+    pub hist_v: usize,
+}
+
+impl RdaSlabLayer {
+    /// Each lane slab holds this layer's state and histories.
+    fn require_in(&self, geom: &RdaGeometry, lanes: &[RecLane<'_>]) -> Result<(), DispatchError> {
+        let p = geom.proj();
+        let hist = geom.conv_kernel.saturating_sub(1) * p * 4;
+        let end = [
+            self.state.checked_add(geom.state_elems() * 4),
+            self.hist_q.checked_add(hist),
+            self.hist_k.checked_add(hist),
+            self.hist_v.checked_add(hist),
+        ]
+        .into_iter()
+        .try_fold(0usize, |m, e| e.map(|e| m.max(e)))
+        .ok_or_else(|| DispatchError::Hip("rda lanes: slab offset overflow".into()))?;
+        for (i, lane) in lanes.iter().enumerate() {
+            if lane.src.buf.size() < end || lane.dst.buf.size() < end {
+                return Err(DispatchError::Hip(format!(
+                    "rda lanes: lane {i} slab ({} / {} B) is smaller than the layer's {end} B",
+                    lane.src.buf.size(),
+                    lane.dst.buf.size()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The lanes of an RDA lane step: each lane's rows lie in `0..rows`, and no
+/// two lanes share a slab (or, when they write rows, a row).
+fn require_lanes(
+    lanes: &[RecLane<'_>],
+    rows: usize,
+    writes_rows: bool,
 ) -> Result<(), DispatchError> {
-    op.validate_for_gpu(gpu)?;
-    rda_recurrence(
-        gpu,
-        op.geom,
-        op.state,
-        op.q,
-        op.k,
-        op.vprime,
-        op.log_alpha,
-        op.beta,
-        op.output,
-        op.rows,
-        op.chunk,
-    )
-    .map_err(DispatchError::Hip)
+    rdna_compute::recurrent_lanes::check_lanes("rda lanes", lanes, writes_rows)
+        .map_err(|e| DispatchError::Hip(e.to_string()))?;
+    match lanes.iter().find(|l| l.row0 + l.rows > rows) {
+        Some(l) => Err(DispatchError::Hip(format!(
+            "rda lanes: lane rows {}..{} outside the {rows} rows of the planes",
+            l.row0,
+            l.row0 + l.rows
+        ))),
+        None => Ok(()),
+    }
 }
 
-/// The rebuild of one RDA layer's conv history after a partial accept: the
-/// last `K - 1` rows of `snapshot_history ++ raw_inputs[..keep]`, all three
-/// planes (q, k, v) at once.
-pub struct RdaHistoryRebuild<'a> {
-    /// Tensor holding the live histories: the q plane at byte `offset`, k and v
-    /// `plane_pitch` bytes after each other, `[K - 1, P]` F32 rows each.
-    pub slab: &'a GpuTensor,
-    pub offset: usize,
-    pub plane_pitch: usize,
-    /// The pre-verify copy of `slab` (same layout).
-    pub snapshot: &'a GpuTensor,
-    /// The verify's raw q/k/v projections (`raw_pitch` bytes apart, `[rows, P]`
-    /// F32 each, q first).
-    pub raw: &'a GpuTensor,
-    pub raw_pitch: usize,
+/// The gated delta lanes launch of RDA layers over `lanes` (head_dim 128,
+/// per-key-channel decay, contiguous `[rows, P]` / `[rows, H]` planes).
+fn rda_gdv_lanes<'a>(
+    geom: &RdaGeometry,
+    layers: &'a [GatedDeltaVectorLanesLayer<'a>],
+    lanes: &'a [RecLane<'a>],
+) -> GatedDeltaVectorLanes<'a> {
+    let (h, kd) = (geom.n_heads, geom.head_dim);
+    let s = GatedDeltaStrides::contiguous(h, 1, kd, kd, DecayAxis::PerKeyChannel);
+    GatedDeltaVectorLanes {
+        layers,
+        lanes,
+        n_heads: h,
+        qk_group: 1,
+        head_dim: kd,
+        decay_per_key: true,
+        round_out_bf16: geom.round_bf16,
+        q_row_stride: s.q_row,
+        k_row_stride: s.k_row,
+        v_row_stride: s.v_row,
+        decay_row_stride: s.decay_row,
+        beta_row_stride: s.beta_row,
+        out_row_stride: s.out_row,
+        state_head_stride: s.state_head,
+        state_row_stride: s.state_row,
+    }
 }
 
-/// Partial-accept rollback of one RDA layer whose state was restored from the
-/// pre-verify snapshot: the recurrence over the `recurrence.rows` kept rows of
-/// the tape, then the conv-history rebuild.
-pub struct RdaRollbackOp<'a> {
-    pub recurrence: RdaRecurrenceOp<'a>,
-    pub history: RdaHistoryRebuild<'a>,
+/// The conv lanes launch of RDA q/k/v planes over `lanes` (the forward's
+/// geometry: K taps, SiLU, model BF16 rounding, `[rows, P]` planes).
+fn rda_conv_lanes<'a>(
+    geom: &RdaGeometry,
+    entries: &'a [CausalConvLanesEntry<'a>],
+    lanes: &'a [RecLane<'a>],
+) -> CausalConvLanes<'a> {
+    let p = geom.proj();
+    CausalConvLanes {
+        entries,
+        lanes,
+        n_channels: p,
+        ksize: geom.conv_kernel,
+        in_row_stride: p,
+        out_row_stride: p,
+        w_ch_stride: geom.conv_kernel,
+        w_tap_stride: 1,
+        hist_tap_stride: p,
+        apply_silu: true,
+        round_bf16: geom.round_bf16,
+    }
 }
 
-impl RdaRollbackOp<'_> {
-    /// Launch-free checks: the recurrence's, a kept-row count, and the byte
-    /// extents both history copies read and write.
+/// One RDA layer core over the rows of several lanes (one lane epoch): the
+/// three convs of every lane in one launch, the row-local prepare over all
+/// rows, the recurrence of every lane in one launch, then the row-local gated
+/// norm. Lane `i` owns rows `row0 .. row0 + rows` of every plane and updates
+/// its slab in place (`src == dst`), or writes `dst` from `src`. Each lane is
+/// byte-identical to [`RdaOp`] over its rows on its slab with the per-row
+/// chain (the serial core: fewer than [`RDA_WAVE_MIN_ROWS`] rows, or a tape).
+pub struct RdaLanesOp<'a> {
+    pub geom: RdaGeometry,
+    pub layer: RdaLayer<'a>,
+    pub slab: RdaSlabLayer,
+    pub lanes: &'a [RecLane<'a>],
+    pub x: RdaProjected<'a>,
+    pub scratch: &'a RdaScratch,
+    pub gated: &'a GpuTensor,
+    /// Rows of the planes; every lane's rows lie in `0..rows`.
+    pub rows: usize,
+    /// Armed verify: the prepare outputs land in these planes (rollback source).
+    pub tape: Option<&'a RdaTape>,
+}
+
+impl RdaLanesOp<'_> {
     pub fn validate_for_gpu(&self, _gpu: &Gpu) -> Result<(), DispatchError> {
         self.validate()
     }
 
     /// [`Self::validate_for_gpu`] without a device (host tests).
     pub fn validate(&self) -> Result<(), DispatchError> {
-        self.recurrence.validate()?;
-        let (keep, h) = (self.recurrence.rows, &self.history);
-        let geom = self.recurrence.geom;
-        let hist = geom.conv_kernel.saturating_sub(1);
-        let row = geom.proj() * 4;
-        let span = |base: usize, pitch: usize, width: usize| base + 2 * pitch + width;
-        if keep == 0
-            || h.plane_pitch < hist * row
-            || h.slab.buf.size() < span(h.offset, h.plane_pitch, hist * row)
-            || h.snapshot.buf.size() < span(h.offset, h.plane_pitch, hist * row)
-            || h.raw_pitch < keep * row
-            || h.raw.buf.size() < span(0, h.raw_pitch, keep * row)
-        {
-            return Err(DispatchError::Hip(format!(
-                "rda rollback: {keep} kept rows of a [{hist}, {}] history do not fit the slab \
-                 ({} B at {} + 2 x {}), snapshot ({} B) or raw planes ({} B, pitch {})",
-                geom.proj(),
-                h.slab.buf.size(),
-                h.offset,
-                h.plane_pitch,
-                h.snapshot.buf.size(),
-                h.raw.buf.size(),
-                h.raw_pitch
-            )));
+        require_lanes(self.lanes, self.rows, true)?;
+        validate_rows(
+            &self.geom,
+            &self.layer,
+            &self.x,
+            self.scratch,
+            self.gated,
+            self.rows,
+            self.tape,
+        )?;
+        self.slab.require_in(&self.geom, self.lanes)
+    }
+}
+
+/// Validates the op, then issues its four launches.
+pub fn execute_rda_lanes(gpu: &mut Gpu, op: &RdaLanesOp<'_>) -> Result<(), DispatchError> {
+    op.validate_for_gpu(gpu)?;
+    let (geom, s, x, l) = (&op.geom, op.scratch, &op.x, &op.layer);
+    let hip =
+        |what: &'static str| move |e: String| DispatchError::Hip(format!("rda lanes {what}: {e}"));
+    let (q, k, vprime, log_alpha, beta) = match op.tape {
+        Some(t) => (&t.q, &t.k, &t.vprime, &t.log_alpha, &t.beta),
+        None => (&s.q, &s.k, &s.vprime, &s.log_alpha, &s.beta),
+    };
+    let conv = |input, out, weight, hist| CausalConvLanesEntry {
+        input,
+        output: Some((out, weight)),
+        hist,
+    };
+    let entries = [
+        conv(x.q_raw, &s.qconv, l.conv_w_q, op.slab.hist_q),
+        conv(x.k_raw, &s.kconv, l.conv_w_k, op.slab.hist_k),
+        conv(x.v_raw, &s.vconv, l.conv_w_v, op.slab.hist_v),
+    ];
+    gpu.causal_conv_depthwise_rows_lanes_f32(&rda_conv_lanes(geom, &entries, op.lanes))
+        .map_err(|e| hip("conv")(format!("{e:?}")))?;
+    let io = RowsIo {
+        q_raw: x.q_raw,
+        k_raw: x.k_raw,
+        v_raw: x.v_raw,
+        z: x.z,
+        b: x.b,
+        delta: x.delta,
+        f: x.f,
+        gated: op.gated,
+        qconv: &s.qconv,
+        kconv: &s.kconv,
+        vconv: &s.vconv,
+        q,
+        k,
+        vprime,
+        log_alpha,
+        beta,
+        y: &s.y,
+    };
+    prepare_rows(gpu, geom, l, &io, op.rows).map_err(hip("prepare"))?;
+    let layers = [GatedDeltaVectorLanesLayer {
+        query: q,
+        key: k,
+        value: vprime,
+        log_decay: log_alpha,
+        beta,
+        output: Some(&s.y),
+        state: op.slab.state,
+    }];
+    gpu.gated_delta_net_vector_lanes_f32(&rda_gdv_lanes(geom, &layers, op.lanes))
+        .map_err(|e| hip("recurrence")(format!("{e:?}")))?;
+    gate_rows(gpu, geom, l, &io, op.rows, false).map_err(hip("output gate"))
+}
+
+/// One RDA layer of a [`RdaRollbackOp`]: the verify's tape and the layer's
+/// slab offsets.
+#[derive(Clone, Copy)]
+pub struct RdaRollbackLayer<'a> {
+    pub tape: &'a RdaTape,
+    pub slab: RdaSlabLayer,
+}
+
+/// Partial-accept rollback of a verify over every RDA layer and every lane:
+/// lane `i` reads its pre-verify slab `src`, reruns the recurrence of its
+/// first `rows` (= keep) taped rows from `row0`, and writes the live slab
+/// `dst`; each conv history becomes the last `K - 1` rows of
+/// `src history ++ kept raw rows`. Two launches (recurrence, histories) for
+/// up to 24 layers and 16 lanes. Byte-identical to restoring each lane's
+/// slab and rerunning its kept rows one lane and one layer at a time. Only
+/// the recurrent state and histories change: the device length and the rest
+/// of the slab are the caller's.
+pub struct RdaRollbackOp<'a> {
+    pub geom: RdaGeometry,
+    pub layers: &'a [RdaRollbackLayer<'a>],
+    pub lanes: &'a [RecLane<'a>],
+    /// Rows the tapes hold; every lane's kept rows lie in `0..rows`.
+    pub rows: usize,
+}
+
+impl RdaRollbackOp<'_> {
+    pub fn validate_for_gpu(&self, _gpu: &Gpu) -> Result<(), DispatchError> {
+        self.validate()
+    }
+
+    /// [`Self::validate_for_gpu`] without a device (host tests).
+    pub fn validate(&self) -> Result<(), DispatchError> {
+        if self.layers.is_empty() {
+            return Err(DispatchError::Hip("rda rollback: no layers".into()));
+        }
+        require_lanes(self.lanes, self.rows, false)?;
+        for layer in self.layers {
+            require_tape(&self.geom, layer.tape, self.rows)?;
+            layer.slab.require_in(&self.geom, self.lanes)?;
         }
         Ok(())
     }
 }
 
-/// Validates the op, then reruns the recurrence and rebuilds the history: the
-/// old rows `[keep, K - 1)` of the snapshot (only when `keep < K - 1`), then
-/// the last `min(keep, K - 1)` kept raw rows, as pitched copies over the three
-/// planes on the ordered stream.
+/// Validates the op, then issues the recurrence and history launches.
 pub fn execute_rda_rollback(gpu: &mut Gpu, op: &RdaRollbackOp<'_>) -> Result<(), DispatchError> {
     op.validate_for_gpu(gpu)?;
-    execute_rda_recurrence(gpu, &op.recurrence)?;
-    let (keep, h) = (op.recurrence.rows, &op.history);
-    let hist = op.recurrence.geom.conv_kernel - 1;
-    let row = op.recurrence.geom.proj() * 4;
-    let m = keep.min(hist);
-    let copy_err = |what: &str, e: hip_bridge::HipError| {
-        DispatchError::Hip(format!("rda rollback conv {what}: {e:?}"))
-    };
-    if keep < hist {
-        gpu.memcpy_dtod_2d_at_ordered_async(
-            &h.slab.buf,
-            h.offset,
-            h.plane_pitch,
-            &h.snapshot.buf,
-            h.offset + keep * row,
-            h.plane_pitch,
-            (hist - keep) * row,
-            3,
-        )
-        .map_err(|e| copy_err("old rows", e))?;
-    }
-    gpu.memcpy_dtod_2d_at_ordered_async(
-        &h.slab.buf,
-        h.offset + (hist - m) * row,
-        h.plane_pitch,
-        &h.raw.buf,
-        (keep - m) * row,
-        h.raw_pitch,
-        m * row,
-        3,
-    )
-    .map_err(|e| copy_err("raw rows", e))
+    let geom = &op.geom;
+    let layers: Vec<_> = op
+        .layers
+        .iter()
+        .map(|l| GatedDeltaVectorLanesLayer {
+            query: &l.tape.q,
+            key: &l.tape.k,
+            value: &l.tape.vprime,
+            log_decay: &l.tape.log_alpha,
+            beta: &l.tape.beta,
+            output: None,
+            state: l.slab.state,
+        })
+        .collect();
+    gpu.gated_delta_net_vector_lanes_f32(&rda_gdv_lanes(geom, &layers, op.lanes))
+        .map_err(|e| DispatchError::Hip(format!("rda rollback recurrence: {e:?}")))?;
+    let entries: Vec<_> = op
+        .layers
+        .iter()
+        .flat_map(|l| {
+            [
+                (&l.tape.q_raw, l.slab.hist_q),
+                (&l.tape.k_raw, l.slab.hist_k),
+                (&l.tape.v_raw, l.slab.hist_v),
+            ]
+        })
+        .map(|(input, hist)| CausalConvLanesEntry {
+            input,
+            output: None,
+            hist,
+        })
+        .collect();
+    gpu.causal_conv_depthwise_rows_lanes_f32(&rda_conv_lanes(geom, &entries, op.lanes))
+        .map_err(|e| DispatchError::Hip(format!("rda rollback conv history: {e:?}")))
 }
 
-/// One stage of an RDA layer: the forward core, or the partial-accept rollback.
+/// One stage of an RDA layer: the forward core of one sequence or of lanes,
+/// or the partial-accept rollback.
 pub enum RdaStage<'a> {
     Layer(RdaOp<'a>),
+    Lanes(RdaLanesOp<'a>),
     Rollback(RdaRollbackOp<'a>),
 }
 
@@ -925,6 +1112,7 @@ impl RdaStage<'_> {
     pub fn validate_for_gpu(&self, gpu: &Gpu) -> Result<(), DispatchError> {
         match self {
             RdaStage::Layer(op) => op.validate_for_gpu(gpu),
+            RdaStage::Lanes(op) => op.validate_for_gpu(gpu),
             RdaStage::Rollback(op) => op.validate_for_gpu(gpu),
         }
     }
@@ -934,6 +1122,7 @@ impl RdaStage<'_> {
 pub fn execute_rda_stage(gpu: &mut Gpu, stage: &RdaStage<'_>) -> Result<(), DispatchError> {
     match stage {
         RdaStage::Layer(op) => execute_rda(gpu, op),
+        RdaStage::Lanes(op) => execute_rda_lanes(gpu, op),
         RdaStage::Rollback(op) => execute_rda_rollback(gpu, op),
     }
 }
@@ -1060,36 +1249,88 @@ mod validate_tests {
         assert!(armed(&p.wide).validate().is_err());
     }
 
-    #[test]
-    fn rollback_needs_kept_rows_inside_the_raw_planes() {
-        let p = planes(4);
-        let w = &p.wide;
-        let row = p.geom.proj() * 4;
-        let st = op(&p, 1, w).state;
-        let rollback = |keep, raw_pitch| RdaRollbackOp {
-            recurrence: RdaRecurrenceOp {
-                geom: &p.geom,
-                state: &st,
-                q: w,
-                k: w,
-                vprime: w,
-                log_alpha: w,
-                beta: w,
-                output: w,
-                rows: keep,
-                chunk: None,
-            },
-            history: RdaHistoryRebuild {
-                slab: w,
-                offset: 0,
-                plane_pitch: 3 * row,
-                snapshot: w,
-                raw: w,
-                raw_pitch,
-            },
+    /// One layer in a slab: the state at byte 0, then the q, k, v histories.
+    fn slab_layer(geom: &RdaGeometry) -> (RdaSlabLayer, usize) {
+        let state = geom.state_elems() * 4;
+        let hist = (geom.conv_kernel - 1) * geom.proj() * 4;
+        let slab = RdaSlabLayer {
+            state: 0,
+            hist_q: state,
+            hist_k: state + hist,
+            hist_v: state + 2 * hist,
         };
-        assert!(rollback(2, 4 * row).validate().is_ok());
-        assert!(rollback(0, 4 * row).validate().is_err());
-        assert!(rollback(3, 2 * row).validate().is_err());
+        (slab, state + 3 * hist)
+    }
+
+    /// The lanes run in one grid: two lanes that write one slab or one row
+    /// would race.
+    #[test]
+    fn lanes_refuse_shared_slabs_rows_and_rows_past_the_planes() {
+        let p = planes(4);
+        let (slab, bytes) = slab_layer(&p.geom);
+        let (a, b) = (f32(bytes / 4), f32(bytes / 4));
+        let base = op(&p, 4, &p.wide);
+        let lane = |s, row0, rows| RecLane {
+            src: s,
+            dst: s,
+            row0,
+            rows,
+        };
+        let check = |lanes: &[RecLane<'_>]| {
+            RdaLanesOp {
+                geom: p.geom,
+                layer: base.layer,
+                slab,
+                lanes,
+                x: base.x,
+                scratch: &p.scratch,
+                gated: base.gated,
+                rows: 4,
+                tape: None,
+            }
+            .validate()
+        };
+        assert!(check(&[lane(&a, 0, 1), lane(&b, 1, 3)]).is_ok());
+        assert!(check(&[lane(&a, 0, 1), lane(&a, 1, 3)]).is_err());
+        assert!(check(&[lane(&a, 0, 2), lane(&b, 1, 3)]).is_err());
+        assert!(check(&[lane(&a, 0, 1), lane(&b, 2, 3)]).is_err());
+    }
+
+    #[test]
+    fn rollback_needs_kept_rows_in_the_tape_and_whole_slabs() {
+        let p = planes(4);
+        let (slab, bytes) = slab_layer(&p.geom);
+        let (live, snap, small) = (f32(bytes / 4), f32(bytes / 4), f32(bytes / 4 - 1));
+        let rows4 = || f32(4 * p.geom.proj());
+        let tape = RdaTape {
+            q_raw: rows4(),
+            k_raw: rows4(),
+            v_raw: rows4(),
+            q: rows4(),
+            k: rows4(),
+            vprime: rows4(),
+            log_alpha: rows4(),
+            beta: rows4(),
+        };
+        let layers = [RdaRollbackLayer { tape: &tape, slab }];
+        let check = |dst, keep, rows| {
+            RdaRollbackOp {
+                geom: p.geom,
+                layers: &layers,
+                lanes: &[RecLane {
+                    src: &snap,
+                    dst,
+                    row0: 0,
+                    rows: keep,
+                }],
+                rows,
+            }
+            .validate()
+        };
+        assert!(check(&live, 2, 4).is_ok());
+        assert!(check(&live, 0, 4).is_err());
+        assert!(check(&live, 5, 4).is_err());
+        assert!(check(&live, 2, 5).is_err());
+        assert!(check(&small, 2, 4).is_err());
     }
 }
