@@ -2915,7 +2915,10 @@ pub fn is_vmm_batch_request_eligible(
     // Gemma 4 lanes take sampled requests only when the store is sampled
     // (`serve.batch_sampled`); the singleton route refuses stop sequences
     // and min_tokens, so do they.
-    if let Some(sampled) = m.gemma4().and_then(|b| b.engine_lanes_sampled()) {
+    if let Some(sampled) = m
+        .gemma4()
+        .and_then(hipfire_runtime::arch_model::ArchModel::engine_lanes_sampled)
+    {
         return (sampling.temp <= 0.0 || sampled)
             && hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop"))
                 .is_ok_and(|stop| stop.is_empty());

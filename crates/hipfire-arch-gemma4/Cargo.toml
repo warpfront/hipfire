@@ -57,3 +57,8 @@ required-features = ["lab"]
 [[example]]
 name = "bench_lane_rows_gemma4"
 required-features = ["lab"]
+
+# Byte trace of the AR engine lanes, for parity against another build (HIPF-938).
+[[example]]
+name = "lane_parity_gemma4"
+required-features = ["lab"]
