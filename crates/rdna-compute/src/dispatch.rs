@@ -6754,7 +6754,7 @@ impl Gpu {
         }
         let key = weight.buf.as_ptr() as usize;
         if let Some(shadow) = self.fp16_shadow_cache.get(&key) {
-            if shadow.buf.size() != elems * 2 {
+            if shadow.buf.size() < elems * 2 {
                 return Err(err(format!(
                     "cached shadow is {} bytes, M*K*2 = {}",
                     shadow.buf.size(),
