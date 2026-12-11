@@ -11639,10 +11639,11 @@ impl DonorLoan {
 /// `HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP` sets the positions between a key's two
 /// calibration recordings (default 1).
 /// With the knob unset, exact gfx1201 and exact gfx1151 arm rows 2..=8: measured
-/// against the knob off, greedy text and tau byte-identical, R9700 MTP mean5 169 to
-/// 197 tok/s (x1.16) and DFlash x1.06, Halo MTP +8.9%. Every other arch keeps the
-/// keys off. An explicit value wins; `off`, `0` or an empty value disarms the keys
-/// and does not latch the recorded QSA reference (today's pre-default behavior).
+/// against the knob off, R9700 MTP mean5 169 to 197 tok/s (x1.16) and DFlash x1.06,
+/// Halo MTP +8.9%. Greedy text is not byte-identical to the knob off on every route:
+/// gfx1151 Flash-Next DFlash2 changes ids (HIPF-1062). Every other arch keeps the
+/// keys off. An explicit value wins; `off`, `0` or an empty value disarms the keys,
+/// and each tile then latches the AR launch reference (today's pre-default behavior).
 /// Any other parsed value, even one that can never admit a key (`ROWS=9`, `ROWS=1`,
 /// or a GPU that is not exact gfx1151 or gfx1201), latches the recorded QSA
 /// reference for every decode tile: that is the keys-armed eager reference the

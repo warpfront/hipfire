@@ -2847,18 +2847,20 @@ fn forward_lanes_with(
     // kernels (`HIPFIRE_FN_LANE_PM_ROWS`, column-identical to the 1-row
     // incumbents); every other forward keeps the incumbents.
     let rows_scope = std::mem::replace(&mut gpu.lane_rows_scope, true);
-    // A wide-class group (`HIPFIRE_QWEN4_EP_SAMPLED_WIDE_VERIFY`) runs with the
-    // verify scope CLOSED: its rows take the ordinary routes of their width
-    // (grouped expert-union MoE, prefill-class dense), never the row-exact twins.
     // Each lane row reproduces the QSA arithmetic its singleton tile latches
     // (HIPF-1082): the recorded reference when the AR runs the retained body or
     // the verify-tape keys are armed. A lane step left eager split-K attention
-    // there, so k > 1 rows drifted from the k = 1 request. The reference is the
-    // singleton's, so it is taken outside the lane scope.
+    // there, so k > 1 rows drifted from the k = 1 request. No production caller
+    // runs inside `with_lane` / `ep_wave_run` today; the toggle guards a future
+    // caller there, because the reference is the singleton's (outside the lane
+    // scope).
     let lane_scope = std::mem::replace(&mut forward.lane_scope, false);
     let reference = forward.tile_verify_reference(bundle, gpu);
     forward.lane_scope = lane_scope;
     let prior_reference = gpu.set_qwen4_verify_reference(reference);
+    // A wide-class group (`HIPFIRE_QWEN4_EP_SAMPLED_WIDE_VERIFY`) runs with the
+    // verify scope CLOSED: its rows take the ordinary routes of their width
+    // (grouped expert-union MoE, prefill-class dense), never the row-exact twins.
     let result = forward_lanes_scoped(gpu, &mut forward, bundle, lanes, out, policy);
     gpu.set_qwen4_verify_reference(prior_reference);
     gpu.lane_rows_scope = rows_scope;
