@@ -9,6 +9,7 @@
   "max_tokens": 64,
   "expect_engine": true,
   "conc": {
+    "ack_exact_greedy": false,
     "k": "1,2,4",
     "workloads": ["stateless", "multiturn"],
     "runs": 3,

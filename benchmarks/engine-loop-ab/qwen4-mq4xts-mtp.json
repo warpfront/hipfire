@@ -13,6 +13,7 @@
   "spec_noise": true,
   "expect_engine": true,
   "conc": {
+    "ack_exact_greedy": false,
     "k": "1,2,4",
     "runs": 3,
     "arms": [

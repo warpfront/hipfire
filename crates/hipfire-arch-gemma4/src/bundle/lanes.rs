@@ -37,6 +37,9 @@ use crate::forward;
 use crate::gemma4::{Gemma4State, Gemma4Weights};
 use crate::mtp::Gemma4Drafter;
 use hipfire_config::LaneRowExact;
+use hipfire_runtime::batch_exact::{
+    class_row_exact, decode_lane_row_exact, ExactAck, LanePhase, RequestClass,
+};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{DecodeOut, LanePick, LaneTransferError, LaneWindow, MeshLanes};
 use hipfire_runtime::multi_gpu::executor::Result;
@@ -154,13 +157,22 @@ fn shares_verify(mixed: bool, exact: LaneRowExact, lanes: usize, block_rows: usi
     mixed && exact == LaneRowExact::Off && lanes >= SHARED_VERIFY_MIN_LANES && block_rows <= 64
 }
 
-/// [`Gemma4Bundle::engine_lanes_exact`] of staged lanes: whether every row
-/// they run is the singleton's row. Window lanes are greedy, so they are
-/// exact unless they can share a verify ([`shares_verify`]).
-fn lanes_exact(mixed: bool, windows: bool, sampled: bool, exact: LaneRowExact) -> bool {
-    !mixed
-        || exact == LaneRowExact::GreedySeeded
-        || (exact == LaneRowExact::Greedy && (windows || !sampled))
+/// [`Gemma4Bundle::engine_lanes_exact`] of staged lanes: whether they keep
+/// `class` on the singleton's row in `phase`. A window epoch shares a verify
+/// only at `off` ([`shares_verify`]), and window lanes take no AR request.
+fn lane_row_exact(
+    mixed: bool,
+    windows: bool,
+    mode: LaneRowExact,
+    phase: LanePhase,
+    rows: usize,
+    class: RequestClass,
+) -> bool {
+    match phase {
+        LanePhase::Verify => !(windows && mixed && mode == LaneRowExact::Off && rows >= 2),
+        LanePhase::Decode if windows => true,
+        _ => decode_lane_row_exact(mixed, mode, phase, rows, class),
+    }
 }
 
 impl Gemma4Bundle {
@@ -273,11 +285,13 @@ impl Gemma4Bundle {
         self.lanes.as_ref().map(|staged| staged.sampled)
     }
 
-    /// Whether all requests admitted to the staged lanes use the exact row.
-    pub fn engine_lanes_exact(&self) -> Option<bool> {
+    /// The `serve.batch_exact` ack of the staged lanes.
+    pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
         self.lanes.as_ref().map(|staged| {
             let windows = staged.lanes.iter().all(|lane| lane.drafter.is_some());
-            lanes_exact(staged.mixed, windows, staged.sampled, staged.exact)
+            ExactAck::of(staged.sampled, row_budget, |phase, rows, class| {
+                lane_row_exact(staged.mixed, windows, staged.exact, phase, rows, class)
+            })
         })
     }
 
@@ -588,12 +602,9 @@ impl MeshLanes for Gemma4Bundle {
             })
             .collect::<Result<Vec<_>>>()?;
         let mode = staged.exact;
-        let exact = |pick| match mode {
-            LaneRowExact::Off => false,
-            LaneRowExact::Greedy => pick != LanePick::SampledLogits,
-            LaneRowExact::GreedySeeded => true,
-        };
-        let shared: Vec<usize> = (0..rows.len()).filter(|&i| !exact(rows[i].2)).collect();
+        let shared: Vec<usize> = (0..rows.len())
+            .filter(|&i| !class_row_exact(mode, rows[i].2.class()))
+            .collect();
         let mut outs: Vec<Option<DecodeOut>> = rows.iter().map(|_| None).collect();
         // A pair in a wider tile costs more than two one-row steps.
         if staged.mixed
@@ -737,10 +748,17 @@ fn step_one(
 
 #[cfg(test)]
 mod tests {
-    use super::{lanes_exact, shares_verify};
+    use super::{lane_row_exact, shares_verify};
     use hipfire_config::LaneRowExact::{self, Greedy, GreedySeeded, Off};
+    use hipfire_runtime::batch_exact::ExactAck;
 
     const MODES: [LaneRowExact; 3] = [Off, Greedy, GreedySeeded];
+
+    fn ack(mixed: bool, windows: bool, sampled: bool, mode: LaneRowExact) -> ExactAck {
+        ExactAck::of(sampled, 64, |phase, rows, class| {
+            lane_row_exact(mixed, windows, mode, phase, rows, class)
+        })
+    }
 
     /// The load ack's `continuous_batch_exact` must be false exactly when
     /// EAGLE window lanes can share a verify (whose rows drift).
@@ -749,9 +767,13 @@ mod tests {
         for mixed in [false, true] {
             for exact in MODES {
                 for sampled in [false, true] {
+                    let want = !shares_verify(mixed, exact, 2, 8);
                     assert_eq!(
-                        lanes_exact(mixed, true, sampled, exact),
-                        !shares_verify(mixed, exact, 2, 8),
+                        ack(mixed, true, sampled, exact),
+                        ExactAck {
+                            exact: want,
+                            exact_greedy: want
+                        },
                         "mixed {mixed}, {exact:?}, sampled {sampled}"
                     );
                 }
@@ -759,21 +781,24 @@ mod tests {
         }
     }
 
-    /// AR lanes (HIPF-545): mixed rows drift unless the mode keeps every
-    /// admitted row on the one-row decode; `greedy` does only when sampled
-    /// requests stay out of the lanes.
+    /// AR lanes (HIPF-545): mixed rows drift unless the mode keeps the class
+    /// on the one-row decode. `greedy` with sampled lanes keeps greedy rows
+    /// exact, but not the seeded sampled rows (HIPF-940).
     #[test]
     fn ar_lanes_report_exact_only_when_every_row_is_one_row() {
-        for (mixed, exact, sampled, want) in [
-            (false, Off, true, true),
-            (true, Off, false, false),
-            (true, Greedy, false, true),
-            (true, Greedy, true, false),
-            (true, GreedySeeded, true, true),
+        for (mixed, exact, sampled, want, want_greedy) in [
+            (false, Off, true, true, true),
+            (true, Off, false, false, false),
+            (true, Greedy, false, true, true),
+            (true, Greedy, true, false, true),
+            (true, GreedySeeded, true, true, true),
         ] {
             assert_eq!(
-                lanes_exact(mixed, false, sampled, exact),
-                want,
+                ack(mixed, false, sampled, exact),
+                ExactAck {
+                    exact: want,
+                    exact_greedy: want_greedy
+                },
                 "mixed {mixed}, {exact:?}, sampled {sampled}"
             );
         }

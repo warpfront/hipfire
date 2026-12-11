@@ -90,8 +90,11 @@ impl ArchModel for Inkling2Bundle {
         Inkling2Bundle::engine_lanes_sampled(self)
     }
 
-    fn engine_lanes_exact(&self) -> Option<bool> {
-        Inkling2Bundle::engine_lanes_exact(self)
+    fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        Inkling2Bundle::engine_lanes_exact(self, row_budget)
     }
 
     fn session_cache_attached(&self) -> bool {

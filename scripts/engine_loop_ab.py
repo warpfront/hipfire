@@ -36,6 +36,8 @@ from pathlib import Path
 
 ARMS = ("legacy", "engine")
 CONC_ARMS = (("legacy", "noslots"), ("engine", "noslots"))
+LOAD_ACK_FIELDS = ("continuous_batch_route", "continuous_batch_exact",
+                   "continuous_batch_exact_greedy", "continuous_batch_nonexact")
 NORMAL_FINISH = ("stop", "length", "tool_calls")
 # Done-envelope keys that are wall-clock measurements, never compared (at any depth).
 TIMING = re.compile(r"(_ms|_s|tok_s|_us|_ns|wall|time|timings?|elapsed)$")
@@ -1269,6 +1271,13 @@ def conc_self_test():
         done = {k: v for k, v in (("cached_tokens", cached), ("tau", tau), ("loop", loop)) if v is not None}
         done["finish_reason"] = "length"
         return result(typ, [["t", c] for c in text], [[ord(c), i] for i, c in enumerate(text)], None, 0, done)
+    assert conc_load_ack([{"type": "done"}, {"type": "loaded", "continuous_batch_route": "greedy",
+                                               "continuous_batch_exact": True,
+                                               "continuous_batch_exact_greedy": False,
+                                               "continuous_batch_nonexact": True, "extra": 1}]) == {
+        "continuous_batch_route": "greedy", "continuous_batch_exact": True,
+        "continuous_batch_exact_greedy": False, "continuous_batch_nonexact": True}
+
 
     def conc_arm(loop, backend, tok_s=30.0, ttft=1000.0, k4=None, cached=5, tau=None, rc=0, stamp=None, mt4=None):
         reqs, stamp = {}, stamp or loop
@@ -1284,7 +1293,10 @@ def conc_self_test():
         cells = {f"{wl}/{k}": {"out_tok_s": tok_s, "ttft_p50_ms": ttft, "ttft_p99_ms": ttft,
                               "samples": 1, "serialized_samples": 0}
                  for wl in ("stateless", "multiturn") for k in (1, 4)}
-        return {"loop": loop, "backend": backend, "rc": rc, "cells": cells, "reqs": reqs}
+        arm = {"loop": loop, "backend": backend, "rc": rc, "cells": cells, "reqs": reqs}
+        if backend == "batch":
+            arm["load_ack"] = {"continuous_batch_exact_greedy": False}
+        return arm
 
     def cj(eng=None, leg=None, batch=None, c=None, expect=True):
         config = {"k": "1,4", "runs": 1, "args": ["--num-prompts", "1"],
@@ -1509,8 +1521,9 @@ def conc_self_test():
     assert sj(spec_arm("engine", rejected=1))["ok"]
     batch = spec_arm("engine", rejected=1)
     batch["backend"] = "batch"
+    batch["load_ack"] = {"continuous_batch_exact_greedy": False}
     batch_grid = {"k": "1,4", "runs": 1, "arms": [["legacy", "noslots"], ["engine", "batch"]],
-                  "args": ["--num-prompts", "1"]}
+                  "args": ["--num-prompts", "1"], "spec": "gemma4_eagle", "ack_exact_greedy": False}
     batch_eagle = {**eagle, **batch_grid}
     ser = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch}, batch_eagle, True)
     assert ser["fails"] == ["engine-batch: serialized ['multiturn/4', 'stateless/4']"], ser["fails"]
@@ -1541,6 +1554,45 @@ def conc_self_test():
     def drifted(a):  # stateless/4 request: other last id, same first id, length and finish; other window count
         a["reqs"]["stateless/4/1/0/0"]["ids"][1][0] += 1
         a["reqs"]["stateless/4/1/0/0"]["done"]["rounds"] = 4
+    def as_batch(a, ack):
+        arm = copy.deepcopy(a)
+        arm["backend"] = "batch"
+        arm["load_ack"] = {"continuous_batch_exact_greedy": ack}
+        return arm
+    def batch_verdict(arm, config):
+        return judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": arm},
+                          {**batch_grid, **config}, True)
+
+    drift_case = spec_arm("engine")
+    drifted(drift_case)
+    assert not batch_verdict(as_batch(drift_case, True), {"ack_exact_greedy": True})["ok"]
+    assert not batch_verdict(as_batch(drift_case, False), {"ack_exact_greedy": False})["ok"]
+    assert batch_verdict(as_batch(spec_arm("engine"), False), {"ack_exact_greedy": False})["ok"]
+    assert "engine-batch: ack_exact_greedy true != load ack false" in batch_verdict(
+        as_batch(spec_arm("engine"), False), {"ack_exact_greedy": True})["fails"]
+    assert "engine-batch: ack_exact_greedy false != load ack true" in batch_verdict(
+        as_batch(spec_arm("engine"), True), {"ack_exact_greedy": False})["fails"]
+    different_group_acks = as_batch(spec_arm("engine"), False)
+    different_group_acks["load_ack_groups"] = [
+        {"k": [1], "ack": {"continuous_batch_exact_greedy": False}},
+        {"k": [4], "ack": {"continuous_batch_exact_greedy": False, "continuous_batch_exact": True}}]
+    assert "engine-batch: load ack differs across groups" in batch_verdict(
+        different_group_acks, {"ack_exact_greedy": False})["fails"]
+
+    no_route_key = {key: value for key, value in batch_grid.items() if key != "ack_exact_greedy"}
+    assert "engine-batch: route has no ack_exact_greedy" in judge_conc(
+        {"legacy-noslots": spec_arm("legacy"), "engine-batch": as_batch(spec_arm("engine"), False)},
+        no_route_key, True)["fails"]
+    no_load_key = as_batch(spec_arm("engine"), False)
+    no_load_key["load_ack"] = {}
+    assert "engine-batch: load ack has no continuous_batch_exact_greedy" in batch_verdict(
+        no_load_key, {"ack_exact_greedy": False})["fails"]
+    drifted_shared = shared()
+    drifted(drifted_shared)
+    assert "engine-batch: C1 != CN 1" in batch_verdict(
+        as_batch(drifted_shared, True),
+        {**lane_drift, "ack_exact_greedy": True, "lane_drift_max_frac": 0.5,
+         "require_overlap": False})["fails"]
     def more_rounds(a):  # same ids as C1, more windows
         a["reqs"]["multiturn/4/1/0/0"]["done"]["rounds"] = 4
     ok = dj()
@@ -1588,6 +1640,26 @@ def conc_self_test():
         for key in list(a["reqs"]):
             a["reqs"][key.replace("/1/0/", "/1/1/")] = copy.deepcopy(a["reqs"][key])
         return a
+    drift_within_bound = two_prompts(shared())
+    drifted(drift_within_bound)
+    drift_route = {**lane_drift, "ack_exact_greedy": False, "lane_drift_max_frac": 0.25,
+                   "args": ["--num-prompts", "2"], "require_overlap": False}
+    assert judge_conc({"legacy-noslots": two_prompts(spec_arm("legacy")),
+                       "engine-batch": as_batch(drift_within_bound, False)},
+                      {**batch_grid, **drift_route}, True)["ok"]
+    assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-noslots": shared()},
+                      {**batch_grid, **lane_drift,
+                       "arms": [["legacy", "noslots"], ["engine", "noslots"]],
+                       "require_overlap": False}, True)["ok"]
+    legacy_batch = conc_arm("legacy", "batch")
+    legacy_batch["load_ack"] = {"continuous_batch_exact_greedy": True}
+    assert judge_conc({"legacy-noslots": conc_arm("legacy", "noslots"),
+                       "engine-noslots": conc_arm("engine", "noslots"),
+                       "legacy-batch": legacy_batch},
+                      {"k": "1,4", "runs": 1, "args": ["--num-prompts", "1"],
+                       "arms": [["legacy", "noslots"], ["engine", "noslots"], ["legacy", "batch"]],
+                       "ack_exact_greedy": False}, True)["ok"]
+
     def conv1(a):
         follow_up(a)  # conv 0: turn 0 drifted, its follow-up is exempt
         a["reqs"]["multiturn/4/1/1/1"]["ids"][0][0] += 1  # conv 1: turn 0 equal to C1, follow-up must fail
@@ -1778,6 +1850,7 @@ def conc_self_test():
     # judge wiring: the batch arm gates on serialized_samples, not on the bench's rejection
     wired = spec_arm("engine", rejected=1)
     wired["backend"] = "batch"
+    wired["load_ack"] = {"continuous_batch_exact_greedy": False}
     for m in wired["cells"].values():
         m["serialized_samples"] = 0
     assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, batch_eagle, True)["ok"]
@@ -2251,6 +2324,7 @@ def conc_phases_self_test():
         try:
             route = {"model": "m", "name": "t", "chat_system": True, "conc": {"k": "1,2", "runs": 1, "arms": [["engine", "batch"]],
                                                          "args": ["--num-prompts", "1"]}}
+            route["conc"]["ack_exact_greedy"] = False
             arms = run_conc(types.SimpleNamespace(hipfire=str(fake), daemon="/bin/true"), route, tmp)
         finally:
             foreign_build_running, wait_gpu_released = saved
@@ -2777,6 +2851,11 @@ def conc_input_digest(frames):
 def json_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
+def conc_load_ack(lines):
+    loaded = next((frame for frame in lines if isinstance(frame, dict) and frame.get("type") == "loaded"), {})
+    return {key: loaded[key] for key in LOAD_ACK_FIELDS if key in loaded}
+
+
 
 def read_conc_capture(wire, order, report, log, cli, backend, invocation, provenance=None):
     if not isinstance(report, dict) or report.get("tap_invocation") != invocation:
@@ -2791,6 +2870,9 @@ def read_conc_capture(wire, order, report, log, cli, backend, invocation, proven
     inputs = parse_wire(cli, requests)
     submitted = wire_submissions(inputs)
     lines = parse_wire(cli, output)
+    load_ack = conc_load_ack(lines)
+    if provenance is not None:
+        provenance["load_ack"] = load_ack
     with Path(f"{wire}.pending").open() as trace:
         ordinals = [int(n) for n in trace]
     expected = report.get("tap_pending")
@@ -2810,7 +2892,7 @@ def read_conc_capture(wire, order, report, log, cli, backend, invocation, proven
     if provenance is not None:
         provenance["input_sha256"] = conc_input_digest(inputs)
     # Owner tags cannot identify the requests that selected their records.
-    return reqs, [], [int(tag) for tag in REFUSAL.findall(log)]
+    return reqs, [], [int(tag) for tag in REFUSAL.findall(log)], load_ack
 
 
 def canonical_slot(value, minimum, limit):
@@ -2848,8 +2930,14 @@ def run_conc(args, route, out):
     groups = conc_groups(route, points)
     for loop, backend in c.get("arms", CONC_ARMS):
         arm = {"loop": loop, "backend": backend, "rc": 0, "cmd": [], "host": None, "cells": {}, "reqs": {},
-               "refused": [], "refusals_unmapped": [], "bench_overlap_fail": [], "captures": []}
+               "load_ack": {}, "load_ack_groups": [], "refused": [], "refusals_unmapped": [],
+               "bench_overlap_fail": [], "captures": []}
         captured = {}
+        def record_load_ack(ks, ack):
+            arm["load_ack_groups"].append({"k": ks, "ack": ack})
+            if len(arm["load_ack_groups"]) == 1:
+                arm["load_ack"] = ack
+
         for ks in groups:
             base = out / (f"{route['name']}.conc.{loop}-{backend}" + ("" if len(groups) == 1 else f".k{ks[0]}"))
             invocation = os.urandom(16).hex()
@@ -2882,10 +2970,14 @@ def run_conc(args, route, out):
             try:
                 report = json.loads(Path(f"{base}.json").read_text())
                 order = bench_order(workloads, ks, runs)
-                reqs, refused, unmapped = read_conc_capture(
+                reqs, refused, unmapped, load_ack = read_conc_capture(
                     wire, order, report, log, args.hipfire, backend, invocation, provenance)
+                provenance.pop("load_ack", None)
+                record_load_ack(ks, load_ack)
                 configured = conc_prompt_count(c.get("args", []), defaults=True)
             except (OSError, ValueError, KeyError) as err:
+                if "load_ack" in provenance:
+                    record_load_ack(ks, provenance.pop("load_ack"))
                 if isinstance(err, ConcReconciliationError):
                     arm["reqs"].update(err.reqs)
                 arm.setdefault("capture_errors", []).append(f"k={','.join(map(str, ks))}: {err}")
@@ -3099,6 +3191,25 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         unexercised.append("require_overlap: no engine batch arm")
     runs = c.get("runs", 3)
     for tag, a in arms.items():
+        if a["loop"] != "engine" or a["backend"] != "batch":
+            continue
+        route_exact = c.get("ack_exact_greedy")
+        if "ack_exact_greedy" not in c:
+            fails.append(f"{tag}: route has no ack_exact_greedy")
+        elif type(route_exact) is not bool:
+            fails.append(f"{tag}: route ack_exact_greedy is not a bool")
+        load_ack = a.get("load_ack")
+        if not isinstance(load_ack, dict) or "continuous_batch_exact_greedy" not in load_ack:
+            fails.append(f"{tag}: load ack has no continuous_batch_exact_greedy")
+        elif type(load_ack["continuous_batch_exact_greedy"]) is not bool:
+            fails.append(f"{tag}: load ack continuous_batch_exact_greedy is not a bool")
+        elif type(route_exact) is bool and route_exact != load_ack["continuous_batch_exact_greedy"]:
+            fails.append(f"{tag}: ack_exact_greedy {str(route_exact).lower()} != load ack "
+                         f"{str(load_ack['continuous_batch_exact_greedy']).lower()}")
+        if a.get("load_ack_groups") and any(group.get("ack") != load_ack
+                                            for group in a["load_ack_groups"]):
+            fails.append(f"{tag}: load ack differs across groups")
+    for tag, a in arms.items():
         if a["rc"] != 0 or not a["cells"] or not a["reqs"]:
             fails.append(f"{tag}: bench rc {a['rc']}, {len(a['cells'])} cells, {len(a['reqs'])} requests")
         if not receipt_prompt_count_matches(a, n):
@@ -3162,6 +3273,13 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         if a["loop"] != "engine":
             continue
         cells = measured[tag]
+        exact_acks = [a.get("load_ack")]
+        exact_acks.extend(group.get("ack") for group in a.get("load_ack_groups", [])
+                          if isinstance(group, dict))
+        exact_greedy = drift and a["loop"] == "engine" and a["backend"] == "batch" and any(
+            isinstance(ack, dict) and ack.get("continuous_batch_exact_greedy") is True
+            for ack in exact_acks)
+        strict_c1 = strict or exact_greedy
         if any(k > 1 for k in points):
             for wl in workloads:
                 if f"{wl}/1" not in cells:
@@ -3184,7 +3302,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
             why = next(
                 (f"{e} reused {cached(reqs.get(e))} > C1 {cached(reqs.get(at(e, 1)))}" for e in earlier
                  if cached(reqs.get(e)) > cached(reqs.get(at(e, 1)))), None)
-            if why and not strict:
+            if why and not strict_c1:
                 r["c1_ne_cn_exempt"][k] = why
             else:
                 r["c1_ne_cn"].append(k)
@@ -3357,7 +3475,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
         # `lane_drift` counts k>1 drift (r["lane_drift"]) and fails none of it; a lane count
         # below k means the cell never shared a verify
-        counted = lambda keys: [] if drift else keys
+        counted = lambda keys: [] if drift and not exact_greedy else keys
         short = [cell for cell, peak in r["max_active_lanes"].items()
                  if drift_k(cell) and peak != int(cell.split("/")[1])]
         for name, bad in (("loop", loop_bad), ("C1 != CN", counted(r["c1_ne_cn"])),
