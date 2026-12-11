@@ -9,6 +9,8 @@ hip-bridge = { path = "../hip-bridge" }
 hipfire-cpu = { path = "../hipfire-cpu" }
 hipfire-config = { path = "../hipfire-config" }
 rdna-compute = { path = "../rdna-compute" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 smallvec = "1.15.2"
 
 [dev-dependencies]

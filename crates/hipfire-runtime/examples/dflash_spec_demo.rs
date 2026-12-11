@@ -1896,9 +1896,9 @@ fn main() {
         == Some("1")
     {
         eprintln!("[dflash-demo] retained verify PM4: armed");
-        hipfire_arch_qwen35::dflash_verify_pm4::DflashVerifyPm4::armed()
+        hipfire_dispatch::dflash_verify_pm4::DflashVerifyPm4::armed()
     } else {
-        hipfire_arch_qwen35::dflash_verify_pm4::DflashVerifyPm4::disabled(
+        hipfire_dispatch::dflash_verify_pm4::DflashVerifyPm4::disabled(
             "HIPFIRE_DFLASH_VERIFY_PM4 is not set to 1",
         )
     };

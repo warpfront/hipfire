@@ -18,10 +18,6 @@
 
 use crate::carrier::Qwen35Bundle;
 use crate::dflash_spec::{DenseTpDflashRankState, DflashState};
-use crate::dflash_verify_pm4::{
-    fingerprint_u64, DflashVerifyBinding, DflashVerifyPm4, DflashVerifyPm4Phase, DflashVerifyRoute,
-    DflashVerifyWindow,
-};
 use crate::qwen35::forward::{
     forward_prefill_dense_tp, forward_prefill_dense_tp_verify_capture, DenseTpSpecCapture,
 };
@@ -29,6 +25,10 @@ use crate::qwen35::prefill::fp8_verify_target;
 use crate::qwen35::weights::{GdnStreamIdentity, GdnStreamImage};
 use crate::qwen35::{self, DeltaNetState, Qwen35Config, Qwen35Scratch, Qwen35Weights};
 use hip_bridge::{DeviceBuffer, HipError, HipResult, Stream};
+use hipfire_dispatch::dflash_verify_pm4::{
+    fingerprint_u64, retained_hip_error, DflashVerifyBinding, DflashVerifyPm4,
+    DflashVerifyPm4Phase, DflashVerifyRoute, DflashVerifyWindow,
+};
 use hipfire_dispatch::families::kv_tier::KTier;
 use hipfire_dispatch::pipeline::batched::{verify_dense_math, DenseBatchMath};
 use hipfire_runtime::checkpoint_pool::{prefix_fingerprint, prefix_fingerprint_chain};
@@ -6841,36 +6841,6 @@ struct RetainedCtx<'a> {
     selected: DflashVerifyRoute,
 }
 
-/// Why a recording capture stopped short.
-///
-/// The distinction is the whole safety argument: `Forward` means the model body
-/// itself failed and there is no valid result for this cycle, while the other
-/// three happen after a synchronized successful body and therefore only cost us
-/// the route.
-enum CaptureFailure {
-    Forward(hip_bridge::HipError),
-    Record(String),
-    Contract(String),
-    Prepare(String),
-}
-
-/// How far a successful recording window got.
-///
-/// The first recording only calibrates: a prepared route may retain a scalar
-/// kernarg solely when a second recording at a different position proves the
-/// scalar tracks the position.
-enum CaptureStep {
-    Calibrated(rdna_compute::replay::RecordedKernargSnapshot),
-    Ready {
-        identity: rdna_compute::replay::PreparedReplayIdentity,
-        position_bindings: usize,
-    },
-}
-
-fn retained_hip_error(reason: &str) -> hip_bridge::HipError {
-    hip_bridge::HipError::new(0, reason)
-}
-
 /// Fingerprint every shape, dtype, extraction id, and captured allocation base
 /// the retained tape depends on. Bases and shapes only — never buffer contents,
 /// which change every cycle by design.
@@ -6995,8 +6965,8 @@ fn dflash_direct_verify_forward(
     )
 }
 
-/// Execute one retained-route verify window and report the outcome to the
-/// route state machine.
+/// Execute one retained-route verify window through the shared route owner
+/// ([`DflashVerifyPm4::run_window`]).
 ///
 /// Host token/position upload happens here, before any recording, and never
 /// enters the indirect buffer. lm-head, argmax, accept, and the staging commit
@@ -7009,7 +6979,7 @@ fn run_retained_verify_forward(
     start_pos: usize,
     hidden_rb: &mut HiddenStateRingBuffer,
     final_hidden: &GpuTensor,
-    gdn_tape: Option<&mut GdnTape>,
+    mut gdn_tape: Option<&mut GdnTape>,
     verify_scratch: &VerifyScratch,
     ctx: &mut RetainedCtx<'_>,
     fusion: qwen35::DflashFusionCtx,
@@ -7022,189 +6992,25 @@ fn run_retained_verify_forward(
         gpu.active_stream = Some(gpu.hip.stream_create()?);
     }
 
-    match ctx.selected {
-        DflashVerifyRoute::HipAuto => Err(retained_hip_error(
-            "run_retained_verify_forward called for a HipAuto window",
-        )),
-        DflashVerifyRoute::PrimeDirect => {
-            let result = dflash_direct_verify_forward(
-                gpu,
-                target,
-                draft_tokens,
-                start_pos,
-                hidden_rb,
-                final_hidden,
-                gdn_tape,
-                pbs,
-                fusion,
-            );
-            if result.is_ok() {
-                ctx.state.note_prime_success(ctx.binding.clone());
-            }
-            result
-        }
-        DflashVerifyRoute::CaptureRecord => {
-            let max_position = ctx.binding.max_position;
-            swap_retained_controller(gpu, ctx.state)?;
-            let began = gpu.replay.begin_capture();
-            if let Err(reason) = began {
-                // Nothing was recorded and nothing ran: restore the ordinary
-                // controller and produce this cycle's result on direct HIP.
-                swap_retained_controller(gpu, ctx.state)?;
-                ctx.state
-                    .poison(format!("DFlash retained begin capture: {reason}"));
-                return dflash_direct_verify_forward(
-                    gpu,
-                    target,
-                    draft_tokens,
-                    start_pos,
-                    hidden_rb,
-                    final_hidden,
-                    gdn_tape,
-                    pbs,
-                    fusion,
-                );
-            }
-            // A prepared route may only retain a kernarg scalar that provably
-            // tracks the decode position, and one recording cannot prove that.
-            // The first eligible window records a calibration tape; the next one
-            // at a different position differences against it.
-            let earlier = ctx
-                .state
-                .calibration()
-                .map(|(snapshot, at)| (snapshot.clone(), at));
-            let outcome = (|| -> Result<CaptureStep, CaptureFailure> {
-                dflash_direct_verify_forward(
-                    gpu,
-                    target,
-                    draft_tokens,
-                    start_pos,
-                    hidden_rb,
-                    final_hidden,
-                    gdn_tape,
-                    pbs,
-                    fusion,
-                )
-                .map_err(CaptureFailure::Forward)?;
-                gpu.hip
-                    .device_synchronize()
-                    .map_err(CaptureFailure::Forward)?;
-                gpu.replay.finish_capture().map_err(|reason| {
-                    CaptureFailure::Record(format!("finish capture: {reason}"))
-                })?;
-                let Some((earlier_snapshot, earlier_position)) = earlier else {
-                    return Ok(CaptureStep::Calibrated(
-                        gpu.replay.snapshot_recorded_kernargs(),
-                    ));
-                };
-                if start_pos <= earlier_position {
-                    // Differencing needs a strictly later position; keep the
-                    // fresher recording and wait for generation to advance.
-                    return Ok(CaptureStep::Calibrated(
-                        gpu.replay.snapshot_recorded_kernargs(),
-                    ));
-                }
-                let position_bindings = gpu
-                    .replay
-                    .synthesize_position_bindings(&earlier_snapshot, earlier_position, start_pos)
-                    .map_err(|reason| {
-                        CaptureFailure::Contract(format!("position binding synthesis: {reason}"))
-                    })?;
-                let launches = gpu.replay.recorded_launches().len();
-                gpu.replay
-                    .probe_aql_contracts(gpu.device_id as usize)
-                    .map_err(|reason| {
-                        CaptureFailure::Contract(format!("AQL contract probe: {reason}"))
-                    })?;
-                gpu.replay.set_prepared_max_position(max_position);
-                gpu.replay
-                    .prepare_pm4_prefix_calibrated(gpu.device_id as usize, launches)
-                    .map_err(|reason| CaptureFailure::Prepare(format!("PM4 prepare: {reason}")))?;
-                gpu.replay
-                    .prepared_route_identity()
-                    .map(|identity| CaptureStep::Ready {
-                        identity,
-                        position_bindings,
-                    })
-                    .ok_or_else(|| {
-                        CaptureFailure::Prepare(
-                            "prepared PM4 route reported no identity".to_string(),
-                        )
-                    })
-            })();
-            swap_retained_controller(gpu, ctx.state)?;
-            match outcome {
-                Ok(CaptureStep::Calibrated(snapshot)) => {
-                    ctx.state.note_calibration_capture(snapshot, start_pos);
-                    Ok(())
-                }
-                Ok(CaptureStep::Ready {
-                    identity,
-                    position_bindings,
-                }) => {
-                    ctx.state.note_capture();
-                    ctx.state.note_position_bindings(position_bindings);
-                    ctx.state.note_ready(ctx.binding.clone(), identity);
-                    Ok(())
-                }
-                Err(CaptureFailure::Forward(error)) => {
-                    // The body failed mid-capture: KV/DeltaNet/staging may be
-                    // half-written, so there is nothing to salvage here.
-                    ctx.state
-                        .poison(format!("DFlash retained capture body failed: {error:?}"));
-                    Err(error)
-                }
-                Err(CaptureFailure::Record(reason)) => {
-                    ctx.state.poison(reason);
-                    Ok(())
-                }
-                Err(CaptureFailure::Contract(reason)) => {
-                    ctx.state.note_capture();
-                    ctx.state.note_contract_failure(reason);
-                    Ok(())
-                }
-                Err(CaptureFailure::Prepare(reason)) => {
-                    ctx.state.note_capture();
-                    ctx.state.note_prepare_failure(reason);
-                    Ok(())
-                }
-            }
-        }
-        DflashVerifyRoute::Pm4 => {
-            swap_retained_controller(gpu, ctx.state)?;
-            let replayed = unsafe { gpu.replay.replay_pm4_checked(start_pos) };
-            swap_retained_controller(gpu, ctx.state)?;
-            match replayed {
-                Ok(_) => {
-                    ctx.state.note_replay_success(start_pos);
-                    Ok(())
-                }
-                Err(failure) => {
-                    let quiescence = failure.quiescence;
-                    ctx.state
-                        .note_replay_failure(start_pos, quiescence, failure.error.clone());
-                    Err(retained_hip_error(&format!(
-                        "DFlash retained PM4 replay failed at position {start_pos} \
-                         (quiescence {quiescence:?}): {}",
-                        failure.error
-                    )))
-                }
-            }
-        }
+    let body = |gpu: &mut Gpu| {
+        dflash_direct_verify_forward(
+            gpu,
+            target,
+            draft_tokens,
+            start_pos,
+            hidden_rb,
+            final_hidden,
+            gdn_tape.as_deref_mut(),
+            pbs,
+            fusion,
+        )
+    };
+    // SAFETY: `binding` fingerprints every allocation the tape names, the
+    // target and scratch stay borrowed for the window, and the inputs are staged above.
+    unsafe {
+        ctx.state
+            .run_window(gpu, ctx.selected, &ctx.binding, start_pos, body)
     }
-}
-
-/// Swap the dedicated retained controller in or out of `gpu.replay`.
-///
-/// The ordinary-AR controller must never record or replay the DFlash tape, and
-/// the DFlash controller must never own the AR route, so the swap is always
-/// paired around exactly the recorded or replayed body.
-fn swap_retained_controller(gpu: &mut Gpu, state: &mut DflashVerifyPm4) -> HipResult<()> {
-    let controller = state.controller_mut().ok_or_else(|| {
-        retained_hip_error("retained DFlash verify route has no dedicated controller")
-    })?;
-    std::mem::swap(&mut gpu.replay, controller);
-    Ok(())
 }
 
 /// Retained-route entry point for the fixed B=16 DFlash2 chain verify.
