@@ -54,6 +54,8 @@ pub mod gdn_chunk_prep_pm;
 #[cfg(test)]
 mod gdn_q8ef_reference;
 pub mod gdn_stream;
+#[cfg(feature = "deltanet")]
+pub mod gdn_tape_lanes;
 pub mod gemm;
 mod gemm_fp8_verify;
 mod gemm_mq6_fp8;

@@ -71,3 +71,7 @@ required-features = ["test-utils"]
 [[example]]
 name = "gdn_rollback_lanes_oracle"
 required-features = ["test-utils"]
+
+[[example]]
+name = "gdn_tape_rollback_oracle"
+required-features = ["test-utils", "deltanet"]

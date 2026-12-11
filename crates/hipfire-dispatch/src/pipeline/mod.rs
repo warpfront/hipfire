@@ -74,6 +74,8 @@ pub mod gated_mlp;
 pub(crate) mod gdn;
 pub mod gdn_rollback;
 #[cfg(feature = "deltanet")]
+pub mod gdn_tape_rollback;
+#[cfg(feature = "deltanet")]
 pub mod hybrid;
 pub mod latent_attention;
 pub(crate) mod layer_ops;

@@ -2666,6 +2666,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "gated_delta_step_gate_norm128_q8_lanes_fuse",
                 "gated_delta_conv_params_bf16_f32_rows_lanes",
                 "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
+                "gated_delta_step_halves_state128_persistent256_capture_f32_lanes",
                 "gated_delta_gate_bf16_f32_rows_lanes",
                 "gated_delta_rollback_lanes_f32",
                 "gated_delta_rollback_lanes_q8",
@@ -15875,11 +15876,9 @@ mod tests {
         }
     }
 
-    /// `gdn_lanes` is `tensor_ops` plus the two multi-lane GDN core kernels,
-    /// on the two arches that run them (exact gfx1151 default on, exact gfx1201
-    /// opt-in): the index declares exactly what its source defines for the
-    /// arch, the lane kernels inline the singleton bodies under the SAME
-    /// compile recipe as `tensor_ops`, and no other arch registers it.
+    /// `gdn_lanes` is `tensor_ops` plus the multi-lane GDN core kernels, on
+    /// exact gfx1151 and gfx1201: residual-free F32 verify rows on gfx1151,
+    /// residual-free Q8 verify rows on gfx1201, and the shared decode kernels.
     #[test]
     fn gdn_lanes_declares_its_source_and_shares_the_tensor_ops_recipe() {
         for arch in ["gfx1151", "gfx1201"] {
@@ -15912,6 +15911,7 @@ mod tests {
                     "gated_delta_step_gate_norm128_f32_lanes",
                     "gated_delta_conv_params_bf16_f32_rows_lanes",
                     "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
+                    "gated_delta_step_halves_state128_persistent256_capture_f32_lanes",
                     "gated_delta_gate_bf16_f32_rows_lanes"
                 ],
                 "{arch}"
@@ -15933,6 +15933,7 @@ mod tests {
                     "gated_delta_step_gate_norm128_f32_lanes",
                     "gated_delta_step_gate_norm128_q8_lanes",
                     "gated_delta_step_gate_norm128_q8_lanes_fuse",
+                    "gated_delta_step_halves_state128_persistent256_capture_f32_lanes",
                     "gated_delta_step_halves_state128_persistent256_capture_q8_lanes"
                 ],
                 "{arch}"

@@ -2060,10 +2060,13 @@ impl FeatureFlags {
         self.qwen4_gdn_lanes && matches!(self.arch.as_str(), "gfx1151" | "gfx1201" | "gfx942")
     }
 
-    /// Multi-lane fn-lanes GDN verify-rows core. Exact gfx1201 only, and it needs
-    /// [`Self::qwen4_gdn_lanes_enabled`] too (`HIPFIRE_QWEN4_GDN_LANES=0` kills both).
+    /// Multi-lane GDN verify-rows core: exact gfx1151 for residual-free F32,
+    /// exact gfx1201 for residual-free Q8; both need this flag and the shared
+    /// `HIPFIRE_QWEN4_GDN_LANES` kill switch.
     pub fn qwen4_gdn_lanes_rows_enabled(&self) -> bool {
-        self.qwen4_gdn_lanes_rows && self.qwen4_gdn_lanes_enabled() && self.arch == "gfx1201"
+        self.qwen4_gdn_lanes_rows
+            && self.qwen4_gdn_lanes_enabled()
+            && matches!(self.arch.as_str(), "gfx1151" | "gfx1201")
     }
 
     /// Lane-step GDN verify capture written in place. Exact gfx1201 only.
@@ -5197,9 +5200,10 @@ mod tests {
         }
     }
 
-    /// The GDN verify-rows core: exact gfx1201 only, and `HIPFIRE_QWEN4_GDN_LANES=0` kills it.
+    /// The GDN verify-rows core is format-specific on gfx1151/gfx1201, and
+    /// `HIPFIRE_QWEN4_GDN_LANES=0` kills it on both.
     #[test]
-    fn gdn_lanes_rows_is_on_gfx1201_and_needs_the_lanes_flag() {
+    fn gdn_lanes_rows_is_on_gfx1151_and_gfx1201_and_needs_the_lanes_flag() {
         let flags = |arch: &str, lanes: Option<&str>| {
             FeatureFlags::from_lookup(arch, |name| match (name, lanes) {
                 ("HIPFIRE_QWEN4_GDN_LANES", Some(v)) => Ok(v.to_owned()),
@@ -5207,7 +5211,7 @@ mod tests {
             })
         };
         for arch in ["gfx1201", "gfx1151", "gfx1100", "gfx942", "gfx1201:xnack-"] {
-            let exact = arch == "gfx1201";
+            let exact = matches!(arch, "gfx1151" | "gfx1201");
             assert_eq!(
                 flags(arch, None).qwen4_gdn_lanes_rows_enabled(),
                 exact,
