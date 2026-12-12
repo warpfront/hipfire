@@ -1,0 +1,29 @@
+EP_A8_NT1_MAX_ROWS = 512 (grouped-row bound, i.e. the A8 GEMMs' m_total)
+card: Radeon AI PRO R9700 (gfx1201) in a USB4 enclosure (256 MB BAR, 210 W power cap), qwen4-35b-a3b.mq4-xts-rtn-sym, daemon direct (stdin protocol),
+      load {max_seq 4096, kv_mode q8, dflash off}, HIPFIRE_SPECULATION=mtp, greedy, 480-token generates of three
+      prompts (refrigerator / lighthouse / ISO-8601 parser) twice each in one daemon lifetime.
+metric: Redline ledger (HIPFIRE_REDLINE_LEDGER, no _TIMING: unperturbed) replay_summary.gpu_span_ns / replays of
+        each retained Qwen4 verify tape (HIPF-297 keys rows 2..=8), averaged per verify row count. 35B top-8:
+        grouped rows = rows * 128 (one 16-slot tile per routed slot, worst case), so rows 2..7 = 256..896.
+
+verify tape GPU ms per replay (n replays: r2 56, r3 566, r4 100, r5 56, r6 80, r7 76)
+                                    r2     r3     r4     r5     r6     r7
+NT2 everywhere (old selector) #1  10.33  11.27  13.65  13.08  13.84  15.65
+NT2 everywhere (old selector) #2  10.28  11.24  13.63  13.05  13.85  15.58
+NT2 everywhere, y-padded grid #3  10.29  11.09  13.67  13.06  13.90  15.61   (one extra sentinel tile: not the 65536-thread cliff)
+NT1 everywhere (HIPFIRE_QWEN4_MOE_EP_A8_NT=1)
+                                  10.29  11.10  12.47  13.28  14.26  16.32
+EP_A8_NT1_MAX_ROWS = 512 (new)    10.25  11.08  12.41  13.05  13.87  15.66
+
+Timed ledger (HIPFIRE_REDLINE_LEDGER_TIMING=1, perturbing), qwen4_moe_ep_a8_down per layer, us (NT1 / NT2):
+  r2 16.7/17.4  r3 21.0/21.8  r4 28.5/61.0  r5 24.9/25.7  r6 27.9/28.6  r7 32.3/32.5
+  tape ms (NT1 / NT2): r2 10.33/10.30  r3 11.12/11.08  r4 12.48/13.67  r5 13.26/13.08  r6 14.24/13.87  r7 16.26/15.67
+
+Notes:
+- At these bounds no expert holds more than 16 slots (top-8 over <= 4 rows), every tile is its own run leader,
+  and a two-tile CTA (176 VGPRs) runs the partial-run path with no pair to share a weight read.
+- Eager HIP launches (rocprofv3, HIP replay backend calibration windows) ran the NT2 down at 4 rows in ~26 us,
+  in line with 3 rows (~25 us): the 4-row penalty shows only inside the retained PM4 tape.
+- Both widths give the same bits (unit/hw oracle qwen4_moe_ep_a8_hw s1_synthetic + s3_negative_controls pass;
+  greedy MTP generates emit identical window counts 212/192/127 before and after).
+- End-to-end (same harness, second pass, tok/s): old 131.3 / 119.7 / 174.7, new 132.5 / 121.4 / 177.3.

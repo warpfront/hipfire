@@ -110,10 +110,18 @@ pub fn ep_a8_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
     })
 }
 
-/// Tile-run width of a launch of `grouped_rows` grouped rows: one 16-slot tile per CTA below two tiles'
-/// worth of work, two tiles per CTA (the weight stream is read once per pair) from there.
+/// Largest grouped-row bound that launches one 16-slot tile per CTA. A bound this small (at most 32
+/// tiles: the per-slot worst case of a 1..=4-row top-8 window) never puts more than 16 slots on one
+/// expert, so a two-tile run has no pair to share a weight read; on a USB4 R9700's retained verify tapes its
+/// 4-row down GEMM ran 61 us per layer against 28.5 us for the one-tile run, while 2 and 3 rows tie
+/// and 5..=7 rows favour the two-tile run.
+// selector-receipt: receipts/selectors/ep_a8_nt1_max_rows.json
+pub const EP_A8_NT1_MAX_ROWS: usize = 512;
+
+/// Tile-run width of a launch of `grouped_rows` grouped rows: one 16-slot tile per CTA up to
+/// [`EP_A8_NT1_MAX_ROWS`], two tiles per CTA (the weight stream is read once per pair) past it.
 pub fn ep_a8_select_nt(_down: bool, grouped_rows: usize) -> usize {
-    if grouped_rows >= 32 {
+    if grouped_rows > EP_A8_NT1_MAX_ROWS {
         2
     } else {
         1
@@ -971,7 +979,8 @@ mod tests {
             }
         }
         assert_eq!(ep_a8_select_nt(false, 16), 1);
-        assert_eq!(ep_a8_select_nt(false, 32), 2);
+        assert_eq!(ep_a8_select_nt(false, EP_A8_NT1_MAX_ROWS), 1);
+        assert_eq!(ep_a8_select_nt(false, EP_A8_NT1_MAX_ROWS + 16), 2);
     }
 
     #[test]
@@ -1002,6 +1011,20 @@ mod tests {
         assert!(!ep_a8_down_shape_ok(2560, 640, 0, 1));
         assert!(!ep_a8_down_shape_ok(2560, 600, 4096, 1));
         assert!(!ep_a8_down_shape_ok(2560, 640, 4096, 0));
+    }
+
+    /// Qwen4-35B-A3B verify windows (top-8, 16-slot tiles: `rows * 128` grouped rows): one-tile runs
+    /// through four rows, two-tile runs from five; prefill-sized bounds keep two-tile runs.
+    #[test]
+    fn a_35b_verify_window_runs_one_tile_per_cta_through_four_rows() {
+        for down in [false, true] {
+            let widths: Vec<usize> = (2..=8)
+                .map(|rows| ep_a8_select_nt(down, rows * 128))
+                .collect();
+            assert_eq!(widths, [1, 1, 1, 2, 2, 2, 2], "down={down}");
+            assert_eq!(ep_a8_select_nt(down, 16), 1);
+            assert_eq!(ep_a8_select_nt(down, 4096), 2);
+        }
     }
 
     #[test]
