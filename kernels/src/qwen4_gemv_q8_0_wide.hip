@@ -89,6 +89,65 @@ extern "C" __global__ void gemv_q8_0_wide_k640_staged_bf16_scaled_add(
     gemv_q8_0_wide_k640_staged_body<true>(A_q8, x, y, residual, scalar, M);
 }
 
+// gfx1151, K = 256 / 512 (Qwen4-35B decode HC read up, shared-expert down):
+// gemv_q8_0_wide_k640_staged's method for KB = K / 32 blocks (KB % 4 == 0, no
+// chain). Bitwise gemv_q8_0_wide.
+template <int KB>
+static __device__ __forceinline__ void gemv_q8_0_wide_staged_body(
+    const unsigned char* __restrict__ A_q8,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int M
+) {
+    static_assert(KB % 4 == 0 && (KB * 34) % 4 == 0, "whole quads, dword rows");
+    constexpr int DW = KB * 34 / 4;
+    constexpr int U = DW / 32;
+    constexpr int REM = DW % 32;
+    __shared__ __align__(16) unsigned int staged[4][DW];
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wave;
+    if (row >= M) return;
+    const unsigned int* src = reinterpret_cast<const unsigned int*>(A_q8 + (size_t)row * (KB * 34));
+    unsigned int v[U + 1];
+#pragma unroll
+    for (int u = 0; u < U; ++u) v[u] = src[lane + u * 32];
+    v[U] = lane < REM ? src[lane + U * 32] : 0u;
+    float xr[KB];
+#pragma unroll
+    for (int b = 0; b < KB; ++b) xr[b] = x[b * 32 + lane];
+#pragma unroll
+    for (int u = 0; u < U; ++u) staged[wave][lane + u * 32] = v[u];
+    if (lane < REM) staged[wave][lane + U * 32] = v[U];
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
+    const unsigned char* data = reinterpret_cast<const unsigned char*>(staged[wave]);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+#pragma unroll
+    for (int q = 0; q < KB / 4; ++q) {
+        const unsigned char* bp = data + q * 4 * 34;
+        acc0 += (float)*((const _Float16*)bp) * (float)(signed char)bp[2 + lane] * xr[q * 4 + 0];
+        acc1 += (float)*((const _Float16*)(bp + 34)) * (float)(signed char)bp[36 + lane] * xr[q * 4 + 1];
+        acc2 += (float)*((const _Float16*)(bp + 68)) * (float)(signed char)bp[70 + lane] * xr[q * 4 + 2];
+        acc3 += (float)*((const _Float16*)(bp + 102)) * (float)(signed char)bp[104 + lane] * xr[q * 4 + 3];
+    }
+    float sum = (acc0 + acc1) + (acc2 + acc3);
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down(sum, offset);
+    if (lane == 0) y[row] = sum;
+}
+
+__launch_bounds__(128)
+extern "C" __global__ void gemv_q8_0_wide_k256_staged(
+    const unsigned char* __restrict__ A_q8, const float* __restrict__ x, float* __restrict__ y, int M) {
+    gemv_q8_0_wide_staged_body<8>(A_q8, x, y, M);
+}
+
+__launch_bounds__(128)
+extern "C" __global__ void gemv_q8_0_wide_k512_staged(
+    const unsigned char* __restrict__ A_q8, const float* __restrict__ x, float* __restrict__ y, int M) {
+    gemv_q8_0_wide_staged_body<16>(A_q8, x, y, M);
+}
+
 // gemv_q8_0_wide over R activation rows (x row stride K, y row stride M):
 // each weight row's blocks are read once and folded into every row's four
 // accumulators in the single-row kernel's order, so each output is bitwise

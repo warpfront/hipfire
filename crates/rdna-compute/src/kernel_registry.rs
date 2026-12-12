@@ -3910,6 +3910,8 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "qwen4_gemv_q8_0_wide",
             kernels::QWEN4_GEMV_Q8_0_WIDE_SRC,
             [
+                "gemv_q8_0_wide_k256_staged",
+                "gemv_q8_0_wide_k512_staged",
                 "gemv_q8_0_wide_k640_staged",
                 "gemv_q8_0_wide_k640_staged_bf16_scaled_add",
                 "gemv_q8_0_wide_rows",
@@ -4861,6 +4863,8 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "qwen4_gemv_q8_0_wide",
             kernels::QWEN4_GEMV_Q8_0_WIDE_SRC,
             [
+                "gemv_q8_0_wide_k256_staged",
+                "gemv_q8_0_wide_k512_staged",
                 "gemv_q8_0_wide_k640_staged",
                 "gemv_q8_0_wide_k640_staged_bf16_scaled_add",
                 "gemv_q8_0_wide_rows",

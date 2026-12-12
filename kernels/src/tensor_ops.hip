@@ -3393,6 +3393,7 @@ extern "C" __global__ void gated_delta_params_f32(
 
 // Gated RMSNorm of one channel: `head_values` is the head's recurrent
 // output (value_dim values), `z_head` / `out_head` the head's slices.
+template <bool kRounded = false>
 static __device__ __forceinline__ void gated_delta_gate_channel(
     const float* head_values,
     const float* z_head,
@@ -3402,15 +3403,12 @@ static __device__ __forceinline__ void gated_delta_gate_channel(
     int value_dim) {
     float sum = 0.0f;
     for (int i = 0; i < value_dim; ++i) {
-        float value = bf16_to_f32(bf16_round(head_values[i]));
+        float value = kRounded ? head_values[i] : bf16_to_f32(bf16_round(head_values[i]));
         sum += value * value;
     }
     float inv = rsqrtf(sum / (float)value_dim + 1.0e-6f);
-    // The recurrent output is read through its source BF16 boundary here too,
-    // so callers need no separate round trip (a pre-rounded input is unchanged).
-    float normalized = bf16_to_f32(bf16_round(
-        bf16_to_f32(bf16_round(head_values[channel])) * inv
-        * bf16_to_f32(norm[channel])));
+    const float input = kRounded ? head_values[channel] : bf16_to_f32(bf16_round(head_values[channel]));
+    float normalized = bf16_to_f32(bf16_round(input * inv * bf16_to_f32(norm[channel])));
     float gate = bf16_to_f32(bf16_round(z_head[channel]));
     out_head[channel] = bf16_to_f32(bf16_round(
         normalized / (1.0f + expf(-gate))));
@@ -3434,7 +3432,7 @@ extern "C" __global__ void gated_delta_gate_bf16_f32(
 // The decode step and its gated RMSNorm in one launch: the head's recurrent
 // output stays in LDS for the norm (same values the separate launches pass
 // through memory, so bitwise equal). The recurrent output is not stored.
-template <bool kQ8, bool kEf = false>
+template <bool kQ8, bool kEf = false, bool kRoundBeforeStore = false>
 static __device__ __forceinline__ void gated_delta_step_gate_norm128_body(
     const float* q,
     const float* k,
@@ -3464,10 +3462,11 @@ static __device__ __forceinline__ void gated_delta_step_gate_norm128_body(
                                                  frame, &out, ef))
         return;
     const int channel = (int)threadIdx.x;
-    head_values[channel] = out;
+    // Round each channel once before the other 127 threads read it for RMSNorm.
+    head_values[channel] = kRoundBeforeStore ? bf16_to_f32(bf16_round(out)) : out;
     __syncthreads();
     const int start = (int)blockIdx.x * 128;
-    gated_delta_gate_channel(head_values, z + start, norm, output + start, channel, 128);
+    gated_delta_gate_channel<kRoundBeforeStore>(head_values, z + start, norm, output + start, channel, 128);
     if (!rotated) return;
     // Optional: `rotated` receives mq_rotate_x(output) (256-wide groups = head
     // pairs). The second head of a pair to finish rotates the pair's group
@@ -3498,7 +3497,12 @@ extern "C" __global__ void gated_delta_step_gate_norm128_gfx1151(
     float* state, const float* z, const __hip_bfloat16* norm, float* output, int key_heads,
     int value_heads, int key_dim, int value_dim, float query_scale, float* rotated,
     const float* signs1, const float* signs2, unsigned int* pair_counters) {
-    gated_delta_step_gate_norm128_body<false>(q, k, v, gate, beta, state, z, norm, output,
+#if defined(__gfx1151__)
+    constexpr bool round_before_store = true;
+#else
+    constexpr bool round_before_store = false;
+#endif
+    gated_delta_step_gate_norm128_body<false, false, round_before_store>(q, k, v, gate, beta, state, z, norm, output,
         key_heads, value_heads, key_dim, value_dim, query_scale, rotated, signs1, signs2,
         pair_counters, 0u);
 }
