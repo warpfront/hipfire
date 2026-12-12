@@ -57,6 +57,7 @@ fn gfx1151_staged_q8_wide_is_bit_identical_to_gemv_q8_0_wide() {
         (8191, 256),
         (2045, 512),
         (3, 256),
+        (5, 288), // Non-staged width must stay on the generic kernel.
     ] {
         let w = gpu
             .upload_raw(&q8_weight(&mut seed, m, k), &[m * (k / 32) * 34])
@@ -76,6 +77,13 @@ fn gfx1151_staged_q8_wide_is_bit_identical_to_gemv_q8_0_wide() {
             .upload_f32(&vec![f32::from_bits(SENTINEL); m + 1], &[m + 1])
             .expect("upload yref");
         gpu.gemv_q8_0(&w, &x, &y, m, k).expect("gemv_q8_0");
+        let expected = match k {
+            256 => "gemv_q8_0_wide_k256_staged",
+            512 => "gemv_q8_0_wide_k512_staged",
+            640 => "gemv_q8_0_wide_k640_staged",
+            _ => "gemv_q8_0_wide",
+        };
+        assert_eq!(gpu.last_launched_kernel(), Some(expected), "m={m} k={k}");
         let mut b = hip_bridge::KernargBlob::new();
         b.push_ptr(w.buf.as_ptr());
         b.push_ptr(x.buf.as_ptr());
