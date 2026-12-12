@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn dump_derived_sources_for_hip_verify_when_requested() {
-        let Ok(dir) = std::env::var("HIPFIRE_GDN_TAPE_KERNEL_DUMP_DIR") else {
+        let Ok(dir) = std::env::var("GDN_TAPE_KERNEL_DUMP_DIR") else {
             return;
         };
         let dir = std::path::Path::new(&dir);

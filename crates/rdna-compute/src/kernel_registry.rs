@@ -4266,6 +4266,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "gated_delta_step_gate_norm128_q8_lanes_fuse",
                 "gated_delta_conv_params_bf16_f32_rows_lanes",
                 "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
+                "gated_delta_step_halves_state128_persistent256_capture_f32_lanes",
                 "gated_delta_gate_bf16_f32_rows_lanes",
                 "gated_delta_rollback_lanes_f32",
                 "gated_delta_rollback_lanes_q8",

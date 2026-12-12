@@ -1694,27 +1694,38 @@ pub fn gated_delta_rollback_lanes(gpu: &mut Gpu, p: &GatedDeltaRollbackLanes<'_>
         args.push_f32(128f32.sqrt().recip());
         // The by-value GdnRollbackLanes: two pointer arrays, then five scalar arrays, each
         // padded to GDN_ROLLBACK_LANES_MAX entries.
-        let mut pointers = [[std::ptr::null_mut(); GDN_ROLLBACK_LANES_MAX]; 2];
-        let mut scalars = [[0u32; GDN_ROLLBACK_LANES_MAX]; 5];
+        let mut tables = [std::ptr::null_mut(); GDN_ROLLBACK_LANES_MAX];
+        let mut residuals = [std::ptr::null_mut(); GDN_ROLLBACK_LANES_MAX];
+        let mut rows = [0u32; GDN_ROLLBACK_LANES_MAX];
+        let mut keeps = [0u32; GDN_ROLLBACK_LANES_MAX];
+        let mut from = [0u32; GDN_ROLLBACK_LANES_MAX];
+        let mut to = [0u32; GDN_ROLLBACK_LANES_MAX];
+        let mut positions = [0u32; GDN_ROLLBACK_LANES_MAX];
         for (i, lane) in chunk.iter().enumerate() {
-            pointers[0][i] = lane.table.buf.as_ptr();
-            pointers[1][i] = lane
+            tables[i] = lane.table.buf.as_ptr();
+            residuals[i] = lane
                 .residuals
                 .map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
-            scalars[0][i] = lane.rows as u32;
-            scalars[1][i] = lane.keep as u32;
-            scalars[2][i] = lane.from as u32;
-            scalars[3][i] = lane.to as u32;
-            scalars[4][i] = if p.format.has_frame_kernarg() {
+            rows[i] = lane.rows as u32;
+            keeps[i] = lane.keep as u32;
+            from[i] = lane.from as u32;
+            to[i] = lane.to as u32;
+            positions[i] = if p.format.has_frame_kernarg() {
                 lane.position as u32
             } else {
                 0
             };
         }
-        for &ptr in pointers.iter().flatten() {
+        for &ptr in tables.iter().chain(residuals.iter()) {
             args.push_ptr(ptr);
         }
-        for &v in scalars.iter().flatten() {
+        for &v in rows
+            .iter()
+            .chain(keeps.iter())
+            .chain(from.iter())
+            .chain(to.iter())
+            .chain(positions.iter())
+        {
             args.push_u32(v);
         }
         args.pad_to(16);
