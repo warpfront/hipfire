@@ -340,6 +340,20 @@ impl RetainedBodies {
                     quiescent
                         .set(failure.quiescence == rdna_compute::replay::ReplayQuiescence::Proven);
                     let reason = failure.error;
+                    if verify_active
+                        && failure.quiescence == rdna_compute::replay::ReplayQuiescence::Unknown
+                    {
+                        let quarantine_reason = format!(
+                            "Qwen4 retained replay failed: {reason}; PM4 retirement is unknown; \
+                             process restart required"
+                        );
+                        // Detach the live tape before release swaps the AR controller back.
+                        gpu.quarantine_retained_replay_owners(quarantine_reason.clone());
+                        if let Some(verify) = self.verify.as_mut() {
+                            verify.poison_all(&quarantine_reason);
+                        }
+                        return Err(invalid(quarantine_reason));
+                    }
                     gpu.replay
                         .poison(format!("Qwen4 PM4 replay failed: {reason}"));
                     return Err(invalid(format!("Qwen4 retained replay failed: {reason}")));

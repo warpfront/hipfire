@@ -16134,6 +16134,17 @@ impl Qwen4GpuForward {
     /// Called by the bundle before it releases state, trunk weights or the
     /// weight store. Unknown PM4 quiescence must retain that whole owner set.
     pub(crate) fn preflight_free_gpu(&mut self, gpu: &mut Gpu) -> Result<(), hip_bridge::HipError> {
+        if let Some(reason) = gpu.quarantined() {
+            // A key release may have installed another controller after quarantine.
+            gpu.quarantine_retained_replay_owners(reason.clone());
+            return Err(hip_bridge::HipError::new(
+                999,
+                &format!(
+                    "Qwen4 model teardown refused after retained replay quarantine: {reason}; \
+                     process restart required"
+                ),
+            ));
+        }
         if let Some(cache) = self.expert_cache.as_mut() {
             if let Err(error) = cache.shutdown(gpu) {
                 let reason =

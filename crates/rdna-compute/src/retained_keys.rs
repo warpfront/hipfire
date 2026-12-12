@@ -33,11 +33,12 @@
 //! growth since admit is unchecked ([`RetainedKeys::replay_allowed`]). A
 //! recording that spans either change is discarded. Any synthesized position
 //! binding fails the key (HIPF-297 M4).
-//! A prepared key that falls back stops every key. A prepare failure stops
-//! only its key.
+//! A prepared key that falls back stops every key. A poisoned shared queue
+//! also stops every key. Other prepare failures stop only their key.
 
 use crate::replay::{RecordedKernargSnapshot, ReplayController, ReplayState};
 use crate::Gpu;
+use redline_dispatch::aql::SerialPm4Queue;
 
 /// What a verify forward captures besides its logits, as part of a key's
 /// identity. The tape bakes the capture launches and the capture buffer
@@ -215,11 +216,12 @@ pub struct RetainedKeys {
     poisoned: bool,
     keys: Vec<RetainedKey>,
     active: Option<usize>,
+    /// Keep the queue alive until every attached graph has dropped.
+    serial_pm4_queue: SerialPm4Queue,
 }
 
-// SAFETY: the controllers hold HSA queue and kernarg pointers, like the
-// `Gpu::replay` they swap with; they are used only by the thread that drives
-// that `Gpu` and move with the model like the `Gpu` does.
+// SAFETY: the controllers and serial queue hold HSA queue and kernarg pointers,
+// like the `Gpu::replay` they swap with; they move and run with one model `Gpu`.
 unsafe impl Send for RetainedKeys {}
 
 impl RetainedKeys {
@@ -236,6 +238,7 @@ impl RetainedKeys {
             poisoned: false,
             keys: Vec::new(),
             active: None,
+            serial_pm4_queue: SerialPm4Queue::default(),
         }
     }
 
@@ -488,9 +491,11 @@ impl RetainedKeys {
         };
         let key = &mut self.keys[index];
         std::mem::swap(&mut gpu.replay, &mut key.controller);
-        // A prepared key's fallback poisons every key, before anything else
-        // can rearm it.
-        if key.controller.state() == ReplayState::Fallback && !key.poisoned {
+        // A poisoned shared queue stops every key. Keep its owner alive with
+        // the parked graphs; a key rearm must not create a replacement queue.
+        if self.serial_pm4_queue.is_poisoned() {
+            self.poison_all("shared gfx1151 verify queue is poisoned");
+        } else if key.controller.state() == ReplayState::Fallback && !key.poisoned {
             let reason = key
                 .controller
                 .fallback_reason()
@@ -641,9 +646,13 @@ impl RetainedKeys {
             );
         }
         let launches = gpu.replay.retained_body_launches();
+        let queue = gpu
+            .arch_caps
+            .is_gfx1151()
+            .then_some(&mut self.serial_pm4_queue);
         match gpu
             .replay
-            .prepare_pm4_prefix_calibrated(gpu.device_id as usize, launches)
+            .prepare_verify_pm4(gpu.device_id as usize, launches, queue)
         {
             Ok(_) => {
                 key.prepared = true;

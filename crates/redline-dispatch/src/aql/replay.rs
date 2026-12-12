@@ -1,7 +1,9 @@
 //! Multi-queue AQL record/replay.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use redline_rocr::abi;
@@ -116,7 +118,12 @@ fn apply_quiescence_transition(
 /// packet in the command stream while preserving public ROCr ownership and
 /// completion handling.
 pub struct SingleQueuePm4Ib {
-    queues: QueueSet,
+    queues: Option<QueueSet>,
+    serial_queue: Option<Arc<SerialPm4QueueGroup>>,
+    device_agent: u64,
+    queue_id: u64,
+    has_scratch: bool,
+    used: Cell<bool>,
     completion: CompletionSignal,
     indirect: KernargBuffer,
     batch: Vec<PacketImage>,
@@ -130,6 +137,74 @@ pub struct SingleQueuePm4Ib {
     /// the completion signal reached zero or a submit error proved nothing
     /// was published. Inactivation alone never sets it.
     retired: bool,
+}
+
+/// One model-scoped queue for synchronous, scratch-free single-IB replay.
+#[derive(Default)]
+pub struct SerialPm4Queue {
+    group: Option<Arc<SerialPm4QueueGroup>>,
+}
+
+struct SerialPm4QueueGroup {
+    device_agent: u64,
+    queue_id: u64,
+    queues: Mutex<Option<QueueSet>>,
+}
+
+impl SerialPm4Queue {
+    /// Once a replay fails, none of the attached tapes may reuse this queue.
+    pub fn is_poisoned(&self) -> bool {
+        self.group
+            .as_ref()
+            .is_some_and(|group| group.queues.lock().map_or(true, |q| q.is_none()))
+    }
+
+    /// Attach a fresh scratch-free graph to this queue group.
+    ///
+    /// Scratch graphs remain independent. Keep one instance for the graphs
+    /// that must share a queue, and attach each graph before its first use.
+    pub fn attach(&mut self, graph: &mut SingleQueuePm4Ib) -> Result<(), ReplayError> {
+        if graph.serial_queue.is_some() {
+            return Err(ReplayError::SerialPm4QueueAlreadyAttached);
+        }
+        let Some(queues) = graph.queues.as_ref() else {
+            return Err(ReplayError::SerialPm4QueueAlreadyAttached);
+        };
+        let Some(scratch_binding) = queues.scratch_binding(0) else {
+            return Err(ReplayError::GraphInactive);
+        };
+        if graph.has_scratch || scratch_binding != (0, 0) {
+            return Ok(());
+        }
+        if graph.used.get() || graph.in_flight || !graph.usable || !graph.retired {
+            return Err(ReplayError::SerialPm4QueueGraphAlreadyUsed);
+        }
+
+        if let Some(group) = self.group.as_ref() {
+            if group.device_agent != graph.device_agent {
+                return Err(ReplayError::SerialPm4QueueDeviceMismatch {
+                    expected: group.device_agent,
+                    actual: graph.device_agent,
+                });
+            }
+            if self.is_poisoned() {
+                return Err(ReplayError::SerialPm4QueuePoisoned);
+            }
+            drop(graph.queues.take().expect("queue presence was checked"));
+            graph.queue_id = group.queue_id;
+            graph.serial_queue = Some(Arc::clone(group));
+        } else {
+            let queues = graph.queues.take().expect("queue presence was checked");
+            let group = Arc::new(SerialPm4QueueGroup {
+                device_agent: graph.device_agent,
+                queue_id: graph.queue_id,
+                queues: Mutex::new(Some(queues)),
+            });
+            graph.serial_queue = Some(Arc::clone(&group));
+            self.group = Some(group);
+        }
+        Ok(())
+    }
 }
 
 impl SingleQueuePm4Ib {
@@ -433,13 +508,23 @@ impl SingleQueuePm4Ib {
             PacketImage::pm4_indirect_buffer(indirect.address(), dwords, completion.raw())?;
         let queue_size = *device.queue_size_range().start();
         let mut queues = QueueSet::create(device, 1, queue_size)?;
+        let has_scratch = scratch.is_some();
         if let Some(scratch) = scratch {
             queues
                 .bind_scratch(0, scratch)
                 .expect("one queue was just created");
         }
+        let queue_id = queues
+            .queue_ids()
+            .next()
+            .expect("one queue was just created");
         Ok(Self {
-            queues,
+            queues: Some(queues),
+            serial_queue: None,
+            device_agent: device.agent_handle(),
+            queue_id,
+            has_scratch,
+            used: Cell::new(false),
             completion,
             indirect,
             batch: vec![packet],
@@ -453,17 +538,22 @@ impl SingleQueuePm4Ib {
     }
 
     pub fn queue_id(&self) -> u64 {
-        self.queues
-            .queue_ids()
-            .next()
-            .expect("single-queue PM4 replay owns one queue")
+        self.queue_id
     }
 
     /// Restrict the retained replay queue to an ABI-valid WGP-paired CU mask.
     /// This must be called before the first submission. Refused on RDNA
     /// (`RuntimeError::CuMaskRefusedOnRdna`): CU masks hung the R9700 MES on 2026-10-14.
     pub fn set_cu_mask(&self, mask_bits: u32, mask: &[u32]) -> Result<(), ReplayError> {
-        self.queues.set_cu_mask(mask_bits, mask).map_err(Into::into)
+        if self.serial_queue.is_some() {
+            return Err(ReplayError::SerialPm4QueueCuMaskRefused);
+        }
+        self.used.set(true);
+        self.queues
+            .as_ref()
+            .expect("dedicated graph owns its queue")
+            .set_cu_mask(mask_bits, mask)
+            .map_err(Into::into)
     }
 
     pub fn indirect_address(&self) -> usize {
@@ -706,6 +796,11 @@ impl SingleQueuePm4Ib {
         ))
     }
 
+    unsafe fn replay_and_wait_inner(&mut self) -> Result<(), ReplayError> {
+        // SAFETY: forwarded from this method's caller.
+        unsafe { self.replay_and_wait_inner_checked() }.map_err(|(error, _)| error)
+    }
+
     fn reset_timestamp_progress(&mut self) {
         if let Some(timestamps) = self.timestamps.as_mut() {
             timestamps.as_mut_bytes().fill(0);
@@ -722,15 +817,32 @@ impl SingleQueuePm4Ib {
         Some((start, end))
     }
 
-    unsafe fn replay_and_wait_inner(&mut self) -> Result<(), ReplayError> {
-        // SAFETY: forwarded from this method's caller.
-        unsafe { self.replay_and_wait_inner_checked() }.map_err(|(error, _)| error)
-    }
-
     unsafe fn replay_and_wait_inner_checked(&mut self) -> Result<(), (ReplayError, Quiescence)> {
-        // SAFETY: forwarded from this method's caller.
-        unsafe { self.replay_submit_checked()? };
-        self.wait_replay_checked()
+        let Some(group) = self.serial_queue.clone() else {
+            self.submit_on_owned_queue()?;
+            return self.wait_replay_checked();
+        };
+        // A failed replay keeps the queue with its tape, even if retirement
+        // is unknown. An empty group is permanently closed to all siblings.
+        let mut slot = group
+            .queues
+            .lock()
+            .map_err(|_| (ReplayError::SerialPm4QueuePoisoned, Quiescence::Unknown))?;
+        let Some(queue) = slot.take() else {
+            return Err((
+                ReplayError::SerialPm4QueuePoisoned,
+                if self.retired {
+                    Quiescence::Proven
+                } else {
+                    Quiescence::Unknown
+                },
+            ));
+        };
+        self.queues = Some(queue);
+        self.submit_on_owned_queue()?;
+        self.wait_replay_checked()?;
+        *slot = self.queues.take();
+        Ok(())
     }
 
     /// Publish one replay of the retained indirect buffer and return without
@@ -748,16 +860,29 @@ impl SingleQueuePm4Ib {
     /// this object's destruction), and no host write to the memory the IB
     /// reads may race the in-flight replay.
     pub unsafe fn replay_submit_checked(&mut self) -> Result<(), (ReplayError, Quiescence)> {
+        if self.serial_queue.is_some() {
+            return Err((
+                ReplayError::SerialPm4QueueRequiresSynchronousReplay,
+                Quiescence::Proven,
+            ));
+        }
+        self.submit_on_owned_queue()
+    }
+
+    fn submit_on_owned_queue(&mut self) -> Result<(), (ReplayError, Quiescence)> {
         if !self.usable {
             return Err((ReplayError::GraphInactive, Quiescence::Proven));
         }
         if self.in_flight {
             return Err((ReplayError::AlreadyInFlight, Quiescence::Proven));
         }
+        self.used.set(true);
         self.reset_timestamp_progress();
         self.completion.reset();
         if let Err(error) = self
             .queues
+            .as_mut()
+            .expect("active replay owns its queue")
             .prepare_batches(std::slice::from_ref(&self.batch))
         {
             apply_quiescence_transition(
@@ -770,7 +895,7 @@ impl SingleQueuePm4Ib {
         // Mark in-flight before doorbell publication.
         self.in_flight = true;
         self.retired = false;
-        if let Err(error) = self.queues.ring_prepared() {
+        if let Err(error) = self.queues.as_mut().unwrap().ring_prepared() {
             apply_quiescence_transition(
                 &mut self.in_flight,
                 &mut self.usable,
@@ -790,7 +915,12 @@ impl SingleQueuePm4Ib {
     /// it changes no state, so quiescence is still only established by the
     /// wait.
     pub fn replay_complete(&self) -> bool {
-        !self.in_flight || self.completion.is_complete() || self.queues.check_faults().is_err()
+        !self.in_flight
+            || self.completion.is_complete()
+            || self
+                .queues
+                .as_ref()
+                .is_some_and(|q| q.check_faults().is_err())
     }
 
     /// Wait, with the finite default bound, for the replay published by
@@ -813,6 +943,8 @@ impl SingleQueuePm4Ib {
         }
         match self
             .queues
+            .as_mut()
+            .expect("active replay owns its queue")
             .wait_signal_evict_aware(&self.completion, DEFAULT_WAIT_TIMEOUT)
         {
             Ok(()) => {
@@ -837,8 +969,11 @@ impl SingleQueuePm4Ib {
         if let Some((start_tick, end_tick)) = self.timestamp_progress() {
             eprintln!("HIPFIRE_REDLINE_PM4_PROGRESS start_tick={start_tick} end_tick={end_tick}");
         }
-        let inactivated = self.queues.inactivate_all();
-        let queues = &self.queues;
+        let queues = self
+            .queues
+            .as_mut()
+            .expect("in-flight replay owns its queue");
+        let inactivated = queues.inactivate_all();
         let completion = &self.completion;
         settle_wait_failure(
             &mut self.in_flight,
@@ -863,7 +998,12 @@ impl SingleQueuePm4Ib {
         if !self.in_flight {
             return Ok(ReplayWait::Complete);
         }
-        match classify_bounded_wait(self.queues.wait_signal(&self.completion, timeout)) {
+        match classify_bounded_wait(
+            self.queues
+                .as_ref()
+                .unwrap()
+                .wait_signal(&self.completion, timeout),
+        ) {
             BoundedWait::Complete => {
                 apply_quiescence_transition(
                     &mut self.in_flight,
@@ -902,11 +1042,16 @@ impl SingleQueuePm4Ib {
         observe: Duration,
     ) -> Result<CancelEvidence, ReplayError> {
         let completion = &self.completion;
+        if self.retired {
+            return Ok(CancelEvidence::RetirementObserved);
+        }
         cancel_observed(
             &mut self.in_flight,
             &mut self.usable,
             &mut self.retired,
-            &mut self.queues,
+            self.queues
+                .as_mut()
+                .expect("in-flight replay owns its queue"),
             QueueSet::inactivate_all,
             |queues| queues.wait_signal(completion, observe),
         )
@@ -1130,7 +1275,9 @@ fn pm4_dispatch_workgroup_offsets(bytes: &[u8]) -> Result<Vec<usize>, ReplayErro
 impl Drop for SingleQueuePm4Ib {
     fn drop(&mut self) {
         if self.in_flight || !self.usable {
-            let _ = self.queues.inactivate_all();
+            if let Some(queues) = self.queues.as_mut() {
+                let _ = queues.inactivate_all();
+            }
         }
     }
 }
@@ -3645,6 +3792,15 @@ pub enum ReplayError {
     },
     AlreadyInFlight,
     GraphInactive,
+    SerialPm4QueueAlreadyAttached,
+    SerialPm4QueueGraphAlreadyUsed,
+    SerialPm4QueueDeviceMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    SerialPm4QueuePoisoned,
+    SerialPm4QueueRequiresSynchronousReplay,
+    SerialPm4QueueCuMaskRefused,
     /// Queues were inactivated but the completion signal did not reach zero
     /// within the observation window: the replay may still be executing.
     RetirementUnobserved,
@@ -3744,6 +3900,28 @@ impl fmt::Display for ReplayError {
                 f,
                 "the AQL graph was inactivated after cancellation, timeout, or queue fault"
             ),
+            Self::SerialPm4QueueAlreadyAttached => {
+                write!(f, "the PM4 graph is already attached to a serial queue")
+            }
+            Self::SerialPm4QueueGraphAlreadyUsed => {
+                write!(f, "serial PM4 queue attachment must precede graph use")
+            }
+            Self::SerialPm4QueueDeviceMismatch { expected, actual } => write!(
+                f,
+                "serial PM4 queue uses agent {expected}, graph uses agent {actual}"
+            ),
+            Self::SerialPm4QueuePoisoned => {
+                write!(f, "the shared serial PM4 queue is poisoned")
+            }
+            Self::SerialPm4QueueRequiresSynchronousReplay => {
+                write!(f, "serial PM4 queue graphs require synchronous replay")
+            }
+            Self::SerialPm4QueueCuMaskRefused => {
+                write!(
+                    f,
+                    "cannot change the CU mask of an attached serial PM4 queue"
+                )
+            }
             Self::RetirementUnobserved => write!(
                 f,
                 "queues inactivated but the completion signal did not reach zero: retirement unproven"
@@ -4220,9 +4398,14 @@ mod tests {
         };
         let bound = |ring: &Gfx10Scratch| Some((ring.tmpring_size(), ring.base_address()));
 
-        let single =
+        let mut single =
             SingleQueuePm4Ib::create_profiled_gfx11(&device, &pool, &stream(Some(a))).unwrap();
-        assert_eq!(single.queues.scratch_binding(0), bound(&a));
+        let mut serial = SerialPm4Queue::default();
+        serial.attach(&mut single).unwrap();
+        assert_eq!(
+            single.queues.as_ref().unwrap().scratch_binding(0),
+            bound(&a)
+        );
         let with_ib_pool = SingleQueuePm4Ib::create_profiled_legacy_with_ib_pool(
             &device,
             &pool,
@@ -4230,10 +4413,35 @@ mod tests {
             &stream(Some(b)),
         )
         .unwrap();
-        assert_eq!(with_ib_pool.queues.scratch_binding(0), bound(&b));
-        let ringless =
+        assert_eq!(
+            with_ib_pool.queues.as_ref().unwrap().scratch_binding(0),
+            bound(&b)
+        );
+        let mut ringless =
             SingleQueuePm4Ib::create_profiled_gfx11(&device, &pool, &stream(None)).unwrap();
-        assert_eq!(ringless.queues.scratch_binding(0), Some((0, 0)));
+        assert_eq!(
+            ringless.queues.as_ref().unwrap().scratch_binding(0),
+            Some((0, 0))
+        );
+        let mut sibling =
+            SingleQueuePm4Ib::create_profiled_gfx11(&device, &pool, &stream(None)).unwrap();
+        serial.attach(&mut ringless).unwrap();
+        serial.attach(&mut sibling).unwrap();
+        assert_eq!(ringless.queue_id(), sibling.queue_id());
+        assert_ne!(ringless.queue_id(), single.queue_id());
+        // SAFETY: both command streams contain only a compute-idle wait.
+        unsafe {
+            assert!(matches!(
+                ringless.replay_submit_checked(),
+                Err((
+                    ReplayError::SerialPm4QueueRequiresSynchronousReplay,
+                    Quiescence::Proven
+                ))
+            ));
+            ringless.replay_and_wait_checked().unwrap();
+            drop(ringless);
+            sibling.replay_and_wait_checked().unwrap();
+        }
 
         let lanes = vec![stream(Some(a)), stream(Some(b))];
         let phased = PhasedMultiQueuePm4Ib::create_profiled_gfx11(
