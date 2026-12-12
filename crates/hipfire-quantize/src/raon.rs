@@ -710,7 +710,7 @@ impl SourceIndex {
         } else {
             to_f32(bytes, &meta.dtype)
         };
-        if let Some(i) = data.par_iter().position_first(|v| !v.is_finite()) {
+        if let Some(i) = data.iter().position(|v| !v.is_finite()) {
             return Err(format!("{name}: non-finite source value at flat index {i}"));
         }
         let shape = if meta.shape.is_empty() {
@@ -746,8 +746,8 @@ fn f32_to_bf16_bits(v: f32) -> u16 {
 /// `[rows, k]` → `[rows, phys]` with zero tail columns.
 fn pad_rows(data: &[f32], rows: usize, k: usize, phys: usize) -> Vec<f32> {
     let mut v = vec![0.0f32; rows * phys];
-    v.par_chunks_mut(phys)
-        .zip(data.par_chunks(k))
+    v.chunks_mut(phys)
+        .zip(data.chunks(k))
         .for_each(|(dst, src)| dst[..k].copy_from_slice(src));
     v
 }
@@ -808,8 +808,7 @@ fn quantize_qt44(
     let s1 = gen_fwht_signs(42, GROUP);
     let s2 = gen_fwht_signs(1042, GROUP);
     // Natural-K zero padding happens BEFORE the rotation, row by row.
-    let units: Vec<Vec<u8>> = (0..rows.div_ceil(ROWS_PER_UNIT))
-        .into_par_iter()
+    let out: Vec<u8> = (0..rows.div_ceil(ROWS_PER_UNIT))
         .map(|u| {
             let r0 = u * ROWS_PER_UNIT;
             let r1 = (r0 + ROWS_PER_UNIT).min(rows);
@@ -823,12 +822,14 @@ fn quantize_qt44(
                 quantize_mq4g256v2_symmetric(&padded, r1 - r0, phys, &s1, &s2)
             }
         })
+        .flatten()
         .collect();
-    let out: Vec<u8> = units.concat();
     verify_symmetric_headers(name, &out)?;
     Ok(out)
 }
 
+// Both conversion entrypoints parallelize over tensors. Keep each tensor's
+// work serial to avoid nested Rayon joins growing the worker stack (#1153).
 fn convert(src: &SourceIndex, name: &str, storage: Storage) -> Result<JobOut, String> {
     let (data, shape) = src.load_f32(name)?;
     let shape_u32: Vec<u32> = shape.iter().map(|&d| d as u32).collect();
@@ -876,10 +877,9 @@ fn convert(src: &SourceIndex, name: &str, storage: Storage) -> Result<JobOut, St
             let signs1 = gen_fwht_signs(42, GROUP);
             let signs2 = gen_fwht_signs(1042, GROUP);
             let bytes: Vec<u8> = data
-                .par_chunks(ROWS_PER_UNIT * k)
-                .map(|c| quantize_mq8g256(c, &signs1, &signs2))
-                .collect::<Vec<_>>()
-                .concat();
+                .chunks(ROWS_PER_UNIT * k)
+                .flat_map(|c| quantize_mq8g256(c, &signs1, &signs2))
+                .collect();
             out.tensors.push(HfqTensor {
                 name: name.to_string(),
                 quant_type: QuantType::MQ8G256,
@@ -906,10 +906,9 @@ fn convert(src: &SourceIndex, name: &str, storage: Storage) -> Result<JobOut, St
                 &padded
             };
             let bytes: Vec<u8> = flat
-                .par_chunks(ROWS_PER_UNIT * phys)
-                .map(quantize_q8f16)
-                .collect::<Vec<_>>()
-                .concat();
+                .chunks(ROWS_PER_UNIT * phys)
+                .flat_map(quantize_q8f16)
+                .collect();
             out.tensors.push(HfqTensor {
                 name: name.to_string(),
                 quant_type: QuantType::Q8F16,
@@ -930,8 +929,8 @@ fn convert(src: &SourceIndex, name: &str, storage: Storage) -> Result<JobOut, St
             let phys = physical_k(storage, k);
             let mut bytes = vec![0u8; rows * phys * 2];
             bytes
-                .par_chunks_mut(phys * 2)
-                .zip(data.par_chunks(k))
+                .chunks_mut(phys * 2)
+                .zip(data.chunks(k))
                 .for_each(|(dst, src)| {
                     for (d, &v) in dst.chunks_exact_mut(2).zip(src) {
                         d.copy_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
@@ -951,7 +950,7 @@ fn convert(src: &SourceIndex, name: &str, storage: Storage) -> Result<JobOut, St
         }
         Storage::Lossless => {
             let exact = data
-                .par_iter()
+                .iter()
                 .all(|&v| f16_to_f32(f32_to_f16(v)).to_bits() == v.to_bits());
             let (qt, bytes): (QuantType, Vec<u8>) = if exact {
                 (
@@ -981,7 +980,7 @@ fn convert(src: &SourceIndex, name: &str, storage: Storage) -> Result<JobOut, St
                     "{name}: router BF16 needs a 2-D weight, got {shape:?}"
                 ));
             }
-            let exact = data.par_iter().all(|&v| {
+            let exact = data.iter().all(|&v| {
                 f32::from_bits((f32_to_bf16_bits(v) as u32) << 16).to_bits() == v.to_bits()
             });
             let (qt, bytes): (QuantType, Vec<u8>) = if exact {
@@ -2169,17 +2168,14 @@ pub(crate) fn raon_hfq_diff(
         }
     }
 
-    // Pass-through payloads, streamed in COPY_CHUNK windows.
+    // Compare pass-through payloads in parallel across tensors.
     let bad: Vec<String> = pass
         .par_iter()
         .filter_map(|&(name, x, y)| {
             if x.len() != y.len() {
                 return Some(format!("{name}: payload length differs"));
             }
-            if x.par_chunks(COPY_CHUNK)
-                .zip(y.par_chunks(COPY_CHUNK))
-                .all(|(p, q)| p == q)
-            {
+            if x == y {
                 return None;
             }
             let at = x
