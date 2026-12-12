@@ -350,6 +350,17 @@ pub trait MeshLanes {
     ) -> Result<Vec<LaneWindow>> {
         Err("these lanes run no speculative windows".into())
     }
+    /// The request of lane `tag` stopped on the `kept`-th committed token of
+    /// its last [`Self::step_windows`] window, before the window's last
+    /// token. Keep only the rows before the stop token, which becomes the
+    /// lane's unrun last pick: the singleton's
+    /// `Speculator::repair_terminal_prefix`. Call it right after the window's
+    /// step. After a trim, only [`Self::unpark`] or [`Self::free_lane`] may
+    /// follow: the lane is no longer at its window's end. By default the lane
+    /// keeps the whole window. On `Err` free the lane.
+    fn trim_window(&mut self, _gpus: &mut Gpus, _tag: u64, _kept: usize) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// One lane's window ([`MeshLanes::step_windows`]).

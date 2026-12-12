@@ -130,6 +130,11 @@ pub trait Batch {
     /// One window epoch: each `(idx, drafts)` lane verifies at most `drafts`
     /// drafts on its seed; returns each one's committed tokens.
     fn step_windows(&mut self, rows: &[(usize, usize)]) -> Result<Vec<Vec<u32>>, String>;
+    /// The window lane `idx` stopped on the `kept`-th token its last window
+    /// committed, before the last one: [`MeshLanes::trim_window`].
+    ///
+    /// [`MeshLanes::trim_window`]: hipfire_runtime::mesh_family::MeshLanes::trim_window
+    fn trim_window(&mut self, idx: usize, kept: usize) -> Result<(), String>;
     /// Record how many requests hold state when `idx` also holds state.
     fn note_active_lanes(&mut self, idx: usize, active: usize);
     /// [`Emit::commit_prompt`] of `idx`.
@@ -600,7 +605,8 @@ impl Scheduler {
                 continue;
             };
             if window {
-                self.window_token(b, idx, seed, ended);
+                // The seed is not run yet: a stop on it trims nothing.
+                self.window_token(b, idx, seed, None, ended);
                 continue;
             }
             let remaining = run.remaining();
@@ -692,8 +698,8 @@ impl Scheduler {
     }
 
     /// One window epoch: every `(idx, drafts)` window lane commits a window,
-    /// whose tokens are emitted in order until one ends the request (the
-    /// rest is dropped with the lane).
+    /// whose tokens are emitted in order until one ends the request; the
+    /// lane then drops the rows after it ([`Batch::trim_window`]).
     fn window_epoch(
         &mut self,
         b: &mut impl Batch,
@@ -716,8 +722,9 @@ impl Scheduler {
             }
         };
         for (&(idx, _), committed) in rows.iter().zip(windows) {
-            for token in committed {
-                if !self.window_token(b, idx, token, ended) {
+            for (i, &token) in committed.iter().enumerate() {
+                let trim = (i + 1 < committed.len()).then_some(i + 1);
+                if !self.window_token(b, idx, token, trim, ended) {
                     break;
                 }
             }
@@ -725,12 +732,14 @@ impl Scheduler {
     }
 
     /// Emit a window lane's committed `token`; a request it ends or fails
-    /// leaves. Whether the request continues.
+    /// leaves. A request it ends trims its window to `trim` tokens. Whether
+    /// the request continues.
     fn window_token(
         &mut self,
         b: &mut impl Batch,
         idx: usize,
         token: u32,
+        trim: Option<usize>,
         ended: &mut Vec<Ended>,
     ) -> bool {
         let continues = match b.emit(idx, token) {
@@ -746,7 +755,11 @@ impl Scheduler {
             Ok(true) => true,
             Ok(false) => {
                 if let Work::Done(finish) = self.run_mut(idx).next_work() {
-                    ended.push(self.end(idx, Exit::Finished(finish)));
+                    let exit = match trim.map_or(Ok(()), |kept| b.trim_window(idx, kept)) {
+                        Ok(()) => Exit::Finished(finish),
+                        Err(error) => Exit::Failed(format!("terminal window trim: {error}")),
+                    };
+                    ended.push(self.end(idx, exit));
                 }
                 false
             }
@@ -888,6 +901,7 @@ mod tests {
         Emit(usize),
         Window(usize),
         Windows(Vec<usize>),
+        Trim(usize, usize),
         Joint(Vec<usize>),
     }
 
@@ -922,8 +936,12 @@ mod tests {
         windows: bool,
         /// A window lane's pending seed.
         seeds: HashMap<usize, u32>,
+        /// A window lane's last committed window.
+        last_window: HashMap<usize, Vec<u32>>,
         /// Requests whose every emit fails.
         emit_fails: Vec<usize>,
+        /// Every [`Batch::trim_window`] fails.
+        trim_fails: bool,
         /// The lanes prefill cold AR prompts ([`Batch::joins`]); with
         /// `joint_refused` they refuse every joint prefill.
         joint: bool,
@@ -1257,9 +1275,25 @@ mod tests {
                         }
                     }
                     self.seeds.insert(idx, *committed.last().unwrap());
+                    self.last_window.insert(idx, committed.clone());
                     committed
                 })
                 .collect())
+        }
+
+        /// The lane keeps the seed and the window's first `kept - 1` tokens
+        /// ran; the stop token is its unrun pick.
+        fn trim_window(&mut self, idx: usize, kept: usize) -> Result<(), String> {
+            self.calls.push(Call::Trim(idx, kept));
+            if self.trim_fails {
+                return Err(format!("trim of {idx} failed"));
+            }
+            let committed = &self.last_window[&idx];
+            assert!((1..committed.len()).contains(&kept));
+            let state = self.state.get_mut(&idx).unwrap();
+            state.truncate(state.len() + kept - committed.len());
+            self.seeds.insert(idx, committed[kept - 1]);
+            Ok(())
         }
 
         fn commit_prompt(&mut self, idx: usize) {
@@ -1769,6 +1803,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A stop inside a lane window trims the lane to the rows before the
+    /// stop token: the finished lane holds its history but the last token
+    /// (its unrun pick), as when a window ends on the stop.
+    #[test]
+    fn a_stop_inside_a_lane_window_trims_the_lane() {
+        let prompts = prompts();
+        let mut trims = 0;
+        for eos in alone().concat() {
+            for trim_fails in [false, true] {
+                let mut b = fake(&prompts, 4, 4);
+                b.spec = vec![0, 2, 3];
+                b.windows = true;
+                b.eos = eos;
+                b.trim_fails = trim_fails;
+                let mut s = Scheduler::default();
+                for idx in 0..prompts.len() {
+                    s.admit(idx);
+                }
+                let ended = run_all(&mut s, &mut b);
+                let trimmed: Vec<usize> = b
+                    .calls
+                    .iter()
+                    .filter_map(|c| match c {
+                        Call::Trim(idx, _) => Some(*idx),
+                        _ => None,
+                    })
+                    .collect();
+                trims += trimmed.len();
+                for e in ended.iter().filter(|e| e.place == Place::Lane) {
+                    // A failed trim fails the request: its lane is no record.
+                    if trim_fails && trimmed.contains(&e.idx) {
+                        assert!(
+                            matches!(&e.exit, Exit::Failed(error) if error.contains("trim")),
+                            "request {} with eos {eos}: {:?}",
+                            e.idx,
+                            e.exit
+                        );
+                        continue;
+                    }
+                    assert!(matches!(e.exit, Exit::Finished(_)));
+                    let history = &b.history[&e.idx];
+                    assert_eq!(
+                        b.state[&e.idx],
+                        history[..history.len() - 1],
+                        "request {} with eos {eos}",
+                        e.idx
+                    );
+                }
+            }
+        }
+        assert!(trims > 0, "no stop fell inside a lane window");
     }
 
     #[test]

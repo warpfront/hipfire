@@ -864,10 +864,10 @@ impl LaneMeshExecutor for LocalLaneRank<'_> {
                 }
             } else if rows > 1 {
                 // An external-verify lane: the head-free target half.
-                let target = prepare_target_only(bundle, gpu, &mut *lane, d, vl, first)
+                let window = prepare_target_only(bundle, gpu, &mut *lane, d, vl, first)
                     .map_err(rank_error)?;
                 if let Some(w) = lane.window.as_mut() {
-                    w.prepared = Some(PreparedRankLane::TargetOnly { target });
+                    w.prepared = Some(PreparedRankLane::TargetOnly(window));
                 }
             }
             if rows == 1 && !d.forced && d.emitted != lane_picks[..1] {
