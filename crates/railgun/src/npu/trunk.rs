@@ -90,10 +90,11 @@ impl Shape {
 }
 
 /// One row-major design per shape, with col0=0; every panel reuses it.
-/// Supply build_panel_program_rowmajor(rows_max, pitch, 0)'s bytes (N1280 shapes) or
-/// build_panel_program_n512(rows_max, pitch, 0, shape.k())'s bytes (N512 shapes: one PDI, hence one hardware context, per K).
+/// Supply build_panel_program_rowmajor(rows_max, k, pitch, 0)'s bytes (N1280 shapes) or
+/// build_panel_program_n512(rows_max, pitch, 0, k)'s bytes (N512 shapes: one PDI, hence one hardware context, per K).
 pub struct PanelProgram {
     pub shape: Shape,
+    pub k: usize,
     pub pdi: Vec<u8>,
     pub txn: Vec<u8>,
     pub padded_rows: usize,
@@ -124,9 +125,8 @@ pub struct LayerPanels {
     pub panels: Vec<Vec<u8>>,
 }
 
-/// Per-bank arenas: N1280 shapes use `a` and N512 shapes `a_out`, each sized for the largest K of its open shapes
-/// (`rows * K * 9 / 8` B of packed A: 2880 B per row at K2560, 6912 at K6144, 5760 at K5120), plus one BF16 C arena per
-/// shape (row-major at the shape's pitch).
+/// Per-bank arenas: N1280 shapes use `a` and N512 shapes `a_out`, each sized for the largest K of its open shapes;
+/// C arenas are row-major at each shape's opened pitch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArenaLayout {
     pub padded_rows: usize,
@@ -135,6 +135,7 @@ pub struct ArenaLayout {
     pub out_padded_rows: usize,
     pub a_out_bytes: usize,
     pitches: [usize; SHAPES],
+    ks: [usize; SHAPES],
 }
 impl ArenaLayout {
     pub fn new(rows_max: usize) -> Result<Self, String> {
@@ -147,6 +148,7 @@ impl ArenaLayout {
             out_padded_rows: rows_max.div_ceil(512) * 512,
             a_out_bytes: 0,
             pitches: Shape::ALL.map(Shape::pitch),
+            ks: Shape::ALL.map(Shape::k),
         };
         layout.fit_a();
         Ok(layout)
@@ -171,13 +173,13 @@ impl ArenaLayout {
             self.padded_rows
         }
     }
-    /// Packed A bytes of one bank for the shape's program (a prefix of its class arena): 4608 B per 64 rows per K64.
+    /// Packed A bytes of one bank for the shape's program (72 B per row per K64).
     pub fn a_bytes_for(self, shape: Shape) -> usize {
-        self.padded_rows_for(shape) * shape.k() / 64 * 72
+        self.padded_rows_for(shape) * self.ks[shape.index()] / 64 * 72
     }
-    /// Bytes of one resident B panel of the shape: per K64 chunk, eight columns of 2 x 5504 B (N1280) or 4352 B (N512).
+    /// Bytes of one resident B panel: per K64 chunk, eight columns of 2 x 5504 B (N1280) or 4352 B (N512).
     pub fn b_bytes_for(self, shape: Shape) -> usize {
-        8 * shape.k() / 64 * if shape.is_n512() { 4352 } else { 2 * 5504 }
+        8 * self.ks[shape.index()] / 64 * if shape.is_n512() { 4352 } else { 2 * 5504 }
     }
     pub fn c_bytes(self, shape: Shape) -> usize {
         self.padded_rows_for(shape) * self.pitches[shape.index()] * 2
@@ -196,6 +198,10 @@ impl ArenaLayout {
     }
     pub fn set_pitch(&mut self, shape: Shape, pitch: usize) {
         self.pitches[shape.index()] = pitch;
+        self.fit_a();
+    }
+    fn set_k(&mut self, shape: Shape, k: usize) {
+        self.ks[shape.index()] = k;
         self.fit_a();
     }
     /// Arena bytes of one bank, `[a_in, a_out, c of each shape in Shape::ALL order]`. An absent shape (or A class)
@@ -218,21 +224,22 @@ impl ArenaLayout {
                 .map(|&n| n.div_ceil(4096) * 4096)
                 .sum::<usize>()
     }
-    /// [`Self::pinned_bytes`] for a trunk of `banks` banks opened at `rows_max` with one `(shape, compacted pitch)`
-    /// program per shape: exactly what [`NpuTrunkRuntime::open_with_builder`] settles before it allocates.
+    /// [`Self::pinned_bytes`] for a trunk of `banks` banks opened at `rows_max` with one `(shape, pitch, k)` program per
+    /// shape: exactly what [`NpuTrunkRuntime::open_with_builder`] settles before it allocates.
     pub fn trunk_pinned_bytes(
         rows_max: usize,
         banks: usize,
-        programs: &[(Shape, usize)],
+        programs: &[(Shape, usize, usize)],
     ) -> Result<usize, String> {
         let mut layout = Self::new(rows_max)?;
         layout.pitches = [0; SHAPES];
-        for &(shape, pitch) in programs {
+        for &(shape, pitch, k) in programs {
             layout.set_pitch(shape, pitch);
+            layout.set_k(shape, k);
         }
         let (has_in, has_out) = (
-            programs.iter().any(|(s, _)| !s.is_n512()),
-            programs.iter().any(|(s, _)| s.is_n512()),
+            programs.iter().any(|(s, _, _)| !s.is_n512()),
+            programs.iter().any(|(s, _, _)| s.is_n512()),
         );
         Ok(layout.pinned_bytes(banks, has_in, has_out))
     }
@@ -679,6 +686,12 @@ impl NpuTrunkRuntime {
             if program.pdi.is_empty() || program.txn.is_empty() {
                 return Err("empty panel program".into());
             }
+            if program.k < 64 || program.k % 64 != 0 || program.k > program.shape.k() {
+                return Err(format!(
+                    "invalid program K {} for {:?}",
+                    program.k, program.shape
+                ));
+            }
             if program.padded_rows != layout.padded_rows_for(program.shape) {
                 return Err("panel program padded_rows mismatch".into());
             }
@@ -691,6 +704,7 @@ impl NpuTrunkRuntime {
             // One hardware context per distinct PDI (input shapes and out shapes run different G80 programs); shapes of
             // the same program share a context. Nothing requires the PDIs of different shape classes to be equal.
             layout.set_pitch(program.shape, program.pitch);
+            layout.set_k(program.shape, program.k);
             shapes.push(program.shape);
         }
         let mut keys = Vec::new();
@@ -907,8 +921,8 @@ impl NpuTrunkRuntime {
         if !self.builder || padded >= full {
             return full;
         }
-        // One program (PDI) per K at a padded row count: N1280 K2560, N512 K6144 / K5120.
-        let class = (shape.k(), padded);
+        // One program (PDI) per K at a padded row count: N1280 K2560/2048, N512 K6144 / K5120.
+        let class = (self.layout.ks[shape.index()], padded);
         let mut variants = self.variants.borrow_mut();
         if variants.contains(&class) {
             return padded;
@@ -1225,7 +1239,7 @@ fn adaptive_chain<'d>(
     r: &mut Resources<HwCtx<'d>>,
     ad: &mut Adaptive,
 ) -> Result<(usize, usize), String> {
-    let class = (shape.k(), padded);
+    let class = (layout.ks[shape.index()], padded);
     let key = (layer, bank, padded, panels.start, panels.end);
     if let Some(&chain) = ad.chains.get(&key) {
         return Ok((chain, ad.ctx[&class]));
@@ -1735,8 +1749,8 @@ mod tests {
         assert_eq!(l.c_bytes(Shape::QsaIn), 230_686_720);
         // Two banks x (A 8192x2880, GdnIn + QsaIn C, five 4 KiB placeholders): the shipped trunk's pin.
         let shipped = [
-            (Shape::GdnIn, Shape::GdnIn.pitch()),
-            (Shape::QsaIn, Shape::QsaIn.pitch()),
+            (Shape::GdnIn, Shape::GdnIn.pitch(), PANEL_K),
+            (Shape::QsaIn, Shape::QsaIn.pitch(), PANEL_K),
         ];
         assert_eq!(
             ArenaLayout::trunk_pinned_bytes(8192, 2, &shipped).unwrap(),
@@ -1746,6 +1760,82 @@ mod tests {
         assert_eq!(ArenaLayout::new(257).unwrap().padded_rows, 512);
         assert!(ArenaLayout::new(0).is_err());
         assert!(ArenaLayout::new(65537).is_err());
+    }
+
+    #[test]
+    fn qwen4_35b_k2048_input_arenas_and_pinned_bytes() {
+        let mut l = ArenaLayout::new(8192).unwrap();
+        l.set_pitch(Shape::GdnIn, 12_800);
+        l.set_k(Shape::GdnIn, 2048);
+        l.set_pitch(Shape::QsaIn, 10_240);
+        l.set_k(Shape::QsaIn, 2048);
+        assert_eq!(l.a_bytes_for(Shape::GdnIn), 18_874_368);
+        assert_eq!(l.a_bytes_for(Shape::QsaIn), 18_874_368);
+        assert_eq!(l.a_bytes, 18_874_368);
+        assert_eq!(l.b_bytes_for(Shape::GdnIn), 2_818_048);
+        assert_eq!(l.b_bytes_for(Shape::QsaIn), 2_818_048);
+        assert_eq!(l.c_bytes(Shape::GdnIn), 209_715_200);
+        assert_eq!(l.c_bytes(Shape::QsaIn), 167_772_160);
+        let programs = [(Shape::GdnIn, 12_800, 2048), (Shape::QsaIn, 10_240, 2048)];
+        assert_eq!(
+            ArenaLayout::trunk_pinned_bytes(8192, 2, &programs).unwrap(),
+            792_764_416
+        );
+    }
+
+    #[test]
+    fn open_rejects_invalid_n1280_program_k() {
+        for k in [2047, 0, 2624] {
+            let result = NpuTrunkRuntime::open_with_options(
+                vec![PanelProgram {
+                    shape: Shape::GdnIn,
+                    k,
+                    pdi: vec![1],
+                    txn: vec![1],
+                    padded_rows: 256,
+                    pitch: Shape::GdnIn.pitch(),
+                }],
+                Vec::new(),
+                1,
+                256,
+                "",
+                OpenOptions::default(),
+            );
+            let err = match result {
+                Err(err) => err,
+                Ok(_) => panic!("invalid K {k} was accepted"),
+            };
+            assert!(err.contains("invalid program K"), "{err}");
+        }
+    }
+
+    #[test]
+    fn open_checks_b_panel_size_using_program_k() {
+        let shape = Shape::GdnIn;
+        let result = NpuTrunkRuntime::open_with_options(
+            vec![PanelProgram {
+                shape,
+                k: 2048,
+                pdi: vec![1],
+                txn: vec![1],
+                padded_rows: 256,
+                pitch: PANEL_N,
+            }],
+            vec![LayerPanels {
+                layer: 0,
+                shape,
+                panels: vec![vec![0; ArenaLayout::new(256).unwrap().b_bytes_for(shape)]],
+            }],
+            1,
+            256,
+            "",
+            OpenOptions::default(),
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => panic!("a K2560 B panel was accepted for a K2048 program"),
+        };
+        assert!(err.contains("invalid BF16 B panel count/size"), "{err}");
     }
     #[test]
     fn shape_chains_preserve_panel_order() {
@@ -1827,13 +1917,14 @@ mod tests {
         assert_eq!(Shape::DenseFaIn.pitch(), 14336);
         // Opened alone, the N512 A arena is sized for K5120 (8 segments of 16 waves * 80 chunks * 4608 B), not K6144.
         let shapes = [
-            (Shape::DenseGdnIn, Shape::DenseGdnIn.pitch()),
-            (Shape::DenseFaIn, Shape::DenseFaIn.pitch()),
+            (Shape::DenseGdnIn, Shape::DenseGdnIn.pitch(), DENSE_PANEL_K),
+            (Shape::DenseFaIn, Shape::DenseFaIn.pitch(), DENSE_PANEL_K),
         ];
         let mut l = ArenaLayout::new(8192).unwrap();
         l.pitches = [0; SHAPES];
-        for (shape, pitch) in shapes {
+        for &(shape, pitch, k) in &shapes {
             l.set_pitch(shape, pitch);
+            l.set_k(shape, k);
         }
         assert_eq!((l.a_bytes, l.a_out_bytes), (0, 8 * 16 * 80 * 4608));
         assert_eq!(l.b_bytes_for(Shape::DenseGdnIn), 8 * 80 * 4352);
@@ -1854,6 +1945,7 @@ mod tests {
     fn one_context_per_distinct_pdi_in_first_use_order() {
         let program = |shape, pdi: &[u8]| PanelProgram {
             shape,
+            k: shape.k(),
             pdi: pdi.to_vec(),
             txn: vec![1],
             padded_rows: 256,

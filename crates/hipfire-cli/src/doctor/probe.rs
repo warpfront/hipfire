@@ -285,7 +285,7 @@ impl HostProbe for SystemProbe<'_> {
         let path = hipfire_config::npu_trunk_calibration_path();
         let mut records: Vec<(String, &'static str)> = Vec::new();
         for route in ROUTES {
-            let (calibration, source) = load_calibration(&path, route)?;
+            let (calibration, source) = load_calibration(&npu_trunk::FLASH_NEXT, &path, route)?;
             let record = (
                 calibration
                     .key

@@ -23,6 +23,7 @@
 //! `unpack_group` l.138-147, `decode_mq6` l.175-196, weights half of `cpu_w8a8` l.202-217).
 
 use hipfire_arch_qwen4::npu_trunk::{pack_matrix, TRUNK_K};
+use rdna_compute::DType;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
@@ -312,7 +313,7 @@ fn real_mq6_trunk_tensors_match_oracle() {
         let blob = read_raw(&mut file, t).unwrap_or_else(|e| panic!("{}: {e}", t.name));
 
         let t0 = Instant::now();
-        let (w8, ws) = pack_matrix(&blob, m, k);
+        let (w8, ws) = pack_matrix(&blob, DType::MQ6G256V2, m, k).unwrap();
         let pack_elapsed = t0.elapsed();
 
         assert_eq!(ws.len(), m);

@@ -3,8 +3,9 @@
 //! documented layout, not from the design), row bounds and rounding, sidecar bytes, and masked panel counts.
 //! Nothing here runs the simulator or touches a device.
 use hipfire_arch_qwen4::npu_trunk::{
-    build_out_programs, build_programs, build_programs_for_families, Family, FamilyMask,
-    NpuPrograms, Shape, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, TRUNK_K,
+    build_out_programs, build_program_for_rows, build_programs, build_programs_for_families,
+    build_rowmajor_programs_for_families, Family, FamilyMask, NpuPrograms, Shape, FLASH_NEXT,
+    MOE_35B, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, TRUNK_K,
 };
 use hipfire_runtime::coproc::EpilogueContract;
 
@@ -116,7 +117,7 @@ fn check(progs: &NpuPrograms, rows_requested: usize, selected: FamilyMask, what:
 
 #[test]
 fn full_mask_published_panel_counts() {
-    let progs = build_programs(EpilogueContract::Bf16Direct, 1).unwrap();
+    let progs = build_programs(&FLASH_NEXT, EpilogueContract::Bf16Direct, 1).unwrap();
     // GdnIn qkv|z|a|b = 10240+6144+48+48 = 16480 cols, QsaIn q|k|v|idx = 12288+512+512+640 = 13952 cols.
     let (g, q) = (progs.get(Shape::GdnIn), progs.get(Shape::QsaIn));
     assert_eq!((g.panel_count, g.padded_cols), (13, 16640));
@@ -129,7 +130,7 @@ fn rows_are_rounded_to_waves_and_sizes_follow_the_g80_bf16_layout() {
     for rows in [
         1, 2, 255, 256, 257, 511, 512, 513, 4096, 16384, 65535, 65536,
     ] {
-        let progs = build_programs(EpilogueContract::Bf16Direct, rows).unwrap();
+        let progs = build_programs(&FLASH_NEXT, EpilogueContract::Bf16Direct, rows).unwrap();
         check(&progs, rows, FamilyMask::ALL, &format!("rows {rows}"));
     }
 }
@@ -137,12 +138,12 @@ fn rows_are_rounded_to_waves_and_sizes_follow_the_g80_bf16_layout() {
 #[test]
 fn per_submit_sizes_pin_known_values() {
     // One wave: A 4 cols * 40 chunks * 4608 = 737280, B 8 * 40 * 11008 = 3522560, C 8 * 4 * 20480 = 655360.
-    let one = build_programs(EpilogueContract::Bf16Direct, 256).unwrap();
+    let one = build_programs(&FLASH_NEXT, EpilogueContract::Bf16Direct, 256).unwrap();
     for shape in Shape::ALL {
         assert_eq!(one.get(shape).arg_bytes, [737_280, 3_522_560, 655_360]);
     }
     // 256 waves: A and C scale with the waves, B does not.
-    let max = build_programs(EpilogueContract::Bf16Direct, 65536).unwrap();
+    let max = build_programs(&FLASH_NEXT, EpilogueContract::Bf16Direct, 65536).unwrap();
     for shape in Shape::ALL {
         let p = max.get(shape);
         assert_eq!(p.arg_bytes, [737_280 * 256, 3_522_560, 655_360 * 256]);
@@ -153,22 +154,25 @@ fn per_submit_sizes_pin_known_values() {
 #[test]
 fn rows_outside_one_to_65536_are_rejected_without_building() {
     for rows in [0, 65537, 65792, usize::MAX] {
-        let err = build_programs(EpilogueContract::Bf16Direct, rows).unwrap_err();
+        let err = build_programs(&FLASH_NEXT, EpilogueContract::Bf16Direct, rows).unwrap_err();
         assert!(
             err.contains(&rows.to_string()) && err.contains("65536"),
             "rows {rows}: {err}"
         );
-        assert!(
-            build_programs_for_families(EpilogueContract::Bf16Direct, rows, FamilyMask::ALL)
-                .is_err()
-        );
+        assert!(build_programs_for_families(
+            &FLASH_NEXT,
+            EpilogueContract::Bf16Direct,
+            rows,
+            FamilyMask::ALL
+        )
+        .is_err());
     }
 }
 
 #[test]
 fn bf16_direct_builds_with_sidecar_byte_totals() {
     for rows in [1, 4096, 65536] {
-        let progs = build_programs(EpilogueContract::Bf16Direct, rows).unwrap();
+        let progs = build_programs(&FLASH_NEXT, EpilogueContract::Bf16Direct, rows).unwrap();
         let waves = rows.div_ceil(256);
         for shape in Shape::ALL {
             let p = progs.get(shape);
@@ -185,12 +189,15 @@ fn bf16_direct_builds_with_sidecar_byte_totals() {
             assert_eq!(p.host_bytes_read, (sizes[0] + sizes[1]) as u64);
             assert_eq!(p.host_bytes_written, sizes[2] as u64);
         }
-        assert!(
-            build_programs_for_families(EpilogueContract::Bf16Direct, rows, FamilyMask::GDN)
-                .is_ok()
-        );
+        assert!(build_programs_for_families(
+            &FLASH_NEXT,
+            EpilogueContract::Bf16Direct,
+            rows,
+            FamilyMask::GDN
+        )
+        .is_ok());
     }
-    assert!(build_programs(EpilogueContract::Bf16Direct, 0).is_err());
+    assert!(build_programs(&FLASH_NEXT, EpilogueContract::Bf16Direct, 0).is_err());
 }
 
 #[test]
@@ -211,7 +218,9 @@ fn masked_programs_follow_the_column_map_panel_counts() {
     ];
     for (name, m) in masks {
         for rows in [1, 300] {
-            let progs = build_programs_for_families(EpilogueContract::Bf16Direct, rows, m).unwrap();
+            let progs =
+                build_programs_for_families(&FLASH_NEXT, EpilogueContract::Bf16Direct, rows, m)
+                    .unwrap();
             check(&progs, rows, m, name);
             for shape in Shape::ALL {
                 let map = shape.column_map(m);
@@ -230,8 +239,13 @@ fn masked_programs_follow_the_column_map_panel_counts() {
         }
     }
     // Hand-checked values independent of Family::cols().
-    let p = build_programs_for_families(EpilogueContract::Bf16Direct, 256, mask(&[GdnA, GdnB]))
-        .unwrap();
+    let p = build_programs_for_families(
+        &FLASH_NEXT,
+        EpilogueContract::Bf16Direct,
+        256,
+        mask(&[GdnA, GdnB]),
+    )
+    .unwrap();
     assert_eq!(
         (
             p.get(Shape::GdnIn).panel_count,
@@ -246,8 +260,13 @@ fn masked_programs_follow_the_column_map_panel_counts() {
         ),
         (0, 0)
     );
-    let p =
-        build_programs_for_families(EpilogueContract::Bf16Direct, 256, mask(&[QsaIdx])).unwrap();
+    let p = build_programs_for_families(
+        &FLASH_NEXT,
+        EpilogueContract::Bf16Direct,
+        256,
+        mask(&[QsaIdx]),
+    )
+    .unwrap();
     assert_eq!(
         (
             p.get(Shape::GdnIn).panel_count,
@@ -255,10 +274,21 @@ fn masked_programs_follow_the_column_map_panel_counts() {
         ),
         (0, 1)
     );
-    let p =
-        build_programs_for_families(EpilogueContract::Bf16Direct, 256, mask(&[GdnQkv])).unwrap();
+    let p = build_programs_for_families(
+        &FLASH_NEXT,
+        EpilogueContract::Bf16Direct,
+        256,
+        mask(&[GdnQkv]),
+    )
+    .unwrap();
     assert_eq!(p.get(Shape::GdnIn).panel_count, 8);
-    let p = build_programs_for_families(EpilogueContract::Bf16Direct, 256, mask(&[QsaQ])).unwrap();
+    let p = build_programs_for_families(
+        &FLASH_NEXT,
+        EpilogueContract::Bf16Direct,
+        256,
+        mask(&[QsaQ]),
+    )
+    .unwrap();
     assert_eq!(p.get(Shape::QsaIn).panel_count, 10);
     // A zero-panel shape still carries the (mask-independent) design and sizes of its row block.
     assert_eq!(p.get(Shape::GdnIn).arg_bytes, [737_280, 3_522_560, 655_360]);
@@ -266,16 +296,26 @@ fn masked_programs_follow_the_column_map_panel_counts() {
 
 #[test]
 fn empty_mask_is_rejected() {
-    let err = build_programs_for_families(EpilogueContract::Bf16Direct, 256, FamilyMask::NONE)
-        .unwrap_err();
+    let err = build_programs_for_families(
+        &FLASH_NEXT,
+        EpilogueContract::Bf16Direct,
+        256,
+        FamilyMask::NONE,
+    )
+    .unwrap_err();
     assert!(err.contains("no families"), "{err}");
 }
 
 #[test]
 fn full_build_is_the_all_families_masked_build() {
-    let a = build_programs(EpilogueContract::Bf16Direct, 1000).unwrap();
-    let b =
-        build_programs_for_families(EpilogueContract::Bf16Direct, 1000, FamilyMask::ALL).unwrap();
+    let a = build_programs(&FLASH_NEXT, EpilogueContract::Bf16Direct, 1000).unwrap();
+    let b = build_programs_for_families(
+        &FLASH_NEXT,
+        EpilogueContract::Bf16Direct,
+        1000,
+        FamilyMask::ALL,
+    )
+    .unwrap();
     assert_eq!(a.rows_max, b.rows_max);
     for shape in Shape::ALL {
         let (x, y) = (a.get(shape), b.get(shape));
@@ -288,6 +328,29 @@ fn full_build_is_the_all_families_masked_build() {
             (&y.design.pdi, &y.design.insts),
             "deterministic bytes"
         );
+    }
+}
+
+#[test]
+fn moe_35b_programs_use_k2048_and_compact_geometry_pitches() {
+    let native =
+        build_programs_for_families(&MOE_35B, EpilogueContract::Bf16Direct, 256, FamilyMask::ALL)
+            .unwrap();
+    let rowmajor = build_rowmajor_programs_for_families(&MOE_35B, 256, FamilyMask::ALL).unwrap();
+    for (shape, panels, pitch) in [(Shape::GdnIn, 10, 12800), (Shape::QsaIn, 8, 10240)] {
+        let p = native.get(shape);
+        assert_eq!(p.k, 2048);
+        assert_eq!((p.panel_count, p.padded_cols), (panels, pitch));
+        assert_eq!(p.arg_bytes, [589_824, 2_818_048, 655_360]);
+
+        let p = rowmajor.get(shape);
+        assert_eq!(p.k, 2048);
+        assert_eq!((p.panel_count, p.padded_cols), (panels, pitch));
+        assert_eq!((p.arg_bytes[0], p.arg_bytes[1]), (589_824, 2_818_048));
+        assert_eq!(p.arg_bytes[2], 256 * pitch * 2);
+
+        let (pdi, txn) = build_program_for_rows(&MOE_35B, shape, pitch, 256).unwrap();
+        assert_eq!((pdi, txn), (p.design.pdi.clone(), p.design.insts.clone()));
     }
 }
 
@@ -330,7 +393,7 @@ fn out_programs_are_k6144_n512_with_their_own_pdi() {
         );
     }
     let out = build_out_programs(512).unwrap();
-    let input = build_programs(EpilogueContract::Bf16Direct, 512).unwrap();
+    let input = build_programs(&FLASH_NEXT, EpilogueContract::Bf16Direct, 512).unwrap();
     assert_ne!(
         out.get(Shape::GdnOut).design.pdi,
         input.get(Shape::GdnIn).design.pdi,

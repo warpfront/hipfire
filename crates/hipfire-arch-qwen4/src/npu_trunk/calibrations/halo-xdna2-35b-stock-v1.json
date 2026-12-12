@@ -1,0 +1,75 @@
+{
+  "schema_version": 4,
+  "margin": 0.0,
+  "key": {
+    "device": {
+      "arch": "gfx1151",
+      "pci_bdf": "0000:c5:00.0",
+      "npu_fw_version": "1.1.2.65"
+    },
+    "build": "hipfire-0.4.2:npu-trunk-bf16-rowmajor-v1",
+    "kernel": {
+      "uname_release": "7.3.1-cachyos-lto"
+    },
+    "epilogue": "bf16",
+    "trunk_route": "stock",
+    "model_trunk_index_sha256": "424ffd24d19383fb8300c24dbdcbefb0acd783900e2e7d9d0d28061a80e98794"
+  },
+  "gpu": {
+    "trunk_in_ms_per_8192": {
+      "qkv": 723.41,
+      "zab": 424.96,
+      "q": 241.14,
+      "kvidx": 73.31
+    },
+    "uniform_per_layer_ms": 81.978,
+    "gdn_core_per_layer_ms": 6.73,
+    "qsa_per_layer_ms": 43.74,
+    "qsa_growth_per_layer_ms_per_8192_prefix": 16.132,
+    "fixed_per_chunk_ms": 0.0,
+    "boundary_tax_ms": 320.0,
+    "min_bank_rows": 2048
+  },
+  "families": {
+    "qkv": {
+      "layer": "gdn",
+      "cols": 8192,
+      "out_dtype": "bf16"
+    },
+    "zab": {
+      "layer": "gdn",
+      "cols": 4160,
+      "out_dtype": "f32"
+    },
+    "q": {
+      "layer": "qsa",
+      "cols": 8192,
+      "out_dtype": "f32"
+    },
+    "kvidx": {
+      "layer": "qsa",
+      "cols": 1664,
+      "out_dtype": "f32"
+    }
+  },
+  "glue": {
+    "pack_ms_8192": 1.259,
+    "visit_ms_8192": 0.199,
+    "sync_ms": 4.66,
+    "consume_mode": "direct",
+    "consume_ms_per_col_8192": {
+      "bf16": 0.0,
+      "f32": 0.0
+    }
+  },
+  "npu": {
+    "tops_corun": 9.92,
+    "bytes_per_kop": 0.895,
+    "epilogue": "bf16",
+    "panel_cols": 1280
+  },
+  "contention": {
+    "alpha_overlap": 1.011,
+    "model": "HIPF-1104 rocprofv3 p16k off vs on (one 8192+7887 pair, head e0511dd5d): 55 common GPU kernels +34.9 ms over 3195 ms of NPU chains = (alpha-1) x sum min(G_other, N_this); NPU chain fit (240 chains, trace-on): 4.66 ms + ops / 9.92 TOPS"
+  }
+}

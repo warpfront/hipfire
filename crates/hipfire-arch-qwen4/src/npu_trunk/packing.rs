@@ -2,15 +2,15 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! CPU weight preparation: MQ6G256V2 trunk matrices → W8 codes + per-row scales → the
+//! CPU weight preparation: MQ6G256V2 or Q8_0 trunk matrices → W8 codes + per-row scales → the
 //! G80 `B` stream the NPU reads (INTERFACES.md §0 and §1).
 //!
 //! # Numerics (bit-exact with the lab `npu_a8emu_wprep_w8`)
 //!
 //! Per output row `n` of a `[N][K]` matrix:
 //!
-//! * `w[k] = (q as f32) * f32(s_h) + f32(z_h)`: a separate multiply then add (Rust never
-//!   fuses), `h` the half of the 256-group;
+//! * MQ6G256V2 decodes `w[k] = (q as f32) * f32(s_h) + f32(z_h)` with separate multiply and add;
+//!   Q8_0 decodes `w[k] = (q as f32) * f32(s_h)` with a separate multiply;
 //! * `absmax = max |w|` (NaN-ignoring `max`, like `fmaxf`), `ws = ((absmax as f64) / 127.0) as f32`;
 //! * `w8 = clamp(round_ties_even(w / ws), -127, 127)` with an `f32` division; `ws == 0` gives
 //!   all-zero codes.
@@ -32,20 +32,25 @@ use peacemaker_npu::kernels::gemm_g80_n512::design_g80_n512;
 use peacemaker_npu::kernels::{gemm_g80::pack_b_bf16, w8a8_epi::w8_direct_row};
 
 use super::shapes::{
-    ColumnMap, Family, FamilyMask, Shape, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, TRUNK_K,
+    ColumnMap, Family, FamilyMask, Shape, TrunkGeometry, OUT_COLS, OUT_K, OUT_PANEL_COLS,
+    PANEL_COLS, TRUNK_K,
 };
 use hipfire_runtime::coproc::EpilogueContract;
+use rdna_compute::DType;
 
 /// K covered by one MQ6G256V2 group.
 pub const GROUP_K: usize = 256;
 /// Bytes of one MQ6G256V2 group: four f16 header words and 192 payload bytes.
 pub const GROUP_BYTES: usize = 200;
+const Q8_0_BLOCK_K: usize = 32;
+const Q8_0_BLOCK_BYTES: usize = 34;
 
-/// One MQ6G256V2 projection matrix `[m][k]` of a layer.
+/// One stock trunk projection matrix `[m][k]` in the geometry's source dtype.
 #[derive(Clone, Copy, Debug)]
 pub struct MatrixRef<'a> {
     pub family: Family,
-    pub mq6: &'a [u8],
+    pub data: &'a [u8],
+    pub dtype: DType,
     pub m: usize,
     pub k: usize,
 }
@@ -60,7 +65,7 @@ pub struct LayerTrunkRefs<'a> {
 /// One layer's fused `B`: the G80-packed panels, the padded per-column scales and the column map.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackedB {
-    /// `map.panel_count()` panels, each in peacemaker-npu G80 `pack_b` layout for `K = 2560`, `N = 1280`.
+    /// `map.panel_count()` panels, each in peacemaker-npu G80 `pack_b` layout for the selected geometry K and N = 1280.
     pub panels: Vec<Vec<u8>>,
     /// Per fused column row scale `ws_n`, zero padded to `map.padded_cols()`.
     pub ws: Vec<f32>,
@@ -103,7 +108,26 @@ const fn row_bytes(k: usize) -> usize {
     k / GROUP_K * GROUP_BYTES
 }
 
-/// `w[k] = (q as f32) * f32(s_h) + f32(z_h)` for one row.
+fn source_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
+    match dtype {
+        DType::MQ6G256V2 if k > 0 && k % GROUP_K == 0 => Ok(row_bytes(k)),
+        DType::Q8_0 if k > 0 && k % Q8_0_BLOCK_K == 0 => Ok(k / Q8_0_BLOCK_K * Q8_0_BLOCK_BYTES),
+        DType::MQ6G256V2 => Err(format!(
+            "MQ6G256V2 requires K divisible by {GROUP_K}, got {k}"
+        )),
+        DType::Q8_0 => Err(format!(
+            "Q8_0 requires K divisible by {Q8_0_BLOCK_K}, got {k}"
+        )),
+        other => Err(format!("unsupported NPU trunk source dtype {other:?}")),
+    }
+}
+
+pub(crate) fn source_bytes(dtype: DType, m: usize, k: usize) -> Result<usize, String> {
+    m.checked_mul(source_row_bytes(dtype, k)?)
+        .ok_or_else(|| format!("{m}x{k} {dtype:?} source extent overflows"))
+}
+
+/// `w[k] = (q as f32) * f32(s_h) + f32(z_h)` for one MQ6 row.
 fn decode_row(row: &[u8], out: &mut [f32]) {
     debug_assert_eq!(row.len() / GROUP_BYTES * GROUP_K, out.len());
     for (group, dst) in row
@@ -130,18 +154,41 @@ fn decode_row(row: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Decode one Q8_0 row: each block is a little-endian f16 scale followed by 32 signed bytes.
+fn decode_q8_0_row(row: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(row.len() / Q8_0_BLOCK_BYTES * Q8_0_BLOCK_K, out.len());
+    for (block, dst) in row
+        .chunks_exact(Q8_0_BLOCK_BYTES)
+        .zip(out.chunks_exact_mut(Q8_0_BLOCK_K))
+    {
+        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for (dst, &code) in dst.iter_mut().zip(&block[2..]) {
+            *dst = (code as i8 as f32) * scale;
+        }
+    }
+}
+
+fn decode_source_row(dtype: DType, row: &[u8], out: &mut [f32]) {
+    match dtype {
+        DType::MQ6G256V2 => decode_row(row, out),
+        DType::Q8_0 => decode_q8_0_row(row, out),
+        _ => unreachable!("source dtype was validated"),
+    }
+}
+
 /// Quantize one row to W8 codes; `w` is a `k`-float scratch. Returns `ws`.
 fn quantize_row(row: &[u8], w: &mut [f32], out: &mut [i8]) -> f32 {
-    quantize_scaled_row(row, w, out, false).0
+    quantize_scaled_row(DType::MQ6G256V2, row, w, out, false).0
 }
 
 fn quantize_scaled_row(
+    dtype: DType,
     row: &[u8],
     w: &mut [f32],
     out: &mut [i8],
     direct: bool,
 ) -> (f32, (u16, i16)) {
-    decode_row(row, w);
+    decode_source_row(dtype, row, w);
     if direct {
         return w8_direct_row(w, out);
     }
@@ -151,62 +198,72 @@ fn quantize_scaled_row(
         out.fill(0);
     } else {
         for (o, &x) in out.iter_mut().zip(w.iter()) {
-            // Saturating, NaN-to-zero float→int like the device conversion, then clamp.
             *o = ((x / ws).round_ties_even() as i32).clamp(-127, 127) as i8;
         }
     }
     (ws, (0, 0))
 }
 
-/// W8 codes `[m][k]` row-major and per-row scales of an MQ6G256V2 matrix.
-///
-/// # Panics
-/// If `k` is zero or not a multiple of 256, or `mq6.len() != m * k / 256 * 200`. `m == 0` is
-/// permitted (empty results). The shape and trunk packers validate before calling this.
-pub fn pack_matrix(mq6: &[u8], m: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
-    assert!(
-        k > 0 && k % GROUP_K == 0,
-        "k must be a positive multiple of {GROUP_K}, got {k}"
-    );
-    let rb = row_bytes(k);
-    assert_eq!(
-        Some(mq6.len()),
-        m.checked_mul(rb),
-        "mq6 must be m*k/{GROUP_K}*{GROUP_BYTES} = {m}*{rb} bytes"
-    );
+/// W8 codes `[m][k]` row-major and per-row scales for a supported source dtype.
+pub fn pack_matrix(
+    source: &[u8],
+    dtype: DType,
+    m: usize,
+    k: usize,
+) -> Result<(Vec<i8>, Vec<f32>), String> {
+    let rb = source_row_bytes(dtype, k)?;
+    let want = source_bytes(dtype, m, k)?;
+    if source.len() != want {
+        return Err(format!(
+            "expected {want} {dtype:?} bytes for {m}x{k}, got {}",
+            source.len()
+        ));
+    }
     let mut w8 = vec![0i8; m * k];
     let mut ws = Vec::with_capacity(m);
     let mut w = vec![0.0f32; k];
-    for (row, out) in mq6.chunks_exact(rb).zip(w8.chunks_exact_mut(k)) {
-        ws.push(quantize_row(row, &mut w, out));
+    match dtype {
+        DType::MQ6G256V2 => {
+            for (row, out) in source.chunks_exact(rb).zip(w8.chunks_exact_mut(k)) {
+                ws.push(quantize_row(row, &mut w, out));
+            }
+        }
+        DType::Q8_0 => {
+            for (row, out) in source.chunks_exact(rb).zip(w8.chunks_exact_mut(k)) {
+                ws.push(quantize_scaled_row(dtype, row, &mut w, out, true).0);
+            }
+        }
+        _ => unreachable!("source dtype was validated"),
     }
-    (w8, ws)
+    Ok((w8, ws))
 }
 
 /// Row-major direct-BF16 GPU twin of the resident panel quantizer.
-pub(crate) fn pack_matrix_direct(mq6: &[u8], m: usize, k: usize, output: &mut [u8]) {
-    assert_eq!(k, TRUNK_K);
-    assert_eq!(mq6.len(), m * row_bytes(k));
+pub(crate) fn pack_matrix_direct(
+    source: &[u8],
+    dtype: DType,
+    m: usize,
+    k: usize,
+    output: &mut [u8],
+) {
+    let rb = source_row_bytes(dtype, k).expect("validated trunk source dtype and K");
+    assert_eq!(
+        source.len(),
+        source_bytes(dtype, m, k).expect("validated trunk extent")
+    );
     assert_eq!(output.len(), m * k);
-    // i8/u8 have identical size/alignment and every bit pattern is valid.
+    // The supported geometries use K<=2560; one stack row avoids a per-matrix heap scratch.
+    assert!(k <= TRUNK_K);
     let codes =
         unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<i8>(), output.len()) };
     let mut row = [0.0; TRUNK_K];
-    for (raw, dst) in mq6
-        .chunks_exact(row_bytes(k))
-        .zip(codes.chunks_exact_mut(k))
-    {
-        quantize_scaled_row(raw, &mut row, dst, true);
+    for (raw, dst) in source.chunks_exact(rb).zip(codes.chunks_exact_mut(k)) {
+        quantize_scaled_row(dtype, raw, &mut row[..k], dst, true);
     }
 }
-
-/// Validate `matrices` against `shape`/`families` and return the selected ones in fused order.
-///
-/// Every present entry must belong to the shape and appear strictly in fused order (so no
-/// duplicates). Unselected entries may be absent and are not otherwise inspected; each
-/// selected family must appear exactly once with its full row count, `K = 2560` and the exact
-/// MQ6G256V2 byte length.
+/// Validate `matrices` against the selected geometry and return selected entries in fused order.
 fn select<'m, 'a>(
+    geometry: &TrunkGeometry,
     shape: Shape,
     matrices: &'m [MatrixRef<'a>],
     families: FamilyMask,
@@ -237,23 +294,30 @@ fn select<'m, 'a>(
         let Some(mat) = matrices.iter().find(|m| m.family == family) else {
             return Err(format!("missing selected {family} in shape {shape}"));
         };
-        if mat.m != family.cols() {
+        let cols = geometry.cols(family);
+        if mat.m != cols {
+            return Err(format!("{family}: expected {cols} rows, got {}", mat.m));
+        }
+        if mat.k != geometry.k {
             return Err(format!(
-                "{family}: expected {} rows, got {}",
-                family.cols(),
-                mat.m
+                "{family}: expected K {}, got {}",
+                geometry.k, mat.k
             ));
         }
-        if mat.k != TRUNK_K {
-            return Err(format!("{family}: expected K {TRUNK_K}, got {}", mat.k));
-        }
-        let want = mat.m * row_bytes(mat.k);
-        if mat.mq6.len() != want {
+        if mat.dtype != geometry.source_dtype {
             return Err(format!(
-                "{family}: expected {want} MQ6G256V2 bytes for {}x{}, got {}",
+                "{family}: expected {:?}, got {:?}",
+                geometry.source_dtype, mat.dtype
+            ));
+        }
+        let want = source_bytes(mat.dtype, mat.m, mat.k)?;
+        if mat.data.len() != want {
+            return Err(format!(
+                "{family}: expected {want} {:?} bytes for {}x{}, got {}",
+                mat.dtype,
                 mat.m,
                 mat.k,
-                mat.mq6.len()
+                mat.data.len()
             ));
         }
         selected.push(mat);
@@ -261,24 +325,28 @@ fn select<'m, 'a>(
     Ok(selected)
 }
 
-/// The design whose `B` packer is the canonical one: one panel (`N = 1280`), `K = 2560`, one A row, direct BF16.
-fn packing_design_with_contract(contract: EpilogueContract) -> ArrayDesign {
+/// One N1280, direct-BF16 G80 design used to pack one panel.
+fn packing_design_with_contract(contract: EpilogueContract, k: usize) -> ArrayDesign {
     match contract {
-        EpilogueContract::Bf16Direct => {
-            design_g80(1, PANEL_COLS, TRUNK_K, Epilogue::Bf16, Control::Fast)
-        }
+        EpilogueContract::Bf16Direct => design_g80(1, PANEL_COLS, k, Epilogue::Bf16, Control::Fast),
     }
 }
 
 /// Pack validated selected matrices (`selected[i]` is `map.parts[i]`).
-fn pack_validated(design: &ArrayDesign, map: ColumnMap, selected: &[&MatrixRef<'_>]) -> PackedB {
+fn pack_validated(
+    geometry: &TrunkGeometry,
+    design: &ArrayDesign,
+    map: ColumnMap,
+    selected: &[&MatrixRef<'_>],
+) -> PackedB {
+    let k = geometry.k;
     let panels = map.panel_count();
     let mut ws = vec![0.0f32; map.padded_cols()];
     let mut scales = vec![(0, 0); map.padded_cols()];
-    let mut b = vec![0i8; TRUNK_K * PANEL_COLS];
-    let mut w = vec![0.0f32; TRUNK_K];
-    let mut codes = vec![0i8; TRUNK_K];
-    let rb = row_bytes(TRUNK_K);
+    let mut b = vec![0i8; k * PANEL_COLS];
+    let mut w = vec![0.0f32; k];
+    let mut codes = vec![0i8; k];
+    let rb = source_row_bytes(geometry.source_dtype, k).expect("validated geometry");
     let mut out = Vec::with_capacity(panels);
     for p in 0..panels {
         b.fill(0);
@@ -287,8 +355,13 @@ fn pack_validated(design: &ArrayDesign, map: ColumnMap, selected: &[&MatrixRef<'
             let c0 = col0 as usize;
             for fused in c0.max(lo)..(c0 + cols as usize).min(hi) {
                 let (r, c) = (fused - c0, fused - lo);
-                let (scale, grid) =
-                    quantize_scaled_row(&mat.mq6[r * rb..(r + 1) * rb], &mut w, &mut codes, true);
+                let (scale, grid) = quantize_scaled_row(
+                    mat.dtype,
+                    &mat.data[r * rb..(r + 1) * rb],
+                    &mut w,
+                    &mut codes,
+                    true,
+                );
                 ws[fused] = scale;
                 scales[fused] = grid;
                 for (k, &v) in codes.iter().enumerate() {
@@ -306,28 +379,32 @@ fn pack_validated(design: &ArrayDesign, map: ColumnMap, selected: &[&MatrixRef<'
     }
 }
 
-/// Pack one layer's fused `B` for the families of `families` that belong to `shape`
-/// (contract [`EpilogueContract::Bf16Direct`]).
-///
-/// `matrices` are the layer's projections strictly in fused family order; unselected ones may
-/// be absent. Zero selected columns gives zero panels.
+/// Pack one layer's fused `B` for the selected source geometry.
 pub fn pack_shape(
+    geometry: &TrunkGeometry,
     shape: Shape,
     matrices: &[MatrixRef<'_>],
     families: FamilyMask,
 ) -> Result<PackedB, String> {
-    pack_shape_with_contract(EpilogueContract::Bf16Direct, shape, matrices, families)
+    pack_shape_with_contract(
+        EpilogueContract::Bf16Direct,
+        geometry,
+        shape,
+        matrices,
+        families,
+    )
 }
 
-/// [`pack_shape`] for an explicit numerical contract.
+/// Pack one layer for an explicit numerical contract and source geometry.
 pub fn pack_shape_with_contract(
     contract: EpilogueContract,
+    geometry: &TrunkGeometry,
     shape: Shape,
     matrices: &[MatrixRef<'_>],
     families: FamilyMask,
 ) -> Result<PackedB, String> {
-    let selected = select(shape, matrices, families)?;
-    let map = shape.column_map(families);
+    let selected = select(geometry, shape, matrices, families)?;
+    let map = geometry.column_map(shape, families);
     if map.panel_count() == 0 {
         return Ok(PackedB {
             panels: Vec::new(),
@@ -336,36 +413,30 @@ pub fn pack_shape_with_contract(
             map,
         });
     }
-    Ok(pack_validated(
-        &packing_design_with_contract(contract),
-        map,
-        &selected,
-    ))
+    let design = packing_design_with_contract(contract, geometry.k);
+    Ok(pack_validated(geometry, &design, map, &selected))
 }
 
-/// Pack every layer (contract [`EpilogueContract::Bf16Direct`]).
+/// Pack every layer for the selected source geometry.
 pub fn pack_trunk(
+    geometry: &TrunkGeometry,
     layers: &[LayerTrunkRefs<'_>],
     families: FamilyMask,
 ) -> Result<PackedTrunk, String> {
-    pack_trunk_with_contract(EpilogueContract::Bf16Direct, layers, families)
+    pack_trunk_with_contract(EpilogueContract::Bf16Direct, geometry, layers, families)
 }
 
-/// [`pack_trunk`] for an explicit numerical contract.
-///
-/// All layers are validated first (errors name the layer index); packing then runs on a
-/// rayon `par_iter`, one layer per job, with results placed by layer index, so the output
-/// is independent of thread count and scheduling. A layer whose shape has no selected family
-/// is `None` with an empty `ws`.
+/// Pack every layer for an explicit numerical contract and source geometry.
 pub fn pack_trunk_with_contract(
     contract: EpilogueContract,
+    geometry: &TrunkGeometry,
     layers: &[LayerTrunkRefs<'_>],
     families: FamilyMask,
 ) -> Result<PackedTrunk, String> {
-    let maps = Shape::ALL.map(|s| s.column_map(families));
+    let maps = Shape::ALL.map(|s| geometry.column_map(s, families));
     let mut jobs = Vec::new();
     for (i, layer) in layers.iter().enumerate() {
-        let selected = select(layer.shape, &layer.matrices, families)
+        let selected = select(geometry, layer.shape, &layer.matrices, families)
             .map_err(|e| format!("layer {i}: {e}"))?;
         if maps[layer.shape.index()].panel_count() > 0 {
             jobs.push((i, layer.shape, selected));
@@ -374,13 +445,13 @@ pub fn pack_trunk_with_contract(
 
     let mut packed: Vec<Option<PackedB>> = (0..layers.len()).map(|_| None).collect();
     if !jobs.is_empty() {
-        let design = packing_design_with_contract(contract);
+        let design = packing_design_with_contract(contract, geometry.k);
         let done: Vec<(usize, PackedB)> = jobs
             .par_iter()
             .map(|(i, shape, selected)| {
                 (
                     *i,
-                    pack_validated(&design, maps[shape.index()].clone(), selected),
+                    pack_validated(geometry, &design, maps[shape.index()].clone(), selected),
                 )
             })
             .collect();
@@ -452,8 +523,13 @@ fn pack_out_validated(design: &ArrayDesign, shape: Shape, mq6: &[u8]) -> PackedO
             let mut scales = Vec::with_capacity(OUT_PANEL_COLS);
             for c in 0..OUT_PANEL_COLS {
                 let row = p * OUT_PANEL_COLS + c;
-                let (scale, grid) =
-                    quantize_scaled_row(&mq6[row * rb..(row + 1) * rb], &mut w, &mut codes, true);
+                let (scale, grid) = quantize_scaled_row(
+                    DType::MQ6G256V2,
+                    &mq6[row * rb..(row + 1) * rb],
+                    &mut w,
+                    &mut codes,
+                    true,
+                );
                 ws.push(scale);
                 scales.push(grid);
                 for (k, &v) in codes.iter().enumerate() {
@@ -502,6 +578,7 @@ pub fn pack_out_layers(layers: &[(Shape, &[u8])]) -> Result<Vec<PackedOut>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::npu_trunk::shapes::FLASH_NEXT;
 
     // ---- synthetic MQ6G256V2 data -------------------------------------------------------
 
@@ -602,7 +679,8 @@ mod tests {
     fn mref(family: Family, mq6: &[u8]) -> MatrixRef<'_> {
         MatrixRef {
             family,
-            mq6,
+            data: mq6,
+            dtype: DType::MQ6G256V2,
             m: family.cols(),
             k: TRUNK_K,
         }
@@ -631,7 +709,7 @@ mod tests {
     fn pack_matrix_matches_independent_reference() {
         let m = 7;
         let mq6 = synth(m, 11);
-        let (w8, ws) = pack_matrix(&mq6, m, TRUNK_K);
+        let (w8, ws) = pack_matrix(&mq6, DType::MQ6G256V2, m, TRUNK_K).unwrap();
         assert_eq!((w8.len(), ws.len()), (m * TRUNK_K, m));
         for n in 0..m {
             let (codes, want_ws) =
@@ -657,7 +735,7 @@ mod tests {
         }
         codes[255] = 63;
         let g = encode_group([0x3C00, 0x0000, 0x3C00, 0x5400], &codes);
-        let (w8, ws) = pack_matrix(&g, 1, GROUP_K);
+        let (w8, ws) = pack_matrix(&g, DType::MQ6G256V2, 1, GROUP_K).unwrap();
         assert_eq!(ws, vec![1.0]);
         for j in 0..256 {
             let want = codes[j] as i8 + if j >= 128 { 64 } else { 0 };
@@ -680,7 +758,7 @@ mod tests {
         let r0 = encode_group([0x3800, 0x0000, 0x3C00, 0x5400], &c0);
         let r1 = encode_group([0x3800, 0xC000, 0x3C00, 0x5400], &c1);
         let mq6: Vec<u8> = r0.iter().chain(r1.iter()).copied().collect();
-        let (w8, ws) = pack_matrix(&mq6, 2, GROUP_K);
+        let (w8, ws) = pack_matrix(&mq6, DType::MQ6G256V2, 2, GROUP_K).unwrap();
         assert_eq!(ws, vec![1.0, 1.0]);
         assert_eq!(&w8[..9], &[0, 0, 1, 2, 2, 2, 3, 4, 4]);
         assert_eq!(&w8[256..265], &[-2, -2, -1, 0, 0, 0, 1, 2, 2]);
@@ -694,7 +772,7 @@ mod tests {
         let mut codes = [0u8; 256];
         codes[63] = 63;
         let g = encode_group([0x3C00, 0xBC00, 0x3800, 0x0000], &codes);
-        let (w8, ws) = pack_matrix(&g, 1, GROUP_K);
+        let (w8, ws) = pack_matrix(&g, DType::MQ6G256V2, 1, GROUP_K).unwrap();
         let want = ((62.0f32 as f64) / 127.0) as f32;
         assert_eq!(ws[0].to_bits(), want.to_bits());
         assert_eq!(w8[63], 127);
@@ -704,19 +782,19 @@ mod tests {
     #[test]
     fn pack_matrix_zero_row_has_zero_scale_and_codes() {
         let g = encode_group([0, 0, 0, 0], &[7u8; 256]);
-        let (w8, ws) = pack_matrix(&g, 1, GROUP_K);
+        let (w8, ws) = pack_matrix(&g, DType::MQ6G256V2, 1, GROUP_K).unwrap();
         assert_eq!(ws, vec![0.0]);
         assert!(w8.iter().all(|&c| c == 0));
     }
 
     #[test]
     fn pack_matrix_empty_and_invalid_arguments() {
-        let (w8, ws) = pack_matrix(&[], 0, TRUNK_K);
+        let (w8, ws) = pack_matrix(&[], DType::MQ6G256V2, 0, TRUNK_K).unwrap();
         assert!(w8.is_empty() && ws.is_empty());
-        assert!(std::panic::catch_unwind(|| pack_matrix(&[0; 200], 1, 128)).is_err());
-        assert!(std::panic::catch_unwind(|| pack_matrix(&[], 0, 0)).is_err());
-        assert!(std::panic::catch_unwind(|| pack_matrix(&[0; 199], 1, 256)).is_err());
-        assert!(std::panic::catch_unwind(|| pack_matrix(&[0; 200], 2, 256)).is_err());
+        assert!(pack_matrix(&[0; 200], DType::MQ6G256V2, 1, 128).is_err());
+        assert!(pack_matrix(&[], DType::MQ6G256V2, 0, 0).is_err());
+        assert!(pack_matrix(&[0; 199], DType::MQ6G256V2, 1, 256).is_err());
+        assert!(pack_matrix(&[0; 200], DType::MQ6G256V2, 2, 256).is_err());
     }
 
     // ---- shape packing ------------------------------------------------------------------
@@ -730,14 +808,19 @@ mod tests {
         let mut rows: Vec<(Vec<i8>, f32, (u16, i16))> = Vec::new();
         for &(f, mq6) in mats {
             for r in 0..f.cols() {
-                let (ws, grid) =
-                    quantize_scaled_row(&mq6[r * rb..(r + 1) * rb], &mut w, &mut codes, true);
+                let (ws, grid) = quantize_scaled_row(
+                    DType::MQ6G256V2,
+                    &mq6[r * rb..(r + 1) * rb],
+                    &mut w,
+                    &mut codes,
+                    true,
+                );
                 rows.push((codes.clone(), ws, grid));
             }
         }
         let panels = rows.len().div_ceil(PANEL_COLS);
         let mut ws = vec![0.0f32; panels * PANEL_COLS];
-        let design = packing_design_with_contract(EpilogueContract::Bf16Direct);
+        let design = packing_design_with_contract(EpilogueContract::Bf16Direct, TRUNK_K);
         let mut out = Vec::new();
         for p in 0..panels {
             let mut b = vec![0i8; TRUNK_K * PANEL_COLS];
@@ -762,12 +845,12 @@ mod tests {
         let (a, b) = (synth(48, 1), synth(48, 2));
         let mats = [mref(Family::GdnA, &a), mref(Family::GdnB, &b)];
         let mask = Family::GdnA | Family::GdnB;
-        let packed = pack_shape(Shape::GdnIn, &mats, mask).unwrap();
+        let packed = pack_shape(&FLASH_NEXT, Shape::GdnIn, &mats, mask).unwrap();
         assert_eq!(packed.map, Shape::GdnIn.column_map(mask));
         assert_eq!(packed.panels.len(), 1);
         assert_eq!(
             packed.panels[0].len(),
-            packing_design_with_contract(EpilogueContract::Bf16Direct).args[1].bytes
+            packing_design_with_contract(EpilogueContract::Bf16Direct, TRUNK_K).args[1].bytes
         );
         assert_eq!(packed.ws.len(), PANEL_COLS);
         assert!(packed.ws[96..].iter().all(|&s| s == 0.0));
@@ -787,7 +870,8 @@ mod tests {
         let (k, v, idx) = (synth(512, 3), synth(512, 4), synth(640, 5));
         let placeholder = MatrixRef {
             family: Family::QsaQ,
-            mq6: &[],
+            data: &[],
+            dtype: DType::MQ6G256V2,
             m: 0,
             k: 0,
         };
@@ -798,7 +882,7 @@ mod tests {
             mref(Family::QsaIdx, &idx),
         ];
         let mask = Family::QsaK | Family::QsaV | Family::QsaIdx;
-        let packed = pack_shape(Shape::QsaIn, &mats, mask).unwrap();
+        let packed = pack_shape(&FLASH_NEXT, Shape::QsaIn, &mats, mask).unwrap();
         assert_eq!(packed.panels.len(), 2);
         assert_eq!(packed.ws.len(), 2 * PANEL_COLS);
         assert!(packed.ws[1664..].iter().all(|&s| s == 0.0));
@@ -813,7 +897,7 @@ mod tests {
             ws.iter().map(|s| s.to_bits()).collect::<Vec<_>>()
         );
         // The same selection without the placeholder is identical.
-        let again = pack_shape(Shape::QsaIn, &mats[1..], mask).unwrap();
+        let again = pack_shape(&FLASH_NEXT, Shape::QsaIn, &mats[1..], mask).unwrap();
         assert_eq!(again, packed);
     }
 
@@ -821,10 +905,16 @@ mod tests {
     fn pack_shape_empty_selection_has_zero_panels() {
         let a = synth(48, 6);
         // Other-shape bits are ignored; present-but-unselected matrices are not packed.
-        let packed = pack_shape(Shape::GdnIn, &[mref(Family::GdnA, &a)], FamilyMask::QSA).unwrap();
+        let packed = pack_shape(
+            &FLASH_NEXT,
+            Shape::GdnIn,
+            &[mref(Family::GdnA, &a)],
+            FamilyMask::QSA,
+        )
+        .unwrap();
         assert!(packed.panels.is_empty() && packed.ws.is_empty());
         assert_eq!(packed.map, ColumnMap::default());
-        let packed = pack_shape(Shape::QsaIn, &[], FamilyMask::NONE).unwrap();
+        let packed = pack_shape(&FLASH_NEXT, Shape::QsaIn, &[], FamilyMask::NONE).unwrap();
         assert!(packed.panels.is_empty());
     }
 
@@ -834,7 +924,8 @@ mod tests {
         let mask = Family::GdnA | Family::GdnB;
         let ok_a = mref(Family::GdnA, &a);
         let ok_b = mref(Family::GdnB, &b);
-        let err = |mats: &[MatrixRef<'_>]| pack_shape(Shape::GdnIn, mats, mask).unwrap_err();
+        let err =
+            |mats: &[MatrixRef<'_>]| pack_shape(&FLASH_NEXT, Shape::GdnIn, mats, mask).unwrap_err();
 
         let e = err(&[ok_a]);
         assert!(e.contains("missing") && e.contains("gdn_b"), "{e}");
@@ -852,14 +943,20 @@ mod tests {
         assert!(e.contains("K 2560"), "{e}");
         let e = err(&[
             MatrixRef {
-                mq6: &a[..a.len() - 1],
+                data: &a[..a.len() - 1],
                 ..ok_a
             },
             ok_b,
         ]);
         assert!(e.contains("bytes"), "{e}");
         // Order is enforced even when the offender is unselected.
-        let e = pack_shape(Shape::GdnIn, &[ok_b, ok_a], Family::GdnA.into()).unwrap_err();
+        let e = pack_shape(
+            &FLASH_NEXT,
+            Shape::GdnIn,
+            &[ok_b, ok_a],
+            Family::GdnA.into(),
+        )
+        .unwrap_err();
         assert!(e.contains("out of order"), "{e}");
     }
 
@@ -868,21 +965,32 @@ mod tests {
         let bad = [mref(Family::GdnB, &[])];
         let err = pack_shape_with_contract(
             EpilogueContract::Bf16Direct,
+            &FLASH_NEXT,
             Shape::GdnIn,
             &bad,
             FamilyMask::ALL,
         )
         .unwrap_err();
         assert!(err.contains("missing") || err.contains("expected"), "{err}");
-        let empty =
-            pack_trunk_with_contract(EpilogueContract::Bf16Direct, &[], FamilyMask::NONE).unwrap();
+        let empty = pack_trunk_with_contract(
+            EpilogueContract::Bf16Direct,
+            &FLASH_NEXT,
+            &[],
+            FamilyMask::NONE,
+        )
+        .unwrap();
         assert!(empty.per_layer.is_empty());
         let layers = [LayerTrunkRefs {
             shape: Shape::GdnIn,
             matrices: bad.to_vec(),
         }];
-        let err = pack_trunk_with_contract(EpilogueContract::Bf16Direct, &layers, FamilyMask::ALL)
-            .unwrap_err();
+        let err = pack_trunk_with_contract(
+            EpilogueContract::Bf16Direct,
+            &FLASH_NEXT,
+            &layers,
+            FamilyMask::ALL,
+        )
+        .unwrap_err();
         assert!(err.starts_with("layer 0:"), "{err}");
     }
 
@@ -894,6 +1002,7 @@ mod tests {
         let mat = mref(Family::GdnA, &mq6);
         let packed = pack_shape_with_contract(
             EpilogueContract::Bf16Direct,
+            &FLASH_NEXT,
             Shape::GdnIn,
             &[mat],
             Family::GdnA.into(),
@@ -940,7 +1049,7 @@ mod tests {
             }
         }
         assert_eq!(packed.scales, expected_scales);
-        let design = packing_design_with_contract(EpilogueContract::Bf16Direct);
+        let design = packing_design_with_contract(EpilogueContract::Bf16Direct, TRUNK_K);
         assert_eq!(packed.panels[0], pack_b_bf16(&design, &b, &expected_scales));
         assert_eq!(packed.ws[0], 0.0);
     }
@@ -966,12 +1075,12 @@ mod tests {
                 matrices: vec![mref(Family::GdnA, &data[2]), mref(Family::GdnB, &data[3])],
             },
         ];
-        let trunk = pack_trunk(&layers, mask).unwrap();
+        let trunk = pack_trunk(&FLASH_NEXT, &layers, mask).unwrap();
         assert_eq!(trunk.per_layer.len(), 3);
         assert_eq!(trunk.map[0], Shape::GdnIn.column_map(mask));
         assert_eq!(trunk.map[1], Shape::QsaIn.column_map(mask));
         for (i, layer) in layers.iter().enumerate() {
-            let want = pack_shape(layer.shape, &layer.matrices, mask).unwrap();
+            let want = pack_shape(&FLASH_NEXT, layer.shape, &layer.matrices, mask).unwrap();
             let (shape, got) = trunk.per_layer[i].as_ref().unwrap();
             assert_eq!(*shape, layer.shape);
             assert_eq!(got, &want, "layer {i}");
@@ -998,17 +1107,17 @@ mod tests {
             },
         ];
         let mask = Family::GdnA | Family::GdnB;
-        let trunk = pack_trunk(&layers, mask).unwrap();
+        let trunk = pack_trunk(&FLASH_NEXT, &layers, mask).unwrap();
         assert!(trunk.per_layer[0].is_some());
         assert!(trunk.per_layer[1].is_none());
         assert_eq!(trunk.ws[0].len(), PANEL_COLS);
         assert!(trunk.ws[1].is_empty());
         assert!(trunk.map[1].parts.is_empty());
 
-        let none = pack_trunk(&layers, FamilyMask::NONE).unwrap();
+        let none = pack_trunk(&FLASH_NEXT, &layers, FamilyMask::NONE).unwrap();
         assert!(none.per_layer.iter().all(Option::is_none));
         assert!(none.ws.iter().all(Vec::is_empty));
-        let empty = pack_trunk(&[], FamilyMask::ALL).unwrap();
+        let empty = pack_trunk(&FLASH_NEXT, &[], FamilyMask::ALL).unwrap();
         assert!(empty.per_layer.is_empty() && empty.ws.is_empty());
         assert_eq!(empty.map[0], Shape::GdnIn.column_map(FamilyMask::ALL));
         assert_eq!(empty.map[1], Shape::QsaIn.column_map(FamilyMask::ALL));
@@ -1027,7 +1136,7 @@ mod tests {
                 matrices: vec![mref(Family::GdnA, &a)],
             },
         ];
-        let e = pack_trunk(&layers, Family::GdnA | Family::GdnB).unwrap_err();
+        let e = pack_trunk(&FLASH_NEXT, &layers, Family::GdnA | Family::GdnB).unwrap_err();
         assert!(
             e.starts_with("layer 1:") && e.contains("missing") && e.contains("gdn_b"),
             "{e}"
@@ -1036,7 +1145,7 @@ mod tests {
             shape: Shape::GdnIn,
             matrices: vec![mref(Family::GdnB, &b), mref(Family::GdnA, &a)],
         }];
-        let e = pack_trunk(&swapped, Family::GdnA | Family::GdnB).unwrap_err();
+        let e = pack_trunk(&FLASH_NEXT, &swapped, Family::GdnA | Family::GdnB).unwrap_err();
         assert!(
             e.starts_with("layer 0:") && e.contains("out of order"),
             "{e}"
