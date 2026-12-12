@@ -4238,9 +4238,9 @@ pub fn execute_gated_delta_net_uncovered(
 
 /// Whether `op` can join an [`execute_gated_delta_net_core_lanes`] group: a
 /// Core step that is either one AR row (no capture ring, the per-row branch) or
-/// a 2..=[`rdna_compute::tensor_ops::GDN_CORE_LANE_ROWS`]-row verify window under
-/// its armed capture ring (the persistent-batch capture route), the latter only
-/// on the verify-rows core ([`rdna_compute::feature_flags::FeatureFlags::qwen4_gdn_lanes_rows_enabled`]).
+/// a 2..=`rdna_compute::tensor_ops::GDN_CORE_LANE_ROWS`-row verify window under
+/// its armed capture ring (the persistent-batch capture route). The rows plan
+/// admits residual-free F32 only on gfx1151 and residual-free Q8 only on gfx1201.
 pub fn gdn_core_lane_groupable(gpu: &Gpu, op: &GatedDeltaNetOp<'_>) -> bool {
     // An op whose stream is open must run the per-op route, which seals it.
     !op.carry

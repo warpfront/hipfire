@@ -261,7 +261,7 @@ extern "C" __global__ void gated_delta_step_gate_norm128_q8_lanes_fuse(
 // capture ring, the per-lane chain
 //   copy_d2d projection -> capture.inputs
 //   gated_delta_conv_params_batched  (gated_delta_conv_bf16_f32_batched_k4)
-//   gated_delta_step_batched         (..._persistent256_capture_q8)
+//   gated_delta_step_batched         (F32 capture on gfx1151, Q8 capture on gfx1201)
 // as one launch per kernel for every lane. The gate that follows is row
 // independent: gated_delta_gate_bf16_f32_rows_lanes runs the same head body per
 // lane (the lanes' row scratch need not be adjacent: AR lanes of the same step
@@ -391,6 +391,35 @@ extern "C" __global__ void gated_delta_step_halves_state128_persistent256_captur
         key_heads, value_heads, key_dim, value_dim, query_scale, lanes.frame[l]);
 }
 
+struct GdnStepRowsLanesF32 {
+    const float* projection[GDN_LANES_MAX];
+    const float* gate[GDN_LANES_MAX];
+    const float* beta[GDN_LANES_MAX];
+    float* state[GDN_LANES_MAX];
+    float* output[GDN_LANES_MAX];
+    float* ring[GDN_LANES_MAX];
+    int rows[GDN_LANES_MAX];
+};
+
+// F32 capture twin: the same persistent capture body as the singleton, with
+// each block selecting its lane's tables from blockIdx.z. F32 has no frame.
+__launch_bounds__(256)
+extern "C" __global__ void gated_delta_step_halves_state128_persistent256_capture_f32_lanes(
+    int qkv_width,
+    int key_heads,
+    int value_heads,
+    int key_dim,
+    int value_dim,
+    float query_scale,
+    GdnStepRowsLanesF32 lanes) {
+    const int l = (int)blockIdx.z;
+    gated_delta_step_persistent256_body<true>(
+        lanes.projection[l], lanes.gate[l], lanes.beta[l], lanes.state[l],
+        lanes.output[l], lanes.ring[l], lanes.rows[l], qkv_width, key_heads,
+        value_heads, key_dim, value_dim, query_scale);
+}
+
+
 struct GdnGateRowsLanes {
     // The lane's recurrent output rows, z rows and gdn output rows
     // [rows, value_heads * 128]; lanes need not be adjacent in memory.
@@ -414,4 +443,91 @@ extern "C" __global__ __launch_bounds__(32) void gated_delta_gate_bf16_f32_rows_
     gated_delta_gate_head128(lanes.recurrent[l], lanes.z[l], norm, lanes.output[l],
                              flat_head * 128, (int)threadIdx.x, rounded);
 }
+
+// ---------------------------------------------------------------------------
+// Multi-lane verify rollback (HIPF-942): the partial-accept replay of every
+// lane x GDN layer in ONE launch. Grid [value_heads, layers, lanes], block 256,
+// layer = blockIdx.y, lane = blockIdx.z. Lane l's blocks run the device body of
+// its own per-lane launch on its own table, rows, keep, ring slots and Q8
+// frame:
+//   gated_delta_rollback_lanes_f32  = gated_delta_rollback_layers_f32
+//   gated_delta_rollback_lanes_q8   = gated_delta_rollback_layers_q8
+//   gated_delta_rollback_lanes_q8ef = the per-layer
+//     gated_delta_step_halves_state128_persistent256_capture_q8ef launches of
+//     gated_delta_rollback_layers_ef (rows = keep, the lane's residual plane)
+// Lanes never share a ring or a residual, so their blocks are independent.
+// `discard` takes the recurrence output of every lane and layer (nobody reads
+// it, as in the per-lane launches).
+// ---------------------------------------------------------------------------
+#define GDN_ROLLBACK_LANES_MAX 16
+
+struct GdnRollbackLanes {
+    // Lane l's `layers` pairs (captured recurrence input, state ring): the
+    // table of gated_delta_rollback_layers_*. The recurrence input is the
+    // verify's `rows`-row convolution output [rows, qkv], then gate and beta
+    // [rows, value_heads] each.
+    const unsigned long long* table[GDN_ROLLBACK_LANES_MAX];
+    // q8ef: lane l's `layers` live F16 residual planes (each holds the entry
+    // residual; the replay leaves the last kept row's residual). Else null.
+    const unsigned long long* residual[GDN_ROLLBACK_LANES_MAX];
+    int rows[GDN_ROLLBACK_LANES_MAX];
+    int keep[GDN_ROLLBACK_LANES_MAX];
+    int from[GDN_ROLLBACK_LANES_MAX];
+    int to[GDN_ROLLBACK_LANES_MAX];
+    // q8: the last kept row's position. Else unused.
+    unsigned int frame[GDN_ROLLBACK_LANES_MAX];
+};
+
+__launch_bounds__(256)
+extern "C" __global__ void gated_delta_rollback_lanes_f32(
+    float* discard, int qkv_width, int key_heads, int value_heads, float query_scale,
+    GdnRollbackLanes lanes) {
+    const int l = (int)blockIdx.z;
+    const unsigned long long* table = lanes.table[l];
+    const int rows = lanes.rows[l];
+    const float* recurrence = reinterpret_cast<const float*>(table[2 * blockIdx.y]);
+    float* ring = reinterpret_cast<float*>(table[2 * blockIdx.y + 1]);
+    const size_t state = (size_t)value_heads * 128 * 128;
+    const size_t gate = (size_t)rows * qkv_width;
+    gated_delta_step_persistent256_body<true>(recurrence, recurrence + gate,
+        recurrence + gate + (size_t)rows * value_heads, ring + lanes.from[l] * state, discard,
+        ring + lanes.to[l] * state, lanes.keep[l], qkv_width, key_heads, value_heads, 128, 128,
+        query_scale);
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gated_delta_rollback_lanes_q8(
+    float* discard, int qkv_width, int key_heads, int value_heads, float query_scale,
+    GdnRollbackLanes lanes) {
+    const int l = (int)blockIdx.z;
+    const unsigned long long* table = lanes.table[l];
+    const int rows = lanes.rows[l];
+    const float* recurrence = reinterpret_cast<const float*>(table[2 * blockIdx.y]);
+    signed char* ring = reinterpret_cast<signed char*>(table[2 * blockIdx.y + 1]);
+    const size_t slot = gdn_q8_slot_bytes(value_heads);
+    const size_t gate = (size_t)rows * qkv_width;
+    gated_delta_step_persistent256_body<true, true>(recurrence, recurrence + gate,
+        recurrence + gate + (size_t)rows * value_heads, ring + lanes.from[l] * slot, discard,
+        ring + lanes.to[l] * slot, lanes.keep[l], qkv_width, key_heads, value_heads, 128, 128,
+        query_scale, lanes.frame[l]);
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gated_delta_rollback_lanes_q8ef(
+    float* discard, int qkv_width, int key_heads, int value_heads, float query_scale,
+    GdnRollbackLanes lanes) {
+    const int l = (int)blockIdx.z;
+    const unsigned long long* table = lanes.table[l];
+    const int rows = lanes.rows[l];
+    const float* recurrence = reinterpret_cast<const float*>(table[2 * blockIdx.y]);
+    signed char* ring = reinterpret_cast<signed char*>(table[2 * blockIdx.y + 1]);
+    unsigned short* residual = reinterpret_cast<unsigned short*>(lanes.residual[l][blockIdx.y]);
+    const size_t slot = gdn_q8_slot_bytes(value_heads);
+    const size_t gate = (size_t)rows * qkv_width;
+    gated_delta_step_persistent256_body<true, true, true, true>(recurrence, recurrence + gate,
+        recurrence + gate + (size_t)rows * value_heads, ring + lanes.from[l] * slot, discard,
+        ring + lanes.to[l] * slot, lanes.keep[l], qkv_width, key_heads, value_heads, 128, 128,
+        query_scale, 0u, residual);
+}
+#undef GDN_ROLLBACK_LANES_MAX
 #undef GDN_LANES_MAX

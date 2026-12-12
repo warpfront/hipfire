@@ -151,6 +151,7 @@ module	dequant_fp8b128_to_bf16_gfx942	non-target-arch	Only non-target gfx906/gfx
 module	dequantize_mfp4g32_e8_soa_to_f16_gfx942	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/dispatch.rs:2656-2665
 module	dequantize_mfp4g32_e8_to_f16	codec-outside-core-rungs	MFP4G32E8/MFP3G32E8 route absent from admitted core artifact rungs; hipfire-dispatch/src/pipeline/mod.rs:3362-3370
 module	device_counter_add	non-core-family	Only Raon plain-AR decode advances its device seq_len with device_counter_add_i32 (hipfire-arch-raon/src/forward.rs:1527,1568,2162); no other non-test caller; rdna-compute/src/device_counter.rs:39
+module	dflash_gdn_tape_rollback_pre_lanes	config-opt-in	Qwen3.5 GDN tape rollback builds this source-derived lane module only for an explicit multi-lane rollback; rdna-compute/src/gdn_tape_lanes.rs:149
 module	dflash_sampled_accept_sparse_q	developer-opt-in	hipcc oracle arm AcceptKernel::HipOracle is reached only from dflash_sampled_accept_sparse_q_f32_hip_oracle (doc: NON-PRODUCTION oracle for equality tests); production passes AcceptKernel::Pm (gfx1201 builder module); rdna-compute/src/dflash_sampled_accept.rs:502
 module	dflash_selector_greedy_exact	developer-opt-in	Only the railgun DFlash window (HIPFIRE_DFLASH_RAILGUN_WINDOW=1, default off, exact gfx1201, dense 27B-class) builds a selector block and plans the draft that calls it; the eager draft uses propose_candidates_device instead; it is inventoried only in railgun_entries, not entries(); hipfire-arch-qwen35/src/dflash_railgun.rs:56
 module	draft_rows_pack	config-opt-in	Non-default configuration: serve.vmm_batch; hipfire-arch-qwen35/src/forward_slots/vmm/dflash.rs:793
@@ -303,6 +304,7 @@ module	gated_delta_net_q8_compact2_r8_gfx1151	developer-opt-in	Non-default devel
 module	gated_delta_net_q8_fast_independent_masked	config-opt-in	Non-default configuration: serve.continuous_batch_size; rdna-compute/src/norm.rs:3977-4021
 module	gated_delta_net_q8_fast_lanes_varrows	config-opt-in	Non-default configuration: serve.vmm_batch; dflash_cb.rs:1003
 module	gated_delta_net_q8_fast_lanes_varrows_from	config-opt-in	Non-default configuration: serve.vmm_batch; dflash_cb.rs:1003
+module	gated_delta_net_q8_fast_tape_lanes_from	config-opt-in	Qwen3.5 GDN tape rollback builds this source-derived lane module only for an explicit multi-lane rollback; rdna-compute/src/gdn_tape_lanes.rs:154
 module	gated_delta_net_q8_independent_masked	developer-opt-in	Non-default developer override: HIPFIRE_DN_REQUANT_PER_TOKEN; rdna-compute/src/norm.rs:58-74
 module	gated_delta_net_vector_serial	non-core-family	Vector GDN (head_dim 128 serial) reached by Raon RDA via dispatch delta_net op; hipfire-dispatch/src/ops/delta_net.rs:462
 module	gated_delta_vector_chunk_gfx1201	non-core-family	Chunked vector GDN, gfx1201-only, reached via gated_delta_net_vector_chunked_f32 -> _prof by Raon RDA prefill; rdna-compute/src/gated_delta_vector_chunk.rs:219
