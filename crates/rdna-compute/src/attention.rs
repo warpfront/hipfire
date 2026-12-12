@@ -6653,15 +6653,17 @@ impl Gpu {
         // float8_t output fragments stay in VGPRs. Leaving it dynamic spills
         // 544 B/thread to scratch (and reserves ~34 MiB of global scratch on
         // gfx1201), roughly halving this kernel's measured throughput.
-        let module = if gfx12 && split_q {
-            format!("attention_q8_0_flash_prefill_wmma_gfx12_hd{head_dim}_splitq")
-        } else if gfx12 {
-            format!("attention_q8_0_flash_prefill_wmma_gfx12_hd{head_dim}")
-        } else if split_q {
-            format!("attention_q8_0_flash_prefill_wmma_gfx11_hd{head_dim}_splitq")
+        let arch = if gfx12 { "gfx12" } else { "gfx11" };
+        let split = if split_q { "_splitq" } else { "" };
+        let layout = if vmm_paged {
+            "_vmm_paged"
+        } else if multi_slot {
+            "_paged"
         } else {
-            format!("attention_q8_0_flash_prefill_wmma_gfx11_hd{head_dim}")
+            ""
         };
+        let module =
+            format!("attention_q8_0_flash_prefill_wmma_{arch}_hd{head_dim}{split}{layout}");
         let kernel_src = if gfx12 {
             kernels::ATTENTION_Q8_0_FLASH_PREFILL_WMMA_GFX12_SRC
         } else {
@@ -6670,15 +6672,17 @@ impl Gpu {
         // The kernel source `#include`s kv_slot_desc.h, but the runtime hipcc
         // compile happens in a cache dir with no -I to kernels/src. Strip the
         // directive and prepend the header body instead (same pattern as
-        // attention_q8_0_flash_prefill_slots and ensure_fwht_kv_kernel). The
-        // module name varies by variant but the loaded function name does
-        // not, so gate on that — mirrors the scalar port's guard.
-        // Descriptor launches compile the paged module (see the scalar port).
+        // attention_q8_0_flash_prefill_slots and ensure_fwht_kv_kernel).
         assert!(
             !vmm_paged || multi_slot,
             "VMM-paged WMMA prefill requires slot descriptors"
         );
-        let func = if vmm_paged {
+        // The function cache keys on the symbol alone. Only the registry's
+        // HD256, unsplit modules can use the original symbols (HIPF-1156).
+        let specialized = head_dim != 256 || split_q;
+        let func = if specialized {
+            module.as_str()
+        } else if vmm_paged {
             "attention_q8_0_flash_prefill_wmma_vmm_paged"
         } else if multi_slot {
             "attention_q8_0_flash_prefill_wmma_paged"
@@ -6702,17 +6706,15 @@ impl Gpu {
                         "attention_q8_0_flash_prefill_wmma",
                         func,
                     )
+                } else if specialized {
+                    format!(
+                        "#define attention_q8_0_flash_prefill_wmma {func}\n{}",
+                        kernels::kv_slot_desc_source(kernel_src, false)
+                    )
                 } else {
                     kernels::kv_slot_desc_source(kernel_src, false)
                 }
             );
-            let module = if vmm_paged {
-                format!("{module}_vmm_paged")
-            } else if multi_slot {
-                format!("{module}_paged")
-            } else {
-                module
-            };
             self.ensure_kernel(&module, &src, func)?;
         }
         const M_TILE: usize = 16;
