@@ -511,27 +511,20 @@ pub(super) fn preload_plan(args: &Args) -> Result<Value, String> {
     // resolved exactly as `Qwen4Carrier::load` does before placement — the
     // same policy B applies locally to its effective fields. No oracle
     // forcing: `None` auto stays auto unless config/flags say otherwise.
-    let retained = preload_retained_default(&gpu.arch, &path_str);
-    let floor = hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR;
-    let floor_native_mtp = preload_native_mtp_for_floor(spec.mtp, retained, floor);
     let max_k = preload_effective_max_k(spec.mtp_k, runtime_cfg.mtp_k, &gpu.arch);
-    // Flash-Next profiles always carry the trunk MTP head: admit it into
-    // the request exactly as the admitted manifest would for the floor
-    // verdict. Developer profiles have no bundled head to resolve
-    // metadata-only: an explicit `on` is refused there (the head is
-    // absent), while auto/off keep AR — the same `for_head` verdict,
-    // without a manifest read.
-    let flash_next = hfq.metadata_json.contains("flash-next");
-    let native_mtp = if flash_next {
-        floor_native_mtp
-    } else if spec.mtp == Some(true) {
-        return Err(
-            "preload plan: native MTP (--spec mtp) was requested, but this profile has no MTP head"
-                .into(),
-        );
-    } else {
-        false
-    };
+    // Admit the already-open header/index for its typed profile; do not reopen
+    // the source or inspect tensor payloads just to classify the route.
+    let config = hipfire_arch_qwen4::artifact::admit_hfqm_artifact_on(&hfq, Some(&gpu.arch))
+        .map_err(|error| format!("preload plan: qwen4 artifact admission: {error}"))?
+        .config;
+    let route = hipfire_runtime::route_sku::resolve(&hfq, None)?.map(|route| route.sku);
+    let native_mtp = preload_native_mtp_for_profile(
+        spec.mtp,
+        &gpu.arch,
+        route,
+        &config.profile,
+        config.mtp.is_some(),
+    )?;
     let shared = Qwen4RankShared {
         batch: Default::default(),
         path: path_str,
@@ -601,14 +594,38 @@ pub(super) fn preload_spec_mtp_k(max_k_given: bool, max_k: usize) -> Option<usiz
     max_k_given.then_some(max_k)
 }
 
-/// The ordinary retained-Redline fact for a single-device Qwen4 planning
-/// load (`pp = tp = ep = 1`), via the same public
-/// `qwen4_mq4r_excludes_mtp` authority the loader's admission uses.
-pub(super) fn preload_retained_default(gpu_arch: &str, model_path: &str) -> bool {
-    let route = hipfire_runtime::route_sku::resolve_path(std::path::Path::new(model_path), None)
-        .unwrap_or_else(|error| panic!("route identity: {error}"))
-        .map(|route| route.sku);
-    hipfire_runtime::config::qwen4_mq4r_excludes_mtp(gpu_arch, route, 1, 1, 1)
+fn preload_native_mtp_for_profile(
+    spec_mtp: Option<bool>,
+    gpu_arch: &str,
+    route: Option<hipfire_runtime::route_sku::RouteSku>,
+    profile: &hipfire_arch_qwen4::config::Qwen4Profile,
+    has_head: bool,
+) -> Result<bool, String> {
+    let retained = hipfire_runtime::config::qwen4_mq4r_excludes_mtp(
+        gpu_arch,
+        route,
+        1,
+        1,
+        1,
+        profile.is_flash_next(),
+    );
+    if retained && spec_mtp == Some(true) {
+        return Err("preload plan: retained MQ4R replay excludes native MTP".into());
+    }
+    if has_head {
+        Ok(preload_native_mtp_for_floor(
+            spec_mtp,
+            retained,
+            profile.mtp_measured_ar_floor(gpu_arch),
+        ))
+    } else if spec_mtp == Some(true) {
+        Err(
+            "preload plan: native MTP (--spec mtp) was requested, but this profile has no MTP head"
+                .into(),
+        )
+    } else {
+        Ok(false)
+    }
 }
 
 /// The ordinary floor policy for a single-device Qwen4 planning load: the
@@ -861,6 +878,17 @@ pub(crate) mod tests {
         assert!(preload_native_mtp_for_floor(None, false, true));
         assert!(!preload_native_mtp_for_floor(None, true, true));
         assert!(!preload_native_mtp_for_floor(None, false, false));
+    }
+
+    #[test]
+    fn preload_native_mtp_limits_the_gfx1151_mq4r_exception_to_flash_next() {
+        use hipfire_arch_qwen4::config::Qwen4Profile::{FlashNext, Moe35bA3b};
+        let sku = Some(hipfire_runtime::route_sku::RouteSku::Mq4r);
+        let decide =
+            |mtp, profile| preload_native_mtp_for_profile(mtp, "gfx1151", sku, profile, true);
+        assert_eq!(decide(None, &FlashNext), Ok(true));
+        assert_eq!(decide(None, &Moe35bA3b), Ok(false));
+        assert!(decide(Some(true), &Moe35bA3b).is_err());
     }
 
     #[test]
