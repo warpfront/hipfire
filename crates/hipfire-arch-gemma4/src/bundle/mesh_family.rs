@@ -20,7 +20,7 @@ use crate::gemma4::GEMMA4_FORWARD_BATCH_MAX;
 use hipfire_dispatch::pipeline::step_graph::{
     OpDecl, OpId, OpKind, ResourceClass, ResourceDecl, SplitRule, StateClass, StepGraph,
 };
-use hipfire_runtime::mesh_family::{EpochHead, EpochInput, MeshFamily, MeshLanes};
+use hipfire_runtime::mesh_family::{EpochHead, EpochInput, LaneRows, MeshFamily, MeshLanes};
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
     BoundaryIo, ForwardEpoch, MeshCheckpointId, MeshCheckpointKey, MeshRoute, MeshStepBindings,
@@ -244,6 +244,7 @@ impl MeshFamily for Gemma4Bundle {
             bundle: self,
             tokens: input.tokens,
             head: input.head,
+            lanes: input.lanes,
             prepared: None,
             ran: false,
         })
@@ -251,7 +252,9 @@ impl MeshFamily for Gemma4Bundle {
 
     /// The staged engine lanes (`serve.vmm_batch` on the engine loop).
     fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
-        self.lanes.is_some().then_some(self as &mut dyn MeshLanes)
+        self.lane_store
+            .is_some()
+            .then_some(self as &mut dyn MeshLanes)
     }
 }
 
@@ -262,6 +265,8 @@ struct Gemma4MeshBindings<'a> {
     bundle: &'a mut Gemma4Bundle,
     tokens: &'a [u32],
     head: Option<EpochHead<'a>>,
+    /// A lane epoch of the staged lanes; the resident state is not touched.
+    lanes: Option<LaneRows<'a>>,
     prepared: Option<ForwardEpoch>,
     ran: bool,
 }
@@ -280,18 +285,36 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
         self.prepared = None;
         let rows = epoch.actual_rows;
         let state = &self.bundle.state;
-        if rows == 0
-            || rows > GEMMA4_FORWARD_BATCH_MAX
-            || epoch.route_rows != rows
-            || self.tokens.len() != rows
-            || epoch.route == MeshRoute::Verify
-            || (epoch.route == MeshRoute::Decode && rows != 1)
-            || epoch.start_position != state.n_tokens
-            || epoch.start_position + rows > state.max_seq
-        {
+        let valid = match &self.lanes {
+            Some(lanes) => {
+                rows > 0
+                    && epoch.route == MeshRoute::Decode
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && lanes.positions.len() == rows
+                    && lanes.row_slot.is_none_or(|slots| slots.len() == rows)
+                    && self.head.is_some()
+                    && self.bundle.lanes.is_some()
+            }
+            None => {
+                rows > 0
+                    && rows <= GEMMA4_FORWARD_BATCH_MAX
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && epoch.route != MeshRoute::Verify
+                    && (epoch.route != MeshRoute::Decode || rows == 1)
+                    && epoch.start_position == state.n_tokens
+                    && epoch.start_position + rows <= state.max_seq
+            }
+        };
+        if !valid {
             return Err(format!(
-                "invalid Gemma 4 mesh epoch: {:?} of {rows} rows at {} (state at {}, capacity {})",
-                epoch.route, epoch.start_position, state.n_tokens, state.max_seq
+                "invalid Gemma 4 mesh epoch: {:?} of {rows} rows at {} (state at {}, capacity {}, lanes {})",
+                epoch.route,
+                epoch.start_position,
+                state.n_tokens,
+                state.max_seq,
+                self.lanes.is_some()
             ));
         }
         if self
@@ -323,8 +346,22 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
             weights,
             state,
             prefill_rows,
+            lanes,
             ..
         } = &mut *self.bundle;
+        if let (Some(rows), Some(head)) = (&self.lanes, self.head) {
+            let staged = lanes.as_mut().ok_or("no gemma4 engine lanes staged")?;
+            return super::lanes::run_lane_epoch(
+                config,
+                weights,
+                state,
+                staged,
+                gpu,
+                self.tokens,
+                rows,
+                head,
+            );
+        }
         let position = epoch.start_position;
         // The final AR prompt epoch takes the split-exact short prefill when
         // the load admits it, as the legacy loop does.

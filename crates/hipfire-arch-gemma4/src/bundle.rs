@@ -93,8 +93,10 @@ pub struct Gemma4Bundle {
     session: Option<SessionDriver>,
     /// The KV state the engine loop's step program declares.
     mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
-    /// The engine loop's lanes, when the load staged a continuous batch.
+    /// The engine loop's lanes, when the load staged a continuous batch: the
+    /// lanes' state, and the runtime's lane table.
     lanes: Option<lanes::Gemma4Lanes>,
+    lane_store: Option<hipfire_runtime::lane_store::LaneStore>,
 }
 
 /// Bytes of one position of one Q8_0 cache slot (K or V): 34-byte blocks of
@@ -137,6 +139,7 @@ impl Gemma4Bundle {
             short_ar_prefill_limit,
             session: None,
             lanes: None,
+            lane_store: None,
         }
     }
 
@@ -465,10 +468,10 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
         Some(self.config.bos_token)
     }
     fn engine_lanes_sampled(&self) -> Option<bool> {
-        Gemma4Bundle::engine_lanes_sampled(self)
+        self.lane_store.as_ref().map(|store| store.sampled())
     }
     fn engine_lanes_exact(&self) -> Option<bool> {
-        Gemma4Bundle::engine_lanes_exact(self)
+        self.lane_store.as_ref().map(|store| store.rows_exact())
     }
     fn stage_engine_lanes(
         &mut self,
@@ -477,7 +480,7 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
         sampled: bool,
         drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
     ) -> Option<Result<(), String>> {
-        Some(Gemma4Bundle::stage_engine_lanes(
+        Some(hipfire_runtime::lane_store::stage_lanes(
             self, gpu, n, sampled, drafter,
         ))
     }
@@ -518,6 +521,9 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
         b.state.free_gpu(gpu);
         if let Some(lanes) = b.lanes {
             lanes.free_gpu(gpu);
+        }
+        if let Some(store) = b.lane_store {
+            store.free_gpu(gpu);
         }
         b.weights.free_gpu(gpu);
     }
