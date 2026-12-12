@@ -21,9 +21,10 @@ use crate::dispatch::{Gpu, GpuTensor};
 use crate::gated_delta_vector::{
     i32_of, need, refuse, CAUSAL_CONV_ROWS_KMAX, GATED_DELTA_VECTOR_HEAD_DIM,
 };
+use crate::kernels::RECURRENT_LANES_SRC;
+use crate::tensor_ops::{ranges_overlap, tensor_byte_range};
 use hip_bridge::{HipResult, KernargBlob};
 
-pub const RECURRENT_LANES_SRC: &str = include_str!("../../../kernels/src/recurrent_lanes.hip");
 pub const RECURRENT_LANES_MODULE: &str = "recurrent_lanes";
 pub const GATED_DELTA_VECTOR_LANES_SYMBOL: &str = "gated_delta_net_vector_lanes_f32";
 pub const CAUSAL_CONV_LANES_SYMBOL: &str = "causal_conv_depthwise_rows_lanes_f32";
@@ -35,6 +36,8 @@ pub const GDV_LAYERS_MAX: usize = 24;
 pub const CONV_ENTRIES_MAX: usize = 64;
 
 /// Value rows per gated delta workgroup (`GDV_TV`).
+/// Eight rows keep 32 state floats per thread. More rows reuse each key
+/// but increase register pressure and can reduce occupancy.
 const GDV_TV: usize = 8;
 /// Conv threads per workgroup.
 const CONV_BLOCK: usize = 128;
@@ -120,13 +123,21 @@ pub fn check_lanes(what: &str, lanes: &[RecLane<'_>], outputs: bool) -> HipResul
     if lanes.is_empty() {
         return Err(refuse(format!("{what}: no lanes")));
     }
+    let slab = |t: &GpuTensor| tensor_byte_range(t, t.buf.size());
     for (i, a) in lanes.iter().enumerate() {
         if a.rows == 0 {
             return Err(refuse(format!("{what}: lane {i} has no rows")));
         }
+        let (src, dst) = (slab(a.src), slab(a.dst));
+        if src != dst && ranges_overlap(src, dst) {
+            return Err(refuse(format!("{what}: lane {i} slabs partially overlap")));
+        }
         for (j, b) in lanes.iter().enumerate().skip(i + 1) {
-            let (ad, bd) = (a.dst.buf.as_ptr(), b.dst.buf.as_ptr());
-            if ad == bd || ad == b.src.buf.as_ptr() || bd == a.src.buf.as_ptr() {
+            let other = slab(b.dst);
+            if ranges_overlap(dst, other)
+                || ranges_overlap(dst, slab(b.src))
+                || ranges_overlap(other, src)
+            {
                 return Err(refuse(format!("{what}: lanes {i} and {j} share a slab")));
             }
             if outputs && a.row0 < b.row0 + b.rows && b.row0 < a.row0 + a.rows {

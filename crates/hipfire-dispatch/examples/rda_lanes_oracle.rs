@@ -11,8 +11,11 @@
 //! * `scan`: per step and layer, the reference runs `execute_rda` (`RdaOp`)
 //!   once per lane over that lane's rows and its slab views; the candidate
 //!   runs ONE `execute_rda_lanes` (`RdaLanesOp`) over the packed rows of all
-//!   lanes. Armed (tape) and unarmed. Compared as bytes: the gated output
-//!   rows, the prepare planes (tape or scratch) and every slab.
+//!   lanes. It checks in-place and out-of-place scans. The out-of-place scan
+//!   checks that source slabs stay unchanged and destination slabs match the
+//!   serial output. A shifted-row control must differ. Armed (tape) and
+//!   unarmed. Compared as bytes: gated output rows, prepare planes (tape or
+//!   scratch) and every slab.
 //! * `rollback`: the reference is the one-lane rollback the step replaces
 //!   (Raon before HIPF-942): per lane restore the snapshot slab, then per
 //!   layer `execute_gated_delta` over the first `keep` taped rows in place
@@ -267,6 +270,7 @@ fn scan_case(
     s: &Shape,
     rows: &[Vec<usize>],
     armed: bool,
+    out_of_place: bool,
     rep: &mut Report,
 ) {
     let lanes = rows[0].len();
@@ -274,7 +278,16 @@ fn scan_case(
     let (p, h) = (s.p(), s.geom.n_heads);
     let init: Vec<Vec<f32>> = (0..lanes).map(|_| s.slab_values(rng)).collect();
     let ref_slabs: Vec<_> = init.iter().map(|v| upload(gpu, v)).collect();
-    let cand_slabs: Vec<_> = init.iter().map(|v| upload(gpu, v)).collect();
+    let cand_src: Vec<_> = if out_of_place {
+        init.iter().map(|v| upload(gpu, v)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut cand_dst: Vec<_> = init.iter().map(|v| upload(gpu, v)).collect();
+    if out_of_place {
+        // Distinct contents catch a kernel that reads its destination instead of its source.
+        cand_dst.rotate_left(1);
+    }
     let weights: Vec<_> = (0..s.layers).map(|_| Weights::new(gpu, rng, s)).collect();
     let ref_scratch = RdaScratch::new(gpu, &s.geom, n_max).expect("scratch");
     let cand_scratch = RdaScratch::new(gpu, &s.geom, n_max).expect("scratch");
@@ -287,7 +300,11 @@ fn scan_case(
     let raw_free: Vec<_> = (0..3).map(|_| upload(gpu, &vec![0.0; n_max * p])).collect();
     let ref_gated = upload(gpu, &vec![0.0; n_max * p]);
     let cand_gated = upload(gpu, &vec![0.0; n_max * p]);
-    let label = format!("scan lanes {lanes} armed {armed}");
+    let control_probe = out_of_place.then(|| upload(gpu, &init[0]));
+    let label = format!(
+        "scan lanes {lanes} armed {armed}{}",
+        if out_of_place { " out-of-place" } else { "" }
+    );
     for (step, step_rows) in rows.iter().enumerate() {
         let n: usize = step_rows.iter().sum();
         let r0 = row0s(step_rows);
@@ -375,8 +392,12 @@ fn scan_case(
             // Candidate: one RdaLanesOp over the packed rows.
             let lane_list: Vec<_> = (0..lanes)
                 .map(|i| RecLane {
-                    src: &cand_slabs[i],
-                    dst: &cand_slabs[i],
+                    src: if out_of_place {
+                        &cand_src[i]
+                    } else {
+                        &cand_dst[i]
+                    },
+                    dst: &cand_dst[i],
                     row0: r0[i],
                     rows: step_rows[i],
                 })
@@ -438,15 +459,64 @@ fn scan_case(
                 &format!("{at} beta"),
                 diff(gpu, &ref_tape.beta, cand_beta, n * h),
             );
-            for lane in 0..lanes {
-                rep.check(
-                    &format!("{at} lane {lane} slab"),
-                    diff(gpu, &ref_slabs[lane], &cand_slabs[lane], s.slab_elems()),
-                );
+            if !out_of_place || l + 1 == s.layers {
+                for lane in 0..lanes {
+                    rep.check(
+                        &format!("{at} lane {lane} slab"),
+                        diff(gpu, &ref_slabs[lane], &cand_dst[lane], s.slab_elems()),
+                    );
+                }
+            }
+            if out_of_place && step == 0 && l == 0 {
+                let control_row0 = r0[0] + 1;
+                assert!(control_row0 + step_rows[0] <= n, "scan control row range");
+                let probe = control_probe.as_ref().expect("out-of-place control probe");
+                let lane = [RecLane {
+                    src: &cand_src[0],
+                    dst: probe,
+                    row0: control_row0,
+                    rows: step_rows[0],
+                }];
+                execute_rda_lanes(
+                    gpu,
+                    &RdaLanesOp {
+                        geom: s.geom,
+                        layer: w.layer(),
+                        slab,
+                        lanes: &lane,
+                        x: x_of(raw_src, &planes),
+                        scratch: &cand_scratch,
+                        gated: &cand_gated,
+                        rows: n,
+                        tape: armed.then_some(&cand_tape),
+                    },
+                )
+                .expect("scan negative control");
+                let words = diff(gpu, &ref_slabs[0], probe, s.slab_elems());
+                if words == 0 {
+                    rep.fails += 1;
+                    println!("FAIL {label} control row0 + 1: not detected");
+                } else {
+                    println!("{label} control row0 + 1: detected ({words} words)");
+                }
             }
             for t in [planes.z, planes.b, planes.delta, planes.f] {
                 gpu.free_tensor(t).expect("free");
             }
+        }
+    }
+    if out_of_place {
+        for lane in 0..lanes {
+            let mut changed = 0;
+            for (got, original) in bits(gpu, &cand_src[lane], s.slab_elems())
+                .iter()
+                .zip(&init[lane])
+            {
+                if *got != original.to_bits() {
+                    changed += 1;
+                }
+            }
+            rep.check(&format!("{label} lane {lane} source intact"), changed);
         }
     }
     println!("{label}: {} layer-steps checked", rows.len() * s.layers);
@@ -895,13 +965,23 @@ fn main() {
     // Lane epochs: verify blocks, AR rows, a lane absent in between (rows 1).
     let mixed = vec![vec![16, 1, 5], vec![1, 1, 1], vec![3, 8, 2]];
     for armed in [true, false] {
-        scan_case(&mut gpu, &mut rng, &raon(2), &mixed, armed, &mut rep);
+        scan_case(&mut gpu, &mut rng, &raon(2), &mixed, armed, false, &mut rep);
     }
+    let out_of_place = &mixed[..1];
+    scan_case(
+        &mut gpu,
+        &mut rng,
+        &raon(2),
+        out_of_place,
+        false,
+        true,
+        &mut rep,
+    );
     // 17 lanes: two lane launches per step.
     let many: Vec<Vec<usize>> = (0..2)
         .map(|s| (0..17).map(|i| 1 + (i * 7 + s * 3) % 4).collect())
         .collect();
-    scan_case(&mut gpu, &mut rng, &small(1), &many, true, &mut rep);
+    scan_case(&mut gpu, &mut rng, &small(1), &many, true, false, &mut rep);
     // Raon's 18 RDA layers; then 26 layers x 17 lanes (split launches).
     rollback_case(&mut gpu, &mut rng, &raon(18), &[16, 1, 5, 8], &mut rep);
     let ragged: Vec<usize> = (0..17).map(|i| 1 + (i * 5) % 16).collect();

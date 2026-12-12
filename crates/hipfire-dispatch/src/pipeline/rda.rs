@@ -925,7 +925,8 @@ fn rda_conv_lanes<'a>(
 /// norm. Lane `i` owns rows `row0 .. row0 + rows` of every plane and updates
 /// its slab in place (`src == dst`), or writes `dst` from `src`. Each lane is
 /// byte-identical to [`RdaOp`] over its rows on its slab with the per-row
-/// chain (the serial core: fewer than [`RDA_WAVE_MIN_ROWS`] rows, or a tape).
+/// chain. Every lane stays on the serial core, even with a tape, so it has
+/// fewer than [`RDA_WAVE_MIN_ROWS`] rows.
 pub struct RdaLanesOp<'a> {
     pub geom: RdaGeometry,
     pub layer: RdaLayer<'a>,
@@ -948,6 +949,16 @@ impl RdaLanesOp<'_> {
     /// [`Self::validate_for_gpu`] without a device (host tests).
     pub fn validate(&self) -> Result<(), DispatchError> {
         require_lanes(self.lanes, self.rows, true)?;
+        if let Some(lane) = self
+            .lanes
+            .iter()
+            .find(|lane| lane.rows >= RDA_WAVE_MIN_ROWS)
+        {
+            return Err(DispatchError::Hip(format!(
+                "rda lanes: lane has {} rows; each lane must have fewer than {RDA_WAVE_MIN_ROWS}",
+                lane.rows
+            )));
+        }
         validate_rows(
             &self.geom,
             &self.layer,
@@ -1297,10 +1308,70 @@ mod validate_tests {
     }
 
     #[test]
+    fn lanes_keep_serial_scan_per_lane_with_or_without_tape() {
+        let rows = RDA_WAVE_MIN_ROWS + 1;
+        let p = planes(rows);
+        let tape_raw = f32(p.wide.numel());
+        let tape = RdaTape {
+            q_raw: tape_raw.sub_offset(0, tape_raw.numel()),
+            k_raw: tape_raw.sub_offset(0, tape_raw.numel()),
+            v_raw: tape_raw.sub_offset(0, tape_raw.numel()),
+            q: f32(p.wide.numel()),
+            k: f32(p.wide.numel()),
+            vprime: f32(p.wide.numel()),
+            log_alpha: f32(p.wide.numel()),
+            beta: f32(p.wide.numel()),
+        };
+        let (slab, bytes) = slab_layer(&p.geom);
+        let (a, b) = (f32(bytes / 4), f32(bytes / 4));
+        let check = |first_rows, x_raw, tape| {
+            let lanes = [
+                RecLane {
+                    src: &a,
+                    dst: &a,
+                    row0: 0,
+                    rows: first_rows,
+                },
+                RecLane {
+                    src: &b,
+                    dst: &b,
+                    row0: first_rows,
+                    rows: rows - first_rows,
+                },
+            ];
+            let base = op(&p, rows, x_raw);
+            RdaLanesOp {
+                geom: p.geom,
+                layer: base.layer,
+                slab,
+                lanes: &lanes,
+                x: base.x,
+                scratch: &p.scratch,
+                gated: base.gated,
+                rows,
+                tape,
+            }
+            .validate()
+        };
+
+        assert!(check(RDA_WAVE_MIN_ROWS - 1, &p.wide, None).is_ok());
+        assert!(check(RDA_WAVE_MIN_ROWS, &p.wide, None).is_err());
+        assert!(check(RDA_WAVE_MIN_ROWS - 1, &tape_raw, Some(&tape)).is_ok());
+        assert!(check(RDA_WAVE_MIN_ROWS, &tape_raw, Some(&tape)).is_err());
+    }
+
+    #[test]
     fn rollback_needs_kept_rows_in_the_tape_and_whole_slabs() {
         let p = planes(4);
         let (slab, bytes) = slab_layer(&p.geom);
-        let (live, snap, small) = (f32(bytes / 4), f32(bytes / 4), f32(bytes / 4 - 1));
+        let n = bytes / 4;
+        let pool = f32(4 * n);
+        let snap = pool.sub_offset(0, n);
+        let live = pool.sub_offset(n, n);
+        let next = pool.sub_offset(2 * n, n);
+        let other = pool.sub_offset(3 * n, n);
+        let shifted = pool.sub_offset(n + 64, n);
+        let small = f32(n - 1);
         let rows4 = || f32(4 * p.geom.proj());
         let tape = RdaTape {
             q_raw: rows4(),
@@ -1313,24 +1384,38 @@ mod validate_tests {
             beta: rows4(),
         };
         let layers = [RdaRollbackLayer { tape: &tape, slab }];
-        let check = |dst, keep, rows| {
+        let lane = |src, dst, row0, rows| RecLane {
+            src,
+            dst,
+            row0,
+            rows,
+        };
+        let check = |lanes: &[RecLane<'_>], rows| {
             RdaRollbackOp {
                 geom: p.geom,
                 layers: &layers,
-                lanes: &[RecLane {
-                    src: &snap,
-                    dst,
-                    row0: 0,
-                    rows: keep,
-                }],
+                lanes,
                 rows,
             }
             .validate()
         };
-        assert!(check(&live, 2, 4).is_ok());
-        assert!(check(&live, 0, 4).is_err());
-        assert!(check(&live, 5, 4).is_err());
-        assert!(check(&live, 2, 5).is_err());
-        assert!(check(&small, 2, 4).is_err());
+        let a = lane(&snap, &live, 0, 2);
+        let b = lane(&other, &next, 2, 2);
+        assert!(check(&[a, b], 4).is_ok());
+        assert!(check(&[a, RecLane { src: &snap, ..b }], 4).is_ok());
+        assert!(check(&[a, RecLane { dst: &shifted, ..b }], 4).is_err());
+        let conflict = RecLane {
+            src: &shifted,
+            dst: &other,
+            ..b
+        };
+        assert!(check(&[a, conflict], 4).is_err());
+        assert!(check(&[conflict, a], 4).is_err());
+        assert!(check(&[lane(&live, &shifted, 0, 2)], 4).is_err());
+        assert!(check(&[lane(&snap, &live, 0, 0)], 4).is_err());
+        assert!(check(&[lane(&snap, &live, 0, 5)], 4).is_err());
+        assert!(check(&[a], 5).is_err());
+        assert!(check(&[a, RecLane { src: &small, ..b }], 4).is_err());
+        assert!(check(&[a, RecLane { dst: &small, ..b }], 4).is_err());
     }
 }
