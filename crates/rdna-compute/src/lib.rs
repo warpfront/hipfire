@@ -173,6 +173,8 @@ pub mod railgun_quarantine;
 pub mod railgun_window;
 pub mod rank_head;
 pub mod rdna;
+#[cfg(feature = "deltanet")]
+pub mod recurrent_lanes;
 pub mod replay;
 pub mod retained_keys;
 pub mod rope;

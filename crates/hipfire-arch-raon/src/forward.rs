@@ -212,12 +212,6 @@ impl RaonWork {
         &self.rda_geom
     }
 
-    /// The `[rows, P]` recurrence-output scratch: the rollback replay discards
-    /// its recurrence output here (only the state update matters).
-    pub(crate) fn rda_discard(&self) -> &GpuTensor {
-        &self.rda.y
-    }
-
     /// Return every device buffer.
     pub fn free(self, gpu: &mut Gpu) {
         if let Err(e) = self.mhc.free(gpu) {
