@@ -328,7 +328,7 @@ impl Gpu {
         n_tokens: usize,
         grouped_rows: usize,
     ) -> bool {
-        self.arch == "gfx1151"
+        self.arch_caps.is_gfx1151()
             && moe_combine_v2_shape_supported(dim, k_top, n_tokens, grouped_rows)
             && (y_grouped_bf16.buf.as_ptr() as usize).is_multiple_of(16)
             && (x_residual.buf.as_ptr() as usize).is_multiple_of(16)

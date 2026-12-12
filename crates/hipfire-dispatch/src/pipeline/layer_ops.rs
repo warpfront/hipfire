@@ -1322,7 +1322,7 @@ fn project_rotated(
         (DType::Q8_0, true)
             if q8_trunk_prefill_wmma(gpu.qwen4_q8_prefill_wmma, route, gpu.few_row_limit()) =>
         {
-            if gpu.arch == "gfx1151"
+            if gpu.arch_caps.is_gfx1151()
                 && x.dtype == DType::F32
                 && output.dtype == DType::F32
                 && super::q8_prefill::q8_0_prefill_runs(
