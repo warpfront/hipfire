@@ -410,11 +410,11 @@ pub(super) fn resource_plan(args: &Args) -> Result<Value, String> {
     }))
 }
 
-/// Source-planned preload probe: metadata-only, before any production load.
-/// Opens the HFQ headers/index only (`HfqFile::open`, never payload reads),
-/// initialises the GPU bare for the typed predicates/quotes the existing
-/// authorities need, and calls the loader's metadata-only
-/// `qwen4_preload_resource_plan` with the ORDINARY loader ask: resolved
+/// Source-planned preload probe before any production load.
+/// Opens the base HFQ headers and index only. Stock-FP8 admission can also
+/// read and hash the `.mtp` sidecar tensor payloads to verify the head.
+/// Initializes the GPU for planning and calls `qwen4_preload_resource_plan`
+/// with the ordinary loader request: resolved
 /// backend / bases, `speculation.mtp`/`mtp_k` lifted from the process runtime
 /// config with the existing `parse_tri_state` API (`HIPFIRE_MTP_MODE`,
 /// default auto; `HIPFIRE_MTP_K`), explicit `--n-ctx` honored, planning
@@ -422,7 +422,7 @@ pub(super) fn resource_plan(args: &Args) -> Result<Value, String> {
 /// forced capture64). B resolves the effective MTP/max-k policy from that
 /// ask (retained default, head presence, floor, spill) exactly as the
 /// single-device load does. No `load()` call, no `hw_identity`
-/// binary/source hashing, no sidecar verification/hash, no symmetric payload
+/// binary/source hashing, no symmetric payload
 /// scan, no weight fulfillment, no worker startup, no capture arming. Output
 /// says `planning_only`/`source_planned`/`unmeasured`/`nonqualification`
 /// with `complete: false`, `qualification: nonqualification` explicitly:
@@ -452,8 +452,7 @@ pub(super) fn preload_plan(args: &Args) -> Result<Value, String> {
         return Err("preload plan: planning context is zero".into());
     }
     let path = args.model.as_path();
-    // Metadata-only open: header/index parse for `bytes_of` tenure. Never
-    // payload tensors, never sidecar hash/verification reads.
+    // Keep the base header/index open for `bytes_of`.
     let mut hfq =
         HfqFile::open(path).map_err(|e| format!("preload plan: open {}: {e}", path.display()))?;
     hipfire_loader::prepare_host_memory_for(path);
@@ -525,8 +524,7 @@ pub(super) fn preload_plan(args: &Args) -> Result<Value, String> {
         max_k,
     };
     let union = hipfire_loader::qwen4_preload_resource_plan(&gpu, &shared, &hfq)?;
-    let effective = &union["context"];
-    Ok(json!({
+    let mut report = json!({
         "schema": PRELOAD_PLAN_SCHEMA,
         "planning_only": true,
         "evidence_kind": PRELOAD_PLAN_EVIDENCE_KIND,
@@ -543,30 +541,10 @@ pub(super) fn preload_plan(args: &Args) -> Result<Value, String> {
             "kv_backend": backend.name(),
             "state_request": shared.state_quant,
         },
-        "loader_config": {
-            "spec_mtp": spec.mtp,
-            "spec_mtp_k": spec.mtp_k,
-            "spec_source": "runtime speculation.mtp/mtp_k (HIPFIRE_MTP_MODE/HIPFIRE_MTP_K, auto default; --max-k only when explicit)",
-            "ple_rows": {
-                "format": ple_choice.format.name(),
-                "origin": match &ple_choice.origin {
-                    hipfire_runtime::ple_sidecar::PleRowsOrigin::Embedded => {
-                        Value::String("embedded".into())
-                    }
-                    hipfire_runtime::ple_sidecar::PleRowsOrigin::Sidecar(sidecar) => {
-                        json!({"sidecar": sidecar.display().to_string()})
-                    }
-                },
-                "derived": ple_choice.derived,
-                "note": ple_choice.note,
-            },
-            "native_mtp_request": preload_native_mtp_request(effective)?,
-            "native_mtp_request_note": "resolved by the loader after head and route admission; native_mtp_shared is the preliminary request",
-            "effective": effective,
-            "capture_rows": "unallocated (no capture64 arming)",
-        },
-        "union": union,
-    }))
+    });
+    report["loader_config"] = preload_loader_config(spec, &ple_choice, &union["context"])?;
+    report["union"] = union;
+    Ok(report)
 }
 
 /// The `spec.mtp_k` ask for the preload plan: runtime auto (`None`) unless
@@ -576,10 +554,32 @@ pub(super) fn preload_spec_mtp_k(max_k_given: bool, max_k: usize) -> Option<usiz
     max_k_given.then_some(max_k)
 }
 
-fn preload_native_mtp_request(context: &Value) -> Result<bool, String> {
-    context["native_mtp"]
+fn preload_loader_config(
+    spec: SpecLoadCfg,
+    ple_choice: &PleRowsChoice,
+    effective: &Value,
+) -> Result<Value, String> {
+    let native_mtp = effective["native_mtp"]
         .as_bool()
-        .ok_or_else(|| "preload plan: missing effective native_mtp decision".into())
+        .ok_or_else(|| "preload plan: missing effective native_mtp decision".to_string())?;
+    Ok(json!({
+        "spec_mtp": spec.mtp,
+        "spec_mtp_k": spec.mtp_k,
+        "spec_source": "runtime speculation.mtp/mtp_k (HIPFIRE_MTP_MODE/HIPFIRE_MTP_K, auto default; --max-k only when explicit)",
+        "ple_rows": {
+            "format": ple_choice.format.name(),
+            "origin": match &ple_choice.origin {
+                PleRowsOrigin::Embedded => Value::String("embedded".into()),
+                PleRowsOrigin::Sidecar(sidecar) => json!({"sidecar": sidecar.display().to_string()}),
+            },
+            "derived": ple_choice.derived,
+            "note": ple_choice.note,
+        },
+        "native_mtp_request": native_mtp,
+        "native_mtp_request_note": "resolved by the loader after head and route admission; native_mtp_shared is the preliminary request",
+        "effective": effective,
+        "capture_rows": "unallocated (no capture64 arming)",
+    }))
 }
 
 /// The ordinary effective `shared.max_k` B's census plans: the explicit or
@@ -809,11 +809,21 @@ pub(crate) mod tests {
     fn preload_native_mtp_reports_admission_not_the_preliminary_request() {
         // Auto requests MTP for both forms of a stock-FP8 base. Only the
         // form with a bound head can retain it after loader admission.
-        let mut context = json!({"native_mtp_shared": true, "native_mtp": false});
-        assert_eq!(preload_native_mtp_request(&context), Ok(false));
-        context["native_mtp"] = json!(true);
-        assert_eq!(preload_native_mtp_request(&context), Ok(true));
-        assert!(preload_native_mtp_request(&json!({"native_mtp_shared": true})).is_err());
+        let choice = PleRowsChoice {
+            format: hipfire_config::memory::PleFormat::Q8,
+            origin: PleRowsOrigin::Embedded,
+            derived: false,
+            note: None,
+        };
+        let report =
+            |context: &Value| preload_loader_config(SpecLoadCfg::default(), &choice, context);
+        for admitted in [false, true] {
+            let context = json!({"native_mtp_shared": true, "native_mtp": admitted});
+            let config = report(&context).unwrap();
+            assert_eq!(config["effective"]["native_mtp"], admitted);
+            assert_eq!(config["native_mtp_request"], admitted);
+        }
+        assert!(report(&json!({"native_mtp_shared": true})).is_err());
     }
 
     #[test]
