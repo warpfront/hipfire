@@ -501,30 +501,11 @@ pub(super) fn preload_plan(args: &Args) -> Result<Value, String> {
     // (explicit/runtime ask clamped, else the GPU auto cap), computed with
     // the same authorities B's `qwen4_native_mtp_k` uses before placement.
     // B still reports its own effective resolution in `union.context`.
-    let shared_max_k = preload_effective_max_k(spec.mtp_k, runtime_cfg.mtp_k, &gpu.arch);
+    let max_k = preload_effective_max_k(spec.mtp_k, runtime_cfg.mtp_k, &gpu.arch);
     let path_str = path
         .to_str()
         .ok_or_else(|| format!("preload plan: {} is not UTF-8", path.display()))?
         .to_string();
-    // The ordinary-resolved request B charges: single-device `pp = tp = ep
-    // = 1`, retained-Redline fact, measured AR floor and head presence
-    // resolved exactly as `Qwen4Carrier::load` does before placement — the
-    // same policy B applies locally to its effective fields. No oracle
-    // forcing: `None` auto stays auto unless config/flags say otherwise.
-    let max_k = preload_effective_max_k(spec.mtp_k, runtime_cfg.mtp_k, &gpu.arch);
-    // Admit the already-open header/index for its typed profile; do not reopen
-    // the source or inspect tensor payloads just to classify the route.
-    let config = hipfire_arch_qwen4::artifact::admit_hfqm_artifact_on(&hfq, Some(&gpu.arch))
-        .map_err(|error| format!("preload plan: qwen4 artifact admission: {error}"))?
-        .config;
-    let route = hipfire_runtime::route_sku::resolve(&hfq, None)?.map(|route| route.sku);
-    let native_mtp = preload_native_mtp_for_profile(
-        spec.mtp,
-        &gpu.arch,
-        route,
-        &config.profile,
-        config.mtp.is_some(),
-    )?;
     let shared = Qwen4RankShared {
         batch: Default::default(),
         path: path_str,
@@ -538,12 +519,13 @@ pub(super) fn preload_plan(args: &Args) -> Result<Value, String> {
             .ok()
             .filter(|value| !value.is_empty()),
         spec,
-        native_mtp,
+        // Preliminary single-rank request, as in qwen4_mtp_requested. Only the
+        // loader knows whether a stock-FP8 base has a bound .mtp sidecar.
+        native_mtp: spec.mtp != Some(false),
         max_k,
     };
     let union = hipfire_loader::qwen4_preload_resource_plan(&gpu, &shared, &hfq)?;
-    // Effective fields come from B's resolved union, never the ask above.
-    let effective = union.get("context").cloned().unwrap_or(Value::Null);
+    let effective = &union["context"];
     Ok(json!({
         "schema": PRELOAD_PLAN_SCHEMA,
         "planning_only": true,
@@ -578,8 +560,8 @@ pub(super) fn preload_plan(args: &Args) -> Result<Value, String> {
                 "derived": ple_choice.derived,
                 "note": ple_choice.note,
             },
-            "native_mtp_request": shared.native_mtp,
-            "native_mtp_request_note": "ordinary-resolved request (B charges/reports its own effective fields alongside)",
+            "native_mtp_request": preload_native_mtp_request(effective)?,
+            "native_mtp_request_note": "resolved by the loader after head and route admission; native_mtp_shared is the preliminary request",
             "effective": effective,
             "capture_rows": "unallocated (no capture64 arming)",
         },
@@ -594,57 +576,10 @@ pub(super) fn preload_spec_mtp_k(max_k_given: bool, max_k: usize) -> Option<usiz
     max_k_given.then_some(max_k)
 }
 
-fn preload_native_mtp_for_profile(
-    spec_mtp: Option<bool>,
-    gpu_arch: &str,
-    route: Option<hipfire_runtime::route_sku::RouteSku>,
-    profile: &hipfire_arch_qwen4::config::Qwen4Profile,
-    has_head: bool,
-) -> Result<bool, String> {
-    let retained = hipfire_runtime::config::qwen4_mq4r_excludes_mtp(
-        gpu_arch,
-        route,
-        1,
-        1,
-        1,
-        profile.is_flash_next(),
-    );
-    if retained && spec_mtp == Some(true) {
-        return Err("preload plan: retained MQ4R replay excludes native MTP".into());
-    }
-    if has_head {
-        Ok(preload_native_mtp_for_floor(
-            spec_mtp,
-            retained,
-            profile.mtp_measured_ar_floor(gpu_arch),
-        ))
-    } else if spec_mtp == Some(true) {
-        Err(
-            "preload plan: native MTP (--spec mtp) was requested, but this profile has no MTP head"
-                .into(),
-        )
-    } else {
-        Ok(false)
-    }
-}
-
-/// The ordinary floor policy for a single-device Qwen4 planning load: the
-/// same `MtpMode` tri-state table B's private `qwen4_native_mtp_for_floor`
-/// applies — `off` stays AR, `on` attaches (refusing the retained default),
-/// `auto` attaches only off-retained with the producer's measured AR floor.
-pub(super) fn preload_native_mtp_for_floor(
-    spec_mtp: Option<bool>,
-    retained: bool,
-    measured_ar_floor: bool,
-) -> bool {
-    use hipfire_config::MtpMode;
-    match MtpMode::from_tri_state(spec_mtp) {
-        MtpMode::Off => false,
-        MtpMode::On => !retained,
-        auto @ MtpMode::Auto => {
-            !retained && hipfire_config::mtp_mode_admits(auto, measured_ar_floor)
-        }
-    }
+fn preload_native_mtp_request(context: &Value) -> Result<bool, String> {
+    context["native_mtp"]
+        .as_bool()
+        .ok_or_else(|| "preload plan: missing effective native_mtp decision".into())
 }
 
 /// The ordinary effective `shared.max_k` B's census plans: the explicit or
@@ -868,27 +803,17 @@ pub(crate) mod tests {
         assert_eq!(spec.mtp_k, None, "absent --max-k stays runtime auto");
         assert!(!(spec.mtp == Some(true)), "auto ask must not force MTP on");
         assert_eq!(preload_spec_mtp_k(true, 7), Some(7));
-        // The real floor table the single-device load applies: `off` stays
-        // AR, `on` attaches off-retained, `auto` needs the measured floor.
-        // Qwen4 declares the floor, so auto arms off-retained (B's verdict).
-        assert!(hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR);
-        assert!(!preload_native_mtp_for_floor(Some(false), false, true));
-        assert!(preload_native_mtp_for_floor(Some(true), false, true));
-        assert!(!preload_native_mtp_for_floor(Some(true), true, true));
-        assert!(preload_native_mtp_for_floor(None, false, true));
-        assert!(!preload_native_mtp_for_floor(None, true, true));
-        assert!(!preload_native_mtp_for_floor(None, false, false));
     }
 
     #[test]
-    fn preload_native_mtp_limits_the_gfx1151_mq4r_exception_to_flash_next() {
-        use hipfire_arch_qwen4::config::Qwen4Profile::{FlashNext, Moe35bA3b};
-        let sku = Some(hipfire_runtime::route_sku::RouteSku::Mq4r);
-        let decide =
-            |mtp, profile| preload_native_mtp_for_profile(mtp, "gfx1151", sku, profile, true);
-        assert_eq!(decide(None, &FlashNext), Ok(true));
-        assert_eq!(decide(None, &Moe35bA3b), Ok(false));
-        assert!(decide(Some(true), &Moe35bA3b).is_err());
+    fn preload_native_mtp_reports_admission_not_the_preliminary_request() {
+        // Auto requests MTP for both forms of a stock-FP8 base. Only the
+        // form with a bound head can retain it after loader admission.
+        let mut context = json!({"native_mtp_shared": true, "native_mtp": false});
+        assert_eq!(preload_native_mtp_request(&context), Ok(false));
+        context["native_mtp"] = json!(true);
+        assert_eq!(preload_native_mtp_request(&context), Ok(true));
+        assert!(preload_native_mtp_request(&json!({"native_mtp_shared": true})).is_err());
     }
 
     #[test]
