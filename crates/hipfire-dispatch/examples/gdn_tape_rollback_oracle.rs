@@ -848,15 +848,16 @@ fn timing(gpu: &mut Gpu, rng: &mut Rng) {
     let rows = [4; 16];
     let mut fixture = Fixture::new(gpu, rng, LAYERS, &rows, false, false);
     fixture.prepare_reference_tables(gpu);
+    let lanes = fixture.lane_ops(World::C, &rows);
     println!("time | lanes | singleton A us | tape step C us");
     for n in [1, 2, 4, 8, 16] {
-        let keeps = vec![4; n];
-        let frames = frame_count(LAYERS, &keeps);
-        let a = time_us(gpu, ITERATIONS, |gpu| reference_a(gpu, &fixture, &keeps));
+        let keeps = &rows[..n];
+        let frames = frame_count(LAYERS, keeps);
+        let a = time_us(gpu, ITERATIONS, |gpu| reference_a(gpu, &fixture, keeps));
         wrap_to_same_frame_base(frames);
+        let op = fixture.op(&lanes[..n]);
         let c = time_us(gpu, ITERATIONS, |gpu| {
-            let lanes = fixture.lane_ops(World::C, &keeps);
-            execute_gdn_tape_rollback(gpu, &fixture.op(&lanes)).expect("timed lanes rollback");
+            execute_gdn_tape_rollback(gpu, &op).expect("timed lanes rollback");
         });
         println!("time | {n} | {a:.1} | {c:.1}");
     }
