@@ -1224,6 +1224,7 @@ def self_test():
     assert isolation_check(part) is False
     tap_self_test()
     conc_self_test()
+    perf_self_test()
     batch_occupancy_self_test()
     print("self-test ok")
 
@@ -2304,28 +2305,33 @@ def perf_ok(m, decode_gain=False):
 
 
 def run_perf(args, route, out):
-    """Interleaved fresh loads, median of --perf-reps per arm."""
+    """One daemon per arm serves all --perf-reps (HIPF-1129): the reps share binary, fixture,
+    env and load, so they share the load. Each rep's prompt opens with its number, so no rep
+    reuses the prefix of another beyond the chat template (more than 5 % of the prompt fails)."""
     rows = {arm: [] for arm in ARMS}
-    for rep in range(args.perf_reps):
-        for arm in ARMS:
-            env = dict(os.environ, **route.get("env", {}), HIPFIRE_ENGINE_LOOP=arm)
-            d = Daemon(args.daemon, env, f"{out}/{route['name']}.perf.{arm}.{rep}", args.timeout)
-            try:
-                d.load(route["model"], route.get("load", {}))
-                d.generate("warm", greedy("Hello.", 8))
+    for arm in ARMS:
+        env = dict(os.environ, **route.get("env", {}), HIPFIRE_ENGINE_LOOP=arm)
+        d = Daemon(args.daemon, env, f"{out}/{route['name']}.perf.{arm}", args.timeout)
+        try:
+            d.load(route["model"], route.get("load", {}))
+            d.generate("warm", greedy("Hello.", 8))
+            for rep in range(args.perf_reps):
                 host = host_state(d.p.pid)
                 # no ignore_eos on the wire: the counting tail keeps decode going to the budget
-                r = d.generate("perf", greedy(LONG + "\nThen count from 1 to 500, comma separated.",
-                                              route.get("perf_decode_tokens", 256)))
-            finally:
-                d.close()
-            dn = r["done"]
-            # Routes without the *_tok_s fields: same prompt on both arms, so a rate
-            # from prefill_ms (and tokens/decode_ms) gives the same relative delta.
-            pre = dn.get("prefill_tok_s") or (1000 / dn["prefill_ms"] if dn.get("prefill_ms") else None)
-            dec = dn.get("decode_tok_s") or (1000 * dn["tokens"] / dn["decode_ms"] if dn.get("decode_ms") else None)
-            rows[arm].append({"prefill_tok_s": pre, "decode_tok_s": dec, "host": host,
-                              "prefill_field": "prefill_tok_s" if dn.get("prefill_tok_s") else "1000/prefill_ms"})
+                r = d.generate(f"perf{rep}", greedy(f"{rep}. " + LONG + "\nThen count from 1 to 500, comma separated.",
+                                                    route.get("perf_decode_tokens", 256)))
+                dn = r["done"]
+                cached, fresh = dn.get("cached_tokens") or 0, dn.get("prefill_tokens") or 0
+                if cached > 0.05 * (cached + fresh):
+                    raise RuntimeError(f"perf {arm} rep {rep} reused {cached} of {cached + fresh} prompt tokens")
+                # Routes without the *_tok_s fields: same prompt on both arms, so a rate
+                # from prefill_ms (and tokens/decode_ms) gives the same relative delta.
+                pre = dn.get("prefill_tok_s") or (1000 / dn["prefill_ms"] if dn.get("prefill_ms") else None)
+                dec = dn.get("decode_tok_s") or (1000 * dn["tokens"] / dn["decode_ms"] if dn.get("decode_ms") else None)
+                rows[arm].append({"prefill_tok_s": pre, "decode_tok_s": dec, "host": host, "cached_tokens": cached,
+                                  "prefill_field": "prefill_tok_s" if dn.get("prefill_tok_s") else "1000/prefill_ms"})
+        finally:
+            d.close()
     summary = {}
     for arm in ARMS:
         summary[arm] = {k: statistics.median(x[k] for x in rows[arm] if x[k] is not None)
@@ -2336,6 +2342,46 @@ def run_perf(args, route, out):
         summary[f"{k}_delta_pct"] = round(100 * (en - lg) / lg, 2) if lg and en else None
     summary["g_perf"] = perf_ok(summary, route.get("perf_decode_gain", False))
     return {"reps": rows, "median": summary}
+
+
+def perf_self_test():
+    """run_perf starts one daemon per arm for all reps, gives each rep its own prompt, and refuses reps that reuse a prefix."""
+    fake = '''#!{py}
+import json, os, sys
+open(os.environ["FAKE_OUT"] + ".starts", "a").write("x\\n")
+calls = 0
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "generate":
+        calls += 1
+        open(os.environ["FAKE_OUT"] + ".prompts", "a").write(json.dumps(m["prompt"]) + "\\n")
+        cached = 1000 if os.environ.get("FAKE_REUSE") and calls > 2 else 0  # call 1 is the warm request
+        print(json.dumps({{"type": "token", "id": m["id"], "text": "x"}}))
+        print(json.dumps({{"type": "done", "id": m["id"], "tokens": 4, "prefill_ms": 100.0, "decode_ms": 40.0,
+                          "cached_tokens": cached, "prefill_tokens": 1000 - cached}}))
+    elif m["type"] in ("load", "unload"):
+        print(json.dumps({{"type": m["type"] + "ed"}}))
+    sys.stdout.flush()
+'''
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        daemon = tmp / "daemon"
+        daemon.write_text(fake.format(py=sys.executable))
+        daemon.chmod(0o755)
+        args = types.SimpleNamespace(daemon=str(daemon), timeout=30, perf_reps=3)
+        route = {"name": "t", "model": "m", "env": {"FAKE_OUT": str(tmp / "fake")}}
+        got = run_perf(args, route, tmp)
+        assert len((tmp / "fake.starts").read_text().split()) == len(ARMS)  # one start per arm, not per rep
+        prompts = [json.loads(x) for x in (tmp / "fake.prompts").read_text().splitlines()]
+        assert len(prompts) == len(ARMS) * (1 + args.perf_reps) and len(set(prompts)) == 1 + args.perf_reps
+        assert all(len(rows) == args.perf_reps for rows in got["reps"].values()) and got["median"]["g_perf"]
+        route["env"]["FAKE_REUSE"] = "1"
+        try:
+            run_perf(args, route, tmp)
+        except RuntimeError as err:
+            assert "reused 1000 of 1000" in str(err), err
+        else:
+            raise AssertionError("a rep that reused its predecessor's prompt passed")
 
 
 # ── Concurrency matrix (`--conc`, HIPF-472) ─────────────────────────────────
