@@ -2113,7 +2113,7 @@ fn takeover_probe(gpu: &Gpu, start: Instant) -> TakeoverProbe {
 /// 8 ~98) plus ~2.7 ms per draft step.
 pub(crate) const MTP_WINDOW_COST: [f32; 8] = [1.0, 1.7, 1.87, 2.25, 2.55, 2.75, 3.0, 3.6];
 
-/// [`MTP_WINDOW_COST`] of the Qwen4-35B-A3B on exact gfx1201 (R9700): warm retained verify tapes
+/// [`MTP_WINDOW_COST`] of the Qwen4-35B-A3B on exact gfx1201, measured on a USB4 eGPU R9700: warm retained verify tapes
 /// (every key recorded), `HIPFIRE_MTP_PHASE_TIMING` windows of five greedy 480-token generates, the
 /// median window wall plus the median gap to the next window of each draft count, in units of the
 /// interleaved route's cost per emitted token plus that gap (11.31 ms)

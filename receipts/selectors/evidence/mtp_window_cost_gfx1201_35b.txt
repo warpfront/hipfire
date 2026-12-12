@@ -1,7 +1,8 @@
 MTP_WINDOW_COST_GFX1201_35B (hipfire-arch-qwen4/src/mtp_spec.rs): window-cost prior of the Qwen4-35B-A3B native MTP
 drafter on exact gfx1201, in units of one interleaved-route emitted token.
 
-card: Radeon AI PRO R9700 (gfx1201, eGPU). model: qwen4-35b-a3b.mq4-xts-rtn-sym. daemon direct (stdin protocol), load
+card: Radeon AI PRO R9700 (gfx1201) in a USB4 enclosure (256 MB BAR, 210 W power cap); a lab R9700 decodes this artifact
+~2x faster per AR step (141 vs 72 tok/s on beta), so its ratios may differ. model: qwen4-35b-a3b.mq4-xts-rtn-sym. daemon direct (stdin protocol), load
 {max_seq 4096, kv_mode q8, dflash off}, HIPFIRE_SPECULATION=mtp, HIPFIRE_MTP_PHASE_TIMING=1 (per-window synced phases),
 greedy 480-token generates; build = this branch with EP_A8_NT1_MAX_ROWS = 512.
 

@@ -5,9 +5,9 @@
   "row_key": "launch_rows",
   "covers": true,
   "arch": "gfx1201",
-  "card": "Radeon AI PRO R9700 (eGPU), qwen4-35b-a3b MTP verify tapes, Redline ledger gpu_span_ns",
+  "card": "Radeon AI PRO R9700 in a USB4 enclosure (256 MB BAR, 210 W cap), qwen4-35b-a3b MTP verify tapes, Redline ledger gpu_span_ns",
   "summary": "A8 grouped GEMM tile-run width on the Qwen4-35B-A3B retained verify tapes (grouped rows = verify rows * 128). One-tile runs (NT1) vs two-tile runs (NT2), unperturbed tape GPU ms: 2 rows 10.29 vs 10.28-10.33, 3 rows 11.10 vs 11.09-11.27 (tie), 4 rows 12.47 vs 13.63-13.67 (NT2's down GEMM 61 us per layer vs 28.5), 5 rows 13.28 vs 13.05-13.08, 6 rows 14.26 vs 13.84-13.90, 7 rows 16.32 vs 15.58-15.65 (NT2 ahead). So bounds up to 512 (<= 4 rows, no expert can hold two tiles) take NT1 and larger bounds keep NT2; the new selector measures 10.25 / 11.08 / 12.41 / 13.05 / 13.87 / 15.66.",
   "records": [
-    {"path": "receipts/selectors/evidence/ep_a8_nt1_max_rows.txt", "sha256": "0ff90aeb7bd7de2fef77dd6c5169445ebb26343f9bf413bed264be3f9aa2cf38"}
+    {"path": "receipts/selectors/evidence/ep_a8_nt1_max_rows.txt", "sha256": "c2f8dea539ceb90efcf048b1343df7e287d47ca90f22bd227cb7b7f800f9b588"}
   ]
 }

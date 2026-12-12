@@ -1,5 +1,5 @@
 EP_A8_NT1_MAX_ROWS = 512 (grouped-row bound, i.e. the A8 GEMMs' m_total)
-card: Radeon AI PRO R9700 (gfx1201, eGPU), qwen4-35b-a3b.mq4-xts-rtn-sym, daemon direct (stdin protocol),
+card: Radeon AI PRO R9700 (gfx1201) in a USB4 enclosure (256 MB BAR, 210 W power cap), qwen4-35b-a3b.mq4-xts-rtn-sym, daemon direct (stdin protocol),
       load {max_seq 4096, kv_mode q8, dflash off}, HIPFIRE_SPECULATION=mtp, greedy, 480-token generates of three
       prompts (refrigerator / lighthouse / ISO-8601 parser) twice each in one daemon lifetime.
 metric: Redline ledger (HIPFIRE_REDLINE_LEDGER, no _TIMING: unperturbed) replay_summary.gpu_span_ns / replays of
