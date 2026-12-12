@@ -1334,6 +1334,12 @@ fn q8_x2_case_inputs(
                         K,
                     )
                     .map_err(err)?;
+                    if gpu.last_launched_kernel() != Some(q8_decode_symbol(K)) {
+                        return Err(format!(
+                            "Q8 x2 row {c} matrix {i}: unexpected singleton route {:?}",
+                            gpu.last_launched_kernel()
+                        ));
+                    }
                 }
             }
             Ok(())

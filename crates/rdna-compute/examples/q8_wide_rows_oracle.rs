@@ -508,6 +508,32 @@ fn source_bundle(
             return Err(format!("source/manifest {key} mismatch"));
         }
     }
+    validate_capture_rows(&source, index)?;
+    println!("capture_source name={} source_path={:?} source_sha256={} manifest_path={:?} manifest_sha256={} model_sha256={} prompt_sha256={} retained_identity_claim=false",
+        source["name"], source_pin.path, source_pin.sha256, manifest_pin.path,
+        manifest_pin.sha256, source["model"]["sha256"], source["prompt"]["sha256"]);
+    Ok((source, source_base))
+}
+
+fn validate_capture_rows(source: &serde_json::Value, index: &serde_json::Value) -> Result<()> {
+    let threads = match source["singleton"]["symbol"].as_str() {
+        Some(
+            "gemv_q8_0_k2560_staged"
+            | "gemv_q8_0_k2560_staged_pair"
+            | "gemv_q8_0_k2560_staged_rows_x2"
+            | "gemv_bf16_xf32_x2_q8_0_k2560_staged_pair",
+        ) => 32,
+        Some("gemv_q8_0_wide") => 64,
+        Some(
+            "gemv_q8_0_k320_staged"
+            | "gemv_q8_0_wide_k256_staged"
+            | "gemv_q8_0_wide_k512_staged"
+            | "gemv_q8_0_wide_k640_staged",
+        ) => 128,
+        Some("gemv_q8_0_k8") => 256,
+        _ => return Err("unsupported capture singleton".into()),
+    };
+    let block = serde_json::json!([threads, 1, 1]);
     let records = source["captures"]
         .as_array()
         .filter(|v| v.len() == MAXR)
@@ -534,16 +560,58 @@ fn source_bundle(
                         .any(|n| n.as_u64().is_none_or(|n| n == 0 || n > u32::MAX as u64))
             })
             || record["grid"] != records[0]["grid"]
-            || record["block"] != serde_json::json!([32, 1, 1])
+            || record["block"] != block
             || record["shared_mem"] != 0
         {
             return Err(format!("invalid actual source row {row}"));
         }
     }
-    println!("capture_source name={} source_path={:?} source_sha256={} manifest_path={:?} manifest_sha256={} model_sha256={} prompt_sha256={} retained_identity_claim=false",
-        source["name"], source_pin.path, source_pin.sha256, manifest_pin.path,
-        manifest_pin.sha256, source["model"]["sha256"], source["prompt"]["sha256"]);
-    Ok((source, source_base))
+    Ok(())
+}
+
+#[test]
+fn capture_requires_the_callers_block_on_every_row() {
+    use serde_json::json;
+    let ids: Vec<_> = (0..MAXR).collect();
+    let index = json!({"positions": ids, "tokens": ids});
+    let records: Vec<_> = ids
+        .iter()
+        .map(|row| {
+            json!({
+                "row": row, "position": row, "token": row, "occurrence": 0,
+                "grid": [1, 1, 1], "shared_mem": 0
+            })
+        })
+        .collect();
+    let mut source = json!({"singleton": {}, "captures": records});
+    for (symbol, threads) in [
+        ("gemv_q8_0_k2560_staged", 32),
+        ("gemv_q8_0_k2560_staged_pair", 32),
+        ("gemv_q8_0_k2560_staged_rows_x2", 32),
+        ("gemv_bf16_xf32_x2_q8_0_k2560_staged_pair", 32),
+        ("gemv_q8_0_wide", 64),
+        ("gemv_q8_0_k320_staged", 128),
+        ("gemv_q8_0_wide_k256_staged", 128),
+        ("gemv_q8_0_wide_k512_staged", 128),
+        ("gemv_q8_0_wide_k640_staged", 128),
+        ("gemv_q8_0_k8", 256),
+    ] {
+        source["singleton"]["symbol"] = json!(symbol);
+        for width in [32, 64, 128, 256] {
+            for record in source["captures"].as_array_mut().unwrap() {
+                record["block"] = json!([width, 1, 1]);
+            }
+            assert_eq!(
+                validate_capture_rows(&source, &index).is_ok(),
+                width == threads,
+                "{symbol} width={width}"
+            );
+            if width == threads {
+                source["captures"][MAXR - 1]["block"] = json!([width, 2, 1]);
+                assert!(validate_capture_rows(&source, &index).is_err());
+            }
+        }
+    }
 }
 
 fn same_payload(a_base: &Path, a: &CaptureFile, b_base: &Path, b: &CaptureFile) -> Result<()> {
