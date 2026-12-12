@@ -4971,6 +4971,15 @@ mod admit_dflash_verify_pm4_tests {
     }
 
     #[test]
+    fn rejects_gfx1150() {
+        assert!(admit(Args {
+            arch: "gfx1150",
+            ..Args::default()
+        })
+        .is_err());
+    }
+
+    #[test]
     fn rejects_multi_gpu() {
         let err = admit(Args {
             single_gpu: false,
