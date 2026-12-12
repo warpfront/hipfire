@@ -19472,10 +19472,16 @@ impl Gpu {
                 },
             );
         }
-        // gfx1151, K = 640 (Qwen4 decode shared-expert down): gemv_q8_0_wide's
+        // gfx1151, K = 640 (Qwen4 decode shared-expert down) and K = 256 / 512
+        // (Qwen4-35B decode HC read up, shared-expert down): gemv_q8_0_wide's
         // math on rows staged through LDS, four per block (bitwise).
-        if self.arch_caps.is_gfx1151() && k == 640 {
-            const FUNC: &str = "gemv_q8_0_wide_k640_staged";
+        if self.arch_caps.is_gfx1151() && matches!(k, 256 | 512 | 640) {
+            #[allow(non_snake_case)]
+            let FUNC = match k {
+                256 => "gemv_q8_0_wide_k256_staged",
+                512 => "gemv_q8_0_wide_k512_staged",
+                _ => "gemv_q8_0_wide_k640_staged",
+            };
             self.ensure_kernel(
                 "qwen4_gemv_q8_0_wide",
                 kernels::QWEN4_GEMV_Q8_0_WIDE_SRC,
