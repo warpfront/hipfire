@@ -1656,29 +1656,29 @@ impl GatedDeltaRollbackLanes<'_> {
 /// F32 lanes run one per-lane call each.
 pub fn gated_delta_rollback_lanes(gpu: &mut Gpu, p: &GatedDeltaRollbackLanes<'_>) -> HipResult<()> {
     p.validate()?;
-    let kernel = match p.format {
-        GdnStateFormat::F32 if gpu.arch_caps.is_gfx942() => {
-            for lane in p.lanes {
-                gated_delta_rollback_layers(
-                    gpu,
-                    &GatedDeltaRollbackLayers {
-                        table: lane.table,
-                        discard: p.discard,
-                        format: p.format,
-                        layers: p.layers,
-                        rows: lane.rows,
-                        keep: lane.keep,
-                        from: lane.from,
-                        to: lane.to,
-                        qkv_width: p.qkv_width,
-                        key_heads: p.key_heads,
-                        value_heads: p.value_heads,
-                        position: lane.position,
-                    },
-                )?;
-            }
-            return Ok(());
+    if p.format == GdnStateFormat::F32 && gpu.arch_caps.is_gfx942() {
+        for lane in p.lanes {
+            gated_delta_rollback_layers(
+                gpu,
+                &GatedDeltaRollbackLayers {
+                    table: lane.table,
+                    discard: p.discard,
+                    format: p.format,
+                    layers: p.layers,
+                    rows: lane.rows,
+                    keep: lane.keep,
+                    from: lane.from,
+                    to: lane.to,
+                    qkv_width: p.qkv_width,
+                    key_heads: p.key_heads,
+                    value_heads: p.value_heads,
+                    position: lane.position,
+                },
+            )?;
         }
+        return Ok(());
+    }
+    let kernel = match p.format {
         GdnStateFormat::F32 => "gated_delta_rollback_lanes_f32",
         GdnStateFormat::Q8 => "gated_delta_rollback_lanes_q8",
         GdnStateFormat::Q8Ef => "gated_delta_rollback_lanes_q8ef",
