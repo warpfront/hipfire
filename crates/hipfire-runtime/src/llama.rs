@@ -2837,6 +2837,7 @@ fn forward_prefill_chunk(
                 output_gate: None,
                 output_awq_scale: None,
                 output: &pbs.fa_attn_out_batch,
+                slots: None,
             };
             attention_family()
                 .run_attention(q8_attn_ctx.as_ref().unwrap(), gpu, &plan, &io)
@@ -4708,6 +4709,7 @@ fn llama_kv_write_attend(
             output_gate: None,
             output_awq_scale: None,
             output: &scratch.attn_out,
+            slots: None,
         };
         attention_family()
             .run_attention(&ctx, gpu, &plan, &io)
@@ -5127,6 +5129,7 @@ impl crate::arch_spec::DenseArch for LlamaDense<'_> {
             output_gate: None,
             output_awq_scale: None,
             output: &s.attn_out,
+            slots: None,
         };
         Ok(Some((plan, io)))
     }

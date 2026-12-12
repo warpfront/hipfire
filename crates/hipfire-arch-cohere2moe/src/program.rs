@@ -307,6 +307,7 @@ impl<'a> LayerRefs<'a> {
                     output_gate: None,
                     output_awq_scale: None,
                     output: b.attn_out,
+                    slots: None,
                 },
             },
             b.project_residual(wo, b.attn_out),

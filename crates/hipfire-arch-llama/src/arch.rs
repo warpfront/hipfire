@@ -500,6 +500,7 @@ impl Llama {
                     output_gate: None,
                     output_awq_scale: None,
                     output: &scratch.attn_out,
+                    slots: None,
                 };
                 family
                     .run_attention(&ctx, gpu, &plan, &io)

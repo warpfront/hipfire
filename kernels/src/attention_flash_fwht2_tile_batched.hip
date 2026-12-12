@@ -34,9 +34,7 @@ __global__ void attention_flash_fwht2_tile_batched(
     int block_cols,
 #ifdef HIPFIRE_KV_SLOT_PAGED
     int v_mode,                                 // 8 = Q8_0 V (only mode for fwht2; lloyd2 is Task 6)
-    int /*window*/,                            // consumed-but-unused: keeps this
-                                               // positionally aligned with
-                                               // slot_descs/row_slot below
+    int window,                                // sliding-window span; <= 0 = full causal
     const KvSlotDesc* __restrict__ slot_descs, // [n_slots] or nullptr = legacy
     const int* __restrict__ row_slot           // [total_batch] or nullptr = legacy
 #else
@@ -75,6 +73,22 @@ __global__ void attention_flash_fwht2_tile_batched(
     if (tile_start >= seq_len) return;
     const int tile_end = min(tile_start + tile_size, seq_len);
     const int tile_len = tile_end - tile_start;
+#ifdef HIPFIRE_KV_SLOT_PAGED
+    // Sliding window, same contract as attention_flash_q8_0_tile_batched:
+    // keys below win_lo are masked, and a tile wholly below it publishes an
+    // empty partial (the reduce skips tile_sum <= 0). Descriptor launches
+    // only: the legacy module has no window argument.
+    const int win_lo = (window > 0) ? (seq_len - window) : 0;
+    if (window > 0 && tile_end <= win_lo) {
+        if (tid == 0) {
+            float* pe = partials + ((long long)local_bid * n_heads + h) * max_tiles * (2 + head_dim)
+                                 + tile_id * (2 + head_dim);
+            pe[0] = -1e30f;
+            pe[1] = 0.0f;
+        }
+        return;
+    }
+#endif
 
     const int kv_group = n_heads / n_kv_heads;
     const int kv_h = h / kv_group;
@@ -110,6 +124,12 @@ __global__ void attention_flash_fwht2_tile_batched(
 
     for (int t_local = 0; t_local < tile_len; t_local++) {
         int t = tile_start + t_local;
+#ifdef HIPFIRE_KV_SLOT_PAGED
+        if (t < win_lo) {                  // outside the window; t is wave-uniform
+            if (tid == 0) scores[t_local] = -INFINITY;
+            continue;
+        }
+#endif
 #ifdef HIPFIRE_KV_SLOT_PAGED
         const unsigned char* kb = k_cache + kv_offset_for_k(desc, t, k_bytes_per_pos) + k_head_off;
 #else

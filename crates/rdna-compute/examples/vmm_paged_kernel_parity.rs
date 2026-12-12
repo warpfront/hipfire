@@ -424,6 +424,7 @@ fn attention_parity(gpu: &mut Gpu) {
                 None,
                 0,
                 0,
+                0,
                 Some(descs),
                 Some(&row_slot),
             )
