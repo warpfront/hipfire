@@ -1,6 +1,5 @@
 //! Multi-queue AQL record/replay.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -120,10 +119,7 @@ fn apply_quiescence_transition(
 pub struct SingleQueuePm4Ib {
     queues: Option<QueueSet>,
     serial_queue: Option<Arc<SerialPm4QueueGroup>>,
-    device_agent: u64,
     queue_id: u64,
-    has_scratch: bool,
-    used: Cell<bool>,
     completion: CompletionSignal,
     indirect: KernargBuffer,
     batch: Vec<PacketImage>,
@@ -159,51 +155,43 @@ impl SerialPm4Queue {
             .is_some_and(|group| group.queues.lock().map_or(true, |q| q.is_none()))
     }
 
-    /// Attach a fresh scratch-free graph to this queue group.
-    ///
-    /// Scratch graphs remain independent. Keep one instance for the graphs
-    /// that must share a queue, and attach each graph before its first use.
-    pub fn attach(&mut self, graph: &mut SingleQueuePm4Ib) -> Result<(), ReplayError> {
-        if graph.serial_queue.is_some() {
-            return Err(ReplayError::SerialPm4QueueAlreadyAttached);
-        }
-        let Some(queues) = graph.queues.as_ref() else {
-            return Err(ReplayError::SerialPm4QueueAlreadyAttached);
-        };
-        let Some(scratch_binding) = queues.scratch_binding(0) else {
-            return Err(ReplayError::GraphInactive);
-        };
-        if graph.has_scratch || scratch_binding != (0, 0) {
-            return Ok(());
-        }
-        if graph.used.get() || graph.in_flight || !graph.usable || !graph.retired {
-            return Err(ReplayError::SerialPm4QueueGraphAlreadyUsed);
-        }
+    /// Create a synchronous tape. Scratch bindings belong to the ROCr queue,
+    /// so scratch-bearing streams always get a dedicated queue.
+    pub fn create_profiled_gfx11(
+        &mut self,
+        device: &GpuDevice,
+        pool: &KernargPool,
+        ib_pool: Option<&KernargPool>,
+        commands: &Gfx10Pm4CommandBuffer,
+    ) -> Result<SingleQueuePm4Ib, ReplayError> {
+        SingleQueuePm4Ib::create_profiled_legacy(device, pool, commands, ib_pool, Some(self))
+    }
 
+    fn acquire(&mut self, device: &GpuDevice) -> Result<Arc<SerialPm4QueueGroup>, ReplayError> {
         if let Some(group) = self.group.as_ref() {
-            if group.device_agent != graph.device_agent {
+            if group.device_agent != device.agent_handle() {
                 return Err(ReplayError::SerialPm4QueueDeviceMismatch {
                     expected: group.device_agent,
-                    actual: graph.device_agent,
+                    actual: device.agent_handle(),
                 });
             }
             if self.is_poisoned() {
                 return Err(ReplayError::SerialPm4QueuePoisoned);
             }
-            drop(graph.queues.take().expect("queue presence was checked"));
-            graph.queue_id = group.queue_id;
-            graph.serial_queue = Some(Arc::clone(group));
-        } else {
-            let queues = graph.queues.take().expect("queue presence was checked");
-            let group = Arc::new(SerialPm4QueueGroup {
-                device_agent: graph.device_agent,
-                queue_id: graph.queue_id,
-                queues: Mutex::new(Some(queues)),
-            });
-            graph.serial_queue = Some(Arc::clone(&group));
-            self.group = Some(group);
+            return Ok(Arc::clone(group));
         }
-        Ok(())
+        let queues = QueueSet::create(device, 1, *device.queue_size_range().start())?;
+        let queue_id = queues
+            .queue_ids()
+            .next()
+            .expect("one queue was just created");
+        let group = Arc::new(SerialPm4QueueGroup {
+            device_agent: device.agent_handle(),
+            queue_id,
+            queues: Mutex::new(Some(queues)),
+        });
+        self.group = Some(Arc::clone(&group));
+        Ok(group)
     }
 }
 
@@ -219,6 +207,7 @@ impl SingleQueuePm4Ib {
             None,
             &commands.as_bytes(),
             commands.len_dwords(),
+            None,
             None,
             None,
             None,
@@ -239,6 +228,7 @@ impl SingleQueuePm4Ib {
             Some(ib_pool),
             &commands.as_bytes(),
             commands.len_dwords(),
+            None,
             None,
             None,
             None,
@@ -271,6 +261,7 @@ impl SingleQueuePm4Ib {
             Some(timestamps),
             Some(frequency_hz),
             None,
+            None,
         )
     }
 
@@ -289,6 +280,7 @@ impl SingleQueuePm4Ib {
             None,
             None,
             commands.scratch(),
+            None,
         )
     }
 
@@ -308,6 +300,7 @@ impl SingleQueuePm4Ib {
             None,
             None,
             commands.scratch(),
+            None,
         )
     }
 
@@ -346,6 +339,7 @@ impl SingleQueuePm4Ib {
             Some(timestamps),
             Some(frequency_hz),
             None,
+            None,
         )
     }
 
@@ -371,6 +365,7 @@ impl SingleQueuePm4Ib {
             Some(timestamps),
             Some(frequency_hz),
             None,
+            None,
         )
     }
 
@@ -379,7 +374,7 @@ impl SingleQueuePm4Ib {
         pool: &KernargPool,
         commands: &Gfx10Pm4CommandBuffer,
     ) -> Result<Self, ReplayError> {
-        Self::create_profiled_legacy(device, pool, commands)
+        Self::create_profiled_legacy(device, pool, commands, None, None)
     }
 
     pub fn create_profiled_gfx11(
@@ -387,13 +382,15 @@ impl SingleQueuePm4Ib {
         pool: &KernargPool,
         commands: &Gfx10Pm4CommandBuffer,
     ) -> Result<Self, ReplayError> {
-        Self::create_profiled_legacy(device, pool, commands)
+        Self::create_profiled_legacy(device, pool, commands, None, None)
     }
 
     fn create_profiled_legacy(
         device: &GpuDevice,
         pool: &KernargPool,
         commands: &Gfx10Pm4CommandBuffer,
+        ib_pool: Option<&KernargPool>,
+        serial: Option<&mut SerialPm4Queue>,
     ) -> Result<Self, ReplayError> {
         if commands.is_empty() {
             return Err(ReplayError::EmptyGraph);
@@ -406,12 +403,13 @@ impl SingleQueuePm4Ib {
         Self::create_encoded(
             device,
             pool,
-            None,
+            ib_pool,
             &timed.as_bytes(),
             timed.len_dwords(),
             Some(timestamps),
             Some(frequency_hz),
             commands.scratch(),
+            serial,
         )
     }
 
@@ -423,24 +421,7 @@ impl SingleQueuePm4Ib {
         ib_pool: &KernargPool,
         commands: &Gfx10Pm4CommandBuffer,
     ) -> Result<Self, ReplayError> {
-        if commands.is_empty() {
-            return Err(ReplayError::EmptyGraph);
-        }
-        let mut timestamps = pool.allocate_executable_bytes(16)?;
-        timestamps.as_mut_bytes().fill(0);
-        let start = timestamps.address() as usize as u64;
-        let timed = commands.with_gpu_timestamps(start, start + 8);
-        let frequency_hz = device.gpu_timestamp_frequency_hz()?;
-        Self::create_encoded(
-            device,
-            pool,
-            Some(ib_pool),
-            &timed.as_bytes(),
-            timed.len_dwords(),
-            Some(timestamps),
-            Some(frequency_hz),
-            commands.scratch(),
-        )
+        Self::create_profiled_legacy(device, pool, commands, Some(ib_pool), None)
     }
 
     /// GFX10/GFX11 attribution tape: a stamp after every dispatch and after
@@ -474,6 +455,7 @@ impl SingleQueuePm4Ib {
             Some(timestamps),
             Some(frequency_hz),
             commands.scratch(),
+            None,
         )
     }
 
@@ -487,6 +469,7 @@ impl SingleQueuePm4Ib {
         timestamps: Option<KernargBuffer>,
         timestamp_frequency_hz: Option<u64>,
         scratch: Option<&Gfx10Scratch>,
+        serial: Option<&mut SerialPm4Queue>,
     ) -> Result<Self, ReplayError> {
         if dwords == 0 {
             return Err(ReplayError::EmptyGraph);
@@ -506,25 +489,28 @@ impl SingleQueuePm4Ib {
         let completion = CompletionSignal::new(device)?;
         let packet =
             PacketImage::pm4_indirect_buffer(indirect.address(), dwords, completion.raw())?;
-        let queue_size = *device.queue_size_range().start();
-        let mut queues = QueueSet::create(device, 1, queue_size)?;
-        let has_scratch = scratch.is_some();
-        if let Some(scratch) = scratch {
-            queues
-                .bind_scratch(0, scratch)
-                .expect("one queue was just created");
-        }
-        let queue_id = queues
-            .queue_ids()
-            .next()
-            .expect("one queue was just created");
+        let (queues, serial_queue, queue_id) =
+            if let Some(owner) = serial.filter(|_| scratch.is_none()) {
+                let group = owner.acquire(device)?;
+                let id = group.queue_id;
+                (None, Some(group), id)
+            } else {
+                let mut queues = QueueSet::create(device, 1, *device.queue_size_range().start())?;
+                if let Some(scratch) = scratch {
+                    queues
+                        .bind_scratch(0, scratch)
+                        .expect("one queue was just created");
+                }
+                let id = queues
+                    .queue_ids()
+                    .next()
+                    .expect("one queue was just created");
+                (Some(queues), None, id)
+            };
         Ok(Self {
-            queues: Some(queues),
-            serial_queue: None,
-            device_agent: device.agent_handle(),
+            queues,
+            serial_queue,
             queue_id,
-            has_scratch,
-            used: Cell::new(false),
             completion,
             indirect,
             batch: vec![packet],
@@ -548,7 +534,6 @@ impl SingleQueuePm4Ib {
         if self.serial_queue.is_some() {
             return Err(ReplayError::SerialPm4QueueCuMaskRefused);
         }
-        self.used.set(true);
         self.queues
             .as_ref()
             .expect("dedicated graph owns its queue")
@@ -876,7 +861,6 @@ impl SingleQueuePm4Ib {
         if self.in_flight {
             return Err((ReplayError::AlreadyInFlight, Quiescence::Proven));
         }
-        self.used.set(true);
         self.reset_timestamp_progress();
         self.completion.reset();
         if let Err(error) = self
@@ -3792,8 +3776,6 @@ pub enum ReplayError {
     },
     AlreadyInFlight,
     GraphInactive,
-    SerialPm4QueueAlreadyAttached,
-    SerialPm4QueueGraphAlreadyUsed,
     SerialPm4QueueDeviceMismatch {
         expected: u64,
         actual: u64,
@@ -3900,12 +3882,6 @@ impl fmt::Display for ReplayError {
                 f,
                 "the AQL graph was inactivated after cancellation, timeout, or queue fault"
             ),
-            Self::SerialPm4QueueAlreadyAttached => {
-                write!(f, "the PM4 graph is already attached to a serial queue")
-            }
-            Self::SerialPm4QueueGraphAlreadyUsed => {
-                write!(f, "serial PM4 queue attachment must precede graph use")
-            }
             Self::SerialPm4QueueDeviceMismatch { expected, actual } => write!(
                 f,
                 "serial PM4 queue uses agent {expected}, graph uses agent {actual}"
@@ -4398,10 +4374,11 @@ mod tests {
         };
         let bound = |ring: &Gfx10Scratch| Some((ring.tmpring_size(), ring.base_address()));
 
-        let mut single =
-            SingleQueuePm4Ib::create_profiled_gfx11(&device, &pool, &stream(Some(a))).unwrap();
         let mut serial = SerialPm4Queue::default();
-        serial.attach(&mut single).unwrap();
+        let single = serial
+            .create_profiled_gfx11(&device, &pool, None, &stream(Some(a)))
+            .unwrap();
+        assert!(serial.group.is_none());
         assert_eq!(
             single.queues.as_ref().unwrap().scratch_binding(0),
             bound(&a)
@@ -4417,16 +4394,25 @@ mod tests {
             with_ib_pool.queues.as_ref().unwrap().scratch_binding(0),
             bound(&b)
         );
-        let mut ringless =
-            SingleQueuePm4Ib::create_profiled_gfx11(&device, &pool, &stream(None)).unwrap();
+        let mut ringless = serial
+            .create_profiled_gfx11(&device, &pool, None, &stream(None))
+            .unwrap();
+        let mut sibling = serial
+            .create_profiled_gfx11(&device, &pool, Some(&local), &stream(None))
+            .unwrap();
         assert_eq!(
-            ringless.queues.as_ref().unwrap().scratch_binding(0),
+            serial
+                .group
+                .as_ref()
+                .unwrap()
+                .queues
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .scratch_binding(0),
             Some((0, 0))
         );
-        let mut sibling =
-            SingleQueuePm4Ib::create_profiled_gfx11(&device, &pool, &stream(None)).unwrap();
-        serial.attach(&mut ringless).unwrap();
-        serial.attach(&mut sibling).unwrap();
         assert_eq!(ringless.queue_id(), sibling.queue_id());
         assert_ne!(ringless.queue_id(), single.queue_id());
         // SAFETY: both command streams contain only a compute-idle wait.

@@ -709,7 +709,7 @@ impl IbWrap {
         pool: &KernargPool,
     ) -> Result<SingleQueuePm4Ib, String> {
         match self {
-            IbWrap::Existing => commands.create_graph(device, pool, None, false),
+            IbWrap::Existing => commands.create_graph(device, pool, None, false, None),
             IbWrap::Unmodified => match commands {
                 Pm4Commands::Legacy {
                     architecture: Pm4Architecture::Gfx11,

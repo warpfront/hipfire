@@ -659,6 +659,7 @@ impl Pm4Commands {
         pool: &KernargPool,
         ib_pool: Option<&KernargPool>,
         dispatch_profile: bool,
+        serial: Option<&mut SerialPm4Queue>,
     ) -> Result<SingleQueuePm4Ib, String> {
         let graph = match self {
             Self::Legacy {
@@ -673,6 +674,8 @@ impl Pm4Commands {
             } => {
                 if dispatch_profile {
                     SingleQueuePm4Ib::create_boundary_profiled_legacy(device, pool, commands)
+                } else if let Some(queue) = serial {
+                    queue.create_profiled_gfx11(device, pool, ib_pool, commands)
                 } else if let Some(ib_pool) = ib_pool {
                     SingleQueuePm4Ib::create_profiled_legacy_with_ib_pool(
                         device, pool, ib_pool, commands,
@@ -7874,18 +7877,19 @@ impl ReplayController {
             } else {
                 None
             };
-            let mut graph =
-                commands.create_graph(&device, &pool, ib_pool.as_ref(), dispatch_profile)?;
-            if let Some(queue) = serial_pm4_queue {
-                if !dispatch_profile
-                    && !dispatch_profile_enabled()
+            let serial = serial_pm4_queue.filter(|_| {
+                !dispatch_profile_enabled()
                     && !stream_accounting
                     && !self.route_proof_log
                     && self.railgun_shadow.is_none()
-                {
-                    queue.attach(&mut graph).map_err(|e| e.to_string())?;
-                }
-            }
+            });
+            let graph = commands.create_graph(
+                &device,
+                &pool,
+                ib_pool.as_ref(),
+                dispatch_profile,
+                serial,
+            )?;
             (PreparedPm4Graph::Single(graph), command_dwords)
         } else {
             if self
