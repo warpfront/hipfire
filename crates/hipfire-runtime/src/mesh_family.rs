@@ -296,6 +296,12 @@ pub trait MeshLanes {
     fn keeps_records(&self) -> bool {
         true
     }
+    /// Whether every retained tape of this family is selected by the state
+    /// it names, so a park that moves the resident state keeps `Gpu::replay`
+    /// and the drafter reset does not re-arm it (HIPF-1126).
+    fn tapes_follow_states(&self) -> bool {
+        false
+    }
     /// Whether these lanes run speculative windows: a request parks with its
     /// drafter's state ([`Self::park_window`]) and steps in windows
     /// ([`Self::step_windows`]).
