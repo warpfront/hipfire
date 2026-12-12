@@ -11,10 +11,11 @@
 
 use crate::config::Qwen4Config;
 use crate::gpu_forward::{
-    decode_copy, dense_ref, head_decode_q8_sources, hyper_desc, hyper_read_desc, program_dims,
-    q8g_decode_slot_admits, qsa_desc, qwen4_head_decode_copies, seal_moe_decode, seal_moe_rows,
-    MoeDecodeCopies, MtpEpGather, Qwen4EpDummyExpert, Qwen4GpuForwardError, Qwen4MoeLayerRuntime,
-    Qwen4MoeScratch, Qwen4PeerLayerSource,
+    decode_copy, decode_copy_is_built, dense_ref, head_decode_q8_sources, hyper_desc,
+    hyper_read_desc, program_dims, q8g_decode_slot_admits, qsa_desc, qwen4_head_decode_copies,
+    seal_moe_decode, seal_moe_rows, MoeDecodeCopies, MtpEpGather, Qwen4EpDummyExpert,
+    Qwen4GpuForwardError, Qwen4MoeLayerRuntime, Qwen4MoeScratch, Qwen4PeerLayerSource,
+    HEAD_DECODE_Q8_SLOTS,
 };
 use crate::kv_backend::{Qwen4ContextCommit, Qwen4KvBackend};
 use crate::lane_token_ring::LaneTokenRing;
@@ -215,8 +216,47 @@ const MTP_SESSION_WORDS: usize = 7;
 /// [`MTP_SESSION_WORDS`] plus the two draft-policy words.
 pub(crate) const MTP_SESSION_META_BYTES: usize = (MTP_SESSION_WORDS + 2) * 8;
 /// Prompt rows one batched Append pass (`Qwen4MtpGpu::append_rows`) runs per
-/// launch sequence: the capacity of [`MtpAppendScratch`].
+/// launch sequence on [`AppendRoute::Staged2560`]: the capacity of its [`MtpAppendScratch`].
 pub(crate) const MTP_FILL_ROWS: usize = 1024;
+/// [`MTP_FILL_ROWS`] of [`AppendRoute::DecodeCopiesQ8g`]: the most rows one Q8G256 or
+/// Q8_0 rows-exact launcher call takes (`WIDE_VERIFY_MAX_ROWS`), so each projection of a pass is
+/// one launcher call (four for the hidden FC's branch rows) on a scratch of about 12.5 MiB.
+/// The projections run in groups of eight rows whatever the pass width, so a wider scratch
+/// would only save the row-wise launches (norms, adds, QSA prologue) at 16 times the memory.
+pub(crate) const MTP_FILL_ROWS_Q8G: usize = rdna_compute::prefill_invariant::WIDE_VERIFY_MAX_ROWS;
+
+/// The projection kernels of a batched Append pass (`Qwen4MtpGpu::append_rows`). Each is the
+/// row twin of the kernel the per-row Append (`forward_token`, [`MtpStep::Append`]) runs on the
+/// same weight, so every row's bytes are the per-row step's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppendRoute {
+    /// The K = 2560 four-branch head (Flash-Next): BF16 FC and HC mixers (or the HC8 sidecar) on
+    /// the multirow GEMVs, the K = 2560 staged Q8_0 QSA projections; DET on exact gfx1151.
+    Staged2560,
+    /// Exact gfx1201 with the head's `Q8G256` decode copies built
+    /// ([`Qwen4MtpGpu::decode_q8`], the Qwen4-35B-A3B head): the FC projections and the
+    /// attention HC mixers on the Q8G256 rows GEMVs (`gemv_q8g_rows`,
+    /// `gemv_q8g_hc_down_rows`) and the QSA projections on `gemv_q8_0_rows_exact`, which the
+    /// per-row step runs at one row. Prompt fill only: a decode fill keeps its per-row Appends.
+    DecodeCopiesQ8g,
+}
+
+impl AppendRoute {
+    /// Row capacity of the route's [`MtpAppendScratch`] (a prompt chunk shorter than this caps
+    /// it again).
+    pub(crate) fn fill_rows(self) -> usize {
+        match self {
+            Self::Staged2560 => MTP_FILL_ROWS,
+            Self::DecodeCopiesQ8g => MTP_FILL_ROWS_Q8G,
+        }
+    }
+
+    /// Whether a [`MtpFillContext::DecodeFill`] pass (decode takeover, terminal repair, AR
+    /// catch-up, lane commit fill) may take the route.
+    pub(crate) fn decode_fill(self) -> bool {
+        self == Self::Staged2560
+    }
+}
 
 /// Which caller a batched Append pass (`Qwen4MtpGpu::append_rows`) serves. It
 /// is stated by every caller and never inferred from the hidden row, the
@@ -832,12 +872,22 @@ pub(crate) struct MtpAppendScratch {
     /// The tensors are non-owning views of another scratch ([`Self::shared_view`]):
     /// [`Self::free_gpu`] frees nothing.
     borrowed: bool,
+    /// Whether a [`MtpFillContext::DecodeFill`] pass may use this scratch
+    /// ([`AppendRoute::decode_fill`] of the route it was sized for).
+    decode_fill: bool,
 }
 
 impl MtpAppendScratch {
     /// Row capacity: the most rows one `append_rows` call takes.
     pub(crate) fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Whether a [`MtpFillContext::DecodeFill`] pass may run on this scratch: its route's
+    /// [`AppendRoute::decode_fill`]. A caller that is not a prompt fill checks it first and
+    /// otherwise keeps its per-row Appends.
+    pub(crate) fn decode_fill(&self) -> bool {
+        self.decode_fill
     }
 
     /// Token-id row capacity of [`Self::upload_prompt_ids`].
@@ -895,11 +945,13 @@ impl MtpAppendScratch {
             .collect()
     }
 
+    /// Allocate `rows` rows and `id_rows` prompt-chunk ids for passes of `route`.
     pub(crate) fn new(
         gpu: &mut Gpu,
         config: &Qwen4Config,
         rows: usize,
         id_rows: usize,
+        route: AppendRoute,
     ) -> Result<Self, MtpGpuError> {
         if rows == 0 || id_rows == 0 {
             return Err(invalid("MTP append scratch needs at least one row"));
@@ -938,6 +990,7 @@ impl MtpAppendScratch {
             qsa_v: next(),
             prompt_ids: next(),
             id_rows,
+            decode_fill: route.decode_fill(),
             host_token_bytes: vec![0; rows * std::mem::size_of::<i32>()],
             host_prompt_ids: vec![0; id_rows * std::mem::size_of::<i32>()],
             borrowed: false,
@@ -971,6 +1024,7 @@ impl MtpAppendScratch {
             qsa_v: self.qsa_v.shallow_clone(),
             prompt_ids: self.prompt_ids.shallow_clone(),
             id_rows: self.id_rows,
+            decode_fill: self.decode_fill,
             host_token_bytes: vec![0; self.host_token_bytes.len()],
             host_prompt_ids: vec![0; self.host_prompt_ids.len()],
             borrowed: true,
@@ -1056,6 +1110,7 @@ impl MtpAppendScratch {
 /// the batched pass (the per-row path resolves the same handles through its
 /// `Step` descriptors, `forward_token`).
 struct AppendWeights<'a> {
+    route: AppendRoute,
     embedding: &'a GpuTensor,
     norm_embedding: &'a GpuTensor,
     norm_hidden: &'a GpuTensor,
@@ -1076,26 +1131,48 @@ fn bound_mtp(weights: &Qwen4Weights) -> Result<&crate::weights::Qwen4MtpWeights,
 }
 
 impl<'a> AppendWeights<'a> {
+    /// `copies` is the head's [`Qwen4MtpGpu::decode_q8`].
     fn resolve(
+        gpu: &Gpu,
         weights: &'a Qwen4Weights,
+        copies: &'a [GpuTensor],
         config: &Qwen4Config,
         w: &AppendWidths,
     ) -> Result<Self, MtpGpuError> {
-        // The route is the K = 2560 staged Q8_0 four-branch kernel family: the
-        // geometry (and the exact weight dtypes checked below) admits it, never
-        // the profile name. Any other width, such as the Qwen4-35B-A3B head's
-        // 2048, takes the per-row route.
-        if w.hidden != MTP_APPEND_HIDDEN {
+        // The geometry and the weights the per-row step binds pick the route
+        // (the exact dtypes are checked below), never the profile name: the
+        // K = 2560 staged Q8_0 four-branch family, or on exact gfx1201 the head
+        // whose one-row step runs its `Q8G256` decode copies (all or none are
+        // built). Any other head takes the per-row route.
+        let route = if w.hidden == MTP_APPEND_HIDDEN {
+            AppendRoute::Staged2560
+        } else if gpu.arch_caps.is_gfx1201()
+            && copies.len() == HEAD_DECODE_Q8_SLOTS
+            && copies.iter().all(decode_copy_is_built)
+        {
+            AppendRoute::DecodeCopiesQ8g
+        } else {
             return Err(invalid(format!(
                 "MTP batched append is the K = {MTP_APPEND_HIDDEN} staged Q8_0 route ({MTP_APPEND_BRANCHES} HC \
-                 branches); profile {} has hidden {} and takes the per-row route",
+                 branches) or the exact-gfx1201 Q8G256 decode-copy route; profile {} has hidden {} \
+                 without decode copies and takes the per-row route",
                 config.profile.id(),
                 w.hidden
             )));
-        }
+        };
         if config.hc_count != MTP_APPEND_BRANCHES {
             return Err(invalid("MTP batched append needs four HC branches"));
         }
+        // The decode copy the one-row step binds for `slot` (`head_block`'s
+        // `head_copy`): the FC projections 11 / 12, the attention HC down / up 0 / 1.
+        let copy = |slot: usize, source: WeightRef<'a>| match route {
+            AppendRoute::Staged2560 => source,
+            AppendRoute::DecodeCopiesQ8g => decode_copy(copies, slot, 1, 1, source),
+        };
+        let fc_dtype = match route {
+            AppendRoute::Staged2560 => DType::BF16,
+            AppendRoute::DecodeCopiesQ8g => DType::Q8G256,
+        };
         let check = |label: &str,
                      weight: &WeightRef<'_>,
                      dtype: DType,
@@ -1115,27 +1192,22 @@ impl<'a> AppendWeights<'a> {
             return Err(invalid("MTP batched append needs a Q8_0 embedding table"));
         }
         let mtp = bound_mtp(weights)?;
-        let fc_embedding = dense_ref(weights, &mtp.fc_embedding)?;
-        check(
-            "fc_embedding",
-            &fc_embedding,
-            DType::BF16,
-            w.hidden,
-            w.hidden,
-        )?;
-        let fc_hidden = dense_ref(weights, &mtp.fc_hidden)?;
-        check("fc_hidden", &fc_hidden, DType::BF16, w.hidden, w.hidden)?;
-        let hc = hyper_desc(weights, &mtp.attn_hyper)?.read;
+        let fc_embedding = copy(11, dense_ref(weights, &mtp.fc_embedding)?);
+        check("fc_embedding", &fc_embedding, fc_dtype, w.hidden, w.hidden)?;
+        let fc_hidden = copy(12, dense_ref(weights, &mtp.fc_hidden)?);
+        check("fc_hidden", &fc_hidden, fc_dtype, w.hidden, w.hidden)?;
+        let mut hc = hyper_desc(weights, &mtp.attn_hyper)?.read;
+        hc.input_mix_down = copy(0, hc.input_mix_down);
+        hc.input_mix_up = copy(1, hc.input_mix_up);
         if !w.wide.is_multiple_of(32) {
             return Err(invalid("MTP batched append HC down needs K % 32 == 0"));
         }
-        // The HC mixers are BF16, or the exact-gfx1201 HC8 sidecar weights (read by `append_hc8_read`).
-        let hc_dtype = |weight: &WeightRef<'_>| {
-            if weight.dtype == DType::HC8E4M3Row {
-                DType::HC8E4M3Row
-            } else {
-                DType::BF16
-            }
+        // The HC mixers are BF16, or the exact-gfx1201 HC8 sidecar weights (read by
+        // `append_hc8_read`), or on the decode-copy route their Q8G256 copies.
+        let hc_dtype = |weight: &WeightRef<'_>| match (route, weight.dtype) {
+            (AppendRoute::DecodeCopiesQ8g, _) => DType::Q8G256,
+            (AppendRoute::Staged2560, DType::HC8E4M3Row) => DType::HC8E4M3Row,
+            (AppendRoute::Staged2560, _) => DType::BF16,
         };
         check(
             "HC down",
@@ -1153,12 +1225,30 @@ impl<'a> AppendWeights<'a> {
         )?;
         if hc.input_mix_down.dtype != hc.input_mix_up.dtype {
             return Err(invalid(
-                "MTP batched append HC down and up must both be BF16 or both HC8",
+                "MTP batched append HC down and up must both be BF16, both HC8 or both Q8G256",
+            ));
+        }
+        if route == AppendRoute::DecodeCopiesQ8g
+            && !(Gpu::gemv_q8g_hc_down_admits(hc.input_mix_down.m, hc.input_mix_down.k, 1)
+                && Gpu::gemv_q8g_rows_admits(hc.input_mix_up.m, hc.input_mix_up.k, 1)
+                && Gpu::gemv_q8g_rows_admits(w.hidden, w.hidden, 1))
+        {
+            return Err(invalid(
+                "MTP batched append: the Q8G256 rows GEMVs do not take the head's FC / HC shapes",
             ));
         }
         let qsa = qsa_desc(weights, &mtp.attention)?;
-        // The tiled Q8_0 projection is the K = 2560 staged kernel
-        // ([`MTP_APPEND_HIDDEN`], checked first above).
+        // The tiled Q8_0 projection: the K = 2560 staged kernel ([`MTP_APPEND_HIDDEN`],
+        // checked first above), or `gemv_q8_0_rows_exact` (the per-row step's `gemv_q8_0` with
+        // a row loop), which needs a multi-row kernel for K on this arch.
+        if route == AppendRoute::DecodeCopiesQ8g
+            && rdna_compute::gemv::q8_0_rows_exact_route(&gpu.arch, w.hidden)
+                == rdna_compute::gemv::Q8RowsExactRoute::PerRowSingleton
+        {
+            return Err(invalid(
+                "MTP batched append: no row-exact Q8_0 kernel for the head's QSA K",
+            ));
+        }
         check(
             "indexer_qk",
             &qsa.indexer_qk,
@@ -1169,6 +1259,7 @@ impl<'a> AppendWeights<'a> {
         check("k_proj", &qsa.k, DType::Q8_0, w.kv_width, w.hidden)?;
         check("v_proj", &qsa.v, DType::Q8_0, w.kv_width, w.hidden)?;
         Ok(Self {
+            route,
             embedding,
             norm_embedding: weights.resident(&mtp.pre_fc_norm_embedding)?,
             norm_hidden: weights.resident(&mtp.pre_fc_norm_hidden)?,
@@ -1180,10 +1271,11 @@ impl<'a> AppendWeights<'a> {
     }
 }
 
-/// One BF16 dense projection of `append_rows` over `rows` rows (`weight` is
-/// `[m, k]`, `x` F32 `[rows, k]`, `y` F32 `[rows, m]`): the incumbent
+/// One dense projection of `append_rows` over `rows` rows (`weight` is
+/// `[m, k]`, `x` F32 `[rows, k]`, `y` F32 `[rows, m]`): a BF16 weight on the incumbent
 /// `gemm_bf16_xf32_multirow` (G1), or with `det` the fixed-row F16 WMMA
-/// `gemm_bf16_xf32_mtp_dense_det_pm`.
+/// `gemm_bf16_xf32_mtp_dense_det_pm`; a Q8G256 decode copy on
+/// [`append_q8g_projection`].
 fn append_dense_projection(
     gpu: &mut Gpu,
     det: bool,
@@ -1192,10 +1284,42 @@ fn append_dense_projection(
     y: &GpuTensor,
     rows: usize,
 ) -> Result<(), MtpGpuError> {
+    if weight.dtype == DType::Q8G256 {
+        return append_q8g_projection(gpu, weight, x, y, rows, None);
+    }
     if det {
         gpu.gemm_bf16_xf32_mtp_dense_det_pm(weight.buf, x, y, weight.m, weight.k, rows)?;
     } else {
         gpu.gemm_bf16_xf32_multirow(weight.buf, x, y, weight.m, weight.k, rows)?;
+    }
+    Ok(())
+}
+
+/// A Q8G256 decode-copy projection of `append_rows` ([`AppendRoute::DecodeCopiesQ8g`]) over
+/// `rows` rows (`weight` `[m, k]`, `x` F32 `[rows, k]`, `y` F32 `[rows, m]`) in launcher calls of
+/// at most [`MTP_FILL_ROWS_Q8G`] rows: `gemv_q8g_rows`, or with `hc_act` (the attention HC read
+/// down's activation scale) the K-split `gemv_q8g_hc_down_rows`. Each launcher writes every row
+/// bitwise its `rows == 1` launch on that row, which is the launch the per-row Append's
+/// projection (`project_weight`) and HC read down make.
+fn append_q8g_projection(
+    gpu: &mut Gpu,
+    weight: &WeightRef<'_>,
+    x: &GpuTensor,
+    y: &GpuTensor,
+    rows: usize,
+    hc_act: Option<f32>,
+) -> Result<(), MtpGpuError> {
+    let (m, k) = (weight.m, weight.k);
+    let mut first = 0;
+    while first < rows {
+        let n = (rows - first).min(MTP_FILL_ROWS_Q8G);
+        let xs = x.sub_offset(first * k, n * k);
+        let ys = y.sub_offset(first * m, n * m);
+        match hc_act {
+            Some(scale) => gpu.gemv_q8g_hc_down_rows(weight.buf, &xs, &ys, m, k, Some(scale), n)?,
+            None => gpu.gemv_q8g_rows(weight.buf, &xs, &ys, m, k, n)?,
+        }
+        first += n;
     }
     Ok(())
 }
@@ -4223,20 +4347,25 @@ impl Qwen4MtpGpu {
         Ok(lengths)
     }
 
-    /// Whether [`Self::append_rows`] can run for this model on this GPU:
-    /// exact gfx1151 or gfx1201 (the tiled Q8_0 projection repeats the dot
-    /// of the per-row Q8_0 GEMV there: the K = 2560 staged GEMV on gfx1151,
-    /// `gemv_q8_0` on gfx1201; other arches have no proven batched twin)
-    /// and the shipped weight formats and shapes.
-    pub(crate) fn append_rows_supported(
+    /// The route [`Self::append_rows`] runs for this head on this GPU ([`AppendRoute`]), or
+    /// `None` (the per-row route): exact gfx1151 or gfx1201 (where the tiled Q8_0 projection
+    /// repeats the dot of the per-row Q8_0 GEMV: the K = 2560 staged GEMV on gfx1151,
+    /// `gemv_q8_0` on gfx1201; other arches have no proven batched twin) and the shipped
+    /// weight formats and shapes, or on exact gfx1201 the head's built `Q8G256` decode copies.
+    pub(crate) fn append_rows_route(
+        &self,
         gpu: &Gpu,
         weights: &Qwen4Weights,
         config: &Qwen4Config,
-    ) -> bool {
+    ) -> Option<AppendRoute> {
         let config = config.mtp_geometry();
-        (gpu.arch_caps.is_gfx1151() || gpu.arch_caps.is_gfx1201())
-            && AppendWidths::new(config)
-                .is_some_and(|w| AppendWeights::resolve(weights, config, &w).is_ok())
+        if !(gpu.arch_caps.is_gfx1151() || gpu.arch_caps.is_gfx1201()) {
+            return None;
+        }
+        let w = AppendWidths::new(config)?;
+        AppendWeights::resolve(gpu, weights, &self.decode_q8, config, &w)
+            .ok()
+            .map(|mw| mw.route)
     }
 
     /// [`MtpStep::Append`] for `tokens.len()` consecutive prompt rows starting
@@ -4259,7 +4388,8 @@ impl Qwen4MtpGpu {
     /// `context` names the caller. [`MtpFillContext::PromptFill`] takes the
     /// DET route (all seven projections through the fixed-row native kernels)
     /// on exact gfx1151, which also takes a lone row; [`MtpFillContext::DecodeFill`]
-    /// always runs the incumbent kernels (at least two rows).
+    /// always runs the incumbent kernels (at least two rows) and is refused on
+    /// [`AppendRoute::DecodeCopiesQ8g`], which serves prompt fills only.
     ///
     /// `device_ids`, when given, holds `tokens` as `tokens.len()` device i32
     /// ids (at least that many bytes) that the embedding gather reads in place
@@ -4347,7 +4477,13 @@ impl Qwen4MtpGpu {
         if compress == 0 {
             return Err(invalid("MTP indexer compress ratio is zero"));
         }
-        let mw = AppendWeights::resolve(weights, config, &w)?;
+        let mw = AppendWeights::resolve(gpu, weights, &self.decode_q8, config, &w)?;
+        if context == MtpFillContext::DecodeFill && !mw.route.decode_fill() {
+            return Err(invalid(format!(
+                "MTP batched append route {:?} serves prompt fills only",
+                mw.route
+            )));
+        }
         if det {
             // Refused before the draft state observes anything: the DET dense
             // kernel's M / K limits against the seven projection weights.
@@ -4539,6 +4675,17 @@ impl Qwen4MtpGpu {
                     bf16_out: None,
                 },
             )?;
+        } else if mw.hc.input_mix_down.dtype == DType::Q8G256 {
+            // The per-row HC read's decode down on the Q8G256 copy (K split, 1/branches
+            // activation in its epilogue).
+            append_q8g_projection(
+                gpu,
+                &mw.hc.input_mix_down,
+                &hc_normalized,
+                &hc_low,
+                rows,
+                Some(1.0 / config.hc_count as f32),
+            )?;
         } else {
             // The long-K down projection keeps the K4 quarter fold and applies
             // the 1/branches activation in its epilogue, as the per-row route does.
@@ -4581,6 +4728,15 @@ impl Qwen4MtpGpu {
                 (&mw.qsa.v, &qsa_v),
             ] {
                 gpu.mtp_q8_det_pm_launch(weight.buf, &mixed16, output, weight.m, weight.k, rows)?;
+            }
+        } else if mw.route == AppendRoute::DecodeCopiesQ8g {
+            // The per-row step's `gemv_q8_0` (K = hidden), each row bitwise it.
+            for (weight, output) in [
+                (&mw.qsa.indexer_qk, &index),
+                (&mw.qsa.k, &qsa_k),
+                (&mw.qsa.v, &qsa_v),
+            ] {
+                gpu.gemv_q8_0_rows_exact(weight.buf, &hc_mixed, output, weight.m, w.hidden, rows)?;
             }
         } else {
             gpu.gemv_q8_0_k2560_staged_rows_tiled(
@@ -5084,9 +5240,10 @@ mod tests {
     }
 
     /// The MTP route predicates read the geometry, not the profile name: Flash-Next's
-    /// 2560-wide head keeps the batched Append route and the quantized draft ranking
-    /// copy; the Qwen4-35B-A3B head (hidden 2048, E256/top-8) takes the per-row route
-    /// and ranks its own head.
+    /// 2560-wide head keeps the staged batched Append route and the quantized draft ranking
+    /// copy; the Qwen4-35B-A3B head (hidden 2048, E256/top-8) takes the decode-copy Append
+    /// route only where its Q8G256 decode copies are built (else the per-row route) and
+    /// ranks its own head.
     #[test]
     fn mtp_route_predicates_key_on_geometry_not_the_profile_name() {
         const CONFIG_35B: &str = include_str!("../tests/fixtures/qwen4_35b_a3b_config.json");
@@ -5120,6 +5277,28 @@ mod tests {
         // pinned `validate`, the 35B the structural shape check.
         assert!(admit_mtp_config(&flash).is_ok());
         assert!(admit_mtp_config(&moe).is_ok());
+    }
+
+    /// The decode-copy Append route serves prompt fills only and sizes its scratch to one
+    /// launcher call (64 rows, about 12.5 MiB for the 35B head), well inside the 1024-row
+    /// scratch the native-MTP census charges for a batched-fill load; the staged route keeps
+    /// its 1024 rows and its decode fills.
+    #[test]
+    fn decode_copy_append_route_is_prompt_fill_only_on_a_one_call_scratch() {
+        const CONFIG_35B: &str = include_str!("../tests/fixtures/qwen4_35b_a3b_config.json");
+        let moe = Qwen4Config::from_nested_json(CONFIG_35B).expect("35B config");
+        assert_eq!(AppendRoute::Staged2560.fill_rows(), MTP_FILL_ROWS);
+        assert!(AppendRoute::Staged2560.decode_fill());
+        assert_eq!(
+            AppendRoute::DecodeCopiesQ8g.fill_rows(),
+            rdna_compute::prefill_invariant::WIDE_VERIFY_MAX_ROWS
+        );
+        assert!(!AppendRoute::DecodeCopiesQ8g.decode_fill());
+        let chunk = 4096;
+        let q8g = MtpAppendScratch::device_bytes(&moe, MTP_FILL_ROWS_Q8G, chunk).unwrap();
+        let charged = MtpAppendScratch::device_bytes(&moe, MTP_FILL_ROWS, chunk).unwrap();
+        assert!(q8g <= 13 << 20, "{q8g}");
+        assert!(q8g < charged);
     }
 
     fn try_gpu() -> Option<Gpu> {

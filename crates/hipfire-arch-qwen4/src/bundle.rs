@@ -4505,9 +4505,12 @@ impl Qwen4Bundle {
             .map_err(|error| BundleError::Forward(error.to_string()))
     }
 
-    /// Whether [`Self::mtp_append_rows`] can run on this GPU for this model.
-    pub(crate) fn mtp_append_rows_supported(&self, gpu: &Gpu) -> bool {
-        self.mtp.is_some() && Qwen4MtpGpu::append_rows_supported(gpu, &self.weights, &self.config)
+    /// The route [`Self::mtp_append_rows`] runs on this GPU for this model, or `None` when it
+    /// cannot run ([`Qwen4MtpGpu::append_rows_route`]).
+    pub(crate) fn mtp_append_route(&self, gpu: &Gpu) -> Option<crate::mtp_gpu::AppendRoute> {
+        self.mtp
+            .as_ref()?
+            .append_rows_route(gpu, &self.weights, &self.config)
     }
 
     /// The staged lane store's prompt-fill Append scratch as a non-owning view

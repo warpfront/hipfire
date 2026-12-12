@@ -3863,7 +3863,7 @@ pub struct Qwen4MtpDrafter {
     sampled: Option<SampledVerify>,
     /// Row-batched operator buffers of the batched prompt-fill Append pass
     /// (`HIPFIRE_QWEN4_MTP_BATCHED_FILL`); `None` where the pass cannot run
-    /// (see `Qwen4MtpGpu::append_rows_supported`) or has not been enabled yet.
+    /// (see `Qwen4MtpGpu::append_rows_route`) or has not been enabled yet.
     append_scratch: Option<MtpAppendScratch>,
     /// Chat end-of-turn token (`<|im_end|>`). Windows stop at it instead of
     /// the config EOS so an accepted end-of-turn stays pending for the
@@ -5911,11 +5911,12 @@ impl Qwen4MtpDrafter {
         }
         if self.append_scratch.is_none() && mtp_fill_scratch_wanted(ops.gpu()?) {
             let bundle = Self::bundle(target)?;
-            if bundle.mtp_append_rows_supported(ops.gpu()?) {
-                let rows = MTP_FILL_ROWS.min(prefill_rows);
-                // With an MTP lane store staged, this scratch is a view of the store's own (same
-                // shape: `MTP_FILL_ROWS.min(chunk)` rows). The lane store and this drafter are
-                // never in use at the same time: both run on the one driver thread and the one
+            if let Some(route) = bundle.mtp_append_route(ops.gpu()?) {
+                let rows = route.fill_rows().min(prefill_rows);
+                // With an MTP lane store staged, this scratch is a view of the store's own
+                // (same route and shape: `route.fill_rows().min(chunk)` rows). The lane store
+                // and this drafter are never in use at the same time: both run on the one
+                // driver thread and the one
                 // stream of the bundle's single forward scratch, and no scratch tensor carries
                 // state between two passes (see `MtpAppendScratch::shared_view`). A longer prompt
                 // chunk than the lane store's id capacity takes the per-sub-chunk id upload
@@ -5925,10 +5926,12 @@ impl Qwen4MtpDrafter {
                     .filter(|view| view.rows() >= rows);
                 let scratch = match shared {
                     Some(view) => view,
-                    None => MtpAppendScratch::new(ops.gpu()?, &bundle.config, rows, prefill_rows)
-                        .map_err(|error| {
-                        format!("Qwen4 MTP append scratch allocation: {error}")
-                    })?,
+                    None => {
+                        MtpAppendScratch::new(ops.gpu()?, &bundle.config, rows, prefill_rows, route)
+                            .map_err(|error| {
+                                format!("Qwen4 MTP append scratch allocation: {error}")
+                            })?
+                    }
                 };
                 self.append_scratch = Some(scratch);
             }
@@ -8377,9 +8380,12 @@ fn fill_head_rows(
     if rest.is_empty() {
         return Ok(());
     }
-    match fill
-        .filter(|fill| rest.len() >= 2 && rest.len() <= fill.rows() && mtp_batched_fill_enabled())
-    {
+    match fill.filter(|fill| {
+        rest.len() >= 2
+            && rest.len() <= fill.rows()
+            && fill.decode_fill()
+            && mtp_batched_fill_enabled()
+    }) {
         Some(fill) => bundle
             .mtp_append_rows(
                 gpu,
@@ -8598,7 +8604,11 @@ pub(crate) fn prepare_native_window(
     // Token `block[row + 1]` pairs with verify hidden row `row`: the batched
     // fill reads those rows in place; the per-row loop stages each in
     // `pending_hidden` first. Both leave `pending_hidden` to the copy below.
-    match fill.filter(|fill| target_accept_len >= 2 && target_accept_len <= fill.scratch.rows()) {
+    match fill.filter(|fill| {
+        fill.scratch.decode_fill()
+            && target_accept_len >= 2
+            && target_accept_len <= fill.scratch.rows()
+    }) {
         Some(fill) => {
             let kept = &block[1..=target_accept_len];
             let ids = picks.lane_uploaded_token_ids(fill.ids_row + 1, kept);
@@ -11273,7 +11283,7 @@ pub(crate) fn mtp_batched_fill_enabled() -> bool {
 /// Whether this GPU's prompt fill wants the Append scratch: batched fill on,
 /// or the DET prompt fill in force (exact gfx1151, which uses the scratch even
 /// with batched fill off). The head's own support
-/// ([`Qwen4Bundle::mtp_append_rows_supported`]) still applies.
+/// ([`Qwen4Bundle::mtp_append_route`]) still applies.
 pub(crate) fn mtp_fill_scratch_wanted(gpu: &Gpu) -> bool {
     mtp_batched_fill_enabled() || mtp_append_det_enabled(gpu)
 }
