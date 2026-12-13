@@ -456,8 +456,7 @@ extern "C" __global__ __launch_bounds__(32) void gated_delta_gate_bf16_f32_rows_
 //     gated_delta_step_halves_state128_persistent256_capture_q8ef launches of
 //     gated_delta_rollback_layers_ef (rows = keep, the lane's residual plane)
 // Lanes never share a ring or a residual, so their blocks are independent.
-// `discard` takes the recurrence output of every lane and layer (nobody reads
-// it, as in the per-lane launches).
+// No lane needs the recurrence output. Only the ring and residual are live.
 // ---------------------------------------------------------------------------
 #define GDN_ROLLBACK_LANES_MAX 16
 
@@ -480,7 +479,7 @@ struct GdnRollbackLanes {
 
 __launch_bounds__(256)
 extern "C" __global__ void gated_delta_rollback_lanes_f32(
-    float* discard, int qkv_width, int key_heads, int value_heads, float query_scale,
+    int qkv_width, int key_heads, int value_heads, float query_scale,
     GdnRollbackLanes lanes) {
     const int l = (int)blockIdx.z;
     const unsigned long long* table = lanes.table[l];
@@ -489,15 +488,15 @@ extern "C" __global__ void gated_delta_rollback_lanes_f32(
     float* ring = reinterpret_cast<float*>(table[2 * blockIdx.y + 1]);
     const size_t state = (size_t)value_heads * 128 * 128;
     const size_t gate = (size_t)rows * qkv_width;
-    gated_delta_step_persistent256_body<true>(recurrence, recurrence + gate,
-        recurrence + gate + (size_t)rows * value_heads, ring + lanes.from[l] * state, discard,
+    gated_delta_step_persistent256_body<true, false, true, false, true>(recurrence, recurrence + gate,
+        recurrence + gate + (size_t)rows * value_heads, ring + lanes.from[l] * state, nullptr,
         ring + lanes.to[l] * state, lanes.keep[l], qkv_width, key_heads, value_heads, 128, 128,
         query_scale);
 }
 
 __launch_bounds__(256)
 extern "C" __global__ void gated_delta_rollback_lanes_q8(
-    float* discard, int qkv_width, int key_heads, int value_heads, float query_scale,
+    int qkv_width, int key_heads, int value_heads, float query_scale,
     GdnRollbackLanes lanes) {
     const int l = (int)blockIdx.z;
     const unsigned long long* table = lanes.table[l];
@@ -506,15 +505,15 @@ extern "C" __global__ void gated_delta_rollback_lanes_q8(
     signed char* ring = reinterpret_cast<signed char*>(table[2 * blockIdx.y + 1]);
     const size_t slot = gdn_q8_slot_bytes(value_heads);
     const size_t gate = (size_t)rows * qkv_width;
-    gated_delta_step_persistent256_body<true, true>(recurrence, recurrence + gate,
-        recurrence + gate + (size_t)rows * value_heads, ring + lanes.from[l] * slot, discard,
+    gated_delta_step_persistent256_body<true, true, true, false, true>(recurrence, recurrence + gate,
+        recurrence + gate + (size_t)rows * value_heads, ring + lanes.from[l] * slot, nullptr,
         ring + lanes.to[l] * slot, lanes.keep[l], qkv_width, key_heads, value_heads, 128, 128,
         query_scale, lanes.frame[l]);
 }
 
 __launch_bounds__(256)
 extern "C" __global__ void gated_delta_rollback_lanes_q8ef(
-    float* discard, int qkv_width, int key_heads, int value_heads, float query_scale,
+    int qkv_width, int key_heads, int value_heads, float query_scale,
     GdnRollbackLanes lanes) {
     const int l = (int)blockIdx.z;
     const unsigned long long* table = lanes.table[l];
@@ -524,8 +523,8 @@ extern "C" __global__ void gated_delta_rollback_lanes_q8ef(
     unsigned short* residual = reinterpret_cast<unsigned short*>(lanes.residual[l][blockIdx.y]);
     const size_t slot = gdn_q8_slot_bytes(value_heads);
     const size_t gate = (size_t)rows * qkv_width;
-    gated_delta_step_persistent256_body<true, true, true, true>(recurrence, recurrence + gate,
-        recurrence + gate + (size_t)rows * value_heads, ring + lanes.from[l] * slot, discard,
+    gated_delta_step_persistent256_body<true, true, true, true, true>(recurrence, recurrence + gate,
+        recurrence + gate + (size_t)rows * value_heads, ring + lanes.from[l] * slot, nullptr,
         ring + lanes.to[l] * slot, lanes.keep[l], qkv_width, key_heads, value_heads, 128, 128,
         query_scale, 0u, residual);
 }

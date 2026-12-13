@@ -11,7 +11,7 @@ use rdna_compute::dflash_gdn_replay::{
 };
 use rdna_compute::gdn_tape_lanes::{DflashReplayPreTapeLaneFrom, GdnLayerTapeLaneFrom};
 use rdna_compute::{Gpu, GpuTensor};
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 
 const HEAD_DIM: usize = 128;
 const MAX_KEEP: usize = rdna_compute::dflash_gdn_replay::DFLASH_GDN_REPLAY_MAX_STEPS;
@@ -209,6 +209,11 @@ fn make_tables(op: &GdnTapeRollbackOp<'_>) -> Result<Tables, DispatchError> {
     )?;
     let scratch_bytes = checked_bytes(region_bytes, 4, "scratch byte extent overflow")?;
     let scratch_range = device_range(op.scratch, scratch_bytes, "scratch buffer is too small")?;
+    if scratch_range.start % 16 != 0 {
+        return Err(invalid(
+            "scratch buffer must be 16-byte aligned for float4 accesses",
+        ));
+    }
     let pre_bytes = checked_bytes(
         row_count,
         size_of::<DflashReplayPreTapeLaneFrom>(),
@@ -229,6 +234,11 @@ fn make_tables(op: &GdnTapeRollbackOp<'_>) -> Result<Tables, DispatchError> {
         gdn_bytes,
         "recurrence table buffer is too small",
     )?;
+    if pre_range.start % align_of::<DflashReplayPreTapeLaneFrom>() != 0
+        || gdn_range.start % align_of::<GdnLayerTapeLaneFrom>() != 0
+    {
+        return Err(invalid("table buffers are misaligned"));
+    }
 
     let mut writes = Vec::with_capacity(row_count * 3 + 3);
     writes.extend([scratch_range, pre_range, gdn_range]);
@@ -423,20 +433,24 @@ pub fn execute_gdn_tape_rollback(
         .map_err(|e| DispatchError::Hip(format!("gdn tape rollback: compile kernels: {e}")))?;
     gpu.upload_gdn_tape_rollback_tables(op.pre_table, pre_bytes, op.gdn_table, gdn_bytes)
         .map_err(|e| DispatchError::Hip(format!("gdn tape rollback: upload tables: {e}")))?;
-    gpu.gdn_tape_rollback_lanes(
-        op.pre_table.buf.as_ptr(),
-        op.gdn_table.buf.as_ptr(),
-        op.lanes.len(),
-        op.layers,
-        op.value_heads,
-        op.key_heads,
-        tables.key_dim,
-        tables.value_dim,
-        tables.qkv_dim,
-        tables.max_keep,
-        tables.total_frames,
-        1.0 / (op.key_head_dim as f32).sqrt(),
-        op.norm_eps,
-    )
+    // SAFETY: make_tables checks row and frame limits, table and scratch
+    // alignment, buffer extents, and writable aliases before any upload.
+    unsafe {
+        gpu.gdn_tape_rollback_lanes(
+            op.pre_table.buf.as_ptr(),
+            op.gdn_table.buf.as_ptr(),
+            op.lanes.len(),
+            op.layers,
+            op.value_heads,
+            op.key_heads,
+            tables.key_dim,
+            tables.value_dim,
+            tables.qkv_dim,
+            tables.max_keep,
+            tables.total_frames,
+            1.0 / (op.key_head_dim as f32).sqrt(),
+            op.norm_eps,
+        )
+    }
     .map_err(|e| DispatchError::Hip(format!("gdn tape rollback: launch kernels: {e}")))
 }

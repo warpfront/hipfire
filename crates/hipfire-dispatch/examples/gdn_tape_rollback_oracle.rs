@@ -21,7 +21,7 @@ use rdna_compute::dflash_gdn_replay::{
 use rdna_compute::gdn_tape_lanes::{DflashReplayPreTapeLaneFrom, GdnLayerTapeLaneFrom};
 use rdna_compute::norm::reserve_gdn_requant_frames;
 use rdna_compute::{DType, Gpu, GpuTensor};
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::time::Instant;
 
 const KEY_HEADS: usize = 16;
@@ -268,7 +268,7 @@ impl Fixture {
         with_b: bool,
     ) -> Self {
         let scratch_keep = *rows.iter().max().expect("at least one lane");
-        assert!(!rows.is_empty() && scratch_keep <= MAX_KEEP);
+        assert!(!rows.is_empty() && scratch_keep > 0);
         let mut conv_weights = Vec::with_capacity(layers);
         for _ in 0..layers {
             conv_weights.push(upload(gpu, &rng.f32_bytes(QKV_DIM * 4, -0.1, 0.1)));
@@ -306,9 +306,16 @@ impl Fixture {
         }
         let rows_count = rows.len() * layers;
         let region_bytes = rows_count * scratch_keep * VALUE_DIM * size_of::<f32>();
-        let scratch = alloc_bytes(gpu, region_bytes * 4);
-        let pre_table = alloc_bytes(gpu, rows_count * size_of::<DflashReplayPreTapeLaneFrom>());
-        let gdn_table = alloc_bytes(gpu, rows_count * size_of::<GdnLayerTapeLaneFrom>());
+        // Keep one extra word for full-size alignment probes.
+        let scratch = alloc_bytes(gpu, region_bytes * 4 + size_of::<f32>());
+        let pre_table = alloc_bytes(
+            gpu,
+            rows_count * size_of::<DflashReplayPreTapeLaneFrom>() + size_of::<f32>(),
+        );
+        let gdn_table = alloc_bytes(
+            gpu,
+            rows_count * size_of::<GdnLayerTapeLaneFrom>() + size_of::<f32>(),
+        );
         let fallback = FallbackScratch {
             q_raw: alloc_bytes(gpu, scratch_keep * KEY_DIM * size_of::<f32>()),
             k_raw: alloc_bytes(gpu, scratch_keep * KEY_DIM * size_of::<f32>()),
@@ -418,12 +425,22 @@ impl Fixture {
     }
 
     fn op<'a>(&'a self, lanes: &'a [GdnTapeRollbackLane<'a>]) -> GdnTapeRollbackOp<'a> {
+        self.op_with_buffers(lanes, &self.scratch, &self.pre_table, &self.gdn_table)
+    }
+
+    fn op_with_buffers<'a>(
+        &'a self,
+        lanes: &'a [GdnTapeRollbackLane<'a>],
+        scratch: &'a GpuTensor,
+        pre_table: &'a GpuTensor,
+        gdn_table: &'a GpuTensor,
+    ) -> GdnTapeRollbackOp<'a> {
         GdnTapeRollbackOp {
             lanes,
             conv_weights: &self.conv_weights,
-            scratch: &self.scratch,
-            pre_table: &self.pre_table,
-            gdn_table: &self.gdn_table,
+            scratch,
+            pre_table,
+            gdn_table,
             layers: self.layers,
             key_heads: KEY_HEADS,
             value_heads: VALUE_HEADS,
@@ -671,6 +688,28 @@ fn wrap_to_same_frame_base(frames: usize) {
     reserve_gdn_requant_frames(0u32.wrapping_sub(frames as u32));
 }
 
+fn run_round(gpu: &mut Gpu, fixture: &Fixture, keeps: &[usize], label: &str, report: &mut Report) {
+    let lanes = fixture.lanes.len();
+    let frames = frame_count(fixture.layers, keeps);
+    fixture.reset_world(gpu, World::A);
+    fixture.reset_world(gpu, World::C);
+    reference_a(gpu, fixture, keeps);
+    gpu.hip.device_synchronize().expect("sync singleton A");
+    wrap_to_same_frame_base(frames);
+    let lanes_c = fixture.lane_ops(World::C, keeps);
+    execute_gdn_tape_rollback(gpu, &fixture.op(&lanes_c)).expect("two-launch tape rollback C");
+    gpu.hip.device_synchronize().expect("sync lanes C");
+    let state_a = fixture.capture_world(gpu, World::A, lanes);
+    let state_c = fixture.capture_world(gpu, World::C, lanes);
+    compare_or_fail(report, &format!("C == A {label}"), &state_c, &state_a);
+
+    wrap_to_same_frame_base(frames);
+    reference_b(gpu, fixture, keeps);
+    gpu.hip.device_synchronize().expect("sync fallback B");
+    let state_b = fixture.capture_world(gpu, World::B, lanes);
+    compare_info(report, &format!("C == B {label}"), &state_c, &state_b);
+}
+
 fn run_case(
     gpu: &mut Gpu,
     rng: &mut Rng,
@@ -690,38 +729,36 @@ fn run_case(
             .enumerate()
             .map(|(i, n)| 1 + (round as usize + i) % n)
             .collect();
-        let frames = frame_count(layers, &keeps);
-        fixture.reset_world(gpu, World::A);
-        fixture.reset_world(gpu, World::C);
-        reference_a(gpu, &fixture, &keeps);
-        gpu.hip.device_synchronize().expect("sync singleton A");
-        wrap_to_same_frame_base(frames);
-        let lanes_c = fixture.lane_ops(World::C, &keeps);
-        let op_c = fixture.op(&lanes_c);
-        execute_gdn_tape_rollback(gpu, &op_c).expect("two-launch tape rollback C");
-        gpu.hip.device_synchronize().expect("sync lanes C");
-        let state_a = fixture.capture_world(gpu, World::A, lanes);
-        let state_c = fixture.capture_world(gpu, World::C, lanes);
-        compare_or_fail(
+        run_round(
+            gpu,
+            &fixture,
+            &keeps,
+            &format!("round={round} lanes={lanes} layers={layers} EF={ef}"),
             report,
-            &format!("C == A round={round} lanes={lanes} layers={layers} EF={ef}"),
-            &state_c,
-            &state_a,
-        );
-
-        wrap_to_same_frame_base(frames);
-        reference_b(gpu, &fixture, &keeps);
-        gpu.hip.device_synchronize().expect("sync fallback B");
-        let state_b = fixture.capture_world(gpu, World::B, lanes);
-        compare_info(
-            report,
-            &format!("C == B round={round} lanes={lanes} layers={layers} EF={ef}"),
-            &state_c,
-            &state_b,
         );
     }
     if !snapshot_unchanged(gpu, &fixture) {
         eprintln!("FAIL snapshot changed lanes={lanes} layers={layers} EF={ef}");
+        report.fails += 1;
+    }
+    fixture.free(gpu);
+}
+
+fn run_mixed_keep_case(gpu: &mut Gpu, rng: &mut Rng, ef: bool, report: &mut Report) {
+    let rows = [16, 16];
+    let keeps = [9, 16];
+    let mut fixture = Fixture::new(gpu, rng, 3, &rows, ef, true);
+    fixture.prepare_reference_tables(gpu);
+    println!("case mixed keeps={keeps:?} EF={ef}");
+    run_round(
+        gpu,
+        &fixture,
+        &keeps,
+        &format!("mixed keeps={keeps:?} EF={ef}"),
+        report,
+    );
+    if !snapshot_unchanged(gpu, &fixture) {
+        eprintln!("FAIL mixed-keep case changed a snapshot (EF={ef})");
         report.fails += 1;
     }
     fixture.free(gpu);
@@ -743,12 +780,6 @@ fn run_negative_controls(gpu: &mut Gpu, rng: &mut Rng, ef: bool, report: &mut Re
         .device_synchronize()
         .expect("sync negative baseline");
     let expected = fixture.capture_world(gpu, World::C, rows.len());
-    let baseline_pre = gpu
-        .download_raw_bytes(&fixture.pre_table)
-        .expect("read pre table");
-    let baseline_gdn = gpu
-        .download_raw_bytes(&fixture.gdn_table)
-        .expect("read recurrence table");
 
     wrap_to_same_frame_base(frames);
     fixture.reset_world(gpu, World::C);
@@ -769,65 +800,194 @@ fn run_negative_controls(gpu: &mut Gpu, rng: &mut Rng, ef: bool, report: &mut Re
 
     wrap_to_same_frame_base(frame_count(layers, &longer_keeps));
     fixture.reset_world(gpu, World::C);
-    let pre_row_bytes = size_of::<DflashReplayPreTapeLaneFrom>();
-    let gdn_row_bytes = size_of::<GdnLayerTapeLaneFrom>();
-    let pointer_bytes = size_of::<u64>();
-    let mut swapped_pre = baseline_pre;
-    let mut swapped_gdn = baseline_gdn;
-    // Keep destinations fixed; permuting independent whole rows is a no-op.
-    for layer in 0..layers {
-        let pre_a = layer * pre_row_bytes;
-        let pre_b = (layers + layer) * pre_row_bytes;
-        for field in [0, 6 * pointer_bytes] {
-            for byte in 0..pointer_bytes {
-                swapped_pre.swap(pre_a + field + byte, pre_b + field + byte);
-            }
-        }
-        let gdn_a = layer * gdn_row_bytes;
-        let gdn_b = (layers + layer) * gdn_row_bytes;
-        for field in [9 * pointer_bytes, 10 * pointer_bytes, 11 * pointer_bytes] {
-            for byte in 0..pointer_bytes {
-                swapped_gdn.swap(gdn_a + field + byte, gdn_b + field + byte);
-            }
-        }
+    let mut swapped = fixture.lane_ops(World::C, &base_keeps);
+    for (lane_idx, lane) in swapped.iter_mut().enumerate() {
+        lane.snapshot = state_view(&fixture.lanes[(lane_idx + 1) % rows.len()].snapshot);
     }
-    gpu.upload_gdn_tape_rollback_tables(
-        &fixture.pre_table,
-        &swapped_pre,
-        &fixture.gdn_table,
-        &swapped_gdn,
-    )
-    .expect("upload swapped lane input tables");
-    gpu.gdn_tape_rollback_lanes(
-        fixture.pre_table.buf.as_ptr(),
-        fixture.gdn_table.buf.as_ptr(),
-        rows.len(),
-        layers,
-        VALUE_HEADS,
-        KEY_HEADS,
-        KEY_DIM,
-        VALUE_DIM,
-        QKV_DIM,
-        *base_keeps.iter().max().unwrap(),
-        frames,
-        Q_SCALE,
-        EPS,
-    )
-    .expect("swapped-table negative control");
+    execute_gdn_tape_rollback(gpu, &fixture.op(&swapped))
+        .expect("swapped-snapshot negative control");
     gpu.hip
         .device_synchronize()
-        .expect("sync swapped-table control");
+        .expect("sync swapped-snapshot control");
     let changed = fixture.capture_world(gpu, World::C, rows.len());
     if diff_world(&expected, &changed).is_none() {
-        eprintln!("FAIL negative control: swapped lane input pointers were not detected");
+        eprintln!("FAIL negative control: swapped snapshot pointers were not detected");
         report.fails += 1;
     } else {
-        println!("PASS negative control: swapped lane input pointers detected (EF={ef})");
+        println!("PASS negative control: swapped snapshot pointers detected (EF={ef})");
     }
     if !snapshot_unchanged(gpu, &fixture) {
         eprintln!("FAIL negative controls changed the snapshot (EF={ef})");
         report.fails += 1;
     }
+    fixture.free(gpu);
+}
+
+fn expect_rejected_without_mutation(
+    gpu: &mut Gpu,
+    fixture: &Fixture,
+    op: &GdnTapeRollbackOp<'_>,
+    label: &str,
+    report: &mut Report,
+) {
+    let live_before = fixture.capture_world(gpu, World::C, fixture.lanes.len());
+    let snapshots_before: Vec<_> = fixture
+        .lanes
+        .iter()
+        .map(|lane| capture_state(gpu, &lane.snapshot))
+        .collect();
+    let scratch_before = gpu
+        .download_raw_bytes(&fixture.scratch)
+        .expect("read safety-probe scratch");
+    let pre_before = gpu
+        .download_raw_bytes(&fixture.pre_table)
+        .expect("read safety-probe pre table");
+    let gdn_before = gpu
+        .download_raw_bytes(&fixture.gdn_table)
+        .expect("read safety-probe GDN table");
+
+    let rejected = execute_gdn_tape_rollback(gpu, op).is_err();
+    gpu.hip.device_synchronize().expect("sync safety probe");
+
+    let live_after = fixture.capture_world(gpu, World::C, fixture.lanes.len());
+    let snapshots_after: Vec<_> = fixture
+        .lanes
+        .iter()
+        .map(|lane| capture_state(gpu, &lane.snapshot))
+        .collect();
+    let unchanged = diff_world(&live_before, &live_after).is_none()
+        && diff_world(&snapshots_before, &snapshots_after).is_none()
+        && gpu
+            .download_raw_bytes(&fixture.scratch)
+            .expect("read safety-probe scratch")
+            == scratch_before
+        && gpu
+            .download_raw_bytes(&fixture.pre_table)
+            .expect("read safety-probe pre table")
+            == pre_before
+        && gpu
+            .download_raw_bytes(&fixture.gdn_table)
+            .expect("read safety-probe GDN table")
+            == gdn_before;
+    if rejected && unchanged {
+        println!("PASS safety probe: {label} refused before mutation");
+    } else {
+        eprintln!("FAIL safety probe: {label} was accepted or mutated buffers");
+        report.fails += 1;
+    }
+}
+
+fn run_safety_probes(gpu: &mut Gpu, rng: &mut Rng, report: &mut Report) {
+    let rows = [4, 4];
+    let keeps = [3, 4];
+    let mut fixture = Fixture::new(gpu, rng, 3, &rows, true, false);
+    let scratch_marker = vec![0xC3; fixture.scratch.buf.size()];
+    gpu.hip
+        .memcpy_htod(&fixture.scratch.buf, &scratch_marker)
+        .expect("seed safety-probe scratch");
+    let pre_marker = vec![0xA5; fixture.pre_table.buf.size()];
+    let gdn_marker = vec![0x5A; fixture.gdn_table.buf.size()];
+    gpu.upload_gdn_tape_rollback_tables(
+        &fixture.pre_table,
+        &pre_marker,
+        &fixture.gdn_table,
+        &gdn_marker,
+    )
+    .expect("seed safety-probe tables");
+
+    let lanes = fixture.lane_ops(World::C, &keeps);
+    let pre_row_elems = size_of::<DflashReplayPreTapeLaneFrom>() / size_of::<f32>();
+    let gdn_row_elems = size_of::<GdnLayerTapeLaneFrom>() / size_of::<f32>();
+    let short_pre = fixture
+        .pre_table
+        .try_sub_offset(0, pre_row_elems)
+        .expect("one-row pre table view");
+    let op = fixture.op_with_buffers(&lanes, &fixture.scratch, &short_pre, &fixture.gdn_table);
+    expect_rejected_without_mutation(gpu, &fixture, &op, "short pre table", report);
+
+    let short_gdn = fixture
+        .gdn_table
+        .try_sub_offset(0, gdn_row_elems)
+        .expect("one-row GDN table view");
+    let op = fixture.op_with_buffers(&lanes, &fixture.scratch, &fixture.pre_table, &short_gdn);
+    expect_rejected_without_mutation(gpu, &fixture, &op, "short GDN table", report);
+
+    let misaligned_pre = fixture
+        .pre_table
+        .try_sub_offset(1, fixture.pre_table.numel() - 1)
+        .expect("misaligned pre table view");
+    assert_ne!(
+        misaligned_pre.buf.as_ptr() as usize % align_of::<DflashReplayPreTapeLaneFrom>(),
+        0,
+        "pre table probe must be misaligned",
+    );
+    let op = fixture.op_with_buffers(
+        &lanes,
+        &fixture.scratch,
+        &misaligned_pre,
+        &fixture.gdn_table,
+    );
+    expect_rejected_without_mutation(gpu, &fixture, &op, "misaligned pre table", report);
+
+    let misaligned_gdn = fixture
+        .gdn_table
+        .try_sub_offset(1, fixture.gdn_table.numel() - 1)
+        .expect("misaligned GDN table view");
+    assert_ne!(
+        misaligned_gdn.buf.as_ptr() as usize % align_of::<GdnLayerTapeLaneFrom>(),
+        0,
+        "GDN table probe must be misaligned",
+    );
+    let op = fixture.op_with_buffers(
+        &lanes,
+        &fixture.scratch,
+        &fixture.pre_table,
+        &misaligned_gdn,
+    );
+    expect_rejected_without_mutation(gpu, &fixture, &op, "misaligned GDN table", report);
+
+    let mut aliased_lanes = fixture.lane_ops(World::C, &keeps);
+    aliased_lanes[0].snapshot = state_view(&fixture.lanes[0].live_c);
+    let op = fixture.op(&aliased_lanes);
+    expect_rejected_without_mutation(gpu, &fixture, &op, "snapshot aliases live state", report);
+
+    let misaligned_scratch = fixture
+        .scratch
+        .try_sub_offset(1, fixture.scratch.numel() - 1)
+        .expect("misaligned scratch view");
+    assert_ne!(
+        misaligned_scratch.buf.as_ptr() as usize % 16,
+        0,
+        "scratch probe must be misaligned",
+    );
+    let op = fixture.op_with_buffers(
+        &lanes,
+        &misaligned_scratch,
+        &fixture.pre_table,
+        &fixture.gdn_table,
+    );
+    expect_rejected_without_mutation(gpu, &fixture, &op, "misaligned scratch", report);
+    fixture.free(gpu);
+
+    let rows = [17];
+    let keeps = [17];
+    let mut fixture = Fixture::new(gpu, rng, 3, &rows, true, false);
+    let pre_marker = vec![0xA5; fixture.pre_table.buf.size()];
+    let gdn_marker = vec![0x5A; fixture.gdn_table.buf.size()];
+    let scratch_marker = vec![0xC3; fixture.scratch.buf.size()];
+    gpu.upload_gdn_tape_rollback_tables(
+        &fixture.pre_table,
+        &pre_marker,
+        &fixture.gdn_table,
+        &gdn_marker,
+    )
+    .expect("seed keep-17 tables");
+    gpu.hip
+        .memcpy_htod(&fixture.scratch.buf, &scratch_marker)
+        .expect("seed keep-17 scratch");
+    let lanes = fixture.lane_ops(World::C, &keeps);
+    let op = fixture.op(&lanes);
+    expect_rejected_without_mutation(gpu, &fixture, &op, "keep 17", report);
     fixture.free(gpu);
 }
 
@@ -891,7 +1051,9 @@ fn main() {
         }
         run_case(&mut gpu, &mut rng, 3, 48, ef, &mut report);
         run_negative_controls(&mut gpu, &mut rng, ef, &mut report);
+        run_mixed_keep_case(&mut gpu, &mut rng, ef, &mut report);
     }
+    run_safety_probes(&mut gpu, &mut rng, &mut report);
     if time {
         timing(&mut gpu, &mut rng);
     }
