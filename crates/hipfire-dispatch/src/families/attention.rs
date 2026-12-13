@@ -3317,7 +3317,7 @@ mod tests {
         let half = GpuTensor {
             dtype: DType::F16,
             shape: vec![128],
-            ..raw(256)
+            ..raw(512)
         };
         for write in [false, true] {
             assert!(check(&io, write));
@@ -3388,6 +3388,60 @@ mod tests {
             true
         )
         .is_err());
+        let wide = f32_buf(1024);
+        let indices = raw(32);
+        let slots = AttnSlots {
+            row_slot: &indices,
+            slot_descs: &indices,
+        };
+        let grouped = AttnParams {
+            n_heads: 2,
+            q: &wide,
+            output: &wide,
+            positions: Some(&indices),
+            flash_partials: Some(&wide),
+            ..io
+        };
+        let accepts = |params: &AttnParams, write| {
+            validate_slot_buffers(&q8, params, slots, 128, write).is_ok()
+        };
+        for write in [false, true] {
+            assert!(accepts(&grouped, write));
+            assert!(!accepts(
+                &AttnParams {
+                    q: &full,
+                    ..grouped
+                },
+                write
+            ));
+            assert!(!accepts(
+                &AttnParams {
+                    output: &full,
+                    ..grouped
+                },
+                write
+            ));
+            assert_eq!(
+                accepts(
+                    &AttnParams {
+                        k: &half,
+                        ..grouped
+                    },
+                    write
+                ),
+                !write
+            );
+            assert_eq!(
+                accepts(
+                    &AttnParams {
+                        v: &short,
+                        ..grouped
+                    },
+                    write
+                ),
+                !write
+            );
+        }
         let valid = |pos, rows, desc, scratch, elements| {
             let positions = raw(pos);
             let row_slot = raw(rows);
