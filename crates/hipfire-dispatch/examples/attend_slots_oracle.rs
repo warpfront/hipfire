@@ -44,8 +44,8 @@ use hipfire_dispatch::families::attention::{AttentionFamily, AttnParams, AttnSlo
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::families::kv_tier::{F32AttnPolicy, KvTierInputs, KvTierPlan};
 use hipfire_dispatch::pipeline::sandwich::{
-    KvProjection, KvRoute, Rope, RopeKind, SandwichAttentionOp, SandwichKv, SandwichRoute,
-    SandwichStream,
+    execute_sandwich_attention_partial, KvProjection, KvRoute, Rope, RopeKind, SandwichAttentionOp,
+    SandwichKv, SandwichRoute, SandwichStream,
 };
 use hipfire_dispatch::pipeline::{execute_steps, RowsRoute, Step};
 use rdna_compute::kv_slots::KvSlotDesc;
@@ -551,6 +551,10 @@ struct Case<'a> {
     layout: (&'static str, &'static [(usize, usize)]),
 }
 
+fn q8_multirow_writer_case(c: &Case<'_>) -> bool {
+    c.tier == Tier::Q8 && c.s.name == "hd128 w0" && c.layout.0 == "mixed64"
+}
+
 /// Checks 1 and 2 for one case, then 3 and 4 for the larger layouts.
 fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool> {
     let (s, tier) = (c.s, c.tier);
@@ -593,6 +597,7 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
         .collect();
     let row_slot: Vec<i32> = rows.iter().map(|r| r.0 as i32).collect();
     let positions: Vec<usize> = rows.iter().map(|r| r.1).collect();
+    let mut reject_ok = true;
     for (&slot, &pos) in row_slot.iter().zip(&positions) {
         let d = &descs[slot as usize];
         assert!(pos < CAP && pos < d.seq_len as usize);
@@ -608,7 +613,7 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
         let va = gpu
             .upload_raw(&arena.v, &[arena.v.len()])
             .map_err(e("arena v"))?;
-        let qt = gpu.upload_f32(&q, &[q.len()]).map_err(e("q"))?;
+        let mut qt = gpu.upload_f32(&q, &[q.len()]).map_err(e("q"))?;
         let kt = gpu.upload_f32(&k, &[k.len()]).map_err(e("k"))?;
         let vt = gpu.upload_f32(&v, &[v.len()]).map_err(e("v"))?;
         let out = gpu.alloc_tensor(&[q.len()], DType::F32).map_err(e("out"))?;
@@ -618,6 +623,32 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             slot_descs: &dt,
             row_slot: &rt,
         };
+        if q8_multirow_writer_case(c) {
+            qt.dtype = DType::F16;
+            let result = step_attend(
+                gpu,
+                ctx,
+                s,
+                tier,
+                sc,
+                false,
+                (&ka, &va),
+                (&qt, &kt, &vt),
+                &out,
+                &positions,
+                Some(slots),
+            );
+            qt.dtype = DType::F32;
+            let rejected = result.is_err_and(|msg| msg.contains("slot Q"));
+            let k_same = gpu.download_raw_bytes(&ka).map_err(e("reject K"))? == arena.k;
+            let v_same = gpu.download_raw_bytes(&va).map_err(e("reject V"))? == arena.v;
+            reject_ok = rejected && k_same && v_same;
+            println!(
+                "  {} {} Q8 Step::Attend rejected={rejected} cache unchanged={k_same}/{v_same}",
+                if reject_ok { "PASS" } else { "FAIL" },
+                s.name
+            );
+        }
         step_attend(
             gpu,
             ctx,
@@ -678,26 +709,35 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
                 gpu.download_f32(&out).map_err(e("prefix output"))
             };
             let changed = probe(s, (&pk, &pv))?;
+            let excluded_ignored = bits_equal(&r.2, &changed);
             let included = probe(s, (&ka, &ev))?;
             let edge_detected = !bits_equal(&r.2, &included);
             let full = Shape { window: 0, ..*s };
             let original_full = probe(&full, (&ka, &va))?;
             let changed_full = probe(&full, (&pk, &pv))?;
-            let detects = !bits_equal(&original_full, &changed_full);
-            prefix_ok = detects
-                && edge_detected
-                && bits_equal(&r.2, &changed)
-                && changed
-                    .iter()
+            let full_detects = !bits_equal(&original_full, &changed_full);
+            let shortened = Shape {
+                window: s.window - 1,
+                ..*s
+            };
+            let short_base = probe(&shortened, (&ka, &va))?;
+            let short_perturbed = probe(&shortened, (&ka, &ev))?;
+            let shortened_ignores = bits_equal(&short_base, &short_perturbed);
+            let probe_finite =
+                r.2.iter()
+                    .chain(&changed)
                     .chain(&included)
                     .chain(&original_full)
                     .chain(&changed_full)
+                    .chain(&short_base)
+                    .chain(&short_perturbed)
                     .all(|x| x.is_finite());
-            println!(
-                "  {} {} {tier:?} excluded-prefix rows={excluded} window=0 detects={detects} included-edge={edge_detected}",
-                if prefix_ok { "PASS" } else { "FAIL" },
-                s.name
-            );
+            prefix_ok = excluded_ignored
+                && edge_detected
+                && full_detects
+                && shortened_ignores
+                && probe_finite;
+            println!("  {} {} {tier:?} excluded-prefix ignored={excluded_ignored} window=0 detects={full_detects} included-edge={edge_detected} shortened-window ignores-edge={shortened_ignores} finite={probe_finite}", if prefix_ok {"PASS"} else {"FAIL"}, s.name);
             for t in [pk, pv, ev] {
                 let _ = gpu.free_tensor(t);
             }
@@ -715,7 +755,7 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             s.name, tier
         );
     }
-    let mut ok = gaps_ok && prefix_ok;
+    let mut ok = gaps_ok && prefix_ok && reject_ok;
     let one_seq = s.window == 0 || matches!(tier, Tier::Q8 | Tier::Bf16);
     let (mut lane_bits, mut seq_bits, mut seq_abs, mut seq_ulp, mut finite) =
         (true, true, 0f32, 0i64, true);
@@ -931,7 +971,7 @@ fn sandwich(
         let va = gpu
             .upload_raw(&arena.v, &[arena.v.len()])
             .map_err(e("arena v"))?;
-        let op = SandwichAttentionOp {
+        let make_op = |q| SandwichAttentionOp {
             stream: SandwichStream {
                 rows: n,
                 hidden: HIDDEN,
@@ -984,12 +1024,37 @@ fn sandwich(
             wo: wref(&wo, HIDDEN, q_dim),
             post_norm: None,
             x_rot: &x_rot,
-            q: &qs,
+            q,
             k: &ks,
             v: &vs,
             attn_out: &attn_out,
         };
-        execute_steps(gpu, ctx, &[Step::SandwichAttention(op)]).map_err(e("sandwich"))?;
+        let mut bad;
+        if project_kv && q8_multirow_writer_case(c) {
+            for t in [&qs, &ks, &vs] {
+                gpu.hip
+                    .memset(&t.buf, 0xff, t.numel() * 4)
+                    .map_err(e("poison projection"))?;
+            }
+            bad = qs.sub_offset(0, qs.numel());
+            bad.dtype = DType::F16;
+            let rejected = execute_sandwich_attention_partial(gpu, ctx, &make_op(&bad))
+                .is_err_and(|err| format!("{err:?}").contains("slot Q"));
+            let mut intact = true;
+            for t in [&qs, &ks, &vs] {
+                intact &= gpu
+                    .download_raw_bytes(t)
+                    .map_err(e("check projection"))?
+                    .iter()
+                    .all(|&b| b == 0xff);
+            }
+            let k_same = gpu.download_raw_bytes(&ka).map_err(e("reject K"))? == arena.k;
+            let v_same = gpu.download_raw_bytes(&va).map_err(e("reject V"))? == arena.v;
+            let pass = rejected && intact && k_same && v_same;
+            println!("  {} {} Q8 Sandwich partial rejected={rejected} QKV unchanged={intact} cache unchanged={k_same}/{v_same}", if pass {"PASS"} else {"FAIL"}, s.name);
+            ok &= pass;
+        }
+        execute_steps(gpu, ctx, &[Step::SandwichAttention(make_op(&qs))]).map_err(e("sandwich"))?;
         let got_k = gpu.download_raw_bytes(&ka).map_err(e("dl ka"))?;
         let got_v = gpu.download_raw_bytes(&va).map_err(e("dl va"))?;
         let got = gpu.download_f32(&attn_out).map_err(e("dl out"))?;

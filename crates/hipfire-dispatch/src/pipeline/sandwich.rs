@@ -66,10 +66,10 @@ fn need(t: &GpuTensor, elems: usize, op: &str, what: &str) -> Result<(), Dispatc
 /// The rotation and BF16 staging scratch the projections of `weights` read:
 /// decode's fused norm + FWHT rotates one `hidden` row; a batch rotates
 /// (FWHT formats) or stages (BF16) each weight's `[rows, k]` input.
-fn need_projection_scratch(
+fn need_projection_scratch<'a, 'b: 'a>(
     s: &SandwichStream<'_>,
     x_rot: &GpuTensor,
-    weights: &[&WeightRef<'_>],
+    weights: impl Iterator<Item = &'a WeightRef<'b>> + Clone,
     op: &str,
 ) -> Result<(), DispatchError> {
     if !s.batched() {
@@ -77,7 +77,7 @@ fn need_projection_scratch(
     }
     let widest = |keep: fn(DType) -> bool| {
         weights
-            .iter()
+            .clone()
             .filter(|w| keep(w.dtype))
             .map(|w| w.k)
             .max()
@@ -1282,6 +1282,26 @@ impl SandwichAttentionOp<'_> {
             }
             let (plan, io) = self.slot_params()?;
             validate_slot_rows(&io, plan.attend_key, self.kv_proj.is_some())?;
+            // GEMMs use weight dimensions, not the row extents checked above.
+            let q = self.n_heads * hd;
+            let kv = self.n_kv_heads * hd;
+            if self.wq.m != q
+                || self.wq.k != s.hidden
+                || self.wo.k != q
+                || self.wo.m != s.hidden
+                || self
+                    .gate
+                    .as_ref()
+                    .is_some_and(|g| g.w.m != q || g.w.k != s.hidden)
+                || [self.wk(), self.wv()]
+                    .into_iter()
+                    .flatten()
+                    .any(|w| w.m != kv || w.k != s.hidden)
+            {
+                return Err(invalid(format!(
+                    "{L}: slot projection dimensions disagree with row geometry"
+                )));
+            }
         }
         let q_len = rows * self.n_heads * hd;
         let kv_len = rows * self.n_kv_heads * hd;
@@ -1313,9 +1333,6 @@ impl SandwichAttentionOp<'_> {
                 )));
             }
         }
-        let mut weights = vec![&self.wq, &self.wo];
-        weights.extend(self.wk());
-        weights.extend(self.wv());
         if let Some(gate) = &self.gate {
             if s.steps_route().is_none() {
                 return Err(invalid(format!(
@@ -1323,9 +1340,15 @@ impl SandwichAttentionOp<'_> {
                 )));
             }
             need(gate.out, q_len, L, "gate output")?;
-            weights.push(&gate.w);
         }
-        need_projection_scratch(s, self.x_rot, &weights, L)?;
+        let weights = [
+            Some(&self.wq),
+            Some(&self.wo),
+            self.wk(),
+            self.wv(),
+            self.gate.as_ref().map(|g| &g.w),
+        ];
+        need_projection_scratch(s, self.x_rot, weights.into_iter().flatten(), L)?;
         let kv = &self.kv;
         // Tier and windowed caches are position-indexed (row `t` holds
         // position `t`); a draft attends its own uncached rows.
@@ -2336,7 +2359,12 @@ impl SandwichMlpOp<'_> {
         need(self.up, inner, L, "up")?;
         need(self.act, inner, L, "activation")?;
         need(self.out, s.len(), L, "output")?;
-        need_projection_scratch(s, self.x_rot, &[&self.w_gate, &self.w_up, &self.w_down], L)
+        need_projection_scratch(
+            s,
+            self.x_rot,
+            [&self.w_gate, &self.w_up, &self.w_down].into_iter(),
+            L,
+        )
     }
 }
 
@@ -3558,6 +3586,20 @@ mod validation_tests {
         rope: RopeKind,
         kv_route: KvRoute<'_>,
     ) -> Result<(), DispatchError> {
+        with_attention(route, kernels, position, rows, rope, kv_route, |op| {
+            op.validate()
+        })
+    }
+
+    fn with_attention<T>(
+        route: RowsRoute,
+        kernels: SandwichRoute,
+        position: usize,
+        rows: usize,
+        rope: RopeKind,
+        kv_route: KvRoute<'_>,
+        check: impl FnOnce(SandwichAttentionOp<'_>) -> T,
+    ) -> T {
         let big = tensor(16 * DIM * CAP);
         let pos_buf = unsafe { DeviceBuffer::from_raw(std::ptr::dangling_mut(), 4) };
         let op = SandwichAttentionOp {
@@ -3611,7 +3653,7 @@ mod validation_tests {
             v: &big,
             attn_out: &big,
         };
-        op.validate()
+        check(op)
     }
 
     const STEPS: SandwichRoute = SandwichRoute::Steps(StepsRoute {
@@ -3817,6 +3859,47 @@ mod validation_tests {
             ctx_len,
             flash_partials: &partials,
         };
+        with_attention(
+            RowsRoute::Verify,
+            STEPS,
+            0,
+            4,
+            RopeKind::NoPe,
+            slots(CAP),
+            |op| {
+                let row = tensor(4 * DIM);
+                let half = GpuTensor {
+                    dtype: DType::F16,
+                    ..tensor(4 * DIM)
+                };
+                let mut op = SandwichAttentionOp {
+                    q: &row,
+                    k: &row,
+                    v: &row,
+                    ..op
+                };
+                op.wq.m = 2 * DIM;
+                refused(op.validate(), "slot projection");
+                op.n_heads = 2;
+                op.q = op.attn_out;
+                refused(op.validate(), "slot projection");
+                op.wo.k = 2 * DIM;
+                assert!(op.validate().is_ok());
+                op.kv_proj.as_mut().unwrap().wk.m = 2 * DIM;
+                refused(op.validate(), "slot projection");
+                op.kv_proj.as_mut().unwrap().wk.m = DIM;
+                op.kv_proj.as_mut().unwrap().wv.as_mut().unwrap().m = 2 * DIM;
+                refused(op.validate(), "slot projection");
+                op.kv_proj.as_mut().unwrap().wv = None;
+                assert!(op.validate().is_ok());
+                op.v = &half;
+                refused(op.validate(), "slot V");
+                op.kv_proj = None;
+                assert!(op.validate().is_ok());
+                op.q = &row;
+                refused(op.validate(), "slot Q");
+            },
+        );
         assert!(check_kv(RowsRoute::Verify, STEPS, 0, 4, slots(CAP)).is_ok());
         assert!(check_kv(RowsRoute::Prefill, SandwichRoute::Wide, 0, 1, slots(1)).is_ok());
         assert!(check_kv(RowsRoute::Verify, STEPS, 0, 5, slots(CAP)).is_err());
