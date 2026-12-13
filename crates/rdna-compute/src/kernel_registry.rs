@@ -3338,6 +3338,14 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
     }
     if arch == "gfx1201" {
         add!(
+            "gemm_mq4g256v2_overwrite_wmma_gfx12_ks",
+            kernels::GEMM_MQ4G256V2_OVERWRITE_WMMA_GFX12_KS_SRC,
+            [
+                "gemm_mq4g256v2_overwrite_wmma_gfx12_ks4",
+                "gemm_mq4g256v2_overwrite_wmma_gfx12_ks8"
+            ]
+        );
+        add!(
             "topk8_rows_mq6g256v2",
             kernels::TOPK8_ROWS_MQ6G256V2_SRC,
             [
@@ -13933,12 +13941,16 @@ mod tests {
         // before ready like the split-K attention.
         const EP_A8_CHAIN_ADDED_MODULES: [&str; 2] =
             ["qwen4_moe_ep_a8_gfx12", "qwen4_moe_rotate128_i8_gfx12"];
+        // K-split MQ4G256V2 overwrite WMMA GEMMs for DFlash2 draft projections on gfx1201.
+        const MQ4_OVERWRITE_KS_ADDED_MODULES: [&str; 1] =
+            ["gemm_mq4g256v2_overwrite_wmma_gfx12_ks"];
         for module in Q8G_ADDED_MODULES
             .iter()
             .chain(&TOPK8_K2048_ADDED_MODULES)
             .chain(&RANK_HEAD_ADDED_MODULES)
             .chain(&QSA_SPLITK_FP8_ADDED_MODULES)
             .chain(&EP_A8_CHAIN_ADDED_MODULES)
+            .chain(&MQ4_OVERWRITE_KS_ADDED_MODULES)
         {
             assert!(
                 by_name.contains_key(module),
@@ -14020,7 +14032,8 @@ mod tests {
                 + TOPK8_K2048_ADDED_MODULES.len()
                 + RANK_HEAD_ADDED_MODULES.len()
                 + QSA_SPLITK_FP8_ADDED_MODULES.len()
-                + EP_A8_CHAIN_ADDED_MODULES.len(),
+                + EP_A8_CHAIN_ADDED_MODULES.len()
+                + MQ4_OVERWRITE_KS_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name

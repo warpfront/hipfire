@@ -5385,6 +5385,10 @@ pub const GEMM_MQ4G256V2_RESIDUAL_WMMA_GFX12_SRC: &str =
 /// draft route (`dflash_draft_fusion.rs`).
 pub const GEMM_MQ4G256V2_OVERWRITE_WMMA_GFX12_SRC: &str =
     include_str!("../../../kernels/src/gemm_mq4g256v2_overwrite_wmma.gfx12.hip");
+/// K-split (S=4 / S=8) gfx12 MQ4G256V2 overwrite WMMA kernels for small-batch (1..=16) DFlash2
+/// draft GEMMs (`gemm_mq4g256v2_overwrite_wmma_gfx12_ks4`, `_ks8`).
+pub const GEMM_MQ4G256V2_OVERWRITE_WMMA_GFX12_KS_SRC: &str =
+    include_str!("../../../kernels/src/gemm_mq4g256v2_overwrite_wmma_gfx12_ks.hip");
 /// gfx11 (RDNA3 / RDNA3.5) MQ4V2 residual WMMA — sister of
 /// GEMM_MQ4G256V2_RESIDUAL_WMMA_GFX12_SRC. Same dual-half header contract
 /// (136 B groups, [s0,z0,s1,z1] fp16 headers, payload +8, kt<8 half0) but
