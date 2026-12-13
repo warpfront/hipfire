@@ -213,6 +213,11 @@ pub struct FeatureFlags {
     /// of the rank (or at a settle before work that would carry it under another label), and is
     /// reported as `prepare (deferred)`. Same kernels in the same stream order, bytes identical.
     pub qwen4_lane_prepare_async: bool,
+    /// Lane commit fill (`HIPFIRE_QWEN4_LANE_COMMIT_FILL`, default on for exact gfx1201, `0` is
+    /// the kill switch): a lane step's prepare rebuilds a window's kept drafts with one batched
+    /// decode-fill Append per lane instead of one `mtp_append_token` per row. Head rows are not
+    /// byte-equal to the per-row Append under the lane WMMA arm; they feed proposals only.
+    pub qwen4_lane_commit_fill: bool,
     /// EP partial tile mask implicit zeros (`HIPFIRE_QWEN4_EP_PMASK_IMPLICIT_ZERO`),
     /// default on for exact gfx1201, `0` is the kill switch: the foreign experts'
     /// grouped down rows are marked `-1` in the combine order instead of being
@@ -248,7 +253,7 @@ pub struct FeatureFlags {
     /// recurrence `qwen4_gdn_lanes_step_f32_gfx942`) is on by arch and reads no env var.
     pub qwen4_gdn_lanes: bool,
     /// Multi-lane fn-lanes QSA decode core (`HIPFIRE_QWEN4_QSA_LANES`), default
-    /// on for exact gfx1201 (`=0` kills it), off elsewhere. Exact gfx942 (the batched
+    /// on for exact gfx1151 and gfx1201 (`=0` kills it), off elsewhere. Exact gfx942 (the batched
     /// F32 / E4M3-FNUZ core `qwen4_qsa_lanes_*_gfx942`) is on by arch and reads no env var.
     pub qwen4_qsa_lanes: bool,
     /// Multi-lane fn-lanes GDN verify-rows core: exact gfx1201 only, and only with
@@ -1299,6 +1304,7 @@ impl FeatureFlags {
             qwen4_draft_topk8_rows: parse_bool("HIPFIRE_QWEN4_DRAFT_TOPK8_ROWS").unwrap_or(is_gfx1201),
             qwen4_lane_prepare_async: parse_bool("HIPFIRE_QWEN4_LANE_PREPARE_ASYNC")
                 .unwrap_or(is_gfx1201),
+            qwen4_lane_commit_fill: exact_tri("HIPFIRE_QWEN4_LANE_COMMIT_FILL").unwrap_or(is_gfx1201),
             qwen4_ep_pmask_implicit_zero: parse_bool("HIPFIRE_QWEN4_EP_PMASK_IMPLICIT_ZERO")
                 .unwrap_or(is_gfx1201),
             qwen4_ep_pmask_implicit_zero_poison: parse_bool(
@@ -1316,7 +1322,8 @@ impl FeatureFlags {
             // oracle can run the per-lane reference).
             qwen4_gdn_lanes: arch == "gfx942"
                 || parse_bool("HIPFIRE_QWEN4_GDN_LANES").unwrap_or(matches!(arch, "gfx1151" | "gfx1201")),
-            qwen4_qsa_lanes: arch == "gfx942" || parse_bool("HIPFIRE_QWEN4_QSA_LANES").unwrap_or(arch == "gfx1201"),
+            qwen4_qsa_lanes: arch == "gfx942"
+                || parse_bool("HIPFIRE_QWEN4_QSA_LANES").unwrap_or(exact_unit_default),
             qwen4_gdn_lanes_rows: true,
             qwen4_lane_hc_allrows: true,
             qwen4_lane_allrows: true,
@@ -1999,6 +2006,12 @@ impl FeatureFlags {
         self.qwen4_lane_prepare_async && self.arch == "gfx1201"
     }
 
+    /// Lane commit fill (`HIPFIRE_QWEN4_LANE_COMMIT_FILL`): exact gfx1201 only, default on,
+    /// `0` is the kill switch.
+    pub fn qwen4_lane_commit_fill_enabled(&self) -> bool {
+        self.qwen4_lane_commit_fill && self.arch == "gfx1201"
+    }
+
     /// EP partial tile mask implicit zeros (`HIPFIRE_QWEN4_EP_PMASK_IMPLICIT_ZERO`):
     /// exact gfx1201 only.
     pub fn qwen4_ep_pmask_implicit_zero_enabled(&self) -> bool {
@@ -2113,9 +2126,9 @@ impl FeatureFlags {
     }
 
     /// Multi-lane fn-lanes QSA decode core (`HIPFIRE_QWEN4_QSA_LANES`). Exact
-    /// gfx1201 (default on, `=0` kills it); exact gfx942 on by arch (no env var read).
+    /// gfx1151 and gfx1201 (default on, `=0` kills it); exact gfx942 on by arch (no env var read).
     pub fn qwen4_qsa_lanes_enabled(&self) -> bool {
-        self.qwen4_qsa_lanes && matches!(self.arch.as_str(), "gfx1201" | "gfx942")
+        self.qwen4_qsa_lanes && matches!(self.arch.as_str(), "gfx1151" | "gfx1201" | "gfx942")
     }
 
     /// Exact gfx1100 / gfx1151 / gfx1201. gfx1100 receipt: Kaden on #1130,
@@ -2196,10 +2209,10 @@ impl FeatureFlags {
         self.arch == "gfx1201"
     }
 
-    /// Lane-wide PLE projection. Exact gfx1201 (the row-exact BF16 GEMV) and exact gfx942 (the
-    /// BF16 MFMA trunk route, whose every output row is independent of the row count).
+    /// Lane-wide PLE projection. Exact gfx1151 and gfx1201 (the row-exact BF16 GEMV) and exact
+    /// gfx942 (the BF16 MFMA trunk route, whose every output row is independent of the row count).
     pub fn qwen4_lane_ple_project_enabled(&self) -> bool {
-        matches!(self.arch.as_str(), "gfx1201" | "gfx942")
+        matches!(self.arch.as_str(), "gfx1151" | "gfx1201" | "gfx942")
     }
 
     /// E4M3 HC mixer sidecar. Exact gfx1201 only: the PeaceMaker `hc8_wmma_pm_gfx1201` module
@@ -2208,14 +2221,17 @@ impl FeatureFlags {
         self.arch == "gfx1201"
     }
 
-    /// Decode HC read norm + paired write k4 gate GEMV in one launch. Exact gfx1201 only.
-    pub fn qwen4_hc_pair_decode_enabled(&self) -> bool {
-        self.arch == "gfx1201"
+    /// Decode HC read norm + paired write k4 gate GEMV in one launch. Exact gfx1201 at any stream
+    /// width; exact gfx1151 only at the Qwen4 35B width (`hidden == 2048`), so the 2560-wide
+    /// Flash-Next route on gfx1151 is unchanged.
+    pub fn qwen4_hc_pair_decode_enabled(&self, hidden: usize) -> bool {
+        self.arch == "gfx1201" || (self.arch == "gfx1151" && hidden == 2048)
     }
 
-    /// Wide-verify HC read hands its paired write the gates from its own norm. Exact gfx1201 only.
-    pub fn qwen4_hc_pair_allrows_enabled(&self) -> bool {
-        self.arch == "gfx1201"
+    /// Wide-verify HC read hands its paired write the gates from its own norm. Exact gfx1201 at
+    /// any stream width; exact gfx1151 only at `hidden == 2048`.
+    pub fn qwen4_hc_pair_allrows_enabled(&self, hidden: usize) -> bool {
+        self.arch == "gfx1201" || (self.arch == "gfx1151" && hidden == 2048)
     }
 
     /// The fused PLE gate/norm/conv/stream-add tail on BF16 HC streams
@@ -2370,6 +2386,7 @@ impl FeatureFlags {
             qwen4_draft_glue_fold: false,
             qwen4_draft_topk8_rows: false,
             qwen4_lane_prepare_async: false,
+            qwen4_lane_commit_fill: false,
             qwen4_ep_pmask_implicit_zero: false,
             qwen4_ep_pmask_implicit_zero_poison: false,
             qwen4_hc_row_fold: false,
@@ -3643,6 +3660,29 @@ mod tests {
         }
     }
 
+    /// The lane commit fill is default on (`=0` kills) and reaches exact gfx1201 only.
+    #[test]
+    fn qwen4_lane_commit_fill_is_default_on_exact_gfx1201() {
+        let with = |value: &'static str| {
+            move |key: &str| -> std::result::Result<String, ()> {
+                if key == "HIPFIRE_QWEN4_LANE_COMMIT_FILL" {
+                    Ok(value.into())
+                } else {
+                    Err(())
+                }
+            }
+        };
+        for arch in ["gfx1100", "gfx1151", "gfx1200", "gfx1201", "gfx942"] {
+            let exact = arch == "gfx1201";
+            let unset = FeatureFlags::from_lookup(arch, |_| Err(()));
+            assert_eq!(unset.qwen4_lane_commit_fill_enabled(), exact, "{arch}");
+            let off = FeatureFlags::from_lookup(arch, with("0"));
+            assert!(!off.qwen4_lane_commit_fill_enabled(), "{arch}");
+            let on = FeatureFlags::from_lookup(arch, with("1"));
+            assert_eq!(on.qwen4_lane_commit_fill_enabled(), exact, "{arch}");
+        }
+    }
+
     /// The lane-batched PLE chain reaches exact gfx1201 only.
     #[test]
     fn qwen4_lane_ple_batch_is_exact_gfx1201() {
@@ -3896,7 +3936,7 @@ mod tests {
     }
 
     /// The MTP one-launch fc_hidden projection reaches exact gfx1201 only; the lane PLE
-    /// projection reaches exact gfx1201 and gfx942 only.
+    /// projection reaches exact gfx1151, gfx1201 and gfx942 only.
     #[test]
     fn qwen4_mtp_fc_and_lane_ple_project_exact_arch() {
         for arch in [
@@ -3910,7 +3950,7 @@ mod tests {
             );
             assert_eq!(
                 unset.qwen4_lane_ple_project_enabled(),
-                arch == "gfx1201",
+                matches!(arch, "gfx1151" | "gfx1201"),
                 "{arch}: unset"
             );
         }
@@ -3930,33 +3970,39 @@ mod tests {
         }
     }
 
-    /// The decode HC read/write pair fusion reaches exact gfx1201 only.
+    /// The decode HC read/write pair fusion reaches exact gfx1201 at any stream width and exact
+    /// gfx1151 at the 35B width (hidden 2048) only.
     #[test]
-    fn qwen4_hc_pair_decode_exact_gfx1201() {
+    fn qwen4_hc_pair_decode_exact_gfx1201_and_gfx1151_h2048() {
         for arch in [
             "gfx906", "gfx1100", "gfx1150", "gfx1151", "gfx1200", "gfx1201",
         ] {
             let unset = FeatureFlags::from_lookup(arch, |_| Err(()));
-            assert_eq!(
-                unset.qwen4_hc_pair_decode_enabled(),
-                arch == "gfx1201",
-                "{arch}: unset"
-            );
+            for hidden in [2048, 2560] {
+                assert_eq!(
+                    unset.qwen4_hc_pair_decode_enabled(hidden),
+                    arch == "gfx1201" || (arch == "gfx1151" && hidden == 2048),
+                    "{arch}/{hidden}: unset"
+                );
+            }
         }
     }
 
-    /// The wide-verify HC read/write gate pairing reaches exact gfx1201 only.
+    /// The wide-verify HC read/write gate pairing reaches exact gfx1201 at any stream width and
+    /// exact gfx1151 at the 35B width (hidden 2048) only.
     #[test]
-    fn qwen4_hc_pair_allrows_exact_gfx1201() {
+    fn qwen4_hc_pair_allrows_exact_gfx1201_and_gfx1151_h2048() {
         for arch in [
             "gfx906", "gfx1100", "gfx1150", "gfx1151", "gfx1200", "gfx1201",
         ] {
             let unset = FeatureFlags::from_lookup(arch, |_| Err(()));
-            assert_eq!(
-                unset.qwen4_hc_pair_allrows_enabled(),
-                arch == "gfx1201",
-                "{arch}: unset"
-            );
+            for hidden in [2048, 2560] {
+                assert_eq!(
+                    unset.qwen4_hc_pair_allrows_enabled(hidden),
+                    arch == "gfx1201" || (arch == "gfx1151" && hidden == 2048),
+                    "{arch}/{hidden}: unset"
+                );
+            }
         }
     }
 
@@ -5073,8 +5119,8 @@ mod tests {
         }
     }
 
-    /// `HIPFIRE_QWEN4_QSA_LANES`: exact gfx1201 defaults on (`=0` kills it), exact gfx942 is always
-    /// on (the flag is not read there), no other arch ever enables it.
+    /// `HIPFIRE_QWEN4_QSA_LANES`: exact gfx1151 and gfx1201 default on (`=0` kills it), exact
+    /// gfx942 is always on (the flag is not read there), no other arch ever enables it.
     #[test]
     fn qsa_lanes_default_and_override_by_arch() {
         let flags = |arch: &str, value: Option<&str>| {
@@ -5086,7 +5132,7 @@ mod tests {
         for (arch, unset, forced_on, forced_off) in [
             ("gfx1201", true, true, false),
             ("gfx942", true, true, true),
-            ("gfx1151", false, false, false),
+            ("gfx1151", true, true, false),
             ("gfx1100", false, false, false),
             ("gfx1201:xnack-", false, false, false),
         ] {
@@ -5395,6 +5441,7 @@ mod tests {
                 f.qwen4_ep_pmask_implicit_zero,
                 f.qwen4_draft_glue_fold,
                 f.qwen4_draft_topk8_rows,
+                f.qwen4_lane_commit_fill,
             ]
             .iter()
             .map(bool::to_string)
@@ -5442,6 +5489,7 @@ mod tests {
             "kernel.qwen4_ep_pmask_implicit_zero",
             "kernel.qwen4_draft_glue_fold",
             "kernel.qwen4_draft_topk8_rows",
+            "kernel.qwen4_lane_commit_fill",
         ];
         for (i, key) in keys.into_iter().enumerate() {
             let flipped = defaults[i] != "true";

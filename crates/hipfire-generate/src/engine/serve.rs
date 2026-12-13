@@ -19,6 +19,8 @@
 
 use super::chatml::{ChatMl, ChatMlStream, Host, WireProtocol};
 use super::gemma::{Gemma4Stream, Gemma4Wire};
+use super::inkling::{InklingStream, InklingWire};
+use super::plain::PlainStream;
 use super::sched::{Batch, Ended, Place, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
 use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
@@ -164,13 +166,14 @@ impl Live {
 
 /// A request's wire protocol and its stream state, as its route declares it.
 enum Wire {
-    /// Qwen4 AR.
+    /// Qwen4 AR and LLaMA AR.
     ChatMl {
         started_in_think: bool,
         stop: Vec<String>,
         min_tokens: usize,
         max_think_tokens: usize,
-        eos: u32,
+        eos: Vec<u32>,
+        relative_pos: bool,
         stream: Box<ChatMlStream>,
     },
     /// Gemma 4 AR.
@@ -179,6 +182,17 @@ enum Wire {
         max_think_tokens: usize,
         stop: Vec<u32>,
         stream: Gemma4Stream,
+    },
+    /// Inkling-2 AR.
+    Inkling {
+        spec: InklingWire<'static>,
+        stream: InklingStream,
+    },
+    /// Qwen2 AR and dots-ocr text AR.
+    Plain {
+        eos: Vec<u32>,
+        include_total_ms: bool,
+        stream: PlainStream,
     },
 }
 
@@ -195,6 +209,7 @@ impl Wire {
             Wire::Gemma {
                 max_think_tokens, ..
             } => *max_think_tokens > 0,
+            Wire::Inkling { .. } | Wire::Plain { .. } => false,
         }
     }
 
@@ -211,6 +226,7 @@ impl Wire {
                 min_tokens,
                 max_think_tokens,
                 eos,
+                relative_pos,
                 stream,
             } => {
                 let spec = ChatMl {
@@ -219,9 +235,9 @@ impl Wire {
                     stop,
                     min_tokens: *min_tokens,
                     max_think_tokens: *max_think_tokens,
-                    eos: std::slice::from_ref(eos),
+                    eos,
                 };
-                stream.emit(&spec, host, streamed, token)
+                stream.emit_with_pos(&spec, host, streamed, token, *relative_pos)
             }
             Wire::Gemma {
                 enable_thinking,
@@ -241,6 +257,20 @@ impl Wire {
                 }
                 Ok(out)
             }
+            Wire::Inkling { spec, stream } => {
+                let out = stream.emit(spec, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
+            Wire::Plain { eos, stream, .. } => {
+                let out = stream.emit(eos, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -252,7 +282,7 @@ impl Wire {
                 stream,
                 ..
             } => stream.window_cap(*started_in_think),
-            Wire::Gemma { .. } => None,
+            Wire::Gemma { .. } | Wire::Inkling { .. } | Wire::Plain { .. } => None,
         }
     }
 
@@ -265,10 +295,14 @@ impl Wire {
         match self {
             Wire::ChatMl { stream, .. } => stream.finish(out, length),
             Wire::Gemma { stream, .. } => stream.finish(out, id, length),
+            Wire::Inkling { stream, .. } => stream.finish(out, id, length),
+            Wire::Plain { stream, .. } => stream.finish(out, id, length),
         }
     }
 
-    /// After the client committed: store the turn for reuse (ChatML only).
+    /// After the client committed: store the turn for reuse (ChatML only; not
+    /// LLaMA's `relative_pos` wire, whose history renders from text, see
+    /// [`super::plain::render_llama_prompt`]).
     fn commit_turn(&self, tokenizer: &Tokenizer, streamed: &[u32], cache: &mut AsstTurnCache) {
         if let Wire::ChatMl {
             started_in_think,
@@ -277,6 +311,8 @@ impl Wire {
             max_think_tokens,
             eos,
             stream,
+            relative_pos: false,
+            ..
         } = self
         {
             let spec = ChatMl {
@@ -285,27 +321,36 @@ impl Wire {
                 stop,
                 min_tokens: *min_tokens,
                 max_think_tokens: *max_think_tokens,
-                eos: std::slice::from_ref(eos),
+                eos,
             };
             stream.commit_turn(&spec, tokenizer, streamed, cache);
         }
     }
 
     fn stamp_done(&self, done: &mut serde_json::Value, metrics: &DoneMetrics) {
-        if let Wire::Gemma {
-            enable_thinking,
-            max_think_tokens,
-            stop,
-            ..
-        } = self
-        {
-            Gemma4Wire {
-                enable_thinking: *enable_thinking,
-                max_think_tokens: *max_think_tokens,
-                tools: false,
+        match self {
+            Wire::Inkling { spec, .. } => spec.stamp_done(done, metrics),
+            Wire::Gemma {
+                enable_thinking,
+                max_think_tokens,
                 stop,
+                ..
+            } => {
+                Gemma4Wire {
+                    enable_thinking: *enable_thinking,
+                    max_think_tokens: *max_think_tokens,
+                    tools: false,
+                    stop,
+                }
+                .stamp_done(done, metrics);
             }
-            .stamp_done(done, metrics);
+            Wire::Plain {
+                include_total_ms: true,
+                ..
+            } => {
+                done["total_ms"] = ((metrics.total_ms * 10.0).round() / 10.0).into();
+            }
+            _ => {}
         }
     }
 }
@@ -354,10 +399,8 @@ impl Driver {
         inbox: &mut DaemonInbox,
     ) -> Result<(), String> {
         loop {
-            if let Some(reason) = runner.quarantined() {
-                return Err(format!(
-                    "engine mesh quarantined; process restart required: {reason}"
-                ));
+            if let Some(message) = runner.quarantined() {
+                return Err(message.to_owned());
             }
             let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
             self.arrivals(sched, m, stdout, inbox)?;
@@ -540,6 +583,16 @@ impl Driver {
             GenerationRoute::Gemma4Ar => {
                 super::gemma::render_request(m, &req).map(|ids| (ids, false))
             }
+            GenerationRoute::InklingAr => {
+                super::inkling::render_request(m, &req).map(|ids| (ids, false))
+            }
+            GenerationRoute::Qwen2Ar => {
+                super::plain::render_qwen2_request(m, &req).map(|ids| (ids, false))
+            }
+            GenerationRoute::DotsOcr => {
+                super::plain::render_dots_request(m, &req).map(|ids| (ids, false))
+            }
+            GenerationRoute::LlamaAr => super::plain::render_llama_request(m, &req),
             _ => crate::fn_batch::render_request(m, &req),
         };
         let (prompt, started_in_think) = match rendered {
@@ -583,7 +636,19 @@ impl Driver {
                 return Ok(());
             }
         };
-        let wire = if route == GenerationRoute::Gemma4Ar {
+        let wire = if route == GenerationRoute::InklingAr {
+            let spec = match super::inkling::lane_wire(m) {
+                Ok(spec) => spec,
+                Err(message) => {
+                    refuse(sched, stdout, &message, "validation");
+                    return Ok(());
+                }
+            };
+            Wire::Inkling {
+                stream: InklingStream::new(&spec),
+                spec,
+            }
+        } else if route == GenerationRoute::Gemma4Ar {
             let spec = Gemma4Wire {
                 enable_thinking: super::gemma::enable_thinking(&req),
                 max_think_tokens: req.max_think_tokens,
@@ -595,6 +660,16 @@ impl Driver {
                 enable_thinking: spec.enable_thinking,
                 max_think_tokens: spec.max_think_tokens,
                 stop: crate::dense::gemma4_stop_set(m),
+            }
+        } else if matches!(route, GenerationRoute::Qwen2Ar | GenerationRoute::DotsOcr) {
+            let eos = m
+                .state
+                .as_deref()
+                .map_or_else(Vec::new, |state| state.eos_ids());
+            Wire::Plain {
+                eos,
+                include_total_ms: route == GenerationRoute::Qwen2Ar,
+                stream: PlainStream::new(),
             }
         } else {
             let min_tokens = hipfire_runtime::stop_sequence::parse_min_tokens_field(
@@ -611,11 +686,24 @@ impl Driver {
                     return Ok(());
                 }
             };
-            let eos = m
+            let mut eos = m
                 .state
                 .as_deref()
-                .and_then(|state| state.eos_ids().first().copied())
-                .ok_or("engine lanes need a model that declares its eos")?;
+                .map_or_else(Vec::new, |state| state.eos_ids());
+            if eos.is_empty() {
+                return Err("engine lanes need a model that declares its eos".into());
+            }
+            let relative_pos = route == GenerationRoute::LlamaAr;
+            if relative_pos {
+                if let Some(tok) = m.tokenizer.as_ref() {
+                    let im_end = tok.encode("<|im_end|>");
+                    if im_end.len() == 1 && !eos.contains(&im_end[0]) {
+                        eos.push(im_end[0]);
+                    }
+                }
+            } else {
+                eos.truncate(1);
+            }
             let stream = ChatMlStream::new(
                 &ChatMl {
                     started_in_think,
@@ -623,7 +711,7 @@ impl Driver {
                     stop: &stop,
                     min_tokens,
                     max_think_tokens: req.max_think_tokens,
-                    eos: &[eos],
+                    eos: &eos,
                 },
                 &key.id,
             );
@@ -633,6 +721,7 @@ impl Driver {
                 min_tokens,
                 max_think_tokens: req.max_think_tokens,
                 eos,
+                relative_pos,
                 stream: Box::new(stream),
             }
         };
@@ -933,8 +1022,11 @@ fn admit_lane_budget(
         max_tokens,
         max_seq,
         |n, used, cap| match route {
-            // Gemma 4 emits two fewer tokens than legacy at the cap.
-            GenerationRoute::Gemma4Ar => n.min(cap.saturating_sub(used)),
+            // Gemma 4 emits two fewer tokens than legacy at the cap; Inkling-2
+            // fits as its engine singleton does (`context_fit`).
+            GenerationRoute::Gemma4Ar | GenerationRoute::InklingAr => {
+                n.min(cap.saturating_sub(used))
+            }
             // The singleton fits on the prompt alone; admission still checks the trailer.
             GenerationRoute::Qwen4Spec => fit_max_tokens_if(fit, n, prompt_len, physical_cap),
             _ => fit_max_tokens_if(fit, n, used, cap),
@@ -1195,6 +1287,23 @@ fn inject_before_commit(key: &AttemptKey, admission: BatchGeneration) {
     }
 }
 
+/// Whether a cold speculative prompt may prefill in a joint window lane: the
+/// load's drafter is home, and the request is one [`Batch::lane_takes`] would
+/// park (greedy, no penalties, no forced tokens) with no record to continue
+/// and no session prefix to reuse. The drafter-home rule guards the resident
+/// spec hidden buffer the joint wave writes: a resident MTP request the floor
+/// retired reads its `HeadLag` rows from it (`catch_up_head`).
+fn spec_joins(
+    drafter_home: bool,
+    greedy: bool,
+    penalties: bool,
+    forces_tokens: bool,
+    record: bool,
+    reused: usize,
+) -> bool {
+    drafter_home && greedy && !penalties && !forces_tokens && !record && reused == 0
+}
+
 fn transfer_failure(failed: &mut Option<String>, error: LaneTransferError) -> String {
     match error {
         LaneTransferError::Refused(error) => error,
@@ -1292,7 +1401,8 @@ fn release_cancelled(
 /// does not drop it. `None`: the request did not move to a lane. The caller
 /// tries `keep_fed` for speculative requests, then rolls back if it cannot
 /// keep the state. If all lanes were full, a park refused after `make_room`
-/// can still cost the oldest record.
+/// can still cost the oldest record; a cold prompt without a mark never
+/// costs one (its prefix is worth less than a committed turn).
 #[allow(clippy::too_many_arguments)]
 fn park_cancelled(
     lanes: &mut dyn MeshLanes,
@@ -1306,8 +1416,13 @@ fn park_cancelled(
 ) -> Option<Result<(), String>> {
     // What the lane keeps after the park: the prompt up to its mark, or
     // without a mark `ran` itself; a park that keeps nothing frees no record.
-    let keep = lanes.mark_for(ran).unwrap_or(ran.len());
-    if !lanes.keeps_records() || ran.is_empty() || keep >= prompt.len() {
+    let mark = lanes.mark_for(ran);
+    let keep = mark.unwrap_or(ran.len());
+    if !lanes.keeps_records()
+        || ran.is_empty()
+        || keep >= prompt.len()
+        || (mark.is_none() && lanes.free_lanes() == 0)
+    {
         return None;
     }
     match park_record(lanes, gpus, &mut runner.records, tag, ran, keep, drafter) {
@@ -1798,10 +1913,8 @@ impl Batch for Ctx<'_> {
             // Speculative: the drafter's session plan; the request owns the
             // load's drafter until it ends ([`Ended::drafting`]). Refuse
             // before a record moves onto the resident state.
-            if let Some(reason) = self.runner.quarantined() {
-                return Err(format!(
-                    "engine mesh quarantined; process restart required: {reason}"
-                ));
+            if let Some(message) = self.runner.quarantined() {
+                return Err(message.to_owned());
             }
             if self.speculator.is_none() {
                 return Err("the load's drafter is held by another request".into());
@@ -1887,6 +2000,14 @@ impl Batch for Ctx<'_> {
         };
         if done.1.is_some() {
             live.prompt_done = done.1;
+        }
+        // Reported here, inside this request's progress scope: `step` reports after this
+        // returns, when no scope is installed (the batch thread serves many requests).
+        if let Ok((end, _)) = &done.0 {
+            hipfire_runtime::prefill_progress::report(
+                end.saturating_sub(live.reused),
+                live.prompt.len().saturating_sub(live.reused),
+            );
         }
         done.0
     }
@@ -1978,6 +2099,124 @@ impl Batch for Ctx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A cold prompt (no session reuse, no record it continues) the lanes
+    /// prefill whole: an AR one on lanes that take AR requests, a speculative
+    /// one that [`Self::lane_takes`] would park on lanes that run windows,
+    /// greedy only (the lane picks its first token by argmax), while the
+    /// load's drafter is home (no resident request owns the drafter or the
+    /// capture the joint wave writes).
+    fn joins(&mut self, idx: usize) -> Option<usize> {
+        let live = self.lives[idx].as_ref()?;
+        let rows = live.prompt.len();
+        let takes = match &live.spec {
+            None => {
+                continued_record(&self.runner.records, &live.prompt).is_none()
+                    && self.state.session_plan(&live.prompt, SessionRoute::Ar) == 0
+            }
+            Some(_) => {
+                let home = self.speculator.as_deref();
+                spec_joins(
+                    home.is_some(),
+                    live.sampler.temperature <= 0.0,
+                    hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) != 0,
+                    live.wire.forces_tokens(),
+                    continued_record(&self.runner.records, &live.prompt).is_some(),
+                    home.map_or(0, |drafter| {
+                        Plan::reuse(&*self.state, drafter, &live.prompt)
+                    }),
+                )
+            }
+        };
+        let lanes = self.state.mesh_family()?.mesh_lanes()?;
+        let route = match live.spec {
+            None => lanes.ar_lanes(),
+            Some(_) => lanes.windows(),
+        };
+        let fits = route && (1..=lanes.joint_prompt_rows(self.gpus)).contains(&rows);
+        (takes && fits).then_some(rows)
+    }
+
+    /// Records give their lanes up until every prompt has one (none when the
+    /// free lanes and the records cannot hold them all: the refusal then keeps
+    /// every record); the prompts' runs start cold, their prompts done. A
+    /// window lane's run holds no drafter, as a parked one's: its `done`
+    /// names the load's drafter and counts the lane's windows.
+    fn prefill_joint(&mut self, idxs: &[usize]) -> Result<Option<Vec<(RequestRun, Next)>>, String> {
+        let drafter = self
+            .speculator
+            .as_deref()
+            .map(|d| (d.name(), d.block_size()));
+        let lanes = self
+            .state
+            .mesh_family()
+            .and_then(|family| family.mesh_lanes())
+            .ok_or("the load staged no engine lanes")?;
+        if lanes.free_lanes() + self.runner.records.len() < idxs.len() {
+            return Ok(None);
+        }
+        while lanes.free_lanes() < idxs.len() && !self.runner.records.is_empty() {
+            lanes.free_lane(self.runner.records.remove(0).tag);
+        }
+        let prompts: Vec<(u64, &[u32], usize)> = idxs
+            .iter()
+            .map(|&idx| {
+                let live = self.lives[idx]
+                    .as_ref()
+                    .expect("a queued request is admitted");
+                (live.tag, live.prompt.as_slice(), live.budget)
+            })
+            .collect();
+        let outs = match lanes.prefill_joint(self.gpus, &prompts) {
+            Ok(outs) => outs,
+            Err(LaneTransferError::Refused(error)) => {
+                eprintln!("[engine] joint prefill refused: {error}");
+                return Ok(None);
+            }
+            Err(error) => return Err(transfer_failure(&mut self.transfer_failure, error)),
+        };
+        let done = Instant::now();
+        let total: usize = prompts.iter().map(|(_, prompt, _)| prompt.len()).sum();
+        eprintln!(
+            "[engine] joint prefill: {} prompts, {total} rows",
+            idxs.len()
+        );
+        let mut runs = Vec::with_capacity(idxs.len());
+        for (&idx, out) in idxs.iter().zip(outs) {
+            let live = self.live(idx);
+            live.reused = 0;
+            live.prompt_done = Some(done);
+            let first = match (out, live.spec.is_some(), drafter) {
+                (DecodeOut::Logits(row), false, _) => Next::Logits(row),
+                (DecodeOut::Top1(seed), true, Some((name, block))) => {
+                    live.lane_spec = Some(SpecDone {
+                        drafter: name,
+                        tally: Default::default(),
+                        block,
+                        stats: None,
+                    });
+                    Next::Top1(seed)
+                }
+                _ => {
+                    // The requests end still queued, so nothing else frees their lanes.
+                    let tags: Vec<u64> = idxs.iter().map(|&idx| self.live(idx).tag).collect();
+                    if let Ok(lanes) = self.lanes() {
+                        tags.into_iter().for_each(|tag| lanes.free_lane(tag));
+                    }
+                    return Err("a joint lane's first token does not fit its route".into());
+                }
+            };
+            let run = RequestRun::new(
+                live.prompt.len(),
+                0,
+                live.budget,
+                live.sampler.clone(),
+                live.seed,
+            );
+            runs.push((run, first));
+        }
+        Ok(Some(runs))
     }
 
     /// Speculative requests on lanes that run windows (their windows are the
@@ -2209,6 +2448,26 @@ impl Batch for Ctx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HIPF-1034 S1: every rule of [`spec_joins`] alone refuses a joint
+    /// window lane; the drafter-home rule guards the resident `HeadLag` rows.
+    #[test]
+    fn a_speculative_prompt_joins_only_when_every_rule_holds() {
+        let join = |(home, greedy, penalties, forces, record, reused)| {
+            spec_joins(home, greedy, penalties, forces, record, reused)
+        };
+        assert!(join((true, true, false, false, false, 0)));
+        for (case, broken) in [
+            ("drafter out", (false, true, false, false, false, 0)),
+            ("sampled", (true, false, false, false, false, 0)),
+            ("penalties", (true, true, true, false, false, 0)),
+            ("forced tokens", (true, true, false, true, false, 0)),
+            ("lane record", (true, true, false, false, true, 0)),
+            ("session reuse", (true, true, false, false, false, 1)),
+        ] {
+            assert!(!join(broken), "{case}");
+        }
+    }
 
     #[test]
     fn qwen_spec_lane_budget_at_the_fit_margin() {

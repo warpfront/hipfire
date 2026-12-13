@@ -677,7 +677,7 @@ impl Compiler {
             inspection: inspection.clone(),
             peacemaker: None,
         };
-        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+        write_file_atomically(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
 
         Ok(CompileArtifact {
             output,
@@ -745,7 +745,7 @@ impl Compiler {
             inspection: Some(inspection.clone()),
             peacemaker: request.peacemaker.clone(),
         };
-        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+        write_file_atomically(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
 
         Ok(CompileArtifact {
             output,
@@ -773,8 +773,31 @@ pub struct Inspector {
 
 impl Inspector {
     pub fn from_hipcc(hipcc: &Path) -> Self {
-        let root = env::var_os("ROCM_PATH")
-            .map(PathBuf::from)
+        let rocm_path = non_empty_path(env::var_os("ROCM_PATH"));
+        let hip_clang_dir = non_empty_path(env::var_os("HIP_CLANG_PATH"));
+        let bundler_override = non_empty_path(env::var_os("RADIOWAVE_BUNDLER"));
+        let readobj_override = non_empty_path(env::var_os("RADIOWAVE_READOBJ"));
+        let objdump_override = non_empty_path(env::var_os("RADIOWAVE_OBJDUMP"));
+        Self::from_hipcc_with_env(
+            hipcc,
+            rocm_path.as_deref(),
+            hip_clang_dir.as_deref(),
+            bundler_override.as_deref(),
+            readobj_override.as_deref(),
+            objdump_override.as_deref(),
+        )
+    }
+
+    fn from_hipcc_with_env(
+        hipcc: &Path,
+        rocm_path: Option<&Path>,
+        hip_clang_dir: Option<&Path>,
+        bundler_override: Option<&Path>,
+        readobj_override: Option<&Path>,
+        objdump_override: Option<&Path>,
+    ) -> Self {
+        let root = rocm_path
+            .map(Path::to_path_buf)
             .or_else(|| {
                 hipcc
                     .is_absolute()
@@ -788,10 +811,25 @@ impl Inspector {
                     PathBuf::from("/opt/rocm")
                 }
             });
+        let installed_dir = std::cell::OnceCell::new();
+        let resolve = |override_path: Option<&Path>, name: &str| {
+            resolve_tool(
+                override_path,
+                &root,
+                hip_clang_dir,
+                || {
+                    installed_dir
+                        .get_or_init(|| hipcc_installed_dir(hipcc))
+                        .as_deref()
+                },
+                name,
+                env::consts::EXE_SUFFIX,
+            )
+        };
         Self {
-            bundler: configured_tool("RADIOWAVE_BUNDLER", &root, "clang-offload-bundler"),
-            readobj: configured_tool("RADIOWAVE_READOBJ", &root, "llvm-readobj"),
-            objdump: configured_tool("RADIOWAVE_OBJDUMP", &root, "llvm-objdump"),
+            bundler: resolve(bundler_override, "clang-offload-bundler"),
+            readobj: resolve(readobj_override, "llvm-readobj"),
+            objdump: resolve(objdump_override, "llvm-objdump"),
         }
     }
 
@@ -962,24 +1000,107 @@ fn absolute_from(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn configured_tool(variable: &str, root: &Path, name: &str) -> PathBuf {
-    if let Some(path) = env::var_os(variable) {
-        return path.into();
+fn non_empty_path(raw: Option<OsString>) -> Option<PathBuf> {
+    raw.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("radiowave");
+    let sequence = SUPPORT_HEADER_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = parent.join(format!(
+        ".{stem}.{}.{}.{}.tmp",
+        std::process::id(),
+        timestamp,
+        sequence
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
     }
-    tool_under_root(root, name, env::consts::EXE_SUFFIX).unwrap_or_else(|| name.into())
+    drop(file);
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn resolve_tool<'a>(
+    override_path: Option<&Path>,
+    root: &Path,
+    hip_clang_dir: Option<&Path>,
+    installed_dir: impl FnOnce() -> Option<&'a Path>,
+    name: &str,
+    exe_suffix: &str,
+) -> PathBuf {
+    if let Some(path) = override_path {
+        return path.to_path_buf();
+    }
+    if let Some(found) = tool_under_root(root, name, exe_suffix) {
+        return found;
+    }
+    if let Some(dir) = hip_clang_dir {
+        if let Some(found) =
+            tool_in_dir(dir, name, exe_suffix).or_else(|| tool_under_root(dir, name, exe_suffix))
+        {
+            return found;
+        }
+    }
+    if let Some(dir) = installed_dir() {
+        if let Some(found) =
+            tool_in_dir(dir, name, exe_suffix).or_else(|| tool_under_root(dir, name, exe_suffix))
+        {
+            return found;
+        }
+    }
+    name.into()
+}
+
+fn tool_in_dir(dir: &Path, name: &str, exe_suffix: &str) -> Option<PathBuf> {
+    let suffixed = (!exe_suffix.is_empty()).then(|| dir.join(format!("{name}{exe_suffix}")));
+    std::iter::once(dir.join(name))
+        .chain(suffixed)
+        .find(|candidate| candidate.is_file())
 }
 
 /// The Windows HIP SDK ships `bin\llvm-objdump.exe`; missing it falls back to a PATH LLVM without amdgpu.
 fn tool_under_root(root: &Path, name: &str, exe_suffix: &str) -> Option<PathBuf> {
     ["lib/llvm/bin", "llvm/bin", "bin"]
         .into_iter()
-        .flat_map(|dir| {
-            let dir = root.join(dir);
-            let suffixed =
-                (!exe_suffix.is_empty()).then(|| dir.join(format!("{name}{exe_suffix}")));
-            std::iter::once(dir.join(name)).chain(suffixed)
-        })
-        .find(|candidate| candidate.is_file())
+        .find_map(|dir| tool_in_dir(&root.join(dir), name, exe_suffix))
+}
+
+fn parse_installed_dir(version_output: &str) -> Option<PathBuf> {
+    version_output.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("InstalledDir:")?.trim();
+        (!value.is_empty()).then(|| PathBuf::from(value))
+    })
+}
+
+fn hipcc_installed_dir(hipcc: &Path) -> Option<PathBuf> {
+    let output = Command::new(hipcc).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_installed_dir(&String::from_utf8_lossy(&output.stdout))
+        .or_else(|| parse_installed_dir(&String::from_utf8_lossy(&output.stderr)))
 }
 
 fn checked_output(command: &mut Command, label: &str) -> Result<Output> {
@@ -1753,6 +1874,305 @@ amdhsa.kernels:
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_tree_tools_resolve_from_hip_clang_path_and_installed_dir() {
+        assert_eq!(non_empty_path(None), None);
+        assert_eq!(non_empty_path(Some(OsString::from(""))), None);
+        assert_eq!(
+            non_empty_path(Some(OsString::from("/opt/rocm"))),
+            Some(PathBuf::from("/opt/rocm"))
+        );
+
+        let base = env::temp_dir().join(format!(
+            "radiowave-split-tree-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rocm_root = base.join("rocm-merged");
+        let clang_bin = base.join("hip-clang/bin");
+        let clang_root = base.join("hip-clang-root");
+        let installed_bin = base.join("rocm-toolchain/bin");
+        let installed_root = base.join("rocm-toolchain-root");
+        fs::create_dir_all(rocm_root.join("bin")).unwrap();
+        fs::create_dir_all(&clang_bin).unwrap();
+        fs::create_dir_all(clang_root.join("lib/llvm/bin")).unwrap();
+        fs::create_dir_all(&installed_bin).unwrap();
+        fs::create_dir_all(installed_root.join("llvm/bin")).unwrap();
+
+        fs::write(rocm_root.join("bin/llvm-objdump"), "").unwrap();
+        fs::write(clang_bin.join("llvm-objdump"), "").unwrap();
+        fs::write(clang_bin.join("llvm-readobj"), "").unwrap();
+        fs::write(clang_root.join("lib/llvm/bin/llvm-readobj"), "").unwrap();
+        fs::write(installed_bin.join("clang-offload-bundler"), "").unwrap();
+        fs::write(installed_root.join("llvm/bin/clang-offload-bundler"), "").unwrap();
+
+        // Explicit override wins over every directory lookup and skips InstalledDir.
+        let mut probed = 0usize;
+        let explicit = PathBuf::from("/custom/llvm-objdump");
+        assert_eq!(
+            resolve_tool(
+                Some(&explicit),
+                &rocm_root,
+                Some(&clang_bin),
+                || {
+                    probed += 1;
+                    Some(installed_bin.as_path())
+                },
+                "llvm-objdump",
+                ""
+            ),
+            explicit
+        );
+        assert_eq!(probed, 0);
+
+        // ROCm root wins over HIP_CLANG_PATH and skips InstalledDir.
+        assert_eq!(
+            resolve_tool(
+                None,
+                &rocm_root,
+                Some(&clang_bin),
+                || {
+                    probed += 1;
+                    Some(installed_bin.as_path())
+                },
+                "llvm-objdump",
+                ""
+            ),
+            rocm_root.join("bin/llvm-objdump")
+        );
+        assert_eq!(probed, 0);
+
+        // HIP_CLANG_PATH resolves both direct bin directories and ROCm-style subroots.
+        assert_eq!(
+            resolve_tool(
+                None,
+                &rocm_root,
+                Some(&clang_bin),
+                || {
+                    probed += 1;
+                    Some(installed_bin.as_path())
+                },
+                "llvm-readobj",
+                ""
+            ),
+            clang_bin.join("llvm-readobj")
+        );
+        assert_eq!(
+            resolve_tool(
+                None,
+                &rocm_root,
+                Some(&clang_root),
+                || {
+                    probed += 1;
+                    Some(installed_bin.as_path())
+                },
+                "llvm-readobj",
+                ""
+            ),
+            clang_root.join("lib/llvm/bin/llvm-readobj")
+        );
+        assert_eq!(probed, 0);
+
+        // InstalledDir resolves both direct bin directories and subroots on misses.
+        assert_eq!(
+            resolve_tool(
+                None,
+                &rocm_root,
+                Some(&clang_bin),
+                || {
+                    probed += 1;
+                    Some(installed_bin.as_path())
+                },
+                "clang-offload-bundler",
+                ""
+            ),
+            installed_bin.join("clang-offload-bundler")
+        );
+        assert_eq!(
+            resolve_tool(
+                None,
+                &rocm_root,
+                Some(&clang_bin),
+                || {
+                    probed += 1;
+                    Some(installed_root.as_path())
+                },
+                "clang-offload-bundler",
+                ""
+            ),
+            installed_root.join("llvm/bin/clang-offload-bundler")
+        );
+        assert_eq!(probed, 2);
+
+        // Parse real Clang / hipcc --version output (including CRLF).
+        let version = "HIP version: 7.2.53211-9999\r\n\
+            nixpkgs-AMD clang version 22.0.0\r\n\
+            Target: x86_64-unknown-linux-gnu\r\n\
+            InstalledDir: /nix/store/test-rocm-toolchain/bin\r\n";
+        assert_eq!(
+            parse_installed_dir(version),
+            Some(PathBuf::from("/nix/store/test-rocm-toolchain/bin"))
+        );
+        assert_eq!(parse_installed_dir("InstalledDir:   \n"), None);
+
+        #[cfg(unix)]
+        {
+            let write_script = |path: &Path, body: &str| {
+                let status = Command::new("sh")
+                    .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+                    .arg(body)
+                    .arg(path)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            };
+            let call_count = |log: &Path| {
+                fs::read_to_string(log)
+                    .map(|text| text.lines().count())
+                    .unwrap_or(0)
+            };
+
+            let empty_root = base.join("empty-rocm");
+            fs::create_dir_all(empty_root.join("bin")).unwrap();
+            let calls = base.join("calls.log");
+            let fake_hipcc = empty_root.join("bin/hipcc");
+            write_script(
+                &fake_hipcc,
+                &format!(
+                    "#!/bin/sh\necho x >> '{}'\necho 'HIP version: 7.2'\necho 'InstalledDir: {}'\n",
+                    calls.display(),
+                    installed_bin.display()
+                ),
+            );
+            fs::write(installed_bin.join("llvm-readobj"), "").unwrap();
+            fs::write(installed_bin.join("llvm-objdump"), "").unwrap();
+
+            // 1. All 3 tools under ROCM_PATH: 0 hipcc --version spawns.
+            let full_root = base.join("full-rocm");
+            fs::create_dir_all(full_root.join("lib/llvm/bin")).unwrap();
+            for tool in ["clang-offload-bundler", "llvm-readobj", "llvm-objdump"] {
+                fs::write(full_root.join("lib/llvm/bin").join(tool), "").unwrap();
+            }
+            let from_root = Inspector::from_hipcc_with_env(
+                &fake_hipcc,
+                Some(&full_root),
+                Some(&clang_bin),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(
+                from_root.bundler,
+                full_root.join("lib/llvm/bin/clang-offload-bundler")
+            );
+            assert_eq!(
+                from_root.readobj,
+                full_root.join("lib/llvm/bin/llvm-readobj")
+            );
+            assert_eq!(
+                from_root.objdump,
+                full_root.join("lib/llvm/bin/llvm-objdump")
+            );
+            assert_eq!(call_count(&calls), 0);
+
+            // 2. All 3 tools under HIP_CLANG_PATH: 0 hipcc --version spawns.
+            fs::write(clang_bin.join("clang-offload-bundler"), "").unwrap();
+            let from_clang = Inspector::from_hipcc_with_env(
+                &fake_hipcc,
+                Some(&empty_root),
+                Some(&clang_bin),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(from_clang.bundler, clang_bin.join("clang-offload-bundler"));
+            assert_eq!(from_clang.readobj, clang_bin.join("llvm-readobj"));
+            assert_eq!(from_clang.objdump, clang_bin.join("llvm-objdump"));
+            assert_eq!(call_count(&calls), 0);
+
+            // 3. All 3 tools miss ROCM_PATH and HIP_CLANG_PATH: exactly 1 hipcc --version spawn.
+            let from_installed =
+                Inspector::from_hipcc_with_env(&fake_hipcc, None, None, None, None, None);
+            assert_eq!(
+                from_installed.bundler,
+                installed_bin.join("clang-offload-bundler")
+            );
+            assert_eq!(from_installed.readobj, installed_bin.join("llvm-readobj"));
+            assert_eq!(from_installed.objdump, installed_bin.join("llvm-objdump"));
+            assert_eq!(call_count(&calls), 1);
+
+            // 4. InstalledDir printed only on stderr still resolves.
+            let stderr_hipcc = empty_root.join("bin/hipcc-stderr");
+            write_script(
+                &stderr_hipcc,
+                &format!(
+                    "#!/bin/sh\necho 'InstalledDir: {}' >&2\n",
+                    installed_bin.display()
+                ),
+            );
+            assert_eq!(
+                hipcc_installed_dir(&stderr_hipcc),
+                Some(installed_bin.clone())
+            );
+
+            // 5. Non-zero exit is ignored even when InstalledDir appears on stdout, and runs once.
+            let fail_calls = base.join("fail-calls.log");
+            let fail_hipcc = empty_root.join("bin/hipcc-fail");
+            write_script(
+                &fail_hipcc,
+                &format!(
+                    "#!/bin/sh\necho x >> '{}'\necho 'InstalledDir: {}'\nexit 1\n",
+                    fail_calls.display(),
+                    installed_bin.display()
+                ),
+            );
+            assert_eq!(hipcc_installed_dir(&fail_hipcc), None);
+            let _ = fs::remove_file(&fail_calls);
+            let fallback = Inspector::from_hipcc_with_env(
+                &fail_hipcc,
+                Some(&empty_root),
+                None,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(fallback.bundler, PathBuf::from("clang-offload-bundler"));
+            assert_eq!(fallback.readobj, PathBuf::from("llvm-readobj"));
+            assert_eq!(fallback.objdump, PathBuf::from("llvm-objdump"));
+            assert_eq!(call_count(&fail_calls), 1);
+        }
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn manifest_atomic_write_replaces_existing_file_without_leaving_temps() {
+        let dir = env::temp_dir().join(format!(
+            "radiowave-atomic-write-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manifest = dir.join("kernel.radiowave.json");
+        write_file_atomically(&manifest, b"{\"version\":1}").unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "{\"version\":1}");
+        write_file_atomically(&manifest, b"{\"version\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "{\"version\":2}");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected temp files: {leftovers:?}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -41,6 +41,18 @@ pub(crate) use qsa_core_lanes::{QSA_LANES_FUSE_SRC, QSA_LANES_SRC};
 mod qsa_core_lanes_gfx942;
 pub use qsa_core_lanes_gfx942::{qsa_core_lanes_gfx942, qsa_core_lanes_gfx942_min};
 
+// The same core on exact gfx1151 (q8 K/V, BF16 index keys, one-row AR lanes): five launches
+// over every lane (prologue, pool, select, split-KV partial and merge).
+#[path = "qsa_core_lanes_gfx1151.rs"]
+mod qsa_core_lanes_gfx1151;
+pub use qsa_core_lanes_gfx1151::{
+    qsa_core_lanes_gfx1151, qsa_core_lanes_gfx1151_min, QsaCoreLanesGfx1151Plan,
+    QSA_CORE_LANES_GFX1151_MAX, QSA_LANES_GFX1151_MODULE, QSA_LANES_GFX1151_POOL,
+    QSA_LANES_GFX1151_PROLOGUE, QSA_LANES_GFX1151_SELECT, QSA_SPLITKV_Q8_LANES_MODULE,
+    QSA_SPLITKV_Q8_LANES_PARTIAL,
+};
+pub(crate) use qsa_core_lanes_gfx1151::{QSA_LANES_GFX1151_SRC, QSA_SPLITKV_Q8_LANES_SRC};
+
 pub(crate) const TENSOR_OPS_SRC: &str = concat!(
     include_str!("../../../kernels/src/mq_fwht256.h"),
     include_str!("../../../kernels/src/rope_yarn.h"),
@@ -2495,7 +2507,10 @@ pub fn hyper_read_projected(gpu: &mut Gpu, p: &HyperReadProjected<'_>) -> HipRes
     let branches = checked_i32(p.branches, "projected HC branch count")?;
     let hidden = checked_i32(p.hidden, "projected HC hidden width")?;
     let rows_i = checked_i32(rows, "projected HC row count")?;
-    let grid_x = blocks(wide)?;
+    // Only the first `hidden` columns of a row do work (the kernel's `column < hidden` arm), so the
+    // grid covers `hidden` columns, not the `branches * hidden` input width: a quarter of the
+    // threads, and 8 rows x 8192 columns no longer lands in the 65536-thread dispatch-cliff window.
+    let grid_x = blocks(p.hidden)?;
     let grid_y = checked_u32(rows, "projected HC row grid")?;
     if p.norm_weight.numel() != wide
         || p.up.numel() != input_elements
@@ -2665,8 +2680,14 @@ pub struct HyperNextGates<'a> {
     pub quarters: &'a GpuTensor,
 }
 
+/// Stream widths [`hyper_write_norm`] runs: 2560 (the Flash-Next mixer, every arch) and 2048
+/// (the Qwen4 35B mixer, exact gfx1201 and exact gfx1151).
+pub fn hyper_write_norm_hidden_supported(gpu: &Gpu, hidden: usize) -> bool {
+    hidden == 2560 || (hidden == 2048 && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151()))
+}
+
 /// [`hyper_write`] of up to [`crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS`]
-/// F32 token rows (`hidden == 2560`, four branches; rows = `input` elements /
+/// F32 token rows (`hidden == 2560`, or 2048 on exact gfx1201 / exact gfx1151, four branches; rows = `input` elements /
 /// width) followed by [`hyper_norm`] of the written streams with
 /// `norm_weight` into `normalized`, one launch; bitwise the two launches.
 /// Block `(branch, row)` is the whole computation of its row (no state shared
@@ -2701,7 +2722,7 @@ pub fn hyper_write_norm(
     let quarters_ok = |q: &GpuTensor| q.dtype == DType::F32 && q.numel() == 16 * rows;
     if p.state_bf16
         || p.branches != 4
-        || p.hidden != 2560
+        || !hyper_write_norm_hidden_supported(gpu, p.hidden)
         || rows == 0
         || rows > max_rows
         || norm_weight.dtype != DType::BF16
@@ -2723,11 +2744,23 @@ pub fn hyper_write_norm(
     {
         return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
     }
-    gpu.ensure_kernel(
-        "qwen4_gemv_bf16_xf32",
-        crate::kernels::QWEN4_GEMV_BF16_XF32_SRC,
-        "hyper_write_norm_f32",
-    )?;
+    // Hidden 2048 (the Qwen4 35B mixer, exact gfx1201 and exact gfx1151) is its own module and entry: the same
+    // kernel text at eight columns per thread, so the 2560-wide entry is unchanged.
+    let symbol = if p.hidden == 2048 {
+        gpu.ensure_kernel(
+            "qwen4_hyper_write_norm_h2048",
+            crate::kernels::QWEN4_HYPER_WRITE_NORM_H2048_SRC,
+            "hyper_write_norm_h2048_f32",
+        )?;
+        "hyper_write_norm_h2048_f32"
+    } else {
+        gpu.ensure_kernel(
+            "qwen4_gemv_bf16_xf32",
+            crate::kernels::QWEN4_GEMV_BF16_XF32_SRC,
+            "hyper_write_norm_f32",
+        )?;
+        "hyper_write_norm_f32"
+    };
     let null = std::ptr::null_mut();
     let mut args = KernargBlob::new();
     for ptr in [
@@ -2747,10 +2780,10 @@ pub fn hyper_write_norm(
     }
     args.push_i32(clear.map_or(0, |c| c.numel() as i32));
     args.push_i32(4);
-    args.push_i32(2560);
+    args.push_i32(p.hidden as i32);
     args.pad_to(16);
     gpu.launch_blob_recorded(
-        "hyper_write_norm_f32",
+        symbol,
         [4, rows as u32, 1],
         [256, 1, 1],
         0,
@@ -3087,7 +3120,9 @@ pub fn hyper_norm_gate_outputs(gpu: &mut Gpu, p: &HyperNormGateOutputs<'_>) -> H
 /// (`hyper_norm_gate_k4_outputs_f32`): `normalized` is
 /// bitwise [`hyper_norm`]'s and `gates` bitwise the write's `gemv_bf16_xf32_k4` /
 /// `gemv_bf16_xf32_k4_rows_r<R>` / `_otile_r<R>` launch over that `normalized` (no
-/// `hc_act`), for 1..=64 rows (`WIDE_VERIFY_MAX_ROWS`). Four branches, hidden 2560.
+/// `hc_act`), for 1..=64 rows (`WIDE_VERIFY_MAX_ROWS`). Four branches, hidden 2560 (the
+/// Flash-Next mixer) or 2048 (the Qwen4 35B mixer, `hyper_norm_gate_k4_outputs_h2048_f32`; exact
+/// gfx1201 and exact gfx1151 compile it, the 2560-wide entry is gfx1201 only).
 pub struct HyperNormGateK4Outputs<'a> {
     pub input: &'a GpuTensor,
     pub norm_weight: &'a GpuTensor,
@@ -3113,9 +3148,18 @@ const HC_PAIR_SCRATCH_OFFSET: usize = (HC_PAIR_MAX_ROWS * 4).div_ceil(64) * 64;
 const HC_PAIR_SYNC_BYTES: usize = HC_PAIR_SCRATCH_OFFSET + HC_PAIR_MAX_ROWS * 16 * 4;
 
 impl HyperNormGateK4Outputs<'_> {
-    /// Geometry the kernel supports: four branches, hidden 2560, 1..=64 rows.
+    /// Geometry the kernel supports: four branches, hidden 2560 or 2048, 1..=64 rows.
     pub fn supports(branches: usize, hidden: usize, rows: usize) -> bool {
-        branches == 4 && hidden == 2560 && (1..=HC_PAIR_MAX_ROWS).contains(&rows)
+        branches == 4 && matches!(hidden, 2560 | 2048) && (1..=HC_PAIR_MAX_ROWS).contains(&rows)
+    }
+
+    /// The exported symbol that runs `hidden` (checked by [`Self::supports`]).
+    fn symbol(hidden: usize) -> &'static str {
+        if hidden == 2048 {
+            "hyper_norm_gate_k4_outputs_h2048_f32"
+        } else {
+            "hyper_norm_gate_k4_outputs_f32"
+        }
     }
 }
 
@@ -3149,11 +3193,8 @@ pub fn hyper_norm_gate_k4_outputs(gpu: &mut Gpu, p: &HyperNormGateK4Outputs<'_>)
     }
     let hidden = checked_i32(p.hidden, "HC norm-gate-k4 hidden width")?;
     let row_grid = checked_u32(p.rows, "HC norm-gate-k4 row grid")?;
-    gpu.ensure_kernel_public(
-        "tensor_ops",
-        TENSOR_OPS_SRC,
-        "hyper_norm_gate_k4_outputs_f32",
-    )?;
+    let symbol = HyperNormGateK4Outputs::symbol(p.hidden);
+    gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, symbol)?;
     // `[64 u32 counters | 64 rows x 4 gates x 4 quarters f32]`, zeroed once.
     if gpu.hc_pair_sync.is_none() {
         gpu.bind_thread()?;
@@ -3179,7 +3220,7 @@ pub fn hyper_norm_gate_k4_outputs(gpu: &mut Gpu, p: &HyperNormGateK4Outputs<'_>)
     args.pad_to(16);
     // Grid `[branches, rows]`, hyper_norm_f32's geometry: block (b, row) is one branch of one row.
     gpu.launch_blob_recorded(
-        "hyper_norm_gate_k4_outputs_f32",
+        symbol,
         [4, row_grid, 1],
         [256, 1, 1],
         0,
@@ -4016,6 +4057,9 @@ pub struct GdnCoreLanesPlan<'a, 'l> {
     conv: [i32; 3],
     /// `[key_heads, value_heads, key_dim, value_dim]` of the shared step.
     step: [i32; 4],
+    /// The lanes' shared state format: [`GdnStateFormat::Q8`], or [`GdnStateFormat::F32`] on
+    /// exact gfx1151.
+    format: GdnStateFormat,
 }
 
 /// Whether no two entries of `keys` are equal.
@@ -4026,7 +4070,8 @@ fn pairwise_distinct(keys: &[usize]) -> bool {
 /// Admission of the per-lane [`gated_delta_conv_params`] + unrotated
 /// [`gated_delta_step_gated`] calls of 2..=[`GDN_CORE_LANES_MAX`] lanes as two
 /// launches (see [`GdnCoreLanesPlan::launch`]). Lanes share the weights and
-/// shapes, hold Q8 state slots on the gfx11+ 128x128 route, and each step reads
+/// shapes, hold Q8 state slots (or F32 state slots on exact gfx1151) on the gfx11+ 128x128
+/// route, and each step reads
 /// q | k | v contiguously from its convolution output. Every shape,
 /// route and flag refusal happens here, before anything launches: `Ok(None)`
 /// means the set does not take this route (nothing launched; run the lanes one
@@ -4054,7 +4099,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
     }
     let (s0, c0, p0, g0) = (&first.step, &first.conv, &first.params, &first.gate);
     let qk = s0.key_heads * s0.key_dim;
-    let mut shape: Option<([i32; 3], [i32; 4])> = None;
+    let mut shape: Option<([i32; 3], [i32; 4], GdnStateFormat)> = None;
     for lane in lanes {
         let [channels, history_rows, kernel_size, _cursor] = validate_gated_delta_conv(&lane.conv)?;
         validate_gated_delta_params(&lane.params, heads)?;
@@ -4064,7 +4109,9 @@ pub fn gated_delta_core_lanes<'a, 'l>(
         let f32_at = |t: &GpuTensor, elements: usize| {
             c.output.buf.as_ptr() as usize + elements * 4 == t.buf.as_ptr() as usize
         };
-        let fits = format == GdnStateFormat::Q8
+        let format_fits = format == GdnStateFormat::Q8
+            || (format == GdnStateFormat::F32 && gpu.arch_caps.is_gfx1151());
+        let fits = format_fits
             && s.key_dim == 128
             && s.value_dim == 128
             && heads == s.value_heads
@@ -4080,7 +4127,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
             && p.a_log.buf.as_ptr() == p0.a_log.buf.as_ptr()
             && p.dt_bias.buf.as_ptr() == p0.dt_bias.buf.as_ptr()
             && g.norm.buf.as_ptr() == g0.norm.buf.as_ptr();
-        let lane_shape = ([channels, history_rows, kernel_size], step_args);
+        let lane_shape = ([channels, history_rows, kernel_size], step_args, format);
         if !fits || *shape.get_or_insert(lane_shape) != lane_shape {
             return Ok(None);
         }
@@ -4105,7 +4152,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
             return Ok(None);
         }
     }
-    let Some((conv, step)) = shape else {
+    let Some((conv, step, format)) = shape else {
         return Ok(None);
     };
     Ok(Some(GdnCoreLanesPlan {
@@ -4113,6 +4160,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
         heads,
         conv,
         step,
+        format,
     }))
 }
 
@@ -4126,7 +4174,15 @@ impl GdnCoreLanesPlan<'_, '_> {
             heads,
             conv: [channels, history_rows, kernel_size],
             step: [key_heads, value_heads, key_dim, value_dim],
+            format,
         } = self;
+        // The step kernel of the lanes' state format (the F32 twin passes frame 0, as the
+        // singleton F32 launch does).
+        let step_kernel = if format == GdnStateFormat::F32 {
+            "gated_delta_step_gate_norm128_f32_lanes"
+        } else {
+            "gated_delta_step_gate_norm128_q8_lanes"
+        };
         let first = &lanes[0];
         let (s0, c0, p0, g0) = (&first.step, &first.conv, &first.params, &first.gate);
         let qk = s0.key_heads * s0.key_dim;
@@ -4193,11 +4249,7 @@ impl GdnCoreLanesPlan<'_, '_> {
             crate::dispatch::ReplayLaunchBindings::NONE,
         )?;
 
-        gpu.ensure_kernel_public(
-            "gdn_lanes",
-            GDN_LANES_SRC,
-            "gated_delta_step_gate_norm128_q8_lanes",
-        )?;
+        gpu.ensure_kernel_public("gdn_lanes", GDN_LANES_SRC, step_kernel)?;
         let mut args = KernargBlob::new();
         args.push_ptr(g0.norm.buf.as_ptr());
         for v in [key_heads, value_heads, key_dim, value_dim] {
@@ -4226,7 +4278,7 @@ impl GdnCoreLanesPlan<'_, '_> {
         pad(&mut args, n, false);
         args.pad_to(16);
         gpu.launch_blob_recorded(
-            "gated_delta_step_gate_norm128_q8_lanes",
+            step_kernel,
             [
                 checked_u32(s0.value_heads, "GDN lane value-head grid")?,
                 1,
@@ -4269,6 +4321,7 @@ impl GdnCoreLanesPlan<'_, '_> {
         let pairs = value_heads as usize / 2;
         let counters_needed = n * (pairs + key_heads as usize);
         let fits = gpu.flags.qwen4_gdn_lanes_fuse_enabled()
+            && self.format == GdnStateFormat::Q8
             && history_rows == 3
             && kernel_size == 4
             && key_dim == 128

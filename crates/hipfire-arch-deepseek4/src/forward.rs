@@ -33,6 +33,7 @@ use crate::program::{self, LayerProgram, Mix};
 use crate::routed_seal::{score_consumer, verify_binding, ExpertConsumer, RoutedSeal};
 use crate::rows_program::{self, Observed, RowSlots, RowsWindow};
 use crate::{DeepseekV4Config, DeepseekV4State, DeepseekV4Weights};
+use hipfire_dispatch::batch_bodies::BatchBodies;
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::families::moe::{
@@ -72,7 +73,6 @@ use hipfire_dispatch::pipeline::superop::{
 use hipfire_dispatch::pipeline::{execute_steps, ClearOp, Step};
 use hipfire_dispatch::pipeline::{seal_decode, BoundMoeExperts};
 use hipfire_dispatch::types::DispatchError;
-use rdna_compute::replay::ReplayController;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use smallvec::{smallvec, SmallVec};
 
@@ -6246,7 +6246,7 @@ pub struct PrefillBatchScratch {
     /// DSpark verify retained routes, keyed by the full target batch B. These
     /// controllers are separate from `Gpu::replay`, which owns the certified
     /// ordinary-AR tape.
-    pub dspark_verify_pm4: std::collections::BTreeMap<usize, ReplayController>,
+    pub dspark_verify_pm4: BatchBodies,
     /// Embedding-lookup output `[max_batch, hidden]`. Source for the
     /// HC stream-broadcast init at chunk start.
     pub embed_batch: GpuTensor,
@@ -6830,7 +6830,7 @@ impl PrefillBatchScratch {
         Ok(Self {
             max_batch,
             idx_score_capacity,
-            dspark_verify_pm4: std::collections::BTreeMap::new(),
+            dspark_verify_pm4: BatchBodies::default(),
             embed_batch: embed_batch.into_tensor(),
             streams_batch: streams_batch.into_tensor(),
             tokens: tokens.into_tensor(),

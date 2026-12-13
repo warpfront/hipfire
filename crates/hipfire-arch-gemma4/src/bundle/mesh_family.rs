@@ -194,7 +194,13 @@ impl MeshFamily for Gemma4Bundle {
         }
     }
 
-    fn next_prompt_rows(&mut self, _gpus: &mut Gpus, prompt: &[u32]) -> Result<usize> {
+    /// The prefill chunk is the cut a Gemma 4 prompt's bytes follow: `limit` never moves it.
+    fn next_prompt_rows(
+        &mut self,
+        _gpus: &mut Gpus,
+        prompt: &[u32],
+        _limit: usize,
+    ) -> Result<usize> {
         let stop = self.session.as_ref().and_then(SessionDriver::next_boundary);
         Ok(prompt_epoch_rows(
             self.state.n_tokens,

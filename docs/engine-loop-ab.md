@@ -96,6 +96,16 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   (or a 1024-token stride snapshot), so short prompts reuse nothing (HIPF-598).
 - `perf_decode_gain` (default false): a G-perf decode gain above +2 % is
   `intended` (intended diff 7). Set it only on a Gemma 4 AR route.
+- `legacy_cold` (default false): the legacy loop of the route restarts every
+  turn cold and reuses nothing. `multi_turn` turns after the first are then
+  judged like intended diff 4: the engine must reuse a prefix, and more reuse
+  than legacy over the same prompt is `intended`. Set it on the Inkling-2
+  route (HIPF-574).
+- `multi_turn_eos_row` (default false): after a `multi_turn` turn that stopped
+  on EOS, the legacy loop of the route keeps one more row of the next prompt
+  (the template's row after the EOS) than the engine. The engine then reuses
+  exactly one token fewer of the same prompt, which is `intended`. Set it on
+  the LLaMA and Qwen2 routes (HIPF-986).
 - `eos_ids` (default `[]`): the terminal EOS ids of the route's model, which a
   committed-id stream ends with and the engine does not count in `tokens`
   (intended diff 2). Set it to the `eos_token_id` list of the model's
@@ -329,7 +339,8 @@ still hold it after its bench returned.
   hashes the runtime environment settings and rejects repeated captures.
   A historical steady receipt without capture identity can export alone.
   The file records source digests, bench parameters, means and counts.
-  Qwen4 MTP route and its baseline are in `benchmarks/engine-loop-ab/`.
+  The Qwen4 MTP, Flash-Next DFlash2 and Qwen4-35B-A3B DFlash2 routes and their
+  baselines are in `benchmarks/engine-loop-ab/`.
 - `require_reuse`: the cache cell is strict. Every multi-turn follow-up on the
   engine arm and on `ref` must reuse a prefix, every first turn must start cold
   (cached 0), both arms must hold the same requests and every request the
@@ -428,6 +439,10 @@ still hold it after its bench returned.
   k>1 requests drifted fails the run (HIPF-700 receipt: 63 of 432, 14.6 %; the
   drift is deterministic). The route pins `HIPFIRE_QWEN4_LANE_ROW_EXACT=off`,
   so a caller env or `~/.hipfire/config.toml` cannot switch it to exact mode.
+  Route decision (HIPF-986): the `smollm2-360m-ar` and `qwen25-0.5b-ar` routes
+  set `lane_drift_max_frac` 0.30. Their off-mode lanes drift 41 and 40 of 144
+  k>1 requests (28.5 % and 27.8 %), and the smollm2 drifted set is the same
+  41 requests on two builds (`1be75211b` and `b5892e11a`).
 
 Per cell (workload, k) the receipt reports the median over runs of output
 tok/s (Σ tokens / sample wall), TTFT p50/p99 from `t_send` (a client-side queue

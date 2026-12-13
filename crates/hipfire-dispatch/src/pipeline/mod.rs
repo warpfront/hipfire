@@ -2101,6 +2101,20 @@ fn slice_moe_f32_view(src: &GpuTensor, offset_elems: usize, len_elems: usize) ->
     }
 }
 
+fn slice_moe_i32_view(src: &GpuTensor, offset_elems: usize, len_elems: usize) -> GpuTensor {
+    let byte_offset = offset_elems
+        .checked_mul(4)
+        .expect("slice_moe_i32_view offset overflow");
+    let byte_len = len_elems
+        .checked_mul(4)
+        .expect("slice_moe_i32_view length overflow");
+    GpuTensor {
+        buf: src.buf.byte_view(byte_offset, byte_len),
+        shape: vec![byte_len],
+        dtype: DType::Raw,
+    }
+}
+
 /// Debug localization hook controlled by `HIPFIRE_DUMP_HIDDEN`.
 ///
 /// When enabled, append the selected absolute-position row as a `u32` layer
@@ -4138,10 +4152,11 @@ mod mixed_dispatch_tests {
 }
 
 /// The BF16-recipe shared expert whose router, selector and shared projections all read the
-/// natural (unrotated) activation: a BF16 router and selector, BF16 or Q8_0 gate/up (one dtype,
-/// no AWQ divide) and a BF16 or Q8_0 down, under the `shared_after_combine` BF16 recipe. These
-/// layers run on the generic route's k8 router and routed kernels with the shared expert added
-/// after the combine, exactly as the sealed grouped route orders it.
+/// natural (unrotated) activation: a BF16 (or Q8G256) router and selector, BF16, Q8_0 or Q8G256
+/// gate/up (one dtype, no AWQ divide) and a BF16, Q8_0 or Q8G256 down, under the
+/// `shared_after_combine` BF16 recipe. These layers run on the generic route's k8 router and
+/// routed kernels with the shared expert added after the combine, exactly as the sealed grouped
+/// route orders it.
 fn natural_shared_dtypes(
     recipe: crate::families::moe::MoeRecipe,
     router: &WeightRef<'_>,
@@ -4152,10 +4167,10 @@ fn natural_shared_dtypes(
 ) -> bool {
     recipe.bf16_round_trip()
         && recipe.shared_after_combine()
-        && [router.dtype, selector.dtype] == [DType::BF16; 2]
-        && matches!(gate.dtype, DType::BF16 | DType::Q8_0)
+        && (router.dtype == selector.dtype && matches!(router.dtype, DType::BF16 | DType::Q8G256))
+        && matches!(gate.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
         && up.dtype == gate.dtype
-        && matches!(down.dtype, DType::BF16 | DType::Q8_0)
+        && matches!(down.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
         && [router, selector, gate, up, down]
             .iter()
             .all(|w| w.awq_scale.is_none())
@@ -4230,6 +4245,89 @@ pub(super) fn natural_f16_shared_x(
             ]
             .iter()
             .all(|w| gpu.qwen4_f16_wmma_applies(w.buf, w.k, p.batch_size))
+        })
+}
+
+/// The Q8G256 counterpart of [`natural_few_row_gate_side_x4`]: the Qwen4-35B-A3B verify at
+/// 2..=[`rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS`] route rows (exact gfx1201 / gfx1151) whose
+/// router, selector and shared gate/up are all the Q8G256 decode copies projects the four as ONE
+/// four-part `gemv_q8g_multi` launch in the shared gate/up stage, as the one-row decode does (each
+/// output row bitwise its own single-matrix launch's); the router stage then leaves its projection
+/// to that launch. Pure over the call and device, so both stages agree.
+pub(super) fn q8g_few_row_gate_side(
+    gpu: &Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> bool {
+    let router = &p.prelude.router;
+    let rows = gpu.route_rows(p.batch_size);
+    (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151())
+        && (2..=rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&rows)
+        && rows == p.batch_size
+        && p.x_norm_batch.dtype == DType::F32
+        && p.prelude.router_logits.dtype == DType::F32
+        && gpu.flags.dump_hidden.is_none()
+        && !matches!(
+            p.prelude.route,
+            sealed_moe::PrefillRouteMode::AdoptRoot { .. }
+        )
+        && router.dtype == DType::Q8G256
+        && router.awq_scale.is_none()
+        && natural_shared_prefill(p)
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            let w = &shared.weights;
+            [&w.selector, &w.gate, &w.up]
+                .iter()
+                .all(|m| m.dtype == DType::Q8G256 && m.k == router.k)
+                && w.gate.m == w.up.m
+                && [shared.scalar, shared.gate_out, shared.up_out]
+                    .iter()
+                    .all(|t| t.dtype == DType::F32)
+                && [router, &w.selector, &w.gate, &w.up]
+                    .iter()
+                    .all(|m| Gpu::gemv_q8g_multi_admits(m.m, m.k, rows))
+        })
+}
+
+/// Whether the generic grouped prefill call of the natural BF16 shared expert (the Qwen4-35B-A3B
+/// verify at 2..=[`rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS`] route rows, exact gfx1201)
+/// projects the router, the selector and the shared gate/up as ONE few-row BF16 x4 launch in the
+/// shared gate/up stage (`project_weights`: the four members read one K of `x_norm_batch`, each
+/// output bitwise its own single-matrix launch's) instead of four launches. The router stage then
+/// leaves its projection to that launch: the stages are adjacent in the lowering and nothing in
+/// between reads the logits or writes the activation. Pure over the call and device, so the
+/// router stage and the shared gate/up stage agree. Every member must be BF16, so a call that
+/// binds the Q8G256 decode copies (`DecodeCopyKind::Q8g`) never takes it: those run their own
+/// multi-segment launch in the shared gate/up stage.
+pub(super) fn natural_few_row_gate_side_x4(
+    gpu: &Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> bool {
+    let router = &p.prelude.router;
+    let rows = gpu.route_rows(p.batch_size);
+    gpu.arch_caps.is_gfx1201()
+        && (2..=rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&rows)
+        && rows == p.batch_size
+        && p.x_norm_batch.dtype == DType::F32
+        && p.prelude.router_logits.dtype == DType::F32
+        && gpu.flags.dump_hidden.is_none()
+        && !matches!(
+            p.prelude.route,
+            sealed_moe::PrefillRouteMode::AdoptRoot { .. }
+        )
+        && router.dtype == DType::BF16
+        && router.awq_scale.is_none()
+        && natural_shared_prefill(p)
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            let w = &shared.weights;
+            [&w.selector, &w.gate, &w.up]
+                .iter()
+                .all(|m| m.dtype == DType::BF16 && m.k == router.k)
+                && [shared.scalar, shared.gate_out, shared.up_out]
+                    .iter()
+                    .all(|t| t.dtype == DType::F32)
+                && [router, &w.selector, &w.gate, &w.up]
+                    .iter()
+                    .all(|m| !gpu.qwen4_f16_wmma_applies(m.buf, m.k, p.batch_size))
         })
 }
 
@@ -4531,15 +4629,82 @@ pub(super) fn prefill_shared_gate_up_stage(
                 "natural shared gate/up received an F16 X but the route is not admitted".into(),
             ));
         }
+        // Exact gfx1201, 2..=8 route rows: the router, the selector and the shared gate/up are
+        // ONE few-row BF16 x4 launch (the router stage left its projection to this one).
+        if natural_few_row_gate_side_x4(gpu, p) {
+            return layer_ops::project_weights(
+                gpu,
+                p.x_norm_batch,
+                n,
+                None,
+                &[
+                    (&p.prelude.router, p.prelude.router_logits),
+                    (&shared.weights.selector, shared.scalar),
+                    (&shared.weights.gate, shared.gate_out),
+                    (&shared.weights.up, shared.up_out),
+                ],
+            );
+        }
         // BF16 recipe: the selector and the shared gate/up are batched projections of the
         // natural activation (BF16 rows through the native BF16 x F32 GEMM, a Q8_0 gate/up
         // pair through the batched Q8_0 GEMM). Their readers round what they read.
-        for (weight, out) in [
-            (&shared.weights.selector, shared.scalar),
-            (&shared.weights.gate, shared.gate_out),
-            (&shared.weights.up, shared.up_out),
-        ] {
-            qt44_qt53_prefill::batch_projection(gpu, weight, p.x_norm_batch, out, n)?;
+        let (selector, gate, up) = (
+            &shared.weights.selector,
+            &shared.weights.gate,
+            &shared.weights.up,
+        );
+        if q8g_few_row_gate_side(gpu, p) {
+            // Exact gfx1201 / gfx1151, 2..=8 route rows, every member a Q8G256 decode copy: the router (its
+            // stage left the projection to this launch), the selector and the shared gate/up are
+            // ONE four-part launch, as the one-row decode runs them.
+            let router = &p.prelude.router;
+            let parts = [
+                (router.buf, p.prelude.router_logits, router.m),
+                (selector.buf, shared.scalar, selector.m),
+                (gate.buf, shared.gate_out, gate.m),
+                (up.buf, shared.up_out, up.m),
+            ];
+            hip!(gpu.gemv_q8g_multi(&parts, p.x_norm_batch, gate.k, n))?;
+            return Ok(());
+        }
+        if gate.dtype == DType::Q8G256
+            && gate.m == up.m
+            && gate.k == up.k
+            && selector.k == gate.k
+            && Gpu::gemv_q8g_multi_admits(gate.m, gate.k, n)
+            && gpu.route_rows(n) <= gpu.few_row_limit()
+        {
+            // The Q8G256 decode copies (exact gfx1201 / gfx1151) of the shared gate and up read the same
+            // rows: one launch, each output row bitwise the one-row launch's. A Q8G256 selector
+            // rides it; a BF16 one keeps its own projection.
+            let q8g_selector = selector.dtype == DType::Q8G256;
+            if !q8g_selector {
+                qt44_qt53_prefill::batch_projection(
+                    gpu,
+                    selector,
+                    p.x_norm_batch,
+                    shared.scalar,
+                    n,
+                )?;
+            }
+            let selector_part = (selector.buf, shared.scalar, selector.m);
+            let gate_part = (gate.buf, shared.gate_out, gate.m);
+            let up_part = (up.buf, shared.up_out, up.m);
+            let parts = [gate_part, up_part, selector_part];
+            hip!(gpu.gemv_q8g_multi(
+                &parts[..if q8g_selector { 3 } else { 2 }],
+                p.x_norm_batch,
+                gate.k,
+                n,
+            ))?;
+        } else {
+            for (weight, out) in [
+                (selector, shared.scalar),
+                (gate, shared.gate_out),
+                (up, shared.up_out),
+            ] {
+                qt44_qt53_prefill::batch_projection(gpu, weight, p.x_norm_batch, out, n)?;
+            }
         }
         return Ok(());
     }
@@ -5329,6 +5494,7 @@ fn decode_gate_side_stage(
     shared_gate: &GpuTensor,
     shared_up: &GpuTensor,
     route: Option<MoeRouteCapability>,
+    router_bf16rt: bool,
 ) -> Result<(), DispatchError> {
     reject_fp8_moe_unless_routed(&p.dtypes, route)?;
     check_qt53_decode_fallback(p, route)?;
@@ -5410,8 +5576,12 @@ fn decode_gate_side_stage(
             && [&p.router, shared_expert_gate, shared_gate_w, shared_up_w]
                 .iter()
                 .all(|w| w.awq_scale.is_none() && w.k == p.router.k)
-            && [p.router.dtype, shared_expert_gate.dtype] == [DType::BF16; 2]
-            && matches!(shared_gate_w.dtype, DType::BF16 | DType::Q8_0)
+            && p.router.dtype == shared_expert_gate.dtype
+            && matches!(p.router.dtype, DType::BF16 | DType::Q8G256)
+            && matches!(
+                shared_gate_w.dtype,
+                DType::BF16 | DType::Q8_0 | DType::Q8G256
+            )
             && shared_up_w.dtype == shared_gate_w.dtype
         {
             // Router, selector and shared gate/up are projections of the same
@@ -5419,11 +5589,37 @@ fn decode_gate_side_stage(
             // would: the BF16 ones share one launch, a Q8_0 gate/up pair
             // (recipe r2) shares another.
             let bf16_shared = shared_gate_w.dtype == DType::BF16;
-            // Exact gfx1151 decode (flag `qwen4_decode_head_fuse`): with a Q8_0
-            // gate/up pair at K = 2560 the two launches become one, every
-            // output row the incumbent's bitwise. Never under a recorder or a
-            // graph capture.
-            if !bf16_shared
+            let q8g_shared = shared_gate_w.dtype == DType::Q8G256;
+            if p.router.dtype == DType::Q8G256 {
+                // The Q8G256 router and selector (exact gfx1201 / gfx1151) with the shared gate and up: the
+                // four projections of the natural activation in one launch, each output row
+                // bitwise the one-row Q8G256 GEMV's.
+                if !q8g_shared
+                    || shared_gate_w.m != shared_up_w.m
+                    || ![&p.router, shared_expert_gate, shared_gate_w, shared_up_w]
+                        .iter()
+                        .all(|w| Gpu::gemv_q8g_multi_admits(w.m, w.k, 1))
+                {
+                    return Err(DispatchError::UnsupportedVariant {
+                        family: "moe",
+                        variant: "q8g256-gate-side-shape",
+                        arch: "",
+                        quant: "Q8G256",
+                    });
+                }
+                hip!(gpu.gemv_q8g_multi(
+                    &[
+                        (p.router.buf, p.router_logits, p.router.m),
+                        (shared_expert_gate.buf, scalar_buf, shared_expert_gate.m),
+                        (shared_gate_w.buf, shared_gate, shared_gate_w.m),
+                        (shared_up_w.buf, shared_up, shared_up_w.m),
+                    ],
+                    p.x_norm,
+                    p.router.k,
+                    1,
+                ))?;
+            } else if !bf16_shared
+                && !q8g_shared
                 && gpu.flags.qwen4_decode_head_fuse_enabled()
                 && p.batch_size == 1
                 && p.router.k == 2560
@@ -5437,6 +5633,9 @@ fn decode_gate_side_stage(
                 && p.ep_mode == crate::families::moe::MoeEpMode::None
                 && p.ep_row_gather.is_none()
             {
+                // Exact gfx1151 decode (flag `qwen4_decode_head_fuse`): with a Q8_0 gate/up pair
+                // at K = 2560 the two launches become one, every output row the incumbent's
+                // bitwise. Never under a recorder or a graph capture.
                 hip!(gpu.gemv_bf16_xf32_x2_q8_0_k2560_staged_pair(
                     [
                         (p.router.buf, p.router_logits, p.router.m),
@@ -5462,7 +5661,29 @@ fn decode_gate_side_stage(
                     p.x_norm,
                     p.router.k,
                 ))?;
-                if !bf16_shared {
+                if q8g_shared {
+                    // The Q8G256 decode copies (exact gfx1201 / gfx1151): the shared gate and up in one
+                    // launch, each row bitwise the one-row Q8G256 GEMV's.
+                    if shared_gate_w.m != shared_up_w.m
+                        || !Gpu::gemv_q8g_multi_admits(shared_gate_w.m, shared_gate_w.k, 1)
+                    {
+                        return Err(DispatchError::UnsupportedVariant {
+                            family: "moe",
+                            variant: "q8g256-shared-gate-up-shape",
+                            arch: "",
+                            quant: "Q8G256",
+                        });
+                    }
+                    hip!(gpu.gemv_q8g_multi(
+                        &[
+                            (shared_gate_w.buf, shared_gate, shared_gate_w.m),
+                            (shared_up_w.buf, shared_up, shared_up_w.m),
+                        ],
+                        p.x_norm,
+                        shared_gate_w.k,
+                        1,
+                    ))?;
+                } else if !bf16_shared {
                     hip!(gpu.gemv_q8_0_pair(
                         shared_gate_w.buf,
                         shared_up_w.buf,
@@ -5602,10 +5823,20 @@ fn decode_gate_side_stage(
         // traffic of the one live row, so each boundary is bound to the extent
         // its consumer actually reads: one router row (n_exp), the selector's
         // single scalar, and the already-live-sized shared gate/up slices.
-        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.router_logits, 0, p.n_exp)))?;
-        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(scalar_buf, 0, 1)))?;
-        hip!(gpu.bf16_round_trip_f32(shared_gate))?;
-        hip!(gpu.bf16_round_trip_f32(shared_up))?;
+        //
+        // The router rounds its own logits when the fused BF16 router
+        // (`router_bf16rt`) runs, and the natural shared activation
+        // (`shared_expert_activation_bf16_f32`) rounds the selector and the
+        // shared gate/up as it reads them (its only reader of the three), so
+        // those boundaries owe no pass here.
+        if !router_bf16rt {
+            hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.router_logits, 0, p.n_exp)))?;
+        }
+        if !(natural_shared_decode(p) && !p.skip_shared) {
+            hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(scalar_buf, 0, 1)))?;
+            hip!(gpu.bf16_round_trip_f32(shared_gate))?;
+            hip!(gpu.bf16_round_trip_f32(shared_up))?;
+        }
     }
     Ok(())
 }
@@ -5619,6 +5850,7 @@ fn decode_route_gpu_stage(
     exact_wave64_router: bool,
     wave64_router: bool,
     route: Option<MoeRouteCapability>,
+    router_bf16rt: bool,
 ) -> Result<(), DispatchError> {
     reject_fp8_moe_unless_routed(&p.dtypes, route)?;
     check_qt53_decode_fallback(p, route)?;
@@ -5731,29 +5963,53 @@ fn decode_route_gpu_stage(
             router_observer::record(
                 "decode-fused-wave64-exact",
                 router_observer::RouterScoresAfterRoute::Logits,
-                false,
+                router_bf16rt,
             );
-            hip!(gpu.moe_router_softmax_topk_k8_wave64_exact(
-                p.router_logits,
-                p.topk_indices,
-                p.topk_weights,
-                p.n_exp,
-                p.norm_topk_prob
-            ))?;
+            if router_bf16rt {
+                // Rounds the logits as it reads them and the weights as it
+                // stores them: the in-place passes around the plain launch.
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_exact_bf16rt(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            } else {
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_exact(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            }
         } else if wave64_router {
             #[cfg(feature = "moe-oracle")]
             router_observer::record(
                 "decode-fused-wave64",
                 router_observer::RouterScoresAfterRoute::Logits,
-                false,
+                router_bf16rt,
             );
-            hip!(gpu.moe_router_softmax_topk_k8_wave64(
-                p.router_logits,
-                p.topk_indices,
-                p.topk_weights,
-                p.n_exp,
-                p.norm_topk_prob
-            ))?;
+            if router_bf16rt {
+                // Rounds the logits as it reads them and the weights as it
+                // stores them: the in-place passes around the plain launch.
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_bf16rt(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            } else {
+                hip!(gpu.moe_router_softmax_topk_k8_wave64(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            }
         } else {
             #[cfg(feature = "moe-oracle")]
             router_observer::record(
@@ -5772,6 +6028,7 @@ fn decode_route_gpu_stage(
         }
         // The grouped top-10 router stores its weights BF16-rounded itself.
         if p.recipe.bf16_round_trip()
+            && !router_bf16rt
             && !route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
         {
             // Only the selected slots are live; scratch may be prefill-sized.
@@ -5833,6 +6090,30 @@ fn decode_shared_down_stage(
             }
             static GEMV_QT44_QT53_SHARED_DOWN: LazyLock<GemvFamily> =
                 LazyLock::new(GemvFamily::new);
+            if shared_down_w.dtype == DType::Q8G256 {
+                // The Q8G256 decode copy (exact gfx1201 / gfx1151): the GEMV folded into the residual by
+                // the same BF16 scaled add, one launch, bitwise the GEMV + `bf16_scaled_add`.
+                if !p.recipe.bf16_round_trip()
+                    || shared_down_w.awq_scale.is_some()
+                    || !Gpu::gemv_q8g_sadd_admits(shared_down_w.m, shared_down_w.k)
+                {
+                    return Err(DispatchError::UnsupportedVariant {
+                        family: "moe",
+                        variant: "q8g256-shared-down-shape",
+                        arch: "",
+                        quant: "Q8G256",
+                    });
+                }
+                hip!(gpu.gemv_q8g_sadd(
+                    shared_down_w.buf,
+                    &shared_hid,
+                    out_target,
+                    scalar_buf,
+                    shared_down_w.m,
+                    shared_down_w.k,
+                ))?;
+                return Ok(());
+            }
             if p.recipe.bf16_round_trip()
                 && shared_down_w.dtype == DType::BF16
                 && shared_down_w.awq_scale.is_none()
@@ -6143,6 +6424,21 @@ fn decode_gate_up_stage(
         // the misread is silent — fluent text, wrong numbers. Match on the
         // gate_up dtype (not only the coupled flag) so a split pair still
         // selects the V2 gate decoder.
+        if p.recipe.bf16_round_trip() && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151())
+        {
+            // The BF16 recipe's gate/up storage boundaries ride the GEMV's
+            // store (bitwise the plain launch + the two round trips below).
+            hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt(
+                p.expert_gate_up_ptrs,
+                p.topk_indices,
+                xr,
+                p.gate_batch,
+                p.up_batch,
+                2 * p.mi,
+                gate_up_k,
+            ))?;
+            return Ok(());
+        }
         hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed(
             p.expert_gate_up_ptrs,
             p.topk_indices,
@@ -8269,6 +8565,157 @@ fn prefill_wmma_chain_combine_stage(
         p.batch_size,
         grouped_rows,
     ))
+}
+
+fn prefill_qt53_row_exact_gate_up_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    moe_capture::act_capture(
+        gpu,
+        moe_capture::SITE_GATE_UP,
+        p.x_rot_batch,
+        p.batch_size,
+        p.gate_up_k,
+    )?;
+    let active = p
+        .batch_size
+        .checked_mul(p.k_top)
+        .and_then(|slots| slots.checked_mul(p.mi))
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact gate/up extent overflows".into()))?;
+    hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_batched(
+        p.expert_gate_up_ptrs,
+        p.topk_indices,
+        p.x_rot_batch,
+        p.gate_batch,
+        p.up_batch,
+        2 * p.mi,
+        p.gate_up_k,
+        p.k_top,
+        p.batch_size,
+    ))?;
+    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.gate_batch, 0, active)))?;
+    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.up_batch, 0, active)))?;
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_activation_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    total_slots: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let live = total_slots
+        .checked_mul(p.mi)
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact activation extent overflows".into()))?;
+    if moe_capture::swiglu_tap_installed() {
+        moe_capture::swiglu_tap_expose(gpu, total_slots, p.mi, |gpu, destination| {
+            let gate = slice_moe_f32_view(p.gate_batch, 0, live);
+            let up = slice_moe_f32_view(p.up_batch, 0, live);
+            gpu.silu_mul_f32(&gate, &up, destination)
+                .map_err(|e| DispatchError::Hip(e.to_string()))
+        })?;
+    }
+    let gate_live = slice_moe_f32_view(p.gate_batch, 0, live);
+    let up_live = slice_moe_f32_view(p.up_batch, 0, live);
+    let rot_live = slice_moe_f32_view(p.rot_batch, 0, live);
+    hip!(gpu.silu_mul_f32(&gate_live, &up_live, &rot_live))?;
+    hip!(gpu.rotate_x_mq_128_v2(&rot_live, &rot_live, p.mi, total_slots))?;
+    hip!(gpu.bf16_round_trip_f32(&rot_live))?;
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_down_ninepath_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    target: &GpuTensor,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let row_slots = 8usize
+        .checked_mul(p.mi)
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact ninepath slot width overflows".into()))?;
+    for r in 0..p.batch_size {
+        let idx_row = slice_moe_i32_view(p.topk_indices, r * 8, 8);
+        let wt_row = slice_moe_f32_view(p.topk_weights, r * 8, 8);
+        let gate_row = slice_moe_f32_view(p.gate_batch, r * row_slots, row_slots);
+        let up_row = slice_moe_f32_view(p.up_batch, r * row_slots, row_slots);
+        let out_row = slice_moe_f32_view(target, r * p.down_m, p.down_m);
+        hip!(gpu.gemv_mq4g128v2_moe_ninepath_d4_bf16rt(
+            p.expert_down_ptrs,
+            &idx_row,
+            &wt_row,
+            &gate_row,
+            &up_row,
+            &out_row,
+            p.down_m,
+            p.down_k,
+            p.n_exp,
+        ))?;
+    }
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_down_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    total_slots: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    moe_capture::act_capture(
+        gpu,
+        moe_capture::SITE_DOWN,
+        p.rot_batch,
+        total_slots,
+        p.down_k,
+    )?;
+    let active = total_slots
+        .checked_mul(p.down_m)
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact down extent overflows".into()))?;
+    hip!(gpu.gemv_mq4g128v2_moe_down_top10_indexed_batched_expanded(
+        p.expert_down_ptrs,
+        p.topk_indices,
+        p.rot_batch,
+        p.down_expanded,
+        p.down_m,
+        p.down_k,
+        p.batch_size,
+        p.n_exp,
+        p.k_top,
+    ))?;
+    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.down_expanded, 0, active)))?;
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_combine_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    target: &GpuTensor,
+) -> Result<(), DispatchError> {
+    hip!(gpu.moe_down_combine_k8_batched(
+        p.down_expanded,
+        p.topk_weights,
+        target,
+        p.down_m,
+        p.k_top,
+        p.batch_size,
+    ))?;
+    let shared_add_follows = natural_shared_prefill(p)
+        && p.recipe.shared_after_combine()
+        && p.prelude.shared.is_some()
+        && p.routed_out.is_none();
+    if p.recipe.bf16_round_trip() && !shared_add_follows {
+        let active = p
+            .batch_size
+            .checked_mul(p.down_m)
+            .ok_or_else(|| DispatchError::Hip("qt53 row-exact combine extent overflows".into()))?;
+        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(target, 0, active)))?;
+    }
+    Ok(())
 }
 
 fn prefill_mutation_fence_stage() -> Result<(), DispatchError> {

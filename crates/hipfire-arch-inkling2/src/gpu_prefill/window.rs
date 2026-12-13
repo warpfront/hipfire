@@ -1245,6 +1245,8 @@ fn run_window(
             frozen: None,
             taps: blk_taps.as_ref(),
             win: Some(&wctx),
+            lanes: None,
+            device_head: None,
         };
         drive_block(gpu, &ctx, gs, ids, &mut o, want, trace)
     };

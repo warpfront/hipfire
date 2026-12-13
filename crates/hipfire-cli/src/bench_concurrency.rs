@@ -653,10 +653,10 @@ pub struct RequestRecord {
     pub t_dispatch: Option<f64>,
     pub t_first: Option<f64>,
     pub t_end: f64,
-    /// Arrival time of every `token` frame.
+    /// Arrival time of every `token` and `reasoning` frame.
     pub token_times: Vec<f64>,
-    /// Committed output tokens: the daemon's `done.tokens`, or the token
-    /// frame count when `done` has none.
+    /// Committed output tokens: the daemon's `done.tokens`, or the `token` and
+    /// `reasoning` frame count when `done` has none.
     pub tokens: u64,
     pub finish: Option<String>,
     pub tau: Option<f64>,
@@ -850,14 +850,6 @@ fn closed_loop_inner(
         let rec = &mut records[r];
         let terminal = match ev {
             Ev::Frame(frame) => match frame.get("type").and_then(Value::as_str) {
-                Some("token") => {
-                    rec.t_first.get_or_insert(t);
-                    rec.token_times.push(t);
-                    if let Some(text) = frame.get("text").and_then(Value::as_str) {
-                        rec.text.push_str(text);
-                    }
-                    false
-                }
                 Some("commit_ready") => {
                     if let Some(c) = frame.get("cached_tokens").and_then(Value::as_u64) {
                         rec.cached_tokens = rec.cached_tokens.max(c);
@@ -870,22 +862,7 @@ fn closed_loop_inner(
                         }
                     }
                 }
-                Some("done") => {
-                    record_done(rec, &frame);
-                    true
-                }
-                Some("error") => {
-                    rec.err = Some(
-                        frame
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("daemon error")
-                            .to_owned(),
-                    );
-                    true
-                }
-                // gen_start, reasoning, aborted, tool_calls, ...
-                _ => false,
+                _ => record_stream_frame(rec, &frame, t),
             },
             // The daemon's stdout is gone: no queued request can get a reply,
             // and a write may still succeed into a pipe nobody answers.
@@ -900,10 +877,7 @@ fn closed_loop_inner(
         if !terminal {
             continue;
         }
-        rec.t_end = t;
-        if rec.tokens == 0 {
-            rec.tokens = rec.token_times.len() as u64;
-        }
+        finalize_stream_record(rec, t);
         let f = inflight.remove(&r).expect("checked above");
         d.engine.release_attempt(&f.id, f.attempt);
 
@@ -946,6 +920,54 @@ fn closed_loop_inner(
         records,
         wall_s: t0.elapsed().as_secs_f64(),
     })
+}
+
+/// Apply one non-`commit_ready` daemon wire frame to `rec`; returns `true`
+/// when the frame terminates the request (`done` or `error`).
+fn record_stream_frame(rec: &mut RequestRecord, frame: &Value, t: f64) -> bool {
+    match frame.get("type").and_then(Value::as_str) {
+        Some("token") => {
+            rec.t_first.get_or_insert(t);
+            rec.token_times.push(t);
+            if let Some(text) = frame.get("text").and_then(Value::as_str) {
+                rec.text.push_str(text);
+            }
+            false
+        }
+        // Message-frame reasoning models (Inkling-2) emit `reasoning` before
+        // `token`, even with thinking disabled. Count their first emitted frame
+        // as `t_first` so TTFT and decode overlap reflect the real decode window.
+        Some("reasoning") => {
+            rec.t_first.get_or_insert(t);
+            rec.token_times.push(t);
+            false
+        }
+        Some("done") => {
+            record_done(rec, frame);
+            true
+        }
+        Some("error") => {
+            rec.err = Some(
+                frame
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("daemon error")
+                    .to_owned(),
+            );
+            true
+        }
+        // gen_start, aborted, tool_calls, ...
+        _ => false,
+    }
+}
+
+/// Stamp end time and fall back to the emitted `token` / `reasoning` frame
+/// count when `done` carried no `tokens` count (or on partial-stream error).
+fn finalize_stream_record(rec: &mut RequestRecord, t: f64) {
+    rec.t_end = t;
+    if rec.tokens == 0 {
+        rec.tokens = rec.token_times.len() as u64;
+    }
 }
 
 /// Copy the `done` frame's accounting into the record (the fields
@@ -2303,5 +2325,58 @@ mod tests {
         assert!(is_batch_route(Some("fn-lanes")));
         assert!(!is_batch_route(Some("legacy")));
         assert!(!is_batch_route(None));
+    }
+
+    #[test]
+    fn reasoning_only_stream_sets_t_first_and_fallback_count() {
+        let mut rec = RequestRecord::default();
+        assert!(!record_stream_frame(
+            &mut rec,
+            &serde_json::json!({"type": "reasoning", "text": "think"}),
+            0.25
+        ));
+        assert!(!record_stream_frame(
+            &mut rec,
+            &serde_json::json!({"type": "reasoning", "text": " more"}),
+            0.40
+        ));
+        assert!(record_stream_frame(
+            &mut rec,
+            &serde_json::json!({"type": "done", "finish_reason": "length"}),
+            0.55
+        ));
+        finalize_stream_record(&mut rec, 0.55);
+
+        assert_eq!(rec.t_first, Some(0.25));
+        assert_eq!(rec.t_end, 0.55);
+        assert_eq!(rec.token_times, vec![0.25, 0.40]);
+        assert_eq!(rec.tokens, 2);
+        assert!(rec.text.is_empty());
+        assert_eq!(rec.finish.as_deref(), Some("length"));
+
+        // Reasoning followed by token keeps t_first on the reasoning frame and
+        // collects only token text.
+        let mut mixed = RequestRecord::default();
+        assert!(!record_stream_frame(
+            &mut mixed,
+            &serde_json::json!({"type": "reasoning", "text": "plan"}),
+            0.10
+        ));
+        assert!(!record_stream_frame(
+            &mut mixed,
+            &serde_json::json!({"type": "token", "text": "answer"}),
+            0.30
+        ));
+        assert!(record_stream_frame(
+            &mut mixed,
+            &serde_json::json!({"type": "done", "tokens": 2, "finish_reason": "stop"}),
+            0.35
+        ));
+        finalize_stream_record(&mut mixed, 0.35);
+
+        assert_eq!(mixed.t_first, Some(0.10));
+        assert_eq!(mixed.token_times, vec![0.10, 0.30]);
+        assert_eq!(mixed.tokens, 2);
+        assert_eq!(mixed.text, "answer");
     }
 }

@@ -1221,7 +1221,7 @@ fn project_rotated(
         }
         return Ok(());
     }
-    // The Q8G256 decode copy (the Qwen4-35B-A3B HC mixers on gfx1201): one launch for the
+    // The Q8G256 decode copy (the Qwen4-35B-A3B HC mixers on gfx1201 / gfx1151): one launch for the
     // `1..=few_row_limit` route rows of a decode or verify forward (groups of eight past eight),
     // each output row bitwise the rows == 1 launch on that activation row.
     if weight.dtype == DType::Q8G256 {
@@ -2988,7 +2988,7 @@ pub fn execute_hyper_write_then_read(
         && !write.state_bf16
         && !read.state_bf16
         && write.branches == 4
-        && write.hidden == 2560
+        && rdna_compute::tensor_ops::hyper_write_norm_hidden_supported(gpu, write.hidden)
         && read.hidden == write.hidden
         && read.branches == write.branches
         && read.input.buf.as_ptr() == write.output.buf.as_ptr();
@@ -3203,17 +3203,17 @@ fn g942_hc_quarters_gates(gpu: &Gpu, op: &HyperWriteOp<'_>) -> bool {
 }
 
 /// Whether the read's row count takes the fused `hyper_norm_gate_k4_outputs_f32` launch: 1..=8
-/// rows on exact gfx1201, 9..=64 rows (wide verify) additionally only eagerly (the kernel's
+/// rows on exact gfx1201 (or exact gfx1151 at hidden 2048), 9..=64 rows (wide verify) additionally only eagerly (the kernel's
 /// persistent counter buffer is refused under replay recording / graph capture, where the
 /// allrows pair runs instead).
 fn hyper_pair_fused_rows(gpu: &Gpu, read: &HyperReadOp<'_>) -> bool {
     HyperNormGateK4Outputs::supports(read.branches, read.hidden, read.rows)
-        && gpu.flags.qwen4_hc_pair_decode_enabled()
+        && gpu.flags.qwen4_hc_pair_decode_enabled(read.hidden)
         && (read.rows <= 8 || (!gpu.replay.is_recording() && !gpu.graphs.capture_mode))
 }
 
 /// Whether the decode read `read` also produces its paired write's gates in the same launch
-/// (exact gfx1201): the write's gate route is the k4 route and
+/// (exact gfx1201, or exact gfx1151 at hidden 2048): the write's gate route is the k4 route and
 /// the geometry is the kernel's (four branches, hidden 2560, 1..=8 rows, BF16 `block_inject`
 /// `[4, 4 * hidden]` without AWQ scale, F32 gates). `hyper_norm_gate_k4_outputs_f32` is bitwise
 /// `hyper_norm` followed by that k4 gate GEMV, so the write then runs pregated.
@@ -3233,12 +3233,12 @@ fn hyper_pair_decode_applies(gpu: &Gpu, read: &HyperReadOp<'_>, write: &HyperWri
 }
 
 /// Whether the k4-route read `read` (every wide row count [`hyper_pair_fused_rows`] does not take) hands its
-/// paired write the gates (exact gfx1201): the write's gate
+/// paired write the gates (exact gfx1201, or exact gfx1151 at hidden 2048): the write's gate
 /// route is the k4 GEMV over its own `hyper_norm` of the same streams with the same norm weight
 /// ([`hyper_read_pairs_write`]), so running that GEMV on the read's `normalized` is the write's
 /// launch on the same bytes, and the write skips its norm (`hyper_write` never reads it).
 fn hyper_pair_allrows_applies(gpu: &Gpu, read: &HyperReadOp<'_>, write: &HyperWriteOp<'_>) -> bool {
-    gpu.flags.qwen4_hc_pair_allrows_enabled()
+    gpu.flags.qwen4_hc_pair_allrows_enabled(read.hidden)
         && !(read.rows <= 8
             && HyperNormGateK4Outputs::supports(read.branches, read.hidden, read.rows))
         && !hyper_pair_fused_rows(gpu, read)
@@ -5868,6 +5868,10 @@ pub fn execute_indexed_attention_core_lanes(
             || op.index_dim > 256
             || op.head_dim > 256
             || !prologue_rotary
+            // The per-lane path takes the image-mRoPE launches or the sequence-parallel
+            // select there; no lane form twins them.
+            || op.mrope.is_some()
+            || op.sp_select.is_some()
         {
             return Ok(false);
         }
@@ -5994,6 +5998,11 @@ pub fn execute_indexed_attention_core_lanes(
     // (`pipeline/qsa.rs`); the gfx1201 kernels below are not admitted there.
     if gpu.arch_caps.is_gfx942() {
         return super::qsa::execute_core_lanes_gfx942(gpu, &lanes, before_launch);
+    }
+    // Exact gfx1151: five launches over every lane (prologue, pool, fused BF16 select,
+    // split-KV partial, merge).
+    if gpu.arch_caps.is_gfx1151() {
+        return super::qsa::execute_core_lanes_gfx1151(gpu, &lanes, before_launch);
     }
     let Some(plan) = hip(qsa_core_lanes(gpu, &lanes))? else {
         return Ok(false);
@@ -7551,7 +7560,7 @@ impl ProjectOp<'_> {
         }
         let rotated = match self.ladder {
             ProjectLadder::Trunk | ProjectLadder::TrunkRowExact => {
-                !matches!(self.weight.dtype, DType::BF16 | DType::Q8_0)
+                !matches!(self.weight.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
             }
             ProjectLadder::GemmQ8Fp16 | ProjectLadder::EncoderF16 => {
                 let scratch = self.rotation.ok_or_else(|| {

@@ -1099,7 +1099,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "gdn-chunk-scan",
         predicates: &[IsRecording, CaptureMode],
-        condition: "gdn_chunk_scan admission, resolved once per prefix in qwen35 prefill.rs `resolve_gdn_stream_plans` (called by `provision_gdn_stream`, never per chunk; the per-chunk `gdn_chunk_scan_common_admitted` of forward_batch_chunk_impl no longer exists), two routes sharing the same recording clauses. Dense (`gdn_dense_scan_static_admitted`): gfx12_gdn_chunk_scan && !fp8_verify_scope && gfx1100/gfx1151/gfx1201 && non-MoE Qwen3.5 GDN geometry (16 key / 48 value heads, head dim 128, conv kernel 4) && an admitted qkvza producer for the dense projection dtype (`GdnDenseScanDtypeInputs::qkvza_dtype`: an MQ3 wide route, all-MQ4V2 dense layers on the iu4 or gfx1201 FP8 qkvza route, or all-MQ4G256V2Lloyd dense layers on exact gfx1100/gfx1151) && complete Q8 state && !capture_mode && !is_recording(). Default-resolved MoE (`GdnMoeChunkScanInputs`; explicit HIPFIRE_GDN_MOE_CHUNK_SCAN wins, unset follows the prefill route capabilities): `capable` = gfx12_gdn_chunk_scan && gfx1201 && !fp8_verify_scope && !capture_mode && !is_recording(), plus supported head geometry and Q8 state, then a per-layer projection-dtype gate (`gdn_moe_chunk_scan_layer_admitted`). The result is each layer's `GdnLayerDesc::scan64_admitted`",
+        condition: "gdn_chunk_scan admission, resolved once per prefix in qwen35 prefill.rs `resolve_gdn_stream_plans` (called by `provision_gdn_stream`, never per chunk; the per-chunk `gdn_chunk_scan_common_admitted` of forward_batch_chunk_impl no longer exists), two routes sharing the same recording clauses. Dense (`gdn_dense_scan_static_admitted`): gfx12_gdn_chunk_scan && !fp8_verify_scope && gfx1100/gfx1151/gfx1201 && non-MoE Qwen3.5 GDN geometry (16 key / 48 value heads, head dim 128, conv kernel 4) && an admitted qkvza producer for the dense projection dtype (`GdnDenseScanDtypeInputs::qkvza_dtype`: an MQ3 wide route on exact gfx1100/gfx1201, all-MQ4V2 dense layers on the iu4 or gfx1201 FP8 qkvza route, or all-MQ4G256V2Lloyd dense layers on exact gfx1100/gfx1151) && complete Q8 state && !capture_mode && !is_recording(). Default-resolved MoE (`GdnMoeChunkScanInputs`; explicit HIPFIRE_GDN_MOE_CHUNK_SCAN wins, unset follows the prefill route capabilities): `capable` = gfx12_gdn_chunk_scan && gfx1201 && !fp8_verify_scope && !capture_mode && !is_recording(), plus supported head geometry and Q8 state, then a per-layer projection-dtype gate (`gdn_moe_chunk_scan_layer_admitted`). The result is each layer's `GdnLayerDesc::scan64_admitted`",
         effect: KernelSelection,
         switches: "eager: scan64_admitted layers plan `GdnScanAlgorithm::Scan64` (F16 scan operand); recorded or captured: scan64_admitted is false and the plan is `GdnScanAlgorithm::Sequential` (F32 scan operand) (rdna-compute prefill_invariant.rs)",
         kernels: &[],
@@ -1504,10 +1504,10 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "qwen4-gdn-core-lanes",
         predicates: &[IsRecording],
-        condition: "gated_delta_core_lanes (tensor_ops.rs): 2..=GDN_CORE_LANES_MAX consecutive one-row GDN Core steps with Q8 states, HIPFIRE_QWEN4_GDN_LANES (exact gfx1151 and exact gfx1201 default on, 0 kills) and `!is_recording()`",
+        condition: "gated_delta_core_lanes (tensor_ops.rs): 2..=GDN_CORE_LANES_MAX consecutive one-row GDN Core steps with Q8 states (or F32 states on exact gfx1151), HIPFIRE_QWEN4_GDN_LANES (exact gfx1151 and exact gfx1201 default on, 0 kills) and `!is_recording()`",
         effect: KernelSelection,
-        switches: "eager lane step: gdn_lanes (gated_delta_conv_params_bf16_f32_lanes, gated_delta_step_gate_norm128_q8_lanes), one launch per kernel for every lane; recorded: the per-lane incumbent launches",
-        kernels: &["gated_delta_conv_params_bf16_f32", "gated_delta_step_gate_norm128_q8"],
+        switches: "eager lane step: gdn_lanes (gated_delta_conv_params_bf16_f32_lanes, then gated_delta_step_gate_norm128_q8_lanes or, for F32 states, gated_delta_step_gate_norm128_f32_lanes), one launch per kernel for every lane; recorded: the per-lane incumbent launches",
+        kernels: &["gated_delta_conv_params_bf16_f32", "gated_delta_step_gate_norm128_q8", "gated_delta_step_gate_norm128_gfx1151"],
         verdict: ByteExact,
         evidence: "gfx1151: fn_lane_oracle (Flash-Next GPTQ3 MQ4): k = 1/2/8 lanes, every lane step and state checkpoint byte-identical to the singleton forward. gfx1201 (default on): the same device bodies in the same translation unit and compile recipe (the `gdn_lanes` module = `tensor_ops` + gdn_lanes.hip); kernel byte oracle rdna-compute examples/gdn_lanes_oracle (N = 1..8 lanes, ragged cursors and Q8 frames, carried state) PASSED on gfx1201 (20 cases, 12 controls, mgmtp/gdnbatch/runs/oracle-k1-gdn; EP2 mq4 and PP2 mq3 A/B text md5 identical)",
         reaches: &[],
@@ -1554,6 +1554,17 @@ pub const DECISIONS: &[Decision] = &[
         kernels: &["qwen4_qsa_lanes_*_gfx942"],
         verdict: ByteExact,
         evidence: "by construction: the lane kernels run the incumbent QSA device bodies on lane-derived pointers and rows; the GPU byte oracles are rdna-compute examples/qsa_lanes_gfx942_oracle and hipfire-dispatch examples/qsa_lanes_gfx942_dispatch_oracle; no GPU result is recorded here. Admission declines under recording or capture, so no recorded or captured program reaches the lane kernels",
+        reaches: &[],
+    },
+    Decision {
+        id: "qwen4-qsa-core-lanes-gfx1151",
+        predicates: &[IsRecording, CaptureMode],
+        condition: "rdna-compute qsa_core_lanes_gfx1151.rs `qsa_core_lanes_gfx1151_min` declines the group when `gpu.replay.is_recording()` or `gpu.graphs.capture_mode` is set (exact gfx1151, HIPFIRE_QWEN4_QSA_LANES default on, 0 kills; 2..=QSA_CORE_LANES_GFX1151_MAX one-row q8 K/V lanes on the q8 split-KV attention policy, itself eager only)",
+        effect: KernelSelection,
+        switches: "eager lane step: qsa_lanes_gfx1151 (qsa_lanes_decode_prologue_q8_gfx1151, qsa_lanes_pool_rope_bf16_gfx1151, qsa_lanes_select_bf16_gfx1151) and qsa_decode_splitkv_q8_lanes (qsa_lanes_splitkv_partial_q8_gfx1151) once over every lane and the incumbent qsa_decode_splitkv_merge_f32 once over the lanes' rows, instead of six launches per lane; recorded or captured: the per-lane incumbent QSA launches",
+        kernels: &["indexed_attention_decode_prologue_q8", "indexed_attention_pool_rope_bf16", "indexed_attention_select_scores_rows16_bf16_pm_gfx1151", "indexed_attention_select_from_scores_pm_gfx1151", "qsa_decode_splitkv_partial_q8", "qsa_decode_splitkv_merge_f32"],
+        verdict: ByteExact,
+        evidence: "by construction: the lane kernels call the incumbent device code (qsa_decode_prologue<QSA_KV_Q8, bf16>, qsa_pool_rope<bf16>, the fused selector qsa_select_batched<bf16>, qsa_skv_partial_body<QsaSkvQ8>) on lane-derived pointers and positions in the incumbent translation units, and the merge is the incumbent kernel; the per-lane PM score / select pair's selection and mirror bytes equal the fused selector's (qsa_select_pm_check --g3-bf16). The GPU byte gate is hipfire-arch-qwen4 examples/fn_lane_oracle on gfx1151 (every lane's logits and state bytes vs the singleton forward, HIPF-699). Admission declines under recording or capture, so no recorded or captured program reaches the lane kernels",
         reaches: &[],
     },
     Decision {
@@ -1905,7 +1916,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "qwen4-gdn-slot-retained-identity",
         predicates: &[ReplayEnabled, IsRecording],
-        condition: "hipfire-arch-qwen4 forward_chunk_scoped (gpu_forward.rs): with a replay backend enabled (`gpu.replay.is_enabled()`) the forward reads the live GDN recurrent ring slot; a recording tape latches it as route identity QWEN4_GDN_SLOT_IDENTITY_KEY (only while `is_recording()`), and a plain-AR forward whose live slot differs from the latched one is not retained-eligible and runs on HIP (MTP verify windows move the slot via set_gdn_live; HIPF-294)",
+        condition: "hipfire-dispatch RetainedBodies (retained_bodies.rs): Qwen4 supplies the live GDN ring slot; with a replay backend enabled (`gpu.replay.is_enabled()`) a recording latches it as QWEN4_GDN_SLOT_IDENTITY_KEY (only while `is_recording()`), and a plain-AR forward with a different live slot is not retained-eligible and runs on HIP (HIPF-294)",
         effect: Lifecycle,
         switches: "retained replay vs HIP for one AR forward; the tape stays prepared",
         kernels: &[],
@@ -2035,12 +2046,12 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "qwen4-mesh-refuses-retained-replay",
         predicates: &[ReplayState],
-        condition: "hipfire-arch-qwen4 check_mesh_admission (gpu_forward.rs), run by every pipeline-parallel mesh band forward and by prepare_mesh_capacity: the band forward is refused unless `gpu.replay.state()` is Hip or Fallback, i.e. no retained replay body is armed on that band's device",
+        condition: "hipfire-arch-qwen4 check_mesh_admission (gpu_forward.rs), run by every mesh band forward and by prepare_mesh_capacity: a band that does not own the whole model (input and output) is refused unless `gpu.replay.state()` is Hip or Fallback (mesh_band_refuses_retained), i.e. no retained replay body is armed on that band's device. A whole-model band is admitted, TP ranks included; its Decode over the full op range (mesh_decode_is_single) runs as the Single decode without mesh_route_rows/mesh_segment, so it records and replays the retained body exactly as forward_token_or_argmax",
         effect: Refusal,
-        switches: "error before any launch; the mesh band forward runs only eager (HIP launches), never a retained replay body",
+        switches: "error before any launch on a partial band; a whole-model Prefill runs the Single prompt program (forward_chunk), and every other mesh forward (Verify, TP segments, a Decode over a partial op range) keeps mesh_route_rows set, so its retained shape is false and it runs eager HIP launches. Latent: a whole-model mesh Verify on an armed body latches an Eager verify reference (ar_launch_reference reads mesh_route_rows) while the singleton decode records; no production caller runs one (the engine verifies through the Single Speculator), so a future mesh verify epoch must refuse the armed body or clear mesh_route_rows",
         kernels: &[],
         verdict: Invariant,
-        evidence: "the refused branch launches nothing; topology.pp admission never arms retained replay on a band device, so a mesh forward that would reach a recorded body fails loudly instead of replaying a different program",
+        evidence: "the refused branch launches nothing; topology.pp admission never arms retained replay on a band device, so a band forward that would reach a recorded body fails loudly instead of replaying a different program; the whole-model Decode runs the Single decode program itself (HIPF-1022)",
         reaches: &[],
     },
     Decision {
@@ -2074,6 +2085,23 @@ pub const DECISIONS: &[Decision] = &[
         kernels: &["attention_fa2_q_preconvert_pm_gfx1201", "attention_q8_0_fa2_gqa_pm_gfx1201"],
         verdict: NotEquivalent,
         evidence: "eager-only production prefill requires 64..8192 rows and changes no dispatch/default in this launcher commit; 1..63-row exact primitives are guarded lab-oracle probes only. No railgun default program reaches this prefill launcher",
+        reaches: &[],
+    },
+    Decision {
+        id: "dflash2-rank-head-eager-only",
+        predicates: &[IsRecording],
+        condition: "Gpu::rank_head_enabled is is_gfx1201() && !replay.is_recording() (rdna-compute/src/rank_head.rs): the Qwen4 DFlash2 ranked draft head (default on, opt-out developer key developer.qwen4_dflash2_rank_head = false) applies only while no Redline recording is open",
+        effect: KernelSelection,
+        switches: "no recording open: the ranked draft head (gfx12 WMMA MQ2 ranking GEMM, rank_head_select_pass/collect, rank_head_rescore_mq6g256v2_k2048, rank_head_topk_merge_f32) replaces the dense MQ6 draft head; a recording open: the dense head",
+        kernels: &[
+            "gemm_mq2g256v2_residual_wmma_gfx12",
+            "rank_head_select_pass",
+            "rank_head_select_collect",
+            "rank_head_rescore_mq6g256v2_k2048",
+            "rank_head_topk_merge_f32",
+        ],
+        verdict: NotEquivalent,
+        evidence: "the DFlash2 draft forward is eager and is never part of a Redline default program, so no default program reaches the ranked head; the excluded branch is the unchanged dense head. The ranked chain is itself record/replay-clean: the lab test rank_head_gpu pm4_record_replay_equals_eager_for_the_whole_ranked_chain records rotate, rank projection, select, rescore and merge with the manual PM4 controller at 1, 3 and 7 rows and replays them over poisoned buffers byte for byte",
         reaches: &[],
     },
     Decision {
@@ -2428,8 +2456,14 @@ pub const SITES: &[Site] = &[
     Site {
         file: "hipfire-arch-deepseek4/src/spec_impl.rs",
         function: "dspark_verify_forward",
-        occurrences: 2,
-        decisions: &["dspark-capture-safe-verify-body", "graph-capture-lifecycle"],
+        occurrences: 1,
+        decisions: &["graph-capture-lifecycle"],
+    },
+    Site {
+        file: "hipfire-dispatch/src/batch_bodies.rs",
+        function: "window",
+        occurrences: 1,
+        decisions: &["dspark-capture-safe-verify-body"],
     },
     Site {
         file: "hipfire-arch-deepseek4/src/spec_impl.rs",
@@ -2799,7 +2833,7 @@ pub const SITES: &[Site] = &[
     Site {
         file: "hipfire-arch-qwen4/src/gpu_forward.rs",
         function: "forward_chunk_scoped",
-        occurrences: 15,
+        occurrences: 11,
         decisions: &[
             "replay-recorder-lifecycle",
             "qwen4-g2-expert-stage",
@@ -2809,6 +2843,27 @@ pub const SITES: &[Site] = &[
             "qwen4-ep-seq-parallel-recorded-guard",
             "qwen4-gdn-slot-retained-identity",
         ],
+    },
+    Site {
+        file: "hipfire-dispatch/src/retained_bodies.rs",
+        function: "try_replay",
+        occurrences: 3,
+        decisions: &[
+            "replay-recorder-lifecycle",
+            "qwen4-gdn-slot-retained-identity",
+        ],
+    },
+    Site {
+        file: "hipfire-dispatch/src/retained_bodies.rs",
+        function: "finish",
+        occurrences: 1,
+        decisions: &["replay-recorder-lifecycle"],
+    },
+    Site {
+        file: "hipfire-dispatch/src/retained_bodies.rs",
+        function: "abort",
+        occurrences: 1,
+        decisions: &["replay-recorder-lifecycle"],
     },
     Site {
         file: "hipfire-arch-qwen4/src/decode_share_loan.rs",
@@ -2924,6 +2979,12 @@ pub const SITES: &[Site] = &[
         function: "fa_prefill_pm_require_eager",
         occurrences: 2,
         decisions: &["fa-prefill-pm-eager-only"],
+    },
+    Site {
+        file: "rdna-compute/src/rank_head.rs",
+        function: "rank_head_enabled",
+        occurrences: 1,
+        decisions: &["dflash2-rank-head-eager-only"],
     },
     Site {
         file: "rdna-compute/src/fa_qprep_pm.rs",
@@ -4553,6 +4614,12 @@ pub const SITES: &[Site] = &[
         function: "qsa_core_lanes_gfx942_min",
         occurrences: 2,
         decisions: &["qwen4-qsa-core-lanes-gfx942"],
+    },
+    Site {
+        file: "rdna-compute/src/qsa_core_lanes_gfx1151.rs",
+        function: "qsa_core_lanes_gfx1151_min",
+        occurrences: 2,
+        decisions: &["qwen4-qsa-core-lanes-gfx1151"],
     },
     Site {
         file: "rdna-compute/src/qsa_core_lanes.rs",

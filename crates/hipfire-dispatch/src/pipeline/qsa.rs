@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Björn Bösel
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Exact-gfx942 batched QSA decode Core for lane steps.
+//! Exact-gfx942 (and exact-gfx1151, [`execute_core_lanes_gfx1151`]) batched QSA decode Core
+//! for lane steps.
 //!
 //! On gfx942 a lane's QSA Core is five launches per layer (decode prologue, incremental
 //! pool, row-8 scores, select-from-scores with the persistent mirror, per-head attention;
@@ -19,7 +20,9 @@
 use super::layer_ops::hip;
 use crate::types::DispatchError;
 use rdna_compute::cdna::gfx942::QWEN4_QSA_LANES_MAX;
-use rdna_compute::tensor_ops::{qsa_core_lanes_gfx942, QsaCoreLane, QSA_CORE_LANES_MAX};
+use rdna_compute::tensor_ops::{
+    qsa_core_lanes_gfx1151, qsa_core_lanes_gfx942, QsaCoreLane, QSA_CORE_LANES_MAX,
+};
 use rdna_compute::Gpu;
 
 /// Most consecutive QSA Core steps the lane-step grouper collects into one group: the lane
@@ -52,6 +55,25 @@ pub(crate) fn execute_core_lanes_gfx942(
         DispatchError::Hip("gfx942 QSA lanes: the context is not exact gfx942".into())
     })?;
     hip(device.qwen4_qsa_lanes_core(&plan))?;
+    // The lanes' outputs are rewritten: no earlier rotation memo describes them.
+    gpu.scratch.prerotated = None;
+    Ok(true)
+}
+
+/// The QSA Core phase of a group of exact-gfx1151 one-row q8 lanes
+/// ([`rdna_compute::tensor_ops::qsa_core_lanes_gfx1151`]): the decode prologue, the pool, the
+/// select and the split-KV partial once over every lane, and the merge once over the lanes'
+/// rows. Same contract as [`execute_core_lanes_gfx942`].
+pub(crate) fn execute_core_lanes_gfx1151(
+    gpu: &mut Gpu,
+    lanes: &[QsaCoreLane<'_>],
+    before_launch: impl FnOnce(&mut Gpu) -> Result<(), DispatchError>,
+) -> Result<bool, DispatchError> {
+    let Some(plan) = hip(qsa_core_lanes_gfx1151(gpu, lanes))? else {
+        return Ok(false);
+    };
+    before_launch(gpu)?;
+    hip(plan.launch(gpu))?;
     // The lanes' outputs are rewritten: no earlier rotation memo describes them.
     gpu.scratch.prerotated = None;
     Ok(true)

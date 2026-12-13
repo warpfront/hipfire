@@ -78,6 +78,24 @@ fn pp_owner_required() -> BundleError {
     )
 }
 
+/// Seal every open GDN stream of `state` with `weights`' resident GDN weights.
+fn seal_with_weights(
+    weights: &Qwen4Weights,
+    gpu: &mut Gpu,
+    state: &mut Qwen4State,
+) -> Result<(), BundleError> {
+    state
+        .seal_gdn_streams(gpu, &|abs| {
+            let gdn = weights.layer(abs)?.gdn.as_ref()?;
+            Some(crate::state::gdn_carry::GdnSealWeights {
+                conv: weights.resident(&gdn.conv).ok()?,
+                a_log: weights.resident(&gdn.a_log).ok()?,
+                dt_bias: weights.resident(&gdn.dt_bias).ok()?,
+            })
+        })
+        .map_err(BundleError::State)
+}
+
 /// Architecture-private owner for the fulfilled manifest census.
 ///
 /// Assembly takes logical resident handles into [`Qwen4Weights`]. Arena
@@ -212,6 +230,7 @@ pub struct Qwen4Bundle {
     /// the MTP prefill through [`Self::take_prompt_end_seed`]).
     prompt_end_seed: Option<u32>,
     pub(crate) spec_hidden: Option<GpuTensor>,
+    pub(crate) spec_hidden_generation: u64,
     pub(crate) spec_host_top1: Vec<u8>,
     /// DFlash2 drafter's target layers and capture rows (`None`: no DFlash2
     /// drafter is armed; a forward then captures the MTP wide hidden).
@@ -1057,6 +1076,7 @@ impl Qwen4Bundle {
             prompt_end_capture: None,
             prompt_end_seed: None,
             spec_hidden: None,
+            spec_hidden_generation: 0,
             spec_host_top1: Vec::new(),
             dflash: None,
             #[cfg(feature = "lab")]
@@ -2512,10 +2532,12 @@ impl Qwen4Bundle {
             }
             return Ok(());
         }
-        self.spec_hidden = Some(
-            gpu.zeros(&[elements], rdna_compute::DType::F32)
-                .map_err(BundleError::Hip)?,
-        );
+        let hidden = gpu
+            .zeros(&[elements], rdna_compute::DType::F32)
+            .map_err(BundleError::Hip)?;
+        gpu.invalidate_for_scratch_growth();
+        self.spec_hidden = Some(hidden);
+        self.spec_hidden_generation = self.spec_hidden_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -3246,6 +3268,19 @@ impl Qwen4Bundle {
             .min(top1_rows)
     }
 
+    /// Whether the verify-tape keys are armed for every verify row count in
+    /// `rows` on this card ([`Qwen4GpuForward::verify_tapes_cover_rows`]);
+    /// false before forward resources are attached.
+    pub(crate) fn verify_tapes_cover_rows(
+        &self,
+        gpu: &Gpu,
+        rows: std::ops::RangeInclusive<usize>,
+    ) -> bool {
+        self.execution
+            .as_ref()
+            .is_some_and(|forward| forward.verify_tapes_cover_rows(gpu, rows))
+    }
+
     /// The actual AR arithmetic reference latched by the most recent
     /// multi-row verify attempt, not the replay backend requested by flags.
     /// Singleton forwards do not bind a verify reference.
@@ -3271,8 +3306,17 @@ impl Qwen4Bundle {
         }
     }
 
-    /// Lab: what the verify key of `rows` at the live GDN slot does with its next
-    /// forward at the live position.
+    /// Lab: arm the DFlash2 layer capture of `layers` (zero-based trunk layers) so verify
+    /// windows capture them as a DFlash2 drafter's would; the capture rows are allocated by the
+    /// next [`SpecTarget::new_spec_scratch`]. Empty disarms.
+    #[cfg(feature = "lab")]
+    pub fn lab_arm_dflash(&mut self, layers: Vec<usize>) {
+        self.set_dflash_layers(layers);
+    }
+
+    /// Lab: what the verify key of `rows` at the live GDN slot (and the capture a verify of
+    /// this bundle carries: the DFlash2 layer capture when armed, else the MTP wide hidden)
+    /// does with its next forward at the live position.
     #[cfg(feature = "lab")]
     pub fn lab_verify_key_window(
         &self,
@@ -3284,9 +3328,31 @@ impl Qwen4Bundle {
             .gdn
             .first()
             .map(|layer| layer.recurrent.buf.as_ptr() as usize)?;
-        self.execution
-            .as_ref()?
-            .lab_verify_key_window(gpu, rows, slot, self.state.position)
+        let layer_capture = self.dflash_layer_capture(rows).ok()?;
+        let capture = crate::gpu_forward::verify_capture_kind(
+            layer_capture.is_none(),
+            layer_capture.as_ref(),
+        )?;
+        let layout = hipfire_dispatch::retained_bodies::RetainedStorageLayout {
+            state_id: self.state.retained_state_id(),
+            ring_rows: self.state.row_capture_rows(),
+            output_generation: self.spec_hidden_generation,
+            output_base: match capture {
+                rdna_compute::retained_keys::CaptureKind::WideHidden => self
+                    .spec_hidden
+                    .as_ref()
+                    .map_or(0, |t| t.buf.as_ptr() as usize),
+                rdna_compute::retained_keys::CaptureKind::Layers { .. } => 0,
+            },
+        };
+        self.execution.as_ref()?.lab_verify_key_window(
+            gpu,
+            rows,
+            slot,
+            &capture,
+            self.state.position,
+            layout,
+        )
     }
 
     /// Lab: `(rows, identity, stats)` of every verify key and the `(rows, identity)` of the keys
@@ -3321,6 +3387,10 @@ impl Qwen4Bundle {
         }
         if let Some(t) = &self.spec_hidden {
             regions.push(("spec_hidden".into(), t.sub_offset(0, rows * wide)));
+        }
+        // An armed DFlash2 drafter's verify writes its layer capture rows instead.
+        if let Ok(Some(capture)) = self.dflash_layer_capture(rows) {
+            regions.push(("dflash_capture".into(), capture.rows));
         }
         if let Some(forward) = self.execution.as_ref() {
             for (name, t) in forward.lab_window_scratch() {
@@ -3705,16 +3775,25 @@ impl Qwen4Bundle {
                 .map_err(|error| BundleError::Forward(error.to_string()))?;
             tensor.sub_offset(0, tensor.numel())
         };
-        self.rollback_verify_rows_retain_with(gpu, snapshot, keep, tokens, &ple_normed)
+        self.rollback_verify_rows_retain_with(
+            gpu,
+            snapshot,
+            keep,
+            tokens.len(),
+            tokens,
+            &ple_normed,
+        )
     }
 
     /// [`Self::rollback_verify_rows_retain`] with the verify's PLE
-    /// convolution input rows (`ple_normed`, from the block's row 0) given.
+    /// convolution input rows (`ple_normed`, from the block's row 0) given,
+    /// for a `rows`-row verify of which `tokens` holds at least the kept rows.
     pub(crate) fn rollback_verify_rows_retain_with(
         &mut self,
         gpu: &mut Gpu,
         snapshot: Qwen4StateSnapshot,
         keep: usize,
+        rows: usize,
         tokens: &[u32],
         ple_normed: &GpuTensor,
     ) -> Result<(), BundleError> {
@@ -3725,7 +3804,7 @@ impl Qwen4Bundle {
                 gpu,
                 snapshot,
                 keep,
-                tokens.len(),
+                rows,
                 tokens,
                 ple_normed,
                 self.config.ple_conv_history_rows(),
@@ -4426,9 +4505,12 @@ impl Qwen4Bundle {
             .map_err(|error| BundleError::Forward(error.to_string()))
     }
 
-    /// Whether [`Self::mtp_append_rows`] can run on this GPU for this model.
-    pub(crate) fn mtp_append_rows_supported(&self, gpu: &Gpu) -> bool {
-        self.mtp.is_some() && Qwen4MtpGpu::append_rows_supported(gpu, &self.weights, &self.config)
+    /// The route [`Self::mtp_append_rows`] runs on this GPU for this model, or `None` when it
+    /// cannot run ([`Qwen4MtpGpu::append_rows_route`]).
+    pub(crate) fn mtp_append_route(&self, gpu: &Gpu) -> Option<crate::mtp_gpu::AppendRoute> {
+        self.mtp
+            .as_ref()?
+            .append_rows_route(gpu, &self.weights, &self.config)
     }
 
     /// The staged lane store's prompt-fill Append scratch as a non-owning view
@@ -5696,18 +5778,18 @@ impl Qwen4Bundle {
     /// Seal every open GDN stream of the resident state ([`Qwen4State::seal_gdn_streams`] with
     /// this bundle's resident GDN weights). A no-op on a sealed or carry-less state. Also the
     /// eager seal every decode/verify forward runs before its (recordable) body begins.
-    pub(crate) fn seal_gdn_streams(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
-        let weights = &self.weights;
-        self.state
-            .seal_gdn_streams(gpu, &|abs| {
-                let gdn = weights.layer(abs)?.gdn.as_ref()?;
-                Some(crate::state::gdn_carry::GdnSealWeights {
-                    conv: weights.resident(&gdn.conv).ok()?,
-                    a_log: weights.resident(&gdn.a_log).ok()?,
-                    dt_bias: weights.resident(&gdn.dt_bias).ok()?,
-                })
-            })
-            .map_err(BundleError::State)
+    pub fn seal_gdn_streams(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
+        seal_with_weights(&self.weights, gpu, &mut self.state)
+    }
+
+    /// [`Self::seal_gdn_streams`] of any state of this bundle (a prompt slot or a lane):
+    /// its stream carry is folded into its live slot, as a prompt's terminal fence does.
+    pub fn seal_state_gdn_streams(
+        &self,
+        gpu: &mut Gpu,
+        state: &mut Qwen4State,
+    ) -> Result<(), BundleError> {
+        seal_with_weights(&self.weights, gpu, state)
     }
 
     /// The chunk loop of [`Self::prefill_final_from`].
@@ -5958,6 +6040,9 @@ impl Qwen4Bundle {
         )
         .map_err(BundleError::Forward)?;
         self.lanes = Some(store);
+        if let Some(forward) = self.execution.as_mut() {
+            forward.set_verify_lane_count(max_lanes);
+        }
         Ok(())
     }
 
@@ -6631,6 +6716,33 @@ impl Qwen4Bundle {
         self.new_lane_state(gpu, StateMirror::Snapshot, false)
     }
 
+    /// Lab: a fresh AR lane state (no snapshot mirror, so no GDN stream carry), the payload
+    /// of an AR lane store slot.
+    #[cfg(feature = "lab")]
+    pub fn new_ar_lane_state(&self, gpu: &mut Gpu) -> Result<Qwen4State, BundleError> {
+        self.new_lane_state(gpu, StateMirror::Absent, false)
+    }
+
+    /// Lab: prefill waves under the ordinary-prefill intent whatever `serve.batch_exact` says,
+    /// as a joint lane prompt runs them (`Qwen4GpuForward::lane_exact`).
+    #[cfg(feature = "lab")]
+    pub fn lab_set_lane_exact(&mut self, on: bool) {
+        if let Some(forward) = self.execution.as_mut() {
+            forward.lane_exact = on;
+        }
+    }
+
+    /// Lab: the engine's joint lane prompt ([`crate::lane_exec::prefill_joint`]) over admitted,
+    /// cold `(epoch, prompt)` lanes, in one wave.
+    #[cfg(feature = "lab")]
+    pub fn lab_prefill_joint(
+        &mut self,
+        gpu: &mut Gpu,
+        prompts: &[(hipfire_runtime::slot_batch::RequestEpoch, &[u32])],
+    ) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, String> {
+        crate::lane_exec::prefill_joint(self, gpu, prompts)
+    }
+
     /// One prefill wave: every lane's rows forwarded together
     /// ([`crate::gpu_forward_lanes`] module docs). Each lane state's QSA
     /// arenas are mapped through its end position first; the wave then runs
@@ -7169,11 +7281,16 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
         Some(self)
     }
 
-    /// The engine's speculative target: only a profile the engine verifies
-    /// drafts for (`mesh_family::engine_profile`); a 35B-A3B MTP load keeps
-    /// its legacy speculative loop.
+    /// The engine's speculative target: only a profile and route the engine
+    /// verifies drafts for (`mesh_family::engine_profile`). A 35B-A3B load
+    /// runs both its native MTP and its DFlash2 route on the engine.
     fn spec_target(&mut self) -> Option<&mut dyn hipfire_runtime::spec::SpecTarget> {
-        if mesh_family::engine_profile(&self.config, true).is_err() {
+        let route = if self.dflash.is_some() {
+            mesh_family::EngineRoute::Dflash2
+        } else {
+            mesh_family::EngineRoute::NativeMtp
+        };
+        if mesh_family::engine_profile(&self.config, route).is_err() {
             return None;
         }
         Some(self)

@@ -1607,6 +1607,16 @@ pub struct Inkling2GpuState {
     /// A request's spec target moves it out for the request and back at its
     /// end.
     pub spec_window: Option<crate::spec_target::verify_window::VerifyWindow>,
+    /// The engine-loop manifest of this state: per visit slot its KV rows and
+    /// its conv history ([`crate::mesh_family`]).
+    pub mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
+    /// The host logits row of the engine loop's epochs, reused per epoch.
+    pub engine_logits: Vec<f32>,
+    /// The engine loop's prompt snapshot cache ([`crate::session`]); `None`
+    /// when the load attached none.
+    pub session: Option<hipfire_runtime::session_cache::SessionDriver>,
+    /// The engine loop's staged lanes ([`crate::lanes`]); `None` without.
+    pub lanes: Option<crate::lanes::Inkling2Lanes>,
     /// Lab fault seam ([`Self::lab_plant_eager_fault`]): `(pos, visit)`.
     #[cfg(any(test, feature = "lab"))]
     planted_eager_fault: Option<(usize, usize)>,
@@ -2083,6 +2093,10 @@ impl Inkling2GpuState {
             verify_open: false,
             decode_health: DecodeHealthLatch::default(),
             spec_window: None,
+            mesh_state: crate::mesh_family::inkling2_state_manifest(cfg, kv_codec.name()),
+            engine_logits: Vec::new(),
+            session: None,
+            lanes: None,
             #[cfg(any(test, feature = "lab"))]
             planted_eager_fault: None,
         })
@@ -2148,6 +2162,20 @@ impl Inkling2GpuState {
     /// Retirement could not be proven (a join or release failed).
     pub fn latch_decode_quarantined(&mut self, reason: impl Into<String>) {
         self.decode_health.quarantine(reason);
+    }
+
+    /// Swap the per-request state (KV planes, conv histories, cursors, tags,
+    /// `seq_pos` and decode health) with `other`, a state of the same shape:
+    /// the load's scratch, arena and serve state stay where they are
+    /// ([`crate::lanes`]).
+    pub(crate) fn swap_request_state(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.k_cache, &mut other.k_cache);
+        std::mem::swap(&mut self.v_cache, &mut other.v_cache);
+        std::mem::swap(&mut self.conv, &mut other.conv);
+        std::mem::swap(&mut self.visit_cap, &mut other.visit_cap);
+        std::mem::swap(&mut self.visit_pos_tags, &mut other.visit_pos_tags);
+        std::mem::swap(&mut self.seq_pos, &mut other.seq_pos);
+        std::mem::swap(&mut self.decode_health, &mut other.decode_health);
     }
 
     /// Publish the host cursors of a successful eager step of `n` rows from
@@ -2238,11 +2266,21 @@ impl Inkling2GpuState {
             verify_open: false,
             decode_health: DecodeHealthLatch::default(),
             spec_window: None,
+            mesh_state: Vec::new(),
+            engine_logits: Vec::new(),
+            session: None,
+            lanes: None,
             planted_eager_fault: None,
         }
     }
 
     pub fn free_gpu(mut self, gpu: &mut Gpu) {
+        if let Some(lanes) = self.lanes.take() {
+            lanes.free_gpu(gpu);
+        }
+        if let Some(mut session) = self.session.take() {
+            session.clear(gpu);
+        }
         if let Some(mut s) = self.decode_serve.take() {
             if !s.release(gpu) {
                 // Retirement of a retained PM4 submission is unproven: the
@@ -4630,6 +4668,33 @@ mod decode_health_tests {
         assert_eq!(gs.decode_health(), DecodeHealth::NeedsReset);
         gs.latch_decode_quarantined("join failed");
         assert_eq!(gs.decode_health(), DecodeHealth::Quarantined);
+    }
+
+    #[test]
+    fn swap_request_state_isolates_decode_health() {
+        let mut resident = Inkling2GpuState::cpu_stub();
+        let mut lane = Inkling2GpuState::cpu_stub();
+        resident.seq_pos = 12;
+        lane.seq_pos = 5;
+
+        // Swap lane into resident, latch NeedsReset on the failed step, then
+        // swap back: the latch belongs to the lane and resident stays Usable.
+        resident.swap_request_state(&mut lane);
+        assert_eq!(resident.seq_pos, 5);
+        resident.latch_decode_needs_reset("lane step failed");
+        resident.swap_request_state(&mut lane);
+        assert_eq!(resident.seq_pos, 12);
+        assert_eq!(resident.decode_health(), DecodeHealth::Usable);
+        assert_eq!(lane.seq_pos, 5);
+        assert_eq!(lane.decode_health(), DecodeHealth::NeedsReset);
+
+        // Quarantined follows the same rule.
+        resident.swap_request_state(&mut lane);
+        assert_eq!(resident.decode_health(), DecodeHealth::NeedsReset);
+        resident.latch_decode_quarantined("lane join failed");
+        resident.swap_request_state(&mut lane);
+        assert_eq!(resident.decode_health(), DecodeHealth::Usable);
+        assert_eq!(lane.decode_health(), DecodeHealth::Quarantined);
     }
 }
 

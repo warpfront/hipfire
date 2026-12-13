@@ -1555,7 +1555,7 @@ pub static FIELDS: &[ConfigField] = &[
         ValueRule::Enum(&["off", "greedy", "seeded"]),
         true,
         "HIPFIRE_QWEN4_LANE_ROW_EXACT",
-        "Opt-in (default off). Flash-Next native-MTP lanes on exact gfx1201: greedy makes greedy output independent of batch composition, seeded also seeded sampled requests. Costs decode step time at C4/C8 (0.54-0.74x tok/s measured on R9700 EP2); off is the default. Gemma 4 engine lanes: greedy (seeded: every) lane row keeps the one-row decode instead of the shared lane forward."
+        "Opt-in (default off). Flash-Next native-MTP lanes on exact gfx1201: greedy makes greedy output independent of batch composition, seeded also seeded sampled requests. Costs decode step time at C4/C8 (0.54-0.74x tok/s measured on R9700 EP2); off is the default. Gemma 4 and Inkling-2 engine lanes: greedy (seeded: every) lane row keeps the one-row decode instead of the shared lane forward."
     ),
     field!(
         "serve.queue_timeout_ms",
@@ -3298,7 +3298,7 @@ pub static FIELDS: &[ConfigField] = &[
         Kernel,
         true,
         "HIPFIRE_QWEN4_QSA_LANES",
-        "Qwen4 batched-lane QSA route: auto (default) is on exact gfx1201 only; true / false force it; exact gfx942 is always on."
+        "Qwen4 batched-lane QSA route: auto (default) is on exact gfx1151 / gfx1201; true / false force it; exact gfx942 is always on."
     ),
     process_auto_bool_field!(
         "kernel.qwen4_lane_prepare_async",
@@ -3528,6 +3528,14 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         "HIPFIRE_FA_QRESIDENT_PM",
         "PeaceMaker twin of the fp8 Q-resident FA2 prefill: auto (default) is on exact gfx1201 only (the arch with the embedded artifact); true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_lane_commit_fill",
+        "qwen4_lane_commit_fill",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_LANE_COMMIT_FILL",
+        "Qwen4 lane commit fill (one batched decode-fill Append per lane for a window's kept drafts): auto (default) is on exact gfx1201 only; false turns it off; true cannot enable it on other archs."
     ),
     process_bool_field!(
         "attention.qwen4_qsa_wmma_gather",
@@ -4479,6 +4487,7 @@ const TYPED_BOOL_DEVELOPER_KEYS: &[&str] = &[
     "developer.fa_prefill_pm_qprep",
     "developer.moe_shared_down_sigmoid_epi",
     "developer.qwen4_moe_wmma_chain",
+    "developer.qwen4_dflash2_rank_head",
 ];
 
 pub fn is_typed_bool_developer_key(key: &str) -> bool {
@@ -5544,6 +5553,14 @@ pub static RETIRED_CONFIG_KEYS: &[RetiredConfigKey] = &[
         removed_in: "0.5.0",
         reason: "the DeepSeek V4 indexer WMMA switch was removed (HIPF-488)",
         replacement: "none; the indexer takes its WMMA route wherever ArchCaps::has_wmma holds",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_commit_fill",
+        legacy_key: "developer.qwen4_lane_commit_fill",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-500); HIPFIRE_QWEN4_LANE_COMMIT_FILL is unchanged",
+        replacement: "kernel.qwen4_lane_commit_fill",
     },
     RetiredConfigKey {
         key: "developer.qwen4_qsa_wmma_gather",
@@ -10285,6 +10302,7 @@ fn promoted_flag_env_value(legacy_key: &str, raw: &str) -> Option<ConfigValue> {
         "ep_peer_allreduce"
         | "ep_peer_allreduce_decode"
         | "qwen4_mtp_draft_rounds"
+        | "qwen4_lane_commit_fill"
         | "qwen4_expert_drop_zero"
         | "tp_peer_alternating"
         | "tp_peer_push"
@@ -11511,6 +11529,7 @@ mod tests {
                 "ep_peer_allreduce",
                 "ep_peer_allreduce_decode",
                 "qwen4_mtp_draft_rounds",
+                "qwen4_lane_commit_fill",
                 "qwen4_expert_drop_zero",
                 "tp_peer_alternating",
                 "tp_peer_push",
@@ -11567,8 +11586,8 @@ mod tests {
         // (HIPF-438) + 4 tier-B arch-crate / runtime (HIPF-437) + 2 kernel-side (HIPF-489)
         // + 2 memory-side (HIPF-489 case 6) + 4 Qwen4 gfx1100 package keys
         // (HIPF-489 case 6 part B) + 22 Qwen4 tier-C S5b (HIPF-487)
-        // + 22 tier-C kernel-side (HIPF-488).
-        assert_eq!(promoted.len(), 95);
+        // + 22 tier-C kernel-side (HIPF-488) + 1 (HIPF-500).
+        assert_eq!(promoted.len(), 96);
         for f in promoted {
             let dev = developer_key_for_env(f.env_compat.unwrap()).unwrap();
             let err = ConfigLayer::default().set_cli(&dev, "1").unwrap_err();
@@ -12567,6 +12586,33 @@ mod tests {
         assert!(is_typed_bool_developer_key(KEY));
         // Unset is None (the dispatch policy reads it as on where qualified); `0` / `false`
         // restores the F32 grouped-row chain.
+        assert_eq!(typed_developer_bool_value(ENV, None), None);
+        assert_eq!(developer_env_for_key(KEY).as_deref(), Some(ENV));
+        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
+            let mut layer = ConfigLayer::default();
+            layer.set_cli(KEY, raw).unwrap();
+            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
+            layer.validate().unwrap();
+        }
+        for bad in ["", "2", "on", "off", "yes", "maybe"] {
+            let mut layer = ConfigLayer::default();
+            assert!(matches!(
+                layer.set_cli(KEY, bad),
+                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
+            ));
+            assert!(layer.values.is_empty());
+        }
+    }
+
+    #[test]
+    fn qwen4_dflash2_rank_head_is_a_typed_bool_developer_key() {
+        const KEY: &str = "developer.qwen4_dflash2_rank_head";
+        const ENV: &str = "HIPFIRE_QWEN4_DFLASH2_RANK_HEAD";
+        assert!(is_developer_key(KEY));
+        assert!(is_typed_bool_developer_key(KEY));
+        // Unset is None, which the Qwen4 DFlash2 target reads as on (the ranked head, exact
+        // gfx1201); `false` opts out to the dense head.
         assert_eq!(typed_developer_bool_value(ENV, None), None);
         assert_eq!(developer_env_for_key(KEY).as_deref(), Some(ENV));
         for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {

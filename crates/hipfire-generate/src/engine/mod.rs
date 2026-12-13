@@ -24,7 +24,9 @@
 
 pub mod chatml;
 pub mod gemma;
+pub mod inkling;
 pub mod mesh;
+pub mod plain;
 pub mod run;
 pub mod sched;
 pub mod serve;
@@ -47,6 +49,12 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Gemma4Ar,
     crate::ar::GenerationRoute::RaonAr,
     crate::ar::GenerationRoute::RaonSpec,
+    crate::ar::GenerationRoute::InklingAr,
+    crate::ar::GenerationRoute::LlamaAr,
+    crate::ar::GenerationRoute::LlamaSpec,
+    crate::ar::GenerationRoute::Qwen2Ar,
+    crate::ar::GenerationRoute::Qwen2Spec,
+    crate::ar::GenerationRoute::DotsOcr,
 ];
 
 /// How a request left the route it asked for on the engine loop. Each step is
@@ -111,6 +119,59 @@ pub fn loaded_ack(
     v.to_string()
 }
 
+/// Whether this load's default route (`ar` without a speculator, `verify` with
+/// one) runs on the engine loop on `gpu`. Uses the same route allowlist and
+/// `MeshFamily::admit` check as [`loaded_ack`] and [`run::run`].
+pub fn load_admits_default_route(
+    m: &mut hipfire_loader::LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+) -> Result<(), String> {
+    if !hipfire_runtime::config::get().engine_loop {
+        return Err("generation.engine_loop is legacy".to_string());
+    }
+    let greedy = serde_json::json!({
+        "temperature": 0.0,
+        "repeat_penalty": 1.0,
+        "presence_penalty": 0.0,
+    });
+    let spec = m.speculator.is_some();
+    let route = crate::batch::batch_generation_route(&greedy, m, m.speculator.as_deref());
+    if !runs_on_engine(route) {
+        return Err(format!("route {} has no engine loop", route.name()));
+    }
+    run::load_admits(m, gpu, spec)
+}
+
+/// Configure `gpu.replay` for the newly loaded model and record whether the
+/// load's engine lanes must be declined to the legacy batch driver. A retained
+/// default (automatic or explicit) stays armed on the engine loop: a Single
+/// Qwen4 decode records and replays it as on the legacy loop, and lanes and
+/// verify windows run HIP beside it.
+pub fn configure_load_replay_and_lanes(
+    m: &mut hipfire_loader::LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    arch: &str,
+    drafter_label: &str,
+    redline_default: bool,
+) {
+    if gpu.replay.configure_model_default(redline_default) && redline_default {
+        eprintln!(
+            "[redline] enabling fail-closed retained default on {} \
+             (model_arch={arch}, drafter={drafter_label}, transport={})",
+            gpu.arch,
+            gpu.replay.transport_name()
+        );
+    }
+    if hipfire_runtime::config::get().engine_loop {
+        if let Err(reason) = load_admits_default_route(m, gpu) {
+            m.engine_lanes_declined = true;
+            if matches!(arch, "qwen4" | "gemma4" | "inkling2") {
+                eprintln!("[engine] engine lanes declined: {reason}; keeping legacy batch driver");
+            }
+        }
+    }
+}
+
 fn capabilities(
     m: &mut hipfire_loader::LoadedModel,
     gpu: &mut rdna_compute::Gpu,
@@ -152,7 +213,11 @@ fn capabilities(
             }
         } else if matches!(
             spec_route,
-            GenerationRoute::Qwen4Spec | GenerationRoute::RaonSpec
+            GenerationRoute::Qwen4Spec
+                | GenerationRoute::RaonSpec
+                | GenerationRoute::LlamaSpec
+                | GenerationRoute::Qwen2Spec
+                | GenerationRoute::DotsOcr
         ) {
             Ok(())
         } else {
@@ -454,6 +519,20 @@ impl RequestRun {
         }
     }
 
+    /// The whole prompt ran in a lane that picked the first token `seed`
+    /// itself (a window lane's first window seed).
+    fn apply_prefill_pick(&mut self, end: usize, seed: u32) -> Result<(), String> {
+        if end != self.prompt_len || self.position >= end {
+            return Err(format!(
+                "a lane's prompt pick at {end}, not after the prompt's {} rows from {}",
+                self.prompt_len, self.position
+            ));
+        }
+        self.position = end;
+        self.pending = Some(Some(seed));
+        Ok(())
+    }
+
     /// The decode of the pending token finished and the driver emitted it as
     /// `verdict`. `close` queues template tokens (think-budget close) that run
     /// before anything is sampled again.
@@ -671,8 +750,10 @@ impl DoneMetrics {
 /// epoch per token. Model- and hardware-agnostic (the mesh implementation is
 /// [`mesh::MeshForwards`]); none rolls back on its own.
 pub trait Forwards {
-    /// Run the next prompt epoch from `rows.start`; returns its end and, on
-    /// the final one, the logits row.
+    /// Run the next prompt epoch from `rows.start`, ending at `rows.end` at
+    /// the latest where the family can cut its prompt there (a family whose
+    /// prompt bytes follow its own cuts keeps them); returns its end and, on
+    /// the prompt's final one, the logits row.
     fn prefill(&mut self, rows: Range<usize>) -> Result<(usize, Option<Vec<f32>>), String>;
     /// Run `token` (`None`: the device argmax of the last row) and return
     /// the token it ran; `top1` asks for the next token's argmax instead of

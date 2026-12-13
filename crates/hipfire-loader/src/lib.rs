@@ -1322,6 +1322,11 @@ pub struct LoadedModel {
     /// The engine loop's execution state for this load (G12): split plans and
     /// epoch identity on the load's mesh. Created by the first engine request.
     pub engine: Option<hipfire_runtime::mesh_family::MeshRunner>,
+    /// Set once at load: the load's default route was declined by the engine
+    /// loop (for example by an explicit retained replay backend on Qwen4 or an
+    /// unsupported speculative profile), so staged lanes keep the legacy batch
+    /// driver.
+    pub engine_lanes_declined: bool,
     pub pp_dn_la_to_device: Option<Vec<u8>>,
     pub ep: Option<EpState>,
     // Shared arch state — every arch lives here as `Box<dyn ArchModel>`.
@@ -1439,6 +1444,7 @@ impl LoadedModel {
             ep: None,
             pp_gpus: None,
             engine: None,
+            engine_lanes_declined: false,
             pp_dn_la_to_device: None,
             state: None,
             deepseek4_eos_tok: 0,
@@ -4095,20 +4101,17 @@ fn resolve_qwen4_route_plan(
     let route = hipfire_runtime::route_sku::resolve(hfq, None)
         .map_err(|error| format!("route identity: {error}"))?
         .map(|route| route.sku);
-    // Qwen4 is not a Qwen3.5-dense trunk: no dense-weights admission applies.
-    // The MQ4R SKU's whole-forward retained replay (the one-row AR step the
-    // retained default admits under the MTP head does not exclude the walk).
-    if hipfire_runtime::config::retained_redline_default(
+    let receipt = hipfire_arch_qwen4::admit_hfqm_artifact_on(hfq, Some(&gpu.arch))
+        .map_err(|error| error.to_string())?;
+    // The registry still requires a matching walk for this GPU and mode.
+    if hipfire_runtime::config::qwen4_mq4r_excludes_mtp(
         &gpu.arch,
-        "qwen4",
         route,
-        None,
         req.pp,
         1,
         ep,
-        hipfire_runtime::config::AttachedDraft::NativeMtp,
-    ) && hipfire_runtime::config::mq4r_redline_default(&gpu.arch, route, req.pp, 1)
-    {
+        receipt.config.profile.is_flash_next(),
+    ) {
         return Err("retained Redline route".into());
     }
     let default_k = hipfire_config::mtp_k_default(
@@ -4123,10 +4126,11 @@ fn resolve_qwen4_route_plan(
     {
         return Err(format!("MTP K={k} (walked K={default_k})"));
     }
-    let native_mtp =
-        crate::admission::qwen4_native_mtp(req.spec, &gpu.arch, req.path, req.pp, 1, ep)?;
-    let receipt = hipfire_arch_qwen4::admit_hfqm_artifact_on(hfq, Some(&gpu.arch))
-        .map_err(|error| error.to_string())?;
+    let native_mtp = crate::admission::qwen4_native_mtp_for_floor(
+        req.spec.mtp,
+        false,
+        hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR,
+    )?;
     if hipfire_arch_qwen4::resolve_trunk_overlay(
         hfq,
         Path::new(req.path),

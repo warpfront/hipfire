@@ -37,22 +37,63 @@ fn lane_error(mutated: bool, error: impl std::fmt::Display) -> LaneTransferError
     }
 }
 
+/// The engine-loop route checked by [`engine_profile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EngineRoute {
+    Ar,
+    NativeMtp,
+    Dflash2,
+}
+
+impl EngineRoute {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ar => "AR",
+            Self::NativeMtp => "native MTP",
+            Self::Dflash2 => "DFlash2",
+        }
+    }
+}
+
 /// The profiles the engine loop runs: every Flash-Next profile on every
-/// route, and Qwen4-35B-A3B on the AR route only (`spec` false). No receipt
-/// covers the 35B verify window on the engine (HIPF-523), so its MTP loads
-/// stay on `legacy`; synthetic profiles never run on the engine. Engine
+/// route, and Qwen4-35B-A3B on the AR, native MTP (HIPF-925) and DFlash2
+/// (HIPF-926) routes; synthetic profiles never run on the engine. Engine
 /// admission only: the legacy PP route also reaches `check_mesh_admission`
 /// and keeps every profile.
-pub(super) fn engine_profile(config: &Qwen4Config, spec: bool) -> Result<()> {
+pub(super) fn engine_profile(config: &Qwen4Config, route: EngineRoute) -> Result<()> {
     let profile = &config.profile;
-    if profile.is_flash_next() || (profile.is_moe_35b() && !spec) {
+    if profile.is_flash_next() || profile.is_moe_35b() {
         return Ok(());
     }
-    let route = if spec { "speculative" } else { "AR" };
     Err(format!(
-        "the Qwen4 engine does not run the {} profile on the {route} route",
-        profile.id()
+        "the Qwen4 engine does not run the {} profile on the {} route",
+        profile.id(),
+        route.label()
     ))
+}
+
+/// From this many lanes in one DFlash2 window epoch, the lanes run AR rows
+/// (no drafts), on the archs in [`DFLASH_LANE_AR_ARCHS`] only. HIPF-926 on halo
+/// gfx1151, `engine_loop_ab --conc` at k = 4: DFlash2 lanes trailed the AR
+/// lanes of `legacy batch` on Qwen4-35B-A3B (stateless 98.9 vs 104.9 tok/s,
+/// multiturn 90.1 vs 93.6): the wider verify rows cost more than the accepted
+/// drafts save. On Flash-Next the k = 4 difference stayed inside the host
+/// spread (HIPF-1050). The lane contexts still take every row's features, so
+/// the lanes draft again when fewer lanes decode.
+const DFLASH_LANE_AR_FROM: usize = 4;
+
+/// The archs with a receipt for [`DFLASH_LANE_AR_FROM`]; other archs keep
+/// DFlash2 windows at every lane count until measured (verify rows cost
+/// differently there).
+const DFLASH_LANE_AR_ARCHS: &[&str] = &["gfx1151"];
+
+/// The most drafts each lane of a `lanes`-lane DFlash2 window epoch drafts
+/// on an external-verify store of `external_rows` rows a lane, on `arch`.
+fn dflash_lane_max_drafts(external_rows: usize, lanes: usize, arch: &str) -> usize {
+    if lanes >= DFLASH_LANE_AR_FROM && DFLASH_LANE_AR_ARCHS.contains(&arch) {
+        return 0;
+    }
+    external_rows.saturating_sub(1)
 }
 
 /// The one band of a one-owner mesh: device 0.
@@ -320,7 +361,7 @@ impl Qwen4Bundle {
 
     /// Whether the engine lanes run DFlash2 windows: an external-verify store
     /// ([`Self::stage_lanes_external`]) under an armed DFlash2 drafter.
-    pub(super) fn dflash_windows(&self) -> bool {
+    pub(crate) fn dflash_windows(&self) -> bool {
         self.dflash.is_some() && self.lanes().is_some_and(|store| store.external_rows() > 1)
     }
 
@@ -348,10 +389,11 @@ impl Qwen4Bundle {
     /// lane step verifies every lane's drafts and each lane's context takes
     /// the feature rows of the rows its lane kept.
     fn dflash_step(&mut self, gpu: &mut Gpu, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
-        let max_drafts = self
-            .lanes()
-            .map_or(0, |store| store.external_rows())
-            .saturating_sub(1);
+        let max_drafts = dflash_lane_max_drafts(
+            self.lanes().map_or(0, |store| store.external_rows()),
+            rows.len(),
+            &gpu.arch,
+        );
         let model_eos = self.config.eos_token_id;
         let eos = self
             .lanes()
@@ -443,7 +485,7 @@ impl MeshFamily for Qwen4Bundle {
     }
 
     fn admit(&self, gpus: &Gpus) -> Result<()> {
-        engine_profile(&self.config, false)?;
+        engine_profile(&self.config, EngineRoute::Ar)?;
         let [gpu] = gpus.devices.as_slice() else {
             return Err("a Qwen4 Single load runs on a one-owner mesh".into());
         };
@@ -468,20 +510,33 @@ impl MeshFamily for Qwen4Bundle {
 
     /// The Single prompt schedule: with the NPU trunk planned, its pair
     /// groups and session cuts (`prefill_schedule_rows`); otherwise the next
-    /// session boundary, one forward chunk at most.
-    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32]) -> Result<usize> {
+    /// session boundary, one forward chunk at most. Then `limit` rows at most
+    /// where ordinary prefill runs (its bytes do not follow the outer cut:
+    /// canonical routing at every extent, the GDN stream carry) and no NPU
+    /// pair can follow: the planner pairs only a prompt of two chunks or more,
+    /// at offsets a cut epoch could step over, so such a prompt keeps its
+    /// schedule.
+    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32], limit: usize) -> Result<usize> {
         let gpu = device(gpus)?;
         self.poll_npu_trunk(gpu).map_err(text)?;
         let position = self.state.position;
         let chunk = self
             .spec_chunk_rows()
             .ok_or("Qwen4 forward resources are not attached")?;
-        let end = if self.npu_trunk_planned() {
+        let npu = self.npu_trunk_planned();
+        let end = if npu {
             position + self.prefill_schedule_rows(position, prompt.len(), chunk)
         } else {
             self.session_next_boundary()
                 .unwrap_or(prompt.len())
                 .min(position + chunk)
+        };
+        let cuts = crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch)
+            && !(npu && prompt.len() > chunk);
+        let end = if cuts {
+            end.min(position + limit.max(1))
+        } else {
+            end
         };
         self.set_ple_lookahead(&prompt[end.min(prompt.len())..]);
         Ok(end.saturating_sub(position))
@@ -610,6 +665,105 @@ impl MeshLanes for Qwen4Bundle {
         let mut generated = ran.to_vec();
         generated.push(seed);
         self.promote(device(gpus)?, tag, prompt, generated, remaining, None, None)
+    }
+
+    /// A Single gfx1151 Flash-Next AR or native-MTP store admitted on `gpus`: a prompt of at
+    /// most [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] (and the forward's chunk) rows prefills
+    /// whole in one exact wave ([`crate::lane_exec::prefill_joint`]); a longer one gets a lower
+    /// mean time to first token alone. Such a prompt never runs an NPU trunk pair (the planner
+    /// pairs only two chunks or more), so a loaded trunk does not change its singleton program.
+    fn joint_prompt_rows(&self, gpus: &Gpus) -> usize {
+        let gfx1151 = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch_caps.is_gfx1151());
+        joint_prompt_rows_for(
+            gfx1151,
+            self.config.profile.is_flash_next(),
+            self.admit(gpus).is_ok(),
+            self.lane_topology() == "single",
+            self.lanes().is_some(),
+            self.dflash_windows(),
+            self.spec_chunk_rows(),
+        )
+    }
+
+    /// Each prompt admitted into a free lane, then the prompts in waves of at most
+    /// [`Self::joint_prompt_rows`] rows; each lane is mapped ahead for its decode rows. A refused
+    /// admission frees the lanes taken so far; a failed wave frees them too and reports a
+    /// transfer failure.
+    fn prefill_joint(
+        &mut self,
+        gpus: &mut Gpus,
+        prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+        let most = self.joint_prompt_rows(gpus);
+        if prompts
+            .iter()
+            .any(|(_, prompt, _)| !(1..=most).contains(&prompt.len()))
+        {
+            return Err(format!("a joint prompt must have 1..={most} rows").into());
+        }
+        let rows = self.spec_chunk_rows().unwrap_or(0);
+        if self.free_lanes() < prompts.len() {
+            return Err("no free lane for every joint prompt".into());
+        }
+        // An MTP wave captures its rows into the spec hidden buffer for the head fill; staging
+        // sizes it to at least the chunk, so this refusal is a guard. It must stay before the
+        // first `admit_lane`: a `Refused` after admission would leak the admitted lanes.
+        let mtp = self.lanes().is_some_and(|store| store.spec().is_some());
+        if mtp && self.spec_hidden_rows() < rows {
+            return Err(format!(
+                "a joint MTP wave of {rows} rows exceeds the spec hidden buffer's {}",
+                self.spec_hidden_rows()
+            )
+            .into());
+        }
+        let gpu = device(gpus)?;
+        let mut admitted = Vec::with_capacity(prompts.len());
+        for &(tag, prompt, _) in prompts {
+            let epoch = lane_epoch(tag);
+            if let Err(error) = self.admit_lane(gpu, epoch, prompt.to_vec()) {
+                for epoch in &admitted {
+                    let _ = self.release_lane(epoch);
+                }
+                return Err(LaneTransferError::Refused(format!(
+                    "joint prompt lane: {error}"
+                )));
+            }
+            admitted.push(epoch);
+        }
+        let mut out = Vec::with_capacity(prompts.len());
+        let mut start = 0;
+        while start < prompts.len() {
+            let mut end = start;
+            let mut total = 0;
+            while end < prompts.len() && total + prompts[end].1.len() <= rows {
+                total += prompts[end].1.len();
+                end += 1;
+            }
+            let wave: Vec<(RequestEpoch, &[u32])> = prompts[start..end]
+                .iter()
+                .map(|&(tag, prompt, _)| (lane_epoch(tag), prompt))
+                .collect();
+            match crate::lane_exec::prefill_joint(self, gpu, &wave) {
+                Ok(rows) => out.extend(rows),
+                Err(error) => {
+                    for epoch in &admitted {
+                        let _ = self.release_lane(epoch);
+                    }
+                    return Err(LaneTransferError::Transferred(format!(
+                        "joint prefill: {error}"
+                    )));
+                }
+            }
+            start = end;
+        }
+        for &(tag, _, remaining) in prompts {
+            if remaining > 0 {
+                self.lane_executor()
+                    .map_err(|error| lane_error(true, error))?
+                    .map_ahead_decode(gpu, &lane_epoch(tag), remaining);
+            }
+        }
+        Ok(out)
     }
 
     fn windows(&self) -> bool {
@@ -1100,41 +1254,86 @@ fn unrun_seed(window: bool, at: usize, seed: Option<u32>, tokens: &[u32]) -> Opt
     (window && at + 1 == tokens.len() && seed == Some(last)).then_some(last)
 }
 
+/// Pure admission and row ceiling for [`Qwen4Bundle::joint_prompt_rows`]: only
+/// a Single gfx1151 Flash-Next AR or native-MTP store whose mesh admission
+/// succeeds joins, capped at [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] and
+/// the joint wave rows.
+fn joint_prompt_rows_for(
+    gfx1151: bool,
+    flash_next: bool,
+    admit_ok: bool,
+    single_topology: bool,
+    staged: bool,
+    dflash_windows: bool,
+    wave_rows: Option<usize>,
+) -> usize {
+    if gfx1151 && flash_next && admit_ok && single_topology && staged && !dflash_windows {
+        wave_rows
+            .unwrap_or(0)
+            .min(crate::lane_exec::JOINT_PROMPT_MAX_ROWS)
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{engine_profile, unrun_seed};
+    use super::{
+        dflash_lane_max_drafts, engine_profile, joint_prompt_rows_for, unrun_seed, EngineRoute,
+    };
     use crate::config::{
         compact_test_config, Qwen4Config, Qwen4EquationSource, Qwen4Profile, Qwen4SyntheticProfile,
     };
+    use crate::lane_exec::JOINT_PROMPT_MAX_ROWS;
 
-    /// HIPF-869/HIPF-843: the engine runs every Flash-Next profile (with MTP,
-    /// AR-only, stock-FP8 MTP) on both routes, and Qwen4-35B-A3B on the AR
-    /// route only: its speculative route gets a decline reason that names its
-    /// profile and stays on `legacy`. A synthetic profile is declined on both.
+    /// HIPF-869/HIPF-843/HIPF-925/HIPF-926: the engine runs every Flash-Next
+    /// profile (with MTP, AR-only, stock-FP8 MTP) and Qwen4-35B-A3B on all
+    /// routes (AR, native MTP, DFlash2). A synthetic profile is declined on
+    /// every route.
     #[test]
-    fn the_engine_runs_flash_next_and_the_35b_ar_route_only() {
+    fn the_engine_runs_flash_next_and_the_35b_on_every_route() {
+        let all_routes = [
+            EngineRoute::Ar,
+            EngineRoute::NativeMtp,
+            EngineRoute::Dflash2,
+        ];
         let flash = compact_test_config();
         let ar_only = flash.clone().into_ar_only().expect("AR-only");
         let stock_mtp = flash.clone().into_stock_mtp().expect("stock MTP");
         for config in [&flash, &ar_only, &stock_mtp] {
-            for spec in [false, true] {
-                assert_eq!(engine_profile(config, spec), Ok(()), "{spec}");
+            for route in all_routes {
+                assert_eq!(engine_profile(config, route), Ok(()), "{route:?}");
             }
         }
         let moe = Qwen4Config::from_nested_json(include_str!(
             "../../tests/fixtures/qwen4_35b_a3b_config.json"
         ))
         .expect("35B config");
-        assert_eq!(engine_profile(&moe, false), Ok(()));
-        let reason = engine_profile(&moe, true).expect_err("35B-A3B spec is declined");
-        assert!(reason.contains(moe.profile.id()), "{reason}");
+        for route in all_routes {
+            assert_eq!(engine_profile(&moe, route), Ok(()), "{route:?}");
+        }
         let mut synthetic = flash;
         synthetic.profile = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
             id: "dev".into(),
             equation_source: Qwen4EquationSource::PinnedUpstream,
         });
-        for spec in [false, true] {
-            assert!(engine_profile(&synthetic, spec).is_err(), "{spec}");
+        for route in all_routes {
+            assert!(engine_profile(&synthetic, route).is_err(), "{route:?}");
+        }
+    }
+
+    /// HIPF-926: DFlash2 lanes draft up to their external rows below four
+    /// lanes and run AR rows (no drafts) from four lanes, on gfx1151 only.
+    #[test]
+    fn dflash_lanes_draft_below_four_lanes_and_run_ar_from_four() {
+        assert_eq!(dflash_lane_max_drafts(8, 1, "gfx1151"), 7);
+        assert_eq!(dflash_lane_max_drafts(8, 3, "gfx1151"), 7);
+        assert_eq!(dflash_lane_max_drafts(8, 4, "gfx1151"), 0);
+        assert_eq!(dflash_lane_max_drafts(8, 8, "gfx1151"), 0);
+        assert_eq!(dflash_lane_max_drafts(0, 2, "gfx1151"), 0);
+        for arch in ["gfx1201", "gfx1100", "gfx942"] {
+            assert_eq!(dflash_lane_max_drafts(8, 4, arch), 7, "{arch}");
+            assert_eq!(dflash_lane_max_drafts(8, 8, arch), 7, "{arch}");
         }
     }
 
@@ -1150,5 +1349,46 @@ mod tests {
         assert_eq!(unrun_seed(false, 2, Some(3), &tokens), None);
         assert_eq!(unrun_seed(true, 2, Some(9), &tokens), None);
         assert_eq!(unrun_seed(true, 1, Some(2), &tokens), None);
+    }
+
+    #[test]
+    fn joint_prompt_rows_enforces_gates_and_ceiling() {
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, true, false, Some(4096)),
+            JOINT_PROMPT_MAX_ROWS
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, true, false, Some(128)),
+            128
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, true, false, None),
+            0
+        );
+        // Each admission gate must refuse joint prefill when violated.
+        assert_eq!(
+            joint_prompt_rows_for(false, true, true, true, true, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, false, true, true, true, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, false, true, true, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, false, true, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, false, false, Some(4096)),
+            0
+        );
+        assert_eq!(
+            joint_prompt_rows_for(true, true, true, true, true, true, Some(4096)),
+            0
+        );
     }
 }

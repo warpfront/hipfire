@@ -132,8 +132,12 @@ review.
 ## Baseline (measured, this box)
 
 Fixture: `~/.hipfire/models/qwen3.8-flash-next.mq4r` (`.mq4r` + gfx1151 + single
-GPU; Qwen4 on gfx1151 is a `retained_redline_default` for plain AR, while gfx1100
-is not (HIPF-254), so set `HIPFIRE_REPLAY_BACKEND=redline` there).
+GPU; Qwen4 on gfx1151 is a `retained_redline_default` for plain AR, so this route
+needs no setting there. gfx1100 is not a default (HIPF-254), and it refuses a forced
+route before it records: decode parity vs HIP is validated on exact gfx1151 only
+(HIPF-663). A forced route needs `HIPFIRE_REPLAY_BACKEND=redline` and
+`HIPFIRE_REPLAY_TRANSPORT=pm4`: the explicit backend alone selects linear AQL, which
+refuses the Qwen4 tape).
 
 ```bash
 # Reproduced 2026-09-20. Isolated HOME is required: the daemon takes an flock on
@@ -1142,7 +1146,7 @@ collected at context 128 only. It is **not** a promotion or an admission:
 | End-to-end census: recorded launches == compute launches | needs G4 | blocked by design |
 | Multi-position HIP vs recorded-blob vs PM4 parity | needs G3, G4 | blocked by design |
 | Serve health, stationary matched performance | REDLINE §7 gates 6–7 | blocked by design |
-| Expert-slab (ctl3-hot) capture/rebind gate | `cargo run -p hipfire-arch-qwen4 --features lab --example qwen4_g2_replay_gate -- --model CTL3-HOT.hfq --output gate.json` (gfx1201; JSON per-check exact mismatch counts): production-lifecycle capture, byte-exact production/plan/recorded-HIP replay against HIP at consecutive positions with proof each arm ran, and, after freeing and rebuilding the bundle between capture and replay, an explicit `retained replay refused: retained route identity …` from all three executors with no retained execution | **harness landed; hardware run pending** |
+| Expert-slab (ctl3-hot) capture/rebind gate | `cargo run -p hipfire-arch-qwen4 --features lab --example qwen4_g2_replay_gate -- --model CTL3-HOT.hfq --output gate.json` (gfx1201; JSON per-check exact mismatch counts): production-lifecycle capture, byte-exact production/plan/recorded-HIP replay against HIP at consecutive positions with proof each arm ran, and, after freeing and rebuilding the bundle between capture and replay, an explicit `retained replay refused: retained route identity …` from all three executors with no retained execution | **harness landed; expert-slab gfx1201 run pending.** On gfx1151, a Flash-Next `.mq4-xts` (not an expert-slab artifact) passes 50/50 checks at contexts 3, 128 and 4137 with `--forced` and `HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4` (HIPF-345). |
 
 Harness gap to be resolved with G3/G4 (not now): no dispatch-level or engine-level
 capture hook exists, and the arch-coupled bench harness

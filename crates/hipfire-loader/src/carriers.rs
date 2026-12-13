@@ -824,8 +824,7 @@ impl Carrier for Qwen4Carrier {
             ));
         }
         let ep = hipfire_config::topology::qwen4_ep()?;
-        let native_mtp =
-            crate::admission::qwen4_native_mtp(ctx.spec, &ctx.gpu.arch, ctx.path, ctx.pp, 1, ep)?;
+        let native_mtp = crate::admission::qwen4_mtp_requested(ctx.spec, ctx.pp, ep);
         let max_k = qwen4_native_mtp_k(ctx.spec, &ctx.gpu.arch);
         let options = crate::admission::SourceAdmissionOptions {
             spec: ctx.spec,
@@ -5686,7 +5685,7 @@ pub fn qwen4_preload_resource_plan(
     // ordinary-resolved (C populates spec from the runtime config); the
     // effective values below are what the plan charges and reports.
     let effective_native_mtp =
-        crate::admission::qwen4_native_mtp(shared.spec, &gpu.arch, &shared.path, 1, 1, 1)
+        crate::admission::qwen4_native_mtp(shared.spec.mtp, &gpu.arch, hfq, &config.profile)
             .and_then(|native| {
                 crate::admission::qwen4_native_mtp_for_head(
                     native,
@@ -7231,6 +7230,14 @@ fn load_qwen4_rank_unscoped(
     // The profile is known: the head-free MTP and developer-PLE refusals
     // happen here, before any allocation (source admission applies the
     // same checks).
+    if band.is_none() && ep.is_none() {
+        native_mtp &= crate::admission::qwen4_native_mtp(
+            ctx.spec.mtp,
+            &ctx.gpu.arch,
+            &hfq,
+            &receipt.config.profile,
+        )?;
+    }
     let requested_native_mtp = native_mtp;
     let head_native_mtp = crate::admission::qwen4_native_mtp_for_head(
         native_mtp,
@@ -11750,8 +11757,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
             "qwen4: topology.pp has no automatic context sizing; set memory.max_seq".into(),
         );
     }
-    let native_mtp =
-        crate::admission::qwen4_native_mtp(ctx.spec, &ctx.gpu.arch, ctx.path, pp, 1, ep)?;
+    let native_mtp = crate::admission::qwen4_mtp_requested(ctx.spec, pp, ep);
     crate::admission::qwen4_pp_mtp_ngram_refusal(
         pp,
         native_mtp,
@@ -14184,7 +14190,37 @@ impl Carrier for Inkling2Carrier {
             }
             hipfire_config::load_summary::note(hipfire_config::load_summary::Facet::SpecOff, note);
         }
+        let session_domain = match &src {
+            ModelSource::Hfq(hfq) => Some(hipfire_runtime::serve_contract::CacheDomain::for_model(
+                hfq,
+                &meta.tokenizer,
+                meta.chat_template.as_deref(),
+                "inkling2",
+                ctx.gpu.device_id,
+            )),
+            ModelSource::Dir(_) => None,
+        };
         let mut bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
+        // The engine loop's prompt snapshots (the legacy route restarts cold
+        // every turn and never reads them).
+        let session_budget = hipfire_config::memory::session_cache_bytes();
+        let snapshots = hipfire_runtime::session_cache::SessionState::snapshot_scope(
+            &bundle,
+            hipfire_runtime::session_cache::SessionRoute::Ar,
+        )
+        .is_some();
+        if let Some(domain) = session_domain.filter(|_| session_budget > 0 && snapshots) {
+            bundle.attach_session_cache(hipfire_runtime::session_cache::SessionCache::new(
+                domain,
+                session_budget,
+            ));
+            eprintln!(
+                "  inkling2 session cache: {} MiB budget, {} MiB per {}-token snapshot",
+                session_budget >> 20,
+                bundle.session_snapshot_bytes() >> 20,
+                hipfire_arch_inkling2::session::SESSION_STRIDE,
+            );
+        }
         // Load summary states the route that actually runs: the KV codec the
         // load holds (F16 unless `--kv-mode q8` was admitted) and the prefill
         // route (blocked at the rung the load's VRAM admitted, or one prompt

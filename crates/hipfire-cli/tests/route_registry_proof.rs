@@ -88,7 +88,7 @@ fn legacy_retained_redline_default(
         && matches!(gpu_arch, "gfx1150" | "gfx1151" | "gfx1152")
         && pp == 1
         && tp == 1
-        && !has_drafter
+        && (!has_drafter || (draft == AttachedDraft::NativeMtp && gpu_arch == "gfx1151"))
     {
         return true;
     }

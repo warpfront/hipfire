@@ -1,0 +1,54 @@
+{
+  "name": "dots-ocr-text",
+  "model": "/home/bjoern/.hipfire/models/dots-ocr.q8.hfq",
+  "load": {
+    "max_seq": 4096
+  },
+  "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off"
+  },
+  "max_tokens": 64,
+  "expect_engine": true,
+  "chat_system": false,
+  "eos_ids": [
+    151645,
+    151643
+  ],
+  "conc": {
+    "k": "1,2,3,4",
+    "workloads": [
+      "stateless"
+    ],
+    "runs": 2,
+    "arms": [
+      [
+        "legacy",
+        "noslots"
+      ],
+      [
+        "engine",
+        "batch"
+      ]
+    ],
+    "ref": [
+      "legacy",
+      "noslots"
+    ],
+    "target": [
+      "legacy",
+      "noslots"
+    ],
+    "require_overlap": true,
+    "lane_drift": true,
+    "args": [
+      "--num-prompts",
+      "8",
+      "--max-tokens",
+      "64",
+      "--max-seq",
+      "4096",
+      "--spec",
+      "off"
+    ]
+  }
+}

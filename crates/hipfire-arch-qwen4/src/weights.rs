@@ -9252,7 +9252,9 @@ mod moe_35b_manifest_tests {
                 forward += decode_q8_copy_bytes(source.shape[0], source.shape[1]).unwrap();
             }
         }
-        assert_eq!(forward, 490_209_280);
+        // The seven HC / shared sources (490_209_280) plus the router (256 x 2048) and the
+        // selector (1 x 2048) of every layer.
+        assert_eq!(forward, 490_209_280 + 40 * (557_056 + 2_176));
         assert_eq!(
             decode_q8_copy_bytes_at(
                 &manifest.weights,

@@ -1,0 +1,3 @@
+### Qwen4 MTP: AR floor off on gfx1151 when the verify tapes cover the request
+
+- Exact gfx1151 now takes the gfx1201 rule: a greedy MTP request whose every verify row count is armed by the verify tapes (rows 2-8 by default) runs with the wall-clock AR floor off, as `HIPFIRE_MTP_AR_FLOOR=0` would. Measured on Halo (Qwen4-35B-A3B, 3 interleaved passes): 5-domain mean 74.3 to 76.4 tok/s (+2.8%), prose 1.10x AR, greedy text identical across passes. The floor priced the keys' record windows (29-47 ms against about 26 ms replayed) and moved near-tied depths (to rows 4-5 on short, math and prose, to rows 2 on code and long context); it never retired. Other arches, tapes off, sampled requests and mesh loads are unchanged.

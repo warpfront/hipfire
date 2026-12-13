@@ -107,6 +107,39 @@ fn router_shared_fuse_allowed(
         && env_enabled
 }
 
+/// Admission of the fused BF16 decode router: the route stage's plain wave64
+/// arm (exact gfx1201, GPU softmax top-k, no expert keep mask, not grouped, no
+/// router/shared fuse, no A3B norm fold) or its exact wave64 arm (exact gfx1151,
+/// same conditions; the fuse and norm fold do not exist there) under a BF16
+/// recipe, where the unfused chain rounds the logits in place before and the
+/// top-k weights after it.
+#[allow(clippy::too_many_arguments)]
+fn router_bf16rt_admitted(
+    is_gfx1201: bool,
+    is_gfx1151: bool,
+    bf16_recipe: bool,
+    use_gpu_topk: bool,
+    grouped: bool,
+    softmax_router: bool,
+    keep_mask: usize,
+    router_shared_fuse: bool,
+    exact_wave64_router: bool,
+    wave64_router: bool,
+    norm_fold: bool,
+    cpu_split: bool,
+) -> bool {
+    let common = bf16_recipe
+        && softmax_router
+        && use_gpu_topk
+        && !grouped
+        && keep_mask == 0
+        && !router_shared_fuse
+        && !cpu_split;
+    let plain_wave64 = is_gfx1201 && !exact_wave64_router && wave64_router && !norm_fold;
+    let exact_wave64 = is_gfx1151 && exact_wave64_router;
+    common && (plain_wave64 || exact_wave64)
+}
+
 /// Admission of the A3B decode norm fold, static at
 /// seal: the plain norm + FWHT before the exact MQ4G256V2 hidden-2048 router /
 /// selector / shared gate / shared up quartet runs inside that quartet's launch
@@ -216,6 +249,13 @@ pub(super) struct MoeDecodeSelection {
     pub(super) router_shared_fuse: bool,
     pub(super) exact_wave64_router: bool,
     pub(super) wave64_router: bool,
+    /// The decode router rounds its own BF16 storage boundaries
+    /// (`moe_router_softmax_topk_k8_wave64_bf16rt` on exact gfx1201,
+    /// `moe_router_softmax_topk_k8_wave64_exact_bf16rt` on exact gfx1151): the gate
+    /// stage owes no in-place logits round trip and the route stage no top-k
+    /// weight pass. Plain (gfx1201) or exact (gfx1151) wave64 route under a BF16
+    /// recipe; see [`router_bf16rt_admitted`].
+    pub(super) router_bf16rt: bool,
     pub(super) down_last_combine: bool,
     pub(super) route: Option<crate::families::moe::MoeRouteCapability>,
     pub(super) ninepath_d4: bool,
@@ -1325,6 +1365,7 @@ impl<'a> SealedMoeOp<'a> {
             shared_gate,
             shared_up,
             selection.route,
+            selection.router_bf16rt,
         )
     }
 
@@ -1409,6 +1450,7 @@ impl<'a> SealedMoeOp<'a> {
                 let prelude = &params.prelude;
                 let x = match prelude.router.dtype {
                     rdna_compute::DType::Q8_0
+                    | rdna_compute::DType::Q8G256
                     | rdna_compute::DType::F32
                     | rdna_compute::DType::BF16 => params.x_norm_batch,
                     _ => params.x_rot_batch,
@@ -1451,6 +1493,28 @@ impl<'a> SealedMoeOp<'a> {
                                 ));
                             }
                             *self.state.natural_x16.borrow_mut() = Some(x16);
+                            Ok(())
+                        } else if super::natural_few_row_gate_side_x4(gpu, params) {
+                            // The shared gate/up stage projects the router, the selector and the
+                            // shared gate/up as one few-row x4 launch.
+                            Ok(())
+                        } else {
+                            super::project_weight(
+                                gpu,
+                                &prelude.router,
+                                x,
+                                prelude.router_logits,
+                                params.batch_size,
+                                None,
+                            )
+                        }
+                    }
+                    // The exact gfx1201 / gfx1151 Q8G256 router decode copy: the few-row launch of the verify
+                    // scope, each row bitwise the one-row launch's. At 2..=8 rows with the selector
+                    // and the shared gate/up Q8G256 too, the shared gate/up stage projects all four
+                    // in one launch and this stage leaves its projection to it.
+                    _ if prelude.router.dtype == rdna_compute::DType::Q8G256 => {
+                        if super::q8g_few_row_gate_side(gpu, params) {
                             Ok(())
                         } else {
                             super::project_weight(
@@ -1665,6 +1729,40 @@ impl<'a> SealedMoeOp<'a> {
                     })
                 })
                 .transpose()?;
+                // The E256/top-8 router + scatter of a 1..=8-row window: only when the next
+                // routed stage is the plain `prefill_scatter_stage` (not a sealed-grouped route,
+                // no router policy mask) and the stage's own refusals would not fire; the
+                // router branch of `produce_prefill_route` takes the fused launch when it is the
+                // multi-row wave router (exact gfx1201) or the exact-gfx1151 few-row wave64
+                // router, else the scatter stage runs unchanged.
+                let fuse = match fuse {
+                    Some(fuse) => Some(fuse),
+                    None => (self.state.route_scatter_allowed.get()
+                        && selection.uses_grouped_rows()
+                        && !selection
+                            .route
+                            .is_some_and(MoeRouteCapability::is_sealed_grouped)
+                        && params
+                            .route_policy
+                            .map_or(true, |policy| policy.expert_keep_mask == 0)
+                        && (gpu.moe_route_scatter_k8_admitted(
+                            params.batch_size,
+                            params.n_exp,
+                            params.k_top,
+                        ) || gpu.moe_route_scatter_k8_w64_admitted(
+                            params.batch_size,
+                            params.n_exp,
+                            params.k_top,
+                        ))
+                        && super::reject_fp8_moe(&params.dtypes).is_ok()
+                        && super::check_qt53_prefill_fallback(params).is_ok())
+                    .then_some(super::sealed_moe::RouteScatterFuse {
+                        grouped_rows: selection.path2_m_total,
+                        launched: &self.state.route_scatter_done,
+                        owner_mask: None,
+                        mask_written: &self.state.tile_mask_written,
+                    }),
+                };
                 let receipt = super::sealed_moe::produce_prefill_route(
                     self.state.call,
                     gpu,
@@ -1772,6 +1870,7 @@ impl<'a> SealedMoeOp<'a> {
                             selection.exact_wave64_router,
                             selection.wave64_router,
                             selection.route,
+                            selection.router_bf16rt,
                         )?;
                     }
                 } else {
@@ -1802,6 +1901,7 @@ impl<'a> SealedMoeOp<'a> {
                 shared_gate,
                 shared_up,
                 selection.route,
+                selection.router_bf16rt,
             );
         }
         let (params, selection) = self.state.prefill_parts()?;
@@ -2020,6 +2120,13 @@ impl<'a> SealedMoeOp<'a> {
             self.state.tile_mask_written.set(mask_written);
             return Ok(());
         }
+        // The route stage ran the fused E256/top-8 router + scatter launch.
+        if self.state.route_scatter_done.replace(false) {
+            return Ok(());
+        }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            return Ok(());
+        }
         super::prefill_scatter_stage(gpu, params, selection.path2_m_total)
     }
 
@@ -2069,6 +2176,9 @@ impl<'a> SealedMoeOp<'a> {
         }
         if self.state.wmma_chain_applies(gpu, params, selection) {
             return super::prefill_wmma_chain_gate_up_stage(gpu, params, selection.path2_m_total);
+        }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            return super::prefill_qt53_row_exact_gate_up_stage(gpu, params);
         }
         super::moe_capture::act_capture(
             gpu,
@@ -2123,6 +2233,9 @@ impl<'a> SealedMoeOp<'a> {
             // The gate/up epilogue already wrote the SwiGLU rows grouped.
             return Ok(());
         }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            return Ok(());
+        }
         super::prefill_gate_up_unscatter_stage(gpu, params, selection.path2_m_total)
     }
 
@@ -2169,6 +2282,20 @@ impl<'a> SealedMoeOp<'a> {
             // The SwiGLU is the gate/up epilogue; the unscatter and the FWHT128 rotation are the
             // down stage's one producer: nothing is owed between them.
             return Ok(());
+        }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            if self
+                .state
+                .generic_qt53_row_exact_ninepath(gpu, params, selection)
+            {
+                // `gemv_mq4g128v2_moe_ninepath_d4_bf16rt` runs SwiGLU, FWHT128,
+                // BF16 round trips, down GEMV, and combine in one launch per row.
+                return Ok(());
+            }
+            let total_slots = params.batch_size.checked_mul(params.k_top).ok_or_else(|| {
+                DispatchError::Hip("sealed moe: prefill slot count overflows".into())
+            })?;
+            return super::prefill_qt53_row_exact_activation_stage(gpu, params, total_slots);
         }
         let total_slots = params
             .batch_size
@@ -2284,6 +2411,22 @@ impl<'a> SealedMoeOp<'a> {
         }
         if self.state.wmma_chain_applies(gpu, params, selection) {
             return super::prefill_wmma_chain_down_stage(gpu, params, selection.path2_m_total);
+        }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            if self
+                .state
+                .generic_qt53_row_exact_ninepath(gpu, params, selection)
+            {
+                return super::prefill_qt53_row_exact_down_ninepath_stage(
+                    gpu,
+                    params,
+                    params.routed_out.unwrap_or(params.x_batch),
+                );
+            }
+            let total_slots = params.batch_size.checked_mul(params.k_top).ok_or_else(|| {
+                DispatchError::Hip("sealed moe: prefill slot count overflows".into())
+            })?;
+            return super::prefill_qt53_row_exact_down_stage(gpu, params, total_slots);
         }
         super::moe_capture::act_capture(
             gpu,
@@ -2406,6 +2549,20 @@ impl<'a> SealedMoeOp<'a> {
                 params,
                 &selection.resolution,
                 selection.path2_m_total,
+            );
+        }
+        if self.state.generic_qt53_row_exact(gpu, params, selection) {
+            if self
+                .state
+                .generic_qt53_row_exact_ninepath(gpu, params, selection)
+            {
+                // The nine-path kernel already folded into `x_batch` and the shared add follows.
+                return Ok(());
+            }
+            return super::prefill_qt53_row_exact_combine_stage(
+                gpu,
+                params,
+                params.routed_out.unwrap_or(params.x_batch),
             );
         }
         let canonical_slot_order = matches!(
@@ -3379,6 +3536,14 @@ fn lower_prefill<'a>(
             }
         }
     }
+    // The gated-shared recipe lowers `Route` straight into `Scatter`: the route stage may run the
+    // E256/top-8 router and the scatter as one launch (see `route`).
+    state.route_scatter_allowed.set(
+        matches!(params.recipe, MoeRecipe::SoftmaxGatedShared { .. })
+            && !selection.cpu_split
+            && !selection.cpu_deferred_experts
+            && selection.uses_grouped_rows(),
+    );
     if !selection.cpu_deferred_experts {
         if selection.uses_grouped_rows() {
             append_step(&mut steps, Step::MoeStage(op(state), MoeStage::Scatter))?;
@@ -4165,11 +4330,37 @@ pub(super) fn select_decode(
     let ninepath_eligible =
         ninepath_hfq4 || ninepath_mq3l || ninepath_mq4v2 || ninepath_mq4g128v2 || ninepath_mq6v2;
     resolution.check_generic_route(route)?;
+    let norm_fold = a3b_norm_fold_admitted(
+        ctx.arch.is_gfx1201(),
+        params,
+        &resolution,
+        route,
+        router_shared_fuse && !cpu_split,
+        skip_routing,
+        cpu_split,
+    );
+    let router_bf16rt = router_bf16rt_admitted(
+        ctx.arch.is_gfx1201(),
+        ctx.arch.is_gfx1151(),
+        params.recipe.bf16_round_trip(),
+        resolution.use_gpu_topk,
+        route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped),
+        router == MoeRouterInput::SoftmaxTopK && params.recipe != MoeRecipe::SoftmaxRoutedNoShared,
+        params
+            .route_policy
+            .map_or(0, |policy| policy.expert_keep_mask),
+        router_shared_fuse && !cpu_split,
+        exact_wave64_router,
+        wave64_router,
+        norm_fold,
+        cpu_split,
+    );
     Ok(MoeDecodeSelection {
         resolution,
         router_shared_fuse: router_shared_fuse && !cpu_split,
         exact_wave64_router,
         wave64_router,
+        router_bf16rt,
         down_last_combine: down_last_combine && !cpu_split,
         route,
         // The split's routed down always writes the expanded F32 slot rows the
@@ -4184,15 +4375,7 @@ pub(super) fn select_decode(
         cpwait: cpu_split
             && crate::families::moe::cpu_split_executor(params.routed_experts, params.batch_size)
                 .is_some_and(CpuSplitExecutor::cpwait_active),
-        norm_fold: a3b_norm_fold_admitted(
-            ctx.arch.is_gfx1201(),
-            params,
-            &resolution,
-            route,
-            router_shared_fuse && !cpu_split,
-            skip_routing,
-            cpu_split,
-        ),
+        norm_fold,
     })
 }
 
@@ -5714,6 +5897,103 @@ pub(super) fn wmma_chain_admits(f: &WmmaChainFacts) -> bool {
         && f.device_applies
 }
 
+/// Pure facts deciding whether a generic BF16-recipe QT44/QT53 prefill call runs the
+/// row-exact chain ([`generic_qt53_row_exact_admits`]) instead of the grouped FP16 WMMA path.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GenericQt53RowExactFacts {
+    pub(super) specialized_route: bool,
+    pub(super) cpu_split: bool,
+    pub(super) cpu_deferred: bool,
+    pub(super) down_path0: bool,
+    pub(super) ep_row_gather: bool,
+    pub(super) ep_tile_exchange: bool,
+    pub(super) canonical_slot_order: bool,
+    pub(super) staged_expert_tables: bool,
+    pub(super) bf16_recipe: bool,
+    pub(super) routed_gate_up: rdna_compute::DType,
+    pub(super) routed_down: rdna_compute::DType,
+    pub(super) mixed_or_scaled_experts: bool,
+    pub(super) mq2_lloyd: bool,
+    pub(super) batch_size: usize,
+    pub(super) k_top: usize,
+    pub(super) route_rows: usize,
+    pub(super) few_row_limit: usize,
+    pub(super) iu4_admitted: bool,
+    pub(super) wmma_chain_applies: bool,
+}
+
+/// Pure admission of the row-exact BF16-recipe QT44/QT53 prefill chain: uniform MQ4G256V2
+/// gate/up and MQ4G128V2 down under a BF16-round-trip recipe with no sealed route policy,
+/// no EP/CPU-split/deferral mode, no admitted expert IU4 or WMMA chain, and routing rows
+/// within `few_row_limit`. Keeps every verify row bitwise identical to single-row AR decode.
+pub(super) fn generic_qt53_row_exact_admits(f: &GenericQt53RowExactFacts) -> bool {
+    !(f.specialized_route
+        || f.cpu_split
+        || f.cpu_deferred
+        || f.down_path0
+        || f.ep_row_gather
+        || f.ep_tile_exchange
+        || f.canonical_slot_order
+        || f.staged_expert_tables)
+        && f.bf16_recipe
+        && f.routed_gate_up == rdna_compute::DType::MQ4G256V2
+        && f.routed_down == rdna_compute::DType::MQ4G128V2
+        && !f.mixed_or_scaled_experts
+        && !f.mq2_lloyd
+        && f.batch_size >= 1
+        && (1..=8).contains(&f.k_top)
+        && f.route_rows <= f.few_row_limit
+        && !f.iu4_admitted
+        && !f.wmma_chain_applies
+}
+
+/// Pure facts deciding whether an admitted row-exact QT44/QT53 prefill call uses the fused
+/// per-row `gemv_mq4g128v2_moe_ninepath_d4_bf16rt` kernel (identical to single-row AR decode)
+/// instead of the unfused activation + down + combine chain.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GenericQt53RowExactNinepathFacts {
+    pub(super) row_exact: bool,
+    pub(super) is_gfx1201: bool,
+    pub(super) is_gfx1100: bool,
+    pub(super) is_gfx1151: bool,
+    pub(super) shared_after_combine: bool,
+    pub(super) natural_shared: bool,
+    pub(super) skip_shared: bool,
+    pub(super) routed_out: bool,
+    pub(super) observer_hook: bool,
+    pub(super) qt53_fallback: bool,
+    pub(super) k_top: usize,
+    pub(super) mi: usize,
+    pub(super) down_m: usize,
+    pub(super) down_k: usize,
+    pub(super) n_exp: usize,
+}
+
+/// Pure admission of the per-row `gemv_mq4g128v2_moe_ninepath_d4_bf16rt` down+combine stage
+/// inside the row-exact QT44/QT53 prefill chain.
+pub(super) fn generic_qt53_row_exact_ninepath_admits(f: &GenericQt53RowExactNinepathFacts) -> bool {
+    f.row_exact
+        && !f.routed_out
+        && !f.observer_hook
+        && f.qt53_fallback
+        && f.k_top == 8
+        && f.mi == 512
+        && f.down_k == 512
+        && f.down_m > 0
+        && f.down_m % 16 == 0
+        && f.n_exp > 0
+        && ninepath_mq4g128v2_arch_recipe_ok(
+            f.is_gfx1201,
+            f.is_gfx1100,
+            f.is_gfx1151,
+            true,
+            f.shared_after_combine,
+            f.natural_shared,
+            f.skip_shared,
+            f.down_m,
+        )
+}
+
 /// Whether a hipGraph capture is active (`graphs.capture_mode`, verify capture or
 /// replay capture). Informational: the route is capture-safe (one cached plan, a
 /// preflight that never grows scratch, fixed-pointer launches) and admitted.
@@ -6107,6 +6387,77 @@ impl MoeStepState<'_> {
         })
     }
 
+    /// Whether this generic prefill call runs the row-exact BF16-recipe QT44/QT53 chain
+    /// ([`generic_qt53_row_exact_admits`]).
+    pub(super) fn generic_qt53_row_exact(
+        &self,
+        gpu: &Gpu,
+        params: &MoePrefillParams<'_>,
+        selection: &MoePrefillSelection,
+    ) -> bool {
+        let iu4_admitted = matches!(
+            self.expert_iu4_decision(gpu, params, selection),
+            ExpertIu4Decision::Admitted(_)
+        );
+        generic_qt53_row_exact_admits(&GenericQt53RowExactFacts {
+            specialized_route: params.route_policy.is_some() || selection.route.is_some(),
+            cpu_split: selection.cpu_split,
+            cpu_deferred: selection.cpu_deferred_experts || params.cpu_deferred_experts,
+            down_path0: selection.resolution.down_path0,
+            ep_row_gather: params.ep_row_gather.is_some(),
+            ep_tile_exchange: params.ep_tile_exchange.is_some(),
+            canonical_slot_order: !matches!(
+                params.prelude.route,
+                super::sealed_moe::PrefillRouteMode::Replicated
+            ),
+            staged_expert_tables: params.expert_stage_ptrs.is_some(),
+            bf16_recipe: params.recipe.bf16_round_trip(),
+            routed_gate_up: params.dtypes.routed_gate_up,
+            routed_down: params.dtypes.routed_down,
+            mixed_or_scaled_experts: params.expert_dtype_tags.is_some()
+                || params.dtypes.routed_has_mixed_experts
+                || params.expert_down_awq_ptrs.is_some()
+                || params.down_awq_scale.is_some(),
+            mq2_lloyd: params.mq2_lloyd.is_some(),
+            batch_size: params.batch_size,
+            k_top: params.k_top,
+            route_rows: gpu.route_rows(params.batch_size),
+            few_row_limit: gpu.few_row_limit(),
+            iu4_admitted,
+            wmma_chain_applies: self.wmma_chain_applies(gpu, params, selection),
+        })
+    }
+
+    /// Whether an admitted row-exact QT44/QT53 prefill call runs the fused per-row
+    /// `gemv_mq4g128v2_moe_ninepath_d4_bf16rt` kernel
+    /// ([`generic_qt53_row_exact_ninepath_admits`]).
+    pub(super) fn generic_qt53_row_exact_ninepath(
+        &self,
+        gpu: &Gpu,
+        params: &MoePrefillParams<'_>,
+        selection: &MoePrefillSelection,
+    ) -> bool {
+        let row_exact = self.generic_qt53_row_exact(gpu, params, selection);
+        generic_qt53_row_exact_ninepath_admits(&GenericQt53RowExactNinepathFacts {
+            row_exact,
+            is_gfx1201: gpu.arch_caps.is_gfx1201(),
+            is_gfx1100: gpu.arch_caps.is_gfx1100(),
+            is_gfx1151: gpu.arch_caps.is_gfx1151(),
+            shared_after_combine: params.recipe.shared_after_combine(),
+            natural_shared: super::natural_shared_prefill(params),
+            skip_shared: params.prelude.shared.is_none(),
+            routed_out: params.routed_out.is_some(),
+            observer_hook: super::moe_capture::act_capture_enabled()
+                || super::moe_capture::swiglu_tap_installed(),
+            qt53_fallback: params.dtypes.qt53_routed_down_fallback(),
+            k_top: params.k_top,
+            mi: params.mi,
+            down_m: params.down_m,
+            down_k: params.down_k,
+            n_exp: params.n_exp,
+        })
+    }
+
     /// Whether nothing reads the F32 FWHT basis `x_rot_batch` of this prefill call, so the
     /// input-basis stage may skip its `mq_rotate_x`: the 35B top-8 plan ([`a3b_row_fold_shape`])
     /// admitted through the expert IU4 verdict (its gate/up producer quantizes `x_norm_batch`
@@ -6239,6 +6590,109 @@ mod tests {
         assert!(refused(|f| f.capacity_ok = false));
         assert!(refused(|f| f.mi_aligned = false));
         assert!(refused(|f| f.device_applies = false));
+    }
+
+    fn generic_qt53_row_exact_facts() -> GenericQt53RowExactFacts {
+        GenericQt53RowExactFacts {
+            specialized_route: false,
+            cpu_split: false,
+            cpu_deferred: false,
+            down_path0: false,
+            ep_row_gather: false,
+            ep_tile_exchange: false,
+            canonical_slot_order: false,
+            staged_expert_tables: false,
+            bf16_recipe: true,
+            routed_gate_up: rdna_compute::DType::MQ4G256V2,
+            routed_down: rdna_compute::DType::MQ4G128V2,
+            mixed_or_scaled_experts: false,
+            mq2_lloyd: false,
+            batch_size: 4,
+            k_top: 8,
+            route_rows: 4,
+            few_row_limit: 8,
+            iu4_admitted: false,
+            wmma_chain_applies: false,
+        }
+    }
+
+    #[test]
+    fn generic_qt53_row_exact_admits_only_few_row_bf16_generic_qt53() {
+        assert!(generic_qt53_row_exact_admits(
+            &generic_qt53_row_exact_facts()
+        ));
+        let refused = |f: fn(&mut GenericQt53RowExactFacts)| {
+            let mut facts = generic_qt53_row_exact_facts();
+            f(&mut facts);
+            !generic_qt53_row_exact_admits(&facts)
+        };
+        assert!(refused(|f| f.specialized_route = true));
+        assert!(refused(|f| f.cpu_split = true));
+        assert!(refused(|f| f.cpu_deferred = true));
+        assert!(refused(|f| f.down_path0 = true));
+        assert!(refused(|f| f.ep_row_gather = true));
+        assert!(refused(|f| f.ep_tile_exchange = true));
+        assert!(refused(|f| f.canonical_slot_order = true));
+        assert!(refused(|f| f.staged_expert_tables = true));
+        assert!(refused(|f| f.bf16_recipe = false));
+        assert!(refused(
+            |f| f.routed_gate_up = rdna_compute::DType::MQ6G256V2
+        ));
+        assert!(refused(|f| f.routed_down = rdna_compute::DType::MQ4G256V2));
+        assert!(refused(|f| f.mixed_or_scaled_experts = true));
+        assert!(refused(|f| f.mq2_lloyd = true));
+        assert!(refused(|f| f.batch_size = 0));
+        assert!(refused(|f| f.k_top = 0));
+        assert!(refused(|f| f.k_top = 10));
+        assert!(refused(|f| f.route_rows = 9));
+        assert!(refused(|f| f.route_rows = 8192));
+        assert!(refused(|f| f.iu4_admitted = true));
+        assert!(refused(|f| f.wmma_chain_applies = true));
+    }
+
+    fn generic_qt53_row_exact_ninepath_facts() -> GenericQt53RowExactNinepathFacts {
+        GenericQt53RowExactNinepathFacts {
+            row_exact: true,
+            is_gfx1201: false,
+            is_gfx1100: false,
+            is_gfx1151: true,
+            shared_after_combine: true,
+            natural_shared: true,
+            skip_shared: false,
+            routed_out: false,
+            observer_hook: false,
+            qt53_fallback: true,
+            k_top: 8,
+            mi: 512,
+            down_m: 2048,
+            down_k: 512,
+            n_exp: 256,
+        }
+    }
+
+    #[test]
+    fn generic_qt53_row_exact_ninepath_admits_exact_shape_and_arch() {
+        assert!(generic_qt53_row_exact_ninepath_admits(
+            &generic_qt53_row_exact_ninepath_facts()
+        ));
+        let refused = |f: fn(&mut GenericQt53RowExactNinepathFacts)| {
+            let mut facts = generic_qt53_row_exact_ninepath_facts();
+            f(&mut facts);
+            !generic_qt53_row_exact_ninepath_admits(&facts)
+        };
+        assert!(refused(|f| f.row_exact = false));
+        assert!(refused(|f| f.is_gfx1151 = false));
+        assert!(refused(|f| f.shared_after_combine = false));
+        assert!(refused(|f| f.natural_shared = false));
+        assert!(refused(|f| f.skip_shared = true));
+        assert!(refused(|f| f.routed_out = true));
+        assert!(refused(|f| f.observer_hook = true));
+        assert!(refused(|f| f.qt53_fallback = false));
+        assert!(refused(|f| f.k_top = 4));
+        assert!(refused(|f| f.mi = 256));
+        assert!(refused(|f| f.down_m = 2560));
+        assert!(refused(|f| f.down_k = 256));
+        assert!(refused(|f| f.n_exp = 0));
     }
 
     #[test]

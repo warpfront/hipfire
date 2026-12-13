@@ -976,6 +976,57 @@ impl DecodeServe {
         Ok(())
     }
 
+    fn step_device_head(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        dst: &GpuTensor,
+        host_scratch: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        let policy = *self
+            .policy
+            .get_or_insert_with(|| owned_default_policy(&gpu.arch_caps));
+        #[cfg(feature = "lab")]
+        let lab_route_r = self.lab_route_r;
+        #[cfg(not(feature = "lab"))]
+        let lab_route_r = false;
+        match route_of_pick(self.pick(bundle, gpu)) {
+            PickRoute::Refuse(why) => Err(Self::unproven(bundle, why)),
+            PickRoute::Eager(why) => {
+                if halo_owned_selected(
+                    policy,
+                    gpu.arch_caps.is_gfx1151(),
+                    lab_route_r,
+                    &why,
+                    gfx1151_unpinned_eager(gpu).as_ref(),
+                ) {
+                    self.halo_owned_step(bundle, gpu, token_id, pos, host_scratch, why)?;
+                    return crate::lanes::upload_row(gpu, host_scratch, dst);
+                }
+                self.announce(&format!("eager ({why})"));
+                crate::gpu_prefill::forward_decode_device_head(bundle, gpu, token_id, pos, dst)?;
+                self.counts.eager += 1;
+                self.last = Some(ServeRoute::Eager(why));
+                Ok(())
+            }
+            PickRoute::Backend(backend) => {
+                self.step_picked_backend(
+                    bundle,
+                    gpu,
+                    token_id,
+                    pos,
+                    host_scratch,
+                    backend,
+                    policy,
+                    lab_route_r,
+                )?;
+                crate::lanes::upload_row(gpu, host_scratch, dst)
+            }
+        }
+    }
+
     fn step(
         &mut self,
         bundle: &mut Inkling2Bundle,
@@ -1010,6 +1061,30 @@ impl DecodeServe {
                 return self.eager_step(bundle, gpu, token_id, pos, logits, why);
             }
         };
+        self.step_picked_backend(
+            bundle,
+            gpu,
+            token_id,
+            pos,
+            logits,
+            backend,
+            policy,
+            lab_route_r,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_picked_backend(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        backend: DecodeBackend,
+        policy: OwnedDecodePolicy,
+        lab_route_r: bool,
+    ) -> Result<(), String> {
         // Something else (a fail-closed rollback, the daemon) destroyed the
         // Gpu-level graph under the executor: drop its claim before it can
         // select a replay of a graph that no longer exists.
@@ -1244,6 +1319,33 @@ pub fn forward_plain_ar_gpu(
         }
     };
     let r = serve.step(bundle, gpu, token_id, pos, logits);
+    put_back_serve(bundle, serve);
+    r
+}
+
+/// [`forward_plain_ar_gpu`] that writes the unpadded-vocab logits directly
+/// into `dst` on the device when taking the eager decode path (no D2H / H2D
+/// round-trip). Backend paths (owned, PM4, HIP graph) run [`forward_plain_ar_gpu`]
+/// into `host_scratch` and upload once.
+pub(crate) fn forward_plain_ar_device_gpu(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    token_id: u32,
+    pos: usize,
+    dst: &GpuTensor,
+    host_scratch: &mut Vec<f32>,
+) -> Result<(), String> {
+    bundle.check_decode_health()?;
+    if bundle.gpu_state.as_ref().is_some_and(|gs| gs.verify_open) {
+        return Err("inkling2 decode: a verify window is open on this state".into());
+    }
+    let mut serve = match bundle.gpu_state.as_mut() {
+        Some(gs) => gs.decode_serve.take().unwrap_or_default(),
+        None => {
+            return crate::gpu_prefill::forward_decode_device_head(bundle, gpu, token_id, pos, dst);
+        }
+    };
+    let r = serve.step_device_head(bundle, gpu, token_id, pos, dst, host_scratch);
     put_back_serve(bundle, serve);
     r
 }

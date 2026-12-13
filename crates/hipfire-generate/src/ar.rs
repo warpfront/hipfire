@@ -3227,6 +3227,38 @@ pub fn generate(
                 return;
             }
             // ctx-capacity miss: fall through to Qwen2 AR (same tokens, no spec).
+            if logprobs_top_k.is_some() {
+                if crate::engine::runs_on_engine(GenerationRoute::Qwen2Ar) {
+                    crate::engine::fell_back(
+                        id,
+                        crate::engine::Fallback::NoAdmission,
+                        "logprobs requested",
+                    );
+                }
+            } else if crate::engine::plain::try_run_qwen2_engine(
+                m,
+                gpu,
+                stdout,
+                id,
+                prompt,
+                system_prompt,
+                messages_history,
+                hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    blocked_tokens: Vec::new(),
+                    top_k,
+                    min_p,
+                },
+                max_tokens,
+                request_seed,
+            ) {
+                return;
+            }
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,
@@ -3251,6 +3283,38 @@ pub fn generate(
             return;
         }
         GenerationRoute::Qwen2Ar => {
+            if logprobs_top_k.is_some() {
+                if crate::engine::runs_on_engine(GenerationRoute::Qwen2Ar) {
+                    crate::engine::fell_back(
+                        id,
+                        crate::engine::Fallback::NoAdmission,
+                        "logprobs requested",
+                    );
+                }
+            } else if crate::engine::plain::try_run_qwen2_engine(
+                m,
+                gpu,
+                stdout,
+                id,
+                prompt,
+                system_prompt,
+                messages_history,
+                hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    blocked_tokens: Vec::new(),
+                    top_k,
+                    min_p,
+                },
+                max_tokens,
+                request_seed,
+            ) {
+                return;
+            }
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,
@@ -3747,6 +3811,38 @@ pub fn generate(
             return;
         }
         GenerationRoute::DotsOcr => {
+            if logprobs_top_k.is_some() {
+                if crate::engine::runs_on_engine(GenerationRoute::DotsOcr) {
+                    crate::engine::fell_back(
+                        id,
+                        crate::engine::Fallback::NoAdmission,
+                        "logprobs requested",
+                    );
+                }
+            } else if crate::engine::plain::try_run_dots_text_engine(
+                m,
+                gpu,
+                stdout,
+                id,
+                prompt,
+                messages_history,
+                hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    blocked_tokens: Vec::new(),
+                    top_k,
+                    min_p,
+                },
+                max_tokens,
+                request_seed,
+                false,
+            ) {
+                return;
+            }
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,
@@ -3903,6 +3999,55 @@ pub fn generate(
                      the registry default or config generation.presence_penalty may set it, 0 re-enables DFlash). Penalties honored; spec speedup off."
                 );
             }
+        }
+    }
+
+    // G12: LLaMA AR (arch 0 and arch 1) runs on the engine loop when enabled;
+    // a decline (nothing emitted) falls through to the legacy AR path below.
+    if m.llama().is_some() {
+        let no_admit_reason = if logprobs_top_k.is_some() {
+            Some("logprobs requested")
+        } else if m.kv_adaptive.is_some() {
+            Some("kv_adaptive is active")
+        } else if budget_alert_at_tok != 0 {
+            Some("budget_alert is active")
+        } else {
+            None
+        };
+        if let Some(reason) = no_admit_reason {
+            if crate::engine::runs_on_engine(GenerationRoute::LlamaAr) {
+                crate::engine::fell_back(id, crate::engine::Fallback::NoAdmission, reason);
+            }
+        } else if crate::engine::plain::try_run_llama_engine(
+            m,
+            gpu,
+            stdout,
+            id,
+            prompt,
+            system_prompt,
+            messages_history,
+            tools,
+            assistant_prefix,
+            enable_thinking,
+            reasoning_effort,
+            stop,
+            min_tokens,
+            max_think_tokens,
+            hipfire_runtime::sampler::SamplerConfig {
+                temperature: temp,
+                top_p,
+                repeat_penalty,
+                repeat_window,
+                presence_penalty,
+                frequency_penalty,
+                blocked_tokens: Vec::new(),
+                top_k,
+                min_p,
+            },
+            max_tokens,
+            request_seed,
+        ) {
+            return;
         }
     }
 

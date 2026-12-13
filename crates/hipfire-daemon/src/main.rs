@@ -2616,15 +2616,13 @@ fn main() {
                                  default is withheld for this load (save-free verify keeps HIP)"
                             );
                         }
-                        if gpu.replay.configure_model_default(redline_default) && redline_default {
-                            eprintln!(
-                                "[redline] enabling fail-closed retained default on {} \
-                                 (model_arch={arch}, drafter={}, transport={})",
-                                gpu.arch,
-                                attached.label(),
-                                gpu.replay.transport_name()
-                            );
-                        }
+                        hipfire_generate::engine::configure_load_replay_and_lanes(
+                            &mut m,
+                            &mut gpu,
+                            arch,
+                            attached.label(),
+                            redline_default,
+                        );
                         // NOP pacing is certified for the gfx1201 Qwen3.5-dense
                         // retained tape only; MQ4R and every other retained
                         // default keep their unpaced tapes.
@@ -3248,14 +3246,16 @@ fn main() {
                 // An engine quarantine (an unattested singleton lane-record
                 // move, or a failed mesh sync) refuses every generate, as the
                 // batch poison does: the legacy loop would run on that state.
-                if let Some(reason) = m.engine.as_ref().and_then(|e| e.quarantined()) {
+                // The message names the remedy: unload/reload for a lane
+                // transfer, a process restart for a failed mesh sync.
+                if let Some(message) = m.engine.as_ref().and_then(|e| e.quarantined()) {
                     emit_poisoned_admission_error(
                         &mut stdout,
                         id,
                         gen_attempt_id,
                         admission,
                         singleton_transfer_from_message.take(),
-                        &format!("engine mesh quarantined; process restart required: {reason}"),
+                        message,
                     );
                     continue;
                 }
@@ -3852,7 +3852,11 @@ fn main() {
                     if !matches!(
                         vision_route,
                         hipfire_loader::VisionRoute::QwenVl | hipfire_loader::VisionRoute::None
-                    ) && m.seq_pos > 0
+                    ) && !(vision_route == hipfire_loader::VisionRoute::DotsOcr
+                        && hipfire_generate::engine::runs_on_engine(
+                            hipfire_generate::ar::GenerationRoute::DotsOcr,
+                        ))
+                        && m.seq_pos > 0
                     {
                         eprintln!("[daemon/vl] non-zero seq_pos ({}) at VL dispatch — resetting conversation", m.seq_pos);
                         let reset =

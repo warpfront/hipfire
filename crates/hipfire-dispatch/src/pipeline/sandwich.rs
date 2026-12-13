@@ -1036,11 +1036,16 @@ pub enum KvRoute<'a> {
     /// attend. A K=V sublayer writes its K rows as V; a query-only sublayer
     /// (KV sharing) attends the lanes its source layer wrote. The per-head
     /// kernel sizes its LDS by `lane_capacity` (see
-    /// `Gpu::attention_q8_0_kv_independent_max_lane_capacity`).
+    /// `Gpu::attention_q8_0_kv_independent_max_lane_capacity`). With
+    /// `flash_partials` and `row_lanes == None`, a geometry that
+    /// `Gpu::attention_flash_q8_0_lanes_gemma_admitted` admits takes the
+    /// split-K lane pair instead (the buffer holds
+    /// `attention_flash_q8_0_lanes_gemma_partials_len` floats).
     Lanes {
         lane_capacity: usize,
         active_mask: u64,
         row_lanes: Option<RowLanes<'a>>,
+        flash_partials: Option<&'a GpuTensor>,
     },
 }
 
@@ -1347,6 +1352,7 @@ impl SandwichAttentionOp<'_> {
                 lane_capacity,
                 active_mask,
                 row_lanes,
+                ..
             } => {
                 if !s.batched() || rows > 64 {
                     return Err(invalid(format!(
@@ -1608,7 +1614,14 @@ impl SandwichAttentionOp<'_> {
                 lane_capacity,
                 active_mask,
                 row_lanes,
-            } => self.attend_lanes(gpu, *lane_capacity, *active_mask, row_lanes.map(|m| m.map)),
+                flash_partials,
+            } => self.attend_lanes(
+                gpu,
+                *lane_capacity,
+                *active_mask,
+                row_lanes.map(|m| m.map),
+                *flash_partials,
+            ),
         }
     }
 
@@ -1939,13 +1952,16 @@ impl SandwichAttentionOp<'_> {
 
     /// [`KvRoute::Lanes`]: masked per-lane K/V writes (a query-only sublayer
     /// writes none), then per-lane causal attention, windowed on sliding
-    /// layers. With `row_lane`, row `r` belongs to lane `row_lane[r]`.
+    /// layers: the split-K lane pair where admitted without `row_lane`, else
+    /// the per-head kernel (with `row_lane`, row `r` belongs to lane
+    /// `row_lane[r]`).
     fn attend_lanes(
         &self,
         gpu: &mut Gpu,
         lane_capacity: usize,
         active_mask: u64,
         row_lane: Option<&GpuTensor>,
+        flash_partials: Option<&GpuTensor>,
     ) -> Result<(), DispatchError> {
         let kv = &self.kv;
         let (n_heads, n_kv, hd, rows) = (
@@ -1969,6 +1985,31 @@ impl SandwichAttentionOp<'_> {
                 row_lane,
             )
             .map_err(hip)?;
+        }
+        // The split-K pair indexes q, output, partials and positions by lane
+        // (grid z), so it needs batch row `r` to be lane `r` (`row_lane.is_none()`).
+        if let Some(partials) = split_k_lanes_partials(
+            flash_partials,
+            row_lane,
+            gpu.attention_flash_q8_0_lanes_gemma_admitted(n_heads, n_kv, hd, lane_capacity),
+        ) {
+            return gpu
+                .attention_flash_q8_0_lanes_gemma(
+                    self.q,
+                    kv.k_cache,
+                    kv.v_cache,
+                    self.attn_out,
+                    positions,
+                    n_heads,
+                    n_kv,
+                    hd,
+                    lane_capacity,
+                    rows,
+                    active_mask,
+                    kv.window,
+                    partials,
+                )
+                .map_err(hip);
         }
         gpu.attention_q8_0_kv_independent_masked_windowed(
             self.q,
@@ -3284,6 +3325,22 @@ mod windowed_q8_rows_tests {
     }
 }
 
+/// Return `flash_partials` only when [`SandwichAttentionOp::attend_lanes`] can
+/// run the split-K Gemma 4 lane pair. The split-K kernels index query, output,
+/// partials and positions by `blockIdx.z`, so they require batch row `r` to be
+/// lane `r` (`row_lane.is_none()`).
+fn split_k_lanes_partials<'a>(
+    flash_partials: Option<&'a GpuTensor>,
+    row_lane: Option<&GpuTensor>,
+    admitted: bool,
+) -> Option<&'a GpuTensor> {
+    if row_lane.is_none() && admitted {
+        flash_partials
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod validation_tests {
     use super::*;
@@ -3569,6 +3626,7 @@ mod validation_tests {
             lane_capacity,
             active_mask,
             row_lanes: None,
+            flash_partials: None,
         };
         assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 4, lanes(CAP / 4, 0b1011)).is_ok());
         // Gemma 4 runs its rows on the Wide ladder.
@@ -3595,6 +3653,7 @@ mod validation_tests {
             lane_capacity,
             active_mask: 0b1111,
             row_lanes: Some(RowLanes { map, lanes }),
+            flash_partials: None,
         };
         // Four rows of two lanes fit lanes twice as long as four lanes.
         assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 4, mapped(CAP / 2, 2, &map)).is_ok());
@@ -3613,5 +3672,15 @@ mod validation_tests {
             check_kv(RowsRoute::Prefill, STEPS, 0, 4, mapped(CAP / 2, 2, &short)),
             "row lanes holds 3 elements, needs 4",
         );
+    }
+
+    #[test]
+    fn split_k_lanes_rejects_mapped_rows() {
+        let partials = tensor(64);
+        let map = tensor(4);
+        assert!(split_k_lanes_partials(Some(&partials), None, true).is_some());
+        assert!(split_k_lanes_partials(Some(&partials), Some(&map), true).is_none());
+        assert!(split_k_lanes_partials(Some(&partials), None, false).is_none());
+        assert!(split_k_lanes_partials(None, None, true).is_none());
     }
 }

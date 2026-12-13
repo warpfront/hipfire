@@ -2310,23 +2310,27 @@ impl SpecStore {
                 return Err(format!("lane store: draft top-1: {error}"));
             }
         };
-        let append_scratch =
-            if mtp_fill_scratch_wanted(gpu) && bundle.mtp_append_rows_supported(gpu) {
-                let rows = MTP_FILL_ROWS.min(bundle.spec_chunk_rows().unwrap_or(1).max(1));
-                // Prompt-id rows = append rows: a tile of at most `rows` rows
-                // uploads its ids once; a longer one uploads per sub-chunk
-                // (`append_rows`' own upload, the same bytes).
-                match MtpAppendScratch::new(gpu, &bundle.config, rows, rows) {
-                    Ok(scratch) => Some(scratch),
-                    Err(error) => {
-                        let _ = gpu.free_tensor(hidden);
-                        let _ = gpu.free_tensor(draft_top1);
-                        return Err(format!("lane store: append scratch: {error}"));
-                    }
+        let append_route = mtp_fill_scratch_wanted(gpu)
+            .then(|| bundle.mtp_append_route(gpu))
+            .flatten();
+        let append_scratch = if let Some(route) = append_route {
+            let rows = route
+                .fill_rows()
+                .min(bundle.spec_chunk_rows().unwrap_or(1).max(1));
+            // Prompt-id rows = append rows: a tile of at most `rows` rows
+            // uploads its ids once; a longer one uploads per sub-chunk
+            // (`append_rows`' own upload, the same bytes).
+            match MtpAppendScratch::new(gpu, &bundle.config, rows, rows, route) {
+                Ok(scratch) => Some(scratch),
+                Err(error) => {
+                    let _ = gpu.free_tensor(hidden);
+                    let _ = gpu.free_tensor(draft_top1);
+                    return Err(format!("lane store: append scratch: {error}"));
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         Ok(Self {
             config,
             head_max_seq,
@@ -2455,12 +2459,12 @@ impl Qwen4LaneStore {
         copy: Option<LaneCopyConfig>,
         external_rows: usize,
     ) -> Result<Self, String> {
-        if !bundle.config.profile.is_flash_next() {
-            return Err(format!(
-                "lane store: lanes run only the Flash-Next profile, not {}",
-                bundle.config.profile.id()
-            ));
-        }
+        crate::gpu_forward_lanes::admit_lane_profile(
+            &bundle.config.profile,
+            &gpu.arch,
+            lane_topology(bundle),
+        )
+        .map_err(|error| format!("lane store: {error}"))?;
         if max_lanes == 0 || max_lanes > MAX_LANES {
             return Err(format!(
                 "lane store: max_lanes {max_lanes} outside 1..={MAX_LANES}"

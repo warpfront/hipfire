@@ -711,7 +711,10 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
     add!(
         "attention_flash_q8_0_reduce_skip",
         kernels::ATTENTION_FLASH_Q8_0_REDUCE_SKIP_SRC,
-        ["attention_flash_q8_0_reduce_skip"]
+        [
+            "attention_flash_q8_0_reduce_skip",
+            "attention_flash_q8_0_reduce_skip_lanes"
+        ]
     );
     // Multi-slot (slot-descriptor) launches of the q8 KV route run
     // separately named `*_paged` modules (attention.rs `ensure_kv_slot_kernel`,
@@ -2270,6 +2273,16 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "attention_flash_q8_0_tile_gqa_d512g8_gfx1151"
             ]
         );
+        // Engine-lane twins of the module above (attention.rs
+        // `attention_flash_q8_0_lanes_gemma`).
+        add!(
+            "attention_flash_q8_0_tile_gqa_gemma_lanes_gfx1151",
+            kernels::ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_LANES_GFX1151_SRC,
+            [
+                "attention_flash_q8_0_tile_gqa_lanes_d256g2_gfx1151",
+                "attention_flash_q8_0_tile_gqa_lanes_d512g8_gfx1151"
+            ]
+        );
         add!(
             "attention_flash_reduce_dsplit_gfx1151",
             kernels::ATTENTION_FLASH_REDUCE_DSPLIT_GFX1151_SRC,
@@ -2604,6 +2617,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hc_state_bf16_to_f32",
                 "hyper_norm_f32",
                 "hyper_norm_gate_f32",
+                "hyper_norm_gate_k4_outputs_h2048_f32",
                 "hyper_norm_gate_outputs",
                 "hyper_norm_gate_outputs_f32",
                 "hyper_read_f32",
@@ -2648,10 +2662,121 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "scale_f32",
                 "gated_delta_conv_params_bf16_f32_lanes",
                 "gated_delta_step_gate_norm128_q8_lanes",
+                "gated_delta_step_gate_norm128_f32_lanes",
                 "gated_delta_step_gate_norm128_q8_lanes_fuse",
                 "gated_delta_conv_params_bf16_f32_rows_lanes",
                 "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
                 "gated_delta_gate_bf16_f32_rows_lanes"
+            ]
+        );
+        // Exact-gfx1151 multi-lane QSA decode prologue, pool and select (HIPFIRE_QWEN4_QSA_LANES;
+        // qsa_core_lanes_gfx1151.rs): the tensor_ops translation unit plus the three lane kernels.
+        add!(
+            "qsa_lanes_gfx1151",
+            crate::tensor_ops::QSA_LANES_GFX1151_SRC,
+            [
+                // QSA_LANES_GFX1151_SRC also compiles the complete tensor_ops translation unit.
+                "argmax_f32",
+                "bf16_roundtrip_f32",
+                "bf16_scaled_add_batched_f32",
+                "bf16_scaled_add_f32",
+                "copy_regions_bf16_f32",
+                "copy_regions_u32",
+                "gated_delta_conv_bf16_f32",
+                "gated_delta_conv_bf16_f32_batched_k4",
+                "gated_delta_conv_params_bf16_f32",
+                "gated_delta_conv_qknorm_bf16_f32_batched_k4",
+                "gated_delta_gate_bf16_f32",
+                "gated_delta_gate_bf16_f32_batched",
+                "gated_delta_gate_rotate_bf16_f32_batched",
+                "gated_delta_params_bf16_f32",
+                "gated_delta_params_bf16_f32_batched",
+                "gated_delta_params_f32",
+                "gated_delta_qk_norm_bf16_batched",
+                "gated_delta_rollback_layers_f32",
+                "gated_delta_rollback_layers_q8",
+                "gated_delta_step_f32",
+                "gated_delta_step_gate_norm128_gfx1151",
+                "gated_delta_step_gate_norm128_q8",
+                "gated_delta_step_gate_norm128_q8ef",
+                "gated_delta_step_halves_state128_persistent256_canon_q8",
+                "gated_delta_step_halves_state128_persistent256_canon_q8ef",
+                "gated_delta_step_halves_state128_persistent256_capture_f32",
+                "gated_delta_step_halves_state128_persistent256_capture_q8",
+                "gated_delta_step_halves_state128_persistent256_capture_q8ef",
+                "gated_delta_step_halves_state128_persistent256_f32",
+                "gated_delta_step_halves_state128_persistent256_q8",
+                "gated_delta_step_halves_state128_persistent256_q8ef",
+                "gated_delta_step_norm128_q8",
+                "gated_delta_step_norm128_q8ef",
+                "gated_delta_step_shared_norm128_gfx1151",
+                "gdn_q8ef_residual_zero",
+                "gdn_state_f32_to_q8",
+                "gdn_state_f32_to_q8ef",
+                "gdn_state_q8_to_f32",
+                "gdn_state_q8ef_to_f32",
+                "hc_activation_fused_f32",
+                "hc_state_bf16_add_f32",
+                "hc_state_bf16_to_f32",
+                "hyper_norm_f32",
+                "hyper_norm_gate_f32",
+                "hyper_norm_gate_k4_outputs_h2048_f32",
+                "hyper_norm_gate_outputs",
+                "hyper_norm_gate_outputs_f32",
+                "hyper_read_f32",
+                "hyper_read_projected_f32",
+                "hyper_read_up_fused_f32",
+                "hyper_write_bf16x2",
+                "hyper_write_f32",
+                "indexed_attention_attention_f32",
+                "indexed_attention_attention_f32_batched",
+                "indexed_attention_attention_f32_batched_hg12",
+                "indexed_attention_attention_f32_batched_hg4",
+                "indexed_attention_attention_f32_batched_serial",
+                "indexed_attention_attention_f32_serial",
+                "indexed_attention_attention_q8",
+                "indexed_attention_attention_q8_batched",
+                "indexed_attention_attention_q8_batched_hg4",
+                "indexed_attention_attention_q8_batched_hg4_lite",
+                "indexed_attention_attention_q8_batched_serial",
+                "indexed_attention_attention_q8_serial",
+                "indexed_attention_cache_append_f32",
+                "indexed_attention_cache_append_f32_batched",
+                "indexed_attention_cache_append_q8_batched",
+                "indexed_attention_decode_prologue_f32",
+                "indexed_attention_decode_prologue_q8",
+                "indexed_attention_index_key_append_bf16_batched",
+                "indexed_attention_norm_rope_f32",
+                "indexed_attention_norm_rope_f32_batched",
+                "indexed_attention_pool_rope_bf16",
+                "indexed_attention_pool_rope_f32",
+                "indexed_attention_reuse_selection",
+                "indexed_attention_rope_table_f32",
+                "indexed_attention_select_bf16_batched",
+                "indexed_attention_select_bf16_batched_serial",
+                "indexed_attention_select_f32",
+                "indexed_attention_select_f32_batched",
+                "indexed_attention_select_f32_batched_serial",
+                "indexed_attention_select_f32_serial",
+                "indexed_attention_select_from_scores",
+                "indexed_attention_select_scores_rows16_f32",
+                "indexed_attention_select_scores_rows32_f32",
+                "indexed_attention_select_scores_rows8_f32",
+                "scale_f32",
+                "qsa_lanes_decode_prologue_q8_gfx1151",
+                "qsa_lanes_pool_rope_bf16_gfx1151",
+                "qsa_lanes_select_bf16_gfx1151"
+            ]
+        );
+        // Exact-gfx1151 multi-lane q8 split-KV partial (qsa_core_lanes_gfx1151.rs): the
+        // qsa_decode_splitkv_q8 translation unit plus the lane kernel.
+        add!(
+            "qsa_decode_splitkv_q8_lanes",
+            crate::tensor_ops::QSA_SPLITKV_Q8_LANES_SRC,
+            [
+                "qsa_decode_splitkv_partial_q8",
+                "qsa_decode_splitkv_merge_f32",
+                "qsa_lanes_splitkv_partial_q8_gfx1151"
             ]
         );
     }
@@ -3222,6 +3347,16 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "topk8_rescore_mq6g256v2_k2560_rows"
             ]
         );
+        add!(
+            "dflash2_rank_head",
+            crate::rank_head::RANK_HEAD_SRC,
+            [
+                "rank_head_select_pass",
+                "rank_head_select_collect",
+                "rank_head_rescore_mq6g256v2_k2048",
+                "rank_head_topk_merge_f32"
+            ]
+        );
     }
     if matches!(arch, "gfx1201" | "gfx1100") {
         add!(
@@ -3235,6 +3370,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemv_mq2g256v2",
             kernels::GEMV_MQ2G256V2_SRC,
             ["gemv_mq2g256v2"]
+        );
+        // The Qwen4 35B HC write + next read norm (+ next gate quarters) at hidden 2048.
+        add!(
+            "qwen4_hyper_write_norm_h2048",
+            kernels::QWEN4_HYPER_WRITE_NORM_H2048_SRC,
+            ["hyper_write_norm_h2048_f32"]
         );
         add!(
             "gemv_mq6g256v2_mq6v2",
@@ -3253,6 +3394,99 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 ["gemv_mq6g256v2_k2560_u2"]
             );
         }
+
+        // Q8G256 decode-copy GEMVs of the Qwen4-35B-A3B HC mixers, shared expert, router and selector
+        // (exact gfx1201 and gfx1151) and their requantizer.
+        add!(
+            "qwen4_gemv_q8g",
+            kernels::QWEN4_GEMV_Q8G_SRC,
+            [
+                "gemv_q8g_k4_rows_o1_r1",
+                "gemv_q8g_k4_rows_o1_r2",
+                "gemv_q8g_k4_rows_o1_r3",
+                "gemv_q8g_k4_rows_o1_r4",
+                "gemv_q8g_k4_rows_o1_r5",
+                "gemv_q8g_k4_rows_o1_r6",
+                "gemv_q8g_k4_rows_o1_r7",
+                "gemv_q8g_k4_rows_o1_r8",
+                "gemv_q8g_k4_rows_o2_pin_r5",
+                "gemv_q8g_k4_rows_o2_pin_r8",
+                "gemv_q8g_rows_g1_o1_r1",
+                "gemv_q8g_rows_g1_o1_r2",
+                "gemv_q8g_rows_g1_o1_r3",
+                "gemv_q8g_rows_g1_o1_r4",
+                "gemv_q8g_rows_g1_o1_r5",
+                "gemv_q8g_rows_g1_o1_r6",
+                "gemv_q8g_rows_g1_o1_r7",
+                "gemv_q8g_rows_g1_o1_r8",
+                "gemv_q8g_rows_g1_o2_r1",
+                "gemv_q8g_rows_g1_o2_r2",
+                "gemv_q8g_rows_g1_o2_r3",
+                "gemv_q8g_rows_g1_o2_r4",
+                "gemv_q8g_rows_g1_o2_r5",
+                "gemv_q8g_rows_g1_o2_r6",
+                "gemv_q8g_rows_g1_o2_r7",
+                "gemv_q8g_rows_g1_o2_r8",
+                "gemv_q8g_rows_g1_o1_w1_r2",
+                "gemv_q8g_rows_g1_o1_w1_r3",
+                "gemv_q8g_rows_g1_o1_w1_r4",
+                "gemv_q8g_rows_g1_o1_w1_r5",
+                "gemv_q8g_rows_g1_o1_w1_r6",
+                "gemv_q8g_rows_g1_o1_w1_r7",
+                "gemv_q8g_rows_g1_o1_w1_r8",
+                "quantize_bf16_q8g256",
+                "gemv_q8g_rows_g2_o1_r1",
+                "gemv_q8g_rows_g2_o1_r2",
+                "gemv_q8g_rows_g2_o1_r3",
+                "gemv_q8g_rows_g2_o1_r4",
+                "gemv_q8g_rows_g2_o1_r5",
+                "gemv_q8g_rows_g2_o1_r6",
+                "gemv_q8g_rows_g2_o1_r7",
+                "gemv_q8g_rows_g2_o1_r8",
+                "gemv_q8g_rows_g2_o2_r1",
+                "gemv_q8g_rows_g2_o2_r2",
+                "gemv_q8g_rows_g2_o2_r3",
+                "gemv_q8g_rows_g2_o2_r4",
+                "gemv_q8g_rows_g2_o2_r5",
+                "gemv_q8g_rows_g2_o2_r6",
+                "gemv_q8g_rows_g2_o2_r7",
+                "gemv_q8g_rows_g2_o2_r8",
+                "gemv_q8g_rows_g8_o1_r1",
+                "gemv_q8g_rows_g8_o1_r2",
+                "gemv_q8g_rows_g8_o1_r3",
+                "gemv_q8g_rows_g8_o1_r4",
+                "gemv_q8g_rows_g8_o1_r5",
+                "gemv_q8g_rows_g8_o1_r6",
+                "gemv_q8g_rows_g8_o1_r7",
+                "gemv_q8g_rows_g8_o1_r8",
+                "gemv_q8g_rows_g8_o2_r1",
+                "gemv_q8g_rows_g8_o2_r2",
+                "gemv_q8g_rows_g8_o2_r3",
+                "gemv_q8g_rows_g8_o2_r4",
+                "gemv_q8g_rows_g8_o2_r5",
+                "gemv_q8g_rows_g8_o2_r6",
+                "gemv_q8g_rows_g8_o2_r7",
+                "gemv_q8g_rows_g8_o2_r8",
+                "gemv_q8g_multi_g8_o1_r1",
+                "gemv_q8g_multi_g8_o1_r2",
+                "gemv_q8g_multi_g8_o1_r3",
+                "gemv_q8g_multi_g8_o1_r4",
+                "gemv_q8g_multi_g8_o1_r5",
+                "gemv_q8g_multi_g8_o1_r6",
+                "gemv_q8g_multi_g8_o1_r7",
+                "gemv_q8g_multi_g8_o1_r8",
+                "gemv_q8g_multi_g8_o2_r1",
+                "gemv_q8g_multi_g8_o2_r2",
+                "gemv_q8g_multi_g8_o2_r3",
+                "gemv_q8g_multi_g8_o2_r4",
+                "gemv_q8g_multi_g8_o2_r5",
+                "gemv_q8g_multi_g8_o2_r6",
+                "gemv_q8g_multi_g8_o2_r7",
+                "gemv_q8g_multi_g8_o2_r8",
+                "gemv_q8g_sadd_g2_o1",
+                "gemv_q8g_sadd_g2_o2"
+            ]
+        );
 
         // Default-on `HIPFIRE_QWEN4_ROUTER_FAST`: every eager multi-row router call.
         add!(
@@ -3280,39 +3514,20 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_bf16_xf32_x4_rows_otile_r5",
                     "gemv_bf16_xf32_x4_rows_otile_r6",
                     "gemv_bf16_xf32_x4_rows_otile_r7",
-                    "gemv_bf16_xf32_x4_rows_otile_r8"
-                ]
-            );
-            // Q8G256 decode-copy GEMVs of the Qwen4-35B-A3B HC mixers and their requantizer.
-            add!(
-                "qwen4_gemv_q8g",
-                kernels::QWEN4_GEMV_Q8G_SRC,
-                [
-                    "gemv_q8g_k4_rows_o1_r1",
-                    "gemv_q8g_k4_rows_o1_r2",
-                    "gemv_q8g_k4_rows_o1_r3",
-                    "gemv_q8g_k4_rows_o1_r4",
-                    "gemv_q8g_k4_rows_o1_r5",
-                    "gemv_q8g_k4_rows_o1_r6",
-                    "gemv_q8g_k4_rows_o1_r7",
-                    "gemv_q8g_k4_rows_o1_r8",
-                    "gemv_q8g_rows_g1_o1_r1",
-                    "gemv_q8g_rows_g1_o1_r2",
-                    "gemv_q8g_rows_g1_o1_r3",
-                    "gemv_q8g_rows_g1_o1_r4",
-                    "gemv_q8g_rows_g1_o1_r5",
-                    "gemv_q8g_rows_g1_o1_r6",
-                    "gemv_q8g_rows_g1_o1_r7",
-                    "gemv_q8g_rows_g1_o1_r8",
-                    "gemv_q8g_rows_g1_o2_r1",
-                    "gemv_q8g_rows_g1_o2_r2",
-                    "gemv_q8g_rows_g1_o2_r3",
-                    "gemv_q8g_rows_g1_o2_r4",
-                    "gemv_q8g_rows_g1_o2_r5",
-                    "gemv_q8g_rows_g1_o2_r6",
-                    "gemv_q8g_rows_g1_o2_r7",
-                    "gemv_q8g_rows_g1_o2_r8",
-                    "quantize_bf16_q8g256"
+                    "gemv_bf16_xf32_x4_rows_otile_r8",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r2",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r3",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r4",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r5",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r6",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r7",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r2",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r3",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r4",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r5",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r6",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r7",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r8"
                 ]
             );
             // The lane step's all-rows HC k4 GEMV, on for exact gfx1201 and gfx942 only.
@@ -3353,6 +3568,28 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "moe_route_scatter_top10_f32",
                     "moe_router_softmax_top10_f32_fast",
                     "moe_scatter_fused_k8"
+                ]
+            );
+            // The Qwen4 35B-A3B E256/top-8 router + scatter of a 1..=8-row (verify) window, one launch.
+            add!(
+                "moe_route_scatter_k8_wave",
+                kernels::moe_route_scatter_k8_wave_src(),
+                [
+                    // The module is the wave router text (as a device function), the scatter body and
+                    // the fused entry.
+                    "moe_route_scatter_k8_wave",
+                    "moe_scatter_fused_k8",
+                    "moe_topk_renorm_k8_batched"
+                ]
+            );
+            // Its BF16-recipe twin: the router phase rounds its own logit loads and weight stores.
+            add!(
+                "moe_route_scatter_k8_wave_bf16rt",
+                kernels::moe_route_scatter_k8_wave_bf16rt_src(),
+                [
+                    "moe_route_scatter_k8_wave_bf16rt",
+                    "moe_scatter_fused_k8",
+                    "moe_topk_renorm_k8_batched"
                 ]
             );
             // Glue folds X8a / X8b: scatter + owner tile mask, and the 9..=64-row
@@ -3517,6 +3754,8 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         // One module, a different symbol per launcher: the installed object's
         // index must list every kernel the source defines for the arch (the Q8
         // QSA exports included); `tensor_ops_declares_exactly_the_kernels_its_source_defines`.
+        macro_rules! tensor_ops_gfx11 {
+            ($($extra:literal),*) => {
         add!(
             "tensor_ops",
             crate::tensor_ops::TENSOR_OPS_SRC,
@@ -3617,8 +3856,21 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "indexed_attention_attention_q8_serial",
                 "indexed_attention_cache_append_q8_batched",
                 "indexed_attention_decode_prologue_q8",
+                $($extra),*
             ]
         );
+            };
+        }
+        // The 2048-wide HC read-norm gate (`hyper_norm_gate_k4_outputs_h2048_f32`, the Qwen4 35B
+        // mixer) is compiled for exact gfx1151 only; gfx1100 and the 2560-wide entry are unchanged.
+        match arch {
+            "gfx1151" => {
+                tensor_ops_gfx11!("hyper_norm_gate_k4_outputs_h2048_f32");
+            }
+            _ => {
+                tensor_ops_gfx11!();
+            }
+        }
     }
     if arch == "gfx1201" {
         // Keep the actual Q8 singleton and narrow-row HIP oracle exports.
@@ -3834,6 +4086,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hyper_norm_f32",
                 "hyper_norm_gate_f32",
                 "hyper_norm_gate_k4_outputs_f32",
+                "hyper_norm_gate_k4_outputs_h2048_f32",
                 "hyper_norm_gate_outputs",
                 "hyper_norm_gate_outputs_f32",
                 "hyper_read_f32",
@@ -3952,6 +4205,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hyper_norm_f32",
                 "hyper_norm_gate_f32",
                 "hyper_norm_gate_k4_outputs_f32",
+                "hyper_norm_gate_k4_outputs_h2048_f32",
                 "hyper_norm_gate_outputs",
                 "hyper_norm_gate_outputs_f32",
                 "hyper_read_f32",
@@ -4004,6 +4258,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "scale_f32",
                 "gated_delta_conv_params_bf16_f32_lanes",
                 "gated_delta_step_gate_norm128_q8_lanes",
+                "gated_delta_step_gate_norm128_f32_lanes",
                 "gated_delta_step_gate_norm128_q8_lanes_fuse",
                 "gated_delta_conv_params_bf16_f32_rows_lanes",
                 "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
@@ -4900,11 +5155,56 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::MOE_GATE_UP_UNSCATTER_K8_SRC,
             ["moe_gate_up_unscatter_k8"]
         );
+        let is_gfx1151 = arch == "gfx1151";
         add!(
             "moe_scatter_fused_k8",
-            kernels::moe_scatter_fused_k8_src(arch == "gfx1151"),
+            kernels::moe_scatter_fused_k8_src(is_gfx1151),
             ["moe_scatter_fused_k8"]
         );
+        // The 35B-A3B MTP verify route on exact gfx1151 launches the batched K=8 MoE gate/up
+        // GEMV (gemv.rs `gemv_mq4g256v2_moe_gate_up_k8_indexed_batched`, gfx1151 source twin),
+        // so it compiles before ready, not inside the first verify window.
+        if is_gfx1151 {
+            add!(
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
+                kernels::gemv_mq4g256v2_moe_gate_up_k8_indexed_batched_src(true),
+                [
+                    "gemv_mq4g256v2_moe_gate_up_k2560_rows8_indexed_batched",
+                    "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
+                ]
+            );
+        }
+        // The 35B-A3B verify window's few-row router + scatter on exact gfx1151: every row's wave64
+        // exact router (as a device function) and the scatter in one launch, so it compiles before
+        // ready, not inside the first verify window.
+        if is_gfx1151 {
+            add!(
+                "moe_route_scatter_k8_wave64_exact",
+                kernels::moe_route_scatter_k8_wave64_exact_src(),
+                [
+                    // The module is the wave64 exact router text (as a device function), the scatter
+                    // body and the fused entry.
+                    "moe_route_scatter_k8_wave64_exact",
+                    "moe_scatter_fused_k8"
+                ]
+            );
+            // Its BF16-recipe twin: the router phase rounds its own logit loads and weight stores.
+            add!(
+                "moe_route_scatter_k8_wave64_exact_bf16rt",
+                kernels::moe_route_scatter_k8_wave64_exact_bf16rt_src(),
+                [
+                    "moe_route_scatter_k8_wave64_exact_bf16rt",
+                    "moe_scatter_fused_k8"
+                ]
+            );
+            // The one-row exact router of the BF16 recipe (decode, and the verify window's per-row
+            // fallback): rounds its own logit loads and weight stores.
+            add!(
+                "moe_router_softmax_topk_k8_wave64_exact_bf16rt",
+                kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC,
+                ["moe_router_softmax_topk_k8_wave64_exact_bf16rt"]
+            );
+        }
         if arch == "gfx1201" {
             add!(
                 "moe_scatter_stable_k8",
@@ -4978,6 +5278,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ["gemv_mq4g256v2_moe_gate_up_k8_indexed"]
         );
         add!(
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
+            kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BF16RT_SRC,
+            ["gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt"]
+        );
+        add!(
             "gemv_mq4g256v2_moe_ninepath_d4",
             kernels::GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC,
             ["gemv_mq4g256v2_moe_ninepath_d4"]
@@ -5031,6 +5336,18 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         );
     }
     if arch == "gfx1201" {
+        // Qwen4 35B-A3B one-row decode gate/up at M=1024, K=2048: the same body
+        // as the gfx1100 nolds arm (no LDS x staging, no barrier).
+        add!(
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
+            kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC,
+            ["gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"]
+        );
+        add!(
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+            kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_BF16RT_GFX1201_SRC,
+            ["gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"]
+        );
         // A3B decode norm fold: RMSNorm + FWHT rotate
         // inside the MQ4G256V2 projection GEMV that consumes it.
         add!(
@@ -5196,6 +5513,19 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "moe_router_softmax_topk_k8_wave64",
             kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC,
             ["moe_router_softmax_topk_k8_wave64"]
+        );
+        add!(
+            "moe_router_softmax_topk_k8_wave64_bf16rt",
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_BF16RT_SRC,
+            ["moe_router_softmax_topk_k8_wave64_bf16rt"]
+        );
+        add!(
+            "moe_router_softmax_topk_k8_wave_bf16rt",
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE_BF16RT_SRC,
+            [
+                "moe_router_softmax_topk_k8_wave_bf16rt",
+                "moe_topk_renorm_k8_batched"
+            ]
         );
         add!(
             "qwen35_fa_prep_gfx1201",
@@ -5857,6 +6187,31 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemm_mq3g256v2_residual_wmma_gfx12_bt12_mq5v2",
             kernels::GEMM_MQ3G256V2_RESIDUAL_WMMA_GFX12_BT_SRC,
             ["gemm_mq3g256v2_residual_wmma_gfx12_bt12"]
+        );
+        // DFlash2 ranked draft head (`developer.qwen4_dflash2_rank_head`): the
+        // MQ2 rank projection launches the gfx12 MQ2 residual WMMA GEMM.
+        add!(
+            "gemm_mq2g256v2_residual_wmma_gfx12_mq5v2",
+            kernels::GEMM_MQ2G256V2_RESIDUAL_WMMA_GFX12_SRC,
+            [
+                "gemm_mq2g256v2_residual_wmma_gfx12",
+                "gemm_mq2g256v2_residual_wmma_gfx12_ldsstage",
+            ]
+        );
+        add!(
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt4_mq5v2",
+            kernels::GEMM_MQ2G256V2_RESIDUAL_WMMA_GFX12_BT_SRC,
+            ["gemm_mq2g256v2_residual_wmma_gfx12_bt4"]
+        );
+        add!(
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt8_mq5v2",
+            kernels::GEMM_MQ2G256V2_RESIDUAL_WMMA_GFX12_BT_SRC,
+            ["gemm_mq2g256v2_residual_wmma_gfx12_bt8"]
+        );
+        add!(
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt12_mq5v2",
+            kernels::GEMM_MQ2G256V2_RESIDUAL_WMMA_GFX12_BT_SRC,
+            ["gemm_mq2g256v2_residual_wmma_gfx12_bt12"]
         );
         // Discovery batch R7 (cell R7, hold frj-disc-r7-v2-01, mq4r A3B):
         // `Gpu::gemm_hfq4g256_moe_grouped_wmma*` picks the gfx12 module on
@@ -7253,6 +7608,7 @@ const QSA_LANES_TU_SYMBOLS: &[&str] = &[
     "hyper_norm_f32",
     "hyper_norm_gate_f32",
     "hyper_norm_gate_k4_outputs_f32",
+    "hyper_norm_gate_k4_outputs_h2048_f32",
     "hyper_norm_gate_outputs",
     "hyper_norm_gate_outputs_f32",
     "hyper_read_f32",
@@ -8897,6 +9253,8 @@ pub fn route_entries_sealed(
     default_flags.deepseek4_attn_topk_direct = input.flags.deepseek4_attn_topk_direct;
     default_flags.deepseek4_wo_q8_wmma = input.flags.deepseek4_wo_q8_wmma;
     default_flags.no_device_compiler = input.flags.no_device_compiler;
+    // Qwen4 lane commit fill (HIPF-500): a Qwen4 lane prepare choice, no kernel of a closed route.
+    default_flags.qwen4_lane_commit_fill = input.flags.qwen4_lane_commit_fill;
     if format!("{:?}", input.flags) != format!("{default_flags:?}") {
         return refuse(format!("non-default feature flags on {}", input.arch));
     }
@@ -10764,6 +11122,128 @@ mod tests {
         assert!(!gfx1151
             .iter()
             .any(|e| e.module == "qwen4_slab_union_plan_gfx1100"));
+    }
+
+    /// The batched K=8 MoE gate/up GEMV of the 35B-A3B MTP verify route is inventoried on exact
+    /// gfx1151 with the gfx1151 source twin, so it compiles before ready, not in the first verify
+    /// window; the other arches' default inventories stay as they were.
+    #[test]
+    fn gfx1151_inventories_the_batched_k8_gate_up_gemv_with_its_source_twin() {
+        const MODULE: &str = "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched";
+        let gfx1151 = entries("gfx1151", "").unwrap();
+        let matches: Vec<_> = gfx1151.iter().filter(|e| e.module == MODULE).collect();
+        assert_eq!(matches.len(), 1, "registered exactly once on gfx1151");
+        assert_eq!(
+            matches[0].source,
+            kernels::gemv_mq4g256v2_moe_gate_up_k8_indexed_batched_src(true)
+        );
+        assert_eq!(
+            matches[0].symbols,
+            [
+                "gemv_mq4g256v2_moe_gate_up_k2560_rows8_indexed_batched",
+                MODULE
+            ]
+        );
+        for arch in ["gfx1100", "gfx1201"] {
+            assert!(
+                !entries(arch, "")
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.module == MODULE),
+                "{arch}"
+            );
+        }
+    }
+
+    /// The exact-gfx1151 verify window's fused wave64 router + scatter is inventoried on gfx1151
+    /// only, and its source is the shipped wave64 exact router with exactly two edits (the kernel
+    /// header became a device function, the lane index became wave-relative) followed by the
+    /// scatter and the fused entry: undoing the two edits gives the shipped router text back as the
+    /// module's prefix, so the router bytes are the incumbent's by construction.
+    #[test]
+    fn gfx1151_inventories_the_wave64_exact_route_scatter_over_the_incumbent_router_text() {
+        const MODULE: &str = "moe_route_scatter_k8_wave64_exact";
+        let fused = kernels::moe_route_scatter_k8_wave64_exact_src();
+        let gfx1151 = entries("gfx1151", "").unwrap();
+        let matches: Vec<_> = gfx1151.iter().filter(|e| e.module == MODULE).collect();
+        assert_eq!(matches.len(), 1, "registered exactly once on gfx1151");
+        assert_eq!(matches[0].source, fused);
+        assert_eq!(matches[0].symbols, [MODULE, "moe_scatter_fused_k8"]);
+        let restored = fused
+            .replacen(
+                "__device__ __forceinline__ void moe_router_k8_wave64_exact_body(\n",
+                "extern \"C\" __launch_bounds__(64, 4)\n__global__ void HIPFIRE_ROUTER_EXACT_KERNEL(\n",
+                1,
+            )
+            .replacen(
+                "const int lane = threadIdx.x & 63;",
+                "const int lane = threadIdx.x;",
+                1,
+            );
+        assert!(restored.starts_with(kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC));
+        assert!(fused.contains("// HIPFIRE_COMPILER_FLAGS: -mwavefrontsize64\n"));
+        assert!(fused.contains(kernels::QWEN4_MOE_SCATTER_FUSED_K8_SRC));
+        for arch in ["gfx1100", "gfx1201"] {
+            assert!(
+                !entries(arch, "")
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.module == MODULE),
+                "{arch}"
+            );
+        }
+    }
+
+    /// The exact-gfx1151 BF16-recipe router twins are the plain sources behind exactly their
+    /// macro / rename prelude (so the router body text is the incumbent's and only the two
+    /// storage-boundary rounds are new), inventoried on gfx1151 only.
+    #[test]
+    fn gfx1151_inventories_the_wave64_exact_bf16rt_twins_as_prelude_over_the_plain_sources() {
+        const ROUTER: &str = "moe_router_softmax_topk_k8_wave64_exact_bf16rt";
+        const FUSED: &str = "moe_route_scatter_k8_wave64_exact_bf16rt";
+        assert_eq!(
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC.strip_prefix(
+                "#define ROUTER_EXACT_BF16RT 1\n#define HIPFIRE_ROUTER_EXACT_KERNEL moe_router_softmax_topk_k8_wave64_exact_bf16rt\n"
+            ),
+            Some(kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC)
+        );
+        assert_eq!(
+            kernels::moe_route_scatter_k8_wave64_exact_bf16rt_src().strip_prefix(
+                "#define ROUTER_EXACT_BF16RT 1\n#define moe_route_scatter_k8_wave64_exact moe_route_scatter_k8_wave64_exact_bf16rt\n"
+            ),
+            Some(kernels::moe_route_scatter_k8_wave64_exact_src())
+        );
+        let gfx1151 = entries("gfx1151", "").unwrap();
+        for (module, symbols, source) in [
+            (
+                ROUTER,
+                vec![ROUTER],
+                kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC,
+            ),
+            (
+                FUSED,
+                vec![FUSED, "moe_scatter_fused_k8"],
+                kernels::moe_route_scatter_k8_wave64_exact_bf16rt_src(),
+            ),
+        ] {
+            let matches: Vec<_> = gfx1151.iter().filter(|e| e.module == module).collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "{module} registered exactly once on gfx1151"
+            );
+            assert_eq!(matches[0].source, source);
+            assert_eq!(matches[0].symbols, symbols);
+            for arch in ["gfx1100", "gfx1201"] {
+                assert!(
+                    !entries(arch, "")
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.module == module),
+                    "{module} on {arch}"
+                );
+            }
+        }
     }
 
     /// The gfx1100 header checker is the gfx1201 source with exactly its arch guard removed and
@@ -12651,6 +13131,55 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The Qwen4 35B one-row gate/up arm that drops the per-wave LDS x stage (gfx1201).
+        const GATE_UP_NOLDS_ADDED_MODULES: [&str; 1] =
+            ["gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"];
+        for module in GATE_UP_NOLDS_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing gate/up nolds module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
+        // The Qwen4 35B HC write + next read norm at hidden 2048.
+        const HC_WRITE_NORM_H2048_ADDED_MODULES: [&str; 1] = ["qwen4_hyper_write_norm_h2048"];
+        for module in HC_WRITE_NORM_H2048_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing HC write-norm h2048 module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
+        // The Qwen4 35B BF16-recipe producer fusions: the wave64 / wave-per-row routers and the
+        // routed gate/up GEMV that round their own BF16 storage boundaries.
+        const BF16RT_PRODUCER_ADDED_MODULES: [&str; 4] = [
+            "moe_router_softmax_topk_k8_wave64_bf16rt",
+            "moe_router_softmax_topk_k8_wave_bf16rt",
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+        ];
+        for module in BF16RT_PRODUCER_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing bf16rt producer module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         // The Qwen4 35B QSA prefill inside the selection budget: fp8 Q pack + output gate.
         const QSA_DENSE_FA_ADDED_MODULES: [&str; 1] = ["qsa_dense_fa_gfx1201"];
         for module in QSA_DENSE_FA_ADDED_MODULES {
@@ -13066,6 +13595,23 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The 35B-A3B verify window's E256/top-8 router + scatter in one launch (exact gfx1201).
+        const VERIFY_ROUTE_SCATTER_ADDED_MODULES: [&str; 2] = [
+            "moe_route_scatter_k8_wave",
+            "moe_route_scatter_k8_wave_bf16rt",
+        ];
+        for module in VERIFY_ROUTE_SCATTER_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing verify route + scatter module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         // The all-rows HC k4 GEMV, on for exact gfx1201 and gfx942 only.
         const LANE_HC_ALLROWS_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_bf16_xf32_lane_allrows"];
         for module in LANE_HC_ALLROWS_ADDED_MODULES {
@@ -13371,6 +13917,15 @@ mod tests {
         const Q8G_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_q8g"];
         // The K=2048 draft-head top-8 re-score (shares the MQ6G256V2 source family).
         const TOPK8_K2048_ADDED_MODULES: [&str; 1] = ["topk8_rescore_mq6g256v2_k2048"];
+        // The DFlash2 ranked draft head (`developer.qwen4_dflash2_rank_head`): its
+        // kernels and the gfx12 MQ2 residual WMMA GEMM that ranks the vocabulary.
+        const RANK_HEAD_ADDED_MODULES: [&str; 5] = [
+            "dflash2_rank_head",
+            "gemm_mq2g256v2_residual_wmma_gfx12_mq5v2",
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt4_mq5v2",
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt8_mq5v2",
+            "gemm_mq2g256v2_residual_wmma_gfx12_bt12_mq5v2",
+        ];
         // The fp8 split-K QSA decode attention of the 35B-A3B shape (selected at
         // the first decode step, so it must compile before ready).
         const QSA_SPLITK_FP8_ADDED_MODULES: [&str; 1] = ["qsa_decode_splitk"];
@@ -13381,6 +13936,7 @@ mod tests {
         for module in Q8G_ADDED_MODULES
             .iter()
             .chain(&TOPK8_K2048_ADDED_MODULES)
+            .chain(&RANK_HEAD_ADDED_MODULES)
             .chain(&QSA_SPLITK_FP8_ADDED_MODULES)
             .chain(&EP_A8_CHAIN_ADDED_MODULES)
         {
@@ -13415,6 +13971,9 @@ mod tests {
                 + MOE_FRONT_ADDED_MODULES.len()
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()
+                + GATE_UP_NOLDS_ADDED_MODULES.len()
+                + BF16RT_PRODUCER_ADDED_MODULES.len()
+                + HC_WRITE_NORM_H2048_ADDED_MODULES.len()
                 + QSA_DENSE_FA_ADDED_MODULES.len()
                 + QSA_LONG_ADDED_MODULES.len()
                 + HD64_FLASH_TILE_ADDED_MODULES.len()
@@ -13437,6 +13996,7 @@ mod tests {
                 + F1_PLANAR_ADDED_MODULES.len()
                 + MOE_EPILOGUE_FUSE_ADDED_MODULES.len()
                 + HCFUSE_ADDED_MODULES.len()
+                + VERIFY_ROUTE_SCATTER_ADDED_MODULES.len()
                 + LANE_HC_ALLROWS_ADDED_MODULES.len()
                 + BF16_ALLROWS_ADDED_MODULES.len()
                 + MOE_DOWN_DNI_ADDED_MODULES.len()
@@ -13458,6 +14018,7 @@ mod tests {
                 + BF16_DEC35_ADDED_MODULES.len()
                 + Q8G_ADDED_MODULES.len()
                 + TOPK8_K2048_ADDED_MODULES.len()
+                + RANK_HEAD_ADDED_MODULES.len()
                 + QSA_SPLITK_FP8_ADDED_MODULES.len()
                 + EP_A8_CHAIN_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
@@ -13791,6 +14352,9 @@ mod tests {
         match arch {
             "gfx1100" | "gfx1151" => {
                 defined.insert("__GFX11__".to_owned());
+                if arch == "gfx1151" {
+                    defined.insert("__gfx1151__".to_owned());
+                }
             }
             "gfx1201" => {
                 defined.insert("__GFX12__".to_owned());
@@ -14095,7 +14659,12 @@ mod tests {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect();
-            assert_eq!(registered, current, "{arch}");
+            // Exact gfx1151 also indexes the 2048-wide HC read-norm gate; gfx1100 does not.
+            let mut expected = current.clone();
+            if arch == "gfx1151" {
+                expected.insert("hyper_norm_gate_k4_outputs_h2048_f32".to_owned());
+            }
+            assert_eq!(registered, expected, "{arch}");
         }
     }
 
@@ -14148,6 +14717,11 @@ mod tests {
             assert_eq!(has("gfx1151", symbol), gfx11, "gfx1151 {symbol}");
             assert_eq!(has("gfx1201", symbol), gfx12, "gfx1201 {symbol}");
         }
+        // The 2048-wide HC read-norm gate is the one gfx12 export exact gfx1151 also compiles.
+        let h2048 = "hyper_norm_gate_k4_outputs_h2048_f32";
+        assert!(!has("gfx1100", h2048), "gfx1100 {h2048}");
+        assert!(has("gfx1151", h2048), "gfx1151 {h2048}");
+        assert!(has("gfx1201", h2048), "gfx1201 {h2048}");
         // gfx942 compiles no Q8 KV (and the registry packages no `tensor_ops` there).
         assert!(!has("gfx942", "indexed_attention_decode_prologue_q8"));
         for arch in ["gfx906", "gfx942"] {
@@ -15329,6 +15903,7 @@ mod tests {
                 [
                     "gated_delta_conv_params_bf16_f32_lanes",
                     "gated_delta_step_gate_norm128_q8_lanes",
+                    "gated_delta_step_gate_norm128_f32_lanes",
                     "gated_delta_conv_params_bf16_f32_rows_lanes",
                     "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
                     "gated_delta_gate_bf16_f32_rows_lanes"
@@ -15346,6 +15921,7 @@ mod tests {
                     "gated_delta_conv_params_bf16_f32_lanes",
                     "gated_delta_conv_params_bf16_f32_rows_lanes",
                     "gated_delta_gate_bf16_f32_rows_lanes",
+                    "gated_delta_step_gate_norm128_f32_lanes",
                     "gated_delta_step_gate_norm128_q8_lanes",
                     "gated_delta_step_gate_norm128_q8_lanes_fuse",
                     "gated_delta_step_halves_state128_persistent256_capture_q8_lanes"
@@ -16116,6 +16692,8 @@ extern "C" __global__ void NAMED(int* p) {}
                 flags.deepseek4_wo_q8_wmma = Some(false);
                 // A compiler-free archive serves the same closed route from its pack.
                 flags.no_device_compiler = true;
+                // HIPF-500: the Qwen4 lane commit fill selects no kernel of the route.
+                flags.qwen4_lane_commit_fill = false;
             }
             let mut input = RouteKernelInput {
                 arch: "gfx1201",

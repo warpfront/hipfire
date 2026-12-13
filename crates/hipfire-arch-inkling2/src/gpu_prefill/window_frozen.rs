@@ -939,6 +939,8 @@ fn body(
             frozen: None,
             taps: None,
             win: Some(&wctx),
+            lanes: None,
+            device_head: None,
         };
         let mut g = Gs::Frozen(gs);
         visit_body(

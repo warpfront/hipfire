@@ -163,6 +163,52 @@ pub struct DflashConfig {
     /// (`dflash_config.target_streams_per_layer`, default 1). A multi-stream
     /// residual target (e.g. Raon's 4 mHC streams) contributes every stream.
     pub target_streams_per_layer: usize,
+    /// Draft block attention hides keys after the query: the artifact sets
+    /// `is_causal: true` (RadixArk's Qwen4-35B-A3B draft). Absent or false
+    /// keeps the bidirectional block every earlier DFlash draft runs.
+    pub causal: bool,
+}
+
+/// Attention dispatch route selected for one DFlash draft layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DraftAttentionRoute {
+    /// Windowed sliding-window attention (`attention_dflash_sliding_f32`).
+    Sliding { causal: bool },
+    /// Non-causal full-attention family (`AttnFullF32`).
+    Full,
+}
+
+impl DflashConfig {
+    /// Validate load-time attention route invariants for a causal draft.
+    ///
+    /// A causal draft (`is_causal: true`) runs only when every layer uses the
+    /// windowed sliding-window kernel (`declared_window.is_some()` and
+    /// `all_layers_sliding`). The full-attention family has no causal block mask.
+    pub fn validate_causal_route(&self) -> Result<(), String> {
+        if self.causal && !(self.declared_window.is_some() && self.all_layers_sliding) {
+            return Err(
+                "DFlash draft: a causal draft runs only on the windowed sliding route".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Select the attention route for one layer, refusing full attention when
+    /// `self.causal` is true.
+    pub(crate) fn select_attention_route(
+        &self,
+        is_swa_layer: bool,
+    ) -> Result<DraftAttentionRoute, String> {
+        if is_swa_layer {
+            Ok(DraftAttentionRoute::Sliding {
+                causal: self.causal,
+            })
+        } else if self.causal {
+            Err("DFlash draft: a causal draft runs only on the windowed sliding route".into())
+        } else {
+            Ok(DraftAttentionRoute::Full)
+        }
+    }
 }
 
 impl DflashConfig {
@@ -321,6 +367,12 @@ impl DflashConfig {
         let target_streams_per_layer = dflash_u64("target_streams_per_layer")
             .filter(|&s| s >= 1)
             .unwrap_or(1);
+        let causal = meta
+            .get("config")
+            .and_then(|c| c.get("is_causal"))
+            .and_then(|v| v.as_bool())
+            .or_else(|| df.get("is_causal").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
 
         Some(DflashConfig {
             n_layers,
@@ -343,6 +395,7 @@ impl DflashConfig {
             selector_rank,
             selector_top_k,
             target_streams_per_layer,
+            causal,
         })
     }
 }
@@ -4341,44 +4394,51 @@ fn draft_forward_based_inner(
         // Split drafts: SWA layers sliding, last full stays full.
         // All-sliding DFlash2: every layer sliding with same W.
         let is_swa_layer = windowed && (is_all_sliding_windowed || !is_full_layer);
-        if is_swa_layer {
-            // Faithful non-causal SWA: window= swa_w, ctx_span= span
-            gpu.attention_dflash_sliding_f32(
-                &scratch.q,
-                k_cat_l,
-                v_cat_l,
-                &scratch.attn_out,
-                b,
-                span + b,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                hd,
-                span,
-                swa_w,
-            )?;
-        } else {
-            use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
-            let ctx = DispatchCtx::new(gpu);
-            let family = attention_family();
-            family
-                .run_full_attention(
-                    &ctx,
-                    gpu,
-                    &FullAttnParams {
-                        key: KernelKey::AttnFullF32,
-                        q: &scratch.q,
-                        k: k_cat_l,
-                        v: v_cat_l,
-                        out: &scratch.attn_out,
-                        n: b,
-                        seq_len: span + b,
-                        n_heads: cfg.n_heads,
-                        n_kv_heads: cfg.n_kv_heads,
-                        head_dim: hd,
-                    },
-                )
-                .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
-        };
+        match cfg
+            .select_attention_route(is_swa_layer)
+            .map_err(|msg| hip_bridge::HipError::new(0, &msg))?
+        {
+            DraftAttentionRoute::Sliding { causal } => {
+                // Faithful SWA: window= swa_w, ctx_span= span (causal per the draft)
+                gpu.attention_dflash_sliding_f32(
+                    &scratch.q,
+                    k_cat_l,
+                    v_cat_l,
+                    &scratch.attn_out,
+                    b,
+                    span + b,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    hd,
+                    span,
+                    swa_w,
+                    causal,
+                )?;
+            }
+            DraftAttentionRoute::Full => {
+                use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
+                let ctx = DispatchCtx::new(gpu);
+                let family = attention_family();
+                family
+                    .run_full_attention(
+                        &ctx,
+                        gpu,
+                        &FullAttnParams {
+                            key: KernelKey::AttnFullF32,
+                            q: &scratch.q,
+                            k: k_cat_l,
+                            v: v_cat_l,
+                            out: &scratch.attn_out,
+                            n: b,
+                            seq_len: span + b,
+                            n_heads: cfg.n_heads,
+                            n_kv_heads: cfg.n_kv_heads,
+                            head_dim: hd,
+                        },
+                    )
+                    .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
+            }
+        }
         if let Some(t) = t2 {
             gpu.hip.device_synchronize()?;
             us_attn_kernel += t.elapsed().as_micros();
@@ -4901,6 +4961,7 @@ mod block_policy_tests {
             selector_rank: Some(256),
             selector_top_k: Some(16),
             target_streams_per_layer: 1,
+            causal: false,
         };
         assert_eq!(cfg.runtime_block_size(DFLASH_BLOCK_UNBATCHED), 16);
         assert_eq!(cfg.runtime_block_size(8), 8);
@@ -4949,6 +5010,64 @@ mod block_policy_tests {
         assert_eq!(cfg.target_streams_per_layer, 1);
         assert_eq!(cfg.feature_width(), cfg.num_extract() * cfg.hidden);
     }
+
+    #[test]
+    fn causal_reads_is_causal_and_defaults_off() {
+        let parse = |meta: serde_json::Value| DflashConfig::from_metadata(&meta).unwrap().causal;
+        assert!(parse(meta_with(json!({"is_causal": true}))));
+        let mut nested = meta_with(json!({}));
+        nested["config"] = json!({"is_causal": true});
+        assert!(parse(nested));
+        // JSON null in config.is_causal falls back to dflash.is_causal.
+        let mut null_cfg = meta_with(json!({"is_causal": true}));
+        null_cfg["config"] = json!({"is_causal": null});
+        assert!(parse(null_cfg));
+        // Explicit boolean false in config.is_causal takes precedence over dflash.is_causal.
+        let mut false_cfg = meta_with(json!({"is_causal": true}));
+        false_cfg["config"] = json!({"is_causal": false});
+        assert!(!parse(false_cfg));
+        assert!(!parse(meta_with(json!({"is_causal": false}))));
+        assert!(!parse(meta_with(json!({}))));
+    }
+
+    #[test]
+    fn causal_route_validation_and_layer_selection() {
+        let mut cfg = DflashConfig::from_metadata(&meta_with(json!({
+            "is_causal": true,
+            "use_sliding_window": true,
+            "sliding_window": 2048,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+        })))
+        .unwrap();
+        assert!(cfg.causal);
+        assert!(cfg.validate_causal_route().is_ok());
+        assert_eq!(
+            cfg.select_attention_route(true),
+            Ok(DraftAttentionRoute::Sliding { causal: true })
+        );
+        assert!(cfg.select_attention_route(false).is_err());
+
+        // Split draft (not all_layers_sliding): refused at load.
+        cfg.all_layers_sliding = false;
+        assert!(cfg.validate_causal_route().is_err());
+
+        // Non-windowed draft (declared_window = None): refused at load.
+        cfg.all_layers_sliding = true;
+        cfg.declared_window = None;
+        assert!(cfg.validate_causal_route().is_err());
+
+        // Non-causal draft: both full and sliding routes are admitted.
+        cfg.causal = false;
+        assert!(cfg.validate_causal_route().is_ok());
+        assert_eq!(
+            cfg.select_attention_route(true),
+            Ok(DraftAttentionRoute::Sliding { causal: false })
+        );
+        assert_eq!(
+            cfg.select_attention_route(false),
+            Ok(DraftAttentionRoute::Full)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4978,6 +5097,7 @@ mod construction_tests {
             selector_rank: Some(8),
             selector_top_k: Some(2),
             target_streams_per_layer: 1,
+            causal: false,
         }
     }
 
@@ -6006,6 +6126,32 @@ pub struct SelectorReadback {
     pub rank: usize,
 }
 
+/// Where a selector walk's per-row raw top-K comes from.
+pub enum SelectorLogits<'a> {
+    /// The dense logits of the rows, each `weights.selector_logit_vocab()` wide: the readback
+    /// runs `topk_values_batched_f32` over them.
+    Dense(&'a GpuTensor),
+    /// A ranked head already enqueued the rows' top-K into `scratch.topk_ids` /
+    /// `scratch.topk_vals` (`[rows, K]`, [`rdna_compute::rank_head`]). A row it could not
+    /// certify carries `-1` in its first id; if the readback finds one, the closure produces the
+    /// dense logits of the window, the same top-K primitive runs over them and the ids and
+    /// values are read again: the walk then sees exactly what the dense head gives.
+    Ranked(&'a mut dyn FnMut(&mut Gpu) -> HipResult<GpuTensor>),
+}
+
+/// Windows whose selector input came from a ranked head, and how many of them needed the dense
+/// head after all (a row the ranked head could not certify).
+static RANKED_WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RANKED_DENSE_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(ranked windows, dense fallbacks)` since the process started ([`SelectorLogits::Ranked`]).
+pub fn ranked_head_counts() -> (u64, u64) {
+    (
+        RANKED_WINDOWS.load(std::sync::atomic::Ordering::Relaxed),
+        RANKED_DENSE_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// The device half of a selector walk: the hidden projection GEMM and the raw
 /// top-K over `rows` rows of `logits` (each `weights.selector_logit_vocab()`
 /// wide), read back with one wait. Scoring is the caller's
@@ -6017,6 +6163,25 @@ pub fn selector_readback_device(
     scratch: &DflashScratch,
     hidden: &GpuTensor,
     logits: &GpuTensor,
+    rows: usize,
+) -> HipResult<SelectorReadback> {
+    selector_readback_with(
+        gpu,
+        weights,
+        scratch,
+        hidden,
+        SelectorLogits::Dense(logits),
+        rows,
+    )
+}
+
+/// [`selector_readback_device`] over any [`SelectorLogits`] source.
+pub fn selector_readback_with(
+    gpu: &mut Gpu,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden: &GpuTensor,
+    logits: SelectorLogits<'_>,
     rows: usize,
 ) -> HipResult<SelectorReadback> {
     if rows == 0 {
@@ -6037,8 +6202,10 @@ pub fn selector_readback_device(
     if hidden.buf.size() < rows * 4 {
         return Err(hip_bridge::HipError::new(0, "hidden buffer too small"));
     }
-    if logits.buf.size() < rows * vocab * 4 {
-        return Err(hip_bridge::HipError::new(0, "logits buffer too small"));
+    if let SelectorLogits::Dense(logits) = &logits {
+        if logits.buf.size() < rows * vocab * 4 {
+            return Err(hip_bridge::HipError::new(0, "logits buffer too small"));
+        }
     }
     // Project hidden -> rank, then the raw GPU top-K; all three readbacks (projection, ids,
     // values) are enqueued behind both kernels on the decode stream and read with one wait.
@@ -6059,7 +6226,13 @@ pub fn selector_readback_device(
         let _marker = "topk_values_batched_f32";
         let _ = _marker;
     }
-    gpu.topk_values_batched_f32(logits, &ids_slice, &vals_slice, vocab, k, rows)?;
+    let mut dense = match logits {
+        SelectorLogits::Dense(logits) => {
+            gpu.topk_values_batched_f32(logits, &ids_slice, &vals_slice, vocab, k, rows)?;
+            None
+        }
+        SelectorLogits::Ranked(dense) => Some(dense),
+    };
     let mut host_proj = vec![0f32; rows * rank];
     let mut ids_bytes = vec![0u8; rows * k * 4];
     let mut vals_bytes = vec![0u8; rows * k * 4];
@@ -6068,6 +6241,30 @@ pub fn selector_readback_device(
         (&ids_slice.buf, &mut ids_bytes[..]),
         (&vals_slice.buf, &mut vals_bytes[..]),
     ])?;
+    if let Some(dense) = dense.as_mut() {
+        RANKED_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let marked = (0..rows).any(|row| {
+            let at = row * k * 4;
+            i32::from_ne_bytes([
+                ids_bytes[at],
+                ids_bytes[at + 1],
+                ids_bytes[at + 2],
+                ids_bytes[at + 3],
+            ]) == -1
+        });
+        if marked {
+            RANKED_DENSE_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let logits = dense(gpu)?;
+            if logits.buf.size() < rows * vocab * 4 {
+                return Err(hip_bridge::HipError::new(0, "logits buffer too small"));
+            }
+            gpu.topk_values_batched_f32(&logits, &ids_slice, &vals_slice, vocab, k, rows)?;
+            gpu.dtoh_stream_ordered_batch(&mut [
+                (&ids_slice.buf, &mut ids_bytes[..]),
+                (&vals_slice.buf, &mut vals_bytes[..]),
+            ])?;
+        }
+    }
     let (ids, unaries) = decode_top(&ids_bytes, &vals_bytes);
     Ok(SelectorReadback {
         projection: host_proj,
@@ -6130,12 +6327,45 @@ pub fn propose_candidates_device_penalized_traced(
     ready: &mut impl FnMut(&mut Gpu) -> HipResult<()>,
     trace: Option<&mut SelectorTrace>,
 ) -> HipResult<DflashCandidateProposal> {
+    propose_candidates_selector_traced(
+        gpu,
+        weights,
+        scratch,
+        hidden,
+        SelectorLogits::Dense(logits),
+        rows,
+        anchor,
+        temperature,
+        uniforms,
+        penalty,
+        ready,
+        trace,
+    )
+}
+
+/// [`propose_candidates_device_penalized_traced`] over any [`SelectorLogits`] source: the
+/// selector walk is the same, only where the raw top-K comes from differs.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_candidates_selector_traced(
+    gpu: &mut Gpu,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden: &GpuTensor,
+    logits: SelectorLogits<'_>,
+    rows: usize,
+    anchor: u32,
+    temperature: f32,
+    uniforms: Option<&[f32]>,
+    penalty: Option<&mut SelectorPenalty<'_>>,
+    ready: &mut impl FnMut(&mut Gpu) -> HipResult<()>,
+    trace: Option<&mut SelectorTrace>,
+) -> HipResult<DflashCandidateProposal> {
     let SelectorReadback {
         projection: host_proj,
         ids: top_ids,
         unaries: top_vals,
         ..
-    } = selector_readback_device(gpu, weights, scratch, hidden, logits, rows)?;
+    } = selector_readback_with(gpu, weights, scratch, hidden, logits, rows)?;
     ready(gpu)?;
     let mut captured = trace.is_some().then(Vec::new);
     let proposal = propose_candidates_from_rows_penalized(

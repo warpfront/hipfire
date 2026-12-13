@@ -59,9 +59,14 @@
 //! rotates nothing. `--bench ITERS` (implies `--fuse`; run it as a timing job): wall time per
 //! Core + rotation of the incumbent chain against the fused launch, then exit.
 //!
+//! `--f32`: every lane holds an F32 state slot (`48 x 128 x 128` F32) instead of the Q8 one: the
+//! candidate is `gated_delta_step_gate_norm128_f32_lanes` (exact gfx1151 only), the reference the
+//! singleton `gated_delta_step_gate_norm128_gfx1151`. The F32 kernels take no frame, so the
+//! `wrong_q8_frame` control is skipped; `--fuse` / `--bench` are Q8 only.
+//!
 //! `cargo run --release -p rdna-compute --features lab --example gdn_lanes_oracle --
 //!    [--out DIR] [--steps S] [--lanes 1,2,3,4,8] [--seed U64] [--skip-controls] [--fuse]
-//!    [--bench ITERS]`
+//!    [--bench ITERS] [--f32]`
 //!
 //! Prints one line per case / control / probe, a final `gdn_lanes_oracle:
 //! PASS|FAIL` line and a JSON summary (stdout, and `DIR/summary.json` with
@@ -86,6 +91,30 @@ const VALUE: usize = NV * HD;
 const QKV: usize = 2 * QK + VALUE;
 const RING: usize = 3;
 const STATE_BYTES: usize = NV * HD * (HD + 4);
+/// Bytes of one F32 state slot (`--f32`).
+const STATE_BYTES_F32: usize = NV * HD * HD * 4;
+/// `--f32`: the lanes hold F32 state slots (set once, before any case).
+static F32_STATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn f32_state() -> bool {
+    F32_STATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn state_format() -> GdnStateFormat {
+    if f32_state() {
+        GdnStateFormat::F32
+    } else {
+        GdnStateFormat::Q8
+    }
+}
+
+fn state_bytes() -> usize {
+    if f32_state() {
+        STATE_BYTES_F32
+    } else {
+        STATE_BYTES
+    }
+}
 /// Guard elements around every F32 buffer (1 KiB), bytes around raw ones.
 const GUARD_F32: usize = 256;
 const GUARD_RAW: usize = 1024;
@@ -334,14 +363,19 @@ struct LaneHost {
 
 fn make_lane_host(rng: &mut Rng, base_pos: usize, steps: usize) -> LaneHost {
     let ring = f32s(rng, RING * QKV, 1.0);
-    let mut state = Vec::with_capacity(STATE_BYTES);
-    for _ in 0..NV * HD * HD {
-        state.push(((rng.next() % 255) as i32 - 127) as i8 as u8);
-    }
-    for _ in 0..NV * HD {
-        state.extend_from_slice(&(0.001 + rng.unit() * 0.02).to_le_bytes());
-    }
-    assert_eq!(state.len(), STATE_BYTES);
+    let state = if f32_state() {
+        f32_bytes(&f32s(rng, NV * HD * HD, 0.1))
+    } else {
+        let mut state = Vec::with_capacity(STATE_BYTES);
+        for _ in 0..NV * HD * HD {
+            state.push(((rng.next() % 255) as i32 - 127) as i8 as u8);
+        }
+        for _ in 0..NV * HD {
+            state.extend_from_slice(&(0.001 + rng.unit() * 0.02).to_le_bytes());
+        }
+        state
+    };
+    assert_eq!(state.len(), state_bytes());
     LaneHost {
         ring,
         state,
@@ -505,7 +539,14 @@ impl LaneViews {
             out: arm.out.view(row * VALUE, VALUE),
             rot: arm.rot.view(row * VALUE, VALUE),
             ring: arm.ring[lane].view(0, RING * QKV),
-            state: arm.state[lane].view(0, STATE_BYTES),
+            state: {
+                let mut t = arm.state[lane].view(0, state_bytes());
+                if f32_state() {
+                    t.dtype = DType::F32;
+                    t.shape = vec![NV * HD * HD];
+                }
+                t
+            },
         }
     }
 }
@@ -541,7 +582,7 @@ fn make_lane<'a>(v: &'a LaneViews, w: &'a Weights, position: usize) -> GdnCoreLa
             gate: &v.gate,
             beta: &v.beta,
             state: &v.state,
-            format: GdnStateFormat::Q8,
+            format: state_format(),
             residual: None,
             output: &v.rec,
             key_heads: NK,
@@ -1190,6 +1231,8 @@ struct Cli {
     /// `--bench ITERS`: time the incumbent chain against the fused launch (implies `--fuse`),
     /// then exit.
     bench: Option<usize>,
+    /// `--f32`: F32 state slots (exact gfx1151).
+    f32: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -1201,6 +1244,7 @@ fn parse_cli() -> Cli {
         controls: true,
         fuse: false,
         bench: None,
+        f32: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -1231,6 +1275,7 @@ fn parse_cli() -> Cli {
             }
             "--skip-controls" => cli.controls = false,
             "--fuse" => cli.fuse = true,
+            "--f32" => cli.f32 = true,
             "--bench" => {
                 cli.bench = Some(
                     value("--bench")
@@ -1254,7 +1299,7 @@ fn usage(msg: &str) -> ! {
         eprintln!("gdn_lanes_oracle: {msg}");
     }
     eprintln!(
-        "usage: gdn_lanes_oracle [--out DIR] [--steps S=4] [--lanes 1,2,3,4,8] [--seed U64] [--skip-controls] [--fuse]"
+        "usage: gdn_lanes_oracle [--out DIR] [--steps S=4] [--lanes 1,2,3,4,8] [--seed U64] [--skip-controls] [--fuse] [--f32]"
     );
     std::process::exit(if msg.is_empty() { 0 } else { 2 });
 }
@@ -1468,9 +1513,23 @@ fn main() {
         // The fused launch's arrival counters are zeroed once, outside every counted launch.
         rdna_compute::tensor_ops::ensure_gdn_pair_counters(&mut gpu).expect("counters");
     }
+    if cli.f32 {
+        if cli.fuse || !gpu.arch_caps.is_gfx1151() {
+            eprintln!(
+                "gdn_lanes_oracle: --f32 needs exact gfx1151 and no --fuse / --bench (have {})",
+                gpu.arch
+            );
+            std::process::exit(2);
+        }
+        F32_STATE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     println!(
-        "arch={} lanes_default_enabled={} steps={} seed={:#x}",
-        gpu.arch, default_enabled, cli.steps, cli.seed
+        "arch={} lanes_default_enabled={} steps={} seed={:#x} state={:?}",
+        gpu.arch,
+        default_enabled,
+        cli.steps,
+        cli.seed,
+        state_format()
     );
     let mut rng = Rng(cli.seed);
     let wh = WeightsHost::new(&mut rng);
@@ -1515,7 +1574,11 @@ fn main() {
             .filter(|&n| n <= widest)
             .collect();
         for n in control_lanes {
-            for control in Control::ALL {
+            // The F32 kernels take no frame: a wrong frame changes nothing there.
+            for control in Control::ALL
+                .into_iter()
+                .filter(|&c| !(cli.f32 && c == Control::WrongFrame))
+            {
                 let mut spec = build_spec(
                     &mut rng,
                     n,

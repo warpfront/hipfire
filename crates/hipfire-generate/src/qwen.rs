@@ -3852,22 +3852,35 @@ pub fn generate_dflash(
             !cache_disabled && prompt_end_exact(conversation_tokens, &prompt_tokens, prompt_end)
         }
     };
-    // G12: native Qwen4 MTP / DFlash2 and Raon DFlash2 on the engine loop
-    // when the flag is set and the load admits it; a decline (nothing
-    // emitted) keeps the loop below.
+    // G12: native Qwen4 MTP / DFlash2, Raon DFlash2, and LLaMA / Qwen2 spec
+    // routes on the engine loop when the flag is set and the load admits it;
+    // a decline (nothing emitted) keeps the loop below.
     let engine_route = if is_qwen4 {
         Some(crate::ar::GenerationRoute::Qwen4Spec)
     } else if m.raon().is_some() {
         Some(crate::ar::GenerationRoute::RaonSpec)
+    } else if m.llama().is_some() {
+        Some(crate::ar::GenerationRoute::LlamaSpec)
+    } else if crate::ar::active_generation_route() == Some(crate::ar::GenerationRoute::Qwen2Spec) {
+        Some(crate::ar::GenerationRoute::Qwen2Spec)
     } else {
         None
     }
     .filter(|&route| crate::engine::runs_on_engine(route));
     if let (Some(config), Some(route)) = (spec_config, engine_route) {
-        let raon = route == crate::ar::GenerationRoute::RaonSpec;
+        let keep_all_eos = matches!(
+            route,
+            crate::ar::GenerationRoute::RaonSpec
+                | crate::ar::GenerationRoute::LlamaSpec
+                | crate::ar::GenerationRoute::Qwen2Spec
+        );
         let mut eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
-        if !raon {
+        if !keep_all_eos {
             eos = vec![eos.first().copied().unwrap_or(0)];
+        } else if let Some(im_end) = im_end_token {
+            if !eos.contains(&im_end) {
+                eos.push(im_end);
+            }
         }
         let protocol = crate::engine::chatml::ChatMl {
             started_in_think,
