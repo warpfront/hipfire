@@ -511,7 +511,6 @@ pub struct Inkling2PrefillAttn<'a> {
     pub v_cache: &'a [GpuTensor],
     /// The block's head-major K/V staging planes (`[8, rows, 128]` F16, or
     /// packed 72-byte Q4 records), per the selected launcher.
-
     pub k_stage: &'a GpuTensor,
     pub v_stage: &'a GpuTensor,
     /// F32 `[rows, 24, 128]`.

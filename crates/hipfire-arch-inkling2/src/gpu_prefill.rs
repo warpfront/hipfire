@@ -2572,7 +2572,10 @@ fn attn_post_lanes(
     let kv_q8 = states[0].kv_codec.is_q8();
     if matches!(
         states[0].kv_codec,
-        Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4 | Inkling2KvCodec::Fwht3Lloyd3 | Inkling2KvCodec::Fwht2Lloyd2
+        Inkling2KvCodec::Q4
+            | Inkling2KvCodec::Fwht4Lloyd4
+            | Inkling2KvCodec::Fwht3Lloyd3
+            | Inkling2KvCodec::Fwht2Lloyd2
     ) {
         return Err("inkling2 lane decode: packed KV codecs are not admitted on lanes".into());
     }
@@ -3178,8 +3181,7 @@ fn visit_body(
             if c.frozen.is_some() {
                 return Err("inkling2 prefill: packed KV on the frozen decode route".into());
             }
-            let (k32, v32) =
-                kv_f32.ok_or("inkling2 prefill: packed KV needs the F32 K/V rows")?;
+            let (k32, v32) = kv_f32.ok_or("inkling2 prefill: packed KV needs the F32 K/V rows")?;
             if one_row {
                 crate::gpu_forward::launch_kv_write_packed_batched(
                     gpu,
@@ -3961,7 +3963,10 @@ fn kv_commit_packed(
         gpu,
         "ink_pf_kv_commit_packed",
         [
-            grid_u32((n - first) * nkv * row_bytes.div_ceil(256), "kv commit packed")?,
+            grid_u32(
+                (n - first) * nkv * row_bytes.div_ceil(256),
+                "kv commit packed",
+            )?,
             1,
             1,
         ],
@@ -4036,7 +4041,10 @@ fn attn_blocked(
         // FWHT4 K/V records hold rotated coefficients: rotate Q once before
         // the FA2, inverse-rotate O once after (same stream).
         crate::gpu_forward::launch_fwht_q_preconvert(gpu, ar.get(q), n)?;
-        hip(gpu.inkling2_attn_prefill_fa2_fwht4(&attn), "attn prefill fwht4")?;
+        hip(
+            gpu.inkling2_attn_prefill_fa2_fwht4(&attn),
+            "attn prefill fwht4",
+        )?;
         crate::gpu_forward::launch_fwht_o_postinvert(gpu, ar.get(attn_heads), n)?;
     } else {
         hip(gpu.inkling2_attn_prefill_fa2(&attn), "attn prefill")?;

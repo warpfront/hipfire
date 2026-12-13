@@ -175,7 +175,6 @@ impl Inkling2KvCodec {
             ),
         }
     }
-
 }
 
 /// Device-free admission for the packed bring-up codecs (Q4, fwht/lloyd):
@@ -1990,11 +1989,9 @@ impl Inkling2GpuState {
                 | Inkling2KvCodec::Fwht3Lloyd3
                 | Inkling2KvCodec::Fwht2Lloyd2
         ) {
-            if let Some(e) = packed_codec_admission_error(
-                kv_codec,
-                gpu.arch_caps.is_gfx1100(),
-                cfg.head_dim,
-            ) {
+            if let Some(e) =
+                packed_codec_admission_error(kv_codec, gpu.arch_caps.is_gfx1100(), cfg.head_dim)
+            {
                 return Err(e);
             }
         }
@@ -3691,7 +3688,7 @@ mod tests {
     /// blocked-prefill card, Q4, Q8 and fwht4 on exact gfx1100 only, every other
     /// packed mode scalar everywhere (no device, no kernels).
     #[test]
-    fn decode_fa2_admission_is_f16_blocked_cards_and_q4_q8_exact_gfx1100() {
+    fn decode_fa2_admission_is_f16_q8_blocked_cards_and_q4_fwht4_exact_gfx1100() {
         use rdna_compute::arch_caps::ArchCaps;
         use rdna_compute::feature_flags::FeatureFlags;
         use std::sync::Arc;
@@ -3709,9 +3706,10 @@ mod tests {
         assert!(!Q4.decode_fa2_admitted(&gfx1201));
         assert!(!Q4.decode_fa2_admitted(&gfx1151));
         assert!(!Q4.decode_fa2_admitted(&gfx942));
+        // Q8 admission follows the native FA2 readers' arch set.
         assert!(Q8.decode_fa2_admitted(&gfx1100));
-        assert!(!Q8.decode_fa2_admitted(&gfx1201));
-        assert!(!Q8.decode_fa2_admitted(&gfx1151));
+        assert!(Q8.decode_fa2_admitted(&gfx1201));
+        assert!(Q8.decode_fa2_admitted(&gfx1151));
         assert!(!Q8.decode_fa2_admitted(&gfx942));
         assert!(Fwht4Lloyd4.decode_fa2_admitted(&gfx1100));
         assert!(!Fwht4Lloyd4.decode_fa2_admitted(&gfx1201));
@@ -3943,8 +3941,8 @@ mod tests {
         // kv_state_bytes prices each plane at its allocation granule, with the
         // encoded row bytes counted once per head (never multiplied by
         // head_dim a second time).
-        let overhead = 3_833_856u64
-            + device_alloc_bytes(32768usize.saturating_sub(cfg.log_floor) as u64 * 4);
+        let overhead =
+            3_833_856u64 + device_alloc_bytes(32768usize.saturating_sub(cfg.log_floor) as u64 * 4);
         for codec in [
             Inkling2KvCodec::F16,
             Inkling2KvCodec::Q8,
