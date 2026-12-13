@@ -109,16 +109,15 @@ pub fn build_programs_for_families(
         return Err("npu-trunk: no families selected, nothing to program".to_string());
     }
     let rows = rows_max.div_ceil(WAVE_ROWS) * WAVE_ROWS;
-    let program = |shape: Shape| {
+    let program = |shape: Shape| -> Result<ShapeProgram, String> {
         let map = geometry.column_map(shape, families);
-        let design =
-            build_panel_program(rows, geometry.k, epilogue).expect("validated G80 rows and K");
+        let design = build_panel_program(rows, geometry.k, epilogue)?;
         let arg_bytes = [
             design.args[0].bytes,
             design.args[1].bytes,
             design.args[2].bytes,
         ];
-        ShapeProgram {
+        Ok(ShapeProgram {
             shape,
             k: geometry.k,
             panel_count: map.panel_count(),
@@ -127,12 +126,12 @@ pub fn build_programs_for_families(
             host_bytes_read: design.host_bytes_read(),
             host_bytes_written: design.host_bytes_written(),
             design,
-        }
+        })
     };
     Ok(NpuPrograms {
         contract,
         rows_max: rows,
-        per_shape: [program(Shape::ALL[0]), program(Shape::ALL[1])],
+        per_shape: [program(Shape::ALL[0])?, program(Shape::ALL[1])?],
     })
 }
 
@@ -299,6 +298,17 @@ mod rowmajor_tests {
         assert_eq!((gdn.panel_count, gdn.padded_cols), (8, 10240));
         assert_eq!(gdn.arg_bytes[2], 256 * 10240 * 2);
         assert_eq!(programs.get(Shape::QsaIn).panel_count, 0);
+    }
+    #[test]
+    fn invalid_k_is_rejected_like_transport() {
+        let mut geometry = FLASH_NEXT;
+        geometry.k = 2047;
+        let error = build_programs(&geometry, EpilogueContract::Bf16Direct, 256).unwrap_err();
+        assert!(error.contains("G80 K 2047"), "{error}");
+        assert_eq!(
+            build_rowmajor_programs_for_families(&geometry, 256, FamilyMask::ALL).unwrap_err(),
+            error
+        );
     }
     #[test]
     fn row_adaptive_programs_are_whole_wave_pdi_and_txn_pairs() {

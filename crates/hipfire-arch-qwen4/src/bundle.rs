@@ -8727,8 +8727,8 @@ mod tests {
     }
 }
 
-/// The correctness twin retains one-chunk capture; only actual NPU pipelining
-/// needs simultaneous A/B hidden rows.
+/// Runtime allocation follows the loaded plan. The census reserves both banks
+/// for `auto`, which may be refused before the runtime attaches that plan.
 pub(crate) fn spec_hidden_capacity_rows(
     rows: usize,
     chunk: usize,

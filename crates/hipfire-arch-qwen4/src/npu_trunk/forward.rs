@@ -82,6 +82,19 @@ struct EmulationScratch {
 fn fail(e: impl std::fmt::Display) -> Qwen4GpuForwardError {
     invalid(format!("npu-trunk: {e}"))
 }
+fn zab_source_label(geometry: &trunk::TrunkGeometry, pre_overlay: bool) -> String {
+    if geometry.source_dtype == DType::MQ6G256V2 {
+        if pre_overlay {
+            "stock-MQ6-DtoH-before-overlay".into()
+        } else {
+            "stock-MQ6-DtoH".into()
+        }
+    } else if pre_overlay {
+        format!("{:?}-DtoH-before-overlay", geometry.source_dtype)
+    } else {
+        format!("{:?}-DtoH", geometry.source_dtype)
+    }
+}
 /// Compare the live `hipEventRecord` implementations before passing serving
 /// streams to the relay (#926). Both runtime owners stay alive for this check.
 /// Paths are only diagnostic: renamed/replaced libraries and failed `dladdr`
@@ -983,11 +996,7 @@ impl NpuForward {
             } else {
                 (None, Vec::new(), Vec::new())
             };
-            let zab_source = if pre_overlay {
-                format!("{:?}-DtoH-before-overlay", geometry.source_dtype)
-            } else {
-                format!("{:?}-DtoH", geometry.source_dtype)
-            };
+            let zab_source = zab_source_label(geometry, pre_overlay);
             let bank_b_bytes = match bank_b.as_ref() {
                 Some(bank) => Qwen4GpuForwardScratch::npu_bank_plan_bytes(&bank.slots, !physical)?,
                 None => 0,
@@ -2921,6 +2930,18 @@ mod tests {
     use super::*;
     use crate::npu_trunk::load_calibration;
     use hipfire_runtime::coproc::Calibration;
+    #[test]
+    fn stock_mq6_zab_source_log_label_is_preserved() {
+        assert_eq!(
+            zab_source_label(&trunk::FLASH_NEXT, false),
+            "stock-MQ6-DtoH"
+        );
+        assert_eq!(
+            zab_source_label(&trunk::FLASH_NEXT, true),
+            "stock-MQ6-DtoH-before-overlay"
+        );
+        assert_eq!(zab_source_label(&trunk::MOE_35B, false), "Q8_0-DtoH");
+    }
 
     #[test]
     fn moe_35b_geometry_admission_reports_profile_shape_and_dtype_refusals() {

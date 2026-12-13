@@ -88,6 +88,15 @@ impl Shape {
         self as usize
     }
 }
+fn validate_program_dimensions(shape: Shape, pitch: usize, k: usize) -> Result<(), String> {
+    if k < 64 || k % 64 != 0 || k > shape.k() {
+        return Err(format!("invalid program K {k} for {shape:?}"));
+    }
+    if pitch == 0 || pitch % shape.panel_n() != 0 || pitch > shape.pitch() {
+        return Err("invalid compacted panel pitch".into());
+    }
+    Ok(())
+}
 
 /// One row-major design per shape, with col0=0; every panel reuses it.
 /// Supply build_panel_program_rowmajor(rows_max, k, pitch, 0)'s bytes (N1280 shapes) or
@@ -233,7 +242,16 @@ impl ArenaLayout {
     ) -> Result<usize, String> {
         let mut layout = Self::new(rows_max)?;
         layout.pitches = [0; SHAPES];
+        if banks == 0 {
+            return Err("trunk needs at least one bank".into());
+        }
+        let mut seen = [false; SHAPES];
         for &(shape, pitch, k) in programs {
+            if seen[shape.index()] {
+                return Err("duplicate shape program".into());
+            }
+            seen[shape.index()] = true;
+            validate_program_dimensions(shape, pitch, k)?;
             layout.set_pitch(shape, pitch);
             layout.set_k(shape, k);
         }
@@ -612,7 +630,7 @@ pub struct NpuTrunkRuntime {
     panel_counts: Vec<usize>,
     state: RefCell<Vec<BankState>>,
     builder: bool,
-    variants: RefCell<Vec<(usize, usize)>>,
+    variants: RefCell<Vec<AdaptiveClass>>,
     shared: Arc<Shared>,
     tx: Option<mpsc::SyncSender<Job>>,
     relay: Option<thread::JoinHandle<()>>,
@@ -686,20 +704,9 @@ impl NpuTrunkRuntime {
             if program.pdi.is_empty() || program.txn.is_empty() {
                 return Err("empty panel program".into());
             }
-            if program.k < 64 || program.k % 64 != 0 || program.k > program.shape.k() {
-                return Err(format!(
-                    "invalid program K {} for {:?}",
-                    program.k, program.shape
-                ));
-            }
+            validate_program_dimensions(program.shape, program.pitch, program.k)?;
             if program.padded_rows != layout.padded_rows_for(program.shape) {
                 return Err("panel program padded_rows mismatch".into());
-            }
-            if program.pitch == 0
-                || program.pitch % program.shape.panel_n() != 0
-                || program.pitch > program.shape.pitch()
-            {
-                return Err("invalid compacted panel pitch".into());
             }
             // One hardware context per distinct PDI (input shapes and out shapes run different G80 programs); shapes of
             // the same program share a context. Nothing requires the PDIs of different shape classes to be equal.
@@ -912,17 +919,17 @@ impl NpuTrunkRuntime {
         Ok(())
     }
     /// Padded rows the producer packs A for and the chain of a `rows`-row bank of `shape` runs: the bank's whole waves when
-    /// the runtime has a program builder and the (class, rows) variant fits the context budget
+    /// the runtime has a program builder and its (panel width, K, padded rows) context fits the budget
     /// ([`MAX_ADAPTIVE_CONTEXTS`]), else the full-row program's rows. Deterministic per runtime (the admitted variants are
-    /// remembered), so the pack and the kick of one bank always agree.
+    /// remembered), so the pack and kick of one bank always agree.
     pub fn chain_rows(&self, shape: Shape, rows: usize) -> usize {
         let full = self.layout.padded_rows_for(shape);
         let padded = padded_rows_of(shape, rows);
         if !self.builder || padded >= full {
             return full;
         }
-        // One program (PDI) per K at a padded row count: N1280 K2560/2048, N512 K6144 / K5120.
-        let class = (self.layout.ks[shape.index()], padded);
+        // One context per panel width, K, and padded row count.
+        let class = adaptive_class(shape, self.layout.ks[shape.index()], padded);
         let mut variants = self.variants.borrow_mut();
         if variants.contains(&class) {
             return padded;
@@ -1206,14 +1213,18 @@ fn prepared_panel(
     super::write_words(&command.cmd, &words);
     Ok(command)
 }
-/// Row-adaptive state of the relay: which (class, padded rows) contexts, (shape, padded rows) TXN BOs,
+/// Row-adaptive state of the relay: which (panel width, K, padded rows) contexts, (shape, padded rows) TXN BOs,
 /// (layer, bank, padded rows) panel-command sets and (layer, bank, padded rows, first, end panel) chains exist, as indices
 /// into the `extra_*` vectors of [`Resources`]. `chains` also holds the sub-range chains of the full-row program
 /// (`padded` = the full program rows, which never collides with an adaptive row count).
+type AdaptiveClass = (usize, usize, usize); // (panel width, K, padded rows)
+fn adaptive_class(shape: Shape, k: usize, padded: usize) -> AdaptiveClass {
+    (shape.panel_n(), k, padded)
+}
 #[derive(Default)]
 struct Adaptive {
-    ctx: std::collections::HashMap<(usize, usize), usize>,
-    pdi: std::collections::HashMap<(usize, usize), Vec<u8>>,
+    ctx: std::collections::HashMap<AdaptiveClass, usize>,
+    pdi: std::collections::HashMap<AdaptiveClass, Vec<u8>>,
     insts: std::collections::HashMap<(usize, usize), usize>,
     /// (layer, bank, padded) -> index of the first of the layer's panel commands in `extra_commands`.
     commands: std::collections::HashMap<(usize, usize, usize), usize>,
@@ -1221,9 +1232,9 @@ struct Adaptive {
 }
 /// The chain over `panels` and hardware context of (`layer`, `bank`) for a bank of `padded` rows (a whole number of the
 /// shape's waves, smaller than the full program), built and cached on first use: the PDI/TXN of that row count from
-/// `build`, one hardware context per distinct (class, rows) PDI (the 32 cores' loop count is part of the PDI), the layer's
-/// panel commands against the bank's own A/B/C arenas (built once per (layer, bank, rows), whatever the range). The host
-/// admits at most [`MAX_ADAPTIVE_CONTEXTS`] variants ([`NpuTrunkRuntime::chain_rows`]), so a larger set is an error.
+/// `build`, one hardware context per distinct (panel width, K, rows) PDI (the 32 cores' loop count is part of the PDI),
+/// the layer's panel commands against the bank's own A/B/C arenas (built once per (layer, bank, rows), whatever the range).
+/// The host admits at most [`MAX_ADAPTIVE_CONTEXTS`] variants ([`NpuTrunkRuntime::chain_rows`]), so a larger set is an error.
 #[allow(clippy::too_many_arguments)]
 fn adaptive_chain<'d>(
     dev: &'d Device,
@@ -1239,7 +1250,7 @@ fn adaptive_chain<'d>(
     r: &mut Resources<HwCtx<'d>>,
     ad: &mut Adaptive,
 ) -> Result<(usize, usize), String> {
-    let class = (layout.ks[shape.index()], padded);
+    let class = adaptive_class(shape, layout.ks[shape.index()], padded);
     let key = (layer, bank, padded, panels.start, panels.end);
     if let Some(&chain) = ad.chains.get(&key) {
         return Ok((chain, ad.ctx[&class]));
@@ -1807,6 +1818,24 @@ mod tests {
             };
             assert!(err.contains("invalid program K"), "{err}");
         }
+    }
+
+    #[test]
+    fn pinned_bytes_reject_invalid_program_k() {
+        let programs = [(Shape::GdnIn, Shape::GdnIn.pitch(), 2047)];
+        assert!(ArenaLayout::trunk_pinned_bytes(8192, 2, &programs)
+            .unwrap_err()
+            .contains("invalid program K 2047"));
+    }
+
+    #[test]
+    fn adaptive_context_key_separates_panel_classes() {
+        let n1280 = adaptive_class(Shape::GdnIn, 2048, 512);
+        let n512 = adaptive_class(Shape::GdnOut, 2048, 512);
+        let mut contexts = std::collections::HashMap::new();
+        contexts.insert(n1280, 0);
+        contexts.insert(n512, 1);
+        assert_eq!(contexts.len(), 2);
     }
 
     #[test]

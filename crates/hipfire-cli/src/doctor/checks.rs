@@ -16,7 +16,7 @@ use hipfire_config::devices::{enumerate_gpus, GpuDevice};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The registry model the built-in calibrations are measured on.
+/// Registry tag preferred before other calibrated Qwen4 models.
 pub(crate) const FLASH_NEXT_TAG: &str = "qwen3.8:flash-next";
 const STRIX_HALO_ARCH: &str = "gfx1151";
 
@@ -36,6 +36,9 @@ pub(crate) struct LocalModelFile {
     pub path: PathBuf,
     pub tag: Option<String>,
 }
+
+/// Model index digest, calibration source, and trunk pin bytes.
+pub(crate) type CalibrationRecord = (String, &'static str, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -90,13 +93,12 @@ pub(crate) trait HostProbe {
     fn serve_running(&self) -> bool;
     fn gpu_lock(&self, device: &GpuDevice) -> GpuLock;
     fn sudo_n_available(&self) -> bool;
-    /// Local Flash-Next-class model files, the registry tag's file first.
+    /// Qwen4 model files that can use a measured NPU trunk calibration; Flash-Next is first.
     fn local_models(&self) -> Vec<LocalModelFile>;
-    /// NPU trunk index digest (`model_trunk_index_sha256`, lowercase hex) of a model file.
+    /// NPU trunk index digest of a local model (lowercase hex).
     fn model_trunk_index_sha256(&self, path: &Path) -> Option<String>;
-    /// `(model_trunk_index_sha256, "file" | "builtin")` of every calibration the
-    /// engine could pick for the stock and overlay routes.
-    fn calibration_records(&self) -> Result<Vec<(String, &'static str)>, String>;
+    /// NPU trunk index digest, calibration source, and pinned bytes for each loaded calibration.
+    fn calibration_records(&self) -> Result<Vec<CalibrationRecord>, String>;
 }
 
 /// Everything the checks learned.
@@ -268,10 +270,11 @@ fn max_supported_trunk_pin_bytes() -> u64 {
         .max(npu_trunk::trunk_pin_bytes(&npu_trunk::MOE_35B))
 }
 
-fn memlock(probe: &dyn HostProbe) -> (Check, Memlock) {
+fn memlock(probe: &dyn HostProbe, model_pin_bytes: Option<u64>) -> (Check, Memlock) {
     let (soft, hard) = probe.memlock_limits();
     let cap = probe.cap_ipc_lock();
-    let required = probe.vm_pin_bytes() + max_supported_trunk_pin_bytes();
+    let required =
+        probe.vm_pin_bytes() + model_pin_bytes.unwrap_or_else(max_supported_trunk_pin_bytes);
     let covers = |value: Option<u64>| value.is_none_or(|value| value >= required);
     // The trunk raises the soft limit itself when the hard limit allows it.
     let ok = covers(soft) || covers(hard) || cap;
@@ -336,6 +339,7 @@ struct Matched {
     file: LocalModelFile,
     model_trunk_index_sha256: String,
     calibration: &'static str,
+    trunk_pin_bytes: u64,
 }
 
 fn model(probe: &dyn HostProbe) -> (Check, Option<Matched>) {
@@ -353,7 +357,9 @@ fn model(probe: &dyn HostProbe) -> (Check, Option<Matched>) {
         let Some(sha) = probe.model_trunk_index_sha256(&file.path) else {
             continue;
         };
-        if let Some((_, calibration)) = records.iter().find(|(admitted, _)| *admitted == sha) {
+        if let Some((_, calibration, trunk_pin_bytes)) =
+            records.iter().find(|(admitted, _, _)| *admitted == sha)
+        {
             let shown = file.tag.as_deref().unwrap_or("local model");
             let detail = format!(
                 "{shown}, trunk index sha256 {}…, {calibration} calibration",
@@ -363,16 +369,17 @@ fn model(probe: &dyn HostProbe) -> (Check, Option<Matched>) {
                 file: file.clone(),
                 model_trunk_index_sha256: sha,
                 calibration: *calibration,
+                trunk_pin_bytes: *trunk_pin_bytes,
             };
             return (pass("model", detail), Some(matched));
         }
         seen.push(format!("{}…", sha.get(..8).unwrap_or(&sha)));
     }
     let detail = if seen.is_empty() {
-        "no local Flash-Next (arch 16) model".to_owned()
+        "no local Qwen4 (arch 16) model".to_owned()
     } else {
         format!(
-            "{} local Flash-Next model(s), none matches a calibration (trunk index sha256 {})",
+            "{} local Qwen4 model(s), none matches a calibration (trunk index sha256 {})",
             seen.len(),
             seen.join(", ")
         )
@@ -462,7 +469,11 @@ pub(crate) fn run(probe: &dyn HostProbe) -> Outcome {
     checks.push(xdna2_check);
     checks.push(accel_node(probe));
     checks.push(npu_firmware(probe));
-    let (memlock_check, memlock_facts) = memlock(probe);
+    let (model_check, matched) = model(probe);
+    let (memlock_check, memlock_facts) = memlock(
+        probe,
+        matched.as_ref().map(|matched| matched.trunk_pin_bytes),
+    );
     checks.push(memlock_check);
     checks.push(rocm_runtime(probe));
     checks.push(match &daemon {
@@ -475,7 +486,6 @@ pub(crate) fn run(probe: &dyn HostProbe) -> Outcome {
         }
         None => fail("daemon", "hipfire-daemon not found", "hipfire setup"),
     });
-    let (model_check, matched) = model(probe);
     checks.push(model_check);
     checks.push(gpu_free(probe, gpu));
     let npu_trunk_config = probe.effective_npu_trunk();
@@ -565,7 +575,7 @@ pub(crate) mod testing {
         pub lock: GpuLock,
         pub sudo: bool,
         pub models: Vec<(LocalModelFile, Option<String>)>,
-        pub records: Result<Vec<(String, &'static str)>, String>,
+        pub records: Result<Vec<CalibrationRecord>, String>,
         pub writable: RefCell<BTreeSet<String>>,
     }
 
@@ -649,7 +659,11 @@ pub(crate) mod testing {
                 lock: GpuLock::Free,
                 sudo: true,
                 models: vec![(model, Some(REFERENCE_INDEX.to_owned()))],
-                records: Ok(vec![(REFERENCE_INDEX.to_owned(), "builtin")]),
+                records: Ok(vec![(
+                    REFERENCE_INDEX.to_owned(),
+                    "builtin",
+                    npu_trunk::trunk_pin_bytes(&npu_trunk::FLASH_NEXT),
+                )]),
                 writable: RefCell::new(BTreeSet::new()),
             }
         }
@@ -736,7 +750,7 @@ pub(crate) mod testing {
                 .find(|(file, _)| file.path == path)
                 .and_then(|(_, sha)| sha.clone())
         }
-        fn calibration_records(&self) -> Result<Vec<(String, &'static str)>, String> {
+        fn calibration_records(&self) -> Result<Vec<CalibrationRecord>, String> {
             self.records.clone()
         }
     }
@@ -1028,7 +1042,7 @@ mod tests {
         probe.models.clear();
         let outcome = run(&probe);
         let check = only_failure(&outcome, "model");
-        assert_eq!(check.detail, "no local Flash-Next (arch 16) model");
+        assert_eq!(check.detail, "no local Qwen4 (arch 16) model");
     }
 
     #[test]
@@ -1043,7 +1057,11 @@ mod tests {
     #[test]
     fn model_reports_the_calibration_source_and_picks_the_first_admitted_file() {
         let mut probe = FakeProbe::healthy();
-        probe.records = Ok(vec![(REFERENCE_INDEX.to_owned(), "file")]);
+        probe.records = Ok(vec![(
+            REFERENCE_INDEX.to_owned(),
+            "file",
+            npu_trunk::trunk_pin_bytes(&npu_trunk::FLASH_NEXT),
+        )]);
         let other = LocalModelFile {
             path: PathBuf::from("/fake/models/other.mq4"),
             tag: None,

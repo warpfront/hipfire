@@ -65,7 +65,7 @@ impl Measurements {
         Ok(cal)
     }
 }
-fn geometry_for_calibration(cal: &Calibration) -> Result<&'static TrunkGeometry> {
+pub(crate) fn geometry_for_calibration(cal: &Calibration) -> Result<&'static TrunkGeometry> {
     let matches = |geometry: &'static TrunkGeometry| {
         geometry.stage_map.groups.iter().all(|group| {
             let columns: usize = geometry

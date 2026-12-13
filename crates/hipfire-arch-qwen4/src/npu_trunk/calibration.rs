@@ -19,11 +19,11 @@ pub fn builtin_record(route: &str) -> &'static str {
 }
 
 fn builtin_record_for(geometry: &TrunkGeometry, route: &str) -> Option<&'static str> {
-    if std::ptr::eq(geometry, &FLASH_NEXT) {
+    if geometry == &FLASH_NEXT {
         return Some(builtin_record(route));
     }
     // Qwen4-35B-A3B has a measured record for the stock trunk only.
-    (std::ptr::eq(geometry, &MOE_35B) && route == "stock")
+    (geometry == &MOE_35B && route == "stock")
         .then_some(include_str!("calibrations/halo-xdna2-35b-stock-v1.json"))
 }
 
@@ -68,7 +68,7 @@ pub fn load_calibration(
         }
         (Calibration::load(path, geometry.stage_map)?, "file")
     };
-    if std::ptr::eq(geometry, &MOE_35B) {
+    if geometry == &MOE_35B {
         calibration_matches_geometry(&calibration, geometry)
             .map_err(|_| "no measured calibration for this model".to_string())?;
     }
@@ -246,9 +246,13 @@ mod builtin_tests {
 
     #[test]
     fn moe_35b_builtin_binds_its_own_model_and_arms_auto() {
-        let geometry = &MOE_35B;
-        let (cal, source) =
-            load_calibration(geometry, "/nonexistent/npu-trunk-calibration.json", "stock").unwrap();
+        let geometry = Box::new(MOE_35B);
+        let (cal, source) = load_calibration(
+            &geometry,
+            "/nonexistent/npu-trunk-calibration.json",
+            "stock",
+        )
+        .unwrap();
         assert_eq!(source, "builtin");
         assert_eq!(cal.key.build, calibration_build_identity());
         let key = |index: &str| {
@@ -271,14 +275,14 @@ mod builtin_tests {
             cal.key_matches(&key(NORMALIZED_TRUNK_INDEX)),
             Err("calibration key mismatch: model_trunk_index_sha256".into())
         );
-        assert!(builtin_record_for(geometry, "overlay:gfx1151-zab-v1").is_none());
+        assert!(builtin_record_for(&geometry, "overlay:gfx1151-zab-v1").is_none());
         // A Flash-Next record supplied as the 35B file is refused by its family widths.
         let dir = std::env::temp_dir().join(format!("hipfire-moe35b-cal-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("flash-next.json");
         fs::write(&path, builtin_record("stock")).unwrap();
         assert_eq!(
-            load_calibration(geometry, &path, "stock").unwrap_err(),
+            load_calibration(&geometry, &path, "stock").unwrap_err(),
             "no measured calibration for this model"
         );
         fs::remove_dir_all(dir).unwrap();

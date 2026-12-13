@@ -5,10 +5,13 @@
 //! The real [`HostProbe`]: this machine's `/`, rlimits, capabilities, `sudo -n`,
 //! the installed daemon and the local model files. No GPU or NPU is opened.
 
-use super::checks::{Access, GpuLock, HostProbe, LocalModelFile, RocmState, FLASH_NEXT_TAG};
+use super::checks::{
+    Access, CalibrationRecord, GpuLock, HostProbe, LocalModelFile, RocmState, FLASH_NEXT_TAG,
+};
 use crate::Paths;
 use hipfire_arch_qwen4::npu_trunk::{self, load_calibration};
 use hipfire_config::devices::GpuDevice;
+use hipfire_runtime::coproc::Calibration;
 use hipfire_runtime::hfq::HfqFile;
 use std::ffi::CString;
 use std::fs::File;
@@ -22,10 +25,54 @@ use std::time::{Duration, Instant};
 /// Calibration routes the engine can arm on a Halo (`stock` GPU trunk or the
 /// shipped overlay), in the order the built-in records are tried.
 const ROUTES: [&str; 2] = ["stock", "overlay:gfx1151-zab-v1"];
-/// HFQ architecture id of Qwen3.8-Flash-Next.
-const FLASH_NEXT_ARCH_ID: u32 = 16;
+/// HFQ architecture id shared by the supported Qwen4 models.
+const QWEN4_ARCH_ID: u32 = 16;
 const CAP_IPC_LOCK: u32 = 14;
 const DAEMON_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn read_calibration_records(path: &Path) -> Result<Vec<CalibrationRecord>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let calibration: Calibration =
+                serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            let geometry = crate::npu_trunk::geometry_for_calibration(&calibration)
+                .map_err(|error| error.to_string())?;
+            calibration.validate(geometry.stage_map)?;
+            return Ok(vec![(
+                calibration
+                    .key
+                    .model_trunk_index_sha256
+                    .to_ascii_lowercase(),
+                "file",
+                npu_trunk::trunk_pin_bytes(geometry),
+            )]);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+
+    let mut records = Vec::new();
+    for (geometry, routes) in [
+        (&npu_trunk::FLASH_NEXT, &ROUTES[..]),
+        (&npu_trunk::MOE_35B, &["stock"][..]),
+    ] {
+        for route in routes {
+            let (calibration, source) = load_calibration(geometry, path, route)?;
+            let record = (
+                calibration
+                    .key
+                    .model_trunk_index_sha256
+                    .to_ascii_lowercase(),
+                source,
+                npu_trunk::trunk_pin_bytes(geometry),
+            );
+            if !records.contains(&record) {
+                records.push(record);
+            }
+        }
+    }
+    Ok(records)
+}
 
 pub(crate) struct SystemProbe<'a> {
     paths: &'a Paths,
@@ -259,7 +306,7 @@ impl HostProbe for SystemProbe<'_> {
         let models = crate::list_local_models(self.paths, &registry).unwrap_or_default();
         let (mut preferred, mut rest) = (Vec::new(), Vec::new());
         for model in models {
-            if HfqFile::probe_arch_id(&model.path).ok() != Some(FLASH_NEXT_ARCH_ID) {
+            if HfqFile::probe_arch_id(&model.path).ok() != Some(QWEN4_ARCH_ID) {
                 continue;
             }
             let file = LocalModelFile {
@@ -281,23 +328,8 @@ impl HostProbe for SystemProbe<'_> {
             .ok()
     }
 
-    fn calibration_records(&self) -> Result<Vec<(String, &'static str)>, String> {
-        let path = hipfire_config::npu_trunk_calibration_path();
-        let mut records: Vec<(String, &'static str)> = Vec::new();
-        for route in ROUTES {
-            let (calibration, source) = load_calibration(&npu_trunk::FLASH_NEXT, &path, route)?;
-            let record = (
-                calibration
-                    .key
-                    .model_trunk_index_sha256
-                    .to_ascii_lowercase(),
-                source,
-            );
-            if !records.contains(&record) {
-                records.push(record);
-            }
-        }
-        Ok(records)
+    fn calibration_records(&self) -> Result<Vec<CalibrationRecord>, String> {
+        read_calibration_records(&hipfire_config::npu_trunk_calibration_path())
     }
 }
 
@@ -322,6 +354,35 @@ mod tests {
     fn release(holder: File) {
         // SAFETY: valid descriptor owned by `holder`.
         assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) }, 0);
+    }
+
+    #[test]
+    fn doctor_accepts_a_35b_only_calibrated_model_and_uses_its_pin_geometry() {
+        use super::super::checks::{self, testing::FakeProbe};
+
+        const MODEL_INDEX: &str =
+            "424ffd24d19383fb8300c24dbdcbefb0acd783900e2e7d9d0d28061a80e98794";
+        let records =
+            read_calibration_records(Path::new("/nonexistent/npu-trunk-calibration.json")).unwrap();
+        let pin_bytes = npu_trunk::trunk_pin_bytes(&npu_trunk::MOE_35B);
+        assert!(pin_bytes < npu_trunk::trunk_pin_bytes(&npu_trunk::FLASH_NEXT));
+        assert!(records.contains(&(MODEL_INDEX.to_owned(), "builtin", pin_bytes)));
+
+        let mut probe = FakeProbe::healthy();
+        probe.models = vec![(
+            LocalModelFile {
+                path: PathBuf::from("qwen4-35b.hfq"),
+                tag: None,
+            },
+            Some(MODEL_INDEX.to_owned()),
+        )];
+        probe.records = Ok(records);
+        probe.memlock = (Some(pin_bytes), Some(pin_bytes));
+
+        let outcome = checks::run(&probe);
+        assert!(!outcome.blocked(), "{:#?}", outcome.checks);
+        assert_eq!(outcome.model_sha(), Some(MODEL_INDEX));
+        assert_eq!(outcome.host.memlock.required, pin_bytes);
     }
 
     #[test]

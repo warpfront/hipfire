@@ -508,14 +508,8 @@ impl MeshFamily for Qwen4Bundle {
             .map_err(text)
     }
 
-    /// The Single prompt schedule: with the NPU trunk planned, its pair
-    /// groups and session cuts (`prefill_schedule_rows`); otherwise the next
-    /// session boundary, one forward chunk at most. Then `limit` rows at most
-    /// where ordinary prefill runs (its bytes do not follow the outer cut:
-    /// canonical routing at every extent, the GDN stream carry) and no NPU
-    /// pair can follow: the planner pairs only a prompt of two chunks or more,
-    /// at offsets a cut epoch could step over, so such a prompt keeps its
-    /// schedule.
+    /// The Single prompt schedule uses NPU pairs and session cuts when they
+    /// fit. The lane row limit caps ordinary segments and single-bank tails.
     fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32], limit: usize) -> Result<usize> {
         let gpu = device(gpus)?;
         self.poll_npu_trunk(gpu).map_err(text)?;
@@ -531,13 +525,13 @@ impl MeshFamily for Qwen4Bundle {
                 .unwrap_or(prompt.len())
                 .min(position + chunk)
         };
-        let cuts = crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch)
-            && !(npu && prompt.len() > chunk);
-        let end = if cuts {
-            end.min(position + limit.max(1))
-        } else {
-            end
-        };
+        let end = apply_prompt_row_budget(
+            position,
+            end,
+            limit,
+            chunk,
+            crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch),
+        );
         self.set_ple_lookahead(&prompt[end.min(prompt.len())..]);
         Ok(end.saturating_sub(position))
     }
@@ -1254,6 +1248,22 @@ fn unrun_seed(window: bool, at: usize, seed: Option<u32>, tokens: &[u32]) -> Opt
     (window && at + 1 == tokens.len() && seed == Some(last)).then_some(last)
 }
 
+/// Apply the lane row limit unless this scheduled segment contains both NPU banks.
+fn apply_prompt_row_budget(
+    position: usize,
+    end: usize,
+    limit: usize,
+    chunk: usize,
+    ordinary_prefill: bool,
+) -> usize {
+    let contains_pair = end.saturating_sub(position) > chunk;
+    if ordinary_prefill && !contains_pair {
+        end.min(position + limit.max(1))
+    } else {
+        end
+    }
+}
+
 /// Pure admission and row ceiling for [`Qwen4Bundle::joint_prompt_rows`]: only
 /// a Single gfx1151 Flash-Next AR or native-MTP store whose mesh admission
 /// succeeds joins, capped at [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] and
@@ -1279,7 +1289,8 @@ fn joint_prompt_rows_for(
 #[cfg(test)]
 mod tests {
     use super::{
-        dflash_lane_max_drafts, engine_profile, joint_prompt_rows_for, unrun_seed, EngineRoute,
+        apply_prompt_row_budget, dflash_lane_max_drafts, engine_profile, joint_prompt_rows_for,
+        unrun_seed, EngineRoute,
     };
     use crate::config::{
         compact_test_config, Qwen4Config, Qwen4EquationSource, Qwen4Profile, Qwen4SyntheticProfile,
@@ -1349,6 +1360,37 @@ mod tests {
         assert_eq!(unrun_seed(false, 2, Some(3), &tokens), None);
         assert_eq!(unrun_seed(true, 2, Some(9), &tokens), None);
         assert_eq!(unrun_seed(true, 1, Some(2), &tokens), None);
+    }
+
+    #[test]
+    fn cached_long_prompt_tail_respects_budget_without_a_pair() {
+        let position = 24_576;
+        let chunk = 8_192;
+        let prompt_end = 26_000;
+        let scheduled_rows = crate::gpu_forward::qwen4_prefill_segment_rows(
+            position,
+            prompt_end,
+            chunk,
+            crate::gpu_forward::SessionBoundaries::default(),
+            true,
+        );
+        assert!(prompt_end > chunk);
+        assert!(scheduled_rows <= chunk);
+        let end = apply_prompt_row_budget(position, position + scheduled_rows, 512, chunk, true);
+        assert_eq!(end - position, 512);
+
+        let pair_rows = crate::gpu_forward::qwen4_prefill_segment_rows(
+            0,
+            2 * chunk,
+            chunk,
+            crate::gpu_forward::SessionBoundaries::default(),
+            true,
+        );
+        assert_eq!(pair_rows, 2 * chunk);
+        assert_eq!(
+            apply_prompt_row_budget(0, pair_rows, 512, chunk, true),
+            pair_rows
+        );
     }
 
     #[test]
