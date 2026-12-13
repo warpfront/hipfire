@@ -484,6 +484,31 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::fused_gate_up_mq4g256v2_k5120_gfx1100_src(),
             ["fused_gate_up_mq4g256v2_k5120_gfx1100"]
         );
+        // Inkling-2-Mini MQ4L-experts (qt52) indexed decode + blocked grouped
+        // prefill on exact gfx1100 (mq4v2l_moe.rs / mq4v2l_moe_grouped.rs).
+        add!(
+            "gemv_mq4g256v2l_moe_gate_up_k8_indexed_batched",
+            kernels::GEMV_MQ4G256V2L_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC,
+            ["gemv_mq4g256v2l_moe_gate_up_k8_indexed_batched"]
+        );
+        add!(
+            "gemv_mq4g256v2l_moe_down_k8_indexed_batched_expanded",
+            kernels::GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC,
+            ["gemv_mq4g256v2l_moe_down_k8_indexed_batched_expanded"]
+        );
+        add!(
+            "gemm_mq4g256v2l_moe_grouped_f32",
+            kernels::GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC,
+            ["gemm_mq4g256v2l_moe_grouped_f32"]
+        );
+        add!(
+            "gemm_mq4g256v2l_moe_grouped_mmq_i8",
+            kernels::GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC,
+            [
+                "gemm_mq4g256v2l_moe_grouped_mmq_i8_nt2r1",
+                "gemm_mq4g256v2l_moe_grouped_mmq_i8_nt2r2",
+            ]
+        );
         // Default gfx1100 precompile branches (dispatch.rs:4944-4962,5304-5308).
         add!(
             "fused_qkvza_hfq4g256_k2048_gfx1100",

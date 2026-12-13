@@ -66,7 +66,9 @@ fn ensure_home() {
 }
 
 fn upload_raw(gpu: &mut Gpu, data: &[u8]) -> GpuTensor {
-    let t = gpu.alloc_tensor(&[data.len()], DType::Raw).expect("alloc raw");
+    let t = gpu
+        .alloc_tensor(&[data.len()], DType::Raw)
+        .expect("alloc raw");
     gpu.hip.memcpy_htod(&t.buf, data).expect("htod raw");
     t
 }
@@ -80,7 +82,9 @@ fn upload_i32(gpu: &mut Gpu, data: &[i32]) -> GpuTensor {
 fn upload_f32(gpu: &mut Gpu, data: &[f32]) -> GpuTensor {
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-    let t = gpu.alloc_tensor(&[data.len()], DType::F32).expect("alloc f32");
+    let t = gpu
+        .alloc_tensor(&[data.len()], DType::F32)
+        .expect("alloc f32");
     gpu.hip.memcpy_htod(&t.buf, bytes).expect("htod f32");
     t
 }
@@ -100,7 +104,9 @@ fn rand_f32(n: usize, seed: u64) -> Vec<f32> {
     let mut st = seed;
     (0..n)
         .map(|_| {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((st >> 40) as f32 / (1u64 << 24) as f32) - 0.5
         })
         .collect()
@@ -134,7 +140,9 @@ fn open_cfg_weights(art: &str) -> (Inkling2Config, Inkling2Weights) {
 /// Round-robin top-k: slot s -> experts (s+0..8) mod 128. Balanced, best case
 /// for the grouped core (every expert gets slots/128 slots); stated, not hidden.
 fn round_robin_topk(slots: usize) -> Vec<i32> {
-    (0..slots as i32).map(|s| (s % N_EXP as i32 + N_EXP as i32) % N_EXP as i32).collect()
+    (0..slots as i32)
+        .map(|s| (s % N_EXP as i32 + N_EXP as i32) % N_EXP as i32)
+        .collect()
 }
 
 #[test]
@@ -156,13 +164,20 @@ fn mq4l_kill_k1_a8_grouped_ceiling() {
     for e in 0..N_EXP {
         let name = format!("model.llm.layers.0.mlp.experts.{e}.gate_up_proj.weight");
         let t = weights.get(&name).expect("xfs expert");
-        assert_eq!(t.info.quant_type, 44, "XTS experts must be qt44, got {}", t.info.quant_type);
+        assert_eq!(
+            t.info.quant_type, 44,
+            "XTS experts must be qt44, got {}",
+            t.info.quant_type
+        );
         gu_bytes.push(t.data.clone());
     }
     let (m_gu, k_gu) = (2304usize, 2304usize);
-    assert_eq!(gu_bytes[0].len(), m_gu * (k_gu / 256) * 136, "gate_up byte size");
-    let gu_dev: Vec<GpuTensor> =
-        gu_bytes.iter().map(|b| upload_raw(&mut gpu, b)).collect();
+    assert_eq!(
+        gu_bytes[0].len(),
+        m_gu * (k_gu / 256) * 136,
+        "gate_up byte size"
+    );
+    let gu_dev: Vec<GpuTensor> = gu_bytes.iter().map(|b| upload_raw(&mut gpu, b)).collect();
     let ptrs_host: Vec<u64> = gu_dev.iter().map(|t| t.buf.as_ptr() as u64).collect();
     let ptrs_bytes: Vec<u8> = ptrs_host.iter().flat_map(|p| p.to_ne_bytes()).collect();
     let ptrs = upload_raw(&mut gpu, &ptrs_bytes);
@@ -172,13 +187,20 @@ fn mq4l_kill_k1_a8_grouped_ceiling() {
     for e in 0..N_EXP {
         let name = format!("model.llm.layers.0.mlp.experts.{e}.down_proj.weight");
         let t = weights.get(&name).expect("xfs down expert");
-        assert_eq!(t.info.quant_type, 44, "XTS down must be qt44, got {}", t.info.quant_type);
+        assert_eq!(
+            t.info.quant_type, 44,
+            "XTS down must be qt44, got {}",
+            t.info.quant_type
+        );
         dn_bytes.push(t.data.clone());
     }
     let (m_dn, k_dn) = (2304usize, 1280usize);
-    assert_eq!(dn_bytes[0].len(), m_dn * (k_dn / 256) * 136, "down byte size");
-    let dn_dev: Vec<GpuTensor> =
-        dn_bytes.iter().map(|b| upload_raw(&mut gpu, b)).collect();
+    assert_eq!(
+        dn_bytes[0].len(),
+        m_dn * (k_dn / 256) * 136,
+        "down byte size"
+    );
+    let dn_dev: Vec<GpuTensor> = dn_bytes.iter().map(|b| upload_raw(&mut gpu, b)).collect();
     let dn_ptrs_host: Vec<u64> = dn_dev.iter().map(|t| t.buf.as_ptr() as u64).collect();
     let dn_ptrs_bytes: Vec<u8> = dn_ptrs_host.iter().flat_map(|p| p.to_ne_bytes()).collect();
     let dn_ptrs = upload_raw(&mut gpu, &dn_ptrs_bytes);
@@ -196,13 +218,24 @@ fn mq4l_kill_k1_a8_grouped_ceiling() {
         let tiles = zeros(&mut gpu, m_total / MOE_GROUPED_BLOCK_M);
         let inv = zeros(&mut gpu, slots);
         gpu.moe_scatter_fused_k8(
-            &topk_buf, &counts, &offsets, &sorted, &tiles,
-            &inv, slots, N_EXP, m_total, MOE_GROUPED_BLOCK_M,
+            &topk_buf,
+            &counts,
+            &offsets,
+            &sorted,
+            &tiles,
+            &inv,
+            slots,
+            N_EXP,
+            m_total,
+            MOE_GROUPED_BLOCK_M,
         )
         .expect("scatter");
         gpu.hip.device_synchronize().expect("scatter sync");
 
-        for (tag, t_ptrs, m, k) in [("gate_up", &ptrs, m_gu, k_gu), ("down", &dn_ptrs, m_dn, k_dn)] {
+        for (tag, t_ptrs, m, k) in [
+            ("gate_up", &ptrs, m_gu, k_gu),
+            ("down", &dn_ptrs, m_dn, k_dn),
+        ] {
             let x = upload_f32(&mut gpu, &rand_f32(slots * k, 0x12345 + b as u64));
             let y = zeros(&mut gpu, m_total * m);
             let tables_m = GroupedQt44Tables {
@@ -214,13 +247,25 @@ fn mq4l_kill_k1_a8_grouped_ceiling() {
             };
             let sec = time_it(&mut gpu, 3, 10, |g| {
                 grouped_qt44_gemm_tier(
-                    &mut *g, PrefillActTier::A8, &tables_m,
-                    &x, &y, m, k, 1, m_total, slots,
+                    &mut *g,
+                    PrefillActTier::A8,
+                    &tables_m,
+                    &x,
+                    &y,
+                    m,
+                    k,
+                    1,
+                    m_total,
+                    slots,
                 )
                 .expect("a8 grouped launch");
             });
             let useful_tflops = slots as f64 * m as f64 * k as f64 * 2.0 / sec / 1e12;
-            let verdict = if useful_tflops >= BAR_TFLOPS { "CEILING-HOLD" } else { "CEILING-KILL" };
+            let verdict = if useful_tflops >= BAR_TFLOPS {
+                "CEILING-HOLD"
+            } else {
+                "CEILING-KILL"
+            };
             if useful_tflops < BAR_TFLOPS {
                 all_pass = false;
             }
@@ -230,12 +275,16 @@ fn mq4l_kill_k1_a8_grouped_ceiling() {
             );
         }
     }
-    assert!(all_pass, "K1: A8 grouped parent under the 3.2 TFLOP/s bar — option A dies here");
+    assert!(
+        all_pass,
+        "K1: A8 grouped parent under the 3.2 TFLOP/s bar — option A dies here"
+    );
 }
 
 #[test]
 #[ignore = "needs the mq4l + XTS artifacts and exact gfx1100"]
-fn mq4l_kill_k2_lloyd_wmma_premium() {    ensure_home();
+fn mq4l_kill_k2_lloyd_wmma_premium() {
+    ensure_home();
     let mut gpu = match Gpu::init() {
         Ok(g) => g,
         Err(e) => {
@@ -251,7 +300,9 @@ fn mq4l_kill_k2_lloyd_wmma_premium() {    ensure_home();
     let lloyd_name = "model.llm.layers.0.mlp.experts.0.gate_up_proj.weight";
     let lt = mq4l.get(lloyd_name).expect("mq4l gu");
     assert_eq!(lt.info.quant_type, 52, "mq4l experts must be qt52");
-    let side = mq4l.get(&lloyd_sidecar_name(lloyd_name)).expect("lloyd sidecar");
+    let side = mq4l
+        .get(&lloyd_sidecar_name(lloyd_name))
+        .expect("lloyd sidecar");
     let levels = lloyd_levels_from_sidecar(side.info.quant_type, &side.info.shape, &side.data)
         .expect("parse levels");
     let (_, lut) = lloyd_luts_from_levels(&levels);
@@ -274,22 +325,49 @@ fn mq4l_kill_k2_lloyd_wmma_premium() {    ensure_home();
         let yu = zeros(&mut gpu, batch * 1152);
         let sec_lloyd = time_it(&mut gpu, 2, 6, |g| {
             g.gemm_gate_up_mq4g256v2_wmma_gfx1100_bt_lloyd(
-                &lloyd_gate, &lloyd_up, &x, &yg, &yu, 1152, 1152, 2304, batch, 12, lut, lut,
+                &lloyd_gate,
+                &lloyd_up,
+                &x,
+                &yg,
+                &yu,
+                1152,
+                1152,
+                2304,
+                batch,
+                12,
+                lut,
+                lut,
             )
             .expect("bt_lloyd launch");
         });
         let sec_affine = time_it(&mut gpu, 2, 6, |g| {
             g.gemm_gate_up_mq4g256v2_wmma_gfx1100_bt(
-                &affine_gate, &affine_up, &x, &yg, &yu, 1152, 1152, 2304, batch, 12,
+                &affine_gate,
+                &affine_up,
+                &x,
+                &yg,
+                &yu,
+                1152,
+                1152,
+                2304,
+                batch,
+                12,
             )
             .expect("bt affine launch");
         });
         let premium = sec_lloyd / sec_affine;
-        let verdict = if premium <= 1.3 { "PREMIUM-OK" } else { "PREMIUM-KILL" };
+        let verdict = if premium <= 1.3 {
+            "PREMIUM-OK"
+        } else {
+            "PREMIUM-KILL"
+        };
         println!(
             "  K2 batch={batch:5}: lloyd {sec_lloyd:.4}s vs affine {sec_affine:.4}s, premium {premium:.2}x [{verdict} vs 1.30x]"
         );
-        assert!(premium <= 1.3, "K2: Lloyd premium {premium:.2}x over affine — option B dies here");
+        assert!(
+            premium <= 1.3,
+            "K2: Lloyd premium {premium:.2}x over affine — option B dies here"
+        );
     }
 }
 
@@ -313,37 +391,38 @@ fn mq4l_kill_k3_lloyd_mmq_i8_ceiling() {
     let (_cfg, weights) = open_cfg_weights(&artifact("INKLING2_MQ4L", MQ4L_ART));
     // All 128 experts for gate_up [2304,2304] and down [2304,1280] (qt52,
     // centered like the loader) + per-tensor C16 codebooks.
-fn load_lloyd_table(
-    gpu: &mut Gpu,
-    weights: &Inkling2Weights,
-    stem: &str,
-    m: usize,
-    k: usize,
-    repack_down: bool,
-) -> (Vec<GpuTensor>, [u32; 4]) {
-    let name0 = format!("model.llm.layers.0.mlp.experts.0.{stem}.weight");
-    let side0 = weights
-        .get(&lloyd_sidecar_name(&name0))
-        .expect("lloyd sidecar");
-    let levels0 = lloyd_levels_from_sidecar(side0.info.quant_type, &side0.info.shape, &side0.data)
-        .expect("parse levels");
-    let c16 = lloyd_lut_c16_from_levels(&levels0).expect("C16 codebook");
-    let mut dev = Vec::with_capacity(N_EXP);
-    for e in 0..N_EXP {
-        let ename = format!("model.llm.layers.0.mlp.experts.{e}.{stem}.weight");
-        let t = weights.get(&ename).expect("lloyd expert");
-        assert_eq!(t.info.quant_type, 52, "mq4l experts must be qt52");
-        let mut centered = if repack_down {
-            hipfire_arch_inkling2::gpu::repack_down_proj_lloyd(&t.data, m, &levels0)
-                .expect("repack down")
-        } else {
-            t.data.clone()
-        };
-        apply_lloyd_centering(&mut centered, m, k).expect("center");
-        dev.push(upload_raw(gpu, &centered));
+    fn load_lloyd_table(
+        gpu: &mut Gpu,
+        weights: &Inkling2Weights,
+        stem: &str,
+        m: usize,
+        k: usize,
+        repack_down: bool,
+    ) -> (Vec<GpuTensor>, [u32; 4]) {
+        let name0 = format!("model.llm.layers.0.mlp.experts.0.{stem}.weight");
+        let side0 = weights
+            .get(&lloyd_sidecar_name(&name0))
+            .expect("lloyd sidecar");
+        let levels0 =
+            lloyd_levels_from_sidecar(side0.info.quant_type, &side0.info.shape, &side0.data)
+                .expect("parse levels");
+        let c16 = lloyd_lut_c16_from_levels(&levels0).expect("C16 codebook");
+        let mut dev = Vec::with_capacity(N_EXP);
+        for e in 0..N_EXP {
+            let ename = format!("model.llm.layers.0.mlp.experts.{e}.{stem}.weight");
+            let t = weights.get(&ename).expect("lloyd expert");
+            assert_eq!(t.info.quant_type, 52, "mq4l experts must be qt52");
+            let mut centered = if repack_down {
+                hipfire_arch_inkling2::gpu::repack_down_proj_lloyd(&t.data, m, &levels0)
+                    .expect("repack down")
+            } else {
+                t.data.clone()
+            };
+            apply_lloyd_centering(&mut centered, m, k).expect("center");
+            dev.push(upload_raw(gpu, &centered));
+        }
+        (dev, c16)
     }
-    (dev, c16)
-}
     // Keep owners alive while pointers are on device (drop at test end).
     let mut _owners: Vec<GpuTensor> = Vec::new();
     println!("K3: built Lloyd MMQ-i8 core ceiling at Mini geometry (128 qt52 experts, gfx1100)");
@@ -359,8 +438,16 @@ fn load_lloyd_table(
         let tiles = zeros(&mut gpu, m_total / MOE_GROUPED_BLOCK_M);
         let inv = zeros(&mut gpu, slots);
         gpu.moe_scatter_fused_k8(
-            &topk_buf, &counts, &offsets, &sorted, &tiles, &inv,
-            slots, N_EXP, m_total, MOE_GROUPED_BLOCK_M,
+            &topk_buf,
+            &counts,
+            &offsets,
+            &sorted,
+            &tiles,
+            &inv,
+            slots,
+            N_EXP,
+            m_total,
+            MOE_GROUPED_BLOCK_M,
         )
         .expect("scatter");
         gpu.hip.device_synchronize().expect("scatter sync");
@@ -409,7 +496,11 @@ fn load_lloyd_table(
                 .expect("lloyd mmq-i8 launch");
             });
             let useful_tflops = slots as f64 * m as f64 * k as f64 * 2.0 / sec / 1e12;
-            let verdict = if useful_tflops >= BAR_TFLOPS { "CEILING-HOLD" } else { "CEILING-KILL" };
+            let verdict = if useful_tflops >= BAR_TFLOPS {
+                "CEILING-HOLD"
+            } else {
+                "CEILING-KILL"
+            };
             if useful_tflops < BAR_TFLOPS {
                 all_pass = false;
             }
@@ -419,5 +510,8 @@ fn load_lloyd_table(
             );
         }
     }
-    assert!(all_pass, "K3: built Lloyd MMQ-i8 core under the 3.2 TFLOP/s bar");
+    assert!(
+        all_pass,
+        "K3: built Lloyd MMQ-i8 core under the 3.2 TFLOP/s bar"
+    );
 }

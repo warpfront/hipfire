@@ -30,9 +30,11 @@
 
 use hipfire_arch_inkling2::config::Inkling2Config;
 use hipfire_arch_inkling2::weights::Inkling2Weights;
-use hipfire_dispatch::pipeline::{grouped_mq4l_gemm_prepared, grouped_mq4l_gemm_tier, GroupedMq4lTables, PrefillActTier};
-use hipfire_runtime::lloyd_lut::lloyd_lut_c16_from_levels;
+use hipfire_dispatch::pipeline::{
+    grouped_mq4l_gemm_prepared, grouped_mq4l_gemm_tier, GroupedMq4lTables, PrefillActTier,
+};
 use hipfire_runtime::hfq::HfqFile;
+use hipfire_runtime::lloyd_lut::lloyd_lut_c16_from_levels;
 use hipfire_runtime::lloyd_lut::{
     apply_lloyd_centering, lloyd_levels_from_sidecar, lloyd_luts_from_levels, lloyd_sidecar_name,
 };
@@ -289,7 +291,10 @@ fn mq4l_grouped_gate_up_parity_k2304() {
         }
     }
     println!("mq4l grouped gate_up K=2304 real-bytes max|d| = {max_err:e}");
-    assert!(max_err <= TOL, "grouped gate_up parity {max_err:e} exceeds {TOL:e}");
+    assert!(
+        max_err <= TOL,
+        "grouped gate_up parity {max_err:e} exceeds {TOL:e}"
+    );
 }
 
 #[test]
@@ -377,8 +382,7 @@ fn mq4l_grouped_down_parity_k1280() {
                             }
                         }
                         pk |= (best as u32) << (4 * n);
-                        ref_row[g * 256 + half * 128 + tt * 8 + n] =
-                            sc * (levels[best] - 7.5) + zp;
+                        ref_row[g * 256 + half * 128 + tt * 8 + n] = sc * (levels[best] - 7.5) + zp;
                     }
                     packed[off + 8 + 4 * (half * 16 + tt)..off + 12 + 4 * (half * 16 + tt)]
                         .copy_from_slice(&pk.to_le_bytes());
@@ -433,7 +437,10 @@ fn mq4l_grouped_down_parity_k1280() {
         }
     }
     println!("mq4l grouped down K=1280 synthetic max|d| = {max_err:e}");
-    assert!(max_err <= TOL, "grouped down parity {max_err:e} exceeds {TOL:e}");
+    assert!(
+        max_err <= TOL,
+        "grouped down parity {max_err:e} exceeds {TOL:e}"
+    );
 }
 
 fn pearson(a: &[f32], b: &[f32]) -> f64 {
@@ -481,8 +488,16 @@ fn mq4l_grouped_a8_mmq_parity() {
     const SLOTS: usize = 64;
     const ROWS: usize = 64;
     for (tag, name, k) in [
-        ("gate_up", "model.llm.layers.0.mlp.experts.0.gate_up_proj.weight", 2304usize),
-        ("down", "model.llm.layers.0.mlp.experts.0.down_proj.weight", 1280usize),
+        (
+            "gate_up",
+            "model.llm.layers.0.mlp.experts.0.gate_up_proj.weight",
+            2304usize,
+        ),
+        (
+            "down",
+            "model.llm.layers.0.mlp.experts.0.down_proj.weight",
+            1280usize,
+        ),
     ] {
         let t = weights.get(name).expect("expert tensor");
         assert_eq!(t.info.quant_type, 52, "experts must be qt52");
@@ -519,9 +534,7 @@ fn mq4l_grouped_a8_mmq_parity() {
             .expect("rotate_x_mq_batched");
         gpu.hip.device_synchronize().expect("rot sync");
         let x_ref = download_f32(&gpu, &xr, SLOTS * k);
-        let xq = gpu
-            .ensure_int8_mmq_x(&xr, SLOTS, k)
-            .expect("int8 quantize");
+        let xq = gpu.ensure_int8_mmq_x(&xr, SLOTS, k).expect("int8 quantize");
         let y = alloc_f32_zeros(&mut gpu, SLOTS * ROWS);
         grouped_mq4l_gemm_prepared(
             &mut gpu,
@@ -601,7 +614,17 @@ fn mq4l_grouped_launchers_fail_closed() {
         (PrefillActTier::F16, "non-A8 tier"),
     ] {
         let err = grouped_mq4l_gemm_prepared(
-            &mut gpu, tier, &tables, xq, &dummy, 2304, 2304, 1, 512, 64, Some([0u32; 4]),
+            &mut gpu,
+            tier,
+            &tables,
+            xq,
+            &dummy,
+            2304,
+            2304,
+            1,
+            512,
+            64,
+            Some([0u32; 4]),
         )
         .expect_err("prepared misuse must fail");
         println!("grouped prepared {msg} refusal: {err:?}");

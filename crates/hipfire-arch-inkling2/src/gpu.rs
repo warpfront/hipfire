@@ -3756,13 +3756,13 @@ pub fn upload(
                     }
                 }
                 match crate::gpu_prefill::PrefillScratch::new(g, cfg, plan.rows) {
-                Ok(s) => state.prefill_scratch = Some(s),
-                Err(e) => {
-                    state.free_gpu(g);
-                    return Err(e);
+                    Ok(s) => state.prefill_scratch = Some(s),
+                    Err(e) => {
+                        state.free_gpu(g);
+                        return Err(e);
+                    }
                 }
-            }
-            prefill_plan = Some(plan);
+                prefill_plan = Some(plan);
             }
         }
     }
