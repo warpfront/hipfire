@@ -782,10 +782,10 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             }
             let kv_eq = ref_k == lane_k && ref_v == lane_v;
             let (abs, ulp, fin) = diff(&want_out, &ref_out);
-            let output_bits = bits_equal(&want_out, &ref_out);
             finite &= fin;
             if single {
-                lane_bits &= kv_eq && output_bits && fin;
+                lane_bits &= kv_eq && bits_equal(&want_out, &ref_out) && fin;
+            } else {
                 // A one-row lane takes the decode writer, a block the batched
                 // writer the slot route also runs: only the block must match.
                 seq_bits &= kv_eq || kn == 1;
