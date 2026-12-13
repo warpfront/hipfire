@@ -550,6 +550,11 @@ fn f16_slots_vs_single(gpu: &mut Gpu) {
                 let want = download_f32(gpu, &out_single);
 
                 for rows in 1..=F16_SLOT_MAX_ROWS {
+                    let used = rows * q_dim;
+                    // A skipped row must not inherit the previous prefix's output.
+                    gpu.hip
+                        .memset(&out_slots.buf, 0xff, used * 4)
+                        .expect("poison F16 output");
                     gpu.attention_flash_f16_batched_masked_windowed_slots(
                         &q,
                         &k,
@@ -572,7 +577,6 @@ fn f16_slots_vs_single(gpu: &mut Gpu) {
                     )
                     .expect("F16 slots attention");
 
-                    let used = rows * q_dim;
                     let got = download_f32(gpu, &out_slots.sub_offset(0, used));
                     let mut max_abs = 0.0f32;
                     for (i, (&a, &b)) in got.iter().zip(&want[..used]).enumerate() {
