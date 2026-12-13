@@ -3885,10 +3885,23 @@ mod validation_tests {
                     dtype: DType::F16,
                     ..tensor(4 * DIM)
                 };
+                // The gate must slice attention output, not Q or another fixture tensor.
+                let mut storage = [0f32; 8 * DIM];
+                let output = GpuTensor {
+                    buf: unsafe {
+                        DeviceBuffer::from_raw(
+                            storage.as_mut_ptr().cast(),
+                            std::mem::size_of_val(&storage),
+                        )
+                    },
+                    shape: vec![storage.len()],
+                    dtype: DType::F32,
+                };
                 let mut op = SandwichAttentionOp {
                     q: &row,
                     k: &row,
                     v: &row,
+                    attn_out: &output,
                     ..op
                 };
                 let short = GpuTensor {
