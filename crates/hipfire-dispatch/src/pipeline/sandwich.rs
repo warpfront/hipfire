@@ -19,8 +19,8 @@
 
 use crate::context::DispatchCtx;
 use crate::families::attention::{
-    validate_slot_flash_partials, validate_slot_rows, AttentionFamily, AttnParams, AttnSlots,
-    FullAttnParams,
+    validate_slot_f32, validate_slot_flash_partials, validate_slot_rows, AttentionFamily,
+    AttnParams, AttnSlots, FullAttnParams,
 };
 use crate::families::fused_qkv::{FusedQkvFamily, FusedQkvParams};
 use crate::families::gemm::{GemmFamily, GemmParams};
@@ -1255,6 +1255,13 @@ impl SandwichAttentionOp<'_> {
         Ok(())
     }
 
+    // Sigmoid takes its launch length from the output, not the gate or active row count.
+    fn gate_output_prefix(&self) -> Option<GpuTensor> {
+        let active = self.stream.rows * self.n_heads * self.head_dim;
+        (matches!(self.kv.route, KvRoute::Slots { .. }) && self.attn_out.numel() > active)
+            .then(|| self.attn_out.sub_offset(0, active))
+    }
+
     /// Checks route/rows consistency, the cache bound and the scratch the
     /// chosen kernels read; launches nothing.
     fn validate(&self) -> Result<(), DispatchError> {
@@ -1339,7 +1346,11 @@ impl SandwichAttentionOp<'_> {
                     "{L}: an output gate needs the steps route"
                 )));
             }
-            need(gate.out, q_len, L, "gate output")?;
+            if matches!(self.kv.route, KvRoute::Slots { .. }) {
+                validate_slot_f32(gate.out, q_len, "slot gate output")?;
+            } else {
+                need(gate.out, q_len, L, "gate output")?;
+            }
         }
         let weights = [
             Some(&self.wq),
@@ -2280,7 +2291,9 @@ pub fn execute_sandwich_attention_partial(
     op.position_encode(gpu)?;
     op.attend(gpu, ctx)?;
     if let Some(gate) = &op.gate {
-        gpu.sigmoid_mul_f32(op.attn_out, gate.out).map_err(hip)?;
+        let prefix = op.gate_output_prefix();
+        gpu.sigmoid_mul_f32(prefix.as_ref().unwrap_or(op.attn_out), gate.out)
+            .map_err(hip)?;
     }
     if s.batched() {
         let input = GemvInput::Raw(op.attn_out);
@@ -3878,6 +3891,26 @@ mod validation_tests {
                     v: &row,
                     ..op
                 };
+                let short = GpuTensor {
+                    buf: unsafe {
+                        DeviceBuffer::from_raw(std::ptr::dangling_mut(), 4 * DIM * 4 - 1)
+                    },
+                    shape: vec![4 * DIM],
+                    dtype: DType::F32,
+                };
+                op.gate = Some(AttnGate {
+                    w: weight(&row),
+                    out: &row,
+                });
+                assert!(op.validate().is_ok());
+                let prefix = op.gate_output_prefix().unwrap();
+                assert_eq!(prefix.numel(), 4 * DIM);
+                assert_eq!(prefix.buf.as_ptr(), op.attn_out.buf.as_ptr());
+                op.gate.as_mut().unwrap().out = &half;
+                refused(op.validate(), "slot gate output");
+                op.gate.as_mut().unwrap().out = &short;
+                refused(op.validate(), "slot gate output");
+                op.gate = None;
                 op.wq.m = 2 * DIM;
                 refused(op.validate(), "slot projection");
                 op.n_heads = 2;
