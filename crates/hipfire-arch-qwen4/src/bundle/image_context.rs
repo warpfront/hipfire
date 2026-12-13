@@ -17,7 +17,7 @@ pub use hipfire_arch_qwen35_vl::mrope::ImageSpan;
 
 pub(crate) struct ImageContext {
     prompt: Vec<u32>,
-    span: ImageSpan,
+    spans: Vec<ImageSpan>,
     positions: GpuTensor,
     visual: GpuTensor,
     delta: i32,
@@ -27,50 +27,72 @@ fn invalid(message: impl Into<String>) -> BundleError {
     BundleError::Forward(format!("qwen4 image: {}", message.into()))
 }
 
+fn positions_for_images(
+    prompt: &[u32],
+    spans: &[ImageSpan],
+    merge: usize,
+) -> Result<MropePositions, BundleError> {
+    if spans.is_empty() || merge == 0 || prompt.len() > i32::MAX as usize / 12 {
+        return Err(invalid("invalid image spans or merged grid"));
+    }
+    if prompt.contains(&248057) {
+        return Err(invalid("video tokens are not supported on qwen4 image route"));
+    }
+    let merge_sq = merge
+        .checked_mul(merge)
+        .ok_or_else(|| invalid("spatial merge overflow"))?;
+    let mut prev_end = 0usize;
+    for &span in spans {
+        let end = span
+            .start
+            .checked_add(span.len)
+            .ok_or_else(|| invalid("image span overflows"))?;
+        let grid_tokens = span
+            .grid_h
+            .checked_mul(span.grid_w)
+            .map(|n| n / merge_sq);
+        if span.start == 0
+            || span.len == 0
+            || end >= prompt.len()
+            || span.start - 1 < prev_end
+            || span.grid_h == 0
+            || span.grid_w == 0
+            || span.grid_h % merge != 0
+            || span.grid_w % merge != 0
+            || grid_tokens != Some(span.len)
+        {
+            return Err(invalid("invalid image span or merged grid"));
+        }
+        if prompt[prev_end..span.start].contains(&IMAGE_TOKEN_ID)
+            || prompt[span.start - 1] != VISION_START_TOKEN_ID
+            || prompt[end] != VISION_END_TOKEN_ID
+            || prompt[span.start..end]
+                .iter()
+                .any(|&id| id != IMAGE_TOKEN_ID)
+        {
+            return Err(invalid(
+                "expected framed image spans with no stray image tokens",
+            ));
+        }
+        prev_end = end + 1;
+    }
+    if prompt[prev_end..].contains(&IMAGE_TOKEN_ID) {
+        return Err(invalid("stray image token after final image span"));
+    }
+    let positions = build_mrope_positions(prompt.len(), spans, merge);
+    if positions.positions.len() != prompt.len() {
+        return Err(invalid("image position count differs from prompt tokens"));
+    }
+    Ok(positions)
+}
+
+#[cfg(test)]
 fn positions_for_image(
     prompt: &[u32],
     span: ImageSpan,
     merge: usize,
 ) -> Result<MropePositions, BundleError> {
-    let end = span
-        .start
-        .checked_add(span.len)
-        .ok_or_else(|| invalid("image span overflows"))?;
-    let grid_tokens = span
-        .grid_h
-        .checked_mul(span.grid_w)
-        .and_then(|n| merge.checked_mul(merge).filter(|&m| m > 0).map(|m| n / m));
-    if prompt.len() > i32::MAX as usize / 12
-        || span.start == 0
-        || span.len == 0
-        || end >= prompt.len()
-        || merge == 0
-        || span.grid_h == 0
-        || span.grid_w == 0
-        || span.grid_h % merge != 0
-        || span.grid_w % merge != 0
-        || grid_tokens != Some(span.len)
-    {
-        return Err(invalid("invalid image span or merged grid"));
-    }
-    if prompt[span.start - 1] != VISION_START_TOKEN_ID
-        || prompt[end] != VISION_END_TOKEN_ID
-        || prompt[span.start..end]
-            .iter()
-            .any(|&id| id != IMAGE_TOKEN_ID)
-        || prompt[..span.start].contains(&IMAGE_TOKEN_ID)
-        || prompt[end..].contains(&IMAGE_TOKEN_ID)
-        || prompt.contains(&248057)
-    {
-        return Err(invalid(
-            "expected exactly one framed image and no video tokens",
-        ));
-    }
-    let positions = build_mrope_positions(prompt.len(), &[span], merge);
-    if positions.positions.len() != prompt.len() {
-        return Err(invalid("image position count differs from prompt tokens"));
-    }
-    Ok(positions)
+    positions_for_images(prompt, &[span], merge)
 }
 
 impl ImageContext {
@@ -91,16 +113,20 @@ impl ImageContext {
         rows: usize,
         dim: usize,
     ) -> Result<(), Qwen4GpuForwardError> {
-        let start = position.max(self.span.start);
-        let end = (position + rows).min(self.span.start + self.span.len);
-        if start < end {
-            gpu.memcpy_dtod_at_auto(
-                &embeddings.buf,
-                (start - position) * dim * 4,
-                &self.visual.buf,
-                (start - self.span.start) * dim * 4,
-                (end - start) * dim * 4,
-            )?;
+        let mut visual_row_offset = 0usize;
+        for span in &self.spans {
+            let start = position.max(span.start);
+            let end = (position + rows).min(span.start + span.len);
+            if start < end {
+                gpu.memcpy_dtod_at_auto(
+                    &embeddings.buf,
+                    (start - position) * dim * 4,
+                    &self.visual.buf,
+                    (visual_row_offset + (start - span.start)) * dim * 4,
+                    (end - start) * dim * 4,
+                )?;
+            }
+            visual_row_offset += span.len;
         }
         Ok(())
     }
@@ -127,6 +153,17 @@ impl Qwen4Bundle {
         visual_rows: &[f32],
         span: ImageSpan,
     ) -> Result<(), BundleError> {
+        self.prepare_images_context(gpu, prompt, visual_rows, &[span])
+    }
+
+    /// Attach one or more images to a freshly reset singleton in prompt order.
+    pub fn prepare_images_context(
+        &mut self,
+        gpu: &mut Gpu,
+        prompt: &[u32],
+        visual_rows: &[f32],
+        spans: &[ImageSpan],
+    ) -> Result<(), BundleError> {
         if self.state.position != 0 || self.image_context.is_some() {
             return Err(invalid("reset the request before preparing an image"));
         }
@@ -142,17 +179,22 @@ impl Qwen4Bundle {
             .vision
             .as_ref()
             .ok_or_else(|| invalid("vision sidecar is not loaded"))?;
+        let total_visual_tokens = spans
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.len))
+            .ok_or_else(|| invalid("visual token count overflow"))?;
         if prompt.is_empty()
             || prompt.len() > self.state.max_seq_len
             || self.config.hidden_size != vision.out_hidden_size
-            || span.len.checked_mul(self.config.hidden_size) != Some(visual_rows.len())
+            || total_visual_tokens == 0
+            || total_visual_tokens.checked_mul(self.config.hidden_size) != Some(visual_rows.len())
             || visual_rows.iter().any(|v| !v.is_finite())
         {
             return Err(invalid(
                 "visual embedding width, values or context length is invalid",
             ));
         }
-        let built = positions_for_image(prompt, span, vision.spatial_merge_size)?;
+        let built = positions_for_images(prompt, spans, vision.spatial_merge_size)?;
         let bytes: Vec<u8> = built
             .positions
             .iter()
@@ -162,7 +204,7 @@ impl Qwen4Bundle {
         let positions = gpu
             .upload_raw(&bytes, &[bytes.len()])
             .map_err(BundleError::Hip)?;
-        let visual = match gpu.upload_f32(visual_rows, &[span.len, self.config.hidden_size]) {
+        let visual = match gpu.upload_f32(visual_rows, &[total_visual_tokens, self.config.hidden_size]) {
             Ok(visual) => visual,
             Err(error) => {
                 let _ = gpu.free_tensor(positions);
@@ -171,7 +213,7 @@ impl Qwen4Bundle {
         };
         self.image_context = Some(ImageContext {
             prompt: prompt.to_vec(),
-            span,
+            spans: spans.to_vec(),
             positions,
             visual,
             delta: built.rope_delta,
@@ -283,5 +325,35 @@ mod tests {
         assert_eq!(p.positions[4], [2, 2, 4]);
         assert_ne!(p.positions[4], [4; 3]);
         assert_eq!(p.positions[8], [5; 3]);
+    }
+
+    #[test]
+    fn multi_image_positions_and_validation() {
+        let mut prompt = vec![1, VISION_START_TOKEN_ID];
+        prompt.extend([IMAGE_TOKEN_ID; 4]);
+        prompt.extend([VISION_END_TOKEN_ID, 2, VISION_START_TOKEN_ID]);
+        prompt.extend([IMAGE_TOKEN_ID; 6]);
+        prompt.extend([VISION_END_TOKEN_ID, 3]);
+        let spans = [
+            ImageSpan {
+                start: 2,
+                len: 4,
+                grid_h: 4,
+                grid_w: 4,
+            },
+            ImageSpan {
+                start: 9,
+                len: 6,
+                grid_h: 4,
+                grid_w: 6,
+            },
+        ];
+        let p = positions_for_images(&prompt, &spans, 2).unwrap();
+        assert_eq!(p.positions.len(), prompt.len());
+        assert_eq!(p.positions[6], [4, 4, 4]); // vision_end after first 2x2 image
+        assert_eq!(p.positions[9], [7, 7, 7]); // start of second 2x3 image
+        assert_eq!(p.positions[15], [10, 10, 10]); // vision_end after second image
+        assert!(positions_for_images(&prompt, &[spans[0]], 2).is_err()); // stray second image
+        assert!(positions_for_images(&prompt, &[spans[1], spans[0]], 2).is_err()); // unsorted
     }
 }
