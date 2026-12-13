@@ -1039,6 +1039,16 @@ pub fn ensure_compressor_capacity(
     gpu: &mut Gpu,
     required_tokens: usize,
 ) -> Result<bool, String> {
+    ensure_compressor_capacity_with_tapes(cfg, state, gpu, required_tokens, None)
+}
+
+fn ensure_compressor_capacity_with_tapes(
+    cfg: &DeepseekV4Config,
+    state: &mut DeepseekV4State,
+    gpu: &mut Gpu,
+    required_tokens: usize,
+    detached: Option<&mut BatchBodies>,
+) -> Result<bool, String> {
     if required_tokens <= state.compressor_capacity.prepared_tokens() {
         return Ok(false);
     }
@@ -1052,16 +1062,19 @@ pub fn ensure_compressor_capacity(
         &state.compressor_cache_access_devices[..state.compressor_cache_access_count];
     let placement = state.compressor_cache_placement;
     let backend = state.compressor_cache_backend;
-    // Drop parked tapes before the first replacement, even if a later layer fails.
-    if let Some(pbs) = &mut state.dspark_verify_pbs {
-        if compressor_may_move(
+    // Drop tapes before the first replacement, even if a later layer fails.
+    BatchBodies::before_cache_growth(
+        state
+            .dspark_verify_pbs
+            .as_mut()
+            .map(|pbs| &mut pbs.dspark_verify_pm4),
+        detached,
+        compressor_may_move(
             state.compressor_capacity,
             required_tokens,
             compressor_cache_uses_vmm(gpu, backend),
-        ) {
-            pbs.dspark_verify_pm4.clear();
-        }
-    }
+        ),
+    );
 
     for (layer_idx, layer) in state._indexer.iter_mut().enumerate() {
         let ratio = layer.compress_ratio as usize;
@@ -1129,14 +1142,13 @@ pub fn ensure_request_capacity(
     admit_compressor_growth(cfg, state, gpu, Some(pbs), required_tokens)?;
     let scratch_grew = pbs.ensure_idx_score_capacity(gpu, target_rows)?;
     // DSpark takes this scratch out of state for prefill and verify.
-    if compressor_may_move(
-        state.compressor_capacity,
+    let cache_grew = ensure_compressor_capacity_with_tapes(
+        cfg,
+        state,
+        gpu,
         required_tokens,
-        compressor_cache_uses_vmm(gpu, state.compressor_cache_backend),
-    ) {
-        pbs.dspark_verify_pm4.clear();
-    }
-    let cache_grew = ensure_compressor_capacity(cfg, state, gpu, required_tokens)?;
+        Some(&mut pbs.dspark_verify_pm4),
+    )?;
     Ok(scratch_grew || cache_grew)
 }
 

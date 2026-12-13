@@ -46,6 +46,20 @@ impl BatchBodies {
         self.bodies.clear();
     }
 
+    /// Either the model or the current request can hold tapes for the same cache.
+    /// Call before the first allocation can move, not after growth succeeds.
+    pub fn before_cache_growth(
+        parked: Option<&mut Self>,
+        detached: Option<&mut Self>,
+        may_move: bool,
+    ) {
+        if may_move {
+            for tapes in [parked, detached].into_iter().flatten() {
+                tapes.clear();
+            }
+        }
+    }
+
     /// Replay, record or run `body` for one verify window of `batch` rows at `position`.
     ///
     /// `body` runs the forward on preuploaded inputs. It runs at most once.
@@ -191,4 +205,31 @@ unsafe fn window(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_growth_invalidates_each_owner_before_a_later_layer_fails() {
+        fn grow(tapes: &mut BatchBodies, parked: bool, may_move: bool) -> Result<(), &'static str> {
+            if parked {
+                BatchBodies::before_cache_growth(Some(tapes), None, may_move);
+            } else {
+                BatchBodies::before_cache_growth(None, Some(tapes), may_move);
+            }
+            Err("later layer allocation failed")
+        }
+
+        for parked in [true, false] {
+            let mut tapes = BatchBodies::default();
+            tapes.bodies.insert(2, ReplayController::new_manual_pm4());
+            tapes.bodies.insert(3, ReplayController::new_manual_aql());
+            assert!(grow(&mut tapes, parked, false).is_err());
+            assert_eq!(tapes.bodies.len(), 2, "VMM growth, parked={parked}");
+            assert!(grow(&mut tapes, parked, true).is_err());
+            assert!(tapes.bodies.is_empty(), "dense growth, parked={parked}");
+        }
+    }
 }
