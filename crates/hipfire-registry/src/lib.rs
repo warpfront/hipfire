@@ -312,9 +312,8 @@ pub fn trunk_overlay_in(entry: &ModelEntry, pins: &[TrunkOverlayPin]) -> Option<
 ///
 /// The HC8 sidecar (`<base file>.hc8`) is an HFQM container of the base's
 /// hyper-connection mixer weights requantized to per-row-scaled E4M3
-/// (`hipfire_runtime::hc8_sidecar`); the Qwen4 loader applies it by default on
-/// exact gfx1201 (`HIPFIRE_QWEN4_HC8=0` is the kill switch) and binds it to the
-/// base's file length and index sha256. Like [`TrunkOverlayPin`], the pin lives
+/// (`hipfire_runtime::hc8_sidecar`); the Qwen4 loader applies it on exact gfx1201 and
+/// binds it to the base's file length and index sha256. Like [`TrunkOverlayPin`], the pin lives
 /// in the client rather than in a registry field, keyed by the base identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hc8SidecarPin {
@@ -447,6 +446,99 @@ pub fn hot_units_sidecar_in(
             },
             ranking_sha256: pin.ranking_sha256,
             published: pin.published,
+        })
+}
+
+/// Content identity of one DFlash draft's identity manifest and of the exact
+/// draft it describes.
+///
+/// The manifest (`<draft stem>.manifest.json`,
+/// `hipfire_config::memory::dflash_manifest_path`) names the draft's source
+/// files and the trunk embedding / embed-norm / unembed digests the loader
+/// binds the draft to (Inkling-2-Mini's DFlash 2 route). Like
+/// [`Hc8SidecarPin`], the pin lives in the client rather than in a registry
+/// field, keyed here by the draft's identity: the entry's `dflash` sidecar, or
+/// the entry itself when it is the draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DflashManifestPin {
+    /// File name of the draft (the registry `dflash.file`).
+    pub draft_file: &'static str,
+    /// SHA-256 of the draft file.
+    pub draft_sha256: &'static str,
+    /// Size in bytes of the draft file.
+    pub draft_size: u64,
+    /// Hugging Face repo that hosts the manifest.
+    pub repo: &'static str,
+    /// Manifest file name: the draft file name with its extension replaced
+    /// by `hipfire_config::memory::DFLASH_MANIFEST_EXTENSION`.
+    pub file: &'static str,
+    /// SHA-256 of the manifest file.
+    pub sha256: &'static str,
+    /// Size in bytes of the manifest file.
+    pub size_bytes: u64,
+}
+
+/// DFlash draft identity manifests known to this client, keyed by exact draft
+/// identity.
+pub const DFLASH_MANIFEST_PINS: &[DflashManifestPin] = &[
+    // Inkling-2-Mini's DFlash 2 draft (Inco's `incoai/Inkling-2-Mini-DFlash2`
+    // converted to HFQ), paired with `inkling2:mini-mq4-xts`.
+    DflashManifestPin {
+        draft_file: "inkling2-mini-dflash2.hfq",
+        draft_sha256: "e566960292874f1b9510c35e77b7a72fe67626063875287aaa960c3a3a20a507",
+        draft_size: 990_032_896,
+        repo: "hipfire-models/inkling2-mini",
+        file: "inkling2-mini-dflash2.manifest.json",
+        sha256: "20271f48b3dbeaea20ba5ee5494c2b4eace5644c883d09a0ec181a7775c07771",
+        size_bytes: 26_523,
+    },
+];
+
+/// A resolved DFlash identity manifest: the repo that hosts it and its
+/// sidecar identity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DflashManifest {
+    pub repo: &'static str,
+    pub sidecar: Sidecar,
+}
+
+/// The pin in `pins` whose draft identity equals the entry's `dflash` sidecar
+/// (name, `sha256` and `size_bytes`), else the entry's own file when the entry
+/// is the draft. A draft without a pinned digest and size never matches.
+pub fn dflash_manifest_in(
+    entry: &ModelEntry,
+    pins: &[DflashManifestPin],
+) -> Option<DflashManifest> {
+    let paired = entry.dflash.as_ref().map(|draft| {
+        (
+            draft.file.as_str(),
+            draft.sha256.as_deref(),
+            draft.size_bytes,
+        )
+    });
+    let own = (
+        entry.file.as_str(),
+        entry.sha256.as_deref(),
+        entry.size_bytes,
+    );
+    paired
+        .into_iter()
+        .chain(std::iter::once(own))
+        .find_map(|(file, sha256, size_bytes)| {
+            let (sha256, size_bytes) = (sha256?, size_bytes?);
+            pins.iter().find(|pin| {
+                pin.draft_file == file
+                    && pin.draft_size == size_bytes
+                    && pin.draft_sha256.eq_ignore_ascii_case(sha256)
+            })
+        })
+        .map(|pin| DflashManifest {
+            repo: pin.repo,
+            sidecar: Sidecar {
+                file: pin.file.to_owned(),
+                sha256: Some(pin.sha256.to_owned()),
+                size_bytes: Some(pin.size_bytes),
+            },
         })
 }
 
@@ -721,6 +813,10 @@ pub struct RetiredModel {
     pub default_kv_mode: Option<&'static str>,
     /// The published card's `recommended_settings.min_p`, if it had one.
     pub min_p: Option<f64>,
+    /// The published card's `recommended_settings.top_p`, if it had one.
+    pub top_p: Option<f64>,
+    /// The published card's `recommended_settings.top_k`, if it had one.
+    pub top_k: Option<u64>,
     /// Tag a user moves to.
     pub replacement: &'static str,
 }
@@ -739,8 +835,8 @@ impl RetiredModel {
             desc: self.desc.to_owned(),
             recommended_settings: Some(RecommendedSettings {
                 temperature: Some(1.0),
-                top_p: Some(0.95),
-                top_k: Some(20),
+                top_p: self.top_p,
+                top_k: self.top_k,
                 min_p: self.min_p,
                 ..RecommendedSettings::default()
             }),
@@ -793,6 +889,8 @@ pub const RETIRED_MODELS: &[RetiredModel] = &[
         quant: "mq4",
         default_kv_mode: None,
         min_p: None,
+        top_p: Some(0.95),
+        top_k: Some(20),
         replacement: "qwen3.8:flash-next",
     },
     // 2026-09-22 to 2026-09-28: the same rung with a Q8F16 language head.
@@ -811,6 +909,8 @@ pub const RETIRED_MODELS: &[RetiredModel] = &[
         quant: "mq6q8-pleq8",
         default_kv_mode: None,
         min_p: None,
+        top_p: Some(0.95),
+        top_k: Some(20),
         replacement: "qwen3.8:flash-next",
     },
     // Retired 2026-11 (0.5.0): the dense Qwen3.6-27B, superseded by Qwen3.8-27B.
@@ -827,6 +927,8 @@ pub const RETIRED_MODELS: &[RetiredModel] = &[
         quant: "mq4",
         default_kv_mode: Some("q8"),
         min_p: Some(0.0),
+        top_p: Some(0.95),
+        top_k: Some(20),
         replacement: "qwen3.8:27b",
     },
     // Its DFlash draft, retired with it.
@@ -844,7 +946,31 @@ pub const RETIRED_MODELS: &[RetiredModel] = &[
         quant: "mq4",
         default_kv_mode: None,
         min_p: Some(0.0),
+        top_p: Some(0.95),
+        top_k: Some(20),
         replacement: "qwen3.8:27b-draft-mq4",
+    },
+    // Retired 2026-12 (0.5.0): Raufaser's uniform MQ4 RTN of Inkling-2-Mini. The
+    // third-party repo deleted the file on 2026-12-04 (its remaining rungs are
+    // MQ3/MQ5/MQ6), so unlike the pins above the Hugging Face file is gone.
+    RetiredModel {
+        tag: "inkling2:mini-mq4",
+        repo: "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+        file: "inkling2-mini-mq4.hfq",
+        sha256: "9536b3fde8f38511032df41aaf1124cc81cb839a9deeb333c650a0b2961eebe3",
+        size_bytes: 13_927_188_480,
+        size_gb: 13.93,
+        min_vram_gb: 16.0,
+        desc: "Inkling-2-Mini (arch 24) uniform MQ4 RTN (MQ4G256V2 dense, MQ4G256 experts) by \
+               Raufaser, retired in 0.5.0 after the upstream repo deleted the file. Replaced \
+               by inkling2:mini-mq4-xts.",
+        arch_id: 24,
+        quant: "mq4",
+        default_kv_mode: None,
+        min_p: None,
+        top_p: None,
+        top_k: None,
+        replacement: "inkling2:mini-mq4-xts",
     },
 ];
 
@@ -1185,7 +1311,7 @@ impl ModelEntry {
 
 /// Registry tags (besides the Qwen3.8-27B tiers) whose declared `dflash`
 /// sidecar lowers `speculation.dflash = "auto"`.
-const RAON_DFLASH_AUTO_TAG: &str = "raon-1-mini-preview";
+const DFLASH_AUTO_TAGS: &[&str] = &["raon-1-mini-preview", "inkling2:mini-mq4-xts"];
 
 /// Tag-aware registry config layer. Starts from [`ModelEntry::config_layer`]
 /// then applies automatic load policy by canonical tag. This is the single
@@ -1206,10 +1332,13 @@ const RAON_DFLASH_AUTO_TAG: &str = "raon-1-mini-preview";
 /// model; `arch_id=16`, draft/dflash sidecars, and tiers with no `dflash`
 /// declaration get no speculation policy.
 ///
-/// `raon-1-mini-preview` (arch 19) that declares its DFlash2 `dflash` sidecar
-/// lowers the same `auto`: the Raon carrier builds the DFlash2 speculator when
-/// the pulled draft is wired and runs plain AR (Raon has no MTP) when it is not;
-/// `speculation.dflash = off` opts out.
+/// The [`DFLASH_AUTO_TAGS`] allow-list entries that declare their DFlash2
+/// `dflash` sidecar lower the same `auto`: `raon-1-mini-preview` (arch 19)
+/// builds the DFlash2 speculator when the pulled draft is wired and runs plain
+/// AR (Raon has no MTP) when it is not; `inkling2:mini-mq4-xts` (arch 24) arms
+/// its DFlash 2 draft on the GPUs it was measured on and runs plain AR
+/// elsewhere or when the draft is not pulled. `speculation.dflash = off` opts
+/// out.
 ///
 /// Explicit global/model/one-shot user config (including `dflash=off`) remains
 /// higher precedence than this registry layer.
@@ -1234,10 +1363,10 @@ pub fn config_layer_for_tag(
             .set("speculation.dflash", ConfigValue::String("auto".into()))
             .map_err(|error| error.to_string())?;
     }
-    // Raon-1-mini-preview: the explicit allow-list entry for the arch-19 target
-    // that declares its DFlash2 sidecar (`raon-1-mini-preview:draft` and any
-    // other draft/dflash tag never match).
-    if tag == RAON_DFLASH_AUTO_TAG && !is_sidecar && entry.dflash.is_some() {
+    // The explicit allow-list entries (Raon-1-mini-preview, Inkling-2-Mini's
+    // default tier) that declare their DFlash2 sidecar (`<tag>:draft`-style
+    // and any other draft/dflash tag never match).
+    if DFLASH_AUTO_TAGS.contains(&tag) && !is_sidecar && entry.dflash.is_some() {
         layer
             .set("speculation.dflash", ConfigValue::String("auto".into()))
             .map_err(|error| error.to_string())?;
@@ -3587,7 +3716,8 @@ mod tests {
                 "qwen3.8:flash-next-rtn-asym",
                 "qwen3.8:flash-next-mq6q8-pleq8",
                 "qwen3.6:27b",
-                "qwen3.6:27b-draft"
+                "qwen3.6:27b-draft",
+                "inkling2:mini-mq4"
             ]
         );
         let rtn = &RETIRED_MODELS[0];
@@ -3619,6 +3749,15 @@ mod tests {
             draft.sha256,
             "bd8c4f07ae80fe1385bf2606af9a7ba0daa18ca8daec50916f2a489054c44e70"
         );
+        let inkling = &RETIRED_MODELS[4];
+        assert_eq!(inkling.file, "inkling2-mini-mq4.hfq");
+        assert_eq!(inkling.size_bytes, 13_927_188_480);
+        assert_eq!(
+            inkling.sha256,
+            "9536b3fde8f38511032df41aaf1124cc81cb839a9deeb333c650a0b2961eebe3"
+        );
+        // Its published card carried only `temperature = 1.0`: no top_p/top_k.
+        assert_eq!((inkling.top_p, inkling.top_k), (None, None));
         for (pin, repo, replacement, arch_id) in [
             (rtn, FLASH_NEXT_XTS_REPO, "qwen3.8:flash-next", 16),
             (pleq8, FLASH_NEXT_XTS_REPO, "qwen3.8:flash-next", 16),
@@ -3628,6 +3767,12 @@ mod tests {
                 "hipfire-models/qwen3.6-27b",
                 "qwen3.8:27b-draft-mq4",
                 20,
+            ),
+            (
+                inkling,
+                "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+                "inkling2:mini-mq4-xts",
+                24,
             ),
         ] {
             assert_eq!(pin.repo, repo, "{}", pin.tag);
@@ -3649,8 +3794,8 @@ mod tests {
             config_layer_for_tag(pin.tag, &entry).unwrap();
             let settings = entry.recommended_settings.as_ref().unwrap();
             assert_eq!(settings.temperature, Some(1.0));
-            assert_eq!(settings.top_p, Some(0.95));
-            assert_eq!(settings.top_k, Some(20));
+            assert_eq!(settings.top_p, pin.top_p);
+            assert_eq!(settings.top_k, pin.top_k);
             // No two pins share a tag or a file, and none collides with the
             // grandfathered monolithic spellings.
             assert_eq!(
@@ -4081,8 +4226,10 @@ mod tests {
     #[test]
     fn bundled_qwen38_matches_the_release_contract() {
         let registry = bundled().unwrap();
-        let (tag, model) = registry.model("qwen3.8:27b").unwrap();
-        assert_eq!(tag, "qwen3.8:27b");
+        // 0.5.0: the default 27B is the symmetric `.mq4-xts`; the asymmetric
+        // `.mq4` stays reachable as the explicit `qwen3.8:27b-mq4`.
+        let (tag, model) = registry.model("qwen3.8:27b-mq4").unwrap();
+        assert_eq!(tag, "qwen3.8:27b-mq4");
         assert_eq!(model.file, "qwen3.8-27b.mq4");
         assert_eq!(model.arch_id, Some(5));
         assert_eq!(model.quant.as_deref(), Some("mq4"));
@@ -4095,13 +4242,19 @@ mod tests {
         );
         assert_eq!(model.size_bytes, Some(15662615552));
 
-        for alias in ["qwen3.8", "qwen3.8:latest", "qwen3.8:27b-mq4"] {
-            let (resolved, _) = registry
+        for alias in ["qwen3.8", "qwen3.8:latest", "qwen3.8:27b"] {
+            let (resolved, default) = registry
                 .model(alias)
                 .unwrap_or_else(|| panic!("{alias} must resolve"));
             assert_eq!(
-                resolved, "qwen3.8:27b",
-                "{alias} resolves to the canonical tag"
+                resolved, "qwen3.8:27b-mq4-xts",
+                "{alias} resolves to the symmetric default"
+            );
+            assert_eq!(default.file, "qwen3.8-27b.mq4-xts");
+            assert_eq!(
+                default.dflash.as_ref().map(|d| d.file.as_str()),
+                model.dflash.as_ref().map(|d| d.file.as_str()),
+                "{alias} keeps the paired MQ4 draft"
             );
         }
 
@@ -4521,6 +4674,66 @@ mod tests {
     }
 
     #[test]
+    fn inkling_dflash2_draft_and_manifest_pair_only_the_hipfire_models_tier() {
+        // `inkling2:mini-mq4-xts` (hosted on hipfire-models) declares the
+        // DFlash 2 draft and lowers `auto`; Raufaser's `inkling2:mini-mq4` does
+        // not. The manifest pin resolves from the trunk's `dflash` sidecar and
+        // from the draft entry, and installs beside the draft under the name the
+        // loader looks for.
+        let registry = bundled().unwrap();
+        let auto = ConfigValue::String("auto".into());
+        for input in ["inkling2", "inkling2:mini", "inkling2:mini-mq4-xts"] {
+            let (tag, entry) = registry.model(input).unwrap();
+            assert_eq!(tag, "inkling2:mini-mq4-xts", "{input}");
+            let draft = entry.dflash.as_ref().expect("declares the DFlash 2 draft");
+            assert_eq!(draft.file, "inkling2-mini-dflash2.hfq");
+            assert_eq!(
+                config_layer_for_tag(tag, entry)
+                    .unwrap()
+                    .get("speculation.dflash"),
+                Some(&auto),
+                "{input}"
+            );
+            let manifest = dflash_manifest_in(entry, DFLASH_MANIFEST_PINS).expect("manifest pin");
+            assert_eq!(manifest.repo, entry.repo);
+            assert_eq!(manifest.sidecar.file, "inkling2-mini-dflash2.manifest.json");
+        }
+        // Raufaser's RTN is retired: not in the catalog, and its card declares
+        // no draft and lowers no `speculation.dflash`.
+        assert!(registry.model("inkling2:mini-mq4").is_none());
+        let rtn = retired_model_named("inkling2:mini-mq4", RETIRED_MODELS)
+            .expect("the RTN is a retired pin")
+            .entry();
+        assert!(rtn.dflash.is_none());
+        assert!(config_layer_for_tag("inkling2:mini-mq4", &rtn)
+            .unwrap()
+            .get("speculation.dflash")
+            .is_none());
+        assert!(dflash_manifest_in(&rtn, DFLASH_MANIFEST_PINS).is_none());
+        let (tag, draft) = registry.model("inkling2:mini-draft").unwrap();
+        assert!(config_layer_for_tag(tag, draft)
+            .unwrap()
+            .get("speculation.dflash")
+            .is_none());
+        assert!(dflash_manifest_in(draft, DFLASH_MANIFEST_PINS).is_some());
+        // A draft with another digest or no digest gets no manifest.
+        let (_, trunk) = registry.model("inkling2:mini-mq4-xts").unwrap();
+        let mut foreign = trunk.clone();
+        foreign.dflash.as_mut().unwrap().sha256 = Some("00".repeat(32));
+        assert!(dflash_manifest_in(&foreign, DFLASH_MANIFEST_PINS).is_none());
+        foreign.dflash.as_mut().unwrap().sha256 = None;
+        assert!(dflash_manifest_in(&foreign, DFLASH_MANIFEST_PINS).is_none());
+        for pin in DFLASH_MANIFEST_PINS {
+            assert_eq!(
+                hipfire_config::memory::dflash_manifest_path(std::path::Path::new(pin.draft_file)),
+                std::path::Path::new(pin.file),
+                "{}",
+                pin.file
+            );
+        }
+    }
+
+    #[test]
     fn bundled_vision_sidecar_is_shared_across_qwen38_tiers() {
         // Every non-draft `qwen3.8:27b*` target tier declares the same
         // vision-tower sidecar (`qwen3.8-27b-vision.hfq`) so each text quant
@@ -4558,7 +4771,7 @@ mod tests {
             registry.resolve_tag("qwen3.6-35b-a3b.mq4r"),
             "qwen3.6:35b-a3b-mq4r"
         );
-        assert_eq!(registry.resolve_tag("qwen3.8-27b.mq4"), "qwen3.8:27b");
+        assert_eq!(registry.resolve_tag("qwen3.8-27b.mq4"), "qwen3.8:27b-mq4");
         assert_eq!(
             registry.resolve_tag("qwen3.8-27b.mq4-xt"),
             "qwen3.8:27b-mq4-xt"
@@ -5057,8 +5270,8 @@ mod tests {
         // Source-grounded against checked-in registry/v1.json: DFlash-paired
         // Qwen3.8-27B trunk tiers (mq5 included; the daemon applies its
         // VRAM floor at load) lower `auto`; Flash-Next, drafts, and other
-        // families do not; the explicit `raon-1-mini-preview` allow-list
-        // entry lowers it too.
+        // families do not; the explicit `raon-1-mini-preview` and
+        // `inkling2:mini-mq4-xts` allow-list entries lower it too.
         let registry = bundled().unwrap();
         let mut auto_tiers = 0;
         for (tag, entry) in &registry.models {
@@ -5068,7 +5281,10 @@ mod tests {
                 && !tag.contains("dflash")
                 && entry.arch_id != Some(16)
                 && entry.dflash.is_some())
-                || (tag == "raon-1-mini-preview" && entry.dflash.is_some());
+                || (matches!(
+                    tag.as_str(),
+                    "raon-1-mini-preview" | "inkling2:mini-mq4-xts"
+                ) && entry.dflash.is_some());
             assert_eq!(
                 layer.get("speculation.dflash") == Some(&ConfigValue::String("auto".into())),
                 expected,
@@ -5140,11 +5356,18 @@ mod tests {
     /// The DFlash VRAM floor the bundled Qwen3.8-27B MQ5V2 tiers declare
     /// (#1151: measured peak VRAM with the draft on a 32 GB card, plus margin).
     const QWEN38_27B_MQ5_DFLASH_FLOOR_GB: f64 = 28.0;
+    /// The DFlash VRAM floor the bundled Qwen3.8-27B MQ3V2 tiers declare: under
+    /// a 20 GiB card the mq3-xts + draft 8-turn chain reaches 35.5K, under 16 GiB
+    /// it admits ~1.9K context and fails at turn 3 (vram-diet RESULT-B).
+    const QWEN38_27B_MQ3_DFLASH_FLOOR_GB: f64 = 18.0;
 
     #[test]
-    fn bundled_qwen38_27b_mq5_pairs_its_draft_above_the_vram_floor() {
+    fn bundled_qwen38_27b_floored_tiers_pair_their_draft_above_the_vram_floor() {
         use hipfire_config::dflash_floor::{dflash_vram_gate, DflashVramGate};
-        // `mem_info_vram_total` of a 7900 XTX (24 GB) and an R9700 (32 GB).
+        // `mem_info_vram_total` of a 16 GB card (RX 7800 XT / RX 9070 XT), a
+        // 7900 XT (20 GB), a 7900 XTX (24 GB) and an R9700 (32 GB).
+        const CARD_16GB: u64 = 17_163_091_968;
+        const XT_20GB: u64 = 21_458_059_264;
         const XTX_24GB: u64 = 25_753_026_560;
         const R9700_32GB: u64 = 34_208_743_424;
         let registry = bundled().unwrap();
@@ -5157,47 +5380,78 @@ mod tests {
         assert_eq!(
             floored,
             [
+                "qwen3.8:27b-mq3",
+                "qwen3.8:27b-mq3-pro",
+                "qwen3.8:27b-mq3-xt",
+                "qwen3.8:27b-mq3-xts",
                 "qwen3.8:27b-mq5",
                 "qwen3.8:27b-mq5-pro",
                 "qwen3.8:27b-mq5-xt"
             ],
-            "only the Qwen3.8-27B MQ5V2 tiers carry a DFlash floor"
+            "only the Qwen3.8-27B MQ3V2 and MQ5V2 tiers carry a DFlash floor"
         );
+        // (draft file, floor, largest card `auto` skips, smallest card it pairs).
         for tag in floored {
+            let (file, want, below, above) = if tag.starts_with("qwen3.8:27b-mq3") {
+                (
+                    "qwen38-27b-dflash-mq3.hfq",
+                    QWEN38_27B_MQ3_DFLASH_FLOOR_GB,
+                    CARD_16GB,
+                    XT_20GB,
+                )
+            } else {
+                (
+                    "qwen38-27b-dflash-mq5.hfq",
+                    QWEN38_27B_MQ5_DFLASH_FLOOR_GB,
+                    XTX_24GB,
+                    R9700_32GB,
+                )
+            };
             let entry = &registry.models[tag];
             let draft = entry.dflash.as_ref().expect("floored tiers pair a draft");
-            assert_eq!(draft.file, "qwen38-27b-dflash-mq5.hfq", "{tag}");
+            assert_eq!(draft.file, file, "{tag}");
             assert!(
                 draft.sha256.is_some() && draft.size_bytes.is_some(),
                 "{tag}"
             );
             let floor = entry.dflash_min_vram_gb;
-            assert_eq!(floor, Some(QWEN38_27B_MQ5_DFLASH_FLOOR_GB), "{tag}");
-            // 24 GB: `auto` skips the draft, `on` forces it with a warning.
+            assert_eq!(floor, Some(want), "{tag}");
+            // Below the floor `auto` skips the draft, `on` forces it with a warning.
             assert!(
                 matches!(
-                    dflash_vram_gate("auto", floor, Some(XTX_24GB)),
+                    dflash_vram_gate("auto", floor, Some(below)),
                     DflashVramGate::Skip(_)
                 ),
                 "{tag}"
             );
             assert!(
                 matches!(
-                    dflash_vram_gate("on", floor, Some(XTX_24GB)),
+                    dflash_vram_gate("on", floor, Some(below)),
                     DflashVramGate::Forced(_)
                 ),
                 "{tag}"
             );
-            // 32 GB: paired.
+            // At or above it: paired.
             assert_eq!(
-                dflash_vram_gate("auto", floor, Some(R9700_32GB)),
+                dflash_vram_gate("auto", floor, Some(above)),
                 DflashVramGate::Pair,
                 "{tag}"
             );
         }
-        // MQ4-and-below tiers pair everywhere; MQ6V2 stays unpaired.
-        let (_, mq4) = registry.model("qwen3.8:27b").unwrap();
-        assert!(mq4.dflash.is_some() && mq4.dflash_min_vram_gb.is_none());
+        // The MQ4 tiers pair everywhere, the 24 GB XTX (23.98 GiB) included;
+        // MQ6V2 stays unpaired.
+        for tag in [
+            "qwen3.8:27b-mq4",
+            "qwen3.8:27b-mq4-pro",
+            "qwen3.8:27b-mq4-xt",
+            "qwen3.8:27b-mq4-xts",
+        ] {
+            let (_, mq4) = registry.model(tag).unwrap();
+            assert!(
+                mq4.dflash.is_some() && mq4.dflash_min_vram_gb.is_none(),
+                "{tag}"
+            );
+        }
         let (_, mq6) = registry.model("qwen3.8:27b-mq6").unwrap();
         assert!(mq6.dflash.is_none());
     }
@@ -5236,7 +5490,7 @@ mod tests {
         // Serializing an entry without a floor writes no key, so a cache an
         // older client reads back parses under its strict schema.
         let registry = bundled().unwrap();
-        let mq4 = &registry.models["qwen3.8:27b"];
+        let mq4 = &registry.models["qwen3.8:27b-mq4"];
         assert!(!serde_json::to_string(mq4)
             .unwrap()
             .contains("dflash_min_vram_gb"));

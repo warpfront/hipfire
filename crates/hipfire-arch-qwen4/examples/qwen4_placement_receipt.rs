@@ -32,8 +32,8 @@
 //! `placement_inputs` itself takes a live `Gpu` and is not executed here: the reserve is
 //! the CPU composition of the same accounting primitives for the fixture below (QSA q8
 //! K/V, legacy backend, native MTP off, no pooled-BF16/F16 arenas, so the QSA selector
-//! and gather terms are 0; the gfx1201 F16 shadows assume `HIPFIRE_QWEN4_F16_WMMA_GFX1201`
-//! at its default). `--bind-identity` (a retired binary identity) is only a historical
+//! and gather terms are 0; the gfx1201 F16 shadows are always admitted.
+//! `--bind-identity` (a retired binary identity) is only a historical
 //! label: no baseline binary is executed.
 //!
 //! Usage:
@@ -318,17 +318,18 @@ struct Fixture<'a> {
 }
 
 /// Whether the dense GDN scan's scratch is charged for `gdn` on `arch`: exact gfx1201, a Q8 or
-/// Q8Ef state (`qwen4_dense_gdn_admits`) and the pinned 16-key/48-value-head, 128-dim,
-/// 10240-wide geometry, the product loader's own condition.
+/// Q8Ef state (`qwen4_dense_gdn_admits`) and an admitted head geometry
+/// (`qwen4_dense_gdn_geometry_admits`), the product loader's own condition.
 fn dense_gdn_applies(arch: &str, gdn: GdnStateFormat, config: &Qwen4Config) -> bool {
     rdna_compute::scratch::qwen4_dense_gdn_admits(arch, gdn)
-        && config.linear_num_key_heads == 16
-        && config.linear_num_value_heads == 48
-        && config.linear_key_head_dim == 128
-        && config.linear_value_head_dim == 128
-        && 2 * config.linear_num_key_heads * config.linear_key_head_dim
-            + config.linear_num_value_heads * config.linear_value_head_dim
-            == 10240
+        && rdna_compute::scratch::qwen4_dense_gdn_geometry_admits(
+            config.linear_num_key_heads,
+            config.linear_num_value_heads,
+            config.linear_key_head_dim,
+            config.linear_value_head_dim,
+            2 * config.linear_num_key_heads * config.linear_key_head_dim
+                + config.linear_num_value_heads * config.linear_value_head_dim,
+        )
 }
 
 /// The `auto` reserve the product loader sizes for one rank on a discrete single device with
@@ -379,15 +380,24 @@ fn fixture_reserve(
         } else {
             0
         };
-    // The shared-expert INT8 shadows (default on: the process flag, exact gfx1201).
+    // The shared-expert INT8 shadows (exact gfx1201).
     let shared_i8_shadows = residency::shared_i8_charge(
-        rdna_compute::shared_i8::shared_i8_route_enabled(
-            std::env::var("HIPFIRE_QWEN4_SHARED_INT8").map_or(true, |v| v != "0"),
-            fx.arch,
-        ),
+        rdna_compute::shared_i8::shared_i8_route_enabled(fx.arch),
         chunk_rows,
         fx.weights,
         config.num_hidden_layers,
+    )
+    .map_err(|x| format!("qwen4: {x}"))?;
+    // The Q8_0 decode copies the forward builds (Qwen4-35B-A3B on gfx1201 / gfx1151).
+    let decode_q8_copies = residency::decode_q8_charge_at(
+        &config.profile,
+        &rdna_compute::arch_caps::ArchCaps::new(
+            fx.arch,
+            std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(fx.arch)),
+        ),
+        fx.weights,
+        config.num_hidden_layers,
+        None,
     )
     .map_err(|x| format!("qwen4: {x}"))?;
     let dense_gdn = dense_gdn_applies(fx.arch, gdn, config);
@@ -417,6 +427,7 @@ fn fixture_reserve(
         forward: state.forward,
         f16_shadows,
         shared_i8_shadows,
+        decode_q8_copies,
         workspace,
         qsa_selector: 0,
         mtp: 0,
@@ -564,9 +575,8 @@ fn real_main() -> R<bool> {
             .map(|(_, bytes)| bytes.len() as u64)
     };
     let weights = receipt.manifest.weights.clone();
-    let (non_expert, layer_experts) =
-        residency::resident_split_ranks(&weights, &bytes_of, 1).map_err(e)?;
-    let routed = residency::routed_expert_bytes_ranks(&weights, &bytes_of, 1).map_err(e)?;
+    let (non_expert, layer_experts) = residency::resident_split(&weights, &bytes_of).map_err(e)?;
+    let routed = residency::routed_expert_bytes(&weights, &bytes_of).map_err(e)?;
     let fixture = Fixture {
         config: &receipt.config,
         weights: &weights,

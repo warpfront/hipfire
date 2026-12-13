@@ -42,6 +42,11 @@
 //   * combine:          a = 0; a = fma(w[k], part[k], a) for k = 0..7;
 //     out += a.
 //
+// With HIPFIRE_MQ4G128V2_NINEPATH_BF16RT defined (a distinct export, see the
+// registry) the kernel is byte-exact with the BF16-recipe decode chain
+// (silu_mul_f32, rotate, bf16 round trip, expanded down, per-slot bf16 round
+// trip, combine); without it the translation unit is unchanged.
+//
 // Requirements: down_k == 512 (4 groups, 272 B rows), down_m % RPB == 0,
 // blockDim == 256 (8 warps x 32 lanes, wave32), top-k == 8.
 // Mirrors gemv_mq4g256v2_moe_ninepath_d4's frozen launch contract: grid
@@ -52,6 +57,25 @@
 #endif
 #ifndef HIPFIRE_MQ4G128V2_NINEPATH_RPB
 #define HIPFIRE_MQ4G128V2_NINEPATH_RPB 16
+#endif
+
+#ifdef HIPFIRE_MQ4G128V2_NINEPATH_BF16RT
+// BF16-recipe variant (`gemv_mq4g128v2_moe_ninepath_d4_bf16rt`): reproduces the
+// storage boundaries of the BF16 generic decode chain exactly. The rotated
+// activation (`bf16_round_trip_f32` over rot_batch) and every slot's down
+// output (`bf16_round_trip_f32` over the expanded rows) are rounded to BF16
+// (RN-even, non-finite pass through) as in kernels/src/bf16_round_trip.hip;
+// `out` is NOT rounded here (the shared-expert `bf16_scaled_add` that follows
+// rounds the residual it reads).
+static __device__ __forceinline__ float mq4g128v2_np_bf16rt(float v) {
+    if (!isfinite(v)) return v;
+    const unsigned int u = __float_as_uint(v);
+    const unsigned int lsb = (u >> 16) & 1u;
+    return __uint_as_float((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+#define MQ4G128V2_NP_RT(x) mq4g128v2_np_bf16rt(x)
+#else
+#define MQ4G128V2_NP_RT(x) (x)
 #endif
 
 static __device__ __forceinline__ const char* mq4g128v2_np_uniform_ptr(const char* p) {
@@ -130,10 +154,10 @@ extern "C" __global__ void HIPFIRE_MQ4G128V2_NINEPATH_KERNEL(
 #undef HBFLY4
 #undef HBFLY
             const float scale = 0.0883883476f;
-            xs[g][0] = __fmul_rn(__fmul_rn(v0, scale), sg2[0]);
-            xs[g][1] = __fmul_rn(__fmul_rn(v1, scale), sg2[1]);
-            xs[g][2] = __fmul_rn(__fmul_rn(v2, scale), sg2[2]);
-            xs[g][3] = __fmul_rn(__fmul_rn(v3, scale), sg2[3]);
+            xs[g][0] = MQ4G128V2_NP_RT(__fmul_rn(__fmul_rn(v0, scale), sg2[0]));
+            xs[g][1] = MQ4G128V2_NP_RT(__fmul_rn(__fmul_rn(v1, scale), sg2[1]));
+            xs[g][2] = MQ4G128V2_NP_RT(__fmul_rn(__fmul_rn(v2, scale), sg2[2]));
+            xs[g][3] = MQ4G128V2_NP_RT(__fmul_rn(__fmul_rn(v3, scale), sg2[3]));
         }
     }
 
@@ -187,7 +211,7 @@ extern "C" __global__ void HIPFIRE_MQ4G128V2_NINEPATH_KERNEL(
         for (int i = 0; i < 4; i++) s3[i] = s2[i] + s2[i + 4];
         const float s4a = s3[0] + s3[2];
         const float s4b = s3[1] + s3[3];
-        (&part[0][0])[t] = s4a + s4b;
+        (&part[0][0])[t] = MQ4G128V2_NP_RT(s4a + s4b);
     }
     __syncthreads();
 

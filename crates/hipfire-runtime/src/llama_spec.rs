@@ -9,8 +9,8 @@
 //! through `impl SpecTarget for LlamaBundle` (in `hipfire-arch-llama`).
 
 use crate::llama::{
-    argmax, forward_prefill_batch_capture, forward_scratch_embed, is_batchable_la, weight_gemv,
-    ForwardScratch, HiddenCaptureSink, KvCache, LlamaConfig, LlamaWeights, PrefillBatchScratch,
+    argmax, forward_prefill_batch_capture, forward_scratch_embed, weight_gemv, ForwardScratch,
+    HiddenCaptureSink, KvCache, LlamaConfig, LlamaWeights, PrefillBatchScratch,
 };
 use hip_bridge::HipResult;
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -48,15 +48,7 @@ fn batched_verify_eligible(
     let arch = gpu.arch.as_str();
     let kv_ok =
         kv_cache.quant_q8 || kv_cache.quant_asym2 || kv_cache.quant_asym3 || kv_cache.quant_asym4;
-    let weights_ok = weights.layers.iter().all(|l| {
-        is_batchable_la(l.wq.gpu_dtype, arch)
-            && is_batchable_la(l.wk.gpu_dtype, arch)
-            && is_batchable_la(l.wv.gpu_dtype, arch)
-            && is_batchable_la(l.wo.gpu_dtype, arch)
-            && is_batchable_la(l.w_gate.gpu_dtype, arch)
-            && is_batchable_la(l.w_up.gpu_dtype, arch)
-            && is_batchable_la(l.w_down.gpu_dtype, arch)
-    });
+    let weights_ok = crate::llama::layers_batchable(weights, arch);
     crate::config::get().prefill_batched
         && n >= MIN_BATCH
         && n <= pbs.max_batch

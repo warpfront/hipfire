@@ -1,0 +1,604 @@
+{
+  "schema": "railgun.g4.cache_table.v1",
+  "identity": {
+    "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+    "arch": "gfx1201",
+    "bus": "0000:03:00.0",
+    "compute_units": 64,
+    "data_class": "hip_malloc",
+    "data_provenance": {
+      "a8_scratch": {
+        "bytes": 707200,
+        "k": 1280,
+        "n": 520
+      },
+      "allocations": [
+        {
+          "address_range": {
+            "base": "0x7ab9dd400000",
+            "bytes": 16777216
+          },
+          "align_mod_128": 0,
+          "align_mod_4096": 0,
+          "allocator_path": "rdna_compute::pool::GpuPool::alloc -> HipRuntime::malloc (hipMalloc, default flags); the Gpu::alloc_tensor path of DecodeArena::new",
+          "base": "0x7ab9dd400000",
+          "pointer_attributes": {
+            "allocation_flags": 0,
+            "device": 0,
+            "host_pointer_null": true,
+            "is_managed": 0,
+            "mem_type": 2,
+            "mem_type_name": "device"
+          },
+          "requested_bytes": 16777216,
+          "role": "arena_equivalent",
+          "suballocated_in_existing_bo": false,
+          "sysfs_delta_bytes": {
+            "gtt_used": 0,
+            "vram_used": 16777216
+          }
+        },
+        {
+          "address_range": {
+            "base": "0x7abbf1412000",
+            "bytes": 707200
+          },
+          "align_mod_128": 0,
+          "align_mod_4096": 0,
+          "allocator_path": "HipRuntime::malloc(ceil(k/128) * n * 136) (hipMalloc, default flags); the ScratchState::reserve_int8_mmq_down -> grow_scratch_buffer path",
+          "base": "0x7abbf1412000",
+          "pointer_attributes": {
+            "allocation_flags": 0,
+            "device": 0,
+            "host_pointer_null": true,
+            "is_managed": 0,
+            "mem_type": 2,
+            "mem_type_name": "device"
+          },
+          "requested_bytes": 707200,
+          "role": "a8_scratch_equivalent",
+          "suballocated_in_existing_bo": true,
+          "sysfs_delta_bytes": {
+            "gtt_used": 0,
+            "vram_used": 0
+          }
+        }
+      ],
+      "api": "hipMalloc, default flags, device-local VRAM on the one visible device",
+      "class": "hip_malloc",
+      "hip_runtime": {
+        "device_pci_bus_id": "0000:03:00.0",
+        "major": 7,
+        "minor": 16
+      },
+      "sources": [
+        "crates/hipfire-arch-inkling2/src/decode_step.rs DecodeArena::new (alloc_tensor)",
+        "crates/rdna-compute/src/pool.rs GpuPool::alloc",
+        "crates/rdna-compute/src/scratch.rs grow_scratch_buffer, int8_mmq_x_needed",
+        "crates/hip-bridge/src/ffi.rs HipRuntime::malloc"
+      ]
+    },
+    "git_commit": "ae64d41291",
+    "kernel": "7.0.0-43-generic",
+    "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
+    "plan": [
+      {
+        "row": "raw_vmem",
+        "rungs": [
+          "wait",
+          "wait_inter_node"
+        ]
+      },
+      {
+        "row": "raw_smem",
+        "rungs": [
+          "wait_vmem",
+          "wait_inter_node"
+        ]
+      },
+      {
+        "row": "war",
+        "rungs": [
+          "none",
+          "wait_inter_node"
+        ]
+      },
+      {
+        "row": "waw",
+        "rungs": [
+          "none",
+          "wait_inter_node"
+        ]
+      }
+    ],
+    "rocm_version": "10.1.0",
+    "rocr_visible_devices": "GPU-9eb7aeda51c88ffd",
+    "stack": {
+      "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+      "amdgpu_params": {
+        "cwsr_enable": "1",
+        "hws_max_conc_proc": "-1",
+        "mcbp": "-1",
+        "mes": "0",
+        "sched_policy": "0"
+      },
+      "arch": "gfx1201",
+      "bus": "0000:03:00.0",
+      "firmware": {
+        "imu": "0x0c302b00",
+        "me": "0x00000b9a",
+        "mec": "0x00000cda",
+        "mec2": "absent",
+        "mes": "0x00000089",
+        "mes_kiq": "0x00000089",
+        "pfp": "0x00000bea",
+        "rlc": "0x00be7da0"
+      },
+      "kernel": "7.0.0-43-generic",
+      "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
+      "pci_device": "0x7551",
+      "pci_revision": "0xc0",
+      "pci_subsystem_device": "0x5413",
+      "queue_env": {
+        "GPU_MAX_HW_QUEUES": "unset",
+        "HSA_CU_MASK": "unset",
+        "HSA_ENABLE_INTERRUPT": "unset",
+        "HSA_ENABLE_SDMA": "unset"
+      },
+      "rocm_version": "10.1.0"
+    },
+    "stack_checks": {
+      "complete": true,
+      "inapplicable": [
+        "firmware.mec2: /sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this kernel"
+      ]
+    },
+    "stack_extra": {
+      "kfd_node": {
+        "array_count": 8,
+        "caches_count": 138,
+        "capability": 1752408704,
+        "capability2": 0,
+        "cpu_core_id_base": 0,
+        "cpu_cores_count": 0,
+        "ctl_stack_size": 28672,
+        "cu_per_simd_array": 8,
+        "cwsr_size": 30699520,
+        "debug_prop": 1495,
+        "device_id": 30033,
+        "domain": 0,
+        "drm_render_minor": 128,
+        "fw_version": 3290,
+        "gds_size_in_kb": 0,
+        "gfx_target_version": 120001,
+        "gpu_id": 23334,
+        "hive_id": 0,
+        "io_links_count": 1,
+        "lds_size_in_kb": 64,
+        "local_mem_size": 0,
+        "location_id": 768,
+        "max_engine_clk_ccompute": 5487,
+        "max_engine_clk_fcompute": 2350,
+        "max_slots_scratch_cu": 32,
+        "max_waves_per_simd": 16,
+        "mem_banks_count": 1,
+        "num_cp_queues": 4,
+        "num_gws": 64,
+        "num_sdma_engines": 2,
+        "num_sdma_queues_per_engine": 6,
+        "num_sdma_xgmi_engines": 0,
+        "num_xcc": 1,
+        "p2p_links_count": 3,
+        "sdma_fw_version": 36502,
+        "simd_arrays_per_engine": 2,
+        "simd_count": 128,
+        "simd_id_base": 2147487744,
+        "simd_per_cu": 2,
+        "unique_id": 11436802031428866045,
+        "vendor_id": 4098,
+        "wave_front_size": 32
+      },
+      "link": {
+        "current_speed": "32.0 GT/s PCIe",
+        "current_width": "16",
+        "max_speed": "32.0 GT/s PCIe",
+        "max_width": "16"
+      },
+      "mem_info_gtt_total": 103079215104,
+      "mem_info_vis_vram_total": 34208743424,
+      "mem_info_vram_total": 34208743424,
+      "pci_subsystem_vendor": "0x1849",
+      "pci_vendor": "0x1002",
+      "power_dpm_force_performance_level": "auto"
+    },
+    "started_at": "2026-12-01T11:11:25Z",
+    "transport": {
+      "aux_result_keys": "redline_rocr KernargPool::discover_device_local, three separate allocations",
+      "buffers": [
+        {
+          "base": "0x7abbf1400000",
+          "bytes": 65536,
+          "name": "aux"
+        },
+        {
+          "base": "0x7abbf1410000",
+          "bytes": 4096,
+          "name": "result"
+        },
+        {
+          "base": "0x7abbf1411000",
+          "bytes": 1536,
+          "name": "keys"
+        }
+      ],
+      "disjoint_from_data": true,
+      "kernargs_and_ib": "redline_rocr KernargPool::discover (host pool; kernargs fine-grained, IB executable)"
+    },
+    "x_pair": {
+      "differing_dword_indices": [
+        9
+      ],
+      "only_last_dword_differs": true,
+      "wait_inter_node": [
+        "c0004600",
+        "00000407",
+        "c0065800",
+        "00000000",
+        "ffffffff",
+        "00ffffff",
+        "00000000",
+        "00000000",
+        "0000000a",
+        "00010180"
+      ],
+      "wait_system": [
+        "c0004600",
+        "00000407",
+        "c0065800",
+        "00000000",
+        "ffffffff",
+        "00ffffff",
+        "00000000",
+        "00000000",
+        "0000000a",
+        "0000c3b1"
+      ]
+    }
+  },
+  "compile": {
+    "argv": [
+      "--genco",
+      "--offload-arch=gfx1201",
+      "-O3",
+      "-o"
+    ],
+    "code_object": "g4_probe.gfx1201.co",
+    "code_object_sha256": "c5f7b33d6407537616a27c6cfb1c4b6255787eaeaaabc5d4f6b2e1aabddcec36",
+    "hipcc": "/opt/rocm/bin/hipcc",
+    "hipcc_version": "HIP version: 7.16.26385-0000000 | AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606) | Target: x86_64-unknown-linux-gnu",
+    "source_sha256": "d04abcf925192576359b77a3a800e481be333bd68e72bfc65aab691daed40b83"
+  },
+  "merged_from": [
+    {
+      "row": "pre_writer_after_barrier",
+      "receipt": "invocations/hip-pw.pre_writer_after_barrier.json",
+      "sha256": "a11dfec10e80d623f7d3a27e4d917f7cafcc2148ef5c031ee2e0e34694ca5dfd"
+    },
+    {
+      "row": "pw_motif",
+      "receipt": "invocations/hip-motif.pw_motif.json",
+      "sha256": "ad5b90bba2743681c9ed3ab807e5ec578dbc1d92f247a5ae4bdae2f0c6c18b2e"
+    },
+    {
+      "row": "pw_motif_plant_epoch",
+      "receipt": "invocations/hip-motif.pw_motif_plant_epoch.json",
+      "sha256": "06113ea47ec84def0292a86b711709c89a5c81e05ae1438adc4ae03d4c60d8cb"
+    },
+    {
+      "row": "pw_motif_plant_raw",
+      "receipt": "invocations/hip-motif.pw_motif_plant_raw.json",
+      "sha256": "6769243b62bc523c65324d85ea988c7feb6180cd4c3a27e9258dc0defa305169"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "invocations/hip-backing.raw_smem.json",
+      "sha256": "ba1aa6264a956f57b94ecd2aa2f135be9a897351aefe21c8131d10587d05f7b1"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "invocations/hip-ref.raw_smem.json",
+      "sha256": "635b8238718649e7e1b9c44e8a3831eb36a7af8c53f266a4c5bdef96cdde7e99"
+    },
+    {
+      "row": "raw_vmem",
+      "receipt": "invocations/hip-backing.raw_vmem.json",
+      "sha256": "029bc784ae14b9c3f77fcb03db9ab50a7331cebcab654cf8426aa2db68e49ea0"
+    },
+    {
+      "row": "raw_vmem",
+      "receipt": "invocations/hip-ref.raw_vmem.json",
+      "sha256": "18b54d3e3a3299c56513a0a886ff171f0f9b5dfeab9f32532179710c3cac3619"
+    },
+    {
+      "row": "raw_vmem_plant_epoch",
+      "receipt": "invocations/hip-motif.raw_vmem_plant_epoch.json",
+      "sha256": "764989fef9be7531818d1d6852762685fa65b0a9288cddcdce6f0cf6accfb4c8"
+    },
+    {
+      "row": "war",
+      "receipt": "invocations/hip-backing.war.json",
+      "sha256": "eeafe834251c01e735d1927e510ca69b3a498a554be18e1878fb689b626c1327"
+    },
+    {
+      "row": "war",
+      "receipt": "invocations/hip-ref.war.json",
+      "sha256": "ab0d186f292a7b522f7daf40a4de8ac41c987b5ce603a09666360c53da4f2742"
+    },
+    {
+      "row": "war_pre_writer",
+      "receipt": "invocations/hip-pw.war_pre_writer.json",
+      "sha256": "747deaf4de2dc6a0138dc30d48eb12705fb6742583f07ed8b4cfa743c302f65e"
+    },
+    {
+      "row": "waw",
+      "receipt": "invocations/hip-backing.waw.json",
+      "sha256": "d8f4e2c4bc450d4689288526ffe610a3180939c76e2d7ef41a197a8f2071c847"
+    },
+    {
+      "row": "waw",
+      "receipt": "invocations/hip-ref.waw.json",
+      "sha256": "86fddf62f8e3d9b4841a39937d4a409ef6c103ddd2fc4a84aed498c4c60d1f9a"
+    }
+  ],
+  "ladder": [
+    {
+      "rung": "none",
+      "emits": "no packet"
+    },
+    {
+      "rung": "wait",
+      "emits": "CS_PARTIAL_FLUSH"
+    },
+    {
+      "rung": "wait_vmem",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x300 (HipLlvmVmemL1: GLV|GL1)"
+    },
+    {
+      "rung": "wait_inter_node",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x10180 (acquire_inter_node_gfx12: GLK|GLV|SEQ)"
+    },
+    {
+      "rung": "wait_l1",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x380 (SameAgentParallelL1: GLK|GLV|GL1)"
+    },
+    {
+      "rung": "wait_global",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0xc380 (RadvGlobal: +GL2 INV|WB)"
+    },
+    {
+      "rung": "wait_system",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0xc3b1 (acquire_system_gfx12)"
+    }
+  ],
+  "rows": [
+    {
+      "row": "pre_writer_after_barrier",
+      "weakest_safe_rung": "none",
+      "next_weaker_rung_shown_stale": false,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "pw_motif",
+      "weakest_safe_rung": "wait_inter_node",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 382336,
+          "stale_trials": 382336
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048704,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048704,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "pw_motif_plant_epoch",
+      "weakest_safe_rung": null,
+      "next_weaker_rung_shown_stale": null,
+      "trials": [
+        {
+          "rung": "wait_inter_node",
+          "trials": 16512,
+          "stale_trials": 16512
+        }
+      ]
+    },
+    {
+      "row": "pw_motif_plant_raw",
+      "weakest_safe_rung": null,
+      "next_weaker_rung_shown_stale": null,
+      "trials": [
+        {
+          "rung": "wait_inter_node",
+          "trials": 16512,
+          "stale_trials": 11852
+        }
+      ]
+    },
+    {
+      "row": "raw_smem",
+      "weakest_safe_rung": "wait_inter_node",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "wait_vmem",
+          "trials": 245760,
+          "stale_trials": 180224
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "raw_vmem",
+      "weakest_safe_rung": "wait_inter_node",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "wait",
+          "trials": 245760,
+          "stale_trials": 180346
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "raw_vmem_plant_epoch",
+      "weakest_safe_rung": null,
+      "next_weaker_rung_shown_stale": null,
+      "trials": [
+        {
+          "rung": "wait_inter_node",
+          "trials": 16384,
+          "stale_trials": 16384
+        }
+      ]
+    },
+    {
+      "row": "war",
+      "weakest_safe_rung": "wait_inter_node",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "war_pre_writer",
+      "weakest_safe_rung": "wait",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_vmem",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_l1",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_global",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "waw",
+      "weakest_safe_rung": "wait_inter_node",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    }
+  ],
+  "verdict": {
+    "outcome": "PASS",
+    "data_class": "hip_malloc"
+  }
+}

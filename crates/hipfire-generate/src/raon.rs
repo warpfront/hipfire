@@ -236,6 +236,7 @@ pub fn generate_raon(
     stop: &[String],
     min_tokens: usize,
     enable_thinking: bool,
+    request_seed: u32,
 ) {
     let Some((vocab, eos_tokens, defaults, cap)) = m
         .raon()
@@ -375,6 +376,52 @@ pub fn generate_raon(
          pool_mib={pool_mib} resident_mib={resident_mib} budget_mib={budget_mib}",
         prompt_tokens.len(),
     );
+    // G12: on the engine loop when the flag is set and the load admits it; a
+    // decline (nothing emitted) keeps the loop below.
+    if crate::engine::runs_on_engine(GenerationRoute::RaonAr) {
+        let protocol = crate::engine::chatml::ChatMl {
+            started_in_think,
+            tools: tools.is_some_and(|t| !t.is_empty()),
+            stop,
+            min_tokens,
+            max_think_tokens,
+            eos: &eos_tokens,
+        };
+        let request = crate::engine::run::Request {
+            sampler: hipfire_runtime::sampler::SamplerConfig {
+                temperature: sampling.temp,
+                top_p: sampling.top_p,
+                repeat_penalty: sampling.repeat_penalty,
+                repeat_window: resolved.repeat_window,
+                presence_penalty: resolved.presence_penalty,
+                frequency_penalty: sampling.frequency_penalty,
+                blocked_tokens: Vec::new(),
+                top_k: resolved.top_k,
+                min_p: sampling.min_p,
+            },
+            max_tokens,
+            seed: request_seed,
+            opened: false,
+            context_fit: false,
+            spec: None,
+            generated_only_penalties: true,
+        };
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            GenerationRoute::RaonAr,
+            &prompt_tokens,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
     // The device restore/reset itself runs inside the prefill callback, after
     // `gen_start`, so a failed restore takes the one fail-closed terminal.
     m.seq_pos = 0;
@@ -511,12 +558,11 @@ fn spec_prompt_matches_ar(
 ///   no `reasoning_effort` is forwarded (the template reads none), and a
 ///   request the shared body would render differently
 ///   ([`spec_prompt_matches_ar`]) takes the AR route;
-/// * the speculative route prefills cold and never touches the session
-///   cache (the AR route reuses cold-exact session snapshots): the device
-///   state (the bundle's public reset also forgets the live session state),
-///   the conversation mirror and the assistant-turn cache are cleared first,
-///   so the shared body plans a cold prefill of the full render and never
-///   splices cached tokens into it;
+/// * the speculative route reuses the AR route's cold-exact session snapshots:
+///   the shared body plans the deepest one the draft can resume
+///   (`ArchModel::spec_session_reuse`), else prefills cold; the conversation
+///   mirror and the assistant-turn cache are cleared first, so the shared body
+///   never splices cached tokens into the render;
 /// * the sampling is the AR route's: `top_k` and the presence penalty after
 ///   the card defaults ([`RaonSampling::resolve`]), the penalty window sized
 ///   to cover the generation, and the penalties over the generated tokens
@@ -562,6 +608,7 @@ pub fn generate_raon_spec(
             stop,
             min_tokens,
             enable_thinking,
+            request_seed as u32,
         )
     };
     let Some(defaults) = m.raon().map(|b| b.config.generation.clone()) else {
@@ -575,6 +622,11 @@ pub fn generate_raon_spec(
         tools,
         enable_thinking,
     ) {
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::SpecToAr,
+            "the speculative render opens a different channel than AR",
+        );
         return ar(m, gpu, stdout);
     }
     let resolved = sampling.resolve(&defaults, max_tokens);
@@ -582,7 +634,7 @@ pub fn generate_raon_spec(
     m.conversation_tokens.clear();
     m.asst_turn_cache.clear();
     // The speculative prefill and verify windows may grow the context up to
-    // the reserved rows: session snapshots (kept for the AR route) yield first.
+    // the reserved rows: session snapshots yield first, before the plan.
     if let Some(b) = m.raon_mut() {
         let cap = b.max_seq();
         b.release_session_for_growth(gpu, cap);
@@ -615,6 +667,7 @@ pub fn generate_raon_spec(
         request_seed,
         None,
         enable_thinking,
+        false,
     ) {
         return;
     }
@@ -648,9 +701,8 @@ fn asst_cache_probe(
         let stripped = crate::common::strip_think_for_fingerprint(&msg.content);
         let normalized = hipfire_runtime::tokenizer::maybe_normalize_prompt(&stripped).into_owned();
         let fp = hipfire_engine::turn_cache::asst_turn_fingerprint(&normalized, &msg.tool_calls);
-        if let Some(turn) = m
-            .asst_turn_cache
-            .get_for_reasoning(&fp, msg.reasoning_content.as_deref())
+        if let Some(turn) =
+            crate::common::lookup_echoed_asst_turn(&mut m.asst_turn_cache, fp, &normalized, msg)
         {
             hits += 1;
             if turn

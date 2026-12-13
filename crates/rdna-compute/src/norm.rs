@@ -464,6 +464,152 @@ impl Gpu {
         result
     }
 
+    /// Gemma4 batched weighted RMSNorm for independent Q, K, and optional V
+    /// heads. `q_heads` and `kv_heads` count all tokens; each tensor is in-place.
+    pub fn gemma4_rmsnorm_qkv_f32(
+        &mut self,
+        q: &GpuTensor,
+        qw: &GpuTensor,
+        k: &GpuTensor,
+        kw: &GpuTensor,
+        v: &GpuTensor,
+        vw: Option<&GpuTensor>,
+        q_heads: usize,
+        kv_heads: usize,
+        n: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemma4_rmsnorm_f32",
+            kernels::GEMMA4_RMSNORM_F32_SRC,
+            "gemma4_rmsnorm_qkv_f32",
+        )?;
+
+        let q_ptr = q.buf.as_ptr();
+        let qw_ptr = qw.buf.as_ptr();
+        let k_ptr = k.buf.as_ptr();
+        let kw_ptr = kw.buf.as_ptr();
+        let v_ptr = v.buf.as_ptr();
+        let vw_ptr = vw.map_or(std::ptr::null_mut(), |w| w.buf.as_ptr());
+        let q_heads_val = q_heads as i32;
+        let kv_heads_val = kv_heads as i32;
+        let n_val = n as i32;
+        let eps_val = eps;
+        let v_heads = if vw.is_some() { kv_heads } else { 0 };
+        let heads = q_heads + kv_heads + v_heads;
+
+        let mut params: [*mut c_void; 10] = [
+            &q_ptr as *const _ as *mut c_void,
+            &qw_ptr as *const _ as *mut c_void,
+            &k_ptr as *const _ as *mut c_void,
+            &kw_ptr as *const _ as *mut c_void,
+            &v_ptr as *const _ as *mut c_void,
+            &vw_ptr as *const _ as *mut c_void,
+            &q_heads_val as *const _ as *mut c_void,
+            &kv_heads_val as *const _ as *mut c_void,
+            &n_val as *const _ as *mut c_void,
+            &eps_val as *const _ as *mut c_void,
+        ];
+
+        let block_size = 256u32.min(n as u32);
+        let shared_mem = block_size * 4;
+        let bytes = crate::profile::rmsnorm_bytes(heads * n);
+        let timer =
+            crate::profile::begin_timer(&self.hip, "rmsnorm", "gemma4_rmsnorm_qkv_f32", bytes);
+        let result = self.launch_maybe_blob(
+            "gemma4_rmsnorm_qkv_f32",
+            [heads as u32, 1, 1],
+            [block_size, 1, 1],
+            shared_mem,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(q_ptr);
+                b.push_ptr(qw_ptr);
+                b.push_ptr(k_ptr);
+                b.push_ptr(kw_ptr);
+                b.push_ptr(v_ptr);
+                b.push_ptr(vw_ptr);
+                b.push_i32(q_heads_val);
+                b.push_i32(kv_heads_val);
+                b.push_i32(n_val);
+                b.push_f32(eps_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// Gemma4 batched RMSNorm plus a non-aliasing residual add, byte-identical
+    /// to `rmsnorm_batched` followed by an f32 residual add.
+    /// `x`, `w`, `residual`, and `out` must not alias.
+    pub fn gemma4_rmsnorm_residual_f32(
+        &mut self,
+        x: &GpuTensor,
+        w: &GpuTensor,
+        residual: &GpuTensor,
+        out: &GpuTensor,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemma4_rmsnorm_f32",
+            kernels::GEMMA4_RMSNORM_F32_SRC,
+            "gemma4_rmsnorm_residual_f32",
+        )?;
+
+        let x_ptr = x.buf.as_ptr();
+        let w_ptr = w.buf.as_ptr();
+        let residual_ptr = residual.buf.as_ptr();
+        let out_ptr = out.buf.as_ptr();
+        let rows_val = rows as i32;
+        let n_val = n as i32;
+        let eps_val = eps;
+        let mut params: [*mut c_void; 7] = [
+            &x_ptr as *const _ as *mut c_void,
+            &w_ptr as *const _ as *mut c_void,
+            &residual_ptr as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &rows_val as *const _ as *mut c_void,
+            &n_val as *const _ as *mut c_void,
+            &eps_val as *const _ as *mut c_void,
+        ];
+
+        let block_size = 256u32.min(n as u32);
+        let shared_mem = block_size * 4;
+        let bytes = crate::profile::rmsnorm_bytes(rows * n);
+        let timer =
+            crate::profile::begin_timer(&self.hip, "rmsnorm", "gemma4_rmsnorm_residual_f32", bytes);
+        let result = self.launch_maybe_blob(
+            "gemma4_rmsnorm_residual_f32",
+            [rows as u32, 1, 1],
+            [block_size, 1, 1],
+            shared_mem,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(x_ptr);
+                b.push_ptr(w_ptr);
+                b.push_ptr(residual_ptr);
+                b.push_ptr(out_ptr);
+                b.push_i32(rows_val);
+                b.push_i32(n_val);
+                b.push_f32(eps_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// Fused sandwich post-norm + residual-add (gemma4 L4):
     ///   out[r,i] = residual[r,i] + rmsnorm(x[r,i], weight[i])
     /// Collapses the (rmsnorm_f32 -> memcpy(out<-residual) -> add_inplace_f32)
@@ -1219,8 +1365,8 @@ impl Gpu {
     /// Mirrors the host `softmax_temp_into` (apply temp to each logit, max over
     /// scaled logits, exp(scaled - max), normalize). The GPU reduction order
     /// (tree) differs from the host sequential sum, so the result is
-    /// DISTRIBUTION-parity, NOT byte-identical — used only on the DFlash
-    /// sampled path.
+    /// DISTRIBUTION-parity with the host, NOT byte-identical. Users: the DFlash
+    /// sampled path, and the routed-only softmax MoE prefill route (temp 1).
     pub fn softmax_temp_batched_into_f32(
         &mut self,
         logits: &GpuTensor,
@@ -1668,6 +1814,80 @@ impl Gpu {
         result
     }
 
+    /// LFM3 zero-tail partial RoPE (`full_attention` layers,
+    /// partial_rotary_factor < 1.0): rotates pairs (d, d + head_dim/2) for
+    /// d < rope_angles with freq base^(-2d/head_dim) — HF
+    /// modeling_lfm3.py `compute_default_rope_parameters`. Dims in
+    /// [rope_angles, head_dim/2) and their rotate_half partners pass through.
+    /// `rope_partial_halfsplit_f32` cannot express this layout (see the
+    /// kernel header); full-rotary layers (partial = 1.0) keep the halfsplit
+    /// kernel, where the two coincide.
+    #[cfg(feature = "deltanet")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_zero_tail_f32(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        pos_buf: &hip_bridge::DeviceBuffer,
+        n_heads_q: usize,
+        n_heads_k: usize,
+        head_dim: usize,
+        rope_angles: usize,
+        freq_base: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "rope_zero_tail",
+            kernels::ROPE_ZERO_TAIL_SRC,
+            "rope_zero_tail_f32",
+        )?;
+        let qp = q.buf.as_ptr();
+        let kp = k.buf.as_ptr();
+        let pp = pos_buf.as_ptr();
+        let nhq = n_heads_q as i32;
+        let nhk = n_heads_k as i32;
+        let hd = head_dim as i32;
+        let ra = rope_angles as i32;
+        let fb = freq_base;
+        let n_pairs = rope_angles as u32;
+        let block = 32u32.min(n_pairs).max(1);
+        let grid = [(n_pairs + block - 1) / block, 1, 1];
+        let bytes = crate::profile::rope_bytes(n_heads_q, n_heads_k, head_dim);
+        let timer = crate::profile::begin_timer(&self.hip, "rope", "rope_zero_tail_f32", bytes);
+        let mut params: Vec<*mut c_void> = vec![
+            &qp as *const _ as *mut c_void,
+            &kp as *const _ as *mut c_void,
+            &pp as *const _ as *mut c_void,
+            &nhq as *const _ as *mut c_void,
+            &nhk as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &ra as *const _ as *mut c_void,
+            &fb as *const _ as *mut c_void,
+        ];
+        let result = self.launch_maybe_blob(
+            "rope_zero_tail_f32",
+            grid,
+            [block, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(qp);
+                b.push_ptr(kp);
+                b.push_ptr(pp);
+                b.push_i32(nhq);
+                b.push_i32(nhk);
+                b.push_i32(hd);
+                b.push_i32(ra);
+                b.push_f32(fb);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
     /// Exact gfx1100 Qwen3.6 full-attention preparation. Replaces the
     /// dependent deinterleave, Q RMS, K RMS, and partial half-split RoPE
     /// dispatches with one head-local launch. Admission is enforced by the
@@ -3244,6 +3464,58 @@ impl Gpu {
         result
     }
 
+    /// LFM3 attention output gate: `out[i] *= sigmoid(gate[i / head_dim])`.
+    /// `out` is `[n_heads * head_dim]` in/out; `gate` is `[n_heads]` pre-sigmoid
+    /// logits. One launch replaces `sigmoid_f32(gate)` + a per-head broadcast
+    /// multiply — the gate LFM3's `Lfm3Attention` applies before `o_proj`.
+    pub fn sigmoid_head_gate_mul_f32(
+        &mut self,
+        out: &GpuTensor,
+        gate: &GpuTensor,
+        head_dim: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "sigmoid_head_gate_mul",
+            kernels::SIGMOID_HEAD_GATE_MUL_SRC,
+            "sigmoid_head_gate_mul_f32",
+        )?;
+        let op = out.buf.as_ptr();
+        let gp = gate.buf.as_ptr();
+        let hd = head_dim as i32;
+        let total = out.numel() as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &op as *const _ as *mut c_void,
+            &gp as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &total as *const _ as *mut c_void,
+        ];
+        let block = 256u32;
+        let grid = ((total as u32) + block - 1) / block;
+        let bytes = crate::profile::elementwise1_bytes(total as usize) * 3;
+        let timer =
+            crate::profile::begin_timer(&self.hip, "fused", "sigmoid_head_gate_mul_f32", bytes);
+        let result = self.launch_maybe_blob(
+            "sigmoid_head_gate_mul_f32",
+            [grid, 1, 1],
+            [block, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(op);
+                b.push_ptr(gp);
+                b.push_i32(hd);
+                b.push_i32(total);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// LFM2 LIV double-gated short-conv, single-token decode. Reads the in_proj
     /// output `bcx` [batch, 3*channels] (B | C_gate | x layout), applies the
     /// B*x pre-gate, runs the depthwise causal conv over the rolling `state`
@@ -4070,6 +4342,213 @@ impl Gpu {
                 },
             )
         };
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// One launch for every live slot's Q8 GDN recurrence.
+    ///
+    /// Each table row is one independent sequence (disjoint S / scales / EF).
+    /// Q/K/V/gate/beta/output point at that slot's packed-batch rows. The
+    /// kernarg keeps the scalar `gated_delta_net_q8_fast` prefix so retained
+    /// PM4 patches the requant frame at offset 76. Lane 0 is those prefix
+    /// pointers (HIP Resource wait sees them). Lanes 1..=3 follow as nine
+    /// explicit pointer args each (`SLOTS_MAX = 4` lanes; a by-value table
+    /// hid them from alias analysis). All rows share `n_tokens` (decode is
+    /// 1), and `lanes.len()` is grid.z, 1..=`SLOTS_MAX`.
+    /// Byte-identical to one `gated_delta_net_q8_batch_seq` per row
+    /// over that row's views, with frames reserved once as
+    /// `n_tokens * n_lanes`.
+    #[cfg(feature = "deltanet")]
+    pub fn gated_delta_net_q8_fast_slots(
+        &mut self,
+        lanes: &[crate::dflash_gdn_replay::GdnLayerTable],
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> HipResult<()> {
+        const SLOTS_MAX: usize = 4;
+        if lanes.is_empty() || n_tokens == 0 {
+            return Ok(());
+        }
+        if !(1..=SLOTS_MAX).contains(&lanes.len()) {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gated_delta_net_q8_fast_slots: {} lanes outside 1..={SLOTS_MAX}",
+                    lanes.len()
+                ),
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gated_delta_net_q8_fast_slots",
+            kernels::GATED_DELTA_NET_Q8_FAST_SLOTS_SRC,
+            "gated_delta_net_q8_fast_slots",
+        )?;
+        let n_tiles = (128 / 4) as u32;
+        let empty = crate::dflash_gdn_replay::GdnLayerTable {
+            q: 0,
+            k: 0,
+            v: 0,
+            gate: 0,
+            beta: 0,
+            s_q8: 0,
+            s_scales: 0,
+            output: 0,
+            ef: 0,
+        };
+        let lane0 = lanes[0];
+        let lane1 = lanes.get(1).copied().unwrap_or(empty);
+        let lane2 = lanes.get(2).copied().unwrap_or(empty);
+        let lane3 = lanes.get(3).copied().unwrap_or(empty);
+        let mut qp = lane0.q as *mut c_void;
+        let mut kp = lane0.k as *mut c_void;
+        let mut vp = lane0.v as *mut c_void;
+        let mut gp = lane0.gate as *mut c_void;
+        let mut bp = lane0.beta as *mut c_void;
+        let mut sp = lane0.s_q8 as *mut c_void;
+        let mut scp = lane0.s_scales as *mut c_void;
+        let mut op = lane0.output as *mut c_void;
+        let mut nt = n_tokens as i32;
+        let mut nh = n_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut fr = reserve_gdn_requant_frames((n_tokens * lanes.len()) as u32) as i32;
+        let mut efp = lane0.ef as *mut c_void;
+        let mut qk_ratio = 1i32;
+        let mut q1 = lane1.q as *mut c_void;
+        let mut k1 = lane1.k as *mut c_void;
+        let mut v1 = lane1.v as *mut c_void;
+        let mut g1 = lane1.gate as *mut c_void;
+        let mut b1 = lane1.beta as *mut c_void;
+        let mut s1 = lane1.s_q8 as *mut c_void;
+        let mut sc1 = lane1.s_scales as *mut c_void;
+        let mut o1 = lane1.output as *mut c_void;
+        let mut ef1 = lane1.ef as *mut c_void;
+        let mut q2 = lane2.q as *mut c_void;
+        let mut k2 = lane2.k as *mut c_void;
+        let mut v2 = lane2.v as *mut c_void;
+        let mut g2 = lane2.gate as *mut c_void;
+        let mut b2 = lane2.beta as *mut c_void;
+        let mut s2 = lane2.s_q8 as *mut c_void;
+        let mut sc2 = lane2.s_scales as *mut c_void;
+        let mut o2 = lane2.output as *mut c_void;
+        let mut ef2 = lane2.ef as *mut c_void;
+        let mut q3 = lane3.q as *mut c_void;
+        let mut k3 = lane3.k as *mut c_void;
+        let mut v3 = lane3.v as *mut c_void;
+        let mut g3 = lane3.gate as *mut c_void;
+        let mut b3 = lane3.beta as *mut c_void;
+        let mut s3 = lane3.s_q8 as *mut c_void;
+        let mut sc3 = lane3.s_scales as *mut c_void;
+        let mut o3 = lane3.output as *mut c_void;
+        let mut ef3 = lane3.ef as *mut c_void;
+        let bytes =
+            crate::profile::gated_delta_net_q8_bytes(n_tokens, n_heads, head_dim) * lanes.len();
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "deltanet",
+            "gated_delta_net_q8_fast_slots",
+            bytes,
+        );
+        let mut params: Vec<*mut c_void> = vec![
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut scp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nt as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut fr as *mut _ as *mut c_void,
+            &mut efp as *mut _ as *mut c_void,
+            &mut qk_ratio as *mut _ as *mut c_void,
+            &mut q1 as *mut _ as *mut c_void,
+            &mut k1 as *mut _ as *mut c_void,
+            &mut v1 as *mut _ as *mut c_void,
+            &mut g1 as *mut _ as *mut c_void,
+            &mut b1 as *mut _ as *mut c_void,
+            &mut s1 as *mut _ as *mut c_void,
+            &mut sc1 as *mut _ as *mut c_void,
+            &mut o1 as *mut _ as *mut c_void,
+            &mut ef1 as *mut _ as *mut c_void,
+            &mut q2 as *mut _ as *mut c_void,
+            &mut k2 as *mut _ as *mut c_void,
+            &mut v2 as *mut _ as *mut c_void,
+            &mut g2 as *mut _ as *mut c_void,
+            &mut b2 as *mut _ as *mut c_void,
+            &mut s2 as *mut _ as *mut c_void,
+            &mut sc2 as *mut _ as *mut c_void,
+            &mut o2 as *mut _ as *mut c_void,
+            &mut ef2 as *mut _ as *mut c_void,
+            &mut q3 as *mut _ as *mut c_void,
+            &mut k3 as *mut _ as *mut c_void,
+            &mut v3 as *mut _ as *mut c_void,
+            &mut g3 as *mut _ as *mut c_void,
+            &mut b3 as *mut _ as *mut c_void,
+            &mut s3 as *mut _ as *mut c_void,
+            &mut sc3 as *mut _ as *mut c_void,
+            &mut o3 as *mut _ as *mut c_void,
+            &mut ef3 as *mut _ as *mut c_void,
+        ];
+        let n_lanes = lanes.len() as u32;
+        let result = self.launch_maybe_blob(
+            "gated_delta_net_q8_fast_slots",
+            [n_heads as u32, n_tiles, n_lanes],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(qp);
+                b.push_ptr(kp);
+                b.push_ptr(vp);
+                b.push_ptr(gp);
+                b.push_ptr(bp);
+                b.push_ptr(sp);
+                b.push_ptr(scp);
+                b.push_ptr(op);
+                b.push_i32(nt);
+                b.push_i32(nh);
+                b.push_i32(hd);
+                b.push_i32(fr);
+                b.push_ptr(efp);
+                b.push_i32(qk_ratio);
+                b.push_ptr(q1);
+                b.push_ptr(k1);
+                b.push_ptr(v1);
+                b.push_ptr(g1);
+                b.push_ptr(b1);
+                b.push_ptr(s1);
+                b.push_ptr(sc1);
+                b.push_ptr(o1);
+                b.push_ptr(ef1);
+                b.push_ptr(q2);
+                b.push_ptr(k2);
+                b.push_ptr(v2);
+                b.push_ptr(g2);
+                b.push_ptr(b2);
+                b.push_ptr(s2);
+                b.push_ptr(sc2);
+                b.push_ptr(o2);
+                b.push_ptr(ef2);
+                b.push_ptr(q3);
+                b.push_ptr(k3);
+                b.push_ptr(v3);
+                b.push_ptr(g3);
+                b.push_ptr(b3);
+                b.push_ptr(s3);
+                b.push_ptr(sc3);
+                b.push_ptr(o3);
+                b.push_ptr(ef3);
+                b
+            },
+        );
         if let Some(t) = timer {
             t.finish(&self.hip);
         }
@@ -5485,32 +5964,27 @@ impl Gpu {
         Ok(())
     }
 
-    /// Row-major GDN preparation is exact on gfx11. Disable for A/B via
-    /// `HIPFIRE_GDN_PREP_GFX11=0`.
+    /// Row-major GDN preparation is exact on gfx11.
     #[cfg(feature = "deltanet")]
     fn gdn_chunk_prep_gfx11(&self) -> bool {
         matches!(self.arch.as_str(), "gfx1100" | "gfx1151")
-            && hipfire_config::developer_var("HIPFIRE_GDN_PREP_GFX11").as_deref() != Ok("0")
     }
 
     #[cfg(feature = "deltanet")]
     fn gdn_chunk_kkt_gfx1100(&self) -> bool {
         self.arch == "gfx1100"
-            && hipfire_config::developer_var("HIPFIRE_GDN_KKT_GFX1100").as_deref() != Ok("0")
     }
 
     /// One KKT launch per layer ([`Self::gdn_chunk_kkt_solve_batched`]) instead
-    /// of one per commit segment (gfx1201, default on;
-    /// `HIPFIRE_GDN_KKT_BATCHED=0` keeps the per-segment launches). The caller
+    /// of one per commit segment (exact gfx1201, byte-identical). The caller
     /// also requires 64-row-aligned segments and more than one of them.
     #[cfg(feature = "deltanet")]
     pub fn gdn_kkt_batched_enabled(&self) -> bool {
-        self.arch == "gfx1201" && hipfire_config::developer_bool("HIPFIRE_GDN_KKT_BATCHED", true)
+        self.arch == "gfx1201"
     }
 
     /// One chunk-scan launch per layer ([`Self::gdn_chunk_scan_layer_mseg`])
-    /// instead of one per 512-row commit segment (gfx1201 bf16 `out`,
-    /// default on; `HIPFIRE_GDN_SCAN_MSEG=0` keeps the per-segment launches).
+    /// instead of one per 512-row commit segment (gfx1201 bf16 `out` only).
     /// The caller also requires batched KKT A blocks for every row.
     #[cfg(feature = "deltanet")]
     pub fn gdn_scan_mseg_enabled(&self, out: GdnScanOut, segment_rows: usize) -> bool {
@@ -5518,7 +5992,6 @@ impl Gpu {
             && out == GdnScanOut::Bf16
             && segment_rows == 512
             && hipfire_config::developer_var("HIPFIRE_GDN_SCAN_OUT_EMU").is_err()
-            && hipfire_config::developer_bool("HIPFIRE_GDN_SCAN_MSEG", true)
     }
 
     /// Every 512-row commit segment of one layer's GDN chunk scan in one
@@ -5659,13 +6132,13 @@ impl Gpu {
     /// quality diagnostic that rounds every `out` value to bf16/f16 RNE while
     /// keeping the f32 store; `emu_bf16` is the byte oracle of the bf16 plane.
     /// Exact gfx1151 runs its pipelined twin (`gdn_chunk_scan_gfx1151`,
-    /// byte-identical); `HIPFIRE_GFX1151_GDN_SCAN=0` restores `gdn_chunk_scan`.
+    /// byte-identical).
     #[cfg(feature = "deltanet")]
     fn gdn_chunk_scan_module(&self, out: GdnScanOut) -> HipResult<(&'static str, &'static str)> {
         let emu = hipfire_config::developer_var("HIPFIRE_GDN_SCAN_OUT_EMU").ok();
         match (self.arch.as_str(), out, emu.as_deref()) {
             ("gfx1201", GdnScanOut::Bf16, None) => Ok(("gdn_chunk_scan_bf16", kernels::GDN_CHUNK_SCAN_BF16_SRC)),
-            ("gfx1151", GdnScanOut::F32, None) if hipfire_config::developer_bool("HIPFIRE_GFX1151_GDN_SCAN", true) => {
+            ("gfx1151", GdnScanOut::F32, None) => {
                 Ok(("gdn_chunk_scan_gfx1151", kernels::GDN_CHUNK_SCAN_GFX1151_SRC))
             }
             (_, GdnScanOut::F32, None) => Ok(("gdn_chunk_scan", kernels::GDN_CHUNK_SCAN_SRC)),
@@ -5807,13 +6280,11 @@ impl Gpu {
         })
     }
 
-    /// The fused F2 QKVZA+GDN route (gfx1201, default on; `HIPFIRE_GDN_PREP_FUSED=0`
-    /// keeps the f32 projection + `gdn_chunk_prep`). The GEMM itself is admitted
+    /// The fused F2 QKVZA+GDN route (gfx1201). The GEMM itself is admitted
     /// separately by [`Self::gemm_qkvza_mq4g256v2_fp8_gdn_prepared`].
     #[cfg(feature = "deltanet")]
     pub fn gdn_prep_fused_enabled(&self) -> bool {
         self.arch == "gfx1201"
-            && hipfire_config::developer_var("HIPFIRE_GDN_PREP_FUSED").as_deref() != Ok("0")
     }
 
     /// JIT the completion pass before the projection mutates anything.
@@ -7639,6 +8110,106 @@ impl Gpu {
         )
     }
 
+    /// Exact (erf) GELU: 0.5 * x * (1 + erf(x/sqrt(2))). In-place capable.
+    /// Used by the LFM3-VL multi-modal projector (nn.GELU, approximate="none").
+    /// GRAPH-1: launches via `launch_maybe_blob` — the raw `launch_kernel`
+    /// path dangles its stack kernargs under hipGraph capture.
+    pub fn gelu_erf_f32(&mut self, x: &GpuTensor, out: &GpuTensor, n: usize) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel("gelu_erf_f32", kernels::GELU_ERF_SRC, "gelu_erf_f32")?;
+        let xp = x.buf.as_ptr();
+        let op = out.buf.as_ptr();
+        let ni = n as i32;
+        let blocks = ((n + 255) / 256) as u32;
+        let mut params: Vec<*mut c_void> = vec![
+            &xp as *const _ as *mut c_void,
+            &op as *const _ as *mut c_void,
+            &ni as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "gelu_erf_f32",
+            [blocks, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(xp);
+                b.push_ptr(op);
+                b.push_i32(ni);
+                b
+            },
+        )
+    }
+
+    /// LFM3-VL vision conv layer: double-gated depthwise 2D convolution.
+    /// `bcx` is `[N, 3*hidden]` (B|C|x), `weight` is `[hidden, 3, 3]` flattened
+    /// (`[hidden*9]`), `out` is `[N, hidden]` = C * depthwise_conv(B*x). Patches
+    /// are in `(gy,gx,sy,sx)` merge-grouped order; the conv runs over the full
+    /// `(grid_h, grid_w)` raster grid with zero padding.
+    pub fn conv2d_gated_f32(
+        &mut self,
+        bcx: &GpuTensor,
+        weight: &GpuTensor,
+        out: &GpuTensor,
+        n: usize,
+        hidden: usize,
+        grid_h: usize,
+        grid_w: usize,
+        sms: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "conv2d_gated_f32",
+            kernels::CONV2D_GATED_SRC,
+            "conv2d_gated_f32",
+        )?;
+        // GRAPH-1: launches via `launch_maybe_blob` — the raw `launch_kernel`
+        // path dangles its stack kernargs under hipGraph capture.
+        let bp = bcx.buf.as_ptr();
+        let wp = weight.buf.as_ptr();
+        let op = out.buf.as_ptr();
+        let ni = n as i32;
+        let hi = hidden as i32;
+        let gh = grid_h as i32;
+        let gw = grid_w as i32;
+        let sm = sms as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &bp as *const _ as *mut c_void,
+            &wp as *const _ as *mut c_void,
+            &op as *const _ as *mut c_void,
+            &ni as *const _ as *mut c_void,
+            &hi as *const _ as *mut c_void,
+            &gh as *const _ as *mut c_void,
+            &gw as *const _ as *mut c_void,
+            &sm as *const _ as *mut c_void,
+        ];
+        // 16x16 thread block → grid [ceil(N/16), ceil(hidden/16)].
+        let bx = 16u32;
+        let by = 16u32;
+        let gx = ((n as u32) + bx - 1) / bx;
+        let gy = ((hidden as u32) + by - 1) / by;
+        self.launch_maybe_blob(
+            "conv2d_gated_f32",
+            [gx, gy, 1],
+            [bx, by, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(bp);
+                b.push_ptr(wp);
+                b.push_ptr(op);
+                b.push_i32(ni);
+                b.push_i32(hi);
+                b.push_i32(gh);
+                b.push_i32(gw);
+                b.push_i32(sm);
+                b
+            },
+        )
+    }
+
     /// Bias-add: x[batch, n] += bias[n] (in-place, broadcast over batch dim)
     pub fn bias_add_f32(
         &mut self,
@@ -9136,21 +9707,13 @@ impl Gpu {
                 ),
             ));
         }
-        // Prefer the tuned kernel: same ABI and same math, but without the
-        // per-pair f64 `pow` that made the seed kernel run ~12x slower than a
-        // plain copy of the same bytes. `HIPFIRE_FLUX_ROPE_FAST=0` forces the
-        // seed kernel, so the two can be A/B-ed in one session on the real
-        // forward rather than compared across commits.
-        let fast =
-            hipfire_config::developer_var("HIPFIRE_FLUX_ROPE_FAST").map_or(true, |v| v != "0");
-        let (kernel, src) = if fast {
-            (
-                "rope_2d_flux_f32_fast",
-                crate::kernels::ROPE_2D_FLUX_F32_FAST_SRC,
-            )
-        } else {
-            ("rope_2d_flux_f32", crate::kernels::ROPE_2D_FLUX_F32_SRC)
-        };
+        // The tuned kernel: same ABI and same math as the seed kernel, but
+        // without the per-pair f64 `pow` that made it run ~12x slower than a
+        // plain copy of the same bytes.
+        let (kernel, src) = (
+            "rope_2d_flux_f32_fast",
+            crate::kernels::ROPE_2D_FLUX_F32_FAST_SRC,
+        );
         let kernel: &str = kernel;
         self.ensure_kernel(kernel, src, kernel)?;
         let x_ptr = x.buf.as_ptr();
@@ -9164,14 +9727,9 @@ impl Gpu {
         let ax1_i = axes_dim[1] as i32;
         let ax2_i = axes_dim[2] as i32;
         let ax3_i = axes_dim[3] as i32;
-        // The seed kernel runs one thread per (row, head) and loops the pairs;
-        // the fast kernel runs one thread per (row, head, pair) so that
-        // adjacent lanes touch adjacent memory.
-        let total = if fast {
-            n_img * heads * (head_dim / 2)
-        } else {
-            n_img * heads
-        };
+        // One thread per (row, head, pair) so that adjacent lanes touch
+        // adjacent memory.
+        let total = n_img * heads * (head_dim / 2);
         let block = 256u32;
         let grid = total.div_ceil(block as usize) as u32;
         let mut params: Vec<*mut c_void> = vec![
@@ -9416,5 +9974,70 @@ mod gdn_qk_head_ratio_tests {
         assert!(check_gdn_qk_head_ratio("op", 32, 2).is_ok());
         assert!(check_gdn_qk_head_ratio("op", 32, 0).is_err());
         assert!(check_gdn_qk_head_ratio("op", 30, 4).is_err());
+    }
+}
+
+#[cfg(test)]
+mod gemma4_rmsnorm_exact_tests {
+    use super::{DType, Gpu};
+
+    fn signed_values(len: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let magnitude = ((state >> 8) as f32) * (1.0 / 16_777_216.0);
+                if state & 0x8000_0000 == 0 {
+                    magnitude
+                } else {
+                    -magnitude
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151"]
+    fn gemma4_residual_norm_matches_norm_then_add_bits() {
+        const ROWS: usize = 3;
+        const N: usize = 2560;
+        const EPS: f32 = 1e-6;
+        let mut gpu = Gpu::init().expect("gpu init");
+        assert_eq!(gpu.arch, "gfx1151");
+
+        let x = signed_values(ROWS * N, 0x1357_9bdf);
+        let w = signed_values(N, 0x2468_ace1);
+        let residual = signed_values(ROWS * N, 0xfedc_ba98);
+        let x_gpu = gpu.upload_f32(&x, &[ROWS, N]).expect("upload x");
+        let w_gpu = gpu.upload_f32(&w, &[N]).expect("upload weight");
+        let residual_gpu = gpu
+            .upload_f32(&residual, &[ROWS, N])
+            .expect("upload residual");
+        let expected = gpu
+            .upload_f32(&residual, &[ROWS, N])
+            .expect("upload expected residual");
+        let norm = gpu
+            .alloc_tensor(&[ROWS, N], DType::F32)
+            .expect("alloc norm");
+        let got = gpu
+            .alloc_tensor(&[ROWS, N], DType::F32)
+            .expect("alloc fused output");
+
+        gpu.rmsnorm_batched(&x_gpu, &w_gpu, &norm, ROWS, N, EPS)
+            .expect("reference rmsnorm");
+        gpu.add_inplace_f32(&expected, &norm)
+            .expect("reference residual add");
+        gpu.gemma4_rmsnorm_residual_f32(&x_gpu, &w_gpu, &residual_gpu, &got, ROWS, N, EPS)
+            .expect("fused residual rmsnorm");
+
+        let expected = gpu.download_f32(&expected).expect("download expected");
+        let got = gpu.download_f32(&got).expect("download fused");
+        for (i, (expected, got)) in expected.iter().zip(&got).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "mismatch at element {i}: got {got:?}, expected {expected:?}"
+            );
+        }
     }
 }

@@ -1,0 +1,3 @@
+### Changes
+
+- **Inkling-2 full-attention log-position scaling (τ) now runs on the GPU on every route.** The fused attention epilogue (blocked prefill, one-row eager, frozen graph/PM4 decode) multiplies the clipped Q and relative logits of a full-attention row at position `p >= log_floor` by a read-only per-load F32 table generated from the CPU τ function; the scalar route passes the CPU τ into the clip epilogue. Rows below the floor (8192 on Inkling-2-Mini) and every sliding-window visit are byte-identical to before; K, V and the sink are never scaled. The frozen decode body reads the device position (`DECODE_ABI_REV` 2) and its capture buckets now run to the load's `max_seq` (a single band past 8192). The product context cap is unchanged in this step.

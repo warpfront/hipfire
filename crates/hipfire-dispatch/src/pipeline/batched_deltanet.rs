@@ -112,9 +112,12 @@ fn a8_gdn_admitted(
     n: usize,
     epilogue: &BatchEpilogue<'_>,
 ) -> bool {
-    gpu.flags.a8_fused_prod
-        && gpu.a8_prefill_active(n, k)
-        && wo.dtype == DType::MQ4G256V2
+    // Lloyd (qt=52) rides the A4 predicate in place of the symmetric-file
+    // requirement (the producer is weight-independent; the twin consumer
+    // enforces the same A4 predicate).
+    let lloyd_wo = wo.dtype == DType::MQ4G256V2Lloyd && lloyd_mmq_a4_route(gpu, n, k);
+    (gpu.a8_prefill_active(n, k) || lloyd_wo)
+        && (wo.dtype == DType::MQ4G256V2 || lloyd_wo)
         && matches!(epilogue, BatchEpilogue::Residual)
         && head_dim == 128
         && n_heads * head_dim == k
@@ -175,7 +178,7 @@ pub fn gfx12_gdn_quant_fused_admitted(
 /// gated_norm_f32 + rotate + standalone-quantizer path. Admission is
 /// uniform MQ4G256V2 only, Residual-only, `head_dim == 128`,
 /// `n_heads * head_dim == k`, `K % 256 == 0`, plus the shared
-/// `HIPFIRE_GFX12_PRODUCER_QUANT_FUSED` gate on exact gfx1201. When live,
+/// exact gfx1201 gate. When live,
 /// the caller must skip the standalone `gated_norm_f32_batched` store
 /// (`dn_normed_batch` has no other reader on the admitted path); the f32
 /// `x_rot` store is always written, so every downstream reader is preserved
@@ -232,7 +235,7 @@ fn gfx12_fp8_stream_gdn_admitted(
 
 /// gfx1201 FP8-stream LA output producer.  Replaces gated_norm + AWQ/FWHT
 /// rotate + standalone pack for Lloyd residual consumers. With
-/// `HIPFIRE_FP8_PROD_INREG=1`, the FP8 prepared consumer does not read `x_rot`.
+/// `fp8_prod_inreg` (K <= 17408), the FP8 prepared consumer does not read `x_rot`.
 /// `x_fmt` is the storage of `x` (the GDN chunk-scan plane).
 #[allow(clippy::too_many_arguments)]
 fn try_gfx12_fp8_stream_gdn_prepared(
@@ -289,7 +292,7 @@ fn gfx11_gdn_quant_fused_admitted(
 /// caller keeps the incumbent gated_norm_f32 + rotate +
 /// standalone-quantizer path. Admission is uniform MQ4G256V2 only,
 /// `head_dim == 128`, `n_heads * head_dim == k`, `K % 256 == 0`, plus the
-/// shared `HIPFIRE_GFX11_PRODUCER_QUANT_FUSED` gate on gfx1100/gfx1151.
+/// shared exact gfx1100/gfx1151 gate.
 /// When live, the caller must skip the standalone `gated_norm_f32_batched`
 /// store (`dn_normed_batch` has no other reader on the admitted path);
 /// the f32 `x_rot` store is always skipped (prepared GEMM is the only
@@ -559,6 +562,7 @@ pub fn batch_chunk_delta_net_input_projection(
         layer.w_beta.dtype,
         layer.w_alpha.dtype,
     ] == [DType::MQ4G256V2; 4]
+        || (is_mq4v2_lloyd && lloyd_mmq_a4_route(gpu, n, layer.wqkv.k))
     {
         try_a8_rmsnorm_prepared(
             gpu,
@@ -661,38 +665,78 @@ pub fn batch_chunk_delta_net_input_projection(
     // Batched 4-way LA projection (wqkv + wz + w_beta + w_alpha).
     if let Some(prep) = &a8_prep {
         let xq = gpu.int8_mmq_prepared_ptr(prep, layer.wqkv.k, n)?;
-        gpu.gemm_mq4g256v2_mmq_set_prequant_i8(
-            &layer.wqkv.buf,
-            xq,
-            &pbs.dn_qkv_batch,
-            layer.wqkv.m,
-            layer.wqkv.k,
-            n,
-        )?;
-        gpu.gemm_mq4g256v2_mmq_set_prequant_i8(
-            &layer.wz.buf,
-            xq,
-            &pbs.dn_z_batch,
-            layer.wz.m,
-            layer.wz.k,
-            n,
-        )?;
-        gpu.gemm_mq4g256v2_mmq_set_prequant_i8(
-            &layer.w_beta.buf,
-            xq,
-            &pbs.dn_beta_batch,
-            layer.w_beta.m,
-            layer.w_beta.k,
-            n,
-        )?;
-        gpu.gemm_mq4g256v2_mmq_set_prequant_i8(
-            &layer.w_alpha.buf,
-            xq,
-            &pbs.dn_alpha_batch,
-            layer.w_alpha.m,
-            layer.w_alpha.k,
-            n,
-        )?;
+        if is_mq4v2_lloyd {
+            // Lloyd twin: same prepared int8 X, per-tensor codebooks.
+            gpu.gemm_mq4g256v2_mmq_set_prequant_i8_lloyd(
+                &layer.wqkv.buf,
+                xq,
+                &pbs.dn_qkv_batch,
+                layer.wqkv.m,
+                layer.wqkv.k,
+                n,
+                lloyd_c16_or_fail(&layer.wqkv, "batch_chunk_delta_net_input_projection")?,
+            )?;
+            gpu.gemm_mq4g256v2_mmq_set_prequant_i8_lloyd(
+                &layer.wz.buf,
+                xq,
+                &pbs.dn_z_batch,
+                layer.wz.m,
+                layer.wz.k,
+                n,
+                lloyd_c16_or_fail(&layer.wz, "batch_chunk_delta_net_input_projection")?,
+            )?;
+            gpu.gemm_mq4g256v2_mmq_set_prequant_i8_lloyd(
+                &layer.w_beta.buf,
+                xq,
+                &pbs.dn_beta_batch,
+                layer.w_beta.m,
+                layer.w_beta.k,
+                n,
+                lloyd_c16_or_fail(&layer.w_beta, "batch_chunk_delta_net_input_projection")?,
+            )?;
+            gpu.gemm_mq4g256v2_mmq_set_prequant_i8_lloyd(
+                &layer.w_alpha.buf,
+                xq,
+                &pbs.dn_alpha_batch,
+                layer.w_alpha.m,
+                layer.w_alpha.k,
+                n,
+                lloyd_c16_or_fail(&layer.w_alpha, "batch_chunk_delta_net_input_projection")?,
+            )?;
+        } else {
+            gpu.gemm_mq4g256v2_mmq_set_prequant_i8(
+                &layer.wqkv.buf,
+                xq,
+                &pbs.dn_qkv_batch,
+                layer.wqkv.m,
+                layer.wqkv.k,
+                n,
+            )?;
+            gpu.gemm_mq4g256v2_mmq_set_prequant_i8(
+                &layer.wz.buf,
+                xq,
+                &pbs.dn_z_batch,
+                layer.wz.m,
+                layer.wz.k,
+                n,
+            )?;
+            gpu.gemm_mq4g256v2_mmq_set_prequant_i8(
+                &layer.w_beta.buf,
+                xq,
+                &pbs.dn_beta_batch,
+                layer.w_beta.m,
+                layer.w_beta.k,
+                n,
+            )?;
+            gpu.gemm_mq4g256v2_mmq_set_prequant_i8(
+                &layer.w_alpha.buf,
+                xq,
+                &pbs.dn_alpha_batch,
+                layer.w_alpha.m,
+                layer.w_alpha.k,
+                n,
+            )?;
+        }
     } else if let Some(prep) = iu4_prep.as_ref().filter(|_| {
         mq3v25_a4_weight(gpu, layer.wqkv.dtype)
             && [layer.wz.dtype, layer.w_beta.dtype, layer.w_alpha.dtype]
@@ -951,9 +995,10 @@ pub fn batch_chunk_delta_net_input_projection(
             n,
         )?;
     } else if is_mq4v2_lloyd {
-        // qt=52: all four projections Lloyd. gfx11 → MMQ-LUT; gfx12 FP8-LUT.
-        if lloyd_mmq_lut_route(gpu) {
-            gpu.gemm_qkvza_mq4g256v2_mmq_lloyd(
+        // qt=52: all four projections Lloyd. Small-N gfx1100 → F16-BT-LUT;
+        // N>=64 or other gfx11 → MMQ-LUT; gfx12 FP8-LUT.
+        if lloyd_f16_bt_route(gpu, n) {
+            gpu.gemm_qkvza_mq4g256v2_wmma_gfx11_lloyd(
                 &layer.wqkv.buf,
                 &layer.wz.buf,
                 &layer.w_beta.buf,
@@ -969,11 +1014,78 @@ pub fn batch_chunk_delta_net_input_projection(
                 layer.w_alpha.m,
                 layer.wqkv.k,
                 n,
-                lloyd_c16_or_fail(&layer.wqkv, "batch_chunk_delta_net_input_projection")?,
-                lloyd_c16_or_fail(&layer.wz, "batch_chunk_delta_net_input_projection")?,
-                lloyd_c16_or_fail(&layer.w_beta, "batch_chunk_delta_net_input_projection")?,
-                lloyd_c16_or_fail(&layer.w_alpha, "batch_chunk_delta_net_input_projection")?,
+                [
+                    lloyd_f16_or_fail(&layer.wqkv, "batch_chunk_delta_net_input_projection")?,
+                    lloyd_f16_or_fail(&layer.wz, "batch_chunk_delta_net_input_projection")?,
+                    lloyd_f16_or_fail(&layer.w_beta, "batch_chunk_delta_net_input_projection")?,
+                    lloyd_f16_or_fail(&layer.w_alpha, "batch_chunk_delta_net_input_projection")?,
+                ],
             )?;
+        } else if lloyd_mmq_lut_route(gpu) {
+            if lloyd_mmq_a4_route(gpu, n, layer.wqkv.k) {
+                // Staged i8 twin: one int8 quantize of X, then the existing
+                // single-matrix SET per projection — no pad-128 allocs.
+                // w_beta/w_alpha (M=48) run as two masked SETs for now.
+                let xq = gpu.ensure_int8_mmq_x(&pbs.x_rot_batch, n, layer.wqkv.k)?;
+                gpu.gemm_mq4g256v2_mmq_set_prequant_i8_lloyd(
+                    &layer.wqkv.buf,
+                    xq,
+                    &pbs.dn_qkv_batch,
+                    layer.wqkv.m,
+                    layer.wqkv.k,
+                    n,
+                    lloyd_c16_or_fail(&layer.wqkv, "batch_chunk_delta_net_input_projection")?,
+                )?;
+                gpu.gemm_mq4g256v2_mmq_set_prequant_i8_lloyd(
+                    &layer.wz.buf,
+                    xq,
+                    &pbs.dn_z_batch,
+                    layer.wz.m,
+                    layer.wz.k,
+                    n,
+                    lloyd_c16_or_fail(&layer.wz, "batch_chunk_delta_net_input_projection")?,
+                )?;
+                gpu.gemm_mq4g256v2_mmq_set_prequant_i8_lloyd(
+                    &layer.w_beta.buf,
+                    xq,
+                    &pbs.dn_beta_batch,
+                    layer.w_beta.m,
+                    layer.w_beta.k,
+                    n,
+                    lloyd_c16_or_fail(&layer.w_beta, "batch_chunk_delta_net_input_projection")?,
+                )?;
+                gpu.gemm_mq4g256v2_mmq_set_prequant_i8_lloyd(
+                    &layer.w_alpha.buf,
+                    xq,
+                    &pbs.dn_alpha_batch,
+                    layer.w_alpha.m,
+                    layer.w_alpha.k,
+                    n,
+                    lloyd_c16_or_fail(&layer.w_alpha, "batch_chunk_delta_net_input_projection")?,
+                )?;
+            } else {
+                gpu.gemm_qkvza_mq4g256v2_mmq_lloyd(
+                    &layer.wqkv.buf,
+                    &layer.wz.buf,
+                    &layer.w_beta.buf,
+                    &layer.w_alpha.buf,
+                    &pbs.x_rot_batch,
+                    &pbs.dn_qkv_batch,
+                    &pbs.dn_z_batch,
+                    &pbs.dn_beta_batch,
+                    &pbs.dn_alpha_batch,
+                    layer.wqkv.m,
+                    layer.wz.m,
+                    layer.w_beta.m,
+                    layer.w_alpha.m,
+                    layer.wqkv.k,
+                    n,
+                    lloyd_c16_or_fail(&layer.wqkv, "batch_chunk_delta_net_input_projection")?,
+                    lloyd_c16_or_fail(&layer.wz, "batch_chunk_delta_net_input_projection")?,
+                    lloyd_c16_or_fail(&layer.w_beta, "batch_chunk_delta_net_input_projection")?,
+                    lloyd_c16_or_fail(&layer.w_alpha, "batch_chunk_delta_net_input_projection")?,
+                )?;
+            }
         } else if let Some(prep) = &fp8_prep {
             // gfx1201 FP8-stream: the producer already emitted the fp8
             // pre-pass planes; consume them directly, no pack launch.
@@ -1103,16 +1215,6 @@ pub fn batch_chunk_delta_net_input_projection(
         )?;
     }
     Ok(false)
-}
-
-/// Default-on switch for the singleton chain-verify batched tape copy
-/// (`HIPFIRE_VERIFY_TAPE_COPY_BATCH=0` restores three `memcpy_dtod_at_auto`).
-fn verify_tape_copy_batch_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_var("HIPFIRE_VERIFY_TAPE_COPY_BATCH")
-            .map_or(true, |v| v.trim() != "0")
-    });
-    *ENABLED
 }
 
 /// One DeltaNet layer's DFlash tape-capture copies (pre-conv1d qkv rows,
@@ -1255,11 +1357,10 @@ pub fn batch_chunk_delta_net_pre_gdn(
     // S5-gdn-pre-tape-fusion fast path: one launch for sigmoid(alpha/beta) +
     // tape writes + conv + QK norm/interleave. Chain verify is sequential
     // so success returns early. Every failed predicate
-    // (kill switch, non-sequential batch, non-GQA route, tape absence or
+    // (non-sequential batch, non-GQA route, tape absence or
     // overflow, ineligible shapes/arch) runs the pre-change sequence below
     // launch-for-launch.
     if fusion.is_chain_verify()
-        && !gpu.flags.gdn_pre_fuse_off
         && matches!(batch_semantics, BatchSemantics::Sequential)
         && config.linear_key_heads < n_v_heads
         && (1..=16).contains(&n)
@@ -1360,9 +1461,7 @@ pub fn batch_chunk_delta_net_pre_gdn(
     if let Some(tape) = gdn_tape.as_ref() {
         if let Some(sink) = tape_sink {
             push_gdn_tape_copies(sink, tape, pbs, n_v_heads, tape_offset, n, delta_layer_idx);
-        } else if fusion.is_chain_verify()
-            && matches!(batch_semantics, BatchSemantics::Sequential)
-            && verify_tape_copy_batch_enabled()
+        } else if fusion.is_chain_verify() && matches!(batch_semantics, BatchSemantics::Sequential)
         {
             // Singleton chain verify: one batched launch for the same three
             // descriptors, issued at the original copy point (before conv).
@@ -1777,7 +1876,19 @@ pub fn batch_chunk_delta_net_output_projection(
         &pbs.dn_normed_batch
     };
     if let Some(prep) = &a8_gdn_prep {
-        out_proj_residual_i8_prepared(gpu, pbs, &layer.wo, &layer.w_gate, prep, fusion, n)?;
+        if layer.wo.dtype == DType::MQ4G256V2Lloyd {
+            out_proj_residual_i8_prepared_lloyd(
+                gpu,
+                pbs,
+                &layer.wo,
+                &layer.w_gate,
+                prep,
+                fusion,
+                n,
+            )?;
+        } else {
+            out_proj_residual_i8_prepared(gpu, pbs, &layer.wo, &layer.w_gate, prep, fusion, n)?;
+        }
     } else if let Some(prep) = gdn_fused_prep.as_ref().or(iu4_wo_prep.as_ref()) {
         out_proj_residual_iu4_prepared(gpu, pbs, &layer.wo, &layer.w_gate, prep, fusion, n)?;
     } else if let Some(prep) = &fp8_gdn_prep {
@@ -2203,17 +2314,19 @@ pub fn batch_chunk_delta_net_attn(
     // tile) and other arches keep the four SETs + full plain prep.
     let q_scale = 1.0 / (hd as f32).sqrt();
     let fused_views = match &route {
+        // A co-processor projection (`in_projected`) has no fused GDN-prep epilogue.
         GdnPrefillRoute::Stream(call)
-            if gdn_stream_fused_prep_admitted(
-                gpu,
-                config,
-                dn_state,
-                delta_layer_idx,
-                call,
-                n,
-                config.linear_key_heads,
-                n_v_heads,
-            ) =>
+            if !pbs.in_projected
+                && gdn_stream_fused_prep_admitted(
+                    gpu,
+                    config,
+                    dn_state,
+                    delta_layer_idx,
+                    call,
+                    n,
+                    config.linear_key_heads,
+                    n_v_heads,
+                ) =>
         {
             // Resolve the completion module before the projection mutates anything.
             gpu.gdn_chunk_prep_fixup_prepare()?;
@@ -2237,18 +2350,20 @@ pub fn batch_chunk_delta_net_attn(
             q_scale,
             eps: config.norm_eps,
         });
-    let prep_fused = batch_chunk_delta_net_input_projection(
-        gpu,
-        layer,
-        config,
-        pbs,
-        n,
-        dim,
-        q8_wmma_arch,
-        fusion,
-        gdn_targets.as_ref(),
-        math,
-    )?;
+    // A co-processor projection already filled the raw rows: the stream preps them itself.
+    let prep_fused = !pbs.in_projected
+        && batch_chunk_delta_net_input_projection(
+            gpu,
+            layer,
+            config,
+            pbs,
+            n,
+            dim,
+            q8_wmma_arch,
+            fusion,
+            gdn_targets.as_ref(),
+            math,
+        )?;
     if let GdnPrefillRoute::Stream(call) = route {
         let (plan, _, _) = gdn_stream_layer(dn_state, delta_layer_idx, Some(&call))?;
         let x_fmt = match plan.algorithm {

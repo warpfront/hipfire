@@ -76,17 +76,12 @@ use std::path::{Path, PathBuf};
 /// Kill switch for the kv_only MTP fill concat acceleration
 /// (`HIPFIRE_MTP_FILL_FAST=0` restores the per-row D2D concat loop).
 pub(crate) fn mtp_fill_fast_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_MTP_FILL_FAST", true));
-    *ON
+    rdna_compute::FeatureFlags::process().mtp_fill_fast
 }
 
 /// Restore the incumbent v1 GEMM with `HIPFIRE_MTP_FILL_PM_GEMM=0`.
 fn mtp_fill_pm_gemm_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_bool("HIPFIRE_MTP_FILL_PM_GEMM", true)
-    });
-    *ON
+    rdna_compute::FeatureFlags::process().mtp_fill_pm_gemm
 }
 
 // ─── Config ──────────────────────────────────────────────────────────────
@@ -1026,6 +1021,32 @@ pub fn find_mtp_sidecar(trunk: &Path) -> Option<PathBuf> {
     mtp_sidecar_candidates(trunk)
         .into_iter()
         .find(|p| p.exists())
+}
+
+/// The MTP head's sizing facts from its metadata alone, without a GPU: the
+/// config with a KV cache of `max_seq` positions and the compressed draft
+/// vocabulary, exactly as [`load_mtp_head_at_offset`] derives them.
+/// `base_offset` is as there (0 for a standalone `.mtp` file).
+pub fn read_mtp_head_sizing(
+    path: &Path,
+    base_offset: u64,
+    max_seq: usize,
+) -> Result<(Qwen35MtpHeadConfig, Option<usize>), String> {
+    let hfq = HfqFile::open_at_offset(path, base_offset)
+        .map_err(|e| format!("open MTP head {} @ {base_offset}: {e}", path.display()))?;
+    let meta: serde_json::Value = serde_json::from_str(&hfq.metadata_json)
+        .map_err(|e| format!("MTP head {} metadata: {e}", path.display()))?;
+    let compressed = meta
+        .get("has_compressed_lm_head_draft")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        .then(|| meta.get("compressed_vocab_size").and_then(|v| v.as_u64()))
+        .flatten()
+        .map(|v| v as usize);
+    Ok((
+        Qwen35MtpHeadConfig::from_metadata(&meta, max_seq),
+        compressed,
+    ))
 }
 
 // ─── Loader ──────────────────────────────────────────────────────────────
@@ -2349,8 +2370,7 @@ pub fn mtp_head_forward_block_only(
 
     // Upload position scalar for the RoPE / attention kernels.
     let pos_i32 = pos as i32;
-    gpu.hip
-        .memcpy_htod(&scratch.pos_buf, &pos_i32.to_ne_bytes())?;
+    gpu.upload_stream_ordered(&scratch.pos_buf, &pos_i32.to_ne_bytes())?;
 
     mtp_head_forward_block_only_with_pos_buf(
         gpu,

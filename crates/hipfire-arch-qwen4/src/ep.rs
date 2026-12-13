@@ -190,7 +190,7 @@ pub struct Qwen4EpPeer {
     split: Option<TrunkSplitRank>,
     /// Trunk-shard fused all-reduce mailboxes (`HIPFIRE_QWEN4_EP_TRUNK_SHARD`).
     ar_hc: Option<Arc<ArHcExchange>>,
-    /// The vocabulary-shard exchange (`HIPFIRE_QWEN4_EP_VOCAB_SHARD`).
+    /// The vocabulary-shard exchange (EP2 over two exact gfx1201 cards).
     vocab: Option<Arc<VocabExchange>>,
 }
 
@@ -545,7 +545,7 @@ pub(crate) struct Qwen4EpRowGatherHook {
     /// The rank's D2 expert tail (`HIPFIRE_EP_UNIT_TAIL`), installed once after the forward
     /// attached; never set when the tail is off.
     tail: OnceLock<Arc<crate::expert_unit_tail_rank::UnitTailRank>>,
-    /// The wide-verify int8 chain's owner mask (`HIPFIRE_QWEN4_MOE_GU_A8` default, trunk shard):
+    /// The wide-verify int8 chain's owner mask (trunk shard):
     /// non-owning views of the forward's owner table and masked tile ids, installed once after
     /// `attach_ep`; never set when the chain is off / unmasked or off the trunk shard.
     decode_mask: OnceLock<DecodeOwnerMaskViews>,
@@ -800,8 +800,7 @@ fn install_unit_tail(
     peer_board: &Mutex<Option<Arc<crate::expert_unit_tail::PeerBoard>>>,
 ) -> Result<(), String> {
     use crate::expert_unit_tail as tail;
-    let raw = hipfire_config::developer_var(tail::EP_UNIT_TAIL_ENV).ok();
-    let Some(config) = tail::resolve_ep_unit_tail(raw.as_deref())? else {
+    let Some(config) = tail::resolve_ep_unit_tail(gpu.flags.ep_unit_tail.as_deref())? else {
         return Ok(());
     };
     let Some(plan) = bundle.weights.ep_unit_plan() else {
@@ -1381,6 +1380,25 @@ impl MoeTileExchange for Qwen4EpTileExchangeHook {
     }
 }
 
+/// `HIPFIRE_EP_BOUNDARY` (developer, #863): `kernel` crosses every row gather
+/// on a device boundary (`EpRowGatherBuilder::kernel_boundaries`) instead of
+/// producer events and the host barrier; unset or `host` keeps the host
+/// barrier.
+pub const QWEN4_EP_BOUNDARY_ENV: &str = "HIPFIRE_EP_BOUNDARY";
+
+fn qwen4_ep_kernel_boundaries() -> Result<bool, String> {
+    match hipfire_config::developer_var(QWEN4_EP_BOUNDARY_ENV)
+        .ok()
+        .as_deref()
+    {
+        None | Some("" | "host") => Ok(false),
+        Some("kernel") => Ok(true),
+        Some(other) => Err(format!(
+            "{QWEN4_EP_BOUNDARY_ENV}={other:?}: expected `host` or `kernel`"
+        )),
+    }
+}
+
 /// The attached mesh, owned by rank 0's bundle (`Qwen4Bundle::ep`).
 pub struct Qwen4EpMesh {
     pool: RankPool<Qwen4EpPeer>,
@@ -1392,8 +1410,7 @@ pub struct Qwen4EpMesh {
     split: Option<TrunkSplitRank>,
     /// Rank 0's handle of the trunk-shard fused all-reduce mailboxes; `None` when off.
     ar_hc: Option<Arc<ArHcExchange>>,
-    /// The vocabulary-shard exchange (`HIPFIRE_QWEN4_EP_VOCAB_SHARD`); `None` when off or
-    /// declined.
+    /// The vocabulary-shard exchange (EP2 over two exact gfx1201 cards); `None` when declined.
     vocab: Option<Arc<VocabExchange>>,
     ranks: usize,
     /// The EP reserve-sharing plan receipt every rank agreed on at attach;
@@ -1423,8 +1440,8 @@ impl Qwen4EpMesh {
         self.reserve.as_ref()
     }
 
-    /// The EP2 vocabulary-shard exchange (`HIPFIRE_QWEN4_EP_VOCAB_SHARD`); `None` when the switch
-    /// is off or the load declined it.
+    /// The EP2 vocabulary-shard exchange (two exact gfx1201 cards); `None` when the load
+    /// declined it.
     pub fn vocab_exchange(&self) -> Option<&Arc<VocabExchange>> {
         self.vocab.as_ref()
     }
@@ -1469,14 +1486,16 @@ impl Qwen4EpMesh {
     /// Run `job` on every peer while `local` runs rank 0 on the caller's
     /// thread. Results in rank order. Any rank's error or panic aborts the
     /// row-gather barrier, poisons the mesh, and is returned (the first one).
-    /// Every rank's trunk split hook is installed for the call.
+    /// Every rank's trunk split hook is installed for the call. With kernel
+    /// boundaries the ranks' boundary ledgers must then match
+    /// (`EpRowGather::check_step`); a refusal poisons the mesh.
     pub(crate) fn run<R: Send>(
         &self,
         local: impl FnOnce() -> Result<R, String>,
         job: PeerJob<'_, R>,
     ) -> Result<Vec<R>, String> {
         let local_split = self.split.as_ref().and_then(TrunkSplitRank::hook);
-        self.pool.run_all(
+        let values = self.pool.run_all(
             || {
                 let _scope = local_split.map(|hook| split_scope(hook));
                 local()
@@ -1486,7 +1505,13 @@ impl Qwen4EpMesh {
                 let _scope = hook.map(|hook| split_scope(hook));
                 job(&mut peer.bundle, &mut peer.gpu, &mut peer.mirrors)
             },
-        )
+        )?;
+        if let Err(error) = self.gather.check_step() {
+            let message = error.to_string();
+            self.pool.poison_mesh(&message);
+            return Err(message);
+        }
+        Ok(values)
     }
 
     /// Run `job` on peer `rank` alone (rank 0 is not a peer).
@@ -1761,8 +1786,21 @@ impl Qwen4Bundle {
         // (other arches keep the host waits): same copies in the same stream order, no host
         // round trip per MoE layer.
         let device_waits = gpu.arch_caps.is_gfx1201();
-        let builder = Mutex::new(Some(EpRowGather::builder(spec).device_waits(device_waits)));
+        let kernel_boundaries = qwen4_ep_kernel_boundaries()?;
+        let builder = Mutex::new(Some(
+            EpRowGather::builder(spec)
+                .device_waits(device_waits)
+                .kernel_boundaries(kernel_boundaries),
+        ));
         let register = |rank: usize, bundle: &Qwen4Bundle, gpu: &mut Gpu| -> Result<(), String> {
+            // gfx11 system-scope release/acquire does not write back or invalidate L2,
+            // so a peer could read stale rows (same limit as tp2_graph_signal.gfx1100.hip).
+            if kernel_boundaries && !gpu.arch.starts_with("gfx12") {
+                return Err(format!(
+                    "{QWEN4_EP_BOUNDARY_ENV}=kernel needs gfx12 on every rank; rank {rank} is {}",
+                    gpu.arch
+                ));
+            }
             let buffers = bundle
                 .execution
                 .as_ref()
@@ -1903,6 +1941,14 @@ impl Qwen4Bundle {
             Ok(mode) => mode,
             Err(error) => return Err(release_rank0(gpu, error)),
         };
+        // The band exchange crosses on the host barrier and its buffers are not
+        // in the boundary ledger, so the two are not mixed.
+        if split_mode.is_some() && kernel_boundaries {
+            return Err(release_rank0(
+                gpu,
+                format!("{QWEN4_EP_BOUNDARY_ENV}=kernel does not cover HIPFIRE_EP_TRUNK_SPLIT"),
+            ));
+        }
         if split_mode.is_some() {
             let layout = |bundle: &Qwen4Bundle| -> Result<(Vec<SplitWeight>, usize), String> {
                 let census = split_census(bundle)?;
@@ -2054,15 +2100,13 @@ impl Qwen4Bundle {
             );
         }
 
-        // 2e. Vocabulary-sharded target LM head (`HIPFIRE_QWEN4_EP_VOCAB_SHARD`, X1): every rank
+        // 2e. Vocabulary-sharded target LM head (X1): every rank
         // allocates its exchange buffers (the packed shard logits and top-1 ids rank 0 reads
         // through peer pointers, the candidate table) and its event now, before P2P is enabled
-        // below (ROCm does not map later allocations). A forced switch on a load that cannot run
-        // it refuses the attach; the default only declines.
+        // below (ROCm does not map later allocations). A load that cannot run it declines.
         let vocab_exchange: Option<Arc<VocabExchange>> = {
             let vocab = self.config.vocab_size;
             let decision = ep_vocab_shard::attach_decision(
-                ep_vocab_shard::vocab_shard_switch(),
                 crate::weights::trunk_shard::default_applies(),
                 ranks,
                 vocab,
@@ -2073,22 +2117,21 @@ impl Qwen4Bundle {
             // attached exchange refuses the attach.
             let draft_shard = match ep_vocab_shard::draft_attach_decision(
                 ep_vocab_shard::draft_vocab_shard_switch(),
-                matches!(decision, Ok(AttachDecision::Attach)),
+                decision == AttachDecision::Attach,
             ) {
                 Ok(decision) => decision == AttachDecision::Attach,
                 Err(error) => return Err(release_rank0(gpu, error)),
             };
             match decision {
-                Err(error) => return Err(release_rank0(gpu, error)),
-                Ok(AttachDecision::Off) => None,
-                Ok(AttachDecision::Declined(reason)) => {
+                AttachDecision::Off => None,
+                AttachDecision::Declined(reason) => {
                     eprintln!(
                         "qwen4 EP: vocabulary-sharded head declined ({reason}); both ranks keep \
                          the whole head"
                     );
                     None
                 }
-                Ok(AttachDecision::Attach) => {
+                AttachDecision::Attach => {
                     let exchange = match VocabExchange::new(vocab, ep_vocab_shard::VOCAB_SHARD_ROWS)
                     {
                         Ok(exchange) => Arc::new(exchange.with_draft_rows(if draft_shard {
@@ -2124,8 +2167,7 @@ impl Qwen4Bundle {
                     }
                     eprintln!(
                         "qwen4 EP: vocabulary-sharded target head on (each rank projects and scans \
-                         {} of {vocab} head rows; HIPFIRE_QWEN4_EP_VOCAB_SHARD=0 restores the whole \
-                         head on both); MQ2 draft head shard {}",
+                         {} of {vocab} head rows); MQ2 draft head shard {}",
                         exchange.width(),
                         if draft_shard {
                             "on (HIPFIRE_QWEN4_EP_DRAFT_VOCAB_SHARD=0 restores the whole draft head)"
@@ -2838,20 +2880,24 @@ impl Qwen4Bundle {
         }
     }
 
-    /// The reuse point every rank can serve: each rank plans over the prompt
-    /// prefix `cap` allows, and `cap` drops to the lowest answer until all
+    /// The reuse point `<= cap` every rank can serve: each rank plans over the
+    /// prompt prefix `cap` allows, and `cap` drops to the lowest answer until all
     /// ranks agree (each rank's cache evicts independently under memory
     /// pressure, so they may hold different snapshots). A mesh failure plans 0;
     /// the following replicated call reports the poisoning.
-    pub(crate) fn ep_session_plan(&self, prompt: &[u32], route: SessionRoute) -> usize {
+    pub(crate) fn ep_session_plan(
+        &self,
+        prompt: &[u32],
+        route: SessionRoute,
+        mut cap: usize,
+    ) -> usize {
         let Some(mesh) = self.ep.as_ref() else {
-            return self.session_plan_capped(prompt, route, prompt.len());
+            return self.rank_session_plan(prompt, route, cap);
         };
-        let mut cap = prompt.len();
         loop {
             let plans = mesh.run(
-                || Ok(self.session_plan_capped(prompt, route, cap)),
-                &|bundle, _, _| Ok(bundle.session_plan_capped(prompt, route, cap)),
+                || Ok(self.rank_session_plan(prompt, route, cap)),
+                &|bundle, _, _| Ok(bundle.rank_session_plan(prompt, route, cap)),
             );
             let Ok(plans) = plans else {
                 return 0;
@@ -4155,7 +4201,6 @@ pub(crate) struct ReplicaFingerprint {
     pub(crate) state_format: crate::state::Qwen4StateFormat,
     pub(crate) turn_end_token: Option<u32>,
     pub(crate) turn_snapshots: bool,
-    pub(crate) tail_snapshot: bool,
     pub(crate) tail_snapshot_min_gap: usize,
     pub(crate) tail_snapshot_min_prompt: usize,
     pub(crate) has_mtp: bool,
@@ -4526,13 +4571,12 @@ mod tests {
         };
         // The production census inputs (`device_bytes`): the prompt-fill append
         // scratch is charged when the store allocates it.
-        let append_scratch = (crate::mtp_spec::mtp_fill_scratch_requested()
-            && crate::mtp_gpu::MtpAppendScratch::allocation_sizes(
-                &config,
-                crate::mtp_gpu::MTP_FILL_ROWS,
-                crate::mtp_gpu::MTP_FILL_ROWS,
-            )
-            .is_some())
+        let append_scratch = crate::mtp_gpu::MtpAppendScratch::allocation_sizes(
+            &config,
+            crate::mtp_gpu::MTP_FILL_ROWS,
+            crate::mtp_gpu::MTP_FILL_ROWS,
+        )
+        .is_some()
         .then_some((crate::mtp_gpu::MTP_FILL_ROWS, crate::mtp_gpu::MTP_FILL_ROWS));
         let inputs = CensusInputs {
             config: &config,
@@ -4560,12 +4604,14 @@ mod tests {
             .unwrap()
         };
         let mtp = lane_spec_census(
-            &LaneSpecBudget::new(lanes, k, 0, 0, context, 1).unwrap(),
+            &LaneSpecBudget::new(lanes, k, 0, 0, context, 1)
+                .unwrap()
+                .with_head_lag_rows(crate::mtp_gpu::MTP_FILL_ROWS),
             &inputs,
         )
         .unwrap();
         let line = |component| mtp.bytes_of(component).unwrap();
-        // Per MTP slot: mirrored state + ring + head + pending (no owed rows).
+        // Per MTP slot: mirrored state + ring + head + pending + owed rows.
         let per_slot = |component| line(component) / lanes as u64;
         let ar = ar_lane_census(1, &context, &inputs).unwrap();
         let ar_state = ar.bytes_of(CensusComponent::TargetState).unwrap();
@@ -4573,7 +4619,8 @@ mod tests {
         assert!(mirrored_state > ar_state, "the MTP slot keeps the mirror");
         let mtp_only = per_slot(CensusComponent::CaptureRing)
             + per_slot(CensusComponent::HeadState)
-            + per_slot(CensusComponent::PendingHidden);
+            + per_slot(CensusComponent::PendingHidden)
+            + per_slot(CensusComponent::HeadLag);
         // All slots MTP, or `spec_lanes` covering the store: the MTP store.
         let full = bytes(lanes, None);
         assert_eq!(full, mtp.total().unwrap());
@@ -4645,13 +4692,12 @@ mod tests {
             )
             .unwrap()
         };
-        let append_scratch = (crate::mtp_spec::mtp_fill_scratch_requested()
-            && crate::mtp_gpu::MtpAppendScratch::allocation_sizes(
-                &config,
-                crate::mtp_gpu::MTP_FILL_ROWS,
-                crate::mtp_gpu::MTP_FILL_ROWS,
-            )
-            .is_some())
+        let append_scratch = crate::mtp_gpu::MtpAppendScratch::allocation_sizes(
+            &config,
+            crate::mtp_gpu::MTP_FILL_ROWS,
+            crate::mtp_gpu::MTP_FILL_ROWS,
+        )
+        .is_some()
         .then_some((crate::mtp_gpu::MTP_FILL_ROWS, crate::mtp_gpu::MTP_FILL_ROWS));
         let inputs = CensusInputs {
             config: &config,
@@ -4705,16 +4751,20 @@ mod tests {
             None,
         )
         .unwrap();
-        let lag = lane_spec_census(
-            &crate::mesh_rank_copy::copy_budget(lanes, k, &copy(0), 8, context, 1).unwrap(),
-            &inputs,
-        )
-        .unwrap()
-        .bytes_of(CensusComponent::HeadLag)
-        .unwrap();
+        let lag = |budget: LaneSpecBudget| {
+            lane_spec_census(&budget, &inputs)
+                .unwrap()
+                .bytes_of(CensusComponent::HeadLag)
+                .unwrap()
+        };
+        let copy_lag =
+            lag(crate::mesh_rank_copy::copy_budget(lanes, k, &copy(0), 8, context, 1).unwrap());
+        let native_lag = lag(LaneSpecBudget::new(lanes, k, 0, 0, context, 1)
+            .unwrap()
+            .with_head_lag_rows(crate::mtp_gpu::MTP_FILL_ROWS));
         assert_eq!(
             bytes(0, None),
-            legacy + lag,
+            legacy - native_lag + copy_lag,
             "step buffers match the legacy store"
         );
         // A mixed store: only the MTP slots carry a ring, wide on the first two.

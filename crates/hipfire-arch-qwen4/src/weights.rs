@@ -289,6 +289,14 @@ fn qwen4_matrix_dtype(shape: &[usize]) -> DType {
 /// expert-slab dtype.  It is infallible by design; every public caller that
 /// can hold such a dtype rejects it first (see [`qwen4_matrix_dtype`]).
 fn qwen4_target_dtype(name: &str, shape: &[usize], requested: DType) -> DType {
+    // Routed experts keep the recipe's declared pair: gate/up MQ4G256V2 over the hidden
+    // width, down MQ4G128V2 over the expert intermediate width, whatever the K alignment.
+    // The expert kernels and the capability table are keyed on that exact (qt44, qt53)
+    // pair, so a down K that would also tile into 256-weight groups (Qwen4-35B-A3B: 512)
+    // must not turn into qt44.
+    if is_routed_expert_tensor(name) && qwen4_quantized_dtype(requested) {
+        return requested;
+    }
     if matches!(requested, DType::BF16 | DType::Q8_0) {
         if name == QWEN4_LM_HEAD {
             return DType::MQ6G256V2;
@@ -354,21 +362,25 @@ fn qwen4_trunk_matrix(name: &str, shape: &[usize]) -> bool {
 
 /// The packed tier the rank-2 trunk matrices ship at.
 ///
-/// `HIPFIRE_QWEN4_TRUNK_TIER=mq6` puts the wide attention/GDN projections on
-/// the aligned-K six-bit group (MQ6G256V2, qt=47, 6.25 bpw) instead of the
-/// eight-bit recipe this build declares by default (Q8F16, qt=3, 8.5 bpw).
-/// Any other value — an unset variable included — selects that default, so the
-/// knob only ever adds the six-bit rung and every recipe and artifact written
-/// so far keeps its meaning.
+/// Each packed production profile has a default rung: Flash-Next declares the
+/// eight-bit recipe (Q8F16, qt=3, 8.5 bpw); Qwen4-35B-A3B declares the aligned-K
+/// six-bit group (MQ6G256V2, qt=47, 6.25 bpw), measured on its GPTQ3 artifact
+/// against BF16 at +0.0027 (code) / +0.0022 (WikiText-2) mean KLD over the
+/// eight-bit trunk, for decode +7% and pp2048 +39% on gfx1201.
+/// `HIPFIRE_QWEN4_TRUNK_TIER=mq6` or `=q8` selects that rung for any packed
+/// profile; any other value, an unset variable included, keeps the profile's
+/// default, so the knob never adds a third tier.
 ///
 /// The producer and the loader reach the declaration through the same
 /// [`Qwen4Manifest::build`], and the trunk's source contract
 /// ([`qwen4_trunk_matrix_source`]) admits both rungs, so each build loads the
 /// other's artifact.  The MTP namespace declares its own targets through
 /// [`qwen4_target_dtype`] and never reads this.
-fn qwen4_trunk_tier(value: Option<&str>) -> DType {
+fn qwen4_trunk_tier(value: Option<&str>, profile: &Qwen4Profile) -> DType {
     match value {
         Some("mq6") => DType::MQ6G256V2,
+        Some("q8") => DType::Q8_0,
+        _ if profile.is_moe_35b() => DType::MQ6G256V2,
         _ => DType::Q8_0,
     }
 }
@@ -840,12 +852,13 @@ impl Qwen4Manifest {
     pub fn build(config: &Qwen4Config) -> Result<Self, WeightError> {
         let tier = if config.profile.is_stock_fp8() {
             Qwen4TierRecipe::StockFp8
-        } else if config.profile.is_flash_next() {
+        } else if config.profile.is_packed_production() {
             Qwen4TierRecipe::FlashNextPacked {
                 trunk_tier: qwen4_trunk_tier(
                     hipfire_config::developer_var("HIPFIRE_QWEN4_TRUNK_TIER")
                         .ok()
                         .as_deref(),
+                    &config.profile,
                 ),
                 mtp_source: mtp_source_tier_active(),
             }
@@ -895,7 +908,7 @@ impl Qwen4Manifest {
         let stock_fp8 = recipe.is_stock_fp8();
         let profile_admits_recipe = match &recipe {
             Qwen4TierRecipe::FlashNextPacked { .. } | Qwen4TierRecipe::FlashNextSlab { .. } => {
-                config.profile.is_packed_flash_next()
+                config.profile.is_packed_production()
             }
             Qwen4TierRecipe::StockFp8 => config.profile.is_stock_fp8(),
             Qwen4TierRecipe::SyntheticSourceBf16 | Qwen4TierRecipe::SyntheticPacked => {
@@ -4553,7 +4566,7 @@ pub(crate) fn admit_executable_profile(config: &Qwen4Config) -> Result<(), Weigh
         Qwen4Profile::FlashNext
         | Qwen4Profile::FlashNextArOnly
         | Qwen4Profile::FlashNextStockMtp
-        | Qwen4Profile::FlashNextHeadless => {
+        | Qwen4Profile::Moe35bA3b => {
             if !matches!(
                 &config.ffn,
                 Qwen4FfnConfig::Moe {
@@ -4568,7 +4581,7 @@ pub(crate) fn admit_executable_profile(config: &Qwen4Config) -> Result<(), Weigh
             if config.ple.is_none() {
                 return Err(unsupported("the Qwen4 executor requires PLE"));
             }
-            match (config.profile.is_headless(), config.mtp.is_some()) {
+            match (config.profile.is_ar_only(), config.mtp.is_some()) {
                 (false, false) => Err(unsupported(
                     "the Qwen4 executor requires the native MTP head",
                 )),
@@ -5114,82 +5127,6 @@ mod tests {
         assert!(admit_executable_profile(&pinned_config()).is_ok());
     }
 
-    /// The head-dropped packed profile (trunk shard load) declares the SAME packed manifest
-    /// as the checkpoint profile minus every `mtp.*` weight (the head and its tied
-    /// embedding alias), under the packed recipe (not stock FP8), including on one rank of
-    /// an expert-parallel mesh; it assembles under its recipe and binds no head.
-    #[test]
-    fn headless_manifest_is_the_packed_manifest_without_the_mtp_head() {
-        let flash = pinned_config();
-        let headless = flash.clone().into_headless().unwrap();
-        admit_executable_profile(&headless).expect("headless Flash-Next is executable");
-        let mut headed = headless.clone();
-        headed.mtp = flash.mtp.clone();
-        assert!(admit_executable_profile(&headed).is_err());
-        let with_head = Qwen4Manifest::build(&flash).unwrap();
-        let without = Qwen4Manifest::build(&headless).unwrap();
-        assert!(
-            matches!(
-                without.identity.recipe,
-                Qwen4TierRecipe::FlashNextPacked { .. }
-            ),
-            "{:?}",
-            without.identity.recipe
-        );
-        assert_eq!(without.identity.recipe, with_head.identity.recipe);
-        assert_eq!(without.identity.profile_id, "qwen3.8-flash-next-headless");
-        let head = |entry: &&WeightEntry| entry.name.starts_with("mtp.");
-        assert!(with_head.weights.iter().filter(head).count() > 0);
-        assert_eq!(without.weights.iter().filter(head).count(), 0);
-        assert!(without
-            .metadata
-            .iter()
-            .all(|entry| !entry.name.starts_with("mtp.")));
-        let kept: Vec<_> = with_head
-            .weights
-            .iter()
-            .filter(|entry| !entry.name.starts_with("mtp."))
-            .cloned()
-            .collect();
-        assert_eq!(without.weights, kept, "trunk entries are untouched");
-        assert_eq!(without.state, with_head.state);
-        // the recipe/profile pairings: packed under headless, stock only under stock AR-only
-        assert!(Qwen4Manifest::build_with_recipe(&headless, Qwen4TierRecipe::StockFp8).is_err());
-        let stock = flash.into_ar_only().unwrap();
-        assert!(
-            Qwen4Manifest::build_with_recipe(&stock, with_head.identity.recipe.clone()).is_err()
-        );
-        assert_eq!(
-            assembly_manifest(&headless, &with_head.identity.recipe).unwrap(),
-            without
-        );
-        // expert parallel: the same experts shard, no MTP stack remains
-        let ep = |manifest: &Qwen4Manifest, rank| {
-            manifest
-                .clone()
-                .with_expert_parallel(Qwen4EpPlacement { rank, ranks: 2 })
-                .unwrap()
-        };
-        for rank in 0..2 {
-            let local = ep(&without, rank);
-            assert!(local
-                .weights
-                .iter()
-                .all(|entry| !entry.name.starts_with("mtp.")));
-            let sharded = |manifest: &Qwen4Manifest| {
-                manifest
-                    .weights
-                    .iter()
-                    .filter(|entry| {
-                        !entry.name.starts_with("mtp.")
-                            && matches!(entry.policy, ShardPolicy::ExpertSharded { .. })
-                    })
-                    .count()
-            };
-            assert_eq!(sharded(&local), sharded(&ep(&with_head, rank)));
-            assert!(sharded(&local) > 0);
-        }
-    }
     /// A fake device address (never dereferenced) for table-geometry tests.
     fn fake_tensor(base: usize, bytes: usize, shape: Vec<usize>, dtype: DType) -> GpuTensor {
         GpuTensor {
@@ -7492,26 +7429,47 @@ mod tests {
     /// The trunk's declared tier follows `HIPFIRE_QWEN4_TRUNK_TIER`, and only
     /// the trunk's does.
     ///
-    /// The default the line above pins is the eight-bit recipe; `mq6` is the
-    /// only value that selects the six-bit rung, and it moves the two hundred
-    /// and forty rank-2 trunk attention/GDN matrices — not the MTP namespace,
-    /// which reaches the manifest through its own constructor and keeps its own
-    /// targets.
+    /// The Flash-Next default the line above pins is the eight-bit recipe and
+    /// the Qwen4-35B-A3B default is the six-bit rung; `mq6` and `q8` are the
+    /// only values that move a profile off its default, and the six-bit rung
+    /// moves the two hundred and forty rank-2 trunk attention/GDN matrices —
+    /// not the MTP namespace, which reaches the manifest through its own
+    /// constructor and keeps its own targets.
     #[test]
     fn trunk_tier_selector_moves_the_declared_trunk_target() {
-        assert_eq!(qwen4_trunk_tier(None), DType::Q8_0, "unset knob default");
-        assert_eq!(qwen4_trunk_tier(Some("mq6")), DType::MQ6G256V2);
+        let flash_next = Qwen4Profile::FlashNext;
+        let moe_35b = Qwen4Profile::Moe35bA3b;
         assert_eq!(
-            qwen4_trunk_tier(Some("mfp4e8")),
+            qwen4_trunk_tier(None, &flash_next),
             DType::Q8_0,
-            "a retired value must not resurrect a third tier"
+            "Flash-Next unset knob default"
         );
+        assert_eq!(
+            qwen4_trunk_tier(None, &moe_35b),
+            DType::MQ6G256V2,
+            "35B unset knob default"
+        );
+        for profile in [&flash_next, &moe_35b] {
+            assert_eq!(qwen4_trunk_tier(Some("mq6"), profile), DType::MQ6G256V2);
+            assert_eq!(qwen4_trunk_tier(Some("q8"), profile), DType::Q8_0);
+        }
+        for (profile, default) in [(&flash_next, DType::Q8_0), (&moe_35b, DType::MQ6G256V2)] {
+            assert_eq!(
+                qwen4_trunk_tier(Some("mfp4e8"), profile),
+                default,
+                "a retired value must not resurrect a third tier"
+            );
+        }
 
         let config = pinned_config();
-        let six = Qwen4Manifest::build_with_trunk_tier(&config, qwen4_trunk_tier(Some("mq6")))
-            .expect("six-bit trunk manifest");
-        let eight = Qwen4Manifest::build_with_trunk_tier(&config, qwen4_trunk_tier(None))
-            .expect("eight-bit trunk manifest");
+        let six = Qwen4Manifest::build_with_trunk_tier(
+            &config,
+            qwen4_trunk_tier(Some("mq6"), &config.profile),
+        )
+        .expect("six-bit trunk manifest");
+        let eight =
+            Qwen4Manifest::build_with_trunk_tier(&config, qwen4_trunk_tier(None, &config.profile))
+                .expect("eight-bit trunk manifest");
         assert_eq!(
             six.weights.len(),
             eight.weights.len(),
@@ -8978,5 +8936,333 @@ mod weight_store_arena_replacement {
             replace_resident_with(&mut ops, &mut weight, Replacement::Tensor(copy)).unwrap_err();
         assert!(error.contains("not resident"));
         assert_eq!(ops.log, vec![format!("free:{TEMP_BASE:#x}")]);
+    }
+}
+
+/// Qwen4-35B-A3B (`qwen4_moe`): the manifest is config-driven and declares exactly
+/// the checkpoint's text tensors.
+#[cfg(test)]
+mod moe_35b_manifest_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const CONFIG_35B: &str = include_str!("../tests/fixtures/qwen4_35b_a3b_config.json");
+    /// `name<TAB>dtype<TAB>shape` of every text tensor in the checkpoint's safetensors shard
+    /// headers (the `model.visual.*` tower excluded), sorted by name.
+    const SOURCE_HEADERS_35B: &str =
+        include_str!("../tests/fixtures/qwen4_35b_a3b_source_headers.tsv");
+
+    fn manifest() -> (Qwen4Config, Qwen4Manifest) {
+        let config = Qwen4Config::from_nested_json(CONFIG_35B).expect("35B config");
+        let manifest = Qwen4Manifest::build(&config).expect("35B manifest");
+        (config, manifest)
+    }
+
+    #[test]
+    fn the_manifest_is_the_checkpoints_text_inventory() {
+        let (config, manifest) = manifest();
+        assert_eq!(config.profile, Qwen4Profile::Moe35bA3b);
+        assert_eq!(manifest.identity.profile_id, "qwen4-35b-a3b");
+        assert!(!manifest.identity.developer_only);
+        assert!(matches!(
+            manifest.identity.recipe,
+            Qwen4TierRecipe::FlashNextPacked { .. }
+        ));
+        let expected: BTreeMap<&str, (&str, Vec<usize>)> = SOURCE_HEADERS_35B
+            .lines()
+            .map(|line| {
+                let mut fields = line.split('\t');
+                let name = fields.next().unwrap();
+                let dtype = fields.next().unwrap();
+                let shape = fields
+                    .next()
+                    .unwrap()
+                    .split(',')
+                    .map(|dim| dim.parse().unwrap())
+                    .collect();
+                (name, (dtype, shape))
+            })
+            .collect();
+        assert_eq!(expected.len(), 1133, "1,466 index tensors minus 333 vision");
+        let declared: BTreeMap<String, Vec<usize>> = manifest
+            .weights
+            .iter()
+            .filter(|entry| !matches!(entry.policy, ShardPolicy::Tied { .. }))
+            .map(|entry| (entry.name.clone(), entry.logical_shape.clone()))
+            .chain(
+                manifest
+                    .metadata
+                    .iter()
+                    .map(|record| (record.name.clone(), record.shape.clone())),
+            )
+            .collect();
+        let missing: Vec<&str> = expected
+            .keys()
+            .copied()
+            .filter(|name| !declared.contains_key(*name))
+            .collect();
+        let extra: Vec<&String> = declared
+            .keys()
+            .filter(|name| !expected.contains_key(name.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "declared inventory lacks {missing:?}");
+        assert!(extra.is_empty(), "declared inventory adds {extra:?}");
+        // Every declared logical shape is the shard header's shape; BF16 sources, three
+        // exact I64 PLE metadata arrays.
+        for (name, (dtype, shape)) in &expected {
+            assert_eq!(&declared[*name], shape, "{name}");
+            assert!(matches!(*dtype, "BF16" | "I64"), "{name}: {dtype}");
+        }
+        let i64_names: Vec<&str> = expected
+            .iter()
+            .filter(|(_, (dtype, _))| *dtype == "I64")
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(i64_names.len(), manifest.metadata.len());
+        assert_eq!(manifest.source_tensor_count(), 1133);
+        assert_eq!(manifest.source_tensor_count() + 333, 1466);
+    }
+
+    #[test]
+    fn routed_experts_pack_with_the_flash_next_recipe_at_the_35b_geometry() {
+        let (_, manifest) = manifest();
+        for layer in [0usize, 3, 39] {
+            let gate_up = manifest
+                .entry(
+                    &format!("model.language_model.layers.{layer}.mlp.experts.gate_up_proj"),
+                    Some(layer),
+                )
+                .expect("gate_up");
+            assert_eq!(gate_up.logical_shape, vec![256, 1024, 2048]);
+            assert_eq!(gate_up.dtype, ROUTED_GATE_UP_DTYPE);
+            let down = manifest
+                .entry(
+                    &format!("model.language_model.layers.{layer}.mlp.experts.down_proj"),
+                    Some(layer),
+                )
+                .expect("down");
+            // K = 512 would also tile into 256-weight groups; the recipe keeps qt53 G128.
+            assert_eq!(down.logical_shape, vec![256, 2048, 512]);
+            assert_eq!(down.dtype, ROUTED_DOWN_DTYPE);
+        }
+        let mtp_down = manifest
+            .entry("mtp.layers.0.mlp.experts.down_proj", None)
+            .expect("mtp down");
+        assert_eq!(mtp_down.logical_shape, vec![256, 2048, 512]);
+        assert!(manifest
+            .entry(
+                "model.language_model.layers.40.mlp.experts.down_proj",
+                Some(40)
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn the_native_mtp_head_binds_with_flash_next_names_over_the_generic_e256_top8_moe() {
+        let (config, manifest) = manifest();
+        // The checkpoint ships the head: 31 `mtp.*` tensors, the profile declares it, and
+        // the manifest carries the fused routed experts at the checkpoint's own geometry.
+        let in_checkpoint = SOURCE_HEADERS_35B
+            .lines()
+            .filter(|line| line.starts_with("mtp."))
+            .count();
+        assert_eq!(in_checkpoint, 31);
+        assert!(config.mtp.is_some() && config.mtp_num_hidden_layers == 1);
+        let gate_up = manifest
+            .entry("mtp.layers.0.mlp.experts.gate_up_proj", None)
+            .expect("mtp gate_up");
+        assert_eq!(gate_up.logical_shape, vec![256, 1024, 2048]);
+        assert_eq!(gate_up.dtype, ROUTED_GATE_UP_DTYPE);
+        // The head binds by the same names and layout as Flash-Next's: the one
+        // `build_mtp_refs` serves both, with the routed MoE at this checkpoint's
+        // 256-expert top-8 shape (no pinned width).
+        let head_names = |config: &Qwen4Config| -> Vec<String> {
+            let head = build_mtp_refs(config).expect("head refs");
+            let Qwen4FfnWeights::Moe(moe) = &head.ffn else {
+                panic!("the head's FFN is the MoE");
+            };
+            [
+                &head.fc_embedding,
+                &head.fc_hidden,
+                &head.pre_fc_norm_embedding,
+                &head.pre_fc_norm_hidden,
+                &moe.experts_gate_up,
+                &moe.experts_down,
+                &moe.gate,
+                &moe.shared_gate,
+                &moe.shared_up,
+                &moe.shared_down,
+                &moe.shared_gate_scalar,
+            ]
+            .iter()
+            .map(|tensor| tensor.name.clone())
+            .collect()
+        };
+        assert_eq!(
+            head_names(&config),
+            head_names(&crate::config::compact_test_config())
+        );
+        let head = build_mtp_refs(&config).expect("head refs");
+        let Qwen4FfnWeights::Moe(moe) = &head.ffn else {
+            panic!("the head's FFN is the MoE");
+        };
+        assert_eq!(moe.experts_gate_up.shape, vec![256, 1024, 2048]);
+        assert_eq!(moe.experts_down.shape, vec![256, 2048, 512]);
+    }
+
+    #[test]
+    fn ple_shards_declare_the_checkpoint_row_geometry() {
+        let (config, manifest) = manifest();
+        let ple = config.ple.as_ref().unwrap();
+        let shards: Vec<&WeightEntry> = manifest.external_entries().collect();
+        assert_eq!(shards.len(), 128);
+        assert_eq!(shards.len(), ple.shard_count);
+        for entry in &shards {
+            assert!(is_ple_shard_name(&entry.name), "{}", entry.name);
+            assert_eq!(entry.layer, Some(1));
+            assert_eq!(entry.logical_shape, vec![1_250_028, 128]);
+        }
+        assert_eq!(
+            manifest
+                .metadata
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+            ]
+        );
+        assert_eq!(manifest.metadata[0].shape, vec![3]);
+        assert_eq!(manifest.metadata[1].shape, vec![16]);
+        assert_eq!(manifest.metadata[2].shape, vec![16]);
+    }
+
+    #[test]
+    fn trunk_geometry_follows_the_config() {
+        let (_, manifest) = manifest();
+        let shape = |name: &str, layer: Option<usize>| {
+            manifest
+                .entry(name, layer)
+                .expect(name)
+                .logical_shape
+                .clone()
+        };
+        let layer = |l: usize, suffix: &str| format!("model.language_model.layers.{l}.{suffix}");
+        // GDN: 16 key heads x 128, 32 value heads x 128 -> qkv 2*2048 + 4096.
+        assert_eq!(
+            shape(&layer(0, "linear_attn.in_proj_qkv.weight"), Some(0)),
+            [8192, 2048]
+        );
+        assert_eq!(
+            shape(&layer(0, "linear_attn.in_proj_z.weight"), Some(0)),
+            [4096, 2048]
+        );
+        assert_eq!(
+            shape(&layer(0, "linear_attn.in_proj_a.weight"), Some(0)),
+            [32, 2048]
+        );
+        assert_eq!(
+            shape(&layer(0, "linear_attn.out_proj.weight"), Some(0)),
+            [2048, 4096]
+        );
+        assert_eq!(
+            shape(&layer(0, "linear_attn.conv1d.weight"), Some(0)),
+            [8192, 1, 4]
+        );
+        // QSA: 16 q heads x 256 (x2 with the output gate), 2 kv heads, indexer (4+1) x 128.
+        assert_eq!(
+            shape(&layer(3, "self_attn.q_proj.weight"), Some(3)),
+            [8192, 2048]
+        );
+        assert_eq!(
+            shape(&layer(3, "self_attn.k_proj.weight"), Some(3)),
+            [512, 2048]
+        );
+        assert_eq!(
+            shape(&layer(3, "self_attn.o_proj.weight"), Some(3)),
+            [2048, 4096]
+        );
+        assert_eq!(
+            shape(&layer(3, "self_attn.indexer.index_qk_proj.weight"), Some(3)),
+            [640, 2048]
+        );
+        // Hyper-connections: 4 streams x 2048, low rank 256.
+        assert_eq!(
+            shape(
+                &layer(0, "attn_hyper_connection.input_mix_weight_down.weight"),
+                Some(0)
+            ),
+            [256, 8192]
+        );
+        // Router and shared expert.
+        assert_eq!(shape(&layer(0, "mlp.gate.weight"), Some(0)), [256, 2048]);
+        assert_eq!(
+            shape(&layer(0, "mlp.shared_expert.gate_proj.weight"), Some(0)),
+            [512, 2048]
+        );
+        assert_eq!(
+            shape(&layer(0, "mlp.shared_expert.down_proj.weight"), Some(0)),
+            [2048, 512]
+        );
+        // Head and embeddings.
+        assert_eq!(shape("lm_head.weight", None), [248_320, 2048]);
+        assert_eq!(
+            shape("model.language_model.embed_tokens.weight", None),
+            [248_320, 2048]
+        );
+        // PLE module at layer index 1: projections read the 2048-wide embedding.
+        assert_eq!(
+            shape(&layer(1, "ple.key_proj.weight"), Some(1)),
+            [8192, 2048]
+        );
+    }
+
+    #[test]
+    fn executable_profile_admission_accepts_the_35b_profile() {
+        let (config, _) = manifest();
+        admit_executable_profile(&config).expect("35B is an executable production profile");
+    }
+
+    /// The reserve census charges the Q8_0 decode copies of exactly the tensors the forward
+    /// builds them from (`decode_q8_layer_sources`, slot order included): the same names,
+    /// the same shapes, so the census bytes are the bytes the forward allocates.
+    #[test]
+    fn the_decode_q8_census_is_the_forward_source_set() {
+        use crate::expert_residency::{
+            decode_q8_copy_bytes, decode_q8_copy_bytes_at, DECODE_Q8_LAYER_SUFFIXES,
+        };
+        let (config, manifest) = manifest();
+        let layers = build_layer_refs(&config).expect("35B layer references");
+        assert_eq!(layers.len(), 40);
+        let mut forward = 0u64;
+        for layer in &layers {
+            let sources = crate::gpu_forward::decode_q8_layer_sources(layer)
+                .expect("every 35B trunk layer is MoE");
+            for (slot, source) in sources.iter().enumerate() {
+                assert_eq!(
+                    source.name,
+                    format!(
+                        "model.language_model.layers.{}.{}",
+                        layer.layer, DECODE_Q8_LAYER_SUFFIXES[slot]
+                    )
+                );
+                assert_eq!(source.dtype, DType::BF16, "{}", source.name);
+                forward += decode_q8_copy_bytes(source.shape[0], source.shape[1]).unwrap();
+            }
+        }
+        // The seven HC / shared sources (490_209_280) plus the router (256 x 2048) and the
+        // selector (1 x 2048) of every layer.
+        assert_eq!(forward, 490_209_280 + 40 * (557_056 + 2_176));
+        assert_eq!(
+            decode_q8_copy_bytes_at(
+                &manifest.weights,
+                config.num_hidden_layers,
+                None,
+                crate::gpu_forward::DECODE_Q8_PER_LAYER
+            ),
+            Ok(forward)
+        );
     }
 }

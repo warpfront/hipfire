@@ -134,8 +134,9 @@ const VMM_MAP_DEVICE_RESERVE_BYTES: usize = 512 << 20;
 
 /// Rows past `prompt + max_tokens` a lane may still write: the last
 /// speculative window (DFlash block, at most 63 rows; MTP `k + 1`) and the
-/// finish drain.
-pub const VMM_RESERVE_SLACK_ROWS: usize = 64;
+/// finish drain. Shared with the serve CLI through
+/// [`hipfire_runtime::slot_batch::SPEC_SLACK_ROWS_PER_SLOT`].
+pub const VMM_RESERVE_SLACK_ROWS: usize = hipfire_runtime::slot_batch::SPEC_SLACK_ROWS_PER_SLOT;
 
 /// Device bytes a VMM KV map can use: HIP's free figure plus the buffers the
 /// pool parks (a VMM map returns them to HIP before mapping,
@@ -505,13 +506,15 @@ impl Qwen35RequestState {
             max_seq: template_kv.max_seq,
             physical_cap: Some(template_kv.physical_cap),
         };
-        let kv = <KvCache as KvCacheExt>::from_mode_with_backend(
+        let mut kv = <KvCache as KvCacheExt>::from_mode_with_backend(
             mode_of(format),
             KvBackend::Vmm,
             KvTarget::Single(gpu),
             &dims,
         )
         .map_err(|e| format!("VMM executor: request KV ({:?}): {e}", mode_of(format)))?;
+        // Never maps past the context the load admitted (the template's).
+        kv.admitted_tokens = template_kv.admitted_tokens;
         // The request owner mirrors the template's carry geometry and recipe:
         // an owner exchange or `copy_dn_from` between them must be
         // identity-compatible, and its carry bytes are charged with the state.
@@ -686,8 +689,8 @@ pub struct Qwen35VmmStore {
     descs_host: Vec<VmmKvSlotDesc>,
     /// Bytes last uploaded into each `descs_dev[l]` (`None` = unknown: never
     /// uploaded, or an upload failed part-way). `forward_inner` skips a
-    /// layer's upload when its `descs_host` bytes equal this mirror
-    /// (`HIPFIRE_CB_UPLOAD_COALESCE`). `descs_dev` is written only by that
+    /// layer's upload when its `descs_host` bytes equal this mirror. `descs_dev`
+    /// is written only by that
     /// upload (kernels read it as `const`; it is allocated once in `new` and
     /// freed only with the store), so the mirror is exactly the device content.
     descs_uploaded: Vec<Option<Vec<u8>>>,
@@ -1223,6 +1226,7 @@ impl Qwen35VmmStore {
                         config,
                         template_dn,
                         template_kv,
+                        None,
                         deduction,
                     ) {
                         Ok(min_ceiling) => engine.checkpoint_bound(prompt_len, min_ceiling),
@@ -1665,24 +1669,21 @@ impl Qwen35VmmExecutor<'_> {
         let st = &mut *self.store;
         slots_embed_format_admitted(weights.embd_format)?;
         let ms = st.max_slots;
-        let coalesce = crate::qwen35::prefill::multi::cb_upload_coalesce_enabled();
         for (l, dev) in st.descs_dev.iter().enumerate() {
             let bytes = VmmKvSlotDesc::as_bytes(&st.descs_host[l * ms..(l + 1) * ms]);
             // A layer whose table bytes equal what the device already holds
             // would upload identical bytes: skipping it leaves the same device
             // content before every attention kernel. Unknown mirror → upload.
-            if coalesce && st.descs_uploaded[l].as_deref() == Some(bytes) {
+            if st.descs_uploaded[l].as_deref() == Some(bytes) {
                 continue;
             }
             // Unknown until the copy returns Ok (a failed copy may be partial).
             let mirror = st.descs_uploaded[l].take();
             gpu.hip.memcpy_htod(&dev.buf, bytes)?;
-            if coalesce {
-                let mut m = mirror.unwrap_or_default();
-                m.clear();
-                m.extend_from_slice(bytes);
-                st.descs_uploaded[l] = Some(m);
-            }
+            let mut m = mirror.unwrap_or_default();
+            m.clear();
+            m.extend_from_slice(bytes);
+            st.descs_uploaded[l] = Some(m);
         }
         let decode: Vec<usize> = (0..plan.requests.len())
             .filter(|&i| plan.requests[i].kind == RequestStepKind::Ar)

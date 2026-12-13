@@ -37,6 +37,7 @@ pub(crate) fn mq3v25_route(
         && flags.mq3v25_a4_enabled(symmetric)
         && match flags.arch.as_str() {
             "gfx1100" => m % 128 == 0 && batch_size >= 128,
+            "gfx1151" => m % 256 == 0 && batch_size >= 256,
             "gfx1201" => batch_size >= MQ3V25_A4_GFX1201_MIN_ROWS,
             _ => false,
         }
@@ -608,6 +609,9 @@ impl GemmFamily {
             K::GemmF16 => hip!(gpu.gemm_f16(w.buf, x, y, m, k, batch_size)),
             K::GemmF16Tiled => hip!(gpu.gemm_f16_tiled(w.buf, x, y, m, k, batch_size)),
             K::GemmF16WmmaMb8 => hip!(gpu.gemm_f16_wmma_mb8(w.buf, x, y, m, k, batch_size)),
+            K::GemmF16WmmaColsGfx12 => {
+                hip!(gpu.gemm_f16_wmma_cols_gfx12(w.buf, x, y, m, k, batch_size))
+            }
             K::GemmF32Batched => hip!(gpu.gemm_f32_batched(w.buf, x, y, m, k, batch_size)),
             // Pure BF16 x BF16 -> F32. Takes `&DeviceBuffer` rather than the
             // family's `&GpuTensor` convention, so reach through to the buffers.
@@ -627,6 +631,9 @@ impl GemmFamily {
                     });
                 }
                 hip!(gpu.gemm_bf16_mfma_gfx942(&w.buf.buf, &x.buf, &y.buf, m, k, batch_size))
+            }
+            K::GemmBf16XF32Batched => {
+                hip!(gpu.gemm_bf16_xf32_batched(w.buf, x, y, m, k, batch_size))
             }
             K::GemmQ8_0ResidualWmma => {
                 hip!(gpu.gemm_q8_0_residual_wmma(w.buf, x, y, m, k, batch_size))

@@ -160,12 +160,6 @@ pub struct F2GdnTargets<'a> {
     pub eps: f32,
 }
 
-/// `HIPFIRE_QWEN4_MTP_DRAFT_HEAD_PM` (on unless `0`): the MTP draft head's
-/// x-batched MQ2 ranking GEMV runs the gfx1201 PeaceMaker module where it
-/// covers the shape; `0` keeps the hipcc kernel. Read once.
-static MQ2_XBATCH_PM: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QWEN4_MTP_DRAFT_HEAD_PM", true));
-
 static MQ2_XBATCH_PM_VERIFIED: LazyLock<Result<(), String>> = LazyLock::new(|| {
     use sha2::{Digest, Sha256};
     let actual = format!("{:x}", Sha256::digest(kernels::GEMV_MQ2_XBATCH_PM_GFX1201));
@@ -201,12 +195,6 @@ enum XbatchCode {
     },
 }
 
-/// `HIPFIRE_QWEN4_MOE_GU_FEW_PM` (on unless `0`): the few-row planar Qwen4 MoE
-/// gate/up (`o4_r2_x4`, M 1280 x K 2560) runs the gfx1201 PeaceMaker module at the
-/// row counts of [`MOE_GU_FEW_PM_ROWS`]; `0` keeps the hipcc kernel. Read once.
-static MOE_GU_FEW_PM: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QWEN4_MOE_GU_FEW_PM", true));
-
 /// Source-row counts the few-row gate/up PeaceMaker module is routed at (M 1280, K 2560):
 /// the counts that are faster in every measurement, WideNet F07 (rows 7 0.774, rows 8 0.906),
 /// the cold-weight A/B of `moe_gu_few_pm_oracle` (0.97-0.98 on both ranks) and served rocprof.
@@ -229,12 +217,6 @@ static MOE_GU_FEW_PM_VERIFIED: LazyLock<Result<(), String>> = LazyLock::new(|| {
         ))
     }
 });
-
-/// `HIPFIRE_QWEN4_MOE_GU_C8_PM` (on unless `0`): the gfx1201 `g32` gate/up on the `_nodz` path
-/// (M 1280 x K 2560, planar experts, more than 8 source rows) runs the persistent PeaceMaker
-/// module where [`Gpu::moe_gu_c8_pm_covers`] holds; `0` keeps the hipcc `g32` entry. Read once.
-static MOE_GU_C8_PM: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QWEN4_MOE_GU_C8_PM", true));
 
 /// Persistent workgroup counts of the c8 gate/up module per entry: the resident capacity of each on
 /// gfx1201 (r8: 192 VGPRs, 8 waves/SIMD = 4 workgroups/WGP x 32 WGPs = 128; r4: 136 VGPRs, 11 waves/SIMD =
@@ -276,10 +258,6 @@ static MOE_GU_C8_PM_VERIFIED: LazyLock<Result<(), String>> = LazyLock::new(|| {
         ))
     }
 });
-
-// Dispatch settings are process-wide, like FeatureFlags; resolve off the hot path.
-static DISPATCH_IU4_SYMFOLD: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_var("HIPFIRE_IU4_SYMFOLD").as_deref() != Ok("0"));
 
 static DISPATCH_GFX1151_QKVZA_WAVE64: LazyLock<bool> =
     LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_GFX1151_QKVZA_WAVE64", false));
@@ -365,24 +343,6 @@ static DISPATCH_RDNA3_QKVZA_R2: LazyLock<bool> =
 static DISPATCH_QKVZA_CPOL: LazyLock<bool> =
     LazyLock::new(|| hipfire_config::developer_var("HIPFIRE_QKVZA_CPOL").as_deref() == Ok("slc"));
 
-static DISPATCH_IU4_V2C: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_var("HIPFIRE_IU4_V2C").as_deref() != Ok("0"));
-
-static DISPATCH_IU4_V2B: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_var("HIPFIRE_IU4_V2B").as_deref() != Ok("0"));
-
-static DISPATCH_G12_RASTER: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_var("HIPFIRE_G12_RASTER").as_deref() != Ok("0"));
-
-static DISPATCH_IU4_X5: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_var("HIPFIRE_IU4_X5").as_deref() != Ok("0"));
-
-static DISPATCH_V2C_ADDEPI: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_var("HIPFIRE_V2C_ADDEPI").as_deref() != Ok("0"));
-
-static DISPATCH_V2B_ADDEPI: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_var("HIPFIRE_V2B_ADDEPI").as_deref() != Ok("0"));
-
 static DISPATCH_GFX1100_DENSE_GATE_UP_PAIR: LazyLock<bool> =
     LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_GFX1100_DENSE_GATE_UP_PAIR", false));
 
@@ -405,17 +365,13 @@ static DISPATCH_GFX1100_DENSE_GATE_UP_LANE0_HEADERS: LazyLock<bool> = LazyLock::
     hipfire_config::developer_bool("HIPFIRE_GFX1100_DENSE_GATE_UP_LANE0_HEADERS", false)
 });
 
-// Kept (HIPF-396): `[developer] gate_up_bt = false` pins bt1 at B64 in the
-// certified gfx1201 batched Redline profile (docs/configs/batched-redline-pm4-product.toml).
-static GATE_UP_BT: LazyLock<bool> = LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_GATE_UP_BT")
-        .map(|v| v != "0" && !v.is_empty())
-        .unwrap_or(true)
-});
-
+/// `gate_up_bt` is [`crate::feature_flags::FeatureFlags::gate_up_bt`]
+/// (`HIPFIRE_GATE_UP_BT`, kept: `kernel.gate_up_bt = false` pins bt1 at B64 in
+/// the certified gfx1201 batched Redline profile,
+/// docs/configs/batched-redline-pm4-product.toml).
 #[inline]
-fn gfx12_bt_tile(batch_size: usize) -> usize {
-    if !*GATE_UP_BT || batch_size < 64 {
+fn gfx12_bt_tile(gate_up_bt: bool, batch_size: usize) -> usize {
+    if !gate_up_bt || batch_size < 64 {
         return 1;
     }
     // Exact divisors take precedence over masked tiles, including N >= 192.
@@ -433,6 +389,17 @@ fn gfx12_bt_tile(batch_size: usize) -> usize {
     unreachable!("batch sizes below 64 returned above")
 }
 
+/// Pure form of [`Gpu::ordinary_bt_tile`].
+#[inline]
+fn ordinary_bt_tile_for(gate_up_bt: bool, ordinary_prefill: bool, batch_size: usize) -> usize {
+    let tile = gfx12_bt_tile(gate_up_bt, batch_size);
+    if tile == 1 && batch_size > 0 && gate_up_bt && ordinary_prefill {
+        12
+    } else {
+        tile
+    }
+}
+
 impl Gpu {
     /// Batch tile of the gfx12 MQ V2 WMMA projection family. Under the ordinary
     /// prefill scope the arithmetic must not depend on the call's row count n:
@@ -442,12 +409,33 @@ impl Gpu {
     /// historical n-keyed choice is unchanged.
     #[inline]
     fn ordinary_bt_tile(&self, batch_size: usize) -> usize {
-        let tile = gfx12_bt_tile(batch_size);
-        if tile == 1 && batch_size > 0 && *GATE_UP_BT && self.ordinary_prefill_active() {
-            12
-        } else {
-            tile
+        ordinary_bt_tile_for(
+            self.flags.gate_up_bt,
+            self.ordinary_prefill_active(),
+            batch_size,
+        )
+    }
+}
+
+#[cfg(test)]
+mod bt_tile_tests {
+    use super::*;
+
+    /// `kernel.gate_up_bt = false` (the certified gfx1201 batched Redline pin)
+    /// keeps bt1 at every batch, in and out of the ordinary prefill scope; on,
+    /// ordinary prefill below 64 rows takes the masked BT12 tile.
+    #[test]
+    fn gate_up_bt_off_is_bt1_everywhere() {
+        for batch in [1, 8, 63, 64, 96, 128, 192, 256, 1024, 4096] {
+            for ordinary in [false, true] {
+                assert_eq!(ordinary_bt_tile_for(false, ordinary, batch), 1, "{batch}");
+            }
         }
+        assert_eq!(ordinary_bt_tile_for(true, true, 8), 12);
+        assert_eq!(ordinary_bt_tile_for(true, false, 8), 1);
+        assert_eq!(ordinary_bt_tile_for(true, false, 64), 4);
+        assert_eq!(ordinary_bt_tile_for(true, false, 128), 8);
+        assert_eq!(ordinary_bt_tile_for(true, true, 192), 12);
     }
 }
 
@@ -456,86 +444,15 @@ impl Gpu {
 /// wave 0 reduces the partials through LDS. Must match the kernels.
 const MQ3_SPLITK_WAVES: u32 = 8;
 
-/// `HIPFIRE_QWEN4_F16_WMMA=0` keeps Qwen4 prefill on the bit-exact F32 arms
-/// (grouped MoE gate/up and down, BF16 dense projections).  The F16 WMMA arms
-/// are not bit-exact (F16 dequant/inputs); each was admitted by KLD against
-/// the BF16 source.  Read once.
-pub(crate) static QWEN4_F16_WMMA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_QWEN4_F16_WMMA").map_or(true, |v| v.trim() != "0")
-});
-/// `HIPFIRE_QWEN4_F16_WMMA_GFX1201` runs gfx1201's F16 WMMA route on its
-/// gfx12 WMMA kernels (the BF16 projections and the HC read). Default on:
-/// not bit-exact, admitted by the Flash-Next KLD check against the BF16
-/// teacher; `0` keeps the multirow/SIMT arms.
-/// The M=1 shared selector remains on exact multirow; U1a owns its fusion.
-/// Capture/retained recording and other arches keep their existing routes.
-pub(crate) static QWEN4_F16_WMMA_GFX1201: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| {
-        hipfire_config::developer_bool("HIPFIRE_QWEN4_F16_WMMA_GFX1201", true)
-    });
-/// `HIPFIRE_QWEN4_MOE_FRONT_FUSE` (default on, `0` restores the unfused chain): the
-/// sealed grouped MoE prefill on exact gfx1201's or exact gfx1151's symmetric IU4 route reads the HC `mixed`
-/// rows once in `mq_rotate_x_i4_f16out`, which emits both the router / shared-expert F16 X
-/// (the bytes of `convert_f32_to_f16`) and the routed gate/up IU4 sidecar (the bytes of
-/// `mq_rotate_x_i4`), and skips the F32 `mq_rotate_x` whose output no reader on that route
-/// consumes. Byte-identical to the chain it replaces. Read once.
-pub(crate) static QWEN4_MOE_FRONT_FUSE: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| {
-        hipfire_config::developer_bool("HIPFIRE_QWEN4_MOE_FRONT_FUSE", true)
-    });
-/// `HIPFIRE_QWEN4_MOE_X_LDS` (`auto` | `1` | `0`, default `auto`): on exact
-/// gfx1151 the F16 WMMA grouped MoE gate/up SiLU and down GEMMs take the
-/// entries whose row-tile waves share each expert run's X through LDS
-/// (`gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4`,
-/// `gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out`), bitwise the
-/// per-wave entries. See [`qwen4_moe_x_lds_armed`].  Read once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Qwen4MoeXLds {
-    /// Unset, `auto` or any other value: armed where the F16 WMMA MoE route runs.
-    Auto,
-    /// `1`: forced wherever admissible (exact gfx1151, F16 WMMA MoE route).
-    On,
-    /// `0`: the kill switch; the per-wave entries everywhere.
-    Off,
+/// Whether a Qwen4 grouped MoE GEMM takes the X-LDS entry. The entries exist for the
+/// F16 WMMA MoE route on exact gfx1151 only: the gate/up SiLU and down GEMMs there
+/// share each expert run's X through LDS (`gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4`,
+/// `gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out`), bitwise the per-wave entries.
+/// A layer whose symmetric IU4 arm is selected (`HIPFIRE_QWEN4_MOE_SYM_IU4`,
+/// verified-symmetric experts) and every other architecture keep the per-wave entries.
+pub(crate) fn qwen4_moe_x_lds_armed(exact_gfx1151: bool, sym_iu4_selected: bool) -> bool {
+    exact_gfx1151 && !sym_iu4_selected
 }
-
-impl Qwen4MoeXLds {
-    fn parse(raw: Option<&str>) -> Self {
-        match raw {
-            Some("1") => Self::On,
-            Some("0") => Self::Off,
-            _ => Self::Auto,
-        }
-    }
-}
-
-pub(crate) static QWEN4_MOE_X_LDS: std::sync::LazyLock<Qwen4MoeXLds> =
-    std::sync::LazyLock::new(|| {
-        Qwen4MoeXLds::parse(hipfire_config::process_value("HIPFIRE_QWEN4_MOE_X_LDS").as_deref())
-    });
-
-/// Whether a Qwen4 grouped MoE GEMM takes the X-LDS entry. The entries exist
-/// for the F16 WMMA MoE route on exact gfx1151 only, so `auto` and `1` arm
-/// exactly when that route runs: a layer whose symmetric IU4 arm is selected
-/// (`HIPFIRE_QWEN4_MOE_SYM_IU4`, verified-symmetric experts) never reaches
-/// them, and other architectures keep the per-wave entries.
-pub(crate) fn qwen4_moe_x_lds_armed(
-    mode: Qwen4MoeXLds,
-    exact_gfx1151: bool,
-    sym_iu4_selected: bool,
-) -> bool {
-    mode != Qwen4MoeXLds::Off && exact_gfx1151 && !sym_iu4_selected
-}
-
-/// `HIPFIRE_QWEN4_MOE_DOWN_TWIN` (default on; `0` restores the O8×R16 down for
-/// every row count): on exact gfx1151 the Qwen4 grouped MoE down GEMM below
-/// the F16 WMMA window runs the X-in-LDS twin
-/// (`gemm_mq4g128v2_moe_grouped_top10_o8_r16_xs4_gfx1151`) for batches of at
-/// least [`QWEN4_MOE_DOWN_TWIN_MIN_TOKENS`] tokens. Bitwise the O8×R16 output.
-/// Read once.
-pub(crate) static QWEN4_MOE_DOWN_TWIN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_bool("HIPFIRE_QWEN4_MOE_DOWN_TWIN", true)
-});
 
 /// Smallest token batch (inclusive) that takes the down twin.
 pub(crate) const QWEN4_MOE_DOWN_TWIN_MIN_TOKENS: usize = 9;
@@ -550,31 +467,18 @@ pub(crate) const QWEN4_MOE_DOWN_TWIN_MIN_TOKENS: usize = 9;
 /// row count) of at least [`QWEN4_MOE_DOWN_TWIN_MIN_TOKENS`] tokens. The F16
 /// WMMA arm (>= 512 tokens) is checked first by the caller.
 pub(crate) fn qwen4_moe_down_twin_applies(
-    enabled: bool,
     exact_gfx1151: bool,
     m: usize,
     k: usize,
     x_row_div: usize,
     x_src_rows: usize,
 ) -> bool {
-    enabled
-        && exact_gfx1151
+    exact_gfx1151
         && m == 2560
         && k == 640
         && x_row_div == 1
         && x_src_rows >= QWEN4_MOE_DOWN_TWIN_MIN_TOKENS * 10
 }
-
-/// `HIPFIRE_QWEN4_MOE_GATEUP_TWIN` (default on; `0` restores the O4×R8 X4
-/// gate/up for every row count): on exact gfx1151 the Qwen4 grouped MoE
-/// gate/up GEMM (M = 1280, K = 2560, ten slots per token) on batches of more
-/// than eight tokens below the F16 WMMA window runs
-/// `gemm_mq4g256v2_moe_grouped_top10_o4_r8_pipe_gfx1151`. Bitwise the O4×R8 X4
-/// output. Read once.
-pub(crate) static QWEN4_MOE_GATEUP_TWIN: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| {
-        hipfire_config::developer_bool("HIPFIRE_QWEN4_MOE_GATEUP_TWIN", true)
-    });
 
 /// Waves per block of the gate/up twin (block = `32 * WAVES` threads, grid x =
 /// `m.div_ceil(4 * WAVES)`). Must match the instantiation in
@@ -590,14 +494,13 @@ pub(crate) const QWEN4_MOE_GATEUP_TWIN_WAVES: usize = 4;
 /// arm keeps the incumbent). The F16 WMMA arm (>= 512 tokens) is checked
 /// first by the caller.
 pub(crate) fn qwen4_moe_gateup_twin_applies(
-    enabled: bool,
     exact_gfx1151: bool,
     m: usize,
     k: usize,
     x_row_div: usize,
     x_src_rows: usize,
 ) -> bool {
-    enabled && exact_gfx1151 && m == 1280 && k == 2560 && x_row_div == 10 && x_src_rows > 8
+    exact_gfx1151 && m == 1280 && k == 2560 && x_row_div == 10 && x_src_rows > 8
 }
 
 /// Fuse the BF16 shared-down fold into its incumbent WMMA store; opt-in.
@@ -607,21 +510,6 @@ static QWEN4_SHARED_DOWN_EPI: LazyLock<bool> =
 static QWEN4_PROJ_REGIONS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     hipfire_config::developer_bool("HIPFIRE_QWEN4_PROJ_REGIONS", false)
 });
-/// `HIPFIRE_QWEN4_MQ6_X4_PM` (on unless `0`) runs gfx1201's MQ6 F32 overwrite
-/// trunk GEMM from the certified builder module (`kernels::QWEN4_MQ6_X4_PM_GFX1201`,
-/// same arguments and output bytes as `gemm_mq6g256v2_wmma_gfx12_bt8_x4`, its own
-/// 256-token grid) instead of the hipcc kernel, and gfx1151's large MQ6 overwrite
-/// launches (see [`QWEN4_MQ6_X4_PM_MIN_M_GFX1151`]) from
-/// `kernels::QWEN4_MQ6_X4_PM_GFX1151`. `0` keeps the hipcc kernels. Read once.
-static QWEN4_MQ6_X4_PM: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QWEN4_MQ6_X4_PM", true));
-/// `HIPFIRE_QWEN4_SHARED_GU_PM` (on unless `0`) runs gfx1151's Flash-Next shared-expert
-/// gate/up (the gate and up F16 WMMA GEMMs, `shared_expert_activation_bf16_f32` and the
-/// shared down's F32 -> F16 hidden conversion) as one launch of the certified builder module
-/// `kernels::QWEN4_SHARED_GU_PM_GFX1151`, byte-identical (F16 hidden, post-sigmoid selector,
-/// everything downstream). `0` keeps the chain. Read once.
-static QWEN4_SHARED_GU_PM: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QWEN4_SHARED_GU_PM", true));
 /// Waves (16 channels each) per workgroup of the entry the route launches: the
 /// `_w8` entry (128 channels x 128 tokens per workgroup). The `_w4` entry is the oracle's
 /// comparison arm.
@@ -665,7 +553,7 @@ pub const fn mtp_dense_det_pm_shape(m: usize, k: usize, n: usize) -> bool {
         && ((n as u128) + (MTP_DENSE_DET_PM_TILE_N as u128) - 1) / (MTP_DENSE_DET_PM_TILE_N as u128)
             <= 0xffff
 }
-/// gfx1151 selective PM route (`HIPFIRE_QWEN4_MQ6_X4_PM`): the MQ6 X-LDS overwrite
+/// gfx1151 selective PM route: the MQ6 X-LDS overwrite
 /// launches (F32, BF16 output, and the a/b/z regions fold, all 128-row `_w8` entries of
 /// `kernels::QWEN4_MQ6_X4_PM_GFX1151`, 256-token tiles) run from the certified builder
 /// module at `M >= QWEN4_MQ6_X4_PM_MIN_M_GFX1151` rows (regions: summed rows) and
@@ -674,20 +562,13 @@ pub const fn mtp_dense_det_pm_shape(m: usize, k: usize, n: usize) -> bool {
 pub const QWEN4_MQ6_X4_PM_MIN_M_GFX1151: usize = 2560;
 /// See [`QWEN4_MQ6_X4_PM_MIN_M_GFX1151`].
 pub const QWEN4_MQ6_X4_PM_MIN_N_GFX1151: usize = 2048;
-/// `HIPFIRE_QWEN4_MQ4_X4_PM` (on unless `0`): exact gfx1151 MQ4G256V2 prefill
-/// (`Gpu::gemm_mq4g256v2_xf16` and its regions / HC-write siblings) runs from the
-/// certified builder module `kernels::QWEN4_MQ4_X4_PM_GFX1151`; `0` keeps hipcc
-/// `gemm_mq4g256v2_residual_wmma_gfx11_bt4` for the plain F32 launch (same bytes) and
-/// leaves BF16 output, regions and the HC-write fusion off. Read once.
-static QWEN4_MQ4_X4_PM: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QWEN4_MQ4_X4_PM", true));
 /// Smallest token count of the gfx1151 MQ4G256V2 shared-F16 prefill route: the floor of
 /// the hipcc BT4 route it replaces (below it the generic projection keeps its routes);
 /// one 256-token PM tile handles any partial N above it.
 pub const QWEN4_MQ4_X4_MIN_N_GFX1151: usize = 96;
 
 /// Header-planner counterpart of the launcher's selective native MQ6 arm.
-/// The process-frozen switch is supplied explicitly so shape policy is pure.
+/// The PM switch is supplied explicitly so shape policy is pure.
 pub(crate) fn mq6_x4_pm_gfx1151_selected(arch: &str, enabled: bool, m: usize, n: usize) -> bool {
     enabled && arch == "gfx1151" && mq6_x4_pm_gfx1151_shape(m, n)
 }
@@ -696,37 +577,47 @@ pub(crate) fn mq6_x4_pm_gfx1151_selected(arch: &str, enabled: bool, m: usize, n:
 /// gfx1151 tile; gfx1201's split-K choice is independent of those modes.
 pub(crate) fn hc_down_tile_selected(
     arch: &str,
-    enabled: bool,
     m: usize,
     k: usize,
     rows: usize,
     recording: bool,
     capturing: bool,
 ) -> bool {
-    enabled
-        && match arch {
-            "gfx1201" => m == 320 && k % 256 == 0,
-            "gfx1151" => m == 320 && k == 10240 && rows >= 2048 && !recording && !capturing,
-            _ => false,
-        }
+    match arch {
+        "gfx1201" => m == 320 && k % 256 == 0,
+        "gfx1151" => m == 320 && k == 10240 && rows >= 2048 && !recording && !capturing,
+        _ => false,
+    }
 }
 
-/// gfx1100 HC `input_mix_down` fill tile (`HIPFIRE_QWEN4_HC_MIX_FILL80_GFX1100`, default on):
-/// exact gfx1100, M == 320 (four full 80-row tiles: no ragged M tile) and K % 64 == 0.
-/// Bit-identical to the 64 x 64 / k64 pipelined tile it replaces (same ascending-K WMMA chain
-/// per output element); any other shape keeps the generic M < 512 tile.
-pub(crate) fn hc_mix_fill80_gfx1100_selected(
-    arch: &str,
-    enabled: bool,
-    m: usize,
-    k: usize,
-) -> bool {
-    enabled && arch == "gfx1100" && m == 320 && k % 64 == 0
+/// gfx1100 HC `input_mix_down` fill tile: exact gfx1100, M == 320 (four full 80-row tiles: no
+/// ragged M tile) and K % 64 == 0. Bit-identical to the 64 x 64 / k64 pipelined tile it
+/// replaces (same ascending-K WMMA chain per output element); any other shape keeps the generic
+/// M < 512 tile.
+pub(crate) fn hc_mix_fill80_gfx1100_selected(arch: &str, m: usize, k: usize) -> bool {
+    arch == "gfx1100" && m == 320 && k % 64 == 0
 }
 
 /// Smallest route-row count the gfx1201 fused HC-down + activation kernel takes; below it the
 /// three-launch chain wins.
 pub const HC_DOWN_FUSED_MIN_ROWS: usize = 1536;
+
+/// Smallest PHYSICAL row count the gfx1201 fused HC-down + activation kernel takes at the
+/// Qwen4-35B-A3B shape (256 x 8192). The Flash-Next floor above is read off `route_rows`, which
+/// under the canonical prefill recipe is the bulk chunk whatever the prompt length, so a 32-token
+/// prompt took the fused launch: one 64-token tile walking K serially (about 200 us per HC read)
+/// against the split-K chain's ~50 us. The 35B reads its own row count and its own floor.
+// selector-receipt: receipts/selectors/hc_down_fused_35b_min_rows.json
+pub const HC_DOWN_FUSED_35B_MIN_ROWS: usize = 512;
+
+/// Smallest PHYSICAL row count at which the Qwen4-35B-A3B fused HC-down launch takes its whole-M
+/// 512-thread entry (`qwen4_hc_down_fused_m256_b128_k32`, 128 tokens per workgroup) instead of the
+/// four M-group 64-thread entry. Same bytes (the accumulator chain per output is the same), the
+/// four-group grid is 128 workgroups at 2048 rows and one more 64-token tile (2049 rows) costs it
+/// ~65 us per call, while the wide entry is flat there: 2048 rows 116 vs 139 us (four-group wins),
+/// 2049 rows 182 vs 136 us, 4096 rows 354 vs 186 us (receipt evidence).
+// selector-receipt: receipts/selectors/hc_down_fused_35b_wide_min_rows.json
+pub const HC_DOWN_FUSED_35B_WIDE_MIN_ROWS: usize = 2049;
 
 /// Smallest route-row count the gfx1151 fused HC-down + activation kernel takes. Measured on
 /// Halo (fused vs the chain's GEMM + activation, us per call, 3 runs agree to 1 %): 512 rows
@@ -734,11 +625,93 @@ pub const HC_DOWN_FUSED_MIN_ROWS: usize = 1536;
 /// (64 x 64 tile below 2048 rows, 160 x 64 from there) stays below 1024.
 pub const HC_DOWN_FUSED_GFX1151_MIN_ROWS: usize = 1024;
 
-/// gfx1201 / gfx1151 HC-down (320 x 10240) + activation fused into one launch
-/// (`HIPFIRE_QWEN4_HC_DOWN_FUSED`, default on, `0` keeps the chain).
+/// Whether `(m, k)` is an HC-down shape the fused kernels are built for: the Flash-Next
+/// 320 x 10240 (low rank 320, 4 x hidden 2560) or the Qwen4-35B-A3B 256 x 8192 (low rank 256,
+/// 4 x hidden 2048). Each shape has its own entry of the same kernel text
+/// ([`Gpu::gemm_bf16_xf16_hc_down_fused`]).
+pub(crate) fn hc_down_fused_shape(m: usize, k: usize) -> bool {
+    matches!((m, k), (320, 10240) | (256, 8192))
+}
+
+/// Launch geometry of one HC-down fused entry: tokens per workgroup, threads per workgroup and
+/// workgroups along M (`grid.y`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HcDownFusedGeometry {
+    pub(crate) tile_rows: usize,
+    pub(crate) threads: u32,
+    pub(crate) m_groups: u32,
+}
+
+impl HcDownFusedGeometry {
+    pub(crate) fn grid(&self, rows: usize) -> [u32; 3] {
+        [rows.div_ceil(self.tile_rows) as u32, self.m_groups, 1]
+    }
+}
+
+/// `(module, source, entry, geometry)` of the fused HC-down kernel for the arch, shape and
+/// physical row count. gfx1151 runs five (M = 320) or four (M = 256) 64-row M waves over 32 tokens.
+/// gfx1201 runs four 80-row waves over the whole M = 320 and 64 tokens per workgroup; at M = 256
+/// the workgroup is split along M (`HD_MSPLIT_DEF` of the kernel module, four groups): the
+/// whole-M workgroup left half the CUs idle and ran its X loads one DRAM latency apart, so each
+/// group is one 64-row M wave by two 32-token B waves over the same 64 tokens. From
+/// [`HC_DOWN_FUSED_35B_WIDE_MIN_ROWS`] rows the 35B launch takes the whole-M 512-thread
+/// workgroup of 128 tokens instead (`HD_MSPLIT_DEF` 1, `HD_NWN_DEF` 4): the four-group entry's
+/// per-call time climbs steeply once its grid passes 128 workgroups, the wide entry's does not.
+/// Both entries run every output's accumulator chain in the same order.
+pub(crate) fn hc_down_fused_entry(
+    gfx1151: bool,
+    m256: bool,
+    rows: usize,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    HcDownFusedGeometry,
+) {
+    let geometry = |tile_rows, threads, m_groups| HcDownFusedGeometry {
+        tile_rows,
+        threads,
+        m_groups,
+    };
+    match (gfx1151, m256) {
+        (true, false) => (
+            "qwen4_hc_down_fused_gfx1151",
+            kernels::QWEN4_HC_DOWN_FUSED_GFX1151_SRC,
+            "qwen4_hc_down_fused_gfx1151",
+            geometry(32, 160, 1),
+        ),
+        (true, true) => (
+            "qwen4_hc_down_fused_gfx1151_m256",
+            kernels::QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC,
+            "qwen4_hc_down_fused_m256_gfx1151",
+            geometry(32, 128, 1),
+        ),
+        (false, false) => (
+            "qwen4_hc_down_fused",
+            kernels::QWEN4_HC_DOWN_FUSED_SRC,
+            "qwen4_hc_down_fused_b64_k32",
+            geometry(64, 256, 1),
+        ),
+        (false, true) if rows >= HC_DOWN_FUSED_35B_WIDE_MIN_ROWS => (
+            "qwen4_hc_down_fused_m256_wide",
+            kernels::QWEN4_HC_DOWN_FUSED_M256_WIDE_SRC,
+            "qwen4_hc_down_fused_m256_b128_k32",
+            geometry(128, 512, 1),
+        ),
+        (false, true) => (
+            "qwen4_hc_down_fused_m256",
+            kernels::QWEN4_HC_DOWN_FUSED_M256_SRC,
+            "qwen4_hc_down_fused_m256_b64_k32",
+            geometry(64, 64, 4),
+        ),
+    }
+}
+
+/// gfx1201 / gfx1151 HC-down (320 x 10240 or 256 x 8192) + activation fused into one launch.
+/// `rows` is the route-row count at 320 x 10240 and the physical row count at 256 x 8192
+/// ([`Gpu::qwen4_hc_down_fused_applies`]); gfx1201 has a floor per shape.
 pub(crate) fn hc_down_fused_selected(
     arch: &str,
-    enabled: bool,
     m: usize,
     k: usize,
     rows: usize,
@@ -746,64 +719,114 @@ pub(crate) fn hc_down_fused_selected(
     capturing: bool,
 ) -> bool {
     let min_rows = match arch {
+        "gfx1201" if (m, k) == (256, 8192) => HC_DOWN_FUSED_35B_MIN_ROWS,
         "gfx1201" => HC_DOWN_FUSED_MIN_ROWS,
         "gfx1151" => HC_DOWN_FUSED_GFX1151_MIN_ROWS,
         _ => return false,
     };
-    enabled
-        && m == 320
-        && k == 10240
+    hc_down_fused_shape(m, k)
         && rows >= min_rows
         && rows.checked_mul(k * 2).is_some_and(|b| b < (1usize << 32))
         && !recording
         && !capturing
 }
 
-/// HC-down (320 x 10240) tile, default on, `0` keeps the incumbent tile. gfx1151 (rows >= 2048):
-/// 160 x 64 pipelined instead of 64 x 64. gfx1201: [`LdsTileSplitK::HC_DOWN_GFX1201`] instead
-/// of the 64 x 128 / k64 split-K tile.
-static QWEN4_HC_DOWN_TILE: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QWEN4_HC_DOWN_TILE", true));
-/// Fused HC-down + activation (gfx1201, gfx1151), default on, `0` restores the chain.
-static QWEN4_HC_DOWN_FUSED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_bool("HIPFIRE_QWEN4_HC_DOWN_FUSED", true)
-});
 /// Tokens from which the F16 WMMA arms are used (measured on gfx1151; the MoE gate/up
 /// arm is slower below ~450; the others break even or win).
 pub const QWEN4_F16_WMMA_MIN_TOKENS: usize = 512;
 
+/// Top-k of the 35B-A3B Qwen4 routed experts (one X row per pick on the down).
+pub(crate) const QWEN4_MOE_DOWN_WMMA_35B_TOP_K: usize = 8;
+
+/// Whether the generic grouped qt53 down of the 35B geometry (`m == 2048`,
+/// `k == 512`, top-8) takes the gfx11 F16 WMMA grouped down
+/// (`gemm_mq4g128v2_moe_grouped_wmma_gfx1151`, F32 Y rows) instead of the
+/// portable `Multirow` kernel: gfx11 wave32 WMMA, shipped expert layout, one X
+/// row per slot, and at least [`QWEN4_F16_WMMA_MIN_TOKENS`] tokens of
+/// `route_slots` (raw slots, `tokens * 8` here). The Flash-Next geometry
+/// (2560 / 640 / top-10) keeps its own predicate.
+pub(crate) fn qwen4_moe_down_wmma_35b_applies(
+    wmma_w32: bool,
+    planar: bool,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    route_slots: usize,
+) -> bool {
+    wmma_w32
+        && !planar
+        && m == 2048
+        && k == 512
+        && x_row_div == 1
+        && route_slots >= QWEN4_F16_WMMA_MIN_TOKENS * QWEN4_MOE_DOWN_WMMA_35B_TOP_K
+}
+
+/// Whether the generic grouped k8 route of the 35B geometry (gate/up `m == 2 * 512`, `k == 2048`,
+/// down `m == 2048`, `k == 512`, top-8) runs the F16 WMMA SwiGLU-epilogue chain of the sealed
+/// Flash-Next route on exact gfx1151 and exact gfx1100 (`chain_arch`): gate/up with the SwiGLU in
+/// its epilogue and BF16 grouped rows (`gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4` on
+/// gfx1151, its bitwise per-wave entry `..._silu_bf16out` on gfx1100), the fused unscatter + FWHT128
+/// to F16 rows (`moe_unscatter_rotate128_f16`), the BF16-row WMMA down
+/// (`gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out` on gfx1151, `..._bf16out` on gfx1100) and
+/// the BF16-input slot-ops combine.
+/// It replaces the F32 grouped rows, `moe_gate_up_unscatter_k8`, `silu_mul_f32` and
+/// `rotate_x_mq_128_v2`. Shipped expert layout only (the planar twins have no WMMA entries),
+/// at least [`QWEN4_F16_WMMA_MIN_TOKENS`] route tokens (the F16 WMMA break-even), and the
+/// kernels' own shape contract (`m % 64`, `k % 256`, `mi % 128`).
+pub(crate) fn qwen4_moe_wmma_chain_35b_shape(
+    chain_arch: bool,
+    wmma_w32: bool,
+    planar: bool,
+    gate_up: (usize, usize),
+    down: (usize, usize),
+    k_top: usize,
+    route_tokens: usize,
+) -> bool {
+    chain_arch
+        && wmma_w32
+        && !planar
+        && gate_up == (1024, 2048)
+        && down == (2048, 512)
+        && k_top == QWEN4_MOE_DOWN_WMMA_35B_TOP_K
+        && route_tokens >= QWEN4_F16_WMMA_MIN_TOKENS
+}
+
+/// The architectures that run the 35B F16 WMMA SwiGLU-epilogue chain
+/// ([`qwen4_moe_wmma_chain_35b_shape`]): exact gfx1151 (the X-LDS `_x4`/`_x8` entries) and exact
+/// gfx1100 (the bitwise per-wave entries, as the Flash-Next owner-routed prefill already runs
+/// them). Every sibling part keeps the F32 grouped-row chain.
+pub(crate) fn qwen4_moe_wmma_chain_arch(caps: &crate::arch_caps::ArchCaps) -> bool {
+    caps.is_gfx1151() || caps.is_gfx1100()
+}
+
 /// The capability half of the Qwen4 F16 WMMA route, the ONE predicate behind
 /// both the runtime ([`Gpu::qwen4_f16_wmma_applies`]) and the placement census
 /// of the model-lifetime BF16 -> F16 weight shadows
-/// (`Gpu::ensure_bf16_f16_shadow`): gfx11 wave32 WMMA, or the gfx1201 opt-in
-/// (`gfx1201_optin`, the knob behind [`Gpu::qwen4_f16_wmma_gfx1201`]).
+/// (`Gpu::ensure_bf16_f16_shadow`): gfx11 wave32 WMMA, or exact gfx1201
+/// ([`Gpu::qwen4_f16_wmma_gfx1201`]).
 /// Capability, never an arch name: every part with `has_wmma_w32` runs the
 /// route.
-pub fn qwen4_f16_shadow_capable(caps: &crate::arch_caps::ArchCaps, gfx1201_optin: bool) -> bool {
-    caps.has_wmma_w32() || (caps.is_gfx1201() && gfx1201_optin)
+pub fn qwen4_f16_shadow_capable(caps: &crate::arch_caps::ArchCaps) -> bool {
+    caps.has_wmma_w32() || caps.is_gfx1201()
 }
 
 /// The whole route predicate of [`Gpu::qwen4_f16_wmma_applies`] over explicit
 /// facts, so a CPU proof can compare the runtime against the placement census
 /// without a device: capability ([`qwen4_f16_shadow_capable`]), a BF16
 /// weight, `route_rows >= QWEN4_F16_WMMA_MIN_TOKENS`, `K % 64 == 0`, no
-/// recorder or capture active (`route_open`) and not opted out
-/// (`f16_wmma_enabled`).
+/// recorder or capture active (`route_open`).
 pub fn qwen4_f16_wmma_applies_for(
     caps: &crate::arch_caps::ArchCaps,
-    gfx1201_optin: bool,
     weight_is_bf16: bool,
     route_rows: usize,
     k: usize,
     route_open: bool,
-    f16_wmma_enabled: bool,
 ) -> bool {
-    qwen4_f16_shadow_capable(caps, gfx1201_optin)
+    qwen4_f16_shadow_capable(caps)
         && weight_is_bf16
         && route_rows >= QWEN4_F16_WMMA_MIN_TOKENS
         && k % 64 == 0
         && route_open
-        && f16_wmma_enabled
 }
 
 /// One instantiation of the parameterised LDS-staged WMMA GEMM
@@ -945,7 +968,7 @@ impl LdsTileSplitK {
         Self { ks, ..self }
     }
 
-    /// gfx1201 HC input_mix_down (M = 320, K % 256 == 0, `HIPFIRE_QWEN4_HC_DOWN_TILE`):
+    /// gfx1201 HC input_mix_down (M = 320, K % 256 == 0):
     /// 160 x 80 of five 32 x 80 waves, K staged 32, the 64 x 128 p_s4 tile's four K
     /// splits, so the partials (and the reduced output) are bytewise that tile's.
     /// 15360 B of LDS per workgroup instead of 24576. R9700, 320 x 10240, lab harness
@@ -1203,16 +1226,6 @@ impl Gpu {
 /// domain is covered.
 const LDSSTAGE_MAX_BATCH_GFX11: usize = 96;
 
-/// `HIPFIRE_G12_IU4_V3=1` enables the K1 lean-issue IU4 module on gfx1201
-/// symmetric routes (default on). Parsed once per process.
-static G12_IU4_V3: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_G12_IU4_V3", true));
-
-#[inline]
-fn g12_iu4_v3_enabled() -> bool {
-    *G12_IU4_V3
-}
-
 /// Select the original certified bundle in the same binary for parity/timing controls.
 static G12_IU4_B1_CONTROL: LazyLock<bool> =
     LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_G12_IU4_B1_CONTROL", false));
@@ -1318,78 +1331,28 @@ mod iu4_tail_export_tests {
         ));
     }
 }
-/// B-1 slab activation layout (`HIPFIRE_A4_SLAB`, default on; `=0` opts
-/// out): the default gfx1201 A4 producers store each K128 block's
-/// `block_i4_128` bytes as `[d 4N][s 4N][qs 0..31: 32N][qs 32..63: 32N]`
-/// and the `_b1s` bundle stages them as whole lines. Bit-identical outputs
-/// (same bytes, moved); the K-loop runs the same cycles at a higher clock
-/// under the 300 W cap. Parsed once so a producer and its consumers agree.
-static A4_SLAB: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_A4_SLAB", true));
-/// gfx1201 GDN input projection merge on the non-fused IU4 verify path
-/// (`HIPFIRE_GDN_ZBA_FOLD`, default on; `=0` restores the four separate QKV,
-/// Z, beta and alpha SETs): one QKV + Z fold launch, or the Z fold SET +
-/// split. Byte-identical outputs.
-static GDN_ZBA_FOLD: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_GDN_ZBA_FOLD", true));
-/// gfx1201 small-N verify schedules (`HIPFIRE_VERIFY_V64`, default on; `=0` kills): slab
-/// launches of at most [`VERIFY_V64_MAX_N`] rows load the `_v64` exports of the `_b1s`
-/// bundle (full_add/full_set/qkvzaset/gate_up_silu) instead of the shipped ones.
-/// Byte-identical outputs.
-static VERIFY_V64: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_VERIFY_V64", true));
+/// gfx1201 small-N verify schedules: slab launches of at most [`VERIFY_V64_MAX_N`] rows load
+/// the `_v64` exports of the `_b1s` bundle (full_add/full_set/qkvzaset/gate_up_silu) instead of
+/// the shipped ones. Byte-identical outputs.
 /// Largest launch row count (`n`) that takes the `_v64` slab exports.
 const VERIFY_V64_MAX_N: usize = 128;
-/// Token-fastest grid for the slab HIN producer (`HIPFIRE_A4_HIN_TOKFAST`,
-/// default on; `=0` opts out): `fused_silu_mul_mq_rotate_awq_i4_hin_gfx12_slab_tokfast`
-/// on grid [N, K/256] instead of the group-fastest `_slab` twin on [K/256, N].
-/// The group-fastest order fills each 128-B slab-plane line from tokens 68
-/// workgroups apart; token-fastest fills it from neighbouring workgroups.
-/// Same per-workgroup math and stores, so byte-identical output.
-static A4_HIN_TOKFAST: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_A4_HIN_TOKFAST", true));
-#[inline]
-pub(crate) fn a4_hin_tokfast_enabled() -> bool {
-    *A4_HIN_TOKFAST
-}
-/// Reciprocal-plane divide in the A4 RMSNorm slab producer
-/// (`HIPFIRE_A4_RMS_FDIV`, default on; `=0` opts out): the loader appends
-/// R = RN(1/a) and Rlo planes to each producer-fed AWQ scale
-/// ([`crate::gemv::awq_rcp_planes`]) and `fused_rmsnorm_mq_rotate_awq_i4_gfx12_v2_slab_fdiv`
-/// replaces the per-element IEEE divide by a Markstein correction with an
-/// exact wave fallback. Byte-identical codes. Parsed once so the loader and
-/// the producer agree.
-static A4_RMS_FDIV: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_A4_RMS_FDIV", true));
-#[inline]
-pub(crate) fn a4_rms_fdiv_enabled() -> bool {
-    *A4_RMS_FDIV
-}
 /// Quality receipts count the fused A4 GDN projection launches (print-only,
 /// one stderr line per launch). Kept off in production and all timing runs.
 static G12_IU4_GDN_COVERAGE: LazyLock<bool> =
     LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_G12_IU4_GDN_COVERAGE", false));
-/// Physically packed bf16 SiLU h is independently selectable for each producer route.
-/// A4 stays opt-in after both pp8192 orders regressed; fp8 F2 defaults on after
-/// both orders improved. Each flag restores the f32 handoff when disabled.
+/// Physically packed bf16 SiLU h for the A4 producer route: opt-in after both
+/// pp8192 orders regressed (unset keeps the f32 handoff). The fp8 F2 route always
+/// packs bf16 h.
 pub(crate) fn bf16_h_a4_enabled() -> bool {
     hipfire_config::developer_bool("HIPFIRE_BF16_H_A4", false)
 }
-
-pub(crate) fn bf16_h_fp8_enabled() -> bool {
-    hipfire_config::developer_bool("HIPFIRE_BF16_H_FP8", true)
-}
 /// Builder fp8 GEMM (F2 Row, bundle 962fe61d with next-K128 W and Rw
-/// prefetch), byte-identical to 1b25e3aa. Default ON for fp8 prefill on
-/// exact gfx1201 (`fp8_f2_row_active` admits N >= 512 only);
-/// `HIPFIRE_G12_FP8_ISA=0` opts out to the v2 route. H2 five-family
+/// prefetch), byte-identical to 1b25e3aa. Used for fp8 prefill on
+/// exact gfx1201 (`fp8_f2_row_active` admits N >= 512 only). H2 five-family
 /// N8192 weighted GEMM time improves 1.75% / 2.09% in ABBA / BAAB against
 /// the prior bundle at 300 W; model and quality receipts are recorded at
 /// `/home/kaden/qcal/perf/fp8-4k5/f2/prefetch/report.md`. The A4/IU4
-/// default route never admits F2. Parsed once so a queued producer and
-/// its consumer cannot see different route settings.
-static G12_FP8_F2: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_G12_FP8_ISA", true));
+/// default route never admits F2.
 // H2's earlier 256-site serial repack+F2 cutoff sweep (529f971d +
 // ef2f7796) beat v2 from N=512 onward; N=256 lost. This bit-exact
 // prefetch changes neither the scale mode nor the admission threshold.
@@ -1410,38 +1373,22 @@ fn g12_iu4_b1_eligible(m: usize, k: usize, output: *mut c_void) -> bool {
     k % 256 == 0 && m % 4 == 0 && (output as usize) % 16 == 0
 }
 
-/// Certified builder V2C tile on exact gfx1100 (`HIPFIRE_GFX1100_PM_GEMM`,
-/// default on; `=0` restores the hipcc V2C JIT entries). Same algorithm,
-/// launch grid and bytes as V2C SET / ADD / F1-lite gate-up, with every fold
-/// op VOPD-paired. Parsed once so every launch of a process agrees.
-static GFX1100_PM_GEMM: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_GFX1100_PM_GEMM", true));
-
-/// The builder V2C admits every V2C shape whose 32-bit lane offsets fit its
+/// Certified builder V2C tile on exact gfx1100. Same algorithm, launch grid
+/// and bytes as V2C SET / ADD / F1-lite gate-up, with every fold op
+/// VOPD-paired. It admits every V2C shape whose 32-bit lane offsets fit its
 /// 24-bit multiplies (`(token)*M` with M < 2^22; H2's largest M is 17,408).
 #[inline]
 fn gfx1100_pm_gemm(m: usize) -> bool {
-    *GFX1100_PM_GEMM && m < (1 << 22)
+    m < (1 << 22)
 }
-
-/// gfx1100 MQ6 residual PM twin (`HIPFIRE_MQ6_RESID_PM_GFX1100`, default on; `=0` restores the
-/// hipcc `gemm_mq6g256v2_residual_wmma_gfx11_mw8_lds` for every shape). Parsed once.
-static MQ6_RESID_PM_GFX1100: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_MQ6_RESID_PM_GFX1100", true));
 
 /// Waves of the gfx1100 MQ6 residual PM twin for an MQ6 residual with `batch_size` tokens and
 /// `m` output rows, or `None` to keep hipcc. Only where hipcc selects MW8 (`batch_size >= 464`)
 /// on exact gfx1100: `m >= 6144` -> w8, `2560 <= m < 6144` -> w4, smaller `m` stays hipcc.
 /// Card ratios PM/hipcc at N=768: M10240 0.521, M6144 0.542, M12288 0.496 (w8); M2560 K6144
 /// 0.692 (w4).
-fn mq6_resid_pm_gfx1100_waves(
-    arch: &str,
-    bits: u8,
-    batch_size: usize,
-    m: usize,
-    enabled: bool,
-) -> Option<usize> {
-    if !enabled || bits != 6 {
+fn mq6_resid_pm_gfx1100_waves(arch: &str, bits: u8, batch_size: usize, m: usize) -> Option<usize> {
+    if bits != 6 {
         return None;
     }
     if mqv2_mw_waves(arch, bits, MqV2PrefillProjection::Residual, batch_size) != Some(8) {
@@ -1512,8 +1459,7 @@ enum Mq6ResidGfx1100Route {
 }
 
 /// Geometry of the gfx1100 MQ6 residual hipcc port for an MQ6 residual with `batch_size` tokens,
-/// `m` output rows and `k` inputs, or `None`. `enabled` is `FeatureFlags::mq6_resid_port_gfx1100`
-/// (`HIPFIRE_MQ6_RESID_PORT_GFX1100`, default on; `=0` kills it). Only where hipcc selects MW8
+/// `m` output rows and `k` inputs, or `None`. Only where hipcc selects MW8
 /// (exact gfx1100, `batch_size >= 464`): `m >= 6144` -> w8n256, `2560 <= m < 6144` -> w4n128,
 /// smaller `m` (the 48-row `ba` projection) stays hipcc MW8. The port addresses weights and
 /// activations through raw buffer descriptors with 31-bit byte offsets, so shapes whose weight
@@ -1527,10 +1473,9 @@ fn mq6_resid_port_gfx1100_geom(
     batch_size: usize,
     m: usize,
     k: usize,
-    enabled: bool,
 ) -> Option<Mq6ResidPortGeom> {
     const EXTENT_LIMIT: u128 = 1 << 31;
-    if !enabled || bits != 6 || k == 0 || k % 256 != 0 {
+    if bits != 6 || k == 0 || k % 256 != 0 {
         return None;
     }
     if mqv2_mw_waves(arch, bits, MqV2PrefillProjection::Residual, batch_size) != Some(8) {
@@ -1551,24 +1496,21 @@ fn mq6_resid_port_gfx1100_geom(
 
 /// Route of an exact-gfx1100 MQ6 residual GEMM where hipcc would run MW8, in precedence order:
 /// hipcc port ([`mq6_resid_port_gfx1100_geom`]) -> PM twin ([`mq6_resid_pm_gfx1100_waves`]) ->
-/// `None` (the generic path, hipcc MW8). `port_enabled` / `pm_enabled` are the two kill switches
-/// (`HIPFIRE_MQ6_RESID_PORT_GFX1100`, `HIPFIRE_MQ6_RESID_PM_GFX1100`).
+/// `None` (the generic path, hipcc MW8).
 fn mq6_resid_gfx1100_route(
     arch: &str,
     bits: u8,
     batch_size: usize,
     m: usize,
     k: usize,
-    port_enabled: bool,
-    pm_enabled: bool,
 ) -> Option<Mq6ResidGfx1100Route> {
     if bits != 6 || k % 256 != 0 {
         return None;
     }
-    if let Some(geom) = mq6_resid_port_gfx1100_geom(arch, bits, batch_size, m, k, port_enabled) {
+    if let Some(geom) = mq6_resid_port_gfx1100_geom(arch, bits, batch_size, m, k) {
         return Some(Mq6ResidGfx1100Route::Port(geom));
     }
-    mq6_resid_pm_gfx1100_waves(arch, bits, batch_size, m, pm_enabled).map(Mq6ResidGfx1100Route::Pm)
+    mq6_resid_pm_gfx1100_waves(arch, bits, batch_size, m).map(Mq6ResidGfx1100Route::Pm)
 }
 
 /// Developer A/B of the gfx1100 builder bundle with one binary (for example
@@ -1621,14 +1563,14 @@ const PM_V2B_A4_MODULE: &str = "gemm_mq4g256v2_gate_up_silu_a4_iu4_pm_v2b_gfx115
 /// Stage-1 retile twin of `PM_V2B_SILU` (same ABI; block 512, grid
 /// `[N/128, 2M/512]`), `HIPFIRE_V2B_A4_EPI=retile`.
 const PM_V2B_SILU_M512: &str = "gemm_mq4g256v2_gate_up_silu_iu4_pm_v2b_m512_gfx1151";
-/// Fused gate/up SiLU + down-proj A4 sidecar producer, `HIPFIRE_V2B_A4_EPI=1`.
+/// Fused gate/up SiLU + down-proj A4 sidecar producer (the default arm).
 const PM_V2B_SILU_A4: &str = "gemm_mq4g256v2_gate_up_silu_a4_iu4_pm_v2b_gfx1151";
 /// The builder ADD touches the residual over epochs E-16..E-9, so it needs
 /// at least 16 K128 epochs.
 const PM_V2B_ADD_MIN_K: usize = 2048;
 
 /// Developer same-binary A/B of the gfx1151 V2B builder bundle (for example
-/// the previous certified bundle as the opt-out arm):
+/// the previous certified bundle as the A/B arm):
 /// `HIPFIRE_V2B_PM_BUNDLE=<path>` loads it from a file instead of the
 /// embedded image. Read once; an unreadable file fails every V2B builder launch.
 static V2B_PM_BUNDLE: LazyLock<BundleOverride> =
@@ -1656,38 +1598,12 @@ fn v2b_a4_pm_image() -> HipResult<&'static [u8]> {
     )
 }
 
-/// `HIPFIRE_V2B_A4_EPI` arm of the gfx1151 V2B gate/up SiLU launch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum A4Mode {
-    /// `retile`: the stage-1 m512 twin replaces the V2B SiLU launch; `h`
-    /// is written exactly as before.
-    Retile,
-    /// Unset, `1` or any other value (default): the fused kernel also writes
-    /// the down-proj A4 sidecar.
-    Fused,
-}
-
-/// Current `HIPFIRE_V2B_A4_EPI` arm. Read on every call (not cached) so one
-/// process can switch arms; `0` is the opt-out (unfused V2B SiLU + hin).
-/// Only exact gfx1151 V2B shapes are admitted (`Gpu::a4_epi_admitted`).
-fn v2b_a4_mode() -> Option<A4Mode> {
-    match hipfire_config::developer_var("HIPFIRE_V2B_A4_EPI").as_deref() {
-        Ok("0") => None,
-        Ok("retile") => Some(A4Mode::Retile),
-        _ => Some(A4Mode::Fused),
-    }
-}
-
 /// Builder twin of a hipcc V2B entry (gfx1151 only: the V2B tile is), with
 /// the builder ADD's log2 raster group; `None` keeps the hipcc entry.
-/// `HIPFIRE_V2B_PM=0` restores every hipcc entry. The Z|beta|alpha
-/// `_set_zba` scatter and the plain `_add` (`HIPFIRE_V2B_ADDEPI=0`) stay on
-/// hipcc; the ADD twin takes power-of-two groups that divide the row tiles.
+/// The Z|beta|alpha `_set_zba` scatter stays on hipcc; the ADD twin takes power-of-two groups
+/// that divide the row tiles.
 /// Outputs are byte-identical to the entry replaced.
 fn v2b_pm_entry(hipcc: &str, swz_grp: i32, m: usize, k: usize) -> Option<(&'static str, u32)> {
-    if hipfire_config::developer_var("HIPFIRE_V2B_PM").as_deref() == Ok("0") {
-        return None;
-    }
     match hipcc {
         "gemm_mq4g256v2_residual_iu4_v2b_set_gfx11" => Some((PM_V2B_SET, 0)),
         "gemm_mq4g256v2_residual_iu4_v2b_add_touch_gfx11"
@@ -1742,10 +1658,9 @@ impl Iu4V2Tile {
 ///
 /// Shared by the F32 entry below and the F16 entry in
 /// `mq_f16_residual_producers.rs` so both precisions route identically: the
-/// `residual_ksplit_off` kill switch dominates BOTH optimized tiers and
-/// restores the base kernel; otherwise the `residual_ldsstage` default-on
-/// exact-gfx1100 tier wins wherever `K % 512 == 0`, else the frozen split-K
-/// table, else base. Pure so CPU tests can pin the precedence without a GPU.
+/// `residual_ldsstage` default-on exact-gfx1100 tier wins wherever `K % 512 == 0`,
+/// else the frozen split-K table, else base. Pure so CPU tests can pin the
+/// precedence without a GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResidualVerifyTier {
     LdsStage,
@@ -2188,6 +2103,13 @@ fn mqv2_prefill_batch_tile(
         ("gfx1151", 4, GateUp, 96..) => Some(12),
         ("gfx1151", 4, Qkvza | Qkv | Residual, 96..) => Some(4),
 
+        // MQ4V2 qt44 on the other RDNA3.5 APUs: same BT4/BT12 kernels as
+        // gfx1151 (weight-reuse policy, byte-identical arithmetic). Admitted
+        // per launch by `Gpu::mqv2_prefill_tile`, which closes the row when
+        // `HIPFIRE_MQ4V2_GFX1150_BT=0`.
+        ("gfx1150", 4, GateUp, 96..) => Some(12),
+        ("gfx1150", 4, Qkvza | Qkv | Residual, 96..) => Some(4),
+
         ("gfx1201", 4, Qkv, 96..) => Some(8),
 
         // MQ{2,3,5,6}V2 gfx1151 — promote QKVZA/QKV/residual BT4 and gate/up
@@ -2226,6 +2148,38 @@ pub(crate) fn gate_up_tile_loop_grid_x(row_tiles: usize, cu_count: usize) -> usi
     let slots = (cu_count * GATE_UP_TILE_LOOP_SLOTS_PER_CU).max(1);
     let t = row_tiles.div_ceil(slots).max(1);
     row_tiles.div_ceil(t)
+}
+
+#[cfg(test)]
+mod mqv2_prefill_batch_tile_tests {
+    use super::{mqv2_prefill_batch_tile, MqV2PrefillProjection};
+
+    /// gfx1150 qt44 prefill takes the same weight-reuse tiles as gfx1151 from
+    /// N = 96; nothing below that row and no other width changes.
+    #[test]
+    fn gfx1150_qt44_takes_the_gfx1151_bt_rows() {
+        use MqV2PrefillProjection::{GateUp, Qkv, Qkvza, Residual};
+
+        for projection in [Qkvza, Qkv, Residual] {
+            assert_eq!(
+                mqv2_prefill_batch_tile("gfx1150", 4, projection, 96),
+                Some(4)
+            );
+            assert_eq!(
+                mqv2_prefill_batch_tile("gfx1150", 4, projection, 1000),
+                Some(4)
+            );
+            assert_eq!(mqv2_prefill_batch_tile("gfx1150", 4, projection, 95), None);
+        }
+        assert_eq!(mqv2_prefill_batch_tile("gfx1150", 4, GateUp, 96), Some(12));
+        assert_eq!(mqv2_prefill_batch_tile("gfx1150", 4, GateUp, 95), None);
+        // One-row decode never takes a weight-reuse tile.
+        assert_eq!(mqv2_prefill_batch_tile("gfx1150", 4, GateUp, 1), None);
+        // Other widths on gfx1150 keep their existing rows only.
+        assert_eq!(mqv2_prefill_batch_tile("gfx1150", 6, Residual, 96), Some(8));
+        assert_eq!(mqv2_prefill_batch_tile("gfx1150", 6, GateUp, 96), None);
+        assert_eq!(mqv2_prefill_batch_tile("gfx1150", 3, Qkv, 96), None);
+    }
 }
 
 #[cfg(test)]
@@ -2305,14 +2259,22 @@ impl Gpu {
     /// Every condition of the gfx1201 builder `_b1` selection except the
     /// per-launch shape/pointer check ([`g12_iu4_b1_eligible`]).
     fn g12_iu4_isa_requested(&self) -> bool {
-        self.mq4v2_symmetric && *DISPATCH_IU4_SYMFOLD && self.flags.g12_iu4_isa
+        self.mq4v2_symmetric && self.flags.g12_iu4_isa
     }
 
+    /// B-1 slab activation layout (`HIPFIRE_A4_SLAB` / `kernel.a4_slab`,
+    /// `FeatureFlags::a4_slab`, default on; `=0` opts out; resolved once at init
+    /// so a producer and its consumers agree): the default gfx1201 A4 producers
+    /// store each K128 block's `block_i4_128` bytes as
+    /// `[d 4N][s 4N][qs 0..31: 32N][qs 32..63: 32N]` and the `_b1s` bundle stages
+    /// them as whole lines. Bit-identical outputs (same bytes, moved); the K-loop
+    /// runs the same cycles at a higher clock under the 300 W cap.
+    ///
     /// True when the slab producer twins may run: their only consumer is the
     /// `_b1s` bundle, and they emit through the one-pass gfx1201 A4C2 path
     /// (`-DIU4_A4_CANDIDATES=2`), the only emit with a slab store.
     pub fn a4_slab_active(&self) -> bool {
-        *A4_SLAB
+        self.flags.a4_slab
             && self.arch == "gfx1201"
             && !*G12_IU4_B1_CONTROL
             && self.g12_iu4_isa_requested()
@@ -2323,11 +2285,16 @@ impl Gpu {
                 .any(|f| f == "-DIU4_A4_CANDIDATES=2")
     }
 
+    /// Reciprocal-plane divide in the A4 RMSNorm slab producer: the loader appends
+    /// R = RN(1/a) and Rlo planes to each producer-fed AWQ scale
+    /// ([`crate::gemv::awq_rcp_planes`]) and `fused_rmsnorm_mq_rotate_awq_i4_gfx12_v2_slab_fdiv`
+    /// replaces the per-element IEEE divide by a Markstein correction with an
+    /// exact wave fallback. Byte-identical codes.
     /// Whether the loader should append reciprocal planes to the AWQ scales
-    /// of the linears fed by the RMSNorm producer (`HIPFIRE_A4_RMS_FDIV`):
+    /// of the linears fed by the RMSNorm producer:
     /// exact gfx1201 only, where the `_v2_slab_fdiv` producer can run.
     pub fn a4_rms_fdiv_planes_wanted(&self) -> bool {
-        a4_rms_fdiv_enabled() && self.arch == "gfx1201"
+        self.arch == "gfx1201"
     }
 }
 
@@ -10858,8 +10825,7 @@ impl Gpu {
     /// Admit only symmetric uniform qt44 with the existing Row-scale producer.
     /// A failed admission keeps the incumbent v2 dispatch before any repack.
     pub fn fp8_f2_row_active(&self, n: usize, k: usize, dims: &[usize], silu: bool) -> bool {
-        *G12_FP8_F2
-            && self.arch == "gfx1201"
+        self.arch == "gfx1201"
             && self.mq4v2_symmetric
             && self.flags.gfx12_mq4v2_fp8_v2
             && !self.flags.iu4_prefill_enabled()
@@ -11016,8 +10982,7 @@ impl Gpu {
         let symbol = match epi {
             "set" => "gemm_mq4g256v2_fp8_set_row_b1",
             "add" => "gemm_mq4g256v2_fp8_add_row_b1",
-            "silu" if bf16_h_fp8_enabled() => "gemm_mq4g256v2_fp8_silu_row_b1_bf16",
-            "silu" => "gemm_mq4g256v2_fp8_silu_row_b1",
+            "silu" => "gemm_mq4g256v2_fp8_silu_row_b1_bf16",
             "qkv" => "gemm_mq4g256v2_fp8_qkv_row_b1",
             "qkvza" => "gemm_mq4g256v2_fp8_qkvza_row_b1",
             "qkvzagdn" => "gemm_mq4g256v2_fp8_qkvzagdn_row_b1",
@@ -11145,7 +11110,7 @@ impl Gpu {
                 &mut eps as *mut _ as *mut c_void,
             ]);
         }
-        let output_bytes = if silu && bf16_h_fp8_enabled() { 2 } else { 4 };
+        let output_bytes = if silu { 2 } else { 4 };
         let timer =
             crate::profile::begin_timer(&self.hip, "gemm", symbol, needed + n * mt * output_bytes);
         let result = self.launch_maybe_blob(
@@ -11219,9 +11184,8 @@ impl Gpu {
             && hipfire_config::developer_var("HIPFIRE_FP8_SYMFOLD").as_deref() != Ok("0")
     }
     /// Only the measured symmetric 128x128 v2 route has a paired-row h
-    /// epilogue. The producer must retain h in registers at this K. Default
-    /// on (byte-identical H2 KLD, +3.3% pp8192); `HIPFIRE_FP8_SILU_H=0` or
-    /// `HIPFIRE_FP8_PROD_INREG=0` restores the separate gate/up planes.
+    /// epilogue. The producer must retain h in registers at this K
+    /// (byte-identical H2 KLD, +3.3% pp8192).
     pub fn fp8_silu_h_active(&self, n: usize, k: usize, gate_m: usize, up_m: usize) -> bool {
         self.arch == "gfx1201"
             && self.flags.gfx12_mq4v2_fp8_v2
@@ -11231,8 +11195,6 @@ impl Gpu {
             && (n >= 256 || self.ordinary_prefill_active())
             && k <= 17408
             && gate_m == up_m
-            && hipfire_config::developer_bool("HIPFIRE_FP8_PROD_INREG", true)
-            && hipfire_config::developer_bool("HIPFIRE_FP8_SILU_H", true)
     }
 
     #[inline]
@@ -20320,11 +20282,11 @@ impl Gpu {
         self.gemm_mq4g256v2_mmq_prequant_lloyd(a_raw, x_q8_ptr, y, m, k, batch_size, true, c16)
     }
 
-    /// Family gate for MQ4V2-Lloyd MMQ-LUT conveniences: kill switch, exact
+    /// Family gate for MQ4V2-Lloyd MMQ-LUT conveniences: exact
     /// gfx1100|gfx1151, K%256, batch>0. Batch granularity is handled inside
     /// the conveniences (GEMV N<64, pad-to-128 otherwise, direct N%128==0).
     fn lloyd_mmq_family_gate(&self, launcher: &str, k: usize, batch_size: usize) -> HipResult<()> {
-        if hipfire_config::developer_bool("HIPFIRE_LLOYD_MMQ_OFF", false) {
+        if self.flags.lloyd_mmq_off {
             return Err(hip_bridge::HipError::new(
                 1,
                 &format!("{launcher}: HIPFIRE_LLOYD_MMQ_OFF=1 (fail-closed)"),
@@ -20730,12 +20692,11 @@ impl Gpu {
     /// `None` for X5 and its fallbacks. Both tiles take the X5 eligibility
     /// rule: symmetric fold, full M128/N128 tiles, eager column route (no
     /// replay/graph capture), positive dims.
-    /// - V2C: exact gfx1100. `HIPFIRE_IU4_V2C=0` falls back to X5.
+    /// - V2C: exact gfx1100.
     /// - V2B: exact gfx1151, M%256 == N%256 == 0 and at least two dispatch
     ///   rounds of the 1-CTA/WGP grid ((M/256)*(N/256) >= CU count = 2x WGPs).
     ///   On Halo every measured grid of >= 40 CTAs beat X5 (1.08-1.45x); grids
     ///   of 4-12 and 24 CTAs (e.g. M1024 at N512) lost and keep X5.
-    ///   `HIPFIRE_IU4_V2B=0` falls back to X5.
     fn iu4_v2_tile(&self, m: usize, k: usize, n: usize) -> Option<Iu4V2Tile> {
         match self.arch.as_str() {
             "gfx1151"
@@ -20744,7 +20705,7 @@ impl Gpu {
             {
                 Some(Iu4V2Tile::V2b)
             }
-            "gfx1100" if self.iu4_v2_eligible(m, k, n) && *DISPATCH_IU4_V2C => Some(Iu4V2Tile::V2c),
+            "gfx1100" if self.iu4_v2_eligible(m, k, n) => Some(Iu4V2Tile::V2c),
             _ => None,
         }
     }
@@ -20758,14 +20719,12 @@ impl Gpu {
             && m % 128 == 0
             && n % 128 == 0
             && self.mq4v2_symmetric
-            && self.flags.gfx11_iu4_symfold
-            && *DISPATCH_IU4_SYMFOLD
             && !self.replay.is_recording()
             && !self.graphs.capture_mode
     }
 
     /// Whether the gfx1151 V2B tile can run an (m, k, n) IU4 SET at all: the X5 eligibility,
-    /// M%256 == N%256 == 0 and the kill switch, with no grid-size (CTA count) condition. The
+    /// M%256 == N%256 == 0, with no grid-size (CTA count) condition. The
     /// CTA count is a throughput heuristic of [`Self::iu4_v2_tile`]; the ordinary prefill
     /// recipe must not let it pick the arithmetic (the Z|beta|alpha scatter fold and the
     /// separate M-tail SETs round differently), so its Z|beta|alpha fold asks this instead.
@@ -20774,7 +20733,6 @@ impl Gpu {
             && self.iu4_v2_eligible(m, k, n)
             && m % 256 == 0
             && n % 256 == 0
-            && *DISPATCH_IU4_V2B
     }
 
     /// iu4-direct MMQ consumer for the MQ4V2 family (W4A4 prefill): reads the
@@ -20801,7 +20759,9 @@ impl Gpu {
         add: bool,
         shared_gate: Option<*mut c_void>,
     ) -> HipResult<()> {
-        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201") {
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201")
+            && !(self.arch == "gfx1150" && self.flags.mq4v2_gfx1150_iu4)
+        {
             return Err(hip_bridge::HipError::new(
                 1,
                 &format!(
@@ -20835,16 +20795,12 @@ impl Gpu {
             // A + W slabs and DS/SZ metadata staged in LDS once per WG per
             // 128-K block; partial M/N handled natively (zero-filled slab /
             // guarded writeback). Block [256,1,1].
-            let symfold = self.mq4v2_symmetric && *DISPATCH_IU4_SYMFOLD;
+            let symfold = self.mq4v2_symmetric;
             // The ISA bundle has the K1 ABI/geometry but only the masked
             // b128 store. Unsupported shapes/pointers use hipcc `_v3`.
             let isa_requested = symfold && self.flags.g12_iu4_isa;
             let isa = isa_requested && g12_iu4_b1_eligible(m, k, y.buf.as_ptr());
-            let v3 = symfold && (isa_requested || g12_iu4_v3_enabled());
-            // Banded CTA raster + wide epilogue (bit-identical outputs, see
-            // the kernel header); `HIPFIRE_G12_RASTER=0` restores the
-            // incumbent modules.
-            let g12r = *DISPATCH_G12_RASTER;
+            let v3 = symfold;
             // Slab-layout activations (a slab producer twin wrote the live
             // scratch) have exactly one reader: the `_b1s` bundle.
             let slab = self.scratch.int4_mmq_slab_at(x_i4_ptr);
@@ -20872,7 +20828,7 @@ impl Gpu {
                 (
                     "gemm_mq4g256v2_residual_mmq_iu4_gfx12_b1s",
                     "",
-                    match (add, *VERIFY_V64 && batch_size <= VERIFY_V64_MAX_N) {
+                    match (add, batch_size <= VERIFY_V64_MAX_N) {
                         (true, false) => "gemm_mq4g256v2_residual_mmq_iu4_full_add_b1s",
                         (false, false) => "gemm_mq4g256v2_residual_mmq_iu4_full_set_b1s",
                         (true, true) => "gemm_mq4g256v2_residual_mmq_iu4_full_add_b1s_v64",
@@ -20902,35 +20858,16 @@ impl Gpu {
                     },
                 )
             } else {
-                let kernel_name = match (g12r, symfold, add) {
-                    (true, true, true) => "gemm_mq4g256v2_residual_mmq_iu4_full_add_symfold_g12r",
-                    (true, true, false) => "gemm_mq4g256v2_residual_mmq_iu4_full_set_symfold_g12r",
-                    (true, false, true) => "gemm_mq4g256v2_residual_mmq_iu4_full_add_g12r",
-                    (true, false, false) => "gemm_mq4g256v2_residual_mmq_iu4_full_set_g12r",
-                    (false, true, true) => "gemm_mq4g256v2_residual_mmq_iu4_full_add_symfold",
-                    (false, true, false) => "gemm_mq4g256v2_residual_mmq_iu4_full_set_symfold",
-                    (false, false, true) => "gemm_mq4g256v2_residual_mmq_iu4_full_add",
-                    (false, false, false) => "gemm_mq4g256v2_residual_mmq_iu4_full_set",
-                };
-                let (module, source) = match (g12r, symfold) {
-                    (true, true) => (
-                        "gemm_mq4g256v2_residual_mmq_iu4_gfx12_symfold_g12r",
-                        kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_SYMFOLD_G12R_SRC,
-                    ),
-                    (true, false) => (
-                        "gemm_mq4g256v2_residual_mmq_iu4_gfx12_g12r",
-                        kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_G12R_SRC,
-                    ),
-                    (false, true) => (
-                        "gemm_mq4g256v2_residual_mmq_iu4_gfx12_symfold",
-                        kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_SYMFOLD_SRC,
-                    ),
-                    (false, false) => (
-                        "gemm_mq4g256v2_residual_mmq_iu4_gfx12",
-                        kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_SRC,
-                    ),
-                };
-                (module, source, kernel_name)
+                // Asymmetric weights: the banded-raster module without the symmetric fold.
+                (
+                    "gemm_mq4g256v2_residual_mmq_iu4_gfx12_g12r",
+                    kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_G12R_SRC,
+                    if add {
+                        "gemm_mq4g256v2_residual_mmq_iu4_full_add_g12r"
+                    } else {
+                        "gemm_mq4g256v2_residual_mmq_iu4_full_set_g12r"
+                    },
+                )
             };
             if isa {
                 self.ensure_embedded_kernel(
@@ -21005,10 +20942,8 @@ impl Gpu {
             return result;
         }
         let full = m % 128 == 0 && batch_size % 128 == 0;
-        let symfold_requested = matches!(self.arch.as_str(), "gfx1100" | "gfx1151")
-            && self.mq4v2_symmetric
-            && self.flags.gfx11_iu4_symfold
-            && *DISPATCH_IU4_SYMFOLD;
+        let symfold_requested =
+            matches!(self.arch.as_str(), "gfx1100" | "gfx1151") && self.mq4v2_symmetric;
         // A partial N grid can still use FULL=true for every complete column
         // tile when M itself is full. The guarded wrapper below targets only
         // the one remaining column tile while retaining the original N stride.
@@ -21055,15 +20990,13 @@ impl Gpu {
             && m > 0
             && k > 0
             && batch_size > 0
-            && (self.arch.as_str() == "gfx1151" || shape_lf16)
-            && *DISPATCH_IU4_X5;
+            && (self.arch.as_str() == "gfx1151" || shape_lf16);
         // GEMM v2 V2C (gfx1100) / V2B (gfx1151): see `iu4_v2_tile` for the
-        // eligibility rule and kill switches.
+        // eligibility rule.
         let v2_tile = self.iu4_v2_tile(m, k, batch_size);
         if v2_tile == Some(Iu4V2Tile::V2c) {
-            // ADD epilogue (`HIPFIRE_V2C_ADDEPI=0` restores the plain ADD):
-            // `_add_touch` touches the residual tile ahead of the epilogue,
-            // byte-identical to `_add`. The builder tile
+            // ADD epilogue: `_add_touch` touches the residual tile ahead of the epilogue,
+            // byte-identical to the plain ADD. The builder tile
             // (`gfx1100_pm_gemm`) runs the same algorithm from the embedded
             // certified bundle as one 256-thread block; its ADD always
             // touches the residual over `_add_touch`'s epoch window.
@@ -21072,10 +21005,7 @@ impl Gpu {
                 (true, false) => "gemm_mq4g256v2_residual_iu4_pm_set_gfx1100",
                 (true, true) => "gemm_mq4g256v2_residual_iu4_pm_add_gfx1100",
                 (false, false) => "gemm_mq4g256v2_residual_iu4_v2c_set_gfx11",
-                (false, true) if *DISPATCH_V2C_ADDEPI => {
-                    "gemm_mq4g256v2_residual_iu4_v2c_add_touch_gfx11"
-                }
-                (false, true) => "gemm_mq4g256v2_residual_iu4_v2c_add_gfx11",
+                (false, true) => "gemm_mq4g256v2_residual_iu4_v2c_add_touch_gfx11",
             };
             if pm {
                 self.ensure_embedded_kernel(
@@ -21131,23 +21061,22 @@ impl Gpu {
             return result;
         }
         if v2_tile == Some(Iu4V2Tile::V2b) {
-            // ADD epilogue (`HIPFIRE_V2B_ADDEPI=0` restores the plain ADD):
+            // ADD epilogue:
             // with a caller-armed delta buffer, write SET into it and leave
             // the residual add to the next IU4 RMSNorm (`residual_fold_pending`);
             // otherwise touch the residual ahead of the epilogue
             // (`_add_touch`). Both are byte-identical to `_add`.
-            let addepi = add && *DISPATCH_V2B_ADDEPI;
-            let fold = if addepi {
+            let fold = if add {
                 self.residual_fold_arm
                     .take()
                     .filter(|a| a.len >= m * batch_size && a.delta != y.buf.as_ptr())
             } else {
                 None
             };
-            let kernel_name = match (add, addepi, fold.is_some()) {
-                (true, true, true) | (false, _, _) => "gemm_mq4g256v2_residual_iu4_v2b_set_gfx11",
-                (true, true, false) => "gemm_mq4g256v2_residual_iu4_v2b_add_touch_gfx11",
-                (true, false, _) => "gemm_mq4g256v2_residual_iu4_v2b_add_gfx11",
+            let kernel_name = if add && fold.is_none() {
+                "gemm_mq4g256v2_residual_iu4_v2b_add_touch_gfx11"
+            } else {
+                "gemm_mq4g256v2_residual_iu4_v2b_set_gfx11"
             };
             // FFN down raster (`HIPFIRE_V2B_DOWN_SWZ`, row tiles per group;
             // `0` restores the token-fastest `_add_touch` order): the only
@@ -21170,8 +21099,7 @@ impl Gpu {
             } else {
                 kernel_name
             };
-            // Certified builder V2B (`HIPFIRE_V2B_PM=0` restores the hipcc
-            // entry): same tiles and output bytes, launched as a flat
+            // Certified builder V2B: same tiles and output bytes, launched as a flat
             // 512-thread block; ADD takes the raster group as a shift.
             let pm = v2b_pm_entry(kernel_name, swz_grp, m, k);
             let launch_name = match pm {
@@ -21670,6 +21598,257 @@ impl Gpu {
         self.gemm_mq4g256v2_mmq_prequant_i8(a, xq, y, m, k, n, true)
     }
 
+    /// Lloyd A8 twin of `gemm_mq4g256v2_mmq_prequant_i8` (T2, residual only;
+    /// T3 adds families): same grid/tiles/producers, LDS pairtab codebook
+    /// expansion, signed-B codes, zp' correction. Admission mirrors
+    /// `a8_prefill_active` with LUT presence replacing `mq4v2_symmetric`;
+    /// exact gfx1100|gfx1151, K%256, eager-only. No dispatch changes in T2 —
+    /// callers are the T2 differential harness, then T3 arms.
+    fn gemm_mq4g256v2_mmq_prequant_i8_lloyd(
+        &mut self,
+        a: &GpuTensor,
+        xq: *mut c_void,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        add: bool,
+        c16: [u32; 4],
+    ) -> HipResult<()> {
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
+            return Err(hip_bridge::HipError::new(
+                1,
+                &format!(
+                    "A8-Lloyd MMQ requires exact gfx1100/gfx1151 (arch={} m={m} k={k} n={n})",
+                    self.arch
+                ),
+            ));
+        }
+        if k == 0 || k % 256 != 0 {
+            return Err(hip_bridge::HipError::new(
+                1,
+                &format!("A8-Lloyd MMQ requires K divisible by 256 (m={m} k={k} n={n})"),
+            ));
+        }
+        self.bind_thread()?;
+        self.flush_residual_fold()?;
+        // Single staged variant: tile128, 36864 B LDS = 1 CTA/WGP.
+        let (module, source, threads, lds, tile) = (
+            "gemm_mq4g256v2_residual_mmq_i8_lloyd_gfx11",
+            kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_I8_LLOYD_GFX11_SRC,
+            512u32,
+            36864u32,
+            128usize,
+        );
+        // NOTE: a single staged module/TU; entry names have no tile suffix.
+        let kernel = if add {
+            "gemm_mq4g256v2_residual_mmq_i8_lloyd_full_add"
+        } else {
+            "gemm_mq4g256v2_residual_mmq_i8_lloyd_full_set"
+        };
+        self.ensure_kernel(module, source, kernel)?;
+        let mut ap = a.buf.as_ptr();
+        let mut xp = xq;
+        let mut yp = y.buf.as_ptr();
+        let mut mv = m as i32;
+        let mut kv = k as i32;
+        let mut nv = n as i32;
+        let mut av = i32::from(add);
+        let mut c0 = c16[0];
+        let mut c1 = c16[1];
+        let mut c2 = c16[2];
+        let mut c3 = c16[3];
+        // Residual reuses its codebook for both tables (SILU-only D* path).
+        let mut d0 = c0;
+        let mut d1 = c1;
+        let mut d2 = c2;
+        let mut d3 = c3;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut ap as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut mv as *mut _ as *mut c_void,
+            &mut kv as *mut _ as *mut c_void,
+            &mut nv as *mut _ as *mut c_void,
+            &mut av as *mut _ as *mut c_void,
+            &mut c0 as *mut _ as *mut c_void,
+            &mut c1 as *mut _ as *mut c_void,
+            &mut c2 as *mut _ as *mut c_void,
+            &mut c3 as *mut _ as *mut c_void,
+            &mut d0 as *mut _ as *mut c_void,
+            &mut d1 as *mut _ as *mut c_void,
+            &mut d2 as *mut _ as *mut c_void,
+            &mut d3 as *mut _ as *mut c_void,
+        ];
+        let bytes = m * (k / 256) * crate::dispatch::MQ4V2_GROUP_BYTES + n * m * 4;
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", kernel, bytes);
+        let result = self.launch_maybe_blob(
+            kernel,
+            [m.div_ceil(tile) as u32, n.div_ceil(tile) as u32, 1],
+            [threads, 1, 1],
+            lds,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(ap);
+                b.push_ptr(xp);
+                b.push_ptr(yp);
+                b.push_i32(mv);
+                b.push_i32(kv);
+                b.push_i32(nv);
+                b.push_i32(av);
+                b.push_u32(c0);
+                b.push_u32(c1);
+                b.push_u32(c2);
+                b.push_u32(c3);
+                b.push_u32(d0);
+                b.push_u32(d1);
+                b.push_u32(d2);
+                b.push_u32(d3);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    pub fn gemm_mq4g256v2_mmq_set_prequant_i8_lloyd(
+        &mut self,
+        a: &GpuTensor,
+        xq: *mut c_void,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        c16: [u32; 4],
+    ) -> HipResult<()> {
+        self.gemm_mq4g256v2_mmq_prequant_i8_lloyd(a, xq, y, m, k, n, false, c16)
+    }
+
+    pub fn gemm_mq4g256v2_mmq_add_prequant_i8_lloyd(
+        &mut self,
+        a: &GpuTensor,
+        xq: *mut c_void,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        c16: [u32; 4],
+    ) -> HipResult<()> {
+        self.gemm_mq4g256v2_mmq_prequant_i8_lloyd(a, xq, y, m, k, n, true, c16)
+    }
+
+    /// Gate/up SiLU twin of `gemm_gate_up_silu_mq4g256v2_i8_prequant` (T3):
+    /// same grid/tiles/producers, dual codebooks (gate C*, up D*). Exact
+    /// gfx1100|gfx1151, M%128, K%256, eager-only. No dispatch changes yet —
+    /// callers are the T3 differential harness, then the T3 arms.
+    pub fn gemm_gate_up_silu_mq4g256v2_i8_lloyd(
+        &mut self,
+        gate: &GpuTensor,
+        up: &GpuTensor,
+        xq: *mut c_void,
+        h: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        c16_gate: [u32; 4],
+        c16_up: [u32; 4],
+    ) -> HipResult<()> {
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
+            return Err(hip_bridge::HipError::new(
+                1,
+                &format!(
+                    "A8-Lloyd gate/up requires exact gfx1100/gfx1151 (arch={} m={m} k={k} n={n})",
+                    self.arch
+                ),
+            ));
+        }
+        if m == 0 || m % 128 != 0 || k == 0 || k % 256 != 0 {
+            return Err(hip_bridge::HipError::new(
+                1,
+                &format!("A8-Lloyd gate/up requires M%128==0, K%256==0 (m={m} k={k} n={n})"),
+            ));
+        }
+        self.bind_thread()?;
+        self.flush_residual_fold()?;
+        // Single staged variant: tile128, 36864 B LDS = 1 CTA/WGP.
+        let (module, source, threads, lds, tile) = (
+            "gemm_mq4g256v2_residual_mmq_i8_lloyd_gfx11",
+            kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_I8_LLOYD_GFX11_SRC,
+            512u32,
+            36864u32,
+            128usize,
+        );
+        let kernel = "gemm_mq4g256v2_gate_up_silu_mmq_i8_lloyd";
+        self.ensure_kernel(module, source, kernel)?;
+        let mut gp = gate.buf.as_ptr();
+        let mut up = up.buf.as_ptr();
+        let mut xp = xq;
+        let mut hp = h.buf.as_ptr();
+        let mut mv = m as i32;
+        let mut kv = k as i32;
+        let mut nv = n as i32;
+        let mut c0 = c16_gate[0];
+        let mut c1 = c16_gate[1];
+        let mut c2 = c16_gate[2];
+        let mut c3 = c16_gate[3];
+        let mut d0 = c16_up[0];
+        let mut d1 = c16_up[1];
+        let mut d2 = c16_up[2];
+        let mut d3 = c16_up[3];
+        let mut params: Vec<*mut c_void> = vec![
+            &mut gp as *mut _ as *mut c_void,
+            &mut up as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut mv as *mut _ as *mut c_void,
+            &mut kv as *mut _ as *mut c_void,
+            &mut nv as *mut _ as *mut c_void,
+            &mut c0 as *mut _ as *mut c_void,
+            &mut c1 as *mut _ as *mut c_void,
+            &mut c2 as *mut _ as *mut c_void,
+            &mut c3 as *mut _ as *mut c_void,
+            &mut d0 as *mut _ as *mut c_void,
+            &mut d1 as *mut _ as *mut c_void,
+            &mut d2 as *mut _ as *mut c_void,
+            &mut d3 as *mut _ as *mut c_void,
+        ];
+        let bytes = 2 * m * (k / 256) * crate::dispatch::MQ4V2_GROUP_BYTES + n * m * 4;
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", kernel, bytes);
+        let result = self.launch_maybe_blob(
+            kernel,
+            [(2 * m).div_ceil(tile) as u32, n.div_ceil(tile) as u32, 1],
+            [threads, 1, 1],
+            lds,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(gp);
+                b.push_ptr(up);
+                b.push_ptr(xp);
+                b.push_ptr(hp);
+                b.push_i32(mv);
+                b.push_i32(kv);
+                b.push_i32(nv);
+                b.push_u32(c0);
+                b.push_u32(c1);
+                b.push_u32(c2);
+                b.push_u32(c3);
+                b.push_u32(d0);
+                b.push_u32(d1);
+                b.push_u32(d2);
+                b.push_u32(d3);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     pub fn gemm_mq4g256v2_residual_wmma_i8_prepared(
         &mut self,
         a: &GpuTensor,
@@ -21772,7 +21951,7 @@ impl Gpu {
     }
 
     /// Symmetric qt49 W3A4 consumer over the token-order K128 `block_i4_128`
-    /// sidecar. gfx1201 handles partial tiles; gfx1100 V2C needs full tiles.
+    /// sidecar. gfx1201 handles partial tiles; gfx1100 V2C and gfx1151 V2B need full tiles.
     fn gemm_mq3v25_prequant_iu4(
         &mut self,
         a: &GpuTensor,
@@ -21786,7 +21965,7 @@ impl Gpu {
         if !self.flags.mq3v25_a4_enabled(self.mq3v2_symmetric) || k % 256 != 0 || m == 0 || n == 0 {
             return Err(hip_bridge::HipError::new(
                 1,
-                "MQ3V25 A4 requires validated symmetric qt49 on gfx1100/gfx1201, positive M/N and K divisible by 256",
+                "MQ3V25 A4 requires validated symmetric qt49 on gfx1100/gfx1151/gfx1201, positive M/N and K divisible by 256",
             ));
         }
         if self.scratch.int4_mmq_slab_at(xq) {
@@ -21804,6 +21983,14 @@ impl Gpu {
                 [32, 8, 1],
                 32768,
             ),
+            "gfx1151" if m % 256 == 0 && n % 256 == 0 => (
+                "gemm_mq3v25_iu4_v2b_gfx1151",
+                "gemm_mq3v25_residual_iu4_v2b",
+                kernels::GEMM_MQ3V25_RESIDUAL_IU4_V2B_GFX11_SRC,
+                [(n / 256) as u32, (m / 256) as u32, 1],
+                [32, 16, 1],
+                65536,
+            ),
             "gfx1201" => (
                 "gemm_mq3v25_residual_mmq_iu4_gfx1201",
                 "gemm_mq3v25_residual_mmq_iu4",
@@ -21815,7 +22002,7 @@ impl Gpu {
             _ => {
                 return Err(hip_bridge::HipError::new(
                     1,
-                    "MQ3V25 A4 gfx1100 kernel requires full M/N tiles",
+                    "MQ3V25 A4 gfx1100/gfx1151 kernel requires full M/N tiles",
                 ))
             }
         };
@@ -21857,16 +22044,17 @@ impl Gpu {
         result
     }
 
-    /// gfx1100 consumers only accept complete token tiles. Keep the aligned
+    /// gfx1100/gfx1151 consumers only accept complete token tiles. Keep the aligned
     /// prefix on IU4 and leave a short suffix for the incumbent fp16 GEMM.
     fn mq3v25_iu4_full_n(&self, n: usize) -> usize {
         match self.arch.as_str() {
             "gfx1100" => n / 128 * 128,
+            "gfx1151" => n / 256 * 256,
             _ => n,
         }
     }
 
-    /// gfx1100 full-tile consumers cannot read a short beta/alpha row block.
+    /// gfx1100/gfx1151 full-tile consumers cannot read a short beta/alpha row block.
     /// Keep those small projections on the incumbent SET while their full-
     /// tile QKV/Z siblings reuse the single IU4 pack.
     fn gemm_mq3v25_iu4_set_or_legacy(
@@ -21881,6 +22069,7 @@ impl Gpu {
     ) -> HipResult<()> {
         let tile = match self.arch.as_str() {
             "gfx1100" => 128,
+            "gfx1151" => 256,
             _ => 1,
         };
         if m % tile != 0 || n % tile != 0 {
@@ -22034,7 +22223,6 @@ impl Gpu {
             || mg == 0
             || n == 0
             || bf16_h_a4_enabled()
-            || hipfire_config::developer_var("HIPFIRE_F1LITE").as_deref() == Ok("0")
         {
             return Ok(false);
         }
@@ -23832,6 +24020,11 @@ impl Gpu {
             // rewrite and corrupted the ds4 DSA compressor projections on
             // gfx1201, breaking EP tool-calling. The kernel is fixed now,
             // but WMMA remains the right path here for perf.)
+            // 1..=16 rows (the GEMV shape) take its bit-identical one-column-
+            // tile sister.
+            if self.gemm_f16_wmma_n16_admitted(w_f16, x, m, k, batch_size) {
+                return self.gemm_f16_wmma_n16_gfx12(w_f16, x, y, m, k, batch_size);
+            }
             return self.gemm_f16_wmma_mb8(w_f16, x, y, m, k, batch_size);
         }
         if !self.arch_caps.has_wmma_w32() {
@@ -23886,6 +24079,106 @@ impl Gpu {
         let result = self.launch_maybe_blob(
             "gemm_mw16_residual_wmma",
             [rows, batches, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(wp);
+                b.push_ptr(xp);
+                b.push_ptr(yp);
+                b.push_i32(mi);
+                b.push_i32(ki);
+                b.push_i32(ni);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// Inkling-2 router projection, SET form, on gfx1100 / gfx1151:
+    /// `y [n, m] = x [n, k] . w [m, k]^T` with `w` F16, `x` F32 rounded to F16
+    /// (the shared F16 conversion scratch, source-pointer cache invalidated
+    /// first: the frozen arena reuses one address for new bytes), F32 accumulate
+    /// over K16 WMMA steps in order. Row-major `Y[n, m]`, every element written
+    /// as `0.0f + acc`, i.e. bitwise what [`Self::gemm_f16_batched_lmhead`]'s
+    /// memset + `Y += acc` leaves, with no memset in the body. `k % 16 == 0`,
+    /// `w` 32-byte aligned. Refuses any other arch (gfx12 keeps
+    /// `GemmF16WmmaColsGfx12`).
+    pub fn inkling2_router_f16_set(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if let Some(r) = self.owned_router_set(w, x, y, m, k, n) {
+            return r;
+        }
+        let bad = |msg: String| {
+            Err(hip_bridge::HipError::new(
+                0,
+                &format!("inkling2_router_f16_set: {msg}"),
+            ))
+        };
+        if !self.arch_caps.has_wmma_w32() {
+            return bad(format!("needs gfx11 wave32 WMMA, not {}", self.arch));
+        }
+        if m == 0 || k == 0 || n == 0 || k % 16 != 0 {
+            return bad(format!("shape m={m} k={k} n={n} (k % 16 == 0, all > 0)"));
+        }
+        if i32::try_from(m.max(k).max(n)).is_err()
+            || m.checked_mul(k).is_none()
+            || n.checked_mul(k.max(m)).is_none()
+        {
+            return bad(format!("shape m={m} k={k} n={n} exceeds i32"));
+        }
+        if w.buf.size() < m * k * 2 || x.buf.size() < n * k * 4 || y.buf.size() < n * m * 4 {
+            return bad(format!(
+                "operand bytes w {} x {} y {} < {} / {} / {}",
+                w.buf.size(),
+                x.buf.size(),
+                y.buf.size(),
+                m * k * 2,
+                n * k * 4,
+                n * m * 4
+            ));
+        }
+        if !(w.buf.as_ptr() as usize).is_multiple_of(32) {
+            return bad("weight not 32-byte aligned".into());
+        }
+        if let Some(r) = self.owned_router_set(w, x, y, m, k, n) {
+            return r;
+        }
+        self.ensure_kernel(
+            "gemm_mw16_residual_wmma",
+            kernels::GEMM_MW16_RESIDUAL_WMMA_SRC,
+            "gemm_mw16_set_wmma",
+        )?;
+        self.scratch.fp16_x_source_ptr = std::ptr::null_mut();
+        let xp = self.ensure_fp16_x(x, n * k)?;
+        let (wp, yp) = (w.buf.as_ptr(), y.buf.as_ptr());
+        let (mi, ki, ni) = (m as i32, k as i32, n as i32);
+        let mut params: Vec<*mut c_void> = vec![
+            &wp as *const _ as *mut c_void,
+            &xp as *const _ as *mut c_void,
+            &yp as *const _ as *mut c_void,
+            &mi as *const _ as *mut c_void,
+            &ki as *const _ as *mut c_void,
+            &ni as *const _ as *mut c_void,
+        ];
+        let grid = [m.div_ceil(16) as u32, n.div_ceil(16) as u32, 1];
+        let bytes = m * k * 2 + n * k * 2 + n * m * 4;
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", "gemm_mw16_set_wmma", bytes);
+        let result = self.launch_maybe_blob(
+            "gemm_mw16_set_wmma",
+            grid,
             [32, 1, 1],
             0,
             &mut params,
@@ -26714,15 +27007,15 @@ impl Gpu {
         self.gemm_q8_0_batched_f32_chunked(a_raw, x, y, m, k, n)
     }
 
-    /// Explicit F32-precision Q8_0 batched GEMM. Outside eager verify this
-    /// delegates to scalar `gemm_q8_0_batched` (F32 activations/dequant),
-    /// which owns the physical 64-row split, unlike the automatic F16 WMMA
-    /// selector in [`Self::gemm_q8_0_batched_chunked`]. In admitted eager
-    /// verify, retain Halo's staged singleton recipe where available, then
-    /// use an admitted architecture's actual row tile when supported;
-    /// otherwise execute [`Self::gemv_q8_0`] independently for each row.
-    /// The tile method owns architecture, family, scope, K-domain, and
-    /// full-window validation. Y[n, m] = X[n, k] @ A_q8[m, k]^T.
+    /// Explicit F32-precision Q8_0 batched GEMM, unlike the automatic F16 WMMA
+    /// selector in [`Self::gemm_q8_0_batched_chunked`]. On gfx1151 few-row
+    /// calls every row is bitwise [`Self::gemv_q8_0`]. K = 2560 shares its
+    /// few-row route with the trunk projection; other shapes use staged / wide
+    /// row kernels at K <= 1536 or the row tile at K > 1536 up to 8 route rows.
+    /// In admitted eager verify, the fallthrough uses a supported row tile
+    /// or [`Self::gemv_q8_0`] for each row. Every other call runs scalar
+    /// `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up to 64 rows.
+    /// Y[n, m] = X[n, k] @ A_q8[m, k]^T.
     pub fn gemm_q8_0_batched_f32_chunked(
         &mut self,
         a_raw: &GpuTensor,
@@ -26732,6 +27025,23 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
+        let route_rows = self.route_rows(n);
+        let staged_rows = self.gemv_q8_0_staged_rows_supported(k, route_rows);
+        let shared_k2560 = k == 2560 && staged_rows && route_rows > 1;
+        if shared_k2560
+            && (match route_rows {
+                // At two rows the tile wins only on smaller matrices.
+                2 => m <= 4096,
+                3..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS => true,
+                // At nine rows the tile and singleton tail win even at small M.
+                rows => {
+                    (rows == crate::prefill_invariant::FEW_ROW_ROUTE_ROWS + 1 || m >= 1024)
+                        && !self.gemv_q8_0_rowtile_supported(k, n)
+                }
+            } || !(a_raw.buf.as_ptr() as usize).is_multiple_of(4))
+        {
+            return self.gemv_q8_0_rows_exact(a_raw, x, y, m, k, n);
+        }
         let exact_verify = q8_0_exact_verify_scope(
             n,
             self.wide_verify_rows,
@@ -26739,7 +27049,8 @@ impl Gpu {
             self.replay.is_recording(),
             self.graphs.capture_mode,
         );
-        if exact_verify {
+        // Keep the projection's full-window checks when the shared route stages rows.
+        if exact_verify || shared_k2560 {
             let bytes = q8_0_verify_extents(m, k, n).ok_or_else(|| {
                 hip_bridge::HipError::new(1, "Q8 verify dimensions or byte extents overflow")
             })?;
@@ -26755,10 +27066,14 @@ impl Gpu {
                 ));
             }
         }
-        // Few rows (speculative verify) on gfx1151: the decode kernels over
-        // every row, weights read once.
-        if self.gemv_q8_0_staged_rows_supported(k, self.route_rows(n)) {
+        if staged_rows {
             return self.gemv_q8_0_staged_rows(a_raw, x, y, m, k, n);
+        }
+        if self.arch_caps.is_gfx1151()
+            && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K
+            && (1..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&route_rows)
+        {
+            return self.gemv_q8_0_rows_exact(a_raw, x, y, m, k, n);
         }
         if exact_verify {
             if n > 8 && self.gemv_q8_0_rowtile_supported(k, n) {
@@ -28900,6 +29215,142 @@ impl Gpu {
         )
     }
 
+    /// Whether [`Self::gemm_f16_wmma_cols_gfx12`] can serve the shape: gfx12
+    /// WMMA, `n >= 1` activation rows, `k % 16 == 0`, 16-byte aligned operands,
+    /// full extents.
+    pub fn gemm_f16_wmma_cols_admitted(
+        &self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> bool {
+        self.arch_caps.has_wmma_w32_gfx12()
+            && n > 0
+            && m > 0
+            && k > 0
+            && k % 16 == 0
+            && i32::try_from(m).is_ok()
+            && i32::try_from(k).is_ok()
+            && i32::try_from(n).is_ok()
+            && m.checked_mul(k).is_some_and(|e| w.buf.size() >= e * 2)
+            && n.checked_mul(k).is_some_and(|e| x.buf.size() >= e * 4)
+            && (w.buf.as_ptr() as usize) % 16 == 0
+            && (x.buf.as_ptr() as usize) % 16 == 0
+    }
+
+    /// Whether [`Self::gemm_f16_wmma_n16_gfx12`] can serve the shape: the
+    /// [`Self::gemm_f16_wmma_cols_admitted`] contract with `1..=16` rows.
+    pub fn gemm_f16_wmma_n16_admitted(
+        &self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> bool {
+        n <= 16 && self.gemm_f16_wmma_cols_admitted(w, x, m, k, n)
+    }
+
+    /// One-column-tile sister of [`Self::gemm_f16_wmma_mb8`] on gfx12 for
+    /// `1..=16` rows (see [`Self::gemm_f16_wmma_n16_admitted`]): the same
+    /// `wmma_f32_16x16x16_f16` chain on the same operands (X rounded to F16),
+    /// so `Y` is bit-identical to `gemm_f16_wmma_mb8`; the dead column tiles
+    /// are dropped and the operands fetched as 16-byte vectors ahead of the
+    /// chain. Grid `[ceil(m / 16)]`, block `[32]`.
+    pub fn gemm_f16_wmma_n16_gfx12(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        if !self.gemm_f16_wmma_n16_admitted(w, x, m, k, n) {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gemm_f16_wmma_n16_gfx12: shape m={m} k={k} n={n} not admitted on {} \
+                     (needs gfx12 WMMA, 1..=16 rows, k % 16 == 0, 16-byte aligned operands)",
+                    self.arch
+                ),
+            ));
+        }
+        self.launch_gemm_f16_wmma_cols(w, x, y, m, k, n)
+    }
+
+    /// [`Self::gemm_f16_wmma_mb8`] on gfx12 for any row count with one wave
+    /// per 16 x 16 output tile (see [`Self::gemm_f16_wmma_cols_admitted`]):
+    /// the same `wmma_f32_16x16x16_f16` chain per column tile, so `Y` is
+    /// bit-identical to `gemm_f16_wmma_mb8`, at `ceil(n / 16)` times its waves
+    /// (prefill row blocks: mb8 runs 32 waves for the 128 x 2304 router at 512
+    /// rows). Grid `[ceil(m / 16), ceil(n / 16)]`, block `[32]`.
+    pub fn gemm_f16_wmma_cols_gfx12(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        if !self.gemm_f16_wmma_cols_admitted(w, x, m, k, n)
+            || n.checked_mul(m).is_none_or(|e| y.buf.size() < e * 4)
+        {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gemm_f16_wmma_cols_gfx12: shape m={m} k={k} n={n} not admitted on {} \
+                     (needs gfx12 WMMA, k % 16 == 0, 16-byte aligned operands, full extents)",
+                    self.arch
+                ),
+            ));
+        }
+        self.launch_gemm_f16_wmma_cols(w, x, y, m, k, n)
+    }
+
+    fn launch_gemm_f16_wmma_cols(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemm_f16_wmma_mb8_gfx12",
+            kernels::GEMM_F16_WMMA_MB8_GFX12_SRC,
+            "gemm_f16_wmma_n16_gfx12",
+        )?;
+        let mut wp = w.buf.as_ptr();
+        let mut xp = x.buf.as_ptr();
+        let mut yp = y.buf.as_ptr();
+        let mut mi = m as i32;
+        let mut ki = k as i32;
+        let mut ni = n as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+            &mut ki as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void,
+        ];
+        let grid = [m.div_ceil(16) as u32, n.div_ceil(16) as u32, 1];
+        launch_params_blob!(
+            self,
+            "gemm_f16_wmma_n16_gfx12",
+            grid,
+            [32, 1, 1],
+            0,
+            params; wp, xp, yp, mi, ki, ni
+        )
+    }
+
     /// Whether [`Self::gemm_f16_skinny_xf32`] can serve `Y[n, m] = W[m, :] . X[n, :]`:
     /// 1..=16 activation rows, `k % 8 == 0`, 16-byte aligned operands, full
     /// extents, and an arch whose kernels are packed for it.
@@ -29357,40 +29808,37 @@ impl Gpu {
     /// Whether the Qwen4 F16 WMMA route applies to a `[M × K]` BF16 weight at
     /// `batch_size` rows: gfx11 WMMA or gfx1201 ([`qwen4_f16_shadow_capable`]),
     /// >= QWEN4_F16_WMMA_MIN_TOKENS rows, K % 64 == 0, no recorder/capture
-    /// active, not opted out. The placement census charges the lazy F16
+    /// active. The placement census charges the lazy F16
     /// shadows this route creates from the same capability predicate
     /// ([`Gpu::qwen4_f16_shadow_capable`]).
     pub fn qwen4_f16_wmma_applies(&self, weight: &GpuTensor, k: usize, batch_size: usize) -> bool {
         qwen4_f16_wmma_applies_for(
             &self.arch_caps,
-            *QWEN4_F16_WMMA_GFX1201,
             matches!(weight.dtype, DType::BF16 | DType::HC8E4M3Row),
             self.route_rows(batch_size),
             k,
             !self.replay.is_recording() && !self.graphs.capture_mode,
-            *QWEN4_F16_WMMA,
         )
     }
 
     /// The device's capability half of [`Self::qwen4_f16_wmma_applies`]
-    /// ([`qwen4_f16_shadow_capable`] with the gfx1201 opt-in knob): whether
+    /// ([`qwen4_f16_shadow_capable`]): whether
     /// this device can ever create the model-lifetime BF16 -> F16 weight
     /// shadows. The placement census reads exactly this.
     pub fn qwen4_f16_shadow_capable(&self) -> bool {
-        qwen4_f16_shadow_capable(&self.arch_caps, *QWEN4_F16_WMMA_GFX1201)
+        qwen4_f16_shadow_capable(&self.arch_caps)
     }
 
     /// gfx1201 runs the Qwen4 F16 WMMA route on its own gfx12 kernels
-    /// (`gemm_f16_x_f16_wmma_lds_splitk.hip`, `hyper_read_up_wmma.gfx1201.hip`)
-    /// unless `HIPFIRE_QWEN4_F16_WMMA_GFX1201=0` (default on).
+    /// (`gemm_f16_x_f16_wmma_lds_splitk.hip`, `hyper_read_up_wmma.gfx1201.hip`).
     /// Exact arch: gfx1200 and every other RDNA4 part stay on the multirow arms.
     pub fn qwen4_f16_wmma_gfx1201(&self) -> bool {
-        self.arch_caps.is_gfx1201() && *QWEN4_F16_WMMA_GFX1201
+        self.arch_caps.is_gfx1201()
     }
 
     /// Whether a Qwen4 forward of `rows` tokens keeps its HC residual streams as
     /// BF16 bits (the F16 prefill route: gfx11+ ISA, >= QWEN4_F16_WMMA_MIN_TOKENS
-    /// rows, no recorder or capture, not opted out).  Every HC reader rounds
+    /// rows, no recorder or capture).  Every HC reader rounds
     /// the stream to BF16 on load, so the stored value is the one it uses;
     /// the forward decides once and hands the flag to every stream op.
     pub fn qwen4_bf16_streams(&self, rows: usize) -> bool {
@@ -29398,7 +29846,6 @@ impl Gpu {
             && self.route_rows(rows) >= QWEN4_F16_WMMA_MIN_TOKENS
             && !self.replay.is_recording()
             && !self.graphs.capture_mode
-            && *QWEN4_F16_WMMA
     }
 
     /// The shared FP16 activation scratch as an `elems`-long F16 view, for a
@@ -29458,11 +29905,10 @@ impl Gpu {
 
     /// Whether the fused shared-expert gate/up kernel
     /// ([`Gpu::gemm_bf16_xf32_f16_wmma_qwen4_shared_gu_pm`]) applies to the BF16
-    /// `[m × k]` gate and up weights at `batch_size` rows: exact gfx1151,
-    /// `HIPFIRE_QWEN4_SHARED_GU_PM` on (default), both weights on the Qwen4
-    /// F16 WMMA route (the chain's own GEMM: >= `QWEN4_F16_WMMA_MIN_TOKENS`
+    /// `[m × k]` gate and up weights at `batch_size` rows: exact gfx1151, both weights on
+    /// the Qwen4 F16 WMMA route (the chain's own GEMM: >= `QWEN4_F16_WMMA_MIN_TOKENS`
     /// rows, no recorder or capture) and the kernel's shape limits
-    /// ([`qwen4_shared_gu_pm_shape`]).
+    /// ([`qwen4_shared_gu_pm_shape`]). Otherwise the chain runs.
     pub fn qwen4_shared_gu_pm_applies(
         &self,
         gate: &GpuTensor,
@@ -29471,8 +29917,7 @@ impl Gpu {
         k: usize,
         batch_size: usize,
     ) -> bool {
-        *QWEN4_SHARED_GU_PM
-            && self.arch_caps.is_gfx1151()
+        self.arch_caps.is_gfx1151()
             && qwen4_shared_gu_pm_shape(m, k, batch_size)
             && self.qwen4_f16_wmma_applies(gate, k, batch_size)
             && self.qwen4_f16_wmma_applies(up, k, batch_size)
@@ -29793,8 +30238,7 @@ impl Gpu {
     /// chain from +0 whatever `n` is, so a row's bytes do not depend on its batch. F16 has a
     /// narrower exponent range than BF16/F32: under/overflow is possible and this is explicitly
     /// DET, not byte-equal to [`Gpu::gemm_bf16_xf32_multirow`]. Called by the
-    /// `HIPFIRE_QWEN4_MTP_APPEND_DET` prompt-fill append route (default on, exact gfx1151;
-    /// fc_embedding, fc_hidden, HC up).
+    /// DET prompt-fill append route (exact gfx1151; fc_embedding, fc_hidden, HC up).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_bf16_xf32_mtp_dense_det_pm(
         &mut self,
@@ -29910,10 +30354,13 @@ impl Gpu {
     pub fn qwen4_hc_down_fused_applies(&self, m: usize, k: usize, rows: usize) -> bool {
         hc_down_fused_selected(
             self.arch.as_str(),
-            *QWEN4_HC_DOWN_FUSED,
             m,
             k,
-            self.route_rows(rows),
+            if (m, k) == (256, 8192) {
+                rows
+            } else {
+                self.route_rows(rows)
+            },
             self.replay.is_recording(),
             self.graphs.capture_mode,
         )
@@ -29936,8 +30383,8 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         assert!(
-            matches!(self.arch.as_str(), "gfx1201" | "gfx1151") && m == 320 && k == 10240,
-            "gemm_bf16_xf16_hc_down_fused: gfx1201/gfx1151 M=320 K=10240 only (arch {}, m {m}, k {k})",
+            matches!(self.arch.as_str(), "gfx1201" | "gfx1151") && hc_down_fused_shape(m, k),
+            "gemm_bf16_xf16_hc_down_fused: gfx1201/gfx1151 M=320 K=10240 or M=256 K=8192 only (arch {}, m {m}, k {k})",
             self.arch
         );
         assert!(
@@ -29963,26 +30410,8 @@ impl Gpu {
             (w16 as usize) % 16 == 0 && (xp as usize) % 16 == 0 && (op as usize) % 16 == 0,
             "gemm_bf16_xf16_hc_down_fused: operands must be 16-byte aligned"
         );
-        // (module, source, entry, tokens per workgroup, threads per workgroup): gfx1151 runs
-        // five 64-row M waves over 32 tokens, gfx1201 four 80-row waves over 64.
-        let (module, src, entry, tile_rows, threads): (&str, &str, &str, usize, u32) =
-            if self.arch == "gfx1151" {
-                (
-                    "qwen4_hc_down_fused_gfx1151",
-                    kernels::QWEN4_HC_DOWN_FUSED_GFX1151_SRC,
-                    "qwen4_hc_down_fused_gfx1151",
-                    32,
-                    160,
-                )
-            } else {
-                (
-                    "qwen4_hc_down_fused",
-                    kernels::QWEN4_HC_DOWN_FUSED_SRC,
-                    "qwen4_hc_down_fused_b64_k32",
-                    64,
-                    256,
-                )
-            };
+        let (module, src, entry, geometry) =
+            hc_down_fused_entry(self.arch == "gfx1151", m == 256, batch_size);
         self.ensure_kernel(module, src, entry)?;
         let ap = w16;
         let ki = k as i32;
@@ -29997,8 +30426,8 @@ impl Gpu {
         ];
         self.launch_maybe_blob(
             entry,
-            [batch_size.div_ceil(tile_rows) as u32, 1, 1],
-            [threads, 1, 1],
+            geometry.grid(batch_size),
+            [geometry.threads, 1, 1],
             0,
             &mut params,
             || {
@@ -30044,10 +30473,9 @@ impl Gpu {
         };
         if self.arch_caps.is_gfx1201() {
             // HC-down keeps the incumbent 64 x 128 p_s4 tile's four K splits on the
-            // 160 x 80 / k32 tile (HIPFIRE_QWEN4_HC_DOWN_TILE), so the bytes match.
+            // 160 x 80 / k32 tile, so the bytes match.
             let tile = if hc_down_tile_selected(
                 self.arch.as_str(),
-                *QWEN4_HC_DOWN_TILE,
                 m,
                 k,
                 self.route_rows(batch_size),
@@ -30064,7 +30492,6 @@ impl Gpu {
         // vs 3.10 / 1.54 / 1.12 ms on 160 x 64, so only the large batches take it.
         if hc_down_tile_selected(
             self.arch.as_str(),
-            *QWEN4_HC_DOWN_TILE,
             m,
             k,
             self.route_rows(batch_size),
@@ -30089,12 +30516,7 @@ impl Gpu {
         // each output's K order.  M < 1024 (router 512, shared gate/up 640 at
         // K 2560): 128 x 128 over 128 x 256, 175 vs 213 us at 640 x 2560 x 1131;
         // every tile keeps each output's K order.
-        if hc_mix_fill80_gfx1100_selected(
-            self.arch.as_str(),
-            self.flags.qwen4_hc_mix_fill80_gfx1100_enabled(),
-            m,
-            k,
-        ) {
+        if hc_mix_fill80_gfx1100_selected(self.arch.as_str(), m, k) {
             return self.gemm_f16_x_f16_wmma_lds_tiled_ld(
                 &w_view,
                 x_f16,
@@ -30898,7 +31320,7 @@ impl Gpu {
             }
             return Ok(());
         }
-        // `HIPFIRE_QWEN4_LANE_WMMA` (exact gfx1201, 16..=64 rows): the MoE call's BF16 router /
+        // Exact gfx1201, 16..=64 rows: the MoE call's BF16 router /
         // shared-expert projections on the lane WMMA kernel, two BF16 activation terms (hi + lo:
         // the f32 input is not BF16-exact). Not bitwise the arms below (f32 summation order).
         if self.lane_wmma_applies(batch_size)
@@ -30919,11 +31341,11 @@ impl Gpu {
                 )
                 .map(|_| ());
         }
-        // `HIPFIRE_QWEN4_PREFILL_LWMMA_DENSE` (default on, exact gfx1201, > 64 rows below the F16
+        // Exact gfx1201, > 64 rows below the F16
         // WMMA route): the same kernel with two BF16 activation terms (hi + lo) and a split-K
         // pinned to a fixed row count, so each row is bitwise its singleton's whatever the call size.
-        // `HIPFIRE_QWEN4_PREFILL_LWMMA_TILE` (default on) runs the tuned shapes on the staged-tile
-        // kernel (`lwmma_tile_bf16_*`), every output word the same as the shipped kernel's.
+        // The tuned shapes run on the staged-tile kernel (`lwmma_tile_bf16_*`), every output word
+        // the same as the shipped kernel's.
         if self.prefill_lwmma_dense_applies(batch_size)
             && k.is_multiple_of(128)
             && x.dtype == DType::F32
@@ -30940,7 +31362,7 @@ impl Gpu {
                 None,
             );
         }
-        // `HIPFIRE_QWEN4_BF16_ALLROWS` (exact gfx1201): 9..=64 rows in one launch that loads
+        // Exact gfx1201: 9..=64 rows in one launch that loads
         // each weight once per output tile; every output word is bitwise the arms below'.
         if self.bf16_allrows_applies(batch_size) {
             return self.gemm_bf16_xf32_multirow_allrows(weight, x, y, m, k, batch_size);
@@ -31848,7 +32270,7 @@ impl Gpu {
         // Short-M, long-K Qwen4 projections; see gemm_bf16_xf16_f16_wmma.
         LdsTile::new(64, 64, 32, 64, 64, false),
         LdsTile::new(64, 64, 32, 64, 64, false).pipelined(),
-        // HC input_mix_down 160 x 64 (HIPFIRE_QWEN4_HC_DOWN_TILE).
+        // HC input_mix_down 160 x 64.
         LdsTile::new(160, 64, 32, 64, 64, false),
         LdsTile::new(160, 64, 32, 64, 64, false).pipelined(),
     ];
@@ -34221,12 +34643,8 @@ impl Gpu {
             // only Z's leading rows); the IU4 sidecar gate itself declines A8 shapes.
             && (self.iu4_producer_sidecar_active(n, k)
                 || (self.flags.iu4_producer_sidecar_enabled()
-                    && self.flags.a8_fused_prod
                     && self.a8_prefill_active(n, k)))
             && self.mq4v2_symmetric
-            && self.flags.gfx11_iu4_symfold
-            && *DISPATCH_IU4_SYMFOLD
-            && hipfire_config::developer_var("HIPFIRE_IU4_BAFOLD").as_deref() != Ok("0")
             && qkv_m > 0
             && qkv_m % 128 == 0
             && z_m > 0
@@ -34277,7 +34695,7 @@ impl Gpu {
         }
         if !self.replay.is_recording()
             && !self.graphs.capture_mode
-            && matches!(self.arch.as_str(), "gfx1100" | "gfx1151")
+            && self.mq4v2_mmq_prefill_ok()
             && self.prefill_rows_admit(batch_size)
         {
             if self.a8_prefill_active(batch_size, k) {
@@ -34292,7 +34710,7 @@ impl Gpu {
             }
             // The gfx11 IU4 base entry handles partial 128-row tiles, so odd
             // prefill batches stay on the W4A4 path without host padding.
-            if self.flags.iu4_prefill_enabled() {
+            if self.mq4v2_iu4_prefill_ok() {
                 let xq = self.ensure_int4_mmq_x(x, batch_size, k)?;
                 self.gemm_mq4g256v2_mmq_set_prequant_iu4(a_qkv, xq, y_qkv, qkv_m, k, batch_size)?;
                 self.gemm_mq4g256v2_mmq_set_prequant_iu4(a_z, xq, y_z, z_m, k, batch_size)?;
@@ -34339,12 +34757,9 @@ impl Gpu {
         // Production MQ4V2 weight-reuse tiles (gfx1100/gfx1151). Capture/replay
         // always keep the historical base launch contract.
         if !self.replay.is_recording() && !self.graphs.capture_mode {
-            if let Some(batch_tile) = mqv2_prefill_batch_tile(
-                self.arch.as_str(),
-                4,
-                MqV2PrefillProjection::Qkvza,
-                self.route_rows(batch_size),
-            ) {
+            if let Some(batch_tile) =
+                self.mqv2_prefill_tile(4, MqV2PrefillProjection::Qkvza, batch_size)
+            {
                 match self.arch.as_str() {
                     "gfx1100" => {
                         return self.gemm_qkvza_mq4g256v2_wmma_gfx1100_bt(
@@ -34352,7 +34767,7 @@ impl Gpu {
                             z_m, beta_m, alpha_m, k, batch_size, batch_tile,
                         );
                     }
-                    "gfx1151" => {
+                    "gfx1151" | "gfx1150" => {
                         return self.gemm_qkvza_mq4g256v2_wmma_gfx1151_bt(
                             a_qkv, a_z, a_beta, a_alpha, x, y_qkv, y_z, y_beta, y_alpha, qkv_m,
                             z_m, beta_m, alpha_m, k, batch_size, batch_tile,
@@ -34450,6 +34865,79 @@ impl Gpu {
 
     /// C2 prepared IU4 consumer for qkvza: never launches `quantize_int4_mmq_ds128`.
     /// `x` is still required for beta/alpha small-tail f32 paths (emit_f32=true).
+    /// T0 follow-up: MQ4G256V2-Lloyd (qt=52) QKVZA prefill on gfx1100/gfx1151.
+    /// F16-WMMA-LUT twin of [`Self::gemm_qkvza_mq4g256v2_wmma`]: BT-tile
+    /// selected by the frozen uniform policy, MMQ/iu4 fast paths bypassed.
+    /// Eager-only; other arches fail closed. Kill switch
+    /// `HIPFIRE_LLOYD_F16_GFX11=0` restores the fail-closed refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_qkvza_mq4g256v2_wmma_gfx11_lloyd(
+        &mut self,
+        a_qkv: &GpuTensor,
+        a_z: &GpuTensor,
+        a_beta: &GpuTensor,
+        a_alpha: &GpuTensor,
+        x: &GpuTensor,
+        y_qkv: &GpuTensor,
+        y_z: &GpuTensor,
+        y_beta: &GpuTensor,
+        y_alpha: &GpuTensor,
+        qkv_m: usize,
+        z_m: usize,
+        beta_m: usize,
+        alpha_m: usize,
+        k: usize,
+        batch_size: usize,
+        luts: [[u32; 8]; 4],
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if k % 256 != 0 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gemm_qkvza_mq4g256v2_wmma_gfx11_lloyd: K divisible by 256 required (got {k})"
+                ),
+            ));
+        }
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gemm_qkvza_mq4g256v2_wmma_gfx11_lloyd requires gfx1100/gfx1151 (got {})",
+                    self.arch
+                ),
+            ));
+        }
+        if !self.flags.lloyd_f16_gfx11 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_qkvza_mq4g256v2_wmma_gfx11_lloyd opted out via HIPFIRE_LLOYD_F16_GFX11=0",
+            ));
+        }
+        if self.replay.is_recording() || self.graphs.capture_mode {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_qkvza_mq4g256v2_wmma_gfx11_lloyd: eager-only (no LUT variant under recording/capture)",
+            ));
+        }
+        let tile = if batch_size < 96 {
+            // Below the uniform BT policy range: base-equivalent tiling.
+            1
+        } else {
+            mqv2_prefill_batch_tile(
+                &self.arch,
+                4,
+                MqV2PrefillProjection::Qkvza,
+                self.route_rows(batch_size),
+            )
+            .unwrap_or(4)
+        };
+        self.gemm_qkvza_mq4g256v2_wmma_gfx1100_bt_lloyd(
+            a_qkv, a_z, a_beta, a_alpha, x, y_qkv, y_z, y_beta, y_alpha, qkv_m, z_m, beta_m,
+            alpha_m, k, batch_size, tile, luts,
+        )
+    }
+
     pub fn gemm_qkvza_mq4g256v2_wmma_iu4_prepared(
         &mut self,
         a_qkv: &GpuTensor,
@@ -34500,8 +34988,7 @@ impl Gpu {
     /// produce, so the outputs are byte-identical. Returns `Ok(false)` without
     /// launching when not admitted: exact gfx1201, the fold predicate holds,
     /// the weight buffer really is the fold, `0 < n <= 128`, the scratch and
-    /// outputs are large enough and 16-byte aligned, and
-    /// `HIPFIRE_GDN_ZBA_FOLD` != `0`.
+    /// outputs are large enough and 16-byte aligned.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_zba_fold_g12_iu4_prepared(
         &mut self,
@@ -34516,7 +35003,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<bool> {
-        if self.arch != "gfx1201" || !*GDN_ZBA_FOLD {
+        if self.arch != "gfx1201" {
             return Ok(false);
         }
         self.bind_thread()?;
@@ -34588,7 +35075,7 @@ impl Gpu {
     /// into `y_beta`/`y_alpha` (stride 48). `a_z_fold` is the loader's Z fold.
     /// Byte-identical to the separate SET launches. Returns `Ok(false)`
     /// without launching unless: exact gfx1201, slab activations,
-    /// `HIPFIRE_GDN_ZBA_FOLD` != `0`, [`Self::iu4_gdn_fold_active`],
+    /// [`Self::iu4_gdn_fold_active`],
     /// `0 < n <= 128`, and weights/outputs are large enough and 16-byte aligned.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_qkvza_set_g12_iu4_prepared(
@@ -34604,7 +35091,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<bool> {
-        if self.arch != "gfx1201" || !*GDN_ZBA_FOLD {
+        if self.arch != "gfx1201" {
             return Ok(false);
         }
         self.bind_thread()?;
@@ -34629,11 +35116,7 @@ impl Gpu {
             return Ok(false);
         }
         let module = "gemm_mq4g256v2_residual_mmq_iu4_gfx12_b1s";
-        let symbol = if *VERIFY_V64 {
-            "gemm_mq4g256v2_residual_mmq_iu4_qkvzaset_b1s_v64"
-        } else {
-            "gemm_mq4g256v2_residual_mmq_iu4_qkvzaset_b1s"
-        };
+        let symbol = "gemm_mq4g256v2_residual_mmq_iu4_qkvzaset_b1s_v64";
         // An owed residual add must land before any further GEMM.
         self.flush_residual_fold()?;
         self.ensure_embedded_kernel(module, g12_iu4_b1s_image()?, symbol)?;
@@ -34775,7 +35258,7 @@ impl Gpu {
     /// gfx1201 A4 fused GDN input projection is admitted for these weights:
     /// the certified `_b1` bundle (not the control), symmetric MQ4V2, the
     /// Qwen3.5 GDN geometry the epilogue hard-codes (q/k/v = 16 + 16 + 48
-    /// heads of 128, beta/alpha 48) and `HIPFIRE_GDN_PREP_FUSED` != `0`. The
+    /// heads of 128, beta/alpha 48). The
     /// loader appends beta/alpha to Z ([`Self::iu4_gdn_fold_rows`]) under the
     /// same predicate, so it must not depend on the batch.
     pub fn iu4_gdn_fold_active(&self, dims: [usize; 4], k: usize) -> bool {
@@ -34784,8 +35267,6 @@ impl Gpu {
             && self.flags.iu4_prefill_enabled()
             && self.flags.g12_iu4_isa
             && !*G12_IU4_B1_CONTROL
-            && *DISPATCH_IU4_SYMFOLD
-            && hipfire_config::developer_var("HIPFIRE_GDN_PREP_FUSED").as_deref() != Ok("0")
             && dims == [10240, 6144, 48, 48]
             && k > 0
             && k % 256 == 0
@@ -35017,8 +35498,7 @@ impl Gpu {
         }
         let xq = self.int4_mmq_prepared_ptr(prepared, k, n)?;
         self.gemm_mq4g256v2_mmq_set_prequant_iu4(a_qkv, xq, y_qkv, qkv_m, k, n)?;
-        // Halo V2B: scatter Z|beta|alpha straight from the SET epilogue
-        // (`HIPFIRE_V2B_ZBA_SCATTER=0` restores SET + split). Byte-identical
+        // Halo V2B: scatter Z|beta|alpha straight from the SET epilogue. Byte-identical
         // outputs; deletes the split's folded read and Z/beta/alpha rewrite.
         if folded_m == z_m + 256
             && z_m % 256 == 0
@@ -35026,7 +35506,6 @@ impl Gpu {
             && y_z.byte_size() >= n * z_m * 4
             && y_beta.byte_size() >= n * 48 * 4
             && y_alpha.byte_size() >= n * 48 * 4
-            && hipfire_config::developer_var("HIPFIRE_V2B_ZBA_SCATTER").as_deref() != Ok("0")
         {
             return self.gemm_zba_v2b_scatter(a_z_fold, xq, y_z, y_beta, y_alpha, z_m, k, n);
         }
@@ -35271,6 +35750,138 @@ impl Gpu {
             t.finish(&self.hip);
         }
 
+        result
+    }
+    /// T0 experiment: MQ4G256V2-Lloyd (qt=52) QKVZA BT twin for gfx1100.
+    /// Same grid/block/arithmetic as
+    /// [`Self::gemm_qkvza_mq4g256v2_wmma_gfx1100_bt`], except the dequant
+    /// reads the centered f16 codebooks (qkv, z, beta, alpha; 32 kernel-arg
+    /// dwords staged to LDS) instead of the uniform affine grid. Distinct
+    /// `_lloyd` symbols so the module cannot alias the uniform one.
+    /// Eager-only throwaway path for the T0 differential; not wired into
+    /// dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_qkvza_mq4g256v2_wmma_gfx1100_bt_lloyd(
+        &mut self,
+        a_qkv: &GpuTensor,
+        a_z: &GpuTensor,
+        a_beta: &GpuTensor,
+        a_alpha: &GpuTensor,
+        x: &GpuTensor,
+        y_qkv: &GpuTensor,
+        y_z: &GpuTensor,
+        y_beta: &GpuTensor,
+        y_alpha: &GpuTensor,
+        qkv_m: usize,
+        z_m: usize,
+        beta_m: usize,
+        alpha_m: usize,
+        k: usize,
+        batch_size: usize,
+        batch_tile: usize,
+        luts: [[u32; 8]; 4],
+    ) -> HipResult<()> {
+        let func_name = match batch_tile {
+            1 => "gemm_qkvza_mq4g256v2_wmma_gfx11_bt1_lloyd",
+            4 => "gemm_qkvza_mq4g256v2_wmma_gfx11_bt4_lloyd",
+            12 => "gemm_qkvza_mq4g256v2_wmma_gfx11_bt12_lloyd",
+            _ => {
+                return Err(hip_bridge::HipError::new(
+                    1,
+                    "gemm_qkvza_mq4g256v2_wmma_gfx1100_bt_lloyd: batch_tile must be 1, 4 or 12",
+                ));
+            }
+        };
+        self.bind_thread()?;
+        const MODULE: &str = "gemm_qkvza_mq4g256v2_wmma_gfx11_bt_lloyd";
+        self.ensure_kernel(
+            MODULE,
+            kernels::GEMM_QKVZA_MQ4G256V2_WMMA_GFX11_BT_LUT_SRC,
+            func_name,
+        )?;
+        let x_f16_ptr = self.ensure_fp16_x(x, batch_size * k)?;
+        let mut aq = a_qkv.buf.as_ptr();
+        let mut az = a_z.buf.as_ptr();
+        let mut ab = a_beta.buf.as_ptr();
+        let mut aa = a_alpha.buf.as_ptr();
+        let mut xp = x_f16_ptr;
+        let mut yq = y_qkv.buf.as_ptr();
+        let mut yz = y_z.buf.as_ptr();
+        let mut yb = y_beta.buf.as_ptr();
+        let mut ya = y_alpha.buf.as_ptr();
+        let mut q_m = qkv_m as i32;
+        let mut z_m_val = z_m as i32;
+        let mut b_m = beta_m as i32;
+        let mut a_m = alpha_m as i32;
+        let mut k_val = k as i32;
+        let mut n_val = batch_size as i32;
+        let mut flat: [[u32; 8]; 4] = luts;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut aq as *mut _ as *mut c_void,
+            &mut az as *mut _ as *mut c_void,
+            &mut ab as *mut _ as *mut c_void,
+            &mut aa as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yq as *mut _ as *mut c_void,
+            &mut yz as *mut _ as *mut c_void,
+            &mut yb as *mut _ as *mut c_void,
+            &mut ya as *mut _ as *mut c_void,
+            &mut q_m as *mut _ as *mut c_void,
+            &mut z_m_val as *mut _ as *mut c_void,
+            &mut b_m as *mut _ as *mut c_void,
+            &mut a_m as *mut _ as *mut c_void,
+            &mut k_val as *mut _ as *mut c_void,
+            &mut n_val as *mut _ as *mut c_void,
+        ];
+        for row in flat.iter_mut() {
+            for d in row.iter_mut() {
+                params.push(d as *mut u32 as *mut c_void);
+            }
+        }
+        let total_m = qkv_m + z_m + beta_m + alpha_m;
+        let row_tiles = (total_m + 15) / 16;
+        let batch_tiles = (batch_size + 16 * batch_tile - 1) / (16 * batch_tile);
+        let bytes = crate::profile::gemv_hfq4g256_bytes(qkv_m, k)
+            + crate::profile::gemv_hfq4g256_bytes(z_m, k)
+            + crate::profile::gemv_hfq4g256_bytes(beta_m, k)
+            + crate::profile::gemv_hfq4g256_bytes(alpha_m, k)
+            + batch_size * k * 2
+            + batch_size * total_m * 4 * 2;
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", func_name, bytes);
+        let result = self.launch_maybe_blob(
+            func_name,
+            [row_tiles as u32, batch_tiles as u32, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(aq);
+                b.push_ptr(az);
+                b.push_ptr(ab);
+                b.push_ptr(aa);
+                b.push_ptr(xp);
+                b.push_ptr(yq);
+                b.push_ptr(yz);
+                b.push_ptr(yb);
+                b.push_ptr(ya);
+                b.push_i32(q_m);
+                b.push_i32(z_m_val);
+                b.push_i32(b_m);
+                b.push_i32(a_m);
+                b.push_i32(k_val);
+                b.push_i32(n_val);
+                for row in luts.iter() {
+                    for d in row.iter() {
+                        b.push_u32(*d);
+                    }
+                }
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
         result
     }
     /// MQ4V2 gfx1151 qkvza batch-tile (BT4 / BT12) — default-off.
@@ -35577,7 +36188,7 @@ impl Gpu {
         }
         if !self.replay.is_recording()
             && !self.graphs.capture_mode
-            && matches!(self.arch.as_str(), "gfx1100" | "gfx1151")
+            && self.mq4v2_mmq_prefill_ok()
             && self.prefill_rows_admit(batch_size)
         {
             if self.a8_prefill_active(batch_size, k) {
@@ -35589,7 +36200,7 @@ impl Gpu {
             }
             // iu4-direct MMQ handles partial 128-row tiles; flag off keeps
             // the incumbent full-tile Q8_1 route and odd-batch fallback.
-            if self.flags.iu4_prefill_enabled() {
+            if self.mq4v2_iu4_prefill_ok() {
                 let xq = self.ensure_int4_mmq_x(x, batch_size, k)?;
                 self.gemm_mq4g256v2_mmq_set_prequant_iu4(a_q, xq, y_q, q_m, k, batch_size)?;
                 self.gemm_mq4g256v2_mmq_set_prequant_iu4(a_k, xq, y_k, k_m, k, batch_size)?;
@@ -35605,12 +36216,9 @@ impl Gpu {
         // Production MQ4V2 weight-reuse tiles (gfx1100/gfx1151). Capture/replay
         // always keep the historical base launch contract.
         if !self.replay.is_recording() && !self.graphs.capture_mode {
-            if let Some(batch_tile) = mqv2_prefill_batch_tile(
-                self.arch.as_str(),
-                4,
-                MqV2PrefillProjection::Qkv,
-                self.route_rows(batch_size),
-            ) {
+            if let Some(batch_tile) =
+                self.mqv2_prefill_tile(4, MqV2PrefillProjection::Qkv, batch_size)
+            {
                 match self.arch.as_str() {
                     "gfx1100" => {
                         return self.gemm_qkv_mq4g256v2_wmma_gfx1100_bt(
@@ -35618,7 +36226,7 @@ impl Gpu {
                             batch_tile,
                         );
                     }
-                    "gfx1151" => {
+                    "gfx1151" | "gfx1150" => {
                         return self.gemm_qkv_mq4g256v2_wmma_gfx1151_bt(
                             a_q, a_k, a_v, x, y_q, y_k, y_v, q_m, k_m, v_m, k, batch_size,
                             batch_tile,
@@ -35704,6 +36312,75 @@ impl Gpu {
     }
 
     /// C2 prepared IU4 consumer for qkv: never launches `quantize_int4_mmq_ds128`.
+    /// T0 follow-up: MQ4G256V2-Lloyd (qt=52) QKV prefill on gfx1100/gfx1151.
+    /// F16-WMMA-LUT twin of [`Self::gemm_qkv_mq4g256v2_wmma`]: BT-tile
+    /// selected by the frozen uniform policy, MMQ/iu4 fast paths bypassed.
+    /// Eager-only; other arches fail closed. Kill switch
+    /// `HIPFIRE_LLOYD_F16_GFX11=0` restores the fail-closed refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_qkv_mq4g256v2_wmma_gfx11_lloyd(
+        &mut self,
+        a_q: &GpuTensor,
+        a_k: &GpuTensor,
+        a_v: &GpuTensor,
+        x: &GpuTensor,
+        y_q: &GpuTensor,
+        y_k: &GpuTensor,
+        y_v: &GpuTensor,
+        q_m: usize,
+        k_m: usize,
+        v_m: usize,
+        k: usize,
+        batch_size: usize,
+        luts: [[u32; 8]; 3],
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if k % 256 != 0 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gemm_qkv_mq4g256v2_wmma_gfx11_lloyd: K divisible by 256 required (got {k})"
+                ),
+            ));
+        }
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gemm_qkv_mq4g256v2_wmma_gfx11_lloyd requires gfx1100/gfx1151 (got {})",
+                    self.arch
+                ),
+            ));
+        }
+        if !self.flags.lloyd_f16_gfx11 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_qkv_mq4g256v2_wmma_gfx11_lloyd opted out via HIPFIRE_LLOYD_F16_GFX11=0",
+            ));
+        }
+        if self.replay.is_recording() || self.graphs.capture_mode {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_qkv_mq4g256v2_wmma_gfx11_lloyd: eager-only (no LUT variant under recording/capture)",
+            ));
+        }
+        let tile = if batch_size < 96 {
+            // Below the uniform BT policy range: base-equivalent tiling.
+            1
+        } else {
+            mqv2_prefill_batch_tile(
+                &self.arch,
+                4,
+                MqV2PrefillProjection::Qkv,
+                self.route_rows(batch_size),
+            )
+            .unwrap_or(4)
+        };
+        self.gemm_qkv_mq4g256v2_wmma_gfx1100_bt_lloyd(
+            a_q, a_k, a_v, x, y_q, y_k, y_v, q_m, k_m, v_m, k, batch_size, tile, luts,
+        )
+    }
+
     pub fn gemm_qkv_mq4g256v2_wmma_iu4_prepared(
         &mut self,
         a_q: &GpuTensor,
@@ -35825,6 +36502,124 @@ impl Gpu {
                 b.push_i32(v_m_val);
                 b.push_i32(k_val);
                 b.push_i32(n_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+    /// T0 experiment: MQ4G256V2-Lloyd (qt=52) QKV BT twin for gfx1100.
+    /// Same grid/block/arithmetic as
+    /// [`Self::gemm_qkv_mq4g256v2_wmma_gfx1100_bt`], except the dequant reads
+    /// the centered f16 codebooks (q, k, v; 24 kernel-arg dwords staged to
+    /// LDS) instead of the uniform affine grid. Distinct `_lloyd` symbols so
+    /// the module cannot alias the uniform one. Eager-only throwaway path
+    /// for the T0 differential; not wired into dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_qkv_mq4g256v2_wmma_gfx1100_bt_lloyd(
+        &mut self,
+        a_q: &GpuTensor,
+        a_k: &GpuTensor,
+        a_v: &GpuTensor,
+        x: &GpuTensor,
+        y_q: &GpuTensor,
+        y_k: &GpuTensor,
+        y_v: &GpuTensor,
+        q_m: usize,
+        k_m: usize,
+        v_m: usize,
+        k: usize,
+        batch_size: usize,
+        batch_tile: usize,
+        luts: [[u32; 8]; 3],
+    ) -> HipResult<()> {
+        let func_name = match batch_tile {
+            1 => "gemm_qkv_mq4g256v2_wmma_gfx11_bt1_lloyd",
+            4 => "gemm_qkv_mq4g256v2_wmma_gfx11_bt4_lloyd",
+            12 => "gemm_qkv_mq4g256v2_wmma_gfx11_bt12_lloyd",
+            _ => {
+                return Err(hip_bridge::HipError::new(
+                    1,
+                    "gemm_qkv_mq4g256v2_wmma_gfx1100_bt_lloyd: batch_tile must be 1, 4 or 12",
+                ));
+            }
+        };
+        self.bind_thread()?;
+        const MODULE: &str = "gemm_qkv_mq4g256v2_wmma_gfx11_bt_lloyd";
+        self.ensure_kernel(
+            MODULE,
+            kernels::GEMM_QKV_MQ4G256V2_WMMA_GFX11_BT_LUT_SRC,
+            func_name,
+        )?;
+        let x_f16_ptr = self.ensure_fp16_x(x, batch_size * k)?;
+        let mut aq = a_q.buf.as_ptr();
+        let mut ak = a_k.buf.as_ptr();
+        let mut av = a_v.buf.as_ptr();
+        let mut xp = x_f16_ptr;
+        let mut yq = y_q.buf.as_ptr();
+        let mut yk = y_k.buf.as_ptr();
+        let mut yv = y_v.buf.as_ptr();
+        let mut q_m_val = q_m as i32;
+        let mut k_m_val = k_m as i32;
+        let mut v_m_val = v_m as i32;
+        let mut k_val = k as i32;
+        let mut n_val = batch_size as i32;
+        let mut flat: [[u32; 8]; 3] = luts;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut aq as *mut _ as *mut c_void,
+            &mut ak as *mut _ as *mut c_void,
+            &mut av as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yq as *mut _ as *mut c_void,
+            &mut yk as *mut _ as *mut c_void,
+            &mut yv as *mut _ as *mut c_void,
+            &mut q_m_val as *mut _ as *mut c_void,
+            &mut k_m_val as *mut _ as *mut c_void,
+            &mut v_m_val as *mut _ as *mut c_void,
+            &mut k_val as *mut _ as *mut c_void,
+            &mut n_val as *mut _ as *mut c_void,
+        ];
+        for row in flat.iter_mut() {
+            for d in row.iter_mut() {
+                params.push(d as *mut u32 as *mut c_void);
+            }
+        }
+        let total_m = q_m + k_m + v_m;
+        let row_tiles = (total_m + 15) / 16;
+        let batch_tiles = (batch_size + 16 * batch_tile - 1) / (16 * batch_tile);
+        let bytes = crate::profile::gemv_hfq4g256_bytes(q_m, k)
+            + crate::profile::gemv_hfq4g256_bytes(k_m, k)
+            + crate::profile::gemv_hfq4g256_bytes(v_m, k)
+            + batch_size * k * 2
+            + batch_size * total_m * 4 * 2;
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", func_name, bytes);
+        let result = self.launch_maybe_blob(
+            func_name,
+            [row_tiles as u32, batch_tiles as u32, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(aq);
+                b.push_ptr(ak);
+                b.push_ptr(av);
+                b.push_ptr(xp);
+                b.push_ptr(yq);
+                b.push_ptr(yk);
+                b.push_ptr(yv);
+                b.push_i32(q_m_val);
+                b.push_i32(k_m_val);
+                b.push_i32(v_m_val);
+                b.push_i32(k_val);
+                b.push_i32(n_val);
+                for row in luts.iter() {
+                    for d in row.iter() {
+                        b.push_u32(*d);
+                    }
+                }
                 b
             },
         );
@@ -36265,7 +37060,6 @@ impl Gpu {
     }
     /// MQ4 v2 (qt 44) — gfx1201 FP8-WMMA gate/up prefill candidate, B=12.
     /// Research route, default-off (`HIPFIRE_GFX12_MQ4V2_FP8_GATEUP`).
-    /// The paired-row SiLU-h epilogue is gated by `HIPFIRE_FP8_SILU_H`.
     /// Same positional ABI as the standard fp8 gate/up kernel; in h mode,
     /// `y_gate` receives h and `y_up` is left untouched.
     pub fn gemm_gate_up_hfq4g256_wmma_gfx12_mq4v2_fp8_bt12_prepared(
@@ -36360,16 +37154,10 @@ impl Gpu {
         // ranking so BT8/BT4 keep their exact ranges). Grid ceil-divides
         // batch_tiles and the kernels guard `oc < N`, so any tile covers N%64.
         let silu_h = silu_h_requested;
-        let (func_name, ksrc, bv): (&str, &str, usize) = if silu_h && bf16_h_fp8_enabled() {
+        let (func_name, ksrc, bv): (&str, &str, usize) = if silu_h {
             (
                 "gemm_gate_up_mq4g256v2_wmma_fp8_v2_b128x128_gfx1201_silu_h_bf16",
                 kernels::GEMM_GATE_UP_MQ4G256V2_WMMA_FP8_GFX12_V2_B128X128_SILU_H_BF16_SRC,
-                8,
-            )
-        } else if silu_h {
-            (
-                "gemm_gate_up_mq4g256v2_wmma_fp8_v2_b128x128_gfx1201_silu_h",
-                kernels::GEMM_GATE_UP_MQ4G256V2_WMMA_FP8_GFX12_V2_B128X128_SILU_H_SRC,
                 8,
             )
         } else if symfold {
@@ -36826,7 +37614,7 @@ impl Gpu {
         }
         if !self.replay.is_recording()
             && !self.graphs.capture_mode
-            && matches!(self.arch.as_str(), "gfx1100" | "gfx1151")
+            && self.mq4v2_mmq_prefill_ok()
             && self.prefill_rows_admit(batch_size)
         {
             if self.a8_prefill_active(batch_size, k) {
@@ -36837,7 +37625,7 @@ impl Gpu {
             }
             // iu4-direct MMQ handles partial 128-row tiles; flag off keeps
             // the incumbent full-tile Q8_1 route and odd-batch fallback.
-            if self.flags.iu4_prefill_enabled() {
+            if self.mq4v2_iu4_prefill_ok() {
                 let xq = self.ensure_int4_mmq_x(x, batch_size, k)?;
                 self.gemm_mq4g256v2_mmq_set_prequant_iu4(
                     a_gate, xq, y_gate, gate_m, k, batch_size,
@@ -36862,19 +37650,16 @@ impl Gpu {
                     4, waves, a_gate, a_up, x, y_gate, y_up, gate_m, up_m, k, batch_size,
                 );
             }
-            if let Some(batch_tile) = mqv2_prefill_batch_tile(
-                self.arch.as_str(),
-                4,
-                MqV2PrefillProjection::GateUp,
-                self.route_rows(batch_size),
-            ) {
+            if let Some(batch_tile) =
+                self.mqv2_prefill_tile(4, MqV2PrefillProjection::GateUp, batch_size)
+            {
                 match self.arch.as_str() {
                     "gfx1100" => {
                         return self.gemm_gate_up_mq4g256v2_wmma_gfx1100_bt(
                             a_gate, a_up, x, y_gate, y_up, gate_m, up_m, k, batch_size, batch_tile,
                         );
                     }
-                    "gfx1151" => {
+                    "gfx1151" | "gfx1150" => {
                         return self.gemm_gate_up_mq4g256v2_wmma_gfx1151_bt(
                             a_gate, a_up, x, y_gate, y_up, gate_m, up_m, k, batch_size, batch_tile,
                         );
@@ -36892,7 +37677,14 @@ impl Gpu {
         // Small-N eager HIP: exact-gfx1100 RAW-slab ldsstage default-on via
         // flags.gate_up_ldsstage (HIPFIRE_GATEUP_LDSSTAGE; =0 → historical base),
         // 1<=N<=16, K%512==0. Capture/replay and other shapes keep base block32.
-        let (kname, ksrc, block_x) = if !self.replay.is_recording()
+        // `ldsstage` carries a replay.rs kernarg contract, so a retained tape
+        // records and replays it too. Excluding recording here made the tape a
+        // different computation from eager: measured on gfx1100/MoE, the first
+        // divergence after the residual tier was this gate_up GEMM (eager
+        // `..._ldsstage` block 256, recording base block 32).
+        // Only the multi-slot tape records it (`slots_decode_scope`): a
+        // single-slot retained tape keeps the base kernel and its bytes.
+        let (kname, ksrc, block_x) = if (!self.replay.is_recording() || self.slots_decode_scope)
             && !self.graphs.capture_mode
             && self.arch_caps.is_gfx1100()
             && self.arch == "gfx1100"
@@ -36971,6 +37763,71 @@ impl Gpu {
     }
 
     /// C2 prepared IU4 consumer for gate_up: never launches `quantize_int4_mmq_ds128`.
+    /// T0 follow-up: MQ4G256V2-Lloyd (qt=52) gate/up prefill on gfx1100/gfx1151.
+    /// F16-WMMA-LUT twin of [`Self::gemm_gate_up_mq4g256v2_wmma`]: BT-tile
+    /// selected by the frozen uniform policy, MMQ/iu4 fast paths bypassed.
+    /// Eager-only; other arches fail closed. Kill switch
+    /// `HIPFIRE_LLOYD_F16_GFX11=0` restores the fail-closed refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_gate_up_mq4g256v2_wmma_gfx11_lloyd(
+        &mut self,
+        a_gate: &GpuTensor,
+        a_up: &GpuTensor,
+        x: &GpuTensor,
+        y_gate: &GpuTensor,
+        y_up: &GpuTensor,
+        gate_m: usize,
+        up_m: usize,
+        k: usize,
+        batch_size: usize,
+        gate_lut: [u32; 8],
+        up_lut: [u32; 8],
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if k % 256 != 0 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!("gemm_gate_up_mq4g256v2_wmma_gfx11_lloyd: K divisible by 256 required (got {k})"),
+            ));
+        }
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gemm_gate_up_mq4g256v2_wmma_gfx11_lloyd requires gfx1100/gfx1151 (got {})",
+                    self.arch
+                ),
+            ));
+        }
+        if !self.flags.lloyd_f16_gfx11 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_gate_up_mq4g256v2_wmma_gfx11_lloyd opted out via HIPFIRE_LLOYD_F16_GFX11=0",
+            ));
+        }
+        if self.replay.is_recording() || self.graphs.capture_mode {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_gate_up_mq4g256v2_wmma_gfx11_lloyd: eager-only (no LUT variant under recording/capture)",
+            ));
+        }
+        let tile = if batch_size < 96 {
+            // Below the uniform BT policy range: base-equivalent tiling.
+            1
+        } else {
+            mqv2_prefill_batch_tile(
+                &self.arch,
+                4,
+                MqV2PrefillProjection::GateUp,
+                self.route_rows(batch_size),
+            )
+            .unwrap_or(6)
+        };
+        self.gemm_gate_up_mq4g256v2_wmma_gfx1100_bt_lloyd(
+            a_gate, a_up, x, y_gate, y_up, gate_m, up_m, k, batch_size, tile, gate_lut, up_lut,
+        )
+    }
+
     pub fn gemm_gate_up_mq4g256v2_wmma_iu4_prepared(
         &mut self,
         a_gate: &GpuTensor,
@@ -36989,7 +37846,7 @@ impl Gpu {
         Ok(())
     }
 
-    /// F1-lite prepared IU4 gate/up + SwiGLU (`HIPFIRE_F1LITE=0` opts out):
+    /// F1-lite prepared IU4 gate/up + SwiGLU:
     /// one GEMM v2 launch folds the gate and up rows (address-interleaved at
     /// 16-row granularity, weights untouched) and its epilogue stores
     /// h = silu(gate)*up to `h` (FP32 [N][M]) instead of the two streams.
@@ -37012,7 +37869,7 @@ impl Gpu {
         k: usize,
         batch_size: usize,
     ) -> HipResult<bool> {
-        if gate_m != up_m || hipfire_config::developer_var("HIPFIRE_F1LITE").as_deref() == Ok("0") {
+        if gate_m != up_m {
             return Ok(false);
         }
         if self.arch == "gfx1201" {
@@ -37046,9 +37903,8 @@ impl Gpu {
                 "gemm_mq4g256v2_gate_up_silu_iu4_v2b_gfx11",
             ),
         };
-        // gfx1151: the certified builder twin unless `HIPFIRE_V2B_PM=0`.
         let a4_retile = tile == Iu4V2Tile::V2b
-            && v2b_a4_mode() == Some(A4Mode::Retile)
+            && self.flags.v2b_a4_retile
             && self.a4_epi_admitted(Some(tile), gate_m, up_m, k, batch_size);
         let v2b_pm = match tile {
             Iu4V2Tile::V2b => v2b_pm_entry(kernel_name, 0, gate_m, k).map(|(name, _)| name),
@@ -37131,8 +37987,8 @@ impl Gpu {
     /// A4-fusion admission shared by the `HIPFIRE_V2B_A4_EPI` arms: exact
     /// gfx1151, `gate_m == up_m`, the V2B tile (which already excludes Redline
     /// recording and graph capture), `gate_m % 256 == 0`,
-    /// `batch_size % 128 == 0`, `k % 256 == 0`, and neither `HIPFIRE_F1LITE=0`
-    /// nor `HIPFIRE_V2B_PM=0`. `tile` is `self.iu4_v2_tile(gate_m, k, batch_size)`.
+    /// `batch_size % 128 == 0`, `k % 256 == 0`.
+    /// `tile` is `self.iu4_v2_tile(gate_m, k, batch_size)`.
     fn a4_epi_admitted(
         &self,
         tile: Option<Iu4V2Tile>,
@@ -37147,19 +38003,17 @@ impl Gpu {
             && gate_m % 256 == 0
             && batch_size % 128 == 0
             && k % 256 == 0
-            && hipfire_config::developer_var("HIPFIRE_F1LITE").as_deref() != Ok("0")
-            && hipfire_config::developer_var("HIPFIRE_V2B_PM").as_deref() != Ok("0")
     }
 
-    /// A4-fusion stage 2 (`HIPFIRE_V2B_A4_EPI`, default on; `=0` opts out): the certified
+    /// A4-fusion stage 2 (gfx1151 V2B): the certified
     /// V2B gate/up + SiLU GEMM that also writes the w_down A4 sidecar. The
     /// kernel applies the `fused_silu_hin_rotate_mq_i4_batched` producer to its
     /// own SiLU output and stores the byte-identical 72-byte `block_i4_128`
     /// records (`[M/128][N]`, record `(2*group+half)*N + token`) into the
     /// dedicated `int4_mmq_down_scratch`, so `h` is never written and the
     /// separate hin producer is skipped. `awq` is w_down's `awq_scale`
-    /// (`f32[gate_m]`). Returns `Ok(None)` without launching unless the arm is
-    /// on and the shape is admitted (see [`Self::a4_epi_admitted`]); the
+    /// (`f32[gate_m]`). Returns `Ok(None)` without launching under `retile` or
+    /// unless the shape is admitted (see [`Self::a4_epi_admitted`]); the
     /// caller then runs the unfused path. The returned handle feeds
     /// [`Self::gemm_mq4g256v2_residual_wmma_iu4_down_prepared`].
     #[allow(clippy::too_many_arguments)]
@@ -37174,7 +38028,7 @@ impl Gpu {
         k: usize,
         batch_size: usize,
     ) -> HipResult<Option<crate::scratch::Int4MmqDownPrepared>> {
-        if v2b_a4_mode() != Some(A4Mode::Fused) {
+        if self.flags.v2b_a4_retile {
             return Ok(None);
         }
         let tile = self.iu4_v2_tile(gate_m, k, batch_size);
@@ -37264,14 +38118,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<bool> {
-        if !self.mq4v2_symmetric
-            || hipfire_config::developer_var("HIPFIRE_IU4_SYMFOLD").as_deref() == Ok("0")
-            || m == 0
-            || m % 128 != 0
-            || k == 0
-            || k % 256 != 0
-            || n == 0
-        {
+        if !self.mq4v2_symmetric || m == 0 || m % 128 != 0 || k == 0 || k % 256 != 0 || n == 0 {
             return Ok(false);
         }
         self.bind_thread()?;
@@ -37300,8 +38147,7 @@ impl Gpu {
                 "",
                 if bf16_h_a4_enabled() {
                     "gemm_mq4g256v2_gate_up_silu_mmq_iu4_b1s_bf16"
-                } else if *VERIFY_V64
-                    && n <= VERIFY_V64_MAX_N
+                } else if n <= VERIFY_V64_MAX_N
                     && crate::pm_tune::lookup(
                         &self.arch,
                         crate::pm_tune::GATE_UP_B1S_SYMBOL,
@@ -37326,23 +38172,11 @@ impl Gpu {
                     "gemm_mq4g256v2_gate_up_silu_mmq_iu4_b1"
                 },
             )
-        } else if isa_requested || g12_iu4_v3_enabled() {
+        } else {
             (
                 "gemm_mq4g256v2_residual_mmq_iu4_gfx12_v3",
                 kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_V3_SRC,
                 "gemm_mq4g256v2_gate_up_silu_mmq_iu4_v3",
-            )
-        } else if *DISPATCH_G12_RASTER {
-            (
-                "gemm_mq4g256v2_residual_mmq_iu4_gfx12_symfold_g12r",
-                kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_SYMFOLD_G12R_SRC,
-                "gemm_mq4g256v2_gate_up_silu_mmq_iu4_symfold_g12r",
-            )
-        } else {
-            (
-                "gemm_mq4g256v2_residual_mmq_iu4_gfx12_symfold",
-                kernels::GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_SYMFOLD_SRC,
-                "gemm_mq4g256v2_gate_up_silu_mmq_iu4_symfold",
             )
         };
         if isa {
@@ -37497,6 +38331,110 @@ impl Gpu {
                 b.push_i32(u_m);
                 b.push_i32(k_val);
                 b.push_i32(n_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// T0 experiment: MQ4G256V2-Lloyd (qt=52) gate/up BT twin for gfx1100.
+    /// Same grid/block/arithmetic as
+    /// [`Self::gemm_gate_up_mq4g256v2_wmma_gfx1100_bt`], except the dequant
+    /// reads the centered f16 codebooks (gate + up, 16 kernel-arg dwords
+    /// staged to LDS) instead of the uniform affine grid. Distinct `_lloyd`
+    /// symbols so the module cannot alias the uniform one. Eager-only
+    /// throwaway path for the T0 differential; not wired into dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_gate_up_mq4g256v2_wmma_gfx1100_bt_lloyd(
+        &mut self,
+        a_gate: &GpuTensor,
+        a_up: &GpuTensor,
+        x: &GpuTensor,
+        y_gate: &GpuTensor,
+        y_up: &GpuTensor,
+        gate_m: usize,
+        up_m: usize,
+        k: usize,
+        batch_size: usize,
+        batch_tile: usize,
+        gate_lut: [u32; 8],
+        up_lut: [u32; 8],
+    ) -> HipResult<()> {
+        let func_name = match batch_tile {
+            1 => "gemm_gate_up_mq4g256v2_wmma_gfx11_bt1_lloyd",
+            6 => "gemm_gate_up_mq4g256v2_wmma_gfx11_bt6_lloyd",
+            12 => "gemm_gate_up_mq4g256v2_wmma_gfx11_bt12_lloyd",
+            _ => {
+                return Err(hip_bridge::HipError::new(
+                    1,
+                    "gemm_gate_up_mq4g256v2_wmma_gfx1100_bt_lloyd: batch_tile must be 1, 6 or 12",
+                ));
+            }
+        };
+        self.bind_thread()?;
+        const MODULE: &str = "gemm_gate_up_mq4g256v2_wmma_gfx11_bt_lloyd";
+        self.ensure_kernel(
+            MODULE,
+            kernels::GEMM_GATE_UP_MQ4G256V2_WMMA_GFX11_BT_LUT_SRC,
+            func_name,
+        )?;
+        let x_f16_ptr = self.ensure_fp16_x(x, batch_size * k)?;
+        let mut ag = a_gate.buf.as_ptr();
+        let mut au = a_up.buf.as_ptr();
+        let mut xp = x_f16_ptr;
+        let mut yg = y_gate.buf.as_ptr();
+        let mut yu = y_up.buf.as_ptr();
+        let mut g_m = gate_m as i32;
+        let mut u_m = up_m as i32;
+        let mut k_val = k as i32;
+        let mut n_val = batch_size as i32;
+        let mut gl = gate_lut;
+        let mut ul = up_lut;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut ag as *mut _ as *mut c_void,
+            &mut au as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yg as *mut _ as *mut c_void,
+            &mut yu as *mut _ as *mut c_void,
+            &mut g_m as *mut _ as *mut c_void,
+            &mut u_m as *mut _ as *mut c_void,
+            &mut k_val as *mut _ as *mut c_void,
+            &mut n_val as *mut _ as *mut c_void,
+        ];
+        for d in gl.iter_mut().chain(ul.iter_mut()) {
+            params.push(d as *mut u32 as *mut c_void);
+        }
+        let total_m = gate_m + up_m;
+        let row_tiles = (total_m + 15) / 16;
+        let batch_tiles = (batch_size + 16 * batch_tile - 1) / (16 * batch_tile);
+        let bytes = crate::profile::gemv_hfq4g256_bytes(gate_m, k)
+            + crate::profile::gemv_hfq4g256_bytes(up_m, k)
+            + batch_size * k * 2
+            + batch_size * total_m * 4 * 2;
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", func_name, bytes);
+        let result = self.launch_maybe_blob(
+            func_name,
+            [row_tiles as u32, batch_tiles as u32, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(ag);
+                b.push_ptr(au);
+                b.push_ptr(xp);
+                b.push_ptr(yg);
+                b.push_ptr(yu);
+                b.push_i32(g_m);
+                b.push_i32(u_m);
+                b.push_i32(k_val);
+                b.push_i32(n_val);
+                for d in gate_lut.iter().chain(up_lut.iter()) {
+                    b.push_u32(*d);
+                }
                 b
             },
         );
@@ -38777,7 +39715,7 @@ impl Gpu {
         }
         if !self.replay.is_recording()
             && !self.graphs.capture_mode
-            && matches!(self.arch.as_str(), "gfx1100" | "gfx1151")
+            && self.mq4v2_mmq_prefill_ok()
             && self.prefill_rows_admit(batch_size)
         {
             if self.a8_prefill_active(batch_size, k) {
@@ -38786,7 +39724,7 @@ impl Gpu {
             }
             // iu4-direct MMQ handles partial 128-row tiles; flag off keeps
             // the incumbent full-tile Q8_1 route and odd-batch fallback.
-            if self.flags.iu4_prefill_enabled() {
+            if self.mq4v2_iu4_prefill_ok() {
                 let xq = self.ensure_int4_mmq_x(x, batch_size, k)?;
                 self.gemm_mq4g256v2_mmq_add_prequant_iu4(a_raw, xq, y, m, k, batch_size)?;
                 return Ok(());
@@ -38802,35 +39740,42 @@ impl Gpu {
         // atomics), launches via launch_maybe_blob (blob ABI recorded under
         // capture), and its symbols carry the replay.rs kernarg contract, so
         // verify-graph capture bakes ks4_lds and every replayed cycle keeps
-        // the win. Only Redline tape recording keeps the base contract.
-        // Kill switch: HIPFIRE_RESIDUAL_KSPLIT_OFF=1 disables BOTH the ksplit
-        // and ldsstage kernels (flags.residual_ksplit_off) and restores the
-        // base oracle. The ldsstage kernel (gfx1100 port of the gfx12
+        // the win. Redline tape recording takes `ldsstage` too (its contract
+        // is registered); only `ksplit_lds`, which has none, keeps the base.
+        // The ldsstage kernel (gfx1100 port of the gfx12
         // ldsstage design) is default-on for exact gfx1100
         // (flags.residual_ldsstage) wherever K % 512 == 0; set
         // HIPFIRE_RESIDUAL_LDSSTAGE=0 to restore the split-K table path.
-        if !self.replay.is_recording()
-            && !self.flags.residual_ksplit_off
+        // Recording takes the tiers only inside the multi-slot layer body
+        // (`slots_decode_scope`); a single-slot retained tape keeps the base.
+        if (!self.replay.is_recording() || self.slots_decode_scope)
             && self.arch_caps.is_gfx1100()
             && self.arch == "gfx1100"
             && batch_size <= 16
         {
-            match Self::residual_verify_tier(
-                self.flags.residual_ksplit_off,
-                self.flags.residual_ldsstage,
-                k,
-            ) {
+            match Self::residual_verify_tier(self.flags.residual_ldsstage, k) {
+                // `ldsstage` is deterministic, launches through
+                // `launch_maybe_blob`, and carries a replay.rs kernarg
+                // contract, so a retained tape can record and replay it. It
+                // MUST: an eager step on this shape selects it, so recording
+                // the base kernel instead made the tape a different
+                // computation from eager. Measured on gfx1100/MoE: the first
+                // decode-step residual GEMM at launch 2229 was
+                // `..._ldsstage` block 256 eagerly and base block 32 under
+                // recording, and the two greedy texts parted at a near-tie.
                 ResidualVerifyTier::LdsStage => {
                     return self.gemm_mq4g256v2_residual_wmma_gfx1100_ldsstage(
                         a_raw, x, y, m, k, batch_size,
                     );
                 }
-                ResidualVerifyTier::Ksplit { kw } => {
+                // `ksplit_lds` has no replay.rs kernarg contract yet, so a
+                // retained tape keeps the base kernel for that tier.
+                ResidualVerifyTier::Ksplit { kw } if !self.replay.is_recording() => {
                     return self.gemm_mq4g256v2_residual_wmma_gfx1100_ksplit_lds(
                         a_raw, x, y, m, k, batch_size, kw,
                     );
                 }
-                ResidualVerifyTier::Base => {}
+                ResidualVerifyTier::Ksplit { .. } | ResidualVerifyTier::Base => {}
             }
         }
         // Capture/replay keep the fixed historical base launch contract.
@@ -38844,19 +39789,16 @@ impl Gpu {
                 return self
                     .gemm_mqv2_residual_wmma_gfx11_mw_lds(4, waves, a_raw, x, y, m, k, batch_size);
             }
-            if let Some(batch_tile) = mqv2_prefill_batch_tile(
-                self.arch.as_str(),
-                4,
-                MqV2PrefillProjection::Residual,
-                self.route_rows(batch_size),
-            ) {
+            if let Some(batch_tile) =
+                self.mqv2_prefill_tile(4, MqV2PrefillProjection::Residual, batch_size)
+            {
                 match self.arch.as_str() {
                     "gfx1100" => {
                         return self.gemm_mq4g256v2_residual_wmma_gfx1100_bt(
                             a_raw, x, y, m, k, batch_size, batch_tile,
                         );
                     }
-                    "gfx1151" => {
+                    "gfx1151" | "gfx1150" => {
                         return self.gemm_mq4g256v2_residual_wmma_gfx1151_bt(
                             a_raw, x, y, m, k, batch_size, batch_tile,
                         );
@@ -38869,6 +39811,20 @@ impl Gpu {
             return self
                 .gemm_mq4g256v2_residual_wmma_gfx1151_xlds(a_raw, x, y, m, k, batch_size, false);
         }
+        self.gemm_mq4g256v2_residual_wmma_base(a_raw, x, y, m, k, batch_size)
+    }
+
+    /// The historical base launch of [`Gpu::gemm_mq4g256v2_residual_wmma`] (one wave32 per
+    /// 16x16 tile), with no tier choice: the reference arm of the gfx1100 residual harnesses.
+    pub fn gemm_mq4g256v2_residual_wmma_base(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         let kname = "gemm_mq4g256v2_residual_wmma";
         let ksrc = kernels::GEMM_MQ4G256V2_RESIDUAL_WMMA_SRC;
@@ -38916,10 +39872,50 @@ impl Gpu {
         result
     }
 
+    /// Policy tile for one MQ V2 prefill projection on this launch.
+    ///
+    /// Thin wrapper over [`mqv2_prefill_batch_tile`]: the table is keyed by
+    /// arch string, and this closes the gfx1150 qt44 row when
+    /// `HIPFIRE_MQ4V2_GFX1150_BT=0` so the dispatchers fall through to the
+    /// base WMMA kernel instead.
+    fn mqv2_prefill_tile(
+        &self,
+        bits: u8,
+        projection: MqV2PrefillProjection,
+        batch_size: usize,
+    ) -> Option<usize> {
+        if self.arch == "gfx1150" && !self.flags.mq4v2_gfx1150_bt {
+            return None;
+        }
+        mqv2_prefill_batch_tile(
+            self.arch.as_str(),
+            bits,
+            projection,
+            self.route_rows(batch_size),
+        )
+    }
+
+    /// Whether this launch may enter the MQ4V2 (qt44) W4A4 MMQ prefill
+    /// block. gfx1100/gfx1151 are the certified incumbents (they may also
+    /// enter for the A8 arm). Exact gfx1150 joins behind the resolved
+    /// [`FeatureFlags::iu4_prefill_enabled`] (the project-wide `kernel.iu4_prefill`
+    /// opt-out and `HIPFIRE_MQ4V2_GFX1150_IU4` must both allow it): the block's
+    /// non-IU4 fallback is the Q8_1 MMQ arm, which is NOT the gfx1150 incumbent
+    /// route, so a flag-off gfx1150 must stay outside the block entirely.
+    pub(crate) fn mq4v2_mmq_prefill_ok(&self) -> bool {
+        matches!(self.arch.as_str(), "gfx1100" | "gfx1151")
+            || (self.arch == "gfx1150" && self.flags.iu4_prefill_enabled())
+    }
+
+    /// IU4 (W4A4) arm of the MQ4V2 MMQ prefill block.
+    pub(crate) fn mq4v2_iu4_prefill_ok(&self) -> bool {
+        self.flags.iu4_prefill_enabled()
+    }
+
     /// Exact-gfx1151 small-batch 4-bit G256 WMMA route (`*_gfx1151_xlds`, MQ4V2 and
     /// HFQ4G256/MQ4G256 v1): 1..=16 rows,
     /// K % 256 == 0, eager or HipGraph capture; Redline replay recording keeps the
-    /// base contract. `HIPFIRE_GFX1151_XLDS=0` restores the base kernels.
+    /// base contract. Exact gfx1151 only.
     pub(crate) fn gfx1151_xlds_active(&self, batch_size: usize, k: usize) -> bool {
         self.flags.gfx1151_xlds
             && self.arch_caps.is_gfx1151()
@@ -38932,7 +39928,7 @@ impl Gpu {
 
     /// Shared exact-gfx1151 / shape precondition of the `*_gfx1151_xlds` launchers.
     fn gfx1151_xlds_check(&self, what: &str, batch_size: usize, k: usize) -> HipResult<()> {
-        if !(self.arch_caps.is_gfx1151() && self.arch == "gfx1151") {
+        if !self.arch_caps.is_gfx1151() {
             return Err(hip_bridge::HipError::new(
                 1,
                 &format!("{what}: exact gfx1151 only"),
@@ -38953,6 +39949,67 @@ impl Gpu {
     /// to `gemm_gate_up_mq4g256v2_wmma`); same per-output WMMA chain and epilogue;
     /// grid `[ceil((gate_m+up_m)/64), ceil(N/16), 1]`, block `[128, 1, 1]`,
     /// 4 waves x 16 rows per block with the X slab staged in LDS.
+    /// T0 follow-up: MQ4G256V2-Lloyd (qt=52) residual prefill on gfx1100/gfx1151.
+    /// F16-WMMA-LUT twin of [`Self::gemm_mq4g256v2_residual_wmma`]: BT-tile
+    /// selected by the frozen uniform policy, MMQ/iu4/verify/MW fast paths
+    /// bypassed (integer MMQ cannot consume a float codebook). Eager-only;
+    /// other arches fail closed. Kill switch `HIPFIRE_LLOYD_F16_GFX11=0`
+    /// restores the fail-closed refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_mq4g256v2_residual_wmma_gfx11_lloyd(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+        lut: [u32; 8],
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if k % 256 != 0 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!("gemm_mq4g256v2_residual_wmma_gfx11_lloyd: K divisible by 256 required (got {k})"),
+            ));
+        }
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "gemm_mq4g256v2_residual_wmma_gfx11_lloyd requires gfx1100/gfx1151 (got {})",
+                    self.arch
+                ),
+            ));
+        }
+        if !self.flags.lloyd_f16_gfx11 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_mq4g256v2_residual_wmma_gfx11_lloyd opted out via HIPFIRE_LLOYD_F16_GFX11=0",
+            ));
+        }
+        if self.replay.is_recording() || self.graphs.capture_mode {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_mq4g256v2_residual_wmma_gfx11_lloyd: eager-only (no LUT variant under recording/capture)",
+            ));
+        }
+        let tile = if batch_size < 96 {
+            // Below the uniform BT policy range: base-equivalent tiling
+            // (max parallelism, no masking waste beyond one partial tile).
+            1
+        } else {
+            mqv2_prefill_batch_tile(
+                &self.arch,
+                4,
+                MqV2PrefillProjection::Residual,
+                self.route_rows(batch_size),
+            )
+            .unwrap_or(4)
+        };
+        self.gemm_mq4g256v2_residual_wmma_gfx1100_bt_lloyd(a_raw, x, y, m, k, batch_size, tile, lut)
+    }
+
     pub fn gemm_gate_up_mq4g256v2_wmma_gfx1151_xlds(
         &mut self,
         a_gate: &GpuTensor,
@@ -39415,6 +40472,111 @@ impl Gpu {
         result
     }
 
+    /// T0 experiment: MQ4G256V2-Lloyd (qt=52) residual BT twin for gfx1100.
+    /// Same grid/block/arithmetic as
+    /// [`Self::gemm_mq4g256v2_residual_wmma_gfx1100_bt`], except the dequant
+    /// reads the centered f16 codebook (`lut`, 8 kernel-arg dwords staged to
+    /// LDS) instead of the uniform affine grid. Distinct `_lloyd` symbols so
+    /// the module cannot alias the uniform one. Eager-only throwaway path for
+    /// the T0 differential; not wired into dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_mq4g256v2_residual_wmma_gfx1100_bt_lloyd(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+        batch_tile: usize,
+        lut: [u32; 8],
+    ) -> HipResult<()> {
+        let func_name = match batch_tile {
+            1 => "gemm_mq4g256v2_residual_wmma_gfx11_bt1_lloyd",
+            4 => "gemm_mq4g256v2_residual_wmma_gfx11_bt4_lloyd",
+            6 => "gemm_mq4g256v2_residual_wmma_gfx11_bt6_lloyd",
+            8 => "gemm_mq4g256v2_residual_wmma_gfx11_bt8_lloyd",
+            _ => {
+                return Err(hip_bridge::HipError::new(
+                    1,
+                    "gemm_mq4g256v2_residual_wmma_gfx1100_bt_lloyd: batch_tile must be 1,4,6,8",
+                ));
+            }
+        };
+        self.bind_thread()?;
+        const MODULE: &str = "gemm_mq4g256v2_residual_wmma_gfx11_bt_lloyd";
+        self.ensure_kernel(
+            MODULE,
+            kernels::GEMM_MQ4G256V2_RESIDUAL_WMMA_GFX11_BT_LUT_SRC,
+            func_name,
+        )?;
+        let x_f16_ptr = self.ensure_fp16_x(x, batch_size * k)?;
+        let mut a_ptr = a_raw.buf.as_ptr();
+        let mut x_ptr = x_f16_ptr;
+        let mut y_ptr = y.buf.as_ptr();
+        let mut m_val = m as i32;
+        let mut k_val = k as i32;
+        let mut bs_val = batch_size as i32;
+        let mut l0 = lut[0];
+        let mut l1 = lut[1];
+        let mut l2 = lut[2];
+        let mut l3 = lut[3];
+        let mut l4 = lut[4];
+        let mut l5 = lut[5];
+        let mut l6 = lut[6];
+        let mut l7 = lut[7];
+        let mut params: Vec<*mut c_void> = vec![
+            &mut a_ptr as *mut _ as *mut c_void,
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut y_ptr as *mut _ as *mut c_void,
+            &mut m_val as *mut _ as *mut c_void,
+            &mut k_val as *mut _ as *mut c_void,
+            &mut bs_val as *mut _ as *mut c_void,
+            &mut l0 as *mut _ as *mut c_void,
+            &mut l1 as *mut _ as *mut c_void,
+            &mut l2 as *mut _ as *mut c_void,
+            &mut l3 as *mut _ as *mut c_void,
+            &mut l4 as *mut _ as *mut c_void,
+            &mut l5 as *mut _ as *mut c_void,
+            &mut l6 as *mut _ as *mut c_void,
+            &mut l7 as *mut _ as *mut c_void,
+        ];
+        let row_tiles = (m + 15) / 16;
+        let batch_tiles = (batch_size + 16 * batch_tile - 1) / (16 * batch_tile);
+        let bytes =
+            crate::profile::gemv_hfq4g256_bytes(m, k) + batch_size * k * 2 + batch_size * m * 4 * 2;
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", func_name, bytes);
+        let result = self.launch_maybe_blob(
+            func_name,
+            [row_tiles as u32, batch_tiles as u32, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(a_ptr);
+                b.push_ptr(x_ptr);
+                b.push_ptr(y_ptr);
+                b.push_i32(m_val);
+                b.push_i32(k_val);
+                b.push_i32(bs_val);
+                b.push_u32(l0);
+                b.push_u32(l1);
+                b.push_u32(l2);
+                b.push_u32(l3);
+                b.push_u32(l4);
+                b.push_u32(l5);
+                b.push_u32(l6);
+                b.push_u32(l7);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// Split-K width for the exact-gfx1100 DFlash verify tier (N<=16).
     ///
     /// Returns None when split-K cannot run (K not a multiple of 256 or no
@@ -39436,22 +40598,15 @@ impl Gpu {
     }
 
     /// Shared verify-tier pick for the exact-gfx1100 residual entries (see
-    /// `ResidualVerifyTier`): kill switch dominates both tiers, default-on
-    /// ldsstage next, split-K table next, base fallback. Both the F32 entry
-    /// above and the F16 entry route through here.
+    /// `ResidualVerifyTier`): ldsstage first, split-K table next, base fallback.
+    /// Both the F32 entry above and the F16 entry route through here.
     #[inline]
-    pub(crate) fn residual_verify_tier(
-        ksplit_off: bool,
-        ldsstage: bool,
-        k: usize,
-    ) -> ResidualVerifyTier {
-        if !ksplit_off && ldsstage && k > 0 && k % 512 == 0 {
+    pub(crate) fn residual_verify_tier(ldsstage: bool, k: usize) -> ResidualVerifyTier {
+        if ldsstage && k > 0 && k % 512 == 0 {
             return ResidualVerifyTier::LdsStage;
         }
-        if !ksplit_off {
-            if let Some(kw) = Self::residual_ksplit_kw(k) {
-                return ResidualVerifyTier::Ksplit { kw };
-            }
+        if let Some(kw) = Self::residual_ksplit_kw(k) {
+            return ResidualVerifyTier::Ksplit { kw };
         }
         ResidualVerifyTier::Base
     }
@@ -39484,7 +40639,7 @@ impl Gpu {
                 ),
             ));
         }
-        if !(self.arch_caps.is_gfx1100() && self.arch == "gfx1100") {
+        if !self.arch_caps.is_gfx1100() {
             return Err(hip_bridge::HipError::new(
                 1,
                 &format!(
@@ -39597,7 +40752,7 @@ impl Gpu {
             }
             return self.gemm_mq4g256v2_residual_wmma(a_raw, x, y, m, k, batch_size);
         }
-        if !(self.arch_caps.is_gfx1100() && self.arch == "gfx1100") {
+        if !self.arch_caps.is_gfx1100() {
             return Err(hip_bridge::HipError::new(
                 1,
                 &format!(
@@ -40403,7 +41558,23 @@ impl Gpu {
             ));
         }
         let func_name = "fused_qkvza_mq4g256v2_lloyd";
-        self.ensure_kernel(func_name, kernels::FUSED_QKVZA_MQ4G256V2_LUT_SRC, func_name)?;
+        // D4: exact-gfx1100 takes the LUT-hoist twin (R-hoist_x32 schedule);
+        // other arches keep the generic LUT body. Same ABI, same arithmetic.
+        let (module, src, symbol) = if self.arch == "gfx1100" {
+            (
+                "fused_qkvza_mq4g256v2_lloyd_hoist_x32_gfx1100",
+                kernels::FUSED_QKVZA_MQ4G256V2_LUT_HOIST_X32_GFX1100_SRC,
+                "fused_qkvza_mq4g256v2_lloyd_hoist_x32_gfx1100",
+            )
+        } else {
+            (
+                "fused_qkvza_mq4g256v2_lloyd",
+                kernels::FUSED_QKVZA_MQ4G256V2_LUT_SRC,
+                "fused_qkvza_mq4g256v2_lloyd",
+            )
+        };
+        self.ensure_kernel(module, src, symbol)?;
+        let func_name = symbol;
         let aq = a_qkv.buf.as_ptr();
         let az = a_z.buf.as_ptr();
         let ab = a_beta.buf.as_ptr();
@@ -40671,6 +41842,8 @@ impl Gpu {
     ) -> HipResult<()> {
         if self.q8x_verify_active(k, batch_size) {
             // Opt-in exact-gfx1100 int8 small-batch verify GEMV (`gemv_q8x.rs`).
+            // Inactive under recording/capture, so the retained tape below
+            // keeps its own body.
             return self.gemm_mq4g256v2_q8x(
                 &[(a_gate, y_gate, gate_m), (a_up, y_up, up_m)],
                 x,
@@ -40678,6 +41851,29 @@ impl Gpu {
                 batch_size,
                 false,
             );
+        }
+        // Decode-width rows: the WMMA tile is 16 and `ensure_fp16_x` launches
+        // `convert_f32_to_f16`. A 4-slot retained tape was paying that convert
+        // plus an empty 12-row tile every MoE layer. The x-batch GEMV reads
+        // each weight row once for up to four activations and writes Y
+        // outright, matching the slots QKV path. gfx1100 only: the retained
+        // slots tape this route exists for is gfx1100, and the GEMV's f32-x
+        // arithmetic differs from the WMMA arms below, so gfx1151/gfx1201
+        // keep the incumbent kernels and their byte identity.
+        if self.slots_decode_scope
+            && self.arch_caps.is_gfx1100()
+            && (1..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&batch_size)
+            && k.is_multiple_of(256)
+        {
+            if batch_size == 1 {
+                let x1 = x.sub_offset(0, k);
+                let g1 = y_gate.sub_offset(0, gate_m);
+                let u1 = y_up.sub_offset(0, up_m);
+                self.gemv_mq4g256v2(a_gate, &x1, &g1, gate_m, k)?;
+                return self.gemv_mq4g256v2(a_up, &x1, &u1, up_m, k);
+            }
+            self.gemv_mq4g256v2_xbatch(a_gate, x, y_gate, gate_m, k, batch_size)?;
+            return self.gemv_mq4g256v2_xbatch(a_up, x, y_up, up_m, k, batch_size);
         }
         if self.arch_caps.has_wmma_w32_gfx12() {
             return self.gemm_gate_up_hfq4g256_wmma_gfx12_mq4v2(
@@ -40706,7 +41902,33 @@ impl Gpu {
     ) -> HipResult<()> {
         if self.q8x_verify_active(k, batch_size) {
             // Opt-in exact-gfx1100 int8 small-batch verify GEMV (`gemv_q8x.rs`).
+            // Inactive under recording/capture, so the decode arms below keep
+            // the retained tape's body.
             return self.gemm_mq4g256v2_q8x(&[(a_raw, y, m)], x, k, batch_size, true);
+        }
+        match crate::prefill_invariant::few_row_mq4v2_route(
+            &self.arch,
+            batch_size,
+            k,
+            self.slots_decode_scope,
+        ) {
+            crate::prefill_invariant::FewRowMq4v2Route::ResidualGemv => {
+                // One row stays on the arch residual GEMV, including the
+                // gfx1100 M=2048 K=4096 noscratch kernel. The 4-wide x-batch
+                // body keeps four accumulator sets at B=1 and misses that
+                // specialization. Exact gfx1100: see `few_row_mq4v2_route`.
+                let x1 = x.sub_offset(0, k);
+                let y1 = y.sub_offset(0, m);
+                return self.gemv_hfq4g256_residual_mq4v2(a_raw, &x1, &y1, m, k);
+            }
+            crate::prefill_invariant::FewRowMq4v2Route::XBatchGemv => {
+                // Several decode rows: one weight pass per four activations.
+                // Both write Y in place, so a retained tape has no host
+                // memset. Exact gfx1100 only — gfx1151/gfx1201 keep the WMMA
+                // residual and its bytes.
+                return self.gemv_mq4g256v2_xbatch_residual(a_raw, x, y, m, k, batch_size);
+            }
+            crate::prefill_invariant::FewRowMq4v2Route::Incumbent => {}
         }
         if self.arch_caps.has_wmma_w32_gfx12() {
             return self.gemm_hfq4g256_residual_wmma_gfx12_mq4v2(a_raw, x, y, m, k, batch_size);
@@ -40737,17 +41959,40 @@ impl Gpu {
         batch_size: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        if crate::prefill_invariant::few_row_mq4v2_plain_route(
+            &self.arch,
+            batch_size,
+            k,
+            self.slots_decode_scope,
+        ) {
+            // Decode-width rows are per-row GEMV arithmetic too, and they
+            // write Y outright, so the retained tape has no host memset. Exact
+            // gfx1100: gfx1151/gfx1201 keep the zeroing + WMMA arm below and
+            // their byte identity (`few_row_mq4v2_plain_route`).
+            if batch_size == 1 {
+                // One row is the AR singleton and the MQ4V2 GEMV writes Y
+                // outright, so it needs neither the residual pairing nor the Y
+                // zeroing. That zeroing is a host `hipMemset`, and host work
+                // inside a forward body is state a retained PM4 tape cannot
+                // replay (`effect-incomplete capture`) — the slots MoE body hit
+                // it three times per layer. `layer_ops::project_rotated`
+                // already keeps the GEMV for exactly this case; applying the
+                // same rule here is what makes it unbypassable for key-routed
+                // callers.
+                return self.gemv_mq4g256v2(a_raw, x, y, m, k);
+            }
+            // gfx1100 has no rows_x4 PM image, so that helper fell through to
+            // one singleton GEMV per row (four weight passes). The x-batch
+            // GEMV is the same accumulator with each weight row decoded once
+            // for up to four activations — the slots QKV path already uses it.
+            return self.gemv_mq4g256v2_xbatch(a_raw, x, y, m, k, batch_size);
+        }
         if self.arch_caps.has_wmma() {
             // Plain GEMM semantics: Y = W·X . The V2 WMMA kernels are
             // residual (Y += W·X), so zero Y first on the active stream,
             // invalidate the fp16-X cache, then dispatch arch-aware.
             self.scratch.fp16_x_source_ptr = std::ptr::null_mut();
-            match self.active_stream.as_ref() {
-                Some(stream) => self
-                    .hip
-                    .memset_async(&y.buf, 0, batch_size * m * 4, stream)?,
-                None => self.hip.memset(&y.buf, 0, batch_size * m * 4)?,
-            }
+            self.zero_f32_rows(y, m, batch_size)?;
             return self.gemm_hfq4g256_residual_mq4v2(a_raw, x, y, m, k, batch_size);
         }
         self.gemm_mq4g256v2_xbatch(a_raw, x, y, m, k, batch_size, false)
@@ -40846,10 +42091,8 @@ impl Gpu {
     /// the incumbent consumer route ([`Self::mq4g256v2_shared_iu4_supported`]:
     /// exact gfx1201 WMMA, IU4 prefill, no FP8/A8 precedence, eager, `k % 256 ==
     /// 0`, `rows >= 64`) with the symmetric fold the V3 module implements
-    /// (`mq4v2_symmetric`, `HIPFIRE_IU4_SYMFOLD` not `0`, and the V3 module
-    /// selected: `HIPFIRE_G12_IU4_ISA` or `HIPFIRE_G12_IU4_V3`, the same
-    /// predicate the incumbent launcher uses to pick V3 over the legacy
-    /// symfold modules). The V3 entry handles every `m`, so `m` is only
+    /// (`mq4v2_symmetric`; asymmetric weights take the g12r module, which has
+    /// no gate epilogue). The V3 entry handles every `m`, so `m` is only
     /// required nonzero.
     pub fn mq4g256v2_shared_down_sigmoid_epi_supported(
         &self,
@@ -40857,11 +42100,7 @@ impl Gpu {
         k: usize,
         rows: usize,
     ) -> bool {
-        m > 0
-            && self.mq4g256v2_shared_iu4_supported(k, rows)
-            && self.mq4v2_symmetric
-            && *DISPATCH_IU4_SYMFOLD
-            && (self.flags.g12_iu4_isa || g12_iu4_v3_enabled())
+        m > 0 && self.mq4g256v2_shared_iu4_supported(k, rows) && self.mq4v2_symmetric
     }
 
     /// Shared-expert down GEMM with the gated residual add fused into its
@@ -41043,6 +42282,100 @@ impl Gpu {
         self.gemm_mq4g256v2_xbatch(a_raw, x, y, m, k, batch_size, false)
     }
 
+    /// Residual `Y += W·X` sibling of [`Self::gemv_mq4g256v2_xbatch`].
+    /// Same per-row accumulation as the singleton GEMV, weights read once
+    /// per chunk of four rows, and Y is updated in place so a retained tape
+    /// does not need a host memset.
+    pub fn gemv_mq4g256v2_xbatch_residual(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.gemm_mq4g256v2_xbatch(a_raw, x, y, m, k, batch_size, true)
+    }
+
+    /// Shared-expert down fuse: `y[b] += sigmoid(c[b]) * (W · x[b])`.
+    /// Weights are decoded once per chunk of four rows. `c` is `[batch]`
+    /// pre-sigmoid logits. A single decode row on gfx1100/gfx1201 with the
+    /// K=512 shared-down shape keeps the specialized k512 singleton.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_mq4g256v2_xbatch_residual_sigmoid(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        c: &GpuTensor,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        const FUNC: &str = "gemv_mq4g256v2_xbatch_residual_sigmoid";
+        const XBATCH_MAX: usize = 4;
+        if batch_size == 0 {
+            return Ok(());
+        }
+        if !k.is_multiple_of(256) {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemv_mq4g256v2_xbatch_residual_sigmoid: requires K%256==0",
+            ));
+        }
+        if batch_size == 1
+            && m == 2_048
+            && k == 512
+            && (self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1201())
+        {
+            let x1 = x.sub_offset(0, k);
+            let y1 = y.sub_offset(0, m);
+            let c1 = c.sub_offset(0, 1);
+            return self.gemv_mq4g256v2_residual_sigmoid_scaled_k512(a_raw, &x1, &y1, &c1, m, k);
+        }
+        self.bind_thread()?;
+        self.ensure_kernel(
+            FUNC,
+            kernels::GEMV_MQ4G256V2_XBATCH_RESIDUAL_SIGMOID_SRC,
+            FUNC,
+        )?;
+        let a_ptr = a_raw.buf.as_ptr();
+        let m_val = m as i32;
+        let k_val = k as i32;
+        for start in (0..batch_size).step_by(XBATCH_MAX) {
+            let rows = XBATCH_MAX.min(batch_size - start);
+            let x_rows = x.sub_offset(start * k, rows * k);
+            let y_rows = y.sub_offset(start * m, rows * m);
+            let c_rows = c.sub_offset(start, rows);
+            let x_ptr = x_rows.buf.as_ptr();
+            let y_ptr = y_rows.buf.as_ptr();
+            let c_ptr = c_rows.buf.as_ptr();
+            let b_val = rows as i32;
+            let mut params: Vec<*mut c_void> = vec![
+                &a_ptr as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &y_ptr as *const _ as *mut c_void,
+                &c_ptr as *const _ as *mut c_void,
+                &m_val as *const _ as *mut c_void,
+                &k_val as *const _ as *mut c_void,
+                &b_val as *const _ as *mut c_void,
+            ];
+            self.launch_maybe_blob(FUNC, [m as u32, 1, 1], [32, 1, 1], 0, &mut params, || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(a_ptr);
+                b.push_ptr(x_ptr);
+                b.push_ptr(y_ptr);
+                b.push_ptr(c_ptr);
+                b.push_i32(m_val);
+                b.push_i32(k_val);
+                b.push_i32(b_val);
+                b
+            })?;
+        }
+        Ok(())
+    }
+
     /// Plain `Y = W·X` over `batch_size` rows of an MQ2G256V2 weight with the
     /// x-batched scalar GEMV (chunks of 8 on the gfx1201 PeaceMaker module, 4 on
     /// hipcc): each row is byte-identical to the singleton `gemv_mq2g256v2` on
@@ -41077,15 +42410,8 @@ impl Gpu {
             }
             return Ok(());
         }
-        let pm = self.mq2_xbatch_pm_active(m, k);
+        let pm = self.mq2_xbatch_pm_covers(m, k);
         self.gemv_mq2g256v2_xbatch_with(a_raw, x, y, m, k, batch_size, pm)
-    }
-
-    /// Whether [`Self::gemv_mq2g256v2_xbatch`] runs the gfx1201 PeaceMaker
-    /// module for this shape: `HIPFIRE_QWEN4_MTP_DRAFT_HEAD_PM` on and
-    /// [`Self::mq2_xbatch_pm_covers`].
-    pub fn mq2_xbatch_pm_active(&self, m: usize, k: usize) -> bool {
-        *MQ2_XBATCH_PM && self.mq2_xbatch_pm_covers(m, k)
     }
 
     /// Whether the gfx1201 PeaceMaker x-batched MQ2 module covers this shape:
@@ -41478,15 +42804,7 @@ impl Gpu {
         if self.replay.is_recording() || self.graphs.capture_mode {
             return Ok(false);
         }
-        if let Some(route) = mq6_resid_gfx1100_route(
-            self.arch.as_str(),
-            bits,
-            batch_size,
-            m,
-            k,
-            self.flags.mq6_resid_port_gfx1100_enabled(),
-            *MQ6_RESID_PM_GFX1100,
-        ) {
+        if let Some(route) = mq6_resid_gfx1100_route(self.arch.as_str(), bits, batch_size, m, k) {
             match route {
                 Mq6ResidGfx1100Route::Port(geom) => {
                     self.gemm_mq6_residual_port_gfx1100(geom, a_raw, x, y, m, k, batch_size)?;
@@ -41928,24 +43246,14 @@ impl Gpu {
         x_f16: Option<*mut c_void>,
     ) -> HipResult<()> {
         self.mqv2_wmma_gfx11_bt_pm(
-            bits,
-            batch_tile,
-            a_raw,
-            x,
-            y,
-            m,
-            k,
-            batch_size,
-            overwrite,
-            x_f16,
-            *QWEN4_MQ6_X4_PM,
+            bits, batch_tile, a_raw, x, y, m, k, batch_size, overwrite, x_f16, true,
         )
     }
 
     /// `overwrite` (`Y = W·X`, MQ6 BT8 X-LDS) equals zeroing Y and
     /// then accumulating, in one launch.
     /// `pm` runs the gfx1201 MQ6 F32 overwrite GEMM from the builder module
-    /// (`HIPFIRE_QWEN4_MQ6_X4_PM`): same arguments and output bytes, 256-token grid.
+    /// same arguments and output bytes, 256-token grid.
     #[allow(clippy::too_many_arguments)]
     fn mqv2_wmma_gfx11_bt_pm(
         &mut self,
@@ -42010,7 +43318,7 @@ impl Gpu {
         } else {
             Mq6X4Kind::Plain
         };
-        // gfx1151 PM (F32 and BF16 output, M/N from the selective thresholds, flag on):
+        // gfx1151 PM (F32 and BF16 output, M/N from the selective thresholds):
         // the 128-row `_w8` entry of the certified builder module replaces the hipcc entry
         // and the U3 twin; everything smaller keeps U3 / hipcc.
         let pm1151 = xlds && overwrite && self.mq6_x4_pm_gfx1151(pm, m, batch_size);
@@ -44504,7 +45812,7 @@ impl Gpu {
         // 512 x 2560 0.31 -> 0.21 ms).  Below that wave count (M = 48) or
         // below 1024 tokens the exact-divisor order stays.
         let bt12_waves = m.div_ceil(16) * batch_size.div_ceil(192);
-        let bt_b = if *GATE_UP_BT && batch_size >= 1024 && bt12_waves >= 256 {
+        let bt_b = if self.flags.gate_up_bt && batch_size >= 1024 && bt12_waves >= 256 {
             12
         } else {
             self.ordinary_bt_tile(batch_size)
@@ -44721,7 +46029,7 @@ impl Gpu {
             .unwrap_or(self.qwen4_scope && self.arch.as_str() == "gfx1151")
     }
 
-    /// gfx1151 selective PM route (`HIPFIRE_QWEN4_MQ6_X4_PM`, `pm`): an MQ6 X-LDS overwrite
+    /// gfx1151 selective PM route (`pm`): an MQ6 X-LDS overwrite
     /// launch of `m` rows (regions: summed rows) and `n` tokens runs from the certified
     /// builder module `qwen4_mq6_x4_pm_gfx1151` from [`QWEN4_MQ6_X4_PM_MIN_M_GFX1151`] rows
     /// and [`QWEN4_MQ6_X4_PM_MIN_N_GFX1151`] tokens up (256-token tiles, `_w8` entries).
@@ -44778,10 +46086,10 @@ impl Gpu {
         if !self.qwen4_mq6_x4_regions() {
             return Ok(false);
         }
-        self.gemm_mq6g256v2_xf16_regions_pm(regions, x_f16, k, batch_size, *QWEN4_MQ6_X4_PM)
+        self.gemm_mq6g256v2_xf16_regions_pm(regions, x_f16, k, batch_size, true)
     }
 
-    /// [`Gpu::gemm_mq6g256v2_xf16_regions`] past the fold flag, with the PM flag explicit
+    /// [`Gpu::gemm_mq6g256v2_xf16_regions`] past the fold flag, with the PM switch explicit
     /// (gfx1151: the builder module's `_w8_regions` entry from the selective thresholds).
     fn gemm_mq6g256v2_xf16_regions_pm(
         &mut self,
@@ -45055,8 +46363,8 @@ impl Gpu {
         result
     }
 
-    /// Whether the MQ4G256V2 shared-F16 prefill route applies (`HIPFIRE_QWEN4_MQ4_X4_PM`
-    /// decides only which kernel runs it): exact gfx1151, at least
+    /// Whether the MQ4G256V2 shared-F16 prefill route applies (the certified builder module
+    /// `kernels::QWEN4_MQ4_X4_PM_GFX1151`): exact gfx1151, at least
     /// [`QWEN4_MQ4_X4_MIN_N_GFX1151`] tokens (any positive extent under the ordinary
     /// prefill intent, so a short tail keeps its bulk arithmetic), `k % 256 == 0`, no
     /// replay recording or graph capture. [`Gpu::gemm_mq4g256v2_xf16`] then writes
@@ -45070,15 +46378,21 @@ impl Gpu {
             && !self.graphs.capture_mode
     }
 
-    /// [`Gpu::gemm_mq4g256v2_xf16_applies`] with the certified builder module
-    /// (`HIPFIRE_QWEN4_MQ4_X4_PM`, on unless `0`) active: the route's BF16 output, the
-    /// a/b/z regions fold and the HC-write epilogue exist only there (the hipcc fallback
-    /// has no such twin), so their callers gate on this.
-    pub fn gemm_mq4g256v2_pm_applies(&self, k: usize, batch_size: usize) -> bool {
-        *QWEN4_MQ4_X4_PM && self.gemm_mq4g256v2_xf16_applies(k, batch_size)
-    }
-
     /// Zero `y` (`n` rows of `m` F32) on the active stream.
+    ///
+    /// Deliberately a `hipMemset`, not the recorded `zero_f32` kernel. A memset
+    /// inside the forward body is state a retained tape cannot replay, so
+    /// capture refuses to prepare (`effect-incomplete capture`). Issuing the
+    /// zero as `zero_f32` instead does make the tape prepare, but it changes the
+    /// body a recording runs against the body an eager step runs, and the
+    /// measured result was a near-tie divergence plus one PM4 queue stall
+    /// (`REDLINE_QUEUE_TIMEOUT last_packet_id=184`, HIP 700).
+    ///
+    /// The fix that removes the zero instead of moving it is the one-row GEMV
+    /// in [`Self::gemm_mq4g256v2`]: at `batch_size == 1` this routine is no
+    /// longer reached at all. It stays a memset for the multi-row case, where
+    /// the residual WMMA GEMM is the only V2 compute kernel. See
+    /// `docs/plans/2026-10-25-vmm-backed-shared-paged-kv.md` § Phase 6.
     fn zero_f32_rows(&mut self, y: &GpuTensor, m: usize, n: usize) -> HipResult<()> {
         match self.active_stream.as_ref() {
             Some(stream) => self.hip.memset_async(&y.buf, 0, n * m * 4, stream),
@@ -45089,13 +46403,11 @@ impl Gpu {
     /// MQ4G256V2 prefill GEMM `Y = W·X` on X already rotated and converted to F16
     /// (`x_f16`, `[batch_size × k]`, e.g. by `rotate_x_mq_batched_f16`); gate with
     /// [`Gpu::gemm_mq4g256v2_xf16_applies`]. `y` is F32, or BF16 (the values RNE-rounded
-    /// to BF16 bits) when the PM module is active ([`Gpu::gemm_mq4g256v2_pm_applies`]).
+    /// to BF16 bits).
     ///
-    /// PM on (`HIPFIRE_QWEN4_MQ4_X4_PM`): the `qwen4_mq4_x4_pm_gfx1151_{w8,w4}[_bf16out]`
+    /// The `qwen4_mq4_x4_pm_gfx1151_{w8,w4}[_bf16out]`
     /// entry of `kernels::QWEN4_MQ4_X4_PM_GFX1151` (`w4` for `m <= 64`, else `w8`; grid
-    /// `[ceil(m/(16*wr)), ceil(n/256)]`, block `32*wr`). Off: zero `y`, then the hipcc
-    /// `gemm_mq4g256v2_residual_wmma_gfx11_bt4` on the same F16 `x`. Both produce the same
-    /// bytes.
+    /// `[ceil(m/(16*wr)), ceil(n/256)]`, block `32*wr`).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_mq4g256v2_xf16(
         &mut self,
@@ -45113,41 +46425,18 @@ impl Gpu {
             ));
         }
         let bf16 = y.dtype == DType::BF16;
-        let pm = *QWEN4_MQ4_X4_PM;
-        if bf16 && !pm {
-            return Err(hip_bridge::HipError::new(
-                1,
-                "gemm_mq4g256v2_xf16: BF16 output needs the PM module (HIPFIRE_QWEN4_MQ4_X4_PM)",
-            ));
-        }
         if m == 0 || batch_size == 0 {
             return Ok(());
         }
-        if pm {
-            pm_check_output_extent("MQ4 PM Y", batch_size, m, if bf16 { 2 } else { 4 })?;
-            pm_check_input_geometry(
-                "MQ4 PM",
-                m,
-                k,
-                batch_size,
-                crate::dispatch::MQ4V2_GROUP_BYTES,
-            )?;
-        }
+        pm_check_output_extent("MQ4 PM Y", batch_size, m, if bf16 { 2 } else { 4 })?;
+        pm_check_input_geometry(
+            "MQ4 PM",
+            m,
+            k,
+            batch_size,
+            crate::dispatch::MQ4V2_GROUP_BYTES,
+        )?;
         self.bind_thread()?;
-        if !pm {
-            self.zero_f32_rows(y, m, batch_size)?;
-            let ptr = x_f16.buf.as_ptr();
-            return self.mq4g256v2_residual_wmma_gfx1151_bt_x(
-                a_raw,
-                x_f16,
-                y,
-                m,
-                k,
-                batch_size,
-                4,
-                Some(ptr),
-            );
-        }
         let (name, wr): (&'static str, usize) = match (bf16, m <= 64) {
             (false, false) => ("qwen4_mq4_x4_pm_gfx1151_w8", 8),
             (false, true) => ("qwen4_mq4_x4_pm_gfx1151_w4", 4),
@@ -45208,7 +46497,7 @@ impl Gpu {
     /// Three independent MQ4G256V2 F32 overwrite projections of one prepared F16 X in a
     /// single `qwen4_mq4_x4_pm_gfx1151_w8_regions` launch (separate accumulators; bytes
     /// equal three [`Gpu::gemm_mq4g256v2_xf16`] launches). Returns `false`, having
-    /// launched nothing, unless [`Gpu::gemm_mq4g256v2_pm_applies`] and every output is
+    /// launched nothing, unless [`Gpu::gemm_mq4g256v2_xf16_applies`] and every output is
     /// F32; the caller then projects separately.
     pub fn gemm_mq4g256v2_xf16_regions(
         &mut self,
@@ -45217,7 +46506,7 @@ impl Gpu {
         k: usize,
         batch_size: usize,
     ) -> HipResult<bool> {
-        if !self.gemm_mq4g256v2_pm_applies(k, batch_size)
+        if !self.gemm_mq4g256v2_xf16_applies(k, batch_size)
             || regions.iter().any(|(_, y, _)| y.dtype != DType::F32)
         {
             return Ok(false);
@@ -45295,11 +46584,9 @@ impl Gpu {
     }
 
     /// Whether [`Gpu::gemm_mq4g256v2_hcw`] applies (H4 attention epilogue,
-    /// `HIPFIRE_QWEN4_HC_FUSE >= 2`): the PM module is active
-    /// ([`Gpu::gemm_mq4g256v2_pm_applies`]) and `m % 8 == 0`. There is no hipcc twin, so
-    /// `HIPFIRE_QWEN4_MQ4_X4_PM=0` keeps the unfused projection and HC write.
+    /// `HIPFIRE_QWEN4_HC_FUSE >= 2`): [`Gpu::gemm_mq4g256v2_xf16_applies`] and `m % 8 == 0`.
     pub fn gemm_mq4g256v2_hcw_applies(&self, m: usize, k: usize, batch_size: usize) -> bool {
-        m % 8 == 0 && self.gemm_mq4g256v2_pm_applies(k, batch_size)
+        m % 8 == 0 && self.gemm_mq4g256v2_xf16_applies(k, batch_size)
     }
 
     /// `hyper_write(streams, mixed = W·X)` in the epilogue of the MQ4G256V2 output
@@ -49100,7 +50387,7 @@ impl Gpu {
         ))
     }
     /// Whether the Qwen4 grouped gate/up takes the F16 WMMA arm (gfx11 or gfx12
-    /// WMMA, 1280x2560, >= QWEN4_F16_WMMA_MIN_TOKENS tokens, not opted out).
+    /// WMMA, 1280x2560, >= QWEN4_F16_WMMA_MIN_TOKENS tokens).
     /// The BF16-output entries are gfx11-only; callers wanting them also need
     /// `has_wmma_w32`.
     pub fn qwen4_moe_gateup_wmma_applies(&self, m: usize, k: usize, x_src_rows: usize) -> bool {
@@ -49108,7 +50395,6 @@ impl Gpu {
             && m == 1280
             && k == 2560
             && self.route_rows(x_src_rows) >= QWEN4_F16_WMMA_MIN_TOKENS
-            && *QWEN4_F16_WMMA
     }
 
     /// The Qwen4 grouped gate/up WMMA arm writing `y_grouped` as BF16 bits
@@ -49179,12 +50465,12 @@ impl Gpu {
             &[grouped_rows, m / 2, 2],
             "gemm_mq4g256v2_moe_grouped_top10_silu_bf16out grouped rows",
         )?;
-        // gfx1151 (`HIPFIRE_QWEN4_MOE_X_LDS`, default `auto`): four row tiles
+        // gfx1151: four row tiles
         // per workgroup share each multi-tile run's X through LDS (bitwise the
         // per-wave entry). This launcher is the F16 WMMA MoE route's gate/up:
         // the Qwen4 prefill dispatch reaches it only when the layer's
         // symmetric IU4 arm is not selected.
-        let x4 = qwen4_moe_x_lds_armed(*QWEN4_MOE_X_LDS, self.arch_caps.is_gfx1151(), false)
+        let x4 = qwen4_moe_x_lds_armed(self.arch_caps.is_gfx1151(), false)
             && m.is_multiple_of(64)
             && k.is_multiple_of(256);
         self.gemm_mq4g256v2_moe_grouped_wmma_k2_impl(
@@ -49244,7 +50530,6 @@ impl Gpu {
         // tokens; slower below ~450).  Not bit-exact — F16 dequant/inputs —
         // but KLD against the BF16 source is unchanged within noise (0.07525
         // vs 0.07475, paired CI [-0.0018, +0.0026], 8160 wikitext tokens).
-        // HIPFIRE_QWEN4_F16_WMMA=0 keeps the F32 arms.
         if self.qwen4_moe_gateup_wmma_applies(m, k, x_src_rows) {
             return self.gemm_mq4g256v2_moe_grouped_wmma_k2(
                 expert_weight_ptrs,
@@ -49277,7 +50562,6 @@ impl Gpu {
                 );
             }
             if qwen4_moe_gateup_twin_applies(
-                *QWEN4_MOE_GATEUP_TWIN,
                 self.arch_caps.is_gfx1151(),
                 m,
                 k,
@@ -49475,8 +50759,8 @@ impl Gpu {
     }
 
     /// Whether [`Self::gemm_mq4g256v2_moe_grouped_top10`] runs the few-row gate/up
-    /// PeaceMaker module for `x_src_rows` source rows: `HIPFIRE_QWEN4_MOE_GU_FEW_PM`
-    /// on, [`Self::moe_gu_few_pm_covers`], and a row count of [`MOE_GU_FEW_PM_ROWS`].
+    /// PeaceMaker module for `x_src_rows` source rows: [`Self::moe_gu_few_pm_covers`] and a
+    /// row count of [`MOE_GU_FEW_PM_ROWS`].
     pub fn moe_gu_few_pm_active(
         &self,
         m: usize,
@@ -49484,9 +50768,7 @@ impl Gpu {
         x_row_div: usize,
         x_src_rows: usize,
     ) -> bool {
-        *MOE_GU_FEW_PM
-            && MOE_GU_FEW_PM_ROWS.contains(&x_src_rows)
-            && self.moe_gu_few_pm_covers(m, k, x_row_div)
+        MOE_GU_FEW_PM_ROWS.contains(&x_src_rows) && self.moe_gu_few_pm_covers(m, k, x_row_div)
     }
 
     /// The few-row (`o4_r2_x4`) gate/up launch on an explicit kernel: `pm` runs the
@@ -49529,8 +50811,8 @@ impl Gpu {
 
     /// The verify window the wide gfx1201 MoE routes serve: more than eight source rows, up to
     /// [`crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS`]. One definition for the `g32` gate/up family
-    /// ([`Gpu::moe32_gu_applies`]) and the int8 gate/up + down chain (`HIPFIRE_QWEN4_MOE_GU_A8`,
-    /// [`Gpu::qwen4_moe_gu_a8_applies`]).
+    /// ([`Gpu::moe32_gu_applies`]) and the int8 gate/up + down chain
+    /// ([`Gpu::qwen4_moe_gu_a8_applies`]).
     pub(crate) fn moe_wide_verify_rows(rows: usize) -> bool {
         rows > 8 && rows <= crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS
     }
@@ -49600,7 +50882,7 @@ impl Gpu {
     /// [`Self::gemm_mq4g256v2_moe_grouped_top10_o4_r8_x4_gfx1151`] (same ABI), one 256-thread block per
     /// 16-slot tile x 32 output rows (grid `[M / 32, ceil(grouped_rows / 16)]`); `g32_r8` for more
     /// than 16 source rows, `g32_r4` for 9..=16. Where [`Self::moe_gu_c8_pm_covers`] holds on the
-    /// `_nodz` path and `HIPFIRE_QWEN4_MOE_GU_C8_PM` is on, the PeaceMaker persistent twin runs
+    /// `_nodz` path, the PeaceMaker persistent twin runs
     /// instead ([`Self::gemm_mq4g256v2_moe_grouped_top10_g32_with`]).
     #[allow(clippy::too_many_arguments)]
     fn gemm_mq4g256v2_moe_grouped_top10_g32_gfx1201(
@@ -49620,7 +50902,6 @@ impl Gpu {
         // +0.0 stores); `HIPFIRE_QWEN4_MOE32_GU=2` forces the `_nodz` entries whatever that switch says.
         let nodz = self.moe32_gu == 2 || !self.moe_dead_stores;
         let pm = nodz
-            && *MOE_GU_C8_PM
             && moe_gu_c8_pm_rows(x_src_rows)
             && self.moe_gu_c8_pm_covers(m, k, x_row_div, grouped_rows);
         let n_blocks = MOE_GU_C8_PM_BLOCKS.unwrap_or(if x_src_rows > 16 {
@@ -49982,26 +51263,24 @@ impl Gpu {
     }
 }
 
-/// `HIPFIRE_QWEN4_MOE_SYM_IU4` (`developer.qwen4_moe_sym_iu4`, a typed
-/// boolean: `true`/`false`/`1`/`0`; any other spelling is rejected when the
-/// process configuration is built) selects the grouped symmetric IU4 MoE
-/// route (fn-moe-sym) for Qwen4 prefill on layers whose every routed-expert
-/// header passed [`Gpu::qwen4_moe_sym_check`]: true requests it, false keeps
-/// the whole incumbent route (scatter, producers and GEMMs), and unset follows
-/// the arch descriptor's `default_requested` ([`MoeSymIu4Kernel`]): requested on
-/// gfx1100, gfx1151 and gfx1201 (an asymmetric artifact fails the check and stays on
-/// the incumbent); `=0` is the kill switch on every arch. `=1` on a device without a
-/// descriptor, or without the exact C2 candidate set, prints one diagnostic and
-/// keeps the incumbent ([`sym_iu4_request`]). Read once.
-pub(crate) static QWEN4_MOE_SYM_IU4: LazyLock<Option<bool>> =
-    LazyLock::new(|| hipfire_config::developer_typed_bool("HIPFIRE_QWEN4_MOE_SYM_IU4"));
+// `HIPFIRE_QWEN4_MOE_SYM_IU4` (`developer.qwen4_moe_sym_iu4`, a typed boolean:
+// `true`/`false`/`1`/`0`; any other spelling is rejected when the process
+// configuration is built) is `FeatureFlags::qwen4_moe_sym_iu4`. It selects the
+// grouped symmetric IU4 MoE route (fn-moe-sym) for Qwen4 prefill on layers whose
+// every routed-expert header passed [`Gpu::qwen4_moe_sym_check`]: true requests it,
+// false keeps the whole incumbent route (scatter, producers and GEMMs), and unset
+// follows the arch descriptor's `default_requested` ([`MoeSymIu4Kernel`]):
+// requested on gfx1100, gfx1151 and gfx1201 (an asymmetric artifact fails the
+// check and stays on the incumbent); `=0` is the kill switch on every arch. `=1` on
+// a device without a descriptor, or without the exact C2 candidate set, prints one
+// diagnostic and keeps the incumbent ([`sym_iu4_request`]).
 
 /// `HIPFIRE_MOE_SYM_IU4` (`developer.moe_sym_iu4`, a typed boolean:
 /// `true`/`false`/`1`/`0`) selects the symmetric IU4 grouped routed-expert
 /// prefill route for loader-verified symmetric qt44-gate_up / qt53-down MoE
 /// artifacts (A3B-class geometry). Default ON by capability: unset and `true`
 /// request the route, `false` is the kill switch (the qt53 F32 fallback then
-/// runs, ~3.7x slower at prefill sizes). Independent of [`QWEN4_MOE_SYM_IU4`].
+/// runs, ~3.7x slower at prefill sizes). Independent of `HIPFIRE_QWEN4_MOE_SYM_IU4`.
 /// Read once.
 pub(crate) static MOE_SYM_IU4: LazyLock<Option<bool>> =
     LazyLock::new(|| hipfire_config::developer_typed_bool("HIPFIRE_MOE_SYM_IU4"));
@@ -50026,6 +51305,27 @@ pub(crate) fn moe_sym_iu4_admits(
 /// `HIPFIRE_MOE_SYM_IU4=0` or `HIPFIRE_IU4_PREFILL=0`. Unset never kills.
 pub(crate) fn moe_sym_iu4_killed(flag: Option<bool>, iu4_prefill: Option<bool>) -> bool {
     flag == Some(false) || iu4_prefill == Some(false)
+}
+
+/// Pure form of [`moe_sym_iu4_opted_in`]: only an explicit `true` opts in; unset and `false` do
+/// not (unlike [`moe_sym_iu4_admits`], where unset is on).
+pub fn moe_sym_iu4_opt_in_from(flag: Option<bool>) -> bool {
+    flag == Some(true)
+}
+
+/// The user explicitly requested the symmetric IU4 expert prefill
+/// (`HIPFIRE_MOE_SYM_IU4=1` / `developer.moe_sym_iu4 = true`, read once). The Qwen4 generic
+/// route (a QT44/QT53 layer of a geometry the sealed Flash-Next route does not serve) takes the
+/// int4-activation expert prefill only on this opt-in; its default is the F32 expert route.
+pub fn moe_sym_iu4_opted_in() -> bool {
+    moe_sym_iu4_opt_in_from(*MOE_SYM_IU4)
+}
+
+/// `developer.moe_sym_iu4` as set (`None` = unset), read once. The Qwen4 generic route reads it
+/// as the layer-wide verdict that outranks a per-layer A4 selection: `Some(true)` is every layer
+/// on A4, `Some(false)` none ([`moe_sym_iu4_opted_in`] is the `Some(true)` case).
+pub fn moe_sym_iu4_global() -> Option<bool> {
+    *MOE_SYM_IU4
 }
 
 #[cfg(test)]
@@ -50103,24 +51403,21 @@ mod moe_sym_iu4_admits_tests {
         assert!(moe_sym_iu4_killed(Some(true), Some(false)));
         assert!(moe_sym_iu4_killed(Some(false), Some(false)));
     }
-}
 
-/// The route's GEMMs run from the certified builder modules
-/// (`kernels::QWEN4_MOE_IU4_SYM_PM_*`). `HIPFIRE_QWEN4_MOE_SYM_PM=0` restores
-/// the byte-identical gfx1151 hipcc entries (same-binary control); gfx1201 has
-/// only the builder module. Read once.
-static QWEN4_MOE_SYM_PM: LazyLock<bool> =
-    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QWEN4_MOE_SYM_PM", true));
+    #[test]
+    fn opt_in_is_explicit_true_only() {
+        use super::moe_sym_iu4_opt_in_from;
+        assert!(!moe_sym_iu4_opt_in_from(None));
+        assert!(!moe_sym_iu4_opt_in_from(Some(false)));
+        assert!(moe_sym_iu4_opt_in_from(Some(true)));
+    }
+}
 
 /// Prefill rows from which the symmetric IU4 MoE route applies: the F16 WMMA
 /// gate/up threshold it replaces. Smaller prefill, decode and verify stay on
 /// the incumbent.
 pub const QWEN4_MOE_SYM_IU4_MIN_ROWS: usize = QWEN4_F16_WMMA_MIN_TOKENS;
 const QWEN4_MOE_SYM_MODULE: &str = "qwen4_moe_iu4_sym_gfx1151";
-/// Expert-run tile entries (four 16-slot tiles per weight stream, block 128);
-/// bitwise the module's 16-slot entries, which the ORACLE keeps as the anchor.
-const QWEN4_MOE_SYM_GATE_UP: &str = "qwen4_moe_gate_up_silu_iu4_sym_gfx1151_nt4";
-const QWEN4_MOE_SYM_DOWN: &str = "qwen4_moe_down_iu4_sym_gfx1151_nt4";
 const QWEN4_MOE_SYM_STREAM8_MODULE: &str = "qwen4_moe_gate_up_stream8_pm_gfx1151";
 const QWEN4_MOE_SYM_STREAM8_GATE_UP: &str = "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1151_nt8_stream2";
 const QWEN4_MOE_SYM_CHECK: &str = "qwen4_moe_sym_check_gfx1151";
@@ -50174,11 +51471,11 @@ const QWEN4_MOE_SYM_PM_MODULE: [&str; 2] = [
 ];
 /// Expert-run entries `[arch][nt8]` (block 128, several 16-slot tiles per weight stream): NT4 on
 /// VRAM-resident experts; on gfx1201 NT8 when the layer's experts are host-mapped (twice the reuse
-/// per PCIe weight stream). Resident, only the gate/up entry widens (to NT8 when the wide-tile
-/// flag resolves on (`HIPFIRE_MOE_IU4_WIDE_TILES`, unset on at exact gfx1201) and the real slots
-/// per expert reach 128, [`qwen4_moe_sym_nt8_selected`]); the resident down entry is always the NT4 incumbent (the NT8
-/// down is slower resident). The reported pair can therefore be mixed (gate/up NT8, down NT4).
-/// Every entry is bitwise the module's 16-slot entries, the ORACLE's anchor.
+/// per PCIe weight stream). Resident, only the gate/up entry widens (to NT8 when the real slots
+/// per expert reach 128, [`qwen4_moe_sym_nt8_selected`]); the resident down entry is always the
+/// NT4 incumbent (the NT8 down is slower resident). The reported pair can therefore be mixed
+/// (gate/up NT8, down NT4). Every entry is bitwise the module's 16-slot entries, the ORACLE's
+/// anchor.
 const QWEN4_MOE_SYM_PM_GATE_UP: [[&str; 2]; 2] = [
     [
         "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1151_nt4",
@@ -50201,8 +51498,8 @@ const QWEN4_MOE_SYM_PM_DOWN: [[&str; 2]; 2] = [
 ];
 
 /// Real routed slots per expert from which a VRAM-resident gate/up expert run takes the NT8 entry
-/// (wide-tile flag resolved on): 128 slots are eight full 16-slot tiles, the width one NT8
-/// weight stream serves.
+/// (on exact gfx1201): 128 slots are eight full 16-slot tiles, the width one NT8 weight stream
+/// serves.
 pub(crate) const QWEN4_MOE_SYM_WIDE_MIN_SLOTS_PER_EXPERT: usize = 128;
 
 /// Total real routed slots of one grouped IU4 GEMM launch: the launcher's `x_src_rows * x_row_div`
@@ -50231,22 +51528,20 @@ pub(crate) enum Qwen4MoeSymGemm {
 
 /// Whether the grouped IU4 GEMM `gemm` runs its NT8 entry (`..._gfx1201_nt8`) instead of NT4. Only
 /// gfx1201 carries an NT8 table (gfx1151 has the one NT4 width, so this is `false` there for every
-/// input). Host-mapped experts keep the existing NT8 for both GEMMs whatever the flag says.
-/// VRAM-resident experts widen only the gate/up GEMM, and only when the typed flag is on
-/// (`wide_flag`, `FeatureFlags::moe_iu4_wide_tiles`), the raw bundle inventory exists
-/// ([`crate::prefill_route_capabilities::raw_inventory`]) and [`qwen4_moe_sym_wide_shape`] holds;
-/// the resident down GEMM is always NT4 (measured slower as NT8). No card or model predicate.
+/// input). Host-mapped experts keep the existing NT8 for both GEMMs. VRAM-resident experts widen
+/// only the gate/up GEMM, and only when the wide-tile route is qualified on the arch
+/// ([`crate::prefill_route_capabilities::qualified`]: exact gfx1201, raw bundle inventory
+/// included) and [`qwen4_moe_sym_wide_shape`] holds; the resident down GEMM is always NT4
+/// (measured slower as NT8). No card or model predicate.
 pub(crate) fn qwen4_moe_sym_nt8_selected(
     gemm: Qwen4MoeSymGemm,
     arch: &str,
     host_mapped: bool,
-    wide_flag: bool,
     total_slots: usize,
     n_experts: usize,
 ) -> bool {
     let wide = gemm == Qwen4MoeSymGemm::GateUp
-        && wide_flag
-        && crate::prefill_route_capabilities::raw_inventory(
+        && crate::prefill_route_capabilities::qualified(
             arch,
             crate::prefill_route_capabilities::PrefillRoute::MoeIu4WideTiles,
         )
@@ -50261,25 +51556,22 @@ pub(crate) fn qwen4_moe_sym_nt8_selected(
 pub(crate) fn qwen4_moe_sym_nt8_pair(
     arch: &str,
     host_mapped: bool,
-    wide_flag: bool,
     total_slots: usize,
     n_experts: usize,
 ) -> [bool; 2] {
-    [Qwen4MoeSymGemm::GateUp, Qwen4MoeSymGemm::Down].map(|gemm| {
-        qwen4_moe_sym_nt8_selected(gemm, arch, host_mapped, wide_flag, total_slots, n_experts)
-    })
+    [Qwen4MoeSymGemm::GateUp, Qwen4MoeSymGemm::Down]
+        .map(|gemm| qwen4_moe_sym_nt8_selected(gemm, arch, host_mapped, total_slots, n_experts))
 }
 
 #[cfg(test)]
 mod qwen4_moe_sym_wide_tiles_tests {
     use super::Qwen4MoeSymGemm::{Down, GateUp};
     use super::*;
-    use crate::prefill_route_capabilities::{enabled, PrefillRoute};
+    use crate::prefill_route_capabilities::{qualified, PrefillRoute};
 
     const ARCHES: [&str; 6] = [
         "gfx1201", "gfx1151", "gfx1100", "gfx942", "gfx1030", "unknown",
     ];
-    const EXPLICIT: [Option<bool>; 3] = [None, Some(false), Some(true)];
     const KINDS: [Qwen4MoeSymGemm; 2] = [GateUp, Down];
 
     /// The expected selection, written independently of the production predicate: exact
@@ -50288,7 +51580,6 @@ mod qwen4_moe_sym_wide_tiles_tests {
     fn expected(
         gemm: Qwen4MoeSymGemm,
         arch: &str,
-        explicit: Option<bool>,
         host: bool,
         total_slots: usize,
         experts: usize,
@@ -50296,48 +51587,29 @@ mod qwen4_moe_sym_wide_tiles_tests {
         if arch != "gfx1201" {
             return false;
         }
-        let wide = gemm == GateUp
-            && explicit != Some(false)
-            && experts > 0
-            && (total_slots as u128) >= 128 * (experts as u128);
+        let wide =
+            gemm == GateUp && experts > 0 && (total_slots as u128) >= 128 * (experts as u128);
         host || wide
     }
 
-    /// Production selection through the resolved flag the way `FeatureFlags` builds it.
-    fn selected(
-        gemm: Qwen4MoeSymGemm,
-        arch: &str,
-        explicit: Option<bool>,
-        host: bool,
-        total_slots: usize,
-        experts: usize,
-    ) -> bool {
-        let flag = enabled(explicit, arch, PrefillRoute::MoeIu4WideTiles);
-        qwen4_moe_sym_nt8_selected(gemm, arch, host, flag, total_slots, experts)
+    fn gate_up(arch: &str, host: bool, total_slots: usize, experts: usize) -> bool {
+        qwen4_moe_sym_nt8_selected(GateUp, arch, host, total_slots, experts)
     }
 
-    fn gate_up(
-        arch: &str,
-        explicit: Option<bool>,
-        host: bool,
-        total_slots: usize,
-        experts: usize,
-    ) -> bool {
-        selected(GateUp, arch, explicit, host, total_slots, experts)
-    }
-
-    fn down(
-        arch: &str,
-        explicit: Option<bool>,
-        host: bool,
-        total_slots: usize,
-        experts: usize,
-    ) -> bool {
-        selected(Down, arch, explicit, host, total_slots, experts)
+    fn down(arch: &str, host: bool, total_slots: usize, experts: usize) -> bool {
+        qwen4_moe_sym_nt8_selected(Down, arch, host, total_slots, experts)
     }
 
     #[test]
-    fn truth_table_over_kinds_flags_arches_residency_and_shapes() {
+    fn wide_tiles_default_is_qualified_on_exact_gfx1201_only() {
+        assert!(qualified("gfx1201", PrefillRoute::MoeIu4WideTiles));
+        for arch in ARCHES.into_iter().filter(|arch| *arch != "gfx1201") {
+            assert!(!qualified(arch, PrefillRoute::MoeIu4WideTiles), "{arch}");
+        }
+    }
+
+    #[test]
+    fn truth_table_over_kinds_arches_residency_and_shapes() {
         let mut shapes: Vec<(usize, usize)> = Vec::new();
         // A3B-like: top-8, 256 experts; rows 512 / 4096 / 8192 (16 / 128 / 256 slots per expert).
         for rows in [512usize, 4096, 8192] {
@@ -50370,159 +51642,110 @@ mod qwen4_moe_sym_wide_tiles_tests {
         let mut resident_gate_up_wide = 0usize;
         for gemm in KINDS {
             for arch in ARCHES {
-                for explicit in EXPLICIT {
-                    for host in [false, true] {
-                        for &(slots, experts) in &shapes {
-                            let got = selected(gemm, arch, explicit, host, slots, experts);
-                            assert_eq!(
-                                got,
-                                expected(gemm, arch, explicit, host, slots, experts),
-                                "{gemm:?} {arch} flag={explicit:?} host={host} slots={slots} \
-                                 experts={experts}"
-                            );
-                            checked += 1;
-                            if got && !host {
-                                // Resident NT8 is a gate/up-only outcome.
-                                assert_eq!(gemm, GateUp);
-                                resident_gate_up_wide += 1;
-                            }
-                            // The pair helper is the two kinds, in [gate/up, down] order.
-                            let flag = enabled(explicit, arch, PrefillRoute::MoeIu4WideTiles);
-                            let pair = qwen4_moe_sym_nt8_pair(arch, host, flag, slots, experts);
-                            assert_eq!(
-                                pair,
-                                [
-                                    expected(GateUp, arch, explicit, host, slots, experts),
-                                    expected(Down, arch, explicit, host, slots, experts),
-                                ]
-                            );
+                for host in [false, true] {
+                    for &(slots, experts) in &shapes {
+                        let got = qwen4_moe_sym_nt8_selected(gemm, arch, host, slots, experts);
+                        assert_eq!(
+                            got,
+                            expected(gemm, arch, host, slots, experts),
+                            "{gemm:?} {arch} host={host} slots={slots} experts={experts}"
+                        );
+                        checked += 1;
+                        if got && !host {
+                            // Resident NT8 is a gate/up-only outcome.
+                            assert_eq!(gemm, GateUp);
+                            resident_gate_up_wide += 1;
                         }
+                        // The pair helper is the two kinds, in [gate/up, down] order.
+                        assert_eq!(
+                            qwen4_moe_sym_nt8_pair(arch, host, slots, experts),
+                            [
+                                expected(GateUp, arch, host, slots, experts),
+                                expected(Down, arch, host, slots, experts),
+                            ]
+                        );
                     }
                 }
             }
         }
-        assert_eq!(
-            checked,
-            KINDS.len() * ARCHES.len() * EXPLICIT.len() * 2 * shapes.len()
-        );
+        assert_eq!(checked, KINDS.len() * ARCHES.len() * 2 * shapes.len());
         assert!(resident_gate_up_wide > 0);
     }
 
     #[test]
     fn resident_pair_is_mixed_gate_up_nt8_down_nt4_only_when_widened() {
-        // A3B at 4096 rows, flag on, resident: gate/up NT8, down NT4.
+        // A3B at 4096 rows, resident: gate/up NT8, down NT4.
         assert_eq!(
-            qwen4_moe_sym_nt8_pair("gfx1201", false, true, 4096 * 8, 256),
+            qwen4_moe_sym_nt8_pair("gfx1201", false, 4096 * 8, 256),
             [true, false]
         );
-        // Below the floor, or flag off: all NT4.
+        // Below the floor: all NT4.
         assert_eq!(
-            qwen4_moe_sym_nt8_pair("gfx1201", false, true, 512 * 8, 256),
+            qwen4_moe_sym_nt8_pair("gfx1201", false, 512 * 8, 256),
             [false, false]
         );
-        assert_eq!(
-            qwen4_moe_sym_nt8_pair("gfx1201", false, false, 8192 * 8, 256),
-            [false, false]
-        );
-        // Host-mapped: NT8 for both, whatever the flag or shape.
-        for flag in [false, true] {
-            for slots in [0usize, 512 * 8, 8192 * 8] {
-                assert_eq!(
-                    qwen4_moe_sym_nt8_pair("gfx1201", true, flag, slots, 256),
-                    [true, true]
-                );
-            }
+        // Host-mapped: NT8 for both, whatever the shape.
+        for slots in [0usize, 512 * 8, 8192 * 8] {
+            assert_eq!(
+                qwen4_moe_sym_nt8_pair("gfx1201", true, slots, 256),
+                [true, true]
+            );
         }
         // gfx1151: NT4 only.
         assert_eq!(
-            qwen4_moe_sym_nt8_pair("gfx1151", false, true, 8192 * 8, 256),
+            qwen4_moe_sym_nt8_pair("gfx1151", false, 8192 * 8, 256),
             [false, false]
         );
         assert_eq!(
-            qwen4_moe_sym_nt8_pair("gfx1151", true, true, 8192 * 8, 256),
+            qwen4_moe_sym_nt8_pair("gfx1151", true, 8192 * 8, 256),
             [false, false]
         );
     }
 
     #[test]
-    fn resident_down_is_always_nt4_whatever_the_flag_arch_or_shape() {
+    fn resident_down_is_always_nt4_whatever_the_arch_or_shape() {
         for arch in ARCHES {
-            for explicit in EXPLICIT {
-                for (slots, experts) in [
-                    (0usize, 0usize),
-                    (4096 * 8, 256),
-                    (8192 * 8, 256),
-                    (128, 1),
-                    (usize::MAX, 1),
-                    (usize::MAX, usize::MAX),
-                ] {
-                    assert!(
-                        !down(arch, explicit, false, slots, experts),
-                        "{arch} {explicit:?}"
-                    );
-                }
+            for (slots, experts) in [
+                (0usize, 0usize),
+                (4096 * 8, 256),
+                (8192 * 8, 256),
+                (128, 1),
+                (usize::MAX, 1),
+                (usize::MAX, usize::MAX),
+            ] {
+                assert!(!down(arch, false, slots, experts), "{arch}");
             }
         }
-        // Host-mapped down keeps the existing NT8 on gfx1201 only, under every flag value.
-        for explicit in EXPLICIT {
-            assert!(down("gfx1201", explicit, true, 0, 0));
-            assert!(down("gfx1201", explicit, true, 8192 * 8, 256));
-            assert!(!down("gfx1151", explicit, true, 8192 * 8, 256));
-        }
+        // Host-mapped down keeps the existing NT8 on gfx1201 only.
+        assert!(down("gfx1201", true, 0, 0));
+        assert!(down("gfx1201", true, 8192 * 8, 256));
+        assert!(!down("gfx1151", true, 8192 * 8, 256));
     }
 
     #[test]
-    fn a3b_rows_widen_only_gate_up_from_4096_with_the_flag_on_a_raw_arch() {
+    fn a3b_rows_widen_only_gate_up_from_4096_on_a_raw_arch() {
         for (rows, wide) in [(512usize, false), (4096, true), (8192, true)] {
             let slots = rows * 8;
             assert_eq!(slots / 256 >= 128, wide, "rows {rows}");
-            for explicit in EXPLICIT {
-                assert_eq!(
-                    gate_up("gfx1201", explicit, false, slots, 256),
-                    wide && explicit != Some(false),
-                    "rows {rows} flag {explicit:?}"
-                );
-                // The resident pair is gate/up NT8 + down NT4 when widened; never down NT8.
-                assert!(!down("gfx1201", explicit, false, slots, 256), "rows {rows}");
-                // Host-mapped experts keep NT8 for both GEMMs at every shape and flag value.
-                assert!(gate_up("gfx1201", explicit, true, slots, 256));
-                assert!(down("gfx1201", explicit, true, slots, 256));
-            }
+            assert_eq!(gate_up("gfx1201", false, slots, 256), wide, "rows {rows}");
+            // The resident pair is gate/up NT8 + down NT4 when widened; never down NT8.
+            assert!(!down("gfx1201", false, slots, 256), "rows {rows}");
+            // Host-mapped experts keep NT8 for both GEMMs at every shape.
+            assert!(gate_up("gfx1201", true, slots, 256));
+            assert!(down("gfx1201", true, slots, 256));
         }
     }
 
     #[test]
-    fn threshold_is_exactly_128_slots_per_expert_and_zero_never_opts_in() {
+    fn threshold_is_exactly_128_slots_per_expert() {
         for experts in [1usize, 2, 7, 256, 512, 4096] {
             assert!(!qwen4_moe_sym_wide_shape(127 * experts, experts));
             assert!(!qwen4_moe_sym_wide_shape(128 * experts - 1, experts));
             assert!(qwen4_moe_sym_wide_shape(128 * experts, experts));
             assert!(qwen4_moe_sym_wide_shape(129 * experts, experts));
-            // Unset resolves on (qualified at exact gfx1201); only an explicit 0 keeps NT4.
-            assert!(gate_up("gfx1201", None, false, 129 * experts, experts));
-            assert!(!gate_up("gfx1201", None, false, 127 * experts, experts));
-            assert!(!gate_up(
-                "gfx1201",
-                Some(false),
-                false,
-                129 * experts,
-                experts
-            ));
-            assert!(gate_up(
-                "gfx1201",
-                Some(true),
-                false,
-                128 * experts,
-                experts
-            ));
-            assert!(!gate_up(
-                "gfx1201",
-                Some(true),
-                false,
-                127 * experts,
-                experts
-            ));
-            assert!(!down("gfx1201", Some(true), false, 129 * experts, experts));
+            assert!(gate_up("gfx1201", false, 128 * experts, experts));
+            assert!(!gate_up("gfx1201", false, 127 * experts, experts));
+            assert!(!down("gfx1201", false, 129 * experts, experts));
         }
     }
 
@@ -50530,13 +51753,13 @@ mod qwen4_moe_sym_wide_tiles_tests {
     fn zero_experts_and_overflow_fail_closed() {
         for slots in [0usize, 1, 128, usize::MAX] {
             assert!(!qwen4_moe_sym_wide_shape(slots, 0));
-            assert!(!gate_up("gfx1201", Some(true), false, slots, 0));
+            assert!(!gate_up("gfx1201", false, slots, 0));
         }
         // 128 * n overflows: no slot count reaches it.
         for experts in [usize::MAX, usize::MAX / 128 + 1, usize::MAX / 2] {
             assert!(experts.checked_mul(128).is_none());
             assert!(!qwen4_moe_sym_wide_shape(usize::MAX, experts));
-            assert!(!gate_up("gfx1201", Some(true), false, usize::MAX, experts));
+            assert!(!gate_up("gfx1201", false, usize::MAX, experts));
         }
         // The largest non-overflowing floor still compares exactly.
         let edge = usize::MAX / 128;
@@ -50548,14 +51771,13 @@ mod qwen4_moe_sym_wide_tiles_tests {
         assert_eq!(qwen4_moe_sym_total_slots(4096, 8), 32768);
         assert!(!gate_up(
             "gfx1201",
-            Some(true),
             false,
             qwen4_moe_sym_total_slots(usize::MAX, 8),
             1
         ));
         // Host-mapped still takes NT8 (existing behavior) for both GEMMs even then.
-        assert!(gate_up("gfx1201", None, true, 0, 0));
-        assert!(down("gfx1201", None, true, 0, 0));
+        assert!(gate_up("gfx1201", true, 0, 0));
+        assert!(down("gfx1201", true, 0, 0));
     }
 
     #[test]
@@ -50579,7 +51801,7 @@ mod qwen4_moe_sym_wide_tiles_tests {
         let padded = real + experts * 15;
         assert!(!qwen4_moe_sym_wide_shape(real, experts));
         assert!(qwen4_moe_sym_wide_shape(padded, experts));
-        assert!(!gate_up("gfx1201", Some(true), false, real, experts));
+        assert!(!gate_up("gfx1201", false, real, experts));
     }
 
     #[test]
@@ -50594,27 +51816,23 @@ mod qwen4_moe_sym_wide_tiles_tests {
             (8192, true),
         ] {
             assert_eq!(
-                gate_up("gfx1201", Some(true), false, rows * 10, 512),
+                gate_up("gfx1201", false, rows * 10, 512),
                 wide,
                 "rows {rows}"
             );
-            assert_eq!(gate_up("gfx1201", None, false, rows * 10, 512), wide);
-            assert!(!gate_up("gfx1201", Some(false), false, rows * 10, 512));
-            assert!(gate_up("gfx1201", None, true, rows * 10, 512));
-            assert!(!down("gfx1201", Some(true), false, rows * 10, 512));
-            assert!(down("gfx1201", None, true, rows * 10, 512));
+            assert!(gate_up("gfx1201", true, rows * 10, 512));
+            assert!(!down("gfx1201", false, rows * 10, 512));
+            assert!(down("gfx1201", true, rows * 10, 512));
         }
     }
 
     #[test]
     fn gfx1151_and_every_non_raw_arch_never_select_nt8() {
         for arch in ARCHES.into_iter().filter(|arch| *arch != "gfx1201") {
-            for explicit in EXPLICIT {
-                for host in [false, true] {
-                    for (slots, experts) in [(0usize, 0usize), (65536, 256), (usize::MAX, 1)] {
-                        assert!(!gate_up(arch, explicit, host, slots, experts), "{arch}");
-                        assert!(!down(arch, explicit, host, slots, experts), "{arch}");
-                    }
+            for host in [false, true] {
+                for (slots, experts) in [(0usize, 0usize), (65536, 256), (usize::MAX, 1)] {
+                    assert!(!gate_up(arch, host, slots, experts), "{arch}");
+                    assert!(!down(arch, host, slots, experts), "{arch}");
                 }
             }
         }
@@ -50692,6 +51910,15 @@ static SLAB_K2_GFX1100_W3: SlabK2 = SlabK2 {
     ],
     code_bits: 3,
 };
+static SLAB_K2_GFX1150_MQ4: SlabK2 = SlabK2 {
+    module: "qwen4_moe_iu4_sym_pm_gfx1150",
+    image: kernels::QWEN4_MOE_IU4_SYM_PM_GFX1150,
+    entries: [
+        "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1150",
+        "qwen4_moe_down_iu4_sym_pm_gfx1150",
+    ],
+    code_bits: 4,
+};
 static SLAB_K2_GFX1151_E8P: SlabK2 = SlabK2 {
     module: "qwen4_moe_iu4_sym_e8p_pm_gfx1151",
     image: kernels::QWEN4_MOE_IU4_SYM_E8P_PM_GFX1151,
@@ -50703,12 +51930,13 @@ static SLAB_K2_GFX1151_E8P: SlabK2 = SlabK2 {
 };
 
 /// The sealed-slab NT1 K2 modules that exist per (`arch`, slab codec `codec`): gfx1100 MQ4 (0) and
-/// E8P (3), gfx1201 E8P (3), gfx1151 E8P (3, `qwen4_moe_iu4_sym_e8p_pm_gfx1151`, the gfx1100 arm
-/// with only arch-forced deltas). Inventory, NOT permission: serving selection goes through
+/// E8P (3), gfx1150 MQ4 (0), gfx1201 E8P (3), gfx1151 E8P (3, `qwen4_moe_iu4_sym_e8p_pm_gfx1151`,
+/// the gfx1100 arm with only arch-forced deltas). Inventory, NOT permission: serving selection goes through
 /// [`slab_k2_entry`] (admission-gated).
 pub(crate) fn slab_k2_metadata(arch: &str, codec: u8) -> Option<&'static SlabK2> {
     match (arch, codec) {
         ("gfx1100", 0) => Some(&SLAB_K2_GFX1100_MQ4),
+        ("gfx1150", 0) => Some(&SLAB_K2_GFX1150_MQ4),
         ("gfx1100", 3) => Some(&SLAB_K2_GFX1100_E8P),
         ("gfx1100", 1) => Some(&SLAB_K2_GFX1100_W3),
         ("gfx1201", 3) => Some(&SLAB_K2_GFX1201_E8P),
@@ -50719,7 +51947,7 @@ pub(crate) fn slab_k2_metadata(arch: &str, codec: u8) -> Option<&'static SlabK2>
 
 /// Raw (ungated) K2 inventory of the sealed slab per (`arch`, slab codec `codec`): `(module,
 /// [gate/up, down] serving entries)`. It is [`slab_k2_metadata`] plus the trunk builder modules the
-/// slab route also launches as K2 on gfx1201 and gfx1151: the MQ4 (0) NT4 entries
+/// slab route also launches as K2 on gfx1201, gfx1151 and gfx1150: the MQ4 (0) NT1/NT4 entries
 /// (`qwen4_moe_iu4_sym_pm_<arch>`) and the MQ3-I4 (1) entries (gfx1201 NT1
 /// `qwen4_moe_iu4_sym_w3_pm_gfx1201`, gfx1151 NT4 `qwen4_moe_iu4_sym_w3_nt4_pm_gfx1151`). Inventory
 /// only: it never consults [`crate::qwen4_slab_codec_admitted`] or any other admission, so the
@@ -50850,15 +52078,6 @@ pub struct MoeSymIu4Checker {
     pub symbol: &'static str,
 }
 
-/// hipcc twin of a descriptor's GEMM entries (gfx1151 `HIPFIRE_QWEN4_MOE_SYM_PM=0`, the
-/// same-binary control): module key, source and `[gate/up, down]` entries.
-#[derive(Clone, Copy, Debug)]
-pub struct MoeSymIu4HipccTwin {
-    pub module: &'static str,
-    pub source: fn() -> &'static str,
-    pub entries: [&'static str; 2],
-}
-
 /// Immutable descriptor of one aggregate symmetric-IU4 MoE kernel family: the codec's GEMM
 /// image and entries, A4 producers, header checker and hardware limits for one target ISA. A
 /// row exists only where the shipped kernels do; the lookup ([`moe_sym_iu4_kernel`]) is derived
@@ -50884,7 +52103,6 @@ pub struct MoeSymIu4Kernel {
     pub max_slots: usize,
     /// Down entries with a row repeat of 2 and 4, `[rr2, rr4]` (gfx1151 only).
     pub down_row_repeat: Option<[&'static str; 2]>,
-    pub hipcc_twin: Option<MoeSymIu4HipccTwin>,
     pub gate_producer: MoeSymIu4GateProducer,
     pub down_producer: MoeSymIu4DownProducer,
     /// Per-arch factory of the header checker (`zp == -8 * sc`, finite). A callable, not an
@@ -50946,10 +52164,20 @@ fn moe_sym_iu4_checker_gfx1201() -> MoeSymIu4Checker {
     }
 }
 
-/// The three aggregate symmetric-IU4 MoE descriptors: gfx1100 MQ4 (NT1), gfx1151 MQ4 (NT4) and
-/// gfx1201 MQ4 (NT4 resident, NT8 host-mapped). The gfx1100 row reuses the sealed-slab MQ4 K2
-/// module and serving entries ([`SLAB_K2_GFX1100_MQ4`]): one source for the NT1 entries.
-static MOE_SYM_IU4_KERNELS: [MoeSymIu4Kernel; 3] = [
+/// Header checker of the gfx1150 descriptor (RDNA3.5: the gfx1151 checker module compiled for gfx1150).
+fn moe_sym_iu4_checker_gfx1150() -> MoeSymIu4Checker {
+    MoeSymIu4Checker {
+        module: QWEN4_MOE_SYM_MODULE,
+        source: qwen4_moe_sym_gfx1151_hipcc_src,
+        symbol: QWEN4_MOE_SYM_CHECK,
+    }
+}
+
+/// The four aggregate symmetric-IU4 MoE descriptors: gfx1100 MQ4 (NT1), gfx1100-style gfx1150 MQ4
+/// (NT1; default off — KLD pending), gfx1151 MQ4 (NT4) and gfx1201 MQ4 (NT4 resident, NT8
+/// host-mapped). The gfx1100 and gfx1150 rows reuse the sealed-slab MQ4 K2 modules and serving
+/// entries ([`SLAB_K2_GFX1100_MQ4`], [`SLAB_K2_GFX1150_MQ4`]): one source for the NT1 entries.
+static MOE_SYM_IU4_KERNELS: [MoeSymIu4Kernel; 4] = [
     MoeSymIu4Kernel {
         arch: "gfx1100",
         qt: crate::expert_capabilities::QT_MQ4_XTS,
@@ -50970,7 +52198,6 @@ static MOE_SYM_IU4_KERNELS: [MoeSymIu4Kernel; 3] = [
         lds_bytes: [[0, 0], [0, 0]],
         max_slots: QWEN4_MOE_SYM_PM_MAX_SLOTS,
         down_row_repeat: None,
-        hipcc_twin: None,
         gate_producer: MoeSymIu4GateProducer {
             module: "mq_rotate_x_i4",
             require_c2: true,
@@ -50983,6 +52210,36 @@ static MOE_SYM_IU4_KERNELS: [MoeSymIu4Kernel; 3] = [
         },
         checker: moe_sym_iu4_checker_gfx1100,
         default_requested: true,
+    },
+    MoeSymIu4Kernel {
+        arch: "gfx1150",
+        qt: crate::expert_capabilities::QT_MQ4_XTS,
+        module: "qwen4_moe_iu4_sym_pm_gfx1150",
+        image: kernels::QWEN4_MOE_IU4_SYM_PM_GFX1150,
+        entries: [
+            [
+                "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1150",
+                "qwen4_moe_down_iu4_sym_pm_gfx1150",
+            ],
+            [
+                "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1150",
+                "qwen4_moe_down_iu4_sym_pm_gfx1150",
+            ],
+        ],
+        tiles_per_cta: [1, 1],
+        block_threads: QWEN4_MOE_SYM_NT1_BLOCK,
+        lds_bytes: [[0, 0], [0, 0]],
+        max_slots: QWEN4_MOE_SYM_PM_MAX_SLOTS,
+        down_row_repeat: None,
+        gate_producer: MoeSymIu4GateProducer {
+            module: "mq_rotate_x_i4",
+            require_c2: false,
+        },
+        down_producer: MoeSymIu4DownProducer::Hipcc {
+            module: QWEN4_MOE_ROTATE128_I4,
+        },
+        checker: moe_sym_iu4_checker_gfx1150,
+        default_requested: false,
     },
     MoeSymIu4Kernel {
         arch: "gfx1151",
@@ -50998,11 +52255,6 @@ static MOE_SYM_IU4_KERNELS: [MoeSymIu4Kernel; 3] = [
         lds_bytes: [[8192, 0], [8192, 0]],
         max_slots: QWEN4_MOE_SYM_PM_MAX_SLOTS,
         down_row_repeat: Some(QWEN4_MOE_SYM_PM_DOWN_GFX1151_RR),
-        hipcc_twin: Some(MoeSymIu4HipccTwin {
-            module: QWEN4_MOE_SYM_MODULE,
-            source: qwen4_moe_sym_gfx1151_hipcc_src,
-            entries: [QWEN4_MOE_SYM_GATE_UP, QWEN4_MOE_SYM_DOWN],
-        }),
         gate_producer: MoeSymIu4GateProducer {
             module: "mq_rotate_x_i4",
             require_c2: false,
@@ -51027,7 +52279,6 @@ static MOE_SYM_IU4_KERNELS: [MoeSymIu4Kernel; 3] = [
         lds_bytes: [[8192, 0], [16384, 0]],
         max_slots: QWEN4_MOE_SYM_PM_MAX_SLOTS,
         down_row_repeat: None,
-        hipcc_twin: None,
         gate_producer: MoeSymIu4GateProducer {
             module: "mq_rotate_x_i4",
             require_c2: false,
@@ -51073,7 +52324,6 @@ static MOE_SYM_IU4_GFX1201_MQ4_PLANAR: MoeSymIu4Kernel = MoeSymIu4Kernel {
     lds_bytes: [[8192, 0], [16384, 0]],
     max_slots: QWEN4_MOE_SYM_PM_MAX_SLOTS,
     down_row_repeat: None,
-    hipcc_twin: None,
     gate_producer: MoeSymIu4GateProducer {
         module: "mq_rotate_x_i4",
         require_c2: false,
@@ -51109,38 +52359,21 @@ pub fn moe_sym_iu4_kernel(
     }
 }
 
-/// gfx1201's symmetric MoE uses the native image even when the gfx1151 native-image kill switch
-/// (`HIPFIRE_QWEN4_MOE_SYM_PM`, `pm_switch`) is off: a descriptor without a hipcc twin is always
-/// native.
-pub(crate) fn moe_sym_iu4_native_selected(kernel: &MoeSymIu4Kernel, pm_switch: bool) -> bool {
-    kernel.hipcc_twin.is_none() || pm_switch
-}
-
 /// `[gate/up, down]` GEMM entries the launchers run for experts in VRAM or (`host_mapped`) in
-/// host-mapped memory: the builder entries, or the hipcc twin when the native image is not
-/// selected. The down entry carries the row repeat `down_rr` where the descriptor has row-repeat
-/// entries; a descriptor without them (and the hipcc twin) keeps one entry.
+/// host-mapped memory: the builder entries. The down entry carries the row repeat `down_rr`
+/// where the descriptor has row-repeat entries; a descriptor without them keeps one entry.
 pub(crate) fn moe_sym_iu4_symbols(
     kernel: &MoeSymIu4Kernel,
-    pm_switch: bool,
     down_rr: usize,
     host_mapped: bool,
 ) -> [&'static str; 2] {
-    match (
-        moe_sym_iu4_native_selected(kernel, pm_switch),
-        kernel.hipcc_twin.as_ref(),
-    ) {
-        (false, Some(twin)) => twin.entries,
-        _ => {
-            let h = usize::from(host_mapped);
-            let down = match (down_rr, kernel.down_row_repeat) {
-                (2, Some(rr)) => rr[0],
-                (4, Some(rr)) => rr[1],
-                _ => kernel.entries[h][1],
-            };
-            [kernel.entries[h][0], down]
-        }
-    }
+    let h = usize::from(host_mapped);
+    let down = match (down_rr, kernel.down_row_repeat) {
+        (2, Some(rr)) => rr[0],
+        (4, Some(rr)) => rr[1],
+        _ => kernel.entries[h][1],
+    };
+    [kernel.entries[h][0], down]
 }
 
 /// True when `hipcc_extra_flags` carries at least one `-DIU4_A4_CANDIDATES=` and every one is
@@ -51298,7 +52531,7 @@ const QWEN4_MOE_SYM_PM_DOWN_GFX1151_RR: [&str; 2] = [
 /// expert-run module `kernels::QWEN4_MOE_IU4_SYM_W3_NT4_PM_GFX1151` the route launches like the
 /// MQ4 gfx1151 NT4 entries (block 128, four 16-slot tiles per weight stream; down also with
 /// the row repeats of [`Gpu::qwen4_moe_sym_down_rr`], `[rr1, rr2, rr4]`). Every NT4 entry is
-/// bitwise the NT1 entry. There is no hipcc W3 entry: `HIPFIRE_QWEN4_MOE_SYM_PM=0` does not apply.
+/// bitwise the NT1 entry. There is no hipcc W3 entry.
 const QWEN4_MOE_SYM_W3_PM_MODULE_GFX1151: &str = "qwen4_moe_iu4_sym_w3_pm_gfx1151";
 const QWEN4_MOE_SYM_W3_PM_ENTRIES_GFX1151: [&str; 4] = [
     "qwen4_moe_gate_up_silu_iu4_sym_w3_pm_gfx1151",
@@ -51360,10 +52593,6 @@ fn qwen4_moe_group_module_src(arch: &str) -> (&'static str, &'static str) {
     }
 }
 const QWEN4_MOE_ROTATE128_I4: &str = "qwen4_moe_rotate128_i4";
-
-static QWEN4_TRUNK_IU4_RAGGED: LazyLock<bool> = LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_QWEN4_TRUNK_IU4_RAGGED").as_deref() != Ok("0")
-});
 
 /// Dense eligibility uses live rows, never a tensor's allocation capacity.
 pub fn qwen4_trunk_iu4_dense_rows(rows: usize) -> bool {
@@ -51483,11 +52712,7 @@ impl Gpu {
     /// claims the symmetric contract (`mq4v2_symmetric`) the dense SET
     /// kernels read.
     pub fn qwen4_trunk_iu4_requested(&self, mask: &crate::trunk_mask::Qwen4TrunkMask) -> bool {
-        !mask.is_empty()
-            && self.arch == "gfx1151"
-            && self.flags.iu4_prefill_enabled()
-            && self.flags.gfx11_iu4_symfold
-            && hipfire_config::developer_var("HIPFIRE_IU4_SYMFOLD").as_deref() != Ok("0")
+        !mask.is_empty() && self.arch == "gfx1151" && self.flags.iu4_prefill_enabled()
     }
 
     /// Whether a `rows`-row trunk projection takes the dense IU4 route: verified
@@ -51524,7 +52749,6 @@ impl Gpu {
             && !intent.suppresses_trunk_iu4()
             && !self.replay.is_recording()
             && !self.graphs.capture_mode
-            && *QWEN4_TRUNK_IU4_RAGGED
         {
             qwen4_trunk_iu4_ragged_rows_for(intent, rows)
         } else {
@@ -51661,7 +52885,6 @@ impl Gpu {
             || y_z.byte_size() < n * z_m * 4
             || y_beta.byte_size() < n * 48 * 4
             || y_alpha.byte_size() < n * 48 * 4
-            || hipfire_config::developer_var("HIPFIRE_V2B_ZBA_SCATTER").as_deref() == Ok("0")
         {
             return Ok(false);
         }
@@ -51689,13 +52912,13 @@ impl Gpu {
     pub fn qwen4_moe_sym_iu4_requested(&self) -> bool {
         match sym_iu4_request(
             self.qwen4_moe_sym_kernel(),
-            *QWEN4_MOE_SYM_IU4,
+            self.flags.qwen4_moe_sym_iu4,
             &self.flags.hipcc_extra_flags,
         ) {
             SymIu4Request::Requested => true,
             SymIu4Request::Off => false,
             SymIu4Request::Unsupported(reason) => {
-                if *QWEN4_MOE_SYM_IU4 == Some(true) {
+                if self.flags.qwen4_moe_sym_iu4 == Some(true) {
                     static NOTICE: std::sync::Once = std::sync::Once::new();
                     NOTICE.call_once(|| {
                         eprintln!("{}", sym_iu4_unsupported_notice(&self.arch, reason));
@@ -51802,7 +53025,7 @@ impl Gpu {
         self.moe32_gu
     }
 
-    /// Override `HIPFIRE_QWEN4_MOE_DOWN_DNI` for this device (the byte oracle toggles it in one process).
+    /// Override the default-on `dni` down for this device (the byte oracle toggles it in one process).
     pub fn set_moe_down_dni(&mut self, on: bool) {
         self.moe_down_dni = on;
     }
@@ -51847,18 +53070,14 @@ impl Gpu {
     /// the global IU4 prefill switch is explicitly off (`HIPFIRE_IU4_PREFILL=0`),
     /// and only when the device has a symmetric IU4 MoE descriptor
     /// ([`Self::qwen4_moe_sym_kernel`]: `has_iu4_wmma` plus a descriptor row,
-    /// today gfx1100, gfx1151 and gfx1201) whose PeaceMaker native image is
-    /// selected (the gfx1151 hipcc control under `HIPFIRE_QWEN4_MOE_SYM_PM=0` is
-    /// not part of this route), the frozen C2 A4 producer candidate set is in
+    /// today gfx1100, gfx1151 and gfx1201), the frozen C2 A4 producer candidate set is in
     /// force (`-DIU4_A4_CANDIDATES=2`, exactly as
     /// [`Self::qwen4_moe_sym_iu4_requested`]), and the slot-ops builder object
     /// exists ([`Self::moe_slot_ops_available`]). Independent of
     /// `HIPFIRE_QWEN4_MOE_SYM_IU4`. Row count, shape plan and verified headers are
     /// checked separately; this route has no row floor of its own here.
     pub fn moe_sym_iu4_requested(&self) -> bool {
-        let arch_ok = self
-            .qwen4_moe_sym_kernel()
-            .is_some_and(|kernel| moe_sym_iu4_native_selected(kernel, *QWEN4_MOE_SYM_PM));
+        let arch_ok = self.qwen4_moe_sym_kernel().is_some();
         moe_sym_iu4_admits(
             *MOE_SYM_IU4,
             self.flags.iu4_prefill,
@@ -51889,18 +53108,15 @@ impl Gpu {
     /// `[gate/up, down]` entry names the route's GEMM launchers run on this
     /// device for experts in VRAM or (`host_mapped`) in host-mapped memory, and
     /// a grouped call of `total_slots` real routed slots over `n_experts` table
-    /// entries: the descriptor's builder entries, or the gfx1151 hipcc entries under
-    /// `HIPFIRE_QWEN4_MOE_SYM_PM=0` ([`moe_sym_iu4_symbols`]). `total_slots` is `x_src_rows * x_row_div`
-    /// of the launcher (gate/up: tokens x top-k; down: flat slots x 1), NOT the
-    /// padded grouped rows; `n_experts` is the pointer-table length. Descriptor-level
-    /// routing (NT1 early-out, native-vs-hipcc selection, row repeat) matches the launcher;
+    /// entries: the descriptor's builder entries ([`moe_sym_iu4_symbols`]). `total_slots` is
+    /// `x_src_rows * x_row_div` of the launcher (gate/up: tokens x top-k; down: flat slots x 1),
+    /// NOT the padded grouped rows; `n_experts` is the pointer-table length. Descriptor-level
+    /// routing (NT1 early-out, row repeat) matches the launcher;
     /// wide-tile routing matches the launcher's resident gate/up NT8 selection below.
     /// On gfx1201 host-mapped experts take NT8 for both GEMMs. VRAM-resident experts widen
-    /// only gate/up, and only when the wide-tile flag resolves on (`HIPFIRE_MOE_IU4_WIDE_TILES`,
-    /// unset on at exact gfx1201; `=0` kills) with
-    /// `total_slots / n_experts >= 128`; the resident down entry is always NT4,
-    /// so a widened resident call reports the mixed pair (gate/up NT8, down NT4)
-    /// ([`qwen4_moe_sym_nt8_pair`]). gfx1151 has one NT4
+    /// only gate/up, on exact gfx1201 with `total_slots / n_experts >= 128`; the resident down
+    /// entry is always NT4, so a widened resident call reports the mixed pair (gate/up NT8,
+    /// down NT4) ([`qwen4_moe_sym_nt8_pair`]). gfx1151 has one NT4
     /// width and is unaffected by every argument but the arch. The down entry
     /// carries the row repeat of [`Gpu::qwen4_moe_sym_down_rr`]; the launcher's
     /// `m % (64 * rr)` check is what keeps its grid covering every row. gfx1100 has the
@@ -51916,48 +53132,34 @@ impl Gpu {
         if kernel.tiles_per_cta[usize::from(host_mapped)] == 1 {
             return Some(moe_sym_iu4_symbols(
                 kernel,
-                *QWEN4_MOE_SYM_PM,
                 self.qwen4_moe_sym_down_rr().unwrap_or(1),
                 host_mapped,
             ));
         }
         let arch = self.qwen4_moe_sym_arch_index()?;
-        let [gate_up_nt8, _down_nt8] = qwen4_moe_sym_nt8_pair(
-            self.arch.as_str(),
-            host_mapped,
-            self.flags.moe_iu4_wide_tiles,
-            total_slots,
-            n_experts,
-        )
-        .map(usize::from);
-        Some(if moe_sym_iu4_native_selected(kernel, *QWEN4_MOE_SYM_PM) {
-            let down = match self.qwen4_moe_sym_down_rr().unwrap_or(1) {
-                2 => QWEN4_MOE_SYM_PM_DOWN_GFX1151_RR[0],
-                4 => QWEN4_MOE_SYM_PM_DOWN_GFX1151_RR[1],
-                _ => kernel.entries[usize::from(host_mapped)][1],
-            };
-            let gate_up = if gate_up_nt8 == 1 && !host_mapped && arch == 1 {
-                // The descriptor's own NT8 gate/up entry: the drop-zero planar bundle (DESIGN F1)
-                // has its `..._sym_p_pm_..._nt8`, a hard-coded aggregate entry would bind the
-                // planar pointer table to the wrong contract.
-                kernel.entries[1][0]
-            } else {
-                kernel.entries[usize::from(host_mapped)][0]
-            };
-            [gate_up, down]
-        } else if let Some(twin) = kernel.hipcc_twin.as_ref() {
-            twin.entries
+        let [gate_up_nt8, _down_nt8] =
+            qwen4_moe_sym_nt8_pair(self.arch.as_str(), host_mapped, total_slots, n_experts)
+                .map(usize::from);
+        let down = match self.qwen4_moe_sym_down_rr().unwrap_or(1) {
+            2 => QWEN4_MOE_SYM_PM_DOWN_GFX1151_RR[0],
+            4 => QWEN4_MOE_SYM_PM_DOWN_GFX1151_RR[1],
+            _ => kernel.entries[usize::from(host_mapped)][1],
+        };
+        let gate_up = if gate_up_nt8 == 1 && !host_mapped && arch == 1 {
+            // The descriptor's own NT8 gate/up entry: the drop-zero planar bundle (DESIGN F1)
+            // has its `..._sym_p_pm_..._nt8`, a hard-coded aggregate entry would bind the
+            // planar pointer table to the wrong contract.
+            kernel.entries[1][0]
         } else {
-            [QWEN4_MOE_SYM_GATE_UP, QWEN4_MOE_SYM_DOWN]
-        })
+            kernel.entries[usize::from(host_mapped)][0]
+        };
+        Some([gate_up, down])
     }
     /// Widened reporting twin of [`Gpu::qwen4_moe_sym_gemm_symbols`]: the
     /// canonical native pair, except a VRAM-resident gfx1201 call whose real
-    /// slots per expert reach 128 while the F2 opt-in
-    /// (`HIPFIRE_MOE_IU4_WIDE_TILES`, unset on at exact gfx1201) resolves on
-    /// reports the NT8 gate/up entry with the incumbent NT4 down (the mixed
-    /// pair the launcher runs; see the F2 substitution in
-    /// [`Gpu::qwen4_moe_sym_gemm`]).
+    /// slots per expert reach 128 reports the NT8 gate/up entry with the
+    /// incumbent NT4 down (the mixed pair the launcher runs; see the F2
+    /// substitution in [`Gpu::qwen4_moe_sym_gemm`]).
     pub fn qwen4_moe_sym_gemm_symbols_wide(
         &self,
         host_mapped: bool,
@@ -51967,13 +53169,7 @@ impl Gpu {
         let mut pair = self.qwen4_moe_sym_gemm_symbols(host_mapped, total_slots, n_experts)?;
         if !host_mapped
             && self.arch.as_str() == "gfx1201"
-            && qwen4_moe_sym_nt8_pair(
-                self.arch.as_str(),
-                host_mapped,
-                self.flags.moe_iu4_wide_tiles,
-                total_slots,
-                n_experts,
-            )[0]
+            && qwen4_moe_sym_nt8_pair(self.arch.as_str(), host_mapped, total_slots, n_experts)[0]
         {
             pair[0] = self.qwen4_moe_sym_kernel()?.entries[1][0];
         }
@@ -52004,14 +53200,12 @@ impl Gpu {
     /// Down-GEMM row repeat: contiguous 64-row blocks one workgroup covers
     /// (`grid.x = m / (64 * rr)`). `HIPFIRE_QWEN4_MOE_SYM_DOWN_RR` (1, 2 or 4)
     /// applies on a descriptor with row-repeat entries (the gfx1151 builder PM
-    /// entries) only; every other path, gfx1201, gfx1100 and
-    /// `HIPFIRE_QWEN4_MOE_SYM_PM=0` included, is 1. A value other than 1/2/4
-    /// is an error where it would apply.
+    /// entries) only; every other path, gfx1201 and gfx1100 included, is 1. A value other
+    /// than 1/2/4 is an error where it would apply.
     pub fn qwen4_moe_sym_down_rr(&self) -> HipResult<usize> {
-        let applies = self.qwen4_moe_sym_kernel().is_some_and(|kernel| {
-            kernel.down_row_repeat.is_some()
-                && moe_sym_iu4_native_selected(kernel, *QWEN4_MOE_SYM_PM)
-        });
+        let applies = self
+            .qwen4_moe_sym_kernel()
+            .is_some_and(|kernel| kernel.down_row_repeat.is_some());
         if !applies {
             return Ok(1);
         }
@@ -52031,7 +53225,6 @@ impl Gpu {
                 kernel.arch == "gfx1201"
                     && kernel.tiles_per_cta[0] != 1
                     && kernel.tiles_per_cta[1] != 1
-                    && moe_sym_iu4_native_selected(kernel, *QWEN4_MOE_SYM_PM)
             })
     }
 
@@ -52566,14 +53759,13 @@ impl Gpu {
         Ok(prepared)
     }
 
-    /// Whether the Qwen4 MoE front producer ([`Gpu::qwen4_moe_front_producer`]) may replace
+    /// Whether the Qwen4 MoE front producer ([`Gpu::qwen4_moe_front_producer`]) replaces
     /// the sealed grouped prefill's `convert_f32_to_f16` + `mq_rotate_x_i4` (and the dead
-    /// F32 `mq_rotate_x`): exact gfx1201 or exact gfx1151, `HIPFIRE_QWEN4_MOE_FRONT_FUSE` not
-    /// `0`, the aggregate symmetric IU4 descriptor present, and no recorder or graph capture
-    /// (the F16 scratch is written by a fresh producer launch, not a recorded conversion).
+    /// F32 `mq_rotate_x`): exact gfx1201 or exact gfx1151, the aggregate symmetric IU4
+    /// descriptor present, and no recorder or graph capture (the F16 scratch is written by
+    /// a fresh producer launch, not a recorded conversion). Otherwise the unfused chain runs.
     pub fn qwen4_moe_front_fuse_applies(&self) -> bool {
-        *QWEN4_MOE_FRONT_FUSE
-            && (self.arch_caps.is_gfx1201() || self.arch == "gfx1151")
+        (self.arch_caps.is_gfx1201() || self.arch == "gfx1151")
             && self.qwen4_moe_sym_kernel().is_some()
             && !self.replay.is_recording()
             && !self.graphs.capture_mode
@@ -52624,7 +53816,7 @@ impl Gpu {
     }
 
     /// [`Gpu::qwen4_moe_front_producer`] plus the shared-expert INT8 route's A8 blocks of the
-    /// same rotated rows (`HIPFIRE_QWEN4_SHARED_INT8`, `shared_i8.rs`): one read of `x` yields the
+    /// same rotated rows (`shared_i8.rs`): one read of `x` yields the
     /// IU4 sidecar, the F16 X (shared F16 scratch) and the `block_i8_128` blocks
     /// ([`Gpu::mq6_i8_prepare_x`]'s bytes), the latter returned as a prepared handle valid until
     /// the next INT8 activation producer call. Callers gate with
@@ -52723,8 +53915,8 @@ impl Gpu {
     /// nothing.
     ///
     /// Runs the exact PeaceMaker twin ([`Gpu::qwen4_moe_rotate128_i4_pm`]) when
-    /// [`Gpu::moe_rotate_i4_pm_selected`] holds (`HIPFIRE_MOE_ROTATE_I4_PM=1` on exact
-    /// gfx1201, the symmetric IU4 route requested, C2, a supported shape; off by default),
+    /// [`Gpu::moe_rotate_i4_pm_selected`] holds (exact gfx1201, the symmetric IU4 route
+    /// requested, C2, a supported shape),
     /// otherwise the descriptor's embedded row-local producer at its own `k` (gfx1100 K3,
     /// `k == 640`), otherwise the HIP incumbent ([`Gpu::qwen4_moe_rotate128_i4_incumbent`],
     /// any `k % 128 == 0`: the A3B down `k == 512` on gfx1100). All write the same bytes, so
@@ -52975,8 +54167,7 @@ impl Gpu {
     /// tiles untouched. `xq` is the [`Gpu::qwen4_moe_rotate256_i4`] handle of
     /// `x_src_rows` tokens; `x_row_div` = top-k. `host_mapped`: the experts
     /// behind `ptrs` live in host-mapped memory (selects the NT8 entries on gfx1201; resident
-    /// experts take the gate/up NT8 entry only when the wide-tile flag resolves on
-    /// (`HIPFIRE_MOE_IU4_WIDE_TILES`, unset on at exact gfx1201) with
+    /// experts take the gate/up NT8 entry on exact gfx1201 with
     /// `x_src_rows * x_row_div` real slots >= 128 per expert-table entry, see
     /// [`Gpu::qwen4_moe_sym_gemm_symbols`]).
     #[allow(clippy::too_many_arguments)]
@@ -53573,8 +54764,7 @@ impl Gpu {
     /// Shared 64-byte kernarg launch (the 60-byte frozen ABI plus trailing `n_experts`) of the two
     /// grouped IU4 GEMMs of this device's [`MoeSymIu4Kernel`]: an NT1 descriptor launches through
     /// [`Gpu::qwen4_moe_sym_nt1_gemm`]; an NT4/NT8 descriptor launches the certified builder
-    /// entry, or with `HIPFIRE_QWEN4_MOE_SYM_PM=0` on a descriptor with a hipcc twin (gfx1151)
-    /// the byte-identical hipcc entry. Only the descriptor's own image is ever loaded.
+    /// entry. Only the descriptor's own image is ever loaded.
     fn qwen4_moe_sym_gemm(
         &mut self,
         [down, host_mapped]: [bool; 2],
@@ -53591,12 +54781,7 @@ impl Gpu {
         };
         let kernel = self.qwen4_moe_sym_require(what)?;
         let h = usize::from(host_mapped);
-        if grouped_plane
-            && (!down
-                || self.arch != "gfx1201"
-                || kernel.tiles_per_cta[h] == 1
-                || !moe_sym_iu4_native_selected(kernel, *QWEN4_MOE_SYM_PM))
-        {
+        if grouped_plane && (!down || self.arch != "gfx1201" || kernel.tiles_per_cta[h] == 1) {
             return Err(hip_bridge::HipError::new(
                 0,
                 "qwen4_moe_sym_gemm: the grouped-position plane needs the exact-gfx1201 PM NT4/NT8 down entry",
@@ -53616,7 +54801,6 @@ impl Gpu {
             self.moe_route_census.count_sym_iu4(down);
             return Ok(());
         }
-        let pm = moe_sym_iu4_native_selected(kernel, *QWEN4_MOE_SYM_PM);
         // Row blocks per workgroup: the down symbol and grid.x both come from
         // this one value, so a launch never covers fewer rows than `m`.
         let rr = if down {
@@ -53633,9 +54817,7 @@ impl Gpu {
         let baseline_func = self
             .qwen4_moe_sym_gemm_symbols(host_mapped, total_slots, n_experts)
             .map(|[gate_up, dn]| if down { dn } else { gate_up })
-            .unwrap_or_else(|| {
-                moe_sym_iu4_symbols(kernel, *QWEN4_MOE_SYM_PM, rr, host_mapped)[usize::from(down)]
-            });
+            .unwrap_or_else(|| moe_sym_iu4_symbols(kernel, rr, host_mapped)[usize::from(down)]);
         let func = if down {
             baseline_func
         } else {
@@ -53648,10 +54830,9 @@ impl Gpu {
         let block = kernel.block_threads[usize::from(down)];
         // The grouped-position twin of the selected NT entry: same grid, ABI and bytes, its own bundle.
         let func = qwen4_moe_down_gp_entry(func, grouped_plane);
-        // The slot and Y-byte bounds belong to the builder entries; the incumbent hipcc entry
-        // (pm == false) is not bound.
+        // The slot and Y-byte bounds belong to the builder entries.
         let [mv, kv, dv, gv, sv] =
-            moe_sym_iu4_extents(func, down, rr, pm.then_some(kernel.max_slots), dims)?;
+            moe_sym_iu4_extents(func, down, rr, Some(kernel.max_slots), dims)?;
         let grid = [(dims[0] / (64 * rr)) as u32, tiles_y, 1];
         self.bind_thread()?;
         let operands = crate::kernel_abi::moe_sym_bindings(
@@ -53676,7 +54857,7 @@ impl Gpu {
             grid,
             block,
         )?;
-        if pm && func == QWEN4_MOE_SYM_STREAM8_GATE_UP {
+        if func == QWEN4_MOE_SYM_STREAM8_GATE_UP {
             self.ensure_embedded_kernel(
                 QWEN4_MOE_SYM_STREAM8_MODULE,
                 kernels::QWEN4_MOE_GATE_UP_STREAM8_PM_GFX1151,
@@ -53684,10 +54865,7 @@ impl Gpu {
             )?;
         } else {
             let (module, image) = qwen4_moe_down_gp_image(kernel, grouped_plane);
-            match (pm, kernel.hipcc_twin.as_ref()) {
-                (false, Some(twin)) => self.ensure_kernel(twin.module, (twin.source)(), func)?,
-                _ => self.ensure_embedded_kernel(module, image, func)?,
-            }
+            self.ensure_embedded_kernel(module, image, func)?;
         }
         let mut kparams = [std::ptr::null_mut::<c_void>(); hipfire_kernel_abi::MAX_FIELDS];
         let nk = crate::kernel_abi::kernel_params(&mut v, &mut kparams)?;
@@ -53728,54 +54906,158 @@ impl Gpu {
 mod tests {
     use super::*;
 
+    /// The fused HC-down launch geometry per arch, shape and row count: Flash-Next and the gfx1151
+    /// entries keep their whole-M workgroups (grid.y 1); the gfx1201 35B entry splits M into four
+    /// groups of one 64-row wave by two B waves up to `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS - 1` rows,
+    /// and the kernel module defines the same split; from there on the 35B launch is the whole-M
+    /// 512-thread entry of 128 tokens per workgroup.
+    #[test]
+    fn hc_down_fused_geometry_matches_the_kernel_modules() {
+        let rows = 2048;
+        let (_, _, entry, fn_1201) = hc_down_fused_entry(false, false, rows);
+        assert_eq!(entry, "qwen4_hc_down_fused_b64_k32");
+        assert_eq!(fn_1201.grid(rows), [32, 1, 1]);
+        assert_eq!(fn_1201.threads, 256);
+        assert_eq!(fn_1201.grid(2049), [33, 1, 1]);
+        // The Flash-Next shape never takes the 35B wide entry, whatever the rows.
+        let (_, _, entry, _) = hc_down_fused_entry(false, false, 4096);
+        assert_eq!(entry, "qwen4_hc_down_fused_b64_k32");
+        let (_, src, entry, a35) = hc_down_fused_entry(false, true, rows);
+        assert_eq!(entry, "qwen4_hc_down_fused_m256_b64_k32");
+        assert_eq!(a35.grid(rows), [32, 4, 1]);
+        assert_eq!(a35.grid(2049), [33, 4, 1]);
+        // One 64-row M wave by two B waves: 64 threads, the module's own HD_MSPLIT_DEF.
+        assert_eq!(a35.threads, 64);
+        assert!(src.contains("#define HD_MSPLIT_DEF 4\n"));
+        assert!(src.contains("#define HD_WP_DEF 4\n") && src.contains("#define HD_M_DEF 256\n"));
+        assert!(!kernels::QWEN4_HC_DOWN_FUSED_SRC.contains("#define HD_MSPLIT_DEF 4"));
+        // The four-group entry is taken at every row count below the wide floor, the wide one from it.
+        for rows in [1, 512, 1536, HC_DOWN_FUSED_35B_WIDE_MIN_ROWS - 1] {
+            let (_, _, entry, _) = hc_down_fused_entry(false, true, rows);
+            assert_eq!(entry, "qwen4_hc_down_fused_m256_b64_k32", "rows {rows}");
+        }
+        let wide_floor = HC_DOWN_FUSED_35B_WIDE_MIN_ROWS;
+        assert_eq!(wide_floor, 2049);
+        for rows in [wide_floor, 3072, 4096, 4097, 8192] {
+            let (module, wide_src, entry, wide) = hc_down_fused_entry(false, true, rows);
+            assert_eq!(module, "qwen4_hc_down_fused_m256_wide", "rows {rows}");
+            assert_eq!(entry, "qwen4_hc_down_fused_m256_b128_k32", "rows {rows}");
+            // Whole-M workgroup of four 64-row M waves by four 32-token B waves: 512 threads,
+            // 128 tokens per workgroup, the module's own HD_MSPLIT_DEF 1 / HD_NWN_DEF 4.
+            assert_eq!((wide.tile_rows, wide.threads, wide.m_groups), (128, 512, 1));
+            assert_eq!(wide.grid(rows)[1..], [1, 1]);
+            assert!(wide_src.contains("#define HD_MSPLIT_DEF 1\n"));
+            assert!(wide_src.contains("#define HD_NWN_DEF 4\n"));
+            assert!(
+                wide_src.contains("#define HD_WP_DEF 4\n")
+                    && wide_src.contains("#define HD_M_DEF 256\n")
+            );
+        }
+        assert_eq!(
+            hc_down_fused_entry(false, true, 4096).3.grid(4096),
+            [32, 1, 1]
+        );
+        assert_eq!(
+            hc_down_fused_entry(false, true, 4097).3.grid(4097),
+            [33, 1, 1]
+        );
+        for (gfx1151, m256) in [(true, false), (true, true)] {
+            // gfx1151 keeps its whole-M entries at any row count.
+            for rows in [rows, 4096] {
+                let (_, _, _, g) = hc_down_fused_entry(gfx1151, m256, rows);
+                assert_eq!(g.grid(rows)[1..], [1, 1], "gfx1151 m256={m256}");
+            }
+            let (_, _, _, g) = hc_down_fused_entry(gfx1151, m256, rows);
+            assert_eq!(g.grid(rows), [64, 1, 1], "gfx1151 m256={m256}");
+        }
+    }
+
     #[test]
     fn hc_down_fused_predicate_covers_arch_shape_flags_and_boundaries() {
-        let ok =
-            |arch, en, m, k, rows, rec, cap| hc_down_fused_selected(arch, en, m, k, rows, rec, cap);
+        let ok = |arch, m, k, rows, rec, cap| hc_down_fused_selected(arch, m, k, rows, rec, cap);
         let min = HC_DOWN_FUSED_MIN_ROWS;
-        assert!(ok("gfx1201", true, 320, 10240, min, false, false));
-        assert!(ok("gfx1201", true, 320, 10240, 4096, false, false));
-        assert!(!ok("gfx1201", true, 320, 10240, min - 1, false, false));
-        assert!(!ok("gfx1201", true, 320, 10240, 0, false, false));
-        assert!(!ok("gfx1201", false, 320, 10240, 4096, false, false));
-        assert!(!ok("gfx1201", true, 320, 10240, 4096, true, false));
-        assert!(!ok("gfx1201", true, 320, 10240, 4096, false, true));
-        assert!(!ok("gfx1201", true, 320, 10240, 4096, true, true));
-        assert!(!ok("gfx1201", true, 319, 10240, 4096, false, false));
-        assert!(!ok("gfx1201", true, 321, 10240, 4096, false, false));
-        assert!(!ok("gfx1201", true, 320, 10239, 4096, false, false));
-        assert!(!ok("gfx1201", true, 320, 10496, 4096, false, false));
-        for arch in ["gfx1200", "gfx1100", "gfx1030", "gfx1201x", "gfx1151x", ""] {
-            assert!(!ok(arch, true, 320, 10240, 4096, false, false), "{arch}");
-        }
-        // gfx1151: the measured 1024-row crossover, same shape / flag / size rules.
-        let min1151 = HC_DOWN_FUSED_GFX1151_MIN_ROWS;
-        assert_eq!(min1151, 1024);
-        assert!(ok("gfx1151", true, 320, 10240, min1151, false, false));
+        let min35 = HC_DOWN_FUSED_35B_MIN_ROWS;
+        assert!(ok("gfx1201", 320, 10240, min, false, false));
+        // The Qwen4-35B-A3B shape (low rank 256, K = 4 x 2048): same arch / row / flag rules,
+        // and neither half of either shape mixes with the other.
+        assert!(ok("gfx1201", 256, 8192, min35, false, false));
+        assert!(ok("gfx1201", 256, 8192, 4096, false, false));
+        assert!(!ok("gfx1201", 256, 8192, min35 - 1, false, false));
+        assert!(!ok("gfx1201", 256, 8192, 32, false, false));
+        assert!(min35 <= min);
+        assert!(!ok("gfx1201", 256, 8192, 4096, true, false));
+        assert!(!ok("gfx1201", 256, 8192, 4096, false, true));
+        assert!(!ok("gfx1201", 256, 10240, 4096, false, false));
+        assert!(!ok("gfx1201", 320, 8192, 4096, false, false));
+        assert!(!ok("gfx1201", 255, 8192, 4096, false, false));
+        assert!(!ok("gfx1201", 256, 8191, 4096, false, false));
+        assert!(!ok("gfx1201", 256, 8448, 4096, false, false));
         assert!(ok(
             "gfx1151",
-            true,
+            256,
+            8192,
+            HC_DOWN_FUSED_GFX1151_MIN_ROWS,
+            false,
+            false
+        ));
+        assert!(!ok(
+            "gfx1151",
+            256,
+            8192,
+            HC_DOWN_FUSED_GFX1151_MIN_ROWS - 1,
+            false,
+            false
+        ));
+        assert!(!ok("gfx1151", 256, 8192, 8192, true, false));
+        assert!(!ok("gfx1151", 256, 8192, 8192, false, true));
+        assert!(!ok("gfx1151", 256, 10240, 8192, false, false));
+        for arch in ["gfx1200", "gfx1100", "gfx1030", ""] {
+            assert!(!ok(arch, 256, 8192, 4096, false, false), "{arch}");
+        }
+        // rows * k * 2 < 2^32 at K = 8192: 262143 rows * 16384 B is under, 262144 rows is 2^32.
+        assert!(ok("gfx1201", 256, 8192, 262_143, false, false));
+        assert!(!ok("gfx1201", 256, 8192, 262_144, false, false));
+        assert!(hc_down_fused_shape(320, 10240) && hc_down_fused_shape(256, 8192));
+        assert!(!hc_down_fused_shape(256, 10240) && !hc_down_fused_shape(320, 8192));
+        assert!(ok("gfx1201", 320, 10240, 4096, false, false));
+        assert!(!ok("gfx1201", 320, 10240, min - 1, false, false));
+        assert!(!ok("gfx1201", 320, 10240, 0, false, false));
+        assert!(!ok("gfx1201", 320, 10240, 4096, true, false));
+        assert!(!ok("gfx1201", 320, 10240, 4096, false, true));
+        assert!(!ok("gfx1201", 320, 10240, 4096, true, true));
+        assert!(!ok("gfx1201", 319, 10240, 4096, false, false));
+        assert!(!ok("gfx1201", 321, 10240, 4096, false, false));
+        assert!(!ok("gfx1201", 320, 10239, 4096, false, false));
+        assert!(!ok("gfx1201", 320, 10496, 4096, false, false));
+        for arch in ["gfx1200", "gfx1100", "gfx1030", "gfx1201x", "gfx1151x", ""] {
+            assert!(!ok(arch, 320, 10240, 4096, false, false), "{arch}");
+        }
+        // gfx1151: the measured 1024-row crossover, same shape / size rules.
+        let min1151 = HC_DOWN_FUSED_GFX1151_MIN_ROWS;
+        assert_eq!(min1151, 1024);
+        assert!(ok("gfx1151", 320, 10240, min1151, false, false));
+        assert!(ok(
+            "gfx1151",
             320,
             10240,
             HC_DOWN_FUSED_MIN_ROWS,
             false,
             false
         ));
-        assert!(ok("gfx1151", true, 320, 10240, 8192, false, false));
-        assert!(ok("gfx1151", true, 320, 10240, 16384, false, false));
-        assert!(!ok("gfx1151", true, 320, 10240, min1151 - 1, false, false));
-        assert!(!ok("gfx1151", true, 320, 10240, 512, false, false));
-        assert!(!ok("gfx1151", false, 320, 10240, 8192, false, false));
-        assert!(!ok("gfx1151", true, 320, 10240, 8192, true, false));
-        assert!(!ok("gfx1151", true, 320, 10240, 8192, false, true));
-        assert!(!ok("gfx1151", true, 319, 10240, 8192, false, false));
-        assert!(!ok("gfx1151", true, 320, 10496, 8192, false, false));
-        assert!(ok("gfx1151", true, 320, 10240, 209_715, false, false));
-        assert!(!ok("gfx1151", true, 320, 10240, 209_716, false, false));
+        assert!(ok("gfx1151", 320, 10240, 8192, false, false));
+        assert!(ok("gfx1151", 320, 10240, 16384, false, false));
+        assert!(!ok("gfx1151", 320, 10240, min1151 - 1, false, false));
+        assert!(!ok("gfx1151", 320, 10240, 512, false, false));
+        assert!(!ok("gfx1151", 320, 10240, 8192, true, false));
+        assert!(!ok("gfx1151", 320, 10240, 8192, false, true));
+        assert!(!ok("gfx1151", 319, 10240, 8192, false, false));
+        assert!(!ok("gfx1151", 320, 10496, 8192, false, false));
+        assert!(ok("gfx1151", 320, 10240, 209_715, false, false));
+        assert!(!ok("gfx1151", 320, 10240, 209_716, false, false));
         // rows * k * 2 < 2^32: 209715 rows * 20480 B = 4_294_963_200 (< 2^32), 209716 is over.
-        assert!(ok("gfx1201", true, 320, 10240, 209_715, false, false));
-        assert!(!ok("gfx1201", true, 320, 10240, 209_716, false, false));
-        assert!(!ok("gfx1201", true, 320, 10240, usize::MAX, false, false));
+        assert!(ok("gfx1201", 320, 10240, 209_715, false, false));
+        assert!(!ok("gfx1201", 320, 10240, 209_716, false, false));
+        assert!(!ok("gfx1201", 320, 10240, usize::MAX, false, false));
     }
 
     #[test]
@@ -54050,30 +55332,14 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_x_lds_parses_auto_on_off() {
-        assert_eq!(Qwen4MoeXLds::parse(None), Qwen4MoeXLds::Auto);
-        assert_eq!(Qwen4MoeXLds::parse(Some("auto")), Qwen4MoeXLds::Auto);
-        assert_eq!(Qwen4MoeXLds::parse(Some("1")), Qwen4MoeXLds::On);
-        assert_eq!(Qwen4MoeXLds::parse(Some("0")), Qwen4MoeXLds::Off);
-    }
-
-    #[test]
-    fn qwen4_moe_x_lds_auto_arms_only_on_the_gfx1151_f16_route() {
-        use Qwen4MoeXLds::{Auto, Off, On};
+    fn qwen4_moe_x_lds_arms_only_on_the_gfx1151_f16_route() {
         // IU4 selected (the GPTQ3 default on gfx1151): off.
-        assert!(!qwen4_moe_x_lds_armed(Auto, true, true));
+        assert!(!qwen4_moe_x_lds_armed(true, true));
         // IU4 not selected (`HIPFIRE_QWEN4_MOE_SYM_IU4=0`, asymmetric experts) on gfx1151: on.
-        assert!(qwen4_moe_x_lds_armed(Auto, true, false));
+        assert!(qwen4_moe_x_lds_armed(true, false));
         // Any other arch: off, IU4 or not.
-        assert!(!qwen4_moe_x_lds_armed(Auto, false, false));
-        assert!(!qwen4_moe_x_lds_armed(Auto, false, true));
-        // `0` is the kill switch.
-        assert!(!qwen4_moe_x_lds_armed(Off, true, false));
-        assert!(!qwen4_moe_x_lds_armed(Off, true, true));
-        // `1` forces it where admissible, and only there.
-        assert!(qwen4_moe_x_lds_armed(On, true, false));
-        assert!(!qwen4_moe_x_lds_armed(On, true, true));
-        assert!(!qwen4_moe_x_lds_armed(On, false, false));
+        assert!(!qwen4_moe_x_lds_armed(false, false));
+        assert!(!qwen4_moe_x_lds_armed(false, true));
     }
 
     #[test]
@@ -54175,7 +55441,7 @@ mod tests {
                 return;
             }
         };
-        if !(gpu.arch_caps.has_wmma_w32() || gpu.qwen4_f16_wmma_gfx1201()) || !*QWEN4_F16_WMMA {
+        if !(gpu.arch_caps.has_wmma_w32() || gpu.qwen4_f16_wmma_gfx1201()) {
             eprintln!("skip: no Qwen4 F16 WMMA route on {}", gpu.arch);
             return;
         }
@@ -54523,48 +55789,35 @@ mod tests {
     }
 
     #[test]
-    fn residual_kill_switch_dominates_ldsstage_and_ksplit() {
+    fn residual_verify_tier_prefers_ldsstage_then_ksplit() {
         // K = 2048 admits both optimized tiers (K % 512 == 0, ks table -> kw=4).
-        // Kill switch restores base even with the ldsstage enabled (the F16 bug).
-        assert_eq!(
-            ResidualVerifyTier::Base,
-            Gpu::residual_verify_tier(true, true, 2048)
-        );
-        assert_eq!(
-            ResidualVerifyTier::Base,
-            Gpu::residual_verify_tier(true, false, 2048)
-        );
-        // Preserved enabled/disabled routing with the kill switch off.
         assert_eq!(
             ResidualVerifyTier::LdsStage,
-            Gpu::residual_verify_tier(false, true, 2048)
+            Gpu::residual_verify_tier(true, 2048)
         );
         assert_eq!(
             ResidualVerifyTier::Ksplit { kw: 4 },
-            Gpu::residual_verify_tier(false, false, 2048)
+            Gpu::residual_verify_tier(false, 2048)
         );
         // Large-K split widths still route through the table (kw=8).
         assert_eq!(
             ResidualVerifyTier::Ksplit { kw: 8 },
-            Gpu::residual_verify_tier(false, false, 12288)
+            Gpu::residual_verify_tier(false, 12288)
         );
         assert_eq!(
             ResidualVerifyTier::LdsStage,
-            Gpu::residual_verify_tier(false, true, 12288)
+            Gpu::residual_verify_tier(true, 12288)
         );
         // Unsupported K (K/256 odd, no kw divides it) restores base.
         assert_eq!(
             ResidualVerifyTier::Base,
-            Gpu::residual_verify_tier(false, true, 768)
+            Gpu::residual_verify_tier(true, 768)
         );
         assert_eq!(
             ResidualVerifyTier::Base,
-            Gpu::residual_verify_tier(false, false, 1000)
+            Gpu::residual_verify_tier(false, 1000)
         );
-        assert_eq!(
-            ResidualVerifyTier::Base,
-            Gpu::residual_verify_tier(false, true, 0)
-        );
+        assert_eq!(ResidualVerifyTier::Base, Gpu::residual_verify_tier(true, 0));
     }
 
     /// Every gfx1151 BF16 multirow route (R16 allowlist shapes and the
@@ -55003,7 +56256,7 @@ mod tests {
         }
     }
 
-    /// The builder-module MQ6 overwrite GEMM (`HIPFIRE_QWEN4_MQ6_X4_PM`) must
+    /// The builder-module MQ6 overwrite GEMM (the `pm` route) must
     /// produce the hipcc `gemm_mq6g256v2_wmma_gfx12_bt8_x4` bytes: the 64-row
     /// entry (M <= 64), the 128-row entry with a full and a ragged row tail,
     /// the 256-row `_w16` entry (whole 32-workgroup rounds, incl. a ragged row
@@ -55317,7 +56570,7 @@ mod tests {
         }
     }
 
-    /// The gfx1201 HC-down tile (`HIPFIRE_QWEN4_HC_DOWN_TILE`) must produce the
+    /// The gfx1201 HC-down tile must produce the
     /// 64 x 128 p_s4 tile's bytes: real 320-row shapes, a ragged token tail in
     /// the last 80-token block and ragged rows in the last 160-row block.
     #[test]
@@ -55382,7 +56635,7 @@ mod tests {
         }
     }
 
-    /// The fused HC-down + activation launch (`HIPFIRE_QWEN4_HC_DOWN_FUSED`) must write the
+    /// The fused HC-down + activation launch must write the
     /// chain's packed BF16 bytes: the production GEMM (gfx1201: split-K + reducer; gfx1151: the
     /// ascending-K 160 x 64 tile) followed by `hc_activation_fused_f32` with `bf16_out`, on the
     /// real 320 x 10240 shape, with a ragged last tile, NaN/inf/zero/subnormal-F16 operands and
@@ -55397,12 +56650,18 @@ mod tests {
                 return;
             }
         };
+        // Flash-Next (320 x 10240) and the Qwen4-35B-A3B HC down (256 x 8192).
+        for (m, k) in [(320usize, 10240usize), (256, 8192)] {
+            hc_down_fused_chain_bytes_at(&mut gpu, m, k);
+        }
+    }
+
+    fn hc_down_fused_chain_bytes_at(gpu: &mut Gpu, m: usize, k: usize) {
         let min_rows = if gpu.arch.as_str() == "gfx1151" {
             HC_DOWN_FUSED_GFX1151_MIN_ROWS
         } else {
             HC_DOWN_FUSED_MIN_ROWS
         };
-        let (m, k) = (320usize, 10240usize);
         let bytes = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         // BF16 weights |w| in [2^-9, 2^-6) and F16 inputs |x| in [0.25, 1), mixed signs;
         // some rows carry NaN / inf / +-0 / F16 subnormal inputs.
@@ -55414,7 +56673,15 @@ mod tests {
             .expect("weight upload");
         weight.dtype = DType::BF16;
         let specials = [0x7e00u16, 0xfc00, 0x7c00, 0x0000, 0x8000, 0x0001, 0x83ff];
-        for rows in [min_rows, 4099usize] {
+        // The 35B shape also walks both gfx1201 entries of the launch: the four-group entry up to
+        // 2048 rows, the whole-M 512-thread entry from `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS` (ragged
+        // last tiles at 2049 / 3073 / 4099, whole tiles at 4096, more than one 4096-row chunk at 4608).
+        let rows_list: &[usize] = if m == 256 && gpu.arch.as_str() == "gfx1201" {
+            &[min_rows, 2048, 2049, 3073, 4096, 4099, 4608]
+        } else {
+            &[min_rows, 4099]
+        };
+        for &rows in rows_list {
             let x_bits: Vec<u16> = (0..rows * k)
                 .map(|i| {
                     let row = i / k;
@@ -55445,7 +56712,7 @@ mod tests {
             gpu.gemm_bf16_xf16_f16_wmma(&weight, &x, &y, m, k, rows)
                 .expect("chain GEMM");
             crate::tensor_ops::hc_activation_fused_f32(
-                &mut gpu,
+                gpu,
                 &crate::tensor_ops::HcActivationFused {
                     values: &y,
                     scale: 0.25,
@@ -55556,7 +56823,7 @@ mod tests {
     #[test]
     fn every_slab_k2_metadata_symbol_has_a_kernel_abi_contract() {
         let mut rows = 0;
-        for arch in ["gfx1100", "gfx1151", "gfx1201"] {
+        for arch in ["gfx1100", "gfx1150", "gfx1151", "gfx1201"] {
             for codec in 0u8..=255 {
                 let Some(k2) = slab_k2_metadata(arch, codec) else {
                     continue;
@@ -55585,8 +56852,8 @@ mod tests {
                 }
             }
         }
-        // gfx1100 MQ4 + W3 + E8P, gfx1151 E8P, gfx1201 E8P.
-        assert_eq!(rows, 5);
+        // gfx1100 MQ4 + W3 + E8P, gfx1151 E8P, gfx1150 MQ4, gfx1201 E8P.
+        assert_eq!(rows, 6);
     }
 
     /// Every symbol the MoE selectors can hand to `qwen4_moe_sym_gemm` /
@@ -55632,19 +56899,8 @@ mod tests {
                     assert_eq!(abi_eval(&export.grid[0], abi, export, &params).unwrap(), 3);
                 }
             }
-            // The hipcc control (`HIPFIRE_QWEN4_MOE_SYM_PM=0`).
-            if let Some(twin) = kernel.hipcc_twin.as_ref() {
-                for d in 0..2 {
-                    assert_moe_export(
-                        kernel.arch,
-                        twin.entries[d],
-                        kernel.block_threads[d],
-                        twin.module,
-                    );
-                }
-            }
         }
-        assert_eq!(descriptor_entries, 12);
+        assert_eq!(descriptor_entries, 16);
         // The wide-tile / host-mapped NT8 pair tables and the measured-shape stream8 entry.
         for (arch_index, arch) in ["gfx1151", "gfx1201"].into_iter().enumerate() {
             for width in 0..2 {
@@ -55822,7 +57078,7 @@ mod tests {
             512,
             128,
         );
-        // gfx1151 down row repeat 2 and the hipcc control (no slot / Y-byte guard).
+        // gfx1151 down row repeat 2.
         assert_moe_bytes_equal_legacy(
             "gfx1151",
             QWEN4_MOE_SYM_PM_DOWN_GFX1151_RR[0],
@@ -55832,18 +57088,6 @@ mod tests {
             2,
             slots,
             down_dims,
-            512,
-            128,
-        );
-        assert_moe_bytes_equal_legacy(
-            "gfx1151",
-            QWEN4_MOE_SYM_GATE_UP,
-            mq4,
-            false,
-            false,
-            1,
-            None,
-            gate_up_dims,
             512,
             128,
         );
@@ -56088,50 +57332,152 @@ mod route_selector_tests {
     use super::*;
 
     #[test]
-    fn qwen4_moe_down_twin_window_and_shape_table() {
-        // (enabled, exact_gfx1151, m, k, x_row_div, tokens, expected)
-        for (enabled, gfx1151, m, k, row_div, tokens, want) in [
-            (false, true, 2560, 640, 1, 200, false),
-            (true, false, 2560, 640, 1, 200, false),
-            (true, true, 2048, 640, 1, 200, false),
-            (true, true, 2560, 512, 1, 200, false),
-            (true, true, 2560, 640, 10, 200, false),
-            (true, true, 2560, 640, 1, 8, false),
-            (true, true, 2560, 640, 1, 9, true),
-            (true, true, 2560, 640, 1, 145, true),
-            (true, true, 2560, 640, 1, 336, true),
-            (true, true, 2560, 640, 1, 337, true),
-            (true, true, 2560, 640, 1, 401, true),
-            (true, true, 2560, 640, 1, 529, true),
+    fn qwen4_moe_wmma_chain_35b_shape_table() {
+        // (chain_arch, wmma_w32, planar, gate_up, down, k_top, tokens, expected)
+        for (chain_arch, wmma, planar, gu, down, top, tokens, want) in [
+            (true, true, false, (1024, 2048), (2048, 512), 8, 512, true),
+            (true, true, false, (1024, 2048), (2048, 512), 8, 2048, true),
+            (true, true, false, (1024, 2048), (2048, 512), 8, 511, false),
+            (true, true, false, (1024, 2048), (2048, 512), 8, 8, false),
+            (
+                false,
+                true,
+                false,
+                (1024, 2048),
+                (2048, 512),
+                8,
+                2048,
+                false,
+            ),
+            (
+                true,
+                false,
+                false,
+                (1024, 2048),
+                (2048, 512),
+                8,
+                2048,
+                false,
+            ),
+            (true, true, true, (1024, 2048), (2048, 512), 8, 2048, false),
+            (
+                true,
+                true,
+                false,
+                (1024, 2048),
+                (2048, 512),
+                10,
+                2048,
+                false,
+            ),
+            (
+                true,
+                true,
+                false,
+                (1280, 2560),
+                (2560, 640),
+                10,
+                2048,
+                false,
+            ),
+            (true, true, false, (1024, 2560), (2048, 512), 8, 2048, false),
+            (true, true, false, (1280, 2048), (2048, 512), 8, 2048, false),
+            (true, true, false, (1024, 2048), (2048, 640), 8, 2048, false),
+            (true, true, false, (1024, 2048), (2560, 512), 8, 2048, false),
         ] {
             assert_eq!(
-                qwen4_moe_down_twin_applies(enabled, gfx1151, m, k, row_div, tokens * 10),
+                qwen4_moe_wmma_chain_35b_shape(chain_arch, wmma, planar, gu, down, top, tokens),
                 want,
-                "enabled={enabled} gfx1151={gfx1151} m={m} k={k} x_row_div={row_div} tokens={tokens}",
+                "chain_arch={chain_arch} wmma={wmma} planar={planar} gu={gu:?} down={down:?} top={top} tokens={tokens}",
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_wmma_chain_arch_is_exactly_gfx1100_and_gfx1151() {
+        for arch in [
+            "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200",
+            "gfx1201", "gfx906", "gfx942", "",
+        ] {
+            let caps = crate::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test(arch)),
+            );
+            assert_eq!(
+                qwen4_moe_wmma_chain_arch(&caps),
+                matches!(arch, "gfx1100" | "gfx1151"),
+                "{arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_down_wmma_35b_geometry_and_window_table() {
+        // (wmma_w32, planar, m, k, x_row_div, tokens, expected); slots = tokens * 8
+        for (wmma, planar, m, k, row_div, tokens, want) in [
+            (true, false, 2048, 512, 1, 512, true),
+            (true, false, 2048, 512, 1, 2048, true),
+            (true, false, 2048, 512, 1, 511, false),
+            (true, false, 2048, 512, 1, 8, false),
+            (false, false, 2048, 512, 1, 2048, false),
+            (true, true, 2048, 512, 1, 2048, false),
+            (true, false, 2048, 512, 8, 2048, false),
+            (true, false, 2560, 640, 1, 2048, false),
+            (true, false, 2048, 640, 1, 2048, false),
+            (true, false, 2560, 512, 1, 2048, false),
+            (true, false, 4096, 512, 1, 2048, false),
+        ] {
+            assert_eq!(
+                qwen4_moe_down_wmma_35b_applies(wmma, planar, m, k, row_div, tokens * 8),
+                want,
+                "wmma={wmma} planar={planar} m={m} k={k} x_row_div={row_div} tokens={tokens}",
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_down_twin_window_and_shape_table() {
+        // (exact_gfx1151, m, k, x_row_div, tokens, expected)
+        for (gfx1151, m, k, row_div, tokens, want) in [
+            (false, 2560, 640, 1, 200, false),
+            (true, 2048, 640, 1, 200, false),
+            (true, 2560, 512, 1, 200, false),
+            (true, 2560, 640, 10, 200, false),
+            (true, 2560, 640, 1, 8, false),
+            (true, 2560, 640, 1, 9, true),
+            (true, 2560, 640, 1, 145, true),
+            (true, 2560, 640, 1, 336, true),
+            (true, 2560, 640, 1, 337, true),
+            (true, 2560, 640, 1, 401, true),
+            (true, 2560, 640, 1, 529, true),
+        ] {
+            assert_eq!(
+                qwen4_moe_down_twin_applies(gfx1151, m, k, row_div, tokens * 10),
+                want,
+                "gfx1151={gfx1151} m={m} k={k} x_row_div={row_div} tokens={tokens}",
             );
         }
     }
 
     #[test]
     fn qwen4_moe_gateup_twin_token_and_shape_table() {
-        // (enabled, exact_gfx1151, m, k, x_row_div, tokens, expected)
-        for (enabled, gfx1151, m, k, row_div, tokens, want) in [
-            (false, true, 1280, 2560, 10, 200, false),
-            (true, false, 1280, 2560, 10, 200, false),
-            (true, true, 2560, 2560, 10, 200, false),
-            (true, true, 1280, 640, 10, 200, false),
-            (true, true, 1280, 2560, 1, 200, false),
-            (true, true, 1280, 2560, 10, 8, false),
-            (true, true, 1280, 2560, 10, 9, true),
-            (true, true, 1280, 2560, 10, 145, true),
-            (true, true, 1280, 2560, 10, 401, true),
-            (true, true, 1280, 2560, 10, 511, true),
-            (true, true, 1280, 2560, 10, 529, true),
+        // (exact_gfx1151, m, k, x_row_div, tokens, expected)
+        for (gfx1151, m, k, row_div, tokens, want) in [
+            (false, 1280, 2560, 10, 200, false),
+            (true, 2560, 2560, 10, 200, false),
+            (true, 1280, 640, 10, 200, false),
+            (true, 1280, 2560, 1, 200, false),
+            (true, 1280, 2560, 10, 8, false),
+            (true, 1280, 2560, 10, 9, true),
+            (true, 1280, 2560, 10, 145, true),
+            (true, 1280, 2560, 10, 401, true),
+            (true, 1280, 2560, 10, 511, true),
+            (true, 1280, 2560, 10, 529, true),
         ] {
             assert_eq!(
-                qwen4_moe_gateup_twin_applies(enabled, gfx1151, m, k, row_div, tokens),
+                qwen4_moe_gateup_twin_applies(gfx1151, m, k, row_div, tokens),
                 want,
-                "enabled={enabled} gfx1151={gfx1151} m={m} k={k} x_row_div={row_div} tokens={tokens}",
+                "gfx1151={gfx1151} m={m} k={k} x_row_div={row_div} tokens={tokens}",
             );
         }
     }
@@ -56372,49 +57718,29 @@ mod route_selector_tests {
     #[test]
     fn hc_tile_admission_matches_incumbent_in_all_capture_modes() {
         for arch in ["gfx1100", "gfx1151", "gfx1201"] {
-            for enabled in [false, true] {
-                for m in [319, 320, 321] {
-                    for k in [10239, 10240, 10241, 10496] {
-                        for rows in [2047, 2048, 2049] {
-                            for recording in [false, true] {
-                                for capturing in [false, true] {
-                                    let previous = if arch == "gfx1201" {
-                                        enabled && m == 320 && k % 256 == 0
-                                    } else {
-                                        enabled
-                                            && m == 320
-                                            && k == 10240
-                                            && rows >= 2048
-                                            && arch == "gfx1151"
-                                            && !recording
-                                            && !capturing
-                                    };
-                                    assert_eq!(
-                                        hc_down_tile_selected(
-                                            arch, enabled, m, k, rows, recording, capturing,
-                                        ),
-                                        previous
-                                    );
-                                }
+            for m in [319, 320, 321] {
+                for k in [10239, 10240, 10241, 10496] {
+                    for rows in [2047, 2048, 2049] {
+                        for recording in [false, true] {
+                            for capturing in [false, true] {
+                                let previous = if arch == "gfx1201" {
+                                    m == 320 && k % 256 == 0
+                                } else {
+                                    m == 320
+                                        && k == 10240
+                                        && rows >= 2048
+                                        && arch == "gfx1151"
+                                        && !recording
+                                        && !capturing
+                                };
+                                assert_eq!(
+                                    hc_down_tile_selected(arch, m, k, rows, recording, capturing),
+                                    previous
+                                );
                             }
                         }
                     }
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn symmetric_moe_native_kill_switch_is_gfx1151_only() {
-        for kernel in &MOE_SYM_IU4_KERNELS {
-            for enabled in [false, true] {
-                let expected = enabled || kernel.arch != "gfx1151";
-                assert_eq!(
-                    moe_sym_iu4_native_selected(kernel, enabled),
-                    expected,
-                    "{}",
-                    kernel.arch
-                );
             }
         }
     }
@@ -56488,21 +57814,19 @@ mod route_selector_tests {
     }
 
     /// The gfx1100 HC `input_mix_down` fill tile: exact gfx1100, M == 320,
-    /// K % 64 == 0, kill switch off the route; its entry is the
+    /// K % 64 == 0; its entry is the
     /// `LdsTile::entry()` of the 80 x 32 / 80 x 16 k64 pipelined tile, two
     /// waves, 4 x 24 workgroups at N = 768 (192 waves, five chains per wave).
     #[test]
     fn hc_mix_fill80_gfx1100_predicate_and_geometry() {
         for arch in ["gfx1100", "gfx1101", "gfx1151", "gfx1201", "gfx942"] {
-            for enabled in [false, true] {
-                for m in [1, 80, 319, 320, 321, 400, 640] {
-                    for k in [64, 2560, 10240, 10241, 10304] {
-                        assert_eq!(
-                            hc_mix_fill80_gfx1100_selected(arch, enabled, m, k),
-                            enabled && arch == "gfx1100" && m == 320 && k % 64 == 0,
-                            "{arch} enabled={enabled} m={m} k={k}"
-                        );
-                    }
+            for m in [1, 80, 319, 320, 321, 400, 640] {
+                for k in [64, 2560, 10240, 10241, 10304] {
+                    assert_eq!(
+                        hc_mix_fill80_gfx1100_selected(arch, m, k),
+                        arch == "gfx1100" && m == 320 && k % 64 == 0,
+                        "{arch} m={m} k={k}"
+                    );
                 }
             }
         }
@@ -57002,19 +58326,19 @@ mod route_selector_tests {
             .unwrap()
     }
 
-    /// A descriptor exists exactly for the three arches that ship MQ4 aggregate kernels, for the
+    /// A descriptor exists exactly for the four arches that ship MQ4 aggregate kernels, for the
     /// MQ4 pair only; every other arch (including the gfx11 siblings and gfx12 base) and every
     /// other codec (E8P, W3, W2, uncovered MQ4 generations) has none.
     #[test]
     fn moe_sym_iu4_capability_descriptor_truth_table() {
         use crate::expert_capabilities::{QT_MQ4_XTS, REGISTRY_PAIRS};
-        assert_eq!(MOE_SYM_IU4_KERNELS.len(), 3);
+        assert_eq!(MOE_SYM_IU4_KERNELS.len(), 4);
         for arch in MOE_SYM_ARCHES {
             let caps = moe_sym_caps(arch);
             for qt in REGISTRY_PAIRS {
                 let found = moe_sym_iu4_kernel(&caps, qt);
-                let expected =
-                    matches!(arch, "gfx1100" | "gfx1151" | "gfx1201") && qt == QT_MQ4_XTS;
+                let expected = matches!(arch, "gfx1100" | "gfx1150" | "gfx1151" | "gfx1201")
+                    && qt == QT_MQ4_XTS;
                 assert_eq!(found.is_some(), expected, "{arch} {qt:?}");
                 if let Some(row) = found {
                     assert_eq!((row.arch, row.qt), (arch, qt));
@@ -57271,8 +58595,7 @@ mod route_selector_tests {
         assert!(sym_iu4_rows_admit_from(128, false, 128, 8));
     }
 
-    /// Entry selection pinned to literal symbols per descriptor, switch, row repeat and
-    /// residency.
+    /// Entry selection pinned to literal symbols per descriptor, row repeat and residency.
     #[test]
     fn moe_sym_iu4_capability_symbol_selection_is_pinned() {
         let gfx1151 = moe_sym_row("gfx1151");
@@ -57283,53 +58606,40 @@ mod route_selector_tests {
                 (4, "qwen4_moe_down_iu4_sym_pm_gfx1151_nt4r4"),
             ] {
                 assert_eq!(
-                    moe_sym_iu4_symbols(gfx1151, true, rr, host),
+                    moe_sym_iu4_symbols(gfx1151, rr, host),
                     ["qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1151_nt4", down],
-                    "pm on rr {rr} host {host}"
-                );
-                // The hipcc twin (PM=0) keeps one NT4 entry whatever the row repeat.
-                assert_eq!(
-                    moe_sym_iu4_symbols(gfx1151, false, rr, host),
-                    [
-                        "qwen4_moe_gate_up_silu_iu4_sym_gfx1151_nt4",
-                        "qwen4_moe_down_iu4_sym_gfx1151_nt4"
-                    ],
-                    "pm off rr {rr} host {host}"
+                    "rr {rr} host {host}"
                 );
             }
         }
         let gfx1201 = moe_sym_row("gfx1201");
-        for pm in [false, true] {
-            for rr in [1, 2, 4] {
-                assert_eq!(
-                    moe_sym_iu4_symbols(gfx1201, pm, rr, false),
-                    [
-                        "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1201_nt4",
-                        "qwen4_moe_down_iu4_sym_pm_gfx1201_nt4"
-                    ]
-                );
-                assert_eq!(
-                    moe_sym_iu4_symbols(gfx1201, pm, rr, true),
-                    [
-                        "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1201_nt8",
-                        "qwen4_moe_down_iu4_sym_pm_gfx1201_nt8"
-                    ]
-                );
-            }
+        for rr in [1, 2, 4] {
+            assert_eq!(
+                moe_sym_iu4_symbols(gfx1201, rr, false),
+                [
+                    "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1201_nt4",
+                    "qwen4_moe_down_iu4_sym_pm_gfx1201_nt4"
+                ]
+            );
+            assert_eq!(
+                moe_sym_iu4_symbols(gfx1201, rr, true),
+                [
+                    "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1201_nt8",
+                    "qwen4_moe_down_iu4_sym_pm_gfx1201_nt8"
+                ]
+            );
         }
         let gfx1100 = moe_sym_row("gfx1100");
-        for pm in [false, true] {
-            for rr in [1, 2, 4] {
-                for host in [false, true] {
-                    assert_eq!(
-                        moe_sym_iu4_symbols(gfx1100, pm, rr, host),
-                        [
-                            "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1100",
-                            "qwen4_moe_down_iu4_sym_pm_gfx1100"
-                        ],
-                        "pm {pm} rr {rr} host {host}"
-                    );
-                }
+        for rr in [1, 2, 4] {
+            for host in [false, true] {
+                assert_eq!(
+                    moe_sym_iu4_symbols(gfx1100, rr, host),
+                    [
+                        "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1100",
+                        "qwen4_moe_down_iu4_sym_pm_gfx1100"
+                    ],
+                    "rr {rr} host {host}"
+                );
             }
         }
     }
@@ -57386,7 +58696,7 @@ mod route_selector_tests {
     #[test]
     fn moe_sym_iu4_capability_artifact_closure() {
         use crate::kernel_registry::entries;
-        let contracts: [(&str, &str); 10] = [
+        let contracts: [(&str, &str); 12] = [
             (
                 "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1100",
                 include_str!(
@@ -57397,6 +58707,18 @@ mod route_selector_tests {
                 "qwen4_moe_down_iu4_sym_pm_gfx1100",
                 include_str!(
                     "../../peacemaker-isa/kernels/qwen4_moe_sym.gfx1100.down.contract.json"
+                ),
+            ),
+            (
+                "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1150",
+                include_str!(
+                    "../../peacemaker-isa/kernels/qwen4_moe_sym.gfx1150.gate_up.contract.json"
+                ),
+            ),
+            (
+                "qwen4_moe_down_iu4_sym_pm_gfx1150",
+                include_str!(
+                    "../../peacemaker-isa/kernels/qwen4_moe_sym.gfx1150.down.contract.json"
                 ),
             ),
             (
@@ -57448,8 +58770,9 @@ mod route_selector_tests {
                 ),
             ),
         ];
-        let images: [(&str, &[u8]); 3] = [
+        let images: [(&str, &[u8]); 4] = [
             ("gfx1100", kernels::QWEN4_MOE_IU4_SYM_PM_GFX1100),
+            ("gfx1150", kernels::QWEN4_MOE_IU4_SYM_PM_GFX1150),
             ("gfx1151", kernels::QWEN4_MOE_IU4_SYM_PM_GFX1151),
             ("gfx1201", kernels::QWEN4_MOE_IU4_SYM_PM_GFX1201),
         ];
@@ -57547,13 +58870,6 @@ mod route_selector_tests {
                     .contains("!isfinite(sc) || !isfinite(zp) || zp != -8.0f * sc"),
                 "{arch}: checker predicate"
             );
-            if let Some(twin) = &row.hipcc_twin {
-                let module = registry.iter().find(|e| e.module == twin.module).unwrap();
-                for entry in twin.entries {
-                    assert!(module.symbols.contains(&entry), "{arch}: twin {entry}");
-                }
-                assert_eq!(module.source(), (twin.source)(), "{arch}: twin source");
-            }
             match row.down_producer {
                 MoeSymIu4DownProducer::Hipcc { module } => {
                     assert_ne!(arch, "gfx1100");
@@ -57585,7 +58901,7 @@ mod route_selector_tests {
             ([1, 1], [64, 128], [[0, 0], [0, 0]])
         );
         assert_eq!(gfx1100.block_threads, QWEN4_MOE_SYM_NT1_BLOCK);
-        assert!(gfx1100.down_row_repeat.is_none() && gfx1100.hipcc_twin.is_none());
+        assert!(gfx1100.down_row_repeat.is_none());
         for name in slab.entries {
             assert_eq!(
                 kernel_descriptor(gfx1100.image, name).map(|d| (d.0, d.1, d.2)),
@@ -57955,28 +59271,27 @@ mod mq6_resid_pm_gfx1100_selection {
             (10240, Some(8)),
             (12288, Some(8)),
         ] {
-            assert_eq!(pick("gfx1100", 6, 768, m, true), want, "m={m}");
+            assert_eq!(pick("gfx1100", 6, 768, m), want, "m={m}");
         }
     }
 
     #[test]
     fn only_where_hipcc_selects_mw8() {
-        assert_eq!(pick("gfx1100", 6, 463, 10240, true), None);
-        assert_eq!(pick("gfx1100", 6, 416, 10240, true), None);
-        assert_eq!(pick("gfx1100", 6, 464, 10240, true), Some(8));
-        assert_eq!(pick("gfx1100", 6, 464, 2560, true), Some(4));
+        assert_eq!(pick("gfx1100", 6, 463, 10240), None);
+        assert_eq!(pick("gfx1100", 6, 416, 10240), None);
+        assert_eq!(pick("gfx1100", 6, 464, 10240), Some(8));
+        assert_eq!(pick("gfx1100", 6, 464, 2560), Some(4));
     }
 
     #[test]
-    fn kill_switch_other_bits_and_other_arches_unchanged() {
-        assert_eq!(pick("gfx1100", 6, 768, 10240, false), None);
+    fn other_bits_and_other_arches_unchanged() {
         for bits in [3u8, 4, 5] {
-            assert_eq!(pick("gfx1100", bits, 768, 10240, true), None, "bits={bits}");
+            assert_eq!(pick("gfx1100", bits, 768, 10240), None, "bits={bits}");
         }
         for arch in [
             "gfx1151", "gfx1150", "gfx1152", "gfx1201", "gfx942", "gfx1101",
         ] {
-            assert_eq!(pick(arch, 6, 768, 10240, true), None, "{arch}");
+            assert_eq!(pick(arch, 6, 768, 10240), None, "{arch}");
         }
     }
 }
@@ -58005,7 +59320,7 @@ mod mq6_resid_port_gfx1100_selection {
             (10240, 2560, Some(W8N256)),
             (12288, 2560, Some(W8N256)),
         ] {
-            assert_eq!(geom("gfx1100", 6, N, m, k, true), want, "m={m}");
+            assert_eq!(geom("gfx1100", 6, N, m, k), want, "m={m}");
         }
     }
 
@@ -58014,114 +59329,77 @@ mod mq6_resid_port_gfx1100_selection {
         // hipcc picks MW8 from N >= 464, MW4 for 416..=463 and no MW below 416.
         for n in [1, 64, 415, 416, 417, 463] {
             for m in [2560, 6143, 6144, 12288] {
-                assert_eq!(geom("gfx1100", 6, n, m, 2560, true), None, "n={n} m={m}");
-                assert_eq!(
-                    route("gfx1100", 6, n, m, 2560, true, true),
-                    None,
-                    "n={n} m={m}"
-                );
+                assert_eq!(geom("gfx1100", 6, n, m, 2560), None, "n={n} m={m}");
+                assert_eq!(route("gfx1100", 6, n, m, 2560), None, "n={n} m={m}");
             }
         }
         for n in [464, 465, 768, 1536, 16896] {
-            assert_eq!(
-                geom("gfx1100", 6, n, 10240, 2560, true),
-                Some(W8N256),
-                "n={n}"
-            );
-            assert_eq!(
-                geom("gfx1100", 6, n, 2560, 6144, true),
-                Some(W4N128),
-                "n={n}"
-            );
-            assert_eq!(geom("gfx1100", 6, n, 48, 2560, true), None, "n={n}");
+            assert_eq!(geom("gfx1100", 6, n, 10240, 2560), Some(W8N256), "n={n}");
+            assert_eq!(geom("gfx1100", 6, n, 2560, 6144), Some(W4N128), "n={n}");
+            assert_eq!(geom("gfx1100", 6, n, 48, 2560), None, "n={n}");
         }
     }
 
-    /// Every (port, PM) switch combination at every M class: port -> PM twin -> hipcc MW8.
+    /// Port -> PM twin -> hipcc MW8 at every M class.
     #[test]
-    fn precedence_for_every_flag_combination() {
+    fn precedence_port_then_pm_then_mw8() {
         type R = Option<Mq6ResidGfx1100Route>;
-        for (m, k, port_on, pm_on, want) in [
-            // M >= 6144 (w8n256 / PM w8)
-            (10240usize, 2560usize, true, true, Some(Port(W8N256))),
-            (10240, 2560, true, false, Some(Port(W8N256))),
-            (10240, 2560, false, true, Some(Pm(8))),
-            (10240, 2560, false, false, None),
-            (6144, 2560, true, true, Some(Port(W8N256))),
-            (6144, 2560, false, true, Some(Pm(8))),
-            (6144, 2560, false, false, None),
-            (12288, 2560, true, false, Some(Port(W8N256))),
-            (12288, 2560, false, true, Some(Pm(8))),
-            // 2560 <= M < 6144 (w4n128 / PM w4)
-            (6143, 2560, true, true, Some(Port(W4N128))),
-            (6143, 2560, true, false, Some(Port(W4N128))),
-            (6143, 2560, false, true, Some(Pm(4))),
-            (6143, 2560, false, false, None),
-            (2560, 6144, true, true, Some(Port(W4N128))),
-            (2560, 6144, true, false, Some(Port(W4N128))),
-            (2560, 6144, false, true, Some(Pm(4))),
-            (2560, 6144, false, false, None),
-            // M < 2560 (ba): hipcc MW8 under every combination
-            (2559, 2560, true, true, None),
-            (2559, 2560, false, true, None),
-            (640, 2560, true, true, None),
-            (48, 2560, true, true, None),
-            (48, 2560, true, false, None),
-            (48, 2560, false, true, None),
-            (48, 2560, false, false, None),
+        for (m, k, want) in [
+            // M >= 6144 (w8n256)
+            (10240usize, 2560usize, Some(Port(W8N256))),
+            (6144, 2560, Some(Port(W8N256))),
+            (12288, 2560, Some(Port(W8N256))),
+            // Weight extent over 2^31 bytes: the port refuses, the PM twin takes it.
+            (12288, 262144, Some(Pm(8))),
+            // 2560 <= M < 6144 (w4n128)
+            (6143, 2560, Some(Port(W4N128))),
+            (2560, 6144, Some(Port(W4N128))),
+            // M < 2560 (ba): hipcc MW8
+            (2559, 2560, None),
+            (640, 2560, None),
+            (48, 2560, None),
         ] {
-            let got: R = route("gfx1100", 6, N, m, k, port_on, pm_on);
-            assert_eq!(got, want, "m={m} port={port_on} pm={pm_on}");
+            let got: R = route("gfx1100", 6, N, m, k);
+            assert_eq!(got, want, "m={m} k={k}");
         }
     }
 
     #[test]
     fn other_bits_arches_and_k_are_unchanged() {
         for bits in [2u8, 3, 4, 5, 8] {
-            assert_eq!(
-                geom("gfx1100", bits, N, 10240, 2560, true),
-                None,
-                "bits={bits}"
-            );
-            assert_eq!(
-                route("gfx1100", bits, N, 10240, 2560, true, true),
-                None,
-                "bits={bits}"
-            );
+            assert_eq!(geom("gfx1100", bits, N, 10240, 2560), None, "bits={bits}");
+            assert_eq!(route("gfx1100", bits, N, 10240, 2560), None, "bits={bits}");
         }
         for arch in [
             "gfx1151", "gfx1150", "gfx1152", "gfx1201", "gfx942", "gfx1101", "gfx906", "",
         ] {
-            assert_eq!(geom(arch, 6, N, 10240, 2560, true), None, "{arch}");
-            assert_eq!(route(arch, 6, N, 10240, 2560, true, true), None, "{arch}");
+            assert_eq!(geom(arch, 6, N, 10240, 2560), None, "{arch}");
+            assert_eq!(route(arch, 6, N, 10240, 2560), None, "{arch}");
         }
         for k in [1, 255, 257, 2559, 2561] {
-            assert_eq!(geom("gfx1100", 6, N, 10240, k, true), None, "k={k}");
-            assert_eq!(route("gfx1100", 6, N, 10240, k, true, true), None, "k={k}");
+            assert_eq!(geom("gfx1100", 6, N, 10240, k), None, "k={k}");
+            assert_eq!(route("gfx1100", 6, N, 10240, k), None, "k={k}");
         }
         // k == 0 is never the port (the launchers return before launching, as before).
-        assert_eq!(geom("gfx1100", 6, N, 10240, 0, true), None);
-        assert_eq!(geom("gfx1100", 6, N, 0, 2560, true), None);
-        assert_eq!(geom("gfx1100", 6, 0, 10240, 2560, true), None);
+        assert_eq!(geom("gfx1100", 6, N, 10240, 0), None);
+        assert_eq!(geom("gfx1100", 6, N, 0, 2560), None);
+        assert_eq!(geom("gfx1100", 6, 0, 10240, 2560), None);
     }
 
     /// The raw buffer descriptors carry 31-bit byte offsets; shapes that do not fit keep the
-    /// incumbent (and, with the PM twin on, the PM twin, which has its own admission).
+    /// incumbent (and the PM twin, which has its own admission).
     #[test]
     fn extents_that_exceed_31_bits_keep_the_incumbent() {
         // fp16 X: n * k * 2 < 2^31.
         let n_ok = ((1usize << 31) - 1) / (2 * 2560);
-        assert_eq!(geom("gfx1100", 6, n_ok, 10240, 2560, true), Some(W8N256));
-        assert_eq!(geom("gfx1100", 6, n_ok + 1, 10240, 2560, true), None);
-        assert_eq!(
-            route("gfx1100", 6, n_ok + 1, 10240, 2560, true, true),
-            Some(Pm(8))
-        );
+        assert_eq!(geom("gfx1100", 6, n_ok, 10240, 2560), Some(W8N256));
+        assert_eq!(geom("gfx1100", 6, n_ok + 1, 10240, 2560), None);
+        assert_eq!(route("gfx1100", 6, n_ok + 1, 10240, 2560), Some(Pm(8)));
         // MQ6 weights: m * (k / 256) * 200 < 2^31.
         let m_ok = ((1usize << 31) - 1) / (10 * 200);
-        assert_eq!(geom("gfx1100", 6, N, m_ok, 2560, true), Some(W8N256));
-        assert_eq!(geom("gfx1100", 6, N, m_ok + 1, 2560, true), None);
-        assert_eq!(geom("gfx1100", 6, N, usize::MAX / 4, 2560, true), None);
+        assert_eq!(geom("gfx1100", 6, N, m_ok, 2560), Some(W8N256));
+        assert_eq!(geom("gfx1100", 6, N, m_ok + 1, 2560), None);
+        assert_eq!(geom("gfx1100", 6, N, usize::MAX / 4, 2560), None);
     }
 
     #[test]

@@ -124,6 +124,20 @@ pub fn terminal_prefix_replay(window_seed: u32, consumed: &[u32]) -> SmallVec<[u
     replay
 }
 
+/// [`SpecTarget::repair_committed_prefix`] of a pure-attention target, whose
+/// verify already wrote the KV rows of every committed window token: the
+/// repaired end (`position` + `replay` rows) when `replay` fits in the window
+/// the last `commit_prefix` committed (`committed` = its `position +
+/// accept_len`, so `accept_len + 1` rows ran). `None`: nothing to repair.
+pub fn dense_terminal_repair(
+    position: usize,
+    replay_len: usize,
+    committed: usize,
+) -> Option<usize> {
+    let end = position + replay_len;
+    (replay_len > 0 && end <= committed + 1).then_some(end)
+}
+
 /// Outcome of the shared greedy accept-prefix rule ([`accept_greedy_prefix`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GreedyAccept {
@@ -204,6 +218,23 @@ pub fn accept_greedy_prefix(drafts: &[u32], target_pick: &[u32], eos: Option<u32
 pub trait SpecTarget {
     /// Downcast hook: `target.as_any_mut().downcast_mut::<ModelSlot>()`.
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+
+    /// Begin a speculative prefill of `prompt` on session `route` that skips
+    /// the `reused` tokens the session plan returned (a live continuation, a
+    /// snapshot restore, or a cold start at 0), arming the snapshot
+    /// boundaries the prefill publishes. The engine calls it for a planned
+    /// route whose drafter does not begin the session itself
+    /// (`SessionRoute::Ar`). `Ok(false)` (default): the target keeps no
+    /// session.
+    fn session_begin(
+        &mut self,
+        _gpu: &mut Gpu,
+        _prompt: &[u32],
+        _reused: usize,
+        _route: crate::session_cache::SessionRoute,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 
     /// Zero the target's recurrent (DeltaNet) state and reset the KV eviction
     /// offset — used by the daemon's mid-generation abort path in place of its
@@ -329,6 +360,36 @@ pub trait SpecTarget {
         Err("verify_block_sampled: this target does not support sampled verify".into())
     }
 
+    /// Policy-row hook of the sampled interleaved verify: forward row `row`
+    /// of `block` (`block[row]` at `position + row`) and return its FULL
+    /// target logits in `logits` (replaced, allocation reused), so the caller
+    /// builds the target distribution `p_row` under the request's logit policy
+    /// (`apply_logit_policy_cpu`, top-k/top-p/min-p) and runs the rejection
+    /// walk. Rows are forwarded lazily and strictly in order from 0, only up
+    /// to the row the walk's verdict reads: a rejected draft is never
+    /// forwarded, so the target consumes exactly the committed rows. Row `i`'s
+    /// feature row goes to `capture` row `i`. The walk is then closed by
+    /// [`commit_prefix`](Self::commit_prefix) with `accept_len + 1` rows
+    /// forwarded; the same snapshot CONTRACT as `verify_block` applies, but a
+    /// target that never forwards a rejected row needs none.
+    ///
+    /// Default: `Err` — a target without a logits row must never fall back to
+    /// an argmax verify at temp>0.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_row_logits(
+        &mut self,
+        gpu: &mut Gpu,
+        block: &[u32],
+        position: usize,
+        row: usize,
+        scratch: &mut dyn SpecScratch,
+        capture: &GpuTensor,
+        logits: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        let _ = (gpu, block, position, row, scratch, capture, logits);
+        Err("verify_row_logits: this target does not expose per-row verify logits".into())
+    }
+
     /// Fix target state to reflect exactly the committed prefix
     /// `block[..accept_len + 1]` (after [`verify_block`](Self::verify_block)
     /// over-advanced it by `block.len()`). Cases:
@@ -433,6 +494,25 @@ pub trait SpecTarget {
         _n: usize,
     ) -> Result<GpuTensor, String> {
         Err("target does not expose a device lm_head over hidden".into())
+    }
+
+    /// A ranked draft head: enqueue the per-row top-`k` of the target's head over `n` hidden
+    /// rows into `ids` (`[n, k]` i32 stored in an F32 tensor) and `vals` (`[n, k]` F32), the
+    /// result [`lm_head_logits_device`](Self::lm_head_logits_device) followed by the raw top-K
+    /// of each row would give, without reading the whole head. `Ok(true)`: enqueued. A row the
+    /// ranked head cannot certify carries `-1` in its first id, and the caller then falls back
+    /// to the dense logits for the window. `Ok(false)` (the default): this target has no ranked
+    /// head, nothing was enqueued, the caller takes the dense logits.
+    fn lm_head_topk_ranked_device(
+        &mut self,
+        _gpu: &mut Gpu,
+        _hidden_rows: &GpuTensor,
+        _n: usize,
+        _k: usize,
+        _ids: &GpuTensor,
+        _vals: &GpuTensor,
+    ) -> Result<bool, String> {
+        Ok(false)
     }
 
     /// Like [`verify_block`](Self::verify_block), but returns the FULL per-position
@@ -656,6 +736,59 @@ pub trait SpecTarget {
     ) -> Result<Vec<f32>, String> {
         Err("capture_seed_main_hidden: target does not support DSpark capture".to_string())
     }
+
+    /// [`spec_advance`](Self::spec_advance) (never resetting) that streams
+    /// every processed row's DSpark feature row to the device instead of a
+    /// host `Vec`: the target writes up to `sink.rows_capacity()` consecutive
+    /// rows (`dflash_extract_layers().len() × dflash_streams_per_layer() × dim`
+    /// F32 each, position-major, as
+    /// [`verify_block_capture_gpu`](Self::verify_block_capture_gpu)) into
+    /// `sink.chunk()`, then calls `sink.on_rows(gpu, start, rows)` before
+    /// reusing the chunk. Rows arrive in order and contiguously from
+    /// `start_pos`, covering every token of `tokens` on `Ready`; an abort
+    /// delivers no row past the abort point. The committed DSpark binding
+    /// ([`crate::dspark_core::DsparkCommittedBody`]) uses it for prefill and
+    /// forced advance. Default: unsupported.
+    fn spec_advance_taps_gpu(
+        &mut self,
+        _gpu: &mut Gpu,
+        _tokens: &[u32],
+        _start_pos: usize,
+        _abort: &dyn Fn() -> bool,
+        _sink: &mut dyn SpecTapSink,
+    ) -> Result<SpecAdvance, String> {
+        Err("spec_advance_taps_gpu: target does not stream DSpark taps".to_string())
+    }
+
+    /// Rows the target needs [`SpecTapSink::rows_capacity`] to hold so that
+    /// [`spec_advance_taps_gpu`](Self::spec_advance_taps_gpu) can keep its own
+    /// forward partition (a blocked prefill whose rows must be forwarded in the
+    /// blocks the untapped path uses). The committed DSpark binding sizes its
+    /// tap chunk to at least this. Default `0`: no requirement.
+    fn spec_tap_chunk_rows(&self, _gpu: &Gpu) -> usize {
+        0
+    }
+
+    /// Verify-engine hint for the NEXT verify window(s), set by a drafter
+    /// whose candidates are expected to be accepted in long runs (a verbatim
+    /// copy window): `true` lets a target that owns an exact batched N-row
+    /// engine verify the whole block in one pass instead of walking it row by
+    /// row; `false` (the state every window starts from) is the target's own
+    /// default engine. The hint never changes which rows are verified or what
+    /// they compute (the engine must be bitwise the default's), only what the
+    /// window costs. Default: ignored (a target with one engine).
+    fn set_batched_verify(&mut self, _on: bool) {}
+}
+
+/// Device destination of [`SpecTarget::spec_advance_taps_gpu`].
+pub trait SpecTapSink {
+    /// The chunk the target writes feature rows into, row 0 first.
+    fn chunk(&self) -> &GpuTensor;
+    /// Rows the chunk holds.
+    fn rows_capacity(&self) -> usize;
+    /// Consume chunk rows `[0, rows)`, the rows of positions
+    /// `[start, start + rows)`.
+    fn on_rows(&mut self, gpu: &mut Gpu, start: usize, rows: usize) -> Result<(), String>;
 }
 
 /// RAII borrow of the spec-decode target as `&mut dyn SpecTarget`, dispatched
@@ -822,6 +955,25 @@ pub trait Speculator {
         abort: &dyn Fn() -> bool,
     ) -> Result<PrefillOutcome, String>;
 
+    /// Opt the NEXT [`Self::prefill`] into a two-stage transaction: the first
+    /// token and all trunk state are final when it returns, while a bounded
+    /// tail of drafter-private prompt work may stay owed until
+    /// [`Self::finish_prefill`]. One-shot (consumed by that prefill). Callers
+    /// that never opt in keep the original contract: `prefill` returns with
+    /// nothing owed. Default: no-op.
+    fn defer_prefill_tail(&mut self, _on: bool) {}
+
+    /// Settle the work a deferring [`Self::prefill`] left owed. Idempotent;
+    /// default `Ok(())` (nothing owed). Call it as soon as the first token's
+    /// bytes are on the wire and before any further use of the speculator.
+    fn finish_prefill(
+        &mut self,
+        _gpu: &mut Gpu,
+        _target: &mut dyn SpecTarget,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Whether this speculator's verify is distribution-correct at temp>0 (so the
     /// daemon may route temp>0 requests through it for the spec speedup). Default
     /// `false` — greedy-only drafters keep temp>0 on the AR sampler, and a
@@ -964,6 +1116,18 @@ pub trait Speculator {
         None
     }
 
+    /// Who decides speculate-vs-AR for this speculator's requests
+    /// ([`FloorControl`]). Default [`FloorControl::Unsupported`]: a speculator
+    /// with an AR step keeps the count-based [`crate::spec_retire`] policy.
+    fn floor_control(&mut self) -> FloorControl<'_> {
+        FloorControl::Unsupported
+    }
+
+    /// A new speculation epoch of the running request (the driver-owned
+    /// floor re-armed at a think-close): reset request-local width state
+    /// learned before it. Default no-op.
+    fn rearm_spec_epoch(&mut self) {}
+
     /// Repair a terminal that consumed only a strict prefix of the most recent
     /// speculative window. Implementations with a retained pre-window snapshot
     /// restore it and replay only the state-committable prefix, leaving the last
@@ -997,6 +1161,17 @@ pub trait Speculator {
     /// Returns `Err` when any HIP free/memset that must succeed for a clean
     /// drafter fails so production rollback can attest `rolled_back:false`.
     fn reset(&mut self, gpu: &mut Gpu) -> Result<(), String>;
+
+    /// Return to the drafter state of a fresh load after load-time work ran
+    /// windows through this speculator (the driver floor's calibration):
+    /// everything [`Self::reset`] clears plus the load-scoped state a later
+    /// request would otherwise inherit (learned window-kind prices, ring
+    /// cursors). The driver floor's snapshot stays. The target's KV /
+    /// recurrent state is the caller's, as for [`Self::reset`]. Default:
+    /// [`Self::reset`].
+    fn reset_to_load(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.reset(gpu)
+    }
 
     /// Rewind drafter-local GPU state for an intra-request strict-prefix
     /// realignment. Request-local policy and telemetry must survive. Stateless
@@ -1045,6 +1220,11 @@ pub trait Speculator {
     /// uses it for capacity checks and the decode-loop overflow guard.
     fn block_size(&self) -> usize;
 
+    /// Proposal margin for an incoming request, before it owns the drafter.
+    fn request_block_size(&self, _cfg: &SpecRequestConfig) -> usize {
+        self.block_size()
+    }
+
     /// The target's usable context capacity (for the loop overflow guard).
     fn ctx_capacity(&self) -> usize;
 
@@ -1064,16 +1244,36 @@ pub trait Speculator {
         Vec::new()
     }
 
+    /// `(len, prefix fingerprint)` of the whole prompt whose prompt-end payload
+    /// (sealed target state, last-row logits and the speculator's post-prefill
+    /// seed) is complete and resident, `None` otherwise. The fingerprint is
+    /// [`crate::checkpoint_pool::prefix_fingerprint`] of the whole prompt. This
+    /// is the only authorisation for a planner to reuse a whole rendered
+    /// prompt (`start_pos == prompt.len()`, zero prefill rows); an ordinary
+    /// [`Self::checkpoint_positions`] entry never is. Default `None`.
+    fn prompt_end_checkpoint(&self) -> Option<(usize, u64)> {
+        None
+    }
+
     /// The request's user-turn boundary (`prompt_frame::user_turn_resume_boundary`),
     /// `None` when its prompt is not user-terminated. Set before the prompt
     /// prefill; a speculator with a checkpoint ring snapshots there. Default: ignored.
     fn set_turn_boundary(&mut self, _boundary: Option<usize>) {}
 
     /// Whether the drafter can continue a target restored or continued live
-    /// at `start` of `prompt` (a prompt-cache hit). Default `true`. The Qwen4
-    /// session planner prefills cold when it cannot.
+    /// at `start` of `prompt` (a prompt-cache hit). Default `true`. The
+    /// session planner falls back to the deepest reuse point it can resume
+    /// ([`crate::session_cache::plan_resumable`]).
     fn can_resume_at(&self, _prompt: &[u32], _start: usize) -> bool {
         true
+    }
+
+    /// The target session route this drafter resumes on a session-cache hit
+    /// (`Ar` for a target-only draft context, `Mtp` when the target's
+    /// session state carries the drafter's head). `None` (default): the
+    /// drafter does not resume from the target's session cache.
+    fn session_route(&self) -> Option<crate::session_cache::SessionRoute> {
+        None
     }
 
     /// Release all GPU buffers the drafter owns. Called from `unload_model`,
@@ -1143,6 +1343,161 @@ pub trait Speculator {
     /// [`SpecRequestConfig::logprobs`]. Default `None`.
     fn token_logits(&self, _index: usize) -> Option<&[f32]> {
         None
+    }
+}
+
+/// Prefix of the driver-owned floor's exact call-log lines
+/// ([`crate::spec_economics::replay_call_log`]).
+pub const DRIVER_FLOOR_CALL_PREFIX: &str = "QWEN35_DFLASH_FLOOR_CALL";
+
+/// Where a load's frozen speculate-vs-AR prices came from (the `done`
+/// envelope's `floor.source`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloorSnapshotSource {
+    /// Measured by the load-time calibration, before the load accepted a
+    /// request.
+    LoadCalibrated,
+    /// Read from the install's snapshot store
+    /// ([`crate::spec_floor_store`]): an earlier load with the same key
+    /// calibrated it.
+    Cache,
+}
+
+impl FloorSnapshotSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LoadCalibrated => "load-calibrated",
+            Self::Cache => "cache",
+        }
+    }
+}
+
+/// Who decides, per window, whether a request speculates or runs an AR token.
+pub enum FloorControl<'a> {
+    /// No measured floor: a speculator with an AR step keeps the count-based
+    /// [`crate::spec_retire`] policy.
+    Unsupported,
+    /// The speculator decides inside its own step (Qwen4 native MTP's floor);
+    /// the driver arms no retire policy for it.
+    Producer,
+    /// The driver decides with this load-lifetime floor and price cache. The
+    /// speculator's [`SpecStep::proposed`] is the window's verified rows
+    /// (seed included), on the same scale as the `full_rows` its
+    /// [`DriverFloor`] was built with.
+    Driver(&'a mut DriverFloor),
+}
+
+/// The driver-owned floor of one speculator: allocated once at speculator
+/// build, lives for the load.
+#[derive(Clone, Debug)]
+pub struct DriverFloor {
+    pub floor: crate::spec_economics::FixedFloor,
+    /// Wall-time price cells: the load-time calibration's samples, then every
+    /// request's, for reports only (no request decides on them).
+    pub prices: crate::spec_prices::LoadPrices,
+    /// The load's frozen prices ([`Self::freeze_snapshot`]); `None` runs the
+    /// count line.
+    snapshot: Option<(crate::spec_prices::PinnedPrices, FloorSnapshotSource)>,
+    /// The stored entry the snapshot is tied to (read from it or written
+    /// from it): deleted once the live prices drift from the snapshot
+    /// ([`Self::retire_stale_snapshot`]).
+    persisted: Option<crate::spec_floor_store::PersistedSnapshot>,
+    /// Verified-row counts (bit `rows`, 0 = AR token, saturating at 127)
+    /// already observed on this load: see [`Self::first_use`].
+    warm_rows: u128,
+}
+
+impl DriverFloor {
+    /// A floor for a load whose full block verifies `full_rows` rows.
+    /// `call_log` writes the floor's exact call log
+    /// ([`DRIVER_FLOOR_CALL_PREFIX`]) on stderr.
+    pub fn new(full_rows: usize, call_log: bool) -> Self {
+        let floor = crate::spec_economics::FixedFloor::fixed();
+        Self {
+            floor: if call_log {
+                floor.with_call_log_enabled(DRIVER_FLOOR_CALL_PREFIX, "qwen35-dflash", true)
+            } else {
+                floor
+            },
+            prices: crate::spec_prices::LoadPrices::new(full_rows),
+            snapshot: None,
+            persisted: None,
+            warm_rows: 0,
+        }
+    }
+
+    /// Freeze the load's prices: every request on the load decides on
+    /// `prices`, in every context bucket. Once per load; a second call is
+    /// refused (returns `false`) and leaves the first snapshot in place.
+    pub fn freeze_snapshot(
+        &mut self,
+        prices: crate::spec_prices::PinnedPrices,
+        source: FloorSnapshotSource,
+    ) -> bool {
+        if self.snapshot.is_some() {
+            return false;
+        }
+        self.snapshot = Some((prices, source));
+        true
+    }
+
+    /// The load's frozen prices and their source.
+    pub fn snapshot(&self) -> Option<(crate::spec_prices::PinnedPrices, FloorSnapshotSource)> {
+        self.snapshot
+    }
+
+    /// Tie the snapshot to its stored entry.
+    pub fn persist_to(&mut self, persisted: crate::spec_floor_store::PersistedSnapshot) {
+        self.persisted = Some(persisted);
+    }
+
+    /// The stored entry the snapshot is tied to, until it is deleted.
+    pub fn persisted(&self) -> Option<&crate::spec_floor_store::PersistedSnapshot> {
+        self.persisted.as_ref()
+    }
+
+    /// At request end, never per token: when a full base-bucket cell of the
+    /// live prices drifts from the snapshot by more than
+    /// [`crate::spec_floor_store::SNAPSHOT_STALE_DRIFT`], delete the stored
+    /// entry and log it once. The load keeps deciding on its snapshot; the
+    /// next load with the key recalibrates. Returns the drift that deleted
+    /// it.
+    pub fn retire_stale_snapshot(&mut self) -> Option<f64> {
+        let (snapshot, _) = self.snapshot?;
+        self.persisted.as_ref()?;
+        let drift = crate::spec_floor_store::snapshot_drift(&snapshot, &self.prices)?;
+        if drift <= crate::spec_floor_store::SNAPSHOT_STALE_DRIFT {
+            return None;
+        }
+        let persisted = self.persisted.take()?;
+        let outcome = match persisted.store.remove(&persisted.key) {
+            Ok(true) => "deleted".to_owned(),
+            Ok(false) => "already gone".to_owned(),
+            Err(e) => format!("not deleted: {e}"),
+        };
+        eprintln!(
+            "[spec-floor] stored snapshot is stale: live prices drift {:.1}% from it (limit {:.0}%); entry {outcome} in {}; this load keeps it, the next load recalibrates",
+            drift * 100.0,
+            crate::spec_floor_store::SNAPSHOT_STALE_DRIFT * 100.0,
+            persisted.store.file().display()
+        );
+        Some(drift)
+    }
+
+    /// Empty the price cells (the load-time calibration's samples), keeping
+    /// the snapshot and the first-use marks.
+    pub fn clear_prices(&mut self) {
+        self.prices = crate::spec_prices::LoadPrices::new(self.prices.full_rows());
+    }
+
+    /// `true` the first time a window of `rows` verified rows (0: an AR
+    /// token) is observed on this load: it carries the width's or route's
+    /// first-use cost and is never recorded as a load price.
+    pub fn first_use(&mut self, rows: usize) -> bool {
+        let bit = 1u128 << rows.min(127);
+        let first = self.warm_rows & bit == 0;
+        self.warm_rows |= bit;
+        first
     }
 }
 
@@ -1427,6 +1782,13 @@ pub trait MtpDrafter {
         Vec::new()
     }
 
+    /// `(len, prefix fingerprint)` of the resident, complete MTP prompt-end
+    /// payload (see [`Speculator::prompt_end_checkpoint`]); advertised only
+    /// once the owed head fill has settled. Default `None`.
+    fn mtp_prompt_end_checkpoint(&self) -> Option<(usize, u64)> {
+        None
+    }
+
     /// The request's user-turn boundary (`prompt_frame::user_turn_resume_boundary`),
     /// `None` when its prompt is not user-terminated. A drafter with a checkpoint
     /// ring snapshots its target there during the prompt prefill and keeps that
@@ -1455,6 +1817,23 @@ pub trait MtpDrafter {
         self.mtp_reset(gpu)
     }
 
+    /// Opt the NEXT [`Self::mtp_prefill`] into leaving its last outer chunk's
+    /// head fill owed (see [`Self::mtp_finish_prefill`]). One-shot: consumed by
+    /// that prefill. Default: no debt is ever left.
+    fn mtp_defer_prefill_tail(&mut self, _on: bool) {}
+
+    /// Settle fill debt a deferring [`Self::mtp_prefill`] left. Idempotent; a
+    /// no-op when there is none. Every drafter entry that reads or writes head
+    /// state settles (or, for reset/free, discards) the debt itself, so a caller
+    /// that never calls this cannot observe an incomplete head.
+    fn mtp_finish_prefill(
+        &mut self,
+        _gpu: &mut Gpu,
+        _target: &mut dyn SpecTarget,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Release all GPU buffers the drafter owns.
     fn mtp_free(self: Box<Self>, gpu: &mut Gpu);
 
@@ -1476,6 +1855,11 @@ pub trait MtpDrafter {
         self.k()
     }
 
+    /// Proposal margin for admission, independent of the preceding request.
+    fn request_proposal_capacity(&self, _cfg: &SpecRequestConfig) -> usize {
+        self.proposal_capacity()
+    }
+
     /// Target context capacity (for the loop overflow guard).
     fn ctx_capacity(&self) -> usize;
 
@@ -1487,6 +1871,11 @@ pub trait MtpDrafter {
     /// drafter overrides to "dspark".
     fn name(&self) -> &'static str {
         "mtp"
+    }
+
+    /// [`Speculator::session_route`] for an MTP drafter. Default `None`.
+    fn session_route(&self) -> Option<crate::session_cache::SessionRoute> {
+        None
     }
 
     /// Install the per-request sampling contract. [`MtpSpeculator`] forwards
@@ -1508,6 +1897,47 @@ pub trait MtpDrafter {
 
     /// [`Speculator::token_logits`] of this drafter. Default `None`.
     fn token_logits(&self, _index: usize) -> Option<&[f32]> {
+        None
+    }
+
+    /// Whether [`Self::mtp_ar_step`] is implemented: a target-only one-row
+    /// step that keeps every drafter-local per-position state in step with
+    /// the committed rows. [`Speculator::supports_ar_step`] forwards it, so
+    /// the spec-retire policy ([`crate::spec_retire`]) only arms for a drafter
+    /// that can carry a retired request as plain AR. Default `false`.
+    fn mtp_supports_ar_step(&self) -> bool {
+        false
+    }
+
+    /// One target-only token for a retired request: `seed` at `position`
+    /// through the target's one-row path, no draft, the drafter's committed
+    /// state advanced over that one row, returning the next token (the target's
+    /// argmax, or a draw from the request's sampling law when
+    /// [`Self::mtp_supports_sampled_ar_step`]). `emitted` is the committed
+    /// stream with `seed` last, as [`Self::mtp_step`] receives it.
+    fn mtp_ar_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+    ) -> Result<u32, String> {
+        let _ = (gpu, target, position, seed, emitted);
+        Err(format!("{}: drafter has no AR step", self.name()))
+    }
+
+    /// Whether [`Self::mtp_ar_step`] draws a temperature > 0 request with the
+    /// request's own law (see [`Speculator::supports_sampled_ar_step`]).
+    /// Default `false`: greedy AR steps only.
+    fn mtp_supports_sampled_ar_step(&self) -> bool {
+        false
+    }
+
+    /// The drafter's measured spec → AR break-even line
+    /// ([`Speculator::retire_break_even`]). Default `None`: the shared
+    /// [`crate::spec_retire::DEFAULT_BREAK_EVEN`].
+    fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
         None
     }
 }
@@ -1594,6 +2024,14 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
         )
     }
 
+    fn defer_prefill_tail(&mut self, on: bool) {
+        self.arch.mtp_defer_prefill_tail(on);
+    }
+
+    fn finish_prefill(&mut self, gpu: &mut Gpu, target: &mut dyn SpecTarget) -> Result<(), String> {
+        self.arch.mtp_finish_prefill(gpu, target)
+    }
+
     fn step(
         &mut self,
         gpu: &mut Gpu,
@@ -1670,8 +2108,16 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
         self.arch.mtp_checkpoint_prefix_hashes()
     }
 
+    fn prompt_end_checkpoint(&self) -> Option<(usize, u64)> {
+        self.arch.mtp_prompt_end_checkpoint()
+    }
+
     fn set_turn_boundary(&mut self, boundary: Option<usize>) {
         self.arch.mtp_set_turn_boundary(boundary);
+    }
+
+    fn session_route(&self) -> Option<crate::session_cache::SessionRoute> {
+        self.arch.session_route()
     }
 
     fn rewind_to(
@@ -1687,6 +2133,10 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
         // Context admission must track the live proposal ceiling (ngram n_max
         // when armed), not the structural MTP head width alone.
         self.arch.proposal_capacity()
+    }
+
+    fn request_block_size(&self, cfg: &SpecRequestConfig) -> usize {
+        self.arch.request_proposal_capacity(cfg)
     }
     fn ctx_capacity(&self) -> usize {
         self.arch.ctx_capacity()
@@ -1722,8 +2172,45 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
         self.arch.request_stats()
     }
 
+    /// Native MTP decides speculate-vs-AR inside its own step: Qwen4's
+    /// measured floor (depth, copy and timing owner), or no AR step at all
+    /// (qwen35 MTP); the driver arms no retire policy for it. A drafter with
+    /// an AR step ([`MtpDrafter::mtp_supports_ar_step`], the Inkling committed
+    /// DSpark route) owns no floor: the driver's count-based
+    /// [`crate::spec_retire`] policy retires it through [`Speculator::ar_step`].
+    fn floor_control(&mut self) -> FloorControl<'_> {
+        if self.arch.mtp_supports_ar_step() {
+            FloorControl::Unsupported
+        } else {
+            FloorControl::Producer
+        }
+    }
+
     fn token_logits(&self, index: usize) -> Option<&[f32]> {
         self.arch.token_logits(index)
+    }
+
+    fn supports_ar_step(&self) -> bool {
+        self.arch.mtp_supports_ar_step()
+    }
+
+    fn ar_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+    ) -> Result<u32, String> {
+        self.arch.mtp_ar_step(gpu, target, position, seed, emitted)
+    }
+
+    fn supports_sampled_ar_step(&self) -> bool {
+        self.arch.mtp_supports_sampled_ar_step()
+    }
+
+    fn retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
+        self.arch.mtp_retire_break_even()
     }
 }
 
@@ -2158,6 +2645,17 @@ impl PldMatcher {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dense_terminal_repair_keeps_only_rows_the_window_ran() {
+        // A window at 10 committed accept_len 3: rows 10..=13 ran.
+        assert_eq!(dense_terminal_repair(10, 2, 13), Some(12));
+        assert_eq!(dense_terminal_repair(10, 4, 13), Some(14));
+        assert_eq!(dense_terminal_repair(10, 5, 13), None);
+        assert_eq!(dense_terminal_repair(10, 0, 13), None);
+        // The state moved on (reset): its committed end sits before the window.
+        assert_eq!(dense_terminal_repair(10, 1, 0), None);
+    }
+
     // Locks the load-bearing loop contract: the daemon advances `position` by
     // `emit.len()`, NOT by `accepted`. For a chain window that accepted 2 of 4
     // drafts, emit is `[d0, d1, bonus]` (len 3 = accepted + 1) and the next
@@ -2366,10 +2864,117 @@ mod tests {
             fn mtp_checkpoint_positions(&self) -> Vec<usize> {
                 vec![2_048, 4_096]
             }
+
+            fn mtp_prompt_end_checkpoint(&self) -> Option<(usize, u64)> {
+                Some((4_096, 0xE17D))
+            }
         }
 
         let spec = MtpSpeculator::new(CheckpointDrafter);
         assert_eq!(spec.checkpoint_positions(), vec![2_048, 4_096]);
+        // A prompt-end descriptor is the drafter's alone to advertise: the
+        // adapter forwards it, and a checkpoint position never implies one.
+        assert_eq!(spec.prompt_end_checkpoint(), Some((4_096, 0xE17D)));
+    }
+
+    #[test]
+    fn mtp_adapter_forwards_the_drafters_ar_step_and_retire_line() {
+        struct Drafter {
+            ar: bool,
+            sampled_ar: bool,
+            line: Option<crate::spec_retire::BreakEven>,
+        }
+
+        impl MtpDrafter for Drafter {
+            fn mtp_prefill(
+                &mut self,
+                _gpu: &mut Gpu,
+                _target: &mut dyn SpecTarget,
+                _prompt_tokens: &[u32],
+                _fill_tokens: &[u32],
+                _start_pos: usize,
+                _cache_hit: bool,
+                _abort: &dyn Fn() -> bool,
+            ) -> Result<PrefillOutcome, String> {
+                unreachable!()
+            }
+
+            fn mtp_step(
+                &mut self,
+                _gpu: &mut Gpu,
+                _target: &mut dyn SpecTarget,
+                _position: usize,
+                _seed: u32,
+                _emitted: &[u32],
+                _k: usize,
+                _eos: u32,
+                _grammar: Option<&mut dyn SpecGrammar>,
+            ) -> Result<MtpWindow, String> {
+                unreachable!()
+            }
+
+            fn mtp_reset(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn mtp_free(self: Box<Self>, _gpu: &mut Gpu) {}
+
+            fn k(&self) -> usize {
+                4
+            }
+
+            fn ctx_capacity(&self) -> usize {
+                32_768
+            }
+
+            fn requires_greedy(&self) -> bool {
+                false
+            }
+
+            fn mtp_supports_ar_step(&self) -> bool {
+                self.ar
+            }
+
+            fn mtp_supports_sampled_ar_step(&self) -> bool {
+                self.sampled_ar
+            }
+
+            fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
+                self.line
+            }
+        }
+
+        // A drafter without an AR step keeps the producer-owned floor: the
+        // driver arms no retire policy for it.
+        let mut plain = MtpSpeculator::new(Drafter {
+            ar: false,
+            sampled_ar: false,
+            line: None,
+        });
+        assert!(!plain.supports_ar_step());
+        assert!(!plain.supports_sampled_ar_step());
+        assert_eq!(plain.retire_break_even(), None);
+        assert!(matches!(plain.floor_control(), FloorControl::Producer));
+
+        // A drafter with one is forwarded as is: the count-based retire
+        // policy owns its speculate-vs-AR decision, with the drafter's line.
+        let line = crate::spec_retire::BreakEven {
+            base: 2.0,
+            per_1k_ctx: 0.25,
+            per_row: 0.0,
+        };
+        let mut retiring = MtpSpeculator::new(Drafter {
+            ar: true,
+            sampled_ar: true,
+            line: Some(line),
+        });
+        assert!(retiring.supports_ar_step());
+        assert!(retiring.supports_sampled_ar_step());
+        assert_eq!(retiring.retire_break_even(), Some(line));
+        assert!(matches!(
+            retiring.floor_control(),
+            FloorControl::Unsupported
+        ));
     }
 
     // ── SpecEmit seam types ─────────────────────────────────────────────────

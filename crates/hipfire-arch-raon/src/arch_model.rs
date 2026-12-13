@@ -48,12 +48,24 @@ impl ArchModel for RaonBundle {
         self.session_cache().is_some()
     }
 
-    /// Prompt tokens the next prefill can restore (cold-exact: a snapshot on
-    /// the prefill chunk grid); 0 without a cache.
-    fn session_plan(&self, prompt: &[u32], route: SessionRoute) -> usize {
+    /// Prompt tokens up to `cap` the next prefill can restore (cold-exact: a
+    /// snapshot on the prefill chunk grid); 0 without a cache.
+    fn session_plan_capped(&self, prompt: &[u32], route: SessionRoute, cap: usize) -> usize {
         self.session
             .as_ref()
-            .map_or(0, |session| session.plan(self, prompt, route))
+            .map_or(0, |session| session.plan_capped(self, prompt, route, cap))
+    }
+
+    fn session_plan_is_live(&self, prompt: &[u32], route: SessionRoute, reused: usize) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.plan_is_live(self, prompt, route, reused))
+    }
+
+    /// The DFlash2 target restores the same cold-exact snapshots as AR
+    /// (`SpecTarget::session_begin`, boundary stops in `spec_advance`).
+    fn spec_session_reuse(&self) -> bool {
+        true
     }
 
     fn session_commit(&mut self) {
@@ -85,6 +97,27 @@ impl ArchModel for RaonBundle {
 
     fn free_gpu(self: Box<Self>, gpu: &mut Gpu) {
         (*self).free_all(gpu);
+    }
+
+    fn eos_ids(&self) -> Vec<u32> {
+        self.eos.clone()
+    }
+
+    /// The engine loop's family contract on a one-owner mesh
+    /// ([`crate::engine`]); a pipeline band declares none.
+    fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
+        self.weights
+            .band
+            .is_whole()
+            .then_some(self as &mut dyn hipfire_runtime::mesh_family::MeshFamily)
+    }
+
+    /// The DFlash2 verifier the engine's speculative route drives.
+    fn spec_target(&mut self) -> Option<&mut dyn hipfire_runtime::spec::SpecTarget> {
+        self.weights
+            .band
+            .is_whole()
+            .then_some(self as &mut dyn hipfire_runtime::spec::SpecTarget)
     }
 }
 

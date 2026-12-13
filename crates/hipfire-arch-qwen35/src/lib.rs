@@ -74,17 +74,18 @@ pub mod dflash_spec;
 /// (`plan_dflash_verify`) and its patch-table proof. Not deltanet-gated,
 /// matching `speculative`, which it consumes.
 pub mod dflash_verify_emit;
-/// Retained-PM4 route state for the fixed B=16 DFlash2 target-verify forward
-/// (`DflashVerifyPm4`). Owns the phase machine, admission binding, and
-/// route-proof counters; `speculative` owns the GPU half.
-/// Not deltanet-gated, matching `speculative`, which consumes it.
-pub mod dflash_verify_pm4;
 /// Railgun design A slice A8: the pure half of the window builder (A4 draft +
 /// A5 verify emissions -> authored `WindowPlanParts` with rebased patches,
 /// copy/fill nodes and exact-artifact facts).
 pub mod dflash_window_build;
 /// Compressed MTP draft vocabulary sliced from the trunk lm_head (exact gfx1100 default).
 pub mod draft_vocab;
+/// Device footprint of a Qwen3.5 load's weights, DeltaNet state, flash
+/// partials and paired DFlash draft, derived from config and file headers: the
+/// one set of terms the capacity projection, `hipfire fit` and the carrier's
+/// post-weight context cap all charge.
+#[cfg(feature = "deltanet")]
+pub mod footprint;
 /// SP3 Task 2 — `forward_batch_slots`, the N-slot forward pass. A PARALLEL
 /// entry point to `qwen35::forward_prefill_batch_with_pbs_opts` (never a
 /// modification of it — see the module doc for why), routing attention
@@ -115,9 +116,9 @@ pub mod mtp_spec;
 /// core). Deltanet-gated — it touches `ModelSlot` + `MtpSpecState`.
 #[cfg(feature = "deltanet")]
 pub mod mtp_speculator;
+pub mod npu_trunk;
 #[cfg(feature = "deltanet")]
 pub mod qwen35;
-#[cfg(feature = "deltanet")]
 #[cfg(feature = "deltanet")]
 pub mod serve_engine;
 /// Shared-weight host v1: typed export/import of a dense Qwen3.5 weight set

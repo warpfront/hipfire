@@ -268,6 +268,10 @@ impl GranuleTable {
         self.entry(id).map(|entry| entry.handle)
     }
 
+    fn size(&self, id: VmmPhysicalId) -> Option<usize> {
+        self.entry(id).map(|entry| entry.size)
+    }
+
     fn live_bytes(&self) -> usize {
         self.entries.values().map(|entry| entry.size).sum()
     }
@@ -598,6 +602,12 @@ pub struct VmmArena {
     releasing: bool,
     /// True once any mapping succeeded; a never-mapped VA may adopt a shared prefix.
     ever_mapped: bool,
+    /// Offsets that have been mapped and then unmapped. The driver keeps stale
+    /// translations for a VA remapped onto a new handle (a write through it
+    /// lands in the old, released physical page), so a retired offset is
+    /// refused rather than rebound. This is the same rule `VmmPageMapper`
+    /// enforces per granule (`bound_granules`), applied where the hazard lives.
+    retired_offsets: std::collections::HashSet<usize>,
     kind: VmmArenaKind,
 }
 
@@ -819,6 +829,7 @@ impl VmmArena {
             access_devices: vec![owner_device],
             releasing: false,
             ever_mapped: false,
+            retired_offsets: std::collections::HashSet::new(),
             kind,
         })
     }
@@ -849,8 +860,20 @@ impl VmmArena {
             })
         })
     }
-    pub const fn mapped_bytes(&self) -> usize {
+    pub fn mapped_bytes(&self) -> usize {
         self.mapped_bytes
+    }
+
+    /// Highest mapped byte offset. For a contiguous prefix this equals
+    /// [`Self::mapped_bytes`]; with arbitrary holey mappings it is the safe
+    /// upper bound for an owner descriptor.
+    pub fn mapped_extent(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|segment| segment.mapped)
+            .map(|segment| segment.offset.saturating_add(segment.size))
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn base_address(&self) -> usize {
@@ -859,6 +882,13 @@ impl VmmArena {
 
     pub fn is_released(&self) -> bool {
         self.base.is_null()
+    }
+
+    /// True when this arena can never be mapped again: it is being released
+    /// (or already was), including the case where a failed `map_at` could not
+    /// clean up its own retained segment and set `releasing` itself.
+    pub fn unmappable(&self) -> bool {
+        self.releasing || self.is_released()
     }
 
     pub fn map_next(
@@ -873,6 +903,9 @@ impl VmmArena {
                 "VMM arena is releasing or already released",
             ));
         }
+        // The frontier is `mapped_bytes`, so an `unmap_at` earlier in this
+        // arena's life could have retired it.
+        self.ensure_fresh_offset(self.mapped_bytes)?;
         match self.kind {
             VmmArenaKind::Default => {}
             VmmArenaKind::ExportBuilding => {
@@ -1068,6 +1101,480 @@ impl VmmArena {
         Ok(())
     }
 
+    /// Refuse an offset that has been mapped and unmapped before.
+    ///
+    /// On gfx1100 (ROCm 7.x/10.x, amdgpu) `hipMemUnmap` + `hipMemRelease`,
+    /// then `hipMemCreate` + `hipMemMap` of a new allocation at the same VA,
+    /// leaves the old translation in place long enough that writes through
+    /// the VA reach the released physical page. Device synchronization,
+    /// re-setting access and dma-buf fences do not order it; only a fresh VA
+    /// (or keeping the VA on its original allocation) is safe. Recorded here
+    /// because `map_at`/`map_granule_at` can place a new handle at any offset,
+    /// including one a rollback just released.
+    fn ensure_fresh_offset(&self, offset: usize) -> HipResult<()> {
+        if self.retired_offsets.contains(&offset) {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM offset {offset} was mapped and unmapped; remapping a used VA \
+                     is unsafe (stale translations) — reserve a fresh range"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Map one fresh physical allocation of `size` bytes at an arbitrary
+    /// granularity-aligned `offset` in this reservation.
+    ///
+    /// `map_next`/`map_next_granules` and `map_at` must not be mixed on one
+    /// arena: the former derive their address from the mapped-byte count,
+    /// while `map_at` may leave holes. The VMM page pool uses dedicated
+    /// arenas and only this method plus [`Self::unmap_at`].
+    pub fn map_at(
+        &mut self,
+        hip: &HipRuntime,
+        offset: usize,
+        size: usize,
+        access_devices: &[i32],
+    ) -> HipResult<()> {
+        self.ensure_mappable()?;
+        self.ensure_fresh_offset(offset)?;
+        if !offset.is_multiple_of(self.granularity) {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM map offset {offset} must be a multiple of granularity {}",
+                    self.granularity
+                ),
+            ));
+        }
+        if size == 0 || !size.is_multiple_of(self.granularity) {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM map size {size} must be a non-zero multiple of granularity {}",
+                    self.granularity
+                ),
+            ));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| HipError::new(0, "VMM map offset overflowed"))?;
+        if end > self.reserved_bytes {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM map at {offset}..{end} exceeds reserve {}",
+                    self.reserved_bytes
+                ),
+            ));
+        }
+        if self.segments.iter().any(|segment| {
+            segment.offset < end && offset < segment.offset.saturating_add(segment.size)
+        }) {
+            return Err(HipError::new(
+                0,
+                &format!("VMM map at {offset}..{end} overlaps an existing segment"),
+            ));
+        }
+        let (next_access_devices, access) = self.resolve_access(hip, access_devices)?;
+        let added_device = next_access_devices.len() != self.access_devices.len();
+
+        hip.set_device(self.owner_device)?;
+        let prop = allocation_prop(self.kind, self.owner_device);
+        let handle = match take_fault(VmmFaultKind::Create) {
+            Some(fault) => return Err(fault),
+            None => hip.mem_create(size, &prop)?,
+        };
+        let address = offset_ptr(self.base, offset);
+        // SAFETY: `address` is base+offset inside the live reserve;
+        // `offset+size <= reserved_bytes`; `handle` is a fresh owned
+        // allocation covering exactly `size`, not mapped anywhere.
+        let mapped = take_fault(VmmFaultKind::Map)
+            .map_or_else(|| unsafe { hip.mem_map(address, size, handle) }, Err);
+        if let Err(err) = mapped {
+            // SAFETY: map failed, so no range references `handle`.
+            return match unsafe { hip.mem_release(handle) } {
+                Ok(()) => Err(err),
+                Err(cleanup) => {
+                    self.segments.push(VmmSegment {
+                        offset,
+                        size,
+                        handle: Some(handle),
+                        granule: None,
+                        mapped: false,
+                    });
+                    self.releasing = true;
+                    Err(combined_cleanup_error(err, cleanup))
+                }
+            };
+        }
+
+        // Newly-added peer access must cover every mapped segment, not just
+        // this one. With the owner device alone, the new range is sufficient
+        // (and avoids the gfx1100 4 KiB subrange rejection documented in
+        // `map_next`; real allocations are >= 2 MiB).
+        let mut access_error = None;
+        if added_device {
+            for segment in self.segments.iter().filter(|segment| segment.mapped) {
+                // SAFETY: `segment.offset..+segment.size` is mapped; `access`
+                // lists only owner/peer devices validated by `resolve_access`.
+                if let Err(err) = unsafe {
+                    hip.mem_set_access(offset_ptr(self.base, segment.offset), segment.size, &access)
+                } {
+                    access_error = Some(err);
+                    break;
+                }
+            }
+        }
+        if access_error.is_none() {
+            access_error = match take_fault(VmmFaultKind::AccessReset) {
+                Some(fault) => Some(fault),
+                // SAFETY: the new range is mapped; `access` was validated.
+                None => unsafe { hip.mem_set_access(address, size, &access) }.err(),
+            };
+        }
+        if let Some(err) = access_error {
+            let err = HipError {
+                code: err.code,
+                message: format!(
+                    "{}; VMM map_at access offset={offset} size={size} base=0x{:x} granularity={}",
+                    err.message, self.base as usize, self.granularity,
+                ),
+                context: err.context,
+            };
+            // SAFETY: just mapped, never used by a kernel. Unmap before release.
+            let mut segment = VmmSegment {
+                offset,
+                size,
+                handle: Some(handle),
+                granule: None,
+                mapped: true,
+            };
+            let cleanup = match unsafe { hip.mem_unmap(address, size) } {
+                Ok(()) => {
+                    segment.mapped = false;
+                    self.retired_offsets.insert(offset);
+                    // SAFETY: unmapped; no range references the handle.
+                    match unsafe { hip.mem_release(handle) } {
+                        Ok(()) => {
+                            segment.handle = None;
+                            None
+                        }
+                        Err(cleanup) => Some(cleanup),
+                    }
+                }
+                Err(cleanup) => Some(cleanup),
+            };
+            return match cleanup {
+                None => Err(err),
+                Some(cleanup) => {
+                    self.segments.push(segment);
+                    self.releasing = true;
+                    Err(combined_cleanup_error(err, cleanup))
+                }
+            };
+        }
+
+        self.access_devices = next_access_devices;
+        let insert_at = self
+            .segments
+            .iter()
+            .position(|segment| segment.offset > offset)
+            .unwrap_or(self.segments.len());
+        self.segments.insert(
+            insert_at,
+            VmmSegment {
+                offset,
+                size,
+                handle: Some(handle),
+                granule: None,
+                mapped: true,
+            },
+        );
+        self.mapped_bytes = self
+            .mapped_bytes
+            .checked_add(size)
+            .ok_or_else(|| HipError::new(0, "VMM mapped byte count overflowed"))?;
+        self.ever_mapped = true;
+        Ok(())
+    }
+
+    /// Map an existing tracked granule at an arbitrary offset, taking one
+    /// extra mapping lease on it. The granule's original mapping stays live;
+    /// both views alias the same physical memory. Used to prove the alias
+    /// primitive and available to a future COW page-sharing backend.
+    pub fn map_granule_at(
+        &mut self,
+        hip: &HipRuntime,
+        offset: usize,
+        size: usize,
+        id: VmmPhysicalId,
+        access_devices: &[i32],
+    ) -> HipResult<()> {
+        self.ensure_mappable()?;
+        self.ensure_fresh_offset(offset)?;
+        if !offset.is_multiple_of(self.granularity) {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM map offset {offset} must be a multiple of granularity {}",
+                    self.granularity
+                ),
+            ));
+        }
+        if size == 0 || !size.is_multiple_of(self.granularity) {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM map size {size} must be a non-zero multiple of granularity {}",
+                    self.granularity
+                ),
+            ));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| HipError::new(0, "VMM map offset overflowed"))?;
+        if end > self.reserved_bytes {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM map at {offset}..{end} exceeds reserve {}",
+                    self.reserved_bytes
+                ),
+            ));
+        }
+        if self.segments.iter().any(|segment| {
+            segment.offset < end && offset < segment.offset.saturating_add(segment.size)
+        }) {
+            return Err(HipError::new(
+                0,
+                &format!("VMM map at {offset}..{end} overlaps an existing segment"),
+            ));
+        }
+        let tracked_size = granule_table()
+            .size(id)
+            .ok_or_else(|| HipError::new(0, "VMM granule is not in the granule table"))?;
+        if size != tracked_size {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM alias size {size} does not match tracked granule size {tracked_size}"
+                ),
+            ));
+        }
+        let (next_access_devices, access) = self.resolve_access(hip, access_devices)?;
+        let added_device = next_access_devices.len() != self.access_devices.len();
+
+        let handle = {
+            let mut table = granule_table();
+            table.add_lease(id)?;
+            table
+                .handle(id)
+                .ok_or_else(|| HipError::new(0, "VMM granule handle vanished"))?
+        };
+        let address = offset_ptr(self.base, offset);
+        // SAFETY: `address` is inside the live reserve; `handle` is a live
+        // tracked granule with a lease held by this call; mapping the same
+        // handle at a second VA is the documented alias use.
+        let mapped = take_fault(VmmFaultKind::Map).map_or_else(
+            || unsafe { hip.mem_map(address, size, handle as HipMemGenericAllocationHandle) },
+            Err,
+        );
+        if let Err(err) = mapped {
+            let _ =
+                granule_table().drop_lease(id, &mut |handle| release_granule_handle(hip, handle));
+            return Err(err);
+        }
+
+        let mut access_error = None;
+        if added_device {
+            for segment in self.segments.iter().filter(|segment| segment.mapped) {
+                // SAFETY: mapped range; access descriptors were validated.
+                if let Err(err) = unsafe {
+                    hip.mem_set_access(offset_ptr(self.base, segment.offset), segment.size, &access)
+                } {
+                    access_error = Some(err);
+                    break;
+                }
+            }
+        }
+        if access_error.is_none() {
+            access_error = match take_fault(VmmFaultKind::AccessReset) {
+                Some(fault) => Some(fault),
+                // SAFETY: the new alias range is mapped; access is validated.
+                None => unsafe { hip.mem_set_access(address, size, &access) }.err(),
+            };
+        }
+        if let Some(err) = access_error {
+            let mut segment = VmmSegment {
+                offset,
+                size,
+                handle: None,
+                granule: Some(id),
+                mapped: true,
+            };
+            let cleanup = match unsafe { hip.mem_unmap(address, size) } {
+                Ok(()) => {
+                    segment.mapped = false;
+                    self.retired_offsets.insert(offset);
+                    let mut table = granule_table();
+                    table
+                        .drop_lease(id, &mut |handle| release_granule_handle(hip, handle))
+                        .err()
+                }
+                Err(cleanup) => Some(cleanup),
+            };
+            return match cleanup {
+                None => Err(err),
+                Some(cleanup) => {
+                    self.segments.push(segment);
+                    self.releasing = true;
+                    Err(combined_cleanup_error(err, cleanup))
+                }
+            };
+        }
+
+        self.access_devices = next_access_devices;
+        let insert_at = self
+            .segments
+            .iter()
+            .position(|segment| segment.offset > offset)
+            .unwrap_or(self.segments.len());
+        self.segments.insert(
+            insert_at,
+            VmmSegment {
+                offset,
+                size,
+                handle: None,
+                granule: Some(id),
+                mapped: true,
+            },
+        );
+        self.mapped_bytes = self
+            .mapped_bytes
+            .checked_add(size)
+            .ok_or_else(|| HipError::new(0, "VMM mapped byte count overflowed"))?;
+        self.ever_mapped = true;
+        Ok(())
+    }
+
+    /// Unmap and release the exclusive segment at exactly `offset..offset+size`.
+    ///
+    /// Synchronizes every access device first: callers must have joined all
+    /// streams that could read this range. A failure leaves the segment
+    /// tracked and poisons the arena (its VA must not be remapped blindly).
+    pub fn unmap_at(&mut self, hip: &HipRuntime, offset: usize, size: usize) -> HipResult<()> {
+        if self.releasing || self.is_released() {
+            return Err(HipError::new(
+                0,
+                "VMM arena is releasing or already released",
+            ));
+        }
+        let index = self
+            .segments
+            .iter()
+            .position(|segment| segment.offset == offset && segment.size == size)
+            .ok_or_else(|| {
+                HipError::new(
+                    0,
+                    &format!(
+                        "VMM unmap_at {offset}..{} has no matching segment",
+                        offset + size
+                    ),
+                )
+            })?;
+        if !self.segments[index].mapped {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM unmap_at {offset}..{} segment is already unmapped",
+                    offset + size
+                ),
+            ));
+        }
+        for &device in &self.access_devices {
+            hip.set_device(device)?;
+            hip.device_synchronize()?;
+        }
+        hip.set_device(self.owner_device)?;
+
+        let mut one = vec![self.segments.remove(index)];
+        let base = self.base;
+        let result = cleanup_segments(
+            &mut one,
+            |segment_offset, segment_size| {
+                if let Some(err) = take_fault(VmmFaultKind::Unmap) {
+                    return Err(err);
+                }
+                // SAFETY: offset/size come from the removed tracked segment.
+                unsafe { hip.mem_unmap(offset_ptr(base, segment_offset), segment_size) }
+            },
+            |handle| {
+                if let Some(err) = take_fault(VmmFaultKind::Release) {
+                    return Err(err);
+                }
+                // SAFETY: called only after the segment's mapping was removed.
+                unsafe { hip.mem_release(handle) }
+            },
+            |id| granule_table().drop_lease(id, &mut |handle| release_granule_handle(hip, handle)),
+        );
+        if one.is_empty() {
+            self.mapped_bytes = self.mapped_bytes.saturating_sub(size);
+            // The unmap succeeded, so a later map at this offset would rebind
+            // a VA whose old translation may still be live.
+            self.retired_offsets.insert(offset);
+        } else {
+            self.segments.insert(index, one.remove(0));
+            self.releasing = true;
+        }
+        result
+    }
+
+    /// Non-owning view of a fully mapped `offset..offset+size` range.
+    ///
+    /// Unlike [`Self::buffer`] this validates coverage across segment holes,
+    /// so a caller cannot accidentally read an unmapped page.
+    pub fn buffer_at(&self, offset: usize, size: usize) -> HipResult<DeviceBuffer> {
+        if self.releasing || self.is_released() {
+            return Err(HipError::new(
+                0,
+                "cannot create a buffer view from a releasing or released VMM arena",
+            ));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| HipError::new(0, "VMM buffer_at range overflowed"))?;
+        if end > self.reserved_bytes {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "VMM buffer_at {offset}..{end} exceeds reserve {}",
+                    self.reserved_bytes
+                ),
+            ));
+        }
+        let mut covered = offset;
+        for segment in self.segments.iter().filter(|segment| segment.mapped) {
+            if segment.offset <= covered && covered < segment.offset.saturating_add(segment.size) {
+                covered = segment.offset.saturating_add(segment.size);
+                if covered >= end {
+                    break;
+                }
+            }
+        }
+        if covered < end {
+            return Err(HipError::new(
+                0,
+                &format!("VMM buffer_at {offset}..{end} covers an unmapped hole"),
+            ));
+        }
+        // SAFETY: the whole range is covered by mapped segments; the borrowed
+        // wrapper must not outlive the arena or be freed.
+        Ok(unsafe { DeviceBuffer::from_raw(offset_ptr(self.base, offset), size) })
+    }
+
     /// Bytes of one physical granule: `max(granularity, 2 MiB)` rounded up to
     /// the granularity. Only the last granule at the reserve end may be smaller.
     pub fn granule_bytes(&self) -> usize {
@@ -1179,6 +1686,7 @@ impl VmmArena {
         access_devices: &[i32],
     ) -> HipResult<()> {
         self.ensure_mappable()?;
+        self.ensure_fresh_offset(self.mapped_bytes)?;
         if bytes == 0 || !bytes.is_multiple_of(self.granularity) {
             return Err(HipError::new(
                 0,
@@ -1526,8 +2034,9 @@ impl VmmArena {
     ///
     /// # Safety
     ///
-    /// The returned buffer's safe byte length is capped at `mapped_bytes()`;
-    /// `logical_bytes` only validates the tensor's intended reserved extent.
+    /// The returned buffer's safe byte length is capped at `mapped_extent()`
+    /// (the highest mapped end, including any holes below it); `logical_bytes`
+    /// only validates the tensor's intended reserved extent.
     /// The caller must register exactly one returned owner for arena teardown.
     pub unsafe fn owner_buffer(&self, logical_bytes: usize) -> HipResult<DeviceBuffer> {
         if self.releasing || self.is_released() {
@@ -1547,7 +2056,7 @@ impl VmmArena {
         }
         Ok(DeviceBuffer::from_vmm_owner(
             self.base,
-            logical_bytes.min(self.mapped_bytes),
+            logical_bytes.min(self.mapped_extent()),
         ))
     }
 
@@ -1815,8 +2324,31 @@ mod tests {
             access_devices: vec![0],
             releasing: false,
             ever_mapped: true,
+            retired_offsets: std::collections::HashSet::new(),
             kind: VmmArenaKind::Default,
         }
+    }
+
+    #[test]
+    fn buffer_at_requires_full_mapped_coverage() {
+        let mapped = |offset: usize| VmmSegment {
+            offset,
+            size: 4096,
+            handle: None,
+            granule: None,
+            mapped: true,
+        };
+        let arena = host_arena(vec![mapped(0), mapped(8192)]);
+        assert!(arena.buffer_at(0, 4096).is_ok());
+        assert!(arena.buffer_at(8192, 4096).is_ok());
+        // The 4096..8192 hole is never viewable, even when the requested
+        // prefix/suffix individually are mapped.
+        assert!(arena.buffer_at(0, 8192).is_err());
+        assert!(arena.buffer_at(4096, 4096).is_err());
+        assert!(arena.buffer_at(8192, 8192).is_err());
+        assert!(arena.buffer_at(0, 0).is_ok());
+        // The reservation bound applies even without a segment past it.
+        assert!(arena.buffer_at(arena.reserved_bytes(), 1).is_err());
     }
 
     fn forget_prefix(mut prefix: VmmSharedPrefix) {
@@ -2393,6 +2925,10 @@ mod tests {
         /// a runtime whose KFD cannot hand out a virtual range (#1058).
         fail_reserve: Cell<bool>,
         next_handle: Cell<usize>,
+        /// The next `hipMemSetAccess` fails (once).
+        fail_access: Cell<bool>,
+        /// Successful maps (`true`) and unmaps (`false`), absolute addresses.
+        va_events: std::cell::RefCell<Vec<(bool, usize, usize)>>,
     }
 
     impl RecordingDriver {
@@ -2405,6 +2941,8 @@ mod tests {
                 fail_map: Cell::new(false),
                 fail_reserve: Cell::new(false),
                 next_handle: Cell::new(0x100),
+                fail_access: Cell::new(false),
+                va_events: Default::default(),
             }
         }
 
@@ -2483,6 +3021,7 @@ mod tests {
             if self.fail_map.replace(false) {
                 return Err(HipError::new(1, "injected map failure"));
             }
+            self.va_events.borrow_mut().push((true, ptr as usize, size));
             Ok(())
         }
         unsafe fn mem_set_access(
@@ -2495,6 +3034,9 @@ mod tests {
                 offset: self.offset_of(ptr),
                 size,
             });
+            if self.fail_access.replace(false) {
+                return Err(HipError::new(1, "injected access failure"));
+            }
             Ok(())
         }
         unsafe fn mem_unmap(&self, ptr: *mut c_void, size: usize) -> HipResult<()> {
@@ -2502,6 +3044,9 @@ mod tests {
                 offset: self.offset_of(ptr),
                 size,
             });
+            self.va_events
+                .borrow_mut()
+                .push((false, ptr as usize, size));
             Ok(())
         }
         unsafe fn mem_release(&self, _: HipMemGenericAllocationHandle) -> HipResult<()> {
@@ -2713,10 +3258,55 @@ mod tests {
         assert!(driver.take_ops().is_empty(), "a poisoned arena remapped");
     }
 
-    /// The only mid-life unmap is `release`: it synchronizes, unmaps every
+    /// A rollback (`unmap_at`) releases a never-scheduled segment, but the VA
+    /// must stay retired: a retried `map_at` at the same offset would rebind a
+    /// VA whose old translation the driver may still hold, which is the
+    /// stale-translation hazard, not a cache miss. Before this rule the pool's
+    /// rollback path could rebind a rolled-back granule on the next `sync`.
+    ///
+    /// `map_at`/`unmap_at` drive the real `HipRuntime`, so this exercises the
+    /// rule through the driver-generic `map_next` frontier (which is the same
+    /// `mapped_bytes` offset `unmap_at` would retire) plus the predicate
+    /// itself; the `unmap_at` insert is one line and is covered by the
+    /// gfx1100 `vmm_page_pool` rollback smokes on hardware.
+    #[test]
+    fn gfx1100_vmm_unmapped_offset_is_never_remapped() {
+        const MIB: usize = 1 << 20;
+        let driver = RecordingDriver::new(2 * MIB);
+        let mut arena = reserve_recorded(&driver, 64 * MIB);
+        arena.map_next(&driver, 2 * MIB, &[0]).unwrap();
+        assert!(arena.ensure_fresh_offset(0).is_ok(), "fresh prefix maps");
+        driver.take_ops();
+        // The frontier `unmap_at` retires after a rollback.
+        arena.retired_offsets.insert(2 * MIB);
+        let err = arena
+            .ensure_fresh_offset(2 * MIB)
+            .expect_err("a retired offset must be refused");
+        assert!(
+            err.message.contains("remapping a used VA"),
+            "{}",
+            err.message
+        );
+        assert!(
+            arena.map_next(&driver, 2 * MIB, &[0]).is_err(),
+            "a retired frontier must not be rebound"
+        );
+        assert!(
+            driver.take_ops().is_empty(),
+            "a refused remap must not reach the driver"
+        );
+        assert!(
+            arena.ensure_fresh_offset(4 * MIB).is_ok(),
+            "a fresh offset maps"
+        );
+    }
+
+    /// `release` synchronizes, unmaps every
     /// segment once (newest first) and releases its handles, retires the VA
     /// (never freed, so no later reserve can land on it) and refuses any
     /// further map on the released arena (the old range is never reused).
+    /// `unmap_at` is the other mid-life unmap: it retires its offset in
+    /// `retired_offsets`, so a rollback cannot rebind the VA on a retry.
     #[test]
     fn gfx1100_vmm_release_retires_the_va_and_never_reuses_it() {
         const MIB: usize = 1 << 20;
@@ -2760,10 +3350,12 @@ mod tests {
         assert_eq!(arena.base_address(), 0);
     }
 
-    /// `hipMemUnmap` has exactly three call sites in the VMM module, each a
+    /// `hipMemUnmap` has exactly six call sites in the VMM module, each a
     /// teardown of a segment that is not live: import abort, the fresh segment
-    /// of a failed access call, and `release`'s teardown. A new call site must
-    /// extend this list on purpose.
+    /// of a failed access call (`map_at`) or a failed granule/handle map
+    /// (`map_granule_at`), the pre-use segment of `map_next`, `unmap_at`'s
+    /// tracked teardown, and `release`'s teardown. A new call site must extend
+    /// this list on purpose.
     #[test]
     fn mem_unmap_call_sites_in_the_vmm_module_are_the_audited_teardowns() {
         let source = include_str!("vmm.rs");
@@ -2790,8 +3382,249 @@ mod tests {
         sites.sort();
         assert_eq!(
             sites,
-            ["abort_import", "map_next", "teardown_segments"],
+            [
+                "abort_import",
+                "map_at",
+                "map_granule_at",
+                "map_next",
+                "teardown_segments",
+                "unmap_at"
+            ],
             "unreviewed hipMemUnmap call site in the VMM module"
         );
+    }
+
+    /// The retire-every-VA invariant the VMM TLB poke relies on
+    /// (`ffi::vmm_tlb`): across growth, a failed access call (unmap + poison),
+    /// a refused retry, release and a second arena, no map ever lands on a range
+    /// unmapped before. hip-bridge never returns a VA to the driver
+    /// (`hipMemAddressFree` is not even loaded), so a fresh reservation cannot
+    /// overlap a retired one either.
+    #[test]
+    fn vmm_lifecycle_never_maps_over_an_unmapped_va() {
+        const MIB: usize = 1 << 20;
+        assert!(
+            !include_str!("ffi.rs").contains("\"hipMemAddressFree\""),
+            "hip-bridge must not hand VAs back to the driver"
+        );
+        let driver = RecordingDriver::new(2 * MIB);
+        let mut a = reserve_recorded(&driver, 64 * MIB);
+        for _ in 0..3 {
+            a.map_next(&driver, 2 * MIB, &[0]).unwrap();
+        }
+        driver.fail_access.set(true);
+        assert!(a.map_next(&driver, 2 * MIB, &[0]).is_err());
+        assert!(
+            a.map_next(&driver, 2 * MIB, &[0]).is_err(),
+            "a poisoned arena must not remap"
+        );
+        a.release(&driver).unwrap();
+        let mut b = reserve_recorded(&driver, 64 * MIB);
+        b.map_next(&driver, 8 * MIB, &[0]).unwrap();
+        b.map_next(&driver, 2 * MIB, &[0]).unwrap();
+        b.release(&driver).unwrap();
+
+        let mut unmapped = crate::ffi::vmm_tlb::UnmappedVa::default();
+        let (mut maps, mut unmaps) = (0, 0);
+        for &(is_map, start, len) in driver.va_events.borrow().iter() {
+            if is_map {
+                assert!(
+                    !unmapped.overlaps(start, len),
+                    "mapped 0x{start:x}+{len} over a VA unmapped before"
+                );
+                maps += 1;
+            } else {
+                unmapped.note(start, len);
+                unmaps += 1;
+            }
+        }
+        assert_eq!(
+            maps, 6,
+            "3 + the failed-access segment + 2 in the second arena"
+        );
+        assert!(unmaps >= 3, "the failed segment and both releases unmap");
+    }
+
+    fn vmm_hw_device() -> (HipRuntime, i32) {
+        let hip = HipRuntime::load().expect("HIP runtime unavailable: cannot run the VMM test");
+        let count = hip.device_count().expect("hipGetDeviceCount failed");
+        assert!(count > 0, "no HIP device visible");
+        hip.set_device(0).unwrap();
+        (hip, 0)
+    }
+
+    /// ROCm/rocm-systems#11693 with the VA reused explicitly: one 64 MiB
+    /// reservation and a bounded pool of three pre-created 64 MiB physical
+    /// handles (`h0`, `h1`, `h2`) so no `hipMemCreate` runs inside the reuse
+    /// loop (a `hipMemCreate` inside the loop masks the stale translation on
+    /// gfx1151). Iteration 0 maps `h0`, and iterations `1..iters` alternate
+    /// `h1` and `h2`, filling through `va`, copying device-to-device, reading
+    /// back and unmapping. On the in-tree amdgpu (CPU-written page tables) the
+    /// remapped VA keeps translating to the previous handle, so without the
+    /// flush iterations read back stale pages (gfx1100 and gfx1201), or on UMA
+    /// (gfx1151) every write through the reused VA silently clobbers `h0`.
+    /// Verifying `h0` through a fresh VA after the loop catches that silent
+    /// clobber too. The default poke detects the reuse (`ffi::vmm_tlb`) and
+    /// flushes; `HIPFIRE_VMM_TLB_POKE=0` is the control expected to fail. 300
+    /// iterations.
+    #[test]
+    #[ignore = "requires a HIP device with VMM support (select the card with ROCR_VISIBLE_DEVICES)"]
+    fn vmm_va_reuse_reads_back_its_own_pages_hw() {
+        let (hip, device) = vmm_hw_device();
+        let iters = 300usize;
+        let prop = HipMemAllocationProp::device_pinned(device);
+        let gran = hip
+            .mem_get_allocation_granularity(&prop, HIP_MEM_ALLOCATION_GRANULARITY_RECOMMENDED)
+            .unwrap();
+        let size = (64usize << 20).next_multiple_of(gran);
+        let va = hip.mem_address_reserve(size, gran).unwrap();
+        let access = [HipMemAccessDesc::read_write_device(device)];
+        let copy = hip.malloc(size).unwrap();
+        let handles = [
+            hip.mem_create(size, &prop).unwrap(),
+            hip.mem_create(size, &prop).unwrap(),
+            hip.mem_create(size, &prop).unwrap(),
+        ];
+        let pokes_before = crate::vmm_tlb_pokes();
+        let probe = 4096;
+        let offsets: Vec<usize> = (0..16)
+            .map(|i| (size / 16) * i + (i * 4096) % (size / 16))
+            .collect();
+        let mut corrupt = Vec::new();
+        for iter in 0..iters {
+            let handle = if iter == 0 {
+                handles[0]
+            } else {
+                handles[1 + (iter % 2)]
+            };
+            // SAFETY: `va..+size` is this test's reservation, unmapped at this
+            // point; `handle` covers `size`.
+            unsafe { hip.mem_map(va, size, handle) }.unwrap();
+            // SAFETY: the range was mapped just above.
+            unsafe { hip.mem_set_access(va, size, &access) }.unwrap();
+            // SAFETY: `va..+size` is mapped read-write and outlives `target`.
+            let target = unsafe { DeviceBuffer::from_raw(va, size) };
+            let value = 0x5a00_0000 | iter as i32;
+            hip.memset_d32_async(&target, value, size / 4, None)
+                .unwrap();
+            hip.memcpy_dtod(&copy, &target, size).unwrap();
+            hip.device_synchronize().unwrap();
+            let want = value.to_ne_bytes();
+            let mut bad = 0usize;
+            for buf in [&target, &copy] {
+                for &off in &offsets {
+                    let mut words = vec![0u8; probe];
+                    hip.memcpy_dtoh_at(&mut words, buf, off).unwrap();
+                    bad += words
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|w| **w != want)
+                        .count();
+                }
+            }
+            if bad != 0 {
+                corrupt.push((iter, bad));
+            }
+            // SAFETY: mapped above, nothing in flight (synchronized).
+            unsafe { hip.mem_unmap(va, size) }.unwrap();
+        }
+        // SAFETY: no mapped range references handles 1 or 2 any more.
+        unsafe { hip.mem_release(handles[1]) }.unwrap();
+        // SAFETY: no mapped range references handle 2 any more.
+        unsafe { hip.mem_release(handles[2]) }.unwrap();
+        // Verify handle 0 through a fresh, never-reused VA: on UMA (gfx1151)
+        // both writes and readbacks through `va` traverse the stale TLB, so
+        // checking handle 0 through a fresh VA catches writes redirected into
+        // handle 0 after iter 0 unmapped it.
+        let mut first_clobbered = 0usize;
+        let verify_va = hip.mem_address_reserve(size, gran).unwrap();
+        // SAFETY: `verify_va..+size` is a fresh reservation; `handles[0]` is live.
+        unsafe { hip.mem_map(verify_va, size, handles[0]) }.unwrap();
+        // SAFETY: mapped just above.
+        unsafe { hip.mem_set_access(verify_va, size, &access) }.unwrap();
+        // SAFETY: mapped read-write and outlives `first_buf`.
+        let first_buf = unsafe { DeviceBuffer::from_raw(verify_va, size) };
+        let want0 = 0x5a00_0000i32.to_ne_bytes();
+        for &off in &offsets {
+            let mut words = vec![0u8; probe];
+            hip.memcpy_dtoh_at(&mut words, &first_buf, off).unwrap();
+            first_clobbered += words
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|w| **w != want0)
+                .count();
+        }
+        // SAFETY: mapped above, synchronized.
+        unsafe { hip.mem_unmap(verify_va, size) }.unwrap();
+        // SAFETY: no mapped range references `handles[0]` any more.
+        unsafe { hip.mem_release(handles[0]) }.unwrap();
+        hip.free(copy).unwrap();
+        let pokes = crate::vmm_tlb_pokes() - pokes_before;
+        println!(
+            "vmm_va_reuse: {} / {iters} iterations corrupted, {first_clobbered} handle-0 words clobbered, {pokes} TLB pokes, first {:?}",
+            corrupt.len(),
+            corrupt.iter().take(5).collect::<Vec<_>>()
+        );
+        assert!(
+            corrupt.is_empty() && first_clobbered == 0,
+            "{} / {iters} iterations read stale pages and {first_clobbered} handle-0 words were clobbered through a reused VA ({pokes} pokes)",
+            corrupt.len()
+        );
+    }
+
+    /// A poke while a global-mode capture is open would call `hipMalloc`, which
+    /// HIP refuses there and which invalidates the capture. The poke refuses
+    /// instead: the map fails, and the capture still ends cleanly. Outside the
+    /// capture the same poke runs. Tests `Mode::Forced` on every device, and
+    /// `Mode::Auto` on covered architectures (including fresh maps on
+    /// `VMM_TLB_POKE_FRESH_ARCHS`).
+    #[test]
+    #[ignore = "requires a HIP device with VMM support (select the card with ROCR_VISIBLE_DEVICES)"]
+    fn vmm_tlb_poke_refuses_while_a_global_capture_is_open_hw() {
+        use crate::ffi::vmm_tlb;
+        let (hip, device) = vmm_hw_device();
+        let access = [HipMemAccessDesc::read_write_device(device)];
+        let arch = hip.get_arch(device).unwrap();
+        let covered = vmm_tlb::VMM_TLB_POKE_ARCHS.contains(&arch.as_str());
+        let fresh_arch = vmm_tlb::VMM_TLB_POKE_FRESH_ARCHS.contains(&arch.as_str());
+        let stream = hip.stream_create().unwrap();
+        hip.stream_begin_capture(&stream, 0).unwrap();
+        let err = hip
+            .vmm_tlb_poke(&access, vmm_tlb::Mode::Forced, false)
+            .expect_err("a forced poke inside a global capture must refuse");
+        assert_eq!(err.code, vmm_tlb::HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+        assert!(err.to_string().contains("refused"), "{err}");
+        if covered {
+            let err = hip
+                .vmm_tlb_poke(&access, vmm_tlb::Mode::Auto, true)
+                .expect_err("an auto reuse poke inside a global capture must refuse");
+            assert_eq!(err.code, vmm_tlb::HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            assert!(err.to_string().contains("refused"), "{err}");
+        }
+        if fresh_arch {
+            let err = hip
+                .vmm_tlb_poke(&access, vmm_tlb::Mode::Auto, false)
+                .expect_err(
+                    "an auto fresh-map poke on a guarded arch inside a capture must refuse",
+                );
+            assert_eq!(err.code, vmm_tlb::HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            assert!(err.to_string().contains("refused"), "{err}");
+        }
+        let graph = hip
+            .stream_end_capture(&stream)
+            .expect("the refused poke must leave the capture valid");
+        hip.graph_destroy(graph).unwrap();
+        let before = crate::vmm_tlb_pokes();
+        hip.vmm_tlb_poke(&access, vmm_tlb::Mode::Forced, false)
+            .expect("outside the capture the forced poke runs");
+        assert_eq!(crate::vmm_tlb_pokes(), before + 1);
+        if fresh_arch {
+            let before_auto = crate::vmm_tlb_pokes();
+            hip.vmm_tlb_poke(&access, vmm_tlb::Mode::Auto, false)
+                .expect("outside the capture the auto fresh-map poke runs");
+            assert_eq!(crate::vmm_tlb_pokes(), before_auto + 1);
+        }
     }
 }

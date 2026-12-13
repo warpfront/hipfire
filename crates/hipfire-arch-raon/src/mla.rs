@@ -16,22 +16,18 @@
 //! ```
 //!
 //! This file owns only the Raon constants, checkpoint tensor naming, the
-//! mirror-admission arithmetic and the stage sequencing. The five
-//! projections (`q_a`, `q_b`, `kv_a`, `g`, `o`) are ordinary projections owned
-//! by `projection.rs`; the caller runs them and injects `q_b` through a
-//! closure because it sits between the latent norm and the attention.
+//! mirror-admission arithmetic and the route policy. The stage sequence is the
+//! layer program (`crate::program::mla_steps`).
 
+use hipfire_dispatch::pipeline::boundary_project::OutRound;
 use hipfire_dispatch::pipeline::latent_attention::{
-    execute_latent_attention, AbsorbOperands, AttentionRoute, ExpandedMirror, KvExpansion,
-    LatentAttentionOp, LatentCache, LatentGeometry, MlaRowsRoute, RowRange,
+    AbsorbOperands, AttentionRoute, LatentAttentionOp, LatentGeometry, MlaRowsRoute,
 };
-use hipfire_dispatch::types::DispatchError;
 use rdna_compute::latent_attention_absorb::latent_attention_absorb_packed_elems;
 use rdna_compute::latent_attention_decode::latent_attention_decode_workspace_elems;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 use crate::config::RaonConfig;
-use crate::projection::{project, OutRound};
 use crate::weights::{RaonMixer, RaonWeights};
 use hipfire_dispatch::pipeline::PrefillActTier;
 
@@ -97,47 +93,11 @@ impl MlaTensorNames {
         }
     }
 }
-
-/// Persistent per-layer operands of the latent route (weights borrowed).
-pub struct RaonMlaWeights<'a> {
-    /// `[576]` q latent norm gamma (F32 or BF16).
-    pub q_a_norm: &'a GpuTensor,
-    /// `[512]` kv latent norm gamma (F32 or BF16).
-    pub kv_a_norm: &'a GpuTensor,
-    /// How cached latents expand to K_nope/V (dense kernel or external projector).
-    pub kv_b: KvExpansion<'a>,
-}
-
-/// Per-layer, per-slot mutable operands (all caller-allocated, bounded).
-pub struct RaonMlaState<'a> {
-    pub cache: LatentCache<'a>,
-    pub mirror: ExpandedMirror<'a>,
-}
-
-/// Scratch planes for one call of `rows` rows (F32, BF16-valued).
-pub struct RaonMlaScratch<'a> {
-    /// `[rows, 576]` normalized q latent (input of the `q_b` projection).
-    pub qlat: &'a GpuTensor,
-    /// `[rows, 40*192]` output of the `q_b` projection.
-    pub q: &'a GpuTensor,
-    /// `[rows, 40*128]` attention output (gated in place).
-    pub y: &'a GpuTensor,
-}
-
 // ───────────────────────── route policy ─────────────────────────
 
 /// Load-time MLA route controls (PLAN §3.6). Read once; never re-read per call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MlaPolicy {
-    /// `HIPFIRE_RAON_ATTN_TILED` (default 1): tiled causal prefill and
-    /// split-KV decode kernels. `0` selects the serial reference kernel.
-    pub tiled: bool,
-    /// `HIPFIRE_RAON_MLA_ABSORB` (default 1): attend over the latent cache
-    /// (absorbed algebra) once a context exceeds the expanded-mirror budget,
-    /// instead of refusing it. Not bit-exact to the decompressed route; its
-    /// KLD vs the BF16 teacher matched the decompressed route (code24 0.0610
-    /// vs 0.0612, WT2 0.2016 vs 0.2018, gfx1201). `0` refuses past the budget.
-    pub absorb: bool,
     /// `HIPFIRE_RAON_MIRROR_Q8` (default 1): allow the Q8 expanded K_nope/V mirror
     /// (INT8 codes with one F16 scale per (row, head, plane); about half the BF16
     /// bytes per token, so twice the rows fit the mirror budget). Default rule
@@ -145,8 +105,7 @@ pub struct MlaPolicy {
     /// BF16 while its budget covers the whole reserved context, because its verify
     /// rows run the tiled kernel, faster on BF16. Q8 decodes faster at every context
     /// (R9700: +4% at 4K, +11.5% at 16K/32K) and prefills 2-6% slower above 16K.
-    /// Needs the tiled kernels (the reference route reads BF16 mirrors only), so
-    /// this is forced off when `tiled` is off. `0` always keeps the BF16 mirror;
+    /// `0` always keeps the BF16 mirror;
     /// `force` always takes Q8, speculative slots included.
     pub mirror_q8: bool,
     /// `HIPFIRE_RAON_MIRROR_Q8=force`: Q8 even for a speculative slot whose BF16
@@ -157,16 +116,16 @@ pub struct MlaPolicy {
 /// Which attention operands serve a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MlaRoute {
-    /// Expanded K/V mirror (tiled or reference kernels per [`MlaPolicy`]).
+    /// Expanded K/V mirror (tiled kernels).
     Decompressed,
     /// Latent-cache attention with the expansion weight absorbed.
     Absorbed,
 }
 
-fn parse_flag(name: &str, default: bool) -> Result<bool, String> {
-    match hipfire_config::developer_var(name) {
-        Err(_) => Ok(default),
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+fn parse_flag(name: &str, raw: Option<&str>, default: bool) -> Result<bool, String> {
+    match raw {
+        None => Ok(default),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
             "" => Ok(default),
             "1" | "true" | "on" => Ok(true),
             "0" | "false" | "off" => Ok(false),
@@ -177,25 +136,24 @@ fn parse_flag(name: &str, default: bool) -> Result<bool, String> {
 
 impl MlaPolicy {
     pub const DEFAULT: Self = Self {
-        tiled: true,
-        absorb: true,
         mirror_q8: true,
         mirror_q8_forced: false,
     };
 
     pub fn from_env() -> Result<Self, String> {
-        let tiled = parse_flag("HIPFIRE_RAON_ATTN_TILED", Self::DEFAULT.tiled)?;
-        let forced = matches!(
-            hipfire_config::developer_var("HIPFIRE_RAON_MIRROR_Q8")
-                .map(|v| v.trim().to_ascii_lowercase()),
-            Ok(v) if v == "force"
-        );
-        let mirror_q8 = forced || parse_flag("HIPFIRE_RAON_MIRROR_Q8", Self::DEFAULT.mirror_q8)?;
+        let mirror_raw = rdna_compute::FeatureFlags::process()
+            .raon_mirror_q8
+            .as_deref();
+        let forced = mirror_raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("force"));
+        let mirror_q8 = forced
+            || parse_flag(
+                "HIPFIRE_RAON_MIRROR_Q8",
+                mirror_raw,
+                Self::DEFAULT.mirror_q8,
+            )?;
         Ok(Self {
-            tiled,
-            absorb: parse_flag("HIPFIRE_RAON_MLA_ABSORB", Self::DEFAULT.absorb)?,
-            mirror_q8: mirror_q8 && tiled,
-            mirror_q8_forced: forced && tiled,
+            mirror_q8,
+            mirror_q8_forced: forced,
         })
     }
 
@@ -204,7 +162,7 @@ impl MlaPolicy {
     /// current device length for every `end` within the budget, so a decode
     /// graph's route changes at most once (when the context crosses it).
     pub fn route(&self, end: usize, mirror_budget_rows: usize) -> MlaRoute {
-        if self.absorb && end > mirror_budget_rows {
+        if end > mirror_budget_rows {
             MlaRoute::Absorbed
         } else {
             MlaRoute::Decompressed
@@ -212,9 +170,9 @@ impl MlaPolicy {
     }
 }
 
-/// Per-bundle MLA work buffers: the split-KV decode workspace and, when the
-/// absorbed route is enabled, its scratch planes and packed expansion weights
-/// (one per MLA layer, built once at load).
+/// Per-bundle MLA work buffers: the split-KV decode workspace, the absorbed
+/// route's scratch planes and packed expansion weights (one per MLA layer,
+/// built once at load).
 pub struct RaonMlaWork {
     policy: MlaPolicy,
     split_ws: GpuTensor,
@@ -222,7 +180,7 @@ pub struct RaonMlaWork {
     /// ([`crate::projection::rows_exact_max`] of the device); `split_ws`
     /// holds one workspace plane per row of it.
     rows_exact_max: usize,
-    absorb: Option<AbsorbWork>,
+    absorb: AbsorbWork,
 }
 
 struct AbsorbWork {
@@ -239,29 +197,17 @@ impl RaonMlaWork {
 
     /// Device bytes the work holds for `rows` rows once [`Self::pack_absorbed`]
     /// has run: split-KV workspace, absorbed-route scratch planes and the packed
-    /// expansion weights (one per MLA layer). Reads the route controls like
-    /// [`Self::new`].
-    pub fn required_bytes(cfg: &RaonConfig, rows: usize) -> Result<usize, String> {
-        let policy = MlaPolicy::from_env()?;
-        let v_width = if policy.absorb {
-            cfg.kv_lora.max(cfg.v_head)
-        } else {
-            cfg.v_head
-        };
+    /// expansion weights (one per MLA layer).
+    pub fn required_bytes(cfg: &RaonConfig, rows: usize) -> usize {
+        let v_width = cfg.kv_lora.max(cfg.v_head);
         let mut bytes =
             (latent_attention_decode_workspace_elems(cfg.n_heads, v_width) * 4).max(256);
-        if policy.absorb {
-            bytes += (rows * cfg.n_heads * (cfg.kv_lora + cfg.qk_rope) * 4).max(256);
-            bytes += (rows * cfg.n_heads * cfg.kv_lora * 4).max(256);
-            let packed = latent_attention_absorb_packed_elems(
-                cfg.n_heads,
-                cfg.qk_nope,
-                cfg.v_head,
-                cfg.kv_lora,
-            );
-            bytes += cfg.mla_layers().len() * (packed * 2).max(256);
-        }
-        Ok(bytes)
+        bytes += (rows * cfg.n_heads * (cfg.kv_lora + cfg.qk_rope) * 4).max(256);
+        bytes += (rows * cfg.n_heads * cfg.kv_lora * 4).max(256);
+        let packed =
+            latent_attention_absorb_packed_elems(cfg.n_heads, cfg.qk_nope, cfg.v_head, cfg.kv_lora);
+        bytes += cfg.mla_layers().len() * (packed * 2).max(256);
+        bytes
     }
 
     pub fn with_policy(
@@ -271,39 +217,31 @@ impl RaonMlaWork {
         policy: MlaPolicy,
     ) -> Result<Self, String> {
         let hip = |e: hip_bridge::HipError| format!("raon mla work: {e:?}");
-        let v_width = if policy.absorb {
-            cfg.kv_lora.max(cfg.v_head)
-        } else {
-            cfg.v_head
-        };
+        let v_width = cfg.kv_lora.max(cfg.v_head);
         // Row-exact verify blocks run up to `rows_exact_max` decode problems in
         // one launch, one workspace plane each.
         let rows_exact_max = crate::projection::rows_exact_max(&gpu.arch);
         let planes = rows_exact_max.max(1);
         let ws = latent_attention_decode_workspace_elems(cfg.n_heads, v_width) * planes;
         let split_ws = gpu.zeros(&[ws], DType::F32).map_err(hip)?;
-        let absorb = if policy.absorb {
-            let q = gpu
-                .zeros(&[rows, cfg.n_heads, cfg.kv_lora + cfg.qk_rope], DType::F32)
-                .map_err(hip);
-            let z = q.and_then(|q| {
-                gpu.zeros(&[rows, cfg.n_heads, cfg.kv_lora], DType::F32)
-                    .map(|z| (q, z))
-                    .map_err(hip)
-            });
-            match z {
-                Ok((q_abs, z)) => Some(AbsorbWork {
-                    q_abs,
-                    z,
-                    packed: Vec::new(),
-                }),
-                Err(e) => {
-                    let _ = gpu.free_tensor(split_ws);
-                    return Err(e);
-                }
+        let q = gpu
+            .zeros(&[rows, cfg.n_heads, cfg.kv_lora + cfg.qk_rope], DType::F32)
+            .map_err(hip);
+        let z = q.and_then(|q| {
+            gpu.zeros(&[rows, cfg.n_heads, cfg.kv_lora], DType::F32)
+                .map(|z| (q, z))
+                .map_err(hip)
+        });
+        let absorb = match z {
+            Ok((q_abs, z)) => AbsorbWork {
+                q_abs,
+                z,
+                packed: Vec::new(),
+            },
+            Err(e) => {
+                let _ = gpu.free_tensor(split_ws);
+                return Err(e);
             }
-        } else {
-            None
         };
         Ok(Self {
             policy,
@@ -317,10 +255,10 @@ impl RaonMlaWork {
         self.policy
     }
 
-    /// Whether the absorbed route has its packed weights (always true when the
-    /// policy enables it and [`Self::pack_absorbed`] succeeded).
+    /// Whether the absorbed route has its packed weights (true once
+    /// [`Self::pack_absorbed`] has succeeded).
     pub fn absorbed_ready(&self) -> bool {
-        self.absorb.as_ref().is_some_and(|a| !a.packed.is_empty())
+        !self.absorb.packed.is_empty()
     }
 
     /// Build the absorbed expansion weights of every MLA layer: run each
@@ -333,9 +271,7 @@ impl RaonMlaWork {
         cfg: &RaonConfig,
         w: &RaonWeights,
     ) -> Result<(), String> {
-        let Some(ab) = self.absorb.as_mut() else {
-            return Ok(());
-        };
+        let ab = &mut self.absorb;
         if !ab.packed.is_empty() {
             return Ok(());
         }
@@ -357,31 +293,37 @@ impl RaonMlaWork {
             latent_attention_absorb_packed_elems(cfg.n_heads, cfg.qk_nope, cfg.v_head, latent);
         let mut built: Vec<GpuTensor> = Vec::new();
         let r = (|| -> Result<(), String> {
+            let arch = gpu.arch.clone();
+            let ctx = hipfire_dispatch::context::DispatchCtx::new(gpu);
+            let geometry = crate::program::latent_geometry(cfg);
             for layer_idx in cfg.mla_layers() {
                 let RaonMixer::Mla(mw) = &w.layers[layer_idx].mixer else {
                     return Err(format!("layer {layer_idx} is not an MLA layer"));
                 };
                 // The absorbed pack is built from an exact identity expansion: never tiered.
-                project(
-                    gpu,
+                let expand = [crate::program::project_one(
                     &mw.kv_b_proj,
                     &ident,
                     &plane,
                     latent,
+                    crate::program::rows_route(&arch, latent),
                     OutRound::Exact,
                     PrefillActTier::F16,
-                )?;
+                )];
+                crate::forward::run(gpu, &ctx, &expand)?;
                 let packed = gpu.zeros(&[elems], DType::BF16).map_err(hip)?;
-                if let Err(e) = gpu.latent_attention_absorb_pack(
-                    &plane,
-                    &packed,
-                    cfg.n_heads,
-                    cfg.qk_nope,
-                    cfg.v_head,
-                    latent,
-                ) {
+                let pack = [hipfire_dispatch::pipeline::Step::LatentAttention(
+                    LatentAttentionOp::PackAbsorbed {
+                        geometry,
+                        expanded: &plane,
+                        packed: &packed,
+                    },
+                )];
+                let ran = crate::forward::run(gpu, &ctx, &pack);
+                drop(pack);
+                if let Err(e) = ran {
                     let _ = gpu.free_tensor(packed);
-                    return Err(hip(e));
+                    return Err(format!("raon mla absorb pack: {e}"));
                 }
                 built.push(packed);
             }
@@ -413,24 +355,26 @@ impl RaonMlaWork {
         mi: usize,
         rows: usize,
     ) -> Result<AttentionRoute<'_>, String> {
-        let policy = self.policy;
         let ws = Some(&self.split_ws);
         let rows_route = (2..=self.rows_exact_max)
             .contains(&rows)
             .then_some(MlaRowsRoute::DecodeExact);
-        match (route, policy.tiled) {
-            (MlaRoute::Decompressed, false) => Ok(AttentionRoute::Reference),
-            (MlaRoute::Decompressed, true) => Ok(match rows_route {
+        match route {
+            MlaRoute::Decompressed => Ok(match rows_route {
                 Some(rows_route) => AttentionRoute::TiledRows {
                     workspace: ws,
                     rows_route,
                 },
                 None => AttentionRoute::Tiled { workspace: ws },
             }),
-            (MlaRoute::Absorbed, _) => {
-                let ab = self.absorb.as_ref().filter(|a| mi < a.packed.len()).ok_or(
-                    "raon mla: absorbed route selected but its packed weights are not built",
-                )?;
+            MlaRoute::Absorbed => {
+                let ab = &self.absorb;
+                if mi >= ab.packed.len() {
+                    return Err(
+                        "raon mla: absorbed route selected but its packed weights are not built"
+                            .into(),
+                    );
+                }
                 let ops = AbsorbOperands {
                     packed: &ab.packed[mi],
                     q_abs: &ab.q_abs,
@@ -452,25 +396,19 @@ impl RaonMlaWork {
     pub fn binding_key(&self) -> Vec<usize> {
         let mut k = vec![
             self.split_ws.buf.as_ptr() as usize,
-            self.policy.tiled as usize,
-            self.policy.absorb as usize,
+            self.absorb.q_abs.buf.as_ptr() as usize,
+            self.absorb.z.buf.as_ptr() as usize,
         ];
-        if let Some(a) = &self.absorb {
-            k.push(a.q_abs.buf.as_ptr() as usize);
-            k.push(a.z.buf.as_ptr() as usize);
-            k.extend(a.packed.iter().map(|t| t.buf.as_ptr() as usize));
-        }
+        k.extend(self.absorb.packed.iter().map(|t| t.buf.as_ptr() as usize));
         k
     }
 
     pub fn free(self, gpu: &mut Gpu) {
         let _ = gpu.free_tensor(self.split_ws);
-        if let Some(a) = self.absorb {
-            let _ = gpu.free_tensor(a.q_abs);
-            let _ = gpu.free_tensor(a.z);
-            for t in a.packed {
-                let _ = gpu.free_tensor(t);
-            }
+        let _ = gpu.free_tensor(self.absorb.q_abs);
+        let _ = gpu.free_tensor(self.absorb.z);
+        for t in self.absorb.packed {
+            let _ = gpu.free_tensor(t);
         }
     }
 }
@@ -492,97 +430,6 @@ pub const fn mirror_bytes_per_row() -> usize {
 pub fn admitted_mirror_rows(needed_rows: usize, budget_bytes: usize) -> Option<usize> {
     let need = needed_rows.checked_mul(mirror_bytes_per_row())?;
     (need <= budget_bytes).then_some(needed_rows)
-}
-
-/// Run the Raon MLA core for `rows` rows starting at the device position held
-/// in `state.cache.pos`:
-///
-/// 1. `qlat = RMS576(q_a_out)`; 2. `project_q_b(gpu, qlat, q)`;
-/// 3. split `kv_a_out` into the latent cache (norm over 512 only);
-/// 4. decompress the new rows into the mirror; 5. serial attention; 6. BF16
-///    sigmoid gate with `g_out`.
-///
-/// On return `scratch.y` holds the gated `[rows, 5120]` context, ready for the
-/// `o` projection. The position scalar is not advanced here (the layer
-/// schedule owner advances it once per call after all MLA layers consumed it).
-pub fn raon_mla_core(
-    gpu: &mut Gpu,
-    w: &RaonMlaWeights<'_>,
-    st: &RaonMlaState<'_>,
-    scratch: &RaonMlaScratch<'_>,
-    q_a_out: &GpuTensor,
-    kv_a_out: &GpuTensor,
-    g_out: &GpuTensor,
-    rows: usize,
-    project_q_b: &mut dyn FnMut(&mut Gpu, &GpuTensor, &GpuTensor) -> Result<(), DispatchError>,
-) -> Result<(), DispatchError> {
-    let geometry = raon_mla_geometry();
-    execute_latent_attention(
-        gpu,
-        &LatentAttentionOp::NormRows {
-            x: q_a_out,
-            gamma: w.q_a_norm,
-            out: scratch.qlat,
-            rows,
-            width: RAON_MLA_Q_LORA,
-            eps: RAON_MLA_EPS,
-        },
-    )?;
-    project_q_b(gpu, scratch.qlat, scratch.q)?;
-    execute_latent_attention(
-        gpu,
-        &LatentAttentionOp::SplitKv {
-            geometry,
-            cache: st.cache,
-            kv_a: kv_a_out,
-            gamma: w.kv_a_norm,
-            rows,
-            eps: RAON_MLA_EPS,
-        },
-    )?;
-    match w.kv_b {
-        KvExpansion::Dense { .. } => {
-            execute_latent_attention(
-                gpu,
-                &LatentAttentionOp::Decompress {
-                    geometry,
-                    cache: st.cache,
-                    mirror: st.mirror,
-                    expansion: w.kv_b,
-                    range: RowRange::NewRows { count: rows },
-                },
-            )?;
-        }
-        KvExpansion::External { .. } => {
-            return Err(DispatchError::Hip(
-                "raon_mla_core: external kv_b projector needs the caller to run \
-                 GatherLatent -> projector -> Decompress(External) itself"
-                    .into(),
-            ));
-        }
-    }
-    execute_latent_attention(
-        gpu,
-        &LatentAttentionOp::Attention {
-            geometry,
-            cache: st.cache,
-            mirror: Some(st.mirror),
-            q: scratch.q,
-            y: scratch.y,
-            rows,
-            scale: raon_mla_scale(&geometry),
-            route: AttentionRoute::Reference,
-        },
-    )?;
-    execute_latent_attention(
-        gpu,
-        &LatentAttentionOp::Gate {
-            y: scratch.y,
-            g: g_out,
-            out: scratch.y,
-            elements: rows * RAON_MLA_HEADS * RAON_MLA_V,
-        },
-    )
 }
 
 #[cfg(test)]

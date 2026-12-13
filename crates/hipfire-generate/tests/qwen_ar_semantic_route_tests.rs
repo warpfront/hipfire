@@ -17,10 +17,7 @@ use hipfire_generate::ar::*;
 use hipfire_generate::batch::*;
 use hipfire_generate::common::*;
 
-use hipfire_generate::{
-    common::emit_spec_cancel_after_rollback, qwen::qwen_client_commit_effects,
-    qwen::QwenClientCommitEffects,
-};
+use hipfire_generate::common::emit_spec_cancel_after_rollback;
 use std::collections::HashMap;
 struct TerminalTestGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -119,14 +116,24 @@ fn drive_ar_semantic_path_with_stop(
         Ok((fin, visible)) => {
             // Default Commit path: stage calls on done (production
             // embeds calls in commit_ready/done; no post-commit event).
-            let effects = hipfire_generate::qwen::qwen_client_commit_effects(
-                ClientTerminalDecision::Commit,
+            let effects = ClientTerminalDecision::Commit.commit_effects(
                 fin.finish_reason == "tool_calls" && !fin.wire_tool_calls.is_empty(),
                 fin.store_cache,
             );
             if effects.emit_done {
-                let mut pending =
-                    qwen_ar_done_value("t1", fin.finish_reason, 0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0);
+                let mut pending = qwen_ar_done_value(
+                    "t1",
+                    fin.finish_reason,
+                    0,
+                    0.0,
+                    0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0,
+                );
                 stage_terminal_tool_calls(&mut pending, fin.finish_reason, &fin.wire_tool_calls);
                 emit_staged_terminal_done(&mut sink, &pending);
             }
@@ -1234,7 +1241,9 @@ fn real_writers_hostile_request_ids() {
             rendered_body: None,
         }],
     );
-    emit_qwen_ar_done(&mut sink, hostile, "stop", 1, 1.0, 0, 0.0, 0.0, 1.0, 0.0, 0);
+    emit_qwen_ar_done(
+        &mut sink, hostile, "stop", 1, 1.0, 0, 0.0, 0.0, 1.0, 1000.0, 0.0, 0,
+    );
     let events = parse_jsonl(&String::from_utf8(sink).unwrap());
     assert_eq!(events.len(), 4);
     for e in &events {
@@ -1246,6 +1255,7 @@ fn real_writers_hostile_request_ids() {
     assert_eq!(events[2]["type"], "tool_calls");
     assert_eq!(events[3]["type"], "done");
     assert_eq!(events[3]["finish_reason"], "stop");
+    assert_eq!(events[3]["decode_ms"], 1000.0);
 }
 
 #[test]
@@ -1577,56 +1587,6 @@ fn wire_helpers_used_by_gen_start_and_cancel_writers() {
 }
 
 #[test]
-fn client_commit_effects_commit_preserves_intended_flags() {
-    let e = hipfire_generate::qwen::qwen_client_commit_effects(
-        ClientTerminalDecision::Commit,
-        true,
-        true,
-    );
-    assert_eq!(
-        e,
-        hipfire_generate::qwen::QwenClientCommitEffects {
-            release_tool_calls: true,
-            store_cache: true,
-            emit_done: true,
-        }
-    );
-    let e = hipfire_generate::qwen::qwen_client_commit_effects(
-        ClientTerminalDecision::Commit,
-        false,
-        true,
-    );
-    assert!(!e.release_tool_calls);
-    assert!(e.store_cache);
-    assert!(e.emit_done);
-    let e = hipfire_generate::qwen::qwen_client_commit_effects(
-        ClientTerminalDecision::Commit,
-        false,
-        false,
-    );
-    assert!(!e.release_tool_calls);
-    assert!(!e.store_cache);
-    assert!(e.emit_done);
-}
-
-#[test]
-fn client_commit_effects_abort_suppresses_all() {
-    let e = hipfire_generate::qwen::qwen_client_commit_effects(
-        ClientTerminalDecision::Abort,
-        true,
-        true,
-    );
-    assert_eq!(
-        e,
-        hipfire_generate::qwen::QwenClientCommitEffects {
-            release_tool_calls: false,
-            store_cache: false,
-            emit_done: false,
-        }
-    );
-}
-
-#[test]
 fn finish_defers_tool_calls_until_commit_effects() {
     let _guard = begin_terminal_test("t-commit", 11);
     set_active_attempt_id(11);
@@ -1664,8 +1624,7 @@ fn finish_defers_tool_calls_until_commit_effects() {
     );
 
     // Commit path: release + cache + done.
-    let effects = hipfire_generate::qwen::qwen_client_commit_effects(
-        ClientTerminalDecision::Commit,
+    let effects = ClientTerminalDecision::Commit.commit_effects(
         fin.finish_reason == "tool_calls" && !fin.wire_tool_calls.is_empty(),
         fin.store_cache,
     );
@@ -1691,6 +1650,7 @@ fn finish_defers_tool_calls_until_commit_effects() {
         0.0,
         0.0,
         1.0,
+        1000.0,
         0.0,
         0,
     );
@@ -1738,8 +1698,7 @@ fn abort_effects_suppress_calls_cache_and_normal_done() {
     }
     let (fin, visible) = producer.finish(&mut sink, false).expect("finish");
     assert_eq!(fin.finish_reason, "tool_calls");
-    let effects = hipfire_generate::qwen::qwen_client_commit_effects(
-        ClientTerminalDecision::Abort,
+    let effects = ClientTerminalDecision::Abort.commit_effects(
         fin.finish_reason == "tool_calls" && !fin.wire_tool_calls.is_empty(),
         fin.store_cache,
     );

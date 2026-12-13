@@ -679,9 +679,9 @@ impl Gpu {
     ) -> HipResult<crate::scratch::Int8MmqPrepared> {
         self.bind_thread()?;
         const WHAT: &str = "ffn_activation_grouped_rotate_i8_f32";
-        if self.arch != "gfx1201" && self.arch != "gfx1100" {
+        if self.arch != "gfx1201" && self.arch != "gfx1100" && !self.arch_caps.is_gfx1151() {
             return Err(refuse(
-                "ffn_activation_grouped_rotate_i8_f32: exact gfx1201 / gfx1100 only",
+                "ffn_activation_grouped_rotate_i8_f32: exact gfx1201 / gfx1100 / gfx1151 only",
             ));
         }
         let (p0, p1) = activation_params(a.activation)?;

@@ -1,0 +1,3 @@
+### Flash-Next one-row decode stays retained with the MTP head attached on gfx1151
+
+- On gfx1151 a Flash-Next load with the native MTP head now keeps the retained Redline tape for its one-row autoregressive step, as gfx1201 does: the MTP fallback and retired tokens replay the tape (about 16.4 ms) instead of running eagerly on HIP (about 19.2 ms), so a near-tie prompt that retires to autoregressive decode no longer loses roughly 15% to a drafter-free load. Those tokens now take the tape's per-head QSA attention instead of HIP's split QSA decode, so greedy text can differ from the previous HIP route wherever they occur. Multi-row verify windows stay eager; other drafter kinds and gfx1100 are unchanged.

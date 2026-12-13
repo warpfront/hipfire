@@ -129,6 +129,32 @@ pub fn normalize_asst_turn_for_fingerprint(s: &str) -> String {
     hipfire_runtime::tokenizer::maybe_normalize_prompt(&stripped).into_owned()
 }
 
+/// The cached turn an echoed assistant message replays: the entry for its
+/// content/tool fingerprint `fp`, selected by its echoed `reasoning_content`
+/// ([`AsstTurnCache::get_for_reasoning`]). `normalized` is the message content
+/// as fingerprinted. A message with no visible content, no tool calls and no
+/// echoed reasoning never hits: every reasoning-only turn shares that
+/// fingerprint, and the turn the client echoes (one stopped inside its
+/// reasoning is never stored) need not be the one cached, so the unique-entry
+/// fallback would splice another turn's reasoning in its place. Such a
+/// message renders from its text.
+pub fn lookup_echoed_asst_turn<'c>(
+    cache: &'c mut AsstTurnCache,
+    fp: u64,
+    normalized: &str,
+    msg: &hipfire_runtime::prompt_frame::Message,
+) -> Option<&'c hipfire_runtime::prompt_frame::CachedAssistantTurn> {
+    let reasoning = msg.reasoning_content.as_deref().filter(|r| !r.is_empty());
+    if reasoning.is_none() && msg.tool_calls.is_empty() && normalized.trim().is_empty() {
+        return None;
+    }
+    cache.get_for_reasoning(&fp, reasoning)
+}
+
+/// Error message of a client cancel whose fail-closed rollback was not attested.
+pub const UNATTESTED_CANCEL_MESSAGE: &str =
+    "client cancelled; fail-closed rollback could not be attested";
+
 /// Cancel terminal after production fail-closed rollback attestation.
 ///
 /// Attested rollback (`rolled_back`) keeps the fold-compatible
@@ -148,7 +174,31 @@ pub fn emit_spec_cancel_after_rollback(
     emit_fail_closed_error(
         stdout,
         Some(id),
-        "client cancelled; fail-closed rollback could not be attested",
+        UNATTESTED_CANCEL_MESSAGE,
+        "validation",
+        false,
+        epilogue,
+    );
+}
+
+/// [`emit_spec_cancel_after_rollback`] through an explicitly selected producer
+/// route (EP and pipeline-parallel serve loops own their route).
+pub fn emit_cancel_after_rollback_for_route(
+    route: crate::ar::GenerationRoute,
+    stdout: &mut impl std::io::Write,
+    id: &str,
+    completion_tokens: usize,
+    epilogue: &RollbackEpilogue,
+) {
+    if epilogue.rolled_back {
+        crate::ar::emit_generation_cancel(route, stdout, id, completion_tokens);
+        return;
+    }
+    emit_fail_closed_error_for_route(
+        route,
+        stdout,
+        Some(id),
+        UNATTESTED_CANCEL_MESSAGE,
         "validation",
         false,
         epilogue,
@@ -192,6 +242,9 @@ pub fn production_fail_closed_rollback(
     slot: Option<&mut dyn SpecTarget>,
     spec: Option<&mut dyn Speculator>,
 ) -> RollbackEpilogue {
+    // The reset below discards the live state, so a deferred terminal seed
+    // (`LoadedModel::spec_deferred_seed`) is dropped unfed.
+    m.spec_deferred_seed = None;
     if slot.is_none() && spec.is_none() {
         if let Some(epilogue) = qwen4_pp_rollback(m) {
             return epilogue;
@@ -210,6 +263,9 @@ pub fn production_fail_closed_rollback(
     }
     m.seq_pos = 0;
     m.conversation_tokens.clear();
+    // The full reset forgets every conversation, those the engine keeps in
+    // lanes too.
+    crate::engine::serve::forget_records(m);
     fail_closed_reset_target_and_spec(m, gpu, slot, spec)
 }
 
@@ -417,6 +473,8 @@ pub fn production_cancel_epilogue(
     gpu: &mut rdna_compute::Gpu,
     eligible: bool,
 ) -> RollbackEpilogue {
+    // A kept prefix includes a deferred terminal seed: feed it first.
+    crate::qwen::settle_deferred_spec_seed(m, gpu);
     if let CancelDisposition::KeepCommitted { len } =
         cancel_disposition(eligible, Some(m.conversation_tokens.len()), m.seq_pos)
     {
@@ -930,36 +988,6 @@ pub fn ds4_ar_ep_cache_action(
     }
 }
 
-/// Pure Commit/Abort side-effect gate for DS4 AR / EP / spec successful
-/// terminals. Commit preserves the intended release/store/done flags; Abort
-/// suppresses all three so producers never store or release after cancel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ds4ClientCommitEffects {
-    pub release_tool_calls: bool,
-    pub store_cache: bool,
-    pub emit_done: bool,
-}
-
-// helper ds4_client_commit_effects 7398..7416
-pub fn ds4_client_commit_effects(
-    decision: ClientTerminalDecision,
-    intended_release: bool,
-    intended_store: bool,
-) -> Ds4ClientCommitEffects {
-    match decision {
-        ClientTerminalDecision::Commit => Ds4ClientCommitEffects {
-            release_tool_calls: intended_release,
-            store_cache: intended_store,
-            emit_done: true,
-        },
-        ClientTerminalDecision::Abort => Ds4ClientCommitEffects {
-            release_tool_calls: false,
-            store_cache: false,
-            emit_done: false,
-        },
-    }
-}
-
 /// Pure EP abort wire shape (attempt-correlated aborted + done). Used by
 /// production `ep_emit_abort` and no-GPU seam tests.
 pub fn ds4_ep_abort_wire_events(
@@ -1014,6 +1042,25 @@ pub fn spec_ctx_request_fits(
         .saturating_add(max_tokens)
         .saturating_add(block_size)
         <= ctx_capacity
+}
+
+/// Refusal of a request that cannot fit the load's admitted context
+/// (`LoadedModel::physical_cap`: `max_seq` after the measured post-load fit),
+/// checked before anything is allocated. `prompt_len` is the whole rendered
+/// conversation: a cached prefix occupies the same KV rows as a cold one.
+/// `Some(message)` names the admitted limit; `None` admits.
+pub fn context_length_refusal(
+    prompt_len: usize,
+    max_tokens: usize,
+    admitted: usize,
+) -> Option<String> {
+    (prompt_len.saturating_add(max_tokens) > admitted).then(|| {
+        format!(
+            "context length exceeded: prompt ({prompt_len} tokens) + max_tokens ({max_tokens}) \
+             exceeds the admitted context of {admitted} tokens (this load's max_seq); shorten \
+             the conversation or lower max_tokens"
+        )
+    })
 }
 
 /// Room [`fit_max_tokens`] leaves below the context cap. Covers the
@@ -1194,8 +1241,7 @@ pub fn emit_committed_event(
 ///
 /// `done`/`total` are prompt tokens this request prefills (a cache-hit prefix
 /// is in neither). Writes nothing once `done >= total`, so single-chunk prompts
-/// and the final chunk stay silent, and nothing at all under
-/// `HIPFIRE_PREFILL_PROGRESS=0`. Call it where the chunk loop already returned
+/// and the final chunk stay silent. Call it where the chunk loop already returned
 /// control to the host (next to `check_abort`), with the same writer the
 /// request's token events use. See [`hipfire_runtime::prefill_progress`].
 pub fn emit_prefill_progress(
@@ -1608,6 +1654,22 @@ pub const DEEPSEEK4_REASONING_MAX_PREFIX: &str = concat!(
     "Do not stop reasoning until you have independently verified the solution from multiple angles and are certain that no assumption remains unchecked and no error remains undiscovered.\n\n",
 );
 
+/// The rollback epilogue of a decode state whose health is `Quarantined`
+/// (`None` for every other health). The device may still be running work on
+/// the state's owners, so the epilogue attests nothing: `rolled_back` is false
+/// and the caller issues no HIP call.
+pub fn quarantined_rollback_epilogue(
+    health: hipfire_arch_inkling2::gpu::DecodeHealth,
+) -> Option<RollbackEpilogue> {
+    (health == hipfire_arch_inkling2::gpu::DecodeHealth::Quarantined).then(|| RollbackEpilogue {
+        rolled_back: false,
+        context: Some(
+            "inkling2 decode state quarantined (retirement unproven): rollback not attempted, reload required"
+                .into(),
+        ),
+    })
+}
+
 // helper fail_closed_reset_target_and_spec 6656..6759
 pub fn fail_closed_reset_target_and_spec(
     m: &mut LoadedModel,
@@ -1616,8 +1678,16 @@ pub fn fail_closed_reset_target_and_spec(
     spec: Option<&mut dyn Speculator>,
 ) -> RollbackEpilogue {
     let mut first_err: Option<String> = None;
-    // Authoritative cold reset: drop assistant-turn semantic cache.
+    // Host-only: the semantic cache is cleared whatever the device state is.
     m.asst_turn_cache.clear();
+    // A quarantined Inkling decode state (retirement unproven) takes no HIP
+    // call at all: no graph invalidation, no device sync, no reset.
+    if let Some(ep) = m
+        .inkling2()
+        .and_then(|b| quarantined_rollback_epilogue(b.decode_health()))
+    {
+        return ep;
+    }
     if let Some(slot) = slot {
         // Live SpecTarget path: arch hook owns KV/recurrent/compact (and
         // deepseek4's zero_decode_caches). Graph teardown is always daemon-side.
@@ -1653,6 +1723,14 @@ pub fn fail_closed_reset_target_and_spec(
         if let Some(b) = m.lfm2moe_mut() {
             if let Err(e) = b.state.reset(gpu) {
                 push_reset_err(&mut first_err, "lfm2moe.reset", e);
+            }
+        }
+        if let Some(b) = m.lfm3_mut() {
+            // Zeroes the conv history and rewinds the token cursor, so a
+            // cancel never leaves a half-prefilled turn behind (the LFM3
+            // routes also cold-rebuild from position 0 on the next turn).
+            if let Err(e) = b.state.reset(gpu) {
+                push_reset_err(&mut first_err, "lfm3.reset", e);
             }
         }
         if let Some(b) = m.minimax_mut() {
@@ -1694,13 +1772,6 @@ pub fn fail_closed_reset_target_and_spec(
             if let Some(bs) = b.qwen35_decode_batch.as_mut() {
                 if let Err(e) = bs.reset(gpu) {
                     push_reset_err(&mut first_err, "qwen35_decode_batch.reset", e);
-                }
-            }
-        }
-        if let Some(b) = m.lfm2moe_mut() {
-            if let Some(bs) = b.lfm2_decode_batch.as_mut() {
-                if let Err(e) = bs.reset(gpu) {
-                    push_reset_err(&mut first_err, "lfm2_decode_batch.reset", e);
                 }
             }
         }
@@ -1835,11 +1906,14 @@ pub struct SpecRun {
     pub generated: usize,
     pub spec_cycles: usize,
     pub spec_accepted: usize,
-    /// Context position where the spec-retire policy switched this request to
-    /// AR (`hipfire_runtime::spec_retire`); `None` while it speculated throughout.
+    /// Context position of the request's first spec → AR retirement (the
+    /// count line or the driver-owned floor); `None` while it never retired.
     pub spec_retired_at: Option<usize>,
-    /// Tokens decoded as plain AR after retirement (not counted in `spec_cycles`).
+    /// Every AR token the request decoded (not counted in `spec_cycles`).
     pub ar_steps: usize,
+    /// The driver-owned floor's `done` object (`FloorControl::Driver`
+    /// speculators only).
+    pub floor: Option<serde_json::Value>,
     /// Full committed stream (from the emitter) for the wrapper's cache store.
     /// Empty for emitters that don't track it. Deepseek4 and qwen35 both expose
     /// streamed tokens for asst-turn cache replay on safe terminals.
@@ -2189,6 +2263,7 @@ pub fn emit_qwen_dflash_done_terminal(
     prefill_ms: f64,
     prefill_tok_s: f64,
     decode_tok_s: f64,
+    decode_ms: f64,
     ttft_ms: f64,
     tau: f64,
     cycles: usize,
@@ -2203,6 +2278,7 @@ pub fn emit_qwen_dflash_done_terminal(
         prefill_ms,
         prefill_tok_s,
         decode_tok_s,
+        decode_ms,
         ttft_ms,
         tau,
         cycles,
@@ -2318,8 +2394,8 @@ mod tests {
     }
 
     use super::{
-        fit_max_tokens, latch_request_think_cap, spec_ctx_request_fits, FitMaxTokensGuard,
-        FIT_MAX_TOKENS_MARGIN,
+        context_length_refusal, fit_max_tokens, latch_request_think_cap, spec_ctx_request_fits,
+        FitMaxTokensGuard, FIT_MAX_TOKENS_MARGIN,
     };
 
     #[test]
@@ -2376,6 +2452,26 @@ mod tests {
         assert_eq!(fit_max_tokens(81_920, 1_000, 32_768), 81_920);
     }
 
+    /// #1225: the budget fitted for a spec request must come from the final
+    /// (spliced-history) prompt, not the cold re-encode. Spliced assistant
+    /// turns replay the exact generated tokens and can render longer than
+    /// the cold prompt; a budget fitted on the cold length then fails the
+    /// `generate_spec` guard once the spliced prompt is more than
+    /// `FIT_MAX_TOKENS_MARGIN - block_size` tokens longer.
+    #[test]
+    fn omitted_max_tokens_fits_the_final_spec_prompt() {
+        let _fit = FitMaxTokensGuard::set(true);
+        let (cap, block, cold) = (131_072, 3, 51_950);
+        let spliced = cold + 62;
+        let fitted_cold = fit_max_tokens(393_216, cold, cap);
+        assert!(spec_ctx_request_fits(cold, fitted_cold, block, cap));
+        assert!(!spec_ctx_request_fits(spliced, fitted_cold, block, cap));
+        let fitted = fit_max_tokens(393_216, spliced, cap);
+        assert_eq!(fitted, cap - spliced - FIT_MAX_TOKENS_MARGIN);
+        assert!(spec_ctx_request_fits(spliced, fitted, block, cap));
+        assert_eq!(context_length_refusal(spliced, fitted, cap), None);
+    }
+
     #[test]
     fn spec_ctx_request_fits_holds_one_block_margin() {
         // Sum is prompt + max_tokens + block_size vs ctx_capacity: exactly
@@ -2399,6 +2495,37 @@ mod tests {
             0,
             usize::MAX - 1
         ));
+    }
+
+    #[test]
+    fn context_length_refusal_holds_the_admitted_context() {
+        // Fit20GB: 20 GiB card, admitted 15,420 of a 61,768-token KV reserve.
+        // The session chain's turns 1-3 fit with a 256-token budget; turn 4's
+        // 17,724-token conversation (cached prefix 13,592 + new turn) does not.
+        let admitted = 15_420;
+        for prompt in [4_160, 8_851, 13_515] {
+            assert_eq!(context_length_refusal(prompt, 256, admitted), None);
+        }
+        let refused = context_length_refusal(17_724, 256, admitted).expect("turn 4 refused");
+        assert!(refused.contains("17724 tokens"), "{refused}");
+        assert!(
+            refused.contains("admitted context of 15420 tokens"),
+            "{refused}"
+        );
+        // Exactly at the limit fits; one past it refuses.
+        assert_eq!(context_length_refusal(15_164, 256, admitted), None);
+        assert!(context_length_refusal(15_165, 256, admitted).is_some());
+        assert!(context_length_refusal(15_421, 0, admitted).is_some());
+        // A huge budget saturates instead of wrapping into a false fit.
+        assert!(context_length_refusal(1, usize::MAX, admitted).is_some());
+        // An omitted max_tokens is fitted to the room left, then admitted.
+        let _fit = FitMaxTokensGuard::set(true);
+        let fitted = fit_max_tokens(32_768, 13_515, admitted);
+        assert_eq!(fitted, admitted - 13_515 - FIT_MAX_TOKENS_MARGIN);
+        assert_eq!(context_length_refusal(13_515, fitted, admitted), None);
+        // A prompt already at the limit leaves no room: still refused.
+        let none_left = fit_max_tokens(32_768, admitted, admitted);
+        assert!(context_length_refusal(admitted, none_left, admitted).is_some());
     }
 
     #[test]
@@ -2451,5 +2578,38 @@ mod tests {
             super::fail_closed_wire("busy", "transient", true),
             ("transient", true)
         );
+    }
+}
+
+#[cfg(test)]
+mod quarantined_rollback_tests {
+    use super::quarantined_rollback_epilogue;
+    use hipfire_arch_inkling2::gpu::DecodeHealth;
+
+    /// A Quarantined Inkling decode state attests no rollback and the
+    /// rollback issues no HIP call (the helper is the whole decision: it takes
+    /// no `Gpu`, and `fail_closed_reset_target_and_spec` returns its epilogue
+    /// before graph invalidation, any reset and the device sync).
+    #[test]
+    fn quarantined_state_emits_rolled_back_false_without_a_device() {
+        let fx0 = hip_bridge::memory_effects::snapshot();
+        let ep = quarantined_rollback_epilogue(DecodeHealth::Quarantined)
+            .expect("quarantined state has its own epilogue");
+        assert!(!ep.rolled_back);
+        assert!(ep
+            .context
+            .as_deref()
+            .is_some_and(|c| c.contains("quarantined")));
+        let fx = hip_bridge::memory_effects::snapshot().since(fx0);
+        assert_eq!(fx.launches, 0);
+        assert_eq!((fx.htod, fx.dtod, fx.dtoh, fx.memset), (0, 0, 0, 0));
+    }
+
+    /// Every other health keeps the ordinary rollback (the turn-start reset
+    /// clears `NeedsReset`; rollback adds no Inkling reset).
+    #[test]
+    fn usable_and_needs_reset_states_keep_the_ordinary_rollback() {
+        assert!(quarantined_rollback_epilogue(DecodeHealth::Usable).is_none());
+        assert!(quarantined_rollback_epilogue(DecodeHealth::NeedsReset).is_none());
     }
 }

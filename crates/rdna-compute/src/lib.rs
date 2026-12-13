@@ -22,8 +22,10 @@ pub mod dflash_sampled_accept;
 pub mod dflash_selector;
 pub mod dflash_state_copy;
 mod dispatch;
+pub mod dispatch_cliff;
 pub mod draft_lane_conv;
 pub mod draft_lane_rows;
+pub mod dspark_tower;
 pub mod e8p_moe_decode;
 pub mod embedding;
 pub mod emu;
@@ -66,6 +68,7 @@ mod gemma4_ext;
 mod gemma4_ops;
 pub mod gemv;
 pub mod gemv_mq8_rows;
+pub mod gemv_q8g;
 mod gemv_q8x;
 pub mod ggml_convert;
 pub mod ggml_mmvq;
@@ -78,6 +81,20 @@ pub mod hc8;
 pub mod hc8_weight;
 pub mod hc_row_fold;
 pub mod head_lanes;
+pub mod inkling2_attention;
+pub mod inkling2_attention_prefill;
+pub mod inkling2_attention_window;
+pub mod inkling2_clip;
+pub mod inkling2_control;
+pub mod inkling2_embed;
+pub mod inkling2_fuse;
+pub mod inkling2_fuse_post;
+pub mod inkling2_fuse_q8;
+pub mod inkling2_fuse_row;
+pub mod inkling2_hilo;
+pub mod inkling2_mix;
+pub mod inkling2_mix_pm;
+pub mod inkling2_rel_bias;
 pub mod iu4_c8_pm;
 mod kernel_abi;
 pub mod kernel_pack;
@@ -97,6 +114,8 @@ pub mod latent_attention_absorb;
 pub mod latent_attention_decode;
 pub mod latent_attention_flash;
 pub mod latent_attention_tiled;
+pub mod launch_authority;
+pub mod layer_set;
 pub mod load_phases;
 mod loaded_code_check;
 pub mod moe;
@@ -105,6 +124,7 @@ mod moe_entry_log;
 mod moe_few;
 pub mod moe_grouped_k2_pm;
 pub mod moe_grouped_qt44_iu4;
+pub mod moe_grouped_qt49_a8;
 pub mod moe_rotate_i4_pm;
 pub mod moe_slot_ops;
 pub mod norm_fold;
@@ -122,6 +142,8 @@ pub mod mq_f16_producers;
 pub mod mq_f16_residual_producers;
 pub mod norm;
 pub mod npu_trunk;
+pub mod owned_pm_objects;
+pub mod owned_subst;
 mod packed_mq4;
 pub mod page_pool;
 pub mod plan_sink;
@@ -136,6 +158,12 @@ pub mod prefill_route_capabilities;
 pub mod profile;
 pub mod profile_rocprof;
 pub mod profiler;
+pub mod qsa_dense_fa;
+pub mod qsa_long_fa;
+pub mod qsa_long_route;
+pub mod qsa_long_select;
+pub mod qsa_long_setemit;
+pub mod qsa_mrope;
 pub mod qsa_pooled_mirror;
 pub mod qsa_sp_select;
 pub mod qwen35_fa_batch;
@@ -143,8 +171,10 @@ pub mod qwen4_moe_down_a8;
 pub mod railgun_check;
 pub mod railgun_quarantine;
 pub mod railgun_window;
+pub mod rank_head;
 pub mod rdna;
 pub mod replay;
+pub mod retained_keys;
 pub mod rope;
 pub mod router_fault;
 pub mod sampled_rows_compact;
@@ -157,6 +187,8 @@ pub mod slab_moe;
 pub mod spec_sampling_cpu_ar;
 pub mod tape_copy;
 pub mod verify_twins;
+pub mod vmm_page_pool;
+pub mod window_rows;
 pub use gemm::F2GdnTargets;
 pub use gemm_fp8_verify::{
     fp8_verify_symbol, fp8_verify_tile, Fp8VerifyOp, Fp8VerifyReceipt, Fp8VerifyTarget,
@@ -189,9 +221,12 @@ pub use trunk_mask::{
     TRUNK_QSA_BITS,
 };
 
+pub use attention::q8_flash_tile_size;
 pub use compiler::KernelCompiler;
+pub use dispatch::FirstUseMarker;
 #[cfg(feature = "lab")]
 pub use dispatch::LabKernelFaultReceipt;
+pub use dispatch::ReplayLaunchBindings;
 pub use dispatch::{
     gen_fwht_signs, ActivationCapture, BlockHessianAcc, DType, Gpu, GpuTensor, HessianCapture,
     HostAllocLease, KvFitFloor, MemsetBatch, PlannedCapacity, QsaExtentDepth, VmmPrefixSet,
@@ -214,6 +249,7 @@ pub use dispatch::{LabLaunchWitness, LabProjectionLaunch};
 pub use feature_flags::FeatureFlags;
 pub use hip_bridge::{HipError, HipResult};
 use hipfire_config::developer_bool;
+pub use layer_set::LayerSet;
 pub use plan_sink::{PlanSink, PlannedKernel, PlannedOp};
 
 /// Calibration-only override that forces native-BF16 teachers to stay BF16.
@@ -244,6 +280,7 @@ pub fn calib_force_bf16() -> bool {
 pub fn qsa_code_check_self_test() -> String {
     loaded_code_check::self_test_report()
 }
+
 pub use kernels::GEMV_SRC;
 /// whose gfx11 and gfx12 kernels are separate translation units. Exported so
 /// no-GPU tests can assert the launcher resolves to a real entry point on both

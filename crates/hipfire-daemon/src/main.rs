@@ -20,7 +20,7 @@
 //!       Prompt-prefill progress, one line per completed chunk while `done < total`
 //!       (none for a single-chunk prompt or at `done == total`; counts exclude a
 //!       cache-hit prefix). Ordered after `gen_start` and before the first
-//!       `token`/`reasoning`. Default on; `HIPFIRE_PREFILL_PROGRESS=0` suppresses it.
+//!       `token`/`reasoning`.
 //!       Clients that do not know the type ignore it.
 //!   ← {"type":"token","id":"r1","text":"The"}
 //!   ← {"type":"done","id":"r1","tokens":42,"tok_s":44.5}
@@ -50,11 +50,11 @@ use hipfire_generate::ar::{
     QwenArRawCommitDisposition, QwenArRouteFinish, QwenArSemanticProducer, QwenArTerminalCause,
 };
 use hipfire_generate::batch::{
-    attach_qwen_ep_batch_receipt_evidence, drive_lfm_continuous_batch,
-    drive_qwen35_ep_continuous_batch, drive_qwen_continuous_batch, emit_uncorrelated_error,
+    attach_qwen_ep_batch_receipt_evidence, drive_qwen35_ep_continuous_batch,
+    drive_qwen_continuous_batch, emit_batch_admission_error, emit_uncorrelated_error,
     is_batch_request_eligible, is_qwen_ep_batch_request_eligible,
-    lfm_prefill_cancellable_or_fallback,
 };
+use hipfire_generate::lanes::drive_lane_continuous_batch;
 use hipfire_generate::redline::{
     handle_railgun_g0_dflash_cycle, handle_redline_dflash_verify_shadow_pm4,
     handle_redline_dispatch_profile, handle_redline_dspark_shadow_pm4, handle_redline_greedy_trace,
@@ -150,29 +150,34 @@ impl Drop for BatchTerminalCleanup {
     }
 }
 
-/// Emit a terminal error for a generate key announced by the reader.
-///
-/// Admission failures happen before the singleton terminal transaction is
-/// activated, so bind the existing keyed registry entry through
-/// [`BatchAttemptScope`] and let the normal active-attempt writer claim it.
-/// Retire the key only after the writer has claimed and emitted the error.
-fn emit_batch_admission_error(
-    stdout: &mut impl std::io::Write,
+/// A returned singleton owns its refusal even if generation never starts.
+fn emit_poisoned_admission_error(
+    stdout: &mut impl Write,
     id: &str,
     attempt_id: u64,
     admission: BatchGeneration,
+    transfer: Option<SingletonTransfer>,
     message: &str,
-    class: &str,
-    retryable: bool,
-    rolled_back: bool,
 ) {
-    {
-        let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
-        emit_active_attempt_error(stdout, Some(id), message, class, retryable, rolled_back);
+    let Some(transfer) = transfer else {
+        emit_retiring_gpu_refusal(stdout, id, attempt_id, Some(admission), message);
+        return;
+    };
+    if !adopt_singleton_transfer(id, attempt_id, transfer) {
+        emit_uncorrelated_error(
+            stdout,
+            Some(id),
+            "singleton handoff ownership is invalid",
+            "internal",
+            false,
+            false,
+        );
         let _ = stdout.flush();
+        return;
     }
-    batch_clear_terminal_at_generation(id, attempt_id, admission);
+    emit_retiring_gpu_refusal(stdout, id, attempt_id, None, message);
 }
+
 /// Parse attempt_id from a JSON number only (u64 or non-neg i64).
 /// Decimal strings are rejected — no further coercion.
 fn parse_wire_attempt_id(value: Option<&serde_json::Value>) -> Option<u64> {
@@ -566,9 +571,9 @@ fn write_typed_error(
 /// The request's wire `seed`, or `None` after refusing an out-of-domain one
 /// (negative, fractional, non-numeric) with a typed `validation` error — a
 /// client fault, never an `internal` one.
-/// Report a batch drive result; a poisoned (unattested) drive retires the
-/// scheduler until unload/reload. Checked teardown: reset_all was already
-/// attempted in fail_all.
+/// Retire the poisoned scheduler until unload/reload. Its driver has already
+/// retired the admissions it owned. Preserve the daemon inbox admissions so
+/// the generate handler can claim each request's poison refusal.
 fn apply_batch_drive_result(
     res: Result<(), BatchDriveError>,
     tag: &str,
@@ -586,7 +591,6 @@ fn apply_batch_drive_result(
             *batch_scheduler = None;
             *continuous_batch_size = 1;
             *batch_poisoned = Some(e);
-            batch_clear_all_terminals();
         }
     }
 }
@@ -739,21 +743,43 @@ impl ResidentKvDiag {
         }
     }
 
-    /// Fixed Q8 slot arena always admits legacy storage.
-    fn for_slot(explicit: bool) -> Self {
+    /// The shared paged pool is backed by VMM. This is a different storage
+    /// route from the per-slot KV backend; reporting it as the per-slot
+    /// automatic-legacy default emitted a warning that contradicted the
+    /// active `paged KV backend=vmm`.
+    fn for_paged_vmm() -> Self {
+        Self {
+            request: "automatic".to_string(),
+            backend: "vmm".to_string(),
+            reason: Some(
+                "shared paged pool physical backend (serve.multi_slot_paged_backend=vmm)"
+                    .to_string(),
+            ),
+            legacy: false,
+            warning: None,
+            mode: None,
+        }
+    }
+
+    /// The slot engine's own KV backend. `None` = the load request did not
+    /// name one, and the route's documented default (legacy arenas) applies;
+    /// `Some` is the operator's explicit choice (a bare `vmm` is refused at
+    /// slot admission: the slot route's only VMM cache is the shared pool).
+    fn for_slot(requested: Option<hipfire_runtime::kv_backend::KvBackend>) -> Self {
         use hipfire_loader::admission::KvBackendRequest;
         use hipfire_runtime::kv_backend::KvBackend;
-        let request = if explicit {
-            KvBackendRequest::Explicit(KvBackend::Legacy)
-        } else {
-            KvBackendRequest::Automatic
-        };
-        let automatic_reason = if explicit {
-            None
-        } else {
-            Some("fixed Q8 slot arena has no VMM owner")
-        };
-        Self::from_admission(request, KvBackend::Legacy, automatic_reason)
+        match requested {
+            Some(backend) => {
+                Self::from_admission(KvBackendRequest::Explicit(backend), backend, None)
+            }
+            None => Self::from_admission(
+                KvBackendRequest::Automatic,
+                KvBackend::Legacy,
+                Some(
+                    "kv_backend not requested; the slot route defaults to legacy arenas (the VMM cache is the shared pool: --multi-slot-paged with serve.multi_slot_paged_backend=vmm)",
+                ),
+            ),
+        }
     }
 }
 
@@ -976,6 +1002,34 @@ fn receive_startup_config(
     }
 }
 
+/// How long the main loop waits for the next message before it feeds a
+/// deferred terminal seed ([`LoadedModel::spec_deferred_seed`]) on its own. A
+/// generate that arrives sooner decides for itself (a cold prefill drops the
+/// seed unfed, so its TTFT never includes that forward); an idle daemon feeds
+/// it here, off the next request's path.
+const DEFERRED_SPEC_SEED_IDLE: Duration = Duration::from_millis(10);
+
+fn recv_settling_deferred_seed(
+    inbox: &mut DaemonInbox,
+    model: &mut Option<LoadedModel>,
+    gpu: &mut rdna_compute::Gpu,
+) -> Result<DaemonMsg, mpsc::RecvError> {
+    if let Some(m) = model.as_mut().filter(|m| m.spec_deferred_seed.is_some()) {
+        match inbox.recv_timeout(DEFERRED_SPEC_SEED_IDLE) {
+            Ok(msg) => return Ok(msg),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A pool out-of-memory armed by the previous message never
+                // reaches the idle settle.
+                #[cfg(feature = "serve-fault-inject")]
+                gpu.inject_pool_oom(None);
+                hipfire_generate::qwen::settle_deferred_spec_seed(m, gpu);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(mpsc::RecvError),
+        }
+    }
+    inbox.recv()
+}
+
 fn main() {
     process_init::init();
     tracing::info!(pid = std::process::id(), "daemon starting");
@@ -1104,6 +1158,9 @@ fn main() {
     // context is created.
 
     let mut stdout = std::io::stdout();
+    // The daemon build identity of the speculation-floor snapshot store
+    // (SPEC-AR-FLOOR S2a-5b), hashed off the load path from process start.
+    let daemon_md5 = hipfire_runtime::spec_floor_store::BinaryDigest::of_current_exe();
     let Some((process_config, pending_message, acknowledge_config, startup_model)) =
         receive_startup_config(&mut stdout).unwrap_or_else(|error| {
             eprintln!("FATAL: failed to resolve startup configuration: {error}");
@@ -1218,6 +1275,8 @@ fn main() {
             match serde_json::from_str::<serde_json::Value>(&line) {
                 Ok(msg) => {
                     let msg_type = msg.get("type").and_then(|v| v.as_str());
+                    #[cfg(feature = "serve-fault-inject")]
+                    hipfire_generate::engine::serve::arm_test_faults(&msg);
                     if msg_type == Some("abort") || msg_type == Some("commit") {
                         // Correlated terminal control: require exact id + numeric
                         // attempt_id. Stale/malformed controls are ignored.
@@ -1280,8 +1339,8 @@ fn main() {
     });
     let mut inbox = DaemonInbox::new(msg_rx);
     loop {
-        request_guards::exit_if_gpu_poisoned(&mut stdout);
-        let Ok(daemon_msg) = inbox.recv() else {
+        request_guards::exit_if_gpu_poisoned(&mut stdout, &gpu);
+        let Ok(daemon_msg) = recv_settling_deferred_seed(&mut inbox, &mut model, &mut gpu) else {
             break;
         };
         let (msg, admission_from_message, mut singleton_transfer_from_message) = match daemon_msg {
@@ -1308,9 +1367,23 @@ fn main() {
 
         let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         // An injected pool out-of-memory (`test_pool_oom_drain`,
-        // `test_fault_pool_oom_after`) never outlives the message that armed it.
+        // `test_fault_pool_oom_after`) never outlives the message that armed it,
+        // so it is cleared before the deferred-seed settle below.
         #[cfg(feature = "serve-fault-inject")]
         gpu.inject_pool_oom(None);
+        // Every message but a generate feeds a deferred terminal seed before it
+        // runs (generate routes decide for themselves), and so does weight-host
+        // lease reconciliation, which may move the resident state. `reset`,
+        // `unload` and `load` discard the state, so they drop the seed unfed.
+        if matches!(msg_type, "reset" | "unload" | "load") {
+            if let Some(m) = model.as_mut() {
+                hipfire_generate::qwen::drop_deferred_spec_seed(m);
+            }
+        } else if msg_type != "generate" || weight_host.is_some() {
+            if let Some(m) = model.as_mut() {
+                hipfire_generate::qwen::settle_deferred_spec_seed(m, &mut gpu);
+            }
+        }
         let idle = !batch_scheduler
             .as_ref()
             .is_some_and(|s| s.active_count() > 0);
@@ -1458,12 +1531,14 @@ fn main() {
                         let _ = stdout.flush();
                         continue;
                     }
-                    let slot_kv_explicit = msg
+                    // The slot engine's backend is its own selector, not the
+                    // sequential route's: report exactly what was requested.
+                    let slot_kv_requested: Option<hipfire_runtime::kv_backend::KvBackend> = msg
                         .get("params")
                         .and_then(|p| p.get("kv_backend"))
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
-                        .is_some();
+                        .and_then(|s| s.parse().ok());
                     // Refuse model swap while slot requests active; do not keep old Arc alive via workers.
                     if slot_backend.as_ref().is_some_and(|b| b.active_count() > 0) {
                         emit_uncorrelated_error(
@@ -1512,9 +1587,6 @@ fn main() {
                             }
                         }
                     }
-                    // Fixed Q8 slot arena has no VMM owner — always legacy.
-                    // Emit once here; prior model/slot is about to be torn down.
-                    let slot_kv_diag = ResidentKvDiag::for_slot(slot_kv_explicit);
                     // Tear down the ordinary model (eager; experimental requires pp=tp=1 so no EP deferral).
                     if let Some(m) = model.take() {
                         if let Err(err) = hipfire_loader::unload_model(m, &mut gpu) {
@@ -1576,6 +1648,31 @@ fn main() {
                         .unwrap_or(1024) as usize;
                     let slot_params =
                         slots::SlotLoadParams::from_load_msg(&msg, device_total_bytes(&gpu));
+                    // Emit the effective slot backend once here; prior
+                    // model/slot is about to be torn down. A paged VMM pool
+                    // is its own storage route, so it must not inherit the
+                    // per-slot route's automatic-legacy disclosure. Resolve
+                    // it with the engine's own predicate: `slot_params`
+                    // carries the CLI's fully derived pool flag (config, page
+                    // count, prefix cache and the developer aliases), and the
+                    // backend spelling must trim like the engine's.
+                    let paged_backend =
+                        hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED_BACKEND")
+                            .ok()
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or_else(|| slot_params.multi_slot_paged_backend.clone());
+                    let paged_vmm = (slot_params.multi_slot_paged
+                        || slot_params.multi_slot_paged_pages > 0)
+                        && hipfire_config::select_paged_vmm_backend(
+                            Some(paged_backend.as_str()),
+                            &slot_params.multi_slot_paged_backend,
+                        )
+                        .unwrap_or(false);
+                    let slot_kv_diag = if paged_vmm {
+                        ResidentKvDiag::for_paged_vmm()
+                    } else {
+                        ResidentKvDiag::for_slot(slot_kv_requested)
+                    };
                     // Vision tower: the SAME ladder the ordinary arm applies
                     // (`vision_mode=off` is a hard override). The slot engine
                     // discovers the `.vl` sibling itself, so it has to be told
@@ -1591,6 +1688,9 @@ fn main() {
                         slot_params.mtp_mode,
                         &slot_params.kv_mode_raw,
                         &slot_params.kv_backend,
+                        slot_params.multi_slot_paged,
+                        slot_params.multi_slot_paged_pages,
+                        &slot_params.multi_slot_paged_backend,
                         slot_params.dflash_draft,
                         slot_params.dflash_required,
                         &slot_vision_mode,
@@ -1860,21 +1960,16 @@ fn main() {
                     }
                     raw_draft
                 };
-                // Shared Qwen3.5-VL tower sidecar (`qwen3.8-27b-vision.hfq`).
-                // Same override ladder as the DFlash draft: `HIPFIRE_VISION_SIDECAR`
-                // non-empty wins over `params.vision`; explicitly EMPTY opts out;
-                // unset → `params.vision` as sent. Arch-free string plumbing —
-                // admission validates (arch 5|6, tower tensor present) and the
-                // Qwen35 carrier loads the tower from it.
+                // Vision-tower sidecars use the same override ladder as the
+                // DFlash draft: non-empty `HIPFIRE_VISION_SIDECAR` wins over
+                // `params.vision`; explicitly EMPTY opts out; unset uses the
+                // request as sent. Admission and the carrier validate tower
+                // data and choose the architecture's supported residency.
                 //
-                // `vision_mode=off` is a hard daemon-side override,
-                // mirroring the `dflash_mode=off` guard above: even an explicit
-                // sidecar is skipped, so an `off` load never pays the +~1 GB
-                // tower VRAM (the schema default is `auto`). CLI-side gating is the primary path; this guard
-                // makes the flag durable for non-hipfire-CLI clients.
-                //
-                // One implementation for both load arms: `resolve_vision_ladder`
-                // (next to `apply_vision_mode_gate`).
+                // `vision_mode=off` skips even an explicit sidecar, so direct
+                // daemon clients receive the same allocation opt-out as CLI
+                // clients. Both load arms use `resolve_vision_ladder`, which
+                // takes an omitted mode from `hipfire_config::vision_mode_default()`.
                 let (vision_mode, vision_path, gated_off) = resolve_vision_ladder(&msg);
                 vision_gated_off = gated_off;
                 // Gemma 4 EAGLE drafter (arch-22 `gemma4_unified_assistant`).
@@ -1931,11 +2026,14 @@ fn main() {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
-                let route = match hipfire_runtime::route_sku::resolve_path(
+                // One open yields the SKU and the decode weight format (tensor
+                // index + HFQ metadata, never the name): the latter is the
+                // gfx1100 Qwen3.5-dense retained-default capability.
+                let identity = match hipfire_runtime::route_sku::identify_path(
                     std::path::Path::new(path),
                     route_sku_hint.as_deref(),
                 ) {
-                    Ok(route) => route,
+                    Ok(identity) => identity,
                     Err(err) => {
                         emit_uncorrelated_error(
                             &mut stdout,
@@ -1949,6 +2047,7 @@ fn main() {
                         continue;
                     }
                 };
+                let (route, dense_weights) = (identity.route, identity.dense_weights);
                 let route_sku = route.map(|route| route.sku);
                 if let Some(route) = route {
                     eprintln!(
@@ -2047,13 +2146,19 @@ fn main() {
 
                 // DFlash adaptive verify-block (opt-in, default off): clamp(ceil(τ̂)+2,
                 // 2, full) over the trailing 8 verify cycles, full below 2k ctx.
-                // Mutually exclusive with the retained-PM4 route (fixed B=16 shape);
-                // HIPFIRE_DFLASH_ADAPTIVE_B=0 forces fixed.
+                // Mutually exclusive with the retained-PM4 route (fixed B=16 shape).
                 let adaptive_b = msg
                     .get("params")
                     .and_then(|p| p.get("dflash_adaptive_b"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+
+                // `None` = `auto` (absent or "auto"): the Inkling loader
+                // decides per GPU and route.
+                let window_tape = msg
+                    .get("params")
+                    .and_then(|p| p.get("inkling_window_tape"))
+                    .and_then(|v| v.as_bool());
 
                 let Some((dflash_block, dflash_block_auto)) = request_guards::dflash_block(
                     &mut stdout,
@@ -2103,6 +2208,7 @@ fn main() {
                     mtp: hipfire_config::parse_tri_state(&mtp_mode),
                     mtp_k,
                     dflash_adaptive_b: Some(adaptive_b),
+                    inkling_window_tape: window_tape,
                     dflash_block: Some(dflash_block),
                     dflash_block_auto,
                 };
@@ -2306,7 +2412,8 @@ fn main() {
                         ),
                         vmm_runtime_refusal: vmm_runtime_refusal.as_deref(),
                         free_vram_bytes: gpu.device_mem_info().ok().map(|(free, _)| free),
-                        qwen_default_q8: hipfire_loader::admission::qwen_default_q8_enabled(),
+                        unified_memory: gpu.is_uma(),
+                        qwen_default_q8: true,
                     },
                     qwen4_admission_options,
                 ) {
@@ -2329,8 +2436,7 @@ fn main() {
                 // Qwen4 expert-parallel load reserves the lane store's bytes
                 // before it splits the experts: the native-MTP lane store
                 // (default copy lane included) when the staging will stage it
-                // (`serve.batch_spec`, explicit `--spec mtp`, no
-                // `HIPFIRE_EP_MTP_LANES=0`), else the AR
+                // (`serve.batch_spec`, explicit `--spec mtp`), else the AR
                 // store. Only the exact VMM route stages Qwen4 lanes;
                 // `vmm_batch` is false for the non-exact route and without
                 // `serve_vmm_batch`.
@@ -2471,28 +2577,52 @@ fn main() {
                         // stage of the new model so a staging failure rolls
                         // back only `m` and keeps the prior usable.
                         let arch = hipfire_loader::arch_label(m.arch_id);
+                        // A DFlash load that stages the continuous-batching
+                        // speculative lanes keeps the HIP route: their gfx1201
+                        // save-free verify refuses under an enabled retained
+                        // controller (`AttachedDraft::from_speculator`).
+                        let batched_spec_lanes = parsed_continuous_batch_size > 1
+                            && parsed_vmm_batch.is_some_and(|params| params.spec);
                         let drafter = m.speculator.as_ref().map(|speculator| speculator.name());
-                        let redline_default = hipfire_runtime::config::retained_redline_default(
+                        let attached = hipfire_runtime::config::AttachedDraft::from_speculator(
+                            drafter,
+                            batched_spec_lanes,
+                        );
+                        let redline_default = (hipfire_runtime::config::retained_redline_default(
                             &gpu.arch,
                             arch,
-                            path,
                             route_sku,
+                            dense_weights,
                             pp,
                             tp, hipfire_loader::admission::effective_ep(m.arch_id),
-                            drafter.is_some(),
-                        ) && hipfire_config::devices::redline_platform_refusal().map_or(true, |refusal| {
+                            attached,
+                        ) || hipfire_runtime::config::inkling2_redline_default(
+                            &gpu.arch,
+                            pp,
+                            tp,
+                            hipfire_loader::admission::effective_ep(m.arch_id),
+                            attached,
+                            hipfire_generate::dense::inkling2_retained_facts(&m, &gpu),
+                        )) && hipfire_config::devices::redline_platform_refusal().map_or(true, |refusal| {
                             eprintln!("[redline] retained default refused: {refusal}; using the HIP graph");
                             false
                         });
-                        if gpu.replay.configure_model_default(redline_default) && redline_default {
+                        if drafter == Some("dflash")
+                            && attached != hipfire_runtime::config::AttachedDraft::Dflash
+                            && !redline_default
+                        {
                             eprintln!(
-                                "[redline] enabling fail-closed retained default on {} \
-                                 (model_arch={arch}, drafter={}, transport={})",
-                                gpu.arch,
-                                drafter.unwrap_or("off"),
-                                gpu.replay.transport_name()
+                                "[redline] DFlash continuous-batching lanes requested: the retained \
+                                 default is withheld for this load (save-free verify keeps HIP)"
                             );
                         }
+                        hipfire_generate::engine::configure_load_replay_and_lanes(
+                            &mut m,
+                            &mut gpu,
+                            arch,
+                            attached.label(),
+                            redline_default,
+                        );
                         // NOP pacing is certified for the gfx1201 Qwen3.5-dense
                         // retained tape only; MQ4R and every other retained
                         // default keep their unpaced tapes.
@@ -2522,7 +2652,9 @@ fn main() {
                         // and unchanged.
                         m.mtp_mode = hipfire_config::mtp_effective_mode_name(
                             &mtp_mode,
-                            m.mtp_measured_ar_floor(),
+                            // The carrier's declared floor, or this load's own
+                            // dense `auto` admission (decided once, in the loader).
+                            m.mtp_auto_armed(),
                         )
                         .to_string();
                         m.mtp_k = mtp_k.unwrap_or(m.mtp_k);
@@ -2637,6 +2769,85 @@ fn main() {
                                 continue;
                             }
                         };
+                        // Speculation floor prices are fixed at load
+                        // (SPEC-AR-FLOOR S2a-5): a qwen35 DFlash load with a
+                        // driver-owned floor calibrates here, on its final
+                        // route and executors, before `loaded`; no request
+                        // ever calibrates. Only a failed reset after the
+                        // calibration (state unknown) fails the load.
+                        // A stored snapshot for the load's key (daemon
+                        // build, files, GPU, runtime, route, formats) is
+                        // used instead of calibrating; a store error is a
+                        // miss, never a load failure.
+                        let floor_home = hipfire_config::hipfire_home().ok();
+                        let floor_store = match (
+                            floor_home.as_deref(),
+                            daemon_md5.get(),
+                            draft_path.as_deref(),
+                        ) {
+                            (Some(home), Some(md5), Some(drafter)) => {
+                                Some(hipfire_generate::spec_floor_load::SpecFloorStoreCtx {
+                                    home,
+                                    daemon_md5: md5,
+                                    drafter: Path::new(drafter),
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Err(floor_err) =
+                            hipfire_generate::spec_floor_load::prepare_spec_floor(
+                                &mut m,
+                                &mut gpu,
+                                floor_store.as_ref(),
+                            )
+                        {
+                            let rollback_err = hipfire_loader::unload_model(m, &mut gpu).err();
+                            let mut msg = format!(
+                                "load failed: {floor_err}{}",
+                                no_model_loaded_suffix(model.is_some())
+                            );
+                            if let Some(rb) = rollback_err {
+                                msg.push_str(&format!("; model rollback also failed: {rb}"));
+                            }
+                            emit_uncorrelated_error(&mut stdout, None, &msg, "gpu", false, false);
+                            let _ = stdout.flush();
+                            continue;
+                        }
+                        // Inkling-2 owned decode (exact gfx1100 / gfx1201): the load's warm token, its first
+                        // owned step, the program of every bucket and the self-check of each run here, before
+                        // `loaded`, so no request pays a bucket's first prepare or a cold self-check. A no-op
+                        // for every other load. Only a failed session reset afterwards (state unknown) fails
+                        // the load. The per-bucket report rides the `loaded` ack as `owned_load` (what
+                        // `hipfire qualify --owned` prints).
+                        let owned_load =
+                            match hipfire_generate::dense::inkling2_prepare_owned_at_load(
+                                &mut m, &mut gpu,
+                            ) {
+                                Ok(report) => report,
+                                Err(prep_err) => {
+                                    let rollback_err =
+                                        hipfire_loader::unload_model(m, &mut gpu).err();
+                                    let mut msg = format!(
+                                        "load failed: {prep_err}{}",
+                                        no_model_loaded_suffix(model.is_some())
+                                    );
+                                    if let Some(rb) = rollback_err {
+                                        msg.push_str(&format!(
+                                            "; model rollback also failed: {rb}"
+                                        ));
+                                    }
+                                    emit_uncorrelated_error(
+                                        &mut stdout,
+                                        None,
+                                        &msg,
+                                        "gpu",
+                                        false,
+                                        false,
+                                    );
+                                    let _ = stdout.flush();
+                                    continue;
+                                }
+                            };
                         // FIX #1 (deferred model retirement, after staging):
                         // the new model is fully staged — NOW retire the
                         // prior model before publishing. Single-GPU/pp models
@@ -2793,6 +3004,7 @@ fn main() {
                                 seq_kv,
                             );
                             let ack = load_summary::ack_with_summary(ack, &summary);
+                            let ack = hipfire_generate::engine::loaded_ack(ack, &mut m, &mut gpu);
                             let _ = writeln!(stdout, "{ack}");
                         } else {
                             let ack = format!(
@@ -2826,6 +3038,7 @@ fn main() {
                                 m.mtp_mode,
                             );
                             let ack = load_summary::ack_with_summary(ack, &summary);
+                            let ack = load_summary::ack_with_owned_load(ack, owned_load.as_ref());
                             let ack = hipfire_generate::batch::vmm_loaded_ack(
                                 ack,
                                 &mut m,
@@ -2834,6 +3047,7 @@ fn main() {
                                 staging.row_budget,
                                 &mut gpu,
                             );
+                            let ack = hipfire_generate::engine::loaded_ack(ack, &mut m, &mut gpu);
                             emit_load_phases();
                             let _ = writeln!(stdout, "{ack}");
                         }
@@ -2882,6 +3096,7 @@ fn main() {
                 set_active_attempt_id(gen_attempt_id);
                 let _attempt_guard = ActiveAttemptGuard;
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("0");
+                hipfire_runtime::semantic::begin_fallback(id, gen_attempt_id);
                 let singleton_handoff = singleton_transfer_from_message.is_some();
                 let admission = match admission_from_message {
                     Some(admission) => admission,
@@ -3016,17 +3231,31 @@ fn main() {
                     continue;
                 }
                 if let Some(reason) = batch_poisoned.as_ref() {
-                    emit_batch_admission_error(
+                    emit_poisoned_admission_error(
                         &mut stdout,
                         id,
                         gen_attempt_id,
                         admission,
+                        singleton_transfer_from_message.take(),
                         &format!(
                             "continuous batch GPU state poisoned; unload/reload required: {reason}"
                         ),
-                        "gpu",
-                        false,
-                        false,
+                    );
+                    continue;
+                }
+                // An engine quarantine (an unattested singleton lane-record
+                // move, or a failed mesh sync) refuses every generate, as the
+                // batch poison does: the legacy loop would run on that state.
+                // The message names the remedy: unload/reload for a lane
+                // transfer, a process restart for a failed mesh sync.
+                if let Some(message) = m.engine.as_ref().and_then(|e| e.quarantined()) {
+                    emit_poisoned_admission_error(
+                        &mut stdout,
+                        id,
+                        gen_attempt_id,
+                        admission,
+                        singleton_transfer_from_message.take(),
+                        message,
                     );
                     continue;
                 }
@@ -3038,18 +3267,16 @@ fn main() {
                 // re-establishes a live context (model reload does not reset
                 // the primary context), so the latch is never cleared here.
                 if let Some(poison) = hipfire_runtime::reset_core::gpu_poison() {
-                    emit_batch_admission_error(
+                    emit_poisoned_admission_error(
                         &mut stdout,
                         id,
                         gen_attempt_id,
                         admission,
+                        singleton_transfer_from_message.take(),
                         &format!(
                             "GPU context dead after sticky HipError({}) at {}; process restart required",
                             poison.code, poison.site,
                         ),
-                        "gpu",
-                        false,
-                        false,
                     );
                     continue;
                 }
@@ -3093,11 +3320,7 @@ fn main() {
                     admission: (!singleton_handoff).then_some(admission),
                 };
                 gpu.replay.begin_replay_observation_window();
-                let prompt = msg
-                    .get("prompt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Hello");
-                let prompt_norm = hipfire_runtime::tokenizer::maybe_normalize_prompt(prompt);
+                let prompt_norm = hipfire_engine::prompt::generate_prompt(&msg);
                 let prompt: &str = &prompt_norm;
                 if hipfire_runtime::config::get().prompt_token_heat {
                     if let Some(tok) = m.tokenizer.as_ref() {
@@ -3422,8 +3645,160 @@ fn main() {
                 let has_image =
                     image_base64.is_some() || image.is_some() || !images_list.is_empty();
                 let vision_route = hipfire_loader::vision_route(m.arch_id);
-                // Covers qwen35-vl (arch 5/6 bundle), dots-ocr (arch 8) AND
-                // lfm2-vl (arch-11 bundle) in one declared-capability probe.
+
+                // A tools request on a vision turn is only renderable on the
+                // LFM3-VL route: its vendor template has a real
+                // `{% if tools %}` block AND the model emits the
+                // `<tool_call><function=…>` shape `generate_lfm3_vl` routes.
+                // Every other vision template carries no tool format, and
+                // dropping the schemas silently is the worst outcome — the
+                // model still produces a confident tool call, just for a tool
+                // inventory it was never given (verified on LFM3-VL before
+                // this wiring: with `tools` supplied but unrendered it wrote
+                // `set_colour("#E81C1C")` into prose instead of calling it).
+                // Refuse by name instead.
+                if has_image
+                    && tools_json.is_some()
+                    && !matches!(vision_route, hipfire_loader::VisionRoute::Lfm3Vl)
+                {
+                    hipfire_generate::dense::emit_active_attempt_error(
+                        &mut stdout,
+                        Some(id),
+                        &format!(
+                            "tools are not supported on the {:?} vision route — its chat \
+                             template embeds no tool format; request the image turn without \
+                             `tools` (LFM3-VL is the only vision route that renders them)",
+                            vision_route
+                        ),
+                        "unsupported",
+                        false,
+                        false,
+                    );
+                    let _ = stdout.flush();
+                    continue;
+                }
+
+                // LFM3-Omni TTS (audio OUT) / LFM3-Audio ASR (audio IN): the
+                // `tts` / `audio` / `audio_base64` wire fields are LFM3-only
+                // surfaces, dispatched on the TOWERS the loaded bundle carries
+                // rather than on an arch id — the same declared-capability
+                // rule `has_vision_encoder()` follows below, and what keeps
+                // the `daemon_arch_id` ratchet at zero. Both accessors are
+                // `None` for every
+                // non-LFM3 load (no `Lfm3Bundle` to downcast), so a model
+                // without the towers never enters. Checked before the generic
+                // text route; VL still flows through the vision branch.
+                let has_lfm3_depth = m.lfm3_depth_weights().is_some();
+                let has_lfm3_audio = m.lfm3_audio_weights().is_some();
+                if has_lfm3_depth || has_lfm3_audio {
+                    let tts = msg.get("tts").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if tts {
+                        // `tools` on a TTS turn is inert and deliberately
+                        // ignored, not refused: the output is audio and a
+                        // spoken reply cannot carry a call. Clients that
+                        // declare tools on every request must not be failed
+                        // for a field this route structurally cannot use. Tool
+                        // calling lives on the text turn.
+                        if has_lfm3_depth {
+                            let mode = msg
+                                .get("mode")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| *s == "audio" || *s == "interleaved")
+                                .unwrap_or("audio");
+                            let stream =
+                                msg.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let max_steps = msg
+                                .get("max_steps")
+                                .and_then(|v| v.as_u64())
+                                .map(|v| v as usize);
+                            let voice = msg.get("voice").and_then(|v| v.as_str());
+                            hipfire_generate::lfm3::generate_lfm3_omni(
+                                m,
+                                &mut gpu,
+                                &mut stdout,
+                                id,
+                                prompt,
+                                system,
+                                voice,
+                                temp,
+                                top_p,
+                                max_tokens,
+                                mode,
+                                stream,
+                                max_steps,
+                            );
+                        } else {
+                            write_error(
+                                &mut stdout,
+                                id,
+                                "model has no depth decoder (this LFM3 load carries no Omni depth tower); tts=true needs one",
+                            );
+                        }
+                        continue;
+                    }
+                    let audio_base64 = msg.get("audio_base64").and_then(|v| v.as_str());
+                    let audio_path = msg.get("audio").and_then(|v| v.as_str());
+                    if audio_base64.is_some() || audio_path.is_some() {
+                        if !has_lfm3_audio {
+                            write_error(&mut stdout, id, "model has no audio encoder");
+                            continue;
+                        }
+                        let audio_bytes: Vec<u8> = if let Some(b64) = audio_base64 {
+                            match base64::engine::general_purpose::STANDARD.decode(
+                                b64.strip_prefix("data:")
+                                    .and_then(|r| r.split_once(',').map(|(_, a)| a))
+                                    .unwrap_or(b64),
+                            ) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    write_error(
+                                        &mut stdout,
+                                        id,
+                                        &format!("failed to decode base64 audio: {e}"),
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else {
+                            match std::fs::read(audio_path.unwrap()) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    write_error(
+                                        &mut stdout,
+                                        id,
+                                        &format!("failed to read audio file: {e}"),
+                                    );
+                                    continue;
+                                }
+                            }
+                        };
+                        hipfire_generate::lfm3::generate_lfm3_audio(
+                            m,
+                            &mut gpu,
+                            &mut stdout,
+                            id,
+                            prompt,
+                            system,
+                            temp,
+                            top_p,
+                            max_tokens,
+                            // ASR keeps its closed-think default: transcripts
+                            // belong in `content`, not `reasoning_content`, so
+                            // only an explicit open-think request enables
+                            // reasoning for LFM3-Audio.
+                            matches!(
+                                assistant_prefix,
+                                hipfire_runtime::prompt_frame::AssistantPrefix::OpenThink
+                            ),
+                            &audio_bytes,
+                            tools_json.as_deref(),
+                            messages_history.as_deref(),
+                        );
+                        continue;
+                    }
+                }
+                // Declared bundle capability covers streamed and resident
+                // towers, including the Flash-Next Qwen4 (arch 16) route.
                 let has_vl = m.has_vision_encoder();
                 let tp = m.ep.is_some();
                 let tp_penalties =
@@ -3462,17 +3837,26 @@ fn main() {
                 if has_image && !has_vl {
                     refuse_image_without_vision(&mut stdout, id, vision_gated_off.as_deref());
                 } else if has_image && has_vl {
+                    // A vision turn reads or resets the live state itself; feed a
+                    // deferred terminal seed first.
+                    hipfire_generate::qwen::settle_deferred_spec_seed(m, &mut gpu);
                     // The qwen35-VL route decides for itself whether this prompt
                     // continues the resident conversation (it renders the whole
                     // history, so an ongoing image conversation keeps its KV and
                     // its images) and cold-starts through the shared vision reset
-                    // otherwise. dots-OCR and LFM2-VL render one self-contained
-                    // turn per request, so a live conversation is always dropped
-                    // first. Must mirror the "reset" command handler.
+                    // otherwise. dots-OCR, Qwen4 and LFM2-VL render one
+                    // self-contained turn per request, so a live conversation is
+                    // always dropped first (the Qwen4 image handler also performs
+                    // its canonical cold reset). Must mirror the "reset" command
+                    // handler.
                     if !matches!(
                         vision_route,
                         hipfire_loader::VisionRoute::QwenVl | hipfire_loader::VisionRoute::None
-                    ) && m.seq_pos > 0
+                    ) && !(vision_route == hipfire_loader::VisionRoute::DotsOcr
+                        && hipfire_generate::engine::runs_on_engine(
+                            hipfire_generate::ar::GenerationRoute::DotsOcr,
+                        ))
+                        && m.seq_pos > 0
                     {
                         eprintln!("[daemon/vl] non-zero seq_pos ({}) at VL dispatch — resetting conversation", m.seq_pos);
                         let reset =
@@ -3561,9 +3945,18 @@ fn main() {
                         max_tokens,
                         repeat_penalty,
                         repeat_window,
-                        max_think_tokens: vl_max_think_tokens,
+                        max_think_tokens: if vision_route == hipfire_loader::VisionRoute::Qwen4Vl {
+                            max_think_tokens
+                        } else {
+                            vl_max_think_tokens
+                        },
                         assistant_prefix,
                         seed: vl_request_seed,
+                        // Only the LFM3-VL route renders tools (its vendor
+                        // template has a `{% if tools %}` block); every other
+                        // VL route refuses a tools request at the gate above
+                        // rather than silently dropping the schemas.
+                        tools: tools_json.as_deref(),
                     };
                     match vision_route {
                         hipfire_loader::VisionRoute::DotsOcr => {
@@ -3574,8 +3967,34 @@ fn main() {
                                 &params,
                             )
                         }
+                        hipfire_loader::VisionRoute::Qwen4Vl => {
+                            let controls = hipfire_generate::qwen4_vision::Qwen4VisionControls {
+                                top_k,
+                                min_p,
+                                presence_penalty,
+                                frequency_penalty,
+                                stop: &stop_seqs,
+                                enable_thinking: enable_thinking_jinja,
+                                reasoning_effort: reasoning_effort_jinja.as_deref(),
+                            };
+                            hipfire_generate::qwen4_vision::generate_qwen4_vl(
+                                m,
+                                &mut gpu,
+                                &mut stdout,
+                                &params,
+                                &controls,
+                            )
+                        }
                         hipfire_loader::VisionRoute::Lfm2Vl => {
                             hipfire_generate::vision::generate_lfm2_vl(
+                                m,
+                                &mut gpu,
+                                &mut stdout,
+                                &params,
+                            )
+                        }
+                        hipfire_loader::VisionRoute::Lfm3Vl => {
+                            hipfire_generate::lfm3::generate_lfm3_vl(
                                 m,
                                 &mut gpu,
                                 &mut stdout,
@@ -3633,19 +4052,13 @@ fn main() {
                     if ep_batch_eligible {
                         let _ = batch_transition_to_queued(id, gen_attempt_id, admission);
                         if batch_check_abort(id, gen_attempt_id, admission) {
-                            let _scope = BatchAttemptScope::enter_for_generation(
+                            request_guards::emit_first_batch_cancel(
+                                &mut stdout,
+                                hipfire_generate::ar::GenerationRoute::QwenAr,
                                 id,
                                 gen_attempt_id,
                                 admission,
                             );
-                            hipfire_generate::ar::emit_generation_start(
-                                hipfire_generate::ar::GenerationRoute::QwenAr,
-                                &mut stdout,
-                                id,
-                                false,
-                            );
-                            hipfire_generate::ar::emit_active_route_cancel(&mut stdout, id, 0);
-                            batch_clear_terminal_at_generation(id, gen_attempt_id, admission);
                             continue;
                         }
                         let sampling = resolve_batch_sampling(&msg, m);
@@ -3700,10 +4113,13 @@ fn main() {
                             // Explicit wire `seed` must reach the lane RNG on
                             // the batched route too; out-of-domain values are
                             // rejected loudly, never silently unseeded.
-                            let Some(client_seed) =
-                                client_seed_or_refuse(&mut stdout, id, msg.get("seed"))
-                            else {
-                                batch_clear_terminal_at_generation(id, gen_attempt_id, admission);
+                            let Some(client_seed) = request_guards::batch_seed_or_refuse(
+                                &mut stdout,
+                                id,
+                                gen_attempt_id,
+                                admission,
+                                msg.get("seed"),
+                            ) else {
                                 continue;
                             };
                             let pending = BatchPendingRequest {
@@ -3765,13 +4181,23 @@ fn main() {
                     // Qwen4 batches only through its staged fn-lanes route.
                     let qwen4_batch = hipfire_loader::continuous_batch_route(m.arch_id)
                         == Some(hipfire_loader::ContinuousBatchRoute::Qwen4);
-                    let qwen4_lanes = qwen4_batch && vmm_route;
+                    // The engine's scheduler, or Qwen4 fn-lanes: the driver
+                    // renders each request and announces its own start.
+                    let engine_route = hipfire_generate::batch::engine_lanes_route(m);
+                    let qwen4_lanes = (qwen4_batch && vmm_route) || engine_route.is_some();
+                    // Fixed-lane families on the shared lane driver.
+                    let (lane_family, lane_route) =
+                        match hipfire_generate::lanes::lane_family_route(m) {
+                            Some(route) => (true, route),
+                            None => (false, hipfire_generate::ar::GenerationRoute::QwenAr),
+                        };
                     let batch_eligible = if !singleton_handoff
                         && batch_scheduler.is_some()
                         && (!qwen4_batch || qwen4_lanes)
                     {
                         hipfire_generate::batch::batch_request_eligible_for_route(
                             vmm_route,
+                            &gpu.arch_caps,
                             &msg,
                             m,
                             continuous_batch_size,
@@ -3782,27 +4208,27 @@ fn main() {
                         false
                     };
                     if batch_eligible {
+                        // Lanes and the singleton fallthrough both start from the
+                        // live state; feed a deferred terminal seed first.
+                        hipfire_generate::qwen::settle_deferred_spec_seed(m, &mut gpu);
                         // Current request was already announced by the reader; promote to Queued.
                         let _ = batch_transition_to_queued(id, gen_attempt_id, admission);
                         // If already aborted, emit cancelled and do not enqueue.
                         if batch_check_abort(id, gen_attempt_id, admission) {
-                            let _scope = BatchAttemptScope::enter_for_generation(
+                            request_guards::emit_first_batch_cancel(
+                                &mut stdout,
+                                if qwen4_lanes {
+                                    engine_route
+                                        .unwrap_or(hipfire_generate::ar::GenerationRoute::Qwen4Ar)
+                                } else if lane_family {
+                                    lane_route
+                                } else {
+                                    hipfire_generate::ar::GenerationRoute::QwenAr
+                                },
                                 id,
                                 gen_attempt_id,
                                 admission,
                             );
-                            hipfire_generate::ar::emit_generation_start(
-                                if qwen4_lanes {
-                                    hipfire_generate::ar::GenerationRoute::Qwen4Ar
-                                } else {
-                                    hipfire_generate::ar::GenerationRoute::QwenAr
-                                },
-                                &mut stdout,
-                                id,
-                                false,
-                            );
-                            hipfire_generate::ar::emit_active_route_cancel(&mut stdout, id, 0);
-                            batch_clear_terminal_at_generation(id, gen_attempt_id, admission);
                             continue;
                         }
                         let sampling = resolve_batch_sampling(&msg, m);
@@ -3812,8 +4238,28 @@ fn main() {
                         // Qwen4 lanes: the driver renders exactly at assignment (its own
                         // template path, not the Qwen3.5 batch render); admission defers
                         // prompt tokens and skips Qwen3.5 length/think validation.
+                        let mut lane_singleton_now = false;
                         let render = if qwen4_lanes {
                             Ok((Vec::new(), false))
+                        } else if lane_family {
+                            // A request no lane can hold runs on the singleton,
+                            // which serves it to its cache cap.
+                            use hipfire_generate::lanes::{lane_admission, LaneAdmission};
+                            match lane_admission(
+                                m,
+                                &msg,
+                                batch_scheduler.as_ref().map_or(0, |s| s.lane_capacity),
+                            ) {
+                                Ok(LaneAdmission::Lane {
+                                    tokens,
+                                    started_in_think,
+                                }) => Ok((tokens, started_in_think)),
+                                Ok(LaneAdmission::Singleton) => {
+                                    lane_singleton_now = true;
+                                    Ok((Vec::new(), false))
+                                }
+                                Err(e) => Err(e),
+                            }
                         } else {
                             batch_render_prompt_tokens(
                                 &prompt_owned,
@@ -3856,7 +4302,8 @@ fn main() {
                                 prompt_tokens.len(),
                                 max_tokens,
                             );
-                        if (started_in_think && !vmm_route) || vmm_singleton_now {
+                        let singleton_now = vmm_singleton_now || lane_singleton_now;
+                        if (started_in_think && !vmm_route) || singleton_now {
                             // Fixed-lane route: think-open prompts are sequential
                             // barriers; VMM route: see above. Transfer any
                             // pre-latched abort exactly once (transfer retires the
@@ -3866,10 +4313,8 @@ fn main() {
                                 gen_attempt_id,
                                 admission,
                             );
-                            if vmm_singleton_now {
-                                // As on the not-eligible path: the sequential producer takes the singleton claim.
-                                batch_scope.rebind_for(gen_attempt_id);
-                            }
+                            // As on the not-eligible path: the sequential producer takes the singleton claim.
+                            batch_scope.rebind_for(gen_attempt_id);
                             // Fall through to sequential generate below (do not enqueue).
                         } else {
                             if !qwen4_lanes
@@ -3890,10 +4335,13 @@ fn main() {
                             // Explicit wire `seed` must reach the lane RNG on
                             // the batched route too; out-of-domain values are
                             // rejected loudly, never silently unseeded.
-                            let Some(client_seed) =
-                                client_seed_or_refuse(&mut stdout, id, msg.get("seed"))
-                            else {
-                                batch_clear_terminal_at_generation(id, gen_attempt_id, admission);
+                            let Some(client_seed) = request_guards::batch_seed_or_refuse(
+                                &mut stdout,
+                                id,
+                                gen_attempt_id,
+                                admission,
+                                msg.get("seed"),
+                            ) else {
                                 continue;
                             };
                             let pending = BatchPendingRequest {
@@ -3912,7 +4360,7 @@ fn main() {
                             };
                             if let Some(sched) = batch_scheduler.as_mut() {
                                 let arch = m.arch_id;
-                                if arch == 11 {
+                                if lane_family {
                                     let enq_ok = sched.enqueue(pending);
                                     if !enq_ok {
                                         eprintln!(
@@ -3928,13 +4376,13 @@ fn main() {
                                             admission,
                                         );
                                         hipfire_generate::ar::emit_generation_start(
-                                            hipfire_generate::ar::GenerationRoute::LfmAr,
+                                            lane_route,
                                             &mut stdout,
                                             id,
                                             false,
                                         );
                                     }
-                                    let drive_res = drive_lfm_continuous_batch(
+                                    let drive_res = drive_lane_continuous_batch(
                                         sched,
                                         &mut gpu,
                                         m,
@@ -4781,6 +5229,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    mod first_batch_cancel;
+    mod poisoned_admission;
+
     /// The load receipt is exactly two stderr lines, human summary first,
     /// then the compact `hipfire.load_phases.v1` JSON, from one snapshot.
     #[test]
@@ -4825,7 +5276,7 @@ mod tests {
             "activate_terminal_control(id, gen_attempt_id)",
             "batch_request_eligible_for_route(",
             "drive_staged_continuous_batch(",
-            "drive_lfm_continuous_batch(",
+            "drive_lane_continuous_batch(",
             "hipfire_generate::batch::drive_promoted(",
             "                    generate(\n",
         ] {
@@ -4865,6 +5316,51 @@ mod tests {
         assert!(super::no_model_loaded_suffix(false).contains("no model loaded"));
         // Deferred tp>1: prior model survives a failed load.
         assert_eq!(super::no_model_loaded_suffix(true), "");
+    }
+
+    #[test]
+    fn paged_vmm_diag_does_not_report_legacy() {
+        let diag = super::ResidentKvDiag::for_paged_vmm();
+        assert_eq!(diag.backend, "vmm");
+        assert!(!diag.legacy);
+        assert!(diag.warning.is_none());
+        assert_eq!(diag.request, "automatic");
+        assert!(
+            diag.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("paged pool")),
+            "the paged route must name its storage: {:?}",
+            diag.reason
+        );
+    }
+
+    #[test]
+    fn slot_kv_diag_reports_the_backend_the_load_requested() {
+        use hipfire_runtime::kv_backend::KvBackend;
+        let vmm = super::ResidentKvDiag::for_slot(Some(KvBackend::Vmm));
+        assert_eq!(vmm.backend, "vmm");
+        assert!(!vmm.legacy);
+        assert_eq!(vmm.request, "explicit");
+        assert!(
+            vmm.warning.is_none(),
+            "a VMM slot load must not emit the legacy-backend disclosure: {:?}",
+            vmm.warning
+        );
+        let explicit_legacy = super::ResidentKvDiag::for_slot(Some(KvBackend::Legacy));
+        assert_eq!(explicit_legacy.backend, "legacy");
+        assert!(explicit_legacy.legacy);
+        assert!(explicit_legacy.warning.is_some());
+        let default = super::ResidentKvDiag::for_slot(None);
+        assert_eq!(default.backend, "legacy");
+        assert_eq!(default.request, "automatic");
+        assert!(
+            default
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("kv_backend not requested")),
+            "the automatic legacy warning must name the slot-route default: {:?}",
+            default.warning
+        );
     }
 
     use super::{
@@ -5215,7 +5711,7 @@ mod tests {
             assert_eq!(events[0]["class"], "validation");
             assert!(
                 batch_announce_terminal(&id, attempt).is_some(),
-                "key must be retired only after the emitted terminal"
+                "key must be retired by the time the terminal is emitted"
             );
             batch_clear_terminal(&id, attempt);
         }

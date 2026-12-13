@@ -106,6 +106,7 @@ pub(super) fn build_program<'a>(
             few_row_limit,
             rdna_compute::gemm::QWEN4_MOE_SYM_IU4_MIN_ROWS,
             expert_stage,
+            false,
         )?;
         if let (Some(gather), Qwen4FfnBinding::Moe(binding)) = (ep_gather, &mut description.ffn) {
             binding.row_gather = Some(gather);
@@ -205,6 +206,11 @@ pub(super) fn build_program<'a>(
                     .qsa
                     .get(qsa_slot)
                     .ok_or_else(|| invalid("QSA state slot missing"))?;
+                // An armed verify keeps every row's selection for its rollback.
+                let selected_scratch = bundle
+                    .state
+                    .qsa_selection_capture(qsa_slot, n)
+                    .unwrap_or(&scratch.qsa_selected);
                 qsa_slot += 1;
                 let weights = match &description.attention {
                     Qwen4AttentionWeights::Full(weights) => weights,
@@ -254,7 +260,7 @@ pub(super) fn build_program<'a>(
                     k_scratch: &scratch.qsa_k,
                     v_scratch: &scratch.qsa_v,
                     qsa_output: &scratch.qsa_output,
-                    selected_scratch: &scratch.qsa_selected,
+                    selected_scratch,
                     attention_output: &scratch.attention_output,
                     bf16_scratch: &scratch.gdn_bf16,
                     rows: n,
@@ -268,6 +274,7 @@ pub(super) fn build_program<'a>(
                     head_dim: dims.head_dim,
                     rotary_dim: config.rotary_dim(),
                     rope: config.rope(),
+                    mrope: None,
                     input_width: dims.hidden,
                     trunk_a4: owner.trunk_a4.get(layer_index).copied().unwrap_or(0),
                     phase: MixerPhase::Whole,

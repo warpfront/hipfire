@@ -364,6 +364,16 @@ pub struct PrefixIndex {
     retired: Vec<CheckpointId>,
     /// Visible checkpoint ids published through the exact API.
     exact_ids: HashSet<CheckpointId>,
+    /// Physical pages referenced by live sessions' published prefixes.
+    ///
+    /// Soft protection, not a pin: eviction drains unprotected leaves first
+    /// and only touches a protected leaf when that is not enough. The engine
+    /// refreshes this set from the session table before a reclaim or publish;
+    /// a closed/TTL-swept session simply stops contributing.
+    soft_pages: HashSet<u32>,
+    /// Checkpoints on the same live-session paths. The checkpoint pool is
+    /// also allowed to keep these while unprotected blobs are reclaimable.
+    soft_checkpoints: HashSet<CheckpointId>,
 }
 
 /// The deepest usable exact checkpoint found by a walk.
@@ -392,6 +402,9 @@ struct WalkResult {
     pages: Vec<Handle>,
     /// Deepest usable exact checkpoint (only computed when requested).
     exact: Option<ExactCandidate>,
+    /// Deepest resumable checkpoint along the matched prefix (boundary, id),
+    /// where all full pages below the boundary are contiguously resident.
+    deepest_resumable_checkpoint: Option<(u64, CheckpointId)>,
 }
 
 impl PrefixIndex {
@@ -410,6 +423,8 @@ impl PrefixIndex {
             retained_bytes: 0,
             retired: Vec::new(),
             exact_ids: HashSet::new(),
+            soft_pages: HashSet::new(),
+            soft_checkpoints: HashSet::new(),
         }
     }
 
@@ -433,6 +448,100 @@ impl PrefixIndex {
     /// Number of distinct cache domains with entries.
     pub fn domain_count(&self) -> usize {
         self.trees.len()
+    }
+
+    /// Physical pages and checkpoints on the radix paths still present for
+    /// `prefixes` (live sessions' published token spans).
+    ///
+    /// A session that was edited, partially evicted or never published simply
+    /// contributes the resident part of its path. The caller installs the
+    /// union with [`Self::set_soft_protection`]; eviction treats it as a
+    /// priority, never as a pin.
+    pub fn protection_for(
+        &self,
+        domain: &CacheDomain,
+        prefixes: &[&[u32]],
+        pool: &PagePool,
+    ) -> (HashSet<u32>, HashSet<CheckpointId>) {
+        self.protection_for_live(domain, prefixes, pool, |_| true)
+    }
+
+    /// Like [`Self::protection_for`], but considers only checkpoints for which
+    /// `is_checkpoint_live` returns `true` (i.e. still resident in the
+    /// [`crate::checkpoint_pool::CheckpointPool`]).
+    ///
+    /// If a session's tip checkpoint was evicted from the checkpoint pool under
+    /// device or ceiling pressure while its KV pages remained resident, the
+    /// walk falls back to the deepest ancestor checkpoint along the contiguous
+    /// resident prefix that is still live in the pool.
+    pub fn protection_for_live<F>(
+        &self,
+        domain: &CacheDomain,
+        prefixes: &[&[u32]],
+        pool: &PagePool,
+        is_checkpoint_live: F,
+    ) -> (HashSet<u32>, HashSet<CheckpointId>)
+    where
+        F: Fn(CheckpointId) -> bool,
+    {
+        let mut pages = HashSet::new();
+        let mut checkpoints = HashSet::new();
+        for tokens in prefixes {
+            let walk = self.walk_with_filter(domain, tokens, pool, None, &is_checkpoint_live);
+            for h in &walk.pages {
+                pages.insert(h.handle.phys);
+            }
+            if let Some((_, ckpt)) = walk.deepest_resumable_checkpoint {
+                checkpoints.insert(ckpt);
+            }
+        }
+        (pages, checkpoints)
+    }
+
+    /// Install the live-session protection set. Called before a reclaim or a
+    /// publish so the index's own ceiling/CPU-bound eviction prefers
+    /// unreferenced leaves.
+    pub fn set_soft_protection(&mut self, pages: HashSet<u32>, checkpoints: HashSet<CheckpointId>) {
+        self.soft_pages = pages;
+        self.soft_checkpoints = checkpoints;
+    }
+
+    /// The checkpoint ids on live-session paths, for the checkpoint pool's
+    /// two-pass reclaim.
+    pub fn soft_checkpoints(&self) -> &HashSet<CheckpointId> {
+        &self.soft_checkpoints
+    }
+
+    /// Whether an insert of `pages` page slots could trigger this index's own
+    /// retained-byte or CPU-node eviction. The engine uses it to refresh the
+    /// live-session protection set only when a publish can actually evict;
+    /// walking every session's prefix on every 128-token chunk would cost
+    /// O(tokens) per chunk. A false negative only loses soft priority for
+    /// that one insert (never correctness).
+    pub fn needs_reclaim_before(&self, pages: usize, page_bytes: usize) -> bool {
+        let byte_bound = self.max_retained_bytes.is_some_and(|max| {
+            self.retained_bytes
+                .saturating_add(pages.saturating_mul(page_bytes))
+                > max
+        });
+        // Splits add marker nodes on top of one page slot; two per page plus
+        // the new tail is a conservative estimate.
+        let node_bound = self
+            .total_nodes
+            .saturating_add(pages.saturating_mul(2))
+            .saturating_add(2)
+            > self.max_cpu_nodes;
+        byte_bound || node_bound
+    }
+
+    /// A leaf is protected when any page or checkpoint on it belongs to a
+    /// live session's cached prefix.
+    fn leaf_is_protected(&self, node: &Node) -> bool {
+        node.pages.iter().any(|p| self.soft_pages.contains(&p.phys))
+            || node
+                .checkpoints
+                .iter()
+                .any(|cb| self.soft_checkpoints.contains(&cb.checkpoint))
     }
 
     // ── Lookup ────────────────────────────────────────────────────────
@@ -567,6 +676,20 @@ impl PrefixIndex {
         pool: &PagePool,
         exact_before: Option<u64>,
     ) -> WalkResult {
+        self.walk_with_filter(domain, tokens, pool, exact_before, |_| true)
+    }
+
+    fn walk_with_filter<F>(
+        &self,
+        domain: &CacheDomain,
+        tokens: &[u32],
+        pool: &PagePool,
+        exact_before: Option<u64>,
+        is_checkpoint_live: F,
+    ) -> WalkResult
+    where
+        F: Fn(CheckpointId) -> bool,
+    {
         let tree = match self.trees.get(domain) {
             Some(t) => t,
             None => {
@@ -578,6 +701,7 @@ impl PrefixIndex {
                     exhausted_query: false,
                     pages: Vec::new(),
                     exact: None,
+                    deepest_resumable_checkpoint: None,
                 };
             }
         };
@@ -596,6 +720,20 @@ impl PrefixIndex {
         let mut resumable_tokens: u64 = 0;
         let mut pages: Vec<Handle> = Vec::new();
         let mut exact: Option<ExactCandidate> = None;
+        let mut deepest_resumable_checkpoint: Option<(u64, CheckpointId)> = None;
+
+        if let Some(root_node) = tree.nodes.get(&tree.root) {
+            for cb in &root_node.checkpoints {
+                let boundary = cb.token_offset;
+                let required = boundary - boundary % PAGE_TOKENS as u64;
+                if required <= contiguous_resident_tokens
+                    && is_checkpoint_live(cb.checkpoint)
+                    && deepest_resumable_checkpoint.map_or(true, |(b, _)| boundary > b)
+                {
+                    deepest_resumable_checkpoint = Some((boundary, cb.checkpoint));
+                }
+            }
+        }
 
         loop {
             if query_pos >= tokens.len() {
@@ -669,11 +807,17 @@ impl PrefixIndex {
                     if boundary <= contiguous_resident_tokens {
                         resumable_tokens = resumable_tokens.max(boundary);
                     }
+                    let required = boundary - boundary % PAGE_TOKENS as u64;
+                    if required <= contiguous_resident_tokens
+                        && is_checkpoint_live(cb.checkpoint)
+                        && deepest_resumable_checkpoint.map_or(true, |(b, _)| boundary > b)
+                    {
+                        deepest_resumable_checkpoint = Some((boundary, cb.checkpoint));
+                    }
                     if let Some(before) = exact_before {
                         // Exact boundary: only the full pages below it are
                         // required (the residual tail has no page), so the
                         // gap-free resident prefix must reach the page floor.
-                        let required = boundary - boundary % PAGE_TOKENS as u64;
                         if boundary < before
                             && required <= contiguous_resident_tokens
                             && exact.map_or(true, |e| boundary > e.boundary)
@@ -708,6 +852,7 @@ impl PrefixIndex {
             exhausted_query: query_pos >= tokens.len(),
             pages,
             exact,
+            deepest_resumable_checkpoint,
         }
     }
 
@@ -988,6 +1133,8 @@ impl PrefixIndex {
         }
         self.total_nodes = 0;
         self.retained_bytes = 0;
+        self.soft_pages.clear();
+        self.soft_checkpoints.clear();
         released
     }
 
@@ -1005,14 +1152,24 @@ impl PrefixIndex {
         nid: NodeId,
         pool: &mut PagePool,
         evicted_phys: &mut Vec<u32>,
+        allow_protected: bool,
     ) -> Option<(usize, Option<(NodeId, u64)>)> {
-        let tree = self.trees.get_mut(domain)?;
-        let node = tree.nodes.get(&nid)?;
-        if nid == tree.root || !node.is_leaf_node() || node.pin_count != 0 {
+        let (parent_id, first_token, protected) = {
+            let tree = self.trees.get(domain)?;
+            let node = tree.nodes.get(&nid)?;
+            if nid == tree.root || !node.is_leaf_node() || node.pin_count != 0 {
+                return None;
+            }
+            (
+                node.parent,
+                node.edge_tokens.first().copied(),
+                self.leaf_is_protected(node),
+            )
+        };
+        if protected && !allow_protected {
             return None;
         }
-        let parent_id = node.parent;
-        let first_token = node.edge_tokens.first().copied();
+        let tree = self.trees.get_mut(domain)?;
 
         // Unlink from the parent via the stored back-pointer.
         if let (Some(pid), Some(ft)) = (parent_id, first_token) {
@@ -1059,6 +1216,11 @@ impl PrefixIndex {
     /// Evict oldest unpinned leaves, releasing up to `max_bytes` of device
     /// memory (spec §4.4 C4).
     ///
+    /// Unreferenced leaves go first; leaves on a live session's cached
+    /// prefix are evicted only when that pass cannot meet the target. A
+    /// protected leaf is soft protection, not a pin: real pressure still
+    /// reclaims it.
+    ///
     /// Leaf-first, oldest first (by insert sequence). Removes lookup
     /// visibility **before** releasing cache refs via
     /// `PagePool::release_cache_ref`, and queues evicted checkpoint ids for
@@ -1069,6 +1231,28 @@ impl PrefixIndex {
     ///
     /// Returns the physical page indices that were evicted.
     pub fn evict_unpinned_leaves(&mut self, pool: &mut PagePool, max_bytes: usize) -> Vec<u32> {
+        let (mut evicted, freed) = self.evict_leaves_inner(pool, max_bytes, false);
+        if freed < max_bytes {
+            let (more, _) = self.evict_leaves_inner(pool, max_bytes - freed, true);
+            evicted.extend(more);
+        }
+        evicted
+    }
+
+    /// Evict only unreferenced leaves. The idle reclaim uses this: a live
+    /// session's cached pages survive until TTL/close or real pressure.
+    pub fn evict_unprotected_leaves(&mut self, pool: &mut PagePool, max_bytes: usize) -> Vec<u32> {
+        self.evict_leaves_inner(pool, max_bytes, false).0
+    }
+
+    /// Shared leaf-first pass. `allow_protected` decides whether leaves on a
+    /// live session's prefix are eligible for this pass.
+    fn evict_leaves_inner(
+        &mut self,
+        pool: &mut PagePool,
+        max_bytes: usize,
+        allow_protected: bool,
+    ) -> (Vec<u32>, usize) {
         let mut evicted_phys: Vec<u32> = Vec::new();
         let mut bytes_freed: usize = 0;
 
@@ -1091,9 +1275,11 @@ impl PrefixIndex {
             let (domain, nid, _) = candidates[cursor].clone();
             cursor += 1;
 
-            // Re-checks leaf/pin conditions (may have changed).
-            if let Some((freed, parent)) = self.evict_leaf(&domain, nid, pool, &mut evicted_phys) {
-                bytes_freed += freed;
+            // Re-checks leaf/pin/protection conditions (may have changed).
+            if let Some((freed, parent)) =
+                self.evict_leaf(&domain, nid, pool, &mut evicted_phys, allow_protected)
+            {
+                bytes_freed = bytes_freed.saturating_add(freed);
                 // Re-evaluate the parent in the same pass so eviction can
                 // collapse chains instead of stopping one level short.
                 if let Some((pid, seq)) = parent {
@@ -1102,19 +1288,35 @@ impl PrefixIndex {
             }
         }
 
-        evicted_phys
+        (evicted_phys, bytes_freed)
     }
 
-    /// Evict exactly one leaf: the unpinned leaf (any domain, including a
-    /// metadata-only leaf) with the smallest insert sequence. Same
+    /// Evict exactly one leaf: the unprotected unpinned leaf with the
+    /// smallest insert sequence, else the oldest protected one. Same
     /// visibility/retirement/release ordering as
     /// [`evict_unpinned_leaves`](Self::evict_unpinned_leaves). Returns
     /// `false` when no unpinned leaf exists.
     pub fn evict_oldest_unpinned_leaf(&mut self, pool: &mut PagePool) -> bool {
+        let best = self
+            .oldest_leaf_candidate(false)
+            .or_else(|| self.oldest_leaf_candidate(true));
+        let Some((domain, nid, _)) = best else {
+            return false;
+        };
+        let mut evicted_phys = Vec::new();
+        self.evict_leaf(&domain, nid, pool, &mut evicted_phys, true)
+            .is_some()
+    }
+
+    /// The oldest evictable leaf, optionally restricted to unprotected ones.
+    fn oldest_leaf_candidate(&self, allow_protected: bool) -> Option<(CacheDomain, NodeId, u64)> {
         let mut best: Option<(CacheDomain, NodeId, u64)> = None;
         for (domain, tree) in &self.trees {
             for (nid, node) in &tree.nodes {
                 if *nid == tree.root || !node.is_leaf_node() || node.pin_count != 0 {
+                    continue;
+                }
+                if !allow_protected && self.leaf_is_protected(node) {
                     continue;
                 }
                 let older = match &best {
@@ -1126,12 +1328,7 @@ impl PrefixIndex {
                 }
             }
         }
-        let Some((domain, nid, _)) = best else {
-            return false;
-        };
-        let mut evicted_phys = Vec::new();
-        self.evict_leaf(&domain, nid, pool, &mut evicted_phys)
-            .is_some()
+        best
     }
 
     /// Try to evict enough nodes to fit `needed` new nodes.
@@ -4101,6 +4298,132 @@ mod tests {
         index.release_pin(&domain, pin.pin);
         assert!(index.evict_oldest_unpinned_leaf(&mut pool));
         assert_eq!(index.take_retired_checkpoints(), vec![CheckpointId(2)]);
+    }
+
+    #[test]
+    fn session_protection_keeps_a_live_prefix_and_evicts_it_later() {
+        let mut pool = exact_pool();
+        let mut index = PrefixIndex::new(1 << 10);
+        let domain = sample_domain(1);
+        let live = make_tokens(256);
+        let other = make_tokens_from(5000, 256);
+        publish_exact(&mut index, &mut pool, &domain, &live, 1).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &other, 2).unwrap();
+
+        let (pages, checkpoints) = index.protection_for(&domain, &[&live], &pool);
+        assert_eq!(pages.len(), 2, "two published pages on the live path");
+        assert!(checkpoints.contains(&CheckpointId(1)));
+        index.set_soft_protection(pages, checkpoints);
+
+        // Idle reclaim: only the unreferenced prefix goes.
+        let evicted = index.evict_unprotected_leaves(&mut pool, usize::MAX);
+        assert_eq!(evicted.len(), 2);
+        let hit = index
+            .lookup_checkpoint(&domain, &live, 300, &pool)
+            .expect("live prefix survives the idle pass");
+        index.release_pin(&domain, hit.pin);
+        assert!(index
+            .lookup_checkpoint(&domain, &other, 300, &pool)
+            .is_err());
+        assert_eq!(index.checkpoint_count(), 1);
+
+        // Real pressure: the protected prefix is reclaimed last, not pinned.
+        assert_eq!(index.evict_unpinned_leaves(&mut pool, usize::MAX).len(), 2);
+        assert!(index.lookup_checkpoint(&domain, &live, 300, &pool).is_err());
+    }
+
+    #[test]
+    fn protection_for_protects_only_deepest_resumable_checkpoint() {
+        let mut pool = exact_pool();
+        let mut index = PrefixIndex::new(1 << 10);
+        let domain = sample_domain(1);
+        let tokens = make_tokens(512);
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..128], 1).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..256], 2).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..384], 3).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..512], 4).unwrap();
+
+        let (pages, checkpoints) = index.protection_for(&domain, &[&tokens[..512]], &pool);
+        assert_eq!(pages.len(), 4, "all four resident pages remain protected");
+        assert_eq!(
+            checkpoints.len(),
+            1,
+            "superseded ancestor checkpoints must not be protected"
+        );
+        assert!(checkpoints.contains(&CheckpointId(4)));
+        assert!(!checkpoints.contains(&CheckpointId(1)));
+        assert!(!checkpoints.contains(&CheckpointId(2)));
+        assert!(!checkpoints.contains(&CheckpointId(3)));
+    }
+
+    #[test]
+    fn protection_for_shared_prefix_protects_each_sessions_tip_only() {
+        let mut pool = exact_pool();
+        let mut index = PrefixIndex::new(1 << 10);
+        let domain = sample_domain(1);
+        let tokens = make_tokens(512);
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..128], 1).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..256], 2).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..384], 3).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..512], 4).unwrap();
+
+        let (pages, checkpoints) =
+            index.protection_for(&domain, &[&tokens[..256], &tokens[..512]], &pool);
+        assert_eq!(pages.len(), 4);
+        assert_eq!(checkpoints.len(), 2);
+        assert!(checkpoints.contains(&CheckpointId(2)));
+        assert!(checkpoints.contains(&CheckpointId(4)));
+        assert!(!checkpoints.contains(&CheckpointId(1)));
+        assert!(!checkpoints.contains(&CheckpointId(3)));
+    }
+
+    #[test]
+    fn protection_for_falls_back_to_deepest_resumable_checkpoint_on_page_gap() {
+        let mut pool = exact_pool();
+        let mut index = PrefixIndex::new(1 << 10);
+        let domain = sample_domain(1);
+        let tokens = make_tokens(512);
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..128], 1).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..256], 2).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..384], 3).unwrap();
+        let (res, handles) = publish_exact_with(&mut index, &mut pool, &domain, &tokens[..512], 4);
+        res.unwrap();
+        assert_eq!(handles.len(), 4);
+
+        // Drop page 3 (384..512) so 512 is no longer resumable, while 384 still is.
+        index.test_drop_page_ref(&mut pool, &domain, handles[3].handle.phys);
+        pool.drain_completed();
+
+        let (pages, checkpoints) = index.protection_for(&domain, &[&tokens[..512]], &pool);
+        assert_eq!(pages.len(), 3);
+        assert_eq!(checkpoints.len(), 1);
+        assert!(checkpoints.contains(&CheckpointId(3)));
+        assert!(!checkpoints.contains(&CheckpointId(4)));
+        assert!(!checkpoints.contains(&CheckpointId(1)));
+        assert!(!checkpoints.contains(&CheckpointId(2)));
+    }
+
+    #[test]
+    fn protection_for_live_falls_back_when_tip_checkpoint_was_evicted_from_pool() {
+        let mut pool = exact_pool();
+        let mut index = PrefixIndex::new(1 << 10);
+        let domain = sample_domain(1);
+        let tokens = make_tokens(512);
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..128], 1).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..256], 2).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..384], 3).unwrap();
+        publish_exact(&mut index, &mut pool, &domain, &tokens[..512], 4).unwrap();
+
+        let (pages, checkpoints) =
+            index.protection_for_live(&domain, &[&tokens[..512]], &pool, |id| {
+                id != CheckpointId(4)
+            });
+        assert_eq!(pages.len(), 4);
+        assert_eq!(checkpoints.len(), 1);
+        assert!(checkpoints.contains(&CheckpointId(3)));
+        assert!(!checkpoints.contains(&CheckpointId(4)));
+        assert!(!checkpoints.contains(&CheckpointId(1)));
+        assert!(!checkpoints.contains(&CheckpointId(2)));
     }
 
     #[test]

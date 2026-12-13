@@ -20,9 +20,6 @@
 use crate::ar::*;
 use crate::common::*;
 use hipfire_arch_deepseek4 as deepseek4;
-use hipfire_arch_lfm2moe as lfm2moe;
-use hipfire_arch_lfm2moe::batch::Lfm2DecodeBatchState;
-use hipfire_arch_lfm2moe::forward_batch::forward_decode_batch_lfm;
 use hipfire_arch_qwen35::qwen35;
 use hipfire_engine::emit::*;
 use hipfire_engine::prompt::{batch_render_prompt_tokens, qwen_jinja_reasoning};
@@ -43,14 +40,14 @@ use std::io::Write;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
-struct BatchTerminalCleanup {
+pub(crate) struct BatchTerminalCleanup {
     id: String,
     attempt_id: u64,
     admission: Option<BatchGeneration>,
 }
 
 impl BatchTerminalCleanup {
-    fn new(key: &AttemptKey, admission: Option<BatchGeneration>) -> Self {
+    pub(crate) fn new(key: &AttemptKey, admission: Option<BatchGeneration>) -> Self {
         Self {
             id: key.id.clone(),
             attempt_id: key.attempt_id,
@@ -68,8 +65,9 @@ impl Drop for BatchTerminalCleanup {
 }
 
 /// Emit one correlated terminal error for a request that was already
-/// announced on the batch plane, then retire only that admission generation.
-fn emit_batch_admission_error(
+/// announced on the batch plane. Retire only that admission generation
+/// before the first byte, so the reader accepts a same-key retry at once.
+pub fn emit_batch_admission_error(
     stdout: &mut impl Write,
     id: &str,
     attempt_id: u64,
@@ -79,13 +77,73 @@ fn emit_batch_admission_error(
     retryable: bool,
     rolled_back: bool,
 ) {
-    {
-        let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
-        emit_active_attempt_error(stdout, Some(id), message, class, retryable, rolled_back);
-        let _ = stdout.flush();
-    }
-    batch_clear_terminal_at_generation(id, attempt_id, admission);
+    let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
+    publish_terminal(
+        stdout,
+        || batch_clear_terminal_at_generation(id, attempt_id, admission),
+        |mut out| {
+            emit_active_attempt_error(&mut out, Some(id), message, class, retryable, rolled_back);
+            let _ = out.flush();
+        },
+    );
 }
+
+/// The route emitter claims and stages the terminal before its first write.
+/// Retire the admission at that boundary so the reader can accept a retry.
+pub fn publish_terminal(
+    stdout: &mut dyn Write,
+    retire: impl FnOnce() -> bool,
+    emit: impl FnOnce(&mut dyn Write),
+) {
+    struct TerminalOutput<'a, F> {
+        stdout: &'a mut dyn Write,
+        retire: Option<F>,
+    }
+
+    impl<F: FnOnce() -> bool> Write for TerminalOutput<'_, F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.retire.take().is_some_and(|retire| !retire()) {
+                return Err(std::io::Error::other("terminal owner changed"));
+            }
+            self.stdout.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.stdout.flush()
+        }
+    }
+
+    let mut output = TerminalOutput {
+        stdout,
+        retire: Some(retire),
+    };
+    emit(&mut output);
+    // Keep generation-checked cleanup even if the emitter rejects the claim.
+    if let Some(retire) = output.retire {
+        retire();
+    }
+}
+
+/// Cancel an aborted inbox arrival before it is queued. Retire its admission
+/// at the first terminal byte, so the reader accepts a same-key retry at once.
+pub fn publish_inbox_cancel(
+    stdout: &mut dyn Write,
+    route: GenerationRoute,
+    id: &str,
+    attempt_id: u64,
+    admission: BatchGeneration,
+) {
+    let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
+    crate::ar::emit_generation_start(route, stdout, id, false);
+    publish_terminal(
+        stdout,
+        || batch_clear_terminal_at_generation(id, attempt_id, admission),
+        |out| {
+            crate::ar::emit_generation_cancel(route, out, id, 0);
+        },
+    );
+}
+
 /// Retire one lane whose GPU reset failed before the lane is freed for reuse.
 /// Emits a visible fail-closed error (`rolled_back=false`, never retried)
 /// through the landed AttemptKey claim, then frees the scheduler lane for
@@ -93,7 +151,7 @@ fn emit_batch_admission_error(
 /// one dirty lane cannot be silently reused while its peers keep serving;
 /// EP batch state additionally poisons the GPU lane internally on reset
 /// failure, ordinary lanes escalate on next touch when the device is bad.
-fn retire_lane_after_reset_failure(
+pub(crate) fn retire_lane_after_reset_failure(
     sched: &mut ContinuousBatchScheduler,
     stdout: &mut impl Write,
     key: &AttemptKey,
@@ -119,30 +177,6 @@ fn retire_lane_after_reset_failure(
         let _ = stdout.flush();
     }
     let _ = sched.abort_lane(lane_idx, key, admission);
-}
-/// Emit the assignment-time LFM capacity failure. The caller must hold the
-/// exact `BatchAttemptScope`; the route adapter claims the terminal and releases
-/// the matching LFM-AR start latch before the scheduler retires the lane.
-fn emit_lfm_assignment_capacity_error(
-    stdout: &mut impl Write,
-    key: &AttemptKey,
-    prompt_len: usize,
-    max_tokens: usize,
-    capacity: usize,
-) {
-    crate::ar::emit_generation_error(
-        crate::ar::GenerationRoute::LfmAr,
-        stdout,
-        Some(&key.id),
-        &format!(
-            "prompt exceeds context capacity: prompt={} + max_tokens={} > capacity={}",
-            prompt_len, max_tokens, capacity
-        ),
-        "context_length",
-        false,
-        false,
-    );
-    let _ = stdout.flush();
 }
 
 /// Release one request's batch route/start latch and capture the exact
@@ -204,10 +238,12 @@ pub(crate) fn handoff_started_in_think(
     ))
 }
 
-/// Handoff a think-open request encountered before it receives a batch lane.
+/// Hand a request to the singleton before it receives a batch lane: a
+/// think-open prompt, or (lane families) one whose `prompt + max_tokens` does
+/// not fit a lane.
 /// There is no GPU lane to reset, but ownership still transfers through the
 /// same explicit internal message and exact admission cleanup.
-fn handoff_admitted_started_in_think(
+pub(crate) fn handoff_admitted_started_in_think(
     id: &str,
     attempt_id: u64,
     admission: BatchGeneration,
@@ -217,39 +253,6 @@ fn handoff_admitted_started_in_think(
     let key = AttemptKey::new(id, attempt_id);
     let transfer = take_singleton_handoff(&key, admission, route)?;
     Ok(daemon_singleton_with_admission(original_msg, transfer))
-}
-
-/// Cancellable LFM prefill helper. Attempts to use the arch's
-/// `prefill_lane_cancellable` when present; otherwise falls back to the
-/// standard `prefill_lane` with post-prefill abort handling. The closure is
-/// checked before GPU work and the caller re-checks after, ensuring an
-/// aborted lane never samples and only that lane is reset.
-pub fn lfm_prefill_cancellable_or_fallback<F>(
-    batch_state: &mut lfm2moe::batch::Lfm2DecodeBatchState,
-    gpu: &mut rdna_compute::Gpu,
-    weights: &lfm2moe::Lfm2MoeWeights,
-    cfg: &lfm2moe::config::Lfm2MoeConfig,
-    lane: usize,
-    tokens: &[u32],
-    check_abort: &F,
-) -> hip_bridge::HipResult<bool>
-where
-    F: Fn() -> bool,
-{
-    if check_abort() {
-        return Ok(false);
-    }
-    // If the arch exposes a true cancellable variant, try to call it via
-    // dynamic dispatch. We cannot statically know its existence, so we
-    // attempt to downcast via a helper trait that the arch may implement.
-    // For now, call the standard prefill and treat post-abort as cancellation.
-    // This satisfies "no first sample" and "reset only lane" while remaining
-    // bounded to the prefill pass (the arch's cancellable will tighten to token boundary when it lands).
-    batch_state.prefill_lane(gpu, weights, cfg, lane, tokens)?;
-    if check_abort() {
-        return Ok(false);
-    }
-    Ok(true)
 }
 
 /// Whether a generate message carries a `min_tokens` above zero, or a value
@@ -264,7 +267,7 @@ fn request_sets_min_tokens(msg: &serde_json::Value) -> bool {
 /// The batching serve modes that cannot hold EOS and stops inactive below
 /// `min_tokens`: Flash-Next fn-lanes (single card and EP) can, everything else
 /// that batches (Qwen3.5 fixed-lane / VMM / EP continuous batch, dense LFM,
-/// pipeline-parallel Qwen4 lanes) cannot. Rerouting such a request to the
+/// Muse Glimmer lanes, pipeline-parallel Qwen4 lanes) cannot. Rerouting such a request to the
 /// singleton would silently serialize a batched serve, so it is refused.
 ///
 /// `batching`: the server runs a continuous-batch scheduler (batch size above
@@ -343,60 +346,7 @@ pub fn is_batch_request_eligible(
     let caps = hipfire_loader::carrier_for(m.arch_id)
         .map(|c| c.caps())
         .unwrap_or_default();
-    // For route check we need temp etc to compute GenerationRoute; use resolved sampling temp
-    let sampling = resolve_batch_sampling(msg, m);
-    let user_explicit = [
-        "top_p",
-        "top_k",
-        "min_p",
-        "repeat_penalty",
-        "presence_penalty",
-        "frequency_penalty",
-    ]
-    .iter()
-    .any(|k| msg.get(*k).is_some());
-    let ngram_can_sample = m
-        .speculator
-        .as_ref()
-        .map(|s| !s.requires_greedy())
-        .unwrap_or(false);
-    let supports_temp_verify = m
-        .speculator
-        .as_ref()
-        .is_some_and(|s| s.supports_temp_verify());
-    let supports_chain_nucleus_verify = m
-        .speculator
-        .as_ref()
-        .is_some_and(|s| s.supports_chain_nucleus_verify());
-    let route_inputs = GenerationRouteInputs {
-        arch_id: m.arch_id,
-        ep: m.ep.is_some(),
-        dense_tp: matches!(
-            m.ep.as_ref().map(|e| &e.inner),
-            Some(hipfire_loader::EpArch::Qwen35DenseTp { .. })
-        ),
-        pp: m.pp,
-        has_speculator: has_spec,
-        speculator_is_mtp: m.speculator.as_ref().is_some_and(|s| s.name() == "mtp"),
-        speculator_is_dflash2: m.speculator.as_ref().is_some_and(|s| s.name() == "dflash2"),
-        speculator_supports_penalties: m
-            .speculator
-            .as_ref()
-            .is_some_and(|s| s.supports_penalties()),
-        deepseek4_spec_requested: false,
-        ngram_can_sample,
-        temp: sampling.temp,
-        user_explicit_sampling: user_explicit,
-        min_p: sampling.min_p,
-        nonneutral_penalties: sampling.repeat_penalty != 1.0
-            || sampling.presence_penalty != 0.0
-            || sampling.frequency_penalty != 0.0,
-        force_ar_chat: false,
-        supports_temp_verify,
-        supports_chain_nucleus_verify,
-        kv_adaptive: has_adaptive,
-    };
-    let route = select_generation_route(&route_inputs);
+    let route = batch_generation_route(msg, m, m.speculator.as_deref());
     if caps.supports_continuous_batch {
         // Qwen4 continuous batching is the fn-lanes route only; the fixed
         // Qwen35 lanes must never take a Qwen4Bundle.
@@ -416,22 +366,13 @@ pub fn is_batch_request_eligible(
             {
                 return false;
             }
-        } else if let Some(bundle) = m.state.as_ref().and_then(|s| {
-            (s.as_ref() as &dyn Any).downcast_ref::<hipfire_arch_lfm2moe::Lfm2MoeBundle>()
-        }) {
-            if route != GenerationRoute::LfmAr {
-                return false;
-            }
-            if bundle.lfm2_decode_batch.is_none() {
-                return false;
-            }
-            if !bundle.config.is_dense() {
-                return false;
-            }
-            if lfm2moe::batch_weight_formats_supported(&bundle.weights).is_err() {
-                return false;
-            }
+        } else if m.lfm2moe().is_some() {
+            // LFM2 has no batch path (`continuous_batch_route(11)` is None).
             return false;
+        } else if let Some(bundle) = m.muse_glimmer() {
+            if route != GenerationRoute::GlimmerAr || bundle.lanes.is_none() {
+                return false;
+            }
         }
     } else {
         return false;
@@ -468,6 +409,68 @@ pub fn is_batch_request_eligible(
     true
 }
 
+/// The generation route a batched request would take as a singleton
+/// ([`select_generation_route`] over [`batch_route_inputs`]).
+pub(crate) fn batch_generation_route(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
+) -> GenerationRoute {
+    select_generation_route(&batch_route_inputs(msg, m, drafter))
+}
+
+/// The route inputs of a batched request (its resolved sampling) with
+/// `drafter` as the load's speculator (passed explicitly: a speculative
+/// request on the engine holds the load's drafter while it runs).
+pub(crate) fn batch_route_inputs(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
+) -> GenerationRouteInputs {
+    let sampling = resolve_batch_sampling(msg, m);
+    let user_explicit = [
+        "top_p",
+        "top_k",
+        "min_p",
+        "repeat_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+    ]
+    .iter()
+    .any(|k| msg.get(*k).is_some());
+    let ngram_can_sample = drafter.map(|s| !s.requires_greedy()).unwrap_or(false);
+    let supports_temp_verify = drafter.is_some_and(|s| s.supports_temp_verify());
+    let supports_chain_nucleus_verify = drafter.is_some_and(|s| s.supports_chain_nucleus_verify());
+    GenerationRouteInputs {
+        arch_id: m.arch_id,
+        ep: m.ep.is_some(),
+        dense_tp: matches!(
+            m.ep.as_ref().map(|e| &e.inner),
+            Some(hipfire_loader::EpArch::Qwen35DenseTp { .. })
+        ),
+        pp: m.pp,
+        has_speculator: drafter.is_some(),
+        speculator_is_mtp: drafter.is_some_and(|s| s.name() == "mtp"),
+        speculator_is_dflash2: drafter.is_some_and(|s| s.name() == "dflash2"),
+        speculator_supports_penalties: drafter.is_some_and(|s| s.supports_penalties()),
+        deepseek4_spec_requested: false,
+        ngram_can_sample,
+        temp: sampling.temp,
+        user_explicit_sampling: user_explicit,
+        min_p: sampling.min_p,
+        nonneutral_penalties: sampling.repeat_penalty != 1.0
+            || sampling.presence_penalty != 0.0
+            || sampling.frequency_penalty != 0.0,
+        force_ar_chat: hipfire_config::developer_var("HIPFIRE_DFLASH_CHAT")
+            .ok()
+            .as_deref()
+            == Some("0"),
+        supports_temp_verify,
+        supports_chain_nucleus_verify,
+        kv_adaptive: m.kv_adaptive.is_some(),
+    }
+}
+
 /// Batch eligibility predicate shape shared by the Qwen continuous-batch
 /// drivers (fixed-lane and VMM).
 pub(crate) type QwenBatchEligibility = fn(&serde_json::Value, &LoadedModel, usize, bool) -> bool;
@@ -486,7 +489,7 @@ pub(crate) fn drain_qwen_batch_inbox(
     tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
     chat_template: Option<&String>,
     route: GenerationRoute,
-    stdout: &mut std::io::Stdout,
+    stdout: &mut impl Write,
     inbox: &mut DaemonInbox,
     // `true` (VMM route): the caller emits `gen_start` itself once it
     // decides batch vs singleton, so a lonely arrival can still take the
@@ -567,12 +570,9 @@ pub(crate) fn drain_qwen_batch_inbox(
                         barrier = Some(daemon_regular_with_admission(json, None));
                         break;
                     };
+                    hipfire_runtime::semantic::begin_fallback(&id, attempt_id);
                     if batch_check_abort(&id, attempt_id, admission) {
-                        let _scope =
-                            BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);
-                        crate::ar::emit_generation_start(route, stdout, &id, false);
-                        crate::ar::emit_generation_cancel(route, stdout, &id, 0);
-                        batch_clear_terminal_at_generation(&id, attempt_id, admission);
+                        publish_inbox_cancel(stdout, route, &id, attempt_id, admission);
                         continue;
                     }
                     if !eligible(
@@ -652,10 +652,16 @@ pub(crate) fn drain_qwen_batch_inbox(
                     let thinking_enabled = json.get("thinking_enabled").and_then(|v| v.as_bool());
                     let (batch_enable_thinking, batch_reasoning_effort) =
                         qwen_jinja_reasoning(thinking_enabled, raw_effort, max_think);
-                    // Qwen4Ar: the lane driver renders the exact qwen4 prompt
-                    // at assignment (its own template/think handling), so the
-                    // shared qwen35 render must neither run nor reject here.
-                    let rendered = if route == GenerationRoute::Qwen4Ar {
+                    // Qwen4Ar / Gemma4Ar / InklingAr: the engine driver renders the exact
+                    // prompt at assignment (its own template/think handling),
+                    // so the shared qwen35 render must neither run nor reject.
+                    let renders_at_assignment = matches!(
+                        route,
+                        GenerationRoute::Qwen4Ar
+                            | GenerationRoute::Gemma4Ar
+                            | GenerationRoute::InklingAr
+                    );
+                    let rendered = if renders_at_assignment {
                         Ok((Vec::new(), false))
                     } else {
                         batch_render_prompt_tokens(
@@ -700,9 +706,9 @@ pub(crate) fn drain_qwen_batch_inbox(
                         barrier = Some(handoff);
                         break;
                     }
-                    // Qwen4Ar defers rendering to the lane driver, so the
-                    // prompt-length gate runs there (before store admit).
-                    if route != GenerationRoute::Qwen4Ar
+                    // The driver that renders at assignment also runs the
+                    // prompt-length gate (before store admit).
+                    if !renders_at_assignment
                         && (prompt_tokens.is_empty() || prompt_tokens.len() >= sched.lane_capacity)
                     {
                         emit_batch_admission_error(
@@ -1376,6 +1382,7 @@ pub fn drive_qwen_continuous_batch(
                     metrics.prefill_ms,
                     metrics.prefill_tok_s,
                     metrics.decode_tok_s,
+                    metrics.decode_ms,
                     metrics.ttft_ms,
                     0,
                 );
@@ -1426,8 +1433,8 @@ pub fn drive_qwen_continuous_batch(
         }
         // Install AwaitingClient/Ready BEFORE publishing commit_ready; rollback if publish fails.
         for (idx, key, admission, pending_done) in to_await {
-            let mut envelope = pending_done.clone();
-            envelope["type"] = serde_json::json!("commit_ready");
+            let envelope =
+                commit_ready_envelope(&pending_done).unwrap_or_else(|| pending_done.clone());
             let marked = sched.mark_awaiting_commit(idx, pending_done.clone());
             if !marked {
                 eprintln!(
@@ -2039,15 +2046,15 @@ fn vmm_lane_engines(
 
 /// Whether the singleton's speculator would run a `prompt_len`-token
 /// request speculatively: prompt + fitted budget + one draft block within
-/// its context capacity (qwen.rs `spec_ctx_request_fits`; otherwise the
-/// singleton itself decodes AR).
+/// its context capacity, never past the admitted context (qwen.rs
+/// `generate_dflash`; otherwise the singleton itself decodes AR).
 fn singleton_spec_fits(m: &LoadedModel, prompt_len: usize, max_tokens: usize) -> bool {
     m.speculator.as_ref().is_some_and(|sp| {
         crate::common::spec_ctx_request_fits(
             prompt_len,
             crate::common::fit_max_tokens(max_tokens, prompt_len, m.physical_cap),
             sp.block_size(),
-            sp.ctx_capacity(),
+            sp.ctx_capacity().min(m.physical_cap),
         )
     })
 }
@@ -2811,8 +2818,7 @@ fn vmm_publish_commit_ready(
     admission: BatchGeneration,
     pending_done: serde_json::Value,
 ) -> bool {
-    let mut envelope = pending_done.clone();
-    envelope["type"] = serde_json::json!("commit_ready");
+    let envelope = commit_ready_envelope(&pending_done).unwrap_or_else(|| pending_done.clone());
     if !sched.mark_awaiting_commit(idx, pending_done) {
         eprintln!(
             "[batch][vmm] mark_awaiting_commit failed lane {idx} id={} — aborting lane",
@@ -2879,33 +2885,20 @@ pub fn is_vmm_batch_request_eligible(
     continuous_batch_size: usize,
     serve_continuous_batch: bool,
 ) -> bool {
+    if !serve_continuous_batch || continuous_batch_size <= 1 {
+        return false;
+    }
+    if let Some(route) = engine_lanes_route(m) {
+        return engine_lane_request_eligible(msg, m, route);
+    }
     let staged = qwen4_lanes_staged(m)
+        || engine_lanes_staged(m)
         || m.state.as_ref().is_some_and(|s| {
             (s.as_ref() as &dyn Any)
                 .downcast_ref::<hipfire_arch_qwen35::Qwen35Bundle>()
                 .is_some_and(|b| b.vmm_store.is_some())
         });
-    if !staged || !serve_continuous_batch || continuous_batch_size <= 1 {
-        return false;
-    }
-    let has_image = hipfire_engine::prompt::wire_has_image(msg);
-    let has_tools = msg
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
-    let jinja = m.chat_template.is_some();
-    let shape_ok = if jinja {
-        batch_messages_are_text_chat(msg)
-    } else {
-        batch_messages_are_single_user(msg)
-    };
-    let stop_ok = hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop")).is_ok();
-    // Token logprob envelopes are emitted by the singleton sampler only.
-    let logprobs = msg
-        .get("logprobs")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !shape_ok || has_tools || has_image || !stop_ok || logprobs {
+    if !staged || !lane_request_shape_ok(msg, m, false) {
         return false;
     }
     // Flash-Next fn-lanes hold EOS and stops inactive below `min_tokens` (the
@@ -2915,16 +2908,18 @@ pub fn is_vmm_batch_request_eligible(
     if m.qwen4().is_none() && request_sets_min_tokens(msg) {
         return false;
     }
-    if m.kv_adaptive.is_some() {
-        return false;
-    }
     if !lane_batch_topology_supported(qwen4_lanes_staged(m), m.pp, m.ep.is_some()) {
         return false;
     }
-    if msg.get("budget_alert_at_tok").is_some() || msg.get("budget_alert_text").is_some() {
-        return false;
-    }
     let sampling = resolve_batch_sampling(msg, m);
+    // Gemma 4 lanes take sampled requests only when the store is sampled
+    // (`serve.batch_sampled`); the singleton route refuses stop sequences
+    // and min_tokens, so do they.
+    if let Some(sampled) = m.gemma4().and_then(|b| b.engine_lanes_sampled()) {
+        return (sampling.temp <= 0.0 || sampled)
+            && hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop"))
+                .is_ok_and(|stop| stop.is_empty());
+    }
     if m.qwen4().is_some() {
         let store_sampled = m
             .qwen4()
@@ -2935,11 +2930,104 @@ pub fn is_vmm_batch_request_eligible(
     sampling.temp <= 0.0 || vmm_sampled_lane(msg, m, &sampling).is_some()
 }
 
+/// The request checks every lane route shares: a text chat without tools,
+/// images, logprobs, budget alerts or an invalid stop, on a load without
+/// adaptive KV.
+fn lane_request_shape_ok(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    multi_turn_without_jinja: bool,
+) -> bool {
+    let has_image = hipfire_engine::prompt::wire_has_image(msg);
+    let has_tools = msg
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let jinja = m.chat_template.is_some();
+    let shape_ok = if jinja || multi_turn_without_jinja {
+        batch_messages_are_text_chat(msg)
+    } else {
+        batch_messages_are_single_user(msg)
+    };
+    let stop_ok = hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop")).is_ok();
+    // Token logprob envelopes are emitted by the singleton sampler only.
+    let logprobs = msg
+        .get("logprobs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    shape_ok
+        && !has_tools
+        && !has_image
+        && stop_ok
+        && !logprobs
+        && m.kv_adaptive.is_none()
+        && msg.get("budget_alert_at_tok").is_none()
+        && msg.get("budget_alert_text").is_none()
+}
+
+/// [`is_vmm_batch_request_eligible`] on the engine's lanes
+/// ([`engine_lanes_route`]): the model's lane facts come through
+/// `ArchModel`, so an engine arrival reaches no bundle downcast. Gemma 4
+/// lanes refuse `min_tokens` and stop sequences, as its singleton route
+/// does, and take sampled requests only when the lanes are sampled; Qwen4
+/// lanes admit as [`qwen4_lane_sampling_admits`].
+fn engine_lane_request_eligible(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    route: GenerationRoute,
+) -> bool {
+    let Some(sampled) = m.state.as_deref().and_then(|s| s.engine_lanes_sampled()) else {
+        return false;
+    };
+    let qwen4 = route == GenerationRoute::Qwen4Ar;
+    let multi_turn_no_jinja = matches!(
+        route,
+        GenerationRoute::DotsOcr | GenerationRoute::LlamaAr | GenerationRoute::Qwen2Ar
+    );
+    if !lane_request_shape_ok(msg, m, multi_turn_no_jinja)
+        || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
+    {
+        return false;
+    }
+    let sampling = resolve_batch_sampling(msg, m);
+    if qwen4 {
+        return qwen4_lane_sampling_admits(msg, &sampling, sampled);
+    }
+    engine_lane_policy_admits(route, msg, sampling.temp, sampled)
+}
+
+/// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for
+/// non-Qwen4 engine-lane families (`LlamaAr`, `Qwen2Ar`, `DotsOcr`, `Gemma4Ar`,
+/// `InklingAr`).
+fn engine_lane_policy_admits(
+    route: GenerationRoute,
+    msg: &serde_json::Value,
+    temp: f32,
+    sampled: bool,
+) -> bool {
+    if route == GenerationRoute::LlamaAr {
+        return temp <= 0.0 || sampled;
+    }
+    !request_sets_min_tokens(msg)
+        && (temp <= 0.0 || sampled)
+        && hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop"))
+            .is_ok_and(|stop| stop.is_empty())
+}
+
 /// Daemon: the VMM route serves this model (params parsed at load and
-/// `vmm_store` staged).
+/// `vmm_store` or engine lanes staged).
 pub fn vmm_route_active(vmm_batch: Option<VmmBatchParams>, m: &LoadedModel) -> bool {
     vmm_batch.is_some()
-        && (m.qwen35().is_some_and(|b| b.vmm_store.is_some()) || qwen4_lanes_staged(m))
+        && (m.qwen35().is_some_and(|b| b.vmm_store.is_some())
+            || qwen4_lanes_staged(m)
+            || engine_lanes_staged(m))
+}
+
+/// Any model whose engine lanes are staged via `ArchModel` (engine loop only).
+fn engine_lanes_staged(m: &LoadedModel) -> bool {
+    m.state
+        .as_deref()
+        .is_some_and(|s| s.engine_lanes_sampled().is_some())
 }
 
 /// A Qwen4 model whose AR lane store is staged (`Qwen4Bundle::stage_lanes`).
@@ -2965,21 +3053,10 @@ fn qwen4_lane_promotion_supported(topology: &str) -> bool {
 /// speculator too (native MTP lanes are first-class there: a one-lane MTP
 /// cohort is the singleton's step, 1.004x traced; the served EOS-on burst
 /// checkpoint on 5fab83b69a serialized every story C4 / C8 cell behind its
-/// first arrival); `HIPFIRE_QWEN4_EP_LONE_MTP_LANE=0` restores the MTP
-/// singleton there. PP with a speculator keeps the singleton route (a one-lane
+/// first arrival). PP with a speculator keeps the singleton route (a one-lane
 /// MTP cohort there is not measured).
 pub(crate) fn qwen4_lone_lane(topology: &str, has_speculator: bool) -> bool {
-    qwen4_lone_lane_with(topology, has_speculator, qwen4_ep_lone_mtp_lane_enabled())
-}
-
-/// `HIPFIRE_QWEN4_EP_LONE_MTP_LANE` (developer; default on, `0` off).
-fn qwen4_ep_lone_mtp_lane_enabled() -> bool {
-    hipfire_config::developer_bool("HIPFIRE_QWEN4_EP_LONE_MTP_LANE", true)
-}
-
-fn qwen4_lone_lane_with(topology: &str, has_speculator: bool, ep_mtp_lane: bool) -> bool {
-    !qwen4_lane_promotion_supported(topology)
-        && (!has_speculator || (ep_mtp_lane && topology == "ep"))
+    !qwen4_lane_promotion_supported(topology) && (!has_speculator || topology == "ep")
 }
 
 /// [`qwen4_lone_lane`] for the loaded model (requires a staged lane store).
@@ -3005,16 +3082,72 @@ pub(crate) fn qwen4_lone_lane_for_request(
 }
 
 /// [`qwen4_lone_lane_for_request`] for the loaded model and message
-/// (requires a staged lane store).
+/// (requires a staged lane store); every request the engine's scheduler
+/// serves ([`engine_lanes_route`]).
 fn qwen4_lone_request_takes_lane_for(msg: &serde_json::Value, m: &LoadedModel) -> bool {
+    engine_lanes_route(m).is_some()
+        || m.qwen4().is_some_and(|b| {
+            b.lanes().is_some()
+                && qwen4_lone_lane_for_request(
+                    b.lane_topology(),
+                    m.speculator.is_some(),
+                    request_sets_min_tokens(msg),
+                )
+        })
+}
+
+/// An eligible sampled AR request cannot import its sampler from a singleton:
+/// on single gfx1151 with a sampled lane store and no speculator, a lone
+/// request (`temp` > 0, resolved) enters a lane. Every condition is required.
+pub(crate) fn sampled_ar_lone_lane_admits(
+    gfx1151: bool,
+    has_speculator: bool,
+    topology: &str,
+    store_sampled: bool,
+    temp: f32,
+) -> bool {
+    gfx1151 && !has_speculator && topology == "single" && store_sampled && temp > 0.0
+}
+
+/// [`sampled_ar_lone_lane_admits`] for the loaded model and a request's
+/// resolved temperature.
+pub(crate) fn qwen4_sampled_ar_lone_lane(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    m: &LoadedModel,
+    temp: f32,
+) -> bool {
     m.qwen4().is_some_and(|b| {
-        b.lanes().is_some()
-            && qwen4_lone_lane_for_request(
-                b.lane_topology(),
-                m.speculator.is_some(),
-                request_sets_min_tokens(msg),
-            )
+        sampled_ar_lone_lane_admits(
+            caps.is_gfx1151(),
+            m.speculator.is_some(),
+            b.lane_topology(),
+            b.lanes().is_some_and(|s| s.sampled()),
+            temp,
+        )
     })
+}
+
+/// The route whose staged lanes the engine's N-request scheduler serves on
+/// this load (G12): the load's AR route, when the model staged engine lanes
+/// (Qwen4 single-card lanes; Gemma 4 lanes, staged only on the engine loop)
+/// and that route runs on the engine. A lone request enters it too: it
+/// decodes on the resident state, as the singleton does, until a peer
+/// arrives. Native-MTP lanes run the native MTP drafter's windows and Gemma 4
+/// lanes the EAGLE drafter's; DFlash2 requests verify on the resident state.
+pub fn engine_lanes_route(m: &LoadedModel) -> Option<GenerationRoute> {
+    engine_lanes_route_with(m, crate::engine::runs_on_engine)
+}
+
+fn engine_lanes_route_with(
+    m: &LoadedModel,
+    runs_on_engine: impl FnOnce(GenerationRoute) -> bool,
+) -> Option<GenerationRoute> {
+    if m.engine_lanes_declined {
+        return None;
+    }
+    m.state.as_deref()?.engine_lanes_sampled()?;
+    let route = batch_generation_route(&serde_json::Value::Null, m, None);
+    runs_on_engine(route).then_some(route)
 }
 
 /// Qwen4 lane admission: greedy requests, or sampled ones when the store is
@@ -3188,6 +3321,27 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
+    if let Some(exact) = m.state.as_deref().and_then(|s| s.engine_lanes_exact()) {
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&ack) else {
+            return ack;
+        };
+        v["continuous_batch_route"] = serde_json::json!("engine-lanes");
+        v["continuous_batch_history_capable"] = serde_json::json!(true);
+        v["continuous_batch_slots"] = serde_json::json!(slots);
+        v["continuous_batch_row_budget"] = serde_json::json!(row_budget);
+        v["continuous_batch_row_budget_requested"] = serde_json::json!(p.max_batch_tokens);
+        let exact = row_budget == 1 || exact;
+        v["continuous_batch_exact"] = serde_json::json!(exact);
+        v["continuous_batch_nonexact"] = serde_json::json!(!exact);
+        let windows = m
+            .state
+            .as_deref_mut()
+            .and_then(|s| s.mesh_family()?.mesh_lanes())
+            .is_some_and(|l| l.windows());
+        v["continuous_batch_spec"] = serde_json::json!(windows);
+        v["continuous_batch_spec_mode"] = serde_json::json!(if windows { "eagle" } else { "off" });
+        return v.to_string();
+    }
     if m.qwen4().is_some() {
         if !qwen4_lanes_staged(m) {
             return ack;
@@ -3285,14 +3439,13 @@ pub fn vmm_loaded_ack(
 /// Daemon: batch admission for a staged scheduler. On the VMM route
 /// (`vmm_route`) only when another batched generate is already waiting — a
 /// lonely request keeps the unchanged singleton route (exact singleton
-/// arithmetic/spec) — except on a Qwen4 EP/PP lane store, where a running
-/// singleton can never be promoted into a lane (`qwen4_lone_request_takes_lane`),
-/// and for a Flash-Next `min_tokens` request on any topology
-/// (`qwen4_lone_lane_for_request`): there the lone request enters the lane
-/// driver as a cohort of one and later arrivals join at the next step;
-/// otherwise the fixed-lane predicate.
+/// arithmetic/spec) — except when it must enter a lane to meet later peers:
+/// on an unpromotable Qwen4 topology, for Qwen4 `min_tokens`, for eligible
+/// sampled Qwen4 AR on single gfx1151, or on an engine lane route.
+/// Otherwise use the fixed-lane predicate.
 pub fn batch_request_eligible_for_route(
     vmm_route: bool,
+    caps: &rdna_compute::arch_caps::ArchCaps,
     msg: &serde_json::Value,
     m: &LoadedModel,
     continuous_batch_size: usize,
@@ -3302,6 +3455,11 @@ pub fn batch_request_eligible_for_route(
     if vmm_route {
         is_vmm_batch_request_eligible(msg, m, continuous_batch_size, serve_continuous_batch)
             && (qwen4_lone_request_takes_lane_for(msg, m)
+                || qwen4_sampled_ar_lone_lane(
+                    caps,
+                    m,
+                    resolve_temp_top_p(msg, m.arch_id, m.rec_temperature, m.rec_top_p).0,
+                )
                 || inbox.has_pending_batch_generate()
                 || g942_burst_peer(m, inbox))
     } else {
@@ -3342,6 +3500,9 @@ pub fn drive_staged_continuous_batch(
     stdout: &mut std::io::Stdout,
     inbox: &mut DaemonInbox,
 ) -> Result<(), BatchDriveError> {
+    if let (Some(params), Some(route)) = (vmm_batch, engine_lanes_route(m)) {
+        return crate::engine::serve::drive(sched, gpu, m, params, route, stdout, inbox);
+    }
     if m.qwen4().is_some() {
         return match vmm_batch {
             Some(params) => {
@@ -4676,6 +4837,7 @@ pub fn drive_qwen_vmm_continuous_batch(
                 metrics.prefill_ms,
                 metrics.prefill_tok_s,
                 metrics.decode_tok_s,
+                metrics.decode_ms,
                 metrics.ttft_ms,
                 c.cached,
             );
@@ -5445,1428 +5607,6 @@ pub fn drive_qwen_vmm_continuous_batch(
     }
     Ok(())
 }
-pub fn drive_lfm_continuous_batch(
-    sched: &mut ContinuousBatchScheduler,
-    gpu: &mut rdna_compute::Gpu,
-    model: &mut LoadedModel,
-    stdout: &mut std::io::Stdout,
-    inbox: &mut DaemonInbox,
-) -> Result<(), BatchDriveError> {
-    let batch_size = sched.max_batch;
-    if batch_size == 0 {
-        return Ok(());
-    }
-    let route = crate::ar::GenerationRoute::LfmAr;
-    let (batch_state_ptr, config_ptr, weights_ptr, tokenizer_ptr, chat_template_clone, eos_tok) =
-        match model.state.as_mut().and_then(|s| {
-            (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_arch_lfm2moe::Lfm2MoeBundle>()
-        }) {
-            Some(b) => {
-                let batch_ptr = match b.lfm2_decode_batch.as_mut() {
-                    Some(s) => s as *mut Lfm2DecodeBatchState,
-                    None => {
-                        return Err(BatchDriveError::Gpu(
-                            "batch state not allocated".to_string(),
-                        ))
-                    }
-                };
-                (
-                    batch_ptr,
-                    &b.config as *const lfm2moe::config::Lfm2MoeConfig,
-                    &b.weights as *const lfm2moe::Lfm2MoeWeights,
-                    match model.tokenizer.as_ref() {
-                        Some(t) => t as *const _,
-                        None => return Err(BatchDriveError::Gpu("tokenizer missing".to_string())),
-                    },
-                    model.chat_template.clone(),
-                    b.eos_tok,
-                )
-            }
-            _ => return Err(BatchDriveError::Gpu("batch model not Lfm2Moe".to_string())),
-        };
-    let batch_state = unsafe { &mut *batch_state_ptr };
-    let config = unsafe { &*config_ptr };
-    let weights = unsafe { &*weights_ptr };
-    let tokenizer: &hipfire_runtime::tokenizer::Tokenizer = unsafe { &*tokenizer_ptr };
-    let chat_template = chat_template_clone;
-    // Stop set shared with crate::dense::generate_lfm2moe. String guard catches
-    // leaked EOS-class strings not registered as special tokens.
-    let stop_toks = lfm2moe::carrier::stop_tokens(tokenizer, eos_tok);
-    let mut loop_guards: Vec<hipfire_runtime::loop_guard::LoopGuard> = (0..batch_size)
-        .map(
-            |_| hipfire_runtime::loop_guard::LoopGuard::from_config(hipfire_runtime::config::get()),
-        )
-        .collect();
-    // LFM tool-call span suppression (mirrors dense::generate_lfm2moe):
-    // the span — markers + body — is held back from the client stream and
-    // parsed into `tool_calls` at the lane's finish. The flag resets itself
-    // whenever the lane's `streamed_tokens` is empty (fresh lane), so no
-    // explicit per-reset-site clearing is needed.
-    let tool_open_tok = tokenizer.special_token_id("\x3C\x7Ctool_call_start\x7C\x3E");
-    let tool_close_tok = tokenizer.special_token_id("\x3C\x7Ctool_call_end\x7C\x3E");
-    let mut in_tool_span = vec![false; batch_size];
-    let mut tool_span_tokens: Vec<Vec<u32>> = (0..batch_size).map(|_| Vec::new()).collect();
-    let mut tool_body_tokens: Vec<Vec<u32>> = (0..batch_size).map(|_| Vec::new()).collect();
-    let mut tool_calls: Vec<Vec<hipfire_runtime::prompt_frame::ToolCall>> =
-        (0..batch_size).map(|_| Vec::new()).collect();
-    let mut tokens = vec![0u32; batch_size];
-    let mut positions = vec![0usize; batch_size];
-    let fail_all = |sched: &mut ContinuousBatchScheduler,
-                    gpu: &mut rdna_compute::Gpu,
-                    batch_state: &mut Lfm2DecodeBatchState,
-                    stdout: &mut std::io::Stdout,
-                    reason: String|
-     -> Result<(), BatchDriveError> {
-        let mut uniq_set = std::collections::HashSet::new();
-        let mut uniq: Vec<(AttemptKey, BatchGeneration)> = Vec::new();
-        for lane in sched.lanes.iter() {
-            let Some(key) = lane.key() else {
-                continue;
-            };
-            let admission = match lane {
-                BatchLane::Seeding(q) | BatchLane::Running(q) => q.ticket.admission,
-                BatchLane::AwaitingClient(t) => t.ticket.admission,
-                BatchLane::Empty { .. } => continue,
-            };
-            if uniq_set.insert((key.clone(), admission)) {
-                uniq.push((key.clone(), admission));
-            }
-        }
-        for key in sched.inbox.iter().cloned() {
-            if let Some(request) = sched.pending.get(&key) {
-                if uniq_set.insert((key.clone(), request.admission)) {
-                    uniq.push((key, request.admission));
-                }
-            }
-        }
-        for (key, request) in sched.pending.iter() {
-            if uniq_set.insert((key.clone(), request.admission)) {
-                uniq.push((key.clone(), request.admission));
-            }
-        }
-        let mut first_err: Option<String> = None;
-        if let Err(e) = batch_state.reset(gpu) {
-            first_err = Some(format!("batch reset: {e}"));
-        }
-        crate::common::fail_closed_invalidate_graphs_and_replay(gpu);
-        let sync = crate::common::fail_closed_device_sync(gpu);
-        let prior = match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        };
-        let ep = crate::common::fail_closed_epilogue_after_sync(prior, sync);
-        for (key, admission) in &uniq {
-            let _scope =
-                BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, *admission);
-            crate::common::emit_fail_closed_error_for_route(
-                route,
-                stdout,
-                Some(&key.id),
-                &format!("batch GPU error: {reason}"),
-                "gpu",
-                ep.rolled_back,
-                &ep,
-            );
-        }
-        let _ = sched.fail_all_active();
-        if !ep.rolled_back {
-            return Err(BatchDriveError::Poisoned(format!(
-                "{reason}; {}",
-                ep.context.unwrap_or_default()
-            )));
-        }
-        Err(BatchDriveError::Gpu(reason))
-    };
-    loop {
-        let mut to_commit: Vec<(usize, AttemptKey, BatchGeneration, serde_json::Value)> =
-            Vec::new();
-        let mut to_abort: Vec<(usize, AttemptKey, BatchGeneration)> = Vec::new();
-        for idx in 0..batch_size {
-            if let BatchLane::AwaitingClient(term) = &sched.lanes[idx] {
-                let key = term.key.clone();
-                let admission = term.ticket.admission;
-                let expired = Instant::now() >= term.deadline;
-                if batch_check_abort(&key.id, key.attempt_id, admission) || expired {
-                    to_abort.push((idx, key, admission));
-                } else if let Some(ClientTerminalDecision::Commit) =
-                    batch_poll_decision(&key.id, key.attempt_id, admission)
-                {
-                    to_commit.push((idx, key.clone(), admission, term.pending_done.clone()));
-                }
-            }
-        }
-        for (idx, key, admission) in to_abort {
-            if let Err(e) = batch_state.reset_lane(gpu, config, idx) {
-                return fail_all(
-                    sched,
-                    gpu,
-                    batch_state,
-                    stdout,
-                    format!("reset lane {idx} on abort: {e}"),
-                );
-            }
-            let _scope =
-                BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-            crate::ar::emit_generation_cancel(route, stdout, &key.id, 0);
-            let _ = sched.abort_lane(idx, &key, admission);
-        }
-        for (idx, key, admission, pending_done) in to_commit {
-            let _scope =
-                BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-            let reset_ok = match batch_state.reset_lane(gpu, config, idx) {
-                Ok(()) => true,
-                Err(e) => {
-                    return fail_all(
-                        sched,
-                        gpu,
-                        batch_state,
-                        stdout,
-                        format!("reset lane {idx} on commit: {e}"),
-                    );
-                }
-            };
-            let commit_ok = sched.commit_lane_retain_terminal(idx, &key, admission);
-            let _terminal_cleanup = BatchTerminalCleanup::new(&key, Some(admission));
-            match batch_commit_teardown_class(reset_ok, commit_ok) {
-                BatchCommitTeardownClass::ResetFailed => unreachable!("reset_ok handled above"),
-                BatchCommitTeardownClass::CommitFailed => {
-                    let ep = crate::common::RollbackEpilogue {
-                        rolled_back: true,
-                        context: None,
-                    };
-                    crate::common::emit_fail_closed_error_for_route(
-                        route,
-                        stdout,
-                        Some(&key.id),
-                        "batch commit_lane failed after reset",
-                        "internal",
-                        false,
-                        &ep,
-                    );
-                    let _ = sched.abort_lane(idx, &key, admission);
-                }
-                BatchCommitTeardownClass::EmitDone => {
-                    crate::ar::emit_generation_done_value(route, stdout, &pending_done);
-                }
-            }
-        }
-        let mut queued_abort: Vec<(AttemptKey, BatchGeneration)> = Vec::new();
-        for key in sched.inbox.iter().cloned().collect::<Vec<_>>() {
-            if let Some(request) = sched.pending.get(&key) {
-                if batch_check_abort(&key.id, key.attempt_id, request.admission) {
-                    queued_abort.push((key, request.admission));
-                }
-            }
-        }
-        for (key, admission) in queued_abort {
-            let _scope =
-                BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-            crate::ar::emit_generation_cancel(route, stdout, &key.id, 0);
-            let _ = sched.abort_queued(&key, admission);
-        }
-        let mut running_abort: Vec<(usize, AttemptKey, BatchGeneration)> = Vec::new();
-        for idx in 0..batch_size {
-            if let Some(key) = sched.lanes[idx].key().cloned() {
-                let admission = match &sched.lanes[idx] {
-                    BatchLane::Running(l) | BatchLane::Seeding(l) => l.ticket.admission,
-                    _ => continue,
-                };
-                if matches!(
-                    sched.lanes[idx],
-                    BatchLane::Running(_) | BatchLane::Seeding(_)
-                ) && batch_check_abort(&key.id, key.attempt_id, admission)
-                {
-                    running_abort.push((idx, key, admission));
-                }
-            }
-        }
-        for (idx, key, admission) in running_abort {
-            if let Err(e) = batch_state.reset_lane(gpu, config, idx) {
-                return fail_all(
-                    sched,
-                    gpu,
-                    batch_state,
-                    stdout,
-                    format!("reset lane {idx} on running abort: {e}"),
-                );
-            }
-            let _scope =
-                BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-            crate::ar::emit_generation_cancel(route, stdout, &key.id, 0);
-            let _ = sched.abort_lane(idx, &key, admission);
-        }
-        let mut barrier: Option<DaemonMsg> = None;
-        // A fresh continuous-batch wave reaches the daemon through many
-        // concurrent HTTP handlers. Give that first wave a small, bounded
-        // coalescing window so admission does not race the second request and
-        // serialize the remainder through single-lane prefill.
-        let admission_deadline = (sched.active_count() == 0 && sched.awaiting_count() == 0)
-            .then(|| Instant::now() + Duration::from_millis(20));
-        loop {
-            let dm = match inbox.try_recv() {
-                Ok(m) => m,
-                Err(mpsc::TryRecvError::Empty) => {
-                    let Some(deadline) = admission_deadline else {
-                        break;
-                    };
-                    if sched.active_count() != 0
-                        || sched.awaiting_count() != 0
-                        || sched.inbox.len() >= batch_size
-                    {
-                        break;
-                    }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match inbox.recv_timeout(remaining) {
-                        Ok(m) => m,
-                        Err(
-                            mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected,
-                        ) => {
-                            break;
-                        }
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => break,
-            };
-            let (dm, carried_admission) = match dm {
-                DaemonMsg::RegularWithAdmission(json, admission) => {
-                    (DaemonMsg::Regular(json), Some(admission))
-                }
-                other => (other, None),
-            };
-            match dm {
-                DaemonMsg::RegularWithAdmission(json, admission) => {
-                    barrier = Some(DaemonMsg::RegularWithAdmission(json, admission));
-                    break;
-                }
-                DaemonMsg::SingletonWithAdmission(json, transfer) => {
-                    barrier = Some(DaemonMsg::SingletonWithAdmission(json, transfer));
-                    break;
-                }
-                DaemonMsg::ParseError(e) => {
-                    emit_uncorrelated_error(
-                        stdout,
-                        None,
-                        &format!("invalid JSON: {e}"),
-                        "validation",
-                        false,
-                        false,
-                    );
-                    let _ = stdout.flush();
-                }
-                DaemonMsg::Regular(json) => {
-                    let t = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if t == "generate" {
-                        let attempt_id = match json.get("attempt_id").and_then(|v| v.as_u64()) {
-                            Some(0) => {
-                                emit_uncorrelated_error(
-                                    stdout,
-                                    json.get("id").and_then(|v| v.as_str()),
-                                    "generate attempt_id must be nonzero",
-                                    "validation",
-                                    false,
-                                    false,
-                                );
-                                continue;
-                            }
-                            Some(v) => v,
-                            None => {
-                                emit_uncorrelated_error(
-                                    stdout,
-                                    json.get("id").and_then(|v| v.as_str()),
-                                    "generate missing attempt_id",
-                                    "validation",
-                                    false,
-                                    false,
-                                );
-                                continue;
-                            }
-                        };
-                        let id = json
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("0")
-                            .to_string();
-                        let Some(admission) = carried_admission else {
-                            barrier = Some(daemon_regular_with_admission(json, None));
-                            break;
-                        };
-                        if batch_check_abort(&id, attempt_id, admission) {
-                            let _scope =
-                                BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);
-                            crate::ar::emit_generation_start(
-                                crate::ar::GenerationRoute::LfmAr,
-                                stdout,
-                                &id,
-                                false,
-                            );
-                            crate::ar::emit_generation_cancel(route, stdout, &id, 0);
-                            batch_clear_terminal_at_generation(&id, attempt_id, admission);
-                            continue;
-                        }
-                        if !is_batch_request_eligible(
-                            &json,
-                            model,
-                            batch_size,
-                            parse_serve_continuous_batch(&json),
-                        ) {
-                            barrier = Some(daemon_regular_with_admission(json, carried_admission));
-                            break;
-                        }
-                        let prompt_str = batch_single_user_content(&json).unwrap_or_else(|| {
-                            json.get("prompt")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Hello")
-                                .to_string()
-                        });
-                        let system_str = json
-                            .get("system")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        let assistant_prefix = match json
-                            .get("assistant_prefix")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("plain")
-                        {
-                            "open_think" => {
-                                hipfire_runtime::prompt_frame::AssistantPrefix::OpenThink
-                            }
-                            "closed_think" => {
-                                hipfire_runtime::prompt_frame::AssistantPrefix::ClosedThink
-                            }
-                            _ => hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
-                        };
-                        let max_think = json
-                            .get("max_think_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as usize;
-                        let max_tokens_req = json
-                            .get("max_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(4096) as usize;
-                        let batch_messages = match json.get("messages") {
-                            Some(v) => match serde_json::from_value::<
-                                Vec<hipfire_runtime::prompt_frame::Message>,
-                            >(v.clone())
-                            {
-                                Ok(v) => Some(v),
-                                Err(e) => {
-                                    emit_batch_admission_error(
-                                        stdout,
-                                        &id,
-                                        attempt_id,
-                                        admission,
-                                        &format!("invalid messages field: {e}"),
-                                        "validation",
-                                        false,
-                                        false,
-                                    );
-                                    continue;
-                                }
-                            },
-                            None => None,
-                        };
-                        let (prompt_tokens, started_in_think) = match batch_render_prompt_tokens(
-                            &prompt_str,
-                            system_str.as_deref(),
-                            assistant_prefix,
-                            tokenizer,
-                            chat_template.as_ref(),
-                            max_think,
-                            batch_messages.as_deref(),
-                            max_think != 1,
-                            None,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                emit_batch_admission_error(
-                                    stdout,
-                                    &id,
-                                    attempt_id,
-                                    admission,
-                                    &format!("render failed: {e}"),
-                                    "validation",
-                                    false,
-                                    false,
-                                );
-                                continue;
-                            }
-                        };
-                        if started_in_think {
-                            let handoff = match handoff_admitted_started_in_think(
-                                &id,
-                                attempt_id,
-                                admission,
-                                json,
-                                GenerationRoute::LfmAr,
-                            ) {
-                                Ok(msg) => msg,
-                                Err(reason) => {
-                                    return fail_all(sched, gpu, batch_state, stdout, reason)
-                                }
-                            };
-                            barrier = Some(handoff);
-                            break;
-                        }
-                        if prompt_tokens.is_empty() {
-                            emit_batch_admission_error(
-                                stdout,
-                                &id,
-                                attempt_id,
-                                admission,
-                                "empty prompt after tokenize",
-                                "validation",
-                                false,
-                                false,
-                            );
-                            continue;
-                        }
-                        if batch_lfm_exceeds_capacity(
-                            prompt_tokens.len(),
-                            max_tokens_req,
-                            sched.lane_capacity,
-                        ) {
-                            emit_batch_admission_error(
-                                stdout,
-                                &id,
-                                attempt_id,
-                                admission,
-                                &format!(
-                                    "prompt exceeds context capacity: prompt={} + max_tokens={} > capacity={} — reload model with a larger max_seq",
-                                    prompt_tokens.len(),
-                                    max_tokens_req,
-                                    sched.lane_capacity
-                                ),
-                                "context_length",
-                                false,
-                                false,
-                            );
-                            continue;
-                        }
-                        // Explicit wire `seed` must reach the lane RNG on the
-                        // batched route too; out-of-domain values are rejected
-                        // loudly, never silently unseeded.
-                        let client_seed = match wire_seed::parse_wire_seed(json.get("seed")) {
-                            Ok(s) => s,
-                            Err(reason) => {
-                                emit_batch_admission_error(
-                                    stdout,
-                                    &id,
-                                    attempt_id,
-                                    admission,
-                                    &reason,
-                                    "validation",
-                                    false,
-                                    false,
-                                );
-                                continue;
-                            }
-                        };
-                        batch_transition_to_queued(&id, attempt_id, admission);
-                        let sampling = resolve_batch_sampling(&json, model);
-                        let req = BatchPendingRequest {
-                            key: AttemptKey::new(&id, attempt_id),
-                            admission,
-                            original_msg: json.clone(),
-                            prompt: prompt_str.clone(),
-                            prompt_tokens: prompt_tokens.clone(),
-                            started_in_think,
-                            system: system_str.clone(),
-                            assistant_prefix,
-                            max_think_tokens: max_think,
-                            max_tokens: max_tokens_req,
-                            client_seed,
-                            sampling,
-                        };
-                        if !sched.enqueue(req) {
-                            eprintln!(
-                                "[batch] duplicate enqueue rejected id={} attempt_id={}; preserving live registry",
-                                id, attempt_id
-                            );
-                            continue;
-                        }
-                        {
-                            let _scope =
-                                BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);
-                            crate::ar::emit_generation_start(
-                                crate::ar::GenerationRoute::LfmAr,
-                                stdout,
-                                &id,
-                                started_in_think,
-                            );
-                        }
-                    } else if t == "abort" || t == "commit" {
-                        if let (Some(id), Some(aid), Some(kind)) = (
-                            json.get("id").and_then(|v| v.as_str()),
-                            json.get("attempt_id").and_then(|v| v.as_u64()),
-                            json.get("type").and_then(|v| v.as_str()),
-                        ) {
-                            batch_apply_terminal_control(kind, id, aid);
-                        }
-                    } else {
-                        barrier = Some(daemon_regular_with_admission(json, carried_admission));
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(msg) = barrier {
-            inbox.push_front(msg);
-            if sched.active_count() == 0 && sched.inbox.is_empty() {
-                return Ok(());
-            }
-        }
-        // ---- generic initial-wave fast path (batched prefill, O(prompt_len) vs O(n*prompt_len)) ----
-        // Non-mutating candidate scan ensures a one-request wave is never removed.
-        if sched.active_count() == 0 && sched.awaiting_count() == 0 {
-            let n = lfm_fast_path_candidate_len(sched);
-            if n >= 2 {
-                // Assign exactly n prefix lanes; each try_assign_one pops front and binds.
-                let mut assigned_keys: Vec<AttemptKey> = Vec::with_capacity(n);
-                let mut assigned_tickets: Vec<LaneTicket> = Vec::with_capacity(n);
-                let mut prompts_for_batch: Vec<Vec<u32>> = Vec::with_capacity(n);
-                let mut assign_ok = true;
-                for _ in 0..n {
-                    match sched.try_assign_one() {
-                        Some((key, ticket)) => {
-                            if let Some(req) = sched.pending.get(&key).cloned() {
-                                prompts_for_batch.push(req.prompt_tokens);
-                            } else {
-                                prompts_for_batch.push(Vec::new());
-                            }
-                            assigned_keys.push(key);
-                            assigned_tickets.push(ticket);
-                        }
-                        None => {
-                            assign_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if assign_ok && assigned_keys.len() == n {
-                    let prompt_refs: Vec<&[u32]> =
-                        prompts_for_batch.iter().map(|v| v.as_slice()).collect();
-                    let prefill_res =
-                        batch_state.prefill_lanes_batched(gpu, weights, config, &prompt_refs);
-                    match prefill_res {
-                        Ok(()) => {
-                            for (idx, key) in assigned_keys.iter().enumerate() {
-                                let ticket = assigned_tickets[idx];
-                                let lane_idx = ticket.lane;
-                                let admission = ticket.admission;
-                                if batch_check_abort(&key.id, key.attempt_id, admission) {
-                                    if let Err(e) = batch_state.reset_lane(gpu, config, lane_idx) {
-                                        return fail_all(
-                                            sched,
-                                            gpu,
-                                            batch_state,
-                                            stdout,
-                                            format!("reset lane {lane_idx} on batched prefill abort: {e}"),
-                                        );
-                                    }
-                                    let _scope = BatchAttemptScope::enter_for_generation(
-                                        &key.id,
-                                        key.attempt_id,
-                                        admission,
-                                    );
-                                    let ep = crate::common::RollbackEpilogue {
-                                        rolled_back: true,
-                                        context: None,
-                                    };
-                                    crate::common::emit_spec_cancel_after_rollback(
-                                        stdout, &key.id, 0, &ep,
-                                    );
-                                    let _ = sched.abort_lane(lane_idx, key, admission);
-                                    continue;
-                                }
-                                let hist: &[u32] = &[];
-                                let (lane_rng, sampling) = match &sched.lanes[lane_idx] {
-                                    BatchLane::Running(l) => {
-                                        (l.rng_state as u32, l.sampling.clone())
-                                    }
-                                    _ => continue,
-                                };
-                                match batch_state.sample_lane_product(
-                                    gpu,
-                                    config,
-                                    lane_idx,
-                                    hist,
-                                    sampling.temp,
-                                    sampling.top_p,
-                                    sampling.top_k,
-                                    sampling.min_p,
-                                    lane_rng,
-                                    sampling.repeat_penalty,
-                                    sampling.presence_penalty,
-                                    sampling.frequency_penalty,
-                                ) {
-                                    Ok((next_token, next_rng)) => {
-                                        let prompt_len = prompts_for_batch[idx].len();
-                                        lfm_populate_lane_after_sample(
-                                            sched, lane_idx, next_token, next_rng, prompt_len,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        return fail_all(
-                                            sched,
-                                            gpu,
-                                            batch_state,
-                                            stdout,
-                                            format!(
-                                                "sample lane {lane_idx} after batched prefill: {e}"
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            return fail_all(
-                                sched,
-                                gpu,
-                                batch_state,
-                                stdout,
-                                format!("batched prefill lanes 0..{n}: {e}"),
-                            );
-                        }
-                    }
-                } else {
-                    // Partial assign failure: rollback any already-assigned lanes.
-                    for (k, t) in assigned_keys.iter().zip(assigned_tickets.iter()) {
-                        if let Err(e) = batch_state.reset_lane(gpu, config, t.lane) {
-                            retire_lane_after_reset_failure(
-                                sched,
-                                stdout,
-                                k,
-                                t.admission,
-                                t.lane,
-                                "partial assign rollback",
-                                &e,
-                            );
-                        } else {
-                            let _ = sched.abort_lane(t.lane, k, t.admission);
-                        }
-                    }
-                }
-            }
-        }
-        while let Some((key, ticket)) = sched.try_assign_one() {
-            let lane_idx = ticket.lane;
-            let pending_req = match sched.pending.get(&key).cloned() {
-                Some(r) => r,
-                None => continue,
-            };
-            let prompt_tokens = pending_req.prompt_tokens.clone();
-            let max_tokens_req = pending_req.max_tokens;
-            let started_in_think = pending_req.started_in_think;
-            let admission = pending_req.admission;
-            if started_in_think {
-                // Reset while the batch owner remains live, then retire the
-                // lane and hand the complete original request to singleton.
-                if let Err(err) = batch_state.reset_lane(gpu, config, lane_idx) {
-                    return fail_all(
-                        sched,
-                        gpu,
-                        batch_state,
-                        stdout,
-                        format!("reset lane {lane_idx} on think barrier: {err}"),
-                    );
-                }
-                let handoff = match handoff_started_in_think(
-                    sched,
-                    lane_idx,
-                    &key,
-                    &pending_req,
-                    GenerationRoute::LfmAr,
-                ) {
-                    Ok(msg) => msg,
-                    Err(reason) => {
-                        return fail_all(sched, gpu, batch_state, stdout, reason);
-                    }
-                };
-                inbox.push_front(handoff);
-                break;
-            }
-            // Re-validate capacity at assignment time (defensive; lane_capacity is the source of truth).
-            if batch_lfm_exceeds_capacity(prompt_tokens.len(), max_tokens_req, sched.lane_capacity)
-            {
-                if let Err(e) = batch_state.reset_lane(gpu, config, lane_idx) {
-                    return fail_all(
-                        sched,
-                        gpu,
-                        batch_state,
-                        stdout,
-                        format!("reset lane {lane_idx} on capacity re-check: {e}"),
-                    );
-                }
-                let _scope =
-                    BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                emit_lfm_assignment_capacity_error(
-                    stdout,
-                    &key,
-                    prompt_tokens.len(),
-                    max_tokens_req,
-                    sched.lane_capacity,
-                );
-                let _ = sched.abort_lane(lane_idx, &key, admission);
-                continue;
-            }
-            if let Err(e) = batch_state.reset_lane(gpu, config, lane_idx) {
-                return fail_all(
-                    sched,
-                    gpu,
-                    batch_state,
-                    stdout,
-                    format!("reset lane {lane_idx}: {e}"),
-                );
-            }
-            // Zero-token completion: no GPU work, ordinary two-phase terminal with zero tokens.
-            if max_tokens_req == 0 {
-                if let BatchLane::Running(lane) = &mut sched.lanes[lane_idx] {
-                    lane.prompt_len = prompt_tokens.len();
-                    lane.seq_pos = prompt_tokens.len();
-                    lane.next_token = None;
-                    lane.streamed_tokens = Vec::new();
-                    lane.bytes_fed_to_filter = 0;
-                    lane.prefill_done_at = Some(Instant::now());
-                    lane.first_token_at = None;
-                }
-                let lane_ref = match &sched.lanes[lane_idx] {
-                    BatchLane::Running(l) => l,
-                    _ => continue,
-                };
-                let metrics = batch_lane_done_metrics(
-                    lane_ref.created_at,
-                    lane_ref.prefill_done_at,
-                    lane_ref.first_token_at,
-                    Instant::now(),
-                    lane_ref.prompt_len,
-                    0,
-                );
-                let mut pending_done = serde_json::json!({
-                    "type": "done",
-                    "id": key.id,
-                    "tokens": 0,
-                    "tok_s": (metrics.tok_s * 10.0).round() / 10.0,
-                    "prefill_tokens": lane_ref.prompt_len,
-                    "prefill_ms": (metrics.prefill_ms * 10.0).round() / 10.0,
-                    "prefill_tok_s": (metrics.prefill_tok_s * 10.0).round() / 10.0,
-                    "decode_tok_s": (metrics.decode_tok_s * 10.0).round() / 10.0,
-                    "ttft_ms": (metrics.ttft_ms * 10.0).round() / 10.0,
-                    "cached_tokens": 0,
-                    "finish_reason": "length",
-                    "attempt_id": key.attempt_id,
-                });
-                pending_done["latency_ms"] =
-                    serde_json::json!((metrics.latency_ms * 10.0).round() / 10.0);
-                attach_continuous_batch_route_evidence(
-                    &mut pending_done,
-                    batch_size,
-                    lane_idx,
-                    sched.lane_capacity,
-                    lane_ref.max_active_lanes.max(1),
-                );
-                let mut envelope = pending_done.clone();
-                envelope["type"] = serde_json::json!("commit_ready");
-                // Install AwaitingClient/Ready BEFORE publishing commit_ready.
-                let marked = sched.mark_awaiting_commit(lane_idx, pending_done.clone());
-                if !marked {
-                    // Failed to mark — rollback lane without publishing.
-                    if let Err(e) = batch_state.reset_lane(gpu, config, lane_idx) {
-                        retire_lane_after_reset_failure(
-                            sched,
-                            stdout,
-                            &key,
-                            admission,
-                            lane_idx,
-                            "mark_awaiting_commit",
-                            &e,
-                        );
-                    } else {
-                        let _ = sched.abort_lane(lane_idx, &key, admission);
-                    }
-                    continue;
-                }
-                let write_ok = {
-                    let _scope =
-                        BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                    writeln!(stdout, "{}", envelope).is_ok() && stdout.flush().is_ok()
-                };
-                if !write_ok {
-                    // Publication failed — rollback attested reset and free lane.
-                    if let Err(e) = batch_state.reset_lane(gpu, config, lane_idx) {
-                        retire_lane_after_reset_failure(
-                            sched,
-                            stdout,
-                            &key,
-                            admission,
-                            lane_idx,
-                            "commit_ready publish",
-                            &e,
-                        );
-                    } else {
-                        let _ = sched.abort_lane(lane_idx, &key, admission);
-                    }
-                }
-                continue;
-            }
-            // Cancellable prefill: check abort before GPU, then delegate to batch prefill.
-            // If abort is latched before or during prefill, we must reset only this lane,
-            // emit attested abort, and continue peers without sampling.
-            if batch_check_abort(&key.id, key.attempt_id, admission) {
-                if let Err(e) = batch_state.reset_lane(gpu, config, lane_idx) {
-                    return fail_all(
-                        sched,
-                        gpu,
-                        batch_state,
-                        stdout,
-                        format!("reset lane {lane_idx} on pre-prefill abort: {e}"),
-                    );
-                }
-                let _scope =
-                    BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                let ep = crate::common::RollbackEpilogue {
-                    rolled_back: true,
-                    context: None,
-                };
-                crate::common::emit_spec_cancel_after_rollback(stdout, &key.id, 0, &ep);
-                let _ = sched.abort_lane(lane_idx, &key, admission);
-                continue;
-            }
-            // Try cancellable prefill if the arch provides it; otherwise fall back to
-            // the standard prefill and treat post-prefill abort as cancellation.
-            let prefill_is_aborted = {
-                // Prefer the cancellable variant when available (sibling adds it).
-                // We probe via a helper that returns Ok(false) on abort without sampling.
-                let abort_check = || batch_check_abort(&key.id, key.attempt_id, admission);
-                let res = lfm_prefill_cancellable_or_fallback(
-                    batch_state,
-                    gpu,
-                    weights,
-                    config,
-                    lane_idx,
-                    &prompt_tokens,
-                    &abort_check,
-                );
-                match res {
-                    Ok(true) => false,
-                    Ok(false) => true,
-                    Err(e) => {
-                        return fail_all(
-                            sched,
-                            gpu,
-                            batch_state,
-                            stdout,
-                            format!("prefill lane {lane_idx}: {e}"),
-                        );
-                    }
-                }
-            };
-            if prefill_is_aborted || batch_check_abort(&key.id, key.attempt_id, admission) {
-                if let Err(e) = batch_state.reset_lane(gpu, config, lane_idx) {
-                    return fail_all(
-                        sched,
-                        gpu,
-                        batch_state,
-                        stdout,
-                        format!("reset lane {lane_idx} on prefill abort: {e}"),
-                    );
-                }
-                let _scope =
-                    BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                let ep = crate::common::RollbackEpilogue {
-                    rolled_back: true,
-                    context: None,
-                };
-                crate::common::emit_spec_cancel_after_rollback(stdout, &key.id, 0, &ep);
-                let _ = sched.abort_lane(lane_idx, &key, admission);
-                continue;
-            }
-            let hist: &[u32] = &[];
-            let (lane_rng, sampling) = match &sched.lanes[lane_idx] {
-                BatchLane::Running(lane) => (lane.rng_state as u32, lane.sampling.clone()),
-                _ => continue,
-            };
-            let (next_token, next_rng) = match batch_state.sample_lane_product(
-                gpu,
-                config,
-                lane_idx,
-                hist,
-                sampling.temp,
-                sampling.top_p,
-                sampling.top_k,
-                sampling.min_p,
-                lane_rng,
-                sampling.repeat_penalty,
-                sampling.presence_penalty,
-                sampling.frequency_penalty,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    return fail_all(
-                        sched,
-                        gpu,
-                        batch_state,
-                        stdout,
-                        format!("sample lane {lane_idx}: {e}"),
-                    )
-                }
-            };
-            if let BatchLane::Running(lane) = &mut sched.lanes[lane_idx] {
-                lane.prompt_len = prompt_tokens.len();
-                lane.seq_pos = prompt_tokens.len();
-                lane.next_token = Some(next_token);
-                lane.rng_state = next_rng as u64;
-                lane.conversation_tokens = Vec::new();
-                lane.streamed_tokens = Vec::new();
-                lane.bytes_fed_to_filter = 0;
-                lane.prefill_done_at = Some(Instant::now());
-            }
-        }
-        let running: Vec<usize> = sched
-            .lanes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, l)| {
-                if matches!(l, BatchLane::Running(_)) {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let awaiting: Vec<usize> = sched
-            .lanes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, l)| {
-                if matches!(l, BatchLane::AwaitingClient(_)) {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if running.is_empty()
-            && awaiting.is_empty()
-            && sched.inbox.is_empty()
-            && inbox.backlog.is_empty()
-        {
-            break;
-        }
-        if running.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            continue;
-        }
-        let active_now = running.len();
-        for &idx in &running {
-            if let BatchLane::Running(lane) = &mut sched.lanes[idx] {
-                if active_now > lane.max_active_lanes {
-                    lane.max_active_lanes = active_now;
-                }
-            }
-        }
-        for i in 0..batch_size {
-            match &sched.lanes[i] {
-                BatchLane::Running(lane) => {
-                    tokens[i] = lane.next_token.unwrap_or(eos_tok);
-                    positions[i] = lane.seq_pos;
-                }
-                _ => {
-                    tokens[i] = eos_tok;
-                    positions[i] = 0;
-                }
-            }
-        }
-        if let Err(e) =
-            forward_decode_batch_lfm(gpu, weights, config, &tokens, &positions, batch_state)
-        {
-            return fail_all(
-                sched,
-                gpu,
-                batch_state,
-                stdout,
-                format!("forward_decode_batch_lfm: {e}"),
-            );
-        }
-        let mut repeat_tokens: Vec<u32> = vec![0; batch_size * batch_state.sample_repeat_capacity];
-        let mut repeat_lengths: Vec<u32> = vec![0; batch_size];
-        let mut rng_states: Vec<u32> = vec![0; batch_size];
-        let mut survivors: Vec<usize> = Vec::new();
-        let mut to_await: Vec<(usize, AttemptKey, BatchGeneration, serde_json::Value)> = Vec::new();
-        let mut to_abort_running: Vec<(usize, AttemptKey, BatchGeneration)> = Vec::new();
-        for idx in running.clone() {
-            let key = match sched.lanes[idx].key().cloned() {
-                Some(k) => k,
-                None => continue,
-            };
-            let admission = match &sched.lanes[idx] {
-                BatchLane::Running(l) => l.ticket.admission,
-                _ => continue,
-            };
-            if batch_check_abort(&key.id, key.attempt_id, admission) {
-                to_abort_running.push((idx, key, admission));
-                continue;
-            }
-            let lane_ptr = match &mut sched.lanes[idx] {
-                BatchLane::Running(l) => l as *mut QwenBatchLane,
-                _ => continue,
-            };
-            let lane = unsafe { &mut *lane_ptr };
-            let cur_token = lane.next_token.unwrap_or(eos_tok);
-            if stop_toks.contains(&cur_token) {
-                let generated = lane.streamed_tokens.len();
-                let metrics = batch_lane_done_metrics(
-                    lane.created_at,
-                    lane.prefill_done_at,
-                    lane.first_token_at,
-                    Instant::now(),
-                    lane.prompt_len,
-                    generated,
-                );
-                let mut pending_done = serde_json::json!({
-                    "type": "done",
-                    "id": key.id,
-                    "tokens": generated,
-                    "tok_s": (metrics.tok_s * 10.0).round() / 10.0,
-                    "prefill_tokens": lane.prompt_len,
-                    "prefill_ms": (metrics.prefill_ms * 10.0).round() / 10.0,
-                    "prefill_tok_s": (metrics.prefill_tok_s * 10.0).round() / 10.0,
-                    "decode_tok_s": (metrics.decode_tok_s * 10.0).round() / 10.0,
-                    "ttft_ms": (metrics.ttft_ms * 10.0).round() / 10.0,
-                    "cached_tokens": 0,
-                    "finish_reason": "stop",
-                    "attempt_id": key.attempt_id,
-                });
-                pending_done["latency_ms"] =
-                    serde_json::json!((metrics.latency_ms * 10.0).round() / 10.0);
-                attach_continuous_batch_route_evidence(
-                    &mut pending_done,
-                    batch_size,
-                    idx,
-                    sched.lane_capacity,
-                    lane.max_active_lanes.max(1),
-                );
-                to_await.push((idx, key.clone(), admission, pending_done));
-                continue;
-            }
-            // Tool-call span divert (mirrors dense::generate_lfm2moe): the
-            // span is suppressed from the stream; everything still lands in
-            // `lane.streamed_tokens` below. On close the body parses into
-            // `tool_calls`; an unclosed span at finish is re-emitted raw.
-            // The flag clears itself when the lane's `streamed_tokens` is
-            // empty (fresh lane) — no per-reset-site clearing needed.
-            if in_tool_span[idx] && lane.streamed_tokens.is_empty() {
-                in_tool_span[idx] = false;
-            }
-            let mut span_diverted = false;
-            if tool_open_tok.is_some_and(|t| cur_token == t) && !in_tool_span[idx] {
-                in_tool_span[idx] = true;
-                tool_span_tokens[idx].clear();
-                tool_span_tokens[idx].push(cur_token);
-                tool_body_tokens[idx].clear();
-                span_diverted = true;
-            } else if in_tool_span[idx] {
-                tool_span_tokens[idx].push(cur_token);
-                if tool_close_tok.is_some_and(|t| cur_token == t) {
-                    in_tool_span[idx] = false;
-                    let body_text = tokenizer.decode(&tool_body_tokens[idx]);
-                    tool_calls[idx].extend(hipfire_runtime::emit_text::parse_lfm_tool_call_body(
-                        &body_text,
-                    ));
-                } else {
-                    tool_body_tokens[idx].push(cur_token);
-                }
-                span_diverted = true;
-            }
-            let mut future_streamed = lane.streamed_tokens.clone();
-            future_streamed.push(cur_token);
-            let all_bytes = tokenizer.decode_bytes(&future_streamed);
-            let valid_len = match std::str::from_utf8(&all_bytes) {
-                Ok(_) => all_bytes.len(),
-                Err(e) => e.valid_up_to(),
-            };
-            let prev_fed = lane.bytes_fed_to_filter.min(valid_len);
-            let new_bytes = &all_bytes[prev_fed..valid_len];
-            let frag = match std::str::from_utf8(new_bytes) {
-                Ok(s) => s,
-                Err(_) => "",
-            };
-            if matches!(frag.trim(), "<|endoftext|>" | "</s>" | "<|im_end|>") {
-                let generated = lane.streamed_tokens.len();
-                let metrics = batch_lane_done_metrics(
-                    lane.created_at,
-                    lane.prefill_done_at,
-                    lane.first_token_at,
-                    Instant::now(),
-                    lane.prompt_len,
-                    generated,
-                );
-                // Unclosed tool span at end-of-turn: re-emit the buffered
-                // raw text (treat-as-text); closed spans already parsed.
-                if in_tool_span[idx] {
-                    let _scope =
-                        BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                    emit_visible_token(stdout, &key.id, &tokenizer.decode(&tool_span_tokens[idx]));
-                }
-                let mut pending_done = serde_json::json!({
-                    "type": "done",
-                    "id": key.id,
-                    "tokens": generated,
-                    "tok_s": (metrics.tok_s * 10.0).round() / 10.0,
-                    "prefill_tokens": lane.prompt_len,
-                    "prefill_ms": (metrics.prefill_ms * 10.0).round() / 10.0,
-                    "prefill_tok_s": (metrics.prefill_tok_s * 10.0).round() / 10.0,
-                    "decode_tok_s": (metrics.decode_tok_s * 10.0).round() / 10.0,
-                    "ttft_ms": (metrics.ttft_ms * 10.0).round() / 10.0,
-                    "cached_tokens": 0,
-                    "finish_reason": if !tool_calls[idx].is_empty() { "tool_calls" } else { "stop" },
-                    "attempt_id": key.attempt_id,
-                });
-                pending_done["latency_ms"] =
-                    serde_json::json!((metrics.latency_ms * 10.0).round() / 10.0);
-                let finish_reason = if !tool_calls[idx].is_empty() {
-                    "tool_calls"
-                } else {
-                    "stop"
-                };
-                attach_continuous_batch_route_evidence(
-                    &mut pending_done,
-                    batch_size,
-                    idx,
-                    sched.lane_capacity,
-                    lane.max_active_lanes.max(1),
-                );
-                {
-                    let _scope =
-                        BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                    hipfire_engine::emit::stage_terminal_tool_calls(
-                        &mut pending_done,
-                        finish_reason,
-                        &tool_calls[idx],
-                    );
-                    hipfire_engine::emit::emit_tool_calls_event(stdout, &key.id, &tool_calls[idx]);
-                }
-                to_await.push((idx, key.clone(), admission, pending_done));
-                continue;
-            }
-            let has_visible = !frag.is_empty() && !span_diverted;
-            if has_visible {
-                if lane.first_token_at.is_none() {
-                    lane.first_token_at = Some(Instant::now());
-                }
-                let _scope =
-                    BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                emit_visible_token(stdout, &key.id, frag);
-            }
-            lane.streamed_tokens.push(cur_token);
-            lane.bytes_fed_to_filter = valid_len;
-            lane.seq_pos += 1;
-            let loop_hit = loop_guards[idx].check(&lane.streamed_tokens).is_some();
-            let hit_max = lane.streamed_tokens.len() >= lane_max_tokens(&key, sched);
-            let hit_lane_cap = batch_lane_at_capacity(lane.seq_pos, sched.lane_capacity);
-            let is_eos = false;
-            let should_finish =
-                batch_should_finish_decode(is_eos, hit_max, hit_lane_cap, false, loop_hit);
-            if should_finish {
-                let hit_length_cap =
-                    batch_hit_length_cap(hit_max, hit_lane_cap, is_eos, false, loop_hit);
-                // Unclosed tool span at a length/loop-cap finish: re-emit raw
-                // text; a closed span already parsed into tool_calls.
-                if in_tool_span[idx] {
-                    let _scope =
-                        BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                    emit_visible_token(stdout, &key.id, &tokenizer.decode(&tool_span_tokens[idx]));
-                }
-                let finish_reason = if hit_length_cap {
-                    "length"
-                } else if !tool_calls[idx].is_empty() {
-                    "tool_calls"
-                } else {
-                    "stop"
-                };
-                let generated = lane.streamed_tokens.len();
-                let metrics = batch_lane_done_metrics(
-                    lane.created_at,
-                    lane.prefill_done_at,
-                    lane.first_token_at,
-                    Instant::now(),
-                    lane.prompt_len,
-                    generated,
-                );
-                let mut pending_done = serde_json::json!({
-                    "type": "done",
-                    "id": key.id,
-                    "tokens": generated,
-                    "tok_s": (metrics.tok_s * 10.0).round() / 10.0,
-                    "prefill_tokens": lane.prompt_len,
-                    "prefill_ms": (metrics.prefill_ms * 10.0).round() / 10.0,
-                    "prefill_tok_s": (metrics.prefill_tok_s * 10.0).round() / 10.0,
-                    "decode_tok_s": (metrics.decode_tok_s * 10.0).round() / 10.0,
-                    "ttft_ms": (metrics.ttft_ms * 10.0).round() / 10.0,
-                    "cached_tokens": 0,
-                    "finish_reason": finish_reason,
-                    "attempt_id": key.attempt_id,
-                });
-                pending_done["latency_ms"] =
-                    serde_json::json!((metrics.latency_ms * 10.0).round() / 10.0);
-                attach_continuous_batch_route_evidence(
-                    &mut pending_done,
-                    batch_size,
-                    idx,
-                    sched.lane_capacity,
-                    lane.max_active_lanes.max(1),
-                );
-                {
-                    let _scope =
-                        BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                    hipfire_engine::emit::stage_terminal_tool_calls(
-                        &mut pending_done,
-                        finish_reason,
-                        &tool_calls[idx],
-                    );
-                    hipfire_engine::emit::emit_tool_calls_event(stdout, &key.id, &tool_calls[idx]);
-                }
-                to_await.push((idx, key.clone(), admission, pending_done));
-            } else {
-                survivors.push(idx);
-                let window = lane
-                    .sampling
-                    .repeat_window
-                    .min(batch_state.sample_repeat_capacity);
-                let hist = if lane.streamed_tokens.len() > window {
-                    &lane.streamed_tokens[lane.streamed_tokens.len() - window..]
-                } else {
-                    &lane.streamed_tokens[..]
-                };
-                for (i, &tok) in hist.iter().enumerate() {
-                    repeat_tokens[idx * batch_state.sample_repeat_capacity + i] = tok;
-                }
-                repeat_lengths[idx] = hist.len() as u32;
-                rng_states[idx] = lane.rng_state as u32;
-            }
-        }
-        for (idx, key, admission) in to_abort_running {
-            if let Err(e) = batch_state.reset_lane(gpu, config, idx) {
-                return fail_all(
-                    sched,
-                    gpu,
-                    batch_state,
-                    stdout,
-                    format!("reset lane {idx} on abort post-forward: {e}"),
-                );
-            }
-            let _scope =
-                BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-            let ep = crate::common::RollbackEpilogue {
-                rolled_back: true,
-                context: None,
-            };
-            crate::common::emit_spec_cancel_after_rollback(stdout, &key.id, 0, &ep);
-            let _ = sched.abort_lane(idx, &key, admission);
-        }
-        // Install AwaitingClient/Ready BEFORE publishing commit_ready; rollback if publish fails.
-        for (idx, key, admission, pending_done) in to_await {
-            let mut envelope = pending_done.clone();
-            envelope["type"] = serde_json::json!("commit_ready");
-            let marked = sched.mark_awaiting_commit(idx, pending_done.clone());
-            if !marked {
-                eprintln!(
-                    "[batch] mark_awaiting_commit failed for lane {idx} id={} — aborting lane",
-                    key.id
-                );
-                if let Err(e) = batch_state.reset_lane(gpu, config, idx) {
-                    retire_lane_after_reset_failure(
-                        sched,
-                        stdout,
-                        &key,
-                        admission,
-                        idx,
-                        "mark_awaiting_commit",
-                        &e,
-                    );
-                } else {
-                    let _ = sched.abort_lane(idx, &key, admission);
-                }
-                continue;
-            }
-            let write_ok = {
-                let _scope =
-                    BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                writeln!(stdout, "{}", envelope).is_ok() && stdout.flush().is_ok()
-            };
-            if !write_ok {
-                if let Err(e) = batch_state.reset_lane(gpu, config, idx) {
-                    retire_lane_after_reset_failure(
-                        sched,
-                        stdout,
-                        &key,
-                        admission,
-                        idx,
-                        "commit_ready publish",
-                        &e,
-                    );
-                } else {
-                    let _ = sched.abort_lane(idx, &key, admission);
-                }
-                continue;
-            }
-        }
-        if survivors.is_empty() {
-            continue;
-        }
-        for i in 0..batch_size {
-            if !survivors.contains(&i) {
-                repeat_lengths[i] = 0;
-                rng_states[i] = 0;
-            }
-        }
-        let sampling = if let Some(idx) = survivors.first() {
-            match &sched.lanes[*idx] {
-                BatchLane::Running(l) => l.sampling.clone(),
-                _ => continue,
-            }
-        } else {
-            continue;
-        };
-        let sampled = match batch_state.sample_product(
-            gpu,
-            config,
-            batch_size,
-            &repeat_tokens,
-            &repeat_lengths,
-            &rng_states,
-            sampling.temp,
-            sampling.top_p,
-            sampling.top_k,
-            sampling.min_p,
-            sampling.repeat_penalty,
-            sampling.presence_penalty,
-            sampling.frequency_penalty,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                return fail_all(
-                    sched,
-                    gpu,
-                    batch_state,
-                    stdout,
-                    format!("sample_product: {e}"),
-                )
-            }
-        };
-        for lane_idx in survivors.iter() {
-            let (tok, rng) = sampled[*lane_idx];
-            if let BatchLane::Running(lane) = &mut sched.lanes[*lane_idx] {
-                lane.next_token = Some(tok);
-                lane.rng_state = rng as u64;
-            }
-        }
-    }
-    Ok(())
-}
 
 /// EP-specific evidence: must be sourced from a real `Qwen35EpBatchReceipt` and
 /// explicitly state expert_parallel / rank_count=4 / peer_rooted_f32.
@@ -6931,11 +5671,7 @@ pub fn is_qwen_ep_batch_request_eligible(
     if !caps.supports_ep_batch {
         return false;
     }
-    if m.qwen35().is_some_and(|b| b.qwen35_decode_batch.is_some())
-        || m.lfm2moe()
-            .and_then(|b| b.lfm2_decode_batch.as_ref())
-            .is_some()
-    {
+    if m.qwen35().is_some_and(|b| b.qwen35_decode_batch.is_some()) {
         return false;
     }
     // Staged `batch` above is the admission: staging already passed the full
@@ -7342,16 +6078,7 @@ pub fn drive_qwen35_ep_continuous_batch(
                             break;
                         };
                         if batch_check_abort(&id, attempt_id, admission) {
-                            let _scope =
-                                BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);
-                            crate::ar::emit_generation_start(
-                                crate::ar::GenerationRoute::QwenAr,
-                                stdout,
-                                &id,
-                                false,
-                            );
-                            crate::ar::emit_generation_cancel(route, stdout, &id, 0);
-                            batch_clear_terminal_at_generation(&id, attempt_id, admission);
+                            publish_inbox_cancel(stdout, route, &id, attempt_id, admission);
                             continue;
                         }
                         // EP batch-only admission; non-eligible becomes a
@@ -7859,6 +6586,7 @@ pub fn drive_qwen35_ep_continuous_batch(
                     metrics.prefill_ms,
                     metrics.prefill_tok_s,
                     metrics.decode_tok_s,
+                    metrics.decode_ms,
                     metrics.ttft_ms,
                     0,
                 );
@@ -7911,8 +6639,8 @@ pub fn drive_qwen35_ep_continuous_batch(
             producers[idx] = None;
         }
         for (idx, key, admission, pending_done) in to_await {
-            let mut envelope = pending_done.clone();
-            envelope["type"] = serde_json::json!("commit_ready");
+            let envelope =
+                commit_ready_envelope(&pending_done).unwrap_or_else(|| pending_done.clone());
             let marked = sched.mark_awaiting_commit(idx, pending_done.clone());
             if !marked {
                 eprintln!(
@@ -8300,8 +7028,7 @@ mod tests {
     fn lone_request_takes_a_lane_exactly_where_promotion_is_refused() {
         // EP/PP cannot promote a singleton, so the lone request is a lane;
         // single keeps the singleton (promotion covers it); a speculator keeps
-        // the singleton on PP, while on EP the lone MTP request is a lane too
-        // (`HIPFIRE_QWEN4_EP_LONE_MTP_LANE`).
+        // the singleton on PP, while on EP the lone MTP request is a lane too.
         for (topology, speculator, lane) in [
             ("single", false, false),
             ("single", true, false),
@@ -8408,18 +7135,6 @@ mod tests {
         // Qwen3.5 and the rest of the batching routes still refuse it.
         assert!(min_tokens_batch_refusal(4, true, false, 1, true, false).is_some());
         assert!(min_tokens_batch_refusal(4, true, true, 1, true, false).is_none());
-    }
-
-    #[test]
-    fn a_lone_ep_mtp_request_takes_a_lane_unless_killed() {
-        assert!(qwen4_lone_lane_with("ep", true, true));
-        assert!(!qwen4_lone_lane_with("ep", true, false));
-        // The kill switch touches only EP with a speculator.
-        assert!(qwen4_lone_lane_with("ep", false, false));
-        assert!(qwen4_lone_lane_with("pp", false, false));
-        assert!(!qwen4_lone_lane_with("pp", true, true));
-        assert!(!qwen4_lone_lane_with("single", true, true));
-        assert!(!qwen4_lone_lane_with("single", false, true));
     }
 
     #[test]
@@ -9552,7 +8267,14 @@ mod tests {
 
         {
             let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
-            emit_lfm_assignment_capacity_error(&mut output, &key, 7, 4, 8);
+            crate::lanes::emit_lane_assignment_capacity_error(
+                crate::ar::GenerationRoute::LfmAr,
+                &mut output,
+                &key,
+                7,
+                4,
+                8,
+            );
         }
         assert_eq!(crate::ar::active_generation_route(), None);
 
@@ -10069,5 +8791,109 @@ mod tests {
         attach_vmm_batch_receipts(&mut greedy, VmmLaneDecode::Ar, false, true);
         assert_eq!(greedy["continuous_batch"]["spec_mode"], "ar");
         assert_eq!(greedy["continuous_batch"]["sampling"], "greedy");
+    }
+
+    #[test]
+    fn engine_lanes_route_with_respects_engine_lanes_declined() {
+        struct StubLanesModel;
+        impl hipfire_runtime::arch_model::ArchModel for StubLanesModel {
+            fn dim(&self) -> usize {
+                64
+            }
+            fn n_layers(&self) -> usize {
+                1
+            }
+            fn vocab_size(&self) -> usize {
+                16
+            }
+            fn arch_key(&self) -> &'static str {
+                "qwen4"
+            }
+            fn eos_ids(&self) -> Vec<u32> {
+                vec![1]
+            }
+            fn engine_lanes_sampled(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
+                None
+            }
+            fn reset_session_state(&mut self, _gpu: &mut rdna_compute::Gpu) -> Result<(), String> {
+                Ok(())
+            }
+            fn free_gpu(self: Box<Self>, _gpu: &mut rdna_compute::Gpu) {}
+        }
+
+        let mut model = LoadedModel::skeleton(
+            hipfire_arch_qwen4::ARCH_ID,
+            hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+            )
+            .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        model.state = Some(Box::new(StubLanesModel));
+        assert_eq!(
+            engine_lanes_route_with(&model, |r| r == GenerationRoute::Qwen4Ar),
+            Some(GenerationRoute::Qwen4Ar)
+        );
+        model.engine_lanes_declined = true;
+        assert_eq!(
+            engine_lanes_route_with(&model, |r| r == GenerationRoute::Qwen4Ar),
+            None
+        );
+    }
+
+    #[test]
+    fn engine_lane_policy_admits_llama_stop_and_min_tokens_but_gates_plain_routes() {
+        let plain = serde_json::json!({});
+        let with_stop = serde_json::json!({"stop": ["END"]});
+        let with_min = serde_json::json!({"min_tokens": 4});
+
+        // LLaMA lanes honor stop sequences and min_tokens (ChatML wire), while
+        // still enforcing sampled gate when temp > 0.
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LlamaAr,
+            &plain,
+            0.0,
+            false
+        ));
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LlamaAr,
+            &with_stop,
+            0.0,
+            false
+        ));
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LlamaAr,
+            &with_min,
+            0.0,
+            false
+        ));
+        assert!(!engine_lane_policy_admits(
+            GenerationRoute::LlamaAr,
+            &plain,
+            0.7,
+            false
+        ));
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LlamaAr,
+            &plain,
+            0.7,
+            true
+        ));
+
+        // Qwen2 and dots-ocr use PlainWire (no stop sequences or min_tokens).
+        for route in [GenerationRoute::Qwen2Ar, GenerationRoute::DotsOcr] {
+            assert!(engine_lane_policy_admits(route, &plain, 0.0, false));
+            assert!(engine_lane_policy_admits(route, &plain, 0.7, true));
+            assert!(!engine_lane_policy_admits(route, &plain, 0.7, false));
+            assert!(!engine_lane_policy_admits(route, &with_stop, 0.0, true));
+            assert!(!engine_lane_policy_admits(route, &with_min, 0.0, true));
+        }
     }
 }

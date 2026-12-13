@@ -60,7 +60,6 @@ fn analyze_inventory(req: &Qwen4Request<'_>) -> Result<ArchFit, String> {
     let mut receipt = hipfire_arch_qwen4::artifact::admit_hfqm_artifact_with(
         req.hfq,
         Some(&req.device.arch),
-        hipfire_arch_qwen4::weights::trunk_shard::trunk_shard_drops_mtp_head(),
         stock_mtp.as_ref(),
     )
     .map_err(|error| error.to_string())?;
@@ -90,8 +89,8 @@ fn analyze_inventory(req: &Qwen4Request<'_>) -> Result<ArchFit, String> {
         .map(|info| info.data_size as u64)
     };
     let (non_expert, layer_experts) =
-        residency::resident_split_ranks(&receipt.manifest.weights, bytes_of, 1)?;
-    let experts = residency::routed_expert_bytes_ranks(&receipt.manifest.weights, bytes_of, 1)?;
+        residency::resident_split(&receipt.manifest.weights, bytes_of)?;
+    let experts = residency::routed_expert_bytes(&receipt.manifest.weights, bytes_of)?;
     let explicit = residency::expert_vram_layers_from_env()?;
     // This invokes the same pin-wins policy without pretending to know whether
     // a lower-bound resident fit is the final resident fit.
@@ -155,13 +154,16 @@ fn analyze_inventory(req: &Qwen4Request<'_>) -> Result<ArchFit, String> {
     // expert payload alone is not a sound upper bound for a host-side FITS.
     let pinned_host = if let Some(layers) = pinned {
         residency::place_routed_experts(&mut receipt.manifest.weights, layers);
-        Some(residency::host_mapped_bytes_ranks(&receipt.manifest.weights, bytes_of, 1)?[0])
+        Some(residency::host_mapped_bytes(
+            &receipt.manifest.weights,
+            bytes_of,
+        )?)
     } else {
         None
     };
     residency::place_routed_experts(&mut receipt.manifest.weights, 0);
-    let all_host = residency::host_mapped_bytes_ranks(&receipt.manifest.weights, bytes_of, 1)?[0];
-    details.push("Host upper bound and pinned charges use place_routed_experts + host_mapped_bytes_ranks, including the engine's per-entry allocation padding; automatic host lower bounds omit padding and donor restore mirrors (expert_residency.rs:2044-2057,2125-2143,2146-2154).".into());
+    let all_host = residency::host_mapped_bytes(&receipt.manifest.weights, bytes_of)?;
+    details.push("Host upper bound and pinned charges use place_routed_experts + host_mapped_bytes, including the engine's per-entry allocation padding; automatic host lower bounds omit padding and donor restore mirrors (expert_residency.rs:2044-2057,2125-2143,2146-2154).".into());
     let inv = Inventory {
         non_expert,
         experts,
@@ -442,7 +444,7 @@ fn decide(
 }
 
 fn host_findings(report: &mut ArchFit, lower: u64, upper: u64, host: &FitHost) {
-    let need = lower.saturating_add(residency::HOST_RAM_HEADROOM_BYTES);
+    let need = lower.saturating_add(hipfire_runtime::offload::HOST_RAM_HEADROOM_BYTES);
     let ram_fix = format!("need {} host RAM including the gate's headroom, versus {} MemAvailable - CMA plus {} TTM pool; free host memory, keep more expert layers in VRAM (a GPU with more memory) or a smaller tier", gib(need), host.mem_available.map(gib).unwrap_or_else(|| "unreadable".into()), gib(host.ttm_pool));
     let range = || {
         format!(
@@ -451,10 +453,11 @@ fn host_findings(report: &mut ArchFit, lower: u64, upper: u64, host: &FitHost) {
             gib(upper)
         )
     };
-    report.findings.push(
-        match residency::check_host_ram(lower, host.mem_available, host.ttm_pool) {
+    report
+        .findings
+        .push(match residency::check_host_ram(lower, host.host_ram()) {
             Err(error) => Finding::fails("host_ram", error, ram_fix.as_str()),
-            Ok(()) => match residency::check_host_ram(upper, host.mem_available, host.ttm_pool) {
+            Ok(()) => match residency::check_host_ram(upper, host.host_ram()) {
                 Ok(()) => Finding::fits(
                     "host_ram",
                     format!(
@@ -464,12 +467,13 @@ fn host_findings(report: &mut ArchFit, lower: u64, upper: u64, host: &FitHost) {
                 ),
                 Err(_) => Finding::undetermined("host_ram", range(), None),
             },
-        },
-    );
-    let gtt = host.gtt_limit.map(|limit_bytes| residency::GttBudget {
-        limit_bytes,
-        used_bytes: host.gtt_used.unwrap_or(0),
-    });
+        });
+    let gtt = host
+        .gtt_limit
+        .map(|limit_bytes| hipfire_runtime::offload::GttBudget {
+            limit_bytes,
+            used_bytes: host.gtt_used.unwrap_or(0),
+        });
     // If a cap is known but usage is not, zero usage is a safe *lower-bound*
     // refusal check, never proof that the upper host bound passes the gate.
     report.findings.push(match residency::check_gtt_cap(lower, gtt) {
@@ -496,6 +500,7 @@ mod tests {
             unified_memory: false,
             vram_total: free,
             free,
+            free_this_process_only: false,
             link: None,
             capacity: None,
             capacity_shown: None,
@@ -554,7 +559,7 @@ mod tests {
         let lower = report.placement.host_mapped_bytes.unwrap();
         let error = residency::check_gtt_cap(
             lower,
-            Some(residency::GttBudget {
+            Some(hipfire_runtime::offload::GttBudget {
                 limit_bytes: 31 * GIB,
                 used_bytes: 0,
             }),
@@ -654,7 +659,14 @@ mod tests {
         let lower = report.placement.host_mapped_bytes.unwrap();
         assert_eq!(
             finding(&report, "host_ram").detail,
-            residency::check_host_ram(lower, Some(32 * GIB), 0).unwrap_err()
+            residency::check_host_ram(
+                lower,
+                hipfire_runtime::offload::PinnableHostRam {
+                    mem_available: Some(32 * GIB),
+                    ttm_pool: 0,
+                }
+            )
+            .unwrap_err()
         );
         assert_eq!(finding(&report, "host_ram").verdict, Verdict::DoesNotFit);
         assert!(finding(&report, "host_ram")

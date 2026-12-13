@@ -94,9 +94,42 @@ pub trait ArchModel: Send + std::any::Any {
     }
 
     /// Prompt tokens the next prefill on `route` can restore instead of
-    /// computing; 0 when nothing is cached.
-    fn session_plan(&self, _prompt: &[u32], _route: crate::session_cache::SessionRoute) -> usize {
+    /// computing; 0 when nothing is cached. Do not override: an arch
+    /// implements only [`Self::session_plan_capped`], which this and the
+    /// resumable walk ([`crate::session_cache::plan_resumable`]) both read.
+    fn session_plan(&self, prompt: &[u32], route: crate::session_cache::SessionRoute) -> usize {
+        self.session_plan_capped(prompt, route, prompt.len())
+    }
+
+    /// [`Self::session_plan`] restricted to reuse points `<= cap`; never
+    /// returns more than `cap`. The one plan method a model with a session
+    /// cache implements (mesh routing included); default no cache.
+    fn session_plan_capped(
+        &self,
+        _prompt: &[u32],
+        _route: crate::session_cache::SessionRoute,
+        _cap: usize,
+    ) -> usize {
         0
+    }
+
+    /// Whether a planned reuse of `reused` tokens continues live (or parked)
+    /// state rather than restoring a snapshot. Request tracing only.
+    fn session_plan_is_live(
+        &self,
+        _prompt: &[u32],
+        _route: crate::session_cache::SessionRoute,
+        _reused: usize,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the speculative target restores a session reuse point: a
+    /// speculative request whose speculator names a session route
+    /// ([`crate::spec::Speculator::session_route`]) then prefills from the
+    /// deepest point it can resume instead of cold. Default `false`.
+    fn spec_session_reuse(&self) -> bool {
+        false
     }
 
     /// Publish the snapshots the last prefill captured. Call once the turn's
@@ -137,6 +170,66 @@ pub trait ArchModel: Send + std::any::Any {
     /// is a no-op for models with no session side state.
     fn session_request_write_limit(&mut self, _through: usize) {}
 
+    /// The ids that end a turn as the model declares them, in the order the
+    /// family's stop set lists them. Empty: the model declares none here.
+    fn eos_ids(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// The begin-of-sequence id the family's prompt renderer prepends.
+    fn bos_id(&self) -> Option<u32> {
+        None
+    }
+
+    /// The guard a served request holds over the model's external weight
+    /// rows, so the store counts as busy. `None`: no external rows.
+    fn serving_guard(&self) -> Option<crate::external_rows::ServingGuard> {
+        None
+    }
+
+    /// The lanes the engine's N-request scheduler serves
+    /// ([`crate::mesh_family::MeshFamily::mesh_lanes`]): `None` when this
+    /// load staged none, else whether they take sampled requests
+    /// (`serve.batch_sampled`).
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        None
+    }
+
+    /// Whether every request class admitted to the staged engine lanes keeps
+    /// the singleton's exact row (`serve.batch_exact`). `None` when no engine
+    /// lanes are staged.
+    fn engine_lanes_exact(&self) -> Option<bool> {
+        None
+    }
+
+    /// Stage `n` engine lanes on `gpu` (`serve.vmm_batch` on the engine loop);
+    /// `sampled` admits sampled requests and `drafter` attaches the load's
+    /// speculator when `serve.batch_spec` is on. `None` when this family does
+    /// not stage engine lanes through `ArchModel`.
+    fn stage_engine_lanes(
+        &mut self,
+        _gpu: &mut Gpu,
+        _n: usize,
+        _sampled: bool,
+        _drafter: Option<&mut dyn crate::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        None
+    }
+
+    /// Stage spliced multimodal embeddings (with an image fingerprint for
+    /// multi-turn prefix isolation) for the next engine prefill.
+    fn set_pending_image_prefill(&mut self, _image_hash: u64, _embeds: Vec<f32>) {}
+
+    /// Clear any staged multimodal embeddings after a declined engine run.
+    fn clear_pending_image_prefill(&mut self) {}
+
+    /// Whether a pipeline-parallel mesh that the bundle keeps itself is
+    /// active (Qwen4 PP). Default `false`, also for a model that owns its
+    /// mesh lifecycle ([`Self::owns_mesh_lifecycle`]).
+    fn pipeline_mesh(&self) -> bool {
+        false
+    }
+
     /// Downcast hatch for the architecture composition root.
     ///
     /// `hipfire-generate` legitimately needs the concrete bundle to call a
@@ -173,6 +266,13 @@ pub trait ArchModel: Send + std::any::Any {
         self.reset_session_state(gpu)
     }
 
+    /// [`Self::session_commit_live`] for a model run with the daemon's mesh
+    /// `Gpus` (a pipeline-parallel model publishes every band). Default is
+    /// the single-device commit.
+    fn session_commit_live_mesh(&mut self, _gpus: &mut Gpus, consumed: &[u32]) {
+        self.session_commit_live(consumed)
+    }
+
     /// [`Self::map_ahead_for_decode`] for a model that owns a mesh lifecycle:
     /// grow every rank's context-sized state. Default is the single-device
     /// map-ahead on the daemon `gpu`.
@@ -196,6 +296,19 @@ pub trait ArchModel: Send + std::any::Any {
     fn free_gpu_mesh(self: Box<Self>, gpu: &mut Gpu, _gpus: &mut Gpus) -> Result<(), String> {
         self.free_gpu(gpu);
         Ok(())
+    }
+
+    /// The model's engine-loop family contract ([`crate::mesh_family`]):
+    /// its step program, bindings, prompt schedule and session adapter.
+    /// `None` (the default) keeps the model on its own generation loop.
+    fn mesh_family(&mut self) -> Option<&mut dyn crate::mesh_family::MeshFamily> {
+        None
+    }
+
+    /// The model as the speculative verifier ([`crate::spec::SpecTarget`])
+    /// its drafter drives. `None` (the default): no speculative target.
+    fn spec_target(&mut self) -> Option<&mut dyn crate::spec::SpecTarget> {
+        None
     }
 }
 

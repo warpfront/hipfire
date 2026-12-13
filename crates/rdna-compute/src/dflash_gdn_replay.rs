@@ -208,7 +208,7 @@ pub(crate) struct GdnReplaySharedScratch {
 
 impl Gpu {
     /// Process-static part of [`Self::gdn_replay_ml_eligible`]: exact
-    /// gfx1201, the `HIPFIRE_GDN_REPLAY_ML_OFF` opt-out, the fast
+    /// gfx1201, the fast
     /// (single-end requant) GDN kernel, head_dim 128 and GQA divisibility.
     /// A replay tape arms its multi-layer tables at construction iff this
     /// holds, so the replay route never depends on later memory pressure.
@@ -220,7 +220,6 @@ impl Gpu {
         value_head_dim: usize,
     ) -> bool {
         self.arch_caps.is_gfx1201()
-            && !self.flags.gdn_replay_ml_off
             && !crate::norm::dn_requant_per_token()
             && key_head_dim == DFLASH_GDN_REPLAY_HEAD_DIM
             && value_head_dim == DFLASH_GDN_REPLAY_HEAD_DIM
@@ -302,15 +301,17 @@ impl Gpu {
     }
 
     /// Drop one holder of the `shape` entry acquired at `base`. The entry
-    /// returns to the pool once no tape holds it and no replay graph can
-    /// reference it; otherwise it stays at its address until unload. A
-    /// holder whose entry was already drained (unload) is a no-op.
+    /// is released once no tape holds it and no replay graph can reference
+    /// it (parked in the pool, or returned to HIP above its park limit, which
+    /// the 27B's 72 MiB region exceeds); otherwise it stays at its address
+    /// until unload. A holder whose entry was already drained (unload) is a
+    /// no-op.
     pub fn dflash_gdn_replay_scratch_release(
         &mut self,
         shape: GdnReplayScratchShape,
         base: *mut c_void,
     ) {
-        // bind_thread: skip — bookkeeping; the buffer goes to the pool, no device call.
+        // bind_thread: only for the release below, which can reach hipFree.
         let Some(s) = self.dflash_gdn_replay_scratch.get_mut(&shape) else {
             return;
         };
@@ -320,7 +321,13 @@ impl Gpu {
         s.refs = s.refs.saturating_sub(1);
         if s.refs == 0 && self.graphs.replay_graph_count() == 0 {
             if let Some(old) = self.dflash_gdn_replay_scratch.remove(&shape) {
-                self.pool.free(old.buf);
+                // The last tape of a shape is freed with its speculator, never
+                // per verify cycle.
+                if let Err(err) = self.bind_thread().and_then(|()| self.pool_release(old.buf)) {
+                    eprintln!(
+                        "dflash_gdn_replay: releasing the shared replay scratch failed: {err}"
+                    );
+                }
             }
         }
     }
@@ -378,7 +385,9 @@ impl Gpu {
             .map(|(_, s)| s)
             .collect();
         for s in entries {
-            self.pool.free(s.buf);
+            if let Err(err) = self.pool_release(s.buf) {
+                eprintln!("dflash_gdn_replay: releasing the shared replay scratch failed: {err}");
+            }
         }
     }
 

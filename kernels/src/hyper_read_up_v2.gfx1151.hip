@@ -24,7 +24,9 @@
 //     expression, with the compiled v_fma_mix_f32 / v_add_f32 operand order of `_swap` pinned
 //     (verified in `_swap`'s gfx1151 ISA: fma_mix(normalized word, gate, -0), add(value, r)).
 // Grid [hidden / 16, G], G <= ceil(N / 16); block HRU3_WAVES * 32 threads; dynamic LDS
-// 64 * (K + 8) * 2 + 16384 bytes.  hidden % 16 == 0, K == 320.
+// 64 * (K + 8) * 2 + 16384 bytes.  hidden % 16 == 0, K == HRU3_K (320: Flash-Next).  The 35B (low
+// rank 256) builds this source with HRU3_K_DEF 256, HRU3_XB 4 (XB must divide K / 16; it only paces
+// the X loads) and HRU3_ENTRY renamed (`HYPER_READ_UP_WMMA_GFX1151_K256_SRC`).
 
 #ifndef HRU3_XB
 #define HRU3_XB 5
@@ -32,7 +34,13 @@
 #ifndef HRU3_WAVES
 #define HRU3_WAVES 8
 #endif
-#define HRU3_K 320
+#ifndef HRU3_K_DEF
+#define HRU3_K_DEF 320
+#endif
+#ifndef HRU3_ENTRY
+#define HRU3_ENTRY hyper_read_up_wmma_bf16_gfx1151_v2
+#endif
+#define HRU3_K HRU3_K_DEF
 #define HRU3_KSTEPS (HRU3_K / 16)
 #define HRU3_LUT_LO 0x3b80u
 #define HRU3_LUT_HI 0x42b2u
@@ -94,7 +102,7 @@ static __device__ __forceinline__ hru3_bf16x16_t hru3_pack(uint4 a, uint4 b) {
     return __builtin_bit_cast(hru3_bf16x16_t, xp);
 }
 
-extern "C" __global__ __launch_bounds__(HRU3_WAVES * 32) void hyper_read_up_wmma_bf16_gfx1151_v2(
+extern "C" __global__ __launch_bounds__(HRU3_WAVES * 32) void HRU3_ENTRY(
     const unsigned short* __restrict__ W,
     const unsigned short* __restrict__ X,
     const _Float16* __restrict__ normalized,

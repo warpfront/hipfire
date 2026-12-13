@@ -186,7 +186,7 @@ pub const GL_CB3: [f32; 8] = [
 /// instrumented sweep.
 pub static MMQ_CURRENT_LAYER: AtomicUsize = AtomicUsize::new(0);
 
-fn pm4_dynamic_grid_enabled() -> bool {
+pub(crate) fn pm4_dynamic_grid_enabled() -> bool {
     // Multi-spelling ("1"/"true"/"yes"/"on") predicate preserved verbatim;
     // only the process-global cache is gone (the snapshot is the cache now).
     hipfire_config::process_value("HIPFIRE_REPLAY_PM4_DYNAMIC_GRID")
@@ -571,27 +571,43 @@ impl GpuTensor {
     /// Create a non-owning sub-view at a byte offset. For F32 tensors,
     /// `offset_elems` is the number of f32 elements to skip.
     /// The returned tensor is a view — do NOT free it.
+    ///
+    /// Panics when the view does not fit. Serve paths that must fail closed
+    /// (swap capture/restore) use [`Self::try_sub_offset`] instead.
     pub fn sub_offset(&self, offset_elems: usize, len_elems: usize) -> GpuTensor {
+        self.try_sub_offset(offset_elems, len_elems)
+            .expect("tensor sub-view exceeds accessible buffer prefix")
+    }
+
+    /// [`Self::sub_offset`] that returns the overflow or bounds failure
+    /// instead of panicking the caller.
+    pub fn try_sub_offset(
+        &self,
+        offset_elems: usize,
+        len_elems: usize,
+    ) -> Result<GpuTensor, String> {
         let element_size = self.dtype.size();
         let byte_off = offset_elems
             .checked_mul(element_size)
-            .expect("tensor sub-view offset overflow");
+            .ok_or_else(|| "tensor sub-view offset overflow".to_string())?;
         let byte_len = len_elems
             .checked_mul(element_size)
-            .expect("tensor sub-view length overflow");
+            .ok_or_else(|| "tensor sub-view length overflow".to_string())?;
         let byte_end = byte_off
             .checked_add(byte_len)
-            .expect("tensor sub-view range overflow");
-        assert!(
-            byte_end <= self.buf.size(),
-            "tensor sub-view exceeds accessible buffer prefix"
-        );
+            .ok_or_else(|| "tensor sub-view range overflow".to_string())?;
+        if byte_end > self.buf.size() {
+            return Err(format!(
+                "tensor sub-view exceeds accessible buffer prefix ({byte_end} > {})",
+                self.buf.size()
+            ));
+        }
         let ptr = unsafe { (self.buf.as_ptr() as *mut u8).add(byte_off) as *mut std::ffi::c_void };
-        GpuTensor {
+        Ok(GpuTensor {
             buf: unsafe { hip_bridge::DeviceBuffer::from_raw(ptr, byte_len) },
             shape: vec![len_elems],
             dtype: self.dtype,
-        }
+        })
     }
 
     /// Non-owning F16 view of the leading `elems` words (`2 * elems` bytes) of an F32 tensor, or
@@ -1008,7 +1024,7 @@ pub enum DType {
     /// 16-level codebook + 6-bit sub-scales). `K % 256 == 0`.
     GgmlIQ4XS,
     /// Qwen4 HC mixer weight as OCP E4M3 with a per-output-row power-of-two scale
-    /// (qt=57 `HC8E4M3Row`, exact gfx1201, `HIPFIRE_QWEN4_HC8`). Logical `[m, k]`; payload
+    /// (qt=57 `HC8E4M3Row`, exact gfx1201). Logical `[m, k]`; payload
     /// = `m*k` E4M3 bytes in the 512-B WMMA A-fragment tile order of
     /// `hc8::swizzle_hc8`, then `f32 s[m]`
     /// (`m*k + 4*m` bytes, see [`crate::hc8_weight::hc8_payload_bytes`]); the weight is
@@ -1017,6 +1033,12 @@ pub enum DType {
     /// BF16 / F16 (`Gpu::hc8_dequant_bf16`, the F16 shadow): every other consumer must refuse
     /// it by name.
     HC8E4M3Row,
+    /// Q8_0 values regrouped for wide decode loads (the Qwen4-35B-A3B decode copies of the HC
+    /// mixers, exact gfx1201). A row is `K / 256` records of 272 bytes: 256 offset-binary codes
+    /// (`u = q + 128`, `q` in `[-127, 127]`), then the eight f16 scales of the record's 32-element
+    /// blocks. Same values and bytes as `Q8_0` (34 B per 32), records 16-byte aligned. `K % 256
+    /// == 0`. Read only by the `qwen4_gemv_q8g` routes: every other consumer must refuse it.
+    Q8G256,
 }
 
 impl DType {
@@ -1085,7 +1107,8 @@ impl DType {
             | DType::GgmlQ6K
             | DType::GgmlQ8_0
             | DType::GgmlIQ4XS
-            | DType::HC8E4M3Row => 1, // byte-level
+            | DType::HC8E4M3Row
+            | DType::Q8G256 => 1, // byte-level
         }
     }
 
@@ -1113,7 +1136,9 @@ impl DType {
             DType::FP8E4M3PT => Some(k),
             DType::HFQ6G256 | DType::MQ6G256 | DType::MQ6G256V2 => grouped(256, 200),
             DType::MQ3G256 => grouped(256, 104),
-            DType::MQ2G256 | DType::MQ2G256Lloyd | DType::MQ2G256V2 => grouped(256, 72),
+            DType::MQ2G256 | DType::MQ2G256Lloyd | DType::MQ2G256V2 | DType::MQ2G256LloydU => {
+                grouped(256, 72)
+            }
             DType::MQ3G256Lloyd => grouped(256, 112),
             DType::MQ4G256Lloyd => grouped(256, 160),
             // E8 formats: a 16-byte row header, then per-32 blocks.
@@ -1132,6 +1157,8 @@ impl DType {
             DType::GgmlQ6K => grouped(256, 210),
             DType::GgmlQ8_0 => grouped(32, 34),
             DType::GgmlIQ4XS => grouped(256, 136),
+            // Q8G256: whole 272-byte records (256 codes + eight f16 scales).
+            DType::Q8G256 => grouped(256, 272),
             // MQ-I4 is planar (codes plane, then scale plane): no per-row
             // stride exists, and the size needs M as well as K.
             DType::MQ3I4G128R256
@@ -1205,7 +1232,7 @@ impl DType {
     /// **Forward-path-ready candidates not currently in the allow-list**
     /// (forward kernels exist but no `.hfq` file in tree ships sidecars
     /// for them — widen only after the quantizer side is verified to
-    /// emit sidecars and at least one coherence-gate row exercises the
+    /// emit sidecars and at least one conformance row exercises the
     /// combination):
     /// - `MQ6G256`
     /// - `MQ2G256`, `MQ2G256Lloyd`
@@ -1718,18 +1745,23 @@ pub struct Gpu {
     pub flags: Arc<FeatureFlags>,
     pub arch_caps: crate::arch_caps::ArchCaps,
     pub device_id: i32,
+    /// Sticky across replay reset, model unload, and successful HIP waits.
+    retained_quarantine: crate::railgun_quarantine::RetainedReplayQuarantine,
     /// Memory the admitted context still needs, set by the loader after a
     /// measured post-load fit so optional per-request allocations (DeltaNet
     /// checkpoints beyond the charged one) yield to it. `None` = no floor.
     pub kv_fit_floor: Option<KvFitFloor>,
+    /// EXPERT-M1 attestation: `Some(true)` iff every Inkling load on this device attested
+    /// `experts_symmetric` on all layers (sticky AND across loads); `None` until a load notes it.
+    pub(crate) expert_m1_attested: Option<bool>,
     /// Monotonic aggregate-MoE launch census ([`Gpu::moe_route_launch_census`]); plain adds,
     /// no locking, bumped after a successful launch submission.
     pub(crate) moe_route_census: crate::gemm::MoeRouteLaunchCensus,
     /// Row-completion counters and quarter scratch of `hyper_norm_gate_k4_outputs_f32`
-    /// (HIPFIRE_QWEN4_HC_PAIR_DECODE), allocated and zeroed on first use; the kernel's last
+    /// (the HC pair decode fusion), allocated and zeroed on first use; the kernel's last
     /// block of a row resets its counter, so it stays zero between launches.
     pub(crate) hc_pair_sync: Option<GpuTensor>,
-    /// Arrival counter of `moe_route_scatter_top10_wide_f32` (HIPFIRE_QWEN4_MOE_GLUE_FOLD b),
+    /// Arrival counter of `moe_route_scatter_top10_wide_f32` (the 9..=64-row router + scatter),
     /// allocated and zeroed on first use; the launch's last workgroup resets it, so it stays zero
     /// between launches. Eager launches only.
     pub(crate) moe_route_sync: Option<GpuTensor>,
@@ -1742,7 +1774,7 @@ pub struct Gpu {
     /// [`Gpu::set_moe32_gu`] overrides): the wide-pass gate/up `g32` kernel family replaces `o4_r8_x4`
     /// for more than 8 source rows on exact gfx1201 (shipped and planar layouts).
     pub(crate) moe32_gu: u8,
-    /// `HIPFIRE_QWEN4_MOE_DOWN_DNI` (default on, `0` kills; [`Gpu::set_moe_down_dni`] overrides): the
+    /// Default on ([`Gpu::set_moe_down_dni`] overrides for the byte oracle): the
     /// gfx1201 per-pick K = 640 down (<= 8 rows, eager) runs the `dni` kernel instead of `k640_r4`
     /// (bitwise equal output).
     pub(crate) moe_down_dni: bool,
@@ -1822,6 +1854,8 @@ pub struct Gpu {
     #[cfg(feature = "lab")]
     lab_kernel_fault: LabKernelFaultCountdown,
     #[cfg(feature = "lab")]
+    pub(crate) lab_a8_stale_down_sidecar: bool,
+    #[cfg(feature = "lab")]
     lab_projection_observer: Option<Arc<LabProjectionObserver>>,
     #[cfg(feature = "lab")]
     lab_launch_observer: Option<Arc<LabLaunchObserver>>,
@@ -1898,11 +1932,16 @@ pub struct Gpu {
     pub qwen4_trunk_iu4: bool,
     /// Armed only by the noncompact Qwen4 eager prefill wrapper.
     pub qwen4_trunk_iu4_prefill_scope: bool,
+    /// Qwen4 Q8_0 trunk projections of a prefill wider than the few-row window take the F16
+    /// WMMA GEMM (`gemm_q8_0_batched_chunked`) instead of the F32-exact scalar one. Declared by
+    /// the Qwen4 load from the routed-expert geometry (false for the sealed Flash-Next
+    /// geometry, whose Q8F16 trunk overlay keeps the F32 route); false otherwise.
+    pub qwen4_q8_prefill_wmma: bool,
     /// Artifact-level MQ3V2 (qt49) symmetric grid contract. Set by the model
     /// loader from HFQ `mq3v2.symmetric` metadata after group validation;
     /// false for legacy/asymmetric artifacts.
     pub mq3v2_symmetric: bool,
-    /// ADD-epilogue fold (gfx1151 V2B, `HIPFIRE_V2B_ADDEPI`): delta buffer
+    /// ADD-epilogue fold (gfx1151 V2B): delta buffer
     /// armed by the caller for the next residual GEMM, and the deferred add
     /// that GEMM left for the following IU4 RMSNorm. See
     /// [`Gpu::arm_residual_fold`].
@@ -2016,11 +2055,26 @@ pub struct Gpu {
     /// Also set for one gfx1151 Flash-Next prefill tile of fewer than 512 rows
     /// on the agent-turn append route.
     pub prefill_invariant_scope: bool,
+    /// True while the multi-slot layer body (`forward_slots::run_layers_slots`)
+    /// runs on exact gfx1100 with its decode-width routes enabled. Every
+    /// decode-width reroute that exists for the gfx1100 multi-slot retained
+    /// tape keys on this flag (the few-row MQ4G256V2 GEMV arms, the shared-down
+    /// sigmoid fold, the one-row sandwich GEMV, the decode-width fused router,
+    /// and recording the `ldsstage` gate_up/residual tiers), so a single-slot
+    /// forward (prefill tails, MTP/DFlash verify, a retained single-slot tape)
+    /// and every other arch keep the incumbent kernels and their bytes.
+    pub slots_decode_scope: bool,
     /// True while an ordinary (non-verify, non-decode) prefill forward runs
     /// ([`Gpu::ordinary_prefill_enter`]): GDN/FFN/attention producers take the canonical
     /// bulk recipe for every actual row count, and the Qwen4 route rows are the canonical
     /// chunk ([`Gpu::route_rows`]) WITHOUT the invariant profile's IU4 suppression.
     pub ordinary_prefill_scope: bool,
+    /// True while a split-exact short prompt prefill runs (Gemma 4 AR, HIPF-790): every
+    /// row's bits depend only on the rows up to it, so any prefix written by one such
+    /// prefill resumes another. No bulk prefill producer runs at any row count (the F16
+    /// WMMA projections stay row-independent), and the batched GQA attention takes its
+    /// row-exact entries.
+    pub short_prefill_scope: bool,
     /// Row-exact rows of the verify forward in flight (`0` = not a verify
     /// forward). Widens the few-row routes (`Gpu::few_row_limit`) so an
     /// n-row verify is bitwise the sequential decode rows; prefill and every
@@ -2031,8 +2085,8 @@ pub struct Gpu {
     /// 9..=64-row arms that are NOT bitwise the <=8-row route (lane WMMA, the trunk A8 projections,
     /// the MoE int8 gate/up chain, the int8 down) refuse while it is set.
     pub lane_row_exact_scope: bool,
-    /// Set by the HC read around its SIMT down/up projections so the dense prefill lane WMMA knob
-    /// (`HIPFIRE_QWEN4_PREFILL_LWMMA_DENSE`) never takes the HC mixers (the HC knob owns them).
+    /// Set by the HC read around its SIMT down/up projections so the dense prefill lane WMMA route
+    /// never takes the HC mixers (the HC route owns them).
     pub prefill_lwmma_dense_hold: bool,
     /// Actual singleton AR arithmetic for an eager verify window. The forward
     /// owner restores this host scope binding after success or error; it never
@@ -2069,7 +2123,7 @@ pub struct Gpu {
     /// forward's tile scopes; the route also never takes a call of at most `few_row_limit`
     /// rows, see [`Gpu::qwen4_moe_sym_iu4_applies`]).
     pub qwen4_moe_sym_iu4_floor: usize,
-    /// `HIPFIRE_QWEN4_PREFILL_LWMMA_WAVE_FLOOR` in scope: the fewest rows of a call that takes the
+    /// The floor in scope (`qwen4_prefill_lwmma_floor`): the fewest rows of a call that takes the
     /// prefill lane WMMA entries ([`Gpu::prefill_lwmma_dense_applies`] /
     /// [`Gpu::prefill_lwmma_hc_applies`]) instead of the 16..=64-row decode-shaped arms
     /// ([`Gpu::lane_wmma_applies`], the HC8 decode route). `WIDE_VERIFY_MAX_ROWS + 1` (65: no
@@ -2082,6 +2136,20 @@ pub struct Gpu {
 /// (`HIPFIRE_STEADY_READBACK_PINNED`, default on). `0` restores the pageable async copy plus
 /// stream wait. Read once when the [`Gpu`] is constructed.
 pub const STEADY_READBACK_PINNED_ENV: &str = "HIPFIRE_STEADY_READBACK_PINNED";
+
+/// What [`Gpu::first_use_marker`] compares: two markers differ when first-use
+/// cost was paid between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstUseMarker {
+    /// Bound kernel functions plus loaded modules.
+    pub kernels: usize,
+    /// Launches on the replay tape.
+    pub recorded_launches: usize,
+    /// Captured HIP-graph kernarg blobs.
+    pub graph_blobs: usize,
+    /// Replay lifecycle stage.
+    pub replay_state: crate::replay::ReplayState,
+}
 
 /// See [`Gpu::kv_fit_floor`]: plain data, no behaviour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2398,6 +2466,28 @@ impl Gpu {
             .ok()
             .and_then(|bdf| crate::uma_memory::carveout_total_bytes(&bdf));
         crate::uma_memory::gtt_backed(total as u64, carveout_total)
+    }
+
+    /// Whether device allocations also consume the host RAM/GTT pool.
+    /// Integrated GPUs with a BIOS VRAM carve-out keep a separate device heap;
+    /// `is_uma()` alone only describes the hardware, not allocation backing.
+    /// Match `device_mem_info`'s existing carve-out test. An unreadable carve-out
+    /// remains conservatively shared; a failed HIP capacity query is an error.
+    pub fn device_allocations_share_host_ram(&self) -> HipResult<bool> {
+        if let Some(snapshot) = self.emu_budget_snapshot() {
+            return Ok(snapshot.limits.uma);
+        }
+        if !self.is_uma() {
+            return Ok(false);
+        }
+        self.bind_thread()?;
+        let (_, total) = self.hip.get_vram_info()?;
+        let carveout = self
+            .hip
+            .device_pci_bus_id(self.device_id)
+            .ok()
+            .and_then(|bdf| crate::uma_memory::carveout_total_bytes(&bdf));
+        Ok(crate::uma_memory::gtt_backed(total as u64, carveout))
     }
 
     /// `(free, total)` device bytes for sizing allocations: `hipMemGetInfo`,
@@ -2767,6 +2857,15 @@ impl Gpu {
         self.lab_kernel_fault.disarm()
     }
 
+    /// Planted fault (oracle positive control): while armed, the A8 down producer
+    /// ([`Gpu::qwen4_moe_rotate128_i8`]) reserves its sidecar generation but launches nothing, so the
+    /// down GEMM consumes the bytes the previous generation (the gate/up sidecar) left in the shared
+    /// int8 scratch: a stale scratch generation.
+    #[cfg(feature = "lab")]
+    pub fn lab_plant_a8_stale_down_sidecar(&mut self, armed: bool) {
+        self.lab_a8_stale_down_sidecar = armed;
+    }
+
     /// Allocate the strict kernel-timing event pool outside the measured
     /// window. Errors when a pool is already held so a prepared pool is never
     /// silently dropped (event-destroy errors would be unobservable under Drop).
@@ -2962,13 +3061,112 @@ impl Gpu {
     /// `crate::graph::bind_thread`.
     #[inline]
     pub fn bind_thread(&self) -> HipResult<()> {
+        self.refuse_retained_quarantine()?;
         crate::graph::bind_thread(&self.hip, self.device_id)
+    }
+
+    /// Refuse reuse after an independent retained queue lost retirement proof.
+    /// This does not wait or reset the device. Detach and retain owners now,
+    /// before a caller can replace public replay/graph fields. Drop repeats the
+    /// retention defensively. Repeated calls keep the first reason and safely
+    /// retain empty replacements or any subsequently installed owners.
+    pub fn quarantine_retained_replay_owners(&mut self, reason: impl Into<String>) {
+        // bind_thread: skip — host-only owner quarantine must not invoke HIP.
+        self.retained_quarantine.mark(reason);
+        self.retain_unknown_replay_owners();
+    }
+
+    /// Why this device refuses all GPU work until process restart, if it does.
+    pub fn quarantined(&self) -> Option<String> {
+        // bind_thread: skip — host-only state query; binding would refuse here.
+        self.retained_quarantine.check().err()
+    }
+
+    #[inline]
+    fn refuse_retained_quarantine(&self) -> HipResult<()> {
+        self.retained_quarantine
+            .check()
+            .map_err(|reason| HipError::new(0, &reason))
+    }
+
+    fn retain_unknown_replay_owners(&mut self) {
+        // No bind, sync, unregister, unmap, or release is valid here. In
+        // particular, a successful HIP wait says nothing about PM4 retirement.
+        self.hip.retain_library_on_quarantine();
+        let owners = RetainedReplayOwnerBag {
+            pinned: self
+                .steady_readback_pinned
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+            host_leases: std::mem::replace(&mut self.host_leases, HostLeaseTable::new()),
+            mapped: self.slowlink_count_host.take(),
+            rocblas: self.rocblas.take(),
+            // Preserve prepared queues, HSA executable/kernarg owners, checks.
+            // Constructing the empty HIP controller makes no GPU call.
+            replay: std::mem::replace(
+                &mut self.replay,
+                crate::replay::ReplayController::new(crate::replay::ReplayBackendRequest::Hip),
+            ),
+            // hipGraphs retain pointers into these host-owned kernarg blobs.
+            graph_kernargs: (
+                std::mem::take(&mut self.graphs.capture_blobs),
+                std::mem::take(&mut self.graphs.ar_forward_blobs),
+                std::mem::take(&mut self.graphs.ar_segments),
+                std::mem::take(&mut self.graphs.verify.cache),
+                std::mem::take(&mut self.graphs.replay.cache),
+            ),
+        };
+        owners.retain();
+        #[cfg(feature = "kernel-timing")]
+        retain_taken(&mut self.kernel_timing_pool);
+        #[cfg(feature = "flash-attn-ck")]
+        {
+            retain_taken(&mut self.flash_attn_ck);
+            retain_taken(&mut self.flash_attn_ck_workspace);
+        }
+        // These descriptors have no HIP-free Drop today. Retain their owner
+        // registries too, so future metadata Drop cannot change the contract.
+        retain_taken(&mut self.modules);
+        retain_taken(&mut self.functions);
+        retain_taken(&mut self.vmm_arenas);
+        retain_taken(&mut self.orphan_vmm_arenas);
+        retain_taken(&mut self.host_mapped);
+        retain_taken(&mut self.device_wait);
+        retain_taken(&mut self.router_fault);
+        retain_taken(&mut self.active_stream);
+        retain_taken(&mut self.dflash_gdn_replay_scratch);
+        retain_taken(&mut self.fp16_shadow_cache);
+        retain_taken(&mut self.shared_i8_shadows);
+        retain_taken(&mut self.f16_shadow_arena);
+        std::mem::forget(std::mem::replace(
+            &mut self.pool,
+            crate::pool::GpuPool::new(),
+        ));
+        // Scratch's DeviceBuffer/GpuTensor/LaneWmmaScratch/GgmlScratch are
+        // explicit-free descriptors, with no physical-free Drop. Skipping the
+        // normal Drop body retains every scratch allocation, including AWQ.
+        // RouteLoad can own CPU compilation workers; do not join those while
+        // abandoning unknown GPU execution either.
+        retain_taken(&mut self.scratch.route_load);
+        // Opaque capture implementations may own more than host metadata.
+        retain_taken(&mut self.active_capture);
+        #[cfg(feature = "lab")]
+        {
+            retain_taken(&mut self.lab_projection_observer);
+            retain_taken(&mut self.lab_launch_observer);
+            retain_taken(&mut self.lab_g1_observer);
+        }
     }
 
     /// `bind_thread` for `&mut self -> ()` and `Drop` contexts. Delegates to
     /// `crate::graph::bind_thread_or_warn`.
     #[inline]
     pub fn bind_thread_or_warn(&self) {
+        if let Err(error) = self.refuse_retained_quarantine() {
+            eprintln!("[rdna-compute] {error}");
+            return;
+        }
         crate::graph::bind_thread_or_warn(&self.hip, self.device_id)
     }
 
@@ -3042,6 +3240,10 @@ impl Gpu {
                 ));
             }
         }
+        crate::railgun_quarantine::refuse_if_quarantined(
+            &crate::railgun_quarantine::DeviceKey::from_ordinal(id),
+        )
+        .map_err(|reason| HipError::new(0, &reason))?;
         let hip = HipRuntime::load()?;
         let count = hip.device_count()?;
         if count == 0 {
@@ -3053,6 +3255,13 @@ impl Gpu {
                 &format!("device id {id} out of range (count={count})"),
             ));
         }
+        let quarantine_device = hip
+            .device_pci_bus_id(id)
+            .map(|address| crate::railgun_quarantine::DeviceKey::from_pci(&address))
+            .unwrap_or_else(|_| crate::railgun_quarantine::DeviceKey::from_ordinal(id));
+        let retained_quarantine =
+            crate::railgun_quarantine::RetainedReplayQuarantine::for_device(quarantine_device, id)
+                .map_err(|reason| HipError::new(0, &reason))?;
         if let Ok(mode) = hipfire_config::developer_var("HIPFIRE_HIP_WAIT") {
             let mode_lc = mode.to_ascii_lowercase();
             let flags = match mode_lc.as_str() {
@@ -3207,6 +3416,7 @@ impl Gpu {
             flags,
             arch_caps,
             device_id: id,
+            retained_quarantine,
             moe_route_census: crate::gemm::MoeRouteLaunchCensus::default(),
             steady_readback_pinned: std::sync::Mutex::new(None),
             steady_readback_pinned_on: hipfire_config::developer_bool(
@@ -3221,7 +3431,7 @@ impl Gpu {
                 Ok("2") => 2,
                 _ => 1,
             },
-            moe_down_dni: hipfire_config::developer_bool("HIPFIRE_QWEN4_MOE_DOWN_DNI", true),
+            moe_down_dni: true,
             moe_dead_stores: hipfire_config::developer_bool("HIPFIRE_QWEN4_MOE_DEAD_STORES", false),
             moe_dead_poison: hipfire_config::developer_var("HIPFIRE_QWEN4_MOE_DEAD_POISON")
                 .ok()
@@ -3232,6 +3442,7 @@ impl Gpu {
             functions: HashMap::new(),
             pool: crate::pool::GpuPool::new(),
             kv_fit_floor: None,
+            expert_m1_attested: None,
             dflash_gdn_replay_scratch: HashMap::new(),
             vmm_arenas: HashMap::new(),
             vmm_generations: HashMap::new(),
@@ -3249,6 +3460,8 @@ impl Gpu {
             #[cfg(feature = "lab")]
             lab_kernel_fault: LabKernelFaultCountdown::default(),
             #[cfg(feature = "lab")]
+            lab_a8_stale_down_sidecar: false,
+            #[cfg(feature = "lab")]
             lab_projection_observer: None,
             #[cfg(feature = "lab")]
             lab_launch_observer: None,
@@ -3264,6 +3477,7 @@ impl Gpu {
             kernel_timing_replay_baseline: crate::replay::ReplayObservation::default(),
             gdn_lanes_f32_tables: Default::default(),
             scratch: crate::scratch::ScratchState {
+                inkling2_mix_pm: None,
                 mq_signs1: None,
                 mq_signs2: None,
                 mq_signs1_128: None,
@@ -3282,6 +3496,8 @@ impl Gpu {
                 ggml: Default::default(),
                 q8x_act: None,
                 mq6_fp8_x_rot: None,
+                hc_mixed_f16: None,
+                hc_mixed_f16_of: None,
                 fp16_x_scratch: None,
                 fp16_x_scratch_bytes: 0,
                 lane_wmma_scratch: None,
@@ -3363,6 +3579,7 @@ impl Gpu {
             iu4_verify_load: false,
             qwen4_trunk_iu4: false,
             qwen4_trunk_iu4_prefill_scope: false,
+            qwen4_q8_prefill_wmma: false,
             mq3v2_symmetric: false,
             residual_fold_arm: None,
             residual_fold_pending: None,
@@ -3421,7 +3638,9 @@ impl Gpu {
             qwen4_moe_down_a8_scratch_bytes: 0,
             lane_rows_scope: false,
             prefill_invariant_scope: false,
+            slots_decode_scope: false,
             ordinary_prefill_scope: false,
+            short_prefill_scope: false,
             wide_verify_rows: 0,
             lane_row_exact_scope: false,
             prefill_lwmma_dense_hold: false,
@@ -3461,6 +3680,11 @@ impl Gpu {
     /// symbol missing, handle init fail), logs once and leaves `None`.
     /// Callers always fall back to the non-rocBLAS path.
     pub fn try_init_rocblas(&mut self) {
+        // bind_thread: skip — reject quarantine before the existing device-binding path.
+        if let Err(error) = self.refuse_retained_quarantine() {
+            eprintln!("[rdna-compute] {error}");
+            return;
+        }
         self.bind_thread_or_warn();
         if self.rocblas.is_some() {
             return;
@@ -4270,6 +4494,34 @@ impl Gpu {
     /// Helper: launch a kernel using the blob path during graph capture,
     /// or the normal kernelParams path otherwise. The `blob_builder` closure
     /// constructs the KernargBlob; it's only called when capturing.
+    /// `HIPFIRE_LAUNCH_DUMP=N` prints the first `N` launch names, in order,
+    /// from this funnel. Developer diagnostic only: the eager body and the
+    /// retained recorder both pass here, so two dumps of the same step diff
+    /// into the exact launch where a retained route diverges from eager.
+    /// Unset prints nothing.
+    fn launch_dump_budget() -> usize {
+        static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| {
+            hipfire_config::developer_var("HIPFIRE_LAUNCH_DUMP")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        })
+    }
+
+    fn launch_dump_note(func_name: &str, grid: [u32; 3], block: [u32; 3]) {
+        let budget = Self::launch_dump_budget();
+        if budget == 0 {
+            return;
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        let index = SEEN.fetch_add(1, Ordering::Relaxed);
+        if index < budget {
+            eprintln!("[launch-dump] {index} {func_name} grid={grid:?} block={block:?}");
+        }
+    }
+
     pub(crate) fn launch_maybe_blob(
         &mut self,
         func_name: &str,
@@ -4288,6 +4540,60 @@ impl Gpu {
             ReplayLaunchBindings::NONE,
             &[],
             blob_builder,
+        )
+    }
+
+    /// Lab only: launch through the product funnel ([`Self::launch_maybe_blob`])
+    /// from a pre-built kernarg image. `args` lists `(offset, size)` of exactly
+    /// the explicit kernel arguments in offset order (the HIP kernelParams
+    /// path); at most 32. No heap allocation on the launch path: the parameter
+    /// pointers live in a stack array and point into `kernarg`, which is only
+    /// copied inside the blob closure (run when recording/observing).
+    #[cfg(feature = "lab")]
+    pub fn lab_launch_funnel(
+        &mut self,
+        func_name: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem: u32,
+        kernarg: &[u8],
+        args: &[(u32, u32)],
+    ) -> HipResult<()> {
+        const MAX_ARGS: usize = 32;
+        if args.len() > MAX_ARGS {
+            return Err(HipError::new(
+                1,
+                "lab_launch_funnel: more than 32 explicit kernel arguments",
+            ));
+        }
+        let mut params = [std::ptr::null_mut::<std::ffi::c_void>(); MAX_ARGS];
+        for (slot, &(offset, size)) in params.iter_mut().zip(args) {
+            let end = offset as usize + size as usize;
+            if end > kernarg.len() {
+                return Err(HipError::new(
+                    1,
+                    "lab_launch_funnel: kernel argument range outside the kernarg image",
+                ));
+            }
+            // SAFETY: `offset` is inside `kernarg` (checked above); HIP only
+            // reads through kernelParams.
+            *slot = unsafe { kernarg.as_ptr().add(offset as usize) } as *mut std::ffi::c_void;
+        }
+        self.launch_maybe_blob(
+            func_name,
+            grid,
+            block,
+            shared_mem,
+            &mut params[..args.len()],
+            || {
+                let mut blob = hip_bridge::KernargBlob::with_capacity(kernarg.len());
+                for chunk in kernarg.chunks(4) {
+                    let mut word = [0u8; 4];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    blob.push_u32(u32::from_le_bytes(word));
+                }
+                blob
+            },
         )
     }
 
@@ -4367,6 +4673,15 @@ impl Gpu {
         railgun_words: &[railgun::kernel::DeclaredWord],
         blob_builder: impl FnOnce() -> hip_bridge::KernargBlob,
     ) -> HipResult<()> {
+        self.refuse_retained_quarantine()?;
+        // A short launch inside a gfx1201 dispatch-cliff window gets one guarded extra workgroup
+        // (audited kernels only; a launch with a position-bound grid keeps its recorded grid).
+        let grid = if bindings.grid.is_none() {
+            crate::dispatch_cliff::padded_grid(self.arch_caps.is_gfx1201(), func_name, grid, block)
+        } else {
+            grid
+        };
+        Self::launch_dump_note(func_name, grid, block);
         self.ensure_route_modules_preloaded()?;
         // Fail closed before the recorder / capture tapes see the launch: an
         // oversized grid.y/grid.z must never be recorded, captured, or clamped.
@@ -4495,6 +4810,9 @@ impl Gpu {
     pub fn replay_recorded_hip_prefix(&self, count: usize) -> HipResult<()> {
         self.bind_thread()?;
         self.refuse_unprepared_route("replay_recorded_hip_prefix")?;
+        self.replay
+            .authorize_retained_launch()
+            .map_err(|reason| hip_bridge::HipError::new(0, &reason))?;
         if count > self.replay.recorded_launches().len() {
             return Err(hip_bridge::HipError::new(
                 0,
@@ -4538,6 +4856,9 @@ impl Gpu {
     pub fn replay_recorded_hip_prefix_at(&self, count: usize, position: usize) -> HipResult<()> {
         self.bind_thread()?;
         self.refuse_unprepared_route("replay_recorded_hip_prefix_at")?;
+        self.replay
+            .authorize_retained_launch()
+            .map_err(|reason| hip_bridge::HipError::new(0, &reason))?;
         let launches = self.replay.recorded_launches();
         if count > launches.len() {
             return Err(hip_bridge::HipError::new(
@@ -4686,6 +5007,11 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_route_modules_preloaded()?;
+        let grid = if bindings.grid.is_none() {
+            crate::dispatch_cliff::padded_grid(self.arch_caps.is_gfx1201(), func_name, grid, block)
+        } else {
+            grid
+        };
         // Fail closed before the recorder / capture tapes see the launch.
         self.hip
             .validate_launch_grid(grid)
@@ -4910,8 +5236,8 @@ impl Gpu {
         if self.functions.contains_key(func_name) {
             return self
                 .compiler
-                .code_objects()
-                .check_function_image(func_name, image.as_bytes())
+                .code_objects_mut()
+                .check_function_image(func_name, &image)
                 .map_err(|reason| hip_bridge::HipError::new(0, &reason));
         }
         self.scratch.route_load.admit_unplanned(
@@ -5183,16 +5509,12 @@ impl Gpu {
     }
 
     /// Whether this Gpu backs the gathered QSA workspace with a stable-VA
-    /// VMM owner: gfx1151, gfx1201, or gfx1100 unless
-    /// `HIPFIRE_QWEN4_VMM_GFX1100=0` (the arches with evidence for it), a
-    /// platform the VMM KV backend is certified on (not native Windows, not
-    /// WSL without its unsafe override), and a runtime answering the VMM
+    /// VMM owner: gfx1151, gfx1201 or gfx1100 (the arches with evidence for
+    /// it), a platform the VMM KV backend is certified on (not native Windows,
+    /// not WSL without its unsafe override), and a runtime answering the VMM
     /// granularity query. Everything else keeps the legacy contiguous slot.
     pub(crate) fn qsa_gather_vmm_capable(&self) -> bool {
-        (self.arch_caps.is_gfx1151()
-            || self.arch_caps.is_gfx1201()
-            || (self.arch_caps.is_gfx1100()
-                && hipfire_config::devices::qwen4_vmm_gfx1100_enabled()))
+        (self.arch_caps.is_gfx1151() || self.arch_caps.is_gfx1201() || self.arch_caps.is_gfx1100())
             && hipfire_config::devices::vmm_kv_platform_refusal().is_none()
             && self.vmm_recommended_granularity().is_ok()
     }
@@ -5907,9 +6229,13 @@ impl Gpu {
 
     /// Row admission of a bulk prefill producer: the historic `n >= 64` outside the ordinary
     /// prefill intent; any positive actual extent inside it (the physical-extent half of the
-    /// decision stays with the callee's own bounds).
+    /// decision stays with the callee's own bounds). None inside the short prompt prefill
+    /// ([`Self::short_prefill_scope`]).
     #[inline]
     pub(crate) fn prefill_rows_admit(&self, n: usize) -> bool {
+        if self.short_prefill_scope {
+            return false;
+        }
         n >= 64 || (n > 0 && self.ordinary_prefill_active())
     }
 
@@ -5949,7 +6275,7 @@ impl Gpu {
     /// per workgroup), and the gfx1201 iu4 MMQ consumer handles partial
     /// 128-row tiles natively (zero-filled slab / guarded writeback), so the
     /// old %128 multiple was grid convenience only.
-    /// Default on for the IU4 route (`HIPFIRE_GFX12_SILU_QUANT_FUSED=0` opts out).
+    /// Exact gfx1201 IU4 route only.
     pub fn iu4_silu_quant_fused_active(&self, batch: usize, k: usize) -> bool {
         self.flags.gfx12_silu_quant_fused_enabled()
             && !self.a8_prefill_active(batch, k)
@@ -5961,7 +6287,7 @@ impl Gpu {
             && k % 256 == 0
     }
     /// True when a gfx1201 slices-2-4 producer+quant fusion is live for this
-    /// call: IU4 + `HIPFIRE_GFX12_PRODUCER_QUANT_FUSED` on exact gfx1201 +
+    /// call: IU4 on exact gfx1201 +
     /// eager (no replay/capture) + K constraint of the iu4 MMQ consumer. Any
     /// batch >= 64 (any batch >= 1 inside the IU4 verify scope), same
     /// row-parallel justification as `iu4_silu_quant_fused_active`; the GDN
@@ -6060,8 +6386,8 @@ impl Gpu {
         }
     }
     /// True when a gfx11 sigmoid/gated-norm producer+quant fusion is live
-    /// for this call: IU4 + `HIPFIRE_GFX11_PRODUCER_QUANT_FUSED` on
-    /// gfx1100/gfx1151 + eager (no replay/capture) + K constraint of the
+    /// for this call: IU4 on exact gfx1100/gfx1151 +
+    /// eager (no replay/capture) + K constraint of the
     /// iu4 MMQ consumer. Any batch >= 64, same row-parallel justification
     /// as `iu4_producer_quant_fused_active`; the GDN fused producer
     /// additionally requires head_dim == 128 at its callsite helper.
@@ -6076,7 +6402,7 @@ impl Gpu {
             && k % 256 == 0
     }
     /// True when the gfx1201 FP8-stream producer fusion is live for this
-    /// call: `HIPFIRE_GFX12_FP8_STREAM=1` on exact gfx1201 + eager (no
+    /// call: exact gfx1201 + eager (no
     /// replay/capture) + K constraint of the MQ4v2 FP8 consumer (`k % 256
     /// == 0`). Any batch >= 64: the producer grid is row-parallel in batch
     /// (one workgroup per row), and the fp8 kernels mask partial N tiles
@@ -6133,6 +6459,20 @@ impl Gpu {
         self.graphs.capture_blobs.len()
     }
 
+    /// This load's first-use state: it changes whenever the load pays
+    /// first-use cost (a kernel bound or compiled, a launch recorded on the
+    /// replay tape, a graph blob captured, a replay lifecycle transition such
+    /// as a tape recorded, validated or re-armed). Field reads only.
+    pub fn first_use_marker(&self) -> FirstUseMarker {
+        // bind_thread: skip — reads counters and the replay state, no HIP calls.
+        FirstUseMarker {
+            kernels: self.functions.len() + self.modules.len(),
+            recorded_launches: self.replay.recorded_launches().len(),
+            graph_blobs: self.graphs.capture_blobs.len(),
+            replay_state: self.replay.state(),
+        }
+    }
+
     /// Debug-only assertion that the HipGraph and Replay tapes would agree.
     /// Call after a body that was captured via both mechanisms (or after two
     /// separate captures of the same body, passing the other count).
@@ -6164,6 +6504,10 @@ impl Gpu {
     /// Returns `true` if MMQ is safe for this weight, `false` if it should
     /// fall back to WMMA.
     pub fn mmq_screen_weight(&mut self, a_raw: &GpuTensor, m: usize, k: usize) -> bool {
+        // bind_thread: skip — reject quarantine before the existing device-binding path.
+        if self.refuse_retained_quarantine().is_err() {
+            return false;
+        }
         self.bind_thread_or_warn();
         let key = a_raw.buf.as_ptr() as usize;
         if let Some(&safe) = self.mmq_screen.cache.get(&key) {
@@ -6970,6 +7314,49 @@ impl Gpu {
         self.f16_shadow_arena.root_capacities(DeviceBuffer::size)
     }
 
+    /// Reserve VA for a VMM-backed tensor without mapping any physical
+    /// memory. The caller maps granules with [`Self::vmm_map_at`] and must
+    /// refresh the owner's safe size with [`Self::refresh_vmm_owner_size`]
+    /// before any whole-tensor copy/read checks.
+    pub unsafe fn reserve_vmm_tensor(
+        &mut self,
+        shape: &[usize],
+        dtype: DType,
+        access_devices: &[i32],
+    ) -> HipResult<GpuTensor> {
+        self.bind_thread()?;
+        let numel = shape
+            .iter()
+            .try_fold(1usize, |product, &dimension| product.checked_mul(dimension))
+            .ok_or_else(|| HipError::new(0, "VMM tensor element count overflowed"))?;
+        let byte_size = numel
+            .checked_mul(dtype.size())
+            .ok_or_else(|| HipError::new(0, "VMM tensor byte size overflowed"))?;
+        let arena = VmmArena::reserve(&self.hip, self.device_id, byte_size)?;
+        // `access_devices` is applied by the first `vmm_map_at`; reserve has
+        // no mapped range to set access on yet.
+        let _ = access_devices;
+        self.register_vmm_arena(arena, byte_size, shape, dtype)
+    }
+
+    /// Rebuild the owning descriptor after the arena's mapped prefix
+    /// changed. The base address is stable; only the safe byte length moves.
+    pub fn refresh_vmm_owner_size(&mut self, tensor: &mut GpuTensor) -> HipResult<()> {
+        self.bind_thread()?;
+        let key = tensor.buf.as_ptr() as usize;
+        let logical_bytes = tensor.byte_size();
+        let arena = self.vmm_arenas.get(&key).ok_or_else(|| {
+            HipError::new(
+                0,
+                &format!("tensor at 0x{key:x} is not a registered VMM owner"),
+            )
+        })?;
+        // SAFETY: exactly one owner descriptor replaces the previous owner
+        // for the same registered arena; the old descriptor never freed it.
+        tensor.buf = unsafe { arena.owner_buffer(logical_bytes)? };
+        Ok(())
+    }
+
     /// Reserve a dense virtual tensor and optionally map its initial prefix.
     /// The returned tensor follows the normal kernel ABI, but its ownership is
     /// registered separately so `free_tensor` releases VMM handles instead of
@@ -7701,6 +8088,60 @@ impl Gpu {
         self.grow_vmm_tensor_impl(tensor, additional_bytes, access_devices, true)
     }
 
+    /// Map `size` fresh bytes at a granularity-aligned `offset` in a VMM
+    /// owner's reservation. Used by the multi-slot KV page pool; unlike
+    /// [`Self::grow_vmm_tensor`], it may leave holes and does not change the
+    /// tensor's logical size.
+    pub fn vmm_map_at(
+        &mut self,
+        tensor: &GpuTensor,
+        offset: usize,
+        size: usize,
+        access_devices: &[i32],
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let key = tensor.buf.as_ptr() as usize;
+        if !self.vmm_arenas.contains_key(&key) {
+            return Err(HipError::new(
+                0,
+                &format!("tensor at 0x{key:x} is not a registered VMM owner"),
+            ));
+        }
+        self.vmm_pool_headroom(size);
+        let arena = self.vmm_arenas.get_mut(&key).expect("checked above");
+        arena.map_at(&self.hip, offset, size, access_devices)
+    }
+
+    /// True when the arena registered at this tensor's base can never be
+    /// mapped again (a failed `map_at` left it `releasing`). The shared paged
+    /// mapper poisons itself on this so a permanently unmappable pool reports
+    /// a mapping fault instead of a retryable capacity refusal forever.
+    pub fn vmm_arena_unmappable(&self, tensor: &GpuTensor) -> bool {
+        let key = tensor.buf.as_ptr() as usize;
+        self.vmm_arenas
+            .get(&key)
+            .is_some_and(|arena| arena.unmappable())
+    }
+
+    /// Unmap and release one pool page previously mapped with
+    /// [`Self::vmm_map_at`]. Synchronizes every access device first.
+    pub fn vmm_unmap_at(
+        &mut self,
+        tensor: &GpuTensor,
+        offset: usize,
+        size: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let key = tensor.buf.as_ptr() as usize;
+        let arena = self.vmm_arenas.get_mut(&key).ok_or_else(|| {
+            HipError::new(
+                0,
+                &format!("tensor at 0x{key:x} is not a registered VMM owner"),
+            )
+        })?;
+        arena.unmap_at(&self.hip, offset, size)
+    }
+
     fn grow_vmm_tensor_impl(
         &mut self,
         tensor: &mut GpuTensor,
@@ -8428,6 +8869,11 @@ impl Gpu {
     /// Release every lease of `prefix` and free its slab. Attempts everything and
     /// returns the first error.
     pub fn free_vmm_prefixes(&mut self, prefix: VmmPrefixSet) -> HipResult<()> {
+        // bind_thread: skip — reject quarantine before the existing device-binding path.
+        if let Err(error) = self.refuse_retained_quarantine() {
+            std::mem::forget(prefix);
+            return Err(error);
+        }
         // Release must run even when the thread bind fails, or the leases leak.
         self.bind_thread_or_warn();
         let VmmPrefixSet { entries, slab, .. } = prefix;
@@ -9103,16 +9549,14 @@ impl Gpu {
         self.take_device_wait_error()
     }
 
-    /// The active stream when the steady-state copies run on it
-    /// (`HIPFIRE_STREAM_ORDERED_COPIES`, default on); `None` puts them back on the legacy null
-    /// stream. A blocking copy on the null stream enqueues a packet on its own hardware queue that
+    /// The active stream, which the steady-state copies run on; `None` (no active stream) puts
+    /// them on the legacy null stream. A blocking copy on the null stream enqueues a packet on
+    /// its own hardware queue that
     /// waits for the work queued on the active stream; when the queue mapper places that queue
     /// on the same CP pipe as the active stream's, the CP time-slices the two for as long as the
     /// packet waits, and every dispatch on the device pays the slice.
     pub fn steady_copy_stream(&self) -> Option<&hip_bridge::Stream> {
-        self.active_stream
-            .as_ref()
-            .filter(|_| self.flags.stream_ordered_copies)
+        self.active_stream.as_ref()
     }
 
     /// Blocking D→H copy of `src`'s first `dst.len()` bytes, ordered on
@@ -9338,7 +9782,9 @@ impl Gpu {
         Ok(tensor)
     }
 
-    /// Free a tensor. Contiguous buffers return to the pool. VMM owners run
+    /// Free a tensor. A contiguous buffer of at most
+    /// [`crate::pool::MAX_PARKED_BYTES`] returns to the pool; a larger one
+    /// goes back to HIP at once (see [`Self::pool_release`]). VMM owners run
     /// arena release once: success removes the registration; failure **retains**
     /// the arena for [`Self::retry_vmm_cleanup`] / [`Self::ensure_vmm_cleaned`]
     /// and returns the error (never a false clean free).
@@ -9406,10 +9852,57 @@ impl Gpu {
                 &format!("refusing to pool non-owning tensor at 0x{key:x}"),
             ))
         } else {
-            self.pool.free(tensor.buf);
-            Ok(())
+            self.pool_release(tensor.buf)
         }
     }
+
+    /// Hand a freed contiguous buffer to the pool, which parks it or, above
+    /// [`crate::pool::MAX_PARKED_BYTES`], returns it to HIP.
+    ///
+    /// The `hipFree` of a large buffer is ordered after the work queued on the
+    /// active stream (the same synchronization as
+    /// [`Self::release_tensor_immediate`]). It never runs while `hipFree` and
+    /// stream synchronization are illegal: a large buffer freed inside a HIP
+    /// graph capture, a PM4/plan recording or a capture-mode body stays
+    /// parked until the next drain or out-of-memory retry, which also keeps
+    /// its address valid for the graph or tape that recorded it. A caller that
+    /// frees a buffer above the limit more often than once per request owns
+    /// it instead (see the prefill scratch owner), or this path would
+    /// `hipMalloc` and `hipFree` it every time.
+    pub(crate) fn pool_release(&mut self, buf: DeviceBuffer) -> HipResult<()> {
+        let direct = buf.size() > crate::pool::MAX_PARKED_BYTES && self.hip_free_allowed();
+        if direct {
+            if let Some(stream) = self.active_stream.as_ref() {
+                if let Err(err) = self.hip.stream_synchronize(stream) {
+                    // Pending work could not be proven finished: park, never free.
+                    let _ = self.pool.release(&self.hip, buf, false);
+                    return Err(err);
+                }
+            }
+        }
+        self.pool.release(&self.hip, buf, direct)
+    }
+
+    /// Whether `hipFree`, and the stream synchronization before it, may run
+    /// now: false while a graph capture is open (the Gpu's capture flags and
+    /// a HIP query of the active stream, which also covers a capture begun
+    /// with [`Self::begin_stream_capture`]) or a plan/PM4 tape is recording.
+    /// An unanswerable query counts as "not allowed".
+    fn hip_free_allowed(&self) -> bool {
+        if self.graphs.capture_mode
+            || self.graphs.verify.capturing.is_some()
+            || self.graphs.replay.capturing.is_some()
+            || self.replay.is_recording()
+            || self.hip.plan_active()
+        {
+            return false;
+        }
+        match self.active_stream.as_ref() {
+            Some(stream) => matches!(self.hip.stream_is_capturing(stream), Ok(false)),
+            None => true,
+        }
+    }
+
     /// Calibration capture hook for an instrumented linear: if a collector is
     /// armed and `weight`'s buffer pointer is a known calibration target, invoke
     /// `capture(name, input)`. Zero-cost (`is_none()` + return) when no collector
@@ -9673,6 +10166,106 @@ impl Gpu {
         )
     }
 
+    /// Routed (per-expert) batched Hessian accumulation, one launch for every expert:
+    ///
+    /// * `unit[e,i,j] += Σ_s x[sel[s],i]·x[sel[s],j]`
+    /// * `weighted[e,i,j] += Σ_s w[s]·x[sel[s],i]·x[sel[s],j]`
+    ///
+    /// with `s` over `offsets[e]..offsets[e+1]`. `x` is `[rows, k]` F32; `sel` (`i32`,
+    /// one per routed entry, sorted by expert), `w` (`f32`, the same order) and `offsets`
+    /// (`i32`, `experts + 1`) describe the routing. `unit` / `weighted` are
+    /// `[experts, k, k]` F32, ADDED into (caller zeroes once); either may be `None`
+    /// (skipped), and `weighted` needs `w`. Only each block's upper triangle (tile column
+    /// >= tile row) is accumulated; the lower triangle stays as it was, and a reader
+    /// mirrors it when it writes the matrix out. Experts with no
+    /// entries cost one early-exit block per tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calib_hessian_routed_f32(
+        &mut self,
+        x: &GpuTensor,
+        sel: &GpuTensor,
+        w: Option<&GpuTensor>,
+        offsets: &GpuTensor,
+        unit: Option<&GpuTensor>,
+        weighted: Option<&GpuTensor>,
+        experts: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        if weighted.is_some() && w.is_none() {
+            return Err(HipError::new(
+                0,
+                "calib_hessian_routed_f32: a weighted accumulator needs the weights",
+            ));
+        }
+        if experts == 0 || experts > 65535 || k == 0 || k > i32::MAX as usize {
+            return Err(HipError::new(
+                0,
+                &format!("calib_hessian_routed_f32: bad geometry experts={experts} k={k}"),
+            ));
+        }
+        let block_bytes = k
+            .checked_mul(k)
+            .and_then(|elements| elements.checked_mul(experts))
+            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| HipError::new(0, "calib_hessian_routed_f32: accumulator overflows"))?;
+        for (name, tensor) in [("unit", unit), ("weighted", weighted)] {
+            if tensor.is_some_and(|t| t.buf.size() < block_bytes) {
+                return Err(HipError::new(
+                    0,
+                    &format!("calib_hessian_routed_f32: {name} accumulator smaller than {experts} x {k} x {k} F32"),
+                ));
+            }
+        }
+        if offsets.buf.size() < (experts + 1) * std::mem::size_of::<i32>() {
+            return Err(HipError::new(
+                0,
+                "calib_hessian_routed_f32: offsets hold fewer than experts + 1 entries",
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "calib_reduce",
+            crate::kernels::CALIB_REDUCE_SRC,
+            "calib_hessian_routed_f32",
+        )?;
+        let x_ptr = x.buf.as_ptr();
+        let sel_ptr = sel.buf.as_ptr();
+        let w_ptr = w.map_or(std::ptr::null_mut::<c_void>(), |t| t.buf.as_ptr());
+        let off_ptr = offsets.buf.as_ptr();
+        let a_ptr = unit.map_or(std::ptr::null_mut::<c_void>(), |t| t.buf.as_ptr());
+        let b_ptr = weighted.map_or(std::ptr::null_mut::<c_void>(), |t| t.buf.as_ptr());
+        let k_i = k as i32;
+        let tile = 16u32;
+        let tiles = (k as u32).div_ceil(tile);
+        let mut params: Vec<*mut c_void> = vec![
+            &x_ptr as *const _ as *mut c_void,
+            &sel_ptr as *const _ as *mut c_void,
+            &w_ptr as *const _ as *mut c_void,
+            &off_ptr as *const _ as *mut c_void,
+            &a_ptr as *const _ as *mut c_void,
+            &b_ptr as *const _ as *mut c_void,
+            &k_i as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "calib_hessian_routed_f32",
+            [tiles, tiles, experts as u32],
+            [tile, tile, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(x_ptr);
+                blob.push_ptr(sel_ptr);
+                blob.push_ptr(w_ptr);
+                blob.push_ptr(off_ptr);
+                blob.push_ptr(a_ptr);
+                blob.push_ptr(b_ptr);
+                blob.push_i32(k_i);
+                blob
+            },
+        )
+    }
+
     /// Free a newly allocated ordinary contiguous tensor immediately via HIP
     /// `free`, without returning the buffer to the reusable pool.
     ///
@@ -9680,7 +10273,9 @@ impl Gpu {
     /// created (e.g. via [`Self::zeros`]) and must not race a pending async
     /// memset on the active stream, and for one-off load scratch the pool
     /// would otherwise keep. Rejects VMM owners and borrowed buffers
-    /// with the same policy as [`Self::free_tensor`].
+    /// with the same policy as [`Self::free_tensor`]. During graph capture or
+    /// tape/plan recording it falls back to `free_tensor`: no synchronization
+    /// or hipFree may invalidate the open capture or its recorded pointers.
     pub fn release_tensor_immediate(&mut self, tensor: GpuTensor) -> HipResult<()> {
         self.bind_thread()?;
         let key = tensor.buf.as_ptr() as usize;
@@ -9701,6 +10296,9 @@ impl Gpu {
                 0,
                 &format!("refusing to free non-owning tensor at 0x{key:x}"),
             ));
+        }
+        if !self.hip_free_allowed() {
+            return self.free_tensor(tensor);
         }
         // zeros() may have queued an async memset on the active stream; free
         // must not race that write.
@@ -9789,6 +10387,11 @@ impl Gpu {
     /// Drain the GPU memory pool. Actually calls hipFree on all pooled buffers.
     /// Call after model unload to return VRAM to the system.
     pub fn drain_pool(&mut self) {
+        // bind_thread: skip — reject quarantine before the existing device-binding path.
+        if let Err(error) = self.refuse_retained_quarantine() {
+            eprintln!("[rdna-compute] {error}");
+            return;
+        }
         self.bind_thread_or_warn();
         self.pool.drain(&self.hip);
         self.hip.slab_flush();
@@ -9811,6 +10414,11 @@ impl Gpu {
     ///     entry returns to the pool, so a model swap never inherits one; a
     ///     tape that outlived the unload fails loudly at its next replay.
     pub fn invalidate_weight_caches(&mut self) {
+        // bind_thread: skip — reject quarantine before the existing device-binding path.
+        if let Err(error) = self.refuse_retained_quarantine() {
+            eprintln!("[rdna-compute] {error}");
+            return;
+        }
         self.bind_thread_or_warn();
         self.clear_shadow_borrow();
         self.mmq_screen.cache.clear();
@@ -9941,6 +10549,11 @@ impl Gpu {
     ///   * replay_graph_cache + replay_warmed_up + replay_capturing_n:
     ///     DFlash per-n_steps tape-replay graphs.
     pub fn invalidate_graph_state(&mut self) {
+        // bind_thread: skip — reject quarantine before the existing device-binding path.
+        if let Err(error) = self.refuse_retained_quarantine() {
+            eprintln!("[rdna-compute] {error}");
+            return;
+        }
         self.bind_thread_or_warn();
         self.graphs.graph_destroy(&self.hip, self.device_id);
         self.graphs
@@ -10170,6 +10783,99 @@ impl Gpu {
             &mut params,
             blob_builder,
         )
+    }
+
+    /// Load the boundary kernel and allocate the wait block now, outside any
+    /// capture and before the first boundary: a rank that compiled the module
+    /// between two boundaries would hold every peer's bounded wait for that
+    /// long. (The gather copy kernels are registry modules, compiled at load.)
+    pub fn prepare_ep_boundary(&mut self) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_device_wait_block()?;
+        self.ensure_kernel(
+            "ep_boundary_signal_wait",
+            crate::kernels::EP_BOUNDARY_SRC,
+            "ep_boundary_signal_wait",
+        )
+    }
+
+    /// One EP cross-device boundary (#863, `kernels/src/ep_boundary.hip`): on
+    /// this GPU's stream, increment this rank's epoch word `epochs[self_rank]`
+    /// with system-scope release, then wait with system-scope acquire until
+    /// every `epochs[0..n_ranks]` reached the new epoch. No host epoch: every
+    /// rank runs the same boundary sequence from zeroed words, so the launch
+    /// is identical each time and a retained body can replay it. The wait is
+    /// bounded ([`crate::device_wait`]); a timeout or a host poison is reported
+    /// by [`Self::take_device_wait_error`].
+    pub fn ep_boundary_signal_wait(
+        &mut self,
+        epochs: [usize; 8],
+        n_ranks: usize,
+        self_rank: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !(2..=8).contains(&n_ranks) || self_rank >= n_ranks || epochs[..n_ranks].contains(&0) {
+            return Err(HipError::new(
+                0,
+                "ep_boundary_signal_wait: n_ranks must be 2..=8, self_rank < n_ranks and every epoch word non-null",
+            ));
+        }
+        self.ensure_kernel(
+            "ep_boundary_signal_wait",
+            crate::kernels::EP_BOUNDARY_SRC,
+            "ep_boundary_signal_wait",
+        )?;
+        let wait_block = self.device_wait_block()?;
+        // Unused slots repeat this rank's own word: never read past `n_ranks`.
+        let words = epochs.map(|word| {
+            let word = if word == 0 { epochs[self_rank] } else { word };
+            word as *mut c_void
+        });
+        let own = words[self_rank];
+        let mut ranks_i32 = n_ranks as i32;
+        let mut params: [*mut c_void; 11] = [
+            &own as *const _ as *mut c_void,
+            &words[0] as *const _ as *mut c_void,
+            &words[1] as *const _ as *mut c_void,
+            &words[2] as *const _ as *mut c_void,
+            &words[3] as *const _ as *mut c_void,
+            &words[4] as *const _ as *mut c_void,
+            &words[5] as *const _ as *mut c_void,
+            &words[6] as *const _ as *mut c_void,
+            &words[7] as *const _ as *mut c_void,
+            &mut ranks_i32 as *mut _ as *mut c_void,
+            &wait_block as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "ep_boundary_signal_wait",
+            [1, 1, 1],
+            [64, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(own);
+                for word in words {
+                    blob.push_ptr(word);
+                }
+                blob.push_i32(n_ranks as i32);
+                blob.push_ptr(wait_block);
+                blob
+            },
+        )
+    }
+
+    /// A handle that poisons this GPU's bounded waits from any host thread
+    /// (allocating the wait block if needed). It must not be used after this
+    /// `Gpu` is dropped.
+    pub fn device_wait_poison(&mut self) -> HipResult<crate::device_wait::DeviceWaitPoison> {
+        self.bind_thread()?;
+        self.ensure_device_wait_block()?;
+        Ok(self
+            .device_wait
+            .as_ref()
+            .expect("allocated above")
+            .poison_handle())
     }
 
     /// [`Self::ep_gather_rows_by_owner`] with explicit owners (balanced EP
@@ -10457,6 +11163,11 @@ impl Gpu {
     /// layout switch so the next forward cannot replay stale K/V modes, base
     /// pointers, or kernarg blobs baked under the prior tier.
     pub fn invalidate_for_kv_mode_switch(&mut self) {
+        // bind_thread: skip — reject quarantine before the existing device-binding path.
+        if let Err(error) = self.refuse_retained_quarantine() {
+            eprintln!("[rdna-compute] {error}");
+            return;
+        }
         // bind_thread: skip — invalidate_graph_state binds; replay.poison is CPU.
         self.invalidate_graph_state();
         // Retained AQL/PM4 tapes capture KV base pointers and tier-dependent
@@ -10471,6 +11182,11 @@ impl Gpu {
     /// bucket grows. The allocation change is intentional and recoverable, so
     /// retained replay is re-armed rather than placed in sticky fallback.
     pub fn invalidate_for_layout_growth(&mut self) {
+        // bind_thread: skip — reject quarantine before the existing device-binding path.
+        if let Err(error) = self.refuse_retained_quarantine() {
+            eprintln!("[rdna-compute] {error}");
+            return;
+        }
         // bind_thread: skip — invalidate_graph_state binds; rearm is CPU.
         self.invalidate_graph_state();
         self.replay.rearm_after_layout_growth();
@@ -10497,6 +11213,10 @@ impl Gpu {
     /// Growth inside a capture keeps the historical behaviour (warmup-first
     /// flows size scratch before capturing, so this is not expected).
     pub fn invalidate_for_scratch_growth(&mut self) {
+        if let Err(error) = self.refuse_retained_quarantine() {
+            eprintln!("[rdna-compute] {error}");
+            return;
+        }
         // Every growth is announced here first: cached railgun skeletons key on
         // this epoch (pointers into a replaced scratch buffer go stale).
         crate::scratch::note_scratch_growth();
@@ -10582,6 +11302,16 @@ impl Gpu {
         crate::profiler::GpuCapability,
         Vec<crate::profiler::KernelProfile>,
     ) {
+        // bind_thread: skip — reject quarantine before the existing device-binding path.
+        if let Err(error) = self.refuse_retained_quarantine() {
+            eprintln!("[rdna-compute] {error}; profiling cached code without GPU queries");
+            return crate::profiler::profile_kernels_with_hint(
+                &self.arch,
+                0,
+                self.compiler.compiled_kernels(),
+                None,
+            );
+        }
         self.bind_thread_or_warn();
         let vram = self.hip.get_vram_info().map(|(_, t)| t as u64).unwrap_or(0);
         let cu_hint = self
@@ -10689,11 +11419,111 @@ pub fn lab_extract_device_bytes<'a>(image: &'a [u8], arch: &str) -> Option<&'a [
     crate::scratch::device_code_object(image, arch)
 }
 
+/// Owner roles whose automatic Drop can release execution resources or host
+/// kernargs. Real GPU fields populate this bag before Gpu's fields auto-drop.
+/// CPU tests check all roles together; hardware retirement still needs the
+/// source audit and a GPU oracle, not a fake or uninitialized Gpu.
+#[allow(dead_code)]
+struct RetainedReplayOwnerBag<P, H, M, B, R, G> {
+    pinned: P,
+    host_leases: H,
+    mapped: M,
+    rocblas: B,
+    replay: R,
+    graph_kernargs: G,
+}
+
+impl<P, H, M, B, R, G> RetainedReplayOwnerBag<P, H, M, B, R, G> {
+    fn retain(self) {
+        std::mem::forget(self);
+    }
+}
+
+/// Replace a quarantined owner with its genuine empty value before automatic
+/// field drop. Forgetting only `&mut owner` would still drop its fields.
+fn retain_taken<T: Default>(owner: &mut T) {
+    std::mem::forget(std::mem::take(owner));
+}
+
+#[cfg(test)]
+mod retained_replay_owner_tests {
+    use super::RetainedReplayOwnerBag;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct DropProbe(Arc<AtomicUsize>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn quarantine_bag_preserves_every_owned_role_after_outer_drop() {
+        let counts: Vec<_> = (0..7).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let mut owners = Some(RetainedReplayOwnerBag {
+            pinned: DropProbe(Arc::clone(&counts[0])),
+            host_leases: std::collections::HashMap::from([(
+                7,
+                Arc::new(DropProbe(Arc::clone(&counts[1]))),
+            )]),
+            mapped: DropProbe(Arc::clone(&counts[2])),
+            rocblas: DropProbe(Arc::clone(&counts[3])),
+            replay: vec![DropProbe(Arc::clone(&counts[4]))],
+            graph_kernargs: vec![
+                vec![DropProbe(Arc::clone(&counts[5]))],
+                vec![DropProbe(Arc::clone(&counts[6]))],
+            ],
+        });
+        owners.take().unwrap().retain();
+        drop(owners);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            assert_eq!(Arc::strong_count(count), 2);
+        }
+    }
+
+    #[test]
+    fn normal_bag_drop_releases_every_role_once() {
+        let counts: Vec<_> = (0..6).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let owners = RetainedReplayOwnerBag {
+            pinned: DropProbe(Arc::clone(&counts[0])),
+            host_leases: DropProbe(Arc::clone(&counts[1])),
+            mapped: DropProbe(Arc::clone(&counts[2])),
+            rocblas: DropProbe(Arc::clone(&counts[3])),
+            replay: DropProbe(Arc::clone(&counts[4])),
+            graph_kernargs: DropProbe(Arc::clone(&counts[5])),
+        };
+        drop(owners);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert_eq!(Arc::strong_count(count), 1);
+        }
+    }
+
+    #[test]
+    fn raw_hip_handles_have_no_automatic_release() {
+        // The quarantine branch skips their explicit release sites. If these
+        // wrappers gain RAII, the inventory must be revisited.
+        assert!(!std::mem::needs_drop::<hip_bridge::Module>());
+        assert!(!std::mem::needs_drop::<hip_bridge::Function>());
+        assert!(!std::mem::needs_drop::<hip_bridge::Stream>());
+        assert!(!std::mem::needs_drop::<hip_bridge::Graph>());
+        assert!(!std::mem::needs_drop::<hip_bridge::GraphExec>());
+    }
+}
+
 impl Drop for Gpu {
     /// Defensive: bind owning device before any future per-field `Drop`
     /// impls call `hipFree` etc. Uses `bind_thread_or_warn` to avoid
     /// panic-in-Drop from `bind_thread`'s `debug_assert!`.
     fn drop(&mut self) {
+        if self.refuse_retained_quarantine().is_err() {
+            self.retain_unknown_replay_owners();
+            return;
+        }
         // Before any bind/free: drop every registered module handle while the
         // runtime and `self.modules` are still alive (no-op unless flagged).
         crate::scratch::qsa_code_check_unregister_all(&self.modules);
@@ -11377,6 +12207,9 @@ mod tests {
         assert_eq!(DType::MQ4G128V2.row_bytes(640), Some(5 * 68));
         assert_eq!(DType::MQ4G128V2.row_bytes(129), Some(2 * 68));
         assert_eq!(DType::MQ6G256V2.row_bytes(2560), Some(10 * 200));
+        // qt51 is the unrotated sibling of qt19: the same 72-byte groups.
+        assert_eq!(DType::MQ2G256LloydU.row_bytes(2048), Some(8 * 72));
+        assert_eq!(DType::MQ2G256Lloyd.row_bytes(2048), Some(8 * 72));
         assert_eq!(DType::MFP4G32E8SOA.row_bytes(2560), Some(16 + 80 + 80 * 16));
         assert_eq!(DType::MFP4G32E8.row_bytes(4096), Some(2192));
         assert_eq!(DType::MFP4G32E8SOA.row_bytes(4096), Some(2192));

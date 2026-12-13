@@ -108,9 +108,12 @@ impl PrefillMode {
     /// `HIPFIRE_RAON_PREFILL` (`serial` | `batched`); unset means batched.
     /// Anything else is a named error, never a silent fallback.
     pub fn from_env() -> Result<Self, String> {
-        match hipfire_config::developer_var("HIPFIRE_RAON_PREFILL") {
-            Err(_) => Ok(Self::Batched),
-            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+        match rdna_compute::FeatureFlags::process()
+            .raon_prefill
+            .as_deref()
+        {
+            None => Ok(Self::Batched),
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
                 "" | "batched" => Ok(Self::Batched),
                 "serial" => Ok(Self::Serial),
                 other => Err(format!(
@@ -167,6 +170,9 @@ pub struct RaonBundle {
     /// corpus; `1` forces it; `0` never). `None` keeps the decode route
     /// byte-identical and allocation-free.
     pub(crate) railgun: Option<Box<RaonRailgunOwner>>,
+    /// The per-layer state the engine loop's one-owner mesh plans
+    /// ([`crate::mesh::raon_state_manifest`]).
+    pub(crate) mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
 }
 
 impl RaonBundle {
@@ -209,18 +215,19 @@ impl RaonBundle {
                 match state.fit_mirror_budget(gpu) {
                     Ok(rows) => eprintln!(
                         "raon1_mini: expanded K/V mirror budget {rows} rows of {} reserved context \
-                         ({} B/token, {}); contexts beyond it use the absorbed route (HIPFIRE_RAON_MLA_ABSORB)",
+                         ({} B/token, {}); contexts beyond it use the absorbed route",
                         state.max_seq(),
                         crate::state::mirror_row_bytes(state.dims()),
                         match (state.dims().mirror_q8, state.dims().mirror_bf16_if_covered) {
                             (true, _) => "Q8 (HIPFIRE_RAON_MIRROR_Q8)",
                             (false, true) => "BF16: speculative slot, covers the reserved context",
-                            (false, false) => "BF16: Q8 mirror off (HIPFIRE_RAON_MIRROR_Q8=0 or HIPFIRE_RAON_ATTN_TILED=0)",
+                            (false, false) => "BF16: Q8 mirror off (HIPFIRE_RAON_MIRROR_Q8=0)",
                         }
                     ),
                     Err(e) => eprintln!("raon1_mini: mirror budget refit failed ({e}); keeping the admission estimate"),
                 }
                 let eos = config.eos_token_ids.clone();
+                let mesh_state = crate::mesh::raon_state_manifest(&config);
                 let mut bundle = Self {
                     config,
                     weights,
@@ -236,6 +243,7 @@ impl RaonBundle {
                     gpu_arch: arch,
                     session: None,
                     railgun: None,
+                    mesh_state,
                 };
                 bundle.railgun = RaonRailgunOwner::from_config(&bundle, gpu);
                 Ok(bundle)
@@ -412,6 +420,19 @@ impl RaonBundle {
         }
     }
 
+    /// One prompt epoch of the engine loop: the step
+    /// [`session_prefill`](Self::session_prefill) runs for the same piece
+    /// (decode stream drained first), so the rows are the legacy prefill's.
+    pub(crate) fn engine_prompt_chunk(
+        &mut self,
+        gpu: &mut Gpu,
+        piece: &[u32],
+        want_logits: bool,
+    ) -> Result<(), String> {
+        drain_decode_stream(gpu)?;
+        self.forward_chunk(gpu, piece, want_logits)
+    }
+
     /// One prefill step: `piece` (1..=[`prefill_step_rows`](Self::prefill_step_rows)
     /// rows) from the slot's current position. `want_logits` leaves the last
     /// row's logits in [`logits`](Self::logits).
@@ -549,25 +570,21 @@ impl RaonBundle {
         Some(result)
     }
 
-    /// Prefill `prompt` skipping the `reused` tokens `ArchModel::session_plan`
-    /// returned (0 = cold): begin through the driver (restore, or cold reset),
-    /// run the rest in prefill chunks that stop at every armed snapshot
-    /// boundary, and leave the LAST prompt token's logits in
-    /// [`logits`](Self::logits). Without a cache `reused` must be 0. Reports
-    /// `prefill_progress` after every chunk. A failure leaves the slot
-    /// partially advanced: the caller resets it.
+    /// Begin a prefill of `prompt` on `route` that skips the `reused` tokens
+    /// `ArchModel::session_plan` returned (0 = cold): restore through the
+    /// driver, or cold reset, and arm the snapshot boundaries the prefill
+    /// reports through [`session_piece_end`](Self::session_piece_end) and
+    /// [`session_reached`](Self::session_reached). Without a cache `reused`
+    /// must be 0.
     ///
     /// The driver runs without live continuation, so every resume point is a
     /// position of the cold chunk grid and the result equals a cold prefill's.
-    ///
-    /// Returns with the decode stream drained (see [`drain_decode_stream`]), so
-    /// the caller's logits readback, whichever stream it uses, has nothing in
-    /// flight to wait on.
-    pub fn session_prefill(
+    pub(crate) fn session_begin(
         &mut self,
         gpu: &mut Gpu,
         prompt: &[u32],
         reused: usize,
+        route: SessionRoute,
     ) -> Result<(), String> {
         require_whole_band(&self.weights, "session prefill")?;
         let len = prompt.len();
@@ -583,7 +600,7 @@ impl RaonBundle {
             ));
         }
         match self.with_session(|session, bundle| {
-            session.begin(gpu, bundle, prompt, SessionRoute::Ar, reused, false)
+            session.begin(gpu, bundle, prompt, route, reused, false)
         }) {
             Some(result) => {
                 result?;
@@ -601,29 +618,53 @@ impl RaonBundle {
                 self.state.n_tokens()
             ));
         }
-        let step = self.prefill_step_rows();
+        Ok(())
+    }
+
+    /// End of the prefill piece that starts at `pos` of a prefill ending at
+    /// `end`: one prefill step, cut at the next armed snapshot boundary.
+    pub(crate) fn session_piece_end(&self, pos: usize, end: usize) -> Result<usize, String> {
+        let boundary = self.session.as_ref().and_then(SessionDriver::next_boundary);
+        crate::session::piece_end(pos, end, self.prefill_step_rows(), boundary)
+    }
+
+    /// After a prefill piece that ended at `pos`: capture the snapshot armed
+    /// there, if any.
+    pub(crate) fn session_reached(&mut self, gpu: &mut Gpu, pos: usize) -> Result<(), String> {
+        if self.session.as_ref().and_then(SessionDriver::next_boundary) != Some(pos) {
+            return Ok(());
+        }
+        self.with_session(|session, bundle| session.at_turn_boundary(gpu, bundle, pos))
+            .unwrap_or(Ok(()))
+    }
+
+    /// Prefill `prompt` skipping the `reused` tokens `ArchModel::session_plan`
+    /// returned (0 = cold): begin through the driver
+    /// ([`session_begin`](Self::session_begin)), run the rest in prefill
+    /// chunks that stop at every armed snapshot boundary, and leave the LAST
+    /// prompt token's logits in [`logits`](Self::logits). Reports
+    /// `prefill_progress` after every chunk. A failure leaves the slot
+    /// partially advanced: the caller resets it.
+    ///
+    /// Returns with the decode stream drained (see [`drain_decode_stream`]), so
+    /// the caller's logits readback, whichever stream it uses, has nothing in
+    /// flight to wait on.
+    pub fn session_prefill(
+        &mut self,
+        gpu: &mut Gpu,
+        prompt: &[u32],
+        reused: usize,
+    ) -> Result<(), String> {
+        self.session_begin(gpu, prompt, reused, SessionRoute::Ar)?;
+        let len = prompt.len();
         let mut pos = reused;
         while pos < len {
-            let boundary = self.session.as_ref().and_then(SessionDriver::next_boundary);
-            if boundary.is_some_and(|b| b <= pos) {
-                return Err(format!(
-                    "raon1_mini: session boundary {} is not past position {pos}",
-                    boundary.unwrap_or(0)
-                ));
-            }
-            let stop = boundary.unwrap_or(len).min(len);
-            for piece in prompt[pos..stop].chunks(step) {
-                pos += piece.len();
-                drain_decode_stream(gpu)?;
-                self.forward_chunk(gpu, piece, pos == len)?;
-                hipfire_runtime::prefill_progress::report(pos, len);
-            }
-            if boundary == Some(stop) {
-                self.with_session(|session, bundle| {
-                    session.at_boundary(gpu, bundle, &prompt[..stop])
-                })
-                .unwrap_or(Ok(()))?;
-            }
+            let end = self.session_piece_end(pos, len)?;
+            drain_decode_stream(gpu)?;
+            self.forward_chunk(gpu, &prompt[pos..end], end == len)?;
+            pos = end;
+            hipfire_runtime::prefill_progress::report(pos, len);
+            self.session_reached(gpu, pos)?;
         }
         drain_decode_stream(gpu)
     }
@@ -1061,6 +1102,7 @@ impl RaonBundle {
             gpu_arch: _,
             session,
             railgun,
+            mesh_state: _,
         } = self;
         if railgun.as_ref().is_some_and(|o| o.is_quarantined()) {
             // The railgun queue may still be executing against these tensors:

@@ -2,10 +2,25 @@
 //! chain, qwen3 dense transformer) is the only arch-specific seam — see
 //! [`DsparkBody`]. Everything else (main_proj ingest, markov head, confidence
 //! head, window orchestration) lives here.
+//!
+//! Two proposal bindings share the one [`DsparkDrafter`] window loop, selected
+//! at build time:
+//! * legacy ([`build_dspark_speculator`]): seed bootstrap + last-verify
+//!   multi-slot context, `main_proj` ingest, shared [`run_heads`] scoring
+//!   (Qwen3, DeepSeek V4);
+//! * committed context ([`build_dspark_committed_speculator`]): the body owns
+//!   its persistent context projections over EVERY committed target row
+//!   (streamed from prefill, forced advance and each window's consumed rows),
+//!   the fixed fill-in block and its own scoring ([`DsparkCommittedBody`];
+//!   Inkling-2-Mini).
 use crate::dspark_block_controller::WindowCost;
+use crate::sampler::{apply_logit_policy_cpu, SamplerConfig};
 use crate::spec::{
-    accept_greedy_prefix, MtpDrafter, MtpSpeculator, MtpWindow, SpecGrammar, SpecRequestConfig,
-    SpecScratch, SpecTarget, Speculator,
+    accept_greedy_prefix, terminal_prefix_replay, GreedyAccept, MtpDrafter, MtpSpeculator,
+    MtpWindow, SpecGrammar, SpecRequestConfig, SpecScratch, SpecTapSink, SpecTarget, Speculator,
+};
+use crate::spec_sampling::{
+    accept_sampled_prefix, naive_target_sampler, PenaltyHistory, SampleSpec, SparseDist, SpecRng,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -301,6 +316,119 @@ pub struct DraftResult {
     /// only if a future consumer needs them — it costs a `[block, vocab]` d2h.
     pub logits: Vec<f32>,
     pub confidence: Vec<f32>,
+}
+
+/// A sampled-proposal callback of [`DsparkCommittedBody::score_block_with`]:
+/// `(step, host logit row) -> proposal token`.
+pub type DraftPick<'a> = dyn FnMut(usize, &mut [f32]) -> Result<u32, String> + 'a;
+
+/// The target taps a committed-context body consumes for every committed row,
+/// in row order. `taps` are target-defined capture ids (Inkling-2-Mini: the
+/// streams entering visits 5, 23 and 41 of the looped schedule, then 48 = the
+/// final normalized state); a feature row is `taps.len() × dim` F32.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DsparkTapSchema {
+    pub taps: Vec<usize>,
+    pub dim: usize,
+}
+
+impl DsparkTapSchema {
+    /// F32 values per committed row.
+    pub fn row_floats(&self) -> usize {
+        self.taps.len() * self.dim
+    }
+}
+
+/// The committed-context proposal binding: the body keeps its own context
+/// projections for every committed target row `[0, committed_len)`, drafts a
+/// fixed `block_size` fill-in block for an anchor at `committed_len`, and
+/// scores it itself. The shared [`DsparkDrafter`] still owns verify,
+/// acceptance, EOS, the emit budget and target commit; it streams the taps of
+/// every row the target consumes (prefill, forced advance, the anchor plus the
+/// accepted drafts of each window, never the unconsumed bonus/replacement)
+/// into [`Self::ingest_committed`] in position order.
+pub trait DsparkCommittedBody {
+    fn tap_schema(&self) -> &DsparkTapSchema;
+    /// Rows of the drafted block (anchor + fill-in), independent of `k`.
+    fn block_size(&self) -> usize;
+    /// Maximum proposals per window (`block_size - 1` for a fill-in block).
+    fn proposal_capacity(&self) -> usize;
+    /// Whether the body drafts at all. `false` is a copy-only route (no
+    /// sidecar): [`Self::draft_block`] and [`Self::score_block_with`] are
+    /// never called, a window without a copy proposal is a plain one-row
+    /// target step, and the body only tracks the committed length.
+    fn can_draft(&self) -> bool {
+        true
+    }
+    /// The mechanism name a drafting body runs under (stats, proof lines).
+    fn mechanism(&self) -> &'static str {
+        "dspark"
+    }
+    /// Whether this body's learned blocks verify through the target's exact
+    /// batched window ([`SpecTarget::set_batched_verify`]) instead of the lazy
+    /// one-row walk. `false` (the DSpark body's default) keeps the walk, which
+    /// pays one target forward per emitted token; a body whose proposals are
+    /// accepted deeply enough to repay the all-rows window opts in.
+    fn verify_learned_in_window(&self) -> bool {
+        false
+    }
+    /// Committed rows ingested so far; the next anchor sits at this position.
+    fn committed_len(&self) -> usize;
+    /// Exclusive bound on the absolute positions a drafted block may occupy.
+    /// A window whose block would cross it runs as a true AR step (`k = 0`).
+    fn position_capacity(&self) -> usize;
+    /// Append committed rows `[start, start + rows)`. `taps` holds
+    /// `rows × tap_schema().row_floats()` F32 (position-major, tap order)
+    /// before any draft rounding. `start` must equal [`Self::committed_len`].
+    fn ingest_committed(
+        &mut self,
+        gpu: &mut Gpu,
+        taps: &GpuTensor,
+        start: usize,
+        rows: usize,
+    ) -> Result<(), String>;
+    /// Drop committed rows `[len, committed_len)` (a terminal-prefix repair
+    /// keeps only a prefix of the last window's rows). At most one window
+    /// (`block_size` rows) may be dropped.
+    fn truncate_committed(&mut self, gpu: &mut Gpu, len: usize) -> Result<(), String>;
+    /// Run the draft tower for anchor `seed` at `position == committed_len()`,
+    /// writing the normalized block hidden `[block_size, dim]` into `x_head`.
+    fn draft_block(
+        &mut self,
+        gpu: &mut Gpu,
+        seed: u32,
+        position: usize,
+        x_head: &GpuTensor,
+    ) -> Result<(), String>;
+    /// Score fill-in rows `1..=k` of `x_head`: `tokens.len() == k`, no
+    /// confidence. The greedy proposal: each step's first-maximum.
+    fn score_block(
+        &mut self,
+        gpu: &mut Gpu,
+        x_head: &GpuTensor,
+        seed: u32,
+        k: usize,
+    ) -> Result<DraftResult, String> {
+        self.score_block_with(gpu, x_head, seed, k, None)
+    }
+    /// [`Self::score_block`], optionally with a proposal sampler. With
+    /// `pick = Some(f)` every step hands its host logit row (the draft's
+    /// own softcapped logits, mutable scratch) to `f(step, row)`, which
+    /// returns the proposal token of that step; the body feeds that token
+    /// to the next step (the draft is a Markov chain over its own
+    /// proposals) and returns the tokens. The sampled route builds the
+    /// exact proposal law `q_step` from the row inside `f`.
+    fn score_block_with(
+        &mut self,
+        gpu: &mut Gpu,
+        x_head: &GpuTensor,
+        seed: u32,
+        k: usize,
+        pick: Option<&mut DraftPick<'_>>,
+    ) -> Result<DraftResult, String>;
+    /// Forget every committed row (cold start, reset).
+    fn reset(&mut self, gpu: &mut Gpu) -> Result<(), String>;
+    fn free(self: Box<Self>, gpu: &mut Gpu);
 }
 
 // ── private helpers (ported from hipfire-arch-deepseek4::forward) ────────────
@@ -1056,9 +1184,10 @@ fn upload_f32(gpu: &mut Gpu, v: &[f32]) -> Result<GpuTensor, String> {
     Ok(t)
 }
 
-/// Generic DSpark drafter: window orchestration over any [`DsparkBody`].
+/// Generic DSpark drafter: window orchestration over either proposal binding
+/// ([`DsparkBinding`]).
 ///
-/// ## Context bookkeeping (Stage 2+)
+/// ## Legacy context bookkeeping (Stage 2+)
 ///
 /// After each verify+accept window, the multi-slot context for the NEXT window
 /// is the verify-forward's accepted-prefix hidden at the target's extract layers
@@ -1074,13 +1203,14 @@ fn upload_f32(gpu: &mut Gpu, v: &[f32]) -> Result<GpuTensor, String> {
 /// `capture_seed_main_hidden` (matching `_init_context`), giving `ctx_len=1`.
 /// After the first window the loop uses the verify hidden directly and skips
 /// `capture_seed_main_hidden` entirely.
+///
+/// ## Committed-context binding
+///
+/// See [`DsparkCommittedBody`]: no seed bootstrap and no multi-slot cache;
+/// every consumed target row's taps go to the body, which must hold exactly
+/// the rows before each window's anchor.
 pub struct DsparkDrafter {
-    body: Box<dyn DsparkBody>,
-    weights: DsparkWeights,
-    /// Per-stage final norm fed to [`run_heads`].
-    stage_norm: GpuTensor,
-    /// lm-head weight fed to [`run_heads`].
-    lm_head: GpuTensor,
+    binding: DsparkBinding,
     conf_threshold: f32,
     block: usize,
     ctx_capacity: usize,
@@ -1120,32 +1250,618 @@ pub struct DsparkDrafter {
     ctx_positions: Vec<usize>,
     /// Per-window phase profiler; active only when `HIPFIRE_DSPARK_PROFILE=1`.
     profiler: DsparkProfiler,
+    /// Rejection-sampling state of a temp>0 request on the committed binding.
+    sampled: Option<SampledWindow>,
+    /// The n-gram copy lane of the committed binding (`None`: DSpark windows
+    /// only): a copy hit takes the window, else the body drafts (or, with
+    /// no drafting body, the window is a one-row target step).
+    copy: Option<crate::copy_lane::CopyLane>,
+    /// Windows of this request the DSpark body drafted / that ran as plain
+    /// one-row target steps (the copy lane's own windows are in its stats).
+    dspark_windows: usize,
+    ar_windows: usize,
     /// Adaptive block-size controller.
     block_controller: crate::dspark_block_controller::BlockController,
+    /// Measured spec → AR break-even line ([`Self::with_retire_break_even`]).
+    retire: Option<crate::spec_retire::BreakEven>,
+}
+
+/// The proposal binding a [`DsparkDrafter`] drives, fixed at build time.
+enum DsparkBinding {
+    /// Seed bootstrap + multi-slot context + shared [`run_heads`].
+    Legacy(LegacyBinding),
+    /// Persistent committed context + body-owned scoring.
+    Committed(CommittedBinding),
+}
+
+struct LegacyBinding {
+    body: Box<dyn DsparkBody>,
+    weights: DsparkWeights,
+    /// Per-stage final norm fed to [`run_heads`].
+    stage_norm: GpuTensor,
+    /// lm-head weight fed to [`run_heads`].
+    lm_head: GpuTensor,
+}
+
+struct CommittedBinding {
+    body: Box<dyn DsparkCommittedBody>,
+    /// `(window_start, seed)` of the last window, retained for
+    /// [`MtpDrafter::mtp_repair_terminal_prefix`] until the next step, advance,
+    /// prefill or reset.
+    last_window: Option<(usize, u32)>,
+    /// Device chunk the target streams prefill / forced-advance taps into.
+    tap_chunk: Option<GpuTensor>,
+}
+
+/// Rows per prefill / forced-advance tap chunk of the committed binding.
+const COMMITTED_TAP_CHUNK_ROWS: usize = 256;
+
+/// [`SpecTapSink`] feeding a committed body.
+struct CommittedTapSink<'a> {
+    body: &'a mut dyn DsparkCommittedBody,
+    chunk: &'a GpuTensor,
+    rows_capacity: usize,
+}
+
+impl SpecTapSink for CommittedTapSink<'_> {
+    fn chunk(&self) -> &GpuTensor {
+        self.chunk
+    }
+
+    fn rows_capacity(&self) -> usize {
+        self.rows_capacity
+    }
+
+    fn on_rows(&mut self, gpu: &mut Gpu, start: usize, rows: usize) -> Result<(), String> {
+        if rows > self.rows_capacity {
+            return Err(format!(
+                "dspark committed tap sink: {rows} rows exceed the {}-row chunk",
+                self.rows_capacity
+            ));
+        }
+        self.body.ingest_committed(gpu, self.chunk, start, rows)
+    }
+}
+
+impl CommittedBinding {
+    /// Stream the target's rows for `tokens` at `start_pos` into the body.
+    fn advance(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        tokens: &[u32],
+        start_pos: usize,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<crate::spec::SpecAdvance, String> {
+        if self.body.committed_len() != start_pos {
+            return Err(format!(
+                "dspark committed binding: target advance from {start_pos} but the draft holds {} committed rows (a gap cannot be re-bootstrapped from a seed)",
+                self.body.committed_len()
+            ));
+        }
+        let row_floats = self.body.tap_schema().row_floats();
+        // The chunk holds at least what the target's forward partition needs
+        // (a blocked prefill block), else the default row count.
+        let chunk_rows = COMMITTED_TAP_CHUNK_ROWS.max(target.spec_tap_chunk_rows(gpu));
+        if self
+            .tap_chunk
+            .as_ref()
+            .is_some_and(|chunk| chunk.numel() < chunk_rows * row_floats)
+        {
+            if let Some(old) = self.tap_chunk.take() {
+                let _ = gpu.free_tensor(old);
+            }
+        }
+        if self.tap_chunk.is_none() {
+            self.tap_chunk = Some(
+                gpu.alloc_tensor(&[chunk_rows * row_floats], DType::F32)
+                    .map_err(|e| format!("dspark committed binding: alloc tap chunk: {e:?}"))?,
+            );
+        }
+        let chunk = self.tap_chunk.as_ref().expect("allocated above");
+        let rows_capacity = chunk.numel() / row_floats;
+        let mut sink = CommittedTapSink {
+            body: self.body.as_mut(),
+            chunk,
+            rows_capacity,
+        };
+        let out = target.spec_advance_taps_gpu(gpu, tokens, start_pos, abort, &mut sink)?;
+        if matches!(out, crate::spec::SpecAdvance::Ready { .. })
+            && self.body.committed_len() != start_pos + tokens.len()
+        {
+            return Err(format!(
+                "dspark committed binding: target delivered taps through {} for an advance to {}",
+                self.body.committed_len(),
+                start_pos + tokens.len()
+            ));
+        }
+        Ok(out)
+    }
+}
+
+/// A distribution row under the request's logit policy: `policy` (repeat /
+/// presence / frequency penalties over `history`, blocked ids) applied to
+/// `row` in place, then the AR sampler's truncation (`spec`: pool, top-k,
+/// min-p, nucleus) and softmax. With a target row this is `p`, exactly what
+/// `sampler::sample_cpu` draws a token from; with a draft row it is `q`, the
+/// law the proposal is drawn from.
+fn policy_dist(
+    row: &mut [f32],
+    history: &[u32],
+    policy: &SamplerConfig,
+    spec: SampleSpec,
+    scratch: &mut Vec<(u32, f32)>,
+    out: &mut SparseDist,
+) -> Result<(), String> {
+    apply_logit_policy_cpu(row, history, policy);
+    out.build_from_logits(row, spec, scratch)
+}
+
+/// Rejection-sampling state of one temp>0 request on the committed binding.
+///
+/// The draft proposes `k` tokens, each drawn from its own policy-transformed
+/// distribution `q_i` (the draft's softcapped logits under the request's
+/// temperature / top-k / top-p / min-p / penalties, penalized against
+/// `prompt ‖ emitted ‖ proposals[..i]`). The verify forwards the target's
+/// rows lazily and builds `p_i` from row `i`'s logits under the same policy
+/// and history; [`accept_sampled_prefix`] accepts draft `i` with probability
+/// `min(1, p_i/q_i)`, draws the residual `(p_i - q_i)+` on the first
+/// rejection and the bonus from `p_K` after a full accept. The emitted
+/// stream then has AR's law (not AR's draws: the RNG differs).
+struct SampledWindow {
+    spec: SampleSpec,
+    policy: SamplerConfig,
+    rng: SpecRng,
+    /// `prompt ‖ emitted ‖ proposals` of the current window.
+    history: PenaltyHistory,
+    /// The proposal laws `q_i` of the current window.
+    q: Vec<SparseDist>,
+    /// The target law `p_i` of the row being verified.
+    p: SparseDist,
+    /// Host logit row buffer of the target rows.
+    host: Vec<f32>,
+    /// Pool scratch of the distribution builders.
+    pool: Vec<(u32, f32)>,
+}
+
+impl SampledWindow {
+    fn new(cfg: &SpecRequestConfig) -> Self {
+        Self {
+            spec: SampleSpec::cpu_ar(cfg.temp, cfg.top_p, cfg.top_k, cfg.min_p),
+            policy: naive_target_sampler(cfg),
+            rng: SpecRng::new(cfg.rng_seed),
+            history: PenaltyHistory::new(cfg.penalty_window()),
+            q: Vec::new(),
+            p: SparseDist::default(),
+            host: Vec::new(),
+            pool: Vec::new(),
+        }
+    }
+
+    /// The first token, drawn from the last prefill row's `p` (history: the
+    /// rendered prompt), as AR draws it.
+    fn first_token(&mut self, prompt: &[u32], mut logits: Vec<f32>) -> Result<u32, String> {
+        self.history.set_prompt(prompt);
+        policy_dist(
+            &mut logits,
+            self.history.row(0),
+            &self.policy,
+            self.spec,
+            &mut self.pool,
+            &mut self.p,
+        )?;
+        Ok(self.p.sample(self.rng.next_f32()))
+    }
+
+    /// Take `drafts` (n-gram copy candidates, drawn from no distribution) as
+    /// the window's proposals: `q_i` is the point mass δ(drafts[i]) and every
+    /// candidate extends the penalty history of the next row, exactly as a
+    /// sampled draft does. `history` must be at the window's `begin_window`.
+    fn set_point_mass_drafts(&mut self, drafts: &[u32]) {
+        if self.q.len() < drafts.len() {
+            self.q.resize_with(drafts.len(), SparseDist::default);
+        }
+        for (q, &token) in self.q.iter_mut().zip(drafts) {
+            q.set_point_mass(token);
+            self.history.push_draft(token);
+        }
+    }
+
+    /// Draft `k` proposals through `body`, sampling each from its `q_i` and
+    /// recording it. `history` must be at the window's `begin_window`.
+    fn draft(
+        &mut self,
+        body: &mut dyn DsparkCommittedBody,
+        gpu: &mut Gpu,
+        x_head: &GpuTensor,
+        seed: u32,
+        k: usize,
+    ) -> Result<DraftResult, String> {
+        if self.q.len() < k {
+            self.q.resize_with(k, SparseDist::default);
+        }
+        let Self {
+            spec,
+            policy,
+            rng,
+            history,
+            q,
+            pool,
+            ..
+        } = self;
+        let mut pick = |step: usize, row: &mut [f32]| -> Result<u32, String> {
+            policy_dist(row, history.row(step), policy, *spec, pool, &mut q[step])?;
+            let token = q[step].sample(rng.next_f32());
+            history.push_draft(token);
+            Ok(token)
+        };
+        body.score_block_with(gpu, x_head, seed, k, Some(&mut pick))
+    }
+
+    /// The rejection walk over `block = [seed, proposals..]` at `position`:
+    /// row `i`'s `p_i` is built from the target's logits when the verdict
+    /// first reads it, so a rejected proposal is never forwarded. Every
+    /// consumed row is then forwarded: the anchor plus each accepted
+    /// proposal (an accepted EOS proposal has no row read yet).
+    #[allow(clippy::too_many_arguments)]
+    fn verify(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        scratch: &mut dyn SpecScratch,
+        capture: &GpuTensor,
+        block: &[u32],
+        position: usize,
+        eos: u32,
+        drafts: &[u32],
+    ) -> Result<GreedyAccept, String> {
+        let Self {
+            spec,
+            policy,
+            rng,
+            history,
+            q,
+            p,
+            host,
+            pool,
+        } = self;
+        let mut forwarded = 0usize;
+        let acc = accept_sampled_prefix(
+            drafts,
+            q.get(..drafts.len())
+                .ok_or("sampled verify: missing proposal laws")?,
+            Some(eos),
+            rng,
+            p,
+            |row, out| {
+                target.verify_row_logits(gpu, block, position, row, scratch, capture, host)?;
+                forwarded = row + 1;
+                policy_dist(host, history.row(row), policy, *spec, pool, out)
+            },
+        )?;
+        while forwarded < acc.accepted + 1 {
+            target.verify_row_logits(gpu, block, position, forwarded, scratch, capture, host)?;
+            forwarded += 1;
+        }
+        Ok(acc)
+    }
+}
+
+impl DsparkDrafter {
+    /// Arm the n-gram copy lane on this committed-binding drafter
+    /// (`crate::copy_lane`): per window, a copy hit takes the window, else
+    /// the body drafts (or the window is a one-row target step without a
+    /// drafting body). A legacy-binding drafter has no committed windows and
+    /// refuses.
+    pub fn with_copy_lane(mut self, lane: crate::copy_lane::CopyLane) -> Result<Self, String> {
+        if !matches!(self.binding, DsparkBinding::Committed(_)) {
+            return Err("dspark: the copy lane needs the committed-context binding".into());
+        }
+        if lane.max_candidates() > self.block {
+            return Err(format!(
+                "dspark: the copy lane takes up to {} candidates but the body's blocks hold {}",
+                lane.max_candidates(),
+                self.block
+            ));
+        }
+        self.copy = Some(lane);
+        Ok(self)
+    }
+
+    /// State this drafter's measured spec → AR break-even line for the card ×
+    /// KV codec it runs on ([`crate::spec_retire::BreakEven`], priced by that
+    /// cell's measured AR and window clocks). `None`, the build default, leaves
+    /// the route's default: the shared [`crate::spec_retire::DEFAULT_BREAK_EVEN`]
+    /// on the generic speculative loop, no retirement on the Inkling route
+    /// (which has no measured line). `HIPFIRE_SPEC_RETIRE` overrides either per run.
+    pub fn with_retire_break_even(mut self, line: Option<crate::spec_retire::BreakEven>) -> Self {
+        self.retire = line;
+        self
+    }
+
+    /// One window of the committed-context binding: draft from the body's
+    /// committed rows `[0, position)`, verify `[seed, drafts..]`, commit the
+    /// accepted prefix, then ingest exactly the consumed rows (seed + accepted
+    /// drafts) captured by that verify.
+    #[allow(clippy::too_many_arguments)]
+    fn committed_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        k: usize,
+        eos: u32,
+        emitted: &[u32],
+    ) -> Result<MtpWindow, String> {
+        let DsparkBinding::Committed(c) = &mut self.binding else {
+            return Err("DsparkDrafter::committed_step on the legacy binding".into());
+        };
+        c.last_window = None;
+        // State oracle: the draft context is exactly the committed rows before
+        // the anchor. Anything else (a skipped ingest, an ingested bonus row,
+        // the anchor's own row) is a wiring bug, never a degraded proposal.
+        if c.body.committed_len() != position {
+            return Err(format!(
+                "dspark committed binding: anchor at {position} but the draft holds {} committed rows",
+                c.body.committed_len()
+            ));
+        }
+        let block_rows = c.body.block_size();
+        let can_draft = c.body.can_draft();
+        // A block crossing the draft's position capacity runs as true AR.
+        let k = if position + block_rows > c.body.position_capacity() {
+            0
+        } else {
+            k.min(c.body.proposal_capacity())
+        };
+        let schema = c.body.tap_schema().clone();
+        let row_floats = schema.row_floats();
+
+        if let Some(sw) = self.sampled.as_mut() {
+            // Row 0's history is `prompt ‖ emitted` (the seed included); every
+            // proposal appended below extends it for the next row.
+            sw.history.begin_window(emitted);
+        }
+        // The copy lane proposes first: a verbatim-copy hit takes the window
+        // (its candidates are read from `emitted` and recorded nowhere), else
+        // the DSpark body drafts the block, else the window is one target row.
+        let copy_drafts: Option<Vec<u32>> = match self.copy.as_mut() {
+            Some(lane) if k > 0 => lane.propose(emitted, k).map(<[u32]>::to_vec),
+            _ => None,
+        };
+        let copy_window = copy_drafts.is_some();
+        let drafts: Vec<u32> = if let Some(copied) = copy_drafts {
+            if let Some(sw) = self.sampled.as_mut() {
+                // A copied token is drawn from no distribution: its proposal
+                // law is the point mass on it (q = 1), which the rejection
+                // verify keeps law-exact.
+                sw.set_point_mass_drafts(&copied);
+            }
+            copied
+        } else if k == 0 || !can_draft {
+            Vec::new()
+        } else {
+            let x_head = gpu
+                .alloc_tensor(&[block_rows, schema.dim], DType::F32)
+                .map_err(|e| format!("DsparkDrafter: alloc x_head: {e:?}"))?;
+            let t_draft = self.profiler.sync_start(gpu);
+            let drafted = c.body.draft_block(gpu, seed, position, &x_head);
+            self.profiler.sync_end(gpu, t_draft, 1);
+            let t_heads = self.profiler.sync_start(gpu);
+            let scored = drafted.and_then(|()| match self.sampled.as_mut() {
+                None => c.body.score_block(gpu, &x_head, seed, k),
+                Some(sw) => sw.draft(c.body.as_mut(), gpu, &x_head, seed, k),
+            });
+            self.profiler.sync_end(gpu, t_heads, 2);
+            let _ = gpu.free_tensor(x_head);
+            let tokens = scored?.tokens;
+            if tokens.len() != k {
+                return Err(format!(
+                    "dspark committed body scored {} proposals for k={k}",
+                    tokens.len()
+                ));
+            }
+            tokens
+        };
+
+        let verify_tokens: Vec<u32> = std::iter::once(seed)
+            .chain(drafts.iter().copied())
+            .collect();
+        let n_verify = verify_tokens.len();
+        let max_rows = c.body.proposal_capacity() + 1;
+        if self.verify_scratch.is_none() {
+            self.verify_scratch = Some(target.new_spec_scratch(gpu, max_rows)?);
+        }
+        let capture_floats = max_rows * row_floats;
+        if self
+            .verify_capture_dev
+            .as_ref()
+            .is_none_or(|dev| dev.numel() < capture_floats)
+        {
+            if let Some(old) = self.verify_capture_dev.take() {
+                let _ = gpu.free_tensor(old);
+            }
+            self.verify_capture_dev = Some(
+                gpu.alloc_tensor(&[capture_floats], DType::F32)
+                    .map_err(|e| format!("DsparkDrafter: alloc committed capture: {e:?}"))?,
+            );
+        }
+        let scratch = self.verify_scratch.as_mut().expect("allocated above");
+        let capture = self.verify_capture_dev.as_ref().expect("allocated above");
+        let t_verify = self.profiler.sync_start(gpu);
+        let t_rest;
+        // A copy window is expected to be accepted in a long run: it may take
+        // the target's exact batched engine (the hint is cleared on every exit
+        // from the verify, the window's own state is the target's). A learned
+        // block takes it when its body opts in
+        // ([`DsparkCommittedBody::verify_learned_in_window`]).
+        let learned_in_window = !drafts.is_empty() && c.body.verify_learned_in_window();
+        target.set_batched_verify(copy_window || learned_in_window);
+        let acc = if let Some(sw) = self.sampled.as_mut() {
+            // Sampled: the target forwards each row lazily as the rejection
+            // walk reads it (see `SampledWindow::verify`).
+            let verified = sw.verify(
+                gpu,
+                target,
+                scratch.as_mut(),
+                capture,
+                &verify_tokens,
+                position,
+                eos,
+                &drafts,
+            );
+            target.set_batched_verify(false);
+            let acc = verified?;
+            self.profiler.sync_end(gpu, t_verify, 3);
+            t_rest = self.profiler.sync_start(gpu);
+            acc
+        } else {
+            let verified = target.verify_block_capture_gpu(
+                gpu,
+                &verify_tokens,
+                position,
+                scratch.as_mut(),
+                capture,
+            );
+            target.set_batched_verify(false);
+            let (target_pick, captured) = verified?;
+            self.profiler.sync_end(gpu, t_verify, 3);
+            if target_pick.len() < n_verify {
+                target.abandon_verify(gpu, scratch.as_mut())?;
+                return Err(format!(
+                    "dspark committed binding: verify returned {} picks for {n_verify} rows",
+                    target_pick.len()
+                ));
+            }
+            if !captured {
+                target.abandon_verify(gpu, scratch.as_mut())?;
+                return Err("dspark committed binding: the target captured no taps".into());
+            }
+            t_rest = self.profiler.sync_start(gpu);
+            accept_greedy_prefix(&drafts, &target_pick, Some(eos))
+        };
+        target.commit_prefix(
+            gpu,
+            &verify_tokens,
+            acc.accepted,
+            position,
+            scratch.as_mut(),
+        )?;
+        match self.copy.as_mut() {
+            Some(lane) if copy_window => lane.observe(drafts.len(), acc.accepted),
+            _ if drafts.is_empty() => self.ar_windows += 1,
+            _ => self.dspark_windows += 1,
+        }
+        // Consumed rows: the anchor plus every accepted draft (an accepted EOS
+        // included). The bonus/replacement is emitted but not yet forwarded.
+        c.body
+            .ingest_committed(gpu, capture, position, acc.accepted + 1)?;
+        c.last_window = Some((position, seed));
+        self.profiler.sync_end(gpu, t_rest, 4);
+        self.profiler.end_window();
+        Ok(MtpWindow {
+            committed: acc.committed,
+            accepted: acc.accepted,
+            drafts_generated: drafts.len(),
+        })
+    }
 }
 
 impl MtpDrafter for DsparkDrafter {
     fn name(&self) -> &'static str {
-        "dspark"
+        match &self.binding {
+            // A committed body that cannot draft is the copy-only route.
+            DsparkBinding::Committed(c) if !c.body.can_draft() => "copy",
+            DsparkBinding::Committed(c) => c.body.mechanism(),
+            DsparkBinding::Legacy(_) => "dspark",
+        }
+    }
+
+    fn request_stats(&self) -> crate::spec::MtpRequestStats {
+        let Some(lane) = self.copy.as_ref() else {
+            return crate::spec::MtpRequestStats {
+                mtp_windows: self.dspark_windows,
+                ar_windows: self.ar_windows,
+                ..Default::default()
+            };
+        };
+        let c = lane.stats();
+        crate::spec::MtpRequestStats {
+            mtp_ngram: true,
+            ngram_mod_windows: c.windows,
+            ngram_mod_drafts: c.drafts,
+            ngram_mod_accepted: c.accepted,
+            ngram_mod_accept_rate: if c.drafts > 0 {
+                (c.accepted as f64 / c.drafts as f64 * 1000.0).round() / 1000.0
+            } else {
+                0.0
+            },
+            mtp_windows: self.dspark_windows,
+            ar_windows: self.ar_windows,
+            ..Default::default()
+        }
     }
 
     fn mtp_prefill(
         &mut self,
         gpu: &mut Gpu,
         target: &mut dyn SpecTarget,
-        _prompt_tokens: &[u32],
+        prompt_tokens: &[u32],
         fill_tokens: &[u32],
         start_pos: usize,
         cache_hit: bool,
         abort: &dyn Fn() -> bool,
     ) -> Result<crate::spec::PrefillOutcome, String> {
+        if let DsparkBinding::Committed(c) = &mut self.binding {
+            c.last_window = None;
+            // A request boundary: a fresh copy index over the full canonical
+            // prompt (warm or cold), never the previous request's.
+            if let Some(lane) = self.copy.as_mut() {
+                lane.begin_request(prompt_tokens);
+            }
+            self.dspark_windows = 0;
+            self.ar_windows = 0;
+            if !cache_hit {
+                target.reset_recurrent(gpu)?;
+                c.body.reset(gpu)?;
+            }
+            if fill_tokens.is_empty() {
+                return Err("DsparkDrafter::mtp_prefill: fill_tokens is empty".into());
+            }
+            return match c.advance(gpu, target, fill_tokens, start_pos, abort)? {
+                crate::spec::SpecAdvance::Ready {
+                    last_argmax,
+                    last_logits,
+                } => {
+                    let first_token = match self.sampled.as_mut() {
+                        None => last_argmax,
+                        Some(sw) => sw.first_token(
+                            prompt_tokens,
+                            last_logits.ok_or(
+                                "dspark committed binding: the sampled route needs the prefill's last logits",
+                            )?,
+                        )?,
+                    };
+                    Ok(crate::spec::PrefillOutcome::Ready { first_token })
+                }
+                crate::spec::SpecAdvance::Aborted => {
+                    // The target reset itself; so does the draft context.
+                    c.body.reset(gpu)?;
+                    Ok(crate::spec::PrefillOutcome::Aborted)
+                }
+            };
+        }
+        let DsparkBinding::Legacy(lg) = &mut self.binding else {
+            unreachable!("committed binding returned above")
+        };
         if !cache_hit {
             target.reset_recurrent(gpu)?;
             // A cold prefill starts a new conversation: body draft rings (DeepSeek
             // `dspark_swa_k`) still hold the previous request's main_kv, and the
             // next draft attends them, so greedy output followed daemon history
             // (HIPF-257). Same clean slate as a fresh daemon or a cold retry.
-            self.body.reset_for_retry(gpu);
+            lg.body.reset_for_retry(gpu);
         }
         // Invalidate multi-slot context: mtp_step re-bootstraps for the first seed.
         // As in the deepseek4 drafter, we do NOT warm the DSpark stage rings
@@ -1187,7 +1903,7 @@ impl MtpDrafter for DsparkDrafter {
         target: &mut dyn SpecTarget,
         position: usize,
         seed: u32,
-        _emitted: &[u32],
+        emitted: &[u32],
         k: usize,
         eos: u32,
         _grammar: Option<&mut dyn SpecGrammar>,
@@ -1196,7 +1912,13 @@ impl MtpDrafter for DsparkDrafter {
         // wired for the generic drafter (no arch-specific grammar type to
         // downcast to) — ignore silently; post-hoc emission-layer grammar applies.
 
-        let layers = self.weights.cfg.target_layer_ids.clone();
+        if matches!(self.binding, DsparkBinding::Committed(_)) {
+            return self.committed_step(gpu, target, position, seed, k, eos, emitted);
+        }
+        let DsparkBinding::Legacy(lg) = &mut self.binding else {
+            unreachable!("committed binding returned above")
+        };
+        let layers = lg.weights.cfg.target_layer_ids.clone();
         let n_targets = layers.len();
         // Adaptive block may shrink below the caller's k, but MUST NOT exceed it:
         // per-call k from MtpSpeculator is the remaining max_emit budget.
@@ -1205,12 +1927,12 @@ impl MtpDrafter for DsparkDrafter {
         let block = if k == 0 {
             0
         } else {
-            self.weights.cfg.block_size.min(effective_k).max(1)
+            lg.weights.cfg.block_size.min(effective_k).max(1)
         };
-        let vocab = self.lm_head.shape[0];
+        let vocab = lg.lm_head.shape[0];
         let hidden = {
             // Infer hidden from stage_norm shape (it's [hidden]).
-            self.stage_norm.shape[0]
+            lg.stage_norm.shape[0]
         };
 
         // ── 1. Bootstrap or reuse ctx from previous verify ──────────────────
@@ -1305,9 +2027,9 @@ impl MtpDrafter for DsparkDrafter {
                 .alloc_tensor(&[block, hidden], DType::F32)
                 .map_err(|e| format!("DsparkDrafter: alloc x_head: {e:?}"))?;
             let t_draft = self.profiler.sync_start(gpu);
-            self.body.draft_block(
+            lg.body.draft_block(
                 gpu,
-                &self.weights,
+                &lg.weights,
                 main_hidden,
                 &ctx_positions,
                 seed,
@@ -1320,9 +2042,9 @@ impl MtpDrafter for DsparkDrafter {
             let t_heads = self.profiler.sync_start(gpu);
             let draft = run_heads(
                 gpu,
-                &self.weights,
-                &self.stage_norm,
-                &self.lm_head,
+                &lg.weights,
+                &lg.stage_norm,
+                &lg.lm_head,
                 &x_head_out,
                 seed,
                 block,
@@ -1622,6 +2344,17 @@ impl MtpDrafter for DsparkDrafter {
         if tokens.is_empty() {
             return Ok(true);
         }
+        if let DsparkBinding::Committed(c) = &mut self.binding {
+            // Forced rows are real committed rows: stream their taps into the
+            // draft context (never re-bootstrap a gap from the next seed).
+            c.last_window = None;
+            if let crate::spec::SpecAdvance::Aborted =
+                c.advance(gpu, target, tokens, start_pos, abort)?
+            {
+                c.body.reset(gpu)?;
+            }
+            return Ok(true);
+        }
         if !self.persistent_verify_context_scratch {
             if let Some(dev) = self.main_hidden_dev.take() {
                 let _ = gpu.free_tensor(dev);
@@ -1634,6 +2367,40 @@ impl MtpDrafter for DsparkDrafter {
         }
     }
 
+    fn mtp_repair_terminal_prefix(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        window_start: usize,
+        window_seed: u32,
+        consumed: &[u32],
+    ) -> Result<bool, String> {
+        let DsparkBinding::Committed(c) = &mut self.binding else {
+            return Ok(false);
+        };
+        let Some(saved) = c.last_window.take() else {
+            return Ok(false);
+        };
+        if saved != (window_start, window_seed) {
+            return Err(format!(
+                "dspark committed terminal repair window mismatch (saved pos={} seed={}, requested pos={window_start} seed={window_seed})",
+                saved.0, saved.1
+            ));
+        }
+        let Some(scratch) = self.verify_scratch.as_mut() else {
+            return Ok(false);
+        };
+        let replay = terminal_prefix_replay(window_seed, consumed);
+        if !target.repair_committed_prefix(gpu, scratch.as_mut(), window_start, &replay)? {
+            return Ok(false);
+        }
+        // The window's ingested rows are `[window_start, window_start + accepted + 1)`;
+        // the repaired target keeps the replayed prefix of them.
+        c.body
+            .truncate_committed(gpu, window_start + replay.len())?;
+        Ok(true)
+    }
+
     fn mtp_reset(&mut self, gpu: &mut Gpu) -> Result<(), String> {
         // Clear multi-slot context so the next prefill re-bootstraps.
         if !self.persistent_verify_context_scratch {
@@ -1642,9 +2409,21 @@ impl MtpDrafter for DsparkDrafter {
             }
         }
         self.ctx_positions.clear();
-        // Body-owned draft rings / scratch (e.g. DeepSeek dspark_swa_k) must
-        // not survive cold reset — otherwise retry sees prior-window KV.
-        self.body.reset_for_retry(gpu);
+        match &mut self.binding {
+            // Body-owned draft rings / scratch (e.g. DeepSeek dspark_swa_k) must
+            // not survive cold reset — otherwise retry sees prior-window KV.
+            DsparkBinding::Legacy(lg) => lg.body.reset_for_retry(gpu),
+            DsparkBinding::Committed(c) => {
+                c.last_window = None;
+                if let Some(scratch) = self.verify_scratch.as_mut() {
+                    scratch.clear();
+                }
+                if let Some(lane) = self.copy.as_mut() {
+                    lane.end_request();
+                }
+                c.body.reset(gpu)?;
+            }
+        }
         Ok(())
     }
 
@@ -1658,7 +2437,15 @@ impl MtpDrafter for DsparkDrafter {
         if let Some(scratch) = self.verify_scratch {
             scratch.free(gpu);
         }
-        self.body.free(gpu);
+        match self.binding {
+            DsparkBinding::Legacy(lg) => lg.body.free(gpu),
+            DsparkBinding::Committed(c) => {
+                if let Some(chunk) = c.tap_chunk {
+                    let _ = gpu.free_tensor(chunk);
+                }
+                c.body.free(gpu);
+            }
+        }
     }
 
     fn k(&self) -> usize {
@@ -1689,6 +2476,65 @@ impl MtpDrafter for DsparkDrafter {
         self.top_k = cfg.top_k_cut();
         self.cactus = cfg.cactus_delta;
         self.rng_state = crate::spec::request_rng_state(cfg.rng_seed);
+        // The committed binding verifies a temp>0 request by rejection
+        // sampling under the request's own policy; its RNG restarts per
+        // request, so a seeded request replays its draws.
+        self.sampled = (self.supports_temp
+            && matches!(self.binding, DsparkBinding::Committed(_))
+            && cfg.temp > 0.0)
+            .then(|| SampledWindow::new(&cfg));
+    }
+
+    fn mtp_supports_ar_step(&self) -> bool {
+        // A learned producer on the committed binding: its one-row window is
+        // the AR step. A copy-only body has no learned producer to retire
+        // and its non-copy windows already are one-row steps.
+        matches!(&self.binding, DsparkBinding::Committed(c) if c.body.can_draft())
+    }
+
+    /// One target row at `position` with `seed`, run as the committed
+    /// binding's own one-row window ([`Self::committed_step`] with `k = 0`:
+    /// no copy proposal, no draft, the target's tapped one-row verify, its
+    /// consumed row's taps ingested). The producer's committed context and
+    /// the target therefore stay exactly as a one-row window leaves them, so
+    /// the request can retire, continue, hit the terminal settle (repair /
+    /// flush) and leave a prompt-cache state the next request drafts from.
+    /// Greedy: the target's argmax of that row, the row AR forwards. Sampled:
+    /// `p_0` under the request's policy and history (penalties as AR applies
+    /// them) drawn with the request's RNG, which is AR's law; a rejection
+    /// walk over zero proposals reduces to exactly that draw.
+    fn mtp_ar_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+    ) -> Result<u32, String> {
+        if !self.mtp_supports_ar_step() {
+            return Err("DsparkDrafter: this binding has no AR step".into());
+        }
+        let eos = target.eos_token();
+        let window = self.committed_step(gpu, target, position, seed, 0, eos, emitted)?;
+        match window.committed.as_slice() {
+            [token] if window.accepted == 0 && window.drafts_generated == 0 => Ok(*token),
+            other => Err(format!(
+                "dspark committed AR step committed {} tokens (accepted {}, drafts {}), expected exactly one",
+                other.len(),
+                window.accepted,
+                window.drafts_generated
+            )),
+        }
+    }
+
+    fn mtp_supports_sampled_ar_step(&self) -> bool {
+        // The committed binding's sampled one-row window draws from the
+        // request's own `p_0` (see `mtp_ar_step`): law-exact.
+        self.mtp_supports_ar_step() && self.supports_temp
+    }
+
+    fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
+        self.retire
     }
 }
 
@@ -1725,10 +2571,12 @@ pub fn build_dspark_speculator(
         window_cost,
     );
     Box::new(MtpSpeculator::new(DsparkDrafter {
-        body,
-        weights,
-        stage_norm,
-        lm_head,
+        binding: DsparkBinding::Legacy(LegacyBinding {
+            body,
+            weights,
+            stage_norm,
+            lm_head,
+        }),
         conf_threshold,
         supports_temp,
         temp: 0.0,
@@ -1744,6 +2592,428 @@ pub fn build_dspark_speculator(
         persistent_verify_context_scratch,
         ctx_positions: Vec::new(),
         profiler: DsparkProfiler::new(),
+        sampled: None,
+        copy: None,
+        dspark_windows: 0,
+        ar_windows: 0,
+        retire: None,
         block_controller,
     }))
+}
+
+/// Build the generic DSpark speculator over a committed-context body
+/// ([`DsparkCommittedBody`]): fixed full-width proposals (`k` is clamped only
+/// by the caller's emit budget and the body's position capacity), greedy
+/// verify, no confidence cutoff and no timed width hill-climb. The target must
+/// implement [`SpecTarget::spec_advance_taps_gpu`] and capture the body's
+/// [`DsparkTapSchema`] rows in [`SpecTarget::verify_block_capture_gpu`].
+/// `copy` arms the n-gram copy lane ([`crate::copy_lane`]); with a body that
+/// [cannot draft](DsparkCommittedBody::can_draft) it is the whole route.
+/// `retire` states the route's measured spec → AR line for this card × KV
+/// codec ([`DsparkDrafter::with_retire_break_even`]; `None` states none).
+pub fn build_dspark_committed_speculator(
+    body: Box<dyn DsparkCommittedBody>,
+    ctx_capacity: usize,
+    copy: Option<crate::copy_lane::CopyLane>,
+    retire: Option<crate::spec_retire::BreakEven>,
+) -> Result<Box<dyn Speculator>, String> {
+    let drafter = new_dspark_committed_drafter(body, ctx_capacity).with_retire_break_even(retire);
+    let drafter = match copy {
+        Some(lane) => drafter.with_copy_lane(lane)?,
+        None => drafter,
+    };
+    Ok(Box::new(MtpSpeculator::new(drafter)))
+}
+
+/// The [`DsparkDrafter`] behind [`build_dspark_committed_speculator`], for
+/// callers (oracles) that drive [`MtpDrafter`] windows directly.
+pub fn new_dspark_committed_drafter(
+    body: Box<dyn DsparkCommittedBody>,
+    ctx_capacity: usize,
+) -> DsparkDrafter {
+    let block = body.proposal_capacity();
+    DsparkDrafter {
+        binding: DsparkBinding::Committed(CommittedBinding {
+            body,
+            last_window: None,
+            tap_chunk: None,
+        }),
+        conf_threshold: 0.0,
+        // The committed binding samples: exact `q` rows from the body and `p`
+        // rows from the target's logits (`SampledWindow`).
+        supports_temp: true,
+        temp: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        cactus: 0.0,
+        rng_state: 0x13579BDF,
+        block,
+        ctx_capacity,
+        main_hidden_dev: None,
+        verify_capture_dev: None,
+        verify_scratch: None,
+        persistent_verify_context_scratch: true,
+        ctx_positions: Vec::new(),
+        profiler: DsparkProfiler::new(),
+        sampled: None,
+        copy: None,
+        dspark_windows: 0,
+        ar_windows: 0,
+        // Never consulted by the committed binding (fixed width).
+        retire: None,
+        block_controller: crate::dspark_block_controller::BlockController::new(
+            block.max(1),
+            1,
+            block.max(1),
+            0.18,
+            WindowCost::Fixed { ratio: 1.0 },
+        ),
+    }
+}
+
+#[cfg(test)]
+mod sampled_tests {
+    //! Design veto rule 3, unit level: the `p` and `q` rows of the sampled
+    //! rejection verify (CPU only; the GPU law test is
+    //! `hipfire-arch-inkling2/tests/dspark_sampled_law.rs`).
+    use super::*;
+    use crate::sampler::sample_cpu;
+    use crate::spec_sampling::{accept_sampled_prefix, SpecRng};
+
+    const VOCAB: usize = 64;
+
+    fn request(temp: f32) -> SpecRequestConfig {
+        SpecRequestConfig {
+            temp,
+            top_p: 1.0,
+            top_k: Some(4),
+            rng_seed: 5,
+            ..SpecRequestConfig::default()
+        }
+    }
+
+    fn row(seed: u32) -> Vec<f32> {
+        (0..VOCAB as u32)
+            .map(|v| {
+                let h = (v.wrapping_mul(2_654_435_761) ^ seed.wrapping_mul(40_503)) >> 8;
+                (h % 1000) as f32 / 250.0
+            })
+            .collect()
+    }
+
+    fn dist(row: &[f32], history: &[u32], cfg: &SpecRequestConfig) -> SparseDist {
+        let mut r = row.to_vec();
+        let mut out = SparseDist::default();
+        policy_dist(
+            &mut r,
+            history,
+            &naive_target_sampler(cfg),
+            SampleSpec::cpu_ar(cfg.temp, cfg.top_p, cfg.top_k, cfg.min_p),
+            &mut Vec::new(),
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    fn tv(a: &SparseDist, b: &[f64]) -> f64 {
+        let mut s = 0.0;
+        for (t, &w) in b.iter().enumerate() {
+            s += (f64::from(a.prob(t as u32)) - w).abs();
+        }
+        0.5 * s
+    }
+
+    /// Three times the expected TV of `n` draws over a support of 4.
+    fn bar(n: usize) -> f64 {
+        3.0 * 0.5 * (2.0 * 4.0 / (std::f64::consts::PI * n as f64)).sqrt()
+    }
+
+    #[test]
+    fn p_row_is_the_truncated_softmax() {
+        // Four finite logits 3, 2, 1, 0 at temperature 1, top-k 2: the two
+        // largest, renormalized.
+        let mut logits = vec![f32::NEG_INFINITY; VOCAB];
+        for (i, l) in [3.0f32, 2.0, 1.0, 0.0].into_iter().enumerate() {
+            logits[10 + i] = l;
+        }
+        let cfg = SpecRequestConfig {
+            top_k: Some(2),
+            ..request(1.0)
+        };
+        let p = dist(&logits, &[], &cfg);
+        let e = [(10u32, 3.0f64.exp()), (11, 2.0f64.exp())];
+        let z: f64 = e.iter().map(|x| x.1).sum();
+        assert_eq!(p.entries().len(), 2);
+        for (t, w) in e {
+            assert!((f64::from(p.prob(t)) - w / z).abs() < 1e-6, "token {t}");
+        }
+        assert_eq!(p.prob(12), 0.0);
+    }
+
+    #[test]
+    fn p_row_applies_the_penalties_as_ar_does() {
+        let logits = row(3);
+        let cfg = SpecRequestConfig {
+            repeat_penalty: 1.3,
+            repeat_window: 8,
+            presence_penalty: 1.0,
+            frequency_penalty: 0.5,
+            ..request(0.8)
+        };
+        let top = dist(&logits, &[], &cfg).entries()[0].0;
+        // Repeating the top token in the history must lower it...
+        let seen = dist(&logits, &[top, top], &cfg);
+        assert!(seen.prob(top) < dist(&logits, &[], &cfg).prob(top));
+        // ...and the history is a window: a token older than it is forgotten.
+        let mut old = vec![top, top];
+        old.extend(std::iter::repeat_n(63u32, 8));
+        let forgotten = dist(&logits, &old, &cfg);
+        let fresh = dist(&logits, &[63; 8], &cfg);
+        for t in 0..VOCAB as u32 {
+            assert_eq!(forgotten.prob(t), fresh.prob(t), "token {t}");
+        }
+        // The target row is exactly what sample_cpu draws from.
+        let mut draws = vec![0.0f64; VOCAB];
+        let n = 100_000;
+        crate::llama::reset_cpu_sampler_rng(11);
+        for _ in 0..n {
+            let mut r = logits.clone();
+            draws[sample_cpu(&mut r, &[top, top], &naive_target_sampler(&cfg)) as usize] +=
+                1.0 / n as f64;
+        }
+        let d = tv(&seen, &draws);
+        assert!(d < bar(n), "TV(p, sample_cpu draws) {d} >= {}", bar(n));
+    }
+
+    #[test]
+    fn a_wrong_history_moves_p() {
+        let logits = row(9);
+        let cfg = SpecRequestConfig {
+            repeat_window: 8,
+            presence_penalty: 2.0,
+            ..request(1.0)
+        };
+        let top = dist(&logits, &[], &cfg).entries()[0].0;
+        let right = dist(&logits, &[top], &cfg);
+        let wrong = dist(&logits, &[], &cfg);
+        assert!(wrong.prob(top) > right.prob(top) + 0.05);
+    }
+
+    #[test]
+    fn q_row_is_the_law_the_proposal_is_drawn_from() {
+        let cfg = request(0.9);
+        let q = dist(&row(21), &[1, 2, 3], &cfg);
+        let total: f32 = q.entries().iter().map(|e| e.1).sum();
+        assert!((total - 1.0).abs() < 1e-5);
+        let mut rng = SpecRng::new(77);
+        let n = 100_000;
+        let mut emp = vec![0.0f64; VOCAB];
+        for _ in 0..n {
+            emp[q.sample(rng.next_f32()) as usize] += 1.0 / n as f64;
+        }
+        let d = tv(&q, &emp);
+        assert!(d < bar(n), "TV(q, draws) {d} >= {}", bar(n));
+    }
+
+    /// The rejection walk over a `q` that differs from `p` emits `p`'s law
+    /// (first token), whatever the draft proposes.
+    #[test]
+    fn rejection_walk_emits_the_target_law() {
+        let cfg = request(1.0);
+        let p = dist(&row(31), &[], &cfg);
+        let q = dist(&row(32), &[], &cfg);
+        let mut rng = SpecRng::new(99);
+        let n = 200_000;
+        let mut emp = vec![0.0f64; VOCAB];
+        let mut target = SparseDist::default();
+        for _ in 0..n {
+            let draft = q.sample(rng.next_f32());
+            let acc = accept_sampled_prefix(
+                &[draft],
+                std::slice::from_ref(&q),
+                None,
+                &mut rng,
+                &mut target,
+                |_, out| {
+                    *out = p.clone();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            emp[acc.committed[0] as usize] += 1.0 / n as f64;
+        }
+        let d = tv(&p, &emp);
+        assert!(d < bar(n), "TV(p, emitted) {d} >= {}", bar(n));
+        // The control: emitting the draft unchecked is the draft's law, not p's.
+        let mut raw = vec![0.0f64; VOCAB];
+        let mut rng = SpecRng::new(99);
+        for _ in 0..n {
+            raw[q.sample(rng.next_f32()) as usize] += 1.0 / n as f64;
+        }
+        assert!(
+            tv(&p, &raw) > 2.0 * bar(n),
+            "p and q must differ for the walk to be tested"
+        );
+    }
+
+    #[test]
+    fn the_window_state_follows_the_request() {
+        let w = SampledWindow::new(&request(0.7));
+        assert_eq!(w.spec.cap, 4);
+        assert_eq!(w.history.window(), 0);
+        let pen = SpecRequestConfig {
+            repeat_penalty: 1.2,
+            repeat_window: 16,
+            ..request(0.7)
+        };
+        assert_eq!(SampledWindow::new(&pen).history.window(), 16);
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    //! The committed binding's spec → AR retirement surface (CPU only). The
+    //! one-row window it retires to is covered on the GPU by the `k = 0`
+    //! state check of `hipfire-arch-inkling2/tests/dspark_body_oracle.rs`
+    //! and, end to end, by the served greedy-digest check with a forced
+    //! early `HIPFIRE_SPEC_RETIRE`.
+    use super::*;
+    use crate::spec_retire::BreakEven;
+
+    struct Body {
+        can_draft: bool,
+        /// The body opts its learned blocks into the batched window and names
+        /// itself `dflash2` (the Inkling DFlash 2 body's two overrides).
+        learned_window: bool,
+        schema: DsparkTapSchema,
+    }
+
+    impl Body {
+        fn new(can_draft: bool) -> Box<Self> {
+            Self::with_window(can_draft, false)
+        }
+        fn with_window(can_draft: bool, learned_window: bool) -> Box<Self> {
+            Box::new(Self {
+                can_draft,
+                learned_window,
+                schema: DsparkTapSchema {
+                    taps: vec![5],
+                    dim: 4,
+                },
+            })
+        }
+    }
+
+    impl DsparkCommittedBody for Body {
+        fn tap_schema(&self) -> &DsparkTapSchema {
+            &self.schema
+        }
+        fn block_size(&self) -> usize {
+            8
+        }
+        fn proposal_capacity(&self) -> usize {
+            7
+        }
+        fn can_draft(&self) -> bool {
+            self.can_draft
+        }
+        fn mechanism(&self) -> &'static str {
+            if self.learned_window {
+                "dflash2"
+            } else {
+                "dspark"
+            }
+        }
+        fn verify_learned_in_window(&self) -> bool {
+            self.learned_window
+        }
+        fn committed_len(&self) -> usize {
+            0
+        }
+        fn position_capacity(&self) -> usize {
+            4096
+        }
+        fn ingest_committed(
+            &mut self,
+            _gpu: &mut Gpu,
+            _taps: &GpuTensor,
+            _start: usize,
+            _rows: usize,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+        fn truncate_committed(&mut self, _gpu: &mut Gpu, _len: usize) -> Result<(), String> {
+            unreachable!()
+        }
+        fn draft_block(
+            &mut self,
+            _gpu: &mut Gpu,
+            _seed: u32,
+            _position: usize,
+            _x_head: &GpuTensor,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+        fn score_block_with(
+            &mut self,
+            _gpu: &mut Gpu,
+            _x_head: &GpuTensor,
+            _seed: u32,
+            _k: usize,
+            _pick: Option<&mut DraftPick<'_>>,
+        ) -> Result<DraftResult, String> {
+            unreachable!()
+        }
+        fn reset(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
+            Ok(())
+        }
+        fn free(self: Box<Self>, _gpu: &mut Gpu) {}
+    }
+
+    #[test]
+    fn a_drafting_committed_body_has_a_greedy_and_a_law_exact_sampled_ar_step() {
+        let drafter = new_dspark_committed_drafter(Body::new(true), 4096);
+        assert!(drafter.mtp_supports_ar_step());
+        assert!(drafter.mtp_supports_sampled_ar_step());
+    }
+
+    #[test]
+    fn a_copy_only_body_has_no_learned_producer_to_retire() {
+        let drafter = new_dspark_committed_drafter(Body::new(false), 4096);
+        assert!(!drafter.mtp_supports_ar_step());
+        assert!(!drafter.mtp_supports_sampled_ar_step());
+    }
+
+    #[test]
+    fn a_body_opts_its_learned_blocks_into_the_window_and_names_its_mechanism() {
+        // The default body (the bundled DSpark): the walk, named dspark.
+        let default = Body::new(true);
+        assert!(!default.verify_learned_in_window());
+        assert_eq!(default.mechanism(), "dspark");
+        assert_eq!(new_dspark_committed_drafter(default, 4096).name(), "dspark");
+        // A body that opts in (the DFlash 2 body): the window, named for what ran.
+        let learned = Body::with_window(true, true);
+        assert!(learned.verify_learned_in_window());
+        let drafter = new_dspark_committed_drafter(learned, 4096);
+        assert_eq!(drafter.name(), "dflash2");
+        // The copy-only route has no learned block whatever the body says.
+        assert_eq!(
+            new_dspark_committed_drafter(Body::with_window(false, true), 4096).name(),
+            "copy"
+        );
+    }
+
+    #[test]
+    fn the_retire_line_is_the_shared_default_until_a_measured_line_is_stated() {
+        let drafter = new_dspark_committed_drafter(Body::new(true), 4096);
+        assert_eq!(drafter.mtp_retire_break_even(), None);
+        let line = BreakEven {
+            base: 3.0,
+            per_1k_ctx: 0.2,
+            per_row: 0.1,
+        };
+        let drafter = drafter.with_retire_break_even(Some(line));
+        assert_eq!(drafter.mtp_retire_break_even(), Some(line));
+    }
 }

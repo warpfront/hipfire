@@ -56,16 +56,6 @@ impl KvBackendRequest {
     }
 }
 
-/// The sampled per-load switch only changes implicit Qwen defaults.
-pub fn qwen_default_q8_enabled() -> bool {
-    !matches!(
-        hipfire_config::developer_var("HIPFIRE_QWEN_KV_DEFAULT_Q8")
-            .ok()
-            .as_deref(),
-        Some("0")
-    )
-}
-
 /// Effective Qwen3.5 V axis: a typed `kv_v` wins, else developer
 /// `HIPFIRE_KV_V` (empty / `q8` = neutral). Resolved once in admission so
 /// VMM sizing and the carrier load see the same pair. The env fallback only
@@ -177,6 +167,10 @@ pub struct KvBackendHints<'a> {
     pub vmm_runtime_refusal: Option<&'a str>,
     /// Free device bytes before this load, queried from HIP at admission.
     pub free_vram_bytes: Option<usize>,
+    /// The device is a unified-memory GPU (`Gpu::is_uma`; `hipfire fit`: the
+    /// device's own fact). The Qwen3.5 projection keeps the token embedding in
+    /// VRAM there (`memory.embed_host` applies to discrete GPUs only).
+    pub unified_memory: bool,
 }
 
 impl KvBackendHints<'_> {
@@ -190,6 +184,7 @@ impl KvBackendHints<'_> {
             deepseek4_heterogeneous: false,
             vmm_runtime_refusal: Some("no device was probed"),
             free_vram_bytes: None,
+            unified_memory: false,
         }
     }
 }
@@ -224,26 +219,8 @@ pub fn qwen4_kv_adaptive_requested(value: Option<&str>) -> bool {
     value.is_some_and(|value| !value.is_empty() && value != "off")
 }
 
-/// Whether a Qwen4 load attaches its native MTP head. The executable HFQM
-/// manifest always carries the validated head, and Qwen4 declares a measured
-/// AR floor ([`hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR`]), so `auto`
-/// (`None`) attaches it and `Some(false)` keeps AR. The retained Redline
-/// default (the MQ4R SKU identity, never a file name)
-/// owns the load instead: its tape is the single-row AR forward, which no MTP
-/// window runs, so `auto` stays AR there and an explicit `Some(true)` refuses.
-/// Under expert parallelism (`ep` > 1) and pipeline parallelism (`pp` > 1) the
-/// head is attached only on an explicit request: `Some(true)` admits it (EP:
-/// the drafter is replicated on every rank; PP: the output band owns the one
-/// head), while `auto` (`None`) and `Some(false)` stay AR, so the EP/PP
-/// default and flag-off bytes are unchanged.
-pub(crate) fn qwen4_native_mtp(
-    spec: SpecLoadCfg,
-    gpu_arch: &str,
-    path: &str,
-    pp: usize,
-    tp: usize,
-    ep: usize,
-) -> Result<bool, String> {
+/// Preliminary request only. The admitted profile and SKU decide single-device eligibility.
+pub(crate) fn qwen4_mtp_requested(spec: SpecLoadCfg, pp: usize, ep: usize) -> bool {
     use hipfire_config::load_summary::{note, Facet};
     if pp > 1 || ep > 1 {
         let on = spec.mtp == Some(true);
@@ -257,35 +234,45 @@ pub(crate) fn qwen4_native_mtp(
                 },
             );
         }
-        return Ok(on);
+        return on;
     }
-    let route = hipfire_runtime::route_sku::resolve_path(std::path::Path::new(path), None)?
-        .map(|route| route.sku);
-    qwen4_native_mtp_routed(spec, gpu_arch, path, route, pp, tp, ep)
+    spec.mtp != Some(false)
 }
 
-/// [`qwen4_native_mtp`] with the file's route SKU already resolved.
-pub(crate) fn qwen4_native_mtp_routed(
-    spec: SpecLoadCfg,
+/// Use the same open artifact for the SKU and the admitted profile.
+pub(crate) fn qwen4_native_mtp(
+    spec_mtp: Option<bool>,
     gpu_arch: &str,
-    path: &str,
+    hfq: &hipfire_runtime::hfq::HfqFile,
+    profile: &hipfire_arch_qwen4::config::Qwen4Profile,
+) -> Result<bool, String> {
+    let route = hipfire_runtime::route_sku::resolve(hfq, None)?.map(|route| route.sku);
+    qwen4_native_mtp_routed(spec_mtp, gpu_arch, route, profile)
+}
+
+fn qwen4_native_mtp_routed(
+    spec_mtp: Option<bool>,
+    gpu_arch: &str,
     route: Option<hipfire_runtime::route_sku::RouteSku>,
-    pp: usize,
-    tp: usize,
-    ep: usize,
+    profile: &hipfire_arch_qwen4::config::Qwen4Profile,
 ) -> Result<bool, String> {
     use hipfire_config::load_summary::{note, Facet};
-    let retained = hipfire_runtime::config::retained_redline_default(
-        gpu_arch, "qwen4", path, route, pp, tp, ep, true,
+    let retained = hipfire_runtime::config::qwen4_mq4r_excludes_mtp(
+        gpu_arch,
+        route,
+        1,
+        1,
+        1,
+        profile.is_flash_next(),
     );
     let floor = hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR;
-    let verdict = qwen4_native_mtp_for_floor(spec.mtp, retained, floor);
+    let verdict = qwen4_native_mtp_for_floor(spec_mtp, retained, floor);
     if verdict == Ok(false) {
         note(
             Facet::SpecOff,
             format!(
                 "MTP off: {}",
-                qwen4_mtp_off_reason(spec.mtp, retained, floor)
+                qwen4_mtp_off_reason(spec_mtp, retained, floor)
             ),
         );
     }
@@ -341,14 +328,29 @@ pub(crate) fn qwen4_native_mtp_for_floor(
 /// profile declares one (`config.mtp`).  `auto` turns off for a head-free
 /// profile; an explicit `speculation.mtp = "on"` (`--spec mtp`) is refused
 /// rather than guessed, before any allocation.  A profile with the head keeps
-/// the policy decision [`qwen4_native_mtp`] made.
+/// the policy decision [`qwen4_native_mtp`] made, except that `auto` follows
+/// the profile's own declared measured AR floor on the loaded GPU
+/// (`Qwen4Profile::mtp_measured_ar_floor`, `measured_ar_floor` here): the
+/// producer-wide declaration [`qwen4_native_mtp`] reads covers Flash-Next,
+/// while a model measured separately (Qwen4-35B-A3B) arms `auto` only where its
+/// own A/B was measured.  An explicit `on` ignores the floor.
 pub(crate) fn qwen4_native_mtp_for_head(
     native_mtp: bool,
     spec_mtp: Option<bool>,
     has_mtp_head: bool,
     profile: &str,
+    measured_ar_floor: bool,
 ) -> Result<bool, String> {
     match (has_mtp_head, spec_mtp) {
+        (true, None) if native_mtp && !measured_ar_floor => {
+            hipfire_config::load_summary::note(
+                hipfire_config::load_summary::Facet::SpecOff,
+                format!(
+                    "MTP off: no measured AR floor for {profile} on this GPU (speculation.mtp=auto)"
+                ),
+            );
+            Ok(false)
+        }
         (true, _) => Ok(native_mtp),
         (false, Some(true)) => Err(format!(
             "qwen4: native MTP (--spec mtp) was requested, but profile {profile} has no MTP head; \
@@ -657,6 +659,32 @@ pub(crate) fn partial_offload_refusal(
         SpillSupport::Supported => Ok(()),
         SpillSupport::Refused(refusal) => Err(spill_refusal_message(refusal, keys)),
     }
+}
+
+/// Early refusal of `HIPFIRE_DS4_EXPERT_SOURCE=mapped` on a topology the pinned-host owner does
+/// not support (tp, pp, the mixed-GPU base load): the GPU-free half of the arch loader's
+/// admission, raised where the arch is dispatched. A DS4 source with the opt-in unset, and
+/// every other arch, passes untouched. `spill_support` is not consulted: dense spill stays
+/// refused for DS4 by `partial_offload_refusal`.
+pub(crate) fn deepseek4_expert_source_refusal(
+    arch_id: u32,
+    tp: usize,
+    pp: usize,
+    heterogeneous: bool,
+) -> Result<(), String> {
+    use hipfire_arch_deepseek4::expert_source::{
+        mapped_source_refusal, ExpertSourceMode, DS4_ARCH_ID,
+    };
+    if arch_id != DS4_ARCH_ID {
+        return Ok(());
+    }
+    mapped_source_refusal(
+        ExpertSourceMode::from_process()?,
+        arch_id,
+        tp,
+        pp,
+        heterogeneous,
+    )
 }
 
 /// The loader gate's sentences for each `SpillRefusal` dimension — verbatim
@@ -993,6 +1021,10 @@ pub struct Qwen4MemoryAdmission {
     /// context; this is 0 when only the context itself fits.
     pub resident_ple: u64,
     pub headroom: u64,
+    /// Additional device bytes left for a vision tower and its largest image.
+    /// The tower is uploaded after the text rank is admitted, so this includes
+    /// its resident weights once, as well as image activation scratch.
+    pub vision_reserve: u64,
     /// Largest context whose growth fits with no PLE page cache resident
     /// (at most the assembled capacity).
     pub card_cap: usize,
@@ -1014,6 +1046,7 @@ impl Qwen4MemoryAdmission {
         self.growth()
             .saturating_add(self.resident_ple)
             .saturating_add(self.headroom)
+            .saturating_add(self.vision_reserve)
     }
 
     /// Whether the context took part of the requested PLE page cache budget
@@ -1044,7 +1077,34 @@ pub fn qwen4_memory_admission(
     headroom: u64,
     growth: impl Fn(usize) -> (u64, u64),
 ) -> Result<Qwen4MemoryAdmission, String> {
-    let fixed = mtp_request.saturating_add(headroom);
+    qwen4_memory_admission_with_reserve(
+        capacity,
+        requested,
+        free,
+        mtp_request,
+        resident_ple,
+        headroom,
+        0,
+        growth,
+    )
+}
+
+/// The same admission with an explicit per-load vision reserve. A zero
+/// reserve follows the text-only arithmetic and diagnostics unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_memory_admission_with_reserve(
+    capacity: usize,
+    requested: Option<usize>,
+    free: u64,
+    mtp_request: u64,
+    resident_ple: u64,
+    headroom: u64,
+    vision_reserve: u64,
+    growth: impl Fn(usize) -> (u64, u64),
+) -> Result<Qwen4MemoryAdmission, String> {
+    let fixed = mtp_request
+        .saturating_add(headroom)
+        .saturating_add(vision_reserve);
     let fits = |tokens: usize| {
         let (context, gather) = growth(tokens);
         context.saturating_add(gather).saturating_add(fixed) <= free
@@ -1078,13 +1138,19 @@ pub fn qwen4_memory_admission(
         ple_budget: resident_ple,
         resident_ple: resident_ple.min(left_for_ple),
         headroom,
+        vision_reserve,
         card_cap,
         max_seq,
     };
     let detail = || {
+        let vision = if vision_reserve == 0 {
+            String::new()
+        } else {
+            format!(" + {vision_reserve} bytes vision reserve")
+        };
         format!(
-            "a {max_seq}-token context needs {} bytes free after load even with no resident PLE page cache ({context_growth} bytes QSA context incl. any F16 arena + {gather_growth} bytes QSA gather workspace + {mtp_request} bytes native MTP request buffers = {} bytes growth, + {headroom} bytes headroom), and {free} bytes is free after load",
-            admission.growth().saturating_add(headroom),
+            "a {max_seq}-token context needs {} bytes free after load even with no resident PLE page cache ({context_growth} bytes QSA context incl. any F16 arena + {gather_growth} bytes QSA gather workspace + {mtp_request} bytes native MTP request buffers = {} bytes growth, + {headroom} bytes headroom{vision}), and {free} bytes is free after load",
+            admission.growth().saturating_add(headroom).saturating_add(vision_reserve),
             admission.growth(),
         )
     };
@@ -1221,7 +1287,6 @@ pub fn admit_qwen4_source(
     let receipt = hipfire_arch_qwen4::artifact::admit_hfqm_artifact_with(
         hfq,
         Some(gpu_arch),
-        hipfire_arch_qwen4::weights::trunk_shard::trunk_shard_drops_mtp_head(),
         mtp_sidecar.as_ref(),
     )
     .map_err(|error| error.to_string())?;
@@ -1232,11 +1297,17 @@ pub fn admit_qwen4_source(
         .map_err(|error| format!("qwen4: {error}"))?;
     // The profile is known now: the head-free and developer-PLE refusals
     // happen here, before any weight is allocated or any model torn down.
+    let native_mtp = if effective_mesh.pp == 1 && effective_mesh.ep == 1 {
+        qwen4_native_mtp(spec_mtp, gpu_arch, hfq, &receipt.config.profile)? && native_mtp
+    } else {
+        native_mtp
+    };
     let native_mtp = qwen4_native_mtp_for_head(
         native_mtp,
         spec_mtp,
         receipt.config.mtp.is_some(),
         receipt.config.profile.id(),
+        receipt.config.profile.mtp_measured_ar_floor(gpu_arch),
     )?;
     // The recipe's device admission: a stock-FP8 artifact needs FP8 expert
     // kernels (gfx942 only), one device and every routed expert resident.
@@ -1366,19 +1437,54 @@ pub struct SequenceResolution {
 pub struct Qwen35CardProjection {
     /// Free device bytes before the load (`KvBackendHints::free_vram_bytes`).
     pub free: usize,
-    /// Projected resident weights: the HFQ file plus 12.5% and 512 MiB.
+    /// Projected resident weights: every tensor of the HFQ file at its
+    /// payload size, ROCr-rounded per allocation (device weights are exactly
+    /// the file, plus the rounding), less a token embedding the load pins in
+    /// host RAM ([`Self::host_pinned`]).
     pub weights: usize,
+    /// Token embedding bytes the load places in pinned host RAM instead of
+    /// VRAM (`memory.embed_host` on a discrete GPU); 0 when it stays on the card.
+    /// Not charged against `free`.
+    pub host_pinned: usize,
+    /// The DeltaNet recurrent state and stream carry the load allocates after
+    /// the weights (the default Q8 + error-feedback state).
+    pub state: usize,
+    /// The HIP runtime's own footprint (context, code objects, graph pools):
+    /// [`hip_bridge::HIP_RUNTIME_RESERVE_BYTES`].
+    pub runtime: usize,
     /// The minimum viable prefill scratch reservation.
     pub scratch: usize,
     /// VMM page rounding across the K/V owners.
     pub page_rounding: usize,
     /// Selected K+V bytes per token over the full-attention layers.
     pub bytes_per_token: usize,
+    /// Flash-attention partials per token of context capacity: the shared
+    /// partials buffer is sized from the load's provisional context, so every
+    /// token of it costs this on top of its KV bytes.
+    pub partials_per_token: usize,
     /// Largest context the remaining free memory holds.
     pub card_cap: usize,
     /// The checkpoint's trained window (`max_position_embeddings`).
     pub model_ctx: usize,
     pub kv_mode: &'static str,
+}
+
+impl Qwen35CardProjection {
+    /// Bytes charged before any KV token: everything the load makes resident
+    /// or reserves besides the KV rows and their per-token partials.
+    pub fn fixed_bytes(&self) -> usize {
+        self.weights
+            .saturating_add(self.state)
+            .saturating_add(self.runtime)
+            .saturating_add(self.scratch)
+            .saturating_add(self.page_rounding)
+    }
+
+    /// Bytes one token of context costs: its KV rows plus its share of the
+    /// flash-attention partials.
+    pub fn bytes_per_context_token(&self) -> usize {
+        self.bytes_per_token.saturating_add(self.partials_per_token)
+    }
 }
 
 /// The context a Qwen4 admission works from: an omitted `max_seq` on a
@@ -1502,34 +1608,70 @@ const VISION_PROBE_TENSOR: &str = "model.visual.patch_embed.proj.weight";
 /// two families must not share one probe.
 const EMBED_GEMMA_VISION_PROBE_TENSOR: &str = "vision_tower.patch_embedder.input_proj.weight";
 
-/// The `.vl` sidecar contract of one VL family:
-/// `(sidecar arch ids the quantizer stamps on the pack, their spelling in
-/// refusals, the probe tensor proving the tower shipped, the pack remedy)`.
-/// The trunk-side gate and the sidecar-side gate share it, so a pack stamped
-/// by another family — whose tower names never resolve against this trunk —
-/// is refused instead of being opened as the wrong tower.
-fn vision_sidecar_family(
-    arch_id: u32,
-) -> Option<(&'static [u32], &'static str, &'static str, &'static str)> {
+/// The sidecar family owns validation and optional load policy. Keep these
+/// together so front-door admission does not redispatch on architecture ids.
+struct VisionSidecarFamily {
+    archs: &'static [u32],
+    expected: &'static str,
+    probe: &'static str,
+    remedy: &'static str,
+    validate: Option<fn(&hipfire_runtime::hfq::HfqFile) -> Result<(), String>>,
+    resolve: Option<VisionSidecarResolver>,
+}
+
+type VisionSidecarResolver =
+    fn(&str, Option<&str>, bool, EffectiveTopology) -> Result<Option<std::path::PathBuf>, String>;
+
+fn validate_qwen4_vision_sidecar(sidecar: &hipfire_runtime::hfq::HfqFile) -> Result<(), String> {
+    let config = hipfire_arch_qwen4::vision::config_from_hfq(sidecar)?;
+    hipfire_arch_qwen4::vision::validate_hfq(sidecar, &config)
+}
+
+fn resolve_qwen4_vision_load(
+    mode: &str,
+    path: Option<&str>,
+    is_dir: bool,
+    topology: EffectiveTopology,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let resolved = resolve_qwen4_vision_mode(mode, path, is_dir)?;
+    if resolved.is_some()
+        && (topology != EffectiveTopology::Single || hipfire_config::topology::qwen4_ep()? > 1)
+    {
+        return Err(
+            "qwen4: image input currently requires a single-device load (tp=pp=ep=1)".into(),
+        );
+    }
+    Ok(resolved)
+}
+
+fn vision_sidecar_family(arch_id: u32) -> Option<VisionSidecarFamily> {
     match arch_id {
-        // Qwen3.5-VL dense (5) / MoE (6): the `--vision-only` pack of
-        // `model.visual.*`; either trunk accepts either family stamp.
-        5 | 6 => Some((
-            &[5, 6],
-            "5|6",
-            VISION_PROBE_TENSOR,
-            "pack the tower with `hipfire-quantize <hf-dir> --include-vision \
-             --include-prefix model.visual.`",
-        )),
-        // EmbeddingGemma-2 (18): the trunk is tower-less by construction and
-        // ships its own arch-18 `.vl` pack of the `vision_tower.*` group.
-        18 => Some((
-            &[18],
-            "18",
-            EMBED_GEMMA_VISION_PROBE_TENSOR,
-            "requantize with `hipfire-quantize <hf-dir>` (the EmbeddingGemma-2 \
-             pack writes the `.vl` tower sidecar beside the trunk)",
-        )),
+        // Qwen3.5 dense and MoE accept either shared tower family stamp.
+        5 | 6 => Some(VisionSidecarFamily {
+            archs: &[5, 6],
+            expected: "5|6",
+            probe: VISION_PROBE_TENSOR,
+            remedy: "pack the tower with `hipfire-quantize <hf-dir> --include-vision --include-prefix model.visual.`",
+            validate: None,
+            resolve: None,
+        }),
+        // Same visual.* names; different projector width and token ids.
+        QWEN4_ARCH_ID => Some(VisionSidecarFamily {
+            archs: &[QWEN4_ARCH_ID],
+            expected: "16",
+            probe: VISION_PROBE_TENSOR,
+            remedy: "pack the tower with `hipfire-quantize --qwen4-flash-next --vision-only --input hf://Qwen/Qwen3.8-Flash-Next@<40-hex-revision> --output <sidecar.hfq>`",
+            validate: Some(validate_qwen4_vision_sidecar),
+            resolve: Some(resolve_qwen4_vision_load),
+        }),
+        18 => Some(VisionSidecarFamily {
+            archs: &[18],
+            expected: "18",
+            probe: EMBED_GEMMA_VISION_PROBE_TENSOR,
+            remedy: "requantize with `hipfire-quantize <hf-dir>` (the EmbeddingGemma-2 pack writes the `.vl` tower sidecar beside the trunk)",
+            validate: None,
+            resolve: None,
+        }),
         _ => None,
     }
 }
@@ -1555,15 +1697,23 @@ fn resolve_vision_sidecar(
              sources cannot carry a sidecar tower"
         ));
     }
-    let Some((sidecar_archs, expected, probe, remedy)) = vision_sidecar_family(arch_id) else {
+    let Some(family) = vision_sidecar_family(arch_id) else {
         return Err(format!(
             "vision sidecar '{path}' requested for arch_id={arch_id}: vision sidecars \
-             only serve Qwen3.5-VL (arch_id 5|6) and EmbeddingGemma-2 (arch_id 18) trunks"
+             only serve Qwen3.5-VL (arch_id 5|6), Flash-Next (arch_id 16), and EmbeddingGemma-2 (arch_id 18) trunks"
         ));
     };
     let sidecar = hipfire_runtime::hfq::HfqFile::open(std::path::Path::new(path))
         .map_err(|e| format!("vision sidecar '{path}': open failed: {e}"))?;
-    if !sidecar_archs.contains(&sidecar.arch_id) {
+    let VisionSidecarFamily {
+        archs,
+        expected,
+        probe,
+        remedy,
+        validate,
+        ..
+    } = family;
+    if !archs.contains(&sidecar.arch_id) {
         return Err(format!(
             "vision sidecar '{path}' has arch_id={} (expected {expected}): {remedy}",
             sidecar.arch_id
@@ -1574,7 +1724,32 @@ fn resolve_vision_sidecar(
             "vision sidecar '{path}' carries no vision tower tensor '{probe}': {remedy}"
         ));
     }
+    if let Some(validate) = validate {
+        validate(&sidecar)?;
+    }
     Ok(Some(std::path::PathBuf::from(path)))
+}
+
+/// Match beta's four modes. Auto/resident allow a missing tower, on requires
+/// one, and off does not open a path. Flash Next maps every loaded tower to
+/// resident storage; the shared streamed route remains available to other arches.
+fn resolve_qwen4_vision_mode(
+    mode: &str,
+    path: Option<&str>,
+    is_dir: bool,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let mode = if mode.is_empty() {
+        hipfire_config::vision_mode_default()
+    } else {
+        mode
+    };
+    match mode {
+        "off" => Ok(None),
+        "auto" | "resident" => resolve_vision_sidecar(path, QWEN4_ARCH_ID, is_dir),
+        "on" => resolve_vision_sidecar(path, QWEN4_ARCH_ID, is_dir)?.map(Some).ok_or_else(||
+            "qwen4: vision_mode=on requires the Flash-Next vision sidecar; provide --vision <qwen3.8-flash-next-vision.hfq>".into()),
+        _ => Err(format!("qwen4: invalid vision_mode '{mode}'; expected auto, resident, on or off")),
+    }
 }
 
 /// Maple head-overlay arch id (`hipfire-quantize --head-only` carriers).
@@ -1921,11 +2096,382 @@ mod qwen35_measured_fit_tests {
     }
 }
 
+/// The measured-term projection of the 27B (`vram-ledger/LEDGER.md` is the
+/// oracle), on a synthesized header: the 27B's real text config and a few
+/// tensors whose rounded device bytes are known by hand.
+#[cfg(test)]
+mod qwen35_projection_tests {
+    use super::*;
+    use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqMemTensor};
+
+    const MIB: usize = 1 << 20;
+
+    fn qwen38_27b_metadata() -> String {
+        let layers: Vec<&str> = (0..64)
+            .map(|i| {
+                if i % 4 == 3 {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                }
+            })
+            .collect();
+        serde_json::json!({"config": {"text_config": {
+            "hidden_size": 5120, "num_hidden_layers": 64, "num_attention_heads": 24,
+            "num_key_value_heads": 4, "head_dim": 256, "intermediate_size": 17408,
+            "vocab_size": 248320, "rms_norm_eps": 1e-6,
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128, "layer_types": layers,
+            "max_position_embeddings": 262144,
+        }}})
+        .to_string()
+    }
+
+    /// A header with the 27B's config and three tensors: a 3 MiB embedding
+    /// (one 4 MiB allocation), a 47,349,760 B MLP projection (46 MiB) and a
+    /// 100 B norm (one 4 KiB slab page).
+    fn synthetic_27b(name: &str) -> (std::path::PathBuf, usize) {
+        let tensor = |name: &str, quant_type: u8, bytes: usize| HfqMemTensor {
+            name: name.to_owned(),
+            quant_type,
+            shape: vec![4, 4],
+            group_size: 0,
+            data: vec![0u8; bytes],
+        };
+        let path = std::env::temp_dir().join(format!(
+            "hipfire-projection-{}-{name}.hfq",
+            std::process::id()
+        ));
+        write_hfqm_package_mem(
+            &path,
+            5,
+            &qwen38_27b_metadata(),
+            &[
+                tensor("model.language_model.embed_tokens.weight", 3, 3 * MIB),
+                tensor(
+                    "model.language_model.layers.0.mlp.up_proj.weight",
+                    44,
+                    47_349_760,
+                ),
+                tensor("model.language_model.norm.weight", 2, 100),
+            ],
+        )
+        .unwrap();
+        // Under the qwen35 `64m` slab default: the 3 MiB embedding packs at its
+        // own size, the layer's 45.2 MiB projection rides the layer slab (one
+        // 2 MiB rounding: 46 MiB), the norm takes one 4 KiB page.
+        (path, 49 * MIB + 4096)
+    }
+
+    fn hints(free: usize) -> KvBackendHints<'static> {
+        KvBackendHints {
+            kv_mode: Some("q8"),
+            kv_k: None,
+            kv_v: None,
+            qwen_default_q8: true,
+            kv_adaptive: None,
+            deepseek4_heterogeneous: false,
+            vmm_runtime_refusal: None,
+            free_vram_bytes: Some(free),
+            unified_memory: false,
+        }
+    }
+
+    #[test]
+    fn the_27b_projection_charges_measured_terms_not_a_padded_file() {
+        let (path, device_weights) = synthetic_27b("terms");
+        let source = ModelSource::from_path(path.to_str().unwrap()).unwrap();
+        // The 7900 XTX before any load: 23.98 GiB.
+        let free = 25_753_026_560usize;
+        let p = qwen35_card_projection(&source, "gfx1100", hints(free)).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Weights are the tensors' rounded device bytes, not file + 12.5% + 512 MiB.
+        assert_eq!(p.weights, device_weights);
+        // Ledger: 391 MiB raw state + carry (one packed allocation), +5 MiB workspace.
+        assert_eq!(p.state, 411_582_464);
+        assert_eq!(p.runtime, 256 * MIB);
+        // Ledger: 34,816 B of q8 KV and 3,096 B of flash partials per token.
+        assert_eq!(p.bytes_per_token, 34_816);
+        assert_eq!(p.partials_per_token, 3_096);
+        assert_eq!(p.bytes_per_context_token(), 37_912);
+        // The 27B's minimum prefill scratch on gfx1100 (the daemon's
+        // `min_prefill=1456445696`).
+        assert_eq!(p.scratch, 1_456_445_696);
+        assert_eq!(p.page_rounding, QWEN35_VMM_PAGE_ROUNDING_BYTES);
+        assert_eq!(
+            p.fixed_bytes(),
+            p.weights + p.state + p.runtime + p.scratch + p.page_rounding
+        );
+        assert_eq!(p.card_cap, (free - p.fixed_bytes()) / 37_912);
+        assert_eq!(p.model_ctx, 262_144);
+    }
+
+    #[test]
+    fn an_untied_embedding_is_charged_to_host_on_a_discrete_gpu_only() {
+        let tensor = |name: &str, bytes: usize| HfqMemTensor {
+            name: name.to_owned(),
+            quant_type: 3,
+            shape: vec![4, 4],
+            group_size: 0,
+            data: vec![0u8; bytes],
+        };
+        let path = std::env::temp_dir().join(format!(
+            "hipfire-projection-{}-embed-host.hfq",
+            std::process::id()
+        ));
+        write_hfqm_package_mem(
+            &path,
+            5,
+            &qwen38_27b_metadata(),
+            &[
+                tensor("model.language_model.embed_tokens.weight", 3 * MIB),
+                tensor("lm_head.weight", 3 * MIB),
+            ],
+        )
+        .unwrap();
+        let source = ModelSource::from_path(path.to_str().unwrap()).unwrap();
+        let free = 25_753_026_560usize;
+        let discrete = qwen35_card_projection(&source, "gfx1100", hints(free)).unwrap();
+        let unified = qwen35_card_projection(
+            &source,
+            "gfx1100",
+            KvBackendHints {
+                unified_memory: true,
+                ..hints(free)
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        // `memory.embed_host` defaults on: the discrete card holds only the
+        // lm_head (3 MiB at its 4 KiB-aligned slab size), the embedding is
+        // pinned host RAM and not charged against free VRAM.
+        assert!(hipfire_runtime::config::get().embed_host);
+        assert_eq!(discrete.weights, 3 * MIB);
+        assert_eq!(discrete.host_pinned, 3 * MIB);
+        // Unified memory keeps the table on the device.
+        assert_eq!(unified.weights, 6 * MIB);
+        assert_eq!(unified.host_pinned, 0);
+        assert!(discrete.card_cap > unified.card_cap);
+    }
+
+    #[test]
+    fn a_real_27b_file_projects_its_measured_weights() {
+        // 1,347 tensors of the 14.99 GB `qwen3.8:27b-mq4-xts` file come to
+        // 14,567 MiB (payloads 14,279 MiB + 288 MiB of ROCr rounding) against
+        // the ledger's 14,337 + 283 MiB measured, where the old
+        // `file + file/8 + 512 MiB` was 16.2 GiB. The terms apart from the
+        // weights are the synthetic test's; here only the card cap moves.
+        let (path, device_weights) = synthetic_27b("file");
+        let source = ModelSource::from_path(path.to_str().unwrap()).unwrap();
+        let small = qwen35_card_projection(&source, "gfx1100", hints(25_753_026_560)).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let measured_weights = 14_567 * MIB;
+        let old_estimate = 14_987_185_152usize + 14_987_185_152 / 8 + 512 * MIB;
+        // The old padded estimate over-counted the rounded device weights by ~2 GiB.
+        assert!(old_estimate > measured_weights + 2_000 * MIB);
+        // Swapping the measured weights in, the cap is (free - fixed) / stride:
+        // (25.75 GB - 17.70 GB) / 37,912 B = 212K tokens on the XTX, before
+        // the speculation owners (the DFlash side and checkpoint rings) are
+        // netted off. The old projection said 194K at 16.2 GiB of weights and
+        // none of the state, partials or runtime.
+        let fixed = small.fixed_bytes() - device_weights + measured_weights;
+        let cap = (25_753_026_560usize - fixed) / small.bytes_per_context_token();
+        assert!((205_000..=220_000).contains(&cap), "{cap}");
+    }
+
+    #[test]
+    fn a_paired_draft_and_checkpoint_rings_cut_the_context_the_xtx_holds() {
+        let (path, _) = synthetic_27b("owners");
+        let source = ModelSource::from_path(path.to_str().unwrap()).unwrap();
+        let rings = qwen35_checkpoint_rings_charge(&source, true).unwrap();
+        let one = qwen35_checkpoint_rings_charge(&source, false).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // A snapshot is one packed allocation of the 386 MiB of state it
+        // mirrors (530 MiB as separate allocations); a paired speculator adds
+        // its own ring.
+        assert_eq!(one, 404_750_336);
+        assert_eq!(rings, 2 * 404_750_336);
+        use hipfire_arch_qwen35::footprint::checkpoint_ring_bytes;
+        assert_eq!(checkpoint_ring_bytes(100, false), 100);
+        assert_eq!(checkpoint_ring_bytes(100, true), 200);
+    }
+
+    #[test]
+    fn only_a_qwen35_manifest_has_a_footprint() {
+        let path = std::env::temp_dir().join(format!(
+            "hipfire-projection-{}-arch.hfq",
+            std::process::id()
+        ));
+        write_hfqm_package_mem(
+            &path,
+            16,
+            &qwen38_27b_metadata(),
+            &[HfqMemTensor {
+                name: "t".into(),
+                quant_type: 2,
+                shape: vec![1],
+                group_size: 0,
+                data: vec![0u8; 4],
+            }],
+        )
+        .unwrap();
+        let source = ModelSource::from_path(path.to_str().unwrap()).unwrap();
+        let error = qwen35_checkpoint_rings_charge(&source, false).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(error.contains("not a Qwen3.5-family"), "{error}");
+    }
+}
+
+/// The HIP runtime's own device footprint ([`qwen35_card_projection`] charges
+/// it on a cold device; an emulated profile commits it at install).
+pub use hip_bridge::HIP_RUNTIME_RESERVE_BYTES;
+
+/// The paired DFlash draft and its owners on a Qwen3.5 load, itemised
+/// (`hipfire_arch_qwen35::footprint::dflash_side`): the same function the
+/// load's post-weight context cap charges, for `hipfire fit`.
+pub use hipfire_arch_qwen35::footprint::DflashSide;
+
+/// The Qwen3.5-family (arch 5|6) HFQ behind `source` with its config, for the
+/// pure footprint terms below. `Err` names why `source` is not one.
+fn qwen35_trunk(
+    source: &ModelSource,
+) -> Result<
+    (
+        &hipfire_runtime::hfq::HfqFile,
+        hipfire_arch_qwen35::qwen35::Qwen35Config,
+    ),
+    String,
+> {
+    let ModelSource::Hfq(hfq) = source else {
+        return Err("the Qwen3.5 footprint requires an HFQ weight manifest".into());
+    };
+    if !matches!(hfq.arch_id, 5 | 6) {
+        return Err(format!(
+            "arch_id {} is not a Qwen3.5-family manifest",
+            hfq.arch_id
+        ));
+    }
+    let config = hipfire_arch_qwen35::qwen35::config_from_metadata_json(&hfq.metadata_json)?;
+    Ok((hfq, config))
+}
+
+/// [`DflashSide`] of the draft file at `draft` paired to the Qwen3.5 trunk
+/// `source`. `draft` is the installed draft or a header replica of it (only
+/// its header is read). `dflash_block` is the resolved
+/// `speculation.dflash_block`; `max_seq` the requested context (0: the
+/// automatic one, sized to the trained window), which only a draft with a
+/// full-attention layer depends on.
+pub fn qwen35_dflash_side(
+    source: &ModelSource,
+    draft: &std::path::Path,
+    dflash_block: usize,
+    max_seq: usize,
+) -> Result<DflashSide, String> {
+    let (_, config) = qwen35_trunk(source)?;
+    let context_rows = match max_seq {
+        0 => trained_context(source).unwrap_or(0),
+        requested => requested,
+    };
+    hipfire_arch_qwen35::footprint::dflash_side_for_file(&config, draft, dflash_block, context_rows)
+}
+
+/// [`hipfire_arch_qwen35::footprint::checkpoint_ring_bytes`] for the Qwen3.5 trunk `source`, from its
+/// config alone (the default Q8 + error-feedback state):
+/// `hipfire_arch_qwen35::footprint::dn_snapshot_device_charge`, which prices a
+/// snapshot as the one packed allocation the load makes (386 MiB on the 27B;
+/// 530 MiB before the state was packed). `hipfire fit` charges it before the load.
+pub fn qwen35_checkpoint_rings_charge(
+    source: &ModelSource,
+    speculator_ring: bool,
+) -> Result<u64, String> {
+    let (_, config) = qwen35_trunk(source)?;
+    let snapshot = usize::try_from(hipfire_arch_qwen35::footprint::dn_snapshot_device_charge(
+        &config,
+    ))
+    .map_err(|_| "DeltaNet snapshot sizing overflow".to_string())?;
+    Ok(hipfire_arch_qwen35::footprint::checkpoint_ring_bytes(snapshot, speculator_ring) as u64)
+}
+
+/// The MTP head that loads beside the Qwen3.5 trunk at `trunk`, as
+/// `(file, base_offset)`, in the loader's order: the bundled `.mq4-mtp`
+/// trailer first, then `sidecar` (the CLI-resolved `params["mtp"]`), else
+/// `<trunk>.mtp` (`with_extension`), when that file exists.
+pub fn qwen35_mtp_head_location(
+    trunk: &std::path::Path,
+    sidecar: Option<&std::path::Path>,
+) -> Option<(std::path::PathBuf, u64)> {
+    if let Ok(Some(offset)) = hipfire_arch_qwen35::mtp_head::detect_bundled_mtp_offset(trunk) {
+        return Some((trunk.to_path_buf(), offset));
+    }
+    let sidecar = sidecar.map_or_else(|| trunk.with_extension("mtp"), std::path::Path::to_path_buf);
+    sidecar.is_file().then_some((sidecar, 0))
+}
+
+/// [`hipfire_arch_qwen35::footprint::MtpSide`]: what the native-MTP head adds
+/// to a load of the Qwen3.5 trunk `source` on a `gpu_arch` device, sized for
+/// `context_rows` of head KV (the provisional window, as the load sizes it).
+/// `hipfire fit` charges it before the load, from the same functions the
+/// loader's lazy charge and the head upload use.
+pub fn qwen35_mtp_side(
+    source: &ModelSource,
+    head: &std::path::Path,
+    base_offset: u64,
+    spec: &SpecLoadCfg,
+    context_rows: usize,
+    gpu_arch: &str,
+) -> Result<hipfire_arch_qwen35::footprint::MtpSide, String> {
+    let (hfq, config) = qwen35_trunk(source)?;
+    // A load that slices a 65,536-row draft lm_head out of the trunk's own
+    // (`hipfire_arch_qwen35::draft_vocab`, on by default on exact gfx1100).
+    let draft_vocab_bytes = if hipfire_arch_qwen35::draft_vocab::enabled_for_arch(gpu_arch) {
+        let meta = hipfire_runtime::loader_api::header_tensor_meta(hfq);
+        [
+            "lm_head.weight",
+            "model.language_model.lm_head.weight",
+            "model.lm_head.weight",
+        ]
+        .iter()
+        .find_map(|name| meta.iter().find(|t| t.name == *name))
+        .and_then(|t| t.dtype.row_bytes(config.dim))
+        .map_or(0, |row| {
+            hip_bridge::device_alloc_charge(65_536 * row) as u64
+        })
+    } else {
+        0
+    };
+    hipfire_arch_qwen35::footprint::mtp_side_for_file(
+        &config,
+        head,
+        base_offset,
+        hipfire_arch_qwen35::mtp_speculator::mtp_requested_k(spec),
+        context_rows,
+        gpu_arch,
+        draft_vocab_bytes,
+    )
+}
+
 /// Only Qwen's single-card cache has the matching VMM KV-row accounting.
-/// The HFQ file is a lower bound on loaded weights; include 12.5% for
-/// expanded raw tensors/runtime state and 512 MiB for allocator/transients.
-/// Reserve only the minimum 512-row PBS plus the widened guard's existing
-/// 1 GiB headroom and 128 MiB for VMM page rounding across K/V owners.
+/// The terms are measured, not padded (`vram-ledger/LEDGER.md` §1, the
+/// default `qwen3.8:27b` on a 7900 XTX):
+///
+/// - weights: the file's tensors at their device size
+///   ([`hipfire_arch_qwen35::footprint::weights_device_bytes`], 14.2 GiB for
+///   the 14.99 GB 27B; the old `file + file/8 + 512 MiB` over-counted by
+///   2.25 GiB);
+/// - the DeltaNet recurrent state and stream carry the load allocates
+///   (393 MiB on the 27B, one packed allocation), derived from the config;
+/// - the HIP runtime ([`hip_bridge::HIP_RUNTIME_RESERVE_BYTES`], 256 MiB);
+/// - the minimum 512-row PBS plus the widened guard's existing 1 GiB
+///   headroom, and 128 MiB for VMM page rounding across K/V owners;
+/// - per token of context, its KV rows plus the flash-attention partials the
+///   load sizes from the provisional context (3,096 B/token on the 27B).
+///
+/// The caller nets out what only it knows is paired: the DFlash side
+/// ([`qwen35_dflash_side`]) and the checkpoint rings
+/// ([`qwen35_checkpoint_rings_charge`]). `free` is the device free memory
+/// before the load, cold: a caller whose figure already excludes the HIP
+/// runtime (an emulated device, which commits it at install) adds it back.
 /// Per-request prefill selects wider scratch from then-current mapped-KV free VRAM.
 ///
 /// The one projection admission refuses on ([`resolve_sequence`]); `hipfire
@@ -1973,32 +2519,80 @@ pub fn qwen35_card_projection(
     let free = hints
         .free_vram_bytes
         .ok_or("cannot query free VRAM for automatic VMM context")?;
-    let file_bytes = usize::try_from(
-        std::fs::metadata(hfq.path())
-            .map_err(|e| format!("Qwen weight size: {e}"))?
-            .len(),
-    )
-    .map_err(|_| "Qwen weight file size exceeds usize")?;
-    let weights = file_bytes
-        .saturating_add(file_bytes / 8)
-        .saturating_add(512 << 20);
+    let weights = usize::try_from(hipfire_arch_qwen35::footprint::weights_device_bytes(
+        hfq,
+        hints.unified_memory,
+    ))
+    .map_err(|_| "Qwen weight size exceeds usize")?;
+    let host_pinned = usize::try_from(hipfire_arch_qwen35::footprint::token_embd_host_bytes(
+        hfq,
+        hints.unified_memory,
+    ))
+    .map_err(|_| "Qwen embedding size exceeds usize")?;
+    let state = usize::try_from(hipfire_arch_qwen35::footprint::dn_state_device_charge(
+        &config,
+    ))
+    .map_err(|_| "Qwen DeltaNet state size exceeds usize")?;
+    let runtime = hip_bridge::HIP_RUNTIME_RESERVE_BYTES;
+    let partials_per_token =
+        hipfire_arch_qwen35::footprint::flash_partials_bytes_per_token(&config);
     let scratch =
         hipfire_arch_qwen35::qwen35::prefill::minimum_prefill_reservation_bytes(&config, gpu_arch)
             .ok_or("Qwen minimum prefill scratch sizing overflow")?;
     let card_cap = free
         .saturating_sub(weights)
+        .saturating_sub(state)
+        .saturating_sub(runtime)
         .saturating_sub(scratch)
         .saturating_sub(QWEN35_VMM_PAGE_ROUNDING_BYTES)
-        / bytes_per_token;
+        / bytes_per_token.saturating_add(partials_per_token);
     Ok(Qwen35CardProjection {
         free,
         weights,
+        host_pinned,
+        state,
+        runtime,
         scratch,
         page_rounding: QWEN35_VMM_PAGE_ROUNDING_BYTES,
         bytes_per_token,
+        partials_per_token,
         card_cap,
         model_ctx,
         kv_mode: kv_mode::qwen_k_display_name(pair.k()),
+    })
+}
+
+/// Automatic context for one legacy-backend Qwen3.5 dense load: the trained
+/// window with a `pending` bound and no pre-teardown projection. Measuring
+/// against pre-teardown free VRAM misfires on serve model swaps (the
+/// resident model is still counted), so admission never refuses here — the
+/// Qwen35 carrier clamps to its post-weight card cap at the same site as
+/// the VMM bound, charging the per-request owners a legacy cache cannot give
+/// back, and refuses below the 512 floor there. Returns `None` outside the
+/// admitted set (fixed 4096 survives there).
+///
+/// Backend-gated, not OS-gated: any load that resolves `KvBackend::Legacy`
+/// measures — explicit `--kv-backend legacy` on any OS, or automatic with a
+/// VMM refusal (including Windows, where VMM mapping/graph semantics are
+/// uncertified and automatic therefore lands here). Start: Qwen3.5 dense;
+/// MoE keeps its existing behavior, and Qwen4 keeps its own legacy refusal
+/// (both gated out by the caller).
+fn qwen35_legacy_sequence(source: &ModelSource) -> Option<SequenceResolution> {
+    let ModelSource::Hfq(hfq) = source else {
+        return None;
+    };
+    let config = hipfire_arch_qwen35::qwen35::config_from_metadata_json(&hfq.metadata_json).ok()?;
+    if config.num_experts != 0 {
+        return None;
+    }
+    let model_ctx = trained_context(source)?;
+    Some(SequenceResolution {
+        max_seq: model_ctx,
+        bound: "pending",
+        model_ctx,
+        card_cap: 0,
+        kv_mode: "legacy",
+        projection: None,
     })
 }
 
@@ -2471,10 +3065,10 @@ pub(crate) fn qwen4_pp_option_refusal(
 pub(crate) fn qwen4_pp_env_refusal(
     pp: usize,
     env: &dyn Fn(&str) -> Option<String>,
-    npu: hipfire_arch_qwen4::npu_trunk::NpuTrunkMode,
+    npu: hipfire_runtime::coproc::Mode,
     session_cache_disk_bytes: u64,
 ) -> Result<(), String> {
-    use hipfire_arch_qwen4::npu_trunk::NpuTrunkMode;
+    use hipfire_runtime::coproc::Mode;
     if pp <= 1 {
         return Ok(());
     }
@@ -2504,7 +3098,7 @@ pub(crate) fn qwen4_pp_env_refusal(
             "the session cache disk tier (memory.session_cache_disk_bytes; set 0)".to_string(),
         ),
         (
-            matches!(npu, NpuTrunkMode::On | NpuTrunkMode::Emulate),
+            matches!(npu, Mode::On | Mode::Emulate),
             format!("the NPU trunk (fusions.npu_trunk = {})", npu.as_str()),
         ),
     ];
@@ -2903,7 +3497,7 @@ pub fn admit_source_with_options(
         // `topology.ep` (kill switch included) was resolved once above,
         // before any teardown, and is re-resolved identically by the carrier
         // at load.
-        let native_mtp = qwen4_native_mtp(options.spec, gpu_arch, path, pp, tp, ep)?;
+        let native_mtp = qwen4_mtp_requested(options.spec, pp, ep);
         let spec_mtp = options.spec.mtp;
         let carrier =
             crate::carrier_for(arch_id).ok_or_else(|| "no carrier for qwen4".to_string())?;
@@ -2922,12 +3516,22 @@ pub fn admit_source_with_options(
             return Err(refusal);
         }
         if pp > 1 {
-            let npu = hipfire_arch_qwen4::npu_trunk::NpuTrunkMode::from_env()
-                .map_err(|error| format!("qwen4: {error}"))?
-                .resolve(gpu_arch);
+            let npu = hipfire_runtime::coproc::Mode::from_config(
+                hipfire_arch_qwen4::npu_trunk::SWITCH,
+                hipfire_runtime::coproc::Mode::Auto,
+            )
+            .map_err(|error| format!("qwen4: {error}"))?
+            .resolve(hipfire_arch_qwen4::npu_trunk::arch_admits_auto(gpu_arch));
             qwen4_pp_env_refusal(
                 pp,
-                &|name| hipfire_config::developer_var(name).ok(),
+                &|name| match name {
+                    hipfire_arch_qwen4::gpu_forward::QWEN4_EXPERT_STAGE_ENV => {
+                        rdna_compute::FeatureFlags::process()
+                            .qwen4_expert_stage
+                            .clone()
+                    }
+                    _ => hipfire_config::developer_var(name).ok(),
+                },
                 npu,
                 hipfire_config::memory::session_cache_disk_bytes(),
             )?;
@@ -3056,6 +3660,10 @@ pub fn admit_source_with_options(
     // `ep_experts` is `None`: every tp>1 load (the only expert-parallel
     // route) is refused by `spill_support`'s tp dimension first.
     partial_offload_refusal(arch_id, &source, tp, pp, None)?;
+    // DeepSeek V4's pinned-host expert source is a separate, explicit opt-in: its topology
+    // refusals surface here, before any teardown, and the arch loader re-admits it with the
+    // facts only it knows (file map, host RAM) before its first allocation.
+    deepseek4_expert_source_refusal(arch_id, tp, pp, hints.deepseek4_heterogeneous)?;
     let heterogeneous_reason = hints.deepseek4_heterogeneous && arch_id == 9;
     // Qwen4 owns its own VMM QSA layout and certification (gfx1151/gfx1201), so
     // its capability replaces the Qwen/KvCache predicates below; its
@@ -3118,6 +3726,12 @@ pub fn admit_source_with_options(
         if pp > 1 {
             carrier.admit_pp_options(pp, draft_path, options)?;
         }
+        // Source-level refusals and any paired sidecar the request names are
+        // settled here, before the resident model is torn down (Inkling-2-Mini:
+        // `--spec mtp` / `--spec dspark` validate `<stem>-dspark.<ext>` against
+        // this trunk; `auto` / `off` open no file). The load re-runs the same
+        // checks before its first allocation.
+        carrier.admit_source(&source, path, draft_path, options)?;
     }
     // Qwen MoE on a discrete card keeps the prior 32768 CLI/config default:
     // automatic context there is not validated against expert placement. On
@@ -3157,6 +3771,17 @@ pub fn admit_source_with_options(
             ));
         }
         Some(sequence)
+    } else if matches!(arch_id, 5 | 6)
+        && topology == EffectiveTopology::Single
+        && kv_backend == KvBackend::Legacy
+        && max_seq == 0
+    {
+        // Deferred legacy fit (backend-gated, not OS-gated): automatic with
+        // a VMM refusal (explicit `--max-seq` keeps the old fixed path with
+        // no sequence). No pre-teardown projection — the carrier clamps
+        // post-weight, where the resident model's teardown is already
+        // accounted for.
+        qwen35_legacy_sequence(&source)
     } else {
         None
     };
@@ -3184,11 +3809,21 @@ pub fn admit_source_with_options(
     // Shared tower sidecar (registry `vision` slot / `params.vision` /
     // `HIPFIRE_VISION_SIDECAR`), validated fail-closed; a tower-bearing
     // sidecar promotes a tower-less trunk to VL.
-    let vision_path = resolve_vision_sidecar(vision, arch_id, is_dir)?;
+    let vision_path = match vision_sidecar_family(arch_id).and_then(|family| family.resolve) {
+        Some(resolve) => resolve(vision_mode, vision, is_dir, topology)?,
+        None => resolve_vision_sidecar(vision, arch_id, is_dir)?,
+    };
     if vision_path.is_some() {
         has_vision = true;
     }
-    if let ModelSource::Hfq(hfq) = &source {
+    // These are the Qwen-family verifier's lm-head and weight-format admissions
+    // for a DFlash draft. A carrier that admits its draft itself declares it
+    // (`Carrier::owns_dflash_draft_admission`; Inkling-2-Mini's DFlash 2 route
+    // verifies through its own exact batched window and binds the draft by its
+    // identity manifest), and they do not apply to it.
+    let carrier_owns_draft =
+        crate::carrier_for(arch_id).is_some_and(|c| c.owns_dflash_draft_admission());
+    if let (ModelSource::Hfq(hfq), false) = (&source, carrier_owns_draft) {
         df_lash_lm_head_admission(hfq, draft_path, gpu_arch)?;
         if draft_path.is_some() {
             let mq3_supported = crate::is_dflash_lm_head_wmma_arch(gpu_arch) && arch_id == 5;
@@ -4034,53 +4669,39 @@ mod tests {
             mtp,
             ..SpecLoadCfg::default()
         };
-        let (hfq, mq4r) = ("m/qwen3.8-flash-next.mq4", "m/qwen3.8-flash-next.mq4r");
-        assert_eq!(
-            qwen4_native_mtp(with(None), "gfx1151", hfq, 1, 1, 1),
-            Ok(true)
-        );
-        assert_eq!(
-            qwen4_native_mtp(with(Some(false)), "gfx1151", hfq, 1, 1, 1),
-            Ok(false)
-        );
-        assert_eq!(
-            qwen4_native_mtp(with(Some(true)), "gfx1151", hfq, 1, 1, 1),
-            Ok(true)
-        );
-        // An MQ4R-SKU load on a retained-default GPU is the retained AR route.
+        use hipfire_arch_qwen4::config::Qwen4Profile::{FlashNext, Moe35bA3b};
         let sku = Some(hipfire_runtime::route_sku::RouteSku::Mq4r);
-        let routed = |mtp, gpu_arch: &str, route| {
-            qwen4_native_mtp_routed(with(mtp), gpu_arch, hfq, route, 1, 1, 1)
-        };
+        let routed =
+            |mtp, gpu_arch: &str, route| qwen4_native_mtp_routed(mtp, gpu_arch, route, &FlashNext);
+        assert_eq!(routed(None, "gfx1151", None), Ok(true));
+        assert_eq!(routed(Some(false), "gfx1151", None), Ok(false));
+        assert_eq!(routed(Some(true), "gfx1151", None), Ok(true));
+        let moe = |mtp| qwen4_native_mtp_routed(mtp, "gfx1151", sku, &Moe35bA3b);
+        assert_eq!(moe(None), Ok(false));
+        assert!(moe(Some(true)).is_err());
+        assert_eq!(moe(Some(false)), Ok(false));
+        assert_eq!(
+            qwen4_native_mtp_routed(None, "gfx1151", None, &Moe35bA3b),
+            Ok(true)
+        );
         assert_eq!(routed(None, "gfx1201", sku), Ok(false));
         assert!(routed(Some(true), "gfx1201", sku).is_err());
-        // gfx1100/gfx1151 never retain Qwen4 (HIPF-254): the head stays on.
-        for gpu_arch in ["gfx1100", "gfx1151"] {
-            assert_eq!(routed(None, gpu_arch, sku), Ok(true));
-        }
+        // gfx1100 never retains Qwen4 (HIPF-254): the head stays on. On
+        // gfx1151 the head shares the one-row AR tape, so an MQ4R load keeps
+        // MTP like any other load (HIPF-1142): `auto` and `on` attach it.
+        assert_eq!(routed(None, "gfx1100", sku), Ok(true));
+        assert_eq!(routed(None, "gfx1151", sku), Ok(true));
+        assert_eq!(routed(Some(true), "gfx1151", sku), Ok(true));
+        assert_eq!(routed(Some(false), "gfx1151", sku), Ok(false));
         // Off the retained-default GPUs the SKU does not claim the load.
         assert_eq!(routed(None, "gfx1030", sku), Ok(true));
-        // The file name never claims it: a `.mq4r` name with no SKU is not the
-        // retained AR route, so MTP stays default-on even on gfx1201.
-        assert_eq!(
-            qwen4_native_mtp(with(None), "gfx1201", mq4r, 1, 1, 1),
-            Ok(true)
-        );
+        assert_eq!(routed(None, "gfx1201", None), Ok(true));
         // Expert parallelism attaches the head only on an explicit `on`:
         // `auto`/off stay AR.
         for ep in [2, 4] {
-            assert_eq!(
-                qwen4_native_mtp(with(None), "gfx1201", hfq, 1, 1, ep),
-                Ok(false)
-            );
-            assert_eq!(
-                qwen4_native_mtp(with(Some(false)), "gfx1201", hfq, 1, 1, ep),
-                Ok(false)
-            );
-            assert_eq!(
-                qwen4_native_mtp(with(Some(true)), "gfx1201", hfq, 1, 1, ep),
-                Ok(true)
-            );
+            assert!(!qwen4_mtp_requested(with(None), 1, ep));
+            assert!(!qwen4_mtp_requested(with(Some(false)), 1, ep));
+            assert!(qwen4_mtp_requested(with(Some(true)), 1, ep));
         }
     }
 
@@ -4354,29 +4975,78 @@ mod tests {
 
     #[test]
     fn qwen4_head_free_profile_turns_auto_mtp_off_and_refuses_an_explicit_request() {
-        // A profile with the head keeps the policy decision.
-        assert_eq!(qwen4_native_mtp_for_head(true, None, true, "p"), Ok(true));
+        // A profile with the head (and a declared floor) keeps the policy decision.
         assert_eq!(
-            qwen4_native_mtp_for_head(false, Some(false), true, "p"),
+            qwen4_native_mtp_for_head(true, None, true, "p", true),
+            Ok(true)
+        );
+        assert_eq!(
+            qwen4_native_mtp_for_head(false, Some(false), true, "p", true),
             Ok(false)
         );
         assert_eq!(
-            qwen4_native_mtp_for_head(true, Some(true), true, "p"),
+            qwen4_native_mtp_for_head(true, Some(true), true, "p", true),
             Ok(true)
         );
         // No head: auto and `off` resolve to AR, `--spec mtp` is refused.
-        assert_eq!(qwen4_native_mtp_for_head(true, None, false, "p"), Ok(false));
         assert_eq!(
-            qwen4_native_mtp_for_head(false, Some(false), false, "p"),
+            qwen4_native_mtp_for_head(true, None, false, "p", true),
             Ok(false)
         );
-        let error = qwen4_native_mtp_for_head(true, Some(true), false, "tiny-dense").unwrap_err();
+        assert_eq!(
+            qwen4_native_mtp_for_head(false, Some(false), false, "p", true),
+            Ok(false)
+        );
+        let error =
+            qwen4_native_mtp_for_head(true, Some(true), false, "tiny-dense", true).unwrap_err();
         assert!(
             error.contains("--spec mtp")
                 && error.contains("tiny-dense")
                 && error.contains("no MTP head"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn qwen4_35b_head_arms_auto_only_where_its_floor_was_measured_and_flash_next_is_unchanged() {
+        use hipfire_arch_qwen4::config::{Qwen4Profile, QWEN4_35B_MTP_FLOOR_ARCHS};
+        let decide = |profile: &Qwen4Profile, arch: &str, native: bool, spec_mtp: Option<bool>| {
+            qwen4_native_mtp_for_head(
+                native,
+                spec_mtp,
+                true,
+                profile.id(),
+                profile.mtp_measured_ar_floor(arch),
+            )
+        };
+        let gpus = ["gfx1201", "gfx1151", "gfx1100", "gfx942"];
+        // Flash-Next: the producer's declaration on every GPU, `auto` arms the head.
+        for profile in [
+            Qwen4Profile::FlashNext,
+            Qwen4Profile::FlashNextArOnly,
+            Qwen4Profile::FlashNextStockMtp,
+        ] {
+            for arch in gpus {
+                assert!(profile.mtp_measured_ar_floor(arch), "{arch}");
+                assert_eq!(decide(&profile, arch, true, None), Ok(true), "{arch}");
+                assert_eq!(decide(&profile, arch, true, Some(true)), Ok(true));
+                assert_eq!(decide(&profile, arch, false, Some(false)), Ok(false));
+            }
+        }
+        // Qwen4-35B-A3B: the artifact carries the head, `auto` arms it on the GPUs
+        // its floor was measured on and keeps plain AR everywhere else.
+        let moe = Qwen4Profile::Moe35bA3b;
+        assert_eq!(QWEN4_35B_MTP_FLOOR_ARCHS, ["gfx1201", "gfx1151", "gfx1100"]);
+        for arch in gpus {
+            let measured = QWEN4_35B_MTP_FLOOR_ARCHS.contains(&arch);
+            assert_eq!(moe.mtp_measured_ar_floor(arch), measured, "{arch}");
+            assert_eq!(decide(&moe, arch, true, None), Ok(measured), "{arch}");
+            // An explicit request ignores the floor; off and an AR-only policy
+            // verdict (retained route, EP/PP topology) stay AR.
+            assert_eq!(decide(&moe, arch, true, Some(true)), Ok(true), "{arch}");
+            assert_eq!(decide(&moe, arch, false, Some(false)), Ok(false), "{arch}");
+            assert_eq!(decide(&moe, arch, false, None), Ok(false), "{arch}");
+        }
     }
 
     #[test]
@@ -4982,6 +5652,50 @@ mod tests {
             cleanup(&eg2_sidecar);
         }
 
+        #[test]
+        fn flash_next_modes_preserve_optional_tower_and_require_on() {
+            let missing = "/does-not-exist/flash-next-vision.hfq";
+            assert!(
+                super::super::resolve_qwen4_vision_mode("off", Some(missing), false)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(super::super::resolve_qwen4_vision_mode("auto", None, false)
+                .unwrap()
+                .is_none());
+            assert!(
+                super::super::resolve_qwen4_vision_mode("resident", None, false)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(super::super::resolve_qwen4_vision_mode("", None, false)
+                .unwrap()
+                .is_none());
+            assert!(super::super::resolve_qwen4_vision_mode("on", None, false)
+                .unwrap_err()
+                .contains("requires"));
+            assert!(
+                super::super::resolve_qwen4_vision_mode("auto", Some(missing), false)
+                    .unwrap_err()
+                    .contains("open failed")
+            );
+            assert!(super::super::resolve_qwen4_vision_mode("invalid", None, false).is_err());
+        }
+
+        #[test]
+        fn flash_next_rejects_27b_and_incomplete_towers() {
+            let wrong = write_hfq("flash-next-wrong-family", 5, true);
+            let err =
+                super::super::resolve_qwen4_vision_mode("on", wrong.to_str(), false).unwrap_err();
+            assert!(err.contains("expected 16"), "{err}");
+            cleanup(&wrong);
+            let incomplete = write_hfq("flash-next-incomplete", 16, true);
+            assert!(
+                super::super::resolve_qwen4_vision_mode("on", incomplete.to_str(), false).is_err()
+            );
+            cleanup(&incomplete);
+        }
+
         /// A sidecar requested for any arch outside the two VL families is
         /// refused before the file is even opened.
         #[test]
@@ -5010,6 +5724,7 @@ mod tests {
                 deepseek4_heterogeneous: false,
                 vmm_runtime_refusal: None,
                 free_vram_bytes: None,
+                unified_memory: false,
             };
             let admit = |request, arch| {
                 super::super::admit_source(
@@ -5051,6 +5766,7 @@ mod tests {
                 deepseek4_heterogeneous: false,
                 vmm_runtime_refusal,
                 free_vram_bytes: None,
+                unified_memory: false,
             };
             let admit = |request, arch, refusal| {
                 super::super::admit_source(
@@ -5193,6 +5909,7 @@ mod tests {
                         vmm_runtime_refusal: (!vmm_runtime_available)
                             .then_some("the test runtime has no VMM"),
                         free_vram_bytes: None,
+                        unified_memory: false,
                     },
                 )
             };
@@ -5266,6 +5983,7 @@ mod tests {
                 deepseek4_heterogeneous: false,
                 vmm_runtime_refusal: None,
                 free_vram_bytes: Some(24 << 30),
+                unified_memory: false,
             };
             let omitted = super::super::admit_source(
                 path.to_str().unwrap(),
@@ -5371,6 +6089,119 @@ mod tests {
                 );
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Deferred legacy fit is backend-gated, not OS-gated: automatic
+        /// legacy resolves the trained window with a `pending` bound and
+        /// never refuses on the pre-teardown figure — the carrier clamps
+        /// post-weight, where the resident model's teardown is already
+        /// accounted for. Explicit `--kv-backend legacy` on any OS, or
+        /// automatic with a VMM refusal (which is every Windows load).
+        mod legacy_fit {
+            use super::*;
+
+            fn hints(free: Option<usize>) -> KvBackendHints<'static> {
+                KvBackendHints {
+                    kv_mode: Some("q8"),
+                    kv_k: None,
+                    kv_v: None,
+                    qwen_default_q8: true,
+                    kv_adaptive: None,
+                    deepseek4_heterogeneous: false,
+                    vmm_runtime_refusal: None,
+                    free_vram_bytes: free,
+                    unified_memory: false,
+                }
+            }
+
+            fn admit_legacy(
+                path: &std::path::Path,
+                max_seq: usize,
+                free: Option<usize>,
+            ) -> Result<SourceAdmission, String> {
+                crate::admission::admit_source(
+                    path.to_str().unwrap(),
+                    1,
+                    1,
+                    KvBackendRequest::Explicit(KvBackend::Legacy),
+                    None,
+                    "gfx1100",
+                    None,
+                    "auto",
+                    None,
+                    max_seq,
+                    hints(free),
+                )
+            }
+
+            #[test]
+            fn automatic_defers_with_model_ctx_and_pending_bound() {
+                let trunk = write_hfq("legacy-fit-dense", 5, false);
+                let admitted =
+                    admit_legacy(&trunk, 0, Some(24 << 30)).expect("legacy automatic must admit");
+                assert_eq!(admitted.kv_backend, KvBackend::Legacy);
+                // 24 GiB free dwarfs the tiny trunk, but admission resolves
+                // the trained window regardless of the free figure; the
+                // carrier clamps it post-weight.
+                assert_eq!(admitted.max_seq, 131072);
+                let sequence = admitted.sequence.expect("legacy automatic carries a hint");
+                assert_eq!(sequence.bound, "pending");
+                assert_eq!(sequence.model_ctx, 131072);
+                cleanup(&trunk);
+            }
+
+            #[test]
+            fn automatic_does_not_refuse_when_tight() {
+                let trunk = write_hfq("legacy-fit-tight", 5, false);
+                // A free budget the old pre-teardown projection refused (room
+                // for far fewer than 512 tokens past every projected owner):
+                // admission still resolves the trained window; the carrier
+                // refuses post-weight if the card really does not hold it.
+                let admitted =
+                    admit_legacy(&trunk, 0, Some(256 << 20)).expect("no pre-teardown refusal");
+                assert_eq!(admitted.sequence.map(|s| s.bound), Some("pending"));
+                assert_eq!(admitted.max_seq, 131072);
+                cleanup(&trunk);
+            }
+
+            #[test]
+            fn automatic_needs_no_free_figure() {
+                let trunk = write_hfq("legacy-fit-nofree", 5, false);
+                let admitted =
+                    admit_legacy(&trunk, 0, None).expect("no measurement must still load");
+                assert_eq!(admitted.max_seq, 131072);
+                assert!(admitted.sequence.is_some());
+                cleanup(&trunk);
+            }
+
+            #[test]
+            fn explicit_max_seq_unchanged() {
+                let trunk = write_hfq("legacy-fit-explicit", 5, false);
+                let admitted =
+                    admit_legacy(&trunk, 8192, Some(24 << 30)).expect("explicit must admit");
+                assert_eq!(admitted.max_seq, 8192);
+                assert!(admitted.sequence.is_none());
+                cleanup(&trunk);
+            }
+
+            #[test]
+            fn moe_keeps_fixed_4096() {
+                let path = write_hfq("legacy-fit-moe", 6, false);
+                let metadata = r#"{"config":{"text_config":{"hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,"num_key_value_heads":4,"vocab_size":1000,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":1024,"max_position_embeddings":131072}}}"#;
+                let embedding = HfqMemTensor {
+                    name: "model.embed_tokens.weight".into(),
+                    quant_type: 1,
+                    shape: vec![4, 4],
+                    group_size: 0,
+                    data: vec![0u8; 32],
+                };
+                write_hfqm_package_mem(&path, 6, metadata, &[embedding]).unwrap();
+                let admitted =
+                    admit_legacy(&path, 0, Some(24 << 30)).expect("MoE legacy automatic must load");
+                assert_eq!(admitted.max_seq, 4096);
+                assert!(admitted.sequence.is_none());
+                cleanup(&path);
+            }
         }
     }
     /// The loader gate and the arch resolvers reach the same verdict for the
@@ -6417,6 +7248,47 @@ mod tests {
             assert_eq!(device_free_from(discrete), Some(40_000 * MIB));
         }
     }
+
+    /// `hipfire fit`'s head-weight charge against the device bytes a real
+    /// load of the published head takes (MTP-AUTO S0 census, free(no head) -
+    /// free(head) at an identical authored context): 232,783,872 B on gfx1201;
+    /// 411,041,792 B on gfx1100, where the load also slices a 65,536-row draft
+    /// lm_head out of the `mq4-xts` trunk's. The head's allocations above
+    /// 1 MiB match byte for byte; its seven small tensors (104,448 B, charged
+    /// 110,592 B at 4 KiB) come out of ROCr's small-allocation pool, which a
+    /// free-VRAM difference does not see, so the charge exceeds the
+    /// measurement by exactly them. Needs the published files:
+    /// `MTP_SIDE_TEST_TRUNK=<dir>/qwen3.8-27b.mq4-xts` with
+    /// `qwen3.8-27b.mtp` beside it; run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn qwen35_mtp_side_head_weights_match_the_measured_loads() {
+        let trunk = std::path::PathBuf::from(
+            std::env::var("MTP_SIDE_TEST_TRUNK").expect("MTP_SIDE_TEST_TRUNK"),
+        );
+        let (head, offset) = qwen35_mtp_head_location(&trunk, None).expect("head beside the trunk");
+        let source =
+            ModelSource::Hfq(hipfire_runtime::hfq::HfqFile::open(&trunk).expect("open trunk"));
+        let small_pool: u64 = hipfire_runtime::hfq::HfqFile::open_at_offset(&head, offset)
+            .expect("open head")
+            .tensor_infos()
+            .iter()
+            .filter(|t| t.data_size <= 1 << 20)
+            .map(|t| hip_bridge::device_alloc_charge(t.data_size) as u64)
+            .sum();
+        assert_eq!(small_pool, 110_592);
+        let spec = SpecLoadCfg::default();
+        for (arch, measured) in [("gfx1201", 232_783_872u64), ("gfx1100", 411_041_792)] {
+            let side =
+                qwen35_mtp_side(&source, &head, offset, &spec, 32_768, arch).expect("head side");
+            eprintln!("{arch}: {side:?}");
+            assert_eq!(
+                side.head_weights + side.draft_vocab,
+                measured + small_pool,
+                "{arch}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6793,7 +7665,7 @@ mod non_qwen4_ep_admission_tests {
 #[cfg(test)]
 mod qwen4_pp_admission_tests {
     use super::*;
-    use hipfire_arch_qwen4::npu_trunk::NpuTrunkMode;
+    use hipfire_runtime::coproc::Mode;
     use hipfire_runtime::mesh_placement::EdgeTransport;
 
     fn rank(ordinal: i32, pci: Option<&str>, arch: &str) -> AdmittedRank {
@@ -7245,32 +8117,11 @@ mod qwen4_pp_admission_tests {
             ..SpecLoadCfg::default()
         };
         for pp in [2usize, 6, 8] {
-            for arch in ["gfx1100", "gfx1201"] {
-                // `auto` and `off` keep the explicit AR default.
-                assert_eq!(
-                    qwen4_native_mtp(with(None), arch, "m/fn.mq4", pp, 1, 1),
-                    Ok(false)
-                );
-                assert_eq!(
-                    qwen4_native_mtp(with(Some(false)), arch, "m/fn.mq4", pp, 1, 1),
-                    Ok(false)
-                );
-                // An explicit request attaches the output band's head, also
-                // for a `.mq4r` name (no retained route exists under PP).
-                for path in ["m/fn.mq4", "m/fn.mq4r"] {
-                    assert_eq!(
-                        qwen4_native_mtp(with(Some(true)), arch, path, pp, 1, 1),
-                        Ok(true),
-                        "{arch} pp {pp} {path}"
-                    );
-                }
-            }
+            assert!(!qwen4_mtp_requested(with(None), pp, 1));
+            assert!(!qwen4_mtp_requested(with(Some(false)), pp, 1));
+            assert!(qwen4_mtp_requested(with(Some(true)), pp, 1));
         }
-        // Single is unchanged.
-        assert_eq!(
-            qwen4_native_mtp(with(None), "gfx1151", "m/qwen3.8-flash-next.mq4", 1, 1, 1),
-            Ok(true)
-        );
+        assert!(qwen4_mtp_requested(with(None), 1, 1));
         // The request boundary admits MTP on a PP mesh and still refuses the
         // meshes it never admitted.
         for pp in 2..=8usize {
@@ -7360,8 +8211,8 @@ mod qwen4_pp_admission_tests {
         let ok = |env: &dyn Fn(&str) -> Option<String>, npu, disk| {
             qwen4_pp_env_refusal(2, env, npu, disk)
         };
-        assert_eq!(ok(&none, NpuTrunkMode::Off, 0), Ok(()));
-        assert_eq!(ok(&none, NpuTrunkMode::Auto, 0), Ok(()));
+        assert_eq!(ok(&none, Mode::Off, 0), Ok(()));
+        assert_eq!(ok(&none, Mode::Auto, 0), Ok(()));
         let set = |name: &'static str, value: &'static str| {
             move |query: &str| (query == name).then(|| value.to_string())
         };
@@ -7370,48 +8221,33 @@ mod qwen4_pp_admission_tests {
                 "HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS",
                 ok(
                     &set("HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS", "auto"),
-                    NpuTrunkMode::Off,
+                    Mode::Off,
                     0,
                 ),
             ),
             (
                 "HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS",
-                ok(
-                    &set("HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS", "0"),
-                    NpuTrunkMode::Off,
-                    0,
-                ),
+                ok(&set("HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS", "0"), Mode::Off, 0),
             ),
             (
                 "HIPFIRE_QWEN4_EXPERT_HOTSET",
-                ok(
-                    &set("HIPFIRE_QWEN4_EXPERT_HOTSET", "/tmp/x"),
-                    NpuTrunkMode::Off,
-                    0,
-                ),
+                ok(&set("HIPFIRE_QWEN4_EXPERT_HOTSET", "/tmp/x"), Mode::Off, 0),
             ),
             (
                 hipfire_arch_qwen4::gpu_forward::QWEN4_EXPERT_STAGE_ENV,
                 ok(
                     &set(hipfire_arch_qwen4::gpu_forward::QWEN4_EXPERT_STAGE_ENV, "1"),
-                    NpuTrunkMode::Off,
+                    Mode::Off,
                     0,
                 ),
             ),
             (
                 "HIPFIRE_QWEN4_TURN_SNAPSHOTS",
-                ok(
-                    &set("HIPFIRE_QWEN4_TURN_SNAPSHOTS", "1"),
-                    NpuTrunkMode::Off,
-                    0,
-                ),
+                ok(&set("HIPFIRE_QWEN4_TURN_SNAPSHOTS", "1"), Mode::Off, 0),
             ),
-            ("session_cache_disk_bytes", ok(&none, NpuTrunkMode::Off, 1)),
-            ("fusions.npu_trunk = on", ok(&none, NpuTrunkMode::On, 0)),
-            (
-                "fusions.npu_trunk = emulate",
-                ok(&none, NpuTrunkMode::Emulate, 0),
-            ),
+            ("session_cache_disk_bytes", ok(&none, Mode::Off, 1)),
+            ("fusions.npu_trunk = on", ok(&none, Mode::On, 0)),
+            ("fusions.npu_trunk = emulate", ok(&none, Mode::Emulate, 0)),
         ];
         for (name, result) in refused {
             let error = result.unwrap_err();
@@ -7426,18 +8262,14 @@ mod qwen4_pp_admission_tests {
             (hipfire_arch_qwen4::gpu_forward::QWEN4_EXPERT_STAGE_ENV, "0"),
             ("HIPFIRE_QWEN4_TURN_SNAPSHOTS", "0"),
         ] {
-            assert_eq!(
-                ok(&set(name, value), NpuTrunkMode::Off, 0),
-                Ok(()),
-                "{name}"
-            );
+            assert_eq!(ok(&set(name, value), Mode::Off, 0), Ok(()), "{name}");
         }
         // Single is never refused.
         assert_eq!(
             qwen4_pp_env_refusal(
                 1,
                 &set("HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS", "auto"),
-                NpuTrunkMode::On,
+                Mode::On,
                 9
             ),
             Ok(())

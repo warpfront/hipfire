@@ -53,6 +53,7 @@ serve-fault-inject = []
 hip-bridge = { path = "../hip-bridge" }
 hipfire-config = { path = "../hipfire-config" }
 hipfire-registry = { path = "../hipfire-registry" }
+railgun = { path = "../railgun" }
 rdna-compute = { path = "../rdna-compute" }
 saddle-core = { path = "../saddle-core" }
 hipfire-dispatch = { path = "../hipfire-dispatch" }
@@ -114,6 +115,8 @@ minijinja = { workspace = true, features = ["loop_controls", "json", "preserve_o
 minijinja-contrib = { workspace = true, features = ["pycompat"] }
 tracing = "0.1"
 sha2.workspace = true
+# The daemon build identity in the speculation-floor snapshot key (`spec_floor_store`).
+md5 = "0.7"
 # Canonical host-side quant decoder: `weight_backend::dequantize_to_f32`
 # delegates the block-quantized formats to `hipfire_cpu::quant`, so there is one
 # decoder rather than a transcription. `hipfire-cpu` is a leaf (rayon only).
@@ -127,7 +130,6 @@ hipfire-cpu = { path = "../hipfire-cpu" }
 [dev-dependencies]
 # HF reference oracle only: pure-Rust regex, no runtime dependency or C++ trainer.
 tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"] }
-md5 = "0.7"
 # SHA-256 of the decoded RGB buffer for the `imagedec` PIL-parity test.
 sha2.workspace = true
 # `tests/cpu_quant_cross_check.rs`: holds `hipfire-cpu`'s transcription of the
@@ -138,6 +140,10 @@ hipfire-arch-qwen35-vl = { path = "../hipfire-arch-qwen35-vl" }
 hipfire-arch-llama = { path = "../hipfire-arch-llama" }
 hipfire-arch-qwen2 = { path = "../hipfire-arch-qwen2" }
 hipfire-arch-lfm2moe = { path = "../hipfire-arch-lfm2moe" }
+hipfire-arch-lfm3 = { path = "../hipfire-arch-lfm3" }
+hipfire-arch-lfm3-vl = { path = "../hipfire-arch-lfm3-vl" }
+hipfire-arch-lfm3-audio = { path = "../hipfire-arch-lfm3-audio" }
+hipfire-arch-lfm3-omni = { path = "../hipfire-arch-lfm3-omni" }
 hipfire-arch-minimax = { path = "../hipfire-arch-minimax" }
 hipfire-arch-cohere2moe = { path = "../hipfire-arch-cohere2moe" }
 hipfire-arch-deepseek4 = { path = "../hipfire-arch-deepseek4" }
@@ -188,6 +194,11 @@ required-features = ["lab", "rdna-compute/lab"]
 # F1 drop-zero planar vs shipped MQ4 expert launcher byte oracle (real layers, on card).
 [[example]]
 name = "f1_planar_byte_oracle"
+required-features = ["lab"]
+
+# Qwen4 35B-A3B one-row routed gate/up + nine-path down byte oracle and microbench (real layers, on card).
+[[example]]
+name = "qwen4_expert_ar_oracle"
 required-features = ["lab"]
 
 
@@ -651,6 +662,10 @@ name = "test_serve_concurrent"
 required-features = ["lab"]
 
 [[example]]
+name = "test_slots_vmm_oracle"
+required-features = ["lab"]
+
+[[example]]
 name = "test_serve_tool_reentry"
 required-features = ["lab"]
 
@@ -796,6 +811,10 @@ required-features = ["lab"]
 
 [[example]]
 name = "moe_nan_guard_regress"
+required-features = ["lab"]
+
+[[example]]
+name = "vmm_paged_swap_smoke"
 required-features = ["lab"]
 
 # DFlash railgun window GPU oracle (design A); `--features lab`.

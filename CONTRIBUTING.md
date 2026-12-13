@@ -80,6 +80,31 @@ first load. See
 `core.hooksPath=.githooks` and makes the local pre-commit hook
 executable.
 
+The hook skips its GPU gates (speed, serve-loop, qwen2 reset, agentic, pp) where
+the halo GPU lock exists (`${HALO_GPU_LOCK:-~/.halo-gpu.lock}`). A box with that
+lock sends all GPU commands through `halo-gpu-run`. Set `HIPFIRE_PRECOMMIT_GPU=1`
+to run the gates. Any other value, an empty one too, skips them on any box.
+
+On halo, nothing at commit checks the speed floor. The speed gate skips there,
+because no `qwen3.5-*.mq4` model is installed. The A/B run of the PR review gives
+the perf cover. To run the qwen2 reset gate for a change to the reset handler
+(`crates/hipfire-daemon/src/main.rs`) or to `speculative.rs`, build the daemon outside the queue:
+`cargo build --release -p hipfire-daemon`. Then run
+`halo-gpu-run --issue HIPF-N --class short -- ./scripts/qwen2-reset-gate.sh`.
+
+Generated files are never hand-edited: `cargo xtask regen` rebuilds them
+from the tree. The mechanical half of each crate map is not committed at
+all: it is written to the git-ignored `crates/<name>/map.generated.md` (a
+fresh checkout has none until the command has run), and `map.md` carries
+the hand-written half only. The developer call-site flags golden, the
+`docs/CONFIG.md` lifecycle table and the `docs/env-vars.md` inventory stay
+committed, because their diff is the review of a changed default or flag;
+the pre-commit hook runs the command and stages them (`cargo xtask regen
+--all` also rebuilds the cargo-built flags goldens and TUI snapshots). A
+drift failure in `scripts/ci-gates.sh` names that command. Ratchet
+ceilings, pins, lifecycle labels and the census allowlists stay human
+decisions; the command does not touch them.
+
 ### No-GPU CI subset
 
 The default CI path intentionally avoids AMD GPU access and model
@@ -99,6 +124,13 @@ review — see
 [docs/VALIDATION.md](docs/VALIDATION.md) § Merge bar. Hardware-relevant
 changes still owe claim-matched GPU/model evidence for direct review; that
 evidence is not a separate required CI check.
+
+### Changelog entries
+
+Do not edit `CHANGELOG.md` for a new entry: add `changelog.d/<issue-or-slug>.md`
+whose first line is the `### ` heading it belongs under, then the bullet(s).
+`scripts/changelog-assemble.py` folds fragments into `## Unreleased` at release
+prep. Format and checks: [changelog.d/README.md](changelog.d/README.md).
 
 ### Tokenizer differential test (HF oracle)
 
@@ -209,7 +241,7 @@ evidence. No local planning tool is merge evidence.
 ```bash
 python3 scripts/redline_daemon_harness.py --model /path/to/model --pm4
 python3 scripts/serve_harness.py --model /path/to/model --mode battery --sampling greedy
-./scripts/speed-gate.sh --fast          # 4B prefill+decode regression vs tests/speed-baselines/<arch>.txt
+./scripts/speed-gate.sh --fast          # 4B prefill+decode regression vs tests/speed-baselines/<arch>.txt (skips on halo: no model)
 ```
 
 **Don't bypass with `--no-verify`.** A regression the gate catches is

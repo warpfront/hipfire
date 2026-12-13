@@ -71,10 +71,7 @@ use crate::lane_rank::{DecodeAdmission, LaneProto};
 use crate::mesh_rank_copy::HeadLagStore;
 use crate::mtp_gpu::{MtpAppendScratch, MtpGpuState, MTP_FILL_ROWS};
 use crate::mtp_lanes::PendingWindow;
-use crate::mtp_spec::{
-    mtp_fill_scratch_requested, mtp_fill_scratch_wanted, native_mtp_row_capture,
-    Qwen4PromotionParts,
-};
+use crate::mtp_spec::{mtp_fill_scratch_wanted, native_mtp_row_capture, Qwen4PromotionParts};
 use crate::state::{Qwen4State, Qwen4StateFormat, StateMirror};
 use crate::weights::{
     HyperConnectionWeights, MoeWeights, Qwen4BandScope, Qwen4FfnWeights, Qwen4LayerWeights,
@@ -592,6 +589,7 @@ fn gather_stage_facts(bundle: &Qwen4Bundle) -> StageFacts {
         Some(
             copies
                 .get(layer * DECODE_Q8_PER_LAYER + slot)
+                .filter(|copy| crate::gpu_forward::decode_copy_is_built(copy))
                 .map_or(source_dtype, |copy| copy.dtype),
         )
     };
@@ -1050,6 +1048,15 @@ pub struct LaneHost {
     pub ignore_eos: bool,
 }
 
+impl LaneHost {
+    /// Draw this lane's tokens with `sampling`; its RNG starts at
+    /// [`LaneSampling::initial_rng`].
+    pub(crate) fn sample_with(&mut self, sampling: LaneSampling) {
+        self.rng = sampling.initial_rng();
+        self.sampling = Some(sampling);
+    }
+}
+
 /// Staging of the lanes' native MTP windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneSpecConfig {
@@ -1226,10 +1233,8 @@ pub struct LaneSpec {
     pub draft: DraftHeadRequestState,
     /// `[hc_count * hidden]` F32: the next window's row-0 head hidden.
     pub pending_hidden: GpuTensor,
-    /// The routed window between `draft_step` and `commit_step`.
-    pub(crate) window: Option<PendingWindow>,
-    /// Owed head rows of a retired lane with a copy future (`None`: the
-    /// store stages no copy lane, a retired lane is head-free).
+    /// Owed head rows of a retired lane (`None`: the store holds no owed-row
+    /// storage, a retired lane is head-free).
     pub(crate) lag: Option<HeadLagStore>,
     pub stats: LaneSpecStats,
 }
@@ -1279,15 +1284,13 @@ impl LaneSpec {
             head,
             draft: DraftHeadRequestState::default(),
             pending_hidden,
-            window: None,
             lag,
             stats: LaneSpecStats::default(),
         })
     }
 
-    /// Back to a request's start: empty head, zero pending hidden, no
-    /// window, no owed rows, fresh counters (the window router lives at the
-    /// root).
+    /// Back to a request's start: empty head, zero pending hidden, no owed rows,
+    /// fresh counters.
     ///
     /// The zero-fills (head arenas, pending hidden) are enqueued into `batch`; the
     /// caller owns the one wait ([`Gpu::memset_batch_sync`], also after an error).
@@ -1303,7 +1306,6 @@ impl LaneSpec {
             self.pending_hidden.buf.size(),
         )
         .map_err(|e| format!("lane pending hidden reset: {e}"))?;
-        self.window = None;
         if let Some(lag) = self.lag.as_mut() {
             lag.clear();
         }
@@ -1312,7 +1314,7 @@ impl LaneSpec {
     }
 
     /// Start this (kept or fresh) lane spec from a promoted singleton's
-    /// `parts`: its pending hidden copied in, no window, no owed rows, fresh
+    /// `parts`: its pending hidden copied in, no owed rows, fresh
     /// counters. The head and draft request state are the singleton's own and
     /// swap in at commit; its agreement and retirement seed the root's lane
     /// policy.
@@ -1327,7 +1329,6 @@ impl LaneSpec {
         gpu.copy_d2d(parts.pending_hidden, &self.pending_hidden, bytes)
             .map_err(|e| format!("pending hidden copy: {e}"))?;
         self.draft = DraftHeadRequestState::default();
-        self.window = None;
         if let Some(lag) = self.lag.as_mut() {
             lag.clear();
         }
@@ -1353,10 +1354,16 @@ fn new_payload(
     slot: usize,
     ring_rows: usize,
     spec_cfg: Option<SpecAlloc>,
+    retain_stream: bool,
 ) -> Result<(Qwen4State, Option<LaneSpec>), String> {
-    let mirror = Qwen4LaneStore::state_mirror(spec_cfg.map(|(config, _, _, _)| config));
+    // Every lane with a capture ring (MTP or external-verify) rolls back to a snapshot.
+    let mirror = if ring_rows > 0 || spec_cfg.is_some() {
+        census::SPEC_LANE_MIRROR
+    } else {
+        census::AR_LANE_MIRROR
+    };
     let mut state = bundle
-        .new_lane_state(gpu, mirror)
+        .new_lane_state(gpu, mirror, retain_stream)
         .map_err(|e| format!("admit: allocate lane {slot}: {e}"))?;
     if ring_rows > 0 {
         if let Err(error) =
@@ -1435,6 +1442,7 @@ fn reset_cell_into(
         .reset_into(gpu, batch)
         .map_err(|e| format!("admit: reset lane {slot}: {e}"))?;
     cell.state.row_capture_armed = false;
+    cell.window = None;
     match (store_has_spec, cell.spec.as_mut()) {
         (true, Some(spec)) => spec
             .reset_into(gpu, batch)
@@ -1499,6 +1507,8 @@ pub struct Qwen4LaneState {
     pub state: Qwen4State,
     /// `Some` on every lane of a store staged with spec, `None` on AR lanes.
     pub spec: Option<LaneSpec>,
+    /// The routed window between `draft_step` and `commit_step`.
+    pub(crate) window: Option<PendingWindow>,
 }
 
 /// A lane-table cell: host bookkeeping plus a device payload that outlives
@@ -1514,7 +1524,12 @@ impl LaneCell for Qwen4LaneState {
     type Payload = (Qwen4State, Option<LaneSpec>);
 
     fn assemble(host: LaneHost, (state, spec): Self::Payload) -> Self {
-        Self { host, state, spec }
+        Self {
+            host,
+            state,
+            spec,
+            window: None,
+        }
     }
 
     fn host(&self) -> &LaneHost {
@@ -1774,12 +1789,12 @@ impl<C: LaneCell> LaneTable<C> {
     }
 }
 
-/// Host landing buffer for downloaded lane logits rows: pageable `Vec<f32>`, or
-/// (`HIPFIRE_QWEN4_LANE_PINNED_LOGITS`) a pinned `hipHostMalloc` buffer the
-/// one synchronous D2H of [`download_lane_rows`] DMAs into directly. Derefs to
-/// the backing's whole `[f32]` (the front `rows * vocab` floats of it are the
-/// last fetch); the sampler reads that slice, so the bytes it sees are the
-/// device bytes either way. The pinned buffer is freed when this is dropped.
+/// Host landing buffer for downloaded lane logits rows: a pinned
+/// `hipHostMalloc` buffer on exact gfx1201, which the one synchronous D2H of
+/// [`download_lane_rows`] DMAs into directly; pageable `Vec<f32>` elsewhere.
+/// Derefs to the backing's whole `[f32]` (the front `rows * vocab` floats of it
+/// are the last fetch); the sampler reads that slice, so the bytes it sees are
+/// the device bytes either way. The pinned buffer is freed when it is dropped.
 pub(crate) struct SampleScratch {
     backing: ScratchBacking,
     /// Floats a first allocation / growth reserves at least
@@ -1979,8 +1994,7 @@ fn copy_lane_rows(
 /// Download `rows` consecutive F32 logits rows of `logits` starting at row
 /// `first_row` into the front of `scratch` (grown only if shorter than
 /// `rows * vocab`, never shrunk): one synchronous D2H, straight into the
-/// scratch's pinned buffer when `HIPFIRE_QWEN4_LANE_PINNED_LOGITS` is on
-/// (exact gfx1201, default), else into its pageable `Vec`.
+/// scratch's pinned buffer on exact gfx1201, else into its pageable `Vec`.
 pub(crate) fn download_lane_rows(
     gpu: &Gpu,
     logits: &GpuTensor,
@@ -2120,10 +2134,9 @@ pub(crate) fn lane_sample_step(
     }
 }
 
-/// Whether sampled lanes draw on the device (`HIPFIRE_QWEN4_LANE_DEVICE_SAMPLE`,
-/// default on exact gfx1201): [`lane_sample_device`] instead of
-/// [`lane_sample_step`].
-pub(crate) fn lane_device_sample(gpu: &Gpu) -> bool {
+/// Whether sampled lanes draw on the device (exact gfx1201, and the device's
+/// support): [`lane_sample_device`] instead of [`lane_sample_step`].
+pub fn lane_device_sample(gpu: &Gpu) -> bool {
     gpu.flags.qwen4_lane_device_sample_enabled()
         && hipfire_runtime::lane_draw::lane_draws_supported(gpu)
 }
@@ -2297,23 +2310,27 @@ impl SpecStore {
                 return Err(format!("lane store: draft top-1: {error}"));
             }
         };
-        let append_scratch =
-            if mtp_fill_scratch_wanted(gpu) && bundle.mtp_append_rows_supported(gpu) {
-                let rows = MTP_FILL_ROWS.min(bundle.spec_chunk_rows().unwrap_or(1).max(1));
-                // Prompt-id rows = append rows: a tile of at most `rows` rows
-                // uploads its ids once; a longer one uploads per sub-chunk
-                // (`append_rows`' own upload, the same bytes).
-                match MtpAppendScratch::new(gpu, &bundle.config, rows, rows) {
-                    Ok(scratch) => Some(scratch),
-                    Err(error) => {
-                        let _ = gpu.free_tensor(hidden);
-                        let _ = gpu.free_tensor(draft_top1);
-                        return Err(format!("lane store: append scratch: {error}"));
-                    }
+        let append_route = mtp_fill_scratch_wanted(gpu)
+            .then(|| bundle.mtp_append_route(gpu))
+            .flatten();
+        let append_scratch = if let Some(route) = append_route {
+            let rows = route
+                .fill_rows()
+                .min(bundle.spec_chunk_rows().unwrap_or(1).max(1));
+            // Prompt-id rows = append rows: a tile of at most `rows` rows
+            // uploads its ids once; a longer one uploads per sub-chunk
+            // (`append_rows`' own upload, the same bytes).
+            match MtpAppendScratch::new(gpu, &bundle.config, rows, rows, route) {
+                Ok(scratch) => Some(scratch),
+                Err(error) => {
+                    let _ = gpu.free_tensor(hidden);
+                    let _ = gpu.free_tensor(draft_top1);
+                    return Err(format!("lane store: append scratch: {error}"));
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         Ok(Self {
             config,
             head_max_seq,
@@ -2348,7 +2365,7 @@ pub(crate) struct StepParts<'a> {
     /// only if a request needs more rows; never allocated per step).
     pub sample_host: &'a mut SampleScratch,
     /// The device lane sampler's arena, created at the first device draw
-    /// (`HIPFIRE_QWEN4_LANE_DEVICE_SAMPLE`) and freed with the store.
+    /// (exact gfx1201) and freed with the store.
     pub sample_arena: &'a mut Option<hipfire_runtime::lane_draw::LaneDrawArena>,
     pub spec: Option<&'a mut SpecStore>,
 }
@@ -2362,6 +2379,12 @@ pub struct Qwen4LaneStore {
     /// The capture ring of a slot past the copy lane's `wide_lanes`
     /// (`k + 1` rows; equals `ring_rows` without a copy lane).
     narrow_ring_rows: usize,
+    /// Verify rows per lane of an external-verify store (`0` otherwise): each lane's
+    /// capture ring holds that many rows (`Qwen4LaneExecutor::draft_step_external`).
+    external_rows: usize,
+    /// The end-of-turn token an external-verify lane's window stops at
+    /// (`None`: the model's EOS), as an MTP store's `LaneSpecConfig::end_of_turn`.
+    external_eos: Option<u32>,
     format: Qwen4StateFormat,
     backend: Qwen4KvBackend,
     policy: LaneStagePolicy,
@@ -2387,6 +2410,9 @@ pub struct Qwen4LaneStore {
     spec: Option<SpecStore>,
     /// `serve.batch_sampled`: lanes may carry a [`LaneSampling`].
     sampled: bool,
+    /// Sampled requests may be promoted mid-turn (host naive draws continue
+    /// the singleton's stream); `false` where lanes draw on the device.
+    promote_sampled: bool,
     /// Host scratch the sampled lanes' downloaded logits rows reuse (empty
     /// unless staged `sampled` on a band with step outputs). Pinned host memory
     /// when [`rdna_compute::feature_flags::FeatureFlags::qwen4_lane_pinned_logits_enabled`];
@@ -2421,7 +2447,9 @@ impl Qwen4LaneStore {
     /// A store for `max_lanes` lanes and its step output buffers. On the exact gfx942
     /// single device every slot's state is allocated here ([`Self::preallocate_payloads`]);
     /// elsewhere states are allocated on first admission into a slot. With `spec`
-    /// every lane is an MTP lane.
+    /// every lane is an MTP lane. With `external_rows` (and neither `spec` nor `copy`)
+    /// every lane is an AR lane with an `external_rows`-row capture ring for drafts
+    /// verified from outside the store.
     pub(crate) fn new(
         gpu: &mut Gpu,
         bundle: &Qwen4Bundle,
@@ -2429,13 +2457,14 @@ impl Qwen4LaneStore {
         row_budget: usize,
         spec: Option<LaneSpecConfig>,
         copy: Option<LaneCopyConfig>,
+        external_rows: usize,
     ) -> Result<Self, String> {
-        if !bundle.config.profile.is_flash_next() {
-            return Err(format!(
-                "lane store: lanes run only the Flash-Next profile, not {}",
-                bundle.config.profile.id()
-            ));
-        }
+        crate::gpu_forward_lanes::admit_lane_profile(
+            &bundle.config.profile,
+            &gpu.arch,
+            lane_topology(bundle),
+        )
+        .map_err(|error| format!("lane store: {error}"))?;
         if max_lanes == 0 || max_lanes > MAX_LANES {
             return Err(format!(
                 "lane store: max_lanes {max_lanes} outside 1..={MAX_LANES}"
@@ -2443,6 +2472,13 @@ impl Qwen4LaneStore {
         }
         if row_budget == 0 {
             return Err("lane store: row_budget must be at least 1".to_string());
+        }
+        if external_rows > 0 && (external_rows > LANE_MAX_ROWS || spec.is_some() || copy.is_some())
+        {
+            return Err(format!(
+                "lane store: external verify lanes take no spec or copy lane \
+                 and at most {LANE_MAX_ROWS} rows"
+            ));
         }
         // Developer overrides, refused before any device allocation.
         let group_override =
@@ -2485,14 +2521,7 @@ impl Qwen4LaneStore {
         // A head owner (the single scope, every EP rank, the PP output band)
         // holds the MTP head; any other band that owns target layers holds
         // only its lanes' verify rings (target-only ownership).
-        let mut proto = LaneProto::new(copy.map(|c| c.ngram))?;
-        // G12 input: executor-local adapter, no scheduler interface changes. Exact gfx942 binds
-        // its lane cost profile (static drafting depth, `LaneCostProfile::gfx942`) through the
-        // existing `MeshRoot::bind_cost_arch` before the first lane is admitted; every other
-        // arch keeps the pooled legacy floor of this store.
-        if gpu.arch_caps.is_gfx942() {
-            proto.bind_cost_arch(&gpu.arch);
-        }
+        let proto = LaneProto::new(copy.map(|c| c.ngram), &gpu.arch)?;
         if let Some(spec) = spec {
             let verify_rows = if bundle.has_cpu_deferred_experts() {
                 crate::program::QWEN4_CPU_SPLICE_MAX_ROWS
@@ -2533,9 +2562,9 @@ impl Qwen4LaneStore {
             }
         }
         // The copy lane widens the store's verify rows and the first
-        // `wide_lanes` slots' ring to `1 + max(k, take cap)` and adds the
-        // owed-row storage (`ring_rows` is the wide ring); without it the
-        // store keeps its `k + 1`-row shape exactly.
+        // `wide_lanes` slots' ring to `1 + max(k, take cap)` (`ring_rows` is
+        // the wide ring); without it the store keeps its `k + 1`-row shape.
+        // Every MTP lane of the whole-model scope holds owed-row storage.
         let (ring_rows, rows_cap, lag_rows, copy_arming) = match (spec, copy) {
             (Some(spec), Some(copy)) => {
                 if !scope.output {
@@ -2570,7 +2599,15 @@ impl Qwen4LaneStore {
             (None, Some(_)) => {
                 return Err("lane store: the copy lane needs MTP lanes (spec)".to_string());
             }
-            (Some(spec), None) => (spec.k + 1, max_lanes * (spec.k + 1), 0, None),
+            (Some(spec), None) => (
+                spec.k + 1,
+                max_lanes * (spec.k + 1),
+                crate::mesh_rank_copy::native_head_lag_rows(&scope, &bundle.config),
+                None,
+            ),
+            (None, None) if external_rows > 0 => {
+                (external_rows, max_lanes * external_rows, 0, None)
+            }
             (None, None) => (0, max_lanes, 0, None),
         };
         let rows = rows_cap + max_lanes;
@@ -2614,6 +2651,8 @@ impl Qwen4LaneStore {
             row_budget: row_budget.min(max_lanes),
             ring_rows,
             narrow_ring_rows: spec.map_or(ring_rows, |s| s.k + 1),
+            external_rows,
+            external_eos: None,
             format: bundle.state_format(),
             backend: bundle.state.qsa_backend(),
             policy,
@@ -2629,6 +2668,7 @@ impl Qwen4LaneStore {
             },
             spec: spec_store,
             sampled: false,
+            promote_sampled: true,
             sample_host: SampleScratch::new(),
             sample_arena: None,
             scope,
@@ -2664,6 +2704,7 @@ impl Qwen4LaneStore {
     fn preallocate_payloads(&mut self, gpu: &mut Gpu, bundle: &Qwen4Bundle) -> Result<(), String> {
         let store_ring_rows = self.ring_rows;
         let (narrow_ring_rows, wide_lanes) = self.ring_split();
+        let retain_stream = self.external_rows > 1;
         let store_spec_cfg = self
             .spec
             .as_ref()
@@ -2682,7 +2723,8 @@ impl Qwen4LaneStore {
                 narrow_ring_rows,
                 store_spec_cfg,
             );
-            let (mut state, mut spec) = new_payload(gpu, bundle, slot, ring_rows, spec_cfg)?;
+            let (mut state, mut spec) =
+                new_payload(gpu, bundle, slot, ring_rows, spec_cfg, retain_stream)?;
             // The first provision of a short prompt then finds its context mapped and
             // zeroed ([`map_first_chunk`]) instead of paying one blocking fill per arena.
             if let Err(error) = map_first_chunk(gpu, &mut state, spec.as_mut()) {
@@ -2765,9 +2807,10 @@ impl Qwen4LaneStore {
         // The legacy wrapper has no rank: rank 0 owns the head iff its band
         // runs the LM head (the single scope and the output band do).
         let (rank, owner_mask) = if scope.output { (0, 1) } else { (0, 2) };
-        let append_scratch = (mtp_fill_scratch_requested()
-            && MtpAppendScratch::allocation_sizes(config, MTP_FILL_ROWS, MTP_FILL_ROWS).is_some())
-        .then_some((MTP_FILL_ROWS, MTP_FILL_ROWS));
+        let append_scratch =
+            MtpAppendScratch::allocation_sizes(config, MTP_FILL_ROWS, MTP_FILL_ROWS)
+                .is_some()
+                .then_some((MTP_FILL_ROWS, MTP_FILL_ROWS));
         let inputs = census::CensusInputs {
             config,
             format,
@@ -2778,8 +2821,9 @@ impl Qwen4LaneStore {
         let census = match spec_k {
             None => census::ar_lane_census(max_lanes, context, &inputs).ok()?,
             Some(k) => {
-                let budget =
-                    census::LaneSpecBudget::new(max_lanes, k, 0, 0, *context, owner_mask).ok()?;
+                let budget = census::LaneSpecBudget::new(max_lanes, k, 0, 0, *context, owner_mask)
+                    .ok()?
+                    .with_head_lag_rows(crate::mesh_rank_copy::native_head_lag_rows(scope, config));
                 census::lane_spec_census(&budget, &inputs).ok()?
             }
         };
@@ -2801,9 +2845,10 @@ impl Qwen4LaneStore {
         copy: &LaneCopyConfig,
     ) -> Option<u64> {
         let scope = Qwen4BandScope::single(config);
-        let append_scratch = (mtp_fill_scratch_requested()
-            && MtpAppendScratch::allocation_sizes(config, MTP_FILL_ROWS, MTP_FILL_ROWS).is_some())
-        .then_some((MTP_FILL_ROWS, MTP_FILL_ROWS));
+        let append_scratch =
+            MtpAppendScratch::allocation_sizes(config, MTP_FILL_ROWS, MTP_FILL_ROWS)
+                .is_some()
+                .then_some((MTP_FILL_ROWS, MTP_FILL_ROWS));
         let inputs = census::CensusInputs {
             config,
             format,
@@ -2868,9 +2913,10 @@ impl Qwen4LaneStore {
         copy: Option<(usize, &LaneCopyConfig)>,
     ) -> Option<u64> {
         let scope = Qwen4BandScope::single(config);
-        let append_scratch = (mtp_fill_scratch_requested()
-            && MtpAppendScratch::allocation_sizes(config, MTP_FILL_ROWS, MTP_FILL_ROWS).is_some())
-        .then_some((MTP_FILL_ROWS, MTP_FILL_ROWS));
+        let append_scratch =
+            MtpAppendScratch::allocation_sizes(config, MTP_FILL_ROWS, MTP_FILL_ROWS)
+                .is_some()
+                .then_some((MTP_FILL_ROWS, MTP_FILL_ROWS));
         let inputs = census::CensusInputs {
             config,
             format,
@@ -2888,7 +2934,9 @@ impl Qwen4LaneStore {
                 1,
             )
             .ok()?,
-            None => census::LaneSpecBudget::new(max_lanes, spec_k, 0, 0, *context, 1).ok()?,
+            None => census::LaneSpecBudget::new(max_lanes, spec_k, 0, 0, *context, 1)
+                .ok()?
+                .with_head_lag_rows(crate::mesh_rank_copy::native_head_lag_rows(&scope, config)),
         };
         let census = census::lane_spec_census(&budget, &inputs).ok()?;
         let mixed = census::mixed_lane_census(
@@ -2951,6 +2999,7 @@ impl Qwen4LaneStore {
             .as_ref()
             .and_then(|s| s.config.spec_lanes)
             .unwrap_or(usize::MAX);
+        let retain_stream = self.external_rows > 1;
         self.table
             .admit_in(epoch, prompt, preferred, |slot, existing, pristine| {
                 let (ring_rows, spec_cfg) = slot_payload_shape(
@@ -2979,7 +3028,9 @@ impl Qwen4LaneStore {
                         synced?;
                         Ok(None)
                     }
-                    None => new_payload(gpu, bundle, slot, ring_rows, spec_cfg).map(Some),
+                    None => {
+                        new_payload(gpu, bundle, slot, ring_rows, spec_cfg, retain_stream).map(Some)
+                    }
                 }
             })
     }
@@ -3008,6 +3059,7 @@ impl Qwen4LaneStore {
         }
         let (narrow_ring_rows, wide_lanes) = self.ring_split();
         let wide_ring_rows = self.ring_rows;
+        let retain_stream = self.external_rows > 1;
         let spec_cfg = self
             .spec
             .as_ref()
@@ -3045,6 +3097,7 @@ impl Qwen4LaneStore {
                         }
                     }
                     cell.state.row_capture_armed = false;
+                    cell.window = None;
                     Ok(None)
                 }
                 None => {
@@ -3053,7 +3106,8 @@ impl Qwen4LaneStore {
                     } else {
                         narrow_ring_rows
                     };
-                    let (state, mut spec) = new_payload(gpu, bundle, slot, ring_rows, spec_cfg)?;
+                    let (state, mut spec) =
+                        new_payload(gpu, bundle, slot, ring_rows, spec_cfg, retain_stream)?;
                     let seeded = match (spec_cfg, spec.as_mut(), parts.as_ref()) {
                         (Some(_), Some(spec), Some(parts)) => spec.promote(gpu, parts),
                         _ => Ok(()),
@@ -3079,8 +3133,10 @@ impl Qwen4LaneStore {
         let k = spec_cfg.map(|(config, _, _, _)| config.k);
         let eos = spec_cfg
             .and_then(|(config, _, _, _)| config.end_of_turn)
+            .or(self.external_eos)
             .unwrap_or(bundle.config.eos_token_id);
         let promoted = parts.as_ref().map(|p| (p.agreement, p.retired));
+        let owes_rows = self.head_lag_rows() > 0;
         let admitted = self.proto_mut()?.admit_decoding(DecodeAdmission {
             epoch,
             position,
@@ -3090,6 +3146,7 @@ impl Qwen4LaneStore {
             prompt: &root_prompt,
             spec_k: k,
             promoted,
+            owes_rows,
         });
         if let Err(error) = admitted {
             let _ = self.table.release(&epoch);
@@ -3116,9 +3173,7 @@ impl Qwen4LaneStore {
             // A half-run window's tickets die with it: the next admission's
             // reset invalidates them.
             lane.state.row_capture_armed = false;
-            if let Some(spec) = lane.spec.as_mut() {
-                spec.window = None;
-            }
+            lane.window = None;
         }
         self.table.poison(epoch);
     }
@@ -3172,17 +3227,56 @@ impl Qwen4LaneStore {
         self.copy.is_some()
     }
 
+    /// Owed head rows one retired MTP lane holds before the root flushes
+    /// them (`WindowBudgets.head_lag_rows`; 0: a retired lane is head-free).
+    pub(crate) fn head_lag_rows(&self) -> usize {
+        self.spec.as_ref().map_or(0, |spec| spec.lag_rows)
+    }
+
     /// Verify rows one lane holds at most: `1 + max(k, take cap)` with the
-    /// copy lane, else the row-exact guard ([`LANE_MAX_ROWS`], the plan's
-    /// historical bound).
+    /// copy lane, the external rows of an external-verify store, else the
+    /// row-exact guard ([`LANE_MAX_ROWS`], the plan's historical bound).
     pub(crate) fn verify_rows_per_lane(&self) -> usize {
-        self.copy.map_or(LANE_MAX_ROWS, |c| c.verify_rows)
+        match self.copy {
+            Some(c) => c.verify_rows,
+            None if self.external_rows > 0 => self.external_rows,
+            None => LANE_MAX_ROWS,
+        }
+    }
+
+    /// Verify rows per lane of an external-verify store (`0` for every other store).
+    pub fn external_rows(&self) -> usize {
+        self.external_rows
+    }
+
+    /// Set the end-of-turn token of an external-verify store's windows.
+    pub(crate) fn set_external_eos(&mut self, end_of_turn: Option<u32>) {
+        self.external_eos = end_of_turn;
+    }
+
+    /// The token a lane window stops at: the store's end of turn, else `model_eos`.
+    pub(crate) fn lane_eos(&self, model_eos: u32) -> u32 {
+        self.spec()
+            .and_then(|config| config.end_of_turn)
+            .or(self.external_eos)
+            .unwrap_or(model_eos)
     }
 
     /// Whether this store was staged to admit sampled lanes
     /// (`serve.batch_sampled`).
     pub fn sampled(&self) -> bool {
         self.sampled
+    }
+
+    /// Whether a sampled request may be promoted into a lane mid-turn.
+    pub fn promotes_sampled(&self) -> bool {
+        self.sampled && self.promote_sampled
+    }
+
+    /// Keep sampled requests out of mid-turn promotion (device lane draws
+    /// do not continue the singleton's naive stream).
+    pub fn set_promote_sampled(&mut self, on: bool) {
+        self.promote_sampled = on;
     }
 
     /// Record `serve.batch_sampled`. Turning it on pre-sizes the host logits
@@ -3253,13 +3347,35 @@ impl Qwen4LaneStore {
         sampling: LaneSampling,
     ) -> Result<(), String> {
         self.check_lane_sampling(epoch, &sampling)?;
-        let host = &mut self
-            .table
+        self.table
             .get_mut(epoch)
             .expect("checked by check_lane_sampling")
-            .host;
-        host.rng = sampling.initial_rng();
-        host.sampling = Some(sampling);
+            .host
+            .sample_with(sampling);
+        Ok(())
+    }
+
+    /// [`Self::set_lane_sampling`] for a lane just promoted mid-turn
+    /// (`admit_promoted`): its RNG continues the singleton's stream at
+    /// [`LaneSampling::initial_rng`]. Refused unless the store is staged
+    /// sampled and no step is in flight.
+    pub(crate) fn set_promoted_sampling(
+        &mut self,
+        epoch: &RequestEpoch,
+        sampling: LaneSampling,
+    ) -> Result<(), String> {
+        if !self.sampled {
+            return Err("a sampled lane needs serve.batch_sampled".to_string());
+        }
+        if self.phase != LanePhase::Idle {
+            return Err("set_promoted_sampling: a step is in flight".to_string());
+        }
+        sampling.validate()?;
+        self.table
+            .get_mut(epoch)
+            .ok_or_else(|| format!("set_promoted_sampling: unknown epoch {epoch:?}"))?
+            .host
+            .sample_with(sampling);
         Ok(())
     }
 
@@ -3281,6 +3397,11 @@ impl Qwen4LaneStore {
 
     pub fn lane(&self, epoch: &RequestEpoch) -> Option<&Qwen4LaneState> {
         self.table.get(epoch)
+    }
+
+    /// The slot `epoch`'s live lane occupies.
+    pub fn slot_of(&self, epoch: &RequestEpoch) -> Option<usize> {
+        self.table.slot_of(epoch)
     }
 
     pub(crate) fn lane_mut(&mut self, epoch: &RequestEpoch) -> Option<&mut Qwen4LaneState> {
@@ -3318,8 +3439,9 @@ impl Qwen4LaneStore {
     }
 
     /// A non-owning view of the staged MTP store's prompt-fill Append scratch
-    /// ([`MtpAppendScratch::shared_view`]), for the singleton drafter under
-    /// `HIPFIRE_QWEN4_LANE_APPEND_SHARE`; `None` for an AR store or a store without the scratch.
+    /// ([`MtpAppendScratch::shared_view`]), for the singleton drafter when the
+    /// EP load reserves MTP lanes on the exact VMM lane route; `None` for an
+    /// AR store or a store without the scratch.
     pub(crate) fn spec_append_scratch_view(&self) -> Option<MtpAppendScratch> {
         self.spec
             .as_ref()?
@@ -3716,7 +3838,7 @@ mod tests {
     use super::*;
     use crate::expert_arena::ArenaExpert;
 
-    /// Without a pinned runtime (flag off / allocation refused) the scratch is
+    /// Without a pinned runtime (off exact gfx1201, or allocation refused) the scratch is
     /// the pageable `Vec` of old: reserved at the first landing, grown only when
     /// shorter than the request, never shrunk, and the landing bytes are the
     /// slice the sampler reads.
@@ -5048,9 +5170,10 @@ mod band_accounting_tests {
         // The non-output band holds its lanes' capture rings and no head,
         // logits or wide hidden: exactly the AR store plus the rings and the
         // snapshot mirror of each MTP lane state (the AR lanes have none).
-        let (gdn_layers, _) = scope_layer_counts(&config, &scopes[0]);
+        let (gdn_layers, qsa_layers) = scope_layer_counts(&config, &scopes[0]);
         let ring =
-            Qwen4State::row_capture_bytes_scoped(&config, format.gdn, 4, gdn_layers).unwrap();
+            Qwen4State::row_capture_bytes_scoped(&config, format.gdn, 4, gdn_layers, qsa_layers)
+                .unwrap();
         let state = |scope: &Qwen4BandScope, spec| {
             Qwen4State::device_bytes_with_mirror(
                 &config,
@@ -5293,6 +5416,50 @@ mod lane_sampling_tests {
                 got.push(picks[0]);
             }
             assert_eq!(got, ar, "case {case}");
+            assert_eq!(host.rng, state, "case {case}");
+        }
+        sampler_rng_restore(saved);
+    }
+
+    /// A request promoted mid-turn continues the naive stream: the lane's
+    /// draws after the promotion are the AR draws the singleton would take
+    /// next (HIPF-553).
+    #[test]
+    fn a_promoted_lane_continues_the_singletons_stream() {
+        let _g = rng_guard();
+        let saved = sampler_rng_snapshot();
+        for case in 0..26u32 {
+            let s = sampling_for(case);
+            let (ran, total) = (7usize, 30usize);
+            let logits = logit_rows(case + 2000, total);
+            let (ar, state) = ar_draws(&logits, total, &s);
+            // The singleton drew `ran` tokens, then parks.
+            reset_cpu_sampler_rng(s.seed);
+            for i in 0..ran {
+                sample_top_k_p(row(&logits, i), s.temperature, s.top_p, s.top_k, s.min_p);
+            }
+            let cfg = hipfire_runtime::spec::SpecRequestConfig {
+                temp: s.temperature,
+                top_p: s.top_p,
+                top_k: s.top_k,
+                min_p: s.min_p.unwrap_or(0.0),
+                rng_seed: u64::from(s.seed),
+                ..Default::default()
+            };
+            let mut host = host_with(None);
+            host.sample_with(crate::mtp_spec::naive_promoted_sampling(&cfg));
+            let mut scratch = SampleScratch::new();
+            let mut got = Vec::new();
+            for i in ran..total {
+                let mut picks = [u32::MAX - 1];
+                lane_sample_step(&mut host, None, &mut picks, 0, VOCAB, &mut scratch, |sc| {
+                    sc.set_for_test(row(&logits, i));
+                    Ok(())
+                })
+                .unwrap();
+                got.push(picks[0]);
+            }
+            assert_eq!(got, ar[ran..], "case {case}");
             assert_eq!(host.rng, state, "case {case}");
         }
         sampler_rng_restore(saved);

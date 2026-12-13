@@ -281,6 +281,7 @@ fn load_inner(
                 expert_parallel: false,
                 pipeline_band: false,
                 routed_experts,
+                sealed_route: s1::load_has_sealed_route(&receipt.manifest.weights, &receipt.config),
                 expert_keep: receipt.config.expert_keep.is_some(),
                 hotset_sidecar: tier_hotset_path.is_some(),
                 whole_first: false,
@@ -301,6 +302,7 @@ fn load_inner(
             max_k: 0,
             state_format,
             scratch_mode,
+            vision_reserve_bytes: 0,
             purpose,
             routed_source_symmetric: &|| routed_symmetric.clone().unwrap_or(Ok(false)),
         };

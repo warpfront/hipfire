@@ -157,7 +157,7 @@ environment variable.
 | `--kv-backend legacy\|vmm` | KV storage backend for models this service loads |
 | `--max-seq N` | KV context for every load, within the `memory.max_seq` bounds (512..1048576); overrides the configured/automatic context |
 | `--spec <mode>` (alias `--speculation`) | Speculation mode for every load: `off`, `auto`, `ngram`, `dflash`, `mtp`, `dspark`; `off` disables MTP/DFlash |
-| `--idle-timeout <s>` | Idle model-unload timeout, 0..86400 s (`0` = never); overrides `serve.idle_timeout_seconds` |
+| `--idle-timeout <s>` | Idle model-unload timeout, 0..86400 s (`0` = never); overrides `serve.idle_timeout_seconds` / `HIPFIRE_IDLE_TIMEOUT` (default 300 s) and wins silently, so serve logs the effective value (`[hipfire] idle eviction: <n>s`, or an explicit warning when the flag disables a configured timeout) at startup |
 | `--tp N` | Tensor/expert-parallel degree (1..64) |
 | `--continuous-batch-size N` | Number of eligible concurrent batched lanes, 1..256 (`1` keeps sequential behavior), subject to memory admission; same range as the `serve.continuous_batch_size` config key. The runtime batch width is dynamic, and the 128/63 chunk sizes are not lane limits Flash-Next (qwen4 fn-lanes) stores hold at most 64 lanes: `--continuous-batch-size 65..256` is accepted by the schema but the load logs `[daemon] qwen4 lanes refused: lanes=N outside the lane store capacity 1..=64 — fallback to sequential`. On gfx942 the stock-FP8 artifact serves 32 and 64 lanes (lane store ~259 MiB per lane at `max_seq` 16384, ~16.6 GB at 64 [MEAS, 2,069 MiB for 8]); the load line reads `qwen4 fn-lanes staged: topology=single lanes=64 row_budget=...`; a store larger than free device memory is refused with `lane store needs <N> MiB, <M> MiB free`. |
 | `--vision <path>` | Vision-tower sidecar wired into every model load; overrides the registry `vision` slot and `HIPFIRE_VISION_SIDECAR`. Honored by foreground serve only: `-d` does not forward it to the child |
@@ -262,6 +262,139 @@ With `serve.multi_slot = true`, up to `serve.multi_slot_slots` requests
    (**416 req/s, 5.2x**) in a single 72-row forward. 2 slots matched serial in
    earlier testing; on 35B-A3B MoE checkpoints they diverged from serial on
    1–4 of 4 prompts.
+
+   `--multi-slot-paged` (`serve.multi_slot_paged`) selects the **shared
+   paged KV pool**: one `PagePool` of 128-token physical pages serves every
+   slot, each slot has a block table, and pages are allocated as a request
+   grows (not per slot at admission). Pages are refcounted and copy-on-write
+   shared for the prefix cache, and page exhaustion is a per-request overload
+   refusal with demand reclaim, not an engine failure. With
+   `serve.multi_slot_paged_pages=0` the pool auto-sizes from post-weight free
+   VRAM after the prefill scratch is resident, less the 512 MiB map reserve;
+   an explicit count is the operator's physical ceiling. `prefix_cache`
+   requires and selects this route. `--kv-backend vmm` does **not** select it
+   (see below): on the multi-slot engine that load is refused unless
+   `--multi-slot-paged` requests the pool and `serve.multi_slot_paged_backend`
+   is `vmm`.
+   `serve.multi_slot_paged_backend` selects the physical backing: `arena`
+   (default, zeroed full-size K/V arenas) or experimental `vmm` (VA-only
+   reservations; 2 MiB granule groups are mapped as pages first become
+   resident and stay mapped until the engine shuts down; freed pages are
+   reused in place, and a used VA is never remapped).
+    The VMM backend currently admits q8 equal-stride pools; prefix cache,
+    multi-slot COW, and page-offset swap/restore are implemented. Batched vision, MTP (with a present head), and a DFlash2 draft are admitted.
+    MoE/A3B prompt chunks run in their own `_vmm_paged` forward, apart from
+    decode (mixing the two hung 35B-A3B); every slot prefilling in that step
+    shares that one forward, and decode stays batched.
+    Single-token decode can record/replay retained PM4 when the slots `Gpu` is
+    armed (the automatic `.mq4r` / gfx1201-dense predicate as sequential, or
+    an explicit `HIPFIRE_REPLAY_BACKEND`). Live slots need not share a
+    position: every row's position rides the uploaded `positions[]` buffer and
+    the slots body synthesizes no position kernarg binding, so one prepared
+    tape covers any composition of single-token rows inside its context
+    bucket. A prefill row stays eager, including a one-token chunk. The tape
+    rearms when the context bucket changes (8192 tokens, capped by the slot
+    context) or the live-slot pattern changes,
+    because `max_ctx_len`, conv state and per-slot logit rows are recorded.
+    On exact gfx1100 the decode-width MoE routes (per-row sealed MoE, merged
+    cohort at 2..=4 rows) cover up to `SLOTS_DECODE_ROUTE_MAX_ROWS` (4) live
+    rows; wider steps, and every other arch, keep the batched MoE body.
+    Still experimental, and not a production default. Mixed-length concurrent
+    prefill does not reliably reproduce the solo completion, and this is **not**
+    a paged-KV defect: the merge-base's default multi-slot slab route reproduces
+    it (40 of 72 concurrent-vs-solo checks on gfx1151, against 17/72 for the VMM
+    arm), so it is pre-existing batch-shape numerics — projection and attention
+    arithmetic depend on the step's row count and co-residents, which arrival
+    timing changes. It was first seen at page-edge lengths because the harness
+    only tested those; `--edges` now includes non-edge lengths. The likely
+    mechanism is row-count-dependent routing rather than a position mix-up
+    [inference]. Treat concurrent == solo as unproven on every multi-slot
+    backend, not as an invariant this route owes.
+    **Concurrent output on the paged route is not byte-stable across rounds.**
+    Sending the same prompts together twice can give different completions,
+    for short and long prompts alike, because arrival timing changes how rows
+    are packed into each step. The route is opt-in for that reason; a fixed
+    batch composition still gives the same output.
+    `scripts/check_vmm_paged_regressions.py` is the reproduction, and the log
+    is [`investigations/2026-10-30-vmm-paged-kv-fixlog-and-revalidation.md`](investigations/2026-10-30-vmm-paged-kv-fixlog-and-revalidation.md).
+    **On exact gfx1100, multi-slot output differs from beta on both KV
+    routes (slab and paged).** The decode-width routes (few-row MQ4G256V2
+    GEMVs, the per-row sealed MoE or merged cohort, the paired GDN launch and
+    the fused router, all keyed on `slots_gfx1100_routes`) round differently
+    from beta's batched body, so a greedy multi-slot transcript is not
+    byte-equal to beta's; a long agent chain can take a different path
+    (logprob parity: mean |Δlogprob| 0.003 on fresh decode, flips only at
+    near-ties). `HIPFIRE_SLOTS_GFX1100_ROUTES=0` restores beta's output byte
+    for byte. Measured speedup: about 58 → 100 tok/s on the single-client
+    unpaged tool chain on a 7900 XTX (`ornith-1.5-35b-a3b.mq4`), and +33–36%
+    multi-slot throughput.
+
+   The VMM-backed multi-slot route is the shared paged pool with
+   `serve.multi_slot_paged_backend=vmm` (q8 only): one pool for every
+   slot, with per-slot block tables and refcounted pages. `--kv-backend vmm` does not select this
+   route; on the multi-slot engine it is refused unless
+   `--multi-slot-paged` (or `serve.multi_slot_paged`) is on and
+   `serve.multi_slot_paged_backend=vmm`. The
+   shared prefill scratch is one **total** row budget, not one per slot:
+   `serve.max_batch_tokens` clamps to `max(serve.multi_slot_prefill_chunk,
+   64 verify rows × slots)`. A lone prefilling slot may use the full chunk;
+   concurrent prefills share those rows. This is the difference between a
+   4096-row (2.7 GiB on 27B) and a 1024-row scratch, and it is what leaves
+   KV headroom for concurrent long generations. Prompt, decode and verify
+   rows run through the descriptor-addressed `_vmm_paged` kernels. Sampled (temperature>0) MTP/DFlash requests use the
+   same rejection-sampling acceptors as the singleton route, with no opt-out
+   (`speculation.mtp_sampled` is retired). Vision, MTP and DFlash2 run on this
+   route: image requests (the gateway forwards one image per request) use the
+   batched VL path (`--vision` with `vision_mode=on`;
+   `HIPFIRE_VL_SEQUENTIAL=1` needs contiguous slots and is refused here). MTP
+   and DFlash2 verify rows ride the batched decode step (legacy DFlash drafts,
+   which have no candidate selector, are still refused). `serve.prefix_cache` runs on this route as the same
+   cross-session reuse of sealed 128-token pages plus Qwen hybrid checkpoints
+   as the arena route (this route's pool is the shared paged pool, selected
+   by `--multi-slot-paged` with `serve.multi_slot_paged_backend=vmm`).
+   Every unservable combination is refused before any GPU allocation. On this route decode always runs the
+   row-batched `_vmm_paged` kernels, so a greedy comparison against the sequential
+   route (or against a different batch composition) is expected to differ at
+   some token, as on the arena route: output is deterministic for a fixed batch
+   composition, and requests are isolated at the KV/state level, but a
+   request's tokens are not a function of its own bytes alone — the rows it
+   shares a step with change the reduction order. Two runs of the same
+   concurrent traffic can therefore differ from each other, and the same
+   request can differ between two rows of one concurrent run, because arrival
+   timing changes the composition. Byte-equal round-to-round output is not an
+   invariant this route owes, and the same holds on the slab route (both
+   multi-slot KV routes fail `serve_harness.py --concurrent-clients`'s greedy
+   per-client isolation equality for the same composition reason, so it is not
+   a validity gate for either): judge the run by its coherence and
+   `empty`/`attractor`/`runaway` accounting plus the storage oracles
+   (`vmm_paged_swap_smoke`, `test_slots_vmm_oracle`), not by byte equality.
+   Design:
+   [`docs/plans/2026-10-25-vmm-backed-shared-paged-kv.md`](plans/2026-10-25-vmm-backed-shared-paged-kv.md).
+   A container recipe for this exact stack (4 slots, VMM, MTP + vision on a
+   qwen3.5-4b fixture, port 9001) is `docker/compose.vmm-9001.yaml`.
+
+When the paged engine is idle (nothing in flight, nothing queued) it waits
+`serve.paged_idle_reclaim_ms` (default `0`, the immediate reclaim; opt-in
+because an in-place turn is session-exact, not cold-exact, and paged decode
+attention uses the flash kernel where the slab route uses the scalar one; see
+[`CONFIG.md`](CONFIG.md) `serve.paged_idle_reclaim_ms`)
+before parking every resident session `Cold`: the slot, admission grant and
+KV pages go back to the pool, while the session id, tokens and conversation
+identity stay addressable. It does **not** close those sessions. A
+tool-result turn names the session that returned the tool calls one turn
+earlier; closing that entry would make the daemon's pending-tool record stale
+and fail the turn with `HTTP 400 unknown or stale tool_call_id`. A command
+arriving in the grace window restarts the timer, so a tool-result turn reaches
+the still-resident KV and does not re-prefill; the engine wakes at the earlier
+of the grace deadline and the TTL sweep. Pressure does not wait: slot and page
+admission evict LRU idle sessions, and a step-time page/granule shortfall
+parks them before refusing the request. A tool-result turn on a parked session
+re-enters the same id and re-prefills it cold. With `serve.prefix_cache`
+enabled, the session's published pages are also soft-protected across the idle
+reclaim, so the turn can reuse its cached prefix instead of re-prefilling it.
+Only the TTL/cap sweep below closes parked entries, so an abandoned tool turn
+becomes stale after `serve.multi_slot_session_ttl_secs`, never between
+consecutive turns.
 
 Parked (swapped or cold) sessions are bounded even when clients abandon them:
 a session idle for `serve.multi_slot_session_ttl_secs` (default one hour; `0`
@@ -502,12 +635,12 @@ through to per-model / registry / daemon defaults when omitted):
 | `stop` | A string or an array of up to 4 strings, each ≤ 64 characters; any other value is a 400. Matched on the answer only (never inside reasoning), across token boundaries; streaming holds back a possible partial match, the stop text and everything after it are not returned, and `finish_reason` is `stop` (or `tool_calls` when a call completed before the match). Honoured on the Qwen3.5-family routes (`qwen_ar`, `qwen_dflash`, which covers MTP), Flash-Next (`qwen4_ar`, `qwen4_spec` = native MTP) and Raon-1-mini (`raon_ar`, `raon_spec` = DFlash2); every other route answers 400 instead of ignoring it |
 | `min_tokens` | vLLM-compatible minimum completion length: an integer `>= 0` (default `0`) that must not exceed `max_tokens` (400 otherwise; never clamped; when `max_tokens` is omitted the check is against the configured default). Until that many completion tokens have been emitted, the end-of-sequence token, the decoded end-of-turn markers (`<|im_end|>`, `<|endoftext|>`) and `stop` sequences are ignored: a sampled EOS is an ordinary token (counted toward `min_tokens` and `max_tokens`, fed back, its marker text never shown) and generation continues; `max_tokens` still caps, so `finish_reason` is `length` if the cap arrives first. Applies to every token, thinking included. Honoured on the same routes as `stop` (`qwen_ar`, `qwen_dflash`/MTP, `qwen4_ar`, `qwen4_spec`, `raon_ar`, `raon_spec`), where a speculative window that accepts an EOS inside it simply continues past it; every other route, image requests and experimental multi-slot answer 400 instead of ignoring it. Flash-Next fn-lanes (single card and EP, AR and native-MTP lanes) honour it per lane: the lane is admitted with no EOS rule, so a window runs through an EOS draft, and the lane driver ends the request at the first EOS or stop at or after `min_tokens` (the tokens after it in that window are dropped). On a serve that batches (`continuous_batch_size > 1`) every other route answers 400 `min_tokens is not supported on the <route> route (continuous-batch/VMM lanes/promotion)` instead of silently decoding on a serialized singleton: Qwen3.5 continuous-batch, VMM and EP-batch lanes, dense LFM, and pipeline-parallel Qwen4 lanes; a singleton-only serve (`continuous_batch_size = 1`) honours it on the routes above. A Flash-Next `min_tokens` request on an idle fn-lanes serve starts as a lane (a cohort of one) on every topology, so a request that arrives mid-generation joins it concurrently |
 | `tools` | Tool definitions (with structured `messages` when Jinja chat is on). Flash-Next accepts them with native MTP attached: greedy tool turns run on MTP and match AR byte for byte |
-| `response_format` | **Not enforced on the standard route.** Any value (`json_object`, `json_schema`, `text`, even an unknown type) is accepted unvalidated with HTTP 200 and is not forwarded to the daemon; the model output is unconstrained (a model asked for JSON may still wrap it in a code fence). Only `serve.multi_slot = true` enforces `json_schema` (pre-sampling grammar mask) and refuses `json_object` / unknown types with 400 |
+| `response_format` | **Not enforced on the standard route.** Any value (`json_object`, `json_schema`, `text`, even an unknown type) is accepted unvalidated with HTTP 200 and is not forwarded to the daemon; the model output is unconstrained (a model asked for JSON may still wrap it in a code fence). Only `serve.multi_slot = true` enforces `json_schema` (strict subset, pre-sampling grammar mask) and `json_object` (permissive `{"type":"object"}` mask); unknown types are 400 |
 | `chat_template_kwargs.enable_thinking` | Mode axis. `false` forces a no-think turn (Qwen native empty closed think). Independent of effort and cap. |
 | `chat_template_kwargs.preserve_thinking` | Keep `<think>` in final non-stream content |
 | `thinking` / `thinking.type` | Mode axis (`on`/`off`, or DeepSeek-style `enabled`/`disabled`). Thinking disabled wins and drops effort/cap with a warning. |
 | `reasoning.effort` / `reasoning_effort` | **Semantic effort only** — prompt strength. Never mapped to a think-token budget. Family ladders differ; unsupported/cross-family values are dropped with a warning (see below). |
-| `reasoning.max_tokens` / `max_think_tokens` | Explicit **integer** think-span cap on Qwen Jinja contracts. `0` or omitted = uncapped. DeepSeek, Gemma, Glimmer, and unsupported contracts drop it with a warning. Independent of effort. |
+| `reasoning.max_tokens` / `max_think_tokens` | Explicit **integer** think-span cap on Qwen Jinja contracts. `0` or omitted = uncapped. DeepSeek, Gemma, Glimmer, Inkling (`message_frames`), and unsupported contracts drop it with a warning. Independent of effort. |
 | `thinking_budget` / `reasoning.budget` | Legacy **named** cap preset only on non-effort-native Qwen templates that still accept it. Dropped+warned elsewhere. |
 
 ### `POST /v1/messages` (Anthropic Messages API)
@@ -699,9 +832,9 @@ map in [`CONFIG.md`](CONFIG.md). HTTP accepts the same meanings as CLI/config.
 - Effort is **never** converted into a token cap (including on Qwen3.6 and other
   non-effort-native templates).
 - Qwen3.8 and Ornith 1.5 default to an uncapped think span unless the request sets a
-  positive integer cap (semantic effort stays independent of that cap). DeepSeek V4 and
-  Muse Glimmer expose semantic effort but no independent parent-defined cap; cap fields
-  are dropped+warned.
+  positive integer cap (semantic effort stays independent of that cap). DeepSeek V4,
+  Muse Glimmer and Inkling-2-Mini expose semantic effort but no independent
+  parent-defined cap; cap fields are dropped+warned.
 - A request that omits effort (or sends `auto`) on Qwen3.8 or Ornith 1.5 defers to
   configured effort, and if none is set resolves to hipfire's `medium` default (the
   official template default is `xhigh`). An explicit non-`auto` `reasoning_effort` /
@@ -762,6 +895,13 @@ curl -s http://127.0.0.1:11435/v1/chat/completions -H 'Content-Type: application
   "messages": [{"role": "user", "content": "hi"}],
   "reasoning_effort": "high"
 }'
+
+# Inkling-2-Mini — template effort (none…max); off renders the template's own "none" rung
+curl -s http://127.0.0.1:11435/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "/path/to/inkling2-mini-mq4.hfq",
+  "messages": [{"role": "user", "content": "hi"}],
+  "reasoning_effort": "low"
+}'
 ```
 
 | Family | Mode | Effort | Cap |
@@ -772,6 +912,26 @@ curl -s http://127.0.0.1:11435/v1/chat/completions -H 'Content-Type: application
 | DeepSeek V4 | `thinking.type` enabled/disabled (default on) | `low` \| `high` \| `max` (`medium`/`xhigh`→`high`) | Integer only; default uncapped |
 | Gemma4 | Boolean; default **off** | Dropped+warned | Dropped+warned unless explicit engine integer |
 | Muse Glimmer | Always on (off dropped) | `low` \| `medium` \| `high` \| `xhigh` | Integer only; default uncapped |
+| Inkling-2-Mini (`message_frames`) | On by default; off (toggle or effort `none`/`off`/`chat`) renders effort `none` (`0`); the model may still write a thinking message | Template-probed `low` \| `medium` \| `high` \| `xhigh` \| `max` (absent/`auto`: template default `0.9` = `high`); other values dropped+warned | Dropped+warned |
+
+Inkling-2-Mini writes its thinking and its answer as separate model messages
+framed by protocol tokens (`<|message_model|><|content_thinking|>…<|end_message|>`,
+then `<|content_text|>`). The daemon splits them by token id into
+`reasoning_content` and `content`, the same wire shape as Qwen; the frame tokens
+never reach the client. A turn that ends inside the thinking message returns it
+as `reasoning_content` with empty `content`.
+
+Tools on Inkling-2-Mini render through the model's own template (declaration,
+assistant `tool_calls` with object arguments, and tool results named by their
+`tool_call_id`'s call or their `name`; a result that names no tool is a 400).
+The model writes each call as its own message
+(`<|message_model|>NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`);
+the daemon buffers it, validates it when the message closes (a JSON object with
+exactly `name` and `args`, `name` equal to the header and a declared tool,
+`args` an object) and releases calls only when the turn ends on the model's
+end-of-turn token, with `finish_reason=tool_calls`. A malformed call, or a turn
+that ends inside one, fails the request closed (no calls); a `max_tokens` cut
+returns `length` with no calls.
 
 When `messages` contains no `system` or `developer` role, the serve layer inserts `prompt.system` from a per-model TOML override or the registry card's `recommended_settings.system_prompt`. A client-supplied system/developer message always wins.
 
@@ -779,7 +939,15 @@ When `messages` contains no `system` or `developer` role, the serve layer insert
 turn that runs out of `max_tokens` while still reasoning ends with `length`:
 the partial `reasoning_content` is returned and `content` is empty. A turn
 the model ends (end-of-turn token) while still reasoning ends the same way
-with `stop`. Neither turn releases a tool call or is cached.
+with `stop`. Neither turn releases a tool call. On the Qwen3.5-family routes
+(Qwen3.6/3.8 27B and 35B-A3B: `qwen_ar`, `qwen_dflash` incl. MTP) and on
+Flash-Next (`qwen4_ar`, `qwen4_spec`) both are kept for prefix reuse like any
+other turn, unless the body holds a tool call: the conversation state stays
+(Flash-Next keeps its session live) and the generated body is stored, so the
+next request continues in place when it sends the turn back with its
+`reasoning_content`. Sent back with empty `content` and no
+`reasoning_content`, the turn carries nothing that identifies it: it renders
+from its text, and reuse resumes from the last snapshot before it.
 
 Streaming error contract: a failure that happens BEFORE the first byte is a
 plain HTTP error status (no SSE body). A failure after the stream has started
@@ -794,6 +962,20 @@ transient, `500` internal). A request the device ran out of memory for
 Loads whose ack reports `cache_capable: true`, or whose route is continuous-batch
 capable, skip the per-request `reset` so multi-turn longest-common-prefix reuse
 can hit. Other loads reset every request (stateless OpenAI shape).
+
+An exact retry (the same rendered prompt sent again) right after a cold
+prefill reuses the whole prompt, with no rows to prefill, on Flash-Next native
+MTP (`qwen4_spec`, single device) and on the Qwen3.5-family native MTP and
+DFlash routes (one card): the cold prefill keeps a prompt-end payload (sealed
+recurrent state, last-row logits, the speculator's seed) and the retry restores
+it, then draws the first token with its own sampling config (#1198). The
+payload is held only from memory the admitted context does not need (DFlash
+on the 27B: up to 586 MiB), so it never lowers `max_seq`; a load without that
+headroom drops it. Every other case keeps checkpoint reuse: a retry resumes
+from the last DeltaNet checkpoint below the prompt end. That covers the AR
+routes (`qwen_ar`, `qwen4_ar`), a DFlash turn that started from a prefix hit,
+Flash-Next slow-link/mesh, pipeline- and expert-parallel and dense-TP loads,
+and the multi-slot engine.
 
 ### Client notes (Zed / OpenAI-compatible agents)
 
@@ -844,14 +1026,41 @@ start cost on that first switched request).
 ## Experimental prefix cache (multi-slot)
 
 `serve.prefix_cache` is **off by default**. On the multi-slot engine
-(`serve.multi_slot=true`) it enables cross-session radix reuse of sealed
-128-token KV pages plus Qwen hybrid checkpoints. `.mtp` sidecars are
-probed as both `foo.mq4v2.mtp` and `foo.mtp` on the slot engine and the
-single-slot loader (`hipfire run --spec mtp`). Verified on gfx1101 /
-ROCm 10 (`test_serve_prefix_cache --mtp-k 4`): greedy MTP, sampled AR,
-and JSON-Schema AR all reuse ≥256 tokens; `reset` forces a cold miss.
-Vision+prefix reuse stays off. Non-empty stop sequences, logprobs, and the images+tools combination stay refused on slots; tools alone are supported.
+(`serve.multi_slot=true`) the arena route (`kv_backend=legacy`) enables
+cross-session radix reuse of sealed 128-token KV pages plus Qwen hybrid
+checkpoints. Both routes skip
+vision requests. `.mtp` sidecars are probed as both `foo.mq4v2.mtp` and
+`foo.mtp` on the slot engine and the single-slot loader
+(`hipfire run --spec mtp`). Verified on gfx1101 / ROCm 10
+(`test_serve_prefix_cache --mtp-k 4`): greedy MTP, sampled AR, and
+JSON-Schema AR all reuse ≥256 tokens; `reset` forces a cold miss. Vision+prefix reuse stays off. Stop sequences are
+supported on slots (the emitter withholds the stop bytes and ends the turn as
+`stop`; malformed shapes are 400s). `logprobs`/`top_logprobs` are supported
+on non-streaming requests (AR fallback; the sampled row is downloaded once per
+token); streamed chunks do not carry them yet, as on the standard route.
+`response_format: json_object` is enforced as a permissive object schema.
+`n` other than 1 stays refused, as on every route. The images+tools combination stays refused, and tools alone are
+supported.
 This is not a registry admission.
+
+Live sessions' published prefixes are **soft-protected** across the paged
+idle reclaim. When the engine parks a session `Cold`, the radix pages and
+checkpoints up to that session's last published page boundary stay resident;
+the reclaim drains only unreferenced cache. A later turn on that session
+therefore reuses the cached prefix instead of re-prefilling it, including a
+tool-result turn after an idle gap. Protection is a priority, not a pin:
+request admission and the retained-byte ceiling evict unreferenced leaves
+first and live-session leaves only when that is not enough. A session stops
+protecting its cache when it is closed, swept by
+`serve.multi_slot_session_ttl_secs`, or reset; those pages then return to
+the normal LRU order. `serve.prefix_cache_max_bytes` bounds retained page
+bytes and the checkpoint pool.
+
+`memory.kv_backend=vmm` is **not** an opt-in to the shared paged pool on the
+multi-slot engine: the load is refused by name unless `serve.multi_slot_paged`
+requests the pool and `serve.multi_slot_paged_backend=vmm` selects the
+VMM-backed variant. That keeps a stray `kv_backend=vmm` from landing on the
+experimental shared cache.
 
 ### Capability advertisement
 
@@ -871,7 +1080,7 @@ extra field; hipfire clients (and deployment tooling) use it for discovery:
     "prefix_cache": true,
     "structured_output": true,
     "structured_output_subset": "json-schema-strict-v1",
-    "refused_request_fields": ["stop", "logprobs", "response_format:json_object"]
+    "refused_request_fields": ["n", "best_of", "logit_bias", "echo", "suffix", "tools+image"]
   }
 }
 ```
@@ -919,6 +1128,14 @@ Concurrent Qwen3.8 Flash-Next requests can share one trunk step on the exact
 QSA K/V, GDN recurrent state, PLE history) over the one resident weight set,
 and every committed token and state byte per request is identical to that
 request run alone on the singleton route. **Default off, experimental.**
+
+On a single GPU (`serve.vmm_batch`, no `topology.ep` / `topology.pp`) that
+holds for the request that prefilled alone on the singleton and was promoted
+into a lane. A request whose prompt is prefilled as a lane tile
+(`Qwen4Bundle::lane_prefill_tile`) decodes correctly but is **not**
+byte-identical to the same request run alone: the tile leaves a GDN recurrent
+state that differs from the singleton prefill's, so its text can diverge from
+the singleton's after some tokens (greedy included). EP2 lanes are unchanged.
 
 - **Enable:** `serve.vmm_batch = true` (`HIPFIRE_SERVE_VMM_BATCH=1`) **and**
   `serve.continuous_batch_size >= 2` (`HIPFIRE_CONTINUOUS_BATCH_SIZE`); the

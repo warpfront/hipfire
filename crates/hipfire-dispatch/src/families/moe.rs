@@ -36,6 +36,14 @@
 //! [`MoeRouteCapability::Fp8B128Grouped`]; the generic prefill Path 0/1/2 and
 //! decode gpu-top-k/CPU fallback therefore can never carry qt=55 bytes.
 
+#[path = "moe_residency.rs"]
+mod mutable_residency;
+pub use mutable_residency::{
+    MutableExpertResidency, MutableExpertResidencySpec, ResidencyLease, ResidencyLocation,
+    ResidencyPublication, ResidencySlot, ResidencySlotTicket, ResidencySnapshot, ResidencySpan,
+    ResidencyTokenGuard,
+};
+
 use rdna_compute::DType;
 use rdna_compute::{Gpu, GpuTensor};
 
@@ -235,6 +243,11 @@ pub enum MoeRecipe {
         shared_after_combine: bool,
     },
     SigmoidRoutedNoShared,
+    /// Softmax over every expert, top-k, renormalized over the selection; no
+    /// shared expert (Maple). Decode runs `softmax_f32` + `moe_topk_renorm_k8`,
+    /// prefill `softmax_temp_batched_into_f32` (logits into the score view) +
+    /// `moe_topk_renorm_k8_batched`.
+    SoftmaxRoutedNoShared,
 }
 
 impl MoeRecipe {
@@ -255,6 +268,14 @@ impl MoeRecipe {
                 shared_after_combine: true,
                 ..
             }
+        )
+    }
+
+    /// Recipes whose routed experts are the whole FFN (no shared expert).
+    pub(crate) fn routed_only(self) -> bool {
+        matches!(
+            self,
+            Self::SigmoidRoutedNoShared | Self::SoftmaxRoutedNoShared
         )
     }
 }
@@ -528,6 +549,17 @@ pub(crate) fn fixed_route_geometry_up_to_shared_width(geometry: MoeRouteGeometry
         && geometry.shared_intermediate != 0
         && geometry.shared_intermediate <= fixed.shared_intermediate
         && geometry.shared_intermediate % 128 == 0
+}
+
+/// Whether `geometry` is one the sealed QT44/QT53 grouped route's kernels can
+/// serve ([`FIXED_ROUTE_GEOMETRY`], the shared-expert width at its K-slices).
+/// An architecture declares a [`MoeRoutePolicy`] only for such a geometry; any
+/// other routed-expert geometry (for example 256 experts, top-8, hidden 2048,
+/// intermediate 512) declares no policy and lowers through the generic route
+/// (the k8 router, `qt53_routed_down_fallback` for a QT44/QT53 expert pair), so
+/// no sealed fixed-shape kernel ever sees dimensions it was not built for.
+pub fn sealed_grouped_route_geometry(geometry: MoeRouteGeometry) -> bool {
+    fixed_route_geometry_up_to_shared_width(geometry)
 }
 
 /// Exact geometry and wire-format contract of the available grouped kernels.
@@ -1437,7 +1469,7 @@ impl MoeParams<'_> {
     /// MQ2-Lloyd expert follows the model's down-combine policy.
     pub fn down_writes_expanded(&self) -> bool {
         match (&self.mq2_lloyd, self.dtypes.routed_down) {
-            (Some(lloyd), DType::MQ2G256Lloyd) => lloyd.deterministic_down(),
+            (Some(lloyd), DType::MQ2G256Lloyd | DType::MQ2G256LloydU) => lloyd.deterministic_down(),
             _ => {
                 moe_down_writes_expanded(self.dtypes.routed_down, self.expert_dtype_tags.is_some())
             }
@@ -1499,6 +1531,14 @@ pub trait RoutedExpertWeights {
     /// captured from such a set then re-checks the id per call instead of
     /// every expert.  `None` (the default) keeps the per-expert check.
     fn immutable_identity(&self) -> Option<u64> {
+        None
+    }
+
+    /// Explicit mutable-placement authority. Canonical get()/immutable_identity
+    /// remain unchanged; this capability alone authorizes fixed slot-backed
+    /// alternatives through controlled publication and GPU-retired token guards.
+    /// None preserves the original frozen pointer-table contract.
+    fn mutable_residency(&self) -> Option<&MutableExpertResidency> {
         None
     }
 
@@ -1576,10 +1616,10 @@ pub trait MoeRowGather {
         false
     }
 
-    /// The owner mask of the wide-verify int8 chain (`HIPFIRE_QWEN4_MOE_GU_A8`, `ep_a8_wide`) of this
+    /// The owner mask of the wide-verify int8 chain (`ep_a8_wide`) of this
     /// layer's call: `Some` only where [`Self::gather_skipped`] holds and the rank built its owner table
     /// at EP attach, so the chain masks the tiles of every expert another rank owns out of both A8
-    /// GEMMs and folds only owned rows. `None` (default): the chain runs over unmasked tiles, the
+    /// GEMMs and folds only owned rows. `None`: the chain runs over unmasked tiles, the
     /// non-owned experts on the zero dummy tables, byte-identical.
     fn decode_owner_mask(&self, _layer_idx: u16) -> Option<MoeDecodeOwnerMask<'_>> {
         None
@@ -1838,13 +1878,13 @@ pub struct MoeParams<'a> {
     /// `None` (every single-device caller) lowers exactly the historical
     /// stage sequence.
     pub ep_row_gather: Option<&'a dyn MoeRowGather>,
-    /// DeepSeek-V4 MQ2-Lloyd routed experts (k in 1..=8). `None` lowers the
-    /// generic sealed sequence unchanged.
+    /// MQ2-Lloyd routed experts declared by the model (DeepSeek-V4 qt19, Maple
+    /// qt51; k in 1..=8). `None` lowers the generic sealed sequence unchanged.
     pub mq2_lloyd: Option<MoeMq2Lloyd<'a>>,
 }
 
-/// Model-owned MQ2-Lloyd routed-expert declaration (DeepSeek-V4): sealed decode
-/// runs these experts with the model's SwiGLU clamp and down-combine policy.
+/// Model-owned MQ2-Lloyd routed-expert declaration (DeepSeek-V4, Maple): sealed
+/// MoE runs these experts with the model's SwiGLU clamp and down-combine policy.
 #[derive(Clone, Copy)]
 pub struct MoeMq2Lloyd<'a> {
     /// SwiGLU clamp passed to `deepseek4_silu_mul_clamp_f32_batched`.
@@ -1915,6 +1955,12 @@ pub trait MoeBiasAwareMq2Backend {
         batch_size: usize,
     ) -> Result<(), String>;
 
+    /// The hash-routed decode down: `residual += Σ_k topk_weights[k] · (W_k · rot_batch[k])`.
+    ///
+    /// `expert_outputs` (`[k_top × m]` f32) is staging for a backend that adds the k_top
+    /// products in rank order, so `residual` does not depend on the order its workgroups
+    /// complete in (expert weights read over PCIe from a pinned host-mapped owner make that
+    /// order vary run to run). A backend that accumulates atomically leaves it untouched.
     #[allow(clippy::too_many_arguments)]
     fn down_residual_scaled(
         &self,
@@ -1923,6 +1969,7 @@ pub trait MoeBiasAwareMq2Backend {
         topk_indices: &GpuTensor,
         topk_weights: &GpuTensor,
         rot_batch: &GpuTensor,
+        expert_outputs: &GpuTensor,
         residual: &GpuTensor,
         m: usize,
         k: usize,
@@ -2090,6 +2137,12 @@ pub struct MoePrefillParams<'a> {
     // routed gate_up/down pointer tables
     pub expert_gate_up_ptrs: &'a GpuTensor,
     pub expert_down_ptrs: &'a GpuTensor,
+    /// Host entries behind `expert_gate_up_ptrs` / `expert_down_ptrs` (see
+    /// [`MoeParams::expert_ptrs_host`]). Read only for a routed set that carries
+    /// [`RoutedExpertWeights::mutable_residency`]: the multi-row verify window
+    /// must name the published image it holds the reader lease for. A frozen
+    /// binding ignores it, so `None` keeps the historical prefill contract.
+    pub expert_ptrs_host: Option<MoePointerEntries<'a>>,
     /// Prefill-only table override; decode and live-binding validation ignore it.
     pub expert_stage_ptrs: Option<MoeStageTables<'a>>,
     /// Exact live expert owners bound to the sealed load-time identity.
@@ -2159,6 +2212,11 @@ pub struct MoePrefillParams<'a> {
     /// `None` (every non-Qwen35 constructor, and Qwen35 with the flag off) means
     /// the route does not exist for this call and changes nothing.
     pub expert_iu4: Option<(crate::families::moe_expert_iu4::ExpertIu4Spec, bool)>,
+    /// Declared MQ2-Lloyd routed experts (see [`MoeParams::mq2_lloyd`]). For the
+    /// unrotated qt51 (Maple) grouped route the input basis, the SwiGLU rows
+    /// and the down activation are F16 (`x_rot_batch`, `rot_batch`) and the
+    /// unscatter applies the clamp. `None` changes nothing.
+    pub mq2_lloyd: Option<MoeMq2Lloyd<'a>>,
 }
 /// Dtype-only admission snapshot for grouped MoE prefill.
 ///
@@ -2245,13 +2303,11 @@ pub fn codebook_batched_admit_enabled(arch: &str) -> bool {
     )
 }
 
-/// Whether MQ6 grouped prefill is admitted by the process policy.
-pub fn mq6_batched_admit_enabled_from_env(value: Option<&str>, arch: &str) -> bool {
-    match value {
-        Some("0") | Some("off") | Some("false") => false,
-        Some("1") | Some("on") | Some("true") => true,
-        _ => arch.starts_with("gfx11") || arch.starts_with("gfx12"),
-    }
+/// Whether MQ6 grouped prefill is admitted by the process policy: the explicit
+/// `kernel.moe_mq6_admit` / `HIPFIRE_MOE_MQ6_ADMIT` value (`FeatureFlags::moe_mq6_admit`),
+/// else gfx11* and gfx12*.
+pub fn mq6_batched_admit_enabled(explicit: Option<bool>, arch: &str) -> bool {
+    explicit.unwrap_or(arch.starts_with("gfx11") || arch.starts_with("gfx12"))
 }
 
 pub fn gated_moe_prefill_admissible_for_dtypes(

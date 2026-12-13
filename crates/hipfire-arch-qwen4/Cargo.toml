@@ -13,6 +13,7 @@ serde_json.workspace = true
 hip-bridge = { path = "../hip-bridge" }
 hipfire-config = { path = "../hipfire-config" }
 hipfire-runtime = { path = "../hipfire-runtime" }
+hipfire-arch-qwen35-vl = { path = "../hipfire-arch-qwen35-vl" }
 rdna-compute = { path = "../rdna-compute", features = ["deltanet"] }
 hipfire-dispatch = { path = "../hipfire-dispatch", features = ["deltanet"] }
 smallvec = { version = "1.15.2", features = ["const_generics"] }
@@ -30,6 +31,7 @@ railgun = { path = "../railgun", features = ["npu"] }
 railgun = { path = "../railgun" }
 
 [dev-dependencies]
+image.workspace = true
 half.workspace = true
 memmap2.workspace = true
 # `mtp_head_reference_pin_hw` decodes the artifact head tensors the HIP head reads (qt44 / qt53 experts).
@@ -52,6 +54,11 @@ kernel-timing = ["lab", "rdna-compute/kernel-timing"]
 [[example]]
 name = "hc_pair_decode_oracle"
 required-features = ["lab"]
+
+# Retained verify-body key oracle (keys-armed eager vs replayed key, same trajectory).
+[[example]]
+name = "qwen4_verify_key_oracle"
+required-features = ["lab", "reference-parity"]
 
 [[example]]
 name = "qwen4_parity"
@@ -80,6 +87,11 @@ required-features = ["lab", "reference-parity"]
 
 [[example]]
 name = "qwen4_kld"
+required-features = ["lab"]
+
+# The ranked DFlash2 draft head against the dense head over real windows (typed key `developer.qwen4_dflash2_rank_head`).
+[[example]]
+name = "qwen4_df2_head_oracle"
 required-features = ["lab"]
 
 # Served-route (EP) twin of `qwen4_kld eval --decode`: same references, estimator and decode route, loaded through the product loader.
@@ -188,10 +200,6 @@ required-features = ["lab"]
 name = "mtp_takeover_fill_hw"
 required-features = ["reference-parity"]
 
-[[test]]
-name = "mtp_head_d2_hw"
-required-features = ["reference-parity"]
-
 # S1 slow-link layer-major prefill gate (frozen CLI; see docs/VALIDATION.md).
 [[example]]
 name = "qwen4_slowlink_gate"
@@ -200,6 +208,10 @@ required-features = ["lab", "reference-parity"]
 [[test]]
 name = "slowlink_prefill_hw"
 required-features = ["lab", "reference-parity"]
+
+[[example]]
+name = "qwen4_vision_dump"
+required-features = ["lab"]
 
 # Trunk-shard layer oracle: one real layer, unsharded vs the TP2 trunk shard on injected HC
 # streams (GPU for `run`; `plan`, `selftest` and `compare` are CPU-only).
@@ -220,4 +232,16 @@ required-features = ["lab"]
 # HC8: 8-bit HC mixer weights (rdna_compute::hc8, PM module hc8_wmma_pm_gfx1201) vs BF16 incumbents.
 [[example]]
 name = "hc8_screen"
+required-features = ["lab"]
+
+[[example]]
+name = "fn_expert_cache_publication"
+required-features = ["lab"]
+
+[[example]]
+name = "fn_expert_cache_ar_numerical"
+required-features = ["lab"]
+
+[[example]]
+name = "fn_expert_cache_replay_remap"
 required-features = ["lab"]

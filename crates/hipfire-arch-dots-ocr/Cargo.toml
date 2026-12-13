@@ -17,6 +17,7 @@ lab = []
 
 [dependencies]
 hipfire-config = { path = "../hipfire-config" }
+hipfire-dispatch = { path = "../hipfire-dispatch" }
 hipfire-runtime = { path = "../hipfire-runtime" }
 hipfire-arch-qwen2 = { path = "../hipfire-arch-qwen2" }
 hip-bridge = { path = "../hip-bridge" }

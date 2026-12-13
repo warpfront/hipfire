@@ -230,11 +230,20 @@ pub struct GenerateVLParams<'a> {
     pub assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix,
     /// Per-request sampler seed (see `hipfire_engine::request_seed_for`).
     pub seed: u32,
+    /// [OI] `tools` for this turn, already projected by the serve gateway.
+    ///
+    /// Only the LFM3-VL route renders these (its vendor template has a real
+    /// `{% if tools %}` block and the model emits the standard
+    /// `<tool_call><function=…>` shape). Every other VL route accepts and
+    /// ignores it: their templates carry no tool format, so the daemon refuses
+    /// a tools request on those routes before reaching here rather than
+    /// silently dropping the schemas.
+    pub tools: Option<&'a [serde_json::Value]>,
 }
 
 impl<'a> GenerateVLParams<'a> {
     /// The one image of a single-image route, or the refusal text.
-    fn single_image(&self) -> Result<&ImageSource<'a>, String> {
+    pub(crate) fn single_image(&self) -> Result<&ImageSource<'a>, String> {
         match self.image_sources.as_slice() {
             [only] => Ok(only),
             [] => Err("vision request carries no image".to_owned()),
@@ -1143,6 +1152,10 @@ pub fn generate_vl(
         max_think_tokens,
         assistant_prefix,
         seed,
+        // Only the LFM3-VL route renders `tools`; this Qwen-family VL body has
+        // no tool format in its template, so the daemon refuses a tools
+        // request before dispatch instead of silently dropping the schemas.
+        tools: _,
     } = *params;
     // Render the conversation (CPU only) BEFORE the stream opener: the opener's
     // `started_in_think` is read off the rendered prompt tail, like the text
@@ -1563,7 +1576,13 @@ pub fn generate_vl(
                 m.seq_pos + prompt_tokens.len(),
             );
             match qwen35::prefill::ordinary_prefill_chunk_limit_deducting(
-                gpu, weights, config, dn, kv, deduction,
+                gpu,
+                weights,
+                config,
+                dn,
+                kv,
+                Some(scratch),
+                deduction,
             ) {
                 Ok(limit) => limit,
                 Err(e) => {
@@ -2336,6 +2355,7 @@ pub fn generate_vl(
         "prefill_ms": ((prefill_s * 1000.0) * 10.0).round() / 10.0,
         "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
         "decode_tok_s": (decode_tok_s * 10.0).round() / 10.0,
+        "decode_ms": ((decode_s * 1000.0) * 10.0).round() / 10.0,
         "ttft_ms": ((prefill_s * 1000.0) * 10.0).round() / 10.0,
         "attempt_id": active_attempt_id(),
         "finish_reason": crate::common::length_or_stop(generated, max_tokens, decoded_eot),
@@ -2579,7 +2599,6 @@ pub fn generate_vl_dots_ocr(
     // and run it through the batched prefill in one pass. Only the ~215
     // text positions need a GPU embedding lookup; the 4880 visual rows are
     // already host-resident in `merged`.
-    state.reset();
     let t_prefill = Instant::now();
     let mut embeds = vec![0f32; prompt_ids.len() * dim];
     let emb_scratch = match gpu.alloc_tensor(&[dim], rdna_compute::DType::F32) {
@@ -2650,6 +2669,70 @@ pub fn generate_vl_dots_ocr(
         );
         return;
     }
+    if crate::engine::runs_on_engine(route) && crate::common::peek_dots_fault().is_none() {
+        let image_hash =
+            crate::engine::plain::hash_dots_image(img.grid_h, img.grid_w, &img.patches);
+        let eos: Vec<u32> = if text_cfg.eos_token_ids.is_empty() {
+            vec![text_cfg.eos_token_id]
+        } else {
+            text_cfg.eos_token_ids.clone()
+        };
+        let sampler = hipfire_runtime::sampler::SamplerConfig {
+            temperature: 0.0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            repeat_window: 0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            blocked_tokens: Vec::new(),
+            top_k: None,
+            min_p: None,
+        };
+        let spec = m.speculator.as_deref().map(|drafter| {
+            let config = crate::qwen::qwen_spec_config(
+                m.arch_id, false, false, drafter, &gpu.arch, &sampler, 0, false, 0.0,
+            );
+            crate::engine::spec::SpecRequest {
+                config,
+                stamp: crate::qwen::qwen_spec_engine_done,
+            }
+        });
+        // Release raw-pointer borrows before handing `m` to the engine loop.
+        let _ = (weights, state);
+        if let Some(state) = m.state.as_deref_mut() {
+            state.set_pending_image_prefill(image_hash, embeds.clone());
+        }
+        let protocol = crate::engine::plain::PlainWire {
+            eos: &eos,
+            include_total_ms: false,
+        };
+        let request = crate::engine::run::Request {
+            sampler,
+            max_tokens,
+            seed: 0,
+            opened: true,
+            context_fit: false,
+            spec,
+            generated_only_penalties: false,
+        };
+        let outcome =
+            crate::engine::run::run(m, gpu, stdout, id, route, &prompt_ids, &protocol, request);
+        // Always release pending image embeddings and image hash on exit so
+        // validation/context/runner/prefill errors never leak image state onto
+        // a subsequent text-only request.
+        if let Some(state) = m.state.as_deref_mut() {
+            state.clear_pending_image_prefill();
+        }
+        match outcome {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
+    let weights = unsafe { &(*bundle_ptr).weights };
+    let state = unsafe { &mut (*bundle_ptr).state };
+    state.reset();
     if let Err(e) =
         qwen2::forward_prefill_batch_embeds(gpu, &weights.text, &text_cfg, state, &embeds)
     {
@@ -2848,6 +2931,7 @@ pub fn generate_vl_dots_ocr(
         "prefill_ms": ((prefill_s * 1000.0) * 10.0).round() / 10.0,
         "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
         "decode_tok_s": (decode_tok_s * 10.0).round() / 10.0,
+        "decode_ms": ((decode_s * 1000.0) * 10.0).round() / 10.0,
         "ttft_ms": ((prefill_s * 1000.0) * 10.0).round() / 10.0,
         "attempt_id": active_attempt_id(),
         "finish_reason": crate::common::length_or_stop(generated, max_tokens, decoded_eot),
@@ -3105,6 +3189,7 @@ pub fn run_dots_ocr_ngram_loop(
         "prefill_ms": ((prefill_s * 1000.0) * 10.0).round() / 10.0,
         "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
         "decode_tok_s": (decode_tok_s * 10.0).round() / 10.0,
+        "decode_ms": ((decode_s * 1000.0) * 10.0).round() / 10.0,
         "ttft_ms": ((prefill_s * 1000.0) * 10.0).round() / 10.0,
         "dflash": true,
         "tau": (tau * 100.0).round() / 100.0,
@@ -3354,7 +3439,9 @@ pub fn generate_dots_ocr_text(
         "prefill_ms": ((prefill_s * 1000.0) * 10.0).round() / 10.0,
         "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
         "decode_tok_s": (decode_tok_s * 10.0).round() / 10.0,
+        "decode_ms": ((decode_s * 1000.0) * 10.0).round() / 10.0,
         "ttft_ms": ((prefill_s * 1000.0) * 10.0).round() / 10.0,
+        "cached_tokens": 0,
         "attempt_id": active_attempt_id(),
         "finish_reason": crate::common::length_or_stop(generated, max_tokens, decoded_eot),
     });
@@ -4141,6 +4228,7 @@ pub fn generate_lfm2_vl(
         "tokens": generated_count,
         "tok_s": (tok_s * 100.0).round() / 100.0,
         "prefill_ms": prefill_ms,
+        "decode_ms": decode_ms as f64,
         "total_ms": t_turn.elapsed().as_millis().max(1),
         "attempt_id": active_attempt_id(),
         "finish_reason": finish_reason,

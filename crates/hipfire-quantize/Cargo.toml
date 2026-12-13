@@ -25,10 +25,12 @@ serde_json.workspace = true
 byteorder = "1"
 rayon = "1"
 parking_lot = "0.12"
+hip-bridge = { path = "../hip-bridge" }
 libc = "0.2"
 hipfire-reap = { path = "../hipfire-reap" }
 hipfire-runtime = { path = "../hipfire-runtime", default-features = false }
 hipfire-arch-qwen4 = { path = "../hipfire-arch-qwen4" }
+hipfire-arch-inkling2 = { path = "../hipfire-arch-inkling2" }
 rdna-compute = { path = "../rdna-compute" }
 ureq = "3"
 sha2.workspace = true

@@ -141,6 +141,12 @@ pub(crate) struct FitDevice {
     /// the load, derived without HIP on Linux (see `fit/host.rs`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free: Option<u64>,
+    /// `free` subtracts only this process's own allocations, not VRAM other
+    /// processes hold: native Windows, where `hipMemGetInfo` is per process
+    /// (#1160). The report then says "free to this process" instead of naming
+    /// what other processes hold.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub free_this_process_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkFacts>,
     /// Tokens of context the model being fitted projects on this GPU (`0`: its
@@ -181,6 +187,17 @@ pub(crate) struct FitHost {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gtt_used: Option<u64>,
     pub devices: Vec<FitDevice>,
+}
+
+impl FitHost {
+    /// The pinnable-host-RAM measure `check_host_ram` admits against. The two
+    /// fields stay separate so the serialized report keeps its keys.
+    pub(crate) fn host_ram(&self) -> hipfire_runtime::offload::PinnableHostRam {
+        hipfire_runtime::offload::PinnableHostRam {
+            mem_available: self.mem_available,
+            ttm_pool: self.ttm_pool,
+        }
+    }
 }
 
 /// Where the weights go.

@@ -18,10 +18,6 @@
 
 use crate::carrier::Qwen35Bundle;
 use crate::dflash_spec::{DenseTpDflashRankState, DflashState};
-use crate::dflash_verify_pm4::{
-    fingerprint_u64, DflashVerifyBinding, DflashVerifyPm4, DflashVerifyPm4Phase, DflashVerifyRoute,
-    DflashVerifyWindow,
-};
 use crate::qwen35::forward::{
     forward_prefill_dense_tp, forward_prefill_dense_tp_verify_capture, DenseTpSpecCapture,
 };
@@ -29,6 +25,10 @@ use crate::qwen35::prefill::fp8_verify_target;
 use crate::qwen35::weights::{GdnStreamIdentity, GdnStreamImage};
 use crate::qwen35::{self, DeltaNetState, Qwen35Config, Qwen35Scratch, Qwen35Weights};
 use hip_bridge::{DeviceBuffer, HipError, HipResult, Stream};
+use hipfire_dispatch::dflash_verify_pm4::{
+    fingerprint_u64, retained_hip_error, DflashVerifyBinding, DflashVerifyPm4,
+    DflashVerifyPm4Phase, DflashVerifyRoute, DflashVerifyWindow,
+};
 use hipfire_dispatch::families::kv_tier::KTier;
 use hipfire_dispatch::pipeline::batched::{verify_dense_math, DenseBatchMath};
 use hipfire_runtime::checkpoint_pool::{prefix_fingerprint, prefix_fingerprint_chain};
@@ -36,7 +36,7 @@ use hipfire_runtime::dflash::{self, DflashConfig, DflashScratch, DflashWeights};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::llama::{self, KvCache, VMode};
 use hipfire_runtime::multi_gpu::Gpus;
-use hipfire_runtime::tokenizer::{Tokenizer, TokenizerError};
+use hipfire_runtime::tokenizer::Tokenizer;
 use hipfire_runtime::tp_shard::ShardConfig;
 use rdna_compute::dflash_sampled_accept::DflashAcceptScratch;
 use rdna_compute::dflash_state_copy::{DflashStateCopyDesc, DFLASH_STATE_BULK_COPY_MAX_ITEMS};
@@ -228,50 +228,67 @@ fn dflash_moe_draft_ffn_graph_eligible(
     num_experts > 0 && !ctx_slice_present && !pld_present && !use_temp_sampling
 }
 
+/// One default-off `HIPFIRE_VERIFY_GRAPH` quarantine: the verify HipGraph stays
+/// off for an exact (arch, target lm_head dtype) pair unless `=1` opts in.
+/// Direct batched HIP/WMMA stays on for the pair.
+struct VerifyGraphQuarantine {
+    arch: &'static str,
+    dtypes: &'static [rdna_compute::DType],
+    /// Measured reason, or `None` while the pair has no receipt. Kaden offered
+    /// a paired DFlash graph on/off A/B on gfx1100 and gfx1201 (#1130); a
+    /// follow-up updates the unreceipted rows from it.
+    #[allow(dead_code)]
+    receipt: Option<&'static str>,
+}
+
+/// HIPF-396 tier C (#1130 D3): the three quarantines, moved here unchanged.
+const VERIFY_GRAPH_QUARANTINES: &[VerifyGraphQuarantine] = &[
+    // `dc105ea64` admitted MQ2/3/4/5/6G256V2 to gfx1100 batched WMMA, and
+    // `verify_graph_ok` shares that eligibility via `prefill_batch_pbs_eligible`.
+    // Graph-off direct and forced-blob direct full-model V2 fixtures pass on
+    // gfx1100, but two graph-on V2 campaigns lost the endpoint.
+    VerifyGraphQuarantine {
+        arch: "gfx1100",
+        dtypes: &[
+            rdna_compute::DType::MQ4G256V2,
+            rdna_compute::DType::MQ6G256V2,
+            rdna_compute::DType::MQ5G256V2,
+            rdna_compute::DType::MQ3G256V2,
+            rdna_compute::DType::MQ2G256V2,
+        ],
+        receipt: None,
+    },
+    // Direct batched HIP is faster for the measured Qwen MQ4 workload.
+    VerifyGraphQuarantine {
+        arch: "gfx1100",
+        dtypes: &[rdna_compute::DType::MQ4G256],
+        receipt: Some("#695"),
+    },
+    // Paired 11.5K DFlash runs on R9700 showed graph replay slower than the
+    // direct tiled-flash path; no receipt is on file.
+    VerifyGraphQuarantine {
+        arch: "gfx1201",
+        dtypes: &[rdna_compute::DType::MQ4G256],
+        receipt: None,
+    },
+];
+
 /// Whether `HIPFIRE_VERIFY_GRAPH` admits the HipGraph verify route for this
-/// (arch, target lm_head dtype) pair.
-///
-/// `dc105ea64` newly admitted MQ2/3/4/5/6G256V2 to gfx1100 batched WMMA, and
-/// `verify_graph_ok` shares that eligibility via `prefill_batch_pbs_eligible`.
-/// Graph-off direct and forced-blob direct full-model V2 fixtures pass on
-/// gfx1100, but two graph-on V2 campaigns lost the endpoint. Default-off graph
-/// quarantines (direct batched HIP/WMMA remains on):
-/// - exact gfx1100 + MQ*V2
-/// - exact gfx1100 + legacy MQ4G256 (measured direct HIP faster)
-/// - exact gfx1201 + legacy MQ4G256 (measured graph replay slower than direct)
-///
-/// `HIPFIRE_VERIFY_GRAPH=1` opts back in diagnostically; `=0` force-offs
-/// everywhere; all other arch/dtype pairs stay default-on.
+/// (arch, target lm_head dtype) pair. `=0` force-offs everywhere; `=1` opts the
+/// `VERIFY_GRAPH_QUARANTINES` pairs back in diagnostically; all other pairs
+/// stay default-on.
 pub(crate) fn dflash_verify_graph_env_eligible(
     arch: &str,
     output_dtype: rdna_compute::DType,
-    env_value: Option<&str>,
+    verify_graph: Option<bool>,
 ) -> bool {
-    if env_value == Some("0") {
+    if verify_graph == Some(false) {
         return false;
     }
-    let is_mq_v2 = matches!(
-        output_dtype,
-        rdna_compute::DType::MQ4G256V2
-            | rdna_compute::DType::MQ6G256V2
-            | rdna_compute::DType::MQ5G256V2
-            | rdna_compute::DType::MQ3G256V2
-            | rdna_compute::DType::MQ2G256V2
-    );
-    if arch == "gfx1100" && is_mq_v2 {
-        return env_value == Some("1");
-    }
-    if arch == "gfx1100" && output_dtype == rdna_compute::DType::MQ4G256 {
-        // Direct batched HIP is faster for the measured Qwen MQ4 workload;
-        // keep graph available as an explicit diagnostic opt-in.
-        return env_value == Some("1");
-    }
-    if arch == "gfx1201" && output_dtype == rdna_compute::DType::MQ4G256 {
-        // Paired 11.5K DFlash runs on R9700 show graph replay slower than the
-        // direct tiled-flash path; keep it available as an explicit diagnostic.
-        return env_value == Some("1");
-    }
-    true
+    let quarantined = VERIFY_GRAPH_QUARANTINES
+        .iter()
+        .any(|q| q.arch == arch && q.dtypes.contains(&output_dtype));
+    !quarantined || verify_graph == Some(true)
 }
 
 pub(crate) fn dflash_batched_lm_head_supported(dtype: rdna_compute::DType) -> bool {
@@ -477,7 +494,7 @@ pub(crate) fn dflash_download_verify_argmax(
     {
         let bytes: &mut [u8] =
             unsafe { std::slice::from_raw_parts_mut(host_idx.as_mut_ptr() as *mut u8, b * 4) };
-        gpu.hip.memcpy_dtoh(bytes, &argmax_buf.buf)?;
+        gpu.dtoh_stream_ordered(bytes, &argmax_buf.buf)?;
     }
     Ok(host_idx.into_iter().map(|idx| idx as u32).collect())
 }
@@ -814,7 +831,11 @@ impl Default for ModelSlotConfig {
 /// share one `Gpu` instance.
 pub struct ModelSlot {
     pub name: String,
-    pub hfq: HfqFile,
+    /// The model file, held by [`load`](Self::load) for [`load_tokenizer`](Self::load_tokenizer).
+    /// `None` for a slot lent from a loaded bundle ([`from_bundle`](Self::from_bundle)):
+    /// the weights are resident and the spec kernels never read the file, so
+    /// the per-generation slot neither reopens nor re-validates it.
+    pub hfq: Option<HfqFile>,
     pub config: Qwen35Config,
     pub weights: Qwen35Weights,
     pub kv_cache: KvCache,
@@ -837,17 +858,19 @@ pub struct ModelSlot {
 
 impl ModelSlot {
     /// Assemble the spec-decode target slot from a live [`Qwen35Bundle`] that was
-    /// parked out of `ModelState`, opening the model's `HfqFile` (the mmap handle
-    /// `ModelSlot` carries but the spec kernels never read).
+    /// parked out of `ModelState`. Runs once per speculative generation, so it
+    /// touches no file: the slot carries no `HfqFile` (`hfq: None`) — reopening
+    /// the model would re-run the open-time body validation (every qt49 group of
+    /// a symmetric MQ3 file, ~1 s on a 27B) on every request.
     ///
-    /// **Fallible WITHOUT loss:** on a reopen failure the bundle is handed BACK in
-    /// the `Err` so the caller's RAII guard can re-park it and restore it into
+    /// **Fallible WITHOUT loss:** on a refusal the bundle is handed BACK in the
+    /// `Err` so the caller's RAII guard can re-park it and restore it into
     /// `ModelState` on `Drop` — consuming the bundle on the error path would drop
     /// it and leave `m.state == None`, reintroducing the #462 cross-request
     /// state-bleed class this seam exists to prevent. This is the only piece of
     /// `Qwen35Bundle` field knowledge the loader's guard previously inlined; it
     /// lives here so the loader never names the bundle's fields.
-    pub fn from_bundle(bundle: Qwen35Bundle, path: &Path) -> Result<Self, (Qwen35Bundle, String)> {
+    pub fn from_bundle(bundle: Qwen35Bundle) -> Result<Self, (Qwen35Bundle, String)> {
         // Batch owners (fixed-lane staging or the per-request VMM store) are
         // outside the spec slot. Refuse WITHOUT loss rather than dropping
         // them here: a dropped store would leak its request VMM leases and
@@ -868,10 +891,6 @@ impl ModelSlot {
                 "ModelSlot::from_bundle: weight-host imported weights are not admitted to speculative decode".into(),
             ));
         }
-        let hfq = match HfqFile::open(path) {
-            Ok(h) => h,
-            Err(e) => return Err((bundle, format!("reopen model: {e}"))),
-        };
         let Qwen35Bundle {
             config,
             weights,
@@ -893,7 +912,7 @@ impl ModelSlot {
         let _ = pp_scratch_set;
         Ok(Self {
             name: String::from("target"),
-            hfq,
+            hfq: None,
             config,
             weights,
             kv_cache,
@@ -906,8 +925,8 @@ impl ModelSlot {
         })
     }
 
-    /// Disassemble the slot back into a [`Qwen35Bundle`] — the `HfqFile` mmap,
-    /// `name`, and `slot_config` drop here; the five live pieces return to the
+    /// Disassemble the slot back into a [`Qwen35Bundle`] — `hfq` (if any),
+    /// `name`, and `slot_config` drop here; the live pieces return to the
     /// bundle. The inverse of [`from_bundle`](Self::from_bundle); the loader's
     /// guard calls this on `Drop` to restore `ModelState`.
     pub fn into_bundle(self) -> Qwen35Bundle {
@@ -1031,7 +1050,7 @@ impl ModelSlot {
 
         Ok(Self {
             name,
-            hfq,
+            hfq: Some(hfq),
             config,
             weights,
             kv_cache,
@@ -1047,12 +1066,15 @@ impl ModelSlot {
     /// Load the tokenizer from this slot's HFQ metadata. Each slot technically
     /// carries its own tokenizer; callers should validate that two slots'
     /// tokenizers are compatible via `Tokenizer::is_compatible_with` before
-    /// sharing. Returns the underlying `TokenizerError` on failure so callers
-    /// can surface specific diagnostics (e.g. `MissingMergeResult` from a
-    /// truncated quantizer output) rather than a generic "no tokenizer"
-    /// message — see #203.
-    pub fn load_tokenizer(&self) -> Result<Tokenizer, TokenizerError> {
-        Tokenizer::from_hfq_metadata(&self.hfq.metadata_json)
+    /// sharing. The error carries the specific `TokenizerError` diagnostic (e.g.
+    /// `MissingMergeResult` from a truncated quantizer output) rather than a
+    /// generic "no tokenizer" message — see #203. A slot lent from a bundle
+    /// holds no file and refuses.
+    pub fn load_tokenizer(&self) -> Result<Tokenizer, String> {
+        let hfq = self.hfq.as_ref().ok_or(
+            "ModelSlot::load_tokenizer: a slot lent from a loaded bundle holds no model file",
+        )?;
+        Tokenizer::from_hfq_metadata(&hfq.metadata_json).map_err(|e| e.to_string())
     }
 
     /// Single-token forward pass. Writes logits into `self.scratch.logits`.
@@ -1285,6 +1307,15 @@ impl DnCbExtents {
 /// to match the source state's tensors. Allocate once per slot, reuse across
 /// all speculative cycles.
 ///
+/// Every backup buffer of every family and layer is a view of ONE device
+/// allocation ([`HipRuntime::alloc_packed`](hip_bridge::HipRuntime::alloc_packed),
+/// each sub-range on a 4 KiB boundary), so ROCr's 2 MiB rounding is paid once
+/// per snapshot instead of once per tensor (a 385 MiB snapshot of
+/// qwen3.8-27B occupied 530 MiB as ~400 separate allocations; it occupies
+/// 386 MiB packed). The views are `SlabView` buffers: every copy, bulk-table
+/// pointer and `exchange_buffers` handle swap works unchanged, and the
+/// allocation returns to HIP when its last view is freed.
+///
 /// Includes the default-on Q8 error-feedback residual (`s_ef_residual`) when
 pub struct DeltaNetSnapshot {
     s_matrix_bufs: Vec<DeviceBuffer>,
@@ -1302,8 +1333,8 @@ pub struct DeltaNetSnapshot {
     stream: GdnStreamImage,
     /// S1: persistent forward (live -> backup) descriptor table, device
     /// resident, built once at `new_for`. `None` unless the bulk route armed
-    /// (arch outside `bulk_arch`, kill switch, JIT failure, or bad alignment
-    /// all leave this `None` and every op uses the memcpy loops).
+    /// (arch outside `bulk_arch`, JIT failure, or bad alignment all leave this
+    /// `None` and every op uses the memcpy loops).
     bulk_fwd: Option<DeviceBuffer>,
     /// S1: persistent reverse (backup -> live) descriptor table. Same
     /// arming rule as `bulk_fwd`; both are always armed together.
@@ -1444,19 +1475,15 @@ impl DeltaNetSnapshot {
     /// S1 arch gate. gfx1100 (S1), exact gfx1201 (railgun E0 port) and exact
     /// gfx1151. The kernel is a pure byte copy with no arch-specific code
     /// (plain `float4` loads/stores, no intrinsics); the `_gfx1100` suffix on
-    /// its symbol is historical. `HIPFIRE_DN_SNAPSHOT_BULK_OFF=1` opts out on
-    /// all three.
+    /// its symbol is historical.
     fn bulk_arch(gpu: &Gpu) -> bool {
-        !gpu.flags.dn_snapshot_bulk_off
-            && (gpu.arch_caps.is_gfx1100()
-                || gpu.arch_caps.is_gfx1151()
-                || gpu.arch_caps.is_gfx1201())
+        gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151() || gpu.arch_caps.is_gfx1201()
     }
 
     /// S1: shared fast-path gate. Returns the table + count to launch, or
-    /// `None` when the call must use the memcpy loops (kill switch, arch,
-    /// disarmed tables, or stale fingerprint). `carry` selects every
-    /// descriptor; otherwise only the recurrent-family prefix.
+    /// `None` when the call must use the memcpy loops (arch, disarmed tables,
+    /// or stale fingerprint). `carry` selects every descriptor; otherwise only
+    /// the recurrent-family prefix.
     fn bulk_table(
         &self,
         state: &DeltaNetState,
@@ -1508,23 +1535,15 @@ impl DeltaNetSnapshot {
         }
     }
 
-    /// Allocate backup buffers matching `state`'s shapes (incl. EF residual).
-    /// A mid-way allocation failure frees the buffers already allocated.
+    /// Allocate backup buffers matching `state`'s shapes (incl. EF residual and
+    /// GDN carry) as views of one packed allocation ([`Self::backup_sizes`]).
+    /// The allocation is all-or-nothing, so a failure leaves nothing behind.
     pub fn new_for(gpu: &mut Gpu, state: &DeltaNetState) -> HipResult<Self> {
+        let sizes = Self::backup_sizes(state);
+        let mut views = gpu.hip.alloc_packed(&sizes, false)?.into_iter();
         let mut bufs: [Vec<DeviceBuffer>; 8] = Default::default();
-        for (i, src) in live_families(state).into_iter().enumerate() {
-            bufs[i].reserve_exact(src.len());
-            for t in src {
-                match gpu.hip.malloc(t.buf.size()) {
-                    Ok(b) => bufs[i].push(b),
-                    Err(e) => {
-                        for b in bufs.into_iter().flatten() {
-                            let _ = gpu.hip.free(b);
-                        }
-                        return Err(e);
-                    }
-                }
-            }
+        for (back, live) in bufs.iter_mut().zip(live_families(state)) {
+            back.extend(views.by_ref().take(live.len()));
         }
         let [s_matrix_bufs, s_scale_bufs, conv_state_bufs, s_ef_residual_bufs, c0, c1, c2, c3] =
             bufs;
@@ -1651,6 +1670,39 @@ impl DeltaNetSnapshot {
             .sum()
     }
 
+    /// Byte size of every backup buffer of a snapshot of `state`, in family
+    /// order ([`live_families`]) and layer order within a family: one entry
+    /// per live tensor, the size it has today. The packed allocation lays
+    /// these out back to back.
+    fn backup_sizes(state: &DeltaNetState) -> Vec<usize> {
+        live_families(state)
+            .iter()
+            .flat_map(|fam| fam.iter())
+            .map(|t| t.buf.size())
+            .collect()
+    }
+
+    /// Device memory a snapshot really occupies when its backup buffers have
+    /// `allocation_sizes`: [`Self::new_for`] packs them into one allocation
+    /// ([`hip_bridge::packed_layout`], 4 KiB-aligned back to back), which ROCr
+    /// rounds once ([`hip_bridge::device_alloc_charge`]). Before the packing, a
+    /// 386 MiB snapshot of the 27B occupied 530 MiB because its 3 MiB and
+    /// 2.5 MiB carry tensors took 4 MiB each (`vram-ledger/LEDGER.md` §2).
+    ///
+    /// This is the one place that knows how a snapshot sits in device
+    /// memory: the post-load fit's checkpoint charge ([`Self::device_charge_for`]),
+    /// `hipfire fit` and the load's capacity projection
+    /// (`footprint::dn_snapshot_device_charge`) all read it.
+    pub fn device_charge_of(allocation_sizes: impl IntoIterator<Item = usize>) -> u64 {
+        let sizes: Vec<usize> = allocation_sizes.into_iter().collect();
+        hip_bridge::device_alloc_charge(hip_bridge::packed_layout(&sizes).total) as u64
+    }
+
+    /// [`Self::device_charge_of`] for a snapshot of `state`.
+    pub fn device_charge_for(state: &DeltaNetState) -> u64 {
+        Self::device_charge_of(Self::backup_sizes(state))
+    }
+
     /// Number of EF residual backup buffers (0 when EF is off).
     #[inline]
     pub fn s_ef_len(&self) -> usize {
@@ -1659,7 +1711,7 @@ impl DeltaNetSnapshot {
 
     /// S1: armed descriptor count, or `None` when the snapshot rides the
     /// legacy memcpy loops. Diagnostics only (the launch-count gate proves
-    /// engagement); always `None` outside `bulk_arch` or under the kill switch.
+    /// engagement); always `None` outside `bulk_arch`.
     #[inline]
     pub fn bulk_n_items(&self) -> Option<u32> {
         self.bulk_fwd
@@ -1909,6 +1961,65 @@ impl DeltaNetSnapshot {
         backs.into_iter().zip(lives).take(if carry { 8 } else { 4 })
     }
 
+    /// Queue only the validated bulk save; false retains the synchronous fallback.
+    /// The caller must drain the active stream even when the launch returns an error.
+    ///
+    /// Same contract as [`Self::save_from`] minus the stream sync: refuses a
+    /// structural mismatch before launching, moves the carry only while the
+    /// stream is Open, and records the stream image at enqueue time. The
+    /// caller must not touch `state`'s stream between the enqueue and the drain.
+    fn enqueue_bulk_save(&mut self, state: &DeltaNetState, gpu: &mut Gpu) -> HipResult<bool> {
+        self.check_structure(state)?;
+        let carry = Self::carries(&state.stream.meta);
+        let Some((table, n)) = self.bulk_table(state, gpu, true, carry) else {
+            return Ok(false);
+        };
+        gpu.dflash_state_bulk_copy_gfx1100(table.as_ptr() as *const _, n)?;
+        self.capture_stream(state);
+        Ok(true)
+    }
+
+    /// Copy one DeltaNet layer's state (recurrent S, scales, conv, EF residual and its GDN stream
+    /// carry) into this snapshot with `meta` as that layer's stream cursor, ordered on the active
+    /// stream. A bank-pair prefill stages its bank boundary one layer at a time, between the two
+    /// banks' runs of that layer, while the forward's candidate cursors are still unpublished.
+    pub fn save_layer_from(
+        &mut self,
+        state: &DeltaNetState,
+        layer: usize,
+        meta: GdnStreamMeta,
+        gpu: &mut Gpu,
+    ) -> HipResult<()> {
+        self.check_structure(state)?;
+        if state.stream.lanes != 1 || layer >= self.stream.meta.len() {
+            return Err(HipError::new(
+                0,
+                "DeltaNet snapshot: per-layer staging needs a single-lane state",
+            ));
+        }
+        for (backs, lives) in self.back_families().into_iter().zip(live_families(state)) {
+            if let (Some(dst), Some(src)) = (backs.get(layer), lives.get(layer)) {
+                gpu.memcpy_dtod_at_auto(dst, 0, &src.buf, 0, src.buf.size().min(dst.size()))?;
+            }
+        }
+        self.stream.identity = state.stream.identity();
+        self.stream.meta[layer] = meta;
+        Ok(())
+    }
+
+    /// Copy every buffer and the stream image of `other` (a snapshot of the same state geometry)
+    /// into this one.
+    pub fn copy_from(&mut self, other: &DeltaNetSnapshot, gpu: &mut Gpu) -> HipResult<()> {
+        for (backs, srcs) in self.back_families().into_iter().zip(other.back_families()) {
+            for (d, s) in backs.iter().zip(srcs) {
+                // Active stream: ordered after the staged per-layer copies.
+                gpu.memcpy_dtod_at_auto(d, 0, s, 0, s.size().min(d.size()))?;
+            }
+        }
+        self.stream = other.stream.clone();
+        Ok(())
+    }
+
     /// Async copy live state → backup on `stream`.
     ///
     /// Caller owns cross-stream ordering. MTP trunk-spine uses this as an
@@ -1982,6 +2093,12 @@ impl DeltaNetSnapshot {
     /// orphans this device memory — the source of the per-reset GPU-memory leak
     /// that OOMs long-lived serves (a fresh `hipMalloc` per reset, never freed).
     /// Every site that drops a snapshot must route through here.
+    ///
+    /// The buffers are views of one allocation ([`Self::new_for`]): each is
+    /// released through `HipRuntime::free`, never pooled, and the allocation
+    /// returns to HIP with the last view (after [`Self::exchange_buffers`]
+    /// some of this snapshot's views may live in a state, and the state's
+    /// own free releases them).
     pub fn free_gpu(self, gpu: &mut Gpu) {
         for b in self
             .s_matrix_bufs
@@ -2149,15 +2266,14 @@ impl GdnTape {
         bytes
     }
 
-    /// DFlash replay tape: [`Self::new_for_config`] plus, when
-    /// `HIPFIRE_DN_SNAPSHOT_FLIP` is on, the D8 snapshot-source tables that
-    /// [`Self::replay_gdn_from_snapshot`] needs.
+    /// DFlash replay tape: [`Self::new_for_config`] plus the D8 snapshot-source
+    /// tables that [`Self::replay_gdn_from_snapshot`] needs.
     pub fn new_for_dflash(
         gpu: &mut Gpu,
         config: &qwen35::Qwen35Config,
         max_n: usize,
     ) -> HipResult<Self> {
-        Self::new_armed(gpu, config, max_n, gpu.flags.dn_snapshot_flip)
+        Self::new_armed(gpu, config, max_n, true)
     }
 
     fn new_armed(
@@ -2446,11 +2562,13 @@ impl GdnTape {
                 gpu.hip.device_synchronize()?;
             }
             let (pre, gdn) = self.replay_ml_rows(ml, weights, config, dn_state);
-            gpu.hip.memcpy_htod(
+            // Stream-ordered (not the null stream): a blocking null-stream copy here parks a
+            // packet beside the decode queue (see `Gpu::upload_stream_ordered`).
+            gpu.upload_stream_ordered(
                 &ml.pre_table,
                 rdna_compute::dflash_gdn_replay::table_bytes(&pre),
             )?;
-            gpu.hip.memcpy_htod(
+            gpu.upload_stream_ordered(
                 &ml.gdn_table,
                 rdna_compute::dflash_gdn_replay::table_bytes(&gdn),
             )?;
@@ -2480,10 +2598,10 @@ impl GdnTape {
         Ok(true)
     }
 
-    /// Railgun D8: whether [`Self::replay_gdn_from_snapshot`] can run —
-    /// `HIPFIRE_DN_SNAPSHOT_FLIP` not `0`, the two-launch replay admits this call,
-    /// and `snap` mirrors `dn_state` (one same-size backup per live tensor in
-    /// every family). Host-only; no allocation.
+    /// Railgun D8: whether [`Self::replay_gdn_from_snapshot`] can run — the
+    /// two-launch replay admits this call, and `snap` mirrors `dn_state` (one
+    /// same-size backup per live tensor in every family). Host-only; no
+    /// allocation.
     pub fn replay_from_snapshot_admits(
         &self,
         gpu: &Gpu,
@@ -2491,15 +2609,13 @@ impl GdnTape {
         snap: &DeltaNetSnapshot,
         n_steps: usize,
     ) -> bool {
-        gpu.flags.dn_snapshot_flip
-            && self.replay_ml_admits(gpu, dn_state, n_steps)
-            && snap.mirrors(dn_state)
+        self.replay_ml_admits(gpu, dn_state, n_steps) && snap.mirrors(dn_state)
     }
 
     /// Are this tape's D8 snapshot-source tables armed (`ml.from` exists)?
     /// [`Self::replay_from_snapshot_admits`] alone does not prove it: a
-    /// capture-only tape, or a DFlash tape built with
-    /// `HIPFIRE_DN_SNAPSHOT_FLIP=0`, has no `from` tables, and an admitted
+    /// capture-only tape, or a tape from [`Self::new_for_config`], has no
+    /// `from` tables, and an admitted
     /// snapshot-source replay on it is an error. The save-free CB verify
     /// (which commits through that replay) requires this before it exchanges
     /// any owner. Reads the existing `replay_ml` under its existing lock.
@@ -2602,11 +2718,11 @@ impl GdnTape {
                 // Unkeyed while its tables are rewritten: a failed upload never
                 // leaves a fingerprint over half-written tables.
                 from.slots.take(victim);
-                gpu.hip.memcpy_htod(
+                gpu.upload_stream_ordered(
                     &from.pre_tables[victim],
                     rdna_compute::dflash_gdn_replay::table_bytes(&pre),
                 )?;
-                gpu.hip.memcpy_htod(
+                gpu.upload_stream_ordered(
                     &from.gdn_tables[victim],
                     rdna_compute::dflash_gdn_replay::table_bytes(&gdn),
                 )?;
@@ -2777,29 +2893,25 @@ impl GdnTape {
             // 1-3 below launch-for-launch. q_raw/k_raw keep the old
             // in-place-norm postcondition (normed values), so step 4 and
             // every later consumer observe identical bytes.
-            let fused = if gpu.flags.gdn_pre_fuse_off {
-                false
-            } else {
-                gpu.dflash_gdn_pre_replay_gfx1100(
-                    &self.qkv_bufs[la_idx],
-                    conv_weight,
-                    &dn_state.conv_states[la_idx],
-                    &self.q_raw_scratch,
-                    &self.k_raw_scratch,
-                    &self.v_scratch,
-                    &self.q_scratch,
-                    &self.k_scratch,
-                    n_v_heads,
-                    n_key_heads,
-                    hd,
-                    k_dim,
-                    v_dim,
-                    self.qkv_dim,
-                    n_steps,
-                    1.0 / (hd as f32).sqrt(),
-                    config.norm_eps,
-                )?
-            };
+            let fused = gpu.dflash_gdn_pre_replay_gfx1100(
+                &self.qkv_bufs[la_idx],
+                conv_weight,
+                &dn_state.conv_states[la_idx],
+                &self.q_raw_scratch,
+                &self.k_raw_scratch,
+                &self.v_scratch,
+                &self.q_scratch,
+                &self.k_scratch,
+                n_v_heads,
+                n_key_heads,
+                hd,
+                k_dim,
+                v_dim,
+                self.qkv_dim,
+                n_steps,
+                1.0 / (hd as f32).sqrt(),
+                config.norm_eps,
+            )?;
             if !fused {
                 // 1. conv1d + SiLU + split — advances conv_state, writes
                 //    (q_raw, k_raw, v) into scratch.
@@ -2933,7 +3045,7 @@ struct GdnReplayMl {
     gdn_table: DeviceBuffer,
     fingerprint: Option<u64>,
     /// Railgun D8 snapshot-source tables; armed by
-    /// [`GdnTape::new_for_dflash`] when `HIPFIRE_DN_SNAPSHOT_FLIP` is on.
+    /// [`GdnTape::new_for_dflash`].
     from: Option<GdnReplayMlFrom>,
 }
 
@@ -3226,9 +3338,9 @@ pub struct VerifyScratch {
     /// constructor — `forward_prefill_batch` then falls back to allocating
     /// its own scratch.
     pub prefill_batch: Option<qwen35::PrefillBatchScratch>,
-    /// Reusable buffers of the singleton device sampled accept
-    /// (`HIPFIRE_DFLASH_DEVICE_ACCEPT`), grown on first sampled window. A
-    /// `Mutex` because the singleton step borrows `VerifyScratch` shared.
+    /// Reusable buffers of the singleton device sampled accept, grown on the
+    /// first sampled window. A `Mutex` because the singleton step borrows
+    /// `VerifyScratch` shared.
     pub device_accept: std::sync::Mutex<Option<DflashAcceptScratch>>,
     /// Reusable verbatim-lookup tail buffer of the singleton DFlash step
     /// (`spec_step_dflash`'s `lookup` seam), reserved at its 15-candidate
@@ -3396,19 +3508,15 @@ impl HiddenStateRingBuffer {
             .position(|&l| l == target_layer_idx)
     }
 
-    /// Copy `x` (shape `[hidden_dim]`) into the ring buffer slot for the given
-    /// extraction layer at the CURRENT head position. Call once per extracted
-    /// layer per forward pass, then `advance_head()` at the end of the forward
-    /// to move to the next slot.
-    pub fn write_at_head(&self, gpu: &mut Gpu, extract_idx: usize, x: &GpuTensor) -> HipResult<()> {
-        let offset = self.head * self.hidden_dim * 4;
-        gpu.hip.memcpy_dtod_at(
-            &self.layer_bufs[extract_idx].buf,
-            offset,
-            &x.buf,
-            0,
-            self.hidden_dim * 4,
-        )
+    /// This ring's own fixed-offset staging as a forward's hidden destination:
+    /// one row per extraction layer at offset zero, committed afterwards with
+    /// [`Self::commit_staging_to_ring`].
+    pub(crate) fn staging_stage(&self) -> HiddenStage<'_> {
+        HiddenStage::Rows {
+            extract_layers: &self.extract_layers,
+            rows: &self.staging_bufs,
+            hidden_dim: self.hidden_dim,
+        }
     }
 
     /// Advance the write head. Call once per forward pass, AFTER all layer
@@ -3496,29 +3604,12 @@ impl HiddenStateRingBuffer {
             n,
             self.max_batch
         );
-        let row_bytes = self.hidden_dim * 4;
-        let bytes = n * row_bytes;
-        // The software Redline recorder retains typed kernel launches, not HIP
-        // memcpy commands. During recording, express this byte-identical F32
-        // copy as a blob-backed kernel so recorded-HIP and PM4 refresh staging
-        // on every replay instead of committing stale rows to the hidden ring.
-        // HipGraph capture keeps the native async memcpy node below.
-        if gpu.replay.is_recording() {
-            return gpu.copy_f32_buffer(&self.staging_bufs[extract_idx], src, n * self.hidden_dim);
-        }
-        if let Some(stream) = gpu.active_stream.as_ref() {
-            gpu.hip.memcpy_dtod_async_at(
-                &self.staging_bufs[extract_idx].buf,
-                0,
-                &src.buf,
-                0,
-                bytes,
-                stream,
-            )
-        } else {
-            gpu.hip
-                .memcpy_dtod_at(&self.staging_bufs[extract_idx].buf, 0, &src.buf, 0, bytes)
-        }
+        write_staging_rows(
+            gpu,
+            &self.staging_bufs[extract_idx],
+            src,
+            n * self.hidden_dim,
+        )
     }
 
     /// Scatter staging buffers into `layer_bufs` at the current head, handling
@@ -3543,6 +3634,20 @@ impl HiddenStateRingBuffer {
         // Head/written advance only after successful enqueue, preserving the
         // existing stream synchronization boundary above.
         let delta = self.commit_delta(n);
+        self.apply_commit_delta(delta);
+        Ok(())
+    }
+
+    /// [`Self::commit_staging_to_ring`] for one row per extraction layer staged
+    /// outside this ring (the load's [`ArHiddenStaging`]): the same stream
+    /// synchronization, the same scatter at the current head, and the head
+    /// advanced once.
+    fn commit_row_to_ring(&mut self, gpu: &mut Gpu, rows: &[GpuTensor]) -> HipResult<()> {
+        if let Some(stream) = gpu.active_stream.as_ref() {
+            gpu.hip.stream_synchronize(stream)?;
+        }
+        self.emit_commit_rows(gpu, rows, 1)?;
+        let delta = self.commit_delta(1);
         self.apply_commit_delta(delta);
         Ok(())
     }
@@ -3589,10 +3694,17 @@ impl HiddenStateRingBuffer {
             n,
             self.max_batch
         );
+        self.emit_commit_rows(gpu, &self.staging_bufs, n)
+    }
+
+    /// The scatter of [`Self::emit_commit_staging`] from `staging` (one buffer
+    /// per extraction layer, at least `n` rows each) into the ring at the
+    /// current head.
+    fn emit_commit_rows(&self, gpu: &mut Gpu, staging: &[GpuTensor], n: usize) -> HipResult<bool> {
+        debug_assert_eq!(staging.len(), self.layer_bufs.len());
         let row_bytes = self.hidden_dim * 4;
         let head = self.head;
         let max_pos = self.max_positions;
-
         // S2 launch fusion: pure-copy commit5 kernel (exact gfx1100/gfx1151/gfx1201). Copies
         // staging[ext][r, :] -> layer_bufs[ext][(head + r) % max_pos, :] for
         // all five extracts in one launch (bit-identical: one writer per
@@ -3602,14 +3714,14 @@ impl HiddenStateRingBuffer {
         // (non-admitted arch, kill switch, capture/recording, non-5-extract or
         // non-F32 shapes, n > max_pos) falls through to today's loop.
         if gpu.dflash_hidden_commit5_applicable(
-            &self.staging_bufs,
+            staging,
             &self.layer_bufs,
             n,
             self.hidden_dim,
             max_pos,
         ) {
             gpu.dflash_hidden_commit5_launch(
-                &self.staging_bufs,
+                staging,
                 &self.layer_bufs,
                 head,
                 n,
@@ -3624,7 +3736,7 @@ impl HiddenStateRingBuffer {
                 gpu.hip.memcpy_dtod_at(
                     &self.layer_bufs[ei].buf,
                     head * row_bytes,
-                    &self.staging_bufs[ei].buf,
+                    &staging[ei].buf,
                     0,
                     n * row_bytes,
                 )?;
@@ -3633,14 +3745,14 @@ impl HiddenStateRingBuffer {
                 gpu.hip.memcpy_dtod_at(
                     &self.layer_bufs[ei].buf,
                     head * row_bytes,
-                    &self.staging_bufs[ei].buf,
+                    &staging[ei].buf,
                     0,
                     first * row_bytes,
                 )?;
                 gpu.hip.memcpy_dtod_at(
                     &self.layer_bufs[ei].buf,
                     0,
-                    &self.staging_bufs[ei].buf,
+                    &staging[ei].buf,
                     first * row_bytes,
                     (n - first) * row_bytes,
                 )?;
@@ -3682,16 +3794,27 @@ impl HiddenStateRingBuffer {
         if !self.writes_direct(gpu, n) {
             return self.write_rows_to_staging(gpu, extract_idx, src, n);
         }
-        assert!(
-            n <= self.max_positions,
-            "write_chunk_rows: n {} > ring max_positions {}",
-            n,
-            self.max_positions
-        );
-        let first = n.min(self.max_positions - self.head);
-        self.copy_rows_into_ring(gpu, extract_idx, self.head, src, 0, first)?;
-        if first < n {
-            self.copy_rows_into_ring(gpu, extract_idx, 0, src, first, n - first)?;
+        self.write_rows_at(gpu, extract_idx, 0, src, n)
+    }
+
+    /// Direct ring write of `n` rows of `src` at slots `head + offset..`, wrapping; `head` does
+    /// not move. A forward that writes several consecutive row blocks (the 27B NPU pair's two
+    /// banks) places block `i` at the sum of the earlier blocks' rows, then calls
+    /// [`finish_prefill_chunk`](Self::finish_prefill_chunk) once with the total. Rows past the
+    /// ring's capacity land exactly where a row-by-row wrap leaves them: only the last
+    /// `max_positions` rows are copied (a windowed draft's ring keeps the last W positions).
+    pub fn write_rows_at(
+        &self,
+        gpu: &mut Gpu,
+        extract_idx: usize,
+        offset: usize,
+        src: &GpuTensor,
+        n: usize,
+    ) -> HipResult<()> {
+        for (dst, src_row, rows) in ring_write_spans(self.max_positions, self.head, offset, n) {
+            if rows > 0 {
+                self.copy_rows_into_ring(gpu, extract_idx, dst, src, src_row, rows)?;
+            }
         }
         Ok(())
     }
@@ -3749,6 +3872,249 @@ impl HiddenStateRingBuffer {
     pub fn reset(&mut self) {
         self.head = 0;
         self.written = 0;
+    }
+}
+
+/// Copy `elems` F32 values from `src` into `dst` at offset zero: the one
+/// recording-aware staging write every fixed-offset hidden stage uses (the
+/// verify ring's [`HiddenStateRingBuffer::write_rows_to_staging`] and the
+/// single-token forward's [`HiddenStage::Rows`]).
+///
+/// The software Redline recorder retains typed kernel launches, not HIP memcpy
+/// commands. During recording this byte-identical copy is the blob-backed
+/// `copy_f32_buffer` kernel, so recorded-HIP and PM4 refresh the staged rows on
+/// every replay instead of committing stale rows to the hidden ring. A HipGraph
+/// capture keeps the native async memcpy node; eager is a plain D2D copy.
+pub(crate) fn write_staging_rows(
+    gpu: &mut Gpu,
+    dst: &GpuTensor,
+    src: &GpuTensor,
+    elems: usize,
+) -> HipResult<()> {
+    if gpu.replay.is_recording() {
+        return gpu.copy_f32_buffer(dst, src, elems);
+    }
+    let bytes = elems * 4;
+    if let Some(stream) = gpu.active_stream.as_ref() {
+        gpu.hip
+            .memcpy_dtod_async_at(&dst.buf, 0, &src.buf, 0, bytes, stream)
+    } else {
+        gpu.hip.memcpy_dtod_at(&dst.buf, 0, &src.buf, 0, bytes)
+    }
+}
+
+/// Where a single-token target forward writes each extraction layer's
+/// post-layer hidden row.
+#[derive(Clone, Copy)]
+pub(crate) enum HiddenStage<'a> {
+    /// Row `i` of `rows` (offset zero) for `extract_layers[i]`. The rows sit at
+    /// fixed addresses, so a captured or recorded forward bakes no ring head;
+    /// the owner commits them to its ring after the forward returns.
+    Rows {
+        extract_layers: &'a [usize],
+        rows: &'a [GpuTensor],
+        hidden_dim: usize,
+    },
+    /// Straight into the ring at its current head
+    /// ([`HiddenStateRingBuffer::write_rows_at_head`]); the owner advances the
+    /// head once after the forward. Eager only: the copy offsets bake the
+    /// head, so a captured or recorded forward must use [`Self::Rows`]. Needs no
+    /// commit, hence no stream synchronization after the forward.
+    RingHead(&'a HiddenStateRingBuffer),
+}
+
+impl HiddenStage<'_> {
+    /// Write `x` as `layer_idx`'s row when `layer_idx` is an extraction layer.
+    pub(crate) fn write_layer(
+        &self,
+        gpu: &mut Gpu,
+        layer_idx: usize,
+        x: &GpuTensor,
+    ) -> HipResult<()> {
+        match *self {
+            Self::Rows {
+                extract_layers,
+                rows,
+                hidden_dim,
+            } => match extract_layers.iter().position(|&l| l == layer_idx) {
+                Some(slot) => write_staging_rows(gpu, &rows[slot], x, hidden_dim),
+                None => Ok(()),
+            },
+            Self::RingHead(ring) => match ring.extract_slot(layer_idx) {
+                Some(slot) => ring.write_rows_at_head(gpu, slot, x, 1),
+                None => Ok(()),
+            },
+        }
+    }
+}
+
+/// The AR hidden staging of a load with a DFlash drafter: one stable F32 row
+/// per draft extraction layer, owned by [`Qwen35Scratch`] for the load's
+/// lifetime and never moved.
+///
+/// It is installed once, when the DFlash sidecar is resolved at load, so every
+/// eligible single-token AR forward of that load runs the same staged variant
+/// of [`qwen35::forward_scratch`] (plain-AR requests and spec-retired tokens
+/// alike) and one retained tape or AR HipGraph serves both. Plain AR ignores the
+/// staged rows; [`crate::dflash_spec::DflashSpeculator`]'s AR step commits them
+/// to its hidden ring ([`Self::commit_to_ring`]) after the forward returns, so
+/// the drafter's context stays whole. The rows are never a borrow of the
+/// speculator's ring or `DflashState` (those move to VMM lanes and back).
+pub struct ArHiddenStaging {
+    extract_layers: Vec<usize>,
+    rows: Vec<GpuTensor>,
+    hidden_dim: usize,
+    /// The retained-tape route identity of this variant (layers and row
+    /// bases), built once here so the per-token check formats nothing.
+    identity: String,
+}
+
+impl ArHiddenStaging {
+    /// Allocate one `[hidden_dim]` F32 row per extraction layer.
+    pub fn new(gpu: &mut Gpu, extract_layers: &[usize], hidden_dim: usize) -> HipResult<Self> {
+        let mut rows = Vec::with_capacity(extract_layers.len());
+        for _ in extract_layers {
+            match gpu.alloc_tensor(&[hidden_dim], DType::F32) {
+                Ok(row) => rows.push(row),
+                Err(error) => {
+                    for row in rows {
+                        let _ = gpu.free_tensor(row);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let identity = ar_hidden_staging_identity(
+            extract_layers,
+            hidden_dim,
+            rows.iter().map(|row| row.buf.as_ptr() as u64),
+        );
+        Ok(Self {
+            extract_layers: extract_layers.to_vec(),
+            rows,
+            hidden_dim,
+            identity,
+        })
+    }
+
+    pub(crate) fn stage(&self) -> HiddenStage<'_> {
+        HiddenStage::Rows {
+            extract_layers: &self.extract_layers,
+            rows: &self.rows,
+            hidden_dim: self.hidden_dim,
+        }
+    }
+
+    pub fn extract_layers(&self) -> &[usize] {
+        &self.extract_layers
+    }
+
+    pub fn rows(&self) -> &[GpuTensor] {
+        &self.rows
+    }
+
+    /// The retained-tape route identity of this staged variant.
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// Commit the rows the last forward staged to `ring` at its head and
+    /// advance the head once. Outside any capture or tape: after a HipGraph
+    /// launch the active stream is synchronized first, and a PM4 replay has
+    /// already completed (checked) when the forward returns. A ring whose
+    /// extraction layers differ from this staging is refused.
+    pub fn commit_to_ring(&self, gpu: &mut Gpu, ring: &mut HiddenStateRingBuffer) -> HipResult<()> {
+        if ring.extract_layers != self.extract_layers || ring.hidden_dim != self.hidden_dim {
+            return Err(HipError::new(
+                0,
+                "ArHiddenStaging::commit_to_ring: the ring's extraction layers or width differ \
+                 from the load's AR hidden staging",
+            ));
+        }
+        ring.commit_row_to_ring(gpu, &self.rows)
+    }
+
+    pub fn free_gpu(self, gpu: &mut Gpu) -> HipResult<()> {
+        let mut first = Ok(());
+        for row in self.rows {
+            let freed = gpu.free_tensor(row);
+            if first.is_ok() {
+                first = freed;
+            }
+        }
+        first
+    }
+}
+
+/// Route identity of an AR hidden-staging variant: its extraction layers, row
+/// width and row bases. A retained tape latches it while recording; a replay
+/// whose live variant differs is refused (`forward_scratch`).
+fn ar_hidden_staging_identity(
+    extract_layers: &[usize],
+    hidden_dim: usize,
+    bases: impl Iterator<Item = u64>,
+) -> String {
+    use std::fmt::Write;
+    let mut identity = format!("ar-hidden-staging layers={extract_layers:?} row_f32={hidden_dim}");
+    for (i, base) in bases.enumerate() {
+        let _ = write!(
+            identity,
+            "{}{base:#x}",
+            if i == 0 { " bases=" } else { "," }
+        );
+    }
+    identity
+}
+
+/// Copies `(dst slot, src row, rows)` that place `n` rows written at ring slot `head + offset`
+/// into a ring of `max` slots exactly as a row-by-row wrap would: only the last `max` rows of the
+/// block land, the second span is the wrapped tail (0 rows when none).
+fn ring_write_spans(
+    max: usize,
+    head: usize,
+    offset: usize,
+    n: usize,
+) -> [(usize, usize, usize); 2] {
+    let skip = n.saturating_sub(max);
+    let rows = n - skip;
+    let start = (head + offset + skip) % max;
+    let first = rows.min(max - start);
+    [(start, skip, first), (0, skip + first, rows - first)]
+}
+
+#[cfg(test)]
+mod ring_write_tests {
+    use super::ring_write_spans;
+
+    /// The 27B NPU pair's two banks (`offset` = bank A rows) against a row-by-row wrap.
+    #[test]
+    fn bank_writes_equal_a_row_by_row_wrap() {
+        for max in [2048usize, 65536] {
+            for head in [0usize, 37, 2047] {
+                for (a, b) in [
+                    (8192usize, 8192usize),
+                    (8192, 1076),
+                    (8192, 512),
+                    (8192, 2955),
+                    (100, 7),
+                ] {
+                    let mut want = vec![None; max];
+                    for row in 0..a + b {
+                        want[(head + row) % max] = Some(row);
+                    }
+                    let mut got = vec![None; max];
+                    for (offset, n) in [(0, a), (a, b)] {
+                        for (dst, src, rows) in ring_write_spans(max, head % max, offset, n) {
+                            assert!(dst + rows <= max, "span past the ring");
+                            for i in 0..rows {
+                                got[dst + i] = Some(offset + src + i);
+                            }
+                        }
+                    }
+                    assert_eq!(got, want, "max {max} head {head} banks {a}+{b}");
+                }
+            }
+        }
     }
 }
 
@@ -4057,19 +4423,14 @@ pub struct DflashSampledDraft {
 
 impl DflashSampledDraft {
     /// Reserve a request's maximum window without changing the selector law.
-    /// Sparse mode reserves only the top-K supports; dense rows (cactus or
-    /// `HIPFIRE_DFLASH_SPARSE_TARGET=0`) are allocated on first use.
-    pub fn new(b: usize, vocab: usize) -> Self {
+    /// Sparse mode reserves only the top-K supports; dense rows (cactus) are
+    /// allocated on first use.
+    pub fn new(b: usize) -> Self {
         let rows = b.saturating_sub(1);
-        let dense_q = if *DFLASH_SPARSE_TARGET_ON {
-            Vec::new()
-        } else {
-            (0..rows).map(|_| Vec::with_capacity(vocab)).collect()
-        };
         Self {
             block: Vec::with_capacity(b),
             selected_q: Vec::with_capacity(rows),
-            dense_q,
+            dense_q: Vec::new(),
             sparse_q: SparseQRows::with_capacity(rows, 64),
             sparse: false,
             proposal: None,
@@ -4094,20 +4455,13 @@ pub const DFLASH_SPARSE_CAP: usize = 256;
 /// `dense_slot` marker: the row is held sparse.
 const SPARSE_NONE: u32 = u32::MAX;
 
-/// `HIPFIRE_DFLASH_SPARSE_TARGET=0` (developer kill switch): download the
-/// full `[rows * vocab]` target probabilities and keep selector q dense.
-/// Default on. Read through [`dflash_sparse_target_enabled`].
-static DFLASH_SPARSE_TARGET_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_DFLASH_SPARSE_TARGET").map_or(true, |v| v.trim() != "0")
-});
-
 /// The one switch of the sparse sampled-DFlash representation, shared by the
 /// singleton route and the continuous-batching lanes (target rows AND selector
-/// q): the kill switch is on and CACTUS is off. CACTUS rewrites the whole dense
-/// target row (`scale * v` everywhere) and so stays on the dense arithmetic.
+/// q): on unless CACTUS is set. CACTUS rewrites the whole dense target row
+/// (`scale * v` everywhere) and so stays on the dense arithmetic.
 #[doc(hidden)]
 pub fn dflash_sparse_target_enabled(cfg: &DflashSampleCfg) -> bool {
-    *DFLASH_SPARSE_TARGET_ON && !(cfg.cactus_delta > 0.0)
+    !(cfg.cactus_delta > 0.0)
 }
 
 /// One verify row of [`FastTargetRows`].
@@ -4531,36 +4885,20 @@ fn dflash_target_rows_core(
     Ok(())
 }
 
-/// `HIPFIRE_DFLASH_DEVICE_ACCEPT=0` (developer kill switch): decide the
-/// singleton sampled window on the host again (the FAST_SAMPLE target rows come
-/// back as sparse/dense host rows and the host accept loop runs). Default on.
-static DFLASH_DEVICE_ACCEPT_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_DFLASH_DEVICE_ACCEPT").map_or(true, |v| v.trim() != "0")
-});
-
-/// The kill switch of the device sampled accept ([`dflash_sampled_accept_device`]).
-/// The kernel is the certified builder module (gfx1201 only, no hipcc production
-/// fallback), so callers also require `Gpu::dflash_device_accept_supported()`.
-#[doc(hidden)]
-pub fn dflash_device_accept_enabled() -> bool {
-    *DFLASH_DEVICE_ACCEPT_ON
-}
-
 /// Whether a sampled window is decided by [`dflash_sampled_accept_device`]:
-/// the switch is on, CACTUS is off (it rewrites the whole dense target row and
-/// keeps the host arithmetic), the selector q is the sparse representation
-/// (`HIPFIRE_DFLASH_SPARSE_TARGET=0` keeps dense q and the host loop) and the
-/// receipt covers the `block.len() - 1` proposed rows. Repeat / n-gram
-/// penalties never reach the sampled arm (they are greedy-only host paths).
+/// CACTUS is off (it rewrites the whole dense target row and keeps the host
+/// arithmetic), the selector q is the sparse representation and the receipt
+/// covers the `block.len() - 1` proposed rows. Repeat / n-gram penalties never
+/// reach the sampled arm (they are greedy-only host paths). The kernel is the
+/// certified builder module (gfx1201 only, no hipcc production fallback), so
+/// callers also require `Gpu::dflash_device_accept_supported()`.
 #[doc(hidden)]
 pub fn dflash_device_accept_eligible(
-    enabled: bool,
     cfg: &DflashSampleCfg,
     q: &DflashSampledDraft,
     block_len: usize,
 ) -> bool {
-    enabled
-        && !(cfg.cactus_delta > 0.0)
+    !(cfg.cactus_delta > 0.0)
         && q.sparse
         && block_len >= 2
         && q.selected_q.len() == block_len - 1
@@ -4594,7 +4932,7 @@ pub fn dflash_sampled_accept_device(
     scratch: &mut Option<DflashAcceptScratch>,
 ) -> HipResult<SampledWindowDecision> {
     let b = block.len();
-    if !dflash_device_accept_eligible(true, &cfg, q, b) {
+    if !dflash_device_accept_eligible(&cfg, q, b) {
         return Err(HipError::new(
             0,
             "device sampled accept: ineligible window (cactus / dense q / receipt shape)",
@@ -5800,8 +6138,8 @@ pub fn dflash_greedy_accept_commit_parts(
 ///
 /// Fallback: when the batched path is ineligible (non-MQ weights,
 /// non-Q8/asym KV cache, N < MIN_BATCH), `forward_prefill_batch` routes
-/// to the per-token loop using `forward_scratch_with_hidden`, so hidden
-/// extraction still works.
+/// to the per-token loop, which stages each row's hidden rows in the ring's
+/// staging and commits them, so hidden extraction still works.
 pub fn verify_dflash_block(
     gpu: &mut Gpu,
     target: &mut ModelSlot,
@@ -5993,11 +6331,10 @@ pub(crate) fn dflash_verify_hip_graph_route_ok(
     );
     // See `dflash_verify_graph_env_eligible`: exact gfx1100 MQ*V2 / MQ4G256 and
     // exact gfx1201 MQ4G256 are default-off for HipGraph only.
-    let verify_graph_env = hipfire_config::developer_var("HIPFIRE_VERIFY_GRAPH").ok();
     dflash_verify_graph_env_eligible(
         gpu.arch.as_str(),
         target.weights.output.gpu_dtype,
-        verify_graph_env.as_deref(),
+        gpu.flags.verify_graph,
     ) && matches!(
             target.weights.embd_format,
             hipfire_runtime::llama::EmbeddingFormat::HFQ4G256
@@ -6504,36 +6841,6 @@ struct RetainedCtx<'a> {
     selected: DflashVerifyRoute,
 }
 
-/// Why a recording capture stopped short.
-///
-/// The distinction is the whole safety argument: `Forward` means the model body
-/// itself failed and there is no valid result for this cycle, while the other
-/// three happen after a synchronized successful body and therefore only cost us
-/// the route.
-enum CaptureFailure {
-    Forward(hip_bridge::HipError),
-    Record(String),
-    Contract(String),
-    Prepare(String),
-}
-
-/// How far a successful recording window got.
-///
-/// The first recording only calibrates: a prepared route may retain a scalar
-/// kernarg solely when a second recording at a different position proves the
-/// scalar tracks the position.
-enum CaptureStep {
-    Calibrated(rdna_compute::replay::RecordedKernargSnapshot),
-    Ready {
-        identity: rdna_compute::replay::PreparedReplayIdentity,
-        position_bindings: usize,
-    },
-}
-
-fn retained_hip_error(reason: &str) -> hip_bridge::HipError {
-    hip_bridge::HipError::new(0, reason)
-}
-
 /// Fingerprint every shape, dtype, extraction id, and captured allocation base
 /// the retained tape depends on. Bases and shapes only — never buffer contents,
 /// which change every cycle by design.
@@ -6658,8 +6965,8 @@ fn dflash_direct_verify_forward(
     )
 }
 
-/// Execute one retained-route verify window and report the outcome to the
-/// route state machine.
+/// Execute one retained-route verify window through the shared route owner
+/// ([`DflashVerifyPm4::run_window`]).
 ///
 /// Host token/position upload happens here, before any recording, and never
 /// enters the indirect buffer. lm-head, argmax, accept, and the staging commit
@@ -6672,7 +6979,7 @@ fn run_retained_verify_forward(
     start_pos: usize,
     hidden_rb: &mut HiddenStateRingBuffer,
     final_hidden: &GpuTensor,
-    gdn_tape: Option<&mut GdnTape>,
+    mut gdn_tape: Option<&mut GdnTape>,
     verify_scratch: &VerifyScratch,
     ctx: &mut RetainedCtx<'_>,
     fusion: qwen35::DflashFusionCtx,
@@ -6685,189 +6992,25 @@ fn run_retained_verify_forward(
         gpu.active_stream = Some(gpu.hip.stream_create()?);
     }
 
-    match ctx.selected {
-        DflashVerifyRoute::HipAuto => Err(retained_hip_error(
-            "run_retained_verify_forward called for a HipAuto window",
-        )),
-        DflashVerifyRoute::PrimeDirect => {
-            let result = dflash_direct_verify_forward(
-                gpu,
-                target,
-                draft_tokens,
-                start_pos,
-                hidden_rb,
-                final_hidden,
-                gdn_tape,
-                pbs,
-                fusion,
-            );
-            if result.is_ok() {
-                ctx.state.note_prime_success(ctx.binding.clone());
-            }
-            result
-        }
-        DflashVerifyRoute::CaptureRecord => {
-            let max_position = ctx.binding.max_position;
-            swap_retained_controller(gpu, ctx.state)?;
-            let began = gpu.replay.begin_capture();
-            if let Err(reason) = began {
-                // Nothing was recorded and nothing ran: restore the ordinary
-                // controller and produce this cycle's result on direct HIP.
-                swap_retained_controller(gpu, ctx.state)?;
-                ctx.state
-                    .poison(format!("DFlash retained begin capture: {reason}"));
-                return dflash_direct_verify_forward(
-                    gpu,
-                    target,
-                    draft_tokens,
-                    start_pos,
-                    hidden_rb,
-                    final_hidden,
-                    gdn_tape,
-                    pbs,
-                    fusion,
-                );
-            }
-            // A prepared route may only retain a kernarg scalar that provably
-            // tracks the decode position, and one recording cannot prove that.
-            // The first eligible window records a calibration tape; the next one
-            // at a different position differences against it.
-            let earlier = ctx
-                .state
-                .calibration()
-                .map(|(snapshot, at)| (snapshot.clone(), at));
-            let outcome = (|| -> Result<CaptureStep, CaptureFailure> {
-                dflash_direct_verify_forward(
-                    gpu,
-                    target,
-                    draft_tokens,
-                    start_pos,
-                    hidden_rb,
-                    final_hidden,
-                    gdn_tape,
-                    pbs,
-                    fusion,
-                )
-                .map_err(CaptureFailure::Forward)?;
-                gpu.hip
-                    .device_synchronize()
-                    .map_err(CaptureFailure::Forward)?;
-                gpu.replay.finish_capture().map_err(|reason| {
-                    CaptureFailure::Record(format!("finish capture: {reason}"))
-                })?;
-                let Some((earlier_snapshot, earlier_position)) = earlier else {
-                    return Ok(CaptureStep::Calibrated(
-                        gpu.replay.snapshot_recorded_kernargs(),
-                    ));
-                };
-                if start_pos <= earlier_position {
-                    // Differencing needs a strictly later position; keep the
-                    // fresher recording and wait for generation to advance.
-                    return Ok(CaptureStep::Calibrated(
-                        gpu.replay.snapshot_recorded_kernargs(),
-                    ));
-                }
-                let position_bindings = gpu
-                    .replay
-                    .synthesize_position_bindings(&earlier_snapshot, earlier_position, start_pos)
-                    .map_err(|reason| {
-                        CaptureFailure::Contract(format!("position binding synthesis: {reason}"))
-                    })?;
-                let launches = gpu.replay.recorded_launches().len();
-                gpu.replay
-                    .probe_aql_contracts(gpu.device_id as usize)
-                    .map_err(|reason| {
-                        CaptureFailure::Contract(format!("AQL contract probe: {reason}"))
-                    })?;
-                gpu.replay.set_prepared_max_position(max_position);
-                gpu.replay
-                    .prepare_pm4_prefix_calibrated(gpu.device_id as usize, launches)
-                    .map_err(|reason| CaptureFailure::Prepare(format!("PM4 prepare: {reason}")))?;
-                gpu.replay
-                    .prepared_route_identity()
-                    .map(|identity| CaptureStep::Ready {
-                        identity,
-                        position_bindings,
-                    })
-                    .ok_or_else(|| {
-                        CaptureFailure::Prepare(
-                            "prepared PM4 route reported no identity".to_string(),
-                        )
-                    })
-            })();
-            swap_retained_controller(gpu, ctx.state)?;
-            match outcome {
-                Ok(CaptureStep::Calibrated(snapshot)) => {
-                    ctx.state.note_calibration_capture(snapshot, start_pos);
-                    Ok(())
-                }
-                Ok(CaptureStep::Ready {
-                    identity,
-                    position_bindings,
-                }) => {
-                    ctx.state.note_capture();
-                    ctx.state.note_position_bindings(position_bindings);
-                    ctx.state.note_ready(ctx.binding.clone(), identity);
-                    Ok(())
-                }
-                Err(CaptureFailure::Forward(error)) => {
-                    // The body failed mid-capture: KV/DeltaNet/staging may be
-                    // half-written, so there is nothing to salvage here.
-                    ctx.state
-                        .poison(format!("DFlash retained capture body failed: {error:?}"));
-                    Err(error)
-                }
-                Err(CaptureFailure::Record(reason)) => {
-                    ctx.state.poison(reason);
-                    Ok(())
-                }
-                Err(CaptureFailure::Contract(reason)) => {
-                    ctx.state.note_capture();
-                    ctx.state.note_contract_failure(reason);
-                    Ok(())
-                }
-                Err(CaptureFailure::Prepare(reason)) => {
-                    ctx.state.note_capture();
-                    ctx.state.note_prepare_failure(reason);
-                    Ok(())
-                }
-            }
-        }
-        DflashVerifyRoute::Pm4 => {
-            swap_retained_controller(gpu, ctx.state)?;
-            let replayed = unsafe { gpu.replay.replay_pm4_checked(start_pos) };
-            swap_retained_controller(gpu, ctx.state)?;
-            match replayed {
-                Ok(_) => {
-                    ctx.state.note_replay_success(start_pos);
-                    Ok(())
-                }
-                Err(failure) => {
-                    let quiescence = failure.quiescence;
-                    ctx.state
-                        .note_replay_failure(start_pos, quiescence, failure.error.clone());
-                    Err(retained_hip_error(&format!(
-                        "DFlash retained PM4 replay failed at position {start_pos} \
-                         (quiescence {quiescence:?}): {}",
-                        failure.error
-                    )))
-                }
-            }
-        }
+    let body = |gpu: &mut Gpu| {
+        dflash_direct_verify_forward(
+            gpu,
+            target,
+            draft_tokens,
+            start_pos,
+            hidden_rb,
+            final_hidden,
+            gdn_tape.as_deref_mut(),
+            pbs,
+            fusion,
+        )
+    };
+    // SAFETY: `binding` fingerprints every allocation the tape names, the
+    // target and scratch stay borrowed for the window, and the inputs are staged above.
+    unsafe {
+        ctx.state
+            .run_window(gpu, ctx.selected, &ctx.binding, start_pos, body)
     }
-}
-
-/// Swap the dedicated retained controller in or out of `gpu.replay`.
-///
-/// The ordinary-AR controller must never record or replay the DFlash tape, and
-/// the DFlash controller must never own the AR route, so the swap is always
-/// paired around exactly the recorded or replayed body.
-fn swap_retained_controller(gpu: &mut Gpu, state: &mut DflashVerifyPm4) -> HipResult<()> {
-    let controller = state.controller_mut().ok_or_else(|| {
-        retained_hip_error("retained DFlash verify route has no dedicated controller")
-    })?;
-    std::mem::swap(&mut gpu.replay, controller);
-    Ok(())
 }
 
 /// Retained-route entry point for the fixed B=16 DFlash2 chain verify.
@@ -6937,10 +7080,7 @@ pub fn scatter_hidden_prefill_to_interleaved(
     n_rows: usize,
     dst_modulus: usize,
 ) -> HipResult<()> {
-    static FAST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_bool("HIPFIRE_DFLASH_PREFILL_SCATTER_FAST", true)
-    });
-    if !*FAST {
+    if !gpu.flags.dflash_prefill_scatter_fast {
         return scatter_hidden_block_to_interleaved(
             gpu,
             hidden_rb,
@@ -7219,8 +7359,7 @@ pub fn download_hidden_block(
 /// caller runs the legacy per-token loop. Route: Q8_0 target embedding,
 /// `1 <= b <= max_block_size`, and either exact gfx1100 with
 /// `HIPFIRE_DRAFT_COLLAPSE_OFF` unset or the gfx1201 batched noise lookup
-/// ([`noise_embed_batch_admitted`], kill switch
-/// `HIPFIRE_DRAFT_NOISE_EMBED_BATCH=0`) that the lane-batched draft already
+/// ([`noise_embed_batch_admitted`]) that the lane-batched draft already
 /// uses. The batched kernel dequantizes each row with the same per-element
 /// math as the scalar loop, so the plane is bit-identical.
 ///
@@ -7252,7 +7391,7 @@ pub fn build_dflash_noise_embeddings_weights(
     let id_view = draft_scratch.noise_tokens.sub_offset(0, b);
     let id_bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, ids.len() * 4) };
-    gpu.hip.memcpy_htod(&id_view.buf, id_bytes)?;
+    gpu.upload_stream_ordered(&id_view.buf, id_bytes)?;
     let out_view = draft_scratch.x.sub_offset(0, b * h);
     gpu.embedding_lookup_q8_batched(&target_weights.token_embd, &out_view, &id_view, b, h)?;
     Ok(true)
@@ -7694,6 +7833,25 @@ pub(crate) fn draft_lmhead_batched(
     Ok(())
 }
 
+fn dflash_snapshot_overlap_shape(
+    arch: &str,
+    experts: usize,
+    b: usize,
+    h: usize,
+    vocab: usize,
+) -> bool {
+    arch == "gfx1100" && experts == 0 && b == 16 && h == 5120 && vocab == 248320
+}
+
+/// (drain submitted work, skip the later synchronous save).
+fn dflash_snapshot_enqueue_state(overlap: bool, result: Result<bool, ()>) -> (bool, bool) {
+    match (overlap, result) {
+        (true, Ok(true)) => (true, true),
+        (true, Err(())) => (true, false),
+        _ => (false, false),
+    }
+}
+
 /// Greedy rank-local draft production: the forward prefix above plus the
 /// temp==0 LM-head leaves (batched GEMM + selector-device / GPU argmax, or
 /// the non-batched selector-host / per-row argmax fallbacks). Returns
@@ -7717,6 +7875,43 @@ pub fn draft_dflash_block_rank(
     draft_ffn_graph: bool,
     seed_token: u32,
     vocab: usize,
+) -> HipResult<Vec<u32>> {
+    draft_dflash_block_rank_ready(
+        gpu,
+        target_weights,
+        draft_weights,
+        draft_cfg,
+        draft_scratch,
+        verify_scratch,
+        target_hidden_host,
+        block,
+        position,
+        compact_offset,
+        ctx_slice,
+        draft_ffn_graph,
+        seed_token,
+        vocab,
+        &mut |_| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draft_dflash_block_rank_ready(
+    gpu: &mut Gpu,
+    target_weights: &Qwen35Weights,
+    draft_weights: &DflashWeights,
+    draft_cfg: &DflashConfig,
+    draft_scratch: &mut DflashScratch,
+    verify_scratch: &VerifyScratch,
+    target_hidden_host: &[f32],
+    block: &[u32],
+    position: usize,
+    compact_offset: i32,
+    ctx_slice: Option<usize>,
+    draft_ffn_graph: bool,
+    seed_token: u32,
+    vocab: usize,
+    ready: &mut impl FnMut(&mut Gpu) -> HipResult<()>,
 ) -> HipResult<Vec<u32>> {
     let b = block.len();
     let h = draft_cfg.hidden;
@@ -7771,7 +7966,7 @@ pub fn draft_dflash_block_rank(
             h,
         )?;
         if selector_mode {
-            let proposal = dflash::propose_candidates_device(
+            let proposal = dflash::propose_candidates_device_penalized_with_ready(
                 gpu,
                 draft_weights,
                 draft_scratch,
@@ -7781,6 +7976,8 @@ pub fn draft_dflash_block_rank(
                 seed_token,
                 0.0,
                 None,
+                None,
+                ready,
             )?;
             apply_dflash2_selector_proposal(
                 &proposal,
@@ -7875,43 +8072,19 @@ pub const DFLASH_DRAFT_BATCH_MAX_ROWS: usize = 48;
 /// One full 64-row draft chunk (C8 at 8-row lanes in a single forward).
 pub const DFLASH_DRAFT_BATCH_ROWS64: usize = 64;
 
-/// `HIPFIRE_CB_DRAFT_ROWS64=0` (developer kill switch): keep the batched
-/// draft at [`DFLASH_DRAFT_BATCH_MAX_ROWS`] rows per forward. Default on.
-static DRAFT_ROWS64_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_CB_DRAFT_ROWS64").map_or(true, |v| v.trim() != "0")
-});
-
-/// `HIPFIRE_DFLASH_SELECTOR_LANES=0` (developer kill switch): score the
-/// batched draft's candidate selector per lane (one projection / top-K /
-/// three host syncs each) instead of once per chunk through
-/// [`dflash::propose_candidates_lanes_device`]. Default on.
-static SELECTOR_LANES_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_DFLASH_SELECTOR_LANES").map_or(true, |v| v.trim() != "0")
-});
-
-/// Whether the lane-batched selector applies: switch on, exact gfx1201 with
+/// Whether the lane-batched selector applies: exact gfx1201 with
 /// the draft-collapse overwrite route enabled (the only route whose
 /// projection is per-row identical across row counts), and the shared draft
 /// scratch owns the FWHT rotation buffer the projection rotates through.
 fn selector_lanes_batched(gpu: &Gpu, shared: &DflashScratch) -> bool {
-    *SELECTOR_LANES_ON
-        && gpu.arch == "gfx1201"
+    gpu.arch == "gfx1201"
         && !gpu.flags.draft_collapse_off
         && shared.mq_x_rot.is_some()
         && shared.mq_x_rot_f16.is_some()
 }
 
-/// `HIPFIRE_DRAFT_NOISE_EMBED_BATCH=0` (developer kill switch): keep the
-/// per-row `embedding_lookup_q8` loop for the batched draft's noise rows
-/// (64 launches at C8) instead of one `embedding_lookup_q8_batched` launch.
-/// Default on; every row byte is identical either way.
-static DRAFT_NOISE_EMBED_BATCH_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_DRAFT_NOISE_EMBED_BATCH")
-        .map_or(true, |v| v.trim() != "0")
-});
-
 /// Whether the batched draft's noise rows come from one batched Q8_0
-/// lookup: switch on, exact gfx1201, Q8_0 target embedding, and `rows` fit
+/// lookup: exact gfx1201, Q8_0 target embedding, and `rows` fit
 /// the shared `noise_tokens` plane (`max_block_size` ids). Independent of
 /// `draft_collapse_fused_enabled` (gfx1100 only). Exact: `embedding_q8` and
 /// `embedding_q8_batched` run the same per-element expression
@@ -7924,8 +8097,7 @@ pub(crate) fn noise_embed_batch_admitted(
     shared: &DflashScratch,
     rows: usize,
 ) -> bool {
-    *DRAFT_NOISE_EMBED_BATCH_ON
-        && gpu.arch == "gfx1201"
+    gpu.arch == "gfx1201"
         && matches!(target_weights.embd_format, llama::EmbeddingFormat::Q8_0)
         && rows >= 1
         && rows <= shared.max_block_size
@@ -7937,13 +8109,12 @@ pub(crate) fn noise_embed_batch_admitted(
 /// (`Gpu::gemm_mq4g256v2_overwrite_gfx12_dflash` inside
 /// `Gpu::draft_rows64_enter`), whose `_vt4` kernel is per-row identical to the
 /// one-tile kernel; the legacy `>= 64` arms (A8 / IU4 / bt-tile / fp8) are
-/// not. It therefore needs: kill switch unset, exact gfx1201, the draft
+/// not. It therefore needs: exact gfx1201, the draft
 /// collapse routes enabled, the batch-tile kernels, the F16 / WMMA lm_head
 /// chain with no LDS-staged arm (`mq4_verify_singleton_chain`) and no A8
 /// prefill route at 64 rows.
 pub fn dflash_draft_batch_max_rows(gpu: &Gpu) -> usize {
-    if *DRAFT_ROWS64_ON
-        && gpu.arch == "gfx1201"
+    if gpu.arch == "gfx1201"
         && !gpu.flags.draft_collapse_off
         && gpu.flags.wmma_batch_tiles
         && !gpu.flags.fp16_disabled
@@ -8932,6 +9103,7 @@ pub fn spec_step_dflash_with_railgun(
     // Selector / PLD q rows in the sparse FAST_SAMPLE representation; `None`
     // keeps the dense `draft_softmaxes` rows.
     let mut q_receipt: Option<DflashSampledDraft> = None;
+    let mut snapshot_ready = false;
     let use_temp_sampling = temp > 0.0;
     let rp_active = repeat_penalty > 1.0 && !use_temp_sampling;
     // HIPFIRE_DFLASH_NGRAM_BLOCK=1: apply llama::apply_ngram_block to every
@@ -9171,7 +9343,23 @@ pub fn spec_step_dflash_with_railgun(
     } else if !use_temp_sampling && !host_path_active {
         // Greedy fast path shared verbatim with the dense-TP mesh ranks
         // (byte-identical draft production through draft_dflash_block_rank).
-        drafted = draft_dflash_block_rank(
+        let overlap = gpu.flags.gfx1100_dflash_snapshot_overlap
+            && gpu.arch_caps.is_gfx1100()
+            && dflash_snapshot_overlap_shape(&gpu.arch, target.config.num_experts, b, h, vocab)
+            && selector_mode
+            && draft_weights.selector_rank.unwrap_or(256) == 256
+            && draft_weights.selector_top_k.unwrap_or(16) == 16
+            && target.weights.output.gpu_dtype == DType::MQ4G256V2
+            && ctx_slice.is_none()
+            && verify_pm4.as_deref().is_none_or(|route| !route.admitted())
+            && !phase_on
+            && !gpu.replay.is_recording()
+            && !gpu.replay.is_g0_observing()
+            && !gpu.graphs.capture_mode
+            && !gpu.fp8_verify_scope
+            && !gpu.iu4_verify_scope;
+        let mut drain_snapshot = false;
+        let result = draft_dflash_block_rank_ready(
             gpu,
             &target.weights,
             draft_weights,
@@ -9186,7 +9374,29 @@ pub fn spec_step_dflash_with_railgun(
             draft_ffn_graph,
             seed_token,
             vocab,
-        )?;
+            &mut |gpu| {
+                if overlap {
+                    let result = target_snap.enqueue_bulk_save(&target.dn_state, gpu);
+                    (drain_snapshot, snapshot_ready) = dflash_snapshot_enqueue_state(
+                        overlap,
+                        result.as_ref().map(|queued| *queued).map_err(|_| ()),
+                    );
+                    result?;
+                }
+                Ok(())
+            },
+        );
+        if drain_snapshot {
+            DeltaNetSnapshot::bulk_sync(gpu)?;
+            gpu.take_device_wait_error()?;
+        }
+        drafted = result?;
+        if snapshot_ready {
+            static ACTIVE: std::sync::Once = std::sync::Once::new();
+            ACTIVE.call_once(|| {
+                eprintln!("DFlash: gfx1100 snapshot/scoring overlap active (B16 bulk save)")
+            });
+        }
     } else {
         // Sampled / host-shaped (RP, n-gram-block, logit-dump) path: shared
         // forward prefix, per-row head selection below.
@@ -9677,7 +9887,7 @@ pub fn spec_step_dflash_with_railgun(
     // per-LA-layer (q, k, v, α, β) innovation tape so the rollback can
     // replay just the GDN recurrence for `accept+1` steps without
     // re-running the target.
-    if railgun_verify.is_none() {
+    if railgun_verify.is_none() && !snapshot_ready {
         target_snap.save_from(&target.dn_state, gpu)?;
     }
     // Mutable variable to allow both verify capture + rollback replay usage.
@@ -9831,8 +10041,8 @@ pub fn spec_step_dflash_with_railgun(
         let device_decision: Option<SampledWindowDecision> = match q_receipt.as_ref() {
             Some(r)
                 if !gpu_accept
+                    && gpu.dflash_device_accept_supported()
                     && dflash_device_accept_eligible(
-                        dflash_device_accept_enabled() && gpu.dflash_device_accept_supported(),
                         &DflashSampleCfg {
                             temp,
                             top_p,
@@ -9932,7 +10142,7 @@ pub fn spec_step_dflash_with_railgun(
             let _ = gpu.free_tensor(tau_t_dev);
             let _ = gpu.free_tensor(z_t_dev);
         } else if let Some(decision) = device_decision {
-            // ── Device accept path (HIPFIRE_DFLASH_DEVICE_ACCEPT) ───────────
+            // ── Device accept path ──────────────────────────────────────────
             // Selector / PLD sparse q + resident verify logits: softmax, accept
             // tests, residual and bonus all on the device; the host only reads
             // {accept_len, bonus}. See `dflash_sampled_accept_device`.
@@ -11063,6 +11273,62 @@ pub fn take_dn_checkpoint_pinned(
     pin: Option<usize>,
     prefix: (&[u32], &[u32]),
 ) {
+    admit_dn_checkpoint(
+        cks,
+        dn,
+        kv,
+        gpu,
+        pos,
+        interval,
+        cap,
+        pin,
+        prefix,
+        |snap, gpu| snap.save_from(dn, gpu),
+    );
+}
+
+/// [`take_dn_checkpoint_pinned`] of a state staged earlier at `pos` (a bank-pair prefill's bank
+/// boundary) instead of the live state; same ring, interval, pin and memory rules.
+#[allow(clippy::too_many_arguments)]
+pub fn take_dn_checkpoint_staged(
+    cks: &mut Vec<(usize, DeltaNetSnapshot)>,
+    staged: &DeltaNetSnapshot,
+    dn: &DeltaNetState,
+    kv: &KvCache,
+    gpu: &mut Gpu,
+    pos: usize,
+    interval: usize,
+    cap: usize,
+    pin: Option<usize>,
+    prefix: (&[u32], &[u32]),
+) {
+    admit_dn_checkpoint(
+        cks,
+        dn,
+        kv,
+        gpu,
+        pos,
+        interval,
+        cap,
+        pin,
+        prefix,
+        |snap, gpu| snap.copy_from(staged, gpu),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_dn_checkpoint(
+    cks: &mut Vec<(usize, DeltaNetSnapshot)>,
+    dn: &DeltaNetState,
+    kv: &KvCache,
+    gpu: &mut Gpu,
+    pos: usize,
+    interval: usize,
+    cap: usize,
+    pin: Option<usize>,
+    prefix: (&[u32], &[u32]),
+    fill: impl FnOnce(&mut DeltaNetSnapshot, &mut Gpu) -> HipResult<()>,
+) {
     if pos == 0 || cap == 0 {
         return;
     }
@@ -11110,7 +11376,7 @@ pub fn take_dn_checkpoint_pinned(
             },
         }
     };
-    if let Err(e) = snap.save_from(dn, gpu) {
+    if let Err(e) = fill(&mut snap, gpu) {
         // A recycled slot is partially overwritten, so it cannot rejoin the
         // ring either way: free it.
         eprintln!("take_dn_checkpoint: pos={pos} skipped: snapshot save failed: {e}");
@@ -11256,6 +11522,32 @@ fn ring_recycle_victim(
 }
 
 #[cfg(test)]
+mod ar_hidden_staging_identity_tests {
+    use super::ar_hidden_staging_identity;
+
+    /// The retained-tape identity of the AR staging names its layers, row
+    /// width and every row base, so a different variant (other layers, other
+    /// rows) never matches a latched tape.
+    #[test]
+    fn identity_names_layers_width_and_bases() {
+        let id =
+            ar_hidden_staging_identity(&[5, 19, 33], 5120, [0x1000u64, 0x2000, 0x3000].into_iter());
+        assert_eq!(
+            id,
+            "ar-hidden-staging layers=[5, 19, 33] row_f32=5120 bases=0x1000,0x2000,0x3000"
+        );
+        assert_ne!(
+            id,
+            ar_hidden_staging_identity(&[5, 19, 33], 5120, [0x1000u64, 0x2000, 0x4000].into_iter())
+        );
+        assert_ne!(
+            id,
+            ar_hidden_staging_identity(&[5, 19, 34], 5120, [0x1000u64, 0x2000, 0x3000].into_iter())
+        );
+    }
+}
+
+#[cfg(test)]
 mod ring_pin_tests {
     use super::ring_recycle_victim;
 
@@ -11291,12 +11583,12 @@ mod ring_pin_tests {
     }
 }
 
-/// Whether one more DeltaNet snapshot can be allocated without eating what the
-/// admitted context still needs: `free_now >= snapshot + KV mapping growth to
-/// the admitted tokens + the fit's reserve`, where `free_now` includes memory parked in
-/// the pool. No floor set => always true; a
-/// memory query or growth-plan error => false (do not allocate).
-fn checkpoint_fits_admitted_context(gpu: &Gpu, kv: &KvCache, dn: &DeltaNetState) -> bool {
+/// Whether `extra_bytes` more device memory can be allocated without eating what
+/// the admitted context still needs: `free_now >= extra_bytes + KV mapping
+/// growth to the admitted tokens + the fit's reserve`, where `free_now` includes
+/// memory parked in the pool. No floor set => always true; a memory query or
+/// growth-plan error => false (do not allocate).
+pub fn bytes_fit_admitted_context(gpu: &Gpu, kv: &KvCache, extra_bytes: usize) -> bool {
     let Some(floor) = gpu.kv_fit_floor else {
         return true;
     };
@@ -11310,13 +11602,20 @@ fn checkpoint_fits_admitted_context(gpu: &Gpu, kv: &KvCache, dn: &DeltaNetState)
     let Ok(growth) = kv.planned_mapped_growth_bytes(gpu, floor.admitted_tokens) else {
         return false;
     };
+    available
+        >= extra_bytes
+            .saturating_add(growth)
+            .saturating_add(floor.reserve_bytes)
+}
+
+/// Whether one more DeltaNet snapshot can be allocated without eating what the
+/// admitted context still needs ([`bytes_fit_admitted_context`] for one
+/// snapshot of `dn`).
+pub fn checkpoint_fits_admitted_context(gpu: &Gpu, kv: &KvCache, dn: &DeltaNetState) -> bool {
     let Ok(snapshot) = usize::try_from(DeltaNetSnapshot::bytes_for(dn)) else {
         return false;
     };
-    available
-        >= snapshot
-            .saturating_add(growth)
-            .saturating_add(floor.reserve_bytes)
+    bytes_fit_admitted_context(gpu, kv, snapshot)
 }
 
 /// Outer chunk ceiling of the DFlash prompt seed ([`SeedPrefill::plan`]):
@@ -11332,6 +11631,7 @@ pub fn dflash_seed_ceiling(
     config: &Qwen35Config,
     dn_state: &DeltaNetState,
     kv_cache: &KvCache,
+    scratch: Option<&Qwen35Scratch>,
     free_deduction: usize,
 ) -> HipResult<usize> {
     if dflash_legacy_prefill() {
@@ -11343,6 +11643,7 @@ pub fn dflash_seed_ceiling(
         config,
         dn_state,
         kv_cache,
+        scratch,
         free_deduction,
     )
 }
@@ -11515,6 +11816,7 @@ impl SeedPrefill {
             target.config,
             target.dn_state,
             target.kv_cache,
+            Some(target.scratch),
             qwen35::prefill::request_kv_growth_deduction(gpu, target.kv_cache, end_tokens),
         ) {
             Ok(limit) => limit,
@@ -11526,8 +11828,27 @@ impl SeedPrefill {
         Self { ceiling, pbs: None }
     }
 
-    fn next_len(&self, remaining: usize) -> usize {
-        dflash_seed_outer_chunk_len(remaining, self.ceiling)
+    /// Outer chunk at prompt position `pos`: `(rows, paired, first)`. `rows` is AR's plan, doubled
+    /// where [`crate::npu_trunk::outer_chunk_rows`] pairs, exactly as AR does; `paired` marks an
+    /// armed 27B NPU pair; `first` is the chunk an unpaired seed runs here (the pair's bank A),
+    /// which places the user-turn checkpoint as `off` does. A pair runs as one piece whatever
+    /// the ring size ([`HiddenStateRingBuffer::write_rows_at`] keeps the last ring rows), so it
+    /// is refused when the caller reads every piece back to host.
+    fn next_len(
+        &self,
+        target: &DflashTargetParts<'_>,
+        pos: usize,
+        remaining: usize,
+        host_capture: bool,
+    ) -> (usize, bool, usize) {
+        let first = dflash_seed_outer_chunk_len(remaining, self.ceiling);
+        let outer =
+            crate::npu_trunk::outer_chunk_rows(target.scratch, self.ceiling, pos, remaining);
+        if outer > self.ceiling && !host_capture {
+            (dflash_seed_outer_chunk_len(remaining, outer), true, first)
+        } else {
+            (first, false, first)
+        }
     }
 
     /// Rows of the next forward call inside an outer chunk with `remaining`
@@ -11695,7 +12016,12 @@ pub fn seed_target_hidden_from_prompt_abortable_parts(
                 }
                 return Ok(true);
             }
-            let outer = seed.next_len(prompt_tokens.len() - seq_pos);
+            let (outer, paired, first) = seed.next_len(
+                target,
+                seq_pos,
+                prompt_tokens.len() - seq_pos,
+                target_hidden_host.is_some(),
+            );
             if let Some(cks) = checkpoints.as_deref_mut() {
                 take_turn_checkpoint_before_chunk(
                     cks,
@@ -11703,7 +12029,7 @@ pub fn seed_target_hidden_from_prompt_abortable_parts(
                     target.kv_cache,
                     gpu,
                     seq_pos,
-                    outer,
+                    first,
                     ckpt_cap,
                     turn,
                     (&prompt_tokens[..seq_pos], &[]),
@@ -11711,7 +12037,11 @@ pub fn seed_target_hidden_from_prompt_abortable_parts(
             }
             let end = seq_pos + outer;
             while seq_pos < end {
-                let piece = SeedPrefill::piece_len(hidden_rb, end - seq_pos);
+                let piece = if paired {
+                    end - seq_pos
+                } else {
+                    SeedPrefill::piece_len(hidden_rb, end - seq_pos)
+                };
                 let chunk = &prompt_tokens[seq_pos..seq_pos + piece];
                 seed.forward(gpu, target, hidden_rb, chunk, seq_pos, prompt_tokens.len())?;
                 append_prefill_hidden_host(
@@ -11725,6 +12055,18 @@ pub fn seed_target_hidden_from_prompt_abortable_parts(
             // Prompt-prefill progress (silent outside a `prompt_phase`).
             hipfire_runtime::prefill_progress::report(seq_pos, prompt_tokens.len());
             if let Some(cks) = checkpoints.as_deref_mut() {
+                crate::npu_trunk::take_pair_checkpoint(
+                    target.scratch,
+                    cks,
+                    target.dn_state,
+                    target.kv_cache,
+                    gpu,
+                    ckpt_interval,
+                    ckpt_cap,
+                    turn,
+                    seq_pos,
+                    (&prompt_tokens[..seq_pos], &[]),
+                );
                 take_turn_checkpoint(
                     cks,
                     target.dn_state,
@@ -11823,7 +12165,7 @@ pub fn seed_target_hidden_suffix_abortable_parts(
             if abort_check() {
                 return Ok(true);
             }
-            let outer = seed.next_len(suffix.len() - off);
+            let (outer, paired, first) = seed.next_len(target, pos, suffix.len() - off, false);
             if let Some(cks) = checkpoints.as_deref_mut() {
                 take_turn_checkpoint_before_chunk(
                     cks,
@@ -11831,7 +12173,7 @@ pub fn seed_target_hidden_suffix_abortable_parts(
                     target.kv_cache,
                     gpu,
                     pos,
-                    outer,
+                    first,
                     ckpt_cap,
                     turn,
                     (prefix_head, &suffix[..off]),
@@ -11839,7 +12181,11 @@ pub fn seed_target_hidden_suffix_abortable_parts(
             }
             let end = off + outer;
             while off < end {
-                let piece = SeedPrefill::piece_len(hidden_rb, end - off);
+                let piece = if paired {
+                    end - off
+                } else {
+                    SeedPrefill::piece_len(hidden_rb, end - off)
+                };
                 seed.forward(
                     gpu,
                     target,
@@ -11855,6 +12201,18 @@ pub fn seed_target_hidden_suffix_abortable_parts(
             // forced advances and terminal repair stay quiet).
             hipfire_runtime::prefill_progress::report(off, suffix.len());
             if let Some(cks) = checkpoints.as_deref_mut() {
+                crate::npu_trunk::take_pair_checkpoint(
+                    target.scratch,
+                    cks,
+                    target.dn_state,
+                    target.kv_cache,
+                    gpu,
+                    ckpt_interval,
+                    ckpt_cap,
+                    turn,
+                    pos,
+                    (prefix_head, &suffix[..off]),
+                );
                 take_turn_checkpoint(
                     cks,
                     target.dn_state,
@@ -12385,6 +12743,202 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dflash_snapshot_overlap_admits_only_measured_shape() {
+        assert!(dflash_snapshot_overlap_shape(
+            "gfx1100", 0, 16, 5120, 248320
+        ));
+        for arch in ["gfx1101", "gfx1151", "gfx1201", "gfx1100:xnack-"] {
+            assert!(!dflash_snapshot_overlap_shape(arch, 0, 16, 5120, 248320));
+        }
+        for (experts, b, h, vocab) in [
+            (128, 16, 5120, 248320),
+            (0, 8, 5120, 248320),
+            (0, 16, 4096, 248320),
+            (0, 16, 5120, 151936),
+        ] {
+            assert!(!dflash_snapshot_overlap_shape(
+                "gfx1100", experts, b, h, vocab
+            ));
+        }
+    }
+
+    #[test]
+    fn dflash_snapshot_overlap_enqueue_decision_covers_fallback_and_errors() {
+        for result in [Ok(false), Ok(true), Err(())] {
+            assert_eq!(dflash_snapshot_enqueue_state(false, result), (false, false));
+        }
+        assert_eq!(
+            dflash_snapshot_enqueue_state(true, Ok(false)),
+            (false, false)
+        );
+        assert_eq!(dflash_snapshot_enqueue_state(true, Ok(true)), (true, true));
+        assert_eq!(dflash_snapshot_enqueue_state(true, Err(())), (true, false));
+    }
+
+    #[test]
+    #[ignore = "requires an idle gfx1100/gfx1151/gfx1201 GPU; bulk snapshot byte oracle"]
+    fn dflash_snapshot_overlap_bulk_copy_is_exact() {
+        use crate::qwen35::weights::{DeltaNetCarry, GdnStreamOwner};
+        use rdna_compute::gdn_stream::{GdnCarryGeometry, GdnStreamPhase};
+
+        /// Tiny state with an EF residual and a one-lane GDN carry, so the
+        /// Open (carry moved) and Sealed (carry left) routes both run.
+        fn carried_state(gpu: &mut Gpu) -> DeltaNetState {
+            let geometry = GdnCarryGeometry {
+                hk: 1,
+                hv: 1,
+                head_dim: 2,
+                conv_hist_rows: 3,
+                micro_rows: 2,
+            };
+            let mut f32s = |bytes: usize| vec![gpu.zeros(&[bytes / 4], DType::F32).unwrap()];
+            let carry = DeltaNetCarry {
+                geometry,
+                lanes: 1,
+                tile_state: f32s(geometry.state_bytes()),
+                tile_conv: f32s(geometry.conv_bytes()),
+                raw_qkv: f32s(geometry.raw_qkv_bytes()),
+                raw_ab: f32s(geometry.raw_ab_bytes()),
+            };
+            let mut state = tiny_dn_with_ef(gpu);
+            state.stream = GdnStreamOwner::new(1, 1, Some(carry));
+            state
+        }
+        /// Distinct bytes per family and `salt` across all eight live families.
+        fn fill(gpu: &Gpu, state: &DeltaNetState, salt: usize) {
+            for (family, tensors) in live_families(state).iter().enumerate() {
+                for tensor in tensors.iter() {
+                    let bytes: Vec<_> = (0..tensor.buf.size())
+                        .map(|i| ((i * 13 + family * 71 + salt * 29) % 251) as u8)
+                        .collect();
+                    gpu.hip.memcpy_htod(&tensor.buf, &bytes).unwrap();
+                }
+            }
+        }
+        fn bytes_of(gpu: &Gpu, buffer: &DeviceBuffer) -> Vec<u8> {
+            let mut bytes = vec![0; buffer.size()];
+            gpu.hip.memcpy_dtoh(&mut bytes, buffer).unwrap();
+            bytes
+        }
+        /// `[family][layer]` bytes of the backup.
+        fn read(gpu: &Gpu, snapshot: &DeltaNetSnapshot) -> Vec<Vec<Vec<u8>>> {
+            snapshot
+                .back_families()
+                .iter()
+                .map(|fam| fam.iter().map(|b| bytes_of(gpu, b)).collect())
+                .collect()
+        }
+        /// `[family][layer]` bytes of the live state.
+        fn read_live(gpu: &Gpu, state: &DeltaNetState) -> Vec<Vec<Vec<u8>>> {
+            live_families(state)
+                .iter()
+                .map(|fam| fam.iter().map(|t| bytes_of(gpu, &t.buf)).collect())
+                .collect()
+        }
+        fn open_at(owner: &mut GdnStreamOwner, position: u64, pending: u32) {
+            for m in &mut owner.meta {
+                m.phase = GdnStreamPhase::Open;
+                m.position = position;
+                m.phase_start = 0;
+                m.frame_base = position / 512 * 512;
+                m.tile_base = position - u64::from(pending);
+                m.pending_rows = pending;
+            }
+        }
+        fn sealed_at(owner: &mut GdnStreamOwner, position: u64) {
+            for m in &mut owner.meta {
+                m.phase = GdnStreamPhase::Sealed;
+            }
+            owner.seal_sealed_at(position).unwrap();
+        }
+
+        let mut gpu = Gpu::init().unwrap();
+        gpu.active_stream = Some(gpu.hip.stream_create().unwrap());
+        assert!(DeltaNetSnapshot::bulk_arch(&gpu));
+        let mut state = carried_state(&mut gpu);
+        fill(&gpu, &state, 0);
+        let mut reference = DeltaNetSnapshot::new_for(&mut gpu, &state).unwrap();
+        let mut candidate = DeltaNetSnapshot::new_for(&mut gpu, &state).unwrap();
+        assert!(candidate.bulk_n_items > candidate.bulk_n_state);
+
+        // Open: the cursors move after `new_for`, so an enqueue that skipped
+        // `capture_stream` would keep the stale Sealed@0 image.
+        open_at(&mut state.stream, 70, 1);
+        let open_meta = state.stream.meta.clone();
+        assert!(DeltaNetSnapshot::carries(&open_meta));
+        reference.save_from(&state, &mut gpu).unwrap();
+        assert!(candidate.enqueue_bulk_save(&state, &mut gpu).unwrap());
+        DeltaNetSnapshot::bulk_sync(&gpu).unwrap();
+        let open_live = read_live(&gpu, &state);
+        let expected = read(&gpu, &reference);
+        assert_eq!(expected, open_live, "Open save moves all eight families");
+        assert_eq!(read(&gpu, &candidate), expected);
+        assert_eq!(candidate.stream.identity, reference.stream.identity);
+        assert_eq!(candidate.stream.meta, reference.stream.meta);
+        assert_eq!(candidate.stream.meta, open_meta);
+
+        // Rejected draft: verify advances bytes and cursors; the rollback
+        // restores both from the enqueued save.
+        fill(&gpu, &state, 1);
+        sealed_at(&mut state.stream, 86);
+        candidate.restore_to(&mut state, &mut gpu).unwrap();
+        assert_eq!(read_live(&gpu, &state), open_live);
+        assert_eq!(state.stream.meta, open_meta);
+
+        // Sealed: the carry is not moved, the cursors are still captured.
+        fill(&gpu, &state, 2);
+        sealed_at(&mut state.stream, 90);
+        let sealed_meta = state.stream.meta.clone();
+        assert!(!DeltaNetSnapshot::carries(&sealed_meta));
+        reference.save_from(&state, &mut gpu).unwrap();
+        assert!(candidate.enqueue_bulk_save(&state, &mut gpu).unwrap());
+        DeltaNetSnapshot::bulk_sync(&gpu).unwrap();
+        let sealed_live = read_live(&gpu, &state);
+        let sealed_back = read(&gpu, &candidate);
+        assert_eq!(sealed_back, read(&gpu, &reference));
+        assert_eq!(sealed_back[..4], sealed_live[..4]);
+        assert_eq!(
+            sealed_back[4..],
+            open_live[4..],
+            "Sealed save keeps the carry"
+        );
+        assert_eq!(candidate.stream.meta, reference.stream.meta);
+        assert_eq!(candidate.stream.meta, sealed_meta);
+        fill(&gpu, &state, 3);
+        open_at(&mut state.stream, 94, 0);
+        let scribbled = read_live(&gpu, &state);
+        candidate.restore_to(&mut state, &mut gpu).unwrap();
+        let restored = read_live(&gpu, &state);
+        assert_eq!(restored[..4], sealed_live[..4]);
+        assert_eq!(
+            restored[4..],
+            scribbled[4..],
+            "Sealed restore leaves the carry"
+        );
+        assert_eq!(state.stream.meta, sealed_meta);
+
+        // Structure mismatch refuses before launching or capturing.
+        let mut plain = tiny_dn_with_ef(&mut gpu);
+        assert!(candidate.enqueue_bulk_save(&plain, &mut gpu).is_err());
+        assert_eq!(read(&gpu, &candidate), sealed_back);
+        assert_eq!(candidate.stream.meta, sealed_meta);
+
+        // Stale fingerprint keeps the synchronous fallback.
+        let mut other = carried_state(&mut gpu);
+        fill(&gpu, &other, 4);
+        assert!(!candidate.enqueue_bulk_save(&other, &mut gpu).unwrap());
+        assert_eq!(read(&gpu, &candidate), sealed_back);
+        candidate.save_from(&other, &mut gpu).unwrap();
+        reference.save_from(&other, &mut gpu).unwrap();
+        assert_eq!(read(&gpu, &candidate), read(&gpu, &reference));
+        reference.free_gpu(&mut gpu);
+        candidate.free_gpu(&mut gpu);
+        state.free_gpu(&mut gpu);
+        other.free_gpu(&mut gpu);
+        plain.free_gpu(&mut gpu);
+    }
+
+    #[test]
     fn two_slot_alternating_keys_hit_after_two_misses() {
         let mut s = TwoSlot::<u64>::new();
         // Cold: slot 0, then slot 1 (an unwritten slot is always the victim).
@@ -12792,12 +13346,12 @@ mod tests {
             assert!(!dflash_verify_graph_env_eligible(
                 "gfx1100",
                 dtype,
-                Some("0")
+                Some(false)
             ));
             assert!(dflash_verify_graph_env_eligible(
                 "gfx1100",
                 dtype,
-                Some("1")
+                Some(true)
             ));
         }
 
@@ -12817,12 +13371,12 @@ mod tests {
         assert!(!dflash_verify_graph_env_eligible(
             "gfx1151",
             DType::MQ3G256V2,
-            Some("0")
+            Some(false)
         ));
         assert!(dflash_verify_graph_env_eligible(
             "gfx1151",
             DType::MQ3G256V2,
-            Some("1")
+            Some(true)
         ));
         assert!(dflash_verify_graph_env_eligible(
             "gfx1201",
@@ -12844,12 +13398,12 @@ mod tests {
         assert!(!dflash_verify_graph_env_eligible(
             "gfx1100",
             DType::MQ4G256,
-            Some("0")
+            Some(false)
         ));
         assert!(dflash_verify_graph_env_eligible(
             "gfx1100",
             DType::MQ4G256,
-            Some("1")
+            Some(true)
         ));
 
         // Exact gfx1201 + legacy MQ4G256: default-off; =0 force-off; =1 opt-in.
@@ -12861,12 +13415,12 @@ mod tests {
         assert!(!dflash_verify_graph_env_eligible(
             "gfx1201",
             DType::MQ4G256,
-            Some("0")
+            Some(false)
         ));
         assert!(dflash_verify_graph_env_eligible(
             "gfx1201",
             DType::MQ4G256,
-            Some("1")
+            Some(true)
         ));
 
         // Sibling arches keep default-on for legacy MQ4; =0 still force-off.
@@ -12883,7 +13437,7 @@ mod tests {
         assert!(!dflash_verify_graph_env_eligible(
             "gfx1200",
             DType::MQ4G256,
-            Some("0")
+            Some(false)
         ));
         assert!(dflash_verify_graph_env_eligible(
             "gfx1201",
@@ -13487,6 +14041,48 @@ mod dn_stream_tests {
     }
 
     #[test]
+    fn snapshot_backups_pack_into_one_allocation() {
+        use hip_bridge::{device_alloc_charge, packed_layout, SLAB_ALIGN};
+
+        // Fake state: family order, layer by layer, one entry per live tensor.
+        let with = state(LIVE, Some(GEOM));
+        let sizes = DeltaNetSnapshot::backup_sizes(&with);
+        assert_eq!(sizes.len(), 8 * LAYERS);
+        assert_eq!(
+            sizes.iter().sum::<usize>() as u64,
+            DeltaNetSnapshot::bytes_for(&with)
+        );
+        let plain = DeltaNetSnapshot::backup_sizes(&state(LIVE, None));
+        assert_eq!(plain.len(), 4 * LAYERS, "no carry, no carry buffers");
+        assert_eq!(&sizes[..4 * LAYERS], &plain[..]);
+
+        // The layout is dense, page aligned and overlap free.
+        let layout = packed_layout(&sizes);
+        for ((off, size), next) in layout.offsets.iter().zip(&sizes).zip(&layout.offsets[1..]) {
+            assert_eq!(off % SLAB_ALIGN, 0);
+            assert_eq!(*next, off + size.next_multiple_of(SLAB_ALIGN));
+        }
+        assert!(layout.total >= sizes.iter().sum::<usize>());
+        assert!(layout.total < sizes.iter().sum::<usize>() + sizes.len() * SLAB_ALIGN);
+
+        // qwen3.8-27B (48 GDN layers): S 0.75 MiB, scales 24 KiB, conv
+        // 120 KiB, EF 1.5 MiB, carry 3.0 MiB / 120 KiB / 2.5 MiB / 24 KiB.
+        let layer = [
+            786_432, 24_576, 122_880, 1_572_864, 3_145_728, 122_880, 2_621_440, 24_576,
+        ];
+        let big: Vec<usize> = (0..48).flat_map(|_| layer).collect();
+        let mib = 1usize << 20;
+        let separate: usize = big.iter().map(|&s| device_alloc_charge(s)).sum();
+        let packed = device_alloc_charge(packed_layout(&big).total);
+        assert_eq!(
+            separate / mib,
+            529,
+            "ledger: a 385 MiB snapshot took 530 MiB"
+        );
+        assert_eq!(packed, 386 * mib, "one rounding for the whole snapshot");
+    }
+
+    #[test]
     fn restore_rejects_schema_recipe_and_shape_mismatch_without_mutation() {
         let mut live = state(LIVE, Some(GEOM));
         live.stream.bind_recipe(7).unwrap();
@@ -13957,11 +14553,11 @@ mod dn_stream_tests {
 
 #[cfg(test)]
 mod device_accept_tests {
-    //! Host-only checks of the singleton device sampled accept
-    //! (`HIPFIRE_DFLASH_DEVICE_ACCEPT`): admission, the payload built from the
-    //! real `SparseQRows` (last-write duplicate ids), and the kernel's bit-exact
-    //! host twin against the legacy sparse host loop. The kernel itself is
-    //! compared with the twin by `tests/sampled_dflash_device_accept_hw.rs`.
+    //! Host-only checks of the singleton device sampled accept: admission, the
+    //! payload built from the real `SparseQRows` (last-write duplicate ids), and
+    //! the kernel's bit-exact host twin against the legacy sparse host loop. The
+    //! kernel itself is compared with the twin by
+    //! `tests/sampled_dflash_device_accept_hw.rs`.
     use super::*;
     use rdna_compute::dflash_sampled_accept::{
         dflash_accept_pack_payload, dflash_sampled_accept_reference,
@@ -13997,7 +14593,7 @@ mod device_accept_tests {
     }
 
     #[test]
-    fn admission_follows_switch_cactus_and_q_representation() {
+    fn admission_follows_cactus_and_q_representation() {
         let cfg = DflashSampleCfg {
             temp: 0.7,
             top_p: 0.9,
@@ -14005,24 +14601,21 @@ mod device_accept_tests {
             cactus_delta: 0.0,
         };
         let d = sparse_draft(5);
-        assert!(dflash_device_accept_eligible(true, &cfg, &d, 5));
-        // Kill switch.
-        assert!(!dflash_device_accept_eligible(false, &cfg, &d, 5));
+        assert!(dflash_device_accept_eligible(&cfg, &d, 5));
         // CACTUS keeps the dense host arithmetic.
         let cactus = DflashSampleCfg {
             cactus_delta: 0.05,
             ..cfg
         };
-        assert!(!dflash_device_accept_eligible(true, &cactus, &d, 5));
-        // Dense q (HIPFIRE_DFLASH_SPARSE_TARGET=0) keeps the host loop.
+        assert!(!dflash_device_accept_eligible(&cactus, &d, 5));
+        // Dense q (sparse off) keeps the host loop.
         let mut dense = sparse_draft(5);
         dense.sparse = false;
-        assert!(!dflash_device_accept_eligible(true, &cfg, &dense, 5));
+        assert!(!dflash_device_accept_eligible(&cfg, &dense, 5));
         // Receipt not covering the window.
-        assert!(!dflash_device_accept_eligible(true, &cfg, &d, 6));
-        assert!(!dflash_device_accept_eligible(true, &cfg, &d, 1));
+        assert!(!dflash_device_accept_eligible(&cfg, &d, 6));
+        assert!(!dflash_device_accept_eligible(&cfg, &d, 1));
         assert!(!dflash_device_accept_eligible(
-            true,
             &cfg,
             &DflashSampledDraft::default(),
             5

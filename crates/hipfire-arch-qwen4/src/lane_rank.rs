@@ -58,8 +58,9 @@ use crate::mesh_lane_protocol::{
 };
 use crate::mesh_rank_copy::{
     arm_lane_verify, begin_lane_window, catch_up_lane, head_ticket_point, is_probe_op,
-    native_keep_cap, prepare_rank_lane, probe_outcome, publish_rank_lane, save_probe_state,
-    settle_probe, take_head_ticket, HeadTicketPoint, RankPrepare,
+    native_keep_cap, prepare_rank_lane, prepare_target_only, probe_outcome, publish_rank_lane,
+    save_probe_state, settle_probe, take_head_ticket, HeadTicketPoint, PreparedRankLane,
+    RankPrepare,
 };
 use crate::mtp_lanes::{lane_call, PendingWindow};
 use crate::mtp_spec::{draft_accept_estimate, DRAFT_ACCEPT_MAX, MTP_ROW_WORTH};
@@ -140,13 +141,18 @@ pub(crate) struct DecodeAdmission<'a> {
     /// A promoted singleton's drafter: per-depth agreement and whether its
     /// floor retired it.
     pub promoted: Option<(&'a [(f32, f32)], bool)>,
+    /// The store holds owed-row storage: a retired promoted request keeps its
+    /// (caught-up) head and owes its rows, else it is head-free.
+    pub owes_rows: bool,
 }
 
 impl LaneProto {
-    /// The protocol of a store. `copy`: the n-gram config of the opt-in copy
-    /// lane ([`MeshRoot::with_copy_lane`]); `None` leaves copy off on every
-    /// lane (the default store).
-    pub(crate) fn new(copy: Option<NgramModConfig>) -> Result<Self, String> {
+    /// The protocol of a store on a GPU of `arch` (a `Gpu::arch` string):
+    /// its lanes price windows under that arch's measured lane cost profile
+    /// ([`MeshRoot::bind_cost_arch`], as the EP mesh root does). `copy`: the
+    /// n-gram config of the opt-in copy lane ([`MeshRoot::with_copy_lane`]);
+    /// `None` leaves copy off on every lane (the default store).
+    pub(crate) fn new(copy: Option<NgramModConfig>, arch: &str) -> Result<Self, String> {
         let own = RankOwnership::single();
         let mut root = MeshRoot::new(
             own,
@@ -164,6 +170,7 @@ impl LaneProto {
         )
         .map_err(|e| format!("lane protocol root: {e}"))?;
         root.set_driver_terminates(true);
+        root.bind_cost_arch(arch);
         if let Some(ngram) = copy {
             root = root
                 .with_copy_lane(ngram)
@@ -176,14 +183,6 @@ impl LaneProto {
             copy_armed: copy.is_some(),
             prior: None,
         })
-    }
-
-    /// Bind the lane cost profile of `arch` at the root, before the first lane is admitted
-    /// ([`crate::mesh_lane_protocol::MeshRoot::bind_cost_arch`], unchanged).
-    // G12 input: executor-local pass-through to the existing root surface; the scheduler's own
-    // interfaces are untouched.
-    pub(crate) fn bind_cost_arch(&mut self, arch: &str) {
-        self.root.bind_cost_arch(arch);
     }
 
     /// A lane's first decode step: the root learns the request (the seed is
@@ -203,7 +202,7 @@ impl LaneProto {
             rng_seed: a.rng_seed,
             prompt: a.prompt.to_vec(),
             spec_k: a.spec_k,
-            head: if retired {
+            head: if retired && !a.owes_rows {
                 crate::mesh_lane_protocol::HeadState::Free
             } else {
                 crate::mesh_lane_protocol::HeadState::Aligned
@@ -316,9 +315,10 @@ impl LocalLaneRank<'_> {
         let vocab = bundle.lane_vocab();
         let epochs: Vec<RequestEpoch> = plan.lanes.iter().map(|l| l.key.request_epoch).collect();
         let spec_config: Option<LaneSpecConfig> = store.spec();
-        let lane_eos = spec_config
-            .and_then(|config| config.end_of_turn)
-            .unwrap_or(bundle.config.eos_token_id);
+        let lane_eos = store.lane_eos(bundle.config.eos_token_id);
+        // DFlash2 windows run on an external-verify store only; read it from the
+        // store this rank holds (the bundle's slot is empty during the step).
+        let dflash_windows = store.external_rows() > 1;
         let parts = store.step_parts(&epochs)?;
         let crate::lane::StepParts {
             mut lanes,
@@ -340,6 +340,11 @@ impl LocalLaneRank<'_> {
             ));
         }
         let dec_rows: Vec<usize> = plan.lanes.iter().map(|l| l.rows.len()).collect();
+
+        // An armed DFlash2 drafter reads every committed row's features.
+        let layer_capture = bundle
+            .dflash_lane_capture(dflash_windows, n_dec)
+            .map_err(|e| e.to_string())?;
 
         // Arm the ring, then take the target ticket, of every Verify lane
         // (native, copy and forced windows alike).
@@ -373,6 +378,7 @@ impl LocalLaneRank<'_> {
                 top1: &top1.sub_offset(0, n_dec * std::mem::size_of::<i32>()),
                 wide_hidden: hidden,
                 vocab_shard: None,
+                layer_capture,
             };
             let forwarded =
                 forward_lanes(gpu, bundle, &mut rows, &out, &policy).map_err(|e| e.to_string());
@@ -385,13 +391,14 @@ impl LocalLaneRank<'_> {
             }
             forwarded?;
         }
-        gpu.hip
-            .memcpy_dtoh(
-                &mut top1_host[..n_dec * std::mem::size_of::<i32>()],
-                &top1.buf,
-            )
-            .map_err(|e| e.to_string())?;
-        gpu.take_device_wait_error().map_err(|e| e.to_string())?;
+        // Stream-ordered on the compute stream, not a blocking null-stream copy: that copy parks a
+        // packet on the null stream's own hardware queue for the whole forward, and when the queue
+        // mapper puts that queue on the compute queue's CP pipe every dispatch pays a time slice.
+        gpu.dtoh_stream_ordered(
+            &mut top1_host[..n_dec * std::mem::size_of::<i32>()],
+            &top1.buf,
+        )
+        .map_err(|e| e.to_string())?;
         // The window's forward is retired on this rank: the D2 expert tail (when installed)
         // judges it and rewrites its decode tables before the next window launches.
         if let Some(gather) = bundle
@@ -404,7 +411,7 @@ impl LocalLaneRank<'_> {
 
         // A sampled lane's argmax picks are replaced by its sampler's draws; a
         // greedy lane takes the unchanged argmax path. On the device
-        // (`HIPFIRE_QWEN4_LANE_DEVICE_SAMPLE`) every sampled lane of the step is
+        // (exact gfx1201) every sampled lane of the step is
         // drawn by one `lane_sample_device` call; else each by `lane_sample_step`
         // (one D2H of the request's logits rows).
         let mut picks: Vec<Vec<u32>> = Vec::with_capacity(plan.lanes.len());
@@ -640,7 +647,12 @@ impl LaneMeshExecutor for LocalLaneRank<'_> {
             if is_probe_op(&flight.start.lanes[plan_of[slot]], op.position) {
                 save_probe_state(&mut **lane);
             }
-            let Qwen4LaneState { state, spec, .. } = &mut **lane;
+            let Qwen4LaneState {
+                state,
+                spec,
+                window,
+                ..
+            } = &mut **lane;
             let spec = spec
                 .as_mut()
                 .ok_or_else(|| rank_error("draft_step: drafting lane lost its MTP state"))?;
@@ -648,7 +660,6 @@ impl LaneMeshExecutor for LocalLaneRank<'_> {
                 head,
                 draft,
                 pending_hidden,
-                window,
                 ..
             } = spec;
             let window_position = window
@@ -666,16 +677,13 @@ impl LaneMeshExecutor for LocalLaneRank<'_> {
             }))
             .map_err(|e| rank_error(format!("draft_step: draft step {j}: {e}")))?;
         }
-        // One D2H for every active lane.
+        // One D2H for every active lane, stream-ordered (see the readback in `verify_device`).
         let bytes = round.ops.len() * slot_bytes;
-        gpu.hip
-            .memcpy_dtoh(
-                &mut spec_store.draft_top1_host[..bytes],
-                &spec_store.draft_top1.buf,
-            )
-            .map_err(|e| rank_error(format!("draft_step: draft download: {e}")))?;
-        gpu.take_device_wait_error()
-            .map_err(|e| rank_error(format!("draft_step: draft download: {e}")))?;
+        gpu.dtoh_stream_ordered(
+            &mut spec_store.draft_top1_host[..bytes],
+            &spec_store.draft_top1.buf,
+        )
+        .map_err(|e| rank_error(format!("draft_step: draft download: {e}")))?;
         let mut proposals = Vec::with_capacity(round.ops.len());
         for (slot, (op, lane)) in round.ops.iter().zip(lanes.iter_mut()).enumerate() {
             let top = &spec_store.draft_top1_host[slot * slot_bytes..(slot + 1) * slot_bytes];
@@ -716,9 +724,8 @@ impl LaneMeshExecutor for LocalLaneRank<'_> {
                 }
             }
             let window = lane
-                .spec
+                .window
                 .as_mut()
-                .and_then(|s| s.window.as_mut())
                 .ok_or_else(|| rank_error("draft_step: window vanished"))?;
             let j = op.position - window.position;
             // The singleton's early stop, statement for statement.
@@ -852,8 +859,15 @@ impl LaneMeshExecutor for LocalLaneRank<'_> {
                         )));
                     }
                 }
-                if let Some(w) = lane.spec.as_mut().and_then(|s| s.window.as_mut()) {
+                if let Some(w) = lane.window.as_mut() {
                     w.prepared = Some(prepared.lane);
+                }
+            } else if rows > 1 {
+                // An external-verify lane: the head-free target half.
+                let target = prepare_target_only(bundle, gpu, &mut *lane, d, vl, first)
+                    .map_err(rank_error)?;
+                if let Some(w) = lane.window.as_mut() {
+                    w.prepared = Some(PreparedRankLane::TargetOnly { target });
                 }
             }
             if rows == 1 && !d.forced && d.emitted != lane_picks[..1] {
@@ -889,12 +903,7 @@ impl LaneMeshExecutor for LocalLaneRank<'_> {
                 let Some(lane) = store.lane_mut(&epoch) else {
                     continue;
                 };
-                let Some(prepared) = lane
-                    .spec
-                    .as_mut()
-                    .and_then(|s| s.window.as_mut())
-                    .and_then(|w| w.prepared.take())
-                else {
+                let Some(prepared) = lane.window.as_mut().and_then(|w| w.prepared.take()) else {
                     continue;
                 };
                 if let Err(error) = publish_rank_lane(bundle, gpu, lane, prepared) {
@@ -978,12 +987,13 @@ pub(crate) fn plan_and_draft(
     store: &mut Qwen4LaneStore,
     requests: &[(RequestEpoch, usize)],
     forced: &[(RequestEpoch, Vec<u32>)],
+    external: &[(RequestEpoch, Vec<u32>)],
 ) -> Result<Vec<LaneDraft>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
     let mut proto = store.take_proto()?;
-    let result = plan_and_draft_with(bundle, gpu, store, &mut proto, requests, forced);
+    let result = plan_and_draft_with(bundle, gpu, store, &mut proto, requests, forced, external);
     store.put_proto(proto);
     result
 }
@@ -995,6 +1005,7 @@ fn plan_and_draft_with(
     proto: &mut LaneProto,
     requests: &[(RequestEpoch, usize)],
     forced: &[(RequestEpoch, Vec<u32>)],
+    external: &[(RequestEpoch, Vec<u32>)],
 ) -> Result<Vec<LaneDraft>, String> {
     let mut order: Vec<(usize, RequestEpoch, usize, SamplingMode)> =
         Vec::with_capacity(requests.len());
@@ -1051,7 +1062,7 @@ fn plan_and_draft_with(
         copy_take_cap: copy.map_or(0, |c| c.take_cap),
         lab: store.routes(),
         pp_microbatch_lanes: None,
-        head_lag_rows: copy.map_or(0, |c| c.config.head_lag_rows),
+        head_lag_rows: store.head_lag_rows(),
     };
     let LaneProto {
         root,
@@ -1063,7 +1074,7 @@ fn plan_and_draft_with(
     // The price of a published copy window settles here (never eagerly).
     let prior_evidence = prior.take();
     let start = root
-        .plan_window(prior_evidence.as_ref(), &lane_requests, &budgets)
+        .plan_window_external(prior_evidence.as_ref(), &lane_requests, external, &budgets)
         .map_err(|e| format!("draft_step: {e}"))?;
     let mut exec = LocalLaneRank {
         bundle,
@@ -1112,8 +1123,7 @@ fn plan_and_draft_with(
             let window = exec
                 .store
                 .lane_mut(epoch)
-                .and_then(|lane| lane.spec.as_mut())
-                .and_then(|spec| spec.window.as_mut())
+                .and_then(|lane| lane.window.as_mut())
                 .ok_or_else(|| "draft_step: window vanished".to_string())?;
             window.drafts = drafts.clone();
         }
@@ -1407,6 +1417,15 @@ mod tests {
     /// committed IDs, the pooled cost fit and every lane's retirement are the
     /// old route's, over lanes that skip steps, steps that ran a prefill tile
     /// and the three route modes.
+    #[test]
+    fn single_store_lanes_take_the_arch_cost_profile() {
+        let proto = |arch: &str| LaneProto::new(None, arch).unwrap();
+        assert_eq!(proto("gfx1201").root.cost_profile_name(), "gfx1201");
+        assert_eq!(proto("gfx942").root.cost_profile_name(), "gfx942");
+        assert_eq!(proto("gfx1151").root.cost_profile_name(), "legacy");
+        assert_eq!(proto("gfx1100").root.cost_profile_name(), "legacy");
+    }
+
     #[test]
     fn single_rank_reducer_reproduces_the_old_lane_route() {
         let mut retired_seen = false;
@@ -1768,6 +1787,35 @@ mod tests {
         let (start, _, _) = single.step(&[Single::request(1, 7)], LabRoutes::Floor, wall(2.0e4));
         assert_eq!(start.lanes[0].route, LaneRoute::ArRetired);
         assert_eq!(start.lanes[0].head, HeadState::Free);
+    }
+
+    // A retired singleton parks with a caught-up head. Its first lane
+    // window must keep that head so it can owe rows after the park.
+    #[test]
+    fn retired_promotion_with_owed_rows_keeps_the_head_aligned() {
+        let mut proto = LaneProto::new(None, "gfx1151").unwrap();
+        let agreement: &[(f32, f32)] = &[(0.5, 4.0); K];
+        proto
+            .admit_decoding(DecodeAdmission {
+                epoch: epoch(1),
+                position: 40,
+                seed: 3,
+                eos: None,
+                rng_seed: 0,
+                prompt: &[1, 2],
+                spec_k: Some(K),
+                promoted: Some((agreement, true)),
+                owes_rows: true,
+            })
+            .unwrap();
+        let mut owed = budgets(LabRoutes::Floor);
+        owed.head_lag_rows = 8;
+        let start = proto
+            .root
+            .plan_window(None, &[Single::request(1, 7)], &owed)
+            .unwrap();
+        assert_eq!(start.lanes[0].route, LaneRoute::ArRetired);
+        assert_eq!(start.lanes[0].head, HeadState::Aligned);
     }
 
     #[test]

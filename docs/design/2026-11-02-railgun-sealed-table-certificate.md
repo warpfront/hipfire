@@ -68,7 +68,7 @@ Analysis is two runs: a collecting run finds shape-correct entry loads; each is 
   ```
   SealedTableRecord { table_arg_offset, bound_kind: "kernarg_u32" | "const_u32", bound_value,
                       entry_bytes: 8, entries: [SealedEntryRecord { pc, class, path, cache, width,
-                      index_expr: "load@<pc>" | "karg32:<off>", guard_pcs }],
+                      index_expr: "load@<pc>" | "karg32:<off>" | "readfirstlane@<pc>", guard_pcs }],
                       accesses: [SealedAccessRecord { pc, class, path, cache, width, entry_pcs }] }
   ```
 * `required_witnesses` is exactly the kinds the case fields imply, sorted (`indexed_bind` for `indexed_effects`, `sealed_table` for `sealed_tables`); unknown kinds are rejected (`KNOWN_WITNESSES`, also checked by `WindowManifest::validate`).
@@ -77,6 +77,8 @@ Analysis is two runs: a collecting run finds shape-correct entry loads; each is 
 * The receipt states one more assumption (`SealedTable: …`, §5.2).
 
 `railgun-cert` runs `analyze_sealed` on every kernel whose unguarded analysis is `Unknown` (no symbol table; it grants nothing: the status comes from the proof). If the proof fails but an entry load had the right shape, the receipt's `unresolved` carries the exact `sealed-*` rule instead of the generic one. Obligations: `SealedTableWitness`.
+
+**Wave-read index (`readfirstlane@<pc>`).** The analysis runs in two stages. `analyze_sealed` runs unchanged first; only when it ends `Unknown` on a kernel that has a `v_readfirstlane_b32` is it rerun once with one more index leaf enabled, and the rerun is adopted only when it is `Conditional` with nothing unresolved (otherwise the first result is returned unchanged, so no existing receipt moves). The leaf is the result of one wave32 `v_readfirstlane_b32` (plain VOP1, ordinary SGPR destination, no modifiers) outside every CFG cycle, named by its definition site: one scalar value of unknown bits, with no EXEC precondition and no relation to `Node::FirstLane`. It indexes an `s_load_b64` entry only (`table + (ext(U) << 3)`, nothing else), and the entry's block must be reached through an exclusive corridor: unique predecessors back to the passing edge of one `s_cbranch_scc0/1` with distinct successors, whose SCC, defined inside the branch block, is exactly the strict unsigned scalar compare `U <u B` (`s_cmp_{lt,gt,ge,le}_u32` in either operand order, true or false edge, never the signed pair) with `B` a constant or a 4-aligned scalar kernarg. Every read through the entry is dominated by the entry load and the table argument's only accesses are qualified entry loads. The leaf is never enabled in the plain, guarded or workgroup-footprint analyses, so a kernel certified through it has no workgroup footprint. The bind side is unchanged: `index_expr` is receipt evidence the binder never parses, and the entry's bound is still checked against the seal (`B <= entries`, `B <= MAX_BOUND`). Tests: `peacemaker-ir` `passes::kernargs::wave_read_tests` (ISA positives and nine negative families), `railgun-cert/tests/sealed_table_readfirstlane.rs`.
 
 ## 4. Runtime: facts, author, witness
 

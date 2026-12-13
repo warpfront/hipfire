@@ -1,0 +1,42 @@
+[package]
+name = "hipfire-arch-inkling2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Inkling-2-Mini looped MoE architecture: Phase-0 visit schedule and CPU oracle"
+
+[features]
+# Lab harness surface: the rdna-compute `lab` hooks the mix PM state oracle (`tests/mix_pm_state_hw.rs`) drives.
+lab = ["rdna-compute/lab"]
+
+[[example]]
+name = "halo_owned_census"
+required-features = ["lab"]
+
+[[example]]
+name = "r9_owned_census"
+required-features = ["lab"]
+
+[dependencies]
+serde_json.workspace = true
+safetensors.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+sha2.workspace = true
+half = "2"
+hip-bridge = { path = "../hip-bridge" }
+hipfire-config = { path = "../hipfire-config" }
+hipfire-dispatch = { path = "../hipfire-dispatch" }
+hipfire-runtime = { path = "../hipfire-runtime" }
+rdna-compute = { path = "../rdna-compute" }
+railgun = { path = "../railgun" }
+railgun-corpus = { path = "../railgun-corpus" }
+
+[dev-dependencies]
+# `expert_m1::lab_force_off`: the old-stock arm of the EXPERT-M1 state oracle.
+rdna-compute = { path = "../rdna-compute", features = ["lab"] }
+# `provision::test_support`: the spawn lock of the fake `from-cache` tests.
+# `halo_owned_census`: admits the railgun-cert receipts the way a pinned object is admitted.
+railgun-corpus = { path = "../railgun-corpus", features = ["test-support"] }
+# `tests/halo_expert_m1_seal.rs` certifies the committed gfx1151 EXPERT-M1 object (offline; dev edge only).
+railgun-cert = { path = "../railgun-cert" }

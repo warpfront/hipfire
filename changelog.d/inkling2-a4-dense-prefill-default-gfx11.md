@@ -1,0 +1,3 @@
+### Changes
+
+- **Inkling-2-Mini blocked prefill defaults to dense A4 + experts A8 on gfx1100 and gfx1151 (`hipfire-arch-inkling2`).** With no activation knob set, the Q/K/V/Rel/gate/O projections run W4A4 and the routed experts stay W4A8. Measured on the shipped `mq4-xts` artifact, pp2048, 4 fresh loads per arm (ABBA BAAB): gfx1100 ×1.025 over A8/A8 (F16 and Q8_0 KV), gfx1151 ×1.045 (F16) / ×1.044 (Q8_0). Paired KLD cost vs A8/A8 (24×2048): WT2 +0.0095, code24 +0.0063 on gfx1100 (+0.0095 / +0.0059 on gfx1201), inside the Qwen quality margin. gfx1201 keeps A8/A8: its dense A4 is slower there (pp2048 ×0.914 F16 / ×0.914 Q8_0). `kernel.gfx11_a8_prefill=true` (`HIPFIRE_GFX11_A8_PREFILL=1`) restores A8/A8.

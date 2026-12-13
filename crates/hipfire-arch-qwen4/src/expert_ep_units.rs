@@ -1592,11 +1592,11 @@ pub fn ep_unit_stage_switches_on(switches: &EpUnitStageSwitches<'_>) -> bool {
 /// [`ep_unit_stage_switches_on`] with the switches read from the process
 /// configuration, for `arch`.
 pub fn ep_unit_stage_on(arch: &str) -> bool {
-    let var = |name: &str| hipfire_config::developer_var(name).ok();
-    let expert_stage = var(crate::gpu_forward::QWEN4_EXPERT_STAGE_ENV);
     ep_unit_stage_switches_on(&EpUnitStageSwitches {
         arch,
-        expert_stage: expert_stage.as_deref(),
+        expert_stage: rdna_compute::FeatureFlags::process()
+            .qwen4_expert_stage
+            .as_deref(),
     })
 }
 
@@ -3247,7 +3247,21 @@ mod loader_support_tests {
                 .unwrap();
                 assert_eq!(
                     ep_unit_host_bytes_ranks(&weights, bytes_of, &plan).unwrap(),
-                    host_mapped_bytes_ranks(&weights, bytes_of, ranks).unwrap(),
+                    host_mapped_bytes_ranks(
+                        &weights,
+                        bytes_of,
+                        &crate::expert_residency::EpExpertSpans::new(
+                            512,
+                            (0..ranks)
+                                .map(|rank| {
+                                    crate::weights::Qwen4EpPlacement { rank, ranks }
+                                        .local_count(512)
+                                })
+                                .collect(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
                     "ranks {ranks} vram_layers {vram_layers}"
                 );
             }

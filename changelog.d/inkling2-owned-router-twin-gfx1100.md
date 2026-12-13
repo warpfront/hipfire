@@ -1,0 +1,3 @@
+### Changes
+
+- **The owned Inkling-2-Mini decode program on exact gfx1100 (7900 XTX) now runs the router projection as one PeaceMaker twin node.** Each of the 48 `convert_f32_to_f16` + `gemm_mw16_set_wmma` pairs of the owned whole-step program is replaced by the certified `inkling2_router_f16_set_pm_gfx1100` object (pinned by its `.co` digest, receipt-admitted at registration), cutting the per-token census from 1312 to 1264 launches with F16 KV and from 1408 to 1360 with Q8_0 KV. Logits, KV, conv state and cursor are bitwise unchanged. The Redline recorder refuses the twin by symbol and by digest, so the retained PM4 tape (the fail-closed fallback) is untouched; the owned receipt-corpus program lists no longer include the two replaced hipcc nodes.

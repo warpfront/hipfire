@@ -33,6 +33,7 @@ pub(crate) mod decode_share_loan;
 pub mod decode_share_shadows;
 /// Target side of the shared DFlash2 drafter (layer capture, embed, head).
 pub(crate) mod dflash_target;
+pub use dflash_target::RankHeadProbe;
 pub mod ep;
 pub mod ep_mesh_lanes;
 pub mod ep_mesh_serve;
@@ -41,13 +42,15 @@ pub mod ep_mesh_serve;
 pub mod ep_reserve;
 pub mod ep_seal;
 pub mod ep_trunk_split;
-/// EP2 vocabulary-sharded target LM head (`HIPFIRE_QWEN4_EP_VOCAB_SHARD`): switch, admission and
-/// the cross-rank exchange.
+/// EP2 vocabulary-sharded target LM head (two exact gfx1201 cards): admission and the
+/// cross-rank exchange.
 pub mod ep_vocab_shard;
 pub mod expert_keep;
 pub use expert_keep::{ExpertKeep, EXPERT_KEEP_METADATA_KEY, EXPERT_KEEP_SCHEMA};
 /// Per-layer contiguous expert slab arenas (K4 loader plan + fulfillment payload).
 pub mod expert_arena;
+pub(crate) mod expert_cache;
+pub mod expert_cache_config;
 /// Per-expert VRAM/host unit planner of an EP rank (D1: static hot set).
 pub mod expert_ep_units;
 /// `<model>.ep.hot-units` sidecar of the Flash-Next EP2 hot-unit loan (calibrated host-read counts).
@@ -71,8 +74,11 @@ pub(crate) mod expert_unit_tail_rank;
 pub mod gpu_forward;
 pub mod gpu_forward_lanes;
 pub mod hc8_sidecar;
+/// Routed-expert Hessian capture of the chunk forward (GPTQ requantization input).
+pub mod hessian_capture;
 /// Measured host-to-device link class (narrow-link G2 and chunk defaults).
 pub mod host_link;
+pub mod image;
 pub mod kv_backend;
 #[cfg(feature = "lab")]
 pub(crate) mod lab_draft_rounds;
@@ -130,6 +136,7 @@ pub mod sym_verdict_cache;
 pub(crate) mod trunk_a8;
 pub mod trunk_overlay;
 pub(crate) mod trunk_route;
+pub mod vision;
 pub mod weights;
 #[cfg(feature = "reference-parity")]
 pub mod wide_verify_oracle;
@@ -147,9 +154,10 @@ pub use artifact::{
     Qwen4HfqmArtifact, Qwen4InventoryReceipt, Qwen4PleRows, SidecarRows,
 };
 pub use config::{
-    ple_head_vocab_sizes, LayerType, Qwen4Config, Qwen4EquationSource, Qwen4FfnConfig,
+    ple_head_vocab_sizes, LayerType, Qwen4Config, Qwen4EquationSource, Qwen4Family, Qwen4FfnConfig,
     Qwen4MtpConfig, Qwen4PleConfig, Qwen4Profile, Qwen4SyntheticProfile, RecurrentStateDType,
-    SourceDType, ARCHITECTURE_NAME, ARCH_ID, MODEL_TYPE, QWEN4_DEFAULT_CONTEXT, QWEN4_MAX_CONTEXT,
+    SourceDType, ARCHITECTURE_NAME, ARCH_ID, MODEL_TYPE, MOE_ARCHITECTURE_NAME, MOE_MODEL_TYPE,
+    MOE_TEXT_MODEL_TYPE, QWEN4_35B_A3B_PROFILE_ID, QWEN4_DEFAULT_CONTEXT, QWEN4_MAX_CONTEXT,
     TEXT_MODEL_TYPE,
 };
 pub use gpu_forward::{

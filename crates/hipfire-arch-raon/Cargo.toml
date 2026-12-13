@@ -20,7 +20,7 @@ serde_json.workspace = true
 [features]
 lab = []
 default = ["deltanet"]
-deltanet = ["rdna-compute/deltanet", "hipfire-runtime/deltanet"]
+deltanet = ["rdna-compute/deltanet", "hipfire-runtime/deltanet", "hipfire-dispatch/deltanet"]
 
 # Raon module/state/logits/bench oracle (PLAN §6.2). Exercises production
 # launchers; built with --features lab.
@@ -53,9 +53,10 @@ name = "raon_mesh_oracle"
 required-features = ["lab"]
 [dev-dependencies]
 md5 = "0.8"
+railgun-corpus = { path = "../railgun-corpus", features = ["test-support"] }
 
-# One Raon RDA layer (`rda_forward_rows`) on synthetic raw projections: bit digest across
-# HIPFIRE_RAON_RDA_* flags and per-layer timing (needs a gfx1201 GPU). Built with --features lab.
+# One Raon RDA layer (`rda_forward_rows`) on synthetic raw projections: bit digest and per-layer
+# timing (needs a gfx1201 GPU). Built with --features lab.
 [[example]]
 name = "rda_layer_node"
 required-features = ["lab"]

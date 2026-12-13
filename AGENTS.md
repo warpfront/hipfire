@@ -1,6 +1,6 @@
 # AGENTS.md — project notice + rules
 
-Redline = retained PM4/AQL capture-and-replay of an eager decode step. It is the default only where `retained_redline_default` (`crates/hipfire-runtime/src/config.rs`) admits it, always single-device (EP=PP=TP=1): the MQ4R SKU on gfx1100/gfx1151/gfx1201, and, without a drafter, gfx1201 Qwen3.5 dense and Qwen4 (Flash-Next with MTP off), gfx1100 Qwen3.5 dense `.mq3-xt`, the gfx1201 A3B MQ4RS SKU and the gfx1151 DeepSeek V4 MQ2R SKU; Gemma 4, Muse Glimmer and Qwen3.5-family CPU-executed offload are excluded. Since 0.5.0 the MQ4R/MQ4RS/MQ2R SKU is the file's identity (`crates/hipfire-runtime/src/route_sku.rs`: the HFQ metadata key `hipfire_route_sku`, else the registry card `quant`, else for DeepSeek V4 the MQ2R tensor structure), never its file extension; an unregistered, unstamped `.mq4r` file gets no automatic Redline.
+Redline = retained PM4/AQL capture-and-replay of an eager decode step. It is the default only where `retained_redline_default` (`crates/hipfire-runtime/src/config.rs`) admits it, always single-device (EP=PP=TP=1): the MQ4R SKU on gfx1100/gfx1151/gfx1201, and, without a drafter, gfx1201 Qwen3.5 dense and Qwen4 (Flash-Next with MTP off), gfx1100 Qwen3.5 dense with a stored `lm_head` and a uniform MQ3V2 or symmetric MQ4V2 trunk (by weight format from the file's tensors, never its name), the gfx1100 and gfx1201 A3B MQ4RS SKU and the gfx1151 DeepSeek V4 MQ2R SKU; Gemma 4, Muse Glimmer and Qwen3.5-family CPU-executed offload are excluded. Since 0.5.0 the MQ4R/MQ4RS/MQ2R SKU is the file's identity (`crates/hipfire-runtime/src/route_sku.rs`: the HFQ metadata key `hipfire_route_sku`, else the registry card `quant`, else for DeepSeek V4 the MQ2R tensor structure), never its file extension; an unregistered, unstamped `.mq4r` file gets no automatic Redline.
 railgun = certified typed dispatch programs (railgun, railgun-cert, railgun-corpus, railgun-jitcorpus), including railgun::npu (the Strix Halo NPU trunk runtime), D8 and G7. Do not conflate them.
 
 **Engineering lessons (authoritative):** [`docs/methodology/lessons-0.4.5.md`](docs/methodology/lessons-0.4.5.md)
@@ -250,6 +250,18 @@ copy a digest or KLD value into prose. Tools read the data file
    turn it red (`8aab98f1e0`). Fix every failure before you commit. Install
    cargo-deny first with `cargo install --locked cargo-deny`; missing tools
    fail the check.
+   For a fast CPU check of a diff, `scripts/dev/test-changed.py origin/beta` runs
+   the unit tests of the crates it touches, of their dependents, of the crates
+   that embed a changed file (`include_str!` of `kernels/` or `docs/`; their
+   dependents too), of the crates whose `src/` names a changed path, and of
+   railgun-cert. The tests run in parallel with the `ci` cargo profile and the
+   GPU hidden. Install cargo-nextest first. CI still runs the full suite. On
+   halo, a selection exits 100 because of 3 known failures. A selection with
+   rdna-compute has `ar_hc_write::tests::{kernel,sp_kernel}_source_compiles_for_gfx1201`:
+   they need the gfx1201 compiler, which CI installs and halo does not have. A
+   selection with hipfire-cli has
+   `config_tui_launch_is_unaffected_by_a_child_pinning_the_historical_script_inode`:
+   it needs `/bin/true`, which NixOS does not have.
 8. **Measurement hygiene is not optional.** Every timing claim follows
    [`docs/methodology/lessons-0.4.5.md`](docs/methodology/lessons-0.4.5.md) § 4:
    distinct prompts or nonces in C>1 greedy comparisons, a checked reducer,

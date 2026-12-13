@@ -1,0 +1,3 @@
+### Quantizer
+
+- **`--qwen4-flash-next` production admission is config/index-driven, so a Qwen4-35B-A3B artifact can be built.** The shard, tensor, I64, vision and output-entry counts, the PLE row geometry and the routed-expert geometry are derived from the source's `config.json` and safetensors index instead of the Flash-Next constants, which remain as a checked case asserted when the parsed profile is Flash-Next. The tokenizer, chat template and tokenizer config fall back to `<source>/tokenizer-compat/` when the top-level file is absent, and the artifact's root `model_type` is the source config's own.

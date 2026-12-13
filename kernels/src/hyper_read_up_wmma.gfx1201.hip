@@ -31,6 +31,9 @@ static __device__ __forceinline__ float hru12_bf16r(float v) {
 __device__ float* hru12_dump_ptr;
 #endif
 
+// HRU2_V2_ONLY (the 35B low-rank-256 build) keeps only the `_v2` entry: the baseline and `_t128`
+// entries below are rank-generic and already exist in the Flash-Next module.
+#ifndef HRU2_V2_ONLY
 extern "C" __global__ __launch_bounds__(256) void hyper_read_up_wmma_bf16_gfx1201(
     const unsigned short* __restrict__ W,
     const unsigned short* __restrict__ X,
@@ -195,6 +198,7 @@ extern "C" __global__ __launch_bounds__(256) void hyper_read_up_wmma_bf16_gfx120
     mp[0] = float4{out[0], out[1], out[2], out[3]};
     mp[1] = float4{out[4], out[5], out[6], out[7]};
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // v2 (HIPFIRE_QWEN4_HC_UP_V2): bytewise the `_t128` entry's output, built for the 300 W power cap
@@ -220,10 +224,27 @@ extern "C" __global__ __launch_bounds__(256) void hyper_read_up_wmma_bf16_gfx120
 //     with the baseline expression, with the operand order of the baseline's compiled
 //     v_fma_mix_f32 / v_add_f32 pinned so NaN payload selection matches.
 // Grid [hidden / 16, G], G <= ceil(N / 16); block 512 threads; dynamic LDS
-// 64 * (K + 8) * 2 + 16384 bytes.  hidden % 16 == 0, K == 320.
-#define HRU2_K 320
+// 64 * (K + 8) * 2 + 16384 bytes.  hidden % 16 == 0, K == HRU2_K (320: Flash-Next).  The 35B
+// (low rank 256) builds this source with HRU2_K_DEF 256, HRU2_XB_DEF 4 (XB, the K steps whose X
+// loads are in flight, must divide K / 16; it only paces the loads, the WMMA chain is the same
+// ascending K) and HRU2_ENTRY renamed (`HYPER_READ_UP_WMMA_GFX1201_K256_SRC`).  HRU2_X16 (the 35B
+// MoE-input build, `HYPER_READ_UP_WMMA_GFX1201_K256_X16_SRC`) adds a trailing `mixed16` operand: the
+// F16 copy of every stored `mixed` value, `(_Float16)` round-to-nearest-even of the very float the
+// F32 store receives (`convert_f32_to_f16` of `mixed`, byte for byte), so its F16 consumers skip
+// that conversion launch.
+#ifndef HRU2_K_DEF
+#define HRU2_K_DEF 320
+#endif
+#ifndef HRU2_XB_DEF
+#define HRU2_XB_DEF 5
+#endif
+#ifndef HRU2_ENTRY
+#define HRU2_ENTRY hyper_read_up_wmma_bf16_gfx1201_v2
+#endif
+#define HRU2_K HRU2_K_DEF
 #define HRU2_KSTEPS (HRU2_K / 16)
-#define HRU2_XB 5
+#define HRU2_XB HRU2_XB_DEF
+static_assert((HRU2_K / 16) % HRU2_XB == 0, "HRU2_XB must divide the K steps");
 #define HRU2_WAVES 16
 #define HRU2_LUT_LO 0x3b80u
 #define HRU2_LUT_HI 0x42b2u
@@ -274,14 +295,19 @@ static __device__ __forceinline__ void hru2_baseline_epilogue(
     }
 }
 
-extern "C" __global__ __launch_bounds__(HRU2_WAVES * 32) void hyper_read_up_wmma_bf16_gfx1201_v2(
+extern "C" __global__ __launch_bounds__(HRU2_WAVES * 32) void HRU2_ENTRY(
     const unsigned short* __restrict__ W,
     const unsigned short* __restrict__ X,
     const _Float16* __restrict__ normalized,
     float* __restrict__ mixed,
     int hidden,
     int K,
-    int N) {
+    int N
+#ifdef HRU2_X16
+    ,
+    _Float16* __restrict__ mixed16
+#endif
+    ) {
     constexpr int LDW = HRU2_K + 8;
     extern __shared__ unsigned short hru2_w[];
     unsigned* const tab = (unsigned*)((char*)hru2_w + 64 * LDW * 2);
@@ -399,6 +425,14 @@ extern "C" __global__ __launch_bounds__(HRU2_WAVES * 32) void hyper_read_up_wmma
             float4* mp = (float4*)(mixed + (size_t)token * hidden + jb);
             mp[0] = float4{out[0], out[1], out[2], out[3]};
             mp[1] = float4{out[4], out[5], out[6], out[7]};
+#ifdef HRU2_X16
+            // convert_f32_to_f16 of the F32 row just stored: the same float, the same cast.
+            typedef _Float16 __attribute__((ext_vector_type(8))) hru2_half8_t;
+            hru2_half8_t h;
+#pragma unroll
+            for (int i = 0; i < 8; i++) h[i] = (_Float16)out[i];
+            *(hru2_half8_t*)(mixed16 + (size_t)token * hidden + jb) = h;
+#endif
         }
     }
 }

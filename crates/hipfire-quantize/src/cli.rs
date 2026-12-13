@@ -15,6 +15,15 @@ pub(crate) enum MoeExpertDown {
     Mq4g128v2Symmetric,
 }
 
+/// Routed-expert grid of the Qwen4 producer (`--qwen4-expert-grid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Qwen4ExpertGrid {
+    /// The production asymmetric per-128 encoder.
+    Asymmetric,
+    /// Symmetric RTN, `z = f16(-8 s)`.
+    Symmetric,
+}
+
 /// Candidate grid for the A4-aware AWQ alpha search (`--awq-a4-grid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum AwqA4Grid {
@@ -65,11 +74,42 @@ pub(crate) struct QuantizeArgs {
     pub input: Option<String>,
 
     /// Produce the native Qwen4/Qwen3.8-Flash-Next streaming artifact.  This
-    /// transactional path always includes typed PLE metadata, all PLE shards,
+    /// transactional text path includes typed PLE metadata, all PLE shards,
     /// and native MTP experts.  It reads no legacy recipe flags: imatrix, AWQ,
     /// symmetric-requant, tier and Hessian controls are refused, not ignored.
+    /// Combine with `--vision-only` to produce only the vision companion;
+    /// remote sources fetch only its shard headers and visual payload ranges.
     #[arg(long, conflicts_with = "flux_pipe")]
     pub qwen4_flash_next: bool,
+    /// With `--qwen4-flash-next`: write the routed experts from the solved
+    /// records in DIR (`hipfire-quantize qwen4-gptq3 solve --out DIR`) instead
+    /// of encoding them from the BF16 source. A record is already the final
+    /// code and scale of every weight; an expert without a record (a layer
+    /// that was not solved, or the native MTP experts) is encoded by the
+    /// symmetric RTN encoder and counted in the summary. The production
+    /// layout (qt44 gate/up, qt53 down) is unchanged and the calibration
+    /// provenance is recorded in the artifact metadata.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_expert_codes: Option<PathBuf>,
+    /// With `--qwen4-flash-next`: the grid of the routed experts. `asymmetric`
+    /// (the default) is the unchanged production encoder. `symmetric` encodes
+    /// every routed expert (trunk and native MTP) with the symmetric RTN encoder
+    /// (`z = f16(-8 s)`, same qt44/qt53 layout) and stamps the calibration
+    /// provenance `rtn-sym` in the artifact metadata. `--qwen4-expert-codes`
+    /// implies `symmetric` and refuses `asymmetric`.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "GRID",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_expert_grid: Option<Qwen4ExpertGrid>,
     /// Explicit non-production bounded fixture mode for exercising the full
     /// transactional writer with a compact local component. Production remains
     /// the default and keeps the pinned checkpoint admission counts.
@@ -89,12 +129,13 @@ pub(crate) struct QuantizeArgs {
           conflicts_with_all = ["qwen4_flash_next", "flux_pipe", "mq4v2_final_codes",
                                 "mq3v2_final_codes", "mq2v2_final_codes", "reap_overlay"])]
     pub recipe: Option<String>,
-    /// `--recipe stock-fp8-mtp-sidecar` only: the stock-FP8 AR artifact the
-    /// sidecar extends.
+    /// `--recipe stock-fp8-mtp-sidecar`: the stock-FP8 AR artifact the
+    /// sidecar extends. `--format inkling2-dspark-bf16`: the Inkling-2 trunk
+    /// HFQ (legacy or XTS) the DSpark sidecar pairs with.
     #[arg(long, value_name = "MODEL_HFQ")]
     pub base: Option<String>,
-    /// `--recipe stock-fp8-mtp-sidecar` only: refuse a base whose whole-file
-    /// SHA-256 is not this value (64 hex digits).
+    /// `--recipe stock-fp8-mtp-sidecar` / `--format inkling2-dspark-bf16`:
+    /// refuse a base whose whole-file SHA-256 is not this value (64 hex digits).
     #[arg(long = "base-sha256", value_name = "HEX")]
     pub base_sha256: Option<String>,
     /// Developer-only (build feature `qwen4-dev-profiles`): produce a COMPLETE
@@ -111,7 +152,8 @@ pub(crate) struct QuantizeArgs {
     pub qwen4_dev_tiny: Option<String>,
 
     /// Destination HFQ file.  With `--recipe stock-fp8-mtp-sidecar` it
-    /// defaults to `<base file name>.mtp` beside the base.
+    /// defaults to `<base file name>.mtp` beside the base; with `--format
+    /// inkling2-dspark-bf16` to `<base stem>-dspark.<ext>` beside it.
     #[arg(
         long,
         value_name = "PATH",
@@ -304,6 +346,13 @@ pub(crate) struct QuantizeArgs {
     #[arg(long)]
     pub mq4v2_symmetric: bool,
 
+    /// Inkling-2-Mini (arch 24) only: keep the 24 router matrices `mlp.gate.weight` as F16
+    /// from the source instead of the legacy qt44 encoding. Builds the `A_R` ablation control
+    /// (the shipped RTN layout with only the routers replaced); every other tensor is
+    /// unchanged. Already implied by `--tier xt --mq4v2-symmetric` (the XTS layout).
+    #[arg(long)]
+    pub inkling2_f16_router: bool,
+
     /// Raon-1-mini only: write attention-class projections with K % 256 == 0 (RDA q/k/v/g/o,
     /// MLA q_a/kv_a/kv_b/g/o) as MQ8G256 (qt14, FWHT256 sign seeds 42/1042) from the BF16
     /// source instead of Q8F16. Records recipe `raon-...-mq8g256-attn/v1`; default unchanged.
@@ -418,7 +467,8 @@ pub(crate) struct QuantizeArgs {
 
     /// Vision-tower-only sidecar shorthand: `--include-vision` plus
     /// `--include-prefix model.visual.` (an explicit `--include-prefix`
-    /// still wins). Emits the shared `qwen3.8-27b-vision.hfq` sidecar.
+    /// still wins). With `--qwen4-flash-next`, emits the complete Flash Next
+    /// visual tower and merger instead; requires production component mode.
     #[arg(long)]
     pub vision_only: bool,
 
@@ -463,6 +513,8 @@ pub(crate) enum Route {
     Qwen4StockFp8,
     /// `--recipe stock-fp8-mtp-sidecar` MTP head sidecar of a stock FP8 artifact.
     Qwen4StockMtpSidecar,
+    /// `--format inkling2-dspark-bf16` Inkling-2 DSpark draft sidecar of a trunk.
+    Inkling2Dspark,
     /// `--qwen4-dev-tiny` complete developer tiny checkpoint (feature-gated).
     #[cfg(feature = "qwen4-dev-profiles")]
     Qwen4DevTiny,
@@ -488,6 +540,7 @@ const EVERY: &[Route] = &[
     Qwen4,
     Qwen4StockFp8,
     Qwen4StockMtpSidecar,
+    Inkling2Dspark,
     FinalCodes,
     EarlySpecial,
     Raon,
@@ -501,6 +554,7 @@ const EVERY: &[Route] = &[
     Qwen4,
     Qwen4StockFp8,
     Qwen4StockMtpSidecar,
+    Inkling2Dspark,
     Qwen4DevTiny,
     FinalCodes,
     EarlySpecial,
@@ -520,6 +574,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
             Qwen4,
             Qwen4StockFp8,
             Qwen4StockMtpSidecar,
+            Inkling2Dspark,
             FinalCodes,
             EarlySpecial,
             Raon,
@@ -535,6 +590,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
             Qwen4,
             Qwen4StockFp8,
             Qwen4StockMtpSidecar,
+            Inkling2Dspark,
             Qwen4DevTiny,
             FinalCodes,
             EarlySpecial,
@@ -547,13 +603,15 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("output", EVERY),
     ("threads", EVERY),
     ("qwen4_flash_next", &[Qwen4]),
+    ("qwen4_expert_codes", &[Qwen4]),
+    ("qwen4_expert_grid", &[Qwen4]),
     ("qwen4_component_mode", &[Qwen4, Qwen4StockFp8]),
     ("recipe", &[Qwen4StockFp8, Qwen4StockMtpSidecar]),
-    ("base", &[Qwen4StockMtpSidecar]),
-    ("base_sha256", &[Qwen4StockMtpSidecar]),
+    ("base", &[Qwen4StockMtpSidecar, Inkling2Dspark]),
+    ("base_sha256", &[Qwen4StockMtpSidecar, Inkling2Dspark]),
     #[cfg(feature = "qwen4-dev-profiles")]
     ("qwen4_dev_tiny", &[Qwen4DevTiny]),
-    ("format", &[EarlySpecial, Raon, Main]),
+    ("format", &[Inkling2Dspark, EarlySpecial, Raon, Main]),
     ("head_quant", &[EarlySpecial]),
     ("head_only", &[EarlySpecial]),
     ("arch_id", &[ReapOverlay, Main]),
@@ -572,6 +630,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("imatrix", &[Main]),
     ("awq_alpha", &[Main]),
     ("mq4v2_symmetric", &[Raon, Main]),
+    ("inkling2_f16_router", &[Main]),
     ("raon_attn_mq8", &[Raon]),
     ("hessian_dir", &[Main]),
     ("tier_ratio", &[Main]),
@@ -603,7 +662,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("include_vision", &[Main]),
     ("vision_quant", &[Main]),
     ("include_prefix", &[Main]),
-    ("vision_only", &[Main]),
+    ("vision_only", &[Main, Qwen4]),
     ("tier", &[Raon, Main]),
     ("fixed_tier", &[Main]),
 ];
@@ -614,6 +673,7 @@ fn route_label(route: Route) -> &'static str {
         Qwen4 => "--qwen4-flash-next",
         Qwen4StockFp8 => "--recipe stock-fp8",
         Qwen4StockMtpSidecar => "--recipe stock-fp8-mtp-sidecar",
+        Inkling2Dspark => "--format inkling2-dspark-bf16",
         #[cfg(feature = "qwen4-dev-profiles")]
         Qwen4DevTiny => "--qwen4-dev-tiny",
         FinalCodes => "--mq*v2-final-codes",
@@ -717,6 +777,48 @@ mod route_tests {
             AwqA4Grid::Wide.alphas(),
             &crate::calibration::AWQ_A4_WIDE_ALPHAS[..]
         );
+    }
+
+    #[test]
+    fn expert_codes_need_the_qwen4_producer_and_exclude_vision_only() {
+        let parse = |argv: &[&str]| {
+            QuantizeArgs::command().try_get_matches_from(
+                std::iter::once("hipfire-quantize")
+                    .chain(["--input", "i", "--output", "o"])
+                    .chain(argv.iter().copied()),
+            )
+        };
+        assert!(parse(&["--qwen4-expert-codes", "d"]).is_err());
+        assert!(parse(&["--qwen4-flash-next", "--qwen4-expert-codes", "d"]).is_ok());
+        assert!(parse(&[
+            "--qwen4-flash-next",
+            "--vision-only",
+            "--qwen4-expert-codes",
+            "d"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn expert_grid_needs_the_qwen4_producer_and_excludes_vision_only() {
+        let parse = |argv: &[&str]| {
+            QuantizeArgs::command().try_get_matches_from(
+                std::iter::once("hipfire-quantize")
+                    .chain(["--input", "i", "--output", "o"])
+                    .chain(argv.iter().copied()),
+            )
+        };
+        assert!(parse(&["--qwen4-expert-grid", "symmetric"]).is_err());
+        assert!(parse(&["--qwen4-flash-next", "--qwen4-expert-grid", "symmetric"]).is_ok());
+        assert!(parse(&["--qwen4-flash-next", "--qwen4-expert-grid", "asymmetric"]).is_ok());
+        assert!(parse(&["--qwen4-flash-next", "--qwen4-expert-grid", "lloyd"]).is_err());
+        assert!(parse(&[
+            "--qwen4-flash-next",
+            "--vision-only",
+            "--qwen4-expert-grid",
+            "symmetric"
+        ])
+        .is_err());
     }
 
     #[test]
@@ -1008,6 +1110,39 @@ mod route_tests {
     }
 
     #[test]
+    fn inkling2_dspark_route_reads_only_format_input_base_sha_and_output() {
+        let base = [
+            "--format",
+            "inkling2-dspark-bf16",
+            "--input",
+            "i",
+            "--base",
+            "b.hfq",
+        ];
+        let args =
+            <QuantizeArgs as clap::FromArgMatches>::from_arg_matches(&matches(&base)).unwrap();
+        assert_eq!(crate::pipeline::route_for(&args), Inkling2Dspark);
+        reject_unreachable(&matches(&base), Inkling2Dspark).unwrap();
+        let mut full = base.to_vec();
+        full.extend(["--base-sha256", "ab", "--output", "o"]);
+        reject_unreachable(&matches(&full), Inkling2Dspark).unwrap();
+        for (flag, value) in [
+            ("--awq", None),
+            ("--imatrix", Some("x")),
+            ("--recipe", Some("stock-fp8")),
+        ] {
+            let mut argv = base.to_vec();
+            argv.push(flag);
+            argv.extend(value);
+            let err = reject_unreachable(&matches(&argv), Inkling2Dspark).unwrap_err();
+            assert!(
+                err.starts_with(&format!("{flag} has no effect")),
+                "{flag}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn defaults_and_readable_flags_pass() {
         // `--format` has a default and `--kmap-mode` too: unset ⇒ not rejected.
         reject_unreachable(&matches(&["--flux-pipe", "p", "--output", "o"]), Flux).unwrap();
@@ -1023,6 +1158,29 @@ mod route_tests {
                 "--imatrix",
                 "x",
             ]),
+            Main,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn qwen4_vision_only_uses_native_route_without_legacy_filters() {
+        let argv = [
+            "--qwen4-flash-next",
+            "--vision-only",
+            "--input",
+            "i",
+            "--output",
+            "o",
+        ];
+        reject_unreachable(&matches(&argv), Qwen4).unwrap();
+        let mut invalid = argv.to_vec();
+        invalid.extend(["--include-prefix", "model.visual."]);
+        assert!(reject_unreachable(&matches(&invalid), Qwen4)
+            .unwrap_err()
+            .starts_with("--include-prefix has no effect"));
+        reject_unreachable(
+            &matches(&["--vision-only", "--input", "i", "--output", "o"]),
             Main,
         )
         .unwrap();

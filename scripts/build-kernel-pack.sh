@@ -10,7 +10,7 @@
 # against the sources, the build compiler and each object's kernel exports, and records the provenance.
 #
 # Outputs, per arch, in --out:
-#   hipfire-kernels-<tag>-<arch>.tar.gz         manifest.json + <arch>/*.{hsaco,hash,index.json}
+#   hipfire-kernels-<tag>-<arch>.tar.gz         manifest.json + <arch>/*.{hsaco,hash,index.json,radiowave.json}
 #   hipfire-kernels-<tag>-<arch>.tar.gz.sha256  `sha256sum` line for the tarball
 #   hipfire-kernels-<tag>-<arch>.manifest.json  copy of the manifest in the tarball
 #
@@ -24,7 +24,7 @@
 #            [--target-dir DIR] [--jobs N] [--rocm-min X.Y] [--rocm-max-exclusive X.Y]
 #            [arch ...]
 #   --commit defaults to the local tag TAG; archs default to every admitted
-#   registry arch (gfx1201 gfx1100 gfx1151 gfx906 gfx942).
+#   registry arch (gfx1201 gfx1100 gfx1151 gfx906 gfx942 gfx1030).
 #   --jobs limits concurrent architectures (default 1). The host-scaled total
 #   compiler budget is split across them, not multiplied; HIPFIRE_PACK_JOBS
 #   overrides that total (still bounded by cores and available RAM).
@@ -71,7 +71,7 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
-[ "${#ARCHS[@]}" -gt 0 ] || ARCHS=(gfx1201 gfx1100 gfx1151 gfx906 gfx942)
+[ "${#ARCHS[@]}" -gt 0 ] || ARCHS=(gfx1201 gfx1100 gfx1151 gfx906 gfx942 gfx1030)
 [ -n "$TAG" ] || { echo "ERROR: --tag is required" >&2; exit 2; }
 if ! git check-ref-format "refs/tags/$TAG" >/dev/null 2>&1 || [[ "$TAG" == -* ]]; then
     echo "ERROR: invalid tag name '$TAG'" >&2
@@ -162,7 +162,7 @@ BUILD_ENV+=("HIPFIRE_PACK_JOBS=$MODULE_JOBS")
 # Caller device/job selection passes through untouched: the pack build itself
 # runs no GPU work, but the caller's ROCR/HIP visibility and cargo job budget
 # must reach the compile workers unchanged (never defaulted or clamped here).
-for name in ROCM_PATH HIP_PATH HIPFIRE_ROCM_ROOT HIPFIRE_ROCM_PATH HIPFIRE_HIPCC HIPFIRE_ROCM_STRICT RUSTUP_TOOLCHAIN ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES HIPFIRE_DEVICES CUDA_VISIBLE_DEVICES CARGO_BUILD_JOBS; do
+for name in ROCM_PATH HIP_PATH HIPFIRE_ROCM_ROOT HIPFIRE_ROCM_PATH HIPFIRE_HIPCC HIPFIRE_ROCM_STRICT RADIOWAVE_BUNDLER RADIOWAVE_READOBJ RADIOWAVE_OBJDUMP RUSTUP_TOOLCHAIN ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES HIPFIRE_DEVICES CUDA_VISIBLE_DEVICES CARGO_BUILD_JOBS; do
     if [ -n "${!name:-}" ]; then
         BUILD_ENV+=("$name=${!name}")
     fi

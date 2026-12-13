@@ -39,21 +39,13 @@ use crate::program::Qwen4LayerScratch;
 /// pass per lane) are the draft's cost. `config` is the trunk config (the
 /// profile lives on it, not on the MTP geometry).
 pub(crate) fn draft_rounds_enabled(config: &Qwen4Config) -> bool {
-    hipfire_config::developer_bool(
-        MTP_DRAFT_ROUNDS_ENV,
-        hipfire_config::topology::qwen4_ep().is_ok_and(|ep| ep >= 2)
-            || config.profile.is_stock_fp8(),
-    )
+    rdna_compute::FeatureFlags::process()
+        .qwen4_mtp_draft_rounds
+        .unwrap_or_else(|| {
+            hipfire_config::topology::qwen4_ep().is_ok_and(|ep| ep >= 2)
+                || config.profile.is_stock_fp8()
+        })
 }
-
-/// `HIPFIRE_QWEN4_MTP_DRAFT_ROUNDS_XBATCH` (default on; `0` ranks every row
-/// with the one-row launches): whether a batched round's draft head shares
-/// one x-batched GEMV over the ranking copy between its rows.
-const MTP_DRAFT_ROUNDS_XBATCH_ENV: &str = "HIPFIRE_QWEN4_MTP_DRAFT_ROUNDS_XBATCH";
-
-/// `HIPFIRE_QWEN4_MTP_DRAFT_PROJ_BATCH` (default on; `0` restores one whole
-/// indexed-attention op per lane): see [`projection_batch`].
-const MTP_DRAFT_PROJ_BATCH_ENV: &str = "HIPFIRE_QWEN4_MTP_DRAFT_PROJ_BATCH";
 
 /// Whether a batched round of `n` lanes splits the indexed attention into ONE
 /// input projection over the `n` rows, each lane's core (its own positions,
@@ -85,13 +77,13 @@ fn projection_batch(gpu: &Gpu, qsa: &Qwen4QsaWeights<'_>, n: usize) -> bool {
             && n <= MTP_DRAFT_LANES_MAX_GFX942
             && weights.iter().all(|w| w.dtype == DType::BF16)
     };
-    n >= 2 && route && hipfire_config::developer_bool(MTP_DRAFT_PROJ_BATCH_ENV, true)
+    n >= 2 && route
 }
 
 /// Whether the hidden FC's `n * hc_count` branch rows run ONE `ProjectLadder::TrunkRowExact`
 /// launch (`HeadRowViews::new`'s `one_launch`) instead of chunks of the few-row window, for a
 /// BF16 `fc_hidden` (`bf16`):
-/// - exact gfx1201: `HIPFIRE_QWEN4_MTP_FC_ONE_LAUNCH` and a row count its BF16 rows-exact route
+/// - exact gfx1201 with a row count its BF16 rows-exact route
 ///   takes in one launch (`Gpu::bf16_rows_exact_one_launch`);
 /// - exact gfx942, in a call wider than the default width (`n > MTP_DRAFT_LANES_MAX`) with at
 ///   most `LANE_ALLROWS_MAX_ROWS` branch rows: `TrunkRowExact` falls through to the BF16 MFMA
@@ -185,8 +177,8 @@ pub(crate) struct MtpRowsScratch {
     /// [`draft_call_capacity`] rows every buffer above holds.
     call_rows: usize,
     /// Pinned, event-fenced staging of the round's token upload
-    /// ([`upload_token_ids`]); `None` when [`MTP_TOKEN_RING_ENV`] is `0`.
-    token_ring: Option<LaneTokenRing>,
+    /// ([`upload_token_ids`]).
+    token_ring: LaneTokenRing,
 }
 
 /// The exact-extent row views a `rows`-lane step needs (HyperNorm infers its
@@ -411,7 +403,7 @@ impl MtpRowsScratch {
 
     pub(crate) fn free_gpu(self, gpu: &mut Gpu) -> Option<hip_bridge::HipError> {
         // The ring drains its pending copies before `token_ids` is freed.
-        let ring_error = self.token_ring.and_then(|ring| ring.free_gpu(gpu));
+        let ring_error = self.token_ring.free_gpu(gpu);
         let tensors = [
             self.token_ids,
             self.embedding_rot,
@@ -654,7 +646,7 @@ fn stage_head_rows(
         token_bytes[row * 4..row * 4 + 4].copy_from_slice(&(lane.token as i32).to_ne_bytes());
     }
     upload_token_ids(
-        rs.token_ring.as_mut(),
+        &mut rs.token_ring,
         gpu,
         &rs.token_ids.buf,
         &token_bytes[..n * 4],
@@ -960,6 +952,8 @@ impl Qwen4MtpGpu {
                 glue_fold,
                 &view.backbone_hidden,
                 &attn.read,
+                dense_ref(weights, &mtp.fc_embedding)?,
+                dense_ref(weights, &mtp.fc_hidden)?,
             )?;
             let (in_proj, out_proj) = projections.map_or((None, None), |(i, o)| (Some(i), Some(o)));
             steps.extend(in_proj.map(Step::IndexedAttention));
@@ -1036,10 +1030,8 @@ impl Qwen4MtpGpu {
         {
             let mut requests: SmallVec<[&mut DraftHeadRequestState; MTP_DRAFT_LANES_MAX]> =
                 lanes.iter_mut().map(|lane| &mut *lane.request).collect();
-            // `HIPFIRE_QWEN4_MTP_DRAFT_ROUNDS_XBATCH=0` ranks each row with the
-            // one-row launches (bisection switch; the bytes are the same).
-            let batch = hipfire_config::developer_bool(MTP_DRAFT_ROUNDS_XBATCH_ENV, true)
-                .then_some((&rs.draft_logits, &rs.draft_rotation));
+            // One x-batched GEMV over the ranking copy (same bytes as the one-row launches).
+            let batch = Some((&rs.draft_logits, &rs.draft_rotation));
             draft.draft_rows_enqueue(gpu, head, &rs.hc_mixed, &mut requests, top1_out, batch)?;
         }
         {
@@ -1180,6 +1172,8 @@ impl Qwen4MtpGpu {
                 glue_fold,
                 &view.backbone_hidden,
                 &attn.read,
+                dense_ref(weights, &mtp.fc_embedding)?,
+                dense_ref(weights, &mtp.fc_hidden)?,
             )?;
             let mut lengths: SmallVec<[(usize, usize, usize, usize, usize); MTP_DRAFT_LANES_MAX]> =
                 SmallVec::new();

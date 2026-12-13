@@ -20,6 +20,10 @@ use crate::families::gemv::WeightRef;
 use crate::types::DispatchError;
 use crate::types::KernelKey;
 use rdna_compute::gdn_stream::GdnStreamPhase;
+use rdna_compute::qsa_dense_fa::{indexed_attention_dense_fa, qsa_dense_fa_applies};
+use rdna_compute::qsa_long_route::{
+    indexed_attention_attend_routed, indexed_attention_select_routed,
+};
 use rdna_compute::qsa_sp_select::QsaSpBlocks;
 use rdna_compute::tensor_ops::gdn_wy_stream::{
     gdn_wy_stream_append, gdn_wy_stream_seal, wy_stream_admitted, GdnWyAppend, GdnWyCarry,
@@ -34,15 +38,14 @@ use rdna_compute::tensor_ops::{
     hyper_norm, hyper_norm_f16, hyper_norm_gate, hyper_norm_gate_k4_outputs,
     hyper_norm_gate_outputs, hyper_read_projected, hyper_read_up_fused, hyper_read_up_fused_rotate,
     hyper_read_up_wmma, hyper_write, hyper_write_norm, indexed_attention_attention,
-    indexed_attention_attention_batch_with_arena, indexed_attention_cache_append_batch,
-    indexed_attention_decode_prologue, indexed_attention_index_key_append_batch,
-    indexed_attention_norm_rope_batch, indexed_attention_pool_rope_incremental,
-    indexed_attention_reuse_selection, indexed_attention_select_batch,
-    indexed_attention_select_batch_mirrored, scale_f32, ArgmaxF32, Bf16Roundtrip, GatedDeltaConv,
-    GatedDeltaConvBatched, GatedDeltaGate, GatedDeltaGateBatched, GatedDeltaParams,
-    GatedDeltaParamsBatched, GatedDeltaStep, GatedDeltaStepBatched, GdnStateFormat,
-    HcActivationFused, HyperNextGates, HyperNorm, HyperNormGate, HyperNormGateK4Outputs,
-    HyperNormGateOutputs, HyperReadProjected, HyperReadUpFused, HyperWrite,
+    indexed_attention_cache_append_batch, indexed_attention_decode_prologue,
+    indexed_attention_index_key_append_batch, indexed_attention_norm_rope_batch,
+    indexed_attention_pool_rope_incremental, indexed_attention_reuse_selection,
+    indexed_attention_select_batch, indexed_attention_select_batch_mirrored, scale_f32, ArgmaxF32,
+    Bf16Roundtrip, GatedDeltaConv, GatedDeltaConvBatched, GatedDeltaGate, GatedDeltaGateBatched,
+    GatedDeltaParams, GatedDeltaParamsBatched, GatedDeltaStep, GatedDeltaStepBatched,
+    GdnStateFormat, HcActivationFused, HyperNextGates, HyperNorm, HyperNormGate,
+    HyperNormGateK4Outputs, HyperNormGateOutputs, HyperReadProjected, HyperReadUpFused, HyperWrite,
     IndexedAttentionAttention, IndexedAttentionAttentionBatch, IndexedAttentionCacheAppendBatch,
     IndexedAttentionDecodePrologue, IndexedAttentionIndexKeyAppendBatch,
     IndexedAttentionNormRopeBatch, IndexedAttentionPoolRope, IndexedAttentionReuseSelection,
@@ -54,8 +57,8 @@ use rdna_compute::tensor_ops::{
     gated_delta_gate_batched_rotate_arena, gated_delta_step_gate_wmma_arena,
     gated_delta_step_gate_wmma_qknormed_arena, indexed_attention_cache_append_batch_arena,
     indexed_attention_index_key_append_batch_arena, indexed_attention_norm_rope_batch_arena,
-    indexed_attention_rope_table, qsa_core_lanes, qsa_lanes_fuse_enabled, Bf16Arena, GdnCoreLane,
-    GdnCoreRowsLane, QsaCoreLane, QsaOutRotate, QSA_CORE_LANE_ROWS,
+    indexed_attention_rope_table, qsa_core_lanes, Bf16Arena, GdnCoreLane, GdnCoreRowsLane,
+    QsaCoreLane, QsaOutRotate, QSA_CORE_LANE_ROWS,
 };
 use rdna_compute::{
     DType, Gpu, GpuTensor, TrunkFamily, QSA_NORM_EPI_HEAD_DIM, QSA_NORM_EPI_ROTARY_DIM,
@@ -98,6 +101,7 @@ fn projection_weight_dtype(dtype: DType) -> bool {
         dtype,
         DType::BF16
             | DType::Q8_0
+            | DType::Q8G256
             | DType::MQ4G256V2
             | DType::MQ4G128V2
             | DType::MQ6G256V2
@@ -333,6 +337,36 @@ pub(super) fn wide_exact_rows(gpu: &Gpu, rows: usize) -> bool {
     wide_exact_route(gpu.route_rows(rows), gpu.few_row_limit())
 }
 
+/// Whether a Q8_0 trunk projection of `route` routing rows takes the F16 WMMA GEMM: the load
+/// declared it (`Gpu::qwen4_q8_prefill_wmma`) and the call is wider than the few-row window
+/// `few_row_limit` (a verify forward raises that limit to its own width, so its rows stay on
+/// the row-exact launches).
+pub(super) fn q8_trunk_prefill_wmma(declared: bool, route: usize, few_row_limit: usize) -> bool {
+    declared && route > few_row_limit
+}
+
+#[cfg(test)]
+mod q8_trunk_prefill_route_tests {
+    use super::q8_trunk_prefill_wmma;
+
+    #[test]
+    fn only_a_declared_call_wider_than_the_few_row_window_takes_the_f16_route() {
+        for route in [1usize, 2, 8, 9, 64, 2048] {
+            assert!(
+                !q8_trunk_prefill_wmma(false, route, 8),
+                "undeclared {route}"
+            );
+        }
+        assert!(!q8_trunk_prefill_wmma(true, 1, 8));
+        assert!(!q8_trunk_prefill_wmma(true, 8, 8));
+        assert!(q8_trunk_prefill_wmma(true, 9, 8));
+        assert!(q8_trunk_prefill_wmma(true, 2048, 8));
+        // A wide verify forward raises the limit to its window: those rows stay exact.
+        assert!(!q8_trunk_prefill_wmma(true, 24, 32));
+        assert!(q8_trunk_prefill_wmma(true, 33, 32));
+    }
+}
+
 /// [`wide_exact_rows`] for the routed-expert chain of the sealed QT44/QT53 MoE.
 /// With `HIPFIRE_QWEN4_WIDE_GROUPED_MOE=1` (developer, default off) a 9..=limit verify
 /// keeps the grouped, expert-unioned route (scatter, grouped gate/up, unscatter,
@@ -410,7 +444,7 @@ fn project_weights_inner(
                 continue;
             }
             let xq = hip(gpu.mq6_i8_prepare_x(input, weight.k, rows))?;
-            // `HIPFIRE_QWEN4_TRUNK_A8_X4`: the F32 members of this K gather into chunks of up to
+            // The F32 members of this K gather into chunks of up to
             // four and launch as one multi-part GEMM (`gemm_mq6sym_i8_prequant_x4`); BF16 members
             // (the chunked GDN qkv) and shapes without an x4 entry launch per member as before.
             let x4 = gpu.qwen4_trunk_a8_x4_enabled();
@@ -644,16 +678,12 @@ fn project_weights_inner(
             }
         }
     }
-    // `HIPFIRE_QWEN4_LWMMA_MULTI_PART` (exact gfx1201, 16..=64 rows past the few-row window): BF16
+    // Exact gfx1201, 16..=64 rows past the few-row window: BF16
     // members of one K that each decline the F16 WMMA route take, one by one, the lane-WMMA arm of
     // `gemm_bf16_xf32_multirow` (`project_rotated`); two to four of them run as ONE multi-part
     // launch instead, each member's bytes that launch's. Not inside an EP prefill wave split
     // (`Gpu::wave_lane_groups`: the one-call-per-lane arm owns those).
-    if !wide_exact
-        && input.dtype == DType::F32
-        && gpu.flags.qwen4_lwmma_multi_part_enabled()
-        && gpu.wave_lane_groups(rows).is_none()
-    {
+    if !wide_exact && input.dtype == DType::F32 && gpu.wave_lane_groups(rows).is_none() {
         for i in 0..projections.len() {
             let (weight, _) = projections[i];
             if done[i] || weight.dtype != DType::BF16 {
@@ -1126,9 +1156,9 @@ fn rotate_input(
     rotation: Option<&GpuTensor>,
 ) -> Result<Option<GpuTensor>, DispatchError> {
     let basis = match weight.dtype {
-        // BF16 and Q8F16 read the natural activation: neither carries an FWHT
-        // basis, so no rotation is owed and the scratch stays untouched.
-        DType::BF16 | DType::Q8_0 => return Ok(None),
+        // BF16, Q8F16 and the Q8G256 decode copies read the natural activation: none carries an
+        // FWHT basis, so no rotation is owed and the scratch stays untouched.
+        DType::BF16 | DType::Q8_0 | DType::Q8G256 => return Ok(None),
         dtype => rotation_basis(dtype).ok_or(DispatchError::UnsupportedVariant {
             family: "layer-operations",
             variant: "unprojectable-payload",
@@ -1191,16 +1221,32 @@ fn project_rotated(
         }
         return Ok(());
     }
+    // The Q8G256 decode copy (the Qwen4-35B-A3B HC mixers on gfx1201 / gfx1151): one launch for the
+    // `1..=few_row_limit` route rows of a decode or verify forward (groups of eight past eight),
+    // each output row bitwise the rows == 1 launch on that activation row.
+    if weight.dtype == DType::Q8G256 {
+        if !(1..=gpu.few_row_limit()).contains(&route)
+            || !Gpu::gemv_q8g_rows_admits(weight.m, weight.k, rows)
+        {
+            return Err(DispatchError::UnsupportedVariant {
+                family: "layer-operations",
+                variant: "q8g256-projection-shape",
+                arch: "",
+                quant: "Q8G256",
+            });
+        }
+        return hip(gpu.gemv_q8g_rows(weight.buf, x, output, weight.m, weight.k, rows));
+    }
     // Few-row Q8F16 (2..=`few_row_limit` route rows) where the multi-row hipcc kernels exist
     // (gfx1100 / gfx1201, and gfx1151 at K > 1536 with its `gemv_q8_0_rows` tile):
     // `gemv_q8_0_rows_exact`, each output row bitwise the rows == 1
     // `gemv_q8_0` decode singleton, weights read once per group of rows. This is the Q8 twin of
     // the MQ6 / MQ4 few-row arms below and what the lane (once-over-all-rows) QSA in / out
-    // stages bind for a Q8F16 trunk-overlay projection. gfx1151 at K <= 1536 keeps its
-    // staged-rows decode kernels in `gemm_q8_0_batched_f32_chunked`; larger row counts keep the
-    // batched GEMM.
+    // stages bind for a Q8F16 trunk-overlay projection. On gfx1151, K <= 1536 and
+    // K = 2560 use the route in `gemm_q8_0_batched_f32_chunked`.
     if weight.dtype == DType::Q8_0
         && (2..=gpu.few_row_limit()).contains(&route)
+        && !(weight.k == 2560 && gpu.arch_caps.is_gfx1151())
         && rdna_compute::gemv::q8_0_rows_exact_route(&gpu.arch, weight.k)
             != rdna_compute::gemv::Q8RowsExactRoute::PerRowSingleton
     {
@@ -1267,15 +1313,20 @@ fn project_rotated(
             gpu.gemm_mq2g256v2(weight.buf, x, output, weight.m, weight.k, rows)
         }
         (DType::Q8_0, false) => gpu.gemv_q8_0(weight.buf, x, output, weight.m, weight.k),
-        // The F32-preserving chunked entry runs the scalar `gemm_q8_0_batched`
-        // kernel in 64-row launches, so the arithmetic the Q8 trunk already
-        // had is unchanged.
-        //
-        // Deliberately not `gemm_q8_0_batched_chunked`: on gfx11/gfx1151 that
-        // routes to the WMMA kernel, which rounds the activations and the
-        // dequantised weights to F16. The trunk is Q8 precisely because these
-        // projections write straight into the residual stream, and decode reads
-        // them with the F32 `gemv_q8_0` — an F16-rounded prefill would also
+        // Q8_0 trunk, more rows than the few-row window: on a Qwen4 geometry that declared the
+        // F16 prefill (`Gpu::qwen4_q8_prefill_wmma`, never the sealed Flash-Next geometry) the
+        // chunked entry, which routes to the F16 WMMA GEMM on a WMMA arch with `K % 32 == 0`
+        // and otherwise to the scalar kernel below.
+        (DType::Q8_0, true)
+            if q8_trunk_prefill_wmma(gpu.qwen4_q8_prefill_wmma, route, gpu.few_row_limit()) =>
+        {
+            gpu.gemm_q8_0_batched_chunked(weight.buf, x, output, weight.m, weight.k, rows)
+        }
+        // Every other Q8_0 prefill keeps the F32-preserving chunked entry (F32 activations and
+        // dequant: gfx1151 few-row calls at K <= 1536 or K = 2560 run row kernels bitwise
+        // `gemv_q8_0`, other calls the scalar `gemm_q8_0_batched` kernel in 64-row launches).
+        // The Flash-Next trunk is Q8 so these projections write straight into the residual
+        // stream in the precision decode reads them with, and an F16-rounded prefill would
         // disagree with decode.
         (DType::Q8_0, true) => {
             gpu.gemm_q8_0_batched_f32_chunked(weight.buf, x, output, weight.m, weight.k, rows)
@@ -1298,18 +1349,6 @@ fn project_rotated(
     hip(result)
 }
 
-/// `HIPFIRE_QWEN4_G942_FOLD_ELEM` (read once; default on, the Route-A twin of
-/// `kernels/src/qwen4_g942_glue_elem.hip` is sealed; `=0` off): the gfx942 C1
-/// elementwise folds. Today: the HC read's few-row down GEMM carries its activation
-/// chain (`bf16_roundtrip_f32`, `scale_f32`, `bf16_roundtrip_f32`, `silu_f32`,
-/// `bf16_roundtrip_f32`) as its output epilogue, six launches to one, bitwise.
-fn g942_fold_elem() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_bool("HIPFIRE_QWEN4_G942_FOLD_ELEM", true)
-    });
-    *ON
-}
-
 /// `HIPFIRE_G942_TRUNK_GEMV=1` (read once): on gfx942, one-row BF16 trunk
 /// projections keep the legacy GEMV arm instead of the MFMA GEMM.
 fn g942_trunk_gemv() -> bool {
@@ -1326,30 +1365,6 @@ fn g942_trunk_gemv() -> bool {
 /// (batched MTP head rounds) ask this before relying on that.
 pub fn g942_bf16_few_rows_invariant(gpu: &Gpu) -> bool {
     gpu.arch_caps.is_gfx942() && !g942_trunk_gemv()
-}
-
-/// `HIPFIRE_G942_ROWS16_CHAIN` (read once, default on; `=0` kills): on gfx942,
-/// a BF16 projection of more than 16 rows takes ⌈rows/16⌉ chained few-row
-/// launches instead of the 32-row-tile entry while the shape's
-/// `rdna_compute::cdna::gfx942::rows16_chain_max_rows` admits it. Same bytes
-/// either way (row-invariant MFMA chain).
-fn g942_rows16_chain() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_bool("HIPFIRE_G942_ROWS16_CHAIN", true)
-    });
-    *ON
-}
-
-/// `HIPFIRE_G942_BF16_WIDE` (read once, default on; `=0` kills): on gfx942, a BF16
-/// projection group of 17.. rows takes the wide entry (`Gpu::gemm_bf16_mfma_gfx942_wide`, one
-/// weight pass per 64 rows) while `rdna_compute::cdna::gfx942::wide_max_rows` admits any of its
-/// members, ahead of the rows16 chain. Same bytes either way (row-invariant MFMA chain; Tier C
-/// `qwen4_gemm_bf16_mfma_gfx942_wide`, rows 1..=64 / 65 / 257 / 1025 on every trunk shape; model
-/// prefill logits and states byte-equal with the switch on and off).
-fn g942_bf16_wide() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_G942_BF16_WIDE", true));
-    *ON
 }
 
 /// Whether a BF16-weight projection takes the gfx942 MFMA GEMM
@@ -1428,10 +1443,8 @@ fn project_g942_mfma(
     // in-kernel staging produces): otherwise every 16-row chain launch
     // re-reads its F32 rows per workgroup and the wide entry converts them
     // in each workgroup.
-    let chain = g942_rows16_chain();
-    let wide = g942_bf16_wide();
     let mut staged: Option<GpuTensor> = None;
-    if (chain || wide) && rows > 16 && input.dtype == DType::F32 {
+    if rows > 16 && input.dtype == DType::F32 {
         let mut scratch = hip(gpu.qwen4_f16_x_scratch(n))?;
         scratch.dtype = DType::BF16;
         hip(gpu.convert_f32_to_bf16(input, &scratch, n))?;
@@ -1457,7 +1470,9 @@ fn project_g942_mfma(
                 )
             })
             .collect();
-        if hip(gpu.gemm_bf16_mfma_gfx942_rows16_chain(&x, &launch, k, rows, chain, wide))? {
+        // `chain` and `wide` both on: the signature keeps `chain` because the gfx942 rows16
+        // grid oracle source is hash-pinned by its hardware receipt.
+        if hip(gpu.gemm_bf16_mfma_gfx942_rows16_chain(&x, &launch, k, rows, true, true))? {
             fused[base..base + members.len()].fill(true);
         }
     }
@@ -1647,14 +1662,28 @@ pub fn hyper_read_prenorm_applies(
 
 /// [`execute_hyper_read_paired`] for a read whose `hyper_norm_gate_outputs`
 /// already ran (the HC row fold wrote its F16 normalized row and `write`'s
-/// gates).  Requires [`hyper_read_prenorm_applies`].
+/// gates).  Requires [`hyper_read_prenorm_applies`].  `mixed_f16`: the read's
+/// F32 `mixed` rows feed a MoE that converts them to F16, so the read tail also
+/// stores that copy when its route admits (`Gpu::take_hc_mixed_f16` hands it on;
+/// nothing changes when the route declines).
 pub fn execute_hyper_read_prenormed(
     gpu: &mut Gpu,
     read: &HyperReadOp<'_>,
     write: &HyperWriteOp<'_>,
+    mixed_f16: bool,
 ) -> Result<(), DispatchError> {
     let mut written = false;
-    execute_hyper_read_inner(gpu, read, false, None, Some(write), &mut written, true)?;
+    execute_hyper_read_core(
+        gpu,
+        read,
+        false,
+        None,
+        Some(write),
+        &mut written,
+        true,
+        None,
+        mixed_f16,
+    )?;
     if written {
         Ok(())
     } else {
@@ -1672,8 +1701,20 @@ fn hc_decode_partitions(dtype: DType, k: usize, route: usize, limit: usize) -> O
     match dtype {
         DType::BF16 if k.is_multiple_of(32) => Some(4),
         DType::Q8_0 if k.is_multiple_of(256) => Some(8),
+        DType::Q8G256 if k.is_multiple_of(256) => Some(4),
         _ => None,
     }
+}
+
+/// Low ranks the HC read's fused up projection takes: 257..=512 on the SIMT fused read and the F16
+/// WMMA read tails (`hidden % 8 == 0`), and 256 (the Qwen4-35B-A3B HC low rank) on the F16 WMMA
+/// read tail alone (`hidden % 16 == 0`): the `hyper_read_up_wmma*` entries serve any
+/// `low_rank % 16 == 0 <= 504`, the SIMT kernel's tile does not reach 256. The callers therefore
+/// take rank 256 only together with their F16 WMMA route.
+fn hc_up_fused_shape(low_rank: usize, hidden: usize) -> bool {
+    low_rank % 8 == 0
+        && ((257..=512).contains(&low_rank) && hidden % 8 == 0
+            || low_rank == 256 && hidden % 16 == 0)
 }
 
 /// The F16 WMMA read route of [`execute_hyper_read_inner`]: the norm writes
@@ -1686,9 +1727,7 @@ fn hyper_read_wmma_route(gpu: &Gpu, op: &HyperReadOp<'_>) -> bool {
         && matches!(op.input_mix_up.dtype, DType::BF16 | DType::HC8E4M3Row)
         && op.input_mix_up.m == wide
         && op.input_mix_up.k == op.low_rank
-        && op.low_rank % 8 == 0
-        && (257..=512).contains(&op.low_rank)
-        && op.hidden % 8 == 0;
+        && hc_up_fused_shape(op.low_rank, op.hidden);
     let f16 = !wide_exact_rows(gpu, op.rows)
         && up_fused
         && matches!(op.input_mix_down.dtype, DType::BF16 | DType::HC8E4M3Row)
@@ -1746,9 +1785,7 @@ fn hyper_read_f16_route(gpu: &Gpu, op: &HyperReadOp<'_>) -> bool {
         && op.input_mix_up.dtype == DType::BF16
         && op.input_mix_up.m == wide
         && op.input_mix_up.k == op.low_rank
-        && op.low_rank % 8 == 0
-        && (257..=512).contains(&op.low_rank)
-        && op.hidden % 8 == 0;
+        && hc_up_fused_shape(op.low_rank, op.hidden);
     !wide_exact_rows(gpu, op.rows)
         && up_fused
         && matches!(op.input_mix_down.dtype, DType::BF16 | DType::HC8E4M3Row)
@@ -2005,6 +2042,7 @@ fn execute_hyper_read_inner(
         gates_written,
         prenormed,
         None,
+        false,
     )
 }
 
@@ -2021,6 +2059,7 @@ fn execute_hyper_read_core(
     gates_written: &mut bool,
     prenormed: bool,
     staged_norm: Option<GpuTensor>,
+    mixed_f16: bool,
 ) -> Result<(), DispatchError> {
     // The HC8 sidecar (`DType::HC8E4M3Row`, exact gfx1201): decode / verify rows read the E4M3
     // weights through the PeaceMaker `hc8_gemm`; prefill-class rows get exact BF16 operands.
@@ -2072,9 +2111,7 @@ fn execute_hyper_read_core(
         && op.input_mix_up.dtype == DType::BF16
         && op.input_mix_up.m == wide
         && op.input_mix_up.k == op.low_rank
-        && op.low_rank % 8 == 0
-        && (257..=512).contains(&op.low_rank)
-        && op.hidden % 8 == 0;
+        && hc_up_fused_shape(op.low_rank, op.hidden);
     // F16 WMMA down projection: the norm writes its F16 input directly.  The
     // BF16 WMMA up read reuses that F16 copy; the SIMT fused read instead
     // takes `normalized` as BF16 bits, which only it reads.
@@ -2082,6 +2119,8 @@ fn execute_hyper_read_core(
         && up_fused
         && matches!(op.input_mix_down.dtype, DType::BF16 | DType::HC8E4M3Row)
         && gpu.qwen4_f16_wmma_applies(op.input_mix_down.buf, op.input_mix_down.k, op.rows);
+    // Rank 256 has no SIMT fused read: it is `up_fused` only on the F16 WMMA read route.
+    let up_fused = up_fused && (op.low_rank != 256 || f16);
     let wmma_read = f16 && op.low_rank % 16 == 0 && op.low_rank <= 504 && op.hidden % 16 == 0;
     let mut normalized_f16 = None;
     let mut activated = false;
@@ -2227,10 +2266,28 @@ fn execute_hyper_read_core(
         // row-tile twins past eight rows whole: they admit only full shapes).
         let launch = |gpu: &mut Gpu, projections: &[(&WeightRef<'_>, &GpuTensor)]| {
             let (down, low) = projections[0];
-            hip(if down.dtype == DType::Q8_0 {
-                gpu.gemv_q8_0_k8_rows(down.buf, &normalized, low, down.m, down.k, act, op.rows)
-            } else {
-                gpu.gemv_bf16_xf32_k4_rows(down.buf, &normalized, low, down.m, down.k, act, op.rows)
+            hip(match down.dtype {
+                DType::Q8_0 => {
+                    gpu.gemv_q8_0_k8_rows(down.buf, &normalized, low, down.m, down.k, act, op.rows)
+                }
+                DType::Q8G256 => gpu.gemv_q8g_hc_down_rows(
+                    down.buf,
+                    &normalized,
+                    low,
+                    down.m,
+                    down.k,
+                    act,
+                    op.rows,
+                ),
+                _ => gpu.gemv_bf16_xf32_k4_rows(
+                    down.buf,
+                    &normalized,
+                    low,
+                    down.m,
+                    down.k,
+                    act,
+                    op.rows,
+                ),
             })
         };
         if gpu.lane_wmma_applies(op.rows)
@@ -2260,10 +2317,10 @@ fn execute_hyper_read_core(
         && op.input_mix_down.awq_scale.is_none()
         && op.input_mix_down.k % 128 == 0
     {
-        // HIPFIRE_QWEN4_PREFILL_LWMMA_HC (default on): lane WMMA down + hc_act epilogue above 64 rows
+        // Lane WMMA down + hc_act epilogue above 64 rows
         // below the F16 WMMA route. One BF16 term is exact: `normalized` is `hyper_norm`'s
-        // BF16-rounded output and the weight is BF16. HIPFIRE_QWEN4_PREFILL_LWMMA_TILE (default on)
-        // runs the tuned shape on the staged-tile kernel, every output word the same.
+        // BF16-rounded output and the weight is BF16. The tuned shape runs on the staged-tile kernel
+        // (`lane_wmma_prefill_gemm`), every output word the same.
         if !normalized_ready {
             hip(hyper_norm(gpu, &norm))?;
         }
@@ -2299,13 +2356,12 @@ fn execute_hyper_read_core(
                 hip(hyper_norm(gpu, &norm))?;
             }
         }
-        // gfx942 C1 fold (`HIPFIRE_QWEN4_G942_FOLD_ELEM`): the few-row down GEMM with the
+        // gfx942 C1 fold: the few-row down GEMM with the
         // activation chain below as its epilogue, one launch for the six; bitwise their output.
         // Past 16 rows (lane steps included) the wide / rows16 GEMM plus the unfused chain runs:
         // measured at N = 32 on MI300X, 96 HC reads are 6.3 ms that way and 10.1 ms as two 16-row
         // slices of the fused entry (20 workgroups per slice, launched serially).
-        if g942_fold_elem()
-            && gpu.arch_caps.is_gfx942()
+        if gpu.arch_caps.is_gfx942()
             && op.rows <= 16
             && op.input_mix_down.dtype == DType::BF16
             && normalized.dtype == DType::F32
@@ -2434,6 +2490,11 @@ fn execute_hyper_read_core(
             normalized_bf16,
         };
         if wmma_read {
+            // The MoE this read feeds converts `mixed` to F16 itself unless the read tail stores the
+            // F16 copy (`mixed_f16`): bytewise `convert_f32_to_f16` of the same F32 rows.
+            if mixed_f16 && hip(gpu.hyper_read_up_wmma_into_f16(&read))? {
+                return Ok(());
+            }
             return hip(hyper_read_up_wmma(gpu, &read));
         }
         // The next step rotates `mixed` into `rotated` first: the HC read tail writes that
@@ -2470,7 +2531,7 @@ fn execute_hyper_read_core(
             )
             .map(|_| ()));
         }
-        // HIPFIRE_QWEN4_PREFILL_LWMMA_HC (default on): the same lane WMMA up read above 64 rows below
+        // The same lane WMMA up read above 64 rows below
         // the F16 WMMA route, split-K-free (the read-up kernel is row-count invariant there).
         if gpu.arch_caps.has_gfx11_plus_simt()
             && gpu.prefill_lwmma_hc_applies(op.rows)
@@ -2773,8 +2834,12 @@ fn project_output_into_hyper_write(
         || gpu.flags.qwen4_hc_fuse_level() < 2
         || !covered
         || weight.m != write.hidden
-        // A split output projection is gathered before its HC write reads it.
-        || is_split(gpu, weight, rows)
+        // A split output projection is gathered before its HC write reads it;
+        // where the unfused route would be INT8/FP8 (not bitwise hcw), the
+        // whole-weight hcw keeps every rank equal to the single card.
+        || (is_split(gpu, weight, rows)
+            && !mq6_i8_route(gpu, weight, rows)
+            && !mq6_fp8_route(gpu, weight, rows))
         || write.branches != 4
         || write.rows != rows
         || write.input.dtype != DType::F32
@@ -2923,7 +2988,7 @@ pub fn execute_hyper_write_then_read(
         && !write.state_bf16
         && !read.state_bf16
         && write.branches == 4
-        && write.hidden == 2560
+        && rdna_compute::tensor_ops::hyper_write_norm_hidden_supported(gpu, write.hidden)
         && read.hidden == write.hidden
         && read.branches == write.branches
         && read.input.buf.as_ptr() == write.output.buf.as_ptr();
@@ -3023,6 +3088,7 @@ pub fn execute_hyper_write_then_read(
         &mut false,
         false,
         staged_norm,
+        false,
     )?;
     Ok(Some(next_gates.is_some()))
 }
@@ -3050,15 +3116,6 @@ fn hc_quarters_inject_ok(
     wide: usize,
 ) -> bool {
     dtype == DType::BF16 && m == 4 && k == wide && !has_awq_scale
-}
-
-/// `HIPFIRE_QWEN4_G942_HC_QUARTERS_GATES` (developer, read once, default on; `=0` restores the
-/// pre-C0 unfused route, whose gates are the BF16 MFMA GEMV's): see [`g942_hc_quarters_gates`].
-fn g942_hc_quarters_gates_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_bool("HIPFIRE_QWEN4_G942_HC_QUARTERS_GATES", true)
-    });
-    *ON
 }
 
 /// Which row window an exact-gfx942 hyper write's gate projection runs in; the one typed input
@@ -3104,7 +3161,6 @@ fn g942_hc_gate_rows(route_rows: usize, few_row_limit: usize, lane_wide: bool) -
 #[allow(clippy::too_many_arguments)]
 fn g942_hc_quarters_gates_route(
     caps: &rdna_compute::arch_caps::ArchCaps,
-    enabled: bool,
     has_ar: bool,
     inject: (DType, usize, usize, bool),
     branches: usize,
@@ -3115,7 +3171,6 @@ fn g942_hc_quarters_gates_route(
 ) -> bool {
     let (dtype, m, k, has_awq_scale) = inject;
     caps.is_gfx942()
-        && enabled
         && !has_ar
         && !state_bf16
         && branches == 4
@@ -3128,7 +3183,6 @@ fn g942_hc_quarters_gates_route(
 fn g942_hc_quarters_gates(gpu: &Gpu, op: &HyperWriteOp<'_>) -> bool {
     g942_hc_quarters_gates_route(
         &gpu.arch_caps,
-        g942_hc_quarters_gates_enabled(),
         op.ar.is_some(),
         (
             op.block_inject.dtype,
@@ -3149,20 +3203,17 @@ fn g942_hc_quarters_gates(gpu: &Gpu, op: &HyperWriteOp<'_>) -> bool {
 }
 
 /// Whether the read's row count takes the fused `hyper_norm_gate_k4_outputs_f32` launch: 1..=8
-/// rows with `HIPFIRE_QWEN4_HC_PAIR_DECODE`, 9..=64 rows (wide verify) additionally with
-/// `HIPFIRE_QWEN4_HC_PAIR_WIDE` and only eagerly (the kernel's persistent counter buffer is
-/// refused under replay recording / graph capture, where the allrows pair runs instead).
+/// rows on exact gfx1201 (or exact gfx1151 at hidden 2048), 9..=64 rows (wide verify) additionally only eagerly (the kernel's
+/// persistent counter buffer is refused under replay recording / graph capture, where the
+/// allrows pair runs instead).
 fn hyper_pair_fused_rows(gpu: &Gpu, read: &HyperReadOp<'_>) -> bool {
     HyperNormGateK4Outputs::supports(read.branches, read.hidden, read.rows)
-        && gpu.flags.qwen4_hc_pair_decode_enabled()
-        && (read.rows <= 8
-            || (gpu.flags.qwen4_hc_pair_wide_enabled()
-                && !gpu.replay.is_recording()
-                && !gpu.graphs.capture_mode))
+        && gpu.flags.qwen4_hc_pair_decode_enabled(read.hidden)
+        && (read.rows <= 8 || (!gpu.replay.is_recording() && !gpu.graphs.capture_mode))
 }
 
 /// Whether the decode read `read` also produces its paired write's gates in the same launch
-/// (`HIPFIRE_QWEN4_HC_PAIR_DECODE`, exact gfx1201): the write's gate route is the k4 route and
+/// (exact gfx1201, or exact gfx1151 at hidden 2048): the write's gate route is the k4 route and
 /// the geometry is the kernel's (four branches, hidden 2560, 1..=8 rows, BF16 `block_inject`
 /// `[4, 4 * hidden]` without AWQ scale, F32 gates). `hyper_norm_gate_k4_outputs_f32` is bitwise
 /// `hyper_norm` followed by that k4 gate GEMV, so the write then runs pregated.
@@ -3182,12 +3233,12 @@ fn hyper_pair_decode_applies(gpu: &Gpu, read: &HyperReadOp<'_>, write: &HyperWri
 }
 
 /// Whether the k4-route read `read` (every wide row count [`hyper_pair_fused_rows`] does not take) hands its
-/// paired write the gates (`HIPFIRE_QWEN4_HC_PAIR_ALLROWS`, exact gfx1201): the write's gate
+/// paired write the gates (exact gfx1201, or exact gfx1151 at hidden 2048): the write's gate
 /// route is the k4 GEMV over its own `hyper_norm` of the same streams with the same norm weight
 /// ([`hyper_read_pairs_write`]), so running that GEMV on the read's `normalized` is the write's
 /// launch on the same bytes, and the write skips its norm (`hyper_write` never reads it).
 fn hyper_pair_allrows_applies(gpu: &Gpu, read: &HyperReadOp<'_>, write: &HyperWriteOp<'_>) -> bool {
-    gpu.flags.qwen4_hc_pair_allrows_enabled()
+    gpu.flags.qwen4_hc_pair_allrows_enabled(read.hidden)
         && !(read.rows <= 8
             && HyperNormGateK4Outputs::supports(read.branches, read.hidden, read.rows))
         && !hyper_pair_fused_rows(gpu, read)
@@ -3778,7 +3829,7 @@ pub fn gdn_qkv_projection_bf16(gpu: &Gpu, op: &GatedDeltaNetOp<'_>) -> bool {
                     && gpu.gemm_mq6g256v2_xf16_applies(op.qkv.k, op.rows)
             }
             DType::MQ4G256V2 => {
-                gpu.gemm_mq4g256v2_pm_applies(op.qkv.k, op.rows)
+                gpu.gemm_mq4g256v2_xf16_applies(op.qkv.k, op.rows)
                     && !(op.trunk_a4 & TrunkFamily::GdnQkv.bit() != 0
                         && gpu.qwen4_trunk_iu4_applies(op.rows))
             }
@@ -3787,8 +3838,8 @@ pub fn gdn_qkv_projection_bf16(gpu: &Gpu, op: &GatedDeltaNetOp<'_>) -> bool {
         || gdn_dense_qkv_bf16(gpu, op, &dims)
 }
 
-/// gfx1201 FN dense-scan prefill (`HIPFIRE_QWEN4_GDN_QKV_BF16`, opt-in, needs
-/// `HIPFIRE_QWEN4_GDN_CHAIN_FUSE`): the qkv projection is stored as BF16 bits by the exact-INT8 MQ6 GEMM's BF16
+/// gfx1201 FN dense-scan prefill (`HIPFIRE_QWEN4_GDN_QKV_BF16`, opt-in, exact gfx1201 only):
+/// the qkv projection is stored as BF16 bits by the exact-INT8 MQ6 GEMM's BF16
 /// entry (RNE of the F32 accumulator). The dense producer's convolution reads each qkv value only
 /// through that same BF16 rounding, so the chain's bytes are unchanged while the GEMM writes and
 /// the producer reads half the bytes (20 KB instead of 40 KB per row). A pure function of the
@@ -4063,6 +4114,7 @@ pub fn execute_indexed_attention_core_rows(
         head_dim: op.head_dim,
         rotary_dim: op.rotary_dim,
         rope: op.rope,
+        mrope: op.mrope,
         input_width: op.input_width,
         rotation: op.rotation,
         mode: op.mode,
@@ -4188,7 +4240,7 @@ pub fn execute_gated_delta_net_uncovered(
 /// Core step that is either one AR row (no capture ring, the per-row branch) or
 /// a 2..=[`rdna_compute::tensor_ops::GDN_CORE_LANE_ROWS`]-row verify window under
 /// its armed capture ring (the persistent-batch capture route), the latter only
-/// under `HIPFIRE_QWEN4_GDN_LANES_ROWS` ([`rdna_compute::feature_flags::FeatureFlags::qwen4_gdn_lanes_rows_enabled`]).
+/// on the verify-rows core ([`rdna_compute::feature_flags::FeatureFlags::qwen4_gdn_lanes_rows_enabled`]).
 pub fn gdn_core_lane_groupable(gpu: &Gpu, op: &GatedDeltaNetOp<'_>) -> bool {
     // An op whose stream is open must run the per-op route, which seals it.
     !op.carry
@@ -4227,11 +4279,11 @@ struct VerifyCoreViews {
 /// One-row AR lanes (two or more) go through `gated_delta_core_lanes`: each
 /// lane gets exactly the per-row branch's arguments for its row
 /// (convolution + gate parameters, then the fused step + gated norm), launched
-/// as one fused launch under `HIPFIRE_QWEN4_GDN_LANES_FUSE`, which also rotates
+/// as one fused launch, which also rotates
 /// the gated outputs for the output projection when the group is AR lanes only
 /// (with verify lanes among them the projection batch is the packed rows, so
 /// nothing is armed). Armed verify lanes with 2..=8
-/// rows (two or more, under `HIPFIRE_QWEN4_GDN_LANES_ROWS`) go through
+/// rows (two or more, on the verify-rows core) go through
 /// `gated_delta_core_lanes_rows`: the capture
 /// branch's chain (input copy, convolution + gate parameters, capture
 /// recurrence, gated norm) in three launches, with the gate's rotation dropped
@@ -4463,7 +4515,7 @@ pub fn execute_gated_delta_net_core_lanes(
         hip(plan.launch(gpu))?;
     }
     if let Some(plan) = ar_plan {
-        // `HIPFIRE_QWEN4_GDN_LANES_FUSE`: the one-row launch also rotates each lane's
+        // Fused lanes Core: the one-row launch also rotates each lane's
         // gated output for the batched output projection (rows = lanes, in lane
         // order) and arms `prerotated` for it; otherwise it is the two incumbent
         // launches and nothing is armed. Only for a group of one-row lanes only: with
@@ -4516,7 +4568,9 @@ fn execute_gated_delta_net_hc_impl(
     let arenas = core_arena(phase, arenas);
     // Ordinary prefill appends to the layer's stream (C16 WY on gfx11, dense C64 on gfx1201)
     // at absolute tile and seam positions; any other consumer of the live slot first seals an
-    // open stream (finishes the incomplete tile, quantizes once at the absolute end).
+    // open stream (finishes the incomplete tile, quantizes once at the absolute end). Inside a
+    // recorded or captured body the seal launchers refuse instead (a recorded seal would replay
+    // over the live state every step): owners seal before such a body begins.
     let wy_stream = gdn_wy_stream_route(gpu, op) && arenas.is_none();
     let dense_stream = gdn_dense_stream_route(gpu, op) && arenas.is_none();
     if !wy_stream && !dense_stream && matches!(phase, MixerPhase::Whole | MixerPhase::Core) {
@@ -4571,7 +4625,7 @@ fn execute_gated_delta_net_hc_impl(
     // the input phase left in `op.projection`, copied into the capture
     // unchanged (the convolution reads the same values either way), unless
     // the input phase already wrote the capture: `op.projection` then IS the
-    // capture's `inputs` (`HIPFIRE_QWEN4_GDN_CAPTURE_DIRECT`, handed to both
+    // capture's `inputs` (the capture written in place, handed to both
     // phases by the lane builder) and there is nothing to copy.
     let mut conv_output = view(op.projection2, 0, rows * qkv);
     if let Some(capture) = capture {
@@ -4611,7 +4665,7 @@ fn execute_gated_delta_net_hc_impl(
     // On the chunked route the qkv projection is read (by the convolution)
     // only through its BF16 rounding, so the MQ6 / MQ4 GEMM stores it as BF16 bits
     // (RNE of the F32 projection, the same value the convolution would round).
-    // MQ4 has BF16 output only in the PM module and never when the IU4 route
+    // MQ4 never stores BF16 when the IU4 route
     // (`a4` = the projection's trunk bit; F32 output only) takes the projection.
     let bf16_store = |w: &WeightRef<'_>, a4: u16, gpu: &Gpu| {
         !wide_exact_rows(gpu, op.rows)
@@ -4621,7 +4675,7 @@ fn execute_gated_delta_net_hc_impl(
                     !mq6_a8_route(gpu, w, op.rows) && gpu.gemm_mq6g256v2_xf16_applies(w.k, op.rows)
                 }
                 DType::MQ4G256V2 => {
-                    gpu.gemm_mq4g256v2_pm_applies(w.k, op.rows)
+                    gpu.gemm_mq4g256v2_xf16_applies(w.k, op.rows)
                         && !(op.trunk_a4 & a4 != 0 && gpu.qwen4_trunk_iu4_applies(op.rows))
                 }
                 _ => false,
@@ -5162,6 +5216,8 @@ pub struct IndexedAttentionOp<'a> {
     /// its scaling is lowered at [`Self::rotary_dim`] for every QSA rotation
     /// (queries, keys, indexer queries and pooled keys).
     pub rope: rdna_compute::rope::Rope,
+    /// Image prompt coordinates; absent for every text-only route.
+    pub mrope: Option<rdna_compute::qsa_mrope::QsaMrope<'a>>,
     pub input_width: usize,
     /// FWHT basis scratch for quantized payloads (`rows * k` elements); the
     /// BF16 path never reads it.
@@ -5208,6 +5264,16 @@ impl IndexedAttentionOp<'_> {
     /// The RoPE width ([`Self::rotary_dim`]) against the op's geometry and the
     /// fixed width the pooled-key RoPE kernel rotates.
     fn validate_rotary(&self) -> Result<(), DispatchError> {
+        if let Some(mrope) = self.mrope {
+            let end = self
+                .state
+                .position
+                .checked_add(self.rows)
+                .ok_or_else(|| DispatchError::Hip("image mRoPE position overflow".into()))?;
+            mrope
+                .validate(self.rotary_dim, end)
+                .map_err(|error| DispatchError::Hip(error.to_string()))?;
+        }
         if self.rotary_dim < 2
             || self.rotary_dim % 2 != 0
             || self.rotary_dim > self.head_dim
@@ -5751,8 +5817,7 @@ pub fn execute_indexed_attention_uncovered(
 /// launches.
 ///
 /// `out_proj` is the op that runs right after the group (the layer's QSA
-/// OutProj phase), when the caller knows it: under
-/// `HIPFIRE_QWEN4_QSA_LANES_FUSE` (default off) the admitted one-row lanes run
+/// OutProj phase), when the caller knows it: the admitted one-row lanes run
 /// as two launches (prologue + pool + select, then attention + the output
 /// projection's FWHT rotation) instead of five, and the rotation lands in
 /// `out_proj`'s rotation scratch under the `scratch.prerotated` memo that its
@@ -5803,6 +5868,10 @@ pub fn execute_indexed_attention_core_lanes(
             || op.index_dim > 256
             || op.head_dim > 256
             || !prologue_rotary
+            // The per-lane path takes the image-mRoPE launches or the sequence-parallel
+            // select there; no lane form twins them.
+            || op.mrope.is_some()
+            || op.sp_select.is_some()
         {
             return Ok(false);
         }
@@ -5930,11 +5999,16 @@ pub fn execute_indexed_attention_core_lanes(
     if gpu.arch_caps.is_gfx942() {
         return super::qsa::execute_core_lanes_gfx942(gpu, &lanes, before_launch);
     }
+    // Exact gfx1151: five launches over every lane (prologue, pool, fused BF16 select,
+    // split-KV partial, merge).
+    if gpu.arch_caps.is_gfx1151() {
+        return super::qsa::execute_core_lanes_gfx1151(gpu, &lanes, before_launch);
+    }
     let Some(plan) = hip(qsa_core_lanes(gpu, &lanes))? else {
         return Ok(false);
     };
     before_launch(gpu)?;
-    if qsa_lanes_fuse_enabled() && plan.fusable() {
+    if plan.fusable() {
         let q_width = ops[0].heads * ops[0].head_dim;
         // The out-projection whose input rotation the fused attention writes: the
         // same layer's OutProj over an Aligned256-basis F32 input (the
@@ -6092,6 +6166,19 @@ fn execute_indexed_attention_hc_impl(
     projection_only: Option<[bool; 4]>,
 ) -> Result<(), DispatchError> {
     op.check_phase()?;
+    if op.mrope.is_some() && arenas.is_some() {
+        return Err(DispatchError::Hip(
+            "image mRoPE cannot consume NPU projection arenas".into(),
+        ));
+    }
+    let norm_rope = |gpu: &mut Gpu, p: &IndexedAttentionNormRopeBatch<'_>| match op.mrope {
+        Some(mrope) => rdna_compute::qsa_mrope::norm_mrope(gpu, p, mrope),
+        None => indexed_attention_norm_rope_batch(gpu, p),
+    };
+    let pool_rope = |gpu: &mut Gpu, p: &IndexedAttentionPoolRope<'_>| match op.mrope {
+        Some(mrope) => rdna_compute::qsa_mrope::pool_mrope(gpu, p, mrope),
+        None => indexed_attention_pool_rope_incremental(gpu, p),
+    };
     let phase = if projection_only.is_some() {
         MixerPhase::InProj
     } else {
@@ -6140,7 +6227,8 @@ fn execute_indexed_attention_hc_impl(
     // projection records which of q / k actually ran fused.
     let yarn = op.rope.yarn(op.rotary_dim);
     let table_floats = rows * QSA_NORM_EPI_ROTARY_DIM;
-    let fuse_candidate = phase == MixerPhase::Whole
+    let fuse_candidate = op.mrope.is_none()
+        && phase == MixerPhase::Whole
         && arenas.is_none()
         && projection_only.is_none()
         && !qsa_projection_hook_installed()
@@ -6218,7 +6306,7 @@ fn execute_indexed_attention_hc_impl(
     }
     if phase == MixerPhase::OutProj {
         let projected = qsa_project_output(gpu, op, &qsa_output_batch, hc, fused);
-        // A rotation the fused lane attention (`HIPFIRE_QWEN4_QSA_LANES_FUSE`) left for this
+        // A rotation the fused lane attention left for this
         // projection's input lives only until this step ends.
         if matches!(
             gpu.scratch.prerotated,
@@ -6348,7 +6436,8 @@ fn execute_indexed_attention_hc_impl(
         } else {
             hip(indexed_attention_cache_append_batch(gpu, &append))?;
         }
-    } else if gpu.route_rows(rows) <= gpu.few_row_limit()
+    } else if op.mrope.is_none()
+        && gpu.route_rows(rows) <= gpu.few_row_limit()
         && op.index_dim <= 256
         && op.head_dim <= 256
         && prologue_rotary
@@ -6381,7 +6470,7 @@ fn execute_indexed_attention_hc_impl(
             },
         ))?;
     } else {
-        hip(indexed_attention_norm_rope_batch(
+        hip(norm_rope(
             gpu,
             &IndexedAttentionNormRopeBatch {
                 values: &index_batch,
@@ -6440,7 +6529,7 @@ fn execute_indexed_attention_hc_impl(
             ))?;
         }
         if !q_fused {
-            hip(indexed_attention_norm_rope_batch(
+            hip(norm_rope(
                 gpu,
                 &IndexedAttentionNormRopeBatch {
                     values: &qgate_batch,
@@ -6457,7 +6546,7 @@ fn execute_indexed_attention_hc_impl(
             ))?;
         }
         if !k_fused {
-            hip(indexed_attention_norm_rope_batch(
+            hip(norm_rope(
                 gpu,
                 &IndexedAttentionNormRopeBatch {
                     values: &k_batch,
@@ -6500,7 +6589,7 @@ fn execute_indexed_attention_hc_impl(
         // later row rewrites (a rollback rewinds to a position, and the block
         // containing it is re-pooled). Re-pooling the whole prefix every
         // prefill chunk was quadratic in the context.
-        hip(indexed_attention_pool_rope_incremental(
+        hip(pool_rope(
             gpu,
             &IndexedAttentionPoolRope {
                 raw_keys: op.state.raw_index_keys,
@@ -6591,82 +6680,127 @@ fn execute_indexed_attention_hc_impl(
         op.rows * op.state.selected_capacity * std::mem::size_of::<i32>(),
     );
     let budget_blocks = op.budget / op.compress;
-    let select = IndexedAttentionSelectBatch {
-        query: &index_batch,
-        pooled: op.state.pooled_keys,
-        pooled_bf16: op.state.pooled_bf16.as_ref().and_then(|mirror| {
-            (mirror.valid_blocks.valid(complete) >= complete).then_some(mirror.mirror)
-        }),
-        // Extent-check metadata only; computed solely under the flag.
-        pooled_bf16_valid_blocks: if gpu.flags.qwen4_qsa_extent_check {
-            op.state
-                .pooled_bf16
-                .as_ref()
-                .map_or(0, |mirror| mirror.valid_blocks.valid(complete))
-        } else {
-            0
-        },
+    let pooled_bf16 = op.state.pooled_bf16.as_ref().and_then(|mirror| {
+        (mirror.valid_blocks.valid(complete) >= complete).then_some(mirror.mirror)
+    });
+    // Extent-check metadata only; computed solely under the flag.
+    let pooled_bf16_valid_blocks = if gpu.flags.qwen4_qsa_extent_check {
+        op.state
+            .pooled_bf16
+            .as_ref()
+            .map_or(0, |mirror| mirror.valid_blocks.valid(complete))
+    } else {
+        0
+    };
+    macro_rules! select_for {
+        ($query:expr, $selected:expr, $rows:expr, $position_start:expr) => {
+            IndexedAttentionSelectBatch {
+                query: $query,
+                pooled: op.state.pooled_keys,
+                pooled_bf16,
+                pooled_bf16_valid_blocks,
+                selected: $selected,
+                rows: $rows,
+                query_row_stride: index_width,
+                block_count: complete,
+                index_heads: op.index_heads,
+                index_dim: op.index_dim,
+                budget_blocks,
+                compress: op.compress,
+                position_start: $position_start,
+                capacity: op.state.selected_capacity,
+                shape_blocks: op.state.pooled_capacity,
+            }
+        };
+    }
+    let attention = IndexedAttentionAttentionBatch {
+        q_with_gate: &qgate_batch,
+        full_keys: op.state.full_keys,
+        full_values: op.state.full_values,
         selected: &selected_batch,
+        output: &qsa_output_batch,
         rows,
-        query_row_stride: index_width,
-        block_count: complete,
-        index_heads: op.index_heads,
-        index_dim: op.index_dim,
+        position_start: initial_position,
+        n_heads: op.heads,
+        n_kv_heads: op.kv_heads,
+        head_dim: op.head_dim,
         budget_blocks,
         compress: op.compress,
-        position_start: initial_position,
         capacity: op.state.selected_capacity,
-        shape_blocks: op.state.pooled_capacity,
+        full_capacity: op.state.full_capacity,
+        format: op.state.format,
+        shape_selected: op.state.selected_capacity,
+    };
+    // When the whole context fits the selection budget every row selects every
+    // visible token, so QSA attention is dense causal attention (see
+    // `rdna_compute::qsa_dense_fa`): the per-row selection is then not needed
+    // and the attention runs on the dense fp8 FA2 kernel. Decode still needs
+    // the final row's selection in the persistent selected indices, so that one
+    // row is still selected (into the leading region of the scratch).
+    let dense = op.sp_select.is_none() && qsa_dense_fa_applies(gpu, &attention);
+    let final_selected = if dense {
+        view(
+            &selected_batch,
+            0,
+            op.state.selected_capacity * std::mem::size_of::<i32>(),
+        )
+    } else {
+        view(
+            &selected_batch,
+            (op.rows - 1) * op.state.selected_capacity * std::mem::size_of::<i32>(),
+            op.state.selected_capacity * std::mem::size_of::<i32>(),
+        )
     };
     // The final row's selection also lands in the persistent selected indices
     // (the copy at the end is then skipped). Under the sequence-parallel selection the rank
     // holding the tile's last row does that.
-    let selection_persisted = match op.sp_select {
-        None => hip(indexed_attention_select_batch_mirrored(
+    let (selection_persisted, pair_attention) = if dense {
+        let last_query = view(&index_batch, (rows - 1) * index_width, index_width);
+        let persisted = hip(indexed_attention_select_batch_mirrored(
             gpu,
-            &select,
+            &select_for!(&last_query, &final_selected, 1, initial_position + rows - 1),
             op.state.selected_indices,
-        ))?,
-        Some(sp) => qsa_sp_select(
-            gpu,
-            op,
-            &select,
-            &selected_batch,
-            &index_batch,
-            index_width,
-            &sp,
-        )?,
+        ))?;
+        (persisted, false)
+    } else {
+        let select = select_for!(&index_batch, &selected_batch, rows, initial_position);
+        match op.sp_select {
+            None => {
+                let routed = hip(indexed_attention_select_routed(
+                    gpu,
+                    &select,
+                    &attention,
+                    op.state.selected_indices,
+                ))?;
+                (routed.mirror_written, routed.pair_attention)
+            }
+            Some(sp) => (
+                qsa_sp_select(
+                    gpu,
+                    op,
+                    &select,
+                    &selected_batch,
+                    &index_batch,
+                    index_width,
+                    &sp,
+                )?,
+                false,
+            ),
+        }
     };
-    hip(indexed_attention_attention_batch_with_arena(
-        gpu,
-        &IndexedAttentionAttentionBatch {
-            q_with_gate: &qgate_batch,
-            full_keys: op.state.full_keys,
-            full_values: op.state.full_values,
-            selected: &selected_batch,
-            output: &qsa_output_batch,
-            rows,
-            position_start: initial_position,
-            n_heads: op.heads,
-            n_kv_heads: op.kv_heads,
-            head_dim: op.head_dim,
-            budget_blocks,
-            compress: op.compress,
-            capacity: op.state.selected_capacity,
-            full_capacity: op.state.full_capacity,
-            format: op.state.format,
-            shape_selected: op.state.selected_capacity,
-        },
-        op.state.f16_arena.as_ref(),
-    ))?;
+    if dense {
+        hip(indexed_attention_dense_fa(gpu, &attention))?;
+    } else {
+        hip(indexed_attention_attend_routed(
+            gpu,
+            &attention,
+            op.state.f16_arena.as_ref(),
+            pair_attention,
+        ))?;
+    }
     if phase != MixerPhase::Core {
         qsa_project_output(gpu, op, &qsa_output_batch, hc, fused)?;
     }
-    let final_selected = view(
-        &selected_batch,
-        (op.rows - 1) * op.state.selected_capacity * std::mem::size_of::<i32>(),
-        op.state.selected_capacity * std::mem::size_of::<i32>(),
-    );
     // A recorded launch, not a `copy_d2d`: the retained tape replays dispatches,
     // so a device copy inside the body would be state the replay cannot
     // reproduce. `copy_f32_buffer` moves the same bytes with an explicit ABI.
@@ -6719,7 +6853,7 @@ pub struct GroupedDepthwiseOp<'a> {
     /// FWHT basis scratch for quantized payloads (`rows * k` elements); the
     /// BF16 path never reads it.
     pub rotation: &'a GpuTensor,
-    /// Lane-batched form (`HIPFIRE_QWEN4_LANE_PLE_BATCH`): empty for the
+    /// Lane-batched form (exact gfx1201, `grouped_depthwise_lanes_admitted`): empty for the
     /// ordinary single-stream step. Otherwise lane `i` is row `i` of every
     /// row tensor (`rows == lane_states.len()`, one token per lane, contiguous
     /// lane rows) with its own convolution state `lane_states[i]` (`state` is
@@ -6834,7 +6968,7 @@ pub fn execute_grouped_depthwise(
     let gated = view(op.gated, 0, op.rows * channels);
     let normed = view(op.normed, 0, op.rows * channels);
     let output = view(op.output, 0, op.rows * channels);
-    // `HIPFIRE_QWEN4_PLE_FUSE`: on exact gfx1151 / gfx1201 with BF16 HC streams
+    // `HIPFIRE_QWEN4_PLE_FUSE`: on exact gfx1100 / gfx1151 / gfx1201 with BF16 HC streams
     // (never a recorder, retained tape or graph capture) three launches replace
     // the widen / gate / norm / convolution / stream-add chain below, with the
     // same streams and convolution state byte for byte.
@@ -6977,8 +7111,8 @@ pub fn execute_grouped_depthwise(
 }
 
 /// Whether `lanes` one-row AR lanes' PLE chains may run as the batched form of
-/// [`GroupedDepthwiseOp::lane_states`]: exact gfx1201 with
-/// `HIPFIRE_QWEN4_LANE_PLE_BATCH`, BF16 key / value weights on the few-row
+/// [`GroupedDepthwiseOp::lane_states`]: exact gfx1201
+/// (`FeatureFlags::qwen4_lane_ple_batch_enabled`), BF16 key / value weights on the few-row
 /// SIMT rows route (`gemv_bf16_xf32_x4_rows`, each output row bitwise the
 /// one-row `gemv_bf16_xf32`), and `2..=PLE_LANES_MAX` lanes. Both launches go
 /// through the ordinary launch path (the tail's by-value lane table rides in
@@ -7192,6 +7326,7 @@ enum EmbeddingPath {
     Mq4V2,
     Bf16,
     Q8,
+    F32,
     Hfq4G256,
     Hfq4G128,
 }
@@ -7201,6 +7336,7 @@ fn embedding_path(dtype: DType) -> Option<EmbeddingPath> {
         DType::MQ4G256V2 | DType::MQ4G128V2 => Some(EmbeddingPath::Mq4V2),
         DType::BF16 => Some(EmbeddingPath::Bf16),
         DType::Q8_0 => Some(EmbeddingPath::Q8),
+        DType::F32 => Some(EmbeddingPath::F32),
         DType::HFQ4G256 => Some(EmbeddingPath::Hfq4G256),
         DType::HFQ4G128 => Some(EmbeddingPath::Hfq4G128),
         _ => None,
@@ -7248,6 +7384,7 @@ pub fn execute_embedding(gpu: &mut Gpu, op: &EmbeddingOp<'_>) -> Result<(), Disp
             gpu.embedding_lookup_bf16_batched(table, output, ids, op.rows, op.dim)
         }
         EmbeddingPath::Q8 => gpu.embedding_lookup_q8_batched(table, output, ids, op.rows, op.dim),
+        EmbeddingPath::F32 => gpu.embedding_lookup_f32_batched(table, output, ids, op.rows, op.dim),
         EmbeddingPath::Hfq4G256 => {
             gpu.embedding_lookup_hfq4g256_batched(table, output, ids, op.rows, op.dim)
         }
@@ -7324,6 +7461,21 @@ pub enum ProjectLadder {
     /// HFQ6 / HFQ3 payloads and their MQ rotations). Q8, F32 and BF16 keep
     /// the `Gemm` arms. No calibration tap, except the BF16 MFMA arm's.
     GemmLmHead,
+    /// Q8_0 only: on WMMA archs with `k % 32 == 0` the activation is converted
+    /// to F16 into the op's `rotation` scratch (`rows * k` F16), then
+    /// `gemm_q8_0_wmma`; otherwise the [`Self::Gemm`] Q8 arm. No calibration
+    /// tap (`run_q8_projection_fresh`). Cohere2-MoE prefill.
+    GemmQ8Fp16,
+    /// MQ2G256LloydU only: the activation is converted to F16 into the op's
+    /// `rotation` scratch (`rows * k` F16), then the grouped MoE WMMA GEMM runs
+    /// the weight as one dense expert over [`ProjectOp::grouped`]. Maple prefill.
+    GroupedLloydF16,
+    /// F16 weight, F32 activation and output (the Qwen3.5 embedding encoder). On
+    /// wave32 WMMA with `k % 64 == 0 && m >= 256` (unless `HIPFIRE_EMBED_GEMM=f32`)
+    /// the activation is converted to F16 into the op's `rotation` scratch
+    /// (`rows * k` F16) for the LDS-tiled GEMM (gfx1201: split-K 1); other shapes
+    /// run `gemm_f16_wmma_mb8`, non-WMMA archs naive `gemm_f16` + a transpose.
+    EncoderF16,
 }
 
 /// One projection over `rows` row-major input rows on its [`ProjectLadder`],
@@ -7334,11 +7486,27 @@ pub struct ProjectOp<'a> {
     pub input: &'a GpuTensor,
     pub output: &'a GpuTensor,
     pub rows: usize,
-    /// FWHT basis scratch (`rows * k`), required by the rotated payloads.
+    /// Ladder scratch of `rows * k`: the F32 FWHT basis of the rotated
+    /// payloads, or the F16 activation copy of [`ProjectLadder::GemmQ8Fp16`]
+    /// and [`ProjectLadder::GroupedLloydF16`].
     pub rotation: Option<&'a GpuTensor>,
     pub ladder: ProjectLadder,
     /// F32 `[rows, m]`, distinct from `output`.
     pub residual: Option<&'a GpuTensor>,
+    /// The one-expert grouped tables of [`ProjectLadder::GroupedLloydF16`];
+    /// `None` on every other ladder.
+    pub grouped: Option<DenseGroupedTables<'a>>,
+}
+
+/// A dense projection driven through the grouped MoE GEMM as a single expert.
+#[derive(Clone, Copy)]
+pub struct DenseGroupedTables<'a> {
+    /// `[2]` F32 holding the weight's device pointer (a one-entry table).
+    pub expert_ptrs: &'a GpuTensor,
+    /// I32 expert id per 16-row tile, all zero, for `align16(rows)` rows.
+    pub tile_ids: &'a GpuTensor,
+    /// I32 slot per padded row: the row index for live rows, -1 on the tail.
+    pub slot_index: &'a GpuTensor,
 }
 
 impl ProjectOp<'_> {
@@ -7354,6 +7522,35 @@ impl ProjectOp<'_> {
         ) {
             require_weight(&self.weight, m, k, "projection")?;
         }
+        if self.ladder == ProjectLadder::EncoderF16
+            && (self.weight.dtype != DType::F16
+                || self.weight.buf.dtype != DType::F16
+                || self.weight.buf.numel() < checked_mul(m, k, "F16 weight")?
+                || k == 0
+                || k % 16 != 0)
+        {
+            return Err(DispatchError::Hip(format!(
+                "EncoderF16 projection takes an F16 [{m}, {k}] weight with k % 16 == 0, got {:?} over a {:?} buffer",
+                self.weight.dtype, self.weight.buf.dtype
+            )));
+        }
+        if self.ladder == ProjectLadder::GemmQ8Fp16 && self.weight.dtype != DType::Q8_0 {
+            return Err(DispatchError::Hip(format!(
+                "GemmQ8Fp16 projection refuses a {:?} weight",
+                self.weight.dtype
+            )));
+        }
+        // The grouped tables belong to exactly the grouped ladder, which
+        // decodes only the unrotated MQ2-Lloyd payload.
+        let grouped_ladder = self.ladder == ProjectLadder::GroupedLloydF16;
+        if grouped_ladder != self.grouped.is_some()
+            || (grouped_ladder && self.weight.dtype != DType::MQ2G256LloydU)
+        {
+            return Err(DispatchError::Hip(format!(
+                "GroupedLloydF16 projection takes exactly an MQ2G256LloydU weight with grouped tables ({:?} {:?})",
+                self.ladder, self.weight.dtype
+            )));
+        }
         let input = checked_mul(self.rows, k, "projection input")?;
         require_tensor(self.input, input, DType::F32, "projection input")?;
         let output = checked_mul(self.rows, m, "projection output")?;
@@ -7363,7 +7560,37 @@ impl ProjectOp<'_> {
         }
         let rotated = match self.ladder {
             ProjectLadder::Trunk | ProjectLadder::TrunkRowExact => {
-                !matches!(self.weight.dtype, DType::BF16 | DType::Q8_0)
+                !matches!(self.weight.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
+            }
+            ProjectLadder::GemmQ8Fp16 | ProjectLadder::EncoderF16 => {
+                let scratch = self.rotation.ok_or_else(|| {
+                    DispatchError::Hip(format!("{:?} projection needs F16 scratch", self.ladder))
+                })?;
+                require_tensor(scratch, input, DType::F16, "projection F16 scratch")?;
+                false
+            }
+            ProjectLadder::GroupedLloydF16 => {
+                let scratch = self.rotation.ok_or_else(|| {
+                    DispatchError::Hip("GroupedLloydF16 projection needs F16 scratch".into())
+                })?;
+                require_tensor(scratch, input, DType::F16, "projection F16 scratch")?;
+                let tables = self.grouped.as_ref().expect("checked above");
+                let padded = self.rows.div_ceil(16) * 16;
+                require_tensor(
+                    self.output,
+                    padded * m,
+                    DType::F32,
+                    "grouped projection output",
+                )?;
+                require_tensor(tables.expert_ptrs, 2, DType::F32, "grouped expert pointer")?;
+                if tables.tile_ids.buf.size() < padded / 16 * 4
+                    || tables.slot_index.buf.size() < padded * 4
+                {
+                    return Err(DispatchError::Hip(format!(
+                        "grouped projection tables are below {padded} padded rows"
+                    )));
+                }
+                false
             }
             ladder => gemm_ladder_rotation(self.weight.dtype, ladder == ProjectLadder::GemmLmHead)?,
         };
@@ -7404,6 +7631,40 @@ pub fn execute_project(gpu: &mut Gpu, op: &ProjectOp<'_>) -> Result<(), Dispatch
             }
         }
         ProjectLadder::Gemm | ProjectLadder::GemmLmHead => project_gemm(gpu, op)?,
+        ProjectLadder::EncoderF16 => project_f16(gpu, op)?,
+        ProjectLadder::GemmQ8Fp16 => {
+            let w = &op.weight;
+            let scratch = op.rotation.ok_or_else(|| {
+                DispatchError::Hip("GemmQ8Fp16 projection needs F16 scratch".into())
+            })?;
+            hip(crate::families::gemm::run_q8_projection_fresh(
+                gpu, w.buf, op.input, op.output, w.m, w.k, op.rows, scratch,
+            ))?
+        }
+        ProjectLadder::GroupedLloydF16 => {
+            let (w, rows) = (&op.weight, op.rows);
+            let tables = op.grouped.as_ref().ok_or_else(|| {
+                DispatchError::Hip("GroupedLloydF16 projection needs grouped tables".into())
+            })?;
+            let scratch = op.rotation.ok_or_else(|| {
+                DispatchError::Hip("GroupedLloydF16 projection needs F16 scratch".into())
+            })?;
+            // An F32 X would take the grouped entry's pointer-keyed FP16 cache,
+            // which serves a stale layer when one buffer is reused per layer.
+            hip(gpu.deepseek4_convert_f32_to_f16(op.input, scratch, (rows * w.k) as i64))?;
+            hip(gpu.gemm_mq2g256_lloyd_moe_grouped_wmma(
+                tables.expert_ptrs,
+                tables.tile_ids,
+                tables.slot_index,
+                scratch,
+                op.output,
+                w.m,
+                w.k,
+                1,
+                rows.div_ceil(16) * 16,
+                rows,
+            ))?
+        }
     }
     match op.residual {
         Some(residual) => hip(gpu.add_inplace_f32(residual, op.output)),
@@ -7470,6 +7731,60 @@ fn project_gemm(gpu: &mut Gpu, op: &ProjectOp<'_>) -> Result<(), DispatchError> 
         _ => unreachable!("gemm_ladder_rotation admits only the arms above"),
     })
 }
+
+/// The [`ProjectLadder::EncoderF16`] arm of [`execute_project`].
+///
+/// The LDS-tiled macro-tile kernel takes the large shapes; mb8 is a
+/// register-blocked 32-thread block with no LDS staging (measured on gfx1101
+/// at n=4096: ~1.6 TFLOP/s, 2% of the f16 peak), right for small ones.
+fn project_f16(gpu: &mut Gpu, op: &ProjectOp<'_>) -> Result<(), DispatchError> {
+    let (w, rows, y) = (&op.weight, op.rows, op.output);
+    let (m, k) = (w.m, w.k);
+    let wmma = gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12();
+    if !wmma {
+        let yt = hip(gpu.alloc_tensor(&[m * rows], DType::F32))?;
+        let r = gpu
+            .gemm_f16(w.buf, op.input, &yt, m, k, rows)
+            .and_then(|_| gpu.transpose_f32(&yt, y, m, rows));
+        hip(gpu.free_tensor(yt))?;
+        return hip(r);
+    }
+    let tiled = k % 64 == 0
+        && m >= 256
+        && !*EMBED_GEMM_F32
+        && (gpu.arch_caps.has_wmma_w32() || gpu.arch == "gfx1201");
+    if !tiled {
+        return hip(gpu.gemm_f16_wmma_mb8(w.buf, op.input, y, m, k, rows));
+    }
+    let n = checked_mul(rows, k, "F16 activation")?;
+    let scratch = op
+        .rotation
+        .ok_or_else(|| DispatchError::Hip("EncoderF16 projection needs F16 scratch".into()))?;
+    let x16 = view(scratch, 0, n);
+    hip(gpu.cast_f32_to_f16(&view(op.input, 0, n), &x16))?;
+    hip(if gpu.arch == "gfx1201" {
+        gpu.gemm_f16_x_f16_wmma_lds_splitk(w.buf, &x16, y, m, k, rows, encoder_gfx1201_tile(m))
+    } else {
+        gpu.gemm_f16_x_f16_wmma_lds_auto(w.buf, &x16, y, None, m, k, rows)
+    })
+}
+
+fn encoder_gfx1201_tile(m: usize) -> rdna_compute::gemm::LdsTileSplitK {
+    use rdna_compute::gemm::LdsTileSplitK;
+    match m {
+        0..512 => LdsTileSplitK::new(64, 128, 32, 64, true, 1),
+        512..1024 => LdsTileSplitK::new(128, 128, 32, 64, false, 1),
+        _ => LdsTileSplitK::new(128, 256, 32, 64, false, 1),
+    }
+}
+
+/// `HIPFIRE_EMBED_GEMM=f32|mb8`: every [`ProjectLadder::EncoderF16`] projection on
+/// `gemm_f16_wmma_mb8`.
+static EMBED_GEMM_F32: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    hipfire_config::developer_var("HIPFIRE_EMBED_GEMM")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "f32" | "mb8"))
+});
 
 /// Largest causal window the gated short-convolution kernel holds per thread.
 pub const GATED_SHORT_CONV_MAX_KERNEL: usize = 8;
@@ -7782,6 +8097,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encoder_gfx1201_projection_tiles_are_supported_unsplit_entries() {
+        for (m, entry) in [
+            (256, "qwen4_wmma_lds_64_128_32_64_k64_p"),
+            (511, "qwen4_wmma_lds_64_128_32_64_k64_p"),
+            (512, "qwen4_wmma_lds_128_128_32_64_k64"),
+            (1023, "qwen4_wmma_lds_128_128_32_64_k64"),
+            (1024, "qwen4_wmma_lds_128_256_32_64_k64"),
+            (4096, "qwen4_wmma_lds_128_256_32_64_k64"),
+        ] {
+            let tile = encoder_gfx1201_tile(m);
+            assert_eq!(tile.split, 1);
+            assert_eq!(tile.ks, 64);
+            assert_eq!(tile.entry(), entry);
+        }
+    }
+
+    #[test]
     fn exact_route_uses_the_admitted_eager_limit_not_storage_capacity() {
         for limit in [8, 9, 16, 32, 63, 64] {
             for rows in 1..=65 {
@@ -7817,6 +8149,27 @@ mod tests {
         assert_eq!(hc_decode_partitions(DType::BF16, 10240, 5, 4), None);
     }
 
+    /// The fused HC up projection takes the Flash-Next rank 320 and, on the F16 WMMA read tail
+    /// alone, the Qwen4-35B-A3B rank 256 (hidden 2048): never a rank the WMMA read cannot launch.
+    #[test]
+    fn hc_up_fused_shape_admits_rank_256_only_with_wmma_hidden() {
+        assert!(hc_up_fused_shape(320, 2560));
+        assert!(hc_up_fused_shape(320, 2568));
+        assert!(hc_up_fused_shape(264, 2560));
+        assert!(hc_up_fused_shape(512, 2560));
+        assert!(hc_up_fused_shape(256, 2048));
+        assert!(hc_up_fused_shape(256, 2560));
+        // rank 256 needs the WMMA read's hidden % 16.
+        assert!(!hc_up_fused_shape(256, 2056));
+        assert!(!hc_up_fused_shape(256, 2052));
+        // below 256 and above 512 stay on the unfused chain; ranks off a multiple of 8 never fuse.
+        assert!(!hc_up_fused_shape(248, 2048));
+        assert!(!hc_up_fused_shape(128, 2048));
+        assert!(!hc_up_fused_shape(520, 2048));
+        assert!(!hc_up_fused_shape(321, 2560));
+        assert!(!hc_up_fused_shape(0, 2048));
+    }
+
     /// gfx942 unfused HC gates take the quarters-equivalent k4 route exactly where
     /// `execute_hyper_write_then_read` would have fused the next-gate quarters (BF16 inject
     /// `[4, 4 * 2560]` without AWQ scale, four branches, hidden 2560, F32 streams and gates,
@@ -7827,7 +8180,6 @@ mod tests {
         let wide = 4 * 2560;
         let bf16 = (DType::BF16, 4, wide, false);
         let route = |caps: &rdna_compute::arch_caps::ArchCaps,
-                     enabled: bool,
                      has_ar: bool,
                      inject: (DType, usize, usize, bool),
                      branches: usize,
@@ -7837,7 +8189,6 @@ mod tests {
                      rows: usize| {
             g942_hc_quarters_gates_route(
                 caps,
-                enabled,
                 has_ar,
                 inject,
                 branches,
@@ -7850,31 +8201,24 @@ mod tests {
         let gfx942 = DispatchCtx::for_test("gfx942");
         let c = &gfx942.arch;
         for rows in 1..=8 {
-            assert!(
-                route(c, true, false, bf16, 4, 2560, false, true, rows),
-                "{rows}"
-            );
+            assert!(route(c, false, bf16, 4, 2560, false, true, rows), "{rows}");
             // the quarters' own inject predicate agrees with the route's
             assert!(hc_quarters_inject_ok(bf16.0, bf16.1, bf16.2, bf16.3, wide));
         }
         // Past the few-row limit outside a lane step (verify beyond 8 rows, prefill's invariant
         // scope, the ordinary prefill chunk): the pinned MFMA route, unchanged.
         for rows in [9, 16, 17, 32, 33, 64, 8192] {
-            assert!(
-                !route(c, true, false, bf16, 4, 2560, false, true, rows),
-                "{rows}"
-            );
+            assert!(!route(c, false, bf16, 4, 2560, false, true, rows), "{rows}");
         }
         // ... but a row of a lane step's all-rows HC segment takes the quarters at every width,
-        // under the same geometry / kill-switch refusals.
+        // under the same geometry refusals.
         for rows in [9usize, 16, 17, 32, 33, 64, 128, 256] {
             assert_eq!(g942_hc_gate_rows(rows, 8, true), G942HcGateRows::LaneWide);
             assert_eq!(g942_hc_gate_rows(rows, 8, false), G942HcGateRows::Chunk);
             let lane = g942_hc_gate_rows(rows, 8, true);
-            let wide_route = |enabled: bool, branches: usize, ar: bool, awq: bool| {
+            let wide_route = |branches: usize, ar: bool, awq: bool| {
                 g942_hc_quarters_gates_route(
                     c,
-                    enabled,
                     ar,
                     (DType::BF16, 4, wide, awq),
                     branches,
@@ -7884,28 +8228,25 @@ mod tests {
                     lane,
                 )
             };
-            assert!(wide_route(true, 4, false, false), "{rows}");
-            assert!(!wide_route(false, 4, false, false), "{rows} kill switch");
-            assert!(!wide_route(true, 8, false, false), "{rows} branches");
-            assert!(!wide_route(true, 4, true, false), "{rows} all-reduce write");
-            assert!(!wide_route(true, 4, false, true), "{rows} awq");
+            assert!(wide_route(4, false, false), "{rows}");
+            assert!(!wide_route(8, false, false), "{rows} branches");
+            assert!(!wide_route(4, true, false), "{rows} all-reduce write");
+            assert!(!wide_route(4, false, true), "{rows} awq");
         }
         // The few-row window wins over the lane flag, and a lane step never makes <= 8 rows chunk.
         for rows in 1..=8usize {
             assert_eq!(g942_hc_gate_rows(rows, 8, true), G942HcGateRows::FewRow);
         }
         assert_eq!(g942_hc_gate_rows(0, 8, false), G942HcGateRows::Chunk);
-        assert!(!route(c, true, false, bf16, 4, 2560, false, true, 0));
-        // Kill switch, all-reduce write, BF16 state, geometry, dtype and AWQ refusals.
-        assert!(!route(c, false, false, bf16, 4, 2560, false, true, 1));
-        assert!(!route(c, true, true, bf16, 4, 2560, false, true, 1));
-        assert!(!route(c, true, false, bf16, 4, 2560, true, true, 1));
-        assert!(!route(c, true, false, bf16, 8, 2560, false, true, 1));
-        assert!(!route(c, true, false, bf16, 4, 2048, false, true, 1));
-        assert!(!route(c, true, false, bf16, 4, 2560, false, false, 1));
+        assert!(!route(c, false, bf16, 4, 2560, false, true, 0));
+        // All-reduce write, BF16 state, geometry, dtype and AWQ refusals.
+        assert!(!route(c, true, bf16, 4, 2560, false, true, 1));
+        assert!(!route(c, false, bf16, 4, 2560, true, true, 1));
+        assert!(!route(c, false, bf16, 8, 2560, false, true, 1));
+        assert!(!route(c, false, bf16, 4, 2048, false, true, 1));
+        assert!(!route(c, false, bf16, 4, 2560, false, false, 1));
         assert!(!route(
             c,
-            true,
             false,
             (DType::F32, 4, wide, false),
             4,
@@ -7916,7 +8257,6 @@ mod tests {
         ));
         assert!(!route(
             c,
-            true,
             false,
             (DType::BF16, 8, wide, false),
             4,
@@ -7927,7 +8267,6 @@ mod tests {
         ));
         assert!(!route(
             c,
-            true,
             false,
             (DType::BF16, 4, wide + 32, false),
             4,
@@ -7938,7 +8277,6 @@ mod tests {
         ));
         assert!(!route(
             c,
-            true,
             false,
             (DType::BF16, 4, wide, true),
             4,
@@ -7951,9 +8289,7 @@ mod tests {
         for arch in ["gfx1100", "gfx1151", "gfx1201"] {
             let ctx = DispatchCtx::for_test(arch);
             for rows in 1..=8 {
-                assert!(!route(
-                    &ctx.arch, true, false, bf16, 4, 2560, false, true, rows
-                ));
+                assert!(!route(&ctx.arch, false, bf16, 4, 2560, false, true, rows));
             }
         }
     }
@@ -8104,7 +8440,8 @@ mod tests {
 
     #[test]
     fn embedding_dispatch_rejects_unadmitted_dtype() {
-        assert!(embedding_path(DType::F32).is_none());
+        assert!(embedding_path(DType::F16).is_none());
+        assert_eq!(embedding_path(DType::F32), Some(EmbeddingPath::F32));
     }
 
     #[test]
@@ -8148,6 +8485,7 @@ mod tests {
             lloyd_lut_c16: None,
         };
         IndexedAttentionOp {
+            mrope: None,
             rotary_dim: 2,
             rope: rdna_compute::rope::Rope {
                 theta: 10_000_000.0,
@@ -8714,7 +9052,7 @@ mod tests {
         assert!(refusal(&bad).contains("single-stream form"));
     }
 
-    /// `HIPFIRE_QWEN4_GDN_CAPTURE_DIRECT`: a split GDN mixer (`InProj` then `Core`) under an armed
+    /// Capture written in place: a split GDN mixer (`InProj` then `Core`) under an armed
     /// row capture whose in-projection writes the capture's `inputs` in place (both phases carry
     /// that tensor as `projection`, so the Core issues no `copy_d2d`) leaves the capture inputs,
     /// the recurrence inputs, the state ring, the live state, the convolution history and every

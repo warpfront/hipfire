@@ -41,7 +41,11 @@
 //! ```
 use super::{fold, prologue, publish};
 use crate::kernels::common::{op, s, sr, vr};
-use crate::{insn::Instruction, reg::Live, Builder, V};
+use crate::{
+    insn::{Instruction, Wmma},
+    reg::Live,
+    Builder, V,
+};
 
 pub use super::{Epi, Gen, Raster, Spec, END, ENTRY, EPI, K_BEGIN, K_LOOP, K_LOOP_END};
 
@@ -315,34 +319,10 @@ pub fn mma_insn(
     // data half `nb & 1` in slot `(nb & 1) ^ e`.
     let wop = V::<2>(f + 2 * (rg as u8 ^ sb as u8));
     let xop = V::<2>(f + 4 + 4 * (nb as u8 >> 1) + 2 * ((nb as u8 & 1) ^ e as u8));
-    Ok(if first {
-        // Seed: the octet of `0x4B400000` words the previous block's tail (or the prologue) left in
-        // the decode scratch.
-        let seed = V::<8>(g.scratch);
-        Instruction::new(
-            format!(
-                "v_wmma_i32_16x16x16_iu8 {}, {}, {}, {} neg_lo:[0,1,0]",
-                dst.reg(),
-                wop.reg(),
-                xop.reg(),
-                seed.reg()
-            ),
-            vec![dst.reg()],
-            vec![wop.reg(), xop.reg(), seed.reg()],
-        )
-    } else {
-        Instruction::new(
-            format!(
-                "v_wmma_i32_16x16x16_iu8 {}, {}, {}, {} neg_lo:[0,1,0]",
-                dst.reg(),
-                wop.reg(),
-                xop.reg(),
-                dst.reg()
-            ),
-            vec![dst.reg()],
-            vec![wop.reg(), xop.reg(), dst.reg()],
-        )
-    })
+    // On the first K step, use the octet of `0x4B400000` words the previous block's
+    // tail (or the prologue) left in the decode scratch; otherwise accumulate in place.
+    let seed = if first { V::<8>(g.scratch) } else { dst };
+    Wmma::iu8(g.spec().arch, dst, wop, xop, Some(seed), false, true)
 }
 
 /// Issue [`mma_insn`].

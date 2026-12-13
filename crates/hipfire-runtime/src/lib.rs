@@ -27,6 +27,7 @@ pub mod chatml;
 pub mod checkpoint_pool;
 pub mod config;
 pub mod coproc;
+pub mod copy_lane;
 #[cfg(feature = "deltanet")]
 pub mod cpu_router;
 pub mod device_mesh;
@@ -52,6 +53,9 @@ mod ep_barrier_faults;
 pub mod ep_row_gather;
 pub mod ep_tile_exchange;
 pub mod eval_common;
+/// Generic dynamic routed-expert cache: the arch-independent slot POLICY core (slice S1a, CPU
+/// only). Every slot transition goes through railgun's `SlotBank` typestate tokens.
+pub mod expert_cache;
 pub mod external_rows;
 pub mod gguf;
 pub mod hfq;
@@ -66,6 +70,9 @@ pub mod llama_spec;
 pub mod lloyd_lut;
 pub mod loader_api;
 pub mod loop_guard;
+/// G12 engine loop: the model-family contract and the runner that executes it
+/// on any device mesh.
+pub mod mesh_family;
 pub mod mesh_placement;
 pub mod mesh_split;
 pub mod model_load;
@@ -115,8 +122,14 @@ pub mod hc8_sidecar;
 pub mod ngram_mod;
 pub mod offload;
 pub mod spec_economics;
+/// Per-install store of the driver floor's load snapshots
+/// (`<HIPFIRE_HOME>/cache/spec-floor-prices.json`).
+pub mod spec_floor_store;
 pub mod spec_lookup;
 pub mod spec_ngram;
+/// Per-load, in-memory speculation prices (AR token and settled window by
+/// context bucket). Pure CPU.
+pub mod spec_prices;
 /// Per-request spec → AR retirement policy. Pure math, no GPU types.
 pub mod spec_retire;
 pub mod spec_sampling;

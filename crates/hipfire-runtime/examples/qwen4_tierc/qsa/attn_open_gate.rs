@@ -36,6 +36,7 @@ pub(super) fn attn_arm(
                     g.heads,
                     g.kv_heads,
                     max_selected,
+                    SEL_CAP,
                 ) {
                     "splitk_partial+combine"
                 } else {

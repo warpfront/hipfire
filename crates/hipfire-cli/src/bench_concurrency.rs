@@ -54,6 +54,20 @@ pub enum BackendSel {
     Both,
 }
 
+/// Refuse `--min-tokens` for the multi-slot engine, and for `both`, which
+/// includes it. The daemon refuses `min_tokens` above zero there for every
+/// model (`slots.rs`), so the sweep fails here, before any model load, and a
+/// completed `noslots` sweep is never discarded by a later refusal.
+pub fn check_min_tokens_backend(min_tokens: u64, backend: BackendSel) -> Result<()> {
+    if min_tokens > 0 && matches!(backend, BackendSel::Slots | BackendSel::Both) {
+        bail!(
+            "--min-tokens: the multi-slot engine refuses min_tokens, and --backend both \
+             includes it; use --backend noslots or --backend batch"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WorkloadSel {
     Stateless,
@@ -194,6 +208,9 @@ pub struct Sampling {
     pub top_p: f64,
     pub top_k: Option<u64>,
     pub seed: Option<u64>,
+    /// `--min-tokens` flag, 0 when unset; each request carries it clamped to
+    /// its own `max_tokens` (`bench_min_tokens_field`).
+    pub min_tokens: u64,
 }
 
 impl Sampling {
@@ -202,6 +219,7 @@ impl Sampling {
         top_p: 1.0,
         top_k: None,
         seed: None,
+        min_tokens: 0,
     };
     /// BetterBench's request sampling (temperature 0.7, top-p 0.95, top-k
     /// 20, seed 42 on every request).
@@ -210,6 +228,7 @@ impl Sampling {
         top_p: 0.95,
         top_k: Some(20),
         seed: Some(42),
+        min_tokens: 0,
     };
 }
 
@@ -379,9 +398,10 @@ fn last_user_text(messages: &Value) -> Option<&str> {
         .as_str()
 }
 
-/// The continuous-batching routes the batch sweep may measure.
+/// The continuous-batching routes the batch sweep may measure (`engine-lanes`:
+/// Gemma 4 on the engine loop's N-request scheduler).
 pub fn is_batch_route(route: Option<&str>) -> bool {
-    matches!(route, Some("vmm" | "fn-lanes"))
+    matches!(route, Some("vmm" | "fn-lanes" | "engine-lanes"))
 }
 
 // ── Drivers ─────────────────────────────────────────────────────────────────
@@ -402,6 +422,7 @@ pub struct Driver {
     /// Monotonic sample counter, part of every request id so attempt ids
     /// never repeat.
     sample_seq: usize,
+    tap_warmup_keys: Option<Vec<(String, u64)>>,
 }
 
 impl Driver {
@@ -484,6 +505,7 @@ impl Driver {
             max_concurrency,
             reasoning_on,
             sample_seq: 0,
+            tap_warmup_keys: std::env::var_os("TAP_PENDING_OUT").map(|_| Vec::new()),
         }
     }
 
@@ -508,6 +530,12 @@ impl Driver {
     /// The no-batching baseline serves one request at a time by design.
     pub fn serialized_by_design(&self) -> bool {
         self.kind == DriverKind::Sequential
+    }
+    pub fn take_tap_report(&mut self) -> Option<(Vec<u64>, Vec<(String, u64)>)> {
+        Some((
+            self.engine.take_tap_pending()?,
+            self.tap_warmup_keys.take()?,
+        ))
     }
 
     /// Reject `k` above the started maximum instead of clamping. A clamped
@@ -577,6 +605,9 @@ pub fn build_request(
     if let Some(seed) = s.seed {
         r["seed"] = serde_json::json!(seed);
     }
+    if let Some(min_tokens) = crate::bench_min_tokens_field(s.min_tokens, max_tokens) {
+        r["min_tokens"] = serde_json::json!(min_tokens);
+    }
     match kind {
         DriverKind::Slots => {
             r["experimental_multi_slot"] = Value::Bool(true);
@@ -622,10 +653,10 @@ pub struct RequestRecord {
     pub t_dispatch: Option<f64>,
     pub t_first: Option<f64>,
     pub t_end: f64,
-    /// Arrival time of every `token` frame.
+    /// Arrival time of every `token` and `reasoning` frame.
     pub token_times: Vec<f64>,
-    /// Committed output tokens: the daemon's `done.tokens`, or the token
-    /// frame count when `done` has none.
+    /// Committed output tokens: the daemon's `done.tokens`, or the `token` and
+    /// `reasoning` frame count when `done` has none.
     pub tokens: u64,
     pub finish: Option<String>,
     pub tau: Option<f64>,
@@ -668,6 +699,19 @@ pub fn closed_loop(
     turns: usize,
     nonce: &str,
     sample: usize,
+) -> Result<Sample> {
+    closed_loop_inner(d, items, k, sampling, turns, nonce, sample, None)
+}
+
+fn closed_loop_inner(
+    d: &Driver,
+    items: &[Item],
+    k: usize,
+    sampling: &Sampling,
+    turns: usize,
+    nonce: &str,
+    sample: usize,
+    mut tap_warmup_keys: Option<&mut Vec<(String, u64)>>,
 ) -> Result<Sample> {
     let label = d.label();
     let cap = d.max_inflight(k).max(1);
@@ -733,7 +777,8 @@ pub fn closed_loop(
     let dispatch = |records: &mut Vec<RequestRecord>,
                     wire: &mut Vec<Option<Value>>,
                     ready: &mut VecDeque<usize>,
-                    inflight: &mut HashMap<usize, Inflight>|
+                    inflight: &mut HashMap<usize, Inflight>,
+                    tap_warmup_keys: &mut Option<&mut Vec<(String, u64)>>|
      -> Result<()> {
         while inflight.len() < cap {
             let Some(r) = ready.pop_front() else {
@@ -744,6 +789,9 @@ pub fn closed_loop(
                 .engine
                 .submit_streaming(&req)
                 .map_err(|e| anyhow!("{label} submit (conversation {}): {e}", records[r].conv))?;
+            if let Some(keys) = tap_warmup_keys.as_mut() {
+                keys.push((id.clone(), attempt));
+            }
             inflight.insert(r, Inflight { id, attempt });
             records[r].t_dispatch = Some(secs(Instant::now()));
             let tx = tx.clone();
@@ -772,7 +820,13 @@ pub fn closed_loop(
         }
     };
 
-    if let Err(e) = dispatch(&mut records, &mut wire, &mut ready, &mut inflight) {
+    if let Err(e) = dispatch(
+        &mut records,
+        &mut wire,
+        &mut ready,
+        &mut inflight,
+        &mut tap_warmup_keys,
+    ) {
         cancel_all(&inflight);
         return Err(e);
     }
@@ -796,14 +850,6 @@ pub fn closed_loop(
         let rec = &mut records[r];
         let terminal = match ev {
             Ev::Frame(frame) => match frame.get("type").and_then(Value::as_str) {
-                Some("token") => {
-                    rec.t_first.get_or_insert(t);
-                    rec.token_times.push(t);
-                    if let Some(text) = frame.get("text").and_then(Value::as_str) {
-                        rec.text.push_str(text);
-                    }
-                    false
-                }
                 Some("commit_ready") => {
                     if let Some(c) = frame.get("cached_tokens").and_then(Value::as_u64) {
                         rec.cached_tokens = rec.cached_tokens.max(c);
@@ -816,35 +862,22 @@ pub fn closed_loop(
                         }
                     }
                 }
-                Some("done") => {
-                    record_done(rec, &frame);
-                    true
-                }
-                Some("error") => {
-                    rec.err = Some(
-                        frame
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("daemon error")
-                            .to_owned(),
-                    );
-                    true
-                }
-                // gen_start, reasoning, aborted, tool_calls, ...
-                _ => false,
+                _ => record_stream_frame(rec, &frame, t),
             },
+            // The daemon's stdout is gone: no queued request can get a reply,
+            // and a write may still succeed into a pipe nobody answers.
             Ev::Closed => {
-                rec.err = Some("stream closed without done".to_owned());
-                true
+                cancel_all(&inflight);
+                bail!(
+                    "{label} k={k}: daemon stream closed without done (conversation {})",
+                    rec.conv
+                );
             }
         };
         if !terminal {
             continue;
         }
-        rec.t_end = t;
-        if rec.tokens == 0 {
-            rec.tokens = rec.token_times.len() as u64;
-        }
+        finalize_stream_record(rec, t);
         let f = inflight.remove(&r).expect("checked above");
         d.engine.release_attempt(&f.id, f.attempt);
 
@@ -870,7 +903,13 @@ pub fn closed_loop(
             let msgs = convs[next].clone();
             push(&mut records, &mut wire, &mut ready, next, 0, &msgs, t);
         }
-        if let Err(e) = dispatch(&mut records, &mut wire, &mut ready, &mut inflight) {
+        if let Err(e) = dispatch(
+            &mut records,
+            &mut wire,
+            &mut ready,
+            &mut inflight,
+            &mut tap_warmup_keys,
+        ) {
             cancel_all(&inflight);
             return Err(e);
         }
@@ -881,6 +920,54 @@ pub fn closed_loop(
         records,
         wall_s: t0.elapsed().as_secs_f64(),
     })
+}
+
+/// Apply one non-`commit_ready` daemon wire frame to `rec`; returns `true`
+/// when the frame terminates the request (`done` or `error`).
+fn record_stream_frame(rec: &mut RequestRecord, frame: &Value, t: f64) -> bool {
+    match frame.get("type").and_then(Value::as_str) {
+        Some("token") => {
+            rec.t_first.get_or_insert(t);
+            rec.token_times.push(t);
+            if let Some(text) = frame.get("text").and_then(Value::as_str) {
+                rec.text.push_str(text);
+            }
+            false
+        }
+        // Message-frame reasoning models (Inkling-2) emit `reasoning` before
+        // `token`, even with thinking disabled. Count their first emitted frame
+        // as `t_first` so TTFT and decode overlap reflect the real decode window.
+        Some("reasoning") => {
+            rec.t_first.get_or_insert(t);
+            rec.token_times.push(t);
+            false
+        }
+        Some("done") => {
+            record_done(rec, frame);
+            true
+        }
+        Some("error") => {
+            rec.err = Some(
+                frame
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("daemon error")
+                    .to_owned(),
+            );
+            true
+        }
+        // gen_start, aborted, tool_calls, ...
+        _ => false,
+    }
+}
+
+/// Stamp end time and fall back to the emitted `token` / `reasoning` frame
+/// count when `done` carried no `tokens` count (or on partial-stream error).
+fn finalize_stream_record(rec: &mut RequestRecord, t: f64) {
+    rec.t_end = t;
+    if rec.tokens == 0 {
+        rec.tokens = rec.token_times.len() as u64;
+    }
 }
 
 /// Copy the `done` frame's accounting into the record (the fields
@@ -1163,6 +1250,7 @@ impl OverlapVerdict {
 /// The metrics of one sample (`conc_steady.py` `metrics`).
 #[derive(Clone, Debug, Default)]
 pub struct SampleMetrics {
+    pub round: usize,
     pub n: usize,
     pub n_ok: usize,
     pub output_tokens: u64,
@@ -1292,6 +1380,7 @@ impl SampleMetrics {
         });
 
         SampleMetrics {
+            round: 0,
             n: recs.len(),
             n_ok: ok.len(),
             output_tokens,
@@ -1396,6 +1485,7 @@ impl SampleMetrics {
             )
         };
         let mut v = serde_json::json!({
+            "round": self.round,
             "n": self.n,
             "n_ok": self.n_ok,
             "text_md5": self.text_md5,
@@ -1676,7 +1766,9 @@ pub fn sweep_backend(
             // round's repeats differ from the first content token, so they
             // cannot hit the daemon's prompt cache.
             let round = i / points.len() + 1;
-            let warm = closed_loop(
+            let mut warmup_keys = Vec::new();
+            let request_keys = d.tap_warmup_keys.as_ref().map(|_| &mut warmup_keys);
+            let warm = closed_loop_inner(
                 d,
                 &workload.warmup,
                 k,
@@ -1684,9 +1776,13 @@ pub fn sweep_backend(
                 1,
                 &format!("W{round}"),
                 sample,
+                request_keys,
             )?;
             if let Some(e) = warm.records.iter().find_map(|r| r.err.as_ref()) {
                 bail!("{label}/{} k={k} warmup failed: {e}", arm.label());
+            }
+            if let Some(keys) = d.tap_warmup_keys.as_mut() {
+                keys.append(&mut warmup_keys);
             }
             let sample = closed_loop(
                 d,
@@ -1697,7 +1793,8 @@ pub fn sweep_backend(
                 &format!("Q{round}"),
                 sample,
             )?;
-            let m = SampleMetrics::from_sample(&sample);
+            let mut m = SampleMetrics::from_sample(&sample);
+            m.round = round;
             eprintln!(
                 "  {label}/{} k={k} run {}: {}",
                 arm.label(),
@@ -1895,6 +1992,37 @@ mod tests {
         assert!(r.get("serve_continuous_batch").is_none());
         assert_eq!(r["max_think_tokens"], 1);
         assert_eq!(r["repeat_penalty"], 1.0);
+    }
+
+    /// `--min-tokens` rides every request kind, clamped to the request's own
+    /// budget; unset leaves the frame without the key.
+    #[test]
+    fn min_tokens_is_sent_clamped_and_only_when_set() {
+        let msgs = user_turn("hello");
+        let with = Sampling {
+            min_tokens: 256,
+            ..Sampling::GREEDY
+        };
+        for kind in [DriverKind::Slots, DriverKind::Sequential, DriverKind::Batch] {
+            let r = build_request(kind, false, &msgs, 512, &with, "c", 1);
+            assert_eq!(r["min_tokens"], 256);
+            let r = build_request(kind, false, &msgs, 64, &with, "c", 1);
+            assert_eq!(r["min_tokens"], 64);
+            let r = build_request(kind, false, &msgs, 512, &Sampling::GREEDY, "c", 1);
+            assert!(r.get("min_tokens").is_none());
+        }
+    }
+
+    /// The multi-slot engine refuses `min_tokens` above zero, and `both`
+    /// includes it: both fail at argument check, before any model load.
+    /// `noslots` and `batch` take the flag.
+    #[test]
+    fn min_tokens_is_refused_up_front_on_slots_and_both() {
+        assert!(check_min_tokens_backend(4, BackendSel::Slots).is_err());
+        assert!(check_min_tokens_backend(4, BackendSel::Both).is_err());
+        assert!(check_min_tokens_backend(4, BackendSel::Sequential).is_ok());
+        assert!(check_min_tokens_backend(4, BackendSel::Batch).is_ok());
+        assert!(check_min_tokens_backend(0, BackendSel::Both).is_ok());
     }
 
     fn rec(t_send: f64, t_first: f64, t_end: f64, tokens: u64) -> RequestRecord {
@@ -2164,7 +2292,9 @@ mod tests {
 
     #[test]
     fn json_carries_per_stream_times_and_verdict() {
-        let bad = SampleMetrics::from_sample(&serialized_sample(16));
+        let mut bad = SampleMetrics::from_sample(&serialized_sample(16));
+        bad.round = 1;
+        assert_eq!(bad.json(true)["round"], 1);
         let points = vec![Point {
             backend: "batch",
             workload: "stateless",
@@ -2177,6 +2307,7 @@ mod tests {
         let cell = &j["cells"][0];
         assert_eq!(cell["status"], "FAIL (serialized)");
         let rej = &cell["rejected_samples"][0];
+        assert_eq!(rej["round"], 1);
         assert_eq!(rej["overlap"]["pass"], false);
         assert!(rej["overlap"]["frac_all_decoding"].is_number());
         assert!(rej["overlap"]["reason"].is_string());
@@ -2194,5 +2325,58 @@ mod tests {
         assert!(is_batch_route(Some("fn-lanes")));
         assert!(!is_batch_route(Some("legacy")));
         assert!(!is_batch_route(None));
+    }
+
+    #[test]
+    fn reasoning_only_stream_sets_t_first_and_fallback_count() {
+        let mut rec = RequestRecord::default();
+        assert!(!record_stream_frame(
+            &mut rec,
+            &serde_json::json!({"type": "reasoning", "text": "think"}),
+            0.25
+        ));
+        assert!(!record_stream_frame(
+            &mut rec,
+            &serde_json::json!({"type": "reasoning", "text": " more"}),
+            0.40
+        ));
+        assert!(record_stream_frame(
+            &mut rec,
+            &serde_json::json!({"type": "done", "finish_reason": "length"}),
+            0.55
+        ));
+        finalize_stream_record(&mut rec, 0.55);
+
+        assert_eq!(rec.t_first, Some(0.25));
+        assert_eq!(rec.t_end, 0.55);
+        assert_eq!(rec.token_times, vec![0.25, 0.40]);
+        assert_eq!(rec.tokens, 2);
+        assert!(rec.text.is_empty());
+        assert_eq!(rec.finish.as_deref(), Some("length"));
+
+        // Reasoning followed by token keeps t_first on the reasoning frame and
+        // collects only token text.
+        let mut mixed = RequestRecord::default();
+        assert!(!record_stream_frame(
+            &mut mixed,
+            &serde_json::json!({"type": "reasoning", "text": "plan"}),
+            0.10
+        ));
+        assert!(!record_stream_frame(
+            &mut mixed,
+            &serde_json::json!({"type": "token", "text": "answer"}),
+            0.30
+        ));
+        assert!(record_stream_frame(
+            &mut mixed,
+            &serde_json::json!({"type": "done", "tokens": 2, "finish_reason": "stop"}),
+            0.35
+        ));
+        finalize_stream_record(&mut mixed, 0.35);
+
+        assert_eq!(mixed.t_first, Some(0.10));
+        assert_eq!(mixed.token_times, vec![0.10, 0.30]);
+        assert_eq!(mixed.tokens, 2);
+        assert_eq!(mixed.text, "answer");
     }
 }

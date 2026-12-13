@@ -12,7 +12,7 @@
 //! writes the table to `$ROUTE_PROOF_OUT`.
 
 use hipfire_registry::{ModelEntry, RETIRED_MODELS};
-use hipfire_runtime::config::retained_redline_default;
+use hipfire_runtime::config::{retained_redline_default, AttachedDraft};
 use hipfire_runtime::route_sku::{self, RouteSku};
 use std::path::{Path, PathBuf};
 
@@ -48,7 +48,16 @@ fn legacy_sku(file: &str) -> Option<RouteSku> {
 
 /// The removed `retained_redline_default`, extension rules and all, verbatim
 /// except that the process-config CPU-offload check (path independent, and
-/// unset in a test process) is omitted from both sides.
+/// unset in a test process) is omitted from both sides, and that the removed
+/// gfx1100 Qwen3.5-dense `.mq3-xt` extension rule is left out: its successor is
+/// a decode-weight-format capability ([`route_sku::DenseWeights`]), not an
+/// SKU, so the live side is asked with no dense weights and the format rule is
+/// proven by `hipfire-runtime`'s config tests instead. The `.mq4rs` arm carries
+/// the 0.5.0 gfx1100 admission (exact gfx1100 and gfx1201; gfx1151 stays on
+/// HIP). The gfx1201 Qwen3.5-dense arm admits no drafter only: its DFlash
+/// admission is narrowed to symmetric MQ4G256V2 weights, and this proof asks
+/// the live side with no dense weights, so a DFlash load is refused on both
+/// sides (the weights rule is proven by `hipfire-runtime`'s config tests).
 fn legacy_retained_redline_default(
     gpu_arch: &str,
     model_arch: &str,
@@ -56,8 +65,9 @@ fn legacy_retained_redline_default(
     pp: usize,
     tp: usize,
     ep: usize,
-    has_drafter: bool,
+    draft: AttachedDraft,
 ) -> bool {
+    let has_drafter = draft != AttachedDraft::None;
     let ext = |wanted: &str| {
         Path::new(model_path)
             .extension()
@@ -71,30 +81,31 @@ fn legacy_retained_redline_default(
     {
         return false;
     }
-    if model_arch.eq_ignore_ascii_case("qwen4") && matches!(gpu_arch, "gfx1100" | "gfx1151") {
+    if model_arch.eq_ignore_ascii_case("qwen4") && gpu_arch == "gfx1100" {
         return false;
     }
-    if gpu_arch == "gfx1100"
-        && model_arch.eq_ignore_ascii_case("qwen3_5")
+    if model_arch.eq_ignore_ascii_case("qwen4")
+        && matches!(gpu_arch, "gfx1150" | "gfx1151" | "gfx1152")
         && pp == 1
         && tp == 1
-        && !has_drafter
-        && ext("mq3-xt")
+        && (!has_drafter || (draft == AttachedDraft::NativeMtp && gpu_arch == "gfx1151"))
     {
         return true;
     }
+    // (gfx1100 Qwen3.5-dense `.mq3-xt` rule: see the doc comment.)
     if matches!(gpu_arch, "gfx1100" | "gfx1151" | "gfx1201") && pp == 1 && tp == 1 && ext("mq4r") {
         return true;
     }
     if gpu_arch.eq_ignore_ascii_case("gfx1201")
-        && (model_arch.eq_ignore_ascii_case("qwen3_5") || model_arch.eq_ignore_ascii_case("qwen4"))
         && pp == 1
         && tp == 1
-        && !has_drafter
+        && ((model_arch.eq_ignore_ascii_case("qwen3_5") && draft == AttachedDraft::None)
+            || (model_arch.eq_ignore_ascii_case("qwen4")
+                && matches!(draft, AttachedDraft::None | AttachedDraft::NativeMtp)))
     {
         return true;
     }
-    if gpu_arch.eq_ignore_ascii_case("gfx1201")
+    if matches!(gpu_arch, "gfx1100" | "gfx1201")
         && model_arch.eq_ignore_ascii_case("qwen3_5_moe")
         && pp == 1
         && tp == 1
@@ -130,11 +141,16 @@ fn registry_identity_route_equals_the_removed_extension_route_for_every_artifact
         assert_eq!(old, new, "{tag} ({}): old vs new SKU", entry.file);
         sku_rows += usize::from(new.is_some());
         for gpu_arch in [
-            "gfx1030", "gfx1100", "gfx1101", "gfx1151", "gfx1200", "gfx1201", "gfx942",
+            "gfx1030", "gfx1100", "gfx1101", "gfx1150", "gfx1151", "gfx1200", "gfx1201", "gfx942",
         ] {
             for model_arch in &arches {
                 for (pp, tp, ep) in [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2)] {
-                    for has_drafter in [false, true] {
+                    for draft in [
+                        AttachedDraft::None,
+                        AttachedDraft::Dflash,
+                        AttachedDraft::NativeMtp,
+                        AttachedDraft::Other,
+                    ] {
                         let was = legacy_retained_redline_default(
                             gpu_arch,
                             model_arch,
@@ -142,22 +158,15 @@ fn registry_identity_route_equals_the_removed_extension_route_for_every_artifact
                             pp,
                             tp,
                             ep,
-                            has_drafter,
+                            draft,
                         );
                         let is = retained_redline_default(
-                            gpu_arch,
-                            model_arch,
-                            &entry.file,
-                            new,
-                            pp,
-                            tp,
-                            ep,
-                            has_drafter,
+                            gpu_arch, model_arch, new, None, pp, tp, ep, draft,
                         );
                         assert_eq!(
                             was, is,
                             "{tag} ({}) {gpu_arch} {model_arch} pp={pp} tp={tp} ep={ep} \
-                             drafter={has_drafter}",
+                             drafter={draft:?}",
                             entry.file
                         );
                     }

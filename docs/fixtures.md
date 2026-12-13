@@ -34,6 +34,13 @@ trunk with `scripts/check_fixture.sh [PATH]` (size + SHA-256 against the pin)
 and require the pinned digest. Reports that use a trunk with a different digest
 are not comparable and should be discarded.
 
+Speculation policy: since SPEC-AR-FLOOR S2a a greedy DFlash request on this
+trunk runs the measured speculate-vs-AR floor (the `done` envelope's `floor`
+object), so a decode number is comparable only with the same policy. Compare
+DFlash rows by `client_span_tok_s` (`hipfire bench --json`, client wall time)
+as well as `decode_tok_s`; `HIPFIRE_SPEC_RETIRE=1.5` reproduces the pre-floor
+policy on the same binary.
+
 Historical: the previous dense pin was the asymmetric Qwen3.8-27B MQ4V2 XT
 (`pin:model/qwen3.8-27b.mq4-xt`; re-issued 2026-09-15 with AWQ sidecars, the
 prior upload `pin:model/qwen3.8-27b.mq4-xt-no-awq` lacked them, WT2 KLD 0.057
@@ -63,6 +70,8 @@ reuse it for two scored runs with fresh HOME directories. Cold-JIT Halo runs
 can differ in chunk 0 only; warm-cache WT2/code24 repeats agree byte for byte
 (the cold-cache discriminator runs are recorded in
 [`docs/perf-checkpoints/2026-11-15-agents-md-measurements.md`](perf-checkpoints/2026-11-15-agents-md-measurements.md)).
+The gfx1150 qt44 W4A4 pins ran fully cold (fresh HOME per run, JIT compiled
+every time) and their repeats still agree byte for byte.
 
 Current pins (`status = "current"`), one per arch × route × corpus:
 
@@ -72,6 +81,7 @@ Current pins (`status = "current"`), one per arch × route × corpus:
 | gfx1201 | native fp8 (`HIPFIRE_IU4_PREFILL=0`), `--kv-mode fp8 --kv-v q8` | `pin:kld/gfx1201.fp8.wt2` | `pin:kld/gfx1201.fp8.code24` |
 | gfx1100 | A4 (default), `--kv-mode q8 --kv-v q8` | `pin:kld/gfx1100.a4.wt2` | `pin:kld/gfx1100.a4.code24` |
 | gfx1151 | A4 (default), `--kv-mode q8 --kv-v q8`, warm kernel cache | `pin:kld/gfx1151.a4.wt2` | `pin:kld/gfx1151.a4.code24` |
+| gfx1150 | A4 qt44 W4A4 (default), `--kv-mode q8 --kv-v q8`, cold kernel cache | `pin:kld/gfx1150.qt44_w4a4.wt2` | `pin:kld/gfx1150.qt44_w4a4.code24` |
 | gfx942 | Flash-Next stock FP8 AR (default route, `qwen4_kld eval --decode`), BF16 teacher | `pin:kld/gfx942.fn-fp8.wt2` | `pin:kld/gfx942.fn-fp8.code24` |
 
 The RDNA rows are re-pinned for the canonical GDN prefill (chunk- and
@@ -108,7 +118,7 @@ v0.4.6), ROCm 10.1 / HIP 7.16.26385 / clang 24. Each cell was reproduced in two
 fresh processes with separate HOME and empty `HIPFIRE_KERNEL_CACHE`
 (byte-identical), and once more on a warm cache (byte-identical to the cold
 pair). v0.4.6 already contains the HC quarters-gates route
-(`HIPFIRE_QWEN4_G942_HC_QUARTERS_GATES`, default on), so these are its
+(default on then, unconditional now), so these are its
 numerics. Planted control: `HIPFIRE_G942_TRUNK_GEMV=1` moves the code24 hash
 (the `control_*` fields of `pin:kld/gfx942.fn-fp8.code24`). Receipt:
 `/home/kaden/qcal/release-0.5.0/s0/PIN-GFX942.md`.
@@ -364,10 +374,12 @@ fixture are in
   separate from its historical single-token retained receipts.
 
 - **MTP `auto` (`speculation.mtp = auto`, the schema default) arms native MTP
-  only for a producer that declares a measured AR floor. Today that is Qwen4
+  for a producer that declares a measured AR floor, and for a dense Qwen3.5
+  (arch 5) load that `dense_mtp_auto` admits at load
+  (`crates/hipfire-runtime/src/config.rs`). The floor producer today is Qwen4
   (Flash-Next, arch 16), except on MQ4R-SKU loads (HFQ `hipfire_route_sku`
   metadata or the registry card, never the file extension), which keep the
-  retained Redline AR route. Qwen3.5-class (arch 5/6, dense and MoE), DeepSeek V4 and
+  retained Redline AR route. Qwen3.5 MoE (arch 6), DeepSeek V4 and
   Gemma 4 declare no floor (the DS4 native-MTP audit found none), so `auto`
   resolves to AR there even when a head is present. An explicit
   `speculation.mtp = on` / `--spec mtp` still attaches any present head on
@@ -376,10 +388,14 @@ fixture are in
   speculative rejection sampling against the AR sampler's distribution
   (oracle: `crates/hipfire-arch-qwen4/tests/sampled_mtp_distribution_hw.rs`).
   Sampled MTP output matches AR in distribution, not byte for byte.
-  Non-neutral penalties keep native MTP for sampled requests when
+  Qwen4 non-neutral penalties keep native MTP for sampled requests when
   `supports_temp_verify` is true (since `9f1ea2171`, shipped in v0.4.1);
-  greedy requests with penalties run AR
-  (`crates/hipfire-generate/src/ar.rs:1715–1734`).
+  Qwen4 greedy requests with penalties run AR (the arch-16 arm of
+  `select_generation_route`, `crates/hipfire-generate/src/ar.rs`). Qwen3.5
+  native MTP keeps penalized greedy and sampled requests on MTP: every verify
+  row is penalized against the generated history before the argmax or the
+  acceptance test (`mtp_apply_verify_penalties`,
+  `crates/hipfire-arch-qwen35/src/mtp_spec.rs`).
   Flash-Next batch lanes refuse non-neutral repeat/presence/frequency penalties
   (`crates/hipfire-generate/src/batch.rs`, `qwen4_lane_request_supported`), but
   batch sampled neutral-penalty requests under `serve.batch_sampled`: AR lanes
@@ -630,3 +646,137 @@ fixture are in
   fixture). Bitwise gates for lane changes therefore compare candidate against
   incumbent under the same setting, never a lane against the singleton
   ([`lessons-0.4.5.md`](methodology/lessons-0.4.5.md) § 7).
+
+## Inkling-2-Mini (arch 24) quality pins
+
+Inkling has its own evaluator: `eval_hipfire` refuses arch 24.
+`hipfire-loader/examples/inkling_kld.rs` (`pin:evaluator/inkling_kld-595afab91e`)
+builds the references on the CPU and scores candidates through the product path.
+
+- **Teacher.** Thinking Machines published only the packed checkpoint (NVFP4 and
+  MXFP8 experts, BF16/F32 everything else), so that checkpoint is the teacher.
+  Its exact F32 dequant comes from the quantizer's strict decoders (the values
+  the shipped artifacts were quantized from). That dequant runs through a
+  token-batched CPU forward, which reorders `forward_token_cached` visit-major
+  and leaves every per-element operation unchanged. `inkling_kld fidelity`
+  compares it against the per-token reference: on 4 x 48 WT2 tokens and on
+  3 x 40 code24 tokens (with `--sliding-window 16 --log-floor 8`, which covers
+  SWA eviction and full-attention tau != 1), every hidden state and logit row
+  was bit-identical. The teacher takes about 6 min per 12 x 2048 tokens on
+  hiptrx's 48 build cores. A GPU teacher would not fit: an F16 copy of the
+  dequantized weights is about 52 GB, and the arch-24 GPU loader takes only the
+  MQ4 recipe.
+- **References.** WT2 `pin:reference/inkling2-src-wt2-24x2048.v3.kldref` uses
+  the committed slice `benchmarks/quality-baselines/slice/wikitext2-1024s-2048ctx.txt`.
+  code24 `pin:reference/inkling2-src-code24-24x2048.v3.kldref` uses
+  `heldout-hipfire-gptq-code.txt`, the Qwen code24 text, which holds 64,019
+  Inkling tokens. Both are 24 x 2048 plain windows tokenized by the artifact's
+  own tokenizer, which matches the HF tokenizer token for token. They are HFKLDR
+  v3 files: top-256 plus residual, scored over `[1024, 2047)`. code24 is 2048
+  wide for Inkling, not the 512 of the Qwen code24 pin.
+- **Route.** `hipfire_loader::load_model` (the Inkling carrier, `max_seq`
+  32768, F16 KV), then `reset_session_state` and one `forward_token_gpu` per
+  position, which is how `generate_inkling` prefills. Each chunk runs in a fresh
+  process by default, because the arch-24 GPU forward keeps its per-token
+  controller scratch, so VRAM grows with every position. `--chunks-per-process 2`
+  also fits an R9700 and gives the same logits row for row (WT2, 4 chunks), but
+  is no faster.
+- **Pins.** gfx1201 RTN baseline on `pin:model/inkling2-mini.mq4`:
+  `pin:kld/gfx1201.inkling2-mq4.wt2` and `pin:kld/gfx1201.inkling2-mq4.code24`.
+  Each was reproduced byte for byte in two fresh runs on different R9700
+  cards, with fresh HOME and empty kernel caches.
+- **gfx1100 / gfx1151 prefill pins.** The default `inkling2:mini-mq4-xts` artifact
+  (`pin:model/inkling2-mini.mq4-xts`, sha256 `3589198d...bc727b`, 14,442,113,024
+  bytes) scored through the A8/A8 blocked-prefill route (gfx11 serves dense A4 +
+  experts A8 by default; `kernel.gfx11_a8_prefill` selects this one):
+  `inkling_kld eval --route prefill --prefill-routes dense=a8,experts=a8`, which
+  runs `reset_session_state` + `forward_prefill_gpu` over `[0, 2047)` with the
+  head on the scored rows, one fresh process per chunk, F16 KV. Pins
+  `pin:kld/gfx1100.inkling2-mq4-xts.prefill-a8.wt2` (0.020341),
+  `pin:kld/gfx1100.inkling2-mq4-xts.prefill-a8.code24` (0.014228) and the same two
+  for `gfx1151`. The `.kldseq` is byte-identical on the 7900 XTX and the Strix
+  Halo (WT2 sha `04e19df9...`, code24 `437e422d...`), every chunk's logits digest
+  equal, so a re-run on either card must reproduce the same bytes. Paired against
+  the same card's scalar AR n=1 run (`inkling_kld pair`), the A8 prefill is within
+  noise on all four cells (bootstrap 95% CI of the delta spans zero; WT2 on the XTX
+  0.020099 to 0.020341, WT2 on the Halo 0.019971 to 0.020341, code24 on the XTX
+  0.014265 to 0.014228, code24 on the Halo 0.014390 to 0.014228); the F16/F16
+  control scores 0.019976 / 0.014135 on both cards. gfx11 refuses the dense FP8
+  and grouped A4/FP8 prefill tiers (`prefill_routes_executable`); the tiers scored
+  here are A8 and the F16 control. The A8 rows were re-run with the evaluator built
+  from the slice-6 tip (`pin:evaluator/inkling_kld-8e3ed35144`) and reproduce the
+  earlier pre-rebase run byte for byte (kldseq, mean, overall logits digest);
+  the scalar and F16 figures above come from that earlier run.
+
+Reproduce one cell from the worktree root (the receipt records the commit
+of the working directory):
+
+```bash
+HIPFIRE_GRAPH=0 HIPFIRE_NORMALIZE_PROMPT=0 HOME=$(mktemp -d) HIPFIRE_KERNEL_CACHE=$(mktemp -d) \
+  target/release/examples/inkling_kld eval --model inkling2-mini-mq4.hfq \
+  --ref inkling2-src-wt2-24x2048.v3.kldref --output rtn-wt2.kldseq
+scripts/check-pins.py verify kld/gfx1201.inkling2-mq4.wt2 rtn-wt2.kldseq
+```
+
+Rebuild a reference with `inkling_kld ref --source model-00001-of-00001.safetensors
+--model inkling2-mini-mq4.hfq --slice TEXT --output REF --n-ctx 2048 --max-chunks 24
+--batch-chunks 12` (about 36 GiB peak RSS, of which the mapped source file is a
+large share). A candidate such as FA2 decode attention or a symmetric expert
+artifact is scored the same way and gated with
+`inkling_kld pair --base rtn.kldseq --cand cand.kldseq --output paired.json`.
+`pair` reports per-chunk deltas (candidate − base, negative = better) and
+paired-t and bootstrap 95% CIs for mean KLD, p99 and NLL, in the JSON schema of
+the gfx1151 A4 `paired.py` receipts. It refuses to pair runs scored against
+different references.
+
+The same teacher also feeds the `mq4-xts` calibration capture (developer-only,
+CPU): `inkling_kld calib --source SAFETENSORS --model A.hfq --manifest
+calib-manifest.json --ids calib.u32 --out-dir DIR [--layers 5,6,20]
+[--batch-spans 8]` runs every role-`calib` span as an independent causal
+sequence with an observer tapped into `Teacher::visit` (Q/K/V rows, the `wo_ud`
+input, and per expert the selected FFN rows and post-SiTU rows) and writes
+`hfhs/L{LL}.hfhs` plus `L{LL}.json` per layer: HFHS v1 F32 `H = G/N` with `G`
+accumulated in F64 on disk (F32 inside 256-row chunks, no FMA, so the result is
+independent of thread count), `N` per name and visit, payload hashes, and
+per-expert route statistics. `--role check` dumps the raw F32 rows of the
+held-out spans instead. `inkling_kld srcdump --layers L,..` writes the source F32
+tensors as the quantizer ingests them, and `inkling_kld captest` shows the
+observer leaves the teacher's hidden states and logits bit-identical and the
+Grams equal an independent F64 recomputation. Without an observer the teacher is
+unchanged, so `fidelity` and the pinned references are unaffected.
+
+## Dense Q8 attention conformance fixture (generated)
+
+`pin:model/dense-q8-llama.hfq` is generated in-tree, not downloaded: a seeded
+2-layer LLaMA-class HFQM that the production carrier loads
+(`hipfire_arch_llama::load_llama_bundle`, route `ManifestPlainLlama`) with every
+2D weight in `Q8F16` (quant type 3). It is the input of the I10 absolute anchor
+for attention-only families (V2-PLAN B2.x and B2.r).
+
+- **Writer:** `crates/hipfire-arch-llama/src/fixture.rs`
+  (`write_dense_q8_fixture`). Integer-only SplitMix64 keyed by the tensor name,
+  no float math and no clock, so the bytes are identical on every host
+  (checked on hiptrx and hipx by `fixture_matches_the_pinned_digest`).
+- **Geometry:** hidden 256, 2 layers, 4 query and 2 KV heads of `head_dim` 128
+  (GQA ratio 2), intermediate 512, vocab 64, 64 positions, `rope_theta` 500000,
+  separate `lm_head`. Shrunk: depth, vocabulary, context. Kept real-size:
+  `head_dim`, GQA ratio, `K % 32 == 0` on every projection.
+- **Q8F16 layout:** blocks of 34 bytes along the flattened row-major weights:
+  `f16 scale` (little endian) then 32 `i8`; element = `i8 * scale`; HFQM index
+  `quant_type = 3`, `group_size = 32`. Norms are F16. The decode is documented
+  next to the writer and decoded independently by the CPU reference.
+- **CPU reference:** `crates/hipfire-arch-llama/src/cpu_reference.rs`.
+  Independent Q8F16/F16 decode and a teacher-forced `f64` LLaMA forward (RMSNorm,
+  half-split RoPE, grouped-query attention, SwiGLU, untied head). `BUDGET`
+  (max |dlogit| 0.16, max KLD 7e-4, mean KLD 3e-4 per row set) was frozen from a
+  gfx1201 pilot on four prompts disjoint from `PROMPTS` before the gate prompts
+  were compared; it is never loosened to fit a run.
+- **The row:** `cargo test -p hipfire-arch-llama --test dense_q8_anchor_gpu`
+  inside a fabric job (`B2R_REQUIRE_GPU=1` turns a missing GPU from a skip into
+  a failure; `B2R_RECEIPT=<path>` writes the row as JSON; `B2R_PROMPT_SET=pilot`
+  re-measures the budget set). It loads the fixture, asserts every projection is
+  `Q8_0` on the GPU, compares decode logits per position and the batched-prefill
+  last row against the reference on the three `PROMPTS` (5, 11 and 19 tokens),
+  checks every embedding row bit for bit, compares greedy generation where the
+  reference pick is separated by at least twice the logit budget, and requires a
+  planted wrong dequant scale on the CPU side to fail the same budget.

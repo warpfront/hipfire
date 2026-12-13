@@ -1,0 +1,16 @@
+Inkling-2-Mini verify window: hipcc few-row MQ4G256V2 dense entry (rdna-compute window_rows.rs, rows_x4_window_hip),
+gfx1201 (R9700), tests/dense_window_hw.rs at the window-tape candidate (kernel with no private scratch).
+The entry is compiled once per row count 1..=8 (WINDOW_ROWS_SYMBOLS); 8 is the verify window's fixed width
+(the speculation block is 8 rows), not a measured crossover.
+
+KV f16 run:
+  window_rows_synth_parity_hw: synthetic parity: 30827520 output elements compared, 0 mismatches
+  window_rows_planted_faults_hw: planted faults: short-row and swapped-part both fail the parity check as required
+  window_rows_real_parity_hw: window use sites: 193
+    real parity: 48093696 output elements over 193 sites x N 1..=8 x (random|real); hipcc != C1 on 0 part-groups; PM tile != C1 on 0 of 4240 part-groups
+
+KV q8 run:
+  window_rows_synth_parity_hw: synthetic parity: 30827520 output elements compared, 0 mismatches
+  window_rows_planted_faults_hw: planted faults: short-row and swapped-part both fail the parity check as required
+  window_rows_real_parity_hw: window use sites: 193
+    real parity: 48093696 output elements over 193 sites x N 1..=8 x (random|real); hipcc != C1 on 0 part-groups; PM tile != C1 on 0 of 4240 part-groups

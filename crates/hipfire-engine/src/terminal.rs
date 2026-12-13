@@ -23,6 +23,31 @@ pub enum ClientTerminalDecision {
     Abort,
 }
 
+/// Side effects a producer may perform after the client terminal handshake.
+/// Commit keeps the intended release/store flags and emits `done`; Abort
+/// suppresses all three so no route stores or releases after a cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientCommitEffects {
+    pub release_tool_calls: bool,
+    pub store_cache: bool,
+    pub emit_done: bool,
+}
+
+impl ClientTerminalDecision {
+    pub fn commit_effects(
+        self,
+        intended_release: bool,
+        intended_store: bool,
+    ) -> ClientCommitEffects {
+        let commit = self == Self::Commit;
+        ClientCommitEffects {
+            release_tool_calls: commit && intended_release,
+            store_cache: commit && intended_store,
+            emit_done: commit,
+        }
+    }
+}
+
 /// Control decision latched against the active generate transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalControlDecision {
@@ -757,13 +782,17 @@ pub fn batch_apply_terminal_control(kind: &str, id: &str, attempt_id: u64) {
 }
 
 pub fn batch_check_abort(id: &str, attempt_id: u64, generation: BatchGeneration) -> bool {
+    batch_check_abort_key(&AttemptKey::new(id, attempt_id), generation)
+}
+
+/// Poll an active admission without rebuilding its request key.
+pub fn batch_check_abort_key(key: &AttemptKey, generation: BatchGeneration) -> bool {
     let cell = batch_terminal_control();
     let g = cell.mu.lock().unwrap();
-    let key = AttemptKey::new(id, attempt_id);
-    if let Some(entry) = g.entries.get(&key) {
+    if let Some(entry) = g.entries.get(key) {
         return entry.generation == generation && entry.abort_latched;
     }
-    g.handoffs.get(&key).is_some_and(|handoff| {
+    g.handoffs.get(key).is_some_and(|handoff| {
         handoff.admission == generation && !handoff.adopted && handoff.abort_latched
     })
 }
@@ -1054,16 +1083,6 @@ pub fn batch_lfm_exceeds_capacity(
     lane_capacity: usize,
 ) -> bool {
     prompt_len.saturating_add(max_tokens) > lane_capacity
-}
-
-/// Shared LFM admission decision: `true` when the request is valid and fits
-/// within `lane_capacity` (including `max_tokens`). Invalid (empty or over-cap)
-/// must emit validation/context error with no `gen_start`/GPU work.
-pub fn batch_lfm_admission_ok(prompt_len: usize, max_tokens: usize, lane_capacity: usize) -> bool {
-    if prompt_len == 0 {
-        return false;
-    }
-    !batch_lfm_exceeds_capacity(prompt_len, max_tokens, lane_capacity)
 }
 
 /// Length-cap terminal when max_tokens or lane capacity is hit without a
@@ -1378,15 +1397,9 @@ pub fn await_client_terminal_commit(
     }
     // Abort may already be latched before ready — still emit commit_ready so
     // the engine observes the handshake edge, then wait returns Abort.
-    let mut envelope = pending_done.clone();
-    if let Some(obj) = envelope.as_object_mut() {
-        obj.insert(
-            "type".to_string(),
-            serde_json::Value::String("commit_ready".to_string()),
-        );
-    } else {
+    let Some(envelope) = commit_ready_envelope(pending_done) else {
         return ClientTerminalDecision::Abort;
-    }
+    };
     if writeln!(stdout, "{}", envelope).is_err() {
         return ClientTerminalDecision::Abort;
     }
@@ -1446,8 +1459,37 @@ pub fn emit_staged_terminal_done_outcome(
             claimed = true;
         }
     }
-    let delivered = writeln!(stdout, "{}", pending_done).is_ok() && stdout.flush().is_ok();
+    let mut stamped = pending_done.clone();
+    if let Some(obj) = stamped.as_object_mut() {
+        stamp_legacy_loop(obj);
+    }
+    let delivered = writeln!(stdout, "{}", stamped).is_ok() && stdout.flush().is_ok();
     TerminalEmitOutcome::new(claimed, delivered)
+}
+
+/// G12: every staged terminal names the loop that produced it. The engine
+/// loop stages its own `"loop": "engine"`, so a missing field is a legacy
+/// loop. A request that fell back from the route it asked for lists why
+/// (`fallback`, [`hipfire_runtime::semantic::note_fallback`]). Applied to
+/// `commit_ready` and `done` alike, so the client sees the same payload in
+/// both.
+fn stamp_legacy_loop(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    obj.entry("loop").or_insert_with(|| "legacy".into());
+    let attempt_id = obj
+        .get("attempt_id")
+        .and_then(|value| value.as_u64())
+        .unwrap_or_else(active_attempt_id);
+    hipfire_runtime::semantic::stamp_fallback(obj, attempt_id);
+}
+
+/// The `commit_ready` of a staged `done`: the same payload (the `loop` stamp
+/// included, as its `done` will carry it) with only `type` changed. `None`
+/// for a payload that is not an object.
+pub fn commit_ready_envelope(pending_done: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut obj = pending_done.as_object()?.clone();
+    stamp_legacy_loop(&mut obj);
+    obj.insert("type".into(), "commit_ready".into());
+    Some(serde_json::Value::Object(obj))
 }
 
 /// Force-answer target request ID, set by the stdin-reader thread on
@@ -1484,4 +1526,58 @@ pub fn check_force_answer(req_id: &str) -> bool {
 pub fn think_continuation() -> String {
     hipfire_config::developer_var("HIPFIRE_THINK_CONTINUATION")
         .unwrap_or_else(|_| "</think>\n\n".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HIPF-631: a staged legacy terminal carries its request's fallback on
+    /// `commit_ready`; a request on its route (another id) carries none.
+    #[test]
+    fn commit_ready_names_the_request_fallback() {
+        use hipfire_runtime::semantic::{begin_fallback, note_fallback};
+        begin_fallback("r", 3);
+        note_fallback("r", 3, "engine_to_legacy", "a speculator is attached");
+        let staged = serde_json::json!({"type": "done", "id": "r", "attempt_id": 3});
+        let ready = commit_ready_envelope(&staged).unwrap();
+        assert_eq!(ready["loop"], "legacy");
+        assert_eq!(ready["fallback"][0]["kind"], "engine_to_legacy");
+        let other =
+            serde_json::json!({"type": "done", "id": "s", "attempt_id": 3, "loop": "engine"});
+        assert!(commit_ready_envelope(&other)
+            .unwrap()
+            .get("fallback")
+            .is_none());
+        begin_fallback("r", 3);
+    }
+
+    #[test]
+    fn commit_effects_commit_preserves_intended_flags() {
+        for (release, store) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(
+                ClientTerminalDecision::Commit.commit_effects(release, store),
+                ClientCommitEffects {
+                    release_tool_calls: release,
+                    store_cache: store,
+                    emit_done: true,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn commit_effects_abort_suppresses_everything() {
+        for (release, store) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(
+                ClientTerminalDecision::Abort.commit_effects(release, store),
+                ClientCommitEffects {
+                    release_tool_calls: false,
+                    store_cache: false,
+                    emit_done: false,
+                },
+                "abort must suppress tools/cache/done regardless of intended flags"
+            );
+        }
+    }
 }

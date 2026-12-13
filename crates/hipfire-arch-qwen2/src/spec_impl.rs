@@ -43,7 +43,7 @@
 
 use crate::carrier::Qwen2Bundle;
 use crate::qwen2;
-use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTarget};
+use hipfire_runtime::spec::{dense_terminal_repair, SpecAdvance, SpecScratch, SpecTarget};
 use rdna_compute::Gpu;
 
 /// `HIPFIRE_QWEN2_VERIFY_SEQ=1` forces the legacy sequential verify (one
@@ -176,13 +176,30 @@ impl SpecTarget for Qwen2Bundle {
         &mut self,
         _gpu: &mut Gpu,
         _block: &[u32],
-        _accept_len: usize,
-        _position: usize,
+        accept_len: usize,
+        position: usize,
         _scratch: &mut dyn SpecScratch,
     ) -> Result<(), String> {
-        // Pure attention: verify's accepted-prefix KV is already correct, and the
-        // rejected tail is overwritten by the next verify. Nothing to rewind.
+        // Pure attention: verify's accepted-prefix KV is already correct;
+        // rewind `state.next_pos` past any rejected tail so session_commit_live
+        // records the exact committed length.
+        self.state.next_pos = position + accept_len;
         Ok(())
+    }
+
+    /// A terminal inside the window: its rows are the verify's, keep them.
+    fn repair_committed_prefix(
+        &mut self,
+        _gpu: &mut Gpu,
+        _scratch: &mut dyn SpecScratch,
+        position: usize,
+        replay: &[u32],
+    ) -> Result<bool, String> {
+        let end = dense_terminal_repair(position, replay.len(), self.state.next_pos);
+        if let Some(end) = end {
+            self.state.next_pos = end;
+        }
+        Ok(end.is_some())
     }
 
     fn eos_token(&self) -> u32 {

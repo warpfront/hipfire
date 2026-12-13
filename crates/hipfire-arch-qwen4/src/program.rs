@@ -292,7 +292,10 @@ pub struct Qwen4MoeBinding<'a> {
     pub routed_experts: &'a dyn RoutedExpertWeights,
     pub router: WeightRef<'a>,
     pub shared: MoeSharedWeights<'a>,
-    pub route_policy: MoeRoutePolicy,
+    /// The sealed fixed-shape grouped route's declaration, `None` for a routed-expert
+    /// geometry those kernels were not built for (Qwen4-35B-A3B): the call then lowers
+    /// through the generic route.
+    pub route_policy: Option<MoeRoutePolicy>,
     pub experts_all_gate_up_mq4: bool,
     /// Expert-slab layers whose experts mix codecs: every expert's gate/up and
     /// down dtype, and the codec-tag tensor. `None` on every other layer (a
@@ -326,6 +329,15 @@ pub struct Qwen4MoeBinding<'a> {
     /// into the chunk (prefill) MoE of a layer whose compact table runs the
     /// symmetric IU4 route on the owned tiles only. `None` everywhere else.
     pub tile_exchange: Option<hipfire_dispatch::families::moe::MoeTileExchangeParams<'a>>,
+    /// The generic-route symmetric-IU4 routed-expert capability (the A3B-class grouped prefill,
+    /// [`hipfire_dispatch::families::moe::MoePrefillParams::expert_iu4`]): `Some` only for a
+    /// QT44/QT53 layer that declares no sealed [`Self::route_policy`] and whose headers were
+    /// verified symmetric at load; the prefill MoE passes it through unchanged. `None` for the
+    /// sealed Flash-Next route, which owns its own IU4 arm, and for every EP binding.
+    pub expert_iu4: Option<(
+        hipfire_dispatch::families::moe_expert_iu4::ExpertIu4Spec,
+        bool,
+    )>,
 }
 
 /// Family-owned reusable views into the central program's scratch layout.
@@ -988,7 +1000,9 @@ pub fn seal_moe_for_layer<'a>(
             )
     };
     if cpu_deferred
-        && (moe.route_policy.capability.is_fp8_grouped()
+        && (moe
+            .route_policy
+            .is_some_and(|policy| policy.capability.is_fp8_grouped())
             || moe.row_gather.is_some()
             || moe.tile_exchange.is_some()
             || moe.shared_down_out.is_some())
@@ -998,7 +1012,16 @@ pub fn seal_moe_for_layer<'a>(
             moe.layer_idx
         )));
     }
-    if route_rows == 1 && !moe.route_policy.capability.is_fp8_grouped() {
+    // An exact-cache (mutable residency) layer seals the same way: one row is the indexed
+    // decode, an n-row verify/repair window or a short dirty prompt tile the grouped prefill
+    // protocol, which dispatch admits under mutable residency only for a sealed QT44/QT53 call
+    // of at least 2 rows (no stage tables, CPU or EP) whose published image is leased at the
+    // current epoch.
+    if route_rows == 1
+        && !moe
+            .route_policy
+            .is_some_and(|policy| policy.capability.is_fp8_grouped())
+    {
         let params = build_moe_decode(dims, moe, scratch.hc_mixed, scratch, cpu_deferred)?;
         seal_decode(bound, ctx, params)
             .map_err(|error| DispatchError::Hip(format!("seal Qwen4 decode MoE: {error:?}")))
@@ -1049,8 +1072,8 @@ fn validate_tier_moe_binding(
     let refuse =
         |why: &str| DispatchError::Hip(format!("Qwen4 expert-tier layer {}: {why}", moe.layer_idx));
     if !matches!(
-        moe.route_policy.capability,
-        MoeRouteCapability::Qt44Qt53Grouped | MoeRouteCapability::Qt44Qt53GroupedSymmetric
+        moe.route_policy.map(|policy| policy.capability),
+        Some(MoeRouteCapability::Qt44Qt53Grouped | MoeRouteCapability::Qt44Qt53GroupedSymmetric)
     ) {
         return Err(refuse(
             "tiers run only the aggregate MQ4 QT44/QT53 route (no FP8 or expert-slab capability)",
@@ -1153,7 +1176,7 @@ fn build_moe_decode<'a>(
             bf16_round_trip: true,
             shared_after_combine: true,
         },
-        route_policy: Some(moe.route_policy),
+        route_policy: moe.route_policy,
         normalization: MoeNormalization::Provided,
         batch_size: 1,
         hidden: dims.hidden,
@@ -1274,7 +1297,7 @@ fn build_moe_prefill<'a>(
             bf16_round_trip: true,
             shared_after_combine: true,
         },
-        route_policy: Some(moe.route_policy),
+        route_policy: moe.route_policy,
         prelude,
         batch_size: rows,
         mi: moe_dims.intermediate,
@@ -1293,6 +1316,12 @@ fn build_moe_prefill<'a>(
         x_rot_batch: scratch.moe_x_rot,
         expert_gate_up_ptrs: moe.expert_gate_up_ptrs,
         expert_down_ptrs: moe.expert_down_ptrs,
+        // The published mirror of the tables above: dispatch reads it only for a
+        // mutable-residency layer (an exact-cache verify window), never a frozen one.
+        expert_ptrs_host: Some(hipfire_dispatch::families::moe::MoePointerEntries {
+            gate_up: moe.expert_gate_up_entries,
+            down: moe.expert_down_entries,
+        }),
         expert_stage_ptrs: moe.expert_stage_ptrs,
         routed_experts: moe.routed_experts,
         expert_down_awq_ptrs: None,
@@ -1314,7 +1343,12 @@ fn build_moe_prefill<'a>(
         shared_down_out: moe.shared_down_out,
         ep_layer_idx: moe.layer_idx,
         ep_tile_exchange: moe.tile_exchange,
-        expert_iu4: None,
+        // EP (row gather or tile exchange) keeps the full F32 route: the IU4 stages own the
+        // combine and know nothing of a peer exchange.
+        expert_iu4: moe
+            .expert_iu4
+            .filter(|_| moe.row_gather.is_none() && moe.tile_exchange.is_none()),
+        mq2_lloyd: None,
     })
 }
 
@@ -1832,15 +1866,19 @@ mod step_graph_tests {
 
 #[cfg(test)]
 mod expert_iu4_binding_tests {
-    /// Qwen4 binds the FN symmetric route elsewhere; its prefill constructor must
-    /// never carry the Qwen35 expert IU4 capability.
+    /// The prefill constructor binds the expert IU4 capability only from the layer's binding
+    /// (`Qwen4MoeBinding::expert_iu4`, `Some` solely for a generic-route layer verified
+    /// symmetric) and never for an EP binding; it never invents a capability of its own.
     #[test]
-    fn moe_prefill_constructor_binds_no_expert_iu4() {
+    fn moe_prefill_constructor_binds_expert_iu4_only_from_the_binding_and_never_under_ep() {
         let src = include_str!("program.rs");
         let production = src.split(concat!("#[cfg", "(test)]")).next().unwrap();
         assert_eq!(production.matches("MoePrefillParams {").count(), 1);
-        assert_eq!(production.matches("expert_iu4:").count(), 1);
-        assert_eq!(production.matches("expert_iu4: None,").count(), 1);
+        assert_eq!(production.matches(" expert_iu4:").count(), 2);
+        assert_eq!(production.matches(" expert_iu4: None").count(), 0);
+        assert!(production.contains(
+            "expert_iu4: moe\n            .expert_iu4\n            .filter(|_| moe.row_gather.is_none() && moe.tile_exchange.is_none()),"
+        ));
     }
 
     /// The sealed MoE declares its shared expert at the config's own (rank-local, under the

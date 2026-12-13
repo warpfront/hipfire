@@ -6,8 +6,9 @@ license.workspace = true
 description = "Top-of-DAG model loader / carrier registry for hipfire"
 
 [features]
-# Archived research probes; see the note by the [[example]] blocks.
-lab = []
+# Archived research probes; see the note by the [[example]] blocks. Also arms the Inkling-2 lab surface
+# (the owned decode program's fault seams and route selector).
+lab = ["hipfire-arch-inkling2/lab"]
 default = [
     "arch-qwen35", "arch-qwen35-vl", "arch-llama", "arch-qwen2",
     "arch-deepseek4",
@@ -37,10 +38,15 @@ hipfire-arch-qwen2 = { path = "../hipfire-arch-qwen2", optional = true }
 hipfire-arch-deepseek4 = { path = "../hipfire-arch-deepseek4", optional = true }
 # Non-optional arch deps — LoadedModel struct references these types.
 hipfire-arch-lfm2moe = { path = "../hipfire-arch-lfm2moe" }
+hipfire-arch-lfm3 = { path = "../hipfire-arch-lfm3" }
+hipfire-arch-lfm3-vl = { path = "../hipfire-arch-lfm3-vl" }
+hipfire-arch-lfm3-audio = { path = "../hipfire-arch-lfm3-audio" }
+hipfire-arch-lfm3-omni = { path = "../hipfire-arch-lfm3-omni" }
 hipfire-arch-raon = { path = "../hipfire-arch-raon" }
 # Public accessor types (Lfm2MoeBundle.vision_* fields are lfm2-vl types).
 hipfire-arch-lfm2-vl = { path = "../hipfire-arch-lfm2-vl" }
 hipfire-arch-minimax = { path = "../hipfire-arch-minimax" }
+hipfire-arch-inkling2 = { path = "../hipfire-arch-inkling2" }
 hipfire-arch-qwen35-embed = { path = "../hipfire-arch-qwen35-embed" }
 hipfire-arch-embeddinggemma2 = { path = "../hipfire-arch-embeddinggemma2" }
 hipfire-arch-cohere2moe = { path = "../hipfire-arch-cohere2moe" }
@@ -58,6 +64,15 @@ serde_json.workspace = true
 hipfire-arch-qwen4 = { path = "../hipfire-arch-qwen4", features = ["lab"] }
 sha2.workspace = true
 tempfile = "3"
+# inkling_kld (arch-24 paired KLD evaluator): the quantizer's strict
+# NVFP4/MXFP8 source decoders and safetensors reader for the teacher, the
+# saddle-quant HFKLDR v3 / HFKSEQ formats, the batched CPU teacher's threads
+# and the reference mmap.
+hipfire-quantize = { path = "../hipfire-quantize" }
+saddle-quant = { path = "../saddle-quant" }
+rayon.workspace = true
+memmap2.workspace = true
+serde = { version = "1", features = ["derive"] }
 
 # ---------------------------------------------------------------------------
 # Archived research probes.
@@ -93,3 +108,25 @@ required-features = ["lab"]
 name = "fn_wide_kl_oracle"
 required-features = ["lab"]
 
+# LFM3 (arch 26) tower probes: ASR streaming, audio codec, depth decoder, omni
+# stream equivalence and TTS. Each drives a real GPU forward, so they are lab
+# examples like the probes above.
+[[example]]
+name = "asr_stream_smoke"
+required-features = ["lab"]
+
+[[example]]
+name = "codec_smoke"
+required-features = ["lab"]
+
+[[example]]
+name = "depth_smoke"
+required-features = ["lab"]
+
+[[example]]
+name = "omni_stream_equiv"
+required-features = ["lab"]
+
+[[example]]
+name = "omni_tts"
+required-features = ["lab"]

@@ -39,6 +39,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod anthropic;
+pub(crate) mod audio;
+pub(crate) mod realtime;
 // Windows-only at runtime; compiled everywhere so its tests run on Linux.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod management;
@@ -182,6 +184,14 @@ pub(crate) struct RequestModelPolicy {
     pub(crate) allow_paths: bool,
     /// The operator's pre-warm model, which requests may always name.
     pub(crate) operator_model: Option<String>,
+    /// That model resolved the way the prewarm resolved it. `operator_model`
+    /// alone is not enough: a name that resolves only relative to the serve's
+    /// CWD (a bind-mounted HF snapshot directory, as the deploy container
+    /// mounts one at `/`), or an out-of-tree path, is invisible to
+    /// `find_local_model_path` — so the idle-unload reload of such an operator
+    /// model was refused ("a request may name only installed models") until
+    /// this path was carried next to it.
+    pub(crate) operator_path: Option<PathBuf>,
 }
 
 pub(crate) fn finish_prewarm(meta: &mut ServeMeta, succeeded: bool) {
@@ -219,6 +229,52 @@ pub(crate) fn prewarm(
         Err(error) => eprintln!("[hipfire] pre-warm failed: {error:#}; serving lazily"),
     }
     Ok(())
+}
+
+/// Resolve the idle eviction timeout: `--idle-timeout` wins over
+/// `serve.idle_timeout_seconds` (`HIPFIRE_IDLE_TIMEOUT`, default 300 s), and
+/// `0` means the resident model is never unloaded.
+///
+/// Returns the timeout and the startup lines to print. The flag bypasses the
+/// schema's `0..=86400` rule, so it is validated here; and because `0` on the
+/// flag silently overrides an explicitly configured (or env-supplied) timeout,
+/// that case says so out loud — an operator who sets `HIPFIRE_IDLE_TIMEOUT=900`
+/// while the service command still carries `--idle-timeout=0` otherwise sees a
+/// serve that never evicts with nothing in the log to explain it. `configured`
+/// being explicit is what separates that mistake from a deliberate `0` over the
+/// built-in 300 s default.
+fn resolve_idle_timeout(
+    flag: Option<u64>,
+    configured: u64,
+    configured_explicit: bool,
+) -> Result<(u64, Vec<String>)> {
+    if let Some(seconds) = flag {
+        if seconds > 86_400 {
+            bail!("--idle-timeout must be 0..=86400 seconds (0 disables eviction), got {seconds}");
+        }
+    }
+    let seconds = flag.unwrap_or(configured);
+    let mut notices = Vec::new();
+    if flag == Some(0) && configured != 0 && configured_explicit {
+        notices.push(format!(
+            "[hipfire] --idle-timeout=0 disables idle eviction and overrides \
+             serve.idle_timeout_seconds={configured} (config.toml or HIPFIRE_IDLE_TIMEOUT); \
+             drop the flag to use {configured}s"
+        ));
+    }
+    // Name where the value came from: a serve that never unloads is a policy,
+    // and the next sighting of "it unloaded anyway" must not need a code read.
+    let source = if flag.is_some() {
+        "--idle-timeout"
+    } else {
+        "serve.idle_timeout_seconds"
+    };
+    notices.push(if seconds == 0 {
+        format!("[hipfire] idle eviction: off ({source}=0; the resident model is never unloaded)")
+    } else {
+        format!("[hipfire] idle eviction: {seconds}s ({source})")
+    });
+    Ok((seconds, notices))
 }
 
 pub(crate) fn idle_model_expired(meta: &ServeMeta, idle_timeout: Duration) -> bool {
@@ -488,6 +544,10 @@ pub(crate) struct ServeRuntime {
     pub(crate) multi_slot_slots: u64,
     pub(crate) multi_slot_ctx: u64,
     pub(crate) multi_slot_prefill_chunk: u64,
+    /// Shared `PagePool` for the multi-slot engine; pages=0 auto-sizes.
+    pub(crate) multi_slot_paged: bool,
+    pub(crate) multi_slot_paged_pages: u64,
+    pub(crate) multi_slot_paged_backend: String,
     pub(crate) spawner: EngineSpawner,
     /// The `model` string the resident model was loaded under; reloaded after
     /// a daemon restart.
@@ -586,6 +646,9 @@ pub(crate) fn route_capabilities(
     multi_slot_slots: u64,
     multi_slot_ctx: u64,
     multi_slot_prefill_chunk: u64,
+    multi_slot_paged: bool,
+    multi_slot_paged_pages: u64,
+    multi_slot_paged_backend: &str,
     prefix_cache: bool,
     prefix_cache_max_bytes: u64,
     structured_jump_forward: bool,
@@ -610,6 +673,9 @@ pub(crate) fn route_capabilities(
         "multi_slot_slots": multi_slot_slots,
         "multi_slot_ctx": multi_slot_ctx,
         "multi_slot_prefill_chunk": multi_slot_prefill_chunk,
+        "multi_slot_paged": multi_slot_paged,
+        "multi_slot_paged_pages": multi_slot_paged_pages,
+        "multi_slot_paged_backend": multi_slot_paged_backend,
         "prefix_cache": prefix_cache,
         "prefix_cache_max_bytes": prefix_cache_max_bytes,
         "structured_output": structured_output,
@@ -636,15 +702,11 @@ pub(crate) fn route_capabilities(
         // spelled out separately.
         "refused_request_fields": if multi_slot {
             serde_json::json!([
-                "stop",
-                "logprobs",
-                "top_logprobs",
                 "n",
                 "best_of",
                 "logit_bias",
                 "echo",
                 "suffix",
-                "response_format:json_object",
                 "tools+image",
             ])
         } else {
@@ -1834,11 +1896,22 @@ pub(crate) fn serve_foreground(
         .clone()
         .unwrap_or(config_string(&global, "serve.default_model")?);
     // Started for the pre-warm model, when it is on disk.
-    let prewarm_path = if args.no_prewarm {
+    // Resolved once for both the prewarm and the request policy: a request
+    // that names the operator model reloads exactly this artifact after an
+    // idle unload (`request_may_load`).
+    //
+    // `--no-prewarm` starts no model, so startup must not depend on resolving
+    // one: a retired tag or an absent file is not this serve's problem until a
+    // request names it (the request-time answer stays "a request may name only
+    // installed models"). Resolving at startup would also run the Flash-Next /
+    // split-base migration and its sha verification, which a no-prewarm start
+    // must not do.
+    let operator_path: Option<PathBuf> = if args.no_prewarm {
         None
     } else {
         crate::resolve_model_path(paths, &registry, &default_model)?
     };
+    let prewarm_path = operator_path.clone();
     let engine = spawner.spawn(prewarm_path.as_deref())?;
     let max_request_bytes = config_u64(&global, "serve.max_request_bytes")?;
     let max_queue = config_u64(&global, "serve.max_queue")? as usize;
@@ -1892,6 +1965,62 @@ pub(crate) fn serve_foreground(
         .unwrap_or(config_u64(&global, "serve.multi_slot_ctx").unwrap_or(8192));
     let multi_slot_prefill_chunk =
         config_u64(&global, "serve.multi_slot_prefill_chunk").unwrap_or(1024);
+    // Shared paged KV pool for the multi-slot engine. `--multi-slot-paged`,
+    // an explicit page count, the process config or the developer aliases
+    // select it; pages=0 auto-sizes from post-weight free VRAM. On the
+    // multi-slot route the prefix cache shares physical pages through the
+    // pool, so the engine selects it there as well — the flag on the wire
+    // must say so, because the daemon's KV diagnostic trusts it.
+    let prefix_cache = config_bool(&global, "serve.prefix_cache")?;
+    let env_paged_alias = hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED")
+        .ok()
+        .and_then(|v| match v.as_str() {
+            "1" | "on" | "true" => Some(true),
+            "0" | "off" | "false" => Some(false),
+            _ => None,
+        });
+    let env_pages_alias = hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED_PAGES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let multi_slot_paged_pages = args
+        .multi_slot_paged_pages
+        .unwrap_or(config_u64(&global, "serve.multi_slot_paged_pages")?);
+    // `--multi-slot-paged-pages 0` means auto-size, not "enable": the help
+    // says the flag implies the pool only when > 0, and a bare `0` used to
+    // turn the route on behind the operator's back.
+    let mut multi_slot_paged = args.multi_slot_paged
+        || args.multi_slot_paged_pages.is_some_and(|pages| pages > 0)
+        || config_bool(&global, "serve.multi_slot_paged")?
+        || multi_slot_paged_pages > 0
+        || env_paged_alias == Some(true)
+        || env_pages_alias.is_some_and(|pages| pages > 0);
+    if prefix_cache && multi_slot_enabled {
+        // A prefix cache outside the multi-slot route belongs to that route,
+        // not to this pool, so never let it flip the flag on its own.
+        multi_slot_paged = true;
+    }
+    let multi_slot_paged_backend = config_string(&global, "serve.multi_slot_paged_backend")?;
+    // One resolver for the physical backend: `HIPFIRE_SLOTS_PAGED_BACKEND`
+    // wins, a padded/unknown spelling is an error, and `arena` is the default
+    // (`hipfire_config::select_paged_vmm_backend`, shared with the engine).
+    let paged_vmm = hipfire_config::select_paged_vmm_backend(
+        hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED_BACKEND")
+            .ok()
+            .as_deref(),
+        &multi_slot_paged_backend,
+    )
+    .map_err(|error| anyhow::anyhow!(error))?;
+    if paged_vmm && !multi_slot_paged {
+        bail!("serve.multi_slot_paged_backend=vmm requires serve.multi_slot_paged=true");
+    }
+    if multi_slot_paged && !multi_slot_enabled {
+        bail!("--multi-slot-paged requires serve.multi_slot / HIPFIRE_SERVE_MULTI_SLOT=1");
+    }
+    // Downstream (capabilities, slot load params) advertises what the engine
+    // will actually run: the resolver's canonical `vmm`/`arena`, not the raw
+    // config spelling. Otherwise `/health` said `arena` while
+    // `HIPFIRE_SLOTS_PAGED_BACKEND=vmm` had selected the VMM pool.
+    let multi_slot_paged_backend = if paged_vmm { "vmm" } else { "arena" }.to_string();
     // Serving cache/scheduler contract keys (spec §9.1). The VMM batch route
     // consumes both (row budget and prefill quantum); other standard routes
     // read them for startup validation only.
@@ -1915,25 +2044,42 @@ pub(crate) fn serve_foreground(
     };
     // Cache/scheduler route flags (spec §9.1). Read with the SAME config
     // resolution the daemon applies so /health advertises the engine's
-    // actual build options.
-    let prefix_cache = config_bool(&global, "serve.prefix_cache")?;
+    // actual build options. `prefix_cache` is resolved above (it selects the
+    // shared paged pool on this route).
     let prefix_cache_max_bytes = config_u64(&global, "serve.prefix_cache_max_bytes")?;
     let structured_jump_forward = config_bool(&global, "serve.structured_jump_forward")?;
-    // Multi-slot scratch capacity is `prefill_chunk * n_slots` trunk rows. The
-    // built-in `serve.max_batch_tokens` default (4096) exceeds that for the
-    // documented slot counts (1..3 slots x 1024) and would refuse every such
-    // start. When the key is still the built-in default, clamp it to the
-    // scratch capacity rather than failing; a user-set value keeps the strict
-    // refuse (an explicit oversized budget is a real misconfiguration).
+    // Multi-slot prefill scratch rows, mirroring
+    // `serve_engine::multi_slot_scratch_rows` (`multi_slot_scratch_rows`
+    // below). The paged pool has one **total** row budget: a single slot may
+    // use the full `prefill_chunk`, and every slot's verify rows must fit
+    // (`MAX_VERIFY_ROWS_PER_SLOT`, the VMM reserve slack per speculative slot). The
+    // fixed-slab pool keeps `slots x chunk`, so concurrent prompts keep
+    // companion-independent chunk boundaries. The built-in
+    // `serve.max_batch_tokens` default (4096) exceeds that for the documented
+    // slot counts and would refuse every such start, so it is clamped. A
+    // *configured* value above the same capacity is clamped too, with the
+    // source named: the ts-validated capacity below is the engine's real
+    // allocation, and a config written against the older `slots x chunk`
+    // formula (2048/4096) must start with a smaller budget rather than fail
+    // the load. `validate_multi_slot_startup` still refuses an over-capacity
+    // value, so a caller that bypasses this clamp fails closed.
     let max_batch_tokens = if multi_slot_enabled {
-        let scratch_rows = multi_slot_prefill_chunk.saturating_mul(multi_slot_slots);
-        let is_builtin = global
-            .get("serve.max_batch_tokens")
-            .map(|v| matches!(v.source, ConfigSource::BuiltIn))
-            .unwrap_or(true);
-        if is_builtin && max_batch_tokens > scratch_rows {
+        let scratch_rows =
+            multi_slot_scratch_rows(multi_slot_prefill_chunk, multi_slot_slots, multi_slot_paged)
+                .unwrap_or(u64::MAX);
+        if max_batch_tokens > scratch_rows {
+            let source = if global
+                .get("serve.max_batch_tokens")
+                .map(|v| matches!(v.source, ConfigSource::BuiltIn))
+                .unwrap_or(true)
+            {
+                "built-in"
+            } else {
+                "configured"
+            };
             eprintln!(
-                "serve: built-in max_batch_tokens {max_batch_tokens} exceeds multi-slot scratch capacity {scratch_rows} ({multi_slot_slots} x {multi_slot_prefill_chunk}); clamping to {scratch_rows}"
+                "serve: {source} max_batch_tokens {max_batch_tokens} exceeds multi-slot scratch capacity {scratch_rows} ({}); clamping to {scratch_rows}",
+                multi_slot_scratch_formula(multi_slot_prefill_chunk, multi_slot_slots, multi_slot_paged)
             );
             scratch_rows
         } else {
@@ -1957,19 +2103,30 @@ pub(crate) fn serve_foreground(
         multi_slot_slots,
         prefix_cache,
         prefix_cache_max_bytes,
+        multi_slot_paged,
     ) {
         bail!("{message}");
     }
     let retry_enabled = config_bool(&global, "serve.retry_enabled")?;
     let retry_backoff = Duration::from_millis(config_u64(&global, "serve.retry_backoff_ms")?);
-    let idle_timeout = Duration::from_secs(
-        args.idle_timeout
-            .unwrap_or(config_u64(&global, "serve.idle_timeout_seconds")?),
-    );
+    let configured_idle = config_u64(&global, "serve.idle_timeout_seconds")?;
+    // Only an *explicit* configured timeout is worth overriding out loud; the
+    // built-in 300 s default is not a choice anyone made, and a deployment
+    // that turns eviction off on purpose must not log a warning per start.
+    let configured_idle_explicit = global
+        .get("serve.idle_timeout_seconds")
+        .is_some_and(|entry| !matches!(entry.source, ConfigSource::BuiltIn));
+    let (idle_seconds, idle_notices) =
+        resolve_idle_timeout(args.idle_timeout, configured_idle, configured_idle_explicit)?;
+    for notice in &idle_notices {
+        eprintln!("{notice}");
+    }
+    let idle_timeout = Duration::from_secs(idle_seconds);
     let request_policy = RequestModelPolicy {
         allow_pull: config_bool(&global, "serve.allow_request_pull")?,
         allow_paths: config_bool(&global, "serve.allow_request_paths")?,
         operator_model: Some(default_model.clone()),
+        operator_path,
     };
     // `--open` implies `--ui`: the launcher promise is meaningless without
     // the route. Config/env (`serve.ui` / HIPFIRE_SERVE_UI) also enables it.
@@ -2013,6 +2170,9 @@ pub(crate) fn serve_foreground(
         multi_slot_slots,
         multi_slot_ctx,
         multi_slot_prefill_chunk,
+        multi_slot_paged,
+        multi_slot_paged_pages,
+        &multi_slot_paged_backend,
         prefix_cache,
         prefix_cache_max_bytes,
         structured_jump_forward,
@@ -2056,6 +2216,9 @@ pub(crate) fn serve_foreground(
             multi_slot_slots,
             multi_slot_ctx,
             multi_slot_prefill_chunk,
+            multi_slot_paged,
+            multi_slot_paged_pages,
+            multi_slot_paged_backend,
             spawner,
             resident_model: None,
             request_policy,
@@ -2494,6 +2657,10 @@ impl ServeRuntime {
                 params["experimental_multi_slot_ctx"] = serde_json::json!(self.multi_slot_ctx);
                 params["experimental_multi_slot_prefill_chunk"] =
                     serde_json::json!(self.multi_slot_prefill_chunk);
+                params["multi_slot_paged"] = serde_json::json!(self.multi_slot_paged);
+                params["multi_slot_paged_pages"] = serde_json::json!(self.multi_slot_paged_pages);
+                params["multi_slot_paged_backend"] =
+                    serde_json::json!(self.multi_slot_paged_backend);
                 // Forward the resolved (possibly clamped-to-scratch) trunk-row
                 // budget so the daemon's slot engine does not re-read the
                 // unclamped OnceLock `serve.max_batch_tokens` default and
@@ -2659,20 +2826,38 @@ impl ServeRuntime {
     /// included), the resolved registry artifact, paths registered in the
     /// model catalog, and the pre-warm model.
     fn request_may_load(&self, path: &Path, entry: Option<&hipfire_registry::ModelEntry>) -> bool {
-        if self.request_policy.allow_paths {
+        Self::allowed_request_load(
+            &self.request_policy,
+            &self.paths,
+            &self.registry,
+            path,
+            entry,
+        )
+    }
+
+    /// [`ServeRuntime::request_may_load`] without the runtime, so the
+    /// operator-model exemption is testable on its own.
+    fn allowed_request_load(
+        policy: &RequestModelPolicy,
+        paths: &Paths,
+        registry: &RegistryV1,
+        path: &Path,
+        entry: Option<&hipfire_registry::ModelEntry>,
+    ) -> bool {
+        if policy.allow_paths {
             return true;
         }
         let Ok(target) = fs::canonicalize(path) else {
             return false;
         };
         let same = |candidate: &Path| crate::same_installed_file(candidate, &target);
-        fs::canonicalize(&self.paths.models).is_ok_and(|models| target.starts_with(models))
-            || entry.is_some_and(|entry| same(&self.paths.models.join(&entry.file)))
-            || crate::local_model_paths(&self.paths, &self.registry)
+        fs::canonicalize(&paths.models).is_ok_and(|models| target.starts_with(models))
+            || entry.is_some_and(|entry| same(&paths.models.join(&entry.file)))
+            || crate::local_model_paths(paths, registry)
                 .unwrap_or_default()
                 .iter()
                 .any(|candidate| same(candidate))
-            || load_catalog(&self.paths.config).is_ok_and(|catalog| {
+            || load_catalog(&paths.config).is_ok_and(|catalog| {
                 catalog
                     .catalog
                     .models
@@ -2680,11 +2865,14 @@ impl ServeRuntime {
                     .filter_map(|record| record.path.as_deref())
                     .any(same)
             })
-            || self
-                .request_policy
+            || policy
+                .operator_path
+                .as_deref()
+                .is_some_and(|operator| same(operator))
+            || policy
                 .operator_model
                 .as_deref()
-                .and_then(|model| crate::find_local_model_path(&self.paths, &self.registry, model))
+                .and_then(|model| crate::find_local_model_path(paths, registry, model))
                 .is_some_and(|operator| same(&operator))
     }
 
@@ -2830,6 +3018,38 @@ pub(crate) fn supervise_engine(shared: &ServeShared) -> Result<()> {
     Ok(())
 }
 
+/// Verify rows one speculative slot may inject in a step: the engine's VMM
+/// reserve slack (`VMM_RESERVE_SLACK_ROWS`), shared through
+/// `hipfire_runtime::slot_batch::SPEC_SLACK_ROWS_PER_SLOT`.
+const MAX_VERIFY_ROWS_PER_SLOT: u64 = hipfire_runtime::slot_batch::SPEC_SLACK_ROWS_PER_SLOT as u64;
+
+/// Multi-slot prefill scratch rows, the step's trunk-row ceiling; mirrors
+/// `serve_engine::multi_slot_scratch_rows`. Paged: one total budget,
+/// `max(prefill_chunk, 64 x slots)`. Fixed slab: `prefill_chunk x slots`, so
+/// every slot can prefill a whole chunk in the same step. `None` on overflow.
+pub(crate) fn multi_slot_scratch_rows(
+    prefill_chunk: u64,
+    n_slots: u64,
+    paged: bool,
+) -> Option<u64> {
+    if paged {
+        Some(prefill_chunk.max(MAX_VERIFY_ROWS_PER_SLOT.checked_mul(n_slots)?))
+    } else {
+        prefill_chunk.checked_mul(n_slots)
+    }
+}
+
+/// How [`multi_slot_scratch_rows`] was derived, for the clamp and refusal text.
+fn multi_slot_scratch_formula(prefill_chunk: u64, n_slots: u64, paged: bool) -> String {
+    if paged {
+        format!(
+            "max(prefill_chunk {prefill_chunk}, {MAX_VERIFY_ROWS_PER_SLOT} verify rows x {n_slots} slots), paged pool"
+        )
+    } else {
+        format!("{n_slots} slots x prefill_chunk {prefill_chunk}, fixed-slab pool")
+    }
+}
+
 /// Startup validation for the serving admission path (spec §5.2, §5.3, §9.1).
 ///
 /// Rejects: (1) `serve.max_batch_tokens < serve.prefill_min_tokens` so a
@@ -2847,6 +3067,7 @@ pub(crate) fn validate_multi_slot_startup(
     n_slots: u64,
     prefix_cache: bool,
     prefix_cache_max_bytes: u64,
+    paged: bool,
 ) -> Result<(), String> {
     if prefill_min_tokens == 0 {
         return Err("serve.prefill_min_tokens must be at least 1".to_owned());
@@ -2873,12 +3094,13 @@ pub(crate) fn validate_multi_slot_startup(
         return Err("serve.prefix_cache requires serve.prefix_cache_max_bytes > 0".to_owned());
     }
     if multi_slot_enabled {
-        let scratch_rows = prefill_chunk
-            .checked_mul(n_slots)
+        // Same scratch rows as `serve_engine::multi_slot_scratch_rows`.
+        let scratch_rows = multi_slot_scratch_rows(prefill_chunk, n_slots, paged)
             .ok_or_else(|| "multi-slot scratch row capacity overflow".to_owned())?;
         if max_batch_tokens > scratch_rows {
             return Err(format!(
-                "serve.max_batch_tokens ({max_batch_tokens}) must be <= multi-slot scratch capacity ({scratch_rows} = {n_slots} slots x {prefill_chunk} rows)"
+                "serve.max_batch_tokens ({max_batch_tokens}) must be <= multi-slot scratch capacity ({scratch_rows} = {})",
+                multi_slot_scratch_formula(prefill_chunk, n_slots, paged)
             ));
         }
     }
@@ -3242,6 +3464,111 @@ mod tests {
             last_activity: Instant::now() - Duration::from_secs(600),
             ..ServeMeta::new("test".to_owned())
         }
+    }
+
+    /// A request may reload the operator's model only if it may *load* it, and
+    /// the operator exemption must use the path the prewarm resolved: a model
+    /// the operator named relative to the serve CWD (the deploy container
+    /// bind-mounts an HF snapshot directory at `/` and serves it as
+    /// `pplx-embed-v2-late`) is invisible to `find_local_model_path`, so an
+    /// idle unload made the model unreachable for every later request.
+    #[test]
+    fn operator_model_reload_is_allowed_outside_the_models_directory() {
+        let paths = test_paths("request-load-operator-path");
+        fs::create_dir_all(&paths.models).unwrap();
+        let outside = paths.root.join("bind-mounted-model");
+        let other = paths.root.join("another-model");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let registry = hipfire_registry::bundled().unwrap();
+        let policy = |operator: Option<&Path>, allow_paths: bool| RequestModelPolicy {
+            allow_pull: false,
+            allow_paths,
+            operator_model: operator.map(|_| "bind-mounted-model".to_owned()),
+            operator_path: operator.map(Path::to_path_buf),
+        };
+
+        // Without the resolved operator path the out-of-tree directory is
+        // refused; with it, the same path is the operator's own model.
+        assert!(!ServeRuntime::allowed_request_load(
+            &policy(None, false),
+            &paths,
+            &registry,
+            &outside,
+            None
+        ));
+        assert!(ServeRuntime::allowed_request_load(
+            &policy(Some(&fs::canonicalize(&outside).unwrap()), false),
+            &paths,
+            &registry,
+            &outside,
+            None
+        ));
+        // A different out-of-tree directory stays refused.
+        assert!(!ServeRuntime::allowed_request_load(
+            &policy(Some(&fs::canonicalize(&outside).unwrap()), false),
+            &paths,
+            &registry,
+            &other,
+            None
+        ));
+        // `serve.allow_request_paths` still permits anything readable.
+        assert!(ServeRuntime::allowed_request_load(
+            &policy(None, true),
+            &paths,
+            &registry,
+            &other,
+            None
+        ));
+    }
+
+    /// The flag wins, `0` disables, an out-of-range flag names its bound, and
+    /// a flag `0` over a configured timeout is never silent.
+    #[test]
+    fn idle_timeout_resolution_explains_the_effective_value() {
+        let (seconds, notes) = super::resolve_idle_timeout(None, 300, false).unwrap();
+        assert_eq!(seconds, 300);
+        assert_eq!(
+            notes,
+            vec!["[hipfire] idle eviction: 300s (serve.idle_timeout_seconds)".to_string()]
+        );
+
+        let (seconds, notes) = super::resolve_idle_timeout(Some(45), 300, false).unwrap();
+        assert_eq!(seconds, 45);
+        assert_eq!(
+            notes,
+            vec!["[hipfire] idle eviction: 45s (--idle-timeout)".to_string()]
+        );
+
+        let (seconds, notes) = super::resolve_idle_timeout(None, 0, true).unwrap();
+        assert_eq!(seconds, 0);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("off"), "{notes:?}");
+
+        // An explicit `0` over the *built-in* 300 s default is a policy, not a
+        // mistake: one informational line, no warning.
+        let (seconds, notes) = super::resolve_idle_timeout(Some(0), 300, false).unwrap();
+        assert_eq!(seconds, 0);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(!notes[0].contains("overrides"), "{notes:?}");
+        assert!(notes[0].contains("off"), "{notes:?}");
+        assert!(notes[0].contains("--idle-timeout=0"), "{notes:?}");
+
+        // An explicit `0` over an explicitly configured timeout says so.
+        let (seconds, notes) = super::resolve_idle_timeout(Some(0), 900, true).unwrap();
+        assert_eq!(seconds, 0);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("--idle-timeout=0"), "{notes:?}");
+        assert!(notes[0].contains("HIPFIRE_IDLE_TIMEOUT"), "{notes:?}");
+        assert!(notes[0].contains("900"), "{notes:?}");
+        assert!(notes[1].contains("off"), "{notes:?}");
+
+        // `--idle-timeout=0` over a config that is already 0 is not a conflict.
+        let (_, notes) = super::resolve_idle_timeout(Some(0), 0, true).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+
+        let error = super::resolve_idle_timeout(Some(86_401), 300, false).unwrap_err();
+        assert!(error.to_string().contains("86400"), "{error}");
     }
 
     #[test]
@@ -4344,6 +4671,9 @@ mod tests {
             multi_slot_slots: 4,
             multi_slot_ctx: 8192,
             multi_slot_prefill_chunk: 1024,
+            multi_slot_paged: false,
+            multi_slot_paged_pages: 0,
+            multi_slot_paged_backend: "arena".into(),
             spawner: EngineSpawner {
                 daemon: daemon.clone(),
                 process_config,
@@ -4355,6 +4685,7 @@ mod tests {
                 allow_pull: false,
                 allow_paths: false,
                 operator_model: None,
+                operator_path: None,
             },
             max_batch_tokens: 4096,
         };
@@ -4433,6 +4764,10 @@ mod tests {
             Some(ReasoningContract::MuseGlimmer)
         );
         assert_eq!(
+            ReasoningContract::from_wire_name("message_frames"),
+            Some(ReasoningContract::MessageFrames)
+        );
+        assert_eq!(
             ReasoningContract::from_wire_name("unsupported"),
             Some(ReasoningContract::Unsupported)
         );
@@ -4450,6 +4785,7 @@ mod tests {
             ReasoningContract::DeepSeek4,
             ReasoningContract::GemmaBoolean,
             ReasoningContract::MuseGlimmer,
+            ReasoningContract::MessageFrames,
         ] {
             let wire = contract.wire_name();
             assert_eq!(ReasoningContract::from_wire_name(wire), Some(contract));
@@ -4517,43 +4853,51 @@ mod tests {
     #[test]
     fn multi_slot_startup_rejects_continuous_batch_gt_one() {
         // Args: (multi_slot, continuous_batch_size, max_queue, max_batch_tokens, prefill_min_tokens)
-        assert!(validate_multi_slot_startup(false, 1, 64, 4096, 1, 1024, 4, false, 0).is_ok());
-        assert!(validate_multi_slot_startup(false, 8, 64, 4096, 1, 1024, 4, false, 0).is_ok());
-        assert!(validate_multi_slot_startup(true, 1, 64, 4096, 1, 1024, 4, false, 0).is_ok());
-        let err = validate_multi_slot_startup(true, 2, 64, 4096, 1, 1024, 4, false, 0).unwrap_err();
+        assert!(
+            validate_multi_slot_startup(false, 1, 64, 4096, 1, 1024, 4, false, 0, true).is_ok()
+        );
+        assert!(
+            validate_multi_slot_startup(false, 8, 64, 4096, 1, 1024, 4, false, 0, true).is_ok()
+        );
+        assert!(validate_multi_slot_startup(true, 1, 64, 1024, 1, 1024, 4, false, 0, true).is_ok());
+        let err =
+            validate_multi_slot_startup(true, 2, 64, 1024, 1, 1024, 4, false, 0, true).unwrap_err();
         assert!(err.contains("continuous_batch_size > 1"), "{err}");
         assert!(err.contains("deferred"), "{err}");
-        let err =
-            validate_multi_slot_startup(true, 16, 64, 4096, 1, 1024, 4, false, 0).unwrap_err();
+        let err = validate_multi_slot_startup(true, 16, 64, 1024, 1, 1024, 4, false, 0, true)
+            .unwrap_err();
         assert!(err.contains("serve.multi_slot"), "{err}");
     }
 
     #[test]
     fn multi_slot_startup_rejects_uncapped_queue() {
         // serve.max_queue=0 is uncapped historically; robust multi-slot rejects it.
-        let err = validate_multi_slot_startup(true, 1, 0, 4096, 1, 1024, 4, false, 0).unwrap_err();
+        let err =
+            validate_multi_slot_startup(true, 1, 0, 1024, 1, 1024, 4, false, 0, true).unwrap_err();
         assert!(err.contains("serve.max_queue"), "{err}");
         assert!(err.contains("non-zero"), "{err}");
         // Off multi-slot, an uncapped queue is still accepted (old behavior preserved).
-        assert!(validate_multi_slot_startup(false, 1, 0, 4096, 1, 1024, 4, false, 0).is_ok());
+        assert!(validate_multi_slot_startup(false, 1, 0, 4096, 1, 1024, 4, false, 0, true).is_ok());
     }
 
     #[test]
     fn multi_slot_startup_rejects_budget_below_prefill_min() {
         // max_batch_tokens < prefill_min_tokens is rejected regardless of multi-slot.
-        let err = validate_multi_slot_startup(false, 1, 64, 0, 1, 1024, 4, false, 0).unwrap_err();
+        let err =
+            validate_multi_slot_startup(false, 1, 64, 0, 1, 1024, 4, false, 0, true).unwrap_err();
         assert!(err.contains("serve.max_batch_tokens"), "{err}");
         assert!(err.contains("serve.prefill_min_tokens"), "{err}");
-        let err = validate_multi_slot_startup(true, 1, 64, 1, 2, 1024, 4, false, 0).unwrap_err();
+        let err =
+            validate_multi_slot_startup(true, 1, 64, 1, 2, 1024, 4, false, 0, true).unwrap_err();
         assert!(err.contains("serve.max_batch_tokens"), "{err}");
         // Equal values are accepted.
-        assert!(validate_multi_slot_startup(true, 1, 64, 4, 4, 1024, 4, false, 0).is_ok());
+        assert!(validate_multi_slot_startup(true, 1, 64, 4, 4, 1024, 4, false, 0, true).is_ok());
     }
 
     #[test]
     fn multi_slot_startup_rejects_prefill_min_above_chunk() {
-        let err =
-            validate_multi_slot_startup(true, 1, 64, 2048, 2048, 1024, 2, false, 0).unwrap_err();
+        let err = validate_multi_slot_startup(true, 1, 64, 2048, 2048, 1024, 2, false, 0, true)
+            .unwrap_err();
         assert!(
             err.contains("must be <= serve.multi_slot_prefill_chunk"),
             "{err}"
@@ -4562,13 +4906,47 @@ mod tests {
 
     #[test]
     fn multi_slot_startup_rejects_budget_above_scratch_rows() {
-        let err = validate_multi_slot_startup(true, 1, 64, 2049, 1, 1024, 2, false, 0).unwrap_err();
-        assert!(err.contains("scratch capacity (2048"), "{err}");
+        let err =
+            validate_multi_slot_startup(true, 1, 64, 1025, 1, 1024, 2, false, 0, true).unwrap_err();
+        assert!(err.contains("scratch capacity (1024"), "{err}");
+    }
+
+    #[test]
+    fn multi_slot_scratch_is_a_total_budget_not_slots_times_chunk() {
+        // 4 slots x 1024 rows would have allowed 4096; the shared PBS holds
+        // one full chunk (1024), not one per slot.
+        assert!(validate_multi_slot_startup(true, 1, 64, 1024, 1, 1024, 4, false, 0, true).is_ok());
+        let err =
+            validate_multi_slot_startup(true, 1, 64, 1025, 1, 1024, 4, false, 0, true).unwrap_err();
+        assert!(err.contains("scratch capacity (1024"), "{err}");
+
+        // A small chunk still admits every slot's verify rows (64 x 4).
+        assert!(validate_multi_slot_startup(true, 1, 64, 256, 1, 32, 4, false, 0, true).is_ok());
+        let err =
+            validate_multi_slot_startup(true, 1, 64, 257, 1, 32, 4, false, 0, true).unwrap_err();
+        assert!(err.contains("scratch capacity (256"), "{err}");
+    }
+
+    #[test]
+    fn multi_slot_slab_scratch_keeps_a_whole_chunk_per_slot() {
+        // The fixed-slab pool keeps `slots x chunk`: four slots may each
+        // prefill a full 1024-row chunk in one step.
+        assert!(
+            validate_multi_slot_startup(true, 1, 64, 4096, 1, 1024, 4, false, 0, false).is_ok()
+        );
+        let err = validate_multi_slot_startup(true, 1, 64, 4097, 1, 1024, 4, false, 0, false)
+            .unwrap_err();
+        assert!(err.contains("scratch capacity (4096"), "{err}");
+        assert!(err.contains("fixed-slab pool"), "{err}");
+        assert_eq!(multi_slot_scratch_rows(1024, 4, false), Some(4096));
+        assert_eq!(multi_slot_scratch_rows(1024, 4, true), Some(1024));
+        assert_eq!(multi_slot_scratch_rows(u64::MAX, 2, false), None);
     }
 
     #[test]
     fn multi_slot_startup_rejects_zero_prefill_minimum() {
-        let err = validate_multi_slot_startup(true, 1, 64, 2048, 0, 1024, 2, false, 0).unwrap_err();
+        let err =
+            validate_multi_slot_startup(true, 1, 64, 2048, 0, 1024, 2, false, 0, true).unwrap_err();
         assert!(err.contains("at least 1"), "{err}");
     }
 
@@ -4823,6 +5201,9 @@ mod capabilities_tests {
             2,
             50000,
             1024,
+            /*multi_slot_paged*/ false,
+            0,
+            /*multi_slot_paged_backend*/ "arena",
             /*prefix_cache*/ true,
             536870912,
             /*jump_forward*/ true,
@@ -4859,16 +5240,24 @@ mod capabilities_tests {
         assert_eq!(caps["openai_compatible"], true);
         let refused = caps["refused_request_fields"].as_array().unwrap();
         assert!(!refused.iter().any(|v| v == "tools"), "tools are supported");
+        assert!(
+            !refused.iter().any(|v| v == "stop"),
+            "stop sequences are supported"
+        );
+        assert!(
+            !refused.iter().any(|v| v == "logprobs"),
+            "logprobs are supported (AR fallback)"
+        );
+        assert!(
+            !refused.iter().any(|v| v == "response_format:json_object"),
+            "json_object is enforced as a permissive object schema"
+        );
         for field in [
-            "stop",
-            "logprobs",
-            "top_logprobs",
             "n",
             "best_of",
             "logit_bias",
             "echo",
             "suffix",
-            "response_format:json_object",
             "tools+image",
         ] {
             assert!(
@@ -4892,6 +5281,9 @@ mod capabilities_tests {
             4,
             8192,
             1024,
+            false,
+            0,
+            "arena",
             false,
             0,
             false,

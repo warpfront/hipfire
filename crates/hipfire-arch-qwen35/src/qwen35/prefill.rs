@@ -13,7 +13,7 @@ use super::config::MaskEmbedOverride;
 use super::config::Qwen35Config;
 use super::forward::checked_kv_end;
 use super::forward::forward_scratch;
-use super::forward::forward_scratch_with_hidden;
+use super::forward::forward_scratch_ring_row;
 use super::forward::moe_ffn_has_mq3_experts_uniform;
 use super::forward::moe_ffn_has_mq3_structural;
 use super::forward::moe_ffn_has_unsupported_mq3_experts_uniform;
@@ -39,11 +39,12 @@ use hipfire_dispatch::families::kv_tier::KvTierPlan;
 use hipfire_dispatch::families::moe::{codebook_batched_admit_enabled, NARROW_VERIFY_MAX_ROWS};
 #[cfg(test)]
 use hipfire_dispatch::families::moe::{
-    codebook_batched_admit_enabled_from_env, mq6_batched_admit_enabled_from_env,
+    codebook_batched_admit_enabled_from_env, mq6_batched_admit_enabled,
 };
 use hipfire_dispatch::pipeline::batched::{
-    mq_f16_projection_fast_route, q8_prefill_wmma_enabled, s4_residual_fast, valid_lane_mask,
-    verify_dense_math, BatchEpilogue, BatchSemantics, DenseBatchMath, DflashFusionCtx,
+    lloyd_mmq_a4_static_admitted, mq_f16_projection_fast_route, q8_prefill_wmma_enabled,
+    s4_residual_fast, valid_lane_mask, verify_dense_math, BatchEpilogue, BatchSemantics,
+    DenseBatchMath, DflashFusionCtx,
 };
 use hipfire_dispatch::pipeline::batched_attention::{
     batch_chunk_fa_attend, batch_chunk_full_attn_attn, batch_chunk_full_attn_input_projection,
@@ -73,8 +74,6 @@ use rdna_compute::gdn_stream::{
 };
 use rdna_compute::norm::GdnScanOut;
 use rdna_compute::prefill_invariant::{GdnLayerDesc, GdnProjDesc};
-use rdna_compute::prefill_route_capabilities;
-use rdna_compute::prefill_route_capabilities::PrefillRoute;
 use std::cell::{Cell, RefCell};
 
 /// Multi-request batched prefill chunk (cross-request speculative verify).
@@ -385,12 +384,23 @@ fn dense_layers_are_uniform_symmetric_mq3v2(weights: &Qwen35Weights) -> bool {
 }
 
 /// Symmetric qt49 dense model with an enabled A4 or A8 projection route: the
-/// widened (8192-row) chunk, its A4/A8 projection scratch sizing and the GDN
-/// chunk scan all key on this one predicate.
+/// widened (8192-row) chunk and its A4/A8 projection scratch sizing key on this
+/// predicate. Dense GDN chunk-scan (`Scan64`) admission additionally gates on
+/// [`mq3_gdn_scan_arch_admitted`] so gfx1151 keeps the sequential GDN stream
+/// (avoiding the ~1% `gemv_mq3g256v2_residual` decode regression, #1228).
 fn mq3_wide_route(gpu: &Gpu, weights: &Qwen35Weights) -> bool {
     dense_layers_are_uniform_symmetric_mq3v2(weights)
         && (gpu.flags.mq3v25_a8_enabled(gpu.mq3v2_symmetric)
             || gpu.flags.mq3v25_a4_enabled(gpu.mq3v2_symmetric))
+}
+
+/// Architectures where symmetric qt49 dense models also admit the `Scan64` GDN
+/// chunk scan. Exact gfx1100 and gfx1201 keep `Scan64`; gfx1151 keeps
+/// `Sequential` so `HIPFIRE_MQ3V25_A4` does not pull in the `Scan64` recipe
+/// that costs ~1.2% on single-token decode (#1228 / HIPF-580).
+#[inline]
+fn mq3_gdn_scan_arch_admitted(caps: &rdna_compute::arch_caps::ArchCaps) -> bool {
+    caps.is_gfx1100() || caps.is_gfx1201()
 }
 
 /// Activation-projection sizing family of the widened route for projection
@@ -554,6 +564,14 @@ pub fn prefill_max_batch(gpu: &Gpu) -> usize {
         .unwrap_or_else(|| prefill_max_batch_for_arch(gpu.arch.as_str(), fp8_chunk512_for_gpu(gpu)))
 }
 
+/// [`prefill_max_batch`] for a device that is not open yet (`hipfire fit`):
+/// the explicit override, else the arch default with the full-FP8 chunk
+/// assumed on exact gfx1201 (every measured dense load admits it).
+pub fn prefill_max_batch_planned(arch: &str) -> usize {
+    explicit_prefill_max_batch()
+        .unwrap_or_else(|| prefill_max_batch_for_arch(arch, arch == "gfx1201"))
+}
+
 /// Ceiling on the TP compensation below; beyond it the prefill kernels stop
 /// gaining and the per-chunk scratch keeps growing.
 const PREFILL_TP_BATCH_CAP: usize = 2048;
@@ -660,7 +678,15 @@ fn ordinary_prefill_static_ceiling(
     }
     let native_mq4 = native_mq4_widened_route(gpu, weights);
     let mq3 = mq3_wide_route(gpu, weights);
-    if !dense_layers_are_all_mq4v2(weights) && !native_mq4 && !mq3 {
+    // Lloyd staged-i8 twin route (opt-in HIPFIRE_LLOYD_MMQ_A4=1,
+    // gfx1100/gfx1151): the twin SET consumes any N natively (descriptor bounds +
+    // tok<N masking, no padding) and the X128/BT arms cover every fallback
+    // shape, so the ceiling needs no N/K shape beyond the dense-27B gate
+    // above (all 27B K are K%256==0; per-launch gates fail closed). Shares
+    // the static half of dispatch's `lloyd_mmq_a4_route`.
+    let lloyd_twin_widened = lloyd_mmq_a4_static_admitted(gpu)
+        && dense_layers_have_projection_dtype(weights, DType::MQ4G256V2Lloyd);
+    if !dense_layers_are_all_mq4v2(weights) && !native_mq4 && !mq3 && !lloyd_twin_widened {
         return None;
     }
     // gfx1201 keeps all four FP8 projection routes for qt44; symmetric qt49
@@ -668,7 +694,8 @@ fn ordinary_prefill_static_ceiling(
     // gfx1100 A4 flag already implies the IU4 prefill gate. gfx11 substitutes
     // the existing IU4 K16 projection route; its full-attention layers remain
     // on Q8 FA2 because the packet kernel and FP8 KV format are gfx1201-only.
-    let projection_route_admitted = if native_mq4 || mq3 {
+    // The Lloyd twin is its own admitted projection route (same predicate).
+    let projection_route_admitted = if native_mq4 || mq3 || lloyd_twin_widened {
         true
     } else if gpu.arch == "gfx1201" {
         gpu.flags.gfx12_mq4v2_fp8_gateup
@@ -1402,10 +1429,8 @@ impl OrdinaryWrapperGate {
 /// (no `free_virtual`, no `alloc_virtual`). A kept owner is held by
 /// `Qwen35Scratch::reuse_virtual_pbs` across calls, so its bytes are already
 /// absent from device-free bytes and offset the full owner charge. An owner of
-/// any other shape is released and replaced; its bytes would only return to
-/// the allocator pool (not guaranteed reclaimable for a different size
-/// bucket), so it earns no credit. The implicit cache's own bytes are never
-/// credited.
+/// any other shape is released to HIP and replaced; it earns no credit. The
+/// implicit cache's own bytes are never credited.
 fn wrapper_virtual_credit_bytes(
     config: &Qwen35Config,
     physical: Option<usize>,
@@ -1417,6 +1442,59 @@ fn wrapper_virtual_credit_bytes(
         .and_then(|rows| resident_moe_owner_bytes(config, rows))
         .unwrap_or(0)
 }
+/// Whether a `gfx1151` symmetric qt49 call fits inside the legacy single-chunk
+/// ceiling (`n <= legacy_max_batch <= 512`) while a widened chunk request is
+/// active (`chunk_rows_requested > 512`). When true, the call stays on the
+/// incumbent non-widened path instead of querying widened capacity or retaining
+/// a widened PBS. Short calls (`pp44`, `pp127`, `pp256`) cannot benefit from
+/// chunks wider than `n`, and skipping widened admission avoids 18 ms per-call
+/// UMA capacity overhead while `n > legacy_max_batch` (e.g. `pp4096`) still
+/// widens. Requests at or below 512 rows (`chunk_rows_requested <= 512`) fall
+/// through to `ordinary_prefill_chunk_limit_with_facts` so explicit sub-256
+/// chunk limits stay enforced with no UMA capacity query.
+#[inline]
+fn gfx1151_mq3_short_call_skips_widen(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    mq3_wide: bool,
+    n: usize,
+    legacy_max_batch: usize,
+    chunk_rows_requested: usize,
+) -> bool {
+    caps.is_gfx1151()
+        && mq3_wide
+        && chunk_rows_requested > WIDENED_COMMIT_ROWS
+        && legacy_max_batch <= WIDENED_COMMIT_ROWS
+        && n <= legacy_max_batch
+}
+
+/// Whether the dense widened wrapper should omit the implicit cached PBS for an
+/// `n`-row call. On gfx1151 symmetric qt49 (`mq3_wide`), calls handled by
+/// [`gfx1151_mq3_short_call_skips_widen`] that fit the cached PBS keep it;
+/// every other arch and model keeps the existing `n > 0` behavior.
+#[inline]
+fn dense_widened_omits_physical_pbs(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    mq3_wide: bool,
+    n: usize,
+    legacy_max_batch: usize,
+    chunk_rows_requested: usize,
+    physical: Option<usize>,
+) -> bool {
+    if physical.is_some_and(|rows| n <= rows)
+        && gfx1151_mq3_short_call_skips_widen(
+            caps,
+            mq3_wide,
+            n,
+            legacy_max_batch,
+            chunk_rows_requested,
+        )
+    {
+        false
+    } else {
+        n > 0
+    }
+}
+
 ///
 /// Production wrapper step: gather the real facts, run the shared
 /// [`OrdinaryWrapperGate`] and [`plan_wrapper_pbs`] (the default-fits fact is
@@ -1462,7 +1540,14 @@ fn ordinary_wrapper_pbs_prepare(
         kv_cache.ensure_mapped_capacity(gpu, required_tokens)?;
     }
     let dense_widened =
-        n > 0 && ordinary_dense_widen_statically_admitted(gpu, weights, config, dn_state);
+        dense_widened_omits_physical_pbs(
+            &gpu.arch_caps,
+            mq3_wide_route(gpu, weights),
+            n,
+            prefill_max_batch_for_model(gpu, weights),
+            prefill_chunk_rows_requested(gpu),
+            physical,
+        ) && ordinary_dense_widen_statically_admitted(gpu, weights, config, dn_state);
     let fp8_chunk512 = fp8_chunk512_for_gpu(gpu);
     let default_moe_fits = gate.needs_default_fit(dense_widened) && {
         let moe = resident_moe_static_facts(gpu, weights, config, dn_state);
@@ -1492,7 +1577,7 @@ fn ordinary_wrapper_pbs_prepare(
     );
     if plan.free_virtual {
         if let Some(old) = scratch.reuse_virtual_pbs.borrow_mut().take() {
-            old.free_gpu(gpu)?;
+            old.release_gpu(gpu)?;
         }
     }
     if plan.alloc_virtual {
@@ -2055,9 +2140,9 @@ fn next_ordinary_chunk_len(
 /// sequential prefill runs eager, with no chain verify or MoE/TP/EP.
 /// Check the exact same producer predicates used by the fallback decisions.
 fn lean_pbs_route(gpu: &Gpu, weights: &Qwen35Weights, config: &Qwen35Config, n: usize) -> bool {
-    // An A8-owned site has a fused A8 producer only with A8_FUSED_PROD on;
+    // An A8-owned site always has a fused A8 producer;
     // FFN down additionally needs F1-lite (the w_down AWQ scale, 128-row hidden).
-    let a8 = |k: usize| gpu.flags.a8_fused_prod && gpu.a8_prefill_active(n, k);
+    let a8 = |k: usize| gpu.a8_prefill_active(n, k);
     let a8_down = a8(config.hidden_dim) && config.hidden_dim % 128 == 0;
     matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151")
         && config.num_experts == 0
@@ -2088,12 +2173,6 @@ fn lean_pbs_route(gpu: &Gpu, weights: &Qwen35Weights, config: &Qwen35Config, n: 
             }
             _ => false,
         })
-}
-
-fn lean_pbs_requested() -> bool {
-    hipfire_config::developer_var("HIPFIRE_GFX11_LEAN_PBS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true)
 }
 
 fn lean_dense_prefill_allocation_bytes(config: &Qwen35Config, rows: usize) -> Option<usize> {
@@ -2315,7 +2394,7 @@ fn dense_prefill_reservation_bytes(
         .checked_add(WIDENED_VRAM_HEADROOM_BYTES)
 }
 /// Retain a widened ordinary PBS while there is room for the minimum prefill
-/// and ordinary headroom. On a discrete gfx1201 card, future VMM KV growth
+/// and ordinary headroom. On discrete gfx1100/gfx1201, future VMM KV growth
 /// reclaims the cache just before mapping if that growth needs its memory.
 /// Reserving *all* unmapped KV here made mixed-size prefills repeatedly free
 /// and reallocate the same multi-gigabyte PBS despite no KV growth.
@@ -2349,17 +2428,48 @@ fn can_retain_widened_pbs(
         .is_ok_and(|cap| cap.bytes >= unmapped.saturating_add(minimum).saturating_add(128 << 20))
 }
 
-/// gfx1100 stays off the grow-only route on purpose: there, later pp8192
-/// requests fall back to 2×4096 chunks (the freed PBS sits in the process
-/// pool, which admission cannot see), and a same-binary e2e A/B measured that
-/// fallback 0.16–0.21% faster than retaining the 8192-row PBS (gfx11-1).
+/// Large PBS buffers are owned across requests, never bounced through the
+/// pool: above its park limit each bounce would be a real hipMalloc/hipFree.
+/// Use the same growth-priority lifecycle on discrete gfx1100 as gfx1201.
+/// UMA and the existing explicit opt-out keep the conservative lifecycle.
 fn widened_pbs_grow_only(gpu: &Gpu) -> bool {
-    gpu.arch == "gfx1201"
-        && !gpu.is_uma()
-        && hipfire_config::developer_var("HIPFIRE_WIDENED_PBS_GROW_ONLY")
-            .ok()
-            .as_deref()
-            != Some("0")
+    gpu.flags.widened_pbs_grow_only_enabled(gpu.is_uma())
+}
+
+/// A short prompt/tail may use an existing larger owner, but on gfx1100 an
+/// admitted rung downgrade must shed the old larger owner. The gfx1201
+/// grow-only matching policy is unchanged.
+fn widened_pbs_rows_reusable(
+    arch: &str,
+    cached: (usize, bool),
+    needed: (usize, bool),
+    limit: usize,
+) -> bool {
+    cached.1 == needed.1 && cached.0 >= needed.0 && (arch != "gfx1100" || cached.0 <= limit)
+}
+
+/// Credit the retained gfx1100 owner in the once-per-prompt outer planner,
+/// just as the inner planner credits it. Otherwise its live bytes would be
+/// charged a second time and a repeated request would choose a smaller outer
+/// chunk despite reusing the very same scratch. No owner, UMA/opt-out, and
+/// every other architecture (including gfx1201) keep zero outer credit.
+fn retained_prefill_credit_bytes(
+    gpu: &Gpu,
+    config: &Qwen35Config,
+    owner: Option<&PrefillBatchScratch>,
+) -> usize {
+    if gpu.arch != "gfx1100" || !widened_pbs_grow_only(gpu) {
+        return 0;
+    }
+    owner
+        .and_then(|p| {
+            if p.lean {
+                lean_dense_prefill_allocation_bytes(config, p.max_batch)
+            } else {
+                dense_prefill_allocation_bytes(config, p.max_batch)
+            }
+        })
+        .unwrap_or(0)
 }
 
 /// Give a growing VMM KV mapping priority over optional cached PBS. This
@@ -2390,7 +2500,7 @@ pub(crate) fn release_widened_pbs_for_kv_growth(
         .is_some_and(|needed| gpu.planned_capacity().is_ok_and(|cap| cap.bytes >= needed));
     if !keep {
         if let Some(old) = scratch.widened_prefill_batch.borrow_mut().take() {
-            old.free_gpu(gpu)?;
+            old.release_gpu(gpu)?;
         }
     }
     Ok(())
@@ -2574,7 +2684,7 @@ fn memory_admitted_rung_planned(
     Ok(WIDENED_COMMIT_ROWS)
 }
 /// Physical KV bytes this request will still map to reach `end_tokens` rows
-/// (clamped to the cache's physical capacity). Zero on non-VMM KV, when the
+/// (clamped to the cache's admitted context). Zero on non-VMM KV, when the
 /// mapping already covers the request, or if the query errors. Feed to
 /// [`ordinary_prefill_chunk_limit_deducting`] so the once-per-prompt chunk
 /// ceiling is sized against memory the same request is about to map.
@@ -2584,7 +2694,7 @@ pub fn request_kv_growth_deduction(
     end_tokens: usize,
 ) -> usize {
     kv_cache
-        .planned_mapped_growth_bytes(gpu, end_tokens.min(kv_cache.physical_cap))
+        .planned_mapped_growth_bytes(gpu, end_tokens.min(kv_cache.context_capacity()))
         .unwrap_or(0)
 }
 
@@ -2631,15 +2741,21 @@ pub fn ordinary_prefill_chunk_limit(
 /// bytes, so the result is a lower bound on the ceiling taken once that
 /// allocation has happened, provided nothing else shrinks free memory
 /// further. Lets a caller bound a prefill's chunk plan before the prefill's
-/// owners exist (VMM lane admission).
+/// owners exist (VMM lane admission). A retained gfx1100 PBS is credited by
+/// the same owner-aware query as the inner prefill, never charged twice;
+/// pass `None` when planning before the scratch owner exists.
 pub fn ordinary_prefill_chunk_limit_deducting(
     gpu: &Gpu,
     weights: &Qwen35Weights,
     config: &Qwen35Config,
     dn_state: &DeltaNetState,
     kv_cache: &llama::KvCache,
+    scratch: Option<&Qwen35Scratch>,
     free_deduction: usize,
 ) -> HipResult<usize> {
+    let retained = scratch.map(|s| s.widened_prefill_batch.borrow());
+    let cached = retained.as_ref().and_then(|p| p.as_ref());
+    let cached = cached.filter(|p| retained_prefill_credit_bytes(gpu, config, Some(p)) != 0);
     ordinary_prefill_chunk_limit_with_cache(
         gpu,
         weights,
@@ -2647,7 +2763,7 @@ pub fn ordinary_prefill_chunk_limit_deducting(
         dn_state,
         kv_cache,
         None,
-        None,
+        cached,
         RESIDENT_MOE_CHUNK_ROWS,
         free_deduction,
     )
@@ -2729,7 +2845,7 @@ fn ordinary_prefill_chunk_limit_with_facts(
     if perf <= WIDENED_COMMIT_ROWS {
         return Ok(perf.min(legacy));
     }
-    let lean = lean_pbs_requested() && lean_pbs_route(gpu, weights, config, perf);
+    let lean = lean_pbs_route(gpu, weights, config, perf);
     let mut admitted = memory_admitted_rung(
         gpu,
         config,
@@ -2769,6 +2885,37 @@ pub fn next_exact_prefill_chunk_len(remaining: usize, ceiling: usize) -> Option<
         chunk -= MIN_BATCH;
     }
     Some(chunk)
+}
+
+/// Largest ragged widened chunk on gfx1100: a chunk short of the admitted
+/// ceiling but above 4096 rows splits at the 4096 rung. On the 7900 XTX the
+/// 27B 5909-token TTFT is 2920 ms as one 5909-row chunk and 2456 ms as
+/// 4096 + 1813, while full 8192-row chunks stay faster than 2 x 4096
+/// (pp8192 +0.8%, pp16384 +1.0%), so full ceilings are left whole.
+// selector-receipt: receipts/selectors/gfx1100_partial_chunk_max_rows.json
+const GFX1100_PARTIAL_CHUNK_MAX_ROWS: usize = 4096;
+
+/// Ragged-chunk cap of the widened ordinary loop, `None` where no measured
+/// shape rule applies.
+fn widened_partial_chunk_cap(arch: &str, wide: bool) -> Option<usize> {
+    (wide && arch == "gfx1100").then_some(GFX1100_PARTIAL_CHUNK_MAX_ROWS)
+}
+
+/// Re-plan a chunk under the ragged cap: a chunk below the admitted `ceiling`
+/// and above `cap` is re-planned with `cap` as its ceiling (the planners keep
+/// the legacy 512-row commit cadence for any ceiling). `ceiling` is the
+/// admitted rung, not the owned PBS rows: a call shorter than the rung sizes
+/// its PBS to the call, so that bound always equals the whole call.
+fn capped_partial_chunk(
+    chunk: usize,
+    ceiling: usize,
+    cap: Option<usize>,
+    plan: impl Fn(usize) -> Option<usize>,
+) -> Option<usize> {
+    match cap {
+        Some(cap) if chunk < ceiling && chunk > cap => plan(cap),
+        _ => Some(chunk),
+    }
 }
 
 /// Coalesce only complete legacy 512-row chunks for packed FFN. Preserve
@@ -2986,11 +3133,11 @@ pub fn upload_prefill_batch_inputs(
     let tokens_host: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
     let tokens_bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(tokens_host.as_ptr() as *const u8, n * 4) };
-    gpu.hip.memcpy_htod(&pbs.tokens.buf, tokens_bytes)?;
+    gpu.upload_stream_ordered(&pbs.tokens.buf, tokens_bytes)?;
     let positions_host: Vec<i32> = (0..n).map(|i| (start_pos + i) as i32).collect();
     let positions_bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(positions_host.as_ptr() as *const u8, n * 4) };
-    gpu.hip.memcpy_htod(&pbs.positions.buf, positions_bytes)?;
+    gpu.upload_stream_ordered(&pbs.positions.buf, positions_bytes)?;
     Ok(())
 }
 
@@ -3799,14 +3946,17 @@ fn forward_prefill_batch_with_pbs_opts_inner(
              weights, dn_state quant != Q8, or HIPFIRE_PREFILL_BATCHED=0).",
         );
         // Fallback: per-token loop, byte-identical to decode. If hidden
-        // extraction is requested, use the with_hidden variant so the ring
-        // buffer still gets populated correctly (each call advances head by 1).
+        // extraction is requested, each row writes its extraction-layer rows
+        // to the ring and advances its head once (`forward_scratch_ring_row`:
+        // straight to the ring at the head eagerly, no stream sync); that row
+        // is never the plain-AR body, so its retained eligibility is cleared
+        // before the first launch.
         // When per-token hidden output is also requested, extract post-norm
         // hidden row-by-row into the caller's buffer.
         let dim = config.dim;
         for (i, &tok) in tokens.iter().enumerate() {
             if let Some(rb) = hidden_rb.as_mut() {
-                forward_scratch_with_hidden(
+                forward_scratch_ring_row(
                     gpu,
                     weights,
                     config,
@@ -3833,8 +3983,8 @@ fn forward_prefill_batch_with_pbs_opts_inner(
                 )?;
             }
             if let Some(dst) = per_token_hidden_out {
-                // scratch.tmp holds post-output-norm hidden after
-                // forward_scratch_{with_hidden,layers} — it's the same buffer
+                // scratch.tmp holds post-output-norm hidden after every
+                // single-token forward — it's the same buffer
                 // lm_head reads from. Copy into the caller's output.
                 gpu.hip
                     .memcpy_dtod_at(&dst.buf, i * dim * 4, &scratch.tmp.buf, 0, dim * 4)?;
@@ -3888,6 +4038,7 @@ fn forward_prefill_batch_with_pbs_opts_inner(
     // always wins. Every parameter below comes from `plan_ordinary_prefill`,
     // the same planner the CPU installed-artifact tests call.
     let moe_facts = resident_moe_static_facts(gpu, weights, config, dn_state);
+    let chunk_rows_requested = prefill_chunk_rows_requested(gpu);
     let plan = plan_ordinary_prefill(
         &OrdinaryPlanRequest {
             call: ordinary_call_facts(
@@ -3903,11 +4054,20 @@ fn forward_prefill_batch_with_pbs_opts_inner(
             n,
             max_batch,
             explicit_max_batch: explicit_prefill_max_batch(),
-            chunk_rows_requested: prefill_chunk_rows_requested(gpu),
+            chunk_rows_requested,
             moe_request: moe_facts.request,
             moe_static_admitted: resident_moe_static_decision(&moe_facts).is_some(),
         },
         || {
+            if gfx1151_mq3_short_call_skips_widen(
+                &gpu.arch_caps,
+                mq3_wide_route(gpu, weights),
+                n,
+                max_batch,
+                chunk_rows_requested,
+            ) {
+                return Ok(max_batch);
+            }
             let cached = scratch.widened_prefill_batch.borrow();
             ordinary_prefill_chunk_limit_with_facts(
                 gpu,
@@ -3958,13 +4118,28 @@ fn forward_prefill_batch_with_pbs_opts_inner(
                 // overwritten before it is read (same reuse contract as the
                 // legacy `prefill_batch` cache).
                 let mut cached = scratch.widened_prefill_batch.borrow_mut();
-                let lean = lean_pbs_requested() && lean_pbs_route(gpu, weights, config, owned_rows);
-                if !cached
-                    .as_ref()
-                    .is_some_and(|p| p.max_batch >= owned_rows && p.lean == lean)
-                {
+                let lean = lean_pbs_route(gpu, weights, config, owned_rows);
+                // Reuse a successfully downgraded owner during the existing
+                // allocation-failure memo window too: rebuilding that same
+                // rung would now be a real hipMalloc/hipFree, not a pool hit.
+                let reuse_rows = if gpu.arch == "gfx1100" {
+                    widened_alloc_clamp(owned_rows)
+                } else {
+                    owned_rows
+                };
+                if !cached.as_ref().is_some_and(|p| {
+                    widened_pbs_rows_reusable(
+                        &gpu.arch,
+                        (p.max_batch, p.lean),
+                        (reuse_rows, lean),
+                        limit,
+                    )
+                }) {
+                    // A rung change returns the old scratch to HIP at once,
+                    // not to the pool: parked, its gigabytes would stay
+                    // invisible to admission and shrink the next rung.
                     if let Some(old) = cached.take() {
-                        let _ = old.free_gpu(gpu);
+                        old.release_gpu(gpu)?;
                     }
                     // Admission plans from device capacity; the allocation is
                     // the real check. Step down a rung only when it really
@@ -4001,21 +4176,42 @@ fn forward_prefill_batch_with_pbs_opts_inner(
                 own_pbs.as_ref().unwrap()
             }
             None => {
-                // `limit == max_batch` on every legacy path; on the admitted
-                // but memory-narrowed path it sizes the owned scratch to the
-                // executed 512 cadence instead of the unadmitted request.
+                // Admission can drop all the way to the incumbent 512-row
+                // path. Shed the previous larger owner here too, rather than
+                // leaving it resident just because `wide` is now false.
+                if gpu.arch == "gfx1100"
+                    && !gpu.graphs.capture_mode
+                    && !gpu.replay.is_recording()
+                    && scratch
+                        .widened_prefill_batch
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|p| p.max_batch > limit)
+                {
+                    if let Some(old) = scratch.widened_prefill_batch.borrow_mut().take() {
+                        old.release_gpu(gpu)?;
+                    }
+                }
+                // Size the incumbent scratch to the executed cadence.
                 own_pbs = Some(PrefillBatchScratch::new(gpu, config, plan.pbs_rows)?);
                 own_pbs.as_ref().unwrap()
             }
         };
         // A ring seed chunks exactly as AR does; chunks wider than staging
         // land straight in the ring, so the ring (not its staging) bounds
-        // them. Every other ring caller stays capped at staging.
-        let ring_cap = hidden_rb.as_ref().map(|rb| {
+        // them. Every other ring caller stays capped at staging. With the 27B
+        // NPU trunk armed a ring seed is not capped at all: its caller hands
+        // over a whole pair, whose rows past the ring land as a row-by-row wrap
+        // would leave them (`write_rows_at`); unpaired seed pieces already fit.
+        #[cfg(target_os = "linux")]
+        let npu_armed = scratch.npu_trunk.borrow().is_some();
+        #[cfg(not(target_os = "linux"))]
+        let npu_armed = false;
+        let ring_cap = hidden_rb.as_ref().and_then(|rb| {
             if ring_seed {
-                rb.max_positions.max(rb.max_batch)
+                (!npu_armed).then(|| rb.max_positions.max(rb.max_batch))
             } else {
-                rb.max_batch
+                Some(rb.max_batch)
             }
         });
         let chunk_batch = prefill_effective_chunk_batch(limit, pbs.max_batch, ring_cap);
@@ -4031,12 +4227,13 @@ fn forward_prefill_batch_with_pbs_opts_inner(
         );
         // F2 pair envelope, loop-invariant half: ordinary sequential prefill
         // with FA layers batch-admissible, no tape/max_layer machinery,
-        // no hidden ring (its staging commit is chunk-sequential), plain
+        // the hidden ring only where a pair says so (F2: none, its staging commit is
+        // chunk-sequential; NPU: an eager ring seed), plain
         // DFlash fusion. Per-pair checks (exact 512+512, eager, shapes, KV
         // tier, max_ctx window) happen at each step below.
         let fa_pair_common_admitted = gdn_tape.is_none()
             && max_layer.is_none()
-            && hidden_rb.is_none()
+            && (hidden_rb.is_none() || ring_seed)
             && matches!(fusion, DflashFusionCtx::Off)
             && (kv_cache.quant_q8
                 || kv_cache.quant_asym4
@@ -4052,25 +4249,34 @@ fn forward_prefill_batch_with_pbs_opts_inner(
             && gpu.arch == "gfx1100"
             && gpu.flags.packed_mq4_prefill
             && dense_layers_have_projection_dtype(weights, DType::MQ4G256);
+        let partial_cap = widened_partial_chunk_cap(gpu.arch.as_str(), wide);
         let mut chunk_start = 0usize;
+        // End row of bank A of a contained (NPU-faulted) pair: the GPU-only rerun offers the
+        // pair's bank-boundary cut when it reaches it, as the `off` schedule checkpoints there.
+        #[cfg(target_os = "linux")]
+        let mut rerun_cut: Option<usize> = None;
         while chunk_start < n {
             let remaining = n - chunk_start;
             // Widened grouping keeps an odd tail attached to the largest
             // admitted chunk so its GEMMs use the padded multi-row route.
-            let chunk_n = if ordinary_intent && !packed_mq4 {
-                // Outer chunk boundaries carry no numerical meaning on the canonical
-                // route (the stream owns the absolute schedule), so a one-row tail is
-                // a legal chunk.
-                Some(remaining.min(chunk_batch))
-            } else {
-                next_ordinary_chunk_len(wide, packed_mq4, remaining, chunk_batch)
-            }
-            .ok_or_else(|| {
-                hip_bridge::HipError::new(
-                    0,
-                    "forward_prefill_batch: chunk plan cannot satisfy the two-token minimum",
-                )
-            })?;
+            let plan = |ceiling: usize| {
+                if ordinary_intent && !packed_mq4 {
+                    // Outer chunk boundaries carry no numerical meaning on the canonical
+                    // route (the stream owns the absolute schedule), so a one-row tail is
+                    // a legal chunk.
+                    Some(remaining.min(ceiling))
+                } else {
+                    next_ordinary_chunk_len(wide, packed_mq4, remaining, ceiling)
+                }
+            };
+            let chunk_n = plan(chunk_batch)
+                .and_then(|chunk| capped_partial_chunk(chunk, limit, partial_cap, plan))
+                .ok_or_else(|| {
+                    hip_bridge::HipError::new(
+                        0,
+                        "forward_prefill_batch: chunk plan cannot satisfy the two-token minimum",
+                    )
+                })?;
             if pbs.lean {
                 if !matches!(fusion, DflashFusionCtx::Off) {
                     return Err(hip_bridge::HipError::new(
@@ -4115,10 +4321,70 @@ fn forward_prefill_batch_with_pbs_opts_inner(
                     }
                 }
             }
+            // qwen3.8-27b co-processor pair: a full bank A plus a real bank B of an ordinary
+            // dense prefill, when the trunk admits it (`auto`: the calibrated cost test). Shorter
+            // tails stay GPU-only in every mode, so `on` and `emulate` split a prompt identically.
+            #[cfg(target_os = "linux")]
+            if let (true, Some(npu)) = (
+                wide && chunk_n == crate::npu_trunk::BANK_ROWS,
+                scratch.npu_trunk.borrow().as_ref(),
+            ) {
+                let pair_b = crate::npu_trunk::NpuTrunk::bank_b_rows(remaining).filter(|&b| {
+                    fa_pair_common_admitted
+                        && per_token_hidden_out.is_none()
+                        // A ring seed lands both banks straight in the ring in one piece.
+                        && hidden_rb.as_ref().is_none_or(|rb| rb.writes_direct(gpu, chunk_n + b))
+                        && mask_override.is_none()
+                        && pbs.max_batch >= chunk_n
+                        && fa_layers_batched_ok(kv_cache, weights, config, gpu.arch.as_str())
+                        && !gpu.graphs.capture_mode
+                        && !gpu.replay.is_recording()
+                        && !super::vl_prefill::overlaps(start_pos + chunk_start, chunk_n + b)
+                        && npu.admits_pair(start_pos + chunk_start, b)
+                });
+                if let Some(b) = pair_b {
+                    let a_end = chunk_start + chunk_n;
+                    eprintln!(
+                        "{}: pair rows={chunk_n}+{b} pos={} mode={}",
+                        crate::npu_trunk::SWITCH.tag,
+                        start_pos + chunk_start,
+                        npu.mode()
+                    );
+                    npu.save_pre(gpu, dn_state)?;
+                    if let Err(e) = forward_prefill_npu_pair(
+                        gpu,
+                        weights,
+                        config,
+                        [&tokens[chunk_start..a_end], &tokens[a_end..a_end + b]],
+                        start_pos + chunk_start,
+                        kv_cache,
+                        dn_state,
+                        scratch,
+                        [pbs, &npu.bank_b],
+                        npu,
+                        hidden_rb.as_deref(),
+                        needs_last_token_logits,
+                    ) {
+                        npu.abort(&format!("{e:?}"));
+                        if npu.contain(gpu, dn_state, &e)? {
+                            // NPU fault: the route is latched off; rerun these rows GPU-only.
+                            rerun_cut = Some(a_end);
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    if let Some(rb) = hidden_rb.as_mut() {
+                        rb.finish_prefill_chunk(gpu, chunk_n + b)?;
+                    }
+                    chunk_start = a_end + b;
+                    continue;
+                }
+            }
             // F2 pair peek is only relevant to the legacy 512-row schedule;
             // widened chunks carry their tail directly.
             let pair_b = if chunk_n == FA_PAIR_ROWS
                 && fa_pair_common_admitted
+                && hidden_rb.is_none()
                 && remaining - chunk_n >= MIN_BATCH
             {
                 next_prefill_chunk_len(remaining - chunk_n, chunk_batch)
@@ -4254,6 +4520,13 @@ fn forward_prefill_batch_with_pbs_opts_inner(
                 rb.finish_prefill_chunk(gpu, chunk_n)?;
             }
             chunk_start = chunk_end;
+            #[cfg(target_os = "linux")]
+            if rerun_cut == Some(chunk_end) {
+                rerun_cut = None;
+                if let Some(npu) = scratch.npu_trunk.borrow().as_ref() {
+                    npu.cut_here(gpu, dn_state, start_pos + chunk_end)?;
+                }
+            }
         }
         Ok(())
     })();
@@ -4264,7 +4537,7 @@ fn forward_prefill_batch_with_pbs_opts_inner(
             if can_retain_widened_pbs(gpu, kv_cache, config, mq3_wide_projection(gpu, weights)) {
                 *scratch.widened_prefill_batch.borrow_mut() = Some(owned);
             } else {
-                let _ = owned.free_gpu(gpu);
+                let _ = owned.release_gpu(gpu);
             }
         }
     } else if let Some(owned) = own_pbs {
@@ -4353,7 +4626,17 @@ pub(crate) fn is_batchable_la(dt: DType, arch: &str) -> bool {
     let mq3_uniform_with_gfx10_scalar = matches!(dt, DType::MQ3G256)
         && matches!(
             arch,
-            "gfx1010" | "gfx1011" | "gfx1012" | "gfx1013" | "gfx1030" | "gfx1031" | "gfx1032"
+            "gfx1010"
+                | "gfx1011"
+                | "gfx1012"
+                | "gfx1013"
+                | "gfx1030"
+                | "gfx1031"
+                | "gfx1032"
+                | "gfx1033"
+                | "gfx1034"
+                | "gfx1035"
+                | "gfx1036"
         );
 
     // HFP4G32 / MFP4G32 (v2 #2 batched WMMA prefill): same arch gate as
@@ -4702,10 +4985,8 @@ pub fn qwen35_layer_batch_admissible(
             ) {
                 return Err(HipError::new(0, "DeltaNetMoe topk shape unsupported"));
             }
-            let admit_mq6 = hipfire_dispatch::families::moe::mq6_batched_admit_enabled_from_env(
-                hipfire_config::developer_var("HIPFIRE_MOE_MQ6_ADMIT")
-                    .ok()
-                    .as_deref(),
+            let admit_mq6 = hipfire_dispatch::families::moe::mq6_batched_admit_enabled(
+                rdna_compute::FeatureFlags::process().moe_mq6_admit,
                 arch,
             );
             let dtypes = moe_prefill_dtypes(&l.ffn)
@@ -4779,10 +5060,8 @@ pub fn qwen35_layer_batch_admissible(
             ) {
                 return Err(HipError::new(0, "FullAttnMoe topk shape unsupported"));
             }
-            let admit_mq6 = hipfire_dispatch::families::moe::mq6_batched_admit_enabled_from_env(
-                hipfire_config::developer_var("HIPFIRE_MOE_MQ6_ADMIT")
-                    .ok()
-                    .as_deref(),
+            let admit_mq6 = hipfire_dispatch::families::moe::mq6_batched_admit_enabled(
+                rdna_compute::FeatureFlags::process().moe_mq6_admit,
                 arch,
             );
             let dtypes = moe_prefill_dtypes(&l.ffn)
@@ -4842,7 +5121,6 @@ pub fn prefill_batch_pbs_eligible(
     arch: &str,
     moe_router_logits_present: bool,
 ) -> bool {
-    let decouple_env = hipfire_config::developer_var("HIPFIRE_MTP_VERIFY_DECOUPLE").ok();
     let has_dn = weights
         .layers
         .iter()
@@ -4850,7 +5128,6 @@ pub fn prefill_batch_pbs_eligible(
     let scalar_ok = prefill_batch_scalar_eligible(
         n,
         arch,
-        decouple_env.as_deref(),
         hipfire_runtime::config::get().prefill_batched,
         has_dn,
     );
@@ -4884,19 +5161,15 @@ pub fn prefill_batch_pbs_eligible(
 }
 
 /// Pure scalar half of [`prefill_batch_pbs_eligible`] (no weights): the
-/// verify-decouple window, the `prefill_batched` config switch, the
-/// two-token minimum and a DeltaNet layer. `decouple_env` is
-/// `HIPFIRE_MTP_VERIFY_DECOUPLE`.
+/// verify-decouple window (gfx11, `n <= 32`), the `prefill_batched` config
+/// switch, the two-token minimum and a DeltaNet layer.
 fn prefill_batch_scalar_eligible(
     n: usize,
     arch: &str,
-    decouple_env: Option<&str>,
     prefill_batched: bool,
     has_dn: bool,
 ) -> bool {
-    let is_rdna3_decouple = arch.starts_with("gfx11");
-    let verify_decouple =
-        n <= 32 && decouple_env != Some("0") && (is_rdna3_decouple || decouple_env == Some("1"));
+    let verify_decouple = n <= 32 && arch.starts_with("gfx11");
     let force_fallback = !verify_decouple && !prefill_batched;
     !force_fallback && n >= MIN_BATCH && has_dn
 }
@@ -5214,6 +5487,7 @@ fn build_moe_prefill_params<'a>(
         x_rot_batch: &pbs.x_rot_batch,
         expert_gate_up_ptrs: &ffn.expert_gate_up_ptrs,
         expert_down_ptrs: &ffn.expert_down_ptrs,
+        expert_ptrs_host: None,
         expert_stage_ptrs: None,
         routed_experts: ffn,
         expert_down_awq_ptrs: ffn.expert_down_awq_ptrs.as_ref(),
@@ -5236,6 +5510,7 @@ fn build_moe_prefill_params<'a>(
         ep_layer_idx: 0,
         ep_tile_exchange: None,
         expert_iu4: ffn.expert_iu4,
+        mq2_lloyd: None,
     };
     Ok((bound, moe_prefill_params))
 }
@@ -5754,14 +6029,13 @@ pub(crate) fn batch_chunk_embed_tokens(
                     let tokens_bytes: &[u8] = unsafe {
                         std::slice::from_raw_parts(tokens_host.as_ptr() as *const u8, len * 4)
                     };
-                    gpu.hip
-                        .memcpy_htod_offset(&pbs.tokens.buf, start * 4, tokens_bytes)
+                    gpu.htod_stream_ordered(&pbs.tokens.buf, start * 4, tokens_bytes)
                 })?;
             } else {
                 let tokens_host: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
                 let tokens_bytes: &[u8] =
                     unsafe { std::slice::from_raw_parts(tokens_host.as_ptr() as *const u8, n * 4) };
-                gpu.hip.memcpy_htod(&pbs.tokens.buf, tokens_bytes)?;
+                gpu.upload_stream_ordered(&pbs.tokens.buf, tokens_bytes)?;
             }
         }
         if let Some(embed_mask) = embed_mask {
@@ -5882,8 +6156,7 @@ pub(crate) fn batch_chunk_embed_tokens(
                 let bytes: &[u8] =
                     unsafe { std::slice::from_raw_parts(ovr.embed.as_ptr() as *const u8, dim * 4) };
                 let offset = ovr.slot * dim_row_bytes;
-                gpu.hip
-                    .memcpy_htod_offset(&pbs.x_batch.buf, offset, bytes)?;
+                gpu.htod_stream_ordered(&pbs.x_batch.buf, offset, bytes)?;
             }
         }
     }
@@ -5931,54 +6204,24 @@ pub(crate) fn batch_chunk_upload_positions(
                         len * 4,
                     )
                 };
-                gpu.hip
-                    .memcpy_htod_offset(&pbs.positions.buf, start * 4, positions_bytes)?;
+                gpu.htod_stream_ordered(&pbs.positions.buf, start * 4, positions_bytes)?;
                 Ok(())
             })?;
         } else {
             let positions_bytes: &[u8] =
                 unsafe { std::slice::from_raw_parts(positions_host.as_ptr() as *const u8, n * 4) };
-            gpu.hip.memcpy_htod(&pbs.positions.buf, positions_bytes)?;
+            gpu.upload_stream_ordered(&pbs.positions.buf, positions_bytes)?;
         }
     }
 
     Ok(())
 }
 
-/// `HIPFIRE_GDN_MOE_CHUNK_SCAN` (`developer.gdn_moe_chunk_scan`, a typed
-/// boolean: `true`/`false`/`1`/`0`; any other spelling is rejected when the
-/// process configuration is built). The explicit value, read once: `true`/`1`
-/// arms the dense GDN chunk-scan route for admitted MoE LA layers,
-/// `false`/`0` is the kill switch. Unset (`None`) follows
-/// `prefill_route_capabilities` qualification of the running architecture.
-fn gdn_moe_chunk_scan_explicit() -> Option<bool> {
-    static EXPLICIT: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_typed_bool("HIPFIRE_GDN_MOE_CHUNK_SCAN")
-    });
-    *EXPLICIT
-}
-
-/// Pure resolution of the MoE chunk-scan flag: an explicit value wins on any
-/// architecture, unset follows the architecture's qualification.
-fn gdn_moe_chunk_scan_resolve(explicit: Option<bool>, qualified: bool) -> bool {
-    explicit.unwrap_or(qualified)
-}
-
-/// Whether the MoE chunk scan is on for `arch`: the explicit
-/// `HIPFIRE_GDN_MOE_CHUNK_SCAN` value, else qualification. Admission is
-/// [`GdnMoeChunkScanInputs::admitted`].
-fn gdn_moe_chunk_scan_on(arch: &str) -> bool {
-    gdn_moe_chunk_scan_resolve(
-        gdn_moe_chunk_scan_explicit(),
-        prefill_route_capabilities::qualified(arch, PrefillRoute::GdnMoeChunkScan),
-    )
-}
-
 /// Layer-independent, row-independent inputs of the MoE GDN chunk-scan admission. The outer
 /// call's rows, tape and intent are never inputs (CHUNK-CANONICAL-DESIGN §1.1).
 #[derive(Clone, Copy)]
 struct GdnMoeChunkScanInputs {
-    /// Resolved `HIPFIRE_GDN_MOE_CHUNK_SCAN` ([`gdn_moe_chunk_scan_on`]).
+    /// Resolved `HIPFIRE_GDN_MOE_CHUNK_SCAN` (`FeatureFlags::gdn_moe_chunk_scan`).
     enabled: bool,
     /// Chunk-scan capability: the global flag on exact gfx1201, outside FP8
     /// verify, HIP-graph capture and Redline recording.
@@ -6015,19 +6258,59 @@ fn gdn_q8_state_complete(dn_state: &DeltaNetState) -> bool {
         && dn_state.s_matrices.len() == dn_state.s_ef_residual.len()
 }
 
+/// Projection facts of the dense chunk-scan admission: the arch, each all-dense-layers dtype
+/// predicate and the projection-route flags. Pure so the dtype/arch truth table is testable.
+#[derive(Clone, Copy)]
+struct GdnDenseScanDtypeInputs<'a> {
+    caps: &'a rdna_compute::arch_caps::ArchCaps,
+    /// [`mq3_wide_route`].
+    mq3_wide: bool,
+    /// Every dense layer's projections are MQ4G256V2.
+    all_mq4v2: bool,
+    /// Every dense layer's projections are MQ4G256V2Lloyd.
+    all_lloyd: bool,
+    /// `gpu.flags.iu4_prefill_enabled()`.
+    iu4_prefill: bool,
+    /// `gpu.flags.gfx12_mq4v2_fp8_qkvza`.
+    mq4v2_fp8_qkvza: bool,
+}
+
+impl GdnDenseScanDtypeInputs<'_> {
+    /// The qkvza dtype the dense scan reads, or `None` when no admitted qkvza producer
+    /// exists. Each dtype must have its own admitted producer; the A4/A8 flags cannot enable
+    /// a qt44 scan when the MQ4 projection route is off. Symmetric MQ3V2 admits the dense
+    /// scan on exact gfx1100/gfx1201 only (`mq3_gdn_scan_arch_admitted`): gfx1151 keeps the
+    /// sequential GDN stream so A4 does not regress decode (#1228). gfx1201 admits both
+    /// MQ4V2 projection routes (iu4-direct, or the FP8-WMMA qkvza `IU4=0` arm). Lloyd (qt52)
+    /// is admitted on exact gfx1100/gfx1151, where its qkvza producer is the MMQ-LUT route;
+    /// mixed files (not every dense layer Lloyd) stay sequential.
+    fn qkvza_dtype(self) -> Option<DType> {
+        if self.mq3_wide && mq3_gdn_scan_arch_admitted(self.caps) {
+            Some(DType::MQ3G256V2)
+        } else if self.all_mq4v2
+            && (self.iu4_prefill || (self.caps.is_gfx1201() && self.mq4v2_fp8_qkvza))
+        {
+            Some(DType::MQ4G256V2)
+        } else if self.all_lloyd && (self.caps.is_gfx1100() || self.caps.is_gfx1151()) {
+            Some(DType::MQ4G256V2Lloyd)
+        } else {
+            None
+        }
+    }
+}
+
 /// Row-independent chunk-scan admission of the dense route: device, geometry, projection
 /// dtypes/route and Q8 state. Evaluated once per prefix when the plan is resolved. The KV
 /// tier is not an input: the scan never reads KV, and an adaptive-KV tier change must never
-/// change the numerical recipe of a running prefix.
+/// change the numerical recipe of a running prefix. Returns the admitted qkvza dtype
+/// ([`GdnDenseScanDtypeInputs::qkvza_dtype`]), `None` when the dense scan is refused.
 fn gdn_dense_scan_static_admitted(
     gpu: &Gpu,
     weights: &Qwen35Weights,
     config: &Qwen35Config,
     dn_state: &DeltaNetState,
-) -> bool {
-    let mq3_scan = mq3_wide_route(gpu, weights);
-    let mq4_scan = dense_layers_are_all_mq4v2(weights);
-    gpu.flags.gfx12_gdn_chunk_scan
+) -> Option<DType> {
+    let admitted = gpu.flags.gfx12_gdn_chunk_scan
         && !gpu.fp8_verify_scope
         && matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201")
         && config.num_experts == 0
@@ -6036,16 +6319,21 @@ fn gdn_dense_scan_static_admitted(
         && config.linear_key_head_dim == 128
         && config.linear_value_head_dim == 128
         && config.conv_kernel_dim == 4
-        // Each dtype must have its own admitted qkvza producer; the A4/A8 flags cannot
-        // enable a qt44 scan when the MQ4 projection route is off. gfx1201 admits both
-        // MQ4V2 projection routes (iu4-direct, or the FP8-WMMA qkvza `IU4=0` arm).
-        && (mq3_scan
-            || (mq4_scan
-                && (gpu.flags.iu4_prefill_enabled()
-                    || (gpu.arch == "gfx1201" && gpu.flags.gfx12_mq4v2_fp8_qkvza))))
         && gdn_q8_state_complete(dn_state)
         && !gpu.graphs.capture_mode
-        && !gpu.replay.is_recording()
+        && !gpu.replay.is_recording();
+    if !admitted {
+        return None;
+    }
+    GdnDenseScanDtypeInputs {
+        caps: &gpu.arch_caps,
+        mq3_wide: mq3_wide_route(gpu, weights),
+        all_mq4v2: dense_layers_are_all_mq4v2(weights),
+        all_lloyd: dense_layers_have_projection_dtype(weights, DType::MQ4G256V2Lloyd),
+        iu4_prefill: gpu.flags.iu4_prefill_enabled(),
+        mq4v2_fp8_qkvza: gpu.flags.gfx12_mq4v2_fp8_qkvza,
+    }
+    .qkvza_dtype()
 }
 
 /// Resolve the canonical prefill plan of every LA layer from static facts: device, weight
@@ -6070,9 +6358,8 @@ pub(crate) fn resolve_gdn_stream_plans(
     } else {
         GdnStateQuant::Q8Ef
     };
-    let dense_static = gdn_dense_scan_static_admitted(gpu, weights, config, dn_state);
     let moe_common = GdnMoeChunkScanInputs {
-        enabled: gdn_moe_chunk_scan_on(&gpu.arch),
+        enabled: gpu.flags.gdn_moe_chunk_scan,
         capable: gpu.flags.gfx12_gdn_chunk_scan
             && gpu.arch_caps.is_gfx1201()
             && !gpu.fp8_verify_scope
@@ -6088,11 +6375,7 @@ pub(crate) fn resolve_gdn_stream_plans(
         q8_state: gdn_q8_state_complete(dn_state),
     }
     .admitted();
-    let qkvza_dense = if mq3_wide_route(gpu, weights) {
-        DType::MQ3G256V2
-    } else {
-        DType::MQ4G256V2
-    };
+    let dense_qkvza = gdn_dense_scan_static_admitted(gpu, weights, config, dn_state);
     let proj = |w: &llama::WeightTensor| GdnProjDesc {
         dtype: w.gpu_dtype,
         m: w.m,
@@ -6130,7 +6413,9 @@ pub(crate) fn resolve_gdn_stream_plans(
                     z_folded,
                     moe: false,
                     state,
-                    scan64_admitted: dense_static && dtypes == [qkvza_dense; 4] && ef_slot,
+                    scan64_admitted: dense_qkvza == Some(dtypes[0])
+                        && dtypes.iter().all(|&d| d == dtypes[0])
+                        && ef_slot,
                 }
             }
             LayerWeights::DeltaNetMoe(l) => {
@@ -6682,14 +6967,10 @@ fn fa_pair_env_admitted(
             if tier_inputs.q8_windowed {
                 return false;
             }
-            let flash_optin = match hipfire_config::developer_var("HIPFIRE_FLASH_PREFILL")
-                .ok()
-                .as_deref()
-            {
-                Some("0") | Some("off") | Some("false") => false,
-                Some("1") | Some("on") | Some("true") => true,
-                _ => gpu.arch.starts_with("gfx11"),
-            };
+            let flash_optin = gpu
+                .flags
+                .flash_prefill
+                .unwrap_or(gpu.arch.starts_with("gfx11"));
             if !flash_optin {
                 return false;
             }
@@ -7477,6 +7758,311 @@ fn forward_prefill_chunk_pair_body(
     Ok(())
 }
 
+/// qwen3.8-27b co-processor pair: two consecutive chunks (banks A = 0, B = 1) of one request
+/// run layer-major on [`hipfire_runtime::coproc::pair_schedule`]. `Prepare(l, b)` lands any
+/// owed residual fold, runs the layer's RMSNorm + rotation (+ AWQ) to F16 and hands the bank to
+/// the trunk (pack + kick, or the `emulate` twin GEMM); `Run(l, b)` consumes the projections
+/// into the bank's `dn_*` / `fa_*` scratch and runs the mixer core, out-projection and FFN with
+/// the native in-projection skipped. Bank A precedes bank B on every layer, so recurrent state,
+/// KV and logits see the rows in sequential order. Callers hold the envelope: ordinary
+/// sequential prefill, dense batched GDN/FA layers, no tape / tree / side output; a hidden ring
+/// (an eager DFlash prompt seed) takes bank A's rows at `head` and bank B's right after, the
+/// caller then advances it by both banks.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn forward_prefill_npu_pair(
+    gpu: &mut Gpu,
+    weights: &Qwen35Weights,
+    config: &Qwen35Config,
+    tokens: [&[u32]; 2],
+    start: usize,
+    kv_cache: &mut llama::KvCache,
+    dn_state: &mut DeltaNetState,
+    s: &Qwen35Scratch,
+    pbs: [&PrefillBatchScratch; 2],
+    npu: &crate::npu_trunk::NpuTrunk,
+    ring: Option<&HiddenStateRingBuffer>,
+    needs_last_token_logits: bool,
+) -> HipResult<()> {
+    use hipfire_runtime::coproc::{pair_schedule, PairOp};
+    let rows = [tokens[0].len(), tokens[1].len()];
+    let starts = [start, start + rows[0]];
+    kv_cache.require_mapped_capacity(checked_kv_end(
+        start,
+        rows[0] + rows[1],
+        "forward_prefill_npu_pair",
+    )?)?;
+    let dim = config.dim;
+    let k_dim = config.linear_num_key_heads * config.linear_key_head_dim;
+    let v_dim = config.linear_num_value_heads * config.linear_value_head_dim;
+    let n_v_heads = config.linear_num_value_heads;
+    let hd = config.linear_key_head_dim;
+    let dim_row_bytes = dim * 4;
+    let q8_wmma_arch = q8_prefill_wmma_enabled(gpu);
+    let math = verify_dense_math(gpu);
+    let dims = hybrid_dims(config);
+    let flash = flash_scratch(s);
+    let commit = rows.map(|n| widened_commit_stride(true, n));
+    let multirow = [0, 1].map(|b| {
+        q8_multirow_attn_admitted(
+            gpu.arch_caps.arch(),
+            kv_cache.quant_q8,
+            config.head_dim,
+            rows[b],
+            starts[b] + rows[b],
+            fa_pertoken_min_ctx(gpu.arch_caps.arch()),
+            false,
+            false,
+            gpu.graphs.capture_mode,
+            gpu.replay.is_recording(),
+            gfx1100_split_verify_admitted(
+                gpu,
+                config,
+                kv_cache.quant_q8 && matches!(kv_cache.v_mode, llama::VMode::Q8),
+                kv_cache.uses_vmm_backend(),
+                rows[b],
+                starts[b] + rows[b],
+                s.flash_partials.numel(),
+            ),
+        )
+    });
+    let ctx = rows.map(|n| {
+        DispatchCtx::new(gpu)
+            .with_workload(prefill_dispatch_workload(false, false))
+            .with_batch_size(n)
+    });
+    // Recurrent-state / KV slot of every layer (both banks share them).
+    let mut slot = Vec::with_capacity(config.n_layers);
+    let (mut delta, mut kv) = (0usize, 0usize);
+    for t in &config.layer_types {
+        match t {
+            LayerType::LinearAttention => {
+                slot.push(delta);
+                delta += 1;
+            }
+            LayerType::FullAttention => {
+                slot.push(kv);
+                kv += 1;
+            }
+        }
+    }
+    let init = |gpu: &mut Gpu, b: usize| -> HipResult<()> {
+        batch_chunk_embed_tokens(
+            gpu,
+            weights,
+            tokens[b],
+            s,
+            pbs[b],
+            rows[b],
+            dim,
+            dim_row_bytes,
+            true,
+            false,
+            false,
+            None,
+            None,
+        )?;
+        batch_chunk_upload_positions(
+            gpu,
+            pbs[b],
+            BatchSemantics::Sequential,
+            starts[b],
+            rows[b],
+            false,
+        )
+    };
+    // One ordinary-prefill forward of absolute start `start` on the GDN stream: both banks append
+    // to each layer in order, and the cursors publish only after the whole pair succeeded.
+    let plain = ordinary_prefill_forward(
+        gpu,
+        ring,
+        None,
+        true,
+        false,
+        DflashFusionCtx::Off,
+        false,
+        false,
+        false,
+        false,
+    );
+    with_gdn_forward(gpu, dn_state, plain, start, |gpu, dn_state, route| {
+        init(gpu, 0)?;
+        let mut seq = [None, None];
+        let mut last = None;
+        for op in pair_schedule(config.n_layers) {
+            match op {
+                PairOp::Init { bank } => init(gpu, bank)?,
+                PairOp::Prepare { layer, bank } => {
+                    let (norm, next) = match &weights.layers[layer] {
+                        LayerWeights::DeltaNet(l) => (&l.attn_norm, l.wqkv.dispatch_ref()),
+                        LayerWeights::FullAttn(l) => (&l.attn_norm, l.wq.dispatch_ref()),
+                        _ => return Err(HipError::new(0, "npu pair: layer is not dense GDN/FA")),
+                    };
+                    gpu.flush_residual_fold()?;
+                    // The F16 producer of this norm is not built on gfx1151 and lean scratch has no F16
+                    // plane: F32 norm + AWQ + FWHT here, the trunk casts into its own F16 input.
+                    hipfire_dispatch::pipeline::batched::fused_rmsnorm_rotate_mq_batched_for(
+                        gpu,
+                        &pbs[bank].x_batch,
+                        norm,
+                        &next,
+                        &pbs[bank].x_rot_batch,
+                        dim,
+                        config.norm_eps,
+                        rows[bank],
+                    )?;
+                    seq[bank] = npu.prepare(gpu, layer, bank, pbs[bank], rows[bank])?;
+                }
+                PairOp::Run { layer, bank } => {
+                    let n = rows[bank];
+                    npu.consume(gpu, layer, bank, seq[bank], pbs[bank], n)?;
+                    last = seq[bank].take().or(last);
+                    let view = pbs[bank].view();
+                    let projected = hipfire_dispatch::pipeline::batched::BatchScratch {
+                        in_projected: true,
+                        ..view
+                    };
+                    // Each bank appends at its own absolute start; both share the forward's
+                    // candidate cursors, so bank B continues from bank A's.
+                    let bank_route = match route {
+                        GdnPrefillRoute::Stream(call) => GdnPrefillRoute::Stream(GdnStreamCall {
+                            start_pos: starts[bank] as u64,
+                            ..call
+                        }),
+                        legacy => legacy,
+                    };
+                    match &weights.layers[layer] {
+                        LayerWeights::DeltaNet(l) => {
+                            batch_chunk_delta_net_attn(
+                                gpu,
+                                &l.mixer_view(),
+                                &dims,
+                                &projected,
+                                &deltanet_state_view(dn_state),
+                                n,
+                                dim,
+                                k_dim,
+                                v_dim,
+                                n_v_heads,
+                                hd,
+                                BatchSemantics::Sequential,
+                                None,
+                                0,
+                                slot[layer],
+                                q8_wmma_arch,
+                                q8_wmma_arch,
+                                BatchEpilogue::Residual,
+                                DflashFusionCtx::Off,
+                                bank_route,
+                            )?;
+                            l.ffn_rows(
+                                gpu,
+                                config.norm_eps,
+                                &view,
+                                n,
+                                dim,
+                                q8_wmma_arch,
+                                q8_wmma_arch,
+                                MlpOutput::Residual,
+                                DflashFusionCtx::Off,
+                                math,
+                            )?;
+                        }
+                        LayerWeights::FullAttn(l) => {
+                            batch_chunk_full_attn_attn(
+                                gpu,
+                                multirow[bank],
+                                &l.mixer_view(),
+                                &dims,
+                                &projected,
+                                &flash,
+                                &kv_view(kv_cache),
+                                n,
+                                dim,
+                                starts[bank],
+                                starts[bank] + n,
+                                &ctx[bank],
+                                BatchSemantics::Sequential,
+                                q8_wmma_arch,
+                                q8_wmma_arch,
+                                slot[layer],
+                                layer,
+                                BatchEpilogue::Residual,
+                                DflashFusionCtx::Off,
+                                commit[bank],
+                                None,
+                            )?;
+                            l.ffn_rows(
+                                gpu,
+                                config.norm_eps,
+                                &view,
+                                n,
+                                dim,
+                                q8_wmma_arch,
+                                q8_wmma_arch,
+                                MlpOutput::Residual,
+                                DflashFusionCtx::Off,
+                                math,
+                            )?;
+                        }
+                        _ => unreachable!("checked at Prepare"),
+                    }
+                    if let Some(rb) = ring {
+                        if let Some(slot) = rb.extract_slot(layer) {
+                            rb.write_rows_at(
+                                gpu,
+                                slot,
+                                starts[bank] - start,
+                                &pbs[bank].x_batch,
+                                n,
+                            )?;
+                        }
+                    }
+                    dump_hidden_localize(
+                        gpu,
+                        &pbs[bank].x_batch,
+                        n,
+                        starts[bank],
+                        dim,
+                        layer,
+                        "batched",
+                    );
+                    // Bank B has not touched this layer yet: its recurrent state and stream carry are
+                    // the bank-boundary state, the snapshot an unpaired prefill takes between its
+                    // chunks; its cursor is bank A's still-unpublished candidate.
+                    if bank == 0 && matches!(config.layer_types[layer], LayerType::LinearAttention)
+                    {
+                        let candidate = match &route {
+                            GdnPrefillRoute::Stream(call) => call.candidates.borrow()[slot[layer]],
+                            GdnPrefillRoute::Legacy => None,
+                        };
+                        let meta = candidate
+                            .or_else(|| dn_state.stream.lane_meta(slot[layer], 0).copied())
+                            .ok_or_else(|| HipError::new(0, "npu pair: no GDN stream cursor"))?;
+                        npu.stage_layer(gpu, dn_state, slot[layer], meta)?;
+                    }
+                }
+            }
+        }
+        npu.finish(last)?;
+        npu.set_cut(starts[1]);
+        batch_chunk_final_logits(
+            gpu,
+            weights,
+            config,
+            s,
+            pbs[1],
+            rows[1],
+            dim,
+            dim_row_bytes,
+            None,
+            needs_last_token_logits,
+            true,
+            &ctx[1],
+        )
+    })
+}
+
 /// Every full-attention layer takes the batched FA route (KV tier with
 /// batched keys + batch-admissible layer weights); else the per-token FA
 /// fallback runs. Shared by the chunk body and the VL route check.
@@ -8204,46 +8790,6 @@ mod tests {
         }
     }
 
-    /// `HIPFIRE_GDN_MOE_CHUNK_SCAN` resolution: an explicit `1`/`0` wins on any
-    /// architecture; unset follows qualification.
-    #[test]
-    fn gdn_moe_chunk_scan_flag_resolution_truth_table() {
-        for qualified in [false, true] {
-            assert!(gdn_moe_chunk_scan_resolve(Some(true), qualified));
-            assert!(!gdn_moe_chunk_scan_resolve(Some(false), qualified));
-            assert_eq!(gdn_moe_chunk_scan_resolve(None, qualified), qualified);
-        }
-    }
-    /// The resolver over the real capability table: for every architecture and
-    /// explicit value, `gdn_moe_chunk_scan_resolve` fed the actual
-    /// `qualified(arch, GdnMoeChunkScan)` equals `prefill_route_capabilities::enabled`.
-    /// An explicit `1`/`0` wins on every architecture; unset follows `qualified`
-    /// (so this stays valid whichever architectures the table qualifies).
-    #[test]
-    fn gdn_moe_chunk_scan_flag_follows_the_capability_table_per_arch() {
-        for arch in ["gfx1201", "gfx1100", "gfx1151", "gfx1030"] {
-            let qualified =
-                prefill_route_capabilities::qualified(arch, PrefillRoute::GdnMoeChunkScan);
-            for explicit in [None, Some(true), Some(false)] {
-                let resolved = gdn_moe_chunk_scan_resolve(explicit, qualified);
-                assert_eq!(
-                    resolved,
-                    prefill_route_capabilities::enabled(
-                        explicit,
-                        arch,
-                        PrefillRoute::GdnMoeChunkScan
-                    ),
-                    "arch={arch} explicit={explicit:?}"
-                );
-                assert_eq!(
-                    resolved,
-                    explicit.unwrap_or(qualified),
-                    "arch={arch} explicit={explicit:?}"
-                );
-            }
-        }
-    }
-
     /// `HIPFIRE_GDN_MOE_CHUNK_SCAN` admission: the flag, the chunk-scan
     /// capability, head geometry and a complete Q8 state must all hold. The outer
     /// call's rows, tape and intent are not inputs.
@@ -8262,6 +8808,194 @@ mod tests {
         }
     }
 
+    /// Dense scan qkvza dtype: an all-Lloyd file is admitted on gfx1100/gfx1151 only, a
+    /// mixed file is refused, symmetric MQ3V2 admits Scan64 on exact gfx1100/gfx1201 only
+    /// (gfx1151 stays sequential so A4 does not regress decode, #1228), and MQ4V2 keeps
+    /// beta's table.
+    #[test]
+    fn gdn_dense_scan_dtype_truth_table() {
+        for arch in ["gfx1100", "gfx1151", "gfx1201", "gfx1200", "gfx942"] {
+            let caps = rdna_compute::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            );
+            for mask in 0u8..32 {
+                let bit = |i: u8| mask & (1 << i) != 0;
+                let inputs = GdnDenseScanDtypeInputs {
+                    caps: &caps,
+                    mq3_wide: bit(0),
+                    all_mq4v2: bit(1),
+                    all_lloyd: bit(2),
+                    iu4_prefill: bit(3),
+                    mq4v2_fp8_qkvza: bit(4),
+                };
+                let want = if inputs.mq3_wide && matches!(arch, "gfx1100" | "gfx1201") {
+                    Some(DType::MQ3G256V2)
+                } else if inputs.all_mq4v2
+                    && (inputs.iu4_prefill || (arch == "gfx1201" && inputs.mq4v2_fp8_qkvza))
+                {
+                    Some(DType::MQ4G256V2)
+                } else if inputs.all_lloyd && (arch == "gfx1100" || arch == "gfx1151") {
+                    Some(DType::MQ4G256V2Lloyd)
+                } else {
+                    None
+                };
+                assert_eq!(inputs.qkvza_dtype(), want, "arch={arch} mask={mask:05b}");
+            }
+            // A mixed file (neither predicate holds) never admits, whatever the flags.
+            let mixed = GdnDenseScanDtypeInputs {
+                caps: &caps,
+                mq3_wide: false,
+                all_mq4v2: false,
+                all_lloyd: false,
+                iu4_prefill: true,
+                mq4v2_fp8_qkvza: true,
+            };
+            assert_eq!(mixed.qkvza_dtype(), None, "arch={arch}");
+            // Symmetric MQ3V2: admitted on exact gfx1100/gfx1201 only; gfx1151 stays sequential.
+            let mq3 = GdnDenseScanDtypeInputs {
+                mq3_wide: true,
+                ..mixed
+            };
+            let mq3_want = matches!(arch, "gfx1100" | "gfx1201").then_some(DType::MQ3G256V2);
+            assert_eq!(mq3.qkvza_dtype(), mq3_want, "arch={arch}");
+            // All-Lloyd: admitted exactly on gfx1100/gfx1151; gfx1201 stays sequential.
+            let lloyd = GdnDenseScanDtypeInputs {
+                all_lloyd: true,
+                ..mixed
+            };
+            let lloyd_want = matches!(arch, "gfx1100" | "gfx1151").then_some(DType::MQ4G256V2Lloyd);
+            assert_eq!(lloyd.qkvza_dtype(), lloyd_want, "arch={arch}");
+        }
+    }
+
+    /// gfx1151 symmetric MQ3V2 skips widened admission (and keeps any implicit
+    /// cached PBS) for calls that fit a single legacy chunk (<= 256 rows) while
+    /// a widened chunk request (> 512) is active, and still widens longer calls
+    /// (> 256). Explicit sub-512 chunk requests, explicit ceilings above 512,
+    /// other arches, and non-MQ3 models keep the existing rule.
+    #[test]
+    fn gfx1151_mq3_short_calls_keep_physical_pbs_while_wide_calls_widen() {
+        let caps_for = |arch: &str| {
+            rdna_compute::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            )
+        };
+        let halo = caps_for("gfx1151");
+        assert!(!dense_widened_omits_physical_pbs(
+            &halo,
+            true,
+            0,
+            256,
+            8192,
+            Some(512)
+        ));
+        for n in [1, 44, 127, 128, 256] {
+            assert!(
+                gfx1151_mq3_short_call_skips_widen(&halo, true, n, 256, 8192),
+                "gfx1151 mq3 short n={n} must skip widened admission"
+            );
+            assert!(
+                !dense_widened_omits_physical_pbs(&halo, true, n, 256, 8192, Some(512)),
+                "gfx1151 mq3 short n={n} must keep cached physical PBS"
+            );
+        }
+        // Exact boundary: n == physical keeps cached physical PBS.
+        assert!(!dense_widened_omits_physical_pbs(
+            &halo,
+            true,
+            256,
+            256,
+            8192,
+            Some(256)
+        ));
+        for n in [257, 512, 1023, 4096, 8192] {
+            assert!(
+                !gfx1151_mq3_short_call_skips_widen(&halo, true, n, 256, 8192),
+                "gfx1151 mq3 wide n={n} must enter widened admission"
+            );
+            assert!(
+                dense_widened_omits_physical_pbs(&halo, true, n, 256, 8192, Some(512)),
+                "gfx1151 mq3 wide n={n} must omit cached physical PBS to widen"
+            );
+        }
+        // Explicit chunk_rows_requested <= 512 (e.g. HIPFIRE_PREFILL_CHUNK_ROWS=64 or 512)
+        // must not skip into max_batch; > 512 (513, 8192) still skips on short calls.
+        for req in [64, 256, 512] {
+            assert!(
+                !gfx1151_mq3_short_call_skips_widen(&halo, true, 127, 256, req),
+                "chunk_rows_requested={req} must fall through to chunk-limit planner"
+            );
+            assert!(
+                dense_widened_omits_physical_pbs(&halo, true, 127, 256, req, Some(512)),
+                "chunk_rows_requested={req} must not override physical PBS rule"
+            );
+        }
+        assert!(gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 127, 256, 513
+        ));
+        // Exact boundary on legacy_max_batch <= WIDENED_COMMIT_ROWS (512 vs 513).
+        assert!(gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 256, 512, 8192
+        ));
+        assert!(gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 512, 512, 8192
+        ));
+        assert!(!gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 256, 513, 8192
+        ));
+        assert!(!gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 256, 1024, 8192
+        ));
+        // Without a cached physical PBS (reuse off) or when n exceeds it, wrapper leaves it to inner.
+        assert!(dense_widened_omits_physical_pbs(
+            &halo, true, 44, 256, 8192, None
+        ));
+        assert!(dense_widened_omits_physical_pbs(
+            &halo,
+            true,
+            256,
+            256,
+            8192,
+            Some(128)
+        ));
+        // Non-MQ3 models on gfx1151 and other arches keep existing behavior.
+        assert!(!gfx1151_mq3_short_call_skips_widen(
+            &halo, false, 44, 512, 8192
+        ));
+        assert!(dense_widened_omits_physical_pbs(
+            &halo,
+            false,
+            44,
+            512,
+            8192,
+            Some(512)
+        ));
+        for arch in ["gfx1100", "gfx1201", "gfx1200"] {
+            let caps = caps_for(arch);
+            assert!(!gfx1151_mq3_short_call_skips_widen(
+                &caps, true, 44, 256, 8192
+            ));
+            assert!(dense_widened_omits_physical_pbs(
+                &caps,
+                true,
+                44,
+                256,
+                8192,
+                Some(512)
+            ));
+            assert!(!dense_widened_omits_physical_pbs(
+                &caps,
+                true,
+                0,
+                256,
+                8192,
+                Some(512)
+            ));
+        }
+    }
+
     /// End to end over the pure pieces: flag unset / `1` / `0` x qualified /
     /// unqualified architecture x 32 / 48 / 64 value heads. A 64-value-head
     /// model never admits.
@@ -8271,7 +9005,7 @@ mod tests {
             for qualified in [false, true] {
                 for value_heads in [32usize, 48, 64] {
                     let admitted = GdnMoeChunkScanInputs {
-                        enabled: gdn_moe_chunk_scan_resolve(explicit, qualified),
+                        enabled: explicit.unwrap_or(qualified),
                         capable: true,
                         geometry: gdn_chunk_head_geometry_supported(16, value_heads, 128, 128, 4),
                         q8_state: true,
@@ -8317,6 +9051,47 @@ mod tests {
             [DType::Q8_0; 4],
             true
         ));
+    }
+
+    #[test]
+    fn widened_pbs_reuses_the_rung_and_short_tails_but_releases_a_downgrade() {
+        for lean in [false, true] {
+            for rows in [1024, 2048, 4096, 8192] {
+                for needed in [2, 134, rows / 2, rows] {
+                    assert!(widened_pbs_rows_reusable(
+                        "gfx1100",
+                        (rows, lean),
+                        (needed, lean),
+                        rows,
+                    ));
+                }
+                assert!(!widened_pbs_rows_reusable(
+                    "gfx1100",
+                    (rows, lean),
+                    (rows / 2, lean),
+                    rows / 2,
+                ));
+                assert!(!widened_pbs_rows_reusable(
+                    "gfx1100",
+                    (rows, lean),
+                    (rows, !lean),
+                    rows,
+                ));
+                assert!(!widened_pbs_rows_reusable(
+                    "gfx1100",
+                    (rows, lean),
+                    (rows * 2, lean),
+                    rows * 2,
+                ));
+                // gfx1201's existing larger-owner policy stays unchanged.
+                assert!(widened_pbs_rows_reusable(
+                    "gfx1201",
+                    (rows, lean),
+                    (rows / 2, lean),
+                    rows / 2,
+                ));
+            }
+        }
     }
 
     #[test]
@@ -8388,8 +9163,9 @@ mod tests {
 
     const BATCHABLE_ARCHS: &[&str] = &[
         "gfx900", "gfx906", "gfx908", "gfx940", "gfx941", "gfx942", "gfx1010", "gfx1011",
-        "gfx1012", "gfx1013", "gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102",
-        "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201",
+        "gfx1012", "gfx1013", "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035",
+        "gfx1036", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152",
+        "gfx1200", "gfx1201",
     ];
 
     const WMMA_ARCHS: &[&str] = &[
@@ -8398,7 +9174,8 @@ mod tests {
     ];
 
     const GFX10_SCALAR_ARCHS: &[&str] = &[
-        "gfx1010", "gfx1011", "gfx1012", "gfx1013", "gfx1030", "gfx1031", "gfx1032",
+        "gfx1010", "gfx1011", "gfx1012", "gfx1013", "gfx1030", "gfx1031", "gfx1032", "gfx1033",
+        "gfx1034", "gfx1035", "gfx1036",
     ];
 
     const NO_WMMA_ARCHS: &[&str] = &["gfx900", "gfx906", "gfx908", "gfx940", "gfx941", "gfx942"];
@@ -9481,19 +10258,19 @@ mod tests {
         // fast-path): every WMMA arch — all gfx11 (RDNA3/3.5, incl. gfx1100 and
         // gfx1151) and all gfx12 (RDNA4) — default-admits MQ6 batched prefill.
         // Non-WMMA archs (gfx942 CDNA, gfx1030 RDNA2) stay default-off.
-        assert!(mq6_batched_admit_enabled_from_env(None, "gfx1201"));
-        assert!(mq6_batched_admit_enabled_from_env(None, "gfx1200"));
-        assert!(mq6_batched_admit_enabled_from_env(None, "gfx1151"));
+        assert!(mq6_batched_admit_enabled(None, "gfx1201"));
+        assert!(mq6_batched_admit_enabled(None, "gfx1200"));
+        assert!(mq6_batched_admit_enabled(None, "gfx1151"));
         // gfx1100 is now ADMITTED by default (the gfx11 widen), where master
         // had it default-off pending channel testing.
-        assert!(mq6_batched_admit_enabled_from_env(None, "gfx1100"));
-        assert!(!mq6_batched_admit_enabled_from_env(None, "gfx942"));
-        assert!(!mq6_batched_admit_enabled_from_env(None, "gfx1030"));
+        assert!(mq6_batched_admit_enabled(None, "gfx1100"));
+        assert!(!mq6_batched_admit_enabled(None, "gfx942"));
+        assert!(!mq6_batched_admit_enabled(None, "gfx1030"));
         // Explicit env overrides still win on every arch.
-        assert!(mq6_batched_admit_enabled_from_env(Some("1"), "gfx1151"));
-        assert!(mq6_batched_admit_enabled_from_env(Some("1"), "gfx1100"));
-        assert!(!mq6_batched_admit_enabled_from_env(Some("0"), "gfx1201"));
-        assert!(!mq6_batched_admit_enabled_from_env(Some("0"), "gfx1100"));
+        assert!(mq6_batched_admit_enabled(Some(true), "gfx1151"));
+        assert!(mq6_batched_admit_enabled(Some(true), "gfx1100"));
+        assert!(!mq6_batched_admit_enabled(Some(false), "gfx1201"));
+        assert!(!mq6_batched_admit_enabled(Some(false), "gfx1100"));
     }
 
     #[test]
@@ -9563,6 +10340,32 @@ mod tests {
     fn prefill_chunk_plan_refuses_unpartitionable_minimum_batch() {
         assert_eq!(next_prefill_chunk_len(3, 2), None);
     }
+    #[test]
+    fn gfx1100_ragged_widened_chunk_splits_at_4096() {
+        let cap = widened_partial_chunk_cap("gfx1100", true);
+        assert_eq!(cap, Some(4096));
+        assert_eq!(widened_partial_chunk_cap("gfx1201", true), None);
+        assert_eq!(widened_partial_chunk_cap("gfx1100", false), None);
+        fn schedule(mut remaining: usize, ceiling: usize, cap: Option<usize>) -> Vec<usize> {
+            let mut out = Vec::new();
+            while remaining > 0 {
+                let plan = |c: usize| next_exact_prefill_chunk_len(remaining, c);
+                let chunk = plan(ceiling)
+                    .and_then(|chunk| capped_partial_chunk(chunk, ceiling, cap, plan))
+                    .unwrap();
+                out.push(chunk);
+                remaining -= chunk;
+            }
+            out
+        }
+        assert_eq!(schedule(5909, 8192, cap), vec![4096, 1813]);
+        assert_eq!(schedule(8192, 8192, cap), vec![8192]);
+        assert_eq!(schedule(16384, 8192, cap), vec![8192, 8192]);
+        assert_eq!(schedule(14101, 8192, cap), vec![8192, 4096, 1813]);
+        assert_eq!(schedule(2048, 8192, cap), vec![2048]);
+        assert_eq!(schedule(5909, 8192, None), vec![5909]);
+    }
+
     #[test]
     fn widened_direct_grouping_keeps_non_rung_tail_attached() {
         assert_eq!(next_exact_prefill_chunk_len(277, 4096), Some(277));
@@ -11009,7 +11812,7 @@ mod tests {
                 .any(|d| matches!(d, DType::MQ6G256 | DType::MQ6G256V2));
             batch_pbs_eligible &= hipfire_dispatch::families::moe::gated_moe_prefill_admissible(
                 &dtypes,
-                mq6_batched_admit_enabled_from_env(None, arch),
+                mq6_batched_admit_enabled(None, arch),
                 arch,
             );
             layers.push((
@@ -11220,9 +12023,6 @@ mod tests {
             && prefill_batch_scalar_eligible(
                 rows,
                 sc.arch,
-                hipfire_config::developer_var("HIPFIRE_MTP_VERIFY_DECOUPLE")
-                    .ok()
-                    .as_deref(),
                 sc.prefill_batched,
                 moe.config
                     .layer_types
@@ -12139,28 +12939,11 @@ mod tests {
             (WrapperOwner::Physical, None, false, false)
         );
         // The shared scalar gate: prefill_batched off denies (outside the verify-decouple window).
-        assert!(prefill_batch_scalar_eligible(
-            512, "gfx1201", None, true, true
-        ));
-        assert!(!prefill_batch_scalar_eligible(
-            512, "gfx1201", None, false, true
-        ));
-        assert!(!prefill_batch_scalar_eligible(
-            512,
-            "gfx1100",
-            Some("0"),
-            false,
-            true
-        ));
-        assert!(prefill_batch_scalar_eligible(
-            16, "gfx1100", None, false, true
-        ));
-        assert!(!prefill_batch_scalar_eligible(
-            1, "gfx1201", None, true, true
-        ));
-        assert!(!prefill_batch_scalar_eligible(
-            512, "gfx1201", None, true, false
-        ));
+        assert!(prefill_batch_scalar_eligible(512, "gfx1201", true, true));
+        assert!(!prefill_batch_scalar_eligible(512, "gfx1201", false, true));
+        assert!(prefill_batch_scalar_eligible(16, "gfx1100", false, true));
+        assert!(!prefill_batch_scalar_eligible(1, "gfx1201", true, true));
+        assert!(!prefill_batch_scalar_eligible(512, "gfx1201", true, false));
         // The shared ceiling resolver: the cap applies to the override too.
         assert_eq!(resolve_ordinary_max_batch(512, None, Some(256)), 256);
         assert_eq!(resolve_ordinary_max_batch(512, Some(4096), Some(256)), 256);
@@ -12385,13 +13168,12 @@ mod tests {
         let open = OrdinaryCallFacts::default();
         let phys = Some(512usize);
         let gate = |arch: &str,
-                    decouple: Option<&str>,
                     batched: bool,
                     n: usize,
                     call: &OrdinaryCallFacts,
                     physical: Option<usize>| {
             OrdinaryWrapperGate::new(n, call, physical, |rows| {
-                prefill_batch_scalar_eligible(rows, arch, decouple, batched, true)
+                prefill_batch_scalar_eligible(rows, arch, batched, true)
             })
         };
         let target = implicit_reuse_pbs_plan("gfx1100", Some(RESIDENT_MOE_CHUNK_ROWS), false);
@@ -12414,53 +13196,28 @@ mod tests {
         };
         // n = 1 falls to the per-token AR loop: closed, reuse on and off.
         for physical in [phys, None] {
-            assert_closed(&gate("gfx1100", None, true, 1, &open, physical), "n=1");
-            assert_closed(
-                &gate("gfx1201", None, true, 1, &open, physical),
-                "n=1 gfx1201",
-            );
+            assert_closed(&gate("gfx1100", true, 1, &open, physical), "n=1");
+            assert_closed(&gate("gfx1201", true, 1, &open, physical), "n=1 gfx1201");
         }
         // prefill_batched off: the verify-decouple window admits small n on
         // gfx11 (actual n allowed) but the 512-row seam is not: closed. Above
-        // the window both are closed. gfx1201 needs the env opt-in for the
-        // window and is still closed at the seam.
-        assert!(prefill_batch_scalar_eligible(
-            16, "gfx1100", None, false, true
-        ));
-        assert!(!prefill_batch_scalar_eligible(
-            512, "gfx1100", None, false, true
-        ));
+        // the window both are closed. gfx1201 is outside the window and is
+        // closed at the seam.
+        assert!(prefill_batch_scalar_eligible(16, "gfx1100", false, true));
+        assert!(!prefill_batch_scalar_eligible(512, "gfx1100", false, true));
         for physical in [phys, None] {
             for n in [2usize, 16, 32, 33, 40, 600] {
                 assert_closed(
-                    &gate("gfx1100", None, false, n, &open, physical),
+                    &gate("gfx1100", false, n, &open, physical),
                     "gfx1100 prefill_batched off",
                 );
             }
-            assert_closed(
-                &gate("gfx1201", None, false, 16, &open, physical),
-                "gfx1201 off",
-            );
-            assert!(prefill_batch_scalar_eligible(
-                16,
-                "gfx1201",
-                Some("1"),
-                false,
-                true
-            ));
-            assert_closed(
-                &gate("gfx1201", Some("1"), false, 16, &open, physical),
-                "gfx1201 decouple=1, off",
-            );
-            assert_closed(
-                &gate("gfx1100", Some("0"), false, 16, &open, physical),
-                "decouple=0, off",
-            );
+            assert_closed(&gate("gfx1201", false, 16, &open, physical), "gfx1201 off");
         }
         // Valid positive n opens the gate: the implicit cache is mapped and the
         // memory fit is queried; reuse off maps nothing.
         for n in [2usize, 3, 16, 33, 100, 4096, 8192] {
-            let g = gate("gfx1100", None, true, n, &open, phys);
+            let g = gate("gfx1100", true, n, &open, phys);
             assert!(
                 g.call_eligible && g.maps_kv() && g.needs_default_fit(false),
                 "n={n}"
@@ -12480,7 +13237,7 @@ mod tests {
                 "n={n}"
             );
             // A fit that was not asked for (needs_default_fit false) never promotes.
-            let off = gate("gfx1100", None, true, n, &open, None);
+            let off = gate("gfx1100", true, n, &open, None);
             assert!(off.call_eligible && !off.maps_kv() && !off.needs_default_fit(false));
             let p = off.plan("gfx1100", false, false, Some(target), true);
             assert_eq!(
@@ -12503,10 +13260,10 @@ mod tests {
         for flip in flips {
             let mut c = open;
             flip(&mut c);
-            assert_closed(&gate("gfx1100", None, true, 100, &c, phys), "call fact");
+            assert_closed(&gate("gfx1100", true, 100, &c, phys), "call fact");
         }
         // An empty call touches nothing at all.
-        let g = gate("gfx1100", None, true, 0, &open, phys);
+        let g = gate("gfx1100", true, 0, &open, phys);
         assert!(!g.call_eligible && !g.maps_kv());
         let p = g.plan("gfx1100", false, false, Some(target), true);
         assert_eq!(
@@ -12675,8 +13432,6 @@ mod tests {
         }
         // prefill_batched off at the verify-decouple boundary and above: the
         // actual n may be admitted (gfx11 window) while the 512 seam is not.
-        let decouple_env_unset =
-            hipfire_config::developer_var_os("HIPFIRE_MTP_VERIFY_DECOUPLE").is_none();
         for reuse in [false, true] {
             for existing in [None, Some(target)] {
                 for n in [2usize, 16, 32, 33, 40, 600] {
@@ -12684,13 +13439,11 @@ mod tests {
                     sc.prefill_batched = false;
                     sc.existing_virtual = existing;
                     assert!(!sc_batched_eligible(moe, &sc, WIDENED_COMMIT_ROWS));
-                    if decouple_env_unset {
-                        assert_eq!(
-                            sc_batched_eligible(moe, &sc, n),
-                            arch == "gfx1100" && n <= 32,
-                            "{name} {arch} n={n}: actual-n admission differs from the 512 probe"
-                        );
-                    }
+                    assert_eq!(
+                        sc_batched_eligible(moe, &sc, n),
+                        arch == "gfx1100" && n <= 32,
+                        "{name} {arch} n={n}: actual-n admission differs from the 512 probe"
+                    );
                     assert_denied(&sc, "prefill_batched off");
                     // The whole planner flow keeps the original incumbent plan.
                     let r = run(moe, &sc);

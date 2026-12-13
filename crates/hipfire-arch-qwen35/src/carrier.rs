@@ -50,24 +50,161 @@ pub struct Qwen35Bundle {
     /// lease without a release acknowledgement.
     pub weight_lease: Option<SharedWeightLease>,
 }
-/// Device bytes one draft file will take, estimated the way the loader's own
-/// admission estimates a weight file: file bytes + 1/8 for the expanded/AWQ
-/// tensors + 512 MiB of scratch. An over-estimate for a head that loads only its
-/// own layers, which is the safe direction — it can only make the trunk spill
-/// slightly more, never less. 0 for a path that does not exist.
-pub(crate) fn draft_file_reserve_bytes(path: &std::path::Path) -> u64 {
+/// Device bytes one MTP head file will take, estimated the way the loader's
+/// own admission once estimated a weight file: file bytes + 1/8 for the
+/// expanded/AWQ tensors + 512 MiB of scratch. An over-estimate for a head that
+/// loads only its own layers, which is the safe direction — it can only make
+/// the trunk spill slightly more, never less. 0 for a path that does not
+/// exist. (The DFlash draft is sized from its own header instead:
+/// [`dflash_device_reserve_bytes`].)
+pub(crate) fn mtp_head_file_reserve_bytes(path: &std::path::Path) -> u64 {
     let Ok(meta) = std::fs::metadata(path) else {
         return 0;
     };
-    reserve_for_bytes(meta.len())
+    mtp_head_reserve_for_bytes(meta.len())
 }
 
-/// The `draft_file_reserve_bytes` formula for a known byte count: file bytes +
-/// 1/8 for the expanded/AWQ tensors + 512 MiB of scratch. Split out so the
-/// bundled-trailer arm (which knows its section size without a file of its
-/// own) charges the same estimate as a sidecar file of the same size.
-fn reserve_for_bytes(file_bytes: u64) -> u64 {
+/// The parts of the post-weight card cap, measured after the weights load.
+#[derive(Clone, Copy, Debug)]
+struct CardCapParts {
+    /// Planned free VRAM after the weights.
+    free: usize,
+    /// Minimum prefill reservation.
+    minimum: usize,
+    /// Vision reserve.
+    reserve: usize,
+    /// Draft (DFlash / MTP head) device reserve.
+    draft_reserve: usize,
+    /// DeltaNet state and stream carry.
+    state: usize,
+    /// KV bytes per token.
+    stride: usize,
+    /// Flash-attention partials per token of capacity.
+    partials: usize,
+}
+
+/// What a legacy-KV load must also leave free. A VMM load re-measures after
+/// the full load and lowers its context to leave room for the owners a
+/// request creates lazily (the loader's `Qwen35LazyCharges`); a legacy cache
+/// is allocated whole at load and cannot shrink, so the carrier charges them
+/// up front: the DeltaNet checkpoint rings and, when the native-MTP
+/// speculator attaches, its request state and prompt-fill transient, part of
+/// which (the head's KV cache) grows per token. Zero for VMM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LegacyKvCharge {
+    fixed: usize,
+    per_token: usize,
+}
+
+impl CardCapParts {
+    /// The one card-cap expression both KV backends size against: free after
+    /// weights less every owner still to come, over the per-token cost.
+    fn card_cap(&self, legacy: LegacyKvCharge) -> usize {
+        self.free
+            .saturating_sub(self.minimum)
+            .saturating_sub(self.reserve)
+            .saturating_sub(128 << 20)
+            .saturating_sub(self.draft_reserve)
+            .saturating_sub(self.state)
+            .saturating_sub(legacy.fixed)
+            / (self.stride + self.partials + legacy.per_token)
+    }
+}
+
+/// [`LegacyKvCharge`] for this load, from the trunk config and the MTP head's
+/// metadata. The MTP charge mirrors the loader's (`mtp_request_bytes`), taking
+/// the batched prompt fill (the larger) since the head's dtypes are not known
+/// before it loads; its per-token part is the growth up to `model_ctx`.
+fn legacy_kv_charge(
+    trunk: &std::path::Path,
+    ctx: &LoadCtx,
+    config: &Qwen35Config,
+    model_ctx: usize,
+) -> Result<LegacyKvCharge, String> {
+    let snapshot = usize::try_from(crate::footprint::dn_snapshot_device_charge(config))
+        .map_err(|_| "DeltaNet snapshot sizing overflow".to_string())?;
+    // The MTP head attaches only when no DFlash draft takes the speculator
+    // slot (the loader's `build_speculator` order).
+    let mtp_head = if ctx.draft_path.is_none() && mtp_head_reserved(ctx.spec.mtp) {
+        match ctx.mtp_path.clone() {
+            Some(path) => Some((path, 0)),
+            None => match crate::mtp_head::detect_bundled_mtp_offset(trunk) {
+                Ok(Some(offset)) => Some((trunk.to_path_buf(), offset)),
+                _ => crate::mtp_head::find_mtp_sidecar(trunk).map(|path| (path, 0)),
+            },
+        }
+    } else {
+        None
+    };
+    let rings = crate::footprint::checkpoint_ring_bytes(
+        snapshot,
+        ctx.draft_path.is_some() || mtp_head.is_some(),
+    );
+    let Some((path, offset)) = mtp_head else {
+        return Ok(LegacyKvCharge {
+            fixed: rings,
+            per_token: 0,
+        });
+    };
+    let requested_k = crate::mtp_speculator::mtp_requested_k(&ctx.spec);
+    let model_ctx = model_ctx.max(1);
+    let mtp_at = |positions: usize| -> Result<usize, String> {
+        let (head, compressed) = crate::mtp_head::read_mtp_head_sizing(&path, offset, positions)?;
+        crate::mtp_spec::mtp_request_bytes(
+            &*ctx.gpu,
+            config,
+            snapshot,
+            &head,
+            compressed,
+            true,
+            requested_k,
+        )
+    };
+    let fixed = mtp_at(0)?;
+    let grown = mtp_at(model_ctx)?;
+    Ok(LegacyKvCharge {
+        fixed: rings.saturating_add(fixed),
+        per_token: grown.saturating_sub(fixed).div_ceil(model_ctx),
+    })
+}
+
+/// The `mtp_head_file_reserve_bytes` formula for a known byte count. Split out
+/// so the bundled-trailer arm (which knows its section size without a file of
+/// its own) charges the same estimate as a sidecar file of the same size.
+fn mtp_head_reserve_for_bytes(file_bytes: u64) -> u64 {
     file_bytes + file_bytes / 8 + (512 << 20)
+}
+
+/// The DFlash draft a load pairs, with the facts its device footprint depends
+/// on ([`crate::footprint::dflash_side`]).
+#[derive(Clone, Copy)]
+pub(crate) struct DflashDraft<'a> {
+    pub path: &'a std::path::Path,
+    pub target: &'a Qwen35Config,
+    /// `speculation.dflash_block`, resolved per serving configuration.
+    pub block: usize,
+    /// The context the load sizes (matters only to a draft with a
+    /// full-attention layer).
+    pub context_rows: usize,
+}
+
+/// Device bytes the paired DFlash draft and its owners take: its weights,
+/// scratch, hidden ring, verify scratch, the target's rollback snapshot and
+/// the GDN tape, all derived from the draft's header and the target's config
+/// (`crate::footprint::dflash_side`, 2.2 GiB for the 27B). 0 for a path that
+/// does not exist; a file whose header does not parse charges its own bytes
+/// (the load refuses such a draft with the parse error).
+pub(crate) fn dflash_device_reserve_bytes(draft: &DflashDraft<'_>) -> u64 {
+    let Ok(meta) = std::fs::metadata(draft.path) else {
+        return 0;
+    };
+    crate::footprint::dflash_side_for_file(
+        draft.target,
+        draft.path,
+        draft.block,
+        draft.context_rows,
+    )
+    .map_or(meta.len(), |side| side.total())
 }
 
 /// Where the MTP head that will load beside a trunk lives.
@@ -85,34 +222,33 @@ pub(crate) enum MtpHeadLocation {
 /// Device bytes the drafts take when they load beside a spilled trunk.
 ///
 /// Drafts stay on the GPU — they are not part of the trunk spill — so their
-/// bytes come out of the capacity the placement may spend. Pure (paths and a
-/// byte count in, bytes out; the only filesystem reads are the files' own
-/// lengths), so unit tests pin the arithmetic without a GPU. 0 when no draft
-/// is in play.
+/// bytes come out of the capacity the placement may spend. Only file headers
+/// and lengths are read, so unit tests pin the arithmetic without a GPU. 0
+/// when no draft is in play.
 ///
 /// `mtp_head` is the exact head that will load (`None` = none), and
-/// `dflash_draft` the DFlash draft file that will load on the slots route.
-/// The single caller that both resolvers share — this is what fixes the
-/// slots under-reserve, where the old inline probe charged only the MTP
-/// sidecar and silently dropped a DFlash draft.
+/// `dflash_draft` the DFlash draft that will load (sized from its own header,
+/// [`dflash_device_reserve_bytes`]). The single caller that both resolvers
+/// share — this is what fixes the slots under-reserve, where the old inline
+/// probe charged only the MTP sidecar and silently dropped a DFlash draft.
 pub(crate) fn draft_device_reserve_bytes(
     mtp_head: Option<&MtpHeadLocation>,
-    dflash_draft: Option<&std::path::Path>,
+    dflash_draft: Option<&DflashDraft<'_>>,
 ) -> u64 {
     let mut bytes = 0u64;
     match mtp_head {
         Some(MtpHeadLocation::Sidecar(path)) => {
-            bytes = bytes.saturating_add(draft_file_reserve_bytes(path));
+            bytes = bytes.saturating_add(mtp_head_file_reserve_bytes(path));
         }
         Some(MtpHeadLocation::Bundled { section_bytes }) => {
             if *section_bytes > 0 {
-                bytes = bytes.saturating_add(reserve_for_bytes(*section_bytes));
+                bytes = bytes.saturating_add(mtp_head_reserve_for_bytes(*section_bytes));
             }
         }
         None => {}
     }
-    if let Some(path) = dflash_draft {
-        bytes = bytes.saturating_add(draft_file_reserve_bytes(path));
+    if let Some(draft) = dflash_draft {
+        bytes = bytes.saturating_add(dflash_device_reserve_bytes(draft));
     }
     bytes
 }
@@ -313,8 +449,16 @@ pub(crate) fn mtp_head_reserved(spec_mtp: Option<bool>) -> bool {
 /// drift. MTP not admitted (explicit off, or `auto` without a measured AR
 /// floor) means the head will not load; a named DFlash draft is still charged
 /// because the slots route runs its DFlash2 chain independently of the MTP gate.
-fn load_draft_reserve_bytes(trunk: &std::path::Path, ctx: &LoadCtx) -> u64 {
-    let dflash_draft: Option<&std::path::Path> = ctx.draft_path.map(std::path::Path::new);
+fn load_draft_reserve_bytes(trunk: &std::path::Path, ctx: &LoadCtx, config: &Qwen35Config) -> u64 {
+    let dflash_draft = ctx.draft_path.map(|path| DflashDraft {
+        path: std::path::Path::new(path),
+        target: config,
+        block: ctx
+            .spec
+            .dflash_block
+            .unwrap_or(hipfire_runtime::dflash::DFLASH_BLOCK_UNBATCHED),
+        context_rows: ctx.max_seq,
+    });
     let mtp_head: Option<MtpHeadLocation> = if mtp_head_reserved(ctx.spec.mtp) {
         match ctx.mtp_path.clone() {
             // An explicit CLI path is always a standalone sidecar file.
@@ -324,7 +468,7 @@ fn load_draft_reserve_bytes(trunk: &std::path::Path, ctx: &LoadCtx) -> u64 {
     } else {
         None
     };
-    draft_device_reserve_bytes(mtp_head.as_ref(), dflash_draft)
+    draft_device_reserve_bytes(mtp_head.as_ref(), dflash_draft.as_ref())
 }
 
 fn placement_capacity_inputs(
@@ -362,7 +506,7 @@ fn placement_capacity_inputs(
     // `auto` this producer declares no measured AR floor, so no head loads
     // and nothing is reserved.
     // (DSpark is a DeepSeek4 module and never attaches here.)
-    let draft_reservation = load_draft_reserve_bytes(hfq.path(), ctx);
+    let draft_reservation = load_draft_reserve_bytes(hfq.path(), ctx, config);
     let layer_bytes = crate::qwen35::load::qwen35_layer_bytes(hfq, config);
     let inputs = offload::CapacityInputs {
         free_vram,
@@ -458,6 +602,18 @@ pub(crate) fn unspillable_no_fit_refusal(
     )
 }
 
+/// Weight-slab packing of a Qwen3.5-family load on every GPU architecture when
+/// `HIPFIRE_WEIGHT_SLAB` is unset: tensors of at most 64 MiB share slabs, so
+/// ROCr's 2 MiB allocation rounding is paid once per layer instead of once per
+/// 16-45 MiB projection (~0.3 GiB on qwen3.8-27B). The dense layer loader
+/// sizes each layer's slab exactly (`load_layer_into`), so the slab capacity
+/// of [`hip_bridge::SlabMode::Up64M`] only serves loads that do not reserve.
+/// An explicit `HIPFIRE_WEIGHT_SLAB` always wins; output bytes are unchanged
+/// (same data at different addresses).
+pub fn weight_slab_default(_gpu_arch: &str) -> Option<hip_bridge::SlabMode> {
+    Some(hip_bridge::SlabMode::Up64M)
+}
+
 /// Build the Qwen35 GPU bundle from an HFQ source.
 ///
 /// CPU-only config/compat validation runs **before** weight upload. Every
@@ -466,9 +622,19 @@ pub(crate) fn unspillable_no_fit_refusal(
 /// [`KvCache::free_gpu`]) and the original error is preserved with any
 /// cleanup/VMM-pending context appended.
 pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Qwen35Bundle, String> {
+    let npu_mode = crate::npu_trunk::resolve_mode()?;
+    #[cfg(not(target_os = "linux"))]
+    if !npu_mode.is_off() {
+        return Err(format!(
+            "{}: the NPU trunk is Linux-only",
+            crate::npu_trunk::SWITCH.env
+        ));
+    }
     let ModelSource::Hfq(mut hfq) = src else {
         return Err("qwen35: directory source unsupported".into());
     };
+    #[cfg(target_os = "linux")]
+    let npu_index = crate::npu_trunk::model_index(npu_mode, &hfq);
 
     let config_placement_started = std::time::Instant::now();
     let config = <Qwen35 as Architecture>::config_from_hfq(&hfq).map_err(|e| e.to_string())?;
@@ -519,13 +685,12 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Qwen35Bundle, 
     // expanded tensors) already own VRAM, while KV and lazy PBS do not.
     if let Some(mut sequence) = ctx.sequence {
         let reserve = sequence.reserve_bytes;
-        let capacity = (|| -> Result<(usize, usize, usize, usize, u64), String> {
+        let capacity = (|| -> Result<CardCapParts, String> {
             let planned = ctx
                 .gpu
                 .planned_capacity()
                 .map_err(|e| format!("Qwen post-weight VRAM query: {e}"))?;
             eprintln!("qwen35: admission decision: max_seq/KV budget capacity from {planned}");
-            let free = planned.bytes;
             let minimum =
                 crate::qwen35::prefill::minimum_prefill_reservation_bytes(&config, &ctx.gpu.arch)
                     .ok_or("Qwen minimum PBS sizing overflow")?;
@@ -535,31 +700,58 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Qwen35Bundle, 
                 plan.adaptive.is_some(),
             )
             .ok_or("Qwen KV stride overflow")?;
-            let draft_reserve = load_draft_reserve_bytes(hfq.path(), ctx);
-            let card_cap = free
-                .saturating_sub(minimum)
-                .saturating_sub(reserve)
-                .saturating_sub(128 << 20)
-                .saturating_sub(usize::try_from(draft_reserve).unwrap_or(usize::MAX))
-                / stride;
-            Ok((free, minimum, stride, card_cap, draft_reserve))
+            // Owners still to be allocated after the weights: the DeltaNet
+            // state and stream carry, and the flash-attention partials, whose
+            // size follows this very capacity (they are sized from the
+            // provisional context), so they ride on every token's cost.
+            Ok(CardCapParts {
+                free: planned.bytes,
+                minimum,
+                reserve,
+                draft_reserve: usize::try_from(load_draft_reserve_bytes(hfq.path(), ctx, &config))
+                    .unwrap_or(usize::MAX),
+                state: usize::try_from(crate::footprint::dn_state_device_charge(&config))
+                    .unwrap_or(usize::MAX),
+                stride,
+                partials: crate::footprint::flash_partials_bytes_per_token(&config),
+            })
         })();
-        let (free, minimum, stride, card_cap, draft_reserve) = match capacity {
+        let legacy = ctx.kv_backend == KvBackend::Legacy;
+        let capacity = capacity.and_then(|parts| {
+            let charge = if legacy {
+                legacy_kv_charge(hfq.path(), ctx, &config, sequence.model_ctx)?
+            } else {
+                LegacyKvCharge::default()
+            };
+            Ok((parts, charge))
+        });
+        let (parts, legacy_charge) = match capacity {
             Ok(v) => v,
             Err(e) => {
                 weights.free_gpu(ctx.gpu);
                 return Err(release_after_failed_load(e, weight_lease.take(), ctx.gpu));
             }
         };
+        let card_cap = parts.card_cap(legacy_charge);
         eprintln!(
-            "max_seq budget: free_after_weights={free} min_prefill={minimum} vision_reserve={reserve} draft_reserve={draft_reserve} page_rounding={} kv_bytes_per_token={stride}",
+            "max_seq budget: free_after_weights={} min_prefill={} vision_reserve={} draft_reserve={} dn_state={} page_rounding={} legacy_lazy={} kv_bytes_per_token={} flash_partials_bytes_per_token={} legacy_lazy_per_token={}",
+            parts.free,
+            parts.minimum,
+            parts.reserve,
+            parts.draft_reserve,
+            parts.state,
             128 << 20,
+            legacy_charge.fixed,
+            parts.stride,
+            parts.partials,
+            legacy_charge.per_token,
         );
         if sequence.automatic {
             if card_cap < 512 {
+                let backend = if legacy { "legacy" } else { "VMM" };
                 weights.free_gpu(ctx.gpu);
                 return Err(release_after_failed_load(
-                    "Qwen VMM load refused: measured post-weight VRAM cannot hold minimum PBS and KV".into(),
+                    format!("Qwen {backend} load refused: measured post-weight VRAM cannot hold minimum PBS and KV"),
                     weight_lease.take(),
                     ctx.gpu,
                 ));
@@ -626,6 +818,41 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Qwen35Bundle, 
             return Err(release_after_failed_load(e, weight_lease.take(), ctx.gpu));
         }
     };
+    #[cfg(target_os = "linux")]
+    if !npu_mode.is_off() {
+        // `auto` arms only with an admitting calibration and falls back to GPU-only on any
+        // refusal; the forced modes fail the load instead.
+        let cal = npu_index.as_ref().map(|index| {
+            let pci = ctx.gpu.hip.device_pci_bus_id(ctx.gpu.device_id);
+            let pci = pci.map_err(|e| e.to_string());
+            crate::npu_trunk::auto_calibration(&ctx.gpu.arch, pci.as_deref().unwrap_or(""), index)
+        });
+        if !matches!(cal, Some(None)) {
+            match crate::npu_trunk::NpuTrunk::load(
+                ctx.gpu,
+                &weights,
+                &config,
+                npu_mode,
+                cal.flatten(),
+            ) {
+                Ok(npu) => *scratch.npu_trunk.borrow_mut() = Some(npu),
+                Err(e) if npu_mode == hipfire_runtime::coproc::Mode::Auto => eprintln!(
+                    "{}",
+                    hipfire_runtime::coproc::admission::off_line(
+                        crate::npu_trunk::SWITCH,
+                        true,
+                        &e
+                    )
+                ),
+                Err(e) => {
+                    let _ = scratch.free_gpu(ctx.gpu);
+                    let cleanup = free_dn_kv_and_weights(dn, kv, weights, ctx.gpu);
+                    let e = append_cleanup_context(e, cleanup);
+                    return Err(release_after_failed_load(e, weight_lease.take(), ctx.gpu));
+                }
+            }
+        }
+    }
     let scratch_ms = scratch_started.elapsed().as_secs_f64() * 1e3;
     eprintln!(
         "QWEN35_LOAD_PHASES route={route} weights_ms={weights_ms:.3} kv_ms={kv_ms:.3} dn_ms={dn_ms:.3} scratch_ms={scratch_ms:.3}"
@@ -1647,6 +1874,59 @@ mod tests {
         );
     }
 
+    /// The one post-weight card-cap expression: every part charged exactly,
+    /// the legacy-only term on top of the VMM cap, the 512 floor boundary,
+    /// and saturation. Pure (no GPU): the carrier calls it with the measured
+    /// post-weight parts for both backends.
+    #[test]
+    fn card_cap_charges_every_part_and_the_legacy_term() {
+        // parts: minimum 1 GiB, reserve 2 GiB, page 128 MiB, draft 3 GiB,
+        // state 256 MiB; stride 1 MiB/token with 0.5 MiB of partials;
+        // room for exactly 9000 tokens.
+        let fixed = (1 << 30) + (2 << 30) + (128 << 20) + (3 << 30) + (256 << 20);
+        let per_token = (1 << 20) + (512 << 10);
+        let parts = |free| CardCapParts {
+            free,
+            minimum: 1 << 30,
+            reserve: 2 << 30,
+            draft_reserve: 3 << 30,
+            state: 256 << 20,
+            stride: 1 << 20,
+            partials: 512 << 10,
+        };
+        let vmm = LegacyKvCharge::default();
+        let free = fixed + 9_000 * per_token;
+        assert_eq!(parts(free).card_cap(vmm), 9_000);
+        // Each part costs exactly its tokens.
+        let without_draft = CardCapParts {
+            draft_reserve: 0,
+            ..parts(free)
+        };
+        assert_eq!(without_draft.card_cap(vmm), 9_000 + (3 << 30) / per_token);
+        let without_state = CardCapParts {
+            state: 0,
+            ..parts(free)
+        };
+        assert_eq!(without_state.card_cap(vmm), 9_000 + (256 << 20) / per_token);
+        // Legacy: checkpoint rings (fixed) and an MTP head KV (per token)
+        // charged on top of the very same parts.
+        let legacy = LegacyKvCharge {
+            fixed: 1_500 * per_token,
+            per_token: 0,
+        };
+        assert_eq!(parts(free).card_cap(legacy), 7_500);
+        let legacy = LegacyKvCharge {
+            fixed: 0,
+            per_token: per_token / 2,
+        };
+        assert_eq!(parts(free).card_cap(legacy), 6_000);
+        // Floor boundary, pinned exactly: 511 refuses, 512 admits.
+        assert_eq!(parts(fixed + 511 * per_token).card_cap(vmm), 511);
+        assert_eq!(parts(fixed + 512 * per_token).card_cap(vmm), 512);
+        // Zero free saturates, never underflows.
+        assert_eq!(parts(0).card_cap(legacy), 0);
+    }
+
     #[test]
     fn gfx1100_split_verify_refuses_legacy_kv() {
         assert!(validate_gfx1100_split_verify_kv(true, true, KvBackend::Vmm, false).is_ok());
@@ -1673,8 +1953,26 @@ mod tests {
         assert!(s.contains("pending VMM"), "{s}");
     }
 
-    /// The draft-reserve arithmetic, pinned without a GPU: one file reserves
-    /// file + file/8 + 512 MiB, and MTP + DFlash charge independently and add.
+    /// A small dense hybrid config: enough for the DFlash footprint to have
+    /// every term, without a model file.
+    fn tiny_target() -> Qwen35Config {
+        let metadata = serde_json::json!({"config": {"text_config": {
+            "hidden_size": 256, "num_hidden_layers": 4, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 64, "intermediate_size": 512,
+            "vocab_size": 1000, "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 32, "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4, "linear_value_head_dim": 32,
+            "layer_types": ["linear_attention", "linear_attention",
+                "linear_attention", "full_attention"],
+            "max_position_embeddings": 4096,
+        }}});
+        crate::qwen35::config_from_metadata_json(&metadata.to_string()).unwrap()
+    }
+
+    /// The draft-reserve arithmetic, pinned without a GPU: an MTP head file
+    /// reserves file + file/8 + 512 MiB, a DFlash draft whose header does not
+    /// parse its own bytes (the load refuses it), and the two charge
+    /// independently and add.
     #[test]
     fn draft_reserve_charges_mtp_and_dflash() {
         let dir =
@@ -1688,28 +1986,49 @@ mod tests {
         };
         let file_len = 8 << 20;
         let mtp = write_sized("model.mtp", file_len);
-        let dflash = write_sized("draft.hfq", file_len);
-        let expect = file_len + file_len / 8 + (512 << 20);
-        assert_eq!(draft_file_reserve_bytes(&mtp), expect);
-        assert_eq!(draft_file_reserve_bytes(&dflash), expect);
-        assert_eq!(draft_file_reserve_bytes(&dir.join("missing.mtp")), 0);
+        let dflash_path = write_sized("draft.hfq", file_len);
+        let target = tiny_target();
+        fn draft<'a>(path: &'a std::path::Path, target: &'a Qwen35Config) -> DflashDraft<'a> {
+            DflashDraft {
+                path,
+                target,
+                block: 16,
+                context_rows: 4096,
+            }
+        }
+        let dflash = draft(&dflash_path, &target);
+        let expect_mtp = file_len + file_len / 8 + (512 << 20);
+        assert_eq!(mtp_head_file_reserve_bytes(&mtp), expect_mtp);
+        assert_eq!(mtp_head_file_reserve_bytes(&dir.join("missing.mtp")), 0);
+        let expect_dflash = file_len;
+        assert_eq!(dflash_device_reserve_bytes(&dflash), expect_dflash);
+        assert_eq!(
+            dflash_device_reserve_bytes(&draft(&dir.join("missing.hfq"), &target)),
+            0
+        );
         // Each side alone, then both together: the single helper both
         // resolvers call, so a slots load with a DFlash sidecar charges it.
         let mtp_sidecar = MtpHeadLocation::Sidecar(mtp);
-        assert_eq!(draft_device_reserve_bytes(Some(&mtp_sidecar), None), expect);
-        assert_eq!(draft_device_reserve_bytes(None, Some(&dflash)), expect);
+        assert_eq!(
+            draft_device_reserve_bytes(Some(&mtp_sidecar), None),
+            expect_mtp
+        );
+        assert_eq!(
+            draft_device_reserve_bytes(None, Some(&dflash)),
+            expect_dflash
+        );
         assert_eq!(
             draft_device_reserve_bytes(Some(&mtp_sidecar), Some(&dflash)),
-            expect.saturating_mul(2)
+            expect_mtp + expect_dflash
         );
         // A bundled head charges only its appended section, never the trunk.
         let bundled = MtpHeadLocation::Bundled {
             section_bytes: file_len,
         };
-        assert_eq!(draft_device_reserve_bytes(Some(&bundled), None), expect);
+        assert_eq!(draft_device_reserve_bytes(Some(&bundled), None), expect_mtp);
         assert_eq!(
             draft_device_reserve_bytes(Some(&bundled), Some(&dflash)),
-            expect.saturating_mul(2)
+            expect_mtp + expect_dflash
         );
         assert_eq!(draft_device_reserve_bytes(None, None), 0);
         let _ = std::fs::remove_dir_all(&dir);

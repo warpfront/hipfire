@@ -17,7 +17,8 @@ use crate::families::gemv::WeightRef;
 use crate::families::moe::{
     ExpertTierIdentity, MoeEpMode, MoeNormalization, MoeParams, MoePointerEntries,
     MoePrefillParams, MoeQ8RouterPolicy, MoeRecipe, MoeResolution, MoeRouteCapability, MoeScores,
-    MoeSelectionBias, RoutedExpertWeights, MOE_BIASED_SIGMOID_MAX_K,
+    MoeSelectionBias, MutableExpertResidency, ResidencySpan, RoutedExpertWeights,
+    MOE_BIASED_SIGMOID_MAX_K,
 };
 use crate::types::{dtype_rotation_plan, DispatchError, RotationPlan};
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -100,6 +101,42 @@ fn moe_router_topk_multirow_on(arch: &str) -> bool {
     });
     enabled(*EXPLICIT, arch, PrefillRoute::MoeRouterTopkMultirow)
         && raw_inventory(arch, PrefillRoute::MoeRouterTopkMultirow)
+}
+
+/// Per-row router route for generic BF16-recipe few-row verify windows (256 experts, top-8).
+/// Matches the single-row AR decode tie-breaking order across equal BF16-rounded logits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrefillFewRowExactRouter {
+    /// `moe_router_softmax_topk_k8_wave64_exact` per row (gfx1151, or gfx1100 in Exact mode).
+    Wave64ExactPerRow,
+    /// `softmax_f32` + `moe_topk_renorm_k8` per row (non-wave64 arches: gfx1150, gfx1152,
+    /// gfx1100 Off, gfx90c, gfx1036).
+    SoftmaxTopkPerRow,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_few_row_exact_router(
+    bf16_round_trip: bool,
+    k_top: usize,
+    n_exp: usize,
+    route_rows: usize,
+    few_row_limit: usize,
+    is_gfx1151: bool,
+    is_gfx1100: bool,
+    is_gfx1201: bool,
+    w64_mode: rdna_compute::feature_flags::RouterW64Mode,
+) -> Option<PrefillFewRowExactRouter> {
+    if !bf16_round_trip || k_top != 8 || n_exp != 256 || route_rows > few_row_limit {
+        return None;
+    }
+    if is_gfx1151 || (is_gfx1100 && w64_mode == rdna_compute::feature_flags::RouterW64Mode::Exact) {
+        return Some(PrefillFewRowExactRouter::Wave64ExactPerRow);
+    }
+    if is_gfx1201 || (is_gfx1100 && w64_mode == rdna_compute::feature_flags::RouterW64Mode::Approx)
+    {
+        return None;
+    }
+    Some(PrefillFewRowExactRouter::SoftmaxTopkPerRow)
 }
 
 /// What a model adapter's eligible-forward boundary must do with the retained
@@ -1245,6 +1282,8 @@ struct LiveMoeBinding {
     mapping_fingerprint: String,
     /// [`RoutedExpertWeights::immutable_identity`] of the bound expert set.
     source_identity: Option<u64>,
+    /// Fixed canonical/owner/table/pool capability, independent of publication.
+    mutable_residency: Option<MutableExpertResidency>,
     /// `experts[i].0/.1.buffer.ptr`, contiguous: the per-call host pointer
     /// entry check compares whole slices.
     gate_up_entries: Box<[usize]>,
@@ -1305,6 +1344,16 @@ pub struct RetainedRouteInputs<'a> {
     /// frozen pointer-table mirrors all move the identity. `None` keeps the
     /// legacy/slab identity byte-identical.
     pub tier: Option<&'a ExpertTierIdentity>,
+    /// `Some` when the bound expert set carries the mutable placement
+    /// capability: its construction-stable identity (canonical views, owner
+    /// generation, table addresses/extents and pool topology; never the
+    /// published entries, slot tickets or epoch). It replaces
+    /// `mapping_fingerprint` and the tier's frozen placement, host-bit and
+    /// pointer-mirror digests, so an authorized remap keeps the identity while a
+    /// canonical, generation, table or pool change breaks it. A stable identity
+    /// is never launch authority (see `validate_retained_moe_binding`). `None`
+    /// keeps every static identity byte-identical.
+    pub mutable_stable_identity: Option<&'a str>,
 }
 
 /// The exact `(key, identity)` pairs a layer passes to
@@ -1315,27 +1364,42 @@ pub struct RetainedRouteInputs<'a> {
 /// digest and the arena generation, and a second pair keyed by the layer binds
 /// the tables, codec digest and generation separately.
 pub fn retained_route_identities(input: &RetainedRouteInputs<'_>) -> Vec<(u64, String)> {
-    let suffix = input.tier.map_or_else(String::new, tier_identity_suffix);
+    let stable = input.mutable_stable_identity.map(|identity| {
+        format!(
+            "mutable-route/v1|canon={:016x}",
+            fnv1a_u64(identity.as_bytes())
+        )
+    });
+    let base = stable.as_deref().unwrap_or(input.mapping_fingerprint);
+    let suffix = input.tier.map_or_else(String::new, |tier| {
+        if stable.is_some() {
+            tier_stable_identity_suffix(tier)
+        } else {
+            tier_identity_suffix(tier)
+        }
+    });
     let tags = input.tag_table.map_or_else(
         || "none".to_owned(),
         |(ptr, bytes)| format!("{ptr:x}:{bytes}"),
     );
     let Some(codecs) = input.codecs else {
-        if input.tier.is_none() {
+        if input.tier.is_none() && stable.is_none() {
             return vec![(input.table_identity, input.mapping_fingerprint.to_owned())];
         }
+        let kind = if stable.is_some() {
+            "mutable-layer/v1"
+        } else {
+            "tier-layer/v1"
+        };
         let layer_key =
-            fnv1a_u64(format!("tier-layer/v1|{}|{}", input.layer, input.table_identity).as_bytes())
+            fnv1a_u64(format!("{kind}|{}|{}", input.layer, input.table_identity).as_bytes())
                 | (1 << 63);
         return vec![
-            (
-                input.table_identity,
-                format!("{}{suffix}", input.mapping_fingerprint),
-            ),
+            (input.table_identity, format!("{base}{suffix}")),
             (
                 layer_key,
                 format!(
-                    "tier-layer/v1|layer={}|gu={:x}:{}|dn={:x}:{}|tags={tags}|gen={}{suffix}",
+                    "{kind}|layer={}|gu={:x}:{}|dn={:x}:{}|tags={tags}|gen={}{suffix}",
                     input.layer,
                     input.gate_up_table.0,
                     input.gate_up_table.1,
@@ -1355,7 +1419,7 @@ pub fn retained_route_identities(input: &RetainedRouteInputs<'_>) -> Vec<(u64, S
             input.table_identity,
             format!(
                 "{}|slab-v1|codec={codec:016x}|gen={}{suffix}",
-                input.mapping_fingerprint, input.owner_generation
+                base, input.owner_generation
             ),
         ),
         (
@@ -1377,10 +1441,7 @@ pub fn retained_route_identities(input: &RetainedRouteInputs<'_>) -> Vec<(u64, S
 /// logical digest, the layer-wide host bit, and digests of the per-expert
 /// placement, codec and frozen pointer-table mirrors.
 fn tier_identity_suffix(tier: &ExpertTierIdentity) -> String {
-    let mut digest = String::with_capacity(64);
-    for byte in tier.logical_digest() {
-        digest.push_str(&format!("{byte:02x}"));
-    }
+    let digest = logical_digest_hex(tier);
     let entry_hash = |entries: &[usize]| {
         let bytes: Vec<u8> = entries
             .iter()
@@ -1397,6 +1458,27 @@ fn tier_identity_suffix(tier: &ExpertTierIdentity) -> String {
         entry_hash(tier.gate_up_entries()),
         entry_hash(tier.down_entries()),
     )
+}
+
+/// The identity suffix of a tier under the mutable capability: owner
+/// generation, logical digest and codecs only. Placement, the layer host bit
+/// and the frozen pointer-table mirrors describe the current mapping, not the
+/// canonical experts, so a remap must not move the identity.
+fn tier_stable_identity_suffix(tier: &ExpertTierIdentity) -> String {
+    format!(
+        "|tier-stable-v1|gen={}|digest={}|codec={:016x}",
+        tier.generation(),
+        logical_digest_hex(tier),
+        fnv1a_u64(tier.codecs()),
+    )
+}
+
+fn logical_digest_hex(tier: &ExpertTierIdentity) -> String {
+    let mut digest = String::with_capacity(64);
+    for byte in tier.logical_digest() {
+        digest.push_str(&format!("{byte:02x}"));
+    }
+    digest
 }
 
 /// Codec byte of an expert's down dtype: `0` = MQ4, `1` = W3, `3` = E8P-I4,
@@ -1572,7 +1654,18 @@ impl ExpertBindingCache {
                 live.source_identity.unwrap_or(0),
                 ExpertTierIdentity::generation,
             ),
+            mutable_stable_identity: live
+                .mutable_residency
+                .as_ref()
+                .map(MutableExpertResidency::stable_fingerprint),
         }))
+    }
+
+    /// The mutable placement capability this cache was bound with, if any.
+    pub fn mutable_residency(&self) -> Option<&MutableExpertResidency> {
+        self.live
+            .as_ref()
+            .and_then(|live| live.mutable_residency.as_ref())
     }
 
     /// The explicit tier identity this cache was bound with, if any.
@@ -1584,7 +1677,11 @@ impl ExpertBindingCache {
     /// the cache's tables or tapes alive (captured graphs, retained bodies)
     /// must hold it until its GPU work is retired.
     pub fn tier_keepalive(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
-        self.tier_identity().map(|tier| tier.keepalive().clone())
+        self.live
+            .as_ref()
+            .and_then(|live| live.mutable_residency.as_ref())
+            .map(MutableExpertResidency::keepalive)
+            .or_else(|| self.tier_identity().map(|tier| tier.keepalive().clone()))
     }
 
     pub fn new(
@@ -1668,6 +1765,9 @@ impl ExpertBindingCache {
         dtype_tags: Option<&GpuTensor>,
     ) -> Result<(), DispatchError> {
         check_cache_table(self, table)?;
+        if routed_experts.mutable_residency().is_some() && self.rank_count != 1 {
+            return Err(invalid("mutable residency binding requires a single rank"));
+        }
         if self.live.is_some() {
             return Err(invalid("expert live resources are already bound"));
         }
@@ -2458,13 +2558,13 @@ fn validate_route_receipt_pair(
 }
 
 /// The route stage's offer to run the grouped scatter inside the router launch
-/// (`HIPFIRE_QWEN4_MOE_ROUTE_SCATTER`): the caller has already checked that the scatter stage
+/// (route-scatter fusion): the caller has already checked that the scatter stage
 /// would launch the plain grouped scatter right after this route. `launched` is set when the
 /// fused launch ran; the scatter stage then launches nothing.
 pub(super) struct RouteScatterFuse<'a> {
     pub(super) grouped_rows: usize,
     pub(super) launched: &'a std::cell::Cell<bool>,
-    /// The owner mask of the wide-verify int8 chain of this call (`HIPFIRE_QWEN4_MOE_GLUE_FOLD`):
+    /// The owner mask of the wide-verify int8 chain of this call (glue folds X8a / X8b):
     /// the 9..=64-row wide launch writes its masked tile-id copy too and sets `mask_written`.
     pub(super) owner_mask: Option<crate::families::moe::MoeDecodeOwnerMask<'a>>,
     pub(super) mask_written: &'a std::cell::Cell<bool>,
@@ -2506,6 +2606,23 @@ pub(super) fn produce_prefill_route<'a>(
     };
 
     match call.router {
+        MoeRouterInput::SoftmaxTopK if params.recipe == MoeRecipe::SoftmaxRoutedNoShared => {
+            // Exact per-row softmax (temperature 1) from the logits into the
+            // distinct score view (`validate_prefill` refuses an alias), then
+            // the k8 renorm top-k over the scores.
+            let logits = params.prelude.router_logits;
+            gpu.softmax_temp_batched_into_f32(logits, scores, params.n_exp, params.batch_size, 1.0)
+                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+            gpu.moe_topk_renorm_k8_batched(
+                scores,
+                params.topk_indices,
+                params.topk_weights,
+                params.n_exp,
+                normalize,
+                params.batch_size,
+            )
+            .map_err(|e| DispatchError::Hip(e.to_string()))?;
+        }
         MoeRouterInput::SoftmaxTopK | MoeRouterInput::PrecomputedSoftmaxTopK => {
             if scores.shape.len() != 2
                 || scores.shape[0] != params.batch_size
@@ -2520,14 +2637,72 @@ pub(super) fn produce_prefill_route<'a>(
             // row (prefill chunk offset + row in this batch).
             let router_layer = params.ep_layer_idx as usize;
             let row_base = gpu.router_row_base();
-            // The grouped top-10 router rounds each logit it reads itself.
-            if params.recipe.bf16_round_trip() && !grouped {
-                gpu.bf16_round_trip_f32(scores)
-                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
-            }
             let keep_mask = params
                 .route_policy
                 .map_or(0, |policy| policy.expert_keep_mask);
+            // Exact gfx1201 under a BF16 recipe, the wave-per-row fused router
+            // (the few-row verify route below): the launch rounds each logit
+            // as it loads it and each top-k weight as it stores it
+            // (`moe_router_softmax_topk_k8_wave_bf16rt`), so the in-place
+            // passes around it are not launched.
+            let wave_bf16rt = params.recipe.bf16_round_trip()
+                && !grouped
+                && keep_mask == 0
+                && gpu.arch_caps.is_gfx1201()
+                && params.k_top != 10
+                && Gpu::moe_router_fused_prefill_admitted(
+                    moe_router_fused_prefill_on(&gpu.arch)
+                        || (params.batch_size <= 8
+                            && gpu.arch_caps.is_wave32()
+                            && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    gpu.arch_caps.is_wave32(),
+                )
+                && Gpu::moe_router_topk_multirow_admitted(
+                    moe_router_topk_multirow_on(&gpu.arch)
+                        || (params.batch_size <= 8 && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    params.batch_size,
+                    gpu.arch_caps.is_wave32(),
+                );
+            // Exact gfx1151 under a BF16 recipe, the few-row exact wave64 router (the verify
+            // route below, alone per row or folded with the scatter): the launch rounds each
+            // logit as it loads it and each top-k weight as it stores it
+            // (`moe_router_softmax_topk_k8_wave64_exact_bf16rt`), so the in-place passes around
+            // it are not launched.
+            let few_row_exact = prefill_few_row_exact_router(
+                params.recipe.bf16_round_trip(),
+                params.k_top,
+                params.n_exp,
+                gpu.route_rows(params.batch_size),
+                gpu.few_row_limit(),
+                gpu.arch_caps.is_gfx1151(),
+                gpu.arch_caps.is_gfx1100(),
+                gpu.arch_caps.is_gfx1201(),
+                gpu.flags.gfx1100_router_w64,
+            );
+            let w64_bf16rt = params.recipe.bf16_round_trip()
+                && !grouped
+                && keep_mask == 0
+                && gpu.arch_caps.is_gfx1151()
+                && params.k_top != 10
+                && !Gpu::moe_router_fused_prefill_admitted(
+                    moe_router_fused_prefill_on(&gpu.arch)
+                        || (params.batch_size <= 8
+                            && gpu.arch_caps.is_wave32()
+                            && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    gpu.arch_caps.is_wave32(),
+                )
+                && few_row_exact == Some(PrefillFewRowExactRouter::Wave64ExactPerRow);
+            // The grouped top-10 router rounds each logit it reads itself.
+            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt && !w64_bf16rt {
+                gpu.bf16_round_trip_f32(scores)
+                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
+            }
             if keep_mask != 0 {
                 // The masked kernel reads unrounded logits whenever the in-place
                 // round above was skipped (a grouped route), so the observer
@@ -2557,7 +2732,7 @@ pub(super) fn produce_prefill_route<'a>(
                     super::router_observer::RouterScoresAfterRoute::Logits,
                     params.recipe.bf16_round_trip(),
                 );
-                // `HIPFIRE_QWEN4_MOE_GLUE_FOLD` b: 9..=64 rows run the wide router + scatter (+ owner
+                // Glue fold b: 9..=64 rows run the wide router + scatter (+ owner
                 // mask) launch, 1..=8 rows the one-workgroup `moe_route_scatter_top10_f32`.
                 let wide = fuse_scatter.is_some()
                     && gpu.moe_glue_fold_route_admitted(
@@ -2697,37 +2872,98 @@ pub(super) fn produce_prefill_route<'a>(
                     )
                 } else if Gpu::moe_router_fused_prefill_admitted(
                     // Explicit `1`/`0` wins on any wave32 arch; unset follows
-                    // `prefill_route_capabilities` qualification.
-                    moe_router_fused_prefill_on(&gpu.arch),
+                    // `prefill_route_capabilities` qualification. Decode-width
+                    // batches (1..=8) take the fused kernel on wave32 even
+                    // where gfx1201 qualification is unset: it is the same
+                    // `moe_topk_renorm_k8_batched` symbol in softmax-fuse
+                    // mode, byte-identical to softmax + topk, and it drops
+                    // the extra launch from the 4-slot PM4 tape.
+                    // Multi-slot layer body only (`slots_decode_scope`, exact
+                    // gfx1100): a single-slot prefill tail keeps the
+                    // qualification the arch already has.
+                    moe_router_fused_prefill_on(&gpu.arch)
+                        || (params.batch_size <= 8
+                            && gpu.arch_caps.is_wave32()
+                            && gpu.slots_decode_scope),
                     params.k_top,
                     params.n_exp,
                     gpu.arch_caps.is_wave32(),
                 ) {
-                    // Not grouped: the logits were rounded in place above.
+                    // Not grouped: the logits were rounded in place above
+                    // (or the fused BF16 router rounds them as it loads them).
                     #[cfg(feature = "moe-oracle")]
                     super::router_observer::record(
                         "prefill-fused-softmax-topk-k8",
                         super::router_observer::RouterScoresAfterRoute::Logits,
-                        false,
+                        wave_bf16rt,
                     );
                     // Wave-per-row launch (unset on at exact gfx1201 by qualification), nested
                     // under the fused route's own flag and admission: top-8, 256 experts,
-                    // wave32, non-empty batch.
+                    // wave32, non-empty batch. Decode-width also takes it:
+                    // one wave32 per live slot is the right geometry.
                     if Gpu::moe_router_topk_multirow_admitted(
-                        moe_router_topk_multirow_on(&gpu.arch),
+                        moe_router_topk_multirow_on(&gpu.arch)
+                            || (params.batch_size <= 8 && gpu.slots_decode_scope),
                         params.k_top,
                         params.n_exp,
                         params.batch_size,
                         gpu.arch_caps.is_wave32(),
                     ) {
-                        gpu.moe_router_softmax_topk_k8_multirow_prefill(
-                            scores,
-                            topk_indices,
-                            params.topk_weights,
-                            params.n_exp,
-                            normalize,
-                            params.batch_size,
-                        )
+                        // E256/top-8 router + scatter in one launch when the route stage
+                        // offered it and the launcher admits the call; else the router alone.
+                        let fused = match fuse_scatter.as_ref() {
+                            Some(fuse) => {
+                                let launch = if wave_bf16rt {
+                                    Gpu::moe_route_scatter_k8_wave_bf16rt
+                                } else {
+                                    Gpu::moe_route_scatter_k8_wave
+                                };
+                                launch(
+                                    gpu,
+                                    scores,
+                                    topk_indices,
+                                    params.topk_weights,
+                                    params.batch_size,
+                                    normalize,
+                                    params.expert_token_counts,
+                                    params.expert_offsets,
+                                    params.sorted_slot_index,
+                                    params.expert_tile_ids,
+                                    params.inverse_perm,
+                                    params.n_exp,
+                                    params.k_top,
+                                    fuse.grouped_rows,
+                                    crate::families::moe::MOE_GROUPED_BLOCK_M,
+                                )
+                            }
+                            None => Ok(false),
+                        };
+                        match fused {
+                            Ok(true) => {
+                                if let Some(fuse) = fuse_scatter.as_ref() {
+                                    fuse.launched.set(true);
+                                }
+                                Ok(())
+                            }
+                            Ok(false) if wave_bf16rt => gpu
+                                .moe_router_softmax_topk_k8_multirow_prefill_bf16rt(
+                                    scores,
+                                    topk_indices,
+                                    params.topk_weights,
+                                    params.n_exp,
+                                    normalize,
+                                    params.batch_size,
+                                ),
+                            Ok(false) => gpu.moe_router_softmax_topk_k8_multirow_prefill(
+                                scores,
+                                topk_indices,
+                                params.topk_weights,
+                                params.n_exp,
+                                normalize,
+                                params.batch_size,
+                            ),
+                            Err(e) => Err(e),
+                        }
                     } else {
                         gpu.moe_router_softmax_topk_k8_prefill(
                             scores,
@@ -2738,6 +2974,139 @@ pub(super) fn produce_prefill_route<'a>(
                             params.batch_size,
                             Gpu::MOE_ROUTER_FUSED_PREFILL_LANES,
                         )
+                    }
+                } else if let Some(exact_router) = few_row_exact {
+                    match exact_router {
+                        PrefillFewRowExactRouter::Wave64ExactPerRow => {
+                            #[cfg(feature = "moe-oracle")]
+                            super::router_observer::record(
+                                "prefill-row-exact-wave64",
+                                super::router_observer::RouterScoresAfterRoute::Logits,
+                                w64_bf16rt,
+                            );
+                            // Exact gfx1151, 1..=8 rows: every row's router and the grouped
+                            // scatter in ONE launch when the route stage offered it and the
+                            // launcher admits the call (wave64 `w` runs the very body of the
+                            // one-row kernel on row `w`); else one router launch per row.
+                            let fused = match fuse_scatter.as_ref() {
+                                Some(fuse) => {
+                                    let launch = if w64_bf16rt {
+                                        Gpu::moe_route_scatter_k8_wave64_exact_bf16rt
+                                    } else {
+                                        Gpu::moe_route_scatter_k8_wave64_exact
+                                    };
+                                    launch(
+                                        gpu,
+                                        scores,
+                                        topk_indices,
+                                        params.topk_weights,
+                                        params.batch_size,
+                                        normalize,
+                                        params.expert_token_counts,
+                                        params.expert_offsets,
+                                        params.sorted_slot_index,
+                                        params.expert_tile_ids,
+                                        params.inverse_perm,
+                                        params.n_exp,
+                                        params.k_top,
+                                        fuse.grouped_rows,
+                                        crate::families::moe::MOE_GROUPED_BLOCK_M,
+                                    )
+                                    .map(|launched| {
+                                        if launched {
+                                            fuse.launched.set(true);
+                                        }
+                                        launched
+                                    })
+                                }
+                                None => Ok(false),
+                            };
+                            let mut r_res = Ok(());
+                            match fused {
+                                Ok(true) => {}
+                                Err(e) => r_res = Err(e),
+                                Ok(false) => {
+                                    for r in 0..params.batch_size {
+                                        let s_row = super::slice_moe_f32_view(
+                                            scores,
+                                            r * params.n_exp,
+                                            params.n_exp,
+                                        );
+                                        let i_row = super::slice_moe_i32_view(
+                                            topk_indices,
+                                            r * params.k_top,
+                                            params.k_top,
+                                        );
+                                        let w_row = super::slice_moe_f32_view(
+                                            params.topk_weights,
+                                            r * params.k_top,
+                                            params.k_top,
+                                        );
+                                        let launched = if w64_bf16rt {
+                                            gpu.moe_router_softmax_topk_k8_wave64_exact_bf16rt(
+                                                &s_row,
+                                                &i_row,
+                                                &w_row,
+                                                params.n_exp,
+                                                normalize,
+                                            )
+                                        } else {
+                                            gpu.moe_router_softmax_topk_k8_wave64_exact(
+                                                &s_row,
+                                                &i_row,
+                                                &w_row,
+                                                params.n_exp,
+                                                normalize,
+                                            )
+                                        };
+                                        if let Err(e) = launched {
+                                            r_res = Err(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            r_res
+                        }
+                        PrefillFewRowExactRouter::SoftmaxTopkPerRow => {
+                            #[cfg(feature = "moe-oracle")]
+                            super::router_observer::record(
+                                "prefill-row-exact-softmax-topk",
+                                super::router_observer::RouterScoresAfterRoute::Probabilities,
+                                false,
+                            );
+                            gpu.softmax_f32(scores)
+                                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                            let mut r_res = Ok(());
+                            for r in 0..params.batch_size {
+                                let s_row = super::slice_moe_f32_view(
+                                    scores,
+                                    r * params.n_exp,
+                                    params.n_exp,
+                                );
+                                let i_row = super::slice_moe_i32_view(
+                                    topk_indices,
+                                    r * params.k_top,
+                                    params.k_top,
+                                );
+                                let w_row = super::slice_moe_f32_view(
+                                    params.topk_weights,
+                                    r * params.k_top,
+                                    params.k_top,
+                                );
+                                if let Err(e) = gpu.moe_topk_renorm_k8(
+                                    &s_row,
+                                    &i_row,
+                                    &w_row,
+                                    params.n_exp,
+                                    normalize,
+                                ) {
+                                    r_res = Err(e);
+                                    break;
+                                }
+                            }
+                            r_res
+                        }
                     }
                 } else {
                     #[cfg(feature = "moe-oracle")]
@@ -2759,8 +3128,9 @@ pub(super) fn produce_prefill_route<'a>(
                 };
                 result.map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
-            // The grouped router already stores its weights BF16-rounded.
-            if params.recipe.bf16_round_trip() && !grouped {
+            // The grouped router already stores its weights BF16-rounded, as
+            // does the fused BF16 wave router.
+            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt && !w64_bf16rt {
                 gpu.bf16_round_trip_f32(params.topk_weights)
                     .map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
@@ -2860,9 +3230,31 @@ impl SealedMoeCall<'_> {
     /// views without re-uploading or re-validating them, so a mapping change
     /// between capture and replay has to be an error instead of a silent
     /// dereference of tensors the prepared plan never validated.
+    ///
+    /// A call that carries the mutable placement capability always latches (the
+    /// route policy / tier gate below is for static bindings) and also registers
+    /// that capability as a launch authority on the tape: the replay bypasses
+    /// verify its generation lease and image epoch before every submission. A
+    /// graph capture of such a call is refused, since a graph launch has no
+    /// such check. A multi-row (grouped-prefill protocol) call with the capability
+    /// is qualified for eager HIP only, so a retained body (recording or a
+    /// prepared PM4/AQL route) of it is refused too.
     fn note_retained_route_identity(&self, gpu: &mut Gpu) -> Result<(), DispatchError> {
+        let mutable = self.carried_mutable_residency();
+        if mutable.is_some() && gpu.graphs.capture_mode {
+            return Err(invalid(
+                "mutable residency: a sealed MoE call cannot be captured into a HIP graph; \
+                 a graph launch carries no image epoch or generation lease authority",
+            ));
+        }
         if !gpu.replay.retained_body_active() {
             return Ok(());
+        }
+        if mutable.is_some() && matches!(self.params, SealedParams::Prefill(_)) {
+            return Err(invalid(
+                "mutable residency: a multi-row (grouped-prefill protocol) call runs eager HIP \
+                 only; a retained or recorded verify body is not qualified",
+            ));
         }
         let specialized = match &self.params {
             SealedParams::Decode(params) => params.route_policy.is_some(),
@@ -2874,7 +3266,7 @@ impl SealedMoeCall<'_> {
             .live
             .as_ref()
             .is_some_and(|live| live.tier.is_some());
-        if !specialized && !tier_bound {
+        if !specialized && !tier_bound && mutable.is_none() {
             return Ok(());
         }
         if self.experts.cache.live.is_none() {
@@ -2895,7 +3287,23 @@ impl SealedMoeCall<'_> {
                 .note_route_identity(key, &identity)
                 .map_err(|reason| invalid(reason))?;
         }
+        if let Some(residency) = mutable {
+            gpu.replay
+                .note_launch_authority(residency, residency.owner_generation())
+                .map_err(|reason| invalid(reason))?;
+        }
         Ok(())
+    }
+
+    /// The mutable placement capability this call carries: its routed-expert
+    /// set's, else the one its live binding was made with (the two are checked
+    /// equal by `validate_live_binding` before any launch).
+    fn carried_mutable_residency(&self) -> Option<&MutableExpertResidency> {
+        let from_call = match &self.params {
+            SealedParams::Decode(params) => params.routed_experts.mutable_residency(),
+            SealedParams::Prefill(params) => params.routed_experts.mutable_residency(),
+        };
+        from_call.or_else(|| self.experts.cache.mutable_residency())
     }
 }
 
@@ -3031,6 +3439,7 @@ pub fn seal_decode<'a>(
     let router = match params.recipe {
         crate::families::moe::MoeRecipe::SoftmaxGatedShared { .. } => MoeRouterInput::SoftmaxTopK,
         crate::families::moe::MoeRecipe::SigmoidRoutedNoShared => MoeRouterInput::SigmoidTopK,
+        crate::families::moe::MoeRecipe::SoftmaxRoutedNoShared => MoeRouterInput::SoftmaxTopK,
     };
     seal_decode_with_router(experts, ctx, params, router)
 }
@@ -3045,6 +3454,7 @@ fn seal_decode_with_router<'a>(
     let expected = match params.recipe {
         crate::families::moe::MoeRecipe::SoftmaxGatedShared { .. } => MoeRouterInput::SoftmaxTopK,
         crate::families::moe::MoeRecipe::SigmoidRoutedNoShared => MoeRouterInput::SigmoidTopK,
+        crate::families::moe::MoeRecipe::SoftmaxRoutedNoShared => MoeRouterInput::SoftmaxTopK,
     };
     if router != expected {
         return Err(invalid(
@@ -3145,21 +3555,21 @@ fn prepare_decode<'a>(
     require_context_device(ctx, experts)?;
     require_recipe_feature(params.recipe)?;
     resolve_decode_normalization(ctx, &mut params)?;
-    if params.recipe == MoeRecipe::SigmoidRoutedNoShared {
+    if params.recipe.routed_only() {
         if !sigmoid_decode_width_ok(&params) {
             return Err(invalid(format!(
-                "sigmoid MoE decode requires k=8 (1..={MOE_BIASED_SIGMOID_MAX_K} with a selection bias), got {}",
+                "routed-only MoE decode requires k=8 (1..={MOE_BIASED_SIGMOID_MAX_K} with a selection bias), got {}",
                 params.k
             )));
         }
         if params.ep_mode != MoeEpMode::None {
             return Err(invalid(
-                "sigmoid MoE decode does not support expert-parallel execution",
+                "routed-only MoE decode does not support expert-parallel execution",
             ));
         }
         if params.defer_routed_combine {
             return Err(invalid(
-                "sigmoid MoE decode does not support deferred combine",
+                "routed-only MoE decode does not support deferred combine",
             ));
         }
     }
@@ -3254,6 +3664,7 @@ pub fn preflight_decode<'a>(
     let router = match params.recipe {
         MoeRecipe::SoftmaxGatedShared { .. } => MoeRouterInput::SoftmaxTopK,
         MoeRecipe::SigmoidRoutedNoShared => MoeRouterInput::SigmoidTopK,
+        MoeRecipe::SoftmaxRoutedNoShared => MoeRouterInput::SoftmaxTopK,
     };
     let (params, router) = prepare_decode(&experts, ctx, params, router)?;
     let _selection = moe_program::select_decode(ctx, &params, router)?;
@@ -3334,6 +3745,7 @@ pub fn seal_prefill<'a>(
             _ => MoeRouterInput::SoftmaxTopK,
         },
         crate::families::moe::MoeRecipe::SigmoidRoutedNoShared => MoeRouterInput::SigmoidTopK,
+        crate::families::moe::MoeRecipe::SoftmaxRoutedNoShared => MoeRouterInput::SoftmaxTopK,
     };
     seal_prefill_with_router(experts, ctx, params, router)
 }
@@ -3366,6 +3778,7 @@ fn prepare_prefill<'a>(
             _ => MoeRouterInput::SoftmaxTopK,
         },
         crate::families::moe::MoeRecipe::SigmoidRoutedNoShared => MoeRouterInput::SigmoidTopK,
+        crate::families::moe::MoeRecipe::SoftmaxRoutedNoShared => MoeRouterInput::SoftmaxTopK,
     };
     if router != expected {
         return Err(invalid(
@@ -3400,7 +3813,7 @@ fn seal_prefill_with_router<'a>(
         protocol: MoeProtocol::GroupedPrefill,
         router,
         contribution,
-        shared: if params.recipe == crate::families::moe::MoeRecipe::SigmoidRoutedNoShared {
+        shared: if params.recipe.routed_only() {
             MoeSharedContribution::None
         } else {
             MoeSharedContribution::PerRankResidual
@@ -3433,6 +3846,7 @@ pub fn preflight_prefill<'a>(
             _ => MoeRouterInput::SoftmaxTopK,
         },
         MoeRecipe::SigmoidRoutedNoShared => MoeRouterInput::SigmoidTopK,
+        MoeRecipe::SoftmaxRoutedNoShared => MoeRouterInput::SoftmaxTopK,
     };
     let (params, _router) = prepare_prefill(&experts, ctx, params, router)?;
     let _selection = moe_program::select_prefill(ctx, &params)?;
@@ -3709,13 +4123,21 @@ fn validate_shared_decode(params: &MoeParams<'_>, hidden: usize) -> Result<(), D
         (MoeRecipe::SoftmaxGatedShared { .. }, Some(_), None) => Err(invalid(
             "shared decode weights require shared dtype metadata",
         )),
-        (MoeRecipe::SigmoidRoutedNoShared, None, None) => Ok(()),
-        (MoeRecipe::SigmoidRoutedNoShared, Some(_), _) => Err(invalid(
-            "SigmoidRoutedNoShared decode cannot bind shared weights",
-        )),
-        (MoeRecipe::SigmoidRoutedNoShared, None, Some(_)) => Err(invalid(
-            "SigmoidRoutedNoShared decode cannot bind shared dtypes",
-        )),
+        (MoeRecipe::SigmoidRoutedNoShared | MoeRecipe::SoftmaxRoutedNoShared, None, None) => Ok(()),
+        (
+            recipe @ (MoeRecipe::SigmoidRoutedNoShared | MoeRecipe::SoftmaxRoutedNoShared),
+            Some(_),
+            _,
+        ) => Err(invalid(format!(
+            "{recipe:?} decode cannot bind shared weights"
+        ))),
+        (
+            recipe @ (MoeRecipe::SigmoidRoutedNoShared | MoeRecipe::SoftmaxRoutedNoShared),
+            None,
+            Some(_),
+        ) => Err(invalid(format!(
+            "{recipe:?} decode cannot bind shared dtypes"
+        ))),
     }
 }
 
@@ -3783,21 +4205,41 @@ fn validate_shared_prefill(
         (MoeRecipe::SoftmaxGatedShared { .. }, Some(_), None) => Err(invalid(
             "shared prefill weights require shared dtype metadata",
         )),
-        (MoeRecipe::SigmoidRoutedNoShared, None, None) => Ok(()),
-        (MoeRecipe::SigmoidRoutedNoShared, Some(_), _) => Err(invalid(
-            "SigmoidRoutedNoShared prefill cannot bind shared weights",
-        )),
-        (MoeRecipe::SigmoidRoutedNoShared, None, Some(_)) => Err(invalid(
-            "SigmoidRoutedNoShared prefill cannot bind shared dtypes",
-        )),
+        (MoeRecipe::SigmoidRoutedNoShared | MoeRecipe::SoftmaxRoutedNoShared, None, None) => Ok(()),
+        (
+            recipe @ (MoeRecipe::SigmoidRoutedNoShared | MoeRecipe::SoftmaxRoutedNoShared),
+            Some(_),
+            _,
+        ) => Err(invalid(format!(
+            "{recipe:?} prefill cannot bind shared weights"
+        ))),
+        (
+            recipe @ (MoeRecipe::SigmoidRoutedNoShared | MoeRecipe::SoftmaxRoutedNoShared),
+            None,
+            Some(_),
+        ) => Err(invalid(format!(
+            "{recipe:?} prefill cannot bind shared dtypes"
+        ))),
     }
 }
 
 fn validate_decode(
-    _ctx: &DispatchCtx,
+    ctx: &DispatchCtx,
     experts: &BoundMoeExperts<'_>,
     params: &MoeParams<'_>,
 ) -> Result<(), DispatchError> {
+    if params.routed_experts.mutable_residency().is_some() && ctx.arch.arch() != "gfx1201" {
+        return Err(invalid("mutable residency decode requires exact gfx1201"));
+    }
+    if params.routed_experts.mutable_residency().is_some()
+        && (params.cpu_deferred_experts
+            || params.routed_experts.cpu_split().is_some()
+            || params.ep_mode != MoeEpMode::None)
+    {
+        return Err(invalid(
+            "mutable residency decode refuses CPU splice/split and EP",
+        ));
+    }
     if params.batch_size != 1 {
         return Err(invalid(format!(
             "indexed decode requires batch_size=1, got {}",
@@ -3817,13 +4259,13 @@ fn validate_decode(
     if params.defer_routed_combine && params.routed_out.is_some() {
         return Err(invalid("deferred routed combine requires routed_out=None"));
     }
-    if params.recipe == MoeRecipe::SigmoidRoutedNoShared
+    if params.recipe.routed_only()
         && (!sigmoid_decode_width_ok(params)
             || params.ep_mode != MoeEpMode::None
             || params.defer_routed_combine)
     {
         return Err(invalid(
-            "sigmoid MoE decode requires k=8 (k<=8 with a selection bias), no EP, and no deferred combine",
+            "routed-only MoE decode requires k=8 (k<=8 with a selection bias), no EP, and no deferred combine",
         ));
     }
     validate_selection_bias(params)?;
@@ -3946,11 +4388,99 @@ fn validate_decode(
     Ok(())
 }
 
+/// Admission of a grouped-prefill-protocol call over a mutable-residency expert set: an
+/// exact-cache verify or repair window, or a short dirty prompt tile that reads the published
+/// residency (PLAN A2; `docs/expert-cache/ROUTE-INVENTORY.md` §7).
+///
+/// Every kernel the admitted route can launch reads the routed pointer tables through the
+/// table address in its kernarg at execute time, at any row count. Everything that reads
+/// table contents at plan or bind time, or leaves the device, is refused here, before sealing:
+/// * exact gfx1201 and at least 2 rows (one row is the indexed decode seal). No upper bound:
+///   the rows only pick among the qualified arms; the tile that would read a stage is
+///   refused by the stage-table rule below;
+/// * the sealed QT44/QT53 grouped route only: no generic, FP8 or expert-slab lowering and
+///   no expert-IU4 or MQ2-Lloyd arm (GU-14/DOWN-13, GU-16/DOWN-15 are not reachable);
+/// * no stage tables (TAB-3/TAB-5 are filled from host entries at plan time);
+/// * no CPU splice or split (HOST-1..4) and no EP partial, gather or exchange;
+/// * no AWQ or dtype-tag tables.
+///
+/// Kernel selection then reads only the binding's plan-derived host bit (the tier
+/// identity's `any_host`), never the current placement, and the call's launch authority
+/// is its live reader lease at the current image epoch ([`validate_live_binding`]).
+fn validate_mutable_prefill(
+    ctx: &DispatchCtx,
+    params: &MoePrefillParams<'_>,
+) -> Result<(), DispatchError> {
+    use crate::families::moe::MoeRouteCapability::{Qt44Qt53Grouped, Qt44Qt53GroupedSymmetric};
+    if ctx.arch.arch() != "gfx1201" {
+        return Err(invalid("mutable residency prefill requires exact gfx1201"));
+    }
+    if params.batch_size < 2 {
+        return Err(invalid(format!(
+            "mutable residency prefill serves windows and prompt tiles of at least 2 rows, got {} rows",
+            params.batch_size
+        )));
+    }
+    if !params.route_policy.is_some_and(|policy| {
+        matches!(
+            policy.capability,
+            Qt44Qt53Grouped | Qt44Qt53GroupedSymmetric
+        )
+    }) || params.expert_iu4.is_some()
+        || params.mq2_lloyd.is_some()
+    {
+        return Err(invalid(
+            "mutable residency prefill requires the sealed QT44/QT53 grouped route",
+        ));
+    }
+    if params.expert_stage_ptrs.is_some() {
+        return Err(invalid(
+            "mutable residency prefill refuses stage tables (filled from host entries at plan time)",
+        ));
+    }
+    if params.cpu_deferred_experts
+        || params.routed_experts.cpu_split().is_some()
+        || params.routed_out.is_some()
+        || params.ep_row_gather.is_some()
+        || params.ep_tile_exchange.is_some()
+        || params.shared_down_out.is_some()
+        || !matches!(params.prelude.route, PrefillRouteMode::Replicated)
+    {
+        return Err(invalid(
+            "mutable residency prefill refuses CPU splice/split and EP",
+        ));
+    }
+    if params.expert_down_awq_ptrs.is_some()
+        || params.down_awq_scale.is_some()
+        || params.expert_dtype_tags.is_some()
+    {
+        return Err(invalid(
+            "mutable residency prefill refuses AWQ and dtype-tag tables",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_prefill(
-    _ctx: &DispatchCtx,
+    ctx: &DispatchCtx,
     experts: &BoundMoeExperts<'_>,
     params: &MoePrefillParams<'_>,
 ) -> Result<(), DispatchError> {
+    let mutable = params.routed_experts.mutable_residency().is_some();
+    if mutable {
+        validate_mutable_prefill(ctx, params)?;
+        // Launch authority before any other work: the window's reader lease at the current
+        // image epoch, and the published entries it leased.
+        validate_live_binding(
+            experts,
+            Some(params.routed_experts),
+            params.expert_gate_up_ptrs,
+            params.expert_down_ptrs,
+            params.expert_down_awq_ptrs,
+            params.expert_dtype_tags,
+            params.expert_ptrs_host,
+        )?;
+    }
     if params.batch_size == 0 {
         return Err(invalid("grouped prefill batch_size is zero"));
     }
@@ -3964,16 +4494,16 @@ fn validate_prefill(
             params.k_top, params.n_exp
         )));
     }
-    if params.recipe == MoeRecipe::SigmoidRoutedNoShared {
+    if params.recipe.routed_only() {
         if params.k_top != 8 {
             return Err(invalid(format!(
-                "sigmoid MoE prefill requires k_top=8, got {}",
+                "routed-only MoE prefill requires k_top=8, got {}",
                 params.k_top
             )));
         }
         if !matches!(params.prelude.route, PrefillRouteMode::Replicated) {
             return Err(invalid(
-                "sigmoid MoE prefill requires replicated route authority",
+                "routed-only MoE prefill requires replicated route authority",
             ));
         }
     }
@@ -4010,6 +4540,13 @@ fn validate_prefill(
             "prefill router scores shape {:?} must be [{}, {}]",
             params.prelude.router_scores.shape, params.batch_size, params.n_exp
         )));
+    }
+    if params.recipe == MoeRecipe::SoftmaxRoutedNoShared
+        && params.prelude.router_scores.buf.as_ptr() == params.prelude.router_logits.buf.as_ptr()
+    {
+        return Err(invalid(
+            "routed-only softmax prefill needs router scores distinct from the logits",
+        ));
     }
     require_elements(
         params.prelude.router_scores,
@@ -4049,15 +4586,19 @@ fn validate_prefill(
         params.dtypes.per_expert_gate_up.as_deref(),
         params.dtypes.per_expert_down.as_deref(),
     )?;
-    validate_live_binding(
-        experts,
-        Some(params.routed_experts),
-        params.expert_gate_up_ptrs,
-        params.expert_down_ptrs,
-        params.expert_down_awq_ptrs,
-        params.expert_dtype_tags,
-        None,
-    )?;
+    if !mutable {
+        // A frozen binding's host entries are not read here (the historical prefill
+        // contract); a mutable one was checked under its lease above.
+        validate_live_binding(
+            experts,
+            Some(params.routed_experts),
+            params.expert_gate_up_ptrs,
+            params.expert_down_ptrs,
+            params.expert_down_awq_ptrs,
+            params.expert_dtype_tags,
+            None,
+        )?;
+    }
     validate_dtype_tag_table(
         params.expert_dtype_tags,
         params.n_exp,
@@ -4456,11 +4997,59 @@ fn build_live_binding(
                 "live routed expert table is missing expert {index}"
             ))
         })?;
+        if routed_experts.mutable_residency().is_some()
+            && (gate_up.awq_scale.is_some() || down.awq_scale.is_some())
+        {
+            return Err(invalid(
+                "mutable residency canonical experts refuse AWQ scales",
+            ));
+        }
         let gate_up = bind_live_weight(metadata, &gate_up, true, index, "gate/up")?;
         let down = bind_live_weight(metadata, &down, false, index, "down")?;
         live_experts.push((gate_up, down));
     }
 
+    let mutable_residency = routed_experts.mutable_residency().cloned();
+    if let Some(residency) = &mutable_residency {
+        if routed_experts.immutable_identity().is_none()
+            || down_awq_ptrs.is_some()
+            || dtype_tags.is_some()
+            || live_experts
+                .iter()
+                .any(|(gu, dn)| gu.dtype != DType::MQ4G256V2 || dn.dtype != DType::MQ4G128V2)
+        {
+            return Err(invalid(
+                "mutable residency requires immutable canonical QT44/QT53 experts without AWQ/tags",
+            ));
+        }
+        let spans = |gate_up: bool| {
+            live_experts
+                .iter()
+                .map(|(gu, dn)| {
+                    let tensor = if gate_up { &gu.buffer } else { &dn.buffer };
+                    ResidencySpan {
+                        address: tensor.ptr,
+                        bytes: tensor.byte_capacity,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        residency
+            .validate_binding(
+                residency.owner_generation(),
+                &spans(true),
+                &spans(false),
+                ResidencySpan {
+                    address: gate_up_identity.ptr,
+                    bytes: gate_up_identity.byte_capacity,
+                },
+                ResidencySpan {
+                    address: down_identity.ptr,
+                    bytes: down_identity.byte_capacity,
+                },
+            )
+            .map_err(invalid)?;
+    }
     let mut canonical = format!("single-live/v1|n|{n_experts}|experts|");
     for (index, (gate_up, down)) in live_experts.iter().enumerate() {
         canonical.push_str(&format!(
@@ -4495,6 +5084,10 @@ fn build_live_binding(
         canonical.push_str(&tier_identity_suffix(tier));
     }
 
+    if let Some(residency) = &mutable_residency {
+        canonical.push('|');
+        canonical.push_str(residency.stable_fingerprint());
+    }
     let (gate_up_entries, down_entries) = live_entry_ptrs(&live_experts);
     if let Some(tier) = &tier {
         for index in 0..n_experts {
@@ -4522,6 +5115,7 @@ fn build_live_binding(
         dtype_tags: dtype_tag_identity,
         mapping_fingerprint: fingerprint_hex(&canonical),
         source_identity: routed_experts.immutable_identity(),
+        mutable_residency,
         gate_up_entries,
         down_entries,
         tier,
@@ -4762,6 +5356,7 @@ fn build_compact_live_binding(
         dtype_tags: dtype_tag_identity,
         mapping_fingerprint: fingerprint_hex(&canonical),
         source_identity: None,
+        mutable_residency: None,
         gate_up_entries,
         down_entries,
         tier: None,
@@ -4986,6 +5581,70 @@ fn table_has_mixed_dtypes(table: &ExpertTable) -> Result<bool, DispatchError> {
     Ok(mixed)
 }
 
+/// Revalidate the complete live expert binding before a retained HIP/PM4/AQL
+/// replay, which bypasses the ordinary per-layer decode sealer. This checks
+/// immutable canonical/tier/table ownership as well as the sanctioned current
+/// mapping. A mutable binding requires its active token guard and exact host
+/// mirrors; obtaining retained identity strings alone is not launch authority.
+///
+/// The caller must also validate the retained route identities and executing
+/// device, and retain the token guard through proven GPU retirement.
+///
+/// Per-binding content validation only. The submission authority itself (live
+/// generation lease at the current image epoch) is also verified by
+/// `ReplayController::authorize_retained_launch` inside every retained replay
+/// entry (AQL, PM4, PM4 profile, recorded-HIP, railgun twin), for every arch,
+/// from the authority the recording sealed call registered; an arch does not
+/// need to call this function for that guarantee.
+pub fn validate_retained_moe_binding(
+    experts: &BoundMoeExperts<'_>,
+    routed_experts: &dyn RoutedExpertWeights,
+    gate_up_ptrs: &GpuTensor,
+    down_ptrs: &GpuTensor,
+    down_awq_ptrs: Option<&GpuTensor>,
+    dtype_tags: Option<&GpuTensor>,
+    host_entries: Option<MoePointerEntries<'_>>,
+) -> Result<(), DispatchError> {
+    validate_live_binding(
+        experts,
+        Some(routed_experts),
+        gate_up_ptrs,
+        down_ptrs,
+        down_awq_ptrs,
+        dtype_tags,
+        host_entries,
+    )
+}
+
+/// Validate the full frozen pointer-table mirrors for a retained verify body.
+/// Mutable Prefill remains eager-only and cannot use this proof.
+/// Both complete host mirrors are required: retained bodies bypass the sealer,
+/// so every live entry must still match the mapping bound before capture.
+pub fn validate_retained_frozen_moe_binding(
+    experts: &BoundMoeExperts<'_>,
+    routed_experts: &dyn RoutedExpertWeights,
+    gate_up_ptrs: &GpuTensor,
+    down_ptrs: &GpuTensor,
+    down_awq_ptrs: Option<&GpuTensor>,
+    dtype_tags: Option<&GpuTensor>,
+    host_entries: MoePointerEntries<'_>,
+) -> Result<(), DispatchError> {
+    if routed_experts.mutable_residency().is_some() {
+        return Err(invalid(
+            "mutable residency cannot use the frozen retained MoE binding proof",
+        ));
+    }
+    validate_retained_moe_binding(
+        experts,
+        routed_experts,
+        gate_up_ptrs,
+        down_ptrs,
+        down_awq_ptrs,
+        dtype_tags,
+        Some(host_entries),
+    )
+}
+
 fn validate_live_binding(
     experts: &BoundMoeExperts<'_>,
     routed_experts: Option<&dyn RoutedExpertWeights>,
@@ -5032,10 +5691,24 @@ fn validate_live_binding(
             ));
         }
     }
+    match (&live.mutable_residency, routed_experts.mutable_residency()) {
+        (None, None) => {}
+        (Some(expected), Some(actual)) if expected == actual => {}
+        _ => {
+            return Err(invalid(
+                "mutable residency capability/owner generation changed",
+            ))
+        }
+    }
     // The set this binding was captured from promised immutability: its id
     // stands for every expert identity checked at bind time.
     let bound_source = live.source_identity.is_some()
         && routed_experts.immutable_identity() == live.source_identity;
+    if live.mutable_residency.is_some() && !bound_source {
+        return Err(invalid(
+            "mutable residency canonical source identity changed",
+        ));
+    }
     if !bound_source {
         for (index, (expected_gate_up, expected_down)) in live.experts.iter().enumerate() {
             let (gate_up, down) = routed_experts.get(index).ok_or_else(|| {
@@ -5053,7 +5726,19 @@ fn validate_live_binding(
     // Table *contents*, not just the table tensor: a replay dereferences these
     // entries without re-uploading them, so each entry must point at the live
     // expert tensor it claims to name. Mirrors the compact path's check.
-    if let Some(entries) = host_entries {
+    if let Some(residency) = &live.mutable_residency {
+        // Submission authority, not identity: the live generation lease at the
+        // current image epoch (the same check every retained replay entry runs).
+        residency
+            .authorize_launch(residency.owner_generation())
+            .map_err(invalid)?;
+        let entries = host_entries.ok_or_else(|| {
+            invalid("mutable residency requires the published host pointer entries")
+        })?;
+        residency
+            .validate_current_entries(entries.gate_up, entries.down)
+            .map_err(invalid)?;
+    } else if let Some(entries) = host_entries {
         if entries.gate_up.len() != live.experts.len() || entries.down.len() != live.experts.len() {
             return Err(invalid(format!(
                 "expert pointer entries cover {} gate/up and {} down, expected {}",
@@ -5600,6 +6285,762 @@ mod tests {
             dtype_rotation_plan(dtype),
         )
         .unwrap()
+    }
+
+    struct MutableRouted<'a> {
+        inner: &'a FakeRouted,
+        residency: MutableExpertResidency,
+        identity: u64,
+    }
+    impl RoutedExpertWeights for MutableRouted<'_> {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn get(&self, expert: usize) -> Option<(WeightRef<'_>, WeightRef<'_>)> {
+            self.inner.get(expert)
+        }
+        fn immutable_identity(&self) -> Option<u64> {
+            Some(self.identity)
+        }
+        fn mutable_residency(&self) -> Option<&MutableExpertResidency> {
+            Some(&self.residency)
+        }
+    }
+
+    fn mutable_table() -> ExpertTable {
+        ExpertTable::new(
+            (0..2)
+                .map(|index| {
+                    ExpertMetadata::new(
+                        index,
+                        0,
+                        index,
+                        ExpertResources::fused(
+                            resource(&format!("mgu{index}"), DType::MQ4G256V2, &[8, 256]),
+                            resource(&format!("mdn{index}"), DType::MQ4G128V2, &[4, 128]),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn mutable_capability(fixture: &LiveFixture, generation: u64) -> MutableExpertResidency {
+        use crate::families::moe::{MutableExpertResidencySpec, ResidencySlot};
+        let span = |tensor: &GpuTensor| ResidencySpan {
+            address: tensor.buf.as_ptr() as usize,
+            bytes: tensor.buf.size(),
+        };
+        let gu: Vec<_> = fixture
+            .routed
+            .experts
+            .iter()
+            .map(|e| span(&e.gate_up.buf))
+            .collect();
+        let dn: Vec<_> = fixture
+            .routed
+            .experts
+            .iter()
+            .map(|e| span(&e.down.buf))
+            .collect();
+        // SAFETY: these CPU-only synthetic descriptors never launch or
+        // dereference the addresses; no real allocation can be freed here.
+        unsafe {
+            MutableExpertResidency::new(MutableExpertResidencySpec {
+                owner_generation: generation,
+                slots: vec![ResidencySlot {
+                    gate_up: ResidencySpan {
+                        address: 0x9000_0000,
+                        bytes: gu[0].bytes,
+                    },
+                    down: ResidencySpan {
+                        address: 0x9001_0000,
+                        bytes: dn[0].bytes,
+                    },
+                }],
+                canonical_gate_up: gu,
+                canonical_down: dn,
+                gate_up_table: span(&fixture.gate_up_ptrs),
+                down_table: span(&fixture.down_ptrs),
+                keepalive: std::sync::Arc::new(()),
+            })
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn mutable_live_mapping_is_guarded_and_retained_identity_excludes_epoch() {
+        use crate::families::moe::{ResidencyLocation, ResidencyPublication, ResidencySlotTicket};
+        let table = mutable_table();
+        let fixture = live_fixture(&table, 0x5000_0000);
+        let residency = mutable_capability(&fixture, 7);
+        let routed = MutableRouted {
+            inner: &fixture.routed,
+            residency: residency.clone(),
+            identity: 77,
+        };
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        cache
+            .bind_live(
+                &table,
+                &routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                None,
+            )
+            .unwrap();
+        let identities = cache.retained_route_identities(&table, 3).unwrap();
+        let initial = residency.snapshot().unwrap();
+        let bound = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        assert!(
+            validate_retained_moe_binding(
+                &bound,
+                &routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                None,
+                Some(MoePointerEntries {
+                    gate_up: &initial.gate_up,
+                    down: &initial.down,
+                }),
+            )
+            .is_err(),
+            "unacquired tables cannot launch"
+        );
+        let ticket = ResidencySlotTicket {
+            slot: 0,
+            expert: 0,
+            generation: 1,
+        };
+        // SAFETY: metadata-only transaction, no GPU reads or uploads exist.
+        let snapshot = unsafe {
+            residency.publish_after_gpu_wait(
+                ResidencyPublication {
+                    expected_epoch: 0,
+                    mapping: vec![
+                        ResidencyLocation::Slot(ticket),
+                        ResidencyLocation::Canonical,
+                    ],
+                    completed_slots: vec![ticket],
+                },
+                |_| Ok(()),
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            cache.retained_route_identities(&table, 3).unwrap(),
+            identities
+        );
+        let guard = residency.begin_token(snapshot.epoch).unwrap();
+        let entries = || MoePointerEntries {
+            gate_up: &snapshot.gate_up,
+            down: &snapshot.down,
+        };
+        validate_retained_moe_binding(
+            &bound,
+            &routed,
+            &fixture.gate_up_ptrs,
+            &fixture.down_ptrs,
+            None,
+            None,
+            Some(entries()),
+        )
+        .unwrap();
+        assert!(
+            validate_retained_moe_binding(
+                &bound,
+                &routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                None,
+                Some(MoePointerEntries {
+                    gate_up: &[0xdead, snapshot.gate_up[1]],
+                    down: &snapshot.down,
+                }),
+            )
+            .is_err(),
+            "unapproved host pointer must be rejected"
+        );
+        let swapped = live_tensor(0x9002_0000, 16, &[4], DType::F32);
+        assert!(validate_retained_moe_binding(
+            &bound,
+            &routed,
+            &swapped,
+            &fixture.down_ptrs,
+            None,
+            None,
+            Some(entries()),
+        )
+        .is_err());
+        let changed = MutableRouted {
+            inner: &fixture.routed,
+            residency: mutable_capability(&fixture, 8),
+            identity: 77,
+        };
+        assert!(validate_retained_moe_binding(
+            &bound,
+            &changed,
+            &fixture.gate_up_ptrs,
+            &fixture.down_ptrs,
+            None,
+            None,
+            Some(entries()),
+        )
+        .is_err());
+        let changed_source = MutableRouted {
+            inner: &fixture.routed,
+            residency: residency.clone(),
+            identity: 78,
+        };
+        assert!(validate_retained_moe_binding(
+            &bound,
+            &changed_source,
+            &fixture.gate_up_ptrs,
+            &fixture.down_ptrs,
+            None,
+            None,
+            Some(entries()),
+        )
+        .is_err());
+
+        // Frozen None capability keeps the original exact-entry check.
+        let mut frozen = table.prepare_binding(0, 1, 0).unwrap();
+        bind_fixture(&table, &mut frozen, &fixture);
+        let frozen_bound = BoundMoeExperts::from_cache(&table, &frozen).unwrap();
+        assert!(
+            validate_retained_moe_binding(
+                &frozen_bound,
+                &fixture.routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                None,
+                Some(entries()),
+            )
+            .is_err(),
+            "frozen binding cannot adopt a slot"
+        );
+        // SAFETY: no GPU work was submitted.
+        unsafe { guard.retire_after_gpu_wait() }.unwrap();
+    }
+
+    #[test]
+    fn retained_binding_checks_every_frozen_gate_up_and_down_entry() {
+        let table = ExpertTable::new(
+            [
+                (DType::MQ4G256V2, DType::MQ4G128V2),
+                (DType::MQ3I4G128R256, DType::MQ3I4G128R128),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (gate_up, down))| {
+                ExpertMetadata::new(
+                    index,
+                    0,
+                    index,
+                    ExpertResources::fused(
+                        resource(&format!("gate_up_{index}"), gate_up, &[8, 256]),
+                        resource(&format!("down_{index}"), down, &[4, 256]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect(),
+        )
+        .unwrap();
+        let mut fixture = live_fixture(&table, 0x5A00_0000);
+        let n_experts = table.n_experts();
+        let tag_bytes = n_experts + dtype_tag_tail_bytes(&table).unwrap();
+        fixture.dtype_tags = Some(live_tensor(
+            0x5B00_0000,
+            tag_bytes,
+            &[n_experts],
+            DType::Raw,
+        ));
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        bind_fixture(&table, &mut cache, &fixture);
+        let bound = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let gate_up = fixture
+            .routed
+            .experts
+            .iter()
+            .map(|expert| expert.gate_up.buf.buf.as_ptr() as usize)
+            .collect::<Vec<_>>();
+        let down = fixture
+            .routed
+            .experts
+            .iter()
+            .map(|expert| expert.down.buf.buf.as_ptr() as usize)
+            .collect::<Vec<_>>();
+        let validate = |gate_up: &[usize], down: &[usize], dtype_tags: Option<&GpuTensor>| {
+            validate_retained_frozen_moe_binding(
+                &bound,
+                &fixture.routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                dtype_tags,
+                MoePointerEntries { gate_up, down },
+            )
+        };
+        validate(&gate_up, &down, fixture.dtype_tags.as_ref()).unwrap();
+
+        let missing_tags = validate(&gate_up, &down, None).unwrap_err();
+        assert!(format!("{missing_tags:?}").contains("dtype tag table is missing from the call"));
+
+        let wrong_tags = live_tensor(0x5B00_1000, tag_bytes, &[n_experts], DType::Raw);
+        let wrong_tag = validate(&gate_up, &down, Some(&wrong_tags)).unwrap_err();
+        assert!(format!("{wrong_tag:?}").contains("dtype tag table live buffer identity differs"));
+
+        let mut changed_gate_up = gate_up.clone();
+        *changed_gate_up.last_mut().unwrap() ^= 0x100;
+        assert!(validate(&changed_gate_up, &down, fixture.dtype_tags.as_ref()).is_err());
+
+        let mut changed_down = down.clone();
+        *changed_down.last_mut().unwrap() ^= 0x100;
+        assert!(validate(&gate_up, &changed_down, fixture.dtype_tags.as_ref()).is_err());
+    }
+
+    fn bound_mutable_cache(
+        table: &ExpertTable,
+        fixture: &LiveFixture,
+        residency: &MutableExpertResidency,
+        identity: u64,
+    ) -> ExpertBindingCache {
+        let routed = MutableRouted {
+            inner: &fixture.routed,
+            residency: residency.clone(),
+            identity,
+        };
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        cache
+            .bind_live(
+                table,
+                &routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                None,
+            )
+            .unwrap();
+        cache
+    }
+
+    /// A2.3: under the mutable capability the latch identity is canonical
+    /// digest + table address/extent + owner generation. A remap keeps it, a
+    /// canonical / generation / source / table change breaks it, and a static
+    /// binding keeps its one pointer-level fingerprint pair.
+    #[test]
+    fn mutable_retained_identity_survives_remap_and_follows_canonical_change() {
+        use crate::families::moe::{ResidencyLocation, ResidencyPublication, ResidencySlotTicket};
+        let table = mutable_table();
+        let fixture = live_fixture(&table, 0x5600_0000);
+        let residency = mutable_capability(&fixture, 7);
+        let cache = bound_mutable_cache(&table, &fixture, &residency, 77);
+        let initial = cache.retained_route_identities(&table, 3).unwrap();
+        assert_eq!(initial.len(), 2);
+        assert!(initial[0].1.starts_with("mutable-route/v1|canon="));
+        assert!(initial[1].1.starts_with("mutable-layer/v1|layer=3|"));
+        let fingerprint = cache.live.as_ref().unwrap().mapping_fingerprint.clone();
+        assert!(initial
+            .iter()
+            .all(|(_, identity)| !identity.contains(&fingerprint)));
+        let gate_up_table = format!(
+            "gu={:x}:{}",
+            fixture.gate_up_ptrs.buf.as_ptr() as usize,
+            fixture.gate_up_ptrs.buf.size()
+        );
+        assert!(initial[1].1.contains(&gate_up_table), "{}", initial[1].1);
+        assert!(initial[1].1.contains("|gen=77"), "{}", initial[1].1);
+
+        // Two authorized remaps (different slot occupants and generations).
+        let mut controller = rdna_compute::replay::ReplayController::new(
+            rdna_compute::replay::ReplayBackendRequest::Auto,
+        );
+        for (key, identity) in &initial {
+            controller.note_route_identity(*key, identity).unwrap();
+        }
+        for (epoch, expert, generation) in [(0u64, 0usize, 1u64), (1, 1, 2)] {
+            let ticket = ResidencySlotTicket {
+                slot: 0,
+                expert,
+                generation,
+            };
+            let mut mapping = vec![ResidencyLocation::Canonical; 2];
+            mapping[expert] = ResidencyLocation::Slot(ticket);
+            // SAFETY: metadata-only transaction, no GPU reads or uploads exist.
+            unsafe {
+                residency.publish_after_gpu_wait(
+                    ResidencyPublication {
+                        expected_epoch: epoch,
+                        mapping,
+                        completed_slots: vec![ticket],
+                    },
+                    |_| Ok(()),
+                )
+            }
+            .unwrap();
+            let remapped = cache.retained_route_identities(&table, 3).unwrap();
+            assert_eq!(
+                remapped, initial,
+                "remap at epoch {epoch} moved the identity"
+            );
+            controller
+                .validate_route_identities(|key| {
+                    remapped
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| v.as_str())
+                })
+                .unwrap();
+        }
+
+        // Canonical change: owner generation, source identity, or moved canonical
+        // views / tables each break it.
+        let other_generation = mutable_capability(&fixture, 8);
+        let changed = bound_mutable_cache(&table, &fixture, &other_generation, 77);
+        assert_ne!(
+            changed.retained_route_identities(&table, 3).unwrap(),
+            initial,
+            "owner generation"
+        );
+        let changed = bound_mutable_cache(&table, &fixture, &residency, 78);
+        assert_ne!(
+            changed.retained_route_identities(&table, 3).unwrap(),
+            initial,
+            "source identity"
+        );
+        let moved = live_fixture(&table, 0x5700_0000);
+        let moved_residency = mutable_capability(&moved, 7);
+        let changed = bound_mutable_cache(&table, &moved, &moved_residency, 77);
+        let changed = changed.retained_route_identities(&table, 3).unwrap();
+        assert_ne!(changed, initial, "canonical views and tables");
+        assert!(controller
+            .validate_route_identities(|key| {
+                changed
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.as_str())
+            })
+            .is_err());
+
+        // A static binding of the same experts is untouched: one pair, the
+        // pointer-level mapping fingerprint.
+        let mut frozen = table.prepare_binding(0, 1, 0).unwrap();
+        bind_fixture(&table, &mut frozen, &fixture);
+        let live = frozen.live.as_ref().unwrap();
+        assert_eq!(
+            frozen.retained_route_identities(&table, 3).unwrap(),
+            vec![(live.table_identity, live.mapping_fingerprint.clone())]
+        );
+        assert!(frozen.mutable_residency().is_none());
+        assert!(cache.mutable_residency().is_some());
+    }
+
+    /// Submission authority is independent of the identity strings: with the
+    /// identity latched and equal, a launch still needs a live generation lease
+    /// at the current epoch, and the controller bypass entries refuse without it.
+    #[test]
+    fn mutable_launch_authority_is_checked_beyond_identity_and_registered_on_the_tape() {
+        let table = mutable_table();
+        let fixture = live_fixture(&table, 0x5800_0000);
+        let residency = mutable_capability(&fixture, 7);
+        let routed = MutableRouted {
+            inner: &fixture.routed,
+            residency: residency.clone(),
+            identity: 77,
+        };
+        let cache = bound_mutable_cache(&table, &fixture, &residency, 77);
+        let bound = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let snapshot = residency.snapshot().unwrap();
+        let validate = || {
+            validate_retained_moe_binding(
+                &bound,
+                &routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                None,
+                Some(MoePointerEntries {
+                    gate_up: &snapshot.gate_up,
+                    down: &snapshot.down,
+                }),
+            )
+        };
+        let error = format!("{:?}", validate().unwrap_err());
+        assert!(error.contains("no live generation lease"), "{error}");
+
+        // The tape registers the capability while it records; the bypass
+        // entries then follow the lease, whatever the identity says.
+        let mut controller = rdna_compute::replay::ReplayController::new(
+            rdna_compute::replay::ReplayBackendRequest::Auto,
+        );
+        let live = cache.mutable_residency().unwrap();
+        controller
+            .note_launch_authority(live, live.owner_generation())
+            .unwrap();
+        assert!(controller.authorize_retained_launch().is_err());
+        // SAFETY: nothing is prepared, so these cannot submit work.
+        assert!(unsafe { controller.replay_linear_aql(0) }
+            .unwrap_err()
+            .contains("no live generation lease"));
+        assert!(unsafe { controller.replay_pm4(0) }
+            .unwrap_err()
+            .contains("no live generation lease"));
+
+        let guard = residency.begin_token(snapshot.epoch).unwrap();
+        validate().unwrap();
+        controller.authorize_retained_launch().unwrap();
+        // A lease of a different owner generation never authorizes this tape.
+        assert!(residency
+            .authorize_launch(residency.owner_generation() + 1)
+            .is_err());
+        // SAFETY: no GPU work was submitted.
+        unsafe { guard.retire_after_gpu_wait() }.unwrap();
+        assert!(validate().is_err());
+        assert!(controller.authorize_retained_launch().is_err());
+
+        // A static binding registers nothing and is never refused.
+        let mut frozen = table.prepare_binding(0, 1, 0).unwrap();
+        bind_fixture(&table, &mut frozen, &fixture);
+        assert!(frozen.mutable_residency().is_none());
+        let static_controller = rdna_compute::replay::ReplayController::new(
+            rdna_compute::replay::ReplayBackendRequest::Auto,
+        );
+        assert_eq!(static_controller.launch_authority_count(), 0);
+        static_controller.authorize_retained_launch().unwrap();
+    }
+
+    #[test]
+    fn mutable_residency_admits_only_qualified_decode_windows_and_prompt_tiles() {
+        let table = mutable_table();
+        let fixture = live_fixture(&table, 0x5100_0000);
+        let routed = MutableRouted {
+            inner: &fixture.routed,
+            residency: mutable_capability(&fixture, 9),
+            identity: 79,
+        };
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        cache
+            .bind_live(
+                &table,
+                &routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                None,
+            )
+            .unwrap();
+        let bound = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let scratch = decode_scratch(0x5200_0000);
+        for (arch, cpu, ep, expected) in [
+            ("gfx1100", false, MoeEpMode::None, "exact gfx1201"),
+            ("gfx1200", false, MoeEpMode::None, "exact gfx1201"),
+            ("gfx1201", true, MoeEpMode::None, "CPU splice/split and EP"),
+            (
+                "gfx1201",
+                false,
+                MoeEpMode::RootRoutedPartial,
+                "CPU splice/split and EP",
+            ),
+        ] {
+            let ctx = DispatchCtx::for_test(arch);
+            let mut params = ep_decode_params(
+                &scratch,
+                &routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                0,
+                2,
+                2,
+                ep,
+                None,
+                false,
+            );
+            params.cpu_deferred_experts = cpu;
+            let error = validate_decode(&ctx, &bound, &params).unwrap_err();
+            assert!(format!("{error:?}").contains(expected), "{error:?}");
+        }
+        // The grouped-prefill protocol (an n-row verify/repair window or a short dirty prompt
+        // tile) is admitted only for a sealed QT44/QT53 replicated call of at least 2 rows on
+        // gfx1201, and then only under a live reader lease naming the published image.
+        use crate::families::moe::{
+            MoeRouteCapability, MoeRouteFormats, MoeRouteGeometry, MoeRoutePolicy,
+        };
+        let policy = |capability| MoeRoutePolicy {
+            capability,
+            geometry: MoeRouteGeometry {
+                experts: 512,
+                top_k: 10,
+                hidden: 2560,
+                routed_intermediate: 640,
+                shared_intermediate: 640,
+            },
+            formats: MoeRouteFormats {
+                router: DType::BF16,
+                shared_selector: DType::BF16,
+                shared_gate: DType::BF16,
+                shared_up: DType::BF16,
+                shared_down: DType::BF16,
+                routed_gate_up: DType::MQ4G256V2,
+                routed_down: DType::MQ4G128V2,
+            },
+            slab_cold_codec: None,
+            expert_keep_mask: 0,
+        };
+        let scratch = prefill_scratch(0x5300_0000);
+        let partial = &scratch.x_batch;
+        let window = |rows: usize| {
+            let mut params = ep_prefill_params(
+                &scratch,
+                &routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+            );
+            params.batch_size = rows;
+            params.prelude.route = PrefillRouteMode::Replicated;
+            params.route_policy = Some(policy(MoeRouteCapability::Qt44Qt53GroupedSymmetric));
+            params
+        };
+        let gfx1201 = DispatchCtx::for_test("gfx1201");
+        for rows in [2, 5, 9, 64, 65, 2047] {
+            validate_mutable_prefill(&gfx1201, &window(rows)).unwrap();
+        }
+        let mut plain = window(4);
+        plain.route_policy = Some(policy(MoeRouteCapability::Qt44Qt53Grouped));
+        validate_mutable_prefill(&gfx1201, &plain).unwrap();
+        type Mutate = fn(&mut MoePrefillParams<'_>);
+        let refusals: [(&str, usize, Mutate, &str); 7] = [
+            ("gfx1100", 4, |_| {}, "exact gfx1201"),
+            ("gfx1201", 1, |_| {}, "at least 2 rows"),
+            (
+                "gfx1201",
+                4,
+                |p| p.route_policy = None,
+                "sealed QT44/QT53 grouped route",
+            ),
+            (
+                "gfx1201",
+                4,
+                |p| {
+                    p.route_policy = p.route_policy.map(|mut policy| {
+                        policy.capability = MoeRouteCapability::SlabCodecGrouped;
+                        policy
+                    })
+                },
+                "sealed QT44/QT53 grouped route",
+            ),
+            (
+                "gfx1201",
+                4,
+                |p| {
+                    p.route_policy = p.route_policy.map(|mut policy| {
+                        policy.capability = MoeRouteCapability::Fp8B128Grouped;
+                        policy
+                    })
+                },
+                "sealed QT44/QT53 grouped route",
+            ),
+            (
+                "gfx1201",
+                4,
+                |p| p.cpu_deferred_experts = true,
+                "CPU splice/split and EP",
+            ),
+            (
+                "gfx1201",
+                4,
+                |p| p.expert_dtype_tags = Some(p.topk_indices),
+                "AWQ and dtype-tag",
+            ),
+        ];
+        for (arch, rows, mutate, expected) in refusals {
+            let mut params = window(rows);
+            mutate(&mut params);
+            let ctx = DispatchCtx::for_test(arch);
+            let error = validate_prefill(&ctx, &bound, &params).unwrap_err();
+            assert!(
+                format!("{error:?}").contains(expected),
+                "{arch} {rows}: {error:?}"
+            );
+        }
+        let mut ep_partial = window(4);
+        ep_partial.routed_out = Some(partial);
+        let error = validate_prefill(&gfx1201, &bound, &ep_partial).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("CPU splice/split and EP"),
+            "{error:?}"
+        );
+        // The fixture's own root-produced (compact EP) route.
+        let mut produce_root = ep_prefill_params(
+            &scratch,
+            &routed,
+            &fixture.gate_up_ptrs,
+            &fixture.down_ptrs,
+            None,
+        );
+        produce_root.batch_size = 4;
+        produce_root.route_policy = Some(policy(MoeRouteCapability::Qt44Qt53Grouped));
+        assert!(matches!(
+            produce_root.prelude.route,
+            PrefillRouteMode::ProduceRoot { .. }
+        ));
+        let error = validate_prefill(&gfx1201, &bound, &produce_root).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("CPU splice/split and EP"),
+            "{error:?}"
+        );
+
+        // Admitted shape: the lease must be live (checked first), and under it the host
+        // mirror of the published image is mandatory.
+        let snapshot = routed.residency.snapshot().unwrap();
+        let mut leased = window(4);
+        leased.expert_ptrs_host = Some(MoePointerEntries {
+            gate_up: &snapshot.gate_up,
+            down: &snapshot.down,
+        });
+        for params in [&window(4), &leased] {
+            let error = validate_prefill(&gfx1201, &bound, params).unwrap_err();
+            assert!(
+                format!("{error:?}").contains("no live generation lease"),
+                "{error:?}"
+            );
+        }
+        let guard = routed.residency.begin_token(snapshot.epoch).unwrap();
+        let error = validate_prefill(&gfx1201, &bound, &window(4)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("published host pointer entries"),
+            "{error:?}"
+        );
+        // Under the lease the binding and authority pass: whatever the synthetic shapes
+        // still refuse is not a residency check.
+        if let Err(error) = validate_prefill(&gfx1201, &bound, &leased) {
+            assert!(
+                !format!("{error:?}").contains("mutable residency"),
+                "{error:?}"
+            );
+        }
+        // A host mirror that is not the published image refuses even under the lease.
+        let stale = [0x1234usize, 0x5678];
+        leased.expert_ptrs_host = Some(MoePointerEntries {
+            gate_up: &stale,
+            down: &snapshot.down,
+        });
+        let error = validate_prefill(&gfx1201, &bound, &leased).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("published mapping"),
+            "{error:?}"
+        );
+        // SAFETY: no GPU work was submitted.
+        unsafe { guard.retire_after_gpu_wait() }.unwrap();
     }
 
     #[test]
@@ -7702,6 +9143,322 @@ mod tests {
             "{error:?}"
         );
     }
+
+    #[test]
+    fn routed_softmax_decode_runs_declared_unrotated_lloyd_without_a_gate_side() {
+        use crate::families::moe::{MoeEpMode, MoeMq2Lloyd, MoeRecipe};
+        let table = table(8, DType::MQ2G256LloydU);
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        let fixture = live_fixture(&table, 0x9c_0000);
+        bind_fixture(&table, &mut cache, &fixture);
+        let experts = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let ctx = DispatchCtx::for_test("gfx1151");
+        let scratch = decode_scratch(0x9d_0000);
+        let params = |declared: bool| {
+            let mut params = ep_decode_params(
+                &scratch,
+                &fixture.routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                0,
+                8,
+                8,
+                MoeEpMode::None,
+                None,
+                false,
+            );
+            params.recipe = MoeRecipe::SoftmaxRoutedNoShared;
+            params.shared = None;
+            params.dtypes.shared = None;
+            params.dtypes.experts_all_gate_up_mq4 = false;
+            params.dtypes.routed_gate_up = DType::MQ2G256LloydU;
+            params.dtypes.routed_down = DType::MQ2G256LloydU;
+            params.mq2_lloyd = declared.then_some(MoeMq2Lloyd {
+                swiglu_limit: 7.0,
+                uses_atomic_down: false,
+                native: None,
+                nonowned_gate_up_dummy: None,
+            });
+            params
+        };
+        // The routed-only softmax router owns its projection and top-k; the
+        // natural-basis experts take no input rotation, and a declared
+        // (deterministic) Lloyd down folds through the expanded combine.
+        let call = seal_decode(experts, &ctx, params(true)).unwrap();
+        assert_eq!(call.router_input(), MoeRouterInput::SoftmaxTopK);
+        assert_eq!(
+            moe_program::lowered_stages(&call).unwrap(),
+            [
+                MoeStage::Normalize,
+                MoeStage::RouterProjection,
+                MoeStage::Route,
+                MoeStage::GateUp,
+                MoeStage::Activation,
+                MoeStage::Down,
+                MoeStage::MutationFence,
+                MoeStage::Combine,
+            ]
+        );
+        // Undeclared, the same experts keep the self-combining down.
+        let call = seal_decode(experts, &ctx, params(false)).unwrap();
+        assert!(!moe_program::lowered_stages(&call)
+            .unwrap()
+            .contains(&MoeStage::Combine));
+        // A routed-only recipe binds no shared expert.
+        let mut shared = params(true);
+        shared.shared = ep_decode_params(
+            &scratch,
+            &fixture.routed,
+            &fixture.gate_up_ptrs,
+            &fixture.down_ptrs,
+            0,
+            8,
+            8,
+            MoeEpMode::None,
+            None,
+            false,
+        )
+        .shared;
+        assert!(shared.shared.is_some(), "the fixture binds a shared expert");
+        let error = seal_decode(experts, &ctx, shared)
+            .err()
+            .expect("routed-only softmax with shared weights must fail");
+        assert!(
+            format!("{error:?}").contains("cannot bind shared"),
+            "{error:?}"
+        );
+    }
+
+    /// k_top=8/n_exp=8 grouped-prefill scratch over fake pointers (HIPF-274).
+    /// `f16` picks the dtype of `x_rot_batch` and `rot_batch`.
+    fn lloyd_prefill_scratch(base: usize, f16: bool) -> PrefillScratch {
+        let (n, k, hidden, mi) = (2usize, 8usize, 4usize, 4usize);
+        let slots = n * k;
+        let m_total_max = checked_grouped_m_total_bound(slots, 8, GROUPED_BLOCK_M).unwrap();
+        let basis = |ptr: usize, elems: usize| {
+            if f16 {
+                live_tensor(ptr, elems * 2, &[elems], DType::F16)
+            } else {
+                f32_elems(ptr, elems)
+            }
+        };
+        PrefillScratch {
+            router_logits: f32_matrix(base + 0x1100, n, 8),
+            router_scores: f32_matrix(base + 0x1200, n, 8),
+            shared_scalar: f32_elems(base + 0x1300, n),
+            shared_gate: f32_elems(base + 0x1400, n * mi),
+            shared_up: f32_elems(base + 0x1500, n * mi),
+            shared_rotated: f32_elems(base + 0x1600, n * mi),
+            route_slot: std::cell::Cell::new(None),
+            topk_indices: f32_elems(base, slots),
+            topk_weights: f32_elems(base + 0x100, slots),
+            x_batch: f32_elems(base + 0x200, n * hidden),
+            x_norm_batch: f32_elems(base + 0x300, n * hidden),
+            x_rot_batch: basis(base + 0x400, n * hidden),
+            gate_batch: f32_elems(base + 0x2000, slots * mi),
+            up_batch: f32_elems(base + 0x2000, slots * mi),
+            rot_batch: basis(base + 0x3000, slots * mi),
+            down_expanded: f32_elems(base + 0x4000, slots * hidden),
+            expert_token_counts: f32_elems(base + 0x900, 8),
+            expert_offsets: f32_elems(base + 0xA00, 9),
+            sorted_slot_index: f32_elems(base + 0x5000, m_total_max),
+            expert_tile_ids: f32_elems(base + 0x6000, m_total_max / GROUPED_BLOCK_M * 4),
+            inverse_perm: f32_elems(base + 0xD00, slots),
+            y_gate_up_grouped: f32_elems(base + 0x10000, m_total_max * 8),
+            y_down_grouped: f32_elems(base + 0x20000, m_total_max * 4),
+            partial: f32_elems(base + 0x1000, n * hidden),
+            m_total_max,
+        }
+    }
+
+    /// Maple-shaped prefill (SoftmaxRoutedNoShared, F16 router, declared Lloyd).
+    fn lloyd_prefill_params<'a>(
+        s: &'a PrefillScratch,
+        routed: &'a dyn RoutedExpertWeights,
+        gate_up_ptrs: &'a GpuTensor,
+        down_ptrs: &'a GpuTensor,
+        expert: DType,
+        lloyd: bool,
+    ) -> MoePrefillParams<'a> {
+        use crate::families::moe::{MoeDtypes, MoeMq2Lloyd, MoeNormalization, MoePrefillPrelude};
+        let base = ep_prefill_params(s, routed, gate_up_ptrs, down_ptrs, None);
+        MoePrefillParams {
+            dtypes: MoeDtypes {
+                router: DType::F16,
+                shared: None,
+                experts_all_gate_up_mq4: expert == DType::MQ4G256,
+                routed_gate_up: expert,
+                routed_down: expert,
+                routed_has_mixed_experts: false,
+                per_expert_gate_up: None,
+                per_expert_down: None,
+            },
+            recipe: MoeRecipe::SoftmaxRoutedNoShared,
+            prelude: MoePrefillPrelude {
+                normalization: MoeNormalization::Provided,
+                router: shaped_weight(&s.y_gate_up_grouped, DType::F16, 8, 4),
+                router_logits: &s.router_logits,
+                router_scores: &s.router_scores,
+                norm_topk_prob: true,
+                route: PrefillRouteMode::Replicated,
+                shared: None,
+                q8_router_policy: crate::families::moe::MoeQ8RouterPolicy::DispatcherEntry,
+            },
+            k_top: 8,
+            n_exp: 8,
+            m_total_max: s.m_total_max,
+            mq2_lloyd: lloyd.then_some(MoeMq2Lloyd {
+                swiglu_limit: 7.0,
+                uses_atomic_down: false,
+                native: None,
+                nonowned_gate_up_dummy: None,
+            }),
+            ..base
+        }
+    }
+
+    /// The declared MQ2-Lloyd prefill admits only the uniform qt51 grouped route
+    /// with F16 basis and activation, and lowers the input basis before the
+    /// router that reads it.
+    #[test]
+    fn declared_lloyd_prefill_admits_only_the_f16_grouped_route() {
+        let table_u = table(8, DType::MQ2G256LloydU);
+        let mut cache_u = table_u.prepare_binding(0, 1, 0).unwrap();
+        let fixture_u = live_fixture(&table_u, 0xA1_0000);
+        bind_fixture(&table_u, &mut cache_u, &fixture_u);
+        let experts_u = BoundMoeExperts::from_cache(&table_u, &cache_u).unwrap();
+        let ctx = DispatchCtx::for_test("gfx1151");
+        let f16 = lloyd_prefill_scratch(0xA2_0000, true);
+        let f32s = lloyd_prefill_scratch(0xA4_0000, false);
+        let params = |s| {
+            lloyd_prefill_params(
+                s,
+                &fixture_u.routed,
+                &fixture_u.gate_up_ptrs,
+                &fixture_u.down_ptrs,
+                DType::MQ2G256LloydU,
+                true,
+            )
+        };
+        let call = seal_prefill(experts_u, &ctx, params(&f16)).expect("the Maple shape seals");
+        assert_eq!(call.router_input(), MoeRouterInput::SoftmaxTopK);
+        let stages = moe_program::lowered_stages(&call).unwrap();
+        let at = |stage: MoeStage| stages.iter().position(|s| *s == stage).unwrap();
+        assert!(
+            at(MoeStage::InputBasis) < at(MoeStage::RouterProjection),
+            "{stages:?}"
+        );
+        assert!(at(MoeStage::Route) < at(MoeStage::Scatter), "{stages:?}");
+        assert!(stages.contains(&MoeStage::Combine), "{stages:?}");
+
+        let refused = |p: MoePrefillParams<'_>, experts, ctx: &DispatchCtx, why: &str| {
+            let err = seal_prefill(experts, ctx, p).err();
+            assert!(err.is_some(), "{why} must be refused");
+        };
+        // F32 basis or activation: the grouped entry would take its pointer-keyed cache.
+        refused(
+            params(&f32s),
+            experts_u,
+            &ctx,
+            "an F32 x_rot_batch/rot_batch",
+        );
+        let mut x32 = lloyd_prefill_scratch(0xB2_0000, true);
+        x32.x_rot_batch = f32_elems(0xB2_0400, 8);
+        refused(params(&x32), experts_u, &ctx, "an F32 x_rot_batch");
+        let mut r32 = lloyd_prefill_scratch(0xB4_0000, true);
+        r32.rot_batch = f32_elems(0xB4_3000, 64);
+        refused(params(&r32), experts_u, &ctx, "an F32 rot_batch");
+        // No WMMA: no path 2, so nothing lowers the declared route.
+        refused(
+            params(&f16),
+            experts_u,
+            &DispatchCtx::for_test("gfx942"),
+            "a non-WMMA arch",
+        );
+        refused(
+            MoePrefillParams {
+                cpu_deferred_experts: true,
+                ..params(&f16)
+            },
+            experts_u,
+            &ctx,
+            "CPU-deferred experts",
+        );
+        // Rotated qt19 experts are not the unrotated grouped route.
+        let table_r = table(8, DType::MQ2G256Lloyd);
+        let mut cache_r = table_r.prepare_binding(0, 1, 0).unwrap();
+        let fixture_r = live_fixture(&table_r, 0xA6_0000);
+        bind_fixture(&table_r, &mut cache_r, &fixture_r);
+        let experts_r = BoundMoeExperts::from_cache(&table_r, &cache_r).unwrap();
+        refused(
+            lloyd_prefill_params(
+                &f16,
+                &fixture_r.routed,
+                &fixture_r.gate_up_ptrs,
+                &fixture_r.down_ptrs,
+                DType::MQ2G256Lloyd,
+                true,
+            ),
+            experts_r,
+            &ctx,
+            "rotated qt19 experts",
+        );
+        // A routed-only recipe is k=8 only.
+        refused(
+            MoePrefillParams {
+                k_top: 4,
+                ..params(&f16)
+            },
+            experts_u,
+            &ctx,
+            "k_top=4",
+        );
+        // The softmax writes the scores out of place, before anything launches.
+        let p = params(&f16);
+        refused(
+            MoePrefillParams {
+                prelude: crate::families::moe::MoePrefillPrelude {
+                    router_scores: p.prelude.router_logits,
+                    ..p.prelude
+                },
+                ..p
+            },
+            experts_u,
+            &ctx,
+            "router scores aliasing the logits",
+        );
+    }
+
+    /// The F16 router arm reads `x_rot_batch` as F16, which only the declared
+    /// Lloyd input basis produces. Undeclared, the input basis is the experts'
+    /// (F32, rotated) basis, so an F16 router must be refused rather than
+    /// lowered (HIPF-274 B1).
+    #[test]
+    fn f16_prefill_router_needs_the_declared_f16_basis() {
+        let table = table(8, DType::MQ4G256);
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        let fixture = live_fixture(&table, 0xA8_0000);
+        bind_fixture(&table, &mut cache, &fixture);
+        let experts = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let ctx = DispatchCtx::for_test("gfx1151");
+        let s = lloyd_prefill_scratch(0xA9_0000, false);
+        let params = lloyd_prefill_params(
+            &s,
+            &fixture.routed,
+            &fixture.gate_up_ptrs,
+            &fixture.down_ptrs,
+            DType::MQ4G256,
+            false,
+        );
+        assert_eq!(params.x_rot_batch.dtype, DType::F32);
+        match seal_prefill(experts, &ctx, params) {
+            Err(_) => {}
+            Ok(call) => panic!(
+                "sealed an F16 router over an F32 x_rot_batch; stages {:?}",
+                moe_program::lowered_stages(&call)
+            ),
+        }
+    }
     #[cfg(not(feature = "deltanet"))]
     #[test]
     fn sigmoid_decode_refuses_before_publication_without_deltanet() {
@@ -8126,6 +9883,7 @@ mod tests {
             x_rot_batch: &s.x_rot_batch,
             expert_gate_up_ptrs: gate_up_ptrs,
             expert_down_ptrs: down_ptrs,
+            expert_ptrs_host: None,
             expert_stage_ptrs: None,
             routed_experts: routed,
             expert_down_awq_ptrs: None,
@@ -8148,6 +9906,7 @@ mod tests {
             ep_layer_idx: 0,
             ep_tile_exchange: None,
             expert_iu4: None,
+            mq2_lloyd: None,
         }
     }
 
@@ -8522,6 +10281,7 @@ mod tests {
             router_shared_fuse: false,
             exact_wave64_router: false,
             wave64_router: false,
+            router_bf16rt: false,
             down_last_combine: false,
             route,
             ninepath_d4: false,
@@ -9947,6 +11707,7 @@ mod retained_route_identity_tests {
             tag_table: codecs.map(|_| (0x3000, 512)),
             owner_generation: generation,
             tier: None,
+            mutable_stable_identity: None,
         }
     }
 
@@ -10064,6 +11825,116 @@ mod retained_route_identity_tests {
     }
 
     #[test]
+    fn mutable_tier_identity_drops_placement_host_bit_and_pointer_mirrors() {
+        let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(());
+        let base_tier = tier(5, &[0, 0, 0], &keep);
+        let stable = "mutable-residency/v1|id=1|owner=5|gu=[..]|slots=[..]";
+        let mutable = |tier: &ExpertTierIdentity, stable: &'static str| {
+            let mut i = input(None, 5);
+            i.tier = Some(tier);
+            i.mutable_stable_identity = Some(stable);
+            retained_route_identities(&i)
+        };
+        let statik = |tier: &ExpertTierIdentity| {
+            let mut i = input(None, 5);
+            i.tier = Some(tier);
+            retained_route_identities(&i)
+        };
+        let reference = mutable(&base_tier, stable);
+        assert_eq!(reference.len(), 2);
+        assert_ne!(reference[1].0, 7);
+        assert_ne!(reference, statik(&base_tier), "mutable vs static identity");
+
+        // The mapping fingerprint is not an input under the capability.
+        let mut other = input(None, 5);
+        other.tier = Some(&base_tier);
+        other.mutable_stable_identity = Some(stable);
+        other.mapping_fingerprint = "a-remapped-fingerprint";
+        assert_eq!(reference, retained_route_identities(&other));
+
+        // Placement, the layer host bit and the frozen pointer mirrors describe
+        // the current mapping: a remap-shaped change keeps the identity, while
+        // the static identity moves with every one of them.
+        let host = tier(5, &[0, 0, 1], &keep);
+        let mirrors = ExpertTierIdentity::new(
+            5,
+            [9; 32],
+            &[0, 0, 0],
+            &[0, 0, 0],
+            &[0x10_0000, 0x10_1000, 0x10_2000],
+            &[0x20_0000, 0x20_1000, 0x30_2000],
+            keep.clone(),
+        )
+        .unwrap();
+        for (name, changed) in [("host bit/placement", &host), ("pointer mirrors", &mirrors)] {
+            assert_eq!(reference, mutable(changed, stable), "{name}");
+            assert_ne!(statik(&base_tier), statik(changed), "{name} (static)");
+        }
+
+        // Canonical inputs still break it: tier generation, logical digest,
+        // codecs, the stable (canonical/table/pool/owner) identity, the table
+        // address/extent and the owner generation.
+        let digest = ExpertTierIdentity::new(
+            5,
+            [8; 32],
+            &[0, 0, 0],
+            &[0, 0, 0],
+            base_tier.gate_up_entries(),
+            base_tier.down_entries(),
+            keep.clone(),
+        )
+        .unwrap();
+        let codec = ExpertTierIdentity::new(
+            5,
+            [9; 32],
+            &[0, 0, 0],
+            &[1, 0, 0],
+            base_tier.gate_up_entries(),
+            base_tier.down_entries(),
+            keep.clone(),
+        )
+        .unwrap();
+        for (name, changed) in [
+            ("generation", tier(6, &[0, 0, 0], &keep)),
+            ("logical digest", digest),
+            ("codecs", codec),
+        ] {
+            assert_ne!(reference, mutable(&changed, stable), "{name}");
+        }
+        assert_ne!(
+            reference,
+            mutable(
+                &base_tier,
+                "mutable-residency/v1|id=1|owner=5|gu=[moved]|slots=[..]"
+            ),
+            "canonical/stable identity"
+        );
+        let mut table_moved = input(None, 5);
+        table_moved.tier = Some(&base_tier);
+        table_moved.mutable_stable_identity = Some(stable);
+        table_moved.gate_up_table.0 += 16;
+        assert_ne!(
+            reference,
+            retained_route_identities(&table_moved),
+            "table address"
+        );
+        table_moved.gate_up_table.0 -= 16;
+        table_moved.down_table.1 += 8;
+        assert_ne!(
+            reference,
+            retained_route_identities(&table_moved),
+            "table extent"
+        );
+        table_moved.down_table.1 -= 8;
+        table_moved.owner_generation += 1;
+        assert_ne!(
+            reference,
+            retained_route_identities(&table_moved),
+            "owner generation"
+        );
+    }
+
+    #[test]
     fn slab_identity_moves_with_codec_arena_generation_and_layer() {
         let base = retained_route_identities(&input(Some(&[0, 1, 1]), 1));
         assert_eq!(base.len(), 2);
@@ -10124,5 +11995,169 @@ mod retained_route_identity_tests {
         };
         let fresh: &'static [(u64, String)] = Box::leak(fresh.into_boxed_slice());
         assert!(bound(fresh).unwrap_err().contains("not bound"));
+    }
+
+    #[test]
+    fn prefill_few_row_exact_router_selects_by_arch_and_shape() {
+        use rdna_compute::feature_flags::RouterW64Mode;
+
+        // gfx1151: wave64 exact per row inside few_row_limit, None outside.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            Some(PrefillFewRowExactRouter::Wave64ExactPerRow)
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                8,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Off
+            ),
+            Some(PrefillFewRowExactRouter::Wave64ExactPerRow)
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                9,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        // Non-BF16 recipe or wrong expert/top-k geometry returns None.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                false,
+                8,
+                256,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                10,
+                256,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                128,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        // gfx1100 follows RouterW64Mode: Exact -> wave64 exact, Approx -> None, Off -> softmax+topk.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                true,
+                false,
+                RouterW64Mode::Exact
+            ),
+            Some(PrefillFewRowExactRouter::Wave64ExactPerRow)
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                true,
+                false,
+                RouterW64Mode::Approx
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                true,
+                false,
+                RouterW64Mode::Off
+            ),
+            Some(PrefillFewRowExactRouter::SoftmaxTopkPerRow)
+        );
+        // gfx1201 stays untouched (None); other arches (gfx1150, gfx90c, gfx1036) use softmax+topk.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                false,
+                true,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            Some(PrefillFewRowExactRouter::SoftmaxTopkPerRow)
+        );
     }
 }

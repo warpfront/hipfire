@@ -314,6 +314,304 @@ fn longest_think_prefix_suffix(text: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Protocol-token ids of a message-framed reasoning protocol
+/// (`ReasoningContract::MessageFrames`). The model writes every message as
+/// `<|message_model|>[name]<|content_KIND|>body<|end_message|>`: reasoning is
+/// kind `<|content_thinking|>`, the answer kind `<|content_text|>`, and the
+/// turn ends on the separate sampling-end token (EOS), which the decode loop
+/// owns. Markers are matched by token id, never by text, so prose that spells
+/// a marker out of ordinary tokens stays prose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageFrameMarkers {
+    /// Opens one model message.
+    pub message_open: u32,
+    /// Closes the current message; never ends the turn.
+    pub message_close: u32,
+    /// Content kind of a reasoning message.
+    pub reasoning: u32,
+    /// Content kind of an answer message.
+    pub text: u32,
+    /// Every other special token, sorted. Never rendered as text: a role
+    /// header or a content kind other than the two above.
+    pub protocol: Vec<u32>,
+    /// Content kind of a JSON tool invocation, when the vocabulary has one.
+    pub invoke_json: Option<u32>,
+    /// Content kind of a text tool invocation; no template emits it, so a
+    /// tools turn that produces it fails closed.
+    pub invoke_text: Option<u32>,
+}
+
+impl MessageFrameMarkers {
+    pub const MESSAGE_OPEN: &'static str = "<|message_model|>";
+    pub const MESSAGE_CLOSE: &'static str = "<|end_message|>";
+    pub const REASONING: &'static str = "<|content_thinking|>";
+    pub const TEXT: &'static str = "<|content_text|>";
+    pub const INVOKE_JSON: &'static str = "<|content_invoke_tool_json|>";
+    pub const INVOKE_TEXT: &'static str = "<|content_invoke_tool_text|>";
+
+    /// Resolve the markers from the tokenizer's special tokens; `None` when
+    /// the vocabulary lacks any of the four frame markers.
+    pub fn from_tokenizer(tokenizer: &crate::tokenizer::Tokenizer) -> Option<Self> {
+        let message_open = tokenizer.special_token_id(Self::MESSAGE_OPEN)?;
+        let message_close = tokenizer.special_token_id(Self::MESSAGE_CLOSE)?;
+        let reasoning = tokenizer.special_token_id(Self::REASONING)?;
+        let text = tokenizer.special_token_id(Self::TEXT)?;
+        let markers = [message_open, message_close, reasoning, text];
+        let mut protocol: Vec<u32> = tokenizer
+            .special_tokens()
+            .iter()
+            .map(|(_, id)| *id)
+            .filter(|id| !markers.contains(id))
+            .collect();
+        protocol.sort_unstable();
+        protocol.dedup();
+        Some(Self {
+            message_open,
+            message_close,
+            reasoning,
+            text,
+            protocol,
+            invoke_json: tokenizer.special_token_id(Self::INVOKE_JSON),
+            invoke_text: tokenizer.special_token_id(Self::INVOKE_TEXT),
+        })
+    }
+}
+
+/// Where the next decoded bytes of a framed turn belong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameSpan {
+    /// Answer text, and any text outside a message (plain output).
+    Content,
+    Reasoning,
+    /// Between `message_open` and the content kind: the message name.
+    Header,
+    /// Body of a JSON tool invocation (tools turns only): buffered, never
+    /// streamed, parsed when the message closes.
+    Invoke,
+}
+
+/// Incremental router for [`MessageFrameMarkers`] protocols: committed token
+/// ids in, ordered [`ThinkRouteEvent`]s out, marker tokens never rendered.
+///
+/// Owns the turn's UTF-8 reassembly: a character split over several tokens is
+/// held until complete, and a marker that arrives mid-character flushes the
+/// held bytes (lossily) into the span they were generated in. Every event
+/// depends only on the token sequence, so streamed and non-streamed turns
+/// concatenate to the same channels. A message closed by `<|end_message|>`
+/// leaves the turn open; only [`Self::finish_into`] (EOS, length, abort) ends
+/// it, keeping whatever the open span held in its channel.
+///
+/// Tool invocations (`<|message_model|>NAME<|content_invoke_tool_json|>
+/// {"name":NAME,"args":{…}}<|end_message|>`) are parsed only on a router
+/// built [`Self::with_tools`]: the body is buffered, validated when its
+/// message closes, and kept in [`Self::tool_calls`]; it never reaches an
+/// event. The first protocol violation latches [`Self::tool_error`], and an
+/// invocation still open at the end of the turn shows in
+/// [`Self::in_tool_call`]; the caller decides the terminal. Without tools any
+/// other content kind routes its body to content.
+///
+/// `Content` events carry no protocol markers: on this protocol they are the
+/// client-visible answer.
+pub struct MessageFrameRouter {
+    markers: MessageFrameMarkers,
+    text: crate::tokenizer::TokenTextStream,
+    span: FrameSpan,
+    header: String,
+    finished: bool,
+    /// Declared tool names; `None` when the turn carries no tools.
+    tools: Option<Vec<String>>,
+    invoke_name: String,
+    invoke_body: String,
+    calls: Vec<crate::prompt_frame::ToolCall>,
+    tool_error: Option<String>,
+}
+
+impl MessageFrameRouter {
+    pub fn new(markers: MessageFrameMarkers) -> Self {
+        Self {
+            markers,
+            text: crate::tokenizer::TokenTextStream::new(),
+            span: FrameSpan::Content,
+            header: String::new(),
+            finished: false,
+            tools: None,
+            invoke_name: String::new(),
+            invoke_body: String::new(),
+            calls: Vec::new(),
+            tool_error: None,
+        }
+    }
+
+    /// A router for a turn that declared `tools` (their function names).
+    pub fn with_tools(markers: MessageFrameMarkers, tools: Vec<String>) -> Self {
+        Self {
+            tools: Some(tools),
+            ..Self::new(markers)
+        }
+    }
+
+    /// Calls completed and validated so far, in generation order.
+    pub fn tool_calls(&self) -> &[crate::prompt_frame::ToolCall] {
+        &self.calls
+    }
+
+    /// The first tool-protocol violation, if any; the turn must fail closed.
+    pub fn tool_error(&self) -> Option<&str> {
+        self.tool_error.as_deref()
+    }
+
+    /// Whether a tool invocation is open (its message not yet closed).
+    pub fn in_tool_call(&self) -> bool {
+        self.span == FrameSpan::Invoke
+    }
+
+    /// Route one committed token, appending to `out`. Inert after
+    /// [`Self::finish_into`].
+    pub fn push_token(
+        &mut self,
+        tokenizer: &crate::tokenizer::Tokenizer,
+        token: u32,
+        out: &mut Vec<ThinkRouteEvent>,
+    ) {
+        if self.finished {
+            return;
+        }
+        let m = &self.markers;
+        let (open, close, reasoning, text) = (m.message_open, m.message_close, m.reasoning, m.text);
+        let protocol = m.protocol.binary_search(&token).is_ok();
+        let tools_on = self.tools.is_some();
+        let invoke_json = tools_on && Some(token) == m.invoke_json;
+        let invoke_text = tools_on && Some(token) == m.invoke_text;
+        let is_marker = token == open || token == reasoning || token == text || protocol;
+        if self.span == FrameSpan::Invoke && token != close && is_marker {
+            self.fail_tool("tool call not closed before the next protocol token");
+        }
+        if token == open {
+            self.close_span(out);
+            self.span = FrameSpan::Header;
+        } else if token == close {
+            self.close_span(out);
+            if self.span == FrameSpan::Invoke {
+                self.finish_call();
+            }
+            self.span = FrameSpan::Content;
+        } else if token == reasoning {
+            self.enter_body(FrameSpan::Reasoning, out);
+        } else if token == text {
+            self.enter_body(FrameSpan::Content, out);
+        } else if invoke_json || invoke_text {
+            if self.span != FrameSpan::Header {
+                self.fail_tool("tool invocation outside a model message header");
+            } else if invoke_text {
+                self.fail_tool("text tool invocation is not supported");
+            }
+            let tail = self.text.flush();
+            self.route(tail, out);
+            self.invoke_name = std::mem::take(&mut self.header);
+            self.invoke_body.clear();
+            self.span = FrameSpan::Invoke;
+        } else if protocol {
+            if self.span == FrameSpan::Header {
+                self.enter_body(FrameSpan::Content, out);
+            } else {
+                let tail = self.text.flush();
+                self.route(tail, out);
+            }
+        } else {
+            let fragment = self.text.push(tokenizer, token);
+            self.route(fragment, out);
+        }
+    }
+
+    /// End of turn: flush held bytes into the open span and, on a turn
+    /// without tools, release an unfinished header as content. An open tool
+    /// invocation stays open ([`Self::in_tool_call`]) and is never released.
+    /// Repeated calls are inert.
+    pub fn finish_into(&mut self, out: &mut Vec<ThinkRouteEvent>) {
+        if self.finished {
+            return;
+        }
+        self.close_span(out);
+        self.finished = true;
+    }
+
+    /// Flush held bytes into the current span; without tools, a header that
+    /// never named a content kind carried text, so it is released as content.
+    fn close_span(&mut self, out: &mut Vec<ThinkRouteEvent>) {
+        let tail = self.text.flush();
+        self.route(tail, out);
+        if self.span == FrameSpan::Header {
+            let header = std::mem::take(&mut self.header);
+            // On a tools turn a header names a tool: protocol, never prose.
+            if self.tools.is_none() && !header.is_empty() {
+                out.push(ThinkRouteEvent::Content(header));
+            }
+        }
+    }
+
+    /// A content kind arrived: the header so far is the message name.
+    fn enter_body(&mut self, span: FrameSpan, out: &mut Vec<ThinkRouteEvent>) {
+        let tail = self.text.flush();
+        self.route(tail, out);
+        self.header.clear();
+        self.span = span;
+    }
+
+    fn route(&mut self, text: String, out: &mut Vec<ThinkRouteEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.span {
+            FrameSpan::Content => out.push(ThinkRouteEvent::Content(text)),
+            FrameSpan::Reasoning => out.push(ThinkRouteEvent::Reasoning(text)),
+            FrameSpan::Header => self.header.push_str(&text),
+            FrameSpan::Invoke => self.invoke_body.push_str(&text),
+        }
+    }
+
+    fn fail_tool(&mut self, reason: &str) {
+        if self.tool_error.is_none() {
+            self.tool_error = Some(reason.to_owned());
+        }
+    }
+
+    /// Validate a closed invocation: exactly `{"name": NAME, "args": {…}}`,
+    /// `NAME` equal to the message header and a declared tool.
+    fn finish_call(&mut self) {
+        let name = std::mem::take(&mut self.invoke_name);
+        let body = std::mem::take(&mut self.invoke_body);
+        let parsed = match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(serde_json::Value::Object(map)) => map,
+            Ok(_) => return self.fail_tool("tool call body is not a JSON object"),
+            Err(_) => return self.fail_tool("tool call body is not valid JSON"),
+        };
+        if parsed.len() != 2 {
+            return self.fail_tool("tool call body must hold exactly `name` and `args`");
+        }
+        match parsed.get("name").and_then(serde_json::Value::as_str) {
+            Some(body_name) if body_name == name => {}
+            Some(_) => return self.fail_tool("tool call name differs from its message header"),
+            None => return self.fail_tool("tool call `name` must be a string"),
+        }
+        let Some(args @ serde_json::Value::Object(_)) = parsed.get("args") else {
+            return self.fail_tool("tool call `args` must be an object");
+        };
+        let declared = self
+            .tools
+            .as_deref()
+            .is_some_and(|tools| tools.iter().any(|tool| *tool == name));
+        if !declared {
+            return self.fail_tool("tool call names an undeclared tool");
+        }
+        self.calls.push(crate::prompt_frame::ToolCall {
+            id: None,
+            arguments: args.clone(),
+            name,
+            rendered_body: None,
+        });
+    }
+}
+
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 
@@ -2012,6 +2310,48 @@ mod tests {
         let oracle = extract_tool_calls_from_text(emitted);
         assert_eq!(calls.len(), oracle.len());
         call_eq(&calls[0], &oracle[0]);
+        assert_no_protocol_leak(&vis);
+    }
+
+    /// LFM3 (arch 26) emits the Qwen3-style XML its vendor template renders:
+    /// `<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`
+    /// (see the LFM3-1.7B `tokenizer_config.json` `response_template.tool_calls`
+    /// regex). The router must parse that exact shape, withhold it from visible
+    /// prose, and stay byte-split stable — `generate_lfm3` relies on it.
+    #[test]
+    fn router_lfm3_template_shape_matches_oracle() {
+        let emitted = "Here you go.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=units>\ncelsius\n</parameter>\n</function>\n</tool_call>";
+        let (vis, calls, term) = feed(&[emitted]);
+        assert_eq!(term, Terminal::Ok);
+        assert_eq!(vis, "Here you go.\n");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments["city"], "Paris");
+        assert_eq!(calls[0].arguments["units"], "celsius");
+        assert_no_protocol_leak(&vis);
+
+        let oracle = extract_tool_calls_from_text(emitted);
+        assert_eq!(calls.len(), oracle.len());
+        call_eq(&calls[0], &oracle[0]);
+
+        // Byte-boundary stability (markers arrive split across fragments).
+        for split in 1..emitted.len() {
+            let (v, c, t) = feed(&[&emitted[..split], &emitted[split..]]);
+            assert_eq!(t, Terminal::Ok, "split@{split}");
+            assert_eq!(v, vis, "split@{split}");
+            assert_eq!(c.len(), 1, "split@{split}");
+            call_eq(&c[0], &calls[0]);
+        }
+    }
+
+    /// An unclosed `<tool_call>` (budget cap mid-call) must fail closed: no
+    /// fabricated call, marker body never leaked as visible prose.
+    #[test]
+    fn router_lfm3_unclosed_span_fails_closed() {
+        let (vis, calls, term) =
+            feed(&["<tool_call>\n<function=get_weather>\n<parameter=city>\nPar"]);
+        assert_eq!(term, Terminal::Malformed);
+        assert!(calls.is_empty());
         assert_no_protocol_leak(&vis);
     }
 

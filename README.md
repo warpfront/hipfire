@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/warpfront/hipfire/releases"><img alt="Release v0.4.6" src="https://img.shields.io/badge/release-v0.4.6-24292f?style=flat-square" /></a>
   <a href="CHANGELOG.md"><img alt="Changelog" src="https://img.shields.io/badge/changelog-v0.4.6-f04b24?style=flat-square" /></a>
-  <a href="docs/MODELS.md"><img alt="94 curated registry entries" src="https://img.shields.io/badge/registry-94%20curated%20entries-ff8a1f?style=flat-square" /></a>
+  <a href="docs/MODELS.md"><img alt="98 curated registry entries" src="https://img.shields.io/badge/registry-98%20curated%20entries-ff8a1f?style=flat-square" /></a>
   <a href="https://discord.gg/F3BaywB8Rs"><img alt="Join Discord" src="https://img.shields.io/badge/chat-Discord-5865F2?style=flat-square" /></a>
 </p>
 
@@ -248,13 +248,13 @@ not current product baselines.
 
 ## Models
 
-The bundled registry (`registry/v1.json`) contains 94 curated entries
-(models, quant variants and draft sidecars) and 85 aliases. Run
+The bundled registry (`registry/v1.json`) contains 98 curated entries
+(models, quant variants and draft sidecars) and 94 aliases. Run
 `hipfire list -r` for the live list.
 
 | Family | Pull tags |
 |---|---|
-| Qwen 3.8 dense | `qwen3.8:27b` (MQ4V2 default), `qwen3.8:27b-mq4-xts` (flagship), `-mq4-xt`, `-mq4-pro`; MQ3, MQ5 and MQ6 `-xt` / base / `-pro` tiers; drafts `qwen3.8:27b-draft-mq3` … `-mq6` |
+| Qwen 3.8 dense | `qwen3.8:27b` = `qwen3.8:27b-mq4-xts` (MQ4V2 symmetric, the default and flagship), `qwen3.8:27b-mq4` (asymmetric, the pre-0.5.0 default), `-mq4-xt`, `-mq4-pro`; MQ3, MQ5 and MQ6 `-xt` / base / `-pro` tiers; drafts `qwen3.8:27b-draft-mq3` … `-mq6` |
 | Qwen 3.8 Flash | `qwen3.8:flash-next` (alias `qwen3.8:flash`; MQ4 XTS split base), `-mq3-xts`, `-mq2-xts`, `-mq2-xts-4500` |
 | Qwen 3.6 35B-A3B | `qwen3.6:35b-a3b` (MQ4P default), `-mq2`, `-mq3p`, `-mq4p`, `-mfp4`, `-mq4r`, `-mq4rs` (symmetric experts, gfx1100 / gfx1151 / gfx1201 fast prefill), `-mq5`, `-mq6` |
 | Qwen 3.6 dense | `qwen3.6:27b-mq3`, draft `qwen3.6:27b-draft-mq3` (`qwen3.6:27b` and `qwen3.6:27b-draft` are retired in 0.5.0; use `qwen3.8:27b`) |
@@ -266,6 +266,7 @@ The bundled registry (`registry/v1.json`) contains 94 curated entries
 | DeepSeek V4 Flash | `deepseek-v4-flash` |
 | MiniMax-M2.7 | `minimax-m2.7` |
 | North-Mini-Code-1.0 | `north-mini-code` |
+| Inkling-2-Mini | `inkling2:mini` = `inkling2:mini-mq4-xts` (default), `inkling2:mini-mq4` (Raufaser's RTN) |
 | Carnice (Hermes tool calls) | `carnice:9b`, `carnice:27b`, `-mq6` variants |
 | Qwopus | `qwopus:4b`, `9b`, `27b`, `-mq6` variants, `qwopus3.6:27b-coder` |
 | LFM2.5 | `lfm2.5:350m`, `1.2b`, `1.2b-thinking`, `8b-a1b` |
@@ -425,8 +426,11 @@ Linux with ROCm 6 or newer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/warpfront/hipfire/v0.4.6/scripts/install.sh | bash
+```
 
-# Or install the integration branch for testing:
+Or install the integration branch for testing:
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/warpfront/hipfire/v0.4.6/scripts/install.sh \
   | bash -s -- --branch beta
 ```

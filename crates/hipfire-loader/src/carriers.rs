@@ -10,6 +10,7 @@ use crate::{
     finish_qwen35_load, resolve_chat_template, resolve_chat_template_overrides, LoadedModel,
     SRC_DIR_JINJA, SRC_DIR_TOKENIZER_CONFIG,
 };
+use hipfire_arch_inkling2;
 use hipfire_arch_minimax::{config_from_safetensors, load_weights_from_safetensors, MiniMaxState};
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::HfqModelSource;
@@ -505,7 +506,6 @@ impl Carrier for Qwen2Carrier {
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         match state.as_mut().and_then(|s| {
             (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_arch_qwen2::Qwen2Bundle>()
@@ -639,7 +639,6 @@ impl Carrier for Qwen4Carrier {
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         match state.as_mut().and_then(|s| {
             (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
@@ -757,7 +756,7 @@ impl Carrier for Qwen4Carrier {
             spec_excludes_adaptive: true,
             semantic_contract_version: Some(2),
             has_deltanet: false,
-            supports_images: false,
+            supports_images: true,
             reasoning_contract: saddle_core::caps::ReasoningContract::QwenJinja,
         }
     }
@@ -767,8 +766,9 @@ impl Carrier for Qwen4Carrier {
     }
 
     fn load(&self, src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedModel, String> {
-        // A chunk chosen by an earlier expert-parallel load never leaks into
-        // this one: the EP plan below sets it again when it moves the chunk.
+        // A chunk chosen by an earlier load (the expert-parallel auto-fit or a
+        // residency-first rung) never leaks into this one: the plan below sets
+        // it again when it moves the chunk.
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_auto_prefill_chunk(None);
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_tail_borrow_plan(None);
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_dedicated_exchange_root(false);
@@ -824,8 +824,7 @@ impl Carrier for Qwen4Carrier {
             ));
         }
         let ep = hipfire_config::topology::qwen4_ep()?;
-        let native_mtp =
-            crate::admission::qwen4_native_mtp(ctx.spec, &ctx.gpu.arch, ctx.path, ctx.pp, 1, ep)?;
+        let native_mtp = crate::admission::qwen4_mtp_requested(ctx.spec, ctx.pp, ep);
         let max_k = qwen4_native_mtp_k(ctx.spec, &ctx.gpu.arch);
         let options = crate::admission::SourceAdmissionOptions {
             spec: ctx.spec,
@@ -862,7 +861,61 @@ impl Carrier for Qwen4Carrier {
         }
         let native_mtp = native_mtp && dflash_draft.is_none();
         let meta = resolve_source_meta(&src, ctx.path)?;
+        // Flash Next currently keeps its tower resident. Auto/on select that
+        // implementation explicitly; beta's other VL carriers still stream.
+        // Price both weights and the largest image before placement, then
+        // upload the tower after the text rank has preserved this room.
+        let vision_request = if ctx.vision_mode == "off" {
+            None
+        } else {
+            ctx.vision_path
+                .as_ref()
+                .map(|path| {
+                    let sidecar = hipfire_runtime::hfq::HfqFile::open(path)
+                        .map_err(|error| format!("qwen4 vision sidecar: {error}"))?;
+                    let config = hipfire_arch_qwen4::vision::config_from_hfq(&sidecar)?;
+                    let pitch =
+                        hipfire_arch_qwen35_vl::qwen35_vl::vision_fc2_pitch(ctx.gpu, &config);
+                    let padding = config.num_layers as u64
+                        * config.hidden_size as u64
+                        * (pitch - config.mlp_dim) as u64
+                        * 2;
+                    let weights = hipfire_arch_qwen4::vision::DEVICE_WEIGHT_BYTES
+                        .checked_add(padding)
+                        .ok_or("qwen4: vision weight reserve overflows")?;
+                    let has_wmma =
+                        ctx.gpu.arch_caps.has_wmma_w32() || ctx.gpu.arch_caps.has_wmma_w32_gfx12();
+                    let patches = hipfire_arch_qwen4::vision::MAX_IMAGE_PATCHES;
+                    let scratch =
+                        hipfire_arch_qwen4::vision::device_scratch_bytes(patches, has_wmma)?
+                            .checked_add((patches as u64 / 4) * config.out_hidden_size as u64 * 4)
+                            .and_then(|bytes| bytes.checked_add(1 << 20))
+                            .ok_or("qwen4: vision activation reserve overflows")?;
+                    let total = weights
+                        .checked_add(scratch)
+                        .ok_or("qwen4: vision reserve overflows")?;
+                    Ok::<_, String>((path.clone(), config, weights, scratch, total))
+                })
+                .transpose()?
+        };
+        let vision_reserve_bytes = vision_request.as_ref().map_or(0, |request| request.4);
+        let vision_activation_bytes = vision_request.as_ref().map_or(0, |request| request.3);
+        if vision_reserve_bytes != 0 {
+            if let Some(sequence) = ctx.sequence.as_mut() {
+                let bytes = usize::try_from(vision_reserve_bytes)
+                    .map_err(|_| "qwen4: vision reserve exceeds platform address space")?;
+                sequence.reserve_bytes = sequence
+                    .reserve_bytes
+                    .checked_add(bytes)
+                    .ok_or("qwen4: sequence vision reserve overflows")?;
+            }
+            if let Some((_, _, weights, scratch, _)) = &vision_request {
+                eprintln!("qwen4 vision: mode={} -> resident; vision_reserve={} bytes ({} resident weights incl. row padding + {} largest-image scratch incl. projected rows)",
+                    ctx.vision_mode, vision_reserve_bytes, weights, scratch);
+            }
+        }
         let shared = Qwen4RankShared {
+            vision_reserve_bytes,
             batch: ctx.batch_request,
             path: ctx.path.to_string(),
             max_seq: ctx.max_seq,
@@ -887,7 +940,10 @@ impl Carrier for Qwen4Carrier {
             let split = qwen4_ep_vram_layers(
                 ctx.gpu,
                 &shared,
-                plan.seal.ranks(),
+                &plan
+                    .seal
+                    .expert_spans()
+                    .map_err(|error| format!("qwen4: {error}"))?,
                 &free,
                 &src,
                 &ctx.batch_request,
@@ -946,99 +1002,179 @@ impl Carrier for Qwen4Carrier {
                 );
             }
         }
-        let mut loaded = load_qwen4_rank_ep_reserve(
-            ctx.gpu,
-            ep_plan.as_ref().map(|plan| plan.rank(0)),
-            &shared,
-            ep_plan.as_ref().map(|plan| plan.expert_vram_layers),
-            ep_plan.as_ref().and_then(|plan| plan.ep_reserve.clone()),
-            ep_plan.as_ref().and_then(|plan| plan.ep_units.clone()),
-            Some(Qwen4SessionSeed {
-                tokenizer: &meta.tokenizer,
-                chat_template: meta.chat_template.as_deref(),
-            }),
-            src,
-        )?;
-        // Seam: the EP mesh owner builds peer ranks 1..N-1 here, after rank 0
-        // is loaded (see `attach_qwen4_ep_peers`).
-        if let Some(plan) = &ep_plan {
-            if let Err(error) =
-                attach_qwen4_ep_peers(&mut loaded.bundle, ctx.gpu, plan, ctx.ep_ar_wire)
-            {
-                let _ = loaded.bundle.free_gpu(ctx.gpu);
-                return Err(error);
-            }
-        }
-        if let (Some(sequence), Some(card_cap)) = (ctx.sequence.as_mut(), loaded.card_cap) {
-            sequence.card_cap = card_cap;
-        }
-        let (native_mtp, max_k, max_seq) = (loaded.native_mtp, loaded.max_k, loaded.max_seq);
-        // Rows a verify forward of the placed load runs row-exact; the n-gram
-        // copy lane's take cap reads it. Experts hosted on the CPU verify at most the
-        // admitted CPU window (legacy 4 floor, 64 only when actually prewarmed),
-        // otherwise the per-GPU row-exact rows apply.
-        let verify_rows = qwen4_placed_verify_rows(&loaded.bundle, &ctx.gpu.arch);
-        // An explicit K keeps its value up to the physical executor width and
-        // the placed load's qualified verify window (the CPU-window hard cap
-        // narrows it below); the `auto` cap is resolved here from the placed
-        // load's own CPU ownership: one below the smaller of the GPU's
-        // row-exact rows and the armed CPU mode's window. A resource-64
-        // reserve alone never widens an actual proposer.
-        let max_k = if qwen4_explicit_mtp_k(ctx.spec).is_some() {
-            max_k
-                .min(hipfire_runtime::spec_economics::DERIVED_MAX_DRAFTS)
-                .min(verify_rows.saturating_sub(1).max(1))
-        } else {
-            qwen4_auto_mtp_k(&ctx.gpu.arch, loaded.bundle.native_mtp_cpu_window_rows())
-        };
-        let cpu_splice = loaded.bundle.has_cpu_deferred_experts();
-        let speculator = match dflash_draft {
-            Some(draft) => match qwen4_dflash2_speculator(
+        let result = (|| -> Result<LoadedModel, String> {
+            let loaded = load_qwen4_rank_ep_reserve(
                 ctx.gpu,
-                draft,
-                &mut loaded.bundle,
-                max_seq,
-                cpu_splice,
-                qwen4_dflash2_block(ctx.spec, verify_rows),
-                verify_rows,
-            ) {
-                Ok(speculator) => Some(speculator),
-                Err(error) => {
+                ep_plan.as_ref().map(|plan| plan.rank(0)),
+                &shared,
+                ep_plan.as_ref().map(|plan| plan.expert_vram_layers),
+                ep_plan.as_ref().and_then(|plan| plan.ep_reserve.clone()),
+                ep_plan.as_ref().and_then(|plan| plan.ep_units.clone()),
+                Some(Qwen4SessionSeed {
+                    tokenizer: &meta.tokenizer,
+                    chat_template: meta.chat_template.as_deref(),
+                }),
+                src,
+            );
+            let mut loaded = loaded?;
+            if let Some((path, config, _, _, _)) = &vision_request {
+                let tower = (|| {
+                    let sidecar = hipfire_runtime::hfq::HfqFile::open(path)
+                        .map_err(|error| format!("qwen4 vision sidecar: {error}"))?;
+                    hipfire_arch_qwen4::vision::load_weights(&sidecar, config, ctx.gpu)
+                        .map_err(|error| format!("qwen4 vision upload: {error}"))
+                })();
+                match tower {
+                    Ok(weights) => loaded.bundle.vision = Some((config.clone(), weights)),
+                    Err(error) => {
+                        let _ = loaded.bundle.free_gpu(ctx.gpu);
+                        return Err(error);
+                    }
+                }
+            }
+            // Seam: the EP mesh owner builds peer ranks 1..N-1 here, after rank 0
+            // is loaded (see `attach_qwen4_ep_peers`).
+            if let Some(plan) = &ep_plan {
+                if let Err(error) =
+                    attach_qwen4_ep_peers(&mut loaded.bundle, ctx.gpu, plan, ctx.ep_ar_wire)
+                {
                     let _ = loaded.bundle.free_gpu(ctx.gpu);
                     return Err(error);
                 }
-            },
-            None => native_mtp.then(|| {
-                qwen4_native_mtp_speculator(
-                    max_k,
-                    qwen4_explicit_mtp_k(ctx.spec),
+            }
+            if let (Some(sequence), Some(card_cap)) = (ctx.sequence.as_mut(), loaded.card_cap) {
+                sequence.card_cap = card_cap;
+            }
+            let (native_mtp, max_k, max_seq) = (loaded.native_mtp, loaded.max_k, loaded.max_seq);
+            // Rows a verify forward of the placed load runs row-exact; the n-gram
+            // copy lane's take cap reads it. Experts hosted on the CPU verify at most the
+            // admitted CPU window (legacy 4 floor, 64 only when actually prewarmed),
+            // otherwise the per-GPU row-exact rows apply.
+            let verify_rows = qwen4_placed_verify_rows(&loaded.bundle, &ctx.gpu.arch);
+            // An explicit K keeps its value up to the physical executor width and
+            // the placed load's qualified verify window (the CPU-window hard cap
+            // narrows it below); the `auto` cap is resolved here from the placed
+            // load's own CPU ownership: one below the smaller of the GPU's
+            // row-exact rows and the armed CPU mode's window. A resource-64
+            // reserve alone never widens an actual proposer.
+            let max_k = if qwen4_explicit_mtp_k(ctx.spec).is_some() {
+                max_k
+                    .min(hipfire_runtime::spec_economics::DERIVED_MAX_DRAFTS)
+                    .min(verify_rows.saturating_sub(1).max(1))
+            } else {
+                qwen4_auto_mtp_k(&ctx.gpu.arch, loaded.bundle.native_mtp_cpu_window_rows())
+            };
+            let cpu_splice = loaded.bundle.has_cpu_deferred_experts();
+            let speculator = match dflash_draft {
+                Some(draft) => match qwen4_dflash2_speculator(
+                    ctx.gpu,
+                    draft,
+                    &mut loaded.bundle,
                     max_seq,
-                    &ctx.gpu.arch,
-                    meta.tokenizer.special_token_id("<|im_end|>"),
-                    meta.tokenizer.special_token_id("</think>"),
-                    true,
+                    cpu_splice,
+                    qwen4_dflash2_block(ctx.spec, verify_rows),
                     verify_rows,
-                    loaded.bundle.state_format().gdn,
-                    loaded.measured_load_identity.clone(),
-                )
-            }),
-        };
+                ) {
+                    Ok(speculator) => Some(speculator),
+                    Err(error) => {
+                        let _ = loaded.bundle.free_gpu(ctx.gpu);
+                        return Err(error);
+                    }
+                },
+                None => native_mtp.then(|| {
+                    qwen4_native_mtp_speculator(
+                        max_k,
+                        qwen4_explicit_mtp_k(ctx.spec),
+                        max_seq,
+                        &ctx.gpu.arch,
+                        meta.tokenizer.special_token_id("<|im_end|>"),
+                        meta.tokenizer.special_token_id("</think>"),
+                        true,
+                        verify_rows,
+                        loaded.bundle.spec_verify_rows_cap(),
+                        loaded.bundle.state_format().gdn,
+                        loaded.measured_load_identity.clone(),
+                    )
+                }),
+            };
 
-        let mut model = LoadedModel {
-            state: Some(Box::new(loaded.bundle)),
-            speculator,
-            ..LoadedModel::skeleton(
-                meta.arch_id,
-                meta.tokenizer,
-                max_seq,
-                max_seq,
-                ctx.path.to_string(),
-                meta.chat_template,
-                meta.chat_template_source,
-            )
-        };
-        apply_qwen4_native_mtp(&mut model, native_mtp, max_k, ctx.spec);
-        Ok(model)
+            let mut model = LoadedModel {
+                state: Some(Box::new(loaded.bundle)),
+                speculator,
+                ..LoadedModel::skeleton(
+                    meta.arch_id,
+                    meta.tokenizer,
+                    max_seq,
+                    max_seq,
+                    ctx.path.to_string(),
+                    meta.chat_template,
+                    meta.chat_template_source,
+                )
+            };
+            apply_qwen4_native_mtp(&mut model, native_mtp, max_k, ctx.spec);
+            Ok(model)
+        })();
+        // Optional draft/verify construction may allocate after rank admission.
+        // With the tower now resident, check actual remaining image/context
+        // room again. A refused load releases every model owner through the
+        // common teardown path; no scratch allocation is used as a budget.
+        match result {
+            Ok(model) if vision_activation_bytes != 0 => {
+                let fit = (|| {
+                    let bundle = model.qwen4().ok_or("qwen4 vision: missing loaded bundle")?;
+                    let mtp_request = if model.mtp_weights_present {
+                        let config = &bundle.config;
+                        let drafts = hipfire_arch_qwen4::mtp_spec::native_mtp_proposal_drafts(
+                            model.mtp_k,
+                            &ctx.gpu.arch,
+                        );
+                        hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes(
+                            config,
+                            model.max_seq,
+                            bundle.spec_chunk_rows().unwrap_or(1).max(1),
+                            drafts,
+                            hipfire_arch_qwen4::mtp_spec::native_mtp_capture(
+                                ctx.gpu,
+                                config,
+                                bundle.state_format().gdn,
+                                drafts,
+                            )
+                            .filter(|(_, rows)| bundle.native_mtp_capture_rows() < *rows),
+                            hipfire_arch_qwen4::mtp_spec::native_mtp_fill_scratch(ctx.gpu),
+                        )
+                        .ok_or("qwen4 vision: native MTP request bytes overflow")?
+                    } else {
+                        0
+                    };
+                    let (free, _) = ctx
+                        .gpu
+                        .device_mem_info()
+                        .map_err(|error| format!("qwen4 vision: final memory query: {error}"))?;
+                    crate::admission::qwen4_memory_admission_with_reserve(
+                        model.max_seq,
+                        Some(model.max_seq),
+                        free as u64,
+                        mtp_request,
+                        0,
+                        crate::admission::QWEN4_MEMORY_HEADROOM_BYTES,
+                        vision_activation_bytes,
+                        |tokens| bundle.context_growth_bytes(ctx.gpu, tokens),
+                    )
+                    .map(|_| ())
+                })();
+                if let Err(error) = fit {
+                    let cleanup = crate::unload_model(model, ctx.gpu);
+                    return Err(match cleanup {
+                        Ok(()) => format!("qwen4 vision reserve after draft allocation: {error}"),
+                        Err(cleanup) => {
+                            format!("qwen4 vision reserve: {error}; cleanup: {cleanup}")
+                        }
+                    });
+                }
+                Ok(model)
+            }
+            result => result,
+        }
     }
 
     /// Bench-prefill for Qwen4: the daemon has reset the request state; run
@@ -1301,6 +1437,7 @@ fn qwen4_native_mtp_speculator(
     think_close: Option<u32>,
     ngram_modifier: bool,
     verify_rows: usize,
+    physical_verify_rows: usize,
     gdn: hipfire_arch_qwen4::GdnStateFormat,
     measured_load_identity: Option<
         std::sync::Arc<hipfire_arch_qwen4::measured_identity::Qwen4MeasuredLoadIdentity>,
@@ -1369,6 +1506,7 @@ fn qwen4_native_mtp_speculator(
         think_close,
         ngram,
         copy_lane,
+        (verify_rows, physical_verify_rows),
         gdn,
         measured_load_identity,
     )
@@ -1421,6 +1559,9 @@ fn qwen4_pp_session_budget(pp_native_mtp: bool, configured: u64) -> u64 {
 /// touched the device.
 #[derive(Clone)]
 pub struct Qwen4RankShared {
+    /// The same per-load reserve as SequenceHint.reserve_bytes; retained
+    /// explicitly for discrete ranks that do not use automatic max_seq.
+    pub vision_reserve_bytes: u64,
     pub path: String,
     pub max_seq: usize,
     pub sequence: Option<hipfire_runtime::loader_api::SequenceHint>,
@@ -1725,6 +1866,15 @@ fn qwen4_measured_load_identity(
     }
 }
 
+/// Only GTT-backed device heaps share the host budget. BIOS carve-outs are
+/// already excluded from MemTotal/MemAvailable; their bytes stay on the device
+/// ledger while explicit host owners remain charged on every GPU.
+fn qwen4_host_union(host_only: u64, device_backed: u64, shared: bool) -> Result<u64, String> {
+    host_only
+        .checked_add(if shared { device_backed } else { 0 })
+        .ok_or_else(|| "qwen4: planned shared RAM union overflows".into())
+}
+
 /// One owning placement census plus settled placement-component upper bounds.
 /// No second planner: borrowed views/aliases own nothing, the new capture is
 /// inside the native-MTP reserve, and VMM census terms charge mapped granules.
@@ -1740,9 +1890,10 @@ struct Qwen4SettledResourceEvidence {
     margin_bytes: u64,
     host_check_bytes: u64,
     stage_mirror_bytes: u64,
-    mem_available: Option<u64>,
-    ttm_pool: u64,
+    host_ram: hipfire_runtime::offload::PinnableHostRam,
     gtt_free_bytes: Option<u64>,
+    // Heap backing, distinct from the integrated-GPU range-read policy.
+    device_uses_host_ram: bool,
 }
 
 /// Compose the frozen resource snapshot beside the measured-load identity.
@@ -1896,13 +2047,13 @@ fn qwen4_measured_resource_snapshot(
     let host = Qwen4HostCheckInputs {
         host_check_bytes: evidence.host_check_bytes,
         stage_mirror_bytes: evidence.stage_mirror_bytes,
-        host_headroom_bytes: hipfire_arch_qwen4::expert_residency::HOST_RAM_HEADROOM_BYTES,
-        ttm_pool_bytes: evidence.ttm_pool,
-        mem_available_bytes: evidence.mem_available,
+        host_headroom_bytes: hipfire_runtime::offload::HOST_RAM_HEADROOM_BYTES,
+        ttm_pool_bytes: evidence.host_ram.ttm_pool,
+        mem_available_bytes: evidence.host_ram.mem_available,
         gtt_budget_bytes: evidence.gtt_free_bytes,
     };
     let backing = Qwen4LoadBacking {
-        kind: if gpu.is_uma() {
+        kind: if evidence.device_uses_host_ram {
             Qwen4BackingKind::UmaShared
         } else {
             Qwen4BackingKind::Discrete
@@ -1938,13 +2089,13 @@ fn qwen4_measured_resource_snapshot(
                     snapshot.device_plan_bytes());
                 return None;
             }
-            let Some(available) = evidence.mem_available else {
+            let Some(available) = evidence.host_ram.mem_available else {
                 eprintln!(
                     "  qwen4 measured resources: unavailable (original host capacity unreadable)"
                 );
                 return None;
             };
-            if snapshot.host_plan_bytes() > available.saturating_add(evidence.ttm_pool) {
+            if snapshot.host_plan_bytes() > available.saturating_add(evidence.host_ram.ttm_pool) {
                 eprintln!("  qwen4 measured resources: unavailable (host union upper bound exceeds original MemAvailable plus TTM pool)");
                 return None;
             }
@@ -1952,7 +2103,7 @@ fn qwen4_measured_resource_snapshot(
                 .host_check_bytes
                 .checked_add(evidence.stage_mirror_bytes)
                 .and_then(|bytes| {
-                    bytes.checked_add(if gpu.is_uma() {
+                    bytes.checked_add(if evidence.device_uses_host_ram {
                         snapshot.device_plan_bytes()
                     } else {
                         0
@@ -2282,15 +2433,65 @@ fn qwen4_plan_hotset_placement(
     ),
     String,
 > {
+    qwen4_plan_hotset_placement_with_cache(
+        slabs,
+        rank,
+        hotset_budget,
+        total,
+        stage_enabled,
+        table_geometry,
+        decode_share_need,
+        decode_share_class_spans,
+        None,
+    )
+}
+
+/// Cache tables and the guarded donor tail share the same placement fixed point.
+#[allow(clippy::too_many_arguments)]
+fn qwen4_plan_hotset_placement_with_cache(
+    slabs: &[hipfire_arch_qwen4::expert_slab_table::ExpertSlab],
+    rank: &[u32],
+    hotset_budget: hipfire_arch_qwen4::expert_hotset::HotsetBudget,
+    total: u64,
+    stage_enabled: bool,
+    table_geometry: (usize, usize, bool),
+    decode_share_need: Option<u64>,
+    decode_share_class_spans: &[u64],
+    cache: Option<hipfire_arch_qwen4::expert_cache_config::ExpertCacheConfig>,
+) -> Result<
+    (
+        hipfire_arch_qwen4::expert_tier_plan::ExpertTierPlan,
+        u64,
+        u64,
+    ),
+    String,
+> {
     use hipfire_arch_qwen4::expert_hotset as hotsets;
     use hipfire_arch_qwen4::expert_residency as residency;
     use hipfire_arch_qwen4::expert_tier_plan::Placement;
     const MIB: u64 = 1 << 20;
+    if cache.is_some() && decode_share_need.is_some() {
+        return Err("exact expert cache cannot share the decode-share donor tail".into());
+    }
+    // Cache admission pins Flash-Next's top-10 router. This includes all extra
+    // device pointer tables, the retained 48x10 ids and queue headroom.
+    let cache_reserve = cache
+        .map(|cache| {
+            cache.device_reserve_bytes(
+                table_geometry.0,
+                table_geometry.1,
+                10,
+                hipfire_config::QWEN4_VERIFY_MAX_ROWS,
+            )
+        })
+        .transpose()?
+        .unwrap_or(0);
     let mut stage = 0u64;
     // The base tier table is already charged by expert_hotset_budget. The
     // separate stage tables and optional masks must share its fixed point.
-    let mut extra_tables =
-        qwen4_expert_table_bytes(false, table_geometry)? - residency::EXPERT_TIER_TABLE_BYTES;
+    let mut extra_tables = qwen4_expert_table_bytes(false, table_geometry)?
+        - residency::EXPERT_TIER_TABLE_BYTES
+        + cache_reserve;
     // Device bytes the donor layout adds over the plain plan (zero until a
     // shared plan has been laid out).
     let mut share_overhead = 0u64;
@@ -2311,39 +2512,52 @@ fn qwen4_plan_hotset_placement(
                 .map_err(|error| error.to_string())?;
         hotsets::require_experts(plain.device_experts()).map_err(|skip| skip.to_string())?;
         let mut overhead = 0u64;
-        let plan = match share {
-            Some(need) => {
-                match plain
-                    .clone()
-                    .with_decode_share(rank, need)
-                    .and_then(|(shared, _)| {
-                        if decode_share_class_spans.is_empty() {
-                            Ok(shared)
-                        } else {
-                            shared.with_decode_share_classes(decode_share_class_spans)
+        let plan = if let Some(cache) = cache {
+            let requested = cache.tail_cap_bytes(plain.owner_bytes(Placement::Device))?;
+            let (cached, _) = plain
+                .clone()
+                .with_expert_cache_tail(rank, requested)
+                .map_err(|error| format!("exact expert cache tail: {error}"))?;
+            overhead = cached
+                .owner_bytes(Placement::Device)
+                .checked_sub(plain.owner_bytes(Placement::Device))
+                .ok_or("expert-cache layout shrank the device owner")?;
+            cached
+        } else {
+            match share {
+                Some(need) => {
+                    match plain
+                        .clone()
+                        .with_decode_share(rank, need)
+                        .and_then(|(shared, _)| {
+                            if decode_share_class_spans.is_empty() {
+                                Ok(shared)
+                            } else {
+                                shared.with_decode_share_classes(decode_share_class_spans)
+                            }
+                        }) {
+                        Ok(shared) => {
+                            overhead = shared
+                                .owner_bytes(Placement::Device)
+                                .checked_sub(plain.owner_bytes(Placement::Device))
+                                .ok_or("decode-share layout shrank the device owner")?;
+                            shared
                         }
-                    }) {
-                    Ok(shared) => {
-                        overhead = shared
-                            .owner_bytes(Placement::Device)
-                            .checked_sub(plain.owner_bytes(Placement::Device))
-                            .ok_or("decode-share layout shrank the device owner")?;
-                        shared
-                    }
-                    Err(error) => {
-                        eprintln!("  qwen4 decode-share: ineligible: {error}; plain placement");
-                        share = None;
-                        if share_overhead != 0 {
-                            // The earlier iterations reserved room for the donor
-                            // layout; re-plan without it.
-                            share_overhead = 0;
-                            continue;
+                        Err(error) => {
+                            eprintln!("  qwen4 decode-share: ineligible: {error}; plain placement");
+                            share = None;
+                            if share_overhead != 0 {
+                                // The earlier iterations reserved room for the donor
+                                // layout; re-plan without it.
+                                share_overhead = 0;
+                                continue;
+                            }
+                            plain
                         }
-                        plain
                     }
                 }
+                None => plain,
             }
-            None => plain,
         };
         // new_tier allocates no stage without a host owner; the byte helper
         // alone still includes both tail pads for an empty host tier.
@@ -2355,7 +2569,8 @@ fn qwen4_plan_hotset_placement(
         };
         let need_tables = qwen4_expert_table_bytes(stage_possible, table_geometry)?
             - residency::EXPERT_TIER_TABLE_BYTES
-            + qwen4_decode_share_table_bytes(&plan, table_geometry)?;
+            + qwen4_decode_share_table_bytes(&plan, table_geometry)?
+            + cache_reserve;
         if need <= stage && need_tables <= extra_tables && overhead <= share_overhead {
             return Ok((plan, budget, stage));
         }
@@ -2395,10 +2610,11 @@ fn qwen4_placement_inputs(
     routed_experts: bool,
     state_format: hipfire_arch_qwen4::Qwen4StateFormat,
     scratch_mode: hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode,
-    ranks: usize,
+    spans: &hipfire_arch_qwen4::expert_residency::EpExpertSpans,
     chunk_rows: usize,
     forward: Qwen4PlacementForward<'_>,
     hc8: &[(String, u64, u64)],
+    vision_reserve_bytes: u64,
 ) -> Result<
     (
         u64,
@@ -2418,11 +2634,13 @@ fn qwen4_placement_inputs(
     // replicated, non-expert-style charge of every rank: the unit ranking walk, the whole-layer
     // split and each rank's own fit check all read this one `non_expert`, so the trunk's expert
     // budget shrinks by exactly the owned bytes.
-    let ep_mtp = qwen4_ep_mtp_resident(weights, bytes_of, ranks, mtp_kept)?;
+    let ep_mtp = qwen4_ep_mtp_resident(weights, bytes_of, spans.ranks(), mtp_kept)?;
     // The replicated HC mixers the applied `.hc8` sidecar shrinks are charged at their E4M3
     // size, the bytes the rank actually keeps allocated.
-    let ep_hc8_saving = qwen4_ep_hc8_saving(weights, bytes_of, hc8, config, ranks, mtp_kept)?;
+    let ep_hc8_saving =
+        qwen4_ep_hc8_saving(weights, bytes_of, hc8, config, spans.ranks(), mtp_kept)?;
     let args = hipfire_arch_qwen4::expert_residency::PlacementInputsArgs {
+        vision_reserve_bytes,
         gpu,
         config,
         weights,
@@ -2436,7 +2654,7 @@ fn qwen4_placement_inputs(
         routed_experts,
         state_format,
         scratch_mode,
-        ranks,
+        spans,
         chunk_rows,
     };
     let inputs = match forward {
@@ -2555,6 +2773,26 @@ type Qwen4DecideAuto = (
     Option<u64>,
     Option<u64>,
 );
+
+/// The `auto` placement's observation from the free VRAM and the load's
+/// placement census (`None`: a pipeline band, which has no single-rank census).
+/// The one place the census becomes the decision's inputs, so the placement
+/// reads exactly the census the load settled on.
+fn qwen4_auto_inputs(
+    free: u64,
+    census: Option<Qwen4PlacementCensus>,
+) -> Result<Qwen4DecideAuto, String> {
+    let (non_expert, layer_experts, reserve, mtp_bytes, gather_bytes) =
+        census.ok_or("qwen4: pipeline band has no single-rank placement census")?;
+    Ok((
+        free,
+        non_expert,
+        layer_experts,
+        reserve,
+        mtp_bytes,
+        gather_bytes,
+    ))
+}
 
 /// Policy facts already selected by their I/O/admission owners.
 struct Qwen4PlacementPolicy {
@@ -2675,6 +2913,7 @@ fn qwen4_decide_placement(
 /// Inputs the shared placement preview is sized from: the owning census plus
 /// the actual capacity/native/policy context both callpaths already hold.
 /// Plain data, never a new planner type.
+#[derive(Clone, Copy)]
 struct Qwen4SharedPlacementInputs {
     stage_enabled: bool,
     num_hidden_layers: usize,
@@ -2816,6 +3055,107 @@ fn qwen4_shared_auto_whole_layers(
             (staged_layers.min(base_layers), staged_plan)
         };
     Ok((layers, plan, *charges))
+}
+
+/// The placement census one residency-first rung is judged on: replicated
+/// non-expert bytes, one expert layer's bytes, the reserve, and its native MTP
+/// and QSA gather parts (the shape [`qwen4_placement_inputs`] returns).
+type Qwen4PlacementCensus = (
+    u64,
+    u64,
+    hipfire_arch_qwen4::expert_residency::AutoReserve,
+    Option<u64>,
+    Option<u64>,
+);
+
+/// The number of trunk expert layers the unset-layer placement keeps in VRAM for `census`
+/// (`inputs.num_hidden_layers`: every trunk layer): the fully resident verdict exactly as
+/// [`qwen4_decide_placement`] takes it, else the whole-layer `auto` count
+/// ([`qwen4_shared_auto_whole_layers`], the staged charges the load applies). `inputs` carries
+/// the load's capacity and policy facts; its census-derived fields are replaced from `census`.
+/// A census no placement can hold (even with every expert in host RAM) keeps none.
+fn qwen4_resident_trunk_layers(
+    inputs: &Qwen4SharedPlacementInputs,
+    routed_bytes: u64,
+    census: &Qwen4PlacementCensus,
+) -> Result<usize, String> {
+    use hipfire_arch_qwen4::expert_residency as residency;
+    let (non_expert, layer_experts, reserve, ..) = *census;
+    let inputs = Qwen4SharedPlacementInputs {
+        non_expert,
+        layer_experts,
+        reserve_base: reserve.placement_bytes(false),
+        ..*inputs
+    };
+    let tables = qwen4_expert_table_bytes(
+        false,
+        (
+            inputs.num_hidden_layers,
+            inputs.num_experts,
+            inputs.expert_keep,
+        ),
+    )?;
+    let available = inputs
+        .free_bytes
+        .checked_sub(tables)
+        .ok_or("no device budget after expert tables")?;
+    let fit = residency::resident_fit(
+        available,
+        non_expert,
+        routed_bytes,
+        layer_experts,
+        reserve.bytes(),
+    )?;
+    if fit.fits {
+        return Ok(inputs.num_hidden_layers);
+    }
+    let charges = qwen4_shared_charges(layer_experts, true, inputs.slab_stage, 0)?;
+    Ok(qwen4_shared_auto_whole_layers(&inputs, &charges)
+        .map_or(0, |(layers, ..)| layers.min(inputs.num_hidden_layers)))
+}
+
+/// Whether the unset-layer placement keeps every trunk expert layer in VRAM for `census`
+/// ([`qwen4_resident_trunk_layers`] covers them all).
+fn qwen4_places_every_layer(
+    inputs: &Qwen4SharedPlacementInputs,
+    routed_bytes: u64,
+    census: &Qwen4PlacementCensus,
+) -> Result<bool, String> {
+    Ok(qwen4_resident_trunk_layers(inputs, routed_bytes, census)? >= inputs.num_hidden_layers)
+}
+
+/// Residency-first placement: the prefill chunk below `requested` that keeps the most trunk
+/// expert layers resident, chosen by `policy`
+/// ([`hipfire_arch_qwen4::expert_residency::residency_first_chunk`]): the largest rung at which
+/// every layer is resident, or under `layers_first` the rung placing the most. Returns the rung,
+/// the census sized at it and the trunk layers it keeps. `None` when the request already places
+/// every layer, or no rung improves on it (the load then keeps its request and today's
+/// placement, S1 selection included). `census_at(rows)` is the load's own placement census at a
+/// chunk of `rows` rows.
+fn qwen4_residency_first(
+    requested: usize,
+    inputs: &Qwen4SharedPlacementInputs,
+    routed_bytes: u64,
+    policy: hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy,
+    mut census_at: impl FnMut(usize) -> Result<Qwen4PlacementCensus, String>,
+) -> Result<Option<(usize, Qwen4PlacementCensus, usize)>, String> {
+    let mut judged = Vec::new();
+    let rows = hipfire_arch_qwen4::expert_residency::residency_first_chunk(
+        requested,
+        inputs.num_hidden_layers,
+        policy,
+        |rows| {
+            let census = census_at(rows)?;
+            let layers = qwen4_resident_trunk_layers(inputs, routed_bytes, &census)?;
+            judged.push((rows, census, layers));
+            Ok(layers)
+        },
+    )?;
+    Ok(rows.and_then(|rows| {
+        judged
+            .into_iter()
+            .find(|&(judged_rows, ..)| judged_rows == rows)
+    }))
 }
 
 /// Checked tables/mirrors owner: base pointer/codec tables plus the separate
@@ -3047,7 +3387,7 @@ pub fn qwen4_ep_alias_free(devices: &[i32], free: &[u64]) -> Vec<u64> {
 pub fn qwen4_ep_vram_layers(
     gpu: &rdna_compute::Gpu,
     shared: &Qwen4RankShared,
-    ranks: usize,
+    spans: &hipfire_arch_qwen4::expert_residency::EpExpertSpans,
     free_per_rank: &[u64],
     src: &ModelSource,
     batch: &hipfire_runtime::loader_api::BatchLoadRequest,
@@ -3058,13 +3398,13 @@ pub fn qwen4_ep_vram_layers(
     // carrier checks them first). The decoupled reserve, which sizes whole-layer
     // placements, is off with a note, unless `HIPFIRE_EP_UNIT_RESERVE=1` plans the
     // units under it with whole-resident donor layers (`qwen4_ep_units_donor_plan`).
-    let units_path = qwen4_ep_units_flag(src, ranks, 1, &gpu.arch, true);
+    let units_path = qwen4_ep_units_flag(src, spans.ranks(), 1, &gpu.arch, true);
     if units_path.is_none() {
         // The D2 tail only exists over a per-expert unit plan: refuse before any load work.
         use hipfire_arch_qwen4::expert_unit_tail as tail;
-        let raw = hipfire_config::developer_var(tail::EP_UNIT_TAIL_ENV).ok();
+        let raw = gpu.flags.ep_unit_tail.as_deref();
         if raw.is_some()
-            && tail::parse_ep_unit_tail(raw.as_deref())
+            && tail::parse_ep_unit_tail(raw)
                 .map_err(|error| format!("qwen4: {error}"))?
                 .is_some()
         {
@@ -3076,8 +3416,11 @@ pub fn qwen4_ep_vram_layers(
         }
     }
     if units_path.is_some() {
-        hipfire_arch_qwen4::expert_ep_units::ep_units_refusal(&qwen4_ep_units_facts(ranks, 1))
-            .map_err(|error| format!("qwen4: {error}"))?;
+        hipfire_arch_qwen4::expert_ep_units::ep_units_refusal(&qwen4_ep_units_facts(
+            spans.ranks(),
+            1,
+        ))
+        .map_err(|error| format!("qwen4: {error}"))?;
     }
     let unit_reserve = units_path.is_some() && qwen4_ep_unit_reserve_on();
     let request = if units_path.is_some() && !unit_reserve && request.attempts() {
@@ -3111,7 +3454,10 @@ pub fn qwen4_ep_vram_layers(
     }
     let mut manifest = receipt
         .manifest
-        .with_expert_parallel(hipfire_arch_qwen4::weights::Qwen4EpPlacement { rank: 0, ranks })
+        .with_expert_parallel(hipfire_arch_qwen4::weights::Qwen4EpPlacement {
+            rank: 0,
+            ranks: spans.ranks(),
+        })
         .map_err(|error| format!("qwen4: {error}"))?;
     // DESIGN F1: the planner charges the planar (drop-zero) expert bytes exactly
     // when each rank's load will repack (same decision, same verdict cache).
@@ -3123,7 +3469,7 @@ pub fn qwen4_ep_vram_layers(
     )
     .map_err(|error| error.to_string())?
     .0;
-    qwen4_apply_ep_embed_host(&mut manifest.weights, ranks, &gpu.arch);
+    qwen4_apply_ep_embed_host(&mut manifest.weights, spans.ranks(), &gpu.arch);
     let state_format = hipfire_arch_qwen4::resolve_state_format(
         &shared.kv_mode,
         shared.state_quant.as_deref().unwrap_or(""),
@@ -3131,7 +3477,7 @@ pub fn qwen4_ep_vram_layers(
         &config,
     )?;
     // The plan every rank's `load_qwen4_rank` takes (`qwen4_ep_scratch_mode`: the
-    // `Full` plan unless `HIPFIRE_EP_COMPACT_SCRATCH` admits the compact one).
+    // compact plan where the source admits it, else `Full`).
     let scratch_mode = qwen4_ep_scratch_mode(gpu, hfq, &config, &manifest)?;
     // PrefBorrow D3: decide the tail-borrow plan before anything reads the prompt chunk.
     qwen4_ep_tail_borrow_publish(
@@ -3161,7 +3507,7 @@ pub fn qwen4_ep_vram_layers(
         shared.native_mtp,
         !config.ffn.is_dense(),
     );
-    let ep_mtp = qwen4_ep_mtp_resident(&manifest.weights, &bytes_of, ranks, mtp_kept)?;
+    let ep_mtp = qwen4_ep_mtp_resident(&manifest.weights, &bytes_of, spans.ranks(), mtp_kept)?;
     // The sidecar every rank will resolve (silently: each rank logs the outcome itself).
     let hc8_plan: Vec<(String, u64, u64)> = hipfire_arch_qwen4::hc8_sidecar::peek_hc8_sidecar(
         hfq,
@@ -3175,7 +3521,7 @@ pub fn qwen4_ep_vram_layers(
         &bytes_of,
         &hc8_plan,
         &config,
-        ranks,
+        spans.ranks(),
         mtp_kept,
     )?;
     // The ordinary (non-decoupled) placement inputs at one prefill chunk, with
@@ -3194,15 +3540,14 @@ pub fn qwen4_ep_vram_layers(
     let copy = (spec_k.is_some() && batch.spec_copy)
         .then(|| hipfire_arch_qwen4::ep::ep_default_copy_config(gpu.arch.as_str()))
         .flatten();
-    // `HIPFIRE_QWEN4_LANE_APPEND_SHARE`: with MTP lanes reserved on the exact VMM lane route the
-    // singleton drafter's prompt-fill Append scratch is a view of the lane store's own, so the
-    // native-MTP census below charges it once (the lane store's). Every later census of this
-    // load (the decoupled reserve, each rank's placement) reads the same process-wide gate.
+    // With MTP lanes reserved on the exact VMM lane route the singleton drafter's prompt-fill
+    // Append scratch is a view of the lane store's own, so the native-MTP census below charges
+    // it once (the lane store's). Every later census of this load (the decoupled reserve, each
+    // rank's placement) reads the same process-wide gate.
     hipfire_arch_qwen4::mtp_spec::qwen4_set_lane_append_shared(
         spec_k.is_some()
             && batch.lanes().is_some()
-            && shared.backend == hipfire_arch_qwen4::Qwen4KvBackend::Vmm
-            && hipfire_config::qwen4_lane_append_share(),
+            && shared.backend == hipfire_arch_qwen4::Qwen4KvBackend::Vmm,
     );
     let ordinary_at = |chunk: usize| -> Result<Qwen4EpPlacementAt, String> {
         let (non_expert, layer_experts, reserve, ..) = qwen4_placement_inputs(
@@ -3220,10 +3565,11 @@ pub fn qwen4_ep_vram_layers(
             !config.ffn.is_dense(),
             state_format,
             scratch_mode,
-            ranks,
+            spans,
             chunk,
             qwen4_ep_ordinary_forward(&config, scratch_mode, chunk)?,
             &hc8_plan,
+            shared.vision_reserve_bytes,
         )?;
         // A bound trunk overlay (Q8F16 replaces six-bit trunk tensors with
         // owned, larger copies) adds resident bytes after placement runs: every
@@ -3316,7 +3662,7 @@ pub fn qwen4_ep_vram_layers(
     let attempt = if request.attempts() {
         let geometry = hipfire_arch_qwen4::ep_reserve::EpRankGeometry::flash_next_layout(
             &config,
-            ranks,
+            spans.ranks(),
             planar_experts,
         );
         let (explicit_chunk, stage_min_rows) = qwen4_ep_reserve_env(&gpu.arch, chunk_rows);
@@ -3334,12 +3680,15 @@ pub fn qwen4_ep_vram_layers(
             ),
             expert_bytes_match: geometry.and_then(|geometry| geometry.layer_bytes())
                 == Some(layer_experts),
-            ranks,
+            ranks: spans.ranks(),
             scratch_mode,
             prompt_rows: chunk_rows,
             explicit_chunk,
             stage_min_rows,
-            npu: match hipfire_arch_qwen4::npu_trunk::NpuTrunkMode::from_env() {
+            npu: match hipfire_runtime::coproc::Mode::from_config(
+                hipfire_arch_qwen4::npu_trunk::SWITCH,
+                hipfire_runtime::coproc::Mode::Auto,
+            ) {
                 Ok(npu) => {
                     hipfire_arch_qwen4::slowlink_admission::npu_trunk_selected(&gpu.arch, npu)
                 }
@@ -3387,10 +3736,11 @@ pub fn qwen4_ep_vram_layers(
             !config.ffn.is_dense(),
             state_format,
             scratch_mode,
-            ranks,
+            spans,
             chunk_rows,
             qwen4_ep_reserve_forward_charge(forward, shadows_in_donors),
             &hc8_plan,
+            shared.vision_reserve_bytes,
         )?;
         qwen4_shared_charges(layer_experts, false, false, 0)
             .and_then(|charges| charges.reserve(reserve.bytes()))
@@ -3417,7 +3767,7 @@ pub fn qwen4_ep_vram_layers(
             // The head's owned slice is VRAM-resident, not pinned.
             hipfire_arch_qwen4::expert_residency::keep_mtp_head_routed_resident(&mut placed);
         }
-        hipfire_arch_qwen4::expert_residency::host_mapped_bytes_ranks(&placed, &bytes_of, ranks)
+        hipfire_arch_qwen4::expert_residency::host_mapped_bytes_ranks(&placed, &bytes_of, spans)
             .map(|per_rank| {
                 per_rank
                     .iter()
@@ -3437,9 +3787,8 @@ pub fn qwen4_ep_vram_layers(
         decoupled_reserve_no_shadows: &decoupled_reserve_no_shadows,
         planar: planar_experts,
         host: Qwen4EpReserveHost {
-            mem_available: rdna_compute::kv_slots::mem_available_bytes(),
-            ttm_pool: hipfire_arch_qwen4::expert_residency::ttm_pool_estimate_on(gpu),
-            gtt: hipfire_arch_qwen4::expert_residency::gtt_budget(),
+            host_ram: hipfire_runtime::offload::pinnable_host_ram(Some(gpu)),
+            gtt: hipfire_runtime::offload::gtt_budget(),
             host_expert_bytes: &host_expert_bytes,
             emu_check: &emu_check,
         },
@@ -3512,7 +3861,7 @@ pub fn qwen4_ep_vram_layers(
             // The hot-unit loan (`HIPFIRE_EP_HOT_UNITS`, `HIPFIRE_EP_HOT_LOAN_MIB`): resolved once
             // here and applied inside `qwen4_ep_unit_plan` after the staged walk. `None` (no
             // sidecar next to the model, or a kill switch) is today's placement exactly.
-            let hot_loan = qwen4_ep_hot_loan(src, ranks, &gpu.arch)?;
+            let hot_loan = qwen4_ep_hot_loan(src, spans.ranks(), &gpu.arch)?;
             // `HIPFIRE_EP_UNIT_RESERVE=1` with a decoupled reserve plan: the units are
             // budgeted against the decoupled census and whole-resident donor layers
             // replace the plan's suffix donors.
@@ -3558,7 +3907,7 @@ pub fn qwen4_ep_vram_layers(
                                 base: &base,
                                 dims,
                                 config: &config,
-                                ranks,
+                                ranks: spans.ranks(),
                                 free_per_rank,
                                 non_expert,
                                 stacks: &stacks,
@@ -3645,7 +3994,7 @@ pub fn qwen4_ep_vram_layers(
                         path,
                         &base,
                         dims,
-                        ranks,
+                        spans.ranks(),
                         free_per_rank,
                         non_expert,
                         reserve.saturating_add(lane_bytes),
@@ -3700,12 +4049,6 @@ const QWEN4_EP_UNIT_RESERVE_ENV: &str = "HIPFIRE_EP_UNIT_RESERVE";
 /// the weight shadows in the donor segments (S4) instead of keeping them dedicated VRAM.
 const QWEN4_EP_UNIT_RESERVE_SHADOWS_ENV: &str = "HIPFIRE_EP_UNIT_RESERVE_SHADOWS";
 
-/// `HIPFIRE_EP_COMPACT_SCRATCH` (EpPrefill; developer variable, default ON): an expert-parallel load
-/// takes the compact forward scratch plan (`FnSymGfx1201`, the single-device gfx1201 default) at the
-/// unchanged 4096-row EP chunk. Exact `0` keeps the `Full` plan. The plan is decided
-/// identically by the planner and by every rank.
-const QWEN4_EP_COMPACT_SCRATCH_ENV: &str = "HIPFIRE_EP_COMPACT_SCRATCH";
-
 /// The EP prefill chunk a compact load keeps (the plan's own default is the 16384 rows that change
 /// greedy output, which owes a KLD check); an explicit `HIPFIRE_PREFILL_CHUNK_ROWS` still wins.
 const QWEN4_EP_COMPACT_CHUNK_ROWS: usize = 4096;
@@ -3717,13 +4060,9 @@ fn qwen4_ep_scratch_mode(
     manifest: &hipfire_arch_qwen4::weights::Qwen4Manifest,
 ) -> Result<hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode, String> {
     use hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode;
-    let mode = if hipfire_config::developer_var(QWEN4_EP_COMPACT_SCRATCH_ENV).as_deref() == Ok("0")
-    {
-        Qwen4ForwardScratchMode::Full
-    } else {
+    let mode =
         hipfire_arch_qwen4::artifact::source_forward_scratch_mode(gpu, hfq, config, manifest)
-            .map_err(|error| error.to_string())?
-    };
+            .map_err(|error| error.to_string())?;
     if mode == Qwen4ForwardScratchMode::FnSymGfx1201 {
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_auto_prefill_chunk(Some(
             QWEN4_EP_COMPACT_CHUNK_ROWS,
@@ -3783,8 +4122,8 @@ fn qwen4_ep_tail_borrow_publish(
         conflict,
     };
     let resolution = gf::resolve_ep_tail_borrow(
-        hipfire_config::developer_var(gf::EP_TAIL_BORROW_ENV)
-            .ok()
+        rdna_compute::FeatureFlags::process()
+            .qwen4_ep_tail_borrow
             .as_deref(),
         gf::EP_TAIL_BORROW_DEFAULT_ON,
         &facts,
@@ -3849,7 +4188,7 @@ fn qwen4_ep_unit_donors_tail() -> bool {
 
 /// Pinned host bytes of the restore copies a borrowed unit stage keeps for `rank`: both
 /// tensors (gate/up, down) of each of the two lent layers plus the four allocation pads
-/// (`expert_stage_mirror_bytes(layer_bytes, 1)`'s formula); `0` without a borrowed stage.
+/// (`expert_stage_mirror_bytes(&[layer_bytes])`'s formula); `0` without a borrowed stage.
 fn qwen4_unit_borrow_restore_bytes(
     plan: &hipfire_arch_qwen4::expert_ep_units::EpUnitPlan,
     rank: usize,
@@ -3872,9 +4211,12 @@ fn qwen4_unit_borrow_restore_bytes(
 /// tail off. The same value serves the plan walk and the per-rank fit check.
 fn qwen4_ep_unit_tail_delta_mib(unit_bytes: u64) -> Result<i64, String> {
     use hipfire_arch_qwen4::expert_unit_tail as tail;
-    let raw = hipfire_config::developer_var(tail::EP_UNIT_TAIL_ENV).ok();
-    let config =
-        tail::resolve_ep_unit_tail(raw.as_deref()).map_err(|error| format!("qwen4: {error}"))?;
+    let config = tail::resolve_ep_unit_tail(
+        rdna_compute::FeatureFlags::process()
+            .ep_unit_tail
+            .as_deref(),
+    )
+    .map_err(|error| format!("qwen4: {error}"))?;
     Ok(config.map_or(0, |config| {
         tail::ep_unit_tail_budget_delta_mib(&config, unit_bytes)
     }))
@@ -3897,8 +4239,8 @@ fn qwen4_ep_units_flag(
 ) -> Option<std::path::PathBuf> {
     use hipfire_arch_qwen4::expert_ep_units as units;
     let policy = units::ep_units_policy(
-        hipfire_config::developer_var(units::EP_EXPERT_HOTSET_ENV)
-            .ok()
+        rdna_compute::FeatureFlags::process()
+            .qwen4_ep_expert_hotset
             .as_deref(),
     );
     let sidecar = match src {
@@ -4155,8 +4497,8 @@ fn qwen4_ep_hot_loan(
         return Ok(None);
     }
     let tail_on = hipfire_arch_qwen4::expert_unit_tail::resolve_ep_unit_tail(
-        hipfire_config::developer_var(hipfire_arch_qwen4::expert_unit_tail::EP_UNIT_TAIL_ENV)
-            .ok()
+        rdna_compute::FeatureFlags::process()
+            .ep_unit_tail
             .as_deref(),
     )
     .map_err(|error| format!("qwen4: {error}"))?
@@ -4455,8 +4797,7 @@ fn qwen4_ep_units_donor_plan(
             mirrors >> 20
         )
     };
-    residency::check_host_ram(total, input.host.mem_available, input.host.ttm_pool)
-        .map_err(&aggregate)?;
+    residency::check_host_ram(total, input.host.host_ram).map_err(&aggregate)?;
     residency::check_gtt_cap(total, input.host.gtt).map_err(&aggregate)?;
     (input.host.emu_check)(total)?;
     Ok((staged, plan))
@@ -4513,13 +4854,10 @@ fn qwen4_ep_rank_placement_forward(
 /// The aggregate host-memory allowance (all ranks together): RAM plus the TTM pool less the
 /// headroom, capped by the GTT room.
 fn qwen4_ep_reserve_host_allowance(host: &Qwen4EpReserveHost<'_>) -> Result<u64, String> {
-    use hipfire_arch_qwen4::expert_residency as residency;
-    let available = host.mem_available.ok_or(
+    let available = host.host_ram.bytes().ok_or(
         "qwen4: EP reserve decoupling: MemAvailable is unreadable, so the aggregate pinned-host charge cannot be admitted",
     )?;
-    let ram_allowance = available
-        .saturating_add(host.ttm_pool)
-        .saturating_sub(residency::HOST_RAM_HEADROOM_BYTES);
+    let ram_allowance = available.saturating_sub(hipfire_runtime::offload::HOST_RAM_HEADROOM_BYTES);
     Ok(host.gtt.map_or(ram_allowance, |gtt| {
         ram_allowance.min(gtt.limit_bytes.saturating_sub(gtt.used_bytes))
     }))
@@ -4881,9 +5219,8 @@ fn qwen4_ep_reserve_env(arch: &str, prompt_rows: usize) -> (bool, usize) {
 
 /// The host-memory observations the aggregate charge is admitted against.
 struct Qwen4EpReserveHost<'a> {
-    mem_available: Option<u64>,
-    ttm_pool: u64,
-    gtt: Option<hipfire_arch_qwen4::expert_residency::GttBudget>,
+    host_ram: hipfire_runtime::offload::PinnableHostRam,
+    gtt: Option<hipfire_runtime::offload::GttBudget>,
     /// Pinned host bytes of every rank's host-mapped experts TOGETHER at a
     /// resident layer count.
     host_expert_bytes: &'a dyn Fn(usize) -> Result<u64, String>,
@@ -5031,12 +5368,10 @@ fn qwen4_ep_reserve_try(
     }
     let host = &attempt.host;
     let host_experts = (host.host_expert_bytes)(resident)?;
-    let available = host.mem_available.ok_or(
+    let available = host.host_ram.bytes().ok_or(
         "qwen4: EP reserve decoupling: MemAvailable is unreadable, so the aggregate pinned-host charge cannot be admitted",
     )?;
-    let ram_allowance = available
-        .saturating_add(host.ttm_pool)
-        .saturating_sub(residency::HOST_RAM_HEADROOM_BYTES);
+    let ram_allowance = available.saturating_sub(hipfire_runtime::offload::HOST_RAM_HEADROOM_BYTES);
     let allowance = host.gtt.map_or(ram_allowance, |gtt| {
         ram_allowance.min(gtt.limit_bytes.saturating_sub(gtt.used_bytes))
     });
@@ -5072,7 +5407,7 @@ fn qwen4_ep_reserve_try(
             mirrors >> 20
         )
     };
-    residency::check_host_ram(total, host.mem_available, host.ttm_pool).map_err(&aggregate)?;
+    residency::check_host_ram(total, host.host_ram).map_err(&aggregate)?;
     residency::check_gtt_cap(total, host.gtt).map_err(&aggregate)?;
     (host.emu_check)(total)?;
     Ok(Qwen4EpReserveResolution::Plan(plan, resident_without_lanes))
@@ -5248,6 +5583,7 @@ pub fn qwen4_preload_resource_plan(
     hfq: &hipfire_runtime::hfq::HfqFile,
 ) -> Result<serde_json::Value, String> {
     use hipfire_arch_qwen4::expert_residency as residency;
+    let expert_cache = hipfire_arch_qwen4::expert_cache_config::ExpertCacheConfig::from_env()?;
     let ck = |a: u64, b: u64, what: &str| {
         a.checked_add(b)
             .ok_or_else(|| format!("qwen4 preload plan: {what} overflows"))
@@ -5259,7 +5595,6 @@ pub fn qwen4_preload_resource_plan(
     let receipt = hipfire_arch_qwen4::artifact::admit_hfqm_artifact_with(
         hfq,
         Some(&gpu.arch),
-        hipfire_arch_qwen4::weights::trunk_shard::trunk_shard_drops_mtp_head(),
         stock_mtp.as_ref(),
     )
     .map_err(|error| format!("qwen4 preload plan: artifact admission: {error}"))?;
@@ -5350,16 +5685,50 @@ pub fn qwen4_preload_resource_plan(
     // ordinary-resolved (C populates spec from the runtime config); the
     // effective values below are what the plan charges and reports.
     let effective_native_mtp =
-        crate::admission::qwen4_native_mtp(shared.spec, &gpu.arch, &shared.path, 1, 1, 1)
+        crate::admission::qwen4_native_mtp(shared.spec.mtp, &gpu.arch, hfq, &config.profile)
             .and_then(|native| {
                 crate::admission::qwen4_native_mtp_for_head(
                     native,
                     shared.spec.mtp,
                     config.mtp.is_some(),
                     config.profile.id(),
+                    config.profile.mtp_measured_ar_floor(&gpu.arch),
                 )
             })
             .map_err(|error| format!("qwen4 preload plan: native MTP: {error}"))?;
+    if expert_cache.is_some() {
+        use hipfire_arch_qwen4::expert_cache_config::{
+            admit, railgun_check_always, ExpertCacheAdmission,
+        };
+        admit(&ExpertCacheAdmission {
+            arch: &gpu.arch,
+            flash_next: config.profile.is_flash_next(),
+            single_device: !use_ranges,
+            ranked_hotset: true,
+            uniform_mq4: true,
+            // Native MTP is admitted: its verify/repair windows run as n-row cache windows.
+            other_speculation: shared.spec.dflash == Some(true)
+                || shared.spec.ngram_draft == Some(true)
+                || shared.spec.dspark == Some(true),
+            continuous_batch: shared.batch.lanes().is_some(),
+            cpu_experts: hipfire_config::memory::offload_exec()
+                != hipfire_config::memory::OffloadExec::Pcie
+                || hipfire_config::memory::qwen4_d2_default() == Some(true),
+            decode_share: hipfire_arch_qwen4::decode_share::DecodeShareMode::from_env()
+                != hipfire_arch_qwen4::decode_share::DecodeShareMode::Off,
+            npu: hipfire_arch_qwen4::slowlink_admission::npu_trunk_selected(
+                &gpu.arch,
+                hipfire_runtime::coproc::Mode::from_config(
+                    hipfire_arch_qwen4::npu_trunk::SWITCH,
+                    hipfire_runtime::coproc::Mode::Auto,
+                )?,
+            ),
+            slowlink: false,
+            expert_keep: config.expert_keep.is_some(),
+            railgun_check_always: railgun_check_always()?,
+        })
+        .map_err(|error| format!("qwen4 preload plan: {error}"))?;
+    }
     let effective_max_k = qwen4_native_mtp_k(shared.spec, &gpu.arch);
     // Placement census at the requested chunk (same convention as the load).
     let mtp_kept = effective_native_mtp
@@ -5369,6 +5738,7 @@ pub fn qwen4_preload_resource_plan(
             usize::from(routed_experts),
         );
     let inputs = residency::placement_inputs(&residency::PlacementInputsArgs {
+        vision_reserve_bytes: shared.vision_reserve_bytes,
         gpu,
         config: &config,
         weights: &manifest.weights,
@@ -5382,7 +5752,7 @@ pub fn qwen4_preload_resource_plan(
         routed_experts,
         state_format,
         scratch_mode: Qwen4ForwardScratchMode::Full,
-        ranks: 1,
+        spans: &residency::EpExpertSpans::single(),
         chunk_rows,
     })
     .map_err(|error| format!("qwen4 preload plan: placement census: {error}"))?;
@@ -5424,6 +5794,7 @@ pub fn qwen4_preload_resource_plan(
         routed_experts,
         use_ranges,
         &shared.path,
+        shared.vision_reserve_bytes,
     )?;
     // Shared cohesive metadata: fixed-N / auto / hotset / native intent resolved
     // through the genuine owners before byte accounting, with no fake admission.
@@ -5434,9 +5805,8 @@ pub fn qwen4_preload_resource_plan(
         .device_mem_info()
         .map(|(free, _)| u64::try_from(free).unwrap_or(u64::MAX))
         .ok();
-    let mem_available = rdna_compute::kv_slots::mem_available_bytes();
-    let ttm_pool = residency::ttm_pool_estimate_on(gpu);
-    let preallocation_gtt = residency::gtt_budget();
+    let host_ram = hipfire_runtime::offload::pinnable_host_ram(Some(gpu));
+    let preallocation_gtt = hipfire_runtime::offload::gtt_budget();
     let hotset_policy_for_plan = hipfire_arch_qwen4::expert_hotset::HotsetPolicy::from_env()
         .map_err(|error| format!("qwen4 preload plan: hotset policy unreadable: {error}"))?;
     let placement_policy_for_plan = hipfire_arch_qwen4::expert_hotset::PlacementPolicy::from_env()
@@ -5487,6 +5857,9 @@ pub fn qwen4_preload_resource_plan(
     let hotset_tier_for_plan = if whole_first_for_plan
         == hipfire_arch_qwen4::expert_hotset::WholeFirstDecision::Active
     {
+        if expert_cache.is_some() {
+            return Err("qwen4 preload plan: exact expert cache requires ranked placement".into());
+        }
         if hotset_budget_for_plan.is_fixed() {
             return Err(format!(
                 "qwen4 preload plan: {} requires an applicable ranked hotset, but {}=whole-first keeps whole-layer placement",
@@ -5520,6 +5893,15 @@ pub fn qwen4_preload_resource_plan(
                         hfq, &config, &manifest,
                     )
                     .map_err(|error| format!("qwen4 preload plan: hotset slabs: {error}"))?;
+                    if expert_cache.is_some()
+                        && slabs.iter().any(|slab| {
+                            slab.format != hipfire_arch_qwen4::expert_slabs::ExpertFormat::Mq4Xts
+                        })
+                    {
+                        return Err(
+                            "qwen4 preload plan: exact expert cache requires QT44/QT53".into()
+                        );
+                    }
                     let total = hipfire_arch_qwen4::expert_hotset::require_budget(
                         residency::expert_hotset_budget(
                             free_for_plan,
@@ -5532,7 +5914,7 @@ pub fn qwen4_preload_resource_plan(
                     )
                     .map_err(|skip| format!("qwen4 preload plan: hotset budget: {skip}"))?;
                     let stage_enabled = residency::expert_stage_placement_enabled(&gpu.arch);
-                    let (plan, budget, stage) = qwen4_plan_hotset_placement(
+                    let (plan, budget, stage) = qwen4_plan_hotset_placement_with_cache(
                         &slabs,
                         sidecar.rank(),
                         hotset_budget_for_plan,
@@ -5545,11 +5927,20 @@ pub fn qwen4_preload_resource_plan(
                         ),
                         // The preload plan sizes the forward at `Full` scratch
                         // (its scratch mode is not decided yet), which decode-share
-                        // refuses, so it never predicts a donor tail.
+                        // refuses, so it never predicts a decode-share tail.
                         None,
                         &[],
+                        expert_cache,
                     )
                     .map_err(|error| format!("qwen4 preload plan: hotset plan: {error}"))?;
+                    // Cache admission: the runtime expert catalog of the admitted plan,
+                    // refused by its CatalogError before any materialization.
+                    let plan = if expert_cache.is_some() {
+                        hipfire_arch_qwen4::expert_cache_config::record_catalog_identity(plan)
+                            .map_err(|error| format!("qwen4 preload plan: {error}"))?
+                    } else {
+                        plan
+                    };
                     plan.check_executable(&gpu.arch)
                         .map_err(|error| format!("qwen4 preload plan: hotset plan: {error}"))?;
                     let host_bytes = plan
@@ -5559,23 +5950,29 @@ pub fn qwen4_preload_resource_plan(
                             &bytes_of,
                             config.num_hidden_layers,
                         )?)
+                        .and_then(|bytes| {
+                            bytes.checked_add(
+                                expert_cache.map_or(0, |cache| cache.host_reserve_bytes()),
+                            )
+                        })
                         .ok_or("qwen4 preload plan: host byte accounting overflow")?;
-                    residency::check_host_ram(host_bytes, mem_available, ttm_pool)?;
+                    residency::check_host_ram(host_bytes, host_ram)?;
                     residency::check_gtt_cap(host_bytes, preallocation_gtt)?;
                     let (latest_free, _) = gpu
                         .device_mem_info()
                         .map_err(|error| format!("memory re-query before materialize: {error}"))?;
-                    let latest_budget = hipfire_arch_qwen4::expert_hotset::require_budget(
-                        residency::expert_hotset_budget(
-                            latest_free as u64,
-                            inputs.non_expert,
-                            hipfire_arch_qwen4::expert_hotset::hotset_reserve_bytes(
-                                &gpu.arch,
-                                &inputs.reserve,
-                            ),
-                        )
-                        .and_then(|bytes| {
-                            let extra_tables = qwen4_expert_table_bytes(
+                    let latest_budget =
+                        hipfire_arch_qwen4::expert_hotset::require_budget(
+                            residency::expert_hotset_budget(
+                                latest_free as u64,
+                                inputs.non_expert,
+                                hipfire_arch_qwen4::expert_hotset::hotset_reserve_bytes(
+                                    &gpu.arch,
+                                    &inputs.reserve,
+                                ),
+                            )
+                            .and_then(|bytes| {
+                                let extra_tables = qwen4_expert_table_bytes(
                                 stage_enabled
                                     && plan.owner_bytes(
                                         hipfire_arch_qwen4::expert_tier_plan::Placement::HostMapped,
@@ -5585,16 +5982,22 @@ pub fn qwen4_preload_resource_plan(
                                     config.num_experts,
                                     config.expert_keep.is_some(),
                                 ),
-                            )? - residency::EXPERT_TIER_TABLE_BYTES;
-                            bytes
-                                .checked_sub(stage)
-                                .and_then(|bytes| bytes.checked_sub(extra_tables))
-                                .ok_or_else(|| {
-                                    "no budget after long-prefill stage/table owners".to_string()
-                                })
-                        }),
-                    )
-                    .map_err(|skip| skip.to_string())?;
+                            )? - residency::EXPERT_TIER_TABLE_BYTES
+                                + expert_cache.map(|cache| cache.device_reserve_bytes(
+                                    config.num_hidden_layers, config.num_experts,
+                                    config.num_experts_per_tok,
+                                    hipfire_config::QWEN4_VERIFY_MAX_ROWS,
+                                )).transpose()?.unwrap_or(0);
+                                bytes
+                                    .checked_sub(stage)
+                                    .and_then(|bytes| bytes.checked_sub(extra_tables))
+                                    .ok_or_else(|| {
+                                        "no budget after long-prefill stage/table owners"
+                                            .to_string()
+                                    })
+                            }),
+                        )
+                        .map_err(|skip| skip.to_string())?;
                     hotset_budget_for_plan.select(latest_budget)?;
                     if plan.owner_bytes(hipfire_arch_qwen4::expert_tier_plan::Placement::Device)
                         > latest_budget
@@ -5611,6 +6014,11 @@ pub fn qwen4_preload_resource_plan(
                         Some((path, plan, budget, stage, host_bytes))
                     }
                     Err(reason) => {
+                        if expert_cache.is_some() {
+                            return Err(format!(
+                                "qwen4 preload plan: exact expert cache failed: {reason}"
+                            ));
+                        }
                         if hotset_budget_for_plan.is_fixed() {
                             return Err(format!(
                                 "qwen4: {} could not be applied: {reason}",
@@ -5626,6 +6034,9 @@ pub fn qwen4_preload_resource_plan(
                 }
             }
             Err(skip) => {
+                if expert_cache.is_some() {
+                    return Err(format!("qwen4 preload plan: exact expert cache requires an applicable hotset: {skip}"));
+                }
                 if hotset_budget_for_plan.is_fixed() {
                     return Err(format!(
                         "qwen4 preload plan: {} could not be applied: {skip}",
@@ -5674,7 +6085,7 @@ pub fn qwen4_preload_resource_plan(
             ),
         },
         || {
-            residency::routed_expert_bytes_ranks(&manifest.weights, &bytes_of, 1)
+            residency::routed_expert_bytes(&manifest.weights, &bytes_of)
                 .map_err(|error| format!("qwen4: {error}"))
         },
         &auto_inputs_for_plan,
@@ -5694,11 +6105,9 @@ pub fn qwen4_preload_resource_plan(
         // Component envelope only: without measuring the ordinary host link,
         // include the possible borrowed-stage owner unless explicitly off.
         // This does not select a stage or enter placement's charged reserve.
-        stage_enabled: hipfire_config::developer_var(
-            hipfire_arch_qwen4::gpu_forward::QWEN4_EXPERT_STAGE_ENV,
-        )
-        .ok()
-        .as_deref()
+        stage_enabled: rdna_compute::FeatureFlags::process()
+            .qwen4_expert_stage
+            .as_deref()
             != Some("0"),
         num_hidden_layers: config.num_hidden_layers,
         num_experts: config.num_experts,
@@ -5821,6 +6230,9 @@ pub fn qwen4_preload_resource_plan(
             .ok_or("qwen4 preload plan: routed owner union overflows")?;
         host = host
             .checked_add(shared_tier_host)
+            .and_then(|bytes| {
+                bytes.checked_add(expert_cache.map_or(0, |cache| cache.host_reserve_bytes()))
+            })
             .ok_or("qwen4 preload plan: host owner union overflows")?;
         // Tier stages never borrow device donors or allocate restores.
         let tables = qwen4_expert_table_bytes(
@@ -5830,6 +6242,21 @@ pub fn qwen4_preload_resource_plan(
                 config.num_experts,
                 config.expert_keep.is_some(),
             ),
+        )?;
+        let tables = ck(
+            tables,
+            expert_cache
+                .map(|cache| {
+                    cache.device_reserve_bytes(
+                        config.num_hidden_layers,
+                        config.num_experts,
+                        config.num_experts_per_tok,
+                        hipfire_config::QWEN4_VERIFY_MAX_ROWS,
+                    )
+                })
+                .transpose()?
+                .unwrap_or(0),
+            "cache tables/routes/queue reserve",
         )?;
         let _ = shared_tier_stage;
         (
@@ -5929,8 +6356,7 @@ pub fn qwen4_preload_resource_plan(
     };
     // Load-upload transient: applicable finite branch only (direct ring vs
     // range fallback), never an extra copy of final host destinations.
-    let direct_branch =
-        !use_ranges && hipfire_config::memory::qwen4_direct_load() && !hfq.has_overlay();
+    let direct_branch = !use_ranges && !hfq.has_overlay();
     let staging_upload_bytes = if direct_branch {
         hipfire_runtime::hfq_parallel::reader_tuning().staging_bytes()
     } else {
@@ -5959,6 +6385,7 @@ pub fn qwen4_preload_resource_plan(
     );
     let component_union = hipfire_arch_qwen4::measured_resources::preload_component_union(
         &residency::PlacementInputsArgs {
+            vision_reserve_bytes: shared.vision_reserve_bytes,
             gpu,
             config: &config,
             weights: &manifest.weights,
@@ -5972,7 +6399,7 @@ pub fn qwen4_preload_resource_plan(
             routed_experts,
             state_format,
             scratch_mode: Qwen4ForwardScratchMode::Full,
-            ranks: 1,
+            spans: &residency::EpExpertSpans::single(),
             chunk_rows,
         },
         charges,
@@ -5984,8 +6411,8 @@ pub fn qwen4_preload_resource_plan(
         stage_mirror_bytes,
         fresh_pool_bytes,
         fresh_free_device,
-        mem_available,
-        ttm_pool,
+        host_ram.mem_available,
+        host_ram.ttm_pool,
         gtt_free,
         granule_bytes,
         scratch_label,
@@ -5998,14 +6425,14 @@ pub fn qwen4_preload_resource_plan(
     // counted exactly once inside A, never re-added.
     let (whole_host_union_bytes, whole_load_join) = preload_whole_host_join(
         &component_union,
-        use_ranges,
+        gpu.device_allocations_share_host_ram()
+            .map_err(|error| format!("qwen4 preload plan: device backing: {error}"))?,
         ple_data_bytes,
         ple_staging_upload_bytes,
         page_cache_bytes,
         staging_upload_bytes,
         session_cache_configured,
-        mem_available,
-        ttm_pool,
+        host_ram,
     )?;
     let mut plan = serde_json::json!({
         "kind": "qwen4_preload_resource_plan",
@@ -6029,14 +6456,27 @@ pub fn qwen4_preload_resource_plan(
         "load_upload_transient_bytes": staging_upload_bytes,
         "session_cache_configured_bytes": session_cache_configured,
         "fresh": { "pool_parked_bytes": fresh_pool_bytes,
-            "free_device_bytes": fresh_free_device, "mem_available_bytes": mem_available,
-            "ttm_pool_bytes": ttm_pool, "gtt_free_bytes": gtt_free },
+            "free_device_bytes": fresh_free_device, "mem_available_bytes": host_ram.mem_available,
+            "ttm_pool_bytes": host_ram.ttm_pool, "gtt_free_bytes": gtt_free },
         "component_union": component_union,
         "whole_load_join": whole_load_join,
     });
     // Surface the one figure operators compare against capacity: the joined
     // whole-load host union beside the original fresh quotes.
     plan["whole_load_host_union_bytes"] = serde_json::json!(whole_host_union_bytes);
+    if let Some(cache) = expert_cache {
+        plan["expert_cache"] = serde_json::json!({
+            "requested": true, "tail_bytes_cap": cache.tail_bytes_cap,
+            "static_only": cache.is_static_only(),
+            "max_inflight": cache.max_inflight,
+            "device_tables_routes_queue_reserve_bytes": cache.device_reserve_bytes(
+                config.num_hidden_layers, config.num_experts, config.num_experts_per_tok,
+                hipfire_config::QWEN4_VERIFY_MAX_ROWS,
+            )?,
+            "host_metadata_reserve_bytes": cache.host_reserve_bytes(),
+            "note": "donor mirror and guard are already included in tier owners; queue margins are source reserves, not measured peaks",
+        });
+    }
     Ok(plan)
 }
 
@@ -6060,14 +6500,13 @@ pub fn qwen4_preload_resource_plan(
 #[allow(clippy::too_many_arguments)]
 fn preload_whole_host_join(
     component_union: &serde_json::Value,
-    use_ranges: bool,
+    device_uses_host_ram: bool,
     ple_resident_envelope_bytes: u64,
     ple_staging_upload_bytes: u64,
     page_cache_bytes: u64,
     load_upload_transient_bytes: u64,
     session_cache_configured_bytes: u64,
-    mem_available_bytes: Option<u64>,
-    ttm_pool_bytes: u64,
+    host_ram: hipfire_runtime::offload::PinnableHostRam,
 ) -> Result<(u64, serde_json::Value), String> {
     let num = |field: &str| {
         component_union
@@ -6084,7 +6523,7 @@ fn preload_whole_host_join(
         .ok_or_else(|| {
             "qwen4 preload plan: component union has no bool 'uma_shared_backing'".to_string()
         })?;
-    if a_uma != use_ranges {
+    if a_uma != device_uses_host_ram {
         return Err("qwen4 preload plan: component union backing disagrees with this rank".into());
     }
     let ck = |a: u64, b: u64, what: &str| {
@@ -6125,16 +6564,16 @@ fn preload_whole_host_join(
     // Admission figures faithful to `check_host_ram`: the pinned/GTT demand,
     // the 4GiB headroom as an explicit separate allowance, and the observed
     // capacity quote (MemAvailable may be absent: JSON null + named reason).
-    let headroom_bytes = hipfire_arch_qwen4::expert_residency::HOST_RAM_HEADROOM_BYTES;
+    let headroom_bytes = hipfire_runtime::offload::HOST_RAM_HEADROOM_BYTES;
     let admission_needed_bytes = ck(
         pinned_gtt_demand_bytes,
         headroom_bytes,
         "host admission charge with headroom",
     )?;
-    let (admission_capacity_bytes, capacity_note) = match mem_available_bytes {
+    let (admission_capacity_bytes, capacity_note) = match host_ram.mem_available {
         Some(available) => (
             serde_json::json!(available
-                .checked_add(ttm_pool_bytes)
+                .checked_add(host_ram.ttm_pool)
                 .ok_or("qwen4 preload plan: host admission capacity overflows")?),
             "MemAvailable plus TTM pool (observed reclaimable pages, never a planned allocation); headroom stays an explicit separate allowance, never usage; reporting only, not a fit verdict",
         ),
@@ -6199,6 +6638,7 @@ fn preload_s1_union(
     routed_experts: bool,
     use_ranges: bool,
     model_path: &str,
+    vision_reserve_bytes: u64,
 ) -> Result<(u64, String, serde_json::Value), String> {
     use hipfire_arch_qwen4::slowlink_admission as s1;
     let declined = |reason: String| {
@@ -6258,26 +6698,26 @@ fn preload_s1_union(
     )
     .is_ok();
     let chunk_rows_env = hipfire_config::developer_var("HIPFIRE_PREFILL_CHUNK_ROWS").ok();
-    let npu_trunk = hipfire_arch_qwen4::npu_trunk::NpuTrunkMode::from_env()
-        .map(|mode| s1::npu_trunk_selected(&gpu.arch, mode))
-        .map_err(|error| {
-            format!("qwen4 preload plan: S1 union: NPU trunk mode unreadable: {error}")
-        })?;
+    let npu_trunk = hipfire_runtime::coproc::Mode::from_config(
+        hipfire_arch_qwen4::npu_trunk::SWITCH,
+        hipfire_runtime::coproc::Mode::Auto,
+    )
+    .map(|mode| s1::npu_trunk_selected(&gpu.arch, mode))
+    .map_err(|error| format!("qwen4 preload plan: S1 union: NPU trunk mode unreadable: {error}"))?;
     let shape = s1::LoadShape {
         arch: &gpu.arch,
         unified_memory: use_ranges,
         expert_parallel: false,
         pipeline_band: false,
         routed_experts,
+        sealed_route: s1::load_has_sealed_route(weights, config),
         expert_keep: config.expert_keep.is_some(),
         explicit_vram_layers: explicit,
         hotset_sidecar,
         whole_first,
-        stage_opt_out: hipfire_config::developer_var(
-            hipfire_arch_qwen4::gpu_forward::QWEN4_EXPERT_STAGE_ENV,
-        )
-        .ok()
-        .as_deref()
+        stage_opt_out: rdna_compute::FeatureFlags::process()
+            .qwen4_expert_stage
+            .as_deref()
             == Some("0"),
         npu_trunk,
         chunk_rows_env: chunk_rows_env.as_deref(),
@@ -6293,6 +6733,7 @@ fn preload_s1_union(
     // the layout route holds (the blessed no-artifact-bytes answer).
     let no_scan = || Ok::<bool, String>(false);
     let load = s1::SingleDeviceLoad {
+        vision_reserve_bytes,
         gpu,
         config,
         weights,
@@ -6597,6 +7038,9 @@ fn load_qwen4_rank_unscoped(
     ep_reserve: Option<std::sync::Arc<hipfire_arch_qwen4::ep_reserve::EpReservePlan>>,
     ep_units: Option<std::sync::Arc<hipfire_arch_qwen4::expert_ep_units::EpUnitPlan>>,
 ) -> Result<Qwen4RankLoad, String> {
+    // Keep metadata, EP/S1 placement and final admission on the same quote,
+    // including discrete loads without an automatic sequence hint.
+    let vision_reserve_bytes = shared.vision_reserve_bytes;
     let backend = shared.backend;
     let vmm_granularity = shared.vmm_granularity;
     let max_k = shared.max_k;
@@ -6611,6 +7055,7 @@ fn load_qwen4_rank_unscoped(
     let hotset_policy = hipfire_arch_qwen4::expert_hotset::HotsetPolicy::from_env()?;
     let placement_policy = hipfire_arch_qwen4::expert_hotset::PlacementPolicy::from_env()?;
     let hotset_budget = hipfire_arch_qwen4::expert_hotset::HotsetBudget::from_env()?;
+    let expert_cache = hipfire_arch_qwen4::expert_cache_config::ExpertCacheConfig::from_env()?;
     let ep = match &ep_seal {
         Some(bound) => Some(
             bound
@@ -6647,6 +7092,14 @@ fn load_qwen4_rank_unscoped(
             ));
         }
     }
+    // Every rank's routed-expert span, read from the seal (one rank: whole stacks).
+    let ep_spans = match &ep_seal {
+        Some(bound) => bound
+            .seal
+            .expert_spans()
+            .map_err(|error| format!("qwen4: {error}"))?,
+        None => hipfire_arch_qwen4::expert_residency::EpExpertSpans::single(),
+    };
     // A band carries a session cache (`session`) like a Single load (except
     // under native MTP) and the output band the native MTP head; the other
     // Single-only features stay refused.
@@ -6705,7 +7158,6 @@ fn load_qwen4_rank_unscoped(
     let receipt = hipfire_arch_qwen4::artifact::admit_hfqm_artifact_with(
         &hfq,
         Some(&ctx.gpu.arch),
-        hipfire_arch_qwen4::weights::trunk_shard::trunk_shard_drops_mtp_head(),
         stock_mtp.as_ref(),
     )
     .map_err(|error| error.to_string())?;
@@ -6778,28 +7230,48 @@ fn load_qwen4_rank_unscoped(
     // The profile is known: the head-free MTP and developer-PLE refusals
     // happen here, before any allocation (source admission applies the
     // same checks).
+    if band.is_none() && ep.is_none() {
+        native_mtp &= crate::admission::qwen4_native_mtp(
+            ctx.spec.mtp,
+            &ctx.gpu.arch,
+            &hfq,
+            &receipt.config.profile,
+        )?;
+    }
     let requested_native_mtp = native_mtp;
     let head_native_mtp = crate::admission::qwen4_native_mtp_for_head(
         native_mtp,
         ctx.spec.mtp,
         receipt.config.mtp.is_some(),
         receipt.config.profile.id(),
+        receipt.config.profile.mtp_measured_ar_floor(&ctx.gpu.arch),
     )?;
     // Only the output band of a PP load attaches the head (and only its
     // manifest declares the MTP weights it binds).
     native_mtp = qwen4_rank_native_mtp(head_native_mtp, band);
     if requested_native_mtp && !head_native_mtp {
-        eprintln!(
-            "  qwen4 native MTP: off (profile {} has no MTP head)",
-            receipt.config.profile.id()
-        );
-        hipfire_config::load_summary::note(
-            hipfire_config::load_summary::Facet::SpecOff,
-            format!(
-                "MTP off: profile {} has no MTP head",
+        if receipt.config.mtp.is_none() {
+            eprintln!(
+                "  qwen4 native MTP: off (profile {} has no MTP head)",
                 receipt.config.profile.id()
-            ),
-        );
+            );
+            hipfire_config::load_summary::note(
+                hipfire_config::load_summary::Facet::SpecOff,
+                format!(
+                    "MTP off: profile {} has no MTP head",
+                    receipt.config.profile.id()
+                ),
+            );
+        } else {
+            // The head is present and `speculation.mtp` is auto: the profile
+            // declares no measured AR floor on this GPU (the load-summary note
+            // is recorded by the policy itself).
+            eprintln!(
+                "  qwen4 native MTP: off (profile {} declares no measured AR floor on {}; speculation.mtp = on attaches the head)",
+                receipt.config.profile.id(),
+                ctx.gpu.arch
+            );
+        }
     }
     if let Some(note) = crate::admission::qwen4_developer_ple_policy(
         receipt.config.profile.is_flash_next(),
@@ -6949,6 +7421,45 @@ fn load_qwen4_rank_unscoped(
     // A dense FFN has no routed experts: its gate/up/down are ordinary
     // resident weights and the host-expert placement does not apply.
     let routed_experts = !config.ffn.is_dense();
+    if expert_cache.is_some() {
+        use hipfire_arch_qwen4::expert_cache_config::{
+            admit, railgun_check_always, ExpertCacheAdmission,
+        };
+        admit(&ExpertCacheAdmission {
+            arch: &ctx.gpu.arch,
+            flash_next: config.profile.is_flash_next(),
+            single_device: band.is_none()
+                && ep.is_none()
+                && expert_vram_layers.is_none()
+                && !ctx.gpu.is_uma(),
+            // Actual sidecar binding and format admission follow below, before
+            // any expert materialization or full model fulfillment.
+            ranked_hotset: true,
+            uniform_mq4: true,
+            // Native MTP is admitted: its verify/repair windows run as n-row cache windows.
+            other_speculation: ctx.spec.dflash == Some(true)
+                || ctx.spec.ngram_draft == Some(true)
+                || ctx.spec.dspark == Some(true),
+            continuous_batch: shared.batch.lanes().is_some(),
+            cpu_experts: hipfire_config::memory::offload_exec()
+                != hipfire_config::memory::OffloadExec::Pcie
+                || hipfire_config::memory::qwen4_d2_default() == Some(true),
+            decode_share: hipfire_arch_qwen4::decode_share::DecodeShareMode::from_env()
+                != hipfire_arch_qwen4::decode_share::DecodeShareMode::Off,
+            npu: hipfire_arch_qwen4::slowlink_admission::npu_trunk_selected(
+                &ctx.gpu.arch,
+                hipfire_runtime::coproc::Mode::from_config(
+                    hipfire_arch_qwen4::npu_trunk::SWITCH,
+                    hipfire_runtime::coproc::Mode::Auto,
+                )?,
+            ),
+            slowlink: false,
+            expert_keep: config.expert_keep.is_some(),
+            railgun_check_always: railgun_check_always()?,
+        })
+        .map_err(|reason| format!("qwen4: {reason}"))?;
+    }
+
     let mut placements = receipt.placements;
     // Applied-PLE evidence for the measured-load descriptor, preserved BEFORE
     // `ple_rows` moves into bundle attachment: whether the APPLIED rows source
@@ -7024,12 +7535,17 @@ fn load_qwen4_rank_unscoped(
         eprintln!("  qwen4 forward scratch: {scratch_mode:?} plan ({reason})");
     }
     let use_ranges = ctx.gpu.is_uma();
+    // A carve-out APU still uses range reads, but its resident device owners
+    // are outside /proc/meminfo and must not consume the host/GTT budget.
+    let device_uses_host_ram = ctx
+        .gpu
+        .device_allocations_share_host_ram()
+        .map_err(|error| format!("qwen4: device allocation backing query: {error}"))?;
     if use_ranges {
         hfq.drop_mmap();
     }
-    // Direct weight reads (HIPFIRE_QWEN4_DIRECT_LOAD, default on; exactly
-    // `0` is the old mmap + single-thread-copy path): discrete GPUs only.
-    let direct_source = if use_ranges || !hipfire_config::memory::qwen4_direct_load() {
+    // Direct weight reads: discrete GPUs only.
+    let direct_source = if use_ranges {
         None
     } else if hfq.has_overlay() {
         None
@@ -7178,9 +7694,8 @@ fn load_qwen4_rank_unscoped(
         .device_mem_info()
         .map(|(free, _)| u64::try_from(free).unwrap_or(u64::MAX))
         .ok();
-    let preallocation_mem_available = rdna_compute::kv_slots::mem_available_bytes();
-    let preallocation_ttm_pool = residency::ttm_pool_estimate_on(&*ctx.gpu);
-    let preallocation_gtt = residency::gtt_budget();
+    let preallocation_host_ram = hipfire_runtime::offload::pinnable_host_ram(Some(&*ctx.gpu));
+    let preallocation_gtt = hipfire_runtime::offload::gtt_budget();
     // The `.hc8` sidecar's per-tensor sizes, resolved once above (`hc8_sidecar`): the expert-
     // parallel census charges the HC mixers at their E4M3 size (`qwen4_ep_hc8_saving`). A
     // pipeline band (and an EP-less load, whose saving is 0) charges nothing.
@@ -7206,10 +7721,11 @@ fn load_qwen4_rank_unscoped(
             routed_experts,
             state_format,
             scratch_mode,
-            ep_ranks,
+            &ep_spans,
             placement_chunk,
             placement_forward,
             &hc8_plan,
+            vision_reserve_bytes,
         )?)
     } else {
         None
@@ -7368,7 +7884,7 @@ fn load_qwen4_rank_unscoped(
                 routed_experts,
                 state_format,
                 scratch_mode,
-                ep_ranks,
+                &ep_spans,
                 placement_chunk,
                 Qwen4PlacementForward::DecodeShare(
                     hipfire_arch_qwen4::expert_residency::DecodeShareForward {
@@ -7378,6 +7894,7 @@ fn load_qwen4_rank_unscoped(
                     },
                 ),
                 &hc8_plan,
+                vision_reserve_bytes,
             )
             .ok(),
             _ => None,
@@ -7400,55 +7917,24 @@ fn load_qwen4_rank_unscoped(
     // Geometry alone is not admission. In particular the existing head/spill
     // policy can leave a fully resident load's native-MTP census absent; do
     // not materialize a predicted ring that its owning reserve did not admit.
-    let capture_plan_admitted = match (placement_inputs, planned_capture) {
-        (Some((_, _, reserve, Some(_), _)), Some((gdn, rows))) => {
-            hipfire_arch_qwen4::mtp_spec::qwen4_capture_bytes(
-                &config,
-                gdn,
-                rows,
-                config.n_linear_layers(),
-            )
-            .is_some_and(|bytes| bytes > 0 && reserve.census.mtp >= bytes)
-        }
-        _ => false,
-    };
+    let capture_plan_admitted_for =
+        |inputs: Option<Qwen4PlacementCensus>| match (inputs, planned_capture) {
+            (Some((_, _, reserve, Some(_), _)), Some((gdn, rows))) => {
+                hipfire_arch_qwen4::mtp_spec::qwen4_capture_bytes(
+                    &config,
+                    gdn,
+                    rows,
+                    config.n_linear_layers(),
+                )
+                .is_some_and(|bytes| bytes > 0 && reserve.census.mtp >= bytes)
+            }
+            _ => false,
+        };
+    let capture_plan_admitted = capture_plan_admitted_for(placement_inputs);
     if band.is_none() && planned_capture.is_some() && !capture_plan_admitted {
         eprintln!("  qwen4 native capture: not preallocated (owning native-MTP census {:?} does not admit the requested capture; the existing pre-load head/spill policy must reserve it)",
             placement_inputs.as_ref().map(|inputs| inputs.2.census.mtp));
     }
-    // What `auto` sizes its placement from: free VRAM, the non-expert and
-    // per-layer expert bytes, and the reserve (with its native MTP and
-    // QSA gather parts) at `placement_chunk`. Unified memory charges context
-    // arenas as committed (VMM: the first chunk's pages; legacy: all of
-    // `max_seq`), never their virtual extent; a discrete card charges legacy
-    // storage of `max_seq` whatever the backend, so VMM growth stays inside
-    // the reserve and placement matches legacy.
-    let auto_inputs_at = |chunk_rows: usize| -> Result<
-        (
-            u64,
-            u64,
-            u64,
-            residency::AutoReserve,
-            Option<u64>,
-            Option<u64>,
-        ),
-        String,
-    > {
-        let (free, _) = ctx
-            .gpu
-            .device_mem_info()
-            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
-        let (non_expert, layer_experts, reserve, mtp_bytes, gather_bytes) =
-            placement_inputs.ok_or("qwen4: pipeline band has no single-rank placement census")?;
-        Ok((
-            free as u64,
-            non_expert,
-            layer_experts,
-            reserve,
-            mtp_bytes,
-            gather_bytes,
-        ))
-    };
     // (`auto_inputs` is defined after the S1 selection below.)
     // What a whole-layer placement keeps free beyond the reserve: the safety
     // margin and, on a slab load that allocates them (`staged`), the two
@@ -7521,6 +8007,12 @@ fn load_qwen4_rank_unscoped(
     // `whole-first` keeps the `hotset=0` whole-layer placement: the sidecar
     // is not consulted, so no tier plan, owner or route is ever built.
     let hotset_path = if whole_first == hotsets::WholeFirstDecision::Active {
+        if expert_cache.is_some() {
+            return Err(
+                "qwen4: exact expert cache requires ranked placement; whole-first is incompatible"
+                    .into(),
+            );
+        }
         if hotset_budget.is_fixed() {
             return Err(format!(
                 "qwen4: {} requires an applicable ranked hotset, but {}=whole-first keeps whole-layer placement",
@@ -7533,6 +8025,11 @@ fn load_qwen4_rank_unscoped(
         match hotsets::preflight(&hotset_policy, model_path, &hotset_env) {
             Ok(path) => Some(path),
             Err(skip) => {
+                if expert_cache.is_some() {
+                    return Err(format!(
+                        "qwen4: exact expert cache requires an applicable ranked hotset: {skip}"
+                    ));
+                }
                 if hotset_budget.is_fixed() {
                     return Err(format!(
                         "qwen4: {} requires an applicable ranked hotset: {skip}",
@@ -7569,12 +8066,167 @@ fn load_qwen4_rank_unscoped(
     // measure (the class is unknown until the probe runs). The admission's own
     // free sample is taken after the initialization.
     let slowlink_pre_init_free = std::cell::Cell::new(None::<u64>);
-    let slowlink_profile = {
+    // Residency-first prefill chunk. An exact gfx1100 on a measured narrow host link requests an
+    // 8192-row chunk, and the forward census sized for it (6195 MiB on the 35B) can push expert
+    // layers into host RAM that fit once the chunk is smaller. When the request does not place
+    // every trunk expert layer but a smaller rung of the admission ladder does, the load takes the
+    // largest such rung: the census, the S1 verdict, the lane store and the forward all read it
+    // (the forward's rung search starts from it and can only go lower), so the reservation is
+    // honoured. Only the unset-layer whole-layer `auto` placement on one discrete card takes part;
+    // an explicit chunk or layer count, a hot set, `whole-first`, a forced S1, expert parallelism,
+    // pipeline bands, unified memory and every arch without the narrow-link chunk default (which
+    // also keeps decode-share, admitted on exact gfx1201 only, out) keep their request.
+    // When no rung places every layer the request, its placement and the S1 selection are
+    // untouched.
+    let residency_first = if band.is_none()
+        && ep.is_none()
+        && ep_reserve.is_none()
+        && expert_vram_layers.is_none()
+        && !use_ranges
+        && routed_experts
+        && config.expert_keep.is_none()
+        && explicit.is_none()
+        && hotset_path.is_none()
+        && whole_first != hotsets::WholeFirstDecision::Active
+        && slowlink_mode != hipfire_arch_qwen4::slowlink_admission::SlowlinkMode::Force
+        && rdna_compute::expert_capabilities::narrow_link_prefill_chunk_rows(&ctx.gpu.arch)
+            .is_some()
+        && !hipfire_arch_qwen4::gpu_forward::qwen4_prefill_chunk_rows_pinned()
+    {
+        let (free, _) = ctx
+            .gpu
+            .device_mem_info()
+            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+        let routed_bytes =
+            residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
+                .map_err(|error| format!("qwen4: {error}"))?;
+        let stage_enabled = residency::expert_stage_placement_enabled(&ctx.gpu.arch);
+        let inputs = Qwen4SharedPlacementInputs {
+            stage_enabled,
+            num_hidden_layers: config.num_hidden_layers,
+            num_experts: config.num_experts,
+            moe_layers: residency::moe_layer_count(&config),
+            recipe_is_slab: slab_stage,
+            use_ranges,
+            slab_stage,
+            borrowed_donors: stage_enabled
+                && matches!(
+                    manifest.identity.recipe,
+                    hipfire_arch_qwen4::weights::Qwen4TierRecipe::FlashNextPacked { .. }
+                ),
+            whole_first,
+            explicit,
+            expert_keep: false,
+            // Replaced from each rung's census.
+            non_expert: 0,
+            layer_experts: 0,
+            reserve_base: 0,
+            free_bytes: free as u64,
+        };
+        // The 35B-A3B declares no sealed S1 route (`window_route_serves_geometry`), so no S1
+        // profile can take the load: its residency-first search runs the layers-first policy
+        // (down to 1024 rows, the rung placing the most layers when none places them all).
+        let policy = if hipfire_arch_qwen4::slowlink_admission::load_has_sealed_route(
+            &manifest.weights,
+            &config,
+        ) {
+            hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy::ALL_OR_NOTHING
+        } else {
+            hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy::LAYERS_FIRST
+        };
+        qwen4_residency_first(placement_chunk, &inputs, routed_bytes, policy, |rows| {
+            let mut census = qwen4_placement_inputs(
+                &*ctx.gpu,
+                &config,
+                &manifest.weights,
+                &bytes_of,
+                backend,
+                use_ranges,
+                ctx.max_seq,
+                vmm_granularity,
+                ctx.spec,
+                max_k,
+                placement_native_mtp,
+                routed_experts,
+                state_format,
+                scratch_mode,
+                &ep_spans,
+                rows,
+                Qwen4PlacementForward::Ordinary,
+                &hc8_plan,
+                vision_reserve_bytes,
+            )?;
+            census.0 = census.0.saturating_add(overlay_extra_bytes).saturating_add(
+                qwen4_single_lane_store_bytes(
+                    shared,
+                    &config,
+                    state_format,
+                    rows,
+                    placement_native_mtp,
+                )?,
+            );
+            Ok(census)
+        })?
+    } else {
+        None
+    };
+    let residency_first_rows = residency_first.as_ref().map(|(rows, ..)| *rows);
+    let residency_first_every_layer = residency_first
+        .as_ref()
+        .is_some_and(|(_, _, layers)| *layers >= config.num_hidden_layers);
+    let (placement_chunk, placement_inputs, capture_plan_admitted) = match residency_first {
+        Some((rows, census, layers)) => {
+            let free_mib = ctx
+                .gpu
+                .device_mem_info()
+                .map_or(0, |(free, _)| free as u64 / MIB);
+            if layers >= config.num_hidden_layers {
+                eprintln!(
+                    "  qwen4 residency-first placement: every expert layer is resident at a {rows}-row prefill chunk (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                    census.2.bytes() / MIB,
+                );
+            } else {
+                eprintln!(
+                    "  qwen4 residency-first placement: {layers} of {} trunk expert layers are resident at a {rows}-row prefill chunk, the most any chunk rung keeps (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                    config.num_hidden_layers,
+                    census.2.bytes() / MIB,
+                );
+            }
+            hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_auto_prefill_chunk(Some(rows));
+            (rows, Some(census), capture_plan_admitted_for(Some(census)))
+        }
+        None => (placement_chunk, placement_inputs, capture_plan_admitted),
+    };
+    // What `auto` sizes its placement from: free VRAM and the placement census
+    // ([`qwen4_auto_inputs`]) at `placement_chunk`. Defined AFTER the
+    // residency-first swap above on purpose: it must read the census of the chunk
+    // the load actually takes, never the request's. Unified memory charges context
+    // arenas as committed (VMM: the first chunk's pages; legacy: all of
+    // `max_seq`), never their virtual extent; a discrete card charges legacy
+    // storage of `max_seq` whatever the backend, so VMM growth stays inside
+    // the reserve and placement matches legacy.
+    let auto_inputs_at = |_chunk_rows: usize| -> Result<Qwen4DecideAuto, String> {
+        let (free, _) = ctx
+            .gpu
+            .device_mem_info()
+            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+        qwen4_auto_inputs(free as u64, placement_inputs)
+    };
+    let slowlink_profile = if let Some(rows) = residency_first_rows {
+        if residency_first_every_layer {
+            eprintln!(
+                "  qwen4 slow-link prefill (S1): not selected (every expert layer is resident at a {rows}-row prefill chunk: nothing streams); incumbent placement unchanged"
+            );
+        } else {
+            eprintln!(
+                "  qwen4 slow-link prefill (S1): not selected (the residency-first chunk of {rows} rows keeps the most expert layers resident); incumbent placement unchanged"
+            );
+        }
+        None
+    } else {
         use hipfire_arch_qwen4::slowlink_admission as s1;
         let chunk_rows_env = hipfire_config::developer_var("HIPFIRE_PREFILL_CHUNK_ROWS").ok();
-        let stage_env =
-            hipfire_config::developer_var(hipfire_arch_qwen4::gpu_forward::QWEN4_EXPERT_STAGE_ENV)
-                .ok();
+        let stage_env = ctx.gpu.flags.qwen4_expert_stage.clone();
         // Sealed layout/panel/codec/kernel verdicts admit before
         // materialization (never the recipe name or a raw offload veto); an
         // actually CPU-split sealed selection refuses at the dispatch gate.
@@ -7584,6 +8236,7 @@ fn load_qwen4_rank_unscoped(
             expert_parallel: ep.is_some() || expert_vram_layers.is_some(),
             pipeline_band: band.is_some(),
             routed_experts,
+            sealed_route: s1::load_has_sealed_route(&manifest.weights, &config),
             expert_keep: config.expert_keep.is_some(),
             explicit_vram_layers: explicit.is_some(),
             hotset_sidecar: hotset_path.is_some(),
@@ -7591,7 +8244,10 @@ fn load_qwen4_rank_unscoped(
             stage_opt_out: stage_env.as_deref() == Some("0"),
             npu_trunk: s1::npu_trunk_selected(
                 &ctx.gpu.arch,
-                hipfire_arch_qwen4::npu_trunk::NpuTrunkMode::from_env()?,
+                hipfire_runtime::coproc::Mode::from_config(
+                    hipfire_arch_qwen4::npu_trunk::SWITCH,
+                    hipfire_runtime::coproc::Mode::Auto,
+                )?,
             ),
             chunk_rows_env: chunk_rows_env.as_deref(),
             max_seq: ctx.max_seq,
@@ -7612,6 +8268,7 @@ fn load_qwen4_rank_unscoped(
             },
             || {
                 let load = s1::SingleDeviceLoad {
+                    vision_reserve_bytes,
                     gpu: &*ctx.gpu,
                     config: &config,
                     weights: &manifest.weights,
@@ -7645,6 +8302,11 @@ fn load_qwen4_rank_unscoped(
     };
     if slowlink_profile.is_none() {
         slowlink_weight_arenas = None;
+    }
+    if expert_cache.is_some() && (hotset_path.is_none() || slowlink_profile.is_some()) {
+        return Err(
+            "qwen4: exact expert cache requires an applied ranked hotset without S1".into(),
+        );
     }
     // The S1 profile sizes its placement from its own purpose tile (product:
     // 768 rows), never the incumbent chunk; every other load keeps the
@@ -7707,7 +8369,10 @@ fn load_qwen4_rank_unscoped(
             expert_parallel: ep.is_some() || expert_vram_layers.is_some(),
             // An unparseable NPU knob is the attach's error to report; here it
             // only means "not selected" for this decision.
-            npu_trunk: match hipfire_arch_qwen4::npu_trunk::NpuTrunkMode::from_env() {
+            npu_trunk: match hipfire_runtime::coproc::Mode::from_config(
+                hipfire_arch_qwen4::npu_trunk::SWITCH,
+                hipfire_runtime::coproc::Mode::Auto,
+            ) {
                 Ok(npu) => {
                     hipfire_arch_qwen4::slowlink_admission::npu_trunk_selected(&ctx.gpu.arch, npu)
                 }
@@ -7815,6 +8480,13 @@ fn load_qwen4_rank_unscoped(
                 .map_err(|error| error.to_string())?;
             let slabs =
                 hipfire_arch_qwen4::artifact::hotset_aggregate_slabs(&hfq, &config, &manifest)?;
+            if expert_cache.is_some()
+                && slabs.iter().any(|slab| {
+                    slab.format != hipfire_arch_qwen4::expert_slabs::ExpertFormat::Mq4Xts
+                })
+            {
+                return Err("exact expert cache requires every expert to use QT44/QT53".into());
+            }
             let (free, non_expert, _, plain_reserve, mtp_bytes, gather_bytes) = auto_inputs()?;
             // "Decide share -> compute reserve -> plan": a growing attempt sizes
             // the budget from the dedicated reserve, every other attempt from
@@ -7890,7 +8562,7 @@ fn load_qwen4_rank_unscoped(
                 config.num_experts,
                 config.expert_keep.is_some(),
             );
-            let (plan, budget, stage) = qwen4_plan_hotset_placement(
+            let (plan, budget, stage) = qwen4_plan_hotset_placement_with_cache(
                 &slabs,
                 sidecar.rank(),
                 hotset_budget,
@@ -7899,11 +8571,20 @@ fn load_qwen4_rank_unscoped(
                 table_geometry,
                 need,
                 &decode_share_class_spans,
+                expert_cache,
             )?;
             // Every class span already includes the borrowed weight-shadow
             // region at the start of the donor tail; record it so the lease
             // (and the forward) know the scratch backing starts after it.
             let plan = qwen4_record_shadow_region(plan, need.is_some(), decode_share_shadow_bytes)?;
+            // Cache admission: the runtime expert catalog of the admitted plan, refused by
+            // its CatalogError before any materialization; its identity rides on the plan.
+            let plan = if expert_cache.is_some() {
+                hipfire_arch_qwen4::expert_cache_config::record_catalog_identity(plan)
+                    .map_err(|error| format!("qwen4: {error}"))?
+            } else {
+                plan
+            };
             let growth = if grow && plan.decode_share_tail().is_some() {
                 // What the plain reserve would have placed, for the load log.
                 let plain_total = hotsets::require_budget(residency::expert_hotset_budget(
@@ -7939,7 +8620,18 @@ fn load_qwen4_rank_unscoped(
                         > 0,
                 table_geometry,
             )? - residency::EXPERT_TIER_TABLE_BYTES
-                + qwen4_decode_share_table_bytes(&plan, table_geometry)?;
+                + qwen4_decode_share_table_bytes(&plan, table_geometry)?
+                + expert_cache
+                    .map(|cache| {
+                        cache.device_reserve_bytes(
+                            config.num_hidden_layers,
+                            config.num_experts,
+                            config.num_experts_per_tok,
+                            hipfire_config::QWEN4_VERIFY_MAX_ROWS,
+                        )
+                    })
+                    .transpose()?
+                    .unwrap_or(0);
             plan.check_executable(&ctx.gpu.arch)
                 .map_err(|error| error.to_string())?;
             let host_bytes = plan
@@ -7950,12 +8642,11 @@ fn load_qwen4_rank_unscoped(
                     config.num_hidden_layers,
                 )?)
                 .and_then(|bytes| bytes.checked_sub(head_host_bytes))
+                .and_then(|bytes| {
+                    bytes.checked_add(expert_cache.map_or(0, |cache| cache.host_reserve_bytes()))
+                })
                 .ok_or("host byte accounting overflow")?;
-            residency::check_host_ram(
-                host_bytes,
-                preallocation_mem_available,
-                preallocation_ttm_pool,
-            )?;
+            residency::check_host_ram(host_bytes, preallocation_host_ram)?;
             residency::check_gtt_cap(host_bytes, preallocation_gtt)?;
             // Re-query before either placement branch changes WeightEntries
             // or tier conversion removes aggregate tensors. A shortfall
@@ -7998,6 +8689,18 @@ fn load_qwen4_rank_unscoped(
                 residency::EXPERT_TIER_TABLE_BYTES,
                 residency::EXPERT_HOTSET_VRAM_MARGIN_BYTES / MIB, stage / MIB, extra_tables, (total - stage - extra_tables) / MIB,
             );
+            if let Some(cache) = expert_cache {
+                eprintln!(
+                    "  qwen4 exact expert cache reserve: {} bytes device tables/routes/queue margin, {} MiB host metadata margin; donor mirror is included in the tier host owner",
+                    cache.device_reserve_bytes(
+                        config.num_hidden_layers,
+                        config.num_experts,
+                        config.num_experts_per_tok,
+                        hipfire_config::QWEN4_VERIFY_MAX_ROWS,
+                    )?,
+                    cache.host_reserve_bytes() / MIB,
+                );
+            }
             if hotset_budget.is_fixed() {
                 eprintln!(
                     "  qwen4 expert hot set fixed budget: {}={} MiB ({} bytes); ranked prefix independent of MTP mode",
@@ -8061,6 +8764,11 @@ fn load_qwen4_rank_unscoped(
                 (Some(sidecar), Some((plan, budget)))
             }
             Err(reason) => {
+                if expert_cache.is_some() {
+                    return Err(format!(
+                        "qwen4: exact expert cache placement failed: {reason}"
+                    ));
+                }
                 if hotset_budget.is_fixed() {
                     return Err(format!(
                         "qwen4: {} could not be applied: {reason}",
@@ -8113,7 +8821,7 @@ fn load_qwen4_rank_unscoped(
             ),
         },
         || {
-            residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, ep_ranks)
+            residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
                 .map_err(|error| format!("qwen4: {error}"))
         },
         &auto_inputs,
@@ -8509,7 +9217,7 @@ fn load_qwen4_rank_unscoped(
         // share (an uneven split gives the low ranks one more expert).
         let rank_host_bytes = match &ep_units {
             Some(units) => residency::ep_unit_host_bytes_ranks(&manifest.weights, bytes_of, units),
-            None => residency::host_mapped_bytes_ranks(&manifest.weights, bytes_of, ep_ranks),
+            None => residency::host_mapped_bytes_ranks(&manifest.weights, bytes_of, &ep_spans),
         }
         .map_err(|error| format!("qwen4: {error}"))?;
         let own_rank = ep.map_or(0, |placement| placement.rank);
@@ -8520,9 +9228,8 @@ fn load_qwen4_rank_unscoped(
         let host_check_bytes;
         (host_check_bytes, ep_later_host_bytes) =
             qwen4_ep_host_ledger(&rank_host_bytes, own_rank, ep_reserve_mirror_bytes);
-        let mem_available = preallocation_mem_available;
-        let ttm_pool = preallocation_ttm_pool;
-        residency::check_host_ram(host_check_bytes, mem_available, ttm_pool)
+        let host_ram = preallocation_host_ram;
+        residency::check_host_ram(host_check_bytes, host_ram)
             .map_err(|error| format!("qwen4: {error}"))?;
         residency::check_gtt_cap(host_check_bytes, preallocation_gtt)
             .map_err(|error| format!("qwen4: {error}"))?;
@@ -8540,16 +9247,16 @@ fn load_qwen4_rank_unscoped(
                 gib(expert_host_bytes),
                 units.resident_units(own_rank),
                 gib(units.vram_bytes(own_rank)),
-                gib(mem_available.unwrap_or(0)),
-                gib(ttm_pool)
+                gib(host_ram.mem_available.unwrap_or(0)),
+                gib(host_ram.ttm_pool)
             );
         } else if let Some(resident) = &resident_set {
             eprintln!(
                 "  qwen4 routed experts: layers {resident:?} in VRAM, {moved} expert tensors ({:.1} GiB) in pinned host RAM \
                  (MemAvailable - CMA {:.1} GiB + {:.1} GiB estimated in TTM's page pool)",
                 gib(expert_host_bytes),
-                gib(mem_available.unwrap_or(0)),
-                gib(ttm_pool)
+                gib(host_ram.mem_available.unwrap_or(0)),
+                gib(host_ram.ttm_pool)
             );
         } else {
             eprintln!(
@@ -8557,8 +9264,8 @@ fn load_qwen4_rank_unscoped(
                  (MemAvailable - CMA {:.1} GiB + {:.1} GiB estimated in TTM's page pool)",
                 vram_layers.min(config.num_hidden_layers),
                 gib(expert_host_bytes),
-                gib(mem_available.unwrap_or(0)),
-                gib(ttm_pool)
+                gib(host_ram.mem_available.unwrap_or(0)),
+                gib(host_ram.ttm_pool)
             );
         }
         hipfire_config::load_summary::note(
@@ -8613,25 +9320,21 @@ fn load_qwen4_rank_unscoped(
         // rank that has not pinned yet: the same host RAM/GTT checks the
         // spilled placement above makes.
         let rank_host_bytes =
-            residency::host_mapped_bytes_ranks(&manifest.weights, bytes_of, ep_ranks)
+            residency::host_mapped_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
                 .map_err(|error| format!("qwen4: {error}"))?;
         let own_rank = ep.map_or(0, |placement| placement.rank);
         let host_check_bytes;
         (host_check_bytes, ep_later_host_bytes) =
             qwen4_ep_host_ledger(&rank_host_bytes, own_rank, ep_reserve_mirror_bytes);
-        residency::check_host_ram(
-            host_check_bytes,
-            preallocation_mem_available,
-            preallocation_ttm_pool,
-        )
-        .map_err(|error| format!("qwen4: {error}"))?;
+        residency::check_host_ram(host_check_bytes, preallocation_host_ram)
+            .map_err(|error| format!("qwen4: {error}"))?;
         residency::check_gtt_cap(host_check_bytes, preallocation_gtt)
             .map_err(|error| format!("qwen4: {error}"))?;
         ctx.gpu
             .emu_check_host_allocation(host_check_bytes, true)
             .map_err(|error| format!("qwen4: {error}"))?;
     }
-    if placement.is_none() && moe_layers > 0 {
+    if expert_cache.is_none() && placement.is_none() && moe_layers > 0 {
         hipfire_config::load_summary::note(
             hipfire_config::load_summary::Facet::Placement,
             "experts: fully resident",
@@ -8787,7 +9490,7 @@ fn load_qwen4_rank_unscoped(
     } else {
         let per_rank = match &ep_units {
             Some(units) => residency::ep_unit_host_bytes_ranks(&manifest.weights, bytes_of, units),
-            None => residency::host_mapped_bytes_ranks(&manifest.weights, bytes_of, ep_ranks),
+            None => residency::host_mapped_bytes_ranks(&manifest.weights, bytes_of, &ep_spans),
         };
         per_rank
             .map(|per_rank| {
@@ -8916,13 +9619,13 @@ fn load_qwen4_rank_unscoped(
             margin_bytes: margin,
             host_check_bytes: host_mapped_bytes,
             stage_mirror_bytes,
-            mem_available: preallocation_mem_available,
-            ttm_pool: preallocation_ttm_pool,
+            host_ram: preallocation_host_ram,
             gtt_free_bytes: preallocation_gtt
                 .map(|budget| budget.limit_bytes.saturating_sub(budget.used_bytes)),
+            device_uses_host_ram,
         };
-        // UMA's device owners are backed by the same RAM. The historical
-        // expert-only host check missed this entire disjoint component. Charge
+        // GTT-backed UMA device owners share host RAM; BIOS carve-outs do not.
+        // The expert-only host check misses the former component. Charge
         // the admitted full-context census (VMM mapped granules, not virtual
         // extent), owners, stage and parked pool ONCE, plus host-only owners.
         let device_backed = non_expert
@@ -8936,9 +9639,7 @@ fn load_qwen4_rank_unscoped(
         let host_only = host_mapped_bytes
             .checked_add(stage_mirror_bytes)
             .ok_or("qwen4: planned host-only component union overflows")?;
-        let host_union = host_only
-            .checked_add(if use_ranges { device_backed } else { 0 })
-            .ok_or("qwen4: planned shared RAM union overflows")?;
+        let host_union = qwen4_host_union(host_only, device_backed, device_uses_host_ram)?;
         let admitted_capture_64 = fresh_resource_basis
             && native_mtp
             && capture_plan_admitted
@@ -8955,12 +9656,8 @@ fn load_qwen4_rank_unscoped(
             }
         }
         if use_ranges || admitted_capture_64 {
-            let host_admission = residency::check_host_ram(
-                host_union,
-                preallocation_mem_available,
-                preallocation_ttm_pool,
-            )
-            .and_then(|()| residency::check_gtt_cap(host_union, preallocation_gtt));
+            let host_admission = residency::check_host_ram(host_union, preallocation_host_ram)
+                .and_then(|()| residency::check_gtt_cap(host_union, preallocation_gtt));
             if let Err(reason) = host_admission {
                 if admitted_capture_64
                     || state_format.qsa_f16_arena
@@ -9054,6 +9751,7 @@ fn load_qwen4_rank_unscoped(
         use hipfire_arch_qwen4::expert_tier_plan::Placement;
         let device_experts = plan.device_experts();
         let share_tail = plan.decode_share_tail().cloned();
+        let cache_tail = plan.expert_cache_tail().cloned();
         let tiers_io0 = rdna_compute::load_phases::thread_io();
         let tiers_started = std::time::Instant::now();
         let source = |offset, len| {
@@ -9109,6 +9807,27 @@ fn load_qwen4_rank_unscoped(
             lease.generation(), digest_hex,
             sidecar.base_size(), &sidecar.base_index_sha256()[..12],
         );
+        if let Some(tail) = &cache_tail {
+            eprintln!(
+                "  qwen4 exact expert cache: {} core experts in VRAM, {} evictable slots ({} MiB), immutable host mirror +{} MiB; dirty short prefill reads the published tables (one-row tiles the immutable core/host tables), longer prefill restores the donor tail",
+                device_experts.saturating_sub(tail.donors.len()), tail.donors.len(),
+                tail.donor_bytes / MIB, tail.donor_bytes / MIB,
+            );
+            hipfire_config::load_summary::note(
+                hipfire_config::load_summary::Facet::Placement,
+                format!(
+                    "experts: ranked tier with exact cache ({} core experts, {} evictable slots; {:.1} GiB VRAM, {:.1} GiB host-mapped)",
+                    device_experts.saturating_sub(tail.donors.len()),
+                    tail.donors.len(),
+                    lease.owner_bytes(Placement::Device) as f64 / (1u64 << 30) as f64,
+                    lease.owner_bytes(Placement::HostMapped) as f64 / (1u64 << 30) as f64,
+                ),
+            );
+        } else if expert_cache.is_some() {
+            eprintln!(
+                "  qwen4 exact expert cache: static-only plan, no evictable slots (the tail cap rounds to zero experts or no layer has host experts); nothing attached"
+            );
+        }
         if let Some(tail) = share_tail.as_ref().filter(|tail| !tail.donors.is_empty()) {
             let share_digest = |view| {
                 lease
@@ -9235,9 +9954,7 @@ fn load_qwen4_rank_unscoped(
                 units,
                 placement.rank,
                 entry,
-                direct_source
-                    .as_ref()
-                    .filter(|_| hipfire_config::memory::ep_gather_direct()),
+                direct_source.as_ref(),
             ) {
                 return payload;
             }
@@ -9353,6 +10070,22 @@ fn load_qwen4_rank_unscoped(
                 ctx.max_seq
             ),
         })?;
+    let cache_backed = bundle
+        .weights
+        .expert_tiers()
+        .is_some_and(|lease| lease.expert_cache_ranges().is_some());
+    if let Some(cache) = expert_cache.filter(|_| cache_backed) {
+        let Some(sidecar) = hotset.as_ref() else {
+            let _ = bundle.free_gpu(ctx.gpu);
+            return Err("qwen4: expert-cache sidecar disappeared after placement".into());
+        };
+        let rank = sidecar.rank().to_vec();
+        if let Err(error) = bundle.set_expert_cache(cache, rank) {
+            let detail = error.to_string();
+            let _ = bundle.free_gpu(ctx.gpu);
+            return Err(format!("qwen4: expert-cache attachment failed: {detail}"));
+        }
+    }
     bundle.attach_npu_trunk_identity(npu_identity);
     // The assembled weights must report the seal's placement and load
     // identity for this rank (from the fulfilled projection census and the
@@ -9738,19 +10471,15 @@ fn load_qwen4_rank_unscoped(
                     "qwen4: admitted CPU window of {req} rows overflows the host charge"
                 ));
             };
-            let current_mem_available = rdna_compute::kv_slots::mem_available_bytes();
-            if let Err(reason) = residency::check_host_ram(
-                host_inc_bytes,
-                current_mem_available,
-                residency::ttm_pool_estimate_on(&*ctx.gpu),
-            ) {
+            let current_host_ram = hipfire_runtime::offload::pinnable_host_ram(Some(&*ctx.gpu));
+            if let Err(reason) = residency::check_host_ram(host_inc_bytes, current_host_ram) {
                 let _ = bundle.free_gpu(ctx.gpu);
                 return Err(format!(
                     "qwen4: admitted CPU window of {req} rows does not fit host RAM: {reason}"
                 ));
             }
             if let Err(reason) =
-                residency::check_gtt_cap(host_pinned_bytes, residency::gtt_budget())
+                residency::check_gtt_cap(host_pinned_bytes, hipfire_runtime::offload::gtt_budget())
             {
                 let _ = bundle.free_gpu(ctx.gpu);
                 return Err(format!(
@@ -9993,13 +10722,14 @@ fn load_qwen4_rank_unscoped(
                 .device_mem_info()
                 .map_err(|error| format!("qwen4: device memory query: {error}"))?;
             let gpu = &*ctx.gpu;
-            crate::admission::qwen4_memory_admission(
+            crate::admission::qwen4_memory_admission_with_reserve(
                 ctx.max_seq,
                 (!automatic).then_some(ctx.max_seq),
                 free as u64,
                 mtp_request,
                 ple_resident,
                 crate::admission::QWEN4_MEMORY_HEADROOM_BYTES,
+                vision_reserve_bytes,
                 |tokens| bundle.context_growth_bytes(gpu, tokens),
             )
         },
@@ -10020,6 +10750,10 @@ fn load_qwen4_rank_unscoped(
                     admission.card_cap,
                     admission.card_cap
                 );
+            if admission.vision_reserve != 0 {
+                eprintln!("  qwen4 memory admission: vision_reserve={} bytes (tower weights plus maximum image scratch; excluded from automatic context capacity)",
+                    admission.vision_reserve);
+            }
             if admission.ple_shrunk() {
                 eprintln!(
                     "  qwen4 ple budget: {} MiB of {} MiB kept resident so the {}-token context fits (the context takes precedence over the reclaimable PLE page cache)",
@@ -10755,6 +11489,7 @@ fn load_qwen4_pp_bundle(
             shared.spec.mtp,
             config.mtp.is_some(),
             config.profile.id(),
+            config.profile.mtp_measured_ar_floor(&daemon.arch),
         )?;
         let native_mtp_inputs = native_mtp.then(|| q4::expert_residency::NativeMtpCensusInputs {
             max_k: shared.max_k,
@@ -11022,8 +11757,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
             "qwen4: topology.pp has no automatic context sizing; set memory.max_seq".into(),
         );
     }
-    let native_mtp =
-        crate::admission::qwen4_native_mtp(ctx.spec, &ctx.gpu.arch, ctx.path, pp, 1, ep)?;
+    let native_mtp = crate::admission::qwen4_mtp_requested(ctx.spec, pp, ep);
     crate::admission::qwen4_pp_mtp_ngram_refusal(
         pp,
         native_mtp,
@@ -11032,6 +11766,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
     let max_k = qwen4_native_mtp_k(ctx.spec, &ctx.gpu.arch);
     let meta = resolve_source_meta(&src, ctx.path)?;
     let shared = Qwen4RankShared {
+        vision_reserve_bytes: 0,
         batch: Default::default(),
         path: ctx.path.to_string(),
         max_seq: ctx.max_seq,
@@ -11074,6 +11809,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
             meta.tokenizer.special_token_id("</think>"),
             false,
             rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows(&ctx.gpu.arch),
+            bundle.spec_verify_rows_cap(),
             bundle.state_format().gdn,
             None,
         )
@@ -11187,10 +11923,8 @@ fn load_qwen35_pp(
     // fadvise(DONTNEED)-per-tensor forces a full disk re-read on every load.
     // UMA keeps eviction (default) to avoid OOM vs hipMalloc staging.
     hfq_file.set_evict_page_cache(
-        hipfire_config::developer_var("HIPFIRE_PAGE_EVICTION")
-            .ok()
-            .map(|v| v != "0")
-            .unwrap_or_else(|| gpus.devices.iter().any(|g| g.is_uma())),
+        rdna_compute::FeatureFlags::process()
+            .page_eviction_enabled(gpus.devices.iter().any(|g| g.is_uma())),
     );
     let _hfq_cache_warmer = hfq_file.start_cache_warmup();
     let layout = hipfire_arch_qwen35::qwen35::Layout::from_gpus(&gpus, config.n_layers);
@@ -11286,14 +12020,17 @@ impl Carrier for Qwen35Carrier {
     fn name(&self) -> &'static str {
         "qwen35"
     }
+    fn weight_slab_default(&self, gpu_arch: &str) -> Option<hip_bridge::SlabMode> {
+        hipfire_arch_qwen35::carrier::weight_slab_default(gpu_arch)
+    }
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         // qwen35 moves its bundle out of `state` into the RAII Qwen35SlotGuard
-        // (lazy HfqFile reopen, bundle restored on Drop — the #462 guard).
-        Ok(Box::new(Qwen35SlotGuard::take(state, model_path)?))
+        // (bundle restored on Drop — the #462 guard). The model file is never
+        // reopened: the slot is assembled from the resident bundle alone.
+        Ok(Box::new(Qwen35SlotGuard::take(state)?))
     }
     fn make_spec_emitter<'a>(
         &self,
@@ -11516,10 +12253,7 @@ impl Carrier for Qwen35Carrier {
                 // re-read on every load. UMA keeps eviction (default) to
                 // avoid OOM vs hipMalloc staging.
                 hfq_file.set_evict_page_cache(
-                    hipfire_config::developer_var("HIPFIRE_PAGE_EVICTION")
-                        .ok()
-                        .map(|v| v != "0")
-                        .unwrap_or_else(|| ctx.gpu.is_uma()),
+                    rdna_compute::FeatureFlags::process().page_eviction_enabled(ctx.gpu.is_uma()),
                 );
                 let _hfq_cache_warmer = hfq_file.start_cache_warmup();
 
@@ -11749,6 +12483,9 @@ impl Carrier for Qwen35Carrier {
             mtp_mode: cfg.mtp_mode,
             kv_mode_raw: cfg.kv_mode_raw,
             kv_backend: cfg.kv_backend,
+            multi_slot_paged: cfg.multi_slot_paged,
+            multi_slot_paged_pages: cfg.multi_slot_paged_pages,
+            multi_slot_paged_backend: cfg.multi_slot_paged_backend,
             prefix_cache: cfg.prefix_cache,
             prefix_cache_max_bytes: cfg.prefix_cache_max_bytes,
             max_batch_tokens: cfg.max_batch_tokens,
@@ -11858,7 +12595,6 @@ impl Carrier for LlamaCarrier {
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         match state.as_mut().and_then(|s| {
             (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_arch_llama::LlamaBundle>()
@@ -12337,7 +13073,6 @@ impl Carrier for Deepseek4Carrier {
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         if state
             .as_ref()
@@ -12606,7 +13341,6 @@ impl Carrier for MinimaxCarrier {
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         match state
             .as_mut()
@@ -12698,6 +13432,1007 @@ impl Carrier for MinimaxCarrier {
     }
 }
 
+// ─── Inkling2Carrier ─────────────────────────────────────────────────
+//
+// Speculation on arch 24 is the explicit route only: Inkling's one draft head
+// (`mtp.safetensors`) packed as the artifact-C sidecar `<stem>-dspark.<ext>`
+// beside the trunk, and the n-gram copy lane (`speculation.mtp_ngram_copy`,
+// triple 5/1/63, verified through the exact batched window). `--spec mtp` /
+// `speculation.mtp = on` and `--spec dspark` / `speculation.dspark = on` attach
+// the sidecar (the route is named mtp, the mechanism that runs is dspark); the
+// copy lane rides the same ask, per window a copy hit wins, else the DSpark
+// block, else one target row. `--spec mtp` with NO sidecar beside the trunk and
+// the copy lane armed is the copy-only route (mechanism=copy); `--spec dspark`
+// always needs the sidecar. `auto` and `off` open no file and arm nothing
+// (`MTP_MEASURED_AR_FLOOR = false`: no measured price beats AR).
+//
+// `--spec dflash` / `speculation.dflash = on` is the second explicit route:
+// Inco's DFlash 2 draft (a `dflash_convert` HFQ named by `--model-draft` /
+// `developer.dflash_draft` / `HIPFIRE_DFLASH_DRAFT`, or the registry draft the
+// CLI wires) bound to this trunk by its identity manifest
+// (`<draft stem>.manifest.json` beside the draft, pulled with it;
+// `HIPFIRE_INKLING_DFLASH2_MANIFEST` overrides). It needs both, refuses on any
+// identity mismatch, and drafts every window the copy lane does not take; those
+// blocks verify through the exact batched window (mechanism=dflash2).
+//
+// `speculation.dflash = auto` (the registry default of `inkling2:mini-mq4-xts`,
+// with no DSpark head asked) arms the same route when the draft is wired and
+// the GPU is one it was measured on (`dflash2_auto_measured`: exact gfx1201,
+// gfx1100, gfx1151), with that GPU × KV codec's measured retirement line and,
+// on gfx1201, the window tape. A missing draft, an unmeasured GPU, a missing
+// manifest or a draft the manifest refuses keeps plain AR with one info line;
+// `off` never arms.
+
+/// Whether the load explicitly asks for an Inkling draft: the paired DSpark
+/// head (`mtp` / `dspark`) or the DFlash 2 draft (`dflash`).
+pub(crate) fn inkling2_spec_requested(spec: &SpecLoadCfg) -> bool {
+    spec.mtp == Some(true) || spec.dspark == Some(true) || spec.dflash == Some(true)
+}
+
+/// What an explicit Inkling speculation ask attaches.
+pub(crate) enum Inkling2SpecPlan {
+    /// Nothing (`auto` / `off`). `declined`: why `speculation.dflash = auto`
+    /// did not take the wired draft (a missing manifest, an identity refusal).
+    Off { declined: Option<String> },
+    /// The validated paired sidecar; the copy lane rides it when armed.
+    Dspark {
+        path: std::path::PathBuf,
+        weights: Box<hipfire_arch_inkling2::InklingDsparkWeights>,
+        copy: bool,
+    },
+    /// The validated DFlash 2 draft and manifest; the copy lane rides it when
+    /// armed.
+    Dflash2 {
+        dflash: Box<Inkling2Dflash2>,
+        copy: bool,
+    },
+    /// No sidecar, copy lane armed: the copy-only route.
+    CopyOnly,
+}
+
+/// Whether `speculation.mtp_ngram_copy` leaves the copy lane possible on
+/// SOME GPU (anything but an explicit `off`): the GPU-blind admission's test
+/// for a missing sidecar under `--spec mtp`. The load decides with the GPU.
+fn inkling2_copy_possible() -> bool {
+    !hipfire_config::mtp_ngram_copy_off()
+}
+
+/// The decision of an Inkling speculation ask, from what is on disk and
+/// whether the n-gram copy lane is armed: nothing (`auto` / `off`), the DFlash
+/// 2 draft (`speculation.dflash = on`, or `auto` armed on a measured GPU), the
+/// paired sidecar (the copy lane riding it when armed), the copy-only route,
+/// or a missing sidecar the ask cannot do without.
+#[derive(Debug, PartialEq, Eq)]
+enum Inkling2SpecAsk {
+    Off,
+    Dflash2,
+    Dspark,
+    CopyOnly,
+    Missing,
+}
+
+/// What `speculation.dflash = auto` does on an Inkling load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inkling2DflashAuto {
+    /// Not an auto ask: `speculation.dflash` is on or off, or the DSpark head
+    /// is asked (`--spec mtp` / `--spec dspark`).
+    NotAuto,
+    /// No DFlash 2 draft is wired: the registry draft is not pulled, or the
+    /// trunk is not the registry tier that pairs it.
+    NoDraft,
+    /// The GPU is not one the route was measured to win on.
+    Unmeasured,
+    /// Arm the DFlash 2 route.
+    Arm,
+}
+
+/// Whether the load leaves `speculation.dflash` on `auto` with no DSpark head
+/// asked: the only ask under which the DFlash 2 route arms by default.
+fn inkling2_dflash_auto_ask(spec: &SpecLoadCfg) -> bool {
+    spec.dflash.is_none() && spec.mtp != Some(true) && spec.dspark != Some(true)
+}
+
+/// [`Inkling2DflashAuto`] for this ask, whether a draft is wired, and the GPU.
+pub(crate) fn inkling2_dflash_auto(
+    spec: &SpecLoadCfg,
+    draft_wired: bool,
+    gpu_arch: &str,
+) -> Inkling2DflashAuto {
+    if !inkling2_dflash_auto_ask(spec) {
+        Inkling2DflashAuto::NotAuto
+    } else if !draft_wired {
+        Inkling2DflashAuto::NoDraft
+    } else if !hipfire_arch_inkling2::dflash2_body::dflash2_auto_measured(gpu_arch) {
+        Inkling2DflashAuto::Unmeasured
+    } else {
+        Inkling2DflashAuto::Arm
+    }
+}
+
+/// `--spec dflash` (or `auto_armed`: [`Inkling2DflashAuto::Arm`]) is the DFlash
+/// 2 route; `--spec dspark` always needs the paired sidecar; `--spec mtp`
+/// without one is the copy-only route when the copy lane is armed. A present
+/// sidecar is always attached (and validated by the caller).
+fn inkling2_spec_ask(
+    spec: &SpecLoadCfg,
+    sidecar_present: bool,
+    copy_armed: bool,
+    auto_armed: bool,
+) -> Inkling2SpecAsk {
+    if auto_armed && inkling2_dflash_auto_ask(spec) {
+        Inkling2SpecAsk::Dflash2
+    } else if !inkling2_spec_requested(spec) {
+        Inkling2SpecAsk::Off
+    } else if spec.dflash == Some(true) {
+        Inkling2SpecAsk::Dflash2
+    } else if sidecar_present {
+        Inkling2SpecAsk::Dspark
+    } else if spec.dspark != Some(true) && copy_armed {
+        Inkling2SpecAsk::CopyOnly
+    } else {
+        Inkling2SpecAsk::Missing
+    }
+}
+
+/// Resolve what the ask attaches. `copy_armed`: the copy lane is armed for
+/// this GPU (`hipfire_config::mtp_ngram_copy_enabled_for_arch`). `auto_armed`:
+/// `speculation.dflash = auto` arms the DFlash 2 route on this GPU
+/// ([`Inkling2DflashAuto::Arm`]).
+///
+/// * a sidecar beside the trunk is validated (an invalid one always fails the
+///   load) and attached, the copy lane riding it when armed;
+/// * no sidecar: `--spec dspark` fails; `--spec mtp` with the copy lane armed
+///   is the copy-only route, else it fails naming both fixes.
+/// * `--spec dflash`: the DFlash 2 draft and its manifest are bound to this
+///   trunk file ([`inkling2_open_dflash2`]); any mismatch or a missing input
+///   fails the load. Armed by `auto`, the same refusal declines the route
+///   instead (`Off` with the reason) and the load runs plain AR.
+///
+/// Read-only: nothing is allocated on the GPU, so every refusal leaves the
+/// process as it was.
+pub(crate) fn inkling2_spec_plan(
+    src: &ModelSource,
+    trunk_path: &str,
+    draft_path: Option<&str>,
+    spec: &SpecLoadCfg,
+    copy_armed: bool,
+    auto_armed: bool,
+) -> Result<Inkling2SpecPlan, String> {
+    let sidecar = inkling2_dspark_sidecar_path(trunk_path);
+    match inkling2_spec_ask(spec, sidecar.is_ok(), copy_armed, auto_armed) {
+        Inkling2SpecAsk::Off => Ok(Inkling2SpecPlan::Off { declined: None }),
+        Inkling2SpecAsk::Dflash2 => {
+            let manifest = inkling2_dflash2_manifest_path(draft_path);
+            inkling2_dflash2_plan(
+                inkling2_open_dflash2(src, draft_path, manifest.as_deref()),
+                spec.dflash == Some(true),
+                copy_armed,
+            )
+        }
+        Inkling2SpecAsk::Dspark => {
+            let (path, weights) = inkling2_open_dspark(src, trunk_path)?;
+            Ok(Inkling2SpecPlan::Dspark {
+                path,
+                weights: Box::new(weights),
+                copy: copy_armed,
+            })
+        }
+        Inkling2SpecAsk::CopyOnly => {
+            if !matches!(src, ModelSource::Hfq(_)) {
+                return Err(
+                    "inkling2: speculation needs a single HFQ trunk (a safetensors directory has no paired DSpark sidecar)"
+                        .into(),
+                );
+            }
+            Ok(Inkling2SpecPlan::CopyOnly)
+        }
+        Inkling2SpecAsk::Missing => Err(sidecar.err().unwrap_or_default()),
+    }
+}
+
+/// The DFlash 2 plan from the opened draft: a refusal fails the load under an
+/// explicit `speculation.dflash = on`, and declines the route to plain AR (with
+/// the reason) when `auto` armed it.
+fn inkling2_dflash2_plan(
+    opened: Result<Inkling2Dflash2, String>,
+    explicit_on: bool,
+    copy: bool,
+) -> Result<Inkling2SpecPlan, String> {
+    match opened {
+        Ok(dflash) => Ok(Inkling2SpecPlan::Dflash2 {
+            dflash: Box::new(dflash),
+            copy,
+        }),
+        Err(reason) if !explicit_on => Ok(Inkling2SpecPlan::Off {
+            declined: Some(reason),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// The load-summary reason an Inkling load attaches no draft head.
+fn inkling2_spec_off_note(
+    spec: &SpecLoadCfg,
+    auto: Inkling2DflashAuto,
+    gpu_arch: &str,
+    declined: Option<&str>,
+) -> String {
+    if let Some(reason) = declined {
+        return format!("DFlash 2 off: auto declined the wired draft ({reason}); plain AR");
+    }
+    match auto {
+        Inkling2DflashAuto::NoDraft => {
+            "DFlash 2 off: auto has no draft wired (`hipfire pull inkling2:mini` installs inkling2-mini-dflash2.hfq and its manifest); plain AR"
+                .to_string()
+        }
+        Inkling2DflashAuto::Unmeasured => format!(
+            "DFlash 2 off: auto arms it only on gfx1201 / gfx1100 / gfx1151 where it was measured, not on {gpu_arch}; plain AR (--spec dflash opts in)"
+        ),
+        Inkling2DflashAuto::NotAuto | Inkling2DflashAuto::Arm
+            if spec.mtp == Some(false)
+                || spec.dspark == Some(false)
+                || spec.dflash == Some(false) =>
+        {
+            "MTP off: speculation=off".to_string()
+        }
+        Inkling2DflashAuto::NotAuto | Inkling2DflashAuto::Arm => {
+            "MTP off: auto keeps AR (mtp_measured_ar_floor=false); --spec mtp / --spec dspark attaches the paired DSpark head"
+                .to_string()
+        }
+    }
+}
+
+/// The paired DSpark sidecar of an Inkling trunk: `<stem>-dspark.<ext>` in the
+/// trunk's directory as named, else in the directory of its canonical target
+/// (a symlinked trunk). A trunk whose extension is not `hfq` (the registry's
+/// `inkling2-mini.mq4-xts`) also accepts `<stem>-dspark.hfq`, the registry's
+/// sidecar file name: the sidecar is always an HFQ container. A missing file is
+/// a load error naming the expected path.
+pub(crate) fn inkling2_dspark_sidecar_path(trunk: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::{Path, PathBuf};
+    fn beside(trunk: &Path) -> Vec<PathBuf> {
+        let (Some(dir), Some(stem), Some(ext)) = (
+            trunk.parent(),
+            trunk.file_stem().map(|s| s.to_string_lossy().into_owned()),
+            trunk.extension().map(|s| s.to_string_lossy().into_owned()),
+        ) else {
+            return Vec::new();
+        };
+        let mut names = vec![format!("{stem}-dspark.{ext}")];
+        if ext != "hfq" {
+            names.push(format!("{stem}-dspark.hfq"));
+        }
+        names.into_iter().map(|name| dir.join(name)).collect()
+    }
+    let typed = Path::new(trunk);
+    let mut candidates: Vec<PathBuf> = beside(typed);
+    if let Ok(canonical) = std::fs::canonicalize(typed) {
+        for candidate in beside(&canonical) {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
+        return Ok(found.clone());
+    }
+    Err(format!(
+        "inkling2: speculation (--spec mtp / dspark) needs the paired DSpark sidecar, expected `{}` beside the trunk; pull it, turn speculation off, or (--spec mtp only) arm the n-gram copy lane (speculation.mtp_ngram_copy = on) for the copy-only route, to load Inkling-2-Mini",
+        candidates
+            .first()
+            .map_or_else(|| format!("{trunk}-dspark"), |p| p.display().to_string())
+    ))
+}
+
+/// Resolve and validate the paired DSpark sidecar against `src`, the trunk
+/// file it must pair with (source pin, tokenizer, loop schedule, and the
+/// embedding / embed-norm / unembed digests). Read-only: nothing is allocated
+/// on the GPU, so every refusal leaves the process as it was. Returns the
+/// sidecar path and its validated host weights.
+pub(crate) fn inkling2_open_dspark(
+    src: &ModelSource,
+    trunk_path: &str,
+) -> Result<
+    (
+        std::path::PathBuf,
+        hipfire_arch_inkling2::InklingDsparkWeights,
+    ),
+    String,
+> {
+    let ModelSource::Hfq(trunk) = src else {
+        return Err(
+            "inkling2: speculation needs a single HFQ trunk (a safetensors directory has no paired DSpark sidecar)"
+                .into(),
+        );
+    };
+    let path = inkling2_dspark_sidecar_path(trunk_path)?;
+    let identity = hipfire_arch_inkling2::InklingDsparkTargetIdentity::from_trunk(
+        trunk,
+        hipfire_arch_inkling2::InklingDsparkSource::mini(),
+    )?;
+    let mut sidecar = hipfire_runtime::hfq::HfqFile::open(&path).map_err(|e| {
+        format!(
+            "inkling2: cannot open the DSpark sidecar {}: {e}",
+            path.display()
+        )
+    })?;
+    let weights = hipfire_arch_inkling2::InklingDsparkWeights::load(&sidecar, &identity)?;
+    sidecar.drop_mmap();
+    Ok((path, weights))
+}
+
+/// The developer variable naming the DFlash 2 identity manifest
+/// (`spec2-dflash2-identity/1`) the draft is bound by, overriding the manifest
+/// beside the draft.
+pub(crate) const INKLING2_DFLASH2_MANIFEST_VAR: &str = "HIPFIRE_INKLING_DFLASH2_MANIFEST";
+
+/// The manifest the draft is bound by: the developer override when set, else
+/// `<draft stem>.manifest.json` beside the draft (pulled with it) when that
+/// file exists. `None`: neither.
+fn inkling2_dflash2_manifest_path(draft_path: Option<&str>) -> Option<String> {
+    hipfire_config::developer_var(INKLING2_DFLASH2_MANIFEST_VAR)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .or_else(|| {
+            let beside =
+                hipfire_config::memory::dflash_manifest_path(std::path::Path::new(draft_path?));
+            beside.is_file().then(|| beside.display().to_string())
+        })
+}
+
+/// A DFlash 2 draft bound to the trunk it was admitted against.
+pub(crate) struct Inkling2Dflash2 {
+    pub(crate) draft_path: std::path::PathBuf,
+    pub(crate) manifest: hipfire_arch_inkling2::dflash2_body::InklingDflash2Manifest,
+    pub(crate) draft: hipfire_runtime::hfq::HfqFile,
+    pub(crate) identity: hipfire_arch_inkling2::InklingDsparkTargetIdentity,
+}
+
+/// The refusal of `speculation.dflash = on` without a draft path.
+const INKLING2_DFLASH2_NEEDS_DRAFT: &str = "inkling2: DFlash (speculation.dflash = on) needs the converted DFlash 2 draft HFQ (`--model-draft`, developer.dflash_draft or HIPFIRE_DFLASH_DRAFT); turn it off to load Inkling-2-Mini";
+
+/// The two inputs of the DFlash 2 route: the converted draft's path and the
+/// identity manifest's. Either missing is an error naming the setting that
+/// supplies it.
+fn inkling2_dflash2_inputs<'a>(
+    draft_path: Option<&'a str>,
+    manifest_path: Option<&'a str>,
+) -> Result<(&'a str, &'a str), String> {
+    let Some(draft_path) = draft_path else {
+        return Err(INKLING2_DFLASH2_NEEDS_DRAFT.into());
+    };
+    let Some(manifest_path) = manifest_path else {
+        let beside = hipfire_config::memory::dflash_manifest_path(std::path::Path::new(draft_path));
+        return Err(format!(
+            "inkling2: the DFlash 2 route needs its identity manifest `{}` beside the draft (`hipfire pull` installs it with the draft), or {INKLING2_DFLASH2_MANIFEST_VAR} naming the `spec2-dflash2-identity/1` manifest of this trunk and draft",
+            beside.display()
+        ));
+    };
+    Ok((draft_path, manifest_path))
+}
+
+/// Resolve and validate the DFlash 2 draft against `src`, the trunk file it
+/// must pair with: the manifest's embedding / embed-norm / unembed digests
+/// against the trunk's, and the converted draft's block width, mask id, taps,
+/// selector geometry, window, softcap mode and feature width against the
+/// manifest (`InklingDflash2Manifest::bind_check`). Read-only: nothing is
+/// allocated on the GPU, so every refusal leaves the process as it was. A
+/// missing draft path or manifest path is an error naming the setting.
+pub(crate) fn inkling2_open_dflash2(
+    src: &ModelSource,
+    draft_path: Option<&str>,
+    manifest_path: Option<&str>,
+) -> Result<Inkling2Dflash2, String> {
+    let (draft_path, manifest_path) = inkling2_dflash2_inputs(draft_path, manifest_path)?;
+    let ModelSource::Hfq(trunk) = src else {
+        return Err(
+            "inkling2: the DFlash 2 draft needs a single HFQ trunk (a safetensors directory has no identity to bind)"
+                .into(),
+        );
+    };
+    let manifest = hipfire_arch_inkling2::dflash2_body::InklingDflash2Manifest::load(
+        std::path::Path::new(manifest_path),
+    )?;
+    let identity = hipfire_arch_inkling2::InklingDsparkTargetIdentity::from_trunk(
+        trunk,
+        hipfire_arch_inkling2::InklingDsparkSource::mini(),
+    )?;
+    let draft = hipfire_runtime::hfq::HfqFile::open(std::path::Path::new(draft_path))
+        .map_err(|e| format!("inkling2: cannot open the DFlash 2 draft {draft_path}: {e}"))?;
+    manifest.bind_check(&identity, &draft)?;
+    Ok(Inkling2Dflash2 {
+        draft_path: std::path::PathBuf::from(draft_path),
+        manifest,
+        draft,
+        identity,
+    })
+}
+
+/// What an attached Inkling speculation route means for the load, said once:
+/// the mechanism that runs, the missing floor, that the route loses to AR on
+/// non-copy text, the copy lane when armed, and whether the one-row rows keep
+/// the retained PM4 default (tapped tape) or run eager.
+fn inkling2_note_spec_attached(
+    bundle: &hipfire_arch_inkling2::Inkling2Bundle,
+    gpu: &rdna_compute::Gpu,
+    sidecar: Option<&std::path::Path>,
+    copy: Option<(usize, usize, usize)>,
+    window_bytes: u64,
+) {
+    let name = sidecar.map(|sidecar| {
+        sidecar.file_name().map_or_else(
+            || sidecar.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    });
+    let lane = copy.map_or_else(
+        || "copy lane off".to_string(),
+        |(n_match, n_min, n_max)| {
+            format!(
+                "copy lane armed (triple {n_match}/{n_min}/{n_max}, windows of up to 8 rows through the exact batched verify, {} MiB journal arena)",
+                window_bytes >> 20
+            )
+        },
+    );
+    match &name {
+        Some(name) => {
+            eprintln!(
+                "[inkling2] speculation attached: route=mtp mechanism=dspark sidecar={name} K<=7, {lane}; windows without a copy hit are interleaved: greedy exact, sampled by rejection (one shipped one-row forward per emitted token, first reject ends the window), mtp_measured_ar_floor=false"
+            );
+            eprintln!(
+                "[inkling2] mechanism=dspark explicit route is slower than AR on text without copy runs: every emitted token still costs one tapped one-row forward and the window adds the draft; use it for exactness, `auto` keeps AR"
+            );
+        }
+        None => {
+            eprintln!(
+                "[inkling2] speculation attached: route=mtp mechanism=copy (no DSpark sidecar beside the trunk), {lane}; windows without a copy hit are one tapped one-row target step: greedy exact, sampled by rejection with point-mass proposals, mtp_measured_ar_floor=false"
+            );
+            eprintln!(
+                "[inkling2] mechanism=copy gains on text that repeats its context (code edits, quotes); on novel text it pays the tapped one-row step's overhead over plain AR; `auto` keeps AR"
+            );
+        }
+    }
+    inkling2_note_retained_pm4(bundle, gpu);
+    let lane_summary = copy.map_or_else(String::new, |(n_match, n_min, n_max)| {
+        format!(", copy lane {n_match}/{n_min}/{n_max} (point-mass q, request-local index, exact batched window)")
+    });
+    hipfire_config::load_summary::note(
+        hipfire_config::load_summary::Facet::SpecOn,
+        match &name {
+            Some(name) => format!(
+                "mtp route, mechanism=dspark ({name}), K<=7 interleaved (greedy exact, sampled by rejection){lane_summary}, mtp_measured_ar_floor=false, slower than AR on text without copy runs"
+            ),
+            None => format!(
+                "mtp route, mechanism=copy (no sidecar){lane_summary}, mtp_measured_ar_floor=false, gains only on text that repeats its context"
+            ),
+        },
+    );
+}
+
+/// The retained-PM4 sentence of a draft-attached load: whether the one-row
+/// rows keep the tapped PM4 tape or run eager.
+fn inkling2_note_retained_pm4(
+    bundle: &hipfire_arch_inkling2::Inkling2Bundle,
+    gpu: &rdna_compute::Gpu,
+) {
+    if hipfire_arch_inkling2::retained_tapped_qualified(bundle, gpu) {
+        eprintln!(
+            "[inkling2] retained PM4 default kept with the speculation route attached: the one-row rows run the tapped PM4 tape (inkling2_redline_default, tapped identity qualified on {}); plain-AR requests keep their own tape",
+            gpu.arch
+        );
+    } else {
+        eprintln!(
+            "[inkling2] retained PM4 default not applicable with the speculation route attached on {}: the one-row rows run eager (the tapped PM4 identity is qualified on gfx1201 and gfx1100 only)",
+            gpu.arch
+        );
+    }
+}
+
+/// What an attached DFlash 2 route means for the load, said once: the draft,
+/// whether `auto` or an explicit `on` armed it, the retirement line, and
+/// whether the window tape runs.
+#[allow(clippy::too_many_arguments)]
+fn inkling2_note_dflash2_attached(
+    bundle: &hipfire_arch_inkling2::Inkling2Bundle,
+    gpu: &rdna_compute::Gpu,
+    draft: &std::path::Path,
+    copy: Option<(usize, usize, usize)>,
+    window_bytes: u64,
+    armed_by_auto: bool,
+    retire: Option<hipfire_runtime::spec_retire::BreakEven>,
+    window_tape: bool,
+) {
+    let name = draft.file_name().map_or_else(
+        || draft.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let lane = copy.map_or_else(
+        || "copy lane off".to_string(),
+        |(n_match, n_min, n_max)| format!("copy lane armed (triple {n_match}/{n_min}/{n_max})"),
+    );
+    eprintln!(
+        "[inkling2] speculation attached: route=dflash mechanism=dflash2 draft={name} K<=7, {lane}, {} MiB window journal arena; windows without a copy hit draft a block and verify it through the exact batched window: greedy exact, sampled by rejection (sparse top-16 q), mtp_measured_ar_floor=false",
+        window_bytes >> 20
+    );
+    let armed = if armed_by_auto {
+        format!(
+            "armed by speculation.dflash = auto on {} (measured faster than plain decode there; speculation.dflash = off opts out)",
+            gpu.arch
+        )
+    } else {
+        "armed by speculation.dflash = on".to_string()
+    };
+    let line = retire.map_or_else(
+        || {
+            format!(
+                "no measured spec-retire line on {} (HIPFIRE_SPEC_RETIRE states one)",
+                gpu.arch
+            )
+        },
+        |line| {
+            format!(
+                "spec-retire line {} + {}·L/1k tokens per window (HIPFIRE_SPEC_RETIRE overrides)",
+                line.base, line.per_1k_ctx
+            )
+        },
+    );
+    // The tape is qualified only where it was measured (exact gfx1201); elsewhere
+    // the arch refuses it and the window runs eager.
+    let window = if window_tape
+        && hipfire_arch_inkling2::dflash2_body::dflash2_window_tape_auto(&gpu.arch)
+    {
+        "retained window tape"
+    } else {
+        "eager window"
+    };
+    eprintln!("[inkling2] DFlash 2 {armed}; {line}; {window}");
+    inkling2_note_retained_pm4(bundle, gpu);
+    let lane_summary = copy.map_or_else(String::new, |(n_match, n_min, n_max)| {
+        format!(", copy lane {n_match}/{n_min}/{n_max} (point-mass q, request-local index, exact batched window)")
+    });
+    hipfire_config::load_summary::note(
+        hipfire_config::load_summary::Facet::SpecOn,
+        format!(
+            "dflash route, mechanism=dflash2 ({name}), K<=7 blocks through the exact batched window (greedy exact, sampled by rejection){lane_summary}, {window}, {}",
+            if armed_by_auto { "armed by auto" } else { "explicit" }
+        ),
+    );
+}
+
+pub struct Inkling2Carrier;
+impl Carrier for Inkling2Carrier {
+    fn name(&self) -> &'static str {
+        "inkling2"
+    }
+    fn claims_arch_id(&self, arch_id: u32, _is_dir: bool) -> bool {
+        arch_id == hipfire_arch_inkling2::ARCH_ID
+    }
+    // Brief 01 deviation (supervisor ack needed): 64m slab packing so the
+    // 3072 expert tensors (gate_up 2.8 MiB > the 2m default threshold) pack
+    // instead of rounding to 4 MiB each (~+3.6 GiB measured). Mirrors the
+    // qwen35 carrier override; touches no other carrier.
+    fn weight_slab_default(&self, _gpu_arch: &str) -> Option<hip_bridge::SlabMode> {
+        Some(hip_bridge::SlabMode::Up64M)
+    }
+    fn prepare_load(&self, gpu: &rdna_compute::Gpu) -> Result<(), String> {
+        // Exact gfx1100 with the kill switch off and a receipt corpus present or buildable: the registry records from here
+        // (before the slab scope and the first model allocation; slab packing stays on). A no-op elsewhere.
+        hipfire_arch_inkling2::decode_serve::owned_registry_prelude(gpu)
+    }
+    fn caps(&self) -> saddle_core::caps::ArchCaps {
+        // Text-only single-stream AR. `generate_inkling` splits the model's
+        // protocol-framed thinking and answer messages by token id into the
+        // typed v2 `reasoning` / `token` events.
+        saddle_core::caps::ArchCaps {
+            reasoning_contract: saddle_core::caps::ReasoningContract::MessageFrames,
+            semantic_contract_version: Some(2),
+            ..saddle_core::caps::ArchCaps::default()
+        }
+    }
+    fn sampling_defaults(&self) -> saddle_core::sampling::SamplingDefaults {
+        saddle_core::sampling::SamplingDefaults::new(1.0, 1.0, 1.0)
+    }
+    fn owns_dflash_draft_admission(&self) -> bool {
+        // The DFlash 2 draft is bound by its identity manifest in
+        // `admit_source`; the Qwen-family lm-head admission does not apply.
+        true
+    }
+    fn admit_source(
+        &self,
+        source: &ModelSource,
+        path: &str,
+        draft_path: Option<&str>,
+        options: crate::admission::SourceAdmissionOptions,
+    ) -> Result<(), String> {
+        self.admit_options(draft_path, options)?;
+        if inkling2_spec_requested(&options.spec) {
+            // The GPU is not known here: a missing sidecar under `--spec mtp`
+            // is admitted while the copy lane may arm on some GPU (the load,
+            // which knows its GPU, makes the final call); an invalid one always
+            // fails.
+            let sidecar = inkling2_dspark_sidecar_path(path);
+            match inkling2_spec_ask(
+                &options.spec,
+                sidecar.is_ok(),
+                inkling2_copy_possible(),
+                false,
+            ) {
+                Inkling2SpecAsk::Dflash2 => {
+                    let manifest = inkling2_dflash2_manifest_path(draft_path);
+                    inkling2_open_dflash2(source, draft_path, manifest.as_deref())?;
+                }
+                Inkling2SpecAsk::Dspark => {
+                    inkling2_open_dspark(source, path)?;
+                }
+                Inkling2SpecAsk::CopyOnly => {
+                    if !matches!(source, ModelSource::Hfq(_)) {
+                        return Err(
+                            "inkling2: speculation needs a single HFQ trunk (a safetensors directory has no paired DSpark sidecar)"
+                                .into(),
+                        );
+                    }
+                }
+                Inkling2SpecAsk::Missing => return Err(sidecar.err().unwrap_or_default()),
+                Inkling2SpecAsk::Off => {}
+            }
+        }
+        Ok(())
+    }
+    fn admit_options(
+        &self,
+        draft_path: Option<&str>,
+        options: crate::admission::SourceAdmissionOptions,
+    ) -> Result<(), String> {
+        // Single-GPU only. The explicit speculation routes are the paired
+        // DSpark head (`--spec mtp` / `speculation.mtp = on` or `--spec dspark` /
+        // `speculation.dspark = on`) and the DFlash 2 draft (`--spec dflash` /
+        // `speculation.dflash = on` with the draft path); every other spec ask,
+        // adaptive KV, or foreign drafter must refuse here — without this,
+        // `--spec ngram` would silently run AR (the default `admit_options`
+        // returns `Ok`). A draft path arms the DFlash 2 route under
+        // `speculation.dflash = on`, and under `auto` with no DSpark head asked
+        // on a measured GPU (the load decides; elsewhere it runs AR); with
+        // `off` or beside a DSpark ask it is refused.
+        let spec = options.spec;
+        let dflash2 = spec.dflash == Some(true);
+        let unsupported = [
+            (
+                draft_path.is_some() && !dflash2 && !inkling2_dflash_auto_ask(&spec),
+                "draft model (draft_path; inkling2's drafts are the paired DSpark sidecar and, with speculation.dflash = on or auto, the DFlash 2 draft)",
+            ),
+            (
+                spec.ngram_draft == Some(true),
+                "n-gram draft (speculation.ngram_draft)",
+            ),
+            (options.kv_adaptive, "adaptive KV"),
+            (options.eagle_drafter, "EAGLE drafter"),
+        ]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            return Err(format!(
+                "inkling2: unsupported option(s): {}; turn them off to load Inkling-2-Mini",
+                unsupported.join(", ")
+            ));
+        }
+        if dflash2 {
+            if draft_path.is_none() {
+                return Err(INKLING2_DFLASH2_NEEDS_DRAFT.into());
+            }
+            if spec.mtp == Some(true) || spec.dspark == Some(true) {
+                return Err(
+                    "inkling2: DFlash (speculation.dflash = on) and the paired DSpark head (speculation.mtp / speculation.dspark = on) are different mechanisms; turn one off"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+    fn spec_target_guard<'m>(
+        &self,
+        state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
+    ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
+        Ok(Box::new(
+            hipfire_arch_inkling2::spec_target::InklingSlotGuard::take(state)?,
+        ))
+    }
+    fn mtp_measured_ar_floor(&self) -> bool {
+        hipfire_arch_inkling2::MTP_MEASURED_AR_FLOOR
+    }
+    fn load(&self, src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedModel, String> {
+        if ctx.pp > 1 {
+            return Err(crate::pp_unsupported_message(
+                "inkling2",
+                matches!(src, ModelSource::Dir(_)),
+                ctx.pp,
+            ));
+        }
+        dir_diag(&src);
+        let meta = resolve_source_meta(&src, ctx.path)?;
+        let options = crate::admission::SourceAdmissionOptions {
+            spec: ctx.spec,
+            kv_adaptive: crate::admission::qwen4_kv_adaptive_requested(ctx.kv_adaptive_override),
+            eagle_drafter: ctx.gemma4_drafter_path.is_some(),
+            state_quant: ctx.state_quant_override.is_some(),
+            non_single_compute: !matches!(
+                &ctx.deepseek4_compute_placement,
+                hipfire_config::Deepseek4ComputePlacement::Single
+            ),
+            expert_count_override: ctx.deepseek4_experts_per_token.is_some(),
+        };
+        self.admit_options(ctx.draft_path, options)?;
+        // The route is resolved against this trunk file BEFORE any weight is
+        // uploaded: a foreign or renamed sidecar fails the load with nothing
+        // allocated, and so does a missing one unless `--spec mtp` runs
+        // copy-only (copy lane armed on this GPU). `off` opens no file and arms
+        // nothing; `auto` opens the wired DFlash 2 draft only on a measured GPU
+        // and runs AR on any refusal.
+        let auto = inkling2_dflash_auto(&ctx.spec, ctx.draft_path.is_some(), &ctx.gpu.arch);
+        let auto_armed = auto == Inkling2DflashAuto::Arm;
+        let copy_armed = (inkling2_spec_requested(&ctx.spec) || auto_armed)
+            && hipfire_config::mtp_ngram_copy_enabled_for_arch(
+                hipfire_arch_inkling2::ARCH_ID,
+                &ctx.gpu.arch,
+            );
+        let mut plan = inkling2_spec_plan(
+            &src,
+            ctx.path,
+            ctx.draft_path,
+            &ctx.spec,
+            copy_armed,
+            auto_armed,
+        )?;
+        if let Inkling2SpecPlan::Off { declined } = &plan {
+            let note = inkling2_spec_off_note(&ctx.spec, auto, &ctx.gpu.arch, declined.as_deref());
+            if declined.is_some() || auto == Inkling2DflashAuto::Unmeasured {
+                eprintln!("[inkling2] {note}");
+            }
+            hipfire_config::load_summary::note(hipfire_config::load_summary::Facet::SpecOff, note);
+        }
+        let session_domain = match &src {
+            ModelSource::Hfq(hfq) => Some(hipfire_runtime::serve_contract::CacheDomain::for_model(
+                hfq,
+                &meta.tokenizer,
+                meta.chat_template.as_deref(),
+                "inkling2",
+                ctx.gpu.device_id,
+            )),
+            ModelSource::Dir(_) => None,
+        };
+        let mut bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
+        // The engine loop's prompt snapshots (the legacy route restarts cold
+        // every turn and never reads them).
+        let session_budget = hipfire_config::memory::session_cache_bytes();
+        let snapshots = hipfire_runtime::session_cache::SessionState::snapshot_scope(
+            &bundle,
+            hipfire_runtime::session_cache::SessionRoute::Ar,
+        )
+        .is_some();
+        if let Some(domain) = session_domain.filter(|_| session_budget > 0 && snapshots) {
+            bundle.attach_session_cache(hipfire_runtime::session_cache::SessionCache::new(
+                domain,
+                session_budget,
+            ));
+            eprintln!(
+                "  inkling2 session cache: {} MiB budget, {} MiB per {}-token snapshot",
+                session_budget >> 20,
+                bundle.session_snapshot_bytes() >> 20,
+                hipfire_arch_inkling2::session::SESSION_STRIDE,
+            );
+        }
+        // Load summary states the route that actually runs: the KV codec the
+        // load holds (F16 unless `--kv-mode q8` was admitted) and the prefill
+        // route (blocked at the rung the load's VRAM admitted, or one prompt
+        // row per forward where the blocked prefill is unsupported).
+        hipfire_config::load_summary::note(
+            hipfire_config::load_summary::Facet::Kv,
+            bundle
+                .gpu_state
+                .as_ref()
+                .map_or(hipfire_arch_inkling2::Inkling2KvCodec::F16, |gs| {
+                    gs.kv_codec
+                })
+                .name()
+                .to_string(),
+        );
+        let block_rows = hipfire_arch_inkling2::prefill_chunk_rows(&bundle, ctx.gpu);
+        hipfire_config::load_summary::note(
+            hipfire_config::load_summary::Facet::Prefill,
+            if block_rows > 1 {
+                format!(
+                    "blocked, {block_rows}-row blocks (widest of {:?} the free VRAM admits)",
+                    hipfire_arch_inkling2::PREFILL_BLOCK_RUNGS
+                )
+            } else {
+                "single-row (one prompt token per forward, no chunking)".to_string()
+            },
+        );
+        // The explicit route, built over the loaded trunk (a DSpark body borrows
+        // the trunk's unembed / embed norm / embedding: `unload_model` frees the
+        // speculator before the bundle). A build refusal frees the bundle: the
+        // load fails with nothing resident.
+        let copy_triple = hipfire_config::ngram_mod_triple_for_arch(
+            hipfire_arch_inkling2::ARCH_ID,
+            &ctx.gpu.arch,
+        );
+        let (draft, copy) = match &plan {
+            Inkling2SpecPlan::Off { .. } => (None, None),
+            Inkling2SpecPlan::Dspark { weights, copy, .. } => (
+                Some(crate::spec_build::Inkling2Draft::Dspark(weights.as_ref())),
+                copy.then_some(copy_triple),
+            ),
+            Inkling2SpecPlan::Dflash2 { dflash, copy } => (
+                Some(crate::spec_build::Inkling2Draft::Dflash2 {
+                    manifest: &dflash.manifest,
+                    draft: &dflash.draft,
+                    trunk: &dflash.identity,
+                }),
+                copy.then_some(copy_triple),
+            ),
+            Inkling2SpecPlan::CopyOnly => (
+                Some(crate::spec_build::Inkling2Draft::CopyOnly),
+                Some(copy_triple),
+            ),
+        };
+        // `speculation.inkling_window_tape = auto` runs the tape where the
+        // DFlash 2 route was measured with it (gfx1201); the measured
+        // retirement line is the route's on this GPU × KV codec.
+        let dflash2 = matches!(plan, Inkling2SpecPlan::Dflash2 { .. });
+        let window_tape = ctx.spec.inkling_window_tape.unwrap_or(
+            dflash2 && hipfire_arch_inkling2::dflash2_body::dflash2_window_tape_auto(&ctx.gpu.arch),
+        );
+        let retire = if dflash2 {
+            hipfire_arch_inkling2::dflash2_body::dflash2_retire_line(
+                &ctx.gpu.arch,
+                bundle
+                    .gpu_state
+                    .as_ref()
+                    .map_or(hipfire_arch_inkling2::Inkling2KvCodec::F16, |gs| {
+                        gs.kv_codec
+                    }),
+            )
+        } else {
+            None
+        };
+        let speculator = match draft {
+            None => None,
+            Some(draft) => {
+                match crate::spec_build::build_inkling2_speculator(
+                    ctx.gpu,
+                    draft,
+                    &mut bundle,
+                    ctx.max_seq,
+                    copy,
+                    window_tape,
+                    retire,
+                ) {
+                    Ok(speculator) => {
+                        let window_bytes = bundle
+                            .gpu_state
+                            .as_ref()
+                            .and_then(|gs| gs.spec_window.as_ref())
+                            .map_or(
+                                0,
+                                hipfire_arch_inkling2::spec_target::verify_window::VerifyWindow::bytes,
+                            );
+                        match &plan {
+                            Inkling2SpecPlan::Dflash2 { dflash, .. } => {
+                                inkling2_note_dflash2_attached(
+                                    &bundle,
+                                    ctx.gpu,
+                                    &dflash.draft_path,
+                                    copy,
+                                    window_bytes,
+                                    auto_armed,
+                                    retire,
+                                    window_tape,
+                                );
+                            }
+                            Inkling2SpecPlan::Dspark { path, .. } => inkling2_note_spec_attached(
+                                &bundle,
+                                ctx.gpu,
+                                Some(path.as_path()),
+                                copy,
+                                window_bytes,
+                            ),
+                            _ => inkling2_note_spec_attached(
+                                &bundle,
+                                ctx.gpu,
+                                None,
+                                copy,
+                                window_bytes,
+                            ),
+                        }
+                        Some(speculator)
+                    }
+                    Err(error) => {
+                        hipfire_runtime::arch_model::ArchModel::free_gpu(Box::new(bundle), ctx.gpu);
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        // The draft's tensors are on the device: drop its file mapping.
+        if let Inkling2SpecPlan::Dflash2 { dflash, .. } = &mut plan {
+            dflash.draft.drop_mmap();
+        }
+        Ok(LoadedModel {
+            state: Some(Box::new(bundle)),
+            speculator,
+            ..LoadedModel::skeleton(
+                meta.arch_id,
+                meta.tokenizer,
+                ctx.max_seq,
+                ctx.max_seq,
+                ctx.path.to_string(),
+                meta.chat_template,
+                meta.chat_template_source,
+            )
+        })
+    }
+    fn bench_prefill(
+        &self,
+        m: &mut crate::LoadedModel,
+        gpu: &mut rdna_compute::Gpu,
+        synthetic: &[u32],
+        _n: usize,
+        _prefill_err: &mut Option<String>,
+    ) -> Option<bool> {
+        // Same shape as `Qwen2Carrier::bench_prefill`: loop the production
+        // single-token forward over the synthetic ids from the zeroed state
+        // the daemon reset before timing.
+        let b = m.inkling2_mut()?;
+        let mut ok = true;
+        for (i, &tok) in synthetic.iter().enumerate() {
+            if hipfire_arch_inkling2::forward_token_gpu(b, gpu, tok, i).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        Some(ok)
+    }
+    fn bench_decode_prime(
+        &self,
+        m: &mut crate::LoadedModel,
+        gpu: &mut rdna_compute::Gpu,
+        synthetic: &[u32],
+    ) -> Option<Option<String>> {
+        let mut error = None;
+        match self.bench_prefill(m, gpu, synthetic, synthetic.len(), &mut error) {
+            Some(true) => Some(None),
+            Some(false) => {
+                Some(Some(error.unwrap_or_else(|| {
+                    "inkling2 bench decode prime failed".into()
+                })))
+            }
+            None => None,
+        }
+    }
+    fn bench_decode_run(
+        &self,
+        m: &mut crate::LoadedModel,
+        gpu: &mut rdna_compute::Gpu,
+        context: usize,
+        iterations: usize,
+        decode_err: &mut Option<String>,
+    ) -> Option<bool> {
+        // The production decode step IS `forward_token_gpu` (logits
+        // discarded here); positions continue past the primed context.
+        let Some(b) = m.inkling2_mut() else {
+            *decode_err = Some("inkling2 bench decode missing state".into());
+            return Some(false);
+        };
+        for i in 0..iterations {
+            if hipfire_arch_inkling2::forward_token_gpu(b, gpu, 10, context + i).is_err() {
+                *decode_err = Some(format!("inkling2 bench decode step {i} failed"));
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
 // ─── Lfm2MoeCarrier ──────────────────────────────────────────────────
 
 pub struct Lfm2MoeCarrier;
@@ -12708,7 +14443,6 @@ impl Carrier for Lfm2MoeCarrier {
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         match state
             .as_mut()
@@ -13125,7 +14859,6 @@ impl Carrier for RaonCarrier {
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         match state
             .as_mut()
@@ -13249,7 +14982,6 @@ impl Carrier for Cohere2MoeCarrier {
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         match state
             .as_mut()
@@ -13473,7 +15205,6 @@ impl Carrier for Gemma4Carrier {
     fn spec_target_guard<'m>(
         &self,
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         match state
             .as_mut()
@@ -13682,7 +15413,6 @@ impl Carrier for MuseGlimmerCarrier {
     fn spec_target_guard<'m>(
         &self,
         _state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         Err("muse_glimmer: spec decode not yet wired (AR-only)".into())
     }
@@ -13697,7 +15427,7 @@ impl Carrier for MuseGlimmerCarrier {
     }
     fn caps(&self) -> saddle_core::caps::ArchCaps {
         saddle_core::caps::ArchCaps {
-            supports_continuous_batch: false,
+            supports_continuous_batch: true,
             supports_ep_batch: false,
             dflash: None,
             supports_mtp: false,
@@ -14043,6 +15773,7 @@ impl Carrier for MuseGlimmerCarrier {
                         eos_tok,
                         drafter,
                         target_hidden_host: Vec::new(),
+                        lanes: None,
                     })),
                     speculator,
                     ..LoadedModel::skeleton(
@@ -14659,6 +16390,68 @@ mod qwen4_admission_tests {
         assert_eq!(qwen4_ep_emulation_map(&[0, 1, 0]), "0->0, 1->1, 2->0");
     }
 
+    #[test]
+    fn expert_cache_placement_keeps_the_pin_and_charges_its_mirror_and_queues() {
+        use hipfire_arch_qwen4::{
+            expert_cache_config::ExpertCacheConfig, expert_hotset::HotsetBudget,
+            expert_tier_plan::Placement,
+        };
+        let (slabs, rank) = decode_share_fixture();
+        let cache = ExpertCacheConfig {
+            tail_bytes_cap: None,
+            max_inflight: 64,
+        };
+        let run = |total, cache, share| {
+            super::qwen4_plan_hotset_placement_with_cache(
+                &slabs,
+                &rank,
+                HotsetBudget::parse(Some("8")).unwrap(),
+                total,
+                true,
+                (48, 512, false),
+                share,
+                &[],
+                cache,
+            )
+        };
+        let (plain, pin, plain_stage) = run(128 << 20, None, None).unwrap();
+        let (cached, cache_pin, cache_stage) = run(128 << 20, Some(cache), None).unwrap();
+        let tail = cached.expert_cache_tail().unwrap();
+        assert_eq!(pin, 8 << 20);
+        assert_eq!(pin, cache_pin);
+        assert_eq!(plain.device_experts(), cached.device_experts());
+        assert!(!tail.donors.is_empty());
+        assert!(cached.decode_share_tail().is_none());
+        assert_eq!(
+            cached.owner_bytes(Placement::HostMapped),
+            plain.owner_bytes(Placement::HostMapped) + tail.donor_bytes
+        );
+        assert!(cached.owner_bytes(Placement::Device) > plain.owner_bytes(Placement::Device));
+        // The frozen resident prefill uses the same original donor experts.
+        assert_eq!(cache_stage, plain_stage);
+        assert!(cache.device_reserve_bytes(48, 512, 10, 64).unwrap() > 32 << 20);
+        // The plain fixed pin fits exactly; the same quote must refuse the
+        // extra cache owners instead of shrinking the requested ranked prefix.
+        let tight =
+            pin + plain_stage + super::qwen4_expert_table_bytes(true, (48, 512, false)).unwrap()
+                - hipfire_arch_qwen4::expert_residency::EXPERT_TIER_TABLE_BYTES;
+        assert!(run(tight, None, None).is_ok());
+        assert!(run(tight, Some(cache), None).is_err());
+        assert!(run(128 << 20, Some(cache), Some(1024)).is_err());
+        let (off, _, _) = super::qwen4_plan_hotset_placement(
+            &slabs,
+            &rank,
+            HotsetBudget::parse(Some("8")).unwrap(),
+            128 << 20,
+            true,
+            (48, 512, false),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plain.logical_digest(), off.logical_digest());
+    }
+
     /// Uniform metadata slabs (padded payload 1,536 B per expert) and the id
     /// rank, as the placement fixture above.
     fn decode_share_fixture() -> (
@@ -14688,6 +16481,69 @@ mod qwen4_admission_tests {
             .flat_map(|expert| (0..48u32).map(move |layer| layer * 512 + expert))
             .collect();
         (slabs, rank)
+    }
+
+    #[test]
+    fn expert_cache_tail_cap_bytes_size_the_planned_donor_tail() {
+        use hipfire_arch_qwen4::{
+            expert_cache_config::ExpertCacheConfig, expert_hotset::HotsetBudget,
+            expert_tier_plan::Placement,
+        };
+        // The fixture's padded expert (1000 B gate/up + 500 B down, each 256-aligned).
+        const SPAN: u64 = 1024 + 512;
+        let (slabs, rank) = decode_share_fixture();
+        let run = |cache: Option<Option<u64>>| {
+            super::qwen4_plan_hotset_placement_with_cache(
+                &slabs,
+                &rank,
+                HotsetBudget::parse(Some("8")).unwrap(),
+                128 << 20,
+                true,
+                (48, 512, false),
+                None,
+                &[],
+                cache.map(|tail_bytes_cap| ExpertCacheConfig {
+                    tail_bytes_cap,
+                    max_inflight: 64,
+                }),
+            )
+            .unwrap()
+        };
+        let (plain, plain_pin, plain_stage) = run(None);
+        // Unset: half the ranked device owner, rounded down to whole experts.
+        let (default, pin, stage) = run(Some(None));
+        let tail = default.expert_cache_tail().unwrap();
+        let half = plain.owner_bytes(Placement::Device) / 2;
+        assert_eq!((pin, stage), (plain_pin, plain_stage));
+        assert_eq!(tail.donor_bytes % SPAN, 0);
+        assert!(tail.donor_bytes <= half && tail.donor_bytes + SPAN > half);
+        // An explicit cap rounds down to whole experts.
+        let (three, _, _) = run(Some(Some(4 * SPAN - 1)));
+        assert_eq!(three.expert_cache_tail().unwrap().donors.len(), 3);
+        // Zero is a valid static-only plan: no tail and exactly the plain placement.
+        let (zero, zero_pin, zero_stage) = run(Some(Some(0)));
+        assert!(zero.expert_cache_tail().is_none());
+        assert_eq!((zero_pin, zero_stage), (plain_pin, plain_stage));
+        assert_eq!(zero.device_experts(), plain.device_experts());
+        assert_eq!(
+            zero.owner_bytes(Placement::Device),
+            plain.owner_bytes(Placement::Device)
+        );
+        assert_eq!(
+            zero.owner_bytes(Placement::HostMapped),
+            plain.owner_bytes(Placement::HostMapped)
+        );
+        // A cap above every donor byte clamps to every eligible device expert.
+        let (all, _, _) = run(Some(Some(u64::MAX)));
+        assert_eq!(
+            all.expert_cache_tail().unwrap().donors.len(),
+            plain.device_experts()
+        );
+        // The fixture's spans are not real Mq4Xts payload sizes: the catalog refuses the plan
+        // with its named error instead of attaching it.
+        let error =
+            hipfire_arch_qwen4::expert_cache_config::record_catalog_identity(default).unwrap_err();
+        assert!(error.starts_with("exact expert cache catalog: "), "{error}");
     }
 
     fn device_ids(plan: &hipfire_arch_qwen4::expert_tier_plan::ExpertTierPlan) -> Vec<usize> {
@@ -15719,6 +17575,7 @@ mod qwen4_slowlink_tests {
             expert_parallel: false,
             pipeline_band: false,
             routed_experts: true,
+            sealed_route: true,
             expert_keep: false,
             explicit_vram_layers: false,
             hotset_sidecar: false,
@@ -16200,6 +18057,108 @@ mod ep_lane_reservation_tests {
 }
 
 #[cfg(test)]
+mod qwen4_backing_tests {
+    use super::{preload_whole_host_join, qwen4_host_union};
+    use hipfire_arch_qwen4::expert_residency::{check_gtt_cap, check_host_ram};
+    use hipfire_runtime::offload::{GttBudget, PinnableHostRam};
+    use rdna_compute::uma_memory::{device_free_from, gtt_backed, DeviceMemory};
+
+    const GIB: u64 = 1 << 30;
+
+    /// `MemAvailable` only: no TTM pool to draw on.
+    fn ram(available: u64) -> PinnableHostRam {
+        PinnableHostRam {
+            mem_available: Some(available),
+            ttm_pool: 0,
+        }
+    }
+
+    #[test]
+    fn carveout_96gib_and_31gib_host_keep_disjoint_budgets() {
+        let shared = gtt_backed(96 * GIB, Some(96 * GIB));
+        assert!(!shared);
+        let device = 70 * GIB;
+        let host_only = GIB / 4;
+        let union = qwen4_host_union(host_only, device, shared).unwrap();
+        assert_eq!(union, host_only);
+        check_host_ram(union, ram(21 * GIB)).unwrap();
+        check_gtt_cap(
+            union,
+            Some(GttBudget {
+                limit_bytes: 16 * GIB,
+                used_bytes: GIB,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            device_free_from(DeviceMemory {
+                device_free: 95 * GIB,
+                device_total: 96 * GIB,
+                uma: true,
+                carveout_total: Some(96 * GIB),
+                host_available: Some(21 * GIB),
+            }),
+            Some(95 * GIB)
+        );
+        let component = serde_json::json!({
+            "host_union_upper_bound_bytes": union,
+            "device_union_upper_bound_bytes": device,
+            "device_backed_host_bytes": 0,
+            "uma_shared_backing": shared,
+        });
+        let (whole, report) = preload_whole_host_join(
+            &component,
+            shared,
+            GIB,
+            GIB / 16,
+            0,
+            GIB / 16,
+            0,
+            ram(21 * GIB),
+        )
+        .unwrap();
+        assert_eq!(whole, host_only + GIB + GIB / 8);
+        assert_eq!(report["whole_device_union_bytes"], device);
+        // Real host-only overcommit remains refused even on a carve-out APU.
+        assert!(check_host_ram(
+            qwen4_host_union(28 * GIB, device, shared).unwrap(),
+            ram(31 * GIB)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn gtt_aperture_and_unknown_backing_charge_device_memory_to_host() {
+        for carveout in [Some(4 * GIB), None] {
+            let shared = gtt_backed(96 * GIB, carveout);
+            assert!(shared);
+            let union = qwen4_host_union(GIB / 4, 70 * GIB, shared).unwrap();
+            assert_eq!(union, 70 * GIB + GIB / 4);
+            assert!(check_host_ram(union, ram(31 * GIB)).is_err());
+            assert!(check_gtt_cap(
+                union,
+                Some(GttBudget {
+                    limit_bytes: 16 * GIB,
+                    used_bytes: 0
+                })
+            )
+            .is_err());
+            assert_eq!(
+                device_free_from(DeviceMemory {
+                    device_free: 95 * GIB,
+                    device_total: 96 * GIB,
+                    uma: true,
+                    carveout_total: carveout,
+                    host_available: Some(21 * GIB),
+                }),
+                Some(21 * GIB)
+            );
+        }
+        assert!(qwen4_host_union(u64::MAX, 1, true).is_err());
+    }
+}
+
+#[cfg(test)]
 mod qwen4_ep_embed_host_tests {
     use super::{qwen4_ep_embed_host, qwen4_place_ep_embed_host};
     use hipfire_arch_qwen4::expert_residency as residency;
@@ -16286,18 +18245,19 @@ mod qwen4_ep_embed_host_tests {
             })
         };
         let mut weights = manifest();
-        let (resident, _) = residency::resident_split_ranks(&weights, bytes_of, 2).unwrap();
+        let spans = residency::EpExpertSpans::new(512, vec![256, 256]).unwrap();
+        let (resident, _) = residency::resident_split_ranks(&weights, bytes_of, &spans).unwrap();
         assert_eq!(
-            residency::host_mapped_bytes_ranks(&weights, bytes_of, 2),
+            residency::host_mapped_bytes_ranks(&weights, bytes_of, &spans),
             Ok(vec![0, 0])
         );
         assert!(qwen4_place_ep_embed_host(&mut weights, 2, "gfx1201", None));
-        let (host, _) = residency::resident_split_ranks(&weights, bytes_of, 2).unwrap();
+        let (host, _) = residency::resident_split_ranks(&weights, bytes_of, &spans).unwrap();
         assert_eq!(host, resident - EMBED);
         // Every rank pins its own copy of the table plus one pad.
         let pinned = EMBED + residency::HOST_MAPPED_PAD_BYTES;
         assert_eq!(
-            residency::host_mapped_bytes_ranks(&weights, bytes_of, 2),
+            residency::host_mapped_bytes_ranks(&weights, bytes_of, &spans),
             Ok(vec![pinned; 2])
         );
         assert_eq!(residency::host_mapped_bytes(&weights, bytes_of), Ok(pinned));
@@ -16451,20 +18411,29 @@ mod qwen4_preload_plan_tests {
         })
     }
 
+    fn pinnable(
+        mem_available: Option<u64>,
+        ttm_pool: u64,
+    ) -> hipfire_runtime::offload::PinnableHostRam {
+        hipfire_runtime::offload::PinnableHostRam {
+            mem_available,
+            ttm_pool,
+        }
+    }
+
     #[test]
     fn preload_whole_host_join_splits_pinned_and_ram_only() {
-        let headroom = hipfire_arch_qwen4::expert_residency::HOST_RAM_HEADROOM_BYTES;
+        let headroom = hipfire_runtime::offload::HOST_RAM_HEADROOM_BYTES;
         assert_eq!(headroom, 4 << 30);
         let (whole_host, report) = preload_whole_host_join(
             &join_union(100, 1000, 0, false),
             false,
-            10, // PLE resident envelope: RAM-only, never pinned demand
-            2,  // PLE staging: pinned
-            4,  // page cache: RAM-only
-            8,  // upload transient: pinned
-            16, // session cap: RAM-only
-            Some(1 << 40),
-            32, // TTM pool: observed reclaimable, never planned
+            10,                          // PLE resident envelope: RAM-only, never pinned demand
+            2,                           // PLE staging: pinned
+            4,                           // page cache: RAM-only
+            8,                           // upload transient: pinned
+            16,                          // session cap: RAM-only
+            pinnable(Some(1 << 40), 32), // TTM pool: observed reclaimable, never planned
         )
         .expect("join");
         // Pinned/GTT demand: A host union + pinned staging/upload only.
@@ -16508,8 +18477,7 @@ mod qwen4_preload_plan_tests {
             0,
             0,
             0,
-            None,
-            32,
+            pinnable(None, 32),
         )
         .expect("join with unknown capacity");
         // No zero assumed: JSON null plus a named unavailable reason.
@@ -16525,10 +18493,18 @@ mod qwen4_preload_plan_tests {
     #[test]
     fn preload_whole_host_join_rejects_missing_keys_and_backing_mismatch() {
         let good = join_union(1, 2, 0, false);
-        assert!(
-            preload_whole_host_join(&serde_json::json!({}), false, 0, 0, 0, 0, 0, None, 0).is_err()
-        );
-        assert!(preload_whole_host_join(&good, true, 0, 0, 0, 0, 0, None, 0).is_err());
+        assert!(preload_whole_host_join(
+            &serde_json::json!({}),
+            false,
+            0,
+            0,
+            0,
+            0,
+            0,
+            pinnable(None, 0)
+        )
+        .is_err());
+        assert!(preload_whole_host_join(&good, true, 0, 0, 0, 0, 0, pinnable(None, 0)).is_err());
     }
 
     #[test]
@@ -16542,8 +18518,7 @@ mod qwen4_preload_plan_tests {
             0,
             0,
             0,
-            None,
-            0
+            pinnable(None, 0)
         )
         .is_err());
         // Headroom on top of u64::MAX pinned demand overflows the admission add.
@@ -16555,8 +18530,7 @@ mod qwen4_preload_plan_tests {
             0,
             0,
             0,
-            None,
-            0
+            pinnable(None, 0)
         )
         .is_err());
         // Some(MemAvailable) near u64::MAX plus TTM pool overflows the checked
@@ -16569,8 +18543,7 @@ mod qwen4_preload_plan_tests {
             0,
             0,
             0,
-            Some(u64::MAX),
-            1
+            pinnable(Some(u64::MAX), 1)
         )
         .is_err());
     }
@@ -16652,6 +18625,7 @@ mod qwen4_preload_plan_tests {
                 forward: 0,
                 f16_shadows: 0,
                 shared_i8_shadows: 0,
+                decode_q8_copies: 0,
                 workspace: std::array::from_fn(|_| ("fixture", 0)),
                 qsa_selector: 0,
                 mtp: 0,
@@ -17250,7 +19224,7 @@ mod qwen4_ep_reserve_loader_tests {
 
     struct Mock {
         mem_available: Option<u64>,
-        gtt: Option<residency::GttBudget>,
+        gtt: Option<hipfire_runtime::offload::GttBudget>,
         emu_fails: bool,
     }
 
@@ -17355,8 +19329,10 @@ mod qwen4_ep_reserve_loader_tests {
             decoupled_reserve_no_shadows: &decoupled_no_shadows,
             planar: false,
             host: Qwen4EpReserveHost {
-                mem_available: mock.mem_available,
-                ttm_pool: 0,
+                host_ram: hipfire_runtime::offload::PinnableHostRam {
+                    mem_available: mock.mem_available,
+                    ttm_pool: 0,
+                },
                 gtt: mock.gtt,
                 host_expert_bytes: &hosts,
                 emu_check: &emu,
@@ -17680,8 +19656,10 @@ mod qwen4_ep_reserve_loader_tests {
             decoupled_reserve_no_shadows: &unreachable,
             planar: false,
             host: Qwen4EpReserveHost {
-                mem_available: Some(512 * GIB),
-                ttm_pool: 0,
+                host_ram: hipfire_runtime::offload::PinnableHostRam {
+                    mem_available: Some(512 * GIB),
+                    ttm_pool: 0,
+                },
                 gtt: None,
                 host_expert_bytes: &hosts,
                 emu_check: &emu,
@@ -17826,7 +19804,9 @@ mod qwen4_ep_reserve_loader_tests {
         // Aggregate over ranks: the allowance leaves room for ONE rank's
         // mirrors (7 layers) but not both ranks' (14 layers).
         let one_rank_only = Mock {
-            mem_available: Some(residency::HOST_RAM_HEADROOM_BYTES + host_experts + 10 * layer),
+            mem_available: Some(
+                hipfire_runtime::offload::HOST_RAM_HEADROOM_BYTES + host_experts + 10 * layer,
+            ),
             gtt: None,
             emu_fails: false,
         };
@@ -17838,7 +19818,9 @@ mod qwen4_ep_reserve_loader_tests {
         // The planner's allowance passes by the raw mirror bytes but the pads
         // of the real allocations refuse in the exact aggregate check.
         let pads_only = Mock {
-            mem_available: Some(residency::HOST_RAM_HEADROOM_BYTES + host_experts + 14 * layer),
+            mem_available: Some(
+                hipfire_runtime::offload::HOST_RAM_HEADROOM_BYTES + host_experts + 14 * layer,
+            ),
             gtt: None,
             emu_fails: false,
         };
@@ -17861,7 +19843,7 @@ mod qwen4_ep_reserve_loader_tests {
         // GTT cap: little room beside what amdgpu already holds.
         let gtt = Mock {
             mem_available: Some(512 * GIB),
-            gtt: Some(residency::GttBudget {
+            gtt: Some(hipfire_runtime::offload::GttBudget {
                 limit_bytes: 100 * GIB,
                 used_bytes: 95 * GIB,
             }),
@@ -18096,7 +20078,7 @@ mod raon_carrier_tests {
     fn spec_target_guard_refuses_a_state_that_is_not_a_raon_bundle() {
         let mut empty: Option<Box<dyn hipfire_runtime::arch_model::ArchModel>> = None;
         let error = RaonCarrier
-            .spec_target_guard(&mut empty, "raon.hfq")
+            .spec_target_guard(&mut empty)
             .err()
             .expect("an empty state is not a Raon bundle");
         assert!(error.contains("raon1_mini"), "{error}");
@@ -18218,7 +20200,8 @@ mod qwen4_ep_mtp_resident_tests {
         // Layer 0 resident, layer 1 and the head host-mapped by the placement.
         assert_eq!(qwen4_shared_apply_placement(&mut weights, 1, None), 4);
         let pinned = |weights: &[WeightEntry]| {
-            residency::host_mapped_bytes_ranks(weights, bytes_of, 2).unwrap()[0]
+            let ep2 = residency::EpExpertSpans::stride(512, 2).unwrap();
+            residency::host_mapped_bytes_ranks(weights, bytes_of, &ep2).unwrap()[0]
         };
         let with_head_host = pinned(&weights);
         // The rank load restores exactly the head's two stacks.
@@ -18249,5 +20232,1035 @@ mod qwen4_ep_mtp_resident_tests {
             qwen4_ep_mtp_resident(&weights, &bytes_of, 2, false),
             Ok(None)
         );
+    }
+}
+
+// ─── Lfm3Carrier (arch 26) ────────────────────────────────────────────
+//
+// LFM3 (LiquidAI) text backbone with optional VL / audio / omni towers,
+// detected by tensor presence (the qwen35-vl precedent: one arch_id, towers
+// opt-in). The tower state rides in the loader-local `Lfm3Bundle` (see lib.rs)
+// so `ArchModel::free_gpu` owns every side and a reload cannot leak.
+
+pub struct Lfm3Carrier;
+impl Carrier for Lfm3Carrier {
+    fn name(&self) -> &'static str {
+        "lfm3"
+    }
+    fn claims_arch_id(&self, arch_id: u32, _is_dir: bool) -> bool {
+        arch_id == hipfire_arch_lfm3::ARCH_ID
+    }
+    fn caps(&self) -> saddle_core::caps::ArchCaps {
+        saddle_core::caps::ArchCaps {
+            supports_continuous_batch: false,
+            supports_ep_batch: false,
+            dflash: None,
+            supports_mtp: false,
+            spec_excludes_adaptive: false,
+            semantic_contract_version: None,
+            has_deltanet: false,
+            // LFM3-VL / -Audio / -Omni artifacts carry their towers; tower-less
+            // text checkpoints still refuse media via the bundle checks
+            // (`has_vision_encoder()` / `has_audio_encoder()`).
+            supports_images: true,
+            // LFM3's vendor chat template keys a real `enable_thinking`
+            // boolean (`{% if enable_thinking %} thinking {% else %}
+            //  thinking`), so it honors the engine's reasoning toggle like
+            // the other Jinja-thinking families. Reporting `Unsupported` made
+            // the CLI drop `thinking`/`reasoning_effort`/`max_think_tokens`
+            // ("[WARN: INVALID CONFIG] ... dropped for unsupported contract"),
+            // leaving LFM3 always thinking and burning short caps inside its
+            // chain-of-thought.
+            reasoning_contract: saddle_core::caps::ReasoningContract::QwenJinja,
+        }
+    }
+    fn load(&self, src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedModel, String> {
+        dir_diag(&src);
+        let meta = resolve_source_meta(&src, ctx.path)?;
+
+        use hipfire_arch_lfm3 as lfm3;
+        use hipfire_arch_lfm3_audio::lfm3_audio;
+        use hipfire_arch_lfm3_omni as lfm3_omni;
+        use hipfire_arch_lfm3_vl::lfm3_vl;
+        // Optional tower state, filled by tensor presence below.
+        let mut vision_config: Option<lfm3_vl::VisionConfig> = None;
+        let mut vision_weights: Option<lfm3_vl::VisionWeights> = None;
+        let mut audio_config: Option<lfm3_audio::AudioConfig> = None;
+        let mut audio_weights: Option<lfm3_audio::AudioWeights> = None;
+        let mut depth_config: Option<lfm3_omni::DepthConfig> = None;
+        let mut depth_weights: Option<lfm3_omni::DepthWeights> = None;
+
+        let (config, weights) = match src {
+            ModelSource::Hfq(mut hfq) => {
+                let config = lfm3::config::Lfm3Config::from_hfq(&hfq)?;
+                let weights = lfm3::lfm3::Lfm3Weights::load(&mut hfq, &config, ctx.gpu)?;
+                // LFM3-VL vision tower by tensor presence (arch_id stays 26).
+                if hfq
+                    .tensor_data("model.vision_tower.patchifier.weight")
+                    .is_some()
+                {
+                    eprintln!(
+                        "lfm3: LFM3-VL vision tower detected — loading vision + projector weights"
+                    );
+                    let vc = lfm3_vl::vision_config_from_hfq(&hfq).ok_or_else(|| {
+                        "lfm3-vl: vision_config not found in HFQ metadata".to_string()
+                    })?;
+                    let vw = lfm3_vl::load_vision_weights(&hfq, &vc, ctx.gpu)
+                        .map_err(|e| format!("lfm3-vl: load_vision_weights: {e:?}"))?;
+                    vision_config = Some(vc);
+                    vision_weights = Some(vw);
+                }
+                // LFM3-Audio speech encoder by tensor presence.
+                // AUDIO-NAME-1: Audio-2B names it `encoder.downsample.*`;
+                // Omni-2B names it `model.audio_encoder.downsample.*`.
+                if hfq
+                    .tensor_data("encoder.downsample.conv_in.weight")
+                    .is_some()
+                    || hfq
+                        .tensor_data("model.audio_encoder.downsample.conv_in.weight")
+                        .is_some()
+                {
+                    eprintln!("lfm3: LFM3-Audio speech encoder detected — loading downsampler + encoder + projector weights");
+                    let ac = lfm3_audio::audio_config_from_hfq(&hfq).ok_or_else(|| {
+                        "lfm3-audio: audio_config not found in HFQ metadata".to_string()
+                    })?;
+                    let aw = lfm3_audio::load_audio_weights(&hfq, &ac, ctx.gpu)
+                        .map_err(|e| format!("lfm3-audio: load_audio_weights: {e:?}"))?;
+                    audio_config = Some(ac);
+                    audio_weights = Some(aw);
+                }
+                // LFM3-Omni depth decoder by tensor presence.
+                if hfq
+                    .tensor_data("model.depth_decoder.depth_linear.weight")
+                    .is_some()
+                {
+                    eprintln!("lfm3: LFM3-Omni depth decoder detected — loading depth decoder + codebook embedding weights");
+                    let dc = lfm3_omni::depth_config_from_hfq(&hfq).ok_or_else(|| {
+                        "lfm3-omni: depth_config not found in HFQ metadata".to_string()
+                    })?;
+                    let dw = lfm3_omni::load_depth_weights(&hfq, &dc, ctx.gpu)
+                        .map_err(|e| format!("lfm3-omni: load_depth_weights: {e:?}"))?;
+                    depth_config = Some(dc);
+                    depth_weights = Some(dw);
+                }
+                (config, weights)
+            }
+            ModelSource::Dir(source) => {
+                let config = lfm3::config_from_source(&source)
+                    .ok_or_else(|| "lfm3: failed to parse config from safetensors".to_string())?;
+                let weights = lfm3::load_weights_from_source(&source, &config, ctx.gpu)?;
+                (config, weights)
+            }
+        };
+        hipfire_runtime::maybe_screen_mmq(&weights, ctx.gpu);
+
+        let state = lfm3::lfm3::Lfm3State::new_with_max_seq(ctx.gpu, &config, ctx.max_seq)
+            .map_err(|e| format!("lfm3: Lfm3State::new_with_max_seq failed: {e}"))?;
+        let eos_tok = resolve_eos_tok(&meta.tokenizer, &["<|im_end|>", "</s>", ""]);
+        // Phase 1 is AR-only: LFM3 does not yet impl `SpecTarget`, so
+        // `build_speculator` returns None unless HIPFIRE_NGRAM_DRAFT is set.
+        let speculator =
+            crate::spec_build::build_speculator(meta.arch_id, None, None, ctx.max_seq, ctx.spec);
+        // LFM3's chat_template.jinja uses transformers' `{% generation %}` block,
+        // which minijinja cannot parse (the daemon would fall back to a bare
+        // Plain prompt and the model echoes the prompt tail). Strip the markers
+        // but keep their content; single-turn rendering is unchanged.
+        let chat_template = meta.chat_template.map(|t| {
+            let s = t
+                .replace("{%- generation -%}", "")
+                .replace("{% generation %}", "")
+                .replace("{%- endgeneration -%}", "")
+                .replace("{% endgeneration %}", "");
+            if s != t {
+                eprintln!("lfm3: stripped unsupported {{% generation %}} block from chat template");
+            }
+            s
+        });
+        Ok(LoadedModel {
+            state: Some(Box::new(crate::Lfm3Bundle {
+                config,
+                weights,
+                state,
+                eos_tok,
+                vision_config,
+                vision_weights,
+                audio_config,
+                audio_weights,
+                depth_config,
+                depth_weights,
+            })),
+            speculator,
+            ..LoadedModel::skeleton(
+                meta.arch_id,
+                meta.tokenizer,
+                ctx.max_seq,
+                ctx.max_seq,
+                ctx.path.to_string(),
+                chat_template,
+                meta.chat_template_source,
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod inkling2_spec_tests {
+    use super::*;
+    use crate::admission::SourceAdmissionOptions;
+    use std::path::{Path, PathBuf};
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-inkling2-spec-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn touch(path: &Path) {
+        std::fs::write(path, b"x").expect("touch");
+    }
+
+    fn options(f: impl FnOnce(&mut SpecLoadCfg)) -> SourceAdmissionOptions {
+        let mut spec = SpecLoadCfg::default();
+        f(&mut spec);
+        SourceAdmissionOptions {
+            spec,
+            ..SourceAdmissionOptions::default()
+        }
+    }
+
+    #[test]
+    fn spec_ask_resolves_sidecar_copy_only_and_refusals() {
+        let cfg = |mtp, dspark| SpecLoadCfg {
+            mtp,
+            dspark,
+            ..SpecLoadCfg::default()
+        };
+        let mtp = cfg(Some(true), Some(false)); // `--spec mtp`
+        let dspark = cfg(Some(false), Some(true)); // `--spec dspark`
+        let auto = cfg(None, None);
+        let off = cfg(Some(false), Some(false));
+        for copy in [false, true] {
+            // Unarmed `auto` and `off` open nothing and arm nothing, whatever is on disk.
+            for sidecar in [false, true] {
+                assert_eq!(
+                    inkling2_spec_ask(&auto, sidecar, copy, false),
+                    Inkling2SpecAsk::Off
+                );
+                assert_eq!(
+                    inkling2_spec_ask(&off, sidecar, copy, false),
+                    Inkling2SpecAsk::Off
+                );
+            }
+            // A sidecar beside the trunk is always the DSpark mechanism.
+            assert_eq!(
+                inkling2_spec_ask(&mtp, true, copy, false),
+                Inkling2SpecAsk::Dspark
+            );
+            assert_eq!(
+                inkling2_spec_ask(&dspark, true, copy, false),
+                Inkling2SpecAsk::Dspark
+            );
+            // `--spec dspark` never runs without its sidecar.
+            assert_eq!(
+                inkling2_spec_ask(&dspark, false, copy, false),
+                Inkling2SpecAsk::Missing
+            );
+        }
+        // `--spec mtp` without a sidecar: the copy-only route iff the lane is armed.
+        assert_eq!(
+            inkling2_spec_ask(&mtp, false, true, false),
+            Inkling2SpecAsk::CopyOnly
+        );
+        assert_eq!(
+            inkling2_spec_ask(&mtp, false, false, false),
+            Inkling2SpecAsk::Missing
+        );
+    }
+
+    #[test]
+    fn only_an_explicit_mtp_or_dspark_ask_requests_the_sidecar() {
+        let cfg = |mtp, dspark| SpecLoadCfg {
+            mtp,
+            dspark,
+            ..SpecLoadCfg::default()
+        };
+        assert!(inkling2_spec_requested(&cfg(Some(true), Some(false))));
+        assert!(inkling2_spec_requested(&cfg(Some(false), Some(true))));
+        assert!(inkling2_spec_requested(&cfg(Some(true), Some(true))));
+        // `auto` (None) and `off` (Some(false)) open no file.
+        assert!(!inkling2_spec_requested(&cfg(None, None)));
+        assert!(!inkling2_spec_requested(&cfg(Some(false), Some(false))));
+        assert!(!inkling2_spec_requested(&cfg(None, Some(false))));
+        assert!(!inkling2_spec_requested(&cfg(Some(false), None)));
+    }
+
+    #[test]
+    fn admission_admits_the_draft_head_and_still_refuses_every_other_spec_ask() {
+        let c = Inkling2Carrier;
+        assert!(c.admit_options(None, options(|_| {})).is_ok());
+        assert!(c
+            .admit_options(None, options(|s| s.mtp = Some(true)))
+            .is_ok());
+        assert!(c
+            .admit_options(None, options(|s| s.dspark = Some(true)))
+            .is_ok());
+        for (name, opts) in [
+            ("DFlash", options(|s| s.dflash = Some(true))),
+            ("n-gram", options(|s| s.ngram_draft = Some(true))),
+            (
+                "adaptive KV",
+                SourceAdmissionOptions {
+                    kv_adaptive: true,
+                    ..SourceAdmissionOptions::default()
+                },
+            ),
+            (
+                "EAGLE",
+                SourceAdmissionOptions {
+                    eagle_drafter: true,
+                    ..SourceAdmissionOptions::default()
+                },
+            ),
+        ] {
+            let error = c.admit_options(None, opts).expect_err(name);
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        // A draft path beside `dflash = off`, or beside a DSpark ask, is refused.
+        for opts in [
+            options(|s| s.dflash = Some(false)),
+            options(|s| s.mtp = Some(true)),
+            options(|s| s.dspark = Some(true)),
+        ] {
+            let error = c
+                .admit_options(Some("draft.hfq"), opts)
+                .expect_err("a draft beside off or the DSpark head");
+            assert!(error.contains("draft model"), "{error}");
+        }
+        // Under `auto` the wired DFlash 2 draft is admitted: the load decides per GPU.
+        assert!(c.admit_options(Some("draft.hfq"), options(|_| {})).is_ok());
+    }
+
+    #[test]
+    fn dflash_on_needs_its_draft_and_off_never_takes_one() {
+        let c = Inkling2Carrier;
+        // `speculation.dflash = on` with the draft path is admitted.
+        assert!(c
+            .admit_options(Some("draft.hfq"), options(|s| s.dflash = Some(true)))
+            .is_ok());
+        // `on` without the draft is refused, naming the setting and the draft.
+        let error = c
+            .admit_options(None, options(|s| s.dflash = Some(true)))
+            .expect_err("dflash on without a draft");
+        assert!(
+            error.contains("DFlash") && error.contains("DFlash 2 draft"),
+            "{error}"
+        );
+        // A draft path under `off` never arms the route.
+        let error = c
+            .admit_options(Some("draft.hfq"), options(|s| s.dflash = Some(false)))
+            .expect_err("a draft with dflash = off");
+        assert!(error.contains("draft model"), "{error}");
+        // The DSpark head and the DFlash 2 draft are different mechanisms.
+        for (mtp, dspark) in [(Some(true), None), (None, Some(true))] {
+            let error = c
+                .admit_options(
+                    Some("draft.hfq"),
+                    options(|s| {
+                        s.dflash = Some(true);
+                        s.mtp = mtp;
+                        s.dspark = dspark;
+                    }),
+                )
+                .expect_err("two mechanisms");
+            assert!(error.contains("different mechanisms"), "{error}");
+        }
+        // Every other ask stays refused with the draft route on.
+        let error = c
+            .admit_options(
+                Some("draft.hfq"),
+                options(|s| {
+                    s.dflash = Some(true);
+                    s.ngram_draft = Some(true);
+                }),
+            )
+            .expect_err("n-gram beside dflash");
+        assert!(error.contains("n-gram"), "{error}");
+    }
+
+    #[test]
+    fn the_dflash_ask_is_its_own_route_and_unarmed_auto_opens_nothing() {
+        let on = SpecLoadCfg {
+            dflash: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        assert!(inkling2_spec_requested(&on));
+        // A paired sidecar beside the trunk does not turn it into the DSpark route.
+        for sidecar in [false, true] {
+            for copy in [false, true] {
+                for auto_armed in [false, true] {
+                    assert_eq!(
+                        inkling2_spec_ask(&on, sidecar, copy, auto_armed),
+                        Inkling2SpecAsk::Dflash2
+                    );
+                }
+            }
+        }
+        for dflash in [None, Some(false)] {
+            let cfg = SpecLoadCfg {
+                dflash,
+                ..SpecLoadCfg::default()
+            };
+            assert!(!inkling2_spec_requested(&cfg));
+            assert_eq!(
+                inkling2_spec_ask(&cfg, true, true, false),
+                Inkling2SpecAsk::Off
+            );
+        }
+    }
+
+    #[test]
+    fn dflash_auto_arms_on_the_measured_gpus_with_a_wired_draft_only() {
+        let auto = SpecLoadCfg::default();
+        for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+            assert_eq!(
+                inkling2_dflash_auto(&auto, true, arch),
+                Inkling2DflashAuto::Arm,
+                "{arch}"
+            );
+            // A missing draft keeps AR.
+            assert_eq!(
+                inkling2_dflash_auto(&auto, false, arch),
+                Inkling2DflashAuto::NoDraft,
+                "{arch}"
+            );
+        }
+        for arch in ["gfx1200", "gfx1101", "gfx1150", "gfx1030", "gfx942"] {
+            assert_eq!(
+                inkling2_dflash_auto(&auto, true, arch),
+                Inkling2DflashAuto::Unmeasured,
+                "{arch}"
+            );
+        }
+        // Explicit asks override auto: `off` (`--spec off` lowers every mode
+        // off), `on`, and the DSpark head (`--spec mtp` / `--spec dspark`).
+        let spec_off = SpecLoadCfg {
+            dflash: Some(false),
+            mtp: Some(false),
+            dspark: Some(false),
+            ..SpecLoadCfg::default()
+        };
+        let dflash_off = SpecLoadCfg {
+            dflash: Some(false),
+            ..SpecLoadCfg::default()
+        };
+        let dflash_on = SpecLoadCfg {
+            dflash: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        let spec_mtp = SpecLoadCfg {
+            dflash: None,
+            mtp: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        let spec_dspark = SpecLoadCfg {
+            dspark: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        for (i, cfg) in [&spec_off, &dflash_off, &dflash_on, &spec_mtp, &spec_dspark]
+            .into_iter()
+            .enumerate()
+        {
+            for arch in ["gfx1201", "gfx1100", "gfx1151", "gfx1030"] {
+                assert_eq!(
+                    inkling2_dflash_auto(cfg, true, arch),
+                    Inkling2DflashAuto::NotAuto,
+                    "case {i} {arch}"
+                );
+            }
+        }
+        // Armed auto is the DFlash 2 route whatever sidecar or copy lane is
+        // present; explicit `off` and the DSpark asks never take it.
+        for sidecar in [false, true] {
+            for copy in [false, true] {
+                assert_eq!(
+                    inkling2_spec_ask(&auto, sidecar, copy, true),
+                    Inkling2SpecAsk::Dflash2
+                );
+                assert_eq!(
+                    inkling2_spec_ask(&spec_off, sidecar, copy, true),
+                    Inkling2SpecAsk::Off
+                );
+                assert_eq!(
+                    inkling2_spec_ask(&dflash_off, sidecar, copy, true),
+                    Inkling2SpecAsk::Off
+                );
+            }
+        }
+        assert_eq!(
+            inkling2_spec_ask(&spec_mtp, true, false, true),
+            Inkling2SpecAsk::Dspark
+        );
+        assert_eq!(
+            inkling2_spec_ask(&spec_dspark, true, false, true),
+            Inkling2SpecAsk::Dspark
+        );
+    }
+
+    #[test]
+    fn dflash_auto_declines_to_ar_where_explicit_on_fails() {
+        // No manifest beside the draft (and no override): the inputs refusal
+        // names the expected file; `on` fails the load with it, armed `auto`
+        // declines to plain AR with the same reason.
+        let dir = scratch_dir("auto-decline");
+        let draft = dir.join("inkling2-mini-dflash2.hfq");
+        touch(&draft);
+        let draft_str = draft.to_str().unwrap();
+        assert_eq!(inkling2_dflash2_manifest_path(Some(draft_str)), None);
+        let refusal = || inkling2_dflash2_inputs(Some(draft_str), None).unwrap_err();
+        let error = refusal();
+        assert!(
+            error.contains("inkling2-mini-dflash2.manifest.json"),
+            "{error}"
+        );
+        match inkling2_dflash2_plan(Err(refusal()), true, false) {
+            Err(failed) => assert_eq!(failed, error),
+            Ok(_) => panic!("dflash on without a manifest must fail the load"),
+        }
+        for copy in [false, true] {
+            match inkling2_dflash2_plan(Err(refusal()), false, copy) {
+                Ok(Inkling2SpecPlan::Off {
+                    declined: Some(reason),
+                }) => assert_eq!(reason, error),
+                Ok(_) => panic!("armed auto must decline, not attach"),
+                Err(failed) => panic!("armed auto must not fail the load: {failed}"),
+            }
+        }
+        // With the manifest beside the draft the inputs resolve to it.
+        let manifest = dir.join("inkling2-mini-dflash2.manifest.json");
+        touch(&manifest);
+        assert_eq!(
+            inkling2_dflash2_manifest_path(Some(draft_str)).as_deref(),
+            manifest.to_str()
+        );
+        assert_eq!(inkling2_dflash2_manifest_path(None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_dflash2_route_names_the_missing_draft_or_manifest() {
+        let error = inkling2_dflash2_inputs(None, Some("manifest.json")).unwrap_err();
+        assert!(error.contains("DFlash 2 draft"), "{error}");
+        let error = inkling2_dflash2_inputs(Some("draft.hfq"), None).unwrap_err();
+        assert!(error.contains(INKLING2_DFLASH2_MANIFEST_VAR), "{error}");
+        assert_eq!(
+            inkling2_dflash2_inputs(Some("draft.hfq"), Some("manifest.json")),
+            Ok(("draft.hfq", "manifest.json"))
+        );
+    }
+
+    #[test]
+    fn the_producer_declares_no_measured_ar_floor() {
+        assert!(!Inkling2Carrier.mtp_measured_ar_floor());
+    }
+
+    #[test]
+    fn sidecar_is_stem_dspark_ext_beside_the_trunk() {
+        let dir = scratch_dir("beside");
+        let trunk = dir.join("inkling2-mini-xts-c.hfq");
+        touch(&trunk);
+        // Missing: the error names the one expected path.
+        let error = inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).unwrap_err();
+        assert!(
+            error.contains("inkling2-mini-xts-c-dspark.hfq"),
+            "the expected sidecar name is in the refusal: {error}"
+        );
+        assert!(error.contains("turn speculation off"), "{error}");
+        // Renamed sidecars are not the pair.
+        for renamed in [
+            "inkling2-mini-xts-c.dspark.hfq",
+            "inkling2-mini-xts-c-dspark",
+            "inkling2-mini-xts-b-dspark.hfq",
+            "dspark-inkling2-mini-xts-c.hfq",
+            "inkling2-mini-xts-c.mtp",
+        ] {
+            touch(&dir.join(renamed));
+            assert!(
+                inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).is_err(),
+                "{renamed} must not resolve as the sidecar"
+            );
+        }
+        let sidecar = dir.join("inkling2-mini-xts-c-dspark.hfq");
+        touch(&sidecar);
+        assert_eq!(
+            inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).unwrap(),
+            sidecar
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_trunk_finds_the_sidecar_beside_its_target() {
+        let dir = scratch_dir("link");
+        let real = dir.join("real");
+        let models = dir.join("models");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        touch(&real.join("inkling2-mini-xts-c.hfq"));
+        touch(&real.join("inkling2-mini-xts-c-dspark.hfq"));
+        let link = models.join("inkling2-mini-xts-c.hfq");
+        std::os::unix::fs::symlink(real.join("inkling2-mini-xts-c.hfq"), &link).unwrap();
+        let found = inkling2_dspark_sidecar_path(link.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(found).unwrap(),
+            std::fs::canonicalize(real.join("inkling2-mini-xts-c-dspark.hfq")).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_trunk_resolves_its_hfq_named_sidecar() {
+        let dir = scratch_dir("registry");
+        let trunk = dir.join("inkling2-mini.mq4-xts");
+        touch(&trunk);
+        assert!(inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).is_err());
+        let sidecar = dir.join("inkling2-mini-dspark.hfq");
+        touch(&sidecar);
+        assert_eq!(
+            inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).unwrap(),
+            sidecar
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn off_and_auto_summaries_say_why_no_file_was_opened() {
+        let off = inkling2_spec_off_note(
+            &SpecLoadCfg {
+                mtp: Some(false),
+                dspark: Some(false),
+                dflash: Some(false),
+                ..SpecLoadCfg::default()
+            },
+            Inkling2DflashAuto::NotAuto,
+            "gfx1201",
+            None,
+        );
+        assert!(off.contains("speculation=off"), "{off}");
+        let no_draft = inkling2_spec_off_note(
+            &SpecLoadCfg::default(),
+            Inkling2DflashAuto::NoDraft,
+            "gfx1201",
+            None,
+        );
+        assert!(
+            no_draft.contains("hipfire pull inkling2:mini"),
+            "{no_draft}"
+        );
+        let unmeasured = inkling2_spec_off_note(
+            &SpecLoadCfg::default(),
+            Inkling2DflashAuto::Unmeasured,
+            "gfx1030",
+            None,
+        );
+        assert!(unmeasured.contains("gfx1030"), "{unmeasured}");
+        let declined = inkling2_spec_off_note(
+            &SpecLoadCfg::default(),
+            Inkling2DflashAuto::Arm,
+            "gfx1100",
+            Some("identity mismatch"),
+        );
+        assert!(declined.contains("identity mismatch"), "{declined}");
+        let mtp_auto = inkling2_spec_off_note(
+            &SpecLoadCfg {
+                dflash: Some(false),
+                mtp: None,
+                ..SpecLoadCfg::default()
+            },
+            Inkling2DflashAuto::NotAuto,
+            "gfx1201",
+            None,
+        );
+        assert!(mtp_auto.contains("off"), "{mtp_auto}");
+    }
+}
+
+/// The residency-first chunk choice on the 35B-A3B model's own census: a 24 GiB card (24,560 MiB
+/// total, 24,376 MiB free after the HIP context) at the default 32K context on a narrow host
+/// link, where the 8192-row request charges a 6195 MiB forward.
+#[cfg(test)]
+mod qwen4_residency_first_tests {
+    use super::*;
+    use hipfire_arch_qwen4::expert_residency as residency;
+    use hipfire_arch_qwen4::gpu_forward::{qwen4_forward_device_bytes, Qwen4ForwardScratchMode};
+
+    const MIB: u64 = 1 << 20;
+    const FREE: u64 = 24_376 * MIB;
+    const NON_EXPERT: u64 = 3_260 * MIB;
+    const LAYER_EXPERTS: u64 = 408 * MIB;
+    const TRUNK_LAYERS: usize = 40;
+    /// The 40 trunk layers plus the MTP head's: 16,728 MiB of routed experts.
+    const ROUTED: u64 = 41 * LAYER_EXPERTS;
+    const REQUESTED: usize = 8192;
+    const SEALED: residency::ResidencyFirstPolicy = residency::ResidencyFirstPolicy::ALL_OR_NOTHING;
+    const A3B: residency::ResidencyFirstPolicy = residency::ResidencyFirstPolicy::LAYERS_FIRST;
+
+    fn config() -> hipfire_arch_qwen4::Qwen4Config {
+        hipfire_arch_qwen4::Qwen4Config::from_nested_json(include_str!(
+            "../../hipfire-arch-qwen4/tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .expect("35B fixture admits")
+    }
+
+    /// The chunk-independent census terms of the load (QSA context 460, request state 173,
+    /// F16 weight shadows 644, QSA selector 80, HIP runtime 704 MiB) with the forward scratch
+    /// and kernel workspace of `rows` from their owning queries; native MTP off.
+    fn census_at(rows: usize) -> Result<Qwen4PlacementCensus, String> {
+        let config = config();
+        let dims = rdna_compute::scratch::Qwen4PrefillWorkspaceDims {
+            hidden_size: config.hidden_size,
+            moe_intermediate_size: config.moe_intermediate_size,
+            num_experts: config.num_experts,
+            top_k: config.num_experts_per_tok,
+            hc_count: config.hc_count,
+            hc_lowrank: config.hc_lowrank,
+            gdn_format: None,
+            routed_i4: true,
+            include_short_tails: true,
+        };
+        let census = residency::ReserveCensus {
+            qsa_context: 460 * MIB,
+            state: 173 * MIB,
+            forward: qwen4_forward_device_bytes(&config, rows, Qwen4ForwardScratchMode::Full)
+                .ok_or("forward bytes overflow")?,
+            f16_shadows: 644 * MIB,
+            shared_i8_shadows: 0,
+            decode_q8_copies: 0,
+            workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(rows, &dims)
+                .ok_or("workspace bytes overflow")?,
+            qsa_selector: 80 * MIB,
+            mtp: 0,
+            gather: 0,
+            runtime: 704 * MIB,
+        };
+        Ok((
+            NON_EXPERT,
+            LAYER_EXPERTS,
+            residency::AutoReserve::new(None, census)?,
+            None,
+            None,
+        ))
+    }
+
+    fn inputs(free: u64) -> Qwen4SharedPlacementInputs {
+        Qwen4SharedPlacementInputs {
+            stage_enabled: true,
+            num_hidden_layers: TRUNK_LAYERS,
+            num_experts: 256,
+            moe_layers: TRUNK_LAYERS + 1,
+            recipe_is_slab: false,
+            use_ranges: false,
+            slab_stage: false,
+            borrowed_donors: true,
+            whole_first: hipfire_arch_qwen4::expert_hotset::WholeFirstDecision::Inactive,
+            explicit: None,
+            expert_keep: false,
+            non_expert: 0,
+            layer_experts: 0,
+            reserve_base: 0,
+            free_bytes: free,
+        }
+    }
+
+    /// Layers the incumbent `auto` placement keeps at `rows` (the request's own census).
+    fn auto_layers(free: u64, rows: usize) -> usize {
+        let (non_expert, layer_experts, reserve, ..) = census_at(rows).unwrap();
+        let base = Qwen4SharedPlacementInputs {
+            non_expert,
+            layer_experts,
+            reserve_base: reserve.placement_bytes(false),
+            ..inputs(free)
+        };
+        let charges = qwen4_shared_charges(layer_experts, true, false, 0).unwrap();
+        qwen4_shared_auto_whole_layers(&base, &charges).unwrap().0
+    }
+
+    #[test]
+    fn the_census_reproduces_the_logged_forward_reserve_and_the_incumbent_placement() {
+        let (.., reserve, _, _) = census_at(REQUESTED).unwrap();
+        assert_eq!(reserve.census.forward / MIB, 6195);
+        // 2061 MiB of fixed terms + 6195.7 MiB forward + 188 MiB kernel workspace.
+        assert_eq!(reserve.bytes() / MIB, 8444);
+        // The request keeps only 29 layers (the 512 MiB margin on top of that reserve): the
+        // placement the residency-first rung must not make worse.
+        assert_eq!(auto_layers(FREE, REQUESTED), 29);
+        assert!(
+            !qwen4_places_every_layer(&inputs(FREE), ROUTED, &census_at(REQUESTED).unwrap())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_24_gib_card_at_32k_takes_the_2048_rung_and_places_every_layer() {
+        let mut asked = Vec::new();
+        let (rows, census, _) =
+            qwen4_residency_first(REQUESTED, &inputs(FREE), ROUTED, SEALED, |rows| {
+                asked.push(rows);
+                census_at(rows)
+            })
+            .unwrap()
+            .expect("a smaller rung places every layer");
+        // The request, then 4096 (does not fit), then 2048.
+        assert_eq!(asked, [8192, 4096, 2048]);
+        assert_eq!(rows, 2048);
+        // 2061 MiB fixed + 1628 MiB forward + 47 MiB workspace + 512 MiB margin = 4249 MiB; the
+        // 40 trunk layers (16,320 MiB) and the 3260 MiB trunk leave 4796 MiB.
+        let (non_expert, layer_experts, reserve, ..) = census;
+        assert_eq!(reserve.census.forward / MIB, 1628);
+        assert_eq!(reserve.bytes() / MIB, 3737);
+        let charged = (reserve.bytes() + 512 * MIB) / MIB;
+        assert_eq!(charged, 4249);
+        let left = FREE / MIB - non_expert / MIB - TRUNK_LAYERS as u64 * (layer_experts / MIB);
+        assert_eq!(left, 4796);
+        assert!(charged <= left);
+        // The census the load then places from keeps every layer, whichever way the
+        // placement reads it: fully resident (the MTP head's 408 MiB too) ...
+        let fit = residency::resident_fit(
+            FREE - qwen4_expert_table_bytes(false, (TRUNK_LAYERS, 256, false)).unwrap(),
+            non_expert,
+            ROUTED,
+            layer_experts,
+            reserve.bytes(),
+        )
+        .unwrap();
+        assert!(fit.fits);
+        // ... and the whole-layer count covers all 40 trunk layers.
+        assert_eq!(auto_layers(FREE, rows), TRUNK_LAYERS);
+    }
+
+    #[test]
+    fn a_card_with_room_for_the_4096_rung_keeps_the_largest_rung_that_fits() {
+        // 40 trunk layers + trunk + the 4096 census (5307 MiB) + margin (5819 MiB), 1 MiB over.
+        let free = (NON_EXPERT + 40 * LAYER_EXPERTS) / MIB * MIB + 5_819 * MIB + MIB;
+        let (rows, ..) = qwen4_residency_first(REQUESTED, &inputs(free), ROUTED, SEALED, census_at)
+            .unwrap()
+            .expect("4096 places every layer");
+        assert_eq!(rows, 4096);
+    }
+
+    #[test]
+    fn when_no_rung_places_every_layer_the_request_and_its_placement_stay() {
+        // 20,000 MiB: the 2048 rung needs 3260 + 16,320 + 4249 = 23,829 MiB.
+        let free = 20_000 * MIB;
+        let mut asked = Vec::new();
+        let picked = qwen4_residency_first(REQUESTED, &inputs(free), ROUTED, SEALED, |rows| {
+            asked.push(rows);
+            census_at(rows)
+        })
+        .unwrap();
+        assert!(picked.is_none());
+        assert_eq!(asked, [8192, 4096, 2048]);
+        // The incumbent placement is whatever it was at the request.
+        assert_eq!(auto_layers(free, REQUESTED), 19);
+    }
+
+    #[test]
+    fn a_request_that_already_places_every_layer_is_unchanged() {
+        // A 48 GiB card holds the request's own census.
+        let free = 49_152 * MIB;
+        let mut asked = Vec::new();
+        let picked = qwen4_residency_first(REQUESTED, &inputs(free), ROUTED, SEALED, |rows| {
+            asked.push(rows);
+            census_at(rows)
+        })
+        .unwrap();
+        assert!(picked.is_none());
+        assert_eq!(asked, [8192]);
+    }
+
+    #[test]
+    fn a_default_chunk_at_the_floor_never_reads_a_census() {
+        for requested in [2048, 1536] {
+            let picked = qwen4_residency_first(requested, &inputs(FREE), ROUTED, SEALED, |_| {
+                panic!("no rung below the floor")
+            })
+            .unwrap();
+            assert!(picked.is_none());
+        }
+        for requested in [1024, 768] {
+            let picked = qwen4_residency_first(requested, &inputs(FREE), ROUTED, A3B, |_| {
+                panic!("no rung below the layers-first floor")
+            })
+            .unwrap();
+            assert!(picked.is_none());
+        }
+    }
+
+    /// The 35B-A3B at a 131,104-token context on the same 24 GiB card, with the terms of the
+    /// typed-chunk loads that logged their placement (24,522 MiB free, 2,912 MiB of trunk
+    /// weights, QSA context 1,840 MiB; the other census terms are `census_at`'s). `census_at`
+    /// approximates the loads' own census to a few MiB, so the free memory here is the value (62
+    /// MiB under the logged one) at which every rung keeps the logged layer count: the logged
+    /// 24,522 MiB keeps 40 layers at 1536 rows in this fixture, the loads kept 39.
+    const FREE_LONG: u64 = 24_460 * MIB;
+    const NON_EXPERT_LONG: u64 = 2_912 * MIB;
+
+    fn census_long(rows: usize, qsa_context: u64) -> Result<Qwen4PlacementCensus, String> {
+        let (_, layer_experts, reserve, mtp, gather) = census_at(rows)?;
+        let mut census = reserve.census;
+        census.qsa_context = qsa_context;
+        Ok((
+            NON_EXPERT_LONG,
+            layer_experts,
+            residency::AutoReserve::new(None, census)?,
+            mtp,
+            gather,
+        ))
+    }
+
+    fn layers_long(rows: usize, qsa_context: u64) -> usize {
+        qwen4_resident_trunk_layers(
+            &inputs(FREE_LONG),
+            ROUTED,
+            &census_long(rows, qsa_context).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// The trunk layers each chunk rung keeps at the 131K context are the ones the loads logged
+    /// (`layers 0..N in VRAM`): 27 at the 8192-row request, 35 at 4096, 39 at 2048 and 1536,
+    /// every layer at 1024.
+    #[test]
+    fn the_131k_context_census_keeps_the_logged_layers_and_all_of_them_only_at_1024_rows() {
+        let layers = |rows| layers_long(rows, 1_840 * MIB);
+        assert_eq!(
+            [8192, 4096, 2048, 1536, 1024].map(layers),
+            [27, 35, 39, 39, 40]
+        );
+    }
+
+    #[test]
+    fn layers_first_takes_the_1024_rung_at_131k_where_the_sealed_policy_keeps_the_request() {
+        let census = |rows| census_long(rows, 1_840 * MIB);
+        let mut asked = Vec::new();
+        let (rows, picked, layers) =
+            qwen4_residency_first(REQUESTED, &inputs(FREE_LONG), ROUTED, A3B, |rows| {
+                asked.push(rows);
+                census(rows)
+            })
+            .unwrap()
+            .expect("1024 rows places every layer");
+        assert_eq!((rows, layers), (1024, TRUNK_LAYERS));
+        assert_eq!(asked, [8192, 4096, 2048, 1536, 1024]);
+        // The census handed back is the rung's own.
+        let (.., reserve, _, _) = picked;
+        assert_eq!(
+            reserve.census.forward,
+            census(1024).unwrap().2.census.forward
+        );
+        assert_eq!(reserve.census.qsa_context, 1_840 * MIB);
+        assert!(
+            qwen4_residency_first(REQUESTED, &inputs(FREE_LONG), ROUTED, SEALED, census)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A context no rung holds every layer for (QSA context 3,680 MiB, a 262K-token load): the
+    /// layers-first policy still takes the rung that keeps the most layers, the sealed policy
+    /// keeps the request and its placement.
+    #[test]
+    fn layers_first_takes_the_rung_keeping_the_most_layers_when_none_keeps_them_all() {
+        let long = 3_680 * MIB;
+        let layers = |rows| layers_long(rows, long);
+        let request = layers(REQUESTED);
+        let rungs = [4096, 2048, 1536, 1024];
+        assert!(
+            rungs.iter().all(|&rows| layers(rows) < TRUNK_LAYERS),
+            "no rung may hold every layer"
+        );
+        let most = rungs.iter().map(|&rows| layers(rows)).max().unwrap();
+        assert!(most > request, "{most} vs {request}");
+        let (rows, _, kept) =
+            qwen4_residency_first(REQUESTED, &inputs(FREE_LONG), ROUTED, A3B, |rows| {
+                census_long(rows, long)
+            })
+            .unwrap()
+            .expect("a smaller rung keeps more layers");
+        assert_eq!(kept, most);
+        assert_eq!(layers(rows), most);
+        // The larger rung wins a tie.
+        assert!(rungs
+            .iter()
+            .filter(|&&other| layers(other) == most)
+            .all(|&other| other <= rows));
+        assert!(
+            qwen4_residency_first(REQUESTED, &inputs(FREE_LONG), ROUTED, SEALED, |rows| {
+                census_long(rows, long)
+            })
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    /// The placement decision of the load for `census` on the 24 GiB card: the same
+    /// `qwen4_decide_placement` call the loader makes, its auto inputs from
+    /// `qwen4_auto_inputs` over the census the load settled on.
+    fn decide(census: Qwen4PlacementCensus) -> Qwen4DecidedPlacement {
+        qwen4_decide_placement(
+            Qwen4PlacementPolicy {
+                band: false,
+                hotset: false,
+                admitted_s1: None,
+                ep_agreed: None,
+                use_ranges: false,
+                explicit: None,
+                slowlink_bytes: 0,
+                table_geometry: (TRUNK_LAYERS, 256, false),
+            },
+            || Ok(ROUTED),
+            || qwen4_auto_inputs(FREE, Some(census)),
+            || false,
+        )
+        .unwrap()
+    }
+
+    /// The placement that decides `layers 0..N in VRAM` reads the rung's census, not the
+    /// request's: its forward term is the rung's 1628 MiB and it keeps every expert resident,
+    /// where the request's census (6195 MiB forward) leaves the 29-layer placement.
+    #[test]
+    fn the_placement_decision_reads_the_census_of_the_chosen_rung() {
+        let (rows, rung_census, _) =
+            qwen4_residency_first(REQUESTED, &inputs(FREE), ROUTED, SEALED, census_at)
+                .unwrap()
+                .expect("a smaller rung places every layer");
+        assert_eq!(rows, 2048);
+
+        let chosen = decide(rung_census);
+        let (.., reserve, _, _) = chosen.measured.expect("the auto inputs were read");
+        assert_eq!(reserve.census.forward / MIB, 1628);
+        assert_eq!(chosen.reserve.unwrap() / MIB, 3737 + 512);
+        // Fully resident: no whole-layer placement is applied at all.
+        assert_eq!(chosen.policy, None);
+
+        let requested = decide(census_at(REQUESTED).unwrap());
+        let (.., reserve, _, _) = requested.measured.expect("the auto inputs were read");
+        assert_eq!(reserve.census.forward / MIB, 6195);
+        assert_eq!(requested.policy, Some(residency::ExpertVramLayers::Auto));
+        assert_eq!(auto_layers(FREE, REQUESTED), 29);
+    }
+
+    #[test]
+    fn the_auto_inputs_are_the_census_they_are_given() {
+        let census = census_at(2048).unwrap();
+        let observed = qwen4_auto_inputs(FREE, Some(census)).unwrap();
+        assert_eq!(observed.0, FREE);
+        assert_eq!(observed.2, LAYER_EXPERTS);
+        assert_eq!(observed.3.census.forward, census.2.census.forward);
+        assert!(qwen4_auto_inputs(FREE, None).is_err());
     }
 }

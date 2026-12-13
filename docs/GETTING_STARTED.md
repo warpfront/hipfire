@@ -116,7 +116,7 @@ tag's exact commit by `scripts/build-kernel-pack.sh` (hipcc, no GPU):
 
 | Release asset | Contents |
 |---|---|
-| `hipfire-kernels-<tag>-<arch>.tar.gz` | `manifest.json` and `<arch>/` with every registry module's `.hsaco`, `.hash` and `.index.json` |
+| `hipfire-kernels-<tag>-<arch>.tar.gz` | `manifest.json` and `<arch>/` with every registry module's `.hsaco`, `.hash`, `.index.json` and `.radiowave.json` (Radiowave certification; the retained-PM4 VMEM acquires need it) |
 | `hipfire-kernels-<tag>-<arch>.tar.gz.sha256` | `sha256sum` line for the tarball |
 | `hipfire-kernels-<tag>-<arch>.manifest.json` | copy of the manifest: commit, ROCm and HIP version, compiler identity, code-object version, admitted ROCm range |
 
@@ -205,6 +205,16 @@ The script compiles `git archive` of the tag's commit with a fresh `HOME` and
 no `HIPFIRE_*` feature overrides, verifies every index against that toolchain,
 and writes byte-reproducible tarballs. `--rocm-min X.Y --rocm-max-exclusive X.Y`
 declares a range other than the default; it must contain the build's ROCm.
+
+Release Rust toolchain: the binary archives (`scripts/build-binary-archive.sh`,
+used by the release workflow and the promotion lane) and the release container
+build with the rustc named in `scripts/release-toolchain.txt`, not `stable`;
+day-to-day builds are unaffected. Each archive's `manifest.json` (also attached
+as `<archive>.manifest.json`) records that rustc's version and commit hash, so
+a release can be checked against the lane archive that gated it. To bump it,
+change that one line in its own commit and land it through the promotion lane
+(the lane host needs `rustup toolchain install <version> --profile minimal`
+first; the script refuses a missing toolchain).
 
 ### Windows — status
 
@@ -596,8 +606,8 @@ Defaults that matter on day one (from the native schema; full table in [CONFIG.m
 | `temperature` | `0.3` | Stored global default only for run/serve send (see above); Chat session seed |
 | `max_tokens` | `4096` | Per-request generation cap for `run` / API fallback |
 | `kv_cache` | `auto` | Resolves via a registry non-q8 `default_kv_mode`, else the architecture default: Qwen native `fp8` on eligible exact gfx1201, `q8` on gfx1100 / gfx1151 and elsewhere. `fwht3` is an optional headroom mode |
-| `dflash_mode` | **`off`** (schema) | DFlash is opt-in; pulling a draft does not enable it. Exception: Qwen3.8-27B tiers with a registry-declared draft (`qwen3.8:27b`, `-mq3*`, `-mq4*`, and `-mq5*` on a card with at least 28 GiB of VRAM) resolve `auto` through the registry layer, so the pulled draft is used there; if the draft file is absent the load keeps MTP `auto` (AR for this Qwen35 producer: it declares no measured AR floor, so only `--spec mtp` arms its head). `hipfire config set dflash_mode off` is the kill switch ([CONFIG.md](CONFIG.md#qwen38-27b-paired-dflash-default)). |
-| `speculation` | `auto` | Mechanism selector; DFlash stays off when `dflash_mode=off`. Native **MTP** under `auto` arms only a producer that declares a measured AR floor (today only Flash-Next / Qwen4); Qwen3.5-class and DeepSeek V4 heads stay AR until `--spec mtp` opts in. An eligible **DSpark** sidecar may still activate under `auto`. Use `speculation=off` to force plain AR. |
+| `dflash_mode` | **`off`** (schema) | DFlash is opt-in; pulling a draft does not enable it. Exception: Qwen3.8-27B tiers with a registry-declared draft (`qwen3.8:27b`, `-mq4*`, `-mq3*` on a card with at least 18 GiB of VRAM, and `-mq5*` on a card with at least 28 GiB) resolve `auto` through the registry layer, so the pulled draft is used there; if the draft file is absent the load keeps MTP `auto`, which arms the 27B head when the load passes the context check in [`mtp_mode`](CONFIG.md#speculative-decode) and runs AR otherwise. `hipfire config set dflash_mode off` is the kill switch ([CONFIG.md](CONFIG.md#qwen38-27b-paired-dflash-default)). |
+| `speculation` | `auto` | Mechanism selector; DFlash stays off when `dflash_mode=off`. Native **MTP** under `auto` arms a producer that declares a measured AR floor (Flash-Next / Qwen4) and a dense Qwen3.5-class load (for example the Qwen3.8-27B tiers) on gfx1100 / gfx1201 when keeping the head costs at most 5 % of the context, leaves at least 131,072 tokens, or fits an authored `max_seq` unchanged; Qwen3.5 MoE and DeepSeek V4 heads stay AR until `--spec mtp` opts in. An eligible **DSpark** sidecar may still activate under `auto`. Use `speculation=off` to force plain AR. |
 | `thinking` | `on` | Reasoning models may emit `<think>`; display strip is CLI/API-side |
 | `host` / `port` | `127.0.0.1` / `11435` | Serve bind (no TLS; key optional, recommended off loopback) |
 
@@ -678,7 +688,7 @@ These behaviors shipped in 0.4.2 and are in every later release.
 | HIP / `/dev/kfd` / arch errors | `hipfire diag`; match ROCm/HIP version to arch (above) |
 | Model not found | `hipfire list` / `hipfire list -r`; `hipfire pull <tag>` |
 | Port in use / stale serve | `hipfire ps`; `hipfire stop --force`; check `~/.hipfire/serve.pid` and (detached only) `serve.log` |
-| Draft pulled but no speedup | Expected for most models: the schema `dflash_mode` default is **off** (Qwen3.8-27B paired tiers resolve `auto` from the registry; check `hipfire config <tag>` and that the draft file is present; with the draft absent the load runs AR, because native MTP `auto` arms only Flash-Next, and `--spec mtp` is the opt-in for the 27B MTP head) |
+| Draft pulled but no speedup | Expected for most models: the schema `dflash_mode` default is **off** (Qwen3.8-27B paired tiers resolve `auto` from the registry; check `hipfire config <tag>` and that the draft file is present; with the draft absent, MTP `auto` arms the 27B head only when the load logs `mtp auto: attach`, and a `mtp auto: decline reason=…` load runs AR, where `--spec mtp` forces the head) |
 | Truncated answers, or empty `content` from an OpenAI client, on thinking models | `max_tokens` covers the `<think>` span too: raise `max_tokens` / `thinking_budget`, or send `"chat_template_kwargs": {"enable_thinking": false}` (see [SERVE.md](SERVE.md)); [MODELS.md](MODELS.md) thinking section |
 
 ```bash

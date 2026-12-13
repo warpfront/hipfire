@@ -1,0 +1,3 @@
+### Changes
+
+- **Faster 3-bit gate/up decode on Inkling-2-Mini 3-bit-GU artifacts.** The native 3-bit (`qt49`) routed-expert gate/up weights are re-laid at load time into a 2-bit plane plus a 1-bit plane per 128-weight half (same 104 bytes per 256 weights, same artifact on disk, nothing to re-convert), so the one-row decode kernel loads contiguous 64-bit words and rebuilds each nibble dword in about four ALU ops instead of a bit-by-bit spread. The grouped prefill kernels (including the gfx1201 X-in-LDS twin) read the same planes. Results stay bit-identical to the 4-bit emulation of the same weights; the load adds a host-side repack of each gate/up tensor.

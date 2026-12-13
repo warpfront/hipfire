@@ -131,6 +131,46 @@ pub fn q8_flash_tile_size(
     q8_flash_reduce_safe_tile_size(preferred, head_dim, max_seq)
 }
 
+/// The `max_seq` band of the Q8 decode attention selectors: the flash tile
+/// [`q8_flash_tile_size`] resolves for this load (gfx1100: tile32 at
+/// `max_seq <= 8192`, which binds the plain `attention_flash_q8_0_tile`;
+/// tile128 above, which admits the GQA tile) and whether the tile count passes
+/// the gfx1100 GQA reduce's LDS bound. Two loads in one band dispatch the same
+/// decode attention kernels. A walked route plan seals only a load whose band
+/// one of its walked contexts shares (`kernel_registry`).
+pub fn q8_decode_attn_band(
+    arch: &str,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_seq: usize,
+) -> String {
+    let tile = q8_flash_tile_size(arch, n_heads, n_kv_heads, head_dim, max_seq);
+    q8_decode_attn_band_of(tile, max_seq)
+}
+
+/// [`q8_decode_attn_band`] at the product tile, without the developer
+/// `HIPFIRE_Q8_FLASH_TILE` override: the band a route walk at `max_seq` ran.
+pub fn q8_decode_attn_walked_band(
+    arch: &str,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_seq: usize,
+) -> String {
+    let tile = q8_flash_reduce_safe_tile_size(
+        q8_flash_default_tile_size(arch, n_heads, n_kv_heads, head_dim, max_seq),
+        head_dim,
+        max_seq,
+    );
+    q8_decode_attn_band_of(tile, max_seq)
+}
+
+fn q8_decode_attn_band_of(tile: usize, max_seq: usize) -> String {
+    let wide = max_seq.div_ceil(tile) > Q8_DECODE_GQA_REDUCE_MAX_TILES;
+    format!("tile{tile}{}", if wide { "-wide" } else { "" })
+}
+
 /// Dynamic LDS of the gfx1201 Q-resident v2 attention bodies: two KT48
 /// buffers (K8 12 KiB + V8 12 KiB + f32 K/V scales 2 x 192 B each) and the
 /// 8-byte position-bounds pair at 49,920 (`attention_q8_0_fa2_gqa.gfx1201.hip`).
@@ -582,8 +622,8 @@ fn fp8_decode_gqa_pair_for_heads(
 }
 
 /// gfx1201 fp8 decode attention through the GQA-shared tile and the
-/// head-dim-split reduce (default on; `HIPFIRE_FP8_DECODE_ATTN_GQA=0` restores
-/// `attention_flash_fp8_e4m3_tile` + `attention_flash_q8_0_reduce`). Both
+/// head-dim-split reduce. The reference pair is
+/// `attention_flash_fp8_e4m3_tile` + `attention_flash_q8_0_reduce`. Both
 /// pairs write byte-identical partials and output. The tile's geometry is
 /// compile-time: head_dim 256, tile 128, and either GQA group 6 (any kv head
 /// count: H2 decode, H24/KV4) or, exactly, H16/KV2 at GQA group 8 (A3B).
@@ -595,12 +635,7 @@ fn fp8_decode_attn_gqa_pair(
     head_dim: usize,
     tile_size: usize,
 ) -> Option<&'static DecodeGqaPair> {
-    if !(gpu.arch_caps.is_gfx1201()
-        && head_dim == 256
-        && n_kv_heads > 0
-        && tile_size == 128
-        && hipfire_config::developer_bool("HIPFIRE_FP8_DECODE_ATTN_GQA", true))
-    {
+    if !(gpu.arch_caps.is_gfx1201() && head_dim == 256 && n_kv_heads > 0 && tile_size == 128) {
         return None;
     }
     fp8_decode_gqa_pair_for_heads(n_heads, n_kv_heads)
@@ -628,8 +663,8 @@ fn fp8_decode_attn_gqa_vmm_route(
 }
 
 /// gfx1151 Q8_0 decode attention through the GQA-shared tile and the
-/// head-dim-split reduce (default on; `HIPFIRE_GFX1151_Q8_DECODE_ATTN_GQA=0`
-/// restores `attention_flash_q8_0_tile` + `attention_flash_q8_0_reduce`). Both
+/// head-dim-split reduce. The reference pair is
+/// `attention_flash_q8_0_tile` + `attention_flash_q8_0_reduce`. Both
 /// pairs write byte-identical partials and output. The tile's geometry is
 /// compile-time: head_dim 256, GQA group 6, tile 128, full causal (H2 decode).
 fn q8_decode_attn_gqa_gfx1151_admitted(
@@ -646,7 +681,6 @@ fn q8_decode_attn_gqa_gfx1151_admitted(
         && n_kv_heads > 0
         && n_heads == 6 * n_kv_heads
         && tile_size == 128
-        && hipfire_config::developer_bool("HIPFIRE_GFX1151_Q8_DECODE_ATTN_GQA", true)
 }
 
 /// gfx1151 Q8_0 decode attention for the Gemma 4 26B-A4B shapes through a
@@ -656,7 +690,6 @@ fn q8_decode_attn_gqa_gfx1151_admitted(
 /// paired with `attention_flash_q8_0_reduce_skip`; not bit-identical
 /// (different summation order). Reached only through the Gemma 4 decode entry
 /// point ([`Gpu::attention_flash_q8_0_windowed_gemma`]).
-/// `HIPFIRE_GFX1151_Q8_DECODE_ATTN_GQA_GEMMA=0` restores the swa tile.
 fn q8_decode_attn_gqa_gemma_gfx1151(
     gpu: &Gpu,
     n_heads: usize,
@@ -664,11 +697,7 @@ fn q8_decode_attn_gqa_gemma_gfx1151(
     head_dim: usize,
     tile_size: usize,
 ) -> Option<&'static str> {
-    if !gpu.arch_caps.is_gfx1151()
-        || tile_size != 128
-        || n_kv_heads == 0
-        || !hipfire_config::developer_bool("HIPFIRE_GFX1151_Q8_DECODE_ATTN_GQA_GEMMA", true)
-    {
+    if !gpu.arch_caps.is_gfx1151() || tile_size != 128 || n_kv_heads == 0 {
         return None;
     }
     match (head_dim, n_heads / n_kv_heads, n_heads % n_kv_heads) {
@@ -680,6 +709,37 @@ fn q8_decode_attn_gqa_gemma_gfx1151(
 
 /// Grid-y cap of the Gemma GQA tile; its workgroups loop over the tiles.
 const Q8_DECODE_GQA_GEMMA_GRID_Y_CAP: usize = 64;
+
+/// Lane twin of [`q8_decode_attn_gqa_gemma_gfx1151`] (HIPF-697): the tile entry
+/// of the split-K engine-lane attention for lanes of `lane_capacity` rows, at
+/// the shapes and tile the one-row Gemma decode admits over a cache of that
+/// many rows. Paired with `attention_flash_q8_0_reduce_skip_lanes`.
+fn q8_lanes_attn_gqa_gemma_gfx1151(
+    gpu: &Gpu,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    lane_capacity: usize,
+) -> Option<&'static str> {
+    let tile = q8_flash_tile_size(&gpu.arch, n_heads, n_kv_heads, head_dim, lane_capacity);
+    q8_decode_attn_gqa_gemma_gfx1151(gpu, n_heads, n_kv_heads, head_dim, tile)?;
+    Some(if head_dim == 256 {
+        "attention_flash_q8_0_tile_gqa_lanes_d256g2_gfx1151"
+    } else {
+        "attention_flash_q8_0_tile_gqa_lanes_d512g8_gfx1151"
+    })
+}
+
+/// F32 partials of [`Gpu::attention_flash_q8_0_lanes_gemma`]:
+/// `[rows, n_heads, ceil(lane_capacity / 128), 2 + head_dim]`.
+pub fn attention_flash_q8_0_lanes_gemma_partials_len(
+    n_heads: usize,
+    head_dim: usize,
+    lane_capacity: usize,
+    rows: usize,
+) -> usize {
+    rows * n_heads * lane_capacity.div_ceil(128) * (2 + head_dim)
+}
 
 /// Kernel pair of a GQA-shared decode attention route: a 13-arg tile with one
 /// 256-thread workgroup per (kv head, tile) and a 7-arg head-dim-split reduce.
@@ -729,9 +789,9 @@ const Q8_DECODE_GQA_GFX1151: DecodeGqaPair = DecodeGqaPair {
 };
 
 /// gfx1100 Q8_0 gated-AWQ decode attention through the GQA-shared tile and
-/// the load-ahead reduce (default on; `HIPFIRE_GFX1100_DECODE_ATTN_GQA=0`
-/// restores `attention_flash_q8_0_tile` +
-/// `attention_flash_q8_0_reduce_gated_mq_rotate_awq_gfx1100`). Both pairs
+/// the load-ahead reduce. The reference pair is
+/// `attention_flash_q8_0_tile` +
+/// `attention_flash_q8_0_reduce_gated_mq_rotate_awq_gfx1100`. Both pairs
 /// write byte-identical partials and output. The tile's geometry is
 /// compile-time: head_dim 256, GQA group 6, tile 128, full causal (H2 decode).
 /// The reduce keeps 2 * max_tiles f32 of dynamic LDS.
@@ -751,7 +811,6 @@ fn q8_decode_attn_gqa_gfx1100_admitted(
         && tile_size == 128
         && window <= 0
         && max_tiles <= Q8_DECODE_GQA_REDUCE_MAX_TILES
-        && hipfire_config::developer_bool("HIPFIRE_GFX1100_DECODE_ATTN_GQA", true)
 }
 
 /// LDS bound of the gfx1100 load-ahead reduce: 2 * max_tiles f32 of dynamic
@@ -762,6 +821,21 @@ const Q8_DECODE_GQA_REDUCE_MAX_TILES: usize = 7680;
 /// [`DecodeGqaPair`] routes): its workgroups loop over tiles y, y + cap, ...
 const Q8_DECODE_GQA_GFX1100_TILE_GRID_Y_CAP: usize = 512;
 
+/// `HIPFIRE_REPLAY_STABLE_TILING=1` forces the eager route onto the same
+/// `max_tiles` superset grid a retained recording (or hipGraph capture) uses.
+/// Diagnostic A/B only: it exists to answer "does the capture grid change the
+/// result?" without a tape, and to give a tester an eager control that runs
+/// the retained geometry. Default off.
+fn replay_stable_tiling_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| {
+        hipfire_config::developer_var("HIPFIRE_REPLAY_STABLE_TILING")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| matches!(v, "1" | "on" | "true"))
+    })
+}
+
 #[inline]
 fn replay_stable_tile_count(
     actual_tiles: usize,
@@ -769,7 +843,7 @@ fn replay_stable_tile_count(
     graph_capture: bool,
     redline_recording: bool,
 ) -> usize {
-    if graph_capture || redline_recording {
+    if graph_capture || redline_recording || replay_stable_tiling_forced() {
         max_tiles
     } else {
         actual_tiles
@@ -1310,6 +1384,72 @@ fn encoder_qtiled_tile(head_dim: usize) -> Result<(usize, usize), String> {
         ));
     }
     Ok((kt, lds_floats(kt)))
+}
+
+/// Largest legal block for `vit_attention_qtiled_f32` on a wave width.
+///
+/// The kernel halves this to 512 on wave64 (`__GFX9__`):
+/// a 1024-thread block needs 16 waves on one CU, which forces
+/// `__launch_bounds__` down to 64 VGPRs/thread and spilled on gfx906/gfx908.
+/// The host picks the same cap so the query tile it launches stays legal.
+fn vit_qtiled_max_threads(wave32: bool) -> usize {
+    if wave32 {
+        1024
+    } else {
+        512
+    }
+}
+
+/// Tile + LDS sizing for `vit_attention_qtiled_f32`, mirroring the kernel's
+/// `extern __shared__` carve-up exactly.
+///
+/// Returns `(qpb, shared_bytes)`: queries per block (block = qpb * 16
+/// threads) and the dynamic LDS launch size. The kernel receives
+/// `shared_bytes` as its `lds_limit` argument and traps when its own
+/// carve-up is larger, so a constant that drifts on one side fails the
+/// launch instead of silently writing past the allocation.
+///
+/// The kernel's constants are LANES=16, K_TILE=32, K_PAD=4, S_PAD=1; the
+/// running output is register-resident and NOT budgeted here. The query
+/// tile is the largest of 64/32/16 whose carve-up fits and whose block fits
+/// `max_threads`: on wave32, 64 up to head_dim 90 (every shipped tower at
+/// head_dim <= 80) and 32 above, up to the contract's 128; on wave64 the
+/// 512-thread cap makes it 32 at every head_dim. Any head_dim in 1..=128 is
+/// accepted; the kernel guards the lane tail.
+fn vit_qtiled_launch(head_dim: usize, max_threads: usize) -> Result<(usize, u32), String> {
+    const LANES: usize = 16;
+    const K_TILE: usize = 32;
+    const K_PAD: usize = 4;
+    const S_PAD: usize = 1;
+    const LDS_BYTES: usize = 64 * 1024;
+    if head_dim == 0 || head_dim > 128 {
+        return Err(format!(
+            "vit_attention_qtiled_f32: head_dim {head_dim} is outside the \
+             Q-tiled contract (1..=128)"
+        ));
+    }
+    let lds_floats = |qpb: usize| {
+        2 * K_TILE * (head_dim + K_PAD)
+            + qpb * (head_dim + K_PAD)
+            + qpb * (K_TILE + S_PAD)
+            + 2 * qpb * LANES
+            + qpb * 2
+    };
+    let mut qpb = max_threads / LANES;
+    while qpb > LANES && lds_floats(qpb) * 4 > LDS_BYTES {
+        qpb >>= 1;
+    }
+    if qpb < LANES
+        || qpb % LANES != 0
+        || qpb * LANES > max_threads
+        || lds_floats(qpb) * 4 > LDS_BYTES
+    {
+        return Err(format!(
+            "vit_attention_qtiled_f32: no legal query tile for head_dim {head_dim} \
+             (picked {qpb}; needs >= {LANES}, a multiple of it, and <= {LDS_BYTES} B of LDS)"
+        ));
+    }
+    Ok((qpb, (lds_floats(qpb) * 4) as u32))
 }
 
 impl Gpu {
@@ -2336,6 +2476,22 @@ impl Gpu {
         Ok(func)
     }
 
+    /// Load the `_vmm_paged` variant of a descriptor kernel: the same body,
+    /// compiled against the 48-byte VMM-paged header. The arena `_paged`
+    /// module and its code object are never touched.
+    pub(crate) fn ensure_kv_vmm_paged_kernel(
+        &mut self,
+        symbol: &'static str,
+        vmm_paged_symbol: &'static str,
+        body: &str,
+    ) -> HipResult<&'static str> {
+        if !self.functions.contains_key(vmm_paged_symbol) {
+            let src = kernels::kv_slot_desc_vmm_paged_source(body, symbol, vmm_paged_symbol);
+            self.ensure_kernel(vmm_paged_symbol, &src, vmm_paged_symbol)?;
+        }
+        Ok(vmm_paged_symbol)
+    }
+
     /// Batched Q8_0 KV cache write: quantize multiple positions in one launch.
     ///
     /// `slot_descs` / `row_slot`: when both `Some`, `row_slot[b]` selects the
@@ -2344,7 +2500,7 @@ impl Gpu {
     /// disjoint KV slabs. When either is `None` the kernel falls back to
     /// legacy single-arena addressing derived from `positions`, byte-identical
     /// to the pre-slot kernel.
-    pub fn kv_cache_write_q8_0_batched_slots(
+    fn kv_cache_write_q8_0_batched_slots_impl(
         &mut self,
         dst: &GpuTensor,
         src: &GpuTensor,
@@ -2355,6 +2511,7 @@ impl Gpu {
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
         use_v_base: bool,
+        vmm_paged: bool,
     ) -> HipResult<()> {
         assert_eq!(
             slot_descs.is_some(),
@@ -2368,12 +2525,21 @@ impl Gpu {
         // also takes `use_v_base`; descriptor-less launches run the default
         // module, unchanged from before paging.
         let paged = slot_descs.is_some();
-        let func = self.ensure_kv_slot_kernel(
-            "kv_cache_write_q8_0_batched",
-            "kv_cache_write_q8_0_batched_paged",
-            kernels::KV_CACHE_WRITE_Q8_0_BATCHED_SRC,
-            paged,
-        )?;
+        debug_assert!(!vmm_paged || paged, "VMM-paged write needs a descriptor");
+        let func = if vmm_paged {
+            self.ensure_kv_vmm_paged_kernel(
+                "kv_cache_write_q8_0_batched",
+                "kv_cache_write_q8_0_batched_vmm_paged",
+                kernels::KV_CACHE_WRITE_Q8_0_BATCHED_SRC,
+            )?
+        } else {
+            self.ensure_kv_slot_kernel(
+                "kv_cache_write_q8_0_batched",
+                "kv_cache_write_q8_0_batched_paged",
+                kernels::KV_CACHE_WRITE_Q8_0_BATCHED_SRC,
+                paged,
+            )?
+        };
         let mut d = dst.buf.as_ptr();
         let mut s = src.buf.as_ptr();
         let mut p = positions.buf.as_ptr();
@@ -2436,6 +2602,46 @@ impl Gpu {
             )?;
         }
         Ok(())
+    }
+
+    /// Arena-paged q8 KV write entry point (unchanged behavior).
+    pub fn kv_cache_write_q8_0_batched_slots(
+        &mut self,
+        dst: &GpuTensor,
+        src: &GpuTensor,
+        positions: &GpuTensor,
+        n_kv_heads: usize,
+        head_dim: usize,
+        batch_size: usize,
+        slot_descs: Option<&GpuTensor>,
+        row_slot: Option<&GpuTensor>,
+        use_v_base: bool,
+    ) -> HipResult<()> {
+        self.kv_cache_write_q8_0_batched_slots_impl(
+            dst, src, positions, n_kv_heads, head_dim, batch_size, slot_descs, row_slot,
+            use_v_base, false,
+        )
+    }
+
+    /// VMM-paged q8 KV write entry point: same arguments and body as
+    /// [`Self::kv_cache_write_q8_0_batched_slots`], launched from the
+    /// `*_vmm_paged` module compiled against the 48-byte descriptor.
+    pub fn kv_cache_write_q8_0_batched_slots_vmm_paged(
+        &mut self,
+        dst: &GpuTensor,
+        src: &GpuTensor,
+        positions: &GpuTensor,
+        n_kv_heads: usize,
+        head_dim: usize,
+        batch_size: usize,
+        slot_descs: Option<&GpuTensor>,
+        row_slot: Option<&GpuTensor>,
+        use_v_base: bool,
+    ) -> HipResult<()> {
+        self.kv_cache_write_q8_0_batched_slots_impl(
+            dst, src, positions, n_kv_heads, head_dim, batch_size, slot_descs, row_slot,
+            use_v_base, true,
+        )
     }
 
     /// Legacy single-sequence entry point. Preserved so existing call sites are
@@ -2652,11 +2858,14 @@ impl Gpu {
             },
         )
     }
-    /// Masked independent-sequence Q8_0 KV write. Derives physical lane from
+    /// Masked independent-sequence Q8_0 KV write. Takes the batch row from
     /// grid y (blockIdx.y, same as the unmasked independent kernel) and
-    /// returns before any inactive-lane read/write. Full-mask callers are
-    /// routed through the existing unmasked `kv_cache_write_q8_0_independent`
-    /// for exact ABI parity. Supports up to 64 lanes without unsafe shift.
+    /// returns before any inactive-row read/write. Row `i` writes lane
+    /// `row_lane[i]` (`None`: lane `i`), so one lane can take several rows.
+    /// Full-mask callers without `row_lane` are routed through the existing
+    /// unmasked `kv_cache_write_q8_0_independent` for exact ABI parity.
+    /// Supports up to 64 rows without unsafe shift.
+    #[allow(clippy::too_many_arguments)]
     pub fn kv_cache_write_q8_0_independent_masked(
         &mut self,
         dst: &GpuTensor,
@@ -2667,6 +2876,7 @@ impl Gpu {
         batch_size: usize,
         lane_capacity: usize,
         active_mask: u64,
+        row_lane: Option<&GpuTensor>,
     ) -> HipResult<()> {
         let full_mask = if batch_size >= 64 {
             u64::MAX
@@ -2675,7 +2885,7 @@ impl Gpu {
         } else {
             (1u64 << batch_size) - 1
         };
-        if active_mask == full_mask {
+        if active_mask == full_mask && row_lane.is_none() {
             return self.kv_cache_write_q8_0_independent(
                 dst,
                 src,
@@ -2717,6 +2927,7 @@ impl Gpu {
         let mut bs = batch_size as i32;
         let mut cap = lane_capacity as i32;
         let mut mask = active_mask;
+        let mut rl: *mut c_void = row_lane.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         let mut params: Vec<*mut c_void> = vec![
             &mut d as *mut _ as *mut c_void,
             &mut s as *mut _ as *mut c_void,
@@ -2726,6 +2937,7 @@ impl Gpu {
             &mut bs as *mut _ as *mut c_void,
             &mut cap as *mut _ as *mut c_void,
             &mut mask as *mut _ as *mut c_void,
+            &mut rl as *mut _ as *mut c_void,
         ];
         let total_blocks = (n_kv_heads * head_dim / 32) as u32;
         self.launch_maybe_blob(
@@ -2744,6 +2956,7 @@ impl Gpu {
                 b.push_i32(bs);
                 b.push_i32(cap);
                 b.push_u64(mask);
+                b.push_ptr(rl);
                 b
             },
         )
@@ -3964,7 +4177,7 @@ impl Gpu {
     /// off `slot_descs`, so it would silently pin every row to slot 0's
     /// descriptor while still running descriptor addressing.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_q8_0_kv_batched_masked_slots(
+    fn attention_q8_0_kv_batched_masked_slots_impl(
         &mut self,
         q: &GpuTensor,
         k_cache: &GpuTensor,
@@ -3982,6 +4195,7 @@ impl Gpu {
         block_cols: usize,
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
+        vmm_paged: bool,
     ) -> HipResult<()> {
         assert_eq!(
             slot_descs.is_some(),
@@ -4000,12 +4214,20 @@ impl Gpu {
         // compile happens in a cache dir with no -I to kernels/src. Strip the
         // directive and prepend the header body instead (same pattern as
         // ensure_fwht_kv_kernel's turbo_common handling).
-        let func = self.ensure_kv_slot_kernel(
-            "attention_q8_0_kv_batched",
-            "attention_q8_0_kv_batched_paged",
-            kernels::ATTENTION_Q8_0_KV_BATCHED_SRC,
-            slot_descs.is_some(),
-        )?;
+        let func = if vmm_paged {
+            self.ensure_kv_vmm_paged_kernel(
+                "attention_q8_0_kv_batched",
+                "attention_q8_0_kv_batched_vmm_paged",
+                kernels::ATTENTION_Q8_0_KV_BATCHED_SRC,
+            )?
+        } else {
+            self.ensure_kv_slot_kernel(
+                "attention_q8_0_kv_batched",
+                "attention_q8_0_kv_batched_paged",
+                kernels::ATTENTION_Q8_0_KV_BATCHED_SRC,
+                slot_descs.is_some(),
+            )?
+        };
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let mut q_ptr = q.buf.as_ptr();
         let mut k_ptr = k_cache.buf.as_ptr();
@@ -4093,6 +4315,90 @@ impl Gpu {
             t.finish(&self.hip);
         }
         result
+    }
+
+    /// Arena-paged q8 LDS attention entry point (unchanged behavior).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_q8_0_kv_batched_masked_slots(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        max_ctx_len: usize,
+        batch_size: usize,
+        tree_bias: Option<&GpuTensor>,
+        block_start: usize,
+        block_cols: usize,
+        slot_descs: Option<&GpuTensor>,
+        row_slot: Option<&GpuTensor>,
+    ) -> HipResult<()> {
+        self.attention_q8_0_kv_batched_masked_slots_impl(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            positions,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_seq,
+            max_ctx_len,
+            batch_size,
+            tree_bias,
+            block_start,
+            block_cols,
+            slot_descs,
+            row_slot,
+            false,
+        )
+    }
+
+    /// VMM-paged q8 LDS attention entry point (48-byte descriptor variant).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_q8_0_kv_batched_masked_slots_vmm_paged(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        max_ctx_len: usize,
+        batch_size: usize,
+        tree_bias: Option<&GpuTensor>,
+        block_start: usize,
+        block_cols: usize,
+        slot_descs: Option<&GpuTensor>,
+        row_slot: Option<&GpuTensor>,
+    ) -> HipResult<()> {
+        self.attention_q8_0_kv_batched_masked_slots_impl(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            positions,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_seq,
+            max_ctx_len,
+            batch_size,
+            tree_bias,
+            block_start,
+            block_cols,
+            slot_descs,
+            row_slot,
+            true,
+        )
     }
 
     /// Legacy single-sequence entry point. Preserved so existing call sites
@@ -5172,11 +5478,12 @@ impl Gpu {
 
     /// Independent-sequence Q8 attention with active-mask and sliding window.
     ///
-    /// Additive path for continuous-batch Glimmer decode. Physical lane index
-    /// is grid y; inactive lanes return before any Q/KV dereference. Lane-major
-    /// absolute Q8 cache with positive `lane_capacity`. `window == 0` is full
-    /// causal; otherwise `t_lo = max(0, positions[b] + 1 - window)`.
-    /// Full-mask + window-zero routes through existing
+    /// Additive path for continuous-batch Glimmer decode. The batch row is
+    /// grid y; inactive rows return before any Q/KV dereference. Row `b`
+    /// reads lane `row_lane[b]` (`None`: lane `b`) of a lane-major absolute
+    /// Q8 cache with positive `lane_capacity`. `window == 0` is full causal;
+    /// otherwise `t_lo = max(0, positions[b] + 1 - window)`.
+    /// Full-mask + window-zero without `row_lane` routes through existing
     /// [`Self::attention_q8_0_kv_independent`] for exact ABI parity.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_q8_0_kv_independent_masked_windowed(
@@ -5194,6 +5501,7 @@ impl Gpu {
         batch_size: usize,
         active_mask: u64,
         window: usize,
+        row_lane: Option<&GpuTensor>,
     ) -> HipResult<()> {
         if batch_size == 0 {
             return Err(hip_bridge::HipError::new(
@@ -5266,7 +5574,7 @@ impl Gpu {
             ));
         }
         // Full-mask + full-causal may reuse the existing independent API.
-        if active_mask == full_mask && window == 0 {
+        if active_mask == full_mask && window == 0 && row_lane.is_none() {
             return self.attention_q8_0_kv_independent(
                 q,
                 k_cache,
@@ -5321,6 +5629,7 @@ impl Gpu {
         let mut bs = batch_size as i32;
         let mut mask = active_mask;
         let mut win = window as i32;
+        let mut rl: *mut c_void = row_lane.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         let mut params: Vec<*mut c_void> = vec![
             &mut q_ptr as *mut _ as *mut c_void,
             &mut k_ptr as *mut _ as *mut c_void,
@@ -5335,6 +5644,7 @@ impl Gpu {
             &mut bs as *mut _ as *mut c_void,
             &mut mask as *mut _ as *mut c_void,
             &mut win as *mut _ as *mut c_void,
+            &mut rl as *mut _ as *mut c_void,
         ];
         let block_size = (lane_capacity.max(head_dim) as u32)
             .next_power_of_two()
@@ -5370,6 +5680,209 @@ impl Gpu {
                 b.push_i32(bs);
                 b.push_u64(mask);
                 b.push_i32(win);
+                b.push_ptr(rl);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// Whether [`Self::attention_flash_q8_0_lanes_gemma`] serves this lane
+    /// geometry: gfx1151 at the Gemma 4 GQA shapes of the one-row Gemma decode
+    /// tile (head_dim 256 / group 2, head_dim 512 / group 8), tile 128.
+    pub fn attention_flash_q8_0_lanes_gemma_admitted(
+        &self,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        lane_capacity: usize,
+    ) -> bool {
+        q8_lanes_attn_gqa_gemma_gfx1151(self, n_heads, n_kv_heads, head_dim, lane_capacity)
+            .is_some()
+    }
+
+    /// Split-K engine-lane attention for the gfx1151 Gemma 4 shapes (HIPF-697):
+    /// the lane twin of the one-row Gemma decode pair
+    /// ([`Self::attention_flash_q8_0_windowed_gemma`] on the GQA tile). Same
+    /// contract as [`Self::attention_q8_0_kv_independent_masked_windowed`]
+    /// (lane-major Q8 cache of `lane_capacity` rows per lane, batch row `r` is
+    /// lane `r` at `positions[r]`, `window` 0 = full causal, lanes outside
+    /// `active_mask` read and write nothing). Each lane runs the one-row tile
+    /// code on the same 128-key tiles and the same reduce, so its output is
+    /// the one-row decode's over a cache of `lane_capacity` rows and does not
+    /// depend on the other rows. One 256-thread workgroup per (kv head, tile,
+    /// lane) instead of one per (head, lane); `partials` holds at least
+    /// [`attention_flash_q8_0_lanes_gemma_partials_len`] floats. The grid
+    /// depends only on the geometry, not on the positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_flash_q8_0_lanes_gemma(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        lane_capacity: usize,
+        rows: usize,
+        active_mask: u64,
+        window: usize,
+        partials: &GpuTensor,
+    ) -> HipResult<()> {
+        let fail = |msg: String| {
+            Err(hip_bridge::HipError::new(
+                0,
+                &format!("attention_flash_q8_0_lanes_gemma: {msg}"),
+            ))
+        };
+        if !(1..=64).contains(&rows) {
+            return fail(format!("{rows} rows outside 1..=64"));
+        }
+        if rows < 64 && active_mask >> rows != 0 {
+            return fail(format!(
+                "active_mask {active_mask:#x} names lanes past {rows}"
+            ));
+        }
+        if active_mask == 0 {
+            return Ok(());
+        }
+        let Some(tile_fn) =
+            q8_lanes_attn_gqa_gemma_gfx1151(self, n_heads, n_kv_heads, head_dim, lane_capacity)
+        else {
+            return fail(format!(
+                "not admitted on {} (heads {n_heads}, kv heads {n_kv_heads}, head_dim {head_dim}, \
+                 lane capacity {lane_capacity})",
+                self.arch
+            ));
+        };
+        let need =
+            attention_flash_q8_0_lanes_gemma_partials_len(n_heads, head_dim, lane_capacity, rows);
+        if partials.numel() < need {
+            return fail(format!(
+                "partials hold {} floats, {rows} lanes need {need}",
+                partials.numel()
+            ));
+        }
+        if lane_capacity > i32::MAX as usize || window > i32::MAX as usize {
+            return fail(format!(
+                "lane capacity {lane_capacity} / window {window} exceed i32"
+            ));
+        }
+        self.bind_thread()?;
+        const TILE: usize = 128;
+        let max_tiles = lane_capacity.div_ceil(TILE);
+        // A window spans at most ceil(window / TILE) + 1 tiles; the full
+        // layers loop over the tiles like the one-row grid cap.
+        let grid_y = if window > 0 {
+            window.div_ceil(TILE) + 1
+        } else {
+            max_tiles
+        }
+        .min(max_tiles)
+        .min(Q8_DECODE_GQA_GEMMA_GRID_Y_CAP);
+        let bytes =
+            crate::profile::attention_q8_0_kv_bytes(n_heads, n_kv_heads, head_dim, lane_capacity)
+                * rows;
+        let q_ptr = q.buf.as_ptr();
+        let k_ptr = k_cache.buf.as_ptr();
+        let v_ptr = v_cache.buf.as_ptr();
+        let p_ptr = partials.buf.as_ptr();
+        let o_ptr = out.buf.as_ptr();
+        let pos_ptr = positions.buf.as_ptr();
+        let nh = n_heads as i32;
+        let nkv = n_kv_heads as i32;
+        let hd = head_dim as i32;
+        let cap = lane_capacity as i32;
+        let sc = 1.0f32 / (head_dim as f32).sqrt();
+        let wn = window as i32;
+        let ts = TILE as i32;
+        let mt = max_tiles as i32;
+        let mask = active_mask;
+
+        self.ensure_kernel(
+            "attention_flash_q8_0_tile_gqa_gemma_lanes_gfx1151",
+            kernels::ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_LANES_GFX1151_SRC,
+            tile_fn,
+        )?;
+        let mut params: Vec<*mut c_void> = vec![
+            &q_ptr as *const _ as *mut c_void,
+            &k_ptr as *const _ as *mut c_void,
+            &v_ptr as *const _ as *mut c_void,
+            &p_ptr as *const _ as *mut c_void,
+            &pos_ptr as *const _ as *mut c_void,
+            &nkv as *const _ as *mut c_void,
+            &cap as *const _ as *mut c_void,
+            &sc as *const _ as *mut c_void,
+            &wn as *const _ as *mut c_void,
+            &mask as *const _ as *mut c_void,
+        ];
+        let timer = crate::profile::begin_timer(&self.hip, "attention", tile_fn, bytes);
+        let result = self.launch_maybe_blob(
+            tile_fn,
+            [n_kv_heads as u32, grid_y as u32, rows as u32],
+            [256, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(q_ptr);
+                b.push_ptr(k_ptr);
+                b.push_ptr(v_ptr);
+                b.push_ptr(p_ptr);
+                b.push_ptr(pos_ptr);
+                b.push_i32(nkv);
+                b.push_i32(cap);
+                b.push_f32(sc);
+                b.push_i32(wn);
+                b.push_u64(mask);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result?;
+
+        const REDUCE: &str = "attention_flash_q8_0_reduce_skip_lanes";
+        self.ensure_kernel(
+            "attention_flash_q8_0_reduce_skip",
+            kernels::ATTENTION_FLASH_Q8_0_REDUCE_SKIP_SRC,
+            REDUCE,
+        )?;
+        let mut params: Vec<*mut c_void> = vec![
+            &p_ptr as *const _ as *mut c_void,
+            &o_ptr as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &pos_ptr as *const _ as *mut c_void,
+            &ts as *const _ as *mut c_void,
+            &mt as *const _ as *mut c_void,
+            &wn as *const _ as *mut c_void,
+            &mask as *const _ as *mut c_void,
+        ];
+        let timer = crate::profile::begin_timer(&self.hip, "attention", REDUCE, 0);
+        let result = self.launch_maybe_blob(
+            REDUCE,
+            [n_heads as u32, rows as u32, 1],
+            [256, 1, 1],
+            (max_tiles * 4) as u32,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(p_ptr);
+                b.push_ptr(o_ptr);
+                b.push_i32(nh);
+                b.push_i32(hd);
+                b.push_ptr(pos_ptr);
+                b.push_i32(ts);
+                b.push_i32(mt);
+                b.push_i32(wn);
+                b.push_u64(mask);
                 b
             },
         );
@@ -6081,7 +6594,7 @@ impl Gpu {
     /// profile byte attribution (K/V re-read volume scales with context, not
     /// batch — see `attention_q8_0_flash_prefill_bytes`).
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_q8_0_flash_prefill_wmma_slots(
+    fn attention_q8_0_flash_prefill_wmma_slots_impl(
         &mut self,
         q: &GpuTensor,
         k_cache: &GpuTensor,
@@ -6097,6 +6610,7 @@ impl Gpu {
         tile_slot: Option<&GpuTensor>,
         tile_row0: Option<&GpuTensor>,
         tile_qbase: Option<&GpuTensor>,
+        vmm_paged: bool,
     ) -> HipResult<()> {
         let multi_slot = slot_descs.is_some();
         assert_eq!(
@@ -6160,7 +6674,13 @@ impl Gpu {
         // module name varies by variant but the loaded function name does
         // not, so gate on that — mirrors the scalar port's guard.
         // Descriptor launches compile the paged module (see the scalar port).
-        let func = if multi_slot {
+        assert!(
+            !vmm_paged || multi_slot,
+            "VMM-paged WMMA prefill requires slot descriptors"
+        );
+        let func = if vmm_paged {
+            "attention_q8_0_flash_prefill_wmma_vmm_paged"
+        } else if multi_slot {
             "attention_q8_0_flash_prefill_wmma_paged"
         } else {
             "attention_q8_0_flash_prefill_wmma"
@@ -6170,7 +6690,13 @@ impl Gpu {
                 "#define SPLIT_Q {}\n#define FIXED_HEAD_DIM {}\n#define PREFETCH_V 1\n{}",
                 split_q as u32,
                 head_dim,
-                if multi_slot {
+                if vmm_paged {
+                    kernels::kv_slot_desc_vmm_paged_source(
+                        kernel_src,
+                        "attention_q8_0_flash_prefill_wmma",
+                        func,
+                    )
+                } else if multi_slot {
                     kernels::kv_slot_desc_paged_source(
                         kernel_src,
                         "attention_q8_0_flash_prefill_wmma",
@@ -6180,7 +6706,9 @@ impl Gpu {
                     kernels::kv_slot_desc_source(kernel_src, false)
                 }
             );
-            let module = if multi_slot {
+            let module = if vmm_paged {
+                format!("{module}_vmm_paged")
+            } else if multi_slot {
                 format!("{module}_paged")
             } else {
                 module
@@ -6297,6 +6825,83 @@ impl Gpu {
         }
         result
     }
+
+    /// Arena-paged WMMA prefill entry point (unchanged behavior).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_q8_0_flash_prefill_wmma_slots(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_ctx_len: usize,
+        batch_size: usize,
+        slot_descs: Option<&GpuTensor>,
+        tile_slot: Option<&GpuTensor>,
+        tile_row0: Option<&GpuTensor>,
+        tile_qbase: Option<&GpuTensor>,
+    ) -> HipResult<()> {
+        self.attention_q8_0_flash_prefill_wmma_slots_impl(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            positions,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx_len,
+            batch_size,
+            slot_descs,
+            tile_slot,
+            tile_row0,
+            tile_qbase,
+            false,
+        )
+    }
+
+    /// VMM-paged WMMA prefill entry point (48-byte descriptor variant).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_q8_0_flash_prefill_wmma_slots_vmm_paged(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_ctx_len: usize,
+        batch_size: usize,
+        slot_descs: Option<&GpuTensor>,
+        tile_slot: Option<&GpuTensor>,
+        tile_row0: Option<&GpuTensor>,
+        tile_qbase: Option<&GpuTensor>,
+    ) -> HipResult<()> {
+        self.attention_q8_0_flash_prefill_wmma_slots_impl(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            positions,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx_len,
+            batch_size,
+            slot_descs,
+            tile_slot,
+            tile_row0,
+            tile_qbase,
+            true,
+        )
+    }
+
     /// gfx1201-only GQA-fused FA2 prefill, direct (research opt-in).
     ///
     /// Exact H24/KV4/D256, single-slot Q8 K/V, full causal, eager only.
@@ -6839,7 +7444,7 @@ impl Gpu {
     /// writing the existing Q scratch once before the KT64 loop consumes it.
     /// Widened batches use a 3-D grid: z enumerates equal-length 512-row
     /// runs and x restarts inside each run. Block 256, 49408 B dynamic LDS.
-    /// Default route on exact gfx1201; `kernel.gfx12_fa_packet=false` opts out.
+    /// Exact gfx1201 only.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_fp8_e4m3_fa2_gqa_packet_gfx1201(
         &mut self,
@@ -7026,8 +7631,7 @@ impl Gpu {
 
     /// Bit-exact reschedule of [`Self::attention_fp8_e4m3_fa2_gqa_qresident_gfx1201`]
     /// (same grid, block and outputs; 49,936 B dynamic LDS: two double-buffered
-    /// KT48 K/V tiles). Default on exact gfx1201 behind
-    /// `kernel.attn_qresident_v2`; `false` restores v1.
+    /// KT48 K/V tiles). Exact gfx1201 only.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_fp8_e4m3_fa2_gqa_qresident_v2_gfx1201(
         &mut self,
@@ -8529,26 +9133,16 @@ impl Gpu {
         }
         // The 16-query screen passed on these two exact cards only.
         let q16_tile = matches!(self.arch.as_str(), "gfx1100" | "gfx1151");
-        // Warp-specialized K/V fill: bit-exact, screened +30% FA2 on
-        // gfx1100 and gfx1151 (the Q16 cards). `HIPFIRE_FA2_FILL=0`
-        // restores the all-wave fill.
-        let fill = q16_tile && hipfire_config::developer_bool("HIPFIRE_FA2_FILL", true);
-        // Exact-gfx1100 variant of the fill body (bit-exact): CU mode,
-        // bank-conflict-free helper plane stores, O rescale skipped when
-        // alpha == 1.0f, opaque sacc zeros with clamped Q rows, heaviest q
-        // tiles dispatched first; its own entry symbols. Kernel -24.7% at
-        // N4096@4096 and -28.5% at N4096@0 on a real H2 layer.
-        // `HIPFIRE_GFX1100_FA2_R3=0` restores the shared gfx11 body.
-        let r3 = fill
-            && self.arch == "gfx1100"
-            && hipfire_config::developer_bool("HIPFIRE_GFX1100_FA2_R3", true);
-        // Exact gfx1151 runs its own twin of the fill build (CU mode,
-        // heaviest q-tile first, conflict-free helper V stores; the same
-        // arithmetic, bit-identical). `HIPFIRE_GFX1151_FA2_TWIN=0` restores
-        // the gfx11 module.
-        let twin = fill
-            && self.arch == "gfx1151"
-            && hipfire_config::developer_bool("HIPFIRE_GFX1151_FA2_TWIN", true);
+        // The Q16 cards run warp-specialized K/V fill builds (bit-exact,
+        // screened +30% FA2): exact gfx1100 its CU-mode variant of the fill
+        // body (bank-conflict-free helper plane stores, O rescale skipped
+        // when alpha == 1.0f, opaque sacc zeros with clamped Q rows,
+        // heaviest q tiles dispatched first; kernel -24.7% at N4096@4096 and
+        // -28.5% at N4096@0 on a real H2 layer), exact gfx1151 its own twin
+        // (CU mode, heaviest q-tile first, conflict-free helper V stores;
+        // the same arithmetic, bit-identical).
+        let r3 = self.arch == "gfx1100";
+        let twin = self.arch == "gfx1151";
         let (module, preconvert) = if r3 {
             (
                 "attention_q8_0_fa2_gqa_gfx1100",
@@ -8580,8 +9174,8 @@ impl Gpu {
                 let src = format!(
                     "{}#define HIPFIRE_FA2_KT 32\n#define HIPFIRE_FA2_Q16 {}\n#define HIPFIRE_FA2_FILL {}\n{}{}",
                     if r3 { "// HIPFIRE_COMPILER_FLAGS: -mcumode\n" } else { "" },
-                    u8::from(q16_tile),
-                    u8::from(fill),
+                    u8::from(r3),
+                    u8::from(r3),
                     if r3 { "#define HIPFIRE_FA2_GFX1100 1\n" } else { "" },
                     kernels::ATTENTION_Q8_0_FA2_GQA_GFX11_SRC
                 );
@@ -9405,6 +9999,452 @@ impl Gpu {
                 )
             },
         );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// lloyd-V post-inverse epilogue launcher (shared by the (4,4) and (3,3)
+    /// combos): `attention_fa2_o_postinvert_lloyd_gfx11` in place over `out`
+    /// on the same stream. Pure function of out[] + the V sign tables, so
+    /// capture-safe via launch_maybe_blob. The sign tables are the
+    /// `givens_cos`/`givens_sin` buffers the KV writer used for both K and V
+    /// (256-element after the lloyd realloc, an LCG-prefix extension of the
+    /// 128-element fwht4 K tables); the Q pre-convert reads the same pair.
+    /// Grid covers batch*24 rows / 4 per block.
+    fn launch_fa2_o_postinvert_lloyd_gfx11(
+        &mut self,
+        out: &GpuTensor,
+        signs1: &GpuTensor,
+        signs2: &GpuTensor,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if signs1.numel() < 256 || signs2.numel() < 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_fa2_o_postinvert_lloyd_gfx11 requires 256-element sign tables, got {} and {}",
+                    signs1.numel(),
+                    signs2.numel()
+                ),
+            ));
+        }
+        let need = batch_size
+            .checked_mul(24)
+            .and_then(|r| r.checked_mul(256))
+            .ok_or_else(|| hip_bridge::HipError::new(0, "postinvert out capacity overflow"))?;
+        if out.numel() < need {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_fa2_o_postinvert_lloyd_gfx11 out too small: {} < {need}",
+                    out.numel()
+                ),
+            ));
+        }
+        let grid_x = (batch_size * 24).div_ceil(4) as u32;
+        let mut out_ptr = out.buf.as_ptr();
+        let mut s1_ptr = signs1.buf.as_ptr();
+        let mut s2_ptr = signs2.buf.as_ptr();
+        let mut bs = batch_size as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut out_ptr as *mut _ as *mut c_void,
+            &mut s1_ptr as *mut _ as *mut c_void,
+            &mut s2_ptr as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "attention_fa2_o_postinvert_lloyd_gfx11",
+            [grid_x, 1, 1],
+            [128, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(out_ptr);
+                b.push_ptr(s1_ptr);
+                b.push_ptr(s2_ptr);
+                b.push_i32(bs);
+                b
+            },
+        )
+    }
+
+    /// gfx11 fwht4-K + lloyd4-V FA2 prefill: the (4,4) combo module. K fill
+    /// identical to `attention_q8_0_fa2_gqa_fwht4k_gfx11`; V dequantizes
+    /// lloyd4 records into the unchanged V plane; the body writes
+    /// rotated-space O and the post-inverse restores O in place on the same
+    /// stream. Q rotation is the KMODE=4 pre-convert (combo-specific symbol;
+    /// V rotation never touches Q). Signs are the 256-element V tables
+    /// (>= 256 validated — the K-side 128 check is insufficient here).
+    /// Same admission envelope as the fwht4k launcher otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        signs1: &GpuTensor,
+        signs2: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_ctx_len: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !matches!(
+            self.arch.as_str(),
+            "gfx1100" | "gfx1101" | "gfx1102" | "gfx1150" | "gfx1151"
+        ) {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11 requires a gfx11 arch, got {}",
+                    self.arch
+                ),
+            ));
+        }
+        if n_heads != 24 || n_kv_heads != 4 || head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11 requires H24/KV4/D256, got \
+                     H{n_heads}/KV{n_kv_heads}/D{head_dim}"
+                ),
+            ));
+        }
+        let max_fa2_batch: usize = if self.arch.as_str() == "gfx1151" {
+            1024
+        } else {
+            512
+        };
+        if batch_size == 0 || batch_size > max_fa2_batch {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11 requires 1 <= batch <= {max_fa2_batch}, got {batch_size}"
+                ),
+            ));
+        }
+        let max_fa2_ctx = self.fa2_gfx11_max_ctx();
+        if max_ctx_len == 0 || max_ctx_len > max_fa2_ctx {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11 requires 1 <= max_ctx_len <= {max_fa2_ctx}, got {max_ctx_len}"
+                ),
+            ));
+        }
+        let need_qo = batch_size * n_heads * head_dim;
+        if q.numel() < need_qo || out.numel() < need_qo || positions.numel() < batch_size {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11 capacity mismatch: \
+                     q={} out={} positions={} (need qo>={need_qo}, pos>={batch_size})",
+                    q.numel(),
+                    out.numel(),
+                    positions.numel()
+                ),
+            ));
+        }
+        if signs1.numel() < 256 || signs2.numel() < 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11 requires 256-element sign tables, got \
+                     {} and {}",
+                    signs1.numel(),
+                    signs2.numel()
+                ),
+            ));
+        }
+        let module = "attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11";
+        const PRECONVERT: &str = "attention_fa2_q_preconvert_fwht4_lloydv4_gfx11";
+        const POSTINVERT: &str = "attention_fa2_o_postinvert_lloyd_gfx11";
+        if !self.functions.contains_key(module)
+            || !self.functions.contains_key(PRECONVERT)
+            || !self.functions.contains_key(POSTINVERT)
+        {
+            // Gated opt-in: the pre-split body restores Q16 (16 query rows per
+            // workgroup) and the warp-specialized lloyd-V FILL. The default
+            // split source and its VMODE 4/3 guard are untouched.
+            let src = if self.flags.fa2_lloydv_q16 {
+                format!(
+                    "#define HIPFIRE_FA2_KT 32\n#define HIPFIRE_FA2_FILL 1\n{}",
+                    kernels::ATTENTION_Q8_0_FA2_GQA_FWHT4K_LLOYDV4_Q16_GFX11_SRC
+                )
+            } else {
+                format!(
+                    "#define HIPFIRE_FA2_KT 32\n{}",
+                    kernels::ATTENTION_Q8_0_FA2_GQA_FWHT4K_LLOYDV4_GFX11_SRC
+                )
+            };
+            self.ensure_kernel(module, &src, module)?;
+            self.ensure_kernel(module, &src, PRECONVERT)?;
+            self.ensure_kernel(module, &src, POSTINVERT)?;
+        }
+        let need_q16_bytes = batch_size * n_heads * head_dim * 2;
+        if crate::scratch::scratch_will_grow(
+            self.scratch.fa2_q16_scratch_bytes,
+            self.scratch.fa2_q16_scratch.is_some(),
+            need_q16_bytes,
+        ) {
+            self.invalidate_for_scratch_growth();
+        }
+        let q16_ptr = self
+            .scratch
+            .ensure_fa2_q16_scratch(&self.hip, need_q16_bytes)?;
+        let grid_x = if self.flags.fa2_lloydv_q16 {
+            batch_size.div_ceil(16) as u32
+        } else {
+            batch_size.div_ceil(8) as u32
+        };
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut q16_arg = q16_ptr;
+        let mut k_ptr = k_cache.buf.as_ptr();
+        let mut v_ptr = v_cache.buf.as_ptr();
+        let mut out_ptr = out.buf.as_ptr();
+        let mut pos_ptr = positions.buf.as_ptr();
+        let mut nh = n_heads as i32;
+        let mut nkv = n_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut bs = batch_size as i32;
+        let mut sc = scale;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut q16_arg as *mut _ as *mut c_void,
+            &mut k_ptr as *mut _ as *mut c_void,
+            &mut v_ptr as *mut _ as *mut c_void,
+            &mut out_ptr as *mut _ as *mut c_void,
+            &mut pos_ptr as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nkv as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        let bytes = crate::profile::attention_q8_0_flash_prefill_bytes(
+            batch_size,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx_len,
+        );
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "attention",
+            "attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11",
+            bytes,
+        );
+        self.launch_fa2_q_preconvert_gfx11(
+            PRECONVERT,
+            q.buf.as_ptr(),
+            q16_ptr,
+            signs1.buf.as_ptr(),
+            signs2.buf.as_ptr(),
+            batch_size,
+            1,
+        )?;
+        let result = self.launch_maybe_blob(
+            module,
+            [grid_x, 4, 1],
+            [if self.flags.fa2_lloydv_q16 { 256 } else { 128 }, 1, 1],
+            32768,
+            &mut params,
+            || {
+                pack_attention_q8_0_fa2_gqa_gfx11_kernarg(
+                    q16_arg, k_ptr, v_ptr, out_ptr, pos_ptr, nh, nkv, hd, bs, sc,
+                )
+            },
+        );
+        if result.is_ok() {
+            self.launch_fa2_o_postinvert_lloyd_gfx11(out, signs1, signs2, batch_size)?;
+        }
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// gfx11 fwht3-K + lloyd3-V FA2 prefill: the (3,3) combo module. K fill
+    /// identical to `attention_q8_0_fa2_gqa_fwht3k_gfx11`; V dequantizes
+    /// lloyd3 records. Same post-inverse discipline as the (4,4) combo.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        signs1: &GpuTensor,
+        signs2: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_ctx_len: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !matches!(
+            self.arch.as_str(),
+            "gfx1100" | "gfx1101" | "gfx1102" | "gfx1150" | "gfx1151"
+        ) {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11 requires a gfx11 arch, got {}",
+                    self.arch
+                ),
+            ));
+        }
+        if n_heads != 24 || n_kv_heads != 4 || head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11 requires H24/KV4/D256, got \
+                     H{n_heads}/KV{n_kv_heads}/D{head_dim}"
+                ),
+            ));
+        }
+        let max_fa2_batch: usize = if self.arch.as_str() == "gfx1151" {
+            1024
+        } else {
+            512
+        };
+        if batch_size == 0 || batch_size > max_fa2_batch {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11 requires 1 <= batch <= {max_fa2_batch}, got {batch_size}"
+                ),
+            ));
+        }
+        let max_fa2_ctx = self.fa2_gfx11_max_ctx();
+        if max_ctx_len == 0 || max_ctx_len > max_fa2_ctx {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11 requires 1 <= max_ctx_len <= {max_fa2_ctx}, got {max_ctx_len}"
+                ),
+            ));
+        }
+        let need_qo = batch_size * n_heads * head_dim;
+        if q.numel() < need_qo || out.numel() < need_qo || positions.numel() < batch_size {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11 capacity mismatch: \
+                     q={} out={} positions={} (need qo>={need_qo}, pos>={batch_size})",
+                    q.numel(),
+                    out.numel(),
+                    positions.numel()
+                ),
+            ));
+        }
+        if signs1.numel() < 256 || signs2.numel() < 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11 requires 256-element sign tables, got \
+                     {} and {}",
+                    signs1.numel(),
+                    signs2.numel()
+                ),
+            ));
+        }
+        let module = "attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11";
+        const PRECONVERT: &str = "attention_fa2_q_preconvert_fwht3_lloydv3_gfx11";
+        const POSTINVERT: &str = "attention_fa2_o_postinvert_lloyd_gfx11";
+        if !self.functions.contains_key(module)
+            || !self.functions.contains_key(PRECONVERT)
+            || !self.functions.contains_key(POSTINVERT)
+        {
+            let src = format!(
+                "#define HIPFIRE_FA2_KT 32\n{}",
+                kernels::ATTENTION_Q8_0_FA2_GQA_FWHT3K_LLOYDV3_GFX11_SRC
+            );
+            self.ensure_kernel(module, &src, module)?;
+            self.ensure_kernel(module, &src, PRECONVERT)?;
+            self.ensure_kernel(module, &src, POSTINVERT)?;
+        }
+        let need_q16_bytes = batch_size * n_heads * head_dim * 2;
+        if crate::scratch::scratch_will_grow(
+            self.scratch.fa2_q16_scratch_bytes,
+            self.scratch.fa2_q16_scratch.is_some(),
+            need_q16_bytes,
+        ) {
+            self.invalidate_for_scratch_growth();
+        }
+        let q16_ptr = self
+            .scratch
+            .ensure_fa2_q16_scratch(&self.hip, need_q16_bytes)?;
+        let grid_x = batch_size.div_ceil(8) as u32;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut q16_arg = q16_ptr;
+        let mut k_ptr = k_cache.buf.as_ptr();
+        let mut v_ptr = v_cache.buf.as_ptr();
+        let mut out_ptr = out.buf.as_ptr();
+        let mut pos_ptr = positions.buf.as_ptr();
+        let mut nh = n_heads as i32;
+        let mut nkv = n_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut bs = batch_size as i32;
+        let mut sc = scale;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut q16_arg as *mut _ as *mut c_void,
+            &mut k_ptr as *mut _ as *mut c_void,
+            &mut v_ptr as *mut _ as *mut c_void,
+            &mut out_ptr as *mut _ as *mut c_void,
+            &mut pos_ptr as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nkv as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        let bytes = crate::profile::attention_q8_0_flash_prefill_bytes(
+            batch_size,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx_len,
+        );
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "attention",
+            "attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11",
+            bytes,
+        );
+        self.launch_fa2_q_preconvert_gfx11(
+            PRECONVERT,
+            q.buf.as_ptr(),
+            q16_ptr,
+            signs1.buf.as_ptr(),
+            signs2.buf.as_ptr(),
+            batch_size,
+            1,
+        )?;
+        let result = self.launch_maybe_blob(
+            module,
+            [grid_x, 4, 1],
+            [128, 1, 1],
+            32768,
+            &mut params,
+            || {
+                pack_attention_q8_0_fa2_gqa_gfx11_kernarg(
+                    q16_arg, k_ptr, v_ptr, out_ptr, pos_ptr, nh, nkv, hd, bs, sc,
+                )
+            },
+        );
+        if result.is_ok() {
+            self.launch_fa2_o_postinvert_lloyd_gfx11(out, signs1, signs2, batch_size)?;
+        }
         if let Some(t) = timer {
             t.finish(&self.hip);
         }
@@ -10995,7 +12035,7 @@ impl Gpu {
     /// LDS context cap, unlike the LDS kernel that degenerates above
     /// `LDS_CTX_LIMIT`.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_flash_q8_0_batched_masked_slots(
+    fn attention_flash_q8_0_batched_masked_slots_impl(
         &mut self,
         q: &GpuTensor,
         k_cache: &GpuTensor,
@@ -11014,9 +12054,10 @@ impl Gpu {
         block_cols: usize,
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
+        vmm_paged: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        self.launch_asym_flash_batched(
+        self.launch_asym_flash_batched_variant(
             "attention_flash_q8_0_tile_batched",
             kernels::ATTENTION_FLASH_Q8_0_TILE_BATCHED_SRC,
             "attention_flash_q8_0_tile_batched",
@@ -11041,6 +12082,95 @@ impl Gpu {
             /*window=*/ 0,
             slot_descs,
             row_slot,
+            vmm_paged,
+        )
+    }
+
+    /// Arena-paged q8 tile attention entry point (unchanged behavior).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_flash_q8_0_batched_masked_slots(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        max_ctx_len: usize,
+        batch_size: usize,
+        partials: &GpuTensor,
+        tree_bias: Option<&GpuTensor>,
+        block_start: usize,
+        block_cols: usize,
+        slot_descs: Option<&GpuTensor>,
+        row_slot: Option<&GpuTensor>,
+    ) -> HipResult<()> {
+        self.attention_flash_q8_0_batched_masked_slots_impl(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            positions,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_seq,
+            max_ctx_len,
+            batch_size,
+            partials,
+            tree_bias,
+            block_start,
+            block_cols,
+            slot_descs,
+            row_slot,
+            false,
+        )
+    }
+
+    /// VMM-paged q8 tile attention entry point (48-byte descriptor variant).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_flash_q8_0_batched_masked_slots_vmm_paged(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        max_ctx_len: usize,
+        batch_size: usize,
+        partials: &GpuTensor,
+        tree_bias: Option<&GpuTensor>,
+        block_start: usize,
+        block_cols: usize,
+        slot_descs: Option<&GpuTensor>,
+        row_slot: Option<&GpuTensor>,
+    ) -> HipResult<()> {
+        self.attention_flash_q8_0_batched_masked_slots_impl(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            positions,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_seq,
+            max_ctx_len,
+            batch_size,
+            partials,
+            tree_bias,
+            block_start,
+            block_cols,
+            slot_descs,
+            row_slot,
+            true,
         )
     }
 
@@ -11063,7 +12193,6 @@ impl Gpu {
             && n_kv_heads > 0
             && n_heads % n_kv_heads == 0
             && matches!(n_heads / n_kv_heads, 1 | 2 | 4 | 8 | 16)
-            && hipfire_config::developer_bool("HIPFIRE_Q8_PREFILL_GQA_WMMA", true)
     }
 
     /// Causal attention of `batch` consecutive query rows (`positions`, i32,
@@ -11094,10 +12223,12 @@ impl Gpu {
             ));
         }
         self.bind_thread()?;
-        let func = if head_dim == 256 {
-            "attention_q8_0_prefill_gqa_wmma_d256"
-        } else {
-            "attention_q8_0_prefill_gqa_wmma_d512"
+        // The short prompt prefill needs row-independent bits (HIPF-790).
+        let func = match (self.short_prefill_scope, head_dim) {
+            (false, 256) => "attention_q8_0_prefill_gqa_wmma_d256",
+            (false, _) => "attention_q8_0_prefill_gqa_wmma_d512",
+            (true, 256) => "attention_q8_0_prefill_gqa_wmma_exact_d256",
+            (true, _) => "attention_q8_0_prefill_gqa_wmma_exact_d512",
         };
         self.ensure_kernel(
             "attention_q8_0_prefill_gqa_wmma",
@@ -12246,6 +13377,25 @@ impl Gpu {
         Ok(paged_func)
     }
 
+    /// Load the `_vmm_paged` variant of a FWHT/turbo descriptor kernel.
+    pub(crate) fn ensure_fwht_kv_vmm_paged_kernel(
+        &mut self,
+        body_src: &str,
+        func_name: &'static str,
+    ) -> HipResult<&'static str> {
+        let vmm_func = kv_slot_vmm_paged_symbol(func_name).ok_or_else(|| {
+            hip_bridge::HipError::new(
+                0,
+                &format!("{func_name} has no VMM-paged (multi-slot) variant"),
+            )
+        })?;
+        if !self.functions.contains_key(vmm_func) {
+            let full_src = kernels::kv_slot_fwht_vmm_paged_source(body_src, func_name, vmm_func);
+            self.ensure_kernel(vmm_func, &full_src, vmm_func)?;
+        }
+        Ok(vmm_func)
+    }
+
     /// Compile an FWHT/turbo-family KV kernel: prepends the turbo_common
     /// (FWHT) header, plus kv_slot_desc.h for bodies that include it.
     pub(crate) fn ensure_fwht_kv_kernel(
@@ -13231,6 +14381,66 @@ impl Gpu {
         Ok(())
     }
 
+    /// Arena-paged/default tile launcher. Descriptor-less and arena-paged
+    /// callers keep this entry point; the VMM-paged variant is selected by
+    /// [`Self::launch_asym_flash_batched_variant`]'s flag.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_asym_flash_batched(
+        &mut self,
+        tile_key: &'static str,
+        tile_src: &'static str,
+        tile_func_name: &'static str,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        cos_theta: &GpuTensor,
+        sin_theta: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        max_ctx_len: usize,
+        batch_size: usize,
+        partials: &GpuTensor,
+        tree_bias: Option<&GpuTensor>,
+        block_start: usize,
+        block_cols: usize,
+        v_mode_bits: i32,
+        window: i32,
+        slot_descs: Option<&GpuTensor>,
+        row_slot: Option<&GpuTensor>,
+    ) -> HipResult<()> {
+        self.launch_asym_flash_batched_variant(
+            tile_key,
+            tile_src,
+            tile_func_name,
+            q,
+            k_cache,
+            v_cache,
+            out,
+            positions,
+            cos_theta,
+            sin_theta,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_seq,
+            max_ctx_len,
+            batch_size,
+            partials,
+            tree_bias,
+            block_start,
+            block_cols,
+            v_mode_bits,
+            window,
+            slot_descs,
+            row_slot,
+            false,
+        )
+    }
+
     /// Shared helper: launch a batched asym flash tile + the shared asym reduce.
     ///
     /// `tree_bias` / `block_start` / `block_cols` activate in-block masked-attention
@@ -13238,7 +14448,7 @@ impl Gpu {
     /// including the tree block). When `tree_bias` is None and `block_cols` is
     /// 0, behavior is byte-identical to the legacy causal path.
     #[allow(clippy::too_many_arguments)]
-    fn launch_asym_flash_batched(
+    fn launch_asym_flash_batched_variant(
         &mut self,
         tile_key: &'static str,
         tile_src: &'static str,
@@ -13290,7 +14500,12 @@ impl Gpu {
         // non-windowed tiers ignore `window`.
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
+        vmm_paged: bool,
     ) -> HipResult<()> {
+        assert!(
+            !vmm_paged || slot_descs.is_some(),
+            "launch_asym_flash_batched_variant: VMM-paged requires descriptors"
+        );
         assert_eq!(
             slot_descs.is_some(),
             row_slot.is_some(),
@@ -13363,13 +14578,18 @@ impl Gpu {
             &'static str,
         ) = (tile_key, tile_src, tile_func_name);
 
-        // eff_tile_* is the scalar tile and has a paged variant.
-        let eff_tile_func = self.ensure_fwht_kv_slot_kernel(
-            eff_tile_key,
-            eff_tile_src,
-            eff_tile_func,
-            slot_descs.is_some(),
-        )?;
+        // Descriptor launches never take the WMMA grid (asserted above), so
+        // eff_tile_* is the scalar tile here and has a paged variant.
+        let eff_tile_func = if vmm_paged {
+            self.ensure_fwht_kv_vmm_paged_kernel(eff_tile_src, eff_tile_func)?
+        } else {
+            self.ensure_fwht_kv_slot_kernel(
+                eff_tile_key,
+                eff_tile_src,
+                eff_tile_func,
+                slot_descs.is_some(),
+            )?
+        };
         if v_mode_bits != V_MODE_Q8 {
             self.ensure_fwht_kv_kernel(
                 "attention_flash_lloyd_reduce_batched",
@@ -14711,6 +15931,148 @@ impl Gpu {
         Ok(())
     }
 
+    /// GQA-shared fwht4-K decode (gfx1100/gfx1151, H24/KV4/D256, GQA group 6).
+    /// One 256-thread workgroup per (kv head, tile) serves all six query
+    /// heads: each K/V tile is read once instead of once per head. Same
+    /// partials ABI and reduce as [`Self::attention_flash_fwht4`]; the
+    /// tile kernel covers v_mode 8 (Q8_0 V) only and refuses every other
+    /// mode (the scalar tile serves them, host-gated at the dispatch site).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_flash_fwht4_tile_gqa_gfx11(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        pos_buf: &DeviceBuffer,
+        signs1: &GpuTensor,
+        signs2: &GpuTensor,
+        seq_len_hint: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        partials: &GpuTensor,
+        v_mode_bits: i32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "attention_flash_fwht4_tile_gqa_gfx11 requires gfx1100/gfx1151",
+            ));
+        }
+        if n_heads != 24 || n_kv_heads != 4 || head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "attention_flash_fwht4_tile_gqa_gfx11 requires H24/KV4/D256",
+            ));
+        }
+        if v_mode_bits != 8 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "attention_flash_fwht4_tile_gqa_gfx11 requires v_mode 8 (Q8_0 V)",
+            ));
+        }
+        const TILE_SIZE: usize = 128;
+        let max_tiles = (max_seq + TILE_SIZE - 1) / TILE_SIZE;
+        let actual_tiles = (seq_len_hint + TILE_SIZE - 1) / TILE_SIZE;
+        let launch_tiles = replay_stable_tile_count(
+            actual_tiles,
+            max_tiles,
+            self.graphs.capture_mode,
+            self.replay.is_recording(),
+        );
+
+        self.ensure_kernel(
+            "attention_flash_fwht4_tile_gqa_gfx11",
+            kernels::ATTENTION_FLASH_FWHT4_TILE_GQA_GFX11_SRC,
+            "attention_flash_fwht4_tile_gqa_gfx11",
+        )?;
+        {
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let mut q_ptr = q.buf.as_ptr();
+            let mut k_ptr = k_cache.buf.as_ptr();
+            let mut v_ptr = v_cache.buf.as_ptr();
+            let mut p_ptr = partials.buf.as_ptr();
+            let mut pos_ptr = pos_buf.as_ptr();
+            let mut s1_ptr = signs1.buf.as_ptr();
+            let mut s2_ptr = signs2.buf.as_ptr();
+            let mut nh = n_heads as i32;
+            let mut nkv = n_kv_heads as i32;
+            let mut hd = head_dim as i32;
+            let mut ms = max_seq as i32;
+            let mut sc = scale;
+            let mut ts = TILE_SIZE as i32;
+            let mut mt = max_tiles as i32;
+            let mut vm = v_mode_bits;
+            let mut params: Vec<*mut c_void> = vec![
+                &mut q_ptr as *mut _ as *mut c_void,
+                &mut k_ptr as *mut _ as *mut c_void,
+                &mut v_ptr as *mut _ as *mut c_void,
+                &mut p_ptr as *mut _ as *mut c_void,
+                &mut pos_ptr as *mut _ as *mut c_void,
+                &mut s1_ptr as *mut _ as *mut c_void,
+                &mut s2_ptr as *mut _ as *mut c_void,
+                &mut nh as *mut _ as *mut c_void,
+                &mut nkv as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut ms as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+                &mut ts as *mut _ as *mut c_void,
+                &mut mt as *mut _ as *mut c_void,
+                &mut vm as *mut _ as *mut c_void,
+            ];
+            // One workgroup per (kv head, tile); block 256. Static LDS only
+            // (~17.5 KB: V slab + Q + scores, Q8 V); no dynamic shared use.
+            // No K LDS — keys are partitioned across the 8 waves (16 each)
+            // and read straight from global with scalar-identical addressing.
+            // Cap Y like the Q8 GQA tile so a graph-captured grid does not
+            // dispatch thousands of idle workgroups.
+            let grid_y = launch_tiles.min(512);
+            self.launch_maybe_blob(
+                "attention_flash_fwht4_tile_gqa_gfx11",
+                [n_kv_heads as u32, grid_y as u32, 1],
+                [256, 1, 1],
+                0,
+                &mut params,
+                || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(q_ptr);
+                    b.push_ptr(k_ptr);
+                    b.push_ptr(v_ptr);
+                    b.push_ptr(p_ptr);
+                    b.push_ptr(pos_ptr);
+                    b.push_ptr(s1_ptr);
+                    b.push_ptr(s2_ptr);
+                    b.push_i32(nh);
+                    b.push_i32(nkv);
+                    b.push_i32(hd);
+                    b.push_i32(ms);
+                    b.push_f32(sc);
+                    b.push_i32(ts);
+                    b.push_i32(mt);
+                    b.push_i32(vm);
+                    b
+                },
+            )?;
+        }
+
+        self.attention_flash_fwht_reduce(
+            partials,
+            out,
+            pos_buf,
+            signs1,
+            signs2,
+            n_heads,
+            head_dim,
+            TILE_SIZE,
+            max_tiles,
+            v_mode_bits,
+        )?;
+        Ok(())
+    }
+
     /// Flash attention for asym2 KV (K at rotated 2-bit, V at Q8_0 normal space).
     /// Flash attention for fwht2 KV (K FWHT-rotated 2-bit, V at Q8_0).
     pub fn attention_flash_fwht2(
@@ -15299,6 +16661,79 @@ impl Gpu {
         }
     }
 
+    /// Bidirectional GQA ViT attention for the LFM3-VL vision tower. Separate
+    /// Q/K/V buffers with distinct head counts (e.g. 16 Q / 8 KV). Every query
+    /// patch attends to every key patch in the same frame (no causal mask).
+    pub fn vit_attention_gqa_f32(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        out: &GpuTensor,
+        n: usize,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "vit_attention_gqa_f32",
+            kernels::VIT_ATTENTION_GQA_SRC,
+            "vit_attention_gqa_f32",
+        )?;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut qp = q.buf.as_ptr();
+        let mut kp = k.buf.as_ptr();
+        let mut vp = v.buf.as_ptr();
+        let mut op = out.buf.as_ptr();
+        let mut ni = n as i32;
+        let mut nh = n_heads as i32;
+        let mut nk = n_kv as i32;
+        let mut hd = head_dim as i32;
+        let mut sc = scale;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        // GRID-1: N is flattened onto gridDim.x ([n_heads * N]) — gridDim.y
+        // caps at 65535 and the LFM3-VL pixel budget reaches N ≈ 65536. The
+        // kernel tiles the key loop (VIT_ATTN_TILE), so the LDS scratch is a
+        // fixed tile + reduction workspace instead of N floats — the old
+        // (N + block) * 4 bytes exceeded the ~64 KB workgroup LDS ceiling at
+        // N ≳ 16k. Must match the kernel's `#define VIT_ATTN_TILE`.
+        const VIT_ATTN_TILE: usize = 2048;
+        let block_size: u32 = 256; // power of two; ≥ head_dim for the VL shape
+        let shared_mem = ((VIT_ATTN_TILE + block_size as usize) * 4) as u32;
+        let grid_x = (n_heads * n) as u32;
+        self.launch_maybe_blob(
+            "vit_attention_gqa_f32",
+            [grid_x, 1, 1],
+            [block_size, 1, 1],
+            shared_mem,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(qp);
+                b.push_ptr(kp);
+                b.push_ptr(vp);
+                b.push_ptr(op);
+                b.push_i32(ni);
+                b.push_i32(nh);
+                b.push_i32(nk);
+                b.push_i32(hd);
+                b.push_f32(sc);
+                b
+            },
+        )
+    }
+
     /// Apply 2D rotary positional embedding to the Q and K halves of a packed
     /// QKV buffer for the Qwen3.5-VL vision tower (V is left untouched).
     ///
@@ -15356,14 +16791,14 @@ impl Gpu {
     }
 
     /// Q-tiled flash-style ViT self-attention: same packed-QKV contract as
-    /// [`Gpu::vit_attention_f32`], but QB=16 queries per block share each
+    /// [`Gpu::vit_attention_f32`], but up to 64 queries per block share each
     /// K/V tile pulled through LDS (online softmax, no full-row score
-    /// buffer), cutting the DRAM re-read traffic by ~16×. This is the
-    /// production path for the vision tower — the naive kernel measured
-    /// 1.02 s/layer at N=4624 on gfx1101 (25.5 s per 68x68-grid image);
-    /// this variant should land two orders under it. Requires
-    /// head_dim <= 128 (any head_dim, not only multiples of 16: the lane
-    /// tail is guarded in the kernel).
+    /// buffer), cutting the DRAM re-read traffic by the query-tile size.
+    /// This is the production path for the vision tower — the naive kernel
+    /// measured 1.02 s/layer at N=4624 on gfx1101 (25.5 s per 68x68-grid
+    /// image); this variant measured 122.0 ms per call at N=7564/hd=64.
+    /// Requires head_dim <= 128 (any head_dim, not only multiples of 16:
+    /// the lane tail is guarded in the kernel).
     pub fn vit_attention_qtiled_f32(
         &mut self,
         qkv: &GpuTensor,
@@ -15393,6 +16828,11 @@ impl Gpu {
             "vit_attention_qtiled_f32",
         )?;
         let func = &self.functions["vit_attention_qtiled_f32"];
+        // Wave64 arches get the halved block size the kernel declares in
+        // `__launch_bounds__` (see `vit_qtiled_max_threads`).
+        let (qpb, shared_mem) =
+            vit_qtiled_launch(head_dim, vit_qtiled_max_threads(self.arch_caps.is_wave32()))
+                .map_err(|why| hip_bridge::HipError::new(0, &why))?;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let mut qp = qkv.buf.as_ptr();
         let mut op = out.buf.as_ptr();
@@ -15401,6 +16841,10 @@ impl Gpu {
         let mut nh = num_heads as i32;
         let mut hd = head_dim as i32;
         let mut sc = scale;
+        let mut qb = qpb as i32;
+        // The kernel's own carve-up must fit what we allocated here; it
+        // traps when it does not (see vit_qtiled_launch).
+        let mut lds_limit = shared_mem as i32;
         let mut params: Vec<*mut c_void> = vec![
             &mut qp as *mut _ as *mut c_void,
             &mut op as *mut _ as *mut c_void,
@@ -15409,21 +16853,14 @@ impl Gpu {
             &mut nh as *mut _ as *mut c_void,
             &mut hd as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
+            &mut qb as *mut _ as *mut c_void,
+            &mut lds_limit as *mut _ as *mut c_void,
         ];
-        // Layout must mirror the kernel's smem carve-up (QB=16, K_TILE=64):
-        // k_tile + q_tile + s_tile + ws_max + ws_sum + m_l + out_run. (V is
-        // deliberately NOT staged in LDS — each (j, d) element is read by
-        // exactly one lane, so there is no intra-block reuse to pay for.)
-        const QB: usize = 16;
-        const K_TILE: usize = 64;
-        let shared_mem =
-            ((K_TILE * head_dim + 2 * QB * head_dim + QB * K_TILE + 2 * QB * 16 + QB * 2) * 4)
-                as u32;
         unsafe {
             self.hip.launch_kernel(
                 func,
-                [num_heads as u32, (n as u32).div_ceil(QB as u32), 1],
-                [256, 1, 1],
+                [num_heads as u32, (n as u32).div_ceil(qpb as u32), 1],
+                [(qpb * 16) as u32, 1, 1],
                 shared_mem,
                 self.stream_ref(),
                 &mut params,
@@ -15700,12 +17137,12 @@ impl Gpu {
         }
     }
 
-    /// Faithful non-causal sliding-window DFlash attention (scalar, tiled
+    /// Faithful sliding-window DFlash attention (scalar, tiled
     /// online-softmax). Reuses the `attention_dflash_f32` algorithm and
     /// launch conventions, adding visibility masking per the shared
     /// contract.
     ///
-    /// Contract (mirrors upstream DFlash2 `is_causal=false`):
+    /// Contract (supports both `is_causal=false` and `is_causal=true`):
     /// - Q: [B * n_heads    * head_dim]  (block queries at positions base .. base+B-1)
     /// - K: [L * n_kv_heads * head_dim]  where L = ctx_span + B
     /// - V: [L * n_kv_heads * head_dim]
@@ -15717,6 +17154,8 @@ impl Gpu {
     ///   visible to query qi iff `abs((ctx_span + qi) - kj) < sliding_window`.
     ///   This retains bidirectional within-block attention and matches
     ///   DFlash2's non-causal window. Context positions are contiguous.
+    ///   `causal` (a draft with `is_causal: true`) also hides every key
+    ///   after the query: `0 <= (ctx_span + qi) - kj < sliding_window`.
     /// - GQA: n_heads must be divisible by n_kv_heads.
     /// - Numerical structure: dot-product unroll, cooperative
     ///   V-accumulation, and tiled online-softmax are preserved verbatim
@@ -15742,6 +17181,7 @@ impl Gpu {
         head_dim: usize,
         ctx_span: usize,
         sliding_window: usize,
+        causal: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
         // ── Validation: dimensions and window ─────────────────────────
@@ -15818,6 +17258,7 @@ impl Gpu {
         let ts = tile_size as i32;
         let cs = ctx_span as i32;
         let sw = sliding_window as i32;
+        let causal_i = i32::from(causal);
         let mut params: Vec<*mut c_void> = vec![
             &q_ptr as *const _ as *mut c_void,
             &k_ptr as *const _ as *mut c_void,
@@ -15832,6 +17273,7 @@ impl Gpu {
             &ts as *const _ as *mut c_void,
             &cs as *const _ as *mut c_void,
             &sw as *const _ as *mut c_void,
+            &causal_i as *const _ as *mut c_void,
         ];
         self.launch_maybe_blob(
             "attention_dflash_sliding_f32",
@@ -15854,6 +17296,7 @@ impl Gpu {
                 blob.push_i32(ts);
                 blob.push_i32(cs);
                 blob.push_i32(sw);
+                blob.push_i32(causal_i);
                 blob
             },
         )
@@ -15890,6 +17333,7 @@ impl Gpu {
             head_dim,
             ctx_span,
             sliding_window,
+            false,
         )
     }
 
@@ -21979,6 +23423,22 @@ fn pack_attention_q8_0_fa2_gqa_gfx11_kernarg(
     b
 }
 
+/// `*_vmm_paged` symbol of a q8/fp8 descriptor-aware kernel. Only the tiers
+/// the VMM-paged backend admits in phase 1 are listed.
+///
+/// `attention_q8_0_flash_prefill_wmma` is deliberately absent: its VMM-paged
+/// load goes through `attention_q8_0_flash_prefill_wmma_slots_impl` (module
+/// `..._gfx11_hd<d>[_splitq]_vmm_paged`), and the only caller of this helper
+/// asserts that a descriptor grid never takes the WMMA tile
+/// (`launch_asym_flash_batched_variant`), so a variant here could not be
+/// requested by either side.
+fn kv_slot_vmm_paged_symbol(func: &str) -> Option<&'static str> {
+    Some(match func {
+        "attention_flash_q8_0_tile_batched" => "attention_flash_q8_0_tile_batched_vmm_paged",
+        _ => return None,
+    })
+}
+
 /// `*_paged` symbol of a descriptor-aware kernel launched through the
 /// FWHT/turbo assembler, or `None` when the kernel has no paged variant.
 fn kv_slot_paged_symbol(func: &str) -> Option<&'static str> {
@@ -22341,6 +23801,53 @@ mod tests {
         for bad in [0usize, 8, 272, 512] {
             assert!(
                 encoder_qtiled_tile(bad).is_err(),
+                "head_dim {bad} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn vit_qtiled_launch_matches_the_kernel_carve_up() {
+        use super::{vit_qtiled_launch, vit_qtiled_max_threads};
+        // The production vision tower on wave32: hd=64 gets the largest
+        // query tile (64 queries = 1024 threads) and stays inside 64 KB.
+        let wave32 = vit_qtiled_max_threads(true);
+        let (qpb, bytes) = vit_qtiled_launch(64, wave32).unwrap();
+        assert_eq!(qpb, 64);
+        assert_eq!(bytes, 51_968, "hd=64/qpb=64 carve-up (kernel header)");
+        assert!(qpb * 16 <= wave32, "block must not exceed the thread max");
+        assert!(bytes as usize <= 64 * 1024, "{bytes} B overflows LDS");
+        // Wave64 halves the block (the kernel's launch bounds do too), so
+        // every head_dim must still find a legal tile inside 512 threads.
+        let wave64 = vit_qtiled_max_threads(false);
+        assert_eq!(wave64, 512);
+        for hd in [1usize, 16, 64, 70, 72, 80, 96, 112, 128] {
+            let (qpb, bytes) = vit_qtiled_launch(hd, wave64).unwrap();
+            assert!(qpb >= 16 && qpb % 16 == 0, "head_dim {hd}: qpb {qpb}");
+            assert!(qpb * 16 <= wave64, "head_dim {hd}: block too large");
+            assert!(
+                bytes as usize <= 64 * 1024,
+                "head_dim {hd}: {bytes} B overflows LDS"
+            );
+        }
+        assert_eq!(vit_qtiled_launch(64, wave64).unwrap(), (32, 34_688));
+        // Wider heads buy LDS and must fall back to a smaller query tile;
+        // non-multiples of 16 (the Qwen ViT's 72) keep the Q-tiled path
+        // because the kernel guards the lane tail.
+        for hd in [1usize, 16, 70, 72, 80, 96, 112, 128] {
+            let (qpb, bytes) = vit_qtiled_launch(hd, wave32).unwrap();
+            assert!(qpb >= 16 && qpb % 16 == 0, "head_dim {hd}: qpb {qpb}");
+            assert!(qpb * 16 <= wave32, "head_dim {hd}: block too large");
+            assert!(
+                bytes as usize <= 64 * 1024,
+                "head_dim {hd}: {bytes} B overflows LDS"
+            );
+        }
+        assert_eq!(vit_qtiled_launch(128, wave32).unwrap().0, 32);
+        // Out-of-contract shapes refuse rather than sizing a wrong carve-up.
+        for bad in [0usize, 129, 256] {
+            assert!(
+                vit_qtiled_launch(bad, wave32).is_err(),
                 "head_dim {bad} must refuse"
             );
         }

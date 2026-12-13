@@ -6,47 +6,14 @@
 //! store's DFlash lanes). See [`draft_forward_lanes`].
 
 use super::{
-    draft_dtod_at, draft_ffn_layer, gemm_dispatch, ordered_draft, ring_segments, upload_slice_i32,
-    DflashConfig, DflashLayerWeights, DflashScratch, DflashWeights, DraftCtxMode,
-    DRAFT_LANE_WS_ROWS,
+    draft_dtod_at, draft_ffn_layer, gemm_dispatch, ring_segments, upload_slice_i32, DflashConfig,
+    DflashLayerWeights, DflashScratch, DflashWeights, DraftCtxMode, DRAFT_LANE_WS_ROWS,
 };
 use crate::llama::{rotate_x_mq_batched_for, WeightTensor};
 use hip_bridge::HipResult;
 use rdna_compute::draft_lane_conv::{DraftConvLane, DRAFT_CONV_LANES_MAX};
 use rdna_compute::draft_lane_rows::{DraftRowSpan, DRAFT_ROW_SPANS_MAX};
 use rdna_compute::{DType, Gpu, GpuTensor};
-
-/// `HIPFIRE_CB_DRAFT_LANE_CONV` (developer var; `0` is the kill switch):
-/// whether the DFlash2 prepare/finish convolutions of the batched lane draft
-/// run as one lane-batched launch per stage instead of one launch per lane
-/// (`Gpu::dynamic_causal_conv_f32_lanes`; exact gfx1201, never during graph
-/// capture, replay recording or G0 observation). Every output byte is
-/// identical either way; off restores the per-lane launches.
-static CB_DRAFT_LANE_CONV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_CB_DRAFT_LANE_CONV").map_or(true, |v| v.trim() != "0")
-});
-
-/// Is the lane-batched draft convolution enabled for this process?
-fn draft_lane_conv_enabled() -> bool {
-    *CB_DRAFT_LANE_CONV
-}
-
-/// `HIPFIRE_CB_DRAFT_LANE_CTX` (developer var; `0` is the kill switch):
-/// whether the per-lane `fc` projection and the per-layer context K/V fill of
-/// the batched lane draft run as packed, lane-batched stages (gather, grouped
-/// rotate + GEMM per singleton arithmetic class, one norm, one RoPE, one
-/// scatter) instead of one GEMM chain per lane segment. Exact gfx1201, MQ4G256V2
-/// weights, `ordered_draft()`, never during graph capture, replay recording or
-/// G0 observation. Every output byte is identical either way; `0` restores the
-/// per-lane loops.
-static CB_DRAFT_LANE_CTX: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_CB_DRAFT_LANE_CTX").map_or(true, |v| v.trim() != "0")
-});
-
-/// Is the lane-batched ctx/fc path enabled for this process?
-pub(super) fn draft_lane_ctx_enabled() -> bool {
-    *CB_DRAFT_LANE_CTX
-}
 
 /// One lane of [`draft_forward_lanes`]: its own draft scratch (context rings,
 /// projection watermarks) and the singleton `draft_dflash_forward_rank`
@@ -274,7 +241,7 @@ fn lane_fc_fill(
     Ok(())
 }
 
-// ─── Lane-batched fc / context fill (`HIPFIRE_CB_DRAFT_LANE_CTX`) ─────────
+// ─── Lane-batched fc / context fill ─────────
 //
 // Every ORIGINAL segment (an fc `ring_segments` piece, or one step of the
 // ctx-fill loop) keeps the arithmetic class today's per-lane code gives it:
@@ -438,15 +405,13 @@ fn wmma_chunk(rem: usize) -> usize {
     }
 }
 
-/// Process-level admission of the batched ctx/fc stages: switch on, exact
+/// Process-level admission of the batched ctx/fc stages: exact
 /// gfx1201, no graph capture / replay recording / G0 observation, no
-/// calibration tap armed, `ordered_draft()`, and the shared workspace plus the
+/// calibration tap armed, and the shared workspace plus the
 /// FWHT rotation scratch present. Per-stage (per-weight, per-plan) checks are
 /// in [`pool_admitted`].
-fn lane_rows_admitted(gpu: &Gpu, shared: &DflashScratch, ordered: bool) -> bool {
-    draft_lane_ctx_enabled()
-        && ordered
-        && gpu.arch == "gfx1201"
+fn lane_rows_admitted(gpu: &Gpu, shared: &DflashScratch) -> bool {
+    gpu.arch == "gfx1201"
         && !gpu.graphs.capture_mode
         && !gpu.replay.is_recording()
         && !gpu.replay.is_g0_observing()
@@ -731,7 +696,6 @@ fn lane_attention(
     shared: &DflashScratch,
     li: usize,
     g: &LaneGeo,
-    ordered: bool,
 ) -> HipResult<()> {
     let kvd = cfg.kv_dim();
     let qd = cfg.q_dim();
@@ -765,7 +729,6 @@ fn lane_attention(
         let seg_bytes = len * kvd * 4;
         draft_dtod_at(
             gpu,
-            ordered,
             &k_cat_l.buf,
             cat_off,
             &k_cache_layer.buf,
@@ -774,7 +737,6 @@ fn lane_attention(
         )?;
         draft_dtod_at(
             gpu,
-            ordered,
             &v_cat_l.buf,
             cat_off,
             &v_cache_layer.buf,
@@ -785,7 +747,6 @@ fn lane_attention(
     }
     draft_dtod_at(
         gpu,
-        ordered,
         &k_cat_l.buf,
         cat_off,
         &shared.k_noise.buf,
@@ -794,7 +755,6 @@ fn lane_attention(
     )?;
     draft_dtod_at(
         gpu,
-        ordered,
         &v_cat_l.buf,
         cat_off,
         &shared.v_noise.buf,
@@ -804,42 +764,49 @@ fn lane_attention(
     let q_view = shared.q.sub_offset(g.off * qd, b * qd);
     let out_view = shared.attn_out.sub_offset(g.off * qd, b * qd);
     let is_swa_layer = g.windowed && (g.all_sliding_windowed || !is_full_layer);
-    if is_swa_layer {
-        gpu.attention_dflash_sliding_f32(
-            &q_view,
-            k_cat_l,
-            v_cat_l,
-            &out_view,
-            b,
-            span + b,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            hd,
-            span,
-            swa_w,
-        )?;
-    } else {
-        use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
-        let ctx = DispatchCtx::new(gpu);
-        let family = attention_family();
-        family
-            .run_full_attention(
-                &ctx,
-                gpu,
-                &FullAttnParams {
-                    key: KernelKey::AttnFullF32,
-                    q: &q_view,
-                    k: k_cat_l,
-                    v: v_cat_l,
-                    out: &out_view,
-                    n: b,
-                    seq_len: span + b,
-                    n_heads: cfg.n_heads,
-                    n_kv_heads: cfg.n_kv_heads,
-                    head_dim: hd,
-                },
-            )
-            .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
+    match cfg
+        .select_attention_route(is_swa_layer)
+        .map_err(|msg| hip_bridge::HipError::new(0, &msg))?
+    {
+        super::DraftAttentionRoute::Sliding { causal } => {
+            gpu.attention_dflash_sliding_f32(
+                &q_view,
+                k_cat_l,
+                v_cat_l,
+                &out_view,
+                b,
+                span + b,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                hd,
+                span,
+                swa_w,
+                causal,
+            )?;
+        }
+        super::DraftAttentionRoute::Full => {
+            use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
+            let ctx = DispatchCtx::new(gpu);
+            let family = attention_family();
+            family
+                .run_full_attention(
+                    &ctx,
+                    gpu,
+                    &FullAttnParams {
+                        key: KernelKey::AttnFullF32,
+                        q: &q_view,
+                        k: k_cat_l,
+                        v: v_cat_l,
+                        out: &out_view,
+                        n: b,
+                        seq_len: span + b,
+                        n_heads: cfg.n_heads,
+                        n_kv_heads: cfg.n_kv_heads,
+                        head_dim: hd,
+                    },
+                )
+                .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
+        }
     }
     Ok(())
 }
@@ -875,7 +842,7 @@ fn lane_attention(
 /// shared one in shape (checked), and MQ draft weights with no shared
 /// rotation buffer are an error, not a panic.
 ///
-/// Lane-batched ctx/fc (`HIPFIRE_CB_DRAFT_LANE_CTX`, default on): when the
+/// Lane-batched ctx/fc: when the
 /// shared scratch carries a [`super::DraftLaneWorkspace`], the device is exact
 /// gfx1201 and no capture/replay/G0 is active, the `fc` projection and each
 /// layer's context fill of all lanes run as packed stages grouped by the
@@ -931,36 +898,33 @@ pub fn draft_forward_lanes(
     );
 
     // ── Per-lane geometry, key positions, context projection ─────────────
-    let ordered = ordered_draft();
     // Owned staging (capacity `max_block_size >= total`, never grown).
     shared.lane_positions_q.clear();
     for lane in lanes.iter() {
         shared.lane_positions_q.extend_from_slice(lane.positions_q);
     }
-    if ordered {
-        // Every host position upload precedes the draft body, so no
-        // synchronous H2D drains the queue between the lane fc GEMMs. The fc
-        // GEMMs and hidden norms read no positions; every position reader
-        // (context RoPE, query/noise RoPE) still runs after its upload.
-        for lane in lanes.iter() {
-            assert_eq!(
-                lane.positions_k.len(),
-                lane.ctx_len + lane.b,
-                "positions_k size"
-            );
-            let ls = &*lane.scratch;
-            upload_slice_i32(
-                gpu,
-                &ls.positions_k,
-                lane_key_positions(ls, lane.positions_k, lane.ctx_len),
-            )?;
-        }
-        upload_slice_i32(gpu, &shared.positions_q, &shared.lane_positions_q)?;
+    // Every host position upload precedes the draft body, so no
+    // synchronous H2D drains the queue between the lane fc GEMMs. The fc
+    // GEMMs and hidden norms read no positions; every position reader
+    // (context RoPE, query/noise RoPE) still runs after its upload.
+    for lane in lanes.iter() {
+        assert_eq!(
+            lane.positions_k.len(),
+            lane.ctx_len + lane.b,
+            "positions_k size"
+        );
+        let ls = &*lane.scratch;
+        upload_slice_i32(
+            gpu,
+            &ls.positions_k,
+            lane_key_positions(ls, lane.positions_k, lane.ctx_len),
+        )?;
     }
-    // Lane-batched ctx/fc (`HIPFIRE_CB_DRAFT_LANE_CTX`): admission and the fc
+    upload_slice_i32(gpu, &shared.positions_q, &shared.lane_positions_q)?;
+    // Lane-batched ctx/fc: admission and the fc
     // row plan are decided here, before any lane state is written. `None`
     // keeps the per-lane loops below.
-    let lane_ctx_on = lane_rows_admitted(gpu, &*shared, ordered);
+    let lane_ctx_on = lane_rows_admitted(gpu, &*shared);
     let fc_plan = if lane_ctx_on {
         plan_fc(gpu, weights, cfg, &*shared, &*lanes)
     } else {
@@ -1002,13 +966,6 @@ pub fn draft_forward_lanes(
                 );
             }
         }
-        if !ordered {
-            upload_slice_i32(
-                gpu,
-                &ls.positions_k,
-                lane_key_positions(ls, lane.positions_k, l),
-            )?;
-        }
         let cached_rows = ls.thlog.proj_cached_rows();
         if fc_plan.is_none() {
             lane_fc_fill(gpu, weights, cfg, &*ls, &*shared, l, swa_w, cached_rows)?;
@@ -1028,7 +985,7 @@ pub fn draft_forward_lanes(
     }
     // Lane-batched fc over every lane's original segments (planned and
     // admitted before the loop above; nothing was written for the lanes whose
-    // fc it covers). Positions were uploaded up front (`ordered`).
+    // fc it covers). Positions were uploaded up front.
     if let Some(plan) = &fc_plan {
         if plan.ns > 0 {
             // Same 64-row scope as the per-lane fc: outside it.
@@ -1038,17 +995,13 @@ pub fn draft_forward_lanes(
             r?;
         }
     }
-    if !ordered {
-        upload_slice_i32(gpu, &shared.positions_q, &shared.lane_positions_q)?;
-    }
 
     // ── Per-layer decoder ────────────────────────────────────────────────
     let rows = total;
     // Lane table of the lane-batched convolution, built once from the lane
-    // geometry. `None` (kill switch, non-gfx1201, capture/replay/G0, more
+    // geometry. `None` (non-gfx1201, capture/replay/G0, more
     // lanes than the table holds) keeps the per-lane launches below.
-    let conv_lanes: Option<Vec<DraftConvLane>> = (draft_lane_conv_enabled()
-        && geos.len() <= DRAFT_CONV_LANES_MAX
+    let conv_lanes: Option<Vec<DraftConvLane>> = (geos.len() <= DRAFT_CONV_LANES_MAX
         && geos.iter().all(|g_| g_.b > 0)
         && gpu.draft_lane_conv_admitted())
     .then(|| {
@@ -1068,7 +1021,6 @@ pub fn draft_forward_lanes(
         let layer = &weights.layers[li];
         draft_dtod_at(
             gpu,
-            ordered,
             &shared.residual.buf,
             0,
             &shared.x.buf,
@@ -1204,7 +1156,7 @@ pub fn draft_forward_lanes(
         )?;
 
         for (lane, g_) in lanes.iter().zip(&geos) {
-            lane_attention(gpu, cfg, lane.scratch, shared, li, g_, ordered)?;
+            lane_attention(gpu, cfg, lane.scratch, shared, li, g_)?;
         }
 
         // wo lands in x (the non-fused route), then the DFlash2 finish
@@ -1270,7 +1222,6 @@ pub fn draft_forward_lanes(
         ) {
             draft_dtod_at(
                 gpu,
-                ordered,
                 &shared.residual.buf,
                 0,
                 &shared.x.buf,

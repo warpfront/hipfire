@@ -103,11 +103,11 @@ pub enum StreamMixStage<'a> {
         controls: StreamControls<'a>,
     },
     /// [`Route`](Self::Route) followed by [`Aggregate`](Self::Aggregate) of the same
-    /// site, outputs bit-identical to running the two stages in order. With
-    /// `HIPFIRE_RAON_MHC_FUSED=1` (gfx-independent, prefill rows >=
-    /// [`MHC_FUSED_MIN_ROWS`], supported geometry) the old streams are read once for
-    /// both the weightless RMS and the aggregate instead of twice; otherwise it
-    /// launches the two stages.
+    /// site, outputs bit-identical to running the two stages in order. Where the
+    /// fused kernel is admitted (gfx-independent: prefill rows >=
+    /// [`MHC_FUSED_MIN_ROWS`] on a supported geometry) the old streams are read
+    /// once for both the weightless RMS and the aggregate instead of twice;
+    /// otherwise it launches the two stages.
     RouteAggregate {
         /// Old streams `[rows, n, width]` (read).
         streams: &'a GpuTensor,
@@ -146,6 +146,17 @@ pub enum StreamMixStage<'a> {
         norm: Option<StreamNorm<'a>>,
         /// `[rows, width]` (written).
         out: &'a GpuTensor,
+    },
+    /// Copy the `rows` stream rows (`n * width` wide) into an F32 plane at row
+    /// stride `dst_row_stride`, column `dst_col` (a speculative drafter's
+    /// carrier capture, or an observer's F32 view of BF16 streams). BF16
+    /// streams are widened exactly; F32 streams are copied.
+    Capture {
+        streams: &'a GpuTensor,
+        /// F32, written at `[r * dst_row_stride + dst_col, +n * width)`.
+        dst: &'a GpuTensor,
+        dst_row_stride: usize,
+        dst_col: usize,
     },
 }
 
@@ -190,6 +201,28 @@ impl StreamMixOp<'_> {
                 StreamChart::HelmertBounded { .. } => {}
             }
         }
+        if let StreamMixStage::Capture {
+            dst,
+            dst_row_stride,
+            dst_col,
+            ..
+        } = &self.stage
+        {
+            let row = self.streams * self.width;
+            let need = (self.rows - 1)
+                .checked_mul(*dst_row_stride)
+                .and_then(|n| n.checked_add(*dst_col + row))
+                .ok_or_else(|| geometry("capture extent overflows"))?;
+            if dst.dtype != DType::F32 || *dst_row_stride < row || dst.numel() < need {
+                return Err(geometry(format!(
+                    "capture of {} rows x {row} needs an F32 destination of {need} elements at \
+                     row stride >= {row} (got {:?} x {}, stride {dst_row_stride})",
+                    self.rows,
+                    dst.dtype,
+                    dst.numel()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -218,15 +251,14 @@ fn gamma<'a>(norm: Option<StreamNorm<'a>>) -> Option<StreamGamma<'a>> {
 /// Router-shaped calls (`m > SMALL_ROWS_SELECTOR_SHAPE_M`, F32 activation, `k` a
 /// multiple of 512) on an arch with the register-tiled kernels (gfx1201, gfx1100:
 /// [`small_rows_thresholds`]) run [`Gpu::gemm_bf16_small_rows`] at every row count, its
-/// profile picked by `n` and the arch's thresholds ([`small_rows_profile`]);
-/// `HIPFIRE_BF16W_SMALL_ROWS=0` restores the routes below.
+/// profile picked by `n` and the arch's thresholds ([`small_rows_profile`]).
 ///
 /// Otherwise `n < BF16_TILED_ROWS_MIN_N` (decode, speculative verify) and every arch
 /// but gfx1201 run `gemm_bf16_xf32_batched`. gfx1201 with `n >= BF16_TILED_ROWS_MIN_N`
 /// (prefill, Raon pp512..16384) runs the x-stationary `gemm_bf16_xf32_tiled_rows`,
 /// which reads each activation row once per 8*MPW outputs instead of once per
 /// output; its few-block grid is far slower at n = 1..16 and it measured slower on
-/// gfx1100. `HIPFIRE_BF16W_TILED_ROWS=0` runs the batched kernel everywhere.
+/// gfx1100.
 ///
 /// A tensor the loader kept F32 (its source values were not all exactly
 /// BF16-representable) runs `gemm_f32_batched`.
@@ -243,10 +275,7 @@ pub(crate) fn rows_gemm(
         DType::BF16 => {
             if let Some(profile) = small_rows_route(&gpu.arch, x.dtype == DType::BF16, m, k, n) {
                 gpu.gemm_bf16_small_rows(a, x, y, m, k, n, profile)
-            } else if n >= BF16_TILED_ROWS_MIN_N
-                && gpu.arch == "gfx1201"
-                && hipfire_config::developer_bool("HIPFIRE_BF16W_TILED_ROWS", true)
-            {
+            } else if bf16_tiled_rows_applies(&gpu.arch, n) {
                 gpu.gemm_bf16_xf32_tiled_rows(a, x, y, m, k, n)
             } else {
                 gpu.gemm_bf16_xf32_batched(a, x, y, m, k, n)
@@ -364,8 +393,7 @@ pub(crate) fn small_rows_profile(
 }
 
 /// [`small_rows_profile`] gated by K (the kernels need `k` a multiple of
-/// [`rdna_compute::gemm::BF16_SMALL_ROWS_K_MULTIPLE`]) and by `HIPFIRE_BF16W_SMALL_ROWS`
-/// (developer flag, default ON: bit-identical to the batched/tiled routes; `0` restores them).
+/// [`rdna_compute::gemm::BF16_SMALL_ROWS_K_MULTIPLE`]); bit-identical to the batched/tiled routes.
 fn small_rows_route(
     arch: &str,
     x_bf16: bool,
@@ -373,9 +401,7 @@ fn small_rows_route(
     k: usize,
     n: usize,
 ) -> Option<rdna_compute::gemm::Bf16SmallRowsProfile> {
-    if !k.is_multiple_of(rdna_compute::gemm::BF16_SMALL_ROWS_K_MULTIPLE)
-        || !hipfire_config::developer_bool("HIPFIRE_BF16W_SMALL_ROWS", true)
-    {
+    if !k.is_multiple_of(rdna_compute::gemm::BF16_SMALL_ROWS_K_MULTIPLE) {
         return None;
     }
     small_rows_profile(arch, x_bf16, m, n)
@@ -386,6 +412,11 @@ fn small_rows_route(
 /// `gemm_bf16_xf32_batched`.
 // selector-receipt: receipts/selectors/bf16_tiled_rows_min_n.json
 pub(crate) const BF16_TILED_ROWS_MIN_N: usize = 512;
+
+/// `gemm_bf16_xf32_tiled_rows` route: gfx1201 only, from `BF16_TILED_ROWS_MIN_N` rows up.
+fn bf16_tiled_rows_applies(arch: &str, n: usize) -> bool {
+    arch == "gfx1201" && n >= BF16_TILED_ROWS_MIN_N
+}
 
 /// True for a device tensor the selector / router GEMMs accept as the weight:
 /// BF16, or F32 when the loader kept the F32 values.
@@ -444,12 +475,11 @@ pub fn preload_stream_mix(gpu: &mut Gpu) -> Result<(), DispatchError> {
 /// speculative verify (rows <= 16) keep the two-stage chain.
 pub const MHC_FUSED_MIN_ROWS: usize = 64;
 
-/// `HIPFIRE_RAON_MHC_FUSED`: default ON (bit-identical); `0` kills; `1` fuses the Helmert route finalize into
-/// the aggregate (one pass over the old streams), `0` is the kill switch.
+/// Whether the Helmert route finalize fuses into the aggregate (one pass over the
+/// old streams): prefill batches of at least [`MHC_FUSED_MIN_ROWS`] rows on a
+/// supported geometry.
 fn mhc_fused_admitted(n: usize, width: usize, rows: usize) -> bool {
-    rows >= MHC_FUSED_MIN_ROWS
-        && Gpu::stream_mix_route_aggregate_supported(n, width)
-        && hipfire_config::developer_bool("HIPFIRE_RAON_MHC_FUSED", true)
+    rows >= MHC_FUSED_MIN_ROWS && Gpu::stream_mix_route_aggregate_supported(n, width)
 }
 
 /// Selector projection `selector_out[r, :] = selector . streams[r, :]` of a
@@ -473,7 +503,7 @@ fn helmert_selector_gemm(
     }
     if streams.dtype == DType::BF16 {
         // BF16 streams: the selector is read by the BF16-activation small-rows
-        // kernels (or their batched/tiled twins under the kill switches), all with the
+        // kernels (or their batched/tiled twins), all with the
         // lane-strided/shuffle-tree arithmetic of gemm_f32_batched (bit-identical outputs).
         if selector.dtype != DType::BF16 {
             return Err(geometry("BF16 streams need a BF16 selector weight"));
@@ -483,9 +513,7 @@ fn helmert_selector_gemm(
                 .gemm_bf16_small_rows(selector, streams, selector_out, zdim, x_dim, rows, profile)
                 .map_err(|e| hip_err("stream_mix selector gemm (BF16 streams)", e));
         }
-        let tiled = rows >= BF16_TILED_ROWS_MIN_N
-            && gpu.arch == "gfx1201"
-            && hipfire_config::developer_bool("HIPFIRE_BF16W_TILED_ROWS", true);
+        let tiled = bf16_tiled_rows_applies(&gpu.arch, rows);
         return gpu
             .gemm_bf16_xbf16_rows(selector, streams, selector_out, zdim, x_dim, rows, tiled)
             .map_err(|e| hip_err("stream_mix selector gemm (BF16 streams)", e));
@@ -645,6 +673,29 @@ pub fn execute_stream_mix(gpu: &mut Gpu, op: &StreamMixOp<'_>) -> Result<(), Dis
                 rounding,
             })
             .map_err(|e| hip_err("stream_mix mean", e)),
+        StreamMixStage::Capture {
+            streams,
+            dst,
+            dst_row_stride,
+            dst_col,
+        } => {
+            let row = n * width;
+            if streams.dtype == DType::BF16 {
+                gpu.stream_mix_widen_rows(streams, dst, rows, row, *dst_row_stride, *dst_col)
+            } else {
+                gpu.copy_rows_strided_f32(
+                    streams,
+                    dst,
+                    rows,
+                    row,
+                    row,
+                    *dst_row_stride,
+                    *dst_col,
+                    None,
+                )
+            }
+            .map_err(|e| hip_err("stream_mix capture", e))
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 //
-// gfx1201 all-rows BF16 GEMV (HIPFIRE_QWEN4_BF16_ALLROWS): up to four BF16 matrices reading the
+// gfx1201 all-rows BF16 GEMV: up to four BF16 matrices reading the
 // same [rows, K] F32 x (the Flash-Next MoE call's router + shared selector + shared gate/up, or
 // the shared down), 9..=64 rows, in ONE launch with every weight loaded once per block.
 //
@@ -170,7 +170,7 @@ BF16_ALLROWS_ENTRY(4, 4, 1, , 512)
 BF16_ALLROWS_ENTRY(4, 4, 5, u5, 512)
 
 // ---------------------------------------------------------------------------------------------
-// HC k4 all-rows (HIPFIRE_QWEN4_HC_K4_ALLROWS): `gemv_bf16_xf32_k4` of 9..=64 activation rows in ONE
+// HC k4 all-rows: `gemv_bf16_xf32_k4` of 9..=64 activation rows in ONE
 // launch. The k4 singleton splits each output row's K into quarters, four waves each running
 // `gemv_bf16_xf32_row` on their quarter (lane l: positions l * 8 + 256 * j of the quarter), folds
 // the quarter sums `(q0 + q1) + (q2 + q3)` and applies the optional `hc_act` epilogue (BF16 round

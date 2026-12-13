@@ -1,0 +1,3 @@
+### Internal: owned route row on gfx1201
+
+- **Added: gfx1201 hardware oracles and a pinned loaded-object row for the guarded fused route row.** The owned route-row pair is now admitted on exact gfx1201 as well as gfx1100 (the same HIP source recompiled for the target), so the incumbent, the split pair and the guarded fused kernel are compared bytewise on the R9700. railgun-cert pins the object the gfx1201 runtime loads as its own Conditional (`sealed_table`) row with its sidecar fixture; on gfx1201 it is bit for bit the offline probe object. The route-row hardware tests record their launches through the plan sink, which also reports the loaded code-object digest.
