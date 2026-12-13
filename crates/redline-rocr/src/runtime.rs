@@ -2441,6 +2441,59 @@ impl KernargPool {
         )
     }
 
+    /// Allocate one kernarg segment per entry of `kernels` out of a single
+    /// pool allocation.
+    ///
+    /// [`Self::allocate_for`] costs one `hsa_amd_memory_pool_allocate`, one
+    /// `hsa_amd_agents_allow_access` and a granule-sized zeroing per segment;
+    /// a retained tape of a thousand dispatches paid that a thousand times.
+    /// Here the pool is asked once. Segment `i` of the result is the kernarg
+    /// segment of `kernels[i]`: zeroed, `kernarg_segment_size` bytes long,
+    /// aligned to its kernel's required alignment (at least 64 bytes), and
+    /// followed by zero padding up to the next 64-byte boundary. Pool, access
+    /// grant and zeroing are those of [`Self::allocate_for`]; every view
+    /// publishes its host writes through [`KernargBuffer::publish_host_writes`]
+    /// exactly like an individually allocated segment.
+    ///
+    /// The arena is freed when the last view is dropped, so a view may outlive
+    /// every other view and the vector that returned it.
+    pub fn allocate_arena_for(
+        &self,
+        kernels: &[KernelMetadata],
+    ) -> Result<Vec<KernargBuffer>, RuntimeError> {
+        let segments = kernels
+            .iter()
+            .map(|metadata| {
+                (
+                    metadata.kernarg_segment_size as usize,
+                    (metadata.kernarg_segment_alignment as usize).max(16),
+                )
+            })
+            .collect::<Vec<_>>();
+        let (placed, total, alignment) = arena_layout(&segments)?;
+        let arena =
+            Arc::new(self.allocate_bytes(total, alignment, abi::AMD_MEMORY_POOL_STANDARD_FLAG)?);
+        Ok(placed
+            .into_iter()
+            .map(|segment| {
+                let pointer = arena.pointer.filter(|_| segment.length != 0).map(|base| {
+                    // SAFETY: `arena_layout` keeps `offset + stride <= total`
+                    // and the arena owns at least `total` bytes.
+                    unsafe { NonNull::new_unchecked(base.as_ptr().add(segment.offset)) }
+                });
+                KernargBuffer {
+                    pool: self.inner.clone(),
+                    device_local: self.inner.device_local,
+                    pointer,
+                    length: segment.length,
+                    allocation_size: segment.stride,
+                    budget_token: None,
+                    arena: Some(arena.clone()),
+                }
+            })
+            .collect())
+    }
+
     /// Allocate retained zeroed host-resident fine-grained standard memory.
     ///
     /// Same pool and zeroing path as [`Self::allocate_for`], with an explicit
@@ -2510,6 +2563,7 @@ impl KernargPool {
                 length: 0,
                 allocation_size: 0,
                 budget_token: None,
+                arena: None,
             });
         }
         let allocation_size = length
@@ -2608,6 +2662,7 @@ impl KernargPool {
             length,
             allocation_size,
             budget_token: reservation.map(emu_budget::Reservation::commit),
+            arena: None,
         })
     }
 }
@@ -2839,6 +2894,133 @@ fn query_pool(
     check_status(symbols, "hsa_amd_memory_pool_get_info", status)
 }
 
+/// Start alignment and size granule of every segment in a kernarg arena: one
+/// scalar-cache line, so a host patch of one segment never shares a line with
+/// its neighbour and a kernel that loads its whole segment line reads zero
+/// padding, not the next segment.
+const KERNARG_ARENA_ALIGNMENT: usize = 64;
+
+/// Placement of one segment inside a kernarg arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArenaSegment {
+    offset: usize,
+    length: usize,
+    /// `length` rounded up to [`KERNARG_ARENA_ALIGNMENT`]; zero for an empty segment.
+    stride: usize,
+}
+
+/// Lay out `(length, required alignment)` segments back to back. Returns the
+/// placements, the arena size, and the alignment the arena base must meet.
+fn arena_layout(
+    segments: &[(usize, usize)],
+) -> Result<(Vec<ArenaSegment>, usize, usize), RuntimeError> {
+    let mut placed = Vec::with_capacity(segments.len());
+    let mut cursor = 0_usize;
+    let mut arena_alignment = KERNARG_ARENA_ALIGNMENT;
+    for &(length, required) in segments {
+        if !required.is_power_of_two() {
+            return Err(RuntimeError::InvalidKernargAlignment(required));
+        }
+        if length == 0 {
+            placed.push(ArenaSegment {
+                offset: cursor,
+                length: 0,
+                stride: 0,
+            });
+            continue;
+        }
+        let alignment = required.max(KERNARG_ARENA_ALIGNMENT);
+        arena_alignment = arena_alignment.max(alignment);
+        let overflow = || RuntimeError::KernargSizeOverflow(length);
+        let offset = cursor.checked_add(alignment - 1).ok_or_else(overflow)? & !(alignment - 1);
+        let stride = length
+            .checked_add(KERNARG_ARENA_ALIGNMENT - 1)
+            .ok_or_else(overflow)?
+            & !(KERNARG_ARENA_ALIGNMENT - 1);
+        cursor = offset.checked_add(stride).ok_or_else(overflow)?;
+        placed.push(ArenaSegment {
+            offset,
+            length,
+            stride,
+        });
+    }
+    Ok((placed, cursor, arena_alignment))
+}
+
+#[cfg(test)]
+mod arena_layout_tests {
+    use super::*;
+
+    #[test]
+    fn segments_are_aligned_disjoint_and_padded_to_a_cache_line() {
+        let (placed, total, alignment) =
+            arena_layout(&[(80, 16), (8, 16), (200, 128), (64, 16), (1, 16)]).unwrap();
+        assert_eq!(alignment, 128);
+        let mut end = 0;
+        for (segment, (length, required)) in
+            placed
+                .iter()
+                .zip([(80, 16), (8, 16), (200, 128), (64, 16), (1, 16)])
+        {
+            assert_eq!(segment.length, length);
+            assert_eq!(segment.offset % required.max(KERNARG_ARENA_ALIGNMENT), 0);
+            assert_eq!(segment.stride % KERNARG_ARENA_ALIGNMENT, 0);
+            assert!(segment.stride >= length && segment.stride < length + 64);
+            assert!(segment.offset >= end, "segments must not overlap");
+            end = segment.offset + segment.stride;
+        }
+        assert_eq!(total, end);
+        assert_eq!(
+            placed[..2],
+            [
+                ArenaSegment {
+                    offset: 0,
+                    length: 80,
+                    stride: 128
+                },
+                ArenaSegment {
+                    offset: 128,
+                    length: 8,
+                    stride: 64
+                },
+            ]
+        );
+        // The 128-aligned segment skips from 192 to 256.
+        assert_eq!(placed[2].offset, 256);
+    }
+
+    #[test]
+    fn empty_segments_take_no_space() {
+        let (placed, total, alignment) = arena_layout(&[(0, 16), (0, 16)]).unwrap();
+        assert_eq!(total, 0);
+        assert_eq!(alignment, KERNARG_ARENA_ALIGNMENT);
+        assert!(
+            placed
+                .iter()
+                .all(|segment| segment.length == 0 && segment.stride == 0)
+        );
+        let (placed, total, _) = arena_layout(&[(16, 16), (0, 16), (16, 16)]).unwrap();
+        assert_eq!(total, 128);
+        assert_eq!(placed[2].offset, 64);
+    }
+
+    #[test]
+    fn invalid_alignment_and_overflow_are_refused() {
+        assert!(matches!(
+            arena_layout(&[(8, 24)]),
+            Err(RuntimeError::InvalidKernargAlignment(24))
+        ));
+        assert!(matches!(
+            arena_layout(&[(usize::MAX - 8, 16)]),
+            Err(RuntimeError::KernargSizeOverflow(_))
+        ));
+        assert!(matches!(
+            arena_layout(&[(usize::MAX / 2, 16), (usize::MAX / 2, 16)]),
+            Err(RuntimeError::KernargSizeOverflow(_))
+        ));
+    }
+}
+
 /// Fine-grained, GPU-accessible kernarg storage.
 ///
 /// The buffer may be modified only before its dispatch is submitted or after
@@ -2852,6 +3034,9 @@ pub struct KernargBuffer {
     allocation_size: usize,
     /// Emu capacity-ledger charge for this backing (`None` when emu is off).
     budget_token: Option<emu_budget::AllocationToken>,
+    /// The shared allocation a [`KernargPool::allocate_arena_for`] view lies
+    /// in. A view never frees memory; the arena is freed with its last view.
+    arena: Option<Arc<KernargBuffer>>,
 }
 
 impl fmt::Debug for KernargBuffer {
@@ -2873,7 +3058,8 @@ impl KernargBuffer {
     }
 
     /// Bytes the pool actually allocated (the length rounded up to the pool
-    /// granule): the extent of the VA range this buffer owns.
+    /// granule): the extent of the VA range this buffer owns. For an arena
+    /// view, the segment's padded extent inside the arena.
     pub fn allocation_size(&self) -> usize {
         self.allocation_size
     }
@@ -2939,6 +3125,11 @@ impl KernargBuffer {
 
 impl Drop for KernargBuffer {
     fn drop(&mut self) {
+        if self.arena.is_some() {
+            // A view into an arena: the arena frees the memory (and releases
+            // its emu charge) when its last view is gone.
+            return;
+        }
         if let Some(pointer) = self.pointer {
             // The owning graph guarantees all dispatches have completed.
             // SAFETY: pointer was allocated from this runtime memory pool and

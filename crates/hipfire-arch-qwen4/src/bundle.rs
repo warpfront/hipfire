@@ -4533,9 +4533,12 @@ impl Qwen4Bundle {
             .map_err(|error| BundleError::Forward(error.to_string()))
     }
 
-    /// Whether [`Self::mtp_append_rows`] can run on this GPU for this model.
-    pub(crate) fn mtp_append_rows_supported(&self, gpu: &Gpu) -> bool {
-        self.mtp.is_some() && Qwen4MtpGpu::append_rows_supported(gpu, &self.weights, &self.config)
+    /// The route [`Self::mtp_append_rows`] runs on this GPU for this model, or `None` when it
+    /// cannot run ([`Qwen4MtpGpu::append_rows_route`]).
+    pub(crate) fn mtp_append_route(&self, gpu: &Gpu) -> Option<crate::mtp_gpu::AppendRoute> {
+        self.mtp
+            .as_ref()?
+            .append_rows_route(gpu, &self.weights, &self.config)
     }
 
     /// The staged lane store's prompt-fill Append scratch as a non-owning view
@@ -6065,6 +6068,9 @@ impl Qwen4Bundle {
         )
         .map_err(BundleError::Forward)?;
         self.lanes = Some(store);
+        if let Some(forward) = self.execution.as_mut() {
+            forward.set_verify_lane_count(max_lanes);
+        }
         Ok(())
     }
 
@@ -6752,6 +6758,17 @@ impl Qwen4Bundle {
         if let Some(forward) = self.execution.as_mut() {
             forward.lane_exact = on;
         }
+    }
+
+    /// Lab: the engine's joint lane prompt ([`crate::lane_exec::prefill_joint`]) over admitted,
+    /// cold `(epoch, prompt)` lanes, in one wave.
+    #[cfg(feature = "lab")]
+    pub fn lab_prefill_joint(
+        &mut self,
+        gpu: &mut Gpu,
+        prompts: &[(hipfire_runtime::slot_batch::RequestEpoch, &[u32])],
+    ) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, String> {
+        crate::lane_exec::prefill_joint(self, gpu, prompts)
     }
 
     /// One prefill wave: every lane's rows forwarded together

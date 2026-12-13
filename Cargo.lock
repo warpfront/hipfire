@@ -1796,6 +1796,8 @@ dependencies = [
  "hipfire-cpu",
  "rayon",
  "rdna-compute",
+ "serde",
+ "serde_json",
  "smallvec",
 ]
 
