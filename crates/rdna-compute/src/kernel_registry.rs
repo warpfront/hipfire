@@ -3354,7 +3354,8 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "rank_head_select_pass",
                 "rank_head_select_collect",
                 "rank_head_rescore_mq6g256v2_k2048",
-                "rank_head_topk_merge_f32"
+                "rank_head_topk_merge_f32",
+                "rank_head_project_mq2g256v2_k2048_wmma_gfx12"
             ]
         );
     }

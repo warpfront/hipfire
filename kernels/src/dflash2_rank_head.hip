@@ -383,3 +383,158 @@ __global__ void rank_head_topk_merge_f32(
         }
     }
 }
+
+// Coalesced-LDS K-split WMMA overwrite-only MQ2G256V2 ranking projection for gfx1201
+// (`width == 2048`, `1..=16` rows).
+//
+// Each 4-wave (128-thread) workgroup covers 16 consecutive vocabulary rows:
+//   1. Fast path (`row0 + 16 <= vocab`): all 128 threads issue the full 9,216 B contiguous
+//      weight slab as one unrolled burst of 5 coalesced `global_load_b128` (`uint4`) loads into
+//      flat `sh_w[576]` LDS (zero div/mod).
+//   2. Each of the 4 waves processes 2 of the 8 K256 groups (K-split S=4), unpacking 2-bit quants
+//      via packed FP16 `0x64006400` bias + `v_pk_fma_f16`, converting F32 `X` inline to F16, and
+//      accumulating with `v_wmma_f32_16x16x16_f16_w32_gfx12`.
+//   3. The 4 waves fold their partials in the same LDS buffer and write coalesced 64-byte rows
+//      directly to `Y` (eliminating `zero_f32`, F32->F16 pre-pass, and output RMW).
+typedef _Float16 __attribute__((ext_vector_type(2))) rk_half2_t;
+typedef _Float16 __attribute__((ext_vector_type(8))) rk_half8_t;
+typedef float    __attribute__((ext_vector_type(8))) rk_float8_t;
+
+__device__ __forceinline__ rk_half8_t rk_dq8_mq2(
+    unsigned int pk16, rk_half2_t sc2, rk_half2_t zp2, rk_half2_t bias
+) {
+    const unsigned int u0 = (pk16 & 0x0003u) | ((pk16 & 0x000Cu) << 14) | 0x64006400u;
+    const unsigned int u1 = ((pk16 >> 4) & 0x0003u) | ((pk16 & 0x00C0u) << 10) | 0x64006400u;
+    const unsigned int u2 = ((pk16 >> 8) & 0x0003u) | ((pk16 & 0x0C00u) << 6) | 0x64006400u;
+    const unsigned int u3 = ((pk16 >> 12) & 0x0003u) | ((pk16 & 0xC000u) << 2) | 0x64006400u;
+    const rk_half2_t w0 = (__builtin_bit_cast(rk_half2_t, u0) + bias) * sc2 + zp2;
+    const rk_half2_t w1 = (__builtin_bit_cast(rk_half2_t, u1) + bias) * sc2 + zp2;
+    const rk_half2_t w2 = (__builtin_bit_cast(rk_half2_t, u2) + bias) * sc2 + zp2;
+    const rk_half2_t w3 = (__builtin_bit_cast(rk_half2_t, u3) + bias) * sc2 + zp2;
+    rk_half8_t out;
+    out[0] = w0[0]; out[1] = w0[1];
+    out[2] = w1[0]; out[3] = w1[1];
+    out[4] = w2[0]; out[5] = w2[1];
+    out[6] = w3[0]; out[7] = w3[1];
+    return out;
+}
+
+extern "C" __launch_bounds__(256, 2)
+__global__ void rank_head_project_mq2g256v2_k2048_wmma_gfx12(
+    const char* __restrict__ A,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int vocab,
+    int rows
+) {
+    // 16 rows x 36 uint4 = 9,216 B flat slab; 8 waves (256 threads) split K into 8 groups
+    // (1 group per wave), preloading each wave's entire F16 X group into VGPRs (`bx[16]`)
+    // and reusing it across 8 consecutive 16-row tiles (128 vocab rows per workgroup).
+    __shared__ uint4 sh_w[16 * 36];
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;     // 0..7 -> K256 group g = wave
+    const int lane = tid & 31;
+    const int m_lane = lane & 15;
+    const int k_grp = lane >> 4;
+    const int block_row0 = blockIdx.x * 128;
+    if (block_row0 >= vocab) return;
+
+    const int safe_batch = (m_lane < rows) ? m_lane : 0;
+    const float* xg = X + (size_t)safe_batch * 2048u + wave * 256 + k_grp * 8;
+
+    // Load and convert this wave's 256-element K-group of X ONCE into VGPRs.
+    rk_half8_t bx[16];
+#pragma unroll
+    for (int kt = 0; kt < 16; ++kt) {
+        const float* xp = xg + kt * 16;
+        const float4 xa = *(const float4*)xp;
+        const float4 xb = *(const float4*)(xp + 4);
+        bx[kt] = (rk_half8_t){
+            (_Float16)xa.x, (_Float16)xa.y, (_Float16)xa.z, (_Float16)xa.w,
+            (_Float16)xb.x, (_Float16)xb.y, (_Float16)xb.z, (_Float16)xb.w
+        };
+    }
+
+    const rk_half2_t bias = {(_Float16)(-1024.0f), (_Float16)(-1024.0f)};
+    const int sh = k_grp * 16;
+    const int g_off_u32 = wave * 18;
+    const int total_out = rows * 16;
+
+    // Software-pipelined weight prefetch: load tile 0 into registers up front, then overlap
+    // tile t+1's global_load_b128 burst with tile t's WMMA + reduction + output write.
+    uint4 v0, v1, v2;
+    const bool full_block = (block_row0 + 128 <= vocab);
+    if (full_block) {
+        const uint4* src0 = (const uint4*)(A + (size_t)block_row0 * 576u);
+        v0 = src0[tid];
+        v1 = src0[tid + 256];
+        if (tid < 64) v2 = src0[tid + 512];
+    }
+
+    for (int t = 0; t < 8; ++t) {
+        const int row0 = block_row0 + t * 16;
+        if (row0 >= vocab) break;
+        const int n_rows = min(16, vocab - row0);
+
+        if (full_block) {
+            sh_w[tid] = v0;
+            sh_w[tid + 256] = v1;
+            if (tid < 64) sh_w[tid + 512] = v2;
+        } else {
+            const uint4* src = (const uint4*)(A + (size_t)row0 * 576u);
+            const int total_u4 = n_rows * 36;
+            for (int i = tid; i < total_u4; i += 256) sh_w[i] = src[i];
+        }
+        __syncthreads();
+
+        // Prefetch tile t+1 from GDDR6 into registers while WMMA runs on tile t.
+        if (full_block && t + 1 < 8) {
+            const uint4* src_next = (const uint4*)(A + (size_t)(row0 + 16) * 576u);
+            v0 = src_next[tid];
+            v1 = src_next[tid + 256];
+            if (tid < 64) v2 = src_next[tid + 512];
+        }
+
+        const int safe_m = (m_lane < n_rows) ? m_lane : (n_rows - 1);
+        const unsigned int* gp = ((const unsigned int*)(&sh_w[safe_m * 36])) + g_off_u32;
+        const unsigned int hA = gp[0];
+        const unsigned int hB = gp[1];
+        const _Float16 sc0 = __builtin_bit_cast(_Float16, (unsigned short)(hA & 0xFFFFu));
+        const _Float16 zp0 = __builtin_bit_cast(_Float16, (unsigned short)(hA >> 16));
+        const _Float16 sc1 = __builtin_bit_cast(_Float16, (unsigned short)(hB & 0xFFFFu));
+        const _Float16 zp1 = __builtin_bit_cast(_Float16, (unsigned short)(hB >> 16));
+        const rk_half2_t sc0_2 = {sc0, sc0}, zp0_2 = {zp0, zp0};
+        const rk_half2_t sc1_2 = {sc1, sc1}, zp1_2 = {zp1, zp1};
+
+        rk_float8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int kt = 0; kt < 16; ++kt) {
+            const rk_half2_t sc2 = (kt < 8) ? sc0_2 : sc1_2;
+            const rk_half2_t zp2 = (kt < 8) ? zp0_2 : zp1_2;
+            const unsigned int q = gp[2 + kt];
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                rk_dq8_mq2(q >> sh, sc2, zp2, bias), bx[kt], acc);
+        }
+
+        __syncthreads();
+        float* red = (float*)sh_w;
+        float* dst = red + (wave * 16 + m_lane) * 16 + 8 * k_grp;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j] = acc[j];
+        __syncthreads();
+
+        if (tid < total_out) {
+            const int r = tid >> 4;
+            const int m = tid & 15;
+            if (m < n_rows) {
+                const float s0 = red[(0 * 16 + r) * 16 + m] + red[(1 * 16 + r) * 16 + m];
+                const float s1 = red[(2 * 16 + r) * 16 + m] + red[(3 * 16 + r) * 16 + m];
+                const float s2 = red[(4 * 16 + r) * 16 + m] + red[(5 * 16 + r) * 16 + m];
+                const float s3 = red[(6 * 16 + r) * 16 + m] + red[(7 * 16 + r) * 16 + m];
+                Y[(size_t)r * vocab + row0 + m] = (s0 + s1) + (s2 + s3);
+            }
+        }
+        __syncthreads();
+    }
+}
