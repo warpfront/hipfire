@@ -1,0 +1,30 @@
+MTP_WINDOW_COST_GFX1201_35B (hipfire-arch-qwen4/src/mtp_spec.rs): window-cost prior of the Qwen4-35B-A3B native MTP
+drafter on exact gfx1201, in units of one interleaved-route emitted token.
+
+card: Radeon AI PRO R9700 (gfx1201) in a USB4 enclosure (256 MB BAR, 210 W power cap); a lab R9700 decodes this artifact
+~2x faster per AR step (141 vs 72 tok/s on beta), so its ratios may differ. model: qwen4-35b-a3b.mq4-xts-rtn-sym.
+build: beta c39450bef + the Q8G256 trunk regroup + EP_A8_NT1_MAX_ROWS = 512. daemon direct (stdin protocol), load
+{max_seq 4096, kv_mode q8, dflash off}, HIPFIRE_SPECULATION=mtp, HIPFIRE_MTP_PHASE_TIMING=1 (per-window synced phases),
+greedy 480-token generates.
+
+Warm-up: five generates (refrigerator / lighthouse / ISO-8601 parser / EU-capitals table / train word problem) record
+every verify tape key (rows 2..=8, both GDN ring halves, two calibration recordings each); then the same five prompts
+twice (segments 5..14), every batched window a tape replay.
+
+Batched windows, median window_us per draft count K (n windows), plus the median inter-window gap (0.13 ms):
+  K=1 n74  14.86 ms   K=2 n1104 14.58 ms   K=3 n80 20.15 ms   K=4 n100 20.26 ms   K=5 n334 21.16 ms   K=6 n30 24.36 ms
+  K=7: no batched K=7 window was chosen; unmeasured, so the table prices it as infinite (never chosen).
+Interleaved route: sum(window_us) / sum(emitted) over every interleaved window of the segments + gap = 11.47 ms (26 tokens:
+the table rarely leaves the batched route, so this unit is the least certain figure).
+
+Ratios (window + gap) / 11.47:
+  [1.0, 1.31, 1.28, 1.77, 1.78, 1.86, 2.14, inf]
+Earlier base (beta 3b5f26fd9, superseded): [1.0, 1.33, 1.32, 1.66, 1.82, 1.95, 2.18, -].
+gfx1151 Flash-Next table for comparison: [1.0, 1.7, 1.87, 2.25, 2.55, 2.75, 3.0, 3.6].
+
+End to end (same card, no phase timing, A-B-A-B, 5 prompts x 2 reps per arm, mean tok/s), trunk regroup alone -> + this:
+  refrigerator 140.2 -> 149.9, lighthouse 126.6 -> 136.5, ISO-8601 parser 180.4 -> 191.3, EU table 174.0 -> 173.6,
+  train 196.4 -> 197.9; geomean 161.4 -> 168.2 (+4.2%).
+
+Scope: the table was measured with every verify row count on a retained tape; window_cost_table applies it only when
+verify_tapes_cover_rows holds for the window's row span (2..=draft cap + 1) and keeps the gfx1151 table otherwise.

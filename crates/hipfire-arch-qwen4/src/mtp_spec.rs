@@ -2113,6 +2113,36 @@ fn takeover_probe(gpu: &Gpu, start: Instant) -> TakeoverProbe {
 /// 8 ~98) plus ~2.7 ms per draft step.
 pub(crate) const MTP_WINDOW_COST: [f32; 8] = [1.0, 1.7, 1.87, 2.25, 2.55, 2.75, 3.0, 3.6];
 
+/// [`MTP_WINDOW_COST`] of the Qwen4-35B-A3B on exact gfx1201, measured on a USB4 eGPU R9700: warm retained verify tapes
+/// (every key recorded), `HIPFIRE_MTP_PHASE_TIMING` windows of five greedy 480-token generates, the
+/// median window wall plus the median gap to the next window of each draft count, in units of the
+/// interleaved route's cost per emitted token plus that gap (11.47 ms)
+/// (receipts/selectors/evidence/mtp_window_cost_gfx1201_35b.txt). K=1..=6 measured
+/// (14.86 / 14.58 / 20.15 / 20.26 / 21.16 / 24.36 ms). No K=7 window was ever chosen, so K=7 is
+/// unmeasured and never priced (infinite, as gfx942's unmeasured depths). A one- or two-draft
+/// window costs a third more than an interleaved token, not the 1.7-1.87 of the gfx1151 Flash-Next
+/// table, which sent low-agreement windows to the interleaved route (slower per token than a plain
+/// AR step).
+pub(crate) const MTP_WINDOW_COST_GFX1201_35B: [f32; MTP_WINDOW_COST.len()] =
+    [1.0, 1.31, 1.28, 1.77, 1.78, 1.86, 2.14, f32::INFINITY];
+
+/// The window-cost prior of a window: the R9700's own table for the 35B on exact gfx1201 when the
+/// retained verify tapes cover every row count the window can verify (`tapes_cover_rows`: the
+/// regime the table was measured in), the gfx1151 table otherwise, including an eager verify
+/// (tapes off, or a row count without a key). gfx942 prices from [`MTP_WINDOW_COST_MS_GFX942`]
+/// separately; the lane chooser keeps the gfx1151 table.
+pub(crate) fn window_cost_table(
+    gfx1201: bool,
+    profile: &crate::config::Qwen4Profile,
+    tapes_cover_rows: bool,
+) -> [f32; MTP_WINDOW_COST.len()] {
+    if gfx1201 && profile.is_moe_35b() && tapes_cover_rows {
+        MTP_WINDOW_COST_GFX1201_35B
+    } else {
+        MTP_WINDOW_COST
+    }
+}
+
 /// `HIPFIRE_QWEN4_MTP_G942_DEPTH=<k>` (gfx942 only, developer knob): every
 /// native window drafts exactly `min(k, budget)` tokens on the batched route
 /// (`0` = the interleaved route), with no AR floor, no calibration and no
@@ -3943,6 +3973,8 @@ pub struct Qwen4MtpDrafter {
     /// bitwise the single-row decode and only measured gfx942 costs price a
     /// native depth.
     g942: bool,
+    /// The bound window-cost prior ([`window_cost_table`]); the floor prices with the same table.
+    window_cost: [f32; MTP_WINDOW_COST.len()],
     /// gfx942 window costs in ms ([`MTP_WINDOW_COST_MS_GFX942`]).
     g942_cost_ms: G942CostMs,
     /// [`MTP_G942_DEPTH_ENV`] as bound on gfx942 (`Err`: malformed).
@@ -5630,6 +5662,7 @@ impl Qwen4MtpDrafter {
             ngram_row_cost: None,
             agreement_decay: DEFAULT_DECAY,
             g942: false,
+            window_cost: MTP_WINDOW_COST,
             g942_cost_ms: MTP_WINDOW_COST_MS_GFX942,
             g942_depth: Ok(None),
             g942_gemv: false,
@@ -6234,8 +6267,17 @@ impl Qwen4MtpDrafter {
                 .copied()
                 .unwrap_or(f32::INFINITY)
         } else {
-            MTP_WINDOW_COST.get(depth).copied().unwrap_or(f32::INFINITY)
+            self.window_cost
+                .get(depth)
+                .copied()
+                .unwrap_or(f32::INFINITY)
         }
+    }
+
+    /// Price windows from `table` (the drafter's prior and its floor's).
+    fn bind_window_cost(&mut self, table: [f32; MTP_WINDOW_COST.len()]) {
+        self.window_cost = table;
+        self.floor.set_window_cost(table);
     }
 
     /// Why gfx942 serves this window on AR instead of native MTP, if it must:
@@ -8764,12 +8806,16 @@ impl Qwen4MtpDrafter {
     fn bind_tape_floor(&mut self, gpu: &Gpu, target: &mut dyn SpecTarget) -> Result<(), String> {
         let caps = &gpu.arch_caps;
         if self.floor_enabled && Self::tape_floor_off_arch(caps.is_gfx1151(), caps.is_gfx1201()) {
-            let rows = 2..=self.proposal_capacity().min(self.draft_rows_cap()) + 1;
-            if Self::bundle(target)?.verify_tapes_cover_rows(gpu, rows) {
+            if Self::bundle(target)?.verify_tapes_cover_rows(gpu, self.verify_row_span()) {
                 self.floor_enabled = false;
             }
         }
         Ok(())
+    }
+
+    /// Verify row counts a window of this drafter can run: one target row plus up to its draft cap.
+    fn verify_row_span(&self) -> std::ops::RangeInclusive<usize> {
+        2..=self.proposal_capacity().min(self.draft_rows_cap()) + 1
     }
 
     /// The arches [`Self::bind_tape_floor`] turns the floor off on, each
@@ -10751,6 +10797,13 @@ impl MtpDrafter for Qwen4MtpDrafter {
         // window's resource pass sets them again (to the same values).
         self.bind_arch(gpu);
         self.bind_spec_rows(target)?;
+        let tapes_cover_rows =
+            Self::bundle(target)?.verify_tapes_cover_rows(gpu, self.verify_row_span());
+        self.bind_window_cost(window_cost_table(
+            gpu.arch_caps.is_gfx1201(),
+            &Self::bundle(target)?.config.profile,
+            tapes_cover_rows,
+        ));
         self.bind_tape_floor(gpu, target)?;
         let rows = Self::bundle(target)?.row_exact_verify_rows(gpu);
         if self.copy_lane {
@@ -12798,6 +12851,52 @@ mod tests {
         let mut drafter = Qwen4MtpDrafter::new(3, 4096, None);
         drafter.g942 = true;
         drafter
+    }
+
+    /// The Qwen4-35B-A3B on exact gfx1201 prices its windows from its own measured table
+    /// (`MTP_WINDOW_COST_GFX1201_35B`); every other (arch, profile) keeps the gfx1151 table. With a
+    /// steady 0.55 acceptance per depth the gfx1151 table never beats the interleaved route (best
+    /// rate 1.85 / 1.87 < 1), the R9700 table drafts two (1.85 / 1.32 > 1); even a 0.35 acceptance
+    /// pays for a two-draft window there (1.47 / 1.32 > 1), where the interleaved route emits one
+    /// token per target forward plus a draft step.
+    #[test]
+    fn the_r9700_35b_prices_its_windows_from_its_own_table() {
+        use crate::config::Qwen4Profile;
+        let agreement = [(0.55f32, 1.0f32); MTP_WINDOW_COST.len() - 1];
+        assert_eq!(batched_depth(&agreement, 7, &MTP_WINDOW_COST), 0);
+        assert_eq!(
+            batched_depth(&agreement, 7, &MTP_WINDOW_COST_GFX1201_35B),
+            2
+        );
+        let low = [(0.35f32, 1.0f32); MTP_WINDOW_COST.len() - 1];
+        assert_eq!(batched_depth(&low, 7, &MTP_WINDOW_COST), 0);
+        assert_eq!(batched_depth(&low, 7, &MTP_WINDOW_COST_GFX1201_35B), 2);
+        assert_eq!(
+            window_cost_table(true, &Qwen4Profile::Moe35bA3b, true),
+            MTP_WINDOW_COST_GFX1201_35B
+        );
+        assert_eq!(
+            window_cost_table(false, &Qwen4Profile::Moe35bA3b, true),
+            MTP_WINDOW_COST
+        );
+        assert_eq!(
+            window_cost_table(true, &Qwen4Profile::FlashNext, true),
+            MTP_WINDOW_COST
+        );
+        // Measured on retained verify tapes: an eager verify keeps the gfx1151 table.
+        assert_eq!(
+            window_cost_table(true, &Qwen4Profile::Moe35bA3b, false),
+            MTP_WINDOW_COST
+        );
+        // K = 7 was never measured: it is never priced, even at full agreement.
+        let full = [(1.0f32, 1.0f32); MTP_WINDOW_COST.len() - 1];
+        assert!(MTP_WINDOW_COST_GFX1201_35B[7].is_infinite());
+        assert_eq!(batched_depth(&full, 7, &MTP_WINDOW_COST_GFX1201_35B), 6);
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None);
+        assert_eq!(drafter.window_cost_prior(3), MTP_WINDOW_COST[3]);
+        drafter.bind_window_cost(MTP_WINDOW_COST_GFX1201_35B);
+        assert_eq!(drafter.window_cost_prior(3), MTP_WINDOW_COST_GFX1201_35B[3]);
+        assert_eq!(drafter.floor.provisional_depth(&agreement, 7), 2);
     }
 
     #[test]

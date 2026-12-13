@@ -677,6 +677,12 @@ impl<const W: usize, const E: usize> Floor<W, E> {
         Self::with_retire_after(window_cost, FLOOR_PROBE_WINDOWS)
     }
 
+    /// Replace the window-cost prior [`Self::provisional_depth`] prices depths with (an
+    /// arch / model the gfx1151 table does not describe). Nothing else reads it.
+    pub fn set_window_cost(&mut self, window_cost: [f32; W]) {
+        self.window_cost = window_cost;
+    }
+
     /// A fresh floor that may retire only after `retire_after` observed
     /// windows (at least the probe budget), decaying by
     /// [`DEFAULT_DECAY`].
