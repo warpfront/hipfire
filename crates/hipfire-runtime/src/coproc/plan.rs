@@ -704,6 +704,13 @@ pub fn planned_pair(planned: &Plan, offset: usize) -> Option<(usize, usize)> {
         _ => None,
     })
 }
+/// Start of the next planned pair after `offset`, if one exists.
+pub fn next_planned_pair_start(planned: &Plan, offset: usize) -> Option<usize> {
+    planned.steps.iter().find_map(|step| match step {
+        Step::Pipe { a, .. } if a.start > offset => Some(a.start),
+        _ => None,
+    })
+}
 
 pub fn planned_pair_rows(planned: &Plan, offset: usize) -> Option<usize> {
     planned_pair(planned, offset).map(|(a, b)| a + b)

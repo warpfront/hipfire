@@ -35,10 +35,10 @@ pub use calibration::{
 pub use mode::{Mode, Switch};
 pub use plan::{
     admit_wave_budget, auto_admission, bank_segments, bank_segments_moved, contention_extra,
-    crossover, executable_plan, executable_plan_for, gpu_chunk, load_log_line, npu_ms, pair_time,
-    pair_time_moved, plan, plan_executable, plan_moved, planned_pair, planned_pair_rows,
-    request_log_line, select_families, BankSegments, GpuChunk, LoadLogKey, Moved, PairTime, Plan,
-    SelectionReport, SelectionRow, Step, CHUNK, SELECTION_ROWS,
+    crossover, executable_plan, executable_plan_for, gpu_chunk, load_log_line,
+    next_planned_pair_start, npu_ms, pair_time, pair_time_moved, plan, plan_executable, plan_moved,
+    planned_pair, planned_pair_rows, request_log_line, select_families, BankSegments, GpuChunk,
+    LoadLogKey, Moved, PairTime, Plan, SelectionReport, SelectionRow, Step, CHUNK, SELECTION_ROWS,
 };
 pub use rates::{
     choose_families, pair_model, scaled_calibration, PairModel, RateEstimator, RateSample,

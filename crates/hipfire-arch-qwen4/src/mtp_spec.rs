@@ -11558,9 +11558,9 @@ pub fn native_mtp_request_bytes_ring(
 
 /// [`native_mtp_request_bytes`] sized for the pipeline that the attached
 /// bundle actually uses. Pass `false` when auto refused the paired pipeline.
+/// Automatic context reduction does not shrink the attached prefill chunk.
 pub fn native_mtp_request_bytes_for_pipeline(
     config: &crate::Qwen4Config,
-    max_seq: usize,
     chunk_rows: usize,
     max_k: usize,
     row_capture: Option<(crate::GdnStateFormat, usize)>,
@@ -11570,7 +11570,7 @@ pub fn native_mtp_request_bytes_for_pipeline(
     native_mtp_request_bytes_ring_with_pipeline(
         config,
         config,
-        max_seq,
+        chunk_rows,
         chunk_rows,
         max_k,
         row_capture,

@@ -6624,7 +6624,7 @@ mod tests {
             .expect("35B config");
             let request = |pipelined| {
                 hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
-                    &config, 40_960, 8_192, 3, None, false, pipelined,
+                    &config, 8_192, 3, None, false, pipelined,
                 )
                 .expect("native MTP request size")
             };
@@ -6649,6 +6649,34 @@ mod tests {
             assert!(admit(two_banks)
                 .unwrap_err()
                 .contains("max_seq 40960 does not fit"));
+        }
+
+        #[test]
+        fn vision_recheck_keeps_the_attached_mtp_chunk_after_context_reduction() {
+            let config = hipfire_arch_qwen4::Qwen4Config::from_nested_json(include_str!(
+                "../../hipfire-arch-qwen4/tests/fixtures/qwen4_vision_config.json"
+            ))
+            .expect("Flash-Next vision config");
+            let request = hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
+                &config, 8192, 3, None, false, false,
+            )
+            .unwrap();
+            let admit = |capacity, requested, free| {
+                qwen4_memory_admission_with_reserve(
+                    capacity,
+                    requested,
+                    free,
+                    request,
+                    0,
+                    QWEN4_MEMORY_HEADROOM_BYTES,
+                    1_261_871_104,
+                    |tokens| (tokens as u64 * 32_768, 0),
+                )
+            };
+            let floor = 3_879_239_680;
+            let reduced = admit(40_960, None, floor).unwrap().max_seq;
+            assert_eq!(reduced, 4096);
+            assert!(admit(reduced, Some(reduced), floor - 1).is_err());
         }
 
         #[test]

@@ -1254,7 +1254,7 @@ impl NpuForward {
             return None;
         }
         let offset = position.checked_sub(self.request_origin)?;
-        let pair = next_planned_pair_start(self.request_plan.as_ref()?, offset)?;
+        let pair = coproc::next_planned_pair_start(self.request_plan.as_ref()?, offset)?;
         self.request_origin.checked_add(pair)
     }
 
@@ -2930,12 +2930,6 @@ fn planned_banks(
     let (a, b) = coproc::planned_pair(plan, position.checked_sub(origin)?)?;
     (a + b <= remaining).then_some([a, b])
 }
-fn next_planned_pair_start(plan: &coproc::Plan, offset: usize) -> Option<usize> {
-    plan.steps.iter().find_map(|step| match step {
-        coproc::Step::Pipe { a, .. } if a.start > offset => Some(a.start),
-        _ => None,
-    })
-}
 
 /// The natural pair: 8192 + B (B in 512..=8192); bank B may be partial.
 pub(super) fn pair_rows(remaining: usize, chunk: usize) -> Option<usize> {
@@ -3604,15 +3598,49 @@ mod tests {
         .unwrap()
     }
     #[test]
-    fn stock_flash_next_plan_finds_a_pair_after_a_gpu_gap() {
+    fn budgeted_prefill_caps_before_stock_planned_pair() {
         let cal = fixture_calibration("g80bf16-stock-v2.json");
         let families = FamilyMask::from(coproc::select_families(&FLASH_NEXT, &cal).0);
         let star = coproc::crossover(&FLASH_NEXT, &cal, families.into());
-        let plan = request_plan(&cal, Mode::Auto, families, star, 57_344);
+        let prompt_end = 57_344;
+        let chunk = coproc::CHUNK;
+        let plan = request_plan(&cal, Mode::Auto, families, star, prompt_end);
         assert!(plan.steps.iter().any(|step| {
             matches!(step, coproc::Step::Gpu { chunk } if chunk == &(32_768..40_960))
         }));
-        assert_eq!(next_planned_pair_start(&plan, 32_768), Some(40_960));
+
+        let mut position = 32_768;
+        let mut segments = Vec::new();
+        while position < prompt_end {
+            let segment_end = coproc::next_planned_pair_start(&plan, position)
+                .unwrap_or(prompt_end)
+                .min(prompt_end);
+            let planned = coproc::planned_pair(&plan, position).is_some();
+            let rows = qwen4_prefill_segment_rows(
+                position,
+                segment_end,
+                chunk,
+                SessionBoundaries::default(),
+                planned,
+            );
+            let end = if rows > chunk {
+                position + rows
+            } else {
+                (position + rows).min(position + 3_000)
+            };
+            assert!(end > position);
+            segments.push(position..end);
+            position = end;
+        }
+        assert_eq!(
+            segments,
+            vec![
+                32_768..35_768,
+                35_768..38_768,
+                38_768..40_960,
+                40_960..57_344
+            ]
+        );
     }
 
     #[test]

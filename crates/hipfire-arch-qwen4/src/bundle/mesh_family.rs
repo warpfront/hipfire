@@ -518,7 +518,6 @@ impl MeshFamily for Qwen4Bundle {
             .spec_chunk_rows()
             .ok_or("Qwen4 forward resources are not attached")?;
         let npu = self.npu_trunk_planned();
-        let next_pair_start = self.npu_trunk_next_pair_start(position, chunk);
         let end = if npu {
             position + self.prefill_schedule_rows(position, prompt.len(), chunk)
         } else {
@@ -532,7 +531,6 @@ impl MeshFamily for Qwen4Bundle {
             limit,
             chunk,
             crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch),
-            next_pair_start,
         );
         self.set_ple_lookahead(&prompt[end.min(prompt.len())..]);
         Ok(end.saturating_sub(position))
@@ -1257,14 +1255,10 @@ fn apply_prompt_row_budget(
     limit: usize,
     chunk: usize,
     ordinary_prefill: bool,
-    next_pair_start: Option<usize>,
 ) -> usize {
     let contains_pair = end.saturating_sub(position) > chunk;
     if ordinary_prefill && !contains_pair {
-        let end = end.min(position.saturating_add(limit.max(1)));
-        next_pair_start
-            .filter(|&pair_start| pair_start > position)
-            .map_or(end, |pair_start| end.min(pair_start))
+        end.min(position.saturating_add(limit.max(1)))
     } else {
         end
     }
@@ -1382,8 +1376,7 @@ mod tests {
         );
         assert!(prompt_end > chunk);
         assert!(scheduled_rows <= chunk);
-        let end =
-            apply_prompt_row_budget(position, position + scheduled_rows, 512, chunk, true, None);
+        let end = apply_prompt_row_budget(position, position + scheduled_rows, 512, chunk, true);
         assert_eq!(end - position, 512);
 
         let pair_rows = crate::gpu_forward::qwen4_prefill_segment_rows(
@@ -1395,48 +1388,8 @@ mod tests {
         );
         assert_eq!(pair_rows, 2 * chunk);
         assert_eq!(
-            apply_prompt_row_budget(0, pair_rows, 512, chunk, true, None),
+            apply_prompt_row_budget(0, pair_rows, 512, chunk, true),
             pair_rows
-        );
-    }
-
-    #[test]
-    fn budgeted_gpu_prefill_stops_at_a_future_pair_without_a_cache_boundary() {
-        let chunk = 8_192;
-        let prompt_end = 57_344;
-        let pair_start = 40_960;
-        let mut position = 32_768;
-        let mut segments = Vec::new();
-        while position < prompt_end {
-            let next_pair_start = (pair_start > position).then_some(pair_start);
-            let segment_end = next_pair_start.map_or(prompt_end, |start| start.min(prompt_end));
-            let rows = crate::gpu_forward::qwen4_prefill_segment_rows(
-                position,
-                segment_end,
-                chunk,
-                crate::gpu_forward::SessionBoundaries::default(),
-                position == pair_start,
-            );
-            let end = apply_prompt_row_budget(
-                position,
-                position + rows,
-                3_000,
-                chunk,
-                true,
-                next_pair_start,
-            );
-            assert!(end > position);
-            segments.push(position..end);
-            position = end;
-        }
-        assert_eq!(
-            segments,
-            vec![
-                32_768..35_768,
-                35_768..38_768,
-                38_768..40_960,
-                40_960..57_344
-            ]
         );
     }
 
