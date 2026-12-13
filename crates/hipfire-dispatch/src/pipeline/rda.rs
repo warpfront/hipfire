@@ -1149,13 +1149,21 @@ mod validate_tests {
         let addr = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32;
         GpuTensor {
             buf: unsafe {
-                hip_bridge::DeviceBuffer::from_raw(
+                hip_bridge::DeviceBuffer::metadata_only(
                     std::ptr::without_provenance_mut(addr),
                     elems * 4,
                 )
             },
             shape: vec![elems],
             dtype: DType::F32,
+        }
+    }
+    fn tape_alias(raw: &GpuTensor) -> GpuTensor {
+        GpuTensor {
+            // The test drops the tape before its metadata-only source.
+            buf: unsafe { raw.buf.alias() },
+            shape: raw.shape.clone(),
+            dtype: raw.dtype,
         }
     }
 
@@ -1243,9 +1251,9 @@ mod validate_tests {
         let p = planes(4);
         let tape_raw = f32(p.wide.numel());
         let tape = RdaTape {
-            q_raw: tape_raw.sub_offset(0, tape_raw.numel()),
-            k_raw: tape_raw.sub_offset(0, tape_raw.numel()),
-            v_raw: tape_raw.sub_offset(0, tape_raw.numel()),
+            q_raw: tape_alias(&tape_raw),
+            k_raw: tape_alias(&tape_raw),
+            v_raw: tape_alias(&tape_raw),
             q: f32(p.wide.numel()),
             k: f32(p.wide.numel()),
             vprime: f32(p.wide.numel()),
@@ -1313,9 +1321,9 @@ mod validate_tests {
         let p = planes(rows);
         let tape_raw = f32(p.wide.numel());
         let tape = RdaTape {
-            q_raw: tape_raw.sub_offset(0, tape_raw.numel()),
-            k_raw: tape_raw.sub_offset(0, tape_raw.numel()),
-            v_raw: tape_raw.sub_offset(0, tape_raw.numel()),
+            q_raw: tape_alias(&tape_raw),
+            k_raw: tape_alias(&tape_raw),
+            v_raw: tape_alias(&tape_raw),
             q: f32(p.wide.numel()),
             k: f32(p.wide.numel()),
             vprime: f32(p.wide.numel()),
@@ -1365,20 +1373,21 @@ mod validate_tests {
         let p = planes(4);
         let (slab, bytes) = slab_layer(&p.geom);
         let n = bytes / 4;
-        // sub_offset uses ptr.add, so all four slab views need live backing.
+        // byte_view uses ptr.add, so all offset views need live backing.
         let mut storage = Vec::<f32>::with_capacity(4 * n);
-        let pool = GpuTensor {
-            buf: unsafe {
-                hip_bridge::DeviceBuffer::from_raw(storage.as_mut_ptr().cast(), 4 * bytes)
-            },
-            shape: vec![4 * n],
+        let pool = unsafe {
+            hip_bridge::DeviceBuffer::metadata_only(storage.as_mut_ptr().cast(), 4 * bytes)
+        };
+        let view = |offset: usize| GpuTensor {
+            buf: pool.byte_view(offset * 4, bytes),
+            shape: vec![n],
             dtype: DType::F32,
         };
-        let snap = pool.sub_offset(0, n);
-        let live = pool.sub_offset(n, n);
-        let next = pool.sub_offset(2 * n, n);
-        let other = pool.sub_offset(3 * n, n);
-        let shifted = pool.sub_offset(n + 64, n);
+        let snap = view(0);
+        let live = view(n);
+        let next = view(2 * n);
+        let other = view(3 * n);
+        let shifted = view(n + 64);
         let small = f32(n - 1);
         let rows4 = || f32(4 * p.geom.proj());
         let tape = RdaTape {

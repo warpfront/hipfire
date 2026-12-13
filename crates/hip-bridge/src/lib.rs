@@ -185,6 +185,21 @@ impl DeviceBuffer {
         self.token.is_some()
     }
 
+    /// Borrow an address range for host-only validation tests.
+    ///
+    /// # Safety
+    /// Never submit this descriptor to the GPU or dereference it. Offset
+    /// views require a live allocation that covers the entire range.
+    #[cfg(feature = "lab")]
+    pub unsafe fn metadata_only(ptr: *mut std::ffi::c_void, size: usize) -> DeviceBuffer {
+        DeviceBuffer {
+            ptr,
+            size,
+            ownership: DeviceBufferOwnership::Borrowed,
+            token: None,
+        }
+    }
+
     /// Create a non-owning DeviceBuffer from a raw pointer and size.
     /// The caller must ensure the pointer is valid GPU memory.
     /// The resulting buffer must NOT be freed (it doesn't own the memory).

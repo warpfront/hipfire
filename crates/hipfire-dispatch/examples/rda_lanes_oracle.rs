@@ -300,7 +300,6 @@ fn scan_case(
     let raw_free: Vec<_> = (0..3).map(|_| upload(gpu, &vec![0.0; n_max * p])).collect();
     let ref_gated = upload(gpu, &vec![0.0; n_max * p]);
     let cand_gated = upload(gpu, &vec![0.0; n_max * p]);
-    let control_probe = out_of_place.then(|| upload(gpu, &init[0]));
     let label = format!(
         "scan lanes {lanes} armed {armed}{}",
         if out_of_place { " out-of-place" } else { "" }
@@ -330,10 +329,9 @@ fn scan_case(
             }
             let slab = s.slab_layer(l);
             // Reference: one RdaOp per lane over its rows and its slab views.
-            for lane in 0..lanes {
-                let (row0, nr) = (r0[lane], step_rows[lane]);
+            let serial = |gpu: &mut Gpu, state: &GpuTensor, row0: usize, nr: usize| {
                 let rows_of = |t: &GpuTensor, w: usize| t.sub_offset(row0 * w, nr * w);
-                let views = slab_views(&ref_slabs[lane], &slab, s);
+                let views = slab_views(state, &slab, s);
                 let raw_src = if armed { raws[0] } else { raws[2] };
                 let raw = [
                     rows_of(raw_src[0], p),
@@ -362,6 +360,10 @@ fn scan_case(
                     },
                 )
                 .expect("reference RdaOp");
+            };
+            for lane in 0..lanes {
+                let (row0, nr) = (r0[lane], step_rows[lane]);
+                serial(gpu, &ref_slabs[lane], row0, nr);
                 if !armed {
                     // The next lane reuses the scratch planes: keep this lane's rows.
                     for (src, dst) in [
@@ -466,36 +468,43 @@ fn scan_case(
             };
             let tail = s.slab_elems() - written;
             for lane in 0..lanes {
-                rep.check(
-                    &format!("{at} lane {lane} slab"),
-                    diff(gpu, &ref_slabs[lane], &cand_dst[lane], written),
-                );
+                let mismatches = diff(gpu, &ref_slabs[lane], &cand_dst[lane], written);
+                rep.check(&format!("{at} lane {lane} slab"), mismatches);
                 if tail != 0 {
                     // The destination started with the next lane's initial slab.
                     let initial = &init[(lane + 1) % lanes][written..];
                     let untouched = cand_dst[lane].sub_offset(written, tail);
-                    rep.check(
-                        &format!("{at} lane {lane} untouched layers"),
-                        bits(gpu, &untouched, tail)
-                            .iter()
-                            .zip(initial)
-                            .filter(|(got, expected)| **got != expected.to_bits())
-                            .count(),
-                    );
+                    let stray = bits(gpu, &untouched, tail)
+                        .iter()
+                        .zip(initial)
+                        .filter(|(got, expected)| **got != expected.to_bits())
+                        .count();
+                    rep.check(&format!("{at} lane {lane} untouched layers"), stray);
+                    println!("{at} lane {lane}: written diff={mismatches}, untouched diff={stray}");
                 }
             }
             if out_of_place && step == 0 && l == 0 {
-                assert!(step_rows[0] < n, "scan control row range");
-                let probe = control_probe.as_ref().expect("out-of-place control probe");
-                for row0 in [0, 1] {
+                let nr = step_rows[0];
+                assert!(nr < n, "scan control row range");
+                let shifted = upload(gpu, &init[0]);
+                let probe = upload(gpu, &init[0]);
+                let active = probe.sub_offset(0, s.layer_elems());
+                let poison = vec![f32::NAN; nr * p];
+                for (row0, expected) in [(0, &ref_slabs[0]), (1, &shifted)] {
                     if row0 == 1 {
-                        fill(gpu, probe, &init[0]);
+                        // Only now may the shifted reference overwrite the row-0 gated output.
+                        serial(gpu, &shifted, row0, nr);
+                        fill(gpu, &probe, &init[0]);
                     }
+                    // A read from dst instead of src must not reproduce the serial state.
+                    fill(gpu, &active, &init[1][..s.layer_elems()]);
+                    let gated = cand_gated.sub_offset(row0 * p, nr * p);
+                    fill(gpu, &gated, &poison);
                     let lane = [RecLane {
                         src: &cand_src[0],
-                        dst: probe,
+                        dst: &probe,
                         row0,
-                        rows: step_rows[0],
+                        rows: nr,
                     }];
                     execute_rda_lanes(
                         gpu,
@@ -512,16 +521,22 @@ fn scan_case(
                         },
                     )
                     .expect("one-lane scan control");
-                    let words = diff(gpu, &ref_slabs[0], probe, s.slab_elems());
-                    if row0 == 0 {
-                        rep.check(&format!("{label} control row0 = 0"), words);
-                    } else if words == 0 {
-                        rep.fails += 1;
-                        println!("FAIL {label} control row0 + 1: not detected");
-                    } else {
-                        println!("{label} control row0 + 1: detected ({words} words)");
-                    }
+                    let slab_diff = diff(gpu, expected, &probe, s.slab_elems());
+                    let expected_gated = ref_gated.sub_offset(row0 * p, nr * p);
+                    let gated_diff = diff(gpu, &expected_gated, &gated, nr * p);
+                    let end = row0 + nr;
+                    println!("{label} serial [{row0},{end}): slab diff={slab_diff}, gated diff={gated_diff}");
+                    rep.check("control slab", slab_diff);
+                    rep.check("control gated", gated_diff);
                 }
+                let words = diff(gpu, &ref_slabs[0], &probe, s.slab_elems());
+                println!("{label} shifted vs unshifted: {words} words differ");
+                if words == 0 {
+                    rep.fails += 1;
+                    println!("FAIL {label} control row0 + 1: not detected");
+                }
+                gpu.free_tensor(probe).expect("free");
+                gpu.free_tensor(shifted).expect("free");
             }
             for t in [planes.z, planes.b, planes.delta, planes.f] {
                 gpu.free_tensor(t).expect("free");
