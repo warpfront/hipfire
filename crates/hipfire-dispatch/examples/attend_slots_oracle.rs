@@ -17,13 +17,13 @@
 //!      to the same slot route on the lane's own cache with one descriptor
 //!      (the addressing is exact); the GAP bytes stay 0xFF.
 //!   2. one sequence: the K/V slab is BIT-equal and the output rows are within
-//!      `TOL` of `Step::Attend` without slots (the one-sequence kernels: decode
-//!      for one row, batched for a block, windowed on sliding layers). The max
-//!      abs diff and max ULP are printed. fwht and fp8 have no one-sequence
-//!      windowed kernel, so a windowed case runs check 1 only (the CPU
-//!      reference of the fwht window is `hipverify/fwht_window_slots_test`).
-//!      A one-row lane takes the decode writer there, so only block slabs
-//!      must be BIT-equal.
+//!      `TOL` of `Step::Attend` without slots (decode for one row, batched for
+//!      a block, windowed on sliding layers). The max abs diff and max ULP are
+//!      printed. FWHT and fp8 have no one-sequence windowed kernel. A separate
+//!      slot check changes only finite K/V prefix rows below the window,
+//!      compares output bits, then drops the window and requires the output
+//!      bits to change. A one-row lane takes the decode writer there, so only
+//!      block slabs must be BIT-equal.
 //!   2b. Q8: the slot rows are within `CPU_TOL` of an f64 CPU attention over
 //!      the lane's slab. When the one-sequence kernel is off by more than
 //!      `TOL` while the slot rows match the CPU, the line names the
@@ -148,9 +148,9 @@ struct Shape {
     window: usize,
 }
 
-/// Gemma 4 26B-A4B sliding and full layers, and a head_dim 128 shape for the
-/// fwht2/fwht4 envelope.
-const SHAPES: [Shape; 5] = [
+/// Gemma 4 26B-A4B sliding and full layers, plus head_dim 128/512 windowed
+/// coverage for the supported slot tiers.
+const SHAPES: [Shape; 6] = [
     Shape {
         name: "hd128 w0",
         nh: 8,
@@ -185,6 +185,13 @@ const SHAPES: [Shape; 5] = [
         nkv: 2,
         hd: 512,
         window: 0,
+    },
+    Shape {
+        name: "hd512 w1024",
+        nh: 16,
+        nkv: 2,
+        hd: 512,
+        window: 1024,
     },
 ];
 
@@ -283,6 +290,15 @@ fn diff(got: &[f32], want: &[f32]) -> (f32, i64, bool) {
                 fin && a.is_finite() && b.is_finite(),
             )
         })
+}
+
+/// Exact output equality is a bitwise claim, including signed zero and NaNs.
+fn bits_equal(got: &[f32], want: &[f32]) -> bool {
+    got.len() == want.len()
+        && got
+            .iter()
+            .zip(want)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
 /// Device buffers shared by every run of one shape.
@@ -577,6 +593,14 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
         .collect();
     let row_slot: Vec<i32> = rows.iter().map(|r| r.0 as i32).collect();
     let positions: Vec<usize> = rows.iter().map(|r| r.1).collect();
+    for (&slot, &pos) in row_slot.iter().zip(&positions) {
+        let d = &descs[slot as usize];
+        assert!(pos < CAP && pos < d.seq_len as usize);
+        if matches!(tier, Tier::Bf16 | Tier::Fp8) {
+            assert_eq!(d.legacy_k_base, d.legacy_v_base);
+        }
+    }
+    let mut prefix_ok = true;
     let (got_k, got_v, got_out) = {
         let ka = gpu
             .upload_raw(&arena.k, &[arena.k.len()])
@@ -612,19 +636,76 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             gpu.download_raw_bytes(&va).map_err(e("dl va"))?,
             gpu.download_f32(&out).map_err(e("dl out"))?,
         );
+        if lname == "ar1" && s.window > 0 && (tier.fwht() || tier == Tier::Fp8) {
+            // Repeat a finite history row below the window. A masked NaN V can
+            // propagate through a zero weight on the boundary tile.
+            let excluded = positions[0] + 1 - s.window;
+            assert!(excluded > 0);
+            let perturb = |cache: &[u8], stride: usize| {
+                let mut bytes = cache.to_vec();
+                let edge = &cache[excluded * stride..(excluded + 1) * stride];
+                for row in bytes[..excluded * stride].chunks_exact_mut(stride) {
+                    row.copy_from_slice(edge);
+                }
+                bytes
+            };
+            let pk = gpu
+                .upload_raw(&perturb(&arena.k, ks), &[arena.k.len()])
+                .map_err(e("prefix K"))?;
+            let pv = gpu
+                .upload_raw(&perturb(&arena.v, vs), &[arena.v.len()])
+                .map_err(e("prefix V"))?;
+            let mut probe = |shape: &Shape, caches: (&GpuTensor, &GpuTensor)| -> R<Vec<f32>> {
+                step_attend(
+                    gpu,
+                    ctx,
+                    shape,
+                    tier,
+                    sc,
+                    false,
+                    caches,
+                    (&qt, &kt, &vt),
+                    &out,
+                    &positions,
+                    Some(slots),
+                )?;
+                gpu.download_f32(&out).map_err(e("prefix output"))
+            };
+            let changed = probe(s, (&pk, &pv))?;
+            let full = Shape { window: 0, ..*s };
+            let original_full = probe(&full, (&ka, &va))?;
+            let changed_full = probe(&full, (&pk, &pv))?;
+            let detects = !bits_equal(&original_full, &changed_full);
+            prefix_ok = detects
+                && bits_equal(&r.2, &changed)
+                && changed
+                    .iter()
+                    .chain(&original_full)
+                    .chain(&changed_full)
+                    .all(|x| x.is_finite());
+            println!(
+                "  {} {} {tier:?} excluded-prefix rows={excluded} window=0 detects={detects}",
+                if prefix_ok { "PASS" } else { "FAIL" },
+                s.name
+            );
+            for t in [pk, pv] {
+                let _ = gpu.free_tensor(t);
+            }
+        }
         for t in [ka, va, qt, kt, vt, out, dt, rt] {
             let _ = gpu.free_tensor(t);
         }
         r
     };
 
-    let mut ok = gaps_intact(&got_k, arena.k_slot, ks) && gaps_intact(&got_v, arena.v_slot, vs);
-    if !ok {
+    let gaps_ok = gaps_intact(&got_k, arena.k_slot, ks) && gaps_intact(&got_v, arena.v_slot, vs);
+    if !gaps_ok {
         println!(
             "  FAIL {} {:?} {lname}: a slot write left its slab",
             s.name, tier
         );
     }
+    let mut ok = gaps_ok && prefix_ok;
     let one_seq = s.window == 0 || matches!(tier, Tier::Q8 | Tier::Bf16);
     let (mut lane_bits, mut seq_bits, mut seq_abs, mut seq_ulp, mut finite) =
         (true, true, 0f32, 0i64, true);
@@ -701,10 +782,10 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             }
             let kv_eq = ref_k == lane_k && ref_v == lane_v;
             let (abs, ulp, fin) = diff(&want_out, &ref_out);
+            let output_bits = bits_equal(&want_out, &ref_out);
             finite &= fin;
             if single {
-                lane_bits &= kv_eq && abs == 0.0 && fin;
-            } else {
+                lane_bits &= kv_eq && output_bits && fin;
                 // A one-row lane takes the decode writer, a block the batched
                 // writer the slot route also runs: only the block must match.
                 seq_bits &= kv_eq || kn == 1;
@@ -728,11 +809,7 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
     ok &= lane_bits && seq_ok && (tier != Tier::Q8 || cpu_ok);
     println!(
         "  {} {:<11} {:<5} {lname:<9} rows {n:>2}: 1-lane bit-equal={lane_bits} | 1-seq {}{}",
-        if lane_bits && seq_ok && (tier != Tier::Q8 || cpu_ok) {
-            "PASS"
-        } else {
-            "FAIL"
-        },
+        if ok { "PASS" } else { "FAIL" },
         s.name,
         format!("{tier:?}"),
         if one_seq {
@@ -968,13 +1045,14 @@ fn sandwich(
             let _ = gpu.free_tensor(t);
         }
         let len = n * q_dim;
-        let (abs, _, fin) = diff(&got[..len], &want[..len]);
         let kv_ok = if project_kv {
             got_k == ref_k && got_v == ref_v
         } else {
             got_k == arena.k && got_v == arena.v
         };
-        let pass = kv_ok && abs == 0.0 && fin;
+        let (_, _, fin) = diff(&got[..len], &want[..len]);
+        let output_bits = bits_equal(&got[..len], &want[..len]);
+        let pass = kv_ok && output_bits && fin;
         ok &= pass;
         println!(
             "  {} {:<11} {:<5} sandwich {}: kv {} out bit-equal={}",
@@ -991,7 +1069,7 @@ fn sandwich(
             } else {
                 format!("unchanged={kv_ok}")
             },
-            abs == 0.0 && fin,
+            output_bits && fin,
         );
     }
     for t in [
