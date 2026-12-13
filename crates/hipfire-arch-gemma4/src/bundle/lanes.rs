@@ -43,7 +43,8 @@ use hipfire_config::LaneRowExact;
 use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
-    EpochHead, EpochRecipe, LaneCapture, LaneRows, LaneSlots, LaneTransferError, LaneWindow,
+    EpochHead, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots, LaneTransferError,
+    LaneWindow,
 };
 use hipfire_runtime::multi_gpu::executor::Result;
 use hipfire_runtime::multi_gpu::Gpus;
@@ -160,7 +161,7 @@ pub(super) fn run_lane_epoch(
                 return Err("gemma4 lane capacity differs from the resident KV".into());
             }
             let (head, hidden) = match rows.capture {
-                LaneCapture::Head(head) => (Some(head), None),
+                LaneCapture::Head { output, .. } => (Some(output), None),
                 LaneCapture::Hidden(hidden) => (None, Some(hidden)),
             };
             forward::forward_lane_rows(
@@ -183,9 +184,12 @@ pub(super) fn run_lane_epoch(
             )
         }
         EpochRecipe::ExactLaneRows => {
-            let LaneCapture::Head(head) = rows.capture else {
+            let LaneCapture::Head { output, picks } = rows.capture else {
                 return Err("gemma4 exact decode requires a one-row head".into());
             };
+            if picks.len() != tokens.len() {
+                return Err("gemma4 exact decode needs one pick per row".into());
+            }
             hipfire_dispatch::pipeline::singleton::run(
                 tokens,
                 rows.positions,
@@ -195,7 +199,9 @@ pub(super) fn run_lane_epoch(
                         .lanes
                         .get_mut(lane)
                         .ok_or_else(|| format!("gemma4 lane {lane} is not staged"))?;
-                    step_one(cfg, weights, state, gpu, lane, token, position, &head, row)
+                    step_one(
+                        cfg, weights, state, gpu, lane, token, position, &output, row, picks[row],
+                    )
                 },
             )
         }
@@ -203,8 +209,8 @@ pub(super) fn run_lane_epoch(
 }
 
 /// `token` at `position` of `lane` as its own one-row decode (whole-step),
-/// with the lane's caches swapped into the resident state for the step; its
-/// logits and argmax land in row `row` of `head`.
+/// with the lane's caches swapped into the resident state for the step.
+/// Only the requested output goes to row `row` of `head`.
 #[allow(clippy::too_many_arguments)]
 fn step_one(
     cfg: &Gemma4Config,
@@ -216,6 +222,7 @@ fn step_one(
     position: usize,
     head: &EpochHead<'_>,
     row: usize,
+    pick: LanePick,
 ) -> Result<()> {
     let resident = state.n_tokens;
     std::mem::swap(&mut state.kv_sliding, &mut lane.kv_sliding);
@@ -223,12 +230,14 @@ fn step_one(
     let vocab = cfg.vocab_size;
     let out = forward::decode_step_device(cfg, weights, state, gpu, token, position as u32)
         .and_then(|()| {
-            let logits = head.logits.try_sub_offset(row * vocab, vocab)?;
-            gpu.memcpy_dtod_auto(&logits.buf, &state.logits.buf, vocab * 4)
-                .map_err(|e| format!("gemma4 lane logits: {e:?}"))?;
-            if let Some(top1) = head.top1 {
+            if pick == LanePick::Top1 {
+                let top1 = head.top1.ok_or("gemma4 exact row has no argmax buffer")?;
                 gpu.argmax_f32_batched(&state.logits, &top1.try_sub_offset(row, 1)?, vocab, 1)
                     .map_err(|e| format!("gemma4 lane argmax: {e:?}"))?;
+            } else {
+                let logits = head.logits.try_sub_offset(row * vocab, vocab)?;
+                gpu.memcpy_dtod_auto(&logits.buf, &state.logits.buf, vocab * 4)
+                    .map_err(|e| format!("gemma4 lane logits: {e:?}"))?;
             }
             Ok(())
         });

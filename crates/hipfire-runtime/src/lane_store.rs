@@ -123,23 +123,38 @@ pub fn stage_lanes<F: LaneStateFamily>(
     }
     let exact = hipfire_config::qwen4_lane_row_exact();
     let slots = family.lane_slots(gpu, n)?;
-    let alloc = match family.alloc_lane_state(gpu, n, &slots, exact, drafter) {
+    let mut alloc = match family.alloc_lane_state(gpu, n, &slots, exact, drafter) {
         Ok(alloc) => alloc,
         Err(error) => {
             slots.free_gpu(gpu);
             return Err(error);
         }
     };
-    match LaneStore::new(gpu, n, alloc, sampled, exact, family.vocab_size(), slots) {
-        Ok(store) => {
-            *family.lane_store_mut() = Some(store);
-            Ok(())
+    // A padded tile's `active_mask` holds 64 lanes.
+    alloc.shared &= alloc.policy == LaneBackingPolicy::DescriptorSwap || n <= 64;
+    let vocab = family.vocab_size();
+    let head = if alloc.windows {
+        None
+    } else {
+        match ArHead::new(gpu, n, vocab) {
+            Ok(head) => Some(head),
+            Err(error) => {
+                family.free_lane_state(gpu);
+                slots.free_gpu(gpu);
+                return Err(error);
+            }
         }
-        Err(error) => {
-            family.free_lane_state(gpu);
-            Err(error)
-        }
-    }
+    };
+    *family.lane_store_mut() = Some(LaneStore {
+        lanes: vec![Lane::default(); n],
+        alloc,
+        slots,
+        sampled,
+        exact,
+        vocab,
+        head,
+    });
+    Ok(())
 }
 
 /// Whether every row a store with these flags runs is the singleton's row
@@ -177,55 +192,39 @@ pub struct LaneStore {
     sampled: bool,
     exact: LaneRowExact,
     vocab: usize,
+    head: Option<ArHead>,
+}
+
+struct ArHead {
     /// `[lanes, vocab]` logits rows of an epoch.
     logits: GpuTensor,
     /// `[lanes]` device argmax of an epoch's rows (i32 in F32 slots).
     top1: GpuTensor,
 }
 
-impl LaneStore {
-    fn new(
-        gpu: &mut Gpu,
-        n: usize,
-        mut alloc: LaneAlloc,
-        sampled: bool,
-        exact: LaneRowExact,
-        vocab: usize,
-        slots: LaneSlots,
-    ) -> Result<Self> {
-        // A padded tile's `active_mask` holds 64 lanes.
-        alloc.shared &= alloc.policy == LaneBackingPolicy::DescriptorSwap || n <= 64;
-        let logits = match gpu.alloc_tensor(&[n * vocab], DType::F32) {
-            Ok(logits) => logits,
-            Err(error) => {
-                slots.free_gpu(gpu);
-                return Err(format!("lane logits rows: {error:?}"));
-            }
-        };
+impl ArHead {
+    fn new(gpu: &mut Gpu, n: usize, vocab: usize) -> Result<Self> {
+        let logits = gpu
+            .alloc_tensor(&[n * vocab], DType::F32)
+            .map_err(|error| format!("lane logits rows: {error:?}"))?;
         let top1 = match gpu.alloc_tensor(&[n], DType::F32) {
             Ok(top1) => top1,
             Err(error) => {
                 let _ = gpu.free_tensor(logits);
-                slots.free_gpu(gpu);
                 return Err(format!("lane argmax rows: {error:?}"));
             }
         };
-        Ok(Self {
-            lanes: vec![Lane::default(); n],
-            alloc,
-            slots,
-            sampled,
-            exact,
-            vocab,
-            logits,
-            top1,
-        })
+        Ok(Self { logits, top1 })
     }
+}
 
+impl LaneStore {
     pub fn free_gpu(self, gpu: &mut Gpu) {
         self.slots.free_gpu(gpu);
-        let _ = gpu.free_tensor(self.logits);
-        let _ = gpu.free_tensor(self.top1);
+        if let Some(head) = self.head {
+            let _ = gpu.free_tensor(head.logits);
+            let _ = gpu.free_tensor(head.top1);
+        }
     }
 
     pub fn slots(&self) -> &LaneSlots {
@@ -300,11 +299,12 @@ impl LaneStore {
         gpus: &mut Gpus,
         rows: &[(u64, u32, LanePick)],
     ) -> Result<Vec<DecodeOut>> {
+        let head = self.head.as_ref().ok_or("window lanes have no AR head")?;
         let lanes = rows
             .iter()
             .map(|&(tag, ..)| self.lane_of(tag))
             .collect::<Result<Vec<_>>>()?;
-        let picks: Vec<LanePick> = rows.iter().map(|row| row.2).collect();
+        let mut picks: Vec<LanePick> = rows.iter().map(|row| row.2).collect();
         let (shared, exact) = plan_step(
             self.alloc.policy,
             self.alloc.shared,
@@ -331,8 +331,11 @@ impl LaneStore {
             let (mut tokens, mut positions, mut slots) =
                 (vec![0u32; n], vec![0usize; n], vec![0; n]);
             let mut mask = 0u64;
+            // Reuse the planner's buffer in tile order. Ignore masked rows.
+            picks.resize(n, LanePick::Top1);
             for (&i, &row) in members.iter().zip(&tile_rows) {
                 tokens[row] = rows[i].1;
+                picks[row] = rows[i].2;
                 positions[row] = self.lanes[lanes[i]].position;
                 slots[row] = lanes[i];
                 if row < 64 {
@@ -341,8 +344,8 @@ impl LaneStore {
             }
             let padded = recipe == EpochRecipe::LaneRows
                 && self.alloc.policy == LaneBackingPolicy::ArenaCopy;
-            let want_top1 = members.iter().any(|&i| picks[i] == LanePick::Top1);
-            let want_logits = members.iter().any(|&i| picks[i] != LanePick::Top1);
+            let want_top1 = members.iter().any(|&i| rows[i].2 == LanePick::Top1);
+            let want_logits = members.iter().any(|&i| rows[i].2 != LanePick::Top1);
             run_lane_epoch(
                 family,
                 gpus,
@@ -350,10 +353,13 @@ impl LaneStore {
                 LaneRows {
                     recipe,
                     slots: &self.slots,
-                    capture: LaneCapture::Head(EpochHead {
-                        logits: &self.logits,
-                        top1: want_top1.then_some(&self.top1),
-                    }),
+                    capture: LaneCapture::Head {
+                        output: EpochHead {
+                            logits: &head.logits,
+                            top1: want_top1.then_some(&head.top1),
+                        },
+                        picks: &picks,
+                    },
                     positions: &positions,
                     row_slot: (!padded).then_some(slots.as_slice()),
                     active_mask: mask,
@@ -362,7 +368,7 @@ impl LaneStore {
             let gpu = one_owner(gpus)?;
             let top1 = if want_top1 {
                 let bytes = gpu
-                    .download_raw_bytes(&self.top1.try_sub_offset(0, n)?)
+                    .download_raw_bytes(&head.top1.try_sub_offset(0, n)?)
                     .map_err(|e| format!("lane argmax readback: {e:?}"))?;
                 bytes
                     .chunks_exact(4)
@@ -372,13 +378,13 @@ impl LaneStore {
                 Vec::new()
             };
             let logits = if want_logits {
-                gpu.download_f32(&self.logits.try_sub_offset(0, n * self.vocab)?)
+                gpu.download_f32(&head.logits.try_sub_offset(0, n * self.vocab)?)
                     .map_err(|e| format!("lane logits readback: {e:?}"))?
             } else {
                 Vec::new()
             };
             for (&i, &row) in members.iter().zip(&tile_rows) {
-                outs[i] = Some(match picks[i] {
+                outs[i] = Some(match picks[row] {
                     LanePick::Top1 => DecodeOut::Top1(top1[row]),
                     _ => {
                         DecodeOut::Logits(logits[row * self.vocab..(row + 1) * self.vocab].to_vec())

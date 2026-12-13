@@ -44,7 +44,12 @@ fn argmax(row: &[f32]) -> u32 {
 
 const CUT: [usize; 8] = [0, 32, 8, 16, 24, 4, 28, 12];
 
-fn validate_schedule(lanes: usize, decode: usize, pick_mode: &str) -> Result<(), &'static str> {
+fn validate_schedule(
+    lanes: usize,
+    decode: usize,
+    pick_mode: &str,
+    max_seq: usize,
+) -> Result<(), &'static str> {
     if !matches!(pick_mode, "top1" | "logits" | "mixed") {
         return Err("--pick must be top1, logits, or mixed");
     }
@@ -67,9 +72,12 @@ fn validate_schedule(lanes: usize, decode: usize, pick_mode: &str) -> Result<(),
             .checked_mul(5)
             .and_then(|n| n.checked_add(12))
             .ok_or("lane prompt length overflows")?;
-        let _end_position = prompt_len
+        let end_position = prompt_len
             .checked_add(remaining)
             .ok_or("lane position overflows")?;
+        if end_position > max_seq {
+            return Err("lane prompt and decode exceed --max-seq");
+        }
     }
     Ok(())
 }
@@ -87,7 +95,7 @@ fn main() {
     let max_seq: usize = arg("--max-seq").map_or(2048, |s| s.parse().unwrap());
     let decode: usize = arg("--decode").map_or(48, |s| s.parse().unwrap());
 
-    if let Err(error) = validate_schedule(lanes, decode, &pick_mode) {
+    if let Err(error) = validate_schedule(lanes, decode, &pick_mode, max_seq) {
         eprintln!("invalid lane schedule: {error}");
         std::process::exit(2);
     }
@@ -206,6 +214,8 @@ mod tests {
 
     #[test]
     fn rejects_invalid_pick_short_rows_and_overflow() {
+        let validate_schedule =
+            |lanes, decode, pick| super::validate_schedule(lanes, decode, pick, usize::MAX);
         assert!(validate_schedule(1, 48, "unknown").is_err());
         for decode in [0, 31, 32] {
             assert!(validate_schedule(2, decode, "top1").is_err());
@@ -213,5 +223,11 @@ mod tests {
         assert!(validate_schedule(2, 33, "top1").is_ok());
         assert!(validate_schedule(usize::MAX, 48, "top1").is_err());
         assert!(validate_schedule(2, usize::MAX, "top1").is_err());
+    }
+
+    #[test]
+    fn longest_lane_can_finish_exactly_at_capacity() {
+        assert!(validate_schedule(4, 48, "mixed", 60).is_err());
+        assert!(validate_schedule(4, 48, "mixed", 62).is_ok());
     }
 }

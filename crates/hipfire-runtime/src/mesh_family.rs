@@ -149,7 +149,11 @@ pub struct LaneSlots {
 /// batched verify head, even when the caller only needs its picks.
 #[derive(Clone, Copy)]
 pub enum LaneCapture<'a> {
-    Head(EpochHead<'a>),
+    Head {
+        output: EpochHead<'a>,
+        /// Pick for each tile row. Masked rows have no output.
+        picks: &'a [LanePick],
+    },
     Hidden(&'a GpuTensor),
 }
 
