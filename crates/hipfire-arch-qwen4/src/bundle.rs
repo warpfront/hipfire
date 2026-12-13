@@ -2732,7 +2732,8 @@ impl Qwen4Bundle {
         self.execution.as_ref().map(|forward| forward.scratch.mode)
     }
 
-    pub(crate) fn npu_trunk_pipelined(&self) -> bool {
+    /// Whether the attached forward actually uses the NPU trunk pair pipeline.
+    pub fn npu_trunk_pipelined(&self) -> bool {
         self.execution
             .as_ref()
             .is_some_and(|f| f.npu_trunk_pipelined())
@@ -2805,11 +2806,20 @@ impl Qwen4Bundle {
             self.session_next_boundary(),
         ))
     }
+    pub(crate) fn npu_trunk_next_pair_start(&self, position: usize, chunk: usize) -> Option<usize> {
+        self.execution
+            .as_ref()?
+            .npu_trunk_next_pair_start(position, chunk)
+    }
 
     pub(crate) fn prefill_schedule_rows(&self, position: usize, end: usize, chunk: usize) -> usize {
         let end = self
             .session_lineage_after(position)
             .map_or(end, |p| p.min(end));
+        let end = self
+            .npu_trunk_next_pair_start(position, chunk)
+            .filter(|&pair_start| pair_start > position)
+            .map_or(end, |pair_start| end.min(pair_start));
         let next = self.session_next_boundary();
         let boundaries = crate::gpu_forward::SessionBoundaries {
             next,

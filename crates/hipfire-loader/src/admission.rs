@@ -6590,7 +6590,10 @@ mod tests {
     }
 
     mod qwen4_memory {
-        use super::super::{qwen4_memory_admission, QWEN4_MEMORY_HEADROOM_BYTES};
+        use super::super::{
+            qwen4_memory_admission, qwen4_memory_admission_with_reserve,
+            QWEN4_MEMORY_HEADROOM_BYTES,
+        };
 
         const MIB: u64 = 1 << 20;
         const CAPACITY: usize = 262_144;
@@ -6611,6 +6614,41 @@ mod tests {
 
         fn fixed() -> u64 {
             MTP_REQUEST + QWEN4_MEMORY_HEADROOM_BYTES
+        }
+
+        #[test]
+        fn refused_npu_pipeline_uses_single_bank_for_final_admission() {
+            let config = hipfire_arch_qwen4::Qwen4Config::from_nested_json(include_str!(
+                "../../hipfire-arch-qwen4/tests/fixtures/qwen4_35b_a3b_config.json"
+            ))
+            .expect("35B config");
+            let request = |pipelined| {
+                hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
+                    &config, 40_960, 8_192, 3, None, false, pipelined,
+                )
+                .expect("native MTP request size")
+            };
+            let admit = |mtp_request| {
+                qwen4_memory_admission_with_reserve(
+                    40_960,
+                    Some(40_960),
+                    2_550_235_136,
+                    mtp_request,
+                    0,
+                    QWEN4_MEMORY_HEADROOM_BYTES,
+                    0,
+                    |_| (0, 0),
+                )
+            };
+
+            let one_bank = request(false);
+            let two_banks = request(true);
+            assert_eq!(one_bank, 268_533_760);
+            assert_eq!(two_banks, 536_969_216);
+            assert_eq!(admit(one_bank).unwrap().max_seq, 40_960);
+            assert!(admit(two_banks)
+                .unwrap_err()
+                .contains("max_seq 40960 does not fit"));
         }
 
         #[test]

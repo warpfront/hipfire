@@ -1128,7 +1128,7 @@ impl Carrier for Qwen4Carrier {
                             model.mtp_k,
                             &ctx.gpu.arch,
                         );
-                        hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes(
+                        hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
                             config,
                             model.max_seq,
                             bundle.spec_chunk_rows().unwrap_or(1).max(1),
@@ -1141,6 +1141,7 @@ impl Carrier for Qwen4Carrier {
                             )
                             .filter(|(_, rows)| bundle.native_mtp_capture_rows() < *rows),
                             hipfire_arch_qwen4::mtp_spec::native_mtp_fill_scratch(ctx.gpu),
+                            bundle.npu_trunk_pipelined(),
                         )
                         .ok_or("qwen4 vision: native MTP request bytes overflow")?
                     } else {
@@ -10699,7 +10700,7 @@ fn load_qwen4_rank_unscoped(
                 let config = &bundle.config;
                 let drafts =
                     hipfire_arch_qwen4::mtp_spec::native_mtp_proposal_drafts(max_k, &ctx.gpu.arch);
-                hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes(
+                hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
                     config,
                     ctx.max_seq,
                     bundle.spec_chunk_rows().unwrap_or(1).max(1),
@@ -10712,6 +10713,7 @@ fn load_qwen4_rank_unscoped(
                     )
                     .filter(|(_, rows)| bundle.native_mtp_capture_rows() < *rows),
                     hipfire_arch_qwen4::mtp_spec::native_mtp_fill_scratch(ctx.gpu),
+                    bundle.npu_trunk_pipelined(),
                 )
                 .ok_or("qwen4: native MTP request bytes overflow")?
             } else {

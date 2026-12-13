@@ -1243,6 +1243,21 @@ impl NpuForward {
             chunk,
         )
     }
+    /// Absolute start of the next planned pair after `position`, if one exists.
+    pub(super) fn next_pair_start(&self, position: usize, chunk: usize) -> Option<usize> {
+        if chunk != coproc::CHUNK
+            || self.route_off()
+            || self.bank_b.is_none()
+            || self.guard_tripped
+            || self.request_families.is_empty()
+        {
+            return None;
+        }
+        let offset = position.checked_sub(self.request_origin)?;
+        let pair = next_planned_pair_start(self.request_plan.as_ref()?, offset)?;
+        self.request_origin.checked_add(pair)
+    }
+
     pub(super) fn note_pair(&mut self, rows: [usize; 2], position: usize) {
         if !self.pair_logged && self.mode != Mode::Auto {
             eprintln!(
@@ -2915,6 +2930,12 @@ fn planned_banks(
     let (a, b) = coproc::planned_pair(plan, position.checked_sub(origin)?)?;
     (a + b <= remaining).then_some([a, b])
 }
+fn next_planned_pair_start(plan: &coproc::Plan, offset: usize) -> Option<usize> {
+    plan.steps.iter().find_map(|step| match step {
+        coproc::Step::Pipe { a, .. } if a.start > offset => Some(a.start),
+        _ => None,
+    })
+}
 
 /// The natural pair: 8192 + B (B in 512..=8192); bank B may be partial.
 pub(super) fn pair_rows(remaining: usize, chunk: usize) -> Option<usize> {
@@ -3582,6 +3603,18 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn stock_flash_next_plan_finds_a_pair_after_a_gpu_gap() {
+        let cal = fixture_calibration("g80bf16-stock-v2.json");
+        let families = FamilyMask::from(coproc::select_families(&FLASH_NEXT, &cal).0);
+        let star = coproc::crossover(&FLASH_NEXT, &cal, families.into());
+        let plan = request_plan(&cal, Mode::Auto, families, star, 57_344);
+        assert!(plan.steps.iter().any(|step| {
+            matches!(step, coproc::Step::Gpu { chunk } if chunk == &(32_768..40_960))
+        }));
+        assert_eq!(next_planned_pair_start(&plan, 32_768), Some(40_960));
+    }
+
     #[test]
     fn forced_modes_with_a_matched_calibration_run_the_planned_pairs() {
         // The built-in v4 overlay calibration: on and emulate take the planner's pairs

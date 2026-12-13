@@ -11544,6 +11544,52 @@ pub fn native_mtp_request_bytes_ring(
     row_capture: Option<(crate::GdnStateFormat, usize)>,
     batched_fill: bool,
 ) -> Option<u64> {
+    native_mtp_request_bytes_ring_with_pipeline(
+        config,
+        ring_config,
+        max_seq,
+        chunk_rows,
+        max_k,
+        row_capture,
+        batched_fill,
+        None,
+    )
+}
+
+/// [`native_mtp_request_bytes`] sized for the pipeline that the attached
+/// bundle actually uses. Pass `false` when auto refused the paired pipeline.
+pub fn native_mtp_request_bytes_for_pipeline(
+    config: &crate::Qwen4Config,
+    max_seq: usize,
+    chunk_rows: usize,
+    max_k: usize,
+    row_capture: Option<(crate::GdnStateFormat, usize)>,
+    batched_fill: bool,
+    npu_trunk_pipelined: bool,
+) -> Option<u64> {
+    native_mtp_request_bytes_ring_with_pipeline(
+        config,
+        config,
+        max_seq,
+        chunk_rows,
+        max_k,
+        row_capture,
+        batched_fill,
+        Some(npu_trunk_pipelined),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_mtp_request_bytes_ring_with_pipeline(
+    config: &crate::Qwen4Config,
+    ring_config: &crate::Qwen4Config,
+    max_seq: usize,
+    chunk_rows: usize,
+    max_k: usize,
+    row_capture: Option<(crate::GdnStateFormat, usize)>,
+    batched_fill: bool,
+    npu_trunk_pipelined: Option<bool>,
+) -> Option<u64> {
     native_mtp_request_allocation_sizes_ring(
         config,
         ring_config,
@@ -11552,6 +11598,7 @@ pub fn native_mtp_request_bytes_ring(
         max_k,
         row_capture,
         batched_fill,
+        npu_trunk_pipelined,
     )?
     .into_iter()
     .try_fold(0u64, |total, bytes| total.checked_add(bytes))
@@ -11580,6 +11627,7 @@ pub(crate) fn native_mtp_request_allocation_sizes(
         max_k,
         row_capture,
         batched_fill,
+        None,
     )
 }
 
@@ -11587,6 +11635,7 @@ pub(crate) fn native_mtp_request_allocation_sizes(
 /// (the trunk's own config) while the carries and the prompt-fill scratch stay under `config`.
 /// `ring_config` is `config` everywhere but an EP trunk-shard census, where the ring is the
 /// rank-local (half the value heads) one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn native_mtp_request_allocation_sizes_ring(
     config: &crate::Qwen4Config,
     ring_config: &crate::Qwen4Config,
@@ -11595,16 +11644,24 @@ pub(crate) fn native_mtp_request_allocation_sizes_ring(
     max_k: usize,
     row_capture: Option<(crate::GdnStateFormat, usize)>,
     batched_fill: bool,
+    npu_trunk_pipelined: Option<bool>,
 ) -> Option<Vec<u64>> {
     use hipfire_runtime::coproc::Mode;
-    let mode = Mode::from_config(crate::npu_trunk::SWITCH, Mode::Auto).ok()?;
     let rows = native_mtp_window_rows(max_k);
     let hidden_row = config
         .hc_count
         .checked_mul(config.hidden_size)?
         .checked_mul(std::mem::size_of::<f32>())?;
-    let verify_rows =
-        native_mtp_hidden_rows(config, rows.max(max_seq.min(chunk_rows)), chunk_rows, mode)?;
+    let hidden_rows = rows.max(max_seq.min(chunk_rows));
+    let verify_rows = match npu_trunk_pipelined {
+        Some(pipelined) => {
+            crate::bundle::spec_hidden_capacity_rows(hidden_rows, chunk_rows, pipelined)?
+        }
+        None => {
+            let mode = Mode::from_config(crate::npu_trunk::SWITCH, Mode::Auto).ok()?;
+            native_mtp_hidden_rows(config, hidden_rows, chunk_rows, mode)?
+        }
+    };
     let mut sizes = vec![
         u64::try_from(verify_rows.checked_mul(hidden_row)?).ok()?,
         u64::try_from(hidden_row).ok()?,

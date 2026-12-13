@@ -14633,6 +14633,19 @@ impl Qwen4GpuForward {
             None
         }
     }
+    pub(crate) fn npu_trunk_next_pair_start(&self, position: usize, chunk: usize) -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            self.npu_trunk
+                .as_ref()
+                .and_then(|n| n.next_pair_start(position, chunk))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (position, chunk);
+            None
+        }
+    }
 
     pub(crate) fn note_npu_trunk_pair(&mut self, rows: [usize; 2], position: usize) {
         #[cfg(target_os = "linux")]
