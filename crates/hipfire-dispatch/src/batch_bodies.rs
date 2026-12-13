@@ -46,6 +46,12 @@ impl BatchBodies {
         self.bodies.clear();
     }
 
+    /// Populate and inspect parked controllers in CPU tests of model growth.
+    #[cfg(feature = "test-utils")]
+    pub fn controllers_for_test(&mut self) -> &mut BTreeMap<usize, ReplayController> {
+        &mut self.bodies
+    }
+
     /// Replay, record or run `body` for one verify window of `batch` rows at `position`.
     ///
     /// `body` runs the forward on preuploaded inputs. It runs at most once.
