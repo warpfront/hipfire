@@ -110,11 +110,12 @@ pub fn ep_a8_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
     })
 }
 
-/// Largest grouped-row bound that launches one 16-slot tile per CTA. A bound this small (at most 32
-/// tiles: the per-slot worst case of a 1..=4-row top-8 window) never puts more than 16 slots on one
-/// expert, so a two-tile run has no pair to share a weight read; on a USB4 R9700's retained verify tapes its
-/// 4-row down GEMM ran 61 us per layer against 28.5 us for the one-tile run, while 2 and 3 rows tie
-/// and 5..=7 rows favour the two-tile run.
+/// Largest grouped-row bound that launches one 16-slot tile per CTA. The grouped bound is
+/// `slots + 15 * min(slots, experts)` rounded to 16 tiles' rows, so a bound this small comes only
+/// from at most 4 source rows at top-8 (3 at top-10): no expert holds two tiles and a two-tile run
+/// has no pair to share a weight read. On a USB4 R9700's retained 4-row verify tapes the one-tile
+/// run cut the tape's GPU time from 13.65 to 12.41 ms (the perturbed per-dispatch timing puts it in
+/// the down GEMM); 2 and 3 rows tie and 5..=7 rows favour the two-tile run.
 // selector-receipt: receipts/selectors/ep_a8_nt1_max_rows.json
 pub const EP_A8_NT1_MAX_ROWS: usize = 512;
 

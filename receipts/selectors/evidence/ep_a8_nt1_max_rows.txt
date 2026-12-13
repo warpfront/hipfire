@@ -15,12 +15,14 @@ NT1 everywhere (HIPFIRE_QWEN4_MOE_EP_A8_NT=1)
                                   10.29  11.10  12.47  13.28  14.26  16.32
 EP_A8_NT1_MAX_ROWS = 512 (new)    10.25  11.08  12.41  13.05  13.87  15.66
 
-Timed ledger (HIPFIRE_REDLINE_LEDGER_TIMING=1, perturbing), qwen4_moe_ep_a8_down per layer, us (NT1 / NT2):
+Timed ledger (HIPFIRE_REDLINE_LEDGER_TIMING=1, perturbing; per-dispatch spans absorb overlapping neighbours, so
+they locate the cost but do not size it), qwen4_moe_ep_a8_down per layer, us (NT1 / NT2):
   r2 16.7/17.4  r3 21.0/21.8  r4 28.5/61.0  r5 24.9/25.7  r6 27.9/28.6  r7 32.3/32.5
   tape ms (NT1 / NT2): r2 10.33/10.30  r3 11.12/11.08  r4 12.48/13.67  r5 13.26/13.08  r6 14.24/13.87  r7 16.26/15.67
 
 Notes:
-- At these bounds no expert holds more than 16 slots (top-8 over <= 4 rows), every tile is its own run leader,
+- The grouped bound is slots + 15*min(slots, experts) rounded to 16, so <= 512 means <= 4 source rows at top-8
+  (<= 3 at top-10). At these bounds no expert holds more than 16 slots, every tile is its own run leader,
   and a two-tile CTA (176 VGPRs) runs the partial-run path with no pair to share a weight read.
 - Eager HIP launches (rocprofv3, HIP replay backend calibration windows) ran the NT2 down at 4 rows in ~26 us,
   in line with 3 rows (~25 us): the 4-row penalty shows only inside the retained PM4 tape.
