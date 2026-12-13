@@ -878,6 +878,24 @@ fn slot_route<'a>(
     Ok((tier, positions))
 }
 
+pub(crate) fn validate_slot_f32(t: &GpuTensor, n: usize, name: &str) -> Result<(), DispatchError> {
+    let bytes = n
+        .checked_mul(4)
+        .ok_or_else(|| DispatchError::Hip("slot byte extent overflows".into()))?;
+    if t.dtype != DType::F32
+        || !t
+            .shape
+            .iter()
+            .try_fold(1usize, |v, &d| v.checked_mul(d))
+            .is_some_and(|len| len >= n)
+    {
+        return Err(DispatchError::Hip(format!(
+            "{name} needs {n} FP32 elements"
+        )));
+    }
+    need_buffer_bytes(t, bytes, name)
+}
+
 /// Both slot entry points use float pointers, even when the cache is quantized.
 /// Sandwich must check these buffers before the projections write them.
 pub(crate) fn validate_slot_rows(
@@ -891,30 +909,13 @@ pub(crate) fn validate_slot_rows(
             .and_then(|n| n.checked_mul(io.head_dim))
             .ok_or_else(|| DispatchError::Hip("slot row extent overflows".into()))
     };
-    let floats = |t: &GpuTensor, n: usize, name: &str| {
-        let bytes = n
-            .checked_mul(4)
-            .ok_or_else(|| DispatchError::Hip("slot byte extent overflows".into()))?;
-        if t.dtype != DType::F32
-            || !t
-                .shape
-                .iter()
-                .try_fold(1usize, |v, &d| v.checked_mul(d))
-                .is_some_and(|len| len >= n)
-        {
-            return Err(DispatchError::Hip(format!(
-                "{name} needs {n} FP32 elements"
-            )));
-        }
-        need_buffer_bytes(t, bytes, name)
-    };
     let q = extent(io.n_heads)?;
-    floats(io.q, q, "slot Q")?;
-    floats(io.output, q, "slot output")?;
+    validate_slot_f32(io.q, q, "slot Q")?;
+    validate_slot_f32(io.output, q, "slot output")?;
     if write_kv {
         let kv = extent(io.n_kv_heads)?;
-        floats(io.k, kv, "slot K")?;
-        floats(io.v, kv, "slot V")?;
+        validate_slot_f32(io.k, kv, "slot K")?;
+        validate_slot_f32(io.v, kv, "slot V")?;
     }
     let signs = match SlotTier::of(key) {
         Some(SlotTier::Fwht3) => 256,
@@ -935,8 +936,8 @@ pub(crate) fn validate_slot_rows(
         _ => return Ok(()),
     };
     let (a, b) = fwht_signs(io)?;
-    floats(a, signs, "slot FWHT signs1")?;
-    floats(b, signs, "slot FWHT signs2")
+    validate_slot_f32(a, signs, "slot FWHT signs1")?;
+    validate_slot_f32(b, signs, "slot FWHT signs2")
 }
 
 fn validate_slot_buffers<'a>(
