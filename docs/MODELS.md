@@ -294,6 +294,35 @@ resolved monolithic is hashed once: the result is cached by path, device,
 inode, size and mtime in `<HIPFIRE_HOME>/cache/verified-artifacts.json`, so
 later loads skip the 125 GB read until the file changes.
 
+### Qwen 4 35B-A3B (arch 16)
+
+| Tag | File (wire registry) | Size GB | Min VRAM | Notes |
+|---|---|---:|---:|---|
+| `qwen4:35b-a3b-mq4-xts` (aliases `qwen4`, `qwen4:35b-a3b`) | `qwen4-35b-a3b.mq4-xts` | 42.37 | 32 | Default. Symmetric Hessian-GPTQ routed experts (gate/up MQ4G256V2, down MQ4G128V2), MQ6G256V2 trunk; paired DFlash2 draft `qwen4-35b-a3b-dflash2.mq4v2.hfq` |
+| `qwen4:35b-a3b-mq4-xts-rtn-sym` | `qwen4-35b-a3b.mq4-xts-rtn-sym` | 42.74 | 32 | First published file: symmetric RTN routed experts (no calibration), Q8F16 trunk, `lm_head` MQ6G256V2 |
+
+Both files are monolithic: the 128 PLE n-gram shards (Q8 rows, 21.76 GB) and the
+native MTP head (31 `mtp.*` tensors from upstream `Qwen/Qwen4-35B-A3B` revision
+`c93e56b8`) are inside the file, so there is no PLE or MTP sidecar. Neither
+carries the vision tower. They load through the same arch-16 loader as
+Flash-Next.
+
+- **Speculation.** The in-file MTP head arms under the default
+  `speculation.mtp = auto` on gfx1201, gfx1151 and gfx1100 (the GPUs its measured
+  AR floor covers); other GPUs run plain AR unless `--spec mtp`. The default tag
+  declares the DFlash2 draft (396,882,944 B, also the tag `qwen4:35b-a3b-draft`),
+  which `hipfire pull` fetches with the trunk; it runs with `--spec dflash` and is
+  not the default route (the `dflash_mode` schema default stays `off` for this tag).
+- **Quality.** KLD against the BF16 source, 24 chunks, code24 (24 x 512) and
+  WikiText-2 (24 x 2048) references, `qwen4_kld eval`: gfx1201 prompt route
+  0.0477 / 0.0844, decode route 0.0434 / 0.0720; gfx1151 prompt route
+  0.0406 / 0.0629, decode route 0.0396 / 0.0627. The pins (`.kldseq` hashes,
+  evaluator build) are in [`fixtures.md`](fixtures.md#qwen4-35b-a3b-arch-16-quality-pins)
+  and the one-command reproduction is `kld/VERIFY.md` in
+  `hipfire-models/qwen4-35b-a3b`.
+- **Build.** The default tag needs hipfire at or after `a392714c71` (the MTP
+  prompt fill on the head's Q8G256 decode copies).
+
 ### DFlash draft artifacts (registry)
 
 | Tag | File | Size GB | Min VRAM | Pairs with (by name) |
@@ -308,6 +337,7 @@ later loads skip the 125 GB read until the file changes.
 | `qwen3.8:27b-draft-mq5` | `qwen38-27b-dflash-mq5.hfq` | 1.43 | 16 | `qwen3.8:27b*` (same-bit alt) |
 | `qwen3.8:27b-draft-mq6` | `qwen38-27b-dflash-mq6.hfq` | 1.66 | 16 | `qwen3.8:27b*` (same-bit alt) |
 | `muse-glimmer:draft` | `muse-glimmer-30b-dflash.mq4` | 1.36 | 26 | `muse-glimmer` / `muse-glimmer:fast` (no filename auto-pairing: attach with `HIPFIRE_DFLASH_DRAFT`) |
+| `qwen4:35b-a3b-draft` | `qwen4-35b-a3b-dflash2.mq4v2.hfq` | 0.40 | 32 | `qwen4:35b-a3b-mq4-xts` (DFlash2, `--spec dflash`) |
 
 DSpark draft sidecars are declared on the DeepSeek V4 Flash entries (`deepseek-v4-flash` → `deepseek-v4-flash-0731-dspark.mq2r`, `deepseek-v4-flash:mq2lloyd` → `deepseek-v4-flash-0731-dspark.mq2lloyd`, `deepseek-v4-flash-preview` → `deepseek-v4-flash-dspark.mq2lloyd`); the preview entry also declares an MTP sidecar (`deepseek-v4-flash-mtp.mq2lloyd`). `speculation` accepts `dspark` ([`CONFIG.md`](CONFIG.md#speculative-decode)); see [`GLOSSARY.md`](GLOSSARY.md) for the DSpark path.
 
@@ -714,6 +744,7 @@ downloads). **Partial table** — for the complete surface read that file or run
 | `inkling2` / `inkling2:mini` | `inkling2:mini-mq4-xts` |
 | `qwen3.8:fast` / `qwen3.8:27b-fast` | `qwen3.8:27b-mq4-xt` |
 | `qwen3.8:draft` / `qwen3.8:27b-draft` | `qwen3.8:27b-draft-mq4` |
+| `qwen4` / `qwen4:35b-a3b` | `qwen4:35b-a3b-mq4-xts` |
 | `muse-glimmer:latest` / `muse-glimmer:quality` / `muse-glimmer:30b` | `muse-glimmer` |
 | `qwen3` | `qwen3:8b` |
 | `carnice` | `carnice:9b` |
@@ -753,7 +784,7 @@ Runtime dispatch uses HFQ `arch_id` ([`architecture-ids.md`](architecture-ids.md
 | Gemma4 unified-assistant (EAGLE drafter) | 22 | `hipfire-arch-gemma4` `drafter` | *(no registry tag; drafter gated off)* |
 | Muse Glimmer (dense text) | 14 | `hipfire-arch-muse-glimmer` | `muse-glimmer`, `muse-glimmer:fast` (draft: arch 23) |
 | Maple-Preview (ternary MoE) | 15 | `hipfire-arch-maple` | `maple-preview` |
-| Qwen3.8-Flash-Next / Qwen4 experimental | 16 | `hipfire-arch-qwen4` | `qwen3.8:flash-next*` |
+| Qwen3.8-Flash-Next / Qwen4 | 16 | `hipfire-arch-qwen4` | `qwen3.8:flash-next*`, `qwen4:35b-a3b*` |
 | Inkling-2-Mini (looped MoE) | 24 | `hipfire-arch-inkling2` | `inkling2:mini`, `inkling2:mini-mq4-xts` |
 | FLUX.1 MMDiT | 40 | `hipfire-arch-diffusion` | `flux.schnell:1`, `flux.dev:1` |
 

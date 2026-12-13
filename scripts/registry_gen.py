@@ -294,7 +294,7 @@ def log(msg: str) -> None:
 #   11 = LFM2.5 family
 #   12 = Cohere2-MoE / North-Mini-Code
 #   14 = Muse Glimmer dense text tower
-#   16 = Qwen4 experimental / Qwen3.8-Flash-Next
+#   16 = Qwen4 (Qwen4-35B-A3B) / Qwen3.8-Flash-Next
 #   20 = DFlash drafter sidecar (crates/hipfire-quantize/src/bin/dflash_convert.rs)
 #   23 = Muse Glimmer DFlash drafter (muse_glimmer_assistant)
 #   24 = Inkling-2-Mini (looped MoE)
@@ -320,6 +320,9 @@ def arch_id_for(tag: str, entry: dict) -> int | None:
     if family == "qwen3.8" and ("flash-next" in tag or "flash-next" in file):
         # Qwen3.8-Flash-Next is the Qwen4 experimental arch-16 carrier,
         # not the ordinary Qwen3.8 dense arch-5 family.
+        return 16
+    if family == "qwen4":
+        # Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`), the same HFQM arch-16 loader.
         return 16
     if family in ("qwen3.5", "qwen3.6", "qwen3.8", "qwopus3.6", "carnice", "qwopus"):
         return 6 if "a3b" in tag else 5
@@ -392,9 +395,10 @@ def quant_for(file: str) -> str | None:
     if m and m.group(1) in KNOWN_QUANTS:
         return m.group(1)
     # Product ladder files: model.mq4 / model.mq4-xt / model.mq4-xts / model.mq4-pro → quant mq4;
-    # an -xts suffix may carry a hot-expert count (model.mq2-xts-4500 → quant mq2) or the
-    # symmetric-trunk marker (model.mq4-xts-symtrunk → quant mq4)
-    m = re.search(r"\.(mq\d)(?:-(?:xts?(?:-\d+|-symtrunk)?|pro))?$", file)
+    # an -xts suffix may carry a hot-expert count (model.mq2-xts-4500 → quant mq2), the
+    # symmetric-trunk marker (model.mq4-xts-symtrunk → quant mq4) or the RTN-expert marker
+    # (model.mq4-xts-rtn-sym → quant mq4)
+    m = re.search(r"\.(mq\d)(?:-(?:xts?(?:-\d+|-symtrunk|-rtn-sym)?|pro))?$", file)
     if m and m.group(1) in KNOWN_QUANTS:
         return m.group(1)
     ext = file.rsplit(".", 1)[-1]
