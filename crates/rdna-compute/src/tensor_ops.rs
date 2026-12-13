@@ -12841,6 +12841,19 @@ fn qsa_dense_wmma(
 /// sets of F16 probabilities (8 waves x 16 x 16) and of the per-wave max/sum.
 const QSA_GATHERED_STATIC_LDS_BYTES: usize = 16 * 256 * 2 + 2 * 8 * 256 * 2 + 2 * 2 * 8 * 16 * 4;
 
+/// One stderr line the first time this process runs a q8 QSA prefill chunk on the gfx1201
+/// gathered F16 WMMA route, so a run shows the route it took
+/// (`HIPFIRE_QWEN4_QSA_Q8_GATHER_GFX1201=0` keeps `indexed_attention_attention_q8_batched_hg4`).
+fn qsa_q8_gfx1201_gathered_receipt(rows: usize) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        eprintln!(
+            "[INFO] qwen4 QSA prefill: q8 state on the gfx1201 gathered F16 WMMA route \
+             (first chunk {rows} rows; HIPFIRE_QWEN4_QSA_Q8_GATHER_GFX1201=0 keeps hg4)"
+        )
+    });
+}
+
 /// Whether `gpu` runs QSA prefill attention in `format` on the gathered F16
 /// WMMA route: `HIPFIRE_QWEN4_QSA_WMMA_GATHER` / `attention.qwen4_qsa_wmma_gather`
 /// (`FeatureFlags::qwen4_qsa_wmma_gather`, on unless `0`; read first, so with it
@@ -13062,26 +13075,29 @@ fn qsa_gathered_wmma_launch_with(
             ),
             attend_gfx1151,
         ),
-        (QsaKvFormat::Q8, pm) if gpu.arch_caps.is_gfx1201() => (
-            hip(
-                GFX1201,
-                INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC,
-                "indexed_attention_kv_f16vb_q8_gfx1201",
-            ),
-            if pm {
-                built(
-                    PM_GFX1201,
-                    crate::kernels::QSA_GATHER_PM_GFX1201,
-                    "indexed_attention_gathered_wmma_f16_pm_gfx1201",
-                )
-            } else {
+        (QsaKvFormat::Q8, pm) if gpu.arch_caps.is_gfx1201() => {
+            qsa_q8_gfx1201_gathered_receipt(p.rows);
+            (
                 hip(
                     GFX1201,
                     INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC,
-                    "indexed_attention_gathered_wmma_f16_gfx1201",
-                )
-            },
-        ),
+                    "indexed_attention_kv_f16vb_q8_gfx1201",
+                ),
+                if pm {
+                    built(
+                        PM_GFX1201,
+                        crate::kernels::QSA_GATHER_PM_GFX1201,
+                        "indexed_attention_gathered_wmma_f16_pm_gfx1201",
+                    )
+                } else {
+                    hip(
+                        GFX1201,
+                        INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC,
+                        "indexed_attention_gathered_wmma_f16_gfx1201",
+                    )
+                },
+            )
+        }
         (QsaKvFormat::Q8, _) => (
             hip(
                 GFX1151,
