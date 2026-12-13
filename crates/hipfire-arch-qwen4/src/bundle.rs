@@ -6040,6 +6040,9 @@ impl Qwen4Bundle {
         )
         .map_err(BundleError::Forward)?;
         self.lanes = Some(store);
+        if let Some(forward) = self.execution.as_mut() {
+            forward.set_verify_lane_count(max_lanes);
+        }
         Ok(())
     }
 

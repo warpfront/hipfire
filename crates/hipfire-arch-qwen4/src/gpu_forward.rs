@@ -15688,6 +15688,10 @@ impl Qwen4GpuForward {
         }
     }
 
+    pub(crate) fn set_verify_lane_count(&mut self, max_lanes: usize) {
+        self.retained.set_verify_lane_count(max_lanes);
+    }
+
     /// Whether the verify-tape keys (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`) are
     /// armed for every verify row count in `rows` on this card. A mesh
     /// segment never admits a key.

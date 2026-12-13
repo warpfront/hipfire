@@ -71,6 +71,12 @@ impl RetainedBodies {
         self.verify.is_some()
     }
 
+    pub fn set_verify_lane_count(&mut self, max_lanes: usize) {
+        if let Some(keys) = &mut self.verify {
+            keys.set_lane_count(max_lanes);
+        }
+    }
+
     /// Whether verify keys are armed for every verify row count in `rows` on this GPU.
     pub fn verify_covers_rows(&self, gpu: &Gpu, rows: std::ops::RangeInclusive<usize>) -> bool {
         self.verify
