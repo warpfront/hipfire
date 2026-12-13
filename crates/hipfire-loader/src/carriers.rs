@@ -1019,6 +1019,12 @@ impl Carrier for Qwen4Carrier {
             let mut loaded = loaded?;
             if let Some((path, config, _, _, _)) = &vision_request {
                 let tower = (|| {
+                    if loaded.bundle.config.hidden_size != config.out_hidden_size {
+                        return Err(format!(
+                            "qwen4 vision sidecar width {} does not match model hidden_size {}",
+                            config.out_hidden_size, loaded.bundle.config.hidden_size
+                        ));
+                    }
                     let sidecar = hipfire_runtime::hfq::HfqFile::open(path)
                         .map_err(|error| format!("qwen4 vision sidecar: {error}"))?;
                     hipfire_arch_qwen4::vision::load_weights(&sidecar, config, ctx.gpu)
