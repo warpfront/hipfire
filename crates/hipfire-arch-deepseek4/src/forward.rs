@@ -9407,12 +9407,12 @@ mod tests {
 
     #[test]
     fn dense_compressor_growth_invalidates_verify_inside_one_score_bucket() {
+        use rdna_compute::replay::ReplayController;
         let mut plan = crate::deepseek4::CompressorCapacityPlan::new(65_536).unwrap();
         plan.activate_for_tokens(16_385).unwrap();
         plan.mark_prepared(plan.prepared_target_for_tokens(16_385).unwrap());
         assert_eq!(plan.prepared_tokens(), 24_576);
         assert_eq!(plan.rows_for_tokens(24_577).unwrap(), plan.active_rows());
-        use rdna_compute::replay::ReplayController;
         for parked in [true, false] {
             for uses_vmm in [false, true] {
                 let mut tapes = BatchBodies::default();
@@ -9444,6 +9444,57 @@ mod tests {
                     "parked={parked}, uses_vmm={uses_vmm}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn compressor_growth_publishes_plan_only_after_layers_grow() {
+        use rdna_compute::replay::ReplayController;
+        let mut plan = crate::deepseek4::CompressorCapacityPlan::new(65_536).unwrap();
+        plan.activate_for_tokens(16_385).unwrap();
+        plan.mark_prepared(plan.prepared_target_for_tokens(16_385).unwrap());
+        let tapes = || {
+            let mut t = BatchBodies::default();
+            t.controllers_for_test()
+                .insert(2, ReplayController::new_manual_pm4());
+            t
+        };
+
+        // Dense growth across a score bucket fails after the clear: both owners are
+        // empty and the old plan, active rows included, stays.
+        let (mut parked, mut detached) = (tapes(), tapes());
+        let mut current = plan;
+        let result = grow_compressor_cache(
+            &mut current,
+            32_769,
+            false,
+            Some(&mut parked),
+            Some(&mut detached),
+            |_, _| Err("later layer allocation failed".into()),
+        );
+        assert_eq!(result.unwrap_err(), "later layer allocation failed");
+        assert_eq!(current, plan);
+        assert_eq!(parked.controllers_for_test().len(), 0);
+        assert_eq!(detached.controllers_for_test().len(), 0);
+
+        // Success publishes the prepared target. The result is true for a layer move
+        // inside one bucket and for a bucket change without a layer move, else false.
+        for (tokens, layers_moved, expect) in [
+            (24_577, true, true),
+            (24_577, false, false),
+            (32_769, false, true),
+        ] {
+            let mut current = plan;
+            let grew = grow_compressor_cache(&mut current, tokens, true, None, None, |_, _| {
+                Ok(layers_moved)
+            })
+            .unwrap();
+            assert_eq!(grew, expect, "tokens={tokens}, layers_moved={layers_moved}");
+            assert_eq!(current.active_rows(), plan.rows_for_tokens(tokens).unwrap());
+            assert_eq!(
+                current.prepared_tokens(),
+                plan.prepared_target_for_tokens(tokens).unwrap()
+            );
         }
     }
 
