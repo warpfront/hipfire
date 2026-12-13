@@ -12585,6 +12585,67 @@ mod tests {
         gpu.free_tensor(t).ok();
     }
 
+    /// Plan mode refuses a steady readback before any device transfer, also once the pinned
+    /// buffer is warm (no allocation left to refuse first): the plan carries the refusal, the
+    /// call errors, and neither the pinned buffer nor `dst` sees the device's current bytes. On
+    /// the null stream and on a steady-copy stream.
+    #[test]
+    fn dtoh_stream_ordered_in_plan_mode_refuses_before_any_transfer() {
+        let Some((mut gpu, _guard)) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !gpu.steady_readback_pinned_on {
+            eprintln!("skip: {}=0", super::STEADY_READBACK_PINNED_ENV);
+            return;
+        }
+        for on_stream in [false, true] {
+            if on_stream {
+                gpu.ensure_capture_stream().expect("install a stream");
+            }
+            assert_eq!(gpu.steady_copy_stream().is_some(), on_stream);
+            let old: [u8; 72] = std::array::from_fn(|i| i as u8);
+            let new: [u8; 72] = std::array::from_fn(|i| 0xff - i as u8);
+            let t = gpu.upload_raw(&old, &[old.len()]).expect("upload");
+            let mut warm = [0u8; 72];
+            gpu.dtoh_stream_ordered(&mut warm, &t.buf)
+                .expect("warm the pinned buffer");
+            assert_eq!(warm, old);
+            gpu.upload_stream_ordered(&t.buf, &new).expect("rewrite");
+
+            let mut dst = [0u8; 72];
+            let mut sink = crate::plan_sink::PlanSink::default();
+            let planned =
+                gpu.with_plan_sink(&mut sink, |g| g.dtoh_stream_ordered(&mut dst, &t.buf));
+            assert!(
+                planned.is_err(),
+                "on_stream={on_stream}: plan mode must refuse the readback"
+            );
+            assert!(
+                sink.refusal.is_some(),
+                "on_stream={on_stream}: the plan carries the refusal"
+            );
+            assert_eq!(dst, [0u8; 72], "on_stream={on_stream}: dst untouched");
+            let mut guard = gpu
+                .steady_readback_pinned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = guard.as_mut().expect("warm pinned buffer");
+            assert_eq!(
+                &buf.as_bytes_mut()[..old.len()],
+                &old[..],
+                "on_stream={on_stream}: no transfer reached the pinned buffer"
+            );
+            drop(guard);
+
+            let mut after = [0u8; 72];
+            gpu.dtoh_stream_ordered(&mut after, &t.buf)
+                .expect("readback after the plan");
+            assert_eq!(after, new);
+            gpu.free_tensor(t).ok();
+        }
+    }
+
     /// The CPU-executed offload path reads spilled weight bytes through
     /// `host_bytes`, which resolves the *host* pointer from the registry — the
     /// device-visible alias `hipHostGetDevicePointer` returns need not be the
