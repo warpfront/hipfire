@@ -99,6 +99,13 @@ pub fn process_gpu_arch() -> Option<&'static str> {
     PROCESS_GPU_ARCH.get().map(|s| s.as_str())
 }
 
+/// Exact-gfx1100 atom query for flag-default resolution, which runs before an
+/// `ArchCaps` can exist (it owns the flags). The comparison lives here, with
+/// the other arch atoms.
+pub fn is_exact_gfx1100(arch: &str) -> bool {
+    arch == "gfx1100"
+}
+
 impl ArchCaps {
     pub fn new(arch: &str, flags: std::sync::Arc<FeatureFlags>) -> Self {
         // Atoms

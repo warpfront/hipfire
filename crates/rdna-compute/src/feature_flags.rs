@@ -1502,7 +1502,7 @@ impl FeatureFlags {
                 // Default on for exact gfx1100: the vec4 twin preserves the
                 // scalar kernel's k=0..7 accumulation order per column
                 // (sub-%, no arithmetic change). Other arches stay opt-in.
-                _ => arch == "gfx1100",
+                _ => crate::arch_caps::is_exact_gfx1100(arch),
             },
             moe_hfq6_i8: value("HIPFIRE_MOE_HFQ6_I8").as_deref() == Ok("1"),
             moe_hfq6_v2: value("HIPFIRE_MOE_HFQ6_V2").as_deref() == Ok("1"),

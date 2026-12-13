@@ -218,8 +218,10 @@ fn down_last_combine_allowed(
 /// chain's BF16 storage boundaries and leaves `out` unrounded: that is exact only
 /// when the shared-expert add follows the routed fold (`shared_after_combine`,
 /// natural shared layout, not skipped). gfx1100/gfx1151 are admitted for the twin
-/// where the kernel launcher admits wave32. The BF16 arm is additionally gated on
-/// the `HIPFIRE_QWEN4_MOE_NINEPATH` opt-in (default off); the F32 arm is unchanged.
+/// where the kernel launcher admits wave32. On gfx1100 only (the new cell this
+/// admission enables), the BF16 arm additionally requires the
+/// `HIPFIRE_QWEN4_MOE_NINEPATH` opt-in (default off); gfx1151/gfx1201 keep
+/// their existing default admission. The F32 arm is unchanged.
 #[allow(clippy::too_many_arguments)]
 fn ninepath_mq4g128v2_arch_recipe_ok(
     is_gfx1201: bool,
@@ -4310,8 +4312,9 @@ pub(super) fn select_decode(
     // MQ4G128V2 down, F32 recipe, no specialized route. wave32 gfx1201 only
     // (the kernel is exact-shaped: down_k 512, down_m % 16 == 0). Under the
     // BF16 recipe the same flag selects the `_bf16rt` twin (see
-    // `ninepath_mq4g128v2_arch_recipe_ok`; `decode_down_stage` picks the entry),
-    // behind the HIPFIRE_QWEN4_MOE_NINEPATH opt-in (default off).
+    // `ninepath_mq4g128v2_arch_recipe_ok`; `decode_down_stage` picks the entry).
+    // On gfx1100 the BF16 arm sits behind the HIPFIRE_QWEN4_MOE_NINEPATH opt-in
+    // (default off); gfx1151/gfx1201 keep beta's default admission.
     static QWEN4_MOE_NINEPATH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let qwen4_moe_ninepath = *QWEN4_MOE_NINEPATH.get_or_init(|| {
         hipfire_config::developer_var("HIPFIRE_QWEN4_MOE_NINEPATH").as_deref() == Ok("1")
@@ -4328,7 +4331,7 @@ pub(super) fn select_decode(
             params.skip_shared,
             params.hidden,
         )
-        && (!params.recipe.bf16_round_trip() || qwen4_moe_ninepath)
+        && (!params.recipe.bf16_round_trip() || !ctx.arch.is_gfx1100() || qwen4_moe_ninepath)
         && params.routed_down_k == 512
         && params.routed_down_m % 16 == 0
         && params.dtypes.routed_gate_up == rdna_compute::DType::MQ4G256V2

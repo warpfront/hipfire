@@ -510,6 +510,7 @@ developer_callsite	*	HIPFIRE_QWEN4_G942_QSA_LANES_IMAGE#developer_var=-
 developer_callsite	*	HIPFIRE_QWEN4_G942_QSA_ROW_IMAGE#developer_var=-
 developer_callsite	*	HIPFIRE_QWEN4_G942_ROWS16_GRID_IMAGE#developer_var=-
 developer_callsite	*	HIPFIRE_QWEN4_GDN_PREFILL#developer_var=unwrap_or_default
+developer_callsite	*	HIPFIRE_QWEN4_KEEP_TEMP#developer_var_os=is_some_and
 developer_callsite	*	HIPFIRE_QWEN4_LANES_ON_D2#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_LANE_COPY_LANES#developer_var=ok.and_then.unwrap_or(COPY_WIDE_LANES)
 developer_callsite	*	HIPFIRE_QWEN4_LANE_COST_TRACE#developer_bool=false
@@ -527,6 +528,8 @@ developer_callsite	*	HIPFIRE_QWEN4_MOE_DOWN_A8_INDEXED#developer_typed_bool=-
 developer_callsite	*	HIPFIRE_QWEN4_MOE_DOWN_C8_PM_BLOCKS#developer_var=ok.and_then.unwrap_or(QWEN4_MOE_DOWN_C8_PM_BLOCKS_DEFAULT)
 developer_callsite	*	HIPFIRE_QWEN4_MOE_EP_A8_NT#developer_var=ok.and_then
 developer_callsite	*	HIPFIRE_QWEN4_MOE_GU_C8_PM_BLOCKS#developer_var=ok.and_then.map
+developer_callsite	*	HIPFIRE_QWEN4_MOE_K512_R2#developer_var=as_deref.==Ok("1")
+developer_callsite	*	HIPFIRE_QWEN4_MOE_NINEPATH#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_QWEN4_MOE_SYM_DOWN_RR#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_QWEN4_MOE_WMMA_CHAIN#developer_typed_bool=-
 developer_callsite	*	HIPFIRE_QWEN4_MTP_DERIVED_K#developer_var=as_deref.==Ok("1")
@@ -542,6 +545,7 @@ developer_callsite	*	HIPFIRE_QWEN4_NPU_TRUNK_FAULT_CHAIN#developer_var=ok.filter
 developer_callsite	*	HIPFIRE_QWEN4_NPU_TRUNK_SAMPLE_LOG#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_NPU_TRUNK_TRACE#developer_var=ok.filter.map.transpose
 developer_callsite	*	HIPFIRE_QWEN4_PROJ_REGIONS#developer_bool=false
+developer_callsite	*	HIPFIRE_QWEN4_Q8_PREFILL_I8#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_QSA_F16_ARENA#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_QSA_FILTER_FEW_ROWS32#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_QSA_SCORE_ROWS32#developer_bool=false

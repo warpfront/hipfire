@@ -672,8 +672,8 @@ fn gfx1100_plan_is_the_canonical_header_walked_open_at_q8_legacy() {
     }
 }
 
-/// Walked gfx1100 plans: the old canonical header, the split mq4-xts / symtrunk-calib header, the mq3-xts slab header.
-const GFX1100_PLANS: usize = 3;
+/// Walked gfx1100 plans: the old canonical header, the split mq4-xts / symtrunk-calib header, the mq3-xts slab header, and the Qwen4-35B-A3B header.
+const GFX1100_PLANS: usize = 4;
 
 /// The gfx1100 route includes the kernels the XTX default route binds since the
 /// landed Peacemaker/lite work: the embedded MQ6 residual PM twin (`_w4`, `_w8`;
