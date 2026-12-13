@@ -162,6 +162,19 @@ differ between two **legacy** processes even when the tokens are identical,
 with or without the AR floor (HIPF-474). A counter present on one arm only is
 a diff in both modes.
 
+### EOS at the minimum token count (HIPF-902)
+
+If `min_tokens = max_tokens = n`, an EOS id at position `n` (count from 1)
+is an ordinary token. The request cannot stop on EOS yet. The budget ends
+the request, so the correct `finish_reason` is `length` and `done.tokens` is `n`.
+
+In the HIPF-572 probe on `beta` `0f66580aa`, Qwen4 Flash-Next ended with
+id `248046` at `n = 7` and `n = 26`. Legacy MTP and DFlash2 reported `stop`.
+The engine reported `length` for both singleton and batch requests. Both
+loops reported `length` for AR. The ids and counts matched across loops.
+`compare` reports the `stop` versus `length` mismatch as a `diff`.
+The `eos_budget` exception below applies only in the opposite direction.
+
 ## Intended diffs (whitelist)
 
 These are reported as `intended` and do not fail the run:
