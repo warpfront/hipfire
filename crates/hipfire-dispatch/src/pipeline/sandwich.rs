@@ -18,7 +18,9 @@
 //! arms moved verbatim, so every route issues the same launches.
 
 use crate::context::DispatchCtx;
-use crate::families::attention::{AttentionFamily, AttnParams, AttnSlots, FullAttnParams};
+use crate::families::attention::{
+    validate_slot_flash_partials, AttentionFamily, AttnParams, AttnSlots, FullAttnParams,
+};
 use crate::families::fused_qkv::{FusedQkvFamily, FusedQkvParams};
 use crate::families::gemm::{GemmFamily, GemmParams};
 use crate::families::gemv::{GemvFamily, GemvParams, WeightRef};
@@ -1073,9 +1075,11 @@ pub enum KvRoute<'a> {
     /// attends slot `slots.row_slot[r]` causally through `positions[r]`,
     /// windowed by [`SandwichKv::window`]. The descriptors offset from
     /// `k_cache` / `v_cache`; `physical_cap` is one slot's capacity and
-    /// `ctx_len` bounds every `positions[r] + 1`. `flash_partials` holds at
-    /// least one row of the tier's flash-tile partials; the launcher
-    /// sub-batches the rows to fit it.
+    /// `ctx_len` bounds every `positions[r] + 1`. Descriptor contents,
+    /// position bounds, row-slot indices and equal bf16/fp8 K/V bases are
+    /// producer invariants; host preflight checks buffer extents only.
+    /// `flash_partials` holds at least one row of the tier's flash-tile
+    /// partials; the launcher sub-batches the rows to fit it.
     Slots {
         tier: KvTierInputs,
         givens_cos: Option<&'a GpuTensor>,
@@ -1258,10 +1262,14 @@ impl SandwichAttentionOp<'_> {
             ..
         } = &self.kv.route
         {
-            // The flash launcher sub-batches rows to fit the partials, but
-            // never below one row: a smaller buffer would be overrun.
-            let row = self.n_heads * ctx_len.div_ceil(gpu.attn_tile_size()) * (2 + self.head_dim);
-            need(flash_partials, row, "sandwich attention", "slot partials")?;
+            validate_slot_flash_partials(
+                flash_partials,
+                self.n_heads,
+                self.head_dim,
+                *ctx_len,
+                gpu.attn_tile_size(),
+                "sandwich attention",
+            )?;
         }
         Ok(())
     }
@@ -1273,6 +1281,14 @@ impl SandwichAttentionOp<'_> {
         let s = &self.stream;
         s.validate(L)?;
         let (rows, hd) = (s.rows, self.head_dim);
+        if matches!(self.kv.route, KvRoute::Slots { .. })
+            && (self.q.dtype == DType::Raw
+                || self.n_heads == 0
+                || hd > 512
+                || !hd.is_multiple_of(32))
+        {
+            return Err(invalid(format!("{L}: unsupported slot Q or head geometry")));
+        }
         if self.n_kv_heads == 0 || hd == 0 || !self.n_heads.is_multiple_of(self.n_kv_heads) {
             return Err(invalid(format!(
                 "{L}: geometry heads={} kv_heads={} head_dim={hd}",
@@ -1294,7 +1310,11 @@ impl SandwichAttentionOp<'_> {
             let positions = self
                 .positions
                 .ok_or_else(|| invalid(format!("{L}: batched rows need per-row positions")))?;
-            need(positions, rows, L, "positions")?;
+            if let KvRoute::Slots { slots, .. } = &self.kv.route {
+                slots.validate_indices(positions, rows)?;
+            } else {
+                need(positions, rows, L, "positions")?;
+            }
         }
         if let Some((through, _)) = self.attend_through {
             let tier = matches!(self.kv.route, KvRoute::Tier { .. });
@@ -1488,11 +1508,10 @@ impl SandwichAttentionOp<'_> {
                 }
                 Ok(())
             }
-            KvRoute::Slots { slots, ctx_len, .. } => {
+            KvRoute::Slots { ctx_len, .. } => {
                 if !s.batched() {
                     return Err(invalid(format!("{L}: slot rows need the batched route")));
                 }
-                need(slots.row_slot, rows, L, "row slots")?;
                 if *ctx_len == 0 || *ctx_len > kv.physical_cap {
                     return Err(invalid(format!(
                         "{L}: slot context {ctx_len} outside a slot of {} rows",
@@ -4167,10 +4186,7 @@ mod validation_tests {
         };
         assert!(check_kv(RowsRoute::Verify, STEPS, 0, 4, slots(CAP)).is_ok());
         assert!(check_kv(RowsRoute::Prefill, SandwichRoute::Wide, 0, 1, slots(1)).is_ok());
-        refused(
-            check_kv(RowsRoute::Verify, STEPS, 0, 5, slots(CAP)),
-            "row slots holds 4 elements, needs 5",
-        );
+        assert!(check_kv(RowsRoute::Verify, STEPS, 0, 5, slots(CAP)).is_err());
         refused(
             check_kv(RowsRoute::Verify, STEPS, 0, 4, slots(CAP + 1)),
             "slot context 65 outside a slot of 64 rows",
