@@ -77,6 +77,7 @@ struct RowData {
     positions: Vec<i32>,
     row_slot: Vec<i32>,
     lanes: usize,
+    active_mask: u64,
 }
 
 fn row_data(layout: Layout, rows: usize, ctx: usize) -> RowData {
@@ -100,10 +101,12 @@ fn row_data(layout: Layout, rows: usize, ctx: usize) -> RowData {
         positions,
         row_slot,
         lanes,
+        // The arena kernel tests the row bit before it looks up the lane.
+        active_mask: u64::MAX >> (64 - rows),
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShapeFilter {
     All,
     Sliding,
@@ -175,14 +178,6 @@ fn pack_descs(descs: &[KvSlotDesc]) -> Vec<u8> {
         bytes.extend_from_slice(&desc.page_tokens.to_le_bytes());
     }
     bytes
-}
-
-fn active_mask(lanes: usize) -> u64 {
-    if lanes == 64 {
-        u64::MAX
-    } else {
-        (1u64 << lanes) - 1
-    }
 }
 
 fn time_us<F>(gpu: &mut Gpu, iters: usize, mut launch: F) -> Result<(f64, f64), String>
@@ -323,7 +318,6 @@ fn run_shape(gpu: &mut Gpu, shape: &Shape, iters: usize) -> Result<String, Strin
                 let slot_descs = gpu
                     .upload_raw(&desc_bytes, &[descs.len()])
                     .map_err(|e| format!("{} descriptor upload: {e}", shape.name))?;
-                let mask = active_mask(data.lanes);
                 let row_lane = if layout == Layout::Verify4 {
                     Some(&row_slot)
                 } else {
@@ -347,7 +341,7 @@ fn run_shape(gpu: &mut Gpu, shape: &Shape, iters: usize) -> Result<String, Strin
                                 ctx,
                                 ctx,
                                 rows,
-                                mask,
+                                data.active_mask,
                                 shape.window,
                                 row_lane,
                             )
@@ -383,7 +377,7 @@ fn run_shape(gpu: &mut Gpu, shape: &Shape, iters: usize) -> Result<String, Strin
                                 shape.hd,
                                 ctx,
                                 rows,
-                                mask,
+                                data.active_mask,
                                 shape.window,
                                 partials,
                             )
@@ -548,6 +542,17 @@ mod tests {
     fn rejects_bad_options() {
         assert!(parse_args(["--iters", "0"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--shape", "other"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn arena_processes_every_query_row() {
+        for layout in [Layout::Ar, Layout::Verify4] {
+            for &rows in layout.rows() {
+                let data = row_data(layout, rows, 1024);
+                assert_eq!(data.active_mask.count_ones() as usize, rows);
+                assert_eq!(data.active_mask.trailing_ones() as usize, rows);
+            }
+        }
     }
 
     #[test]
