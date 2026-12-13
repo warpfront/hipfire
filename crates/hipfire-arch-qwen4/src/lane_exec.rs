@@ -127,6 +127,7 @@ use crate::mesh_lane_protocol::{
 use crate::mtp_lanes::{
     fill_head_after_wave, fill_heads_after_wave, prefill_tile, wave_heads_batchable, WaveHeadFill,
 };
+use hipfire_runtime::mesh_family::DecodeOut;
 use hipfire_runtime::slot_batch::{
     BatchStepPlan, RequestAdvance, RequestEpoch, RequestRows, RequestStepKind, StepOutput,
 };
@@ -2019,20 +2020,27 @@ pub(crate) fn joint_prompt_policy() -> Result<crate::gpu_forward_lanes::LaneStag
 }
 
 /// Prefill every `(epoch, prompt)` (admitted, cold, `Prefilling`) whole on its own lane, the
-/// prompts together in one [`Qwen4Bundle::prefill_wave`] under the ordinary-prefill intent
+/// prompts together in one [`Qwen4Bundle::prefill_wave_wide`] under the ordinary-prefill intent
 /// (`Qwen4GpuForward::lane_exact`), so each lane's state and final logits row are the
-/// singleton chunk program's for that prompt. Each lane then decodes: its prompt-final pick is
-/// its pending seed and the root learns it, as a prompt-completing tile commits. Returns each
-/// prompt's final logits row, in order. The total rows must fit the forward's chunk rows.
+/// singleton chunk program's for that prompt. On an MTP store the wave captures every row's wide
+/// hidden into the resident spec hidden buffer and each lane's head fill follows from its own
+/// rows of it ([`fill_head_after_wave`], the singleton `mtp_prefill` chunk's head append), so its
+/// head, draft state and pending hidden are the singleton's too. Each lane then decodes: its
+/// prompt-final pick is its pending seed and the root learns it, as a prompt-completing tile
+/// commits. Returns, in order, each AR lane's final logits row ([`DecodeOut::Logits`]) or each
+/// MTP lane's pick ([`DecodeOut::Top1`], the seed of its first window). The total rows must fit
+/// the forward's chunk rows (and, on an MTP store, the spec hidden buffer).
 pub(crate) fn prefill_joint(
     bundle: &mut Qwen4Bundle,
     gpu: &mut Gpu,
     prompts: &[(RequestEpoch, &[u32])],
-) -> Result<Vec<Vec<f32>>, String> {
+) -> Result<Vec<DecodeOut>, String> {
     let vocab = bundle.lane_vocab();
     let policy = joint_prompt_policy()?;
     let count = prompts.len();
     let epochs: Vec<RequestEpoch> = prompts.iter().map(|&(epoch, _)| epoch).collect();
+    let total_rows: usize = prompts.iter().map(|(_, prompt)| prompt.len()).sum();
+    let wide_width = bundle.config.hc_count * bundle.config.hidden_size;
     let mut store = bundle
         .lanes
         .take()
@@ -2040,13 +2048,39 @@ pub(crate) fn prefill_joint(
     let ran = (|| {
         store.phase.check_idle()?;
         let eos = store.lane_eos(bundle.config.eos_token_id);
+        let spec_k = store.spec().map(|config| config.k);
         let StepParts {
             mut lanes,
             logits,
             top1,
             rows_cap,
+            spec,
             ..
         } = store.step_parts(&epochs)?;
+        let mut append = spec.map(|spec| &mut spec.append_scratch);
+        // The wave's wide-hidden capture, the MTP lanes' head fill input.
+        let wide = match spec_k {
+            Some(_) if bundle.spec_hidden_rows() < total_rows => {
+                return Err(format!(
+                    "joint prefill: {total_rows} rows exceed the spec hidden buffer's {}",
+                    bundle.spec_hidden_rows()
+                ))
+            }
+            Some(_) => Some(
+                bundle
+                    .spec_hidden
+                    .as_ref()
+                    .map(|hidden| hidden.sub_offset(0, total_rows * wide_width))
+                    .ok_or("joint prefill: an MTP store without a spec hidden buffer")?,
+            ),
+            None => None,
+        };
+        if lanes
+            .iter()
+            .any(|lane| lane.spec.is_some() != spec_k.is_some())
+        {
+            return Err("joint prefill: a lane's MTP state disagrees with its store".into());
+        }
         for (lane, &(epoch, prompt)) in lanes.iter().zip(prompts) {
             if lane.host.status != LaneStatus::Prefilling
                 || lane.host.prefilled != 0
@@ -2074,25 +2108,39 @@ pub(crate) fn prefill_joint(
                 .as_mut()
                 .ok_or_else(|| "Qwen4 forward resources are not attached".to_string())?;
             let prior = std::mem::replace(&mut forward.lane_exact, true);
-            let waved = bundle.prefill_wave(
+            let waved = bundle.prefill_wave_wide(
                 gpu,
                 &mut wave,
                 WaveHead::Final,
                 &logits_view,
                 Some(&top1_view),
                 &policy,
+                wide.as_ref(),
             );
             if let Some(forward) = bundle.execution.as_mut() {
                 forward.lane_exact = prior;
             }
             waved.map_err(|e| e.to_string())?;
         }
+        // Each MTP lane's head fill from its own rows of the capture, before its prompt commits
+        // (the fill reads the lane's `prefilled` as its start).
+        if spec_k.is_some() {
+            let mut hidden_row0 = 0;
+            for (lane, &(_, tokens)) in lanes.iter_mut().zip(prompts) {
+                let scratch = append.as_deref_mut().and_then(Option::as_mut);
+                fill_head_after_wave(bundle, gpu, lane, tokens, hidden_row0, scratch)?;
+                hidden_row0 += tokens.len();
+            }
+        }
         let mut picks = vec![0u8; top1_len];
         gpu.dtoh_stream_ordered(&mut picks, &top1_view.buf)
             .map_err(|e| e.to_string())?;
-        let mut rows = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(count);
         for lane in 0..count {
-            rows.push(download_row(gpu, &logits_view, lane, vocab)?);
+            out.push(match spec_k {
+                Some(_) => DecodeOut::Top1(pick_at(&picks, lane)),
+                None => DecodeOut::Logits(download_row(gpu, &logits_view, lane, vocab)?),
+            });
         }
         gpu.take_device_wait_error().map_err(|e| e.to_string())?;
         let mut admitted = Vec::with_capacity(count);
@@ -2131,12 +2179,12 @@ pub(crate) fn prefill_joint(
                 eos,
                 rng_seed,
                 prompt,
-                spec_k: None,
+                spec_k,
                 promoted: None,
                 owes_rows: false,
             })?;
         }
-        Ok(rows)
+        Ok(out)
     })();
     bundle.lanes = Some(store);
     ran

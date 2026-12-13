@@ -2456,8 +2456,14 @@ pub const SITES: &[Site] = &[
     Site {
         file: "hipfire-arch-deepseek4/src/spec_impl.rs",
         function: "dspark_verify_forward",
-        occurrences: 2,
-        decisions: &["dspark-capture-safe-verify-body", "graph-capture-lifecycle"],
+        occurrences: 1,
+        decisions: &["graph-capture-lifecycle"],
+    },
+    Site {
+        file: "hipfire-dispatch/src/batch_bodies.rs",
+        function: "window",
+        occurrences: 1,
+        decisions: &["dspark-capture-safe-verify-body"],
     },
     Site {
         file: "hipfire-arch-deepseek4/src/spec_impl.rs",

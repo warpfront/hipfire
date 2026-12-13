@@ -74,11 +74,6 @@ pub mod dflash_spec;
 /// (`plan_dflash_verify`) and its patch-table proof. Not deltanet-gated,
 /// matching `speculative`, which it consumes.
 pub mod dflash_verify_emit;
-/// Retained-PM4 route state for the fixed B=16 DFlash2 target-verify forward
-/// (`DflashVerifyPm4`). Owns the phase machine, admission binding, and
-/// route-proof counters; `speculative` owns the GPU half.
-/// Not deltanet-gated, matching `speculative`, which consumes it.
-pub mod dflash_verify_pm4;
 /// Railgun design A slice A8: the pure half of the window builder (A4 draft +
 /// A5 verify emissions -> authored `WindowPlanParts` with rebased patches,
 /// copy/fill nodes and exact-artifact facts).

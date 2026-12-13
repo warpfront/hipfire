@@ -242,15 +242,18 @@ pub trait MeshLanes {
     /// Prefill each cold `(tag, prompt, remaining)` into a free lane of its
     /// own as `tag`, the prompts together in joint forwards, each lane's
     /// state and final logits row byte-equal to the singleton's prefill of
-    /// that prompt; up to `remaining` decode rows follow. Returns each
-    /// prompt's final logits row, in order. The lane's next row runs the
-    /// request's first token ([`Self::step_lanes`] takes any token). The
-    /// resident state is not touched. `Refused`: no lane was taken.
+    /// that prompt (a window lane's draft state too); up to `remaining`
+    /// decode rows follow. Returns, in order, each prompt's final logits row
+    /// ([`DecodeOut::Logits`]: the lane's next row runs the request's first
+    /// token, [`Self::step_lanes`] takes any token) or, on lanes that run
+    /// windows, the lane's own pick ([`DecodeOut::Top1`]: the seed of its
+    /// first [`Self::step_windows`]). The resident state is not touched.
+    /// `Refused`: no lane was taken.
     fn prefill_joint(
         &mut self,
         _gpus: &mut Gpus,
         _prompts: &[(u64, &[u32], usize)],
-    ) -> std::result::Result<Vec<Vec<f32>>, LaneTransferError> {
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
         Err("these lanes take no prompt".into())
     }
     /// Move `tag`'s lane, holding a prefix of `tokens` (a committed

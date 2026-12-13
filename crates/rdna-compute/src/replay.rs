@@ -2604,25 +2604,87 @@ fn apply_qwen_q8_full_attention_visibility(
     }
 }
 
-fn recorded_resource_accesses(
+/// The pointer effects of one launch: the certified radiowave effects, else
+/// the fallback table gated on the expected kernarg length. `None` for an
+/// unknown kernel or a kernarg block of the wrong size.
+fn launch_pointer_effects<'a>(
+    kernel: &str,
+    kernarg: &[u8],
+    certified_effects: Option<&'a [PointerEffect]>,
+) -> Option<std::borrow::Cow<'a, [PointerEffect]>> {
+    if let Some(effects) = certified_effects {
+        return Some(std::borrow::Cow::Borrowed(effects));
+    }
+    if kernarg.len() != expected_kernarg_bytes(kernel)? {
+        return None;
+    }
+    pointer_effects(kernel).map(std::borrow::Cow::Owned)
+}
+
+/// What the recorder derives from one launch's pointer effects: the resource
+/// accesses the wait planner schedules by, and the slice-1 binding slots
+/// `(offset, allocation_base, allocation_bytes, interior_offset)`. Either is
+/// `None` when its launch must stay on the raw path (unknown kernel, a pointer
+/// the runtime no longer recognises, ...).
+struct LaunchPointers {
+    accesses: Option<Vec<RecordedResourceAccess>>,
+    slots: Option<Vec<(usize, u64, u64, u64)>>,
+}
+
+/// Resolve one launch's pointer effects against the live allocations while
+/// they are live. Both products share one `hipMemGetAddressRange` per
+/// distinct pointer value of the launch (each product used to query every
+/// pointer itself).
+fn resolve_launch_pointers(
     hip: &HipRuntime,
     kernel: &str,
     kernarg: &[u8],
     certified_effects: Option<&[PointerEffect]>,
-) -> Option<Vec<RecordedResourceAccess>> {
-    if std::mem::size_of::<usize>() != 8 {
-        return None;
-    }
-    let fallback;
-    let effects = if let Some(effects) = certified_effects {
-        effects
-    } else {
-        if kernarg.len() != expected_kernarg_bytes(kernel)? {
-            return None;
-        }
-        fallback = pointer_effects(kernel)?;
-        &fallback
+) -> LaunchPointers {
+    resolve_launch_pointers_with(kernel, kernarg, certified_effects, |address| {
+        let (base, size) = hip.mem_get_address_range(address as usize as *mut _).ok()?;
+        Some((base as usize as u64, u64::try_from(size).ok()?))
+    })
+}
+
+/// [`resolve_launch_pointers`] over an arbitrary `address -> (base, size)`
+/// resolver, called at most once per distinct address.
+fn resolve_launch_pointers_with(
+    kernel: &str,
+    kernarg: &[u8],
+    certified_effects: Option<&[PointerEffect]>,
+    mut resolve: impl FnMut(u64) -> Option<(u64, u64)>,
+) -> LaunchPointers {
+    let none = LaunchPointers {
+        accesses: None,
+        slots: None,
     };
+    if std::mem::size_of::<usize>() != 8 {
+        return none;
+    }
+    let Some(effects) = launch_pointer_effects(kernel, kernarg, certified_effects) else {
+        return none;
+    };
+    let mut resolved = Vec::<(u64, Option<(u64, u64)>)>::with_capacity(effects.len());
+    let mut resolve_once = |address: u64| -> Option<(u64, u64)> {
+        if let Some((_, answer)) = resolved.iter().find(|(known, _)| *known == address) {
+            return *answer;
+        }
+        let answer = resolve(address);
+        resolved.push((address, answer));
+        answer
+    };
+    LaunchPointers {
+        accesses: resource_accesses(&effects, kernarg, &mut resolve_once),
+        slots: binding_pointer_slots(&effects, kernarg, &mut resolve_once),
+    }
+}
+
+fn resource_accesses(
+    effects: &[PointerEffect],
+    kernarg: &[u8],
+    resolve: &mut impl FnMut(u64) -> Option<(u64, u64)>,
+) -> Option<Vec<RecordedResourceAccess>> {
     let mut accesses = BTreeMap::<(u64, u64), (u64, RecordedAccessMode)>::new();
     for effect in effects {
         let bytes: [u8; 8] = kernarg
@@ -2633,9 +2695,7 @@ fn recorded_resource_accesses(
         if address == 0 {
             continue;
         }
-        let (base, size) = hip.mem_get_address_range(address as usize as *mut _).ok()?;
-        let base = base as usize as u64;
-        let size = u64::try_from(size).ok()?;
+        let (base, size) = resolve(address)?;
         let entry = accesses
             .entry((base, address))
             .or_insert((size, effect.mode));
@@ -2665,32 +2725,16 @@ fn recorded_resource_accesses(
 
 /// Slice-1 binding resolver: resolve one launch's pointer-effect slots to
 /// `(offset, allocation_base, allocation_bytes, interior_offset)` while the
-/// allocations are live. Mirrors the effect selection of
-/// `recorded_resource_accesses` (certified radiowave effects, else the
-/// fallback table gated on the expected kernarg length). Returns `None` when
-/// the launch must stay on the raw snapshot path: unknown kernel, an effect
-/// outside the segment, a non-8-aligned effect offset (the `KernargAbi`
-/// contract), or an address the runtime no longer recognises. Null pointers
-/// are skipped, not refused: the snapshot zeros re-encode identically.
+/// allocations are live. Returns `None` when the launch must stay on the raw
+/// snapshot path: an effect outside the segment, a non-8-aligned effect offset
+/// (the `KernargAbi` contract), or an address the runtime no longer
+/// recognises. Null pointers are skipped, not refused: the snapshot zeros
+/// re-encode identically.
 fn binding_pointer_slots(
-    hip: &HipRuntime,
-    kernel: &str,
+    effects: &[PointerEffect],
     kernarg: &[u8],
-    certified_effects: Option<&[PointerEffect]>,
+    resolve: &mut impl FnMut(u64) -> Option<(u64, u64)>,
 ) -> Option<Vec<(usize, u64, u64, u64)>> {
-    if std::mem::size_of::<usize>() != 8 {
-        return None;
-    }
-    let fallback;
-    let effects = if let Some(effects) = certified_effects {
-        effects
-    } else {
-        if kernarg.len() != expected_kernarg_bytes(kernel)? {
-            return None;
-        }
-        fallback = pointer_effects(kernel)?;
-        &fallback
-    };
     let mut seen = BTreeSet::new();
     let mut slots = Vec::new();
     for effect in effects {
@@ -2708,9 +2752,7 @@ fn binding_pointer_slots(
         if address == 0 {
             continue;
         }
-        let (base, size) = hip.mem_get_address_range(address as usize as *mut _).ok()?;
-        let base = base as usize as u64;
-        let size = u64::try_from(size).ok()?;
+        let (base, size) = resolve(address)?;
         if size == 0 {
             return None;
         }
@@ -2723,6 +2765,96 @@ fn binding_pointer_slots(
         slots.push((effect.offset, base, size, interior));
     }
     Some(slots)
+}
+
+#[cfg(test)]
+mod launch_pointer_tests {
+    use super::*;
+
+    const ALLOCATIONS: [(u64, u64); 2] = [(0x1000, 0x100), (0x2000, 0x40)];
+
+    fn kernarg(words: [u64; 3]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 32];
+        for (index, word) in words.into_iter().enumerate() {
+            bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+        }
+        bytes
+    }
+
+    fn live(queries: &mut Vec<u64>, address: u64) -> Option<(u64, u64)> {
+        queries.push(address);
+        ALLOCATIONS
+            .into_iter()
+            .find(|(base, size)| (*base..*base + *size).contains(&address))
+    }
+
+    #[test]
+    fn accesses_and_slots_share_one_query_per_distinct_pointer() {
+        // `gemv_q8g_rows_g*`: read(0), read(8), write(16).
+        let kernarg = kernarg([0x1000, 0x1010, 0x2008]);
+        let mut queries = Vec::new();
+        let pointers =
+            resolve_launch_pointers_with("gemv_q8g_rows_g1_o2_r2", &kernarg, None, |a| {
+                live(&mut queries, a)
+            });
+        assert_eq!(queries, [0x1000, 0x1010, 0x2008]);
+        let accesses = pointers.accesses.expect("accesses resolve");
+        assert_eq!(
+            accesses
+                .iter()
+                .map(|a| (a.allocation_base, a.allocation_bytes, a.access_base, a.mode))
+                .collect::<Vec<_>>(),
+            [
+                (0x1000, 0x100, 0x1000, RecordedAccessMode::Read),
+                (0x1000, 0x100, 0x1010, RecordedAccessMode::Read),
+                (0x2000, 0x40, 0x2008, RecordedAccessMode::Write),
+            ]
+        );
+        assert_eq!(
+            pointers.slots.expect("slots resolve"),
+            [
+                (0, 0x1000, 0x100, 0),
+                (8, 0x1000, 0x100, 0x10),
+                (16, 0x2000, 0x40, 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_and_null_pointers_cost_no_extra_query() {
+        let kernarg = kernarg([0x1000, 0x1000, 0]);
+        let mut queries = Vec::new();
+        let pointers =
+            resolve_launch_pointers_with("gemv_q8g_rows_g1_o2_r2", &kernarg, None, |a| {
+                live(&mut queries, a)
+            });
+        assert_eq!(queries, [0x1000]);
+        assert_eq!(pointers.accesses.expect("accesses resolve").len(), 1);
+        assert_eq!(pointers.slots.expect("slots resolve").len(), 2);
+    }
+
+    #[test]
+    fn an_unrecognised_pointer_or_kernarg_size_leaves_the_launch_raw() {
+        let mut queries = Vec::new();
+        let pointers = resolve_launch_pointers_with(
+            "gemv_q8g_rows_g1_o2_r2",
+            &kernarg([0x1000, 0x9000, 0x2008]),
+            None,
+            |a| live(&mut queries, a),
+        );
+        assert!(pointers.accesses.is_none() && pointers.slots.is_none());
+        // The failed address is asked once, not once per product.
+        assert_eq!(queries.iter().filter(|a| **a == 0x9000).count(), 1);
+        let pointers = resolve_launch_pointers_with(
+            "gemv_q8g_rows_g1_o2_r2",
+            &kernarg([0x1000, 0x1010, 0x2008])[..24],
+            None,
+            |a| live(&mut Vec::new(), a),
+        );
+        assert!(pointers.accesses.is_none() && pointers.slots.is_none());
+        let pointers = resolve_launch_pointers_with("no_such_kernel", &[0; 32], None, |_| None);
+        assert!(pointers.accesses.is_none() && pointers.slots.is_none());
+    }
 }
 
 /// Re-encode one kernarg segment from `ReplayBindings`: pointer slots take
@@ -4188,6 +4320,55 @@ fn gfx1151_entry_acquire_policy_from_value(
     }
 }
 
+/// The HSA executable of one code object on one device and the kernels resolved from it.
+struct RetainedPm4Executable {
+    executable: Executable,
+    kernels: BTreeMap<String, Kernel>,
+}
+
+/// Executables of the retained PM4 tapes, keyed by device ordinal and code-object digest, shared
+/// by every tape of the process (the AR body and each verify key). A prepare used to load every
+/// code object its tape names into a fresh executable: a Qwen4-35B-A3B verify key names 19 and
+/// spent about 7 ms of its close there, once per key. Kernel code is immutable, so one executable
+/// serves every tape that names it; a [`Kernel`] keeps its executable alive, and an entry lives
+/// for the process.
+static RETAINED_PM4_EXECUTABLES: std::sync::Mutex<
+    BTreeMap<(usize, CodeObjectId), RetainedPm4Executable>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// `symbol` (a `.kd` loader symbol) of `artifact` on the device at `ordinal`, from the shared
+/// executable cache: loaded and resolved on first use.
+fn retained_pm4_kernel(
+    device: &GpuDevice,
+    ordinal: usize,
+    artifact: &RecordedArtifact,
+    symbol: &str,
+) -> Result<Kernel, String> {
+    let mut cache = RETAINED_PM4_EXECUTABLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = match cache.entry((ordinal, artifact.id())) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let executable = Executable::load(device, artifact.image().clone())
+                .map_err(|error| format!("load {artifact}: {error}"))?;
+            entry.insert(RetainedPm4Executable {
+                executable,
+                kernels: BTreeMap::new(),
+            })
+        }
+    };
+    if let Some(kernel) = entry.kernels.get(symbol) {
+        return Ok(kernel.clone());
+    }
+    let kernel = entry
+        .executable
+        .kernel(symbol)
+        .map_err(|error| format!("resolve {symbol}: {error}"))?;
+    entry.kernels.insert(symbol.to_owned(), kernel.clone());
+    Ok(kernel)
+}
+
 /// Pool for retained PM4 kernarg segments.
 ///
 /// Default `vram`: a host-writable GPU-agent pool. Kernels whose prologue
@@ -4219,6 +4400,82 @@ fn retained_kernarg_pool(
     };
     eprintln!("[redline] retained PM4 kernargs: pool=host ({fallback})");
     host_pool.clone()
+}
+
+/// The HSA runtime handle, GPU device and kernarg pools of one device ordinal
+/// as the retained PM4 prepares use them.
+struct RetainedPm4Device {
+    device: GpuDevice,
+    host_pool: KernargPool,
+    /// [`retained_kernarg_pool`]'s answer per `(entry acquire policy,
+    /// HIPFIRE_PM4_KERNARG_POOL)`: the inputs it reads besides the device.
+    kernarg_pools: Vec<(Gfx11EntryAcquirePolicy, Option<String>, KernargPool)>,
+}
+
+/// Per-ordinal device state shared by every retained PM4 prepare of the
+/// process. A prepare used to run `Runtime::initialize` (`hsa_init`),
+/// `select_gpu` (agent enumeration), `KernargPool::discover` and the VRAM pool
+/// discovery on every call, and print the pool choice every time: a Qwen4
+/// load prepares a dozen verify keys. The device, its pools and their policy
+/// are fixed for the life of the process, and the executable cache above
+/// already keeps this runtime alive for it.
+static RETAINED_PM4_DEVICES: std::sync::Mutex<BTreeMap<usize, RetainedPm4Device>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The GPU device at `ordinal` and the CPU-agent kernarg pool, discovered on
+/// first use.
+fn retained_pm4_device(ordinal: usize) -> Result<(GpuDevice, KernargPool), String> {
+    let mut devices = RETAINED_PM4_DEVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = devices.get(&ordinal) {
+        return Ok((cached.device.clone(), cached.host_pool.clone()));
+    }
+    let runtime = Runtime::initialize(load_symbols().map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    let device = runtime
+        .select_gpu(GpuSelector::Ordinal(ordinal))
+        .map_err(|error| error.to_string())?;
+    let host_pool = KernargPool::discover(&device).map_err(|error| error.to_string())?;
+    devices.insert(
+        ordinal,
+        RetainedPm4Device {
+            device: device.clone(),
+            host_pool: host_pool.clone(),
+            kernarg_pools: Vec::new(),
+        },
+    );
+    Ok((device, host_pool))
+}
+
+/// [`retained_kernarg_pool`] for the device at `ordinal`, decided (and logged)
+/// once per distinct policy input rather than once per prepare.
+fn retained_pm4_kernarg_pool(
+    ordinal: usize,
+    device: &GpuDevice,
+    host_pool: &KernargPool,
+    entry_acquire: Gfx11EntryAcquirePolicy,
+) -> KernargPool {
+    let requested = hipfire_config::process_value("HIPFIRE_PM4_KERNARG_POOL");
+    let mut devices = RETAINED_PM4_DEVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = devices.get(&ordinal) {
+        if let Some((_, _, pool)) = cached
+            .kernarg_pools
+            .iter()
+            .find(|(policy, key, _)| *policy == entry_acquire && *key == requested)
+        {
+            return pool.clone();
+        }
+    }
+    let pool = retained_kernarg_pool(device, host_pool, entry_acquire);
+    if let Some(cached) = devices.get_mut(&ordinal) {
+        cached
+            .kernarg_pools
+            .push((entry_acquire, requested, pool.clone()));
+    }
+    pool
 }
 
 impl Pm4WaitPolicy {
@@ -7033,11 +7290,7 @@ impl ReplayController {
             ));
         }
         self.refuse_effect_incomplete_window()?;
-        let runtime = Runtime::initialize(load_symbols().map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?;
-        let device = runtime
-            .select_gpu(GpuSelector::Ordinal(device_ordinal))
-            .map_err(|error| error.to_string())?;
+        let (device, pool) = retained_pm4_device(device_ordinal)?;
         let pm4_architecture = Pm4Architecture::from_device(&device)?;
         if dispatch_profile && pm4_architecture == Pm4Architecture::Gfx10 {
             return Err("per-dispatch PM4 profiling requires gfx11 or gfx12".to_owned());
@@ -7048,17 +7301,10 @@ impl ReplayController {
         let resource_limits_policy =
             gfx1151_resource_limits_policy(pm4_architecture, device.name());
         let entry_acquire_policy = gfx1151_entry_acquire_policy(pm4_architecture, device.name());
-        let pool = KernargPool::discover(&device).map_err(|error| error.to_string())?;
-        let kernarg_pool = retained_kernarg_pool(&device, &pool, entry_acquire_policy);
-        let mut executables = BTreeMap::<CodeObjectId, Executable>::new();
-        let mut resolved = BTreeMap::<(CodeObjectId, String), Kernel>::new();
+        let kernarg_pool =
+            retained_pm4_kernarg_pool(device_ordinal, &device, &pool, entry_acquire_policy);
         let mut kernels = Vec::with_capacity(prefix);
-        let mut kernargs = Vec::with_capacity(prefix);
-        let mut geometries = Vec::with_capacity(prefix);
-        let mut bound_explicit_lens = Vec::with_capacity(prefix);
-        let mut dynamic_gdn_frames = Vec::new();
-        let mut dynamic_grids = Vec::new();
-
+        let mut symbols = Vec::with_capacity(prefix);
         for launch in self.recorded.iter().take(prefix) {
             let artifact = launch.artifact.as_ref().ok_or_else(|| {
                 format!(
@@ -7066,29 +7312,35 @@ impl ReplayController {
                     launch.kernel
                 )
             })?;
-            let id = artifact.id();
-            if !executables.contains_key(&id) {
-                let executable = Executable::load(&device, artifact.image().clone())
-                    .map_err(|error| format!("load {artifact}: {error}"))?;
-                executables.insert(id, executable);
-            }
             let symbol = format!("{}.kd", launch.kernel);
-            let key = (id, symbol.clone());
-            if !resolved.contains_key(&key) {
-                let kernel = executables[&id]
-                    .kernel(&symbol)
-                    .map_err(|error| format!("resolve {symbol}: {error}"))?;
-                resolved.insert(key.clone(), kernel);
-            }
-            let kernel = resolved[&key].clone();
-            let metadata = kernel.metadata();
-            let mut kernarg = kernarg_pool
-                .allocate_for(metadata)
-                .map_err(|error| format!("allocate {symbol} kernarg: {error}"))?;
+            kernels.push(retained_pm4_kernel(
+                &device,
+                device_ordinal,
+                artifact,
+                &symbol,
+            )?);
+            symbols.push(symbol);
+        }
+        // One pool allocation for the whole tape; every dispatch's segment is a
+        // view into it, and the arena lives until the last view is dropped (the
+        // prepared replay owns them all, after its graph has quiesced).
+        let metadata = kernels.iter().map(Kernel::metadata).collect::<Vec<_>>();
+        let mut kernargs = kernarg_pool
+            .allocate_arena_for(&metadata)
+            .map_err(|error| format!("allocate {prefix} retained kernargs: {error}"))?;
+        let mut geometries = Vec::with_capacity(prefix);
+        let mut bound_explicit_lens = Vec::with_capacity(prefix);
+        let mut dynamic_gdn_frames = Vec::new();
+        let mut dynamic_grids = Vec::new();
+
+        for (index, launch) in self.recorded.iter().take(prefix).enumerate() {
+            let symbol = &symbols[index];
+            let metadata = metadata[index];
+            let kernarg = &mut kernargs[index];
             // Slice 1: typed segments re-encode from `ReplayBindings` (byte-
             // equal to the snapshot here); untyped segments copy the snapshot.
             let explicit_len = populate_gfx12_kernarg_bound(
-                &mut kernarg,
+                kernarg,
                 launch,
                 &self.replay_bindings,
                 metadata.kernarg_segment_size as usize,
@@ -7126,7 +7378,7 @@ impl ReplayController {
                     // Keep launch.grid replaced for geometry; dynamic_grids stores prepared_grid.
                 }
             }
-            check_prepared_grid(device.name(), &symbol, geometry_grid)?;
+            check_prepared_grid(device.name(), symbol, geometry_grid)?;
             let geometry = LaunchGeometry::from_hip_workgroups(geometry_grid, workgroup)
                 .map_err(|error| format!("{symbol}: {error}"))?;
             device
@@ -7143,10 +7395,8 @@ impl ReplayController {
                 } else {
                     launch.grid
                 };
-                dynamic_grids.push((kernargs.len(), binding, grid_to_store, launch.block));
+                dynamic_grids.push((index, binding, grid_to_store, launch.block));
             }
-            kernels.push(kernel);
-            kernargs.push(kernarg);
             geometries.push(geometry);
         }
         let mut scratch_rings = Pm4ScratchRings::for_kernels(pm4_architecture, &device, &kernels)?;
@@ -8495,8 +8745,8 @@ impl ReplayController {
                     .collect::<Vec<_>>()
             });
         let certified = certified_effects.is_some();
-        let accesses =
-            recorded_resource_accesses(hip, kernel, kernarg, certified_effects.as_deref());
+        let pointers = resolve_launch_pointers(hip, kernel, kernarg, certified_effects.as_deref());
+        let accesses = pointers.accesses;
         if accesses.is_none() {
             self.unknown_effect_launches += 1;
         } else if certified {
@@ -8508,8 +8758,7 @@ impl ReplayController {
         // tape-global `ResourceId` now, while the allocations are live. Any
         // unresolvable slot (or unknown kernel) leaves the launch untyped on
         // the raw snapshot path — never a partial slot set.
-        let binding_layout =
-            self.build_binding_layout(hip, kernel, kernarg, certified_effects.as_deref());
+        let binding_layout = self.build_binding_layout(kernarg, pointers.slots);
         let before = self.recorded.len();
         self.record_hip_launch_with_accesses(
             kernel,
@@ -8610,12 +8859,10 @@ impl ReplayController {
     /// set: all slots resolve or the launch is untyped.
     fn build_binding_layout(
         &mut self,
-        hip: &HipRuntime,
-        kernel: &str,
         kernarg: &[u8],
-        certified_effects: Option<&[PointerEffect]>,
+        slots: Option<Vec<(usize, u64, u64, u64)>>,
     ) -> Option<LaunchBindingLayout> {
-        let slots = binding_pointer_slots(hip, kernel, kernarg, certified_effects)?;
+        let slots = slots?;
         let segment_size = u32::try_from(kernarg.len()).ok()?;
         let mut fields = Vec::with_capacity(slots.len());
         let mut bound = Vec::with_capacity(slots.len());

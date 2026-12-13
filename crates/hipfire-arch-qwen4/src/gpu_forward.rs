@@ -1610,6 +1610,60 @@ pub(crate) fn decode_q8_layer_sources(
     ])
 }
 
+/// Decode copies of the native MTP head (`Qwen4MtpGpu::decode_q8`), `Q8G256` like the trunk's:
+/// the first [`DECODE_Q8_PER_LAYER`] slots are the trunk layout (attn HC down / up, mlp HC down /
+/// up, shared gate / up / down, router, selector), then the final HC read's down / up and the two
+/// FC projections.
+pub(crate) const HEAD_DECODE_Q8_SLOTS: usize = DECODE_Q8_PER_LAYER + 4;
+
+/// Whether the native MTP head of `profile` on `caps` builds [`HEAD_DECODE_Q8_SLOTS`] `Q8G256`
+/// decode copies of its BF16 GEMV weights: the Qwen4-35B-A3B on exact gfx1201 only (the head step
+/// reads them once per draft; the verify and AR trunk never bind them). The load additionally
+/// refuses them for an expert-parallel head and a batched head round (`MtpRowsScratch`), whose row
+/// stages stay bitwise the one-row step by reading the BF16 sources.
+pub(crate) fn qwen4_head_decode_copies(
+    profile: &Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+) -> bool {
+    caps.is_gfx1201() && profile.is_moe_35b()
+}
+
+/// The BF16 sources of the head's decode copies in slot order ([`HEAD_DECODE_Q8_SLOTS`]); `None`
+/// for a head without an MoE FFN.
+pub(crate) fn head_decode_q8_sources(
+    mtp: &crate::weights::Qwen4MtpWeights,
+) -> Option<[&TensorRef; HEAD_DECODE_Q8_SLOTS]> {
+    let moe = mtp.ffn.moe()?;
+    Some([
+        &mtp.attn_hyper.input_mix_down,
+        &mtp.attn_hyper.input_mix_up,
+        &mtp.mlp_hyper.input_mix_down,
+        &mtp.mlp_hyper.input_mix_up,
+        &moe.shared_gate,
+        &moe.shared_up,
+        &moe.shared_down,
+        &moe.gate,
+        &moe.shared_gate_scalar,
+        &mtp.final_hyper.input_mix_down,
+        &mtp.final_hyper.input_mix_up,
+        &mtp.fc_embedding,
+        &mtp.fc_hidden,
+    ])
+}
+
+/// Whether the `Q8G256` kernels serve decode-copy `slot` (the layout of [`HEAD_DECODE_Q8_SLOTS`],
+/// whose first nine are the trunk's) of an `[m, k]` source: HC down `[256, 8192]` (slots 0, 2,
+/// 9), HC up `[8192, 256]` (1, 3, 10), shared down `[2048, 512]` (6), the FC projections
+/// (11, 12) the plain rows GEMV, the rest the four-part `K = 2048` launch.
+pub(crate) fn q8g_decode_slot_admits(slot: usize, m: usize, k: usize) -> bool {
+    match slot {
+        0 | 2 | 9 => Gpu::gemv_q8g_hc_down_admits(m, k, 1),
+        1 | 3 | 10 | 11 | 12 => Gpu::gemv_q8g_rows_admits(m, k, 1),
+        6 => Gpu::gemv_q8g_sadd_admits(m, k) && Gpu::gemv_q8g_rows_admits(m, k, 1),
+        _ => Gpu::gemv_q8g_multi_admits(m, k, 1),
+    }
+}
+
 /// The placeholder of a decode-copy slot the forward does not build: an empty, non-owning tensor
 /// that [`decode_copy`] never binds and the teardown never frees.
 pub(crate) fn absent_decode_copy() -> GpuTensor {
@@ -5167,6 +5221,18 @@ impl Qwen4MoeLayerRuntime {
         self.fp8
     }
 
+    /// The layer's own router and shared-expert projections, as a decode MoE call binds them
+    /// without copies ([`MoeDecodeCopies`]).
+    pub(crate) fn own_decode_weights(&self) -> MoeDecodeCopies<'_> {
+        MoeDecodeCopies {
+            router: self.router.dispatch_ref(),
+            selector: self.shared_scalar.dispatch_ref(),
+            gate: self.shared_gate.dispatch_ref(),
+            up: self.shared_up.dispatch_ref(),
+            down: self.shared_down.dispatch_ref(),
+        }
+    }
+
     /// The sealed expert-slab layer's cold codec for its route policy
     /// ([`MoeRoutePolicy::slab_cold_codec`]): W3 (1) or E8P (3), `None` for an
     /// MQ4-only slab layer and for every non-slab layer. Read from the layer's
@@ -8151,11 +8217,24 @@ pub(crate) struct Qwen4MoeScratch<'a> {
     pub(crate) down_expanded: &'a GpuTensor,
 }
 
+/// The router, shared-expert selector and shared gate / up / down a decode MoE call reads in
+/// place of the runtime's own projections: the MTP head's `Q8G256` decode copies.
+#[derive(Clone, Copy)]
+pub(crate) struct MoeDecodeCopies<'a> {
+    pub(crate) router: WeightRef<'a>,
+    pub(crate) selector: WeightRef<'a>,
+    pub(crate) gate: WeightRef<'a>,
+    pub(crate) up: WeightRef<'a>,
+    pub(crate) down: WeightRef<'a>,
+}
+
 /// Seal the one-row decode MoE of a QT44/QT53 `runtime` for a caller's step
 /// list (the MTP head); the caller clears `output` with a preceding
 /// `Step::Clear`. A stock-FP8 runtime has no indexed decode route (its decode
 /// is the grouped prefill route, sealed by `program::seal_moe_for_layer`) and
 /// is refused here: the MTP head seals it through [`seal_moe_rows`] at one row.
+/// `copies` replaces the runtime's router and shared-expert projections.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_moe_decode<'a>(
     ctx: &'a DispatchCtx,
     config: &Qwen4Config,
@@ -8164,8 +8243,16 @@ pub(crate) fn seal_moe_decode<'a>(
     input: &'a GpuTensor,
     output: &'a GpuTensor,
     scratch: Qwen4MoeScratch<'a>,
+    copies: Option<MoeDecodeCopies<'a>>,
     row_gather: Option<&'a dyn MoeRowGather>,
 ) -> Result<SealedMoeCall<'a>, Qwen4GpuForwardError> {
+    let router_ref = copies.map_or_else(|| runtime.router.dispatch_ref(), |c| c.router);
+    let shared = MoeSharedWeights {
+        selector: copies.map_or_else(|| runtime.shared_scalar.dispatch_ref(), |c| c.selector),
+        gate: copies.map_or_else(|| runtime.shared_gate.dispatch_ref(), |c| c.gate),
+        up: copies.map_or_else(|| runtime.shared_up.dispatch_ref(), |c| c.up),
+        down: copies.map_or_else(|| runtime.shared_down.dispatch_ref(), |c| c.down),
+    };
     if runtime.fp8 {
         return Err(invalid(
             "qt=55 FP8 experts have no indexed decode route; seal them through \
@@ -8173,12 +8260,12 @@ pub(crate) fn seal_moe_decode<'a>(
         ));
     }
     let dtypes = MoeDtypes {
-        router: runtime.router.dtype,
+        router: router_ref.dtype,
         shared: Some(MoeSharedDtypes {
-            selector: runtime.shared_scalar.dtype,
-            gate: runtime.shared_gate.dtype,
-            up: runtime.shared_up.dtype,
-            down: runtime.shared_down.dtype,
+            selector: shared.selector.dtype,
+            gate: shared.gate.dtype,
+            up: shared.up.dtype,
+            down: shared.down.dtype,
         }),
         experts_all_gate_up_mq4: runtime
             .experts
@@ -8197,12 +8284,6 @@ pub(crate) fn seal_moe_decode<'a>(
         routed_has_mixed_experts: false,
         per_expert_gate_up: None,
         per_expert_down: None,
-    };
-    let shared = MoeSharedWeights {
-        selector: runtime.shared_scalar.dispatch_ref(),
-        gate: runtime.shared_gate.dispatch_ref(),
-        up: runtime.shared_up.dispatch_ref(),
-        down: runtime.shared_down.dispatch_ref(),
     };
     let params = MoeParams {
         dtypes,
@@ -8239,7 +8320,7 @@ pub(crate) fn seal_moe_decode<'a>(
         x_residual: output,
         routed_out: None,
         skip_shared: false,
-        router: runtime.router.dispatch_ref(),
+        router: router_ref,
         shared: Some(MoeSharedDecode {
             weights: shared,
             intermediate: config.shared_expert_intermediate_size,
@@ -11661,10 +11742,11 @@ impl DonorLoan {
 /// `HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP` sets the positions between a key's two
 /// calibration recordings (default 1).
 /// With the knob unset, exact gfx1201 and exact gfx1151 arm rows 2..=8: measured
-/// against the knob off, greedy text and tau byte-identical, R9700 MTP mean5 169 to
-/// 197 tok/s (x1.16) and DFlash x1.06, Halo MTP +8.9%. Every other arch keeps the
-/// keys off. An explicit value wins; `off`, `0` or an empty value disarms the keys
-/// and does not latch the recorded QSA reference (today's pre-default behavior).
+/// against the knob off, R9700 MTP mean5 169 to 197 tok/s (x1.16) and DFlash x1.06,
+/// Halo MTP +8.9%. Greedy text is not byte-identical to the knob off on every route:
+/// gfx1151 Flash-Next DFlash2 changes ids (HIPF-1062). Every other arch keeps the
+/// keys off. An explicit value wins; `off`, `0` or an empty value disarms the keys,
+/// and each tile then latches the AR launch reference (today's pre-default behavior).
 /// Any other parsed value, even one that can never admit a key (`ROWS=9`, `ROWS=1`,
 /// or a GPU that is not exact gfx1151 or gfx1201), latches the recorded QSA
 /// reference for every decode tile: that is the keys-armed eager reference the
@@ -11718,13 +11800,16 @@ pub(crate) static PLANT_WRONG_HALF_TAPE: std::sync::atomic::AtomicBool =
 
 fn plant_wrong_half_tape() -> bool {
     #[cfg(test)]
-    {
-        PLANT_WRONG_HALF_TAPE.load(std::sync::atomic::Ordering::SeqCst)
+    if PLANT_WRONG_HALF_TAPE.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
     }
-    #[cfg(not(test))]
-    {
-        false
+    // Lab builds: the verify-key oracle example plants the same fault from its environment
+    // (`rdna_compute::retained_keys` then serves each half from the other half's key).
+    #[cfg(feature = "lab")]
+    if hipfire_config::developer_bool("HIPFIRE_LAB_PLANT_WRONG_HALF_TAPE", false) {
+        return true;
     }
+    false
 }
 
 /// A retained-tape controller parked off `Gpu::replay`.
@@ -14236,18 +14321,8 @@ impl Qwen4GpuForward {
                         && weight.k % 32 == 0
                         && match (kind, slot) {
                             (DecodeCopyKind::Q8Full, _) => true,
-                            (DecodeCopyKind::Q8g, 0 | 2) => {
-                                Gpu::gemv_q8g_hc_down_admits(weight.m, weight.k, 1)
-                            }
-                            (DecodeCopyKind::Q8g, 1 | 3) => {
-                                Gpu::gemv_q8g_rows_admits(weight.m, weight.k, 1)
-                            }
-                            (DecodeCopyKind::Q8g, 6) => {
-                                Gpu::gemv_q8g_sadd_admits(weight.m, weight.k)
-                                    && Gpu::gemv_q8g_rows_admits(weight.m, weight.k, 1)
-                            }
-                            (DecodeCopyKind::Q8g, _) => {
-                                Gpu::gemv_q8g_multi_admits(weight.m, weight.k, 1)
+                            (DecodeCopyKind::Q8g, slot) => {
+                                q8g_decode_slot_admits(slot, weight.m, weight.k)
                             }
                         }
                 })
@@ -15633,6 +15708,10 @@ impl Qwen4GpuForward {
                 })))
             }
         }
+    }
+
+    pub(crate) fn set_verify_lane_count(&mut self, max_lanes: usize) {
+        self.retained.set_verify_lane_count(max_lanes);
     }
 
     /// Whether the verify-tape keys (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`) are
@@ -17041,6 +17120,27 @@ impl Qwen4GpuForward {
         parked.push((active, ParkedTape(outgoing)));
     }
 
+    /// The QSA arithmetic reference a decode tile latches: a multi-row verify
+    /// remains eager but must reproduce the singleton AR arithmetic that would
+    /// run at this exact boundary, and so must a one-row forward the retained
+    /// route hands to HIP. HIPF-297: with the verify-tape keys armed, every
+    /// decode tile takes the recorded arithmetic its tape bakes in, so replayed
+    /// and eager windows agree (as Redline+MTP does through the AR tape).
+    /// A decode lane step binds the same reference (HIPF-1082).
+    pub(crate) fn tile_verify_reference(
+        &self,
+        bundle: &Qwen4Bundle,
+        gpu: &Gpu,
+    ) -> Option<rdna_compute::prefill_invariant::Qwen4VerifyReference> {
+        qwen4_tile_verify_reference(self.prefill_scope, || {
+            if self.retained.verify_armed() {
+                Qwen4ArLaunch::Recorded
+            } else {
+                self.ar_launch_reference(bundle, gpu)
+            }
+        })
+    }
+
     /// The singleton continuation's eligibility, not this multi-row call's.
     /// Keep the bundle terms in sync with the retained-body boundary below.
     pub(crate) fn ar_launch_reference(&self, bundle: &Qwen4Bundle, gpu: &Gpu) -> Qwen4ArLaunch {
@@ -18153,20 +18253,8 @@ impl Qwen4GpuForward {
                 )));
             }
         }
-        // Latch before installing this call's routing scopes: a multi-row
-        // verify remains eager but must reproduce the singleton AR arithmetic
-        // that would run at this exact boundary, and so must a one-row forward
-        // the retained route hands to HIP.
-        // HIPF-297: with the verify-tape knob set, every decode tile takes
-        // the recorded arithmetic its tape bakes in, so replayed and eager
-        // windows agree (as Redline+MTP does through the AR tape).
-        let verify_reference = qwen4_tile_verify_reference(self.prefill_scope, || {
-            if self.retained.verify_armed() {
-                Qwen4ArLaunch::Recorded
-            } else {
-                self.ar_launch_reference(bundle, gpu)
-            }
-        });
+        // Latch before installing this call's routing scopes.
+        let verify_reference = self.tile_verify_reference(bundle, gpu);
         #[cfg(feature = "lab")]
         if tokens.len() >= 2 && verify_reference.is_some() {
             self.last_verify_reference = verify_reference;

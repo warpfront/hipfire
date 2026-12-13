@@ -1,0 +1,3 @@
+### Redline: Qwen3.5 DFlash2 retained verify
+
+- **Moved the Qwen3.5 DFlash2 retained verify route into dispatch (HIPF-303).** `hipfire_dispatch::dflash_verify_pm4` now owns the route state and the capture, preparation and replay of a window (`DflashVerifyPm4::run_window`). Pure methods record each window outcome, and a table test covers each outcome. The qwen35 arch crate keeps the binding fingerprint, the admission, the forward body, the route plan (`plan_route`) and the HIP retry after a replay failure. The retry reads `counters().replay_failures`, and `run_window` documents that only a failed replay increments it. The admission, the arithmetic and the defaults are unchanged.

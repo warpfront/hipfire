@@ -230,6 +230,29 @@ pub fn retained_redline_default(
         && route == Some(RouteSku::Mq2r)
 }
 
+/// Only Flash-Next on gfx1151 can share the MQ4R retained route with native MTP.
+pub fn qwen4_mq4r_excludes_mtp(
+    gpu_arch: &str,
+    route: Option<RouteSku>,
+    pp: usize,
+    tp: usize,
+    ep: usize,
+    flash_next: bool,
+) -> bool {
+    !(flash_next && gpu_arch.eq_ignore_ascii_case("gfx1151"))
+        && retained_redline_default(
+            gpu_arch,
+            "qwen4",
+            route,
+            None,
+            pp,
+            tp,
+            ep,
+            AttachedDraft::NativeMtp,
+        )
+        && mq4r_redline_default(gpu_arch, route, pp, tp)
+}
+
 /// The retained-PM4 facts of an Inkling-2-Mini load, computed once from the
 /// loaded bundle (`hipfire_arch_inkling2::retained_facts`), never from a model
 /// or file name.
