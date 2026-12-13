@@ -10,6 +10,7 @@
 #[macro_use]
 mod macros;
 
+pub mod batch_bodies;
 pub mod context;
 pub mod cpu_exec;
 pub mod cpu_split;
