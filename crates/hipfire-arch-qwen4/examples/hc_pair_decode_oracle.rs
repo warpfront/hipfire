@@ -3,16 +3,15 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Byte oracle of the decode / wide-verify HC read/write pair fusion
-//! (`HIPFIRE_QWEN4_HC_PAIR_DECODE`, `HIPFIRE_QWEN4_HC_PAIR_WIDE`,
-//! `hyper_norm_gate_k4_outputs_f32`), rows `1..=64`.
+//! (`hyper_norm_gate_k4_outputs_f32`), rows `1..=64`.
 //!
 //! ```text
-//! hc_pair_decode_oracle [SEEDS]        (default 32 seeds)
-//! hc_pair_decode_oracle --bench        (timing only: median us of the fused kernel vs the pair)
+//! hc_pair_decode_oracle [SEEDS] [--hidden 2560|2048]   (default 32 seeds, hidden 2560)
+//! hc_pair_decode_oracle --bench [--hidden 2560|2048]   (timing only: median us of the fused kernel vs the pair)
 //! ```
 //!
 //! On one GPU, for random HC streams (F32 words and BF16 bits, `state_bf16`), random BF16 norm
-//! weights and random BF16 `block_inject` gate weights at hidden 2560 x 4 branches, rows `1..=64`,
+//! weights and random BF16 `block_inject` gate weights at hidden 2560 (or 2048 with `--hidden 2048`, `hyper_norm_gate_k4_outputs_h2048_f32`) x 4 branches, rows `1..=64`,
 //! several activation scale classes per seed, the fused launch is compared bit for bit with the
 //! unfused sequence the paired write would run:
 //!
@@ -20,7 +19,7 @@
 //! * `gates`: the write's k4 gate route over that `normalized` -- `Gpu::gemv_bf16_xf32_k4_rows`
 //!   (the launcher the dispatch calls: `gemv_bf16_xf32_k4` at one row, `_k4_rows_r<R>` /
 //!   `_otile_r<R>` per the flag at 2..=8, `gemv_bf16_xf32_k4_rows_allrows_m<TM>u<U>` at 9..=64
-//!   under `HIPFIRE_QWEN4_HC_K4_ALLROWS`: exactly today's wide route, asserted per row count
+//!   exactly today's wide route, asserted per row count
 //!   via `Gpu::hc_k4_allrows_applies`), the otile entry directly at 2..=8 rows, and each
 //!   row alone through `gemv_bf16_xf32_k4`.
 //!
@@ -36,9 +35,23 @@ use rdna_compute::tensor_ops::{
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 
-const HIDDEN: usize = 2560;
+/// Stream width under test: 2560 (the Flash-Next mixer, default) or 2048 (`--hidden 2048`, the
+/// Qwen4 35B mixer).
+fn hidden() -> usize {
+    static HIDDEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HIDDEN.get_or_init(|| {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|a| a == "--hidden")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2560)
+    })
+}
 const BRANCHES: usize = 4;
-const WIDE: usize = HIDDEN * BRANCHES;
+fn wide() -> usize {
+    hidden() * BRANCHES
+}
 const MAX_ROWS: usize = 64;
 const GATE_TAIL: usize = 16;
 /// Activation scale classes (each seed x class is one stream set).
@@ -172,7 +185,7 @@ struct Case<'a> {
 
 /// Reference: (normalized rows, gates rows) of the unfused sequence, default route.
 fn reference(gpu: &mut Gpu, c: &Case<'_>) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
-    let n = c.rows * WIDE;
+    let n = c.rows * wide();
     let input = upload_typed(gpu, &stream_bytes(c.values, c.bf16), n, DType::F32)?;
     let normalized = gpu.alloc_tensor(&[n], DType::F32).map_err(err)?;
     hyper_norm(
@@ -182,14 +195,16 @@ fn reference(gpu: &mut Gpu, c: &Case<'_>) -> Result<(Vec<f32>, Vec<f32>, Vec<f32
             norm_weight: c.norm_weight,
             normalized: &normalized,
             branches: BRANCHES,
-            hidden: HIDDEN,
+            hidden: hidden(),
             state_bf16: c.bf16,
         },
     )
     .map_err(err)?;
-    if c.rows > 8 && !gpu.hc_k4_allrows_applies(WIDE, c.rows) {
+    // Exact gfx1151 has no all-rows k4 arm; its reference is the arch's own k4 rows route, which
+    // is the same per-row singleton arithmetic the oracle compares against.
+    if c.rows > 8 && !gpu.arch_caps.is_gfx1151() && !gpu.hc_k4_allrows_applies(wide(), c.rows) {
         return Err(format!(
-            "rows {}: the allrows k4 entry does not apply (HIPFIRE_QWEN4_HC_K4_ALLROWS off?)",
+            "rows {}: the allrows k4 entry does not apply (needs exact gfx1201)",
             c.rows
         ));
     }
@@ -201,7 +216,7 @@ fn reference(gpu: &mut Gpu, c: &Case<'_>) -> Result<(Vec<f32>, Vec<f32>, Vec<f32
         &normalized,
         &gates,
         BRANCHES,
-        WIDE,
+        wide(),
         None,
         c.rows,
     )
@@ -216,7 +231,7 @@ fn reference(gpu: &mut Gpu, c: &Case<'_>) -> Result<(Vec<f32>, Vec<f32>, Vec<f32
             &normalized,
             &y,
             BRANCHES,
-            WIDE,
+            wide(),
             None,
             c.rows,
         )
@@ -239,9 +254,9 @@ fn reference(gpu: &mut Gpu, c: &Case<'_>) -> Result<(Vec<f32>, Vec<f32>, Vec<f32
 fn single_rows(gpu: &mut Gpu, c: &Case<'_>) -> Result<Vec<f32>, String> {
     let mut gates_all = Vec::new();
     for r in 0..c.rows {
-        let row = &c.values[r * WIDE..(r + 1) * WIDE];
-        let input = upload_typed(gpu, &stream_bytes(row, c.bf16), WIDE, DType::F32)?;
-        let normalized = gpu.alloc_tensor(&[WIDE], DType::F32).map_err(err)?;
+        let row = &c.values[r * wide()..(r + 1) * wide()];
+        let input = upload_typed(gpu, &stream_bytes(row, c.bf16), wide(), DType::F32)?;
+        let normalized = gpu.alloc_tensor(&[wide()], DType::F32).map_err(err)?;
         hyper_norm(
             gpu,
             &HyperNorm {
@@ -249,13 +264,13 @@ fn single_rows(gpu: &mut Gpu, c: &Case<'_>) -> Result<Vec<f32>, String> {
                 norm_weight: c.norm_weight,
                 normalized: &normalized,
                 branches: BRANCHES,
-                hidden: HIDDEN,
+                hidden: hidden(),
                 state_bf16: c.bf16,
             },
         )
         .map_err(err)?;
         let gates = gpu.alloc_tensor(&[BRANCHES], DType::F32).map_err(err)?;
-        gpu.gemv_bf16_xf32_k4(c.gate_weight, &normalized, &gates, BRANCHES, WIDE, None)
+        gpu.gemv_bf16_xf32_k4(c.gate_weight, &normalized, &gates, BRANCHES, wide(), None)
             .map_err(err)?;
         gates_all.extend(gpu.download_f32(&gates).map_err(err)?);
         for t in [input, normalized, gates] {
@@ -272,7 +287,7 @@ fn fused(
     c: &Case<'_>,
     stream_values: &[f32],
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
-    let n = c.rows * WIDE;
+    let n = c.rows * wide();
     let input = upload_typed(gpu, &stream_bytes(stream_values, c.bf16), n, DType::F32)?;
     let normalized = alloc_sentinel(gpu, n + GATE_TAIL)?;
     let gates = alloc_sentinel(gpu, c.rows * BRANCHES + GATE_TAIL)?;
@@ -286,7 +301,7 @@ fn fused(
             gates: &gates,
             rows: c.rows,
             branches: BRANCHES,
-            hidden: HIDDEN,
+            hidden: hidden(),
             state_bf16: c.bf16,
         },
     )
@@ -309,13 +324,13 @@ fn bench(gpu: &mut Gpu) -> Result<i32, String> {
     const SAMPLES: usize = 200;
     const BATCH: usize = 10;
     let mut rng = Rng(0x5eed_0b5e_55ed_1234);
-    let nw = gen_values(WIDE, 0.5, &mut rng);
-    let gw = gen_values(BRANCHES * WIDE, 0.05, &mut rng);
-    let norm_weight = upload_typed(gpu, &bf16_bytes(&nw), WIDE, DType::BF16)?;
-    let gate_weight = upload_typed(gpu, &bf16_bytes(&gw), BRANCHES * WIDE, DType::BF16)?;
+    let nw = gen_values(wide(), 0.5, &mut rng);
+    let gw = gen_values(BRANCHES * wide(), 0.05, &mut rng);
+    let norm_weight = upload_typed(gpu, &bf16_bytes(&nw), wide(), DType::BF16)?;
+    let gate_weight = upload_typed(gpu, &bf16_bytes(&gw), BRANCHES * wide(), DType::BF16)?;
     for rows in [1usize, 8, 24, 32, 48, 64] {
-        let values = gen_values(rows * WIDE, 1.0, &mut rng);
-        let n = rows * WIDE;
+        let values = gen_values(rows * wide(), 1.0, &mut rng);
+        let n = rows * wide();
         let input = upload_typed(gpu, &stream_bytes(&values, false), n, DType::F32)?;
         let normalized = gpu.alloc_tensor(&[n], DType::F32).map_err(err)?;
         let gates = gpu
@@ -332,7 +347,7 @@ fn bench(gpu: &mut Gpu) -> Result<i32, String> {
                     gates: &gates,
                     rows,
                     branches: BRANCHES,
-                    hidden: HIDDEN,
+                    hidden: hidden(),
                     state_bf16: false,
                 },
             )
@@ -346,7 +361,7 @@ fn bench(gpu: &mut Gpu) -> Result<i32, String> {
                     norm_weight: &norm_weight,
                     normalized: &normalized,
                     branches: BRANCHES,
-                    hidden: HIDDEN,
+                    hidden: hidden(),
                     state_bf16: false,
                 },
             )
@@ -356,7 +371,7 @@ fn bench(gpu: &mut Gpu) -> Result<i32, String> {
                 &normalized,
                 &gates,
                 BRANCHES,
-                WIDE,
+                wide(),
                 None,
                 rows,
             )
@@ -397,7 +412,17 @@ fn bench(gpu: &mut Gpu) -> Result<i32, String> {
 }
 
 fn run() -> Result<i32, String> {
-    let arg = std::env::args().nth(1);
+    // First positional argument, skipping `--hidden N`.
+    let mut positional = Vec::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--hidden" {
+            it.next();
+        } else {
+            positional.push(a);
+        }
+    }
+    let arg = positional.first().cloned();
     let bench_mode = arg.as_deref() == Some("--bench");
     let seeds: u64 = match arg {
         Some(s) if !bench_mode => s.parse().map_err(|_| format!("bad seed count {s:?}"))?,
@@ -405,12 +430,16 @@ fn run() -> Result<i32, String> {
     };
     let mut gpu = Gpu::init().map_err(err)?;
     println!("device arch: {}", gpu.arch);
-    println!("k4 entry at rows 9..=64: gemv_bf16_xf32_k4_rows -> gemv_bf16_xf32_k4_rows_allrows_m<TM>u<U> (HIPFIRE_QWEN4_HC_K4_ALLROWS)");
+    println!("k4 entry at rows 9..=64: gemv_bf16_xf32_k4_rows -> gemv_bf16_xf32_k4_rows_allrows_m<TM>u<U>");
     if !gpu.arch_caps.has_gfx11_plus_simt() {
         eprintln!(
             "refusing: the fused kernel is a gfx11+ route ({})",
             gpu.arch
         );
+        return Ok(2);
+    }
+    if gpu.arch_caps.is_gfx1151() && hidden() != 2048 {
+        eprintln!("refusing: exact gfx1151 compiles only the hidden-2048 fused kernel");
         return Ok(2);
     }
     if bench_mode {
@@ -420,12 +449,12 @@ fn run() -> Result<i32, String> {
     let mut control_ok = true;
     for seed in 0..seeds {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ seed.wrapping_mul(0xd1b5_4a32_d192_ed03) | 1);
-        let nw = gen_values(WIDE, 0.5, &mut rng);
-        let gw = gen_values(BRANCHES * WIDE, 0.05, &mut rng);
-        let norm_weight = upload_typed(&mut gpu, &bf16_bytes(&nw), WIDE, DType::BF16)?;
-        let gate_weight = upload_typed(&mut gpu, &bf16_bytes(&gw), BRANCHES * WIDE, DType::BF16)?;
+        let nw = gen_values(wide(), 0.5, &mut rng);
+        let gw = gen_values(BRANCHES * wide(), 0.05, &mut rng);
+        let norm_weight = upload_typed(&mut gpu, &bf16_bytes(&nw), wide(), DType::BF16)?;
+        let gate_weight = upload_typed(&mut gpu, &bf16_bytes(&gw), BRANCHES * wide(), DType::BF16)?;
         for &amp in &AMPS {
-            let all = gen_values(MAX_ROWS * WIDE, amp, &mut rng);
+            let all = gen_values(MAX_ROWS * wide(), amp, &mut rng);
             for bf16 in [false, true] {
                 // BF16 streams carry BF16-exact values.
                 let values: Vec<f32> = if bf16 {
@@ -437,7 +466,7 @@ fn run() -> Result<i32, String> {
                 };
                 for rows in 1..=MAX_ROWS {
                     let c = Case {
-                        values: &values[..rows * WIDE],
+                        values: &values[..rows * wide()],
                         bf16,
                         rows,
                         norm_weight: &norm_weight,
@@ -457,9 +486,9 @@ fn run() -> Result<i32, String> {
                     // bit of one stream element; the fused outputs must differ from the
                     // unperturbed reference.
                     if (rows == 3 || rows == 40) && amp == AMPS[0] {
-                        let mut bad = values[..rows * WIDE].to_vec();
+                        let mut bad = values[..rows * wide()].to_vec();
                         // 1000.0 is BF16-exact and far from any gaussian draw.
-                        bad[WIDE + 17] = 1000.0;
+                        bad[wide() + 17] = 1000.0;
                         let (n2, g2) = fused(&mut gpu, &c, &bad)?;
                         let norm_differs = n2[..want_norm.len()]
                             .iter()

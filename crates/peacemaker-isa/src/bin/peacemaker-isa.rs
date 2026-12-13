@@ -118,6 +118,7 @@ const USAGE: &str = "usage: peacemaker-isa emit --kernel fold_magic --arch gfx12
        peacemaker-isa emit --kernel qwen4_ep_owner_assign_pm --arch gfx1201 --out FILE --proof FILE
        peacemaker-isa emit --kernel qwen4_ep_owner_assign_pinned_pm --arch gfx1201 --out FILE --proof FILE
        peacemaker-isa emit --kernel argmax_pair_merge_pm|topk8_partial_blocks_pm --arch gfx1201 --out FILE.s --proof FILE.proof.json --co FILE.co [--bundle FILE.hxaco] [--shape FILE.shape.json] [--m7 FILE.m7.json]
+       peacemaker-isa emit --kernel inkling2_hilo_down_pm|inkling2_hilo_down_h_pm|inkling2_hilo_blend_pm --arch gfx1100|gfx1151 --out FILE.s --proof FILE.proof.json --co FILE.co [--bundle FILE.hxaco] [--shape FILE.shape.json] [--m7 FILE.m7.json]
        peacemaker-isa emit --kernel qwen4_mq6_x4 [--epi w4|w8|all] --arch gfx1201 --out FILE --proof FILE
        peacemaker-isa emit --kernel qwen4_mq6_x4_gfx11 [--epi w4|w8|w4_bf16out|w8_bf16out|w8_regions|w8_hcw|all] --arch gfx1151 --out FILE --proof FILE
        peacemaker-isa emit --kernel qwen4_mq4_x4_gfx11 [--epi w4|w8|w4_bf16out|w8_bf16out|w8_regions|w8_hcw|all] --arch gfx1151 --out FILE --proof FILE
@@ -517,6 +518,65 @@ fn qwen4_ep_owner_assign_pinned(arch: Arch) -> Result<(String, Vec<u8>), String>
 /// The PM row argmax twin of `argmax_f32_batched_regrid` (`argmax_f32_batched_regrid_pm_gfx1201`), one symbol per module.
 fn argmax_regrid(arch: Arch) -> Result<(String, Vec<u8>), String> {
     let (_, text, proof) = peacemaker_isa::kernels::argmax_regrid_pm::emit_module(arch)?;
+    Ok((
+        text,
+        serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
+    ))
+}
+/// `--variant <f32|q8>:<shape code>` of `inkling2_mix_pm` (see `kernels::inkling2_mix::Shape::code`).
+fn mix_variant(
+    variant: Option<&str>,
+) -> Result<
+    (
+        peacemaker_isa::kernels::inkling2_mix::Mode,
+        peacemaker_isa::kernels::inkling2_mix::Shape,
+    ),
+    String,
+> {
+    use peacemaker_isa::kernels::inkling2_mix::{Mode, Shape};
+    let v = variant.ok_or("inkling2_mix_pm needs --variant <f32|q8>:<shape code>")?;
+    let (m, c) = v
+        .split_once(':')
+        .ok_or("inkling2_mix_pm --variant is <f32|q8>:<shape code>")?;
+    Ok((Mode::parse(m)?, Shape::parse(c)?))
+}
+/// The PM twin of the Inkling-2 fused AttnRes mix / norm / AWQ+FWHT producer family, one module per launch shape
+/// (`inkling2_fz_mix_norm_rot_<mode>_pm_<code>_<arch>`).
+fn inkling2_mix(arch: Arch, variant: Option<&str>) -> Result<(String, Vec<u8>), String> {
+    let (mode, shape) = mix_variant(variant)?;
+    let (_, text, proof) = peacemaker_isa::kernels::inkling2_mix::emit_module(arch, &shape, mode)?;
+    Ok((
+        text,
+        serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
+    ))
+}
+/// The PM twins of the Inkling-2 controller hi/lo chain (gfx1100 / gfx1151): the one-row F32-weight down projection
+/// (`inkling2_hilo_down_pm_<arch>`), its F16-weight twin (`inkling2_hilo_down_h_pm_<arch>`) and the up / blend tail
+/// (`inkling2_hilo_blend_pm_<arch>`), one symbol per module.
+fn inkling2_hilo_down(arch: Arch) -> Result<(String, Vec<u8>), String> {
+    let (_, text, proof) = peacemaker_isa::kernels::inkling2_hilo::emit_module_down(arch)?;
+    Ok((
+        text,
+        serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
+    ))
+}
+fn inkling2_hilo_down_h(arch: Arch) -> Result<(String, Vec<u8>), String> {
+    let (_, text, proof) = peacemaker_isa::kernels::inkling2_hilo::emit_module_down_h(arch)?;
+    Ok((
+        text,
+        serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
+    ))
+}
+fn inkling2_hilo_blend(arch: Arch) -> Result<(String, Vec<u8>), String> {
+    let (_, text, proof) = peacemaker_isa::kernels::inkling2_hilo::emit_module_blend(arch)?;
+    Ok((
+        text,
+        serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
+    ))
+}
+/// The PM twin of the Inkling-2 gfx1100 / gfx1151 router projection (`inkling2_router_f16_set_pm_<arch>`).
+fn inkling2_router(arch: Arch) -> Result<(String, Vec<u8>), String> {
+    let (_, text, proof) = peacemaker_isa::kernels::inkling2_router::emit_module(arch)?;
     Ok((
         text,
         serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
@@ -1925,7 +1985,7 @@ fn run() -> Result<(), String> {
     } else {
         match kernel.as_str() {
             "fold_magic" => {
-                if let Some(var) = variant {
+                if let Some(var) = variant.as_deref() {
                     if var != "probe" {
                         return Err("fold_magic supports only variant probe".into());
                     }
@@ -1971,6 +2031,11 @@ fn run() -> Result<(), String> {
             "qwen4_ep_owner_assign_pm" => qwen4_ep_owner_assign(arch)?,
             "qwen4_ep_owner_assign_pinned_pm" => qwen4_ep_owner_assign_pinned(arch)?,
             "argmax_regrid_pm" => argmax_regrid(arch)?,
+            "inkling2_mix_pm" => inkling2_mix(arch, variant.as_deref())?,
+            "inkling2_hilo_down_pm" => inkling2_hilo_down(arch)?,
+            "inkling2_hilo_down_h_pm" => inkling2_hilo_down_h(arch)?,
+            "inkling2_hilo_blend_pm" => inkling2_hilo_blend(arch)?,
+            "inkling2_router_pm" => inkling2_router(arch)?,
             "argmax_pair_merge_pm" => argmax_pair_merge(arch)?,
             "topk8_partial_blocks_pm" => topk8_partial_blocks(arch)?,
             "ep_tile_mask_pm" => ep_tile_mask(arch)?,
@@ -2069,6 +2134,11 @@ fn run() -> Result<(), String> {
         || kernel == "qwen4_ep_owner_assign_pinned_pm"
         || kernel == "ep_tile_mask_pm"
         || kernel == "argmax_regrid_pm"
+        || kernel == "inkling2_mix_pm"
+        || kernel == "inkling2_hilo_down_pm"
+        || kernel == "inkling2_hilo_down_h_pm"
+        || kernel == "inkling2_hilo_blend_pm"
+        || kernel == "inkling2_router_pm"
         || kernel == "argmax_pair_merge_pm"
         || kernel == "topk8_partial_blocks_pm"
         || kernel == "ep_gather_grouped_rows_by_tile_owner_pm"
@@ -2095,7 +2165,7 @@ fn run() -> Result<(), String> {
         && !mtp_det
         && (shape.is_some() || m7.is_some())
     {
-        return Err("--shape/--m7 apply only to pm_decode_<module>, mq4_verify, fa_prefill_pm, fa_prefill_fp8_pm, fa_qprep_pm, fa_qresident_a3b_pm, iu4_c8_producer_pm, gdn_chunk_prep_pm, mq4_fp8_verify, mq_i4_rows, mq_i4_a4, moe_rotate_i4_pm, qwen4_lane_rows, spec_sampling_rows_pm, spec_accept_pm, qwen4_ep_owner_assign_pm, qwen4_ep_owner_assign_pinned_pm, ep_tile_mask_pm, argmax_regrid_pm, ep_gather_grouped_rows_by_tile_owner_pm, ep_gather_grouped_rows_by_tile_owner_n8_pm, moe_slot_ops_pm, moe_slot_ops_v2_pm, mtp_dense_det_gfx11 and mtp_q8_det_gfx11 (--m7 only)".into());
+        return Err("--shape/--m7 apply only to pm_decode_<module>, mq4_verify, fa_prefill_pm, fa_prefill_fp8_pm, fa_qprep_pm, fa_qresident_a3b_pm, iu4_c8_producer_pm, gdn_chunk_prep_pm, mq4_fp8_verify, mq_i4_rows, mq_i4_a4, moe_rotate_i4_pm, qwen4_lane_rows, spec_sampling_rows_pm, spec_accept_pm, qwen4_ep_owner_assign_pm, qwen4_ep_owner_assign_pinned_pm, ep_tile_mask_pm, argmax_regrid_pm, inkling2_hilo_down_pm, inkling2_hilo_down_h_pm, inkling2_hilo_blend_pm, ep_gather_grouped_rows_by_tile_owner_pm, ep_gather_grouped_rows_by_tile_owner_n8_pm, moe_slot_ops_pm, moe_slot_ops_v2_pm, mtp_dense_det_gfx11 and mtp_q8_det_gfx11 (--m7 only)".into());
     }
     if spec_pm && co.is_none() && (shape.is_some() || m7.is_some()) {
         return Err("spec_*_pm --shape/--m7 require --co (M7 certifies the linked object)".into());
@@ -2364,11 +2434,42 @@ fn run() -> Result<(), String> {
                 peacemaker_isa::kernels::qwen4_ep_owner_assign_pinned_pm::symbol(arch),
                 peacemaker_isa::kernels::qwen4_ep_owner_assign_pinned_pm::contract(arch, &e),
             )
+        } else if kernel == "inkling2_hilo_down_pm" {
+            let e = peacemaker_isa::kernels::inkling2_hilo::emit_down(arch)?;
+            (
+                peacemaker_isa::kernels::inkling2_hilo::symbol_down(arch),
+                peacemaker_isa::kernels::inkling2_hilo::contract_down(arch, &e),
+            )
+        } else if kernel == "inkling2_hilo_down_h_pm" {
+            let e = peacemaker_isa::kernels::inkling2_hilo::emit_down_h(arch)?;
+            (
+                peacemaker_isa::kernels::inkling2_hilo::symbol_down_h(arch),
+                peacemaker_isa::kernels::inkling2_hilo::contract_down_h(arch, &e),
+            )
+        } else if kernel == "inkling2_hilo_blend_pm" {
+            let e = peacemaker_isa::kernels::inkling2_hilo::emit_blend(arch)?;
+            (
+                peacemaker_isa::kernels::inkling2_hilo::symbol_blend(arch),
+                peacemaker_isa::kernels::inkling2_hilo::contract_blend(arch, &e),
+            )
         } else if kernel == "argmax_regrid_pm" {
             let e = peacemaker_isa::kernels::argmax_regrid_pm::emit(arch)?;
             (
                 peacemaker_isa::kernels::argmax_regrid_pm::symbol(arch),
                 peacemaker_isa::kernels::argmax_regrid_pm::contract(arch, &e),
+            )
+        } else if kernel == "inkling2_mix_pm" {
+            let (mode, shape) = mix_variant(variant.as_deref())?;
+            let e = peacemaker_isa::kernels::inkling2_mix::emit(arch, &shape, mode)?;
+            (
+                peacemaker_isa::kernels::inkling2_mix::symbol(arch, &shape, mode),
+                peacemaker_isa::kernels::inkling2_mix::contract(arch, &e, &shape, mode),
+            )
+        } else if kernel == "inkling2_router_pm" {
+            let e = peacemaker_isa::kernels::inkling2_router::emit(arch)?;
+            (
+                peacemaker_isa::kernels::inkling2_router::symbol(arch),
+                peacemaker_isa::kernels::inkling2_router::contract(arch, &e),
             )
         } else if kernel == "argmax_pair_merge_pm" {
             let e = peacemaker_isa::kernels::argmax_pair_merge_pm::emit(arch)?;

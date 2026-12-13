@@ -1,0 +1,50 @@
+{
+  "name": "qwen4-mq4xts-dflash2",
+  "eos_ids": [248046, 248044],
+  "model": "~/mesh-validation/HIPF-522/fixtures/qwen3.8-flash-next-base.mq4-xts",
+  "load": {
+    "max_seq": 16384,
+    "mtp_mode": "off",
+    "dflash_mode": "on",
+    "draft": "~/mesh-validation/HIPF-522/fixtures/qwen38-flash-next-dflash2.mq4v2.hfq"
+  },
+  "env": {
+    "HIPFIRE_PLE_FORMAT": "q4",
+    "HIPFIRE_DFLASH_DRAFT": "~/mesh-validation/HIPF-522/fixtures/qwen38-flash-next-dflash2.mq4v2.hfq"
+  },
+  "max_tokens": 64,
+  "expect_engine": true,
+  "conc": {
+    "k": "1,2,4",
+    "runs": 3,
+    "arms": [
+      [
+        "legacy",
+        "noslots"
+      ],
+      [
+        "engine",
+        "batch"
+      ],
+      [
+        "legacy",
+        "batch"
+      ]
+    ],
+    "target": [
+      "legacy",
+      "batch"
+    ],
+    "lane_tau": "qwen4-mq4xts-dflash2.lane-tau.json",
+    "args": [
+      "--num-prompts",
+      "16",
+      "--max-tokens",
+      "128",
+      "--max-seq",
+      "16384",
+      "--spec",
+      "dflash"
+    ]
+  }
+}

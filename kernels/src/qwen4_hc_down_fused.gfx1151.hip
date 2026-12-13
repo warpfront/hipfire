@@ -52,9 +52,24 @@ typedef _Float16 __attribute__((ext_vector_type(8)))  hg_half8_t;
 typedef _Float16 __attribute__((ext_vector_type(16))) hg_half16_t;
 typedef float    __attribute__((ext_vector_type(8)))  hg_float8_t;
 
-constexpr int HG_M      = 320;                 // HC low rank: the whole M in one workgroup
-constexpr int HG_K      = 10240;               // 4 x hidden (2560): the only K the route admits
-constexpr int HG_NWAVE  = 5;                   // waves along M
+// Flash-Next shape by default (M 320, K 10240, five M waves).  The 35B (low rank 256, K = 4 x 2048
+// = 8192, four M waves) is this source with HG_M_DEF / HG_K_DEF / HG_NWAVE_DEF / HG_ENTRY defined
+// ahead of it (`QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC`): every offset derives from these.
+#ifndef HG_M_DEF
+#define HG_M_DEF 320
+#endif
+#ifndef HG_K_DEF
+#define HG_K_DEF 10240
+#endif
+#ifndef HG_NWAVE_DEF
+#define HG_NWAVE_DEF 5
+#endif
+#ifndef HG_ENTRY
+#define HG_ENTRY qwen4_hc_down_fused_gfx1151
+#endif
+constexpr int HG_M      = HG_M_DEF;            // HC low rank: the whole M in one workgroup
+constexpr int HG_K      = HG_K_DEF;            // 4 x hidden: the only K the route admits
+constexpr int HG_NWAVE  = HG_NWAVE_DEF;        // waves along M
 constexpr int HG_WP     = 4;                   // A fragments per wave (64 rows)
 constexpr int HG_WQ     = 2;                   // X fragments per wave (32 tokens)
 constexpr int HG_BN     = 16 * HG_WQ;          // tokens per workgroup
@@ -98,7 +113,7 @@ static __device__ __forceinline__ unsigned short hg_hc_act(float v, float scale)
 #define HG_SCHED() __builtin_amdgcn_sched_barrier(0)
 
 extern "C" __global__ __launch_bounds__(HG_NT, 1)
-void qwen4_hc_down_fused_gfx1151(
+void HG_ENTRY(
     const _Float16* __restrict__ A,       // [320][10240] F16 weight shadow
     const _Float16* __restrict__ X,       // [B][10240] F16
     unsigned short* __restrict__ out,     // [B][320] packed BF16 bits (activated)

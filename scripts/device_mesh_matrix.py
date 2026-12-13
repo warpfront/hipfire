@@ -378,7 +378,12 @@ def eval_wire(runs, kind, pred):
                  for r in runs for g in r.get("generates", [])]
         texts = wire_texts(runs)
         same = len(texts) >= 2 and all(t == texts[0] for t in texts[1:])
-        return bool(errs) and dones and all(dones), "wire: errors=%d usable=%s identical=%s" % (len(errs), all(dones), same)
+        # A session that broke (e.g. the daemon died at startup) admitted nothing;
+        # all([]) must not read as usable (HIPF-392).
+        broken = next((r["broken"] for r in runs if r.get("broken")), "")
+        note = "wire: errors=%d usable=%s identical=%s" % (len(errs), bool(dones) and all(dones), same)
+        return (bool(errs) and dones and all(dones) and not broken,
+                note + (" broken=%s" % broken if broken else ""))
     if kind == "wire_exactly_one_terminal":
         # G4.6 race contract, per admitted request id: exactly one terminal
         # (done/error; a cancel surfaces as done with finish_reason aborted),
@@ -870,6 +875,9 @@ def execute_row(ctx, row, out, timeout):
     if not good:
         return "failed", "positive: %s" % note, detail
     if row.get("negative_session") or row.get("commands", {}).get("negative"):
+        # The positive half's serve daemon may still hold the GPU reservation;
+        # a negative daemon started now dies at startup (HIPF-392, as HIPF-391).
+        wait_reservations_released(out)
         (ngood, nnote), negatives = run_negatives(ctx, row, mapping, env, timeout)
         detail["logs"] += save_logs(out, row["id"], "negative", negatives)
         detail["negative_note"] = nnote
@@ -1190,6 +1198,25 @@ def self_test():
     check("exit-failed", exits["failed"] == 1)
     check("exit-current", exits["current"] == 0)
     check("exit-unknown-row", main(["--rows", "no-such-row"]) == 2)
+    # `cargo test` takes one TESTNAME before `--`; further test names go after it.
+    bad_cargo = []
+    for crow in load_catalogue(repo_root())["rows"]:
+        for ckey in ("positive", "negative"):
+            for ccmd in crow.get("commands", {}).get(ckey, []):
+                if "cargo test" not in ccmd:
+                    continue
+                head = ccmd.split("cargo test", 1)[1].split(" -- ", 1)[0]
+                pos, skip = [], False
+                for tok in head.split():
+                    if skip:
+                        skip = False
+                    elif tok in ("-p", "--package", "--test", "--features", "--bin", "--example", "--manifest-path", "--target-dir"):
+                        skip = True
+                    elif not tok.startswith("-"):
+                        pos.append(tok)
+                if len(pos) > 1:
+                    bad_cargo.append(crow["id"])
+    check("cargo-one-positional-before-dashdash", not bad_cargo)
     for name, ok in checks:
         print("   [%s] %s" % ("PASS" if ok else "FAIL", name))
     print("device_mesh_matrix: self-test %s (%d checks)" % ("OK" if all(ok for _, ok in checks) else "FAILED", len(checks)))

@@ -7,6 +7,7 @@
 //! or start a daemon here; GPU-dependent placement remains explicitly bounded.
 
 mod capacity;
+mod emu;
 mod host;
 mod qwen4;
 mod remote;
@@ -16,9 +17,9 @@ use anyhow::Result;
 use capacity::{BestDevice, GpuCapacity};
 use clap::Args;
 use hipfire_loader::admission::{
-    admit_source_with_options, qwen4_kv_adaptive_requested, qwen_default_q8_enabled,
-    EffectiveTopology, KvBackendHints, KvBackendRequest, Qwen35CardProjection, SourceAdmission,
-    SourceAdmissionOptions, QWEN35_MIN_AUTO_CONTEXT,
+    admit_source_with_options, qwen4_kv_adaptive_requested, EffectiveTopology, KvBackendHints,
+    KvBackendRequest, Qwen35CardProjection, SourceAdmission, SourceAdmissionOptions,
+    QWEN35_MIN_AUTO_CONTEXT,
 };
 use hipfire_registry::{receipts, ModelEntry, RegistryV1};
 use hipfire_runtime::device_mesh::{DeviceMesh, DimKind};
@@ -32,6 +33,7 @@ use types::{gib, Finding, FitDevice, FitHost, PlacementPlan, Verdict};
 
 /// `plan.basis` in the JSON report.
 const PLAN_BASIS: &str = "pre-load";
+const INKLING2_ARCH_ID: u32 = 24;
 /// The text plan's `basis` line: what its numbers are, and what the load adds.
 #[cfg(not(windows))]
 const PLAN_BASIS_TEXT: &str = "pre-load estimate from file headers + sysfs; the load re-measures free VRAM after weights, drafts and scratch (max_seq fit) and may admit less";
@@ -210,6 +212,13 @@ struct Plan {
     /// Why the load takes that route (the setting that selected it, or the
     /// one that kept AR).
     decode_reason: String,
+    /// The speculative mechanism an explicit route attaches (Inkling-2: `dspark`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_mechanism: Option<&'static str>,
+    /// The carrier's declared measured AR floor, when the carrier is resolved
+    /// before load; reported with a mechanism, absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtp_measured_ar_floor: Option<bool>,
     routes: Vec<Route>,
 }
 
@@ -344,8 +353,25 @@ pub(crate) fn fit_command(paths: &crate::Paths, args: FitArgs) -> Result<()> {
         Ok(hipfire_config::devices::Claim::Claimed)
     })
     .err();
-    let (mut machine, host_notes) = host::detect_with_notes(paths);
+    let (mut machine, mut host_notes) = host::detect_with_notes(paths);
     let mut findings = preflight_findings(paths);
+    // `HIPFIRE_EMU`: the machine the daemon would see under the profile.
+    match emu::options(process) {
+        Ok(None) => {}
+        Ok(Some(options)) => match emu::apply(&options, &mut machine) {
+            Ok(note) => host_notes.push(note),
+            Err(error) => findings.push(Finding::fails(
+                "admission",
+                error,
+                "unset HIPFIRE_EMU, or use a profile this GPU can stand in for (`hipfire emu list`)",
+            )),
+        },
+        Err(error) => findings.push(Finding::fails(
+            "admission",
+            error,
+            "unset HIPFIRE_EMU, or set it to a profile id from `hipfire emu list`",
+        )),
+    }
     if let Some(error) = visibility_error {
         findings.push(Finding::fails(
             "admission",
@@ -381,7 +407,7 @@ pub(crate) fn fit_command(paths: &crate::Paths, args: FitArgs) -> Result<()> {
     supply_visible_device_count(process, &machine);
     let analysis = analyze_model(paths, registry, &args.model, &args, &machine)?;
     let mut tiers = Vec::new();
-    let family = crate::pull_select::family_tiers(registry, &analysis.model.tag);
+    let family = crate::pull_select::fit_family_tiers(registry, &args.model, &analysis.model.tag);
     // Every other tier runs the same admission concurrently: each one walks its
     // own artifact's source identity (seconds per tier on a large MoE), and the
     // analyses share only read-only state (the installed process config, the
@@ -592,7 +618,7 @@ fn analyze_model(
     let card = crate::model_card(paths, registry, input);
     let entry = card.entry();
     let tag = card.tag().unwrap_or(input);
-    let local = crate::find_model_path(paths, registry, input);
+    let local = crate::locate_model_path(paths, registry, input)?;
     if local.is_none() && entry.is_none() {
         return Err(crate::unknown_model_error(registry, input));
     }
@@ -671,8 +697,25 @@ fn analyze_model(
         return Ok(result);
     };
     apply_dflash_vram_floor(&mut params, device, &mut result.notes);
-    let inputs = admission_inputs(&params);
-    let admitted = match inputs.admit(&path, device) {
+    let mut inputs = admission_inputs(&params);
+    // An emulated device's free memory already excludes the HIP runtime the
+    // projection charges, so hand it back (a cold real card needs no hand-back).
+    inputs.runtime_in_free =
+        hipfire_config::active_process_config().map_or(0, emu::runtime_in_free);
+    let owners = speculation_owners(
+        paths,
+        entry,
+        &path,
+        &inputs,
+        &params,
+        draft_missing.as_ref().filter(|_| !result.model.installed),
+        device,
+        args.no_fetch,
+    );
+    inputs.draft_charge = owners.draft;
+    inputs.checkpoint_charge = owners.checkpoints;
+    result.notes.extend(owners.notes);
+    let mut admitted = match inputs.admit(&path, device) {
         Ok(admitted) => admitted,
         Err(detail) => match inputs.capacity_refusal(&path, device) {
             // An automatic context refused for lack of room is a capacity
@@ -697,6 +740,20 @@ fn analyze_model(
         .as_ref()
         .map(|s| s.model_ctx)
         .or_else(|| source_context(&admitted.source));
+    let mtp_fit = mtp_fit(
+        &path,
+        &params,
+        &mut inputs,
+        device,
+        &mut admitted,
+        owners.draft,
+        &mut result.notes,
+    );
+    // The carrier's own declaration. Unknown across ranks: the load attaches
+    // MTP there only on an explicit request.
+    let decode_floor = matches!(admitted.topology, EffectiveTopology::Single)
+        .then(|| admitted.carrier.map(|c| c.mtp_measured_ar_floor()))
+        .flatten();
     let decode = decode_plan(
         &params,
         &DecodeFacts {
@@ -704,10 +761,10 @@ fn analyze_model(
             from_flag: args.spec.is_some(),
             // The carrier's own declaration. Unknown across ranks: the load
             // attaches MTP there only on an explicit request.
-            mtp_measured_ar_floor: matches!(admitted.topology, EffectiveTopology::Single)
-                .then(|| admitted.carrier.map(|c| c.mtp_measured_ar_floor()))
-                .flatten(),
+            mtp_measured_ar_floor: decode_floor,
+            mtp_auto: mtp_fit.as_ref(),
             draft_missing: draft_missing.as_ref(),
+            arch_id: admitted.arch_id,
         },
     );
     let mut plan = Plan {
@@ -754,6 +811,8 @@ fn analyze_model(
         },
         decode_route: decode.route,
         decode_reason: decode.reason,
+        decode_mechanism: decode.mechanism,
+        mtp_measured_ar_floor: decode_floor,
         routes: link_routes(device),
     };
     match admitted.topology {
@@ -775,10 +834,33 @@ fn analyze_model(
             }
         }
         EffectiveTopology::Single if matches!(admitted.arch_id, 5 | 6) => {
-            match admitted.sequence.as_ref().and_then(|s| s.projection) {
-                // The projection admission itself refused on: the load's own
-                // context check, so its verdict is the fit verdict.
-                Some(projection) => {
+            // Automatic legacy KV: admission defers the context to the
+            // carrier, which clamps it after the weights load with the same
+            // terms this projection charges (the checkpoint rings and any
+            // paired draft come off free above), so the projection is the
+            // load's verdict, as for VMM.
+            let deferred_legacy = admitted.kv_backend
+                == hipfire_runtime::kv_backend::KvBackend::Legacy
+                && admitted
+                    .sequence
+                    .as_ref()
+                    .is_some_and(|s| s.projection.is_none() && s.bound == "pending");
+            let stored = admitted.sequence.as_ref().and_then(|s| s.projection);
+            let projection = match stored {
+                Some(projection) => Ok(Some(projection)),
+                None if deferred_legacy => hipfire_loader::admission::qwen35_card_projection(
+                    &admitted.source,
+                    &device.arch,
+                    inputs.hints(device),
+                )
+                .map(Some),
+                None => Ok(None),
+            };
+            match projection {
+                // The projection admission itself refused on (or, for
+                // deferred legacy, the one the carrier clamps with): the
+                // load's own context check, so its verdict is the fit verdict.
+                Ok(Some(projection)) => {
                     let automatic = inputs.max_seq == 0;
                     let gpus = visible_gpu_capacities(&admitted.source, &inputs, machine);
                     let best = capacity::best_gpu(&gpus);
@@ -793,6 +875,15 @@ fn analyze_model(
                         device,
                         better,
                     ));
+                    if deferred_legacy {
+                        plan.max_seq = projection.card_cap.min(projection.model_ctx);
+                        plan.bound = if projection.card_cap < projection.model_ctx {
+                            "card"
+                        } else {
+                            "model"
+                        }
+                        .into();
+                    }
                     plan.model_ctx = Some(projection.model_ctx);
                     plan.projection = Some(projection_json(projection));
                     if machine.devices.len() > 1 {
@@ -800,11 +891,17 @@ fn analyze_model(
                     }
                     plan.gpus = gpus;
                 }
-                // No stored projection (MoE on a discrete GPU, or legacy KV):
-                // the daemon does not check this context before load, so fit
-                // cannot decide it. The VMM projection is advisory only and
-                // never replaces the plan's resolved KV mode.
-                None => {
+                Err(error) => result.findings.push(unchecked_context_finding(
+                    Err(error),
+                    admitted.max_seq,
+                    "legacy KV backend",
+                )),
+                // No stored projection (MoE on a discrete GPU, or legacy KV
+                // with a fixed context): the daemon does not check this
+                // context before load, so fit cannot decide it. The VMM
+                // projection is advisory only and never replaces the plan's
+                // resolved KV mode.
+                Ok(None) => {
                     let projection = hipfire_loader::admission::qwen35_card_projection(
                         &admitted.source,
                         &device.arch,
@@ -888,6 +985,7 @@ struct FitLoad {
     draft_missing: Option<MissingDraft>,
 }
 
+#[derive(Debug)]
 struct MissingDraft {
     file: String,
     /// The registry's size for the draft; fit never fetches it.
@@ -973,6 +1071,9 @@ fn model_params(
             params["mtp_k"] = json!(k);
         }
     }
+    // run_command's resolve_mtp_sidecar, once the final `mtp_mode` is known:
+    // the registry head file the load would carry (`params["mtp"]`).
+    crate::resolve_mtp_sidecar(&mut params, entry, &paths.models, path, input, tag);
     if params["ngram_draft"].as_bool().is_none() {
         params["ngram_draft"] = json!(runtime.ngram_draft);
     }
@@ -1062,6 +1163,305 @@ fn apply_dflash_vram_floor(params: &mut Value, device: &FitDevice, notes: &mut V
     }
 }
 
+/// The DFlash draft a fit pairs.
+#[derive(Debug)]
+enum PairedDraft<'a> {
+    /// No draft is paired (no draft, mode `off`, `auto` on tp>1, or below the
+    /// tier's `dflash_min_vram_gb` on this device under `auto`).
+    None,
+    /// The draft file the load would open.
+    Installed(&'a str),
+    /// A registry draft that is not pulled, for a model fit read just the
+    /// header of: `hipfire pull` fetches it with the model, so it counts.
+    NotPulled(&'a MissingDraft),
+}
+
+/// Which draft the load pairs on `device`, with the daemon's own gates.
+fn paired_draft<'a>(
+    inputs: &AdmissionInputs<'a>,
+    params: &Value,
+    missing: Option<&'a MissingDraft>,
+    floor_gb: Option<f64>,
+    device: &FitDevice,
+) -> PairedDraft<'a> {
+    use hipfire_config::dflash_floor::{dflash_vram_gate, DflashVramGate};
+    if let Some(draft) = inputs.draft {
+        return PairedDraft::Installed(draft);
+    }
+    let Some(missing) = missing else {
+        return PairedDraft::None;
+    };
+    let mode = params["dflash_mode"].as_str().unwrap_or("auto");
+    if mode == "off" || (mode == "auto" && inputs.tp > 1) {
+        return PairedDraft::None;
+    }
+    let total = device.vram_total.filter(|_| !device.unified_memory);
+    match dflash_vram_gate(mode, floor_gb, total) {
+        DflashVramGate::Skip(_) => PairedDraft::None,
+        DflashVramGate::Pair | DflashVramGate::Forced(_) => PairedDraft::NotPulled(missing),
+    }
+}
+
+/// What the speculation owners of a load take off free memory before the
+/// context is sized, and the notes that itemise it.
+#[derive(Default)]
+struct SpeculationOwners {
+    /// The paired DFlash draft and its owners ([`DflashSide`]), 0 when none.
+    draft: u64,
+    /// The DeltaNet checkpoint rings a request can fill.
+    checkpoints: u64,
+    notes: Vec<String>,
+}
+
+/// The owners the load creates besides the weights, KV and per-request
+/// prefill scratch, from the same functions the load charges
+/// ([`hipfire_loader::admission::qwen35_dflash_side`],
+/// [`hipfire_loader::admission::qwen35_checkpoint_rings_charge`]). The draft's
+/// header is the installed file's, or a header replica fetched the way the
+/// model's is; offline (or `--no-fetch`) only its registry size is charged,
+/// and the note says so. Empty for a source that is not a Qwen3.5 manifest.
+#[allow(clippy::too_many_arguments)]
+fn speculation_owners(
+    paths: &crate::Paths,
+    entry: Option<&ModelEntry>,
+    model: &Path,
+    inputs: &AdmissionInputs<'_>,
+    params: &Value,
+    missing: Option<&MissingDraft>,
+    device: &FitDevice,
+    no_fetch: bool,
+) -> SpeculationOwners {
+    use hipfire_loader::admission::{
+        qwen35_checkpoint_rings_charge, qwen35_dflash_side, DflashSide,
+    };
+    let mut owners = SpeculationOwners::default();
+    let Some(source) = model
+        .to_str()
+        .and_then(|path| ModelSource::from_path(path).ok())
+    else {
+        return owners;
+    };
+    let paired = paired_draft(
+        inputs,
+        params,
+        missing,
+        entry.and_then(|entry| entry.dflash_min_vram_gb),
+        device,
+    );
+    // The checkpoint rings exist whenever the source is a Qwen3.5 manifest; a
+    // paired DFlash speculator adds its own ring.
+    let speculator_ring = !matches!(paired, PairedDraft::None);
+    let Ok(rings) = qwen35_checkpoint_rings_charge(&source, speculator_ring) else {
+        return owners;
+    };
+    owners.checkpoints = rings;
+    owners.notes.push(format!(
+        "DeltaNet checkpoint rings {} charged against free memory (one snapshot per ring at the device memory ROCr occupies{}); further checkpoints take only memory the admitted context does not need",
+        gib(rings),
+        if speculator_ring { ", the AR prefill ring plus the DFlash speculator's" } else { ", the AR prefill ring" }
+    ));
+    let block = inputs
+        .options
+        .spec
+        .dflash_block
+        .unwrap_or(hipfire_runtime::dflash::DFLASH_BLOCK_UNBATCHED);
+    // The draft file whose header is read, and what is charged when it cannot be.
+    let mut unavailable = None;
+    let (draft_file, fallback_bytes) = match paired {
+        PairedDraft::None => return owners,
+        PairedDraft::Installed(draft) => (
+            Some(std::path::PathBuf::from(draft)),
+            std::fs::metadata(draft).map_or(0, |m| m.len()),
+        ),
+        PairedDraft::NotPulled(missing) => {
+            let file = match entry {
+                _ if no_fetch => {
+                    unavailable = Some("--no-fetch".to_owned());
+                    None
+                }
+                None => {
+                    unavailable = Some("no registry entry".to_owned());
+                    None
+                }
+                Some(entry) => {
+                    match remote::sidecar_header_replica(
+                        paths,
+                        entry,
+                        &missing.file,
+                        missing.size_bytes,
+                    ) {
+                        Ok(replica) => Some(replica.path),
+                        Err(error) => {
+                            unavailable = Some(format!("{error:#}"));
+                            None
+                        }
+                    }
+                }
+            };
+            (file, missing.size_bytes.unwrap_or(0))
+        }
+    };
+    let side = draft_file
+        .as_deref()
+        .map(|file| qwen35_dflash_side(&source, file, block, inputs.max_seq));
+    match side {
+        Some(Ok(side)) => {
+            let DflashSide {
+                draft_weights,
+                draft_scratch,
+                hidden_ring,
+                verify_scratch,
+                target_snapshot,
+                gdn_tape,
+            } = side;
+            owners.draft = side.total();
+            owners.notes.push(format!(
+                "DFlash side {} charged against free memory, as the load budgets it before it caps the context: draft weights {}, draft scratch {}, hidden ring {}, verify scratch {}, target rollback snapshot {}, GDN tape {}",
+                gib(owners.draft),
+                gib(draft_weights),
+                gib(draft_scratch),
+                gib(hidden_ring),
+                gib(verify_scratch),
+                gib(target_snapshot),
+                gib(gdn_tape)
+            ));
+        }
+        Some(Err(error)) => {
+            owners.draft = fallback_bytes;
+            owners.notes.push(format!(
+                "DFlash side not projected ({error}); only the draft's {} file bytes are charged",
+                gib(fallback_bytes)
+            ));
+        }
+        None => {
+            owners.draft = fallback_bytes;
+            owners.notes.push(format!(
+                "DFlash draft header unavailable ({}); only its {} registry size is charged, not its scratch, hidden ring, verify scratch, rollback snapshot or GDN tape",
+                unavailable.unwrap_or_default(),
+                gib(fallback_bytes)
+            ));
+        }
+    }
+    owners
+}
+
+/// The dense native-MTP `auto` verdict of a fit, at planned capacities.
+struct MtpFit {
+    attach: bool,
+    /// The load's own `mtp auto: ...` log line, `basis=planned`.
+    line: String,
+}
+
+/// Native MTP in the projection. For an explicit `on`, or an `auto` dense
+/// Qwen3.5 load, charge the head the way the load does
+/// ([`hipfire_loader::admission::qwen35_mtp_side`]: head weights, the
+/// gfx1100 draft vocabulary, the speculator's ring snapshot, the first
+/// request's state and prompt-fill transient, head KV sized for the no-head
+/// context) against free memory and re-admit. `on` keeps the with-head plan;
+/// `auto` keeps it only when [`hipfire_runtime::config::dense_mtp_auto`] arms
+/// it at these capacities, the same function the load calls with its measured
+/// ones (`basis=planned` here, `measured` there). Nothing is charged when a
+/// DFlash draft is paired (it takes the speculator slot), the mode is off, the
+/// topology is not single-GPU dense Qwen3.5, or no head resolves.
+#[allow(clippy::too_many_arguments)]
+fn mtp_fit(
+    path: &Path,
+    params: &Value,
+    inputs: &mut AdmissionInputs<'_>,
+    device: &FitDevice,
+    admitted: &mut SourceAdmission,
+    dflash_charge: u64,
+    notes: &mut Vec<String>,
+) -> Option<MtpFit> {
+    use hipfire_runtime::config::{dense_mtp_auto, dense_mtp_auto_log_line, DenseMtpAutoFacts};
+    let mode = hipfire_config::MtpMode::parse(params["mtp_mode"].as_str().unwrap_or("auto"));
+    if mode == hipfire_config::MtpMode::Off
+        || admitted.arch_id != 5
+        || !matches!(admitted.topology, EffectiveTopology::Single)
+        || dflash_charge > 0
+    {
+        return None;
+    }
+    let sidecar = params["mtp"].as_str().map(Path::new);
+    let (head, offset) = hipfire_loader::admission::qwen35_mtp_head_location(path, sidecar)?;
+    let cap_off = admitted.max_seq;
+    let side = match hipfire_loader::admission::qwen35_mtp_side(
+        &admitted.source,
+        &head,
+        offset,
+        &inputs.options.spec,
+        cap_off,
+        &device.arch,
+    ) {
+        Ok(side) => side,
+        Err(error) => {
+            notes.push(format!(
+                "native MTP head not projected ({error}); no head bytes are charged"
+            ));
+            return None;
+        }
+    };
+    let owners = side.head_weights + side.draft_vocab + side.state;
+    let (draft_before, ring_before) = (inputs.draft_charge, inputs.checkpoint_charge);
+    inputs.draft_charge = draft_before + owners;
+    inputs.checkpoint_charge = ring_before + side.ring_snapshot;
+    let on = inputs.admit(path, device);
+    let authored = (inputs.max_seq != 0).then_some(inputs.max_seq);
+    let fully_resident = hipfire_config::memory::effective_offload_budgets()
+        == (
+            hipfire_config::memory::OffloadBudget::Full,
+            hipfire_config::memory::OffloadBudget::Full,
+        );
+    let facts = DenseMtpAutoFacts {
+        arch_id: 5,
+        gpu_arch: &device.arch,
+        // A `serve.vmm_batch` load with lanes runs its requests as AR lanes.
+        singleton: !(params.get("serve_vmm_batch").is_some()
+            && usize_param(params, "continuous_batch_size").unwrap_or(1) > 1),
+        pp: 1,
+        tp: 1,
+        ep: 1,
+        fully_resident,
+        text_route_supported: admitted.kv_backend == hipfire_runtime::kv_backend::KvBackend::Vmm,
+        head_resolved: true,
+        other_speculator_attached: false,
+        cap_off,
+        cap_on: on.as_ref().map_or(0, |a| a.max_seq),
+        authored_max_seq: authored,
+        same_placement: true,
+        on_fits: on.is_ok(),
+    };
+    let decision = dense_mtp_auto(&facts);
+    let line = dense_mtp_auto_log_line(&decision, authored, "planned");
+    let keep = match mode {
+        hipfire_config::MtpMode::On => on.is_ok(),
+        _ => decision.attach,
+    };
+    notes.push(format!(
+        "native MTP head {} {}: head weights {}, gfx1100 draft vocabulary {}, speculator ring snapshot {}, request state + prompt fill {} (head KV sized for the no-head context of {cap_off} tokens); context {} -> {}",
+        if keep { "charged against free memory" } else { "would cost" },
+        gib(side.total()),
+        gib(side.head_weights),
+        gib(side.draft_vocab),
+        gib(side.ring_snapshot),
+        gib(side.state),
+        cap_off,
+        on.as_ref().map_or("does not fit".to_string(), |a| a.max_seq.to_string()),
+    ));
+    if keep {
+        if let Ok(on) = on {
+            *admitted = on;
+        }
+    } else {
+        inputs.draft_charge = draft_before;
+        inputs.checkpoint_charge = ring_before;
+    }
+    (mode == hipfire_config::MtpMode::Auto).then_some(MtpFit {
+        attach: decision.attach,
+        line,
+    })
+}
+
 fn source_context(source: &ModelSource) -> Option<usize> {
     let ModelSource::Hfq(hfq) = source else {
         return None;
@@ -1106,12 +1506,20 @@ struct DecodeFacts<'a> {
     /// (`Carrier::mtp_measured_ar_floor`), which lets `auto` MTP attach;
     /// `None` when the carrier is not resolved before load.
     mtp_measured_ar_floor: Option<bool>,
+    /// The dense native-MTP `auto` verdict at this card's planned capacities
+    /// ([`mtp_fit`]); `None` outside dense Qwen3.5 or when no head resolves.
+    mtp_auto: Option<&'a MtpFit>,
     draft_missing: Option<&'a MissingDraft>,
+    /// The architecture id; selects architecture-specific route notes.
+    arch_id: u32,
 }
 
 struct DecodePlan {
     route: String,
     reason: String,
+    /// The speculative mechanism an explicit route attaches, when the
+    /// architecture names one (Inkling-2: `dspark`).
+    mechanism: Option<&'static str>,
 }
 
 /// Every decode route the params select and why. The load installs one
@@ -1173,6 +1581,15 @@ fn decode_plan(params: &Value, facts: &DecodeFacts<'_>) -> DecodePlan {
                 chosen("mtp", "speculation.mtp = on".into())
             ),
         )),
+        hipfire_config::MtpMode::Auto if facts.mtp_auto.is_some_and(|auto| auto.attach) => {
+            armed.push((
+                "mtp (auto)".into(),
+                format!(
+                    "speculation.mtp = auto arms the head for this load: {}",
+                    facts.mtp_auto.map(|auto| auto.line.as_str()).unwrap_or_default()
+                ),
+            ))
+        }
         hipfire_config::MtpMode::Auto if facts.mtp_measured_ar_floor == Some(true) => {
             armed.push((
                 "mtp (auto)".into(),
@@ -1219,17 +1636,19 @@ fn decode_plan(params: &Value, facts: &DecodeFacts<'_>) -> DecodePlan {
                 ),
                 _ => format!("dflash {dflash_mode} has no draft for this artifact"),
             };
-            let mtp = match mtp {
-                hipfire_config::MtpMode::Auto => {
-                    "mtp auto keeps AR (this architecture declares no measured AR floor; `--spec mtp` opts in)"
-                }
-                _ => "mtp off",
+            let mtp: String = match mtp {
+                hipfire_config::MtpMode::Auto => match facts.mtp_auto {
+                    Some(auto) => format!("mtp auto keeps AR ({})", auto.line),
+                    None => "mtp auto keeps AR (this architecture declares no measured AR floor; `--spec mtp` opts in)".to_owned(),
+                },
+                _ => "mtp off".to_owned(),
             };
             format!("no speculative route is enabled: {dflash}, {mtp}, ngram off")
         };
         return DecodePlan {
             route: "ar".into(),
             reason,
+            mechanism: None,
         };
     };
     let rest: Vec<String> = armed.map(|(route, _)| route).collect();
@@ -1239,7 +1658,21 @@ fn decode_plan(params: &Value, facts: &DecodeFacts<'_>) -> DecodePlan {
             rest.join(", ")
         ));
     }
-    DecodePlan { route, reason }
+    // An Inkling-2 load attaches its paired DSpark head for every explicit
+    // speculative request (`mtp`, `dspark`); name the mechanism and what it costs.
+    let mechanism = (facts.arch_id == INKLING2_ARCH_ID
+        && matches!(route.as_str(), "mtp" | "dspark"))
+    .then_some("dspark");
+    if mechanism.is_some() {
+        reason.push_str(
+            "; mechanism=dspark (paired <stem>-dspark sidecar, K<=7, interleaved verify: greedy exact, sampled by rejection), mtp_measured_ar_floor=false: slower than AR, keeps the PM4 default on gfx1201/gfx1100 via the tapped tape (gfx1151 eager); with the n-gram copy lane armed (speculation.mtp_ngram_copy) a verbatim-copy hit takes the window through the exact batched verify, and `--spec mtp` without the sidecar runs that lane alone (mechanism=copy)",
+        );
+    }
+    DecodePlan {
+        route,
+        reason,
+        mechanism,
+    }
 }
 
 fn link_routes(device: &FitDevice) -> Vec<Route> {
@@ -1266,8 +1699,10 @@ fn link_routes(device: &FitDevice) -> Vec<Route> {
 }
 
 fn projection_json(p: Qwen35CardProjection) -> Value {
-    json!({"free": p.free, "weights": p.weights, "scratch": p.scratch,
-        "page_rounding": p.page_rounding, "bytes_per_token": p.bytes_per_token,
+    json!({"free": p.free, "weights": p.weights, "host_pinned": p.host_pinned,
+        "state": p.state, "runtime": p.runtime,
+        "scratch": p.scratch, "page_rounding": p.page_rounding,
+        "bytes_per_token": p.bytes_per_token, "partials_per_token": p.partials_per_token,
         "card_cap": p.card_cap, "model_ctx": p.model_ctx, "kv_mode": p.kv_mode})
 }
 
@@ -1286,10 +1721,12 @@ fn unchecked_context_finding(
             format!(
                 "the daemon does not check this context before load ({reason}); advisory only: \
                  the VMM admission projection would leave room for {} tokens against {max_seq} \
-                 (free {} - weights {} - prefill scratch {} - page rounding {})",
+                 (free {} - weights {} - DeltaNet state {} - HIP runtime {} - prefill scratch {} - page rounding {})",
                 p.card_cap,
                 gib(p.free as u64),
                 gib(p.weights as u64),
+                gib(p.state as u64),
+                gib(p.runtime as u64),
                 gib(p.scratch as u64),
                 gib(p.page_rounding as u64),
             ),
@@ -1460,9 +1897,15 @@ fn render_text(report: &Report, verbose: bool) -> String {
                 )
             })
             .unwrap_or_default();
+        // Native Windows: hipMemGetInfo ignores other processes' VRAM (#1160).
+        let memory = if device.free_this_process_only {
+            format!("{free} of {total} free to this process")
+        } else {
+            format!("{free} free of {total}")
+        };
         let _ = writeln!(
             out,
-            "  GPU{} {}  {free} free of {total}{cap_text}  link: {link}",
+            "  GPU{} {}  {memory}{cap_text}  link: {link}",
             device.index, device.arch
         );
     }
@@ -1563,6 +2006,14 @@ fn render_text(report: &Report, verbose: bool) -> String {
         let _ = writeln!(out, "  placement  {}", plan.placement.summary);
         let _ = writeln!(out, "  decode     {}", plan.decode_route);
         let _ = writeln!(out, "               {}", plan.decode_reason);
+        if let Some(mechanism) = plan.decode_mechanism {
+            let _ = writeln!(
+                out,
+                "  mechanism  {mechanism}, mtp_measured_ar_floor = {}",
+                plan.mtp_measured_ar_floor
+                    .map_or("unknown".to_owned(), |floor| floor.to_string())
+            );
+        }
         for route in &plan.routes {
             let _ = writeln!(
                 out,
@@ -1717,6 +2168,14 @@ struct AdmissionInputs<'a> {
     kv_adaptive: Option<&'a str>,
     options: SourceAdmissionOptions,
     error: Option<String>,
+    /// Bytes of the paired DFlash side ([`speculation_owners`]), taken off
+    /// each GPU's free memory before the projection; 0 without a draft.
+    draft_charge: u64,
+    /// Bytes of the DeltaNet checkpoint rings, taken off the same way.
+    checkpoint_charge: u64,
+    /// HIP runtime bytes the device's free memory already excludes (an
+    /// emulated device), handed back because the projection charges them.
+    runtime_in_free: u64,
 }
 
 impl AdmissionInputs<'_> {
@@ -1727,9 +2186,17 @@ impl AdmissionInputs<'_> {
             kv_v: self.kv_v,
             kv_adaptive: self.kv_adaptive,
             deepseek4_heterogeneous: self.options.non_single_compute,
-            qwen_default_q8: qwen_default_q8_enabled(),
+            qwen_default_q8: true,
             vmm_runtime_refusal: None,
-            free_vram_bytes: device.free.and_then(|n| usize::try_from(n).ok()),
+            free_vram_bytes: device
+                .free
+                .map(|n| {
+                    n.saturating_add(self.runtime_in_free)
+                        .saturating_sub(self.draft_charge)
+                        .saturating_sub(self.checkpoint_charge)
+                })
+                .and_then(|n| usize::try_from(n).ok()),
+            unified_memory: device.unified_memory,
         }
     }
 
@@ -1875,6 +2342,7 @@ fn admission_inputs(params: &Value) -> AdmissionInputs<'_> {
         mtp: hipfire_config::parse_tri_state(params["mtp_mode"].as_str().unwrap_or("auto")),
         mtp_k: usize_param(params, "mtp_k"),
         dflash_adaptive_b: Some(params["dflash_adaptive_b"].as_bool().unwrap_or(false)),
+        inkling_window_tape: params["inkling_window_tape"].as_bool(),
         dflash_block: Some(dflash_block),
         dflash_block_auto,
     };
@@ -1929,6 +2397,9 @@ fn admission_inputs(params: &Value) -> AdmissionInputs<'_> {
         kv_adaptive,
         options,
         error,
+        draft_charge: 0,
+        checkpoint_charge: 0,
+        runtime_in_free: 0,
     }
 }
 
@@ -1960,9 +2431,13 @@ mod tests {
         Qwen35CardProjection {
             free: 32 << 30,
             weights: 20 << 30,
+            host_pinned: 0,
+            state: 536 << 20,
+            runtime: 256 << 20,
             scratch: 1 << 30,
             page_rounding: 128 << 20,
             bytes_per_token: 49_152,
+            partials_per_token: 3_096,
             card_cap: 200_000,
             model_ctx: 262_144,
             kv_mode: "q8",
@@ -1976,6 +2451,7 @@ mod tests {
             unified_memory: false,
             vram_total: Some(32 << 30),
             free: Some(31 << 30),
+            free_this_process_only: false,
             link: None,
             capacity: None,
             capacity_shown: None,
@@ -2031,6 +2507,68 @@ mod tests {
         assert_eq!(notes.len(), 2);
     }
 
+    #[test]
+    fn paired_draft_follows_the_gates_and_the_owners_come_off_free_memory() {
+        // A 20 GB 7900 XT (gfx1100) planning the default 27B with its paired
+        // mq4 draft.
+        let xt = FitDevice {
+            arch: "gfx1100".into(),
+            vram_total: Some(21_458_059_264),
+            free: Some(21_458_059_264),
+            ..device()
+        };
+        let installed = json!({"dflash_mode": "auto", "draft": "/m/draft.hfq"});
+        let inputs = admission_inputs(&installed);
+        assert!(matches!(
+            paired_draft(&inputs, &installed, None, None, &xt),
+            PairedDraft::Installed("/m/draft.hfq")
+        ));
+
+        // The DFlash side, the checkpoint rings and an emulated device's
+        // runtime hand-back all move the free figure the projection sees.
+        let mut inputs = admission_inputs(&installed);
+        inputs.draft_charge = 2_000;
+        inputs.checkpoint_charge = 300;
+        inputs.runtime_in_free = 50;
+        assert_eq!(
+            inputs.hints(&xt).free_vram_bytes,
+            Some(21_458_059_264 + 50 - 2_300)
+        );
+
+        // Not pulled yet (header-only fit): `hipfire pull` fetches it with the
+        // model, so `auto` counts it unless the floor skips it.
+        let missing = MissingDraft {
+            file: "qwen38-27b-dflash-mq4.hfq".into(),
+            size_bytes: Some(1_209_603_072),
+        };
+        for (mode, floor, tp, want) in [
+            ("auto", None, 1, true),
+            ("on", Some(28.0), 1, true),
+            ("auto", Some(28.0), 1, false),
+            ("auto", None, 2, false),
+            ("off", None, 1, false),
+        ] {
+            let params = json!({"dflash_mode": mode, "tp": tp});
+            let inputs = admission_inputs(&params);
+            assert_eq!(
+                matches!(
+                    paired_draft(&inputs, &params, Some(&missing), floor, &xt),
+                    PairedDraft::NotPulled(_)
+                ),
+                want,
+                "{mode} {floor:?} tp={tp}"
+            );
+        }
+        // No draft at all: nothing is paired or charged.
+        let plain = json!({"dflash_mode": "auto"});
+        let inputs = admission_inputs(&plain);
+        assert!(matches!(
+            paired_draft(&inputs, &plain, None, None, &xt),
+            PairedDraft::None
+        ));
+        assert_eq!(inputs.hints(&xt).free_vram_bytes, Some(21_458_059_264));
+    }
+
     fn report() -> Report {
         let p = projection();
         Report {
@@ -2083,6 +2621,8 @@ mod tests {
                     decided_at_load: false,
                 },
                 decode_route: "ar".into(),
+                decode_mechanism: None,
+                mtp_measured_ar_floor: None,
                 decode_reason: "no speculative route is enabled".into(),
                 routes: vec![Route {
                     name: "prefill_chunk".into(),
@@ -2236,7 +2776,8 @@ mod tests {
         );
         let failure = capacity::context_finding(projection(), 262_144, false, &device(), None);
         assert_eq!(failure.verdict, Verdict::DoesNotFit);
-        assert!(failure.detail.contains("49152 bytes"));
+        // 49,152 B of KV + 3,096 B of attention partials per token.
+        assert!(failure.detail.contains("52248 bytes"));
         assert!(failure.fix.unwrap().contains("200000"));
     }
 
@@ -2721,7 +3262,9 @@ mod tests {
             selector,
             from_flag: true,
             mtp_measured_ar_floor: Some(false),
+            mtp_auto: None,
             draft_missing: missing,
+            arch_id: 0,
         };
         let plan = decode_plan(&missing_load.params, &facts("dflash", Some(missing)));
         assert_eq!(
@@ -2787,7 +3330,9 @@ mod tests {
                 selector,
                 from_flag,
                 mtp_measured_ar_floor: floor,
+                mtp_auto: None,
                 draft_missing: None,
+                arch_id: 0,
             },
         )
     }
@@ -2810,6 +3355,71 @@ mod tests {
         assert_eq!(auto.route, "ar");
         assert!(auto.reason.contains("no measured AR floor") && auto.reason.contains("--spec mtp"));
         assert!(auto.reason.contains("dflash off") && auto.reason.contains("ngram off"));
+    }
+
+    #[test]
+    fn dense_mtp_auto_verdict_names_the_route_and_the_line() {
+        let params = spec_params("off", "auto", false, "auto");
+        fn facts(auto: Option<&MtpFit>) -> DecodeFacts<'_> {
+            DecodeFacts {
+                selector: "auto",
+                from_flag: false,
+                mtp_measured_ar_floor: Some(false),
+                mtp_auto: auto,
+                draft_missing: None,
+                arch_id: 0,
+            }
+        }
+        let armed = MtpFit {
+            attach: true,
+            line: "mtp auto: attach reason=context>=131072 cap_off=246158 cap_on=188897 authored=omitted margin_tokens=-44953 basis=planned".into(),
+        };
+        let plan = decode_plan(&params, &facts(Some(&armed)));
+        assert_eq!(plan.route, "mtp (auto)");
+        assert!(plan.reason.contains("basis=planned") && plan.reason.contains("cap_on=188897"));
+        let declined = MtpFit {
+            attach: false,
+            line: "mtp auto: decline reason=below-retention-and-floor cap_off=88666 cap_on=42405 authored=omitted margin_tokens=-41828 basis=planned".into(),
+        };
+        let plan = decode_plan(&params, &facts(Some(&declined)));
+        assert_eq!(plan.route, "ar");
+        assert!(plan.reason.contains("below-retention-and-floor"));
+    }
+
+    #[test]
+    fn inkling2_explicit_route_names_mechanism_and_floor() {
+        let facts = |selector, from_flag, arch_id| DecodeFacts {
+            selector,
+            from_flag,
+            mtp_measured_ar_floor: Some(false),
+            mtp_auto: None,
+            draft_missing: None,
+            arch_id,
+        };
+        let on = decode_plan(
+            &spec_params("off", "on", false, "off"),
+            &facts("mtp", true, INKLING2_ARCH_ID),
+        );
+        assert_eq!(on.route, "mtp");
+        assert_eq!(on.mechanism, Some("dspark"));
+        assert!(on.reason.contains("mtp_measured_ar_floor=false"));
+        assert!(on.reason.contains("slower than AR") && on.reason.contains("PM4"));
+        let dspark = decode_plan(
+            &spec_params("off", "off", false, "on"),
+            &facts("dspark", true, INKLING2_ARCH_ID),
+        );
+        assert_eq!(dspark.mechanism, Some("dspark"));
+        // `auto` stays AR (no measured floor); other architectures name no mechanism.
+        let auto = decode_plan(
+            &spec_params("off", "auto", false, "auto"),
+            &facts("auto", false, INKLING2_ARCH_ID),
+        );
+        assert_eq!((auto.route.as_str(), auto.mechanism), ("ar", None));
+        let other = decode_plan(
+            &spec_params("off", "on", false, "off"),
+            &facts("mtp", true, 16),
+        );
+        assert_eq!(other.mechanism, None);
     }
 
     #[test]

@@ -111,8 +111,8 @@ pub struct SequenceHint {
     pub automatic: bool,
     pub card_cap: usize,
     /// Device bytes the automatic max_seq leaves free beyond the minimum
-    /// prefill reservation — today the vision tower's activation scratch for
-    /// the largest admitted image.
+    /// prefill reservation: the largest admitted image's activation scratch
+    /// and, when placement precedes tower upload (Flash Next), tower weights.
     pub reserve_bytes: usize,
 }
 
@@ -182,7 +182,7 @@ pub struct LoadCtx<'a> {
     /// Authored Qwen-only K and V overrides. None preserves the selected whole-cache mode.
     pub kv_k_override: Option<&'a str>,
     pub kv_v_override: Option<&'a str>,
-    /// Sampled once per load from HIPFIRE_QWEN_KV_DEFAULT_Q8; never per token.
+    /// Implicit Qwen default-Q8 KV choice, set by the caller once per load; never per token.
     pub qwen_default_q8: bool,
     // NOTE: head overlays (`--head`) deliberately have NO LoadCtx field. They
     // validate and attach in `admit_source` before teardown, so the admitted
@@ -288,10 +288,13 @@ pub struct SpecLoadCfg {
     /// log-and-AR fallback otherwise).
     pub dflash: Option<bool>,
     /// DFlash adaptive verify-block (`dflash_adaptive_b`, default false).
-    /// `None` = loader default (off: fixed block). Env `HIPFIRE_DFLASH_ADAPTIVE_B=0`
-    /// forces the fixed full block at build. Mutually exclusive with the
+    /// `None` = loader default (off: fixed block). Mutually exclusive with the
     /// retained-PM4 verify route (which needs the fixed B=16 shape).
     pub dflash_adaptive_b: Option<bool>,
+    /// Inkling-2-Mini retained verify-window tape (`speculation.inkling_window_tape`).
+    /// `None` = `auto` (the default): on for the DFlash 2 route on exact gfx1201,
+    /// off elsewhere. Read only by the exact-gfx1201 Inkling-2 route.
+    pub inkling_window_tape: Option<bool>,
     /// DFlash2 proposal width of this load (`speculation.dflash_block`),
     /// already resolved per serving configuration by
     /// [`crate::dflash::DflashBlockPolicy::resolve`]. `None` (no daemon

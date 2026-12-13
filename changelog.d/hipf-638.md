@@ -1,0 +1,3 @@
+### Fixes: concurrency bench system message
+
+- **`hipfire bench --concurrency --system <text>` opens every conversation with that system message, after the bench's `Q<round>-<i>.` tag.** `prompt.system` from `hipfire config set` (global user layer) is read only where it shadows a registry model value, as in `hipfire serve`, so it never reached the bench. `scripts/engine_loop_ab.py --conc` passes a `chat_system` route's message and runs one bench process per k on such a route: in one process a round's k>1 conversation reused its k=1 twin's long prefix, so the k>1 cache gates could not see a lost record (Loki HIPF-645 B1).

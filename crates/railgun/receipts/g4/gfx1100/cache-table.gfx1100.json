@@ -1,0 +1,256 @@
+{
+  "schema": "railgun.g4.cache_table.v1",
+  "identity": {
+    "amdgpu_module_version": "srcversion:8EC61E2947554B49F1026F9",
+    "arch": "gfx1100",
+    "bus": "0000:67:00.0",
+    "compute_units": 96,
+    "git_commit": "403319ed72",
+    "kernel": "7.3.0-rc7-perfopt+",
+    "kfd_unique_id": "GPU-43390a851e296ee5",
+    "rocm_version": "10.1.0",
+    "rocr_visible_devices": "GPU-43390a851e296ee5",
+    "stack": {
+      "amdgpu_module_version": "srcversion:8EC61E2947554B49F1026F9",
+      "amdgpu_params": {
+        "cwsr_enable": "1",
+        "hws_max_conc_proc": "-1",
+        "mcbp": "-1",
+        "mes": "absent",
+        "sched_policy": "0"
+      },
+      "arch": "gfx1100",
+      "bus": "0000:67:00.0",
+      "firmware": {
+        "imu": "0x0b1f4b00",
+        "me": "0x000009a6",
+        "mec": "0x00000a78",
+        "mec2": "absent",
+        "mes": "0x00000086",
+        "mes_kiq": "0x00000104",
+        "pfp": "0x00000a50",
+        "rlc": "0x00000080"
+      },
+      "kernel": "7.3.0-rc7-perfopt+",
+      "kfd_unique_id": "GPU-43390a851e296ee5",
+      "pci_device": "0x744c",
+      "pci_revision": "0xc8",
+      "pci_subsystem_device": "0xe471",
+      "queue_env": {
+        "GPU_MAX_HW_QUEUES": "unset",
+        "HSA_CU_MASK": "unset",
+        "HSA_ENABLE_INTERRUPT": "unset",
+        "HSA_ENABLE_SDMA": "unset"
+      },
+      "rocm_version": "10.1.0"
+    },
+    "started_at": "2026-11-30T13:13:02Z"
+  },
+  "compile": {
+    "argv": [
+      "--genco",
+      "--offload-arch=gfx1100",
+      "-O3",
+      "-o"
+    ],
+    "code_object": "g4_probe.gfx1100.co",
+    "code_object_sha256": "efa8c42d852524bfc919ada7fd327369befd7412d2a013e712419d319f509212",
+    "hipcc": "/opt/rocm/bin/hipcc",
+    "hipcc_version": "HIP version: 7.16.26385-0000000 | AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606) | Target: x86_64-unknown-linux-gnu",
+    "source_sha256": "eb3eeed36737d57c79ccb120d9556af5f3b58390806ec7dcdf801df0aadcfec1"
+  },
+  "merged_from": [
+    {
+      "row": "raw_smem",
+      "receipt": "invocations/q-raw_smem-inter.raw_smem.json",
+      "sha256": "4b83e0b0227c8ae850f41eb1bc8de36b4ae93af6629be92130e05ec0e4d7d3a7"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "invocations/q-raw_smem-vmem.raw_smem.json",
+      "sha256": "9f6b68616b83395dc74302f43697cee5977892d65d4b7f206a6770dc3e1c630f"
+    },
+    {
+      "row": "raw_vmem",
+      "receipt": "invocations/q-raw_vmem.raw_vmem.json",
+      "sha256": "fd6dcb6958c3c40cbbd2d880194b71c9b244aa2947eafb3812d3dd74f35c1251"
+    },
+    {
+      "row": "war",
+      "receipt": "invocations/q-war-waw-pw.war.json",
+      "sha256": "434628c027848dab163eb6e668db78b04b68896b3e99cd060265e5aeb5d1b871"
+    },
+    {
+      "row": "war_pre_writer",
+      "receipt": "invocations/q-war-waw-pw.war_pre_writer.json",
+      "sha256": "437584b7476eb2e13d41a873df3210522bf89218c0e0a5e78752cc2e027cbf41"
+    },
+    {
+      "row": "waw",
+      "receipt": "invocations/q-war-waw-pw.waw.json",
+      "sha256": "9f4d3a98e7f9bbbb2e3757b67b530d720adc4dbea25544695cdb582a844b4689"
+    }
+  ],
+  "ladder": [
+    {
+      "rung": "none",
+      "emits": "no packet"
+    },
+    {
+      "rung": "wait",
+      "emits": "CS_PARTIAL_FLUSH"
+    },
+    {
+      "rung": "wait_vmem",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x300 (acquire_inter_node_vmem)"
+    },
+    {
+      "rung": "wait_inter_node",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x380 (acquire_inter_node_same_agent)"
+    }
+  ],
+  "rows": [
+    {
+      "row": "raw_smem",
+      "weakest_safe_rung": "wait_inter_node",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "wait_vmem",
+          "trials": 245760,
+          "stale_trials": 147456
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "raw_vmem",
+      "weakest_safe_rung": "wait_inter_node",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "wait",
+          "trials": 245760,
+          "stale_trials": 182896
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "war",
+      "weakest_safe_rung": "wait",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "war_pre_writer",
+      "weakest_safe_rung": "wait",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "waw",
+      "weakest_safe_rung": "wait",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    }
+  ],
+  "soak": {
+    "g4_consume_s": {
+      "dispatches": 337664,
+      "ibs": 5276,
+      "seconds": 15.002004363
+    },
+    "g4_consume_v": {
+      "dispatches": 2755776,
+      "ibs": 43059,
+      "seconds": 15.000198632
+    },
+    "g4_indep": {
+      "dispatches": 5417984,
+      "ibs": 84656,
+      "seconds": 15.000078036
+    },
+    "g4_init": {
+      "dispatches": 4211712,
+      "ibs": 65808,
+      "seconds": 15.000148037
+    },
+    "g4_produce": {
+      "dispatches": 3223616,
+      "ibs": 50369,
+      "seconds": 15.000241352
+    },
+    "g4_read_s": {
+      "dispatches": 2526528,
+      "ibs": 39477,
+      "seconds": 15.000065463
+    },
+    "g4_read_v": {
+      "dispatches": 3652416,
+      "ibs": 57069,
+      "seconds": 15.000114334
+    },
+    "g4_zero": {
+      "dispatches": 4598976,
+      "ibs": 71859,
+      "seconds": 15.000080641
+    }
+  }
+}

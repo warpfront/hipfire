@@ -4,13 +4,13 @@
 
 //! Continuous-batch staging, moved out of the daemon load handler.
 //!
-//! This block constructs `Qwen35DecodeBatchState`, `Lfm2DecodeBatchState` and
+//! This block constructs `Qwen35DecodeBatchState` and
 //! the EP `Qwen35DecodeBatchEpState`, and it was the single largest remaining
 //! reason the daemon named architecture types at all (17 of 87 uses).
 //!
 //! It belongs here rather than in the daemon because `LoadedModel` already
 //! owns the typed fields these write (`qwen35_decode_batch`,
-//! `lfm2_decode_batch`, `EpArch::Qwen35 { batch, .. }`) — only the
+//! `EpArch::Qwen35 { batch, .. }`) — only the
 //! *construction* had leaked upward.
 //!
 //! `ContinuousBatchScheduler` lives in `hipfire-engine`, which is *above* this
@@ -104,6 +104,81 @@ pub fn stage_continuous_batch(
     let mut out = BatchStaging::default();
     if let Some(req) = vmm {
         if requested > 1 {
+            // Engine-loop families that stage lanes through `ArchModel`
+            // (Gemma 4, LLaMA, Qwen2, dots-ocr; Qwen4 keeps `stage_qwen4_lanes`
+            // below).
+            if hipfire_runtime::config::get().engine_loop && !m.engine_lanes_declined {
+                let max_seq = m.max_seq;
+                let arch_key = m.state.as_deref().map_or("unknown", |s| s.arch_key());
+                let mut speculator = m.speculator.take();
+                let drafter = speculator
+                    .as_deref_mut()
+                    .filter(|_| req.spec)
+                    .map(|spec| spec as &mut dyn hipfire_runtime::spec::Speculator);
+                let staged = m.state.as_deref_mut().and_then(|state| {
+                    state.stage_engine_lanes(gpu, requested, req.sampled, drafter)
+                });
+                m.speculator = speculator;
+                if let Some(staged) = staged {
+                    return Ok(match staged {
+                        Ok(()) => {
+                            // What the staged lanes run, not whether a drafter was offered.
+                            let windows = m
+                                .state
+                                .as_deref_mut()
+                                .and_then(|s| s.mesh_family())
+                                .and_then(|f| f.mesh_lanes())
+                                .is_some_and(|l| l.windows());
+                            eprintln!("[daemon] {arch_key} engine lanes staged: lanes={requested} windows={windows}");
+                            BatchStaging {
+                                capable: true,
+                                slots: requested,
+                                lane_capacity: max_seq,
+                                vmm: true,
+                                row_budget: req.row_budget,
+                                ..BatchStaging::default()
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[daemon] {arch_key} engine lanes refused: {error} — fallback to sequential"
+                            );
+                            BatchStaging::default()
+                        }
+                    });
+                }
+                // Inkling-2 lanes run AR rows only: a load with a speculator
+                // keeps its legacy loop (HIPF-544 B1), so it stages none.
+                if m.inkling2().is_some() {
+                    let staged = match m.speculator.as_ref() {
+                        Some(spec) => Err(format!("a speculator ({}) is attached", spec.name())),
+                        None => m.inkling2_mut().expect("checked above").stage_engine_lanes(
+                            gpu,
+                            requested,
+                            req.sampled,
+                        ),
+                    };
+                    return Ok(match staged {
+                        Ok(()) => {
+                            eprintln!("[daemon] inkling2 engine lanes staged: lanes={requested}");
+                            BatchStaging {
+                                capable: true,
+                                slots: requested,
+                                lane_capacity: max_seq,
+                                vmm: true,
+                                row_budget: req.row_budget,
+                                ..BatchStaging::default()
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[daemon] inkling2 engine lanes refused: {error} — fallback to sequential"
+                            );
+                            BatchStaging::default()
+                        }
+                    });
+                }
+            }
             match crate::continuous_batch_route(m.arch_id) {
                 // Qwen35's VMM route stays single-device only.
                 Some(crate::ContinuousBatchRoute::Qwen35) if m.pp == 1 && m.ep.is_none() => {
@@ -126,7 +201,7 @@ pub fn stage_continuous_batch(
         );
     }
     // ── Continuous batch staging (must be before `loaded` ack) ──
-    // Stage Qwen35DecodeBatchState / hipfire_arch_lfm2moe::batch::Lfm2DecodeBatchState (single-GPU) or
+    // Stage Qwen35DecodeBatchState (single-GPU) or
     // Qwen35DecodeBatchEpState (EP TP=4 pure gfx1201) + host scheduler.
     // `continuous_batch_capable` reflects the newly staged state, not the previous.
     // EP is batch-only: TP must be 4 and exactly 4×gfx1201, else fail closed.
@@ -213,75 +288,34 @@ pub fn stage_continuous_batch(
                 // fixed-lane qwen4 batch state.
                 eprintln!("[daemon] qwen4 lanes need serve.vmm_batch — fallback to sequential");
             }
-            Some(crate::ContinuousBatchRoute::Lfm2Moe) => {
-                if m.lfm2moe().is_none() {
-                    eprintln!("[daemon] continuous batch requested but model state not Lfm2Moe — fallback to sequential");
-                } else if !m.lfm2moe().unwrap().config.is_dense() {
-                    eprintln!(
-                                        "[daemon] continuous batch requested but LFM MoE not supported (dense only) — fallback to sequential"
-                                    );
-                } else if let Err(reason) = hipfire_arch_lfm2moe::batch_weight_formats_supported(
-                    &m.lfm2moe().unwrap().weights,
-                ) {
-                    eprintln!(
-                                        "[daemon] continuous batch requested but weight formats unsupported: {} — fallback to sequential",
-                                        reason
-                                    );
-                } else {
-                    let repeat_cap = 2048usize.max(1);
-                    let max_attention_lane = {
-                        let b = m.lfm2moe().unwrap();
-                        gpu.attention_q8_0_kv_independent_max_lane_capacity(b.config.head_dim)
-                    };
-                    let batch_lane_capacity = m.max_seq.min(max_attention_lane);
-                    if batch_lane_capacity == 0 {
-                        eprintln!(
-                                            "[daemon] continuous batch unavailable: independent attention admits no lanes — fallback to sequential"
-                                        );
-                    } else {
-                        if batch_lane_capacity < m.max_seq {
+            Some(crate::ContinuousBatchRoute::MuseGlimmer) => match m.muse_glimmer_mut() {
+                // The lanes share the singleton's verify scratch, so a DFlash
+                // drafter (which owns that path) keeps the sequential route.
+                Some(b) if b.drafter.is_none() => {
+                    use hipfire_arch_muse_glimmer::lanes::GlimmerLanes;
+                    let cap = b
+                        .state
+                        .max_seq
+                        .min(GlimmerLanes::max_lane_capacity(gpu, &b.config));
+                    match GlimmerLanes::new(gpu, &b.config, requested, cap) {
+                        Ok(lanes) => {
+                            b.lanes = Some(lanes);
+                            out.slots = requested;
+                            out.lane_capacity = cap;
+                            out.capable = true;
                             eprintln!(
-                                                "[daemon] continuous batch lane capacity clamped: requested={} supported={}",
-                                                m.max_seq,
-                                                batch_lane_capacity
-                                            );
+                                "[daemon] continuous batch staged: slots={requested} lane_cap={cap}"
+                            );
                         }
-                        // Clone config for the call so the immutable borrow ends before the mutable one.
-                        let cfg = m.lfm2moe().unwrap().config.clone();
-                        match hipfire_arch_lfm2moe::batch::Lfm2DecodeBatchState::new(
-                            gpu,
-                            &cfg,
-                            requested,
-                            batch_lane_capacity,
-                            repeat_cap,
-                        ) {
-                            Ok(batch_state) => {
-                                if let Some(b) = m.lfm2moe_mut() {
-                                    b.lfm2_decode_batch = Some(batch_state);
-                                    out.slots = requested;
-                                    out.lane_capacity = batch_lane_capacity;
-                                    out.capable = true;
-                                    eprintln!(
-                                                        "[daemon] continuous batch staged: slots={} lane_cap={} repeat_cap={}",
-                                                        requested,
-                                                        batch_lane_capacity,
-                                                        repeat_cap
-                                                    );
-                                } else {
-                                    // Should be unreachable (we checked is_some above), but free to avoid leak.
-                                    batch_state.free_gpu(gpu);
-                                    eprintln!("[daemon] continuous batch requested but model state not Lfm2Moe — fallback to sequential");
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                                    "[daemon] continuous batch allocation failed: {e} — fallback to sequential"
-                                                );
-                            }
-                        }
+                        Err(e) => eprintln!(
+                            "[daemon] continuous batch allocation failed: {e} — fallback to sequential"
+                        ),
                     }
                 }
-            }
+                _ => eprintln!(
+                    "[daemon] continuous batch requested but glimmer has a DFlash drafter or no bundle — fallback to sequential"
+                ),
+            },
             None => {
                 eprintln!("[daemon] continuous batch requested but not capable (arch_id={} pp={} ep={:?}) — fallback to sequential", m.arch_id, m.pp, m.ep.is_some());
             }
@@ -571,48 +605,19 @@ pub fn qwen4_lane_capacity_refusal(requested: usize) -> Option<String> {
         .then(|| format!("lanes={requested} outside the lane store capacity 1..={max}"))
 }
 
-/// Kill switch of EP native-MTP lanes: exact `0` keeps the AR lane store (as
-/// before the mesh lane protocol); unset (the default) or any other value
-/// stages native-MTP lanes.
-pub const EP_MTP_LANES_ENV: &str = "HIPFIRE_EP_MTP_LANES";
-
-/// [`EP_MTP_LANES_ENV`] from the process configuration (default on).
-pub fn ep_mtp_lanes_enabled() -> bool {
-    hipfire_config::developer_bool(EP_MTP_LANES_ENV, true)
-}
-
-/// Why an EP load that carries the MTP head still stages AR lanes: the
-/// `HIPFIRE_EP_MTP_LANES=0` kill switch (EP lanes are AR lanes, as before the
-/// mesh lane protocol). Sampled requests (`serve.batch_sampled`) take the mesh
-/// native-MTP lanes too (root-drawn Leviathan acceptance). `None` = stage MTP
-/// lanes.
-pub fn ep_spec_off_reason(enabled: bool) -> Option<&'static str> {
-    (!enabled).then_some("HIPFIRE_EP_MTP_LANES=0")
-}
-
 /// What an EP load reserves for the lane store its batch staging will make:
 /// `(spec_k, copy)` for [`BatchLoadRequest`](crate::admission::BatchLoadRequest)
 /// (`(None, false)` = AR lanes). The same predicate and K the staging applies
 /// (`stage_qwen4_lanes`), so the resident-expert split reserves the bytes the
 /// spec store will commit: `serve.batch_spec` on, native MTP explicitly on
-/// (EP attaches heads only then), the kill switch off,
+/// (EP attaches heads only then),
 /// K = the load's resolved draft depth clamped to the lane ring.
 pub fn ep_spec_lane_reservation(
     batch_spec: bool,
     spec: hipfire_runtime::loader_api::SpecLoadCfg,
     gpu_arch: &str,
 ) -> (Option<usize>, bool) {
-    ep_spec_lane_reservation_with(ep_mtp_lanes_enabled(), batch_spec, spec, gpu_arch)
-}
-
-/// [`ep_spec_lane_reservation`] with the kill switch's state passed in (pure; the tests).
-fn ep_spec_lane_reservation_with(
-    enabled: bool,
-    batch_spec: bool,
-    spec: hipfire_runtime::loader_api::SpecLoadCfg,
-    gpu_arch: &str,
-) -> (Option<usize>, bool) {
-    let admitted = batch_spec && spec.mtp == Some(true) && ep_spec_off_reason(enabled).is_none();
+    let admitted = batch_spec && spec.mtp == Some(true);
     if !admitted {
         return (None, false);
     }
@@ -636,7 +641,7 @@ fn ep_spec_lane_reservation_with(
 /// - `single`: one-device budget check here, then `stage_lanes`.
 /// - `ep`: replicated rank stores (the arch fans staging out and budgets
 ///   every rank against its own free memory). With `serve.batch_spec`, the MTP
-///   head loaded and no kill switch (`HIPFIRE_EP_MTP_LANES=0`) set, native-MTP
+///   head loaded, native-MTP
 ///   lanes are staged with the default
 ///   copy lane ([`hipfire_arch_qwen4::ep::ep_default_copy_config`]) and the
 ///   mesh lane transaction is armed
@@ -712,7 +717,10 @@ fn stage_qwen4_lanes(
         other => other.to_string(),
     };
     // PP stages AR lanes only: a spec config is never forwarded there. EP
-    // stages native-MTP lanes unless the kill switch says no.
+    // stages native-MTP lanes. A single card on the engine loop stages
+    // native-MTP lanes only under the native MTP drafter (its scheduler runs
+    // their windows); any other drafter's requests verify on the resident
+    // state beside AR lanes.
     let spec_off_reason: Option<String> = match (natural_spec_off, topology) {
         (None, "pp") => {
             eprintln!(
@@ -720,12 +728,13 @@ fn stage_qwen4_lanes(
             );
             Some("native-MTP unsupported under topology.pp".to_string())
         }
-        (None, "ep") => ep_spec_off_reason(ep_mtp_lanes_enabled()).map(|reason| {
-            eprintln!(
-                "[daemon] qwen4 fn-lanes: EP native-MTP lanes off ({reason}); staging AR lanes"
-            );
-            reason.to_string()
-        }),
+        (None, "single")
+            if hipfire_runtime::config::get().engine_loop
+                && !m.engine_lanes_declined
+                && !m.speculator.as_ref().is_some_and(|s| s.name() == "mtp") =>
+        {
+            Some("engine loop: speculative requests verify on the resident state".to_string())
+        }
         (reason, _) => reason.map(str::to_string),
     };
     let spec_k = if topology == "ep" {
@@ -748,6 +757,24 @@ fn stage_qwen4_lanes(
             }),
         });
     let spec_on_k = spec.as_ref().map(|s| s.k);
+    // A single card on the engine loop under the DFlash2 drafter stages AR
+    // lanes that also verify its drafts: one draft block per lane window.
+    let external_rows = (req.spec
+        && spec.is_none()
+        && topology == "single"
+        && hipfire_runtime::config::get().engine_loop
+        && !m.engine_lanes_declined)
+        .then(|| {
+            m.speculator
+                .as_ref()
+                .filter(|s| s.name() == "dflash2")
+                .map(|s| {
+                    s.block_size()
+                        .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS)
+                })
+        })
+        .flatten()
+        .filter(|&rows| rows > 1);
     if bundle.state.qsa_backend() != Qwen4KvBackend::Vmm {
         return refuse("QSA context backend is not VMM");
     }
@@ -770,10 +797,24 @@ fn stage_qwen4_lanes(
             gpu.vmm_recommended_granularity().unwrap_or(1),
             requested,
             row_budget,
-            spec_on_k,
+            // The external-verify ring is sized as a native-MTP lane's.
+            spec_on_k.or(external_rows.map(|rows| rows - 1)),
             None,
         ) else {
             return refuse("lane store device bytes overflow");
+        };
+        // The native-MTP estimate does not charge the carry unless batch_exact
+        // is on. External lanes keep it for dormant resident records.
+        let need = if external_rows.is_some() {
+            let Some(need) = bundle
+                .external_lane_carry_bytes(requested)
+                .and_then(|carry| need.checked_add(carry))
+            else {
+                return refuse("lane store device bytes overflow");
+            };
+            need
+        } else {
+            need
         };
         let free = match gpu.device_mem_info() {
             Ok((free, _)) => free as u64,
@@ -811,6 +852,13 @@ fn stage_qwen4_lanes(
         bundle.pp_stage_lanes(gpus, requested, row_budget, spec)
     } else {
         match m.qwen4_mut() {
+            Some(bundle) if external_rows.is_some() => bundle.stage_lanes_external(
+                gpu,
+                requested,
+                row_budget,
+                external_rows.unwrap_or_default(),
+                end_of_turn,
+            ),
             Some(bundle) => {
                 match bundle.stage_lanes_with_copy(gpu, requested, row_budget, spec, copy) {
                     // A native-MTP EP store that does not fit (or is refused) is
@@ -856,6 +904,35 @@ fn stage_qwen4_lanes(
     match m.qwen4_mut() {
         Some(bundle) => bundle.set_lanes_sampled(req.sampled),
         None => return refuse("model state not Qwen4"),
+    }
+    // Engine window lanes draw sampled windows naive on the host; the resident
+    // windows of the same requests verify naive too, so a parked request
+    // continues the singleton's seeded stream. Device lane draws (gfx1201)
+    // are another rule: there sampled requests stay resident.
+    if topology == "single"
+        && hipfire_runtime::config::get().engine_loop
+        && !m.engine_lanes_declined
+        && spec_on_k.is_some()
+        && req.sampled
+    {
+        if hipfire_arch_qwen4::lane::lane_device_sample(gpu) {
+            eprintln!(
+                "[daemon] qwen4 engine lanes: device lane draws; sampled speculative requests stay resident"
+            );
+            if let Some(store) = m.qwen4_mut().and_then(|bundle| bundle.lanes_mut()) {
+                store.set_promote_sampled(false);
+            }
+        } else if let Some(drafter) = m
+            .speculator
+            .as_mut()
+            .and_then(|s| s.drafter_any_mut())
+            .and_then(|any| any.downcast_mut::<hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter>())
+        {
+            eprintln!(
+                "[daemon] qwen4 engine lanes: sampled MTP verify = naive (HIPFIRE_MTP_SAMPLED_MODE ignored)"
+            );
+            drafter.force_sampled_naive();
+        }
     }
     let Some(store) = m.qwen4().and_then(|bundle| bundle.lanes()) else {
         return refuse("lane store missing after staging");
@@ -1002,7 +1079,12 @@ fn stage_qwen_vmm_spec(m: &mut LoadedModel, gpu: &mut Gpu, lanes: usize, row_bud
         stage_qwen_vmm_dflash(m, gpu, row_budget);
         return;
     }
-    if !m.mtp_weights_present || m.mtp_mode == "off" {
+    // `auto` armed by a dense load's own admission is a singleton decision:
+    // the VMM lane engine stays AR unless MTP was asked for explicitly.
+    if !m.mtp_weights_present
+        || m.mtp_mode == "off"
+        || (m.mtp_mode == "auto" && !m.mtp_measured_ar_floor())
+    {
         return;
     }
     let cap = m.max_seq.min(VMM_SPEC_LANE_CAP);
@@ -1145,8 +1227,7 @@ fn stage_qwen_vmm_dflash(m: &mut LoadedModel, gpu: &mut Gpu, row_budget: usize) 
 #[cfg(test)]
 mod tests {
     use super::{
-        d2_single_card_lane_refusal, ep_spec_lane_reservation, ep_spec_lane_reservation_with,
-        ep_spec_off_reason, qwen4_lane_capacity_refusal,
+        d2_single_card_lane_refusal, ep_spec_lane_reservation, qwen4_lane_capacity_refusal,
     };
     use hipfire_runtime::loader_api::SpecLoadCfg;
 
@@ -1198,11 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn ep_native_mtp_lanes_stage_unless_killed() {
-        assert_eq!(ep_spec_off_reason(true), None);
-        assert_eq!(ep_spec_off_reason(false), Some("HIPFIRE_EP_MTP_LANES=0"));
-        // Default (variable unset) stages native-MTP lanes.
-        assert!(super::ep_mtp_lanes_enabled());
+    fn ep_native_mtp_lanes_stage_by_default() {
         let on = SpecLoadCfg {
             mtp: Some(true),
             mtp_k: Some(3),
@@ -1213,11 +1290,6 @@ mod tests {
             Some(3),
             "the default reserves the native-MTP lane store"
         );
-        // `HIPFIRE_EP_MTP_LANES=0`: the AR lane store, no spec K, no copy lane.
-        assert_eq!(
-            ep_spec_lane_reservation_with(false, true, on, "gfx1201"),
-            (None, false)
-        );
     }
 
     #[test]
@@ -1227,22 +1299,22 @@ mod tests {
             mtp_k: Some(3),
             ..SpecLoadCfg::default()
         };
-        let (k, _) = ep_spec_lane_reservation_with(true, true, on, "gfx1201");
+        let (k, _) = ep_spec_lane_reservation(true, on, "gfx1201");
         assert_eq!(k, Some(3));
         // K is capped at the EP lane depth (`HIPFIRE_EP_MTP_LANE_K`, default 5).
         let wide = SpecLoadCfg {
             mtp_k: Some(63),
             ..on
         };
-        let (k, _) = ep_spec_lane_reservation_with(true, true, wide, "gfx1201");
+        let (k, _) = ep_spec_lane_reservation(true, wide, "gfx1201");
         assert_eq!(k, Some(5));
         // `serve.batch_spec` off, MTP not explicit: AR store.
         assert_eq!(
-            ep_spec_lane_reservation_with(true, false, on, "gfx1201"),
+            ep_spec_lane_reservation(false, on, "gfx1201"),
             (None, false)
         );
         assert_eq!(
-            ep_spec_lane_reservation_with(true, true, SpecLoadCfg::default(), "gfx1201"),
+            ep_spec_lane_reservation(true, SpecLoadCfg::default(), "gfx1201"),
             (None, false)
         );
     }

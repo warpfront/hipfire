@@ -21,6 +21,25 @@ use crate::kernels;
 use hip_bridge::{HipError, HipResult, KernargBlob};
 
 pub(crate) const SRC: &str = include_str!("../../../kernels/src/hc_row_fold.hip");
+/// [`SRC`] built for the Qwen4-35B-A3B mixer tail (hidden 2048, 256 threads per row): only the
+/// `hc_row_write_norm_gate_gfx1201` entry, renamed `hc_row_write_norm_gate_h2048_gfx1201` (the MoE
+/// fold is top-10 / E512 only).
+pub(crate) const SRC_H2048: &str = concat!(
+    "#define HCF_H_DEF 2048\n",
+    "#define HCF_MIXER_ONLY 1\n",
+    "#define HCF_NAME_MIXER hc_row_write_norm_gate_h2048_gfx1201\n",
+    include_str!("../../../kernels/src/hc_row_fold.hip")
+);
+/// [`SRC`] built for the Qwen4-35B-A3B MoE tail (hidden 2048, top-8 over E256, 256 threads per
+/// row): only the `hc_row_fold_moe_k8_gfx1201` entry. Its combine is the A3B-recipe
+/// `moe_down_combine_grouped_bf16in_v2_pm` (inverse permutation, F32 fma accumulation), not the
+/// Flash-Next top-10 BF16-boundary combine.
+pub(crate) const SRC_H2048_K8: &str = concat!(
+    "#define HCF_H_DEF 2048\n",
+    "#define HCF_MIXER_ONLY 1\n",
+    "#define HCF_K8_ONLY 1\n",
+    include_str!("../../../kernels/src/hc_row_fold.hip")
+);
 const ENTRY: &str = "hc_row_fold_norm_gate";
 
 /// Operands of [`Gpu::hc_row_fold_norm_gate`].
@@ -284,6 +303,10 @@ impl Gpu {
 
 const ENTRY_MOE_GFX1201: &str = "hc_row_fold_moe_gfx1201";
 const ENTRY_MIXER_GFX1201: &str = "hc_row_write_norm_gate_gfx1201";
+const ENTRY_MIXER_H2048_GFX1201: &str = "hc_row_write_norm_gate_h2048_gfx1201";
+const ENTRY_MOE_K8_GFX1201: &str = "hc_row_fold_moe_k8_gfx1201";
+/// Top-k of [`Gpu::hc_row_fold_moe_k8_gfx1201`].
+pub const HC_ROW_FOLD_K8_TOP_K: usize = 8;
 
 /// Operands of [`Gpu::hc_row_fold_moe_gfx1201`]: the MoE sublayer tail of the
 /// gfx1201 prefill chain as one row kernel.  Bytewise `moe_down_combine_grouped_top10_bf16in_zinit`
@@ -314,6 +337,39 @@ pub struct HcRowFoldMoeGfx1201<'a> {
     pub hidden: usize,
 }
 
+/// Operands of [`Gpu::hc_row_fold_moe_k8_gfx1201`]: the Qwen4-35B-A3B MoE sublayer tail as one row
+/// kernel. Bytewise `moe_down_combine_grouped_bf16in_v2_pm` into a zeroed target ->
+/// `bf16_scaled_add_batched_f32` (the shared down's F32 rows) -> the mixer tail
+/// ([`HcRowWriteNormGateGfx1201`]) of the sum.
+pub struct HcRowFoldMoeK8Gfx1201<'a> {
+    /// Grouped expert-down rows, BF16 bits `[grouped_rows, hidden]`.
+    pub grouped_down: &'a GpuTensor,
+    /// The scatter's inverse permutation: flat slot `token * 8 + k` -> grouped row (I32, negative
+    /// or `>= grouped_rows` = unrouted).
+    pub inverse_perm: &'a GpuTensor,
+    /// The routed weights `[rows * 8]` (F32), the combine's `topk_weights`.
+    pub topk_weights: &'a GpuTensor,
+    /// The shared-down GEMM's F32 output `[rows, hidden]`.
+    pub shared_f32: &'a GpuTensor,
+    /// Per-token shared selector `[rows]` (F32).
+    pub selector: &'a GpuTensor,
+    /// HC streams, BF16 bits `[rows, 4 * hidden]`, rewritten in place.
+    pub streams: &'a GpuTensor,
+    /// This block's HC write gate logits `[rows, 4]` (F32), from its paired read.
+    pub gates: &'a GpuTensor,
+    /// The next HC read's norm weight (BF16 `[4 * hidden]`).
+    pub norm_weight: &'a GpuTensor,
+    /// The next HC read's paired write's gate weight (BF16 `[4, 4 * hidden]`).
+    pub gate_weight: &'a GpuTensor,
+    /// Receives that next write's gate logits `[rows, 4]` (F32).
+    pub next_gates: &'a GpuTensor,
+    /// Receives the next read's F16 normalized row `[rows, 4 * hidden]`.
+    pub normalized_f16: &'a GpuTensor,
+    pub rows: usize,
+    pub hidden: usize,
+    pub grouped_rows: usize,
+}
+
 /// Operands of [`Gpu::hc_row_write_norm_gate_gfx1201`]: a mixer's HC write and
 /// the next read's norm / gates.  Bytewise `hyper_write_bf16x8_gfx1201` of
 /// `mixed` followed by `hyper_norm_gate_outputs`.
@@ -337,9 +393,11 @@ pub struct HcRowWriteNormGateGfx1201<'a> {
 }
 
 impl Gpu {
-    /// Whether the gfx1201 row folds ([`Gpu::hc_row_fold_moe_gfx1201`],
-    /// [`Gpu::hc_row_write_norm_gate_gfx1201`]) take this launch: exact gfx1201,
-    /// four branches of `hidden == 2560`, and exactly the launches
+    /// Whether the gfx1201 row folds ([`Gpu::hc_row_write_norm_gate_gfx1201`] at hidden 2560 or
+    /// 2048, [`Gpu::hc_row_fold_moe_gfx1201`] at 2560 only, see
+    /// [`Gpu::hc_row_fold_moe_gfx1201_applies`]) take this launch: exact gfx1201,
+    /// four branches of `hidden == 2560` (Flash-Next) or `hidden == 2048` (the 35B mixer tail),
+    /// and exactly the launches
     /// `hyper_write` gives `hyper_write_bf16x8_gfx1201` (`rows >= 16`, 16-byte
     /// aligned streams and `mixed`), so the fold replaces the same kernel the
     /// default chain runs.  `mixed` is the HC write's `mixed` tensor (for the
@@ -353,12 +411,37 @@ impl Gpu {
         mixed: &GpuTensor,
     ) -> bool {
         self.arch_caps.is_gfx1201()
-            && hidden == 2560
+            && matches!(hidden, 2560 | 2048)
             && rows >= 16
             && (streams.buf.as_ptr() as usize) % 16 == 0
             && (mixed.buf.as_ptr() as usize) % 16 == 0
             && !self.replay.is_recording()
             && !self.graphs.capture_mode
+    }
+
+    /// [`Gpu::hc_row_fold_gfx1201_applies`] for the MoE tail fold: its combine is top-10 over
+    /// E512 rows of hidden 2560 only (no 2048 entry exists), so any other hidden never applies.
+    pub fn hc_row_fold_moe_gfx1201_applies(
+        &self,
+        rows: usize,
+        hidden: usize,
+        streams: &GpuTensor,
+        mixed: &GpuTensor,
+    ) -> bool {
+        hidden == 2560 && self.hc_row_fold_gfx1201_applies(rows, hidden, streams, mixed)
+    }
+
+    /// [`Gpu::hc_row_fold_gfx1201_applies`] for the 35B MoE tail fold
+    /// ([`Gpu::hc_row_fold_moe_k8_gfx1201`]): hidden 2048 only (its combine is top-8 over E256 rows
+    /// of the Qwen4-35B-A3B width).
+    pub fn hc_row_fold_moe_k8_gfx1201_applies(
+        &self,
+        rows: usize,
+        hidden: usize,
+        streams: &GpuTensor,
+        mixed: &GpuTensor,
+    ) -> bool {
+        hidden == 2048 && self.hc_row_fold_gfx1201_applies(rows, hidden, streams, mixed)
     }
 
     /// The shared tail of both gfx1201 launches' operand checks.
@@ -387,7 +470,7 @@ impl Gpu {
 
     /// The gfx1201 MoE tail row kernel (see [`HcRowFoldMoeGfx1201`]).
     pub fn hc_row_fold_moe_gfx1201(&mut self, p: &HcRowFoldMoeGfx1201<'_>) -> HipResult<()> {
-        if !self.hc_row_fold_gfx1201_applies(p.rows, p.hidden, p.streams, p.shared_f32)
+        if !self.hc_row_fold_moe_gfx1201_applies(p.rows, p.hidden, p.streams, p.shared_f32)
             || p.shared_f32.dtype != DType::F32
             || p.shared_f32.numel() < p.rows * p.hidden
             || (p.grouped_down.buf.as_ptr() as usize) % 16 != 0
@@ -485,7 +568,18 @@ impl Gpu {
             ));
         }
         self.bind_thread()?;
-        self.ensure_kernel("hc_row_fold", SRC, ENTRY_MIXER_GFX1201)?;
+        // (module, source, entry, threads per row): one thread per eight columns.
+        let (module, source, entry, threads) = if p.hidden == 2048 {
+            (
+                "hc_row_fold_h2048",
+                SRC_H2048,
+                ENTRY_MIXER_H2048_GFX1201,
+                256u32,
+            )
+        } else {
+            ("hc_row_fold", SRC, ENTRY_MIXER_GFX1201, 320u32)
+        };
+        self.ensure_kernel(module, source, entry)?;
         let mp = p.mixed.buf.as_ptr();
         let stp = p.streams.buf.as_ptr();
         let gtp = p.gates.buf.as_ptr();
@@ -506,9 +600,9 @@ impl Gpu {
             &hv as *const _ as *mut c_void,
         ];
         self.launch_maybe_blob(
-            ENTRY_MIXER_GFX1201,
+            entry,
             [p.rows as u32, 1, 1],
-            [320, 1, 1],
+            [threads, 1, 1],
             lds,
             &mut params,
             || {
@@ -521,6 +615,93 @@ impl Gpu {
                 b.push_ptr(ngp);
                 b.push_ptr(nop);
                 b.push_i32(hv);
+                b
+            },
+        )
+    }
+
+    /// The gfx1201 35B MoE tail row kernel (see [`HcRowFoldMoeK8Gfx1201`]).
+    pub fn hc_row_fold_moe_k8_gfx1201(&mut self, p: &HcRowFoldMoeK8Gfx1201<'_>) -> HipResult<()> {
+        let routed_bytes = p.rows * HC_ROW_FOLD_K8_TOP_K * 4;
+        if !self.hc_row_fold_moe_k8_gfx1201_applies(p.rows, p.hidden, p.streams, p.shared_f32)
+            || p.shared_f32.dtype != DType::F32
+            || p.shared_f32.numel() < p.rows * p.hidden
+            || p.grouped_down.dtype != DType::BF16
+            || p.grouped_down.buf.size() < p.grouped_rows * p.hidden * 2
+            || (p.grouped_down.buf.as_ptr() as usize) % 16 != 0
+            || p.inverse_perm.buf.size() < routed_bytes
+            || p.topk_weights.dtype != DType::F32
+            || p.topk_weights.buf.size() < routed_bytes
+            || p.selector.dtype != DType::F32
+            || p.selector.numel() < p.rows
+            || !self.hc_row_fold_gfx1201_tail_ok(
+                p.rows,
+                p.hidden,
+                p.streams,
+                p.gates,
+                p.norm_weight,
+                p.gate_weight,
+                p.next_gates,
+                p.normalized_f16,
+            )
+        {
+            return Err(HipError::new(
+                0,
+                "hc_row_fold_moe_k8_gfx1201: route does not apply",
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_kernel("hc_row_fold_h2048_k8", SRC_H2048_K8, ENTRY_MOE_K8_GFX1201)?;
+        let gp = p.grouped_down.buf.as_ptr();
+        let ip = p.inverse_perm.buf.as_ptr();
+        let wp = p.topk_weights.buf.as_ptr();
+        let sp = p.shared_f32.buf.as_ptr();
+        let selp = p.selector.buf.as_ptr();
+        let stp = p.streams.buf.as_ptr();
+        let gtp = p.gates.buf.as_ptr();
+        let nwp = p.norm_weight.buf.as_ptr();
+        let gwp = p.gate_weight.buf.as_ptr();
+        let ngp = p.next_gates.buf.as_ptr();
+        let nop = p.normalized_f16.buf.as_ptr();
+        let hv = p.hidden as i32;
+        let grv = p.grouped_rows as i32;
+        let lds = (p.hidden * 8 + 4 * 256 * 4 + 16) as u32;
+        let mut params = [
+            &gp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &wp as *const _ as *mut c_void,
+            &sp as *const _ as *mut c_void,
+            &selp as *const _ as *mut c_void,
+            &stp as *const _ as *mut c_void,
+            &gtp as *const _ as *mut c_void,
+            &nwp as *const _ as *mut c_void,
+            &gwp as *const _ as *mut c_void,
+            &ngp as *const _ as *mut c_void,
+            &nop as *const _ as *mut c_void,
+            &hv as *const _ as *mut c_void,
+            &grv as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            ENTRY_MOE_K8_GFX1201,
+            [p.rows as u32, 1, 1],
+            [256, 1, 1],
+            lds,
+            &mut params,
+            || {
+                let mut b = KernargBlob::new();
+                b.push_ptr(gp);
+                b.push_ptr(ip);
+                b.push_ptr(wp);
+                b.push_ptr(sp);
+                b.push_ptr(selp);
+                b.push_ptr(stp);
+                b.push_ptr(gtp);
+                b.push_ptr(nwp);
+                b.push_ptr(gwp);
+                b.push_ptr(ngp);
+                b.push_ptr(nop);
+                b.push_i32(hv);
+                b.push_i32(grv);
                 b
             },
         )

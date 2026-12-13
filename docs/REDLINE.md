@@ -158,10 +158,129 @@ After a successful model load, the daemon may request Auto via
 `ReplayController::configure_model_default` when `retained_redline_default`
 matches. **Current automatic runtime selection is only** the MQ4R predicate
 `mq4r_redline_default` (single-GPU MQ4R SKU on the exact GPU-arch allowlist),
-the gfx1201 A3B MQ4RS SKU (`qwen3_5_moe`, no drafter, pp=tp=1) plus Qwen3.5 dense and Qwen4 (Flash-Next) plain-AR predicates below, the gfx1100 Qwen3.5 dense `.mq3-xt` plain-AR predicate (extension-selected), and
-the gfx1151 DeepSeek4 MQ2R SKU AR predicate. Existing LFM `.mq4` registry evidence is not
+the gfx1100 and gfx1201 A3B MQ4RS SKU (`qwen3_5_moe`, no drafter, pp=tp=1; gfx1151 stays on HIP; gfx1100 receipts in §11.6) plus Qwen3.5 dense and Qwen4 (Flash-Next) plain-AR predicates below, the gfx1100 Qwen3.5 dense plain-AR predicate (selected by the decode weight format, never the file name), and
+the gfx1151 DeepSeek4 MQ2R SKU AR predicate, and the Inkling-2-Mini admitted-row predicate described next. Existing LFM `.mq4` registry evidence is not
 auto-selected because it is not an MQ4R SKU (not because LFM is categorically
 model-family exempt).
+
+Inkling-2-Mini (arch 24) has its own typed predicate, `inkling2_redline_default`
+in `crates/hipfire-runtime/src/config.rs` (the generic `retained_redline_default`
+rule does not match it), keyed to `retained_default_qualified` in
+`crates/hipfire-arch-inkling2/src/decode_serve.rs`: the admitted row (typed-XTS
+certificate, A8 experts, F16 KV, FA2 decode, one device; with an attached DSpark
+drafter it also needs the qualified tapped identity, below) on **exact
+gfx1201 or gfx1100** defaults to retained PM4 (gfx1201 NOP pacing is unchanged and
+stays gfx1201-only). On gfx1100 PM4 is byte-identical to the eager decode and 18%
+under the HIP graph on the 7900 XTX (13.49 / 14.12 ms vs 16.52 / 17.41 ms per
+token at context 128 / 2K, ABBA with fresh loads per arm). **gfx1151 defaults to
+eager**: the HIP graph is byte-exact there but not faster (eager 23.54 / 25.82 ms
+vs graph 23.64 / 25.84 ms), so the graph runs only on an explicit
+`HIPFIRE_REPLAY_BACKEND=hip`, and an explicit PM4 request on gfx1151 is refused by
+name and runs the graph. `HIPFIRE_GRAPH=0` / `HIPFIRE_AR_GRAPH=0` force eager on
+every card. Evidence and the oracle commands are in the Inkling-2-Mini row of
+[`VALIDATION.md`](VALIDATION.md).
+
+On **exact gfx1100, exact gfx1151 (strict, no G4) and exact gfx1201 (R9700)** the default one-row step is further replaced by the **owned whole-step program** (M4b):
+frozen decode body collected under an owned-only, call-scoped substitution set into ONE certified railgun
+program (one retained IB, one blocking publication per token) in place of the retained PM4 tape. A token runs it
+only after a G4 admission authority attaches (below), every allocation the
+program names has provenance in the allocation registry (enabled before the load's first model allocation, only
+while the owned default is active and a receipt corpus resolves or can be built on first load), and the codec and bucket are in the
+approved census. Any refusal routes the whole token to the retained PM4 route above before anything is staged,
+sticky per load or bucket and logged once as `[inkling2] owned decode declined (...)`; the Redline recorder
+refuses every owned object, so the PM4 tape and its IB are unchanged. A failure after a possible submit aborts
+the token (decode health `NeedsReset` or `Quarantined`), never a retry. The decision is made by `ArchCaps`
+(exact gfx1100, exact gfx1151 and exact gfx1201) and the single switch
+`HIPFIRE_INKLING2_OWNED_DECODE=0` turns the owned default and its registry off together, leaving the retained PM4
+route (the eager route on gfx1151) with no registry. On exact gfx1201 (R9700) the owned program is **default on** via
+`RedlineParity` (`ExactOrigin` on the origin board), with the first-load self-check veto and the kill switch
+`HIPFIRE_INKLING2_OWNED_DECODE=0`, for the F16 and the Q8_0 KV codec. On exact gfx1151 (Strix Halo) it is **default
+on in strict mode only**: plan `UnreceiptedSystem` (WaitIdle + System at every boundary), no G4 attach, no receipt
+and no device identity, the router PM twin bound, for the F16 and the Q8_0 KV codec. Halo has no PM4 tape, so the
+first token of every bucket runs as a committed frozen eager warm token and every refusal runs the whole token on the
+eager route with the bound PM mix, before anything is staged (`[inkling2] halo owned decode declined (...)`). The
+program's receipt corpus resolves from the lab-named directory, the one beside the installed kernel pack, then the
+per-user `<cache root>/railgun-corpus/inkling2-owned-decode-{f16,q8}-<arch>` (`<arch>` is `gfx1100`, `gfx1151` or `gfx1201`;
+a 3-bit-GU artifact, native qt49 routed gate/up, uses `inkling2-owned-decode-{f16,q8}-gu49-<arch>`, whose gate/up
+node is the certified qt49 one-row twin `moe_grouped_qt49_a8_sym_m1_gu`; the qt44 programs are untouched); with
+none, the first owned attempt
+(after the retained-PM4 warm token has warmed the hot cache) builds the per-user one once with the shipped
+`railgun-jit-corpus from-cache` (the Raon first-load mechanism, `railgun_corpus::provision`) and prepares on the
+same load. A missing tool, refusal, failure or timeout is that load's sticky decline, logged once, and the retained
+PM4 route serves. Evidence
+is in the owned-decode row of [`VALIDATION.md`](VALIDATION.md).
+
+**G4 admission authority.** The owned program attaches under exactly one of three authorities, never by the
+veto: `ExactOrigin` (the pinned signed G4 table authenticates and the live stack equals the stack of the one card
+it was probed on), `RedlineParity` (the same arch, PCI device and PCI revision as a pinned table, without a
+per-board probe: the HIP device, its one ROCr agent and its KFD unique id join; every hazard resource is
+device-local and observed in VRAM; the plan to be served is no weaker, boundary by boundary, than the census of
+what Redline's retained PM4 emits for the same hazard, checked by digest; Redline's retained PM4 is the active
+fallback; and no local veto memo exists), and nothing else. `RedlineParity` is evaluated only after `ExactOrigin`
+refuses and compares neither kernel, driver build, ROCm, firmware, serial, bus nor subsystem; they are recorded
+in the attach diagnostic. The first-load 32-step self-check and the optional `hipfire qualify --g4` sentinel can
+only veto: a clean result admits nothing. Currently pinned parity cells: gfx1201 with the F16 and the Q8 KV codec
+(split and fused route row) and gfx1100 with the F16 and the Q8 KV codec (split route row; the fused route-row
+program on gfx1100 has no pinned digest and is refused); the product default is selected by `ArchCaps` (exact
+gfx1100 and exact gfx1201). A card on which no authority attaches
+declines load-wide to the retained PM4/Redline route, which gives correct output without the owned program.
+
+What is measured on a given card: the pinned tables and the parity census are evidence about the probed card(s)
+and the Redline PM4 streams, not about the user's card; nothing in `RedlineParity` measures that card's silicon.
+What the user's card contributes is the device join, the VRAM observation, the census digest of its served plan,
+and, on request, the sentinel. The self-check compares the admitted plan against the strict plan on that card's
+own logits and state, but it cannot see a failed scalar-cache invalidate (see below). No speedup is claimed for any
+card beyond those measured in [`VALIDATION.md`](VALIDATION.md).
+
+The log names which route was attempted and which served: an attach records its authority
+(`[inkling2] owned G4 attach: authority=ExactOrigin`, or for `RedlineParity` the census, cell and the
+recorded-not-compared stack), the first served owned token is logged as
+`[inkling2] decode backend: owned whole-step railgun program`, and a refusal is logged once as
+`[inkling2] owned decode declined (...)`, after which the actual route is the retained PM4 tape.
+
+
+The registry does not turn weight-slab packing off: the packing override follows the environment latch (and an active plan tape) only, the 96 pointer tables the program seals are standalone exact-size allocations, and admission checks the provenance of every weight parent it reads (registry entry, kind, probed range, a live sealed slab containing the tensor) and re-checks it when an allocation is freed. A failed check routes the whole load to the retained PM4 tape above. Its capacity gate (the `slabcap` row of [`VALIDATION.md`](VALIDATION.md)) requires the same maximum full prompt as the incumbent layout. Nothing in it qualifies gfx1201 or gfx1151.
+
+The owned program is also **self-checked, veto only** (`owned_selfcheck`). After whichever authority attached the G4 plan, and before the program's first token, the first owned-eligible load for a (device unique id, stack hash, program digest) runs 32 decode steps under the admitted plan and under the strict `WaitIdle + System` plan of the same program from the same restored state and compares every step's logits and the mutable state (written K/V rows, conv histories, decode arena, FA2 partials, host cursors, and that no other K/V row changed). A difference declines the whole load to the retained PM4 route (sticky, logged once) and records a `veto` in the local memo under `<hipfire home>/g4-veto/`; the next load declines on the memo alone with no device work. A clean full run records a `clean` note the next load skips the check on; deleting a memo re-runs the check. The check cannot admit anything, a `clean` note overrides no refusal, and `HIPFIRE_INKLING2_OWNED_DECODE=0` bypasses it with the rest of the route. It runs on the first token of each program (bucket) a load reaches that has no memo, so one load can pay it for more than one bucket.
+
+The self-check cannot see a failed scalar-cache (K$) invalidate: the strict `WaitIdle + System` plan carries the same GCR bit 7 (the scalar-cache invalidate) as the admitted plan's acquires, so on a part where that bit does not invalidate both plans read the same stale scalar data and agree. That class is covered statically, by the pinned-boundary-bytes condition (the admitted plan's boundary dwords are the pinned ones), and the sentinel's `raw_smem` row (`hipfire qualify --g4`) is the only on-card falsifier of it. An agreeing check is therefore not evidence about K$.
+
+An attached DSpark drafter (the explicit `--spec mtp` / `--spec dspark` route; the
+only drafter the arch-24 carrier admits) keeps that default through a **tapped
+one-row retained tape**, a separate identity of the same frozen C1 body
+(`DecodeRecipe::taps`, route-identity suffix `;taps=1`, the load's tap row in the
+layout fingerprint; four extra bank-copy launches record the streams entering
+visits 5 / 23 / 41 and the final normalized hidden into a fixed row, copied to the
+caller's tap buffer outside the tape). The tapped tape has its own eager warm token,
+census and recording, never replaces plain AR's tape (a key change releases the held
+one), and plain AR with no drafter records the same tape and runs the same launches
+as before. The typed fact is `Inkling2Retained { plain_ar, tapped_dspark }`
+(`retained_facts`: the plain row plus `retained_tapped_qualified`, exact gfx1201 or
+gfx1100 and the single switch `PM4_TAPPED_DEFAULT_ON`), read by
+`inkling2_redline_default` in place of the old no-drafter rule; every other drafter
+kind is refused. gfx1151 never qualifies: its tapped rows run the stock eager tapped
+decode.
+
+The same load's PM4 slot also carries an opt-in **fixed-eight window tape** for the
+DFlash 2 verify window (`window_replay`, entered only through
+`enable_window_tape`; never a default). The slot has one exclusive active owner,
+the one-row C1 tape or a window tape, and hands over by proving the queue idle,
+shutting the prepared route down and re-arming the controller (never
+`leave_pm4`); `DecodePm4::active_key` stays C1-only. A window tape is keyed by the
+full-equality `WindowKey` (load generation, layout epoch, device and queue owner,
+schedule, capacity, recipe, rows, sites, end bucket, tap flag; `layout_epoch`
+carries the arena layout fingerprint). The first window of a key is an eager warm
+window that fixes the body-only launch census; two recordings at distinct
+increasing positions must compare equal (symbol, owning code object, grid, block,
+LDS, padded kernarg bytes) with zero position bindings before the calibrated
+prepare; later windows are one checked retired submit with no HIP body launch.
+Every warm and record window is a real window. A recording that does not qualify
+only declines the tape after a successful body (sticky per recipe and load
+generation). A failure once the stage began is never retried: proven retirement is
+`NeedsReset` after the caller's rollback, unproven retirement is `Quarantined`
+with no GPU rollback. The dispatch ledger (`HIPFIRE_REDLINE_LEDGER`) is the
+independent witness of node count and order in
+`tests/window_replay_hw.rs`.
 
 Since 0.5.0 the MQ4R, MQ4RS and DS4 MQ2R SKUs are the file's identity, never its
 extension (`crates/hipfire-runtime/src/route_sku.rs`). The daemon resolves the
@@ -179,6 +298,22 @@ Redline. An **unregistered, unstamped `.mq4r` file no longer gets the automatic
 route**: select `replay.backend = "redline"` explicitly or re-quantize it. A
 file whose `hipfire_route_sku` is not a known SKU, or a DeepSeek V4 file with
 MFP4G32E8SOA tensors that are not the exact MQ2R recipe, is refused at load.
+
+The drafter a load attached enters admission typed, as
+`AttachedDraft::{None, Dflash, NativeMtp, Other}` (from the loaded
+speculator's name), never as a yes/no: the two Qwen3.5-dense predicates admit
+`None` and `Dflash` (see "AR forwards of a load with a DFlash drafter" below;
+on gfx1100 a DFlash drafter is admitted for every qualified format, MQ3G256V2
+included; on gfx1201 for symmetric MQ4G256V2 only, there is no gfx1201 DFlash +
+MQ3G256V2 receipt), every other predicate admits `None` only, and the MQ4R SKU predicate does not
+read the drafter. A DFlash load that stages the continuous-batching
+speculative lanes (`continuous_batch_size > 1` with `serve_vmm_batch.spec`) is
+`Other`: the gfx1201 save-free DeltaNet verify of those lanes refuses under an
+enabled retained controller and exchanges the owners a tape would bake, so that
+load keeps the HIP route. The daemon logs `[redline] DFlash continuous-batching
+lanes requested: the retained default is withheld for this load` only when the
+final admission result is false (for example, not on a load an MQ4R SKU rule
+admits regardless of the drafter).
 
 Exclusions applied by `retained_redline_default` before any predicate matches
 (`crates/hipfire-runtime/src/config.rs`): expert-parallel loads (`ep` > 1)
@@ -223,11 +358,16 @@ admission requirements for any later promotion claim.
 
 ```text
 exact GPU arch is gfx1201
-AND model_arch is qwen3_5 (dense, arch_id 5), any weight format
+AND model_arch is qwen3_5 (dense, arch_id 5)
+AND the attached drafter is none (any weight format)
+    or DFlash (the file's DenseWeights is symmetric MQ4G256V2 only,
+    dflash_pm4_weights_qualified)
 AND pipeline parallelism == 1
 AND tensor parallelism == 1
-AND no drafter is installed
 ```
+
+DFlash-attached PM4 is admitted only for symmetric MQ4V2 trunks, the measured
+`qwen3.8:27b` default, on gfx1100 and gfx1201.
 
 Plain-AR decode then runs as one retained PM4-IB submission per token (the
 first eligible forward records as ordinary HIP, then the tape is prepared).
@@ -253,6 +393,45 @@ read true for the whole prefill. The MoE prefill gates (symmetric IU4 experts,
 combine zinit, sealed retained admission) therefore evaluate exactly as on a
 fresh load; the next plain-AR `forward_scratch` re-arms eligibility.
 
+##### AR forwards of a load with a DFlash drafter
+
+Since 0.5.0 a Qwen3.5-dense load with a DFlash drafter keeps this route
+(`drafter=dflash` in the `[redline] enabling fail-closed retained default`
+line). Every eligible single-token AR forward of the load, plain-AR requests
+and spec-retired tokens alike, runs the same staged variant of
+`forward_scratch`:
+
+- `ArHiddenStaging` (`crates/hipfire-arch-qwen35/src/speculative.rs`), owned by
+  `Qwen35Scratch`, holds one stable F32 row per draft extraction layer. It is
+  installed once, when the DFlash sidecar is resolved at load
+  (`dflash_spec::with_ar_hidden_staging`), and never replaced, so the variant
+  does not flip while the drafter's lane state is attached, vacant or
+  restored.
+- Inside the forward each extraction layer's row goes to its staging row at
+  offset zero through the one recording-aware staging write
+  (`write_staging_rows`: a typed `copy_f32_buffer` launch while recording, an
+  async memcpy under a HipGraph capture, a D2D copy eagerly), so the tape and
+  the AR HipGraph contain the copies and bake no ring head.
+- Outside the tape, after the forward returns (the PM4 replay has completed
+  and been checked; a HipGraph launch is stream-synchronized first),
+  `DflashSpeculator::ar_step` commits the rows to its hidden ring, advances the
+  head once, scatters them into the draft's interleaved hidden and appends the
+  hidden log, so a later request on the prompt cache drafts from a whole
+  context. A plain-AR request ignores the staged rows.
+- The AR HipGraph binding (`ar_graph_binding`) and the retained tape include
+  the variant: a recording latches its identity (extraction layers, row width,
+  row bases) as a route identity, and a prepared route whose latched identity
+  differs from the live variant is poisoned before any retained submit and the
+  forward runs on HIP.
+- Every non-AR target operation of the DFlash speculator (prompt seed and
+  reseed, verify, GDN replay, hidden scatter, terminal repair, rewind) and the
+  per-token prefill fallback row clears the plain-AR eligibility before its
+  first launch, so `retained_body_active()` is false through that work.
+
+Retirement policy and verify defaults are unchanged. The kill switch is the
+ordinary one: `HIPFIRE_REPLAY_BACKEND=hip` keeps the whole load on the HIP
+route (the staged variant then runs as the AR HipGraph or eagerly).
+
 Opt-out: `replay.backend = "hip"` (or `HIPFIRE_REPLAY_BACKEND=hip`, or the
 wizard's built-in `hip` profile) restores the HIP AR graph for the process. A
 failed tape preparation or PM4 replay falls back closed to the HIP graph.
@@ -266,36 +445,86 @@ the 0.4.1 qualification run 80 of H2's 898 boundary waits were elided by the
 `ROC_GLOBAL_CU_MASK` does not constrain the
 Redline PM4 queue.
 
-#### gfx1100 Qwen3.5 dense `.mq3-xt` plain-AR runtime default
+#### gfx1100 Qwen3.5 dense plain-AR runtime default (qualified weight formats)
 
 `retained_redline_default` — source: `crates/hipfire-runtime/src/config.rs`.
 
 ```text
 exact GPU arch is gfx1100
 AND model_arch is qwen3_5 (dense, arch_id 5)
-AND model extension is .mq3-xt, case-insensitive
+AND the file's DenseWeights is in gfx1100_dense_weights_qualified:
+      MQ3G256V2 (qt49), symmetric or asymmetric
+      MQ4G256V2 (qt44), symmetric
+      (the same set with a DFlash drafter; receipt below)
 AND pipeline parallelism == 1
 AND tensor parallelism == 1
-AND no drafter is installed
+AND expert parallelism == 1
+AND the attached drafter is none or DFlash (AttachedDraft::None | Dflash)
+AND no CPU-executed partial offload
 ```
 
-The `.mq3-xt` decode tape contains `gemv_mq3g256v2_residual`, which has a
+`DenseWeights` (`crates/hipfire-runtime/src/route_sku.rs`) is a property of the
+bytes: the one quant type of every trunk projection (`*.layers.<n>.*proj*.weight`)
+and the separate `lm_head`, plus the `mq3v2.symmetric` / `mq4v2.symmetric` marker.
+The daemon reads it with the route SKU from one open (`identify_path`). A copy,
+hard link or rename of a file takes the same route; mixed-format trunks and every
+other format keep the HIP graph. Until 0.5.0 this rule selected `.mq3-xt` by file
+extension, the last name-selected route.
+
+The MQ3G256V2 decode tape contains `gemv_mq3g256v2_residual`, which has a
 16-byte private segment per lane, so the route needs the GFX10/GFX11 PM4
-scratch rings (`HIPFIRE_PMSCRATCH_PM4_SCRATCH`, default on; at `=0` the prepare
-refuses and the load falls back closed to the HIP graph). Each lane's ring is also
+scratch rings, which the prepare always builds (there is no opt-out). Each lane's ring is also
 published in its queue's `amd_queue_t` scratch fields (`QueueSet::bind_scratch`):
 the command processor reloads the scratch registers from there when KFD maps the
-queue again after an eviction, and a queue without them stalls (HIPF-347). Receipts (xtx, qwen3.8-27b
-`.mq3-xt`, served daemon `generate`, driver `tools/redline/serve_identity_ab.py`
-which acks `commit_ready` as `serve` does): greedy token ids identical between
-the retained route (default selection and explicit `redline`), the HIP graph and
-the ring kill switch on story / code / 4,519-token prompts x 512 tokens, with a
-`HIPFIRE_REPLAY_ROUTE_PROOF ... replays=511..512` marker on every retained
-request and the fallback message on the kill-switch arm (fabric j4449, j4456);
-served decode 62.5 vs 53.4 tok/s at ctx ~30 and 58.7 vs 50.6 at ctx ~4.5K
-(x1.17 / x1.16, ABBAABBA fresh daemons, j4456). Opt-out and limits are those of
-the gfx1201 Qwen3.5 section; no other gfx1100 format or family is admitted
-without its own identity and timing receipts.
+queue again after an eviction, and a queue without them stalls (HIPF-347). The
+MQ4G256V2 tape has no scratch kernel.
+
+Receipts per format (xtx, qwen3.8-27b, served daemon `generate`, driver
+`tools/redline/serve_identity_ab.py`, which acks `commit_ready` as `serve` does and reads daemon stdout as raw bytes with its own line
+buffer (no lost messages). Pass `--route-sku <sku>` (e.g. `mq4rs`) to forward `route_sku` in the load
+request as the CLI does; on an unregistered model path without it the default arm never selects
+SKU-keyed routes;
+greedy token ids identical between the retained route and the HIP graph on
+story / code / 4,519-token / repeated-story prompts x 512 tokens, with a
+`HIPFIRE_REPLAY_ROUTE_PROOF ... replays=511..512` marker on every retained request):
+
+| Format | File | Identity | Served decode, retained vs HIP graph |
+|---|---|---|---|
+| MQ3G256V2 asymmetric | `.mq3-xt` | j4449, j4456 (+ ring kill switch) | 62.5 vs 53.4 tok/s at ctx ~30, 58.7 vs 50.6 at ctx ~4.5K (x1.17 / x1.16, j4456) |
+| MQ3G256V2 symmetric (+ AWQ sidecars: the tape runs `fused_rmsnorm_mq_rotate_awq_g12dec` / `rotate_x_mq_awq` / `fused_silu_mul_mq_rotate_awq`) | `.mq3-xts`, sha256 `68d5e6b9…bfe7` | j5269 (+ ring kill switch; the 4,519-token prompt takes the gfx1100 W3A4 prefill) | tg128@ctx128 60.9 vs 54.3 tok/s, x1.121 [1.116, 1.122] (4 fresh daemons per arm, j5270) |
+| MQ4G256V2 symmetric (+ AWQ sidecars) | `.mq4-xts`, sha256 `3e38ccba…f8ae` | j5271, j5273 | 53.7 vs 50.5 tok/s at ctx ~30 (x1.063 [1.059, 1.066]), 50.95 vs 48.1 at ctx ~4.5K (x1.059 [1.056, 1.063]), 4 fresh daemons per arm, j5271; product default tg128@ctx128 54.1 vs 50.9 (x1.062 [1.061, 1.063], 4 fresh daemons per arm, j5273) |
+
+Default selection by format (fabric j5273, no backend env): the daemon logged
+`enabling fail-closed retained default`, replayed every request and matched the
+HIP graph's ids for `.mq3-xts`, `.mq4-xts` and the `.mq3-xt` bytes loaded under
+the name `renamed-mq3xt.bin` (same ids as the `.mq3-xt` receipts above).
+
+DFlash + MQ3G256V2 (xtx, 2026-11-17; `qwen3.8-27b.mq3-xt` and `.mq3-xts`,
+each with `qwen38-27b-dflash-mq3.hfq`; fabric j5366-j5401, all
+`confounded=false`):
+
+- Identity, 3 fresh daemons per arm, 4 prompts x 512 tokens: forced-retired
+  (`HIPFIRE_SPEC_RETIRE=100`) on PM4 matches forced-retired on the HIP graph on every
+  prompt and process. The PM4 arm records the tape once per process, with no refresh
+  failure, and replays every retired AR token after the recording one
+  (`replays=` 491/416/395/496 for `.mq3-xt`). Against `--spec off`, one prompt per file
+  differs in both retired arms, PM4 and HIP alike. On `.mq3-xt` prose the AR tail after
+  the speculative windows diverges; on `.mq3-xts` code the speculative route stops early
+  on a stop sequence, with an equal prefix. Neither depends on the AR executor.
+- State parity (in-process harness, Q8 KV, 48 AR steps + 16 one-token forced
+  advances, code and prose): PM4 vs HIP 0 / 5,940 surface digests on both files;
+  the sabotage control (one dropped ring-head advance) is caught with 25
+  mismatches.
+- Timing, 4 fresh loads per arm: the forced-retired request runs x1.096
+  [1.096, 1.099] (`.mq3-xt`, 53.8 vs 49.1 tok/s) and x1.096 [1.094, 1.098]
+  (`.mq3-xts`, 54.85 vs 50.05) faster than on the HIP graph. Plain AR on the drafter load is
+  0.997-0.999x `--spec off` at tg128 ctx 128 and 8192 (lower CI ≥ 0.995). The
+  `27b-dflash-code` lane row does not retire and is unchanged (x0.999 / x1.000
+  warm decode).
+
+Opt-out and limits are those of the gfx1201 Qwen3.5 section. A format joins the
+qualified set only with its own identity and timing receipts (asymmetric
+MQ4G256V2 has none yet).
 
 #### gfx1201 Qwen4 (Flash-Next) plain-AR runtime default
 
@@ -324,8 +553,17 @@ weights as `Weights` so they are digested rather than snapshotted. Reproduce
 with the commands above to regenerate evidence. This guide states no Qwen4
 decode speedup; any PM4-versus-HIP delta needs its own matched measurement (§8).
 
-Opt-out and fail-closed behavior are as for Qwen3.5 above. gfx1151 Flash-Next
-`.mq4` and every other arch stay on the HIP graph unless the file is the MQ4R SKU.
+Opt-out and fail-closed behavior are as for Qwen3.5 above. Qwen4 plain AR
+(single GPU, no drafter) takes the retained PM4 default on the RDNA3.5 APUs:
+gfx1151 (`2d3444197`, matched A/B in HIPF-270), and gfx1150 and gfx1152, which
+have no hardware run. On gfx1151, a load with the native MTP head attached also
+takes the one-row decode tape (`190477ded`); gfx1150 and gfx1152 keep the HIP
+route with MTP attached. Qwen4 on gfx1100 stays on the HIP graph, the MQ4R SKU
+included (HIPF-254), and refuses a forced route before it records: decode parity
+vs HIP is validated on exact gfx1151 only (HIPF-663). A forced route needs
+`HIPFIRE_REPLAY_BACKEND=redline` and `HIPFIRE_REPLAY_TRANSPORT=pm4`; the backend
+alone selects linear AQL, which refuses the Qwen4 tape, so decode runs on HIP.
+Every other arch except gfx1201 stays on the HIP graph, the MQ4R SKU included.
 
 #### LFM registry evidence (not a runtime default)
 
@@ -458,6 +696,37 @@ campaign must state its promotion rule in advance.
 Never describe a replay-execution error as “the same token retried through HIP.”
 That behavior does not exist.
 
+### Bounded replay wait and KFD eviction
+
+The retained-PM4 replay wait (`SingleQueuePm4Ib::wait_replay_checked`, behind
+`replay_and_wait_checked` and the railgun lowering) has a 5 s base deadline
+(`redline_rocr::DEFAULT_WAIT_TIMEOUT`; it is a compile-time constant, and
+`HIPFIRE_REDLINE_QUEUE_TIMEOUT` is only the tag of the diagnostic line printed
+when it expires, not an environment override). KFD evicts all of a process's
+queues while it migrates or compacts host pages the runtime registered with the
+GPU (kcompactd bursts on userptr BOs); a replay in flight stalls for the whole
+eviction while HIP's unbounded wait just waits. Measured episodes reach 2.2 s,
+and one gfx1201 lane flake hit the 5 s bound this way.
+
+The wait is therefore eviction-aware (`redline_rocr::eviction`). Nothing changes
+on the normal path: no sysfs file is read until a wait has already run 250 ms
+(27 decode steps). Then the process's
+`/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms` (summed over GPUs) is sampled
+as a baseline, and sampled again each time a deadline expires. If it rose, the
+deadline is extended by one base window and
+`HIPFIRE_REDLINE_EVICT_WAIT_EXTENDED evicted_ms_delta=… extension_ms=…
+deadline_ms=… ceiling_ms=…` is printed once per extension; the total never
+exceeds `EVICTION_WAIT_CEILING` (60 s, 27x the longest observed episode; a
+process that is evicted without end still fails in a minute with the usual
+`HIPFIRE_REDLINE_QUEUE_TIMEOUT` and quiescence teardown). A flat counter, an
+unreadable counter or a host without the KFD sysfs files (non-Linux, no
+`/sys/class/kfd`) fails at exactly 5 s as before. A queue fault still ends the
+wait immediately. Setting `HSA_USERPTR_FOR_PAGED_MEM=0` avoids the evictions
+altogether (`hip-bridge/src/ffi.rs`); this wait only keeps an eviction that does
+happen from becoming a failed turn. Only `wait_replay_checked` is eviction-aware;
+the AQL recorded-graph waits and the multi-queue phased PM4 wait keep their
+fixed bounds.
+
 ## 4. Retained tape, ABI, lifetime, and dynamic-state contract
 
 A retained route is valid only when all of the following hold.
@@ -478,9 +747,8 @@ A retained route is valid only when all of the following hold.
   constant `COMPUTE_TMPRING_SIZE` plan sized for the largest private segment of
   the tape and one device-memory ring per queue lane
   (`crates/redline-rocr/src/pm4_gfx10_scratch.rs`; primary sources cited there).
-  `HIPFIRE_PMSCRATCH_PM4_SCRATCH=0` removes the rings, and a private-segment
-  kernel then blocks installation again. Dynamic-callstack kernels and gfx12
-  scratch remain unsupported.
+  The rings are always built, so a private-segment kernel no longer blocks
+  installation. Dynamic-callstack kernels and gfx12 scratch remain unsupported.
 - Artifact path, artifact digest, symbol, loader kernarg size/alignment, padded
   blob, grid, block, and shared memory are one identity contract. A stable
   kernel-name hash alone is insufficient.
@@ -966,8 +1234,8 @@ No `arch_id` gate, apart from the exclusions listed in §3 (expert-parallel
 loads, Muse Glimmer, Gemma 4, and Qwen3.5 under CPU-executed partial offload).
 `gfx1200` and every other arch remain explicit opt-in.
 Separately, Qwen3.5 dense (`arch_id=5`) and Qwen4 (`arch_id=16`, Flash-Next)
-plain-AR decode (any weight format, no drafter) on exact gfx1201 defaults to
-retained PM4 (§3).
+plain-AR decode (any weight format, no drafter; with a DFlash drafter on Qwen3.5
+dense, symmetric MQ4G256V2 only) on exact gfx1201 defaults to retained PM4 (§3).
 Explicit backend selection (including the config wizard / profile backend)
 can request broader implemented paths or disable the automatic default.
 Explicit transport changes only the transport. Runtime default ≠ Section 7
@@ -1145,6 +1413,27 @@ positive `lifecycle_route_proof` and `route_proof`; and the HIP arm must show
 zero retained rows. A faster row from a failed or relaxed campaign remains
 screening evidence.
 
+### 11.6 Qwen3.6 35B-A3B MQ4RS on gfx1100: retained PM4 decode default
+
+`retained_redline_default` admits the symmetric-expert A3B SKU (`qwen3_5_moe`,
+`RouteSku::Mq4rs`) on exact gfx1100 as well as gfx1201
+(`A3B_MQ4RS_RETAINED_ARCHES`), on the same terms: `pp=tp=1`, `ep=1`, no
+drafter, no Qwen3.5-family CPU offload. gfx1151 is not admitted (no receipts)
+and keeps the HIP graph. Before 0.5.0 gfx1100 could not load the file at all
+(the symmetric IU4 prefill admission came first), so this was a missing
+qualification, not a rejected one.
+
+| Field | Evidence (2026-11-16, 7900 XTX, hipx) |
+|---|---|
+| Fixture | `qwen3.6:35b-a3b-mq4rs` = `qwen3.6-35b-a3b-d53.mq4rs`, sha256 `8806a742…1894`; route SKU from the registry card; Q8 KV; plain AR, `--spec off` |
+| Candidate | gfx1100 binary archive of the admission commit; no replay env in the default arm, `HIPFIRE_REPLAY_BACKEND=hip` in the control arm |
+| Route | Default load logs `[redline] enabling fail-closed retained default on gfx1100 (model_arch=qwen3_5_moe, drafter=off, transport=pm4)`; tape `launches=683 typed=563 untyped=120`; no kernel has a private segment, so no scratch ring is needed |
+| Greedy identity | `tools/redline/serve_identity_ab.py ident`, arms default vs `hip`, 4 prompts × 512 tokens (29 / 30 / 4,519 / 29 prompt tokens): token ids identical on every prompt (`a2a70f33dd28adf8`, `56c7f4eb660a460f`, `15853b9d5fbb4b17`, `a2a70f33dd28adf8`); default arm `HIPFIRE_REPLAY_ROUTE_PROOF transport=pm4 replays=511/512/512/512`; no fallback, no queue timeout |
+| Decode A/B | `hipfire bench --spec off`, 4 fresh loads per arm, arm order alternating; two-level bootstrap (loads, then runs), 10,000 resamples. Default/HIP: tg128 @ ctx 128 **212.10 vs 160.77 tok/s, 1.319× [1.315, 1.324]**; @ 8,192 **199.94 vs 153.79, 1.300× [1.295, 1.303]**; @ 32,768 **147.55 vs 120.59, 1.224× [1.219, 1.226]**; served 511-token prompt **207.15 vs 158.10, 1.310× [1.307, 1.321]**; served 5,909-token prompt **200.50 vs 153.80, 1.304× [1.300, 1.306]**. TTFT unchanged (0.999× / 1.011×) |
+| Soak | 30-minute served soak on the default (one daemon, one load; 663 back-to-back greedy 512-token requests cycling the story / code / 4,519-token prompts; 1,802 s): no hang, no error, no fallback, no queue timeout; every request 511–512 PM4 replays; each prompt's ids stayed identical to the identity run across all 221 repeats; decode tok/s first vs last 5 minutes 225.7 / 225.6 (story), 225.6 / 225.6 (code), 205.2 / 205.1 (long), full range 223.5–225.9 / 204.8–205.5. The decoded text was read: coherent story, a Rust CSV parser, and the note log continued with the correct entry/section arithmetic |
+| Halo guard | Same candidate on gfx1151: the load resolves `route sku: mq4rs` and logs no retained-default line and no route-proof marker (HIP graph), plus the config unit test `a3b_mq4rs_stays_on_hip_on_gfx1151` |
+| Opt out | `replay.backend = "hip"` / `HIPFIRE_REPLAY_BACKEND=hip` |
+
 ## 12. Copyable new-route checklist
 
 ### Admission and boundary
@@ -1204,7 +1493,7 @@ Prefer paths and symbols over line numbers.
 
 | Concern | Stable source path and symbols |
 |---|---|
-| Automatic product predicates | `crates/hipfire-runtime/src/config.rs` — `retained_redline_default`: `mq4r_redline_default` (MQ4R SKU + exact `gfx1100`/`gfx1151`/`gfx1201` + `pp=tp=1`; model-family agnostic except the Muse Glimmer and Gemma 4 withholds), Qwen3.5 dense (`qwen3_5`) and Qwen4 (`qwen4`) on exact gfx1201 with `pp=tp=1` and no drafter, Qwen3.5 dense `.mq3-xt` on exact gfx1100 with `pp=tp=1` and no drafter, the A3B MQ4RS SKU on exact gfx1201 with `pp=tp=1` and no drafter, and DeepSeek4 MQ2R on gfx1151 AR (SKU identity: `crates/hipfire-runtime/src/route_sku.rs`). Expert-parallel loads (`ep` > 1) and Qwen3.5 under CPU-executed partial offload are never admitted. Existing LFM `.mq4` sealed evidence has no automatic selector. |
+| Automatic product predicates | `crates/hipfire-runtime/src/config.rs` — `retained_redline_default` (the drafter typed as `AttachedDraft`): `mq4r_redline_default` (MQ4R SKU + exact `gfx1100`/`gfx1151`/`gfx1201` + `pp=tp=1`; model-family agnostic except the Muse Glimmer and Gemma 4 withholds), Qwen3.5 dense (`qwen3_5`) on exact gfx1201 with `pp=tp=1` and no drafter, or a DFlash drafter with symmetric MQ4G256V2 only (`dflash_pm4_weights_qualified`), Qwen4 (`qwen4`) on exact gfx1201 or exact gfx1151 with `pp=tp=1` and no drafter or the native MTP head, and on gfx1150/gfx1152 (`QWEN4_RETAINED_ARCHES`) with `pp=tp=1` and no drafter (never on gfx1100, the MQ4R SKU included), Qwen3.5 dense on exact gfx1100 with a qualified decode weight format (`gfx1100_dense_weights_qualified`: MQ3G256V2, symmetric MQ4G256V2), `pp=tp=1` and no drafter or a DFlash drafter, the A3B MQ4RS SKU on exact gfx1100 or gfx1201 (`A3B_MQ4RS_RETAINED_ARCHES`; gfx1151 stays on HIP) with `pp=tp=1` and no drafter, and DeepSeek4 MQ2R on gfx1151 AR (SKU and dense-weights identity: `crates/hipfire-runtime/src/route_sku.rs`, `identify_path`). Expert-parallel loads (`ep` > 1) and Qwen3.5 under CPU-executed partial offload are never admitted. Existing LFM `.mq4` sealed evidence has no automatic selector. |
 | Model-load application and diagnostic handlers | `crates/hipfire-daemon/src/main.rs` — load-time `configure_model_default`; `redline_capture`; `redline_shadow_aql`; `redline_shadow_pm4` |
 | Qwen model boundary and route | `crates/hipfire-arch-qwen35/src/qwen35.rs` — `forward_scratch`; `prepare_scratch_inputs`; `set_forward_eligible`; `should_route_aql`; `should_route_pm4`; `finish_capture`; `prepare_*` |
 | LFM decode path and registry evidence | `crates/hipfire-arch-lfm2moe/src/forward.rs` — `decode_step`; `decode_step_with_graph`. Sealed LFM retained-PM4 evidence/admission: [`admissions.yml`](admissions.yml) row `lfm25-350m-mq4-gfx1201-retained-pm4-plain-ar` (no current runtime selector). |

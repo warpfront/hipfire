@@ -264,7 +264,7 @@ fn quantize_mq3g256v2_selected(
     }
 }
 
-fn awq_sidecar_name(weight_name: &str) -> String {
+pub(crate) fn awq_sidecar_name(weight_name: &str) -> String {
     match weight_name.strip_suffix(".weight") {
         Some(stem) => format!("{stem}.awq_scale.weight"),
         None => format!("{weight_name}.awq_scale.weight"),
@@ -274,7 +274,17 @@ fn awq_sidecar_name(weight_name: &str) -> String {
 fn validate_mq4v2_xt_source(
     source: &RuntimeHfqFile,
     by_name: &HashMap<&str, &HfqTensorInfo>,
+    xts_layout: &crate::inkling2_xts::Layout,
 ) -> Result<(), String> {
+    // Inkling-2-Mini (arch 24) XTS: its own type map (qt44 embed/unembed without
+    // sidecars, F16 routers, padded down); the Qwen checks below stay untouched.
+    if source.arch_id == crate::inkling2_xts::ARCH_ID {
+        return crate::inkling2_xts::validate_template(
+            xts_layout,
+            &source.metadata_json,
+            source.tensors(),
+        );
+    }
     let metadata: serde_json::Value = serde_json::from_str(&source.metadata_json)
         .map_err(|error| format!("input HFQ metadata is invalid JSON: {error}"))?;
     if metadata
@@ -354,9 +364,8 @@ fn validate_mq4v2_xt_source(
     Ok(())
 }
 
-fn same_hfq_manifest(left: &RuntimeHfqFile, right: &RuntimeHfqFile) -> bool {
+fn same_hfq_tensor_index(left: &RuntimeHfqFile, right: &RuntimeHfqFile) -> bool {
     left.arch_id == right.arch_id
-        && left.metadata_json == right.metadata_json
         && left.tensors().len() == right.tensors().len()
         && left
             .tensors()
@@ -372,10 +381,28 @@ fn same_hfq_manifest(left: &RuntimeHfqFile, right: &RuntimeHfqFile) -> bool {
             })
 }
 
+fn same_hfq_manifest(left: &RuntimeHfqFile, right: &RuntimeHfqFile) -> bool {
+    left.metadata_json == right.metadata_json && same_hfq_tensor_index(left, right)
+}
+
 pub(crate) fn export_mq4v2_final_codes(
     input: &Path,
     records_path: &Path,
     output: &Path,
+) -> Result<(usize, String), String> {
+    export_mq4v2_final_codes_with(
+        input,
+        records_path,
+        output,
+        &crate::inkling2_xts::Layout::mini(),
+    )
+}
+
+pub(crate) fn export_mq4v2_final_codes_with(
+    input: &Path,
+    records_path: &Path,
+    output: &Path,
+    xts_layout: &crate::inkling2_xts::Layout,
 ) -> Result<(usize, String), String> {
     if !input.is_file() {
         return Err(format!(
@@ -402,15 +429,46 @@ pub(crate) fn export_mq4v2_final_codes(
         .iter()
         .map(|tensor| (tensor.name.as_str(), tensor))
         .collect();
-    validate_mq4v2_xt_source(&source, &by_name)?;
+    validate_mq4v2_xt_source(&source, &by_name, xts_layout)?;
+    let xts = source.arch_id == crate::inkling2_xts::ARCH_ID;
 
-    let records = load_mq4v2_final_code_records(records_path, &source_sha)?;
+    let records = if xts {
+        load_mq4v2_symmetric_final_code_records(records_path, &source_sha)?
+    } else {
+        load_mq4v2_final_code_records(records_path, &source_sha)?
+    };
     let selected_by_name: HashMap<&str, usize> = records
         .iter()
         .enumerate()
         .map(|(index, mapped)| (mapped.as_record().name, index))
         .collect();
     let mut selected_groups: HashMap<String, Vec<u8>> = HashMap::new();
+    let group_of = |name: &str| -> Option<String> {
+        if xts {
+            crate::inkling2_xts::shared_scale_group(name)
+        } else {
+            mq4v2_shared_scale_group(name)
+        }
+    };
+    if xts {
+        // Exactly the calibrated tensors: refuse missing/extra records, then the
+        // symmetric-grid and padded-tail contracts per record.
+        crate::inkling2_xts::check_record_set(
+            xts_layout,
+            records.iter().map(|mapped| mapped.as_record().name),
+        )?;
+        for mapped in &records {
+            let record = mapped.as_record();
+            crate::inkling2_xts::check_record(
+                xts_layout,
+                record.name,
+                record.m,
+                record.k,
+                record.s_f16,
+                record.d_z_f16,
+            )?;
+        }
+    }
 
     for mapped in &records {
         let record = mapped.as_record();
@@ -466,7 +524,7 @@ pub(crate) fn export_mq4v2_final_codes(
                 record.name
             ));
         }
-        if let Some(group) = mq4v2_shared_scale_group(record.name) {
+        if let Some(group) = group_of(record.name) {
             match selected_groups.get(&group) {
                 Some(scales) if scales.as_slice() != record.s_f16 => {
                     return Err(format!(
@@ -487,7 +545,7 @@ pub(crate) fn export_mq4v2_final_codes(
     for (group, expected_scales) in &selected_groups {
         for tensor in source.tensors().iter().filter(|tensor| {
             tensor.quant_type == MQ4V2_FINAL_CODE_QTYPE
-                && mq4v2_shared_scale_group(&tensor.name).as_deref() == Some(group.as_str())
+                && group_of(&tensor.name).as_deref() == Some(group.as_str())
         }) {
             let effective_scales = if let Some(index) = selected_by_name.get(tensor.name.as_str()) {
                 records[*index].as_record().s_f16
@@ -511,6 +569,23 @@ pub(crate) fn export_mq4v2_final_codes(
             }
         }
     }
+    // Arch 24: the manifest advances to the H2 artifact (record-set hash); the
+    // longer metadata is absorbed by the 4096-aligned slack before the data section.
+    let xts_metadata = if xts {
+        let record_files: Vec<(String, PathBuf)> = records
+            .iter()
+            .map(|mapped| (mapped.as_record().name.to_string(), mapped.path.clone()))
+            .collect();
+        let record_set_sha = crate::inkling2_xts::record_set_sha256(&record_files)?;
+        Some(crate::inkling2_xts::import_metadata(
+            &source.metadata_json,
+            &source_sha,
+            &record_set_sha,
+            records.len(),
+        )?)
+    } else {
+        None
+    };
 
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     if !parent.is_dir() {
@@ -547,9 +622,17 @@ pub(crate) fn export_mq4v2_final_codes(
             .map_err(|error| format!("open temporary HFQ {}: {error}", temporary.display()))?;
         for mapped in &records {
             let record = mapped.as_record();
-            let packed =
+            let packed = if xts {
+                crate::inkling2_xts::pack_final_codes(
+                    record.m,
+                    record.k,
+                    record.d_z_f16,
+                    record.codes_u8,
+                )
+            } else {
                 pack_mq4g256v2_from_f16_grid(record.m, record.k, record.d_z_f16, record.codes_u8)
-                    .map_err(|error| format!("{}: {error}", record.name))?;
+            }
+            .map_err(|error| format!("{}: {error}", record.name))?;
             let tensor = by_name[record.name];
             if packed.len() != tensor.data_size {
                 return Err(format!(
@@ -569,13 +652,22 @@ pub(crate) fn export_mq4v2_final_codes(
                 .and_then(|_| file.write_all(record.s_f16))
                 .map_err(|error| format!("write AWQ scales for {}: {error}", record.name))?;
         }
+        if let Some(metadata) = &xts_metadata {
+            crate::inkling2_xts::rewrite_front_matter(&mut file, &source, metadata)?;
+        }
         file.sync_all()
             .map_err(|error| format!("sync temporary HFQ {}: {error}", temporary.display()))?;
         drop(file);
 
         let rewritten = RuntimeHfqFile::open_with_reap_plan(&temporary, None)
             .map_err(|error| format!("reopen temporary HFQ {}: {error}", temporary.display()))?;
-        if !same_hfq_manifest(&source, &rewritten) {
+        let unchanged = match &xts_metadata {
+            Some(metadata) => {
+                &rewritten.metadata_json == metadata && same_hfq_tensor_index(&source, &rewritten)
+            }
+            None => same_hfq_manifest(&source, &rewritten),
+        };
+        if !unchanged {
             return Err(
                 "final-code export changed the XT tensor type map, index, metadata, or offsets"
                     .to_string(),
@@ -999,6 +1091,8 @@ pub(crate) fn route_for(args: &QuantizeArgs) -> crate::cli::Route {
         || args.mq2v2_final_codes.is_some()
     {
         Route::FinalCodes
+    } else if args.format == crate::inkling2_dspark::FORMAT {
+        Route::Inkling2Dspark
     } else if is_early_special_format(&args.format) {
         Route::EarlySpecial
     } else if args
@@ -1072,7 +1166,33 @@ pub(crate) fn run() {
                 std::process::exit(2);
             }
         };
-        match crate::qwen4::run_cli_with_mode(Path::new(input), Path::new(&args.output), mode) {
+        if args.vision_only && mode != crate::qwen4::Qwen4Mode::Production {
+            eprintln!("error: --qwen4-flash-next --vision-only requires production component mode");
+            std::process::exit(2);
+        }
+        if args.qwen4_expert_codes.is_some()
+            && args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Asymmetric)
+        {
+            eprintln!(
+                "error: --qwen4-expert-codes packs symmetric experts; \
+                 --qwen4-expert-grid asymmetric contradicts it"
+            );
+            std::process::exit(2);
+        }
+        let symmetric_experts = args.qwen4_expert_codes.is_some()
+            || args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Symmetric);
+        let result = if args.vision_only {
+            crate::qwen4::run_vision_cli(Path::new(input), Path::new(&args.output))
+        } else {
+            crate::qwen4::run_cli_with_mode(
+                Path::new(input),
+                Path::new(&args.output),
+                mode,
+                args.qwen4_expert_codes.as_deref(),
+                symmetric_experts,
+            )
+        };
+        match result {
             Ok(summary) => {
                 eprintln!(
                     "qwen4: wrote {} ({} entries: {} experts, {} PLE shards; \
@@ -1087,6 +1207,16 @@ pub(crate) fn run() {
                     summary.predicted_output_bytes,
                     summary.scratch_high_water_bytes
                 );
+                if let Some(calibration) = summary.expert_codes {
+                    eprintln!(
+                        "qwen4: expert codes: {} expert matrices from records ({} measured, {} \
+                         rtn_fallback), {} symmetric-RTN fallback without a record",
+                        calibration.from_records(),
+                        calibration.measured_matrices,
+                        calibration.rtn_fallback_matrices,
+                        calibration.no_record_matrices
+                    );
+                }
                 return;
             }
             Err(error) => {
@@ -1135,6 +1265,42 @@ pub(crate) fn run() {
             }
             Err(error) => {
                 eprintln!("error: stock-fp8-mtp-sidecar: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // ── Inkling-2 DSpark draft sidecar (`--format inkling2-dspark-bf16`) ────
+    // Dedicated producer: pinned `mtp.safetensors` + the paired trunk HFQ.
+    if route_for(&args) == crate::cli::Route::Inkling2Dspark {
+        let input = args
+            .input
+            .as_deref()
+            .expect("--input is required with --format inkling2-dspark-bf16");
+        let Some(base) = args.base.as_deref() else {
+            eprintln!("error: --format inkling2-dspark-bf16 requires --base <trunk.hfq>");
+            std::process::exit(2);
+        };
+        let output = (!args.output.is_empty()).then(|| Path::new(&args.output));
+        match crate::inkling2_dspark::run_cli(
+            Path::new(input),
+            Path::new(base),
+            args.base_sha256.as_deref(),
+            output,
+        ) {
+            Ok(s) => {
+                eprintln!(
+                    "inkling2-dspark-bf16: wrote {} (trunk layout {}, {} tensors, {} bytes, sha256={})",
+                    s.output.display(),
+                    s.layout,
+                    s.tensors,
+                    s.bytes,
+                    s.sha256
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!("error: inkling2-dspark-bf16: {error}");
                 std::process::exit(2);
             }
         }
@@ -2365,6 +2531,31 @@ pub(crate) fn run() {
         eprintln!("Architecture: {arch_str} (id={arch_id})");
     }
     let is_moe = arch_id == 6;
+    // Inkling-2-Mini recipes: the XTS layout (B) and the F16-router control (A_R).
+    // Both are no-ops for every other invocation.
+    let inkling2_recipe = crate::inkling2_xts::resolve_recipe(
+        &args,
+        arch_id,
+        product_tier == Some(crate::model_filter::ProductTier::Xt),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(2);
+    });
+    let inkling2_xts = inkling2_recipe.xts;
+    let inkling2_f16_router = inkling2_recipe.f16_router;
+    let inkling2_layout = crate::inkling2_xts::Layout::mini();
+    if inkling2_xts {
+        eprintln!(
+            "Inkling-2 XTS layout {}: symmetric qt44 attention/experts, padded down {}->{}, \
+             unit AWQ sidecars, F16 routers, affine embed",
+            crate::inkling2_xts::LAYOUT_NAME,
+            inkling2_layout.inter,
+            inkling2_layout.down_k_phys
+        );
+    } else if inkling2_f16_router {
+        eprintln!("Inkling-2: routers kept F16 from the source (A_R control)");
+    }
 
     // Load the imatrix now that the checkpoint's config is available: the
     // grouped-V-head (GatedDeltaNet) out_proj re-index is geometry-driven, so
@@ -2758,6 +2949,13 @@ pub(crate) fn run() {
     // so fold that shard in for arch 17 — without it the .hfq would carry no
     // `linear.weight` and the loader's Dense-head read would fail.
     let mut shard_paths = find_safetensors(input_dir);
+    if arch_id == 24 {
+        // Inkling-2's `mtp.safetensors` is a separate DSpark sidecar with a
+        // generic tensor namespace (`fuse_weight`, `layers.0.*`). Phase 1 is
+        // text-only AR; folding it into the trunk would emit colliding,
+        // unconsumed tensors. `--format inkling2-dspark-bf16` packs it.
+        shard_paths.retain(|p| p.file_name().and_then(|n| n.to_str()) != Some("mtp.safetensors"));
+    }
     if arch_id == 17 {
         let dense = input_dir.join("1_Dense/model.safetensors");
         if dense.is_file() {
@@ -2782,6 +2980,14 @@ pub(crate) fn run() {
     // before the existing MQ-family pipeline runs.
     let mut all_tensors: Vec<(&str, usize)> = Vec::new();
     let mut fp8_scale_for: HashMap<String, (usize, String)> = HashMap::new();
+    // A `.scale` name is an FP8 sibling ONLY when a matching `<stem>.weight`
+    // actually exists. Inkling-2's `q_l2_clip.scale` / `rel_l2_clip.scale` are
+    // bare learned parameters with no `.weight` companion — treating them as
+    // siblings silently drops them (they are small F32 keep tensors).
+    let all_names: std::collections::HashSet<String> = st_files
+        .iter()
+        .flat_map(|st| st.tensor_names().into_iter().map(str::to_string))
+        .collect();
     for (fi, st) in st_files.iter().enumerate() {
         for name in st.tensor_names() {
             // MiniMax-M2 FP8: `<w>.weight` (e4m3) + `<w>.weight_scale_inv` (F32
@@ -2794,12 +3000,13 @@ pub(crate) fn run() {
             if let Some(stem) = name.strip_suffix(".scale") {
                 // FP8 scale siblings: `foo.scale` is the per-tensor scale for
                 // `foo.weight`. Skip from quantization; attach at quant time.
-                // Exception: Gemma4's `router.scale` is a real model weight
-                // (multiplicative scale on router input), NOT an FP8 scale.
-                if name.contains("router.scale") {
+                // A real FP8 sibling needs an existing `<stem>.weight`.
+                // `router.scale` and Inkling-2's `*_l2_clip.scale` are bare
+                // learned parameters (no `.weight`) — keep them as tensors.
+                let w_name = format!("{stem}.weight");
+                if name.contains("router.scale") || !all_names.contains(&w_name) {
                     all_tensors.push((name, fi));
                 } else {
-                    let w_name = format!("{stem}.weight");
                     fp8_scale_for.insert(w_name, (fi, name.to_string()));
                 }
                 continue;
@@ -2807,6 +3014,70 @@ pub(crate) fn run() {
             all_tensors.push((name, fi));
         }
     }
+
+    // ── Inkling-2-Mini expert companions (NVFP4 / MXFP8) ─────────────────────
+    // The checkpoint ships 3-D stacked expert weights plus separate scale and
+    // (for NVFP4) amax / outer-scale-denominator tensors. Index the companions
+    // by the weight name and drop them from the main tensor list. The weight
+    // itself is dequantized and split per-expert in the main loop.
+    #[derive(Clone)]
+    struct Inkling2Companion {
+        file_idx: usize,
+        scale: String,
+        amax: Option<String>,
+        denominator: Option<String>,
+    }
+    let mut inkling2_experts: HashMap<String, Inkling2Companion> = HashMap::new();
+    for (fi, st) in st_files.iter().enumerate() {
+        for name in st.tensor_names() {
+            // `...w13_weight_scale` -> stem `...w13_weight` (strip `_scale`).
+            let Some(stem) = name.strip_suffix("_scale") else {
+                continue;
+            };
+            if !(stem.contains(".mlp.experts.")
+                && (stem.ends_with(".w13_weight") || stem.ends_with(".w2_weight")))
+            {
+                continue;
+            }
+            let amax_name = format!("{stem}_amax");
+            let denom_name = format!("{stem}_outer_scale_denominator");
+            let has_amax = st_files.iter().any(|s| s.tensors.contains_key(&amax_name));
+            let has_denom = st_files.iter().any(|s| s.tensors.contains_key(&denom_name));
+            if has_amax != has_denom {
+                eprintln!(
+                    "inkling2: incomplete companion set for {stem} (amax={has_amax}, denominator={has_denom})"
+                );
+                std::process::exit(2);
+            }
+            inkling2_experts.insert(
+                stem.to_string(),
+                Inkling2Companion {
+                    file_idx: fi,
+                    scale: name.to_string(),
+                    amax: has_amax.then_some(amax_name),
+                    denominator: has_denom.then_some(denom_name),
+                },
+            );
+        }
+    }
+    if !inkling2_experts.is_empty() {
+        let mut companion_names: Vec<String> = Vec::new();
+        for c in inkling2_experts.values() {
+            companion_names.push(c.scale.clone());
+            if let Some(a) = &c.amax {
+                companion_names.push(a.clone());
+            }
+            if let Some(d) = &c.denominator {
+                companion_names.push(d.clone());
+            }
+        }
+        all_tensors.retain(|(n, _)| !companion_names.iter().any(|s| s == n));
+        eprintln!(
+            "Inkling-2: indexed {} expert weight tensors (NVFP4 + MXFP8)",
+            inkling2_experts.len()
+        );
+    }
+
     if args.awq_a4_aware || args.awq_a4_route_c2 {
         // Runtime fusion applies one inverse AWQ scale to each shared input.
         // Visit the largest fused projection first so it chooses the alpha
@@ -3317,6 +3588,195 @@ pub(crate) fn run() {
         let (meta, raw_data) = st_files[*file_idx].tensor_data(name).unwrap();
         let mut n_elements: usize = meta.shape.iter().product();
         total_params += n_elements as u64;
+
+        // ── Inkling-2-Mini expert ingest ────────────────────────────────────────
+        // Dequantize the 3-D packed tensor to F32, split it per expert, apply
+        // the gate/up interleave for w13, and emit MQ4G256 per-expert weights.
+        // Companion tensors were removed from `all_tensors` above.
+        if let Some(inc) = inkling2_experts.get(*name) {
+            let (smeta, sbytes) = st_files[inc.file_idx]
+                .tensor_data(&inc.scale)
+                .unwrap_or_else(|| panic!("inkling2 scale tensor missing: {}", inc.scale));
+            let f32_all = match (&inc.amax, &inc.denominator) {
+                (Some(a), Some(d)) => {
+                    let (_, ab) = st_files[inc.file_idx].tensor_data(a).unwrap();
+                    let (_, db) = st_files[inc.file_idx].tensor_data(d).unwrap();
+                    dequantize_nvfp4_amax_denominator(
+                        raw_data,
+                        &meta.shape,
+                        sbytes,
+                        &smeta.shape,
+                        ab,
+                        db,
+                    )
+                }
+                (None, None) => {
+                    // The strict MXFP8 decoder is 2-D; feed it one expert slice
+                    // at a time and concatenate into one logical F32 buffer.
+                    let experts = meta.shape[0];
+                    let rows = meta.shape[1];
+                    let cols = meta.shape[2];
+                    let sc = smeta.shape[2];
+                    let mut acc = Vec::with_capacity(experts * rows * cols);
+                    for e in 0..experts {
+                        let wb = &raw_data[e * rows * cols..(e + 1) * rows * cols];
+                        let sb = &sbytes[e * rows * sc..(e + 1) * rows * sc];
+                        acc.extend(
+                            dequantize_mxfp8_e8m0_strict(wb, &[rows, cols], sb, &[rows, sc], 32)
+                                .unwrap_or_else(|e| {
+                                    panic!("inkling2 MXFP8 dequant expert {e}: {e}")
+                                }),
+                        );
+                    }
+                    Ok(acc)
+                }
+                _ => unreachable!(),
+            }
+            .unwrap_or_else(|e| {
+                eprintln!("inkling2: dequant failed for {name}: {e}");
+                std::process::exit(2);
+            });
+
+            let experts = meta.shape[0];
+            let rows = meta.shape[1];
+            let is_nvfp4 = inc.amax.is_some();
+            let cols = if is_nvfp4 {
+                meta.shape[2] * 2
+            } else {
+                meta.shape[2]
+            };
+            let per_expert = rows * cols;
+            if f32_all.len() != experts * per_expert {
+                eprintln!("inkling2: dequant length mismatch for {name}");
+                std::process::exit(2);
+            }
+            let is_w13 = name.ends_with(".w13_weight");
+            let base = name
+                .strip_suffix(".experts.w13_weight")
+                .or_else(|| name.strip_suffix(".experts.w2_weight"))
+                .unwrap_or_else(|| panic!("unexpected inkling2 expert name {name}"));
+            if inkling2_xts {
+                // XTS layout: symmetric qt44 experts, down zero-padded 1152->1280
+                // before the FWHT, one all-ones F16 sidecar per tensor.
+                let tensors = crate::inkling2_xts::encode_experts(
+                    &inkling2_layout,
+                    base,
+                    &f32_all,
+                    experts,
+                    rows,
+                    cols,
+                    is_w13,
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!("inkling2 xts: {error}");
+                    std::process::exit(2);
+                });
+                hfq_tensors.extend(tensors);
+                total_params += (experts * per_expert) as u64 - n_elements as u64;
+                quantized_params += (experts * per_expert) as u64;
+                eprintln!(
+                    "  {:>8}: {} -> {} per-expert qt44 symmetric{}",
+                    if is_nvfp4 { "NVFP4" } else { "MXFP8" },
+                    name,
+                    experts,
+                    if is_w13 { "" } else { " (padded K 1152->1280)" }
+                );
+                st_files[*file_idx].drop_tensor_pages(name);
+                continue;
+            }
+            let signs1 = gen_fwht_signs(42, 256);
+            let signs2 = gen_fwht_signs(1042, 256);
+            for e in 0..experts {
+                let mut f32_e = f32_all[e * per_expert..(e + 1) * per_expert].to_vec();
+                if is_w13 {
+                    // Converter stores w13 rows as [gate0, up0, gate1, up1, …];
+                    // the loader expects [gate…, up…] of shape [2*inter, hidden].
+                    let inter = rows / 2;
+                    let mut grouped = vec![0.0f32; per_expert];
+                    for j in 0..inter {
+                        for c in 0..cols {
+                            grouped[j * cols + c] = f32_e[(2 * j) * cols + c];
+                            grouped[(inter + j) * cols + c] = f32_e[(2 * j + 1) * cols + c];
+                        }
+                    }
+                    f32_e = grouped;
+                }
+                let data = quantize_mq4g256(&f32_e, &signs1, &signs2);
+                let leaf = if is_w13 { "gate_up_proj" } else { "down_proj" };
+                hfq_tensors.push(HfqTensor {
+                    name: format!("{base}.experts.{e}.{leaf}.weight"),
+                    quant_type: QuantType::MQ4G256,
+                    shape: vec![rows as u32, cols as u32],
+                    group_size: 256,
+                    data,
+                    spilled_len: 0,
+                });
+            }
+            // total_params counted the packed element count; emitted tensors
+            // are logical (NVFP4 doubles the columns). Correct the denominator
+            // so the end-of-run accounting gate closes.
+            total_params += (experts * per_expert) as u64 - n_elements as u64;
+            quantized_params += (experts * per_expert) as u64;
+            eprintln!(
+                "  {:>8}: {} -> {} per-expert MQ4G256",
+                if is_nvfp4 { "NVFP4" } else { "MXFP8" },
+                name,
+                experts
+            );
+            st_files[*file_idx].drop_tensor_pages(name);
+            continue;
+        }
+
+        // ── Inkling-2 XTS (arch 24): calibrated attention + token IO ─────────────
+        // Attention: symmetric qt44 + unit sidecar. Embed: the incumbent affine
+        // encoder (the global symmetric flag and the xt tier's embed lift must
+        // not touch it). Unembed: symmetric qt44 RTN, no sidecar.
+        if inkling2_xts {
+            let attn_k = crate::inkling2_xts::attn_site_k(&inkling2_layout, name);
+            let embed = crate::inkling2_xts::is_embed(name);
+            let unembed = crate::inkling2_xts::is_unembed(name);
+            if attn_k.is_some() || embed || unembed {
+                if meta.shape.len() != 2 || attn_k.is_some_and(|k| k != meta.shape[1]) {
+                    eprintln!("inkling2 xts: unexpected shape {:?} for {name}", meta.shape);
+                    std::process::exit(2);
+                }
+                let (rows, k) = (meta.shape[0], meta.shape[1]);
+                let f32_data = tensor_to_f32_with_optional_fp8_scale(
+                    name,
+                    raw_data,
+                    meta,
+                    &fp8_scale_for,
+                    &st_files,
+                );
+                let tensors = if attn_k.is_some() {
+                    crate::inkling2_xts::encode_attn(name, &f32_data, rows, k)
+                } else if embed {
+                    Ok(crate::inkling2_xts::encode_embed(name, &f32_data, rows, k))
+                } else {
+                    crate::inkling2_xts::encode_unembed(name, &f32_data, rows, k)
+                }
+                .unwrap_or_else(|error| {
+                    eprintln!("inkling2 xts: {error}");
+                    std::process::exit(2);
+                });
+                quantized_params += n_elements as u64;
+                eprintln!(
+                    "  {:>8}: {} {:?} ({} elements){}",
+                    "XTS-qt44",
+                    name,
+                    meta.shape,
+                    n_elements,
+                    if embed {
+                        " [affine, copied encoder]"
+                    } else {
+                        ""
+                    }
+                );
+                hfq_tensors.extend(tensors);
+                st_files[*file_idx].drop_tensor_pages(name);
+                continue;
+            }
+        }
 
         if use_deepseek4_mq2rxt_overlay {
             let sidecar = include_prefix.is_some_and(|prefix| prefix == "mtp.");
@@ -4080,7 +4540,10 @@ pub(crate) fn run() {
             && name.starts_with("mtp.")
             && !name.contains(".ffn.experts.")
             && should_quantize(name);
-        if (use_deepseek4_source_precision && is_deepseek4_keep_f16(name) || keep_f16_mtp)
+        if (use_deepseek4_source_precision && is_deepseek4_keep_f16(name)
+            || is_inkling2_keep_f16(name)
+            || (inkling2_f16_router && crate::inkling2_xts::is_router(name))
+            || keep_f16_mtp)
             && n_elements >= 32
         {
             let shape: Vec<u32> = meta.shape.iter().map(|&s| s as u32).collect();
@@ -4349,6 +4812,32 @@ pub(crate) fn run() {
         }
     }
 
+    // Inkling-2 XTS: certify the exact census before anything is written
+    // (6,288 qt44+sidecar pairs, qt44 embed/unembed, F16 routers, 13,078 tensors).
+    if inkling2_xts {
+        let entries: Vec<crate::inkling2_xts::Entry<'_>> = hfq_tensors
+            .iter()
+            .map(crate::inkling2_xts::Entry::from)
+            .collect();
+        if let Err(error) = crate::inkling2_xts::check_template(&inkling2_layout, &entries) {
+            eprintln!("error: inkling2 xts census: {error}; refusing to write");
+            std::process::exit(2);
+        }
+        if hfq_tensors.len() != crate::inkling2_xts::MINI_TOTAL_TENSORS {
+            eprintln!(
+                "error: inkling2 xts census: {} tensors, expected {}; refusing to write",
+                hfq_tensors.len(),
+                crate::inkling2_xts::MINI_TOTAL_TENSORS
+            );
+            std::process::exit(2);
+        }
+        eprintln!(
+            "  Inkling-2 XTS census OK: {} tensors, {} AWQ sidecars",
+            hfq_tensors.len(),
+            inkling2_layout.sidecars()
+        );
+    }
+
     // ── Deterministic recipe census/metadata ─────────────────────────────
     {
         use std::collections::BTreeMap;
@@ -4391,6 +4880,9 @@ pub(crate) fn run() {
                 );
             }
             obj.insert("hipfire_base_format".to_string(), format.to_string().into());
+            if inkling2_xts {
+                crate::inkling2_xts::stamp_metadata(obj, &inkling2_layout);
+            }
             // Explicit route identity: the runtime selects the MQ4R / MQ4RS
             // retained-Redline SKU from this key (0.5.0 removed the file
             // extension). The claim is the recipe `--no-q8-router` documents:
@@ -4500,6 +4992,15 @@ pub(crate) fn run() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if inkling2_xts {
+        // Room for the final-code import's longer manifest (see reserve_front_slack).
+        metadata_json = crate::inkling2_xts::reserve_front_slack(&metadata_json, &hfq_tensors)
+            .unwrap_or_else(|error| {
+                eprintln!("error: inkling2 xts metadata: {error}");
+                std::process::exit(2);
+            });
     }
 
     // Write .hfq file
@@ -6085,11 +6586,29 @@ fn handle_moe_expert_3d(
             // Per-expert AWQ override (Route A): when this expert has a
             // raw in_sum2 row, pre-scale W·s and remember s for the
             // sidecar. Falls through to the format branches otherwise.
+            //
+            // The exponent is always the caller's fixed `--awq-alpha`, never the
+            // `--awq-a4-aware` per-tensor search. Under `--format mq4` / `mq4v2`
+            // this arm writes MQ4G256V2 (qt44); MQ5G256 / MQ6G256 still apply
+            // under HIPFIRE_MOE_{DOWN_,EXPERTS_}MQ5/6. `grouped_moe_site_tiers`
+            // admits symmetric-verified qt44 experts with no AWQ condition, so a
+            // `--mq4v2-symmetric --awq` MoE build can reach the
+            // quantized-activation grouped prefill. Keep the fixed alpha anyway:
+            // the search is noise around that exponent. Measurements:
+            // https://github.com/warpfront/hipfire/pull/1065. The dense MQ4G256
+            // arm in `handle_main_quant` keeps the fixed alpha for the same
+            // reason. `expert_awq_active` requires supports_g256.
             let awq_scales: Option<Vec<f32>> = awq_in_sum2_per_expert
                 .as_ref()
                 .and_then(|t| t.get(x))
                 .filter(|v| v.len() == inner_k_e)
                 .map(|v| compute_awq_scales(v, awq_alpha_e));
+            // The `awq_scale` sidecar tells the runtime to divide x by `s`, so it
+            // may only ship for weights that were actually pre-scaled by `s`. The
+            // arms ahead of the AWQ arm (symmetric qt53, HIPFIRE_MOE_TIER_MAP,
+            // HIPFIRE_MOE_GRADED) encode UN-scaled weights even when
+            // `awq_scales` is Some; only the AWQ arm sets this.
+            let mut prescaled_by: Option<Vec<f32>> = None;
             let (quantized, qt, gs) = if moe_expert_down_sym && base_name == "down_proj" {
                 // Validated recipe (uniform symmetric MQ4, no promotion / AWQ /
                 // Lloyd / graded / tier-map) — the override is exclusive.
@@ -6222,9 +6741,10 @@ fn handle_moe_expert_3d(
                         256u32,
                     )
                 }
-            } else if let Some(scales) = awq_scales.as_ref() {
+            } else if let Some(scales) = awq_scales {
                 let mut scaled = f32_slice.clone();
-                awq_pre_scale_weights(&mut scaled, inner_m, inner_k_e, scales);
+                awq_pre_scale_weights(&mut scaled, inner_m, inner_k_e, &scales);
+                prescaled_by = Some(scales);
                 if down_mq6 {
                     (
                         quantize_mq6g256(&scaled, &signs1, &signs2),
@@ -6237,6 +6757,14 @@ fn handle_moe_expert_3d(
                         QuantType::MQ5G256,
                         256u32,
                     )
+                } else if supports_g256 && use_mq4v2 {
+                    // `--format mq4v2` must mean qt44 for routed experts with
+                    // AWQ too. The plain V2 arm below is unreachable while
+                    // `awq_scales` is set, so without this arm an AWQ MoE body
+                    // silently falls to the qt13 encoder.
+                    let q =
+                        quantize_mq4g256v2_selected(&scaled, inner_m, inner_k_e, &signs1, &signs2);
+                    (q, QuantType::MQ4G256V2, 256u32)
                 } else {
                     (
                         quantize_mq4g256(&scaled, &signs1, &signs2),
@@ -6368,7 +6896,7 @@ fn handle_moe_expert_3d(
                 data: quantized,
                 spilled_len: 0,
             };
-            let sidecar = awq_scales.map(|s| HfqTensor {
+            let sidecar = prescaled_by.map(|s| HfqTensor {
                 name: format!("{parent_owned}{slot}.{base_owned}.awq_scale.weight"),
                 quant_type: QuantType::F16,
                 shape: vec![inner_k_e as u32],
@@ -6963,6 +7491,14 @@ fn handle_main_quant(
                     } else {
                         n_elements
                     };
+                    // For non-2-D tensors the encoder only needs the flat group
+                    // count: m*k must equal the element count. shape[0] can be a
+                    // middle dimension (e.g. [1024,1,4]) and would overstate m.
+                    let m_dim = if meta.shape.len() == 2 {
+                        meta.shape[0]
+                    } else {
+                        1
+                    };
                     if k_dim % 256 == 0 {
                         let signs1 = gen_fwht_signs(42, 256);
                         let signs2 = gen_fwht_signs(1042, 256);
@@ -6970,7 +7506,6 @@ fn handle_main_quant(
                             (AWQ_ALPHA.get().copied(), imatrix_weights_for(name))
                         {
                             if awq_eligible(name) {
-                                let m_dim = meta.shape[0];
                                 let selected = compute_awq_scales_for_weight(
                                     name, im_weights, alpha, &f32_data, m_dim, k_dim, &signs1,
                                     &signs2,
@@ -6987,12 +7522,10 @@ fn handle_main_quant(
                                 awq_pre_scale_weights(&mut scaled, m_dim, k_dim, &scales);
                                 quantize_mq4g256v2_selected(&scaled, m_dim, k_dim, &signs1, &signs2)
                             } else {
-                                let m_dim = meta.shape[0];
                                 let k = k_dim;
                                 quantize_mq4g256v2_selected(&f32_data, m_dim, k, &signs1, &signs2)
                             }
                         } else {
-                            let m_dim = meta.shape[0];
                             let k = k_dim;
                             quantize_mq4g256v2_selected(&f32_data, m_dim, k, &signs1, &signs2)
                         };
@@ -9179,5 +9712,797 @@ mod route_sku_stamp_tests {
         assert_eq!(route_sku_for_recipe(false, true, true, true, true), None);
         assert_eq!(route_sku_for_recipe(true, false, true, true, true), None);
         assert_eq!(route_sku_for_recipe(true, true, false, true, true), None);
+    }
+}
+
+/// Routed-expert AWQ exponent contract.
+///
+/// `handle_moe_expert_3d` keeps the caller's fixed `--awq-alpha` for routed
+/// experts; the `--awq-a4-aware` search must not choose their exponent
+/// (https://github.com/warpfront/hipfire/pull/1065). Under `--format mq4` /
+/// `mq4v2` the AWQ arm writes qt44, and a `--mq4v2-symmetric --awq` MoE build
+/// can reach the quantized-activation grouped prefill. The test pins the call
+/// site through the real handler: the emitted weight bytes and the per-expert
+/// sidecars are recomputed from the fixed-alpha formula, which fails as soon
+/// as the search is wired back in for a fixture the two surrogates disagree on.
+#[cfg(test)]
+mod moe_expert_awq_alpha_tests {
+    use super::*;
+    use crate::calibration::{
+        awq_pre_scale_weights, awq_scales_to_f16_bytes, compute_a4_aware_awq_scales,
+        compute_awq_scales, AWQ_A4_AWARE, AWQ_A4_SHIPPED_ALPHAS, AWQ_ALPHA,
+    };
+    use crate::gguf_input::GgufFile;
+    use crate::quant_fwht::quantize_mq4g256;
+
+    const N_EXP: usize = 4;
+    const M: usize = 64;
+    const K: usize = 512;
+    /// Stacked-expert parent, as the quantizer names it; the emitted per-expert
+    /// tensors are `{EXPERTS_STEM}.{e}.down_proj.weight` plus its
+    /// `awq_scale.weight` sidecar.
+    const EXPERTS_STEM: &str = "model.language_model.layers.0.mlp.experts";
+    /// Set in the re-executed child (see [`in_child_process`]).
+    const CHILD_ENV: &str = "MOE_EXPERT_AWQ_ALPHA_TESTS_CHILD";
+
+    /// Runs `body` in a fresh copy of this test binary, filtered to `test`.
+    ///
+    /// `AWQ_ALPHA` and `AWQ_A4_AWARE` are process-global `OnceLock`s: the
+    /// handler reads them and a test cannot unset them. Arming them in the
+    /// shared test process would turn AWQ (and the A4 search) on for every
+    /// later test in this binary that reaches `handle_moe_expert_3d` or
+    /// `handle_main_quant` with an imatrix, so whether those tests pass would
+    /// depend on scheduling.
+    fn in_child_process(test: &str, body: impl FnOnce()) {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            body();
+            return;
+        }
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
+        let name = format!("{module}::{test}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "child `{name}` failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed"),
+            "child did not run `{name}`:\n{stdout}"
+        );
+    }
+
+    /// Byte equality that reports where the encodings diverge instead of
+    /// printing both payloads.
+    fn assert_bytes_eq(got: &[u8], want: &[u8], what: &str) {
+        if got != want {
+            let first = got
+                .iter()
+                .zip(want)
+                .position(|(a, b)| a != b)
+                .unwrap_or(got.len().min(want.len()));
+            panic!(
+                "{what}: {} vs {} bytes, first difference at byte {first}",
+                got.len(),
+                want.len()
+            );
+        }
+    }
+
+    /// Deterministic expert weights: no libm, no RNG dependency.
+    fn weights(seed: u64, n: usize) -> Vec<f32> {
+        let mut state = seed | 1;
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / 8388608.0 - 1.0) * 0.02
+            })
+            .collect()
+    }
+
+    /// Per-expert activation profiles spanning the dynamic ranges that move the
+    /// A4 surrogate: flat, one hot channel, long-tailed, and two-level.
+    fn profile(kind: usize) -> Vec<f32> {
+        (0..K)
+            .map(|j| {
+                let j = j as f32;
+                match kind {
+                    0 => 1.0 + (j % 7.0) * 0.01,
+                    1 => {
+                        if j < 8.0 {
+                            400.0
+                        } else {
+                            0.5 + (j % 11.0) * 0.02
+                        }
+                    }
+                    2 => 0.05 * (1.0 + j).ln_1p() + 0.02,
+                    _ => {
+                        if (j as usize) % 64 < 32 {
+                            30.0
+                        } else {
+                            0.2
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Minimal GGUF v3 with no metadata (so the data section aligns to 32) and
+    /// one 2-D F32 tensor of shape `[k, n]` — the layout
+    /// `imatrix_in_sum2_for_parent` reads.
+    fn write_imatrix_2d(dir: &Path, name: &str, k: usize, n: usize, data: &[f32]) -> PathBuf {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(k as u64).to_le_bytes());
+        out.extend_from_slice(&(n as u64).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        out.extend_from_slice(&0u64.to_le_bytes());
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        for value in data {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let path = dir.join("imatrix.gguf");
+        std::fs::write(&path, out).unwrap();
+        path
+    }
+
+    /// Minimal single-tensor F32 safetensors file. `handle_moe_expert_3d`
+    /// only needs it for its post-batch `drop_tensor_pages` call; the weights
+    /// themselves arrive as `raw_data`.
+    fn write_safetensors(dir: &Path, name: &str, data: &[f32]) -> SafetensorsFile {
+        let mut header = format!(
+            r#"{{"{name}":{{"dtype":"F32","shape":[{N_EXP},{M},{K}],"data_offsets":[0,{}]}}}}"#,
+            data.len() * 4
+        );
+        while header.len() % 8 != 0 {
+            header.push(' ');
+        }
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        for value in data {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let path = dir.join("model.safetensors");
+        std::fs::write(&path, out).unwrap();
+        SafetensorsFile::open(&path).unwrap()
+    }
+
+    /// One expert's activation row. GGUF lists `ne0` first and `ne0` is the
+    /// fastest axis, so a `[K, N_EXP]` F32 tensor is expert-major:
+    /// `table[expert * K + j]`.
+    fn row(table: &[f32], expert: usize) -> Vec<f32> {
+        table[expert * K..(expert + 1) * K].to_vec()
+    }
+
+    /// The stacked `down_proj` fixture: per-expert in_sum2 rows (`table`), the
+    /// expert weights, and the imatrix GGUF + safetensors files on disk.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        parent: String,
+        table: Vec<f32>,
+        experts: Vec<Vec<f32>>,
+        raw: Vec<u8>,
+        imatrix: PathBuf,
+        st_files: [SafetensorsFile; 1],
+    }
+
+    fn fixture() -> Fixture {
+        let parent = format!("{EXPERTS_STEM}.down_proj");
+        let mut table = vec![0.0f32; K * N_EXP];
+        for e in 0..N_EXP {
+            table[e * K..(e + 1) * K].copy_from_slice(&profile(e));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let imatrix = write_imatrix_2d(
+            dir.path(),
+            "blk.0.ffn_down_exps.weight.in_sum2",
+            K,
+            N_EXP,
+            &table,
+        );
+        let experts: Vec<Vec<f32>> = (0..N_EXP)
+            .map(|e| weights(0x9e37_79b9_7f4a_7c15 + e as u64, M * K))
+            .collect();
+        let raw: Vec<u8> = experts
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let st_files = [write_safetensors(dir.path(), &parent, &experts.concat())];
+        Fixture {
+            _dir: dir,
+            parent,
+            table,
+            experts,
+            raw,
+            imatrix,
+            st_files,
+        }
+    }
+
+    /// The real handler on the fixture, with the imatrix loaded and every
+    /// format, GPTQ and route selector off.
+    fn run_handler(f: &Fixture) -> Vec<HfqTensor> {
+        run_handler_with(f, false)
+    }
+
+    /// [`run_handler`] with `use_mq4v2` (set by `--format mq4` / `mq4v2`) under
+    /// the caller's control.
+    fn run_handler_with(f: &Fixture, use_mq4v2: bool) -> Vec<HfqTensor> {
+        let gguf = GgufFile::open(&f.imatrix).unwrap();
+        let mut hfq_tensors = Vec::new();
+        let mut quantized_params = 0u64;
+        let mut spill: Option<TensorSpill> = None;
+        let meta = TensorMeta {
+            dtype: "F32".to_string(),
+            shape: vec![N_EXP, M, K],
+            data_offsets: [0, f.raw.len()],
+        };
+        let ctx = PerTensorCtx {
+            name: &f.parent,
+            file_idx: 0,
+            n_elements: N_EXP * M * K,
+            arch_id: 6,
+            is_vision: false,
+        };
+        let handled = handle_moe_expert_3d(
+            &ctx,
+            &meta,
+            &f.raw,
+            false,
+            false,
+            &HashMap::new(),
+            &std::collections::HashSet::new(),
+            &Some(gguf),
+            &None,
+            false,
+            0.0,
+            &None,
+            // `use_gptq_e8` .. `moe_expert_down_sym`, 27 selectors: every
+            // format, GPTQ and route flag off (bar `use_mq4v2`, the 4th), so
+            // this is the plain record whose only live arm is per-expert AWQ
+            // (which needs just an imatrix, the fixed alpha and `supports_g256`).
+            false,
+            false,
+            false,
+            use_mq4v2,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &None,
+            false,
+            &None,
+            reap_overlay::ReapArch::Qwen35,
+            &f.st_files,
+            &HashMap::new(),
+            &mut hfq_tensors,
+            &mut quantized_params,
+            &mut spill,
+        );
+        assert!(handled, "the stacked-expert handler must claim this tensor");
+        hfq_tensors
+    }
+
+    /// Without `--awq` (`AWQ_ALPHA` unset) an imatrix alone emits plain MQ4G256
+    /// experts and no sidecars. Runs in this (shared) test process, so it also
+    /// fails if a sibling test leaks the AWQ globals into it.
+    #[test]
+    fn routed_experts_without_the_awq_flag_get_no_awq() {
+        assert!(
+            AWQ_ALPHA.get().is_none() && AWQ_A4_AWARE.get().is_none(),
+            "the AWQ globals are armed in the shared test process"
+        );
+        let f = fixture();
+        let tensors = run_handler(&f);
+        assert_eq!(tensors.len(), N_EXP, "one weight each, no sidecars");
+        let signs1 = crate::quant_fwht::gen_fwht_signs(42, 256);
+        let signs2 = crate::quant_fwht::gen_fwht_signs(1042, 256);
+        for e in 0..N_EXP {
+            let weight = tensors
+                .iter()
+                .find(|t| t.name == format!("{EXPERTS_STEM}.{e}.down_proj.weight"))
+                .unwrap_or_else(|| panic!("expert {e} weight missing"));
+            assert_eq!(weight.quant_type, QuantType::MQ4G256);
+            assert_bytes_eq(
+                &weight.data,
+                &quantize_mq4g256(&f.experts[e], &signs1, &signs2),
+                &format!("expert {e} weight bytes"),
+            );
+        }
+    }
+
+    #[test]
+    fn routed_experts_keep_the_fixed_alpha_when_the_a4_search_is_armed() {
+        in_child_process(
+            "routed_experts_keep_the_fixed_alpha_when_the_a4_search_is_armed",
+            routed_experts_keep_the_fixed_alpha_body,
+        );
+    }
+
+    fn routed_experts_keep_the_fixed_alpha_body() {
+        // Process-global and write-once; this runs in its own child process
+        // (`in_child_process`), so arming them reaches no other test.
+        let _ = AWQ_A4_AWARE.set(true);
+        assert_eq!(AWQ_A4_AWARE.get().copied(), Some(true));
+        // The handler reads the same global; whatever it resolves to is the
+        // alpha the frozen artifact must reproduce.
+        let fixed_alpha = *AWQ_ALPHA.get_or_init(|| 0.55);
+        let f = fixture();
+        let hfq_tensors = run_handler(&f);
+        // `HIPFIRE_AWQ_EXPERTS=none` (env or config) is a documented opt-out of
+        // `expert_awq_active`. Honor it rather than failing on a path the host
+        // disarmed, but still pin what that configuration must emit.
+        let expert_awq_disabled = hipfire_config::developer_var("HIPFIRE_AWQ_EXPERTS")
+            .ok()
+            .as_deref()
+            == Some("none");
+        if expert_awq_disabled {
+            assert_eq!(
+                hfq_tensors.len(),
+                N_EXP,
+                "HIPFIRE_AWQ_EXPERTS=none must emit weights without sidecars"
+            );
+            assert!(hfq_tensors
+                .iter()
+                .all(|t| t.quant_type == QuantType::MQ4G256));
+            return;
+        }
+        assert_eq!(
+            hfq_tensors.len(),
+            2 * N_EXP,
+            "one weight + one sidecar each"
+        );
+
+        let signs1 = crate::quant_fwht::gen_fwht_signs(42, 256);
+        let signs2 = crate::quant_fwht::gen_fwht_signs(1042, 256);
+        let mut a4_differs = 0usize;
+        for e in 0..N_EXP {
+            let in_sum2 = row(&f.table, e);
+            let scales = compute_awq_scales(&in_sum2, fixed_alpha);
+
+            let mut scaled = f.experts[e].clone();
+            awq_pre_scale_weights(&mut scaled, M, K, &scales);
+            let expected_weight = quantize_mq4g256(&scaled, &signs1, &signs2);
+            let expected_sidecar = awq_scales_to_f16_bytes(&scales);
+
+            let weight = hfq_tensors
+                .iter()
+                .find(|t| t.name == format!("{EXPERTS_STEM}.{e}.down_proj.weight"))
+                .unwrap_or_else(|| panic!("expert {e} weight missing"));
+            assert_eq!(weight.quant_type, QuantType::MQ4G256);
+            assert_eq!(weight.group_size, 256);
+            assert_bytes_eq(
+                &weight.data,
+                &expected_weight,
+                &format!("expert {e} weight bytes"),
+            );
+
+            let sidecar = hfq_tensors
+                .iter()
+                .find(|t| t.name == format!("{EXPERTS_STEM}.{e}.down_proj.awq_scale.weight"))
+                .unwrap_or_else(|| panic!("expert {e} sidecar missing"));
+            assert_eq!(sidecar.quant_type, QuantType::F16);
+            assert_eq!(sidecar.shape, vec![K as u32]);
+            assert_bytes_eq(
+                &sidecar.data,
+                &expected_sidecar,
+                &format!("expert {e} sidecar bytes"),
+            );
+
+            // The fixture must discriminate: at least one expert's qt44+A4
+            // choice is not the fixed exponent, so re-wiring the search into
+            // this arm changes bytes and fails the equality above.
+            let a4 = compute_a4_aware_awq_scales(
+                &f.parent,
+                &in_sum2,
+                &f.experts[e],
+                M,
+                K,
+                &signs1,
+                &signs2,
+                &AWQ_A4_SHIPPED_ALPHAS,
+            );
+            if a4.alpha != fixed_alpha {
+                a4_differs += 1;
+                assert_ne!(
+                    awq_scales_to_f16_bytes(&a4.scales),
+                    expected_sidecar,
+                    "expert {e}: A4 pick must encode differently"
+                );
+            }
+        }
+        assert!(
+            a4_differs > 0,
+            "fixture does not discriminate: the A4 search picked the fixed alpha for every expert"
+        );
+    }
+
+    #[test]
+    fn awq_routed_experts_honor_mq4v2() {
+        in_child_process(
+            "awq_routed_experts_honor_mq4v2",
+            awq_routed_experts_honor_mq4v2_body,
+        );
+    }
+
+    /// `--format mq4` / `mq4v2` writes plain routed experts as qt44. The AWQ arm
+    /// must too; before the fix it fell through to the qt13 encoder whenever
+    /// `awq_scales` was set.
+    fn awq_routed_experts_honor_mq4v2_body() {
+        let fixed_alpha = *AWQ_ALPHA.get_or_init(|| 0.55);
+        let f = fixture();
+        let hfq_tensors = run_handler_with(&f, true);
+        if hipfire_config::developer_var("HIPFIRE_AWQ_EXPERTS")
+            .ok()
+            .as_deref()
+            == Some("none")
+        {
+            assert!(hfq_tensors
+                .iter()
+                .all(|t| t.quant_type == QuantType::MQ4G256V2));
+            return;
+        }
+        assert_eq!(
+            hfq_tensors.len(),
+            2 * N_EXP,
+            "one weight + one sidecar each"
+        );
+        let signs1 = crate::quant_fwht::gen_fwht_signs(42, 256);
+        let signs2 = crate::quant_fwht::gen_fwht_signs(1042, 256);
+        for e in 0..N_EXP {
+            let scales = compute_awq_scales(&row(&f.table, e), fixed_alpha);
+            let mut scaled = f.experts[e].clone();
+            awq_pre_scale_weights(&mut scaled, M, K, &scales);
+            let weight = hfq_tensors
+                .iter()
+                .find(|t| t.name == format!("{EXPERTS_STEM}.{e}.down_proj.weight"))
+                .unwrap_or_else(|| panic!("expert {e} weight missing"));
+            assert_eq!(weight.quant_type, QuantType::MQ4G256V2, "expert {e} codec");
+            assert_eq!(weight.group_size, 256);
+            assert_bytes_eq(
+                &weight.data,
+                &quantize_mq4g256v2_selected(&scaled, M, K, &signs1, &signs2),
+                &format!("expert {e} weight bytes"),
+            );
+            let sidecar = hfq_tensors
+                .iter()
+                .find(|t| t.name == format!("{EXPERTS_STEM}.{e}.down_proj.awq_scale.weight"))
+                .unwrap_or_else(|| panic!("expert {e} sidecar missing"));
+            assert_bytes_eq(
+                &sidecar.data,
+                &awq_scales_to_f16_bytes(&scales),
+                &format!("expert {e} sidecar bytes"),
+            );
+        }
+    }
+}
+
+/// `HIPFIRE_MOE_TIER_MAP` / `HIPFIRE_MOE_GRADED` with `--awq --imatrix`: a
+/// routed expert's `awq_scale` sidecar tells the runtime to divide x by `s`, so
+/// it must ship if and only if that expert's weights were pre-scaled by `s`.
+/// Before the fix the tier-map and graded arms encoded un-scaled weights but
+/// still emitted the sidecar (`awq_scales` was computed for every expert).
+///
+/// The tests run the REAL `handle_moe_expert_3d`. `AWQ_ALPHA` is a write-once
+/// global, so each test re-executes itself in a child process that arms it,
+/// keeping AWQ off for every other test in this binary.
+#[cfg(test)]
+mod moe_expert_awq_sidecar_tests {
+    use super::*;
+    use safetensors::tensor::{serialize_to_file, TensorView};
+    use safetensors::Dtype;
+    use std::collections::HashMap;
+
+    const LAYER: usize = 3;
+    const NAME: &str = "model.language_model.layers.3.mlp.experts.down_proj";
+    const PARENT: &str = "model.language_model.layers.3.mlp.experts.";
+    const N_EXP: usize = 4;
+    const M: usize = 8;
+    const K: usize = 256;
+    const ALPHA: f32 = 0.5;
+    const CHILD_ENV: &str = "HIPFIRE_TEST_MOE_AWQ_SIDECAR_CHILD";
+
+    fn synth_bf16() -> Vec<u8> {
+        (0..N_EXP * M * K)
+            .flat_map(|i| {
+                let v = (((i * 37 + (i / 7) * 11) % 211) as f32 - 105.0) * 0.003;
+                ((v.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// Expert-major `[e * K + j]`, strongly non-uniform so `s` is far from 1.
+    fn in_sum2() -> Vec<f32> {
+        (0..N_EXP * K)
+            .map(|i| 0.05 + ((i * 29 + (i / K) * 13) % 97) as f32 * 0.37)
+            .collect()
+    }
+
+    /// Minimal GGUF v3 imatrix: one 2-D F32 `in_sum2` tensor, dims `[K, N_EXP]`.
+    fn write_imatrix(dir: &Path) -> PathBuf {
+        let name = format!("blk.{LAYER}.ffn_down_exps.weight.in_sum2");
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(K as u64).to_le_bytes());
+        out.extend_from_slice(&(N_EXP as u64).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        out.extend_from_slice(&0u64.to_le_bytes());
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        for v in in_sum2() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let path = dir.join("imatrix.gguf");
+        std::fs::write(&path, out).unwrap();
+        path
+    }
+
+    /// Re-run `test` in a child process with `AWQ_ALPHA` armed; in the child,
+    /// run `body`.
+    fn in_awq_child(test: &str, body: impl FnOnce()) {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let _ = AWQ_ALPHA.set(ALPHA);
+            assert_eq!(AWQ_ALPHA.get().copied(), Some(ALPHA));
+            body();
+            return;
+        }
+        let module = module_path!().split_once("::").map(|(_, m)| m).unwrap();
+        let full = format!("{module}::{test}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([full.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child `{full}` failed\n--- stdout\n{stdout}\n--- stderr\n{stderr}"
+        );
+    }
+
+    fn run(tier_map: Option<HashMap<(usize, usize), QuantType>>, graded: bool) -> Vec<HfqTensor> {
+        for var in [
+            "HIPFIRE_AWQ_EXPERTS",
+            "HIPFIRE_MOE_EXPERTS_MQ6",
+            "HIPFIRE_MOE_DOWN_MQ6",
+            "HIPFIRE_MOE_EXPERTS_MQ5",
+            "HIPFIRE_MOE_DOWN_MQ5",
+        ] {
+            assert!(hipfire_config::developer_var(var).is_err(), "{var} is set");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let st_path = dir.path().join("experts.safetensors");
+        let bf16 = synth_bf16();
+        let view = TensorView::new(Dtype::BF16, vec![N_EXP, M, K], &bf16).unwrap();
+        serialize_to_file([(NAME, view)], None, &st_path).unwrap();
+        let st_files = vec![SafetensorsFile::open(&st_path).unwrap()];
+        let (meta, raw_data) = st_files[0].tensor_data(NAME).unwrap();
+        let imx_path = write_imatrix(dir.path());
+        let imatrix = Some(gguf_input::GgufFile::open(&imx_path).unwrap());
+        let ctx = PerTensorCtx {
+            name: NAME,
+            file_idx: 0,
+            n_elements: N_EXP * M * K,
+            arch_id: 5,
+            is_vision: false,
+        };
+        let mut hfq_tensors: Vec<HfqTensor> = Vec::new();
+        let mut quantized_params = 0u64;
+        let mut spill: Option<TensorSpill> = None;
+        let handled = handle_moe_expert_3d(
+            &ctx,
+            meta,
+            raw_data,
+            true,
+            false,
+            &HashMap::new(),
+            &std::collections::HashSet::new(),
+            &imatrix,
+            &tier_map,
+            graded,
+            0.25,
+            &None,
+            false, // use_gptq_e8
+            false, // use_mq6g256
+            false, // use_mq4g256
+            true,  // use_mq4v2 (`--format mq4`)
+            false, // use_mq4v2_lloyd
+            false, // use_mq4_mq6exp
+            false, // use_mq4_mq2lloydexp
+            false, // use_mq4_mq2glexp
+            false, // use_mq4_mq2lloyd_native
+            false, // use_mq4_mq2lloyd_kmap
+            false, // use_mq4_mq2lloyd_imatrix
+            false, // use_mq4_mq3lloyd_kmap
+            false, // use_mq4_mqlloyd_tiered
+            false, // use_mq4_mqlloyd_antirez
+            false, // use_mq4_mqlloyd_antirez_gptq
+            false, // use_mq4_mq2lloyd_gptq_all
+            false, // use_mq5g256
+            false, // use_hfq6
+            false, // use_hfq4g256
+            false, // use_hfq_mixed
+            false, // use_mfp4e8
+            false, // use_mfp4e8soa
+            false, // use_mq3g256
+            false, // use_mq2g256_lloyd
+            false, // use_mq3g256_lloyd
+            false, // routed_gl
+            false, // moe_expert_down_sym
+            &Some(imx_path.clone()),
+            false,
+            &None,
+            reap_overlay::ReapArch::Qwen35,
+            &st_files,
+            &HashMap::new(),
+            &mut hfq_tensors,
+            &mut quantized_params,
+            &mut spill,
+        );
+        assert!(handled, "handler must claim the stacked expert tensor");
+        hfq_tensors
+    }
+
+    fn encode(qt: QuantType, w: &[f32]) -> Vec<u8> {
+        let s1 = gen_fwht_signs(42, 256);
+        let s2 = gen_fwht_signs(1042, 256);
+        match qt {
+            QuantType::MQ4G256 => quantize_mq4g256(w, &s1, &s2),
+            QuantType::MQ4G256V2 => quantize_mq4g256v2_selected(w, M, K, &s1, &s2),
+            QuantType::MQ6G256 => quantize_mq6g256(w, &s1, &s2),
+            QuantType::MQ3G256Lloyd => quantize_mq3g256_lloyd(w, &s1, &s2),
+            QuantType::MQ2G256Lloyd => quantize_mq2g256_lloyd(w, &s1, &s2),
+            other => panic!("fixture does not expect {other:?}"),
+        }
+    }
+
+    /// Asserts, per expert: sidecar present => weights == encode(W·s) and the
+    /// sidecar holds s; sidecar absent => weights == encode(W). Returns the
+    /// emitted (qt, has_sidecar) per expert.
+    fn check_sidecar_iff_prescaled(tensors: &[HfqTensor]) -> Vec<(QuantType, bool)> {
+        let bf16 = synth_bf16();
+        let imx = in_sum2();
+        let by_name: HashMap<&str, &HfqTensor> =
+            tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+        assert_eq!(by_name.len(), tensors.len(), "duplicate tensor names");
+        let n_sidecars = tensors
+            .iter()
+            .filter(|t| t.name.ends_with(".awq_scale.weight"))
+            .count();
+        let mut seen = Vec::new();
+        for e in 0..N_EXP {
+            let w = by_name[format!("{PARENT}{e}.down_proj.weight").as_str()];
+            let side = by_name.get(format!("{PARENT}{e}.down_proj.awq_scale.weight").as_str());
+            let raw = &bf16[e * M * K * 2..(e + 1) * M * K * 2];
+            let unscaled: Vec<f32> = raw
+                .chunks_exact(2)
+                .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+                .collect();
+            let s = compute_awq_scales(&imx[e * K..(e + 1) * K], ALPHA);
+            let mut scaled = unscaled.clone();
+            awq_pre_scale_weights(&mut scaled, M, K, &s);
+            assert_ne!(
+                encode(w.quant_type, &scaled),
+                encode(w.quant_type, &unscaled)
+            );
+            match side {
+                Some(sc) => {
+                    assert_eq!(
+                        sc.data,
+                        awq_scales_to_f16_bytes(&s),
+                        "expert {e} sidecar bytes"
+                    );
+                    assert!(
+                        w.data == encode(w.quant_type, &scaled),
+                        "expert {e} ({:?}) ships an awq_scale sidecar but its weights are not pre-scaled by it (stray sidecar)",
+                        w.quant_type
+                    );
+                }
+                None => assert!(
+                    w.data == encode(w.quant_type, &unscaled),
+                    "expert {e} ({:?}) has no sidecar but its weights are not the plain encode",
+                    w.quant_type
+                ),
+            }
+            seen.push((w.quant_type, side.is_some()));
+        }
+        assert_eq!(
+            n_sidecars,
+            seen.iter().filter(|(_, s)| *s).count(),
+            "orphan sidecar"
+        );
+        assert_eq!(tensors.len(), N_EXP + n_sidecars);
+        seen
+    }
+
+    /// Positive control: without tier map / graded, the AWQ arm runs, so every
+    /// expert must carry a sidecar AND pre-scaled weights (proves the fixture
+    /// really arms expert AWQ, so the tests below cannot pass vacuously). The
+    /// fixture sets `use_mq4v2` (`--format mq4`), so the AWQ arm writes qt44.
+    #[test]
+    fn awq_arm_ships_sidecars_with_prescaled_weights() {
+        in_awq_child("awq_arm_ships_sidecars_with_prescaled_weights", || {
+            let seen = check_sidecar_iff_prescaled(&run(None, false));
+            assert_eq!(seen, vec![(QuantType::MQ4G256V2, true); N_EXP]);
+        });
+    }
+
+    #[test]
+    fn tier_map_experts_ship_no_stray_awq_sidecar() {
+        in_awq_child("tier_map_experts_ship_no_stray_awq_sidecar", || {
+            let map = HashMap::from([
+                ((LAYER, 0), QuantType::MQ4G256),
+                ((LAYER, 1), QuantType::MQ3G256Lloyd),
+                ((LAYER, 2), QuantType::MQ6G256),
+                // expert 3 unmapped -> MQ4G256 fallback
+            ]);
+            let seen = check_sidecar_iff_prescaled(&run(Some(map), false));
+            assert_eq!(
+                seen,
+                vec![
+                    (QuantType::MQ4G256, false),
+                    (QuantType::MQ3G256Lloyd, false),
+                    (QuantType::MQ6G256, false),
+                    (QuantType::MQ4G256, false),
+                ]
+            );
+        });
+    }
+
+    /// No `.counts` in the fixture imatrix, so graded sends every expert to
+    /// MQ2-Lloyd.
+    #[test]
+    fn graded_experts_ship_no_stray_awq_sidecar() {
+        in_awq_child("graded_experts_ship_no_stray_awq_sidecar", || {
+            let seen = check_sidecar_iff_prescaled(&run(None, true));
+            assert_eq!(seen, vec![(QuantType::MQ2G256Lloyd, false); N_EXP]);
+        });
     }
 }

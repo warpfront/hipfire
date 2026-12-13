@@ -338,19 +338,23 @@ pub enum SealedBound {
 }
 
 /// What the table index of an entry load is. Canonical text: `load@<pc>`,
-/// `karg32:<offset>`.
+/// `karg32:<offset>`, `readfirstlane@<pc>`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum SealedIndex {
     /// The 32-bit value loaded by the instruction at layout position `pc`.
     Load { pc: u32 },
     /// The kernarg scalar at this byte offset.
     Kernarg { offset: u32 },
+    /// The scalar result of the wave32 `v_readfirstlane_b32` at layout
+    /// position `pc`.
+    ReadFirstLane { pc: u32 },
 }
 impl std::fmt::Display for SealedIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Load { pc } => write!(f, "load@{pc}"),
             Self::Kernarg { offset } => write!(f, "karg32:{offset}"),
+            Self::ReadFirstLane { pc } => write!(f, "readfirstlane@{pc}"),
         }
     }
 }

@@ -204,16 +204,8 @@ pub struct Gpus {
 
 const DEFAULT_VRAM_TOLERANCE_GB: f64 = 2.0;
 
-/// Kill switch for the symmetric direct-peer-read TP allreduce:
-/// `HIPFIRE_TP_PEER_DIRECT=0` restores the rooted gather/fold/broadcast.
-/// Default on for the n == 2 peer-access fast path.
-fn tp_peer_direct_enabled() -> bool {
-    hipfire_config::developer_bool("HIPFIRE_TP_PEER_DIRECT", true)
-}
-
-/// Architecture defaults for the homogeneous TP2 whole-token decode graph
-/// when `HIPFIRE_TP_FULL_GRAPH` is unset. Both admitted exact architectures
-/// have an independent hardware receipt and retain `=0` as the kill switch.
+/// Architecture defaults for the homogeneous TP2 whole-token decode graph.
+/// Both admitted exact architectures have an independent hardware receipt.
 ///
 /// gfx1100: 2x W7900, Qwen3.8-27B mq4-xts, 3 fresh processes per arm,
 /// 47.8 -> 53.2 tok/s median (+11.30%); 100 exact graph replays and six
@@ -223,8 +215,7 @@ const GFX1100_TP2_WHOLE_TOKEN_GRAPH_DEFAULT: bool = true;
 /// 19.99 -> 18.55 ms/token at ctx 128 and 20.59 -> 18.97 ms/token at ctx 8192;
 /// rank-0 logits byte-identical on every token.
 const GFX1201_TP2_WHOLE_TOKEN_GRAPH_DEFAULT: bool = true;
-/// gfx1201 TP4 (bf16 peer-push exchange): whole-token graph default when
-/// `HIPFIRE_TP_FULL_GRAPH` is unset.
+/// gfx1201 TP4 (bf16 peer-push exchange): whole-token graph default.
 const GFX1201_TPN_WHOLE_TOKEN_GRAPH_DEFAULT: bool = true;
 
 /// The exact homogeneous TP2 meshes the whole-token graph route admits.
@@ -249,67 +240,48 @@ fn tp2_graph_topology<'a>(
     }
 }
 
-/// Tri-state whole-token graph request (`HIPFIRE_TP_FULL_GRAPH`): `"1"` opts
-/// in, `"0"` opts out, anything else (unset, empty, other spellings) takes
-/// the architecture default on an admitted homogeneous TP2 mesh, off
-/// otherwise.
-fn tp_full_graph_requested(raw: Option<&str>, topology: Option<Tp2GraphTopology>) -> bool {
-    match raw {
-        Some("1") => true,
-        Some("0") => false,
-        _ => match topology {
-            Some(Tp2GraphTopology::Gfx1100) => GFX1100_TP2_WHOLE_TOKEN_GRAPH_DEFAULT,
-            Some(Tp2GraphTopology::Gfx1201) => GFX1201_TP2_WHOLE_TOKEN_GRAPH_DEFAULT,
-            None => false,
-        },
+/// Whole-token graph request for a TP2 mesh: the architecture default on an
+/// admitted homogeneous pair, off otherwise.
+fn tp_full_graph_requested(topology: Option<Tp2GraphTopology>) -> bool {
+    match topology {
+        Some(Tp2GraphTopology::Gfx1100) => GFX1100_TP2_WHOLE_TOKEN_GRAPH_DEFAULT,
+        Some(Tp2GraphTopology::Gfx1201) => GFX1201_TP2_WHOLE_TOKEN_GRAPH_DEFAULT,
+        None => false,
     }
-}
-
-fn tp_full_graph_env() -> Option<String> {
-    hipfire_config::developer_var("HIPFIRE_TP_FULL_GRAPH").ok()
-}
-
-fn tp_peer_alternating_env() -> Option<String> {
-    hipfire_config::developer_var("HIPFIRE_TP_PEER_ALTERNATING").ok()
 }
 
 /// Alternating-partial producer-only synchronization for the TP2
 /// direct-peer reduction ([`Gpus::all_reduce_sum_f32_peer_direct_add_alternating`]).
-/// `HIPFIRE_TP_PEER_ALTERNATING=1` enables it and `0` disables it (and with
+/// `HIPFIRE_TP_PEER_ALTERNATING=1` (`FeatureFlags::tp_peer_alternating`
+/// `Some(true)`) enables it and `0` disables it (and with
 /// it the whole-token graph, whose captured reduction is this protocol).
 /// Unset follows the mesh's effective whole-token graph request
 /// ([`tp_full_graph_requested`]): off by default, on whenever the graph is
 /// effectively requested for this mesh's arch.
-fn tp_peer_alternating_requested(raw: Option<&str>, full_graph: bool) -> bool {
-    match raw {
-        Some("1") => true,
-        Some("0") => false,
-        _ => full_graph,
-    }
+fn tp_peer_alternating_requested(explicit: Option<bool>, full_graph: bool) -> bool {
+    explicit.unwrap_or(full_graph)
 }
 
-/// Effective alternating decision for a mesh: resolves the tri-state full
-/// graph request for the mesh's topology, then lets an unset alternating
-/// knob follow it.
+/// Effective alternating decision for a mesh: resolves the whole-token graph
+/// request for the mesh's topology, then lets an unset alternating knob
+/// follow it.
 fn tp_peer_alternating_for_mesh<'a>(
-    alternating_raw: Option<&str>,
-    full_graph_raw: Option<&str>,
+    alternating: Option<bool>,
     arches: impl ExactSizeIterator<Item = &'a str>,
 ) -> bool {
     tp_peer_alternating_requested(
-        alternating_raw,
-        tp_full_graph_requested(full_graph_raw, tp2_graph_topology(arches)),
+        alternating,
+        tp_full_graph_requested(tp2_graph_topology(arches)),
     )
 }
 
 // Defer snapshot reads until earlier opt-ins pass, just like the decode gate.
 fn tp2_whole_token_graph_admitted<'a>(
     full_graph: bool,
-    peer_direct: impl FnOnce() -> bool,
     peer_alternating: impl FnOnce() -> bool,
     arches: impl ExactSizeIterator<Item = &'a str>,
 ) -> bool {
-    full_graph && peer_direct() && peer_alternating() && tp2_graph_topology(arches).is_some()
+    full_graph && peer_alternating() && tp2_graph_topology(arches).is_some()
 }
 
 fn tp_graph_payload_layout(bytes: usize) -> Option<(usize, usize)> {
@@ -503,6 +475,45 @@ impl Gpus {
             tp_peer_push: None,
             mesh_execution: Default::default(),
         }
+    }
+
+    /// Lend a borrowed `gpu` to a one-owner `mesh` for `body`, then give it
+    /// back. For a caller that owns its `Gpu` by reference (the daemon) and
+    /// must still run on the mesh executor; `mesh` is the caller's persistent
+    /// one-device topology, so plans made against it stay valid across lends.
+    /// `body` must leave exactly the lent device in `devices`. A panic inside
+    /// aborts the process: unwinding would leave `gpu` moved out.
+    pub fn lend_single<R>(
+        gpu: &mut Gpu,
+        mesh: &DeviceMesh,
+        n_layers: usize,
+        body: impl FnOnce(&mut Gpus) -> R,
+    ) -> R {
+        assert_eq!(mesh.n_devices(), 1, "lend_single: a one-device mesh");
+        struct AbortOnUnwind;
+        impl Drop for AbortOnUnwind {
+            fn drop(&mut self) {
+                eprintln!("Gpus::lend_single: panic while the device was lent; aborting");
+                std::process::abort();
+            }
+        }
+        let guard = AbortOnUnwind;
+        // SAFETY: the value is written back below before `gpu` is observable
+        // again; any unwind in between aborts instead of dropping it twice.
+        let mut gpus = Self::single(unsafe { std::ptr::read(gpu) }, n_layers);
+        gpus.mesh = mesh.clone();
+        // A quarantine leaves the device here, so it always goes back.
+        gpus.mesh_execution.lent = true;
+        let result = body(&mut gpus);
+        let lent = gpus.devices.pop();
+        assert!(
+            gpus.devices.is_empty(),
+            "lend_single: body changed the device set"
+        );
+        // SAFETY: `gpu` still holds the moved-out bits; overwrite without dropping.
+        unsafe { std::ptr::write(gpu, lent.expect("lend_single: body removed the device")) };
+        std::mem::forget(guard);
+        result
     }
 
     /// Tensor-parallel constructor: bring up `tp_size` devices that each run
@@ -1495,21 +1506,17 @@ impl Gpus {
             && self.tp_graph_barrier_count == barriers
     }
 
-    /// Effective `HIPFIRE_TP_FULL_GRAPH` for this mesh: tri-state, with the
-    /// architecture default when unset.
+    /// Whole-token graph request for this mesh: the per-arch default.
     fn tp_full_graph_effective(&self) -> bool {
-        tp_full_graph_requested(
-            tp_full_graph_env().as_deref(),
-            tp2_graph_topology(self.devices.iter().map(|device| device.arch.as_str())),
-        )
+        let topology = tp2_graph_topology(self.devices.iter().map(|device| device.arch.as_str()));
+        tp_full_graph_requested(topology)
     }
 
     /// Effective `HIPFIRE_TP_PEER_ALTERNATING` for this mesh: an unset knob
     /// follows [`Self::tp_full_graph_effective`].
     fn tp_peer_alternating_effective(&self) -> bool {
         tp_peer_alternating_for_mesh(
-            tp_peer_alternating_env().as_deref(),
-            tp_full_graph_env().as_deref(),
+            rdna_compute::FeatureFlags::process().tp_peer_alternating,
             self.devices.iter().map(|device| device.arch.as_str()),
         )
     }
@@ -1517,20 +1524,17 @@ impl Gpus {
     fn tp2_whole_token_graph_requested(&self) -> bool {
         tp2_whole_token_graph_admitted(
             self.tp_full_graph_effective(),
-            tp_peer_direct_enabled,
             || self.tp_peer_alternating_effective(),
             self.devices.iter().map(|device| device.arch.as_str()),
         )
     }
 
     /// Load-time half of the homogeneous gfx1100/gfx1201 TP2 whole-token
-    /// decode graph (`HIPFIRE_TP_FULL_GRAPH`: `1` opts in, `0` opts out,
-    /// unset takes the architecture default — on for exact gfx1100 and
-    /// gfx1201 TP2 pairs).
+    /// decode graph (on for exact gfx1100 and gfx1201 TP2 pairs).
     /// Call before [`Self::enable_peer_all`], as
     /// for the gfx1201 signal tape. Returns `Ok(false)` and touches nothing
-    /// unless the graph is requested, both the direct-peer and alternating
-    /// protocols are enabled, and the mesh is exactly two gfx1100 ranks or
+    /// unless the graph is requested, the alternating
+    /// protocol is enabled, and the mesh is exactly two gfx1100 ranks or
     /// exactly two gfx1201 ranks.
     /// Otherwise prepares `barriers` signal generations (resolving the signal
     /// kernels now, since JIT is not capture-safe) and the coherent payload
@@ -1548,26 +1552,21 @@ impl Gpus {
         Ok(true)
     }
 
-    /// Whether `HIPFIRE_TP_FULL_GRAPH` (tri-state, default
-    /// [`GFX1201_TPN_WHOLE_TOKEN_GRAPH_DEFAULT`]) requests the whole-token
-    /// graph for this mesh of four gfx1201 ranks.
+    /// Whether this mesh of four gfx1201 ranks takes the whole-token graph
+    /// ([`GFX1201_TPN_WHOLE_TOKEN_GRAPH_DEFAULT`]).
     fn tp_push_whole_token_graph_requested(&self) -> bool {
         let n = self.devices.len();
         if n != 4 || self.devices.iter().any(|gpu| !gpu.arch_caps.is_gfx1201()) {
             return false;
         }
-        match tp_full_graph_env().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => GFX1201_TPN_WHOLE_TOKEN_GRAPH_DEFAULT,
-        }
+        GFX1201_TPN_WHOLE_TOKEN_GRAPH_DEFAULT
     }
 
     /// Load-time half of the gfx1201 TP4 whole-token decode graph: when
-    /// requested (`HIPFIRE_TP_FULL_GRAPH`, and `HIPFIRE_TP_PEER_PUSH` not `0`)
-    /// allocate the peer-VRAM mailboxes and resolve the kernel. Call before peer
-    /// access is enabled. Returns whether the route is prepared; qualification
-    /// runs in [`Self::enable_peer_all`].
+    /// requested (unless `HIPFIRE_TP_PEER_PUSH` is `0`) allocate the peer-VRAM
+    /// mailboxes and resolve the kernel. Call before peer access is enabled.
+    /// Returns whether the route is prepared; qualification runs in
+    /// [`Self::enable_peer_all`].
     pub fn prepare_tp_push_whole_token_graph(&mut self, payload_bytes: usize) -> bool {
         if !self.tp_push_whole_token_graph_requested() {
             return false;
@@ -2975,13 +2974,12 @@ impl Gpus {
     /// rank.
     ///
     /// Two ranks take the symmetric direct-peer read
-    /// ([`Self::all_reduce_sum_f32_peer_direct_add`]; kill switch
-    /// `HIPFIRE_TP_PEER_DIRECT=0`); any other rank count uses the rooted
+    /// ([`Self::all_reduce_sum_f32_peer_direct_add`]); any other rank count
+    /// (or no peer access) uses the rooted
     /// gather/fold/broadcast. `partial_slot` is `Some(0 | 1)` only when the
     /// caller alternates two distinct partial buffers on consecutive calls;
     /// with the alternating protocol effectively enabled for this mesh
-    /// (`HIPFIRE_TP_PEER_ALTERNATING`, following the effective
-    /// `HIPFIRE_TP_FULL_GRAPH` when unset)
+    /// (`HIPFIRE_TP_PEER_ALTERNATING`, unset: follows the per-arch graph default)
     /// such calls take [`Self::all_reduce_sum_f32_peer_direct_add_alternating`],
     /// which is also the only reduction the TP2 whole-token graph can
     /// capture. `None`, or the protocol disabled, keeps the ordinary
@@ -3007,7 +3005,7 @@ impl Gpus {
         if let Some(fmt) = self.tp_exchange16_for(rows, count) {
             return self.all_reduce_peer_add16(fmt, partials, residuals, count, partial_slot);
         }
-        if self.devices.len() != 2 || !self.peer_access_enabled || !tp_peer_direct_enabled() {
+        if self.devices.len() != 2 || !self.peer_access_enabled {
             return self.all_reduce_sum_f32_peer_rooted_add(partials, residuals, count);
         }
         match partial_slot {
@@ -3859,18 +3857,15 @@ mod tests {
     #[test]
     fn tp2_whole_token_graph_requires_all_opt_ins() {
         for full_graph in [false, true] {
-            for peer_direct in [false, true] {
-                for peer_alternating in [false, true] {
-                    assert_eq!(
-                        tp2_whole_token_graph_admitted(
-                            full_graph,
-                            || peer_direct,
-                            || peer_alternating,
-                            ["gfx1100", "gfx1100"].into_iter(),
-                        ),
-                        full_graph && peer_direct && peer_alternating,
-                    );
-                }
+            for peer_alternating in [false, true] {
+                assert_eq!(
+                    tp2_whole_token_graph_admitted(
+                        full_graph,
+                        || peer_alternating,
+                        ["gfx1100", "gfx1100"].into_iter(),
+                    ),
+                    full_graph && peer_alternating,
+                );
             }
         }
     }
@@ -3879,14 +3874,7 @@ mod tests {
     fn tp2_whole_token_graph_short_circuits_disabled_opt_ins() {
         assert!(!tp2_whole_token_graph_admitted(
             false,
-            || panic!("direct flag must not be read when full graph is off"),
             || panic!("alternating flag must not be read when full graph is off"),
-            ["gfx1100", "gfx1100"].into_iter(),
-        ));
-        assert!(!tp2_whole_token_graph_admitted(
-            true,
-            || false,
-            || panic!("alternating flag must not be read when direct peer is off"),
             ["gfx1100", "gfx1100"].into_iter(),
         ));
     }
@@ -3922,7 +3910,7 @@ mod tests {
                 "must refuse {arches:?}",
             );
             assert!(
-                !tp2_whole_token_graph_admitted(true, || true, || true, arches.iter().copied()),
+                !tp2_whole_token_graph_admitted(true, || true, arches.iter().copied()),
                 "must reject {arches:?}",
             );
         }
@@ -3930,37 +3918,26 @@ mod tests {
             assert!(tp2_whole_token_graph_admitted(
                 true,
                 || true,
-                || true,
                 arches.into_iter(),
             ));
         }
     }
 
     #[test]
-    fn tp_full_graph_is_tri_state_with_arch_default() {
-        let gfx1100 = Some(Tp2GraphTopology::Gfx1100);
-        let gfx1201 = Some(Tp2GraphTopology::Gfx1201);
-        // Each admitted exact topology follows its independently promoted
-        // default; unsupported topologies stay off.
-        for raw in [None, Some(""), Some("true"), Some("false"), Some(" 1")] {
-            assert_eq!(
-                tp_full_graph_requested(raw, gfx1100),
-                GFX1100_TP2_WHOLE_TOKEN_GRAPH_DEFAULT,
-            );
-            assert_eq!(
-                tp_full_graph_requested(raw, gfx1201),
-                GFX1201_TP2_WHOLE_TOKEN_GRAPH_DEFAULT,
-            );
-            assert!(!tp_full_graph_requested(raw, None));
-        }
-        for topology in [gfx1100, gfx1201, None] {
-            assert!(tp_full_graph_requested(Some("1"), topology));
-            assert!(!tp_full_graph_requested(Some("0"), topology));
-        }
+    fn tp_full_graph_defaults_per_topology() {
+        assert_eq!(
+            tp_full_graph_requested(Some(Tp2GraphTopology::Gfx1100)),
+            GFX1100_TP2_WHOLE_TOKEN_GRAPH_DEFAULT,
+        );
+        assert_eq!(
+            tp_full_graph_requested(Some(Tp2GraphTopology::Gfx1201)),
+            GFX1201_TP2_WHOLE_TOKEN_GRAPH_DEFAULT,
+        );
+        assert!(!tp_full_graph_requested(None));
     }
 
     #[test]
-    fn tp2_whole_token_graph_defaults_on_for_admitted_pairs_and_honors_zero() {
+    fn tp2_whole_token_graph_defaults_on_for_admitted_pairs() {
         for (arches, arch_default) in [
             (
                 ["gfx1100", "gfx1100"],
@@ -3971,31 +3948,27 @@ mod tests {
                 GFX1201_TP2_WHOLE_TOKEN_GRAPH_DEFAULT,
             ),
         ] {
-            let full_graph =
-                |raw| tp_full_graph_requested(raw, tp2_graph_topology(arches.into_iter()));
-            assert_eq!(full_graph(None), arch_default);
+            let full_graph = tp_full_graph_requested(tp2_graph_topology(arches.into_iter()));
+            assert_eq!(full_graph, arch_default);
             assert!(tp2_whole_token_graph_admitted(
-                full_graph(Some("1")),
-                || true,
-                || tp_peer_alternating_for_mesh(None, Some("1"), arches.into_iter()),
+                full_graph,
+                || tp_peer_alternating_for_mesh(None, arches.into_iter()),
                 arches.into_iter(),
             ));
             assert!(!tp2_whole_token_graph_admitted(
-                full_graph(Some("0")),
-                || panic!("direct flag must not be read when full graph is off"),
-                || panic!("alternating flag must not be read when full graph is off"),
+                full_graph,
+                || tp_peer_alternating_for_mesh(Some(false), arches.into_iter()),
                 arches.into_iter(),
             ));
         }
-        // Mixed and 3-rank meshes refuse even an explicit `1`.
+        // Mixed and 3-rank meshes refuse the graph.
         for arches in [
             &["gfx1100", "gfx1201"][..],
             &["gfx1201", "gfx1201", "gfx1201"][..],
         ] {
             assert!(!tp2_whole_token_graph_admitted(
-                tp_full_graph_requested(Some("1"), tp2_graph_topology(arches.iter().copied())),
-                || true,
-                || tp_peer_alternating_for_mesh(None, Some("1"), arches.iter().copied()),
+                tp_full_graph_requested(tp2_graph_topology(arches.iter().copied())),
+                || tp_peer_alternating_for_mesh(None, arches.iter().copied()),
                 arches.iter().copied(),
             ));
         }
@@ -4004,17 +3977,14 @@ mod tests {
     #[test]
     fn tp_peer_alternating_inherits_graph_unless_explicitly_set() {
         for full_graph in [false, true] {
-            for raw in [None, Some(""), Some("true"), Some("false"), Some(" 1")] {
-                assert_eq!(tp_peer_alternating_requested(raw, full_graph), full_graph);
-            }
-            assert!(tp_peer_alternating_requested(Some("1"), full_graph));
-            assert!(!tp_peer_alternating_requested(Some("0"), full_graph));
+            assert_eq!(tp_peer_alternating_requested(None, full_graph), full_graph);
+            assert!(tp_peer_alternating_requested(Some(true), full_graph));
+            assert!(!tp_peer_alternating_requested(Some(false), full_graph));
         }
         assert!(!tp_peer_alternating_requested(None, false));
         assert!(!tp2_whole_token_graph_admitted(
             true,
-            || true,
-            || tp_peer_alternating_requested(Some("0"), true),
+            || tp_peer_alternating_requested(Some(false), true),
             ["gfx1100", "gfx1100"].into_iter(),
         ));
     }
@@ -4024,29 +3994,13 @@ mod tests {
         for arches in [["gfx1100", "gfx1100"], ["gfx1201", "gfx1201"]] {
             // Unset follows the effective (arch-default) graph request.
             assert_eq!(
-                tp_peer_alternating_for_mesh(None, None, arches.into_iter()),
-                tp_full_graph_requested(None, tp2_graph_topology(arches.into_iter())),
+                tp_peer_alternating_for_mesh(None, arches.into_iter()),
+                tp_full_graph_requested(tp2_graph_topology(arches.into_iter())),
             );
-            // Explicit graph `1` turns an unset alternating knob on; graph
-            // `0` keeps it off; an explicit alternating knob always wins.
-            assert!(tp_peer_alternating_for_mesh(
-                None,
-                Some("1"),
-                arches.into_iter()
-            ));
+            // An explicit alternating knob always wins over the graph request.
+            assert!(tp_peer_alternating_for_mesh(Some(true), arches.into_iter()));
             assert!(!tp_peer_alternating_for_mesh(
-                None,
-                Some("0"),
-                arches.into_iter()
-            ));
-            assert!(tp_peer_alternating_for_mesh(
-                Some("1"),
-                None,
-                arches.into_iter()
-            ));
-            assert!(!tp_peer_alternating_for_mesh(
-                Some("0"),
-                Some("1"),
+                Some(false),
                 arches.into_iter()
             ));
         }

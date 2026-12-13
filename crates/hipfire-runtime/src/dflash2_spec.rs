@@ -33,8 +33,8 @@
 //! Chain only: there is no tree arm (the selector is the proposal).
 
 use crate::dflash::{
-    draft_forward_based, propose_candidates_device_penalized, DflashConfig, DflashScratch,
-    SelectorPenalty,
+    draft_forward_based, propose_candidates_device_penalized, propose_candidates_selector_traced,
+    DflashCandidateProposal, DflashConfig, DflashScratch, SelectorLogits, SelectorPenalty,
 };
 use crate::dflash::{DflashWeights, DFLASH_BLOCK_MAX};
 use crate::hfq::HfqFile;
@@ -47,7 +47,7 @@ use crate::spec::{
 use crate::spec_sampling::{
     accept_sampled_prefix, PenaltyHistory, SampleSpec, SparseDist, SpecRng,
 };
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 use std::path::Path;
 
 /// One draft window as the oracle sees it: what the draft forward and the
@@ -72,7 +72,7 @@ pub struct DraftWindowTrace {
 static WINDOW_TRACE: std::sync::Mutex<Option<Vec<DraftWindowTrace>>> = std::sync::Mutex::new(None);
 /// 0 = follow `HIPFIRE_DFLASH_DRAFT_GRAPH`, 1 = force off, 2 = force on.
 static DRAFT_GRAPH_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// 0 = follow `HIPFIRE_DFLASH_DRAFT_PENALTY`, 1 = force off, 2 = force on.
+/// 0 = default (on), 1 = force off, 2 = force on.
 static DRAFT_PENALTY_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Developer oracle hook: from now on every speculator window records a
@@ -104,7 +104,7 @@ pub fn set_draft_graph_override(on: Option<bool>) {
 }
 
 /// Developer oracle hook: force the draft-side penalty on (`Some(true)`), off
-/// (`Some(false)`), or back to `HIPFIRE_DFLASH_DRAFT_PENALTY` (`None`) for every
+/// (`Some(false)`), or back to the default, on (`None`), for every
 /// speculator built after this call.
 pub fn set_draft_penalty_override(on: Option<bool>) {
     let v = match on {
@@ -116,15 +116,9 @@ pub fn set_draft_penalty_override(on: Option<bool>) {
 }
 
 /// Whether the selector penalizes its candidate scores like the target
-/// ([`SelectorPenalty`]): default on, `HIPFIRE_DFLASH_DRAFT_PENALTY=0` kills it,
-/// [`set_draft_penalty_override`] wins.
+/// ([`SelectorPenalty`]): default on, [`set_draft_penalty_override`] wins.
 fn draft_penalty_enabled() -> bool {
-    match DRAFT_PENALTY_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => hipfire_config::developer_var("HIPFIRE_DFLASH_DRAFT_PENALTY")
-            .map_or(true, |v| v.trim() != "0"),
-    }
+    DRAFT_PENALTY_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) != 1
 }
 
 fn fnv1a_f32_bits(v: &[f32]) -> u64 {
@@ -135,6 +129,102 @@ fn fnv1a_f32_bits(v: &[f32]) -> u64 {
         }
     }
     h
+}
+
+/// Developer oracle hook ([`set_head_hook`]): called at every speculator window with the draft's
+/// final rows `1..block` (`drafts_n` of them) before the target head runs.
+pub type HeadHook =
+    Box<dyn FnMut(&mut Gpu, &mut dyn SpecTarget, &GpuTensor, usize) -> Result<(), String> + Send>;
+
+static HEAD_HOOK: std::sync::Mutex<Option<HeadHook>> = std::sync::Mutex::new(None);
+
+/// Developer oracle hook: install (or, with `None`, remove) a callback run at every speculator
+/// window right after the draft forward, with the draft's final hidden rows. The ranked-head
+/// oracle compares the dense and ranked selector inputs there. Process-wide.
+pub fn set_head_hook(hook: Option<HeadHook>) {
+    *HEAD_HOOK.lock().unwrap() = hook;
+}
+
+fn run_head_hook(
+    gpu: &mut Gpu,
+    target: &mut dyn SpecTarget,
+    hidden_rows: &GpuTensor,
+    drafts_n: usize,
+) -> Result<(), String> {
+    match HEAD_HOOK.lock().unwrap().as_mut() {
+        Some(hook) => hook(gpu, target, hidden_rows, drafts_n),
+        None => Ok(()),
+    }
+}
+
+/// The selector's proposal over the target head's draft rows: from the target's ranked head
+/// when it has one ([`SpecTarget::lm_head_topk_ranked_device`]; the dense logits are computed
+/// only for a window it cannot certify), else from the dense logits. `who` names the caller in
+/// a selector error.
+#[allow(clippy::too_many_arguments)]
+fn propose_over_head(
+    gpu: &mut Gpu,
+    target: &mut dyn SpecTarget,
+    who: &str,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden_rows: &GpuTensor,
+    drafts_n: usize,
+    anchor: u32,
+    temperature: f32,
+    uniforms: Option<&[f32]>,
+    penalty: Option<&mut SelectorPenalty<'_>>,
+) -> Result<DflashCandidateProposal, String> {
+    let k = weights.selector_top_k.unwrap_or(16);
+    let ranked = match (scratch.topk_ids.as_ref(), scratch.topk_vals.as_ref()) {
+        (Some(ids), Some(vals)) if weights.has_candidate_selector() && (1..=16).contains(&k) => {
+            target.lm_head_topk_ranked_device(
+                gpu,
+                hidden_rows,
+                drafts_n,
+                k,
+                &ids.sub_offset(0, drafts_n * k),
+                &vals.sub_offset(0, drafts_n * k),
+            )?
+        }
+        _ => false,
+    };
+    if ranked {
+        let mut dense = |gpu: &mut Gpu| {
+            target
+                .lm_head_logits_device(gpu, hidden_rows, drafts_n)
+                .map_err(|e| hip_bridge::HipError::new(0, &e))
+        };
+        return propose_candidates_selector_traced(
+            gpu,
+            weights,
+            scratch,
+            hidden_rows,
+            SelectorLogits::Ranked(&mut dense),
+            drafts_n,
+            anchor,
+            temperature,
+            uniforms,
+            penalty,
+            &mut |_| Ok(()),
+            None,
+        )
+        .map_err(|e| format!("{who} selector: {e}"));
+    }
+    let logits = target.lm_head_logits_device(gpu, hidden_rows, drafts_n)?;
+    propose_candidates_device_penalized(
+        gpu,
+        weights,
+        scratch,
+        hidden_rows,
+        &logits,
+        drafts_n,
+        anchor,
+        temperature,
+        uniforms,
+        penalty,
+    )
+    .map_err(|e| format!("{who} selector: {e}"))
 }
 
 /// Graph counters of the most recently freed speculator's scratch (oracle read-out).
@@ -150,7 +240,8 @@ pub fn last_draft_graph_stats() -> Option<crate::dflash::DraftGraphStats> {
 /// cumulative committed feature rows (`[rows × feature_width]` F32,
 /// the draft's context) and the target-minted verify scratch.
 pub struct Dflash2Speculator {
-    weights: DflashWeights,
+    /// Shared with the request contexts parked in lanes ([`Dflash2Lane`]).
+    weights: std::sync::Arc<DflashWeights>,
     scratch: DflashScratch,
     config: DflashConfig,
     /// Feature rows of committed positions `host_base..`, in order: grows by
@@ -432,8 +523,16 @@ impl Dflash2Speculator {
 }
 
 impl Speculator for Dflash2Speculator {
+    fn drafter_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn name(&self) -> &'static str {
         "dflash2"
+    }
+
+    fn session_route(&self) -> Option<crate::session_cache::SessionRoute> {
+        Some(crate::session_cache::SessionRoute::Ar)
     }
 
     fn prefill(
@@ -461,6 +560,25 @@ impl Speculator for Dflash2Speculator {
         if let Some(vs) = self.verify_scratch.as_mut() {
             vs.clear();
         }
+        // A long retry can prefill without the old rows, but an abort must
+        // leave those rows available if the next retry is shorter.
+        let mut saved_rows = None;
+        if cache_hit && prefill_start > 0 {
+            let first_read = self
+                .feature_window
+                .map_or(0, |window| prompt_tokens.len().saturating_sub(window));
+            if prefill_start <= first_read
+                && self.check_host_rows(self.host_tokens.len()).is_ok()
+                && self.can_resume_at(&prompt_tokens[..prefill_start], prefill_start)
+            {
+                let old_base = self.host_base;
+                if old_base <= prefill_start {
+                    let mut rows = std::mem::take(&mut self.target_hidden_host);
+                    rows.truncate((prefill_start - old_base) * self.row_elems());
+                    saved_rows = Some((rows, old_base));
+                }
+            }
+        }
         let (fill, start) = if cache_hit {
             self.reuse_host(prompt_tokens, prefill_start)?;
             (prefill_tokens, prefill_start)
@@ -469,6 +587,8 @@ impl Speculator for Dflash2Speculator {
             (prompt_tokens, 0)
         };
         self.check_host_rows(start)?;
+        let prefix_len = self.target_hidden_host.len();
+        let prefix_base = self.host_base;
         let advance = target.spec_advance(
             gpu,
             fill,
@@ -476,14 +596,23 @@ impl Speculator for Dflash2Speculator {
             !cache_hit,
             abort,
             Some(&mut self.target_hidden_host),
-        )?;
-        let (last_argmax, last_logits) = match advance {
+        );
+        if cache_hit && start > 0 && !matches!(advance.as_ref(), Ok(SpecAdvance::Ready { .. })) {
+            self.target_hidden_host.truncate(prefix_len);
+            self.host_base = prefix_base;
+            if let Some((rows, base)) = saved_rows.take() {
+                self.target_hidden_host = rows;
+                self.host_base = base;
+            }
+        }
+        let (last_argmax, last_logits) = match advance? {
             SpecAdvance::Aborted => return Ok(PrefillOutcome::Aborted),
             SpecAdvance::Ready {
                 last_argmax,
                 last_logits,
             } => (last_argmax, last_logits),
         };
+        drop(saved_rows);
         self.rebase_host(start + fill.len())?;
         self.host_tokens.extend_from_slice(fill);
         self.check_host_rows(start + fill.len())?;
@@ -547,46 +676,24 @@ impl Speculator for Dflash2Speculator {
         let b = self.block_size.min(max_emit).max(2);
         let h = self.config.hidden;
         let drafts_n = b - 1;
-
-        // Noise block [seed, MASK × (b-1)]: raw target embedding rows.
-        if self.mask_row.is_empty() {
-            self.mask_row = target.embed_row(gpu, self.config.mask_token_id)?;
-        }
-        let seed_row = target.embed_row(gpu, seed)?;
-        if seed_row.len() != h || self.mask_row.len() != h {
-            return Err(format!(
-                "Dflash2Speculator: target embedding rows have {} floats, the draft needs {h}",
-                seed_row.len()
-            ));
-        }
-        let mut noise = Vec::with_capacity(b * h);
-        noise.extend_from_slice(&seed_row);
-        for _ in 1..b {
-            noise.extend_from_slice(&self.mask_row);
-        }
-        // Context rows sit at their absolute positions, the block after them.
-        let positions_q: Vec<i32> = (position as i32..(position + b) as i32).collect();
-        let positions_k: Vec<i32> = (0..(position + b) as i32).collect();
         let traced = tracing_windows();
         let t_draft = traced.then(|| {
             let _ = gpu.hip.device_synchronize();
             std::time::Instant::now()
         });
-        draft_forward_based(
+        draft_forward_block(
             gpu,
+            target,
             &self.weights,
             &self.config,
-            Some(&noise),
-            Some(self.target_hidden_host.as_slice()),
-            self.host_base,
-            &positions_q,
-            &positions_k,
-            b,
-            position,
             &mut self.scratch,
-            false,
-        )
-        .map_err(|e| format!("Dflash2Speculator draft_forward: {e}"))?;
+            &mut self.mask_row,
+            &self.target_hidden_host,
+            self.host_base,
+            position,
+            seed,
+            b,
+        )?;
         let draft_ms = t_draft.map(|t| {
             let _ = gpu.hip.device_synchronize();
             t.elapsed().as_secs_f64() * 1e3
@@ -595,7 +702,7 @@ impl Speculator for Dflash2Speculator {
 
         // Selector over the target head's logits of the draft rows 1..b.
         let hidden_rows = self.scratch.x.sub_offset(h, drafts_n * h);
-        let logits = target.lm_head_logits_device(gpu, &hidden_rows, drafts_n)?;
+        run_head_hook(gpu, target, &hidden_rows, drafts_n)?;
         let sampled = self.sampled();
         let uniforms: Vec<f32> = if sampled {
             (0..drafts_n).map(|_| self.rng.next_f32()).collect()
@@ -609,19 +716,19 @@ impl Speculator for Dflash2Speculator {
             cfg: &self.penalty_cfg,
             history: &mut self.history,
         });
-        let proposal = propose_candidates_device_penalized(
+        let proposal = propose_over_head(
             gpu,
+            target,
+            "Dflash2Speculator",
             &self.weights,
             &self.scratch,
             &hidden_rows,
-            &logits,
             drafts_n,
             seed,
             if sampled { temp } else { 0.0 },
             sampled.then_some(uniforms.as_slice()),
             selector_penalty.as_mut(),
-        )
-        .map_err(|e| format!("Dflash2Speculator selector: {e}"))?;
+        )?;
         if let (Some(draft_ms), Some(t_selector)) = (draft_ms, t_selector) {
             let selector_ms = t_selector.elapsed().as_secs_f64() * 1e3;
             let hidden = gpu
@@ -829,7 +936,13 @@ impl Speculator for Dflash2Speculator {
             verify_scratch,
             ..
         } = *self;
-        weights.free_gpu(gpu);
+        if let Ok(weights) = std::sync::Arc::try_unwrap(weights) {
+            weights.free_gpu(gpu);
+        }
+        let (ranked, dense) = crate::dflash::ranked_head_counts();
+        if ranked > 0 {
+            eprintln!("[dflash2] ranked head: {ranked} windows, {dense} on the dense head");
+        }
         *LAST_GRAPH_STATS.lock().unwrap() = Some(scratch.draft_graph_stats());
         scratch.free_gpu(gpu);
         if let Some(vs) = verify_scratch {
@@ -1070,6 +1183,304 @@ fn verify_depth(confidence: &[f32]) -> usize {
     confident.max(1).min(confidence.len())
 }
 
+/// The draft forward of the noise block `[seed, MASK × (b-1)]` at `position`
+/// over the committed feature `rows` (from position `base`): the draft's
+/// final rows land in `scratch.x`. Fills `mask_row` on first use.
+#[allow(clippy::too_many_arguments)]
+fn draft_forward_block(
+    gpu: &mut Gpu,
+    target: &mut dyn SpecTarget,
+    weights: &DflashWeights,
+    config: &DflashConfig,
+    scratch: &mut DflashScratch,
+    mask_row: &mut Vec<f32>,
+    rows: &[f32],
+    base: usize,
+    position: usize,
+    seed: u32,
+    b: usize,
+) -> Result<(), String> {
+    let h = config.hidden;
+    // Noise block [seed, MASK × (b-1)]: raw target embedding rows.
+    if mask_row.is_empty() {
+        *mask_row = target.embed_row(gpu, config.mask_token_id)?;
+    }
+    let seed_row = target.embed_row(gpu, seed)?;
+    if seed_row.len() != h || mask_row.len() != h {
+        return Err(format!(
+            "Dflash2Speculator: target embedding rows have {} floats, the draft needs {h}",
+            seed_row.len()
+        ));
+    }
+    let mut noise = Vec::with_capacity(b * h);
+    noise.extend_from_slice(&seed_row);
+    for _ in 1..b {
+        noise.extend_from_slice(mask_row);
+    }
+    // Context rows sit at their absolute positions, the block after them.
+    let positions_q: Vec<i32> = (position as i32..(position + b) as i32).collect();
+    let positions_k: Vec<i32> = (0..(position + b) as i32).collect();
+    draft_forward_based(
+        gpu,
+        weights,
+        config,
+        Some(&noise),
+        Some(rows),
+        base,
+        &positions_q,
+        &positions_k,
+        b,
+        position,
+        scratch,
+        false,
+    )
+    .map_err(|e| format!("Dflash2Speculator draft_forward: {e}"))
+}
+
+/// A greedy request's draft context parked in a target lane
+/// ([`Dflash2Speculator::take_lane`]): its committed feature rows and its own
+/// draft scratch (the uploaded rows and their projection), over the
+/// speculator's shared weights. The lane drafts its windows
+/// ([`Self::draft`]); the target verifies them in its own batched step and
+/// hands the committed rows back ([`Self::commit`]).
+pub struct Dflash2Lane {
+    weights: std::sync::Arc<DflashWeights>,
+    config: DflashConfig,
+    scratch: DflashScratch,
+    rows: Vec<f32>,
+    base: usize,
+    tokens: Vec<u32>,
+    window: Option<usize>,
+    block: usize,
+    mask_row: Vec<f32>,
+}
+
+// SAFETY: a lane and the speculator it shares its weights with live on the
+// one thread that owns their GPU; the `Arc` only counts owners and is never
+// used from two threads at once.
+unsafe impl Send for Dflash2Lane {}
+
+impl Dflash2Lane {
+    fn row_elems(&self) -> usize {
+        self.config.feature_width()
+    }
+
+    /// Committed positions the feature rows end at.
+    pub fn position(&self) -> usize {
+        self.base + self.rows.len() / self.row_elems()
+    }
+
+    /// The greedy window at `position` on `seed`: the selector's drafts cut
+    /// to the confident prefix ([`verify_depth`]), at most `max_drafts` (0:
+    /// an AR row, nothing drafted). Exactly the drafts the singleton's
+    /// greedy window verifies for the same budget.
+    pub fn draft(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        max_drafts: usize,
+    ) -> Result<Vec<u32>, String> {
+        if self.position() != position {
+            return Err(format!(
+                "Dflash2Lane: feature rows end at {}, the window starts at {position}",
+                self.position()
+            ));
+        }
+        if max_drafts == 0 {
+            return Ok(Vec::new());
+        }
+        // The singleton's block for `max_emit = max_drafts + 1`.
+        let b = self.block.min(max_drafts + 1).max(2);
+        let drafts_n = b - 1;
+        draft_forward_block(
+            gpu,
+            target,
+            &self.weights,
+            &self.config,
+            &mut self.scratch,
+            &mut self.mask_row,
+            &self.rows,
+            self.base,
+            position,
+            seed,
+            b,
+        )?;
+        let h = self.config.hidden;
+        let hidden_rows = self.scratch.x.sub_offset(h, drafts_n * h);
+        let proposal = propose_over_head(
+            gpu,
+            target,
+            "Dflash2Lane",
+            &self.weights,
+            &self.scratch,
+            &hidden_rows,
+            drafts_n,
+            seed,
+            0.0,
+            None,
+            None,
+        )?;
+        let depth = verify_depth(&proposal.confidence);
+        Ok(proposal.tokens[..depth].to_vec())
+    }
+
+    /// The verify committed `tokens` (the window's seed and its accepted
+    /// drafts) at the context's end; `rows` holds at least their feature
+    /// rows, in order.
+    pub fn commit(&mut self, rows: &[f32], tokens: &[u32]) -> Result<(), String> {
+        let elems = tokens.len() * self.row_elems();
+        if rows.len() < elems {
+            return Err(format!(
+                "Dflash2Lane: {} feature floats, the commit of {} tokens needs {elems}",
+                rows.len(),
+                tokens.len()
+            ));
+        }
+        self.rows.extend_from_slice(&rows[..elems]);
+        self.tokens.extend_from_slice(tokens);
+        if let Some(window) = self.window {
+            let row_elems = self.row_elems();
+            self.base += trim_feature_rows(&mut self.rows, row_elems, window);
+        }
+        Ok(())
+    }
+
+    /// Whether the context holds every row through committed position `end`.
+    pub fn holds(&self, end: usize) -> bool {
+        (self.base..=self.position()).contains(&end)
+    }
+
+    /// Keep the context through committed position `end` (a cancelled lane
+    /// rewound to it). Whether it holds every row through `end`.
+    pub fn truncate(&mut self, end: usize) -> bool {
+        if !self.holds(end) {
+            return false;
+        }
+        if end < self.position() {
+            self.rows.truncate((end - self.base) * self.row_elems());
+            self.tokens.truncate(end);
+            // Device copies of rows at or past `end` are stale now.
+            self.scratch.reset_upload_tracking();
+        }
+        true
+    }
+
+    /// Free the lane's draft scratch (the weights stay with the speculator).
+    pub fn free(self, gpu: &mut Gpu) {
+        self.scratch.free_gpu(gpu);
+        if let Ok(weights) = std::sync::Arc::try_unwrap(self.weights) {
+            weights.free_gpu(gpu);
+        }
+    }
+}
+
+impl Dflash2Speculator {
+    /// Move the greedy request's draft context (its feature rows through
+    /// `position` and its draft scratch) into a lane; the speculator keeps a
+    /// fresh scratch (`spare`'s, a freed lane's, when given) and an empty
+    /// context, as after [`Speculator::reset`].
+    pub fn take_lane(
+        &mut self,
+        gpu: &mut Gpu,
+        position: usize,
+        spare: Option<Dflash2Lane>,
+    ) -> Result<Dflash2Lane, String> {
+        if self.sampled() || self.request.penalties_active() {
+            return Err("Dflash2Speculator: only a greedy neutral request drafts in a lane".into());
+        }
+        self.check_host_rows(position)?;
+        if self.host_tokens.len() != position {
+            return Err(format!(
+                "Dflash2Speculator: {} draft tokens, expected {position}",
+                self.host_tokens.len()
+            ));
+        }
+        let mut scratch = match spare {
+            Some(spare) => {
+                let mut scratch = spare.scratch;
+                scratch.reset_upload_tracking();
+                scratch
+            }
+            None => new_draft_scratch(
+                gpu,
+                &self.config,
+                self.block_size,
+                self.ctx_capacity,
+                self.weights.has_mq,
+            )?,
+        };
+        std::mem::swap(&mut scratch, &mut self.scratch);
+        if let Some(vs) = self.verify_scratch.as_mut() {
+            vs.clear();
+        }
+        Ok(Dflash2Lane {
+            weights: std::sync::Arc::clone(&self.weights),
+            config: self.config.clone(),
+            scratch,
+            rows: std::mem::take(&mut self.target_hidden_host),
+            base: std::mem::take(&mut self.host_base),
+            tokens: std::mem::take(&mut self.host_tokens),
+            window: self.feature_window,
+            block: self.block_size,
+            mask_row: self.mask_row.clone(),
+        })
+    }
+
+    /// The reverse of [`Self::take_lane`]: the lane's context becomes this
+    /// speculator's (a request continues live from its lane record). Returns
+    /// the speculator's own scratch as an empty spare lane.
+    pub fn adopt_lane(&mut self, mut lane: Dflash2Lane) -> Dflash2Lane {
+        std::mem::swap(&mut self.scratch, &mut lane.scratch);
+        self.target_hidden_host = std::mem::take(&mut lane.rows);
+        self.host_base = std::mem::take(&mut lane.base);
+        self.host_tokens = std::mem::take(&mut lane.tokens);
+        if let Some(vs) = self.verify_scratch.as_mut() {
+            vs.clear();
+        }
+        lane
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lane_context_is_parkable(
+    sampled: bool,
+    penalized: bool,
+    row_elems: usize,
+    rows_len: usize,
+    host_base: usize,
+    tokens_len: usize,
+    position: usize,
+    keep: usize,
+) -> bool {
+    !sampled
+        && !penalized
+        && row_elems > 0
+        && rows_len % row_elems == 0
+        && host_base.checked_add(rows_len / row_elems) == Some(position)
+        && tokens_len == position
+        // The lane must still hold the rows through `keep` to rewind to it.
+        && (host_base..=position).contains(&keep)
+}
+
+impl Dflash2Speculator {
+    /// Whether this greedy, neutral context is aligned for a lane at
+    /// `position` that keeps (rewinds to) its first `keep` rows.
+    pub fn can_park_lane(&self, position: usize, keep: usize) -> bool {
+        lane_context_is_parkable(
+            self.sampled(),
+            self.request.penalties_active(),
+            self.row_elems(),
+            self.target_hidden_host.len(),
+            self.host_base,
+            self.host_tokens.len(),
+            position,
+            keep,
+        )
+    }
+}
+
 /// The draft scratch [`build_dflash2_speculator`] runs on: an all-sliding
 /// draft was trained over its declared window, so it reads its context
 /// through the projected rows only and stages the raw feature rows from the
@@ -1127,6 +1538,7 @@ pub fn build_dflash2_speculator(
             "DFlash2 block {block} is outside 2..={DFLASH_BLOCK_MAX}"
         ));
     }
+    config.validate_causal_route()?;
     let target_streams = target.dflash_streams_per_layer();
     if target_streams != config.target_streams_per_layer {
         return Err(format!(
@@ -1171,7 +1583,7 @@ pub fn build_dflash2_speculator(
         }
     };
     Ok(Box::new(Dflash2Speculator {
-        weights,
+        weights: std::sync::Arc::new(weights),
         scratch,
         config,
         target_hidden_host: Vec::new(),
@@ -1348,6 +1760,36 @@ mod tests {
             0,
             "keep 0 never trims"
         );
+    }
+    #[test]
+    fn lane_parking_requires_a_greedy_neutral_aligned_context() {
+        assert!(lane_context_is_parkable(false, false, 4, 0, 20, 20, 20, 20));
+        assert!(lane_context_is_parkable(
+            false, false, 4, 12, 17, 20, 20, 20
+        ));
+        assert!(!lane_context_is_parkable(
+            true, false, 4, 12, 17, 20, 20, 20
+        ));
+        assert!(!lane_context_is_parkable(
+            false, true, 4, 12, 17, 20, 20, 20
+        ));
+        assert!(!lane_context_is_parkable(
+            false, false, 4, 11, 17, 20, 20, 20
+        ));
+        assert!(!lane_context_is_parkable(
+            false, false, 4, 12, 17, 19, 20, 20
+        ));
+        // A record that keeps a mark below the trimmed rows' base cannot
+        // rewind to it (HIPF-868).
+        assert!(lane_context_is_parkable(
+            false, false, 4, 12, 17, 20, 20, 17
+        ));
+        assert!(!lane_context_is_parkable(
+            false, false, 4, 12, 17, 20, 20, 16
+        ));
+        assert!(!lane_context_is_parkable(
+            false, false, 4, 12, 17, 20, 20, 21
+        ));
     }
 
     /// A session reuse keeps the host rows only when they were committed for
@@ -1776,6 +2218,7 @@ mod tests {
         let walk = |temp: f32, penalty: Option<&mut SelectorPenalty<'_>>| {
             propose_inner_capture(
                 vocab,
+                crate::dflash::SelectorScoring::Raw,
                 &pred,
                 &succ,
                 &proj,

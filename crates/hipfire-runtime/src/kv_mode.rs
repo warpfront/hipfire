@@ -594,6 +594,48 @@ pub fn resolve_qwen4(raw: &str, arch: &str) -> Result<ResolveResult, String> {
     })
 }
 
+/// Inkling-2 (arch 24) KV cache. The per-visit planes are F16 (the default,
+/// unchanged) or the shared Qwen Q8_0 layout (`q8`; `q8_0` is its GGML
+/// spelling). Nothing else has a constructor for the Inkling plane geometry, so
+/// every other string (fwht, fp8, bf16, a removed name) refuses the load by
+/// name instead of falling back.
+fn normalize_inkling2(raw: &str) -> Option<KvMode> {
+    match raw.trim() {
+        "" | "auto" | "f16" => Some(F16),
+        "q8" | "q8_0" => Some(Q8),
+        _ => None,
+    }
+}
+
+/// Inkling-2 site. Default F16: `auto` stays F16 until the Q8 receipts qualify
+/// it as a default.
+pub const INKLING2_POLICY: KvModePolicy = KvModePolicy {
+    site: "inkling2",
+    normalize_alias: normalize_inkling2,
+    accepted: &[F16, Q8],
+    default: F16,
+};
+
+/// Strict Inkling-2 resolution of `LoadCtx::kv_mode_override` (`None` = unset):
+/// `""`/`auto`/`f16` → [`F16`], `q8`/`q8_0` → [`Q8`], anything else is an error
+/// naming the string and the accepted set (never the [`resolve`] warn-default).
+pub fn resolve_inkling2(raw: Option<&str>) -> Result<KvMode, String> {
+    let raw = raw.unwrap_or("");
+    match (INKLING2_POLICY.normalize_alias)(raw) {
+        Some(m) if INKLING2_POLICY.accepted.contains(&m) => Ok(m),
+        _ => Err(match removed_kv_name_error(raw) {
+            Some(removed) => format!(
+                "inkling2 kv mode {:?}: {removed}; --kv-mode (memory.kv_cache) must be one of: auto, f16, q8",
+                raw.trim()
+            ),
+            None => format!(
+                "unsupported inkling2 kv mode {:?}; --kv-mode (memory.kv_cache) must be one of: auto, f16, q8",
+                raw.trim()
+            ),
+        }),
+    }
+}
+
 /// Pure: `&str + &'static policy → ResolveResult`. No GPU, no env read.
 /// Non-Qwen / Maple / legacy single-string path. Qwen pair sites prefer
 /// [`resolve_kv_pair`].
@@ -1515,5 +1557,26 @@ mod tests {
             );
         }
         assert_eq!(resolve("fwht3", &QWEN35_HFQ_POLICY).mode, Fwht3);
+    }
+
+    #[test]
+    fn inkling2_site_parses_f16_and_q8_and_refuses_the_rest() {
+        for raw in [None, Some(""), Some("auto"), Some("f16"), Some(" f16 ")] {
+            assert_eq!(resolve_inkling2(raw).unwrap(), F16, "{raw:?}");
+        }
+        for raw in ["q8", "q8_0", " q8 "] {
+            assert_eq!(resolve_inkling2(Some(raw)).unwrap(), Q8, "{raw}");
+        }
+        for raw in [
+            "fp8", "bf16", "fwht2", "fwht3", "fwht4", "garbage", "q4", "Q8",
+        ] {
+            let e = resolve_inkling2(Some(raw)).unwrap_err();
+            assert!(e.contains("inkling2") && e.contains(raw), "{raw}: {e}");
+        }
+        for raw in REMOVED_KV_NAMES {
+            let e = resolve_inkling2(Some(raw)).unwrap_err();
+            assert!(e.contains("removed in 0.5.0"), "{raw}: {e}");
+        }
+        assert_eq!(INKLING2_POLICY.default, F16);
     }
 }

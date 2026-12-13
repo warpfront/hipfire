@@ -30,9 +30,10 @@ use crate::deepseek4::{
 };
 use crate::heterogeneous::DeepseekV4HeterogeneousExecution;
 use crate::program::{self, LayerProgram, Mix};
-use crate::routed_seal::RoutedSeal;
+use crate::routed_seal::{score_consumer, verify_binding, ExpertConsumer, RoutedSeal};
 use crate::rows_program::{self, Observed, RowSlots, RowsWindow};
 use crate::{DeepseekV4Config, DeepseekV4State, DeepseekV4Weights};
+use hipfire_dispatch::batch_bodies::BatchBodies;
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::families::moe::{
@@ -72,7 +73,6 @@ use hipfire_dispatch::pipeline::superop::{
 use hipfire_dispatch::pipeline::{execute_steps, ClearOp, Step};
 use hipfire_dispatch::pipeline::{seal_decode, BoundMoeExperts};
 use hipfire_dispatch::types::DispatchError;
-use rdna_compute::replay::ReplayController;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use smallvec::{smallvec, SmallVec};
 
@@ -1022,6 +1022,29 @@ fn admit_compressor_growth(
     Ok(())
 }
 
+fn grow_compressor_cache(
+    plan: &mut crate::deepseek4::CompressorCapacityPlan,
+    required_tokens: usize,
+    uses_vmm: bool,
+    parked: Option<&mut BatchBodies>,
+    detached: Option<&mut BatchBodies>,
+    grow_layers: impl FnOnce(usize, usize) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let mut next = *plan;
+    let bucket_grew = next.activate_for_tokens(required_tokens)?;
+    let target = next.prepared_target_for_tokens(required_tokens)?;
+    // Dense caches can move within one score bucket, even if a later layer fails.
+    if !uses_vmm {
+        for tapes in [parked, detached].into_iter().flatten() {
+            tapes.clear();
+        }
+    }
+    let layout_grew = grow_layers(next.active_rows(), target)?;
+    next.mark_prepared(target);
+    *plan = next;
+    Ok(bucket_grew || layout_grew)
+}
+
 /// Ensure every compressed cache covers a complete request before prefill or
 /// decode capture starts. Returns whether the launch/scratch bucket changed.
 pub fn ensure_compressor_capacity(
@@ -1030,61 +1053,79 @@ pub fn ensure_compressor_capacity(
     gpu: &mut Gpu,
     required_tokens: usize,
 ) -> Result<bool, String> {
+    ensure_compressor_capacity_with_tapes(cfg, state, gpu, required_tokens, None)
+}
+
+fn ensure_compressor_capacity_with_tapes(
+    cfg: &DeepseekV4Config,
+    state: &mut DeepseekV4State,
+    gpu: &mut Gpu,
+    required_tokens: usize,
+    detached: Option<&mut BatchBodies>,
+) -> Result<bool, String> {
     if required_tokens <= state.compressor_capacity.prepared_tokens() {
         return Ok(false);
     }
     admit_compressor_growth(cfg, state, gpu, None, required_tokens)?;
-    let mut next_plan = state.compressor_capacity;
-    let bucket_grew = next_plan.activate_for_tokens(required_tokens)?;
-    let active_rows = next_plan.active_rows();
-    let prepared_target = next_plan.prepared_target_for_tokens(required_tokens)?;
-    let mut layout_grew = bucket_grew;
+    let max_tokens = state.compressor_capacity.max_tokens();
     let access_devices =
         &state.compressor_cache_access_devices[..state.compressor_cache_access_count];
     let placement = state.compressor_cache_placement;
     let backend = state.compressor_cache_backend;
-
-    for (layer_idx, layer) in state._indexer.iter_mut().enumerate() {
-        let ratio = layer.compress_ratio as usize;
-        if ratio == 0 {
-            continue;
-        }
-        let logical_rows = next_plan.max_tokens().div_ceil(ratio);
-        let required_layer_rows = prepared_target.div_ceil(ratio).max(1);
-        let local_logical_rows = placement.local_rows(logical_rows);
-        let local_required_rows = placement.local_rows(required_layer_rows).max(1);
-        layout_grew |= ensure_cache_tensor_rows(
-            gpu,
-            &mut layer.main_kv_cache,
-            local_logical_rows,
-            local_required_rows,
-            cfg.head_dim,
-            state.compressor_cache_dtype,
-            access_devices,
-            backend,
-            &format!("main_kv_cache l{layer_idx}"),
-        )?;
-        if ratio == 4 {
-            layout_grew |= ensure_cache_tensor_rows(
-                gpu,
-                &mut layer.indexer_kv_cache,
-                local_logical_rows,
-                local_required_rows,
-                cfg.index_head_dim,
-                state.compressor_cache_dtype,
-                access_devices,
-                backend,
-                &format!("indexer_kv_cache l{layer_idx}"),
-            )?;
-            layout_grew |= ensure_indexer_scratch_rows(gpu, layer, active_rows, layer_idx)?;
-        }
-    }
-
-    next_plan.mark_prepared(prepared_target);
-    state.compressor_capacity = next_plan;
+    let layout_grew = grow_compressor_cache(
+        &mut state.compressor_capacity,
+        required_tokens,
+        compressor_cache_uses_vmm(gpu, backend),
+        state
+            .dspark_verify_pbs
+            .as_mut()
+            .map(|pbs| &mut pbs.dspark_verify_pm4),
+        detached,
+        |active_rows, prepared_target| {
+            let mut layout_grew = false;
+            for (layer_idx, layer) in state._indexer.iter_mut().enumerate() {
+                let ratio = layer.compress_ratio as usize;
+                if ratio == 0 {
+                    continue;
+                }
+                let logical_rows = max_tokens.div_ceil(ratio);
+                let required_layer_rows = prepared_target.div_ceil(ratio).max(1);
+                let local_logical_rows = placement.local_rows(logical_rows);
+                let local_required_rows = placement.local_rows(required_layer_rows).max(1);
+                layout_grew |= ensure_cache_tensor_rows(
+                    gpu,
+                    &mut layer.main_kv_cache,
+                    local_logical_rows,
+                    local_required_rows,
+                    cfg.head_dim,
+                    state.compressor_cache_dtype,
+                    access_devices,
+                    backend,
+                    &format!("main_kv_cache l{layer_idx}"),
+                )?;
+                if ratio == 4 {
+                    layout_grew |= ensure_cache_tensor_rows(
+                        gpu,
+                        &mut layer.indexer_kv_cache,
+                        local_logical_rows,
+                        local_required_rows,
+                        cfg.index_head_dim,
+                        state.compressor_cache_dtype,
+                        access_devices,
+                        backend,
+                        &format!("indexer_kv_cache l{layer_idx}"),
+                    )?;
+                    layout_grew |= ensure_indexer_scratch_rows(gpu, layer, active_rows, layer_idx)?;
+                }
+            }
+            Ok(layout_grew)
+        },
+    )?;
     if layout_grew {
         state.ar_forward_warmed_up = false;
         gpu.invalidate_for_layout_growth();
+        let prepared_target = state.compressor_capacity.prepared_tokens();
+        let active_rows = state.compressor_capacity.active_rows();
         eprintln!(
             "[DeepSeek V4] compressed capacity prepared through {prepared_target} tokens ({active_rows} active ratio-4 rows)",
         );
@@ -1109,7 +1150,14 @@ pub fn ensure_request_capacity(
     }
     admit_compressor_growth(cfg, state, gpu, Some(pbs), required_tokens)?;
     let scratch_grew = pbs.ensure_idx_score_capacity(gpu, target_rows)?;
-    let cache_grew = ensure_compressor_capacity(cfg, state, gpu, required_tokens)?;
+    // DSpark takes this scratch out of state for prefill and verify.
+    let cache_grew = ensure_compressor_capacity_with_tapes(
+        cfg,
+        state,
+        gpu,
+        required_tokens,
+        Some(&mut pbs.dspark_verify_pm4),
+    )?;
     Ok(scratch_grew || cache_grew)
 }
 
@@ -1588,6 +1636,7 @@ pub(crate) fn compressor_op<'a>(
             gfx1151_route: weights.mq2r_backend.is_gfx1151(),
             debug,
         },
+        stash: None,
     }))
 }
 
@@ -2079,7 +2128,6 @@ pub fn decode_step_with_graph(
     token_id: u32,
     position: u32,
 ) -> Result<Vec<f32>, String> {
-    use std::sync::OnceLock;
     // Mapping and any launch-geometry bucket transition must complete before
     // HipGraph/Redline decides whether to capture or replay this step.
     ensure_compressor_capacity(cfg, state, gpu, (position as usize).saturating_add(1))?;
@@ -2089,20 +2137,9 @@ pub fn decode_step_with_graph(
     // those on every replay → byte-equivalent against direct dispatch out to
     // 200+ steps on gfx1151 (graph_drift_check). Default ON for RDNA3+
     // (gfx11xx/gfx12xx) where graph capture is mature; opt out with
-    // `HIPFIRE_DEEPSEEK4_GRAPH=0`. Force on for older archs with
-    // `HIPFIRE_DEEPSEEK4_GRAPH=1` (untested — beware kernarg-bake regressions).
-    static GRAPH_OPT_ENV: OnceLock<Option<bool>> = OnceLock::new();
-    let env_override = *GRAPH_OPT_ENV.get_or_init(|| {
-        match hipfire_config::developer_var("HIPFIRE_DEEPSEEK4_GRAPH")
-            .ok()
-            .as_deref()
-        {
-            Some("1") => Some(true),
-            Some("0") => Some(false),
-            _ => None,
-        }
-    });
-    let graph_on = env_override.unwrap_or_else(|| {
+    // `HIPFIRE_DEEPSEEK4_GRAPH=0` / `kernel.deepseek4_graph = false`. Force on for
+    // older archs with `=1` / `true` (untested — beware kernarg-bake regressions).
+    let graph_on = gpu.flags.deepseek4_graph.unwrap_or_else(|| {
         let a = gpu.arch.as_str();
         a.starts_with("gfx11") || a.starts_with("gfx12")
     });
@@ -2365,6 +2402,13 @@ pub fn decode_step_with_graph(
             .map_err(|e| format!("decode_step_with_graph: stream_create: {e:?}"))?;
         gpu.active_stream = Some(s);
     }
+    // A replay step is steady state: no null-stream submission from here to the logits
+    // (`HIPFIRE_NULL_STREAM_LEDGER=deny` fails one).
+    let _step = gpu
+        .graphs
+        .graph_exec
+        .is_some()
+        .then(hip_bridge::null_stream::steady_step);
 
     // Embedding lookup and pos-array host write run OUTSIDE the captured
     // region. token_id is baked into the embedding kernel arg, so capture
@@ -2417,11 +2461,10 @@ pub fn decode_step_with_graph(
         state.n_tokens += 1;
     }
 
-    // Logits download is outside the captured region (sync memcpy_dtoh
-    // on the null stream — completes after the captured kernels finish
-    // because the captured stream is observed by the device).
+    // Logits download is outside the captured region, ordered on the active stream behind the
+    // replayed kernels (no legacy null-stream hop per token).
     let logits = state.logits.as_ref().unwrap();
-    gpu.download_f32(logits)
+    gpu.download_f32_stream_ordered(logits)
         .map_err(|e| format!("download logits (graph path): {e:?}"))
 }
 
@@ -3579,8 +3622,8 @@ fn ensure_routed_experts(
         state.moe_rot_batch = Some(alloc(gpu, &[k_top, im], "moe_rot_batch")?);
     }
     // [k_top × hidden] per-expert down outputs for the deterministic
-    // (atomic-free) bias-aware combine.
-    if !hash && state.moe_down_expert_outputs.is_none() {
+    // (atomic-free) bias-aware combine and the hash route's rank-ordered down.
+    if state.moe_down_expert_outputs.is_none() {
         state.moe_down_expert_outputs = Some(alloc(
             gpu,
             &[k_top, cfg.hidden_size],
@@ -3594,7 +3637,7 @@ fn ensure_routed_experts(
         RoutedSeal::ensure(
             &mut state.routed_seals,
             gpu,
-            weights.resolve_layer(layer_idx),
+            weights,
             layer_idx,
             cfg.hidden_size,
             im,
@@ -3628,8 +3671,13 @@ fn routed_experts_op<'a>(
             .gate_weight
             .as_ref()
             .ok_or_else(|| missing("gate.weight"))?;
-        let seal = RoutedSeal::find(&state.routed_seals, layer)
-            .ok_or_else(|| missing("sealed expert binding (ensure_routed_experts)"))?;
+        let seal = RoutedSeal::find(&state.routed_seals, weights, layer_idx)?;
+        let image = verify_binding(
+            weights,
+            layer_idx,
+            score_consumer(weights, layer_idx),
+            Some(seal.generation()),
+        )?;
         let ctx = state
             .routed_ctx
             .as_ref()
@@ -3694,7 +3742,9 @@ fn routed_experts_op<'a>(
             shared: None,
             expert_gate_up_ptrs: layer.expert_gate_up_ptrs.as_ref().unwrap(),
             expert_down_ptrs: layer.expert_w2_ptrs.as_ref().unwrap(),
-            expert_ptrs_host: None,
+            // Under a mapped owner the authorized image of the tables the kernels read; the
+            // resident loader keeps none.
+            expert_ptrs_host: image.map(|image| image.entries),
             expert_down_awq_ptrs: None,
             expert_dtype_tags: None,
             routed_gate_up_k: hidden,
@@ -3725,6 +3775,9 @@ fn routed_experts_op<'a>(
             layer: layer_idx,
         });
     }
+    // The hash decode reads the same pointer tables through its own kernel chain, so it
+    // verifies the mapped binding itself rather than relying on the score route's seal.
+    verify_binding(weights, layer_idx, ExpertConsumer::HashDecode, None)?;
     // Host-side bounds check (tid2eid_dev mirrors tid2eid_host).
     let row = (token_id as usize) * k;
     if row + k > layer.tid2eid_host.len() {
@@ -3764,6 +3817,8 @@ fn routed_experts_op<'a>(
         gate_up_dummy: layer.expert_gate_up_dummy.as_ref(),
         native: weights.mq2r_backend.bias_aware_native_backend(),
         out,
+        expert_outputs: state.moe_down_expert_outputs.as_ref().unwrap(),
+        uses_atomic_down: weights.mq2r_backend.uses_atomic_moe_down(),
         hidden: cfg.hidden_size,
         im: cfg.moe_intermediate_size,
         k,
@@ -6239,7 +6294,7 @@ pub struct PrefillBatchScratch {
     /// DSpark verify retained routes, keyed by the full target batch B. These
     /// controllers are separate from `Gpu::replay`, which owns the certified
     /// ordinary-AR tape.
-    pub dspark_verify_pm4: std::collections::BTreeMap<usize, ReplayController>,
+    pub dspark_verify_pm4: BatchBodies,
     /// Embedding-lookup output `[max_batch, hidden]`. Source for the
     /// HC stream-broadcast init at chunk start.
     pub embed_batch: GpuTensor,
@@ -6823,7 +6878,7 @@ impl PrefillBatchScratch {
         Ok(Self {
             max_batch,
             idx_score_capacity,
-            dspark_verify_pm4: std::collections::BTreeMap::new(),
+            dspark_verify_pm4: BatchBodies::default(),
             embed_batch: embed_batch.into_tensor(),
             streams_batch: streams_batch.into_tensor(),
             tokens: tokens.into_tensor(),
@@ -8078,6 +8133,7 @@ pub fn forward_ep_prefill_batch_chunked(
                             layer_idx < cfg.num_hash_layers,
                             rows_program::rows_projection(gpu, weights.mq2r_backend),
                             weights.mq2r_backend,
+                            Some(weights),
                         )?;
                     }
                     let observed = Observed::Layer(layer_idx, layer);
@@ -9348,6 +9404,99 @@ fn bias_aware_topk_weights(scores: &[f32], bias: &[f32], k: usize) -> Option<(Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_compressor_growth_invalidates_verify_inside_one_score_bucket() {
+        use rdna_compute::replay::ReplayController;
+        let mut plan = crate::deepseek4::CompressorCapacityPlan::new(65_536).unwrap();
+        plan.activate_for_tokens(16_385).unwrap();
+        plan.mark_prepared(plan.prepared_target_for_tokens(16_385).unwrap());
+        assert_eq!(plan.prepared_tokens(), 24_576);
+        assert_eq!(plan.rows_for_tokens(24_577).unwrap(), plan.active_rows());
+        for parked in [true, false] {
+            for uses_vmm in [false, true] {
+                let mut tapes = BatchBodies::default();
+                let entries = tapes.controllers_for_test();
+                entries.insert(2, ReplayController::new_manual_pm4());
+                entries.insert(3, ReplayController::new_manual_aql());
+                let (state, request) = if parked {
+                    (Some(&mut tapes), None)
+                } else {
+                    (None, Some(&mut tapes))
+                };
+                let mut current = plan;
+                let result = grow_compressor_cache(
+                    &mut current,
+                    24_577,
+                    uses_vmm,
+                    state,
+                    request,
+                    |rows, target| {
+                        assert_eq!((rows, target), (8_192, 32_768));
+                        Err("later layer allocation failed".into())
+                    },
+                );
+                assert_eq!(result.unwrap_err(), "later layer allocation failed");
+                assert_eq!(current, plan);
+                assert_eq!(
+                    tapes.controllers_for_test().len(),
+                    if uses_vmm { 2 } else { 0 },
+                    "parked={parked}, uses_vmm={uses_vmm}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compressor_growth_publishes_plan_only_after_layers_grow() {
+        use rdna_compute::replay::ReplayController;
+        let mut plan = crate::deepseek4::CompressorCapacityPlan::new(65_536).unwrap();
+        plan.activate_for_tokens(16_385).unwrap();
+        plan.mark_prepared(plan.prepared_target_for_tokens(16_385).unwrap());
+        let tapes = || {
+            let mut t = BatchBodies::default();
+            t.controllers_for_test()
+                .insert(2, ReplayController::new_manual_pm4());
+            t
+        };
+
+        // Dense growth across a score bucket fails after the clear: both owners are
+        // empty and the old plan, active rows included, stays.
+        let (mut parked, mut detached) = (tapes(), tapes());
+        let mut current = plan;
+        let result = grow_compressor_cache(
+            &mut current,
+            32_769,
+            false,
+            Some(&mut parked),
+            Some(&mut detached),
+            |_, _| Err("later layer allocation failed".into()),
+        );
+        assert_eq!(result.unwrap_err(), "later layer allocation failed");
+        assert_eq!(current, plan);
+        assert_eq!(parked.controllers_for_test().len(), 0);
+        assert_eq!(detached.controllers_for_test().len(), 0);
+
+        // Success publishes the prepared target. The result is true for a layer move
+        // inside one bucket and for a bucket change without a layer move, else false.
+        for (tokens, layers_moved, expect) in [
+            (24_577, true, true),
+            (24_577, false, false),
+            (32_769, false, true),
+        ] {
+            let mut current = plan;
+            let grew = grow_compressor_cache(&mut current, tokens, true, None, None, |_, _| {
+                Ok(layers_moved)
+            })
+            .unwrap();
+            assert_eq!(grew, expect, "tokens={tokens}, layers_moved={layers_moved}");
+            assert_eq!(current.active_rows(), plan.rows_for_tokens(tokens).unwrap());
+            assert_eq!(
+                current.prepared_tokens(),
+                plan.prepared_target_for_tokens(tokens).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn dense_activation_dump_writes_collector_contract_and_fails_closed() {

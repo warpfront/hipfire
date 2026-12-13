@@ -1,0 +1,121 @@
+{
+  "schema": "pm.selector_receipt.v1",
+  "arch": "gfx1151",
+  "candidate": "joint AR lane prefill wave (lane_exec::prefill_joint, joint_prompt_policy)",
+  "incumbent": "serial resident singleton prefill (one prompt at a time)",
+  "constant": "JOINT_PROMPT_MAX_ROWS",
+  "value": 256,
+  "kind": "max",
+  "row_key": "rows",
+  "covers": true,
+  "derived_max_rows": 256,
+  "note": "A joint wave of k prompts saves the fixed cost of k - 1 singletons, but every prompt waits for the whole wave W. Mean TTFT improves only while W < s * (k + 1) / 2, where s is the singleton prefill time per prompt. ratio = W / (s * (k + 1) / 2). Measured on halo (gfx1151) with fn_prefill_g0 --mode bench (p8 at 45 rows, p10 at 128..1100 rows; 3 alternated reps after warmup; p10 load 6-14 indicative). Every measured class up to 256 rows has ratio 0.83..0.97 (faster); 384..1100 rows have ratio 1.00..1.25 (crossover between 256 and 384 rows; Loki HIPF-957 S1). Exactness: oracle p8 11/11 byte-equal (1..1350 rows); probe11 and gate12 conc=pass with C1 == CN and 0 errors.",
+  "classes": [
+    {
+      "rows": 45,
+      "prompts": 4,
+      "joint_wave_s": 0.4531,
+      "singleton_s": 0.218,
+      "mean_serial_ttft_s": 0.5451,
+      "ratio": 0.8312,
+      "verdict": "faster",
+      "admitted": true
+    },
+    {
+      "rows": 128,
+      "prompts": 2,
+      "joint_wave_s": 0.4052,
+      "singleton_s": 0.2823,
+      "mean_serial_ttft_s": 0.4235,
+      "ratio": 0.9567,
+      "verdict": "faster",
+      "admitted": true
+    },
+    {
+      "rows": 256,
+      "prompts": 2,
+      "joint_wave_s": 0.5064,
+      "singleton_s": 0.3488,
+      "mean_serial_ttft_s": 0.5232,
+      "ratio": 0.9679,
+      "verdict": "faster",
+      "admitted": true
+    },
+    {
+      "rows": 256,
+      "prompts": 4,
+      "joint_wave_s": 0.7639,
+      "singleton_s": 0.347,
+      "mean_serial_ttft_s": 0.8676,
+      "ratio": 0.8805,
+      "verdict": "faster",
+      "admitted": true
+    },
+    {
+      "rows": 384,
+      "prompts": 2,
+      "joint_wave_s": 0.7752,
+      "singleton_s": 0.4518,
+      "mean_serial_ttft_s": 0.6777,
+      "ratio": 1.1439,
+      "verdict": "slower",
+      "admitted": false
+    },
+    {
+      "rows": 512,
+      "prompts": 2,
+      "joint_wave_s": 0.7291,
+      "singleton_s": 0.4876,
+      "mean_serial_ttft_s": 0.7314,
+      "ratio": 0.9969,
+      "verdict": "faster",
+      "admitted": false
+    },
+    {
+      "rows": 512,
+      "prompts": 4,
+      "joint_wave_s": 1.2642,
+      "singleton_s": 0.483,
+      "mean_serial_ttft_s": 1.2076,
+      "ratio": 1.0468,
+      "verdict": "slower",
+      "admitted": false
+    },
+    {
+      "rows": 768,
+      "prompts": 2,
+      "joint_wave_s": 1.0201,
+      "singleton_s": 0.6089,
+      "mean_serial_ttft_s": 0.9134,
+      "ratio": 1.1168,
+      "verdict": "slower",
+      "admitted": false
+    },
+    {
+      "rows": 1100,
+      "prompts": 2,
+      "joint_wave_s": 1.4879,
+      "singleton_s": 0.8813,
+      "mean_serial_ttft_s": 1.322,
+      "ratio": 1.1255,
+      "verdict": "slower",
+      "admitted": false
+    },
+    {
+      "rows": 1100,
+      "prompts": 3,
+      "joint_wave_s": 1.9387,
+      "singleton_s": 0.7741,
+      "mean_serial_ttft_s": 1.5483,
+      "ratio": 1.2522,
+      "verdict": "slower",
+      "admitted": false
+    }
+  ],
+  "records": [
+    {
+      "path": "receipts/selectors/evidence/qwen4_joint_prompt_max_rows_bench.txt",
+      "sha256": "4c52c1975040a1c8fac0f1002d9ef55e9fd3d055760c335af8cad65187d0636e"
+    }
+  ]
+}

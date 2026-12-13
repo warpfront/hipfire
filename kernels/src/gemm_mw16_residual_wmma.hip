@@ -166,3 +166,61 @@ extern "C" __global__ void gemm_mw16_residual_wmma_gfx1151_xlds(
         }
     }
 }
+
+// SET sibling of gemm_mw16_residual_wmma for the Inkling-2 router
+// (`Gpu::inkling2_router_f16_set`, gfx1100 / gfx1151). Per output tile the
+// arithmetic is the base kernel's exactly: one wave owns 16 weight rows x 16
+// batch rows and runs acc = wmma(A_t, B_t, acc) over t = 0..K/16-1 in order from
+// 0 (the K2 unroll only pipelines the loads), and the store is `0.0f + acc`, the
+// value `Y = 0; Y += acc` leaves (the +0 matters for an acc of -0). Y is fully
+// written over [N, M] with no pre-zero launch. K % 16 == 0: an odd trailing 16
+// slab runs one more WMMA of the same chain.
+__launch_bounds__(32, 2)
+extern "C" __global__ void gemm_mw16_set_wmma(
+    const _Float16* __restrict__ W,
+    const _Float16* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int K, int N
+) {
+    const int tid = threadIdx.x;
+    const int row_start = blockIdx.x * 16;
+    const int batch_start = blockIdx.y * 16;
+
+    if (row_start >= M || batch_start >= N) return;
+
+    const int safe_row = (row_start + (tid & 15) < M) ? (row_start + (tid & 15)) : (M - 1);
+    const int safe_batch = (batch_start + (tid & 15) < N) ? (batch_start + (tid & 15)) : 0;
+
+    const _Float16* wp = W + (long long)safe_row * K;
+    const _Float16* xp = X + (long long)safe_batch * K;
+
+    float8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    int k = 0;
+    for (; k + 32 <= K; k += 32) {
+        half16_t a0 = *(const half16_t*)(wp + k);
+        half16_t b0 = *(const half16_t*)(xp + k);
+        half16_t a1 = *(const half16_t*)(wp + k + 16);
+        half16_t b1 = *(const half16_t*)(xp + k + 16);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc);
+    }
+    if (k < K) {
+        half16_t a0 = *(const half16_t*)(wp + k);
+        half16_t b0 = *(const half16_t*)(xp + k);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc);
+    }
+
+    // RDNA3 wave32 WMMA output: acc[j] = C[2*j + (tid>>4)][tid & 15] (rows = W
+    // rows, columns = batch), exactly the residual kernel's mapping.
+    const int out_col = batch_start + (tid & 15);
+    if (out_col < N) {
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int out_row = row_start + 2 * j + (tid >> 4);
+            if (out_row < M) {
+                Y[(long long)out_col * M + out_row] = 0.0f + acc[j];
+            }
+        }
+    }
+}

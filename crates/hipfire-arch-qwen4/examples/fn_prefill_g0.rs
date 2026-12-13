@@ -565,9 +565,35 @@ fn load(path: &Path, max_seq: usize) -> R<(HfqModelSource, World, Tokenizer)> {
     // Daemon parity: keep host-mapped expert memory out of reclaim before the first HIP call (KFD userptr eviction stalls, ROCm/rocm-systems#12528).
     hipfire_loader::prepare_host_memory_for(path);
     let mut gpu = Gpu::init().map_err(e)?;
+    // The PLE rows source (`memory.ple_format` / `HIPFIRE_PLE_FORMAT`), bound while the base is
+    // open and before admission, as `fn_lane_oracle` and the serve loader do (a split base
+    // reads its rows from the `<model>.ple-q4|q8` sidecar).
+    let ple_split = hfq.ple_rows_marker().is_some()
+        || hfq
+            .tensors()
+            .iter()
+            .any(|t| hipfire_arch_qwen4::weights::is_ple_shard_name(&t.name));
+    if ple_split {
+        hipfire_runtime::ple_sidecar::attach_validation_ple_rows(
+            &mut hfq,
+            path,
+            hipfire_config::memory::ple_format(),
+            &gpu.arch,
+        )
+        .map_err(|error| format!("qwen4 PLE rows: {error}"))?;
+    }
     // Admission is GPU-arch aware: an expert-slab artifact admits only on a
     // supported arch. Initialising the GPU allocates no model memory.
     let receipt = admit_hfqm_artifact_on(&hfq, Some(&gpu.arch)).map_err(e)?;
+    // The loader's forward scratch plan, decided from the actual payload while the mapping is
+    // readable.
+    let scratch_mode = hipfire_arch_qwen4::artifact::source_forward_scratch_mode(
+        &gpu,
+        &hfq,
+        &receipt.config,
+        &receipt.manifest,
+    )
+    .map_err(e)?;
     if gpu.is_uma() {
         hfq.drop_mmap();
     }
@@ -636,7 +662,7 @@ fn load(path: &Path, max_seq: usize) -> R<(HfqModelSource, World, Tokenizer)> {
         &receipt.config,
     )?;
     let backend = hipfire_arch_qwen4::Qwen4KvBackend::automatic(&gpu);
-    let mut bundle = Qwen4Bundle::assemble_with_metadata(
+    let mut bundle = Qwen4Bundle::assemble_with_ple_rows(
         receipt.config,
         &receipt.manifest.identity.recipe,
         transaction,
@@ -644,16 +670,14 @@ fn load(path: &Path, max_seq: usize) -> R<(HfqModelSource, World, Tokenizer)> {
         &mut gpu,
         max_seq,
         receipt.ple,
+        receipt.ple_rows,
         state_format,
         backend,
+        None,
     )
     .map_err(e)?;
     bundle
-        .attach_forward(
-            &mut gpu,
-            max_seq,
-            hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::Full,
-        )
+        .attach_forward(&mut gpu, max_seq, scratch_mode)
         .map_err(e)?;
     Ok((source, World { gpu, bundle, vocab }, tokenizer))
 }
@@ -735,8 +759,15 @@ fn read_rows_out(
 
 impl Rig {
     fn ensure_pool(&mut self, n: usize) -> R<()> {
+        // `FN_PREFILL_G0_POOL=ar`: AR lane store payloads (no snapshot mirror, no GDN stream).
+        let ar = std::env::var("FN_PREFILL_G0_POOL").as_deref() == Ok("ar");
         while self.pool.len() < n {
-            let s = self.w.bundle.new_wave_state(&mut self.w.gpu).map_err(e)?;
+            let s = if ar {
+                self.w.bundle.new_ar_lane_state(&mut self.w.gpu)
+            } else {
+                self.w.bundle.new_wave_state(&mut self.w.gpu)
+            }
+            .map_err(e)?;
             self.pool.push(s);
         }
         Ok(())
@@ -845,8 +876,14 @@ impl Rig {
         Ok(())
     }
 
-    fn capture_state(&self, idx: usize) -> R<Vec<Item>> {
-        capture(&self.w.gpu, &self.pool[idx])
+    /// State bytes of pool state `idx`, its open GDN stream sealed first (the live slot is
+    /// stale while a stream is open; a prompt's terminal fence seals it the same way).
+    fn capture_state(&mut self, idx: usize) -> R<Vec<Item>> {
+        let Rig { w, pool, .. } = self;
+        w.bundle
+            .seal_state_gdn_streams(&mut w.gpu, &mut pool[idx])
+            .map_err(e)?;
+        capture(&w.gpu, &pool[idx])
     }
 
     /// Product singleton on the resident state: reset, prefix by
@@ -1653,7 +1690,8 @@ fn rig_ref_dir(args: &Args) -> PathBuf {
 
 impl Rig {
     /// State bytes of the resident (product-route) state.
-    fn capture_state_resident(&self) -> R<Vec<Item>> {
+    fn capture_state_resident(&mut self) -> R<Vec<Item>> {
+        self.w.bundle.seal_gdn_streams(&mut self.w.gpu).map_err(e)?;
         capture(&self.w.gpu, &self.w.bundle.state)
     }
 }
@@ -1795,7 +1833,11 @@ fn real_main() -> R<bool> {
         all_pass: true,
     };
     let file_size = fs::metadata(&args.model).map_err(e)?.len();
-    let (_source, w, tokenizer) = load(&args.model, max_seq)?;
+    let (_source, mut w, tokenizer) = load(&args.model, max_seq)?;
+    // `FN_PREFILL_G0_LANE_EXACT=1`: waves run as a joint lane prompt runs them (the
+    // ordinary-prefill intent with `serve.batch_exact` off).
+    let lane_exact = std::env::var("FN_PREFILL_G0_LANE_EXACT").as_deref() == Ok("1");
+    w.bundle.lab_set_lane_exact(lane_exact);
     let arch = w.gpu.arch.to_string();
     let invariant_env = prefill_pm_invariant_enabled();
     let invariant_effective = invariant_env && arch == "gfx1151";

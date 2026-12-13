@@ -1,0 +1,3 @@
+### Retained PM4: prepares reuse the per-device runtime and kernarg pools
+
+- **Perf (host only): the HSA runtime, GPU device, host kernarg pool and retained (VRAM) kernarg pool are discovered once per device ordinal, not once per prepare.** Every retained PM4 prepare used to run `Runtime::initialize`, agent selection and two pool discoveries, and print `retained PM4 kernargs: pool=vram` again. They are now cached for the process (the kernarg pool per entry-acquire policy and `HIPFIRE_PM4_KERNARG_POOL` value), and the pool line prints once. On an R9700 the discovery share of the prepares of one 512-token request falls from about 21 ms to about 2 ms.

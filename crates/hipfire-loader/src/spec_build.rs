@@ -19,7 +19,6 @@ use hipfire_arch_qwen35::Qwen35Bundle;
 use hipfire_runtime::spec::{SpecTarget, SpecTargetGuard, Speculator};
 use hipfire_runtime::spec_ngram::{ChainSpeculator, NgramDrafter};
 use std::any::Any;
-use std::path::Path;
 
 /// RAII scope that moves the live `Qwen35Bundle` out of `m.state`, lends it to
 /// the spec-decode loop as a [`ModelSlot`], and — on `Drop`, via *every* exit
@@ -32,15 +31,14 @@ use std::path::Path;
 /// return" cross-request state-bleed class (#462): there is no longer a code
 /// path on which the bundle fails to return to `m.state`.
 ///
-/// The `HfqFile` (an mmap handle that `ModelSlot` carries but the spec kernels
-/// never read) is opened **lazily**, on the first [`model_slot`](Self::model_slot)
-/// call. Two payoffs: (1) an autoregressive caller that only needs the bundle fields
-/// never pays the mmap, and (2) an open failure leaves the bundle parked for
-/// `Drop` to restore — so a reopen error can surface as `Err` without ever
-/// leaving `m.state == None`.
+/// The slot is assembled from the parked bundle alone, on the first
+/// [`model_slot`](Self::model_slot) call: the guard runs once per generation, so
+/// it never reopens or re-validates the model file (a symmetric MQ3 open checks
+/// every qt49 group, ~1 s on a 27B). An assembly refusal leaves the bundle
+/// parked for `Drop` to restore — so it surfaces as `Err` without ever leaving
+/// `m.state == None`.
 pub struct Qwen35SlotGuard<'m> {
     state_back: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-    model_path: String,
     // `Option` only so `Drop` can move the contents out; it is `Some` for the
     // guard's entire observable lifetime.
     parked: Option<Parked>,
@@ -52,16 +50,15 @@ pub struct Qwen35SlotGuard<'m> {
 
 // Both variants hold the same ~5.6 KB of live model state by value — that is
 // the point: the guard *moves* the bundle, it does not copy it. The two differ
-// by only the lazily-opened `HfqFile` handle + name + slot_config (~240 B), so
-// boxing to flatten the delta would mean boxing BOTH variants (two ~5.8 KB
-// heap alloc/free per generation) for no real saving on a short-lived
-// stack-local guard. Keep it inline.
+// by only the slot's name + slot_config, so boxing to flatten the delta would
+// mean boxing BOTH variants (two ~5.8 KB heap alloc/free per generation) for no
+// real saving on a short-lived stack-local guard. Keep it inline.
 #[allow(clippy::large_enum_variant)]
 enum Parked {
-    /// The bundle as taken — fields untouched, no `HfqFile` opened yet.
+    /// The bundle as taken — fields untouched.
     Bundle(Qwen35Bundle),
-    /// The bundle assembled into a `ModelSlot` (HfqFile opened) for the spec
-    /// helpers. `Drop` rebuilds the bundle from these fields.
+    /// The bundle assembled into a `ModelSlot` for the spec helpers. `Drop`
+    /// rebuilds the bundle from these fields.
     Slot(ModelSlot),
 }
 
@@ -72,7 +69,6 @@ impl<'m> Qwen35SlotGuard<'m> {
     /// out and dropped.
     pub fn take(
         state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        model_path: &str,
     ) -> Result<Self, String> {
         if !state
             .as_ref()
@@ -89,26 +85,25 @@ impl<'m> Qwen35SlotGuard<'m> {
         let vmm_store = bundle.vmm_store.take();
         Ok(Self {
             state_back: state,
-            model_path: model_path.to_string(),
             parked: Some(Parked::Bundle(bundle)),
             vmm_store,
         })
     }
 
-    /// Borrow the target as a concrete [`ModelSlot`], opening the `HfqFile` on
-    /// first use. On reopen failure the bundle stays parked (so `Drop` still
-    /// restores it) and the error is returned. The arch-erased
+    /// Borrow the target as a concrete [`ModelSlot`], assembling it from the
+    /// parked bundle on first use. On refusal the bundle stays parked (so `Drop`
+    /// still restores it) and the error is returned. The arch-erased
     /// [`SpecTargetGuard::slot`] impl upcasts this to `&mut dyn SpecTarget`.
     pub fn model_slot(&mut self) -> Result<&mut ModelSlot, String> {
         if let Some(Parked::Bundle(_)) = self.parked {
             let Some(Parked::Bundle(bundle)) = self.parked.take() else {
                 unreachable!("guarded by the if-let above")
             };
-            // The bundle→slot field transform + `HfqFile` reopen is qwen35 field
-            // knowledge, owned by the arch crate. It is fallible-WITHOUT-loss: on
-            // reopen failure the bundle comes back in the `Err`, so we re-park it
-            // for `Drop` to restore — never leaving `m.state == None` (#462 guard).
-            match ModelSlot::from_bundle(bundle, Path::new(&self.model_path)) {
+            // The bundle→slot field transform is qwen35 field knowledge, owned
+            // by the arch crate. It is fallible-WITHOUT-loss: on refusal the
+            // bundle comes back in the `Err`, so we re-park it for `Drop` to
+            // restore — never leaving `m.state == None` (#462 guard).
+            match ModelSlot::from_bundle(bundle) {
                 Ok(slot) => self.parked = Some(Parked::Slot(slot)),
                 Err((bundle, msg)) => {
                     self.parked = Some(Parked::Bundle(bundle));
@@ -127,8 +122,8 @@ impl Drop for Qwen35SlotGuard<'_> {
     fn drop(&mut self) {
         let mut bundle = match self.parked.take() {
             Some(Parked::Bundle(b)) => b,
-            // slot.hfq (mmap), slot.name, slot.slot_config drop inside
-            // `into_bundle`; the five live pieces go back into the bundle.
+            // slot.name and slot.slot_config drop inside `into_bundle`; the
+            // live pieces go back into the bundle.
             Some(Parked::Slot(slot)) => slot.into_bundle(),
             None => return, // only reachable if `Drop` ran twice — it cannot.
         };
@@ -227,22 +222,10 @@ impl Drop for Qwen35DenseTpGuard<'_> {
 }
 
 // The spec-decode target borrow is now dispatched per-arch by each carrier's
-// `Carrier::spec_target_guard` (qwen35 → the move-out + lazy-`HfqFile`-reopen
-// [`Qwen35SlotGuard`] above; the pure-attention arms → the generic
+// `Carrier::spec_target_guard` (qwen35 → the move-out [`Qwen35SlotGuard`] above;
+// the pure-attention arms → the generic
 // `hipfire_runtime::spec::InPlaceGuard<B>`). The daemon resolves the carrier via
 // `hipfire_loader::carrier_for(arch_id)` and never arch-matches itself.
-
-/// MTP chain depth requested by the load policy (before the drafter's own
-/// 1..=8 clamp): `spec.mtp_k`, else the process default, clamped to 1..=10.
-pub fn mtp_requested_k(spec: &hipfire_runtime::loader_api::SpecLoadCfg) -> usize {
-    spec.mtp_k
-        .unwrap_or(
-            hipfire_runtime::config::get()
-                .mtp_k
-                .unwrap_or(hipfire_config::MTP_K_DEFAULT),
-        )
-        .clamp(1, 10)
-}
 
 /// Pick the speculative-decode drafter for a freshly-loaded model. This is the
 /// single load-time registry the daemon's `generate_dflash` routes through —
@@ -274,9 +257,7 @@ pub fn build_speculator(
     spec: hipfire_runtime::loader_api::SpecLoadCfg,
 ) -> Option<Box<dyn Speculator>> {
     if let Some(df) = dflash {
-        // `None` = loader default (off: fixed block); env
-        // HIPFIRE_DFLASH_ADAPTIVE_B=0 still wins inside the constructor when
-        // the knob is on, mirroring the DSpark opt-out.
+        // `None` = loader default (off: fixed block).
         return Some(build_dflash_speculator(
             df,
             spec.dflash_adaptive_b.unwrap_or(false),
@@ -287,7 +268,7 @@ pub fn build_speculator(
     // to free it).
     if let Some(head) = mtp {
         if matches!(arch_id, 5 | 6) {
-            let max_n = mtp_requested_k(&spec);
+            let max_n = hipfire_arch_qwen35::mtp_speculator::mtp_requested_k(&spec);
             eprintln!("  qwen35 MTP speculator enabled (compressed-serial, K={max_n})");
             hipfire_config::load_summary::note(
                 hipfire_config::load_summary::Facet::SpecOn,
@@ -355,4 +336,145 @@ pub fn build_speculator(
         );
     }
     None
+}
+
+/// What drafts the learned windows of the Inkling explicit route
+/// ([`build_inkling2_speculator`]).
+pub enum Inkling2Draft<'a> {
+    /// No learned draft: the copy-only route. `copy_triple` must arm the copy
+    /// lane; a window without a copy proposal is one plain target row.
+    CopyOnly,
+    /// The paired DSpark head's weights
+    /// ([`crate::carriers::inkling2_open_dspark`] validated them against the
+    /// trunk file): its packed body drafts every window the copy lane does not
+    /// take; those windows verify through the lazy one-row walk.
+    Dspark(&'a hipfire_arch_inkling2::InklingDsparkWeights),
+    /// Inco's DFlash 2 draft, bound to the trunk by its identity manifest
+    /// ([`crate::carriers::inkling2_open_dflash2`] checked both against the
+    /// trunk file before any allocation; the bind checks again). Every
+    /// non-copy window drafts a block and verifies it through the target's
+    /// exact batched window.
+    Dflash2 {
+        manifest: &'a hipfire_arch_inkling2::dflash2_body::InklingDflash2Manifest,
+        draft: &'a hipfire_runtime::hfq::HfqFile,
+        trunk: &'a hipfire_arch_inkling2::InklingDsparkTargetIdentity,
+    },
+}
+
+/// The arch-24 (Inkling-2-Mini) arm of the registry: the explicit speculation
+/// route over the loaded trunk, driven by the shared committed-context driver
+/// ([`hipfire_runtime::dspark_core::build_dspark_committed_speculator`]).
+/// `draft` names what drafts every window the copy lane does not take
+/// ([`Inkling2Draft`]). `copy` is the n-gram copy lane
+/// (`hipfire_config::ngram_mod_triple_for_arch` triple, the exact batched
+/// verify window attached to the trunk); a copy-only route needs it, and the
+/// DFlash 2 route attaches the same window for its learned blocks whether or
+/// not the copy lane is armed.
+/// It cannot sit inside [`build_speculator`]: the body binds the loaded trunk's
+/// device weights, so it needs the bundle and the device, which the generic
+/// cascade (arch id and policy only) never holds. The carrier calls this for
+/// an explicit `--spec mtp` / `--spec dspark` / `--spec dflash`, and for the
+/// DFlash 2 route `speculation.dflash = auto` arms on a measured GPU.
+/// `retire` is the route's measured spec → AR line for this card × KV codec
+/// (`None` states none).
+///
+/// The body borrows the trunk's unembed, embed norm and host embedding, so it
+/// must be freed before the bundle: `unload_model` frees `m.speculator` ahead of
+/// `m.state`, and a failed load frees the bundle after this refusal, never the
+/// other way round.
+#[allow(clippy::too_many_arguments)]
+pub fn build_inkling2_speculator(
+    gpu: &mut rdna_compute::Gpu,
+    draft: Inkling2Draft<'_>,
+    bundle: &mut hipfire_arch_inkling2::Inkling2Bundle,
+    ctx_capacity: usize,
+    copy_triple: Option<(usize, usize, usize)>,
+    window_tape: bool,
+    retire: Option<hipfire_runtime::spec_retire::BreakEven>,
+) -> Result<Box<dyn Speculator>, String> {
+    if !hipfire_arch_inkling2::prefill_supported(bundle, gpu) {
+        return Err(
+            "inkling2: speculation needs the blocked prefill (the DSpark taps are captured on it), which this load does not have; turn speculation off"
+                .into(),
+        );
+    }
+    if matches!(draft, Inkling2Draft::CopyOnly) && copy_triple.is_none() {
+        return Err(
+            "inkling2: the copy-only route needs the n-gram copy lane armed (speculation.mtp_ngram_copy)"
+                .into(),
+        );
+    }
+    let position_capacity = bundle
+        .gpu_state
+        .as_ref()
+        .map(|state| state.max_seq)
+        .ok_or("inkling2: speculation needs the GPU state")?;
+    let copy = match copy_triple {
+        None => None,
+        Some(triple) => {
+            // The exact batched window the copy windows verify through: its
+            // journal arena lives in the GPU state, freed with it.
+            hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu, window_tape)?;
+            Some(hipfire_runtime::copy_lane::CopyLane::new(
+                triple,
+                hipfire_runtime::copy_lane::COPY_LANE_WINDOW_ROWS,
+            )?)
+        }
+    };
+    let body: Box<dyn hipfire_runtime::dspark_core::DsparkCommittedBody> = match draft {
+        Inkling2Draft::Dspark(sidecar) => {
+            let weights = bundle
+                .gpu_weights
+                .as_ref()
+                .ok_or("inkling2: speculation needs the GPU weights")?;
+            // SAFETY: the body is freed before the trunk (see above) and the
+            // trunk's weights are not moved or dropped while it lives: the
+            // bundle is boxed into `m.state`, whose heap allocation (device
+            // buffers and the host embedding vector the body points into)
+            // never moves.
+            let body = unsafe {
+                hipfire_arch_inkling2::dspark_body::load_packed_body(
+                    gpu,
+                    sidecar,
+                    weights,
+                    position_capacity,
+                )
+            }?;
+            Box::new(body)
+        }
+        Inkling2Draft::Dflash2 {
+            manifest,
+            draft,
+            trunk,
+        } => {
+            // The learned blocks verify through the exact batched window; the
+            // copy lane's arrangement above did not attach it when it is off.
+            hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu, window_tape)?;
+            let weights = bundle
+                .gpu_weights
+                .as_ref()
+                .ok_or("inkling2: speculation needs the GPU weights")?;
+            // SAFETY: as for the DSpark body above.
+            let body = unsafe {
+                hipfire_arch_inkling2::dflash2_body::load_dflash2_body(
+                    gpu,
+                    manifest,
+                    draft,
+                    trunk,
+                    weights,
+                    position_capacity,
+                )
+            }?;
+            Box::new(body)
+        }
+        Inkling2Draft::CopyOnly => Box::new(hipfire_arch_inkling2::copy_body::CopyOnlyBody::new(
+            position_capacity,
+        )),
+    };
+    hipfire_runtime::dspark_core::build_dspark_committed_speculator(
+        body,
+        ctx_capacity,
+        copy,
+        retire,
+    )
 }

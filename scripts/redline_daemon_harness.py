@@ -45,11 +45,16 @@ class Daemon:
         env.update(
             HIPFIRE_REPLAY_BACKEND="shadow",
             HIPFIRE_REPLAY_MANUAL_CAPTURE="1",
-            HIPFIRE_KV_MODE=kv_mode,
             HIPFIRE_AR_GRAPH="0",
             HIPFIRE_GRAPH="0",
         )
+        if kv_mode:
+            env["HIPFIRE_KV_MODE"] = kv_mode
         env.update(extra_env or {})
+        # A None value removes the variable (the product-default arm of
+        # --inkling2 carries none of the shadow/graph switches).
+        for key in [k for k, v in env.items() if v is None]:
+            del env[key]
         self.proc = subprocess.Popen(
             [str(binary)],
             cwd=REPO,
@@ -212,6 +217,8 @@ def qwen4_shadow_failures(shadow):
             failures.append("recovery forward is not on HIP")
         if not failure.get("recovered_bit_exact_against_clean_hip"):
             failures.append("recovery forward is not bit-exact against clean HIP")
+        if failure.get("recovery_error"):
+            failures.append(f"recovery forward failed: {failure['recovery_error']}")
     return failures
 
 
@@ -602,6 +609,245 @@ def run_g0(daemon, args, report):
     report["pass"] = ok
     return ok
 
+
+# --- Inkling-2-Mini (arch 24) served decode route proof -------------------
+#
+# The product decode of the admitted row on gfx1201 is the retained PM4 tape
+# (graph under HIPFIRE_REPLAY_BACKEND=hip, eager under HIPFIRE_GRAPH=0). PM4 is
+# the default on gfx1201 and gfx1100; there an explicit
+# HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 runs it too, while on
+# gfx1151 that request is refused by name and the graph runs (PM4 is not
+# qualified for Inkling there; the gfx1151 default is eager).
+# `--inkling2-graph-only` runs the graph, the unpinned default (no replay env:
+# must be `--inkling2-default-backend`) and eager arms only. This mode loads the
+# model once per arm with exactly that environment and drives the daemon's
+# arch-24 `bench_decode` (the same `forward_plain_ar_gpu` wrapper `serve`
+# decodes with), requiring: the executed backend is the arm's (no fallback,
+# every timed step a replay), the FNV-1a digest of every step's full unpadded
+# logits is identical across all arms and across repeated requests (exact
+# C1), and the daemon log carries the typed route line. Manual shadow state
+# comparison (KV/conv/tags/banks, blob oracle) lives in
+# `crates/hipfire-arch-inkling2/tests/{decode_replay_hw,decode_serve_hw}.rs`.
+
+INKLING2_ARMS = {
+    # name: (extra env, backend the bench ledger must report, log marker)
+    "pm4": (
+        {
+            # PM4 is an explicit opt-in while `PM4_DEFAULT_ON` is false.
+            "HIPFIRE_REPLAY_BACKEND": "redline",
+            "HIPFIRE_REPLAY_TRANSPORT": "pm4",
+            "HIPFIRE_REPLAY_MANUAL_CAPTURE": None,
+            "HIPFIRE_AR_GRAPH": None,
+            "HIPFIRE_GRAPH": None,
+            "HIPFIRE_REPLAY_ROUTE_PROOF_LOG": "1",
+        },
+        "pm4",
+        "decode backend: retained PM4",
+    ),
+    "graph": (
+        {
+            "HIPFIRE_REPLAY_BACKEND": "hip",
+            "HIPFIRE_REPLAY_MANUAL_CAPTURE": None,
+            "HIPFIRE_AR_GRAPH": None,
+            "HIPFIRE_GRAPH": None,
+        },
+        "graph",
+        "decode backend: graph",
+    ),
+    "eager": (
+        {
+            "HIPFIRE_REPLAY_BACKEND": "hip",
+            "HIPFIRE_REPLAY_MANUAL_CAPTURE": None,
+            "HIPFIRE_AR_GRAPH": None,
+            "HIPFIRE_GRAPH": "0",
+        },
+        "eager",
+        "decode backend: eager",
+    ),
+    # The unpinned load: no replay or graph env at all. On gfx1201 and gfx1100
+    # the product default is the retained PM4 tape; on gfx1151 it is the eager
+    # decode (no measured graph win; HIPFIRE_REPLAY_BACKEND=hip arms the graph).
+    # The harness does not know the device arch, so the expectation is
+    # `--inkling2-default-backend` (pm4|graph|eager, default pm4); see
+    # `inkling2_arm_expectation`. Only meaningful in `--inkling2-graph-only`.
+    "default": (
+        {
+            "HIPFIRE_REPLAY_BACKEND": None,
+            "HIPFIRE_REPLAY_TRANSPORT": None,
+            "HIPFIRE_REPLAY_MANUAL_CAPTURE": None,
+            "HIPFIRE_AR_GRAPH": None,
+            "HIPFIRE_GRAPH": None,
+        },
+        "graph",
+        "decode backend: graph",
+    ),
+}
+
+# Set by main() from `--inkling2-default-backend`.
+INKLING2_DEFAULT_BACKEND = "pm4"
+
+
+def inkling2_arm_expectation(arm):
+    """(backend, log marker) wanted of an arm; the unpinned arm follows
+    `--inkling2-default-backend` and takes that backend's arm marker."""
+    _env, backend, marker = INKLING2_ARMS[arm]
+    if arm == "default":
+        _env, backend, marker = INKLING2_ARMS[INKLING2_DEFAULT_BACKEND]
+    return backend, marker
+
+# Arms of the all-arm proof (gfx1201: PM4 default / graph / eager) and of
+# `--inkling2-graph-only` (no PM4 arm; the unpinned default is proven too).
+INKLING2_ALL_ARMS = ("pm4", "graph", "eager")
+INKLING2_GRAPH_ONLY_ARMS = ("graph", "default", "eager")
+
+
+def inkling2_arm_names(graph_only):
+    return INKLING2_GRAPH_ONLY_ARMS if graph_only else INKLING2_ALL_ARMS
+
+
+def inkling2_arm_failures(arm, rows, log_text):
+    """Failures of one arm's bench_decode rows (`rows` = list of responses)."""
+    backend, marker = inkling2_arm_expectation(arm)
+    failures = []
+    if not rows:
+        return [f"{arm}: no bench_decode rows"]
+    for row in rows:
+        label = f"{arm} ctx {row.get('context_tokens')}"
+        ledger = row.get("inkling_decode")
+        if row.get("type") != "decode_result" or not isinstance(ledger, dict):
+            failures.append(f"{label}: not a decode_result with an inkling_decode ledger")
+            continue
+        steps = ledger.get("timed_steps")
+        if not steps:
+            failures.append(f"{label}: zero timed steps")
+            continue
+        if ledger.get("backend") != backend:
+            failures.append(f"{label}: executed backend {ledger.get('backend')!r}, wanted {backend!r}")
+        want = {
+            "pm4": "timed_pm4_replays",
+            "graph": "timed_graph_replays",
+            "eager": "timed_eager_steps",
+        }[backend]
+        if ledger.get(want) != steps:
+            failures.append(f"{label}: {want}={ledger.get(want)} of {steps} timed steps")
+        other = {
+            "pm4": ("timed_graph_replays", "timed_eager_steps", "timed_pm4_failed_steps"),
+            "graph": ("timed_pm4_replays", "timed_eager_steps", "timed_graph_capture_failed_steps"),
+            "eager": ("timed_pm4_replays", "timed_graph_replays"),
+        }[backend]
+        for key in other:
+            if ledger.get(key):
+                failures.append(f"{label}: {key}={ledger.get(key)} (a fallback or foreign route ran)")
+        if ledger.get("pm4_sticky") or ledger.get("sticky") or ledger.get("arena_refusal"):
+            failures.append(
+                f"{label}: sticky/refusal pm4={ledger.get('pm4_sticky')!r} "
+                f"graph={ledger.get('sticky')!r} arena={ledger.get('arena_refusal')!r}"
+            )
+        if not row.get("logits_fnv64"):
+            failures.append(f"{label}: no logits digest")
+    if marker not in log_text:
+        failures.append(f"{arm}: the daemon log has no {marker!r} route line")
+    return failures
+
+
+def inkling2_failures(report, arm_names=INKLING2_ALL_ARMS):
+    """Verdict over `report["arms"]` = {arm: {"rows": [...], "log": str}}."""
+    failures = []
+    digests = {}
+    for arm in arm_names:
+        data = report["arms"].get(arm)
+        if data is None:
+            failures.append(f"{arm}: arm missing")
+            continue
+        failures.extend(inkling2_arm_failures(arm, data["rows"], data["log"]))
+        for row in data["rows"]:
+            digests.setdefault(row.get("context_tokens"), {}).setdefault(
+                row.get("logits_fnv64"), []
+            ).append(arm)
+    for ctx, by_digest in digests.items():
+        if len(by_digest) != 1:
+            failures.append(f"ctx {ctx}: logits digests differ across arms/requests: {by_digest}")
+    return failures
+
+
+def run_inkling2(args, model, daemon_path):
+    arms = {}
+    arm_names = inkling2_arm_names(args.inkling2_graph_only)
+    report = {
+        "mode": "inkling2",
+        "model": str(model),
+        "daemon": str(daemon_path),
+        "graph_only": bool(args.inkling2_graph_only),
+        "arm_names": list(arm_names),
+        "contexts": args.inkling2_contexts,
+        "iterations": args.inkling2_iterations,
+        "repeats": args.inkling2_repeats,
+        "arms": arms,
+    }
+    for arm in arm_names:
+        env, _backend, _marker = INKLING2_ARMS[arm]
+        log_path = Path(args.log).with_suffix(f".{arm}.log")
+        # An isolated HIPFIRE_HOME: the caller's config.toml (for example an
+        # iu4/A4 prefill tier) would change the recipe and refuse the admitted
+        # row. No kv_mode: the real carrier-default F16 KV, no q8/FP8 override.
+        home = log_path.parent / f"home-{arm}"
+        home.mkdir(parents=True, exist_ok=True)
+        arm_env = dict(env, HIPFIRE_HOME=str(home), HIPFIRE_NO_REGISTRY_FETCH="1")
+        daemon = Daemon(daemon_path, log_path, args.timeout, "", arm_env)
+        rows = []
+        try:
+            load = daemon.request(
+                {
+                    "type": "load",
+                    "model": str(model),
+                    "params": {
+                        **({"max_seq": args.max_seq} if args.max_seq is not None else {}),
+                        "dflash_mode": "off",
+                        "dspark_mode": "off",
+                        "mtp_mode": "off",
+                        "ngram_draft": False,
+                    },
+                }
+            )
+            if load.get("type") != "loaded":
+                raise RuntimeError(f"unexpected load response: {load}")
+            for ctx in args.inkling2_contexts:
+                for _ in range(args.inkling2_repeats):
+                    rows.append(
+                        daemon.request(
+                            {
+                                "type": "bench_decode",
+                                "context_tokens": ctx,
+                                "iterations": args.inkling2_iterations,
+                                "warmup_iterations": 2,
+                                "logits_digest": True,
+                            }
+                        )
+                    )
+        finally:
+            daemon.close()
+        arms[arm] = {"rows": rows, "log": log_path.read_text(errors="replace")}
+        for row in rows:
+            ledger = row.get("inkling_decode", {})
+            print(
+                f"inkling2 {arm:5s} ctx {row.get('context_tokens'):5} backend={ledger.get('backend')} "
+                f"timed={ledger.get('timed_steps')} {row.get('us_per_token', 0) / 1000:.3f} ms/token "
+                f"({row.get('tok_s', 0):.1f} tok/s) digest={row.get('logits_fnv64')}",
+                flush=True,
+            )
+    failures = inkling2_failures(report, arm_names)
+    report["failures"] = failures
+    report["pass"] = not failures
+    output = Path(args.out)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"report={output} pass={report['pass']}", flush=True)
+    for line in failures:
+        print(f"  FAIL {line}", flush=True)
+    if failures:
+        raise SystemExit(f"inkling2 route proof failed {len(failures)} check(s); see {output}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
@@ -623,7 +869,8 @@ def main():
         choices=("q8", "fp8", "fwht2", "fwht3", "fwht4", "bf16"),
         help=(
             "KV layout used by capture, shadow replay, and the HIP oracle "
-            "(default: q8; bf16 with --qwen4, whose KV is BF16 only)"
+            "(default: q8; bf16 with --qwen4; Qwen4 also accepts fp8 on "
+            "devices/model geometries admitted by the engine)"
         ),
     )
     parser.add_argument("--capture-repeats", type=int, default=2)
@@ -778,11 +1025,54 @@ def main():
         default=3,
         help="fixed target verify batch for the DSpark shadow (default: 3)",
     )
+    parser.add_argument(
+        "--inkling2",
+        action="store_true",
+        help=(
+            "Inkling-2-Mini (arch 24) served-decode route proof: one daemon load per arm "
+            "(product-default PM4, HIPFIRE_REPLAY_BACKEND=hip graph, HIPFIRE_GRAPH=0 eager), "
+            "arch-24 bench_decode with a logits digest; the digest must be identical across arms "
+            "and every timed step must be a replay of the arm's own backend"
+        ),
+    )
+    parser.add_argument(
+        "--inkling2-graph-only",
+        action="store_true",
+        help=(
+            "with --inkling2: run only the HIP-graph, unpinned-default (see "
+            "--inkling2-default-backend) and eager arms with the same ledger, digest and route "
+            "checks (gfx1151, where PM4 is not qualified for Inkling-2; or a PM4 card to "
+            "prove its unpinned default). "
+            "Not valid without --inkling2."
+        ),
+    )
+    parser.add_argument(
+        "--inkling2-default-backend",
+        choices=("pm4", "graph", "eager"),
+        default="pm4",
+        help=(
+            "backend the unpinned `default` arm must execute (default: pm4, gfx1201 / "
+            "gfx1100). Pass eager on gfx1151, where the HIP graph is armed only by "
+            "HIPFIRE_REPLAY_BACKEND=hip."
+        ),
+    )
+    parser.add_argument("--inkling2-contexts", type=int, nargs="+", default=[128, 2048])
+    parser.add_argument("--inkling2-iterations", type=int, default=48)
+    parser.add_argument("--inkling2-repeats", type=int, default=2)
     args = parser.parse_args()
+    if args.inkling2_graph_only and not args.inkling2:
+        parser.error("--inkling2-graph-only requires --inkling2")
+    global INKLING2_DEFAULT_BACKEND
+    INKLING2_DEFAULT_BACKEND = args.inkling2_default_backend
+    if args.inkling2 and args.kv_mode is None:
+        args.kv_mode = ""
     if args.kv_mode is None:
         args.kv_mode = "bf16" if args.qwen4 else "q8"
-    if args.qwen4 and args.kv_mode != "bf16":
-        sys.exit(f"--qwen4 requires --kv-mode bf16 (got {args.kv_mode})")
+    # Qwen4's shadow snapshot reads full_row_units in each tensor's native
+    # dtype and compares raw storage bytes. FP8 rows include their scale
+    # headers; they do not require a BF16/F32 conversion for parity.
+    if args.qwen4 and args.kv_mode not in ("bf16", "fp8"):
+        sys.exit(f"--qwen4 requires --kv-mode bf16 or fp8 (got {args.kv_mode})")
 
     model = Path(args.model).expanduser().resolve()
     daemon_path = Path(args.daemon).expanduser().resolve()
@@ -790,6 +1080,9 @@ def main():
         sys.exit(f"model not found: {model}")
     if not daemon_path.is_file():
         sys.exit(f"daemon not found: {daemon_path}")
+    if args.inkling2:
+        run_inkling2(args, model, daemon_path)
+        return
     draft = Path(args.draft).expanduser().resolve() if args.draft else None
     if args.dspark_verify_shadow and (draft is None or not draft.is_file()):
         sys.exit("--dspark-verify-shadow requires an existing --draft sidecar")

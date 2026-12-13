@@ -1517,6 +1517,7 @@ pub fn ep_emit_done(
         "prefill_ms": (prefill_ms * 10.0).round() / 10.0,
         "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
         "decode_tok_s": (decode_tok_s * 10.0).round() / 10.0,
+        "decode_ms": (decode_ms * 10.0).round() / 10.0,
         "ttft_ms": (prefill_ms * 10.0).round() / 10.0,
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
@@ -1799,19 +1800,7 @@ pub fn ep_emit_abort(
     completion_tokens: usize,
 ) {
     let epilogue = ep_reset_after_abort(m);
-    if !epilogue.rolled_back {
-        emit_fail_closed_error_for_route(
-            route,
-            stdout,
-            Some(id),
-            "client cancelled; fail-closed EP rollback could not be attested",
-            "validation",
-            false,
-            &epilogue,
-        );
-        return;
-    }
-    crate::ar::emit_generation_cancel(route, stdout, id, completion_tokens);
+    emit_cancel_after_rollback_for_route(route, stdout, id, completion_tokens, &epilogue);
 }
 
 /// ds4 EP prefill + greedy decode.
@@ -2208,6 +2197,7 @@ pub fn ep_serve_ds4(
         "prefill_ms": prefill_ms,
         "prefill_tok_s": prefill_tok_s,
         "decode_tok_s": decode_tok_s,
+        "decode_ms": (decode_ms * 10.0).round() / 10.0,
         "ttft_ms": prefill_ms,
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
@@ -2217,7 +2207,7 @@ pub fn ep_serve_ds4(
     stage_terminal_tool_calls(&mut pending_done, finish_reason, &wire_tool_calls);
     // Two-phase commit before cache / done. No post-commit tool_calls event.
     let decision = await_client_terminal_commit(stdout, id, &pending_done);
-    let effects = ds4_client_commit_effects(decision, finish_reason == "tool_calls", store_cache);
+    let effects = decision.commit_effects(finish_reason == "tool_calls", store_cache);
     if !effects.emit_done {
         ep_emit_abort(
             crate::ar::GenerationRoute::Deepseek4Ep,
@@ -2679,38 +2669,64 @@ pub(crate) fn plan_qwen4_session(
     state.session_plan(prompt, route)
 }
 
-/// Publishes pending Qwen4 session snapshots after a committed terminal and
-/// keeps the live state for an in-conversation continuation.
+/// The session route a speculative request on `model` plans and begins on:
+/// `None` unless the model's speculative target restores session reuse
+/// points ([`ArchModel::spec_session_reuse`]) and the speculator names the
+/// route it resumes on ([`Speculator::session_route`]).
+///
+/// [`ArchModel::spec_session_reuse`]: hipfire_runtime::arch_model::ArchModel::spec_session_reuse
+/// [`Speculator::session_route`]: hipfire_runtime::spec::Speculator::session_route
+fn spec_session_route(
+    model: &dyn hipfire_runtime::arch_model::ArchModel,
+    spec: &dyn hipfire_runtime::spec::Speculator,
+) -> Option<SessionRoute> {
+    spec.session_route().filter(|_| model.spec_session_reuse())
+}
+
+/// The session route ([`spec_session_route`]) and reuse start a speculative
+/// request plans: the deepest reuse point the speculator can resume
+/// ([`plan_resumable`]), 0 = cold. Host-only.
+///
+/// [`plan_resumable`]: hipfire_runtime::session_cache::plan_resumable
+pub(crate) fn plan_spec_session(
+    model: &dyn hipfire_runtime::arch_model::ArchModel,
+    spec: &dyn hipfire_runtime::spec::Speculator,
+    prompt: &[u32],
+) -> Option<(SessionRoute, usize)> {
+    let route = spec_session_route(model, spec)?;
+    let start = hipfire_runtime::session_cache::plan_resumable(
+        prompt.len(),
+        |cap| model.session_plan_capped(prompt, route, cap),
+        |start| spec.can_resume_at(prompt, start),
+    );
+    Some((route, start))
+}
+
+/// Publishes pending session snapshots after a committed terminal and keeps
+/// the live state for an in-conversation continuation, for a model whose
+/// speculative target keeps sessions ([`ArchModel::spec_session_reuse`]).
 /// `conversation_tokens` is the consumed host history (prompt plus emitted
-/// tokens, empty after an unrepaired terminal); the bundle validates it
-/// against its device state. Takes the fields, not the whole model, so the
-/// borrows stay disjoint. A pipeline-parallel model commits every band
-/// through the mesh with its `Gpus`; an active mesh without `Gpus` commits
-/// nothing (the root alone would publish a partial record). No-op for other
-/// families.
-fn commit_qwen4_session(model: &mut LoadedModel) {
+/// tokens, empty after an unrepaired terminal); the model validates it
+/// against its device state. With the daemon's mesh `Gpus` the model commits
+/// through [`ArchModel::session_commit_live_mesh`] (a pipeline-parallel model
+/// publishes every band; its root alone publishes nothing). Takes the fields,
+/// not the whole model, so the borrows stay disjoint. No-op for other models.
+///
+/// [`ArchModel::spec_session_reuse`]: hipfire_runtime::arch_model::ArchModel::spec_session_reuse
+/// [`ArchModel::session_commit_live_mesh`]: hipfire_runtime::arch_model::ArchModel::session_commit_live_mesh
+fn commit_session(model: &mut LoadedModel) {
     let LoadedModel {
         state,
         pp_gpus,
         conversation_tokens,
         ..
     } = model;
-    let Some(state) = state.as_deref_mut() else {
+    let Some(state) = state.as_deref_mut().filter(|s| s.spec_session_reuse()) else {
         return;
     };
-    let Some(bundle) =
-        (&mut *state as &mut dyn Any).downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
-    else {
-        return;
-    };
-    match qwen4_session_target(bundle.pp_mesh_active(), pp_gpus.is_some()) {
-        Qwen4SessionTarget::Root => state.session_commit_live(conversation_tokens),
-        Qwen4SessionTarget::Mesh => {
-            if let Some(gpus) = pp_gpus.as_mut() {
-                bundle.pp_session_commit_live(gpus, conversation_tokens);
-            }
-        }
-        Qwen4SessionTarget::Unreachable => {}
+    match pp_gpus.as_mut() {
+        Some(gpus) => state.session_commit_live_mesh(gpus, conversation_tokens),
+        None => state.session_commit_live(conversation_tokens),
     }
 }
 
@@ -2768,8 +2784,10 @@ fn trace_qwen4_session_plan(
 /// the recurrent DeltaNet state valid by construction (the prior turn left it at
 /// exactly `prior_len`, so prefilling the suffix advances it correctly with no
 /// rewind). The exact-match edge (`lcp == rendered.len()`) degrades to a miss to
-/// avoid a 1-token DeltaNet over-advance. Caller must be in the
-/// `messages_history.is_some()` case.
+/// avoid a 1-token DeltaNet over-advance, unless the speculator advertises a
+/// prompt-end payload for exactly this prompt (`prompt_end`): then the plan
+/// reuses the whole prompt with no rows to prefill and the route restores the
+/// payload. Caller must be in the `messages_history.is_some()` case.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_prompt_cache(
     tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
@@ -2785,6 +2803,9 @@ pub fn plan_prompt_cache(
     // divergence the plan picks the latest checkpoint `<= lcp && < rendered.len()`
     // to resume from.
     dflash_ckpt_positions: &[usize],
+    // The speculator's prompt-end descriptor (`Speculator::prompt_end_checkpoint`):
+    // the only way a whole-prompt exact retry is planned.
+    prompt_end: Option<(usize, u64)>,
 ) -> PromptCachePlan {
     let q_tokens = tokenizer.encode(prompt);
     let rendered = hipfire_runtime::prompt_frame::build_cached_history(
@@ -2799,8 +2820,7 @@ pub fn plan_prompt_cache(
             let normalized =
                 hipfire_runtime::tokenizer::maybe_normalize_prompt(&stripped).into_owned();
             let fp = asst_turn_fingerprint(&normalized, &msg.tool_calls);
-            asst_turn_cache
-                .get_for_reasoning(&fp, msg.reasoning_content.as_deref())
+            crate::common::lookup_echoed_asst_turn(asst_turn_cache, fp, &normalized, msg)
                 .and_then(|t| t.content.as_ref().map(|c| c.token_ids.clone()))
         },
     );
@@ -2810,8 +2830,31 @@ pub fn plan_prompt_cache(
         rendered,
         cache_eligible,
         dflash_ckpt_positions,
+        prompt_end,
         "dflash",
     )
+}
+
+/// Whether the speculator's prompt-end descriptor `(len, fingerprint)`
+/// authorises reusing the WHOLE `rendered` prompt (zero prefill rows): the
+/// descriptor covers exactly this token stream (length and
+/// [`prefix_fingerprint`](hipfire_runtime::checkpoint_pool::prefix_fingerprint))
+/// and the retained conversation begins with it, so the resident target KV
+/// prefix is this prompt's. A `None` descriptor, an ordinary DeltaNet
+/// checkpoint at the same length, a different prompt or a conversation that
+/// does not hold the prompt never qualifies.
+pub fn prompt_end_exact(
+    conversation_tokens: &[u32],
+    rendered: &[u32],
+    prompt_end: Option<(usize, u64)>,
+) -> bool {
+    let Some((len, fingerprint)) = prompt_end else {
+        return false;
+    };
+    !rendered.is_empty()
+        && len == rendered.len()
+        && conversation_tokens.starts_with(rendered)
+        && fingerprint == hipfire_runtime::checkpoint_pool::prefix_fingerprint(rendered)
 }
 
 /// LCP / hit / resume planner shared by the Plain canonical-render path
@@ -2826,6 +2869,8 @@ pub fn plan_from_rendered(
     rendered: Vec<u32>,
     cache_eligible: bool,
     dflash_ckpt_positions: &[usize],
+    // The speculator's prompt-end descriptor (`Speculator::prompt_end_checkpoint`).
+    prompt_end: Option<(usize, u64)>,
     trace_tag: &str,
 ) -> PromptCachePlan {
     if cache_eligible {
@@ -2857,6 +2902,20 @@ pub fn plan_from_rendered(
                 &conversation_tokens[lo..prior_hi],
                 &rendered[lo..rend_hi],
             );
+        }
+        if prompt_end_exact(conversation_tokens, &rendered, prompt_end) {
+            eprintln!(
+                "[qwen-cache exact {trace_tag}] prompt-end payload covers the whole prompt (len={}, prior_len={prior_len}) — restoring it, no rows to prefill",
+                rendered.len(),
+            );
+            return PromptCachePlan {
+                new_tokens: Vec::new(),
+                start_pos: rendered.len(),
+                cached_tokens: rendered.len(),
+                cache_hit: true,
+                resume_from: None,
+                rendered,
+            };
         }
         if lcp == prior_len && lcp < rendered.len() && lcp > 0 {
             return PromptCachePlan {
@@ -2909,8 +2968,9 @@ pub fn plan_from_rendered(
 /// Qwen jinja cache-lookup turn synthesis: fingerprint the message's normalized
 /// content (+ tool identity), select the cached turn by the echoed
 /// `reasoning_content` (exact when nonempty; with none, only a unique turn for
-/// the fingerprint hits — think-only turns share an empty-content fingerprint),
-/// and forward the stored producer reasoning so rich
+/// the fingerprint hits, and a message with no content, tools or reasoning
+/// never does: see [`crate::common::lookup_echoed_asst_turn`]), and forward the
+/// stored producer reasoning so rich
 /// `reasoning_content` history satisfies the splice text check. Primer rule: a
 /// whole-envelope turn (reasoning present) replays verbatim — the template
 /// re-emits every marker around its slots, so prepending would duplicate the
@@ -2928,26 +2988,24 @@ pub fn qwen_jinja_lookup_turn(
 ) -> Option<hipfire_runtime::prompt_frame::CachedAssistantTurn> {
     let normalized = normalize_asst_turn_for_fingerprint(&msg.content);
     let fp = asst_turn_fingerprint(&normalized, &msg.tool_calls);
-    cache
-        .get_for_reasoning(&fp, msg.reasoning_content.as_deref())
-        .and_then(|turn| {
-            turn.content.as_ref().map(|c| {
-                let mut v = if turn.reasoning.is_some() {
-                    Vec::new()
-                } else {
-                    primer.to_vec()
-                };
-                v.extend_from_slice(&c.token_ids);
-                hipfire_runtime::prompt_frame::CachedAssistantTurn {
-                    reasoning: turn.reasoning.clone(),
-                    tools: Vec::new(),
-                    content: Some(hipfire_runtime::prompt_frame::CachedAssistantBody {
-                        token_ids: v,
-                        text: msg.content.clone(),
-                    }),
-                }
-            })
+    crate::common::lookup_echoed_asst_turn(cache, fp, &normalized, msg).and_then(|turn| {
+        turn.content.as_ref().map(|c| {
+            let mut v = if turn.reasoning.is_some() {
+                Vec::new()
+            } else {
+                primer.to_vec()
+            };
+            v.extend_from_slice(&c.token_ids);
+            hipfire_runtime::prompt_frame::CachedAssistantTurn {
+                reasoning: turn.reasoning.clone(),
+                tools: Vec::new(),
+                content: Some(hipfire_runtime::prompt_frame::CachedAssistantBody {
+                    token_ids: v,
+                    text: msg.content.clone(),
+                }),
+            }
         })
+    })
 }
 
 /// Reorder containers without changing any request value or array position.
@@ -3209,9 +3267,6 @@ pub fn qwen_jinja_cached_history_tokens(
     let Some(prefix) = producer_prefix.filter(|p| !p.is_empty()) else {
         return Ok(baseline);
     };
-    if !hipfire_config::developer_bool("HIPFIRE_QWEN4_TOOL_ARG_REPLAY", true) {
-        return Ok(baseline);
-    }
     Ok(qwen_accept_tool_argument_replay(
         frame, hist, prefix, baseline, render,
     ))
@@ -3344,6 +3399,8 @@ pub fn generate_dflash(
     request_seed: u64,
     reasoning_effort: Option<&str>,
     enable_thinking: bool,
+    // The caller's route is `Qwen4Spec`: the load is a Qwen4 model.
+    is_qwen4: bool,
     // Returns false in exactly one case: the request does not fit the loaded
     // speculator's reported ctx capacity (draft-side structures are capped at
     // load — see DEFAULT_DFLASH_CTX_CAP) — and NO output/events were emitted,
@@ -3390,7 +3447,10 @@ pub fn generate_dflash(
     // takeover, DFlash/DSpark, naive sampled mode or penalties); anything
     // else is refused here, before the prompt plan or any state mutation.
     // Handled (true): the caller must not also emit an AR response.
-    let pp_mesh = m.qwen4().is_some_and(|bundle| bundle.pp_mesh_active());
+    let pp_mesh = m
+        .state
+        .as_deref()
+        .is_some_and(|state| state.pipeline_mesh());
     if pp_mesh {
         let native_naive = m
             .speculator
@@ -3430,7 +3490,6 @@ pub fn generate_dflash(
     // DFlash is single-turn by construction — `seq_pos` is reset to 0
     // below before seed_target_hidden_from_prompt runs — so we never
     // need to guard on `seq_pos == 0` here.
-    let is_qwen4 = m.qwen4().is_some();
     // LFM2.5 (arch_id 11) REQUIRES its embedded Jinja chat_template — the
     // hand-rolled Plain ChatML path omits LFM2's `<|startoftext|>` BOS and
     // produces garbage (Plain only if the .hfq carries no template, e.g. an
@@ -3442,9 +3501,8 @@ pub fn generate_dflash(
         hipfire_runtime::prompt_frame::AssistantPrefix::OpenThink
     );
     let prompt_tokens: Vec<u32> = if is_qwen4 {
-        // Cold stage of the shared Qwen4 render; the history stage runs after
-        // the context-fit checks, where the cache plan used to render it.
-        match render_qwen4_prompt_cold(
+        // The shared canonical Qwen4 render, cached history included.
+        match render_qwen4_prompt(
             m,
             Qwen4PromptRoute::Mtp,
             system_prompt,
@@ -3569,41 +3627,20 @@ pub fn generate_dflash(
     // min(max_seq, DEFAULT_DFLASH_CTX_CAP (8192)) to bound draft-side VRAM on
     // large-max_seq serve loads. A request that outgrows the cap cannot run
     // spec — but DFlash is verify-gated, so AR produces the same tokens, just
-    // slower. Emit a correlated info event and hand the request back to the
-    // caller's AR fallthrough (handled=false: no gen_start/done yet). Mirrors
-    // the hard guard in generate_spec (belt-and-suspenders last line).
+    // slower. The check below emits a correlated info event and hands the
+    // request back to the caller's AR fallthrough (handled=false: no
+    // gen_start/done yet) once the final prompt is rendered. Mirrors the hard
+    // guard in generate_spec (belt-and-suspenders last line).
+    // The target's admitted context bounds every route: the speculator was
+    // built before the measured post-load fit and can report the larger
+    // pre-fit capacity, so on its own it would let a session grow the
+    // target KV past the admitted context until the pool runs out.
+    let admitted = m.physical_cap;
     let spec_ctx_capacity = m
         .speculator
         .as_ref()
-        .map(|s| s.ctx_capacity())
-        .unwrap_or(usize::MAX);
-    let spec_block_size = m.speculator.as_ref().map(|s| s.block_size()).unwrap_or(0);
-    // An omitted client max_tokens fits the target context first (the same
-    // budget the AR fallback would use), then the draft capacity decides
-    // spec vs AR.
-    let max_tokens = crate::common::fit_max_tokens(max_tokens, prompt_tokens.len(), m.physical_cap);
-    // Shared margin with the `generate_spec` hard guard below: prompt +
-    // budget + one draft block must fit, so any request the loop would refuse
-    // falls back to AR here instead of erroring after `gen_start`.
-    if !spec_ctx_request_fits(
-        prompt_tokens.len(),
-        max_tokens,
-        spec_block_size,
-        spec_ctx_capacity,
-    ) {
-        emit_qwen_ar_info(
-            stdout,
-            id,
-            &format!(
-                "prompt={} + max_tokens={} exceeds {} draft ctx capacity {} — falling back to AR (identical output, slower)",
-                prompt_tokens.len(),
-                max_tokens,
-                if spec_name == "mtp" { "MTP" } else { "DFlash" },
-                spec_ctx_capacity
-            ),
-        );
-        return false;
-    }
+        .map_or(usize::MAX, |s| s.ctx_capacity())
+        .min(admitted);
 
     // Prompt-cache plan (native DFlash reuse). Decide whether this turn is a
     // pure extension of the cached conversation. On a HIT we reuse target KV
@@ -3618,47 +3655,12 @@ pub fn generate_dflash(
     // spliced stream byte-matches the end-of-turn bake. Divergence (edited
     // history, roundtrip-unstable text) lands on the checkpoint-resume path —
     // worst case equals today's cold prefill, never wrong tokens.
-    // Qwen4's shared history planner only renders; its speculators plan reuse
-    // separately through the session cache: native MTP on its own route,
-    // DFlash2 (no device head state) on the target-only AR route.
-    let qwen4_session_route = if is_qwen4 && spec_name == "mtp" {
-        Some(SessionRoute::Mtp)
-    } else if is_qwen4 && spec_name == "dflash2" {
-        Some(SessionRoute::Ar)
-    } else {
-        None
-    };
-    // Native Qwen4 MTP plans reuse through the session cache, not the shared
-    // conversation/checkpoint planner.
-    let cache_disabled = is_qwen4;
-    // Qwen4 history stage of the shared canonical render, after the cold-length
-    // fit checks above (same order as the former cache-plan stage).
-    let prompt_tokens: Vec<u32> = if is_qwen4 {
-        match render_qwen4_prompt_history(
-            m,
-            Qwen4PromptRoute::Mtp,
-            system_prompt,
-            prompt,
-            assistant_prefix,
-            tools,
-            messages_history,
-            enable_thinking,
-            reasoning_effort,
-            prompt_tokens,
-        ) {
-            Ok(tokens) => tokens,
-            Err((message, kind)) => {
-                emit_active_attempt_error(stdout, Some(id), &message, kind, false, false);
-                let _ = stdout.flush();
-                return true;
-            }
-        }
-    } else {
-        prompt_tokens
-    };
-    // Qwen4 renders canonical history here, but only the session cache plans
-    // device reuse. Other families retain their conversation/checkpoint plan.
-    let (conversation_tokens, dflash_ckpt_positions): (&[u32], Vec<usize>) = if is_qwen4 {
+    // A model whose speculative target keeps sessions renders here but plans
+    // device reuse only through its session cache (`plan_spec_session`
+    // below); every other model keeps the conversation/checkpoint plan.
+    let session_reuse = m.state.as_deref().is_some_and(|s| s.spec_session_reuse());
+    let cache_disabled = session_reuse;
+    let (conversation_tokens, dflash_ckpt_positions): (&[u32], Vec<usize>) = if session_reuse {
         (&[][..], Vec::new())
     } else {
         (
@@ -3666,9 +3668,18 @@ pub fn generate_dflash(
             attested_spec_checkpoint_positions(m.speculator.as_deref(), &m.conversation_tokens),
         )
     };
+    // The speculator's prompt-end payload descriptor (`None` unless it holds a
+    // complete one): the only authorisation for whole-prompt reuse.
+    let prompt_end: Option<(usize, u64)> = if session_reuse {
+        None
+    } else {
+        m.speculator
+            .as_deref()
+            .and_then(|spec| spec.prompt_end_checkpoint())
+    };
     let cache_eligible =
         !cache_disabled && messages_history.is_some() && !conversation_tokens.is_empty();
-    let cache_plan: Option<PromptCachePlan> = if is_qwen4 {
+    let cache_plan: Option<PromptCachePlan> = if session_reuse {
         None
     } else if try_jinja {
         if let Some(hist) = messages_history {
@@ -3720,6 +3731,7 @@ pub fn generate_dflash(
                 rendered,
                 cache_eligible,
                 &dflash_ckpt_positions,
+                prompt_end,
                 if spec_name == "mtp" {
                     "mtp-jinja"
                 } else {
@@ -3743,15 +3755,9 @@ pub fn generate_dflash(
                 hist,
                 cache_disabled,
                 &dflash_ckpt_positions,
+                prompt_end,
             )
         })
-    };
-    // Qwen4 restores a session snapshot in its prefill, not through the
-    // generic `spec.rewind_to` hook.
-    let resume_from: Option<usize> = if m.qwen4().is_some() {
-        None
-    } else {
-        cache_plan.as_ref().and_then(|p| p.resume_from)
     };
     // `prompt_tokens` becomes the full canonical conversation when the cache
     // plan rendered it (keeps the end-of-turn `conversation_tokens` bake and the
@@ -3759,6 +3765,178 @@ pub fn generate_dflash(
     let prompt_tokens: Vec<u32> = match &cache_plan {
         Some(p) => p.rendered.clone(),
         None => prompt_tokens,
+    };
+    // Every context-fit decision below runs on this final prompt: a spliced
+    // history (the exact tokens earlier turns generated) can render longer
+    // than the cold re-encode, and `generate_spec` guards the final prompt.
+    // An omitted client max_tokens fits the target context first (the same
+    // budget the AR fallback would use), then the draft capacity decides
+    // spec vs AR.
+    let max_tokens = crate::common::fit_max_tokens(max_tokens, prompt_tokens.len(), admitted);
+    // A conversation (cached prefix included) that cannot fit the admitted
+    // context is refused here, before any allocation or route choice.
+    if let Some(message) =
+        crate::common::context_length_refusal(prompt_tokens.len(), max_tokens, admitted)
+    {
+        emit_active_attempt_error(stdout, Some(id), &message, "context_length", false, false);
+        let _ = stdout.flush();
+        return true;
+    }
+    let sampler = SamplerConfig {
+        temperature: temp,
+        top_p,
+        repeat_penalty,
+        repeat_window,
+        presence_penalty,
+        frequency_penalty,
+        blocked_tokens: Vec::new(),
+        top_k,
+        min_p: Some(min_p),
+    };
+    // `None` only without a speculator (the spec route requires one).
+    let (spec_config, spec_block_size) = m.speculator.as_deref().map_or((None, 0), |drafter| {
+        let config = qwen_spec_config(
+            m.arch_id,
+            pp_mesh,
+            !is_qwen4 && m.raon().is_some(),
+            drafter,
+            &gpu.arch,
+            &sampler,
+            request_seed,
+            !stop.is_empty(),
+            cactus_delta,
+        );
+        let width = if is_qwen4 {
+            drafter.request_block_size(&config)
+        } else {
+            drafter.block_size()
+        };
+        (Some(config), width)
+    });
+    // Shared margin with the `generate_spec` hard guard below: prompt +
+    // budget + one draft block must fit, so any request the loop would refuse
+    // falls back to AR here instead of erroring after `gen_start`.
+    if !spec_ctx_request_fits(
+        prompt_tokens.len(),
+        max_tokens,
+        spec_block_size,
+        spec_ctx_capacity,
+    ) {
+        emit_qwen_ar_info(
+            stdout,
+            id,
+            &format!(
+                "prompt={} + max_tokens={} exceeds {} draft ctx capacity {} — falling back to AR (identical output, slower)",
+                prompt_tokens.len(),
+                max_tokens,
+                if spec_name == "mtp" { "MTP" } else { "DFlash" },
+                spec_ctx_capacity
+            ),
+        );
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::SpecToAr,
+            "prompt + budget + one draft block exceed the drafter's context",
+        );
+        // The AR body below continues the live state.
+        settle_deferred_spec_seed(m, gpu);
+        return false;
+    }
+    // Whole-prompt reuse: only an advertised prompt-end payload of exactly this
+    // prompt, over a retained conversation that begins with it, authorises
+    // `start_pos == prompt.len()`. A request without a rendered history plans
+    // no prefix hit but may still take this exact edge.
+    let whole_prompt_hit = match &cache_plan {
+        Some(p) => p.reuses_whole_prompt(),
+        None => {
+            !cache_disabled && prompt_end_exact(conversation_tokens, &prompt_tokens, prompt_end)
+        }
+    };
+    // G12: native Qwen4 MTP / DFlash2, Raon DFlash2, and LLaMA / Qwen2 spec
+    // routes on the engine loop when the flag is set and the load admits it;
+    // a decline (nothing emitted) keeps the loop below.
+    let engine_route = if is_qwen4 {
+        Some(crate::ar::GenerationRoute::Qwen4Spec)
+    } else if m.raon().is_some() {
+        Some(crate::ar::GenerationRoute::RaonSpec)
+    } else if m.llama().is_some() {
+        Some(crate::ar::GenerationRoute::LlamaSpec)
+    } else if crate::ar::active_generation_route() == Some(crate::ar::GenerationRoute::Qwen2Spec) {
+        Some(crate::ar::GenerationRoute::Qwen2Spec)
+    } else {
+        None
+    }
+    .filter(|&route| crate::engine::runs_on_engine(route));
+    if let (Some(config), Some(route)) = (spec_config, engine_route) {
+        let keep_all_eos = matches!(
+            route,
+            crate::ar::GenerationRoute::RaonSpec
+                | crate::ar::GenerationRoute::LlamaSpec
+                | crate::ar::GenerationRoute::Qwen2Spec
+        );
+        let mut eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
+        if !keep_all_eos {
+            eos = vec![eos.first().copied().unwrap_or(0)];
+        } else if let Some(im_end) = im_end_token {
+            if !eos.contains(&im_end) {
+                eos.push(im_end);
+            }
+        }
+        let protocol = crate::engine::chatml::ChatMl {
+            started_in_think,
+            tools: tools.is_some(),
+            stop,
+            min_tokens,
+            max_think_tokens,
+            eos: &eos,
+        };
+        let request = crate::engine::run::Request {
+            sampler,
+            max_tokens,
+            seed: request_seed as u32,
+            opened: false,
+            context_fit: false,
+            spec: Some(crate::engine::spec::SpecRequest {
+                config,
+                stamp: qwen_spec_engine_done,
+            }),
+            // The drafter samples a speculative request and applies
+            // `SpecRequestConfig::penalty_generated_only` itself.
+            generated_only_penalties: false,
+        };
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            route,
+            &prompt_tokens,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return true,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
+    // The previous turn's deferred terminal seed (`LoadedModel::spec_deferred_seed`):
+    // a cold prefill resets the state the seed extends, so it is dropped unfed
+    // and this prefill never waits for its forward; every reuse of the live
+    // state (prefix hit, checkpoint resume, session plan) feeds it first,
+    // before this request configures the speculator. A failed feed resets the
+    // live state, and the plan below then falls back to a cold prefill.
+    let live_state_survived = if whole_prompt_hit {
+        // The restored payload overwrites the target and drafter state, so a
+        // deferred terminal seed (it belongs to the superseded answer) is
+        // dropped unfed rather than fed first.
+        drop_deferred_spec_seed(m);
+        true
+    } else if session_reuse || cache_plan.as_ref().is_some_and(|p| p.cache_hit) {
+        settle_deferred_spec_seed(m, gpu)
+    } else {
+        drop_deferred_spec_seed(m);
+        true
     };
     // The next user turn's re-render diverges right after this prompt's assistant
     // opener when the prompt is user-terminated: tell the speculator so its prefill
@@ -3787,26 +3965,24 @@ pub fn generate_dflash(
             p.cache_hit,
             p.cached_tokens,
         ),
+        None if whole_prompt_hit => (Vec::new(), prompt_tokens.len(), true, prompt_tokens.len()),
         None => (prompt_tokens.clone(), 0, false, 0),
     };
-    // Qwen4 speculators plan against the full canonical prompt. A hit is the
-    // longest of the live state (this conversation's previous turn) and a
-    // cold-exact session snapshot.
-    if let Some(route) = qwen4_session_route {
-        // Native MTP never reuses a session under pipeline parallelism (its
-        // sessions are not distributed); `plan_qwen4_session` returns 0 for a
-        // mesh on the MTP route. DFlash2 never runs on a mesh.
-        let mut start = plan_qwen4_session(m, &prompt_tokens, route);
-        // DFlash2 resumes only where its draft context can restart.
-        if m.speculator
-            .as_ref()
-            .is_some_and(|s| !s.can_resume_at(&prompt_tokens, start))
-        {
-            start = 0;
+    // A speculator that resumes from the target's session cache plans against
+    // the full canonical prompt: the deepest reuse point (live state of this
+    // conversation's previous turn, or a cold-exact snapshot) it can resume.
+    // None survives a failed seed feed.
+    let spec_session = match (m.state.as_deref(), m.speculator.as_deref()) {
+        (Some(model), Some(spec)) if live_state_survived => {
+            plan_spec_session(model, spec, &prompt_tokens)
         }
+        _ => None,
+    };
+    if let Some((route, start)) = spec_session {
         let start_is_live = m
-            .qwen4()
-            .is_some_and(|b| b.session_plan_is_live(&prompt_tokens, route, start));
+            .state
+            .as_deref()
+            .is_some_and(|s| s.session_plan_is_live(&prompt_tokens, route, start));
         trace_qwen4_session_plan(
             route,
             &m.conversation_tokens,
@@ -3818,14 +3994,35 @@ pub fn generate_dflash(
         prefill_tokens = prompt_tokens[start..].to_vec();
         cache_hit = start > 0;
         cached_tokens_dflash = start;
+        // Host mirrors match the reused prefix; the model owns device state.
+        if start > 0 {
+            m.seq_pos = start;
+            m.conversation_tokens.clear();
+            m.conversation_tokens
+                .extend_from_slice(&prompt_tokens[..start]);
+        }
     }
-    // Host mirrors match the snapshot prefix; the bundle owns device state.
-    if m.qwen4().is_some() && cache_hit && prefill_start > 0 {
-        m.seq_pos = prefill_start;
-        m.conversation_tokens.clear();
-        m.conversation_tokens
-            .extend_from_slice(&prompt_tokens[..prefill_start]);
+    // A session-planned prefill restores inside the model, not through the
+    // generic `spec.rewind_to` hook.
+    let resume_from: Option<usize> = if spec_session.is_some() {
+        None
+    } else {
+        cache_plan.as_ref().and_then(|p| p.resume_from)
+    };
+    let SpecPrefillPlan {
+        tokens: prefill_tokens,
+        start: prefill_start,
+        cache_hit,
+        cached_tokens: cached_tokens_dflash,
+        resume_from,
+    } = SpecPrefillPlan {
+        tokens: prefill_tokens,
+        start: prefill_start,
+        cache_hit,
+        cached_tokens: cached_tokens_dflash,
+        resume_from,
     }
+    .unless_live_state_lost(live_state_survived, &prompt_tokens);
 
     // ── Grammar-guided decoding setup (dflash path) ─────────────
     //
@@ -3855,39 +4052,9 @@ pub fn generate_dflash(
     // (`EmitSpec::Qwen35`), and the epilogue (asst-turn cache store + `done`
     // envelope). A future ds4 wrapper (Phase 4 T4c-2) builds its DSML render +
     // ds4 cache plan + `EmitSpec::Deepseek4` and writes its own ds4 `done`.
-    //
-    // Thread the request's sampling into the speculator BEFORE the step loop.
-    // SpecRequestConfig is installed once; greedy (temp 0) is unchanged.
-    // ngram-mod takeovers ride every MTP request the producer can verify
-    // (greedy or sampled, thinking on or off) when `speculation.mtp_ngram`
-    // (env HIPFIRE_MTP_NGRAM) resolves on for this model and GPU: `auto`, the
-    // default, arms native Qwen4 MTP on gfx1151/gfx1201 only.
-    // Raon's AR producer penalizes generated tokens only
-    // (`penalty_generated_only`); the speculative route must follow.
-    let penalty_generated_only = m.raon().is_some();
-    if let Some(spec) = m.speculator.as_mut() {
-        spec.configure_request(SpecRequestConfig {
-            temp,
-            top_p,
-            top_k,
-            min_p,
-            cactus_delta,
-            rng_seed: request_seed,
-            allow_ngram_modifier: spec_name == "mtp"
-                && !pp_mesh
-                && hipfire_config::mtp_ngram_enabled_for_arch(m.arch_id, &gpu.arch),
-            repeat_penalty,
-            repeat_window,
-            presence_penalty,
-            frequency_penalty,
-            // A stop sequence can end a native Qwen4 window strictly inside it;
-            // the drafter keeps its pre-window target/head snapshots reopenable
-            // for `repair_terminal_prefix` only when the request may need that.
-            stop_sequences: !stop.is_empty(),
-            // The Qwen spec routes emit no logprobs.
-            logprobs: false,
-            penalty_generated_only,
-        });
+    // The request's sampling (`spec_config`) reaches the speculator here.
+    if let (Some(spec), Some(config)) = (m.speculator.as_mut(), spec_config) {
+        spec.configure_request(config);
     }
     let prefill_tokens_full = prefill_tokens.len();
     // The Jinja prompt can open `<think>` without emitting that token during
@@ -4080,6 +4247,7 @@ pub fn generate_dflash(
                     (run.prefill_s * 1000.0 * 10.0).round() / 10.0,
                     (prefill_tok_s * 10.0).round() / 10.0,
                     (decode_tok_s * 10.0).round() / 10.0,
+                    (run.decode_s * 1000.0 * 10.0).round() / 10.0,
                     (run.prefill_s * 1000.0 * 10.0).round() / 10.0,
                     (tau * 100.0).round() / 100.0,
                     run.spec_cycles,
@@ -4099,18 +4267,16 @@ pub fn generate_dflash(
                 // terminals are complete at commit_ready. Final done is identical.
                 stage_terminal_tool_calls(&mut pending_done, finish_reason, wire_tool_calls);
                 let decision = await_client_terminal_commit(stdout, id, &pending_done);
-                let effects = qwen_client_commit_effects(
-                    decision,
+                let effects = decision.commit_effects(
                     *release_tool_calls && !wire_tool_calls.is_empty(),
                     *store_cache,
                 );
                 if !effects.emit_done {
-                    let ep =
-                        production_cancel_epilogue(m, gpu, spec_cancel_keeps_committed_prefix(m));
+                    let ep = spec_terminal_cancel_epilogue(m, gpu);
                     emit_spec_cancel_after_rollback(stdout, id, run.generated, &ep);
                     return true;
                 }
-                commit_qwen4_session(m);
+                commit_session(m);
                 // No post-commit tool_calls event; calls live on staged terminal.
                 let mut action = qwen_dflash_cache_action(&terminal);
                 action.store = effects.store_cache && action.store;
@@ -4226,6 +4392,7 @@ pub fn generate_dflash(
             "prefill_ms": ((run.prefill_s * 1000.0) * 10.0).round() / 10.0,
             "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
             "decode_tok_s": (decode_tok_s * 10.0).round() / 10.0,
+            "decode_ms": ((run.decode_s * 1000.0) * 10.0).round() / 10.0,
             "ttft_ms": ((run.prefill_s * 1000.0) * 10.0).round() / 10.0,
             "dflash": true,
             "tau": (tau * 100.0).round() / 100.0,
@@ -4253,13 +4420,13 @@ pub fn generate_dflash(
             &wire_calls,
         );
         let intended_store = cache_action.store && !cached_seq.is_empty();
-        let effects = qwen_client_commit_effects(decision, intended_release, intended_store);
+        let effects = decision.commit_effects(intended_release, intended_store);
         if !effects.emit_done {
-            let ep = production_cancel_epilogue(m, gpu, spec_cancel_keeps_committed_prefix(m));
+            let ep = spec_terminal_cancel_epilogue(m, gpu);
             emit_spec_cancel_after_rollback(stdout, id, run.generated, &ep);
             return true;
         }
-        commit_qwen4_session(m);
+        commit_session(m);
         // Safe stop/tool_calls only (see legacy_asst_turn_action); Abort suppressed above.
         if effects.store_cache {
             store_legacy_asst_turn(m, &cache_action, cached_seq);
@@ -4280,30 +4447,1032 @@ pub fn generate_dflash(
     true
 }
 
-/// Spec → AR retirement on the `done` envelope; absent when the request never
-/// retired. `cycles`/`tau` cover the spec windows only.
+/// Spec → AR retirement on the `done` envelope: `spec_retired` /
+/// `spec_retired_at` (the first retirement) when the request retired,
+/// `ar_tokens` (every AR token: calibration, probes and retired tokens) when
+/// any ran, and the driver-owned floor's `floor` object. `cycles`/`tau` cover
+/// the spec windows only.
 fn spec_retire_done_fields(done: &mut serde_json::Value, run: &SpecRun) {
     if let Some(at) = run.spec_retired_at {
         done["spec_retired"] = serde_json::Value::Bool(true);
         done["spec_retired_at"] = serde_json::json!(at);
+    }
+    if run.spec_retired_at.is_some() || run.ar_steps > 0 {
         done["ar_tokens"] = serde_json::json!(run.ar_steps);
+    }
+    if let Some(floor) = &run.floor {
+        done["floor"] = floor.clone();
+    }
+}
+
+/// The Qwen speculator's request configuration: the request's sampler and
+/// seed, installed once before the windows (greedy, temperature 0, is
+/// unchanged). ngram-mod takeovers ride every native MTP request the
+/// producer can verify when `speculation.mtp_ngram` (env HIPFIRE_MTP_NGRAM)
+/// resolves on for this model and GPU (`auto`, the default, arms native
+/// Qwen4 MTP on gfx1151/gfx1201 only), never under a pipeline mesh. A stop
+/// sequence can end a native Qwen4 window strictly inside it: the drafter
+/// then keeps its pre-window snapshots reopenable for
+/// `repair_terminal_prefix`. Raon's AR producer penalizes generated tokens
+/// only (`penalty_generated_only`); the speculative route follows. The Qwen
+/// spec routes emit no logprobs. The caller names the load's facts
+/// (`arch_id`, `pp_mesh`, `penalty_generated_only`), so the engine route
+/// reaches no bundle downcast.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen_spec_config(
+    arch_id: u32,
+    pp_mesh: bool,
+    penalty_generated_only: bool,
+    drafter: &dyn Speculator,
+    gpu_arch: &str,
+    sampler: &SamplerConfig,
+    seed: u64,
+    stop_sequences: bool,
+    cactus_delta: f32,
+) -> SpecRequestConfig {
+    let mtp = drafter.name() == "mtp";
+    SpecRequestConfig {
+        temp: sampler.temperature,
+        top_p: sampler.top_p,
+        top_k: sampler.top_k,
+        min_p: sampler.min_p.unwrap_or(0.0),
+        cactus_delta,
+        rng_seed: seed,
+        allow_ngram_modifier: mtp
+            && !pp_mesh
+            && hipfire_config::mtp_ngram_enabled_for_arch(arch_id, gpu_arch),
+        repeat_penalty: sampler.repeat_penalty,
+        repeat_window: sampler.repeat_window,
+        presence_penalty: sampler.presence_penalty,
+        frequency_penalty: sampler.frequency_penalty,
+        stop_sequences,
+        logprobs: false,
+        penalty_generated_only,
+    }
+}
+
+/// The Qwen spec route's speculative `done` fields for an engine-loop
+/// request, as the legacy wrapper writes them: `dflash`, `tau` (accepted
+/// drafts per window), `cycles` (windows), the retirement fields and, for
+/// native MTP, [`qwen_mtp_done_fields`].
+pub(crate) fn qwen_spec_engine_done(
+    done: &mut serde_json::Value,
+    s: &crate::engine::spec::SpecDone,
+) {
+    let t = &s.tally;
+    let tau = if t.windows > 0 {
+        t.accepted as f64 / t.windows as f64
+    } else {
+        0.0
+    };
+    done["dflash"] = true.into();
+    done["tau"] = ((tau * 100.0).round() / 100.0).into();
+    done["cycles"] = t.windows.into();
+    if let Some(at) = t.retired_at {
+        done["spec_retired"] = true.into();
+        done["spec_retired_at"] = at.into();
+    }
+    if t.retired_at.is_some() || t.ar_steps > 0 {
+        done["ar_tokens"] = t.ar_steps.into();
+    }
+    if s.drafter == "mtp" {
+        qwen_mtp_done_fields(done, t.accepted, s.stats);
     }
 }
 
 /// Break-even line of the spec → AR retirement policy: `HIPFIRE_SPEC_RETIRE`
-/// when set (see [`hipfire_runtime::spec_retire::parse_break_even`]), else the
-/// drafter's measured line (`drafter`), else the shared default. A malformed
-/// value turns retirement off and says so, rather than guessing a line.
-fn spec_retire_break_even(
+/// (`raw`) when set (see [`hipfire_runtime::spec_retire::parse_break_even`]),
+/// else the drafter's measured line (`drafter`), else the shared default. A
+/// malformed value turns retirement off and says so, rather than guessing a
+/// line.
+pub(crate) fn spec_retire_break_even(
+    raw: Option<&str>,
     drafter: Option<hipfire_runtime::spec_retire::BreakEven>,
 ) -> Option<hipfire_runtime::spec_retire::BreakEven> {
-    let raw = hipfire_config::developer_var("HIPFIRE_SPEC_RETIRE").ok();
-    match hipfire_runtime::spec_retire::parse_break_even(raw.as_deref()) {
+    match hipfire_runtime::spec_retire::parse_break_even(raw) {
         Ok(parsed) => hipfire_runtime::spec_retire::resolve_break_even(parsed, drafter),
         Err(e) => {
             eprintln!("[spec-retire] {e}; retirement off");
             None
         }
+    }
+}
+
+/// Who decides speculate-vs-AR, as the driver reads
+/// [`hipfire_runtime::spec::FloorControl`] at request start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloorOwner {
+    Unsupported,
+    Producer,
+    Driver,
+}
+
+/// The speculate-vs-AR policy of one request (the `done` object's `policy`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpecFloorPolicy {
+    /// Never retires.
+    Off,
+    /// The count-based [`hipfire_runtime::spec_retire::SpecRetire`] line.
+    CountsLine(hipfire_runtime::spec_retire::BreakEven),
+    /// The driver floor: token counts judged on the load's frozen snapshot
+    /// (`counts-pinned`), from the request's first window. Wall time never
+    /// reaches a decision.
+    Floor(hipfire_runtime::spec_prices::PinnedPrices),
+}
+
+impl SpecFloorPolicy {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::CountsLine(_) => "counts-line",
+            Self::Floor(_) => "counts-pinned",
+        }
+    }
+
+    /// The driver-owned floor decides.
+    fn driver(&self) -> bool {
+        matches!(self, Self::Floor(_))
+    }
+}
+
+/// Request-start policy (SPEC-AR-FLOOR §7.3 contract 7 as amended by §7.10
+/// and §7.11). `armed`: the retire policy may arm at all (greedy, or a
+/// sampled AR step, on a speculator with an AR step). `line`: the count line
+/// ([`spec_retire_break_even`]; `None` never retires). `retire_env`:
+/// `HIPFIRE_SPEC_RETIRE` is set (today's count path, verbatim). `snapshot`:
+/// the driver floor's frozen load prices. A wire seed is not an input: a
+/// seeded and an unseeded request take the same path in every load state.
+fn select_spec_floor_policy(
+    owner: FloorOwner,
+    armed: bool,
+    retire_env: bool,
+    line: Option<hipfire_runtime::spec_retire::BreakEven>,
+    snapshot: Option<hipfire_runtime::spec_prices::PinnedPrices>,
+) -> SpecFloorPolicy {
+    let counts = line.map_or(SpecFloorPolicy::Off, SpecFloorPolicy::CountsLine);
+    match owner {
+        // The producer decides inside its own step: no retire policy.
+        FloorOwner::Producer => SpecFloorPolicy::Off,
+        _ if !armed => SpecFloorPolicy::Off,
+        FloorOwner::Unsupported => counts,
+        FloorOwner::Driver if retire_env => counts,
+        // A load without a snapshot (its calibration could not run or
+        // failed) keeps the count line.
+        FloorOwner::Driver => snapshot.map_or(counts, SpecFloorPolicy::Floor),
+    }
+}
+
+/// The AR executor key of the coming request: the replay transport and the
+/// controller's class (HIP route, fallen back, or the retained route at any
+/// stage). The retained route's recording stages are one class, so its
+/// first-request warmup does not clear the load's price cells.
+pub(crate) fn spec_floor_route_key(
+    gpu: &rdna_compute::Gpu,
+) -> hipfire_runtime::spec_prices::ArRouteKey {
+    use rdna_compute::replay::ReplayState;
+    let class = match gpu.replay.state() {
+        ReplayState::Hip => 0,
+        ReplayState::Fallback => 1,
+        ReplayState::Armed
+        | ReplayState::RecordingWarmup
+        | ReplayState::Captured
+        | ReplayState::ShadowValidated
+        | ReplayState::Ready => 2,
+    };
+    hipfire_runtime::spec_prices::ArRouteKey::new(class, gpu.replay.uses_pm4_transport())
+}
+
+/// AR tokens after a speculative window that are never a load price: they
+/// still pay tape capture or HIP-graph re-capture (the second carried 2–4 ms
+/// on the R9700 HIP-graph route, SPEC-AR-FLOOR §7.10 rule 6).
+pub(crate) const SPEC_FLOOR_UNPRICED_AR: usize = 2;
+
+/// Verified rows of a finished window for the driver floor and the load's
+/// price cells (0 for an AR token). A `FloorControl::Driver` speculator
+/// reports its verified rows as `SpecStep::proposed`: the qwen35 DFlash
+/// step's `drafted` is `[seed, d1..d(B-1)]`, so a full block is `B` rows,
+/// the `full_rows` its `DriverFloor` prices by.
+pub(crate) fn spec_floor_rows(ar_step: bool, proposed: usize) -> usize {
+    if ar_step {
+        0
+    } else {
+        proposed
+    }
+}
+
+/// One observed window's loop-to-loop wall time `us` into the load's price
+/// cells: a speculative window of `rows` verified rows, or an AR token
+/// (`rows == 0`) after `ar_run` earlier AR tokens of its run. The caller
+/// passes only steady windows that paid no first-use cost; the first
+/// [`SPEC_FLOOR_UNPRICED_AR`] AR tokens of a run are never a price.
+pub(crate) fn spec_floor_record_price(
+    df: &mut hipfire_runtime::spec::DriverFloor,
+    rows: usize,
+    ctx: usize,
+    us: f32,
+    ar_run: usize,
+) {
+    if rows > 0 {
+        df.prices.record_window(rows, ctx, us);
+    } else if ar_run >= SPEC_FLOOR_UNPRICED_AR {
+        df.prices.record_ar(ctx, us);
+    }
+}
+
+/// A finished window waiting for its wall time (the next loop mark).
+#[derive(Clone, Copy, Debug)]
+struct SpecFloorPending {
+    obs: hipfire_runtime::spec_economics::FloorObservation,
+    /// Position before the window (its price bucket).
+    ctx: usize,
+    /// Position after it.
+    end: usize,
+    /// No forced tokens, prefix repair or realign ran: a load price sample.
+    steady: bool,
+}
+
+/// One request's driver-floor bookkeeping: loop-to-loop timing (load prices
+/// for reports only), the pending observation, the think-close re-arm, the
+/// schedule and the `done` counters. The floor and price cells live in the
+/// speculator's [`DriverFloor`] (passed per call).
+///
+/// [`DriverFloor`]: hipfire_runtime::spec::DriverFloor
+#[derive(Debug)]
+struct SpecFloorRun {
+    policy: SpecFloorPolicy,
+    think_close: Option<u32>,
+    rearm_due: bool,
+    rearmed: bool,
+    mark: Option<Instant>,
+    /// The load's first-use marker at the last loop mark.
+    first_use: Option<rdna_compute::FirstUseMarker>,
+    pending: Option<SpecFloorPending>,
+    /// AR tokens observed since the last speculative window.
+    ar_run: usize,
+    reentries: usize,
+    retires: usize,
+    rearms: usize,
+    observed_windows: usize,
+    cold_windows: usize,
+    observed_wall_us: f64,
+    observed_priced_us: f64,
+    spec_wall_us: f64,
+    spec_settled: usize,
+    retired_at: Option<usize>,
+    /// Planned actions, run-length: (speculative, count).
+    schedule: Vec<(bool, usize)>,
+    /// Judged checkpoints with the position after their window.
+    checkpoints: Vec<(usize, hipfire_runtime::spec_economics::FixedCheckpoint)>,
+}
+
+impl SpecFloorRun {
+    fn new(policy: SpecFloorPolicy, think_close: Option<u32>) -> Self {
+        Self {
+            policy,
+            think_close,
+            rearm_due: false,
+            rearmed: false,
+            mark: None,
+            first_use: None,
+            pending: None,
+            ar_run: 0,
+            reentries: 0,
+            retires: 0,
+            rearms: 0,
+            observed_windows: 0,
+            cold_windows: 0,
+            observed_wall_us: 0.0,
+            observed_priced_us: 0.0,
+            spec_wall_us: 0.0,
+            spec_settled: 0,
+            retired_at: None,
+            schedule: Vec::new(),
+            checkpoints: Vec::new(),
+        }
+    }
+
+    /// Request start: reset the floor and pin it from the load's frozen
+    /// snapshot. The schedule and checkpoint storage is reserved here, never
+    /// per token.
+    fn start(&mut self, df: &mut hipfire_runtime::spec::DriverFloor) {
+        let SpecFloorPolicy::Floor(pinned) = self.policy else {
+            return;
+        };
+        df.floor.reset_fixed();
+        df.floor.pin_fixed(&pinned);
+        self.schedule.reserve(16);
+        self.checkpoints.reserve(16);
+    }
+
+    /// The loop mark of the next window: observe the previous window, feed
+    /// its loop-to-loop wall time to the load's price cells, then apply a
+    /// think-close re-arm it carried. `first_use` is the load's marker now: a
+    /// window across which it changed paid first-use cost (kernel bind or
+    /// JIT, tape record or re-arm) and is never a load price, nor is the
+    /// load's first window at its row count. Returns the position of a
+    /// retirement this observation caused, and whether the speculator's
+    /// epoch must re-arm.
+    fn mark(
+        &mut self,
+        df: &mut hipfire_runtime::spec::DriverFloor,
+        now: Instant,
+        first_use: rdna_compute::FirstUseMarker,
+    ) -> (Option<usize>, bool) {
+        let previous = self.mark.replace(now);
+        let paid = self
+            .first_use
+            .replace(first_use)
+            .is_some_and(|before| before != first_use);
+        let retired = match (self.pending.take(), previous) {
+            (Some(pending), Some(at)) => {
+                let us = now.saturating_duration_since(at).as_secs_f64() * 1e6;
+                self.observe(df, pending, us as f32, paid)
+            }
+            _ => None,
+        };
+        let rearm = std::mem::take(&mut self.rearm_due);
+        if rearm {
+            df.floor.rearm_fixed();
+            self.rearms += 1;
+        }
+        (retired, rearm)
+    }
+
+    /// The floor counts the window; its wall time `us` goes only to the
+    /// load's price cells (reports) and the report.
+    fn observe(
+        &mut self,
+        df: &mut hipfire_runtime::spec::DriverFloor,
+        pending: SpecFloorPending,
+        us: f32,
+        paid: bool,
+    ) -> Option<usize> {
+        use hipfire_runtime::spec_economics::Action;
+        let obs = pending.obs;
+        let ar = matches!(obs.action, Action::ArSynced | Action::ArHeadFree);
+        let cold = df.first_use(obs.rows) | paid;
+        self.observed_windows += 1;
+        self.cold_windows += usize::from(cold);
+        self.observed_wall_us += f64::from(us);
+        if !ar {
+            self.spec_wall_us += f64::from(us);
+            self.spec_settled += obs.settled;
+        }
+        if let SpecFloorPolicy::Floor(pinned) = self.policy {
+            self.observed_priced_us += f64::from(if ar {
+                pinned.ar_us
+            } else {
+                pinned.window(obs.rows)
+            });
+        }
+        let was_retired = df.floor.retired();
+        df.floor.observe_fixed(obs);
+        self.checkpoints
+            .extend(df.floor.fixed_checkpoints().map(|c| (pending.end, c)));
+        if pending.steady && !cold {
+            spec_floor_record_price(df, obs.rows, pending.ctx, us, self.ar_run);
+        }
+        self.ar_run = if ar { self.ar_run + 1 } else { 0 };
+        let retired = df.floor.retired();
+        self.reentries += usize::from(was_retired && !retired);
+        (!was_retired && retired).then(|| {
+            self.retires += 1;
+            self.retired_at.get_or_insert(pending.end);
+            pending.end
+        })
+    }
+
+    /// The next window's action, extending the schedule.
+    fn plan(
+        &mut self,
+        df: &mut hipfire_runtime::spec::DriverFloor,
+        width: usize,
+    ) -> hipfire_runtime::spec_economics::Action {
+        use hipfire_runtime::spec_economics::Action;
+        let action = df.floor.plan_fixed(width);
+        let spec = matches!(action, Action::Native(_) | Action::Interleaved);
+        match self.schedule.last_mut() {
+            Some((kind, count)) if *kind == spec => *count += 1,
+            _ => self.schedule.push((spec, 1)),
+        }
+        action
+    }
+
+    /// The window planned at the last mark finished: `settled` tokens
+    /// consumed (after any repair) of `rows` verified rows, from `ctx` to
+    /// `end`. A newly emitted think-close among the consumed tokens re-arms
+    /// the floor once per request, after this window is observed.
+    #[allow(clippy::too_many_arguments)]
+    fn window_done(
+        &mut self,
+        action: hipfire_runtime::spec_economics::Action,
+        settled: usize,
+        rows: usize,
+        ctx: usize,
+        end: usize,
+        steady: bool,
+        consumed: &[u32],
+    ) {
+        self.pending = Some(SpecFloorPending {
+            obs: hipfire_runtime::spec_economics::FloorObservation {
+                action,
+                settled,
+                rows,
+            },
+            ctx,
+            end,
+            steady,
+        });
+        if !self.rearmed
+            && self
+                .think_close
+                .is_some_and(|close| consumed.contains(&close))
+        {
+            self.rearmed = true;
+            self.rearm_due = true;
+        }
+    }
+
+    /// The planned actions run-length encoded: `s8,a6,s112` (speculative
+    /// windows, AR tokens).
+    fn schedule_string(&self) -> String {
+        let mut out = String::new();
+        for (i, &(spec, count)) in self.schedule.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push(if spec { 's' } else { 'a' });
+            out.push_str(&count.to_string());
+        }
+        out
+    }
+
+    /// The `done` envelope's `floor` object, built once at request end. A
+    /// driver-owned speculator's (`df`) also names where its load's prices
+    /// came from: `load-calibrated`, `cache` (the install's snapshot store),
+    /// or `count-line` for a load without a snapshot.
+    fn report(&self, df: Option<&hipfire_runtime::spec::DriverFloor>) -> serde_json::Value {
+        let mut report = serde_json::json!({ "policy": self.policy.name() });
+        if let Some(df) = df {
+            report["source"] = serde_json::json!(df
+                .snapshot()
+                .map_or("count-line", |(_, source)| source.name()));
+        }
+        let (SpecFloorPolicy::Floor(pinned), Some(df)) = (self.policy, df) else {
+            return report;
+        };
+        let round = |value: f64, scale: f64| (value * scale).round() / scale;
+        let checkpoints: Vec<serde_json::Value> = self
+            .checkpoints
+            .iter()
+            .map(|&(position, c)| {
+                serde_json::json!({
+                    "position": position,
+                    "windows": c.windows,
+                    "block": c.block,
+                    "settled": c.settled,
+                    "break_even": c.priced.map(|(sum, _)| round(sum, 1000.0)),
+                    "line": c.priced.map(|(_, line)| round(line, 1000.0)),
+                    "decision": if c.retired {
+                        "retire"
+                    } else if c.fails {
+                        "fail"
+                    } else if c.priced.is_none() {
+                        "unpriced"
+                    } else {
+                        "keep"
+                    },
+                })
+            })
+            .collect();
+        report["ar_us"] = serde_json::json!(round(f64::from(pinned.ar_us), 10.0));
+        report["break_even"] = serde_json::json!(df
+            .floor
+            .fixed_break_even(df.prices.full_rows())
+            .map(|b| round(b, 1000.0)));
+        report["spec_us_per_token"] = serde_json::json!((self.spec_settled > 0)
+            .then(|| round(self.spec_wall_us / self.spec_settled as f64, 10.0)));
+        report["reentries"] = serde_json::json!(self.reentries);
+        report["retires"] = serde_json::json!(self.retires);
+        report["rearms"] = serde_json::json!(self.rearms);
+        report["observed_windows"] = serde_json::json!(self.observed_windows);
+        report["cold_windows"] = serde_json::json!(self.cold_windows);
+        report["observed_wall_us"] = serde_json::json!(round(self.observed_wall_us, 10.0));
+        report["observed_priced_us"] = serde_json::json!(round(self.observed_priced_us, 10.0));
+        report["schedule"] = serde_json::json!(self.schedule_string());
+        report["checkpoints"] = serde_json::Value::Array(checkpoints);
+        report
+    }
+}
+
+#[cfg(test)]
+mod spec_floor_driver_tests {
+    use super::*;
+    use hipfire_runtime::spec::DriverFloor;
+    use hipfire_runtime::spec_economics::{Action, FixedFloor};
+    use hipfire_runtime::spec_prices::{PinnedPrices, LOAD_PRICE_WINDOW_ROWS};
+    use hipfire_runtime::spec_retire::DEFAULT_BREAK_EVEN;
+    use std::time::Duration;
+
+    /// 75 ms full block, 20 ms AR: b = 3.75.
+    fn pinned() -> PinnedPrices {
+        let mut window_us = [0.0; LOAD_PRICE_WINDOW_ROWS + 1];
+        window_us[16] = 75_000.0;
+        PinnedPrices {
+            ar_us: 20_000.0,
+            window_us,
+            full_rows: 16,
+        }
+    }
+
+    #[test]
+    fn policy_selection_truth_table() {
+        use FloorOwner::*;
+        let line = Some(DEFAULT_BREAK_EVEN);
+        let counts = SpecFloorPolicy::CountsLine(DEFAULT_BREAK_EVEN);
+        let pin = SpecFloorPolicy::Floor(pinned());
+        let off = SpecFloorPolicy::Off;
+        let snap = Some(pinned());
+        // (owner, armed, HIPFIRE_SPEC_RETIRE set, line, snapshot) -> policy.
+        // No seed column: a seeded request takes the unseeded one's path.
+        let table = [
+            (Driver, true, false, line, snap, pin),
+            // A load whose calibration could not run keeps the count line.
+            (Driver, true, false, line, None, counts),
+            (Driver, true, true, line, None, counts),
+            (Driver, true, true, line, snap, counts),
+            // HIPFIRE_SPEC_RETIRE=0 (or malformed): never retire.
+            (Driver, true, true, None, snap, off),
+            (Driver, true, false, None, None, off),
+            (Driver, false, false, line, None, off),
+            (Driver, false, false, None, snap, off),
+            (Unsupported, true, false, line, None, counts),
+            (Unsupported, true, false, line, snap, counts),
+            (Unsupported, true, true, line, None, counts),
+            (Unsupported, true, true, None, None, off),
+            (Unsupported, false, false, line, None, off),
+            (Producer, true, false, line, None, off),
+            (Producer, true, true, line, snap, off),
+            (Producer, false, false, line, None, off),
+        ];
+        for (owner, armed, env, line, snapshot, want) in table {
+            let got = select_spec_floor_policy(owner, armed, env, line, snapshot);
+            assert_eq!(got, want, "{owner:?} armed={armed} env={env} {snapshot:?}");
+        }
+        assert!(pin.driver());
+        assert!(!counts.driver() && !off.driver());
+        assert_eq!(
+            (pin.name(), counts.name(), off.name()),
+            ("counts-pinned", "counts-line", "off")
+        );
+    }
+
+    thread_local! {
+        static LOGGED: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    }
+
+    fn capture(line: &str) {
+        LOGGED.with(|lines| lines.borrow_mut().push(line.to_string()));
+    }
+
+    fn logged_driver() -> DriverFloor {
+        LOGGED.with(|lines| lines.borrow_mut().clear());
+        let mut df = DriverFloor::new(16, false);
+        df.floor = FixedFloor::fixed().with_call_log_to("T", "driver-test", true, capture);
+        df
+    }
+
+    fn observed_settled() -> Vec<String> {
+        LOGGED.with(|lines| {
+            lines
+                .borrow()
+                .iter()
+                .filter(|line| line.contains("\"op\":\"observe_fixed\""))
+                .map(|line| {
+                    let at = line.find("\"settled\":").expect("settled field") + 10;
+                    line[at..].split(',').next().unwrap().to_string()
+                })
+                .collect()
+        })
+    }
+
+    /// A warm load's first-use marker (`kernels` bumped by a bind or JIT).
+    fn marker(kernels: usize) -> rdna_compute::FirstUseMarker {
+        rdna_compute::FirstUseMarker {
+            kernels,
+            recorded_launches: 0,
+            graph_blobs: 0,
+            replay_state: rdna_compute::replay::ReplayState::Ready,
+        }
+    }
+
+    /// One scripted request on `df` from position 100: `loops` loop marks,
+    /// speculative window `i` settling `settled(i)` of 16 rows, every action
+    /// taking `ms(action, i)` of wall time (`i` counts that kind).
+    fn scripted(
+        df: &mut DriverFloor,
+        policy: SpecFloorPolicy,
+        loops: usize,
+        settled: impl Fn(usize) -> usize,
+        ms: impl Fn(bool, usize) -> f64,
+    ) -> SpecFloorRun {
+        let mut run = SpecFloorRun::new(policy, None);
+        run.start(df);
+        let mut now = Instant::now();
+        let (mut spec, mut ar, mut position) = (0, 0, 100);
+        for _ in 0..loops {
+            run.mark(df, now, marker(0));
+            let action = run.plan(df, 15);
+            let is_spec = matches!(action, Action::Native(_));
+            let i = if is_spec { spec } else { ar };
+            now += Duration::from_secs_f64(ms(is_spec, i) / 1e3);
+            let (tokens, rows) = if is_spec { (settled(spec), 16) } else { (1, 0) };
+            if is_spec {
+                spec += 1;
+            } else {
+                ar += 1;
+            }
+            run.window_done(
+                action,
+                tokens,
+                rows,
+                position,
+                position + tokens,
+                true,
+                &[1],
+            );
+            position += tokens;
+        }
+        run
+    }
+
+    /// The 89 speculative windows of the X6 reasoning request (XTX
+    /// `qwen3.8:27b-mq3-xt`, `humaneval_0_has_close_elements`, reasoning on),
+    /// in order, from the arrival timeline of the S2a candidate `3cc6e0b22e`
+    /// (`gates/reports/TL-xtx.md`, request `w1`).
+    const X6_WINDOWS: [usize; 89] = [
+        3, 2, 1, 3, 7, 2, 2, 4, 10, 12, 16, 16, 16, 13, 4, 2, 3, 2, 2, 6, 5, 2, 1, 8, 7, 5, 4, 1,
+        2, 2, 2, 1, 2, 2, 2, 3, 2, 4, 1, 4, 3, 1, 11, 1, 1, 1, 6, 2, 4, 2, 14, 16, 13, 7, 1, 6, 3,
+        4, 1, 2, 1, 1, 5, 1, 3, 2, 3, 4, 5, 7, 5, 1, 3, 5, 5, 10, 1, 7, 2, 1, 1, 2, 5, 3, 9, 14, 7,
+        16, 1,
+    ];
+
+    /// The X6 shape on XTX `mq3-xt` PM4 prices (76 ms window, 17.45 ms AR):
+    /// a 1022-token request whose speculative windows settle [`X6_WINDOWS`]
+    /// in order (cycled), with the think-close among the tokens of the 9th
+    /// window, every action taking `ms(speculative, i)`. Returns the
+    /// schedule, the judged checkpoints and the first retirement.
+    fn x6_like(
+        ms: impl Fn(bool, usize) -> f64,
+    ) -> (
+        String,
+        Vec<(usize, hipfire_runtime::spec_economics::FixedCheckpoint)>,
+        Option<usize>,
+        usize,
+    ) {
+        const CLOSE: u32 = 9;
+        let mut window_us = [0.0; LOAD_PRICE_WINDOW_ROWS + 1];
+        window_us[16] = 76_000.0;
+        let pinned = PinnedPrices {
+            ar_us: 17_450.0,
+            window_us,
+            full_rows: 16,
+        };
+        let mut df = logged_driver();
+        let mut run = SpecFloorRun::new(SpecFloorPolicy::Floor(pinned), Some(CLOSE));
+        run.start(&mut df);
+        let mut now = Instant::now();
+        let (mut spec, mut ar, mut generated) = (0, 0, 1);
+        while generated < 1022 {
+            run.mark(&mut df, now, marker(0));
+            let action = run.plan(&mut df, 15);
+            let is_spec = matches!(action, Action::Native(_));
+            now += Duration::from_secs_f64(ms(is_spec, if is_spec { spec } else { ar }) / 1e3);
+            let (tokens, rows) = if is_spec {
+                (X6_WINDOWS[spec % X6_WINDOWS.len()], 16)
+            } else {
+                (1, 0)
+            };
+            let consumed: &[u32] = if is_spec && spec == 8 { &[CLOSE] } else { &[1] };
+            if is_spec {
+                spec += 1;
+            } else {
+                ar += 1;
+            }
+            let at = 174 + generated;
+            run.window_done(action, tokens, rows, at, at + tokens, true, consumed);
+            generated += tokens;
+        }
+        (
+            run.schedule_string(),
+            run.checkpoints.clone(),
+            run.retired_at,
+            run.rearms,
+        )
+    }
+
+    #[test]
+    fn an_x6_like_request_has_one_schedule_whatever_the_wall_clock() {
+        // S2a-3 gave 2 of 16 X6 requests a third text: their schedule moved
+        // with window wall times. On the count rule the recorded X6 counts
+        // give one schedule for a fast, a slow and a jittered wall clock.
+        let steady = x6_like(|spec, _| if spec { 77.0 } else { 17.5 });
+        let slow = x6_like(|spec, _| if spec { 160.0 } else { 40.0 });
+        let jitter = x6_like(|spec, i| {
+            let wobble = ((i * 7919) % 13) as f64;
+            if spec {
+                60.0 + 3.0 * wobble
+            } else {
+                12.0 + wobble
+            }
+        });
+        assert_eq!(steady, slow);
+        assert_eq!(steady, jitter);
+        assert_eq!(steady.3, 1, "the think-close re-arms once");
+        assert!(!steady.1.is_empty(), "checkpoints were judged");
+    }
+
+    /// The incumbent's first 40 windows of the G19R requests on the R9700
+    /// `qwen3.8:27b` (`prose_river_short` and `fiction_lighthouse`, gate 20).
+    const G19R_RIVER: [usize; 40] = [
+        1, 2, 2, 2, 2, 5, 2, 2, 3, 1, 2, 3, 2, 1, 2, 2, 2, 3, 2, 2, 3, 3, 3, 4, 2, 1, 1, 1, 2, 3,
+        1, 5, 2, 1, 1, 1, 3, 2, 2, 1,
+    ];
+    const G19R_LIGHTHOUSE: [usize; 40] = [
+        1, 2, 1, 4, 1, 2, 2, 3, 5, 1, 2, 2, 5, 1, 3, 3, 4, 1, 2, 1, 1, 1, 3, 2, 1, 2, 1, 3, 8, 8,
+        5, 1, 1, 8, 8, 3, 4, 3, 1, 3,
+    ];
+
+    /// One request on a 16-row DFlash load, driven the way `generate_spec`
+    /// drives it: route key and policy at request start, then per loop the
+    /// mark, the plan and the window with the verified rows a DFlash step
+    /// reports (`drafted = [seed, d1..d15]`: 16; every 9th window a 12-row
+    /// lookup Tail). Windows take `window_ms` (6 ms less at 12 rows); AR
+    /// tokens 23.4 ms, the first two after a window 26 ms.
+    fn load_request(df: &mut DriverFloor, counts: &[usize], window_ms: f64) -> serde_json::Value {
+        use hipfire_runtime::spec_prices::ArRouteKey;
+        df.prices.set_route(ArRouteKey::new(2, true));
+        let start = 100;
+        let policy = select_spec_floor_policy(
+            FloorOwner::Driver,
+            true,
+            false,
+            Some(DEFAULT_BREAK_EVEN),
+            df.snapshot().map(|(prices, _)| prices),
+        );
+        let mut run = SpecFloorRun::new(policy, None);
+        run.start(df);
+        let mut now = Instant::now();
+        let (mut spec, mut position, mut ar_run) = (0, start, 0);
+        while spec < counts.len() {
+            run.mark(df, now, marker(0));
+            let action = run.plan(df, 15);
+            let ar_step = !matches!(action, Action::Native(_));
+            let (tokens, proposed, ms) = if ar_step {
+                ar_run += 1;
+                (1, 0, if ar_run <= 2 { 26.0 } else { 23.4 })
+            } else {
+                ar_run = 0;
+                spec += 1;
+                let tail = spec % 9 == 0;
+                (
+                    counts[spec - 1],
+                    if tail { 12 } else { 16 },
+                    if tail { window_ms - 6.0 } else { window_ms },
+                )
+            };
+            now += Duration::from_secs_f64(ms / 1e3);
+            let rows = spec_floor_rows(ar_step, proposed);
+            run.window_done(
+                action,
+                tokens,
+                rows,
+                position,
+                position + tokens,
+                true,
+                &[1],
+            );
+            position += tokens;
+        }
+        run.report(Some(df))
+    }
+
+    /// R9700 `qwen3.8:27b`-like load snapshot: 39 ms full block, 23.4 ms AR.
+    fn r9700_snapshot() -> PinnedPrices {
+        let mut window_us = [0.0; LOAD_PRICE_WINDOW_ROWS + 1];
+        window_us[16] = 39_000.0;
+        PinnedPrices {
+            ar_us: 23_400.0,
+            window_us,
+            full_rows: 16,
+        }
+    }
+
+    #[test]
+    fn a_load_snapshot_decides_every_request_from_the_first() {
+        use hipfire_runtime::spec::FloorSnapshotSource;
+        // A full DFlash block reports its 16 verified rows, the scale the
+        // snapshot's full-block price is on.
+        let mut df = DriverFloor::new(16, false);
+        assert_eq!(spec_floor_rows(false, 16), df.prices.full_rows());
+        assert_eq!(spec_floor_rows(true, 0), 0);
+        assert!(df.freeze_snapshot(r9700_snapshot(), FloorSnapshotSource::LoadCalibrated));
+        // G19R order on one load, the first request included: no AR token,
+        // one schedule per prompt, checkpoints judged on the snapshot. The
+        // requests' own wall times (25% slower windows) never move it.
+        let orders = [&G19R_RIVER, &G19R_LIGHTHOUSE, &G19R_RIVER, &G19R_LIGHTHOUSE];
+        let reports: Vec<_> = orders
+            .iter()
+            .map(|counts| load_request(&mut df, *counts, 48.75))
+            .collect();
+        for (i, report) in reports.iter().enumerate() {
+            assert_eq!(report["policy"], "counts-pinned", "request {}", i + 1);
+            assert_eq!(report["source"], "load-calibrated");
+            assert_eq!(report["schedule"], "s40", "request {}", i + 1);
+            assert_eq!(report["ar_us"], 23_400.0);
+            assert_eq!(
+                report["break_even"],
+                (39.0f64 / 23.4 * 1000.0).round() / 1000.0
+            );
+            assert!(report["checkpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["decision"] == "keep"));
+        }
+        assert_eq!(
+            df.snapshot(),
+            Some((r9700_snapshot(), FloorSnapshotSource::LoadCalibrated)),
+            "the snapshot is frozen"
+        );
+        assert!(df
+            .prices
+            .window_price(16, 100)
+            .is_some_and(|us| us > 39_000.0));
+        // A second freeze is refused.
+        let mut other = r9700_snapshot();
+        other.ar_us = 11_700.0;
+        assert!(!df.freeze_snapshot(other, FloorSnapshotSource::LoadCalibrated));
+        assert_eq!(df.snapshot().unwrap().0, r9700_snapshot());
+    }
+
+    #[test]
+    fn a_load_without_a_snapshot_runs_the_count_line() {
+        let mut df = DriverFloor::new(16, false);
+        let report = load_request(&mut df, &G19R_RIVER, 39.0);
+        assert_eq!(report["policy"], "counts-line");
+        assert_eq!(report["source"], "count-line");
+        assert_eq!(report.as_object().unwrap().len(), 2, "{report}");
+    }
+
+    /// 2 tokens per window against b = 3.75: retired at window 8 (16 <
+    /// 30 − 1.28 × sqrt(82.5) = 18.37), deficit 30 − 16 = 14, so 750 AR
+    /// tokens before the next epoch.
+    const X1_LIKE: usize = 2;
+
+    #[test]
+    fn one_clock_wall_time_never_changes_a_decision() {
+        let policy = SpecFloorPolicy::Floor(pinned());
+        // A fast and a slow, jittered wall clock: identical decisions.
+        let fast = scripted(&mut logged_driver(), policy, 763, |_| X1_LIKE, |_, _| 3.0);
+        let slow = scripted(
+            &mut logged_driver(),
+            policy,
+            763,
+            |_| X1_LIKE,
+            |spec, i| if spec { 300.0 + i as f64 } else { 1.0 },
+        );
+        assert_eq!(fast.schedule, slow.schedule);
+        assert_eq!(fast.checkpoints, slow.checkpoints);
+        assert_eq!(fast.retired_at, slow.retired_at);
+        assert_eq!(fast.observed_priced_us, slow.observed_priced_us);
+        assert_ne!(fast.observed_wall_us, slow.observed_wall_us);
+        let mut df = logged_driver();
+        let run = scripted(&mut df, policy, 763, |_| X1_LIKE, |_, _| 3.0);
+        let report = run.report(Some(&df));
+        assert_eq!(report["policy"], "counts-pinned");
+        assert_eq!(report["schedule"], "s8,a750,s5");
+        assert_eq!(report["retires"], 1);
+        assert_eq!(report["reentries"], 1);
+        assert_eq!(report["break_even"], 3.75);
+        assert_eq!(run.retired_at, Some(116));
+        let decisions: Vec<_> = report["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["windows"].as_u64().unwrap(),
+                    c["decision"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(decisions, [(3, "keep"), (8, "retire"), (3, "keep")]);
+        assert_eq!(report["checkpoints"][1]["position"], 116);
+        assert_eq!(report["checkpoints"][1]["line"], 18.374);
+        // Every observation priced on the pin: 8 + 4 windows, 750 AR tokens.
+        assert!((run.observed_priced_us - (12.0 * 75_000.0 + 750.0 * 20_000.0)).abs() < 1.0);
+        assert_eq!(fast.schedule_string(), "s8,a750,s5");
+    }
+
+    #[test]
+    fn the_settled_count_after_repair_reaches_the_observation() {
+        let mut df = logged_driver();
+        let mut run = SpecFloorRun::new(SpecFloorPolicy::Floor(pinned()), None);
+        run.start(&mut df);
+        let t0 = Instant::now();
+        let (retired, rearm) = run.mark(&mut df, t0, marker(0));
+        assert_eq!((retired, rearm), (None, false), "nothing to observe yet");
+        let action = run.plan(&mut df, 15);
+        assert_eq!(action, Action::Native(15));
+        run.window_done(action, 12, 16, 100, 112, true, &[7; 12]);
+        run.mark(&mut df, t0 + Duration::from_millis(40), marker(0));
+        // A window that committed 12 tokens of which a strict-prefix repair
+        // kept 5: the observation settles 5, never the full tail.
+        let action = run.plan(&mut df, 15);
+        assert_eq!(action, Action::Native(15));
+        run.window_done(action, 5, 16, 112, 117, false, &[1, 2, 3, 4, 5]);
+        run.mark(&mut df, t0 + Duration::from_millis(120), marker(0));
+        assert_eq!(observed_settled(), ["12", "5"]);
+        assert_eq!(run.observed_windows, 2);
+        assert!((run.observed_wall_us - 120_000.0).abs() < 1.0);
+        assert_eq!(df.prices.ar_price(100), None);
+        assert_eq!(run.report(Some(&df))["policy"], "counts-pinned");
+    }
+
+    #[test]
+    fn the_first_two_ar_tokens_after_a_window_are_never_load_prices() {
+        // 2 tokens per window against b = 3.75 retires at window 8; the AR
+        // tokens then take 90, 60, 20, 22, 24, 26 ms (the 7th, the request's
+        // last, is never observed). Only the last four price AR (for
+        // reports): median 23 ms (24 with the second, 25 with both).
+        let mut df = logged_driver();
+        let ar_ms = [90.0, 60.0, 20.0, 22.0, 24.0, 26.0, 99.0];
+        let run = scripted(
+            &mut df,
+            SpecFloorPolicy::Floor(pinned()),
+            15,
+            |_| 2,
+            |spec, i| if spec { 75.0 } else { ar_ms[i] },
+        );
+        assert_eq!(run.schedule_string(), "s8,a7");
+        let ar = df.prices.ar_price(100).expect("AR priced");
+        assert!((ar - 23_000.0).abs() < 1.0, "{ar}");
+    }
+
+    #[test]
+    fn first_use_windows_are_never_load_prices() {
+        // R9700 R2 shape: the first windows pay binds and capture (the first
+        // at its width, then two marker changes) at 1.3 s each, then run warm
+        // at 40 ms: the window price is the warm one.
+        let mut df = logged_driver();
+        let mut run = SpecFloorRun::new(SpecFloorPolicy::Floor(pinned()), None);
+        run.start(&mut df);
+        let mut now = Instant::now();
+        let mut kernels = 10;
+        for i in 0..40 {
+            let (retired, _) = run.mark(&mut df, now, marker(kernels));
+            assert_eq!(retired, None);
+            let cold = i < 3;
+            if (1..3).contains(&i) {
+                kernels += 1;
+            }
+            now += Duration::from_millis(if cold { 1_300 } else { 40 });
+            assert_eq!(run.plan(&mut df, 15), Action::Native(15));
+            run.window_done(Action::Native(15), 12, 16, 100, 112, true, &[1; 12]);
+        }
+        assert_eq!(run.cold_windows, 3);
+        assert_eq!(df.prices.window_price(16, 100), Some(40_000.0));
+    }
+
+    #[test]
+    fn a_newly_emitted_think_close_rearms_once_after_its_window() {
+        let mut df = logged_driver();
+        let mut run = SpecFloorRun::new(SpecFloorPolicy::Floor(pinned()), Some(3));
+        run.start(&mut df);
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut step = |run: &mut SpecFloorRun, df: &mut DriverFloor, consumed: &[u32]| {
+            let (_, rearm) = run.mark(df, now, marker(0));
+            now += Duration::from_millis(100);
+            let action = run.plan(df, 15);
+            run.window_done(action, consumed.len(), 16, 0, 0, true, consumed);
+            rearm
+        };
+        assert!(!step(&mut run, &mut df, &[1, 2]));
+        assert!(
+            !step(&mut run, &mut df, &[3, 4]),
+            "the close's window is observed first"
+        );
+        assert!(step(&mut run, &mut df, &[5]), "re-armed at the next mark");
+        assert!(!step(&mut run, &mut df, &[3]), "once per request");
+        assert!(!step(&mut run, &mut df, &[6]));
+        assert_eq!(run.rearms, 1);
+        let report = run.report(Some(&df));
+        assert_eq!(report["policy"], "counts-pinned");
+        assert_eq!(report["rearms"], 1);
+        assert_eq!(report["observed_windows"], 4);
+        assert_eq!(report["schedule"], "s5");
     }
 }
 
@@ -4369,6 +5538,26 @@ pub fn generate_spec(
         return None;
     }
 
+    // Feed any terminal seed the previous request deferred before this one
+    // touches the live state (`generate_dflash` has already fed or dropped it
+    // on its own route; this covers every other caller). A failed feed resets
+    // the live state, so the request falls back to a cold prefill.
+    let live_state_survived = settle_deferred_spec_seed(m, gpu);
+    let SpecPrefillPlan {
+        tokens: prefill_tokens,
+        start: prefill_start,
+        cache_hit,
+        resume_from,
+        ..
+    } = SpecPrefillPlan {
+        tokens: prefill_tokens,
+        start: prefill_start,
+        cache_hit,
+        cached_tokens: prefill_start,
+        resume_from,
+    }
+    .unless_live_state_lost(live_state_survived, &prompt_tokens);
+
     let tokenizer = m.tokenizer.as_ref().unwrap();
 
     // Acquire the target via the RAII slot guard — it restores the bundle into
@@ -4382,8 +5571,11 @@ pub fn generate_spec(
     // (`configure_request`) and only shrinks it after 8 observed cycles, so
     // the request-start capacity checks below see the full block while the
     // in-loop overflow guard re-reads the live value each cycle.
+    // Never past the target's admitted context (`m.physical_cap`): a
+    // speculator built before the measured post-load fit reports the
+    // pre-fit capacity.
     let (block_size, ctx_capacity) = match m.speculator.as_ref() {
-        Some(s) => (s.block_size(), s.ctx_capacity()),
+        Some(s) => (s.block_size(), s.ctx_capacity().min(m.physical_cap)),
         None => {
             crate::ar::emit_active_route_error(
                 stdout,
@@ -4404,6 +5596,9 @@ pub fn generate_spec(
     let arch_id = m.arch_id;
     // Read before the slot guard takes `m.state`.
     let qwen4_target = m.qwen4().is_some();
+    // A resident single-card Qwen3.5 target defers the terminal pending-seed
+    // forward to the next consumer of its state (`LoadedModel::spec_deferred_seed`).
+    let defer_terminal_flush = m.pp <= 1 && m.qwen35().is_some();
     let carrier = match hipfire_loader::carrier_for(arch_id) {
         Some(c) => c,
         None => {
@@ -4456,17 +5651,22 @@ pub fn generate_spec(
             return None;
         }
     }
-    // Arch-dispatched target borrow via `Carrier::spec_target_guard()`
-    // (`m.model_path` is a disjoint field → no borrow conflict with the
-    // `&mut m.state` the guard takes). qwen35 moves the bundle out + reopens its
-    // HfqFile (restored on Drop); the pure-attention arms borrow in place. The
-    // boxed `SpecTargetGuard` yields `&mut dyn SpecTarget` either way. A dense-TP
-    // trunk lives in `m.ep`, not `m.state`, and takes its own move-out guard.
+    // The session route a speculative prefill begins on (the route
+    // `plan_spec_session` planned), read before the guard borrows the target.
+    let session_route = match (m.state.as_deref(), m.speculator.as_deref()) {
+        (Some(model), Some(spec)) => spec_session_route(model, spec),
+        _ => None,
+    };
+    // Arch-dispatched target borrow via `Carrier::spec_target_guard()`. qwen35
+    // moves the bundle out (restored on Drop; the model file is never reopened);
+    // the pure-attention arms borrow in place. The boxed `SpecTargetGuard` yields
+    // `&mut dyn SpecTarget` either way. A dense-TP trunk lives in `m.ep`, not
+    // `m.state`, and takes its own move-out guard.
     let mut guard = match if hipfire_loader::spec_build::is_qwen35_dense_tp(&m.ep) {
         hipfire_loader::spec_build::Qwen35DenseTpGuard::take(&mut m.ep)
             .map(|g| Box::new(g) as Box<dyn hipfire_runtime::spec::SpecTargetGuard + '_>)
     } else {
-        carrier.spec_target_guard(&mut m.state, &m.model_path)
+        carrier.spec_target_guard(&mut m.state)
     } {
         Ok(g) => g,
         Err(e) => {
@@ -4559,7 +5759,12 @@ pub fn generate_spec(
         crate::ar::emit_active_route_error(
             stdout,
             Some(id),
-            &format!("prompt+block_size exceeds ctx_capacity {}", ctx_capacity,),
+            &format!(
+                "prompt={} + block_size={} exceeds ctx_capacity {}",
+                prompt_tokens.len(),
+                block_size,
+                ctx_capacity,
+            ),
             "validation",
             false,
             false,
@@ -4575,7 +5780,10 @@ pub fn generate_spec(
             stdout,
             Some(id),
             &format!(
-                "prompt+max_tokens exceeds ctx_capacity {} (raise max_seq or shorten the request)",
+                "prompt={} + max_tokens={} + block_size={} exceeds ctx_capacity {} (raise max_seq or shorten the request)",
+                prompt_tokens.len(),
+                max_tokens,
+                block_size,
                 ctx_capacity,
             ),
             "context_length",
@@ -4584,6 +5792,17 @@ pub fn generate_spec(
         );
         let _ = stdout.flush();
         return None;
+    }
+
+    // Whole-prompt reuse (`prompt_end_exact`): the speculator restores its
+    // prompt-end payload in its prefill instead of prefilling a row, and the
+    // host record becomes exactly the prompt. Set after the capacity checks (a
+    // refusal above leaves the record as it was) and before the prefill (a
+    // failed restore rolls the record back with the live state).
+    if cache_hit && prefill_tokens.is_empty() && prefill_start == prompt_tokens.len() {
+        m.seq_pos = prompt_tokens.len();
+        m.conversation_tokens.clear();
+        m.conversation_tokens.extend_from_slice(&prompt_tokens);
     }
 
     // Prefill: the speculator seeds the target's hidden state (advancing its KV
@@ -4623,6 +5842,12 @@ pub fn generate_spec(
     // Prompt phase: the speculators' prompt-prefill chunk loops report
     // `prefill_progress` only here, never from the mid-request realign,
     // forced-advance or repair re-prefills below.
+    // Two-stage prefill (MTP): the speculator may leave the last outer chunk's
+    // head fill owed so the first token returns first; settled right after its
+    // bytes are flushed below. Opt-in per call; a pipeline mesh keeps its own.
+    if pp.is_none() {
+        spec.defer_prefill_tail(true);
+    }
     let prefill_outcome = {
         let _prompt_phase = hipfire_runtime::prefill_progress::prompt_phase();
         spec_prefill(
@@ -4630,6 +5855,7 @@ pub fn generate_spec(
             gpu,
             spec.as_mut(),
             slot,
+            session_route,
             &prompt_tokens,
             &prefill_tokens,
             prefill_start,
@@ -4638,9 +5864,23 @@ pub fn generate_spec(
             &|| check_abort(&id_for_abort),
         )
     };
+    if pp.is_none() {
+        // One-shot: never leak the opt-in into a later (realign) prefill.
+        spec.defer_prefill_tail(false);
+    }
     let first_token = match classify_spec_prefill(prefill_outcome) {
         Ok(first_token) => first_token,
         Err(terminal) => {
+            // A client cancel mid-prefill keeps the Qwen4 snapshots captured at
+            // the prompt boundaries already prefilled (a failure drops them).
+            if matches!(terminal, SpecPrefillTerminal::Cancelled) && pp.is_none() {
+                if let Some(bundle) = slot
+                    .as_any_mut()
+                    .downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
+                {
+                    bundle.session_publish_captures();
+                }
+            }
             // Fail-closed: reset+sync first; the terminal follows attestation.
             let ep = spec_rollback_live(
                 &mut m.seq_pos,
@@ -4844,6 +6084,30 @@ pub fn generate_spec(
         false,
         token_logprob(spec.as_ref(), 0, first_token).as_ref(),
     );
+    // Head prompt fill the speculator left owed behind this first token
+    // (`Speculator::defer_prefill_tail`): the token's bytes are on the wire
+    // (flushed) before the work runs, and it runs before anything forced or
+    // any window, so EOS-first, max_tokens=1 and suppressed first events cannot
+    // skip it. A failure here is after an emitted token: fail closed.
+    if pp.is_none() {
+        let _ = stdout.flush();
+        if let Err(msg) = spec.finish_prefill(gpu, slot) {
+            let ep = spec_rollback_live(
+                &mut m.seq_pos,
+                &mut m.conversation_tokens,
+                &mut m.prefill_checkpoints,
+                &mut m.dflash_checkpoints,
+                &mut m.asst_turn_cache,
+                gpu,
+                pp.as_deref_mut(),
+                slot,
+                spec.as_mut(),
+            );
+            emit_fail_closed_error(stdout, Some(id), &msg, "gpu", true, &ep);
+            drop(guard);
+            return None;
+        }
+    }
 
     // Count/bake the first token only when the emitter emitted it (same guard
     // as the accept loop). qwen35 always emits a `Committed`; the ds4 emitter
@@ -4921,16 +6185,56 @@ pub fn generate_spec(
     // `!first_token_is_eos` short-circuits the entire spec loop when the prefill's
     // first sampled token was already a terminator (see the guard above).
     let mut terminal_cache_invalidated = false;
-    // Spec → AR retirement (`hipfire_runtime::spec_retire`) for greedy requests
+    // The stopping window's repair, left for the next consumer of the live
+    // state together with the deferred pending seed (`spec_defer_terminal_repair`).
+    let mut deferred_repair: Option<hipfire_loader::DeferredWindowRepair> = None;
+    // Spec → AR policy at request start (SPEC-AR-FLOOR §7.3 contract 7 as
+    // amended by §7.10 and §7.11). The retire policy arms for greedy requests
     // on a speculator with an AR step, and sampled ones when that AR step
-    // samples with the request's law. It reads token and verified-row counts
-    // only, so a request retires at the same cycle on every run with the same
-    // draws.
-    let mut retire = hipfire_runtime::spec_retire::SpecRetire::new(
-        ((temp <= 1e-6 || spec.supports_sampled_ar_step()) && spec.supports_ar_step())
-            .then(|| spec_retire_break_even(spec.retire_break_even()))
-            .flatten(),
+    // samples with the request's law.
+    // - `HIPFIRE_SPEC_RETIRE` set, or a speculator without a driver-owned
+    //   floor: the count-based `spec_retire` line (token and verified-row
+    //   counts only), as before.
+    // - A driver-owned floor (`FloorControl::Driver`): one clock for every
+    //   request, seeded or not. The fixed-window floor decides on token
+    //   counts and the load's frozen snapshot (calibrated at load, before
+    //   the first request); wall time only feeds the load's price cells,
+    //   for reports. A load without a snapshot keeps the count line.
+    // - `FloorControl::Producer`: the speculator decides in its own step.
+    let retire_raw = hipfire_config::developer_var("HIPFIRE_SPEC_RETIRE").ok();
+    let retire_armed = (temp <= 1e-6 || spec.supports_sampled_ar_step()) && spec.supports_ar_step();
+    let retire_line = retire_armed
+        .then(|| spec_retire_break_even(retire_raw.as_deref(), spec.retire_break_even()))
+        .flatten();
+    let (floor_owner, floor_snapshot) = match spec.floor_control() {
+        hipfire_runtime::spec::FloorControl::Driver(df) => {
+            df.prices.set_route(spec_floor_route_key(gpu));
+            (FloorOwner::Driver, df.snapshot().map(|(prices, _)| prices))
+        }
+        hipfire_runtime::spec::FloorControl::Producer => (FloorOwner::Producer, None),
+        hipfire_runtime::spec::FloorControl::Unsupported => (FloorOwner::Unsupported, None),
+    };
+    let floor_policy = select_spec_floor_policy(
+        floor_owner,
+        retire_armed,
+        retire_raw.is_some(),
+        retire_line,
+        floor_snapshot,
     );
+    assert!(
+        floor_owner != FloorOwner::Producer || floor_policy == SpecFloorPolicy::Off,
+        "a producer-owned floor must never also get a driver retire policy"
+    );
+    let mut retire = hipfire_runtime::spec_retire::SpecRetire::new(match floor_policy {
+        SpecFloorPolicy::CountsLine(line) => Some(line),
+        _ => None,
+    });
+    let mut floor_run = SpecFloorRun::new(floor_policy, tokenizer.special_token_id("</think>"));
+    if floor_policy.driver() {
+        if let hipfire_runtime::spec::FloorControl::Driver(df) = spec.floor_control() {
+            floor_run.start(df);
+        }
+    }
     let mut ar_steps = 0usize;
     while !first_token_is_eos && generated < max_tokens {
         // Decode-side abort (dflash path). See the matching block in
@@ -5219,11 +6523,54 @@ pub fn generate_spec(
         );
         let window_seed = seed_token;
         let mtp_outer_t0 = std::time::Instant::now();
-        let ar_step = retire.is_retired();
+        // The loop mark: the driver floor observes the previous window with
+        // its loop-to-loop wall time (step, emission, repair, forced advance
+        // and host work), applies a think-close re-arm, then plans this one
+        // at the width the speculator will run. Count policies keep the
+        // sticky `retire` verdict.
+        let floor_action = if floor_policy.driver() {
+            let (retired_at, rearm) = match spec.floor_control() {
+                hipfire_runtime::spec::FloorControl::Driver(df) => {
+                    floor_run.mark(df, mtp_outer_t0, gpu.first_use_marker())
+                }
+                _ => (None, false),
+            };
+            if rearm {
+                spec.rearm_spec_epoch();
+            }
+            if let Some(at) = retired_at {
+                eprintln!(
+                    "[spec-retire] id={id} drafter={} retired to AR at position {at} (generated {generated}, {spec_cycles} cycles, tau {:.2}, policy {})",
+                    spec.name(),
+                    spec_accepted as f64 / spec_cycles.max(1) as f64,
+                    floor_run.policy.name(),
+                );
+            }
+            let width = spec.block_size().saturating_sub(1);
+            match spec.floor_control() {
+                hipfire_runtime::spec::FloorControl::Driver(df) => floor_run.plan(df, width),
+                _ => hipfire_runtime::spec_economics::Action::Native(width),
+            }
+        } else if retire.is_retired() {
+            hipfire_runtime::spec_economics::Action::ArHeadFree
+        } else {
+            hipfire_runtime::spec_economics::Action::Native(spec.block_size().saturating_sub(1))
+        };
+        let ar_step = matches!(
+            floor_action,
+            hipfire_runtime::spec_economics::Action::ArSynced
+                | hipfire_runtime::spec_economics::Action::ArHeadFree
+        );
         let step_result = if ar_step {
             spec.ar_step(gpu, slot, position, seed_token, &emitted)
                 .map(|t| hipfire_runtime::spec::SpecStep::new([t], t, 0, 0))
         } else {
+            // `spec_cycles` = 0-based window index; past warm-up a window must not submit to the
+            // legacy null stream (`HIPFIRE_NULL_STREAM_LEDGER`).
+            let _step = hip_bridge::null_stream::steady_step_after_warmup(
+                spec_cycles,
+                gpu.active_stream.is_some(),
+            );
             spec_step(
                 pp.as_deref_mut(),
                 gpu,
@@ -5423,6 +6770,9 @@ pub fn generate_spec(
         let keep = consumed.min(committed_tail.len());
         let mut strict_prefix_action =
             spec_strict_prefix_action(keep, committed_tail.len(), hit_eos || think_cap_hit);
+        // A load price sample only when no forced token, repair or realign ran.
+        let window_steady =
+            strict_prefix_action == SpecStrictPrefixAction::None && forced_after.is_empty();
         if spec_window_repair_attempt(strict_prefix_action, qwen4_window_capped, ar_step) {
             // Must run right after the window is observed and before any
             // further step / forced advance / prefill / reset on the
@@ -5431,15 +6781,41 @@ pub fn generate_spec(
             // the replayed consumed prefix, with the last consumed token
             // pending for the normal terminal flush / forced advance — the
             // exact state a Realign or terminal reset would reconstruct.
-            let repaired = match spec_repair_terminal_prefix(
-                pp.as_deref_mut(),
-                gpu,
-                spec.as_mut(),
-                slot,
-                position_before,
-                window_seed,
-                &committed_tail[..keep],
-            ) {
+            // A terminal DFlash window on a resident single-card Qwen3.5
+            // target does not run its restore-and-replay forward here: it rides
+            // the deferred pending seed, so `decode_ms` and the `done` event
+            // stop at the last token. The next consumer of the live state runs
+            // it first (`settle_deferred_spec_seed`); a cold prefill, `reset`,
+            // `unload` and `load` drop it with the state it would repair.
+            let defer_repair = spec_defer_terminal_repair(
+                strict_prefix_action,
+                defer_terminal_flush,
+                pp.is_some(),
+                spec.name(),
+                forced_after.is_empty(),
+                spec_should_flush_pending_seed(emit.grammar_violated(), pending_seed_committable),
+            );
+            if defer_repair {
+                deferred_repair = Some(hipfire_loader::DeferredWindowRepair {
+                    window_start: position_before,
+                    window_seed,
+                    consumed: committed_tail[..keep].to_vec(),
+                });
+            }
+            let repair_result = if defer_repair {
+                Ok(true)
+            } else {
+                spec_repair_terminal_prefix(
+                    pp.as_deref_mut(),
+                    gpu,
+                    spec.as_mut(),
+                    slot,
+                    position_before,
+                    window_seed,
+                    &committed_tail[..keep],
+                )
+            };
+            let repaired = match repair_result {
                 Ok(repaired) => repaired,
                 Err(e) => {
                     let ep = spec_rollback_live(
@@ -5471,11 +6847,12 @@ pub fn generate_spec(
                 == Some("1")
             {
                 eprintln!(
-                    "[qwen-cache window-repair] window_start={} consumed={} terminal={} repaired={}",
+                    "[qwen-cache window-repair] window_start={} consumed={} terminal={} repaired={} deferred={}",
                     position_before,
                     keep,
                     strict_prefix_action == SpecStrictPrefixAction::RepairForTerminal,
-                    repaired
+                    repaired,
+                    defer_repair
                 );
             }
             if repaired {
@@ -5565,6 +6942,7 @@ pub fn generate_spec(
                 gpu,
                 spec.as_mut(),
                 slot,
+                session_route,
                 &plan.replay,
                 &plan.replay,
                 0,
@@ -5671,6 +7049,17 @@ pub fn generate_spec(
                 SpecForcedApplyResult::Applied | SpecForcedApplyResult::Skipped => {}
             }
         }
+        if floor_policy.driver() {
+            floor_run.window_done(
+                floor_action,
+                keep,
+                spec_floor_rows(ar_step, step.proposed),
+                position_before,
+                position,
+                window_steady,
+                &committed_tail[..keep],
+            );
+        }
         if hit_eos || think_cap_hit {
             break;
         }
@@ -5682,6 +7071,16 @@ pub fn generate_spec(
         }
     }
 
+    // The last window is never observed (no next mark). A stored snapshot
+    // whose live prices drifted is deleted here, once per request end, never
+    // per token; this load keeps deciding on it.
+    let floor_report = (floor_owner == FloorOwner::Driver).then(|| match spec.floor_control() {
+        hipfire_runtime::spec::FloorControl::Driver(df) => {
+            df.retire_stale_snapshot();
+            floor_run.report(Some(df))
+        }
+        _ => floor_run.report(None),
+    });
     // Snapshot the emitter's state needed by the post-loop bookkeeping before
     // the terminal `finish` consumes it: the full streamed-token stream (for the
     // asst-turn cache) and whether a committed token tripped the grammar matcher.
@@ -5695,10 +7094,47 @@ pub fn generate_spec(
     // seed is intentionally non-committable (DS4 empty-event EOS — position
     // still reflects already-processed prior seeds/drafts; no GPU forward /
     // history bake of the terminator). Cancel/error already returned above.
+    //
+    // A resident single-card Qwen3.5 target defers that forward instead
+    // (`LoadedModel::spec_deferred_seed`): the host record advances past the
+    // seed as if it were fed, and the next consumer of the live state feeds it
+    // (the same one-token forced advance at the same position) or, on a cold
+    // prefill, drops it. Fed here, the forward was still running when the next
+    // request arrived, and that request's prefill waited for it (~25 ms of
+    // warm TTFT on a 27B target) even when it then reset the state.
     if spec_should_flush_pending_seed(grammar_violated, pending_seed_committable) {
         let tx = spec_terminal_pending_seed_tx(seed_token);
         if check_abort(id) {
             let _ = classify_forced_gpu_advance(true);
+            // A repair left for the pending seed has not run: the kept prefix
+            // below is only valid on the repaired state.
+            if let Some(repair) = deferred_repair.take() {
+                let repaired = spec_repair_terminal_prefix(
+                    pp.as_deref_mut(),
+                    gpu,
+                    spec.as_mut(),
+                    slot,
+                    repair.window_start,
+                    repair.window_seed,
+                    &repair.consumed,
+                );
+                if !matches!(repaired, Ok(true)) {
+                    let ep = spec_rollback_live(
+                        &mut m.seq_pos,
+                        &mut m.conversation_tokens,
+                        &mut m.prefill_checkpoints,
+                        &mut m.dflash_checkpoints,
+                        &mut m.asst_turn_cache,
+                        gpu,
+                        pp.as_deref_mut(),
+                        slot,
+                        spec.as_mut(),
+                    );
+                    emit_spec_cancel_after_rollback(stdout, id, generated, &ep);
+                    drop(guard);
+                    return None;
+                }
+            }
             // The seed is emitted but not yet fed: same committed boundary as
             // the loop-top cancel.
             let ep = spec_cancel_epilogue_live(
@@ -5720,71 +7156,84 @@ pub fn generate_spec(
             drop(guard);
             return None;
         }
-        let abort_latched = std::cell::Cell::new(false);
-        let abort_cb = || {
-            if check_abort(id) {
-                abort_latched.set(true);
-                true
-            } else {
-                false
-            }
-        };
-        let flush_res = match spec_forced_advance(
-            pp.as_deref_mut(),
-            gpu,
-            spec.as_mut(),
-            slot,
-            &tx.commit,
-            position,
-            &abort_cb,
-        ) {
-            Ok(true) => Ok(()),
-            Ok(false) => match slot.spec_advance(gpu, &tx.commit, position, false, &abort_cb, None)
-            {
-                Ok(SpecAdvance::Ready { .. }) => Ok(()),
-                Ok(SpecAdvance::Aborted) => {
+        if defer_terminal_flush && pp.is_none() {
+            m.spec_deferred_seed = Some(hipfire_loader::DeferredSpecSeed {
+                token: seed_token,
+                position,
+                repair: deferred_repair.take(),
+            });
+        } else {
+            debug_assert!(
+                deferred_repair.is_none(),
+                "a deferred window repair needs the deferred pending seed to carry it"
+            );
+            let abort_latched = std::cell::Cell::new(false);
+            let abort_cb = || {
+                if check_abort(id) {
                     abort_latched.set(true);
-                    Ok(())
+                    true
+                } else {
+                    false
+                }
+            };
+            let flush_res = match spec_forced_advance(
+                pp.as_deref_mut(),
+                gpu,
+                spec.as_mut(),
+                slot,
+                &tx.commit,
+                position,
+                &abort_cb,
+            ) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    match slot.spec_advance(gpu, &tx.commit, position, false, &abort_cb, None) {
+                        Ok(SpecAdvance::Ready { .. }) => Ok(()),
+                        Ok(SpecAdvance::Aborted) => {
+                            abort_latched.set(true);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
-            },
-            Err(e) => Err(e),
-        };
-        if let Err(e) = flush_res {
-            let ep = spec_rollback_live(
-                &mut m.seq_pos,
-                &mut m.conversation_tokens,
-                &mut m.prefill_checkpoints,
-                &mut m.dflash_checkpoints,
-                &mut m.asst_turn_cache,
-                gpu,
-                pp.as_deref_mut(),
-                slot,
-                spec.as_mut(),
-            );
-            emit_spec_failure_terminal(stdout, id, "forced", &e.to_string(), &ep);
-            drop(guard);
-            return None;
-        }
-        let abort_observed = abort_latched.get() || check_abort(id);
-        if matches!(
-            classify_forced_gpu_advance(abort_observed),
-            ForcedGpuAdvanceKind::Cancelled
-        ) {
-            let ep = spec_rollback_live(
-                &mut m.seq_pos,
-                &mut m.conversation_tokens,
-                &mut m.prefill_checkpoints,
-                &mut m.dflash_checkpoints,
-                &mut m.asst_turn_cache,
-                gpu,
-                pp.as_deref_mut(),
-                slot,
-                spec.as_mut(),
-            );
-            emit_spec_cancel_after_rollback(stdout, id, generated, &ep);
-            drop(guard);
-            return None;
+            };
+            if let Err(e) = flush_res {
+                let ep = spec_rollback_live(
+                    &mut m.seq_pos,
+                    &mut m.conversation_tokens,
+                    &mut m.prefill_checkpoints,
+                    &mut m.dflash_checkpoints,
+                    &mut m.asst_turn_cache,
+                    gpu,
+                    pp.as_deref_mut(),
+                    slot,
+                    spec.as_mut(),
+                );
+                emit_spec_failure_terminal(stdout, id, "forced", &e.to_string(), &ep);
+                drop(guard);
+                return None;
+            }
+            let abort_observed = abort_latched.get() || check_abort(id);
+            if matches!(
+                classify_forced_gpu_advance(abort_observed),
+                ForcedGpuAdvanceKind::Cancelled
+            ) {
+                let ep = spec_rollback_live(
+                    &mut m.seq_pos,
+                    &mut m.conversation_tokens,
+                    &mut m.prefill_checkpoints,
+                    &mut m.dflash_checkpoints,
+                    &mut m.asst_turn_cache,
+                    gpu,
+                    pp.as_deref_mut(),
+                    slot,
+                    spec.as_mut(),
+                );
+                emit_spec_cancel_after_rollback(stdout, id, generated, &ep);
+                drop(guard);
+                return None;
+            }
         }
         position = position.saturating_add(tx.position_delta);
         // seed_token remains the flushed token; no further unprocessed seed.
@@ -5874,8 +7323,13 @@ pub fn generate_spec(
         generated,
         spec_cycles,
         spec_accepted,
-        spec_retired_at: retire.retired_at(),
+        spec_retired_at: if floor_policy.driver() {
+            floor_run.retired_at
+        } else {
+            retire.retired_at()
+        },
         ar_steps,
+        floor: floor_report,
         streamed_tokens,
         prefill_tokens_len: prefill_tokens.len(),
         finish,
@@ -5946,32 +7400,6 @@ pub fn attach_mtp_window_timings(
 ) {
     if host_timing {
         pending_done["mtp_window_timings"] = serde_json::Value::Array(timings);
-    }
-}
-
-fn emit_pipeline_cancel_after_rollback(
-    stdout: &mut impl Write,
-    id: &str,
-    completion_tokens: usize,
-    epilogue: &RollbackEpilogue,
-) {
-    if epilogue.rolled_back {
-        crate::ar::emit_generation_cancel(
-            crate::ar::GenerationRoute::PipelineParallel,
-            stdout,
-            id,
-            completion_tokens,
-        );
-    } else {
-        emit_fail_closed_error_for_route(
-            crate::ar::GenerationRoute::PipelineParallel,
-            stdout,
-            Some(id),
-            "client cancelled; fail-closed rollback could not be attested",
-            "validation",
-            false,
-            epilogue,
-        );
     }
 }
 
@@ -6462,7 +7890,13 @@ pub fn generate_multi(
         // G4.9: the mesh dispatcher resets recurrent state and attests
         // graph invalidation + synchronization on every PP device.
         let ep = crate::common::reset_mesh_request_state(m, Some(gpu));
-        emit_pipeline_cancel_after_rollback(stdout, id, 0, &ep);
+        crate::common::emit_cancel_after_rollback_for_route(
+            crate::ar::GenerationRoute::PipelineParallel,
+            stdout,
+            id,
+            0,
+            &ep,
+        );
         return;
     }
 
@@ -6563,7 +7997,13 @@ pub fn generate_multi(
             // G4.9: the mesh dispatcher resets recurrent state and attests
             // graph invalidation + synchronization on every PP device.
             let ep = crate::common::reset_mesh_request_state(m, Some(gpu));
-            emit_pipeline_cancel_after_rollback(stdout, id, generated, &ep);
+            crate::common::emit_cancel_after_rollback_for_route(
+                crate::ar::GenerationRoute::PipelineParallel,
+                stdout,
+                id,
+                generated,
+                &ep,
+            );
             return;
         }
         // Commit the sampled token only after its device/KV mutation succeeds.
@@ -7113,6 +8553,7 @@ pub fn generate_multi(
         "prefill_ms": (prefill_s * 1000.0 * 10.0).round() / 10.0,
         "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
         "decode_tok_s": (decode_tok_s * 10.0).round() / 10.0,
+        "decode_ms": ((decode_s * 1000.0) * 10.0).round() / 10.0,
         "ttft_ms": (prefill_s * 1000.0 * 10.0).round() / 10.0,
         "attempt_id": active_attempt_id(),
         "finish_reason": finish.finish_reason,
@@ -7127,7 +8568,13 @@ pub fn generate_multi(
         // G4.9: the mesh dispatcher resets recurrent state and attests graph
         // invalidation + synchronization on every PP device.
         let ep = crate::common::reset_mesh_request_state(m, Some(gpu));
-        emit_pipeline_cancel_after_rollback(stdout, id, generated, &ep);
+        crate::common::emit_cancel_after_rollback_for_route(
+            crate::ar::GenerationRoute::PipelineParallel,
+            stdout,
+            id,
+            generated,
+            &ep,
+        );
         return;
     }
     crate::ar::emit_generation_done_value(
@@ -7197,31 +8644,6 @@ pub fn generate_mesh_carrier(
 }
 
 // --- Auto-appended shared helpers (shared-temp, dedup at merge) ---
-
-/// Walk a [`serde_json::Value`] and produce a canonical-key
-/// representation: objects emit keys in lexical order (recursively),
-/// arrays preserve order. Used by [`asst_turn_fingerprint`] so two
-/// messages with the same logical tool args hash identically
-/// regardless of source-side insertion order.
-
-pub fn qwen_client_commit_effects(
-    decision: ClientTerminalDecision,
-    intended_release: bool,
-    intended_store: bool,
-) -> QwenClientCommitEffects {
-    match decision {
-        ClientTerminalDecision::Commit => QwenClientCommitEffects {
-            release_tool_calls: intended_release,
-            store_cache: intended_store,
-            emit_done: true,
-        },
-        ClientTerminalDecision::Abort => QwenClientCommitEffects {
-            release_tool_calls: false,
-            store_cache: false,
-            emit_done: false,
-        },
-    }
-}
 
 /// Open the DS4 EP wire contract before prefill can eventually emit tokens.
 ///
@@ -7544,6 +8966,7 @@ pub fn qwen_dflash_done_value(
     prefill_ms: f64,
     prefill_tok_s: f64,
     decode_tok_s: f64,
+    decode_ms: f64,
     ttft_ms: f64,
     tau: f64,
     cycles: usize,
@@ -7560,6 +8983,7 @@ pub fn qwen_dflash_done_value(
         "prefill_ms": prefill_ms,
         "prefill_tok_s": prefill_tok_s,
         "decode_tok_s": decode_tok_s,
+        "decode_ms": decode_ms,
         "ttft_ms": ttft_ms,
         "dflash": true,
         "tau": tau,
@@ -7732,6 +9156,77 @@ pub fn spec_should_flush_pending_seed(
     pending_seed_committable: bool,
 ) -> bool {
     !grammar_violated && pending_seed_committable
+}
+
+/// Whether the terminal strict-prefix window repair rides the deferred pending
+/// seed ([`LoadedModel::spec_deferred_seed`]) instead of running before `done`.
+///
+/// The repair restores the pre-window snapshot and replays the consumed prefix
+/// through the target; only the next consumer of the live state needs its
+/// result, so a request that stopped inside a window does not hold its `done`
+/// (or count it in `decode_ms`) for it. It defers exactly when the pending
+/// seed does (a resident single-card Qwen3.5 target, a seed that is flushed),
+/// for the qwen35 DFlash speculator whose repair always succeeds or errors,
+/// and only when no forced token follows the window (a forced advance runs
+/// on the repaired state).
+pub fn spec_defer_terminal_repair(
+    action: SpecStrictPrefixAction,
+    defer_terminal_flush: bool,
+    on_mesh: bool,
+    spec_name: &str,
+    forced_after_empty: bool,
+    seed_flush_pending: bool,
+) -> bool {
+    action == SpecStrictPrefixAction::RepairForTerminal
+        && defer_terminal_flush
+        && !on_mesh
+        && spec_name == "dflash"
+        && forced_after_empty
+        && seed_flush_pending
+}
+
+#[cfg(test)]
+mod spec_defer_terminal_repair_tests {
+    use super::{spec_defer_terminal_repair, SpecStrictPrefixAction};
+
+    const TERMINAL: SpecStrictPrefixAction = SpecStrictPrefixAction::RepairForTerminal;
+
+    #[test]
+    fn defers_only_the_terminal_dflash_repair_that_rides_the_deferred_seed() {
+        assert!(spec_defer_terminal_repair(
+            TERMINAL, true, false, "dflash", true, true
+        ));
+        // Not a terminal repair.
+        for action in [
+            SpecStrictPrefixAction::None,
+            SpecStrictPrefixAction::Realign,
+        ] {
+            assert!(!spec_defer_terminal_repair(
+                action, true, false, "dflash", true, true
+            ));
+        }
+        // The pending seed is not deferred (non-qwen35 or multi-GPU target).
+        assert!(!spec_defer_terminal_repair(
+            TERMINAL, false, false, "dflash", true, true
+        ));
+        assert!(!spec_defer_terminal_repair(
+            TERMINAL, true, true, "dflash", true, true
+        ));
+        // The pending seed is not flushed (grammar fail-closed, DS4 empty EOS).
+        assert!(!spec_defer_terminal_repair(
+            TERMINAL, true, false, "dflash", true, false
+        ));
+        // A forced token follows the window: it advances the repaired state.
+        assert!(!spec_defer_terminal_repair(
+            TERMINAL, true, false, "dflash", false, true
+        ));
+        // Other speculators keep the immediate repair (MTP can answer `false`).
+        for name in ["mtp", "dflash2", "ngram"] {
+            assert!(!spec_defer_terminal_repair(
+                TERMINAL, true, false, name, true, true
+            ));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8213,16 +9708,6 @@ pub fn apply_spec_forced_pending_seed(
 
 // --- iter appended ---
 
-/// Pure Commit/Abort side-effect gate for Qwen AR + DFlash successful terminals.
-/// Commit preserves the intended release/store/done flags; Abort suppresses all
-/// three so producers never store or release after a client cancel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QwenClientCommitEffects {
-    pub release_tool_calls: bool,
-    pub store_cache: bool,
-    pub emit_done: bool,
-}
-
 /// Host-side bookkeeping after one SpecStep is consumed by the semantic loop.
 ///
 /// `consumed` is the number of step.emit tokens the emitter actually observed
@@ -8394,6 +9879,14 @@ pub struct PromptCachePlan {
     pub resume_from: Option<usize>,
 }
 
+impl PromptCachePlan {
+    /// Whole-prompt reuse ([`prompt_end_exact`]): nothing to prefill, the
+    /// speculator restores its prompt-end payload.
+    pub fn reuses_whole_prompt(&self) -> bool {
+        self.cache_hit && self.new_tokens.is_empty() && self.start_pos == self.rendered.len()
+    }
+}
+
 /// Opt-in per-window HIP host/API snapshot. Constructed only when
 /// `HIPFIRE_HOST_TIMING=1`; the disabled path never reads clocks or counters.
 pub struct MtpWindowTimingSnap {
@@ -8453,7 +9946,7 @@ mod mtp_done_fields_tests {
 
     fn done(tau: f64, cycles: usize) -> serde_json::Value {
         qwen_dflash_done_value(
-            "r", 177, 3.7, 134, 9600.0, 13.9, 4.7, 9600.0, tau, cycles, 0, "length", 1,
+            "r", 177, 3.7, 134, 9600.0, 13.9, 4.7, 37659.6, 9600.0, tau, cycles, 0, "length", 1,
         )
     }
 
@@ -8665,6 +10158,60 @@ mod qwen_lookup_primer_tests {
         );
         assert!(full.reasoning.is_none());
         assert!(qwen_jinja_lookup_turn(&mut cache, &assistant_msg("missing"), &[90]).is_none());
+    }
+
+    /// #1198: an assistant message with empty content, no tool calls and no
+    /// `reasoning_content` carries nothing that names the turn it echoes, so it
+    /// never renders as the cached span of the one stored reasoning-only turn
+    /// (which shares its fingerprint). The stored turn still hits through its
+    /// echoed reasoning, and a content-identified turn keeps the unique-entry
+    /// fallback.
+    #[test]
+    fn empty_message_never_replays_another_reasoning_only_turn() {
+        let mut cache = AsstTurnCache::new_from_env();
+        insert(
+            &mut cache,
+            "",
+            hipfire_runtime::prompt_frame::CachedAssistantTurn {
+                reasoning: Some(hipfire_runtime::prompt_frame::CachedAssistantBody {
+                    token_ids: Vec::new(),
+                    text: "The user is asking about entry 4.\n".to_string(),
+                }),
+                tools: Vec::new(),
+                content: Some(body(&[4, 5, 6])),
+            },
+        );
+        insert(
+            &mut cache,
+            "answer C",
+            hipfire_runtime::prompt_frame::CachedAssistantTurn {
+                reasoning: Some(hipfire_runtime::prompt_frame::CachedAssistantBody {
+                    token_ids: Vec::new(),
+                    text: "plan C\n".to_string(),
+                }),
+                tools: Vec::new(),
+                content: Some(body(&[7, 8, 9])),
+            },
+        );
+        for content in ["", " \n", "<think>\nstill thinking\n</think>\n\n"] {
+            assert!(
+                qwen_jinja_lookup_turn(&mut cache, &assistant_msg(content), &[90]).is_none(),
+                "empty message {content:?} must render from its text"
+            );
+            let mut empty_reasoning = assistant_msg(content);
+            empty_reasoning.reasoning_content = Some(String::new());
+            assert!(qwen_jinja_lookup_turn(&mut cache, &empty_reasoning, &[90]).is_none());
+        }
+        let mut echoed = assistant_msg("");
+        echoed.reasoning_content = Some("The user is asking about entry 4.\n".to_string());
+        let hit =
+            qwen_jinja_lookup_turn(&mut cache, &echoed, &[90]).expect("echoed reasoning hits");
+        assert_eq!(hit.content.expect("content").token_ids, vec![4, 5, 6]);
+        echoed.reasoning_content = Some("another turn's reasoning\n".to_string());
+        assert!(qwen_jinja_lookup_turn(&mut cache, &echoed, &[90]).is_none());
+        let hit = qwen_jinja_lookup_turn(&mut cache, &assistant_msg("answer C"), &[90])
+            .expect("content-identified turn keeps the unique fallback");
+        assert_eq!(hit.content.expect("content").token_ids, vec![7, 8, 9]);
     }
 }
 
@@ -9547,17 +11094,22 @@ mod qwen_history_chain_tests {
                 }
             } else {
                 // No echoed reasoning: a turn hits only when it is the sole
-                // cached turn with its content; an ambiguous one is a plain
-                // miss. Never another turn's tokens.
+                // cached turn with its content and that content is not empty
+                // (#1198: an empty message names no turn); anything else is a
+                // plain miss. Never another turn's tokens.
                 for k in 0..turn {
                     let sharing = contents[..turn]
                         .iter()
                         .filter(|c| **c == contents[k])
                         .count();
+                    let anonymous =
+                        crate::common::normalize_asst_turn_for_fingerprint(&contents[k])
+                            .trim()
+                            .is_empty();
                     assert_eq!(
                         contains(&prompt, &bodies[k]),
-                        sharing == 1,
-                        "{route:?} turn {turn}: earlier turn {k} (shares its content with {sharing} turn(s))"
+                        sharing == 1 && !anonymous,
+                        "{route:?} turn {turn}: earlier turn {k} (shares its content with {sharing} turn(s), empty {anonymous})"
                     );
                 }
             }
@@ -10276,18 +11828,18 @@ pub(crate) fn render_qwen4_prompt_history(
             hist,
             true,
             &[],
+            None,
         )
         .rendered)
     }
 }
 
-/// Canonical Qwen4 singleton prompt for `generate_qwen4_ar` and the lane batch
-/// driver (route `Ar`): [`render_qwen4_prompt_cold`] then
-/// [`render_qwen4_prompt_history`]. Returns the full prompt ids and
+/// Canonical Qwen4 singleton prompt for `generate_qwen4_ar`, native MTP
+/// (`generate_dflash`) and the lane batch driver: [`render_qwen4_prompt_cold`]
+/// then [`render_qwen4_prompt_history`]. Returns the full prompt ids and
 /// `started_in_think`. The error pair is `(message, error_kind)` for
 /// `emit_active_attempt_error` (always `"validation"`). An empty prompt is NOT
-/// checked here. `generate_dflash` (native MTP) calls the two stages separately
-/// because its context-fit checks run between them on the cold ids.
+/// checked here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_qwen4_prompt(
     m: &mut LoadedModel,
@@ -10363,12 +11915,13 @@ pub fn generate_qwen4_ar(
     min_tokens: usize,
     reasoning_effort: Option<&str>,
     enable_thinking: bool,
-    _request_seed: u32,
+    request_seed: u32,
 ) {
     let route = crate::ar::GenerationRoute::Qwen4Ar;
     let Some((vocab_size, eos_token)) = m
-        .qwen4()
-        .map(|bundle| (bundle.config.vocab_size, bundle.config.eos_token_id))
+        .state
+        .as_deref()
+        .and_then(|state| Some((state.vocab_size(), state.eos_ids().first().copied()?)))
     else {
         emit_active_attempt_error(
             stdout,
@@ -10425,6 +11978,52 @@ pub fn generate_qwen4_ar(
         );
         return;
     }
+    // G12: an allowlisted route runs on the engine loop when the model and
+    // its devices admit it; a decline (nothing emitted) keeps the loop below.
+    if crate::engine::runs_on_engine(route) {
+        let protocol = crate::engine::chatml::ChatMl {
+            started_in_think,
+            tools: tools.is_some(),
+            stop,
+            min_tokens,
+            max_think_tokens,
+            eos: &[eos_token],
+        };
+        let request = crate::engine::run::Request {
+            sampler: hipfire_runtime::sampler::SamplerConfig {
+                temperature: temp,
+                top_p,
+                repeat_penalty,
+                repeat_window,
+                presence_penalty,
+                frequency_penalty,
+                blocked_tokens: Vec::new(),
+                top_k,
+                min_p,
+            },
+            max_tokens,
+            seed: request_seed,
+            opened: false,
+            context_fit: false,
+            spec: None,
+            generated_only_penalties: false,
+        };
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            route,
+            &prompt_tokens,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
     let max_tokens = crate::common::fit_max_tokens(max_tokens, prompt_tokens.len() + 1, m.max_seq);
     let required = prompt_tokens
         .len()
@@ -10462,8 +12061,9 @@ pub fn generate_qwen4_ar(
     // Prefill restores into the live buffers, then runs the remaining suffix.
     let reused = plan_qwen4_session(m, &prompt_tokens, SessionRoute::Ar);
     let reused_is_live = m
-        .qwen4()
-        .is_some_and(|b| b.session_plan_is_live(&prompt_tokens, SessionRoute::Ar, reused));
+        .state
+        .as_deref()
+        .is_some_and(|s| s.session_plan_is_live(&prompt_tokens, SessionRoute::Ar, reused));
     trace_qwen4_session_plan(
         SessionRoute::Ar,
         &m.conversation_tokens,
@@ -10575,7 +12175,7 @@ pub fn generate_qwen4_ar(
                 .forward_token_or_argmax(device, token, logits)
                 .map_err(|error| error.to_string())
         },
-        commit_qwen4_session,
+        commit_session,
     );
 }
 
@@ -10833,10 +12433,13 @@ fn spec_rollback_live(
 /// is emitted to the client but not yet fed, so the target KV / DeltaNet state
 /// is exactly `prompt_tokens` + the fed part of `emitted` (`position` tokens).
 /// [`production_cancel_epilogue_live`] keeps that prefix as the conversation
-/// when the cursors attest it; the validated configuration is a resident
+/// when the cursors attest it; the validated configurations are a resident
 /// single-GPU Qwen3.5-class target (`ModelSlot`, no KV compaction) on
-/// the MTP or DFlash speculator. A pipeline-parallel mesh, every other target
-/// and every unattestable cursor keep the full reset ([`spec_rollback_live`]).
+/// the MTP or DFlash speculator, and a single-device Qwen4 target with a
+/// session cache on a session-resuming speculator, whose kept prefix is then
+/// committed like a finished turn ([`qwen4_settle_cancelled_session`]). A
+/// pipeline-parallel mesh, every other target and every unattestable cursor
+/// keep the full reset ([`spec_rollback_live`]).
 #[allow(clippy::too_many_arguments)]
 fn spec_cancel_epilogue_live(
     seq_pos: &mut usize,
@@ -10866,12 +12469,18 @@ fn spec_cancel_epilogue_live(
             spec,
         );
     }
-    let eligible = matches!(spec.name(), "mtp" | "dflash")
+    let qwen4_session = spec.session_route().is_some()
         && slot
             .as_any_mut()
-            .downcast_mut::<speculative::ModelSlot>()
-            .is_some_and(|ms| ms.kv_cache.compact_offset == 0);
-    production_cancel_epilogue_live(
+            .downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
+            .is_some_and(|bundle| bundle.cancel_keeps_session());
+    let eligible = qwen4_session
+        || (matches!(spec.name(), "mtp" | "dflash")
+            && slot
+                .as_any_mut()
+                .downcast_mut::<speculative::ModelSlot>()
+                .is_some_and(|ms| ms.kv_cache.compact_offset == 0));
+    let epilogue = production_cancel_epilogue_live(
         seq_pos,
         conversation_tokens,
         prefill_checkpoints,
@@ -10885,34 +12494,211 @@ fn spec_cancel_epilogue_live(
             fed: position,
             stream: spec_cancel_committed_stream(prompt_tokens, emitted, position, pending_seed),
         },
-    )
+    );
+    if qwen4_session {
+        if let Some(bundle) = slot
+            .as_any_mut()
+            .downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
+        {
+            qwen4_settle_cancelled_session(bundle, &epilogue, conversation_tokens);
+        }
+    }
+    epilogue
+}
+
+/// The session side of a client cancel on a Qwen4 target, after its epilogue.
+/// A cancel is not a failure: when the epilogue kept the committed prefix
+/// (`conversation` non-empty, device drained), commit it like a finished turn
+/// (publish the turn's captures and residents, keep the live state when the
+/// owners sit at its end), so the next request continues it or restores the
+/// turn's start instead of an older snapshot. After a full reset only the pool
+/// snapshots captured at prompt boundaries are published.
+fn qwen4_settle_cancelled_session(
+    bundle: &mut hipfire_arch_qwen4::bundle::Qwen4Bundle,
+    epilogue: &RollbackEpilogue,
+    conversation: &[u32],
+) {
+    if epilogue.rolled_back && !conversation.is_empty() {
+        hipfire_runtime::arch_model::ArchModel::session_commit_live(bundle, conversation);
+    } else {
+        bundle.session_publish_captures();
+    }
+}
+
+/// [`spec_cancel_keeps_committed_prefix`]'s Qwen4 arm: a single-device Qwen4
+/// target with a session cache on a session-resuming speculator.
+fn qwen4_cancel_keeps_session(m: &LoadedModel) -> bool {
+    m.pp <= 1
+        && m.speculator
+            .as_ref()
+            .is_some_and(|s| s.session_route().is_some())
+        && m.qwen4().is_some_and(|b| b.cancel_keeps_session())
+}
+
+/// Cancel epilogue at the spec route's terminal commit handshake (the turn
+/// finished, the client left before `done`): [`production_cancel_epilogue`]
+/// under [`spec_cancel_keeps_committed_prefix`], then the Qwen4 session side
+/// ([`qwen4_settle_cancelled_session`]).
+fn spec_terminal_cancel_epilogue(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+) -> RollbackEpilogue {
+    let qwen4_session = qwen4_cancel_keeps_session(m);
+    let epilogue = production_cancel_epilogue(m, gpu, spec_cancel_keeps_committed_prefix(m));
+    if qwen4_session {
+        let LoadedModel {
+            state,
+            conversation_tokens,
+            ..
+        } = m;
+        if let Some(bundle) = state.as_deref_mut().and_then(|s| {
+            (s as &mut dyn Any).downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
+        }) {
+            qwen4_settle_cancelled_session(bundle, &epilogue, conversation_tokens);
+        }
+    }
+    epilogue
 }
 
 /// Whether a client cancel at the terminal commit handshake of the spec route
 /// (the turn finished, the client left before `done`) may keep the conversation
-/// the turn already baked: the same validated configuration as
+/// the turn already baked: the same validated configurations as
 /// [`spec_cancel_epilogue_live`] (resident single-GPU Qwen3.5-class bundle on
-/// the MTP or DFlash speculator, no KV compaction). Nothing was
-/// reverted, so the host record and device cursor agree by construction;
-/// [`production_cancel_epilogue`] still checks that they do.
+/// the MTP or DFlash speculator, no KV compaction; single-device Qwen4 with a
+/// session cache). Nothing was reverted, so the host record and device cursor
+/// agree by construction; [`production_cancel_epilogue`] still checks that
+/// they do.
 fn spec_cancel_keeps_committed_prefix(m: &LoadedModel) -> bool {
-    m.pp <= 1
-        && m.kv_adaptive.is_none()
-        && m.speculator
-            .as_ref()
-            .is_some_and(|s| matches!(s.name(), "mtp" | "dflash"))
-        && m.qwen35().is_some_and(|b| b.kv_cache.compact_offset == 0)
+    qwen4_cancel_keeps_session(m)
+        || (m.pp <= 1
+            && m.kv_adaptive.is_none()
+            && m.speculator
+                .as_ref()
+                .is_some_and(|s| matches!(s.name(), "mtp" | "dflash"))
+            && m.qwen35().is_some_and(|b| b.kv_cache.compact_offset == 0))
+}
+
+/// Run the stopping-window repair and feed the terminal pending seed the last
+/// speculative request deferred ([`LoadedModel::spec_deferred_seed`]): the
+/// restore-and-replay forward and the one-token forced advance its epilogue
+/// would have run, in that order, at the same positions, so target and drafter
+/// end exactly where an immediate repair and flush leave them. No-op without a
+/// deferred seed. Every consumer of the live state other than a cold prefill
+/// calls this first.
+///
+/// Returns whether the live state survived. A failed repair or advance takes
+/// the fail-closed reset (target, drafter and host record back to position 0),
+/// and this returns `false`: a caller that already planned to reuse the live
+/// state must replan a cold prefill ([`SpecPrefillPlan::unless_live_state_lost`])
+/// rather than prefill a suffix onto the reset state.
+pub fn settle_deferred_spec_seed(m: &mut LoadedModel, gpu: &mut rdna_compute::Gpu) -> bool {
+    let Some(seed) = m.spec_deferred_seed.take() else {
+        return true;
+    };
+    if let Err(e) = feed_deferred_spec_seed(m, gpu, &seed) {
+        eprintln!(
+            "[spec-deferred-seed] feeding token {} at position {} (window repair {}) failed: {e}; resetting the conversation",
+            seed.token,
+            seed.position,
+            seed.repair.is_some()
+        );
+        let _ = production_fail_closed_rollback(m, gpu, None, None);
+        return false;
+    }
+    true
+}
+
+/// The prefill a speculative request plans against the live state: the tokens
+/// to prefill from `start`, whether that reuses the live state, how many
+/// prompt tokens it reuses, and the checkpoint it resumes from.
+#[derive(Debug, PartialEq, Eq)]
+struct SpecPrefillPlan {
+    tokens: Vec<u32>,
+    start: usize,
+    cache_hit: bool,
+    cached_tokens: usize,
+    resume_from: Option<usize>,
+}
+
+impl SpecPrefillPlan {
+    /// This plan when the live state it was planned against survived the
+    /// deferred-seed settle; otherwise a cold prefill of the whole prompt.
+    fn unless_live_state_lost(self, live_state_survived: bool, prompt_tokens: &[u32]) -> Self {
+        if live_state_survived {
+            return self;
+        }
+        Self {
+            tokens: prompt_tokens.to_vec(),
+            start: 0,
+            cache_hit: false,
+            cached_tokens: 0,
+            resume_from: None,
+        }
+    }
+}
+
+fn feed_deferred_spec_seed(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    seed: &hipfire_loader::DeferredSpecSeed,
+) -> Result<(), String> {
+    if m.seq_pos != seed.position + 1 {
+        return Err(format!(
+            "the host position {} does not follow the seed",
+            m.seq_pos
+        ));
+    }
+    let carrier = hipfire_loader::carrier_for(m.arch_id)
+        .ok_or_else(|| format!("no carrier for arch_id {}", m.arch_id))?;
+    let mut guard = carrier.spec_target_guard(&mut m.state)?;
+    let spec = m
+        .speculator
+        .as_mut()
+        .ok_or("the speculator is no longer loaded")?;
+    let slot = guard.slot()?;
+    // The stopping window first: the seed is the last consumed token, pending
+    // on the repaired state.
+    if let Some(repair) = &seed.repair {
+        if !spec.repair_terminal_prefix(
+            gpu,
+            slot,
+            repair.window_start,
+            repair.window_seed,
+            &repair.consumed,
+        )? {
+            return Err("the speculator could not repair the stopping window".into());
+        }
+    }
+    let never = || false;
+    if spec.on_forced_advance(gpu, slot, &[seed.token], seed.position, &never)? {
+        return Ok(());
+    }
+    slot.spec_advance(gpu, &[seed.token], seed.position, false, &never, None)
+        .map(|_| ())
+}
+
+/// Drop a deferred terminal seed unfed, ahead of anything that discards the
+/// target and drafter state the seed would have extended: a cold prefill, or
+/// the daemon's `reset`, `unload` and `load`. The host record is cleared with
+/// it (as the cold prefill itself does), so no later plan can reuse a state
+/// that lacks the seed even if this request stops before its prefill.
+pub fn drop_deferred_spec_seed(m: &mut LoadedModel) {
+    if m.spec_deferred_seed.take().is_some() {
+        m.seq_pos = 0;
+        m.conversation_tokens.clear();
+    }
 }
 
 /// `Speculator::prefill` of the spec loop, on the mesh for a pipeline-parallel
 /// Qwen4 model. The mesh form mirrors `MtpSpeculator::prefill`: a cache hit
 /// fills the suffix from `prefill_start`, a miss fills the whole prompt.
 #[allow(clippy::too_many_arguments)]
-fn spec_prefill(
+pub(crate) fn spec_prefill(
     pp: Option<&mut hipfire_runtime::multi_gpu::Gpus>,
     gpu: &mut rdna_compute::Gpu,
     spec: &mut dyn Speculator,
     slot: &mut dyn SpecTarget,
+    session_route: Option<SessionRoute>,
     prompt_tokens: &[u32],
     prefill_tokens: &[u32],
     prefill_start: usize,
@@ -10921,31 +12707,29 @@ fn spec_prefill(
     abort: &dyn Fn() -> bool,
 ) -> Result<PrefillOutcome, String> {
     let Some(gpus) = pp else {
-        // Qwen4 DFlash2 prefills inside an AR-route session turn: the begin
-        // restores the planned prefix (or cold-starts) and arms the snapshot
-        // boundaries `spec_advance` publishes, so the speculator continues
-        // the target in place rather than resetting it (which would drop the
-        // turn).
-        if spec.name() == "dflash2" {
-            if let Some(bundle) = slot
-                .as_any_mut()
-                .downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
-            {
-                let start = if cache_hit { prefill_start } else { 0 };
-                bundle
-                    .session_begin(gpu, prompt_tokens, start, SessionRoute::Ar)
-                    .map_err(|e| e.to_string())?;
-                return spec.prefill(
-                    gpu,
-                    slot,
-                    prompt_tokens,
-                    &prompt_tokens[start..],
-                    start,
-                    true,
-                    None,
-                    abort,
+        // A target-only (`Ar`) session route: the drafter does not begin the
+        // session itself (an `Mtp` drafter does, in its prefill), so the
+        // target's begin restores the planned prefix (or cold-starts) and
+        // arms the snapshot boundaries the prefill publishes; the speculator
+        // then continues the target in place rather than resetting it
+        // (which would drop the turn).
+        if session_route == Some(SessionRoute::Ar) {
+            let start = if cache_hit { prefill_start } else { 0 };
+            if !slot.session_begin(gpu, prompt_tokens, start, SessionRoute::Ar)? {
+                return Err(
+                    "speculative target declares session reuse but keeps no session".into(),
                 );
             }
+            return spec.prefill(
+                gpu,
+                slot,
+                prompt_tokens,
+                &prompt_tokens[start..],
+                start,
+                true,
+                None,
+                abort,
+            );
         }
         return spec.prefill(
             gpu,
@@ -11013,7 +12797,7 @@ fn spec_step(
 /// pipeline-parallel Qwen4 model. The mesh drafter always advances the target
 /// itself: `Ok(false)` would send the caller to the single-card
 /// `spec_advance`, which a mesh bundle cannot run, so it is an error here.
-fn spec_forced_advance(
+pub(crate) fn spec_forced_advance(
     pp: Option<&mut hipfire_runtime::multi_gpu::Gpus>,
     gpu: &mut rdna_compute::Gpu,
     spec: &mut dyn Speculator,
@@ -11038,7 +12822,7 @@ fn spec_forced_advance(
 /// `Speculator::repair_terminal_prefix` of the spec loop, on the mesh for a
 /// pipeline-parallel Qwen4 model (`Ok(false)` leaves the caller on its reset
 /// or realign path).
-fn spec_repair_terminal_prefix(
+pub(crate) fn spec_repair_terminal_prefix(
     pp: Option<&mut hipfire_runtime::multi_gpu::Gpus>,
     gpu: &mut rdna_compute::Gpu,
     spec: &mut dyn Speculator,
@@ -11058,7 +12842,7 @@ fn spec_repair_terminal_prefix(
 /// an unrepaired terminal (`after_terminal`) or before a prefix-realign
 /// replay; the first failure's message, if any. On the mesh both are the
 /// all-band reset (a Qwen4 target's terminal reset is its ordinary reset).
-fn spec_reset_for_realign(
+pub(crate) fn spec_reset_for_realign(
     pp: Option<&mut hipfire_runtime::multi_gpu::Gpus>,
     gpu: &mut rdna_compute::Gpu,
     spec: &mut dyn Speculator,
@@ -11118,6 +12902,158 @@ mod qwen4_session_target_tests {
         assert_eq!(
             qwen4_session_target(true, false),
             Qwen4SessionTarget::Unreachable
+        );
+    }
+}
+
+#[cfg(test)]
+mod plan_spec_session_tests {
+    use super::plan_spec_session;
+    use hipfire_runtime::arch_model::ArchModel;
+    use hipfire_runtime::llama::KvCache;
+    use hipfire_runtime::session_cache::SessionRoute;
+    use hipfire_runtime::spec::{PrefillOutcome, SpecGrammar, SpecStep, SpecTarget, Speculator};
+    use rdna_compute::Gpu;
+
+    /// `Ar` reuse points at 4096 and 8192 plus a live hit at 10000; `Mtp`
+    /// keeps only the 4096 snapshot.
+    struct Model {
+        spec_reuse: bool,
+    }
+
+    impl ArchModel for Model {
+        fn dim(&self) -> usize {
+            8
+        }
+        fn n_layers(&self) -> usize {
+            1
+        }
+        fn vocab_size(&self) -> usize {
+            8
+        }
+        fn arch_key(&self) -> &'static str {
+            "mock"
+        }
+        fn kv_cache_mut(&mut self) -> Option<&mut KvCache> {
+            None
+        }
+        fn session_plan_capped(&self, prompt: &[u32], route: SessionRoute, cap: usize) -> usize {
+            let top = cap.min(prompt.len() - 1);
+            let points: &[usize] = match route {
+                SessionRoute::Ar => &[10000, 8192, 4096],
+                SessionRoute::Mtp => &[4096],
+            };
+            points.iter().copied().find(|&p| p <= top).unwrap_or(0)
+        }
+        fn spec_session_reuse(&self) -> bool {
+            self.spec_reuse
+        }
+        fn free_gpu(self: Box<Self>, _gpu: &mut Gpu) {}
+    }
+
+    /// Resumes on `route` only with at least `window` rows left to prefill.
+    struct Spec {
+        route: Option<SessionRoute>,
+        window: usize,
+    }
+
+    impl Speculator for Spec {
+        fn prefill(
+            &mut self,
+            _: &mut Gpu,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            _: &[u32],
+            _: usize,
+            _: bool,
+            _: Option<usize>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<PrefillOutcome, String> {
+            unreachable!()
+        }
+        fn step(
+            &mut self,
+            _: &mut Gpu,
+            _: &mut dyn SpecTarget,
+            _: usize,
+            _: u32,
+            _: &[u32],
+            _: Option<&mut dyn SpecGrammar>,
+            _: f32,
+            _: usize,
+        ) -> Result<SpecStep, String> {
+            unreachable!()
+        }
+        fn reset(&mut self, _: &mut Gpu) -> Result<(), String> {
+            unreachable!()
+        }
+        fn block_size(&self) -> usize {
+            4
+        }
+        fn ctx_capacity(&self) -> usize {
+            1 << 20
+        }
+        fn can_resume_at(&self, prompt: &[u32], start: usize) -> bool {
+            prompt.len() - start >= self.window
+        }
+        fn session_route(&self) -> Option<SessionRoute> {
+            self.route
+        }
+        fn free(self: Box<Self>, _: &mut Gpu) {}
+    }
+
+    #[test]
+    fn a_speculative_request_plans_the_deepest_resumable_reuse_point() {
+        let prompt = vec![0u32; 11_000];
+        let model = Model { spec_reuse: true };
+        let spec = |window| Spec {
+            route: Some(SessionRoute::Ar),
+            window,
+        };
+        // Top hit resumable: kept.
+        assert_eq!(
+            plan_spec_session(&model, &spec(0), &prompt),
+            Some((SessionRoute::Ar, 10000))
+        );
+        // Top hit leaves fewer rows than a draft window: the next lower one.
+        assert_eq!(
+            plan_spec_session(&model, &spec(2048), &prompt),
+            Some((SessionRoute::Ar, 8192))
+        );
+        // Nothing resumable: cold.
+        assert_eq!(
+            plan_spec_session(&model, &spec(20_000), &prompt),
+            Some((SessionRoute::Ar, 0))
+        );
+        // The speculator's own route is the one planned.
+        let mtp = Spec {
+            route: Some(SessionRoute::Mtp),
+            window: 0,
+        };
+        assert_eq!(
+            plan_spec_session(&model, &mtp, &prompt),
+            Some((SessionRoute::Mtp, 4096))
+        );
+    }
+
+    #[test]
+    fn no_session_plan_without_both_opt_ins() {
+        let prompt = vec![0u32; 11_000];
+        let ar = Spec {
+            route: Some(SessionRoute::Ar),
+            window: 0,
+        };
+        let none = Spec {
+            route: None,
+            window: 0,
+        };
+        assert_eq!(
+            plan_spec_session(&Model { spec_reuse: false }, &ar, &prompt),
+            None
+        );
+        assert_eq!(
+            plan_spec_session(&Model { spec_reuse: true }, &none, &prompt),
+            None
         );
     }
 }
@@ -11321,5 +13257,74 @@ mod legacy_asst_turn_store_tests {
         assert!(reasoning.contains("plan") && !reasoning.contains("Answer"));
         assert_eq!(content.trim(), "Answer");
         assert!(!think.in_think());
+    }
+}
+
+#[cfg(test)]
+mod spec_prefill_plan_tests {
+    use super::SpecPrefillPlan;
+
+    fn hit_plan() -> SpecPrefillPlan {
+        SpecPrefillPlan {
+            tokens: vec![40, 41],
+            start: 3,
+            cache_hit: true,
+            cached_tokens: 3,
+            resume_from: Some(2),
+        }
+    }
+
+    #[test]
+    fn a_surviving_live_state_keeps_the_hit_plan() {
+        let prompt = [10, 11, 12, 40, 41];
+        assert_eq!(hit_plan().unless_live_state_lost(true, &prompt), hit_plan());
+    }
+
+    /// An injected settle failure (the deferred-seed feed hitting a pool
+    /// out-of-memory) resets the live state: the hit request must prefill the
+    /// whole prompt cold, exactly as a cache miss would.
+    #[test]
+    fn a_failed_seed_settle_turns_a_hit_into_a_cold_prefill() {
+        let prompt = [10, 11, 12, 40, 41];
+        let miss = SpecPrefillPlan {
+            tokens: prompt.to_vec(),
+            start: 0,
+            cache_hit: false,
+            cached_tokens: 0,
+            resume_from: None,
+        };
+        assert_eq!(hit_plan().unless_live_state_lost(false, &prompt), miss);
+    }
+}
+
+#[cfg(test)]
+mod spec_context_fit_order_tests {
+    /// #1225: `generate_dflash` fits an omitted max_tokens and decides
+    /// refusal / spec / AR on the final prompt (spliced cached history), the
+    /// same prompt `generate_spec`'s hard guard checks. Fitting on the cold
+    /// render let a cache-hit turn whose spliced history renders longer pass
+    /// the entry and then be refused by `generate_spec`.
+    #[test]
+    fn generate_dflash_fits_the_context_on_the_final_prompt() {
+        let src = include_str!("qwen.rs");
+        let start = src
+            .find("pub fn generate_dflash(")
+            .expect("generate_dflash");
+        let end = src.find("pub fn generate_spec(").expect("generate_spec");
+        let body = &src[start..end];
+        let final_prompt = body
+            .find("let prompt_tokens: Vec<u32> = match &cache_plan {")
+            .expect("final prompt");
+        for check in [
+            "crate::common::fit_max_tokens(",
+            "crate::common::context_length_refusal(",
+            "if !spec_ctx_request_fits(",
+        ] {
+            assert_eq!(body.matches(check).count(), 1, "one `{check}` call");
+            assert!(
+                body.find(check).unwrap() > final_prompt,
+                "`{check}` must run on the final prompt"
+            );
+        }
     }
 }

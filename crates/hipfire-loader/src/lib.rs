@@ -33,7 +33,12 @@ use hipfire_arch_cohere2moe as cohere2moe;
 use hipfire_arch_deepseek4 as deepseek4;
 use hipfire_arch_dots_ocr::dots_ocr;
 use hipfire_arch_gemma4 as gemma4;
+use hipfire_arch_inkling2 as inkling2;
 use hipfire_arch_lfm2moe as lfm2moe;
+use hipfire_arch_lfm3 as lfm3;
+use hipfire_arch_lfm3_audio::lfm3_audio;
+use hipfire_arch_lfm3_omni as lfm3_omni;
+use hipfire_arch_lfm3_vl::lfm3_vl;
 use hipfire_arch_minimax as minimax;
 use hipfire_arch_muse_glimmer as glimmer;
 use hipfire_arch_qwen35::qwen35::{self};
@@ -170,6 +175,12 @@ pub trait Carrier: Send + Sync {
         None
     }
 
+    /// Load-start hook, run after the request is admitted and before the load's weight-slab scope opens
+    /// and before the carrier allocates anything on the device. The default does nothing.
+    fn prepare_load(&self, _gpu: &rdna_compute::Gpu) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Read-only, per-carrier request-option refusal before GPU allocation.
     /// The default leaves other architectures' option behavior unchanged.
     fn admit_options(
@@ -178,6 +189,28 @@ pub trait Carrier: Send + Sync {
         _options: admission::SourceAdmissionOptions,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Read-only admission of the request against the source file itself, run
+    /// before any previous model is torn down: option refusals that need the
+    /// trunk, and any paired sidecar the request names (resolved and validated
+    /// against `source`, nothing allocated). Default: nothing to check.
+    fn admit_source(
+        &self,
+        _source: &ModelSource,
+        _path: &str,
+        _draft_path: Option<&str>,
+        _options: admission::SourceAdmissionOptions,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether this carrier admits a DFlash draft itself (in
+    /// [`Carrier::admit_source`]), so the admission front door skips the
+    /// Qwen-family verifier's DFlash lm-head and weight-format admissions.
+    /// Default: `false` (they apply).
+    fn owns_dflash_draft_admission(&self) -> bool {
+        false
     }
 
     /// Read-only, per-carrier request-option refusal for a `topology.pp` > 1
@@ -227,12 +260,12 @@ pub trait Carrier: Send + Sync {
     /// Borrow this model's spec-decode target out of `state`, arch-erased as a
     /// [`SpecTargetGuard`]. This is the daemon's single dispatch for the
     /// spec-decode path — it then only ever sees `&mut dyn SpecTarget`, never an
-    /// arch type. Default (AR-only carriers): `Err` WITHOUT touching `state` —
-    /// only an override may `state.take()`.
+    /// arch type. It runs once per generation, so it must never reopen or
+    /// re-validate the model file. Default (AR-only carriers): `Err` WITHOUT
+    /// touching `state` — only an override may `state.take()`.
     fn spec_target_guard<'m>(
         &self,
         _state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
-        _model_path: &str,
     ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
         Err(format!(
             "{}: spec-decode target unsupported; load without speculation: --spec off \
@@ -428,19 +461,21 @@ pub fn registry_carriers() -> impl Iterator<Item = &'static dyn Carrier> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContinuousBatchRoute {
     Qwen35,
-    Lfm2Moe,
     /// Flash-Next (qwen4, arch 16) exact AR lanes. Staged only through the
     /// VMM branch (`serve.vmm_batch`); there is no fixed-lane qwen4 body.
     Qwen4,
+    /// Muse Glimmer (arch 14) lanes: `MuseGlimmerBundle::lanes`, driven by
+    /// the shared lane driver (`hipfire_generate::lanes`).
+    MuseGlimmer,
 }
-/// Exact arch_id -> continuous-batch route. qwen35 5|6 and qwen4 16 admit:
-/// LFM2 (11) has no servable batch path (see the lfm2moe carrier caps), so
-/// the route refuses it and no batch state is ever allocated. No carrier
-/// probing — pure id match. `ContinuousBatchRoute::Lfm2Moe` stays for the
-/// staging body, which is now unreachable.
+/// Exact arch_id -> continuous-batch route. qwen35 5|6, glimmer 14 and qwen4
+/// 16 admit: LFM2 (11) has no servable batch path (see the lfm2moe carrier
+/// caps), so the route refuses it and no batch state is ever allocated. No
+/// carrier probing — pure id match.
 pub fn continuous_batch_route(arch_id: u32) -> Option<ContinuousBatchRoute> {
     match arch_id {
         5 | 6 => Some(ContinuousBatchRoute::Qwen35),
+        14 => Some(ContinuousBatchRoute::MuseGlimmer),
         16 => Some(ContinuousBatchRoute::Qwen4),
         _ => None,
     }
@@ -458,6 +493,7 @@ pub enum BenchDecodeRoute {
     MuseGlimmer,
     Qwen4,
     Raon,
+    Inkling,
     Unsupported,
 }
 pub fn bench_decode_route(arch_id: u32) -> BenchDecodeRoute {
@@ -469,6 +505,7 @@ pub fn bench_decode_route(arch_id: u32) -> BenchDecodeRoute {
         14 => BenchDecodeRoute::MuseGlimmer,
         16 => BenchDecodeRoute::Qwen4,
         19 => BenchDecodeRoute::Raon,
+        24 => BenchDecodeRoute::Inkling,
         _ => BenchDecodeRoute::Unsupported,
     }
 }
@@ -491,6 +528,7 @@ pub fn arch_label(arch_id: u32) -> &'static str {
         17 => "qwen3_5_embed",
         18 => "embedding_gemma2",
         19 => "raon1_mini",
+        24 => "inkling2",
         40 => "flux_mmdit",
         45 => "flux2_mmdit",
         _ => "qwen3",
@@ -504,7 +542,9 @@ pub fn arch_label(arch_id: u32) -> &'static str {
 pub enum VisionRoute {
     DotsOcr,
     QwenVl,
+    Qwen4Vl,
     Lfm2Vl,
+    Lfm3Vl,
     None,
 }
 pub fn vision_route(arch_id: u32) -> VisionRoute {
@@ -524,7 +564,9 @@ pub fn vision_route(arch_id: u32) -> VisionRoute {
     match arch_id {
         8 => VisionRoute::DotsOcr,
         5 | 6 => VisionRoute::QwenVl,
+        16 => VisionRoute::Qwen4Vl,
         11 => VisionRoute::Lfm2Vl,
+        26 => VisionRoute::Lfm3Vl,
         _ => VisionRoute::None,
     }
 }
@@ -682,6 +724,7 @@ const REGISTRY: &[&dyn Carrier] = &[
     &Deepseek4Carrier,
     &MinimaxCarrier,
     &Lfm2MoeCarrier,
+    &Lfm3Carrier,
     &Cohere2MoeCarrier,
     &MapleCarrier,
     &Gemma4Carrier,
@@ -690,6 +733,7 @@ const REGISTRY: &[&dyn Carrier] = &[
     &Qwen35EmbedCarrier,
     &EmbeddingGemma2Carrier,
     &RaonCarrier,
+    &Inkling2Carrier,
 ];
 
 // ─── Constants ────────────────────────────────────────────────────────
@@ -913,6 +957,9 @@ impl hipfire_runtime::arch_model::ArchModel for MuseGlimmerBundle {
             drafter.scratch.free_gpu(gpu);
             drafter.weights.free_gpu(gpu);
         }
+        if let Some(lanes) = b.lanes {
+            lanes.free_gpu(gpu);
+        }
         b.state.free_gpu(gpu);
         b.weights.free_gpu(gpu);
     }
@@ -962,6 +1009,73 @@ pub struct Deepseek4HeterogeneousBundle {
 pub use lfm2moe::Lfm2MoeBundle;
 pub use raon::RaonBundle;
 
+pub use inkling2::Inkling2Bundle;
+
+/// LFM3 (arch_id=26) GPU bundle.
+///
+/// Defined here rather than in `hipfire-arch-lfm3` because it carries the
+/// optional VL / audio / omni tower state, whose types live in
+/// `hipfire-arch-lfm3-{vl,audio,omni}` — crates the LFM3 text crate must not
+/// depend on (they depend on it). Orphan rule leaves no choice; the `ArchModel`
+/// impl lives here too, mirroring `MuseGlimmerBundle` /
+/// `Deepseek4HeterogeneousBundle`.
+pub struct Lfm3Bundle {
+    pub config: lfm3::config::Lfm3Config,
+    pub weights: lfm3::lfm3::Lfm3Weights,
+    pub state: lfm3::lfm3::Lfm3State,
+    pub eos_tok: u32,
+    /// VL vision tower + multi-modal projector (None for the text-only
+    /// checkpoint; detected by `model.vision_tower.patchifier.weight`).
+    pub vision_config: Option<lfm3_vl::VisionConfig>,
+    pub vision_weights: Option<lfm3_vl::VisionWeights>,
+    /// Audio speech encoder + projector (None unless audio tensors present).
+    pub audio_config: Option<lfm3_audio::AudioConfig>,
+    pub audio_weights: Option<lfm3_audio::AudioWeights>,
+    /// Omni depth decoder + codebook embedding (None unless present).
+    pub depth_config: Option<lfm3_omni::DepthConfig>,
+    pub depth_weights: Option<lfm3_omni::DepthWeights>,
+}
+
+impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
+    fn dim(&self) -> usize {
+        self.config.hidden_size
+    }
+    fn n_layers(&self) -> usize {
+        self.config.num_hidden_layers
+    }
+    fn vocab_size(&self) -> usize {
+        self.config.vocab_size
+    }
+    fn arch_key(&self) -> &'static str {
+        "lfm3"
+    }
+    fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
+        // LFM3 keeps its KV inside `Lfm3State` rather than owning a runtime
+        // `KvCache` directly, so there is nothing to hand back.
+        None
+    }
+    fn reset_session_state(&mut self, gpu: &mut rdna_compute::Gpu) -> Result<(), String> {
+        // Drops the hybrid conv + attention KV/conv state for a new session.
+        self.state.reset(gpu)
+    }
+    fn free_gpu(self: Box<Self>, gpu: &mut rdna_compute::Gpu) {
+        // State/weights first, then any tower weights. Every side is mandatory:
+        // freeing only one leaks the towers over repeated load cycles.
+        let b = *self;
+        b.state.free_gpu(gpu);
+        b.weights.free_gpu(gpu);
+        if let Some(w) = b.vision_weights {
+            w.free_gpu(gpu);
+        }
+        if let Some(w) = b.audio_weights {
+            w.free_gpu(gpu);
+        }
+        if let Some(w) = b.depth_weights {
+            w.free_gpu(gpu);
+        }
+    }
+}
+
 /// MiniMax-M2 (arch_id=10) GPU bundle. Re-exported from the arch crate, which
 /// owns it so `impl SpecTarget for MiniMaxBundle` (the n-gram verify seam) can
 /// live next to the forward it drives (orphan rule). Field-identical to the
@@ -1002,6 +1116,8 @@ pub struct MuseGlimmerBundle {
     /// is retained solely as an exact host fallback (session rewind must not
     /// mutate it in device mode).
     pub target_hidden_host: Vec<f32>,
+    /// Continuous-batch lanes, staged at load under `continuous_batch_size > 1`.
+    pub lanes: Option<glimmer::lanes::GlimmerLanes>,
 }
 
 impl MuseGlimmerBundle {
@@ -1166,12 +1282,51 @@ pub fn gemma4_eagle_spec_len(spec: Option<u64>) -> Result<usize, String> {
     }
 }
 
+/// A terminal strict-prefix window repair a speculative request left for the
+/// next consumer of the live state (see [`DeferredSpecSeed::repair`]): the
+/// arguments of `Speculator::repair_terminal_prefix`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredWindowRepair {
+    /// The position the repaired window started at.
+    pub window_start: usize,
+    /// The seed token that window started from.
+    pub window_seed: u32,
+    /// The window's tokens the request consumed before it stopped.
+    pub consumed: Vec<u32>,
+}
+
+/// A speculative request's terminal pending seed whose one-token forward is
+/// deferred to the next consumer of the live state (see
+/// [`LoadedModel::spec_deferred_seed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredSpecSeed {
+    /// The seed token (the request's last emitted token).
+    pub token: u32,
+    /// The position it is fed at; `seq_pos` is `position + 1` while deferred.
+    pub position: usize,
+    /// The repair of the stopping window that must run before the seed is fed:
+    /// the request stopped inside a speculative window, so the target and
+    /// drafter still hold the whole window, not the consumed prefix. It is the
+    /// restore-and-replay forward the request would otherwise have run before
+    /// its `done`, at the same position, so state ends exactly where an
+    /// immediate repair leaves it.
+    pub repair: Option<DeferredWindowRepair>,
+}
+
 // ─── LoadedModel ──────────────────────────────────────────────────────
 
 pub struct LoadedModel {
     pub arch_id: u32,
     pub pp: usize,
     pub pp_gpus: Option<Gpus>,
+    /// The engine loop's execution state for this load (G12): split plans and
+    /// epoch identity on the load's mesh. Created by the first engine request.
+    pub engine: Option<hipfire_runtime::mesh_family::MeshRunner>,
+    /// Set once at load: the load's default route was declined by the engine
+    /// loop (for example by an explicit retained replay backend on Qwen4 or an
+    /// unsupported speculative profile), so staged lanes keep the legacy batch
+    /// driver.
+    pub engine_lanes_declined: bool,
     pub pp_dn_la_to_device: Option<Vec<u8>>,
     pub ep: Option<EpState>,
     // Shared arch state — every arch lives here as `Box<dyn ArchModel>`.
@@ -1200,6 +1355,10 @@ pub struct LoadedModel {
     pub mtp_mode: String,
     pub mtp_k: usize,
     pub mtp_weights_present: bool,
+    /// Set once at load: the dense native-MTP `auto` decision armed the head
+    /// (`hipfire_runtime::config::dense_mtp_auto`). `false` for explicit `on`
+    /// and for every load `auto` declined; never changes after the ack.
+    pub mtp_auto_admitted: bool,
     // Qwen3.5/3.6 native MTP (NextN) head (arch_id=21). Loaded once at model
     // load when a bundled `.mq4-mtp` trailer OR a separate `.mtp` sidecar is
     // present alongside the trunk. Persistent for the life of the model;
@@ -1237,6 +1396,15 @@ pub struct LoadedModel {
     /// `dflash: Option<DflashState>` field — the `DflashState` now lives inside
     /// the `DflashSpeculator` impl behind this trait object.
     pub speculator: Option<Box<dyn Speculator>>,
+    /// The terminal pending seed of the last speculative request, emitted and
+    /// counted in `seq_pos` / `conversation_tokens` but not yet fed to the
+    /// target and drafter (`hipfire_generate::qwen::generate_spec` defers that
+    /// one-token forward for a resident single-card Qwen3.5 target), together
+    /// with the stopping window's repair when the request stopped inside a
+    /// DFlash window. The next consumer of the live state runs the repair and
+    /// feeds the seed first, unchanged; a cold prefill drops them unrun.
+    /// `None` whenever device state matches the host record.
+    pub spec_deferred_seed: Option<DeferredSpecSeed>,
     pub chat_template: Option<String>,
     /// Where `chat_template` came from after override/embedded/fallback
     /// selection (`None` iff `chat_template` is `None`): human-readable,
@@ -1275,6 +1443,8 @@ impl LoadedModel {
             pp: 1,
             ep: None,
             pp_gpus: None,
+            engine: None,
+            engine_lanes_declined: false,
             pp_dn_la_to_device: None,
             state: None,
             deepseek4_eos_tok: 0,
@@ -1283,6 +1453,7 @@ impl LoadedModel {
             mtp_mode: "auto".to_string(),
             mtp_k: hipfire_config::MTP_K_DEFAULT,
             mtp_weights_present: false,
+            mtp_auto_admitted: false,
             tokenizer: Some(tokenizer),
             seq_pos: 0,
             max_seq,
@@ -1298,6 +1469,7 @@ impl LoadedModel {
             decoded_vocab: None,
             model_path,
             speculator: None,
+            spec_deferred_seed: None,
             chat_template,
             chat_template_source,
             rec_temperature: None,
@@ -1316,11 +1488,19 @@ impl LoadedModel {
         carrier_for(self.arch_id).is_some_and(|carrier| carrier.mtp_measured_ar_floor())
     }
 
+    /// The producer-capability gate `auto` is resolved with: the carrier's
+    /// declared floor, or this load's own dense-MTP `auto` admission
+    /// ([`hipfire_runtime::config::dense_mtp_auto`], decided once at load).
+    pub fn mtp_auto_armed(&self) -> bool {
+        self.mtp_measured_ar_floor() || self.mtp_auto_admitted
+    }
+
     /// `mtp_mode` after the producer-capability gate
     /// ([`hipfire_config::mtp_effective_mode_name`]): `auto` on a producer
-    /// without a measured AR floor is `"off"`; `on`/`off` are unchanged.
+    /// without a measured AR floor, unless this load's dense admission armed
+    /// it, is `"off"`; `on`/`off` are unchanged.
     pub fn effective_mtp_mode(&self) -> &'static str {
-        hipfire_config::mtp_effective_mode_name(&self.mtp_mode, self.mtp_measured_ar_floor())
+        hipfire_config::mtp_effective_mode_name(&self.mtp_mode, self.mtp_auto_armed())
     }
 
     /// LFM2.5-MoE bundle if this model is arch_id=11, else None.
@@ -1358,13 +1538,13 @@ impl LoadedModel {
         })
     }
 
-    /// Whole-request PLE serving guard of a Qwen4 model: while it is held
-    /// the PLE row store counts as busy, so background PLE prewarm readers
-    /// stay paused. `None` for any other architecture, or a Qwen4 profile
-    /// without PLE. Hold it for the full lifespan of a request (admission to
-    /// terminal event) and drop it on every exit.
+    /// Whole-request serving guard over the model's external weight rows
+    /// (the Qwen4 PLE row store): while it is held the store counts as busy,
+    /// so background PLE prewarm readers stay paused. `None` for a model
+    /// without external rows. Hold it for the full lifespan of a request
+    /// (admission to terminal event) and drop it on every exit.
     pub fn ple_serving_guard(&self) -> Option<hipfire_runtime::external_rows::ServingGuard> {
-        self.qwen4().and_then(|bundle| bundle.ple_serving_guard())
+        self.state.as_deref()?.serving_guard()
     }
 
     /// The Qwen4 PP root bundle and its generic `Gpus` as disjoint borrows
@@ -1509,6 +1689,48 @@ impl LoadedModel {
         }
     }
 
+    /// LFM3 bundle if this model is arch_id=26, else None.
+    pub fn lfm3(&self) -> Option<&Lfm3Bundle> {
+        self.state
+            .as_deref()
+            .and_then(|s| (s as &dyn Any).downcast_ref::<Lfm3Bundle>())
+    }
+
+    pub fn lfm3_mut(&mut self) -> Option<&mut Lfm3Bundle> {
+        self.state
+            .as_deref_mut()
+            .and_then(|s| (s as &mut dyn Any).downcast_mut::<Lfm3Bundle>())
+    }
+
+    /// LFM3-VL vision config, if this model is arch_id=26 and a vision tower was
+    /// loaded (detected by `model.vision_tower.patchifier.weight`). Text-only
+    /// LFM3 returns None.
+    pub fn lfm3_vision_config(&self) -> Option<&lfm3_vl::VisionConfig> {
+        self.lfm3().and_then(|b| b.vision_config.as_ref())
+    }
+
+    pub fn lfm3_vision_weights(&self) -> Option<&lfm3_vl::VisionWeights> {
+        self.lfm3().and_then(|b| b.vision_weights.as_ref())
+    }
+
+    /// LFM3-Audio speech-encoder config, if a speech encoder was loaded.
+    pub fn lfm3_audio_config(&self) -> Option<&lfm3_audio::AudioConfig> {
+        self.lfm3().and_then(|b| b.audio_config.as_ref())
+    }
+
+    pub fn lfm3_audio_weights(&self) -> Option<&lfm3_audio::AudioWeights> {
+        self.lfm3().and_then(|b| b.audio_weights.as_ref())
+    }
+
+    /// LFM3-Omni depth-decoder config, if a depth decoder was loaded.
+    pub fn lfm3_depth_config(&self) -> Option<&lfm3_omni::DepthConfig> {
+        self.lfm3().and_then(|b| b.depth_config.as_ref())
+    }
+
+    pub fn lfm3_depth_weights(&self) -> Option<&lfm3_omni::DepthWeights> {
+        self.lfm3().and_then(|b| b.depth_weights.as_ref())
+    }
+
     /// MiniMax-M2 bundle if this model is arch_id=10, else None.
     pub fn minimax(&self) -> Option<&MiniMaxBundle> {
         self.state
@@ -1520,6 +1742,19 @@ impl LoadedModel {
         self.state
             .as_deref_mut()
             .and_then(|s| (s as &mut dyn Any).downcast_mut::<MiniMaxBundle>())
+    }
+
+    /// Inkling-2-Mini bundle if this model is arch_id=24, else None.
+    pub fn inkling2(&self) -> Option<&Inkling2Bundle> {
+        self.state
+            .as_deref()
+            .and_then(|s| (s as &dyn Any).downcast_ref::<Inkling2Bundle>())
+    }
+
+    pub fn inkling2_mut(&mut self) -> Option<&mut Inkling2Bundle> {
+        self.state
+            .as_deref_mut()
+            .and_then(|s| (s as &mut dyn Any).downcast_mut::<Inkling2Bundle>())
     }
 
     /// Qwen2 bundle if this model is arch_id=7 (plain qwen2 via `Qwen2Carrier`),
@@ -1619,7 +1854,11 @@ impl LoadedModel {
         if self.embeddinggemma2().is_some_and(|b| b.vision.is_some()) {
             return true;
         }
-        self.qwen35().is_some_and(|b| b.vision_config.is_some())
+        if self.lfm3().is_some_and(|b| b.vision_config.is_some()) {
+            return true;
+        }
+        self.qwen4().is_some_and(|b| b.vision.is_some())
+            || self.qwen35().is_some_and(|b| b.vision_config.is_some())
     }
 
     /// Declared audio capability: an audio tower is resident in this load.
@@ -1627,6 +1866,9 @@ impl LoadedModel {
     /// pack as the vision tower); every other arch answers `false`, matching
     /// the embed body's per-modality refusals.
     pub fn has_audio_encoder(&self) -> bool {
+        if self.lfm3().is_some_and(|b| b.audio_config.is_some()) {
+            return true;
+        }
         self.embeddinggemma2().is_some_and(|b| b.audio.is_some())
     }
 
@@ -2286,23 +2528,15 @@ struct Qwen35LazyCharges {
     mtp: usize,
 }
 
-/// Bytes of the checkpoint rings one load can populate at once.
-///
-/// Each snapshot mirrors `dn_state` ([`DeltaNetSnapshot::bytes_for`]); only the
-/// first of a ring is charged. `take_dn_checkpoint` adds further ones (up to
-/// the cap, `HIPFIRE_CACHE_CKPT_MAX`) only from memory the admitted context
-/// does not need (`Gpu::kv_fit_floor`). Two rings can be live together: the AR
-/// prefill ring (`LoadedModel.prefill_checkpoints`, cap `ckpt_max()`) and, when
-/// a DFlash or native-MTP speculator is attached, that speculator's own ring
-/// (cap = the same `HIPFIRE_CACHE_CKPT_MAX` knob). `ckpt_max()`,
-/// `mtp_cache_policy().checkpoint_cap` and the DFlash builder all read that
-/// one knob with default 8 and floor 1, so a single `cap` serves every ring.
-fn qwen35_checkpoint_ring_bytes(snapshot_bytes: usize, speculator_ring: bool) -> usize {
-    snapshot_bytes.saturating_mul(1 + usize::from(speculator_ring))
-}
-
 /// [`Qwen35LazyCharges`] for this load. `mtp` is the native-MTP head (and the
 /// requested chain depth) only when the MTP speculator is the one attached.
+///
+/// A checkpoint snapshot is charged at the device memory it really occupies
+/// ([`DeltaNetSnapshot::device_charge_for`]: every allocation ROCr-rounded),
+/// not at the raw bytes of the state it mirrors: a 27B snapshot of 386 MiB
+/// takes 530 MiB. The ring multiplier is
+/// [`hipfire_arch_qwen35::footprint::checkpoint_ring_bytes`], shared with
+/// `hipfire fit` and the carrier's legacy charge.
 fn qwen35_lazy_charges(
     config: &hipfire_arch_qwen35::qwen35::Qwen35Config,
     dn_state: &hipfire_arch_qwen35::qwen35::DeltaNetState,
@@ -2310,34 +2544,21 @@ fn qwen35_lazy_charges(
     speculator_ring: bool,
     mtp: Option<(&hipfire_arch_qwen35::mtp_head::Qwen35MtpHead, usize)>,
 ) -> Result<Qwen35LazyCharges, String> {
-    let snapshot_bytes = usize::try_from(DeltaNetSnapshot::bytes_for(dn_state))
+    let snapshot_bytes = usize::try_from(DeltaNetSnapshot::device_charge_for(dn_state))
         .map_err(|_| "DeltaNet snapshot sizing overflow".to_string())?;
-    let checkpoints = qwen35_checkpoint_ring_bytes(snapshot_bytes, speculator_ring);
+    let checkpoints =
+        hipfire_arch_qwen35::footprint::checkpoint_ring_bytes(snapshot_bytes, speculator_ring);
     let mtp = match mtp {
         None => 0,
-        Some((head, requested_k)) => {
-            use hipfire_arch_qwen35::mtp_spec::{
-                mtp_head_fills_batched, mtp_prompt_fill_requested_bytes, MtpSpecState,
-            };
-            let max_n = hipfire_arch_qwen35::mtp_speculator::mtp_drafter_max_n(requested_k);
-            let verify_capacity = hipfire_arch_qwen35::mtp_speculator::mtp_verify_capacity(max_n);
-            let state = MtpSpecState::requested_bytes(
-                &gpu.arch,
-                config,
-                snapshot_bytes,
-                &head.config,
-                head.weights.compressed_vocab_size,
-                max_n,
-                verify_capacity,
-            )?;
-            let fill = mtp_prompt_fill_requested_bytes(
-                config,
-                &head.config,
-                mtp_head_fills_batched(head),
-                hipfire_arch_qwen35::qwen35::prefill_max_batch(gpu),
-            );
-            state.saturating_add(fill)
-        }
+        Some((head, requested_k)) => hipfire_arch_qwen35::mtp_spec::mtp_request_bytes(
+            gpu,
+            config,
+            snapshot_bytes,
+            &head.config,
+            head.weights.compressed_vocab_size,
+            hipfire_arch_qwen35::mtp_spec::mtp_head_fills_batched(head),
+            requested_k,
+        )?,
     };
     Ok(Qwen35LazyCharges { checkpoints, mtp })
 }
@@ -2507,13 +2728,167 @@ fn resolve_qwen35_mtp_head_sourced(
     (head_opt, errors)
 }
 
+/// Dense Qwen3.5 `auto`: probe the head against this load's own capacities and
+/// return it only when [`hipfire_runtime::config::dense_mtp_auto`] arms it.
+///
+/// The no-head bundle is already built (`auto` reserved nothing for a head, so
+/// the plan equals the `off` load's). One capacity sequence on this card:
+/// measure the no-head post-load fit; upload the head and its draft vocab;
+/// measure the with-head fit with the lazy owners the head adds (ring snapshot,
+/// request state, prompt-fill transient: the exact charges an explicit load
+/// makes). On a decline the head is freed and the pool drained, leaving exactly
+/// the owners the `off` load has; no owner the bundle already holds is touched.
+fn dense_mtp_auto_attach(
+    bundle: &Qwen35Bundle,
+    ctx: &mut LoadCtx,
+    tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+    physical_cap: usize,
+    fully_resident: bool,
+) -> Option<(hipfire_arch_qwen35::mtp_head::Qwen35MtpHead, String)> {
+    use hipfire_runtime::config::{dense_mtp_auto, dense_mtp_auto_log_line, DenseMtpAutoFacts};
+    let config = &bundle.config;
+    let dn_state = &bundle.dn_state;
+    let seq = ctx.sequence;
+    let max_seq = ctx.max_seq;
+    let authored = seq.filter(|s| !s.automatic).map(|_| max_seq);
+    let gpu_arch = ctx.gpu.arch.to_string();
+    let k = hipfire_arch_qwen35::mtp_speculator::mtp_requested_k(&ctx.spec);
+    let trunk = Path::new(ctx.path);
+    let sidecar = ctx
+        .mtp_path
+        .clone()
+        .unwrap_or_else(|| trunk.with_extension("mtp"));
+    let head_present = matches!(
+        hipfire_arch_qwen35::mtp_head::detect_bundled_mtp_offset(trunk),
+        Ok(Some(_))
+    ) || sidecar.exists();
+    let refusal = hipfire_arch_qwen35::qwen35::weights::native_mtp_refusal(
+        &bundle.weights.layers,
+        &ctx.gpu.arch,
+        ctx.gpu.flags.fp16_disabled,
+    );
+    let mut facts = DenseMtpAutoFacts {
+        arch_id: 5,
+        gpu_arch: &gpu_arch,
+        // A `serve.vmm_batch` load with lanes runs its requests as AR lanes.
+        singleton: ctx.batch_request.lanes().is_none(),
+        pp: ctx.pp,
+        tp: 1,
+        ep: 1,
+        fully_resident,
+        // A whole-allocated (legacy) cache cannot be refit after the head.
+        text_route_supported: seq.is_some()
+            && bundle.kv_cache.uses_vmm_backend()
+            && bundle.kv_adaptive.is_none()
+            && refusal.is_none(),
+        head_resolved: head_present,
+        other_speculator_attached: false,
+        cap_off: 1,
+        cap_on: 1,
+        // Set after the qualification probe: the placeholder capacities above
+        // would otherwise read as an authored context that is not admitted.
+        authored_max_seq: None,
+        same_placement: true,
+        on_fits: true,
+    };
+    let decline = |facts: &DenseMtpAutoFacts<'_>| {
+        let d = dense_mtp_auto(facts);
+        let line = dense_mtp_auto_log_line(&d, authored, "measured");
+        eprintln!("  {line}");
+        hipfire_config::load_summary::note(
+            hipfire_config::load_summary::Facet::SpecOff,
+            format!("MTP off: auto declined ({})", d.reason.label()),
+        );
+    };
+    // Arch-level qualification first: nothing is measured or uploaded for a
+    // load that cannot arm whatever its capacities.
+    let pre = dense_mtp_auto(&facts);
+    if !pre.attach {
+        decline(&facts);
+        return None;
+    }
+    facts.authored_max_seq = authored;
+    let seq = seq.expect("route support requires a sequence hint");
+    let admitted = |fit: usize| -> Option<usize> {
+        if seq.automatic {
+            if fit >= physical_cap {
+                Some(max_seq.min(physical_cap))
+            } else if fit < admission::QWEN35_MIN_AUTO_CONTEXT {
+                None
+            } else {
+                Some(max_seq.min(fit))
+            }
+        } else if max_seq.min(physical_cap) > fit {
+            None
+        } else {
+            Some(max_seq.min(physical_cap))
+        }
+    };
+    let measure = |gpu: &Gpu, lazy: Result<Qwen35LazyCharges, String>| {
+        lazy.and_then(|lazy| {
+            qwen35_post_load_fit(config, &bundle.kv_cache, gpu, physical_cap, lazy)
+        })
+        .ok()
+        .map(|m| m.fit)
+    };
+    let off_fit = measure(
+        &*ctx.gpu,
+        qwen35_lazy_charges(config, dn_state, &*ctx.gpu, false, None),
+    );
+    facts.cap_off = off_fit.and_then(admitted).unwrap_or(0);
+    if facts.cap_off == 0 {
+        decline(&facts);
+        return None;
+    }
+    let (resolved, _errors) = resolve_qwen35_mtp_head_sourced(
+        trunk,
+        ctx.mtp_path.clone(),
+        (config.dim, config.vocab_size),
+        &mut *ctx.gpu,
+        physical_cap,
+        None,
+    );
+    let Some((mut head, source)) = resolved else {
+        facts.head_resolved = false;
+        decline(&facts);
+        return None;
+    };
+    hipfire_arch_qwen35::draft_vocab::attach_trunk_draft_vocab(
+        &mut *ctx.gpu,
+        &mut head,
+        &bundle.weights.output,
+        tokenizer,
+    );
+    let on_fit = measure(
+        &*ctx.gpu,
+        qwen35_lazy_charges(config, dn_state, &*ctx.gpu, true, Some((&head, k))),
+    );
+    let on_admitted = on_fit.and_then(admitted);
+    facts.on_fits = on_admitted.is_some();
+    facts.cap_on = on_admitted.unwrap_or(0);
+    let decision = dense_mtp_auto(&facts);
+    let line = dense_mtp_auto_log_line(&decision, authored, "measured");
+    eprintln!("  {line}");
+    if !decision.attach {
+        hipfire_config::load_summary::note(
+            hipfire_config::load_summary::Facet::SpecOff,
+            format!("MTP off: auto declined ({})", decision.reason.label()),
+        );
+        head.free_gpu(&mut *ctx.gpu);
+        ctx.gpu.drain_pool();
+        return None;
+    }
+    eprintln!("  qwen35 MTP: armed by speculation.mtp=auto ({source})");
+    Some((head, source))
+}
+
 /// Build a `LoadedModel` from a carrier `Bundle`, shared fields, and
 /// DFlash state. This is the common body for qwen35 dispatch
 /// where DFlash needs per-arch type info.
 ///
 /// Hard errors before publish free the bundle and any preloaded VL weights.
 fn finish_qwen35_load(
-    bundle: Qwen35Bundle,
+    mut bundle: Qwen35Bundle,
     tokenizer: hipfire_runtime::tokenizer::Tokenizer,
     physical_cap: usize,
     arch_id: u32,
@@ -2697,7 +3072,16 @@ fn finish_qwen35_load(
             ctx.spec
                 .dflash_block
                 .unwrap_or(hipfire_runtime::dflash::DFLASH_BLOCK_UNBATCHED),
-        ) {
+        )
+        // The load's AR hidden staging is resolved with the sidecar: every
+        // eligible AR forward of this load runs the staged variant.
+        .and_then(|s| {
+            hipfire_arch_qwen35::dflash_spec::with_ar_hidden_staging(
+                ctx.gpu,
+                &mut bundle.scratch,
+                s,
+            )
+        }) {
             Ok(s) => {
                 eprintln!(
                     "  DFlash draft loaded: {} (layers={}, hidden={}, block={}, runtime_block={})",
@@ -2801,13 +3185,24 @@ fn finish_qwen35_load(
     // (`Some(false)`) stays AR via the gate below. qwen35's admitted list is
     // empty. Worded once in `hipfire_config::mtp_host_spill_decline_line`.
     let mtp_spill_mode = hipfire_config::MtpMode::from_tri_state(ctx.spec.mtp);
-    // Producer capability gate first: qwen35's drafter declares no measured AR
-    // floor (`hipfire_arch_qwen35::MTP_MEASURED_AR_FLOOR`), so `auto` keeps
-    // plain AR and the head is never loaded (the retained AR spine keeps its
-    // memory); only an explicit `on` arms it. A floor decline supersedes the
-    // spill decline below (its line would misdescribe the cause).
+    // Producer capability gate first. Dense Qwen3.5 (arch 5) decides `auto`
+    // from this load's own capacities (`dense_mtp_auto`, probed below once the
+    // no-head bundle exists). Qwen3.5 MoE (arch 6) declares no measured AR
+    // floor (`hipfire_arch_qwen35::MTP_MEASURED_AR_FLOOR`), so its `auto` keeps
+    // plain AR and the head is never loaded; only an explicit `on` arms it. A
+    // floor decline supersedes the spill decline below (its line would
+    // misdescribe the cause).
+    let mtp_dense_auto =
+        bundle.config.num_experts == 0 && mtp_spill_mode == hipfire_config::MtpMode::Auto;
+    let mtp_fully_resident = host_mapped_expert_blobs == 0
+        && hipfire_config::memory::effective_offload_budgets()
+            == (
+                hipfire_config::memory::OffloadBudget::Full,
+                hipfire_config::memory::OffloadBudget::Full,
+            );
     let mtp_floor_declined = matches!(arch_id, 5 | 6)
         && mtp_spill_mode == hipfire_config::MtpMode::Auto
+        && !mtp_dense_auto
         && !hipfire_config::mtp_mode_admits(
             mtp_spill_mode,
             hipfire_arch_qwen35::MTP_MEASURED_AR_FLOOR,
@@ -2862,12 +3257,13 @@ fn finish_qwen35_load(
     }
     // ── qwen35 MTP head (single resolver: bundled .mq4-mtp trailer then .mtp sidecar) ──
     // Precedence: DSpark > DFlash > MTP > n-gram. Gate: only arch 5/6, no adaptive,
-    // and a typed mtp the producer-capability gate admits (`on`; `auto` only with a
-    // declared measured AR floor, which qwen35 lacks, so `auto` never loads a head).
+    // and a typed mtp the producer-capability gate admits (`on`; dense `auto` when
+    // `dense_mtp_auto` arms this load; MoE `auto` never loads a head).
     // Bundled first, then the sidecar the CLI resolved
     // (`ctx.mtp_path`), else `<trunk>.mtp`; physical_cap is the KV window. A head
     // whose hidden size or vocab differs from the trunk is refused before upload.
     // On missing/refused/failed: error when forced on (mtp=on), auto logs/falls back.
+    let mut mtp_auto_admitted = false;
     let mtp: Option<(hipfire_arch_qwen35::mtp_head::Qwen35MtpHead, String)> =
         if adaptive_blocks_generic_spec
             || !matches!(arch_id, 5 | 6)
@@ -2878,6 +3274,16 @@ fn finish_qwen35_load(
             || dspark_speculator.is_some()
         {
             None
+        } else if mtp_dense_auto {
+            let attached = dense_mtp_auto_attach(
+                &bundle,
+                &mut *ctx,
+                &tokenizer,
+                physical_cap,
+                mtp_fully_resident,
+            );
+            mtp_auto_admitted = attached.is_some();
+            attached
         } else {
             // `ctx.path` is canonical, so a sidecar beside a symlinked trunk is not
             // its sibling; the CLI resolves that case into `ctx.mtp_path`. Direct
@@ -2999,8 +3405,12 @@ fn finish_qwen35_load(
         let speculator_ring =
             spec_slot_free && (dflash.is_some() || (mtp_attaches && mtp.is_some()));
         let mtp_sizing = if mtp_attaches && matches!(arch_id, 5 | 6) {
-            mtp.as_ref()
-                .map(|head| (head, crate::spec_build::mtp_requested_k(&ctx.spec)))
+            mtp.as_ref().map(|head| {
+                (
+                    head,
+                    hipfire_arch_qwen35::mtp_speculator::mtp_requested_k(&ctx.spec),
+                )
+            })
         } else {
             None
         };
@@ -3099,10 +3509,16 @@ fn finish_qwen35_load(
                     // checkpoint, and the checkpoint term is the ring's own two-snapshot
                     // budget (the gate charges each extra snapshot separately), so neither
                     // is charged again here.
+                    let admitted_tokens = ctx.max_seq.min(physical_cap);
                     ctx.gpu.kv_fit_floor = Some(rdna_compute::KvFitFloor {
-                        admitted_tokens: ctx.max_seq.min(physical_cap),
+                        admitted_tokens,
                         reserve_bytes: m.transient.saturating_sub(m.prefill + m.checkpoints),
                     });
+                    // The KV owner was built for the pre-fit cap: it never maps
+                    // past the admitted context, whatever a request asks for.
+                    if let Err(e) = bundle.kv_cache.admit_context(admitted_tokens) {
+                        fit_refusal = Some(format!("Qwen VMM load: {e}"));
+                    }
                 }
             }
         }
@@ -3110,7 +3526,6 @@ fn finish_qwen35_load(
 
     // Move adaptive controller out of the bundle before parking the rest in
     // `Box<dyn ArchModel>`. LoadedModel.kv_adaptive is the runtime home for downshift hooks.
-    let mut bundle = bundle;
     bundle.vision_config = vision_config;
     bundle.vision_weights = vision_weights;
     let kv_adaptive = bundle.kv_adaptive.take();
@@ -3131,6 +3546,7 @@ fn finish_qwen35_load(
         )
     };
     model.mtp_weights_present = mtp_present;
+    model.mtp_auto_admitted = mtp_auto_admitted;
     if let Some(message) = fit_refusal {
         // The speculator and bundle are all owned by `model` now:
         // the regular unload path frees every one of them.
@@ -3281,7 +3697,7 @@ pub fn load_model_with_gemma4_drafter(
             kv_mode: kv_mode_override,
             kv_k: kv_k_override,
             kv_v: kv_v_override,
-            qwen_default_q8: crate::admission::qwen_default_q8_enabled(),
+            qwen_default_q8: true,
             kv_adaptive: kv_adaptive_override,
             deepseek4_heterogeneous: !matches!(
                 deepseek4_compute_placement,
@@ -3289,6 +3705,7 @@ pub fn load_model_with_gemma4_drafter(
             ),
             vmm_runtime_refusal: vmm_runtime_refusal.as_deref(),
             free_vram_bytes: gpu.device_mem_info().ok().map(|(free, _)| free),
+            unified_memory: gpu.is_uma(),
         },
         crate::admission::SourceAdmissionOptions {
             spec,
@@ -3378,6 +3795,20 @@ struct PredictedRoute {
     modules: usize,
 }
 
+/// Whether a qwen35 route plan resolves the native-MTP head: the loader's
+/// producer-capability gate. `on` admits; dense (`num_experts == 0`, as the
+/// load's own `mtp_dense_auto`) `auto` on a
+/// [`hipfire_runtime::config::DENSE_MTP_AUTO_GPUS`] GPU may arm the head on its
+/// measured capacities after weights load, so the plan is the native-MTP route
+/// (a decline serves its AR subset, sealed); any other `auto` (no declared
+/// measured AR floor: MoE, other GPUs) loads no head, so the plan is AR.
+fn route_plans_mtp_head(mode: hipfire_config::MtpMode, num_experts: usize, gpu_arch: &str) -> bool {
+    let dense_auto = mode == hipfire_config::MtpMode::Auto
+        && num_experts == 0
+        && hipfire_runtime::config::DENSE_MTP_AUTO_GPUS.contains(&gpu_arch);
+    dense_auto || hipfire_config::mtp_mode_admits(mode, hipfire_arch_qwen35::MTP_MEASURED_AR_FLOOR)
+}
+
 /// Resolve this load's kernel route plan from header metadata and the
 /// carrier's own policy resolvers. `Err` is the refusal reason: the route is
 /// outside every closed plan and keeps lazy kernel loading.
@@ -3393,14 +3824,16 @@ fn resolve_route_plan(
     String,
 > {
     use hipfire_arch_qwen35::qwen35::StateQuant;
-    use rdna_compute::kernel_registry::{KernelSpecRoute, KernelTensorMeta, RouteKernelInput};
+    use rdna_compute::kernel_registry::{
+        KernelSpecRoute, KernelTensorMeta, RouteKernelInput, RouteSeal,
+    };
     let ModelSource::Hfq(hfq) = req.source else {
         return Err("safetensors directory source".into());
     };
     // Developer kill switch, and how route walks (scripts/route_plan_walk.py)
     // observe a route's whole lazy closure without the plan they regenerate.
     // Qwen3.5 resolves its axes (and logs them for the walk) before refusing.
-    let route_plan_off = !hipfire_config::developer_bool("HIPFIRE_ROUTE_PLAN", true);
+    let route_plan_off = !rdna_compute::FeatureFlags::process().route_plan;
     const ROUTE_PLAN_OFF: &str = "HIPFIRE_ROUTE_PLAN=0";
     match hfq.arch_id {
         // Qwen3.5 dense (5) and MoE (6: A3B, Qwen3.6, Ornith) share the qwen35
@@ -3500,13 +3933,12 @@ fn resolve_route_plan(
         StateQuant::Q4 => "q4",
     };
     // Native MTP head, in the loader's order: bundled trailer, then sidecar.
-    // A head that later fails its trunk check falls back to AR, a subset of
-    // the MTP plan. The plan applies the loader's producer-capability gate:
-    // `auto` without a declared measured AR floor (qwen35's case) loads no
-    // head, so the plan is the AR route.
-    let head = if !hipfire_config::mtp_mode_admits(
+    // A head that later fails its trunk check, or that dense `auto` declines
+    // on its measured capacities, falls back to AR, a subset of the MTP plan.
+    let head = if !route_plans_mtp_head(
         hipfire_config::MtpMode::from_tri_state(req.spec.mtp),
-        hipfire_arch_qwen35::MTP_MEASURED_AR_FLOOR,
+        config.num_experts,
+        gpu.arch.as_str(),
     ) {
         None
     } else {
@@ -3614,6 +4046,24 @@ fn resolve_route_plan(
         hc8_sidecar: false,
     })
     .map_err(|e| format!("{e:?}"))?;
+    // Every walk, and the hand-closed gfx1201 route, ran the product
+    // `attention.flash` (auto); another mode dispatches other attention
+    // kernels, so such a load keeps the plan but never seals it.
+    let arch = gpu.arch.as_str();
+    let flash = hipfire_runtime::llama::attention_flash_mode(arch);
+    let seal = if seal == RouteSeal::Sealed
+        && flash != hipfire_runtime::llama::attention_flash_mode_for("auto", arch)
+    {
+        RouteSeal::Unwalked(
+            "qwen35",
+            format!(
+                "attention.flash = {} resolves flash mode {flash}; the walks ran auto",
+                hipfire_runtime::config::get().attention_flash_mode
+            ),
+        )
+    } else {
+        seal
+    };
     Ok((plan, spec, seal))
 }
 
@@ -3651,8 +4101,16 @@ fn resolve_qwen4_route_plan(
     let route = hipfire_runtime::route_sku::resolve(hfq, None)
         .map_err(|error| format!("route identity: {error}"))?
         .map(|route| route.sku);
-    if hipfire_runtime::config::retained_redline_default(
-        &gpu.arch, "qwen4", req.path, route, req.pp, 1, ep, true,
+    let receipt = hipfire_arch_qwen4::admit_hfqm_artifact_on(hfq, Some(&gpu.arch))
+        .map_err(|error| error.to_string())?;
+    // The registry still requires a matching walk for this GPU and mode.
+    if hipfire_runtime::config::qwen4_mq4r_excludes_mtp(
+        &gpu.arch,
+        route,
+        req.pp,
+        1,
+        ep,
+        receipt.config.profile.is_flash_next(),
     ) {
         return Err("retained Redline route".into());
     }
@@ -3668,10 +4126,11 @@ fn resolve_qwen4_route_plan(
     {
         return Err(format!("MTP K={k} (walked K={default_k})"));
     }
-    let native_mtp =
-        crate::admission::qwen4_native_mtp(req.spec, &gpu.arch, req.path, req.pp, 1, ep)?;
-    let receipt = hipfire_arch_qwen4::admit_hfqm_artifact_on(hfq, Some(&gpu.arch))
-        .map_err(|error| error.to_string())?;
+    let native_mtp = crate::admission::qwen4_native_mtp_for_floor(
+        req.spec.mtp,
+        false,
+        hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR,
+    )?;
     if hipfire_arch_qwen4::resolve_trunk_overlay(
         hfq,
         Path::new(req.path),
@@ -3794,7 +4253,7 @@ fn begin_route_kernels(
     // Resolve first: a walk (`HIPFIRE_ROUTE_PLAN=0`) still needs the axes
     // line the resolver logs, then loads lazily with nothing preloaded.
     let resolved = resolve_route_plan(req, gpu);
-    if !hipfire_config::developer_bool("HIPFIRE_ROUTE_PLAN", true) {
+    if !gpu.flags.route_plan {
         eprintln!(
             "  kernels: {LAZY_KERNELS_NOTE} [HIPFIRE_ROUTE_PLAN=0: route walk, nothing preloaded]"
         );
@@ -3810,6 +4269,18 @@ fn begin_route_kernels(
             Some(format!("{family} {} {spec:?}", gpu.arch)),
             None,
         ),
+        Ok((plan, spec, RouteSeal::Unwalked(family, why))) => {
+            eprintln!(
+                "  kernels: {family} {} {spec:?} route left open, outside its walks: {why}",
+                gpu.arch
+            );
+            (
+                plan,
+                Some(spec),
+                Some(format!("{family} {} {spec:?} (unwalked band)", gpu.arch)),
+                None,
+            )
+        }
         Err(reason) if sealed_replay => {
             eprintln!(
                 "  kernels: {LAZY_KERNELS_NOTE} [HIPFIRE_ROUTE_PLAN_SEAL=1: no closed route plan: {reason}]"
@@ -4165,6 +4636,14 @@ pub fn load_admitted_with_gemma4_drafter(
         batch_request,
         ep_ar_wire,
     };
+    // Carrier load-start hook (Inkling-2: the owned decode default's allocation registry; it leaves weight-slab
+    // packing on for the scope opened just below).
+    if let Err(error) = carrier.prepare_load(ctx.gpu) {
+        return Err(match ctx.gpu.abort_route_kernel_load() {
+            Ok(()) => error,
+            Err(e) => format!("{error}; kernel compile cleanup also failed: {e}"),
+        });
+    }
     // Weight uploads of this load are packed into slabs per
     // `HIPFIRE_WEIGHT_SLAB`, else the carrier's default (a no-op when off); the
     // scope closes — sealing every slab — whether or not the carrier succeeds.
@@ -4832,12 +5311,13 @@ pub fn load_model_ep_with_kv_mode(
             kv_mode,
             kv_k: None,
             kv_v: None,
-            qwen_default_q8: crate::admission::qwen_default_q8_enabled(),
+            qwen_default_q8: true,
             kv_adaptive: None,
             deepseek4_heterogeneous: false,
             vmm_runtime_refusal: (!vmm_runtime_available)
                 .then_some("the HIP runtime has no VMM allocation granularity on every rank"),
             free_vram_bytes: None, // EP has no single-card KV capacity envelope.
+            unified_memory: false, // read only by the projection, which needs free_vram_bytes.
         },
     )?;
     let warning = crate::admission::legacy_warning(
@@ -5745,9 +6225,8 @@ fn load_model_tp_qwen35_dense(
         .can_access_peer_all()
         .map_err(|e| format!("dense TP can_access_peer_all: {e:?}"))?;
     if peer {
-        // TP2 whole-token decode graph (exact gfx1201 pair by default, gfx1100
-        // pair with `HIPFIRE_TP_FULL_GRAPH=1`): the runtime admits it and
-        // prepares its signal tape before peer access is enabled.
+        // TP2 whole-token decode graph (per-arch topology default): the runtime
+        // admits it and prepares its signal tape before peer access is enabled.
         let barriers = config.n_layers * 2;
         let whole_token_graph = staging
             .gpus_mut()
@@ -6149,8 +6628,8 @@ fn load_model_tp_qwen35_mesh(
     let placement =
         BandPlacement::uniform(&mesh, 1).map_err(|e| format!("dense TP mesh placement: {e}"))?;
     let max_bytes = (chunk * config.dim * std::mem::size_of::<f32>()).next_multiple_of(16);
-    // TP2 whole-token decode graph (`HIPFIRE_TP_FULL_GRAPH`, on by default for
-    // an exact gfx1100 or gfx1201 pair), as the hand loader: the runtime
+    // TP2 whole-token decode graph (per-arch topology default; exact gfx1100 or
+    // gfx1201 pairs), as the hand loader: the runtime
     // admits it and prepares its signal tape (one barrier per collective, two
     // per layer) and payload exchange before peer access is enabled, which
     // the provisioning's `qualify_peer` does.
@@ -7084,6 +7563,26 @@ mod kho_scratch_warning_tests {
 }
 
 #[cfg(test)]
+mod route_plan_mtp_head_tests {
+    use super::route_plans_mtp_head;
+    use hipfire_config::MtpMode::{Auto, Off, On};
+
+    /// Dense `auto` plans the native-MTP route exactly where `dense_mtp_auto`
+    /// can arm the head; MoE `auto` and other GPUs stay AR; `on`/`off` are
+    /// unconditional.
+    #[test]
+    fn dense_auto_plans_native_mtp_on_the_auto_gpus_only() {
+        assert!(route_plans_mtp_head(Auto, 0, "gfx1201"));
+        assert!(route_plans_mtp_head(Auto, 0, "gfx1100"));
+        assert!(!route_plans_mtp_head(Auto, 0, "gfx1030"));
+        assert!(!route_plans_mtp_head(Auto, 0, "gfx1151"));
+        assert!(!route_plans_mtp_head(Auto, 256, "gfx1201"));
+        assert!(route_plans_mtp_head(On, 256, "gfx1030"));
+        assert!(!route_plans_mtp_head(Off, 0, "gfx1201"));
+    }
+}
+
+#[cfg(test)]
 mod asst_turn_cache_tests {
     use super::AsstTurnCache;
     use hipfire_runtime::prompt_frame::{CachedAssistantBody, CachedAssistantTurn};
@@ -7440,6 +7939,7 @@ mod registry_tests {
         // VisionRoute must be declarative via caps, not just arch_id.
         assert_eq!(super::vision_route(5), super::VisionRoute::QwenVl);
         assert_eq!(super::vision_route(6), super::VisionRoute::QwenVl);
+        assert_eq!(super::vision_route(16), super::VisionRoute::Qwen4Vl);
         assert_eq!(super::vision_route(8), super::VisionRoute::DotsOcr);
         assert_eq!(super::vision_route(11), super::VisionRoute::Lfm2Vl);
         assert_eq!(super::vision_route(0), super::VisionRoute::None);
@@ -7518,6 +8018,24 @@ mod registry_tests {
             if id == 15 {
                 continue;
             }
+            // LFM3 (26) declares QwenJinja only so the engine forwards
+            // `thinking` / `reasoning_effort` / `max_think_tokens` (its vendor
+            // template keys a real `enable_thinking` boolean). That contract
+            // does not imply replay: the template's generation turn computes
+            // `keep_thinking = preserve_thinking or loop.index0 >
+            // last_user_index`, which is false for every HISTORICAL assistant
+            // turn at the default `preserve_thinking=false`, and it then strips
+            // any `</think>` out of `content` and emits an EMPTY
+            // `<think></think>` in its place. Forwarding `reasoning_content`
+            // would therefore change nothing the model sees — the same
+            // situation the doc comment above allows for DeepSeek4 and Gemma4.
+            // Serve reporting the fallback `qwen3` label (which does not
+            // replay) matches the template. If LFM3 ever opts into
+            // `preserve_thinking`, give it its own `arch_label` AND a replay
+            // rule, and delete this exemption.
+            if id == 26 {
+                continue;
+            }
             let label = arch_label(id);
             assert!(
                 arch_replays_history_reasoning(label),
@@ -7563,7 +8081,7 @@ mod registry_tests {
                 .caps()
         };
 
-        // ── Per-carrier declared capabilities (11 architectures) ──
+        // ── Per-carrier declared capabilities (12 architectures) ──
         let text_only = ArchCaps::default();
         assert_eq!(caps_of("qwen2"), text_only);
         assert_eq!(
@@ -7633,16 +8151,26 @@ mod registry_tests {
             ArchCaps {
                 reasoning_contract: ReasoningContract::MuseGlimmer,
                 semantic_contract_version: Some(2),
+                supports_continuous_batch: true,
+                ..text_only
+            }
+        );
+        assert_eq!(
+            caps_of("inkling2"),
+            ArchCaps {
+                reasoning_contract: ReasoningContract::MessageFrames,
+                semantic_contract_version: Some(2),
                 ..text_only
             }
         );
 
-        // ── continuous_batch_route: 5|6 -> Qwen35, 16 -> Qwen4 (11/LFM2 refuses) ──
+        // ── continuous_batch_route: 5|6 -> Qwen35, 14 -> MuseGlimmer, 16 -> Qwen4 (11/LFM2 refuses) ──
         // The Some/None half duplicates caps().supports_continuous_batch; the
         // variant picks between distinct staging bodies in batch_staging.
         for id in 0u32..=22 {
             let want = match id {
                 5 | 6 => Some(ContinuousBatchRoute::Qwen35),
+                14 => Some(ContinuousBatchRoute::MuseGlimmer),
                 16 => Some(ContinuousBatchRoute::Qwen4),
                 _ => None,
             };
@@ -7682,6 +8210,7 @@ mod registry_tests {
             let want = match id {
                 8 => VisionRoute::DotsOcr,
                 5 | 6 => VisionRoute::QwenVl,
+                16 => VisionRoute::Qwen4Vl,
                 11 => VisionRoute::Lfm2Vl,
                 _ => VisionRoute::None,
             };
@@ -7936,6 +8465,50 @@ mod registry_tests {
             }}"#
         );
         hipfire_runtime::tokenizer::Tokenizer::from_hf_json(&json).expect("test tokenizer")
+    }
+
+    /// The effective `auto` mode: a producer's declared floor, or this load's
+    /// own dense admission (arch 5 only). Explicit `on` / `off` never depend on
+    /// either; a decline (`mtp_auto_admitted` false) is AR for every arch-5 load
+    /// and the slots / VMM lane engines keep reading the carrier floor alone.
+    #[test]
+    fn effective_mtp_mode_truth_table_for_the_dense_auto_admission() {
+        let model = |arch_id: u32, mode: &str, admitted: bool| {
+            let mut m = crate::LoadedModel::skeleton(
+                arch_id,
+                test_tokenizer(),
+                8192,
+                8192,
+                String::new(),
+                None,
+                None,
+            );
+            m.mtp_mode = mode.to_string();
+            m.mtp_auto_admitted = admitted;
+            m
+        };
+        // Qwen3.5 dense declares no floor: auto is AR unless the load admitted it.
+        assert!(!model(5, "auto", false).mtp_measured_ar_floor());
+        assert_eq!(model(5, "auto", false).effective_mtp_mode(), "off");
+        assert_eq!(model(5, "auto", true).effective_mtp_mode(), "auto");
+        assert!(model(5, "auto", true).mtp_auto_armed());
+        assert!(
+            !model(5, "auto", true).mtp_measured_ar_floor(),
+            "the floor stays truthful"
+        );
+        for admitted in [false, true] {
+            assert_eq!(model(5, "on", admitted).effective_mtp_mode(), "on");
+            assert_eq!(model(5, "off", admitted).effective_mtp_mode(), "off");
+        }
+        // MoE and the other producers without a floor stay AR; Qwen4's floor is its own.
+        for arch in [6u32, 9, 13] {
+            assert_eq!(
+                model(arch, "auto", false).effective_mtp_mode(),
+                "off",
+                "arch {arch}"
+            );
+        }
+        assert_eq!(model(16, "auto", false).effective_mtp_mode(), "auto");
     }
 
     fn byte_to_gpt2_char_test(b: u8) -> char {

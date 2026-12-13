@@ -51,8 +51,8 @@
 // ---------------------------------------------------------------------------------------
 // Wire formats. ABI-identical entries per partial format: tagged (`ar_hc_write_*`,
 // `ar_hc_write_p32_*`) and dense (`ar_hc_write_d8_*`, `ar_hc_write_p32_d16_*`). The host picks one
-// PER LAUNCH from the row count (HIPFIRE_EP_AR_WIRE_DENSE, default on: dense from 16 rows,
-// tagged below; 0 = tagged always) and gives each wire its own mailbox region, so a slot is
+// PER LAUNCH from the row count (hybrid: dense from 16 rows,
+// tagged below) and gives each wire its own mailbox region, so a slot is
 // only ever written and read under one format. The partial values, the fold order and the HC
 // write are the same code in both; only what travels through the mailbox differs.
 //
@@ -120,13 +120,7 @@ typedef unsigned int arhc_u4 __attribute__((ext_vector_type(4)));
 // when any of its lower 16 bits is set). Written as selects: the hip_bfloat16 if / else-if
 // compiled to divergent branches, ~2000 instructions per granule of the HC apply (measured: the
 // apply was 6.2 of the 9.3 us of a 1-row launch). Proved against hip_bfloat16 over all 2^32
-// inputs on device by `ar_hc_write_oracle` (rounding check). The host prepends
-// `#define ARHC_RND_HIP_BF16` (kill switch `HIPFIRE_EP_AR_FAST_APPLY=0`) to compile the
-// hip_bfloat16 casts instead.
-#ifdef ARHC_RND_HIP_BF16
-__device__ __forceinline__ unsigned arhc_rnd_bits(float v) { return (unsigned)static_cast<hip_bfloat16>(v).data; }
-__device__ __forceinline__ float arhc_rnd(float v) { return static_cast<float>(static_cast<hip_bfloat16>(v)); }
-#else
+// inputs on device by `ar_hc_write_oracle` (rounding check).
 __device__ __forceinline__ unsigned arhc_rnd_bits(float v) {
     const unsigned u = __float_as_uint(v);
     const unsigned rne = u + 0x7FFFu + ((u >> 16) & 1u);
@@ -134,7 +128,6 @@ __device__ __forceinline__ unsigned arhc_rnd_bits(float v) {
     return ((~u & 0x7F800000u) != 0u ? rne : nan) >> 16;
 }
 __device__ __forceinline__ float arhc_rnd(float v) { return __uint_as_float(arhc_rnd_bits(v) << 16); }
-#endif
 __device__ __forceinline__ float arhc_gate(float logit) {
     const float gate_logit = arhc_rnd(logit);
     const float gate_scaled = arhc_rnd(gate_logit / 4.0f);
@@ -773,7 +766,7 @@ __device__ __forceinline__ void arhc_split_entry(
 
 // Entries. Twelve ABI-identical kernels: {bf16, f32} partials x {BF16, F32} streams x
 // {tagged, dense, branch-split tagged} wire.
-//   bf16 partials (`ar_hc_write_*`): tagged 16-byte granule (kill switch HIPFIRE_EP_AR_WIRE_DENSE=0),
+//   bf16 partials (`ar_hc_write_*`): tagged 16-byte granule,
 //     dense `_d8_` 8-byte granule with receiver re-arm, branch-split `_s_`.
 //   f32 partials (`ar_hc_write_p32_*`): tagged two 16-byte records per granule, dense `_d16_` one
 //     16-byte record with receiver re-arm, branch-split `_s_`.

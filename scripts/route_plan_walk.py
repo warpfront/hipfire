@@ -11,7 +11,7 @@ copies, long context), with the developer-only HIPFIRE_MODULE_LOAD_AUDIT log.
 route plan (crates/rdna-compute/src/route_plans/). Never used by product loading.
 
 usage: route_plan_walk.py --run DIR --daemon BIN --model M --route ar|mtp
-                          [--prompt-dir DIR] [--max-seq N] [--env K=V ...]
+                          [--prompt-dir DIR] [--max-seq N [--auto-max-seq]] [--env K=V ...]
                           [--profile full|xtx-fn-bounded|xtx-fn-product] [--load-param K=JSON ...]
 The environment (device selection, HIPFIRE_PLE_FORMAT, ...) is inherited; the
 run gets its own HOME/HIPFIRE_HOME, lock dir and an empty kernel cache (`--env
@@ -204,7 +204,8 @@ def walk_plan(route, prompt_dir, max_seq):
                      "_fit": {"lo": FIT_LO, "hi": FIT_HI, "head": "Summarize this ledger.\n\n"}})
     if route == "ar":
         for rows in prefill_rows():
-            if rows < max_seq:
+            # The daemon keeps 32 rows of headroom past a bench prefill.
+            if rows + 32 <= max_seq:
                 plan.append({"type": "bench_prefill", "tokens": rows})
         for ctx in (1, 2, 127, 128, 1000, 2047, 2048, 4095, 4096, 8192, 9000, 16400, 33000, 65536, 120000,
                     125000, 131000):
@@ -221,7 +222,11 @@ def walk_plan(route, prompt_dir, max_seq):
             text = " ".join((words * (n // len(words) + 1))[:n])
             plan.append({"type": "generate", "prompt": text, "max_tokens": 12, "temperature": 0.8,
                          "top_k": 40, "seed": n, "_words": n})
-    return plan
+    # A walk at a short context (a placement chosen by the context ceiling, e.g. gfx1100's tile32 Q8 decode
+    # attention at max_seq <= 8192) keeps only the generates whose prompt and decode fit it: a conservative
+    # 1.5 tokens per word plus the chat template (FILLER measures ~1.25, the code prompts ~1.4).
+    return [p for p in plan
+            if "prompt" not in p or int(1.5 * len(p["prompt"].split())) + 32 + p["max_tokens"] < max_seq]
 
 
 def main():
@@ -233,6 +238,10 @@ def main():
     ap.add_argument("--prompt-dir", default=str(pathlib.Path(__file__).resolve().parent.parent
                                                 / "benchmarks" / "prompts"))
     ap.add_argument("--max-seq", type=int, default=40960)
+    ap.add_argument("--auto-max-seq", action="store_true",
+                    help="walk the default load: omit max_seq from the load request, so the loader sizes the context "
+                         "itself (its plan resolves at the model's trained context); --max-seq then only sizes the "
+                         "walk's long prompts and bench contexts and should be the context the card admits")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--profile", choices=["full", "xtx-fn-bounded", "xtx-fn-product"], default="full",
                     help="full: the ~640-request walk of the gfx1201 plans; xtx-fn-bounded: the gfx1100 "
@@ -246,6 +255,10 @@ def main():
     ap.add_argument("--sealed", action="store_true",
                     help="validate a checked-in plan: keep route plans on, so any kernel the sealed "
                          "route did not plan fails its request")
+    ap.add_argument("--slice", metavar="START:END",
+                    help="walk only requests START..END-1 of the plan (Python slice; ids keep the full plan's "
+                         "index), so a long walk splits across fabric jobs; route_plan_build.py unions the "
+                         "chunks given as repeated --walk / --sealed-replay. A chunk may not start on a session resume")
     a = ap.parse_args()
 
     run = pathlib.Path(a.run)
@@ -255,6 +268,13 @@ def main():
     plan = (bounded_plan(pathlib.Path(a.prompt_dir)) if a.profile == "xtx-fn-bounded"
             else product_plan(pathlib.Path(a.prompt_dir)) if a.profile == "xtx-fn-product"
             else walk_plan(a.route, pathlib.Path(a.prompt_dir), a.max_seq))
+    first = 0
+    if a.slice:
+        start, end = (int(x) if x else None for x in a.slice.split(":"))
+        first = range(len(plan))[slice(start, end)].start
+        plan = plan[start:end]
+        if not plan or "chain_user" in plan[0]:
+            raise SystemExit(f"--slice {a.slice}: empty, or starts on a session resume")
     env = os.environ.copy()
     env.update(HOME=str(run / "home"), HIPFIRE_HOME=str(run / "home" / ".hipfire"),
                HIPFIRE_LOCK_DIR=str(run / "lockdir"), HIPFIRE_KERNEL_CACHE=str(run / "kcache"),
@@ -274,6 +294,8 @@ def main():
         env[k] = v
     load = {"type": "load", "model": a.model,
             "params": {"max_seq": a.max_seq, "mtp_mode": "on" if a.route == "mtp" else "off"}}
+    if a.auto_max_seq:
+        del load["params"]["max_seq"]
     for kv in a.load_param:
         k, v = kv.split("=", 1)
         load["params"][k] = json.loads(v)
@@ -281,7 +303,7 @@ def main():
     (run / "command.json").write_text(json.dumps({
         "daemon": str(daemon), "daemon_sha256": hashlib.sha256(daemon.read_bytes()).hexdigest(),
         "route": a.route, "env": {k: v for k, v in env.items() if k.startswith(("HIP", "ROCR")) or k == "HOME"},
-        "load": load, "requests": len(plan)}, indent=1))
+        "load": load, "requests": len(plan), "slice": a.slice}, indent=1))
     (run / "plan.json").write_text(json.dumps(plan, indent=1))
 
     err = (run / "stderr.log").open("w")
@@ -368,7 +390,7 @@ def main():
     print(json.dumps({"load": obj.get("type"), "s": round(dt, 2)}), flush=True)
     if obj.get("type") == "loaded":
         history = []
-        for i, msg in enumerate(plan):
+        for i, msg in enumerate(plan, first):
             fit = msg.get("_fit")
             msg = {k: v for k, v in msg.items() if not k.startswith("_")}
             if fit is not None:

@@ -9,6 +9,8 @@
 //   gated_delta_step_gate_norm128_q8_lanes  = gated_delta_step_gate_norm128_q8
 //     without the optional rotation (grid [value_heads, 1, lanes], block 128;
 //     lane = blockIdx.z)
+//   gated_delta_step_gate_norm128_f32_lanes = gated_delta_step_gate_norm128_gfx1151
+//     (F32 state) without the optional rotation, same grid and block
 // Appended to tensor_ops.hip (same helpers, same compile flags). Lanes share
 // the weights and never share a state, so their blocks are independent.
 #define GDN_LANES_MAX 8
@@ -76,8 +78,26 @@ extern "C" __global__ void gated_delta_step_gate_norm128_q8_lanes(
         key_dim, value_dim, query_scale, nullptr, nullptr, nullptr, nullptr, lanes.frame[l]);
 }
 
+// The F32-state twin: `lanes.state[l]` is the lane's F32 state slot, `frame` is unused
+// (the singleton F32 launch passes 0).
+extern "C" __global__ void gated_delta_step_gate_norm128_f32_lanes(
+    const __hip_bfloat16* norm,
+    int key_heads,
+    int value_heads,
+    int key_dim,
+    int value_dim,
+    float query_scale,
+    int qk,
+    GdnStepLanes lanes) {
+    const int l = (int)blockIdx.z;
+    const float* qkv = lanes.qkv[l];
+    gated_delta_step_gate_norm128_body<false>(qkv, qkv + qk, qkv + 2 * qk, lanes.gate[l],
+        lanes.beta[l], lanes.state[l], lanes.z[l], norm, lanes.output[l], key_heads, value_heads,
+        key_dim, value_dim, query_scale, nullptr, nullptr, nullptr, nullptr, 0u);
+}
+
 // ---------------------------------------------------------------------------
-// HIPFIRE_QWEN4_GDN_LANES_FUSE (default off): the Core of up to 8 lanes in ONE
+// Fused lanes Core: the Core of up to 8 lanes in ONE
 // launch. gated_delta_conv_params_bf16_f32_lanes is the prologue of the step
 // block, and the output projection's mq_rotate_x is the epilogue (the head-pair
 // arrival-counter rotation of gated_delta_step_gate_norm128_body, one counter

@@ -1,0 +1,3 @@
+### Changes: pins for the Q8 owned decode program of the exact gfx1201
+
+- **Added: the 16 distinct mixed-trace profile digests of the exact-gfx1201 Q8 owned decode program (split and fused route row) to the approved list, one set per KV cap class (`owned_cap_class`: caps up to 8192, caps above it), each captured from device-prepared programs on an exact gfx1201.** They replace the per-cap pins of caps 8200 and 32768, which the build no longer produces. They are compiled into product builds (`crates/railgun/receipts/g4/gfx1201/b3-mixed-profiles.txt` is the digest list the product list is tested against); the lab fixture and chain profiles stay lab-only, and a program that is not in the list still refuses.

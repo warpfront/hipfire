@@ -434,7 +434,7 @@ pub(crate) enum LaneTileRoute {
     /// The trunk shard's partial chunk route (`ep_trunk_partial_chunk`): this rank's compact
     /// table, non-owned experts run on the zero dummy, the all-reduce completes the FFN.
     Partial,
-    /// [`Self::Partial`] with the partial tile mask (`HIPFIRE_QWEN4_EP_TRUNK_SHARD_PMASK`): the
+    /// [`Self::Partial`] with the partial tile mask: the
     /// non-owned tiles are masked out of the grouped launches, so the rank computes only its
     /// owned experts.
     PartialMask,
@@ -2462,7 +2462,12 @@ mod tests {
         // The S2 redirect keeps non-owned entries and rewrites owned ones to the stage donor.
         let entries: Vec<usize> = borrowed.iter().map(|e| e.gate_up_ptr).collect();
         let donor = 0x50_0000_0000;
-        let redirected = redirect_owned_entries(placement, donor, 1_740_800, &entries);
+        let slots: Vec<Option<usize>> = (0..entries.len())
+            .map(|expert| placement.owns(expert).then(|| expert / placement.ranks))
+            .collect();
+        let capacity = placement.local_count(entries.len());
+        let redirected =
+            redirect_owned_entries(&slots, capacity, donor, 1_740_800, &entries).unwrap();
         for (expert, chunk) in redirected.chunks_exact(8).enumerate() {
             let pointer = usize::from_ne_bytes(chunk.try_into().unwrap());
             if placement.owns(expert) {

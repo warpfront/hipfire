@@ -33,6 +33,36 @@ pub trait CheckpointBlob {
     fn bytes_len(&self) -> u64;
 }
 
+/// Bytes of checkpoint blobs to release before a device map of `need` bytes.
+///
+/// `free` is one `device_mem_info` reading. The driver frees buffers
+/// asynchronously, so a reading taken just after a free still reports the
+/// old value; callers therefore account each freed blob arithmetically
+/// instead of re-querying. `sizes` must follow eviction order (unprotected
+/// first, then soft-protected — see [`CheckpointPool::drain_candidates`]).
+/// Returns 0 when no drain is needed, otherwise the smallest prefix of
+/// `sizes` covering `need + reserve`, or every size when none can cover it.
+pub fn checkpoint_drain_bytes(
+    free: u64,
+    need: u64,
+    reserve: u64,
+    sizes: impl IntoIterator<Item = u64>,
+) -> u64 {
+    let mut missing = need.saturating_add(reserve).saturating_sub(free);
+    if missing == 0 {
+        return 0;
+    }
+    let mut target = 0u64;
+    for size in sizes {
+        target = target.saturating_add(size);
+        missing = missing.saturating_sub(size);
+        if missing == 0 {
+            break;
+        }
+    }
+    target
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // Pool entry
 // ───────────────────────────────────────────────────────────────────────────
@@ -76,6 +106,25 @@ pub fn prefix_fingerprint_chain(head: &[u32], tail: &[u32]) -> u64 {
     }
     let d = h.finalize();
     u64::from_le_bytes(d[..8].try_into().expect("sha256 >= 8 bytes"))
+}
+
+/// [`prefix_fingerprint`] of `tokens[..p]` for each ascending `p` of
+/// `positions`, in one pass over `tokens`.
+pub fn prefix_fingerprints(tokens: &[u32], positions: &[usize]) -> Vec<u64> {
+    use sha2::{Digest as Sha256Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut at = 0;
+    positions
+        .iter()
+        .map(|&p| {
+            for &t in &tokens[at..p] {
+                h.update(t.to_le_bytes());
+            }
+            at = p;
+            let d = h.clone().finalize();
+            u64::from_le_bytes(d[..8].try_into().expect("sha256 >= 8 bytes"))
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -136,6 +185,16 @@ impl<B: CheckpointBlob> CheckpointPool<B> {
     /// Current total bytes across all entries.
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// Whether any currently resident entry in the pool carries `id`.
+    ///
+    /// Used by [`crate::prefix_index::PrefixIndex::protection_for_live`] so a
+    /// checkpoint evicted from the pool under device or ceiling pressure does
+    /// not remain the sole soft-protected candidate on a radix path and shadow
+    /// an earlier live fallback checkpoint.
+    pub fn contains_id(&self, id: CheckpointId) -> bool {
+        !id.is_none() && self.entries.values().any(|e| e.id == id)
     }
 
     /// Number of entries currently in the pool.
@@ -205,10 +264,24 @@ impl<B: CheckpointBlob> CheckpointPool<B> {
         fp: u64,
         blob: B,
     ) -> (CheckpointId, Vec<B>) {
+        self.insert_excluding(domain, p, fp, blob, &HashSet::new())
+    }
+
+    /// [`Self::insert`] preferring to evict unpinned entries whose
+    /// [`CheckpointId`] is not in `excluded` before touching soft-protected
+    /// entries when reclaiming to stay under `max_bytes`.
+    pub fn insert_excluding(
+        &mut self,
+        domain: CacheDomain,
+        p: u64,
+        fp: u64,
+        blob: B,
+        excluded: &HashSet<CheckpointId>,
+    ) -> (CheckpointId, Vec<B>) {
         if !Self::is_aligned(p) {
             return (CheckpointId::NONE, vec![blob]);
         }
-        self.insert_unaligned(domain, p, fp, blob)
+        self.insert_unaligned_excluding(domain, p, fp, blob, excluded)
     }
 
     /// [`Self::insert`] without the page-alignment requirement, for owners
@@ -220,6 +293,19 @@ impl<B: CheckpointBlob> CheckpointPool<B> {
         p: u64,
         fp: u64,
         blob: B,
+    ) -> (CheckpointId, Vec<B>) {
+        self.insert_unaligned_excluding(domain, p, fp, blob, &HashSet::new())
+    }
+
+    /// [`Self::insert_unaligned`] preferring to evict unpinned entries whose
+    /// [`CheckpointId`] is not in `excluded` before soft-protected entries.
+    pub fn insert_unaligned_excluding(
+        &mut self,
+        domain: CacheDomain,
+        p: u64,
+        fp: u64,
+        blob: B,
+        excluded: &HashSet<CheckpointId>,
     ) -> (CheckpointId, Vec<B>) {
         let mut displaced: Vec<B> = Vec::new();
 
@@ -239,9 +325,13 @@ impl<B: CheckpointBlob> CheckpointPool<B> {
         // Clear any prior eviction record for this key.
         self.evicted.remove(&key);
 
-        // Evict oldest unpinned until we can afford the new blob.
-        while self.total_bytes + bytes > self.max_bytes {
-            match self.find_oldest_unpinned_key() {
+        // Evict oldest unpinned until we can afford the new blob, taking
+        // unprotected entries before soft-protected ones.
+        while self.total_bytes.saturating_add(bytes) > self.max_bytes {
+            let next_victim = self
+                .find_oldest_unpinned_key_excluding(excluded)
+                .or_else(|| self.find_oldest_unpinned_key());
+            match next_victim {
                 Some(evict_key) => {
                     if let Some(blob) = self.evict_internal(evict_key) {
                         displaced.push(blob);
@@ -286,6 +376,19 @@ impl<B: CheckpointBlob> CheckpointPool<B> {
             .map(|(k, _)| k.clone())
     }
 
+    /// Find the oldest unpinned entry whose checkpoint id is not in
+    /// `excluded` (live-session protection).
+    fn find_oldest_unpinned_key_excluding(
+        &self,
+        excluded: &HashSet<CheckpointId>,
+    ) -> Option<CheckpointKey> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| e.pins == 0 && !excluded.contains(&e.id))
+            .min_by_key(|(_, e)| e.lru_stamp)
+            .map(|(k, _)| k.clone())
+    }
+
     /// Remove an entry by key, accounting bytes and recording eviction.
     /// Returns the removed blob for the caller to free on the GPU — never
     /// dropped here (see [`Self::insert`] for the no-`Drop` rationale).
@@ -303,6 +406,43 @@ impl<B: CheckpointBlob> CheckpointPool<B> {
         let key = self.find_oldest_unpinned_key()?;
         let blob = self.evict_internal(key.clone())?;
         Some((key, blob))
+    }
+
+    /// Evict the oldest unpinned entry whose checkpoint id is not protected
+    /// by a live session, returning its key and blob for the caller to free.
+    /// The idle reclaim uses this before it considers any protected blob.
+    pub fn pop_lru_excluding(
+        &mut self,
+        excluded: &HashSet<CheckpointId>,
+    ) -> Option<(CheckpointKey, B)> {
+        let key = self.find_oldest_unpinned_key_excluding(excluded)?;
+        let blob = self.evict_internal(key.clone())?;
+        Some((key, blob))
+    }
+
+    /// Sizes of unpinned blobs in drain order: `(unprotected, protected)`,
+    /// each oldest first. Mirrors the two-pass `pop_lru_excluding` then
+    /// `pop_lru` sequence used when a VMM map needs device room, so the
+    /// caller can size the drain from one memory reading and one snapshot.
+    /// Hard pins are never candidates: `plan_resume` pins a checkpoint
+    /// between planning and restore.
+    pub fn drain_candidates(&self, protected: &HashSet<CheckpointId>) -> (Vec<u64>, Vec<u64>) {
+        let mut entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.pins == 0)
+            .map(|(_, e)| (e.lru_stamp, protected.contains(&e.id), e.blob.bytes_len()))
+            .collect();
+        entries.sort_unstable_by_key(|&(stamp, _, _)| stamp);
+        let (mut unprotected, mut soft) = (Vec::new(), Vec::new());
+        for (_, is_protected, bytes) in entries {
+            if is_protected {
+                soft.push(bytes);
+            } else {
+                unprotected.push(bytes);
+            }
+        }
+        (unprotected, soft)
     }
 
     /// Explicitly evict the checkpoint at `(domain, p, fp)`.
@@ -1421,5 +1561,129 @@ mod tests {
         assert!(pool.contains(&d, 128, 128));
         assert!(pool.pop_lru().is_none(), "only a pinned entry remains");
         assert_eq!(pool.total_bytes(), 100);
+    }
+
+    #[test]
+    fn pop_lru_excluding_skips_live_session_checkpoints() {
+        let mut pool = CheckpointPool::<HostBlob>::new(1 << 20);
+        let d = test_domain("pop-exclude");
+        let (id128, _) = pool.insert(d.clone(), 128, fp(128), HostBlob { bytes: 1 });
+        let (id256, _) = pool.insert(d.clone(), 256, fp(256), HostBlob { bytes: 1 });
+
+        let mut excluded = HashSet::new();
+        excluded.insert(id128);
+        let (key, blob) = pool
+            .pop_lru_excluding(&excluded)
+            .expect("the unprotected entry is reclaimable");
+        assert_eq!(key.1, 256);
+        assert_eq!(blob.bytes, 1);
+        assert!(
+            pool.peek(&d, 128, fp(128)).is_some(),
+            "live checkpoint kept"
+        );
+
+        // With every remaining id protected the idle pass refuses; real
+        // pressure still has `pop_lru`.
+        let mut all = HashSet::new();
+        all.insert(id128);
+        all.insert(id256);
+        assert!(pool.pop_lru_excluding(&all).is_none());
+        assert!(pool.pop_lru().is_some());
+    }
+
+    #[test]
+    fn checkpoint_drain_bytes_uses_one_reading_and_the_smallest_sufficient_prefix() {
+        // Enough device memory for map + reserve: no drain, no query loop.
+        assert_eq!(checkpoint_drain_bytes(1200, 100, 100, [4096]), 0);
+        // One reading (300 free) sets a 300-byte shortfall; two small blobs
+        // cover it and the large one is left resident.
+        assert_eq!(checkpoint_drain_bytes(300, 100, 500, [64, 256, 4096]), 320);
+        // Nothing covers the shortfall: drain everything available.
+        assert_eq!(checkpoint_drain_bytes(0, 100, 500, [64, 256]), 320);
+        // No candidates at all: report zero rather than looping forever.
+        assert_eq!(checkpoint_drain_bytes(0, 100, 500, []), 0);
+        // Saturating arithmetic at the extremes.
+        assert_eq!(
+            checkpoint_drain_bytes(0, u64::MAX, 512, [u64::MAX]),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn drain_candidates_orders_unprotected_before_soft_protected() {
+        let mut pool = CheckpointPool::<HostBlob>::new(1 << 20);
+        let d = test_domain("drain-order");
+        pool.insert(d.clone(), 128, fp(128), HostBlob { bytes: 11 });
+        let (middle, _) = pool.insert(d.clone(), 256, fp(256), HostBlob { bytes: 22 });
+        pool.insert(d.clone(), 384, fp(384), HostBlob { bytes: 33 });
+        let mut protected = HashSet::new();
+        protected.insert(middle);
+        assert_eq!(
+            pool.drain_candidates(&protected),
+            (vec![11, 33], vec![22]),
+            "an older protected blob does not jump ahead of unprotected ones"
+        );
+        assert!(pool.pin(&d, 128, fp(128)));
+        assert_eq!(
+            pool.drain_candidates(&protected),
+            (vec![33], vec![22]),
+            "a hard pin is never a candidate"
+        );
+        // The two-pass pops consume exactly that order.
+        assert_eq!(pool.pop_lru_excluding(&protected).unwrap().1.bytes, 33);
+        assert_eq!(pool.pop_lru().unwrap().1.bytes, 22);
+        assert!(
+            pool.contains(&d, 128, fp(128)),
+            "the pinned entry survives both passes"
+        );
+    }
+
+    #[test]
+    fn contains_id_tracks_live_entries_and_clears_on_eviction() {
+        let mut pool = CheckpointPool::<HostBlob>::new(1 << 20);
+        let d = test_domain("contains-id");
+        assert!(!pool.contains_id(CheckpointId::NONE));
+        assert!(!pool.contains_id(CheckpointId(999)));
+
+        let (id128, _) = pool.insert(d.clone(), 128, fp(128), HostBlob { bytes: 10 });
+        let (id256, _) = pool.insert(d.clone(), 256, fp(256), HostBlob { bytes: 10 });
+        assert!(pool.contains_id(id128));
+        assert!(pool.contains_id(id256));
+
+        let mut keep = HashSet::new();
+        keep.insert(id256);
+        let (evicted_key, _) = pool.pop_lru_excluding(&keep).unwrap();
+        assert_eq!(evicted_key.1, 128);
+        assert!(!pool.contains_id(id128));
+        assert!(pool.contains_id(id256));
+    }
+
+    #[test]
+    fn insert_excluding_evicts_unprotected_before_soft_protected_at_ceiling() {
+        let mut pool = CheckpointPool::<HostBlob>::new(200);
+        let d = test_domain("insert-exclude");
+        let (id128, _) = pool.insert(d.clone(), 128, fp(128), HostBlob { bytes: 100 });
+        let (id256, _) = pool.insert(d.clone(), 256, fp(256), HostBlob { bytes: 100 });
+
+        // `id128` is older than `id256` but soft-protected: ceiling eviction
+        // for `384` must displace `id256` and preserve `id128`.
+        let mut excluded = HashSet::new();
+        excluded.insert(id128);
+        let (id384, displaced) =
+            pool.insert_excluding(d.clone(), 384, fp(384), HostBlob { bytes: 100 }, &excluded);
+        assert_eq!(displaced.len(), 1);
+        assert!(pool.contains_id(id128));
+        assert!(!pool.contains_id(id256));
+        assert!(pool.contains_id(id384));
+
+        // When every remaining entry is soft-protected, real ceiling pressure
+        // still evicts the oldest soft-protected entry (`id128`).
+        excluded.insert(id384);
+        let (id512, displaced2) =
+            pool.insert_excluding(d.clone(), 512, fp(512), HostBlob { bytes: 100 }, &excluded);
+        assert_eq!(displaced2.len(), 1);
+        assert!(!pool.contains_id(id128));
+        assert!(pool.contains_id(id384));
+        assert!(pool.contains_id(id512));
     }
 }

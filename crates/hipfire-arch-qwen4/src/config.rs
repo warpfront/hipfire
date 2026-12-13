@@ -38,9 +38,33 @@ pub const FLASH_NEXT_AR_ONLY_PROFILE_ID: &str = "qwen3.8-flash-next-ar";
 /// Stable profile id of the stock-FP8 Flash-Next profile WITH its MTP head sidecar
 /// ([`Qwen4Profile::FlashNextStockMtp`]).
 pub const FLASH_NEXT_STOCK_MTP_PROFILE_ID: &str = "qwen3.8-flash-next-fp8-mtp";
-/// Stable profile id of the head-dropped packed Flash-Next profile
-/// ([`Qwen4Profile::FlashNextHeadless`]).
-pub const FLASH_NEXT_HEADLESS_PROFILE_ID: &str = "qwen3.8-flash-next-headless";
+/// Stable source model type used by the outer Qwen4-MoE (Qwen4-35B-A3B)
+/// conditional config.
+pub const MOE_MODEL_TYPE: &str = "qwen4_moe";
+/// Stable source model type used by the Qwen4-MoE text config.
+pub const MOE_TEXT_MODEL_TYPE: &str = "qwen4_moe_text";
+/// The only architecture entry admitted for the Qwen4-MoE family.
+pub const MOE_ARCHITECTURE_NAME: &str = "Qwen4MoeForConditionalGeneration";
+/// Stable profile id of the Qwen4-35B-A3B checkpoint ([`Qwen4Profile::Moe35bA3b`]).
+pub const QWEN4_35B_A3B_PROFILE_ID: &str = "qwen4-35b-a3b";
+/// The GPU architectures the Qwen4-35B-A3B native MTP head's measured AR floor
+/// ([`Qwen4Profile::mtp_measured_ar_floor`]) was measured on: greedy decode with the head
+/// on against the same load with it off, over the serve battery and the coding chain
+/// (gfx1201: 107 / 100 against 72 / 69 tok/s; gfx1151: 50 / 46 against 37 / 34 tok/s;
+/// gfx1100 at the fully resident 32K serve load: 75 / 68 against 68 / 58 tok/s, ahead on
+/// nine of ten turns).  Another architecture declares no floor for the model until the
+/// same A/B is measured there.
+pub const QWEN4_35B_MTP_FLOOR_ARCHS: &[&str] = &["gfx1201", "gfx1151", "gfx1100"];
+/// The Qwen4-35B-A3B layers whose routed-expert prefill runs the A4 (int4 activation)
+/// numerics on gfx1201 ([`Qwen4Profile::moe_iu4_layers`]); the rest run A8.  A4 is faster
+/// but costs quality on two routes.  On the prompt route every A4 layer adds about the same
+/// error.  On the decode route a decoded token reads the prompt only through the K/V and
+/// GDN state of the layers after an A4 layer, so late layers are nearly free there and early
+/// layers carry the cost.  Layers 18-39 are the largest late-layer set that keeps both routes
+/// inside budget: decode-route KLD within +0.002 of all-A8 and prompt-route KLD under the
+/// cumulative cap (layers 15-39 go over the prompt-route cap).
+pub const QWEN4_35B_IU4_LAYERS_GFX1201: rdna_compute::LayerSet =
+    rdna_compute::LayerSet::from_ranges(&[(18, 39)]);
 /// Top-level JSON key of the explicit developer-profile marker.
 pub const PROFILE_KEY: &str = "hipfire_profile";
 /// Spelling current Transformers normalizes `full_attention` to.  It is an
@@ -263,16 +287,11 @@ pub enum Qwen4Profile {
     /// admission derives it through [`Qwen4Config::into_stock_mtp`] only when a sidecar
     /// bound.  Headed, not packed, bound to the stock-FP8 numerical pins.
     FlashNextStockMtp,
-    /// The pinned PACKED Flash-Next trunk loaded without its native MTP head
-    /// (the TP trunk shard runs AR-only, `HIPFIRE_QWEN4_EP_TRUNK_SHARD`).  Unlike
-    /// [`Self::FlashNextArOnly`] it is NOT the stock-FP8 recipe: the artifact is the
-    /// shipped packed `mq4-xts` one (its `mtp.*` tensors stay in the file, unread), the
-    /// recipe is [`crate::weights::Qwen4TierRecipe::FlashNextPacked`], and the
-    /// stock-FP8 numerical pins (F32 GDN state, BF16 trunk) do not apply.  Never parsed
-    /// from a config: artifact admission derives it through
-    /// [`Qwen4Config::into_headless`] when
-    /// [`crate::weights::trunk_shard::trunk_shard_drops_mtp_head`] holds.
-    FlashNextHeadless,
+    /// The Qwen4-35B-A3B checkpoint (`qwen4_moe`) on the production packed recipe, WITH
+    /// its native MTP head.  Selected by the checkpoint's model type (never inferred from
+    /// geometry).  Unlike [`Self::FlashNext`] its geometry (layers, widths, heads, experts,
+    /// PLE rows) is read from the checkpoint config and validated structurally, not pinned.
+    Moe35bA3b,
     /// Developer-only synthetic geometry with pinned HC/GDN/QSA equations.
     Synthetic(Qwen4SyntheticProfile),
 }
@@ -283,7 +302,7 @@ impl Qwen4Profile {
             Self::FlashNext => FLASH_NEXT_PROFILE_ID,
             Self::FlashNextArOnly => FLASH_NEXT_AR_ONLY_PROFILE_ID,
             Self::FlashNextStockMtp => FLASH_NEXT_STOCK_MTP_PROFILE_ID,
-            Self::FlashNextHeadless => FLASH_NEXT_HEADLESS_PROFILE_ID,
+            Self::Moe35bA3b => QWEN4_35B_A3B_PROFILE_ID,
             Self::Synthetic(profile) => &profile.id,
         }
     }
@@ -292,16 +311,79 @@ impl Qwen4Profile {
     pub const fn is_flash_next(&self) -> bool {
         matches!(
             self,
-            Self::FlashNext
-                | Self::FlashNextArOnly
-                | Self::FlashNextStockMtp
-                | Self::FlashNextHeadless
+            Self::FlashNext | Self::FlashNextArOnly | Self::FlashNextStockMtp
         )
     }
 
+    /// The Qwen4-35B-A3B profile ([`Self::Moe35bA3b`]).
+    pub const fn is_moe_35b(&self) -> bool {
+        matches!(self, Self::Moe35bA3b)
+    }
+
+    /// The DFlash2 target feature of this checkpoint's drafter. `true`: the
+    /// hyper-connection mixed read of the layer after each target layer (the
+    /// input the attention of layer `L + 1` consumes), the feature RadixArk's
+    /// Qwen4-35B-A3B drafter was trained on. `false`: the target layer's
+    /// output averaged over its streams (incoai's Flash-Next drafter).
+    pub const fn dflash2_mixed_read(&self) -> bool {
+        matches!(self, Self::Moe35bA3b)
+    }
+
+    /// Whether this profile declares a measured autoregressive floor for native MTP on
+    /// `gpu_arch`: the per-model refinement of the producer-wide
+    /// [`crate::MTP_MEASURED_AR_FLOOR`] that `speculation.mtp = auto` consults once the
+    /// profile is known (`hipfire_config::mtp_mode_admits`).  Flash-Next and the
+    /// developer profiles keep the producer declaration on every GPU.  The
+    /// Qwen4-35B-A3B declaration is its own measurement and covers only the GPUs it was
+    /// measured on ([`QWEN4_35B_MTP_FLOOR_ARCHS`]); every other GPU keeps `auto` on plain
+    /// AR for it until measured there (an explicit `on` still attaches the head).
+    pub fn mtp_measured_ar_floor(&self, gpu_arch: &str) -> bool {
+        match self {
+            Self::Moe35bA3b => QWEN4_35B_MTP_FLOOR_ARCHS.contains(&gpu_arch),
+            Self::FlashNext
+            | Self::FlashNextArOnly
+            | Self::FlashNextStockMtp
+            | Self::Synthetic(_) => crate::MTP_MEASURED_AR_FLOOR,
+        }
+    }
+
+    /// The layers whose routed-expert prefill takes the A4 (int4-activation) numerics on
+    /// the GPU of `caps` (the generic MoE route; every other layer runs the A8 numerics on gfx1201).
+    /// Only the Qwen4-35B-A3B profile on gfx1201 declares a set
+    /// ([`QWEN4_35B_IU4_LAYERS_GFX1201`]); every other profile and GPU is empty.  An explicit
+    /// `developer.moe_sym_iu4` outranks it (`true`: every layer A4, `false`: none).
+    pub fn moe_iu4_layers(
+        &self,
+        caps: &rdna_compute::arch_caps::ArchCaps,
+    ) -> rdna_compute::LayerSet {
+        match self {
+            Self::Moe35bA3b if caps.is_gfx1201() => QWEN4_35B_IU4_LAYERS_GFX1201,
+            _ => rdna_compute::LayerSet::EMPTY,
+        }
+    }
+
+    /// A pinned production profile: any non-synthetic profile, Flash-Next or
+    /// Qwen4-35B-A3B.  Structural loader/admission rules (PLE rows, artifact
+    /// inventory, tokenizer/EOS) key on this; kernel-route selection keys on
+    /// [`Self::is_flash_next`] until a kernel route exists for the geometry.
+    pub const fn is_pinned_production(&self) -> bool {
+        !self.is_synthetic()
+    }
+
+    /// The model family (outer/text model type and architecture entry) the profile
+    /// belongs to.  A synthetic developer profile uses the Flash-Next family.
+    pub const fn family(&self) -> Qwen4Family {
+        match self {
+            Self::Moe35bA3b => Qwen4Family::Moe,
+            Self::FlashNext
+            | Self::FlashNextArOnly
+            | Self::FlashNextStockMtp
+            | Self::Synthetic(_) => Qwen4Family::FlashNext,
+        }
+    }
+
     /// The stock-FP8 Flash-Next profile ([`Self::FlashNextArOnly`]): head-free AND bound
-    /// to the stock-FP8 recipe's numerical pins (F32 GDN state, BF16 trunk). The head-free
-    /// predicate that does not imply the recipe is [`Self::is_headless`].
+    /// to the stock-FP8 recipe's numerical pins (F32 GDN state, BF16 trunk).
     pub const fn is_ar_only(&self) -> bool {
         matches!(self, Self::FlashNextArOnly)
     }
@@ -312,16 +394,17 @@ impl Qwen4Profile {
         matches!(self, Self::FlashNextArOnly | Self::FlashNextStockMtp)
     }
 
-    /// Flash-Next geometry admitted without the native MTP head, under either recipe
-    /// ([`Self::FlashNextArOnly`] stock FP8, [`Self::FlashNextHeadless`] packed).
-    pub const fn is_headless(&self) -> bool {
-        matches!(self, Self::FlashNextArOnly | Self::FlashNextHeadless)
+    /// The packed (non-stock) headed Flash-Next trunk: the checkpoint profile, whose forward
+    /// takes the Flash-Next packed-kernel routes.
+    pub const fn is_packed_flash_next(&self) -> bool {
+        matches!(self, Self::FlashNext)
     }
 
-    /// The packed (non-stock) Flash-Next trunk, with or without its head: the profiles
-    /// whose forward takes the Flash-Next packed-kernel routes.
-    pub const fn is_packed_flash_next(&self) -> bool {
-        matches!(self, Self::FlashNext | Self::FlashNextHeadless)
+    /// A headed packed (non-stock) production trunk: the Flash-Next checkpoint profile or
+    /// Qwen4-35B-A3B, whose manifest is the MQ4-XTS packed recipe
+    /// ([`crate::weights::Qwen4TierRecipe::FlashNextPacked`]).
+    pub const fn is_packed_production(&self) -> bool {
+        matches!(self, Self::FlashNext | Self::Moe35bA3b)
     }
 
     pub const fn is_synthetic(&self) -> bool {
@@ -335,11 +418,55 @@ impl Qwen4Profile {
 
     pub const fn equation_source(&self) -> Qwen4EquationSource {
         match self {
-            Self::FlashNext
-            | Self::FlashNextArOnly
-            | Self::FlashNextStockMtp
-            | Self::FlashNextHeadless => Qwen4EquationSource::PinnedUpstream,
+            Self::FlashNext | Self::FlashNextArOnly | Self::FlashNextStockMtp | Self::Moe35bA3b => {
+                Qwen4EquationSource::PinnedUpstream
+            }
             Self::Synthetic(profile) => profile.equation_source,
+        }
+    }
+}
+
+/// Source model family of a Qwen4 checkpoint: the pair of model types and the one
+/// architecture entry its config carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Qwen4Family {
+    /// Qwen3.8-Flash-Next (`qwen4_exp`).
+    FlashNext,
+    /// Qwen4-MoE (`qwen4_moe`, Qwen4-35B-A3B).
+    Moe,
+}
+
+impl Qwen4Family {
+    /// The family a text config's `model_type` names.
+    pub fn from_text_model_type(text_model_type: &str) -> Option<Self> {
+        match text_model_type {
+            TEXT_MODEL_TYPE => Some(Self::FlashNext),
+            MOE_TEXT_MODEL_TYPE => Some(Self::Moe),
+            _ => None,
+        }
+    }
+
+    /// Outer (conditional-generation) model type.
+    pub const fn model_type(self) -> &'static str {
+        match self {
+            Self::FlashNext => MODEL_TYPE,
+            Self::Moe => MOE_MODEL_TYPE,
+        }
+    }
+
+    /// Inner text model type.
+    pub const fn text_model_type(self) -> &'static str {
+        match self {
+            Self::FlashNext => TEXT_MODEL_TYPE,
+            Self::Moe => MOE_TEXT_MODEL_TYPE,
+        }
+    }
+
+    /// The one architecture entry the family's config carries.
+    pub const fn architecture_name(self) -> &'static str {
+        match self {
+            Self::FlashNext => ARCHITECTURE_NAME,
+            Self::Moe => MOE_ARCHITECTURE_NAME,
         }
     }
 }
@@ -757,12 +884,11 @@ pub struct Qwen4Config {
     /// the q heads and the shared-expert intermediate are this rank's share; `None` on every
     /// parsed (global) config.
     pub trunk_shard: Option<(usize, usize)>,
-    /// On the rank-local config of a trunk shard that KEEPS the native MTP head
-    /// ([`crate::weights::trunk_shard::trunk_shard_keeps_mtp`]): the GLOBAL config the head
-    /// runs under (24 q heads, shared expert 640; the head weights are not cut). The
-    /// head's sizing and launch code reads its geometry through [`Self::mtp_geometry`]; every
-    /// trunk consumer keeps reading the rank-local fields above. `None` on every parsed
-    /// config and on a head-free shard.
+    /// On the rank-local config of a headed trunk shard: the GLOBAL config the head runs under
+    /// (24 q heads, shared expert 640; the head weights are not cut). The head's sizing and
+    /// launch code reads its geometry through [`Self::mtp_geometry`]; every trunk consumer
+    /// keeps reading the rank-local fields above. `None` on every parsed config and on a
+    /// head-free shard.
     pub mtp_head: Option<Box<Qwen4Config>>,
 }
 
@@ -868,25 +994,30 @@ impl Qwen4Config {
             None => config,
         };
 
+        // The text model type selects the family; the outer type, the architecture
+        // entry and the profile follow from it.  A family is never inferred from
+        // geometry.
+        let text_model_type = required_string(text, "model_type")?;
+        let family = Qwen4Family::from_text_model_type(text_model_type).ok_or_else(|| {
+            format!(
+                "qwen4: expected text_config.model_type={TEXT_MODEL_TYPE:?} or {MOE_TEXT_MODEL_TYPE:?}, got {text_model_type:?}"
+            )
+        })?;
         let outer_model_type = config.get("model_type").and_then(Value::as_str);
         if let Some(model_type) = outer_model_type {
-            if model_type != MODEL_TYPE && model_type != TEXT_MODEL_TYPE {
+            if model_type != family.model_type() && model_type != family.text_model_type() {
                 return Err(format!(
                     "qwen4: unsupported outer model_type={model_type:?}"
                 ));
             }
-            if config.get("text_config").is_some() && model_type != MODEL_TYPE {
+            if config.get("text_config").is_some() && model_type != family.model_type() {
                 return Err(format!(
-                    "qwen4: nested config requires outer model_type={MODEL_TYPE:?}, got {model_type:?}"
+                    "qwen4: nested config requires outer model_type={:?}, got {model_type:?}",
+                    family.model_type()
                 ));
             }
         }
-        let text_model_type = required_string(text, "model_type")?;
-        if text_model_type != TEXT_MODEL_TYPE {
-            return Err(format!(
-                "qwen4: expected text_config.model_type={TEXT_MODEL_TYPE:?}, got {text_model_type:?}"
-            ));
-        }
+        let architecture_name = family.architecture_name();
         if let Some(architectures) = config.get("architectures") {
             let values = architectures
                 .as_array()
@@ -894,10 +1025,10 @@ impl Qwen4Config {
             if !values
                 .iter()
                 .filter_map(Value::as_str)
-                .any(|name| name == ARCHITECTURE_NAME)
+                .any(|name| name == architecture_name)
             {
                 return Err(format!(
-                    "qwen4: architectures does not contain {ARCHITECTURE_NAME:?}"
+                    "qwen4: architectures does not contain {architecture_name:?}"
                 ));
             }
         }
@@ -912,10 +1043,15 @@ impl Qwen4Config {
             Some(marker) => Some(parse_profile_marker(marker)?),
         };
         let synthetic = marker.is_some();
+        if synthetic && family != Qwen4Family::FlashNext {
+            return Err(format!(
+                "qwen4: developer profile marker `{PROFILE_KEY}` is only defined for model_type={MODEL_TYPE:?}"
+            ));
+        }
 
         // A raw text config has the inner model type at its root; retain the
         // canonical outer family id in the typed config.
-        let model_type = MODEL_TYPE.to_string();
+        let model_type = family.model_type().to_string();
         let dtype = SourceDType::parse(
             &optional_string(text, "dtype").unwrap_or_else(|| "bfloat16".into()),
         )
@@ -985,9 +1121,16 @@ impl Qwen4Config {
                         required_usize(text, "ngram_size")?,
                         required_u64(text, "ngram_vocab_size_base")?,
                         required_usize(text, "make_ngram_vocab_size_divisible_by")?,
-                        Some(PLE_VALID_ROWS),
+                        match family {
+                            Qwen4Family::FlashNext => Some(PLE_VALID_ROWS),
+                            // The row count is the sum of the head tables' primes,
+                            // derived from the checkpoint's own n-gram vocabulary base.
+                            Qwen4Family::Moe => None,
+                        },
                     )
-                    .map_err(|error| format!("{error} [flash-next PLE geometry]"))?,
+                    .map_err(|error| {
+                        format!("{error} [{} PLE geometry]", family.text_model_type())
+                    })?,
                 );
                 let mtp_value = required_value(text, "mtp")?;
                 if !mtp_value.is_object() {
@@ -996,7 +1139,15 @@ impl Qwen4Config {
                 let mtp = Some(parse_mtp(mtp_value, &qsa_proof)?);
                 required_usize(text, "mtp_num_hidden_layers")?;
                 required_bool(text, "mtp_use_dedicated_embeddings")?;
-                (Qwen4Profile::FlashNext, ffn, ple, mtp)
+                (
+                    match family {
+                        Qwen4Family::FlashNext => Qwen4Profile::FlashNext,
+                        Qwen4Family::Moe => Qwen4Profile::Moe35bA3b,
+                    },
+                    ffn,
+                    ple,
+                    mtp,
+                )
             }
             Some(marker) => {
                 check_ffn_text_agreement(text, &marker.ffn)?;
@@ -1134,8 +1285,13 @@ impl Qwen4Config {
             );
         }
         expect(self.architecture_id, ARCH_ID, "architecture_id")?;
-        expect_str(&self.model_type, MODEL_TYPE, "model_type")?;
-        expect_str(&self.text_model_type, TEXT_MODEL_TYPE, "text_model_type")?;
+        let family = self.profile.family();
+        expect_str(&self.model_type, family.model_type(), "model_type")?;
+        expect_str(
+            &self.text_model_type,
+            family.text_model_type(),
+            "text_model_type",
+        )?;
         expect_eq(self.dtype, SourceDType::BF16, "dtype")?;
         if let Some(keep) = &self.expert_keep {
             expect(keep.n_experts(), self.num_experts, "expert_keep.n_experts")?;
@@ -1171,8 +1327,8 @@ impl Qwen4Config {
         match &self.profile {
             Qwen4Profile::FlashNext
             | Qwen4Profile::FlashNextArOnly
-            | Qwen4Profile::FlashNextStockMtp
-            | Qwen4Profile::FlashNextHeadless => self.validate_flash_next()?,
+            | Qwen4Profile::FlashNextStockMtp => self.validate_flash_next()?,
+            Qwen4Profile::Moe35bA3b => self.validate_moe_35b()?,
             Qwen4Profile::Synthetic(profile) => self.validate_synthetic(profile)?,
         }
         self.validate_typed_agreement()
@@ -1196,17 +1352,15 @@ impl Qwen4Config {
     /// q heads divided by `parts` (KV heads stay: the q heads of a rank are an equal share of
     /// every KV group), the shared-expert intermediate this rank's share. Defined only for a
     /// validated global Flash-Next config that is either head-free
-    /// ([`Qwen4Profile::is_headless`]) or the checkpoint profile WITH its native MTP head. The
+    /// ([`Qwen4Profile::is_ar_only`]) or the checkpoint profile WITH its native MTP head. The
     /// head is replicated, never cut: it keeps reading the GLOBAL geometry, which the local
-    /// config carries as [`Self::mtp_head`] ([`Self::mtp_geometry`]). Whether a load keeps
-    /// or drops the head for the shard is ONE decision,
-    /// [`crate::weights::trunk_shard::trunk_shard_keeps_mtp`] (enforced by
-    /// [`crate::weights::trunk_shard::load_local_config`], not here: this is the geometry).
+    /// config carries as [`Self::mtp_head`] ([`Self::mtp_geometry`]). The load keeps the head
+    /// unconditionally ([`crate::weights::trunk_shard::load_local_config`]); this is the geometry.
     pub fn trunk_shard_local(&self, rank: usize, parts: usize) -> Result<Self, String> {
         if self.trunk_shard.is_some() || self.mtp_head.is_some() {
             return Err("qwen4: the config is already a trunk-shard config".into());
         }
-        let head_free = self.profile.is_headless() && self.mtp.is_none();
+        let head_free = self.profile.is_ar_only() && self.mtp.is_none();
         let headed = self.profile == Qwen4Profile::FlashNext && self.mtp.is_some();
         if !head_free && !headed {
             return Err(
@@ -1329,13 +1483,7 @@ impl Qwen4Config {
                     self.profile.id()
                 ))
             }
-            Qwen4Profile::FlashNextHeadless => {
-                return Err(format!(
-                "qwen4: profile {} is the packed head-dropped form, not the stock-FP8 AR-only one",
-                self.profile.id()
-            ))
-            }
-            Qwen4Profile::Synthetic(_) => {
+            Qwen4Profile::Synthetic(_) | Qwen4Profile::Moe35bA3b => {
                 return Err(format!(
                     "qwen4: profile {} has no AR-only form (only Flash-Next does)",
                     self.profile.id()
@@ -1353,14 +1501,14 @@ impl Qwen4Config {
         match self.profile {
             Qwen4Profile::FlashNext => {}
             Qwen4Profile::FlashNextStockMtp => return Ok(self),
-            Qwen4Profile::FlashNextArOnly | Qwen4Profile::FlashNextHeadless => {
+            Qwen4Profile::FlashNextArOnly => {
                 return Err(format!(
                     "qwen4: profile {} is head-free; the stock-FP8 MTP form needs the checkpoint profile {}",
                     self.profile.id(),
                     FLASH_NEXT_PROFILE_ID
                 ))
             }
-            Qwen4Profile::Synthetic(_) => {
+            Qwen4Profile::Synthetic(_) | Qwen4Profile::Moe35bA3b => {
                 return Err(format!(
                     "qwen4: profile {} has no stock-FP8 MTP form (only Flash-Next does)",
                     self.profile.id()
@@ -1371,32 +1519,6 @@ impl Qwen4Config {
         self.profile = Qwen4Profile::FlashNextStockMtp;
         self.validate()?;
         Ok(self)
-    }
-
-    /// The head-dropped PACKED form of a validated Flash-Next config: the
-    /// [`Qwen4Profile::FlashNextHeadless`] profile with no MTP head (`mtp` and its scalar
-    /// mirrors cleared), geometry unchanged. Selected by the trunk shard's load
-    /// ([`crate::weights::trunk_shard::trunk_shard_drops_mtp_head`]), never by config
-    /// contents or the artifact recipe (the artifact is the shipped packed one). Unlike
-    /// [`Self::into_ar_only`] it does not bind the stock-FP8 numerical pins.
-    pub fn into_headless(self) -> Result<Self, String> {
-        match self.profile {
-            Qwen4Profile::FlashNext => {}
-            Qwen4Profile::FlashNextHeadless => return Ok(self),
-            Qwen4Profile::FlashNextArOnly | Qwen4Profile::FlashNextStockMtp => {
-                return Err(format!(
-                "qwen4: profile {} is the stock-FP8 AR-only form; it has no packed headless form",
-                self.profile.id()
-            ))
-            }
-            Qwen4Profile::Synthetic(_) => {
-                return Err(format!(
-                    "qwen4: profile {} has no headless form (only Flash-Next does)",
-                    self.profile.id()
-                ))
-            }
-        }
-        self.drop_head(Qwen4Profile::FlashNextHeadless)
     }
 
     fn drop_head(mut self, profile: Qwen4Profile) -> Result<Self, String> {
@@ -1482,7 +1604,7 @@ impl Qwen4Config {
         expect(self.tie_word_embeddings, false, "tie_word_embeddings")?;
         // The AR-only profile carries no head, so its scalar mirror is 0
         // ("0 when the head is absent"); the checkpoint profile pins one layer.
-        let mtp_layers = if self.profile.is_headless() { 0 } else { 1 };
+        let mtp_layers = if self.profile.is_ar_only() { 0 } else { 1 };
         expect(
             self.mtp_num_hidden_layers,
             mtp_layers,
@@ -1530,7 +1652,7 @@ impl Qwen4Config {
         if self.ple.as_ref() != Some(&Qwen4PleConfig::flash_next()) {
             return Err("qwen4: typed ple is not the pinned Flash-Next PLE".into());
         }
-        if self.profile.is_headless() {
+        if self.profile.is_ar_only() {
             return match self.mtp {
                 None => Ok(()),
                 Some(_) => Err("qwen4: a head-free Flash-Next profile carries no MTP head".into()),
@@ -1540,6 +1662,68 @@ impl Qwen4Config {
             .as_ref()
             .ok_or_else(|| "qwen4: Flash-Next requires the native MTP head".to_string())?
             .validate()
+    }
+
+    /// Qwen4-35B-A3B (`qwen4_moe`): a production profile whose geometry is the checkpoint
+    /// config's own.  Every extent the loader sizes from the config is bounded and checked
+    /// ([`Self::validate_bounded_geometry`]); nothing here pins Flash-Next's layer count,
+    /// widths, expert count or PLE rows.  On top of that sits the structural contract of the
+    /// production packed recipe: a sparse MoE with a shared expert, the MQ4G256V2 gate/up and
+    /// MQ4G128V2 down group alignments, a PLE module with Q8F16-addressable rows, and the
+    /// native one-layer MTP head.
+    fn validate_moe_35b(&self) -> Result<(), String> {
+        self.validate_bounded_geometry()?;
+        let Qwen4FfnConfig::Moe {
+            intermediate_size,
+            shared_intermediate_size,
+            norm_topk_prob,
+            ..
+        } = &self.ffn
+        else {
+            return Err("qwen4: Qwen4-35B-A3B requires a sparse MoE FFN".into());
+        };
+        if shared_intermediate_size.is_none() {
+            return Err("qwen4: Qwen4-35B-A3B requires a shared expert".into());
+        }
+        if !norm_topk_prob {
+            return Err("qwen4: Qwen4-35B-A3B requires norm_topk_prob=true".into());
+        }
+        // Routed gate/up pack as MQ4G256V2 over the hidden width, routed down as
+        // MQ4G128V2 over the expert intermediate width; the two pack together.
+        if self.hidden_size % 256 != 0 {
+            return Err(format!(
+                "qwen4: hidden_size={} is not a multiple of the 256-weight MQ4G256V2 group",
+                self.hidden_size
+            ));
+        }
+        if intermediate_size % 128 != 0 {
+            return Err(format!(
+                "qwen4: moe_intermediate_size={intermediate_size} is not a multiple of the 128-weight MQ4G128V2 group"
+            ));
+        }
+        let ple = self
+            .ple
+            .as_ref()
+            .ok_or_else(|| "qwen4: Qwen4-35B-A3B requires the PLE module".to_string())?;
+        if ple.row_width % 32 != 0 {
+            return Err(format!(
+                "qwen4: PLE row width {} is not a multiple of the 32-weight Q8F16 block",
+                ple.row_width
+            ));
+        }
+        expect(self.mtp_num_hidden_layers, 1, "mtp_num_hidden_layers")?;
+        self.mtp
+            .as_ref()
+            .ok_or_else(|| "qwen4: Qwen4-35B-A3B requires the native MTP head".to_string())?
+            .validate_shape()?;
+        if self.n_linear_layers() == 0 || self.n_full_layers() == 0 {
+            return Err(format!(
+                "qwen4: Qwen4-35B-A3B is a hybrid trunk; layer counts linear={} full={}",
+                self.n_linear_layers(),
+                self.n_full_layers()
+            ));
+        }
+        Ok(())
     }
 
     /// Developer-only synthetic geometry: bounded, checked, with the pinned
@@ -1557,6 +1741,13 @@ impl Qwen4Config {
                 ))
             }
         }
+        self.validate_bounded_geometry()
+    }
+
+    /// Bounded, checked geometry shared by the developer profiles and Qwen4-35B-A3B: every
+    /// width must sit inside the bounds and fit the kernels' `i32` indexing; the QSA/GDN/HC
+    /// equations are the pinned ones.  Unsupported semantics are rejected, not approximated.
+    fn validate_bounded_geometry(&self) -> Result<(), String> {
         bounded(self.hidden_size, 1, MAX_HIDDEN, "hidden_size")?;
         bounded(self.vocab_size, 1, MAX_VOCAB, "vocab_size")?;
         bounded(self.num_hidden_layers, 1, MAX_LAYERS, "num_hidden_layers")?;
@@ -2169,7 +2360,7 @@ impl Qwen4Config {
             );
         }
         let mut envelope = json!({
-            "architectures": [ARCHITECTURE_NAME],
+            "architectures": [self.profile.family().architecture_name()],
             "model_type": self.model_type,
             "text_config": text,
         });
@@ -2538,19 +2729,24 @@ fn check_nested_envelope(value: &Value) -> Result<(), String> {
     let object = config
         .as_object()
         .ok_or_else(|| "qwen4: nested `config` must be a JSON object".to_string())?;
-    if object.get("model_type").and_then(Value::as_str) != Some(MODEL_TYPE) {
-        return Err(format!(
-            "qwen4: nested runtime admission requires outer model_type={MODEL_TYPE:?}"
-        ));
-    }
+    let family = match object.get("model_type").and_then(Value::as_str) {
+        Some(MODEL_TYPE) => Qwen4Family::FlashNext,
+        Some(MOE_MODEL_TYPE) => Qwen4Family::Moe,
+        _ => {
+            return Err(format!(
+                "qwen4: nested runtime admission requires outer model_type={MODEL_TYPE:?} or {MOE_MODEL_TYPE:?}"
+            ));
+        }
+    };
     let text = object
         .get("text_config")
         .ok_or_else(|| "qwen4: nested runtime admission requires `text_config`".to_string())?
         .as_object()
         .ok_or_else(|| "qwen4: `text_config` must be a JSON object".to_string())?;
-    if text.get("model_type").and_then(Value::as_str) != Some(TEXT_MODEL_TYPE) {
+    if text.get("model_type").and_then(Value::as_str) != Some(family.text_model_type()) {
         return Err(format!(
-            "qwen4: nested runtime admission requires text_config.model_type={TEXT_MODEL_TYPE:?}"
+            "qwen4: nested runtime admission requires text_config.model_type={:?}",
+            family.text_model_type()
         ));
     }
     let architectures = object
@@ -2559,10 +2755,11 @@ fn check_nested_envelope(value: &Value) -> Result<(), String> {
         .as_array()
         .ok_or_else(|| "qwen4: `architectures` must be an array".to_string())?;
     if architectures.len() != 1
-        || architectures.first().and_then(Value::as_str) != Some(ARCHITECTURE_NAME)
+        || architectures.first().and_then(Value::as_str) != Some(family.architecture_name())
     {
         return Err(format!(
-            "qwen4: nested runtime admission requires architectures=[{ARCHITECTURE_NAME:?}]"
+            "qwen4: nested runtime admission requires architectures=[{:?}]",
+            family.architecture_name()
         ));
     }
     Ok(())
@@ -2608,10 +2805,10 @@ fn validate_profile_id(id: &str) -> Result<(), String> {
     if id.eq_ignore_ascii_case(FLASH_NEXT_PROFILE_ID)
         || id.eq_ignore_ascii_case(FLASH_NEXT_AR_ONLY_PROFILE_ID)
         || id.eq_ignore_ascii_case(FLASH_NEXT_STOCK_MTP_PROFILE_ID)
-        || id.eq_ignore_ascii_case(FLASH_NEXT_HEADLESS_PROFILE_ID)
+        || id.eq_ignore_ascii_case(QWEN4_35B_A3B_PROFILE_ID)
     {
         return Err(format!(
-            "qwen4: profile id {id:?} is reserved for the pinned Flash-Next profiles"
+            "qwen4: profile id {id:?} is reserved for the pinned production profiles"
         ));
     }
     Ok(())
@@ -3207,7 +3404,7 @@ mod tests {
     }
 
     /// U1: the headed stock-FP8 profile derives from the checkpoint profile only, keeps the
-    /// head, is stock-pinned but neither headless nor packed.
+    /// head, is stock-pinned but neither head-free nor packed.
     #[test]
     fn stock_mtp_profile_is_flash_next_with_mtp_and_stock_pins() {
         let flash = compact_test_config();
@@ -3217,19 +3414,16 @@ mod tests {
         assert_eq!(stock.profile.id(), FLASH_NEXT_STOCK_MTP_PROFILE_ID);
         let profile = &stock.profile;
         assert!(profile.is_stock_fp8() && profile.is_flash_next());
-        assert!(!profile.is_headless() && !profile.is_packed_flash_next());
+        assert!(!profile.is_packed_flash_next());
         assert!(!profile.is_ar_only() && !profile.developer_only());
         assert_eq!(stock.mtp, flash.mtp);
         assert_eq!(stock.mtp_num_hidden_layers, 1);
         stock.validate().expect("headed stock validates");
         assert_eq!(stock.clone().into_stock_mtp().unwrap(), stock);
-        // ArOnly / Headless / Synthetic refuse, naming the profile.
+        // ArOnly / Synthetic refuse, naming the profile.
         let ar = flash.clone().into_ar_only().unwrap();
         let error = ar.into_stock_mtp().unwrap_err();
         assert!(error.contains("qwen3.8-flash-next-ar"), "{error}");
-        let headless = flash.clone().into_headless().unwrap();
-        let error = headless.into_stock_mtp().unwrap_err();
-        assert!(error.contains("qwen3.8-flash-next-headless"), "{error}");
         let mut synthetic = flash.clone();
         synthetic.profile = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
             id: "dev".into(),
@@ -3238,169 +3432,100 @@ mod tests {
         assert!(synthetic.into_stock_mtp().is_err());
         // The other derived forms refuse the headed stock one.
         assert!(stock.clone().into_ar_only().is_err());
-        assert!(stock.clone().into_headless().is_err());
         assert!(validate_profile_id(FLASH_NEXT_STOCK_MTP_PROFILE_ID).is_err());
     }
 
-    /// The head-dropped packed profile (trunk shard load) is derived like the stock AR-only
-    /// one but is a DIFFERENT profile: it keeps the packed identity (not the stock-FP8
-    /// numerical pins), is head-free everywhere, and neither profile converts into the other.
+    /// The load under the shard: each rank's local config is cut from the headed global config
+    /// and keeps the native MTP head; a head-free (AR-only) global config shards into head-free
+    /// local configs. The local configs differ, round trip through the global one, and are
+    /// mutually consistent replicas.
     #[test]
-    fn headless_profile_is_packed_flash_next_without_mtp() {
+    fn headed_global_config_shards_into_replica_consistent_local_configs() {
+        use crate::weights::trunk_shard::load_local_config_for;
         let flash = compact_test_config();
-        let headless = flash.clone().into_headless().expect("headless form");
-        assert_eq!(headless.profile, Qwen4Profile::FlashNextHeadless);
-        assert_eq!(headless.profile.id(), FLASH_NEXT_HEADLESS_PROFILE_ID);
-        let profile = &headless.profile;
-        assert!(profile.is_flash_next() && profile.is_headless() && profile.is_packed_flash_next());
-        assert!(!profile.is_ar_only(), "not the stock-FP8 profile");
-        assert!(!profile.developer_only());
-        assert!(headless.mtp.is_none());
-        assert_eq!(headless.mtp_num_hidden_layers, 0);
-        assert!(!headless.mtp_use_dedicated_embeddings);
-        // everything but the profile and the head is the checkpoint geometry
-        let mut same = headless.clone();
-        same.profile = Qwen4Profile::FlashNext;
-        same.mtp = flash.mtp.clone();
-        same.mtp_num_hidden_layers = flash.mtp_num_hidden_layers;
-        same.mtp_use_dedicated_embeddings = flash.mtp_use_dedicated_embeddings;
-        assert_eq!(same, flash);
-        headless.validate().expect("headless validates");
-        assert_eq!(headless.clone().into_headless().unwrap(), headless);
-        // the stock AR-only profile keeps its own, distinct, pins
-        let stock = flash.clone().into_ar_only().unwrap();
-        assert!(stock.profile.is_ar_only() && stock.profile.is_headless());
-        assert!(!stock.profile.is_packed_flash_next());
-        assert_ne!(stock.profile, headless.profile);
-        assert!(stock.clone().into_headless().is_err());
-        assert!(headless.clone().into_ar_only().is_err());
-        // dropping the head must not move the numerical contract: the recurrent state keeps
-        // the checkpoint's `auto` / explicit formats (the stock-FP8 profile pins F32)
-        for request in ["", "auto", "q8", "q8_ef", "fp32"] {
-            assert_eq!(
-                crate::state::resolve_gdn_format(request, &headless),
-                crate::state::resolve_gdn_format(request, &flash),
-                "{request:?}"
-            );
-        }
-        assert_ne!(
-            crate::state::resolve_gdn_format("auto", &stock),
-            crate::state::resolve_gdn_format("auto", &headless)
-        );
-        // a head bolted back on (or the mirror alone) is refused; the head-bearing profile
-        // still requires its head
-        let mut headed = headless.clone();
-        headed.mtp = flash.mtp.clone();
-        headed.mtp_num_hidden_layers = 1;
-        assert!(headed.validate().is_err());
-        let mut mirror = headless.clone();
-        mirror.mtp_num_hidden_layers = 1;
-        assert!(mirror.validate().is_err());
-        assert!(validate_profile_id(FLASH_NEXT_HEADLESS_PROFILE_ID).is_err());
-        // a synthetic profile has no headless form
-        let mut synthetic = synthetic_test_config(
-            Qwen4FfnConfig::Dense {
-                intermediate_size: 64,
-            },
-            64,
-            2,
-            false,
-            false,
-        );
-        assert!(synthetic.clone().into_headless().is_err());
-        synthetic.profile = Qwen4Profile::FlashNextHeadless;
-        assert!(synthetic.validate().is_err());
-    }
-
-    /// The load under the shard: the head is dropped (headless global config), then each
-    /// rank's local config is cut from it. The two local configs differ, round trip through
-    /// the global one, keep the head-free profile, and are mutually consistent replicas.
-    #[test]
-    fn headless_global_config_shards_into_replica_consistent_local_configs() {
-        use crate::weights::trunk_shard::{drops_head_for, keeps_mtp_given, load_local_config_for};
-        let flash = compact_test_config();
-        let headless = flash.clone().into_headless().unwrap();
-        // the packed head-bearing config shards too; the policy decides whether the load drops
-        // the head, and a drop-policy load refuses a config that still carries it
+        let ar_only = flash.clone().into_ar_only().unwrap();
         let placement = |rank| Some(crate::weights::Qwen4EpPlacement { rank, ranks: 2 });
         assert!(flash.trunk_shard_local(0, 2).is_ok());
-        // default: the head is dropped (keeps needs the lab value AND the MTP switch)
-        assert!(!keeps_mtp_given(true, false) && !keeps_mtp_given(false, true));
-        assert!(keeps_mtp_given(true, true));
-        assert!(drops_head_for(true, false) && !drops_head_for(false, false));
-        assert!(!drops_head_for(true, true));
         let locals: Vec<Qwen4Config> = (0..2)
             .map(|r| {
-                load_local_config_for(true, false, &headless, placement(r))
+                load_local_config_for(true, &flash, placement(r))
                     .expect("local config")
                     .expect("the switch is on")
             })
             .collect();
         for (rank, local) in locals.iter().enumerate() {
-            assert_eq!(local.profile, Qwen4Profile::FlashNextHeadless);
-            assert!(local.mtp.is_none() && local.mtp_num_hidden_layers == 0);
+            assert_eq!(local.profile, Qwen4Profile::FlashNext);
+            assert!(local.mtp.is_some() && local.mtp_num_hidden_layers == 1);
             assert_eq!(local.trunk_shard, Some((rank, 2)));
             local.validate().expect("the local config validates");
-            assert_eq!(local.trunk_shard_global().unwrap(), headless);
-            assert_eq!(local.replica_geometry(), headless);
+            assert_eq!(local.trunk_shard_global().unwrap(), flash);
+            assert_eq!(local.replica_geometry(), flash);
         }
         assert_ne!(locals[0], locals[1]);
-        // switch off: no local config; a head-bearing config or a non-EP2 load refuses
+        // a head-free global config shards head-free
+        let ar_only_local = load_local_config_for(true, &ar_only, placement(1))
+            .expect("local config")
+            .expect("the switch is on");
+        assert_eq!(ar_only_local.profile, Qwen4Profile::FlashNextArOnly);
+        assert!(ar_only_local.mtp.is_none());
+        ar_only_local
+            .validate()
+            .expect("the local config validates");
+        assert_eq!(ar_only_local.trunk_shard_global().unwrap(), ar_only);
+        // switch off: no local config; a non-EP2 load refuses
         assert_eq!(
-            load_local_config_for(false, false, &flash, None).unwrap(),
+            load_local_config_for(false, &flash, placement(0)).unwrap(),
             None
         );
-        assert!(load_local_config_for(true, false, &flash, placement(0)).is_err());
-        assert!(load_local_config_for(true, false, &headless, None).is_err());
+        assert!(load_local_config_for(true, &flash, None).is_err());
         assert!(load_local_config_for(
             true,
-            false,
-            &headless,
+            &flash,
             Some(crate::weights::Qwen4EpPlacement { rank: 0, ranks: 4 })
         )
         .is_err());
         // the census always cuts from the GLOBAL geometry, even when handed a local config
         let census =
             |config: &Qwen4Config| crate::weights::trunk_shard::census_trunk_for(true, config, 2);
-        assert_eq!(census(&headless), census(&locals[0]));
+        assert_eq!(census(&flash), census(&locals[0]));
         assert_eq!(census(&locals[0]), census(&locals[1]));
-        assert!(crate::weights::trunk_shard::census_trunk_for(false, &headless, 2).is_none());
-        assert!(crate::weights::trunk_shard::census_trunk_for(true, &headless, 1).is_none());
+        assert!(crate::weights::trunk_shard::census_trunk_for(false, &flash, 2).is_none());
+        assert!(crate::weights::trunk_shard::census_trunk_for(true, &flash, 1).is_none());
 
         // check_replica: rank 1's peer against rank 0's config
         assert_eq!(locals[1].replica_mismatch(&locals[0], 1, 2), None);
         assert_eq!(locals[0].replica_mismatch(&locals[1], 0, 2), None);
-        // a peer holding the wrong rank's local config, or an unsharded one, or a different
-        // model, is refused
+        // a peer holding the wrong rank's local config, an unsharded one, or a different
+        // model is refused
         assert!(locals[0].replica_mismatch(&locals[0], 1, 2).is_some());
-        assert!(headless.replica_mismatch(&locals[0], 1, 2).is_some());
-        assert!(locals[1].replica_mismatch(&headless, 1, 2).is_some());
+        assert!(ar_only.replica_mismatch(&locals[0], 1, 2).is_some());
+        assert!(locals[1].replica_mismatch(&ar_only, 1, 2).is_some());
         assert!(locals[1].replica_mismatch(&locals[0], 1, 4).is_some());
         let mut other = locals[1].clone();
         other.rope_theta *= 2.0;
         assert!(other.replica_mismatch(&locals[0], 1, 2).is_some());
         // unsharded EP: the plain replica equality is unchanged
         assert_eq!(flash.replica_mismatch(&flash, 1, 2), None);
-        assert!(headless.replica_mismatch(&flash, 1, 2).is_some());
+        assert!(ar_only.replica_mismatch(&flash, 1, 2).is_some());
     }
 
-    /// The shard that KEEPS the native MTP head (lab policy): each rank's local config keeps
-    /// the checkpoint profile and `mtp`, runs the trunk at half the heads / its shared share,
-    /// and carries the GLOBAL geometry the replicated head runs under
-    /// ([`Qwen4Config::mtp_geometry`]). Unsharded and head-free configs are untouched
-    /// (identity), the replica check keeps comparing global geometry, a tampered view is refused.
+    /// The headed shard: each rank's local config keeps the checkpoint profile and `mtp`,
+    /// runs the trunk at half the heads / its shared share, and carries the GLOBAL geometry
+    /// the replicated head runs under ([`Qwen4Config::mtp_geometry`]). Unsharded and head-free
+    /// configs are untouched (identity), the replica check keeps comparing global geometry, a
+    /// tampered view is refused.
     #[test]
-    fn head_keeping_shard_runs_the_head_on_the_global_geometry() {
+    fn headed_shard_runs_the_head_on_the_global_geometry() {
         use crate::weights::trunk_shard::load_local_config_for;
         let flash = compact_test_config();
-        let headless = flash.clone().into_headless().unwrap();
+        let ar_only = flash.clone().into_ar_only().unwrap();
         let placement = |rank| Some(crate::weights::Qwen4EpPlacement { rank, ranks: 2 });
-        let keep = |rank, config: &Qwen4Config| {
-            load_local_config_for(true, true, config, placement(rank))
+        let shard = |rank, config: &Qwen4Config| {
+            load_local_config_for(true, config, placement(rank))
                 .expect("local config")
                 .expect("the switch is on")
         };
-        let locals: Vec<Qwen4Config> = (0..2).map(|r| keep(r, &flash)).collect();
+        let locals: Vec<Qwen4Config> = (0..2).map(|r| shard(r, &flash)).collect();
         for (rank, local) in locals.iter().enumerate() {
             // the head stays declared: checkpoint profile, MTP config and scalar mirror
             assert_eq!(local.profile, Qwen4Profile::FlashNext);
@@ -3429,26 +3554,24 @@ mod tests {
             assert_eq!(local.replica_geometry().mtp_head, None);
         }
         assert_ne!(locals[0], locals[1]);
-        // the two head-keeping ranks are replicas of each other; a headless peer, an unsharded
+        // the two headed ranks are replicas of each other; a head-free peer, an unsharded
         // one and a wrong rank are not
         assert_eq!(locals[1].replica_mismatch(&locals[0], 1, 2), None);
         assert_eq!(locals[0].replica_mismatch(&locals[1], 0, 2), None);
-        let headless_peer = keep(1, &headless);
-        assert!(headless_peer.replica_mismatch(&locals[0], 1, 2).is_some());
+        let ar_only_peer = shard(1, &ar_only);
+        assert!(ar_only_peer.replica_mismatch(&locals[0], 1, 2).is_some());
         assert!(flash.replica_mismatch(&locals[0], 1, 2).is_some());
         assert!(locals[0].replica_mismatch(&locals[0], 1, 2).is_some());
 
-        // identity everywhere the head is not kept under the shard
+        // identity wherever there is no head view: unsharded or head-free
         assert!(std::ptr::eq(flash.mtp_geometry(), &flash));
-        assert!(std::ptr::eq(headless.mtp_geometry(), &headless));
-        assert_eq!(headless_peer.mtp_head, None);
-        assert!(std::ptr::eq(headless_peer.mtp_geometry(), &headless_peer));
+        assert!(std::ptr::eq(ar_only.mtp_geometry(), &ar_only));
+        assert_eq!(ar_only_peer.mtp_head, None);
+        assert!(std::ptr::eq(ar_only_peer.mtp_geometry(), &ar_only_peer));
         assert_eq!(flash.mtp_head, None);
 
-        // the drop policy refuses a config that still carries the head; the keep policy does
-        // not require one
-        assert!(load_local_config_for(true, false, &flash, placement(0)).is_err());
-        assert!(load_local_config_for(false, true, &flash, placement(0))
+        // switch off: no local config, whatever the head
+        assert!(load_local_config_for(false, &flash, placement(0))
             .unwrap()
             .is_none());
 
@@ -4639,5 +4762,252 @@ mod tests {
                 .valid_rows,
             18
         );
+    }
+}
+
+/// Qwen4-35B-A3B (`qwen4_moe`): the real checkpoint config, parsed config-driven.
+#[cfg(test)]
+mod moe_35b_tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// The checkpoint's own `config.json`, verbatim.
+    const CONFIG_35B: &str = include_str!("../tests/fixtures/qwen4_35b_a3b_config.json");
+
+    fn value_35b() -> Value {
+        serde_json::from_str(CONFIG_35B).expect("35B fixture is JSON")
+    }
+
+    fn with_text(edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Value {
+        let mut value = value_35b();
+        edit(value["text_config"].as_object_mut().unwrap());
+        value
+    }
+
+    #[test]
+    fn the_checkpoint_config_parses_as_the_35b_profile() {
+        let config = Qwen4Config::from_nested_json(CONFIG_35B).expect("35B config admits");
+        assert_eq!(config.profile, Qwen4Profile::Moe35bA3b);
+        assert_eq!(config.profile.id(), QWEN4_35B_A3B_PROFILE_ID);
+        assert_eq!(config.profile.family(), Qwen4Family::Moe);
+        assert!(config.profile.is_moe_35b() && config.profile.is_pinned_production());
+        assert!(config.profile.is_packed_production() && !config.profile.is_packed_flash_next());
+        assert!(!config.profile.is_flash_next() && !config.profile.developer_only());
+        assert_eq!(config.model_type, MOE_MODEL_TYPE);
+        assert_eq!(config.text_model_type, MOE_TEXT_MODEL_TYPE);
+        assert_eq!(config.architecture_id, ARCH_ID);
+
+        // Trunk.
+        assert_eq!(config.hidden_size, 2048);
+        assert_eq!(config.vocab_size, 248_320);
+        assert_eq!(config.num_hidden_layers, 40);
+        assert_eq!(config.n_linear_layers(), 30);
+        assert_eq!(config.n_full_layers(), 10);
+        assert_eq!(config.full_attention_interval, 4);
+        assert_eq!(config.max_position_embeddings, 1_048_576);
+        assert_eq!(config.context_limit(), 1_048_576);
+        assert_eq!(config.num_attention_heads, 16);
+        assert_eq!(config.num_key_value_heads, 2);
+        assert_eq!(config.head_dim, 256);
+        assert_eq!(config.partial_rotary_factor, 0.25);
+        assert_eq!(config.rope_theta, 10_000_000.0);
+        assert_eq!(config.rope_scaling, rdna_compute::rope::RopeScaling::None);
+        // GDN.
+        assert_eq!(config.linear_num_key_heads, 16);
+        assert_eq!(config.linear_num_value_heads, 32);
+        assert_eq!(config.linear_key_head_dim, 128);
+        assert_eq!(config.linear_value_head_dim, 128);
+        assert_eq!(config.linear_conv_kernel_dim, 4);
+        // QSA indexer.
+        assert_eq!(config.indexer_n_heads, 4);
+        assert_eq!(config.indexer_kv_heads, 1);
+        assert_eq!(config.indexer_head_dim, 128);
+        assert_eq!(config.indexer_budget, 2048);
+        assert_eq!(config.indexer_compress_ratio, 4);
+        // Hyper-connections.
+        assert_eq!(config.hc_count, 4);
+        assert_eq!(config.hc_lowrank, 256);
+        // MoE.
+        assert_eq!(
+            config.ffn,
+            Qwen4FfnConfig::Moe {
+                num_experts: 256,
+                top_k: 8,
+                intermediate_size: 512,
+                shared_intermediate_size: Some(512),
+                norm_topk_prob: true,
+            }
+        );
+        assert_eq!(config.num_experts, 256);
+        assert_eq!(config.num_experts_per_tok, 8);
+        // MTP head: one hybrid full-attention layer.
+        let mtp = config.mtp.as_ref().expect("native MTP head");
+        assert_eq!(mtp.num_hidden_layers, 1);
+        assert_eq!(mtp.layer_types, [LayerType::FullAttention]);
+        assert!(mtp.hybrid);
+        assert_eq!(mtp.rope_theta, 10_000_000.0);
+        assert_eq!(config.mtp_num_hidden_layers, 1);
+        assert!(!config.mtp_use_dedicated_embeddings);
+        assert_eq!(config.eos_token_id, 248_044);
+        assert!(!config.tie_word_embeddings);
+    }
+
+    /// PLE rows as the shard headers of the downloaded checkpoint declare them:
+    /// 128 shards of `[1_250_028, 128]` (16 heads x 8 values per row).
+    #[test]
+    fn the_35b_ple_geometry_matches_the_checkpoint_shard_headers() {
+        let config = Qwen4Config::from_nested_json(CONFIG_35B).unwrap();
+        let ple = config.ple.as_ref().expect("PLE");
+        assert_eq!((ple.layer, ple.layer_id), (1, 2));
+        assert_eq!(config.layer_types[ple.layer], LayerType::LinearAttention);
+        assert_eq!(ple.embed_dim, 2048);
+        assert_eq!(ple.conv_kernel_size, 4);
+        assert_eq!(ple.heads_per_ngram, 8);
+        assert_eq!(ple.head_count, 16);
+        assert_eq!(ple.ngram_size, 3);
+        assert_eq!(ple.multiplier_count, 3);
+        assert_eq!(ple.row_width, 128);
+        assert_eq!(ple.padding_multiple, 512);
+        assert_eq!(ple.ngram_vocab_size_base, 10_000_000);
+        assert_eq!(ple.shard_count, 128);
+        assert_eq!(ple.shard_rows, 1_250_028);
+        assert_eq!(ple.padded_rows, 128 * 1_250_028);
+        assert_eq!(ple.padded_rows, 160_003_584);
+        // The sixteen successive primes at or above the base.
+        let heads = ple_head_vocab_sizes(10_000_000, 16).unwrap();
+        assert_eq!((heads[0], heads[15]), (10_000_019, 10_000_339));
+        assert_eq!(heads.iter().sum::<u64>(), 160_003_086);
+        assert_eq!(ple.valid_rows, 160_003_086);
+        // The last shard keeps valid rows (the tail is padding only).
+        assert_eq!(ple.shard_valid_rows(0), 1_250_028);
+        assert_eq!(ple.shard_valid_rows(127), 160_003_086 - 127 * 1_250_028);
+        assert_eq!(ple.shard_valid_rows(128), 0);
+        // Mirrors.
+        assert_eq!(config.ple_layer_ids, vec![2]);
+        assert_eq!(config.ple_embed_dim, 2048);
+        assert_eq!(config.split_ngram_parts, 128);
+        assert_eq!(config.make_ngram_vocab_size_divisible_by, 512);
+        assert_eq!(config.ple_row_width(), 128);
+    }
+
+    #[test]
+    fn the_35b_config_parses_through_every_production_surface() {
+        let value = value_35b();
+        let from_value = Qwen4Config::from_value(&value).unwrap();
+        let from_json = Qwen4Config::from_json(CONFIG_35B).unwrap();
+        let from_meta = Qwen4Config::from_metadata_json(CONFIG_35B).unwrap();
+        assert_eq!(from_value, from_json);
+        assert_eq!(from_value, from_meta);
+        // The HFQ metadata envelope.
+        let envelope = serde_json::json!({ "config": value });
+        assert_eq!(Qwen4Config::from_value(&envelope).unwrap(), from_value);
+        // A raw text config (no nested envelope) parses to the same family.
+        let text = value_35b()["text_config"].clone();
+        let raw = Qwen4Config::from_value(&text).unwrap();
+        assert_eq!(raw.profile, Qwen4Profile::Moe35bA3b);
+        assert_eq!(raw.hidden_size, from_value.hidden_size);
+        // Flash-Next is unaffected and keeps its own family.
+        let flash = compact_test_config();
+        assert_eq!(flash.profile, Qwen4Profile::FlashNext);
+        assert_eq!(flash.profile.family(), Qwen4Family::FlashNext);
+        assert_eq!(flash.model_type, MODEL_TYPE);
+    }
+
+    #[test]
+    fn the_family_is_selected_by_model_type_never_by_geometry() {
+        // The architecture entry follows the family: the Flash-Next class name under the
+        // MoE model types is refused.
+        let mut value = value_35b();
+        value["architectures"] = serde_json::json!([ARCHITECTURE_NAME]);
+        let error = Qwen4Config::from_nested_value(&value).unwrap_err();
+        assert!(error.contains("architectures"), "{error}");
+        // Mixed families are refused.
+        let mut value = value_35b();
+        value["model_type"] = Value::String(MODEL_TYPE.into());
+        assert!(Qwen4Config::from_nested_value(&value).is_err());
+        let mut value = value_35b();
+        value["text_config"]["model_type"] = Value::String(TEXT_MODEL_TYPE.into());
+        assert!(Qwen4Config::from_nested_value(&value).is_err());
+        let error = Qwen4Config::from_value(&with_text(|text| {
+            text.insert("model_type".into(), Value::String("qwen4_other".into()));
+        }))
+        .unwrap_err();
+        assert!(error.contains("model_type"), "{error}");
+        // The developer marker is only defined for the Flash-Next family.
+        let mut value = value_35b();
+        value[PROFILE_KEY] = serde_json::json!({"id": "dev", "developer_only": true});
+        assert!(Qwen4Config::from_developer_value(&value).is_err());
+        assert!(Qwen4Config::from_value(&value).is_err());
+        // The reserved profile id cannot be claimed by a developer profile.
+        assert!(validate_profile_id(QWEN4_35B_A3B_PROFILE_ID).is_err());
+    }
+
+    #[test]
+    fn the_35b_structural_contract_is_enforced_not_flash_next_constants() {
+        // Config-driven: any other well-formed geometry of the family admits.
+        let wider = with_text(|text| {
+            text.insert("hidden_size".into(), 4096.into());
+            text.insert("num_experts".into(), 128.into());
+            text.insert("num_experts_per_tok".into(), 4.into());
+            text.insert("moe_intermediate_size".into(), 256.into());
+            text.insert("shared_expert_intermediate_size".into(), 256.into());
+        });
+        let config = Qwen4Config::from_nested_value(&wider).expect("geometry is config-driven");
+        assert_eq!((config.hidden_size, config.num_experts), (4096, 128));
+        // The structural requirements of the packed recipe are refused.
+        for (field, value, needle) in [
+            ("hidden_size", 2000, "MQ4G256V2"),
+            ("moe_intermediate_size", 100, "MQ4G128V2"),
+            ("mtp_num_hidden_layers", 2, "mtp_num_hidden_layers"),
+        ] {
+            let broken = with_text(|text| {
+                text.insert(field.into(), value.into());
+            });
+            let error = Qwen4Config::from_nested_value(&broken).unwrap_err();
+            assert!(error.contains(needle), "{field}: {error}");
+        }
+        let no_head = with_text(|text| {
+            text.remove("mtp");
+        });
+        assert!(Qwen4Config::from_nested_value(&no_head).is_err());
+        let no_ple = with_text(|text| {
+            text.remove("ple_layer_ids");
+        });
+        assert!(Qwen4Config::from_nested_value(&no_ple).is_err());
+        // PLE rows must be Q8F16-addressable (a multiple of 32 values per row).
+        let narrow_rows = with_text(|text| {
+            text.insert("ple_embed_dim".into(), 2080.into());
+        });
+        assert!(Qwen4Config::from_nested_value(&narrow_rows).is_err());
+        // The checkpoint's own n-gram vocabulary base is what the row count derives from.
+        let other_base = with_text(|text| {
+            text.insert("ngram_vocab_size_base".into(), 20_000_000.into());
+        });
+        let config = Qwen4Config::from_nested_value(&other_base).unwrap();
+        assert_eq!(config.ple.as_ref().unwrap().valid_rows, PLE_VALID_ROWS);
+    }
+
+    #[test]
+    fn the_35b_profile_has_no_flash_next_derived_forms() {
+        let config = Qwen4Config::from_nested_json(CONFIG_35B).unwrap();
+        assert!(config.clone().into_ar_only().is_err());
+        assert!(config.clone().into_stock_mtp().is_err());
+        assert!(config.trunk_shard_local(0, 2).is_err());
+        assert_eq!(config.trunk_shard, None);
+        // expert_keep's masked router kernel is the 512/10 geometry.
+        assert!(config.profile.is_packed_production());
+    }
+
+    #[test]
+    fn dflash2_mixed_read_selects_only_moe_35b() {
+        assert!(Qwen4Profile::Moe35bA3b.dflash2_mixed_read());
+        assert!(!Qwen4Profile::FlashNext.dflash2_mixed_read());
+        assert!(!Qwen4Profile::FlashNextArOnly.dflash2_mixed_read());
+        assert!(!Qwen4Profile::FlashNextStockMtp.dflash2_mixed_read());
+        assert!(!Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
+            id: "dev".into(),
+            equation_source: Qwen4EquationSource::PinnedUpstream,
+        })
+        .dflash2_mixed_read());
     }
 }

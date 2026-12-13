@@ -32,6 +32,8 @@ use crate::types::{
     TileImpl,
 };
 use hip_bridge::DeviceBuffer;
+use rdna_compute::gemv::Q8_0_DECODE_WIDE_MAX_K;
+use rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::sync::LazyLock;
 
@@ -96,9 +98,9 @@ fn need_projection_scratch(
 }
 
 /// Greedy EAGLE (`HIPFIRE_GEMMA4_EAGLE=1`) turns off the fusions that are not
-/// byte-identical to their unfused form and keeps batched Q8 GEMMs on the
-/// unchunked scalar kernel, so batched verify and single-row decode share one
-/// arithmetic.
+/// byte-identical to their unfused form and keeps batched Q8 projections in
+/// F32. On gfx1151, large-K prefill uses groups of decode-exact rows instead
+/// of the scalar GEMM. Small K retains the scalar prefill arithmetic.
 static EAGLE_STRICT: LazyLock<bool> = LazyLock::new(|| {
     hipfire_config::developer_var("HIPFIRE_GEMMA4_EAGLE")
         .ok()
@@ -115,7 +117,7 @@ static ROTATION: LazyLock<RotationFamily> = LazyLock::new(RotationFamily::new);
 /// Arches whose batched sandwich prefill admits the exact fused and wide
 /// routes below. Elsewhere batched rows take the per-row fallbacks.
 fn batched_fusion_arch(arch: &str) -> bool {
-    matches!(arch, "gfx1100" | "gfx1201")
+    matches!(arch, "gfx1100" | "gfx1151" | "gfx1201")
 }
 
 /// True while a calibration collector is armed. Routes that never
@@ -181,9 +183,8 @@ fn rotate_x_mq_rows(
 /// Kernel ladder of [`gemm_rows`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ladder {
-    /// gfx1151 Q8 takes the 4-warp 64x64 WMMA tile from 64 rows (the scalar
-    /// kernel under greedy EAGLE); every arch's other formats take their
-    /// batched GEMMs.
+    /// gfx1151 Q8 takes the 4-warp 64x64 WMMA tile from 64 rows outside
+    /// greedy EAGLE. Other formats take their batched GEMMs.
     Wide,
     /// Q8 takes the chunked GEMM at every row count; on gfx12 a prefill chunk
     /// of more than one row takes the residual WMMA GEMMs for MQ4/HFQ4. A
@@ -265,8 +266,22 @@ pub fn gemm_rows(
         DType::F32 => gpu
             .gemm_f32_batched(w.buf, x, y, w.m, w.k, rows)
             .map_err(hip),
+        // The narrow tile preserves the scalar GEMM's one FMA chain per lane.
+        // Small-K decode uses a different summation order.
+        DType::Q8_0
+            if strict
+                && gpu.arch_caps.is_gfx1151()
+                && rows > FEW_ROW_ROUTE_ROWS
+                && gpu.route_rows(rows) > gpu.few_row_limit()
+                && w.k > Q8_0_DECODE_WIDE_MAX_K
+                && w.k.is_multiple_of(64)
+                && (w.buf.buf.as_ptr() as usize).is_multiple_of(4) =>
+        {
+            gpu.gemv_q8_0_rows_exact(w.buf, x, y, w.m, w.k, rows)
+                .map_err(hip)
+        }
         DType::Q8_0 if strict => gpu
-            .gemm_q8_0_batched(w.buf, x, y, w.m, w.k, rows)
+            .gemm_q8_0_batched_f32_chunked(w.buf, x, y, w.m, w.k, rows)
             .map_err(hip),
         // gfx1151: the 4-warp 64x64 tile reads each weight tile once per 64
         // rows (the 16x16 kernel re-reads it per 16 rows); a sub-64 row tail
@@ -319,6 +334,19 @@ pub fn gemm_rows(
         DType::MQ6G256 => gpu
             .gemm_mq6g256_batched_lmhead(w.buf, x, y, w.m, w.k, rows)
             .map_err(hip),
+        // One row is the AR singleton, and the MQ4V2 GEMV writes Y outright.
+        // The plain GEMM below is zero + residual WMMA, and that zeroing is a
+        // host `hipMemset(&y)` — host work inside a forward body, which a
+        // retained PM4 tape cannot replay (`effect-incomplete capture`) and
+        // which the slots MoE body paid three times per layer. This mirrors
+        // `layer_ops::project_rotated`, whose one-row arm already keeps the
+        // GEMV for exactly the same reason. Multi-row keeps the WMMA GEMM.
+        // Multi-slot layer body on gfx1100 only (`slots_decode_scope`): every
+        // other caller (gemma4, muse-glimmer, single-slot qwen35) keeps the
+        // zero + WMMA GEMM and its bytes.
+        DType::MQ4G256V2 if rows == 1 && gpu.slots_decode_scope => {
+            gpu.gemv_mq4g256v2(w.buf, x, y, w.m, w.k).map_err(hip)
+        }
         DType::MQ4G256V2 => gpu.gemm_mq4g256v2(w.buf, x, y, w.m, w.k, rows).map_err(hip),
         // BF16 teachers (calibration): stage the F32 input to BF16 for the
         // MFMA GEMM, which resolves only where the arch has one.
@@ -517,6 +545,10 @@ impl SandwichStream<'_> {
         self.kernels == SandwichRoute::Wide && *EAGLE_STRICT
     }
 
+    fn fuse_batched_norms(&self, gpu: &Gpu) -> bool {
+        self.batched() && self.strict() && gpu.arch_caps.is_gfx1151()
+    }
+
     fn steps_route(&self) -> Option<StepsRoute> {
         match self.kernels {
             SandwichRoute::Wide => None,
@@ -596,6 +628,19 @@ impl SandwichStream<'_> {
         let (x, out_rows) = (self.x.sub_offset(0, n), out.sub_offset(0, n));
         match (post_norm, self.out) {
             (Some(post_norm), None) => {
+                if self.fuse_batched_norms(gpu) {
+                    return gpu
+                        .gemma4_rmsnorm_residual_f32(
+                            out,
+                            post_norm,
+                            self.residual,
+                            self.x,
+                            self.rows,
+                            self.hidden,
+                            self.post_eps,
+                        )
+                        .map_err(hip);
+                }
                 if !self.batched() && !self.strict() {
                     return gpu
                         .rmsnorm_residual_add_f32(
@@ -673,6 +718,13 @@ pub enum RopeKind {
     /// Rotate-half over the first `rot_dim` channels of each head (pair
     /// `(i, i + rot_dim / 2)`); channels `rot_dim..` pass through.
     PrefixHalfSplit { rot_dim: usize },
+    /// GPT-J pairing `(2i, 2i + 1)` over the first `rot_dim` channels of each
+    /// head; channels `rot_dim..` pass through (Cohere2).
+    Interleaved { rot_dim: usize },
+    /// Interleaved (t, h, w) multimodal RoPE, rotate-half over the first
+    /// `rot_dim` channels of each head with the frequency bands split by
+    /// `section`; positions are `[rows][3]` I32 (Qwen3.5). Batched rows only.
+    Mrope { rot_dim: usize, section: [usize; 3] },
     /// No rotation (NoPE layers).
     NoPe,
 }
@@ -684,14 +736,107 @@ pub struct Rope {
 }
 
 impl Rope {
+    /// The rotated channel span must be an even, non-zero prefix of the head
+    /// (the prefix kernels divide by it and index pairs below it);
+    /// `PartialHalved` may rotate zero pairs.
+    pub(crate) fn validate(&self, head_dim: usize) -> Result<(), DispatchError> {
+        let span = match self.kind {
+            RopeKind::RotateHalf | RopeKind::RotateHalfLlama3(_) | RopeKind::NoPe => {
+                return Ok(());
+            }
+            // Batched rows only; `validate_rows` checks its `rot_dim` and `section`.
+            RopeKind::Mrope { .. } => return Ok(()),
+            RopeKind::PartialHalved { rot_pairs } if 2 * rot_pairs <= head_dim => return Ok(()),
+            RopeKind::PartialHalved { rot_pairs } => 2 * rot_pairs,
+            RopeKind::PrefixHalfSplit { rot_dim } | RopeKind::Interleaved { rot_dim } => rot_dim,
+        };
+        if span == 0 || span % 2 != 0 || span > head_dim {
+            return Err(DispatchError::Hip(format!(
+                "rope {:?}: rotated span {span} must be even and in 2..={head_dim}",
+                self.kind
+            )));
+        }
+        Ok(())
+    }
+
     /// Rotated pairs in the whole-head rotate-half pairing; `None` when the
     /// pairing is a prefix of the head.
     fn halved_pairs(&self, head_dim: usize) -> Option<usize> {
         match self.kind {
             RopeKind::RotateHalf | RopeKind::RotateHalfLlama3(_) => Some(head_dim / 2),
             RopeKind::PartialHalved { rot_pairs } => Some(rot_pairs),
-            RopeKind::PrefixHalfSplit { .. } => None,
+            RopeKind::PrefixHalfSplit { .. }
+            | RopeKind::Interleaved { .. }
+            | RopeKind::Mrope { .. } => None,
             RopeKind::NoPe => Some(0),
+        }
+    }
+
+    /// Position entries per row: 3 for [`RopeKind::Mrope`], else 1.
+    pub(crate) fn positions_per_row(&self) -> usize {
+        match self.kind {
+            RopeKind::Mrope { .. } => 3,
+            _ => 1,
+        }
+    }
+
+    /// Launch-free checks of a batched RoPE: whole rows of positions, Q/K
+    /// holding those rows, and an mRoPE `rot_dim`/`section` the kernel reads.
+    pub(crate) fn validate_rows(
+        &self,
+        positions: &GpuTensor,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), DispatchError> {
+        let per_row = self.positions_per_row();
+        let rows = positions.numel() / per_row;
+        let elems = |heads: usize| rows.checked_mul(heads)?.checked_mul(head_dim);
+        let fits = |t: &GpuTensor, heads: usize| elems(heads).is_some_and(|n| t.numel() >= n);
+        if positions.numel() % per_row != 0
+            || !fits(q, n_heads)
+            || (n_kv_heads > 0 && !fits(k, n_kv_heads))
+        {
+            return Err(DispatchError::Hip(format!(
+                "rope: {} positions ({per_row}/row), q {} / k {} elements for {n_heads}/{n_kv_heads} heads of {head_dim}",
+                positions.numel(),
+                q.numel(),
+                k.numel()
+            )));
+        }
+        if let RopeKind::Mrope { rot_dim, section } = self.kind {
+            if rot_dim > head_dim
+                || rot_dim % 2 != 0
+                || section.iter().sum::<usize>() != rot_dim / 2
+            {
+                return Err(DispatchError::Hip(format!(
+                    "rope: mRoPE rot_dim {rot_dim} / section {section:?} invalid for head_dim {head_dim}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every launch-free check of a `Step::Rope`: the rotated span on both
+    /// routes, the row extents when batched; mRoPE has no single-row route.
+    pub(crate) fn validate_step(
+        &self,
+        positions: Option<&GpuTensor>,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), DispatchError> {
+        self.validate(head_dim)?;
+        match positions {
+            Some(p) => self.validate_rows(p, q, k, n_heads, n_kv_heads, head_dim),
+            None if matches!(self.kind, RopeKind::Mrope { .. }) => Err(DispatchError::Hip(
+                "mRoPE has no single-row route; pass per-row positions".into(),
+            )),
+            None => Ok(()),
         }
     }
 
@@ -711,6 +856,11 @@ impl Rope {
         let theta = self.theta;
         match self.kind {
             RopeKind::NoPe => Ok(()),
+            RopeKind::Mrope { .. } => {
+                return Err(DispatchError::Hip(
+                    "mRoPE has no single-row route; pass per-row positions".into(),
+                ))
+            }
             RopeKind::RotateHalf => {
                 gpu.rope_f32(q, k, pos_buf, n_heads, n_kv_heads, head_dim, theta)
             }
@@ -745,6 +895,11 @@ impl Rope {
                     });
                 }
             }
+            #[cfg(feature = "deltanet")]
+            RopeKind::Interleaved { rot_dim } => gpu
+                .rope_interleaved_f32(q, k, pos_buf, n_heads, n_kv_heads, head_dim, rot_dim, theta),
+            #[cfg(not(feature = "deltanet"))]
+            RopeKind::Interleaved { .. } => return Err(interleaved_needs_deltanet()),
         }
         .map_err(hip)
     }
@@ -774,14 +929,65 @@ impl Rope {
             RopeKind::PartialHalved { rot_pairs } => gpu.rope_partial_halved_f32_batched(
                 q, k, positions, n_heads, n_kv_heads, head_dim, rot_pairs, theta, rows,
             ),
-            RopeKind::PrefixHalfSplit { .. } => {
-                return Err(DispatchError::Hip(
-                    "prefix half-split RoPE is single-row only".into(),
-                ))
+            RopeKind::PrefixHalfSplit { rot_dim } => {
+                if gpu.flags.rope_interleaved_legacy {
+                    return Err(DispatchError::Hip(
+                        "prefix half-split RoPE refuses HIPFIRE_ROPE_INTERLEAVED_LEGACY".into(),
+                    ));
+                }
+                // Positions are absolute, so no compacted-KV phase offset.
+                #[cfg(feature = "deltanet")]
+                {
+                    gpu.rope_partial_interleaved_f32_batched(
+                        q, k, positions, n_heads, n_kv_heads, head_dim, rot_dim, theta, rows, 0,
+                    )
+                }
+                #[cfg(not(feature = "deltanet"))]
+                {
+                    let _ = rot_dim;
+                    return Err(DispatchError::UnsupportedVariant {
+                        family: "rope",
+                        variant: "prefix-half-split-requires-deltanet",
+                        arch: "",
+                        quant: "",
+                    });
+                }
             }
+            #[cfg(feature = "deltanet")]
+            RopeKind::Interleaved { rot_dim } => gpu.rope_interleaved_f32_batched(
+                q, k, positions, n_heads, n_kv_heads, head_dim, rot_dim, theta, rows,
+            ),
+            #[cfg(not(feature = "deltanet"))]
+            RopeKind::Interleaved { .. } => return Err(interleaved_needs_deltanet()),
+            #[cfg(feature = "deltanet")]
+            RopeKind::Mrope { rot_dim, section } => gpu.rope_mrope_halfsplit_f32_batched(
+                q,
+                k,
+                &positions.buf,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                rot_dim,
+                theta,
+                rows,
+                0,
+                section,
+            ),
+            #[cfg(not(feature = "deltanet"))]
+            RopeKind::Mrope { .. } => return Err(interleaved_needs_deltanet()),
             RopeKind::NoPe => return Ok(()),
         }
         .map_err(hip)
+    }
+}
+
+#[cfg(not(feature = "deltanet"))]
+fn interleaved_needs_deltanet() -> DispatchError {
+    DispatchError::UnsupportedVariant {
+        family: "rope",
+        variant: "interleaved-requires-deltanet",
+        arch: "",
+        quant: "",
     }
 }
 
@@ -823,6 +1029,35 @@ pub enum KvRoute<'a> {
         kv_rows: usize,
         context: Option<DraftContext<'a>>,
     },
+    /// Continuous-batch lanes over a lane-major absolute-position Q8 cache:
+    /// row `r` is lane `r` (or lane `row_lanes.map[r]`) at its own position
+    /// `positions[r]`, and lane `l`'s cache is the `lane_capacity` rows from
+    /// row `l * lane_capacity`. Rows outside `active_mask` neither write nor
+    /// attend. A K=V sublayer writes its K rows as V; a query-only sublayer
+    /// (KV sharing) attends the lanes its source layer wrote. The per-head
+    /// kernel sizes its LDS by `lane_capacity` (see
+    /// `Gpu::attention_q8_0_kv_independent_max_lane_capacity`). With
+    /// `flash_partials` and `row_lanes == None`, a geometry that
+    /// `Gpu::attention_flash_q8_0_lanes_gemma_admitted` admits takes the
+    /// split-K lane pair instead (the buffer holds
+    /// `attention_flash_q8_0_lanes_gemma_partials_len` floats).
+    Lanes {
+        lane_capacity: usize,
+        active_mask: u64,
+        row_lanes: Option<RowLanes<'a>>,
+        flash_partials: Option<&'a GpuTensor>,
+    },
+}
+
+/// The lane of each row of a [`KvRoute::Lanes`] attention, so a lane can take
+/// several rows at consecutive positions (a speculative verify block): every
+/// row writes its K/V row and then attends its lane through its own position.
+/// The caller keeps every `map` entry below `lanes`.
+#[derive(Clone, Copy)]
+pub struct RowLanes<'a> {
+    /// `[rows]` i32 lane indices.
+    pub map: &'a GpuTensor,
+    pub lanes: usize,
 }
 
 /// Context rows of a [`KvRoute::Draft`] attention: `delta` rows new since
@@ -1003,6 +1238,9 @@ impl SandwichAttentionOp<'_> {
             need(self.k, kv_len, L, "k")?;
             need(self.v, kv_len, L, "v")?;
         }
+        if matches!(self.rope.kind, RopeKind::Mrope { .. }) {
+            return Err(invalid(format!("{L}: mRoPE is an encoder-only RoPE")));
+        }
         if s.batched() {
             let positions = self
                 .positions
@@ -1034,7 +1272,9 @@ impl SandwichAttentionOp<'_> {
         let kv = &self.kv;
         // Tier and windowed caches are position-indexed (row `t` holds
         // position `t`); a draft attends its own uncached rows.
-        if !matches!(kv.route, KvRoute::Draft { .. }) && self.position + rows > kv.physical_cap {
+        let position_indexed =
+            matches!(kv.route, KvRoute::Tier { .. } | KvRoute::WindowedQ8 { .. });
+        if position_indexed && self.position + rows > kv.physical_cap {
             return Err(invalid(format!(
                 "{L}: rows {}..{} outside a cache of {} rows",
                 self.position,
@@ -1105,6 +1345,34 @@ impl SandwichAttentionOp<'_> {
                 need(kv.v_cache, kv_all, L, "draft V")?;
                 if let Some(c) = context {
                     need(c.positions, c.rows, L, "context positions")?;
+                }
+                Ok(())
+            }
+            KvRoute::Lanes {
+                lane_capacity,
+                active_mask,
+                row_lanes,
+                ..
+            } => {
+                if !s.batched() || rows > 64 {
+                    return Err(invalid(format!(
+                        "{L}: lanes need 1..=64 batched rows, got {rows}"
+                    )));
+                }
+                if let Some(m) = row_lanes {
+                    need(m.map, rows, L, "row lanes")?;
+                }
+                let lanes = row_lanes.map_or(rows, |m| m.lanes);
+                if *lane_capacity == 0 || lanes * lane_capacity > kv.physical_cap {
+                    return Err(invalid(format!(
+                        "{L}: {lanes} lanes of {lane_capacity} rows outside a cache of {} rows",
+                        kv.physical_cap
+                    )));
+                }
+                if rows < 64 && active_mask >> rows != 0 {
+                    return Err(invalid(format!(
+                        "{L}: active mask {active_mask:#x} names rows past {rows}"
+                    )));
                 }
                 Ok(())
             }
@@ -1251,34 +1519,50 @@ impl SandwichAttentionOp<'_> {
         let eps = s.eps;
         let rows = s.rows;
         let (n_heads, n_kv, hd) = (self.n_heads, self.n_kv_heads, self.head_dim);
-        if let Some(ones) = self.kv_proj.as_ref().and_then(|p| p.v_norm) {
-            gpu.rmsnorm_batched(self.v, ones, self.v, rows * n_kv, hd, eps)
-                .map_err(hip)?;
-        }
-        let fused_pairs = self.rope.halved_pairs(hd).filter(|_| !s.strict());
-        if let (false, Some(p), Some(rot_pairs)) = (s.batched(), &self.kv_proj, fused_pairs) {
-            return gpu
-                .fused_gemma4_qk_norm_rope_f32(
-                    self.q,
-                    self.k,
-                    self.q_norm,
-                    p.k_norm,
-                    self.pos_buf,
-                    n_heads,
-                    n_kv,
-                    hd,
-                    rot_pairs,
-                    self.q_scale,
-                    self.rope.theta,
-                    eps,
-                )
-                .map_err(hip);
-        }
-        gpu.rmsnorm_batched(self.q, self.q_norm, self.q, rows * n_heads, hd, eps)
+        if let Some(p) = self.kv_proj.as_ref().filter(|_| s.fuse_batched_norms(gpu)) {
+            gpu.gemma4_rmsnorm_qkv_f32(
+                self.q,
+                self.q_norm,
+                self.k,
+                p.k_norm,
+                self.v,
+                p.v_norm,
+                rows * n_heads,
+                rows * n_kv,
+                hd,
+                eps,
+            )
             .map_err(hip)?;
-        if let Some(p) = &self.kv_proj {
-            gpu.rmsnorm_batched(self.k, p.k_norm, self.k, rows * n_kv, hd, eps)
+        } else {
+            if let Some(ones) = self.kv_proj.as_ref().and_then(|p| p.v_norm) {
+                gpu.rmsnorm_batched(self.v, ones, self.v, rows * n_kv, hd, eps)
+                    .map_err(hip)?;
+            }
+            let fused_pairs = self.rope.halved_pairs(hd).filter(|_| !s.strict());
+            if let (false, Some(p), Some(rot_pairs)) = (s.batched(), &self.kv_proj, fused_pairs) {
+                return gpu
+                    .fused_gemma4_qk_norm_rope_f32(
+                        self.q,
+                        self.k,
+                        self.q_norm,
+                        p.k_norm,
+                        self.pos_buf,
+                        n_heads,
+                        n_kv,
+                        hd,
+                        rot_pairs,
+                        self.q_scale,
+                        self.rope.theta,
+                        eps,
+                    )
+                    .map_err(hip);
+            }
+            gpu.rmsnorm_batched(self.q, self.q_norm, self.q, rows * n_heads, hd, eps)
                 .map_err(hip)?;
+            if let Some(p) = &self.kv_proj {
+                gpu.rmsnorm_batched(self.k, p.k_norm, self.k, rows * n_kv, hd, eps)
+                    .map_err(hip)?;
+            }
         }
         scale(gpu, self.q, self.q_scale)?;
         let rope_kv = if self.kv_proj.is_some() { n_kv } else { 0 };
@@ -1326,6 +1610,18 @@ impl SandwichAttentionOp<'_> {
             KvRoute::Draft { kv_rows, context } => {
                 self.attend_draft(gpu, ctx, *kv_rows, context.as_ref())
             }
+            KvRoute::Lanes {
+                lane_capacity,
+                active_mask,
+                row_lanes,
+                flash_partials,
+            } => self.attend_lanes(
+                gpu,
+                *lane_capacity,
+                *active_mask,
+                row_lanes.map(|m| m.map),
+                *flash_partials,
+            ),
         }
     }
 
@@ -1650,6 +1946,86 @@ impl SandwichAttentionOp<'_> {
             0,
             0,
             kv.window as i32,
+        )
+        .map_err(hip)
+    }
+
+    /// [`KvRoute::Lanes`]: masked per-lane K/V writes (a query-only sublayer
+    /// writes none), then per-lane causal attention, windowed on sliding
+    /// layers: the split-K lane pair where admitted without `row_lane`, else
+    /// the per-head kernel (with `row_lane`, row `r` belongs to lane
+    /// `row_lane[r]`).
+    fn attend_lanes(
+        &self,
+        gpu: &mut Gpu,
+        lane_capacity: usize,
+        active_mask: u64,
+        row_lane: Option<&GpuTensor>,
+        flash_partials: Option<&GpuTensor>,
+    ) -> Result<(), DispatchError> {
+        let kv = &self.kv;
+        let (n_heads, n_kv, hd, rows) = (
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            self.stream.rows,
+        );
+        let positions = self.positions()?;
+        let writes = [(kv.k_cache, self.k), (kv.v_cache, self.v)];
+        for (cache, src) in writes.into_iter().filter(|_| self.kv_proj.is_some()) {
+            gpu.kv_cache_write_q8_0_independent_masked(
+                cache,
+                src,
+                positions,
+                n_kv,
+                hd,
+                rows,
+                lane_capacity,
+                active_mask,
+                row_lane,
+            )
+            .map_err(hip)?;
+        }
+        // The split-K pair indexes q, output, partials and positions by lane
+        // (grid z), so it needs batch row `r` to be lane `r` (`row_lane.is_none()`).
+        if let Some(partials) = split_k_lanes_partials(
+            flash_partials,
+            row_lane,
+            gpu.attention_flash_q8_0_lanes_gemma_admitted(n_heads, n_kv, hd, lane_capacity),
+        ) {
+            return gpu
+                .attention_flash_q8_0_lanes_gemma(
+                    self.q,
+                    kv.k_cache,
+                    kv.v_cache,
+                    self.attn_out,
+                    positions,
+                    n_heads,
+                    n_kv,
+                    hd,
+                    lane_capacity,
+                    rows,
+                    active_mask,
+                    kv.window,
+                    partials,
+                )
+                .map_err(hip);
+        }
+        gpu.attention_q8_0_kv_independent_masked_windowed(
+            self.q,
+            kv.k_cache,
+            kv.v_cache,
+            self.attn_out,
+            positions,
+            n_heads,
+            n_kv,
+            hd,
+            lane_capacity,
+            lane_capacity,
+            rows,
+            active_mask,
+            kv.window,
+            row_lane,
         )
         .map_err(hip)
     }
@@ -2275,6 +2651,19 @@ pub fn execute_parallel_moe_mlp(
                 }
             }
         }
+        if s.fuse_batched_norms(gpu) {
+            return gpu
+                .gemma4_rmsnorm_residual_f32(
+                    dense_out,
+                    op.post_norm,
+                    s.residual,
+                    s.x,
+                    s.rows,
+                    s.hidden,
+                    s.eps,
+                )
+                .map_err(hip);
+        }
         s.norm(gpu, dense_out, op.post_norm, s.normed)?;
     }
     s.restore_residual(gpu)?;
@@ -2633,6 +3022,36 @@ pub fn execute_softcap(gpu: &mut Gpu, op: &SoftcapOp<'_>) -> Result<(), Dispatch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rope_span_must_be_an_even_nonzero_head_prefix() {
+        let rope = |kind| Rope { kind, theta: 1e4 };
+        for rot_dim in [0, 3, 130, 256] {
+            assert!(
+                rope(RopeKind::Interleaved { rot_dim })
+                    .validate(128)
+                    .is_err(),
+                "{rot_dim}"
+            );
+            assert!(
+                rope(RopeKind::PrefixHalfSplit { rot_dim })
+                    .validate(128)
+                    .is_err(),
+                "{rot_dim}"
+            );
+        }
+        for rot_dim in [2, 64, 128] {
+            assert!(rope(RopeKind::Interleaved { rot_dim })
+                .validate(128)
+                .is_ok());
+        }
+        assert!(rope(RopeKind::PartialHalved { rot_pairs: 0 })
+            .validate(128)
+            .is_ok());
+        assert!(rope(RopeKind::PartialHalved { rot_pairs: 65 })
+            .validate(128)
+            .is_err());
+    }
     use crate::pipeline::gated_mlp::{Activation, GatedMlpScratch, MlpLadder, MlpStorage, RmsNorm};
 
     /// A launch-free F32 tensor of `elements` at `addr` (never dereferenced).
@@ -2654,6 +3073,57 @@ mod tests {
             lloyd_lut_e4m3: None,
             lloyd_lut_f16: None,
             lloyd_lut_c16: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "needs gfx1151 and HIPFIRE_GEMMA4_EAGLE=1"]
+    fn strict_q8_prefill_matches_scalar_bits() {
+        let mut gpu = Gpu::init().unwrap();
+        assert!(gpu.arch_caps.is_gfx1151());
+        assert!(*EAGLE_STRICT, "set HIPFIRE_GEMMA4_EAGLE=1");
+        let ctx = DispatchCtx::new(&gpu);
+        const M: usize = 13;
+        let capacity = 65;
+        for k in [1536, 2816] {
+            let bytes: Vec<u8> = (0..M * (k / 32) * 34)
+                .map(|i| match i % 34 {
+                    0 => (i * 13) as u8,
+                    1 => 0x28,
+                    _ => (i * 7919 % 251) as u8,
+                })
+                .collect();
+            let xf: Vec<f32> = (0..capacity * k)
+                .map(|i| (i * 23 % 97) as f32 / 97.0 - 0.5)
+                .collect();
+            let w = gpu.upload_raw(&bytes, &[bytes.len()]).unwrap();
+            let x = gpu.upload_f32(&xf, &[capacity * k]).unwrap();
+            let scalar = gpu.zeros(&[capacity * M], DType::F32).unwrap();
+            let out = gpu.zeros(&[(capacity + 1) * M], DType::F32).unwrap();
+            for rows in [9, 15, 16, capacity] {
+                gpu.gemm_q8_0_batched(&w, &x, &scalar, M, k, rows).unwrap();
+                gemm_rows(
+                    &mut gpu,
+                    &ctx,
+                    &weight(&w, M, k),
+                    GemvInput::Raw(&x),
+                    &out,
+                    &x,
+                    None,
+                    rows,
+                    Ladder::Wide,
+                )
+                .unwrap();
+                let expected = gpu.download_f32(&scalar).unwrap();
+                let got = gpu.download_f32(&out).unwrap();
+                for (i, (&a, &b)) in expected.iter().zip(&got).take(rows * M).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "K={k} rows={rows} cell={i}");
+                }
+                assert!(got[rows * M..].iter().all(|v| v.to_bits() == 0));
+            }
+            for t in [w, x, scalar, out] {
+                gpu.free_tensor(t).unwrap();
+            }
         }
     }
 
@@ -2690,7 +3160,7 @@ mod tests {
                 activation: Activation::GeluTanh,
                 storage: MlpStorage::F32,
                 output: MlpOutput::Write(t),
-                ladder: MlpLadder::SandwichWide,
+                ladder: MlpLadder::SandwichWide(RowsRoute::Prefill),
                 scratch: GatedMlpScratch {
                     gate: t,
                     up: t,
@@ -2855,6 +3325,22 @@ mod windowed_q8_rows_tests {
     }
 }
 
+/// Return `flash_partials` only when [`SandwichAttentionOp::attend_lanes`] can
+/// run the split-K Gemma 4 lane pair. The split-K kernels index query, output,
+/// partials and positions by `blockIdx.z`, so they require batch row `r` to be
+/// lane `r` (`row_lane.is_none()`).
+fn split_k_lanes_partials<'a>(
+    flash_partials: Option<&'a GpuTensor>,
+    row_lane: Option<&GpuTensor>,
+    admitted: bool,
+) -> Option<&'a GpuTensor> {
+    if row_lane.is_none() && admitted {
+        flash_partials
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod validation_tests {
     use super::*;
@@ -2893,6 +3379,51 @@ mod validation_tests {
         position: usize,
         rows: usize,
     ) -> Result<(), DispatchError> {
+        check_full(
+            route,
+            kernels,
+            position,
+            rows,
+            RopeKind::NoPe,
+            windowed_q8(),
+        )
+    }
+
+    fn windowed_q8() -> KvRoute<'static> {
+        KvRoute::WindowedQ8 {
+            tiled: None,
+            rows_flash: None,
+        }
+    }
+
+    fn check_rope(
+        route: RowsRoute,
+        kernels: SandwichRoute,
+        position: usize,
+        rows: usize,
+        rope: RopeKind,
+    ) -> Result<(), DispatchError> {
+        check_full(route, kernels, position, rows, rope, windowed_q8())
+    }
+
+    fn check_kv(
+        route: RowsRoute,
+        kernels: SandwichRoute,
+        position: usize,
+        rows: usize,
+        kv_route: KvRoute<'_>,
+    ) -> Result<(), DispatchError> {
+        check_full(route, kernels, position, rows, RopeKind::NoPe, kv_route)
+    }
+
+    fn check_full(
+        route: RowsRoute,
+        kernels: SandwichRoute,
+        position: usize,
+        rows: usize,
+        rope: RopeKind,
+        kv_route: KvRoute<'_>,
+    ) -> Result<(), DispatchError> {
         let big = tensor(16 * DIM * CAP);
         let pos_buf = unsafe { DeviceBuffer::from_raw(std::ptr::dangling_mut(), 4) };
         let op = SandwichAttentionOp {
@@ -2924,7 +3455,7 @@ mod validation_tests {
             }),
             q_scale: 1.0,
             rope: Rope {
-                kind: RopeKind::NoPe,
+                kind: rope,
                 theta: 1.0,
             },
             kv: SandwichKv {
@@ -2932,10 +3463,7 @@ mod validation_tests {
                 v_cache: &big,
                 physical_cap: CAP,
                 window: 0,
-                route: KvRoute::WindowedQ8 {
-                    tiled: None,
-                    rows_flash: None,
-                },
+                route: kv_route,
             },
             pos_buf: &pos_buf,
             attend_through: None,
@@ -2989,5 +3517,170 @@ mod validation_tests {
             check(RowsRoute::Decode, SandwichRoute::Wide, 8, 1),
             "windowed Q8 KV needs the steps route",
         );
+    }
+
+    #[test]
+    fn sandwich_attention_refuses_mrope() {
+        let mrope = RopeKind::Mrope {
+            rot_dim: DIM,
+            section: [DIM / 4, DIM / 8, DIM / 8],
+        };
+        refused(
+            check_rope(RowsRoute::Prefill, STEPS, 8, 4, mrope),
+            "encoder-only",
+        );
+    }
+
+    /// Batched RoPE of 4 rows, 2 Q heads of 8 and `n_kv` K heads.
+    fn rope_rows(
+        kind: RopeKind,
+        positions: usize,
+        q: usize,
+        k: usize,
+        n_kv: usize,
+    ) -> Result<(), DispatchError> {
+        Rope { kind, theta: 1.0 }.validate_rows(
+            &tensor(positions),
+            &tensor(q),
+            &tensor(k),
+            2,
+            n_kv,
+            8,
+        )
+    }
+
+    #[test]
+    fn batched_rope_takes_whole_rows_and_a_readable_mrope() {
+        let full = 4 * 2 * 8;
+        let m = RopeKind::Mrope {
+            rot_dim: 8,
+            section: [2, 1, 1],
+        };
+        assert!(rope_rows(m, 12, full, full, 2).is_ok());
+        assert!(rope_rows(m, 11, full, full, 2).is_err(), "partial row");
+        assert!(rope_rows(m, 12, full - 1, full, 2).is_err(), "short q");
+        assert!(rope_rows(m, 12, full, full - 1, 2).is_err(), "short k");
+        assert!(rope_rows(m, 12, full, 0, 0).is_ok(), "no K heads: k unread");
+        let partial = RopeKind::Mrope {
+            rot_dim: 4,
+            section: [1, 1, 0],
+        };
+        assert!(rope_rows(partial, 12, full, full, 2).is_ok());
+        for (rot_dim, section) in [
+            (16, [4, 2, 2]),
+            (7, [2, 1, 0]),
+            (8, [2, 2, 1]),
+            (8, [1, 1, 1]),
+        ] {
+            let kind = RopeKind::Mrope { rot_dim, section };
+            assert!(rope_rows(kind, 12, full, full, 2).is_err(), "{kind:?}");
+        }
+        assert!(rope_rows(RopeKind::RotateHalf, 4, full, full, 2).is_ok());
+        assert!(rope_rows(RopeKind::RotateHalf, 5, full, full, 2).is_err());
+        // A head count whose element bound overflows must be refused, not wrap to 0.
+        let rope = Rope {
+            kind: RopeKind::RotateHalf,
+            theta: 1.0,
+        };
+        let (p, t) = (tensor(4), tensor(full));
+        assert!(rope
+            .validate_rows(&p, &t, &t, usize::MAX / 4 + 1, 0, 8)
+            .is_err());
+    }
+
+    #[test]
+    fn rope_step_checks_the_span_on_both_routes() {
+        let full = 4 * 2 * 8;
+        let (p, t) = (tensor(4), tensor(full));
+        for kind in [
+            RopeKind::Interleaved { rot_dim: 10 },
+            RopeKind::Interleaved { rot_dim: 0 },
+            RopeKind::PrefixHalfSplit { rot_dim: 3 },
+            RopeKind::PartialHalved { rot_pairs: 5 },
+        ] {
+            let rope = Rope { kind, theta: 1.0 };
+            for positions in [None, Some(&p)] {
+                let r = rope.validate_step(positions, &t, &t, 2, 2, 8);
+                assert!(r.is_err(), "{kind:?} batched={}", positions.is_some());
+            }
+        }
+        let ok = Rope {
+            kind: RopeKind::Interleaved { rot_dim: 8 },
+            theta: 1.0,
+        };
+        assert!(ok.validate_step(Some(&p), &t, &t, 2, 2, 8).is_ok());
+        assert!(ok.validate_step(None, &t, &t, 2, 2, 8).is_ok());
+        let mrope = Rope {
+            kind: RopeKind::Mrope {
+                rot_dim: 8,
+                section: [2, 1, 1],
+            },
+            theta: 1.0,
+        };
+        assert!(mrope.validate_step(None, &t, &t, 2, 2, 8).is_err());
+    }
+
+    #[test]
+    fn lanes_stay_inside_their_cache_and_mask() {
+        let lanes = |lane_capacity, active_mask| KvRoute::Lanes {
+            lane_capacity,
+            active_mask,
+            row_lanes: None,
+            flash_partials: None,
+        };
+        assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 4, lanes(CAP / 4, 0b1011)).is_ok());
+        // Gemma 4 runs its rows on the Wide ladder.
+        let wide = SandwichRoute::Wide;
+        assert!(check_kv(RowsRoute::Prefill, wide, 0, 4, lanes(CAP / 4, 0b1111)).is_ok());
+        refused(
+            check_kv(RowsRoute::Prefill, STEPS, 0, 4, lanes(CAP / 4 + 1, 0b1111)),
+            "4 lanes of 17 rows outside a cache of 64 rows",
+        );
+        refused(
+            check_kv(RowsRoute::Prefill, STEPS, 0, 4, lanes(CAP / 4, 0b10001)),
+            "names rows past 4",
+        );
+        refused(
+            check_kv(RowsRoute::Decode, STEPS, 0, 1, lanes(CAP, 1)),
+            "lanes need 1..=64 batched rows",
+        );
+    }
+
+    #[test]
+    fn mapped_rows_bound_the_arena_by_their_lane_count() {
+        let map = tensor(4);
+        let mapped = |lane_capacity, lanes, map| KvRoute::Lanes {
+            lane_capacity,
+            active_mask: 0b1111,
+            row_lanes: Some(RowLanes { map, lanes }),
+            flash_partials: None,
+        };
+        // Four rows of two lanes fit lanes twice as long as four lanes.
+        assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 4, mapped(CAP / 2, 2, &map)).is_ok());
+        refused(
+            check_kv(
+                RowsRoute::Prefill,
+                STEPS,
+                0,
+                4,
+                mapped(CAP / 2 + 1, 2, &map),
+            ),
+            "2 lanes of 33 rows outside a cache of 64 rows",
+        );
+        let short = tensor(3);
+        refused(
+            check_kv(RowsRoute::Prefill, STEPS, 0, 4, mapped(CAP / 2, 2, &short)),
+            "row lanes holds 3 elements, needs 4",
+        );
+    }
+
+    #[test]
+    fn split_k_lanes_rejects_mapped_rows() {
+        let partials = tensor(64);
+        let map = tensor(4);
+        assert!(split_k_lanes_partials(Some(&partials), None, true).is_some());
+        assert!(split_k_lanes_partials(Some(&partials), Some(&map), true).is_none());
+        assert!(split_k_lanes_partials(Some(&partials), None, false).is_none());
+        assert!(split_k_lanes_partials(None, None, true).is_none());
     }
 }

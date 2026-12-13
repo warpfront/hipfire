@@ -1,0 +1,10 @@
+{
+  "schema": "railgun.g4.probe_prebuilt.v1",
+  "source": "g4_probe.hip",
+  "source_sha256": "d04abcf925192576359b77a3a800e481be333bd68e72bfc65aab691daed40b83",
+  "compiler": "hipcc 7.16.26385 (AMD clang 24.0.0git d6f6cb691863), --genco -O3",
+  "objects": {
+    "gfx1100": {"file": "g4_probe.gfx1100.co", "sha256": "a48f7a0589dcc3df82ea06ff09ecdf2090e41e1c79f0e26e9102732e7c1ced11"},
+    "gfx1201": {"file": "g4_probe.gfx1201.co", "sha256": "f4efc6cbd6d144487757bbda80614e8444d639bcac71d54a1fbd160c94dedfaf"}
+  }
+}

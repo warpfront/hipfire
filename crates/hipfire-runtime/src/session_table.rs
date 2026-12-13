@@ -89,6 +89,15 @@ pub struct Session {
     /// session's physical pages are lost (swap/cold), because the radix's
     /// handles no longer describe the restored pages.
     pub published_boundary: usize,
+    /// Highest full-page boundary this session has ever published into the
+    /// cross-session prefix cache. Separate from `published_boundary` on
+    /// purpose: this one is NOT reset when the session leaves its slot
+    /// (`mark_cold`/`mark_swapped`). The session-aware cache reclaim walks
+    /// `tokens[..prefix_boundary]` and soft-protects the radix path it still
+    /// finds, so a parked session keeps its KV reusable until TTL/close or
+    /// real pressure. Publication still uses `published_boundary`, clamped to
+    /// the turn's actual reuse point, so a lost cache never creates a gap.
+    pub prefix_boundary: usize,
     /// Monotonic stamp for LRU. Bumped by `touch`.
     pub last_used: u64,
     /// Wall-clock time of the last use/refresh. The idle sweep ages parked
@@ -150,6 +159,7 @@ impl SessionTable {
                 rope_delta: 0,
                 has_image: false,
                 published_boundary: 0,
+                prefix_boundary: 0,
                 admitted: true,
                 last_used: {
                     self.clock += 1;
@@ -242,7 +252,7 @@ impl SessionTable {
         Ok(plan)
     }
 
-    /// Find a resident, non-busy session whose conversation `convo` is one user
+    /// Find a non-busy session whose conversation `convo` is one user
     /// turn shorter than `want` and a prefix of it — i.e. `want` continues it.
     ///
     /// Exactly one turn shorter, not merely a prefix: a session two turns
@@ -250,6 +260,13 @@ impl SessionTable {
     /// appending the newest user turn to it would skip a turn.
     /// Returns None when more than one non-busy matching candidate exists —
     /// an LRU pick among duplicates would append to the wrong session.
+    ///
+    /// Residency is NOT a filter. The idle paged reclaim parks sessions Cold
+    /// instead of closing them, and a Cold session still owns its conversation
+    /// and tokens; a user turn after that idle gap must find the same id or
+    /// `admit` mints a new one and strands a row per turn. A Cold match has no
+    /// KV to extend, so the caller must route it through `reopen_cold` and a
+    /// re-prefill of the FULL prompt, never the resident-extension path.
     pub fn find_continuation(&self, want: &[u64], busy: &[SessionId]) -> Option<SessionId> {
         if want.len() < 2 {
             return None;
@@ -257,9 +274,6 @@ impl SessionTable {
         let expect = &want[..want.len() - 1];
         let mut candidates: Vec<(u64, u64)> = Vec::new();
         for (id, s) in self.sessions.iter() {
-            if s.residency == Residency::Cold {
-                continue;
-            }
             if s.convo.as_slice() != expect {
                 continue;
             }
@@ -287,7 +301,11 @@ impl SessionTable {
     /// session was touched last, not to the one that emitted the calls being
     /// answered. The caller identifies the session from the tool-call ids it
     /// handed the client; this only re-checks the session is still that
-    /// conversation, so a stale or evicted id falls back to a cold prefill.
+    /// conversation. A `Cold` session still owns its id, tokens and
+    /// conversation: the idle KV reclaim parks resident sessions cold
+    /// instead of closing them, and the caller re-enters this id through the
+    /// cold admit path (a re-prefill under the same id), never a new id.
+    /// `None` means the id is unknown or its conversation moved on.
     pub fn confirm_reentry(
         &self,
         id: SessionId,
@@ -298,8 +316,7 @@ impl SessionTable {
             return None;
         }
         let s = self.sessions.get(&id.0)?;
-        (s.residency != Residency::Cold && s.convo.as_slice() == want && !s.tokens.is_empty())
-            .then_some(id)
+        (s.convo.as_slice() == want && !s.tokens.is_empty()).then_some(id)
     }
 
     /// Mark a session as most-recently used, for LRU.
@@ -426,6 +443,7 @@ impl SessionTable {
         session.tokens.clear();
         session.next_pos = 0;
         session.published_boundary = 0;
+        session.prefix_boundary = 0;
         session.last_used = now;
         Ok(id)
     }
@@ -658,8 +676,10 @@ mod tests {
     }
 
     #[test]
-    fn find_continuation_refuses_a_cold_session() {
-        // Cold means no snapshot exists, so there is nothing to restore.
+    fn find_continuation_matches_a_parked_cold_session() {
+        // Cold has no snapshot to restore, but the idle paged reclaim parks
+        // sessions instead of closing them: tokens and convo survive, so the
+        // next user turn must still find the same id (and take the cold path).
         let (mut pool, mut adm, mut t) = rig(2);
         let a = t.open(&mut pool, &mut adm, 1024).unwrap();
         {
@@ -668,7 +688,78 @@ mod tests {
             s.tokens = vec![1, 2, 3];
         }
         t.mark_cold(&mut pool, &mut adm, a);
+        assert_eq!(t.get(a).unwrap().residency, Residency::Cold);
+        assert_eq!(t.find_continuation(&[11, 22], &[]), Some(a));
+    }
+
+    #[test]
+    fn find_continuation_cold_match_reopens_the_same_id_without_a_row_leak() {
+        // The leak this guards: a missed Cold match lets `admit` open a new
+        // session per user turn, leaving the parked row until TTL/cap sweep.
+        let (mut pool, mut adm, mut t) = rig(2);
+        let a = t.open(&mut pool, &mut adm, 1024).unwrap();
+        {
+            let s = t.get_mut(a).unwrap();
+            s.convo = vec![11];
+            s.tokens = vec![1, 2, 3];
+        }
+        t.mark_cold(&mut pool, &mut adm, a);
+        let before = t.active();
+        let matched = t.find_continuation(&[11, 22], &[]).expect("cold match");
+        assert_eq!(matched, a);
+        assert_eq!(
+            t.reopen_cold(&mut pool, &mut adm, matched, 2048).unwrap(),
+            a
+        );
+        assert_eq!(t.active(), before, "no second session was minted");
+        assert_eq!(t.get(a).unwrap().residency, Residency::Resident);
+        assert!(t.get(a).unwrap().tokens.is_empty());
+        assert_eq!(t.get(a).unwrap().next_pos, 0);
+        // The re-prefill starts from scratch over the request's FULL prompt,
+        // not over the continuation delta.
+        let plan = t.begin_turn(&mut pool, a, &[1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(plan.reused, 0);
+        assert_eq!(plan.to_prefill, 5);
+    }
+
+    #[test]
+    fn find_continuation_returns_none_for_ambiguous_matches_including_cold() {
+        // A Cold candidate is a real candidate, but duplicates still must not
+        // be resolved by recency: either row could own the continuation.
+        let (mut pool, mut adm, mut t) = rig(2);
+        let a = t.open(&mut pool, &mut adm, 1024).unwrap();
+        let b = t.open(&mut pool, &mut adm, 1024).unwrap();
+        for id in [a, b] {
+            let s = t.get_mut(id).unwrap();
+            s.convo = vec![11];
+            s.tokens = vec![1, 2, 3];
+        }
+        t.mark_cold(&mut pool, &mut adm, a);
         assert_eq!(t.find_continuation(&[11, 22], &[]), None);
+        t.touch(b);
+        assert_eq!(t.find_continuation(&[11, 22], &[]), None);
+        t.close(&mut pool, &mut adm, b);
+        assert_eq!(t.find_continuation(&[11, 22], &[]), Some(a));
+    }
+
+    #[test]
+    fn find_continuation_refuses_busy_and_empty_sessions() {
+        let (mut pool, mut adm, mut t) = rig(2);
+        let a = t.open(&mut pool, &mut adm, 1024).unwrap();
+        {
+            let s = t.get_mut(a).unwrap();
+            s.convo = vec![11];
+            s.tokens = vec![1];
+        }
+        assert_eq!(t.find_continuation(&[11, 22], &[a]), None, "busy resident");
+        t.mark_cold(&mut pool, &mut adm, a);
+        assert_eq!(t.find_continuation(&[11, 22], &[a]), None, "busy cold");
+        t.get_mut(a).unwrap().tokens.clear();
+        assert_eq!(
+            t.find_continuation(&[11, 22], &[]),
+            None,
+            "nothing to re-prefill from"
+        );
     }
 
     #[test]
@@ -756,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_reentry_refuses_cold_busy_and_empty_sessions() {
+    fn confirm_reentry_refuses_busy_and_empty_sessions() {
         let (mut pool, mut adm, mut t) = rig(2);
         let a = t.open(&mut pool, &mut adm, 1024).unwrap();
         {
@@ -767,9 +858,40 @@ mod tests {
         assert_eq!(t.confirm_reentry(a, &[11], &[a]), None, "busy");
         t.get_mut(a).unwrap().tokens.clear();
         assert_eq!(t.confirm_reentry(a, &[11], &[]), None, "nothing in its KV");
-        t.get_mut(a).unwrap().tokens = vec![1];
+    }
+
+    #[test]
+    fn confirm_reentry_accepts_a_parked_cold_session_and_reopens_the_same_id() {
+        // The idle paged reclaim parks a resident session cold instead of
+        // closing it. A tool-result turn names that id, so the id must stay
+        // addressable and re-prefill in place — not mint a new session (the
+        // daemon rejects a tool result admitted on a different session).
+        let (mut pool, mut adm, mut t) = rig(2);
+        let a = t.open(&mut pool, &mut adm, 1024).unwrap();
+        {
+            let s = t.get_mut(a).unwrap();
+            s.convo = vec![11];
+            s.tokens = vec![1, 2, 3];
+        }
         t.mark_cold(&mut pool, &mut adm, a);
-        assert_eq!(t.confirm_reentry(a, &[11], &[]), None, "cold");
+        assert_eq!(t.get(a).unwrap().residency, Residency::Cold);
+        assert_eq!(t.get(a).unwrap().tokens, [1, 2, 3]);
+        assert_eq!(t.confirm_reentry(a, &[11], &[]), Some(a));
+        assert_eq!(t.reopen_cold(&mut pool, &mut adm, a, 1024).unwrap(), a);
+        assert_eq!(t.get(a).unwrap().residency, Residency::Resident);
+    }
+
+    #[test]
+    fn confirm_reentry_refuses_a_cold_session_whose_conversation_moved_on() {
+        let (mut pool, mut adm, mut t) = rig(2);
+        let a = t.open(&mut pool, &mut adm, 1024).unwrap();
+        {
+            let s = t.get_mut(a).unwrap();
+            s.convo = vec![11, 22];
+            s.tokens = vec![1, 2, 3];
+        }
+        t.mark_cold(&mut pool, &mut adm, a);
+        assert_eq!(t.confirm_reentry(a, &[11], &[]), None);
     }
 
     #[test]
@@ -1026,6 +1148,40 @@ mod tests {
             t.reopen_cold(&mut pool, &mut adm, SessionId(77), 1024),
             Err(AdmitError::UnknownSession(77))
         ));
+    }
+
+    #[test]
+    fn mark_cold_preserves_prefix_boundary_and_reopen_cold_resets_it() {
+        let (mut pool, mut adm, mut t) = rig(1);
+        let a = t.open(&mut pool, &mut adm, 1024).unwrap();
+        {
+            let s = t.get_mut(a).unwrap();
+            s.tokens = vec![1; 512];
+            s.next_pos = 512;
+            s.published_boundary = 512;
+            s.prefix_boundary = 512;
+        }
+        t.mark_cold(&mut pool, &mut adm, a);
+        {
+            let s = t.get(a).unwrap();
+            assert_eq!(s.residency, Residency::Cold);
+            assert_eq!(s.published_boundary, 0);
+            assert_eq!(
+                s.prefix_boundary, 512,
+                "mark_cold must preserve prefix_boundary for parked soft protection"
+            );
+        }
+        assert_eq!(t.reopen_cold(&mut pool, &mut adm, a, 1024).unwrap(), a);
+        {
+            let s = t.get(a).unwrap();
+            assert_eq!(s.residency, Residency::Resident);
+            assert_eq!(s.next_pos, 0);
+            assert_eq!(s.published_boundary, 0);
+            assert_eq!(
+                s.prefix_boundary, 0,
+                "reopen_cold must reset prefix_boundary alongside tokens/next_pos/published_boundary"
+            );
+        }
     }
 
     #[test]

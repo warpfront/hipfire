@@ -1,0 +1,4 @@
+### Fixes: engine_loop_ab concurrency cache gate
+
+- **`scripts/engine_loop_ab.py` `conc.require_reuse` is a strict cache gate.** Every follow-up on the engine and `ref` arms must reuse a prefix, every first turn must start cold, both arms must hold the same requests, every request the route asks for (each k, round, conversation and turn) must be present, and each k>1 request must equal its k=1 request; refusals and earlier-turn reuse exempt nothing. Such a route runs one bench and daemon per k. Without it, zero prefix hits only mark the run `pass-partial`.
+- **A bench that exits 1 only on its own TTFT-linearity overlap check no longer fails an engine batch arm on a `require_overlap` route.** Every other arm keeps the bench rc as its overlap gate. `require_overlap` (`frac_all_decoding`) judges overlap; the receipt lists the bench error as `bench_overlap_fail`.

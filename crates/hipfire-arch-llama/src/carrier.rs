@@ -61,6 +61,20 @@ pub struct LlamaBundle {
 
     /// block-only KvCache/scratch). `None` when `dspark_weights` is `None`.
     pub dspark_assets: Option<Qwen3DrafterAssets>,
+    /// State manifest for the G12 engine loop (`MeshFamily::manifest`).
+    pub(crate) mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
+    /// Live token count currently written in `self.kv` (resident state).
+    pub(crate) n_tokens: usize,
+    /// Committed token prefix resident in `self.kv` for multi-turn KV reuse.
+    pub(crate) live_tokens: Vec<u32>,
+    /// Reused prefix length of the current resident turn, carried into
+    /// `lane.turn_start` on `park` so a mid-decode cancel can rewind to the
+    /// prior turn boundary.
+    pub(crate) resident_turn_start: usize,
+    /// Staged engine lanes (`serve.vmm_batch` on the engine loop).
+    pub(crate) lanes: Option<crate::engine::LlamaLanes>,
+    /// Cached batched-prefill scratch reused across G12 prompt tiles.
+    pub(crate) prefill_scratch: Option<hipfire_runtime::llama::PrefillBatchScratch>,
 }
 
 /// Crate-private attached owner for the manifest transaction.
@@ -788,6 +802,7 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<LlamaBundle, S
         }
     };
 
+    let mesh_state = Llama::state_manifest(&config);
     let mut bundle = LlamaBundle {
         config,
         weights,
@@ -800,6 +815,12 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<LlamaBundle, S
         dflash_extract_layers: Vec::new(),
         dspark_weights: None,
         dspark_assets: None,
+        mesh_state,
+        n_tokens: 0,
+        live_tokens: Vec::new(),
+        resident_turn_start: 0,
+        lanes: None,
+        prefill_scratch: None,
     };
     if let Some(transaction) = weight_store {
         if let Err((transaction, error)) = bundle.attach_weight_store(transaction) {

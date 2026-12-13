@@ -17,6 +17,7 @@
 # Format: <layer> <crate>
 
  0 hipfire-atlas
+ 0 hipfire-archcaps
  0 hipfire-config
  0 hipfire-detect
  0 hipfire-kernel-abi
@@ -27,6 +28,8 @@
  0 radiowave
  0 redline
  0 railgun-corpus
+# xtask is repository tooling and links no workspace crate; layer 0 enforces that.
+ 0 xtask
  1 hip-bridge
  1 hipfire-client
  2 peacemaker-isa
@@ -57,9 +60,15 @@
  6 hipfire-arch-muse-glimmer
  6 hipfire-arch-qwen2
  6 hipfire-arch-lfm2-vl
+# LFM3 (arch 26) family. The three tower crates sit in the arch band on
+# runtime/rdna-compute; -omni is a layer higher because the depth decoder
+# depends on the -lfm3 backbone crate.
+ 6 hipfire-arch-lfm3
+ 6 hipfire-arch-lfm3-audio
+ 6 hipfire-arch-lfm3-vl
  6 hipfire-arch-qwen35-vl
- 6 hipfire-arch-qwen4
  6 hipfire-arch-raon
+ 6 hipfire-arch-inkling2
  6 hipfire-arch-toy
  6 hipfire-dispatch-tests
  6 hipfire-ds4-parent
@@ -67,12 +76,16 @@
  7 hipfire-arch-deepseek4
  7 hipfire-arch-dots-ocr
  7 hipfire-arch-lfm2moe
+ 7 hipfire-arch-lfm3-omni
  7 hipfire-arch-minimax
  7 hipfire-arch-qwen35
+# Qwen4 reuses the layer-6 Qwen vision tower, like Qwen35 and its encoder.
+ 7 hipfire-arch-qwen4
  7 hipfire-arch-qwen35-embed
  7 hipfire-arch-embeddinggemma2
- 7 hipfire-quantize
  7 saddle-quant
+# The quantizer validates artifacts through the layer-7 Qwen4 contract.
+ 8 hipfire-quantize
  8 hipfire-loader
  9 hipfire-engine
 # hipfire-cli moved from 8 to 9 (2026-10-18): it is a leaf binary (no crate
@@ -81,3 +94,5 @@
 10 hipfire-generate
 10 saddle-lab
 11 hipfire-daemon
+# Conformance runner (V2 B1a): host-only digests/receipts, no workspace deps yet.
+11 hipfire-conformance

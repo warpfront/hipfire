@@ -108,8 +108,23 @@ pub const MODEL_TYPE_TO_ARCH_ID: &[(&str, u32)] = &[
     ("embeddinggemma2", 18),
     // arch 22 — gemma4 EAGLE drafter (single-block spec-decode head for arch 13)
     ("gemma4_unified_assistant", 22),
+    // Google's published drafters (`google/gemma-4-*-it-assistant`) use
+    // `gemma4_assistant` / `Gemma4AssistantForCausalLM`; both keys are longer
+    // than `gemma4`, so they win the substring match over arch 13.
+    ("gemma4_assistant", 22),
+    ("gemma4assistant", 22),
     // arch 23 — muse_glimmer DFlash drafter
     ("muse_glimmer_assistant", 23),
+    // arch 26 — LFM3 family (LiquidAI): hybrid conv + full-attn + sliding-attn
+    // with partial RoPE and sandwich norm. Text (`lfm3`) is the backbone; the
+    // VL / audio / omni checkpoints reuse 26 — their towers are detected by
+    // tensor presence in `Lfm3Carrier` (the qwen35-vl precedent). Dirs
+    // `lfm3` / `lfm3_vl` / `lfm3_audio` / `lfm3_omni` → 26. (Renumbered off 13,
+    // which upstream assigned to gemma4, then off 24, which Inkling 2 took.)
+    ("lfm3", 26),
+    ("lfm3_vl", 26),
+    ("lfm3_audio", 26),
+    ("lfm3_omni", 26),
     // arch 40 — flux MMDiT diffusion trunk (image-gen component block 40–47;
     // high by design so the sequential primary range 17–19 stays free for
     // future text arches; never a chat-serve trunk — see
@@ -125,12 +140,24 @@ pub const MODEL_TYPE_TO_ARCH_ID: &[(&str, u32)] = &[
     // contain `raon1_mini`, so the class alias is its own key.
     ("raon1_mini", 19),
     ("raon1miniforcausallm", 19),
+    // arch 24 — Inkling-2-Mini looped MoE (provisional id; nothing ships yet).
+    // The class-name key is needed for `derive_arch_id`'s architectures loop
+    // (longest substring wins), the `model_type` keys for safetensors probing.
+    ("inkling2loopforconditionalgeneration", 24),
+    ("inkling2_loop", 24),
+    ("inkling2_loop_text", 24),
+    ("inkling2", 24),
+    ("inkling2_text", 24),
 ];
 /// Reserved source classifications with no executable carrier or reset owner.
 /// These strings remain accepted by [`lookup_model_type`] so packers and
 /// safetensors probing can preserve the wire id without publishing a route.
-pub const RESERVED_MODEL_TYPE_TO_ARCH_ID: &[(&str, u32)] =
-    &[("qwen4_exp", 16), ("qwen4_exp_text", 16)];
+pub const RESERVED_MODEL_TYPE_TO_ARCH_ID: &[(&str, u32)] = &[
+    ("qwen4_exp", 16),
+    ("qwen4_exp_text", 16),
+    ("qwen4_moe", 16),
+    ("qwen4_moe_text", 16),
+];
 
 /// Look up an `arch_id` for a `model_type` / GGUF `general.architecture`
 /// string, including reserved source-only classifications.
@@ -219,6 +246,8 @@ mod tests {
     fn qwen4_outer_and_text_model_types_share_reserved_architecture_id() {
         assert_eq!(lookup_model_type("qwen4_exp"), Some(16));
         assert_eq!(lookup_model_type("qwen4_exp_text"), Some(16));
+        assert_eq!(lookup_model_type("qwen4_moe"), Some(16));
+        assert_eq!(lookup_model_type("qwen4_moe_text"), Some(16));
     }
 
     #[test]
@@ -228,7 +257,12 @@ mod tests {
             .all(|(model_type, _)| !model_type.starts_with("qwen4")));
         assert_eq!(
             RESERVED_MODEL_TYPE_TO_ARCH_ID,
-            &[("qwen4_exp", 16), ("qwen4_exp_text", 16)]
+            &[
+                ("qwen4_exp", 16),
+                ("qwen4_exp_text", 16),
+                ("qwen4_moe", 16),
+                ("qwen4_moe_text", 16)
+            ]
         );
     }
 

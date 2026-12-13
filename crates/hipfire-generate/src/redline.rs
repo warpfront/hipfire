@@ -19,13 +19,13 @@ use crate::common::*;
 use hipfire_arch_deepseek4 as deepseek4;
 use hipfire_arch_lfm2moe as lfm2moe;
 use hipfire_arch_qwen35::carrier::Qwen35Bundle;
-use hipfire_arch_qwen35::dflash_verify_pm4::{
-    DflashVerifyPm4, DflashVerifyPm4Phase, DFLASH_VERIFY_PM4_BLOCK,
-};
 use hipfire_arch_qwen35::qwen35;
 use hipfire_arch_qwen35::speculative::{
     verify_dflash_block, verify_dflash_block_retained, DeltaNetSnapshot, GdnTape,
     HiddenStateRingBuffer, ModelSlot, VerifyScratch,
+};
+use hipfire_dispatch::dflash_verify_pm4::{
+    DflashVerifyPm4, DflashVerifyPm4Phase, DFLASH_VERIFY_PM4_BLOCK,
 };
 use hipfire_engine::redline::{
     redline_append_buffer, redline_append_tensor, redline_append_tensor_region,
@@ -554,11 +554,7 @@ pub fn redline_is_dense_lfm(loaded: &LoadedModel) -> bool {
     if loaded.pp != 1 || loaded.ep.is_some() {
         return false;
     }
-    let Some(bundle) = loaded
-        .state
-        .as_ref()
-        .and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<lfm2moe::Lfm2MoeBundle>())
-    else {
+    let Some(bundle) = loaded.lfm2moe() else {
         return false;
     };
     bundle.config.is_dense()
@@ -668,23 +664,11 @@ pub fn redline_snapshot(
     gpu: &rdna_compute::Gpu,
     loaded: &LoadedModel,
 ) -> Result<RedlineSnapshot, String> {
-    if let Some(bundle) = loaded
-        .state
-        .as_ref()
-        .and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<Qwen35Bundle>())
-    {
+    if let Some(bundle) = loaded.qwen35() {
         redline_qwen_snapshot(gpu, bundle).map(RedlineSnapshot::Qwen)
-    } else if let Some(bundle) = loaded
-        .state
-        .as_ref()
-        .and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<deepseek4::Deepseek4Bundle>())
-    {
+    } else if let Some(bundle) = loaded.deepseek4() {
         redline_deepseek4_snapshot(gpu, bundle).map(RedlineSnapshot::Deepseek4)
-    } else if let Some(bundle) = loaded
-        .state
-        .as_ref()
-        .and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<lfm2moe::Lfm2MoeBundle>())
-    {
+    } else if let Some(bundle) = loaded.lfm2moe() {
         if !bundle.config.is_dense() {
             return Err("retained snapshot requires dense LFM".to_string());
         }
@@ -2471,7 +2455,9 @@ fn redline_percentile(mut values: Vec<f64>, pct: f64) -> f64 {
     values[idx.min(values.len() - 1)]
 }
 
-fn redline_reset_qwen_slot(
+/// The target half of the redline / load-calibration reset sequence: clear
+/// the KV cache and the DeltaNet state, then synchronize.
+pub(crate) fn redline_reset_qwen_slot(
     gpu: &mut rdna_compute::Gpu,
     slot: &mut ModelSlot,
 ) -> Result<(), String> {
@@ -3011,7 +2997,7 @@ pub fn redline_shadow_dflash_verify_pm4(
     }
     let count = iterations.max(12);
     let frame_checkpoint = rdna_compute::norm::gdn_requant_frame_checkpoint();
-    let mut guard = Qwen35SlotGuard::take(&mut loaded.state, &loaded.model_path)?;
+    let mut guard = Qwen35SlotGuard::take(&mut loaded.state)?;
     let slot = guard.model_slot()?;
     // The gfx1100 split-KV verifier is admitted only beyond its resolved
     // crossover. Start the shadow at no less than the 8K boundary so
@@ -4065,7 +4051,7 @@ pub fn railgun_g0_dflash_cycle(
     if hipfire_config::developer_var("HIPFIRE_DFLASH_VERIFY_PM4").as_deref() == Ok("1") {
         return Err("railgun_g0_dflash_cycle refuses HIPFIRE_DFLASH_VERIFY_PM4=1 (retained verify swaps controllers)".into());
     }
-    if hipfire_config::developer_var("HIPFIRE_VERIFY_GRAPH").as_deref() != Ok("0") {
+    if gpu.flags.verify_graph != Some(false) {
         return Err("railgun_g0_dflash_cycle requires HIPFIRE_VERIFY_GRAPH=0 (graph launches bypass the funnels)".into());
     }
     if context == 0 || context.saturating_add(4 * DFLASH_VERIFY_PM4_BLOCK) > loaded.physical_cap {
@@ -4079,7 +4065,7 @@ pub fn railgun_g0_dflash_cycle(
         .as_mut()
         .filter(|s| s.name() == "dflash")
         .ok_or("railgun_g0_dflash_cycle requires a loaded DFlash sidecar")?;
-    let mut guard = Qwen35SlotGuard::take(&mut loaded.state, &loaded.model_path)?;
+    let mut guard = Qwen35SlotGuard::take(&mut loaded.state)?;
     let slot = guard.model_slot()?;
     spec.reset(gpu)?;
     redline_reset_qwen_slot(gpu, slot)?;

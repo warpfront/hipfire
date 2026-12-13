@@ -849,6 +849,7 @@ impl Eval {
                 Ok(r)
             }
             Node::Load(_) => Err("a loaded value".into()),
+            Node::WaveRead32(_) => Err("a wave-read scalar".into()),
             Node::Ent(_) => Err("a sealed-table entry".into()),
             // `zext(a) * zext(b) + ((sext24(sign(a)) * sext24(b)) << 32)` equals
             // `sext(a) * zext(b)` exactly when `b < 2^23`.

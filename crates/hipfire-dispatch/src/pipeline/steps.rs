@@ -72,8 +72,9 @@ pub enum Step<'a> {
         q: &'a GpuTensor,
         k: &'a GpuTensor,
         pos_buf: &'a hip_bridge::DeviceBuffer,
-        /// `Some`: one I32 position per row (`rows` = its length), the batched
-        /// kernels; `pos_buf` is then unread. `None`: one row at `pos_buf`.
+        /// `Some`: `rope.positions_per_row()` I32 positions per row (rows =
+        /// its length divided by that), the batched kernels; `pos_buf` is then
+        /// unread. `None`: one row at `pos_buf`.
         positions: Option<&'a GpuTensor>,
         n_heads: usize,
         n_kv_heads: usize,
@@ -206,6 +207,23 @@ pub enum Step<'a> {
     BlockStage(crate::pipeline::mla::rows::BlockStageOp<'a>),
     /// Row-batched sliding-window KV staging of each row's visible window.
     SwaStage(crate::pipeline::mla::rows::SwaStageOp<'a>),
+    /// One mHC stream-mixing stage (Raon: route+aggregate, postmix, mean, broadcast, capture).
+    StreamMix(crate::pipeline::stream_mix::StreamMixOp<'a>),
+    /// One latent (NoPE MLA) attention stage over the latent cache / expanded mirror.
+    LatentAttention(crate::pipeline::latent_attention::LatentAttentionOp<'a>),
+    /// Raon RDA layer stage: the vector-decay gated delta core over projected
+    /// rows, or the partial-accept rollback (recurrence + conv-history rebuild).
+    #[cfg(feature = "deltanet")]
+    Rda(crate::pipeline::rda::RdaStage<'a>),
+    /// Sigmoid top-k grouped MoE with a shared expert and SiTU activation.
+    GroupedMoe(crate::pipeline::moe_program::GroupedMoeOp<'a>),
+    /// Dense gated FFN on the grouped-MoE arithmetic (one slot, no router).
+    GatedFfn(crate::pipeline::moe_program::GatedFfnOp<'a>),
+    /// Projections of one input plane with a BF16 output boundary and a tiered activation.
+    BoundaryProject(crate::pipeline::boundary_project::BoundaryProjectOp<'a>),
+    /// One stage of a bidirectional encoder trunk over segmented rows.
+    #[cfg(feature = "deltanet")]
+    Encoder(crate::pipeline::encoder::EncoderOp<'a>),
 }
 
 /// Op-kind for fusion matching. Composite and opaque MoE operations are
@@ -268,9 +286,16 @@ fn op_kind(step: &Step) -> Option<PipelineOp> {
         | Step::RingKv(_)
         | Step::BlockStage(_)
         | Step::SwaStage(_)
+        | Step::StreamMix(_)
+        | Step::LatentAttention(_)
+        | Step::GroupedMoe(_)
+        | Step::GatedFfn(_)
+        | Step::BoundaryProject(_)
         | Step::CompressorProject(_) => None,
         #[cfg(feature = "deltanet")]
         Step::DeltaNetMixer(_) | Step::GatedAttention(_) => None,
+        #[cfg(feature = "deltanet")]
+        Step::Rda(_) | Step::Encoder(_) => None,
     }
 }
 
@@ -830,6 +855,16 @@ pub fn validate_steps<'a>(gpu: &Gpu, steps: &[Step<'a>]) -> Result<(), DispatchE
             Step::Project(op) => op.validate_for_gpu(gpu)?,
             Step::BroadcastAdd(op) => op.validate_for_gpu(gpu)?,
             Step::GatedMlp(op) => op.validate_for_gpu(gpu)?,
+            Step::Rope {
+                q,
+                k,
+                positions,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                rope,
+                ..
+            } => rope.validate_step(*positions, q, k, *n_heads, *n_kv_heads, *head_dim)?,
             Step::SandwichAttention(op) => op.validate_for_gpu(gpu)?,
             Step::SandwichMlp(op) => op.validate_for_gpu(gpu)?,
             Step::ParallelMoeMlp(op) => op.validate_for_gpu(gpu)?,
@@ -865,6 +900,15 @@ pub fn validate_steps<'a>(gpu: &Gpu, steps: &[Step<'a>]) -> Result<(), DispatchE
             Step::SparseAttention(op) => op.validate_for_gpu(gpu)?,
             Step::OLora(op) => op.validate_for_gpu(gpu)?,
             Step::CompressorProject(op) => op.validate_for_gpu(gpu)?,
+            Step::StreamMix(op) => op.validate()?,
+            Step::LatentAttention(op) => op.validate_for_gpu(gpu)?,
+            #[cfg(feature = "deltanet")]
+            Step::Rda(op) => op.validate_for_gpu(gpu)?,
+            Step::GroupedMoe(op) => op.validate_for_gpu(gpu)?,
+            Step::GatedFfn(op) => op.validate_for_gpu(gpu)?,
+            Step::BoundaryProject(op) => op.validate_for_gpu(gpu)?,
+            #[cfg(feature = "deltanet")]
+            Step::Encoder(op) => op.validate_for_gpu(gpu)?,
             // Rows-only DS4 operations have one route; a window holds rows.
             Step::EmbedStreams(crate::pipeline::mla::rows::EmbedStreamsOp { rows: 0, .. })
             | Step::SwaStage(crate::pipeline::mla::rows::SwaStageOp { rows: 0, .. })
@@ -1026,6 +1070,11 @@ fn execute_window<'a>(
     let row_fold_mixer_1201 =
         !cpu_exec::cpu_exec_enabled() && gpu.flags.qwen4_hc_row_fold_mixer_gfx1201_enabled();
     while i < end {
+        // The F16 copy of the MoE input the HC read tail stored lives only from that read to the MoE
+        // it feeds: any other step may rewrite the F32 rows it copies.
+        if !matches!(steps[i], Step::Clear(_) | Step::MoeStage(..) | Step::Moe(_)) {
+            gpu.clear_hc_mixed_f16();
+        }
         // fn-lanes: consecutive GDN Core steps (one per lane: one AR row, or a
         // 2..=8-row verify window under its armed capture ring) run as
         // multi-lane launches; otherwise one by one below. The
@@ -1092,7 +1141,7 @@ fn execute_window<'a>(
                     .collect();
                 let group = ops.len();
                 // The OutProj phase that follows the group (the fused lane attention
-                // may rotate its input, `HIPFIRE_QWEN4_QSA_LANES_FUSE`).
+                // may rotate its input).
                 let out_proj = match steps[..end].get(i + group) {
                     Some(Step::IndexedAttention(next)) if next.phase == MixerPhase::OutProj => {
                         Some(next)
@@ -1168,7 +1217,12 @@ fn execute_window<'a>(
                         if hyper_read_pairs_write(gpu, read, write) {
                             if *prenormed == Some(i) {
                                 *prenormed = None;
-                                execute_hyper_read_prenormed(gpu, read, write)?;
+                                // The MoE right after this read converts `mixed` to F16 for its
+                                // router and shared expert; the read tail stores that copy (the
+                                // F16 row fold key `HIPFIRE_QWEN4_HC_ROW_FOLD` also gates it).
+                                let mixed_f16 = row_fold_moe_1201
+                                    && moe_reads_mixed_f16(gpu, &steps[..end], i + 1, read);
+                                execute_hyper_read_prenormed(gpu, read, write, mixed_f16)?;
                                 *pregated = Some(j);
                             } else if execute_hyper_read_paired(gpu, read, write)? {
                                 *pregated = Some(j);
@@ -1456,6 +1510,30 @@ fn paired_hyper_write<'s, 'a>(
         }
     }
     None
+}
+
+/// Whether the step that runs right after `read` (past one `Clear`) is a prefill MoE that consumes
+/// `read`'s F32 `mixed` rows as its provided activation and converts them to F16 for its router and
+/// shared expert ([`crate::pipeline::natural_f16_shared_x`]): the read tail then stores that F16
+/// copy itself and the MoE takes it ([`Gpu::take_hc_mixed_f16`]) instead of converting.
+fn moe_reads_mixed_f16(
+    gpu: &Gpu,
+    steps: &[Step<'_>],
+    from: usize,
+    read: &crate::pipeline::layer_ops::HyperReadOp<'_>,
+) -> bool {
+    let at = match steps.get(from) {
+        Some(Step::Clear(_)) => from + 1,
+        _ => from,
+    };
+    matches!(
+        steps.get(at),
+        Some(Step::Moe(call)) if call.prefill_params().is_some_and(|p| {
+            matches!(p.prelude.normalization, crate::families::moe::MoeNormalization::Provided)
+                && p.x_norm_batch.buf.as_ptr() == read.mixed.buf.as_ptr()
+                && crate::pipeline::natural_f16_shared_x(gpu, p)
+        })
+    )
 }
 
 /// The index of the next hyper write of `read`'s streams when it is itself
@@ -1941,7 +2019,7 @@ pub(crate) fn launch_op_rows(
                 *n_heads,
                 *n_kv_heads,
                 *head_dim,
-                positions.numel(),
+                positions.numel() / rope.positions_per_row(),
             ),
             None => rope.apply_row(gpu, q, k, pos_buf, *n_heads, *n_kv_heads, *head_dim),
         },
@@ -2029,6 +2107,19 @@ pub(crate) fn launch_op_rows(
         Step::RingKv(op) => crate::pipeline::mla::rows::execute_ring_kv(gpu, op),
         Step::BlockStage(op) => crate::pipeline::mla::rows::execute_block_stage(gpu, op),
         Step::SwaStage(op) => crate::pipeline::mla::rows::execute_swa_stage(gpu, op),
+        Step::StreamMix(op) => crate::pipeline::stream_mix::execute_stream_mix(gpu, op),
+        Step::LatentAttention(op) => {
+            crate::pipeline::latent_attention::execute_latent_attention(gpu, op)
+        }
+        #[cfg(feature = "deltanet")]
+        Step::Rda(stage) => crate::pipeline::rda::execute_rda_stage(gpu, stage),
+        Step::GroupedMoe(op) => crate::pipeline::moe_program::execute_grouped_moe(gpu, op),
+        Step::GatedFfn(op) => crate::pipeline::moe_program::execute_gated_ffn(gpu, op),
+        Step::BoundaryProject(op) => {
+            crate::pipeline::boundary_project::execute_boundary_project(gpu, op)
+        }
+        #[cfg(feature = "deltanet")]
+        Step::Encoder(op) => crate::pipeline::encoder::execute_encoder(gpu, op),
     }
 }
 fn rmsnorm_out<'a>(step: &Step<'a>) -> &'a rdna_compute::GpuTensor {
@@ -2061,7 +2152,7 @@ fn launch_fused<'a>(
     steps: &[Step<'a>],
 ) -> Result<(), DispatchError> {
     // Step 0 is always RmsnormAutomatic. The exact-gfx1201 MQ4G256V2 mixer
-    // windows fold it into the projection launch (`HIPFIRE_A3B_NORM_FOLD`).
+    // windows fold it into the projection launch.
     if matches!(
         key,
         KernelKey::FusedQkvMq4G256V2 | KernelKey::FusedQkvzaMq4G256V2

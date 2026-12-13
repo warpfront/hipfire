@@ -80,18 +80,18 @@ pub fn hotset_arch_admits(arch: &str, explicit_path: bool) -> bool {
     hotset_arch_admits_with(
         arch,
         explicit_path,
-        hipfire_config::memory::qwen4_gfx1100_tier_package(arch),
+        rdna_compute::FeatureFlags::process().qwen4_expert_hotset_gfx1100_enabled(arch),
     )
 }
 
 /// The one switch of the gfx1100 (7900 XTX) tier package, default ON on exact `gfx1100` (see
-/// [`hipfire_config::memory::QWEN4_GFX1100_TIER_PACKAGE_ENV`]): the default sibling sidecar also
+/// `memory.qwen4_expert_hotset_gfx1100` ([`HOTSET_GFX1100_ENV`]): the default sibling sidecar also
 /// applies on [`HOTSET_GFX1100_ARCH`], and the package's other members (S1 over the tier plan,
 /// the census reserve, event readiness and the mixed CP-wait join of tier D2 splits) take their
 /// gfx1100 defaults. `=0` turns the whole package off and returns gfx1100 to the
 /// explicit-path-only rule. It changes nothing on any other arch and nothing for an explicit
 /// [`HOTSET_ENV`] path.
-pub const HOTSET_GFX1100_ENV: &str = hipfire_config::memory::QWEN4_GFX1100_TIER_PACKAGE_ENV;
+pub const HOTSET_GFX1100_ENV: &str = "HIPFIRE_QWEN4_EXPERT_HOTSET_GFX1100";
 /// The architecture [`HOTSET_GFX1100_ENV`] admits.
 pub const HOTSET_GFX1100_ARCH: &str = "gfx1100";
 
@@ -121,10 +121,7 @@ pub const HOTSET_CENSUS_RESERVE_ENV: &str = "HIPFIRE_QWEN4_EXPERT_HOTSET_CENSUS_
 pub fn hotset_reserve_bytes(arch: &str, reserve: &crate::expert_residency::AutoReserve) -> u64 {
     hotset_reserve_bytes_with(
         arch,
-        hipfire_config::developer_bool(
-            HOTSET_CENSUS_RESERVE_ENV,
-            hipfire_config::memory::qwen4_gfx1100_tier_package(arch),
-        ),
+        rdna_compute::FeatureFlags::process().qwen4_expert_hotset_census_reserve_enabled(arch),
         reserve,
     )
 }
@@ -141,7 +138,13 @@ pub fn hotset_reserve_bytes_with(
     }
     let runtime =
         crate::slowlink_admission::S1_RUNTIME_OVERHEAD_BYTES.saturating_sub(reserve.census.runtime);
-    reserve.census_total.saturating_add(runtime).min(default)
+    // This knob selects only the text reserve. The independently priced
+    // resident vision tower and image scratch stay reserved in either arm.
+    reserve
+        .census_total
+        .saturating_add(runtime)
+        .saturating_add(reserve.vision_reserve_bytes)
+        .min(default)
 }
 
 /// Log prefix of every hotset line.
@@ -1869,6 +1872,7 @@ mod tests {
             forward: 8603 * mib,
             f16_shadows: 1238 * mib,
             shared_i8_shadows: 0,
+            decode_q8_copies: 0,
             workspace,
             qsa_selector: 80 * mib,
             mtp: 0,
@@ -1938,6 +1942,36 @@ mod tests {
                 reserve.bytes(),
                 "{arch}"
             );
+        }
+    }
+
+    #[test]
+    fn census_reserve_keeps_the_vision_quote_when_the_text_floor_is_lowered() {
+        let mib = 1u64 << 20;
+        let vision = 2_158_224_320;
+        // Exercise both the historical-floor winner and the census winner;
+        // on gfx1100 the opt-in can change the text term in the first case.
+        for historical in [Some(15806 * mib), None] {
+            let text = xtx_reserve(historical);
+            let image = text.with_vision_reserve(vision).unwrap();
+            for arch in ["gfx1100", "gfx1201", "gfx1151"] {
+                for enabled in [false, true] {
+                    let text_bytes = hotset_reserve_bytes_with(arch, enabled, &text);
+                    assert_eq!(
+                        hotset_reserve_bytes_with(arch, enabled, &image) - text_bytes,
+                        vision,
+                        "{arch}, census={enabled}, historical={historical:?}"
+                    );
+                    assert_eq!(
+                        hotset_reserve_bytes_with(
+                            arch,
+                            enabled,
+                            &text.with_vision_reserve(0).unwrap()
+                        ),
+                        text_bytes
+                    );
+                }
+            }
         }
     }
 }

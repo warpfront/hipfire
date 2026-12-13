@@ -18,7 +18,10 @@ use crate::gpu_forward::{
     Qwen4OutputRows, Qwen4PeerExpertSource, Qwen4PeerLayerSource, QWEN4_FORWARD_HEADROOM_BYTES,
 };
 use crate::kv_backend::Qwen4KvBackend;
-use crate::mtp_gpu::{MtpAppendScratch, MtpFillContext, MtpGpuStateSnapshot, MtpStep, Qwen4MtpGpu};
+use crate::mtp_gpu::{
+    MtpAppendScratch, MtpFillContext, MtpGpuStateSnapshot, MtpStep, Qwen4MtpGpu,
+    MTP_SESSION_META_BYTES,
+};
 use crate::ple::PleHashMetadata;
 use crate::state::decode_map_ahead_tokens;
 use crate::state::Qwen4StateFormat;
@@ -33,7 +36,7 @@ use hipfire_runtime::ple_hot_store::HotRowStore;
 use hipfire_runtime::sampler::{apply_logit_policy_cpu, PenaltyTable, SamplerConfig};
 use hipfire_runtime::session_cache::{
     stride_boundaries, SessionCache, SessionDriver, SessionPieceKey, SessionRoute, SessionState,
-    SnapshotParts, StateLayout,
+    SnapshotParts, StateLayout, StatePart,
 };
 use hipfire_runtime::spec_sampling::{SampleSpec, SparseDist};
 use hipfire_runtime::weight_manifest::{WeightEntry, WeightResidency};
@@ -51,13 +54,21 @@ pub(crate) use session_pair::with_sp_identity;
 pub(crate) use session_pair::SlowlinkFailPoint;
 #[cfg(any(test, feature = "lab", feature = "reference-parity"))]
 pub use session_pair::SLOWLINK_PRIMITIVES;
-pub(crate) use session_pair::{PairSessionStage, PromptTxn, SlowlinkOwner, SlowlinkScope};
+pub(crate) use session_pair::{
+    PairSessionStage, PromptTxn, SlowlinkOwner, SlowlinkScope, StageLayout,
+};
 
 #[path = "bundle/pp.rs"]
 mod pp;
 use hipfire_runtime::multi_gpu::executor::MeshRoute;
 use pp::{Qwen4PpBandMeta, Qwen4PpMesh};
 pub use pp::{Qwen4PpLaneExecutor, Qwen4PpWindow};
+#[path = "bundle/mesh_family.rs"]
+mod mesh_family;
+
+mod image_context;
+use image_context::ImageContext;
+pub use image_context::ImageSpan;
 
 const PLE_RESET_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -65,6 +76,24 @@ fn pp_owner_required() -> BundleError {
     BundleError::Forward(
         "qwen4 topology.pp requires the admitted Gpus owner; use the mesh entry point".into(),
     )
+}
+
+/// Seal every open GDN stream of `state` with `weights`' resident GDN weights.
+fn seal_with_weights(
+    weights: &Qwen4Weights,
+    gpu: &mut Gpu,
+    state: &mut Qwen4State,
+) -> Result<(), BundleError> {
+    state
+        .seal_gdn_streams(gpu, &|abs| {
+            let gdn = weights.layer(abs)?.gdn.as_ref()?;
+            Some(crate::state::gdn_carry::GdnSealWeights {
+                conv: weights.resident(&gdn.conv).ok()?,
+                a_log: weights.resident(&gdn.a_log).ok()?,
+                dt_bias: weights.resident(&gdn.dt_bias).ok()?,
+            })
+        })
+        .map_err(BundleError::State)
 }
 
 /// Architecture-private owner for the fulfilled manifest census.
@@ -127,8 +156,6 @@ fn live_position(
 /// Environment flag that adds message-end snapshot boundaries (P1b), read once
 /// when the bundle is assembled. Off by default.
 const TURN_SNAPSHOTS_ENV: &str = "HIPFIRE_QWEN4_TURN_SNAPSHOTS";
-/// Lineage-only split before the final message end, read once at assembly.
-const TAIL_SNAPSHOT_ENV: &str = "HIPFIRE_QWEN4_TAIL_SNAPSHOT";
 const TAIL_SNAPSHOT_MIN_GAP_ENV: &str = "HIPFIRE_QWEN4_TAIL_SNAPSHOT_MIN_GAP";
 const TAIL_SNAPSHOT_MIN_PROMPT_ENV: &str = "HIPFIRE_QWEN4_TAIL_SNAPSHOT_MIN_PROMPT";
 /// Below these the tail split's extra small tile costs more than the replay it
@@ -164,6 +191,14 @@ pub struct Qwen4Bundle {
     pub config: Qwen4Config,
     pub weights: Qwen4Weights,
     pub state: Qwen4State,
+    selector_compress: usize,
+    selector_context_limit: Option<usize>,
+    /// Resident image tower; absent when vision is disabled or no sidecar was admitted.
+    pub vision: Option<(
+        crate::vision::Qwen4VisionConfig,
+        crate::vision::Qwen4VisionWeights,
+    )>,
+    pub(crate) image_context: Option<ImageContext>,
     /// PLE rows, hash metadata and their attachments; `None` exactly when
     /// `config.ple` is `None`.
     pub(crate) ple: Option<Qwen4BundlePle>,
@@ -174,6 +209,11 @@ pub struct Qwen4Bundle {
     /// the published bundle so unload owns the scratch, expert pointer tables,
     /// and all per-layer dispatch state exactly once.
     pub(crate) execution: Option<Qwen4GpuForward>,
+    /// The layout `MeshFamily::prepare_epoch` settled for the epoch the next
+    /// `with_bindings` binds (engine loop, one-owner mesh).
+    pub(crate) mesh_epoch_layout: Option<crate::gpu_forward::Qwen4MeshLayout>,
+    /// Admitted decode-cache policy. The forward owns mutable residency and DMA.
+    pub(crate) expert_cache: Option<crate::expert_cache_config::ExpertCacheLoad>,
     /// Reusable native MTP execution resources, attached only when the
     /// admitted artifact carries the validated one-layer MTP head.
     pub(crate) mtp: Option<Qwen4MtpGpu>,
@@ -182,7 +222,15 @@ pub struct Qwen4Bundle {
     /// verify/advance call.
     pub(crate) spec_logits: Option<GpuTensor>,
     pub(crate) spec_top1: Option<GpuTensor>,
+    /// The greedy seed a running [`Self::session_at_prompt_end`] captures with
+    /// the prompt end; `None` outside that call.
+    prompt_end_capture: Option<u32>,
+    /// The greedy seed the last session restore brought back: `Some` only
+    /// after a prompt-end restore, which leaves nothing to prefill (taken by
+    /// the MTP prefill through [`Self::take_prompt_end_seed`]).
+    prompt_end_seed: Option<u32>,
     pub(crate) spec_hidden: Option<GpuTensor>,
+    pub(crate) spec_hidden_generation: u64,
     pub(crate) spec_host_top1: Vec<u8>,
     /// DFlash2 drafter's target layers and capture rows (`None`: no DFlash2
     /// drafter is armed; a forward then captures the MTP wide hidden).
@@ -199,6 +247,11 @@ pub struct Qwen4Bundle {
     /// off. Message-end snapshots of a live continuation live in their own
     /// `/turns` scope (`HIPFIRE_QWEN4_TURN_SNAPSHOTS`).
     session: Option<SessionDriver>,
+    /// The DFlash2 draft context of every engine lane whose request drafts
+    /// with the DFlash2 drafter (its lane record included), by lane tag.
+    pub(crate) dflash_lanes: Vec<(u64, hipfire_runtime::dflash2_spec::Dflash2Lane)>,
+    /// Freed DFlash2 lanes' draft scratches, for the next park.
+    pub(crate) dflash_spare: Vec<hipfire_runtime::dflash2_spec::Dflash2Lane>,
     pub(crate) pair_session_stage: Option<PairSessionStage>,
     /// Slow-link (S1) layer-major prompt transaction owner: admitted profile,
     /// boundary stages, the open window, receipt and failure injection.
@@ -206,7 +259,6 @@ pub struct Qwen4Bundle {
     /// `HIPFIRE_QWEN4_TURN_SNAPSHOTS` (read once at assembly): also snapshot
     /// at message ends. Active only with `turn_end_token`.
     turn_snapshots: bool,
-    tail_snapshot: bool,
     tail_snapshot_min_gap: usize,
     tail_snapshot_min_prompt: usize,
     /// The tokenizer's `<|im_end|>` id (`set_turn_end_token`).
@@ -272,7 +324,7 @@ pub struct Qwen4Bundle {
 /// ([`Qwen4Bundle::apply_penalty_table`]) on the AR greedy row and the
 /// sampled-MTP target rows. Diagnostic / A-B only; read once per request.
 pub fn penalty_prepass_enabled() -> bool {
-    hipfire_config::developer_var("HIPFIRE_QWEN4_PENALTY_PREPASS").as_deref() != Ok("0")
+    rdna_compute::FeatureFlags::process().qwen4_penalty_prepass
 }
 
 /// Device bytes of one session-cache snapshot holding `p` rows per token
@@ -387,7 +439,6 @@ pub fn prompt_stage_bytes(config: &Qwen4Config, format: Qwen4StateFormat) -> Opt
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PpSessionPolicy {
     pub(crate) turn_snapshots: bool,
-    pub(crate) tail_snapshot: bool,
     pub(crate) tail_snapshot_min_gap: usize,
     pub(crate) tail_snapshot_min_prompt: usize,
     pub(crate) turn_end_token: Option<u32>,
@@ -400,11 +451,10 @@ impl PpSessionPolicy {
         let token = self
             .turn_end_token
             .map_or_else(|| "-".to_string(), |token| token.to_string());
+        // The "1" is the retired tail kill switch's on state, kept so band keys stay stable.
         format!(
-            "/tail{}:{}:{}/te{token}",
-            u8::from(self.tail_snapshot),
-            self.tail_snapshot_min_gap,
-            self.tail_snapshot_min_prompt
+            "/tail1:{}:{}/te{token}",
+            self.tail_snapshot_min_gap, self.tail_snapshot_min_prompt
         )
     }
 }
@@ -437,6 +487,49 @@ pub(crate) fn session_scope(
         scope.push_str(&policy.scope_tag());
     }
     scope
+}
+
+/// First metadata word of the record a prompt-end snapshot appends after the
+/// MTP head's words; the second is the greedy seed the prefill picked.
+const PROMPT_END_TAG: u64 = u64::from_le_bytes(*b"q4p-end1");
+
+/// `meta` split into the target's `target_bytes`, the MTP head's words and,
+/// for a prompt-end snapshot ([`Qwen4Bundle::session_at_prompt_end`]), its
+/// greedy seed.
+fn split_session_meta(
+    meta: &[u8],
+    target_bytes: usize,
+) -> Result<(&[u8], &[u8], Option<u32>), String> {
+    let (target, rest) = meta
+        .split_at_checked(target_bytes)
+        .ok_or("qwen4 session snapshot shape mismatch")?;
+    if rest.len() != MTP_SESSION_META_BYTES + 16 {
+        return Ok((target, rest, None));
+    }
+    let (mtp, end) = rest.split_at(MTP_SESSION_META_BYTES);
+    let words = crate::state::meta_words(end).ok_or("qwen4 prompt-end record shape")?;
+    let seed = (words[0] == PROMPT_END_TAG)
+        .then(|| u32::try_from(words[1]).ok())
+        .flatten()
+        .ok_or("qwen4 prompt-end record mismatch")?;
+    Ok((target, mtp, Some(seed)))
+}
+
+/// Spec logits row 0 (the last prompt row's logits after a prefill), the
+/// extra part of a prompt-end snapshot.
+fn prompt_end_logits_part(
+    logits: Option<&GpuTensor>,
+    vocab: usize,
+) -> Result<StatePart<'_>, String> {
+    let logits = logits.ok_or("Qwen4 spec logits are not attached")?;
+    if logits.numel() < vocab {
+        return Err("Qwen4 spec logits hold no full row".into());
+    }
+    Ok(StatePart {
+        buf: &logits.buf,
+        offset: 0,
+        bytes: vocab * std::mem::size_of::<f32>(),
+    })
 }
 
 impl SessionState for Qwen4Bundle {
@@ -499,9 +592,6 @@ impl SessionState for Qwen4Bundle {
     }
 
     fn lineage_boundary(&self, prompt: &[u32], after: usize, up_to: usize) -> Option<usize> {
-        if !self.tail_snapshot {
-            return None;
-        }
         let chunk = self.session_cadence_rows()?;
         let token = self.turn_end_token?;
         let p = prompt[..up_to].iter().rposition(|&id| id == token)?;
@@ -522,52 +612,24 @@ impl SessionState for Qwen4Bundle {
         route: SessionRoute,
         position: usize,
     ) -> Result<SnapshotParts<'_>, String> {
-        if self.pp.is_some() {
-            return Err("session snapshots are not supported under qwen4 topology.pp yet".into());
+        self.session_snapshot_parts(route, position, None)
+    }
+
+    /// The MTP route's prompt end, captured inside
+    /// [`Qwen4Bundle::session_at_prompt_end`]: the session state plus the
+    /// last prompt row's logits (spec logits row 0, what the sampled first
+    /// draw reads) and the greedy seed the prefill picked. The head's
+    /// boundary hidden (the first fill row's pair) is part of the state.
+    fn prompt_end_parts(
+        &mut self,
+        route: SessionRoute,
+        position: usize,
+    ) -> Option<Result<SnapshotParts<'_>, String>> {
+        let seed = self.prompt_end_capture?;
+        if route != SessionRoute::Mtp || self.spec_logits.is_none() {
+            return None;
         }
-        self.quiesce_ple().map_err(|e| e.to_string())?;
-        let mtp = match route {
-            SessionRoute::Ar => None,
-            SessionRoute::Mtp => Some(
-                self.mtp
-                    .as_ref()
-                    .ok_or("Qwen4 MTP resources are not attached")?,
-            ),
-        };
-        let staged = self
-            .pair_session_stage
-            .as_ref()
-            .filter(|stage| stage.position == Some(position))
-            .or_else(|| {
-                self.slowlink
-                    .stages
-                    .iter()
-                    .find(|stage| stage.position == Some(position))
-            });
-        if (staged.is_none() && self.state.position != position)
-            || mtp.is_some_and(|mtp| mtp.position() != position)
-        {
-            return Err(format!("qwen4 session capture: owners not at {position}"));
-        }
-        let SnapshotParts {
-            mut meta,
-            mut layout,
-        } = match staged {
-            Some(stage) => stage
-                .snapshot_parts(&self.state)
-                .map_err(|e| e.to_string())?,
-            None => {
-                let (meta, layout) = self.state.session_parts().map_err(|e| e.to_string())?;
-                SnapshotParts { meta, layout }
-            }
-        };
-        if let Some(mtp) = mtp {
-            let (mtp_meta, mtp_layout) = mtp.session_parts().map_err(|e| e.to_string())?;
-            meta.extend(mtp_meta);
-            layout.fixed.extend(mtp_layout.fixed);
-            layout.rows.extend(mtp_layout.rows);
-        }
-        Ok(SnapshotParts { meta, layout })
+        Some(self.session_snapshot_parts(route, position, Some(seed)))
     }
 
     fn restore_parts(
@@ -576,12 +638,16 @@ impl SessionState for Qwen4Bundle {
         route: SessionRoute,
         meta: &[u8],
     ) -> Result<StateLayout<'_>, String> {
+        self.check_expert_cache_idle(gpu)
+            .map_err(|error| error.to_string())?;
         if self.pp.is_some() {
             return Err("session restore is not supported under qwen4 topology.pp yet".into());
         }
-        let (target_meta, mtp_meta) = meta
-            .split_at_checked(self.state.session_meta_bytes())
-            .ok_or("qwen4 session snapshot shape mismatch")?;
+        let (target_meta, mtp_meta, seed) =
+            split_session_meta(meta, self.state.session_meta_bytes())?;
+        if seed.is_some() && route != SessionRoute::Mtp {
+            return Err("qwen4 prompt-end snapshot outside the MTP route".into());
+        }
         if route == SessionRoute::Mtp {
             // Refuse an MTP snapshot of another shape or without a boundary
             // row for its position before any owner mutates.
@@ -606,6 +672,12 @@ impl SessionState for Qwen4Bundle {
                 .map_err(|e| e.to_string())?;
             layout.fixed.extend(mtp_layout.fixed);
             layout.rows.extend(mtp_layout.rows);
+            if seed.is_some() {
+                layout.fixed.push(prompt_end_logits_part(
+                    self.spec_logits.as_ref(),
+                    self.config.vocab_size,
+                )?);
+            }
         }
         Ok(layout)
     }
@@ -614,16 +686,23 @@ impl SessionState for Qwen4Bundle {
     /// same checks `restore_parts` runs first (shape, mark, and the boundary
     /// row for its own position), so the session cache plans around one an
     /// older build captured without the row: its prefix is prefilled again.
+    /// A prompt-end snapshot also needs the spec logits its row goes back to.
     /// Without attached head resources the restore itself reports that.
     fn snapshot_restorable(&self, route: SessionRoute, meta: &[u8]) -> bool {
+        let Ok((_, mtp_meta, seed)) = split_session_meta(meta, self.state.session_meta_bytes())
+        else {
+            return route != SessionRoute::Mtp;
+        };
         if route != SessionRoute::Mtp {
-            return true;
+            return seed.is_none();
+        }
+        if seed.is_some() && self.spec_logits.is_none() {
+            return false;
         }
         let Some(mtp) = self.mtp.as_ref() else {
             return true;
         };
-        meta.split_at_checked(self.state.session_meta_bytes())
-            .is_some_and(|(_, mtp_meta)| mtp.check_session_restore(mtp_meta).is_ok())
+        mtp.check_session_restore(mtp_meta).is_ok()
     }
 
     fn finish_restore(
@@ -632,15 +711,18 @@ impl SessionState for Qwen4Bundle {
         route: SessionRoute,
         meta: &[u8],
     ) -> Result<(), String> {
+        self.check_expert_cache_idle(gpu)
+            .map_err(|error| error.to_string())?;
         if self.pp.is_some() {
             return Err("session restore is not supported under qwen4 topology.pp yet".into());
         }
-        let (target_meta, mtp_meta) = meta
-            .split_at_checked(self.state.session_meta_bytes())
-            .ok_or("qwen4 session snapshot shape mismatch")?;
+        let (target_meta, mtp_meta, seed) =
+            split_session_meta(meta, self.state.session_meta_bytes())?;
         self.state
             .finish_session_restore(target_meta)
             .map_err(|e| e.to_string())?;
+        // Only a prompt-end restore leaves a seed for the prefill to emit.
+        self.prompt_end_seed = seed;
         match (route, self.mtp.as_mut()) {
             (SessionRoute::Mtp, Some(mtp)) => mtp.finish_session_restore(mtp_meta),
             // An AR prefill leaves the head cold, as a reset would.
@@ -676,6 +758,8 @@ impl SessionState for Qwen4Bundle {
     }
 
     fn reset_for_side(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.check_expert_cache_idle(gpu)
+            .map_err(|error| error.to_string())?;
         self.begin_npu_trunk_request(gpu)
             .map_err(|e| e.to_string())?;
         if let Some(stage) = &mut self.pair_session_stage {
@@ -909,10 +993,6 @@ impl Qwen4Bundle {
                     ple_config,
                     &inputs.metadata,
                     staging_rows,
-                    // `HIPFIRE_QWEN4_PLE_WIDE_READERS=0` keeps 16 concurrent
-                    // reads for every PLE request, including a whole prefill
-                    // chunk.
-                    hipfire_config::developer_bool("HIPFIRE_QWEN4_PLE_WIDE_READERS", true),
                 ) {
                     Ok(rows) => Some(Qwen4BundlePle {
                         rows,
@@ -976,27 +1056,38 @@ impl Qwen4Bundle {
             }
         };
         state.bind_transaction_generation(transaction.inventory_len() as u64);
+        let selector_compress = state.qsa_compress();
         Ok(Self {
             config,
             weights,
             state,
+            selector_compress,
+            selector_context_limit: None,
+            vision: None,
+            image_context: None,
             ple,
             weight_store: AttachedWeightStore::new(transaction),
             execution: None,
+            mesh_epoch_layout: None,
+            expert_cache: None,
             mtp: None,
             spec_logits: None,
             spec_top1: None,
+            prompt_end_capture: None,
+            prompt_end_seed: None,
             spec_hidden: None,
+            spec_hidden_generation: 0,
             spec_host_top1: Vec::new(),
             dflash: None,
             #[cfg(feature = "lab")]
             lab_logits: crate::lab_window::LabLogitsTap::default(),
             penalty_stage: None,
             session: None,
+            dflash_lanes: Vec::new(),
+            dflash_spare: Vec::new(),
             pair_session_stage: None,
             slowlink: SlowlinkOwner::default(),
             turn_snapshots: hipfire_config::developer_bool(TURN_SNAPSHOTS_ENV, false),
-            tail_snapshot: hipfire_config::developer_bool(TAIL_SNAPSHOT_ENV, true),
             tail_snapshot_min_gap: hipfire_config::developer_var(TAIL_SNAPSHOT_MIN_GAP_ENV)
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -1022,6 +1113,83 @@ impl Qwen4Bundle {
             npu_model_index: None,
             cpu_d1_storage_rows: 0,
         })
+    }
+
+    /// Bind the loader's cache placement before the forward can capture it.
+    pub fn set_expert_cache(
+        &mut self,
+        config: crate::expert_cache_config::ExpertCacheConfig,
+        warm_rank: Vec<u32>,
+    ) -> Result<(), BundleError> {
+        if self.execution.is_some()
+            || self.expert_cache.is_some()
+            || self.mtp.is_some()
+            || self.lanes.is_some()
+        {
+            return Err(BundleError::Forward(
+                "exact expert cache must be bound once before forward, native MTP or lane attachment".into(),
+            ));
+        }
+        if !self.config.profile.is_flash_next()
+            || !self
+                .weights
+                .expert_tiers()
+                .is_some_and(|lease| lease.expert_cache_ranges().is_some())
+        {
+            return Err(BundleError::Forward(
+                "exact expert cache needs a materialized Flash-Next cache tail".into(),
+            ));
+        }
+        let total = self
+            .config
+            .num_hidden_layers
+            .checked_mul(self.config.num_experts)
+            .ok_or_else(|| BundleError::Forward("expert-cache rank geometry overflows".into()))?;
+        let mut seen = vec![false; total];
+        if warm_rank.len() != total
+            || warm_rank.iter().any(|&id| {
+                let Some(seen) = seen.get_mut(id as usize) else {
+                    return true;
+                };
+                std::mem::replace(seen, true)
+            })
+        {
+            return Err(BundleError::Forward(
+                "exact expert cache needs a complete unique global expert rank".into(),
+            ));
+        }
+        self.expert_cache = Some(crate::expert_cache_config::ExpertCacheLoad { config, warm_rank });
+        Ok(())
+    }
+
+    /// Read-only lab receipt of the actual cache owner, not its environment.
+    #[cfg(feature = "lab")]
+    pub fn dev_expert_cache_census(
+        &self,
+        gpu: &Gpu,
+    ) -> Result<Option<serde_json::Value>, BundleError> {
+        let census = match self.execution.as_ref() {
+            Some(forward) => forward
+                .dev_expert_cache_census(gpu)
+                .map_err(|error| BundleError::Forward(error.to_string()))?,
+            None if self.expert_cache_enabled() => {
+                return Err(BundleError::Forward(
+                    "configured expert cache has no execution owner".into(),
+                ));
+            }
+            None => None,
+        };
+        if self.expert_cache_enabled() != census.is_some() {
+            return Err(BundleError::Forward(
+                "expert cache configuration and live owner disagree".into(),
+            ));
+        }
+        Ok(census)
+    }
+
+    /// Whether this bundle has the loader's exact expert-cache attachment.
+    pub fn expert_cache_enabled(&self) -> bool {
+        self.expert_cache.is_some()
     }
 
     pub fn manifest(&self) -> &Qwen4Manifest {
@@ -1699,6 +1867,7 @@ impl Qwen4Bundle {
                 "Qwen4 forward chunk capacity is zero".to_string(),
             ));
         }
+        self.require_selector_compression()?;
         // A chunk's PLE prefetch is one row-store request: the staging sized
         // at assembly bounds it.  A profile without PLE has no row store.
         let ple_rows_cap = match (&self.ple, &self.config.ple) {
@@ -1770,24 +1939,7 @@ impl Qwen4Bundle {
                 );
             }
         }
-        // The gfx1201 BF16 split selector (`HIPFIRE_QWEN4_QSA_BF16_SPLIT`)
-        // keeps its score / filter scratch in the selector slot. Reserve the
-        // route's constant upper bound now, before any capture or record, so
-        // no retained decode tape ever sees that slot grow or move. A no-op
-        // unless the route can run (not killed with `=0`, gfx1201, BF16 pooled keys).
-        if let Some(qsa) = self.state.qsa.first() {
-            let reserved = rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
-                gpu,
-                qsa.pooled_keys.dtype,
-            )
-            .map_err(BundleError::Hip)?;
-            if reserved > 0 {
-                eprintln!(
-                    "  qwen4 QSA BF16 split selector: {} MiB score/filter scratch reserved",
-                    reserved >> 20
-                );
-            }
-        }
+        let selector_context_limit = self.reserve_selector_scratch(gpu)?;
         // Admitted NPU numerics read stock MQ6, including z/a/b, before the
         // overlay swap. Effective off does no downloads, allocation or logging.
         #[cfg(target_os = "linux")]
@@ -1963,6 +2115,19 @@ impl Qwen4Bundle {
             }
             Err(error) => return Err(BundleError::Forward(error.to_string())),
         };
+        if let Some(cache) = &self.expert_cache {
+            if let Err(error) = forward.enable_expert_cache(
+                gpu,
+                &self.weights,
+                &self.config,
+                cache.config,
+                &cache.warm_rank,
+            ) {
+                let detail = error.to_string();
+                let _ = forward.free_gpu(gpu);
+                return Err(BundleError::Forward(detail));
+            }
+        }
         if let Some(profile) = self.slowlink.profile {
             forward.set_slowlink_profile(profile);
         }
@@ -2014,6 +2179,7 @@ impl Qwen4Bundle {
                 return Err(BundleError::Hip(error));
             }
         };
+        self.selector_context_limit = Some(selector_context_limit);
         self.execution = Some(forward);
         self.spec_logits = Some(spec_logits);
         self.spec_top1 = Some(spec_top1);
@@ -2021,6 +2187,7 @@ impl Qwen4Bundle {
         Ok(())
     }
     /// Attach the reusable native MTP head and its bounded GPU state.
+    /// `max_seq` must not exceed the trunk's allocated capacity.
     pub fn attach_mtp(&mut self, gpu: &mut Gpu, max_seq: usize) -> Result<(), BundleError> {
         self.ep_refuse("native MTP")?;
         Self::require_mtp_head(self.config.profile.id(), self.weights.mtp.is_some())?;
@@ -2029,6 +2196,10 @@ impl Qwen4Bundle {
                 "Qwen4 MTP resources are already attached".to_string(),
             ));
         }
+        self.require_selector_compression()?;
+        let state_limit = self.state.allocated_max_seq();
+        let trunk_limit = state_limit.min(self.selector_context_limit.unwrap_or(state_limit));
+        Self::require_mtp_context_fits(max_seq, trunk_limit)?;
         // Read once per load, like the other D2 knobs. The head follows the
         // trunk's D2 verdict (`split_layers` is the trunk's armed set only:
         // the head executor never enters `forward.moe`).
@@ -2037,7 +2208,6 @@ impl Qwen4Bundle {
             .as_ref()
             .and_then(Qwen4GpuForward::ep_binding);
         let decision = crate::mtp_gpu::head_d2_decision(
-            hipfire_config::memory::qwen4_mtp_head_d2(),
             self.execution
                 .as_ref()
                 .is_some_and(|forward| !forward.split_layers().is_empty()),
@@ -2252,6 +2422,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         max_k: usize,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         let Some((_, rows)) =
             crate::mtp_spec::native_mtp_capture(gpu, &self.config, self.state_format.gdn, max_k)
         else {
@@ -2275,11 +2446,58 @@ impl Qwen4Bundle {
         }
     }
 
+    fn require_selector_compression(&self) -> Result<(), BundleError> {
+        // The token limit bounds pooled blocks only at the load's compression.
+        let state_compress = self.state.qsa_compress();
+        let expected = self.selector_compress;
+        let config_compress = self.config.indexer_compress_ratio;
+        let head_compress = self.config.mtp_geometry().indexer_compress_ratio;
+        if state_compress != expected || config_compress != expected || head_compress != expected {
+            return Err(BundleError::Config(format!(
+                "QSA compression must stay at {expected} (state {state_compress}, trunk {config_compress}, head {head_compress})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn reserve_selector_scratch(&self, gpu: &mut Gpu) -> Result<usize, BundleError> {
+        let limit = self.state.allocated_max_seq();
+        if let Some(mtp) = &self.mtp {
+            Self::require_mtp_context_fits(mtp.context_capacity(), limit)?;
+        }
+        if let Some(qsa) = self.state.qsa.first() {
+            let bytes = rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
+                gpu,
+                qsa.pooled_keys.dtype,
+                self.state.allocated_pooled_capacity(),
+            )
+            .map_err(BundleError::Hip)?;
+            if bytes > 0 {
+                eprintln!(
+                    "  qwen4 QSA selector: {} MiB score/filter scratch reserved",
+                    bytes >> 20
+                );
+            }
+        }
+        Ok(limit)
+    }
+
+    fn require_mtp_context_fits(max_seq: usize, trunk_capacity: usize) -> Result<(), BundleError> {
+        // The head shares the trunk's selector scratch reserve.
+        if max_seq > trunk_capacity {
+            return Err(BundleError::Config(format!(
+                "MTP max_seq {max_seq} exceeds trunk capacity {trunk_capacity}"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn ensure_spec_hidden(
         &mut self,
         gpu: &mut Gpu,
         rows: usize,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         // The root-only spec hidden allocation is the output band's under PP
         // (the caller passes the output device); only EP has no such owner.
         if self.ep.is_some() {
@@ -2314,10 +2532,41 @@ impl Qwen4Bundle {
             }
             return Ok(());
         }
-        self.spec_hidden = Some(
-            gpu.zeros(&[elements], rdna_compute::DType::F32)
-                .map_err(BundleError::Hip)?,
-        );
+        let hidden = gpu
+            .zeros(&[elements], rdna_compute::DType::F32)
+            .map_err(BundleError::Hip)?;
+        gpu.invalidate_for_scratch_growth();
+        self.spec_hidden = Some(hidden);
+        self.spec_hidden_generation = self.spec_hidden_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Build a routed-expert Hessian capture sized for this bundle's MoE geometry and
+    /// forward chunk ([`crate::hessian_capture`]). It observes nothing until
+    /// [`Self::set_hessian_capture`] attaches it.
+    pub fn new_hessian_capture(
+        &self,
+        cfg: crate::hessian_capture::HessianCaptureConfig,
+    ) -> Result<crate::hessian_capture::HessianCapture, BundleError> {
+        let forward = self.execution.as_ref().ok_or_else(|| {
+            BundleError::Forward("Qwen4 forward resources are not attached".to_string())
+        })?;
+        let geometry =
+            crate::hessian_capture::HessianGeometry::new(&self.config, forward.scratch.max_chunk);
+        crate::hessian_capture::HessianCapture::new(cfg, geometry).map_err(BundleError::Forward)
+    }
+
+    /// Attach (or clear) the routed-expert Hessian capture on the forward: every
+    /// chunk forward that runs while it is attached feeds the capture's open pass.
+    /// A forward with a capture never records or replays a retained body.
+    pub fn set_hessian_capture(
+        &mut self,
+        capture: Option<crate::hessian_capture::HessianCapture>,
+    ) -> Result<(), BundleError> {
+        let forward = self.execution.as_mut().ok_or_else(|| {
+            BundleError::Forward("Qwen4 forward resources are not attached".to_string())
+        })?;
+        forward.hessian = capture;
         Ok(())
     }
 
@@ -2545,12 +2794,12 @@ impl Qwen4Bundle {
         position: usize,
         remaining: usize,
         chunk: usize,
-    ) -> Option<crate::gpu_forward::PairShape> {
+    ) -> Option<hipfire_runtime::coproc::pair::PairShape> {
         let banks = self
             .execution
             .as_ref()?
             .npu_trunk_pair(position, remaining, chunk)?;
-        Some(crate::gpu_forward::PairShape::new(
+        Some(hipfire_runtime::coproc::pair::PairShape::new(
             banks,
             position,
             self.session_next_boundary(),
@@ -2957,6 +3206,7 @@ impl Qwen4Bundle {
         row: usize,
         destination: &GpuTensor,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         let width = self
             .config
             .hc_count
@@ -3018,6 +3268,19 @@ impl Qwen4Bundle {
             .min(top1_rows)
     }
 
+    /// Whether the verify-tape keys are armed for every verify row count in
+    /// `rows` on this card ([`Qwen4GpuForward::verify_tapes_cover_rows`]);
+    /// false before forward resources are attached.
+    pub(crate) fn verify_tapes_cover_rows(
+        &self,
+        gpu: &Gpu,
+        rows: std::ops::RangeInclusive<usize>,
+    ) -> bool {
+        self.execution
+            .as_ref()
+            .is_some_and(|forward| forward.verify_tapes_cover_rows(gpu, rows))
+    }
+
     /// The actual AR arithmetic reference latched by the most recent
     /// multi-row verify attempt, not the replay backend requested by flags.
     /// Singleton forwards do not bind a verify reference.
@@ -3030,6 +3293,158 @@ impl Qwen4Bundle {
             .and_then(|forward| forward.last_verify_reference)
     }
 
+    /// Lab: pause (`true`) or resume the verify keys (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`):
+    /// paused, a verify window is the keys-armed eager route (every tile still latches the
+    /// recorded QSA reference). Errors when the knob armed no keys.
+    #[cfg(feature = "lab")]
+    pub fn lab_pause_verify_keys(&mut self, paused: bool) -> Result<(), String> {
+        let forward = self.execution.as_mut().ok_or("no forward resources")?;
+        if forward.lab_pause_verify_keys(paused) {
+            Ok(())
+        } else {
+            Err("HIPFIRE_QWEN4_VERIFY_TAPE_ROWS armed no verify keys".into())
+        }
+    }
+
+    /// Lab: arm the DFlash2 layer capture of `layers` (zero-based trunk layers) so verify
+    /// windows capture them as a DFlash2 drafter's would; the capture rows are allocated by the
+    /// next [`SpecTarget::new_spec_scratch`]. Empty disarms.
+    #[cfg(feature = "lab")]
+    pub fn lab_arm_dflash(&mut self, layers: Vec<usize>) {
+        self.set_dflash_layers(layers);
+    }
+
+    /// Lab: what the verify key of `rows` at the live GDN slot (and the capture a verify of
+    /// this bundle carries: the DFlash2 layer capture when armed, else the MTP wide hidden)
+    /// does with its next forward at the live position.
+    #[cfg(feature = "lab")]
+    pub fn lab_verify_key_window(
+        &self,
+        gpu: &Gpu,
+        rows: usize,
+    ) -> Option<rdna_compute::retained_keys::KeyWindow> {
+        let slot = self
+            .state
+            .gdn
+            .first()
+            .map(|layer| layer.recurrent.buf.as_ptr() as usize)?;
+        let layer_capture = self.dflash_layer_capture(rows).ok()?;
+        let capture = crate::gpu_forward::verify_capture_kind(
+            layer_capture.is_none(),
+            layer_capture.as_ref(),
+        )?;
+        let layout = hipfire_dispatch::retained_bodies::RetainedStorageLayout {
+            state_id: self.state.retained_state_id(),
+            ring_rows: self.state.row_capture_rows(),
+            output_generation: self.spec_hidden_generation,
+            output_base: match capture {
+                rdna_compute::retained_keys::CaptureKind::WideHidden => self
+                    .spec_hidden
+                    .as_ref()
+                    .map_or(0, |t| t.buf.as_ptr() as usize),
+                rdna_compute::retained_keys::CaptureKind::Layers { .. } => 0,
+            },
+        };
+        self.execution.as_ref()?.lab_verify_key_window(
+            gpu,
+            rows,
+            slot,
+            &capture,
+            self.state.position,
+            layout,
+        )
+    }
+
+    /// Lab: `(rows, identity, stats)` of every verify key and the `(rows, identity)` of the keys
+    /// still pending a recording.
+    #[cfg(feature = "lab")]
+    #[allow(clippy::type_complexity)]
+    pub fn lab_verify_key_report(
+        &self,
+    ) -> Option<(
+        Vec<(usize, usize, rdna_compute::retained_keys::KeyStats)>,
+        Vec<(usize, usize)>,
+    )> {
+        self.execution.as_ref()?.lab_verify_key_report()
+    }
+
+    /// Lab: every region a `rows`-row verify writes besides the live state (capture-ring write
+    /// half, conv / recurrence inputs, QSA selection capture, speculative logits / argmax / wide
+    /// hidden rows, PLE normed rows), as `(name, view)`.
+    #[cfg(feature = "lab")]
+    pub fn lab_window_regions(&mut self, rows: usize) -> Vec<(String, GpuTensor)> {
+        let mut regions = self.state.lab_capture_regions(rows);
+        let vocab = self.config.vocab_size;
+        let wide = self.config.hc_count * self.config.hidden_size;
+        if let Some(t) = &self.spec_logits {
+            regions.push(("spec_logits".into(), t.sub_offset(0, rows * vocab)));
+        }
+        if let Some(t) = &self.spec_top1 {
+            regions.push((
+                "spec_top1".into(),
+                t.sub_offset(0, rows * std::mem::size_of::<i32>() / t.dtype.size()),
+            ));
+        }
+        if let Some(t) = &self.spec_hidden {
+            regions.push(("spec_hidden".into(), t.sub_offset(0, rows * wide)));
+        }
+        // An armed DFlash2 drafter's verify writes its layer capture rows instead.
+        if let Ok(Some(capture)) = self.dflash_layer_capture(rows) {
+            regions.push(("dflash_capture".into(), capture.rows));
+        }
+        if let Some(forward) = self.execution.as_ref() {
+            for (name, t) in forward.lab_window_scratch() {
+                regions.push((name.into(), t.sub_offset(0, t.numel())));
+            }
+        }
+        regions
+    }
+
+    /// Lab: fill every [`Self::lab_window_regions`] byte with `byte`. The regions of the live
+    /// state are never in it (the write half is the half the live slot is not in). Returns the
+    /// bytes poisoned.
+    #[cfg(feature = "lab")]
+    pub fn lab_window_poison(
+        &mut self,
+        gpu: &mut Gpu,
+        rows: usize,
+        byte: u8,
+    ) -> Result<usize, String> {
+        gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+        let mut total = 0;
+        for (name, t) in self.lab_window_regions(rows) {
+            gpu.hip
+                .memset(&t.buf, i32::from(byte), t.byte_size())
+                .map_err(|e| format!("poison {name}: {e}"))?;
+            total += t.byte_size();
+        }
+        gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+        Ok(total)
+    }
+
+    /// Lab: SHA-256 of every [`Self::lab_window_regions`] region, `(name, hex)`.
+    #[cfg(feature = "lab")]
+    pub fn lab_window_digest(
+        &mut self,
+        gpu: &mut Gpu,
+        rows: usize,
+    ) -> Result<Vec<(String, String)>, String> {
+        use sha2::{Digest, Sha256};
+        gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for (name, t) in self.lab_window_regions(rows) {
+            let bytes = gpu
+                .download_raw_bytes(&t)
+                .map_err(|e| format!("digest {name}: {e}"))?;
+            let hex: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            out.push((name, hex));
+        }
+        Ok(out)
+    }
+
     /// Checked device allocation plan for this loaded owner's capture ring,
     /// both halves and all retained inputs/output/table, not a measured peak.
     #[cfg(feature = "lab")]
@@ -3039,6 +3454,7 @@ impl Qwen4Bundle {
             self.state_format.gdn,
             rows,
             self.state.gdn.len(),
+            self.state.qsa.len(),
         )
     }
 
@@ -3333,6 +3749,7 @@ impl Qwen4Bundle {
             self.state_format.gdn,
             rows,
             self.state.gdn.len(),
+            self.state.qsa.len(),
         )
     }
 
@@ -3358,26 +3775,36 @@ impl Qwen4Bundle {
                 .map_err(|error| BundleError::Forward(error.to_string()))?;
             tensor.sub_offset(0, tensor.numel())
         };
-        self.rollback_verify_rows_retain_with(gpu, snapshot, keep, tokens, &ple_normed)
+        self.rollback_verify_rows_retain_with(
+            gpu,
+            snapshot,
+            keep,
+            tokens.len(),
+            tokens,
+            &ple_normed,
+        )
     }
 
     /// [`Self::rollback_verify_rows_retain`] with the verify's PLE
-    /// convolution input rows (`ple_normed`, from the block's row 0) given.
+    /// convolution input rows (`ple_normed`, from the block's row 0) given,
+    /// for a `rows`-row verify of which `tokens` holds at least the kept rows.
     pub(crate) fn rollback_verify_rows_retain_with(
         &mut self,
         gpu: &mut Gpu,
         snapshot: Qwen4StateSnapshot,
         keep: usize,
+        rows: usize,
         tokens: &[u32],
         ple_normed: &GpuTensor,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.ep_refuse("speculative decoding (verify rollback)")?;
         self.state
             .rollback_rows_retain(
                 gpu,
                 snapshot,
                 keep,
-                tokens.len(),
+                rows,
                 tokens,
                 ple_normed,
                 self.config.ple_conv_history_rows(),
@@ -3492,8 +3919,7 @@ impl Qwen4Bundle {
         result?;
         #[cfg(feature = "lab")]
         self.lab_note_forward(gpu, std::slice::from_ref(&token), &logits, 1, false)?;
-        gpu.hip
-            .memcpy_dtoh(&mut self.spec_host_top1[..top1_bytes], &top1.buf)
+        gpu.dtoh_stream_ordered(&mut self.spec_host_top1[..top1_bytes], &top1.buf)
             .map_err(BundleError::Hip)?;
         gpu.take_device_wait_error().map_err(BundleError::Hip)?;
         let bytes = &self.spec_host_top1[..top1_bytes];
@@ -3510,6 +3936,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         destination: &GpuTensor,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.execution
             .as_ref()
             .ok_or_else(|| {
@@ -3556,6 +3983,7 @@ impl Qwen4Bundle {
         position: usize,
         fresh_qsa_selection: bool,
     ) -> Result<u32, BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         let mtp = mapped_mtp(self.mtp.as_mut(), gpu, position)?;
         mtp.forward_token(
             gpu,
@@ -3588,6 +4016,7 @@ impl Qwen4Bundle {
         fresh_qsa_selection: bool,
         top1_out: &GpuTensor,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         mapped_mtp(self.mtp.as_mut(), gpu, position)?
             .forward_token_deferred(
                 gpu,
@@ -3609,6 +4038,7 @@ impl Qwen4Bundle {
     /// `Gpu::TOPK8_OUT_BYTES` bytes): the draft token, with the head's
     /// margin and candidates updated as `draft` does.
     pub(crate) fn mtp_draft_finish(&mut self, top: &[u8]) -> Result<u32, BundleError> {
+        self.check_expert_cache_readers_idle()?;
         self.mtp
             .as_mut()
             .ok_or_else(|| {
@@ -3633,6 +4063,7 @@ impl Qwen4Bundle {
         rows: &mut [crate::mtp_gpu::DraftRow<'_>],
         top1_out: &GpuTensor,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         let mtp = self.mtp.as_mut().ok_or_else(|| {
             BundleError::Forward("Qwen4 MTP resources are not attached".to_string())
         })?;
@@ -3677,6 +4108,7 @@ impl Qwen4Bundle {
         request: &mut hipfire_dispatch::pipeline::DraftHeadRequestState,
         top: &[u8],
     ) -> Result<u32, BundleError> {
+        self.check_expert_cache_readers_idle()?;
         self.mtp
             .as_mut()
             .ok_or_else(|| {
@@ -3772,6 +4204,7 @@ impl Qwen4Bundle {
         &mut self,
         state: hipfire_dispatch::pipeline::DraftHeadRequestState,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_readers_idle()?;
         self.mtp
             .as_mut()
             .map(|mtp| mtp.draft.set_request_state(state))
@@ -3788,6 +4221,7 @@ impl Qwen4Bundle {
         logits: &GpuTensor,
         table: &PenaltyTable,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         if table.is_noop() {
             return Ok(());
         }
@@ -3837,12 +4271,13 @@ impl Qwen4Bundle {
 
     /// Host copy of row `row` of the last speculative forward's logits into
     /// the reused buffer `host`.
-    pub(crate) fn spec_row_logits(
+    pub fn spec_row_logits(
         &self,
         gpu: &Gpu,
         row: usize,
         host: &mut Vec<f32>,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         let vocab = self.config.vocab_size;
         let logits = self.spec_logits.as_ref().ok_or_else(|| {
             BundleError::Forward("Qwen4 spec logits are not attached".to_string())
@@ -3866,6 +4301,7 @@ impl Qwen4Bundle {
         first_row: usize,
         rows: usize,
     ) -> Result<GpuTensor, BundleError> {
+        self.check_expert_cache_readers_idle()?;
         let vocab = self.config.vocab_size;
         let logits = self.spec_logits.as_ref().ok_or_else(|| {
             BundleError::Forward("Qwen4 spec logits are not attached".to_string())
@@ -3923,6 +4359,7 @@ impl Qwen4Bundle {
         scratch: &mut Vec<(u32, f32)>,
         out: &mut SparseDist,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         let draft = &self
             .mtp
             .as_ref()
@@ -3999,6 +4436,7 @@ impl Qwen4Bundle {
     /// op, before another lane's Draft overwrites the buffers, and hands the
     /// copy to the root ([`crate::mesh_lane_protocol::DraftProposal::read`]).
     pub fn mtp_draft_read(&self, gpu: &Gpu) -> Result<crate::sampled_lane::DraftRead, BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         let draft = &self
             .mtp
             .as_ref()
@@ -4048,6 +4486,7 @@ impl Qwen4Bundle {
         backbone_hidden: Option<&GpuTensor>,
         position: usize,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         mapped_mtp(self.mtp.as_mut(), gpu, position)?
             .forward_token(
                 gpu,
@@ -4066,9 +4505,12 @@ impl Qwen4Bundle {
             .map_err(|error| BundleError::Forward(error.to_string()))
     }
 
-    /// Whether [`Self::mtp_append_rows`] can run on this GPU for this model.
-    pub(crate) fn mtp_append_rows_supported(&self, gpu: &Gpu) -> bool {
-        self.mtp.is_some() && Qwen4MtpGpu::append_rows_supported(gpu, &self.weights, &self.config)
+    /// The route [`Self::mtp_append_rows`] runs on this GPU for this model, or `None` when it
+    /// cannot run ([`Qwen4MtpGpu::append_rows_route`]).
+    pub(crate) fn mtp_append_route(&self, gpu: &Gpu) -> Option<crate::mtp_gpu::AppendRoute> {
+        self.mtp
+            .as_ref()?
+            .append_rows_route(gpu, &self.weights, &self.config)
     }
 
     /// The staged lane store's prompt-fill Append scratch as a non-owning view
@@ -4097,6 +4539,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         last_position: usize,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         mapped_mtp(self.mtp.as_mut(), gpu, last_position).map(|_| ())
     }
 
@@ -4111,6 +4554,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         pending: &GpuTensor,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.mtp
             .as_mut()
             .ok_or_else(|| {
@@ -4130,6 +4574,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         pending: &GpuTensor,
     ) -> Result<bool, BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         match self.mtp.as_mut() {
             Some(mtp) => mtp
                 .restore_boundary_hidden(gpu, pending)
@@ -4166,6 +4611,7 @@ impl Qwen4Bundle {
         prompt_ids: Option<&GpuTensor>,
         position: usize,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         let width = self
             .config
             .hc_count
@@ -4220,6 +4666,7 @@ impl Qwen4Bundle {
         prompt_ids: Option<&GpuTensor>,
         position: usize,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         if tokens.is_empty() {
             return Err(BundleError::Forward(
                 "Qwen4 MTP batched append has no rows".to_string(),
@@ -4261,6 +4708,7 @@ impl Qwen4Bundle {
         fresh_qsa_selection: bool,
         logits: &GpuTensor,
     ) -> Result<u32, BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         let mtp = mapped_mtp(self.mtp.as_mut(), gpu, position)?;
         mtp.forward_token_with_logits(
             gpu,
@@ -4281,6 +4729,7 @@ impl Qwen4Bundle {
         &mut self,
         gpu: &mut Gpu,
     ) -> Result<MtpGpuStateSnapshot, BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.mtp
             .as_mut()
             .ok_or_else(|| {
@@ -4295,6 +4744,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         snapshot: MtpGpuStateSnapshot,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.mtp
             .as_mut()
             .ok_or_else(|| {
@@ -4308,6 +4758,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         snapshot: MtpGpuStateSnapshot,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.mtp
             .as_mut()
             .ok_or_else(|| {
@@ -4322,6 +4773,7 @@ impl Qwen4Bundle {
         snapshot: MtpGpuStateSnapshot,
         keep: usize,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_readers_idle()?;
         let compress = self.config.indexer_compress_ratio;
         self.mtp
             .as_mut()
@@ -4336,6 +4788,7 @@ impl Qwen4Bundle {
         &self,
         snapshot: MtpGpuStateSnapshot,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_readers_idle()?;
         self.mtp
             .as_ref()
             .ok_or_else(|| {
@@ -4579,6 +5032,7 @@ impl Qwen4Bundle {
 
     /// Reset every owner for a cold prefill.
     pub fn reset(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         if self.pp.is_some() {
             return Err(pp_owner_required());
         }
@@ -4592,6 +5046,7 @@ impl Qwen4Bundle {
             return self.ep_reset(gpu);
         }
         self.ep_reserve_require_resident(gpu, "reset")?;
+        self.clear_image_context(gpu)?;
         // A new request starts with a clear router fault word. Only here, never
         // mid-pipeline: a clear would drop an earlier row's pending report.
         gpu.clear_router_fault();
@@ -4707,6 +5162,9 @@ impl Qwen4Bundle {
         remaining_new_tokens: usize,
         max_draft_rows: usize,
     ) {
+        if self.refuse_expert_cache_state_op(Some(gpu), "map_ahead_for_decode") {
+            return;
+        }
         if self.ep.is_some() || self.pp.is_some() {
             return;
         }
@@ -4825,6 +5283,9 @@ impl Qwen4Bundle {
     /// published snapshots are demoted to disk instead of dropped. No-op
     /// without a cache.
     pub fn session_clear(&mut self, gpu: &mut Gpu) {
+        if self.refuse_expert_cache_state_op(Some(gpu), "session_clear") {
+            return;
+        }
         // Under an attached PP mesh `pp_session_clear` releases the aggregate
         // pins before any band's cache frees its snapshots.
         if self.pp.is_some() {
@@ -4847,11 +5308,10 @@ impl Qwen4Bundle {
         Some(result)
     }
 
-    /// [`ArchModel::session_plan`](hipfire_runtime::arch_model::ArchModel::session_plan)
-    /// restricted to reuse points `<= cap` ([`SessionDriver::plan_capped`]).
-    /// With `cap = prompt.len()` it is the plain plan; the EP mesh lowers `cap`
-    /// until every rank agrees on one reuse point.
-    pub(crate) fn session_plan_capped(
+    /// This rank's own session-driver plan restricted to reuse points `<= cap`
+    /// ([`SessionDriver::plan_capped`]), ignoring any PP/EP mesh; the EP mesh
+    /// lowers `cap` until every rank agrees on one reuse point.
+    pub(crate) fn rank_session_plan(
         &self,
         prompt: &[u32],
         route: SessionRoute,
@@ -4862,14 +5322,6 @@ impl Qwen4Bundle {
             .map_or(0, |session| session.plan_capped(self, prompt, route, cap))
     }
 
-    /// Whether a planned reuse continues current or parked live state rather
-    /// than a pool/resident boundary. Used by request-source tracing.
-    pub fn session_plan_is_live(&self, prompt: &[u32], route: SessionRoute, reused: usize) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.plan_is_live(self, prompt, route, reused))
-    }
-
     /// The host-visible request configuration every EP rank must share.
     pub(crate) fn ep_replication_fingerprint(&self) -> ReplicaFingerprint {
         ReplicaFingerprint {
@@ -4878,7 +5330,6 @@ impl Qwen4Bundle {
             state_format: self.state_format,
             turn_end_token: self.turn_end_token,
             turn_snapshots: self.turn_snapshots,
-            tail_snapshot: self.tail_snapshot,
             tail_snapshot_min_gap: self.tail_snapshot_min_gap,
             tail_snapshot_min_prompt: self.tail_snapshot_min_prompt,
             has_mtp: self.mtp.is_some(),
@@ -4916,6 +5367,7 @@ impl Qwen4Bundle {
         reused: usize,
         route: SessionRoute,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.ep_refuse("session_begin outside a replicated call")?;
         self.ep_reserve_require_resident(gpu, "session_begin")?;
         self.begin_npu_trunk_request(gpu)?;
@@ -4948,6 +5400,53 @@ impl Qwen4Bundle {
         result
     }
 
+    /// Retain the prefill start on a native MTP lane store that can park it.
+    pub(crate) fn session_hold_mtp_prefill_start(&mut self, prefix: &[u32]) -> bool {
+        self.lane_topology() == "single"
+            && self.lanes().is_some_and(|store| store.spec().is_some())
+            && self
+                .with_session(|session, bundle| session.retain_prefill_start(bundle, prefix))
+                .unwrap_or(false)
+    }
+
+    pub(crate) fn session_rewind_mtp_prefill(
+        &mut self,
+        gpu: &mut Gpu,
+        prefix: &[u32],
+        pending: &GpuTensor,
+    ) -> Result<(), String> {
+        self.with_session(|session, bundle| session.rewind_prefill_start(gpu, bundle, prefix))
+            .ok_or("MTP prefill rewind has no session")??;
+        if !self
+            .session_restore_boundary_hidden(gpu, pending)
+            .map_err(|err| err.to_string())?
+        {
+            return Err("MTP prefill rewind did not restore the pending hidden row".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn session_hold_dflash_prefill_start(&mut self, start: usize, end: usize) -> bool {
+        self.dflash_windows()
+            && self
+                .with_session(|session, bundle| {
+                    session.retain_turn_prefill_start(bundle, start, end)
+                })
+                .unwrap_or(false)
+    }
+
+    pub(crate) fn session_rewind_dflash_prefill_start(
+        &mut self,
+        gpu: &mut Gpu,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        self.with_session(|session, bundle| {
+            session.rewind_turn_prefill_start(gpu, bundle, start, end)
+        })
+        .ok_or("DFlash2 prefill rewind has no session")?
+    }
+
     /// Next absolute position the running prefill must stop at and report.
     pub(crate) fn session_next_boundary(&self) -> Option<usize> {
         self.session.as_ref()?.next_boundary()
@@ -4958,6 +5457,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         position: usize,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         if self.session.as_ref().and_then(SessionDriver::turn_route) == Some(SessionRoute::Ar) {
             self.publish_pair_session_boundary(gpu, position)?;
         }
@@ -4970,10 +5470,133 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         prefix: &[u32],
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.ep_refuse("session_at_boundary outside a replicated call")?;
         self.with_session(|session, bundle| session.at_boundary(gpu, bundle, prefix))
             .unwrap_or(Ok(()))
             .map_err(BundleError::Forward)
+    }
+
+    /// Report that every owner of the MTP route consumed exactly `prompt`
+    /// (its whole prompt) and that the prefill picked `seed` from the last
+    /// row's logits in spec logits row 0, before anything reads or changes
+    /// them: captures the prompt end ([`SessionDriver::at_prompt_end`]), so
+    /// an exact retry of `prompt` restores state, logits and seed and
+    /// prefills nothing.
+    pub(crate) fn session_at_prompt_end(
+        &mut self,
+        gpu: &mut Gpu,
+        prompt: &[u32],
+        seed: u32,
+    ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
+        self.ep_refuse("session_at_prompt_end outside a replicated call")?;
+        self.prompt_end_capture = Some(seed);
+        let result = self
+            .with_session(|session, bundle| {
+                session.at_prompt_end(gpu, bundle, SessionRoute::Mtp, prompt)
+            })
+            .unwrap_or(Ok(()));
+        self.prompt_end_capture = None;
+        result.map_err(BundleError::Forward)
+    }
+
+    /// The greedy seed a prompt-end restore brought back (see
+    /// `prompt_end_seed`), once.
+    pub(crate) fn take_prompt_end_seed(&mut self) -> Option<u32> {
+        self.prompt_end_seed.take()
+    }
+
+    /// [`SessionState::snapshot_parts`]; with `prompt_end` (the MTP route's
+    /// greedy seed at the prompt end) also the last row's logits and a
+    /// record naming the seed after the head's metadata.
+    fn session_snapshot_parts(
+        &mut self,
+        route: SessionRoute,
+        position: usize,
+        prompt_end: Option<u32>,
+    ) -> Result<SnapshotParts<'_>, String> {
+        self.check_expert_cache_readers_idle()
+            .map_err(|error| error.to_string())?;
+        if self.pp.is_some() {
+            return Err("session snapshots are not supported under qwen4 topology.pp yet".into());
+        }
+        self.quiesce_ple().map_err(|e| e.to_string())?;
+        let mtp = match route {
+            SessionRoute::Ar => None,
+            SessionRoute::Mtp => Some(
+                self.mtp
+                    .as_ref()
+                    .ok_or("Qwen4 MTP resources are not attached")?,
+            ),
+        };
+        let staged = self
+            .pair_session_stage
+            .as_ref()
+            .filter(|stage| stage.position == Some(position))
+            .or_else(|| {
+                self.slowlink
+                    .stages
+                    .iter()
+                    .find(|stage| stage.position == Some(position))
+            });
+        if (staged.is_none() && self.state.position != position)
+            || mtp.is_some_and(|mtp| mtp.position() != position)
+        {
+            return Err(format!("qwen4 session capture: owners not at {position}"));
+        }
+        let SnapshotParts {
+            mut meta,
+            mut layout,
+        } = match staged {
+            Some(stage) => stage
+                .snapshot_parts(&self.state)
+                .map_err(|e| e.to_string())?,
+            None => {
+                let (meta, layout) = self.state.session_parts().map_err(|e| e.to_string())?;
+                SnapshotParts { meta, layout }
+            }
+        };
+        if let Some(mtp) = mtp {
+            let (mtp_meta, mtp_layout) = mtp.session_parts().map_err(|e| e.to_string())?;
+            meta.extend(mtp_meta);
+            layout.fixed.extend(mtp_layout.fixed);
+            layout.rows.extend(mtp_layout.rows);
+            if let Some(seed) = prompt_end {
+                meta.extend(crate::state::meta_bytes(&[PROMPT_END_TAG, u64::from(seed)]));
+                layout.fixed.push(prompt_end_logits_part(
+                    self.spec_logits.as_ref(),
+                    self.config.vocab_size,
+                )?);
+            }
+        }
+        Ok(SnapshotParts { meta, layout })
+    }
+
+    /// Publish the pool snapshots the request in flight captured at prompt
+    /// boundaries ([`SessionDriver::publish_captures`]): the client cancelled
+    /// it, which does not invalidate them, so the next request can restore
+    /// them before the reset drops the live state. Single-device only; a
+    /// pipeline or expert-parallel load keeps dropping them.
+    pub fn session_publish_captures(&mut self) {
+        if self.pp.is_some() || self.ep.is_some() {
+            return;
+        }
+        if self.refuse_expert_cache_state_op(None, "session_publish_captures") {
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.publish_captures();
+        }
+    }
+
+    /// Whether a client cancel at a committed decode boundary may keep this
+    /// conversation: a single-device bundle with a session cache, which then
+    /// commits the committed prefix like a finished turn
+    /// ([`hipfire_runtime::arch_model::ArchModel::session_commit_live`]
+    /// validates the owners' position before keeping anything live).
+    pub fn cancel_keeps_session(&self) -> bool {
+        self.pp.is_none() && self.ep.is_none() && self.session.is_some()
     }
 
     /// The host-only schedule settings of this bundle (the root's are the
@@ -4981,7 +5604,6 @@ impl Qwen4Bundle {
     pub(crate) fn pp_session_policy(&self) -> PpSessionPolicy {
         PpSessionPolicy {
             turn_snapshots: self.turn_snapshots,
-            tail_snapshot: self.tail_snapshot,
             tail_snapshot_min_gap: self.tail_snapshot_min_gap,
             tail_snapshot_min_prompt: self.tail_snapshot_min_prompt,
             turn_end_token: self.turn_end_token,
@@ -4992,7 +5614,6 @@ impl Qwen4Bundle {
     /// match; called at every plan and prefill begin.
     pub(crate) fn pp_adopt_session_policy(&mut self, policy: PpSessionPolicy) {
         self.turn_snapshots = policy.turn_snapshots;
-        self.tail_snapshot = policy.tail_snapshot;
         self.tail_snapshot_min_gap = policy.tail_snapshot_min_gap;
         self.tail_snapshot_min_prompt = policy.tail_snapshot_min_prompt;
         self.turn_end_token = policy.turn_end_token;
@@ -5123,13 +5744,14 @@ impl Qwen4Bundle {
         }
         // An NPU fault latches the route off; the request then reruns from the re-planned session start with the
         // exact GPU-only schedule.
-        crate::npu_trunk::containment::rerun_after_fault(
+        hipfire_runtime::coproc::containment::rerun_after_fault(
+            crate::npu_trunk::SWITCH.tag,
             self,
             prompt.len(),
             reused,
             |bundle, start| bundle.prefill_final_from(gpu, prompt, start, logits),
             |bundle| bundle.take_npu_trunk_fault(),
-            |bundle| bundle.session_plan_capped(prompt, SessionRoute::Ar, prompt.len()),
+            |bundle| bundle.rank_session_plan(prompt, SessionRoute::Ar, prompt.len()),
         )
     }
 
@@ -5154,19 +5776,20 @@ impl Qwen4Bundle {
     }
 
     /// Seal every open GDN stream of the resident state ([`Qwen4State::seal_gdn_streams`] with
-    /// this bundle's resident GDN weights). A no-op on a sealed or carry-less state.
-    fn seal_gdn_streams(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
-        let weights = &self.weights;
-        self.state
-            .seal_gdn_streams(gpu, &|abs| {
-                let gdn = weights.layer(abs)?.gdn.as_ref()?;
-                Some(crate::state::gdn_carry::GdnSealWeights {
-                    conv: weights.resident(&gdn.conv).ok()?,
-                    a_log: weights.resident(&gdn.a_log).ok()?,
-                    dt_bias: weights.resident(&gdn.dt_bias).ok()?,
-                })
-            })
-            .map_err(BundleError::State)
+    /// this bundle's resident GDN weights). A no-op on a sealed or carry-less state. Also the
+    /// eager seal every decode/verify forward runs before its (recordable) body begins.
+    pub fn seal_gdn_streams(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
+        seal_with_weights(&self.weights, gpu, &mut self.state)
+    }
+
+    /// [`Self::seal_gdn_streams`] of any state of this bundle (a prompt slot or a lane):
+    /// its stream carry is folded into its live slot, as a prompt's terminal fence does.
+    pub fn seal_state_gdn_streams(
+        &self,
+        gpu: &mut Gpu,
+        state: &mut Qwen4State,
+    ) -> Result<(), BundleError> {
+        seal_with_weights(&self.weights, gpu, state)
     }
 
     /// The chunk loop of [`Self::prefill_final_from`].
@@ -5291,7 +5914,49 @@ impl Qwen4Bundle {
         spec: Option<crate::lane::LaneSpecConfig>,
         copy: Option<crate::lane::LaneCopyConfig>,
     ) -> Result<(), BundleError> {
+        self.stage_lane_store(gpu, max_lanes, row_budget, spec, copy, 0)
+    }
+
+    /// Stage a single-card AR lane store whose lanes verify externally drafted
+    /// point-mass windows ([`crate::lane_exec::Qwen4LaneExecutor::draft_step_external`]):
+    /// each lane holds an `external_rows`-row GDN capture ring and the snapshot mirror
+    /// a rollback needs. `external_rows == 0` stages the plain AR store.
+    pub fn stage_lanes_external(
+        &mut self,
+        gpu: &mut Gpu,
+        max_lanes: usize,
+        row_budget: usize,
+        external_rows: usize,
+        end_of_turn: Option<u32>,
+    ) -> Result<(), BundleError> {
+        self.stage_lane_store(gpu, max_lanes, row_budget, None, None, external_rows)?;
+        if let Some(store) = self.lanes.as_mut() {
+            store.set_external_eos(end_of_turn);
+        }
+        Ok(())
+    }
+
+    fn stage_lane_store(
+        &mut self,
+        gpu: &mut Gpu,
+        max_lanes: usize,
+        row_budget: usize,
+        spec: Option<crate::lane::LaneSpecConfig>,
+        copy: Option<crate::lane::LaneCopyConfig>,
+        external_rows: usize,
+    ) -> Result<(), BundleError> {
+        if self.expert_cache.is_some() {
+            return Err(BundleError::Forward(
+                "exact expert cache does not support continuous-batch lanes".into(),
+            ));
+        }
         self.pp_refuse("continuous-batch lanes")?;
+        if external_rows > 0 && (self.ep.is_some() || self.has_cpu_deferred_experts()) {
+            return Err(BundleError::Forward(
+                "Qwen4 external-verify lanes need a single-card load without CPU-spliced experts"
+                    .to_string(),
+            ));
+        }
         // An EP reserve-sharing load runs lane decode steps on the 512-row
         // resident bank (prefill tiles borrow like a singleton prompt), so a
         // store with more lanes than resident rows cannot step.
@@ -5364,9 +6029,20 @@ impl Qwen4Bundle {
             let chunk = self.spec_chunk_rows().unwrap_or(1).max(1);
             self.ensure_spec_hidden(gpu, (spec.k + 1).max(chunk))?;
         }
-        let store = crate::lane::Qwen4LaneStore::new(gpu, self, max_lanes, row_budget, spec, copy)
-            .map_err(BundleError::Forward)?;
+        let store = crate::lane::Qwen4LaneStore::new(
+            gpu,
+            self,
+            max_lanes,
+            row_budget,
+            spec,
+            copy,
+            external_rows,
+        )
+        .map_err(BundleError::Forward)?;
         self.lanes = Some(store);
+        if let Some(forward) = self.execution.as_mut() {
+            forward.set_verify_lane_count(max_lanes);
+        }
         Ok(())
     }
 
@@ -5738,10 +6414,10 @@ impl Qwen4Bundle {
     /// singleton request ([`Self::reset`]: session live record and turn
     /// dropped). The trunk states swap through [`Qwen4State::swap_requests`]:
     /// an AR lane has no snapshot mirror, so the resident state keeps its own
-    /// mirror and the lane takes the request alone. Every refusal comes
-    /// before the swap and leaves both sides
-    /// untouched; once the lane holds the moved states only the reset can
-    /// fail, and its error is returned with the lane already live.
+    /// mirror and the lane takes the request alone. Validation refusals happen
+    /// before the swap; sealing may commit earlier GDN layers if a later
+    /// launch fails. After the swap, only reset can fail, with the lane already
+    /// holding the moved states.
     pub fn commit_promotion(
         &mut self,
         gpu: &mut Gpu,
@@ -5750,7 +6426,23 @@ impl Qwen4Bundle {
         if self.ep.is_some() {
             return self.ep_commit_promotion(gpu, epoch);
         }
-        self.with_lanes(|store, bundle| {
+        match self.commit_promotion_local_swap(gpu, epoch, false) {
+            Ok(()) => self.reset(gpu),
+            Err(error) => Err(error.into_bundle_error()),
+        }
+    }
+
+    /// Swap a locally staged lane into the resident request. The legacy
+    /// wrapper resets afterward; engine parking classifies reset failures as
+    /// transferred rather than releasing the lane.
+    fn commit_promotion_local_swap(
+        &mut self,
+        gpu: &mut Gpu,
+        epoch: &hipfire_runtime::slot_batch::RequestEpoch,
+        keep_stream: bool,
+    ) -> std::result::Result<(), PromotionFailure> {
+        let mut sealing = false;
+        let result = self.with_lanes(|store, bundle| {
             if store.phase != crate::lane_exec::LanePhase::Idle {
                 return Err("promotion: a lane step is in flight".to_string());
             }
@@ -5779,11 +6471,17 @@ impl Qwen4Bundle {
                     ));
                 }
             }
-            // The request moves sealed: its stream carry stays with the resident slot when the
-            // lane carries none ([`Qwen4State::swap_requests`]).
-            bundle
-                .seal_gdn_streams(gpu)
-                .map_err(|error| error.to_string())?;
+            if keep_stream {
+                if bundle.state.gdn_stream_plan() != lane.state.gdn_stream_plan() {
+                    return Err("promotion: lane record has a different GDN stream".to_string());
+                }
+            } else {
+                // A failed seal can leave earlier layers committed.
+                sealing = true;
+                bundle
+                    .seal_gdn_streams(gpu)
+                    .map_err(|error| error.to_string())?;
+            }
             bundle.state.clamp_f16_valid();
             lane.state.clamp_f16_valid();
             bundle.state.swap_requests(&mut lane.state);
@@ -5793,8 +6491,14 @@ impl Qwen4Bundle {
                 mtp.draft.reset_request_state();
             }
             Ok(())
-        })?;
-        self.reset(gpu)
+        });
+        result.map_err(|error| {
+            if sealing {
+                PromotionFailure::Transferred(error)
+            } else {
+                PromotionFailure::Refused(error)
+            }
+        })
     }
 
     /// A fresh lane trunk state: the resident state's formats, QSA backend
@@ -5806,6 +6510,7 @@ impl Qwen4Bundle {
         &self,
         gpu: &mut Gpu,
         mirror: StateMirror,
+        retain_stream: bool,
     ) -> Result<Qwen4State, BundleError> {
         // Attached roots need the mesh owner; detached band/rank calls
         // allocate the state local to their weight scope.
@@ -5816,12 +6521,31 @@ impl Qwen4Bundle {
             gpu,
             &self.config,
             self.state.max_seq_len,
-            self.state_format.lane(),
+            if retain_stream {
+                self.state_format
+            } else {
+                self.state_format.lane()
+            },
             self.state.qsa_backend(),
             self.weights.band_scope(),
             mirror,
         )
         .map_err(BundleError::State)
+    }
+
+    /// Carry bytes external lanes need beyond the native-MTP admission estimate.
+    pub fn external_lane_carry_bytes(&self, lanes: usize) -> Option<u64> {
+        let kind = self.state_format.gdn_stream;
+        if self.state_format.lane().gdn_stream == kind {
+            return Some(0);
+        }
+        let per_lane = Qwen4State::gdn_stream_device_bytes(
+            &self.config,
+            kind,
+            self.weights.band_scope(),
+            StateMirror::Snapshot,
+        )?;
+        u64::try_from(per_lane.checked_mul(lanes)?).ok()
     }
 
     pub(crate) fn lane_vocab(&self) -> usize {
@@ -5989,7 +6713,34 @@ impl Qwen4Bundle {
     /// store's states (the resident state's formats, QSA backend and context
     /// bound), snapshot-capable like the resident state.
     pub fn new_wave_state(&self, gpu: &mut Gpu) -> Result<Qwen4State, BundleError> {
-        self.new_lane_state(gpu, StateMirror::Snapshot)
+        self.new_lane_state(gpu, StateMirror::Snapshot, false)
+    }
+
+    /// Lab: a fresh AR lane state (no snapshot mirror, so no GDN stream carry), the payload
+    /// of an AR lane store slot.
+    #[cfg(feature = "lab")]
+    pub fn new_ar_lane_state(&self, gpu: &mut Gpu) -> Result<Qwen4State, BundleError> {
+        self.new_lane_state(gpu, StateMirror::Absent, false)
+    }
+
+    /// Lab: prefill waves under the ordinary-prefill intent whatever `serve.batch_exact` says,
+    /// as a joint lane prompt runs them (`Qwen4GpuForward::lane_exact`).
+    #[cfg(feature = "lab")]
+    pub fn lab_set_lane_exact(&mut self, on: bool) {
+        if let Some(forward) = self.execution.as_mut() {
+            forward.lane_exact = on;
+        }
+    }
+
+    /// Lab: the engine's joint lane prompt ([`crate::lane_exec::prefill_joint`]) over admitted,
+    /// cold `(epoch, prompt)` lanes, in one wave.
+    #[cfg(feature = "lab")]
+    pub fn lab_prefill_joint(
+        &mut self,
+        gpu: &mut Gpu,
+        prompts: &[(hipfire_runtime::slot_batch::RequestEpoch, &[u32])],
+    ) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, String> {
+        crate::lane_exec::prefill_joint(self, gpu, prompts)
     }
 
     /// One prefill wave: every lane's rows forwarded together
@@ -6102,7 +6853,49 @@ impl Qwen4Bundle {
         }
     }
 
+    /// Pending fills write only donor payloads. State operations may overlap
+    /// them, but never an unretired or unknown cache reader.
+    pub(crate) fn check_expert_cache_idle(&self, gpu: &Gpu) -> Result<(), BundleError> {
+        match self.execution.as_ref() {
+            Some(forward) => forward
+                .check_expert_cache_idle(gpu)
+                .map_err(|error| BundleError::Forward(error.to_string())),
+            None if self.expert_cache_enabled() => Err(BundleError::Forward(
+                "exact expert cache state operation requires its attached forward owner".into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn check_expert_cache_readers_idle(&self) -> Result<(), BundleError> {
+        match self.execution.as_ref() {
+            Some(forward) => forward
+                .check_expert_cache_readers_idle()
+                .map_err(|error| BundleError::Forward(error.to_string())),
+            None if self.expert_cache_enabled() => Err(BundleError::Forward(
+                "exact expert cache state operation requires its attached forward owner".into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Optional operations with no error return keep every owner and ticket on
+    /// refusal. The next fallible state operation reports the same failure.
+    fn refuse_expert_cache_state_op(&self, gpu: Option<&Gpu>, operation: &str) -> bool {
+        let result = match gpu {
+            Some(gpu) => self.check_expert_cache_idle(gpu),
+            None => self.check_expert_cache_readers_idle(),
+        };
+        if let Err(error) = result {
+            eprintln!("WARNING qwen4 {operation} refused: {error}");
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn snapshot(&mut self, gpu: &mut Gpu) -> Result<Qwen4StateSnapshot, BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.ep_refuse("state snapshots")?;
         self.ep_reserve_require_resident(gpu, "state snapshot")?;
         self.quiesce_ple()?;
@@ -6114,6 +6907,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         snapshot: Qwen4StateSnapshot,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.ep_refuse("state restore")?;
         self.ep_reserve_require_resident(gpu, "state restore")?;
         self.invalidate_ple_epoch()?;
@@ -6126,6 +6920,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         snapshot: Qwen4StateSnapshot,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.ep_refuse("state restore")?;
         self.ep_reserve_require_resident(gpu, "state restore")?;
         self.quiesce_ple()?;
@@ -6135,6 +6930,7 @@ impl Qwen4Bundle {
     }
 
     pub(crate) fn validate_commit(&self, snapshot: Qwen4StateSnapshot) -> Result<(), BundleError> {
+        self.check_expert_cache_readers_idle()?;
         self.state
             .validate_commit(snapshot)
             .map_err(BundleError::State)
@@ -6194,6 +6990,7 @@ impl Qwen4Bundle {
         gpu: &mut Gpu,
         snapshot: Qwen4StateSnapshot,
     ) -> Result<(), BundleError> {
+        self.check_expert_cache_idle(gpu)?;
         self.ep_refuse("state commit")?;
         self.quiesce_ple()?;
         self.state.commit(snapshot, gpu).map_err(BundleError::State)
@@ -6207,8 +7004,30 @@ impl Qwen4Bundle {
             std::mem::forget(self);
             return Err(pp_owner_required());
         }
+        // A cache token can outlive an unsuccessful independent PM4 submit.
+        // Prove retirement before releasing any state, output, non-expert
+        // weight or transaction owner; retaining only the expert lease would
+        // leave the rest of that token's recorded pointers dangling.
+        if let Some(Err(error)) = self
+            .execution
+            .as_mut()
+            .map(|forward| forward.preflight_free_gpu(gpu))
+        {
+            std::mem::forget(self);
+            return Err(BundleError::Hip(error));
+        }
         // Peers drain and free first: their gather events and P2P reads end
         // before rank 0's buffers go.
+        if let Err(error) = self.clear_image_context(gpu) {
+            // A failed fence means image and trunk readers may still be live.
+            // Quarantine the entire owner instead of recycling any of its
+            // buffers into a subsequent model's allocation pool.
+            std::mem::forget(self);
+            return Err(error);
+        }
+        if let Some((_, vision)) = self.vision.take() {
+            vision.free_gpu(gpu);
+        }
         let ep_result = self.ep_close(gpu);
         let Qwen4Bundle {
             weights,
@@ -6222,6 +7041,8 @@ impl Qwen4Bundle {
             spec_hidden,
             dflash,
             session,
+            dflash_lanes,
+            dflash_spare,
             pair_session_stage,
             slowlink,
             penalty_stage,
@@ -6241,6 +7062,13 @@ impl Qwen4Bundle {
         });
         if let Some(mut session) = session {
             session.clear(gpu);
+        }
+        for lane in dflash_lanes
+            .into_iter()
+            .map(|(_, lane)| lane)
+            .chain(dflash_spare)
+        {
+            lane.free(gpu);
         }
         let mut pair_stage_error = None;
         if let Some(stage) = pair_session_stage {
@@ -6323,6 +7151,23 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
         "qwen4"
     }
 
+    fn eos_ids(&self) -> Vec<u32> {
+        vec![self.config.eos_token_id]
+    }
+
+    fn serving_guard(&self) -> Option<hipfire_runtime::external_rows::ServingGuard> {
+        self.ple_serving_guard()
+    }
+
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        let lanes = self.lanes().filter(|_| self.lane_topology() == "single")?;
+        Some(lanes.sampled())
+    }
+
+    fn pipeline_mesh(&self) -> bool {
+        self.pp_mesh_active()
+    }
+
     fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
         None
     }
@@ -6338,25 +7183,36 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
         }
     }
 
+    fn session_plan_is_live(&self, prompt: &[u32], route: SessionRoute, reused: usize) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.plan_is_live(self, prompt, route, reused))
+    }
+
+    fn spec_session_reuse(&self) -> bool {
+        true
+    }
+
     fn session_request_write_limit(&mut self, through: usize) {
         Qwen4Bundle::session_request_write_limit(self, through);
     }
 
-    fn session_plan(&self, prompt: &[u32], route: SessionRoute) -> usize {
+    fn session_plan_capped(&self, prompt: &[u32], route: SessionRoute, cap: usize) -> usize {
         // Under an attached PP mesh only the aggregate record plans
         // (`pp_session_plan`); a root-only plan would restore one band.
         if self.pp.is_some() {
             return 0;
         }
         if self.ep.is_some() {
-            return self.ep_session_plan(prompt, route);
+            return self.ep_session_plan(prompt, route, cap);
         }
-        self.session
-            .as_ref()
-            .map_or(0, |session| session.plan(self, prompt, route))
+        self.rank_session_plan(prompt, route, cap)
     }
 
     fn session_commit(&mut self) {
+        if self.refuse_expert_cache_state_op(None, "session_commit") {
+            return;
+        }
         // The aggregate publication is `pp_session_commit`; committing the root
         // alone would publish a partial record.
         if self.pp.is_some() {
@@ -6375,6 +7231,9 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
     /// end. Later turns prefill only the suffix; their pool snapshots are
     /// session-exact, not cold-prefill references.
     fn session_commit_live(&mut self, consumed: &[u32]) {
+        if self.refuse_expert_cache_state_op(None, "session_commit_live") {
+            return;
+        }
         if self.pp.is_some() {
             return;
         }
@@ -6385,6 +7244,17 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
             session.commit_live(self, consumed);
             self.session = Some(session);
         }
+    }
+
+    fn session_commit_live_mesh(
+        &mut self,
+        gpus: &mut hipfire_runtime::multi_gpu::Gpus,
+        consumed: &[u32],
+    ) {
+        if self.pp.is_some() {
+            return self.pp_session_commit_live(gpus, consumed);
+        }
+        hipfire_runtime::arch_model::ArchModel::session_commit_live(self, consumed)
     }
 
     fn map_ahead_for_decode(
@@ -6401,6 +7271,29 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
             remaining_new_tokens,
             max_draft_rows,
         );
+    }
+
+    /// The Single load (no PP holder, no EP rank) is a one-owner mesh family.
+    fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
+        if self.pp.is_some() || self.ep.is_some() {
+            return None;
+        }
+        Some(self)
+    }
+
+    /// The engine's speculative target: only a profile and route the engine
+    /// verifies drafts for (`mesh_family::engine_profile`). A 35B-A3B load
+    /// runs both its native MTP and its DFlash2 route on the engine.
+    fn spec_target(&mut self) -> Option<&mut dyn hipfire_runtime::spec::SpecTarget> {
+        let route = if self.dflash.is_some() {
+            mesh_family::EngineRoute::Dflash2
+        } else {
+            mesh_family::EngineRoute::NativeMtp
+        };
+        if mesh_family::engine_profile(&self.config, route).is_err() {
+            return None;
+        }
+        Some(self)
     }
 
     fn free_gpu(self: Box<Self>, gpu: &mut Gpu) {
@@ -6848,7 +7741,6 @@ fn build_ple_row_store(
     ple: &Qwen4PleConfig,
     metadata: &PleHashMetadata,
     staging_rows: usize,
-    wide_readers: bool,
 ) -> Result<RowStore, BundleError> {
     let descriptors = match source {
         Qwen4PleRows::Absent => return Err(no_ple_rows()),
@@ -6867,7 +7759,6 @@ fn build_ple_row_store(
                 store.clone(),
                 metadata.valid_rows(),
                 staging_rows,
-                wide_readers,
             )
             .map_err(BundleError::PleRows);
         }
@@ -6877,7 +7768,6 @@ fn build_ple_row_store(
         descriptors,
         metadata.valid_rows(),
         staging_rows,
-        wide_readers,
     )
     .map_err(BundleError::PleRows)
 }
@@ -7115,6 +8005,19 @@ pub enum BundleError {
     },
 }
 
+enum PromotionFailure {
+    Refused(BundleError),
+    Transferred(BundleError),
+}
+
+impl PromotionFailure {
+    fn into_bundle_error(self) -> BundleError {
+        match self {
+            Self::Refused(error) | Self::Transferred(error) => error,
+        }
+    }
+}
+
 impl From<WeightError> for BundleError {
     fn from(value: WeightError) -> Self {
         Self::Weights(value)
@@ -7229,6 +8132,7 @@ impl Qwen4Bundle {
         mode: Qwen4ForwardScratchMode,
         plan: std::sync::Arc<crate::ep_reserve::EpReservePlan>,
     ) -> Result<(), BundleError> {
+        self.require_selector_compression()?;
         let fail = |message: String| BundleError::Forward(format!("EP reserve attach: {message}"));
         // A trunk-shard rank builds its scratch from its rank-local config while the shared
         // plan is the root-wise maximum of the ranks' own plans: this rank's roots must fit
@@ -7296,10 +8200,7 @@ impl Qwen4Bundle {
             }
             .map_err(BundleError::Hip)?;
         }
-        if let Some(qsa) = self.state.qsa.first() {
-            rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(gpu, qsa.pooled_keys.dtype)
-                .map_err(BundleError::Hip)?;
-        }
+        let selector_context_limit = self.reserve_selector_scratch(gpu)?;
         // The overlay and requantization the ordinary attach applies before the forward is built.
         let _overlay_route = self.apply_pending_trunk_overlay(gpu)?;
         self.apply_pending_hc8_sidecar(gpu)?;
@@ -7343,6 +8244,7 @@ impl Qwen4Bundle {
                 return Err(BundleError::Hip(error));
             }
         };
+        self.selector_context_limit = Some(selector_context_limit);
         self.execution = Some(forward);
         self.spec_logits = Some(spec_logits);
         self.spec_top1 = Some(spec_top1);
@@ -7778,6 +8680,17 @@ mod tests {
             }
             other => panic!("expected NoMtpHead, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mtp_attach_rejects_context_larger_than_trunk() {
+        let trunk_capacity = 32_768;
+        for max_seq in [1, trunk_capacity] {
+            Qwen4Bundle::require_mtp_context_fits(max_seq, trunk_capacity).unwrap();
+        }
+        let error = Qwen4Bundle::require_mtp_context_fits(trunk_capacity + 1, trunk_capacity)
+            .expect_err("head must fit the trunk reserve");
+        assert!(matches!(error, BundleError::Config(_)));
     }
 
     #[test]

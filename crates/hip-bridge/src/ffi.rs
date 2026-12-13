@@ -12,7 +12,7 @@ use crate::{DeviceBuffer, MemcpyKind};
 #[cfg(unix)]
 use core::ffi::CStr;
 use libloading::{Library, Symbol};
-use std::ffi::{c_char, c_int, c_uint, c_void, CString, OsStr, OsString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -183,6 +183,10 @@ unsafe fn open_library(candidate: &str) -> Result<Library, libloading::Error> {
 pub mod kernel_timing;
 
 pub(crate) mod weight_slab;
+
+pub(crate) mod vmm_tlb;
+pub use vmm_tlb::vmm_tlb_pokes;
+use vmm_tlb::{VMM_TLB_POKE_ARCHS, VMM_TLB_POKE_ENV};
 
 /// Per-thread accumulators for time spent inside HIP FFI calls. Used by
 /// Phase 3a host-vs-GPU diagnostics to attribute the forward pass wall
@@ -949,83 +953,23 @@ pub fn keep_host_memory_out_of_reclaim(reason: &str) {
     }
 }
 
-/// Exact opt-out from the process-wide [`GPU_PINNED_MIN_XFER_SIZE`] default:
-/// when it is `0`, [`keep_pageable_copies_out_of_reclaim`] leaves the switch
-/// unset, so clr keeps its own built-in threshold. That is an exact
-/// restoration of the pre-default behavior, which setting
-/// `GPU_PINNED_MIN_XFER_SIZE=0` is not (it pins every pageable copy source in
-/// place, including copies below clr's built-in threshold).
-const PINNED_XFER_DEFAULT_ENV: &str = "HIPFIRE_PINNED_XFER_DEFAULT";
-
-/// What [`keep_pageable_copies_out_of_reclaim`] does with
-/// `GPU_PINNED_MIN_XFER_SIZE`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PageableCopyStaging {
-    /// The operator already set the switch: respected untouched, whatever the
-    /// opt-out says.
-    Preset,
-    /// [`PINNED_XFER_DEFAULT_ENV`] is `0`: leave the switch unset.
-    OptedOut,
-    /// Set the switch to [`STAGE_ALL_PAGEABLE_COPIES_MB`].
-    Arm,
-}
-
-/// The decision behind [`keep_pageable_copies_out_of_reclaim`], pure so the
-/// tests never touch the process environment. `opt_out` is the value of
-/// [`PINNED_XFER_DEFAULT_ENV`] and `preset` that of `GPU_PINNED_MIN_XFER_SIZE`;
-/// only an `opt_out` of exactly `0` opts out.
-fn pageable_copy_staging(opt_out: Option<&OsStr>, preset: Option<&OsStr>) -> PageableCopyStaging {
-    if preset.is_some() {
-        PageableCopyStaging::Preset
-    } else if opt_out == Some(OsStr::new("0")) {
-        PageableCopyStaging::OptedOut
-    } else {
-        PageableCopyStaging::Arm
-    }
-}
-
-/// [`PINNED_XFER_DEFAULT_ENV`] as this process sees it: the installed process
-/// config when there is one, otherwise the ambient environment. Like
-/// [`host_maps_qwen4_experts`], it never installs the local fallback config, so
-/// it is safe before the HIP runtime loads.
-fn pinned_xfer_default_opt_out() -> Option<OsString> {
-    match hipfire_config::active_process_config() {
-        Some(config) => config
-            .legacy_value(PINNED_XFER_DEFAULT_ENV)
-            .map(OsString::from),
-        None => std::env::var_os(PINNED_XFER_DEFAULT_ENV),
-    }
-}
-
 /// Arm clr's pageable-copy staging threshold (`GPU_PINNED_MIN_XFER_SIZE`) in
 /// every Linux process, before the HIP runtime is dlopen'd, unless the operator
-/// already set it or opted out with `HIPFIRE_PINNED_XFER_DEFAULT=0` (see
-/// [`pageable_copy_staging`]). Separate from [`keep_host_memory_out_of_reclaim`]
-/// because this switch is priced free while the `HSA_USERPTR_FOR_PAGED_MEM`
-/// half is not, so the two are scoped differently. This is the tier that
-/// covers the mapped-file copy source on *every* HFQ load:
-/// [`HipRuntime::load`] is the one site every load path in every process
-/// reaches before its first weight copy, where
-/// `hipfire_loader::prepare_host_memory_for` runs earlier but only in a daemon
-/// started for a model.
+/// already set it. Separate from [`keep_host_memory_out_of_reclaim`] because
+/// this switch is priced free while the `HSA_USERPTR_FOR_PAGED_MEM` half is
+/// not, so the two are scoped differently. This is the tier that covers the
+/// mapped-file copy source on *every* HFQ load: [`HipRuntime::load`] is the one
+/// site every load path in every process reaches before its first weight copy,
+/// where `hipfire_loader::prepare_host_memory_for` runs earlier but only in a
+/// daemon started for a model.
 fn keep_pageable_copies_out_of_reclaim() {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(target_os = "linux") || std::env::var_os(GPU_PINNED_MIN_XFER_SIZE).is_some() {
         return;
     }
-    let opt_out = pinned_xfer_default_opt_out();
-    let preset = std::env::var_os(GPU_PINNED_MIN_XFER_SIZE);
-    match pageable_copy_staging(opt_out.as_deref(), preset.as_deref()) {
-        PageableCopyStaging::Preset => {}
-        PageableCopyStaging::OptedOut => eprintln!(
-            "[hip-bridge] {PINNED_XFER_DEFAULT_ENV}=0: {GPU_PINNED_MIN_XFER_SIZE} left unset (clr default)"
-        ),
-        PageableCopyStaging::Arm => {
-            std::env::set_var(GPU_PINNED_MIN_XFER_SIZE, STAGE_ALL_PAGEABLE_COPIES_MB);
-            eprintln!(
-                "[hip-bridge] {GPU_PINNED_MIN_XFER_SIZE}={STAGE_ALL_PAGEABLE_COPIES_MB}: pageable weight copies staged out of reclaim"
-            );
-        }
-    }
+    std::env::set_var(GPU_PINNED_MIN_XFER_SIZE, STAGE_ALL_PAGEABLE_COPIES_MB);
+    eprintln!(
+        "[hip-bridge] {GPU_PINNED_MIN_XFER_SIZE}={STAGE_ALL_PAGEABLE_COPIES_MB}: pageable weight copies staged out of reclaim"
+    );
 }
 
 /// What [`HipRuntime::load`] found when the HIP runtime was first loaded in this process:
@@ -1133,6 +1077,15 @@ fn host_maps_qwen4_experts() -> bool {
 }
 
 impl HipRuntime {
+    /// Pin the loaded runtime after GPU work could not be proven retired.
+    ///
+    /// This deliberately retains one library reference until process exit. It
+    /// makes no HIP call: a HIP synchronize cannot prove retirement of an
+    /// independently submitted queue, and unloading its runtime is unsafe.
+    pub fn retain_library_on_quarantine(&self) {
+        std::mem::forget(Arc::clone(&self._lib));
+    }
+
     /// Address of this runtime's resolved `hipEventRecord` implementation.
     ///
     /// Compare only while both runtime owners are alive, in the same process.
@@ -2221,17 +2174,15 @@ impl HipRuntime {
 
     // ── Memory management ───────────────────────────────────────
 
+    /// `hipMalloc`. Under `HIPFIRE_EMU` the ledger is charged what ROCr
+    /// really occupies (`device_alloc_charge`), not the requested size.
     pub fn malloc(&self, size: usize) -> HipResult<DeviceBuffer> {
         self.plan_deny("hipMalloc")?;
         let Some(budget) = crate::emu_budget::active() else {
             return self.malloc_raw(size);
         };
-        let (buf, token) = crate::emu_budget::charged_alloc(
-            &budget,
-            crate::emu_budget::Class::Device,
-            size,
-            || self.malloc_raw(size),
-        )?;
+        let (buf, token) =
+            crate::emu_budget::charged_device_alloc(&budget, size, || self.malloc_raw(size))?;
         Ok(buf.with_charge(token))
     }
 
@@ -2259,6 +2210,9 @@ impl HipRuntime {
     /// This is an optional ROCm capability. Loading `HipRuntime` remains
     /// compatible with runtimes that do not export `hipExtMallocWithFlags`;
     /// callers receive a scoped error only when they request signal memory.
+    /// Charged at the requested size under `HIPFIRE_EMU`: signal words are
+    /// not ledgered in `own_device_bytes` either (they are a few bytes of
+    /// system-visible memory, not a VRAM granule).
     pub fn malloc_signal(&self, size: usize) -> HipResult<DeviceBuffer> {
         self.plan_deny("hipMalloc(signal)")?;
         let Some(budget) = crate::emu_budget::active() else {
@@ -2285,12 +2239,9 @@ impl HipRuntime {
         let Some(budget) = crate::emu_budget::active() else {
             return self.malloc_finegrained_raw(size);
         };
-        let (buf, token) = crate::emu_budget::charged_alloc(
-            &budget,
-            crate::emu_budget::Class::Device,
-            size,
-            || self.malloc_finegrained_raw(size),
-        )?;
+        let (buf, token) = crate::emu_budget::charged_device_alloc(&budget, size, || {
+            self.malloc_finegrained_raw(size)
+        })?;
         Ok(buf.with_charge(token))
     }
 
@@ -2751,6 +2702,7 @@ impl HipRuntime {
         sites::end(span, SiteApi::VmmUnmap, SiteDir::None, size);
         self.check(code, "hipMemUnmap")?;
         crate::registry::forget(ptr as usize);
+        vmm_tlb::note_unmap(ptr as usize, size);
         Ok(())
     }
 
@@ -2768,7 +2720,116 @@ impl HipRuntime {
         // SAFETY: resolved VMM/host HIP symbol; pointer/handle args meet the method's
         // # Safety or documented preconditions; out-params are stack locals.
         let code = unsafe { func(ptr, size, descs.as_ptr(), descs.len()) };
-        self.check(code, "hipMemSetAccess")
+        self.check(code, "hipMemSetAccess")?;
+        if let Some(mode) = vmm_tlb::mode() {
+            let reuse = mode == vmm_tlb::Mode::Auto && vmm_tlb::reuses_va(ptr as usize, size);
+            self.vmm_tlb_poke(descs, mode, reuse)?;
+        }
+        Ok(())
+    }
+
+    /// Flush the GPU TLB of the devices `descs` grants access to after a VMM
+    /// map, where [`vmm_tlb`] says the in-tree amdgpu needs it: `Forced` on
+    /// every device; `Auto` on [`VMM_TLB_POKE_ARCHS`] devices when the map
+    /// reuses a VA unmapped before (`reuse`), when the device's compute page
+    /// tables are written by SDMA, or when the device is in
+    /// [`vmm_tlb::VMM_TLB_POKE_FRESH_ARCHS`] (`gfx1151`, HIPF-985). The flush
+    /// is a throwaway `hipMalloc` + `hipFree` large enough to bypass HIP's
+    /// small-block cache: KFD's map and unmap ioctls wait for the VM's
+    /// page-table updates and flush its TLB. `hipFree` also drains the device.
+    /// Refused (the map fails, the capture stays intact) while a capture that
+    /// `hipMalloc` would invalidate is open.
+    pub(crate) fn vmm_tlb_poke(
+        &self,
+        descs: &[HipMemAccessDesc],
+        mode: vmm_tlb::Mode,
+        reuse: bool,
+    ) -> HipResult<()> {
+        let mut devices: Vec<i32> = descs
+            .iter()
+            .filter(|desc| desc.location.type_ == HIP_MEM_LOCATION_TYPE_DEVICE)
+            .map(|desc| desc.location.id)
+            .collect();
+        devices.sort_unstable();
+        devices.dedup();
+        if mode == vmm_tlb::Mode::Auto {
+            let mut kept = Vec::with_capacity(devices.len());
+            for device in devices {
+                if self.vmm_tlb_device(device)?.should_poke(reuse) {
+                    kept.push(device);
+                }
+            }
+            devices = kept;
+        }
+        if devices.is_empty() {
+            return Ok(());
+        }
+        if let Some((capture_mode, thread)) =
+            vmm_tlb::captures().blocking(std::thread::current().id())
+        {
+            return Err(HipError::new(
+                vmm_tlb::HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED,
+                &format!(
+                    "VMM TLB flush poke on devices {devices:?} refused: a mode-{capture_mode} \
+                     stream capture is open on thread {thread:?}, and the poke's hipMalloc \
+                     would invalidate it; map outside the capture"
+                ),
+            ));
+        }
+        let current = self.current_device()?;
+        let poked = devices.iter().try_for_each(|&device| {
+            self.set_device(device)?;
+            let mut ptr: *mut c_void = ptr::null_mut();
+            // SAFETY: resolved HIP symbols; the out-param is a stack local and the
+            // buffer is freed unused right away.
+            let code = unsafe { (self.fn_malloc)(&mut ptr, vmm_tlb::VMM_TLB_POKE_BYTES) };
+            self.check(code, "hipMalloc (VMM TLB flush poke)")?;
+            // SAFETY: `ptr` came from the hipMalloc above and is not used again.
+            let code = unsafe { (self.fn_free)(ptr) };
+            self.check(code, "hipFree (VMM TLB flush poke)")?;
+            vmm_tlb::count_poke();
+            Ok(())
+        });
+        let restored = self.set_device(current);
+        poked.and(restored).map_err(|err| HipError {
+            message: format!(
+                "{}; VMM TLB flush poke on devices {devices:?} ({VMM_TLB_POKE_ENV}=0 disables it)",
+                err.message
+            ),
+            ..err
+        })
+    }
+
+    /// Auto-mode VMM TLB poke policy for HIP device `device`
+    /// ([`vmm_tlb::AutoPolicy`]). Asked of HIP by ordinal (the startup card
+    /// list's PCI order need not be HIP's), cached per ordinal, and logged
+    /// once for a covered device.
+    fn vmm_tlb_device(&self, device: i32) -> HipResult<vmm_tlb::AutoPolicy> {
+        static DEVICES: std::sync::Mutex<Vec<(i32, vmm_tlb::AutoPolicy)>> =
+            std::sync::Mutex::new(Vec::new());
+        let cached = DEVICES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(d, _)| *d == device)
+            .map(|&(_, policy)| policy);
+        if let Some(policy) = cached {
+            return Ok(policy);
+        }
+        let arch = self.get_arch(device)?;
+        let covered = VMM_TLB_POKE_ARCHS.contains(&arch.as_str());
+        let sdma = covered && vmm_tlb::sdma_page_tables_sysfs(&self.device_pci_bus_id(device)?);
+        let policy = vmm_tlb::AutoPolicy::resolve(arch.as_str(), sdma);
+        if let Some(reason) = policy.log_reason() {
+            eprintln!(
+                "  hip-bridge: VMM TLB flush poke, device {device} ({arch}, in-tree amdgpu): {reason} ({VMM_TLB_POKE_ENV}=0 disables, =1 forces every map)"
+            );
+        }
+        DEVICES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((device, policy));
+        Ok(policy)
     }
 
     /// # Safety
@@ -4215,7 +4276,9 @@ impl HipRuntime {
         // wrappers; out-params are stack locals. Destroy/sync require the caller
         // to have drained dependent work first where HIP demands it.
         let code = unsafe { (self.fn_stream_begin_capture)(stream.0, mode as c_uint) };
-        self.check(code, "hipStreamBeginCapture")
+        self.check(code, "hipStreamBeginCapture")?;
+        vmm_tlb::captures().begin(stream.0 as usize, mode, std::thread::current().id());
+        Ok(())
     }
 
     /// End capture on `stream`, returning the captured graph.
@@ -4226,6 +4289,8 @@ impl HipRuntime {
         // wrappers; out-params are stack locals. Destroy/sync require the caller
         // to have drained dependent work first where HIP demands it.
         let code = unsafe { (self.fn_stream_end_capture)(stream.0, &mut graph) };
+        // The capture ends whether or not HIP reports an error.
+        vmm_tlb::captures().end(stream.0 as usize);
         self.check(code, "hipStreamEndCapture")?;
         Ok(Graph(graph))
     }
@@ -4502,6 +4567,20 @@ impl HipRuntime {
                 Ok("unknown".to_string())
             }
         }
+    }
+
+    /// The device's marketing name (`hipDeviceProp_t::name`, the struct's
+    /// first field, e.g. "AMD Radeon AI PRO R9700").
+    pub fn get_device_name(&self, device_id: i32) -> HipResult<String> {
+        // Oversized for every hipDeviceProp_t revision (R0600 is ~1.5 KiB).
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: HIP runtime symbol is live from HipRuntime::load; the
+        // out-param is a local buffer larger than hipDeviceProp_t.
+        let code = unsafe { (self.fn_get_device_properties)(buf.as_mut_ptr(), device_id as c_int) };
+        self.check(code, "hipGetDeviceProperties")?;
+        let name = &buf[..256];
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        Ok(String::from_utf8_lossy(&name[..end]).trim().to_owned())
     }
 
     /// Query a HIP device attribute by enum ID. See `hipDeviceAttribute_t` in
@@ -6068,58 +6147,6 @@ mod mapped_library_tests {
     #[test]
     fn diagnostic_lookup_handles_an_unknown_address() {
         assert_eq!(dladdr_fname(ptr::null()), None);
-    }
-}
-
-#[cfg(test)]
-mod pageable_copy_staging_tests {
-    use super::{pageable_copy_staging, PageableCopyStaging};
-    use std::ffi::OsStr;
-
-    fn decide(opt_out: Option<&str>, preset: Option<&str>) -> PageableCopyStaging {
-        pageable_copy_staging(opt_out.map(OsStr::new), preset.map(OsStr::new))
-    }
-
-    #[test]
-    fn both_unset_arms_the_default() {
-        assert_eq!(decide(None, None), PageableCopyStaging::Arm);
-    }
-
-    #[test]
-    fn opt_out_zero_leaves_the_switch_unset() {
-        assert_eq!(decide(Some("0"), None), PageableCopyStaging::OptedOut);
-    }
-
-    #[test]
-    fn any_other_opt_out_value_still_arms() {
-        for value in ["1", "", "00", "false", " 0", "0 "] {
-            assert_eq!(
-                decide(Some(value), None),
-                PageableCopyStaging::Arm,
-                "opt-out {value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_preset_switch_is_always_respected() {
-        for preset in ["0", "100000", "64", ""] {
-            assert_eq!(
-                decide(None, Some(preset)),
-                PageableCopyStaging::Preset,
-                "preset {preset:?}"
-            );
-            assert_eq!(
-                decide(Some("0"), Some(preset)),
-                PageableCopyStaging::Preset,
-                "preset {preset:?} with opt-out"
-            );
-            assert_eq!(
-                decide(Some("1"), Some(preset)),
-                PageableCopyStaging::Preset,
-                "preset {preset:?} with =1"
-            );
-        }
     }
 }
 

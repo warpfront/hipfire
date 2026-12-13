@@ -88,10 +88,11 @@ pub enum MlpLadder {
     /// The shared stateful-op projections (`project_weights`: shared F16
     /// rotation, few-row verify GEMVs, gfx942 BF16 MFMA). Qwen4.
     Trunk,
-    /// The sandwich ladder: one-row fused MQ4 norm + gate/up, `gemm_rows` for
-    /// rows, fused post-norm residual on one row; greedy-EAGLE strict kernels
-    /// inside. Gemma 4.
-    SandwichWide,
+    /// The sandwich ladder on its route: decode takes the one-row fused MQ4
+    /// norm + gate/up, GEMVs and the fused post-norm residual; prefill and
+    /// verify take `gemm_rows` at any row count (greedy-EAGLE strict kernels
+    /// inside). Gemma 4.
+    SandwichWide(RowsRoute),
     /// The sandwich steps ladder of [`super::sandwich::SandwichMlpOp`]
     /// (Glimmer). Named here only so a split rule can declare it; a
     /// [`GatedMlpOp`] refuses it.
@@ -117,7 +118,7 @@ impl MlpLadder {
     /// here.
     pub fn tp_shardable(self) -> bool {
         match self {
-            Self::Trunk | Self::SandwichWide | Self::SandwichSteps => true,
+            Self::Trunk | Self::SandwichWide(_) | Self::SandwichSteps => true,
             #[cfg(feature = "deltanet")]
             Self::Product => true,
         }
@@ -134,8 +135,8 @@ pub struct GatedMlpScratch<'a> {
     pub up: &'a GpuTensor,
     pub act: &'a GpuTensor,
     /// FWHT basis scratch. `Trunk`: `[rows, max(hidden, intermediate)]`, read
-    /// only for FWHT payloads. `SandwichWide`: `[hidden]` on one row,
-    /// `[rows, max(hidden, intermediate)]` on rows.
+    /// only for FWHT payloads. `SandwichWide`: `[hidden]` on decode,
+    /// `[rows, max(hidden, intermediate)]` on prefill or verify.
     pub x_rot: &'a GpuTensor,
 }
 
@@ -176,8 +177,9 @@ impl GatedMlpOp<'_> {
                     )
                     && matches!(self.output, MlpOutput::Write(_))
             }
-            MlpLadder::SandwichWide => {
-                self.pre_norm.is_some()
+            MlpLadder::SandwichWide(route) => {
+                (route.batched() || self.rows == 1)
+                    && self.pre_norm.is_some()
                     && self.activation == Activation::GeluTanh
                     && self.storage == MlpStorage::F32
                     && !matches!(self.output, MlpOutput::Residual)
@@ -271,8 +273,8 @@ impl GatedMlpOp<'_> {
                 .iter()
                 .any(|weight| rotation_basis(weight.dtype).is_some())
                 .then_some(widest),
-            MlpLadder::SandwichWide if rows == 1 => Some(hidden),
-            MlpLadder::SandwichWide => Some(widest),
+            MlpLadder::SandwichWide(RowsRoute::Decode) => Some(hidden),
+            MlpLadder::SandwichWide(_) => Some(widest),
             MlpLadder::SandwichSteps => None,
             // The pre-norm writes its (rotated) gate/up input here.
             #[cfg(feature = "deltanet")]
@@ -294,7 +296,9 @@ pub fn execute_gated_mlp(
     op.validate_layout()?;
     match (op.ladder, op.pre_norm, op.output) {
         (MlpLadder::Trunk, None, MlpOutput::Write(out)) => trunk(gpu, op, out),
-        (MlpLadder::SandwichWide, Some(norm), _) => sandwich_wide(gpu, ctx, op, &norm),
+        (MlpLadder::SandwichWide(route), Some(norm), _) => {
+            sandwich_wide(gpu, ctx, op, &norm, route)
+        }
         #[cfg(feature = "deltanet")]
         (MlpLadder::Product, Some(_), _) if op.rows == 1 => {
             op.project(gpu, ctx)?;
@@ -355,6 +359,7 @@ fn sandwich_wide(
     ctx: &DispatchCtx,
     op: &GatedMlpOp<'_>,
     norm: &RmsNorm<'_>,
+    route: RowsRoute,
 ) -> Result<(), DispatchError> {
     let (rows, hidden, sc) = (op.rows, op.hidden, &op.scratch);
     let (out, post) = match op.output {
@@ -375,11 +380,7 @@ fn sandwich_wide(
                 residual,
                 normed: norm.normed,
                 out: None,
-                route: if rows == 1 {
-                    RowsRoute::Decode
-                } else {
-                    RowsRoute::Prefill
-                },
+                route,
                 kernels: SandwichRoute::Wide,
                 bf16: None,
             };
@@ -387,8 +388,9 @@ fn sandwich_wide(
             (out, Some((stream, post_norm)))
         }
     };
-    if rows > 1 {
-        rms_norm(gpu, rows, hidden, norm.eps, op.x, norm.weight, norm.normed)?;
+    if route.batched() {
+        gpu.rmsnorm_batched(op.x, norm.weight, norm.normed, rows, hidden, norm.eps)
+            .map_err(hip)?;
         if q8_fused_prefill(gpu, &[&op.gate, &op.up]) {
             fused_projection(
                 gpu,
@@ -426,10 +428,10 @@ fn sandwich_wide(
     gpu.gelu_tanh_f32(sc.gate, sc.act, rows * op.intermediate)
         .map_err(hip)?;
     gpu.mul_f32(sc.act, sc.up, sc.act).map_err(hip)?;
-    if rows == 1 {
-        gemv(gpu, ctx, &op.down, sc.act, out)?;
-    } else {
+    if route.batched() {
         gemm_rows_wide(gpu, ctx, &op.down, sc.act, out, sc.x_rot, rows)?;
+    } else {
+        gemv(gpu, ctx, &op.down, sc.act, out)?;
     }
     match post {
         Some((stream, post_norm)) => stream.post_norm_residual(gpu, out, Some(post_norm)),
@@ -839,7 +841,7 @@ mod tests {
                 out: &t[6],
                 residual: &t[8],
             },
-            ladder: MlpLadder::SandwichWide,
+            ladder: MlpLadder::SandwichWide(RowsRoute::Prefill),
             ..trunk(t, x_rot)
         }
     }
@@ -895,6 +897,11 @@ mod tests {
             },
             GatedMlpOp {
                 output: MlpOutput::Residual,
+                ..sandwich(&t, &x_rot)
+            },
+            // The decode route serves exactly one row.
+            GatedMlpOp {
+                ladder: MlpLadder::SandwichWide(RowsRoute::Decode),
                 ..sandwich(&t, &x_rot)
             },
             GatedMlpOp {

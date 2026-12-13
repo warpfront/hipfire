@@ -1135,7 +1135,7 @@ impl MtpSpecState {
         row: usize,
         dim: usize,
     ) -> HipResult<()> {
-        gpu.hip.memcpy_dtod_at(
+        gpu.memcpy_dtod_at_auto(
             &self.prev_hidden.buf,
             0,
             &self.verify_hidden.buf,
@@ -1536,11 +1536,10 @@ fn mtp_verify_graph_eligible(
     if gpu.flags.graph_forward == Some(false) {
         return false;
     }
-    let verify_graph_env = hipfire_config::developer_var("HIPFIRE_VERIFY_GRAPH").ok();
     if !crate::speculative::dflash_verify_graph_env_eligible(
         gpu.arch.as_str(),
         weights.output.gpu_dtype,
-        verify_graph_env.as_deref(),
+        gpu.flags.verify_graph,
     ) {
         return false;
     }
@@ -2351,7 +2350,7 @@ fn mtp_verify_accept_impl(
                 let bytes: &mut [u8] = unsafe {
                     std::slice::from_raw_parts_mut(accept_host.as_mut_ptr() as *mut u8, 8)
                 };
-                gpu.hip.memcpy_dtoh(bytes, &accept_result.buf)?;
+                gpu.dtoh_stream_ordered(bytes, &accept_result.buf)?;
             }
             assemble_greedy_accept_from_gpu_result(
                 &candidates[..drafts_generated],
@@ -3112,43 +3111,70 @@ pub fn mtp_batched_verify_accept_from_batch(
         &draft.sampling,
     )?;
 
-    // Greedy accept: argmax per verify row on GPU, one packed D2H, host-side
-    // prefix rule. (The slot-engine MTP path is greedy-only, matching the
-    // retired `is_external = true` behaviour.)
-    let argmax_v = state.verify_argmax.sub_offset(0, n_verify);
-    gpu.argmax_f32_batched(&logits_view, &argmax_v, vocab, n_verify)?;
-    let mut argmax_host: Vec<i32> = vec![0; n_verify];
+    // Sampled requests use the same rejection rule the singleton MTP path
+    // (and DFlash) use: accept each draft with `u * p_draft <= p_target`,
+    // draw a residual bonus on rejection, and sample the target nucleus on a
+    // full accept. Greedy requests keep the argmax prefix rule and its A10
+    // fault seam.
+    let (mut committed, mut hit_eos, accept_count): (Vec<u32>, bool, usize) = if draft.use_sampling
     {
-        let bytes: &mut [u8] = unsafe {
-            std::slice::from_raw_parts_mut(argmax_host.as_mut_ptr() as *mut u8, n_verify * 4)
-        };
-        gpu.hip.memcpy_dtoh(bytes, &argmax_v.buf)?;
-    }
-    let argmax_per_pos: Vec<u32> = argmax_host.into_iter().map(|x| x as u32).collect();
-    if mtp_trace_enabled() {
-        eprintln!(
-            "[mtp-trace] accept cur_pos={} n_verify={} drafts={} candidates={:?} argmax={:?}",
-            draft.cur_pos,
-            n_verify,
+        let mut committed = Vec::with_capacity(drafts_generated + 1);
+        let mut accept_count = 0;
+        let hit_eos = mtp_sampled_accept(
+            gpu,
+            state,
+            &logits_view,
+            &draft.draft_softmaxes,
+            &draft.draft_probs,
+            &draft.candidates,
             drafts_generated,
-            &draft.candidates[..drafts_generated.min(draft.candidates.len())],
-            argmax_per_pos
-        );
-    }
-    // A10 fault seam (oracle only, see `arm_mtp_full_reject`): the committed
-    // token is the trunk's own argmax, so greedy output must equal the
-    // accepting MTP / AR sequence; the cell proves rejected draft rows never
-    // become cache-visible (spec §4.6.2) and the repair path handles a
-    // zero-length accepted prefix.
-    let fault_full_reject = MTP_FULL_REJECT.load(std::sync::atomic::Ordering::Acquire);
-    let accepted = if fault_full_reject {
-        greedy_trunk_spine_accept(&[], &argmax_per_pos[..1], eos_token_id)
+            vocab,
+            false,
+            draft.sampling.temp,
+            draft.sampling.top_p,
+            draft.sampling.top_k,
+            draft.sampling.min_p,
+            eos_token_id,
+            &mut committed,
+            &mut accept_count,
+        )?;
+        (committed, hit_eos, accept_count)
     } else {
-        greedy_trunk_spine_accept(&draft.candidates, &argmax_per_pos, eos_token_id)
+        // Greedy accept: argmax per verify row on GPU, one packed D2H, host-side
+        // prefix rule.
+        let argmax_v = state.verify_argmax.sub_offset(0, n_verify);
+        gpu.argmax_f32_batched(&logits_view, &argmax_v, vocab, n_verify)?;
+        let mut argmax_host: Vec<i32> = vec![0; n_verify];
+        {
+            let bytes: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(argmax_host.as_mut_ptr() as *mut u8, n_verify * 4)
+            };
+            gpu.hip.memcpy_dtoh(bytes, &argmax_v.buf)?;
+        }
+        let argmax_per_pos: Vec<u32> = argmax_host.into_iter().map(|x| x as u32).collect();
+        if mtp_trace_enabled() {
+            eprintln!(
+                "[mtp-trace] accept cur_pos={} n_verify={} drafts={} candidates={:?} argmax={:?}",
+                draft.cur_pos,
+                n_verify,
+                drafts_generated,
+                &draft.candidates[..drafts_generated.min(draft.candidates.len())],
+                argmax_per_pos
+            );
+        }
+        // A10 fault seam (oracle only, see `arm_mtp_full_reject`): the committed
+        // token is the trunk's own argmax, so greedy output must equal the
+        // accepting MTP / AR sequence; the cell proves rejected draft rows never
+        // become cache-visible (spec §4.6.2) and the repair path handles a
+        // zero-length accepted prefix.
+        let fault_full_reject = MTP_FULL_REJECT.load(std::sync::atomic::Ordering::Acquire);
+        let accepted = if fault_full_reject {
+            greedy_trunk_spine_accept(&[], &argmax_per_pos[..1], eos_token_id)
+        } else {
+            greedy_trunk_spine_accept(&draft.candidates, &argmax_per_pos, eos_token_id)
+        };
+        (accepted.committed, accepted.hit_eos, accepted.accept_count)
     };
-
-    let mut committed = accepted.committed;
-    let mut hit_eos = accepted.hit_eos;
 
     // Clamp the burst to what the engine can actually KEEP. The accept rule
     // above only early-stops on `eos_token_id`, but the commit path also
@@ -3173,7 +3199,6 @@ pub fn mtp_batched_verify_accept_from_batch(
     }
     committed.truncate(keep);
 
-    let accept_count = accepted.accept_count;
     let advance = committed.len();
     debug_assert!(advance >= 1 && advance <= drafts_generated + 1);
     if mtp_trace_enabled() {
@@ -3398,6 +3423,64 @@ pub fn mtp_prompt_fill_requested_bytes(
             rows,
             legacy_rotation_k,
         )
+}
+
+/// Device bytes the native-MTP speculator allocates per request after the
+/// load, which a filled context must still find room for: the
+/// [`MtpSpecState`] of the first request plus its prompt-fill transient
+/// ([`mtp_prompt_fill_requested_bytes`]). `requested_k` is the load policy's
+/// chain depth ([`crate::mtp_speculator::mtp_requested_k`]). The loader's
+/// post-load fit charges it for the attached head; the carrier charges it
+/// before a legacy KV allocation from the head file's metadata.
+pub fn mtp_request_bytes(
+    gpu: &Gpu,
+    config: &Qwen35Config,
+    trunk_snapshot_bytes: usize,
+    head_config: &mtp_head::Qwen35MtpHeadConfig,
+    compressed_vocab: Option<usize>,
+    fills_batched: bool,
+    requested_k: usize,
+) -> Result<usize, String> {
+    mtp_request_bytes_for(
+        &gpu.arch,
+        crate::qwen35::prefill_max_batch(gpu),
+        config,
+        trunk_snapshot_bytes,
+        head_config,
+        compressed_vocab,
+        fills_batched,
+        requested_k,
+    )
+}
+
+/// [`mtp_request_bytes`] from the device arch string and its prefill chunk
+/// (no `Gpu`): the same arithmetic, for callers that plan before a device is
+/// opened (`hipfire fit`).
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_request_bytes_for(
+    arch: &str,
+    prefill_max_batch: usize,
+    config: &Qwen35Config,
+    trunk_snapshot_bytes: usize,
+    head_config: &mtp_head::Qwen35MtpHeadConfig,
+    compressed_vocab: Option<usize>,
+    fills_batched: bool,
+    requested_k: usize,
+) -> Result<usize, String> {
+    let max_n = crate::mtp_speculator::mtp_drafter_max_n(requested_k);
+    let verify_capacity = crate::mtp_speculator::mtp_verify_capacity(max_n);
+    let state = MtpSpecState::requested_bytes(
+        arch,
+        config,
+        trunk_snapshot_bytes,
+        head_config,
+        compressed_vocab,
+        max_n,
+        verify_capacity,
+    )?;
+    let fill =
+        mtp_prompt_fill_requested_bytes(config, head_config, fills_batched, prefill_max_batch);
+    Ok(state.saturating_add(fill))
 }
 
 #[cfg(test)]
@@ -3628,15 +3711,231 @@ pub fn prefill_trunk_and_mtp_cache_parts<F>(
     start_pos: usize,
     route: MtpPromptRoute,
     turn_boundary: Option<usize>,
-    mut on_committed_boundary: F,
+    on_committed_boundary: F,
 ) -> HipResult<TrunkSpinePrefillTimings>
+where
+    F: FnMut(&mut Gpu, &DeltaNetState, &KvCache, usize, bool) -> HipResult<()>,
+{
+    prefill_trunk_and_mtp_cache_parts_impl(
+        gpu,
+        target,
+        head,
+        state,
+        prompt_tokens,
+        start_pos,
+        route,
+        turn_boundary,
+        false,
+        on_committed_boundary,
+    )
+    .map(|(timings, pending)| {
+        debug_assert!(pending.is_none(), "eager prefill never leaves fill debt");
+        timings
+    })
+}
+
+/// Head-fill debt left by a deferring prefill: the LAST ordinary outer chunk's
+/// fill (and nothing else). It owns the capture window (rows `0..=len` of the
+/// pairing buffer: row `i` is the partner of tail token `i`), the fill scratch
+/// and the tail tokens, so completing it later runs exactly the slices the eager
+/// path would have run (same grid, kernels and rows). Trunk state and logits
+/// are final when this exists; head KV is valid only up to the last completed
+/// fill. It must be completed or discarded before any head proposal, rewind,
+/// reset or unload (the drafter enforces that).
+pub struct PendingMtpFill {
+    prompt_hidden: GpuTensor,
+    scratch: Option<Qwen35MtpHeadBatchedScratch>,
+    rot: Option<GpuTensor>,
+    tokens: Vec<u32>,
+    /// Offset of the tail inside the fill (origin of the slice grid).
+    off: usize,
+    start_pos: usize,
+    head_rows: usize,
+}
+
+impl PendingMtpFill {
+    /// Rows of head fill still owed.
+    pub fn rows(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Exclusive end position of the committed prefix once this fill lands.
+    pub fn committed_pos(&self) -> usize {
+        self.start_pos + self.off + self.tokens.len()
+    }
+
+    /// Run the owed fill, wait for it, release the window and scratch. Returns
+    /// the fill's wall seconds. The resources are released on error too.
+    pub fn complete(
+        mut self,
+        gpu: &mut Gpu,
+        head: &Qwen35MtpHead,
+        state: &mut MtpSpecState,
+        weights: &Qwen35Weights,
+    ) -> HipResult<f64> {
+        let t = Instant::now();
+        let result = mtp_fill_chunk(
+            gpu,
+            head,
+            state,
+            weights,
+            self.scratch.as_mut(),
+            self.rot.as_ref(),
+            &self.prompt_hidden,
+            &self.tokens,
+            self.off,
+            self.start_pos,
+            self.head_rows,
+        )
+        .and_then(|()| gpu.hip.device_synchronize());
+        self.release(gpu);
+        result.map(|()| t.elapsed().as_secs_f64())
+    }
+
+    /// Drop the debt without filling (reset / unload / failure path).
+    pub fn discard(self, gpu: &mut Gpu) {
+        let _ = gpu.hip.device_synchronize();
+        self.release(gpu);
+    }
+
+    fn release(self, gpu: &mut Gpu) {
+        if let Some(rot) = self.rot {
+            let _ = gpu.free_tensor(rot);
+        }
+        if let Some(scratch) = self.scratch {
+            scratch.free_gpu(gpu);
+        }
+        let _ = gpu.free_tensor(self.prompt_hidden);
+    }
+}
+
+/// The head fill of one outer trunk chunk, shared by the eager path and
+/// [`PendingMtpFill::complete`] so both run the identical slices. `hidden` is
+/// the pairing window (row `i` pairs `chunk[i]`), `chunk_off` the chunk's
+/// offset inside the fill (slices end on multiples of `head_rows` from the
+/// fill start, independent of the trunk chunk boundaries).
+#[allow(clippy::too_many_arguments)]
+fn mtp_fill_chunk(
+    gpu: &mut Gpu,
+    head: &Qwen35MtpHead,
+    state: &mut MtpSpecState,
+    weights: &Qwen35Weights,
+    scratch: Option<&mut Qwen35MtpHeadBatchedScratch>,
+    rot: Option<&GpuTensor>,
+    hidden: &GpuTensor,
+    chunk: &[u32],
+    chunk_off: usize,
+    start_pos: usize,
+    head_rows: usize,
+) -> HipResult<()> {
+    let dim = head.config.n_embd;
+    let end = chunk_off + chunk.len();
+    if let (Some(scratch), Some(rot)) = (scratch, rot) {
+        let mut slice_off = chunk_off;
+        while slice_off < end {
+            let slice_end = ((slice_off / head_rows + 1) * head_rows).min(end);
+            let slice = &chunk[slice_off - chunk_off..slice_end - chunk_off];
+            let slice_hidden = hidden.sub_offset((slice_off - chunk_off) * dim, slice.len() * dim);
+            let positions: Vec<i32> = (start_pos + slice_off..start_pos + slice_end)
+                .map(|position| position as i32)
+                .collect();
+            mtp_head::mtp_head_forward_block_batched(
+                gpu,
+                head,
+                scratch,
+                &mut state.mtp_kv,
+                slice,
+                &slice_hidden,
+                &positions,
+                slice.len(),
+                weights,
+                Some(rot),
+                true,
+            )?;
+            slice_off = slice_end;
+        }
+    } else {
+        for (i, &token) in chunk.iter().enumerate() {
+            let hidden_row = hidden.sub_offset(i * dim, dim);
+            mtp_head::mtp_head_forward_block_only(
+                gpu,
+                head,
+                &state.mtp_scratch,
+                &mut state.mtp_kv,
+                token,
+                &hidden_row,
+                None,
+                start_pos + chunk_off + i,
+                weights,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// [`prefill_trunk_and_mtp_cache_with_boundary`] that leaves the LAST outer
+/// chunk's head fill owed ([`PendingMtpFill`]) so the caller can return the
+/// trunk's first token first. The committed-boundary callback still runs at
+/// the final boundary (the DeltaNet snapshot must be taken before the single
+/// seal), so a checkpoint at the prompt end can exist while its head fill is
+/// owed; the drafter withholds every consumer until the debt is settled.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_trunk_and_mtp_cache_with_boundary_deferred<F>(
+    gpu: &mut Gpu,
+    target: &mut ModelSlot,
+    head: &Qwen35MtpHead,
+    state: &mut MtpSpecState,
+    prompt_tokens: &[u32],
+    start_pos: usize,
+    route: MtpPromptRoute,
+    turn_boundary: Option<usize>,
+    defer_tail: bool,
+    on_committed_boundary: F,
+) -> HipResult<(TrunkSpinePrefillTimings, Option<PendingMtpFill>)>
+where
+    F: FnMut(&mut Gpu, &DeltaNetState, &KvCache, usize, bool) -> HipResult<()>,
+{
+    let mut parts = MtpPrefillTarget {
+        weights: &target.weights,
+        config: &target.config,
+        kv_cache: &mut target.kv_cache,
+        dn_state: &mut target.dn_state,
+        scratch: &target.scratch,
+    };
+    prefill_trunk_and_mtp_cache_parts_impl(
+        gpu,
+        &mut parts,
+        head,
+        state,
+        prompt_tokens,
+        start_pos,
+        route,
+        turn_boundary,
+        defer_tail,
+        on_committed_boundary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_trunk_and_mtp_cache_parts_impl<F>(
+    gpu: &mut Gpu,
+    target: &mut MtpPrefillTarget<'_>,
+    head: &Qwen35MtpHead,
+    state: &mut MtpSpecState,
+    prompt_tokens: &[u32],
+    start_pos: usize,
+    route: MtpPromptRoute,
+    turn_boundary: Option<usize>,
+    defer_tail: bool,
+    mut on_committed_boundary: F,
+) -> HipResult<(TrunkSpinePrefillTimings, Option<PendingMtpFill>)>
 where
     F: FnMut(&mut Gpu, &DeltaNetState, &KvCache, usize, bool) -> HipResult<()>,
 {
     let Some(head_rows) =
         mtp_prompt_fill_scratch_rows(prompt_tokens.len(), qwen35::prefill_max_batch(gpu))
     else {
-        return Ok(TrunkSpinePrefillTimings::default());
+        return Ok((TrunkSpinePrefillTimings::default(), None));
     };
     // Trunk outer-chunk ceiling. ArRoute copies AR's serve prefill caller
     // (`hipfire-generate` `ar.rs`, no-eviction branch) and queries it before
@@ -3649,6 +3948,7 @@ where
             &target.config,
             &target.dn_state,
             &target.kv_cache,
+            Some(target.scratch),
             qwen35::prefill::request_kv_growth_deduction(
                 gpu,
                 &target.kv_cache,
@@ -3761,6 +4061,7 @@ where
         None
     };
 
+    let mut deferred_tail: Option<(usize, usize)> = None;
     let result = (|| -> HipResult<TrunkSpinePrefillTimings> {
         let mut trunk_prefill_secs = 0.0f64;
         let mut mtp_prompt_fill_secs = 0.0f64;
@@ -3840,73 +4141,49 @@ where
             }
             trunk_prefill_secs += t_trunk.elapsed().as_secs_f64();
 
-            let t_mtp_fill = Instant::now();
-            if let (Some(scratch), Some(rot)) =
-                (mtp_prefill_scratch.as_mut(), mtp_prefill_rot.as_ref())
-            {
-                // Slices end on multiples of `head_rows` from the fill start,
-                // independent of the trunk chunk boundaries.
-                let mut slice_off = off;
-                while slice_off < end {
-                    let slice_end = ((slice_off / head_rows + 1) * head_rows).min(end);
-                    let slice = &prompt_tokens[slice_off..slice_end];
-                    let slice_hidden =
-                        prompt_hidden.sub_offset((slice_off - off) * dim, slice.len() * dim);
-                    let positions: Vec<i32> = (start_pos + slice_off..start_pos + slice_end)
-                        .map(|position| position as i32)
-                        .collect();
-                    mtp_head::mtp_head_forward_block_batched(
-                        gpu,
-                        head,
-                        scratch,
-                        &mut state.mtp_kv,
-                        slice,
-                        &slice_hidden,
-                        &positions,
-                        slice.len(),
-                        &target.weights,
-                        Some(rot),
-                        true,
-                    )?;
-                    slice_off = slice_end;
-                }
+            // The last outer chunk's head fill is the only debt a deferring
+            // caller leaves ([`PendingMtpFill`]); every earlier chunk fills
+            // exactly as before, on the same slice grid. The tail's window
+            // (rows 0..=len) must stay intact, so its carry-to-row-0 is skipped.
+            if defer_tail && end == prompt_tokens.len() {
+                deferred_tail = Some((off, chunk.len()));
             } else {
-                for (i, &token) in chunk.iter().enumerate() {
-                    let hidden_row = prompt_hidden.sub_offset(i * dim, dim);
-                    mtp_head::mtp_head_forward_block_only(
-                        gpu,
-                        head,
-                        &state.mtp_scratch,
-                        &mut state.mtp_kv,
-                        token,
-                        &hidden_row,
-                        None,
-                        chunk_start_pos + i,
-                        &target.weights,
-                    )?;
+                let t_mtp_fill = Instant::now();
+                mtp_fill_chunk(
+                    gpu,
+                    head,
+                    state,
+                    target.weights,
+                    mtp_prefill_scratch.as_mut(),
+                    mtp_prefill_rot.as_ref(),
+                    &prompt_hidden,
+                    chunk,
+                    off,
+                    start_pos,
+                    head_rows,
+                )?;
+                mtp_prompt_fill_secs += t_mtp_fill.elapsed().as_secs_f64();
+                // Carry the chunk's last hidden (row `chunk.len()`) to row 0: it
+                // partners the next chunk's first token and, after the last
+                // chunk, seeds `prev_hidden`. Ordered after the fill on the
+                // active stream when there is one.
+                match gpu.active_stream.as_ref() {
+                    Some(stream) => gpu.hip.memcpy_dtod_async_at(
+                        &prompt_hidden.buf,
+                        0,
+                        &prompt_hidden.buf,
+                        chunk.len() * dim_bytes,
+                        dim_bytes,
+                        stream,
+                    )?,
+                    None => gpu.hip.memcpy_dtod_at(
+                        &prompt_hidden.buf,
+                        0,
+                        &prompt_hidden.buf,
+                        chunk.len() * dim_bytes,
+                        dim_bytes,
+                    )?,
                 }
-            }
-            mtp_prompt_fill_secs += t_mtp_fill.elapsed().as_secs_f64();
-            // Carry the chunk's last hidden (row `chunk.len()`) to row 0: it
-            // partners the next chunk's first token and, after the last
-            // chunk, seeds `prev_hidden`. Ordered after the fill on the
-            // active stream when there is one.
-            match gpu.active_stream.as_ref() {
-                Some(stream) => gpu.hip.memcpy_dtod_async_at(
-                    &prompt_hidden.buf,
-                    0,
-                    &prompt_hidden.buf,
-                    chunk.len() * dim_bytes,
-                    dim_bytes,
-                    stream,
-                )?,
-                None => gpu.hip.memcpy_dtod_at(
-                    &prompt_hidden.buf,
-                    0,
-                    &prompt_hidden.buf,
-                    chunk.len() * dim_bytes,
-                    dim_bytes,
-                )?,
             }
 
             // Committed boundary: trunk + MTP private KV now cover [0, committed_pos).
@@ -3927,9 +4204,20 @@ where
             .dn_state
             .seal_streams(gpu, start_pos + prompt_tokens.len())?;
 
+        // `prev_hidden` = hidden of the last prompt position. Eager: the carry
+        // above left it in row 0. Deferred tail: the window is untouched (the
+        // retained fill still needs row 0 as its first partner), so read row
+        // `len` directly. Either way it is set before the capture window can
+        // be released, and `prev_hidden_pos` is the trunk's, not the head's.
+        let src_row = deferred_tail.map_or(0, |(_, len)| len);
         let last = prompt_tokens.len() - 1;
-        gpu.hip
-            .memcpy_dtod_at(&state.prev_hidden.buf, 0, &prompt_hidden.buf, 0, dim_bytes)?;
+        gpu.hip.memcpy_dtod_at(
+            &state.prev_hidden.buf,
+            0,
+            &prompt_hidden.buf,
+            src_row * dim_bytes,
+            dim_bytes,
+        )?;
         state.prev_hidden_pos = Some(start_pos + last);
         Ok(TrunkSpinePrefillTimings {
             trunk_prefill_secs,
@@ -3937,6 +4225,20 @@ where
         })
     })();
 
+    if let (Ok(timings), Some((tail_off, tail_len))) = (&result, deferred_tail) {
+        // Hand the retained window, the fill scratch and the tail tokens to the
+        // caller; nothing is freed here.
+        let pending = PendingMtpFill {
+            prompt_hidden,
+            scratch: mtp_prefill_scratch,
+            rot: mtp_prefill_rot,
+            tokens: prompt_tokens[tail_off..tail_off + tail_len].to_vec(),
+            off: tail_off,
+            start_pos,
+            head_rows,
+        };
+        return Ok((*timings, Some(pending)));
+    }
     if let Some(rot) = mtp_prefill_rot {
         let _ = gpu.free_tensor(rot);
     }
@@ -3944,7 +4246,7 @@ where
         scratch.free_gpu(gpu);
     }
     let _ = gpu.free_tensor(prompt_hidden);
-    result
+    result.map(|timings| (timings, None))
 }
 
 /// Explicit DS4-shaped Qwen MTP spec step.
@@ -5125,8 +5427,7 @@ pub fn mtp_draft_phase_inner(
             let seed_token = last_committed as i32;
             let seed_bytes: &[u8] =
                 unsafe { std::slice::from_raw_parts(&seed_token as *const i32 as *const u8, 4) };
-            gpu.hip
-                .memcpy_htod(&state.mtp_token_chain.buf, seed_bytes)?;
+            gpu.upload_stream_ordered(&state.mtp_token_chain.buf, seed_bytes)?;
         }
     }
 
@@ -5568,7 +5869,7 @@ pub fn mtp_draft_phase_inner(
             let bytes: &mut [u8] = unsafe {
                 std::slice::from_raw_parts_mut(candidate_host.as_mut_ptr() as *mut u8, max_n * 4)
             };
-            gpu.hip.memcpy_dtoh(bytes, &candidate_view.buf)?;
+            gpu.dtoh_stream_ordered(bytes, &candidate_view.buf)?;
         }
         candidates.extend(candidate_host.into_iter().map(|t| t as u32));
         max_n

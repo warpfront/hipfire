@@ -749,8 +749,9 @@ borrows its last two resident compact expert layers as alternating DMA stages,
 then restores their original bytes before the forward returns. Residency is
 unchanged; each host layer copies the rank's owned compact experts (637.5
 MiB/rank on EP2 and 318.75 MiB/rank on EP4). Two donor mirrors/rank, each
-charged at the largest rank's share, are charged for all ranks against one host's
-RAM/GTT budgets; an all-resident load needs no host-layer stage.
+sized to that rank's own sealed share, are admitted against one host's
+RAM/GTT budgets as this rank's share plus each later rank's (earlier ranks
+have already pinned theirs); an all-resident load needs no host-layer stage.
 Decode and verify continue to use mapped experts and host-wait row exchange,
 independent of the staging launch stream. Staging stays outside capture/tapes.
 EP staging requires every trunk MoE in the forward to bind the compact
@@ -762,7 +763,8 @@ so all donors' restore waits have completed before peer reads.
 
 Stage tables preserve the bound runtime's non-owned entries: peer-mapped
 experts for the full-table route, zero dummy experts for owner-routed compact
-prefill. Owned expert `e` points at donor slot `e / ranks`. Internally
+prefill. Owned expert `e` points at the donor slot the seal assigns it
+(`Qwen4EpRankSeal::local_slots`; `e / ranks` under today's stride seal). Internally
 `Qwen4ExpertStage::prepare_runtime(gpu, layer, runtime)` prepares each full
 table once before binding; compact tables are built at load. The compact-route
 binder may call `tables_compact(layer)`; `tables(layer)` also selects the last
@@ -813,6 +815,68 @@ entered and crossed, how long ago it crossed and what its host thread is doing. 
 A rank failure aborts the row-gather, tile-exchange and trunk-split barriers together (`RankPool::set_abort`
 keeps every registered callback and runs all of them; it once kept only the first).
 
+### Flash-Next EP: kernel boundaries (#863, developer)
+
+`HIPFIRE_EP_BOUNDARY=kernel` makes every decode, verify and MTP-head row gather a device boundary instead of a
+producer event plus a host barrier: `ep_boundary_signal_wait` increments the rank's own epoch word (signal memory,
+zero at registration) with system-scope release, then waits, bounded at 500 ms, with system-scope acquire until
+every rank's word has reached that epoch; the unchanged copy kernel follows on the rank's own stream. The epoch is
+device-derived, so the launches are identical every step (what a retained body needs). Only the first gather of a
+fanned-out call meets the other ranks on the host (paired submission), so host skew between calls never reaches
+the bounded waits. Long prefill (the tile exchange) and the trunk split stay on the host barrier; the trunk split is
+refused with `kernel`.
+
+**gfx12 only.** `kernel` is refused at EP attach unless every rank is gfx12. On gfx11 (gfx1100, gfx1151) the
+system-scope release and acquire do not write back or invalidate L2, so a peer could read stale rows without any
+error (the same limit as `tp2_graph_signal.gfx1100.hip`).
+
+The contract is `railgun::mesh`: per rank a ledger of the boundaries crossed (tag = kind, buffer, layer, rows,
+sequence) plus producer writes, peer reads and gather writes. In production `EpRowGather::check_step` (after every
+fanned-out call) proves only that every rank made the same exchange calls in the same order, so no rank waits on
+an epoch nobody publishes; the transport records each gather's writes and reads in a fixed order, so the
+rewrite/read-before-produce/retire refusals are exercised by the `railgun::mesh` unit tests, not by a live step. A
+refusal poisons the mesh. A rank failure poisons every rank's bounded waits through its wait block
+(`EP boundary poisoned`), so peers stop at their next check instead of their deadline. A stopped wait leaves its code
+in the rank's wait block, which the rank's next download reports, so a peer timeout can surface one fanned-out call
+late. Epoch words are transport state, never part of a model snapshot, and are freed only by `release` after every
+rank drained.
+
+**Retention census** (what still keeps a rank's EP decode step out of a retained Redline body; HIP API traces of
+emulated EP2 on gfx1151, every non-launch runtime call between two row gathers of one rank):
+
+- the row gather's host barrier and events: replaced by the kernel boundary above;
+- the refusals: `moe_program` owner assignment and row gather while recording, the Qwen4 retained-body predicate
+  `self.ep.is_none()`, `retained_redline_default` (`ep != 1`); unchanged;
+- PLE: a stream synchronize and a host-fetched row upload after layer 0 of every step;
+- QSA context arena growth inside a forward (VMM reserve/create/map, a device synchronize and a memset) when
+  the position crosses a mapped chunk;
+- first-use module binds inside the first forwards;
+- native MTP: blocking null-stream readbacks (draft top-k, verify picks), per-step allocations and frees and
+  device synchronizes;
+- gfx1151 itself: single-device Qwen4 decode is not retained there (linear AQL cannot rebind the position kernarg
+  of `gated_delta_conv_params_bf16_f32`, and GFX10/11 PM4 refuses `gemv_mq6g256v2_k2560_u2`, which uses scratch),
+  so retained per-rank rows need gfx1201.
+
+**Logical emulation limit.** These runs predate the gfx12 gate (they ran on gfx1151, where `kernel` is now
+refused; `ep_row_gather_probe` still drives the transport directly). The boundary spins on the device.
+Under `HIPFIRE_EMULATE_GPUS` every rank shares one device, so a device-wide runtime call one rank makes while another
+rank is parked on a boundary (a blocking null-stream copy, `hipDeviceSynchronize`, an allocation, a VMM map) waits
+for the parked rank, which waits for the caller: the wait stops at 500 ms and the step fails closed with
+`device wait timeout`. AR completed byte-identical to the single card in most runs (EP2 and EP4); native MTP always
+stopped. EP4 also needs more ROCm hardware queues than the default (`GPU_MAX_HW_QUEUES=16`).
+
+**Physical EP2** (2 x R9700 gfx1201 over PCIe P2P, emulation off, commit `6ec14ca7f`, `qwen3.8-flash-next-gptq3.mq4`):
+AR host vs kernel byte-identical in 3 runs (130 logits records, 260 mirror hashes, 24 state digests), native MTP
+greedy token streams identical across single, host and kernel, and no `device wait timeout` without a profiler.
+Decode through `hipfire serve --spec mtp` (EP2, 3 fresh loads per arm alternating), kernel/host tok/s: code C1 1.040
+[0.854, 1.267], story C1 1.020 [0.928, 1.121], code C8 1.024 [0.997, 1.053], story C8 1.014 [1.006, 1.023] (95% CI
+over loads). **The 8% AR and 5% speculative targets are not met.** The host arm of that A/B predates the gfx1201
+default `HIPFIRE_QWEN4_EP_GATHER_DEVICE_WAIT` (host-arm gathers wait peer events on the stream), so it is not a
+current-beta baseline.
+Under `rocprofv3 --kernel-trace` one of two runs stopped with `device wait timeout` (rank 1, epoch 5711); the other
+completed with one 4.2 s boundary span. The cause is open (a peer that reached the boundary late, or a waiter that
+kept spinning after the peer published); the per-device kernel timestamps of that trace decide it.
+
 ### Flash-Next EP: EP reserve decoupling (default on, `=0` kill switch)
 
 **Status: default for the admitted configuration; `HIPFIRE_EP_RESERVE_DECOUPLE=0` is the kill switch.** Measured on the C1
@@ -860,8 +924,7 @@ not once per tile. A load without lanes is unchanged.
 mixed store (`ep_lane_store_device_bytes_mixed`: the first 3 slots with MTP state, the rest AR-only) to the decoupled census
 and takes the plan when it holds more resident layers than the ordinary lane placement. A native-MTP store on that load
 is admitted only when every mesh window fits the resident scratch bank. A store that does not fit is refused at staging
-with a label, and the daemon stages AR lanes instead (`spec=off (...)`). Without `--spec mtp`, or with
-`HIPFIRE_EP_MTP_LANES=0`, the lanes are AR lanes.
+with a label, and the daemon stages AR lanes instead (`spec=off (...)`). Without `--spec mtp` the lanes are AR lanes.
 
 Mesh window phases against the borrow window (a borrowed epoch is only ever opened by a prompt forward of more than 512
 rows, inside `forward_chunk`): the verify (`forward_lanes`) enters through `ep_reserve_lane_step_enter` (restores a dirty
@@ -1564,8 +1627,7 @@ and EP2 mq4; see the stage-policy bullet below); the serve figures are in the
   gather has a peer. The load reserves the spec lane store before it splits
   the experts. The stage line reports `spec=mtp K=.. executor=ep-mesh
   copy=on|off`; a store that does not fit is a labeled refusal and AR lanes
-  (`spec=off (...)`), never a narrower MTP store. `HIPFIRE_EP_MTP_LANES=0` is
-  the kill switch (EP lanes are AR lanes, as before). Sampled requests
+  (`spec=off (...)`), never a narrower MTP store. Sampled requests
   (`serve.batch_sampled`, neutral penalties) run on the same lanes: rank 0
   reads the head's exact candidates and its target logits rows, and the root
   alone draws every proposal and every Leviathan accept/residual/bonus.
@@ -1756,8 +1818,8 @@ protocol) is on by default; on every other topology both default off:
 - `HIPFIRE_TP_PEER_ALTERNATING`: the attention partial and the FFN partial
   live in different buffers. Once a peer has produced the next partial, it
   has finished reading the previous one, so the reverse wait is dropped.
-  Unset follows `HIPFIRE_TP_FULL_GRAPH`.
-- `HIPFIRE_TP_FULL_GRAPH`: exact homogeneous gfx1100 pair or exact
+  Unset follows the whole-token graph default.
+- The whole-token graph (no env override of its own): exact homogeneous gfx1100 pair or exact
   homogeneous gfx1201 pair, TP=2, peer access, plain AR decode (a mixed
   gfx1100/gfx1201 pair, any other arch, and any other rank count are not
   admitted). Each rank's whole decode token is captured as one hipGraph.
@@ -1765,8 +1827,8 @@ protocol) is on by default; on every other topology both default off:
   barrier plus the residual add, which reads the peer's partial through a
   host-mapped, system-coherent exchange. Captured peer-VRAM reads can be stale
   on gfx1100, and the same exchange is used on gfx1201. The loader prepares
-  the signal tape and the exchange (about 80 KiB for Qwen3.8-27B). Enabling
-  this control implies the alternating protocol unless
+  the signal tape and the exchange (about 80 KiB for Qwen3.8-27B). The
+  whole-token graph implies the alternating protocol unless
   `HIPFIRE_TP_PEER_ALTERNATING=0`.
 - `HIPFIRE_TP_PEER_PUSH` (tri-state): inside the whole-token graph each rank
   pushes its partial into the other ranks' fine-grained VRAM mailboxes as
@@ -1779,7 +1841,7 @@ protocol) is on by default; on every other topology both default off:
   token (next paragraph).
 
 On four exact gfx1201 ranks on the generic mesh route the whole-token graph is
-also the default (`HIPFIRE_TP_FULL_GRAPH=0` or `HIPFIRE_TP_PEER_PUSH=0` restore
+also the default (`HIPFIRE_TP_PEER_PUSH=0` restores
 the eager event route). The bf16 exchange is unchanged (`x + (r(p0) + r(p1) +
 r(p2) + r(p3))`, rank order, fp32 adds), computed by one `tp_peer_pushn`
 kernel per rank per collective: the rank packs its partial to bf16, writes it
@@ -1794,8 +1856,9 @@ about 1.5 GB/s per sender). Decode of Qwen3.8-27B mq4-xts on 4x R9700:
 54.0 -> 77.5 tok/s (+43%).
 
 On exact homogeneous gfx1100 and gfx1201 pairs the whole-token graph is the
-default; `HIPFIRE_TP_FULL_GRAPH=0` restores the segmented-graph route with
-event-synchronized reductions.
+default; it has no override of its own, and `HIPFIRE_TP_PEER_ALTERNATING=0`
+disables it, restoring the segmented-graph route with event-synchronized
+reductions.
 
 The gfx1100 promotion receipt was measured 2026-10-16 on 2x W7900, current
 Qwen3.8-27B mq4-xts (SHA-256 `3e38ccba…`), Q8 VMM KV, pure AR, greedy, 512
@@ -1803,7 +1866,7 @@ generated tokens, three fresh processes per arm in `A,B,B,A,A,B` order:
 
 | gfx1100 route | decode samples (tok/s) | median | delta |
 |---|---|---:|---:|
-| segmented (`HIPFIRE_TP_FULL_GRAPH=0`) | 48.0, 47.8, 47.8 | 47.8 | — |
+| segmented (measured as `HIPFIRE_TP_FULL_GRAPH=0`; equivalent to `HIPFIRE_TP_PEER_ALTERNATING=0` since HIPF-489) | 48.0, 47.8, 47.8 | 47.8 | — |
 | whole-token graph | 53.4, 53.2, 53.1 | 53.2 | +11.30% |
 
 The path oracle passed 100/100 exact replays. Six product-path prompts produced
@@ -1817,7 +1880,7 @@ mq4-xts (sha256 `3e38ccba…`), greedy decode of 64 tokens after a 127- or
 8191-token prefill, 3 fresh processes per arm, median ms/token after the
 first token (fixture-bound, not a floor):
 
-| ctx | 1 card (default FP8 KV) | TP2, `HIPFIRE_TP_FULL_GRAPH=0` (Q8 KV) | TP2 default, whole-token graph (Q8 KV) |
+| ctx | 1 card (default FP8 KV) | TP2, segmented graph (measured as `HIPFIRE_TP_FULL_GRAPH=0`, now `HIPFIRE_TP_PEER_ALTERNATING=0`; Q8 KV) | TP2 default, whole-token graph (Q8 KV) |
 |---|---|---|---|
 | 128 | 29.86 | 19.99 | 18.55 |
 | 8192 | 26.82 | 20.59 | 18.97 |
@@ -1827,7 +1890,7 @@ token. The first decode token after load runs direct and the second captures
 (about 25 ms). Validate either pair with the lab oracle
 `tp2_cross_device_graph_reduce` (`--features lab`,
 `HIPFIRE_TP2_GRAPH_REPLAYS`) and with greedy transcript identity against
-`HIPFIRE_TP_FULL_GRAPH=0`.
+the segmented-graph route (`HIPFIRE_TP_PEER_ALTERNATING=0`).
 
 ### Dense TP partial exchange: 16-bit (developer)
 
@@ -1916,7 +1979,7 @@ the hand dense-TP routes' numeric contract: `x + (p0 + p1 + …)` and
 the rounded `r(p)` of the previous section; the no-target `AllReduce` stays
 f32), the same bytes on every rank. The transport is chosen once at
 provisioning, and each transport has exactly one route (no per-call choice;
-`peer_access_enabled`, `HIPFIRE_TP_PEER_DIRECT` and `hardware.tp_use_rccl` do
+`peer_access_enabled` and `hardware.tp_use_rccl` do
 not apply to it):
 
 - **Peer**: every rank pair is one device under `HIPFIRE_EMULATE_GPUS` or
@@ -2137,7 +2200,7 @@ median tok/s:
 
 Decode graphs on the mesh route: TP2 decode on an exact gfx1201 or gfx1100
 pair uses the same whole-token graph as the hand route
-(`HIPFIRE_TP_FULL_GRAPH`, on by default for those pairs). `run_epoch` runs each
+(on by default for those pairs; no env override). `run_epoch` runs each
 rank's embed eagerly, captures the executor submission of the rest on both
 ranks (the reductions record the signal-barrier kernels) and replays the
 graphs on every later token, so a replayed token costs the host only the
@@ -2145,7 +2208,7 @@ epoch bookkeeping. The decode partials alternate two slots
 (`BoundaryIo::partial_slot`: mixer 0, FFN 1), which selects the alternating
 direct-peer reduction the graph can capture; prefill reuses one partial
 buffer and takes the ordinary protocol. Any other decode (TP4, another pair,
-`HIPFIRE_TP_FULL_GRAPH=0`, `HIPFIRE_GRAPH=0`) decodes
+`HIPFIRE_GRAPH=0`) decodes
 eager through the executor. Per-segment hipGraphs (one per rank program
 segment between the collectives) measured slower than eager at TP4 on
 gfx1201 (45.99 vs 51.13 tok/s, Qwen3.8-27B) and were removed: TP2 uses the

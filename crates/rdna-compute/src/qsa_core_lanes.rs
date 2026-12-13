@@ -66,18 +66,6 @@ pub const QSA_LANES_FUSED_CORE_SYMBOL: &str = "indexed_attention_core_fused_fp8_
 /// Attention + the out-projection's `mq_rotate_x` as one launch.
 pub const QSA_LANES_FUSED_ATTENTION_SYMBOL: &str = "indexed_attention_attention_rot_fp8_lanes";
 
-/// `HIPFIRE_QWEN4_QSA_LANES_FUSE` (developer, default off): the admitted lane set takes the
-/// two fused launches ([`QsaCoreLanesPlan::launch_fused`]) instead of the four
-/// [`QsaCoreLanesPlan::launch`] launches plus the out-projection's `mq_rotate_x`. Read once.
-static QWEN4_QSA_LANES_FUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_bool("HIPFIRE_QWEN4_QSA_LANES_FUSE", true)
-});
-
-/// Whether `HIPFIRE_QWEN4_QSA_LANES_FUSE` is on.
-pub fn qsa_lanes_fuse_enabled() -> bool {
-    *QWEN4_QSA_LANES_FUSE
-}
-
 /// Most dynamic + static LDS of a fused launch the admission allows (the fused core
 /// kernel carries the prologue's and the pool's static LDS next to the select's).
 const QSA_FUSE_LDS_MARGIN_BYTES: usize = 16 * 1024;
@@ -950,24 +938,22 @@ mod tests {
     }
 
     #[test]
-    fn flag_is_off_by_default_and_exact_gfx1201_and_gfx942_only() {
+    fn flag_is_off_by_default_and_exact_gfx1151_gfx1201_and_gfx942_only() {
         for arch in ["gfx1100", "gfx1151", "gfx1201", "gfx942"] {
             let flags = crate::feature_flags::FeatureFlags::for_test(arch);
             assert!(!flags.qwen4_qsa_lanes_enabled(), "{arch}: default off");
         }
-        for arch in ["gfx1201", "gfx942"] {
+        for arch in ["gfx1151", "gfx1201", "gfx942"] {
             let mut flags = crate::feature_flags::FeatureFlags::for_test(arch);
             flags.qwen4_qsa_lanes = true;
             assert!(flags.qwen4_qsa_lanes_enabled(), "{arch}");
         }
-        for arch in ["gfx1100", "gfx1151"] {
-            let mut flags = crate::feature_flags::FeatureFlags::for_test(arch);
-            flags.qwen4_qsa_lanes = true;
-            assert!(
-                !flags.qwen4_qsa_lanes_enabled(),
-                "{arch}: gfx1201 and gfx942 only"
-            );
-        }
+        let mut flags = crate::feature_flags::FeatureFlags::for_test("gfx1100");
+        flags.qwen4_qsa_lanes = true;
+        assert!(
+            !flags.qwen4_qsa_lanes_enabled(),
+            "gfx1100: gfx1151, gfx1201 and gfx942 only"
+        );
     }
 
     #[test]
@@ -993,24 +979,41 @@ mod tests {
     }
 
     /// The lane route is only admitted where the per-lane attention is the
-    /// per-head kernel: gfx1201 fp8 is, for every row count and policy input.
+    /// per-head kernel: gfx1201 fp8 is for every row count and policy input
+    /// except eight query heads per KV head, which take the FP8 split-K route
+    /// (`admit` then declines, the lanes run as per-lane launches).
     #[test]
-    fn gfx1201_fp8_attention_policy_is_per_head() {
+    fn gfx1201_fp8_attention_policy_is_per_head_except_group_eight() {
         let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test("gfx1201"));
-        let caps = crate::arch_caps::ArchCaps::new("gfx1201", flags.clone());
+        let caps = crate::arch_caps::ArchCaps::new("gfx1201", flags);
         for eager in [true, false] {
             assert_eq!(
                 super::super::qsa_decode_attention_policy_with(
-                    &flags,
                     &caps,
                     QsaKvFormat::Fp8,
                     256,
                     24,
                     2,
                     2051,
+                    2051,
                     eager,
                 ),
                 QsaDecodeAttentionPolicy::PerHead
+            );
+            assert_eq!(
+                super::super::qsa_decode_attention_policy_with(
+                    &caps,
+                    QsaKvFormat::Fp8,
+                    256,
+                    16,
+                    2,
+                    2051,
+                    2051,
+                    eager,
+                ),
+                QsaDecodeAttentionPolicy::SplitKFp8 {
+                    splits: super::super::QSA_DECODE_SPLITK_FP8_SPLITS
+                }
             );
         }
     }

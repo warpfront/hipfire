@@ -1,0 +1,280 @@
+{
+  "compile": {
+    "argv": [
+      "--genco",
+      "--offload-arch=gfx1100",
+      "-O3",
+      "-o"
+    ],
+    "code_object": "g4_probe.gfx1100.co",
+    "code_object_sha256": "4b36bd1908f9878416db6b21bda88e92e34d8304d989eba959ece90d91f75445",
+    "hipcc": "/opt/rocm/bin/hipcc",
+    "hipcc_version": "HIP version: 7.16.26385-0000000 | AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606) | Target: x86_64-unknown-linux-gnu",
+    "source_sha256": "eb3eeed36737d57c79ccb120d9556af5f3b58390806ec7dcdf801df0aadcfec1"
+  },
+  "footprints_bytes": [
+    16384,
+    131072,
+    1048576,
+    16777216
+  ],
+  "identity": {
+    "amdgpu_module_version": "srcversion:8EC61E2947554B49F1026F9",
+    "arch": "gfx1100",
+    "bus": "0000:67:00.0",
+    "compute_units": 96,
+    "git_commit": "403319ed72",
+    "kernel": "7.3.0-rc7-perfopt+",
+    "kfd_unique_id": "GPU-43390a851e296ee5",
+    "rocm_version": "10.1.0",
+    "rocr_visible_devices": "GPU-43390a851e296ee5",
+    "stack": {
+      "amdgpu_module_version": "srcversion:8EC61E2947554B49F1026F9",
+      "amdgpu_params": {
+        "cwsr_enable": "1",
+        "hws_max_conc_proc": "-1",
+        "mcbp": "-1",
+        "mes": "absent",
+        "sched_policy": "0"
+      },
+      "arch": "gfx1100",
+      "bus": "0000:67:00.0",
+      "firmware": {
+        "imu": "0x0b1f4b00",
+        "me": "0x000009a6",
+        "mec": "0x00000a78",
+        "mec2": "absent",
+        "mes": "0x00000086",
+        "mes_kiq": "0x00000104",
+        "pfp": "0x00000a50",
+        "rlc": "0x00000080"
+      },
+      "kernel": "7.3.0-rc7-perfopt+",
+      "kfd_unique_id": "GPU-43390a851e296ee5",
+      "pci_device": "0x744c",
+      "pci_revision": "0xc8",
+      "pci_subsystem_device": "0xe471",
+      "queue_env": {
+        "GPU_MAX_HW_QUEUES": "unset",
+        "HSA_CU_MASK": "unset",
+        "HSA_ENABLE_INTERRUPT": "unset",
+        "HSA_ENABLE_SDMA": "unset"
+      },
+      "rocm_version": "10.1.0"
+    },
+    "started_at": "2026-11-30T13:19:49Z"
+  },
+  "per_ib": 64,
+  "row": {
+    "body": "sys; read_s(warm); wait; produce; RUNG; consume_s",
+    "next_weaker_rung_shown_stale": null,
+    "row": "raw_smem",
+    "rungs": [
+      {
+        "cells": [
+          {
+            "first_stale_trial": 0,
+            "footprint_bytes": 16384,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 48,
+              "producer_distinct_wgps_max": 48,
+              "reader_distinct_wgps_max": 48
+            },
+            "reader_cover_dwords": 4096,
+            "seconds": 15.714904613,
+            "stale_trials": 131072,
+            "trials": 131072,
+            "words": {
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 67050137024,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": 0,
+            "footprint_bytes": 16384,
+            "ibs": 256,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 4096,
+            "seconds": 1.781883751,
+            "stale_trials": 16384,
+            "trials": 16384,
+            "words": {
+              "checked": 8589934592,
+              "first_writer": 0,
+              "future": 0,
+              "old": 8381267488,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 256,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 48,
+              "producer_distinct_wgps_max": 48,
+              "reader_distinct_wgps_max": 48
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 11.793920959,
+            "stale_trials": 0,
+            "trials": 16384,
+            "words": {
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 256,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 11.603629771,
+            "stale_trials": 0,
+            "trials": 16384,
+            "words": {
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 256,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 48,
+              "producer_consumer_cross_wgp": 32110,
+              "producer_consumer_same_wgp": 658,
+              "producer_distinct_wgps_max": 48,
+              "reader_consumer_cross_wgp": 32768,
+              "reader_consumer_same_wgp": 0,
+              "reader_distinct_wgps_max": 48,
+              "reader_producer_cross_wgp": 32027,
+              "reader_producer_same_wgp": 741
+            },
+            "reader_cover_dwords": 2048,
+            "seconds": 1.2517021019999999,
+            "stale_trials": 0,
+            "trials": 16384,
+            "words": {
+              "checked": 4294967296,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 256,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 2048,
+            "seconds": 1.137888607,
+            "stale_trials": 0,
+            "trials": 16384,
+            "words": {
+              "checked": 4294967296,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 256,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 48,
+              "producer_consumer_cross_wgp": 32087,
+              "producer_consumer_same_wgp": 681,
+              "producer_distinct_wgps_max": 48,
+              "reader_consumer_cross_wgp": 32768,
+              "reader_consumer_same_wgp": 0,
+              "reader_distinct_wgps_max": 48,
+              "reader_producer_cross_wgp": 32144,
+              "reader_producer_same_wgp": 624
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 10.556397759,
+            "stale_trials": 0,
+            "trials": 16384,
+            "words": {
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 256,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 10.707653287,
+            "stale_trials": 0,
+            "trials": 16384,
+            "words": {
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          }
+        ],
+        "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x300 (acquire_inter_node_vmem)",
+        "emits_dwords": [
+          "c0004600",
+          "00000407",
+          "c0065800",
+          "00000000",
+          "ffffffff",
+          "00ffffff",
+          "00000000",
+          "00000000",
+          "0000000a",
+          "00000300"
+        ],
+        "rung": "wait_vmem",
+        "seconds": 64.547980849,
+        "stale": true,
+        "stale_trials": 147456,
+        "trials": 245760,
+        "words": {
+          "checked": 360777252864,
+          "first_writer": 0,
+          "future": 0,
+          "old": 75431404512,
+          "other": 0
+        }
+      }
+    ],
+    "weakest_safe_rung": null
+  },
+  "schema": "railgun.g4.receipt.v1",
+  "trials_per_rung_target": 1048576,
+  "workgroups": 128
+}

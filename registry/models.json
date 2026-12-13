@@ -735,6 +735,51 @@
       "dflash": {
         "file": "qwen38-27b-dflash-mq3.hfq"
       },
+      "dflash_min_vram_gb": 18,
+      "mtp": {
+        "file": "qwen3.8-27b.mtp",
+        "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
+        "size_bytes": 225716224
+      },
+      "vision": {
+        "file": "qwen3.8-27b-vision.hfq",
+        "sha256": "269457cb42adc9d2fd20b33d2911e1b3015a30ef2033927f500c7fbe508753c9",
+        "size_bytes": 927611840
+      }
+    },
+    "qwen3.8:27b-mq3-xts": {
+      "repo": "hipfire-models/qwen3.8-27b",
+      "file": "qwen3.8-27b.mq3-xts",
+      "size_gb": 11.78,
+      "size_bytes": 11784440832,
+      "sha256": "68d5e6b98570201d21b53674d1b4d791f330fbdccc7bb89393dacf38363bbfe7",
+      "min_vram_gb": 13,
+      "default_kv_mode": "q8",
+      "desc": "Qwen3.8 27B MQ3V2 XT, symmetric (qt49 `mq3v2.symmetric`, zero = -4 x scale): a new tier beside qwen3.8:27b-mq3-xt, same 11.78 GB size (6.8 MB larger). Runs the int4-activation (W3A4) prefill on gfx1201 and gfx1100; gfx1151 keeps the F16 route. Teacher KLD vs the BF16 source (24 chunks, `eval_hipfire --scoring-mode prefill`): gfx1100 A4 (q8/q8 KV) WT2 0.1745 / code24 0.1132; gfx1100 F16 route (`HIPFIRE_MQ3V25_A4=0`) WT2 0.1514 / code24 0.1000; gfx1201 A4 (`--kv-mode fp8 --kv-v q8`) WT2 0.1767 / code24 0.1225. Versus qwen3.8:27b-mq3-xt (WT2 0.2483 / code24 0.1927 on F16) the paired KLD is about -0.07 on both corpora. R9700 (gfx1201) speed vs qwen3.8:27b-mq3-xt: pp4096 5.8x (3550 vs 610.5 tok/s), decode +2.6% (47.2 vs 46.0 tok/s). 7900 XTX (gfx1100) vs qwen3.8:27b-mq3-xt: pp4096 4.13x (2109 vs 511 tok/s), pp8192 4.06x, but decode -8.6% (52.6 vs 57.5 tok/s); prompts under 128 tokens prefill about 5-7% slower than this file's F16 route (the A4 GEMMs engage from 128 rows). Strix Halo (gfx1151, F16 route for both files): prefill equal (257 tok/s at pp4096), decode +0.7% (18.8 vs 18.6 tok/s).",
+      "recommended_settings": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0,
+        "reasoning_effort": "medium"
+      },
+      "sampling_profiles": {
+        "general": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0,
+          "reasoning_effort": "medium"
+        }
+      },
+      "dflash": {
+        "file": "qwen38-27b-dflash-mq3.hfq"
+      },
+      "dflash_min_vram_gb": 18,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
@@ -776,6 +821,7 @@
       "dflash": {
         "file": "qwen38-27b-dflash-mq3.hfq"
       },
+      "dflash_min_vram_gb": 18,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
@@ -817,6 +863,7 @@
       "dflash": {
         "file": "qwen38-27b-dflash-mq3.hfq"
       },
+      "dflash_min_vram_gb": 18,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
@@ -877,7 +924,7 @@
       "sha256": "3e38ccbae3776470eb5a89344d300e9279d6b9ab6c31fd40ca1758c4f7c6f8ae",
       "min_vram_gb": 16,
       "default_kv_mode": "q8",
-      "desc": "Qwen3.8 27B MQ4V2 XT, symmetric (H2: per-group AWQ alpha + three GPTQ scale-refit rounds). Runs the int4-activation (A4) prefill on gfx1201/gfx1100/gfx1151. gfx1201 KLD (24 chunks, fp8 KV) A4 WT2 0.0696 / code24 0.0521; native-fp8 WT2 0.0419 / code24 0.0299. Canonical dense fixture (AGENTS.md §5).",
+      "desc": "Qwen3.8 27B MQ4V2 XT, symmetric, the default 27B (`qwen3.8`, `qwen3.8:27b`). Runs the int4-activation (A4) prefill on gfx1201/gfx1100/gfx1151: pp8192 prefill 1.39-1.54x faster than the asymmetric qwen3.8:27b-mq4, decode 4.8% faster (41.2 vs 39.3 tok/s), 0.67 GB smaller. Paired KLD on the same A4 route, fp8/q8 KV, 24 chunks (gfx1201): WT2 0.0702 vs 0.0716, code24 0.0544 vs 0.0514, +0.0008 on average. (H2: per-group AWQ alpha + three GPTQ scale-refit rounds). Runs the int4-activation (A4) prefill on gfx1201/gfx1100/gfx1151. gfx1201 KLD (24 chunks, fp8 KV) A4 WT2 0.0696 / code24 0.0521; native-fp8 WT2 0.0419 / code24 0.0299. Canonical dense fixture (AGENTS.md §5).",
       "recommended_settings": {
         "temperature": 1.0,
         "top_p": 0.95,
@@ -912,13 +959,13 @@
         "size_bytes": 927611840
       }
     },
-    "qwen3.8:27b": {
+    "qwen3.8:27b-mq4": {
       "repo": "hipfire-models/qwen3.8-27b",
       "file": "qwen3.8-27b.mq4",
       "size_gb": 15.66,
       "min_vram_gb": 17,
       "default_kv_mode": "q8",
-      "desc": "Qwen3.8 27B MQ4V2 base tier (default). Teacher KLD WT2 0.039 / v6sel 0.545. Quality trunk; native 262K context, medium default thinking effort (xhigh selectable). Pair with qwen3.8:27b-draft (MQ4); same-bit draft alternatives available.",
+      "desc": "Qwen3.8 27B MQ4V2 base tier, asymmetric (the default until 0.5.0; now explicit via qwen3.8:27b-mq4, and `qwen3.8` installs qwen3.8:27b-mq4-xts). On the gfx1201 A4 route it is the same quality as the default xts file within noise (WT2 KLD 0.0716 / code24 0.0514) but decodes 4.8% slower, prefills 1.4-1.5x slower and is 0.67 GB larger. Teacher KLD WT2 0.039 / v6sel 0.545. Quality trunk; native 262K context, medium default thinking effort (xhigh selectable). Pair with qwen3.8:27b-draft (MQ4); same-bit draft alternatives available.",
       "recommended_settings": {
         "temperature": 1.0,
         "top_p": 0.95,
@@ -1567,6 +1614,37 @@
       "min_vram_gb": 16,
       "desc": "Qwopus3.5 v3, 27B MQ4"
     },
+    "daisyrose:27b": {
+      "repo": "hipfire-models/daisyrose-27b",
+      "file": "daisyrose-27b.mq4",
+      "size_gb": 15.66,
+      "min_vram_gb": 17,
+      "default_kv_mode": "q8",
+      "desc": "RadixArk DaisyRose 27B (Qwen3.8-27B RL post-train for long-horizon agent tasks), MQ4V2 base tier, not AWQ-calibrated. Native 262K context, xhigh default thinking effort. MTP sidecar: ~60 vs 34 tok/s on R9700.",
+      "recommended_settings": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0,
+        "reasoning_effort": "xhigh"
+      },
+      "sampling_profiles": {
+        "general": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0,
+          "reasoning_effort": "xhigh"
+        }
+      },
+      "mtp": {
+        "file": "daisyrose-27b.mtp"
+      }
+    },
     "qwopus:9b-mq6": {
       "repo": "hipfire-models/qwopus-9b",
       "file": "qwopus-9b.mq6",
@@ -1620,6 +1698,14 @@
       "desc": "LFM2.5 1.2B Thinking dense (MQ4, reasoning)",
       "quant_recipe": "v3-awq-f1"
     },
+    "lfm3:1.7b": {
+      "repo": "",
+      "file": "lfm3-1.7b.q8.hfq",
+      "size_gb": 1.9,
+      "min_vram_gb": 5.0,
+      "desc": "LiquidAI LFM3-1.7B hybrid conv/full-attn/sliding-attn text model (arch_id=26). Q8 HFQ; local-only until the quant is published. Routing-ready — product admission is owned by admissions.yml, not the registry.",
+      "quant_recipe": "q8"
+    },
     "raon-1-mini-preview": {
       "repo": "hipfire-models/raon-1-mini-preview",
       "file": "raon-1-mini-preview.mq4-xts",
@@ -1643,8 +1729,7 @@
       "file": "raon-1-mini-preview-dflash2.mq4",
       "size_gb": 0.75,
       "min_vram_gb": 20.0,
-      "desc": "KRAFTON Raon-1-mini-preview-dflash2 DFlash2 draft, MQ4V2 with F16 fc, for raon-1-mini-preview; the paired auto draft (opt out with speculation.dflash=off)."
-    },
+      "desc": "KRAFTON Raon-1-mini-preview-dflash2 DFlash2 draft, MQ4V2 with F16 fc, for raon-1-mini-preview; the paired auto draft (opt out with speculation.dflash=off)."    },
     "qwen3.5:2b-mq3": {
       "repo": "hipfire-models/qwen3.5-2b",
       "file": "qwen3.5-2b.mq3",
@@ -2001,9 +2086,34 @@
       },
       "sha256": "8fa2093744a69d67b553875bcc1695fd039665938bcddaa29072005639fc2a4e",
       "size_bytes": 822227584
+    },
+    "inkling2:mini-mq4-xts": {
+      "repo": "hipfire-models/inkling2-mini",
+      "file": "inkling2-mini.mq4-xts",
+      "size_gb": 14.44,
+      "min_vram_gb": 16,
+      "desc": "Inkling-2-Mini (`thinkingmachines/Inkling-2-Mini`, arch 24), MQ4V2 XT, symmetric (qt44; H2 per-expert Hessian GPTQ + AWQ, F16 routers); the default Inkling tier (`inkling2`, `inkling2:mini`). Paired KLD against the source NVFP4/MXFP8 teacher, 24x2048 chunks (gfx1201): WT2 0.0202 vs 0.0328, code24 0.0144 vs 0.0229 for the RTN `inkling2:mini-mq4` (-38% / -37%, every chunk lower). R9700 vs the RTN: decode +6.6% at 128 / +2.8% at 2K context, prefill +3.1%. Text-only; single-stream. Speculation: `auto` arms the paired DFlash 2 draft `inkling2-mini-dflash2.hfq` (Inco's `incoai/Inkling-2-Mini-DFlash2`, bound to this trunk by `inkling2-mini-dflash2.manifest.json`) on gfx1201, gfx1100 and gfx1151 (greedy output identical to `--spec off`; 1.21-1.40x plain decode over a 64-prompt mix); `speculation.dflash = off` opts out, other GPUs keep AR. `--spec mtp` / `--spec dspark` attach the paired DSpark head `inkling2-mini-dspark.hfq` instead (exact for greedy, slower than AR). The sidecars pair with this trunk only and are never standalone trunks. Minimum build: beta 04d8ecc6a5 (the mq4-xts loader).",
+      "dspark": {
+        "file": "inkling2-mini-dspark.hfq"
+      },
+      "dflash": {
+        "file": "inkling2-mini-dflash2.hfq"
+      },
+      "recommended_settings": {
+        "temperature": 1.0
+      }
+    },
+    "inkling2:mini-draft": {
+      "repo": "hipfire-models/inkling2-mini",
+      "file": "inkling2-mini-dflash2.hfq",
+      "size_gb": 0.99,
+      "min_vram_gb": 16,
+      "desc": "Inco's Inkling-2-Mini DFlash 2 draft (`incoai/Inkling-2-Mini-DFlash2`, Apache-2.0, converted to HFQ) for inkling2:mini-mq4-xts; the paired auto draft (opt out with speculation.dflash=off). Its identity manifest `inkling2-mini-dflash2.manifest.json` is pulled beside it."
     }
   },
   "aliases": {
+    "inkling2": "inkling2:mini-mq4-xts",
+    "inkling2:mini": "inkling2:mini-mq4-xts",
     "bonsai": "bonsai:27b-tq2",
     "ornith": "ornith-1.5:35b-a3b",
     "ornith-1.5": "ornith-1.5:35b-a3b",
@@ -2018,15 +2128,15 @@
     "qwen3.6": "qwen3.6:35b-a3b",
     "qwen3.6:a3b": "qwen3.6:35b-a3b",
     "qwen3.6:35b-a3b-mq4p": "qwen3.6:35b-a3b",
-    "qwen3.8": "qwen3.8:27b",
-    "qwen3.8:latest": "qwen3.8:27b",
+    "qwen3.8": "qwen3.8:27b-mq4-xts",
+    "qwen3.8:latest": "qwen3.8:27b-mq4-xts",
+    "qwen3.8:27b": "qwen3.8:27b-mq4-xts",
     "qwen3.8:flash": "qwen3.8:flash-next",
     "qwen3.8:flash-next-mq4": "qwen3.8:flash-next",
     "qwen3.8:flash-next-gptq3": "qwen3.8:flash-next",
     "qwen3.8:flash-next-mq4-xts": "qwen3.8:flash-next",
     "qwen3.8:fast": "qwen3.8:27b-mq4-xt",
     "qwen3.8:27b-fast": "qwen3.8:27b-mq4-xt",
-    "qwen3.8:27b-mq4": "qwen3.8:27b",
     "qwen3.8:27b-draft": "qwen3.8:27b-draft-mq4",
     "qwen3.8:draft": "qwen3.8:27b-draft-mq4",
     "qwen3": "qwen3:8b",
@@ -2077,6 +2187,8 @@
     "qwopus:9b-mq4": "qwopus:9b",
     "qwopus:4b-mq4": "qwopus:4b",
     "qwopus:27b-mq4": "qwopus:27b",
+    "daisyrose": "daisyrose:27b",
+    "daisyrose:27b-mq4": "daisyrose:27b",
     "qwen3.5-9b:draft": "qwen3.5:9b-draft",
     "qwen3.5-27b:draft": "qwen3.5:27b-draft",
     "qwen3.5:9b:draft": "qwen3.5:9b-draft",

@@ -438,19 +438,6 @@ fn core_hipcc_flags(arch: &str) -> Vec<String> {
     ]
 }
 
-/// `HIPFIRE_GDN_PERSISTENT_STAGED` (developer, default on; exact `0` is the kill
-/// switch): on gfx12, `gated_delta_step_persistent256_body` (the GDN verify
-/// capture, its rollback and the capture lanes) stages a few-row block's q/k
-/// squares with the whole block and keeps the per-row Q8 boundary in F32
-/// (`kernels/src/tensor_ops.hip`, bit-identical). `0` compiles the `tensor_ops`
-/// and `gdn_lanes` modules with [`GDN_PERSISTENT_SERIAL_DEFINE`], which restores
-/// the previous body exactly (its own cache key).
-const GDN_PERSISTENT_STAGED_ENV: &str = "HIPFIRE_GDN_PERSISTENT_STAGED";
-const GDN_PERSISTENT_SERIAL_DEFINE: &str = "-DHIPFIRE_GDN_PERSISTENT_SERIAL=1";
-
-static GDN_PERSISTENT_SERIAL: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| !hipfire_config::developer_bool(GDN_PERSISTENT_STAGED_ENV, true));
-
 /// Compiles HIP kernel sources to code objects, with caching.
 ///
 /// Two-directory contract:
@@ -543,9 +530,9 @@ fn probe_device_compiler() -> DeviceCompilerProbe {
     // of PATH, which silently defeated PATH-shadowing and made
     // "pin these exact code objects" quietly recompile instead. Verified:
     // a pinned cross-machine run reported 0 recompiles while actually
-    // executing locally-built blobs.
-    let disabled = hipfire_config::developer_var_os("HIPFIRE_NO_DEVICE_COMPILER")
-        .is_some_and(|v| v != "0" && !v.is_empty());
+    // executing locally-built blobs. The probe runs before and without a
+    // `Gpu`, so it reads the resolved process config through `FeatureFlags`.
+    let disabled = crate::feature_flags::FeatureFlags::no_device_compiler_from_active_config();
 
     let hipcc_out = if disabled || resolved_hipcc.is_none() {
         None
@@ -725,7 +712,7 @@ impl KernelCompiler {
         name: &str,
         gfx1151_cumode_modules: &HashSet<String>,
     ) -> Vec<String> {
-        let mut flags = if matches!(arch, "gfx1100" | "gfx1151" | "gfx1201")
+        if matches!(arch, "gfx1100" | "gfx1151" | "gfx1201")
             && matches!(
                 name,
                 "gdn_chunk_prep"
@@ -740,7 +727,8 @@ impl KernelCompiler {
                     | "gdn_chunk_scan_gfx1151"
                     | "gdn_chunk_prep_gfx11"
                     | "gdn_chunk_kkt_solve_gfx1100"
-            ) {
+            )
+        {
             let mut flags = vec!["-ffp-contract=off".to_owned()];
             if arch == "gfx1201" && name.starts_with("gdn_chunk_scan") {
                 flags.push("-mcumode".to_owned());
@@ -750,16 +738,7 @@ impl KernelCompiler {
             vec!["-mcumode".to_owned()]
         } else {
             Vec::new()
-        };
-        // The modules whose launched GDN kernels instantiate
-        // `gated_delta_step_persistent256_body` (capture, rollback, capture lanes).
-        if arch.starts_with("gfx12")
-            && matches!(name, "tensor_ops" | "gdn_lanes")
-            && *GDN_PERSISTENT_SERIAL
-        {
-            flags.push(GDN_PERSISTENT_SERIAL_DEFINE.to_owned());
         }
-        flags
     }
 
     fn module_flags(&self, name: &str) -> Vec<String> {
@@ -1217,9 +1196,56 @@ impl KernelCompiler {
     ) -> Result<PathBuf, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let index = self.pack_index(module, source, symbols.to_vec(), object)?;
+        let sidecar = dir.join(format!("{module}.radiowave.json"));
         let _ = std::fs::remove_file(dir.join(format!("{module}.index.json")));
+        // A sidecar left from an older object must never sit beside the new one.
+        let _ = std::fs::remove_file(&sidecar);
         publish_pair(dir, module, object, &index.packaging_key, true)
             .and_then(|_| publish_index(dir, &index))?;
+        // Ship the Radiowave certification the compile wrote beside the cache
+        // object: packs have no `.hip` source, so the runtime cannot certify
+        // them itself and VMEM-classified acquires would otherwise never fire.
+        // Only a sidecar that certifies these bytes ships (a stale one would be
+        // ignored at load), with the host-specific fields the runtime never
+        // reads zeroed so packs stay byte-reproducible.
+        let certified = object.with_extension("radiowave.json");
+        if let Ok(json) = std::fs::read_to_string(&certified) {
+            let bytes = std::fs::read(object).map_err(|e| format!("{module}: {e}"))?;
+            match CodeObjectCertification::from_json(&bytes, &json) {
+                Err(e) => eprintln!("  {module}: cache radiowave sidecar not shipped: {e}"),
+                Ok(_) => {
+                    let mut manifest: radiowave::CompileManifest = serde_json::from_str(&json)
+                        .map_err(|e| format!("{module}: radiowave sidecar: {e}"))?;
+                    manifest.generated_unix_seconds = 0;
+                    manifest.source = format!("{module}.hip").into();
+                    manifest.output = format!("{module}.hsaco").into();
+                    // Toolchain prefix is host-specific; keep only the binary name and version line.
+                    if let Some(name) = manifest.hipcc.file_name().map(PathBuf::from) {
+                        manifest.hipcc = name;
+                    }
+                    if let Some(first) = manifest.command.first_mut() {
+                        if let Some(name) = Path::new(first.as_str()).file_name() {
+                            *first = name.to_string_lossy().into_owned();
+                        }
+                    }
+                    manifest.hipcc_version = manifest
+                        .hipcc_version
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let encoded =
+                        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+                    let temp = dir.join(format!(".{module}.{}.radiowave.tmp", unique_token()));
+                    std::fs::write(&temp, encoded)
+                        .and_then(|_| std::fs::rename(&temp, &sidecar))
+                        .map_err(|e| {
+                            let _ = std::fs::remove_file(&temp);
+                            format!("{module}: radiowave sidecar: {e}")
+                        })?;
+                }
+            }
+        }
         Ok(dir.join(format!("{module}.hsaco")))
     }
 
@@ -1352,20 +1378,28 @@ impl KernelCompiler {
             return;
         }
         let manifest = artifact.with_extension("radiowave.json");
-        let already_valid = std::fs::read(artifact)
-            .ok()
-            .zip(std::fs::read_to_string(&manifest).ok())
-            .is_some_and(|(code, encoded)| {
-                CodeObjectCertification::from_json(&code, &encoded).is_ok_and(|certification| {
-                    certification.manifest().scheduler_profile == self.scheduler_profile_for(name)
+        let is_valid = || {
+            std::fs::read(artifact)
+                .ok()
+                .zip(std::fs::read_to_string(&manifest).ok())
+                .is_some_and(|(code, encoded)| {
+                    CodeObjectCertification::from_json(&code, &encoded).is_ok_and(|certification| {
+                        certification.manifest().scheduler_profile
+                            == self.scheduler_profile_for(name)
+                    })
                 })
-            });
-        if already_valid {
+        };
+        if is_valid() {
             return;
         }
 
         let source = artifact.with_extension("hip");
         if !source.is_file() {
+            return;
+        }
+        let lock = stem_publish_lock(&manifest);
+        let _certifying = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if is_valid() {
             return;
         }
         if let Err(error) = self.certify_radiowave(name, &source, artifact, &manifest) {
@@ -2832,7 +2866,7 @@ mod tests {
     fn gfx1201_k1_scheduler_is_module_exact_and_cache_keyed() {
         let source = "__global__ void kernel() {}";
         let module = "gemm_mq4g256v2_residual_mmq_iu4_gfx12_v3";
-        let shipping = "gemm_mq4g256v2_residual_mmq_iu4_gfx12_symfold_g12r";
+        let shipping = "gemm_mq4g256v2_residual_mmq_iu4_gfx12_g12r";
         let mut compiler = test_compiler("", "hipcc 7.2");
         compiler.arch = "gfx1201".to_owned();
 
@@ -2893,7 +2927,7 @@ mod tests {
             "#!/bin/sh\necho 'fake hipcc failure' >&2\nexit 1\n".to_string()
         } else {
             format!(
-                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncp \"{}\" \"$out\"\n",
+                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\n[ -n \"$out\" ] || exit 0\ncp \"{}\" \"$out\"\n",
                 blob_path.display()
             )
         };
@@ -3273,7 +3307,7 @@ mod tests {
         write_executable(
             &hipcc,
             &format!(
-                "#!/bin/sh\necho x >> \"{}\"\nsleep 0.3\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf COMPILED > \"$out\"\n",
+                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\n[ -n \"$out\" ] || exit 0\necho x >> \"{}\"\nsleep 0.3\nprintf COMPILED > \"$out\"\n",
                 calls.display()
             ),
         );
@@ -3641,8 +3675,8 @@ mod tests {
             if arch == "gfx1100" {
                 // Keep the sealed inventory unchanged. The later HC x8
                 // export is gfx1201-only and does not alter gfx11 exports; the
-                // q8 hg4 low-LDS twin is a later gfx11 export the sealed object
-                // predates.
+                // q8 hg4 low-LDS twin, the rope table and the BF16-rounding
+                // region copy are later gfx11 exports the sealed object predates.
                 assert_eq!(
                     old.iter()
                         .copied()
@@ -3651,6 +3685,7 @@ mod tests {
                         .iter()
                         .copied()
                         .chain([
+                            "copy_regions_bf16_f32",
                             "indexed_attention_attention_q8_batched_hg4_lite",
                             "indexed_attention_rope_table_f32",
                         ])
@@ -3848,6 +3883,63 @@ mod tests {
         assert_eq!(verified.modules, 2);
         assert_eq!(verified.toolchain_id, "hipcc 7.2");
         assert_eq!(verified.code_object_version, 6);
+        assert_eq!(verified.radiowave_certified, 0);
+        // A shipped sidecar that does not certify the object is a broken pack.
+        let sidecar = pack.join("alpha.radiowave.json");
+        std::fs::write(&sidecar, "{}").unwrap();
+        assert!(verify(None).unwrap_err().contains("alpha.radiowave.json"));
+        std::fs::remove_file(&sidecar).unwrap();
+        // A cache sidecar that certifies the object ships, normalized so packs
+        // stay byte-reproducible.
+        let cached = root.join("alpha.cache.hsaco");
+        std::fs::copy(pack.join("alpha.hsaco"), &cached).unwrap();
+        let digest = sha2::Sha256::digest(std::fs::read(&cached).unwrap());
+        let manifest = radiowave::CompileManifest {
+            schema_version: 5,
+            compiler: "radiowave".to_owned(),
+            generated_unix_seconds: 1_795_000_000,
+            source: "/tmp/build-xyz/alpha.0123.hip".into(),
+            output: "/tmp/build-xyz/alpha.0123.hsaco".into(),
+            arch: "gfx1201".to_owned(),
+            wavefront: radiowave::Wavefront::Wave32,
+            scheduler_profile: SchedulerProfile::Default,
+            hipcc: "hipcc".into(),
+            hipcc_version: "test".to_owned(),
+            command: Vec::new(),
+            source_sha256: "source".to_owned(),
+            support_header_sha256: "header".to_owned(),
+            peacemaker: None,
+            output_sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
+            inspection: Some(radiowave::CodeObjectInspection {
+                bundle_target: "hipv4-amdgcn-amd-amdhsa--gfx1201".to_owned(),
+                identity: None,
+                kernels: vec![radiowave::KernelReport {
+                    name: "alpha_f32".to_owned(),
+                    ..Default::default()
+                }],
+            }),
+        };
+        std::fs::write(
+            cached.with_extension("radiowave.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        producer
+            .publish_package(
+                "alpha",
+                entries[0].source(),
+                &["alpha_f32".to_owned()],
+                &cached,
+                &pack,
+            )
+            .unwrap();
+        assert_eq!(verify(None).unwrap().radiowave_certified, 1);
+        let shipped: radiowave::CompileManifest =
+            serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(shipped.generated_unix_seconds, 0);
+        assert_eq!(shipped.output, Path::new("alpha.hsaco"));
+        assert_eq!(shipped.source, Path::new("alpha.hip"));
+        std::fs::remove_file(&sidecar).unwrap();
         assert!(verify(Some("hipcc 7.2")).is_ok());
         // A different local compiler would reject every object at load time.
         assert!(verify(Some("hipcc 9.9"))

@@ -33,8 +33,11 @@
 //! has children is pinned, so eviction only ever removes leaves.
 //!
 //! Besides the pool, the cache keeps fixed-only *resident* snapshots backed by
-//! the live row streams: the deepest regular boundary and an optional lineage
-//! split before the prompt's final message end. A tail restore preserves the
+//! the live row streams: the deepest regular boundary, an optional lineage
+//! split before the prompt's final message end, and the prompt end
+//! ([`SessionCache::at_prompt_end`]: the fixed state plus the last row's
+//! logits and the speculator's seed, so an exact retry of the prompt skips
+//! its whole prefill). A tail restore preserves the
 //! earlier resident's rows. Pool captures of a turn that descends from a
 //! lineage split (or from a session-exact snapshot) stay enabled but are keyed
 //! under `session_exact_domain`, so a cold-exact lookup never aliases them;
@@ -42,12 +45,13 @@
 //! Other restores or resets invalidate residents whose rows are rewritten
 //! (external owners report resets through [`SessionCache::live_state_reset`]).
 //!
-//! A short side request that diverges early from a long committed live
-//! conversation would overwrite its rows. [`SessionDriver`] then *parks* the
-//! conversation first: the fixed parts and only the leading rows the side
-//! request can write ([`SessionState::side_request_rows`]) are copied aside,
-//! together with the residents, and a later request that extends the whole
-//! parked history restores them byte-exact and continues in place.
+//! A side request that diverges early from the committed live conversation
+//! would overwrite its rows. [`SessionDriver`] then *parks* the conversation
+//! first: the fixed parts and only the leading rows the side request can
+//! write ([`SessionState::side_request_rows`]; the whole history when it is
+//! no longer than that) are copied aside, together with the residents, and a
+//! later request that extends the whole parked history restores them
+//! byte-exact and continues in place.
 //!
 //! An optional disk tier ([`SessionCache::with_disk`]) keeps snapshots the
 //! device tier evicts (and every published snapshot at [`SessionCache::clear`])
@@ -78,7 +82,9 @@ use hip_bridge::{DeviceBuffer, HostAllocOwner};
 use rdna_compute::tensor_ops::{copy_regions, CopyRegion};
 use rdna_compute::Gpu;
 
-use crate::checkpoint_pool::{prefix_fingerprint, CheckpointBlob, CheckpointPool};
+use crate::checkpoint_pool::{
+    prefix_fingerprint, prefix_fingerprints, CheckpointBlob, CheckpointPool,
+};
 use crate::serve_contract::{CacheDomain, CheckpointId};
 
 mod disk;
@@ -149,6 +155,22 @@ pub trait SessionState {
     /// prompt materializes state: chunk multiples, and whatever token-
     /// dependent split points (message ends) the architecture adds.
     fn snapshot_boundaries(&self, prompt: &[u32], after: usize, up_to: usize) -> Vec<usize>;
+    /// For an eligible prompt, capture the prefix through its last marker
+    /// after prefill, without a separate forward at the cut. The rows must
+    /// match a cold prefill of any other prompt that opts into this mode.
+    fn deferred_prefill_marker(&self, _route: SessionRoute, _prompt_len: usize) -> Option<u32> {
+        None
+    }
+
+    /// The prefix of a completed prefill, without any decode state.
+    fn deferred_prefill_parts(
+        &mut self,
+        route: SessionRoute,
+        position: usize,
+        _end: usize,
+    ) -> Result<SnapshotParts<'_>, String> {
+        self.snapshot_parts(route, position)
+    }
     /// One additional split before `up_to`, reusable only by this live row
     /// lineage, never by the shared snapshot pool.
     fn lineage_boundary(&self, _prompt: &[u32], _after: usize, _up_to: usize) -> Option<usize> {
@@ -161,6 +183,21 @@ pub trait SessionState {
         route: SessionRoute,
         position: usize,
     ) -> Result<SnapshotParts<'_>, String>;
+    /// [`Self::snapshot_parts`] at the end of the prompt just prefilled
+    /// (`position == prompt.len()`), extended by what the first decode step
+    /// reads from that prefill (the last row's logits and the speculator's
+    /// seed), for [`SessionCache::at_prompt_end`]. The metadata names the
+    /// extra parts, so [`Self::restore_parts`] and [`Self::finish_restore`]
+    /// restore them with the state and leave the first decode step exactly
+    /// where the prefill left it. `None`: `route` keeps nothing at the prompt
+    /// end (a retry then prefills the last row again).
+    fn prompt_end_parts(
+        &mut self,
+        _route: SessionRoute,
+        _position: usize,
+    ) -> Option<Result<SnapshotParts<'_>, String>> {
+        None
+    }
     /// Make the live state ready to receive the snapshot described by `meta`
     /// (map capacity, bump epochs) and return its destination layout, in
     /// capture order with the snapshot's row counts.
@@ -461,6 +498,43 @@ struct Resident {
     cold_exact: bool,
 }
 
+/// A resident snapshot taken out of the cache with the state whose rows back
+/// it ([`SessionDriver::take_mark`]).
+struct LiveMark {
+    resident: Resident,
+    route: SessionRoute,
+}
+
+impl LiveMark {
+    /// Tokens the marked state holds.
+    fn position(&self) -> usize {
+        self.resident.key.1 as usize
+    }
+}
+
+/// The tokens resident `r` holds when it backs a prefix of `prompt`, else 0.
+fn mark_backs(r: &Option<Resident>, prompt: &[u32]) -> usize {
+    r.as_ref().map_or(0, |r| {
+        let p = r.key.1 as usize;
+        if p <= prompt.len() && r.key.2 == prefix_fingerprint(&prompt[..p]) {
+            p
+        } else {
+            0
+        }
+    })
+}
+
+/// Which resident a capture fills.
+#[derive(Clone, Copy)]
+enum ResidentSlot {
+    /// The deepest regular boundary (or a live turn's start).
+    Boundary,
+    /// A lineage split.
+    Tail,
+    /// The prompt end, with what the first decode step reads.
+    End,
+}
+
 /// `domain` narrowed to snapshots whose state descends from a lineage split
 /// or a decode continuation: never the key of a cold-exact snapshot.
 fn session_exact_domain(domain: &CacheDomain) -> CacheDomain {
@@ -478,9 +552,14 @@ fn capture_domain(domain: &CacheDomain, cold_exact: bool) -> CacheDomain {
     }
 }
 
-/// Largest `through` (prompt plus every row decode may write) of a side
-/// request the cache parks the live conversation for.
-const SIDE_PARK_MAX_THROUGH: usize = 8192;
+/// Most rows of each stream a park copies: the rows the parked history and a
+/// side request both occupy, `min(main_len, through)` (`through`: prompt plus
+/// every row decode may write).
+const SIDE_PARK_ROW_LIMIT: usize = 8192;
+/// `HIPFIRE_SESSION_PARK_SHORT` (developer, default on): `0` parks only a
+/// history longer than the side request's `through`, itself at most
+/// [`SIDE_PARK_ROW_LIMIT`] (the rule before 0.5.0).
+const SESSION_PARK_SHORT_ENV: &str = "HIPFIRE_SESSION_PARK_SHORT";
 /// Longest common prefix a side request may share with the parked history.
 const SIDE_PARK_EARLY_LCP: usize = 1024;
 
@@ -744,6 +823,12 @@ pub struct SessionCache {
     /// Fixed state before the prompt's last message-end token.
     tail: Option<Resident>,
     tail_pending: Option<Resident>,
+    /// Fixed state at the end of a prompt plus what the first decode step
+    /// reads from its prefill ([`SessionState::prompt_end_parts`]): an exact
+    /// retry of that prompt restores it and prefills nothing.
+    end: Option<Resident>,
+    /// This turn's prompt-end capture, published as `end` by `commit`.
+    end_pending: Option<Resident>,
     /// Track split lineage even when the memory guard skips its resident.
     live_cold_exact: bool,
     /// Displaced resident buffers; freed at the next `begin`/`clear`.
@@ -1457,6 +1542,8 @@ impl SessionCache {
             resident_pending: None,
             tail: None,
             tail_pending: None,
+            end: None,
+            end_pending: None,
             live_cold_exact: true,
             release_bufs: Vec::new(),
             disk: None,
@@ -1539,18 +1626,41 @@ impl SessionCache {
         snapshot.is_some_and(|snapshot| state.snapshot_restorable(route, &snapshot.meta))
     }
 
-    /// Longest cached prefix of `prompt` (always shorter than the prompt, so
-    /// prefill computes at least the last token); 0 on a miss. A stored
+    /// Longest cached prefix of `prompt`; 0 on a miss. It is shorter than the
+    /// prompt, so prefill computes at least the last token, unless the prompt
+    /// end resident holds this very prompt ([`Self::at_prompt_end`]): then it
+    /// is the whole prompt and nothing is prefilled. A stored
     /// snapshot the state refuses to restore is skipped like a miss, so the
     /// plan falls back to the deepest restorable boundary below it (or 0).
     pub fn plan(&self, state: &dyn SessionState, prompt: &[u32], route: SessionRoute) -> usize {
+        self.plan_capped(state, prompt, route, prompt.len())
+    }
+
+    fn plan_capped(
+        &self,
+        state: &dyn SessionState,
+        prompt: &[u32],
+        route: SessionRoute,
+        cap: usize,
+    ) -> usize {
         let Some(scope) = state.snapshot_scope(route) else {
             return 0;
         };
+        let marker = state.deferred_prefill_marker(route, prompt.len());
+        let prompt = &prompt[..prompt.len().min(cap.saturating_add(1))];
         if prompt.len() < 2 {
             return 0;
         }
-        let domain = self.domain.scoped(&scope);
+        let domain = self.prefill_domain(&scope, marker.is_some());
+        if self.end.as_ref().is_some_and(|end| {
+            let (d, p, fp) = &end.key;
+            *d == domain
+                && *p == prompt.len() as u64
+                && *fp == prefix_fingerprint(prompt)
+                && state.snapshot_restorable(route, &end.meta)
+        }) {
+            return prompt.len();
+        }
         let resident = [self.resident.as_ref(), self.tail.as_ref()]
             .into_iter()
             .flatten()
@@ -1566,18 +1676,29 @@ impl SessionCache {
             .max()
             .unwrap_or(0);
         // Only a strictly deeper pool snapshot beats the resident one (no row
-        // copy, see `begin`); each probe hashes its whole prefix.
+        // copy, see `begin`). A snapshot of an earlier, shorter prompt sits
+        // at a boundary of that prompt, which need not be a boundary of this
+        // one (Gemma 4 grid end), so probe every p that is a boundary of the
+        // prompt cut at p. One hash pass covers every probe.
         let exact = session_exact_domain(&domain);
-        let planned = state
-            .snapshot_boundaries(prompt, resident, prompt.len() - 1)
-            .into_iter()
+        let probes: Vec<usize> = (resident + 1..prompt.len())
+            .filter(|&p| {
+                if let Some(marker) = marker {
+                    prompt[p - 1] == marker
+                } else {
+                    state.snapshot_boundaries(&prompt[..p], p - 1, p).last() == Some(&p)
+                }
+            })
+            .collect();
+        let planned = probes
+            .iter()
+            .zip(prefix_fingerprints(prompt, &probes))
             .rev()
-            .find(|&p| {
-                let fp = prefix_fingerprint(&prompt[..p]);
+            .find(|&(&p, fp)| {
                 self.usable(state, route, &domain, p as u64, fp)
                     || self.usable(state, route, &exact, p as u64, fp)
             })
-            .unwrap_or(resident);
+            .map_or(resident, |(&p, _)| p);
         if planned > 0
             && hipfire_config::developer_bool("HIPFIRE_QWEN_CACHE_TRACE", false)
             && self.tail.as_ref().is_some_and(|tail| {
@@ -1589,6 +1710,14 @@ impl SessionCache {
             eprintln!("  session cache: using tail resident at {planned}");
         }
         planned
+    }
+
+    fn prefill_domain(&self, scope: &str, deferred: bool) -> CacheDomain {
+        if deferred {
+            self.domain.scoped(&format!("{scope}/deferred-prefill"))
+        } else {
+            self.domain.scoped(scope)
+        }
     }
 
     /// A published or pending snapshot.
@@ -1820,6 +1949,8 @@ impl SessionCache {
                     resident(&self.resident_pending),
                     resident(&self.tail),
                     resident(&self.tail_pending),
+                    resident(&self.end),
+                    resident(&self.end_pending),
                 ]),
         )
     }
@@ -2023,6 +2154,9 @@ impl SessionCache {
         if let Some(tail) = self.tail.take() {
             free_store(gpu, tail.buf);
         }
+        if let Some(end) = self.end.take() {
+            free_store(gpu, end.buf);
+        }
     }
 
     /// The live state was reset outside the cache: its rows no longer back
@@ -2037,6 +2171,8 @@ impl SessionCache {
             self.resident_pending.take(),
             self.tail.take(),
             self.tail_pending.take(),
+            self.end.take(),
+            self.end_pending.take(),
         ]
         .into_iter()
         .flatten()
@@ -2072,6 +2208,7 @@ impl SessionCache {
         }
         stores.extend(self.resident_pending.take().map(|resident| resident.buf));
         stores.extend(self.tail_pending.take().map(|tail| tail.buf));
+        stores.extend(self.end_pending.take().map(|end| end.buf));
         self.turn = None;
         stores
     }
@@ -2123,11 +2260,13 @@ impl SessionCache {
         }
     }
 
-    /// Move the live residents into the park (they back its rows).
+    /// Move the live residents into the park (they back its rows). The prompt
+    /// end resident is dropped: the side request rewrites the rows it needs.
     fn stash_residents(&mut self) {
         if let Some(parked) = self.parked.as_mut() {
             parked.resident = self.resident.take();
             parked.tail = self.tail.take();
+            self.release_bufs.extend(self.end.take().map(|end| end.buf));
         }
     }
 
@@ -2155,7 +2294,8 @@ impl SessionCache {
             }
             return self.reset_state(gpu, state);
         };
-        let domain = self.domain.scoped(&scope);
+        let deferred = state.deferred_prefill_marker(route, prompt.len()).is_some();
+        let domain = self.prefill_domain(&scope, deferred);
         let key = (
             domain.clone(),
             reused as u64,
@@ -2163,7 +2303,23 @@ impl SessionCache {
         );
         let mut cold_exact = true;
         let mut tail_hit = false;
-        let restored = if reused > 0
+        // The prompt end resident serves only the exact prompt it ended; any
+        // other start rewrites rows below its end, so it goes.
+        let end_hit = reused == prompt.len()
+            && self
+                .end
+                .as_ref()
+                .is_some_and(|r| r.key == key && state.snapshot_restorable(route, &r.meta));
+        if !end_hit {
+            if let Some(end) = self.end.take() {
+                free_store(gpu, end.buf);
+            }
+        }
+        let restored = if end_hit {
+            let end = self.end.as_ref().unwrap();
+            cold_exact = end.cold_exact;
+            restore_resident(gpu, state, route, end, &mut self.host_restores_total)
+        } else if reused > 0
             && self
                 .tail
                 .as_ref()
@@ -2242,11 +2398,19 @@ impl SessionCache {
     /// Start a prefill that continues the live state in place: the caller
     /// keeps every owner as it is (no reset, no restore) and prefills only the
     /// suffix. Does the bookkeeping head of [`Self::begin`] (frees displaced
-    /// buffers, drops uncommitted snapshots). The resident snapshot stays: a
-    /// continuation only appends rows above it.
+    /// buffers, drops uncommitted snapshots).
+    ///
+    /// The live state at `reused` (the committed end of the conversation's
+    /// previous turn) becomes this turn's pending resident snapshot, published
+    /// at [`Self::commit`]: a request that diverges inside this turn's suffix
+    /// (the same request sent again, an edited last message, the request after
+    /// a cancel) restores it instead of an older snapshot. It copies the fixed
+    /// parts only, at the position the prefill starts from, so the prefill's
+    /// chunk schedule is unchanged. A capture the state or the memory guard
+    /// refuses is skipped (the previous resident stays).
     ///
     /// With `capture == false` it arms no boundary, so
-    /// [`Self::next_boundary`] is `None` and nothing is captured this turn.
+    /// [`Self::next_boundary`] is `None` and nothing else is captured this turn.
     ///
     /// A live-continued turn's state descends from decode, never from a cold
     /// canonical prefill, so it is marked session-exact (`live_cold_exact`
@@ -2275,22 +2439,71 @@ impl SessionCache {
         {
             free_store(gpu, self.tail.take().unwrap().buf);
         }
-        if !capture {
-            return;
+        if self
+            .end
+            .as_ref()
+            .is_some_and(|end| reused < end.key.1 as usize)
+        {
+            free_store(gpu, self.end.take().unwrap().buf);
         }
         let Some(scope) = state.snapshot_scope(route) else {
             return;
         };
+        let domain = self.domain.scoped(&scope);
+        if let Err(error) = self.capture_live_start(gpu, state, &domain, route, prompt, reused) {
+            eprintln!("  session cache: skipped {reused}-token live resident snapshot ({error})");
+        }
+        if !capture {
+            return;
+        }
         let (boundaries, lineage) = Self::turn_boundaries(state, prompt, reused, true);
         self.turn = Some(Turn {
             boundaries,
             lineage,
             cold_exact: self.live_cold_exact,
             start: reused,
-            domain: self.domain.scoped(&scope),
+            domain,
             route,
             end: prompt.len(),
         });
+    }
+
+    /// [`Self::begin_live`]'s resident capture of the live state at `reused`.
+    fn capture_live_start(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        domain: &CacheDomain,
+        route: SessionRoute,
+        prompt: &[u32],
+        reused: usize,
+    ) -> Result<(), String> {
+        if reused == 0 || reused > prompt.len() {
+            return Ok(());
+        }
+        let key = (
+            domain.clone(),
+            reused as u64,
+            prefix_fingerprint(&prompt[..reused]),
+        );
+        if self
+            .resident
+            .as_ref()
+            .is_some_and(|resident| resident.key == key)
+        {
+            return Ok(());
+        }
+        let growth = state.growth_reserve_bytes(gpu, prompt.len());
+        let SnapshotParts { meta, layout } = state.snapshot_parts(route, reused)?;
+        self.capture_resident(
+            ResidentSlot::Boundary,
+            gpu,
+            key,
+            &meta,
+            &layout,
+            growth,
+            false,
+        )
     }
 
     fn turn_boundaries(
@@ -2751,6 +2964,21 @@ impl SessionCache {
             turn.cold_exact = false;
             self.live_cold_exact = false;
         }
+        self.capture_boundary(gpu, state, prefix, lineage, false)
+    }
+
+    fn capture_boundary(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        prefix: &[u32],
+        lineage: bool,
+        deferred: bool,
+    ) -> Result<(), String> {
+        let turn = self
+            .turn
+            .as_ref()
+            .ok_or("session cache: no prefill in progress")?;
         let cold_exact = turn.cold_exact;
         let (domain, route, p, end) = (turn.domain.clone(), turn.route, prefix.len(), turn.end);
         let fp = prefix_fingerprint(prefix);
@@ -2763,8 +2991,12 @@ impl SessionCache {
         let ancestors: Vec<Key> = if in_pool {
             Vec::new()
         } else {
-            state
-                .snapshot_boundaries(prefix, 0, p - 1)
+            let boundaries = if deferred {
+                (turn.start > 0).then_some(turn.start).into_iter().collect()
+            } else {
+                state.snapshot_boundaries(prefix, 0, p - 1)
+            };
+            boundaries
                 .into_iter()
                 .rev()
                 .map(|b| {
@@ -2776,9 +3008,17 @@ impl SessionCache {
                 })
                 .collect()
         };
-        let SnapshotParts { meta, layout: live } = state.snapshot_parts(route, p)?;
+        let SnapshotParts { meta, layout: live } = if deferred {
+            state.deferred_prefill_parts(route, p, end)
+        } else {
+            state.snapshot_parts(route, p)
+        }?;
         self.capture_resident(
-            lineage,
+            if lineage {
+                ResidentSlot::Tail
+            } else {
+                ResidentSlot::Boundary
+            },
             gpu,
             (domain.clone(), p as u64, fp),
             &meta,
@@ -2859,6 +3099,46 @@ impl SessionCache {
         Ok(())
     }
 
+    /// Report that every owner of `route` consumed exactly `prompt`, the whole
+    /// prompt just prefilled, before anything reads or changes what its last
+    /// row left (its logits, the speculator's seed). Captures the prompt end
+    /// resident ([`SessionState::prompt_end_parts`]; nothing when the route
+    /// keeps none), published by [`Self::commit`]: an exact retry of `prompt`
+    /// restores it and prefills nothing. It copies fixed parts only, and the
+    /// capture rides the prompt's natural end, so the chunk schedule is
+    /// unchanged. A capture the memory guard refuses is skipped.
+    pub fn at_prompt_end(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        route: SessionRoute,
+        prompt: &[u32],
+    ) -> Result<(), String> {
+        let Some(scope) = state.snapshot_scope(route) else {
+            return Ok(());
+        };
+        let key = (
+            self.domain.scoped(&scope),
+            prompt.len() as u64,
+            prefix_fingerprint(prompt),
+        );
+        let cold_exact = self.live_cold_exact;
+        let growth = state.growth_reserve_bytes(gpu, prompt.len());
+        let Some(parts) = state.prompt_end_parts(route, prompt.len()) else {
+            return Ok(());
+        };
+        let SnapshotParts { meta, layout } = parts?;
+        self.capture_resident(
+            ResidentSlot::End,
+            gpu,
+            key,
+            &meta,
+            &layout,
+            growth,
+            cold_exact,
+        )
+    }
+
     /// Geometry of the delta snapshot of a live state of `fixed_bytes` and
     /// `rows` (`(row_bytes, rows)` per stream): its parent is the deepest of
     /// `ancestors` (deepest first) that is published or pending and whose
@@ -2889,23 +3169,23 @@ impl SessionCache {
         (parent.map(|(key, _)| key), plan)
     }
 
-    /// This turn's pending resident (or, for a lineage split, tail) slot.
-    fn pending_slot(&mut self, lineage: bool) -> &mut Option<Resident> {
-        if lineage {
-            &mut self.tail_pending
-        } else {
-            &mut self.resident_pending
+    /// This turn's pending resident slot of `slot`'s kind.
+    fn pending_slot(&mut self, slot: ResidentSlot) -> &mut Option<Resident> {
+        match slot {
+            ResidentSlot::Boundary => &mut self.resident_pending,
+            ResidentSlot::Tail => &mut self.tail_pending,
+            ResidentSlot::End => &mut self.end_pending,
         }
     }
 
-    /// Copy the fixed parts of `live` (at boundary `key.1`) into this turn's
-    /// resident snapshot (the tail one when `lineage`), reusing its buffer.
+    /// Copy the fixed parts of `live` (at position `key.1`) into this turn's
+    /// pending resident snapshot of `slot`'s kind, reusing its buffer.
     /// A capture refused (memory guard, or under the pressure policy neither
-    /// tier can hold it) is skipped and leaves the previous boundary's.
+    /// tier can hold it) is skipped and leaves the previous one.
     #[allow(clippy::too_many_arguments)]
     fn capture_resident(
         &mut self,
-        lineage: bool,
+        slot: ResidentSlot,
         gpu: &mut Gpu,
         key: Key,
         meta: &[u8],
@@ -2924,7 +3204,7 @@ impl SessionCache {
         let fixed_offsets: Vec<usize> = live.fixed.iter().map(|part| part.offset).collect();
         self.ensure_granule(gpu);
         let owned = self.owned();
-        let previous_size = self.pending_slot(lineage).as_ref().map(|r| r.buf.size());
+        let previous_size = self.pending_slot(slot).as_ref().map(|r| r.buf.size());
         let floor = self.device_floor();
         let physical = if self.pressure.is_some() {
             self.physical_need(total as u64)
@@ -2955,14 +3235,14 @@ impl SessionCache {
                 return Ok(());
             }
             ResidentPlan::Reuse => {
-                self.pending_slot(lineage)
+                self.pending_slot(slot)
                     .take()
                     .expect("reuse is planned over a pending buffer")
                     .buf
             }
             ResidentPlan::Allocate(tier) if self.pressure.is_none() => {
                 debug_assert_eq!(tier, Tier::Device);
-                if let Some(previous) = self.pending_slot(lineage).take() {
+                if let Some(previous) = self.pending_slot(slot).take() {
                     free_store(gpu, previous.buf);
                 }
                 gpu.bind_thread()
@@ -2979,7 +3259,7 @@ impl SessionCache {
                 }
                 match alloc_store(gpu, tier, total, self.quarantine.as_ref()) {
                     Ok(store) => {
-                        if let Some(previous) = self.pending_slot(lineage).take() {
+                        if let Some(previous) = self.pending_slot(slot).take() {
                             free_store(gpu, previous.buf);
                         }
                         store
@@ -3000,7 +3280,7 @@ impl SessionCache {
         if store.is_host() {
             self.host_captures_total = self.host_captures_total.saturating_add(1);
         }
-        *self.pending_slot(lineage) = Some(Resident {
+        *self.pending_slot(slot) = Some(Resident {
             key,
             buf: store,
             fixed_bytes: live.fixed.iter().map(|part| part.bytes).collect(),
@@ -3013,8 +3293,40 @@ impl SessionCache {
 
     /// Publish this turn's snapshots, parents before children. Uncommitted
     /// snapshots are dropped by the next [`Self::begin`], so a failed turn
-    /// never publishes state.
+    /// never publishes state (a client cancel publishes its prompt captures
+    /// through [`Self::publish_captures`]).
     pub fn commit(&mut self) {
+        self.publish_captures();
+        if let Some(resident) = self.resident_pending.take() {
+            if let Some(displaced) = self.resident.replace(resident) {
+                self.release_bufs.push(displaced.buf);
+            }
+        }
+        if let Some(end) = self.end_pending.take() {
+            if let Some(displaced) = self.end.replace(end) {
+                self.release_bufs.push(displaced.buf);
+            }
+        }
+        if let Some(tail) = self.tail_pending.take() {
+            if let Some(displaced) = self.tail.replace(tail) {
+                self.release_bufs.push(displaced.buf);
+            }
+        } else if self.tail.as_ref().is_some_and(|tail| {
+            self.turn
+                .as_ref()
+                .is_some_and(|turn| turn.start < tail.key.1 as usize)
+        }) {
+            self.release_bufs.push(self.tail.take().unwrap().buf);
+        }
+        self.turn = None;
+    }
+
+    /// Publish this turn's pool snapshots (parents before children) and
+    /// nothing else: each holds its own copy of the state at a prompt
+    /// boundary the prefill completed, so a client cancel after it (during
+    /// the rest of the prefill or during decode) does not invalidate it. The
+    /// pending residents back live rows and are left to the caller.
+    pub fn publish_captures(&mut self) {
         let mut refused = HashSet::new();
         for (key, snapshot) in std::mem::take(&mut self.pending) {
             if snapshot
@@ -3049,23 +3361,6 @@ impl SessionCache {
                 self.retire(snapshot);
             }
         }
-        if let Some(resident) = self.resident_pending.take() {
-            if let Some(displaced) = self.resident.replace(resident) {
-                self.release_bufs.push(displaced.buf);
-            }
-        }
-        if let Some(tail) = self.tail_pending.take() {
-            if let Some(displaced) = self.tail.replace(tail) {
-                self.release_bufs.push(displaced.buf);
-            }
-        } else if self.tail.as_ref().is_some_and(|tail| {
-            self.turn
-                .as_ref()
-                .is_some_and(|turn| turn.start < tail.key.1 as usize)
-        }) {
-            self.release_bufs.push(self.tail.take().unwrap().buf);
-        }
-        self.turn = None;
     }
 
     /// Bytes of every published device snapshot.
@@ -3086,9 +3381,17 @@ impl SessionCache {
                 self.pending
                     .iter()
                     .map(|entry| device_bytes(&entry.1))
-                    .chain([device(&self.resident_pending), device(&self.tail_pending)]),
+                    .chain([
+                        device(&self.resident_pending),
+                        device(&self.tail_pending),
+                        device(&self.end_pending),
+                    ]),
             ),
-            resident_bytes: saturating_total([device(&self.resident), device(&self.tail)]),
+            resident_bytes: saturating_total([
+                device(&self.resident),
+                device(&self.tail),
+                device(&self.end),
+            ]),
             deferred_release_bytes: saturating_total(
                 self.release
                     .iter()
@@ -3109,9 +3412,17 @@ impl SessionCache {
                 self.pending
                     .iter()
                     .map(|entry| host_bytes(&entry.1))
-                    .chain([host(&self.resident_pending), host(&self.tail_pending)]),
+                    .chain([
+                        host(&self.resident_pending),
+                        host(&self.tail_pending),
+                        host(&self.end_pending),
+                    ]),
             ),
-            host_resident_bytes: saturating_total([host(&self.resident), host(&self.tail)]),
+            host_resident_bytes: saturating_total([
+                host(&self.resident),
+                host(&self.tail),
+                host(&self.end),
+            ]),
             host_deferred_release_bytes: saturating_total(
                 self.release
                     .iter()
@@ -3178,6 +3489,8 @@ impl SessionCache {
             self.resident_pending.take(),
             self.tail.take(),
             self.tail_pending.take(),
+            self.end.take(),
+            self.end_pending.take(),
         ]
         .into_iter()
         .flatten()
@@ -3587,9 +3900,20 @@ fn common_prefix(a: &[u32], b: &[u32]) -> usize {
 
 /// Whether the committed live history of `main_len` tokens is parked for a
 /// side request that shares `lcp` tokens with it and writes `through` rows:
-/// short, diverging early, and the parked history longer than the side's rows.
-fn side_park_eligible(main_len: usize, lcp: usize, through: usize) -> bool {
-    through <= SIDE_PARK_MAX_THROUGH && lcp <= SIDE_PARK_EARLY_LCP && main_len > through
+/// it diverges early and the park copies at most [`SIDE_PARK_ROW_LIMIT`] rows
+/// per stream (`min(main_len, through)`; a history no longer than the side's
+/// rows parks whole). `short = false` ([`SESSION_PARK_SHORT_ENV`] `0`) keeps
+/// the old rule: `through` bounded and the history strictly longer than it.
+fn side_park_eligible(main_len: usize, lcp: usize, through: usize, short: bool) -> bool {
+    let rows = if short {
+        main_len.min(through)
+    } else {
+        through
+    };
+    main_len > 0
+        && lcp <= SIDE_PARK_EARLY_LCP
+        && rows <= SIDE_PARK_ROW_LIMIT
+        && (short || main_len > through)
 }
 
 /// Whether an existing park (covering `parked_through` tokens) stays usable
@@ -3620,6 +3944,27 @@ fn plan_with_parked(base: usize, parked: Option<usize>) -> usize {
     }
 }
 
+/// The deepest reuse point of a `len`-token prompt that `resumable` accepts
+/// (e.g. one a speculator's draft context can restart from,
+/// [`crate::spec::Speculator::can_resume_at`]), else 0 (cold). `plan_capped(cap)`
+/// is the model's plan restricted to reuse points `<= cap`
+/// ([`crate::arch_model::ArchModel::session_plan_capped`]); the walk starts at
+/// its top plan and replans below each rejected hit. Host-only. A plan above
+/// its cap is not a reuse point of that prefix, so it plans cold (0); the
+/// walk is strictly decreasing and always ends.
+pub fn plan_resumable(
+    len: usize,
+    plan_capped: impl Fn(usize) -> usize,
+    resumable: impl Fn(usize) -> bool,
+) -> usize {
+    let capped = |cap: usize| Some(plan_capped(cap)).filter(|&p| p <= cap).unwrap_or(0);
+    let mut start = capped(len);
+    while start > 0 && !resumable(start) {
+        start = capped(start - 1);
+    }
+    start
+}
+
 /// The session machinery an architecture's bundle holds: the shared snapshot
 /// cache plus the committed live state of the current conversation.
 pub struct SessionDriver {
@@ -3633,6 +3978,12 @@ pub struct SessionDriver {
     parked: Option<LiveRecord>,
     /// One-shot `through` bound for the next [`Self::begin`].
     write_limit: Option<usize>,
+    /// [`SESSION_PARK_SHORT_ENV`], read once: park a history no longer than
+    /// the side request's rows too ([`side_park_eligible`]).
+    park_short: bool,
+    /// Each engine lane's turn-start mark ([`Self::mark_lane`]): a cancelled
+    /// lane rewinds to it.
+    lane_marks: Vec<(u64, LiveMark)>,
 }
 
 impl SessionDriver {
@@ -3643,6 +3994,8 @@ impl SessionDriver {
             turn: None,
             parked: None,
             write_limit: None,
+            park_short: hipfire_config::developer_bool(SESSION_PARK_SHORT_ENV, true),
+            lane_marks: Vec::new(),
         }
     }
 
@@ -3738,9 +4091,9 @@ impl SessionDriver {
         route: SessionRoute,
         cap: usize,
     ) -> usize {
-        let head = &prompt[..prompt.len().min(cap.saturating_add(1))];
+        let base_snapshot = self.cache.plan_capped(state, prompt, route, cap);
         let base = plan_start(
-            self.cache.plan(state, head, route),
+            base_snapshot,
             self.live_hit(state, prompt, route)
                 .filter(|&live| live <= cap),
         );
@@ -3776,10 +4129,11 @@ impl SessionDriver {
     /// - snapshot: restore the `reused`-token snapshot;
     /// - `reused == 0`: cold start.
     ///
-    /// A request bounded by [`Self::set_request_write_limit`] that is short
-    /// and diverges early from a longer committed live state parks that state
-    /// first (unless the memory guard or the state refuses). Returns whether
-    /// the prefill continues the live state.
+    /// A request bounded by [`Self::set_request_write_limit`] that diverges
+    /// early from the committed live state parks that state first when the
+    /// park copies at most [`SIDE_PARK_ROW_LIMIT`] rows per stream
+    /// ([`side_park_eligible`]), unless the memory guard or the state
+    /// refuses. Returns whether the prefill continues the live state.
     pub fn begin(
         &mut self,
         gpu: &mut Gpu,
@@ -3815,6 +4169,7 @@ impl SessionDriver {
                             record.tokens.len(),
                             common_prefix(prompt, &record.tokens),
                             through,
+                            self.park_short,
                         ) =>
                 {
                     Some((record.tokens.len(), through))
@@ -3934,10 +4289,13 @@ impl SessionDriver {
             && cache.resident_pending.is_none()
             && cache.tail.is_none()
             && cache.tail_pending.is_none()
+            && cache.end.is_none()
+            && cache.end_pending.is_none()
             && cache.turn.is_none()
             && cache.disk.is_none()
             && self.live.is_none()
-            && self.turn.is_none();
+            && self.turn.is_none()
+            && self.lane_marks.is_empty();
         if !fresh {
             return Err(
                 "session cache: load epoch can only be bound on a fresh driver".to_string(),
@@ -4006,6 +4364,17 @@ impl SessionDriver {
         self.cache.at_boundary(gpu, state, prefix)
     }
 
+    /// [`SessionCache::at_prompt_end`].
+    pub fn at_prompt_end(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        route: SessionRoute,
+        prompt: &[u32],
+    ) -> Result<(), String> {
+        self.cache.at_prompt_end(gpu, state, route, prompt)
+    }
+
     /// [`Self::at_boundary`] at `position` of the prompt in flight, without
     /// copying its tokens.
     pub fn at_turn_boundary(
@@ -4022,6 +4391,37 @@ impl SessionDriver {
             .get(..position)
             .ok_or("session boundary exceeds the prompt in flight")?;
         self.cache.at_boundary(gpu, state, prefix)
+    }
+
+    /// Capture a prefix from a complete, cold-exact prompt before decode.
+    /// This does not add a stop to the prefill schedule.
+    pub fn capture_deferred_prefill(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+    ) -> Result<(), String> {
+        let (Some((prompt, route)), Some(turn)) = (&self.turn, &self.cache.turn) else {
+            return Ok(());
+        };
+        if !turn.cold_exact {
+            return Ok(());
+        }
+        if let Some(marker) = state.deferred_prefill_marker(*route, prompt.len()) {
+            if let Some(i) = prompt[turn.start..].iter().rposition(|&id| id == marker) {
+                let position = turn.start + i + 1;
+                return self
+                    .cache
+                    .capture_boundary(gpu, state, &prompt[..position], false, true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish the pool snapshots the request in flight captured, after a
+    /// client cancel ([`SessionCache::publish_captures`]). The live state, the
+    /// turn and the pending residents are left to the reset that follows.
+    pub fn publish_captures(&mut self) {
+        self.cache.publish_captures();
     }
 
     /// Publish this turn's snapshots and drop the live state.
@@ -4057,8 +4457,315 @@ impl SessionDriver {
         self.cache.live_state_reset();
     }
 
-    /// Drop every snapshot, pending ones included, and the live state.
+    /// The owners now hold exactly `tokens` of a conversation committed
+    /// elsewhere (a state slot swapped in, byte-exact): keep it as the live
+    /// state, as [`Self::commit_live`] would have, so its next turn plans and
+    /// begins a live continuation. Everything describing the previous live
+    /// state is forgotten first ([`Self::forget_live`]).
+    pub fn adopt_live(&mut self, tokens: &[u32], route: SessionRoute) {
+        self.forget_live();
+        self.live = Some(LiveRecord {
+            tokens: tokens.to_vec(),
+            route,
+        });
+    }
+
+    /// Keep the exact prefill start in the resident slot. Later prompt
+    /// boundaries can replace the pending slot before a cancel arrives.
+    pub fn retain_prefill_start(&mut self, state: &dyn SessionState, prefix: &[u32]) -> bool {
+        let Some(route) = self.turn_route() else {
+            return false;
+        };
+        let Some(scope) = state.snapshot_scope(route) else {
+            return false;
+        };
+        let key = (
+            self.cache.domain.scoped(&scope),
+            prefix.len() as u64,
+            prefix_fingerprint(prefix),
+        );
+        self.retain_prefill_start_key(key)
+    }
+
+    /// Keep an AR turn's prefill-start mark without needing the caller to own
+    /// the request prompt. Forced advances start at or beyond its end.
+    pub fn retain_turn_prefill_start(
+        &mut self,
+        state: &dyn SessionState,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        let Some((prompt, turn_route)) = self.turn.as_ref() else {
+            return false;
+        };
+        let route = *turn_route;
+        if route != SessionRoute::Ar
+            || start == 0
+            || start >= prompt.len()
+            || end <= start
+            || end > prompt.len()
+        {
+            return false;
+        }
+        let Some(scope) = state.snapshot_scope(route) else {
+            return false;
+        };
+        let key = (
+            self.cache.domain.scoped(&scope),
+            start as u64,
+            prefix_fingerprint(&prompt[..start]),
+        );
+        self.retain_prefill_start_key(key)
+    }
+
+    fn retain_prefill_start_key(&mut self, key: Key) -> bool {
+        if self
+            .cache
+            .resident_pending
+            .as_ref()
+            .is_some_and(|r| r.key == key)
+        {
+            let pending = self.cache.resident_pending.take().unwrap();
+            if let Some(old) = self.cache.resident.replace(pending) {
+                self.cache.release_bufs.push(old.buf);
+            }
+        }
+        self.cache.resident.as_ref().is_some_and(|r| r.key == key)
+    }
+
+    /// Rewind to the retained start without disarming the turn's lane mark.
+    /// The row streams must still hold the prefix; only the fixed parts
+    /// changed in the appended suffix.
+    pub fn rewind_prefill_start(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        prefix: &[u32],
+    ) -> Result<(), String> {
+        let route = self.turn_route().ok_or("prefill rewind has no turn")?;
+        self.rewind_prefill_start_key(gpu, state, route, prefix.len(), prefix_fingerprint(prefix))
+    }
+
+    /// Rewind the current AR prefill to its reused prefix, leaving the
+    /// resident turn mark available for a later lane transfer.
+    pub fn rewind_turn_prefill_start(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        let Some((prompt, turn_route)) = self.turn.as_ref() else {
+            return Err("prefill rewind has no turn".into());
+        };
+        let route = *turn_route;
+        if route != SessionRoute::Ar
+            || start == 0
+            || start >= prompt.len()
+            || end <= start
+            || end > prompt.len()
+        {
+            return Err("prefill rewind is outside the AR turn's prefill".into());
+        }
+        let fingerprint = prefix_fingerprint(&prompt[..start]);
+        self.rewind_prefill_start_key(gpu, state, route, start, fingerprint)
+    }
+
+    fn rewind_prefill_start_key(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        route: SessionRoute,
+        position: usize,
+        fingerprint: u64,
+    ) -> Result<(), String> {
+        let resident = self
+            .cache
+            .resident
+            .as_ref()
+            .ok_or("prefill rewind lost its mark")?;
+        if resident.key.1 != position as u64 || resident.key.2 != fingerprint {
+            return Err("prefill rewind mark does not match the start".into());
+        }
+        restore_resident(
+            gpu,
+            state,
+            route,
+            resident,
+            &mut self.cache.host_restores_total,
+        )?;
+        if state.live_position(route) != Some(position) {
+            return Err("prefill rewind did not restore all owners to the start".into());
+        }
+        Ok(())
+    }
+
+    /// Take the request in flight's deepest resident snapshot of a prefix of
+    /// its `prompt` out of the cache, before its state moves elsewhere (a
+    /// lane): the rows that back it move along, so [`Self::restore_mark`] can
+    /// rewind that state to the mark. `None` when the turn holds none.
+    fn take_mark(&mut self, prompt: &[u32]) -> Option<LiveMark> {
+        let route = self.turn.as_ref()?.1;
+        let cache = &mut self.cache;
+        let slot =
+            if mark_backs(&cache.resident_pending, prompt) >= mark_backs(&cache.resident, prompt) {
+                &mut cache.resident_pending
+            } else {
+                &mut cache.resident
+            };
+        if mark_backs(slot, prompt) == 0 {
+            return None;
+        }
+        slot.take().map(|resident| LiveMark { resident, route })
+    }
+
+    /// The tokens of the mark [`Self::take_mark`] would take for `prompt`
+    /// now, without taking it.
+    pub fn mark_len(&self, prompt: &[u32]) -> Option<usize> {
+        self.turn.as_ref()?;
+        let at = mark_backs(&self.cache.resident_pending, prompt)
+            .max(mark_backs(&self.cache.resident, prompt));
+        (at > 0).then_some(at)
+    }
+
+    /// Free a mark [`Self::take_mark`] took (at the next turn's start).
+    fn discard_mark(&mut self, mark: LiveMark) {
+        self.cache.release_bufs.push(mark.resident.buf);
+    }
+
+    /// The owners hold the state the mark was taken from, rows included:
+    /// rewind it to the mark and keep it as the live state of `tokens` (the
+    /// mark's prefix), the mark again its resident snapshot.
+    fn restore_mark(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        mark: LiveMark,
+        tokens: &[u32],
+    ) -> Result<(), String> {
+        let LiveMark { resident, route } = mark;
+        if tokens.len() != resident.key.1 as usize || prefix_fingerprint(tokens) != resident.key.2 {
+            self.cache.release_bufs.push(resident.buf);
+            return Err("session cache: the mark is not of these tokens".to_string());
+        }
+        let restored = restore_resident(
+            gpu,
+            state,
+            route,
+            &resident,
+            &mut self.cache.host_restores_total,
+        );
+        self.adopt_live(tokens, route);
+        match restored {
+            Ok(()) => {
+                self.cache.resident = Some(resident);
+                Ok(())
+            }
+            Err(error) => {
+                self.forget_live();
+                self.cache.release_bufs.push(resident.buf);
+                Err(error)
+            }
+        }
+    }
+
+    /// The request in flight moves into engine lane `tag` (its state leaves
+    /// the owners): its turn's mark of `prompt` goes along, so a cancel can
+    /// rewind the lane to it ([`Self::lane_rewinds`]). Marks of lanes not in
+    /// `held` (released without [`Self::drop_lane_mark`]) are freed first.
+    pub fn mark_lane(&mut self, tag: u64, prompt: &[u32], held: &[u64]) {
+        let (kept, stale): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lane_marks)
+            .into_iter()
+            .partition(|(t, _)| held.contains(t));
+        self.lane_marks = kept;
+        for (_, mark) in stale {
+            self.discard_mark(mark);
+        }
+        if let Some(mark) = self.take_mark(prompt) {
+            self.lane_marks.push((tag, mark));
+        }
+    }
+
+    /// Tokens lane `tag`'s mark holds: the position a cancelled request's
+    /// lane rewinds to ([`crate::mesh_family::MeshLanes::rewind_point`]).
+    pub fn lane_mark(&self, tag: u64) -> Option<usize> {
+        self.lane_marks
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, mark)| mark.position())
+    }
+
+    /// Free lane `tag`'s mark (the lane is freed).
+    pub fn drop_lane_mark(&mut self, tag: u64) {
+        if let Some(at) = self.lane_marks.iter().position(|(t, _)| *t == tag) {
+            let (_, mark) = self.lane_marks.swap_remove(at);
+            self.discard_mark(mark);
+        }
+    }
+
+    /// Whether lane `tag`, which ran `at` rows, continues as the record of
+    /// `tokens` by a rewind to its mark. Every row a lane ran is a committed
+    /// pick, so a lane inside `tokens` holds exactly that prefix; a lane past
+    /// them (a cancel ran rows beyond its turn start) rewinds when its mark
+    /// holds exactly `tokens`, else it cannot continue (`Err`).
+    pub fn lane_rewinds(&self, tag: u64, at: usize, tokens: &[u32]) -> Result<bool, String> {
+        if at <= tokens.len() {
+            return Ok(false);
+        }
+        if self.lane_mark(tag) == Some(tokens.len()) {
+            return Ok(true);
+        }
+        Err(format!(
+            "lane record {tag} sits at {at}, past its {} tokens",
+            tokens.len()
+        ))
+    }
+
+    /// The owners now hold lane `tag`'s state: with `rewind`
+    /// ([`Self::lane_rewinds`]) rewind it to the lane's mark, the live state
+    /// of `tokens`; else keep its first `position` rows of `tokens` as the
+    /// live state on `route` ([`Self::adopt_live`]). The mark is used up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn continue_lane(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        tag: u64,
+        tokens: &[u32],
+        position: usize,
+        route: SessionRoute,
+        rewind: bool,
+    ) -> Result<(), String> {
+        let mark = self
+            .lane_marks
+            .iter()
+            .position(|(t, _)| *t == tag)
+            .map(|at| self.lane_marks.swap_remove(at).1);
+        match mark {
+            Some(mark) if rewind => self.restore_mark(gpu, state, mark, tokens),
+            None if rewind => Err(format!("lane record {tag} lost its mark")),
+            mark => {
+                if let Some(mark) = mark {
+                    self.discard_mark(mark);
+                }
+                let held = tokens.get(..position).ok_or_else(|| {
+                    format!(
+                        "lane record {tag} sits at {position}, past its {} tokens",
+                        tokens.len()
+                    )
+                })?;
+                self.adopt_live(held, route);
+                Ok(())
+            }
+        }
+    }
+
+    /// Drop every snapshot, pending ones included, every lane mark and the
+    /// live state.
     pub fn clear(&mut self, gpu: &mut Gpu) {
+        for (_, mark) in std::mem::take(&mut self.lane_marks) {
+            self.discard_mark(mark);
+        }
         self.live = None;
         self.turn = None;
         self.parked = None;
@@ -4323,6 +5030,32 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    /// Reuse points on a 4096 grid plus an off-grid live hit at 10000.
+    fn reuse_points(len: usize) -> impl Fn(usize) -> usize {
+        move |cap: usize| {
+            let top = cap.min(len - 1);
+            [12288, 10000, 8192, 4096]
+                .into_iter()
+                .find(|&p| p <= top)
+                .unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn unresumable_hit_falls_back_to_the_next_lower_reuse_point() {
+        let len = 13_000;
+        // Resumable only with >= 2048 rows left to prefill (a draft window).
+        let leaves_window = |s: usize| len - s >= 2048;
+        assert_eq!(plan_resumable(len, reuse_points(len), |_| true), 12288);
+        assert_eq!(plan_resumable(len, reuse_points(len), leaves_window), 10000);
+        assert_eq!(plan_resumable(len, reuse_points(len), |s| s <= 8192), 8192);
+        assert_eq!(plan_resumable(len, reuse_points(len), |_| false), 0);
+        // A plan above its cap is no reuse point of that prefix: cold, and the
+        // walk ends.
+        assert_eq!(plan_resumable(len, |_| 300, |_| false), 0);
+        assert_eq!(plan_resumable(len, |_| 12288, |s| s < 12288), 0);
+    }
+
     #[test]
     fn first_written_row_is_the_lowest_non_empty_segment_start() {
         let seg = |from, to| Segment {
@@ -4576,6 +5309,13 @@ mod tests {
                 meta: (position as u64).to_le_bytes().to_vec(),
                 layout: self.layout(position),
             })
+        }
+        fn prompt_end_parts(
+            &mut self,
+            route: SessionRoute,
+            position: usize,
+        ) -> Option<Result<SnapshotParts<'_>, String>> {
+            Some(self.snapshot_parts(route, position))
         }
         fn restore_parts(
             &mut self,
@@ -4995,6 +5735,153 @@ mod tests {
         cache.commit();
         assert_eq!(cache.pool.total_bytes(), 0);
         assert_eq!(cache.plan(&toy, &a, SessionRoute::Ar), 0);
+        gpu.free_tensor(toy.fixed).unwrap();
+        gpu.free_tensor(toy.rows).unwrap();
+    }
+
+    /// #1198: a live continuation keeps its start (the committed end of the
+    /// previous turn) as its resident, so the same request sent again, which
+    /// cannot continue live, restores there instead of the previous turn's
+    /// last stride snapshot.
+    #[test]
+    fn live_begin_keeps_its_start_for_a_retry() {
+        let Ok(mut gpu) = Gpu::init() else {
+            eprintln!("skip: session cache tests require a GPU");
+            return;
+        };
+        let gpu = &mut gpu;
+        let mut toy = Toy {
+            fixed: gpu.alloc_tensor(&[FIXED_BYTES], DType::Raw).unwrap(),
+            rows: gpu
+                .alloc_tensor(&[ROW_CAPACITY * ROW_BYTES], DType::Raw)
+                .unwrap(),
+            position: 0,
+            tail_snapshot: false,
+        };
+        let one = layout([FIXED_BYTES, STRIDE * ROW_BYTES]).1 as u64;
+        let mut cache = SessionCache::new(domain(), 8 * one);
+        let a = prompt(1, 2 * STRIDE + 5);
+        assert_eq!(turn(&mut cache, gpu, &mut toy, &a, true), 0);
+        let mut b = a.clone();
+        b.extend(prompt(2, 20));
+        // Before the live turn, the retry's best point is the stride snapshot.
+        assert_eq!(cache.plan(&toy, &b, SessionRoute::Ar), 2 * STRIDE);
+        cache.begin_live(gpu, &mut toy, &b, SessionRoute::Ar, a.len(), false);
+        assert_eq!(cache.next_boundary(), None);
+        assert_eq!(
+            cache.resident_pending.as_ref().map(|r| r.key.1),
+            Some(a.len() as u64)
+        );
+        toy.advance(gpu, &b);
+        cache.commit();
+        // Nothing entered the pool; the retry restores the live start.
+        assert_eq!(cache.pool.len(), 2);
+        assert_restores(&mut cache, gpu, &mut toy, &b, a.len());
+        cache.clear(gpu);
+        gpu.free_tensor(toy.fixed).unwrap();
+        gpu.free_tensor(toy.rows).unwrap();
+    }
+
+    /// #1198: a cancelled turn publishes the pool snapshots its prefill
+    /// captured (each is its own copy), while its residents, which back live
+    /// rows, go with the reset that follows.
+    #[test]
+    fn cancel_publishes_prompt_captures_not_residents() {
+        let Ok(mut gpu) = Gpu::init() else {
+            eprintln!("skip: session cache tests require a GPU");
+            return;
+        };
+        let gpu = &mut gpu;
+        let mut toy = Toy {
+            fixed: gpu.alloc_tensor(&[FIXED_BYTES], DType::Raw).unwrap(),
+            rows: gpu
+                .alloc_tensor(&[ROW_CAPACITY * ROW_BYTES], DType::Raw)
+                .unwrap(),
+            position: 0,
+            tail_snapshot: false,
+        };
+        let one = layout([FIXED_BYTES, STRIDE * ROW_BYTES]).1 as u64;
+        let mut cache = SessionCache::new(domain(), 8 * one);
+        let a = prompt(1, 2 * STRIDE + 5);
+        turn(&mut cache, gpu, &mut toy, &a, false);
+        assert_eq!(cache.pending.len(), 2);
+        assert!(cache.resident_pending.is_some());
+        cache.publish_captures();
+        assert!(cache.pending.is_empty());
+        assert_eq!(cache.pool.len(), 2);
+        // The reset outside the cache drops the residents.
+        cache.live_state_reset();
+        toy.reset(gpu).unwrap();
+        assert!(cache.resident.is_none() && cache.resident_pending.is_none());
+        let mut retry = a.clone();
+        retry.push(7);
+        assert_restores(&mut cache, gpu, &mut toy, &retry, 2 * STRIDE);
+        cache.clear(gpu);
+        gpu.free_tensor(toy.fixed).unwrap();
+        gpu.free_tensor(toy.rows).unwrap();
+    }
+
+    /// #1198: the prompt end resident lets an exact retry reuse the whole
+    /// prompt after decode moved the live state on (it restores the fixed
+    /// parts over rows below the prompt end, which decode never writes);
+    /// a cancelled turn never publishes it, and any other start drops it.
+    #[test]
+    fn prompt_end_resident_serves_only_its_exact_prompt() {
+        let Ok(mut gpu) = Gpu::init() else {
+            eprintln!("skip: session cache tests require a GPU");
+            return;
+        };
+        let gpu = &mut gpu;
+        let mut toy = Toy {
+            fixed: gpu.alloc_tensor(&[FIXED_BYTES], DType::Raw).unwrap(),
+            rows: gpu
+                .alloc_tensor(&[ROW_CAPACITY * ROW_BYTES], DType::Raw)
+                .unwrap(),
+            position: 0,
+            tail_snapshot: false,
+        };
+        let one = layout([FIXED_BYTES, STRIDE * ROW_BYTES]).1 as u64;
+        let mut cache = SessionCache::new(domain(), 8 * one);
+        let a = prompt(1, 2 * STRIDE + 5);
+        let mut decoded = a.clone();
+        decoded.extend([7, 8, 9]);
+
+        // A cancelled turn's prompt end is dropped with its residents.
+        turn(&mut cache, gpu, &mut toy, &a, false);
+        cache
+            .at_prompt_end(gpu, &mut toy, SessionRoute::Ar, &a)
+            .unwrap();
+        assert!(cache.end_pending.is_some());
+        cache.publish_captures();
+        cache.live_state_reset();
+        assert!(cache.end.is_none() && cache.end_pending.is_none());
+        assert_eq!(cache.plan(&toy, &a, SessionRoute::Ar), 2 * STRIDE);
+        toy.reset(gpu).unwrap();
+
+        // Committed, it serves the exact prompt after decode.
+        turn(&mut cache, gpu, &mut toy, &a, false);
+        cache
+            .at_prompt_end(gpu, &mut toy, SessionRoute::Ar, &a)
+            .unwrap();
+        cache.commit();
+        toy.advance(gpu, &decoded);
+        assert_restores(&mut cache, gpu, &mut toy, &a, a.len());
+        assert_eq!(cache.next_boundary(), None);
+        // The retry restored it and keeps it; a longer prompt plans below it.
+        assert_eq!(cache.plan(&toy, &a, SessionRoute::Ar), a.len());
+        assert_eq!(cache.plan(&toy, &decoded, SessionRoute::Ar), 2 * STRIDE);
+        assert_eq!(
+            cache.plan(&toy, &a[..a.len() - 1], SessionRoute::Ar),
+            2 * STRIDE
+        );
+
+        // Another start rewrites rows below the prompt end: dropped.
+        let mut edited = a[..a.len() - 1].to_vec();
+        edited.push(42);
+        assert_restores(&mut cache, gpu, &mut toy, &edited, 2 * STRIDE);
+        assert!(cache.end.is_none());
+        assert_eq!(cache.plan(&toy, &a, SessionRoute::Ar), 2 * STRIDE);
+        cache.clear(gpu);
         gpu.free_tensor(toy.fixed).unwrap();
         gpu.free_tensor(toy.rows).unwrap();
     }
@@ -5535,6 +6422,9 @@ mod tests {
         /// Fixed buffer A, fixed buffer B, token rows, pooled rows.
         bufs: Vec<Vec<u8>>,
         position: usize,
+        /// Prefill width whose grid end is a boundary; 0 = none.
+        grid: usize,
+        deferred_marker: Option<u32>,
     }
 
     impl HostState {
@@ -5548,6 +6438,8 @@ mod tests {
                     vec![GUARD; HOST_TOKENS.div_ceil(POOL_RATIO) * HOST_POOL_ROW_BYTES],
                 ],
                 position: 0,
+                grid: 0,
+                deferred_marker: None,
             }
         }
 
@@ -5620,8 +6512,23 @@ mod tests {
         fn snapshot_scope(&self, route: SessionRoute) -> Option<String> {
             Some(format!("{}/{route:?}", self.scope))
         }
+        fn deferred_prefill_marker(&self, route: SessionRoute, prompt_len: usize) -> Option<u32> {
+            if route == AR && prompt_len < 256 {
+                self.deferred_marker
+            } else {
+                None
+            }
+        }
         fn snapshot_boundaries(&self, prompt: &[u32], after: usize, up_to: usize) -> Vec<usize> {
-            stride_boundaries(STRIDE, prompt, None, after, up_to)
+            let mut boundaries = stride_boundaries(STRIDE, prompt, None, after, up_to);
+            // Gemma 4 style: the prompt length rounded down to the prefill width.
+            let grid_end = prompt.len() / self.grid.max(1) * self.grid;
+            if self.grid > 0 && grid_end > after && grid_end <= up_to {
+                boundaries.push(grid_end);
+                boundaries.sort_unstable();
+                boundaries.dedup();
+            }
+            boundaries
         }
         fn snapshot_restorable(&self, _route: SessionRoute, meta: &[u8]) -> bool {
             meta != REFUSED_META
@@ -5818,6 +6725,51 @@ mod tests {
     }
 
     #[test]
+    fn plan_finds_a_shorter_prompts_grid_end_snapshot() {
+        // HIPF-628: a longer prompt with the same prefix has no boundary at
+        // the shorter prompt's grid end (64), but its cold prefill passes it.
+        let mut state = HostState::new("host");
+        state.grid = 32;
+        let scope = state.snapshot_scope(AR).unwrap();
+        let mut cache = SessionCache::new(domain(), 1 << 20);
+        let mut long = prompt(1, 70);
+        long.extend(prompt(2, 300));
+        assert_eq!(
+            state.snapshot_boundaries(&long, 0, long.len() - 1),
+            [128, 256, 352]
+        );
+        publish(&mut cache, &scope, true, &long, 64);
+        // Off the grid: a prompt end, never a cold prefill split of `long`.
+        publish(&mut cache, &scope, true, &long, 70);
+        assert_eq!(cache.plan(&state, &long, AR), 64);
+    }
+
+    #[test]
+    fn deferred_prefill_snapshot_does_not_cross_recipe_or_reuse_cap() {
+        let mut state = HostState::new("host");
+        state.deferred_marker = Some(u32::MAX);
+        let scope = state.snapshot_scope(AR).unwrap();
+        let mut driver = SessionDriver::new(SessionCache::new(domain(), 1 << 20));
+        let mut tokens = vec![2; 256];
+        tokens[10] = u32::MAX;
+        tokens[80] = u32::MAX;
+        publish(&mut driver.cache, &scope, true, &tokens, 81);
+        publish(
+            &mut driver.cache,
+            &format!("{scope}/deferred-prefill"),
+            true,
+            &tokens,
+            11,
+        );
+
+        assert_eq!(driver.plan(&state, &tokens[..89], AR), 11);
+        assert_eq!(driver.plan_capped(&state, &tokens[..89], AR, 10), 0);
+        assert_eq!(driver.plan_capped(&state, &tokens[..89], AR, 11), 11);
+        assert_eq!(driver.plan_capped(&state, &tokens, AR, 11), 0);
+        assert_eq!(driver.plan(&state, &tokens[..11], AR), 0);
+    }
+
+    #[test]
     fn short_side_parks_and_main_extension_restores_exact_bytes_as_live() {
         let (main_prompt, consumed, side, side_full) = host_chats();
         let mut state = HostState::new("host");
@@ -5842,7 +6794,8 @@ mod tests {
         assert!(side_park_eligible(
             consumed.len(),
             common_prefix(&side, &consumed),
-            SIDE_THROUGH
+            SIDE_THROUGH,
+            true
         ));
 
         // Park: fixed parts whole, rows [0, ceil bound) of every stream.
@@ -5983,22 +6936,48 @@ mod tests {
     }
 
     #[test]
-    fn long_unknown_or_overflowing_side_requests_are_not_parked() {
-        assert_eq!(SIDE_PARK_MAX_THROUGH, 8192);
+    fn park_eligibility_bounds_the_copied_rows() {
+        assert_eq!(SIDE_PARK_ROW_LIMIT, 8192);
         assert_eq!(SIDE_PARK_EARLY_LCP, 1024);
         let main = 9000;
-        assert!(side_park_eligible(main, SHARED_LCP, 8192));
-        assert!(!side_park_eligible(main, SHARED_LCP, 8193));
-        assert!(!side_park_eligible(main, 0, usize::MAX));
-        assert!(!side_park_eligible(usize::MAX, 0, usize::MAX));
-        // Early divergence only.
-        assert!(side_park_eligible(main, SIDE_PARK_EARLY_LCP, 100));
-        assert!(!side_park_eligible(main, SIDE_PARK_EARLY_LCP + 1, 100));
-        assert!(!side_park_eligible(main, usize::MAX, 100));
-        // The parked history must be longer than the rows the side may write.
-        assert!(!side_park_eligible(500, 0, 500));
-        assert!(side_park_eligible(501, 0, 500));
-        assert!(!side_park_eligible(0, 0, 0));
+        for short in [true, false] {
+            assert!(side_park_eligible(main, SHARED_LCP, 8192, short));
+            assert!(!side_park_eligible(main, SHARED_LCP, 8193, short));
+            assert!(!side_park_eligible(main, 0, usize::MAX, short));
+            assert!(!side_park_eligible(usize::MAX, 0, usize::MAX, short));
+            // Early divergence only.
+            assert!(side_park_eligible(main, SIDE_PARK_EARLY_LCP, 100, short));
+            assert!(!side_park_eligible(
+                main,
+                SIDE_PARK_EARLY_LCP + 1,
+                100,
+                short
+            ));
+            assert!(!side_park_eligible(main, usize::MAX, 100, short));
+            assert!(side_park_eligible(501, 0, 500, short));
+            assert!(!side_park_eligible(0, 0, 0, short));
+        }
+        // A history no longer than the side's rows parks whole, up to the row
+        // bound, whatever the side's own bound...
+        assert!(side_park_eligible(500, 0, 500, true));
+        assert!(side_park_eligible(33, 3, 45, true));
+        assert!(side_park_eligible(SIDE_PARK_ROW_LIMIT, 0, usize::MAX, true));
+        assert!(!side_park_eligible(
+            SIDE_PARK_ROW_LIMIT + 1,
+            0,
+            usize::MAX,
+            true
+        ));
+        // ...unless HIPFIRE_SESSION_PARK_SHORT=0: then it must be longer than
+        // a bounded side request.
+        assert!(!side_park_eligible(500, 0, 500, false));
+        assert!(!side_park_eligible(33, 3, 45, false));
+        assert!(!side_park_eligible(
+            SIDE_PARK_ROW_LIMIT,
+            0,
+            usize::MAX,
+            false
+        ));
 
         // A state that does not implement the hook never parks.
         assert_eq!(PlainState.side_request_rows(AR, 100), None);
@@ -8534,5 +9513,74 @@ mod tests {
         assert_eq!(cache.pending.len(), 1);
         // The pending DEVICE child is not a host victim.
         assert!(cache.plan_device_blocker().is_none());
+    }
+
+    /// HIPF-599 / HIPF-598: a lane mark taken from a live continuation
+    /// rewinds the state it was taken with, after decode rows past it.
+    #[test]
+    fn a_lane_mark_rewinds_to_the_turn_start() {
+        let Ok(mut gpu) = Gpu::init() else {
+            eprintln!("skip: session cache tests require a GPU");
+            return;
+        };
+        let gpu = &mut gpu;
+        let mut toy = Toy {
+            fixed: gpu.alloc_tensor(&[FIXED_BYTES], DType::Raw).unwrap(),
+            rows: gpu
+                .alloc_tensor(&[ROW_CAPACITY * ROW_BYTES], DType::Raw)
+                .unwrap(),
+            position: 0,
+            tail_snapshot: false,
+        };
+        let one = layout([FIXED_BYTES, STRIDE * ROW_BYTES]).1 as u64;
+        let mut driver = SessionDriver::new(SessionCache::new(domain(), 8 * one));
+        let a = prompt(1, 2 * STRIDE + 5);
+        assert!(!driver
+            .begin(gpu, &mut toy, &a, SessionRoute::Ar, 0, false)
+            .unwrap());
+        while let Some(b) = driver.next_boundary() {
+            toy.advance(gpu, &a[..b]);
+            driver.at_turn_boundary(gpu, &mut toy, b).unwrap();
+        }
+        toy.advance(gpu, &a);
+        driver.commit_live(&toy, &a);
+        let mut b = a.clone();
+        b.extend(prompt(2, 20));
+        assert_eq!(driver.plan(&toy, &b, SessionRoute::Ar), a.len());
+        assert!(driver
+            .begin(gpu, &mut toy, &b, SessionRoute::Ar, a.len(), false)
+            .unwrap());
+        toy.advance(gpu, &b);
+        // The park: the mark leaves with the state, the reset drops the rest.
+        // `mark_len` names that mark (the deepest backing resident) and takes nothing.
+        assert_eq!(driver.mark_len(&b), Some(a.len()));
+        assert_eq!(driver.mark_len(&a[..a.len() - 1]), Some(2 * STRIDE));
+        driver.mark_lane(7, &b, &[]);
+        assert_eq!(driver.lane_mark(7), Some(a.len()));
+        assert_eq!(driver.mark_len(&b), Some(2 * STRIDE));
+        driver.forget_live();
+        let mut decoded = b.clone();
+        decoded.extend(prompt(3, 7));
+        toy.advance(gpu, &decoded);
+        // The turn held one mark: another lane's park takes none.
+        driver.mark_lane(8, &b, &[7]);
+        assert_eq!(driver.lane_mark(8), None);
+        // A lane past its tokens rewinds only to a mark of exactly them.
+        assert!(driver.lane_rewinds(7, decoded.len(), &b).is_err());
+        assert_eq!(driver.lane_rewinds(7, a.len(), &a), Ok(false));
+        assert_eq!(driver.lane_rewinds(7, decoded.len(), &a), Ok(true));
+        driver
+            .continue_lane(gpu, &mut toy, 7, &a, a.len(), SessionRoute::Ar, true)
+            .unwrap();
+        assert_eq!(driver.lane_mark(7), None);
+        assert_eq!(toy.position, a.len());
+        assert_eq!(toy.bytes(gpu), (fixed_of(&a), rows_of(&a)));
+        assert_eq!(driver.plan(&toy, &b, SessionRoute::Ar), a.len());
+        assert!(driver
+            .begin(gpu, &mut toy, &b, SessionRoute::Ar, a.len(), false)
+            .unwrap());
+        driver.clear(gpu);
+        gpu.free_tensor(toy.fixed).unwrap();
+        gpu.free_tensor(toy.rows).unwrap();
     }
 }

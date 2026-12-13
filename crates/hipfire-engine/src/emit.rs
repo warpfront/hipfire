@@ -6,7 +6,10 @@
 //!
 //! Relocated verbatim from `crates/hipfire-daemon/src/main.rs` (wave 3).
 
-use crate::terminal::{active_attempt_id, claim_wire_terminal};
+use crate::terminal::{
+    active_attempt_id, batch_claim_terminal, batch_clear_terminal_at_generation,
+    claim_wire_terminal, clear_terminal_control, BatchAttemptScope, BatchGeneration,
+};
 
 /// Result of a terminal emission attempt.
 ///
@@ -147,6 +150,25 @@ pub fn emit_reasoning_token(stdout: &mut impl std::io::Write, id: &str, text: &s
     });
     let _ = writeln!(stdout, "{}", envelope);
     let _ = stdout.flush();
+}
+
+/// Emit channel events from a producer whose `Content` is already
+/// client-visible (a token-indexed router such as
+/// [`MessageFrameRouter`](hipfire_runtime::emit_text::MessageFrameRouter),
+/// whose answer channel carries no in-band protocol), in order, draining
+/// `events` so the caller reuses its buffer.
+pub fn emit_channel_events(
+    stdout: &mut impl std::io::Write,
+    id: &str,
+    events: &mut Vec<hipfire_runtime::emit_text::ThinkRouteEvent>,
+) {
+    use hipfire_runtime::emit_text::ThinkRouteEvent;
+    for event in events.drain(..) {
+        match event {
+            ThinkRouteEvent::Reasoning(text) => emit_reasoning_token(stdout, id, &text),
+            ThinkRouteEvent::Content(text) => emit_visible_token(stdout, id, &text),
+        }
+    }
 }
 
 /// Canonical `{id?, name, arguments}` array for staged terminal / tool_calls events.
@@ -310,6 +332,36 @@ pub fn emit_active_attempt_error_outcome(
     )
 }
 
+/// Claim an admission refusal and retire its owner before publishing the
+/// error. `None` denotes an already adopted singleton. The daemon can admit
+/// a retry as soon as the client sees the line, even before `flush` returns.
+pub fn emit_retiring_gpu_refusal(
+    stdout: &mut impl std::io::Write,
+    id: &str,
+    attempt_id: u64,
+    admission: Option<BatchGeneration>,
+    message: &str,
+) {
+    if attempt_id == 0 {
+        return;
+    }
+    if let Some(admission) = admission {
+        let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
+        if !batch_claim_terminal(id, attempt_id)
+            || !batch_clear_terminal_at_generation(id, attempt_id, admission)
+        {
+            return;
+        }
+    } else {
+        let _scope = BatchAttemptScope::enter_singleton(attempt_id);
+        if !claim_wire_terminal(id, attempt_id) {
+            return;
+        }
+        clear_terminal_control();
+    }
+    let _ = write_error_envelope(stdout, Some(id), message, "gpu", false, false, attempt_id);
+}
+
 pub fn emit_uncorrelated_error(
     stdout: &mut impl std::io::Write,
     id: Option<&str>,
@@ -380,15 +432,17 @@ pub fn emit_qwen_ar_cancelled(
     id: &str,
     completion_tokens: usize,
 ) -> bool {
-    emit_qwen_ar_cancelled_outcome(stdout, id, completion_tokens).delivered()
+    emit_qwen_ar_cancelled_outcome(stdout, id, completion_tokens, "legacy").delivered()
 }
 
 /// Emit a cancellation while retaining whether its terminal claim was
-/// consumed when the writer fails.
+/// consumed when the writer fails. `loop_name` is the G12 loop that produced
+/// it (`engine` | `legacy`), stamped on the `done`.
 pub fn emit_qwen_ar_cancelled_outcome(
     stdout: &mut impl std::io::Write,
     id: &str,
     completion_tokens: usize,
+    loop_name: &str,
 ) -> TerminalEmitOutcome {
     let attempt_id = active_attempt_id();
     if !claim_wire_terminal(id, attempt_id) {
@@ -398,7 +452,8 @@ pub fn emit_qwen_ar_cancelled_outcome(
     if writeln!(stdout, "{}", aborted).is_err() {
         return TerminalEmitOutcome::new(true, false);
     }
-    let done = hipfire_runtime::semantic::wire_aborted_done(id, completion_tokens, attempt_id);
+    let mut done = hipfire_runtime::semantic::wire_aborted_done(id, completion_tokens, attempt_id);
+    done["loop"] = loop_name.into();
     if writeln!(stdout, "{}", done).is_err() {
         return TerminalEmitOutcome::new(true, false);
     }

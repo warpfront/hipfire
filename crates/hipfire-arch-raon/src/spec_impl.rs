@@ -49,6 +49,7 @@ use std::any::Any;
 
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::dflash2_spec::trim_feature_rows;
+use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::{RowPick, SpecAdvance, SpecScratch, SpecTarget};
 use hipfire_runtime::spec_retire::BreakEven;
 use rdna_compute::tensor_ops::{argmax_f32, argmax_f32_host_stream_ordered, ArgmaxF32};
@@ -59,10 +60,10 @@ use crate::forward::{
     embed_lookup, forward_rows_tapped, readout_logits, require_whole_band, stage_decode_token,
     validate_extract_layers, DflashCapture, TapSite,
 };
-use crate::projection::{project_rows_batched, OutRound};
 use crate::rollback::{RdaRingBuf, RollbackMode};
 use crate::state::RaonStateSnapshot;
 use crate::verify_graph::VerifyGraphs;
+use hipfire_dispatch::pipeline::boundary_project::OutRound;
 use hipfire_dispatch::pipeline::PrefillActTier;
 
 // ───────────────────────── host planning ─────────────────────────
@@ -613,6 +614,20 @@ impl SpecTarget for RaonBundle {
             .map_err(|e| format!("raon1_mini reset_recurrent: {e}"))
     }
 
+    /// Restore the planned prefix (or cold-start) and arm the snapshot
+    /// boundaries [`spec_advance`](SpecTarget::spec_advance) captures; the
+    /// cold reset when no cache is attached.
+    fn session_begin(
+        &mut self,
+        gpu: &mut Gpu,
+        prompt: &[u32],
+        reused: usize,
+        route: SessionRoute,
+    ) -> Result<bool, String> {
+        RaonBundle::session_begin(self, gpu, prompt, reused, route)?;
+        Ok(true)
+    }
+
     fn new_spec_scratch(
         &mut self,
         gpu: &mut Gpu,
@@ -670,7 +685,6 @@ impl SpecTarget for RaonBundle {
         }
         let mut hidden_out = hidden_out.filter(|_| !self.spec.layers.is_empty());
         let row_width = self.feature_row_width();
-        let chunk = self.prefill_step_rows();
         let first_kept = if hidden_out.is_some() {
             let first = keep_from(tokens.len(), self.spec.window);
             if first > 0 {
@@ -684,9 +698,12 @@ impl SpecTarget for RaonBundle {
         } else {
             0
         };
-        let n_chunks = tokens.len().div_ceil(chunk);
+        // Pieces of the AR prefill's grid (`session_prefill`), cut at every
+        // armed session boundary so a speculative prefill captures the same
+        // cold-exact snapshots.
+        let end = tokens.len();
         let mut off = 0usize;
-        for (ci, piece) in tokens.chunks(chunk).enumerate() {
+        while off < end {
             if abort() {
                 let _ = self.reset(gpu);
                 if let Some(out) = hidden_out.as_deref_mut() {
@@ -694,7 +711,9 @@ impl SpecTarget for RaonBundle {
                 }
                 return Ok(SpecAdvance::Aborted);
             }
-            let last = ci + 1 == n_chunks;
+            let piece_end = self.session_piece_end(start_pos + off, start_pos + end)? - start_pos;
+            let piece = &tokens[off..piece_end];
+            let last = piece_end == end;
             let span = hidden_out
                 .as_ref()
                 .and_then(|_| chunk_span(off, piece.len(), first_kept));
@@ -707,7 +726,8 @@ impl SpecTarget for RaonBundle {
                 }
                 _ => self.forward_chunk(gpu, piece, last)?,
             }
-            off += piece.len();
+            off = piece_end;
+            self.session_reached(gpu, start_pos + off)?;
         }
         let last_argmax = argmax_f32_host_stream_ordered(gpu, self.logits())
             .map_err(|e| format!("raon1_mini spec_advance argmax: {e:?}"))?;
@@ -1002,15 +1022,19 @@ impl SpecTarget for RaonBundle {
         let head = self.spec.head.as_ref().expect("verify head just ensured");
         let mut logits = head.logits.sub_offset(0, n * vocab);
         // Draft rows are never decode rows: the batched head, row-exact or not.
-        project_rows_batched(
-            gpu,
+        let rows = hidden_rows.sub_offset(0, n * hidden);
+        let project = [crate::program::project_one(
             self.weights.lm_head_weight()?,
-            &hidden_rows.sub_offset(0, n * hidden),
+            &rows,
             &logits,
             n,
+            crate::program::batched_route(n),
             OutRound::Bf16,
             PrefillActTier::F16,
-        )?;
+        )];
+        let ctx = hipfire_dispatch::context::DispatchCtx::new(gpu);
+        crate::forward::run(gpu, &ctx, &project)?;
+        drop(project);
         logits.shape = vec![n, vocab];
         Ok(logits)
     }

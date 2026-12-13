@@ -482,7 +482,7 @@ fn normalize_value(
     }
 }
 
-fn normalize_tool_calls(calls: &mut [ToolCall], body: &serde_json::Value) {
+pub(crate) fn normalize_tool_calls(calls: &mut [ToolCall], body: &serde_json::Value) {
     let tools = match body.get("tools").and_then(|v| v.as_array()) {
         Some(a) => a,
         None => return,
@@ -1719,18 +1719,20 @@ pub(crate) struct RequestContract {
     /// Validated `response_format` (spec §7 G1), multi-slot route only. A
     /// `json_schema` value is parsed, validated against the supported subset,
     /// and forwarded to the daemon so the slot engine can apply pre-sampling
-    /// grammar masks (`json_object` is refused there). On the standard route
-    /// this is always `None`: `response_format` is neither validated nor
-    /// forwarded, so it is not enforced.
+    /// grammar masks; `json_object` is forwarded as the permissive
+    /// `{"type":"object"}` schema. On the standard route this is always
+    /// `None`: `response_format` is neither validated nor forwarded, so it is
+    /// not enforced.
     pub response_format: Option<ResponseFormat>,
 }
 
 /// Validated OpenAI `response_format` for structured output (spec §7 G1).
 ///
-/// Only `json_schema` is supported. The `schema` field carries the JSON
-/// Schema object validated against the strict subset (primitive types,
-/// objects, arrays, enum/const). Unsupported assertion keywords are rejected
-/// here so no intermediate wire adapter drops the constraint silently.
+/// `json_schema` and `json_object` (as the permissive `{"type":"object"}`
+/// schema) are supported. The `schema` field carries the JSON Schema object
+/// validated against the strict subset (primitive types, objects, arrays,
+/// enum/const). Unsupported assertion keywords are rejected here so no
+/// intermediate wire adapter drops the constraint silently.
 #[derive(Debug, Clone)]
 pub(crate) struct ResponseFormat {
     /// The raw JSON Schema object (validated subset).
@@ -1753,8 +1755,9 @@ pub(crate) const MAX_TOKENS_CEILING: u64 = 393_216;
 
 /// Project the HTTP body into the typed request contract. `multi_slot` is the
 /// route: the multi-slot engine adds its field refusals and sampling-range
-/// checks and honors `response_format` (json_schema); the standard route
-/// keeps its historical acceptance and ignores `response_format`.
+/// checks and honors `response_format` (json_schema, json_object); the
+/// standard route keeps its historical acceptance and ignores
+/// `response_format`.
 pub(crate) fn project_request_contract(
     body: &serde_json::Value,
     resolved: &hipfire_config::ResolvedConfig,
@@ -1928,19 +1931,18 @@ fn validate_multi_slot_request_fields(body: &serde_json::Value) -> Result<()> {
 }
 
 /// Validate OpenAI `response_format` for structured output (spec §7 G1).
+/// Called only on the multi-slot route ([`project_request_contract`]); the
+/// standard route never validates or forwards `response_format`.
 ///
 /// Accepts:
-/// - `None` / null / absent → no constraint.
+/// - `None` / null / absent / `{"type": "text"}` → no constraint.
+/// - `{"type": "json_object"}` → OpenAI's permissive JSON mode, enforced as
+///   the `{"type":"object"}` schema by the same pre-sampling mask.
 /// - `{"type": "json_schema", "json_schema": {"schema": {...}, ...}}` →
 ///   validates the schema against the supported strict subset and returns
-///   a [`ResponseFormat``.
+///   a [`ResponseFormat`].
 ///
 /// Rejects (HTTP 400 via `bail_invalid!`):
-/// - `{"type": "json_object"}`: the multi-slot serve route has no
-///   json_object enforcement — silently dropping the requested constraint
-///   and returning 200 would be exactly the "silent semantic downgrade"
-///   the spec forbids (§7.1/X2). A future change may supply enforcement
-///   and re-enable it with its own oracle.
 /// - Unknown `type` values.
 /// - Missing/malformed `json_schema` wrapper or `schema` object.
 /// - Unsupported JSON Schema keywords (external refs, regex, recursion,
@@ -1961,11 +1963,14 @@ pub(crate) fn validate_response_format(
         .ok_or_else(|| invalid_request!("response_format.type is required"))?;
     match ty {
         "json_object" => {
-            bail_invalid!(
-                "response_format type 'json_object' is not supported on this \
-                 serve route (no enforcement exists; only json_schema strict \
-                 output is supported)"
-            );
+            // OpenAI's permissive JSON mode: any JSON object, no schema.
+            // Enforce it with the same pre-sampling subset compiler by
+            // compiling `{"type":"object"}` — an unconstrained object is
+            // still a constraint (no prose, no array) and it is not a
+            // silent downgrade.
+            let schema = serde_json::json!({ "type": "object" });
+            validate_json_schema_subset(&schema, "$")?;
+            Ok(Some(ResponseFormat { schema, name: None }))
         }
         "json_schema" => {
             let js = value
@@ -2277,6 +2282,7 @@ pub(crate) fn complete_request_attempt(
         .ok_or_else(|| invalid_request!("model is required"))?
         .to_owned();
     let images_base64 = request_images_base64(body.get("messages"))?;
+    let audio_base64 = request_audio_base64(body.get("messages"))?;
     // Acquire runtime, ensure model, and build the generate request while
     // holding the lock. Clone the engine handle before dropping the lock so
     // concurrent eligible requests can share the multiplexed transport.
@@ -2372,6 +2378,21 @@ pub(crate) fn complete_request_attempt(
             }
         } else if !images_base64.is_empty() {
             generate["images_base64"] = serde_json::json!(images_base64);
+        }
+        if let Some(audio) = audio_base64 {
+            // LFM3-Audio ASR path (Phase 5b): the daemon's generate_lfm3_audio
+            // route consumes `prompt` + `system` only (NOT `messages`), so the
+            // audio payload and the leading system message must be forwarded
+            // explicitly — "Perform ASR in English." never reaches the route
+            // otherwise. Scoped to the audio path: text routes render the
+            // system turn through `messages` already, and double-forwarding
+            // would duplicate it there. (Dropped in the lfm3-port merge — the
+            // re-homed CLI lost the audio pass-through and every
+            // input_audio request degraded to a text-only chat.)
+            generate["audio_base64"] = serde_json::Value::String(audio);
+            if let Some(system) = leading_system_message(&normalized_messages) {
+                generate["system"] = serde_json::Value::String(system);
+            }
         }
         for (key, config_key) in [
             ("temperature", "generation.temperature"),
@@ -2767,9 +2788,12 @@ pub(crate) fn complete_request_attempt(
         None => engine_clone.generate(&generate, &mut on_event),
     };
     if let Err(error) = &gen_result {
-        if error.to_string().contains("process restart required") {
+        let error = error.to_string();
+        if error.contains("process restart required") || error.contains("unload/reload required") {
             // The daemon exits after reporting a sticky GPU fault. Reap it now
-            // so the next request respawns it instead of racing that exit.
+            // so the next request respawns it instead of racing that exit. A
+            // poisoned or quarantined load stays alive and refuses every
+            // generate; the respawn is the unload/reload it asks for.
             drop(engine_clone);
             shared
                 .runtime
@@ -2929,32 +2953,22 @@ pub(crate) fn multi_slot_request_supported(body: &serde_json::Value) -> Result<(
             "images and tools together are not supported in experimental multi-slot".to_owned(),
         );
     }
-    // `stop` is unsupported, but an EMPTY stop (`[]` or `""`) is neutral —
-    // refusing it 400s a request that asks for nothing. Only a non-empty
-    // stop is refused (matches the daemon's `stop_nonempty` rule in
-    // slots.rs so the gateway and engine agree).
-    let stop_nonempty = match body.get("stop") {
-        Some(serde_json::Value::Array(a)) => !a.is_empty(),
-        Some(serde_json::Value::String(t)) => !t.is_empty(),
-        Some(v) => !v.is_null(),
-        None => false,
-    };
-    if stop_nonempty {
-        return Err("stop sequences are not supported".to_owned());
-    }
+    // `stop` is supported on the slot engine: the emitter's streaming matcher
+    // withholds the stop bytes and ends the turn. Validate the wire shape
+    // here (string / array, count and character caps) so every route agrees
+    // on what is a 400; an empty stop remains neutral.
+    hipfire_runtime::stop_sequence::parse_stop_field(body.get("stop"))
+        .map_err(|e| e.to_string())?;
+    // logprobs/top_logprobs: the slot engine forces AR and attaches
+    // per-token values, so this is not a refusal. Re-validate here so a
+    // direct caller of this gate gets the same 400 as the HTTP path.
+    validate_logprobs_request(body).map_err(|e| e.to_string())?;
     // `min_tokens` is a daemon decode-loop control; the slot engine has none.
     if body
         .get("min_tokens")
         .is_some_and(|v| !v.is_null() && v.as_u64() != Some(0))
     {
         return Err("min_tokens is not supported".to_owned());
-    }
-    if body.get("logprobs").and_then(serde_json::Value::as_bool) == Some(true)
-        || body
-            .get("top_logprobs")
-            .is_some_and(|value| !value.is_null())
-    {
-        return Err("logprobs are not supported".to_owned());
     }
     // Penalties are supported end-to-end on the slot engine (in-kernel
     // repeat/presence/frequency over a per-slot recent-token window, min_p in
@@ -3166,6 +3180,68 @@ pub(crate) fn openai_content_text(content: Option<&serde_json::Value>) -> String
             .collect(),
         Some(other) => other.to_string(),
     }
+}
+
+/// Extract the (single) `input_audio` content part from [OI]-shaped chat
+/// messages as base64 (bare or data-URI-wrapped WAV). Mirrors
+/// [`request_images_base64`]; feeds the daemon's `audio_base64` field
+/// (generate_lfm3_audio — the LFM3-Omni ASR route; Phase 5b).
+pub(crate) fn request_audio_base64(messages: Option<&serde_json::Value>) -> Result<Option<String>> {
+    let Some(messages) = messages.and_then(serde_json::Value::as_array) else {
+        return Ok(None);
+    };
+    let mut audio = None;
+    for message in messages {
+        let Some(parts) = message.get("content").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(serde_json::Value::as_str) != Some("input_audio") {
+                continue;
+            }
+            let payload = part
+                .pointer("/input_audio/data")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    invalid_request!("input_audio content part requires input_audio.data")
+                })?;
+            match part
+                .pointer("/input_audio/format")
+                .and_then(serde_json::Value::as_str)
+            {
+                None | Some("wav") => {}
+                Some(other) => {
+                    bail_invalid!("unsupported input_audio format '{other}': only wav is supported")
+                }
+            }
+            // Tolerate a data-URI wrapper (the daemon strips it too).
+            let payload = payload
+                .strip_prefix("data:")
+                .and_then(|rest| rest.split_once(',').map(|(_, tail)| tail))
+                .unwrap_or(payload);
+            if payload.is_empty() {
+                bail_invalid!("input_audio part has an empty base64 payload");
+            }
+            if audio.replace(payload.to_owned()).is_some() {
+                bail_invalid!("at most one input_audio part is supported per request");
+            }
+        }
+    }
+    Ok(audio)
+}
+
+/// First non-empty system message, for routes that consume the daemon's
+/// `system` field directly (the LFM3-Audio ASR path; Phase 5b).
+pub(crate) fn leading_system_message(messages: &serde_json::Value) -> Option<String> {
+    messages
+        .as_array()?
+        .iter()
+        .find(|message| message.get("role").and_then(serde_json::Value::as_str) == Some("system"))
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// The chat role a raw OpenAI message normalizes to; `None` for a role the
@@ -3613,7 +3689,8 @@ pub(crate) fn completion_json(completion: &Completion) -> serde_json::Value {
 /// tokens; drafted/rejected spec tokens never count). Terminator policy is
 /// per arch and pinned, not unified, for 0.4.1: Qwen AR/spec/batch count the
 /// EOS token, DS4 AR/spec and LFM batch do not
-/// (`spec_usage_counts_eos_for_qwen_not_ds4`).
+/// (`spec_usage_counts_eos_for_qwen_not_ds4`). The engine loop
+/// (`generation.engine_loop = engine`) never counts it, singleton or batch.
 pub(crate) fn completion_usage(completion: &Completion) -> serde_json::Value {
     let cached_tokens = completion
         .done
@@ -3658,6 +3735,10 @@ pub(crate) fn completion_timings(completion: &Completion) -> serde_json::Value {
         // on gfx1101 multi-slot. `hipfire.tok_s` carries the wall number
         // for clients that want it.
         "decode_tok_s": done.get("decode_tok_s"),
+        // Measured decode wall time (the span `decode_tok_s` divides by), so
+        // clients read decode time directly instead of deriving it from a
+        // rounded rate; the counterpart of `prefill_ms`.
+        "decode_ms": done.get("decode_ms"),
         "latency_ms": done.get("latency_ms"),
         "tau": done.get("tau"),
         "cycles": done.get("cycles"),
@@ -3682,6 +3763,9 @@ pub(crate) fn completion_timings(completion: &Completion) -> serde_json::Value {
         "spec_retired": done.get("spec_retired"),
         "spec_retired_at": done.get("spec_retired_at"),
         "ar_tokens": done.get("ar_tokens"),
+        // qwen35 DFlash speculate-vs-AR floor: policy, pinned prices,
+        // schedule, checkpoint decisions and observed window time.
+        "floor": done.get("floor"),
         "mtp_window_timings": done.get("mtp_window_timings"),
     })
 }
@@ -3693,6 +3777,7 @@ pub(crate) fn completion_hipfire(completion: &Completion) -> serde_json::Value {
         "tok_s": done.get("tok_s"),
         "prefill_tok_s": done.get("prefill_tok_s"),
         "decode_tok_s": done.get("decode_tok_s"),
+        "decode_ms": done.get("decode_ms"),
         "execution_mode": done.get("execution_mode"),
         "continuous_batch": done.get("continuous_batch"),
     });
@@ -4041,6 +4126,7 @@ mod tests {
                 "prefill_ms": 10.0,
                 "prefill_tok_s": 100.0,
                 "decode_tok_s": 40.0,
+                "decode_ms": 3175.0,
                 "latency_ms": 250.5,
                 "tok_s": 20.0,
             }),
@@ -4050,6 +4136,9 @@ mod tests {
         let timings = completion_timings(&completion);
         assert_eq!(timings["latency_ms"], 250.5);
         assert_eq!(timings["ttft_ms"], 12.5);
+        assert_eq!(timings["prefill_ms"], 10.0);
+        assert_eq!(timings["decode_ms"], 3175.0);
+        assert_eq!(completion_hipfire(&completion)["decode_ms"], 3175.0);
         // Absent latency stays null-like (serde_json::Value::Null via .get).
         let no_lat = completion_timings(&Completion {
             id: "req-lat".into(),
@@ -4892,8 +4981,10 @@ mod tests {
         .unwrap();
         assert!(unsup_ok.get("thinking_enabled").is_none());
         assert!(res_unsup_ok.warnings.is_empty());
+        // An explicit effort the template does not advertise is a request error that lists
+        // the supported values (it is never mapped to the default).
         let mut qwen_unknown = serde_json::json!({});
-        let qwen_unknown_resolution = apply_http_reasoning_request(
+        let qwen_unknown_error = apply_http_reasoning_request(
             &serde_json::json!({ "reasoning_effort": "ultra" }),
             &resolved,
             &mut qwen_unknown,
@@ -4901,13 +4992,14 @@ mod tests {
             true,
             &qwen_supported,
         )
-        .unwrap();
-        assert_eq!(qwen_unknown["reasoning_effort"], "medium");
-        assert_eq!(
-            qwen_unknown_resolution.effective_effort.as_deref(),
-            Some("medium")
+        .unwrap_err()
+        .to_string();
+        assert!(
+            qwen_unknown_error.contains("'ultra'")
+                && qwen_unknown_error.contains("supported values"),
+            "{qwen_unknown_error}"
         );
-        assert!(!qwen_unknown_resolution.warnings.is_empty());
+        assert!(qwen_unknown.get("reasoning_effort").is_none());
         assert!(apply_http_reasoning_request(
             &serde_json::json!({ "max_think_tokens": 999999 }),
             &resolved,
@@ -4936,18 +5028,21 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("thinking.type") && w.contains("dropped")));
-        let mut qwen_high = serde_json::json!({});
-        let res_qhigh = apply_http_reasoning_request(
+        // `high` is not mapped to `xhigh`: the ladder lacks it, so the request is refused.
+        let high_error = apply_http_reasoning_request(
             &serde_json::json!({ "reasoning_effort": "high" }),
             &resolved,
-            &mut qwen_high,
+            &mut serde_json::json!({}),
             ReasoningContract::QwenJinja,
             true,
             &qwen_supported,
         )
-        .unwrap();
-        assert_eq!(qwen_high["reasoning_effort"], "xhigh");
-        assert!(!res_qhigh.warnings.is_empty());
+        .unwrap_err()
+        .to_string();
+        assert!(
+            high_error.contains("'high'") && high_error.contains("supported values"),
+            "{high_error}"
+        );
         let completion = Completion {
             id: "chatcmpl_test".into(),
             created: 7,
@@ -5134,12 +5229,11 @@ mod tests {
         }
     }
 
-    /// Raw-template layer stays `xhigh` when the variable is undefined; the
-    /// CLI resolver supplies a concrete `medium`, which must render exactly like
-    /// an explicit `reasoning_effort: "medium"` request and differently from
-    /// the raw (undefined) xhigh default.
+    /// Raw-template layer stays `xhigh` when the variable is undefined; on a ladder that
+    /// advertises `medium` the CLI resolver supplies it, which must render exactly like an
+    /// explicit `reasoning_effort: "medium"` request and differently from the raw default.
     #[test]
-    fn qwen_effort_resolved_medium_renders_like_explicit_medium() {
+    fn qwen_effort_unset_renders_medium_where_advertised_else_the_template_default() {
         use hipfire_config::{resolve, NamedLayer};
         use hipfire_runtime::prompt_frame::{JinjaChatFrame, Message, Role};
         use hipfire_runtime::tokenizer::Tokenizer;
@@ -5195,14 +5289,28 @@ mod tests {
             serde_json::json!({ "reasoning_effort": "medium" }),
             &builtin,
         );
+        // Qwen3.8's ladder advertises `medium`: the unset default stays `medium` and renders
+        // exactly like an explicit `medium`, differently from the raw (undefined) xhigh default.
         assert_eq!(default_req["reasoning_effort"], "medium");
         let default_render = render(&default_req);
         assert_eq!(default_render, render(&explicit_req));
         assert!(default_render.contains("[I:MEDIUM]"));
-        // Raw template default (effort undefined) is untouched: xhigh.
         let raw_render = render(&serde_json::json!({ "thinking_enabled": true }));
         assert!(raw_render.contains("[I:XHIGH]"));
         assert_ne!(default_render, raw_render);
+        // A ladder without `medium` (Qwen4-35B-A3B's) omits the variable: its own default renders.
+        let mut no_medium_req = serde_json::json!({});
+        apply_http_reasoning_request(
+            &serde_json::json!({}),
+            &builtin,
+            &mut no_medium_req,
+            saddle_core::caps::ReasoningContract::QwenJinja,
+            true,
+            &["xhigh".to_string(), "high".to_string(), "low".to_string()],
+        )
+        .unwrap();
+        assert!(no_medium_req.get("reasoning_effort").is_none());
+        assert_eq!(render(&no_medium_req), raw_render);
         // Thinking off: effort omitted, closed think block, no instructions.
         let (off_req, _) =
             qwen_effort_request(serde_json::json!({ "enable_thinking": false }), &builtin);
@@ -8176,6 +8284,38 @@ mod tests {
         }
     }
 
+    /// `response_format` (json_object included) is validated and forwarded
+    /// only on the multi-slot route; the standard route keeps beta's
+    /// behaviour and neither validates nor enforces it.
+    #[test]
+    fn response_format_is_enforced_only_on_the_multi_slot_route() {
+        let resolved = contract_resolved_with_system("");
+        let body = |format: serde_json::Value| {
+            serde_json::json!({
+                "max_tokens": 16,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "response_format": format,
+            })
+        };
+        let json_object = body(serde_json::json!({ "type": "json_object" }));
+        let slot = project_request_contract(&json_object, &resolved, false, true)
+            .expect("json_object is accepted on the multi-slot route");
+        assert_eq!(
+            slot.response_format.expect("enforced").schema,
+            serde_json::json!({ "type": "object" })
+        );
+        let standard = project_request_contract(&json_object, &resolved, false, false)
+            .expect("the standard route does not validate response_format");
+        assert!(standard.response_format.is_none());
+        // A type the slot route refuses is not even read on the standard route.
+        let yaml = body(serde_json::json!({ "type": "yaml" }));
+        assert!(project_request_contract(&yaml, &resolved, false, true).is_err());
+        assert!(project_request_contract(&yaml, &resolved, false, false)
+            .expect("standard route ignores response_format")
+            .response_format
+            .is_none());
+    }
+
     /// vLLM-compatible `min_tokens`: absent/null/0 is neutral, an integer up
     /// to `max_tokens` passes through, anything else (above `max_tokens`,
     /// negative, fractional, string) is a typed 400.
@@ -8459,8 +8599,8 @@ mod tests {
         };
         let cases: Vec<(&str, Result<()>)> = vec![
             (
-                "experimental multi-slot does not support this request",
-                require_multi_slot_support(&serde_json::json!({"stop": ["\n"]})),
+                "invalid stop: every entry must be a string",
+                require_multi_slot_support(&serde_json::json!({"stop": [1]})),
             ),
             (
                 "top_logprobs requires logprobs to be true",
@@ -8513,9 +8653,9 @@ mod tests {
                 contract(serde_json::json!({"max_tokens": 8, "messages": [{"role": "x"}]})),
             ),
             (
-                "response_format type 'json_object' is not supported",
+                "response_format.type 'yaml' is not supported",
                 contract(serde_json::json!({
-                    "max_tokens": 8, "response_format": {"type": "json_object"}
+                    "max_tokens": 8, "response_format": {"type": "yaml"}
                 })),
             ),
             (
@@ -8609,10 +8749,27 @@ mod tests {
             }),
             "images and tools",
         );
-        err_contains(serde_json::json!({ "stop": ["\n\n"] }), "stop");
-        err_contains(serde_json::json!({ "stop": "END" }), "stop");
-        err_contains(serde_json::json!({ "logprobs": true }), "logprobs");
-        err_contains(serde_json::json!({ "top_logprobs": 5 }), "logprobs");
+        // Stop sequences are supported: both wire forms validate and pass.
+        assert!(ok(serde_json::json!({ "stop": ["\n\n"] })));
+        assert!(ok(serde_json::json!({ "stop": "END" })));
+        // Malformed stop shapes/limits are 400s with the shared parser text.
+        err_contains(serde_json::json!({ "stop": [1] }), "invalid stop");
+        err_contains(
+            serde_json::json!({ "stop": "x".repeat(65) }),
+            "invalid stop",
+        );
+        assert!(ok(serde_json::json!({ "logprobs": true })));
+        assert!(ok(
+            serde_json::json!({ "logprobs": true, "top_logprobs": 5 })
+        ));
+        err_contains(
+            serde_json::json!({ "top_logprobs": 5 }),
+            "requires logprobs",
+        );
+        err_contains(
+            serde_json::json!({ "logprobs": "yes" }),
+            "must be a boolean",
+        );
         // Non-neutral penalties are supported end-to-end on the slot engine
         // (in-kernel repeat/presence/frequency over a per-slot recent-token
         // window), so they are forwarded — no error here.
@@ -8643,14 +8800,12 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // json_object → REJECTED (typed error). This serve route has no
-        // json_object enforcement; silently dropping the requested
-        // constraint and returning success would be the "silent semantic
-        // downgrade" the spec forbids (§7.1/X2). It used to pass through as
-        // None — an unconstrained 200.
-        assert!(
-            validate_response_format(Some(&serde_json::json!({"type": "json_object"}))).is_err()
-        );
+        // json_object → enforced as the permissive object schema, not
+        // dropped as None and not rejected.
+        let jf = validate_response_format(Some(&serde_json::json!({"type": "json_object"})))
+            .expect("json_object is enforced")
+            .expect("json_object produces a schema");
+        assert_eq!(jf.schema, serde_json::json!({"type": "object"}));
 
         // Valid json_schema with a simple object schema.
         let rf = validate_response_format(Some(&serde_json::json!({

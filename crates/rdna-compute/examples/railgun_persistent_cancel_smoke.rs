@@ -6,7 +6,8 @@
 // cancel (lab only; run through the fabric on ONE gfx1201 card):
 //
 //   cargo run --release --features lab -p rdna-compute \
-//     --example railgun_persistent_cancel_smoke -- OUT.json [--arm-b-unsafe-escalation]
+//     --example railgun_persistent_cancel_smoke -- OUT.json \
+//     [--arm-b-unsafe-escalation | --arm-c-unsafe-blocking-timeout]
 //
 // Three PeaceMaker-emitted kernels (one wave32 workgroup each, emitted below
 // through the public `peacemaker_isa::Builder`, certified by `railgun-cert`,
@@ -44,8 +45,17 @@
 //     printed. Arm B can leave the card busy: the process exits right after
 //     writing the report, without running destructors, so the card needs a
 //     process restart (and possibly more) afterwards.
+//   * `ignore` (arm C, ONLY with `--arm-c-unsafe-blocking-timeout`, instead
+//     of arm B, run LAST): the same never-exiting kernel through the
+//     BLOCKING `WindowQueue::submit`, so the retained replay's own bounded
+//     wait times out and its wait-failure teardown inactivates the queue. That
+//     teardown MUST report `Quiescence::Unknown` (the completion signal never
+//     reaches zero; inactivation alone is not retirement), and the window
+//     teardown that follows MUST report `Unknown` and quarantine the device,
+//     never "retirement observed". Same exit-without-destructors caveat.
 //
-// Usage: railgun_persistent_cancel_smoke OUT.json [--arm-b-unsafe-escalation]
+// Usage: railgun_persistent_cancel_smoke OUT.json
+//        [--arm-b-unsafe-escalation | --arm-c-unsafe-blocking-timeout]
 // Exit 0 only when every assertion held.
 
 use std::sync::Arc;
@@ -62,6 +72,7 @@ use railgun::plan::{plan, CacheTable, Pm4Plan, RowPolicy};
 use railgun::watchdog::{FailureKind, ResolvedWatchdog};
 use railgun::window::{
     submit_queue_nowait, submit_queue_nowait_watched, NodeImage, QueueFailure, Quiescence,
+    WindowQueue,
 };
 use railgun::Binding;
 use rdna_compute::railgun_window::{HostPoisonCell, RailgunLoweringContext, RailgunWindowQueue};
@@ -481,7 +492,7 @@ fn finish(pass: bool) -> std::process::ExitCode {
 
 // ---------------------------------------------------------------- the smoke
 
-fn run(out_path: &str, arm_b: bool) -> Result<bool, String> {
+fn run(out_path: &str, arm_b: bool, arm_c: bool) -> Result<bool, String> {
     let mut gpu = rdna_compute::Gpu::init().map_err(|e| format!("gpu init: {e}"))?;
     if gpu.arch != "gfx1201" {
         return Err(format!(
@@ -686,10 +697,89 @@ fn run(out_path: &str, arm_b: bool) -> Result<bool, String> {
         },
         "arm_a": {"reps": reps, "normal_follow_up": normal_json},
         "arm_b": if arm_b { json!("pending") } else { json!("not run (no --arm-b-unsafe-escalation)") },
+        "arm_c": if arm_c { json!("pending") } else { json!("not run (no --arm-c-unsafe-blocking-timeout)") },
         "failures": fails,
         "pass": fails.is_empty(),
     });
     write_report(out_path, &report)?;
+    if arm_c {
+        // LAST: a never-exiting kernel through the blocking submit, so the
+        // retained replay's bounded wait fails and its teardown runs.
+        println!("arm C: poison-ignoring kernel, blocking wait timeout (unsafe); the card may need a process restart afterwards");
+        host_cell.store(0);
+        zero_out(&gpu, &out_buf)?;
+        let built_c = build_object(Probe::Ignore)?;
+        let facts_c = register(&mut gpu, &built_c)?;
+        let mut low_c = lower_probe(
+            &gpu,
+            &mut ctx,
+            &table,
+            &facts_c,
+            Probe::Ignore.symbol(),
+            &ka,
+            poison_binding,
+        )?;
+        let nodes_c = [NodeImage {
+            kernarg: &low_c.image,
+            grid: low_c.grid,
+        }];
+        let t0 = Instant::now();
+        let waited = WindowQueue::submit(&mut low_c.queue, &nodes_c, &[]);
+        let dt_c = t0.elapsed();
+        let torn = WindowQueue::teardown(&mut low_c.queue, ESCALATION);
+        let quarantine = gpu.railgun_device_quarantine();
+        let words_c = read_out(&gpu, &out_buf).unwrap_or([0; 4]);
+        check(
+            &mut fails,
+            matches!(&waited, Err(f) if f.quiescence == Quiescence::Unknown),
+            format!(
+                "arm C: blocking wait must fail with Quiescence::Unknown, got {:?}",
+                waited
+                    .as_ref()
+                    .err()
+                    .map(|f| (f.kind, f.quiescence, f.message.clone()))
+            ),
+        );
+        check(
+            &mut fails,
+            torn.quiescence == Quiescence::Unknown,
+            format!(
+                "arm C: teardown after the failed wait reported {:?}: {}",
+                torn.quiescence, torn.message
+            ),
+        );
+        check(
+            &mut fails,
+            quarantine.is_some(),
+            "arm C: device not quarantined after an unproven teardown",
+        );
+        let mut arm_c_json = describe(&waited, dt_c);
+        arm_c_json["out_words"] = json!(words_c);
+        arm_c_json["object"] = object_json(&built_c, &facts_c);
+        arm_c_json["teardown"] = json!({
+            "quiescence": format!("{:?}", torn.quiescence),
+            "message": torn.message,
+        });
+        arm_c_json["quarantine_reason"] = json!(quarantine);
+        println!(
+            "arm C: wait {:?} after {:.1} ms; teardown {:?}; quarantined {}",
+            waited.as_ref().err().map(|f| (f.kind, f.quiescence)),
+            ms(dt_c),
+            torn.quiescence,
+            quarantine.is_some()
+        );
+        report["arm_c"] = arm_c_json;
+        report["failures"] = json!(fails);
+        report["pass"] = json!(fails.is_empty());
+        write_report(out_path, &report)?;
+        let pass = fails.is_empty();
+        println!(
+            "railgun_persistent_cancel_smoke: {}",
+            if pass { "PASS" } else { "FAIL" }
+        );
+        // As arm B: skip every destructor and leave.
+        std::process::exit(if pass { 0 } else { 1 });
+    }
     if !arm_b {
         drop(low_d);
         drop(low_a);
@@ -866,23 +956,24 @@ fn run(out_path: &str, arm_b: bool) -> Result<bool, String> {
 fn main() -> std::process::ExitCode {
     let mut out = None;
     let mut arm_b = false;
+    let mut arm_c = false;
+    const USAGE: &str = "usage: railgun_persistent_cancel_smoke OUT.json [--arm-b-unsafe-escalation | --arm-c-unsafe-blocking-timeout]";
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--arm-b-unsafe-escalation" => arm_b = true,
+            "--arm-c-unsafe-blocking-timeout" => arm_c = true,
             a if out.is_none() && !a.starts_with("--") => out = Some(arg),
             _ => {
-                eprintln!(
-                    "usage: railgun_persistent_cancel_smoke OUT.json [--arm-b-unsafe-escalation]"
-                );
+                eprintln!("{USAGE}");
                 return std::process::ExitCode::from(2);
             }
         }
     }
-    let Some(out) = out else {
-        eprintln!("usage: railgun_persistent_cancel_smoke OUT.json [--arm-b-unsafe-escalation]");
+    let Some(out) = out.filter(|_| !(arm_b && arm_c)) else {
+        eprintln!("{USAGE}");
         return std::process::ExitCode::from(2);
     };
-    match run(&out, arm_b) {
+    match run(&out, arm_b, arm_c) {
         Ok(pass) => finish(pass),
         Err(e) => {
             eprintln!("railgun_persistent_cancel_smoke: {e}");

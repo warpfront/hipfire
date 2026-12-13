@@ -25,8 +25,9 @@ use crate::forward::{
     forward_prefill_batch_chunk, forward_prefill_batch_chunk_preuploaded,
     upload_prefill_batch_inputs, PrefillBatchScratch,
 };
+use hipfire_dispatch::batch_bodies::{BatchBodyLog, BatchTransport};
 use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTarget};
-use rdna_compute::replay::{ReplayCaptureSummary, ReplayController, ReplayState};
+use rdna_compute::replay::{ReplayCaptureSummary, ReplayController};
 use rdna_compute::{Gpu, GpuTensor};
 
 /// Owned deepseek4 model state — the future `ModelState::Deepseek4` payload and
@@ -41,10 +42,9 @@ pub struct Deepseek4Bundle {
     pub pbs: Option<PrefillBatchScratch>,
 }
 
-/// Thin verify scratch for the DSpark `DsparkDrafter` path. DeepSeek V4's SWA
-/// attention is stateless (no recurrent rewind needed between verify and
-/// commit_prefix), so the scratch carries no GPU buffers — the PBS lives in
-/// `state.dspark_verify_pbs` and is reused across windows.
+/// Thin verify scratch for the DSpark `DsparkDrafter` path. It carries no GPU
+/// buffers: the PBS lives in `state.dspark_verify_pbs` and is reused across
+/// windows, and the rejected-row rollback state in `state.verify_rollback`.
 pub struct Deepseek4DsparkScratch;
 
 /// Capture identity returned by the diagnostic DSpark retained-verify oracle.
@@ -388,6 +388,35 @@ impl Deepseek4Bundle {
                 .as_deref()
                 == Some("1")
             && (graph_batch == 0 || graph_batch == n_verify);
+        // Save what the window's rejected rows can destroy (SWA columns,
+        // compressor rings); `commit_prefix` restores it. A captured or
+        // retained body replays at other positions, so it arms every
+        // compressor. Retained replay is not ordered after HIP-stream work:
+        // the saves must land before it.
+        let armed = self
+            .state
+            .arm_verify_rollback(
+                gpu,
+                &self.config,
+                position,
+                n_verify,
+                graph_enabled || retained_enabled,
+            )
+            .and_then(|()| {
+                if retained_enabled {
+                    gpu.hip
+                        .device_synchronize()
+                        .map_err(|e| format!("sync after rollback arm: {e:?}"))
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(error) = armed {
+            self.state.dspark_verify_pbs = Some(pbs);
+            return Err(format!(
+                "Deepseek4Bundle::verify_block rollback arm: {error}"
+            ));
+        }
         let fwd_result = if graph_enabled {
             (|| -> Result<(), String> {
                 upload_prefill_batch_inputs(
@@ -487,67 +516,27 @@ impl Deepseek4Bundle {
                     block,
                     position as u32,
                 )?;
-
-                let mut controller = pbs.dspark_verify_pm4.remove(&n_verify).unwrap_or_else(|| {
-                    if aql_enabled {
-                        rdna_compute::replay::ReplayController::new_manual_aql()
-                    } else {
-                        rdna_compute::replay::ReplayController::new_manual_pm4()
-                    }
-                });
-                std::mem::swap(&mut gpu.replay, &mut controller);
-                let result = (|| -> Result<(), String> {
-                    if gpu.replay.should_route_pm4() {
-                        // Outside graph capture, `upload_prefill_batch_inputs`
-                        // uses synchronous H2D copies for every dynamic input
-                        // consumed by this retained body. The preceding DSpark
-                        // proposal and the prior verify result are likewise
-                        // materialized before the controller reaches this
-                        // call. A host stream synchronization here therefore
-                        // adds one full GPU pipeline bubble per verify window
-                        // without establishing any additional dependency.
-                        let first_observed = gpu.replay.replay_observation().count == 0;
-                        unsafe { gpu.replay.replay_pm4(position) }.map_err(|reason| {
-                            format!("DSpark verify PM4 replay B={n_verify}: {reason}")
-                        })?;
-                        if first_observed {
-                            eprintln!(
-                                "[ds4-dspark-verify-pm4] observed replay B={n_verify} position={position} identity={:?}",
-                                gpu.replay.prepared_route_identity()
-                            );
-                        }
-                        return Ok(());
-                    }
-                    if gpu.replay.should_route_aql() {
-                        let first_observed = gpu.replay.replay_observation().count == 0;
-                        unsafe { gpu.replay.replay_linear_aql(position) }.map_err(|reason| {
-                            format!("DSpark verify AQL replay B={n_verify}: {reason}")
-                        })?;
-                        if first_observed {
-                            eprintln!(
-                                "[ds4-dspark-verify-aql] observed replay B={n_verify} position={position} identity={:?}",
-                                gpu.replay.prepared_route_identity()
-                            );
-                        }
-                        return Ok(());
-                    }
-
-                    if matches!(gpu.replay.state(), ReplayState::Fallback | ReplayState::Hip) {
-                        return forward_prefill_batch_chunk_preuploaded(
-                            &self.config,
-                            &self.weights,
-                            &mut self.state,
-                            gpu,
-                            &pbs,
-                            block,
-                            position as u32,
-                        );
-                    }
-
-                    gpu.replay.begin_capture().map_err(|reason| {
-                        format!("DSpark verify PM4 begin capture B={n_verify}: {reason}")
-                    })?;
-                    let direct = forward_prefill_batch_chunk_preuploaded(
+                let transport = if aql_enabled {
+                    BatchTransport::Aql
+                } else {
+                    BatchTransport::Pm4
+                };
+                let log = BatchBodyLog {
+                    what: "DSpark verify",
+                    tag: "ds4-dspark-verify",
+                    dump: "DS4_DSPARK_PM4",
+                    inventory: hipfire_config::developer_var("HIPFIRE_DS4_REPLAY_INVENTORY")
+                        .ok()
+                        .as_deref()
+                        == Some("1"),
+                    sequence: hipfire_config::developer_var("HIPFIRE_DS4_REPLAY_SEQUENCE")
+                        .ok()
+                        .as_deref()
+                        == Some("1"),
+                };
+                let mut bodies = std::mem::take(&mut pbs.dspark_verify_pm4);
+                let body = |gpu: &mut Gpu| {
+                    forward_prefill_batch_chunk_preuploaded(
                         &self.config,
                         &self.weights,
                         &mut self.state,
@@ -555,90 +544,14 @@ impl Deepseek4Bundle {
                         &pbs,
                         block,
                         position as u32,
-                    );
-                    if let Err(error) = direct {
-                        gpu.replay.poison(format!(
-                            "DSpark verify PM4 capture body B={n_verify}: {error}"
-                        ));
-                        return Err(error);
-                    }
-                    gpu.hip.device_synchronize().map_err(|e| {
-                        format!("DSpark verify PM4 capture sync B={n_verify}: {e:?}")
-                    })?;
-                    let capture = gpu.replay.finish_capture().map_err(|reason| {
-                        format!("DSpark verify PM4 finish capture B={n_verify}: {reason}")
-                    })?;
-                    let launches = gpu.replay.recorded_launches().len();
-                    if hipfire_config::developer_var("HIPFIRE_DS4_REPLAY_INVENTORY")
-                        .ok()
-                        .as_deref()
-                        == Some("1")
-                    {
-                        let mut inventory = std::collections::BTreeMap::<String, usize>::new();
-                        for launch in gpu.replay.recorded_launches() {
-                            *inventory.entry(launch.kernel.clone()).or_default() += 1;
-                        }
-                        for (kernel, count) in inventory {
-                            eprintln!(
-                                "DS4_DSPARK_PM4_INVENTORY B={n_verify} kernel={kernel} count={count}"
-                            );
-                        }
-                    }
-                    if hipfire_config::developer_var("HIPFIRE_DS4_REPLAY_SEQUENCE")
-                        .ok()
-                        .as_deref()
-                        == Some("1")
-                    {
-                        for (index, launch) in gpu.replay.recorded_launches().iter().enumerate() {
-                            eprintln!(
-                                "DS4_DSPARK_PM4_SEQUENCE B={n_verify} index={index} kernel={}",
-                                launch.kernel
-                            );
-                        }
-                    }
-                    let contracts = match gpu.replay.probe_aql_contracts(gpu.device_id as usize) {
-                        Ok(contracts) => contracts,
-                        Err(reason) => {
-                            gpu.replay.poison(format!(
-                                "DSpark verify PM4 AQL contracts B={n_verify}: {reason}"
-                            ));
-                            eprintln!(
-                                "[ds4-dspark-verify-pm4] rejected B={n_verify}: contract probe: {reason}"
-                            );
-                            return Ok(());
-                        }
-                    };
-                    let prepared = if aql_enabled {
-                        gpu.replay
-                            .prepare_linear_aql_prefix(gpu.device_id as usize, launches)
-                            .map(|_| ())
-                    } else {
-                        gpu.replay
-                            .prepare_pm4_prefix(gpu.device_id as usize, launches)
-                            .map(|_| ())
-                    };
-                    match prepared {
-                        Ok(_) => eprintln!(
-                            "[ds4-dspark-verify-{}] ready B={n_verify} capture={capture:?} contracts={}/{} identity={:?}",
-                            if aql_enabled { "aql" } else { "pm4" },
-                            contracts.len(),
-                            capture.unique_kernel_count,
-                            gpu.replay.prepared_route_identity()
-                        ),
-                        Err(reason) => {
-                            gpu.replay.poison(format!(
-                                "DSpark verify retained prepare B={n_verify}: {reason}"
-                            ));
-                            eprintln!(
-                                "[ds4-dspark-verify-{}] rejected B={n_verify}: prepare: {reason}",
-                                if aql_enabled { "aql" } else { "pm4" },
-                            );
-                        }
-                    }
-                    Ok(())
-                })();
-                std::mem::swap(&mut gpu.replay, &mut controller);
-                pbs.dspark_verify_pm4.insert(n_verify, controller);
+                    )
+                };
+                // SAFETY: the upload above completes synchronously. Preflight drops
+                // tapes before it replaces the score slab or dense compressor caches.
+                // VMM growth preserves the cache base addresses.
+                let result =
+                    unsafe { bodies.run_window(gpu, n_verify, position, transport, &log, body) };
+                pbs.dspark_verify_pm4 = bodies;
                 result
             })()
         } else {
@@ -973,17 +886,22 @@ impl SpecTarget for Deepseek4Bundle {
         Ok((picks, captured))
     }
 
-    /// Advance `state.n_tokens` to reflect the committed prefix. DeepSeek
-    /// V4's SWA attention is stateless so no recurrent rewind is needed;
-    /// the next verify forward simply overwrites the rejected tail slots.
+    /// Commit the seed plus `accept_len` drafts of the verified `block`:
+    /// restore what its rejected rows destroyed in the finite rings (SWA
+    /// window, compressor windows; `crate::verify_rollback`) and advance
+    /// `state.n_tokens`. Every other cache is position-indexed: the next
+    /// verify rewrites the rejected rows before any row reads them.
     fn commit_prefix(
         &mut self,
-        _gpu: &mut Gpu,
-        _block: &[u32],
+        gpu: &mut Gpu,
+        block: &[u32],
         accept_len: usize,
         position: usize,
         _scratch: &mut dyn SpecScratch,
     ) -> Result<(), String> {
+        self.state
+            .rollback_verify(gpu, &self.config, position, block.len(), accept_len)
+            .map_err(|e| format!("Deepseek4Bundle::commit_prefix: {e}"))?;
         // Mirrors the old inline drafter:
         // `bundle.state.n_tokens = (position + committed.len()) as u64`
         // where `committed.len() = accept_len + 1` (accepted drafts + bonus).

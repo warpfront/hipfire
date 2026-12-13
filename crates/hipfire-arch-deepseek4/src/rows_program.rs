@@ -50,6 +50,7 @@ use crate::forward::{
     ensure_compressor, ensure_final_norm_compute, final_norm_compute_op, layer_rope_params,
     PrefillBatchScratch, POS_SLOTS_PER_LAYER,
 };
+use crate::routed_seal::{rows_consumer, verify_binding};
 use crate::{DeepseekV4Config, DeepseekV4State, DeepseekV4Weights};
 
 /// One window of rows.
@@ -329,6 +330,7 @@ pub(crate) fn rows_layer_program<'a>(
         layer_idx < cfg.num_hash_layers,
         projection,
         weights.mq2r_backend,
+        Some(weights),
     )?;
     push_mix(&mut program, cfg, pbs, gpu, true, rows);
     if let Some(slot) = capture_slot {
@@ -391,6 +393,7 @@ pub(crate) fn push_ffn<'a>(
     hash_routing: bool,
     projection: RowsProjection,
     backend: Mq2rBackend,
+    owner: Option<&DeepseekV4Weights>,
 ) -> Result<(), String> {
     program.push(
         Stage::HcPreFfn,
@@ -407,6 +410,7 @@ pub(crate) fn push_ffn<'a>(
             hash_routing,
             projection,
             backend,
+            owner,
         )?,
     );
     Ok(())
@@ -876,8 +880,9 @@ fn compressed_attention_rows<'a>(
             state.compressor_cache_placement,
             CompressorCachePlacement::Replicated
         )
-        && hipfire_config::developer_var("HIPFIRE_DEEPSEEK4_ATTN_TOPK_DIRECT")
-            .map(|s| s != "0")
+        && gpu
+            .flags
+            .deepseek4_attn_topk_direct
             .unwrap_or(gpu.arch == "gfx1151" && rows >= 64);
 
     // Compressor projections of the window (the B3 pack may have run them).
@@ -954,7 +959,7 @@ fn compressed_attention_rows<'a>(
                 } else {
                     (&pbs.comp_main_kv_batch, &pbs.comp_main_score_batch)
                 };
-                let op = compressor_op(
+                let mut op = compressor_op(
                     cfg,
                     weights,
                     state,
@@ -967,6 +972,13 @@ fn compressed_attention_rows<'a>(
                     Some((pos_slots, attn_slots)),
                 )?
                 .ok_or_else(|| format!("compressor does not run on layer {layer_idx}"))?;
+                // The last row's op stashes the whole window (every row's APE
+                // add has run by then).
+                if b + 1 == rows {
+                    op.stash = state
+                        .verify_rollback
+                        .compressor_stash(layer_idx, is_indexer, start_pos, rows);
+                }
                 program.steps.push(Step::KvCompress(op));
                 program.stages.push(Stage::Other);
             }
@@ -1032,12 +1044,7 @@ fn compressed_attention_rows<'a>(
             rope_theta: cfg.compress_rope_theta,
             route: attention::SparseIndexRoute::Batched {
                 cache,
-                wmma: h_idx == 64
-                    && d_idx == 128
-                    && (gpu.arch.starts_with("gfx11") || gpu.arch.starts_with("gfx12"))
-                    && hipfire_config::developer_var("HIPFIRE_DEEPSEEK4_INDEXER_WMMA")
-                        .map(|s| s != "0")
-                        .unwrap_or(true),
+                wmma: h_idx == 64 && d_idx == 128 && gpu.arch_caps.has_wmma(),
                 x_f16: &pbs.wmma_x_scratch_f16,
                 n_compressed: if capture_safe {
                     &pbs.n_compressed_4_arr
@@ -1265,6 +1272,9 @@ fn kv_compress_rows<'a>(
             local_row: state.compressor_cache_placement.global_to_local(first_row),
             event_positions,
         },
+        stash: state
+            .verify_rollback
+            .compressor_stash(layer_idx, is_indexer, start_pos, rows),
     })
 }
 
@@ -1278,6 +1288,7 @@ fn expert_ffn_rows<'a>(
     hash_routing: bool,
     projection: RowsProjection,
     backend: Mq2rBackend,
+    owner: Option<&DeepseekV4Weights>,
 ) -> Result<Step<'a>, String> {
     let rows = window.rows;
     let shared_w1 = layer.shared_w1.as_ref().unwrap();
@@ -1300,6 +1311,13 @@ fn expert_ffn_rows<'a>(
         // Hash layers without the static tid2eid table fall back to the
         // shared expert alone.
         && !(hash_routing && layer.tid2eid_host.is_empty());
+    // The batched rows kernels read the pointer tables themselves, so this reader verifies a
+    // mapped binding on its own (hash and score layers, trunk and MTP rows alike).
+    if do_routed {
+        if let Some(weights) = owner {
+            verify_binding(weights, layer_idx, rows_consumer(weights, layer_idx), None)?;
+        }
+    }
     let (router, routed) = if do_routed {
         let routing = if hash_routing {
             if window.tokens.len() < rows {
@@ -1744,6 +1762,8 @@ pub(crate) fn drafter_stage_program<'a>(
         false,
         projection,
         backend,
+        // A DSpark stage's experts are resident (the mapped owner refuses the sidecar).
+        None,
     )?;
     push_mix(&mut program, cfg, pbs, gpu, true, block);
     Ok(program)

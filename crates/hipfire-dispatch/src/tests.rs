@@ -797,6 +797,7 @@ const ALL_DTYPES: &[DType] = &[
     DType::FP8E4M3B128,
     DType::FP8E4M3PT,
     DType::HC8E4M3Row,
+    DType::Q8G256,
     DType::Raw,
     DType::MQ3I4G128R256,
     DType::MQ3I4G128R128,
@@ -2945,29 +2946,42 @@ fn moe_dtypes_mq6() -> MoeDtypes<'static> {
 fn mq3v25_route_requires_marker_flag_multirow_and_exact_arch() {
     use crate::families::gemm::mq3v25_route;
     for arch in ["gfx1100", "gfx1151", "gfx1200", "gfx1201", "gfx942"] {
+        let consumer = matches!(arch, "gfx1100" | "gfx1151" | "gfx1201");
         let mut flags = rdna_compute::FeatureFlags::for_test(arch);
         flags.iu4_prefill = Some(true);
-        let default_on = arch == "gfx1201";
-        assert_eq!(mq3v25_route(&flags, true, 8192, 4096), default_on, "{arch}");
-        assert!(!mq3v25_route(&flags, false, 8192, 4096), "{arch}");
-        assert!(!mq3v25_route(&flags, true, 1, 4096), "{arch}");
-
-        flags.mq3v25_a4 = Some(true);
-        let forced_on = matches!(arch, "gfx1100" | "gfx1201");
-        assert_eq!(mq3v25_route(&flags, true, 8192, 4096), forced_on, "{arch}");
-        assert!(!mq3v25_route(&flags, false, 8192, 4096), "{arch}");
-        assert!(!mq3v25_route(&flags, true, 1, 4096), "{arch}");
-        if arch == "gfx1100" {
-            assert!(!mq3v25_route(&flags, true, 8192, 4100));
-            assert!(!mq3v25_route(&flags, true, 64, 4096));
-        }
-        if arch == "gfx1201" {
-            // Speculative-verify widths stay on the fp16 WMMA route; A4 from 17 rows.
-            for n in [2, 3, 4, 8, 16] {
-                assert!(!mq3v25_route(&flags, true, n, 4096), "n={n}");
+        for a4 in [None, Some(true)] {
+            flags.mq3v25_a4 = a4;
+            assert_eq!(
+                mq3v25_route(&flags, true, 8192, 4096),
+                consumer,
+                "{arch} {a4:?}"
+            );
+            assert!(!mq3v25_route(&flags, false, 8192, 4096), "{arch}");
+            assert!(!mq3v25_route(&flags, true, 1, 4096), "{arch}");
+            if arch == "gfx1100" {
+                assert!(!mq3v25_route(&flags, true, 127, 4096));
+                assert!(mq3v25_route(&flags, true, 128, 4096));
+                assert!(mq3v25_route(&flags, true, 129, 4096));
+                assert!(mq3v25_route(&flags, true, 4097, 4096));
+                assert!(mq3v25_route(&flags, true, 8193, 4096));
+                assert!(!mq3v25_route(&flags, true, 8192, 4100));
+                assert!(!mq3v25_route(&flags, true, 64, 4096));
             }
-            for n in [17, 24, 64, 8192] {
-                assert!(mq3v25_route(&flags, true, n, 4096), "n={n}");
+            if arch == "gfx1151" {
+                assert!(!mq3v25_route(&flags, true, 255, 4096));
+                assert!(mq3v25_route(&flags, true, 256, 4096));
+                assert!(mq3v25_route(&flags, true, 8193, 4096));
+                assert!(!mq3v25_route(&flags, true, 8192, 4100));
+                assert!(!mq3v25_route(&flags, true, 64, 4096));
+            }
+            if arch == "gfx1201" {
+                // Speculative-verify widths stay on the fp16 WMMA route; A4 from 17 rows.
+                for n in [2, 3, 4, 8, 16] {
+                    assert!(!mq3v25_route(&flags, true, n, 4096), "n={n}");
+                }
+                for n in [17, 24, 64, 8192] {
+                    assert!(mq3v25_route(&flags, true, n, 4096), "n={n}");
+                }
             }
         }
 
@@ -3364,8 +3378,8 @@ fn mq6_hfq6_gemv_resolves_on_rdna1_rdna2_and_keeps_prior_archs() {
         GemvVariant::WithSwiGLUResidual,
     ];
     for arch in [
-        "gfx1010", "gfx1030", "gfx1031", "gfx1032", "gfx906", "gfx1100", "gfx1151", "gfx1200",
-        "gfx1201",
+        "gfx1010", "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
+        "gfx906", "gfx1100", "gfx1151", "gfx1200", "gfx1201",
     ] {
         let ctx = DispatchCtx::for_test(arch);
         for dtype in [DType::MQ6G256, DType::HFQ6G256] {

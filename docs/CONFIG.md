@@ -233,6 +233,7 @@ Stable/default-on and safety controls:
 | `fusions.force_unfused` | `false` | Force supported projection paths unfused. |
 | `fusions.npu_trunk` | `"auto"` | Flash-Next (Qwen4) trunk projection engine: `off\|auto\|on\|emulate` (case-insensitive). `auto` (default) resolves silently to `off` on every arch except gfx1151, with no NPU I/O or allocation. On gfx1151 it arms only when the load is eligible (Flash-Next, K=2560, stock MQ6G256V2 trunk projections, a single device without EP, the full 8192-row prefill scratch rung and enough free memory for it), the NPU firmware is readable, and the calibration matches the device/build/model identity and selects a nonempty family set (the built-in calibration is the normal path and applies on any Halo kernel/firmware/GPU PCI address, keyed by arch/build/model/epilogue/route; under `auto` each request picks its NPU family subset and pair plan from GPU/NPU rate scales learned live in this process, see [live rate scales](npu/npu-trunk.md#live-rate-scales-auto)); any refusal logs one `npu-trunk: off (reason)` line (prefixed `WARN` when the load qualifies but the NPU fails to arm) and the load continues GPU-only. The armed trunk pins 1,053,843,456 B of userptr arenas against `RLIMIT_MEMLOCK`; grant a bounded limit of 1,318,060,032 B (`LimitMEMLOCK=1318060032`, `ulimit -l 1287168`), see [host memlock limit](npu/npu-trunk.md#host-memlock-limit). `off` is the kill switch. `on` requires the NPU and `emulate` runs the bit-identical GPU emulation of the NPU numerics: both refuse an ineligible load or arch instead of falling back, and both tolerate a missing or mismatched calibration (logged as `calibration=none (forced)`; every family is used). |
 | `fusions.npu_trunk_calibration` | `""` | Empty resolves to `<hipfire home>/npu-trunk/calibration.json`; alias `npu_trunk_calibration`, env `HIPFIRE_QWEN4_NPU_TRUNK_CAL` (a non-empty path replaces the default). A calibration is `schema_version` 4 JSON that rejects unknown fields. A file at the path wins; only a **missing** file uses the compiled-in measured Halo calibration (stock route, or the overlay route of the load's trunk overlay), so an unreadable or invalid file is an error and never falls back to the built-in. A calibration file is an optional strict override and passes a strict key check (arch, GPU PCI address, NPU firmware, build, kernel release, model-index hash, epilogue, trunk route); `auto` treats a mismatch as GPU-only and never recalibrates. No file is required: the built-in calibration binds on the hard key fields only (arch, build, model-index hash, epilogue, trunk route) and applies on any Halo kernel, NPU firmware and GPU PCI address at margin 0.0; when those differ from the record the load logs one `npu-trunk: built-in Halo calibration (measured on kernel <k>, NPU firmware <fw>, GPU <bdf>) applies by arch/model/route; this host ...` line. Live rate scales correct its speed for the host (see [NPU trunk](npu/npu-trunk.md#live-rate-scales-auto)). Armed logs include `cal_source=file\|builtin`. No calibration/index I/O when effectively off. See [NPU trunk](npu/npu-trunk.md). |
+| `fusions.qwen35_npu_trunk` | `"off"` | Experimental qwen3.8-27b dense NPU stage: `off\|auto\|on\|emulate` (gfx1151, Linux). `on` runs the AR prefill in bank pairs (8192 + 512..8192 rows) with every GDN/FA in-projection on the NPU (5.66 GB of resident W8 panels); `emulate` runs the same W8 x A8 math on the GPU (5.2 GB twin, slow, parity only); `auto` pairs only where the built-in measured Halo calibration (`qwen3.8-27b.mq4`, keyed on its trunk index digest) prices the pair below GPU-only: full 8192 + 8192 pairs at every prefix, no bank B under about 2.3K rows; another model, arch or NPU firmware logs one `qwen35-npu: off` line and stays GPU-only. The first NPU fault turns the route off for the process and reruns that pair's rows GPU-only. Shorter tails and the DFlash prompt seed stay GPU-only. Env `HIPFIRE_QWEN35_NPU_TRUNK`. |
 | `memory.oom_guard` | `auto` | Memory preflight OOM guard — see [Memory](#memory). Gates the host available-memory headroom check (`MemAvailable` minus the CMA region) and, only when explicitly `off`, the load-time VRAM fit refusal of an explicit single-card Qwen VMM `max_seq`; the R9700 deployment-target VRAM-budget check always runs. Env: `HIPFIRE_OOM_GUARD`. |
 
 The following default-off keys are experimental kernel-route overrides. They
@@ -254,9 +255,8 @@ Architecture-gated default-on kernel routes (exact arch only; other arches keep 
 | Key | Default on | Opt out | Notes |
 |---|---|---|---|
 | `kernel.gfx1100_fa2_split_verify` | exact gfx1100 | `false` / `HIPFIRE_GFX1100_FA2_SPLIT_VERIFY=0`; parent `kernel.verify_attn=false` / `HIPFIRE_VERIFY_ATTN=0` | Uses FA2 split-KV S8 only inside the existing dense Qwen H24/KV4/HD256, Q8/Q8 VMM-KV, sequential B4..32 long-context verifier envelope; admission, capture and Redline guards are unchanged. Its split partial/merge reduction order is not byte-identical to the incumbent route; promotion is backed by logit KLD, a hard30 task tie and canonical-XTS DFlash A/B evidence. |
-| `kernel.gemma4_ple_branch_batched_prefill` | `auto`: exact gfx1100 and gfx1201 | `false` / `HIPFIRE_GEMMA4_PLE_BRANCH_BATCHED_PREFILL=0` | Exact-arithmetic batched PLE branch projections; gfx1101, gfx1102, gfx1151, gfx1200 stay off. Separate from `kernel.gemma4_ple_batched_prefill` (default off). |
+| `kernel.gemma4_ple_branch_batched_prefill` | `auto`: exact gfx1100, gfx1151 and gfx1201 | `false` / `HIPFIRE_GEMMA4_PLE_BRANCH_BATCHED_PREFILL=0` | Exact-arithmetic batched PLE branch projections; gfx1101, gfx1102, gfx1200 stay off. Separate from `kernel.gemma4_ple_batched_prefill` (default off). |
 | `kernel.gfx11_q8_fa2_wide` | `auto`: exact gfx1100 and gfx1151 (not gfx1100-only) | `false` / `HIPFIRE_GFX11_Q8_FA2_WIDE=0` | Whole-chunk Q8/Q8 FA2 prefill; requires `kernel.gfx11_fa2_prefill`. gfx1151 enabled deliberately in commit `ae9c5cf9d12a5a63ae60630637d22d00a4fc964e` via the twin CU-mode dispatch (same arithmetic, byte-identical). |
-| `kernel.gfx12_fp8_stream` | exact gfx1201 | `false` / `HIPFIRE_GFX12_FP8_STREAM=0` | RMSNorm+rotate producer → MQ4v2 FP8 pre-pass fusion; byte-identical outputs; other arches off. |
 | `kernel.pm_decode` | `auto`: exact gfx1201 | `false` / `HIPFIRE_PM_DECODE=0` | Loads the embedded, oracle-accepted PeaceMaker twins of the five W1 decode projection modules (`fused_qkvza_hfq4g256_mq4v2`, `fused_qkv_hfq4g256_mq4v2`, `fused_gate_up_hfq4g256_mq4v2`, `gemv_hfq4g256_multirow_default_mq4v2`, `gemv_hfq4g256_residual_mq4v2`) instead of compiling them with hipcc. Each image is pinned by bundle and ELF SHA-256 and refused on mismatch. Byte-identical outputs; the hipcc modules stay in the kernel pack for the opt-out; other arches never load the twins. |
 
 See [`env-vars.md`](env-vars.md) for the full per-variable rows.
@@ -277,6 +277,7 @@ Process-wide scalar policy is typed as well:
 | `hardware.uniform_vram_tolerance_gb` | `null` | Free-VRAM spread override; unset uses the compiled default. |
 | `generation.loop_guard_threshold` | `0` | Repeated 4-gram count that forces EOS; zero disables. |
 | `generation.loop_guard_window` | `256` | Token window inspected by the loop guard. |
+| `generation.engine_loop` | `"legacy"` | `legacy` or `engine` (G12 PoC, experimental). `engine` runs allowlisted routes on the shared engine loop over the mesh executor: Qwen4 AR and Qwen4 MTP / DFlash2 on a Single load, Gemma 4 AR and EAGLE, Inkling-2-Mini AR, Raon-1-mini AR and DFlash2 on one device, LLaMA AR and spec (arch 0 and arch 1), Qwen2 AR and spec (arch 7), and dots-ocr (arch 8, text and image). With `serve.vmm_batch`, Qwen4, Gemma 4, Inkling-2-Mini, LLaMA, Qwen2, and dots-ocr stage engine lanes and serve continuous batches on the N-request scheduler (a `topology.pp` load keeps the legacy loop). Read once per process; every `done` reports `loop`. The load ack's `engine` object tells which routes of the load run on the engine (`ar`, `verify`, with the reason when not), `session_reuse` and the staged `lanes`. With `engine`, a request that leaves the route it asked for lists each step in `fallback` on its `commit_ready` and `done`, also on a cancel: `{"kind": "no_admission" \| "engine_to_legacy" \| "spec_to_ar" \| "lane_to_resident", "reason": ...}`. A request that took its route has no `fallback`. |
 | `kernel.flash_partials_batch` | `null` | `null` or int 0–65536; prefill flash-attention scratch multiplier. |
 | `kernel.lm_head_f16` | `"auto"` | `auto`, `native`, `f16`, `f32`, `fp32`, `legacy`, plus numeric compatibility aliases `1`/`0`. |
 | `diagnostic.prompt_heat_limit` | `64` | Maximum token-heat rows. |
@@ -331,6 +332,86 @@ binary/registry locations, kernel cache, spill directory, and quant diagnostic
 output. Examples and tests may still inject compatibility variables before
 startup.
 
+### Kept developer flags with typed keys (HIPF-430)
+
+Developer flags kept on purpose by the HIPF-396 sweeps get a typed,
+process-scoped key whose env spelling is the flag, and a `FeatureFlags` field
+resolved once at GPU init; code reads the field, never the environment. The
+field type follows the flag: a plain switch is a `bool` key and field, a
+tri-state is an `auto`/`true`/`false` key and an `Option<bool>` field (`None` =
+the load- or arch-conditional default), a value-carrying flag is a nullable
+string key and an `Option<String>` field. A key added this way keeps the exact
+legacy grammar of its environment variable (see
+[`env-vars.md`](env-vars.md#manual--kept-developer-flags-kernel-side-hipf-430)),
+while `config set` and TOML use the schema grammar. The env grammar lives only in
+`promoted_flag_env_value` (`crates/hipfire-config/src/lib.rs`), which resolves
+each raw value to `1`, `0` or `auto` (or the raw string for a value-carrying
+key); the `FeatureFlags` reader tests only those resolved values. The
+`[developer]` spelling it replaces is a removed key that fails the load and names
+the replacement (see [Lifecycle status](#lifecycle-status)); the config test
+`promoted_flags_retire_their_developer_spelling` fails for a key with an env arm
+and no removed-key row. The TUI never arms a value-carrying key by accident:
+Enter on an empty buffer of a nullable string key keeps it unset. Restart the
+daemon after changing one.
+
+| Key | Env | Default | Effect |
+|---|---|---|---|
+| `kernel.cb_verify_pm` | `HIPFIRE_CB_VERIFY_PM` | `true` | `false` runs the byte-identical hipcc `_k32` twins of the 64..=128-row wide-verify kernels instead of the PeaceMaker bundle. |
+| `kernel.draft_collapse_off` | `HIPFIRE_DRAFT_COLLAPSE_OFF` | `false` | `true` disables the DFlash draft GEMM launch collapse (reference arm). |
+| `kernel.hidden_scatter_fuse_off` | `HIPFIRE_HIDDEN_SCATTER_FUSE_OFF` | `false` | `true` restores the DFlash hidden-ring row-copy loops (reference arm). |
+| `kernel.gate_up_bt` | `HIPFIRE_GATE_UP_BT` | `true` | `false` keeps the one-tile (bt1) gfx12 MQ V2 WMMA projection kernel at every batch; pinned by `docs/configs/batched-redline-pm4-product.toml`. |
+| `kernel.a4_slab` | `HIPFIRE_A4_SLAB` | `true` | `false` keeps the token-order gfx1201 A4 activation layout instead of the B-1 slab layout (byte-identical values). |
+| `kernel.qwen4_moe_ep_a8` | `HIPFIRE_QWEN4_MOE_EP_A8` | `"auto"` | Qwen4 A8 routed-MoE chain on exact gfx1201: `auto` inside EP prefill below the owner-routed floor only, `true` in every forward it serves, `false` never. The generic-route prefill of a non-Flash-Next geometry (Qwen4-35B-A3B) runs it on `auto` and `true`; `false` keeps its F32 expert route. |
+| `attention.qwen4_qsa_wmma_gather` | `HIPFIRE_QWEN4_QSA_WMMA_GATHER` | `true` | `false` keeps Qwen4 QSA prefill attention on the hg4 kernel instead of the gathered F16 WMMA route. |
+| `attention.qwen4_qsa_pooled_bf16` | `HIPFIRE_QWEN4_QSA_POOLED_BF16` | `true` | `false` drops the BF16 mirror of the pooled QSA index keys (exact gfx1151). |
+| `diagnostic.dump_hidden` | `HIPFIRE_DUMP_HIDDEN` | `null` | A file prefix arms the hidden-state / router-logit dumps (the empty string too). |
+
+The kept flags that already had a key are documented with them:
+`kernel.fp16`, `kernel.rocblas_off`, `kernel.hfq4g128_mmq`, `kernel.iu4_prefill`,
+`diagnostic.compiler.no_device_compiler` and `developer.qwen4_moe_sym_iu4`.
+
+Stage 2 (arch-crate and runtime flags). Value-carrying and multi-valued flags
+are nullable strings whose raw value the owning arch crate parses; readers
+without a `Gpu` use `FeatureFlags::process()`:
+
+| Key | Env | Default | Effect |
+|---|---|---|---|
+| `speculation.glimmer_spec_profit_guard` | `HIPFIRE_GLIMMER_SPEC_PROFIT_GUARD` | `true` | `false` keeps Glimmer greedy DFlash speculating when its windows lose to AR (pinned by `dense_rollback_gpu`). |
+| `topology.ep_peer_allreduce` | `HIPFIRE_EP_PEER_ALLREDUCE` | `"auto"` | Qwen3.5 EP prefill reduce: `auto` canonical rooted peer, `true` legacy unrooted peer, `false` RCCL. |
+| `topology.ep_peer_allreduce_decode` | `HIPFIRE_EP_PEER_ALLREDUCE_DECODE` | `"auto"` | EP decode all-reduce, same values as `topology.ep_peer_allreduce`. |
+| `diagnostic.ep_dump_pos` | `HIPFIRE_EP_DUMP_POS` | `null` | Comma-separated positions for the DeepSeek V4 EP residual fingerprint dump; set also keeps the forward off the TP graph. |
+| `topology.ep_unit_tail` | `HIPFIRE_EP_UNIT_TAIL` | `null` | Qwen4 EP D2 unit tail `T,F[,b=N]`; empty / `0` / `off` disables, unset is the shipped default. |
+| `topology.qwen4_ep_tail_borrow` | `HIPFIRE_QWEN4_EP_TAIL_BORROW` | `null` | Qwen4 EP prefill tail borrow: `0` off, `1` 8192 rows, an integer that many rows. |
+| `memory.qwen4_decode_share` | `HIPFIRE_QWEN4_DECODE_SHARE` | `null` | Qwen4 decode-share mode `auto`/`bind`/`bank`/`fixed`/`on`; anything else is off. |
+| `topology.qwen4_ep_expert_hotset` | `HIPFIRE_QWEN4_EP_EXPERT_HOTSET` | `null` | Qwen4 EP per-expert plan sidecar path; empty or `0` keeps whole-layer placement. |
+| `topology.qwen4_ep_draft_vocab_shard` | `HIPFIRE_QWEN4_EP_DRAFT_VOCAB_SHARD` | `null` | Qwen4 EP vocabulary-sharded MQ2 draft head: `1`/`true`/`on` requires it, other values off, unset follows the target exchange. |
+| `speculation.mtp_ar_floor` | `HIPFIRE_MTP_AR_FLOOR` | `true` | `false` disables the Qwen4 MTP AR floor (forced-route tests and oracles). |
+| `memory.qwen4_expert_stage` | `HIPFIRE_QWEN4_EXPERT_STAGE` | `null` | Qwen4 long-prefill expert staging: `1` on, `0` off, anything else the arch policy. |
+| `speculation.qwen4_mtp_draft_rounds` | `HIPFIRE_QWEN4_MTP_DRAFT_ROUNDS` | `"auto"` | Qwen4 batched MTP head rounds: `auto` on for EP >= 2 or stock-FP8, `true` always, `false` never. |
+| `speculation.qwen4_mtp_batched_fill` | `HIPFIRE_QWEN4_MTP_BATCHED_FILL` | `true` | `false` runs the serial Qwen4 MTP prompt fill (reference arm). |
+| `kernel.qwen4_penalty_prepass` | `HIPFIRE_QWEN4_PENALTY_PREPASS` | `true` | `false` applies Qwen4 sampling penalties on the host instead of the GPU prepass. |
+| `vision.vit_attn` | `HIPFIRE_VIT_ATTN` | `null` | Qwen3.5-VL tower attention `naive`/`qtiled`/`wmma`; anything else picks by arch. |
+| `vision.vit_gemm` | `HIPFIRE_VIT_GEMM` | `null` | `mb8` forces the register-blocked Qwen3.5-VL tower GEMM. |
+| `speculation.mtp_fill_fast` | `HIPFIRE_MTP_FILL_FAST` | `true` | `false` restores the Qwen3.5 MTP per-row prompt-fill concat loop. |
+| `speculation.mtp_fill_pm_gemm` | `HIPFIRE_MTP_FILL_PM_GEMM` | `true` | `false` restores the incumbent Qwen3.5 MTP prompt-fill GEMM. |
+| `speculation.dflash_prefill_device` | `HIPFIRE_DFLASH_PREFILL_DEVICE` | `true` | `false` restores the DFlash per-piece host capture at cold prefill. |
+| `speculation.dflash_prefill_scatter_fast` | `HIPFIRE_DFLASH_PREFILL_SCATTER_FAST` | `true` | `false` restores the DFlash per-block prefill scatter. |
+| `kernel.route_plan` | `HIPFIRE_ROUTE_PLAN` | `true` | `false` loads kernels lazily with nothing preloaded (route walks). |
+| `kernel.t5_gpu` | `HIPFIRE_T5_GPU` | `true` | `false` runs the diffusion T5/CLIP conditioning on the host f32 reference. |
+| `attention.raon_mirror_q8` | `HIPFIRE_RAON_MIRROR_Q8` | `null` | Raon MLA Q8 mirror: on / off / `force`; anything else fails the load. |
+| `kernel.raon_prefill` | `HIPFIRE_RAON_PREFILL` | `null` | Raon prefill `batched` (default) or `serial`. |
+| `speculation.raon_dflash_rollback` | `HIPFIRE_RAON_DFLASH_ROLLBACK` | `null` | Raon DFlash rollback `recurrence` (default) or `replay`. |
+| `kernel.raon_railgun` | `HIPFIRE_RAON_RAILGUN` | `null` | Raon railgun decode `auto` / on / off. |
+| `speculation.raon_verify_rowexact` | `HIPFIRE_RAON_VERIFY_ROWEXACT` | `null` | Raon row-exact verify blocks `auto` / on / off. |
+| `kernel.raon_shared_ffn` | `HIPFIRE_RAON_SHARED_FFN` | `null` | Quantizer only: Raon always-active FFN storage `qt44` / `q8f16` / `bf16`. |
+
+The kept runtime, prompt and CLI flags `HIPFIRE_DEFAULT_CHATML`,
+`HIPFIRE_NORMALIZE_PROMPT`, `HIPFIRE_PREFILL_BATCHED`, `HIPFIRE_MTP_MODE`,
+`HIPFIRE_TP_USE_RCCL`, `HIPFIRE_DFLASH_LOOKUP`, `HIPFIRE_SERVE_BATCH_SAMPLED`
+and `HIPFIRE_SERVE_BATCH_SPEC` are env aliases of existing keys and are read
+through the resolved config. `HIPFIRE_NO_REGISTRY_FETCH` stays a bootstrap
+variable (above).
+
 ### Qwen4 expert-parallel and NPU controls
 
 Typed schema keys (process-scoped, except `topology.ep_ar_wire`, which is per load):
@@ -342,6 +423,7 @@ Typed schema keys (process-scoped, except `topology.ep_ar_wire`, which is per lo
 | `topology.ep_ar_wire` | `"bf16"` | `bf16` or `f32` | No environment spelling; a per-load setting the CLI forwards in the load request (global or per-model `config.toml`, `hipfire config set topology.ep_ar_wire f32`). Only the Flash-Next two-card trunk shard reads it (`topology.ep = 2` over exactly two gfx1201 cards, `HIPFIRE_QWEN4_EP_TRUNK_SHARD` default on); every other load ignores it. It sets the wire format of the mixer (GDN `out_proj` / QSA `o_proj`) partials in the fused all-reduce: `bf16` (default) rounds each rank's f32 partial to bf16 before the fold; `f32` sends them unrounded and rounds `p0 + p1` once, which brings the KLD against the BF16 teacher below one card at about 2% decode cost on the story workload and about 2% prefill. The FFN partials always travel as bf16 (already bf16-exact). Numbers in [multi-gpu.md](multi-gpu.md#flash-next-ep-enabling-and-status). |
 | `fusions.npu_trunk` | `"auto"` | `off` \| `auto` \| `on` \| `emulate` | gfx1151, single device only; see the stable-controls table above. |
 | `fusions.npu_trunk_calibration` | `""` | path string | See the stable-controls table above. |
+| `fusions.qwen35_npu_trunk` | `"off"` | `off` \| `auto` \| `on` \| `emulate` | Experimental qwen3.8-27b dense NPU stage; see the stable-controls table above. |
 | `kernel.npu_spillover` | `false` | bool; env `HIPFIRE_NPU_SPILLOVER` | Opt-in, gfx1151-only XDNA NPU spillover sidecar. Needs a pulled, verified `.xdna.zip` sidecar declared by the registry entry: with the flag on and no declared sidecar the load stays GPU-only (one log line); a declared sidecar that is missing or fails verification fails the load with a `hipfire pull` hint. Never active on other architectures. |
 
 With `topology.ep` > 1 the loader refuses DFlash (including a draft path), DSpark, n-gram drafting, adaptive KV, an EAGLE drafter, an experts-per-token override and a non-`single` compute placement. Native MTP attaches only on an explicit request (`--spec mtp` / `speculation.mtp = "on"`; `auto` stays AR). Lane entry points, state snapshots and `HIPFIRE_MTP_SAMPLED_MODE=naive` are unsupported under Qwen4 EP.
@@ -353,32 +435,27 @@ The expert-staging levers have no typed schema key. They are `[developer]` keys 
 | `developer.fa_prefill_pm` | `HIPFIRE_FA_PREFILL_PM` | Q8_0 and native FP8: unset = on where qualified; explicit `true` / `1` or `false` / `0` wins | Codec-aware PeaceMaker full-causal prefill on exact gfx1201, H16/KV2/D256, 64..8192 query rows and context 1..262144. Q8_0 K/V and native FP8 E4M3 K/V use their own direct bodies after shared Q16 preconvert. FP8 token rows contain 512 codes and two f16 head scales (516 bytes); `FP8_KV_QUALIFIED` names exact gfx1201 for both PM routes. Unsupported codec/layout, replay recording and graph capture keep the incumbent route. Explicit `0` / `false` kills the route for that codec; this flag does not change auto KV selection. |
 | `developer.fa_prefill_pm_qprep` | `HIPFIRE_FA_PREFILL_PM_QPREP` | Q8_0 and native FP8: unset = on where qualified; explicit `true` / `1` or `false` / `0` wins | Exact F5 Q-prep fold nested under both flags resolved for the actual cache codec. FP8 requires both flags enabled; disabling PM retains the incumbent regardless of this flag. Requires whole PM admission, 64 rotary dimensions, non-legacy half-split RoPE and a plain eager full-causal single-chunk layer. The codec must match both tier-plan entries: the Q8 or FP8 batched cache writer and corresponding masked attention. K then V are written with the matching production writer before `fa_prefill_pm_direct_codec`. FP8 has its own qualified rows; Q8 qualification never enables FP8. |
 | `developer.moe_combine_v2` | `HIPFIRE_MOE_COMBINE_V2` | on where qualified (exact gfx1201) | Admitted grouped BF16-input combine v2; `false` / `0` restores the incumbent. Ordered top-k arithmetic is retained. |
-| `developer.moe_iu4_wide_tiles` | `HIPFIRE_MOE_IU4_WIDE_TILES` | on where qualified (exact gfx1201) | Admitted VRAM-resident symmetric IU4 gate/up runs use the existing NT8 pair when checked slot occupancy permits; `false` / `0` keeps incumbent tiles. |
-| `developer.prefill_iu4_producer_fused` | `HIPFIRE_PREFILL_IU4_PRODUCER_FUSED` | on where qualified (exact gfx1201) | Existing prefill RMSNorm/FWHT and SwiGLU/FWHT producers retain the exact eight-candidate IU4 search while avoiding separate preparation; `false` / `0` keeps the incumbent. |
 | `developer.moe_router_fused_prefill` | `HIPFIRE_MOE_ROUTER_FUSED_PREFILL` | on where qualified (exact gfx1201) | Prefill-only exact softmax/top-8/renormalization fusion; all existing shape/execution prerequisites apply. `false` / `0` keeps separate operations. |
 | `developer.moe_router_topk_multirow` | `HIPFIRE_MOE_ROUTER_TOPK_MULTIROW` | on where qualified (exact gfx1201) | Wave-per-row fused router (one wave32 per row, 8 rows per workgroup, any row count), byte-identical to the one-row fused router; requires fused-router admission. `false` / `0` restores the incumbent. |
 | `developer.moe_shared_prepared_iu4` | `HIPFIRE_MOE_SHARED_PREPARED_IU4` | on where qualified (exact gfx1201) | Reuses one prepared shared-expert IU4 activation for selector and gate/up consumers; `false` / `0` keeps per-consumer preparation. |
-| `developer.moe_rotate_i4_pm` | `HIPFIRE_MOE_ROTATE_I4_PM` | on where qualified (exact gfx1201) | Exact-gfx1201 PeaceMaker down-projection rotate/quantize twin of `qwen4_moe_rotate128_i4` (byte-identical); existing runtime-K, layout and execution admission remains required. `false` / `0` restores the HIP incumbent. |
-| `developer.prefill_iu4_c8_pm` | `HIPFIRE_PREFILL_IU4_C8_PM` | on where qualified (exact gfx1201) | PeaceMaker eight-candidate IU4 rotate/RMSNorm-rotate twins (byte-identical), nested beneath the resolved producer-fusion route; preserves rotated f32 side output and complete activation records. `false` / `0` restores the HIP producers. |
-| `developer.gdn_chunk_prep_pm` | `HIPFIRE_GDN_CHUNK_PREP_PM` | on where qualified (exact gfx1201) | PeaceMaker GDN chunk-prep twin (byte-identical) nested beneath the admitted MoE chunk-scan route; unsupported cases retain incumbent preparation. `false` / `0` restores the incumbent. |
 | `developer.moe_shared_down_sigmoid_epi` | `HIPFIRE_MOE_SHARED_DOWN_SIGMOID_EPI` | on where qualified (exact gfx1201) | Shared-expert sigmoid-gate epilogue in the existing HIP `full_add_v3` entry, not a PeaceMaker route. Retains the admitted FMA/residual arithmetic. `false` / `0` restores the separate gated residual add. |
+| `developer.qwen4_moe_wmma_chain` | `HIPFIRE_QWEN4_MOE_WMMA_CHAIN` | on where qualified (exact gfx1151 and gfx1100, Qwen4-35B-A3B grouped k8 prefill of 512+ rows) | The 35B routed experts run the F16 WMMA SwiGLU-epilogue chain of the sealed Flash-Next route (gate/up with BF16 SwiGLU rows, fused unscatter + FWHT128, BF16-row WMMA down, BF16-input combine) instead of F32 grouped rows + `moe_gate_up_unscatter_k8` + `silu_mul_f32` + `rotate_x_mq_128_v2`; `false` / `0` restores the F32 chain. |
+| `developer.qwen4_dflash2_rank_head` | `HIPFIRE_QWEN4_DFLASH2_RANK_HEAD` | off (exact gfx1201, Qwen4-35B-A3B DFlash2) | The draft head of DFlash2 ranks each draft row's vocabulary with an MQ2 copy of the MQ6 `lm_head` (kernel `dflash2_rank_head`), takes the top 4096, rescores them exactly with the MQ6 head's dot product and merges them to the per-row top-K the candidate selector reads, instead of the dense MQ6 head over all 248,320 rows. The selector input equals the dense head's whenever the dense top-K lies inside the ranked 4096; a row whose leading K+1 values tie takes the dense head for that window. `true` / `1` turns it on. |
 | `developer.gdn_qk_indexed` | `HIPFIRE_GDN_QK_INDEXED` | on where qualified (exact gfx1201) | Sequential Q8-state MoE prefill indexes key-head Q/K by value-head ratio instead of repeating Q/K; `false` / `0` restores repeat/copy. |
 | `developer.gdn_moe_pre_fused` | `HIPFIRE_GDN_MOE_PRE_FUSED` | on where qualified (exact gfx1201) | Admitted MoE prefill uses the existing fused sigmoid/conv/norm/repeat preamble; `false` / `0` keeps separate launches. |
 | `developer.gdn_moe_chunk_scan` | `HIPFIRE_GDN_MOE_CHUNK_SCAN` | on where qualified (exact gfx1201) | Admitted MoE prefill uses the existing GDN chunk scan with Q8 state and EF residual; `false` / `0` restores sequential processing. |
 | `developer.qwen4_moe_sym_iu4` | `HIPFIRE_QWEN4_MOE_SYM_IU4` | unset = requested on gfx1100 / gfx1151 / gfx1201 | Grouped symmetric IU4 MoE prefill route for Qwen4. A typed boolean: `true` / `1` requests it, `false` / `0` keeps the whole incumbent route. `hipfire config set developer.qwen4_moe_sym_iu4 false`, a TOML boolean (or `"false"`, `0`) and `HIPFIRE_QWEN4_MOE_SYM_IU4=false` all disable it, exactly like `0`; any other spelling (`on`, `yes`, `2`, an empty value) is rejected with `invalid value for developer.qwen4_moe_sym_iu4: expected a boolean: true, false, 1 or 0`, never ignored. The request also needs the IU4 producers built with exactly the two-candidate activation search: on gfx1201 that is `kernel.g12_a4c2` (default `true`), on gfx1151 `kernel.gfx11_a4_candidates = "2"` (default), and any other `-DIU4_A4_CANDIDATES` value in `diagnostic.compiler.hipcc_extra_flags` withdraws it. Layers whose routed-expert headers fail the symmetry check (asymmetric artifacts) stay on the incumbent route. On gfx1100 the route is requested by default like the other two (the shipped NT1 gate/up and down module with the K3 down producer; **TODO-evidence: default-on decision record, see the CHANGELOG entry**): unset and `true` / `1` request it, `false` / `0` kills it everywhere, and the regular prefill and the S1 `AggregateSymIu4` window route (receipt `aggregate-sym-iu4`, resolved with a symmetric MQ4 artifact and exactly the two-candidate activation search `-DIU4_A4_CANDIDATES=2` in `diagnostic.compiler.hipcc_extra_flags`) read the same request, so they always agree; any other candidate value withdraws it, and a forced-but-unsupported `=1` prints one diagnostic and keeps the incumbent. On gfx1201, owner-routed prefill therefore has no single request key: it follows this developer lever plus those typed keys; on gfx1100 owner-routed prefill stays on the F16 WMMA grouped route (this lever gates only the single-device IU4 arm and the S1 aggregate window). |
-| `developer.moe_sym_iu4` | `HIPFIRE_MOE_SYM_IU4` | unset = on by capability | Symmetric IU4 grouped routed-expert prefill route for qwen35 MoE artifacts whose loader-verified routed experts are symmetric qt44 gate/up + symmetric qt53 down (gfx1100, gfx1151 and gfx1201 PeaceMaker objects). A typed boolean like `developer.qwen4_moe_sym_iu4`; `false` / `0` is the kill switch and loads such an artifact with a WARNING onto its ~3.7x slower qt53 F32 prefill fallback. Without it, an arch lacking the objects (every arch but gfx1100, gfx1151 and gfx1201 today) or headers that fail verification refuse the load. Independent of `developer.qwen4_moe_sym_iu4`; an explicit `HIPFIRE_IU4_PREFILL=0` also disables it. Numerics: BF16 slot boundaries, A4 activations (Qwen KLD vs the fallback: +0.0136 gfx1100, +0.0160 gfx1151, +0.0205 gfx1201; A3B mq4rs prefill vs `=0` at pp512 / pp16384: 3.25x / 2.03x on gfx1100, 3.37x / 2.80x on gfx1151). See `docs/env-vars.md`. |
-| `developer.qwen4_moe_x_lds` | `HIPFIRE_QWEN4_MOE_X_LDS` | `auto` | Exact gfx1151 F16 WMMA MoE route: the grouped gate/up SiLU and down GEMMs take X-through-LDS entries, bytewise the per-wave entries. `auto` arms exactly when a layer's MoE runs on the F16 WMMA route (its symmetric IU4 arm, above, is not selected); the default IU4 route is unchanged. `1` forces it wherever admissible, `0` keeps the per-wave entries. See `docs/env-vars.md`. |
+| `developer.moe_sym_iu4` | `HIPFIRE_MOE_SYM_IU4` | unset = on by capability | Symmetric IU4 grouped routed-expert prefill route for qwen35 MoE artifacts whose loader-verified routed experts are symmetric qt44 gate/up + symmetric qt53 down (gfx1100, gfx1151 and gfx1201 PeaceMaker objects). A typed boolean like `developer.qwen4_moe_sym_iu4`; `false` / `0` is the kill switch and loads such an artifact with a WARNING onto its ~3.7x slower qt53 F32 prefill fallback. Without it, an arch lacking the objects (every arch but gfx1100, gfx1150, gfx1151 and gfx1201 today) or headers that fail verification refuse the load; an explicit `false` on gfx1150 keeps the fallback while the NT1 objects qualify. Independent of `developer.qwen4_moe_sym_iu4`; an explicit `HIPFIRE_IU4_PREFILL=0` also disables it. Numerics: BF16 slot boundaries, A4 activations (Qwen KLD vs the fallback: +0.0136 gfx1100, +0.0160 gfx1151, +0.0205 gfx1201; A3B mq4rs prefill vs `=0` at pp512 / pp16384: 3.25x / 2.03x on gfx1100, 3.37x / 2.80x on gfx1151). See `docs/env-vars.md`. |
 | `developer.ep_hot_units` | `HIPFIRE_EP_HOT_UNITS` | unset: discover `<model>.ep.hot-units`; `0` off; absolute path explicit | Flash-Next EP2 hot-unit loan sidecar: a calibrated host-read count per expert unit (`scripts/ep_hot_units.py`) that lets each rank keep its hottest calibrated host-demand units VRAM-resident on top of the ordinary placement, funded from the reserve census. Default on for an exact gfx1201 two-rank load with a per-expert unit plan, the reserve census and the D2 tail on, when the sidecar is present; no sidecar changes nothing. A discovered sidecar that does not bind is skipped with one log line; an explicit path that does not bind is a load error; any other value is a load error. Read once per load. Full semantics in `docs/env-vars.md` (`HIPFIRE_EP_HOT_UNITS`). |
 | `developer.ep_hot_loan_mib` | `HIPFIRE_EP_HOT_LOAN_MIB` | unset: the measured safe loan (768 MiB per rank); `0` off; positive integer MiB | Size of the hot-unit loan per rank, clamped to the measured safe loan with one log line; a non-integer value is a load error. Read once per load. Full semantics in `docs/env-vars.md` (`HIPFIRE_EP_HOT_LOAN_MIB`). |
 | `developer.qwen4_expert_stage` | `HIPFIRE_QWEN4_EXPERT_STAGE` | on for gfx1201 and, for the borrowed-donor (packed) stage, on any discrete device whose measured host-to-device link is narrow (< 16 GB/s); off for unified memory and an unmeasured link; `1` / `0` force | Long-prefill host-expert staging: a long forward borrows the VRAM of the last two resident expert layers as DMA stages (no dedicated VRAM) and restores them before it returns, so decode residency is unchanged. The restore copies are pinned host RAM on top of the placement's pinned experts (2 x 1,275 MiB on the Flash-Next packed artifact), reported separately in the `qwen4 long-prefill expert staging` log line. With the variable unset the load measures the link once per device (64 MiB pinned `hipMemcpyAsync` H2D, one warm-up then the best of 5 event-timed copies, GB/s = 10^9 B/s); on gfx1100 this happens before the expert placement is sized, because the narrow-link default prefill chunk (`prefill.chunk_rows`) sizes it, and fast arches and an explicit `HIPFIRE_PREFILL_CHUNK_ROWS` never probe for the chunk. The stage charge the placement applies reads only the probe-free switch (explicit value, else gfx1201), so a measured link changes which expert layers stay resident only through that 8192-row chunk. Slab and tier layouts, whose stage buffers are dedicated VRAM, stage only under that probe-free switch (explicit `1`, or gfx1201) and otherwise keep the zero-copy mapped reads. A failed probe is "unmeasured" and never narrow. Unified-memory devices are never copy-probed. gfx1201 (an R9700 in a Gen5 x16 slot included) keeps its existing default whatever the probe returns. |
 | `developer.qwen4_expert_stage_min_rows` | `HIPFIRE_QWEN4_EXPERT_STAGE_MIN_ROWS` | `min(2048, prefill chunk rows)`; a fixed `768` on a measured narrow discrete link off gfx1201; gfx1201 `2048` | Forwards with at least this many rows stage (integer ≥ 2, authoritative when set); smaller ones, decode and verify keep the mapped reads. The default is capped at the prefill chunk so a full chunk qualifies where the chunk is below 2048 (gfx1100 on a fast link: 1536); the narrow-link 768 is not lowered to the chunk, so a chunk admitted below 768 never stages. |
-| `developer.qwen4_expert_stage_capture` | `HIPFIRE_QWEN4_EXPERT_STAGE_CAPTURE` | on | `0` keeps the native-MTP prompt-fill tiles on the mapped reads. |
+| `developer.qwen4_expert_cache_inflight` | `HIPFIRE_QWEN4_EXPERT_CACHE_INFLIGHT` | `64` | Integer `1..=4096`: target for paired gate/up + down fills in flight, shared by the per-layer pools of the shared runtime cache core (each pool may keep `ceil(cap / pools)` in flight, at least one). Pending slots cannot be evicted or published; completed bytes are published only after GPU retirement and paired completion. Invalid explicit cache settings fail even when the cache is off. |
 | `developer.qwen4_decode_share` | `HIPFIRE_QWEN4_DECODE_SHARE` | `on` (unset or `auto`; `DECODE_SHARE_DEFAULT`) | Decode-share mode: `on` (default on admitted loads), `off` / `0` (and any unrecognised value), `bind`, `bank`, `fixed`. Lends the long-prefill scratch to a donor tail of the coldest resident experts' VRAM (mirrored in pinned host RAM, read through a BorrowPrefill expert view while borrowed, restored after the prompt) and, in `on`, charges only the dedicated forward in the expert-placement reserve so the hot budget grows by the difference. Scope: exact gfx1201, single device, ranked hot set, compact scratch plan; refused (silently unless set explicitly) with EP, a pp band, the NPU trunk, S1, DFlash, a CPU expert split, continuous batching or a chunk of 512 rows or fewer. An explicit `developer.qwen4_expert_hot_budget_mib` does not grow, so `on` becomes `off` for that load. `bind` (second expert view only), `bank` (owned test scratch) and `fixed` (real donor tail, plain budget) are A/B controls. Disable with `HIPFIRE_QWEN4_DECODE_SHARE=off`. Admission, the placement charge, the loan protocol and the log lines are in the `HIPFIRE_QWEN4_DECODE_SHARE` row of [env-vars.md](env-vars.md). |
 | `developer.qwen4_decode_share_verify` | `HIPFIRE_QWEN4_DECODE_SHARE_VERIFY` | off | `1` verifies the donor tail against its host mirror right after materialization and, in `fixed` / `on`, after every donor restore (debug oracle; a mismatch fails the load or poisons the loan). |
 | `developer.qwen4_decode_share_sync` | `HIPFIRE_QWEN4_DECODE_SHARE_SYNC` | off | `1` host-waits for the donor restore right after it is enqueued (A/B timing; puts the restore inside TTFT). `fixed` / `on` only. |
 | `developer.qwen4_decode_share_log` | `HIPFIRE_QWEN4_DECODE_SHARE_LOG` | off | `1` logs one line per donor borrow epoch (tiles, class span, zeroed and restored MiB, host wait ms). `fixed` / `on` only. |
 | `developer.qwen4_d2_default` | `HIPFIRE_QWEN4_D2_DEFAULT` | unset = measured selector | Typed boolean (`true` / `1`, `false` / `0`; any other spelling is rejected, never ignored). The per-load D2 measured default of an unset `memory.offload_exec` (see the "D2 measured default" bullet of the partial-offload section): unset runs the measured decode-cost comparison (the production CPU arm on the model's real host experts plus the copy-transport handoff, against PCIe from live link samples; D2 only when at least 15% faster), `true` turns the D2 CPU split on for every host-placed Flash-Next layer it can serve (hot-set tier layers, un-tiered host-mapped aggregate QT44/QT53 layers and host-mapped expert-slab layers whose present experts all have a CPU decoder) without the comparison (lab and receipt runs), `false` never arms it. An explicit `memory.offload_exec` always wins over both values, and `true` does not bypass unified memory or an unsupported layer. Decode and `<=4`-row verify only; prefill, placement and host allocations are unchanged. |
-| `developer.qwen4_mtp_head_d2` | `HIPFIRE_QWEN4_MTP_HEAD_D2` | unset = follows the trunk's D2 | Typed boolean (`true` / `1`, `false` / `0`; any other spelling is rejected, never ignored), read once per load when the native MTP head attaches. Unset and `true` run the head's routed experts (`mtp.layers.0.mlp.experts.*`, host-mapped, 512 experts / top-10) on a rows=1 D2 CPU split executor instead of reading them over the link, **only when the trunk's D2 split is armed on the same load** (a fast-link card whose D2 default is off keeps the PCIe-read head) and the bundle is not expert-parallel; a head with a keep mask or a refused split admission keeps the GPU route. `false` / `0` never arms (the kill) and keeps the pre-L7 GPU head byte-for-byte; the only difference is one `off` load line. Return/ready/join transports are the trunk's process snapshot (`HIPFIRE_QWEN4_D2_RETURN/READY/JOIN`); there is no head-specific transport knob. Only draft numerics move (CPU arm vs the GPU grouped kernel, ULP level): the exact verify fixes every target token. Cost: +40 B device (`masked_indices`) and 112,760 B pinned host; the trunk's executors, capacity rows and census are unchanged. Every load prints one line, `qwen4 MTP head D2: armed (rows=1, ...)` or `qwen4 MTP head D2: off (<reason>)`. The head step is eager-only: under graph capture an armed head returns an error, never a GPU fallback. |
 | `developer.qwen4_mtp_head_resident` | `HIPFIRE_QWEN4_MTP_HEAD_RESIDENT` | off | Typed boolean (`true` / `1`, `false` / `0`; any other spelling is rejected, never ignored), read once per single-card load. `true` keeps the native MTP head's routed experts (`mtp.layers.0.mlp.experts.gate_up_proj` / `down_proj`, 512 experts at 2.61 MB, 1,275 MiB, MQ4G256V2 / MQ4G128V2) VRAM-resident instead of host-mapped through the ordinary resident tensor path, charging the bytes against the expert hot set's budget as non-expert weight (512 fewer hot trunk experts). A load that cannot afford them, has no applied ranked hot set or no attached head refuses the knob with one `qwen4 MTP head resident: refused (...)` line and keeps the host-mapped head. A resident head never arms the head D2 split (`qwen4 MTP head D2: off (HIPFIRE_QWEN4_MTP_HEAD_RESIDENT ...)`); the head then runs the GPU kernel, so the contract against head-on-D2 is the D2 KLD contract below (CPU accumulation order differs), compared by target ids and tau, not byte identity. |
 | `developer.qwen4_d2_window_rows` | `HIPFIRE_QWEN4_D2_WINDOW_ROWS` | unset = `8` on exact gfx1100 (aggregate/tier/whole-layer owners; slab recipes and EP keep `4`), `4` on every other arch; `4` is the kill on gfx1100 | Integer `4`..`8` (anything else refuses the load). Widens the D2 split's qualified whole-window verify from 4 rows to `N` without the lab-wide `HIPFIRE_QWEN4_WIDE_VERIFY_ROWS` override: executors built for `N` rows, the CPU arm serves windows up to `N` (no PCIe fallback), the native-MTP `auto` K cap follows (`min(GPU row-exact rows, N) - 1`, `N=8` is K7). Prefill, lanes, EP and the D1 splice are unchanged. See "D2 wide-window sweep" in the D2 status notes. |
 | `developer.qwen4_slowlink_prefill` | `HIPFIRE_QWEN4_SLOWLINK_PREFILL` | unset = AUTO default selector: automatic candidate selection from 1,537 rows (first genuinely multi-chunk request, one row past the 1,536-row tile bound); `0` kill switch; `1` forces the shipping-path candidate | **S1 slow-link layer-major prefill; AUTO is the default selector.** A typed boolean (`true`/`1`, `false`/`0`; any other spelling is a load error). Unset runs the automatic candidate selector on a load and request that satisfy every check below; `1` forces the shipping-path candidate (a capacity shortfall fails the load with its exact byte deficit instead of falling back to the incumbent); `0` is the kill switch and forces the incumbent, and the automatic selector never probes the link on a killed load. Considered only on exact gfx1100 with a discrete device whose measured pinned host-to-device link is narrow (< 16 GB/s; the existing cached probe, never the card's own sysfs width), the qualified MQ4 packed Flash-Next recipe, a single-device whole-model auto-placed load and a long enough context, with a request of at least 1,537 rows (automatic and forced share that floor); a short context, a fast link, unified memory or an unmeasured link never selects it under either selector, and neither does expert parallelism, a pipeline band, a hot set, `whole-first`, an explicit `developer.qwen4_expert_vram_layers`, the CPU expert splice, an expert-keep artifact, a selected NPU trunk or externally captured prefill; each of these is the incumbent before any reserve or mutation. An explicit `developer.qwen4_expert_stage` = `0` is an opt-out of this route too. When selected, the load admits placement for it first: the purpose's mixer tile (768 rows for the product profile that every state, headroom, greedy and perf cell runs on; 512 rows for the primitive self-test profile that proves kernel correctness only), the prompt arena, a dedicated double-buffered expert ring plus one next-layer lookahead page store and the session boundary state are charged together against the actual post-initialization free device memory, and the placement keeps the largest trunk-layer resident count that fits (ten preferred, never a floor; zero is valid when the base budget fits and a host layer remains). Each host layer's routed experts then cross the link once per admitted window (layer by layer, the next layer's weights prefetched during the current layer's compute) instead of once per prefill chunk; route-dependent work is never run early. It is not bitwise the incumbent's 8,192-row manifest: the gate requires same-route determinism, exact greedy ids against the beta autoregressive route and the paired code24 decode KLD verdict. Receipts (`Qwen4Bundle::slowlink_receipt`) report the route actually run, its windows, bytes and spans. Measured base on the XTX at pp16384 is 1,738.9-1,750.2 tok/s (accepted release, ~1.87x beta); 2,000 tok/s is not a release block. The intended followup is the quality-gated PLACE + IU4 candidate (ordered resident-layer placement, `developer.qwen4_slowlink_resident_layers`, plus the gfx1100 explicit-opt-in IU4 window route `AggregateSymIu4`, above); QSA is excluded (fails 4K, repaired separately, never part of this stack) and no qualified performance beyond the measured base is claimed. The validation contract and its current evidence are in [`VALIDATION.md`](VALIDATION.md#s1-slow-link-layer-major-prefill-claim-scoped). |
@@ -386,11 +463,8 @@ The expert-staging levers have no typed schema key. They are `[developer]` keys 
 | `developer.qwen4_sp_touched` | `HIPFIRE_QWEN4_SP_TOUCHED` | unset = on for exact gfx1100, off elsewhere; `0` kills | Typed boolean (`true` / `1`, `false` / `0`; any other spelling is rejected, never ignored), read once per Qwen4 load. Unset runs SP's touched-only mode on exact gfx1100 (the default, exact: byte-identical to the stream-all sweep) and not on other architectures; `false` / `0` is the kill switch and `true` / `1` asks for it on any arch (all but gfx1100 decline by name). The mode: the S1 slow-link prefill runs its own per-panel pipeline on the same short windows as `developer.qwen4_sp`, but streams only the experts each host layer routes to (one selective ring schedule, no CPU expert, no K2-ized F32-tail tile, no pinned owner, no new VRAM), byte-identical to the stream-all sweep. Admission needs an admitted S1 profile, exact gfx1100, the `Aggregate` or `AggregateSymIu4` window route, an S1 window of at least 2,048 rows and a ring with one page per 32 experts; a failed rule is a sticky named `sp: <reason>` decline that leaves S1 unchanged. With `developer.qwen4_sp` also on, the hybrid mode wins. Full semantics in `docs/env-vars.md` (`HIPFIRE_QWEN4_SP_TOUCHED`). |
 | `developer.qwen4_expert_vram_layers` | `HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS` | unset (automatic placement) | `N` keeps the routed experts of trunk layers before `N` in VRAM and places layers at or past `N` in pinned host RAM. |
 | `developer.qwen4_slowlink_resident_layers` | `HIPFIRE_QWEN4_SLOWLINK_RESIDENT_LAYERS` | unset or `front` = leading layers `0..N` | PLACE: which trunk layers an admitted S1 slow-link load keeps resident; the COUNT `N` stays the admission's decision. `front` (default, case-insensitive) is the incumbent placement; `spread` is the evenly-spaced set; otherwise a comma list of exactly `N` distinct layer indices. Any other value fails the S1 load naming the variable; MTP-layer experts stay host-mapped on this single-card path (an expert-parallel load keeps each rank's owned slice VRAM-resident). Full semantics in `docs/env-vars.md` (`HIPFIRE_QWEN4_SLOWLINK_RESIDENT_LAYERS`). |
-| `developer.qwen4_expert_hotset` | `HIPFIRE_QWEN4_EXPERT_HOTSET` | unset: `<model>.expert-hotset` is used when it exists (gfx1201, and exact gfx1100 as part of the tier package `developer.qwen4_expert_hotset_gfx1100`) | Lever1 expert hotset, a decode-ranked per-expert VRAM placement (sidecar `kind` `hipfire.qwen4.expert_hotset`, version 1; format and binding in `docs/env-vars.md` and below). Unset applies the sidecar beside the model when one exists; `0` is the kill switch (whole-layer placement); an absolute path names the sidecar explicitly; a relative or empty value is a policy error. A sidecar that does not apply (missing, unreadable, bound to another base, wrong dimensions, another architecture, explicit `developer.qwen4_expert_vram_layers`) keeps whole-layer placement and never fails the load. The expert budget keeps a 512 MiB VRAM margin. |
+| `developer.qwen4_expert_hotset` | `HIPFIRE_QWEN4_EXPERT_HOTSET` | unset: `<model>.expert-hotset` is used when it exists (gfx1201, and exact gfx1100 as part of the tier package `memory.qwen4_expert_hotset_gfx1100`) | Lever1 expert hotset, a decode-ranked per-expert VRAM placement (sidecar `kind` `hipfire.qwen4.expert_hotset`, version 1; format and binding in `docs/env-vars.md` and below). Unset applies the sidecar beside the model when one exists; `0` is the kill switch (whole-layer placement); an absolute path names the sidecar explicitly; a relative or empty value is a policy error. A sidecar that does not apply (missing, unreadable, bound to another base, wrong dimensions, another architecture, explicit `developer.qwen4_expert_vram_layers`) keeps whole-layer placement and never fails the load. The expert budget keeps a 512 MiB VRAM margin. |
 | `developer.qwen4_expert_hotset_policy` | `HIPFIRE_QWEN4_EXPERT_HOTSET_POLICY` | unset: `ranked` | Developer-only, default-off placement policy for the Qwen4 expert hotset on exact gfx1201. `ranked` (the default, also when unset) is the current ranked per-expert hotset, unchanged. `whole-first` runs the same baseline whole layers as `developer.qwen4_expert_hotset` = `0` (same placement, materialization and route; no partial or tiered layers, no mixed experts, hot experts = 0), does not consult the sidecar even when `developer.qwen4_expert_hotset` names a path, and keeps the baseline long-prefill staging, charged to the same budget. Any other value is a load error naming the variable; where no hot set could apply (pipeline-parallel band, expert parallelism, explicit `developer.qwen4_expert_vram_layers`, unified memory) it is ignored with one log line, and gfx1100 ignores it silently. It preserves decode safety but may lose the ranked hotset's long-prefill gain, and decode and prefill may not both fit in the available memory; no new performance claim. Details in `docs/env-vars.md`. |
-| `developer.qwen4_expert_hotset_gfx1100` | `HIPFIRE_QWEN4_EXPERT_HOTSET_GFX1100` | unset = ON on exact gfx1100; `0` turns the package off | The one switch of the gfx1100 (7900 XTX) Flash-Next single-card tier package, default ON on exact `gfx1100` (no effect on any other arch): the default sibling `<model>.expert-hotset` applies, S1 prefill runs over the tier plan (`developer.qwen4_s1_tier`), a non-S1 hot set uses the census reserve (`developer.qwen4_expert_hotset_census_reserve`), tier D2 splits use event readiness (`developer.qwen4_d2_ready`) and mixed layers the CP-wait join (`developer.qwen4_d2_mixed_cpwait`). `0` returns every member to its previous default; each member's own key wins over the package. An explicit `developer.qwen4_expert_hotset` path (any arch) and the `0` kill are unchanged. |
-| `developer.qwen4_s1_tier` | `HIPFIRE_QWEN4_S1_TIER` | unset = ON on exact gfx1100, off elsewhere | Developer; default ON on exact gfx1100 as part of the tier package (`0` is the kill): `1` admits S1 slow-link prefill over an applied ranked hot set (every layer streams; hot experts are copied device-to-device into the panel pages, cold ones over the link; zero whole layers resident; the hot-set budget follows the S1 reserve). Unset, a hot set declines S1 as before. |
-| `developer.qwen4_expert_hotset_census_reserve` | `HIPFIRE_QWEN4_EXPERT_HOTSET_CENSUS_RESERVE` | unset = ON on exact gfx1100, inert elsewhere | Developer; default ON on exact gfx1100 as part of the tier package (`0` is the kill): `1` sizes the gfx1100 hot-expert payload from the reserve census plus the 1 GiB runtime budget of the S1 admission instead of `max(historical floor, census)`; lowers the reserve only, margin and tables unchanged, inert off gfx1100. |
 | `developer.qwen4_tier_counters` | `HIPFIRE_QWEN4_TIER_COUNTERS` | unset (off) | Developer-only diagnostic: `1` counts hot / CPU-cold / PCIe-cold distinct experts per D2 split layer call and prints one `[tier-counters]` aggregate per request (next cold prefill) and at unload (D2 armed only). |
 | `developer.ep_peer_allreduce_decode` | `HIPFIRE_EP_PEER_ALLREDUCE_DECODE` | unset (canonical) | `1` selects the legacy unrooted peer all-reduce diagnostic, `0` selects RCCL. |
 
@@ -614,8 +688,7 @@ to the exact F32 state on every arch, gfx1151 and gfx1100 included. On exact gfx
 `kv_cache = "fp8"` (same geometry requirement, refused rather than rewritten
 when the model does not meet it). On every other arch `auto` never picks
 `q8`; an explicit `q8` needs head_dim 256.
-On gfx1151 and gfx1100 the decode attention follows the K/V format under the
-`HIPFIRE_QWEN4_QSA_DECODE_SPLITK` switch (`=0` disables both routes): split-KV
+On gfx1151 and gfx1100 the decode attention follows the K/V format: split-KV
 for q8 K/V (exact gfx1151 and exact gfx1100), split-K for the F32 state
 (exact gfx1151 only). Both are KLD-gated, not bit-exact against the per-head
 kernel.
@@ -774,12 +847,6 @@ allocations (about 1.9 GiB measured on Strix Halo), so it does not cover it
 either. A growth allocation that fails fails that request; hipfire does not
 lower the context or fall back to Q8.
 
-**Kill switch:** `HIPFIRE_QWEN_KV_DEFAULT_Q8=0` (developer variable) restores
-the prior *implicit Qwen* per-site default wherever `auto` does not pick
-native fp8: HFQ `auto`/unset → FWHT3 K + Q8 V, other sites Q8/Q8. Default is ON (Q8/Q8). It must not
-override any authored CLI/config mode or K/V, must not touch the eligible
-gfx1201 fp8 path, and must not affect non-Qwen families.
-
 **Precedence** (each key independently — mode, K, V, backend):
 
 CLI flag **>** one-shot env **>** per-model TOML **>** global TOML **>**
@@ -843,13 +910,11 @@ context then tracks the tokens touched, not `max_seq`: the load logs
 growth logs `qwen4 QSA context mapped for N tokens`. Mapped pages stay owned
 until unload, and VMM is not eviction.
 
-On gfx1151 two exact QSA selection levers are on by default (kill switches in
-[env-vars](env-vars.md)): each layer keeps a BF16 mirror of its pooled index
-keys (`HIPFIRE_QWEN4_QSA_POOLED_BF16`; 256 bytes per pooled block, i.e.
+On gfx1151 two exact QSA selection levers are on: each layer keeps a BF16 mirror of its pooled index
+keys (`HIPFIRE_QWEN4_QSA_POOLED_BF16`, a kill switch in [env-vars](env-vars.md); 256 bytes per pooled block, i.e.
 16 MiB per QSA layer at 256K, charged in admission and never snapshotted),
-and long-context score/select calls use the sampled filter select
-(`HIPFIRE_QWEN4_QSA_FILTER_SELECT`). Selection, attention and logits are
-byte-identical with either off.
+and long-context score/select calls use the sampled filter select. Selection,
+attention and logits are byte-identical with the mirror off.
 
 Qwen4 `max_seq` on a **unified-memory APU** (gfx1151): omission is
 **automatic** under VMM (legacy storage refuses it and needs an explicit
@@ -991,7 +1056,7 @@ do not expect on-demand VRAM savings there. There is no env-based second default
 for the backend (`memory.kv_backend` has no `HIPFIRE_*` compat binding).
 
 One-shot aliases: `HIPFIRE_KV_MODE` for **mode** only; see also
-`HIPFIRE_QWEN_KV_DEFAULT_Q8` above and [`env-vars.md`](env-vars.md).
+[`env-vars.md`](env-vars.md).
 
 ---
 
@@ -1035,8 +1100,13 @@ Only **one** mechanism runs. Canonical selector:
 | `speculation` | `"auto"` | `off` \| `auto` \| `ngram` \| `dflash` \| `mtp` \| `dspark` |
 
 - **`off`** — AR only.
-- **`auto`** — cascade by availability / eligibility; legacy mode knobs filter each mechanism. Under auto, DSpark can win over in-trunk MTP when a DSpark sidecar is present (CLI comments). Native MTP in the cascade arms only for a producer that declares a measured AR floor (today only Qwen4; see `mtp_mode`); every other producer's head needs `--spec mtp` / `speculation.mtp = "on"`.
+- **`auto`** — cascade by availability / eligibility; legacy mode knobs filter each mechanism. Under auto, DSpark can win over in-trunk MTP when a DSpark sidecar is present (CLI comments). Native MTP in the cascade arms for a producer that declares a measured AR floor (today Qwen4) and for a dense Qwen3.5-class load that passes the context check (see `mtp_mode`); every other producer's head needs `--spec mtp` / `speculation.mtp = "on"`.
 - **Forced mechanisms require their own prerequisites.** `--spec dflash` / `speculation.mode=dflash` forces `speculation.dflash=on` and refuses the load without a DFlash draft; it never aliases to native MTP. Use `--spec mtp` / `speculation.mode=mtp` or `speculation.mtp=on` to request native MTP explicitly, subject to the safety refusal in the `mtp_mode` row.
+- **Inkling-2-Mini (arch 24).** `--spec mtp`, `speculation.mtp = on` and `--spec dspark` attach the bundled draft head (the registry `dspark` slot, `<stem>-dspark.hfq` beside the trunk) through the MTP stack: route `mtp`, mechanism `dspark`, K<=7. `auto` and `off` open no sidecar and stay AR, because the carrier declares no measured AR floor (`mtp_measured_ar_floor = false`, reported by the load summary and `hipfire fit`). The explicit route is exact for greedy requests and slower than AR (measured 70 vs 108 tok/s gfx1201, 46.5 vs 72.4 gfx1100, 31.8 vs 41.9 gfx1151); it withholds the retained PM4 default while the head is attached (logged).
+- **Inkling-2-Mini n-gram copy lane (opt-in).** On the explicit route, `speculation.mtp_ngram_copy = on` lets a verbatim-copy hit take the window (up to 7 candidates verified with the seed through the exact batched verify window; greedy ids equal AR's). With no `<stem>-dspark` sidecar beside the trunk, `--spec mtp` runs the lane alone (copy-only, `mechanism=copy`; a miss is one tapped one-row step). `auto` arms it on no Inkling GPU yet. It gains only on text that repeats its context (code edits, quotes).
+- **Inkling-2-Mini sampled speculation is law-equivalent, not seed-equivalent.** On the explicit paired-DSpark route (`--spec mtp` / `--spec dspark` with the `-dspark` sidecar) a greedy turn emits exactly AR's ids. A turn at temperature > 0 (top-k/top-p/min-p and repeat/presence/frequency penalties included) is verified by rejection sampling against the target's own policy row, so the emitted stream has AR's distribution, but a seeded request does not reproduce the draws the AR path makes for the same seed: it replays only against itself (same seed, same speculative route, same draft width). The draft width is fixed per request; changing it changes the RNG path. A greedy turn with penalties runs plain AR.
+- **Inkling-2-Mini DFlash 2 draft (default on gfx1201, gfx1100 and gfx1151).** Route `dflash`, mechanism `dflash2`, K<=7: every window the n-gram copy lane does not take drafts a block with Inco's DFlash 2 draft and verifies it through the target's exact batched window (greedy exact, sampled by rejection against the draft's sparse top-16 law). The draft (`inkling2-mini-dflash2.hfq`) is bound to the trunk by its identity manifest (`inkling2-mini-dflash2.manifest.json` beside it; `HIPFIRE_INKLING_DFLASH2_MANIFEST` overrides), and the load refuses, before any allocation, a trunk, draft or manifest that do not match each other. `inkling2:mini-mq4-xts` declares both as sidecars (`hipfire pull` installs them) and lowers `speculation.dflash = auto`, which arms the route on exact gfx1201, gfx1100 and gfx1151, the GPUs where it was measured faster than owned plain decode on both KV codecs (64-prompt mix, ALL ratio F16 / Q8: gfx1201 1.21 / 1.23, gfx1100 1.24 / 1.22, gfx1151 1.36 / 1.40; greedy output identical to `--spec off`), with that GPU × codec's measured spec → AR retirement line (`HIPFIRE_SPEC_RETIRE` overrides) and, on gfx1201, the window tape below. Under `auto` a missing draft, another GPU, a missing manifest or a refused draft runs plain AR with one info line; `speculation.dflash = off` (or `--spec off`) opts out; `--spec mtp` / `--spec dspark` take the DSpark head instead. `--spec dflash` (`speculation.dflash = on`) arms the route on any GPU and fails the load instead of falling back; outside the registry it needs the draft path (`--model-draft`, or `developer.dflash_draft` / `HIPFIRE_DFLASH_DRAFT` on `serve`) and its manifest.
+- **Inkling-2-Mini retained verify-window tape (exact gfx1201 only; `auto` on for DFlash 2).** `speculation.inkling_window_tape` (`[speculation] inkling_window_tape = auto|true|false` in the config file, or `hipfire config set speculation.inkling_window_tape <value>`; default `auto`) lets the speculation verify window of the load run its full eight-row, every-site windows through one retained PM4 submission instead of re-launching the window's ~1,260 kernels from the host: the first window of a position bucket runs on HIP, the next two are recorded as they run, and every later window of that bucket replays as one checked submission (a bucket change re-records). `auto` turns it on for the DFlash 2 route on gfx1201 (the measured configuration) and leaves the DSpark and copy-only routes eager; `true` opts every Inkling speculation route in; `false` keeps the eager window. Output is bit-identical to the eager window (the greedy ids, the sampled rows and the DSpark taps). The tape records the hipcc dense tile, never a PeaceMaker object. The arch and the frozen window body are admitted at load and the load's retained PM4 route at the first window; gfx1100 and gfx1151 (and any load the frozen body or the PM4 executor does not admit, such as a load running the HIP graph) refuse with a typed reason and keep the eager window, as does every window that is not eight full rows (the copy lane's narrow windows). The per-turn `[inkling2] turn decode route:` line reports `window_tape=on|off|pending|refused(..)` with `warm`, `record`, `hits`, `misses`, `failures`, the declines and their last reason.
 
 Legacy one-shot alias: `HIPFIRE_SPECULATION`. CLI: `--spec`.
 
@@ -1044,16 +1114,17 @@ Legacy one-shot alias: `HIPFIRE_SPECULATION`. CLI: `--spec`.
 
 | Key | Default | Values / range | Notes |
 |---|---|---|---|
-| `dflash_mode` | `"off"` | `on` \| `off` \| `auto` | **Schema default off; one registry-scoped exception.** `auto` enables on dense Qwen3.5-class targets and skips known-loss A3B cases. The registry layer (below the global / per-model / one-shot config, above the schema default) lowers `speculation.dflash = "auto"` for the Qwen3.8-27B trunk tiers that declare a paired `dflash` draft (`qwen3.8:27b`, `qwen3.8:27b-mq3*`, `qwen3.8:27b-mq4*`, and `qwen3.8:27b-mq5*`, whose draft `auto` pairs only on a device with at least their `dflash_min_vram_gb` of VRAM; not the `-draft-*` sidecar tags, not tiers without a `dflash` declaration such as `mq6*`) and, by explicit allow-list, for `raon-1-mini-preview` (its `raon-1-mini-preview-dflash2.mq4` DFlash2 draft; plain AR when the draft is not pulled, `speculation.dflash = off` opts out). See [Qwen3.8-27B paired DFlash default](#qwen38-27b-paired-dflash-default). **Non-WMMA GPUs (gfx1030 and other pre-RDNA3 arches):** a DFlash draft over an MQ V2 / MQ3 output layer (e.g. MQ4G256V2, qt=44) is refused at load admission (#771) because DFlash's batched lm_head admission for those formats is validated only on the gfx11/gfx12 WMMA set (a generic non-WMMA x-batch scalar kernel exists but is not validated for DFlash verify); the refusal names the GPU and the format and says to set `dflash_mode off` (or `--spec off`). Autoregressive decode and Q8/HFQ4/MQ4G256 output layers are unaffected. `on` requires a DFlash draft and fails the load without one, even when an MTP head is present. It never enables MTP; use `--spec mtp` / `speculation.mtp=on` instead. |
+| `dflash_mode` | `"off"` | `on` \| `off` \| `auto` | **Schema default off; one registry-scoped exception.** `auto` enables on dense Qwen3.5-class targets and skips known-loss A3B cases. The registry layer (below the global / per-model / one-shot config, above the schema default) lowers `speculation.dflash = "auto"` for the Qwen3.8-27B trunk tiers that declare a paired `dflash` draft (`qwen3.8:27b`, `qwen3.8:27b-mq4*`, `qwen3.8:27b-mq3*`, and `qwen3.8:27b-mq5*`, the last two of whose drafts `auto` pairs only on a device with at least their `dflash_min_vram_gb` of VRAM; not the `-draft-*` sidecar tags, not tiers without a `dflash` declaration such as `mq6*`) and, by explicit allow-list, for `raon-1-mini-preview` (its `raon-1-mini-preview-dflash2.mq4` DFlash2 draft; plain AR when the draft is not pulled, `speculation.dflash = off` opts out). See [Qwen3.8-27B paired DFlash default](#qwen38-27b-paired-dflash-default). **Non-WMMA GPUs (gfx1030 and other pre-RDNA3 arches):** a DFlash draft over an MQ V2 / MQ3 output layer (e.g. MQ4G256V2, qt=44) is refused at load admission (#771) because DFlash's batched lm_head admission for those formats is validated only on the gfx11/gfx12 WMMA set (a generic non-WMMA x-batch scalar kernel exists but is not validated for DFlash verify); the refusal names the GPU and the format and says to set `dflash_mode off` (or `--spec off`). Autoregressive decode and Q8/HFQ4/MQ4G256 output layers are unaffected. `on` requires a DFlash draft and fails the load without one, even when an MTP head is present. It never enables MTP; use `--spec mtp` / `speculation.mtp=on` instead. |
 | `vision_mode` | `"auto"` | `auto` \| `resident` \| `on` \| `off` | **Default auto** (was `off` before 0.4.4). Tower sidecar gate and residency — see [Vision tower](#vision-tower). |
-| `dflash_adaptive_b` | `false` | bool | **Opt-in.** Adaptive verify-block width: follows the trailing 8-cycle acceptance depth (τ̂+2), full below 2k context. Not output-identical (window boundaries move; per-position sampling stays target-lossless). Auto-suppressed on retained-PM4 verify loads. `HIPFIRE_DFLASH_ADAPTIVE_B=0` is a kill switch read through the `[developer]` namespace (not a schema env alias): it forces the fixed block even when this is `true`, and cannot enable adaptive. |
+| `dflash_adaptive_b` | `false` | bool | **Opt-in.** Adaptive verify-block width: follows the trailing 8-cycle acceptance depth (τ̂+2), full below 2k context. Not output-identical (window boundaries move; per-position sampling stays target-lossless). Auto-suppressed on retained-PM4 verify loads. The width stays this controller's (and the lookup controller's): the greedy DFlash speculate-vs-AR floor (`HIPFIRE_SPEC_RETIRE` in [env-vars.md](env-vars.md)) only chooses between the window the speculator runs and an AR token, and its think-close re-arm reopens the adaptive window at the full block. |
+| `inkling_window_tape` | `"auto"` | `auto` \| bool | **Exact gfx1201 only.** Inkling-2-Mini retained verify-window tape (`speculation.inkling_window_tape`; no environment spelling, a per-load setting the CLI forwards to the daemon). `auto` runs the DFlash 2 verify window's full eight-row windows through one retained PM4 submission on gfx1201 and keeps the DSpark / copy-lane windows eager; `true` opts every route in; `false` keeps the eager window. See the DFlash 2 note below. |
 | `dflash_block` | `"auto"` | `"auto"` \| int 4–16 | DFlash2 proposal width L (`speculation.dflash_block`, env `HIPFIRE_DFLASH_BLOCK`). Chosen **per serving configuration, never per live batch**: every request of a load (singleton or batched VMM lane) runs the same L, so batched output stays byte-identical to the singleton and text never depends on server load. **Default `auto`** = 8 when `serve.vmm_batch` is on with `continuous_batch_size` ≥ 4 (a full C8 verify step stays at 64 rows instead of 128), else 16. A lone request on a batching serve runs slower at 8 than at 16. `16` (or `HIPFIRE_DFLASH_BLOCK=16`) restores the previous fixed width. Greedy text depends on L (different window boundaries). Legacy DFlash drafts always run their declared width. Retained-PM4 verify and dense TP2 need 16. The experimental multi-slot route admits only 16 (`auto` resolves to 16 there). |
-| `dflash_lookup` | `"auto"` | `on` \| `off` \| `auto` (also `1` / `0`) | Dense Qwen3.5-class DFlash2 verbatim-copy lookup composed into the existing singleton verify window (`speculation.dflash_lookup`, env `HIPFIRE_DFLASH_LOOKUP`; env beats TOML beats default). A **Copy** window verifies lookup candidates in place of the learned candidates; a **Tail** window keeps the first K learned candidates and appends a lookup tail (K+L ≤ 15, ≤ 16 verify rows, never above the load's block width). The lookup is a request-local `MtpCopyContext` (triple 5/1/63, never indexes speculative tokens) and a window is taken only when the request's own measured acceptance per measured window price beats the incumbent window; a request with no lookup proposal runs the incumbent window byte-for-byte. **`auto` (default) and `on`/`1` arm it** only on a singleton DFlash2 selector-chain load (no retained-PM4 verify, no VMM/CB lane, no dense-TP mesh, no CACTUS) and log `[dflash] lookup: armed (…)` or `[dflash] lookup: off (<reason>)` at load; `off`/`0` disables it. R9700: copy-heavy decode +39.8%; non-copy requests take no lookup windows and run the incumbent window (CHANGELOG 0.4.3). Lookup rows are verified with point-mass draft probability (sampled windows accept with p(candidate)); not a new greedy-AR identity claim. Developer `HIPFIRE_SPEC_LOOKUP_TAIL=0` disables only the Tail windows. |
+| `dflash_lookup` | `"auto"` | `on` \| `off` \| `auto` (also `1` / `0`) | Dense Qwen3.5-class DFlash2 verbatim-copy lookup composed into the existing singleton verify window (`speculation.dflash_lookup`, env `HIPFIRE_DFLASH_LOOKUP`; env beats TOML beats default). A **Copy** window verifies lookup candidates in place of the learned candidates; a **Tail** window keeps the first K learned candidates and appends a lookup tail (K+L ≤ 15, ≤ 16 verify rows, never above the load's block width). The lookup is a request-local `MtpCopyContext` (triple 5/1/63, never indexes speculative tokens) and a window is taken only when the request's own measured acceptance per measured window price beats the incumbent window; a request with no lookup proposal runs the incumbent window byte-for-byte. **`auto` (default) and `on`/`1` arm it** only on a singleton DFlash2 selector-chain load (no retained-PM4 verify, no VMM/CB lane, no dense-TP mesh, no CACTUS) and log `[dflash] lookup: armed (…)` or `[dflash] lookup: off (<reason>)` at load; `off`/`0` disables it. R9700: copy-heavy decode +39.8%; non-copy requests take no lookup windows and run the incumbent window (CHANGELOG 0.4.3). Lookup rows are verified with point-mass draft probability (sampled windows accept with p(candidate)); not a new greedy-AR identity claim. |
 | `dflash_ngram_block` | `"auto"` | `true` \| `false` \| `"auto"` | Verify-path n-gram defense; auto size-gates. |
-| `mtp_mode` | `"auto"` | `off` \| `on` \| `auto` | Built-in MTP when a head is present: the DeepSeek V4 trunk's MTP layer, or for Qwen a bundled `.mq4-mtp` trailer or a `.mtp` sidecar (the registry `mtp` slot; Qwen3.8-27B ships one — [MODELS.md](MODELS.md#dflash-draft-artifacts-registry)). **`auto` arms native MTP only for a producer that declares a measured AR floor** (a per-request AR-vs-draft pricing that retires drafting when it loses to AR). Today only Qwen4 (Flash-Next, arch 16) declares one. Qwen3.5-class (arch 5/6, dense and MoE), DeepSeek V4 (its native MTP was audited and has no measured floor) and Gemma 4 declare none, so `auto` stays AR there even with a head present, loads no head and logs `MTP: off by default (no measured AR floor); opt in with --spec mtp`. `on` / `--spec mtp` is the explicit opt-in and still arms any present head on every producer, failing the load without one; `off` never arms. DSpark and DFlash selection is separate and unchanged. A producer that does arm under `auto` still declines over a host-mapped routed-expert spill (Qwen4 attaches over a spill only on its admitted arch), on either `memory.offload_exec=pcie` or `cpu`, logging the count, seam and `opt in with --spec mtp`. `on` / `--spec mtp` opts in, except that uniform MQ6G256 V1 (qt15) Qwen35 MoE with FP16 WMMA enabled on gfx1200/gfx1201 is refused before serving/generation whenever a native MTP head would attach (now only an explicit `on`, since Qwen35 `auto` no longer attaches). The guard uses tensor metadata, not filenames. `--spec off` / `speculation.mtp=off` or an auto-declined spill stays AR; `HIPFIRE_FP16=0` permits explicit MTP. Mixed/graded MQ4+MQ6, MQ6V2, gfx1151 and dense models are outside this refusal. Other explicit attachment behavior is unchanged; this is admission protection, not a fix for the underlying WMMA defect. |
+| `mtp_mode` | `"auto"` | `off` \| `on` \| `auto` | Built-in MTP when a head is present: the DeepSeek V4 trunk's MTP layer, or for Qwen a bundled `.mq4-mtp` trailer or a `.mtp` sidecar (the registry `mtp` slot; Qwen3.8-27B ships one — [MODELS.md](MODELS.md#dflash-draft-artifacts-registry)). **`auto` arms native MTP for a producer that declares a measured AR floor (a per-request AR-vs-draft pricing that retires drafting when it loses to AR; today only Qwen4, Flash-Next, arch 16) and for a dense Qwen3.5-class load (arch 5) that passes one load-time check.** The check (`dense_mtp_auto`, run by the loader on this card's own measured capacities and by `hipfire fit` on planned ones; it logs `mtp auto: attach\|decline reason=… cap_off=… cap_on=… authored=… margin_tokens=… basis=measured\|planned`) needs exact gfx1100 or gfx1201, a singleton single-GPU load, every weight resident on the card, a supported text route (VMM KV, no adaptive KV), a head that resolves and no other speculator (a paired DFlash draft keeps the slot, as ever); it then arms when the context the load admits **with** the head is at least 95 % of the one it admits without it, **or** at least 131,072 tokens, **or** an authored `memory.max_seq` is admitted unchanged by both. A load that fails the check is exactly the no-head load: the head is freed before the load completes, nothing else changes, and the decline is logged once. The check reads facts of the load, not a model name, weight format, card name, acceptance rate or timing; there is no per-request AR floor on this producer, so a format or prompt on which drafts are rarely accepted can decode slower than AR, default dense greedy text can differ from AR, and the head's remaining prompt fill after the first token (up to one outer prefill chunk, about 100 ms of a long prompt on gfx1201) is paid right after it. Qwen3.5 MoE (arch 6), DeepSeek V4 (its native MTP was audited and has no measured floor) and Gemma 4 declare no floor, so `auto` stays AR there even with a head present, loads no head and logs `MTP: off by default (no measured AR floor); opt in with --spec mtp`. `on` / `--spec mtp` is the explicit opt-in and still arms any present head on every producer, failing the load without one; `off` never arms. DSpark and DFlash selection is separate and unchanged. A producer that arms under `auto` still declines over a host-mapped routed-expert spill (Qwen4 attaches over a spill only on its admitted arch), on either `memory.offload_exec=pcie` or `cpu`, logging the count, seam and `opt in with --spec mtp`. `on` / `--spec mtp` opts in, except that uniform MQ6G256 V1 (qt15) Qwen35 MoE with FP16 WMMA enabled on gfx1200/gfx1201 is refused before serving/generation whenever a native MTP head would attach (now only an explicit `on`). The guard uses tensor metadata, not filenames. `--spec off` / `speculation.mtp=off` or an auto-declined spill stays AR; `HIPFIRE_FP16=0` permits explicit MTP. Mixed/graded MQ4+MQ6, MQ6V2, gfx1151 and dense models are outside this refusal. Other explicit attachment behavior is unchanged; this is admission protection, not a fix for the underlying WMMA defect. |
 | `mtp_k` | `"auto"` | `"auto"` \| int 1–63 | MTP draft cap (`speculation.mtp_k`, env `HIPFIRE_MTP_K`). **Default `auto`** for native Qwen4 MTP (Flash-Next, arch 16) = `min(GPU row-exact verify rows, window of the CPU routed-expert mode that owns layers) − 1` (capability rule: the cap is derived from the GPU's row-exact verify rows, not an architecture list), bounded by executor capacity 63; else 3 for every other model. With no CPU-owned experts that is 7 on every GPU today (8 rows); a load whose routed experts run on the CPU (D1 splice, or any D2 tier split including the measured per-load default; 4-row window) resolves 3 after placement. **On current beta a host-offloaded Flash-Next load whose CPU beats the host link arms the D2 measured default, so its effective `auto` cap is 3, not 7** (diagnostic j1408, R9700 gfx1201: CPU 153.9 GB/s versus link 26.2 GB/s, D2 on 48/48 tier layers, native MTP K=3, receipt `/home/kaden/qcal/release-0.4.3/mtp-kcap/run-r9700-selector/`); 7 applies where D2 does not own experts (`memory.offload_exec=pcie`, `HIPFIRE_QWEN4_D2_DEFAULT=0`, a link the CPU does not beat, or a fully resident load). `hipfire config` cannot see placement, so it shows 7 for arch 16 and the load-time `auto` value can be lower. The adaptive chooser picks each window's depth up to the cap, starting a request with no measured history at `min(3, cap)` and growing to the cap on evidence. Before the AR floor retires a request whose priced native options are all deeper than 3, it first re-probes shallow (K ≤ 3) native depths with bounded windows (3 priced windows, 6 in all) and retires only if those also lose to AR; otherwise the request keeps its best measured shallow depth and climbs again only on 3 consecutive better-priced windows (no setting for this). An explicit 1–63 is accepted by the shared schema; native Qwen4 carries it separately from `auto`, while qualified-row and CPU-window hard caps still apply and other producers retain their own existing limits. The incumbent floor's runtime depth limit remains 10. The developer-only `HIPFIRE_QWEN4_MTP_DERIVED_K=1` policy (default off) may select beyond the incumbent/default K, bounded only by an explicit user K if any, the dynamic qualified bundle row limit minus the seed (including CPU ownership), executor 63 and remaining budget; see [`env-vars.md`](env-vars.md). `4` restores the previous gfx1151 cap. Evidence and limits: one R9700 (gfx1201) hold on the PCIe / no-D2 route (base `0a3b67cb1`, before the D2 default existed) measured code +10.17% and prose +0.30% decode tok/s over the previous K3 with AR-identical output (receipts under `/home/kaden/qcal/release-0.4.3/mtp-kcap/`, see the changelog). That gain is conditional on that route and is not a claim about the current default, whose D2 route runs K3. That hold exercised neither a CPU-owned (K3) load nor the shallow re-probe/hold states on hardware; both are covered by CPU tests only, and gfx1151 and gfx1100 were not measured. |
 | `mtp_ngram` | `"auto"` | `on` \| `off` \| `auto` (also `1` / `0`) | **Default `auto` (0.4.1).** N-gram takeover windows inside native MTP (ngram-mod). `auto` arms native Qwen4 MTP (arch 16, Flash-Next) on gfx1151 and gfx1201 and leaves every other producer off; `on`/`1` arms every MTP producer that supports it; `off`/`0` is the opt-out (kill switch). Env `HIPFIRE_MTP_NGRAM` beats TOML beats default. Eligible requests are greedy and sampled, thinking on or off (Qwen4 and Qwen3.5/3.x). A sampled takeover verifies each candidate with the point-mass draft distribution δ(candidate) through the shared rejection verify: lossless in distribution, not bit-identical to MTP-only output. The pool is request-local (cleared and reseeded from the full prompt every request), so candidates never depend on earlier requests. Triple (`HIPFIRE_NGRAM_MOD_N_MATCH` / `_N_MIN` / `_N_MAX`, overridable per component): 5/3/3 on admitted Qwen4 targets with the copy lane off (5/1/63 with it on), 24/48/64 elsewhere; on Qwen4 `n_max` is capped at 63 (the 64-row verify). On Qwen4 a pool hit takes the window only when the MTP head's own first draft equals the first candidate and the takeover's measured yield (decayed emitted tokens per takeover window over its verify cost) is at least the native window's best expected rate; otherwise the window is native. The Qwen4 takeover uses the same batched verify executor as native MTP windows (interleaved one-row route under `HIPFIRE_MTP_INCREMENTAL=1`) and appends the consumed rows to the MTP head teacher-forced (token p, target hidden p - 1), matching the draft steps' pairing. Load marker: `qwen4 native MTP n-gram: on\|off (n_match=.. n_min=.. n_max=..)`; `HIPFIRE_MTP_TRACE=1` window events carry `source` / `verify_route`. The 5/3/3 pool described here is the copy lane's `off` state; `speculation.mtp_ngram_copy` / `HIPFIRE_MTP_NGRAM_COPY` (`on` arms the 5/1/63 copy lane; default `auto` arms it on gfx1151 / gfx1201) switches it. |
-| `mtp_ngram_copy` | `"auto"` | `on` \| `off` \| `auto` (also `1` / `0`) | Native Qwen4 MTP n-gram copy lane (verbatim-copy matcher, adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests). on/1 arms it wherever the native Qwen4 n-gram source is armed (triple 5/1/63); off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch); auto (default) arms it for native Qwen4 MTP (arch 16) on gfx1151 and gfx1201 and leaves every other GPU off. Env `HIPFIRE_MTP_NGRAM_COPY` beats TOML beats default. |
+| `mtp_ngram_copy` | `"auto"` | `on` \| `off` \| `auto` (also `1` / `0`) | N-gram copy lane (verbatim-copy matcher, triple 5/1/63). Native Qwen4 MTP: adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests; on/1 arms it wherever the native Qwen4 n-gram source is armed; off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch). Inkling-2-Mini (arch 24), explicit route only (`--spec mtp` / `--spec dspark`; `auto` and `off` speculation never arm it): a copy hit takes the window (up to 8 rows) through the exact batched verify, point-mass proposal law on sampled requests (law-equivalent, not seed-equivalent), request-local index; `--spec mtp` without the `-dspark` sidecar runs the lane alone (copy-only, `mechanism=copy`); `--spec dspark` still needs the sidecar; on/1 arms it, off/0 leaves DSpark-only windows. auto (default) arms Qwen4 on gfx1151 and gfx1201 and Inkling on gfx1201, gfx1100 and gfx1151 (`INKLING2_COPY_AUTO_GPUS`, per-card paired kill gate: lower 95% bound ≥ 1.10 vs the card's AR default on copy prompts); every other GPU stays off. Env `HIPFIRE_MTP_NGRAM_COPY` beats TOML beats default. |
 | `dspark_conf_threshold` | `null` | `null` or number 0.0–1.0 | `null` ⇒ per-arch carrier default (qwen3 0.1 / deepseek4 0.3 in comments). |
 | `ngram_mode` | `"off"` | `off` \| `on` \| `auto` (also `1` / `0`) | Model-free; byte-identical to AR when used. |
 | `ngram_k` | `12` | int 2–32 | |
@@ -1067,11 +1138,11 @@ snapshot. Full aliases: [`env-vars.md`](env-vars.md).
 
 ### Qwen3.8-27B paired DFlash default
 
-The built-in `speculation.dflash` default stays `off` and `speculation.mtp` stays `auto` (`auto` arms MTP only for a producer with a declared measured AR floor, so today only Qwen4; the registry layer never changes this). The registry config layer is the only place that changes this, and only for Qwen3.8-27B trunk tags (`qwen3.8:27b` and `qwen3.8:27b-*`, never a longer lookalike) and the explicit `raon-1-mini-preview` tag, whose registry entry declares a `dflash` sidecar; it writes `speculation.dflash = "auto"`. Explicit global, per-model and one-shot config rank above the registry layer.
+The built-in `speculation.dflash` default stays `off` and `speculation.mtp` stays `auto` (`auto` arms MTP for a producer with a declared measured AR floor, today Qwen4, and for a dense Qwen3.5-class load that passes the context check in `mtp_mode`; the registry layer never changes this). The registry config layer is the only place that changes this, and only for Qwen3.8-27B trunk tags (`qwen3.8:27b` and `qwen3.8:27b-*`, never a longer lookalike) and the explicit `raon-1-mini-preview` tag, whose registry entry declares a `dflash` sidecar; it writes `speculation.dflash = "auto"`. Explicit global, per-model and one-shot config rank above the registry layer.
 
 - **Paired draft file present** (the registry-declared `dflash.file` next to the model, or a `developer.dflash_draft` / `HIPFIRE_DFLASH_DRAFT` / `run --model-draft` path): the load wires it and DFlash runs.
-- **Paired draft file absent:** nothing fails and nothing is wired. The load keeps MTP `auto` (the registry `mtp` head); `auto` arms native MTP only for a producer that declares a measured AR floor, which Qwen35 does not, so the 27B then runs AR unless `--spec mtp` / `speculation.mtp = "on"` opts in (see [`mtp_mode`](#speculative-decode)).
-- **Device below the tier's DFlash VRAM floor (#1151):** a registry entry may set `dflash_min_vram_gb` (GiB). The MQ5V2 tiers (`qwen3.8:27b-mq5*`) set 28. With their draft, a 24 GB card runs out of memory at ~5k context. A 32 GB R9700 serves the 8-turn coding session to 15.1k context with a 23.8 GiB peak. The CLI sends the floor beside the registry draft, and the daemon checks it against the total VRAM of the device it loads on. Below the floor, `auto` skips the draft with one log line (`DFlash draft not paired: the device has 24.0 GiB of VRAM, below this model's 28 GiB DFlash floor …`), and the load continues as if the draft were absent. An explicit `dflash_mode on` still loads the draft and logs a warning. A developer-supplied draft (`developer.dflash_draft`, `HIPFIRE_DFLASH_DRAFT`, `--model-draft`) has no floor. `hipfire pull` fetches the draft whatever the VRAM, so a 24 GB card downloads a 1.43 GB draft it does not use.
+- **Paired draft file absent:** nothing fails and nothing is wired. The load keeps MTP `auto` (the registry `mtp` head); for a dense Qwen3.5-class load `auto` then arms the head only when the load-time context check passes (see [`mtp_mode`](#speculative-decode)), otherwise the load runs AR; `--spec mtp` / `speculation.mtp = "on"` always arms it.
+- **Device below the tier's DFlash VRAM floor (#1151):** a registry entry may set `dflash_min_vram_gb` (GiB). The MQ3V2 tiers (`qwen3.8:27b-mq3`, `-mq3-pro`, `-mq3-xt`, `-mq3-xts`) set 18: a 16 GB card loads them without the draft, and a 20 GB card pairs it. The MQ5V2 tiers (`qwen3.8:27b-mq5*`) set 28. With their draft, a 24 GB card runs out of memory at ~5k context. A 32 GB R9700 serves the 8-turn coding session to 15.1k context with a 23.8 GiB peak. The CLI sends the floor beside the registry draft, and the daemon checks it against the total VRAM of the device it loads on. Below the floor, `auto` skips the draft with one log line (`DFlash draft not paired: the device has 24.0 GiB of VRAM, below this model's 28 GiB DFlash floor …`), and the load continues as if the draft were absent. An explicit `dflash_mode on` still loads the draft and logs a warning. A developer-supplied draft (`developer.dflash_draft`, `HIPFIRE_DFLASH_DRAFT`, `--model-draft`) has no floor. `hipfire pull` fetches the draft whatever the VRAM, so a 24 GB card downloads a 1.43 GB draft it does not use.
 - **Raon-1-mini-preview:** the same `auto` policy. With `raon-1-mini-preview-dflash2.mq4` pulled, the Raon carrier builds the DFlash2 speculator; without it the load logs `DFlash draft … not pulled` and runs plain AR (Raon has no MTP). Penalized requests (the registry's presence default included) run DFlash2 too: verify rows are penalized against AR's generated-only history. A `topology.pp` load under `auto` ignores the draft and runs plain AR.
 - **Kill switch:** an explicit `dflash_mode off` wins over the registry layer: `hipfire config qwen3.8:27b set dflash_mode off` (per model), `hipfire config set dflash_mode off` (global), or `HIPFIRE_DFLASH_MODE=off`. The canonical key is `speculation.dflash = "off"`.
 - **Unchanged:** every other model keeps the schema `off` (Qwen3.5/3.6, Flash-Next / `arch_id=16`, the `-draft-*` and sidecar tags, and 27B tiers with no `dflash` declaration such as `mq6*`). `dflash_block` stays `auto`: 16 on a singleton load, 8 on a `serve.vmm_batch` serve with `continuous_batch_size` ≥ 4, and the IU4 verify gates ([above](#mechanism-knobs)) are untouched.
@@ -1081,6 +1152,12 @@ Acceptance evidence for this default (fresh-process determinism, the batching C1
 
 ---
 ## Vision tower
+
+Flash Next (arch 16) currently uses a resident tower for a present sidecar under
+`auto`, `on` or `resident`; `auto`/`resident` without a sidecar remain text-only,
+and `on` requires a sidecar. Other Qwen VL carriers keep the streamed behavior
+described below. See [Flash Next vision](qwen4-vision.md) for its resource
+reservation and current validation scope.
 
 | Key | Default | Values / range |
 |---|---|---|
@@ -1146,8 +1223,8 @@ Collapse `\n{3,}` → `\n\n` at engine entry. Legacy alias:
 | `serve.max_queue_bytes` | `268435456` | int 1–1TiB. Multi-slot route: total request bytes allowed to wait in the admission queue |
 | `serve.max_batch_tokens` | `4096` | int 1–1048576 (global trunk-row budget) |
 | `serve.prefill_min_tokens` | `1` | int 1–1048576 (prefill quantum) |
-| `serve.prefix_cache` | `false` | bool — experimental; off until route admission |
-| `serve.prefix_cache_max_bytes` | `0` | int 0–1TiB (0 = no retained cache) |
+| `serve.prefix_cache` | `false` | bool — experimental; off by default. When on, live sessions' published prefixes are soft-protected across the paged idle reclaim (unreferenced cache is evicted first; close/TTL releases). |
+| `serve.prefix_cache_max_bytes` | `0` | int 0–1TiB (0 = no retained cache). Bounds retained page bytes and the checkpoint pool. |
 | `serve.structured_jump_forward` | `false` | bool — experimental |
 | `serve.stream_stall_timeout_ms` | `30000` | int 0–3600000. Multi-slot route: a streaming client that leaves its response channel full (or a final frame unflushed) this long is aborted and its queue permit released |
 | `experimental_budget_alert` | `false` | bool |
@@ -1160,11 +1237,55 @@ Collapse `\n{3,}` → `\n\n` at engine entry. Legacy alias:
 | `serve.swap_dir` | `""` | Path or empty. Multi-slot route: swap spill directory; empty uses `$XDG_RUNTIME_DIR/hipfire/swap/<pid>`, falling back to `$TMPDIR/hipfire-swap-<pid>`. Created `0700`, must be owned by this user, is locked to one daemon, and may not be a symlink; an existing owned directory has group/other access removed. Stale `*.snap`/`*.snap.tmp` files are removed at start; other files are left untouched. |
 | `serve.multi_slot_session_ttl_secs` | `3600` | int 0–86400. Multi-slot route: close a parked (swapped or cold) session after this many seconds idle; `0` disables the idle sweep (the hard cap still applies). The engine wakes at most every 30 s while idle when this is non-zero. |
 | `serve.multi_slot_max_sessions` | `0` | int 0–4096. Multi-slot route: hard cap on session-table entries; `0` = auto `max(64, 16 × serve.multi_slot_slots)`. Only parked sessions are closed to enforce it. |
+| `serve.paged_idle_reclaim_ms` | `0` | int 0–3600000 (ms). Multi-slot paged route: stay idle this long before the idle reclaim parks resident sessions `Cold` and drains unpinned prefix-cache state; `0` (default) keeps the immediate reclaim. A command in the window resets the timer; real page/slot pressure evicts idle sessions first. No effect on the fixed-slab route. Opt-in: in-place extension is session-exact, not cold-exact (see below). |
 
 Multi-slot parked sessions are swept after `serve.multi_slot_session_ttl_secs`
 idle and capped at `serve.multi_slot_max_sessions` non-resident entries
 (oldest first). Closing one only forces a cold re-prefill on its next turn;
 resident sessions are never swept.
+
+Paged idle reclaim can be delayed by `serve.paged_idle_reclaim_ms` (default `0`
+= immediate), so consecutive agent turns keep their KV resident instead
+of re-prefilling after every tool call. It is opt-in: a turn inside the
+window extends the resident session in place, so it continues from
+decode-written (session-exact) KV and DeltaNet state rather than a cold
+re-prefill of the same tokens, and that changes agent output. On
+`benchmarks/sessions/tool_chain_agent.json` (ornith-1.5-35b-a3b.mq4, gfx1100)
+the cold re-prefill starts the first tool-result turn with `Let` (p 0.98)
+while the in-place turn starts with `<invoke` (p 0.97) and stops calling
+tools.
+
+The cause is not the paged KV layout and not a kernel fault. It is a decode
+attention kernel selection that differs between the routes. Paged decode sets
+`ctx_override = Some(decode_ctx_bucket(batch, 8192))`; 8192 is above the
+2048-token flash crossover, so it runs `attention_flash_q8_0_tile_batched_paged`.
+The slab route leaves `ctx_override = None` (the context, 526, is at or below
+2048) and runs `attention_q8_0_kv_batched_paged`. A 2x2 crossover experiment
+isolates this (all four arms are byte-identical on turn 1, `md5=9fb501aa98`,
+`ctx=525`, `gen=79`):
+
+- slab with `HIPFIRE_SLOTS_ATTN_CROSSOVER=0` (flash decode) is byte-identical to
+  paged with a 30 s grace on turns 1, 2 and 3.
+- paged with a 30 s grace and `HIPFIRE_SLOTS_ATTN_CROSSOVER=8192` (scalar
+  decode) is byte-identical to slab on turns 1 and 2; its turn-2 first-token
+  logprobs match slab to four decimals (`Let` -0.6707, `<tool_call>` -1.12,
+  `I` -2.18).
+
+An isolated kernel oracle (n_heads 16, n_kv_heads 2, head_dim 256, seq_len
+526/550/604, max_ctx_len 604 and 8192, `0x7f` NaN poison past `seq_len` and in
+unused block-table pages) shows both kernels agree with an independent CPU f64
+reference: flash `max_abs` 2.1e-6..3.1e-6 (`rel_l2` ~4e-7), scalar `max_abs`
+~2.0e-5 (`rel_l2` ~2e-6), flash against scalar `max_abs` ~2.0e-5, `paged`
+against `vmm_paged` bit-exact, `max_ctx_len` 604 against 8192 bit-exact, no
+NaN. The turn-2 flip is therefore f32 reduction-order drift between the two
+decode kernels, accumulated across 79 decode steps on top of the in-place
+(`ctx=1273`) versus cold (`ctx=1270`) prompt boundary. The default keeps the
+immediate reclaim and its cold re-prefill. The engine wakes at the earlier of
+that deadline and the TTL sweep, and a command arriving in the window
+restarts it. Pressure does not wait for the deadline: slot and page admission
+evict LRU idle sessions, and a step-time page shortfall evicts unprotected
+cache leaves, then parks idle sessions, then evicts protected leaves before
+the request is refused.
 
 Serve HTTP surface: [`SERVE.md`](SERVE.md). The corresponding `HIPFIRE_MODEL`,
 `HIPFIRE_IDLE_TIMEOUT`, `HIPFIRE_MAX_REQUEST_BYTES`,
@@ -1266,6 +1387,32 @@ per-run `spill` array of objects (`baseline_gtt`, `gtt`, `vram_used`,
 counters (no amdgpu, no permission) disable the monitor silently; it is a
 no-op off Linux.
 
+### Token embedding in host RAM (`memory.embed_host`)
+
+| Key | Default | Values |
+|---|---|---|
+| `memory.embed_host` | `true` | bool; env `HIPFIRE_EMBED_HOST` (`0` turns it off) |
+
+On a discrete GPU a Qwen3.5/3.6/3.8 load (dense and MoE, `HfqSource`) keeps
+its token embedding table in pinned host RAM instead of VRAM. On the default
+`qwen3.8:27b` that is the 1,288 MiB Q8_0 table (248,320 x 5,120). Every reader
+is a row gather, so a token reads one row (5,440 B) over PCIe through the
+pinned allocation's device alias and the output is byte-identical; an
+8,192-token prefill reads about 42.5 MiB. The table stays in VRAM on a
+unified-memory GPU (`hipDeviceAttributeIntegrated`, e.g. Strix Halo: its VRAM
+is already system RAM), when `lm_head` is tied to it (the output GEMV would
+stream the whole table per token), for a widen-to-f32 table, for a dense
+tensor-parallel load and in `hipfire-weight-host` (the shared seal holds
+device-resident owners only). The load logs `token_embd: N GiB in pinned host
+memory (memory.embed_host)`.
+
+The capacity projection (`hipfire fit`, the load's pre-load context check) and
+the `HIPFIRE_EMU` budget charge the table to host, not VRAM: `fit` prints it as
+`token embedding N GiB in pinned host RAM` beside the VRAM terms and reports
+`host_pinned` in the JSON projection; the emulator charges the pinned
+allocation to its host-pinned (GTT) class. Process-scoped: restart the daemon
+after changing it.
+
 ### Partial GPU offload (`memory.gpu_layer_budget` / `memory.moe_expert_budget` / `memory.offload_exec`)
 
 | Key | Default | Values |
@@ -1311,6 +1458,21 @@ Compat env: `HIPFIRE_GPU_LAYER_BUDGET`, `HIPFIRE_MOE_EXPERT_BUDGET`, `HIPFIRE_OF
 - **CPU execution route.** On a CPU-spilled Qwen3.5-family model, single-token decode (MTP forced advances and terminal flushes included) runs the same step program as a resident model; its GEMV steps take the CPU splice. Where the fused gated-norm MQ rotation admits the shape (A3B), the DeltaNet output projection's CPU step reads the GPU-rotated activation instead of rotating on the CPU, so `cpu` output can differ from earlier builds in the last bits. This execution routing does not change the MTP `auto` admission policy above.
 **`passback` output is not reproducible run to run, by design.** `cpu` and `pcie` run a layer's GEMV on different engines, so their arithmetic need not agree, and `passback`'s row split is scheduled per process from the seeding probe and the online arm timings — two identical greedy runs mix the engines differently. Within a mode at a fixed split the output is deterministic, and `memory.offload_passback_share = 0` is byte-identical to `memory.offload_exec = cpu`. Pin the share before diffing `passback` output against a reference. Design: [`plans/partial-gpu-offload-design.md`](plans/partial-gpu-offload-design.md#622-pass-back-scheduled-co-inference-of-the-spilled-layers-memoryoffload_execpassback).
 
+### Dynamic routed-expert cache (`memory.moe_expert_cache` / `memory.moe_expert_cache_tail_bytes`)
+
+| Key | Default | Values |
+|---|---|---|
+| `memory.moe_expert_cache` | `off` | `off` \| `auto` \| `on` (experimental) |
+| `memory.moe_expert_cache_tail_bytes` | unset/null | integer bytes `0`–`70368744177664`, no unit suffix (experimental) |
+
+Compat env: `HIPFIRE_MOE_EXPERT_CACHE`, `HIPFIRE_MOE_EXPERT_CACHE_TAIL_BYTES`. Both are `ModelLoad`-scoped.
+
+- **Scope.** Only the Qwen4 / Flash-Next load route reads the keys, on a single exact-gfx1201 GPU with a bound ranked expert hotset and uniform QT44/QT53 experts. No other architecture reads them.
+- **`on`.** Enables the exact expert LRU: a fixed VRAM core plus the cold resident tail as evictable slots. Routing and expert bytes are unchanged; misses read canonical mapped host weights while bounded asynchronous fills prepare later tokens. Native MTP is admitted: each verify or repair window (up to 64 rows) is one eager cache window on the sealed QT44/QT53 grouped route, never recorded, replayed or graph-captured. Requires DFlash, n-gram and DSpark speculation off, decode-share off and PCIe expert execution; refuses (as a named load error) CPU/D2, EP/PP/TP, continuous batching, NPU, S1, expert-keep and an explicit `HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS` pin. Rejects `HIPFIRE_RAILGUN_CHECK=always` (including resolved `developer.railgun_check`) before weight fulfillment: physical donor-slot payloads change, while that check requires a fixed `Weights` digest baseline. Cache-off keeps the existing check behavior; `sample(N)` has no such conflict, which does not itself qualify that combination. Missing or ineligible hotsets fail the opted-in load. Dirty prefill tiles of two or more rows below the effective expert-staging threshold read the published cache tables under the cache's reader lease (the experts the cache holds now from VRAM, the rest from mapped host memory; eager, no route observed, residency and LRU unchanged); a dirty one-row tile uses the separate immutable core/host tables; neither restores the donor tail. Other prefill tiles keep the original resident view and restore donor bytes when required. No default-on or performance claim.
+- **`auto`.** Currently the same as `off`: no Qwen4 route has passed its measured qualification, so `auto` resolves to static placement and logs one line naming why. It is never an error.
+- **Tail cap.** `memory.moe_expert_cache_tail_bytes` caps the evictable donor bytes, rounded **down** to whole expert spans (only mixed-residency layers donate). Unset sizes the cap at 50% of the ranked device expert owner's bytes (also rounded down); `0` is a valid static-only plan (cache requested and admitted, no evictable slots, nothing attached, no cache resource charged); a cap above the eligible donor bytes takes every eligible expert. Setting a cap while the cache is `off` is a configuration error. It never reinterprets `memory.moe_expert_budget`, which still counts layers. Only donor bytes add an immutable host mirror.
+- **Admission.** The exact plan, mutable tables, route readback and a 32 MiB device queue headroom plus 128 MiB host metadata headroom are charged before materialization (the headrooms are reserves, not measured usage). The runtime expert catalog of the admitted plan is built before materialization; a catalog error refuses the load and its canonical identity digest is recorded on the plan.
+
 ### Prompt / assistant-turn cache
 
 | Key | Default | Values |
@@ -1339,8 +1501,7 @@ LCP prefix matches the prior bake. Unedited rich `reasoning_content` history
 hits; edited or mismatched history falls back to a plain retokenized render
 (cold or checkpoint path) instead of replaying stale tokens.
 
-Tool argument replay is on by default (`HIPFIRE_QWEN4_TOOL_ARG_REPLAY=0` opts out).
-It restores original producer argument ordering, not lexical sorting, on the last
+Tool argument replay restores original producer argument ordering, not lexical sorting, on the last
 echoed Qwen4 or dense Qwen assistant tool turn in the active committed conversation. Typed
 values and byte-identical echoes are unchanged. A repaired render is accepted
 only if it strictly extends every committed token; otherwise the original safe
@@ -1541,7 +1702,7 @@ GiB, for all 241, per replicated card). The marker `gfx1201-q8f16-v1` selects no
 IU4 route and applies under `auto` on exact gfx1201 only (`1` applies it
 elsewhere; the C8 lane stages stay per lane wherever the arch has no row-twin
 proof for their Q8_0 route). A pipeline-parallel load refuses any overlay.
-`scripts/q8_overlay_writer.py encode --tier attn|gdn_in|gdn_out|head|full`
+`scripts/archive/q8_overlay_writer.py encode --tier attn|gdn_in|gdn_out|head|full`
 writes the payloads from BF16 safetensors.
 
 ### Qwen4 expert hotset sidecar
@@ -1727,13 +1888,13 @@ ranges are the schema's; every key also appears in the generated
 | `serve.continuous_batch_size` | `1` | int 1–256; number of eligible concurrent batch lanes (`1` = sequential), subject to memory admission. The runtime batch width is dynamic: it follows the lanes in flight and is not fixed at this value, and the 128-row/63-token chunk sizes are not lane limits. Env `HIPFIRE_CONTINUOUS_BATCH_SIZE`; the `serve --continuous-batch-size` flag takes the same range. Flash-Next (qwen4 fn-lanes) stores hold at most 64 lanes: `--continuous-batch-size 65..256` is accepted by the schema but the load logs `[daemon] qwen4 lanes refused: lanes=N outside the lane store capacity 1..=64 — fallback to sequential`. On gfx942 the stock-FP8 artifact serves 32 and 64 lanes (lane store ~259 MiB per lane at `max_seq` 16384, ~16.6 GB at 64 [MEAS, 2,069 MiB for 8]); the load line reads `qwen4 fn-lanes staged: topology=single lanes=64 row_budget=...`; a store larger than free device memory is refused with `lane store needs <N> MiB, <M> MiB free`. |
 | `serve.batch_spec` | `true` | bool; cross-request speculative verify rows on the VMM batch route (`false` disables batched speculation only). |
 | `serve.batch_nonexact` | `false` | bool; permit explicitly labeled non-bit-exact batched arithmetic on the VMM batch route. |
-| `serve.batch_exact` | `off` | `off` \| `greedy` \| `seeded`; opt-in row-exactness of Flash-Next native-MTP lane batching on exact gfx1201. By default concurrent native-MTP output at >= 3 lanes may depend on which other requests share its decode steps. `greedy` makes greedy output independent of batch composition; `seeded` does that for greedy requests and for sampled requests that carry a `seed`. Either opt-in also keeps prompts of 9..=64 tokens on their own prefill tile instead of the joint EP prefill wave; `seeded` also draws sampled lanes on the host instead of the device. Trade-off: on an R9700 EP2 it measured 0.54-0.74x aggregate tok/s at C4/C8 (decode step time x1.4-x2.1; C1 unaffected). Invariance as measured (8 distinct prompts, 256 tokens, each reply at C4 / C8 / C8 with other prompts compared with the same prompt alone at C1): greedy 8 of 8 identical in every composition (5 of 8 before the prefill change); seeded sampled 6 of 8 at C8, so not yet fully invariant for sampled requests. CLI `--batch-exact` on `serve` / `run`; the environment variable `HIPFIRE_QWEN4_LANE_ROW_EXACT` (also `1`/`on`/`true` = `seeded`, `0`/`false` = `off`) is the compatibility override. |
+| `serve.batch_exact` | `off` | `off` \| `greedy` \| `seeded`; opt-in row-exactness of Flash-Next native-MTP lane batching on exact gfx1201. By default concurrent native-MTP output at >= 3 lanes may depend on which other requests share its decode steps. `greedy` makes greedy output independent of batch composition; `seeded` does that for greedy requests and for sampled requests that carry a `seed`. Either opt-in also keeps prompts of 9..=64 tokens on their own prefill tile instead of the joint EP prefill wave; `seeded` also draws sampled lanes on the host instead of the device. Trade-off: on an R9700 EP2 it measured 0.54-0.74x aggregate tok/s at C4/C8 (decode step time x1.4-x2.1; C1 unaffected). Invariance as measured (8 distinct prompts, 256 tokens, each reply at C4 / C8 / C8 with other prompts compared with the same prompt alone at C1): greedy 8 of 8 identical in every composition (5 of 8 before the prefill change); seeded sampled 6 of 8 at C8, so not yet fully invariant for sampled requests. For Gemma 4 and Inkling-2 engine AR, `off` allows mixed-row drift; `greedy` keeps all `temperature <= 0` rows exact, including host-penalty rows; `seeded` keeps all rows exact, including requests without a seed. For Gemma 4 EAGLE window lanes, `off` lets two or more lanes verify their drafts in one forward, so accepted tokens may drift; `greedy` and `seeded` keep each lane on the singleton's window. `continuous_batch_exact` reports whether all admitted staged rows are exact; it is `true` when mixed-row execution is unavailable, the mode is `seeded`, or the mode is `greedy` with sampled lanes disabled or with EAGLE window lanes. CLI `--batch-exact` on `serve` / `run`; the environment variable `HIPFIRE_QWEN4_LANE_ROW_EXACT` (also `1`/`on`/`true` = `seeded`, `0`/`false` = `off`) is the compatibility override. |
 | `serve.batch_sampled` | `true` | bool, applies only with `serve.vmm_batch`; admits sampled requests to the batch route only in the lane mode the singleton route selects for them. Flash-Next fn-lanes admit sampled requests with neutral penalties (AR lanes draw with the singleton AR sampler and request seed; MTP lanes verify naively, so seeded output equals the AR singleton's where logits match). `false` keeps them on the serialized singleton route. **Reproducibility:** pass a `seed` to get reproducible sampled output at C1 (across batch compositions, `serve.batch_exact = seeded` narrows but does not yet close the gap, see that key; by default concurrent native-MTP output at >= 3 lanes may depend on batch composition, greedy included); with the developer lever `HIPFIRE_QWEN4_EP_SAMPLED_WIDE_VERIFY=1` (default off) unseeded sampled requests on the EP MTP lanes use the faster batched (wide) verify, so their output is distribution-equivalent but not reproducible across batch compositions; seeded and greedy requests keep the row-exact verify. |
 | `serve.ui` | `false` | bool; serve the embedded chat UI at `/ui` on the serve listener. |
 | `serve.retry_enabled` | `false` | bool; server-owned single retry on typed transient daemon failures. |
 | `serve.retry_backoff_ms` | `50` | int 0–60000; backoff before that retry. |
 | `image.decode` | `"cpu"` | `cpu` \| `vcn` \| `auto` (VCN when probed, else CPU); VL image JPEG decode path. |
-| `prefill.chunk_rows` | `512` | int 2–1048576; widened ordinary-prefill chunk ceiling in rows. The registered `512` is a schema fallback only: it is not exported to the process config, so it is not a global runtime default, and an unset value resolves per model. Architecture default 8192 on exact gfx1100/gfx1151/gfx1201, 512 elsewhere (the Qwen35 dense 27B widened route); per-device VRAM admission may pick a smaller rung. **Qwen3.5-class resident MoE (A3B/A10B/A17B):** the widened route used to admit only the dense 27B shape, so MoE kept the incumbent per-arch chunk (512 on exact gfx1100, 384 or 512 under the full FP8 path on exact gfx1201, 256 elsewhere). Those are the dense MQ4V2 gate-up sweet spots measured on those cards and 512 matches the dense 512-row commit seam; they are not a measured MoE optimum. Unset, a resident MoE now defaults to one 4096-row chunk (never an intermediate 1024/2048 rung) only when the model is fully resident on one device, every layer passes batched-prefill producer admission, the routed and shared experts are uniform MQ4G256 or MQ4G256V2, the DeltaNet state is Q8 with its EF owners, and the device has the WMMA grouped producer, and only when the projected full prefill scratch (grouped MoE scratch plus the DeltaNet `dn_z_fold_batch`/`dn_normed_batch` buffers the legacy projection omits, the projection prelude, and the existing 1 GiB transient/driver headroom over requested tensor payload) fits the actual free VRAM; otherwise the incumbent chunk applies. This is a default-admission change onto the existing explicit `HIPFIRE_PREFILL_MAX_BATCH=4096` path (the j1405 reference set both `HIPFIRE_PREFILL_MAX_BATCH=4096` and `HIPFIRE_PREFILL_CHUNK_ROWS=4096`; `prefill.chunk_rows` alone never raised the legacy MoE ceiling); no MoE kernel or commit code changed, and the receipt's generic `commit_stride=512` does not prove the MoE kernels commit per 512 rows (the dense 512-row commit is unchanged). Explicit values keep precedence: `HIPFIRE_PREFILL_MAX_BATCH` wins and leaves the incumbent; a `prefill.chunk_rows` below 4096 opts the MoE out; 4096 or more requests the single 4096 rung. The log line `prefill_chunk: requested=R admitted=A commit_stride=S` records the decision. 8192 was measured and rejected as the MoE default: it lost four same-hold comparisons to 4096 (-0.03% to -1.80%, 3 samples per shape) and raised peak VRAM by about 2.1 GiB. Offloaded, TP, EP, dense and Qwen4 loads are unaffected. Qwen4 rounds it down to 256 rows. Qwen4 sizes the auto expert placement reserve (and so how many expert layers stay in VRAM) from this same chunk: the explicit value, else 8192 on exact gfx1151, 4096 on exact gfx1201, and 1536 elsewhere. Exact gfx1100 on a measured narrow discrete host link (< 16 GB/s, probed once at load before placement is sized; see `developer.qwen4_expert_stage`) defaults to 8192 rows, so its placement is sized for the 8192-row reserve and cedes resident expert layers for the wider chunk; gfx1100 on a fast, unmeasured or unified-memory link keeps 1536, and no other arch probes. An explicit value is authoritative for placement and never probes: `HIPFIRE_PREFILL_CHUNK_ROWS=1536` opts out of the narrow-link default, and `=8192` charges the 8192-row reserve on any link (one gfx1100 XTX hold, single run, measured pp8192 931.7 vs 90.1 tok/s = 10.3x, but tg64 5.09 vs 5.71 tok/s = -11% and pp512 62.0 vs 72.2 tok/s = -14% against the 1536-row placement, with 5 instead of 10 resident layers). Env `HIPFIRE_PREFILL_CHUNK_ROWS`. |
+| `prefill.chunk_rows` | `512` | int 2–1048576; widened ordinary-prefill chunk ceiling in rows. The registered `512` is a schema fallback only: it is not exported to the process config, so it is not a global runtime default, and an unset value resolves per model. Architecture default 8192 on exact gfx1100/gfx1151/gfx1201, 512 elsewhere (the Qwen35 dense 27B widened route); per-device VRAM admission may pick a smaller rung. **Qwen3.5-class resident MoE (A3B/A10B/A17B):** the widened route used to admit only the dense 27B shape, so MoE kept the incumbent per-arch chunk (512 on exact gfx1100, 384 or 512 under the full FP8 path on exact gfx1201, 256 elsewhere). Those are the dense MQ4V2 gate-up sweet spots measured on those cards and 512 matches the dense 512-row commit seam; they are not a measured MoE optimum. Unset, a resident MoE now defaults to one 4096-row chunk (never an intermediate 1024/2048 rung) only when the model is fully resident on one device, every layer passes batched-prefill producer admission, the routed and shared experts are uniform MQ4G256 or MQ4G256V2, the DeltaNet state is Q8 with its EF owners, and the device has the WMMA grouped producer, and only when the projected full prefill scratch (grouped MoE scratch plus the DeltaNet `dn_z_fold_batch`/`dn_normed_batch` buffers the legacy projection omits, the projection prelude, and the existing 1 GiB transient/driver headroom over requested tensor payload) fits the actual free VRAM; otherwise the incumbent chunk applies. This is a default-admission change onto the existing explicit `HIPFIRE_PREFILL_MAX_BATCH=4096` path (the j1405 reference set both `HIPFIRE_PREFILL_MAX_BATCH=4096` and `HIPFIRE_PREFILL_CHUNK_ROWS=4096`; `prefill.chunk_rows` alone never raised the legacy MoE ceiling); no MoE kernel or commit code changed, and the receipt's generic `commit_stride=512` does not prove the MoE kernels commit per 512 rows (the dense 512-row commit is unchanged). Explicit values keep precedence: `HIPFIRE_PREFILL_MAX_BATCH` wins and leaves the incumbent; a `prefill.chunk_rows` below 4096 opts the MoE out; 4096 or more requests the single 4096 rung. The log line `prefill_chunk: requested=R admitted=A commit_stride=S` records the decision. 8192 was measured and rejected as the MoE default: it lost four same-hold comparisons to 4096 (-0.03% to -1.80%, 3 samples per shape) and raised peak VRAM by about 2.1 GiB. Offloaded, TP, EP, dense and Qwen4 loads are unaffected. Qwen4 rounds it down to 256 rows. Qwen4 sizes the auto expert placement reserve (and so how many expert layers stay in VRAM) from this same chunk: the explicit value, else 8192 on exact gfx1151, 4096 on exact gfx1201, and 1536 elsewhere. Exact gfx1100 on a measured narrow discrete host link (< 16 GB/s, probed once at load before placement is sized; see `developer.qwen4_expert_stage`) defaults to 8192 rows, so its placement is sized for the 8192-row reserve and cedes resident expert layers for the wider chunk, unless a smaller admission rung (4096, then 2048 rows; for the Qwen4-35B-A3B, which has no sealed slow-link route, also 1536 and 1024 rows) keeps every expert layer resident: an unset load then takes the largest such rung as its chunk (logged as `qwen4 residency-first placement`) and does not select the slow-link prefill; when no rung keeps every layer the Qwen4-35B-A3B takes the rung that keeps the most, because an expert layer left in host RAM is read in place at about 0.2-0.4 ms per prompt row, which costs more than any chunk shrink; gfx1100 on a fast, unmeasured or unified-memory link keeps 1536, and no other arch probes. An explicit value is authoritative for placement and never probes: `HIPFIRE_PREFILL_CHUNK_ROWS=1536` opts out of the narrow-link default, and `=8192` charges the 8192-row reserve on any link (one gfx1100 XTX hold, single run, measured pp8192 931.7 vs 90.1 tok/s = 10.3x, but tg64 5.09 vs 5.71 tok/s = -11% and pp512 62.0 vs 72.2 tok/s = -14% against the 1536-row placement, with 5 instead of 10 resident layers). Env `HIPFIRE_PREFILL_CHUNK_ROWS`. |
 | `attention.ck_runtime_lib` | `null` | `null` or path; optional exact-architecture CK runtime sidecar (load or capability failure keeps native attention). |
 | `attention.ck_workspace_bytes` | `0` | int 0–17179869184; preallocated bytes for the optional CK staged attention path. |
 | `experimental.graph.forward` | `"auto"` | `auto` \| bool; hipGraph forward capture (`auto` follows architecture policy). Env `HIPFIRE_GRAPH`. |
@@ -1741,10 +1902,15 @@ ranges are the schema's; every key also appears in the generated
 | `kernel.calib_force_bf16` | `false` | bool; keep native-BF16 calibration teachers in BF16 (calibration only). |
 | `kernel.gemma4_q8_fused_prefill` | `false` | bool; fuse eligible Gemma 4 Q8 prefill projections on gfx1100. |
 | `kernel.gemma4_ple_batched_prefill` | `false` | bool; batch the Gemma 4 E-series PLE model projection on gfx1100. |
-| `kernel.gemma4_batched_embedding_prefill` | `"auto"` | `auto` \| bool; `auto` enables validated gfx1100/gfx1201. |
-| `kernel.gemma4_ple_activation_fused_prefill` | `"auto"` | `auto` \| bool; `auto` enables validated gfx1100/gfx1201. |
+| `kernel.gemma4_batched_embedding_prefill` | `"auto"` | `auto` \| bool; `auto` enables validated gfx1100/gfx1151/gfx1201. |
+| `kernel.gemma4_ple_activation_fused_prefill` | `"auto"` | `auto` \| bool; `auto` enables validated gfx1100/gfx1151/gfx1201. |
 | `memory.unsafe_wsl_vmm_kv` | `false` | bool. UNSAFE until certified: allow the VMM KV backend under WSL/ROCDXG, where WDDM VA growth may alias earlier KV pages. Off: automatic KV selects legacy and an explicit `kv_backend = "vmm"` is refused. |
 | `replay.unsafe_wsl_redline` | `false` | bool. UNSAFE until certified: allow Redline PM4/retained replay under WSL/ROCDXG. Off: the retained default falls back to the HIP graph and an explicit `replay.backend = "redline"`/`"shadow"` is refused. |
+
+On exact gfx1100 the widened ordinary prefill splits a chunk that is shorter
+than the admitted `prefill.chunk_rows` ceiling but longer than 4096 rows at
+the 4096 rung (a 5,909-token prompt runs 4096 + 1813 instead of one
+5909-row chunk); full-ceiling chunks are unchanged.
 
 The Qwen dense uniform `MQ4G256V2` Exact route also admits exact gfx1100
 with Q8 VMM KV. On gfx1100 each target lane executes the complete singleton
@@ -1766,15 +1932,14 @@ daemon after changing them.
 
 | Scope | Keys |
 |---|---|
-| Exact gfx1201 | `kernel.gfx12_mq4v2_fp8_gateup`, `kernel.gfx12_mq4v2_fp8_resid`, `kernel.gfx12_mq4v2_fp8_qkvza`, `kernel.gfx12_mq4v2_fp8_qkv` (the four family flags), `kernel.gfx12_mq4v2_fp8_v2` (staged-tile v2; the four family flags remain prerequisites), `kernel.gfx12_gdn_pre_fused`, `kernel.gfx12_silu_quant_fused`, `kernel.gfx12_producer_quant_fused`, `kernel.g12_norm`, `kernel.g12_a4c2`, `kernel.gfx12_fa2_prefill`, `kernel.gfx12_fa_packet`, `kernel.attn_qresident` (exact H24/KV4/D256 native-fp8-KV shapes), `kernel.attn_qresident_v2` (only where the Q-resident route is selected), `kernel.gfx12_fa_prep_fused`, `kernel.gfx12_fa_prep_fp8q` |
-| Exact gfx1100 / gfx1151 / gfx1201 | `kernel.gfx12_gdn_chunk_scan`, `kernel.iu4_prefill`, `kernel.verify_attn` |
-| Exact gfx1100 / gfx1151 | `kernel.gfx11_fa2_prefill`, `kernel.gfx11_producer_quant_fused`, `kernel.gfx11_lean_pbs`, `kernel.gfx11_iu4_symfold` (symmetric artifacts only) |
-| Exact gfx1201 / gfx1151 | `kernel.g12_dec_norm` |
-| Exact gfx1100 | `kernel.gfx1100_dec_norm`, `kernel.gfx11_iu4_shape` |
+| Exact gfx1201 | `kernel.gfx12_mq4v2_fp8_gateup`, `kernel.gfx12_mq4v2_fp8_resid`, `kernel.gfx12_mq4v2_fp8_qkvza`, `kernel.gfx12_mq4v2_fp8_qkv` (the four family flags), `kernel.gfx12_mq4v2_fp8_v2` (staged-tile v2; the four family flags remain prerequisites), `kernel.g12_a4c2`, `kernel.gfx12_fa2_prefill`, `kernel.attn_qresident` (exact H24/KV4/D256 native-fp8-KV shapes), `kernel.gfx12_fa_prep_fused`, `kernel.gfx12_fa_prep_fp8q` |
+| Exact gfx1100 / gfx1151 / gfx1201 | `kernel.iu4_prefill`, `kernel.verify_attn` |
+| Exact gfx1100 / gfx1151 | `kernel.gfx11_fa2_prefill` |
+| Exact gfx1100 | `kernel.gfx11_iu4_shape` |
 
 `kernel.gfx11_a4_candidates` (default `"2"`; `"1"`, `"2"`, `"4"` or `"8"`) sets
 the number of activation-quantization candidates searched inside the fused
-gfx1100/gfx1151 IU4 producers; `"8"` restores the full-grid search.
+gfx1100/gfx1151/gfx1150 IU4 producers; `"8"` restores the full-grid search.
 
 `kernel.gfx11_iu4_gridspec` (default `true`; opt out with `false` or
 `HIPFIRE_GFX11_IU4_GRIDSPEC=0`) splits partial-N gfx11 IU4 GEMMs so full
@@ -2036,6 +2201,7 @@ uses ambient variables in engine hot paths.
 | `tp_use_rccl` | `hardware.tp_use_rccl` | `HIPFIRE_TP_USE_RCCL` | unset → RCCL default on; `0`/`false` opt out |
 | `ngram_loop_threshold` | `generation.loop_guard_threshold` | `HIPFIRE_NGRAM_LOOP_THRESHOLD` | **0 (off)** |
 | `ngram_window` | `generation.loop_guard_window` | `HIPFIRE_NGRAM_WINDOW` | 256 |
+| `engine_loop` | `generation.engine_loop` | `HIPFIRE_ENGINE_LOOP` | `legacy`; `engine` opts allowlisted routes in |
 | `ngram_draft` | `speculation.ngram` | `HIPFIRE_NGRAM_DRAFT` | off |
 | `ngram_k` | `speculation.ngram_k` | `HIPFIRE_NGRAM_DRAFT_K` | 12 |
 | `ngram_min_count` | `speculation.ngram_min_count` | `HIPFIRE_NGRAM_MIN_COUNT` | 2 |
@@ -2052,10 +2218,10 @@ uses ambient variables in engine hot paths.
 | `devices` | `hardware.devices` | `HIPFIRE_DEVICES` (alias `HIPFIRE_DEVICE`) | unset |
 | `allow_mixed_arch` | `hardware.allow_mixed_arch` | `HIPFIRE_ALLOW_MIXED_ARCH` | false unless `1` |
 | `uniform_vram_tolerance_gb` | `hardware.uniform_vram_tolerance_gb` | `HIPFIRE_UNIFORM_VRAM_TOLERANCE_GB` | unset |
-| `mtp_mode` | `speculation.mtp` | `HIPFIRE_MTP_MODE` | `"auto"` (arms only a producer that declares a measured AR floor: Qwen4 today; Qwen35 / DeepSeek V4 / Gemma 4 stay AR; `on` / `--spec mtp` always arms; `off` never) |
+| `mtp_mode` | `speculation.mtp` | `HIPFIRE_MTP_MODE` | `"auto"` (arms a producer that declares a measured AR floor: Qwen4 today; and dense Qwen3.5-class loads (arch 5) on exact gfx1100 / gfx1201 that pass the load-time context check, see `mtp_mode`; Qwen3.5 MoE / DeepSeek V4 / Gemma 4 / Inkling-2 stay AR; `on` / `--spec mtp` always arms, on Inkling-2 the paired DSpark head; `off` never) |
 | `mtp_k` | `speculation.mtp_k` | `HIPFIRE_MTP_K` | `"auto"` (native Qwen4 MTP: `min(GPU row-exact verify rows, CPU-owned-expert window) − 1`, bounded by executor 63 = 7 with no CPU-owned experts, 3 on a CPU-placed load today, resolved at load after placement; `hipfire config` shows 7; other models 3; explicit 1–63 accepted, producer/qualified-row/CPU limits remain; `4` restores the previous gfx1151 cap) |
 | `mtp_ngram` | `speculation.mtp_ngram` | `HIPFIRE_MTP_NGRAM` | `"auto"` (on for Qwen4 native MTP on gfx1151 / gfx1201; `off`/`0` opts out) |
-| `mtp_ngram_copy` | `speculation.mtp_ngram_copy` | `HIPFIRE_MTP_NGRAM_COPY` | `"auto"` (on for native Qwen4 MTP on gfx1151 / gfx1201, off elsewhere; `off`/`0` is the kill switch) |
+| `mtp_ngram_copy` | `speculation.mtp_ngram_copy` | `HIPFIRE_MTP_NGRAM_COPY` | `"auto"` (on for native Qwen4 MTP on gfx1151 / gfx1201, off elsewhere including every Inkling-2 GPU until its kill gate clears; `off`/`0` is the kill switch) |
 | `dflash_lookup` | `speculation.dflash_lookup` | `HIPFIRE_DFLASH_LOOKUP` | `"auto"` (on; `off`/`0` disables the DFlash2 verbatim-copy lookup) |
 
 `kernel.lm_head_f16` maps the live Qwen3.5/3.6 loader compatibility control
@@ -2064,7 +2230,7 @@ The similarly unused `RuntimeConfig::dflash_draft` member was removed rather
 than promoted. Draft selection remains part of the typed speculation/load
 policy and filename/registry discovery.
 
-Redline eligibility helpers `mq4r_redline_default` and `retained_redline_default` (same file) are **narrow runtime-default predicates** for replay backend selection: exact GPU arch `gfx1100`/`gfx1151`/`gfx1201` + the MQ4R SKU (HFQ metadata key `hipfire_route_sku`, else the registry card `quant`; never the file extension) + pp=tp=1 (model-family agnostic, no `arch_id` gate; `gfx1200` and all other arches remain opt-in), plus the A3B symmetric MQ4R SKU (`qwen3_5_moe`, MQ4RS) plain-AR on exact `gfx1201` with pp=tp=1 and no drafter, Qwen3.5 dense (`qwen3_5`) and Qwen4 (Flash-Next, `qwen4`; MTP-off loads) plain-AR decode on exact `gfx1201` with pp=tp=1 and no drafter, and the Qwen3.5 dense `.mq3-xt` file plain-AR on exact `gfx1100` with pp=tp=1 and no drafter. A Qwen3.5-family process with a CPU-executed partial-offload spill (`memory.offload_exec=cpu` plus a manual layer/routed-expert budget or explicit `auto`/`-1` that resolves to a spill) gets no retained default, and an explicit non-`hip` backend there is refused at load. Unset/null budgets never request a spill. They are not general config keys and not Redline certification/registry admission. `replay.backend = "hip"`, the built-in `hip` config profile or another explicit backend selection disables the automatic default. Policy: [`REDLINE.md`](REDLINE.md).
+Redline eligibility helpers `mq4r_redline_default` and `retained_redline_default` (same file) are **narrow runtime-default predicates** for replay backend selection: exact GPU arch `gfx1100`/`gfx1151`/`gfx1201` + the MQ4R SKU (HFQ metadata key `hipfire_route_sku`, else the registry card `quant`; never the file extension) + pp=tp=1 (model-family agnostic, no `arch_id` gate; `gfx1200` and all other arches remain opt-in), plus the A3B symmetric MQ4R SKU (`qwen3_5_moe`, MQ4RS) plain-AR on exact `gfx1100` or `gfx1201` (not `gfx1151`) with pp=tp=1 and no drafter, Qwen3.5 dense (`qwen3_5`) and Qwen4 (Flash-Next, `qwen4`; MTP-off loads) plain-AR decode on exact `gfx1201` with pp=tp=1 and no drafter, Qwen4 plain-AR decode on the RDNA3.5 APUs (exact `gfx1150`/`gfx1151`/`gfx1152`, `QWEN4_RETAINED_ARCHES`) with pp=tp=1 and no drafter (a measured win on `gfx1151` only; `gfx1150` and `gfx1152` have no hardware run; never on `gfx1100`, the MQ4R SKU included), and Qwen3.5 dense plain-AR on exact `gfx1100` with pp=tp=1, no drafter and a qualified decode weight format (`gfx1100_dense_weights_qualified`: MQ3G256V2 either zero mode, symmetric MQ4G256V2; read from the tensor index and the symmetric marker by `route_sku::identify_path`, never the file name). A Qwen3.5-family process with a CPU-executed partial-offload spill (`memory.offload_exec=cpu` plus a manual layer/routed-expert budget or explicit `auto`/`-1` that resolves to a spill) gets no retained default, and an explicit non-`hip` backend there is refused at load. Unset/null budgets never request a spill. They are not general config keys and not Redline certification/registry admission. `replay.backend = "hip"`, the built-in `hip` config profile or another explicit backend selection disables the automatic default. Policy: [`REDLINE.md`](REDLINE.md).
 
 ---
 
@@ -2206,6 +2372,33 @@ branch) or a misspelled key is unknown and fails the load with
 
 | Removed key | Legacy key | Shipped | Removed in | Replacement |
 | --- | --- | --- | --- | --- |
+| `kernel.gfx11_lean_pbs` | `gfx11_lean_pbs` | 0.4.0 | 0.5.0 | none; the admitted fused gfx1100 and gfx1151 route takes the 64-row lean scratch |
+| `developer.a3b_lane_head` | `a3b_lane_head` | 0.4.5 | 0.5.0 | none; A3B lanes batch the LM head wherever the lane route admits it |
+| `developer.a3b_lane_proj` | `a3b_lane_proj` | 0.4.5 | 0.5.0 | none; A3B lanes batch their projections wherever the lane route admits it |
+| `developer.a3b_lane_wo` | `a3b_lane_wo` | 0.4.5 | 0.5.0 | none; A3B lanes batch wo wherever the lane route admits it |
+| `developer.a3b_vmm_batch` | `a3b_vmm_batch` | 0.4.5 | 0.5.0 | none; the A3B VMM batch route runs wherever it is admitted |
+| `developer.a4_rms_fdiv` | `a4_rms_fdiv` | 0.4.0 | 0.5.0 | none; gfx1201 A4 RMSNorm producers always use the reciprocal-plane divide |
+| `developer.cb_dflash_draft_batch` | `cb_dflash_draft_batch` | 0.4.2 | 0.5.0 | none; CB lanes always batch the DFlash draft where admitted |
+| `developer.cb_dn_save_free` | `cb_dn_save_free` | 0.4.2 | 0.5.0 | none; the DeltaNet SAVE copy is skipped wherever save-free admission holds |
+| `developer.cb_draft_rows64` | `cb_draft_rows64` | 0.4.2 | 0.5.0 | none; CB drafts use the 64-row route where admitted |
+| `developer.cb_lane_fa_batch` | `cb_lane_fa_batch` | 0.4.2 | 0.5.0 | none; CB lanes batch full attention where admitted |
+| `developer.cb_lane_gdn_batch` | `cb_lane_gdn_batch` | 0.4.2 | 0.5.0 | none; CB lanes batch the GDN recurrence where admitted |
+| `developer.cb_lane_gdn_varrows` | `cb_lane_gdn_varrows` | 0.4.2 | 0.5.0 | none; batched CB GDN lanes accept variable row counts |
+| `developer.cb_sampled_draft_batch` | `cb_sampled_draft_batch` | 0.4.2 | 0.5.0 | none; sampled CB drafts are batched where admitted |
+| `developer.cb_sampled_target_batch` | `cb_sampled_target_batch` | 0.4.2 | 0.5.0 | none; sampled CB targets are batched where admitted |
+| `developer.cb_seg_twins` | `cb_seg_twins` | 0.4.2 | 0.5.0 | none; CB prefill uses the segment twins where admitted |
+| `developer.cb_tape_copy_batch` | `cb_tape_copy_batch` | 0.4.2 | 0.5.0 | none; CB tape copies are one batched launch |
+| `developer.cb_upload_coalesce` | `cb_upload_coalesce` | 0.4.2 | 0.5.0 | none; CB lane positions are uploaded in one copy |
+| `developer.dflash_ordered_draft` | `dflash_ordered_draft` | 0.4.2 | 0.5.0 | none; DFlash drafts are always ordered |
+| `developer.dflash_selector_lanes` | `dflash_selector_lanes` | 0.4.2 | 0.5.0 | none; the DFlash selector runs on lanes where admitted |
+| `developer.dflash_sparse_target` | `dflash_sparse_target` | 0.4.2 | 0.5.0 | none; DFlash keeps sparse target probabilities (dense only for CACTUS) |
+| `developer.dn_snapshot_bulk_off` | `dn_snapshot_bulk_off` | 0.3.1 | 0.5.0 | none; the bulk snapshot runs on gfx1100, gfx1151 and gfx1201 |
+| `developer.dn_snapshot_flip` | `dn_snapshot_flip` | 0.4.0 | 0.5.0 | none; DFlash replay tapes always carry the snapshot-source tables |
+| `developer.draft_noise_embed_batch` | `draft_noise_embed_batch` | 0.4.2 | 0.5.0 | none; draft noise embeds are batched |
+| `developer.gdn_zba_fold` | `gdn_zba_fold` | 0.4.5 | 0.5.0 | none; gfx1201 always folds the GDN input projections |
+| `developer.gfx11_lean_pbs` |  | 0.4.0 | 0.5.0 | none; the admitted fused gfx1100 and gfx1151 route takes the 64-row lean scratch |
+| `developer.qwen_kv_default_q8` | `qwen_kv_default_q8` | 0.4.0 | 0.5.0 | none; Qwen loads default to q8 KV |
+| `developer.spec_lookup_tail` | `spec_lookup_tail` | 0.4.3 | 0.5.0 | none; an armed lookup always offers Tail windows |
 | `kernel.mw16` | `mw16` | 0.3.1 | 0.4.1 | none; the default GEMM path applies |
 | `kernel.moe_paro_i8` | `moe_paro_i8` | 0.3.1 | 0.5.0 | none; ParoQuant models are no longer supported, use an MQ4 or HFQ4 model |
 | `kernel.moe_paro_i8_k8` | `moe_paro_i8_k8` | 0.3.1 | 0.5.0 | none; ParoQuant models are no longer supported, use an MQ4 or HFQ4 model |
@@ -2256,6 +2449,7 @@ branch) or a misspelled key is unknown and fails the load with
 | `developer.ep_unit_tail_pins` | `ep_unit_tail_pins` | 0.4.5 | 0.5.0 | none; the tail always keeps pinned owners where they are admitted |
 | `developer.ep_unit_tail_prefill` | `ep_unit_tail_prefill` | 0.4.5 | 0.5.0 | none; the tail's full-table prefill always follows its publications |
 | `developer.ep_tail_log_direct` | `ep_tail_log_direct` | 0.4.5 | 0.5.0 | none; the few-row MoE call always logs its slot under the tail |
+| `developer.mtp_verify_decouple` | `mtp_verify_decouple` | 0.3.1 | 0.5.0 | none; the decoupled verify applies on gfx11 (RDNA3) for n <= 32 (unchanged default); no override |
 | `developer.ep_unit_pinned_owners` | `ep_unit_pinned_owners` | 0.4.5 | 0.5.0 | none; pinned owners are always on where balanced ownership is admitted |
 | `developer.ep_mtp_experts_resident` | `ep_mtp_experts_resident` | 0.4.5 | 0.5.0 | none; an EP load of two or more ranks keeps the native MTP head's owned routed-expert slice VRAM-resident whenever the head is attached |
 | `developer.ep_mtp_lane_copy` | `ep_mtp_lane_copy` | 0.4.5 | 0.5.0 | none; the copy lane follows the singleton policy, and speculation.mtp_ngram_copy = off still disables it |
@@ -2269,20 +2463,318 @@ branch) or a misspelled key is unknown and fails the load with
 | `developer.moe_cpu_experts` | `moe_cpu_experts` | 0.4.2 | 0.5.0 | set `memory.offload_exec` to `pcie` to turn host expert execution off |
 | `developer.qwen4_decode_share_shadows` | `qwen4_decode_share_shadows` | 0.4.4 | 0.5.0 | none; shadows always borrow the donor tail on admitted gfx1201 decode-share loads |
 | `developer.qwen4_capture_ring_compact` | `qwen4_capture_ring_compact` | 0.4.5 | 0.5.0 | none; the capture ring always uses the compact rows + 1 slot layout |
+| `developer.bf16w_tiled_rows` | `bf16w_tiled_rows` | 0.4.5 | 0.5.0 | none; the tiled BF16 rows route is gated by arch and row count alone (no kill switch) |
 | `developer.lane_reset_batch` | `lane_reset_batch` | 0.4.5 | 0.5.0 | none; supported lane resets always batch their zero-fills (on the steady copy stream when one exists) |
+| `developer.tp_full_graph` | `tp_full_graph` | 0.4.2 | 0.5.0 | none; the per-arch topology default applies (TP2 whole-token graph on exact gfx1100 or gfx1201 pairs, TP4 on four gfx1201 ranks unless `HIPFIRE_TP_PEER_PUSH=0`); `HIPFIRE_TP_PEER_ALTERNATING=0` also disables the TP2 whole-token graph |
 | `developer.ep_balanced_owners` | `ep_balanced_owners` | 0.4.2 | 0.5.0 | none; balanced owners are always used where balanced ownership is admitted |
 | `developer.ep_owner_routed_prefill` | `ep_owner_routed_prefill` | 0.4.2 | 0.5.0 | none; owner-routed prefill runs wherever its admission conditions hold |
 | `developer.qwen4_append_wmma` | `qwen4_append_wmma` | 0.4.3 | 0.5.0 | none; the WMMA append route runs on gfx1151 prefill chunks of 48 to 511 rows when the prefill PM invariant is off (`HIPFIRE_QWEN4_APPEND_WMMA_MIN_ROWS` moves the lower bound) |
+| `developer.cb_verify_pm` | `developer.cb_verify_pm` | 0.4.2 | 0.5.0 | `kernel.cb_verify_pm` (HIPF-430; `HIPFIRE_CB_VERIFY_PM` unchanged) |
+| `developer.draft_collapse_off` | `developer.draft_collapse_off` | 0.3.1 | 0.5.0 | `kernel.draft_collapse_off` (HIPF-430; `HIPFIRE_DRAFT_COLLAPSE_OFF` unchanged) |
+| `developer.hidden_scatter_fuse_off` | `developer.hidden_scatter_fuse_off` | 0.3.1 | 0.5.0 | `kernel.hidden_scatter_fuse_off` (HIPF-430; `HIPFIRE_HIDDEN_SCATTER_FUSE_OFF` unchanged) |
+| `developer.gate_up_bt` | `developer.gate_up_bt` | 0.3.1 | 0.5.0 | `kernel.gate_up_bt` (HIPF-430; `HIPFIRE_GATE_UP_BT` unchanged) |
+| `developer.a4_slab` | `developer.a4_slab` | 0.4.0 | 0.5.0 | `kernel.a4_slab` (HIPF-430; `HIPFIRE_A4_SLAB` unchanged) |
+| `developer.qwen4_moe_ep_a8` | `developer.qwen4_moe_ep_a8` | 0.4.5 | 0.5.0 | `kernel.qwen4_moe_ep_a8` (HIPF-430; `HIPFIRE_QWEN4_MOE_EP_A8` unchanged) |
+| `developer.qwen4_qsa_wmma_gather` | `developer.qwen4_qsa_wmma_gather` | 0.4.1 | 0.5.0 | `attention.qwen4_qsa_wmma_gather` (HIPF-430; `HIPFIRE_QWEN4_QSA_WMMA_GATHER` unchanged) |
+| `developer.qwen4_qsa_pooled_bf16` | `developer.qwen4_qsa_pooled_bf16` | 0.4.3 | 0.5.0 | `attention.qwen4_qsa_pooled_bf16` (HIPF-430; `HIPFIRE_QWEN4_QSA_POOLED_BF16` unchanged) |
+| `developer.dump_hidden` | `developer.dump_hidden` | 0.3.1 | 0.5.0 | `diagnostic.dump_hidden` (HIPF-430; `HIPFIRE_DUMP_HIDDEN` unchanged) |
+| `developer.glimmer_spec_profit_guard` | `developer.glimmer_spec_profit_guard` | 0.3.1 | 0.5.0 | `speculation.glimmer_spec_profit_guard` (HIPF-430; `HIPFIRE_GLIMMER_SPEC_PROFIT_GUARD` unchanged) |
+| `developer.ep_peer_allreduce` | `developer.ep_peer_allreduce` | 0.2.1 | 0.5.0 | `topology.ep_peer_allreduce` (HIPF-430; `HIPFIRE_EP_PEER_ALLREDUCE` unchanged) |
+| `developer.ep_peer_allreduce_decode` | `developer.ep_peer_allreduce_decode` | 0.2.1 | 0.5.0 | `topology.ep_peer_allreduce_decode` (HIPF-430; `HIPFIRE_EP_PEER_ALLREDUCE_DECODE` unchanged) |
+| `developer.ep_dump_pos` | `developer.ep_dump_pos` | 0.2.1 | 0.5.0 | `diagnostic.ep_dump_pos` (HIPF-430; `HIPFIRE_EP_DUMP_POS` unchanged) |
+| `developer.ep_unit_tail` | `developer.ep_unit_tail` | 0.4.5 | 0.5.0 | `topology.ep_unit_tail` (HIPF-430; `HIPFIRE_EP_UNIT_TAIL` unchanged) |
+| `developer.qwen4_ep_tail_borrow` | `developer.qwen4_ep_tail_borrow` | 0.4.5 | 0.5.0 | `topology.qwen4_ep_tail_borrow` (HIPF-430; `HIPFIRE_QWEN4_EP_TAIL_BORROW` unchanged) |
+| `developer.qwen4_decode_share` | `developer.qwen4_decode_share` | 0.4.4 | 0.5.0 | `memory.qwen4_decode_share` (HIPF-430; `HIPFIRE_QWEN4_DECODE_SHARE` unchanged) |
+| `developer.qwen4_ep_expert_hotset` | `developer.qwen4_ep_expert_hotset` | 0.4.5 | 0.5.0 | `topology.qwen4_ep_expert_hotset` (HIPF-430; `HIPFIRE_QWEN4_EP_EXPERT_HOTSET` unchanged) |
+| `developer.qwen4_ep_draft_vocab_shard` | `developer.qwen4_ep_draft_vocab_shard` | 0.4.5 | 0.5.0 | `topology.qwen4_ep_draft_vocab_shard` (HIPF-430; `HIPFIRE_QWEN4_EP_DRAFT_VOCAB_SHARD` unchanged) |
+| `developer.mtp_ar_floor` | `developer.mtp_ar_floor` | 0.4.1 | 0.5.0 | `speculation.mtp_ar_floor` (HIPF-430; `HIPFIRE_MTP_AR_FLOOR` unchanged) |
+| `developer.qwen4_expert_stage` | `developer.qwen4_expert_stage` | 0.4.1 | 0.5.0 | `memory.qwen4_expert_stage` (HIPF-430; `HIPFIRE_QWEN4_EXPERT_STAGE` unchanged) |
+| `developer.qwen4_mtp_draft_rounds` | `developer.qwen4_mtp_draft_rounds` | 0.4.5 | 0.5.0 | `speculation.qwen4_mtp_draft_rounds` (HIPF-430; `HIPFIRE_QWEN4_MTP_DRAFT_ROUNDS` unchanged) |
+| `developer.qwen4_mtp_batched_fill` | `developer.qwen4_mtp_batched_fill` | 0.4.1 | 0.5.0 | `speculation.qwen4_mtp_batched_fill` (HIPF-430; `HIPFIRE_QWEN4_MTP_BATCHED_FILL` unchanged) |
+| `developer.qwen4_penalty_prepass` | `developer.qwen4_penalty_prepass` | 0.4.1 | 0.5.0 | `kernel.qwen4_penalty_prepass` (HIPF-430; `HIPFIRE_QWEN4_PENALTY_PREPASS` unchanged) |
+| `developer.vit_attn` | `developer.vit_attn` | 0.4.0 | 0.5.0 | `vision.vit_attn` (HIPF-430; `HIPFIRE_VIT_ATTN` unchanged) |
+| `developer.vit_gemm` | `developer.vit_gemm` | 0.4.4 | 0.5.0 | `vision.vit_gemm` (HIPF-430; `HIPFIRE_VIT_GEMM` unchanged) |
+| `developer.mtp_fill_fast` | `developer.mtp_fill_fast` | 0.4.2 | 0.5.0 | `speculation.mtp_fill_fast` (HIPF-430; `HIPFIRE_MTP_FILL_FAST` unchanged) |
+| `developer.mtp_fill_pm_gemm` | `developer.mtp_fill_pm_gemm` | 0.4.2 | 0.5.0 | `speculation.mtp_fill_pm_gemm` (HIPF-430; `HIPFIRE_MTP_FILL_PM_GEMM` unchanged) |
+| `developer.dflash_prefill_device` | `developer.dflash_prefill_device` | 0.4.2 | 0.5.0 | `speculation.dflash_prefill_device` (HIPF-430; `HIPFIRE_DFLASH_PREFILL_DEVICE` unchanged) |
+| `developer.dflash_prefill_scatter_fast` | `developer.dflash_prefill_scatter_fast` | 0.4.2 | 0.5.0 | `speculation.dflash_prefill_scatter_fast` (HIPF-430; `HIPFIRE_DFLASH_PREFILL_SCATTER_FAST` unchanged) |
+| `developer.route_plan` | `developer.route_plan` | 0.4.3 | 0.5.0 | `kernel.route_plan` (HIPF-430; `HIPFIRE_ROUTE_PLAN` unchanged) |
+| `developer.t5_gpu` | `developer.t5_gpu` | 0.3.1 | 0.5.0 | `kernel.t5_gpu` (HIPF-430; `HIPFIRE_T5_GPU` unchanged) |
+| `developer.raon_mirror_q8` | `developer.raon_mirror_q8` | 0.4.5 | 0.5.0 | `attention.raon_mirror_q8` (HIPF-430; `HIPFIRE_RAON_MIRROR_Q8` unchanged) |
+| `developer.raon_prefill` | `developer.raon_prefill` | 0.4.5 | 0.5.0 | `kernel.raon_prefill` (HIPF-430; `HIPFIRE_RAON_PREFILL` unchanged) |
+| `developer.raon_dflash_rollback` | `developer.raon_dflash_rollback` | 0.4.5 | 0.5.0 | `speculation.raon_dflash_rollback` (HIPF-430; `HIPFIRE_RAON_DFLASH_ROLLBACK` unchanged) |
+| `developer.raon_railgun` | `developer.raon_railgun` | 0.4.5 | 0.5.0 | `kernel.raon_railgun` (HIPF-430; `HIPFIRE_RAON_RAILGUN` unchanged) |
+| `developer.raon_verify_rowexact` | `developer.raon_verify_rowexact` | 0.4.5 | 0.5.0 | `speculation.raon_verify_rowexact` (HIPF-430; `HIPFIRE_RAON_VERIFY_ROWEXACT` unchanged) |
+| `developer.raon_shared_ffn` | `developer.raon_shared_ffn` | 0.4.5 | 0.5.0 | `kernel.raon_shared_ffn` (HIPF-430; `HIPFIRE_RAON_SHARED_FFN` unchanged) |
+| `developer.qwen4_mtp_head_d2` | `qwen4_mtp_head_d2` | 0.4.5 | 0.5.0 | none; the head follows the trunk's D2 split on non-EP loads (a resident head is never split) |
+| `developer.qwen4_expert_stage_capture` | `qwen4_expert_stage_capture` | 0.4.2 | 0.5.0 | none; capture forwards always stage expert rows above the stage threshold |
+| `developer.qwen4_ep_trunk_shard_pmask` | `qwen4_ep_trunk_shard_pmask` | 0.4.5 | 0.5.0 | none; the shard partial tile mask applies wherever the partial route is admitted |
+| `developer.qwen4_f16_wmma` | `qwen4_f16_wmma` | 0.4.0 | 0.5.0 | none; the F16 WMMA route is gated by device capability and the batch threshold |
+| `developer.qwen4_f16_wmma_gfx1201` | `qwen4_f16_wmma_gfx1201` | 0.4.0 | 0.5.0 | none; exact gfx1201 takes the F16 WMMA route where its batch threshold and shape gates admit it |
+| `developer.qwen4_hc8` | `qwen4_hc8` | 0.4.5 | 0.5.0 | none; exact gfx1201 takes the HC8 sidecar route whenever the sidecar is present |
+| `developer.qwen4_hc_k4_allrows` | `qwen4_hc_k4_allrows` | 0.4.5 | 0.5.0 | none; exact gfx1201 takes the all-rows HC K4 route where its shape gates admit it |
+| `developer.qwen4_lane_append_share` | `qwen4_lane_append_share` | 0.4.5 | 0.5.0 | none; the native-MTP drafter always views the lane store's Append scratch |
+| `developer.qwen4_lane_cost` | `qwen4_lane_cost` | 0.4.5 | 0.5.0 | none; exact gfx1201 always uses the gfx1201 lane cost profile |
+| `developer.qwen4_lane_device_sample` | `qwen4_lane_device_sample` | 0.4.5 | 0.5.0 | none; exact gfx1201 draws on the device unless serve.batch_exact = seeded |
+| `developer.qwen4_lane_measured_depth` | `qwen4_lane_measured_depth` | 0.4.5 | 0.5.0 | none; exact gfx1201 always prices drafting windows with the measured step cost |
+| `developer.qwen4_lane_pinned_logits` | `qwen4_lane_pinned_logits` | 0.4.5 | 0.5.0 | none; exact gfx1201 always lands sampled lane logits in pinned host memory |
+| `developer.qwen4_lane_ple_batch` | `qwen4_lane_ple_batch` | 0.4.5 | 0.5.0 | none; exact gfx1201 always runs the lane-batched PLE chain |
+| `developer.qwen4_lane_ple_project` | `qwen4_lane_ple_project` | 0.4.5 | 0.5.0 | none; exact gfx1201 and gfx942 always run the lane-wide PLE projection |
+| `developer.qwen4_lane_reserve_trim` | `qwen4_lane_reserve_trim` | 0.4.5 | 0.5.0 | none; the capture ring is always one shared pool allocation |
+| `developer.qwen4_ep_trunk_shard_mtp` | `qwen4_ep_trunk_shard_mtp` | 0.4.5 | 0.5.0 | none; the trunk shard always keeps the native MTP head, replicated on every rank |
+| `developer.qwen4_mq4_rows_pm` | `qwen4_mq4_rows_pm` | 0.4.2 | 0.5.0 | none; exact gfx1151 and gfx1201 always take the PeaceMaker MQ4 rows kernels |
+| `developer.qwen4_mtp_append_det` | `qwen4_mtp_append_det` | 0.4.2 | 0.5.0 | none; exact gfx1151 always runs the DET Append projections |
+| `developer.qwen4_mtp_draft_proj_batch` | `qwen4_mtp_draft_proj_batch` | 0.4.5 | 0.5.0 | none; batched draft rounds always run one projection op over the lanes where the route admits it |
+| `developer.qwen4_mtp_draft_rounds_xbatch` | `qwen4_mtp_draft_rounds_xbatch` | 0.4.5 | 0.5.0 | none; draft rounds always rank rows with the x-batched GEMV |
+| `developer.qwen4_mtp_fc_one_launch` | `qwen4_mtp_fc_one_launch` | 0.4.5 | 0.5.0 | none; exact gfx1201 always runs MTP fc_hidden in one launch |
+| `developer.qwen4_mtp_skip_intermediate_pick` | `qwen4_mtp_skip_intermediate_pick` | 0.4.1 | 0.5.0 | none; only the final prefill chunk runs the LM head pick |
+| `developer.qwen4_ple_async_upload` | `qwen4_ple_async_upload` | 0.4.1 | 0.5.0 | none; deferred PLE uploads are always asynchronous outside capture |
+| `developer.qwen4_ple_wide_readers` | `qwen4_ple_wide_readers` | 0.4.1 | 0.5.0 | none; large PLE requests always scale to the maximum reader count |
+| `developer.qwen4_prefill_lwmma_wave_floor` | `qwen4_prefill_lwmma_wave_floor` | 0.4.5 | 0.5.0 | none; the 49-row floor applies whenever the dense and HC entries are enabled |
+| `developer.qwen4_shared_int8` | `qwen4_shared_int8` | 0.4.4 | 0.5.0 | none; exact gfx1201 always takes the INT8 shared-expert route; other arches keep F16 |
+| `developer.qwen4_sp_slab` | `qwen4_sp_slab` | 0.4.5 | 0.5.0 | none; hybrid SP is admitted on the slab route like the aggregate route |
+| `developer.qwen4_sym_verdict_cache` | `qwen4_sym_verdict_cache` | 0.4.3 | 0.5.0 | none; the routed-header symmetry verdict is always memoized |
+| `developer.qwen4_tail_snapshot` | `qwen4_tail_snapshot` | 0.4.3 | 0.5.0 | none; the tail snapshot is always taken |
+| `developer.qwen4_token_readback_early` | `qwen4_token_readback_early` | 0.4.3 | 0.5.0 | none; the sampled token is always read back early through the pinned buffer |
+| `developer.qwen4_vmm_gfx1100` | `qwen4_vmm_gfx1100` | 0.4.5 | 0.5.0 | none; gfx1100 is always a certified Qwen4 VMM arch |
+| `developer.qwen4_wave_head_one` | `qwen4_wave_head_one` | 0.4.5 | 0.5.0 | none; the final rows of EP waves are always head-one-treated |
+| `developer.ep_compact_scratch` | `ep_compact_scratch` | 0.4.5 | 0.5.0 | none; an expert-parallel load takes the compact forward scratch plan its source admits |
+| `developer.ep_gather_direct` | `ep_gather_direct` | 0.4.5 | 0.5.0 | none; loads with a direct source always gather owned experts with parallel O_DIRECT reads |
+| `developer.ep_mtp_lanes` | `ep_mtp_lanes` | 0.4.5 | 0.5.0 | none; EP loads with serve.batch_spec and --spec mtp always stage native-MTP lanes |
+| `developer.ep_share_host` | `ep_share_host` | 0.4.5 | 0.5.0 | none; the ranks of one process always share one pinned host copy of a replicated host-mapped weight |
+| `developer.flux_f16_act` | `flux_f16_act` | 0.3.1 | 0.5.0 | none; FLUX activations are always carried as f16 |
+| `developer.flux_gemm_lds` | `flux_gemm_lds` | 0.3.1 | 0.5.0 | none; FLUX GEMMs always take the LDS-staged macro-tile route when K is a multiple of 64 |
+| `developer.flux_gemm_wide` | `flux_gemm_wide` | 0.3.1 | 0.5.0 | none; FLUX GEMMs always pick the per-arch macro-tile |
+| `developer.flux_mod_gemv` | `flux_mod_gemv` | 0.3.1 | 0.5.0 | none; FLUX modulation linears always run as GEMVs into one per-forward buffer |
+| `developer.gated_delta_vector_chunked` | `gated_delta_vector_chunked` | 0.4.5 | 0.5.0 | none; the chunked core runs wherever its arch and shape admission holds |
+| `developer.img_cond_cache` | `img_cond_cache` | 0.3.1 | 0.5.0 | none; prompt conditioning is always cached per daemon |
+| `developer.lane_admit_coalesce_first` | `lane_admit_coalesce_first` | 0.4.5 | 0.5.0 | none; a lone request that stays a lane always waits one coalescing gap; HIPFIRE_LANE_ADMIT_COALESCE_MS=0 turns the wait off |
+| `developer.lane_early_first_token` | `lane_early_first_token` | 0.4.5 | 0.5.0 | none; a lane's first token always streams in its prefill step |
+| `developer.lane_first_token_before_mesh` | `lane_first_token_before_mesh` | 0.4.5 | 0.5.0 | none; prefill ticks always stream before the EP mesh decode window |
+| `developer.qwen4_direct_load` | `qwen4_direct_load` | 0.4.3 | 0.5.0 | none; discrete GPUs always use the direct weight reader |
+| `developer.qwen4_ep_lone_mtp_lane` | `qwen4_ep_lone_mtp_lane` | 0.4.5 | 0.5.0 | none; a lone EP request with native MTP always enters the lane driver |
+| `developer.qwen4_lane_page_budget` | `qwen4_lane_page_budget` | 0.4.5 | 0.5.0 | none; Qwen4 lane admission always applies the page budget |
+| `developer.qwen4_tool_arg_replay` | `qwen4_tool_arg_replay` | 0.4.2 | 0.5.0 | none; tool argument replay always runs |
+| `developer.raon_a8_fuse_round` | `raon_a8_fuse_round` | 0.4.5 | 0.5.0 | none; Raon GEMMs always round BF16 in the epilogue |
+| `developer.raon_a8_reuse` | `raon_a8_reuse` | 0.4.5 | 0.5.0 | none; Raon always reuses a prepared A8 activation |
+| `developer.raon_attn_tiled` | `raon_attn_tiled` | 0.4.5 | 0.5.0 | none; Raon MLA always runs the tiled kernels |
+| `developer.raon_mhc_bf16_streams` | `raon_mhc_bf16_streams` | 0.4.5 | 0.5.0 | none; Raon mHC stream planes are BF16 wherever the fused aggregate and BF16 selectors admit it |
+| `developer.raon_mhc_fused` | `raon_mhc_fused` | 0.4.5 | 0.5.0 | none; the Raon mHC route finalize is fused wherever its shape admission holds |
+| `developer.raon_mla_absorb` | `raon_mla_absorb` | 0.4.5 | 0.5.0 | none; Raon attends over the latent cache once a context exceeds the mirror budget |
+| `developer.raon_railgun_local_corpus` | `raon_railgun_local_corpus` | 0.4.5 | 0.5.0 | none; the per-user receipt corpus is provisioned at first load when buildable; HIPFIRE_RAON_RAILGUN=0 stays the hard kill |
+| `developer.raon_rda_fused_prep` | `raon_rda_fused_prep` | 0.4.5 | 0.5.0 | none; the fused RDA producer runs wherever its wave admission holds |
+| `developer.raon_rda_segment` | `raon_rda_segment` | 0.4.5 | 0.5.0 | none; chunked RDA prefill always runs in 256-row segments |
+| `developer.spec_window_rollback` | `spec_window_rollback` | 0.3.1 | 0.5.0 | none; strict-prefix terminal repair always replays the retained window |
+| `developer.vae_conv` | `vae_conv` | 0.3.1 | 0.5.0 | none; VAE convolutions take the f16 GEMM route wherever K admits it |
+| `developer.vae_fuse_norm` | `vae_fuse_norm` | 0.3.1 | 0.5.0 | none; VAE GroupNorm and SiLU are always fused |
+| `developer.vae_gpu` | `vae_gpu` | 0.3.1 | 0.5.0 | none; the FLUX pipeline always decodes on the GPU |
+| `developer.cb_draft_lane_conv` | `cb_draft_lane_conv` | 0.4.2 | 0.5.0 | none; exact gfx1201 always runs the lane-batched draft convolution where admitted |
+| `developer.cb_draft_lane_ctx` | `cb_draft_lane_ctx` | 0.4.2 | 0.5.0 | none; exact gfx1201 always packs the draft ctx/fc rows where admitted |
+| `developer.cb_sampled_packed_head` | `cb_sampled_packed_head` | 0.4.2 | 0.5.0 | none; sampled chunks always share one exact F16 head where admitted |
+| `developer.dflash_adaptive_b` | | 0.4.0 | 0.5.0 | speculation.dflash_adaptive_b alone decides the adaptive verify block |
+| `developer.dflash_draft_penalty` | `dflash_draft_penalty` | 0.4.5 | 0.5.0 | none; the selector always scores candidates after the request's penalties |
+| `developer.dflash_fc_skinny` | `dflash_fc_skinny` | 0.4.5 | 0.5.0 | none; the staged fc projection takes gemm_f16_skinny_xf32 where admitted |
+| `developer.ep_ar_host_gate` | `ep_ar_host_gate` | 0.4.5 | 0.5.0 | none; every fused all-reduce launch passes the host arrival gate |
+| `developer.ep_ar_wire_dense` | `ep_ar_wire_dense` | 0.4.5 | 0.5.0 | none; the fused all-reduce always uses the hybrid tagged/dense wire |
+| `developer.fn_gdn_dense_scan` | `fn_gdn_dense_scan` | 0.4.1 | 0.5.0 | none; admitted gfx1201 GDN prefill steps always take the dense scan |
+| `developer.gdn_replay_ml_off` | `gdn_replay_ml_off` | 0.4.0 | 0.5.0 | none; gfx1201 always takes the two-launch multi-layer GDN replay where supported |
+| `developer.ple_inline_fetch` | `ple_inline_fetch` | 0.4.3 | 0.5.0 | none; small PLE fetches always try their reads inline first |
+| `developer.prefill_progress` | `prefill_progress` | 0.4.5 | 0.5.0 | none; the daemon always emits prefill_progress events |
+| `developer.qwen4_g942_fold_elem` | `qwen4_g942_fold_elem` | 0.4.6 | 0.5.0 | none; exact gfx942 always runs the folded HC down activation |
+| `developer.qwen4_g942_hc_quarters_gates` | `qwen4_g942_hc_quarters_gates` | 0.4.6 | 0.5.0 | none; exact gfx942 unfused HC writes always take the quarters-equivalent gates |
+| `developer.qwen4_gdn_capture_direct` | `qwen4_gdn_capture_direct` | 0.4.5 | 0.5.0 | none; exact gfx1201 verify lanes always write the capture in place where admitted |
+| `developer.qwen4_gdn_lanes_fuse` | `qwen4_gdn_lanes_fuse` | 0.4.5 | 0.5.0 | none; exact gfx1201 always runs the fused lanes Core (HIPFIRE_QWEN4_GDN_LANES=0 still kills the lanes route) |
+| `developer.qwen4_gdn_lanes_rows` | `qwen4_gdn_lanes_rows` | 0.4.5 | 0.5.0 | none; exact gfx1201 always runs the verify-rows lanes core (HIPFIRE_QWEN4_GDN_LANES=0 still kills the lanes route) |
+| `developer.qwen4_gdn_pipe` | `qwen4_gdn_pipe` | 0.4.1 | 0.5.0 | none; gfx1201 and gfx942 always take the pipe128 GDN recurrence where admitted |
+| `developer.qwen4_hc_down_fused` | `qwen4_hc_down_fused` | 0.4.3 | 0.5.0 | none; gfx1201 and gfx1151 always fuse the HC-down activation where admitted |
+| `developer.qwen4_hc_down_tile` | `qwen4_hc_down_tile` | 0.4.1 | 0.5.0 | none; gfx1201 and gfx1151 always take the HC-down tile where admitted |
+| `developer.qwen4_hc_pair_wide` | `qwen4_hc_pair_wide` | 0.4.5 | 0.5.0 | none; the wide verify takes the fused HC pair whenever the decode pair is on |
+| `developer.qwen4_hc_up_rot` | `qwen4_hc_up_rot` | 0.4.5 | 0.5.0 | none; exact gfx1201 always fuses the next mixer's rotation where admitted |
+| `developer.qwen4_moe_down_dni` | `qwen4_moe_down_dni` | 0.4.5 | 0.5.0 | none; exact gfx1201 always runs the dni per-pick down where admitted |
+| `developer.qwen4_moe_gu_few_pm` | `qwen4_moe_gu_few_pm` | 0.4.5 | 0.5.0 | none; exact gfx1201 always runs the PeaceMaker module at its row counts |
+| `developer.qwen4_mq4_x4_pm` | `qwen4_mq4_x4_pm` | 0.4.2 | 0.5.0 | none; exact gfx1151 always runs the certified PeaceMaker MQ4 prefill module |
+| `developer.qwen4_mtp_token_ring` | `qwen4_mtp_token_ring` | 0.4.5 | 0.5.0 | none; MTP token ids always stage through the pinned token ring outside capture |
+| `developer.qwen4_qsa_bf16_split` | `qwen4_qsa_bf16_split` | 0.4.3 | 0.5.0 | none; exact gfx1201 and gfx1100 always take the split selector where admitted |
+| `developer.qwen4_qsa_split_gfx1100` | `qwen4_qsa_split_gfx1100` | 0.4.5 | 0.5.0 | none; exact gfx1100 always takes the split selector where admitted |
+| `developer.stream_ordered_copies` | `stream_ordered_copies` | 0.4.5 | 0.5.0 | none; steady-state copies and fills always run on the active stream |
+| `developer.tp_peer_direct` | `tp_peer_direct` | 0.4.0 | 0.5.0 | none; two-rank peer meshes always take the symmetric direct-peer read |
+| `developer.a3b_norm_fold` | `a3b_norm_fold` | 0.4.5 | 0.5.0 | none; A3B-class gfx1201 single-row decode always folds the norm into its projection GEMV where admitted |
+| `developer.a4_attn_epi` | `a4_attn_epi` | 0.4.0 | 0.5.0 | none; the A4 attention epilogue always runs where its shape and slab gates admit it |
+| `developer.a4_fa_gate_il` | `a4_fa_gate_il` | 0.4.0 | 0.5.0 | none; the fp8q prep route always reads the sigmoid gate in place where admitted |
+| `developer.attn_fa2_generic` | `attn_fa2_generic` | 0.4.5 | 0.5.0 | none; the FA2 latent-attention flash body is always used where admitted |
+| `developer.bf16w_small_rows` | `bf16w_small_rows` | 0.4.5 | 0.5.0 | none; the register-tiled small-rows BF16 GEMM is always used on its admitted arches and shapes |
+| `developer.cpu_expert_pin` | `cpu_expert_pin` | 0.4.3 | 0.5.0 | none; CPU splice workers are always pinned to physical cores |
+| `developer.cpu_pool_spin` | `cpu_pool_spin` | 0.4.5 | 0.5.0 | none; the CPU splice pool always spins before blocking |
+| `developer.dflash_device_accept` | `dflash_device_accept` | 0.4.2 | 0.5.0 | none; singleton sampled DFlash windows always accept on the device where supported |
+| `developer.f1lite` | `f1lite` | 0.4.0 | 0.5.0 | none; F1-lite fused gate/up+SwiGLU always runs where shape and tile admit it |
+| `developer.fa_batch_fuse_off` | `fa_batch_fuse_off` | 0.4.0 | 0.5.0 | none; DFlash FA prep and KV writes are always batched where admitted |
+| `developer.fa_ragged_packet` | `fa_ragged_packet` | 0.4.2 | 0.5.0 | none; ragged chunk tails always take the fp8q prep / Q-resident attention packet where admitted |
+| `developer.fp8_prod_inreg` | `fp8_prod_inreg` | 0.4.0 | 0.5.0 | none; fp8 producers always run in-register for K up to 17408 |
+| `developer.g942_bf16_wide` | `g942_bf16_wide` | 0.4.6 | 0.5.0 | none; 17+ row gfx942 BF16 groups always take the wide64 entry where admitted |
+| `developer.g942_rows16_chain` | `g942_rows16_chain` | 0.4.6 | 0.5.0 | none; gfx942 BF16 projections over 16 rows always chain rows16 launches |
+| `developer.gfx1100_fa_prep` | `gfx1100_fa_prep` | 0.4.0 | 0.5.0 | none; gfx1100 always takes the fused FA prep where admitted |
+| `developer.gfx1151_fa_prep` | `gfx1151_fa_prep` | 0.4.0 | 0.5.0 | none; gfx1151 always takes the fused FA prep twin where admitted |
+| `developer.moe_a8_xlds` | `moe_a8_xlds` | 0.4.5 | 0.5.0 | none; the X-in-LDS grouped routed GEMM is always used where admitted |
+| `developer.moe_iu4_wide_tiles` | `moe_iu4_wide_tiles` | 0.4.3 | 0.5.0 | none; exact gfx1201 always widens resident symmetric IU4 gate/up to NT8 where occupancy admits it |
+| `developer.mq4v2_shared_down_fused` | `mq4v2_shared_down_fused` | 0.4.0 | 0.5.0 | none; the fused shared-down GEMV always runs on gfx1100/gfx1201 where admitted |
+| `developer.pinned_xfer_default` | `pinned_xfer_default` | 0.4.2 | 0.5.0 | none; hipfire always sets GPU_PINNED_MIN_XFER_SIZE unless it is already set |
+| `developer.prefill_iu4_c8_pm` | `prefill_iu4_c8_pm` | 0.4.3 | 0.5.0 | none; exact gfx1201 always runs the C8 PM producers where admitted |
+| `developer.prefill_iu4_producer_fused` | `prefill_iu4_producer_fused` | 0.4.3 | 0.5.0 | none; exact gfx1201 always fuses the exact IU4 producer where admitted |
+| `developer.q8a8_ps` | `q8a8_ps` | 0.4.5 | 0.5.0 | none; T128x128 fast Q8 A8 launches always use the pipelined single-buffer schedule |
+| `developer.q8_mmq_gfx11_tiles` | `q8_mmq_gfx11_tiles` | 0.4.5 | 0.5.0 | none; gfx1100/gfx1151 always take the tiled Q8 MMQ route where admitted |
+| `developer.qwen4_hc_pair_allrows` | `qwen4_hc_pair_allrows` | 0.4.5 | 0.5.0 | none; exact gfx1201 wide-verify HC reads always hand gates to the paired write |
+| `developer.qwen4_hc_pair_decode` | `qwen4_hc_pair_decode` | 0.4.5 | 0.5.0 | none; exact gfx1201 1..=8-row decode always fuses hyper_norm with its GEMV |
+| `developer.qwen4_lwmma_multi_part` | `qwen4_lwmma_multi_part` | 0.4.5 | 0.5.0 | none; lane-WMMA projections always share one multi-part launch where planned |
+| `developer.qwen4_moe_epilogue_fuse` | `qwen4_moe_epilogue_fuse` | 0.4.5 | 0.5.0 | none; the Qwen4 MoE epilogue is always fused where admitted |
+| `developer.qwen4_moe_front_fuse` | `qwen4_moe_front_fuse` | 0.4.3 | 0.5.0 | none; the Qwen4 MoE front producers are always fused where admitted |
+| `developer.qwen4_moe_glue_fold` | `qwen4_moe_glue_fold` | 0.4.5 | 0.5.0 | none; all Qwen4 wide-verify MoE glue folds always run where admitted |
+| `developer.qwen4_moe_gu_a8` | `qwen4_moe_gu_a8` | 0.4.5 | 0.5.0 | none; the owner-masked wide-verify A8 MoE chain always runs where admitted |
+| `developer.qwen4_moe_route_scatter` | `qwen4_moe_route_scatter` | 0.4.5 | 0.5.0 | none; the Qwen4 MoE route always scatters where admitted |
+| `developer.qwen4_moe_sym_pm` | `qwen4_moe_sym_pm` | 0.4.1 | 0.5.0 | none; the PeaceMaker symmetric MoE route is always used |
+| `developer.qwen4_prefill_lwmma_hc` | `qwen4_prefill_lwmma_hc` | 0.4.5 | 0.5.0 | none; HC read down/up projections always take the lane-WMMA kernels where admitted |
+| `developer.qwen4_prefill_lwmma_tile` | `qwen4_prefill_lwmma_tile` | 0.4.5 | 0.5.0 | none; lane-WMMA GEMMs above 64 rows always take the staged-tile kernel where admitted |
+| `developer.qwen4_qsa_lanes_fuse` | `qwen4_qsa_lanes_fuse` | 0.4.5 | 0.5.0 | none; the fused QSA lanes path is always used where admitted |
+| `developer.qwen4_qsa_pm` | `qwen4_qsa_pm` | 0.4.1 | 0.5.0 | none; the PeaceMaker gathered-route producer is always used where admitted |
+| `developer.qwen4_shared_gu_pm` | `qwen4_shared_gu_pm` | 0.4.2 | 0.5.0 | none; the fused shared-expert gate/up + SwiGLU always runs where admitted |
+| `developer.qwen4_trunk_a8_x4` | `qwen4_trunk_a8_x4` | 0.4.5 | 0.5.0 | none; same-K trunk members always share one x4 launch where admitted |
+| `developer.v2b_addepi` | `v2b_addepi` | 0.4.0 | 0.5.0 | none; the V2B residual add epilogue is always used |
+| `developer.verify_tape_copy_batch` | `verify_tape_copy_batch` | 0.4.2 | 0.5.0 | none; singleton chain-verify tape copies are always one batched launch |
+| `developer.a3b_moe_dedup` | `a3b_moe_dedup` | 0.4.5 | 0.5.0 | none; A3B lane decode of 2+ lanes always runs the expert-deduplicating routed kernels |
+| `developer.a3b_moe_dedup_down` | `a3b_moe_dedup_down` | 0.4.5 | 0.5.0 | none; A3B lane decode of 2+ lanes always runs the expert-deduplicating routed down |
+| `developer.a4_hin_tokfast` | `a4_hin_tokfast` | 0.4.0 | 0.5.0 | none; the slab HIN producer always runs the token-fastest grid |
+| `developer.a8_fused_prod` | `a8_fused_prod` | 0.4.0 | 0.5.0 | none; admitted A8 prefill sites always emit the A8 sidecar from the fused producers |
+| `developer.argmax_regrid_pm` | `argmax_regrid_pm` | 0.4.5 | 0.5.0 | none; exact gfx1201 always runs the builder argmax twin where the row length admits it |
+| `developer.bf16_h_fp8` | `bf16_h_fp8` | 0.4.0 | 0.5.0 | none; the fp8 F2 and v2 SiLU-h routes always hand off packed bf16 h |
+| `developer.ddtree_topk_direct_off` | `ddtree_topk_direct_off` | 0.4.0 | 0.5.0 | none; the switch had no consumer left |
+| `developer.ep_ar_fast_apply` | `ep_ar_fast_apply` | 0.4.5 | 0.5.0 | none; the gfx1201 EP2 AR / SP HC apply always rounds by selects and splits short tagged launches |
+| `developer.ep_ar_wide_grid` | `ep_ar_wide_grid` | 0.4.5 | 0.5.0 | none; the gfx1201 EP2 AR non-split entries always take the wide launch grid where it fits |
+| `developer.fa2_fill` | `fa2_fill` | 0.4.0 | 0.5.0 | none; gfx1100 and gfx1151 always run their warp-specialized FA2 fill builds |
+| `developer.flux_rope_fast` | `flux_rope_fast` | 0.4.0 | 0.5.0 | none; FLUX RoPE always runs the tuned kernel |
+| `developer.fp8_decode_attn_gqa` | `fp8_decode_attn_gqa` | 0.4.0 | 0.5.0 | none; gfx1201 fp8 decode attention always takes the GQA-shared tile where its shape admits it |
+| `developer.fp8_silu_h` | `fp8_silu_h` | 0.4.0 | 0.5.0 | none; the gfx1201 fp8 v2 gate/up always uses the SiLU-h epilogue where admitted |
+| `developer.g12_fp8_isa` | `g12_fp8_isa` | 0.4.0 | 0.5.0 | none; gfx1201 fp8 prefill always takes the builder F2 GEMM where admitted |
+| `developer.g12_iu4_isa` | `g12_iu4_isa` | 0.4.0 | 0.5.0 | none; gfx1201 symmetric A4 prefill always takes the builder _b1 GEMM where the shape admits it |
+| `developer.g12_iu4_v3` | `g12_iu4_v3` | 0.4.0 | 0.5.0 | none; gfx1201 symmetric IU4 always uses the K1 V3 module where the builder GEMM does not run |
+| `developer.g12_raster` | `g12_raster` | 0.4.0 | 0.5.0 | none; the gfx1201 asymmetric IU4 GEMM always uses the banded raster module |
+| `developer.gated_delta_vector_pm` | `gated_delta_vector_pm` | 0.4.5 | 0.5.0 | none; exact gfx1100 and gfx1201 always run the twins where admitted |
+| `developer.gdn_chunk_pm` | `gdn_chunk_pm` | 0.4.5 | 0.5.0 | none; exact gfx1151 and gfx1100 always run the sealed twins of their variants |
+| `developer.gdn_chunk_prep_pm` | `gdn_chunk_prep_pm` | 0.4.3 | 0.5.0 | none; exact gfx1201 always runs the twin where the chunk scan admits it |
+| `developer.gdn_kkt_gfx1100` | `gdn_kkt_gfx1100` | 0.4.0 | 0.5.0 | none; gfx1100 always takes its GDN KKT path |
+| `developer.gdn_persistent_staged` | `gdn_persistent_staged` | 0.4.5 | 0.5.0 | none; gfx12 always compiles the staged persistent GDN body |
+| `developer.gdn_pre_fuse_off` | `gdn_pre_fuse_off` | 0.4.0 | 0.5.0 | none; the fused GDN pre-kernels always run where admitted |
+| `developer.gdn_prep_fused` | `gdn_prep_fused` | 0.4.0 | 0.5.0 | none; gfx1201 always takes the fused GDN prep route where admitted |
+| `developer.gdn_prep_gfx11` | `gdn_prep_gfx11` | 0.4.0 | 0.5.0 | none; gfx1100 and gfx1151 always take the row-major GDN prep |
+| `developer.gdn_scan_mseg` | `gdn_scan_mseg` | 0.4.0 | 0.5.0 | none; gfx1201 always runs one chunk-scan launch per layer where admitted |
+| `developer.gfx1100_decode_attn_gqa` | `gfx1100_decode_attn_gqa` | 0.4.0 | 0.5.0 | none; gfx1100 Q8 decode attention always takes the GQA-shared tile where its shape admits it |
+| `developer.gfx1100_fa2_r3` | `gfx1100_fa2_r3` | 0.4.0 | 0.5.0 | none; gfx1100 always runs its CU-mode FA2 fill variant |
+| `developer.gfx1100_gated_norm_v2` | `gfx1100_gated_norm_v2` | 0.4.0 | 0.5.0 | none; gfx1100 always runs the v2 gated-norm IU4 producers |
+| `developer.gfx1100_pm_gemm` | `gfx1100_pm_gemm` | 0.4.0 | 0.5.0 | none; gfx1100 always runs the builder V2C tile where admitted |
+| `developer.gfx1151_fa2_twin` | `gfx1151_fa2_twin` | 0.4.0 | 0.5.0 | none; gfx1151 always runs its FA2 fill twin |
+| `developer.gfx1151_q8_decode_attn_gqa` | `gfx1151_q8_decode_attn_gqa` | 0.4.0 | 0.5.0 | none; gfx1151 Q8 decode attention always takes the GQA-shared tile where its shape admits it |
+| `developer.gfx1151_q8_decode_attn_gqa_gemma` | `gfx1151_q8_decode_attn_gqa_gemma` | 0.4.2 | 0.5.0 | none; gfx1151 Gemma 4 Q8 decode always takes the GQA tile where its shape admits it |
+| `developer.iu4_bafold` | `iu4_bafold` | 0.4.0 | 0.5.0 | none; the beta/alpha fold always applies where admitted |
+| `developer.iu4_v2b` | `iu4_v2b` | 0.4.0 | 0.5.0 | none; gfx1151 always takes the V2B tile where admitted |
+| `developer.iu4_v2c` | `iu4_v2c` | 0.4.0 | 0.5.0 | none; gfx1100 always takes the V2C tile where admitted |
+| `developer.iu4_x5` | `iu4_x5` | 0.4.0 | 0.5.0 | none; gfx11 IU4 always uses X5 packets where admitted |
+| `developer.moe_grouped_k2_pm` | `moe_grouped_k2_pm` | 0.4.5 | 0.5.0 | none; exact gfx1100 always runs the twin where admitted |
+| `developer.moe_rotate_i4_pm` | `moe_rotate_i4_pm` | 0.4.3 | 0.5.0 | none; exact gfx1201 always runs the twin where the symmetric IU4 route admits it |
+| `kernel.gfx11_iu4_symfold` | `gfx11_iu4_symfold` | 0.4.0 | 0.5.0 | none; symmetric MQ4V2 artifacts always take the signed-weight IU4 fold |
+| `developer.iu4_symfold` | `iu4_symfold` | 0.4.0 | 0.5.0 | none; symmetric MQ4V2 artifacts always take the signed-weight IU4 fold |
+| `developer.mq4v2_k512_r2` | `mq4v2_k512_r2` | 0.4.4 | 0.5.0 | none; the k512 shared-expert GEMV always runs its two-row kernel where admitted |
+| `developer.mq6_resid_pm_gfx1100` | `mq6_resid_pm_gfx1100` | 0.4.5 | 0.5.0 | none; exact gfx1100 always runs the MQ6 residual PM twin where admitted |
+| `developer.mq6_resid_port_gfx1100` | `mq6_resid_port_gfx1100` | 0.4.5 | 0.5.0 | none; exact gfx1100 always runs the card-proven MQ6 residual ports where admitted |
+| `developer.mq_f16_projection_off` | `mq_f16_projection_off` | 0.3.1 | 0.5.0 | none; the F16 projection producers are always used where admitted |
+| `developer.mq_f16_residual_off` | `mq_f16_residual_off` | 0.3.1 | 0.5.0 | none; the F16 residual producers are always used where admitted |
+| `developer.mq_prologue_fuse_off` | `mq_prologue_fuse_off` | 0.3.1 | 0.5.0 | none; producer + GEMM prologues are always fused where admitted |
+| `developer.npu_trunk_pack_a_pm` | `npu_trunk_pack_a_pm` | 0.4.5 | 0.5.0 | none; exact gfx1151 always runs the PM pack-A producer |
+| `developer.pmscratch_pm4_scratch` | `pmscratch_pm4_scratch` | 0.4.5 | 0.5.0 | none; retained PM4 dispatch always uses the scratch rings where admitted |
+| `developer.q8_gemv_fast` | `q8_gemv_fast` | 0.4.5 | 0.5.0 | none; the fast Q8 GEMV is always used where admitted |
+| `developer.q8_prefill_gqa_wmma` | `q8_prefill_gqa_wmma` | 0.4.2 | 0.5.0 | none; Q8 prefill attention always takes the GQA WMMA kernel where admitted |
+| `developer.qwen4_bf16_allrows` | `qwen4_bf16_allrows` | 0.4.5 | 0.5.0 | none; exact gfx1201 9..=64-row BF16 router / shared GEMVs always run in one launch |
+| `developer.qwen4_bf16_rows_otile` | `qwen4_bf16_rows_otile` | 0.4.5 | 0.5.0 | none; exact gfx1201 always takes the output-tiled BF16 rows GEMVs where admitted |
+| `developer.qwen4_hc_mix_fill80_gfx1100` | `qwen4_hc_mix_fill80_gfx1100` | 0.4.5 | 0.5.0 | none; exact gfx1100 always takes the 80x32 fill tile where admitted |
+| `developer.qwen4_hc_up_t1` | `qwen4_hc_up_t1` | 0.4.5 | 0.5.0 | none; exact gfx1201 <= 8-row HC read-ups always take the t1 entry |
+| `developer.qwen4_hc_up_t1_k320` | `qwen4_hc_up_t1_k320` | 0.4.5 | 0.5.0 | none; t1 HC read-ups with low_rank 320 always take the k320 entry |
+| `developer.qwen4_hc_up_twin` | `qwen4_hc_up_twin` | 0.4.3 | 0.5.0 | none; the HC read-up twins are always used where admitted |
+| `developer.qwen4_lane_wmma` | `qwen4_lane_wmma` | 0.4.5 | 0.5.0 | none; exact gfx1201 16..=64-row BF16 rows projections always take the lane WMMA route |
+| `developer.qwen4_moe_down_c8_pm` | `qwen4_moe_down_c8_pm` | 0.4.5 | 0.5.0 | none; the PM C8 down module is always used where admitted |
+| `developer.qwen4_moe_down_twin` | `qwen4_moe_down_twin` | 0.4.3 | 0.5.0 | none; exact gfx1151 always runs the X-in-LDS down twin where admitted |
+| `developer.qwen4_moe_gateup_twin` | `qwen4_moe_gateup_twin` | 0.4.3 | 0.5.0 | none; exact gfx1151 always runs the pipelined gate/up twin where admitted |
+| `developer.qwen4_moe_gu_c8_pm` | `qwen4_moe_gu_c8_pm` | 0.4.5 | 0.5.0 | none; the PM C8 gate/up entries are always used where admitted |
+| `developer.qwen4_moe_x_lds` | `qwen4_moe_x_lds` | 0.4.2 | 0.5.0 | none; the gfx1151 F16 WMMA MoE route always takes the X-LDS entries |
+| `developer.qwen4_mq6_r8_pk` | `qwen4_mq6_r8_pk` | 0.4.5 | 0.5.0 | none; exact gfx1201 3..=8-row MQ6 projections always take the packed-epilogue kernels |
+| `developer.qwen4_mq6_x4_pm` | `qwen4_mq6_x4_pm` | 0.4.1 | 0.5.0 | none; the PM MQ6 overwrite GEMM is always used where admitted |
+| `developer.qwen4_mtp_draft_head_pm` | `qwen4_mtp_draft_head_pm` | 0.4.5 | 0.5.0 | none; the PM draft-head GEMV is always used where admitted |
+| `developer.qwen4_prefill_lwmma_dense` | `qwen4_prefill_lwmma_dense` | 0.4.5 | 0.5.0 | none; dense BF16 prefill GEMMs above 64 rows always take the lane-WMMA kernels where admitted |
+| `developer.qwen4_qsa_decode_splitk` | `qwen4_qsa_decode_splitk` | 0.4.3 | 0.5.0 | none; QSA decode attention always splits where admitted (F32 split-K on gfx1151, q8 split-KV on gfx1151 and gfx1100) |
+| `developer.qwen4_qsa_filter_select` | `qwen4_qsa_filter_select` | 0.4.3 | 0.5.0 | none; exact gfx1151 always takes the filter trio where admitted, other arches never do |
+| `developer.qwen4_qsa_hg4_q8_lite` | `qwen4_qsa_hg4_q8_lite` | 0.4.5 | 0.5.0 | none; exact gfx1100 q8 grouped prefill attention always takes the low-LDS twin |
+| `developer.qwen4_qsa_norm_epi` | `qwen4_qsa_norm_epi` | 0.4.4 | 0.5.0 | none; exact gfx1201 always fuses q/k norm + RoPE into the PM GEMM epilogue where admitted |
+| `developer.qwen4_qsa_scores_reserve` | `qwen4_qsa_scores_reserve` | 0.4.5 | 0.5.0 | none; exact gfx1201 always reserves the QSA score scratch at its shape bound |
+| `developer.qwen4_qsa_score_pm` | `qwen4_qsa_score_pm` | 0.4.1 | 0.5.0 | none; exact gfx1151 always uses the PM score kernels where admitted |
+| `developer.qwen4_qsa_select_pm` | `qwen4_qsa_select_pm` | 0.4.1 | 0.5.0 | none; exact gfx1151 always uses the PM select kernel where admitted |
+| `developer.qwen4_qsa_select_pm_decode` | `qwen4_qsa_select_pm_decode` | 0.4.3 | 0.5.0 | none; the PM QSA score/select pair runs at every admitted row count |
+| `developer.qwen4_trunk_a8_x4_shard` | `qwen4_trunk_a8_x4_shard` | 0.4.5 | 0.5.0 | none; the EP2 trunk-shard GDN group always takes the m32n32 x4 tile where measured |
+| `developer.qwen4_trunk_iu4_ragged` | `qwen4_trunk_iu4_ragged` | 0.4.2 | 0.5.0 | none; ragged prefill chunks always arm on the zab trunk A4 route where admitted |
+| `developer.residual_ksplit_off` | `residual_ksplit_off` | 0.3.1 | 0.5.0 | none; exact gfx1100 N<=16 residuals always take the ldsstage / split-K tiers where admitted |
+| `developer.rmsnorm_p1a_batched` | `rmsnorm_p1a_batched` | 0.4.0 | 0.5.0 | none; the batched phase-1a RMSNorm producers are always used where admitted |
+| `developer.select_regrid_off` | `select_regrid_off` | 0.4.0 | 0.5.0 | none; the regridded top-K / argmax kernels are always used where admitted |
+| `developer.v2b_pm` | `v2b_pm` | 0.4.0 | 0.5.0 | none; gfx1151 V2B entries always run their builder twins where admitted |
+| `developer.v2b_zba_scatter` | `v2b_zba_scatter` | 0.4.0 | 0.5.0 | none; the V2B Z|beta|alpha SET always scatters where admitted |
+| `developer.v2c_addepi` | `v2c_addepi` | 0.4.0 | 0.5.0 | none; the V2C ADD always takes the residual-touch entry |
+| `developer.qwen4_lane_allrows` | `qwen4_lane_allrows` | 0.4.5 | 0.5.0 | none; on by arch (exact gfx1201 or gfx942); no kill switch |
+| `developer.qwen4_lane_allrows_moe` | `qwen4_lane_allrows_moe` | 0.4.5 | 0.5.0 | none; on by arch (exact gfx1201 or gfx942); no kill switch |
+| `developer.qwen4_lane_hc_allrows` | `qwen4_lane_hc_allrows` | 0.4.5 | 0.5.0 | none; on by arch (exact gfx1201 or gfx942); no kill switch |
+| `developer.verify_v64` | `verify_v64` | 0.4.5 | 0.5.0 | none; the verify GEMM always takes the wave64 variant where admitted |
+| `kernel.gfx12_gdn_pre_fused` | `gfx12_gdn_pre_fused` | 0.4.0 | 0.5.0 | none; exact gfx1201 always runs the fused GDN preamble (byte-identical) |
+| `developer.gfx12_gdn_pre_fused` | `gfx12_gdn_pre_fused` | 0.4.0 | 0.5.0 | none; exact gfx1201 always runs the fused GDN preamble (byte-identical) |
+| `kernel.gfx12_silu_quant_fused` | `gfx12_silu_quant_fused` | 0.4.0 | 0.5.0 | none; exact gfx1201 IU4 always fuses the quantiser into the SwiGLU producer (bit-identical) |
+| `developer.gfx12_silu_quant_fused` | `gfx12_silu_quant_fused` | 0.4.0 | 0.5.0 | none; exact gfx1201 IU4 always fuses the quantiser into the SwiGLU producer (bit-identical) |
+| `kernel.gfx12_producer_quant_fused` | `gfx12_producer_quant_fused` | 0.4.0 | 0.5.0 | none; exact gfx1201 always fuses the quantiser into the admitted producers (bit-identical) |
+| `developer.gfx12_producer_quant_fused` | `gfx12_producer_quant_fused` | 0.4.0 | 0.5.0 | none; exact gfx1201 always fuses the quantiser into the admitted producers (bit-identical) |
+| `kernel.g12_norm` | `g12_norm` | 0.4.0 | 0.5.0 | none; exact gfx1201 always launches the _v2 norm producers (bit-identical) |
+| `developer.g12_norm` | `g12_norm` | 0.4.0 | 0.5.0 | none; exact gfx1201 always launches the _v2 norm producers (bit-identical) |
+| `kernel.g12_dec_norm` | `g12_dec_norm` | 0.4.0 | 0.5.0 | none; exact gfx1201 and gfx1151 always launch the multi-workgroup decode norms (bit-identical) |
+| `developer.g12_dec_norm` | `g12_dec_norm` | 0.4.0 | 0.5.0 | none; exact gfx1201 and gfx1151 always launch the multi-workgroup decode norms (bit-identical) |
+| `kernel.gfx1100_dec_norm` | `gfx1100_dec_norm` | 0.4.0 | 0.5.0 | none; exact gfx1100 always launches the multi-workgroup decode norms (bit-identical) |
+| `developer.gfx1100_dec_norm` | `gfx1100_dec_norm` | 0.4.0 | 0.5.0 | none; exact gfx1100 always launches the multi-workgroup decode norms (bit-identical) |
+| `kernel.gfx11_producer_quant_fused` | `gfx11_producer_quant_fused` | 0.4.0 | 0.5.0 | none; exact gfx1100 and gfx1151 always fuse the quantiser into the admitted producers (bit-identical) |
+| `developer.gfx11_producer_quant_fused` | `gfx11_producer_quant_fused` | 0.4.0 | 0.5.0 | none; exact gfx1100 and gfx1151 always fuse the quantiser into the admitted producers (bit-identical) |
+| `kernel.gfx12_fp8_stream` | `gfx12_fp8_stream` | 0.4.0 | 0.5.0 | none; exact gfx1201 always fuses the MQ4v2 FP8 pre-pass into the producers (byte-identical) |
+| `developer.gfx12_fp8_stream` | `gfx12_fp8_stream` | 0.4.0 | 0.5.0 | none; exact gfx1201 always fuses the MQ4v2 FP8 pre-pass into the producers (byte-identical) |
+| `kernel.gfx12_fa_packet` | `gfx12_fa_packet` | 0.4.0 | 0.5.0 | none; exact gfx1201 always takes the packet-minimal Q128 FA2 body (exact arithmetic) |
+| `developer.gfx12_fa_packet` | `gfx12_fa_packet` | 0.4.0 | 0.5.0 | none; exact gfx1201 always takes the packet-minimal Q128 FA2 body (exact arithmetic) |
+| `kernel.attn_qresident_v2` | `attn_qresident_v2` | 0.4.0 | 0.5.0 | none; the gfx1201 Q-resident FA2 route always takes the v2 schedule (bit-exact) |
+| `developer.attn_qresident_v2` | `attn_qresident_v2` | 0.4.0 | 0.5.0 | none; the gfx1201 Q-resident FA2 route always takes the v2 schedule (bit-exact) |
+| `kernel.draft_shared_qkv_rotation` | `draft_shared_qkv_rotation` | 0.4.2 | 0.5.0 | none; exact gfx1100 always rotates the draft Q/K/V input once (bit-identical) |
+| `developer.draft_shared_qkv_rotation` | `draft_shared_qkv_rotation` | 0.4.2 | 0.5.0 | none; exact gfx1100 always rotates the draft Q/K/V input once (bit-identical) |
+| `kernel.draft_shared_ffn_rotation` | `draft_shared_ffn_rotation` | 0.4.2 | 0.5.0 | none; exact gfx1100 always rotates the draft FFN input once (bit-identical) |
+| `developer.draft_shared_ffn_rotation` | `draft_shared_ffn_rotation` | 0.4.2 | 0.5.0 | none; exact gfx1100 always rotates the draft FFN input once (bit-identical) |
+| `kernel.draft_shared_ctx_kv_rotation` | `draft_shared_ctx_kv_rotation` | 0.4.2 | 0.5.0 | none; exact gfx1100 always rotates the draft context input once (bit-identical) |
+| `developer.draft_shared_ctx_kv_rotation` | `draft_shared_ctx_kv_rotation` | 0.4.2 | 0.5.0 | none; exact gfx1100 always rotates the draft context input once (bit-identical) |
+| `developer.gdn_kkt_batched` | `gdn_kkt_batched` | 0.4.0 | 0.5.0 | none; exact gfx1201 always runs one KKT launch per layer (byte-identical) |
+| `developer.gfx1151_gdn_scan` | `gfx1151_gdn_scan` | 0.4.0 | 0.5.0 | none; exact gfx1151 always runs gdn_chunk_scan_gfx1151 for F32 scan output (bit-exact) |
+| `developer.gfx1151_xlds` | `gfx1151_xlds` | 0.4.2 | 0.5.0 | none; exact gfx1151 always takes the 1..=16-row GEMM twins where admitted (identical outputs) |
+| `developer.qwen4_gdn_chain_fuse` | `qwen4_gdn_chain_fuse` | 0.4.3 | 0.5.0 | none; exact gfx1201 always runs the fused dense-GDN producer (byte-identical) |
+| `developer.batched_head` | `batched_head` | 0.4.5 | 0.5.0 | none; exact gfx1201 multi-slot decode always batches the LM head (byte-identical) |
+| `developer.raon_gfx1100_down_producer` | `raon_gfx1100_down_producer` | 0.4.5 | 0.5.0 | none; exact gfx1100 always runs the fused grouped down producer (bytewise the chain) |
+| `developer.qwen4_ep_vocab_shard` | `qwen4_ep_vocab_shard` | 0.4.5 | 0.5.0 | none; EP2 over two gfx1201 cards always shards the LM head where admitted (bitwise the whole head) |
+| `kernel.gfx12_gdn_chunk_scan` | `gfx12_gdn_chunk_scan` | 0.4.0 | 0.5.0 | none; the arch default applies (on for gfx1100, gfx1151 and gfx1201) |
 
 <!-- lifecycle-table:begin (generated by scripts/check-lifecycle.py --write) -->
 
-**Count:** 269 schema keys, plus the `developer.<name>` namespace.
+**Count:** 361 schema keys, plus the `developer.<name>` namespace.
 
 | Key | Legacy key | Env | Lifecycle |
 |---|---|---|---|
 | `attention.ck_runtime_lib` | `ck_runtime_lib` | `HIPFIRE_FLASH_ATTN_CK_LIB` | experimental |
 | `attention.ck_workspace_bytes` | `ck_workspace_bytes` | `HIPFIRE_FLASH_ATTN_CK_WORKSPACE_BYTES` | experimental |
+| `attention.fa_qresident_pm` | `fa_qresident_pm` | `HIPFIRE_FA_QRESIDENT_PM` | experimental |
 | `attention.flash` | `flash_mode` | `HIPFIRE_ATTN_FLASH` | stable |
+| `attention.flash_prefill` | `flash_prefill` | `HIPFIRE_FLASH_PREFILL` | experimental |
+| `attention.qwen4_qsa_pooled_bf16` | `qwen4_qsa_pooled_bf16` | `HIPFIRE_QWEN4_QSA_POOLED_BF16` | experimental |
+| `attention.qwen4_qsa_wmma_gather` | `qwen4_qsa_wmma_gather` | `HIPFIRE_QWEN4_QSA_WMMA_GATHER` | experimental |
+| `attention.raon_mirror_q8` | `raon_mirror_q8` | `HIPFIRE_RAON_MIRROR_Q8` | experimental |
 | `attention.yarn_factor` | `yarn_factor` | `HIPFIRE_YARN_FACTOR` | stable |
 | `decide.calibration.choice` | `decide_calibration_choice` |  | stable |
 | `decide.calibration.noul` | `decide_calibration_noul` |  | stable |
@@ -2292,6 +2784,8 @@ branch) or a misspelled key is unknown and fails the load with
 | `diagnostic.compiler.no_device_compiler` | `no_device_compiler` | `HIPFIRE_NO_DEVICE_COMPILER` | experimental |
 | `diagnostic.draft_gemm_dump` | `draft_gemm_dump` | `HIPFIRE_DRAFT_GEMM_DUMP` | experimental |
 | `diagnostic.draft_subphase` | `draft_subphase` | `HIPFIRE_DRAFT_SUBPHASE` | experimental |
+| `diagnostic.dump_hidden` | `dump_hidden` | `HIPFIRE_DUMP_HIDDEN` | experimental |
+| `diagnostic.ep_dump_pos` | `ep_dump_pos` | `HIPFIRE_EP_DUMP_POS` | experimental |
 | `diagnostic.gemm_dump` | `gemm_dump` | `HIPFIRE_GEMM_DUMP` | experimental |
 | `diagnostic.kernel.fp16_layer_max` | `fp16_layer_max` | `HIPFIRE_FP16_LAYER_MAX` | experimental |
 | `diagnostic.kernel.fp16_layer_min` | `fp16_layer_min` | `HIPFIRE_FP16_LAYER_MIN` | experimental |
@@ -2337,6 +2831,8 @@ branch) or a misspelled key is unknown and fails the load with
 | `fusions.force_unfused` | `force_unfused` | `HIPFIRE_FORCE_UNFUSED` | experimental |
 | `fusions.npu_trunk` | `npu_trunk` | `HIPFIRE_QWEN4_NPU_TRUNK` | experimental |
 | `fusions.npu_trunk_calibration` | `npu_trunk_calibration` | `HIPFIRE_QWEN4_NPU_TRUNK_CAL` | experimental |
+| `fusions.qwen35_npu_trunk` | `qwen35_npu_trunk` | `HIPFIRE_QWEN35_NPU_TRUNK` | experimental |
+| `generation.engine_loop` | `engine_loop` | `HIPFIRE_ENGINE_LOOP` | experimental |
 | `generation.loop_guard_threshold` | `ngram_loop_threshold` | `HIPFIRE_NGRAM_LOOP_THRESHOLD` | stable |
 | `generation.loop_guard_window` | `ngram_window` | `HIPFIRE_NGRAM_WINDOW` | stable |
 | `generation.max_tokens` | `max_tokens` |  | stable |
@@ -2352,22 +2848,29 @@ branch) or a misspelled key is unknown and fails the load with
 | `hardware.tp_use_rccl` | `tp_use_rccl` | `HIPFIRE_TP_USE_RCCL` | stable |
 | `hardware.uniform_vram_tolerance_gb` | `uniform_vram_tolerance_gb` | `HIPFIRE_UNIFORM_VRAM_TOLERANCE_GB` | stable |
 | `image.decode` | `image_decode` | `HIPFIRE_IMAGE_DECODE` | stable |
+| `kernel.a4_slab` | `a4_slab` | `HIPFIRE_A4_SLAB` | experimental |
 | `kernel.attn_qresident` | `attn_qresident` | `HIPFIRE_ATTN_QRESIDENT` | stable |
-| `kernel.attn_qresident_v2` | `attn_qresident_v2` | `HIPFIRE_ATTN_QRESIDENT_V2` | stable |
 | `kernel.calib_force_bf16` | `calib_force_bf16` | `HIPFIRE_CALIB_BF16` | experimental |
+| `kernel.cb_verify_chunk128` | `cb_verify_chunk128` | `HIPFIRE_CB_VERIFY_CHUNK128` | experimental |
+| `kernel.cb_verify_pm` | `cb_verify_pm` | `HIPFIRE_CB_VERIFY_PM` | experimental |
+| `kernel.conv_qknorm` | `conv_qknorm` | `HIPFIRE_CONV_QKNORM` | experimental |
+| `kernel.deepseek4_attn_topk_direct` | `deepseek4_attn_topk_direct` | `HIPFIRE_DEEPSEEK4_ATTN_TOPK_DIRECT` | experimental |
+| `kernel.deepseek4_graph` | `deepseek4_graph` | `HIPFIRE_DEEPSEEK4_GRAPH` | experimental |
+| `kernel.deepseek4_wo_q8_wmma` | `deepseek4_wo_q8_wmma` | `HIPFIRE_DEEPSEEK4_WO_Q8_WMMA` | experimental |
 | `kernel.deterministic` | `deterministic` | `HIPFIRE_DETERMINISTIC` | experimental |
 | `kernel.dot2_gemv` | `dot2_gemv` | `HIPFIRE_DOT2_GEMV` | experimental |
-| `kernel.draft_shared_ctx_kv_rotation` | `draft_shared_ctx_kv_rotation` | `HIPFIRE_DRAFT_SHARED_CTX_KV_ROTATION` | stable |
-| `kernel.draft_shared_ffn_rotation` | `draft_shared_ffn_rotation` | `HIPFIRE_DRAFT_SHARED_FFN_ROTATION` | stable |
-| `kernel.draft_shared_qkv_rotation` | `draft_shared_qkv_rotation` | `HIPFIRE_DRAFT_SHARED_QKV_ROTATION` | stable |
+| `kernel.draft_collapse_off` | `draft_collapse_off` | `HIPFIRE_DRAFT_COLLAPSE_OFF` | experimental |
+| `kernel.fa2_lloydv_q16` | `fa2_lloydv_q16` | `HIPFIRE_FA2_LLOYDV_Q16` | experimental |
 | `kernel.flash_partials_batch` | `flash_partials_batch` | `HIPFIRE_FLASH_PARTIALS_BATCH` | experimental |
+| `kernel.fn_lane_pm_rows` | `fn_lane_pm_rows` | `HIPFIRE_FN_LANE_PM_ROWS` | experimental |
 | `kernel.fp16` | `fp16` | `HIPFIRE_FP16` | stable |
 | `kernel.fp8_wmma` | `fp8_wmma` | `HIPFIRE_FP8_WMMA` | experimental |
 | `kernel.g12_a4c2` | `g12_a4c2` | `HIPFIRE_G12_A4C2` | stable |
-| `kernel.g12_dec_norm` | `g12_dec_norm` | `HIPFIRE_G12_DEC_NORM` | stable |
-| `kernel.g12_norm` | `g12_norm` | `HIPFIRE_G12_NORM` | stable |
+| `kernel.gate_up_bt` | `gate_up_bt` | `HIPFIRE_GATE_UP_BT` | experimental |
 | `kernel.gate_up_nosync` | `gate_up_nosync` | `HIPFIRE_GATE_UP_NOSYNC` | experimental |
+| `kernel.gateup_ldsstage` | `gateup_ldsstage` | `HIPFIRE_GATEUP_LDSSTAGE` | experimental |
 | `kernel.gcn5_wave64_hybrid` | `gcn5_wave64_hybrid` | `HIPFIRE_GCN5_WAVE64_HYBRID` | experimental |
+| `kernel.gdn_compact2` | `gdn_compact2` | `HIPFIRE_GDN_COMPACT2` | experimental |
 | `kernel.gemma4_batched_embedding_prefill` | `gemma4_batched_embedding_prefill` | `HIPFIRE_GEMMA4_BATCHED_EMBEDDING_PREFILL` | experimental |
 | `kernel.gemma4_ple_activation_fused_prefill` | `gemma4_ple_activation_fused_prefill` | `HIPFIRE_GEMMA4_PLE_ACTIVATION_FUSED_PREFILL` | experimental |
 | `kernel.gemma4_ple_batched_prefill` | `gemma4_ple_batched_prefill` | `HIPFIRE_GEMMA4_PLE_BATCHED_PREFILL` | experimental |
@@ -2375,32 +2878,28 @@ branch) or a misspelled key is unknown and fails the load with
 | `kernel.gemma4_q8_fused_prefill` | `gemma4_q8_fused_prefill` | `HIPFIRE_GEMMA4_Q8_FUSED_PREFILL` | experimental |
 | `kernel.gemv_dp4a` | `gemv_dp4a` | `HIPFIRE_GEMV_DP4A` | stable |
 | `kernel.gemv_prefetch` | `gemv_prefetch` | `HIPFIRE_GEMV_PREFETCH` | stable |
-| `kernel.gfx1100_dec_norm` | `gfx1100_dec_norm` | `HIPFIRE_GFX1100_DEC_NORM` | stable |
+| `kernel.gfx1100_dflash_snapshot_overlap` | `gfx1100_dflash_snapshot_overlap` | `HIPFIRE_GFX1100_DFLASH_SNAPSHOT_OVERLAP` | stable |
 | `kernel.gfx1100_fa2_split_verify` | `gfx1100_fa2_split_verify` | `HIPFIRE_GFX1100_FA2_SPLIT_VERIFY` | stable |
+| `kernel.gfx1100_q8x_verify` | `gfx1100_q8x_verify` | `HIPFIRE_GFX1100_Q8X_VERIFY` | experimental |
+| `kernel.gfx1100_router_w64` | `gfx1100_router_w64` | `HIPFIRE_GFX1100_ROUTER_W64` | experimental |
+| `kernel.gfx1100_wmma_verify_attn` | `gfx1100_wmma_verify_attn` | `HIPFIRE_GFX1100_WMMA_VERIFY_ATTN` | experimental |
 | `kernel.gfx11_a4_candidates` | `gfx11_a4_candidates` | `HIPFIRE_GFX11_A4_CANDIDATES` | experimental |
 | `kernel.gfx11_a8_prefill` | `gfx11_a8_prefill` | `HIPFIRE_GFX11_A8_PREFILL` | experimental |
 | `kernel.gfx11_fa2_prefill` | `gfx11_fa2_prefill` | `HIPFIRE_GFX11_FA2_PREFILL` | stable |
 | `kernel.gfx11_iu4_gridspec` | `gfx11_iu4_gridspec` | `HIPFIRE_GFX11_IU4_GRIDSPEC` | stable |
 | `kernel.gfx11_iu4_shape` | `gfx11_iu4_shape` | `HIPFIRE_GFX11_IU4_SHAPE` | experimental |
-| `kernel.gfx11_iu4_symfold` | `gfx11_iu4_symfold` | `HIPFIRE_IU4_SYMFOLD` | experimental |
-| `kernel.gfx11_lean_pbs` | `gfx11_lean_pbs` | `HIPFIRE_GFX11_LEAN_PBS` | experimental |
-| `kernel.gfx11_producer_quant_fused` | `gfx11_producer_quant_fused` | `HIPFIRE_GFX11_PRODUCER_QUANT_FUSED` | stable |
+| `kernel.gfx11_mmq_x128` | `gfx11_mmq_x128` | `HIPFIRE_GFX11_MMQ_X128` | experimental |
 | `kernel.gfx11_q8_fa2_wide` | `gfx11_q8_fa2_wide` | `HIPFIRE_GFX11_Q8_FA2_WIDE` | experimental |
 | `kernel.gfx12_fa2_prefill` | `gfx12_fa2_prefill` | `HIPFIRE_GFX12_FA2_PREFILL` | stable |
-| `kernel.gfx12_fa_packet` | `gfx12_fa_packet` | `HIPFIRE_GFX12_FA_PACKET` | stable |
 | `kernel.gfx12_fa_prep_fp8q` | `gfx12_fa_prep_fp8q` | `HIPFIRE_GFX12_FA_PREP_FP8Q` | stable |
 | `kernel.gfx12_fa_prep_fused` | `gfx12_fa_prep_fused` | `HIPFIRE_GFX12_FA_PREP_FUSED` | stable |
-| `kernel.gfx12_fp8_stream` | `gfx12_fp8_stream` | `HIPFIRE_GFX12_FP8_STREAM` | stable |
-| `kernel.gfx12_gdn_chunk_scan` | `gfx12_gdn_chunk_scan` | `HIPFIRE_GFX12_GDN_CHUNK_SCAN` | stable |
-| `kernel.gfx12_gdn_pre_fused` | `gfx12_gdn_pre_fused` | `HIPFIRE_GFX12_GDN_PRE_FUSED` | stable |
+| `kernel.gfx12_gate_up_tile_loop` | `gfx12_gate_up_tile_loop` | `HIPFIRE_GFX12_GATE_UP_TILE_LOOP` | experimental |
 | `kernel.gfx12_mq4v2_fp8_gateup` | `gfx12_mq4v2_fp8_gateup` | `HIPFIRE_GFX12_MQ4V2_FP8_GATEUP` | stable |
 | `kernel.gfx12_mq4v2_fp8_qkv` | `gfx12_mq4v2_fp8_qkv` | `HIPFIRE_GFX12_MQ4V2_FP8_QKV` | stable |
 | `kernel.gfx12_mq4v2_fp8_qkvza` | `gfx12_mq4v2_fp8_qkvza` | `HIPFIRE_GFX12_MQ4V2_FP8_QKVZA` | stable |
 | `kernel.gfx12_mq4v2_fp8_resid` | `gfx12_mq4v2_fp8_resid` | `HIPFIRE_GFX12_MQ4V2_FP8_RESID` | stable |
 | `kernel.gfx12_mq4v2_fp8_v2` | `gfx12_mq4v2_fp8_v2` | `HIPFIRE_GFX12_MQ4V2_FP8_V2` | stable |
 | `kernel.gfx12_mq4v2_gateup_k5120` | `gfx12_mq4v2_gateup_k5120` | `HIPFIRE_GFX12_MQ4V2_GATEUP_K5120` | experimental |
-| `kernel.gfx12_producer_quant_fused` | `gfx12_producer_quant_fused` | `HIPFIRE_GFX12_PRODUCER_QUANT_FUSED` | stable |
-| `kernel.gfx12_silu_quant_fused` | `gfx12_silu_quant_fused` | `HIPFIRE_GFX12_SILU_QUANT_FUSED` | stable |
 | `kernel.gfx942_gemv_v2` | `gfx942_gemv_v2` | `HIPFIRE_GFX942_GEMV_V2` | experimental |
 | `kernel.gfx942_gemv_v3` | `gfx942_gemv_v3` | `HIPFIRE_GFX942_GEMV_V3` | experimental |
 | `kernel.gfx942_lds_gemv` | `gfx942_lds_gemv` | `HIPFIRE_GFX942_LDS_GEMV` | experimental |
@@ -2410,6 +2909,7 @@ branch) or a misspelled key is unknown and fails the load with
 | `kernel.hfq4_mmq_gfx906_y64` | `hfq4_mmq_gfx906_y64` | `HIPFIRE_HFQ4_MMQ_GFX906_Y64` | experimental |
 | `kernel.hfq4_mmq_rdna2` | `hfq4_mmq_rdna2` | `HIPFIRE_HFQ4_MMQ_RDNA2` | experimental |
 | `kernel.hfq4g128_mmq` | `hfq4g128_mmq` | `HIPFIRE_HFQ4G128_MMQ` | stable |
+| `kernel.hidden_scatter_fuse_off` | `hidden_scatter_fuse_off` | `HIPFIRE_HIDDEN_SCATTER_FUSE_OFF` | experimental |
 | `kernel.iu4_prefill` | `iu4_prefill` | `HIPFIRE_IU4_PREFILL` | stable |
 | `kernel.lloyd_force_baseline` | `lloyd_force_baseline` | `HIPFIRE_LLOYD_FORCE_BASELINE` | experimental |
 | `kernel.lm_head_f16` | `lm_head_f16` | `HIPFIRE_LM_HEAD_F16` | stable |
@@ -2424,12 +2924,46 @@ branch) or a misspelled key is unknown and fails the load with
 | `kernel.moe_grouped_m2` | `moe_grouped_m2` | `HIPFIRE_MOE_GROUPED_M2` | experimental |
 | `kernel.moe_hfq6_i8` | `moe_hfq6_i8` | `HIPFIRE_MOE_HFQ6_I8` | experimental |
 | `kernel.moe_hfq6_v2` | `moe_hfq6_v2` | `HIPFIRE_MOE_HFQ6_V2` | experimental |
+| `kernel.moe_mq6_admit` | `moe_mq6_admit` | `HIPFIRE_MOE_MQ6_ADMIT` | experimental |
+| `kernel.mq3v25_a4` | `mq3v25_a4` | `HIPFIRE_MQ3V25_A4` | experimental |
+| `kernel.mq4v2_gate_up_tight_grid` | `mq4v2_gate_up_tight_grid` | `HIPFIRE_MQ4V2_GATE_UP_TIGHT_GRID` | experimental |
 | `kernel.mq4v2_gateup_k5120` | `mq4v2_gateup_k5120` | `HIPFIRE_MQ4V2_GATEUP_K5120` | stable |
+| `kernel.mq6_i8` | `mq6_i8` | `HIPFIRE_MQ6_I8` | experimental |
+| `kernel.mq6_rows_split` | `mq6_rows_split` | `HIPFIRE_MQ6_ROWS_SPLIT` | experimental |
 | `kernel.npu_spillover` | `npu_spillover` | `HIPFIRE_NPU_SPILLOVER` | experimental |
 | `kernel.pm_decode` | `pm_decode` | `HIPFIRE_PM_DECODE` | experimental |
 | `kernel.prefill_batched` | `prefill_batched` | `HIPFIRE_PREFILL_BATCHED` | stable |
 | `kernel.q8_batched_legacy` | `q8_batched_legacy` | `HIPFIRE_Q8_BATCHED_LEGACY` | experimental |
 | `kernel.qkvza_split_tail` | `qkvza_split_tail` | `HIPFIRE_QKVZA_SPLIT_TAIL` | experimental |
+| `kernel.qwen4_decode_head_fuse` | `qwen4_decode_head_fuse` | `HIPFIRE_QWEN4_DECODE_HEAD_FUSE` | experimental |
+| `kernel.qwen4_decode_zba_x3` | `qwen4_decode_zba_x3` | `HIPFIRE_QWEN4_DECODE_ZBA_X3` | experimental |
+| `kernel.qwen4_draft_glue_fold` | `qwen4_draft_glue_fold` | `HIPFIRE_QWEN4_DRAFT_GLUE_FOLD` | experimental |
+| `kernel.qwen4_draft_topk8_rows` | `qwen4_draft_topk8_rows` | `HIPFIRE_QWEN4_DRAFT_TOPK8_ROWS` | experimental |
+| `kernel.qwen4_ep_pmask_implicit_zero` | `qwen4_ep_pmask_implicit_zero` | `HIPFIRE_QWEN4_EP_PMASK_IMPLICIT_ZERO` | experimental |
+| `kernel.qwen4_ffn_clear_absorb` | `qwen4_ffn_clear_absorb` | `HIPFIRE_QWEN4_FFN_CLEAR_ABSORB` | experimental |
+| `kernel.qwen4_ffn_clear_absorb_rows` | `qwen4_ffn_clear_absorb_rows` | `HIPFIRE_QWEN4_FFN_CLEAR_ABSORB_ROWS` | experimental |
+| `kernel.qwen4_gdn_conv_qknorm` | `qwen4_gdn_conv_qknorm` | `HIPFIRE_QWEN4_GDN_CONV_QKNORM` | experimental |
+| `kernel.qwen4_gdn_i8_fuse` | `qwen4_gdn_i8_fuse` | `HIPFIRE_QWEN4_GDN_I8_FUSE` | experimental |
+| `kernel.qwen4_gdn_lanes` | `qwen4_gdn_lanes` | `HIPFIRE_QWEN4_GDN_LANES` | experimental |
+| `kernel.qwen4_hc_fuse` | `qwen4_hc_fuse` | `HIPFIRE_QWEN4_HC_FUSE` | experimental |
+| `kernel.qwen4_hc_row_fold` | `qwen4_hc_row_fold` | `HIPFIRE_QWEN4_HC_ROW_FOLD` | experimental |
+| `kernel.qwen4_hc_up_tile` | `qwen4_hc_up_tile` | `HIPFIRE_QWEN4_HC_UP_TILE` | experimental |
+| `kernel.qwen4_hc_up_v2` | `qwen4_hc_up_v2` | `HIPFIRE_QWEN4_HC_UP_V2` | experimental |
+| `kernel.qwen4_lane_commit_fill` | `qwen4_lane_commit_fill` | `HIPFIRE_QWEN4_LANE_COMMIT_FILL` | experimental |
+| `kernel.qwen4_lane_prepare_async` | `qwen4_lane_prepare_async` | `HIPFIRE_QWEN4_LANE_PREPARE_ASYNC` | experimental |
+| `kernel.qwen4_moe_combine_inline_order` | `qwen4_moe_combine_inline_order` | `HIPFIRE_QWEN4_MOE_COMBINE_INLINE_ORDER` | experimental |
+| `kernel.qwen4_moe_combine_zinit` | `qwen4_moe_combine_zinit` | `HIPFIRE_QWEN4_MOE_COMBINE_ZINIT` | experimental |
+| `kernel.qwen4_moe_down_r4` | `qwen4_moe_down_r4` | `HIPFIRE_QWEN4_MOE_DOWN_R4` | experimental |
+| `kernel.qwen4_moe_ep_a8` | `qwen4_moe_ep_a8` | `HIPFIRE_QWEN4_MOE_EP_A8` | experimental |
+| `kernel.qwen4_moe_scatter_scan` | `qwen4_moe_scatter_scan` | `HIPFIRE_QWEN4_MOE_SCATTER_SCAN` | experimental |
+| `kernel.qwen4_penalty_prepass` | `qwen4_penalty_prepass` | `HIPFIRE_QWEN4_PENALTY_PREPASS` | experimental |
+| `kernel.qwen4_ple_fuse` | `qwen4_ple_fuse` | `HIPFIRE_QWEN4_PLE_FUSE` | experimental |
+| `kernel.qwen4_qsa_lanes` | `qwen4_qsa_lanes` | `HIPFIRE_QWEN4_QSA_LANES` | experimental |
+| `kernel.qwen4_router_fast` | `qwen4_router_fast` | `HIPFIRE_QWEN4_ROUTER_FAST` | experimental |
+| `kernel.qwen4_shared_down_fuse` | `qwen4_shared_down_fuse` | `HIPFIRE_QWEN4_SHARED_DOWN_FUSE` | experimental |
+| `kernel.raon_prefill` | `raon_prefill` | `HIPFIRE_RAON_PREFILL` | experimental |
+| `kernel.raon_railgun` | `raon_railgun` | `HIPFIRE_RAON_RAILGUN` | experimental |
+| `kernel.raon_shared_ffn` | `raon_shared_ffn` | `HIPFIRE_RAON_SHARED_FFN` | experimental |
 | `kernel.rdna3_hfq4_lm_head_k2048` | `rdna3_hfq4_lm_head_k2048` | `HIPFIRE_RDNA3_HFQ4_LM_HEAD_K2048` | experimental |
 | `kernel.rdna3_hfq4_moe_gate_up_k2048` | `rdna3_hfq4_moe_gate_up_k2048` | `HIPFIRE_RDNA3_HFQ4_MOE_GATE_UP_K2048` | experimental |
 | `kernel.rdna3_hfq4_qkv_wave64` | `rdna3_hfq4_qkv_wave64` | `HIPFIRE_RDNA3_HFQ4_QKV_WAVE64` | experimental |
@@ -2449,12 +2983,19 @@ branch) or a misspelled key is unknown and fails the load with
 | `kernel.rdna3_rmsnorm_split` | `rdna3_rmsnorm_split` | `HIPFIRE_RDNA3_RMSNORM_SPLIT` | experimental |
 | `kernel.rdna3_rmsnorm_vecsum` | `rdna3_rmsnorm_vecsum` | `HIPFIRE_RDNA3_RMSNORM_VECSUM` | experimental |
 | `kernel.rdna3_rmsnorm_wavegrid` | `rdna3_rmsnorm_wavegrid` | `HIPFIRE_RDNA3_RMSNORM_WAVEGRID` | experimental |
+| `kernel.residual_ldsstage` | `residual_ldsstage` | `HIPFIRE_RESIDUAL_LDSSTAGE` | experimental |
 | `kernel.rmsnorm_mq_tight_lds` | `rmsnorm_mq_tight_lds` | `HIPFIRE_RMSNORM_MQ_TIGHT_LDS` | experimental |
 | `kernel.rocblas_all_archs` | `rocblas_all_archs` | `HIPFIRE_ROCBLAS_ALL_ARCHS` | experimental |
 | `kernel.rocblas_off` | `rocblas_off` | `HIPFIRE_ROCBLAS_OFF` | stable |
 | `kernel.rope_interleaved_legacy` | `rope_interleaved_legacy` | `HIPFIRE_ROPE_INTERLEAVED_LEGACY` | experimental |
+| `kernel.route_plan` | `route_plan` | `HIPFIRE_ROUTE_PLAN` | experimental |
+| `kernel.t5_gpu` | `t5_gpu` | `HIPFIRE_T5_GPU` | experimental |
+| `kernel.v2b_a4_epi` | `v2b_a4_epi` | `HIPFIRE_V2B_A4_EPI` | experimental |
 | `kernel.verify_attn` | `verify_attn` | `HIPFIRE_VERIFY_ATTN` | stable |
+| `kernel.verify_graph` | `verify_graph` | `HIPFIRE_VERIFY_GRAPH` | experimental |
+| `kernel.wmma_batch_tiles` | `wmma_batch_tiles` | `HIPFIRE_WMMA_BATCH_TILES` | experimental |
 | `kernel.wo_mmq` | `wo_mmq` | `HIPFIRE_WO_MMQ` | experimental |
+| `memory.embed_host` | `embed_host` | `HIPFIRE_EMBED_HOST` | stable |
 | `memory.gpu_layer_budget` | `gpu_layer_budget` | `HIPFIRE_GPU_LAYER_BUDGET` | stable |
 | `memory.kv_adaptive` | `kv_adaptive` | `HIPFIRE_KV_ADAPTIVE` | stable |
 | `memory.kv_backend` | `kv_backend` |  | stable |
@@ -2465,20 +3006,31 @@ branch) or a misspelled key is unknown and fails the load with
 | `memory.mmq.screen` | `mmq_screen` | `HIPFIRE_MMQ_SCREEN` | stable |
 | `memory.mmq.screen_threshold` | `mmq_screen_threshold` | `HIPFIRE_MMQ_SCREEN_THRESHOLD` | stable |
 | `memory.moe_expert_budget` | `moe_expert_budget` | `HIPFIRE_MOE_EXPERT_BUDGET` | stable |
+| `memory.moe_expert_cache` | `moe_expert_cache` | `HIPFIRE_MOE_EXPERT_CACHE` | experimental |
+| `memory.moe_expert_cache_tail_bytes` | `moe_expert_cache_tail_bytes` | `HIPFIRE_MOE_EXPERT_CACHE_TAIL_BYTES` | experimental |
 | `memory.offload_exec` | `offload_exec` | `HIPFIRE_OFFLOAD_EXEC` | stable |
 | `memory.offload_passback_share` | `offload_passback_share` | `HIPFIRE_OFFLOAD_PASSBACK_SHARE` | stable |
 | `memory.oom_guard` | `oom_guard` | `HIPFIRE_OOM_GUARD` | stable |
+| `memory.page_eviction` | `page_eviction` | `HIPFIRE_PAGE_EVICTION` | experimental |
 | `memory.ple_format` | `ple_format` | `HIPFIRE_PLE_FORMAT` | stable |
 | `memory.ple_hot_store_bytes` | `ple_hot_store_bytes` | `HIPFIRE_PLE_HOT_STORE_BYTES` | stable |
 | `memory.ple_load_fill_bytes` | `ple_load_fill_bytes` | `HIPFIRE_PLE_LOAD_FILL_BYTES` | stable |
 | `memory.ple_prewarm_bytes` | `ple_prewarm_bytes` | `HIPFIRE_PLE_PREWARM_BYTES` | stable |
 | `memory.prompt_cache_capacity` | `prompt_cache_capacity` | `HIPFIRE_PROMPT_CACHE_CAP` | stable |
 | `memory.prompt_cache_unbounded` | `prompt_cache_unbounded` | `HIPFIRE_PROMPT_CACHE_UNBOUNDED` | experimental |
+| `memory.qwen4_d2_mixed_cpwait` | `qwen4_d2_mixed_cpwait` | `HIPFIRE_QWEN4_D2_MIXED_CPWAIT` | experimental |
+| `memory.qwen4_decode_share` | `qwen4_decode_share` | `HIPFIRE_QWEN4_DECODE_SHARE` | experimental |
+| `memory.qwen4_expert_drop_zero` | `qwen4_expert_drop_zero` | `HIPFIRE_QWEN4_EXPERT_DROP_ZERO` | experimental |
+| `memory.qwen4_expert_hotset_census_reserve` | `qwen4_expert_hotset_census_reserve` | `HIPFIRE_QWEN4_EXPERT_HOTSET_CENSUS_RESERVE` | experimental |
+| `memory.qwen4_expert_hotset_gfx1100` | `qwen4_expert_hotset_gfx1100` | `HIPFIRE_QWEN4_EXPERT_HOTSET_GFX1100` | experimental |
+| `memory.qwen4_expert_stage` | `qwen4_expert_stage` | `HIPFIRE_QWEN4_EXPERT_STAGE` | experimental |
+| `memory.qwen4_s1_tier` | `qwen4_s1_tier` | `HIPFIRE_QWEN4_S1_TIER` | experimental |
 | `memory.session_cache_bytes` | `session_cache_bytes` | `HIPFIRE_SESSION_CACHE_BYTES` | stable |
 | `memory.session_cache_dir` | `session_cache_dir` | `HIPFIRE_SESSION_CACHE_DIR` | stable |
 | `memory.session_cache_disk_bytes` | `session_cache_disk_bytes` | `HIPFIRE_SESSION_CACHE_DISK_BYTES` | stable |
 | `memory.state_quant` | `state_quant` | `HIPFIRE_STATE_QUANT` | stable |
 | `memory.unsafe_wsl_vmm_kv` | `unsafe_wsl_vmm_kv` | `HIPFIRE_UNSAFE_WSL_VMM_KV` | experimental |
+| `memory.widened_pbs_grow_only` | `widened_pbs_grow_only` | `HIPFIRE_WIDENED_PBS_GROW_ONLY` | experimental |
 | `model.deepseek4_experts_per_token` | `deepseek4_experts_per_token` |  | stable |
 | `prefill.chunk_rows` | `prefill_chunk_rows` | `HIPFIRE_PREFILL_CHUNK_ROWS` | stable |
 | `prompt.chat_template` | `chat_template` | `HIPFIRE_CHAT_TEMPLATE_FILE` | stable |
@@ -2514,9 +3066,13 @@ branch) or a misspelled key is unknown and fails the load with
 | `serve.multi_slot` | `multi_slot` | `HIPFIRE_SERVE_MULTI_SLOT` | stable |
 | `serve.multi_slot_ctx` | `multi_slot_ctx` | `HIPFIRE_SERVE_MULTI_SLOT_CTX` | stable |
 | `serve.multi_slot_max_sessions` | `multi_slot_max_sessions` | `HIPFIRE_SERVE_MULTI_SLOT_MAX_SESSIONS` | experimental |
+| `serve.multi_slot_paged` | `multi_slot_paged` | `HIPFIRE_SERVE_MULTI_SLOT_PAGED` | stable |
+| `serve.multi_slot_paged_backend` | `multi_slot_paged_backend` | `HIPFIRE_SERVE_MULTI_SLOT_PAGED_BACKEND` | experimental |
+| `serve.multi_slot_paged_pages` | `multi_slot_paged_pages` | `HIPFIRE_SERVE_MULTI_SLOT_PAGED_PAGES` | stable |
 | `serve.multi_slot_prefill_chunk` | `multi_slot_prefill_chunk` | `HIPFIRE_SERVE_MULTI_SLOT_PREFILL_CHUNK` | stable |
 | `serve.multi_slot_session_ttl_secs` | `multi_slot_session_ttl_secs` | `HIPFIRE_SERVE_MULTI_SLOT_SESSION_TTL_SECS` | experimental |
 | `serve.multi_slot_slots` | `multi_slot_slots` | `HIPFIRE_SERVE_MULTI_SLOT_SLOTS` | stable |
+| `serve.paged_idle_reclaim_ms` | `paged_idle_reclaim_ms` | `HIPFIRE_SERVE_PAGED_IDLE_RECLAIM_MS` | experimental |
 | `serve.port` | `port` | `HIPFIRE_PORT` | stable |
 | `serve.prefill_min_tokens` | `prefill_min_tokens` | `HIPFIRE_SERVE_PREFILL_MIN_TOKENS` | experimental |
 | `serve.prefix_cache` | `prefix_cache` | `HIPFIRE_SERVE_PREFIX_CACHE` | experimental |
@@ -2536,19 +3092,42 @@ branch) or a misspelled key is unknown and fails the load with
 | `speculation.dflash_block` | `dflash_block` | `HIPFIRE_DFLASH_BLOCK` | stable |
 | `speculation.dflash_lookup` | `dflash_lookup` | `HIPFIRE_DFLASH_LOOKUP` | stable |
 | `speculation.dflash_ngram_block` | `dflash_ngram_block` | `HIPFIRE_DFLASH_NGRAM_BLOCK` | stable |
+| `speculation.dflash_prefill_device` | `dflash_prefill_device` | `HIPFIRE_DFLASH_PREFILL_DEVICE` | experimental |
+| `speculation.dflash_prefill_scatter_fast` | `dflash_prefill_scatter_fast` | `HIPFIRE_DFLASH_PREFILL_SCATTER_FAST` | experimental |
 | `speculation.dspark_confidence` | `dspark_conf_threshold` |  | experimental |
+| `speculation.gfx1100_draft_vocab` | `gfx1100_draft_vocab` | `HIPFIRE_GFX1100_DRAFT_VOCAB` | experimental |
+| `speculation.glimmer_spec_profit_guard` | `glimmer_spec_profit_guard` | `HIPFIRE_GLIMMER_SPEC_PROFIT_GUARD` | experimental |
+| `speculation.inkling_window_tape` | `inkling_window_tape` |  | experimental |
 | `speculation.mode` | `speculation` | `HIPFIRE_SPECULATION` | stable |
 | `speculation.mtp` | `mtp_mode` | `HIPFIRE_MTP_MODE` | stable |
+| `speculation.mtp_ar_floor` | `mtp_ar_floor` | `HIPFIRE_MTP_AR_FLOOR` | experimental |
+| `speculation.mtp_fill_fast` | `mtp_fill_fast` | `HIPFIRE_MTP_FILL_FAST` | experimental |
+| `speculation.mtp_fill_pm_gemm` | `mtp_fill_pm_gemm` | `HIPFIRE_MTP_FILL_PM_GEMM` | experimental |
 | `speculation.mtp_k` | `mtp_k` | `HIPFIRE_MTP_K` | stable |
 | `speculation.mtp_ngram` | `mtp_ngram` | `HIPFIRE_MTP_NGRAM` | stable |
 | `speculation.mtp_ngram_copy` | `mtp_ngram_copy` | `HIPFIRE_MTP_NGRAM_COPY` | stable |
 | `speculation.ngram` | `ngram_mode` | `HIPFIRE_NGRAM_DRAFT` | stable |
 | `speculation.ngram_k` | `ngram_k` | `HIPFIRE_NGRAM_DRAFT_K` | stable |
 | `speculation.ngram_min_count` | `ngram_min_count` | `HIPFIRE_NGRAM_MIN_COUNT` | stable |
+| `speculation.qwen4_mtp_batched_fill` | `qwen4_mtp_batched_fill` | `HIPFIRE_QWEN4_MTP_BATCHED_FILL` | experimental |
+| `speculation.qwen4_mtp_draft_rounds` | `qwen4_mtp_draft_rounds` | `HIPFIRE_QWEN4_MTP_DRAFT_ROUNDS` | experimental |
+| `speculation.raon_dflash_rollback` | `raon_dflash_rollback` | `HIPFIRE_RAON_DFLASH_ROLLBACK` | experimental |
+| `speculation.raon_verify_rowexact` | `raon_verify_rowexact` | `HIPFIRE_RAON_VERIFY_ROWEXACT` | experimental |
 | `topology.ep` | `ep` | `HIPFIRE_TOPOLOGY_EP` | experimental |
 | `topology.ep_ar_wire` | `ep_ar_wire` |  | experimental |
+| `topology.ep_peer_allreduce` | `ep_peer_allreduce` | `HIPFIRE_EP_PEER_ALLREDUCE` | experimental |
+| `topology.ep_peer_allreduce_decode` | `ep_peer_allreduce_decode` | `HIPFIRE_EP_PEER_ALLREDUCE_DECODE` | experimental |
+| `topology.ep_unit_tail` | `ep_unit_tail` | `HIPFIRE_EP_UNIT_TAIL` | experimental |
 | `topology.pp` | `pp` | `HIPFIRE_TOPOLOGY_PP` | experimental |
+| `topology.qwen4_ep_draft_vocab_shard` | `qwen4_ep_draft_vocab_shard` | `HIPFIRE_QWEN4_EP_DRAFT_VOCAB_SHARD` | experimental |
+| `topology.qwen4_ep_expert_hotset` | `qwen4_ep_expert_hotset` | `HIPFIRE_QWEN4_EP_EXPERT_HOTSET` | experimental |
+| `topology.qwen4_ep_tail_borrow` | `qwen4_ep_tail_borrow` | `HIPFIRE_QWEN4_EP_TAIL_BORROW` | experimental |
+| `topology.tp_exchange` | `tp_exchange` | `HIPFIRE_TP_EXCHANGE` | experimental |
+| `topology.tp_peer_alternating` | `tp_peer_alternating` | `HIPFIRE_TP_PEER_ALTERNATING` | experimental |
+| `topology.tp_peer_push` | `tp_peer_push` | `HIPFIRE_TP_PEER_PUSH` | experimental |
 | `vision.mode` | `vision_mode` | `HIPFIRE_VISION_MODE` | stable |
+| `vision.vit_attn` | `vit_attn` | `HIPFIRE_VIT_ATTN` | experimental |
+| `vision.vit_gemm` | `vit_gemm` | `HIPFIRE_VIT_GEMM` | experimental |
 | `developer.<name>` | | `HIPFIRE_<NAME>` | developer |
 
 <!-- lifecycle-table:end -->

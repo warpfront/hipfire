@@ -44,6 +44,7 @@ module	attention_flash_fwht3_tile_hd512	no-caller	No production caller; only def
 module	attention_flash_fwht4_tile	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:15287
 module	attention_flash_fwht4_tile_batched	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:13429
 module	attention_flash_fwht4_tile_batched_paged	config-opt-in	Non-default configuration: attention.rs / serve.multi_slot; rdna-compute/src/attention.rs:11406
+module	attention_flash_fwht4_tile_gqa_gfx11	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:14834
 module	attention_flash_gqa_fused	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:1339
 module	attention_flash_gqa_partial	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:1233
 module	attention_flash_lloyd_reduce	config-opt-in	Non-default configuration: attention.rs / memory.kv_k; rdna-compute/src/attention.rs:11497
@@ -77,9 +78,11 @@ module	attention_int8c_f16_kv	non-core-family	Non-core family route: Qwen2/Llama
 module	attention_q4kv	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:16613
 module	attention_q8_0_fa2_gqa_fwht3k_gfx11	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:8533
 module	attention_q8_0_fa2_gqa_fwht3k_gfx1201	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:7655
+module	attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:9818
 module	attention_q8_0_fa2_gqa_fwht4k_gfx11	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:9362
 module	attention_q8_0_fa2_gqa_fwht4k_gfx1201	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:8306
-module	attention_q8_0_fa2_gqa_gfx11	developer-opt-in	Non-default developer override: HIPFIRE_FA2_FILL / HIPFIRE_GFX1100_FA2_R3; rdna-compute/src/attention.rs:7977
+module	attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:9638
+module	attention_q8_0_fa2_gqa_gfx11	non-target-arch	Non-Q16 gfx11 cards (gfx1100/gfx1151 run their own fill builds); rdna-compute/src/attention.rs:7977
 module	attention_q8_0_fa2_gqa_gfx1201	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:6094
 module	attention_q8_0_fa2_gqa_partial_gfx1201	developer-opt-in	Non-default developer override: HIPFIRE_GFX12_FA2_SPLIT_VERIFY; rdna-compute/src/attention.rs:8723
 module	attention_q8_0_kv_batched_vmm	no-caller	No production caller; only definitions, tests/examples or an unreachable launcher branch remain; rdna-compute/src/attention.rs:4299
@@ -106,6 +109,7 @@ module	conv1d_silu_split_qknorm_b128	developer-opt-in	Non-default developer over
 module	conv1d_silu_split_qknorm_b32	developer-opt-in	Non-default developer override: HIPFIRE_CONV_QKNORM_SHAPE; rdna-compute/src/norm.rs:4976-5004
 module	conv1d_silu_split_qknorm_b512	developer-opt-in	Non-default developer override: HIPFIRE_CONV_QKNORM_SHAPE; rdna-compute/src/norm.rs:4976-5004
 module	conv1d_silu_split_qknorm_b64	developer-opt-in	Non-default developer override: HIPFIRE_CONV_QKNORM_SHAPE; rdna-compute/src/norm.rs:4976-5004
+module	conv2d_gated_f32	non-core-family	Non-core family route: LFM3-VL (arch 26); rdna-compute/src/norm.rs:8016
 module	convert_f32_to_bf16	non-core-family	Non-core family route: Muse Glimmer, Gemma, LFM2; hipfire-arch-lfm2moe/src/forward_batch.rs:102
 module	copy_f32_strided_slot_buffer	non-core-family	Non-core family route: DeepSeek4; hipfire-arch-deepseek4/src/forward.rs:12725
 module	deepseek4_attn_swa	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:23015
@@ -160,8 +164,8 @@ module	embedding_q4k	codec-outside-core-rungs	Q4K route absent from admitted cor
 module	embedding_q8_buf_broadcast	non-core-family	Non-core family route: DeepSeek4; hipfire-arch-deepseek4/src/forward.rs:3626
 module	embedding_scatter_ext_f32	config-opt-in	Non-default configuration: vision.mode / serve.multi_slot; forward_slots.rs:4161
 module	emu_validate	developer-opt-in	Non-default developer override: HIPFIRE_EMU; rdna-compute/src/emu_validate.rs:1202
+module	ep_boundary_signal_wait	developer-opt-in	Non-default developer override: HIPFIRE_EP_BOUNDARY=kernel (Flash-Next EP); rdna-compute/src/dispatch.rs:9345-9353
 module	ffn_grouped_activation_pad	non-core-family	Generic GroupedMoeOp lowering is built only by Raon MoE (Qwen3.5/qwen4 do not construct GroupedMoeOp); hipfire-arch-raon/src/moe.rs:507
-module	ffn_moe_combine_policy	non-core-family	Generic GroupedMoeOp combine/bf16-round stage; only Raon builds GroupedMoeOp; hipfire-arch-raon/src/moe.rs:507
 module	ffn_moe_combine_policy_w2	non-core-family	Generic GroupedMoeOp combine stage; only Raon builds GroupedMoeOp; hipfire-arch-raon/src/moe.rs:507
 module	ffn_router_renorm	non-core-family	Generic GroupedMoeOp router (SigmoidBiasRenorm); only Raon builds GroupedMoeOp; hipfire-arch-raon/src/moe.rs:106
 module	ffn_situ	non-core-family	SiTU activation, Raon MoE only (FfnActivation::Situ); hipfire-arch-raon/src/moe.rs:97
@@ -249,44 +253,40 @@ module	fused_qkvza_mq4cg256	codec-outside-core-rungs	MQ4CG256/MQ4CG256 route abs
 module	fused_qkvza_mq4g256_lloyd	codec-outside-core-rungs	Dense MQ4G256Lloyd/MQ4 route absent from admitted core artifact rungs; rdna-compute/src/gemv.rs:1904
 module	fused_qkvza_mq4g256_lloyd_rdna3	codec-outside-core-rungs	Dense MQ4G256Lloyd/MQ4 route absent from admitted core artifact rungs; rdna-compute/src/gemv.rs:1904
 module	fused_qkvza_mq4g256v2_lloyd	codec-outside-core-rungs	MQ4G256V2Lloyd/MQ4 route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:39552
+module	fused_qkvza_mq4g256v2_lloyd_hoist_x32_gfx1100	developer-opt-in	Non-default developer override: HIPFIRE_LLOYD_MMQ_A4 (exact gfx1100 twin TU); rdna-compute/src/gemm.rs:43318-43324
 module	fused_qkvza_mq5g256v2	codec-outside-core-rungs	MQ5G256V2 route absent from admitted core artifact rungs; hipfire-dispatch/src/families/fused_qkv.rs:696
-module	fused_rmsnorm_mq_rotate_awq_i4	developer-opt-in	Non-default developer override: HIPFIRE_RMSNORM_P1A_BATCHED; rdna-compute/src/gemv.rs:3801-3812
-module	fused_rmsnorm_mq_rotate_awq_i4_fold	developer-opt-in	Non-default developer override: HIPFIRE_RMSNORM_P1A_BATCHED; rdna-compute/src/gemv.rs:3949-3957
+module	fused_rmsnorm_mq_rotate_awq_i4	unreachable-branch	Unreachable launcher branch: the only production caller (try_iu4_rmsnorm_prepared, batched.rs:377) is gated by iu4_producer_sidecar_enabled (exact gfx1100/gfx1151), and both take the b8 entry; only the gdn_canonical_producer_oracle example reaches it; rdna-compute/src/gemv.rs:3863
+module	fused_rmsnorm_mq_rotate_awq_i4_fold	unreachable-branch	Unreachable launcher branch: only the gfx1151 V2B tile leaves a residual add owed (gemm.rs:20512-20517), and gfx1151 takes the b8 fold entry; rdna-compute/src/gemv.rs:3996
 module	fused_rmsnorm_mq_rotate_awq_i4_gfx12	config-opt-in	Non-default configuration: kernel.g; rdna-compute/src/gemv.rs:4073-4087
 module	fused_rmsnorm_mq_rotate_awq_i8_gfx11	config-opt-in	Non-default configuration: kernel.gfx; rdna-compute/src/gemv.rs:6839
 module	fused_rmsnorm_mq_rotate_awq_i8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_A8_PREFILL; rdna-compute/src/gemv.rs:6831
-module	fused_rmsnorm_mq_rotate_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	fused_rmsnorm_mq_rotate_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_rmsnorm_mq_rotate_awq_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_rmsnorm_mq_rotate_awq_mq4v2_fp8_inreg_short_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	fused_rmsnorm_mq_rotate_awq_mq4v2_fp8_inreg_short_gfx12_seq	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_RMSNORM_P1A_BATCHED; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_rmsnorm_mq_rotate_awq_wavegrid	developer-opt-in	Non-default developer override: HIPFIRE_AWQ_NORM_WAVEGRID; rdna-compute/src/gemv.rs:3047-3054
-module	fused_rmsnorm_mq_rotate_i4	developer-opt-in	Non-default developer override: HIPFIRE_RMSNORM_P1A_BATCHED; rdna-compute/src/gemv.rs:3801-3812
-module	fused_rmsnorm_mq_rotate_i4_fold	developer-opt-in	Non-default developer override: HIPFIRE_RMSNORM_P1A_BATCHED; rdna-compute/src/gemv.rs:3949-3957
+module	fused_rmsnorm_mq_rotate_i4	unreachable-branch	Unreachable launcher branch: the only production caller (try_iu4_rmsnorm_prepared, batched.rs:377) is gated by iu4_producer_sidecar_enabled (exact gfx1100/gfx1151), and both take the b8 entry; only the gdn_canonical_producer_oracle example reaches it; rdna-compute/src/gemv.rs:3863
+module	fused_rmsnorm_mq_rotate_i4_fold	unreachable-branch	Unreachable launcher branch: only the gfx1151 V2B tile leaves a residual add owed (gemm.rs:20512-20517), and gfx1151 takes the b8 fold entry; rdna-compute/src/gemv.rs:3996
 module	fused_rmsnorm_mq_rotate_i4_gfx12	config-opt-in	Non-default configuration: kernel.g; rdna-compute/src/gemv.rs:4073-4087
 module	fused_rmsnorm_mq_rotate_i8_gfx11	config-opt-in	Non-default configuration: kernel.gfx; rdna-compute/src/gemv.rs:6843
 module	fused_rmsnorm_mq_rotate_i8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_A8_PREFILL; rdna-compute/src/gemv.rs:6835
-module	fused_rmsnorm_mq_rotate_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	fused_rmsnorm_mq_rotate_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_rmsnorm_mq_rotate_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_rmsnorm_mq_rotate_mq4v2_fp8_inreg_short_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	fused_rmsnorm_mq_rotate_mq4v2_fp8_inreg_short_gfx12_seq	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_RMSNORM_P1A_BATCHED; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_rmsnorm_mq_rotate_plain	non-core-family	Non-core family route: DeepSeek4; hipfire-arch-deepseek4/src/forward.rs:11019
 module	fused_rmsnorm_mq_rotate_plain_nox	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/norm.rs:6501-6506
 module	fused_rmsnorm_mq_rotate_vecsum_sign_const	config-opt-in	Non-default configuration: kernel.rdna; rdna-compute/src/gemv.rs:2778-2783
 module	fused_rmsnorm_mq_rotate_vecsum_sign_lds	config-opt-in	Non-default configuration: kernel.rdna; rdna-compute/src/gemv.rs:2777
 module	fused_rmsnorm_mq_rotate_wavegrid	config-opt-in	Non-default configuration: kernel.rdna; rdna-compute/src/gemv.rs:2770-2772
 module	fused_silu_mul_mq_rotate_awq_hin_bf16_fp8_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	fused_silu_mul_mq_rotate_awq_hin_fp8_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_silu_mul_mq_rotate_awq_i4_hin_bf16_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_BF16_H_A4; rdna-compute/src/gemv.rs:4863-4874
 module	fused_silu_mul_mq_rotate_awq_i4_hin_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_A4_SLAB / HIPFIRE_G12_IU4_B1_CONTROL; rdna-compute/src/gemv.rs:4885-4889
-module	fused_silu_mul_mq_rotate_awq_i4_hin_gfx12_slab	developer-opt-in	Non-default developer override: HIPFIRE_A4_HIN_TOKFAST; rdna-compute/src/gemv.rs:4868-4884
 module	fused_silu_mul_mq_rotate_awq_i8_hin_gfx11	config-opt-in	Non-default configuration: kernel.gfx; rdna-compute/src/gemv.rs:6946
 module	fused_silu_mul_mq_rotate_awq_i8_hin_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_A8_PREFILL; rdna-compute/src/gemv.rs:6941
 module	fused_silu_mul_mq_rotate_awq_indexed	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; hipfire-dispatch/src/pipeline/mod.rs:4658-4668
-module	fused_silu_mul_mq_rotate_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	fused_silu_mul_mq_rotate_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_silu_mul_mq_rotate_awq_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_silu_mul_mq_rotate_hin_bf16_fp8_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	fused_silu_mul_mq_rotate_hin_fp8_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	fused_silu_mul_mq_rotate_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	fused_silu_mul_mq_rotate_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	fused_silu_mul_mq_rotate_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	gated_add_f32	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-diffusion/src/flux_gpu.rs:1736
 module	gated_delta_net	config-opt-in	Non-default configuration: memory.state_quant; qwen35/forward.rs:2447
@@ -309,28 +309,29 @@ module	gated_delta_vector_chunk_gfx1201	non-core-family	Chunked vector GDN, gfx1
 module	gated_norm_mq_rotate_awq_gfx1100	non-core-family	Non-core family route: LFM2; rdna-compute/src/gemv.rs:5301-5306
 module	gated_norm_mq_rotate_awq_gfx1151	non-core-family	Non-core family route: LFM2; rdna-compute/src/gemv.rs:5287-5293
 module	gated_norm_mq_rotate_awq_gfx1201	non-core-family	Non-core family route: LFM2; rdna-compute/src/gemv.rs:5273-5279
-module	gated_norm_mq_rotate_awq_i4_gfx11	developer-opt-in	Non-default developer override: HIPFIRE_GFX1100_GATED_NORM_V2; rdna-compute/src/gemv.rs:5845-5860
+module	gated_norm_mq_rotate_awq_i4_gfx11	non-target-arch	Non-target gfx11 (gfx1100/gfx1151 run the v2 producers); rdna-compute/src/gemv.rs:5845-5860
 module	gated_norm_mq_rotate_awq_i4_gfx12	config-opt-in	Non-default configuration: kernel.g; rdna-compute/src/gemv.rs:5436-5467
 module	gated_norm_mq_rotate_awq_i4_gfx12_xbf16	config-opt-in	Non-default configuration: kernel.g; rdna-compute/src/gemv.rs:5436-5467
 module	gated_norm_mq_rotate_awq_i8_gfx11	config-opt-in	Non-default configuration: kernel.gfx; rdna-compute/src/gemv.rs:7051
 module	gated_norm_mq_rotate_awq_i8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_A8_PREFILL; rdna-compute/src/gemv.rs:7043
-module	gated_norm_mq_rotate_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	gated_norm_mq_rotate_awq_mq4v2_fp8_gfx12_xbf16	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	gated_norm_mq_rotate_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	gated_norm_mq_rotate_awq_mq4v2_fp8_gfx12_xbf16	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	gated_norm_mq_rotate_awq_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	gated_norm_mq_rotate_awq_mq4v2_fp8_inreg_gfx12_xbf16	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	gated_norm_mq_rotate_i4_gfx11	developer-opt-in	Non-default developer override: HIPFIRE_GFX1100_GATED_NORM_V2; rdna-compute/src/gemv.rs:5845-5860
+module	gated_norm_mq_rotate_i4_gfx11	non-target-arch	Non-target gfx11 (gfx1100/gfx1151 run the v2 producers); rdna-compute/src/gemv.rs:5845-5860
 module	gated_norm_mq_rotate_i4_gfx12	config-opt-in	Non-default configuration: kernel.g; rdna-compute/src/gemv.rs:5436-5467
 module	gated_norm_mq_rotate_i4_gfx12_xbf16	config-opt-in	Non-default configuration: kernel.g; rdna-compute/src/gemv.rs:5436-5467
 module	gated_norm_mq_rotate_i8_gfx11	config-opt-in	Non-default configuration: kernel.gfx; rdna-compute/src/gemv.rs:7055
 module	gated_norm_mq_rotate_i8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_A8_PREFILL; rdna-compute/src/gemv.rs:7047
-module	gated_norm_mq_rotate_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	gated_norm_mq_rotate_mq4v2_fp8_gfx12_xbf16	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	gated_norm_mq_rotate_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	gated_norm_mq_rotate_mq4v2_fp8_gfx12_xbf16	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	gated_norm_mq_rotate_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	gated_norm_mq_rotate_mq4v2_fp8_inreg_gfx12_xbf16	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	gated_rmsnorm_sigmoid_rows	non-core-family	Raon RDA output norm (non-w128 shape); hipfire-arch-raon/src/rda.rs:629
 module	gated_rmsnorm_sigmoid_rows_w128	non-core-family	Raon RDA w128 output norm; hipfire-arch-raon/src/rda.rs:627
 module	gdn_chunk_scan_emu_bf16	developer-opt-in	Non-default developer override: HIPFIRE_GDN_SCAN_OUT_EMU; rdna-compute/src/norm.rs:5573-5587
 module	gdn_chunk_scan_emu_f16	developer-opt-in	Non-default developer override: HIPFIRE_GDN_SCAN_OUT_EMU; rdna-compute/src/norm.rs:5573-5587
+module	gelu_erf_f32	non-core-family	Non-core family route: LFM3-VL, LFM3-Audio (arch 26); rdna-compute/src/norm.rs:7973
 module	gelu_new_mul_f32	non-core-family	Non-core family route: Flux/VAE; rdna-compute/src/text_encoder.rs:179
 module	gelu_tanh_f32	config-opt-in	Non-default configuration: vision.mode / vision.rs; qwen35_vl.rs:1386
 module	gemm_bf16_mfma_gfx942	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:32743
@@ -357,11 +358,8 @@ module	gemm_gate_up_hfq3g256_dp4a	non-target-arch	Only non-target gfx906/gfx942/
 module	gemm_gate_up_hfq3g256_fp16	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; hipfire-dispatch/src/families/fused_qkv.rs:1268-1272
 module	gemm_gate_up_hfq3g256_mmq_x16	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:8196
 module	gemm_gate_up_hfq3g256_mmq_x32	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:8200
-module	gemm_gate_up_hfq4g256_dot2	developer-opt-in	Non-default developer override: HIPFIRE_QKVZA_SPLIT_TAIL; rdna-compute/src/feature_flags.rs:965
 module	gemm_gate_up_hfq4g256_fp16	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:7224
 module	gemm_gate_up_hfq4g256_fp16_wave64	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:7175
-module	gemm_gate_up_hfq4g256_mmq_x16	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:9215
-module	gemm_gate_up_hfq4g256_mmq_x32	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:9219
 module	gemm_gate_up_hfq4g256_wave64_dp4a	developer-opt-in	Non-default developer override: HIPFIRE_GEMV_DP4A; rdna-compute/src/feature_flags.rs:831
 module	gemm_gate_up_hfq4g256_wmma_2tile	developer-opt-in	Non-default developer override: HIPFIRE_GATE_UP_VARIANT; rdna-compute/src/gemm.rs:13124-13166
 module	gemm_gate_up_hfq4g256_wmma_gfx12_ldsstage	developer-opt-in	Non-default developer override: HIPFIRE_HFQ4G256_LDSSTAGE; rdna-compute/src/gemm.rs:35078-35084
@@ -402,7 +400,6 @@ module	gemm_gate_up_mq4g256v2_wmma_fp8_gfx12_bt8_lut	codec-outside-core-rungs	MQ
 module	gemm_gate_up_mq4g256v2_wmma_fp8_gfx12_s2bt8	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_gate_up_mq4g256v2_wmma_fp8_gfx12_s2bt8_lut	codec-outside-core-rungs	MQ4G256V2Lloyd/MQ4Lloyd route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:35531-35560
 module	gemm_gate_up_mq4g256v2_wmma_fp8_v2_b128x128_gfx1201	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
-module	gemm_gate_up_mq4g256v2_wmma_fp8_v2_b128x128_gfx1201_silu_h	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_gate_up_mq4g256v2_wmma_fp8_v2_b128x128_gfx1201_silu_h_bf16	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_gate_up_mq4g256v2_wmma_fp8_v2_b128x128_gfx1201_symfold	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_gate_up_mq4g256v2_wmma_fp8_v2_b128x64w4_gfx1201	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
@@ -411,6 +408,7 @@ module	gemm_gate_up_mq4g256v2_wmma_fp8_v2_b64x256_gfx1201	config-opt-in	Non-defa
 module	gemm_gate_up_mq4g256v2_wmma_fp8_v2_b64x256_gfx1201_symfold	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_gate_up_mq4g256v2_wmma_fp8_v2_gfx1201	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_gate_up_mq4g256v2_wmma_fp8_v2_gfx1201_symfold	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
+module	gemm_gate_up_mq4g256v2_wmma_gfx11_bt_lloyd	developer-opt-in	Non-default Lloyd (qt52) weights, N<64 BT route (HIPFIRE_LLOYD_F16_GFX11); rdna-compute/src/gemm.rs:39898
 module	gemm_gate_up_mq5g256v2_wmma	codec-outside-core-rungs	Non-slab MQ5G256V2 layout absent from core XTS artifact rungs; rdna-compute/src/gemm.rs:41418-42059
 module	gemm_hfp4g32_residual_wmma	codec-outside-core-rungs	HFP4G32/MFP4G32 route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:12706
 module	gemm_hfp4g32_residual_wmma_gfx12	codec-outside-core-rungs	HFP4G32/MFP4G32 route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:12704
@@ -436,8 +434,6 @@ module	gemm_hfq4g256_residual_mfma_v3_gfx942	non-target-arch	Only non-target gfx
 module	gemm_hfq4g256_residual_mfma_v4_gfx942	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:19120-19143
 module	gemm_hfq4g256_residual_mmq_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_WO_MMQ; rdna-compute/src/gemm.rs:19903-19920
 module	gemm_hfq4g256_residual_mmq_rdna2	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:19186
-module	gemm_hfq4g256_residual_mmq_x16	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:8884
-module	gemm_hfq4g256_residual_mmq_x32_y64	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:8886
 module	gemm_hfq4g256_residual_wave64_dp4a	developer-opt-in	Non-default developer override: HIPFIRE_GEMV_DP4A; rdna-compute/src/feature_flags.rs:831
 module	gemm_hfq4g256_residual_wmma	developer-opt-in	Non-default developer override: HIPFIRE_WO_WMMA_VARIANT; rdna-compute/src/gemm.rs:22511-22561
 module	gemm_hfq4g256_residual_wmma_gfx12_ldsstage	developer-opt-in	Non-default developer override: HIPFIRE_HFQ4G256_LDSSTAGE; rdna-compute/src/gemm.rs:13845-13885
@@ -505,13 +501,11 @@ module	gemm_mq4g256_lloyd_residual_wmma_mb4_rdna3	codec-outside-core-rungs	Dense
 module	gemm_mq4g256_lloyd_residual_wmma_rdna3	codec-outside-core-rungs	Dense MQ4G256Lloyd/MQ4Lloyd route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:2031-2700
 module	gemm_mq4g256_lloyd_residual_wmma_rdna4	codec-outside-core-rungs	Dense MQ4G256Lloyd/MQ4Lloyd route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:2031-2700
 module	gemm_mq4g256v2_moe_grouped_top10_simt	codec-outside-core-rungs	Non-slab MQ4G256V2 layout absent from core XTS artifact rungs; rdna-compute/src/gemm.rs:47813-47830
-module	gemm_mq4g256v2_residual_iu4_v2c_gfx11	developer-opt-in	Non-default developer override: HIPFIRE_GFX1100_PM_GEMM; rdna-compute/src/gemm.rs:956-967
+module	gemm_mq4g256v2_residual_iu4_v2c_gfx11	non-target-arch	V2C shapes with M >= 2^22 only (gfx1100 runs the builder V2C tile below that); rdna-compute/src/gemm.rs:956-967
 module	gemm_mq4g256v2_residual_mmq_i8_gfx11	config-opt-in	Non-default configuration: kernel.gfx; rdna-compute/src/gemm.rs:1650-1680
 module	gemm_mq4g256v2_residual_mmq_i8_gfx11_t256	config-opt-in	Non-default configuration: kernel.gfx; rdna-compute/src/gemm.rs:1650-1680
 module	gemm_mq4g256v2_residual_mmq_i8_gfx12_apf0	config-opt-in	Non-default configuration: kernel.gfx; rdna-compute/src/gemm.rs:1650-1680
-module	gemm_mq4g256v2_residual_mmq_iu4_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_G12_RASTER / HIPFIRE_IU4_SYMFOLD; rdna-compute/src/gemm.rs:21648-21700
-module	gemm_mq4g256v2_residual_mmq_iu4_gfx12_symfold	developer-opt-in	Non-default developer override: HIPFIRE_G12_IU4_ISA / HIPFIRE_G12_RASTER; rdna-compute/src/gemm.rs:21636-21660
-module	gemm_mq4g256v2_residual_mmq_iu4_gfx12_symfold_g12r	developer-opt-in	Non-default developer override: HIPFIRE_G12_IU4_ISA / HIPFIRE_G12_IU4_V3; rdna-compute/src/gemm.rs:21625-21634
+module	gemm_mq4g256v2_residual_mmq_i8_lloyd_gfx11	developer-opt-in	Non-default developer override: HIPFIRE_LLOYD_MMQ_A4 (staged twin TU); rdna-compute/src/gemm.rs:23009
 module	gemm_mq4g256v2_residual_mmq_lloyd	codec-outside-core-rungs	MQ4G256V2Lloyd/MQ4Lloyd route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:20952-21065
 module	gemm_mq4g256v2_residual_wmma_fp8_gfx12_bt12	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_mq4g256v2_residual_wmma_fp8_gfx12_bt12_lut	codec-outside-core-rungs	MQ4G256V2Lloyd/MQ4Lloyd route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:35531-35560
@@ -530,7 +524,8 @@ module	gemm_mq4g256v2_residual_wmma_fp8_v2_b64x256_gfx1201_symfold	config-opt-in
 module	gemm_mq4g256v2_residual_wmma_fp8_v2_gfx1201	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_mq4g256v2_residual_wmma_fp8_v2_gfx1201_symfold	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_mq4g256v2_residual_wmma_gfx1100_ksplit_lds	developer-opt-in	Non-default developer override: HIPFIRE_RESIDUAL_LDSSTAGE; rdna-compute/src/gemm.rs:38593-38607
-module	gemm_mq4g256v2p_moe_grouped_top10_g32	developer-opt-in	Planar layout exists only on multi-GPU EP loads (gpu_forward.rs:12833) and there the default takes the embedded PM twin (nodz and HIPFIRE_QWEN4_MOE_GU_C8_PM default on, gemm.rs:51437-51441); hipcc compile needs HIPFIRE_QWEN4_MOE_GU_C8_PM=0 (gemm.rs:236) or HIPFIRE_QWEN4_MOE_DEAD_STORES=1 (dispatch.rs:3226), or the moe_gu_c8_pm_oracle example; rdna-compute/src/gemm.rs:51576
+module	gemm_mq4g256v2p_moe_grouped_top10_g32	developer-opt-in	Planar layout exists only on multi-GPU EP loads (gpu_forward.rs:12833) and there the default takes the embedded PM twin (nodz); hipcc compile needs HIPFIRE_QWEN4_MOE_DEAD_STORES=1 (dispatch.rs:3226), or the moe_gu_c8_pm_oracle example; rdna-compute/src/gemm.rs:51576
+module	gemm_mq4g256v2_residual_wmma_gfx11_bt_lloyd	developer-opt-in	Non-default Lloyd (qt52) weights, N<64 BT route (HIPFIRE_LLOYD_F16_GFX11); rdna-compute/src/gemm.rs:42161
 module	gemm_mq4v2_packed_gfx1100	developer-opt-in	Non-default developer override: HIPFIRE_GFX1100_PACKED_MQ4_PREFILL; rdna-compute/src/packed_mq4.rs:4
 module	gemm_mq5g256v2_residual_wmma	codec-outside-core-rungs	Non-slab MQ5G256V2 layout absent from core XTS artifact rungs; rdna-compute/src/gemm.rs:41418-42059
 module	gemm_mq6g256v2_mmq_i8_gfx11	developer-opt-in	gfx1151 opt-in only, measured slower: HIPFIRE_MQ6_I8=1 (exact-INT8 MQ6 prefill, 128-token build); rdna-compute/src/gemm_mq6_i8.rs:64-94
@@ -544,8 +539,8 @@ module	gemm_mq6g256v2_wmma_fp8_split_bf16_gfx1201	developer-opt-in	Non-default d
 module	gemm_mq6g256v2_wmma_fp8_split_db_gfx1201	developer-opt-in	Non-default developer override: HIPFIRE_GFX12_MQ6_FP8_DB=1 (not yet admitted by default dispatch); rdna-compute/src/gemm_mq6_fp8.rs:253
 module	gemm_mq6g256v2_wmma_fp8_split_gfx1201	developer-opt-in	Non-default developer override: HIPFIRE_GFX12_MQ6_FP8 (not yet admitted by default dispatch); rdna-compute/src/gemm_mq6_fp8.rs:253
 module	gemm_mq6sym_i8_gfx1201	codec-outside-core-rungs	Symmetric MQ6G256V2 trunk only (the qwen3.8:flash-next-mq4-xts-symtrunk rung): the A8 trunk route needs every qt47 tensor to pass qwen4_mq6_sym_check, which the default qwen3.8:flash-next asymmetric trunk fails; hipfire-arch-qwen4/src/trunk_a8.rs:129
-module	gemm_mq8g256_mmq_i8_gfx11	codec-outside-core-rungs	MQ8G256 prefill GEMM (gfx1100/gfx1151 i8-MMQ); run by the Raon attention-class MQ8G256 projections (hipfire-arch-raon/src/projection.rs), an arch outside the admitted core artifact rungs; rdna-compute/src/gemm_mq8g256.rs:633
-module	gemm_mq8g256_mmq_i8_gfx12	codec-outside-core-rungs	MQ8G256 prefill GEMM (gfx1200/gfx1201 i8 WMMA); run by the Raon attention-class MQ8G256 projections (hipfire-arch-raon/src/projection.rs), an arch outside the admitted core artifact rungs; rdna-compute/src/gemm_mq8g256.rs:633
+module	gemm_mq8g256_mmq_i8_gfx11	codec-outside-core-rungs	MQ8G256 prefill GEMM (gfx1100/gfx1151 i8-MMQ); run by the Raon attention-class MQ8G256 projections (hipfire-dispatch/src/pipeline/boundary_project.rs), an arch outside the admitted core artifact rungs; rdna-compute/src/gemm_mq8g256.rs:633
+module	gemm_mq8g256_mmq_i8_gfx12	codec-outside-core-rungs	MQ8G256 prefill GEMM (gfx1200/gfx1201 i8 WMMA); run by the Raon attention-class MQ8G256 projections (hipfire-dispatch/src/pipeline/boundary_project.rs), an arch outside the admitted core artifact rungs; rdna-compute/src/gemm_mq8g256.rs:633
 module	gemm_q8_0_batched_wide_exact	non-core-family	Non-core family route: Gemma; hipfire-dispatch/src/pipeline/sandwich.rs:1405
 module	gemm_q8_0_moe_grouped_top10	no-caller	No production caller; only definitions, tests/examples or an unreachable launcher branch remain; moe.rs:2742-2754
 module	gemm_qkv_hfp4g32_wmma	codec-outside-core-rungs	HFP4G32/MFP4G32 route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:12396
@@ -560,8 +555,6 @@ module	gemm_qkv_hfq3g256_mmq_x32	non-target-arch	Only non-target gfx906/gfx942/g
 module	gemm_qkv_hfq4g256_dot2	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:6367
 module	gemm_qkv_hfq4g256_fp16	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:6372
 module	gemm_qkv_hfq4g256_fp16_wave64	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:6316
-module	gemm_qkv_hfq4g256_mmq_x16	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:9060
-module	gemm_qkv_hfq4g256_mmq_x32	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:9064
 module	gemm_qkv_hfq4g256_wave64_dp4a	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:6312
 module	gemm_qkv_hfq4g256_wmma_gfx12_mq2v2	codec-outside-core-rungs	MQ2G256V2/MQ2V2 route absent from admitted core artifact rungs; docs/QUANTIZATION.md:68
 module	gemm_qkv_hfq4g256_wmma_gfx12_mq5v2	codec-outside-core-rungs	Non-slab MQ5G256V2 layout absent from core XTS artifact rungs; rdna-compute/src/gemm.rs:41418-42059
@@ -594,6 +587,7 @@ module	gemm_qkv_mq4g256v2_wmma_fp8_v2_b64x256_gfx1201	config-opt-in	Non-default 
 module	gemm_qkv_mq4g256v2_wmma_fp8_v2_b64x256_gfx1201_symfold	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_qkv_mq4g256v2_wmma_fp8_v2_gfx1201	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_qkv_mq4g256v2_wmma_fp8_v2_gfx1201_symfold	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
+module	gemm_qkv_mq4g256v2_wmma_gfx11_bt_lloyd	developer-opt-in	Non-default Lloyd (qt52) weights, N<64 BT route (HIPFIRE_LLOYD_F16_GFX11); rdna-compute/src/gemm.rs:38031
 module	gemm_qkv_mq5g256v2_wmma	codec-outside-core-rungs	Non-slab MQ5G256V2 layout absent from core XTS artifact rungs; rdna-compute/src/gemm.rs:41418-42059
 module	gemm_qkvza_hfp4g32_wmma	codec-outside-core-rungs	HFP4G32/MFP4G32 route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:9787
 module	gemm_qkvza_hfp4g32_wmma_gfx12	codec-outside-core-rungs	HFP4G32/MFP4G32 route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:9782
@@ -640,6 +634,7 @@ module	gemm_qkvza_mq4g256v2_wmma_fp8_v2_b64x256_gfx1201	config-opt-in	Non-defaul
 module	gemm_qkvza_mq4g256v2_wmma_fp8_v2_b64x256_gfx1201_symfold	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_qkvza_mq4g256v2_wmma_fp8_v2_gfx1201	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
 module	gemm_qkvza_mq4g256v2_wmma_fp8_v2_gfx1201_symfold	config-opt-in	Non-default configuration: kernel.iu; rdna-compute/src/gemm.rs:11817
+module	gemm_qkvza_mq4g256v2_wmma_gfx11_bt_lloyd	developer-opt-in	Non-default Lloyd (qt52) weights, N<64 BT route (HIPFIRE_LLOYD_F16_GFX11); rdna-compute/src/gemm.rs:37270
 module	gemm_qkvza_mq5g256v2_wmma	codec-outside-core-rungs	Non-slab MQ5G256V2 layout absent from core XTS artifact rungs; rdna-compute/src/gemm.rs:41418-42059
 module	gemm_tq2g128_prefill	codec-outside-core-rungs	TQ2G128 route absent from admitted core artifact rungs; rdna-compute/src/gemv.rs:9815
 module	gemm_tq2g128_wmma	codec-outside-core-rungs	TQ2G128/BQ1G128 route absent from admitted core artifact rungs; rdna-compute/src/gemm.rs:31937
@@ -728,7 +723,6 @@ module	gemv_hfq4g256_multirow_gfx1151_k2048_mq4v2	developer-opt-in	Non-default d
 module	gemv_hfq4g256_multirow_rdna3	developer-opt-in	Non-default developer override: HIPFIRE_GEMV_ROWS; rdna-compute/src/arch_caps.rs:166-172
 module	gemv_hfq4g256_multirow_rdna3_mq3v2	developer-opt-in	Non-default developer override: HIPFIRE_GEMV_ROWS; rdna-compute/src/arch_caps.rs:166-172
 module	gemv_hfq4g256_multirow_rdna3_mq4v2	developer-opt-in	Non-default developer override: HIPFIRE_GEMV_ROWS; rdna-compute/src/arch_caps.rs:166-172
-module	gemv_hfq4g256_rdna2v1	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/kernels.rs:6946-6962
 module	gemv_hfq4g256_rdna2v2	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/kernels.rs:6946-6962
 module	gemv_hfq4g256_rdna2v3	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/kernels.rs:6946-6962
 module	gemv_hfq4g256_rdna2v4	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/kernels.rs:6946-6962
@@ -885,9 +879,9 @@ module	gemv_mq4g256_lloyd_residual	codec-outside-core-rungs	Dense MQ4G256Lloyd/M
 module	gemv_mq4g256_lloyd_residual_rdna3	codec-outside-core-rungs	Dense MQ4G256Lloyd/MQ4 route absent from admitted core artifact rungs; rdna-compute/src/gemv.rs:1760
 module	gemv_mq4g256_moe_gate_up_k8_indexed_k2816	non-core-family	Non-core family route: Gemma; sandwich.rs:5-17
 module	gemv_mq4g256v2_lloyd	codec-outside-core-rungs	MQ4G256V2Lloyd/MQ4Lloyd route absent from admitted core artifact rungs; docs/QUANTIZATION.md:69
-module	gemv_mq4g256v2_moe_gate_up_k8_indexed_batched	config-opt-in	Requires speculation.mtp=on / --spec mtp; qwen35 auto stays AR; hipfire-dispatch/src/pipeline/mod.rs:5499
 module	gemv_mq4g256v2_multirow_r2_lanes_mq4v2	config-opt-in	Non-default configuration: serve.vmm_batch; hipfire-arch-qwen35/src/forward_slots/vmm/dflash.rs:793
 module	gemv_mq4g256v2_residual_lloyd	codec-outside-core-rungs	MQ4G256V2Lloyd/MQ4Lloyd route absent from admitted core artifact rungs; rdna-compute/src/gemv.rs:12088
+module	gemv_mq4g256v2_residual_lloyd_dualrow	developer-opt-in	Non-default Lloyd (qt52) weights, exact-gfx1100 dual-row decode (other arches keep the single-row twin); rdna-compute/src/gemv.rs:13749
 module	gemv_mq4g256v2_xbatch	config-opt-in	Non-default configuration: serve.multi_slot=true; rdna-compute/src/gemm.rs:39872-39881
 module	gemv_mq4g256v2_xbatch_residual	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemm.rs:39825-39829
 module	gemv_mq6g256v2_moe_gate_up_k8_indexed_batched	config-opt-in	Requires speculation.mtp=on / --spec mtp; qwen35 auto stays AR; hipfire-dispatch/src/pipeline/mod.rs:5532
@@ -933,7 +927,7 @@ module	hc_sinkhorn_4x4	non-core-family	Non-core family route: DeepSeek4; rdna-co
 module	hc_sinkhorn_4x4_batched	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:21011
 module	hc_split_finalize_batched	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:21052
 module	hfq4g256_dequantize_to_f16	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/dispatch.rs:5031-5047
-module	indexed_attention_gathered_wmma_gfx1201	developer-opt-in	Non-default developer override: HIPFIRE_QWEN4_QSA_PM; rdna-compute/src/tensor_ops.rs:9878
+module	indexed_attention_gathered_wmma_gfx1201	non-core-family	Non-core family route: Qwen4 gathered QSA attention, reached only when qsa_gathered_pm_fits rejects the shape; rdna-compute/src/tensor_ops.rs:12263
 module	indexed_attention_select_exact	developer-opt-in	Non-default developer override: HIPFIRE_QWEN4_QSA_SELECT_EXACT; rdna-compute/src/tensor_ops.rs:91-98
 module	indexer_relu_score_batched	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:21287
 module	indexer_relu_score_batched_f16	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:19597
@@ -956,6 +950,37 @@ module	indexer_top_k_buf_parallel	non-core-family	Non-core family route: DeepSee
 module	indexer_top_k_buf_parallel_gfx942_bounded	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/cdna/gfx942.rs:95-110
 module	indexer_top_k_buf_unrolled	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:21996
 module	indexer_topk_twostage	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:22083
+module	inkling2_attention_fa2	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 decode attention; rdna-compute/src/inkling2_attention.rs:347
+module	inkling2_attention_fa2_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 decode attention; rdna-compute/src/inkling2_attention.rs:627
+module	inkling2_attention_fa2_relb_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 one-row decode attention with the relative bias folded in; rdna-compute/src/inkling2_attention.rs:631
+module	inkling2_attention_fa2_relb	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 one-row decode attention with the relative bias folded in; rdna-compute/src/inkling2_attention.rs:452
+module	inkling2_attention_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill attention; rdna-compute/src/inkling2_attention_prefill.rs:362
+module	inkling2_attention_prefill_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 blocked prefill attention; rdna-compute/src/inkling2_attention_prefill.rs:533
+module	inkling2_attention_prefill_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill attention over a Q8_0 KV cache; rdna-compute/src/inkling2_attention_prefill.rs:638
+module	inkling2_attention_prefill_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 blocked prefill attention over a Q8_0 KV cache; rdna-compute/src/inkling2_attention_prefill.rs:638
+module	inkling2_attention_fa2_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 decode attention over a Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:811
+module	inkling2_attention_fa2_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 decode attention over a Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:811
+module	inkling2_attention_fa2_relb_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 one-row decode attention with the relative bias folded in, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:815
+module	inkling2_attention_fa2_relb_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 one-row decode attention with the relative bias folded in, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:815
+module	inkling2_attention_fa2_pos_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 device-position singleton decode attention, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:1055
+module	inkling2_window_attn8_gfx1201	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 batched verify-window attention (explicit --spec only); rdna-compute/src/inkling2_attention_window.rs:245
+module	inkling2_window_attn8_gfx1201_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 batched verify-window attention over a Q8_0 KV cache (explicit --spec only); rdna-compute/src/inkling2_attention_window.rs:245
+module	inkling2_window_attn8_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 batched verify-window attention (explicit --spec only); rdna-compute/src/inkling2_attention_window.rs:245
+module	inkling2_window_attn8_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 batched verify-window attention over a Q8_0 KV cache (explicit --spec only); rdna-compute/src/inkling2_attention_window.rs:245
+module	inkling2_window_journal	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), verify-window Raw8 journal gather / KV undo / argmax (explicit --spec only); hipfire-arch-inkling2/src/spec_target/verify_window/kernels.rs:139
+module	gemv_mq4g256v2_rows_x4_window_gfx1201	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 hipcc few-row MQ4G256V2 verify-window dense GEMV (explicit window-tape route only; no default route selects it); rdna-compute/src/window_rows.rs:113
+module	inkling2_clip	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_clip.rs:274
+module	inkling2_control_blend	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:421
+module	inkling2_fuse_post_window	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 verify-window attention epilogue with device row positions (explicit --spec only); rdna-compute/src/inkling2_fuse_post.rs:719
+module	inkling2_fuse_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked-prefill dense producers quantizing into the A8 sidecar; rdna-compute/src/inkling2_fuse_q8.rs:534
+module	inkling2_gemv_h16w	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), eager controller GEMV over the compact F16 backing; rdna-compute/src/inkling2_control.rs:512
+module	inkling2_gpu_forward	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); hipfire-arch-inkling2/src/gpu_forward.rs:170
+module	inkling2_gpu_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), blocked prefill row kernels; hipfire-arch-inkling2/src/gpu_prefill.rs:437
+module	inkling2_hilo_gemm	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx12 blocked prefill hi/lo-F16 F32 projections; rdna-compute/src/inkling2_hilo.rs:369
+module	inkling2_mix_query	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_mix.rs:341
+module	inkling2_rel_bias	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_rel_bias.rs:285
+module	inkling2_rmsnorm_nogamma	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:375
+module	inkling2_window	non-core-family	Non-core family route: Inkling-2-Mini (arch 24) batched verify window KV commit (explicit --spec route only); hipfire-arch-inkling2/src/gpu_prefill/window.rs:126
 module	kv_cache_write	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:16667
 module	kv_cache_write_asym_k_fwht2	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:15086
 module	kv_cache_write_asym_k_fwht2_batched	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:13269
@@ -983,7 +1008,6 @@ module	kv_cache_write_hfq8	non-core-family	Non-core family route: Qwen2/Llama; r
 module	kv_cache_write_int8c_f16	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:1722
 module	kv_cache_write_q4	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:16566
 module	kv_cache_write_q8_0_batched_vmm	config-opt-in	Non-default configuration: attention.rs / serve.vmm_batch; rdna-compute/src/attention.rs:4172
-module	kv_cache_write_q8_0_ring	non-core-family	Non-core family route: Muse Glimmer, Qwen2/Llama, LFM2; rdna-compute/src/attention.rs:2819
 module	kv_transcode_k_fwht4_to_fwht2	config-opt-in	Non-default configuration: attention.rs / memory.kv_adaptive; rdna-compute/src/attention.rs:12378
 module	kv_transcode_k_fwht4_to_fwht3	config-opt-in	Non-default configuration: attention.rs / memory.kv_adaptive; rdna-compute/src/attention.rs:12421
 module	kv_transcode_v_lloyd_down	config-opt-in	Non-default configuration: attention.rs / memory.kv_adaptive; rdna-compute/src/attention.rs:12333
@@ -1000,9 +1024,10 @@ module	latent_attention_serial	non-core-family	DeepSeek4/Raon MLA serial attenti
 module	latent_attention_split	non-core-family	DeepSeek4/Raon MLA split-KV and RMS rows via latent-attention pipeline; hipfire-dispatch/src/pipeline/latent_attention.rs:349
 module	layernorm_f32	config-opt-in	Non-default configuration: vision.mode / vision.rs; qwen35_vl.rs:1329
 module	layernorm_modulate	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-diffusion/src/flux_gpu.rs:1971
-module	logit_softcap_f32	non-core-family	Non-core family route: Muse Glimmer, Gemma, LFM2; forward.rs:507-3897
+module	lloyd_fit	developer-opt-in	Offline quantizer only, never an inference load: hipfire-quantize JITs its own kernels/lloyd_fit.hip (MQ4V2-Lloyd free fit + polish) solely under the non-default developer override HIPFIRE_QUANT_GPU=1; hipfire-quantize/src/lloyd_gpu.rs:94-97
 module	max_prob	developer-opt-in	Only forward_early_exit (llama.rs) calls max_prob, and its only callers are the bench_early_exit/sweep_exit examples; hipfire-runtime/src/llama.rs:4914
 module	modulate_f32	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-diffusion/src/flux_gpu.rs:3114
+module	moe_down_add_rank_ordered	non-core-family	Non-core family route: DeepSeek4 hash-layer decode (rank-ordered down); rdna-compute/src/moe.rs:184-188
 module	moe_down_combine_k8_batched_vec4	developer-opt-in	Non-default developer override: HIPFIRE_MOE_DOWN_COMBINE_VEC4; rdna-compute/src/moe.rs:76-80
 module	moe_down_unscatter_k8	config-opt-in	Requires tp>1 / --tp; default single-device load uses tp=1; hipfire-dispatch/src/pipeline/mod.rs:5961-5969
 module	moe_gate_up_unscatter_top10	no-caller	No production caller; only definitions, tests/examples or an unreachable launcher branch remain; rdna-compute/src/moe.rs:2382-2404
@@ -1011,6 +1036,9 @@ module	moe_grouped_qt44_a8_sym_gfx12	non-core-family	Only Raon grouped MoE build
 module	moe_grouped_qt44_a8_sym_xlds_gfx12	non-core-family	Only Raon grouped MoE builds act_tiers for the grouped symmetric qt44 cores (hipfire-arch-raon/src/moe.rs:525-530); Flash-Next, A3B and dense never set GroupedMoeRouted, so non-core Raon only; rdna-compute/src/moe_grouped_qt44_iu4.rs:386
 module	moe_grouped_qt44_fp8_sym_gfx12	non-core-family	Only Raon grouped MoE builds act_tiers for the grouped symmetric qt44 cores (hipfire-arch-raon/src/moe.rs:525-530); Flash-Next, A3B and dense never set GroupedMoeRouted, so non-core Raon only; rdna-compute/src/moe_grouped_qt44_iu4.rs:386
 module	moe_grouped_qt44_iu4_sym_gfx12	non-core-family	Only Raon grouped MoE builds act_tiers for the grouped symmetric qt44 cores (hipfire-arch-raon/src/moe.rs:525-530); Flash-Next, A3B and dense never set GroupedMoeRouted, so non-core Raon only; rdna-compute/src/moe_grouped_qt44_iu4.rs:386
+module	moe_grouped_qt49_a8_sym_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24) 3-bit-GU artifact (native qt49 routed gate/up, `hipfire_inkling2_qt49_units`), gfx1100/gfx1151 grouped W3A8 gate/up GEMM (the stock Halo body; the one-row decode twin is the registered `moe_grouped_qt49_a8_sym_m1`); hipfire-dispatch/src/pipeline/moe_program.rs:8353, rdna-compute/src/moe_grouped_qt49_a8.rs:243
+module	moe_grouped_qt49_a8_sym_gfx12	non-core-family	Non-core family route: Inkling-2-Mini (arch 24) 3-bit-GU artifact (native qt49 routed gate/up, `hipfire_inkling2_qt49_units`), gfx1201 grouped W3A8 gate/up GEMM (prefill and the non-bound decode shapes; the one-row decode twin is the registered `moe_grouped_qt49_a8_sym_m1`); hipfire-dispatch/src/pipeline/moe_program.rs:8353, rdna-compute/src/moe_grouped_qt49_a8.rs:243
+module	moe_grouped_qt49_a8_sym_xlds_gfx12	non-core-family	Non-core family route: Inkling-2-Mini (arch 24) 3-bit-GU artifact (native qt49 routed gate/up, `hipfire_inkling2_qt49_units`), gfx1201 grouped W3A8 gate/up GEMM, X-in-LDS twin of moe_grouped_qt44_a8_sym_xlds_gfx12 taken under the qt44 xlds admission (m_total >= MOE_A8_XLDS_MIN_ROWS, prefill); hipfire-dispatch/src/pipeline/moe_program.rs:8353, rdna-compute/src/moe_grouped_qt49_a8.rs:243
 module	moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate_gfx1100	developer-opt-in	Non-default developer override: HIPFIRE_MOE_ROUTER_SHARED_FUSE; hipfire-dispatch/src/pipeline/moe_program.rs:2677-2690
 module	moe_softmax_topk_k8	non-core-family	Non-core family route: Gemma; hipfire-dispatch/src/pipeline/sandwich.rs:1269
 module	moe_softmax_topk_k8_batched	non-core-family	Non-core family route: Gemma; hipfire-dispatch/src/pipeline/sandwich.rs:1164
@@ -1018,7 +1046,7 @@ module	moe_unscatter_silu_clamp_k8	non-core-family	Non-core family route: DeepSe
 module	mq8_rotate_quantize_x_batched	codec-outside-core-rungs	MQ8G256 batched FWHT256 activation producer shared by the prefill GEMM and the n>=3 row-exact verify GEMV; run by the Raon attention-class MQ8G256 projections, an arch outside the admitted core artifact rungs; rdna-compute/src/gemm_mq8g256.rs:475
 module	mq_rotate_x_dual_fp8_gfx12	codec-outside-core-rungs	MFP4/HFP4 route absent from admitted core artifact rungs; gemv.rs:7715-7717
 module	mq_rotate_x_gfx942	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemv.rs:6058-6063
-module	mq_rotate_x_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	mq_rotate_x_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	mq_rotate_x_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	mq8_rotate_quantize_x	codec-outside-core-rungs	MQ8G256 route absent from admitted core artifact rungs; hipfire-dispatch/src/pipeline/steps.rs:1638
 module	mq_rotate_x_i8_gfx11	developer-opt-in	gfx1151 opt-in only, measured slower: HIPFIRE_MQ6_I8=1 (one-pass rotate + A8 producer of the exact-INT8 MQ6 prefill); rdna-compute/src/gemv.rs:6666
@@ -1035,7 +1063,7 @@ module	qwen4_g942_gdn_verify	non-target-arch	Only non-target gfx942 reaches this
 module	qwen4_g942_gdn_lanes_verify	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 GDN Core of a whole lane group: capture-input copy + convolution + gate parameters, recurrence, gated norm; resolved by arch); rdna-compute/src/cdna/gfx942_gdn_lanes_verify.rs:55
 module	qwen4_g942_gemv_mq2g256v2_xbatch	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 x-batched MQ2G256V2 ranking GEMV of the MTP draft head, resolved by arch); rdna-compute/src/cdna/gfx942_mq2_xbatch.rs:78
 module	qwen4_g942_qsa_row_attention	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 single-row parallel QSA attention of the MTP draft head and AR rows, F32 and E4M3 FNUZ K/V, resolved by arch); rdna-compute/src/cdna/gfx942.rs:474
-module	qwen4_g942_glue_elem	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 C1 elementwise fold, HIPFIRE_QWEN4_G942_FOLD_ELEM, default on); rdna-compute/src/cdna/gfx942.rs:182
+module	qwen4_g942_glue_elem	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 C1 elementwise fold); rdna-compute/src/cdna/gfx942.rs:182
 module	qwen4_g942_glue_moe	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 C1 MoE glue fold, HIPFIRE_QWEN4_G942_FOLD_MOE, default on); rdna-compute/src/cdna/gfx942.rs:131
 module	qwen4_g942_moe_wide	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 wide-lane stock-FP8 MoE glue of >= 8-row calls: wave64 router, mask-and-popcount grouping, slot-major unscatter, batched-gather combine, resolved by arch and row count); rdna-compute/src/cdna/gfx942.rs:230
 module	qwen4_g942_moe_gemm	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 wide-lane FP8 grouped MoE GEMM, LDS strip transpose, byte-identical to gemm_fp8b128_moe_grouped_bf16mfma, resolved by arch and tile count); rdna-compute/src/cdna/gfx942.rs:283
@@ -1044,8 +1072,6 @@ module	qwen4_g942_hc_gates	non-target-arch	Only non-target gfx942 reaches this p
 module	qwen4_g942_rows16_grid	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 row-grid launch of the few-row BF16 MFMA GEMM for the HC read down projection at 17..=256 rows, resolved by arch); rdna-compute/src/cdna/gfx942.rs:2541
 module	qwen4_gdn_lanes_step_f32_gfx942	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 batched F32 GDN lanes core, resolved by arch); rdna-compute/src/cdna/gfx942.rs:1572
 module	qwen4_moe_down_a8_gfx1201	developer-opt-in	Non-default developer override: HIPFIRE_QWEN4_MOE_DOWN_A8; rdna-compute/src/qwen4_moe_down_a8.rs:343
-module	qwen4_moe_ep_a8_gfx12	developer-opt-in	Developer overrides HIPFIRE_QWEN4_MOE_EP_A8 (EP prefill) and HIPFIRE_QWEN4_MOE_GU_A8 (default-on kill switch, EP2 9..=64-row verify), like qwen4_moe_down_a8_gfx1201; rdna-compute/src/qwen4_moe_ep_a8.rs:525
-module	qwen4_moe_rotate128_i8_gfx12	developer-opt-in	Developer overrides HIPFIRE_QWEN4_MOE_EP_A8 (EP prefill) and HIPFIRE_QWEN4_MOE_GU_A8 (default-on kill switch, EP2 9..=64-row verify); rdna-compute/src/qwen4_moe_ep_a8.rs:358
 module	qwen4_qsa_lanes_f32_gfx942	non-target-arch	Only non-target gfx942 reaches this path (exact gfx942 batched QSA lanes core, resolved by arch); rdna-compute/src/cdna/gfx942_qsa_lanes.rs:289
 module	railgun_copy	developer-opt-in	Registered only in kernel_registry::railgun_entries (kernel_registry.rs:6809-6830), not entries(); loaded by railgun_transport_digests, reached only with HIPFIRE_DFLASH_RAILGUN_WINDOW=1 (default off, hipfire-arch-qwen35/src/dflash_railgun.rs:56-61; builder dflash_railgun_builder.rs:962) or Raon railgun_decode.rs:1877; rdna-compute/src/railgun_window.rs:501
 module	railgun_fill	developer-opt-in	Registered only in kernel_registry::railgun_entries (kernel_registry.rs:6809-6830), not entries(); loaded by railgun_transport_digests, reached only with HIPFIRE_DFLASH_RAILGUN_WINDOW=1 (default off, hipfire-arch-qwen35/src/dflash_railgun.rs:56-61; builder dflash_railgun_builder.rs:962) or Raon railgun_decode.rs:1877; rdna-compute/src/railgun_window.rs:507
@@ -1056,7 +1082,6 @@ module	rmsnorm_f32_staged_buf	non-core-family	Non-core family route: DeepSeek4; 
 module	rmsnorm_reduce_gfx1100	config-opt-in	Non-default configuration: kernel.rdna; rdna-compute/src/gemv.rs:2767-2769
 module	rmsnorm_reduce_gfx942	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemv.rs:3288-3305
 module	rmsnorm_residual_add	non-core-family	Non-core family route: Muse Glimmer, Gemma, LFM2; hipfire-arch-muse-glimmer/src/forward.rs:871
-module	rope_2d_flux_f32	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-diffusion/src/flux_gpu.rs:3067
 module	rope_2d_flux_f32_fast	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-diffusion/src/flux_gpu.rs:3067
 module	rope_2d_halfsplit	non-core-family	Non-core family route: EmbeddingGemma, dots.ocr; forward.rs:344
 module	rope_mrope_halfsplit_batched_f32	config-opt-in	Non-default configuration: serve.multi_slot / vision.mode; hipfire-arch-qwen35/src/forward_slots.rs:2891
@@ -1072,19 +1097,22 @@ module	rope_tail_yarn_interleaved_at_slot_buf	non-core-family	Non-core family ro
 module	rope_tail_yarn_interleaved_batched	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:22566
 module	rope_tail_yarn_interleaved_staged_buf_f32	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:19442
 module	rope_tail_yarn_interleaved_wide	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:22422
+module	rope_zero_tail	non-core-family	Non-core family route: LFM3 (arch 26); rdna-compute/src/norm.rs:1693
 module	rotate_with_rms_gfx1100	config-opt-in	Non-default configuration: kernel.rdna; rdna-compute/src/gemv.rs:2767-2769
 module	rotate_with_rms_gfx942	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/gemv.rs:3304
-module	rotate_x_mq_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	rotate_x_mq_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	rotate_x_mq_awq_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	rotate_x_mq_awq_topk	non-core-family	Non-core family route: Inkling-2-Mini (arch 24) qt44-padded-awq-v1 per-expert gate_up producer; rdna-compute/src/gemv.rs:8150
 module	round_h_bf16_quality_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_EMU_BF16_H; rdna-compute/src/gemv.rs:4453-4460
+module	sigmoid_head_gate_mul	non-core-family	Non-core family route: LFM3, LFM3-Omni (arch 26); rdna-compute/src/norm.rs:3332
 module	sigmoid_mul_rotate_x_mq_awq_i8_gfx11	config-opt-in	Non-default configuration: kernel.gfx; rdna-compute/src/gemv.rs:7171
 module	sigmoid_mul_rotate_x_mq_awq_i8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_A8_PREFILL; rdna-compute/src/gemv.rs:7166
-module	sigmoid_mul_rotate_x_mq_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	sigmoid_mul_rotate_x_mq_awq_mq4v2_fp8_gil_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	sigmoid_mul_rotate_x_mq_awq_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	sigmoid_mul_rotate_x_mq_awq_mq4v2_fp8_gil_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	sigmoid_mul_rotate_x_mq_awq_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	sigmoid_mul_rotate_x_mq_awq_mq4v2_fp8_inreg_gil_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	sigmoid_mul_rotate_x_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
-module	sigmoid_mul_rotate_x_mq4v2_fp8_gil_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL / HIPFIRE_FP8_PROD_INREG; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	sigmoid_mul_rotate_x_mq4v2_fp8_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
+module	sigmoid_mul_rotate_x_mq4v2_fp8_gil_gfx12	developer-opt-in	Non-default developer override: HIPFIRE_IU4_PREFILL; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	sigmoid_mul_rotate_x_mq4v2_fp8_inreg_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	sigmoid_mul_rotate_x_mq4v2_fp8_inreg_gil_gfx12	config-opt-in	Non-default configuration: kernel.iu / kernel.gfx; hipfire-arch-qwen35/src/qwen35/prefill.rs:7596-7640
 module	silu	developer-opt-in	Requires qwen4-dev-profiles feature and hipfire_profile marker; pipeline/layer_ops.rs:4317
@@ -1125,6 +1153,7 @@ module	vae_im2col	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-
 module	vae_layout	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-diffusion/src/vae_gpu.rs:1103
 module	vae_upsample2x	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-diffusion/src/vae_gpu.rs:1320
 module	vit_attention_f32	config-opt-in	Non-default configuration: attention.rs / vision.rs; rdna-compute/src/attention.rs:16766
+module	vit_attention_gqa_f32	non-core-family	Non-core family route: LFM3-VL, LFM3-Omni (arch 26); rdna-compute/src/attention.rs:16392
 module	vit_attention_qtiled_f32	config-opt-in	Non-default configuration: attention.rs / vision.mode; rdna-compute/src/attention.rs:16945
 module	vit_attention_wmma_f16	non-core-family	Vision tower self-attention (Qwen-VL ViT, non-core vision tower) selected by select_vit_attn (default WMMA when head_dim<=80); hipfire-arch-qwen35-vl/src/qwen35_vl.rs:3146
 module	vit_attention_wmma_f16_gfx12	non-core-family	Vision tower self-attention (Qwen-VL ViT, non-core vision tower) selected by select_vit_attn (default WMMA when head_dim<=80); hipfire-arch-qwen35-vl/src/qwen35_vl.rs:3146
@@ -1143,14 +1172,16 @@ dynamic	crates/rdna-compute/src/attention.rs::attention_flash_decode_gqa_tile	dy
 dynamic	crates/rdna-compute/src/attention.rs::attention_native_kv_batched_impl	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:4766
 dynamic	crates/rdna-compute/src/attention.rs::attention_native_kv_impl	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:15763
 dynamic	crates/rdna-compute/src/attention.rs::attention_q8_0_flash_prefill_slots	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; attention.rs:5375
-dynamic	crates/rdna-compute/src/attention.rs::attention_q8_0_flash_prefill_wmma_slots	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; attention.rs:5865-5892
+dynamic	crates/rdna-compute/src/attention.rs::attention_q8_0_flash_prefill_wmma_slots_impl	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; attention.rs:6418
 dynamic	crates/rdna-compute/src/attention.rs::attention_q8_0_flash_prefill_wmma_swa	non-core-family	Non-core family route: Muse Glimmer; attention.rs:9014-9040
 dynamic	crates/rdna-compute/src/attention.rs::ensure_fwht_kv_kernel	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:12288
 dynamic	crates/rdna-compute/src/attention.rs::ensure_fwht_kv_slot_kernel	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:12262
 dynamic	crates/rdna-compute/src/attention.rs::ensure_kv_slot_kernel	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:2280
+dynamic	crates/rdna-compute/src/attention.rs::ensure_kv_vmm_paged_kernel	dynamic-enumerated	Forwards the finite `kv_slot_desc_vmm_paged_symbol` variants; the VMM-paged callers are checked separately; rdna-compute/src/attention.rs:2490
 dynamic	crates/rdna-compute/src/attention.rs::ensure_vmm_rows_module	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:5064
 dynamic	crates/rdna-compute/src/attention.rs::ensure_vmm_rows_module_from	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:5074
 dynamic	crates/rdna-compute/src/attention.rs::launch_asym_flash_batched	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:12775
+dynamic	crates/rdna-compute/src/attention.rs::launch_asym_flash_batched_variant	dynamic-lazy	Forwards the caller's selected scalar tile (the VMM-paged arm asserts the WMMA grid is never taken); rdna-compute/src/attention.rs:13839
 dynamic	crates/rdna-compute/src/attention.rs::launch_asym_k_batched	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:12515
 dynamic	crates/rdna-compute/src/attention.rs::qresident_launch	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:7150
 dynamic	crates/rdna-compute/src/dispatch.rs::begin_route_kernel_load_predicted	dynamic-enumerated	Registry-fed KernelEntry/PlannedKernel modules are enumerated by kernel_registry::entries; no synthesized module keys; dispatch.rs:3943-3952
@@ -1194,7 +1225,6 @@ dynamic	crates/rdna-compute/src/gemm.rs::launch_qkvza_hfq3_mmq_tile	dynamic-lazy
 dynamic	crates/rdna-compute/src/gemm.rs::launch_qkvza_hfq4_mmq_tile	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/gemm.rs:9252
 dynamic	crates/rdna-compute/src/gemm.rs::moe_scatter_stable_top10_with	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/gemm.rs:48943
 dynamic	crates/rdna-compute/src/gemm.rs::qwen4_moe_sym_check	dynamic-enumerated	Beta MoeSymIu4Kernel checker factory returns a finite per-arch descriptor, not a synthesized name; function-pointer invocation is unresolved by the scanner; gemm.rs:49323-49326,50261-50262.
-dynamic	crates/rdna-compute/src/gemm.rs::qwen4_moe_sym_gemm	dynamic-enumerated	Beta MoeSymIu4Kernel hipcc_twin is the finite gfx1151 same-binary control descriptor; scanner cannot resolve the selected optional twin field; gemm.rs:49286-49293,51530-51532.
 dynamic	crates/rdna-compute/src/gemm_vt.rs::launch_gemm_vt	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/gemm_vt.rs:222
 dynamic	crates/rdna-compute/src/gemv.rs::gemm_lowbit_prefill	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/gemv.rs:9878
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_hfq4g256_residual_mq4v2	dynamic-enumerated	Arch/codec/tile-name composition; current default variants are enumerated by kernel_registry::entries; gemv.rs:11609-11619
@@ -1205,6 +1235,7 @@ dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq2g256v2_residual	codec-outside-c
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq3g256v2	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/gemv.rs:12206
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq3g256v2_residual	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/gemv.rs:11746
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq4cg256_residual	codec-outside-core-rungs	MQ4CG256/MQ4C route absent from admitted core artifact rungs; gemv.rs:12886-12899
+dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq4g128v2_moe_ninepath_impl	dynamic-lazy	Forwards a caller module; the two callers pass the literals gemv_mq4g128v2_moe_ninepath_d4 and gemv_mq4g128v2_moe_ninepath_d4_bf16rt (gemv.rs:17974,18011) which are checked statically; rdna-compute/src/gemv.rs:18070
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq4g256v2	dynamic-enumerated	Arch/codec/tile-name composition; current default variants are enumerated by kernel_registry::entries; gemv.rs:11836-11838
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq4g256v2_multirow	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; gemv.rs:12508-12510
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq5g256v2	codec-outside-core-rungs	MQ5G256V2/MQ4 route absent from admitted core artifact rungs; gemv.rs:22618
@@ -1212,6 +1243,9 @@ dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq5g256v2_residual	codec-outside-c
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq6g256v2	dynamic-enumerated	Arch/codec/tile-name composition; current default variants are enumerated by kernel_registry::entries; gemv.rs:22796-22800
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq6g256v2_residual	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/gemv.rs:23109
 dynamic	crates/rdna-compute/src/gemv.rs::launch_bf16_x4_rows_kernel	dynamic-lazy	Forwards a caller module; the two callers pass the literals qwen4_gemv_bf16_xf32 and qwen4_gemv_bf16_xf32_otile (gemv.rs:23813,23852) which are checked statically; rdna-compute/src/gemv.rs:24005
+dynamic	crates/rdna-compute/src/gemv.rs::moe_router_softmax_topk_k8_multirow_impl	dynamic-lazy	Forwards a caller module; the two callers pass the literals moe_topk_renorm_k8_batched and moe_router_softmax_topk_k8_wave_bf16rt (the plain and BF16-recipe wave-per-row router entries), which are checked statically; rdna-compute/src/gemv.rs:16048
+dynamic	crates/rdna-compute/src/gemv.rs::moe_router_softmax_topk_k8_wave64_exact_impl	dynamic-lazy	Forwards a caller module; the two callers pass the literals moe_router_softmax_topk_k8_wave64_exact and moe_router_softmax_topk_k8_wave64_exact_bf16rt, which are checked statically; rdna-compute/src/gemv.rs:14530
+dynamic	crates/rdna-compute/src/gemv.rs::moe_router_softmax_topk_k8_wave64_impl	dynamic-lazy	Forwards a caller module; the two callers pass the literals moe_router_softmax_topk_k8_wave64 and moe_router_softmax_topk_k8_wave64_bf16rt, which are checked statically; rdna-compute/src/gemv.rs:14431
 dynamic	crates/rdna-compute/src/lane_proj.rs::gemv_mq4g256v2_lane_proj_variant	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/lane_proj.rs:198
 dynamic	crates/rdna-compute/src/latent_attention_flash.rs::flash_prefill_impl	dynamic-lazy	Forwards a caller module; its two production callers pass the FLASH_MODULE constant (latent_attention_flash.rs:250,269), the with_source wrapper has no production caller; MLA latent attention is the non-core Raon route; rdna-compute/src/latent_attention_flash.rs:410
 dynamic	crates/rdna-compute/src/latent_attention_flash.rs::latent_attention_flash_prefill_with_source	no-caller	Doc-hidden wrapper that forwards its module parameter; only examples (latent_attention_flash_check.rs, latent_attention_absorb_bench.rs) call it, no production code; rdna-compute/src/latent_attention_flash.rs:290
@@ -1219,7 +1253,10 @@ dynamic	crates/rdna-compute/src/moe.rs::gemm_mq4g128v2_moe_grouped_top10_with	dy
 dynamic	crates/rdna-compute/src/moe_decode_lanes.rs::ensure_moe_lane_twin	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/moe_decode_lanes.rs:207
 dynamic	crates/rdna-compute/src/mq_f16_residual_producers.rs::gemm_residual_f16_one	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/mq_f16_residual_producers.rs:727
 dynamic	crates/rdna-compute/src/norm.rs::silu_mul_launch	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/norm.rs:827
+dynamic	crates/rdna-compute/src/qsa_long_select.rs::launch_score	dynamic-lazy	Forwards a caller module; the production callers pass the registered qsa_long_select_gfx1201 module (qsa_long_select.rs:39 MODULE), checked statically, and the lab tile-variant entry forwards its own; rdna-compute/src/qsa_long_select.rs:113
+dynamic	crates/rdna-compute/src/qsa_long_select.rs::qsa_long_score_group_with	no-caller	Lab entry that compiles a tile variant of the scorer under a synthesized name (qsa_long_select_gfx1201_<tag>); only the oracle harness (tests/qsa_long_select.rs) calls it, no production code; rdna-compute/src/qsa_long_select.rs:203
 dynamic	crates/rdna-compute/src/qwen35_fa_batch.rs::qwen35_fa_prep_batched_gfx11	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/qwen35_fa_batch.rs:155
+dynamic	crates/rdna-compute/src/railgun_window.rs::railgun_corpus_program_modules	dynamic-enumerated	Module names are the kernel_registry::corpus_entries entries a receipt-corpus program's checked node list resolves to (corpus_node_entries); called only before the Inkling-2 owned first-load corpus build; rdna-compute/src/railgun_window.rs:540
 dynamic	crates/rdna-compute/src/rows_batched.rs::ensure_rows_twin	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/rows_batched.rs:237
 dynamic	crates/rdna-compute/src/rows_batched.rs::launch_gdn_rows	dynamic-lazy	Forwards a caller module; the callers pass the GDN_COMPACT3_B2_ROWS and GDN_COMPACT2_B2_ROWS constants (rows_batched.rs:453,491) which are checked statically; rdna-compute/src/rows_batched.rs:388
 dynamic	crates/rdna-compute/src/scratch.rs::bind_predicted_modules	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/scratch.rs:782

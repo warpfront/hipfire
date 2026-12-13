@@ -24,6 +24,7 @@ saddle-core = { path = "../saddle-core" }
 smallvec = "1.15.2"
 
 [dev-dependencies]
+hipfire-dispatch = { path = "../hipfire-dispatch", features = ["test-utils"] }
 libloading.workspace = true
 
 [features]
@@ -109,5 +110,9 @@ required-features = ["lab"]
 
 [[example]]
 name = "ep_deepseek4"
+required-features = ["lab"]
+
+[[example]]
+name = "fn_ds4_mapped_parity"
 required-features = ["lab"]
 

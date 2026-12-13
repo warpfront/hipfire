@@ -12,6 +12,14 @@ pub const QSA_FILTER_SELECT_SRC: &str = include_str!("../../../kernels/src/qsa_f
 /// Exact serial-FMA BF16 pooled-key scoring, portable across gfx11/gfx12.
 pub const QSA_BF16_SCORES_SRC: &str = include_str!("../../../kernels/src/qsa_bf16_scores.hip");
 
+/// Image-only QSA mRoPE; the measured text tensor_ops module stays unchanged.
+pub const QSA_MROPE_SRC: &str = concat!(
+    "#include <hip/hip_runtime.h>\n",
+    include_str!("../../../kernels/src/rope_yarn.h"),
+    include_str!("../../../kernels/src/qsa_mrope_position.h"),
+    include_str!("../../../kernels/src/qsa_mrope.hip")
+);
+
 /// G80 activation producer and exact integer BF16 epilogue (logged PM gaps).
 pub const NPU_TRUNK_SRC: &str = include_str!("../../../kernels/src/npu_trunk.hip");
 /// Certified signed-IU8 WMMA and BF16/F32 scatter, exact gfx1151.
@@ -29,7 +37,7 @@ pub const NPU_TRUNK_ARENA_PM_GFX1151_SHA256: &str =
 /// gfx1151 PM twins of the Flash-Next A-pack fast producers (`npu_trunk_pack_a_bf16_pm` K = 2560 and
 /// `npu_trunk_pack_a_bf16_k5120_pm`, one module): the hipcc bodies of `kernels/src/npu_trunk.hip` sealed by route A
 /// (`scripts/pm-hip-twin.sh`; every `.text` is byte-identical to the incumbent hipcc symbol, `v_ceil_f32` included); incumbent kernargs.
-/// Selected by `Gpu::npu_trunk_pack_a_bf16` (`HIPFIRE_NPU_TRUNK_PACK_A_PM=0` restores hipcc).
+/// Selected by `Gpu::npu_trunk_pack_a_bf16`.
 pub const NPU_TRUNK_PACK_PM_GFX1151: &[u8] =
     include_bytes!("../../../kernels/npu_trunk_pack_pm_gfx1151.hxaco");
 /// Bare lowercase SHA-256 of [`NPU_TRUNK_PACK_PM_GFX1151`], without a newline.
@@ -1109,7 +1117,7 @@ pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_SRC: &str = concat!(
     include_str!("../../../kernels/src/fused_rmsnorm_mq_rotate.hip")
 );
 /// gfx1201 decode twin of `FUSED_RMSNORM_MQ_ROTATE_AWQ_SRC`
-/// (`HIPFIRE_G12_DEC_NORM`, default on): launched with grid K/256 instead of
+/// (exact gfx1201 and gfx1151): launched with grid K/256 instead of
 /// one workgroup. Every workgroup redoes the row's sum of squares (loads
 /// batched, same fma chain) and the unchanged reduction tree, so rms is
 /// bit-identical, then wave 0 rotates only its own 256-group.
@@ -1171,8 +1179,7 @@ pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_I4_FOLD_SRC: &str = concat!(
 /// `HIPFIRE_RMSNORM_P1A_MAX8`, the gfx1201 fp8 SHORT recipe): same elements,
 /// same strictly sequential `fma(v, v, acc)` chain from +0 as the incumbent
 /// loop's contraction, same reduction tree — bit-identical rms and outputs.
-/// gfx1151 runs its own `_b8_gfx1151` twins below; `HIPFIRE_RMSNORM_P1A_BATCHED=0`
-/// keeps the incumbents on both.
+/// gfx1151 runs its own `_b8_gfx1151` twins below.
 pub const FUSED_RMSNORM_MQ_ROTATE_I4_B8_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1217,7 +1224,7 @@ pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_I4_B8_GFX1151_SRC: &str = concat!(
 /// gfx1151 `_fold_b8` twins of the ADD-epilogue fold producers: the `_b8`
 /// batched Phase-1a over x and delta pairs, each element RN(x + delta) after
 /// the drain as in the incumbent loop — bit-identical rms, x write-back and
-/// sidecar. `HIPFIRE_RMSNORM_P1A_BATCHED=0` keeps the incumbents.
+/// sidecar.
 pub const FUSED_RMSNORM_MQ_ROTATE_I4_FOLD_B8_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1241,7 +1248,7 @@ pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_I4_FOLD_B8_SRC: &str = concat!(
 /// emit under distinct entry symbols so gfx1151 HSACO caches and profiler
 /// rows cannot alias the gfx1201 fusion. Same shared quant recipe as the C2
 /// sidecars; old symbols stay untouched. Gated by
-/// `HIPFIRE_GFX12_PRODUCER_QUANT_FUSED`.
+/// exact gfx1201.
 pub const FUSED_RMSNORM_MQ_ROTATE_I4_GFX12_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1263,7 +1270,7 @@ pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_I4_GFX12_SRC: &str = concat!(
     include_str!("../../../kernels/src/fused_rmsnorm_mq_rotate.hip")
 );
 /// gfx1201 `_v2` twins of the slices-2 RMSNorm IU4 producers
-/// (`HIPFIRE_G12_NORM`, default on): the sum-of-squares pass keeps up to 20
+/// (exact gfx1201): the sum-of-squares pass keeps up to 20
 /// row loads in flight per wave instead of one, and the RTN codes use one
 /// reciprocal per lane with an exact near-tie divide fallback. Same launch
 /// geometry and arguments; bit-identical `block_i4_128` and `x_rot`.
@@ -1301,10 +1308,9 @@ pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_I4_GFX12_V2_SLAB_SRC: &str = concat!(
     "#define HIPFIRE_RMSNORM_KERNEL fused_rmsnorm_mq_rotate_awq_i4_gfx12_v2_slab\n",
     include_str!("../../../kernels/src/fused_rmsnorm_mq_rotate.hip")
 );
-/// Reciprocal-plane divide twin of the slab producer (`HIPFIRE_A4_RMS_FDIV`,
-/// default on): one extra `awq_rcp` argument after `awq_scale`, pointing at
-/// the loader's `[R][Rlo]` planes (`gemv::awq_rcp_planes`). Same geometry;
-/// byte-identical slab output.
+/// Reciprocal-plane divide twin of the slab producer: one extra `awq_rcp`
+/// argument after `awq_scale`, pointing at the loader's `[R][Rlo]` planes
+/// (`gemv::awq_rcp_planes`). Same geometry; byte-identical slab output.
 pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_I4_GFX12_V2_SLAB_FDIV_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     "#define HIPFIRE_IU4_RTN_RCP 1\n#define HIPFIRE_IU4_SLAB 1\n",
@@ -1319,7 +1325,7 @@ pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_I4_GFX12_V2_SLAB_FDIV_SRC: &str = concat!(
 /// E4M3 pack under distinct entry symbols so HSACO caches and profiler rows
 /// cannot alias any other fusion. Emits byte-identical
 /// `prepare_mq4v2_fp8_x_f32` (scale_mode=1) outputs on finite rows; the F32
-/// `x_rot` store is always written. Gated by `HIPFIRE_GFX12_FP8_STREAM`.
+/// `x_rot` store is always written. Gated by exact gfx1201.
 pub const FUSED_RMSNORM_MQ_ROTATE_FP8_GFX12_SRC: &str = concat!(
     include_str!("../../../kernels/src/mq4v2_fp8_producer_pack.hip"),
     "#define HIPFIRE_FP8_STREAM 1\n",
@@ -1354,8 +1360,7 @@ pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_FP8_INREG_GFX12_SRC: &str = concat!(
 /// (`HIPFIRE_RMSNORM_P1A_BATCHED` + `HIPFIRE_RMSNORM_P1A_DRAIN` +
 /// `HIPFIRE_RMSNORM_P1A_MAX8`): same elements, same strictly sequential
 /// `fma(v, v, acc)` chain from +0 as the incumbent loop's contraction, same
-/// reduction tree — bit-identical rms. `HIPFIRE_RMSNORM_P1A_BATCHED=0` selects
-/// the `_SEQ` single-outstanding twin below.
+/// reduction tree — bit-identical rms.
 pub const FUSED_RMSNORM_MQ_ROTATE_FP8_INREG_SHORT_GFX12_SRC: &str = concat!(
     include_str!("../../../kernels/src/mq4v2_fp8_producer_pack.hip"),
     "#define HIPFIRE_FP8_STREAM 1\n#define HIPFIRE_FP8_PROD_INREG 1\n#define HIPFIRE_FP8_PROD_SHORT 1\n",
@@ -1367,23 +1372,6 @@ pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_FP8_INREG_SHORT_GFX12_SRC: &str = concat!(
     include_str!("../../../kernels/src/mq4v2_fp8_producer_pack.hip"),
     "#define HIPFIRE_FP8_STREAM 1\n#define HIPFIRE_FP8_PROD_INREG 1\n#define HIPFIRE_FP8_PROD_SHORT 1\n#define HIPFIRE_RMSNORM_AWQ 1\n#define HIPFIRE_RMSNORM_FP8_STRIDED 1\n",
     "#define HIPFIRE_RMSNORM_P1A_BATCHED 1\n#define HIPFIRE_RMSNORM_P1A_DRAIN 1\n#define HIPFIRE_RMSNORM_P1A_MAX8 1\n",
-    "#define HIPFIRE_RMSNORM_KERNEL fused_rmsnorm_mq_rotate_awq_mq4v2_fp8_inreg_short_gfx12\n",
-    include_str!("../../../kernels/src/fused_rmsnorm_mq_rotate.hip")
-);
-/// Single-outstanding phase-1a twins of the SHORT fp8 producers above:
-/// byte-identical source to beta (no `HIPFIRE_RMSNORM_P1A_BATCHED`), kept for
-/// the `HIPFIRE_RMSNORM_P1A_BATCHED=0` opt-out arm. Same entry symbols, so the
-/// same binary runs both arms in separate processes; module names differ so
-/// JIT logs and cache entries stay distinguishable.
-pub const FUSED_RMSNORM_MQ_ROTATE_FP8_INREG_SHORT_SEQ_GFX12_SRC: &str = concat!(
-    include_str!("../../../kernels/src/mq4v2_fp8_producer_pack.hip"),
-    "#define HIPFIRE_FP8_STREAM 1\n#define HIPFIRE_FP8_PROD_INREG 1\n#define HIPFIRE_FP8_PROD_SHORT 1\n",
-    "#define HIPFIRE_RMSNORM_KERNEL fused_rmsnorm_mq_rotate_mq4v2_fp8_inreg_short_gfx12\n",
-    include_str!("../../../kernels/src/fused_rmsnorm_mq_rotate.hip")
-);
-pub const FUSED_RMSNORM_MQ_ROTATE_AWQ_FP8_INREG_SHORT_SEQ_GFX12_SRC: &str = concat!(
-    include_str!("../../../kernels/src/mq4v2_fp8_producer_pack.hip"),
-    "#define HIPFIRE_FP8_STREAM 1\n#define HIPFIRE_FP8_PROD_INREG 1\n#define HIPFIRE_FP8_PROD_SHORT 1\n#define HIPFIRE_RMSNORM_AWQ 1\n#define HIPFIRE_RMSNORM_FP8_STRIDED 1\n",
     "#define HIPFIRE_RMSNORM_KERNEL fused_rmsnorm_mq_rotate_awq_mq4v2_fp8_inreg_short_gfx12\n",
     include_str!("../../../kernels/src/fused_rmsnorm_mq_rotate.hip")
 );
@@ -1411,19 +1399,6 @@ pub const FUSED_SILU_MUL_MQ_ROTATE_AWQ_FP8_INREG_GFX12_SRC: &str = concat!(
     include_str!("../../../kernels/src/mq4v2_fp8_producer_pack.hip"),
     "#define HIPFIRE_FP8_PROD_INREG 1\n#define HIPFIRE_SILU_FP8_AWQ 1\n",
     "#define HIPFIRE_SILU_FP8_KERNEL fused_silu_mul_mq_rotate_awq_mq4v2_fp8_inreg_gfx12\n",
-    include_str!("../../../kernels/src/fused_silu_mul_mq_rotate_fp8.gfx12.hip")
-);
-pub const FUSED_SILU_MUL_MQ_ROTATE_HIN_FP8_GFX12_SRC: &str = concat!(
-    include_str!("../../../kernels/src/mq4v2_fp8_producer_pack.hip"),
-    include_str!("../../../kernels/src/fused_silu_mul_mq_rotate_fp8_hin.gfx12.hip"),
-    "#define HIPFIRE_SILU_FP8_KERNEL fused_silu_mul_mq_rotate_hin_fp8_gfx12\n",
-    include_str!("../../../kernels/src/fused_silu_mul_mq_rotate_fp8.gfx12.hip")
-);
-pub const FUSED_SILU_MUL_MQ_ROTATE_AWQ_HIN_FP8_GFX12_SRC: &str = concat!(
-    include_str!("../../../kernels/src/mq4v2_fp8_producer_pack.hip"),
-    include_str!("../../../kernels/src/fused_silu_mul_mq_rotate_fp8_hin.gfx12.hip"),
-    "#define HIPFIRE_SILU_FP8_AWQ 1\n",
-    "#define HIPFIRE_SILU_FP8_KERNEL fused_silu_mul_mq_rotate_awq_hin_fp8_gfx12\n",
     include_str!("../../../kernels/src/fused_silu_mul_mq_rotate_fp8.gfx12.hip")
 );
 /// Packed bf16 h-input variants; the gate/up epilogue writes RNE bf16 in
@@ -1454,8 +1429,7 @@ pub const MQ_ROTATE_X_I4_SRC: &str = concat!(
 /// FWHT rotate + in-register `block_i4_128` emit of [`MQ_ROTATE_X_I4_SRC`] (the F32 rotated
 /// row is not stored: the symmetric gate/up reads only the sidecar) that also stores the RNE
 /// F16 cast of the raw row (`convert_f32_to_f16`'s bytes) from the registers it loaded: the F16
-/// X of the router / shared-expert WMMA GEMMs in the same launch. Gated by
-/// `HIPFIRE_QWEN4_MOE_FRONT_FUSE`.
+/// X of the router / shared-expert WMMA GEMMs in the same launch.
 pub const MQ_ROTATE_X_I4_F16OUT_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1465,7 +1439,7 @@ pub const MQ_ROTATE_X_I4_F16OUT_SRC: &str = concat!(
 );
 /// [`MQ_ROTATE_X_I4_F16OUT_SRC`]'s kernel with the shared-expert INT8 route's third output, the
 /// A8 `block_i8_128` blocks of the same rotated row (`mq_rotate_x_i4_f16out_i8`, gfx1201): the
-/// front producer when `HIPFIRE_QWEN4_SHARED_INT8` runs the shared gate/up GEMM.
+/// front producer when the shared gate/up GEMM runs the INT8 route.
 pub const MQ_ROTATE_X_I4_F16OUT_I8_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1483,7 +1457,7 @@ pub const MQ_ROTATE_X_AWQ_I4_SRC: &str = concat!(
 /// `block_i4_128` emit for the attention out-proj input (K=6144 in flight)
 /// under distinct entry symbols so T-B HSACO caches and profiler rows
 /// cannot alias the gfx1201 fusion. Same shared quant recipe; old symbols
-/// stay untouched. Gated by `HIPFIRE_GFX12_PRODUCER_QUANT_FUSED`.
+/// stay untouched. Gated by exact gfx1201.
 pub const MQ_ROTATE_X_I4_GFX12_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1586,7 +1560,7 @@ pub const SIGMOID_MUL_MQ_ROTATE_X_AWQ_FP8_INREG_GIL_GFX12_SRC: &str = concat!(
 /// register-only, no WMMA); the attention input is intentionally left
 /// unmodified and the prepared residual GEMM is its only downstream
 /// consumer on the admitted route. Gated by
-/// `HIPFIRE_GFX11_PRODUCER_QUANT_FUSED`.
+/// exact gfx1100/gfx1151.
 pub const SIGMOID_MUL_MQ_ROTATE_X_AWQ_I4_GFX11_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1753,7 +1727,7 @@ pub fn gated_norm_mq_rotate_awq_k6144_gfx1201_src() -> &'static str {
 /// `gated_norm_f32_batched` + `rotate_x_mq[_awq]_batched` +
 /// `quantize_int4_mmq_ds128` with one launch. Grid [(K/256), N], block 64,
 /// only the incumbent 1024-B LDS handoff. Gated by
-/// `HIPFIRE_GFX12_PRODUCER_QUANT_FUSED`.
+/// exact gfx1201.
 pub const GATED_NORM_MQ_ROTATE_I4_GFX12_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1771,7 +1745,7 @@ pub const GATED_NORM_MQ_ROTATE_AWQ_I4_GFX12_SRC: &str = concat!(
     include_str!("../../../kernels/src/gated_norm_mq_rotate_quant.gfx12.hip")
 );
 /// gfx1201 `_v2` twins of the slices-4 gated-norm IU4 producers
-/// (`HIPFIRE_G12_NORM`, default on): one wave per 256-group with every
+/// (exact gfx1201): one wave per 256-group with every
 /// element load issued up front. Grid [ceil((K/256)/2), N], block 64, 2 KiB
 /// LDS; bit-identical `block_i4_128` and `x_rot`.
 pub const GATED_NORM_MQ_ROTATE_I4_GFX12_V2_SRC: &str = concat!(
@@ -1899,7 +1873,7 @@ pub const GATED_NORM_MQ_ROTATE_AWQ_FP8_INREG_GFX12_XBF16_SRC: &str = concat!(
 /// WMMA — arch-portable); replaces `gated_norm_f32_batched` +
 /// `rotate_x_mq[_awq]_batched` + `quantize_int4_mmq_ds128` with one launch.
 /// Grid [(K/256), N], block 64, only the incumbent 1024-B LDS handoff.
-/// Gated by `HIPFIRE_GFX11_PRODUCER_QUANT_FUSED`.
+/// Gated by exact gfx1100/gfx1151.
 pub const GATED_NORM_MQ_ROTATE_I4_GFX11_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1923,8 +1897,7 @@ pub const GATED_NORM_MQ_ROTATE_AWQ_I4_GFX11_SRC: &str = concat!(
 /// arithmetic, instead of two waves each waiting on four serialized loads.
 /// Same per-lane fma chain, XOR tree, rsqrt and per-element expressions —
 /// bit-identical. Grid [ceil((K/256)/2), N], block 64. gfx1151 runs the
-/// `_gfx1151_v2` twins below; `HIPFIRE_GFX1100_GATED_NORM_V2=0` keeps the
-/// incumbents on gfx1100.
+/// `_gfx1151_v2` twins below; other gfx11 keep the incumbents.
 pub const GATED_NORM_MQ_ROTATE_I4_GFX1100_V2_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -1966,6 +1939,11 @@ pub const GATED_NORM_MQ_ROTATE_AWQ_I4_GFX1151_V2_SRC: &str = concat!(
 /// when the upcoming linear carries an `awq_scale` sidecar. Math:
 /// (W·s) · (x/s) = W·x — divide before FWHT mirrors the offline pre-scaling.
 pub const ROTATE_X_MQ_AWQ_SRC: &str = include_str!("../../../kernels/src/rotate_x_mq_awq.hip");
+/// Per-routed-expert AWQ + FWHT-256 producer (`Gpu::rotate_x_mq_awq_topk`): one
+/// shared row, `top_k` ranks, each divided by its own expert's F32 AWQ vector
+/// (device pointer table) before the same rotation as `rotate_x_mq_awq`.
+pub const ROTATE_X_MQ_AWQ_TOPK_SRC: &str =
+    include_str!("../../../kernels/src/rotate_x_mq_awq_topk.hip");
 /// Phase A Stage A — F2: AWQ-aware variant of `fused_silu_mul_mq_rotate`
 /// for the down_proj / w_down input stage. Dispatched when down_proj
 /// carries an `awq_scale`. Divide happens AFTER silu*up reduction, BEFORE
@@ -2004,20 +1982,11 @@ pub const FUSED_SILU_MUL_MQ_ROTATE_AWQ_I4_HIN_GFX12_SRC: &str = concat!(
     "#define HIPFIRE_SILU_MQ_ROTATE_KERNEL fused_silu_mul_mq_rotate_awq_i4_hin_gfx12\n",
     include_str!("../../../kernels/src/fused_silu_mul_mq_rotate_awq.hip")
 );
-/// Slab twin (see [`FUSED_RMSNORM_MQ_ROTATE_AWQ_I4_GFX12_V2_SLAB_SRC`]).
-pub const FUSED_SILU_MUL_MQ_ROTATE_AWQ_I4_HIN_GFX12_SLAB_SRC: &str = concat!(
-    "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n#define HIPFIRE_IU4_SLAB 1\n",
-    include_str!("../../../kernels/src/block_i4_128_quant.hip"),
-    "#define HIPFIRE_IU4_SIDECAR 1\n",
-    "#define HIPFIRE_SILU_HIN 1\n",
-    "#define HIPFIRE_SILU_MQ_ROTATE_KERNEL fused_silu_mul_mq_rotate_awq_i4_hin_gfx12_slab\n",
-    include_str!("../../../kernels/src/fused_silu_mul_mq_rotate_awq.hip")
-);
-/// Token-fastest-grid twin of the slab HIN (`HIPFIRE_GRID_TOKFAST`, grid
-/// [N, K/256]; selected unless `HIPFIRE_A4_HIN_TOKFAST=0`). The group-fastest
-/// slab grid fills each 128-B line of the `d`/`s`/`qs` planes from 32 or 4
-/// tokens dispatched K/256 workgroups apart; token-fastest fills it from
-/// consecutive workgroups. Same per-workgroup math and stores.
+/// Slab twin (see [`FUSED_RMSNORM_MQ_ROTATE_AWQ_I4_GFX12_V2_SLAB_SRC`]) on the
+/// token-fastest grid (`HIPFIRE_GRID_TOKFAST`, grid [N, K/256]): each 128-B line
+/// of the `d`/`s`/`qs` planes fills from consecutive workgroups instead of from
+/// tokens dispatched K/256 workgroups apart. Same per-workgroup math and stores
+/// as the group-fastest slab build.
 pub const FUSED_SILU_MUL_MQ_ROTATE_AWQ_I4_HIN_GFX12_SLAB_TOKFAST_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n#define HIPFIRE_IU4_SLAB 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -2040,7 +2009,7 @@ pub const ROUND_H_BF16_QUALITY_GFX12_SRC: &str =
 /// gfx1201 slice-1 IU4 producer: SwiGLU/FWHT + in-register `block_i4_128` emit.
 /// Same shared quant recipe as the C2 sidecars, but distinct entry symbols so
 /// gfx1151 HSACO caches and profiler rows cannot alias the gfx1201 fusion.
-/// Selected by `HIPFIRE_GFX12_SILU_QUANT_FUSED` (default on for exact-gfx1201 IU4; `=0` opts out); old symbols stay untouched.
+/// Selected on exact gfx1201 IU4; old symbols stay untouched.
 pub const FUSED_SILU_MUL_MQ_ROTATE_I4_GFX12_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -2505,15 +2474,31 @@ pub const GEMV_MQ4G256V2_SRC: &str = include_str!("../../../kernels/src/gemv_mq4
 /// dwords (16 centered f16 codebook levels, staged to LDS) and decodes nibbles
 /// through them (`w = sc*C[q] + zp'`, zp' pre-folded in the headers). Distinct
 /// symbol (`gemv_mq4g256v2_lloyd`) so the module cannot alias the uniform one.
+/// Weight buffer loads (`gfx12_weight_cache_policy.inc`) are eligible on exact
+/// gfx1100 only; every other arch keeps plain pointer loads.
 pub const GEMV_MQ4G256V2_LUT_SRC: &str = concat!(
     "#define HIPFIRE_MQ4G256V2_LUT 1\n#define HIPFIRE_MQ4G256V2_KERNEL gemv_mq4g256v2_lloyd\n",
-    include_str!("../../../kernels/src/gemv_mq4g256v2.hip")
+    "#if defined(__gfx1100__)\n#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n#endif\n",
+    include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
+    include_str!("../../../kernels/src/gemv_mq4g256v2_lloyd.hip")
 );
 /// Residual-epilogue twin of `GEMV_MQ4G256V2_LUT_SRC` (`y +=`, symbol
-/// `gemv_mq4g256v2_residual_lloyd`).
+/// `gemv_mq4g256v2_residual_lloyd`): the single-row Lloyd body, kept for
+/// non-gfx1100 arches (the dual-row body below regressed gfx1151 decode by
+/// ~3%). Same bytes as before the dual-row twin: plain pointer loads.
 pub const GEMV_MQ4G256V2_RESIDUAL_LUT_SRC: &str = concat!(
     "#define HIPFIRE_MQ4G256V2_LUT 1\n#define HIPFIRE_MQ4G256V2_RESIDUAL_EPILOGUE 1\n#define HIPFIRE_MQ4G256V2_KERNEL gemv_mq4g256v2_residual_lloyd\n",
     include_str!("../../../kernels/src/gemv_mq4g256v2.hip")
+);
+/// Dual-row residual twin (2 rows/wave, hoisted float4 x reused across both
+/// rows, SRD buffer loads) with the LUT decode folded in. Exact-gfx1100 only
+/// (launcher-gated); same symbol and kernarg ABI as the single-row twin, but
+/// a distinct module so the two never alias.
+pub const GEMV_MQ4G256V2_RESIDUAL_LUT_DUALROW_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4G256V2_LUT 1\n#define HIPFIRE_MQ4G256V2_RESIDUAL_EPILOGUE 1\n#define HIPFIRE_RESIDUAL_KERNEL gemv_mq4g256v2_residual_lloyd\n",
+    "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
+    include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
+    include_str!("../../../kernels/src/gemv_mq4g256v2_residual_lloyd.hip")
 );
 /// MQ5G256V2: dual-scale 5-bit (qt=48). Same 168 B stride and 5-bit payload as MQ5G256, header dual fp16.
 pub const GEMV_MQ5G256V2_SRC: &str = include_str!("../../../kernels/src/gemv_mq5g256v2.hip");
@@ -2601,8 +2586,8 @@ pub const GEMV_MQ6G256V2_XBATCH_RESIDUAL_SRC: &str = concat!(
 /// Shared-weight F32 MQ6G256V2 GEMV over 2–4 pre-rotated activation rows.
 pub const GEMM_MQ6G256V2_F32_ROWS_SRC: &str =
     include_str!("../../../kernels/src/gemm_mq6g256v2_f32_rows.hip");
-/// Packed-epilogue stream-split MQ6G256V2 few-row kernels (3..=8 rows), opt-in
-/// `HIPFIRE_QWEN4_MQ6_R8_PK`; byte-identical to the `_split_` family.
+/// Packed-epilogue stream-split MQ6G256V2 few-row kernels (3..=8 rows, exact
+/// gfx1201); byte-identical to the `_split_` family.
 pub const GEMM_MQ6G256V2_F32_ROWS_PK_SRC: &str =
     include_str!("../../../kernels/src/gemm_mq6g256v2_f32_rows_pk.hip");
 /// gfx1151 LM-head one-row candidate. Keep wave-uniform HFQ headers on scalar
@@ -2745,6 +2730,14 @@ pub const GEMV_MQ4G256V2_XBATCH_RESIDUAL_SRC: &str = concat!(
     "#define HIPFIRE_MQ4G256V2_XBATCH_MAX 4\n",
     "#define HIPFIRE_MQ4G256V2_RESIDUAL_EPILOGUE 1\n",
     "#define HIPFIRE_MQ4G256V2_XBATCH_KERNEL gemv_mq4g256v2_xbatch_residual\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_xbatch.hip")
+);
+/// Shared-expert down fuse: `y[b] += sigmoid(c[b]) * (A . x[b])`. Same
+/// weight-once x-batch body as [`GEMV_MQ4G256V2_XBATCH_RESIDUAL_SRC`].
+pub const GEMV_MQ4G256V2_XBATCH_RESIDUAL_SIGMOID_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4G256V2_XBATCH_MAX 4\n",
+    "#define HIPFIRE_MQ4G256V2_SIGMOID_RESIDUAL_EPILOGUE 1\n",
+    "#define HIPFIRE_MQ4G256V2_XBATCH_KERNEL gemv_mq4g256v2_xbatch_residual_sigmoid\n",
     include_str!("../../../kernels/src/gemv_mq4g256v2_xbatch.hip")
 );
 
@@ -3071,8 +3064,27 @@ pub const MOE_SOFTMAX_TOPK_K8_SRC: &str =
     include_str!("../../../kernels/src/moe_softmax_topk_k8.hip");
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC: &str =
     include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64.hip");
+/// BF16-recipe twin of [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC`]: the same source
+/// with `ROUTER_BF16RT` defined, which rounds each logit through BF16 as
+/// it is read and each stored top-k weight, exactly like the Qwen4 BF16 decode
+/// chain's `bf16_round_trip_f32` launches before and after the router. Export
+/// `moe_router_softmax_topk_k8_wave64_bf16rt`.
+pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_BF16RT_SRC: &str = concat!(
+    "#define ROUTER_BF16RT 1\n",
+    "#define moe_router_softmax_topk_k8_wave64 moe_router_softmax_topk_k8_wave64_bf16rt\n",
+    include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64.hip")
+);
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC: &str =
     include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64_exact.hip");
+/// BF16-recipe twin of [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC`]: the same source with
+/// `ROUTER_EXACT_BF16RT` defined, which rounds each logit through BF16 as it is read and each
+/// stored top-k weight, exactly like the Qwen4 BF16 chain's `bf16_round_trip_f32` launches before
+/// and after the router. Export `moe_router_softmax_topk_k8_wave64_exact_bf16rt`.
+pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC: &str = concat!(
+    "#define ROUTER_EXACT_BF16RT 1\n",
+    "#define HIPFIRE_ROUTER_EXACT_KERNEL moe_router_softmax_topk_k8_wave64_exact_bf16rt\n",
+    include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64_exact.hip")
+);
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SHARED_SILU_MQ_ROTATE_SRC: &str = concat!(
     "#define HIPFIRE_ROUTER_SHARED_SILU_MQ_ROTATE 1\n",
     "#define HIPFIRE_ROUTER_EXACT_KERNEL moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate\n",
@@ -3094,6 +3106,17 @@ pub const MOE_TOPK_RENORM_K8_SRC: &str =
 /// Same per-block algorithm; one workgroup per token row.
 pub const MOE_TOPK_RENORM_K8_BATCHED_SRC: &str =
     include_str!("../../../kernels/src/moe_topk_renorm_k8_batched.hip");
+/// BF16-recipe twin of the wave-per-row symbol of [`MOE_TOPK_RENORM_K8_BATCHED_SRC`]
+/// (`moe_router_softmax_topk_k8_wave`): the same source with
+/// `ROUTER_WAVE_BF16RT` defined, which rounds each logit through BF16 as
+/// it is loaded and each stored top-k weight, exactly like the Qwen4 BF16 chain's
+/// `bf16_round_trip_f32` launches before and after the router. Export
+/// `moe_router_softmax_topk_k8_wave_bf16rt`.
+pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE_BF16RT_SRC: &str = concat!(
+    "#define ROUTER_WAVE_BF16RT 1\n",
+    "#define moe_router_softmax_topk_k8_wave moe_router_softmax_topk_k8_wave_bf16rt\n",
+    include_str!("../../../kernels/src/moe_topk_renorm_k8_batched.hip")
+);
 /// Batched top-10 companion used by the sealed Qwen4 prefill route.  It
 /// consumes already-softmaxed/sigmoid scores and applies renormalization once.
 pub const MOE_TOPK_RENORM_TOP10_BATCHED_SRC: &str =
@@ -3144,6 +3167,17 @@ pub const GEMV_MQ4G128V2_MOE_DOWN_TOP10_INDEXED_BATCHED_EXPANDED_SRC: &str =
 /// `gemv_mq4g128v2_moe_ninepath_d4`.
 pub const GEMV_MQ4G128V2_MOE_NINEPATH_D4_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq4g128v2_moe_ninepath_d4.hip");
+
+/// BF16-recipe twin of [`GEMV_MQ4G128V2_MOE_NINEPATH_D4_SRC`]: the same source
+/// with `HIPFIRE_MQ4G128V2_NINEPATH_BF16RT` defined, which rounds the rotated
+/// activation and every slot's down output to BF16 exactly like the BF16
+/// decode chain's `bf16_round_trip_f32` launches. Export
+/// `gemv_mq4g128v2_moe_ninepath_d4_bf16rt`.
+pub const GEMV_MQ4G128V2_MOE_NINEPATH_D4_BF16RT_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4G128V2_NINEPATH_BF16RT 1\n",
+    "#define HIPFIRE_MQ4G128V2_NINEPATH_KERNEL gemv_mq4g128v2_moe_ninepath_d4_bf16rt\n",
+    include_str!("../../../kernels/src/gemv_mq4g128v2_moe_ninepath_d4.hip")
+);
 
 /// Exact K640/top-10 QT53 indexed down: the original 48-byte ABI, wave32
 /// reduction, flat output and asymmetric scale/zero arithmetic. The generic
@@ -3634,6 +3668,17 @@ pub const GEMV_MQ6G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC: &str = concat
 pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip");
 
+/// BF16-recipe twin of [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC`]: the same
+/// source with `MQ4V2_GATE_UP_BF16RT` defined, which rounds both stored
+/// accumulators through BF16 in the store, exactly like the Qwen4 BF16 decode
+/// chain's two `bf16_round_trip_f32` launches over `y_gate` / `y_up`. Export
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt`.
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BF16RT_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt\n",
+    "#define MQ4V2_GATE_UP_BF16RT 1\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
+);
+
 /// Exact-shape gfx1100 MQ4G256V2 MoE gate_up specialization: drop LDS x
 /// staging and the dead-workgroup barrier while keeping one-wave/row
 /// arithmetic identical to [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC`].
@@ -3642,6 +3687,34 @@ pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC: &str =
 pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC: &str = concat!(
     "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100\n",
     "#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
+);
+
+/// Exact-shape gfx1201 twin of
+/// [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC`]: the same
+/// translation unit with the same `HIPFIRE_MQ4V2_GATE_UP_NOLDS` arm (no LDS x
+/// staging, no barrier, dead rows exit before any work), so the per-lane
+/// arithmetic is the incumbent's expression for expression. Symbol
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201`; the host
+/// selects it on exact gfx1201 for M=1024, K=2048 (Qwen4 35B-A3B one-row
+/// decode).
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201\n",
+    "#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
+);
+
+/// BF16-recipe twin of
+/// [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC`]: the same
+/// no-LDS arm with `MQ4V2_GATE_UP_BF16RT` defined, so both stored
+/// accumulators are rounded through BF16 in the store. Symbol
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201`; the host
+/// selects it on exact gfx1201 for M=1024, K=2048 where the plain launcher takes
+/// the no-LDS arm.
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_BF16RT_GFX1201_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201\n",
+    "#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1\n",
+    "#define MQ4V2_GATE_UP_BF16RT 1\n",
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
 );
 
@@ -3689,7 +3762,7 @@ pub const GEMV_MQ4G256V2P_MOE_GATE_UP_TOP10_INDEXED_BATCHED_SRC: &str = concat!(
     include_str!("../../../kernels/src/qwen4_gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched.hip")
 );
 
-/// gfx1201 per-pick K = 640 down `dni` (`HIPFIRE_QWEN4_MOE_DOWN_DNI`): eight weight rows per wave, four
+/// gfx1201 per-pick K = 640 down `dni` (default on): eight weight rows per wave, four
 /// waves per block, software-pipelined loads; entries `gemv_mq4g128v2_moe_down_top10_dni_k640` (shipped
 /// layout) and `gemv_mq4g128v2p_moe_down_top10_dni_k640` (F1 planar). Same ABI and bitwise the
 /// `..._k640_r4` kernels; grid `[M / 32, k_top, N]`, block 128.
@@ -3734,6 +3807,18 @@ pub const GEMV_MQ4G256V2_MOE_NINEPATH_RPB8_GFX1100_SRC: &str = concat!(
     "#define HIPFIRE_MQ4V2_NINEPATH_RPB 8\n",
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_ninepath_d4.hip")
 );
+
+/// Multi-slot gfx1100 gate/up: one wave per (token, row, krank). The token
+/// is folded into grid.x. Same FMA order as
+/// [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC`].
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_SLOTS_GFX1100_SRC: &str =
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_slots_gfx1100.hip");
+
+/// Multi-slot gfx1100 ninepath (RPB=8). One tile per token, token folded
+/// into grid.x. Same pairwise slots and krank-ordered fold as
+/// [`GEMV_MQ4G256V2_MOE_NINEPATH_RPB8_GFX1100_SRC`].
+pub const GEMV_MQ4G256V2_MOE_NINEPATH_RPB8_SLOTS_GFX1100_SRC: &str =
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_ninepath_rpb8_slots_gfx1100.hip");
 
 /// MQ6G256V2 (qt=47) sister of [`GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC`].
 /// Identical staging / warp-per-krank / LDS fold; only the 200 B dual-half
@@ -3905,6 +3990,12 @@ pub const GEMV_HFQ5G256_MOE_GATE_UP_INDEXED_BATCHED_SRC: &str =
 /// per-token residual row. No cross-token contention.
 pub const MOE_DOWN_COMBINE_K8_BATCHED_SRC: &str =
     include_str!("../../../kernels/src/moe_down_combine_k8_batched.hip");
+
+/// Rank-ordered fold of the atomic-free MoE down's per-rank outputs into the residual: the
+/// residual first, then rank 0, 1, … each separately rounded product added in turn (the value
+/// the atomic residual GEMV leaves when its adds land in rank order). One token.
+pub const MOE_DOWN_ADD_RANK_ORDERED_SRC: &str =
+    include_str!("../../../kernels/src/moe_down_add_rank_ordered.hip");
 
 /// Cross-layer gfx1100 experiment: combine one K=8 routed output row and
 /// consume it immediately for the following K=2048 RMSNorm + MQ rotation.
@@ -4396,7 +4487,7 @@ pub const MOE_SCATTER_FUSED_TOP10_SRC: &str = concat!(
     include_str!("../../../kernels/src/qwen4_moe_scatter_fused_k8.hip")
 );
 /// Fused Qwen4 E512/top-10 router + grouped scatter in one single-CTA launch
-/// (`HIPFIRE_QWEN4_MOE_ROUTE_SCATTER`, exact gfx1201, 1..=8 rows). The module is the
+/// (exact gfx1201, 1..=8 rows). The module is the
 /// concatenation of the wave-per-token router (its `router_fast_token` body), the scatter
 /// body (`qwen4_moe_scatter_body`, scan entry) and the fused entry that runs one after the
 /// other behind a workgroup barrier; no arithmetic is new.
@@ -4405,7 +4496,7 @@ pub const MOE_ROUTE_SCATTER_TOP10_F32_SRC: &str = concat!(
     include_str!("../../../kernels/src/qwen4_moe_scatter_fused_k8.hip"),
     include_str!("../../../kernels/src/moe_route_scatter_top10_f32.gfx1201.hip")
 );
-/// Wave-3 C8 MoE glue folds (`HIPFIRE_QWEN4_MOE_GLUE_FOLD`, exact gfx1201): the scatter + owner tile
+/// Wave-3 C8 MoE glue folds (exact gfx1201): the scatter + owner tile
 /// mask launch (`moe_scatter_fused_top10_pmask`, X8a) and the 9..=64-row router + scatter (+ mask)
 /// launch (`moe_route_scatter_top10_wide_f32`, X8b). Same concatenation as
 /// [`MOE_ROUTE_SCATTER_TOP10_F32_SRC`] with the wide entries as the last unit; the scatter body and
@@ -4415,11 +4506,136 @@ pub const MOE_ROUTE_SCATTER_WIDE_SRC: &str = concat!(
     include_str!("../../../kernels/src/qwen4_moe_scatter_fused_k8.hip"),
     include_str!("../../../kernels/src/moe_route_scatter_wide.gfx1201.hip")
 );
+/// Header of the wave-per-row router kernel inside [`MOE_TOPK_RENORM_K8_BATCHED_SRC`] that
+/// [`moe_route_scatter_k8_wave_src`] turns into the device function `moe_router_k8_wave_body`.
+const MOE_ROUTER_K8_WAVE_KERNEL_HEADER: &str = concat!(
+    "extern \"C\" __launch_bounds__(WAVE_ROWS * 32)\n",
+    "__global__ void moe_router_softmax_topk_k8_wave(\n",
+);
+/// Fused Qwen4 E256/top-8 router + grouped scatter in one single-CTA launch (exact gfx1201,
+/// 1..=8 rows; the 35B-A3B verify window). The module is [`MOE_TOPK_RENORM_K8_BATCHED_SRC`] with
+/// ONLY the header of `moe_router_softmax_topk_k8_wave` rewritten to the device function
+/// `moe_router_k8_wave_body` (the body text is the incumbent kernel's, so the router bytes are the
+/// incumbent's by construction), then the scatter body of [`MOE_SCATTER_FUSED_TOP10_SRC`]'s source
+/// and the fused entry `moe_route_scatter_k8_wave`, which runs one after the other behind a
+/// workgroup barrier; no arithmetic is new.
+pub fn moe_route_scatter_k8_wave_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        assert_eq!(
+            MOE_TOPK_RENORM_K8_BATCHED_SRC
+                .matches(MOE_ROUTER_K8_WAVE_KERNEL_HEADER)
+                .count(),
+            1,
+            "the wave router kernel header drifted from the source"
+        );
+        let router = MOE_TOPK_RENORM_K8_BATCHED_SRC.replacen(
+            MOE_ROUTER_K8_WAVE_KERNEL_HEADER,
+            "__device__ __forceinline__ void moe_router_k8_wave_body(\n",
+            1,
+        );
+        let mut src = router;
+        src.push('\n');
+        src.push_str(include_str!(
+            "../../../kernels/src/qwen4_moe_scatter_fused_k8.hip"
+        ));
+        src.push('\n');
+        src.push_str(include_str!(
+            "../../../kernels/src/moe_route_scatter_k8_wave.gfx1201.hip"
+        ));
+        src
+    });
+    &SRC
+}
+/// BF16-recipe twin of [`moe_route_scatter_k8_wave_src`]: the same assembled module with
+/// `ROUTER_WAVE_BF16RT` defined (the router body rounds each logit through BF16 as it loads it and
+/// each stored top-k weight, exactly like [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE_BF16RT_SRC`]) and the
+/// fused entry exported as `moe_route_scatter_k8_wave_bf16rt`. The scatter phase is unchanged.
+pub fn moe_route_scatter_k8_wave_bf16rt_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "#define ROUTER_WAVE_BF16RT 1\n#define moe_route_scatter_k8_wave moe_route_scatter_k8_wave_bf16rt\n{}",
+            moe_route_scatter_k8_wave_src()
+        )
+    });
+    &SRC
+}
+/// Header of the one-row kernel in [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC`] that
+/// [`moe_route_scatter_k8_wave64_exact_src`] turns into the device function
+/// `moe_router_k8_wave64_exact_body`.
+const MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER: &str = concat!(
+    "extern \"C\" __launch_bounds__(64, 4)\n",
+    "__global__ void HIPFIRE_ROUTER_EXACT_KERNEL(\n",
+);
+/// The kernel's lane index line (with the declaration after it, which makes it unique: the shared
+/// SwiGLU rotation device function carries the same `lane` line); in the fused launch a wave is
+/// one of eight in the workgroup, so the lane is wave-relative.
+const MOE_ROUTER_WAVE64_EXACT_LANE_LINE: &str =
+    "    const int lane = threadIdx.x;\n    float prob[ROUTER_EXACT_PER_LANE];\n";
+/// Fused Qwen4 E256/top-8 router + grouped scatter in one single-CTA launch (exact gfx1151,
+/// 1..=8 rows; the 35B-A3B verify window). The module is
+/// [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC`] with ONLY the header of its kernel rewritten to
+/// the device function `moe_router_k8_wave64_exact_body` and its `lane` line made wave-relative
+/// (`threadIdx.x & 63`; the body text is the incumbent kernel's, so the router bytes are the
+/// incumbent's by construction, one row per wave64), then the scatter body of
+/// [`QWEN4_MOE_SCATTER_FUSED_K8_SRC`] (the text gfx1151 launches for `moe_scatter_fused_k8`) and
+/// the fused entry `moe_route_scatter_k8_wave64_exact`, which runs one after the other behind a
+/// workgroup barrier; no arithmetic is new.
+pub fn moe_route_scatter_k8_wave64_exact_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let router = MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC;
+        assert_eq!(
+            router
+                .matches(MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER)
+                .count(),
+            1,
+            "the wave64 exact router kernel header drifted from the source"
+        );
+        assert_eq!(
+            router.matches(MOE_ROUTER_WAVE64_EXACT_LANE_LINE).count(),
+            1,
+            "the wave64 exact router lane line drifted from the source"
+        );
+        let router = router
+            .replacen(
+                MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER,
+                "__device__ __forceinline__ void moe_router_k8_wave64_exact_body(\n",
+                1,
+            )
+            .replacen(
+                MOE_ROUTER_WAVE64_EXACT_LANE_LINE,
+                "    const int lane = threadIdx.x & 63;\n    float prob[ROUTER_EXACT_PER_LANE];\n",
+                1,
+            );
+        let mut src = router;
+        src.push('\n');
+        src.push_str(QWEN4_MOE_SCATTER_FUSED_K8_SRC);
+        src.push('\n');
+        src.push_str(include_str!(
+            "../../../kernels/src/moe_route_scatter_k8_wave64_exact.gfx1151.hip"
+        ));
+        src
+    });
+    &SRC
+}
+/// BF16-recipe twin of [`moe_route_scatter_k8_wave64_exact_src`]: the same assembled module with
+/// `ROUTER_EXACT_BF16RT` defined (the router body rounds each logit through BF16 as it loads it
+/// and each stored top-k weight, exactly like [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC`])
+/// and the fused entry exported as `moe_route_scatter_k8_wave64_exact_bf16rt`. The scatter phase is
+/// unchanged.
+pub fn moe_route_scatter_k8_wave64_exact_bf16rt_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "#define ROUTER_EXACT_BF16RT 1\n#define moe_route_scatter_k8_wave64_exact moe_route_scatter_k8_wave64_exact_bf16rt\n{}",
+            moe_route_scatter_k8_wave64_exact_src()
+        )
+    });
+    &SRC
+}
 /// Opt-in Qwen4 symmetric IU4 MoE route (fn-moe-sym, gfx1151 and gfx1201),
 /// separately named modules; no incumbent module is extended.
-/// gfx1151 hipcc twin of the builder GEMMs (the `HIPFIRE_QWEN4_MOE_SYM_PM=0`
-/// control) and the gfx1151 per-header symmetric-grid checker. The shared
-/// `block_i4_128` prelude supplies the sidecar layout.
+/// gfx1151 hipcc GEMMs (byte-oracle anchors, not launched by the route) and the gfx1151
+/// per-header symmetric-grid checker. The shared `block_i4_128` prelude supplies the
+/// sidecar layout.
 pub const QWEN4_MOE_IU4_SYM_GFX1151_SRC: &str = concat!(
     "#define HIPFIRE_BLOCK_I4_128_QUANT_NO_STANDALONE 1\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
@@ -4444,6 +4660,14 @@ pub const QWEN4_MOE_IU4_SYM_GFX1151_SRC: &str = concat!(
 /// (`.text` grows by the fill, bytes before it are unchanged).
 pub const QWEN4_MOE_IU4_SYM_PM_GFX1151: &[u8] =
     include_bytes!("../../../kernels/qwen4_moe_iu4_sym_pm_gfx1151.hxaco");
+/// gfx1150 build of the grouped symmetric IU4 MoE NT1 MQ4 GEMMs
+/// (`kernels/qwen4_moe_iu4_sym_pm_gfx1150.hxaco`, module `qwen4_moe_iu4_sym_pm_gfx1150`,
+/// entries `qwen4_moe_{gate_up_silu,down}_iu4_sym_pm_gfx1150`, 64-byte ABI, frozen at the
+/// gfx1100/gfx1151 NT1 kernarg size). SHA-256 6e680a37845605401880826948e7730669c5c7ca261fe68a55a4185cd8111f57
+/// (contracts `crates/peacemaker-isa/kernels/qwen4_moe_sym.gfx1150.*.contract.json`; M7 obligation-free).
+/// Certified NT1 only — W2/W3/E8P variants are not admitted for gfx1150.
+pub const QWEN4_MOE_IU4_SYM_PM_GFX1150: &[u8] =
+    include_bytes!("../../../kernels/qwen4_moe_iu4_sym_pm_gfx1150.hxaco");
 pub const QWEN4_MOE_IU4_SYM_PM_GFX1201: &[u8] =
     include_bytes!("../../../kernels/qwen4_moe_iu4_sym_pm_gfx1201.hxaco");
 /// DESIGN F1: drop-zero planar twin of [`QWEN4_MOE_IU4_SYM_PM_GFX1201`] (module
@@ -4519,7 +4743,7 @@ pub const QWEN4_MOE_IU4_SYM_E8P_PM_GFX1151: &[u8] =
 /// the F16 K / block-transposed V producer and the gathered F16 WMMA
 /// attention, with the ABI, grid, LDS and output bytes of
 /// `kernels/src/indexed_attention_gathered_wmma.gfx{1151,1201}.hip`.
-/// Default on (`HIPFIRE_QWEN4_QSA_PM=0` keeps the hipcc kernels).
+/// The gathered QSA route uses them for shapes `qsa_gathered_pm_fits` admits.
 /// SHA-256 gfx1151 ad83c8da896261901671b8beeaa583c22e7a3e361f41f24ae784269c3e3de4c2
 /// (was 3ede3516…, b7809d03…), gfx1201 e3b1c677b9b71c6d7a4c7693d8442afb53dd9581137644f158134aba2d740e02
 /// (was 9d0b83cc…, deee483f…); the earlier steps differ only by the `.comment` stamp
@@ -4544,8 +4768,7 @@ pub const DFLASH_SAMPLED_ACCEPT_PM_GFX1201: &[u8] =
 /// `indexed_attention_select_from_scores` in `kernels/src/tensor_ops.hip`
 /// (`indexed_attention_select_scores_rows32_f32_pm_gfx1151` is the rows16
 /// kernel with the row tile 32 and grid y `ceil(rows/32)`; it has no hipcc twin).
-/// Default on (`HIPFIRE_QWEN4_QSA_SCORE_PM=0` / `HIPFIRE_QWEN4_QSA_SELECT_PM=0`
-/// keep the hipcc kernels). Regenerated with the `s_code_end` guard and the rows32
+/// Always used where the pair covers the call. Regenerated with the `s_code_end` guard and the rows32
 /// score (`--epi all --bundle … --host-target host-x86_64-unknown-linux-gnu-`);
 /// SHA-256 `fa80eac5dca2d8c5d69745c13f664db2a70ce250adb9d6d8066d7ac0b5cee4db`.
 pub const QSA_SELECT_PM_GFX1151: &[u8] =
@@ -4580,7 +4803,7 @@ pub const SPEC_ACCEPT_ORDERED_PM_GFX1201: &[u8] =
 /// one 16-wave workgroup per WGP over the R9700's 32 WGPs), else `_w8`; see
 /// `gemm::mq6_x4_pm_gfx1201_w16_shape`. The `_w8`/`_w16` epilogues stage the
 /// output tile through LDS for coalesced stores.
-/// Default on (`HIPFIRE_QWEN4_MQ6_X4_PM=0` keeps the hipcc kernel).
+/// Always used where admitted.
 /// SHA-256 3329205e119b0fa919300cfea160f376b8fc136618cab5b5e6b93beb141a8955
 /// (`sha256sum kernels/qwen4_mq6_x4_pm_gfx1201.hxaco`).
 pub const QWEN4_MQ6_X4_PM_GFX1201: &[u8] =
@@ -4616,7 +4839,7 @@ pub const GEMM_MQ6G256V2_MMQ_I8_PM_GFX1201: &[u8] =
 /// `[ceil(M/rows), ceil(N/256), 1]`). The module carries `qwen4_mq6_x4_pm_gfx1151_{w4,w8}`
 /// (plain F32), `_{w4,w8}_bf16out`, `_w8_regions` and `_w8_hcw`; the runtime
 /// launches only `_w8`, `_w8_bf16out` and `_w8_regions`, from M >= 2560 and
-/// N >= 2048 (`HIPFIRE_QWEN4_MQ6_X4_PM=0` keeps hipcc).
+/// N >= 2048.
 /// SHA-256 abfc9a35b60f76538e705327bc53f0ea5f5a51fa5783650b25c620004769ec11
 /// (`sha256sum kernels/qwen4_mq6_x4_pm_gfx1151.hxaco`).
 pub const QWEN4_MQ6_X4_PM_GFX1151: &[u8] =
@@ -4640,8 +4863,7 @@ pub const QWEN4_LANE_ROWS_PM_GFX1151_SHA256: &str =
 /// `[ceil(M/(16*wr)), ceil(N/256), 1]`, block `32*wr`, static LDS 40960). Entries
 /// `qwen4_mq4_x4_pm_gfx1151_{w4,w8}` (plain F32), `_{w4,w8}_bf16out`, `_w8_regions` and
 /// `_w8_hcw`, with the kernarg ABIs of the MQ6 entries. The runtime launches them for
-/// N >= 96 (`w4` for M <= 64); `HIPFIRE_QWEN4_MQ4_X4_PM=0` keeps hipcc bt4 and the
-/// unfused HC write.
+/// N >= 96 (`w4` for M <= 64).
 /// SHA-256 d9eb27bc771f2091904194ee0311dd63487c4a3a81ec1a82337cf44701177e98
 /// (`sha256sum kernels/qwen4_mq4_x4_pm_gfx1151.hxaco`).
 pub const QWEN4_MQ4_X4_PM_GFX1151: &[u8] =
@@ -4763,8 +4985,8 @@ pub const MQ4_ROWS_X4_PM_GFX1100_SHA256: &str =
 /// and the shared down's F32 -> F16 hidden conversion, leaving the F16 hidden `[N, I]` and the
 /// post-sigmoid selector `[N]` byte for byte what that chain leaves (same ascending K16 WMMA
 /// chains, same BF16-recipe activation ops; grid `[ceil(I / (16 wr)), ceil(N / 128), 1]`,
-/// block `32 wr`). Default on for exact gfx1151 prefill (`HIPFIRE_QWEN4_SHARED_GU_PM=0` keeps
-/// the chain).
+/// block `32 wr`). Served on exact gfx1151 prefill; other calls keep
+/// the unfused chain.
 /// SHA-256 f243bcec8e431289f6decd9e797fdfb5d5ef750faff5fad57a72fccfdd70bdcc
 /// (`sha256sum kernels/qwen4_shared_gu_pm_gfx1151.hxaco`).
 pub const QWEN4_SHARED_GU_PM_GFX1151: &[u8] =
@@ -4792,8 +5014,7 @@ pub const MTP_Q8_DET_PM_GFX1151: &[u8] =
 /// Certified builder rows16 and rows32 BF16 pooled-key score kernels for the live QSA
 /// selector pair, with the F32 score kernel's kernargs, grid and block (rows32:
 /// `indexed_attention_select_scores_rows32_bf16_pm_gfx1151`, row tile 32, grid y `ceil(rows/32)`).
-/// Selection uses [`QSA_SELECT_PM_GFX1151`]; default on, with
-/// `HIPFIRE_QWEN4_QSA_SCORE_PM=0` retaining the fused hipcc BF16 selector.
+/// Selection uses [`QSA_SELECT_PM_GFX1151`].
 /// Emitted by `--epi bf16` the same way; SHA-256
 /// `b8a33ae8a2b7d2197fc4a8fdebc0c3cb66c87339141836bd48a0b6a69d7745cb`.
 pub const QSA_SELECT_BF16_PM_GFX1151: &[u8] =
@@ -4858,8 +5079,8 @@ fn strip_exact_arch_guard(src: &str, guard: &str) -> String {
 }
 /// Exact arch-guard text of the stable-grouping source (`#if`/`#error`/`#endif`).
 pub const QWEN4_MOE_SCATTER_STABLE_TOP10_ARCH_GUARD: &str = concat!(
-    "#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1100__) && !defined(__gfx1151__) && !defined(__gfx1201__) && !defined(__gfx942__)\n",
-    "#error \"qwen4_moe_scatter_stable_top10.hip is gfx1100/gfx1151/gfx1201/gfx942-only\"\n",
+    "#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1100__) && !defined(__gfx1151__) && !defined(__gfx1150__) && !defined(__gfx1201__) && !defined(__gfx942__)\n",
+    "#error \"qwen4_moe_scatter_stable_top10.hip is gfx1100/gfx1151/gfx1150/gfx1201/gfx942-only\"\n",
     "#endif\n",
 );
 /// The stable grouping assembled for the gfx1100 sealed expert-slab:
@@ -5058,6 +5279,17 @@ pub const MOE_SCATTER_FUSED_K8_SRC: &str =
 /// exact-gfx1201 `moe_scatter_fused_k8` launcher selects it for large slot counts.
 pub const MOE_SCATTER_STABLE_K8_SRC: &str =
     include_str!("../../../kernels/src/moe_scatter_stable_k8.hip");
+/// Inkling-2 blocked-prefill router, gfx12: F16 projection, sigmoid + bias
+/// score, ordered top-8, renormalised weights and scatter histogram in one
+/// launch, then the stable placement in a second
+/// ([`crate::Gpu::inkling2_router_prefill_fused`]).
+pub const INKLING2_ROUTER_FUSED_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_router_fused_gfx12.hip");
+/// Inkling-2 blocked-prefill expert producers, gfx1201 (expert-sorted gate/up producer and SiTU down producer,
+/// byte-identical twins of `ink_pf_rotate_awq_slots_i8` and `ffn_situ_grouped_rotate_i8_gfx1201`);
+/// launched by the arch crate's `gpu_prefill.rs`.
+pub const INKLING2_PREFILL_PRODUCERS_GFX1201_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_prefill_producers_gfx1201.hip");
 /// `moe_scatter_fused_k8.hip` as #774 left it (block-wide scan on gfx1151).
 /// The shipped k8 module compiles it on gfx1151 only
 /// ([`moe_scatter_fused_k8_src`]); Qwen4's top-10 alias always does.
@@ -5190,6 +5422,12 @@ pub const GEMM_MQ4G256V2_RESIDUAL_WMMA_GFX12_BT_SRC: &str =
 /// unchanged.
 pub const GEMM_MQ4G256V2_RESIDUAL_WMMA_GFX11_BT_SRC: &str =
     include_str!("../../../kernels/src/gemm_mq4g256v2_residual_wmma_gfx11_bt.hip");
+/// T0 experiment twin for the gfx11 MQ4V2-Lloyd prefill port: the BT residual
+/// with a `-DHIPFIRE_MQ4G256V2_LUT`-style kernarg codebook (8 dwords, 16
+/// centered f16 levels staged to LDS) replacing the uniform affine dequant.
+/// Distinct `_lloyd` symbols so the module cannot alias the uniform one.
+pub const GEMM_MQ4G256V2_RESIDUAL_WMMA_GFX11_BT_LUT_SRC: &str =
+    include_str!("../../../kernels/src/gemm_mq4g256v2_residual_wmma_gfx11_bt_lloyd.hip");
 /// Shared gfx1100/gfx1151 weight-reuse kernels for MQ{2,3,5,6}V2.
 /// The source compile-time specializes the bit decoder while preserving the
 /// format-specific base WMMA order and gfx11 interleaved-C contract.
@@ -5347,15 +5585,14 @@ pub const GEMM_MQ4G256V2_RESIDUAL_IU4_V2C_GFX11_SRC: &str =
 /// SET, ADD and F1-lite gate/up SiLU entries with every fold op VOPD-paired
 /// (bank-aware; ADD and gate/up mixed-paired), ds_swizzle scale broadcasts
 /// and wave priority on gate/up; 256-thread blocks, the V2C grid and ABI, byte-identical
-/// outputs. Selected by `gfx1100_pm_gemm` (`HIPFIRE_GFX1100_PM_GEMM=0`
-/// restores the hipcc entries above; `HIPFIRE_GFX1100_PM_BUNDLE=<path>`
+/// outputs. Selected by `gfx1100_pm_gemm` (`HIPFIRE_GFX1100_PM_BUNDLE=<path>`
 /// loads another bundle, e.g. the previous `00c4747c…`, for same-binary A/B).
 pub const GEMM_MQ4G256V2_RESIDUAL_IU4_PM_GFX1100: &[u8] =
     include_bytes!("../../../kernels/gemm_mq4g256v2_residual_iu4_pm_gfx1100.hxaco");
 /// gfx1100 MQ6 residual PM twin: `gemm_mq6g256v2_residual_pm_gfx1100_w{4,8}`, exact twins of hipcc's
 /// `gemm_mq6g256v2_residual_wmma_gfx11_mw8_lds` (same A,X,Y,M,K,N kernargs, bytes identical),
 /// emitted by `mq6_resid_gfx1100_emit` (native == ROCm `.text`, M7 obligation-free).
-/// Selected by `mq6_resid_pm_gfx1100_waves` (`HIPFIRE_MQ6_RESID_PM_GFX1100=0` restores hipcc).
+/// Selected by `mq6_resid_pm_gfx1100_waves`.
 pub const GEMM_MQ6G256V2_RESIDUAL_PM_GFX1100: &[u8] =
     include_bytes!("../../../kernels/gemm_mq6g256v2_residual_pm_gfx1100.hxaco");
 /// Bare lowercase SHA-256 of [`GEMM_MQ6G256V2_RESIDUAL_PM_GFX1100`], without a newline.
@@ -5373,7 +5610,7 @@ pub const RAON_RDA_PREPARE_SRC: &str = include_str!("../../../kernels/src/raon_r
 /// `gated_delta_net_vector_serial_f32_pm_gfx1100` and `causal_conv_depthwise_silu_rows_f32_pm_gfx1100`,
 /// the card-judged hipcc candidates `R2Rda-05-rs-tv8-prio` / `R1Conv-04-rpw32-k4` sealed by
 /// route A (`scripts/pm-hip-twin.sh`); incumbent kernargs, bit-identical output. Selected by
-/// `gated_delta_vector_pm` (`HIPFIRE_GATED_DELTA_VECTOR_PM=0` restores hipcc).
+/// `gated_delta_vector_pm`.
 pub const GATED_DELTA_VECTOR_PM_GFX1100: &[u8] =
     include_bytes!("../../../kernels/gated_delta_vector_pm_gfx1100.hxaco");
 /// Bare lowercase SHA-256 of [`GATED_DELTA_VECTOR_PM_GFX1100`], without a newline.
@@ -5383,8 +5620,7 @@ pub const GATED_DELTA_VECTOR_PM_GFX1100_SHA256: &str =
 /// `gated_delta_net_vector_serial_f32_pm_gfx1201` / `causal_conv_depthwise_silu_rows_f32_pm_gfx1201`), compiled for
 /// gfx1201 with the runtime JIT argv, card-judged bit-identical on the R9700 (`R2Rda-05-rs-tv8-prio` 0.373x,
 /// `R1Conv-04-rpw32-k4` 0.203x) and sealed by route A (`scripts/pm-hip-twin.sh`). Selected by
-/// `gated_delta_vector_pm` on exact gfx1201 (conv: in-place history only;
-/// `HIPFIRE_GATED_DELTA_VECTOR_PM=0` restores hipcc).
+/// `gated_delta_vector_pm` on exact gfx1201 (conv: in-place history only).
 pub const GATED_DELTA_VECTOR_PM_GFX1201: &[u8] =
     include_bytes!("../../../kernels/gated_delta_vector_pm_gfx1201.hxaco");
 /// Bare lowercase SHA-256 of [`GATED_DELTA_VECTOR_PM_GFX1201`], without a newline.
@@ -5392,7 +5628,7 @@ pub const GATED_DELTA_VECTOR_PM_GFX1201_SHA256: &str =
     include_str!("../../../kernels/gated_delta_vector_pm_gfx1201.hxaco.sha256");
 /// gfx1151 PM twin of the chunked-GDN recurrence kernel `gated_delta_chunk_gate_wmma_pm_gfx1151` (F32 / Q8-scratch state): the shipped hipcc kernel under
 /// a renamed symbol, sealed by route A (`scripts/pm-hip-twin.sh`; `.text` sha256 equal to the incumbent compiled
-/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm` (`HIPFIRE_GDN_CHUNK_PM=0` restores hipcc).
+/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm`.
 pub const GATED_DELTA_CHUNK_PM_GFX1151: &[u8] =
     include_bytes!("../../../kernels/gated_delta_chunk_pm_gfx1151.hxaco");
 /// Bare lowercase SHA-256 of [`GATED_DELTA_CHUNK_PM_GFX1151`], without a newline.
@@ -5400,7 +5636,7 @@ pub const GATED_DELTA_CHUNK_PM_GFX1151_SHA256: &str =
     include_str!("../../../kernels/gated_delta_chunk_pm_gfx1151.hxaco.sha256");
 /// gfx1151 PM twin of the chunked-GDN recurrence kernel `gated_delta_chunk_gate_wmma_arena_pm_gfx1151` (NPU trunk BF16 arena `z`): the shipped hipcc kernel under
 /// a renamed symbol, sealed by route A (`scripts/pm-hip-twin.sh`; `.text` sha256 equal to the incumbent compiled
-/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm` (`HIPFIRE_GDN_CHUNK_PM=0` restores hipcc).
+/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm`.
 pub const GATED_DELTA_CHUNK_ARENA_PM_GFX1151: &[u8] =
     include_bytes!("../../../kernels/gated_delta_chunk_arena_pm_gfx1151.hxaco");
 /// Bare lowercase SHA-256 of [`GATED_DELTA_CHUNK_ARENA_PM_GFX1151`], without a newline.
@@ -5408,7 +5644,7 @@ pub const GATED_DELTA_CHUNK_ARENA_PM_GFX1151_SHA256: &str =
     include_str!("../../../kernels/gated_delta_chunk_arena_pm_gfx1151.hxaco.sha256");
 /// gfx1151 PM twin of the chunked-GDN recurrence kernel `gated_delta_chunk_gate_q8_wmma_pm_gfx1151` (inline plain-Q8 state): the shipped hipcc kernel under
 /// a renamed symbol, sealed by route A (`scripts/pm-hip-twin.sh`; `.text` sha256 equal to the incumbent compiled
-/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm` (`HIPFIRE_GDN_CHUNK_PM=0` restores hipcc).
+/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm`.
 pub const GATED_DELTA_CHUNK_Q8_PM_GFX1151: &[u8] =
     include_bytes!("../../../kernels/gated_delta_chunk_q8_pm_gfx1151.hxaco");
 /// Bare lowercase SHA-256 of [`GATED_DELTA_CHUNK_Q8_PM_GFX1151`], without a newline.
@@ -5416,7 +5652,7 @@ pub const GATED_DELTA_CHUNK_Q8_PM_GFX1151_SHA256: &str =
     include_str!("../../../kernels/gated_delta_chunk_q8_pm_gfx1151.hxaco.sha256");
 /// gfx1151 PM twin of the chunked-GDN recurrence kernel `gated_delta_chunk_gate_q8_wmma_arena_pm_gfx1151`: the shipped hipcc kernel under
 /// a renamed symbol, sealed by route A (`scripts/pm-hip-twin.sh`; `.text` sha256 equal to the incumbent compiled
-/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm` (`HIPFIRE_GDN_CHUNK_PM=0` restores hipcc).
+/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm`.
 pub const GATED_DELTA_CHUNK_Q8_ARENA_PM_GFX1151: &[u8] =
     include_bytes!("../../../kernels/gated_delta_chunk_q8_arena_pm_gfx1151.hxaco");
 /// Bare lowercase SHA-256 of [`GATED_DELTA_CHUNK_Q8_ARENA_PM_GFX1151`], without a newline.
@@ -5424,7 +5660,7 @@ pub const GATED_DELTA_CHUNK_Q8_ARENA_PM_GFX1151_SHA256: &str =
     include_str!("../../../kernels/gated_delta_chunk_q8_arena_pm_gfx1151.hxaco.sha256");
 /// gfx1100 PM twin of the chunked-GDN recurrence kernel `gated_delta_chunk_gate_wmma_pm_gfx1100` (F32 / Q8-scratch state): the shipped hipcc kernel under
 /// a renamed symbol, sealed by route A (`scripts/pm-hip-twin.sh`; `.text` sha256 equal to the incumbent compiled
-/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm` (`HIPFIRE_GDN_CHUNK_PM=0` restores hipcc).
+/// with the identical hipcc argv). Selected by `gated_delta_chunk_pm`.
 pub const GATED_DELTA_CHUNK_PM_GFX1100: &[u8] =
     include_bytes!("../../../kernels/gated_delta_chunk_pm_gfx1100.hxaco");
 /// Bare lowercase SHA-256 of [`GATED_DELTA_CHUNK_PM_GFX1100`], without a newline.
@@ -5433,7 +5669,7 @@ pub const GATED_DELTA_CHUNK_PM_GFX1100_SHA256: &str =
 /// gfx1100 PM twin of `gemm_mq4g256v2_moe_grouped_wmma_k2` (F32 entry):
 /// `gemm_mq4g256v2_moe_grouped_wmma_k2_pm_gfx1100`, the card-judged `R1Moe-04-xlds-w4-t2` candidate
 /// (64 rows per 128-lane block, tile_run 2, X through LDS) sealed by route A; same kernargs,
-/// bit-identical. Selected by `moe_grouped_k2_pm` (`HIPFIRE_MOE_GROUPED_K2_PM=0` restores hipcc).
+/// bit-identical. Selected by `moe_grouped_k2_pm`.
 pub const GEMM_MQ4G256V2_MOE_GROUPED_K2_PM_GFX1100: &[u8] =
     include_bytes!("../../../kernels/gemm_mq4g256v2_moe_grouped_k2_pm_gfx1100.hxaco");
 /// Bare lowercase SHA-256 of [`GEMM_MQ4G256V2_MOE_GROUPED_K2_PM_GFX1100`], without a newline.
@@ -5442,8 +5678,7 @@ pub const GEMM_MQ4G256V2_MOE_GROUPED_K2_PM_GFX1100_SHA256: &str =
 /// Exact-gfx1100 MQ6 residual hipcc "pk twin" ports `gemm_mq6g256v2_residual_gfx1100_port_w8n256`
 /// (tile 128x256, block 256) and `..._w4n128` (tile 64x128, block 128): the card-proven
 /// `R2Mq6-01-pk-w8n256` / `R2Mq6-04-pk-w4n128` candidates, same `A,X,Y,M,K,N` kernargs and bytes
-/// as `gemm_mq6g256v2_residual_wmma_gfx11_mw8_lds`. Selected by `mq6_resid_gfx1100_route`
-/// (`HIPFIRE_MQ6_RESID_PORT_GFX1100=0` restores the PM twin / hipcc MW8).
+/// as `gemm_mq6g256v2_residual_wmma_gfx11_mw8_lds`. Selected by `mq6_resid_gfx1100_route`.
 pub const GEMM_MQ6G256V2_RESIDUAL_GFX1100_PORT_SRC: &str =
     include_str!("../../../kernels/src/gemm_mq6g256v2_residual_gfx1100_port.hip");
 /// gfx11 GEMM v2 "V2B" symmetric IU4 prefill tile (M256xN256, 16 waves, two
@@ -5457,42 +5692,18 @@ pub const GEMM_MQ4G256V2_RESIDUAL_IU4_V2B_GFX11_SRC: &str =
 // wmma_i32_16x16x32_iu4_w32_gfx12 directly (K=32/call, int32x2/lane,
 // k_grp=tid>>4 lane split, contiguous-row C — same conventions as the gfx12
 // iu8 MMQ). Same 7-arg ABI and block_i4_128 activations as the gfx11 iu4
-// kernel. Opt-in through HIPFIRE_IU4_PREFILL on gfx1201 (default off). Same
+// kernel. Opt-in through HIPFIRE_IU4_PREFILL on gfx1201 (default off). The
 // module adds the F1-lite `gemm_mq4g256v2_gate_up_silu_mmq_iu4` entry (G, U,
 // Xq, H, M, K, N: gate/up rows address-interleaved, stores h = silu(g)*u).
-pub const GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_SRC: &str = concat!(
-    include_str!("../../../kernels/src/block_i4_128_quant.hip"),
-    include_str!("../../../kernels/src/gemm_mq4g256v2_residual_mmq_iu4.gfx12.hip")
-);
-pub const GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_SYMFOLD_SRC: &str = concat!(
-    "#define IU4_SYMMETRIC_FOLD 1\n",
-    "#define gemm_mq4g256v2_residual_mmq_iu4 gemm_mq4g256v2_residual_mmq_iu4_symfold\n",
-    "#define gemm_mq4g256v2_residual_mmq_iu4_full_add gemm_mq4g256v2_residual_mmq_iu4_full_add_symfold\n",
-    "#define gemm_mq4g256v2_residual_mmq_iu4_full_set gemm_mq4g256v2_residual_mmq_iu4_full_set_symfold\n",
-    "#define gemm_mq4g256v2_gate_up_silu_mmq_iu4 gemm_mq4g256v2_gate_up_silu_mmq_iu4_symfold\n",
-    include_str!("../../../kernels/src/block_i4_128_quant.hip"),
-    include_str!("../../../kernels/src/gemm_mq4g256v2_residual_mmq_iu4.gfx12.hip")
-);
-// gfx1201 banded CTA raster + wide b128 epilogue builds of the two modules
-// above (`IU4_G12_RASTER`, see the kernel header): same math, bit-identical
-// outputs, `_g12r` symbols. Default on gfx1201; `HIPFIRE_G12_RASTER=0`
-// selects the incumbent modules.
+// Built with the gfx1201 banded CTA raster + wide b128 epilogue
+// (`IU4_G12_RASTER`, see the kernel header, `_g12r` symbols); it serves
+// asymmetric MQ4V2 weights (symmetric ones take the `_b1` bundle or V3).
 pub const GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_G12R_SRC: &str = concat!(
     "#define IU4_G12_RASTER 1\n",
     "#define gemm_mq4g256v2_residual_mmq_iu4 gemm_mq4g256v2_residual_mmq_iu4_g12r\n",
     "#define gemm_mq4g256v2_residual_mmq_iu4_full_add gemm_mq4g256v2_residual_mmq_iu4_full_add_g12r\n",
     "#define gemm_mq4g256v2_residual_mmq_iu4_full_set gemm_mq4g256v2_residual_mmq_iu4_full_set_g12r\n",
     "#define gemm_mq4g256v2_gate_up_silu_mmq_iu4 gemm_mq4g256v2_gate_up_silu_mmq_iu4_g12r\n",
-    include_str!("../../../kernels/src/block_i4_128_quant.hip"),
-    include_str!("../../../kernels/src/gemm_mq4g256v2_residual_mmq_iu4.gfx12.hip")
-);
-pub const GEMM_MQ4G256V2_RESIDUAL_MMQ_IU4_GFX12_SYMFOLD_G12R_SRC: &str = concat!(
-    "#define IU4_SYMMETRIC_FOLD 1\n",
-    "#define IU4_G12_RASTER 1\n",
-    "#define gemm_mq4g256v2_residual_mmq_iu4 gemm_mq4g256v2_residual_mmq_iu4_symfold_g12r\n",
-    "#define gemm_mq4g256v2_residual_mmq_iu4_full_add gemm_mq4g256v2_residual_mmq_iu4_full_add_symfold_g12r\n",
-    "#define gemm_mq4g256v2_residual_mmq_iu4_full_set gemm_mq4g256v2_residual_mmq_iu4_full_set_symfold_g12r\n",
-    "#define gemm_mq4g256v2_gate_up_silu_mmq_iu4 gemm_mq4g256v2_gate_up_silu_mmq_iu4_symfold_g12r\n",
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
     include_str!("../../../kernels/src/gemm_mq4g256v2_residual_mmq_iu4.gfx12.hip")
 );
@@ -5508,6 +5719,10 @@ pub const GEMM_MQ3V25_RESIDUAL_MMQ_IU4_GFX12_SRC: &str = concat!(
     include_str!("../../../kernels/src/block_i4_128_quant.hip"),
     include_str!("../../../kernels/src/gemm_mq3v25_residual_mmq_iu4.gfx12.hip")
 );
+/// gfx1151 symmetric qt49 (MQ3V25) A4 full-tile V2B consumer
+/// (`gemm_mq3v25_residual_iu4_v2b`; [N/256, M/256, 1], [32,16,1], LDS 65536).
+pub const GEMM_MQ3V25_RESIDUAL_IU4_V2B_GFX11_SRC: &str =
+    include_str!("../../../kernels/src/gemm_mq3v25_residual_iu4_v2b.gfx11.hip");
 /// gfx1100 symmetric qt49 (MQ3V25) A4 full-tile V2C consumer
 /// (`gemm_mq3v25_residual_iu4_v2c`; [N/128, M/128, 1], [32,8,1], LDS 32768).
 pub const GEMM_MQ3V25_RESIDUAL_IU4_V2C_GFX11_SRC: &str =
@@ -5541,9 +5756,8 @@ pub fn scheduler_profile_for_module(arch: &str, name: &str) -> radiowave::Schedu
     }
 }
 
-// gfx1201 K1 lean-issue IU4 (default on; `HIPFIRE_G12_IU4_V3=0` restores
-// `_symfold_g12r`; also the fallback for shapes the builder `_b1` rejects): same
-// launch geometry as the shipping `_symfold_g12r` module. The ADD entry appends
+// gfx1201 K1 lean-issue IU4 (the symmetric module; also the fallback for shapes
+// the builder `_b1` rejects). The ADD entry appends
 // a gate pointer (null in its old mode) for the runtime shared-sigmoid epilogue.
 // Compile defines match that build (symmetric fold + banded raster; A4C2 from hipcc).
 // Entrypoints carry `_v3` (macro-renamed if the .hip still uses bare names).
@@ -5679,8 +5893,7 @@ pub const MQ4V2_FP8_FRAGMENT_REPACK_GFX1201: &[u8] =
 /// bank-placed (`t + (j^2)`), the per-epoch scale shares broadcast by
 /// `ds_swizzle_b32` instead of DPP `row_share` moves, and the SET's stores
 /// issued during its last epoch. Dispatched by `v2b_pm_entry` (gemm.rs) on
-/// gfx1151 only; `HIPFIRE_V2B_PM=0` opts out to hipcc,
-/// `HIPFIRE_V2B_PM_BUNDLE=<path>` loads another builder bundle (e.g. the
+/// gfx1151 only; `HIPFIRE_V2B_PM_BUNDLE=<path>` loads another builder bundle (e.g. the
 /// previous one) instead.
 /// SHA-256 c2890da64946418b3112565dcc0d8cd2d262fb6f085d63fc1265414822b517d1
 /// (485d21ba with the `.comment` stamp replaced by `hipfire peacemaker native-emit`;
@@ -5696,8 +5909,8 @@ pub const GEMM_MQ4G256V2_RESIDUAL_IU4_PM_V2B_GFX1151: &[u8] =
 /// `fused_silu_hin_rotate_mq_i4_batched` on its own h, and the stage-1 retile
 /// twin `gemm_mq4g256v2_gate_up_silu_iu4_pm_v2b_m512_gfx1151` (same ABI and h
 /// bits as the V2B SiLU entry). Selected on exact gfx1151 V2B admission only
-/// via `HIPFIRE_V2B_A4_EPI` (fused by default; `retile` selects the twin,
-/// `0` the unfused path); `HIPFIRE_V2B_A4_PM_BUNDLE=<path>` loads another
+/// via `HIPFIRE_V2B_A4_EPI` (fused by default; `retile` selects the twin);
+/// `HIPFIRE_V2B_A4_PM_BUNDLE=<path>` loads another
 /// bundle instead. Since 0.4.2 the epilogue's panel-retire barrier waits for
 /// the round-0 panel loads (`s_waitcnt lgkmcnt(0)`): without it a WGP's other
 /// CU could overwrite a panel row before this wave read it, which made the
@@ -5777,6 +5990,13 @@ pub const GEMM_MQ4G256V2_RESIDUAL_MMQ_I8_GFX11_T256_SRC: &str = concat!(
     "#define I8_TILE 256\n",
     include_str!("../../../kernels/src/block_i8_128_quant.hip"),
     include_str!("../../../kernels/src/gemm_mq4g256v2_residual_mmq_i8.gfx11.hip")
+);
+/// gfx1100 Lloyd A8 twin: the i8 schedule with publish-time v_perm codebook
+/// expansion (amortized like the X128 pack stage), signed-B codes and the zp'
+/// analytic correction. Tile128-only (36864 B LDS = 1 CTA/WGP).
+pub const GEMM_MQ4G256V2_RESIDUAL_MMQ_I8_LLOYD_GFX11_SRC: &str = concat!(
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    include_str!("../../../kernels/src/gemm_mq4g256v2_residual_mmq_i8_lloyd.gfx11.hip")
 );
 /// gfx1100/gfx1151 exact-INT8 MQ6G256V2 prefill GEMM (`gemm_mq6g256v2_mmq_i8_set{,_bf16}_gfx11`,
 /// 128x128 tile, 512 threads; dynamic LDS `MQ6_I8_GFX11_LDS_BYTES` = 32768): the `block_i8_128`
@@ -5970,6 +6190,11 @@ pub const GEMM_MQ4G256V2_WMMA_GFX1151_XLDS_SRC: &str =
 /// file/module so the opt-in path cannot alter the certified base gfx11 object.
 pub const GEMM_GATE_UP_MQ4G256V2_WMMA_GFX11_BT_SRC: &str =
     include_str!("../../../kernels/src/gemm_gate_up_mq4g256v2_wmma_gfx11_bt.hip");
+/// T0 experiment twin for the gfx11 MQ4V2-Lloyd prefill port: the gate/up BT
+/// TU with per-tensor centered f16 codebooks (16 kernarg dwords staged to
+/// LDS). Distinct `_lloyd` symbols so the module cannot alias uniform.
+pub const GEMM_GATE_UP_MQ4G256V2_WMMA_GFX11_BT_LUT_SRC: &str =
+    include_str!("../../../kernels/src/gemm_gate_up_mq4g256v2_wmma_gfx11_bt_lloyd.hip");
 /// Exact-gfx1100 N<=16 RAW-slab LDS-stage gate+up (MQ4V2).
 /// Sister of residual `GEMM_MQ4G256V2_RESIDUAL_WMMA_GFX1100_LDSSTAGE_SRC` and
 /// the gfx12 gate_up ldsstage: packed DEQUANT_A_FRAG_PK consume, half16 WMMA,
@@ -6287,12 +6512,6 @@ fp8_v2_symfold_source!(
     "",
     "gemm_gate_up_mq4g256v2_wmma_fp8_v2_b128x128_gfx1201_symfold"
 );
-/// Paired-row gate/up computes h in the gate output, preserving the two-plane
-/// ABI while leaving the up output untouched.
-pub const GEMM_GATE_UP_MQ4G256V2_WMMA_FP8_GFX12_V2_B128X128_SILU_H_SRC: &str = concat!(
-    "#define HIPFIRE_FP8_SYMFOLD 1\n#define HIPFIRE_FP8_SILU_H 1\n#define HIPFIRE_FP8_V2_TILE 1\n#define HIPFIRE_FP8_V2_BM 128\n#define HIPFIRE_FP8_V2_BN 128\n#define HIPFIRE_FP8_V2_BK 64\n#define HIPFIRE_FP8_V2_WAVES 8\n#define HIPFIRE_FP8_GATEUP_KERNEL gemm_gate_up_mq4g256v2_wmma_fp8_v2_b128x128_gfx1201_silu_h\n",
-    include_str!("../../../kernels/src/gemm_gate_up_mq4g256v2_wmma_fp8.gfx12.hip")
-);
 /// Compact bf16-h twin: the gate allocation stores row-major h in 2-byte
 /// RNE bf16 elements; the f32-h symbol and arithmetic stay unchanged.
 pub const GEMM_GATE_UP_MQ4G256V2_WMMA_FP8_GFX12_V2_B128X128_SILU_H_BF16_SRC: &str = concat!(
@@ -6444,6 +6663,11 @@ pub const GEMM_QKVZA_MQ4G256V2_WMMA_SRC: &str =
 /// unchanged.
 pub const GEMM_QKVZA_MQ4G256V2_WMMA_GFX11_BT_SRC: &str =
     include_str!("../../../kernels/src/gemm_qkvza_mq4g256v2_wmma_gfx11_bt.hip");
+/// T0 experiment twin for the gfx11 MQ4V2-Lloyd prefill port: the QKVZA BT
+/// TU with per-tensor centered f16 codebooks (32 kernarg dwords staged to
+/// LDS). Distinct `_lloyd` symbols so the module cannot alias uniform.
+pub const GEMM_QKVZA_MQ4G256V2_WMMA_GFX11_BT_LUT_SRC: &str =
+    include_str!("../../../kernels/src/gemm_qkvza_mq4g256v2_wmma_gfx11_bt_lloyd.hip");
 pub const GEMM_QKVZA_MQ5G256V2_WMMA_SRC: &str =
     include_str!("../../../kernels/src/gemm_qkvza_mq5g256v2_wmma.hip");
 pub const GEMM_QKVZA_MQ6G256V2_WMMA_SRC: &str =
@@ -6564,6 +6788,11 @@ pub const GEMM_QKV_MQ4G256V2_WMMA_SRC: &str =
 /// leaves the base gfx11 and other-arch objects unchanged.
 pub const GEMM_QKV_MQ4G256V2_WMMA_GFX11_BT_SRC: &str =
     include_str!("../../../kernels/src/gemm_qkv_mq4g256v2_wmma_gfx11_bt.hip");
+/// T0 experiment twin for the gfx11 MQ4V2-Lloyd prefill port: the QKV BT TU
+/// with per-tensor centered f16 codebooks (24 kernarg dwords staged to LDS).
+/// Distinct `_lloyd` symbols so the module cannot alias uniform.
+pub const GEMM_QKV_MQ4G256V2_WMMA_GFX11_BT_LUT_SRC: &str =
+    include_str!("../../../kernels/src/gemm_qkv_mq4g256v2_wmma_gfx11_bt_lloyd.hip");
 /// Exact-gfx1201 MQ4V2 QKV batch-tiled production kernel (BT8).
 /// Sister of GEMM_QKV_MQ4G256V2_WMMA_GFX11_BT_SRC / gfx12 base: half8 +
 /// gfx12 WMMA, 136 B dual-half headers, with the validated BT8 default.
@@ -7053,7 +7282,16 @@ pub const FUSED_QKVZA_MQ4G256V2_LUT_SRC: &str = concat!(
     "#define HIPFIRE_MQ4G256V2_LUT 1\n#define HIPFIRE_QKVZA_KERNEL_NAME fused_qkvza_mq4g256v2_lloyd\n",
     "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
     include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
-    include_str!("../../../kernels/src/fused_qkvza_mq4g256v2.hip")
+    include_str!("../../../kernels/src/fused_qkvza_mq4g256v2_lloyd.hip")
+);
+/// Lloyd LUT + R-hoist_x32 twin (D4): same as `FUSED_QKVZA_MQ4G256V2_LUT_SRC`
+/// plus the plain-float4 x-hoist schedule (K-agnostic; selected for exact
+/// gfx1100). Distinct symbol so the module cannot alias the generic one.
+pub const FUSED_QKVZA_MQ4G256V2_LUT_HOIST_X32_GFX1100_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4G256V2_LUT 1\n#define HIPFIRE_RDNA3_QKVZA_HOIST_X32 1\n#define HIPFIRE_QKVZA_KERNEL_NAME fused_qkvza_mq4g256v2_lloyd_hoist_x32_gfx1100\n",
+    "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
+    include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
+    include_str!("../../../kernels/src/fused_qkvza_mq4g256v2_lloyd.hip")
 );
 pub const FUSED_QKVZA_MQ4G256V2_K2048_HOIST_X32_GFX1100_SRC: &str = concat!(
     "#define HIPFIRE_RDNA3_QKVZA_K2048 1\n",
@@ -7397,7 +7635,7 @@ pub const FUSED_QKV_MQ4G256V2_LUT_SRC: &str = concat!(
     "#define HIPFIRE_MQ4G256V2_LUT 1\n#define HIPFIRE_QKV_KERNEL_NAME fused_qkv_mq4g256v2_lloyd\n",
     "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
     include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
-    include_str!("../../../kernels/src/fused_qkv_mq4g256v2.hip")
+    include_str!("../../../kernels/src/fused_qkv_mq4g256v2_lloyd.hip")
 );
 pub const FUSED_QKV_MQ5G256V2_SRC: &str = concat!(
     "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
@@ -7833,42 +8071,58 @@ pub const QWEN4_GEMV_Q8_0_SRC: &str = concat!(
 /// [`QWEN4_GEMV_BF16_XF32_SRC`] and [`QWEN4_GEMV_Q8_0_SRC`].
 pub const QWEN4_DECODE_HEAD_FUSE_SRC: &str =
     include_str!("../../../kernels/src/qwen4_decode_head_fuse.hip");
-/// Module `qwen4_gemv_bf16_xf32_otile` (`HIPFIRE_QWEN4_BF16_ROWS_OTILE`, default
-/// off, exact gfx1201): output-tiled `gemv_bf16_xf32_k4_rows_otile_r2..r8` and
+/// Module `qwen4_gemv_bf16_xf32_otile` (exact gfx1201): output-tiled `gemv_bf16_xf32_k4_rows_otile_r2..r8` and
 /// `gemv_bf16_xf32_x4_rows_otile_r2..r8`, byte-identical to the
 /// [`QWEN4_GEMV_BF16_XF32_SRC`] `_k4_rows_r<R>` / `_x4_rows_r<R>` entries
 /// (verbatim incumbent per-output arithmetic, activation loads shared across
 /// outputs). Standalone source.
 pub const QWEN4_GEMV_BF16_XF32_OTILE_SRC: &str =
     include_str!("../../../kernels/src/qwen4_gemv_bf16_xf32_otile.hip");
-/// Module `qwen4_gemv_bf16_xf32_lane_allrows` (`HIPFIRE_QWEN4_LANE_HC_ALLROWS`, default
-/// on, `=0` kills it, exact gfx1201): `gemv_bf16_xf32_k4_rows_lane_t8`, the HC k4 rows GEMV of 9..=64
+/// Module `qwen4_gemv_q8g` (exact gfx1201): the Q8G256 decode-copy GEMVs of the Qwen4-35B-A3B
+/// HC mixers (K-split HC down with the HC activation epilogue, plain rows GEMV) for one to eight
+/// activation rows, and the BF16 -> Q8G256 requantizer. Every output row is bitwise the R = 1
+/// launch's on that activation row. Standalone source.
+pub const QWEN4_GEMV_Q8G_SRC: &str = include_str!("../../../kernels/src/qwen4_gemv_q8g.hip");
+/// Module `qwen4_gemv_bf16_xf32_lane_allrows` (on for exact gfx1201 and gfx942 only):
+/// `gemv_bf16_xf32_k4_rows_lane_t8`, the HC k4 rows GEMV of 9..=64
 /// rows (the lane step's all-rows HC read down / write gates) in ONE launch, grid
 /// `[m, ceil(rows / 8)]`, the partial last tile included. Standalone source holding the
 /// incumbent `gemv_bf16_xf32_row_multi` / `_k4_rows_body` device arithmetic verbatim.
 pub const QWEN4_GEMV_BF16_XF32_LANE_ALLROWS_SRC: &str =
     include_str!("../../../kernels/src/qwen4_gemv_bf16_xf32_lane_allrows.gfx1201.hip");
-/// Module `qwen4_gemv_bf16_xf32_allrows` (`HIPFIRE_QWEN4_BF16_ALLROWS`, default on, `=0` kills
-/// it, exact gfx1201): `gemv_bf16_xf32_x4_rows_allrows_m<TM>t<TN>`, up to four BF16 matrices over
+/// Module `qwen4_gemv_bf16_xf32_allrows` (exact gfx1201): `gemv_bf16_xf32_x4_rows_allrows_m<TM>t<TN>`, up to four BF16 matrices over
 /// 9..=64 activation rows in ONE launch (the MoE call's router, selector, shared gate/up and shared
 /// down). Each output is bitwise the single-row `gemv_bf16_xf32` value (verbatim per-lane chains,
 /// fold and shuffle tree); weights are loaded once per output tile and applied to every row.
 /// Standalone source.
 pub const QWEN4_GEMV_BF16_XF32_ALLROWS_SRC: &str =
     include_str!("../../../kernels/src/qwen4_gemv_bf16_xf32_allrows.gfx1201.hip");
+/// Module `qwen4_gemv_bf16_xf32_dec35` (exact gfx1201): the Qwen4 35B-A3B single-token BF16 decode
+/// GEMVs specialised on their shapes: `gemv_bf16_xf32_k4_k8192_dec` (HC down and block-inject,
+/// K = 8192), `gemv_bf16_xf32_x4_k2048_dec` (router, selector, shared gate/up and the PLE
+/// projections, K = 2048) and `gemv_bf16_xf32_bf16_scaled_add_k512_dec` (shared-expert down, K =
+/// 512). Each output is bitwise the incumbent `qwen4_gemv_bf16_xf32` / `gemv_bf16_xf32` entry's
+/// (same per-lane chains, fold, pairing tree and epilogue). Standalone source.
+pub const QWEN4_GEMV_BF16_XF32_DEC35_SRC: &str =
+    include_str!("../../../kernels/src/qwen4_gemv_bf16_xf32_dec35.gfx1201.hip");
+/// Module `qwen4_hyper_write_norm_h2048` (exact gfx1201 and exact gfx1151): `hyper_write_norm_h2048_f32`, the
+/// `hyper_write_norm_f32` HC write + next-read norm (+ next write's k4 gate quarters, + absorbed
+/// clear) of `qwen4_gemv_bf16_xf32.hip` at the Qwen4 35B stream width (hidden 2048). Same
+/// expressions and orders at eight columns per thread; standalone source.
+pub const QWEN4_HYPER_WRITE_NORM_H2048_SRC: &str =
+    include_str!("../../../kernels/src/qwen4_hyper_write_norm_h2048.gfx1201.hip");
 /// Module `qsa_pooled_bf16_mirror` (`HIPFIRE_QWEN4_QSA_POOLED_BF16`, exact
 /// gfx1151): `qsa_pooled_f32_to_bf16_mirror`, the lossless high-half copy of
 /// the BF16-rounded F32 pooled index keys, and the lab exactness probe
 /// `qsa_pooled_f32_low_nonzero_count`.
 pub const QSA_POOLED_BF16_MIRROR_SRC: &str =
     include_str!("../../../kernels/src/qsa_pooled_bf16_mirror.hip");
-/// Module `qsa_decode_splitk` (`HIPFIRE_QWEN4_QSA_DECODE_SPLITK`: default on
-/// (exact gfx1151; `=0` kill switch); F32 K/V, head_dim 256, 1..8 rows, eager
-/// only): split-K QSA decode attention, `qsa_decode_splitk_partial_f32` plus
-/// `qsa_decode_splitk_combine_f32`. KLD-gated, not bit-exact.
+/// Module `qsa_decode_splitk` (F32 K/V on exact gfx1151, head_dim 256, 1..8 rows, eager
+/// only: `qsa_decode_splitk_partial_f32`; fp8 K/V with eight query heads per KV head on
+/// exact gfx1201, recorded or eager: `qsa_decode_splitk_partial_fp8`): split-K QSA decode
+/// attention, each partial plus `qsa_decode_splitk_combine_f32`. KLD-gated, not bit-exact.
 pub const QSA_DECODE_SPLITK_SRC: &str = include_str!("../../../kernels/src/qsa_decode_splitk.hip");
-/// Module `qsa_decode_splitkv_q8` (same `HIPFIRE_QWEN4_QSA_DECODE_SPLITK`
-/// switch; exact gfx1151 and gfx1100; q8 K/V, 24 query heads over 2 KV heads,
+/// Module `qsa_decode_splitkv_q8` (exact gfx1151 and gfx1100; q8 K/V, 24 query heads over 2 KV heads,
 /// head_dim 256, 1..=`few_row_limit` rows, eager only): split-KV QSA decode
 /// attention, `qsa_decode_splitkv_partial_q8` plus `qsa_decode_splitkv_merge_f32`;
 /// the q8 subset of f1771197a's `qsa_decode_splitkv.hip`. KLD-gated, not
@@ -7880,6 +8134,13 @@ pub const TOPK8_RESCORE_MQ6G256V2_SRC: &str = concat!(
     "#define HIPFIRE_TOPK8_RESCORE 1\n",
     include_str!("../../../kernels/src/topk8_select.hip"),
     include_str!("../../../kernels/src/qwen4_gemv_mq6g256v2.hip")
+);
+/// The MQ6G256V2 draft-head re-score at K = 2048 (the Qwen4-35B-A3B head,
+/// `Gpu::topk8_rescore_k`): `topk8_rescore_mq6g256v2_k2048`.
+pub const TOPK8_RESCORE_MQ6G256V2_K2048_SRC: &str = concat!(
+    include_str!("../../../kernels/src/topk8_select.hip"),
+    include_str!("../../../kernels/src/qwen4_gemv_mq6g256v2.hip"),
+    include_str!("../../../kernels/src/topk8_rescore_mq6g256v2_k2048.hip")
 );
 /// Module `topk8_rows_mq6g256v2` (`HIPFIRE_QWEN4_DRAFT_TOPK8_ROWS`, exact gfx1201): the row-batched
 /// MQ6G256V2 draft-head re-score (`Gpu::topk8_rescore_k2560_rows`), `topk8_partial_f32_rows` and
@@ -7948,7 +8209,7 @@ pub const GEMV_Q6K_SRC: &str = include_str!("../../../kernels/src/gemv_q6k.hip")
 /// RMSNorm: y[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps)
 pub const RMSNORM_SRC: &str = include_str!("../../../kernels/src/rmsnorm.hip");
 
-/// gfx1201 decode twin of `rmsnorm_f32` (`HIPFIRE_G12_DEC_NORM`): grid n/256
+/// Decode twin of `rmsnorm_f32` (exact gfx1201 and gfx1151): grid n/256
 /// per row, every workgroup recomputes the row's rms bit-identically and
 /// writes its own 256 outputs. Not in-place.
 pub const RMSNORM_ROWSPLIT_SRC: &str = include_str!("../../../kernels/src/rmsnorm_rowsplit.hip");
@@ -7957,6 +8218,10 @@ pub const RMSNORM_ROWSPLIT_SRC: &str = include_str!("../../../kernels/src/rmsnor
 /// Collapses (rmsnorm + memcpy + add_inplace) 3 launches into 1 (gemma4 L4).
 pub const RMSNORM_RESIDUAL_ADD_SRC: &str =
     include_str!("../../../kernels/src/rmsnorm_residual_add.hip");
+
+/// Exact Gemma4 Q/K/V RMSNorm and residual-add fusion kernels.
+pub const GEMMA4_RMSNORM_F32_SRC: &str =
+    include_str!("../../../kernels/src/gemma4_rmsnorm_f32.hip");
 
 /// gemma4 L3: fused per-head weighted q/k RMSNorm + q prescale + dual RoPE.
 /// Collapses (q_norm + k_norm + scale_f32(q) + rope) 4 launches into 1.
@@ -7996,13 +8261,9 @@ pub const DYNAMIC_CONV_F32_SRC: &str = include_str!("../../../kernels/src/dynami
 /// FLUX.1 2D axial RoPE for the MMDiT image rows, in-place. The existing
 /// `rope_2d_halfsplit_f32` uses the dots.ocr quarter-repeat layout, not
 /// FLUX's `axes_dim` axial split; this kernel matches the CPU `flux::rope_2d`
-/// exactly. See `kernels/src/rope_2d_flux_f32.hip`.
-pub const ROPE_2D_FLUX_F32_SRC: &str = include_str!("../../../kernels/src/rope_2d_flux_f32.hip");
-
-/// Tuned form of [`ROPE_2D_FLUX_F32_SRC`]: same math and same ABI, with the
-/// per-pair f64 `pow` replaced by an f32 `expf` (the exponent depends only on
-/// (axis, pair), never on the data), a bit-exact skip of zero-position axes,
-/// and one thread per (row, head, pair) so a wave reads contiguous memory.
+/// with the exponent as an f32 `expf` (it depends only on (axis, pair), never
+/// on the data), a bit-exact skip of zero-position axes, and one thread per
+/// (row, head, pair) so a wave reads contiguous memory.
 /// See `kernels/src/rope_2d_flux_f32_fast.hip`.
 pub const ROPE_2D_FLUX_F32_FAST_SRC: &str =
     include_str!("../../../kernels/src/rope_2d_flux_f32_fast.hip");
@@ -8245,7 +8506,7 @@ pub const FUSED_GATE_UP_MQ4G256V2_LUT_SRC: &str = concat!(
     "#define HIPFIRE_MQ4G256V2_LUT 1\n#define HIPFIRE_FUSED_GATE_UP_KERNEL fused_gate_up_mq4g256v2_lloyd\n",
     "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
     include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
-    include_str!("../../../kernels/src/fused_gate_up_mq4g256v2.hip")
+    include_str!("../../../kernels/src/fused_gate_up_mq4g256v2_lloyd.hip")
 );
 pub const FUSED_GATE_UP_MQ5G256V2_SRC: &str = concat!(
     "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
@@ -8437,6 +8698,12 @@ pub const KV_SLOT_DESC_H: &str = include_str!("../../../kernels/src/kv_slot_desc
 /// module keeps the legacy header and its exact source bytes.
 pub const KV_SLOT_DESC_PAGED_H: &str = include_str!("../../../kernels/src/kv_slot_desc_paged.h");
 
+/// VMM-backed shared paged (48-byte) KV descriptor — see
+/// `kernels/src/kv_slot_desc_vmm_paged.h`. Only `_vmm_paged` module variants
+/// compile against it; the arena-paged header and code objects are untouched.
+pub const KV_SLOT_DESC_VMM_PAGED_H: &str =
+    include_str!("../../../kernels/src/kv_slot_desc_vmm_paged.h");
+
 /// Assemble a descriptor-consuming kernel translation unit for the runtime
 /// compile (which has no `-I` to `kernels/src`): strip `body`'s
 /// `#include "kv_slot_desc.h"` and prepend the header. `paged == false`
@@ -8467,6 +8734,17 @@ pub fn kv_slot_desc_paged_source(body: &str, symbol: &str, paged_symbol: &str) -
     )
 }
 
+/// Source of the `_vmm_paged` variant of descriptor kernel `symbol` in
+/// `body`: the 48-byte VMM-paged header, with the body's symbol renamed by
+/// macro so the arena `_paged` module and its code object stay untouched.
+pub fn kv_slot_desc_vmm_paged_source(body: &str, symbol: &str, vmm_paged_symbol: &str) -> String {
+    let stripped = body
+        .replace("#include \"kv_slot_desc.h\"", "")
+        .replace("#include \"kv_slot_desc_paged.h\"", "")
+        .replace("#include \"kv_slot_desc_vmm_paged.h\"", "");
+    format!("#define {symbol} {vmm_paged_symbol}\n{KV_SLOT_DESC_VMM_PAGED_H}\n{stripped}")
+}
+
 /// Source of the paged (slot-engine) variant of a descriptor kernel launched
 /// through the FWHT/turbo assembler: `func` renamed to `paged_func` by
 /// macro, then the turbo header and the paged descriptor header in place of
@@ -8478,6 +8756,18 @@ pub fn kv_slot_fwht_paged_source(body: &str, func: &str, paged_func: &str) -> St
         .replace("#include \"kv_slot_desc.h\"", "")
         .replace("#include \"kv_slot_desc_paged.h\"", "");
     format!("#define {func} {paged_func}\n{TURBO_COMMON_H}\n{KV_SLOT_DESC_PAGED_H}\n{stripped}")
+}
+
+/// FWHT/turbo assembler variant of [`kv_slot_desc_vmm_paged_source`].
+pub fn kv_slot_fwht_vmm_paged_source(body: &str, func: &str, vmm_paged_func: &str) -> String {
+    let stripped = body
+        .replace("#include \"turbo_common.h\"", "")
+        .replace("#include \"kv_slot_desc.h\"", "")
+        .replace("#include \"kv_slot_desc_paged.h\"", "")
+        .replace("#include \"kv_slot_desc_vmm_paged.h\"", "");
+    format!(
+        "#define {func} {vmm_paged_func}\n{TURBO_COMMON_H}\n{KV_SLOT_DESC_VMM_PAGED_H}\n{stripped}"
+    )
 }
 
 /// Sliding-window variant of ATTENTION_Q8_0_KV_SRC. Adds a `window`
@@ -8629,8 +8919,7 @@ pub const ATTENTION_FP8_E4M3_FA2_GQA_FP8_GFX1201_SRC: &str = concat!(
 /// Q pre-convert and per-run body dispatches. Entry symbols include the direct
 /// packet plus benchmark-only partial/merge twins; the partial retains the
 /// shared pre-convert so the split oracle stays independent.
-/// JIT-only via the packet launcher behind `kernel.gfx12_fa_packet` (default
-/// on exact gfx1201; `false` opts out). The route-N/Q0/fwht3 objects are
+/// JIT-only via the packet launcher on exact gfx1201. The route-N/Q0/fwht3 objects are
 /// unaffected: the packet region preprocesses away without `HIPFIRE_FA2_PACKET`.
 pub const ATTENTION_FP8_E4M3_FA2_GQA_PACKET_GFX1201_SRC: &str = concat!(
     "#define HIPFIRE_FA2_PACKET 1\n",
@@ -8652,7 +8941,7 @@ pub const ATTENTION_FP8_E4M3_FA2_GQA_QRESIDENT_GFX1201_SRC: &str = concat!(
 /// per-row arithmetic, bit-identical output, with prefetched K/V tiles,
 /// transposed V loads, branch-free masking, bracketed fp8 code conversion
 /// in place of per-element IEEE division, and heaviest-first workgroups.
-/// Default on exact gfx1201 behind `kernel.attn_qresident_v2`.
+/// Exact gfx1201 only.
 pub const ATTENTION_FP8_E4M3_FA2_GQA_QRESIDENT_V2_GFX1201_SRC: &str = concat!(
     "#define HIPFIRE_FA2_QRESIDENT_V2 1\n",
     "#define HIPFIRE_FA2_FP8 1\n",
@@ -8680,8 +8969,8 @@ pub const ATTENTION_FP8_E4M3_FA2_GQA_QRESIDENT_V2_Q8_A3B_GFX1201_SRC: &str = con
 /// (`attention_fp8_e4m3_fa2_gqa_qresident_v2_q8_a4epi_gfx1201`): the same
 /// body; its epilogue emits the FA out-projection's A4 slab (the bytes
 /// `sigmoid_mul_rotate_x_mq_awq_i4_gil_gfx12_slab` forms from the f32 output)
-/// instead of the f32 output. Default on the exact gfx1201 A4 slab route;
-/// `HIPFIRE_A4_ATTN_EPI=0` restores the q8 body + producer pair.
+/// instead of the f32 output. Used on the exact gfx1201 A4 slab route;
+/// the q8 body + producer pair handles the other shapes.
 pub const ATTENTION_FP8_E4M3_FA2_GQA_QRESIDENT_V2_Q8_A4EPI_GFX1201_SRC: &str = concat!(
     "#define HIPFIRE_FA2_QRESIDENT_V2_Q8 1\n",
     "#define HIPFIRE_FA2_A4_EPILOGUE 1\n",
@@ -8713,8 +9002,7 @@ pub const ATTENTION_Q8_0_FA2_GQA_GFX11_SRC: &str =
 /// `attention_fa2_q_preconvert_gfx1151`, same kernargs and launch geometry,
 /// bit-identical outputs. Compiled `-mcumode` (in-source flag); heaviest
 /// q-tile first; conflict-free helper V stores; wave-uniform O-rescale skip.
-/// Selected by the gfx11 FA2 launcher on gfx1151 unless
-/// `HIPFIRE_GFX1151_FA2_TWIN=0`.
+/// Selected by the gfx11 FA2 launcher on gfx1151.
 pub const ATTENTION_Q8_0_FA2_GQA_GFX1151_SRC: &str =
     include_str!("../../../kernels/src/attention_q8_0_fa2_gqa.gfx1151.hip");
 
@@ -8747,6 +9035,44 @@ pub const ATTENTION_Q8_0_FA2_GQA_FWHT4K_GFX11_SRC: &str = concat!(
     "#define HIPFIRE_FA2_KMODE 4\n",
     include_str!("../../../kernels/src/turbo_common.h"),
     include_str!("../../../kernels/src/attention_q8_0_fa2_gqa.gfx11.hip")
+);
+
+/// gfx11 fwht4-K + lloyd4-V FA2 source (`HIPFIRE_FA2_KMODE=4`,
+/// `HIPFIRE_FA2_VMODE=4`): K fill identical to the FWHT4K module; V
+/// dequantizes lloyd4 records (`TURBO_C4_256`, 132 B/head) into the unchanged
+/// V plane. The body writes rotated-space O; the host launches
+/// `attention_fa2_o_postinvert_lloyd_gfx11` (same module build) on the same
+/// stream immediately after. Entries
+/// `attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11` (+ combo-specific
+/// pre-convert symbol; the post-invert symbol is shared across the lloyd-V
+/// combos — its body is (K,V)MODE-independent, first registration wins, and
+/// any future MODE dependence must mint distinct symbols like the
+/// pre-convert lane does). `turbo_common.h` prepended. JIT-only.
+pub const ATTENTION_Q8_0_FA2_GQA_FWHT4K_LLOYDV4_GFX11_SRC: &str = concat!(
+    "#define HIPFIRE_FA2_KMODE 4\n#define HIPFIRE_FA2_VMODE 4\n",
+    include_str!("../../../kernels/src/turbo_common.h"),
+    include_str!("../../../kernels/src/attention_q8_0_fa2_gqa_lloydv.gfx11.hip")
+);
+
+/// Gated Q16 + lloyd-V FILL twin of
+/// [`ATTENTION_Q8_0_FA2_GQA_FWHT4K_LLOYDV4_GFX11_SRC`]. The pre-split monolithic
+/// body admits Q16 and the warp-specialized lloyd-V FILL for KMODE4/VMODE4.
+/// Selected only by the typed `fa2_lloydv_q16` flag; the module name is
+/// unchanged and the kernel is byte-identical to the default path's output.
+pub const ATTENTION_Q8_0_FA2_GQA_FWHT4K_LLOYDV4_Q16_GFX11_SRC: &str = concat!(
+    "#define HIPFIRE_FA2_KMODE 4\n#define HIPFIRE_FA2_VMODE 4\n",
+    include_str!("../../../kernels/src/turbo_common.h"),
+    include_str!("../../../kernels/src/attention_q8_0_fa2_gqa_lloydv_q16.gfx11.hip")
+);
+
+/// gfx11 fwht3-K + lloyd3-V FA2 source (`HIPFIRE_FA2_KMODE=3`,
+/// `HIPFIRE_FA2_VMODE=3`): K fill identical to the FWHT3K module; V
+/// dequantizes lloyd3 records (`TURBO_C3_256`, 100 B/head). Same
+/// post-inverse discipline as the (4,4) combo. JIT-only.
+pub const ATTENTION_Q8_0_FA2_GQA_FWHT3K_LLOYDV3_GFX11_SRC: &str = concat!(
+    "#define HIPFIRE_FA2_KMODE 3\n#define HIPFIRE_FA2_VMODE 3\n",
+    include_str!("../../../kernels/src/turbo_common.h"),
+    include_str!("../../../kernels/src/attention_q8_0_fa2_gqa_lloydv.gfx11.hip")
 );
 
 /// Muse Glimmer-owned sliding-window variant of
@@ -8927,6 +9253,15 @@ pub const ATTENTION_FLASH_Q8_0_TILE_GQA_GFX1151_SRC: &str =
 /// gfx1151 only.
 pub const ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_GFX1151_SRC: &str =
     include_str!("../../../kernels/src/attention_flash_q8_0_tile_gqa_gemma.gfx1151.hip");
+/// Engine-lane twins of [`ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_GFX1151_SRC`]
+/// (`attention_flash_q8_0_tile_gqa_lanes_d256g2_gfx1151`, `..._d512g8_gfx1151`,
+/// HIPF-697): same TU with `GG_LANES=1`. Grid `[kv heads, y, rows]`,
+/// one lane per grid z; pair with `attention_flash_q8_0_reduce_skip_lanes`
+/// ([`ATTENTION_FLASH_Q8_0_REDUCE_SKIP_SRC`]). gfx1151 only.
+pub const ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_LANES_GFX1151_SRC: &str = concat!(
+    "#define GG_LANES 1\n",
+    include_str!("../../../kernels/src/attention_flash_q8_0_tile_gqa_gemma.gfx1151.hip")
+);
 /// gfx1151 twin of [`ATTENTION_FLASH_REDUCE_DSPLIT_GFX1201_SRC`]
 /// (`attention_flash_reduce_dsplit_gfx1151`): byte-identical to
 /// `attention_flash_q8_0_reduce` on the same partials, one workgroup per
@@ -9012,6 +9347,10 @@ pub const KV_CACHE_WRITE_ASYM_K_FWHT4_BATCHED_SRC: &str =
     include_str!("../../../kernels/src/kv_cache_write_asym_k_fwht4_batched.hip");
 pub const ATTENTION_FLASH_FWHT4_TILE_SRC: &str =
     include_str!("../../../kernels/src/attention_flash_fwht4_tile.hip");
+pub const ATTENTION_FLASH_FWHT4_TILE_GQA_GFX11_SRC: &str = concat!(
+    include_str!("../../../kernels/src/turbo_common.h"),
+    include_str!("../../../kernels/src/attention_flash_fwht4_tile_gqa.gfx11.hip")
+);
 pub const ATTENTION_FLASH_FWHT4_TILE_BATCHED_SRC: &str =
     include_str!("../../../kernels/src/attention_flash_fwht4_tile_batched.hip");
 pub const KV_CACHE_WRITE_ASYM_K_FWHT3_SRC: &str =
@@ -9101,6 +9440,11 @@ pub const FUSED_SIGMOID_ALPHA_GATE_SRC: &str =
 /// `sigmoid_f32(gate)` + `mul_f32(attn_out, gate, attn_out)`.
 pub const SIGMOID_MUL_SRC: &str = include_str!("../../../kernels/src/sigmoid_mul.hip");
 
+/// LFM3 attention output gate: per-head sigmoid broadcast over
+/// `[n_heads * head_dim]` — `out[i] *= sigmoid(gate[i / head_dim])`.
+pub const SIGMOID_HEAD_GATE_MUL_SRC: &str =
+    include_str!("../../../kernels/src/sigmoid_head_gate_mul.hip");
+
 /// Top-K=128 extraction over a logits vector. Lets the host sampler work
 /// on a 1 KB GPU-side candidate set instead of DtoH'ing the full 600 KB
 /// logits array. See kernel header for bit-exactness reasoning.
@@ -9123,7 +9467,13 @@ pub const ROPE_PARTIAL_INTERLEAVED_SRC: &str =
 pub const ROPE_PARTIAL_HALFSPLIT_SRC: &str =
     include_str!("../../../kernels/src/rope_partial_halfsplit.hip");
 
-/// gfx1201 decode twin of `rope_partial_halfsplit_f32` (`HIPFIRE_G12_DEC_NORM`):
+/// LFM3 zero-tail partial RoPE (`full_attention` layers, partial rotary
+/// factor < 1.0) — pairs (d, d + head_dim/2) at freq base^(-2d/head_dim),
+/// zero tail pass-through. See the kernel header for the HF layout.
+#[cfg(feature = "deltanet")]
+pub const ROPE_ZERO_TAIL_SRC: &str = include_str!("../../../kernels/src/rope_zero_tail.hip");
+
+/// Decode twin of `rope_partial_halfsplit_f32` (exact gfx1201 and gfx1151):
 /// one workgroup per head instead of one wave looping over all heads.
 #[cfg(feature = "deltanet")]
 pub const ROPE_PARTIAL_HALFSPLIT_HEADGRID_SRC: &str =
@@ -9374,6 +9724,21 @@ pub const GATED_DELTA_NET_Q8_FAST_SRC: &str = concat!(
     include_str!("../../../kernels/src/gated_delta_net_q8_fast.hip")
 );
 
+/// Multi-slot decode sibling of [`GATED_DELTA_NET_Q8_FAST_SRC`]: one launch
+/// advances up to four live slots. The scalar prefix (nt @64, frame @76) is
+/// kept so retained PM4 can patch the requant frame; lanes 1..3 are nine
+/// explicit pointer args each after that prefix so Resource wait sees every
+/// slot (312 B total). The entry lives in its own copy,
+/// `gated_delta_net_q8_fast_slots.hip` (the shipping file verbatim plus the
+/// macro-isolated slots entry): `gated_delta_net_q8_fast.hip` is a sha-pinned
+/// flagship source (tests/flagship_pack_coverage.rs) and stays byte-identical.
+pub const GATED_DELTA_NET_Q8_FAST_SLOTS_SRC: &str = concat!(
+    "#define HIPFIRE_GDN_DPP_REDUCE 1\n#define HIPFIRE_GDN_PREFETCH 1\n",
+    "#define HIPFIRE_GDN_SLOTS_BYVAL 1\n",
+    "#define HIPFIRE_GDN_KERNEL gated_delta_net_q8_fast_slots\n",
+    include_str!("../../../kernels/src/gated_delta_net_q8_fast_slots.hip")
+);
+
 /// FP32-continuation stream twin of [`GATED_DELTA_NET_Q8_FAST_SRC`]
 /// (`gated_delta_net_q8_fast_stream`): the same recurrence, DPP reduction and
 /// prefetch, plus explicit entry (Q8 / Q8+EF / FP32 `h0`) and exit (quantize /
@@ -9423,7 +9788,7 @@ pub const GDN_CHUNK_SCAN_SRC: &str =
     include_str!("../../../kernels/src/gdn_chunk_scan.gfx1201.hip");
 
 /// Exact-gfx1151 twin of [`GDN_CHUNK_SCAN_SRC`] (`gdn_chunk_scan_gfx1151`,
-/// `HIPFIRE_GFX1151_GDN_SCAN=0` opts out): the gfx1201 pipelined chunk loop
+/// exact gfx1151 only): the gfx1201 pipelined chunk loop
 /// with the gfx11 layouts, K staged transposed, one BV=64 value half per
 /// 256-thread workgroup (grid [2, 48]). Same LDS values, WMMA operands, order
 /// and roundings: byte-identical `out` and state.
@@ -9449,8 +9814,8 @@ pub const GDN_CHUNK_SCAN_BF16_SRC: &str = concat!(
     "#define GDN_SCAN_OUT_BF16 1\n#define GDN_CHUNK_SCAN_KERNEL gdn_chunk_scan_bf16\n",
     include_str!("../../../kernels/src/gdn_chunk_scan.gfx1201.hip")
 );
-/// One launch per layer of [`GDN_CHUNK_SCAN_BF16_SRC`] (`HIPFIRE_GDN_SCAN_MSEG`,
-/// default on): walks every 512-row commit segment in order, carrying the
+/// One launch per layer of [`GDN_CHUNK_SCAN_BF16_SRC`]:
+/// walks every 512-row commit segment in order, carrying the
 /// state between segments through the same q8/scale/EF round trip in
 /// registers; stores the state after the last segment only. Byte-identical
 /// `out` and state.
@@ -9602,8 +9967,8 @@ pub const CONV1D_SILU_SPLIT_QKNORM_B512_SRC: &str = concat!(
 /// alpha gate + 4-tap causal conv + SiLU + split + Q/K L2-norm + scale +
 /// repeat-interleave in ONE launch. Row-group tiled (R=32) so the token axis
 /// is parallel across groups; byte-exact vs the 3-launch sequence by the
-/// fmaf/shfl/order recipe in the source header. Default ON on exact gfx1201
-/// behind `HIPFIRE_GFX12_GDN_PRE_FUSED` (`=0` restores the 3-launch sequence).
+/// fmaf/shfl/order recipe in the source header. Exact gfx1201 only; other arches keep
+/// the 3-launch sequence.
 #[cfg(feature = "deltanet")]
 pub const GDN_PRE_BATCHED_GFX1201_SRC: &str =
     include_str!("../../../kernels/src/gdn_pre_batched.gfx1201.hip");
@@ -9881,6 +10246,19 @@ pub const ATTENTION_ROWS_SOFTMAX_SRC: &str =
 pub const ATTENTION_BAND_MASK_SRC: &str =
     include_str!("../../../kernels/src/attention_band_mask.hip");
 
+/// Bidirectional GQA ViT attention for the LFM3-VL vision tower: separate
+/// Q/K/V buffers with distinct head counts (16 Q / 8 KV). Grid=[n_heads, N].
+pub const VIT_ATTENTION_GQA_SRC: &str =
+    include_str!("../../../kernels/src/vit_attention_gqa_f32.hip");
+
+/// Exact (erf) GELU: 0.5 * x * (1 + erf(x/sqrt(2))). LFM3-VL projector uses
+/// nn.GELU(approximate="none") — distinct from `GELU_TANH_SRC`.
+pub const GELU_ERF_SRC: &str = include_str!("../../../kernels/src/gelu_erf_f32.hip");
+
+/// LFM3-VL vision conv layer: double-gated depthwise 2D convolution over the
+/// merge-grouped patch grid. Grid=[N, hidden]. See `conv2d_gated_f32.hip`.
+pub const CONV2D_GATED_SRC: &str = include_str!("../../../kernels/src/conv2d_gated_f32.hip");
+
 /// 2D rotary positional embedding for the Qwen3.5-VL vision tower. Rotates Q
 /// and K halves of the packed QKV buffer in-place using per-token cos/sin of
 /// size `head_dim/2`. See `kernels/src/apply_rope_2d_vision.hip`.
@@ -9892,12 +10270,12 @@ pub const APPLY_ROPE_2D_VISION_SRC: &str =
 /// `kernels/src/attention_dflash.hip` for the full contract.
 pub const ATTENTION_DFLASH_SRC: &str = include_str!("../../../kernels/src/attention_dflash.hip");
 
-/// Faithful non-causal sliding-window DFlash attention (scalar, tiled
+/// Faithful sliding-window DFlash attention (scalar, tiled
 /// online-softmax). Same GQA/tiling/numerical structure as
-/// `ATTENTION_DFLASH_SRC` but applies the DFlash2 is_causal=false mask:
-/// key kj is visible iff abs(ctx_span + qi - kj) < sliding_window,
-/// where ctx_span = L - B, qi is the query's block index, and window
-/// is the training-time `sliding_window`. Context keys are the
+/// `ATTENTION_DFLASH_SRC` with window visibility masking and an optional
+/// `causal` flag: when `causal == 0`, key kj is visible iff
+/// abs(ctx_span + qi - kj) < sliding_window; when `causal != 0`, future
+/// keys (kj > ctx_span + qi) are also hidden. Context keys are the
 /// contiguous suffix base-ctx_span..base-1; block keys are base..base+B-1.
 /// Grid=[n_heads, B], block = next_pow2(max(L, head_dim)).min(256).
 /// See `kernels/src/attention_dflash_sliding.hip`.
@@ -10310,23 +10688,6 @@ pub const SP_HC_RS_AG_GFX1201_SRC: &str = concat!(
     include_str!("../../../kernels/src/sp_hc_rs_ag.gfx1201.hip")
 );
 
-/// [`AR_HC_WRITE_GFX1201_SRC`] with the `hip_bfloat16` casts in the HC apply rounding
-/// (`ARHC_RND_HIP_BF16`, kill switch `HIPFIRE_EP_AR_FAST_APPLY=0`; the default source rounds
-/// with bit-identical selects).
-pub const AR_HC_WRITE_GFX1201_HIPBF16_SRC: &str = concat!(
-    "#define ARHC_RND_HIP_BF16 1\n",
-    include_str!("../../../kernels/src/device_wait_deadline.h"),
-    include_str!("../../../kernels/src/ar_hc_write.gfx1201.hip")
-);
-
-/// [`SP_HC_RS_AG_GFX1201_SRC`] with the `hip_bfloat16` casts (`HIPFIRE_EP_AR_FAST_APPLY=0`).
-pub const SP_HC_RS_AG_GFX1201_HIPBF16_SRC: &str = concat!(
-    "#define ARHC_RND_HIP_BF16 1\n",
-    include_str!("../../../kernels/src/device_wait_deadline.h"),
-    include_str!("../../../kernels/src/ar_hc_write.gfx1201.hip"),
-    include_str!("../../../kernels/src/sp_hc_rs_ag.gfx1201.hip")
-);
-
 /// Sequence-parallel QSA selection exchange (`qsa_sp_pack_blocks` / `qsa_sp_expand_blocks`):
 /// packs a rank's chosen block ids into a compact row and rebuilds the full selection
 /// rows byte-identically from a gathered compact buffer.
@@ -10536,6 +10897,13 @@ pub const EP_GATHER_ROWS_BY_OWNER_SRC: &str =
 pub const EP_GATHER_ROWS_BY_SLOT_OWNER_SRC: &str =
     include_str!("../../../kernels/src/ep_gather_rows_by_slot_owner.hip");
 
+/// Flash-Next EP cross-device boundary (#863): one-thread publish-before-wait
+/// on per-rank monotonic epoch words (system release/acquire, bounded wait).
+pub const EP_BOUNDARY_SRC: &str = concat!(
+    include_str!("../../../kernels/src/device_wait_deadline.h"),
+    include_str!("../../../kernels/src/ep_boundary.hip")
+);
+
 /// Certified builder (PeaceMaker) module of the Flash-Next expert-parallel
 /// balanced ownership, gfx1201 only
 /// (`peacemaker-isa emit --kernel qwen4_ep_owner_assign_pm --arch gfx1201`, M7
@@ -10571,7 +10939,7 @@ pub const EP_TILE_MASK_PM_GFX1100: &[u8] =
     include_bytes!("../../../kernels/ep_tile_mask_pm_gfx1100.hxaco");
 /// Certified builder (PeaceMaker) module of the re-grid batched row argmax, gfx1201
 /// (`peacemaker-isa emit --kernel argmax_regrid_pm --arch gfx1201`): the byte twin of
-/// `argmax_f32_batched_regrid`, default on there (`HIPFIRE_ARGMAX_REGRID_PM=0` opts out).
+/// `argmax_f32_batched_regrid`, selected there.
 pub const ARGMAX_REGRID_PM_GFX1201: &[u8] =
     include_bytes!("../../../kernels/argmax_regrid_pm_gfx1201.hxaco");
 
@@ -10609,6 +10977,11 @@ pub const MOE_SLOT_OPS_PM_GFX1100: &[u8] =
 /// Builder (PeaceMaker) grouped BF16-input down combine for gfx1151 (`kernels/moe_slot_ops_pm_gfx1151.hxaco`).
 pub const MOE_SLOT_OPS_PM_GFX1151: &[u8] =
     include_bytes!("../../../kernels/moe_slot_ops_pm_gfx1151.hxaco");
+/// Builder (PeaceMaker) grouped BF16-input down combine for gfx1150 (`kernels/moe_slot_ops_pm_gfx1150.hxaco`).
+/// SHA-256 f733e649daacbe4e9fc83ca06eff78e7f2236e6c2aab1f61d2345196096d1f12 (contract
+/// `crates/peacemaker-isa/kernels/moe_slot_ops_pm.gfx1150.contract.json`, M7 byte-exact, obligations {}).
+pub const MOE_SLOT_OPS_PM_GFX1150: &[u8] =
+    include_bytes!("../../../kernels/moe_slot_ops_pm_gfx1150.hxaco");
 
 /// Certified PeaceMaker BF16 grouped expert combine v2 twin, gfx1201
 /// (`peacemaker-isa emit --kernel moe_slot_ops_v2_pm --arch gfx1201`, 48-byte kernarg), a
@@ -10623,8 +10996,7 @@ pub const MOE_SLOT_OPS_V2_PM_GFX1201: &[u8] =
 /// (module `moe_rotate_i4_pm_gfx1201`, symbol `moe_rotate_i4_pm_gfx1201`, 56-byte kernarg
 /// `h@0 sorted@8 xq@16 signs1@24 signs2@32 K@40 P@44 L@48`). Grid `[P, K/128, 1]`, block
 /// `[32, 1, 1]`; the FWHT128 + C2 `{5,7}` arithmetic of `mq_i4_a4` (`peacemaker-isa` emitter) with the row
-/// width a runtime kernarg. Selected only by `HIPFIRE_MOE_ROTATE_I4_PM`
-/// (`PrefillRoute::MoeRotateI4Pm`).
+/// width a runtime kernarg. Selected only by `PrefillRoute::MoeRotateI4Pm`.
 pub const MOE_ROTATE_I4_PM_GFX1201: &[u8] =
     include_bytes!("../../../kernels/moe_rotate_i4_pm_gfx1201.hxaco");
 
@@ -10774,6 +11146,44 @@ pub const QWEN4_HC_DOWN_FUSED_SRC: &str =
 pub const QWEN4_HC_DOWN_FUSED_GFX1151_SRC: &str =
     include_str!("../../../kernels/src/qwen4_hc_down_fused.gfx1151.hip");
 
+/// `QWEN4_HC_DOWN_FUSED_SRC` built for the Qwen4-35B-A3B HC down (low rank M = 256, K = 4 x 2048 =
+/// 8192; four workgroups along M, each one 64-row M wave by two 32-row B waves): the same kernel
+/// text with its shape constants defined ahead of it, entry `qwen4_hc_down_fused_m256_b64_k32`.
+/// Byte-identical to the gfx1201 split-K=4 chain at that shape. Exact-arch gfx1201.
+pub const QWEN4_HC_DOWN_FUSED_M256_SRC: &str = concat!(
+    "#define HD_M_DEF 256\n",
+    "#define HD_K_DEF 8192\n",
+    "#define HD_WP_DEF 4\n",
+    "#define HD_MSPLIT_DEF 4\n",
+    "#define HD_ENTRY qwen4_hc_down_fused_m256_b64_k32\n",
+    include_str!("../../../kernels/src/qwen4_hc_down_fused.hip")
+);
+
+/// `QWEN4_HC_DOWN_FUSED_M256_SRC` with the whole low rank in one 512-thread workgroup (HD_MSPLIT_DEF 1,
+/// four 64-row M waves by four 32-row B waves, 128 tokens per workgroup), entry
+/// `qwen4_hc_down_fused_m256_b128_k32`. The same accumulator chain per output as the four-group
+/// entry, so the bytes are identical; it is the faster entry from
+/// `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS` rows. Exact-arch gfx1201.
+pub const QWEN4_HC_DOWN_FUSED_M256_WIDE_SRC: &str = concat!(
+    "#define HD_M_DEF 256\n",
+    "#define HD_K_DEF 8192\n",
+    "#define HD_WP_DEF 4\n",
+    "#define HD_NWN_DEF 4\n",
+    "#define HD_MSPLIT_DEF 1\n",
+    "#define HD_ENTRY qwen4_hc_down_fused_m256_b128_k32\n",
+    include_str!("../../../kernels/src/qwen4_hc_down_fused.hip")
+);
+
+/// `QWEN4_HC_DOWN_FUSED_GFX1151_SRC` built for the 35B HC down (M = 256, K = 8192, four M waves),
+/// entry `qwen4_hc_down_fused_m256_gfx1151`. Exact-arch gfx1151.
+pub const QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC: &str = concat!(
+    "#define HG_M_DEF 256\n",
+    "#define HG_K_DEF 8192\n",
+    "#define HG_NWAVE_DEF 4\n",
+    "#define HG_ENTRY qwen4_hc_down_fused_m256_gfx1151\n",
+    include_str!("../../../kernels/src/qwen4_hc_down_fused.gfx1151.hip")
+);
+
 /// LDS-staged 128×128 macro-tile sibling of `GEMM_F16_X_F16_WMMA_SRC`, with
 /// the bias fused into the epilogue. Raises arithmetic intensity from
 /// 8 to 64 FLOP/byte for the dense FLUX MMDiT linears. Requires K % 64 == 0.
@@ -10818,7 +11228,8 @@ pub const GEMV_HFQ4G128_MOE_DOWN_RESIDUAL_SCALED_K8_INDEXED_SRC: &str =
 pub const GEMV_HFQ4G128_MOE_DOWN_GROUPED_SRC: &str =
     include_str!("../../../kernels/src/gemv_hfq4g128_moe_down_grouped.hip");
 /// GQA-shared Q8_0 prefill attention on gfx11 wave32 WMMA, optional sliding
-/// window (`attention_q8_0_prefill_gqa_wmma_d256` / `_d512`).
+/// window (`attention_q8_0_prefill_gqa_wmma_d256` / `_d512`, and the row-exact
+/// `attention_q8_0_prefill_gqa_wmma_exact_d256` / `_d512`).
 pub const ATTENTION_Q8_0_PREFILL_GQA_WMMA_GFX11_SRC: &str =
     include_str!("../../../kernels/src/attention_q8_0_prefill_gqa_wmma.gfx11.hip");
 /// gfx11 wave32-WMMA twin of [`GEMV_HFQ4G128_MOE_DOWN_GROUPED_SRC`] (F16 X).
@@ -11159,8 +11570,8 @@ mod dispatch_tests {
 
     const ALL_ARCHS: &[&str] = &[
         "gfx906", "gfx908", "gfx1010", "gfx1011", "gfx1012", "gfx1030", "gfx1031", "gfx1032",
-        "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200",
-        "gfx1201", "gfx940", "gfx941", "gfx942",
+        "gfx1033", "gfx1034", "gfx1035", "gfx1036", "gfx1100", "gfx1101", "gfx1102", "gfx1103",
+        "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201", "gfx940", "gfx941", "gfx942",
     ];
 
     /// WMMA-capable archs (RDNA3 + RDNA4).
@@ -11939,6 +12350,26 @@ mod mqv2_moe {
             GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC
                 .contains("void HIPFIRE_MQ4V2_GATE_UP_KERNEL(")
         );
+        assert!(GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC.contains(
+            "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
+        ));
+        assert!(
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
+                .contains("#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1")
+        );
+        // The gfx1201 twin is the same body as the gfx1100 one: only the symbol differs.
+        assert_eq!(
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
+                .replace("_nolds_gfx1201", "_nolds_gfx1100"),
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC
+        );
+        // The BF16-recipe no-LDS twin is the gfx1201 no-LDS body plus the BF16 store macro.
+        assert_eq!(
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_BF16RT_GFX1201_SRC
+                .replace("_nolds_bf16rt_gfx1201", "_nolds_gfx1201")
+                .replace("#define MQ4V2_GATE_UP_BF16RT 1\n", ""),
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
+        );
         assert!(GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC.contains("void HIPFIRE_MQ4V2_NINEPATH_KERNEL("));
         assert!(GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC
             .contains("#define HIPFIRE_MQ4V2_NINEPATH_KERNEL gemv_mq4g256v2_moe_ninepath_d4"));
@@ -12085,7 +12516,7 @@ pub const QWEN4_MOE_ROTATE128_I8_SRC: &str = concat!(
     include_str!("../../../kernels/src/qwen4_moe_rotate128_i8.hip")
 );
 /// Gate/up A8 GEMM of the same chain with the down producer folded into its epilogue
-/// (`qwen4_moe_ep_a8_gate_up_rot_planar_nt{1,2}`, `HIPFIRE_QWEN4_MOE_GLUE_FOLD` sub-fold `c`): the legacy
+/// (`qwen4_moe_ep_a8_gate_up_rot_planar_nt{1,2}`, glue-fold sub-fold `c`): the legacy
 /// A8 GEMM source and the A8 quantizer in front (unchanged), so the two legacy sources above keep their
 /// recorded identity. A module of its own.
 pub const QWEN4_MOE_EP_A8_ROT_SRC: &str = concat!(

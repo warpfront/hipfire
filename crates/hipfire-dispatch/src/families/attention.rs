@@ -899,7 +899,7 @@ fn dispatch_kv_write(
             // established two-launch path.
             let pos = io.positions();
             #[cfg(feature = "deltanet")]
-            if gpu.arch_caps.is_gfx1100() && !gpu.flags.fa_batch_fuse_off {
+            if gpu.arch_caps.is_gfx1100() {
                 return hip!(gpu.kv_cache_write_q8_0_pair_batched(
                     io.k_cache,
                     io.v_cache,
@@ -1346,6 +1346,37 @@ fn dispatch_attend(
                 let ct = io.givens_cos.unwrap();
                 let st = io.givens_sin.unwrap();
                 let fp = io.flash_partials.unwrap();
+                // GQA-shared decode for Q8_0 V (P4b): one 256-thread workgroup
+                // per (kv head, tile) serves all six query heads — one K/V
+                // read instead of six. Measured positive on q8 at every ctx
+                // (short +1.7%, medium +5.6%, long +10-12%, no overlap);
+                // lloyd4 V keeps the scalar tile (GQA loses there at every
+                // ctx). gfx1100/gfx1151, H24/KV4/D256 geometry, v_mode 8 only;
+                // `HIPFIRE_FWHT4_GQA_GFX1100=0` restores the scalar tile.
+                if gpu.flags.fwht4_gqa_decode_gfx1100_enabled()
+                    && io.n_heads == 24
+                    && io.n_kv_heads == 4
+                    && io.head_dim == 256
+                    && plan.v_mode_bits == 8
+                {
+                    hip!(gpu.attention_flash_fwht4_tile_gqa_gfx11(
+                        io.q,
+                        io.k_cache,
+                        io.v_cache,
+                        io.output,
+                        io.pos_buf,
+                        ct,
+                        st,
+                        seq_len,
+                        io.n_heads,
+                        io.n_kv_heads,
+                        io.head_dim,
+                        io.physical_cap,
+                        fp,
+                        plan.v_mode_bits,
+                    ))?;
+                    return Ok(());
+                }
                 hip!(gpu.attention_flash_fwht4(
                     io.q,
                     io.k_cache,
@@ -1589,6 +1620,16 @@ fn dispatch_attend(
                 // Same gates as the fwht3 gfx11 arm below; the launcher
                 // pre-rotates/pre-converts Q into f16 scratch (replay-idempotent,
                 // capture-safe). Falls through to the incumbent otherwise.
+                // v_mode 4 (lloyd4 V) takes the (4,4) combo module: same K
+                // fill, V dequantized from lloyd4 records, post-inverse
+                // restores O in place. K and V share one sign-table pair
+                // (`givens_cos`/`givens_sin` = `ct`/`st`): a lloyd-V load
+                // reallocates it to 256 elements, an LCG-prefix extension of
+                // the 128-element fwht4 K tables. The arm needs the 256-wide
+                // tables; anything smaller falls through to the scalar path.
+                // Mixed pairs (e.g. K=4 with V=3) are not registered — scalar
+                // fallback.
+                let v_route = gfx11_fwht_fa2_v_route(4, plan.v_mode_bits, ct.numel(), st.numel());
                 if gpu.flags.gfx11_fa2_prefill
                     && matches!(
                         gpu.arch.as_str(),
@@ -1600,34 +1641,46 @@ fn dispatch_attend(
                     && gpu.fa2_gfx11_batch_admitted(io.batch_size)
                     && gpu.fa2_gfx11_ctx_admitted(io.max_ctx_len)
                     && io.tree_bias.is_none()
-                    && plan.v_mode_bits == 8
+                    && v_route.is_some()
                 {
-                    hip!(gpu.attention_q8_0_fa2_gqa_fwht4k_gfx11(
-                        io.q,
-                        io.k_cache,
-                        io.v_cache,
-                        io.output,
-                        io.positions(),
-                        ct,
-                        st,
-                        io.n_heads,
-                        io.n_kv_heads,
-                        io.head_dim,
-                        io.max_ctx_len,
-                        io.batch_size,
-                    ))?;
+                    if v_route == Some(Gfx11FwhtFa2V::Q8) {
+                        hip!(gpu.attention_q8_0_fa2_gqa_fwht4k_gfx11(
+                            io.q,
+                            io.k_cache,
+                            io.v_cache,
+                            io.output,
+                            io.positions(),
+                            ct,
+                            st,
+                            io.n_heads,
+                            io.n_kv_heads,
+                            io.head_dim,
+                            io.max_ctx_len,
+                            io.batch_size,
+                        ))?;
+                    } else {
+                        hip!(gpu.attention_q8_0_fa2_gqa_fwht4k_lloydv4_gfx11(
+                            io.q,
+                            io.k_cache,
+                            io.v_cache,
+                            io.output,
+                            io.positions(),
+                            ct,
+                            st,
+                            io.n_heads,
+                            io.n_kv_heads,
+                            io.head_dim,
+                            io.max_ctx_len,
+                            io.batch_size,
+                        ))?;
+                    }
                     return Ok(());
                 }
                 #[cfg(feature = "flash-attn-ck")]
                 let contiguous_prefix =
                     is_contiguous_prefill_prefix(io.pos, io.batch_size, io.max_ctx_len);
                 #[cfg(feature = "flash-attn-ck")]
-                let flash_force_off = matches!(
-                    hipfire_config::developer_var("HIPFIRE_FLASH_PREFILL")
-                        .ok()
-                        .as_deref(),
-                    Some("0") | Some("off") | Some("false")
-                );
+                let flash_force_off = gpu.flags.flash_prefill == Some(false);
                 #[cfg(feature = "flash-attn-ck")]
                 if !flash_force_off
                     && plan.v_mode_bits == 8
@@ -1677,12 +1730,7 @@ fn dispatch_attend(
                 let ct = io.givens_cos.unwrap();
                 let st = io.givens_sin.unwrap();
                 let fp = io.flash_partials.unwrap();
-                let flash_force_off = matches!(
-                    hipfire_config::developer_var("HIPFIRE_FLASH_PREFILL")
-                        .ok()
-                        .as_deref(),
-                    Some("0") | Some("off") | Some("false")
-                );
+                let flash_force_off = gpu.flags.flash_prefill == Some(false);
                 // gfx1201 FA2 prefill with fwht3 K (default on;
                 // `HIPFIRE_GFX12_FA2_PREFILL=0` opts out). K stays in the fwht3 layout
                 // (100 B/head); F4b: the launcher pre-converts Q into f16
@@ -1734,6 +1782,11 @@ fn dispatch_attend(
                 // gfx1151 only (shared predicate with the Q8 ingress); every
                 // other batch keeps the 64..=512 gate. Falls through to the
                 // incumbent below otherwise.
+                // v_mode 3 (lloyd3 V) takes the (3,3) combo module; K and V
+                // share `ct`/`st`, with the same 256-element requirement as
+                // the (4,4) combo (fwht3 tables are already 256, the check is
+                // belt-and-braces).
+                let v_route = gfx11_fwht_fa2_v_route(3, plan.v_mode_bits, ct.numel(), st.numel());
                 if gpu.flags.gfx11_fa2_prefill
                     && matches!(
                         gpu.arch.as_str(),
@@ -1745,22 +1798,39 @@ fn dispatch_attend(
                     && gpu.fa2_gfx11_batch_admitted(io.batch_size)
                     && gpu.fa2_gfx11_ctx_admitted(io.max_ctx_len)
                     && io.tree_bias.is_none()
-                    && plan.v_mode_bits == 8
+                    && v_route.is_some()
                 {
-                    hip!(gpu.attention_q8_0_fa2_gqa_fwht3k_gfx11(
-                        io.q,
-                        io.k_cache,
-                        io.v_cache,
-                        io.output,
-                        io.positions(),
-                        ct,
-                        st,
-                        io.n_heads,
-                        io.n_kv_heads,
-                        io.head_dim,
-                        io.max_ctx_len,
-                        io.batch_size,
-                    ))?;
+                    if v_route == Some(Gfx11FwhtFa2V::Q8) {
+                        hip!(gpu.attention_q8_0_fa2_gqa_fwht3k_gfx11(
+                            io.q,
+                            io.k_cache,
+                            io.v_cache,
+                            io.output,
+                            io.positions(),
+                            ct,
+                            st,
+                            io.n_heads,
+                            io.n_kv_heads,
+                            io.head_dim,
+                            io.max_ctx_len,
+                            io.batch_size,
+                        ))?;
+                    } else {
+                        hip!(gpu.attention_q8_0_fa2_gqa_fwht3k_lloydv3_gfx11(
+                            io.q,
+                            io.k_cache,
+                            io.v_cache,
+                            io.output,
+                            io.positions(),
+                            ct,
+                            st,
+                            io.n_heads,
+                            io.n_kv_heads,
+                            io.head_dim,
+                            io.max_ctx_len,
+                            io.batch_size,
+                        ))?;
+                    }
                     return Ok(());
                 }
                 #[cfg(feature = "flash-attn-ck")]
@@ -1937,14 +2007,7 @@ fn dispatch_attend(
                 let flash_default_on = gpu.arch.starts_with("gfx11")
                     || gfx12_query16_route_ok
                     || gfx12_fa2_long_ctx_ok;
-                let flash_optin = match hipfire_config::developer_var("HIPFIRE_FLASH_PREFILL")
-                    .ok()
-                    .as_deref()
-                {
-                    Some("0") | Some("off") | Some("false") => false,
-                    Some("1") | Some("on") | Some("true") => true,
-                    _ => flash_default_on,
-                };
+                let flash_optin = gpu.flags.flash_prefill.unwrap_or(flash_default_on);
                 let flash_min_ctx: usize =
                     hipfire_config::developer_var("HIPFIRE_FLASH_PREFILL_MIN_CTX")
                         .ok()
@@ -2368,7 +2431,7 @@ fn dispatch_attend(
                         return Ok(());
                     }
                     // v2 is the bit-exact reschedule of the same body;
-                    // `kernel.attn_qresident_v2=false` restores v1.
+                    // on exact gfx1201 only.
                     if gpu.flags.attn_qresident_v2 {
                         hip!(gpu.attention_fp8_e4m3_fa2_gqa_qresident_v2_gfx1201(
                             io.q,
@@ -2613,9 +2676,54 @@ const DISPATCHED_FULL_ATTENTION_KEYS: &[KernelKey] = &[
     KernelKey::AttnFullF32Causal,
 ];
 
+/// V-cache route of the gfx11 fwht-K FA2 prefill arms (`k_bits` 4 or 3).
+/// Q8_0 V takes the incumbent `attention_q8_0_fa2_gqa_fwht{4,3}k_gfx11`
+/// module. lloyd V takes the matching combo module only when its bit width
+/// equals the K width (the (4,4) and (3,3) modules are the only registered
+/// pairs) and the shared K/V sign tables are the 256-wide lloyd-V tables.
+/// `None` falls through to the scalar path.
+fn gfx11_fwht_fa2_v_route(
+    k_bits: i32,
+    v_mode_bits: i32,
+    signs1_numel: usize,
+    signs2_numel: usize,
+) -> Option<Gfx11FwhtFa2V> {
+    if v_mode_bits == 8 {
+        return Some(Gfx11FwhtFa2V::Q8);
+    }
+    (matches!(k_bits, 3 | 4) && v_mode_bits == k_bits && signs1_numel >= 256 && signs2_numel >= 256)
+        .then_some(Gfx11FwhtFa2V::Lloyd)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gfx11FwhtFa2V {
+    Q8,
+    Lloyd,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gfx11_fwht_fa2_v_route_admits_only_matched_lloyd_with_256_signs() {
+        use Gfx11FwhtFa2V::{Lloyd, Q8};
+        for k in [3, 4] {
+            // Q8_0 V keeps the incumbent module whatever the table width.
+            assert_eq!(gfx11_fwht_fa2_v_route(k, 8, 128, 128), Some(Q8));
+            assert_eq!(gfx11_fwht_fa2_v_route(k, 8, 256, 256), Some(Q8));
+            // Matched lloyd V needs both tables at 256 elements.
+            assert_eq!(gfx11_fwht_fa2_v_route(k, k, 256, 256), Some(Lloyd));
+            assert_eq!(gfx11_fwht_fa2_v_route(k, k, 255, 256), None);
+            assert_eq!(gfx11_fwht_fa2_v_route(k, k, 256, 255), None);
+            assert_eq!(gfx11_fwht_fa2_v_route(k, k, 128, 128), None);
+            // lloyd2 V has no FA2 module.
+            assert_eq!(gfx11_fwht_fa2_v_route(k, 2, 256, 256), None);
+        }
+        // Mixed K/V widths are not registered.
+        assert_eq!(gfx11_fwht_fa2_v_route(4, 3, 256, 256), None);
+        assert_eq!(gfx11_fwht_fa2_v_route(3, 4, 256, 256), None);
+    }
 
     /// HIPF-151: a one-row prefill chunk must take its KV slot from the
     /// chunk's `positions`, not the decode scratch `pos_buf`.
@@ -3253,34 +3361,5 @@ mod tests {
                 key
             );
         }
-    }
-
-    #[test]
-    fn hipfire_flash_prefill_zero_disables_both_native_and_ck() {
-        // Fix 2: HIPFIRE_FLASH_PREFILL=0 must force native even when a CK
-        // capability is available. Dispatch now evaluates flash_optin before
-        // attempting CK, so one precedence rule governs both backends.
-        fn flash_optin(env: Option<&str>, default_on: bool) -> bool {
-            match env {
-                Some("0") | Some("off") | Some("false") => false,
-                Some("1") | Some("on") | Some("true") => true,
-                _ => default_on,
-            }
-        }
-        // gfx11 default is on, but force-off wins
-        assert!(!flash_optin(Some("0"), true));
-        assert!(!flash_optin(Some("off"), true));
-        assert!(!flash_optin(Some("false"), true));
-        // Simulate CK gating: CK only runs when flash_optin is true
-        let ck_available = true;
-        let ck_would_run = flash_optin(Some("0"), true) && ck_available;
-        assert!(
-            !ck_would_run,
-            "HIPFIRE_FLASH_PREFILL=0 must select native even when CK capability exists"
-        );
-        // Opt-in still works
-        assert!(flash_optin(Some("1"), false));
-        assert!(flash_optin(None, true));
-        assert!(!flash_optin(None, false));
     }
 }

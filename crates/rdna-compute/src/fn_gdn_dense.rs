@@ -13,21 +13,21 @@
 //! rebuilds `code * scale + ef` on entry and stores the new residual on exit, so the residual
 //! persists across prefill launches. Exit Q8 uses
 //! round-to-nearest-even, not the pipe128 recurrence's stochastic rounding.
-//! Default on for admitted steps; `HIPFIRE_FN_GDN_DENSE_SCAN=0` opts out.
+//! On for every admitted step.
 //!
-//! `HIPFIRE_QWEN4_GDN_CHAIN_FUSE` (exact gfx1201, default on, `0` restores the v1 producer and
-//! the F32 projection): the qkv projection arrives as BF16 bits (the producer only reads it
+//! On exact gfx1201 the qkv projection arrives as BF16 bits (the producer only reads it
 //! through its BF16 rounding) and the load-batched `fn_gdn_dense_producer_v2_{f32,bf16}` entries
 //! run; every stored byte is the v1 producer's.
 //!
-//! Head geometry: the kernels are compiled for the Flash-Next 16 key / 48 value heads and for the
-//! TP2 trunk shard's rank-local 8 / 24 ([`crate::scratch::QWEN4_DENSE_GDN_GEOMETRIES`], the one
-//! pure admission shared with the prefill-workspace census). The 16 / 48 entries are byte for byte
-//! the pre-shard ones; the 8 / 24 geometry has its own load-batched producer entries
-//! (`..._k8v24`) and gate entry (`fn_gdn_dense_gate_i8_p12`), so it needs
-//! `HIPFIRE_QWEN4_GDN_CHAIN_FUSE` (the v1 producer is 16 / 48 only). The KKT solve and the chunk
-//! scan take their head counts as kernel arguments. The thread-local A / EF scratch is sized at
-//! the 48-head upper bound, which is also what the census charges.
+//! Head geometry: the kernels are compiled for the Flash-Next 16 key / 48 value heads, for the
+//! TP2 trunk shard's rank-local 8 / 24 and for the Qwen4 35B-A3B 16 / 32
+//! ([`crate::scratch::QWEN4_DENSE_GDN_GEOMETRIES`], the one pure admission shared with the
+//! prefill-workspace census). The 16 / 48 entries are byte for byte the pre-shard ones; the
+//! 8 / 24 and 16 / 32 geometries have their own load-batched producer entries (`..._k8v24`,
+//! `..._k16v32`) and gate entries (`fn_gdn_dense_gate_i8_p12`, `fn_gdn_dense_gate_i8_p16`), so
+//! they need the exact gfx1201 chain fusion (the v1 producer is 16 / 48 only). The KKT solve and
+//! the chunk scan take their head counts as kernel arguments. The thread-local A / EF scratch is
+//! sized at the 48-head upper bound, which is also what the census charges.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -113,16 +113,19 @@ impl Geometry {
             (16, 48, true, false) => Some("fn_gdn_dense_producer_v2_f32"),
             (8, 24, true, true) => Some("fn_gdn_dense_producer_v2_bf16_k8v24"),
             (8, 24, true, false) => Some("fn_gdn_dense_producer_v2_f32_k8v24"),
+            (16, 32, true, true) => Some("fn_gdn_dense_producer_v2_bf16_k16v32"),
+            (16, 32, true, false) => Some("fn_gdn_dense_producer_v2_f32_k16v32"),
             _ => None,
         }
     }
 }
 
-/// The `fn_gdn_dense_gate_i8` entry of a value-head count (24 head pairs per row for 48 heads, 12
-/// for 24); `None` where no entry exists.
+/// The `fn_gdn_dense_gate_i8` entry of a value-head count (24 head pairs per row for 48 heads, 16
+/// for 32, 12 for 24); `None` where no entry exists.
 fn gate_i8_entry(value_heads: usize, value_dim: usize) -> Option<&'static str> {
     match (value_heads, value_dim) {
         (48, 128) => Some("fn_gdn_dense_gate_i8"),
+        (32, 128) => Some("fn_gdn_dense_gate_i8_p16"),
         (24, 128) => Some("fn_gdn_dense_gate_i8_p12"),
         _ => None,
     }
@@ -248,8 +251,7 @@ pub fn edge_workspace_bytes(key_heads: usize, value_heads: usize, rows: usize) -
 /// (S2: Q8/EF/F32 tile-entry state, absolute seams); this predicate never selects the route
 /// by row count.
 pub fn applies_edge(gpu: &Gpu, p: &GatedDeltaStepBatched<'_>) -> bool {
-    gpu.flags.fn_gdn_dense_scan
-        && admits_state(&gpu.arch, p.format, p.residual.is_some())
+    admits_state(&gpu.arch, p.format, p.residual.is_some())
         && p.row_states.is_none()
         && p.rows > 0
         && geometry_runs(
@@ -290,8 +292,7 @@ pub fn stream_geometry_admitted(
         )
 }
 
-/// [`stream_geometry_admitted`] under this device's flags (`HIPFIRE_FN_GDN_DENSE_SCAN`,
-/// `HIPFIRE_QWEN4_GDN_CHAIN_FUSE`).
+/// [`stream_geometry_admitted`] under this device's flags (exact gfx1201 chain fusion).
 pub fn stream_admitted(
     gpu: &Gpu,
     format: GdnStateFormat,
@@ -300,16 +301,15 @@ pub fn stream_admitted(
     key_dim: usize,
     value_dim: usize,
 ) -> bool {
-    gpu.flags.fn_gdn_dense_scan
-        && stream_geometry_admitted(
-            &gpu.arch,
-            format,
-            key_heads,
-            value_heads,
-            key_dim,
-            value_dim,
-            gpu.flags.qwen4_gdn_chain_fuse_enabled(),
-        )
+    stream_geometry_admitted(
+        &gpu.arch,
+        format,
+        key_heads,
+        value_heads,
+        key_dim,
+        value_dim,
+        gpu.flags.qwen4_gdn_chain_fuse_enabled(),
+    )
 }
 
 thread_local! {
@@ -339,8 +339,7 @@ fn admits_state(arch: &str, format: GdnStateFormat, has_residual: bool) -> bool 
 /// its live residual), no capture/recording, and the mseg segment geometry. Other steps retain
 /// the incumbent recurrence.
 pub fn applies(gpu: &Gpu, p: &GatedDeltaStepBatched<'_>) -> bool {
-    gpu.flags.fn_gdn_dense_scan
-        && admits_state(&gpu.arch, p.format, p.residual.is_some())
+    admits_state(&gpu.arch, p.format, p.residual.is_some())
         && p.row_states.is_none()
         && geometry_runs(
             p.key_heads,
@@ -535,24 +534,32 @@ pub fn run(
         args.push_i32(i32::from(conv.input.dtype == DType::BF16));
         args.push_f32((p.key_dim as f32).sqrt().recip());
         args.push_i32(ef_words as i32);
-        // `HIPFIRE_QWEN4_GDN_CHAIN_FUSE`: the load-batched producer (same bytes), entry by
-        // the projection's dtype; `=0` keeps the v1 entry (which reads either dtype). The
-        // 8 / 24 shard geometry has only the load-batched entries (`applies` requires them).
+        // Exact gfx1201 chain fusion: the load-batched producer (same bytes), entry by
+        // the projection's dtype; elsewhere the v1 entry (which reads either dtype). The
+        // 8 / 24 and 16 / 32 geometries have only the load-batched entries (`applies`
+        // requires them).
         let chain_fuse = gpu.flags.qwen4_gdn_chain_fuse_enabled();
-        if geometry.producer_entry(chain_fuse, false).is_none() {
-            return Err(hip_bridge::HipError::new(
-                0,
-                "fn_gdn_dense: no producer entry for this head geometry",
-            ));
-        }
         // One literal per arm (the launcher ABI gate resolves the kernel name from them); the
-        // check above admits only 16 / 48 (any entry) and 8 / 24 (load-batched entries).
-        let producer = match (geometry.key_heads, chain_fuse, conv.input.dtype) {
-            (16, false, _) => "fn_gdn_dense_producer",
-            (16, true, DType::BF16) => "fn_gdn_dense_producer_v2_bf16",
-            (16, true, _) => "fn_gdn_dense_producer_v2_f32",
-            (_, _, DType::BF16) => "fn_gdn_dense_producer_v2_bf16_k8v24",
-            (_, _, _) => "fn_gdn_dense_producer_v2_f32_k8v24",
+        // arms are exactly [`Geometry::producer_entry`]'s.
+        let producer = match (
+            geometry.key_heads,
+            geometry.value_heads,
+            chain_fuse,
+            conv.input.dtype,
+        ) {
+            (16, 48, false, _) => "fn_gdn_dense_producer",
+            (16, 48, true, DType::BF16) => "fn_gdn_dense_producer_v2_bf16",
+            (16, 48, true, _) => "fn_gdn_dense_producer_v2_f32",
+            (8, 24, true, DType::BF16) => "fn_gdn_dense_producer_v2_bf16_k8v24",
+            (8, 24, true, _) => "fn_gdn_dense_producer_v2_f32_k8v24",
+            (16, 32, true, DType::BF16) => "fn_gdn_dense_producer_v2_bf16_k16v32",
+            (16, 32, true, _) => "fn_gdn_dense_producer_v2_f32_k16v32",
+            _ => {
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    "fn_gdn_dense: no producer entry for this head geometry",
+                ));
+            }
         };
         launch(
             gpu,
@@ -630,7 +637,8 @@ pub fn gate(
 
 /// Whether [`gate_i8`] replaces the gate + the MQ6 out projection's A8 producer
 /// (`HIPFIRE_QWEN4_GDN_I8_FUSE`, default on for exact gfx1201): the 48 x 128 FN
-/// value geometry (6144 columns = 24 whole 256-wide rotation groups of two heads) or the
+/// value geometry (6144 columns = 24 whole 256-wide rotation groups of two heads), the
+/// 32 x 128 Qwen4 35B-A3B geometry (4096 columns = 16 groups) or the
 /// 24 x 128 TP2 shard geometry (3072 columns = 12 groups), with the recurrent plane, `z` and
 /// `norm` 16-byte aligned (the kernel loads eight elements per lane). The caller has checked
 /// [`applies`] and the out projection's INT8 route ([`Gpu::gemm_mq6g256v2_i8_applies`], eager
@@ -659,6 +667,7 @@ pub fn gate_i8(gpu: &mut Gpu, p: &GatedDeltaGateBatched<'_>) -> HipResult<*mut c
     }
     let entry = match p.value_heads {
         24 => "fn_gdn_dense_gate_i8_p12",
+        32 => "fn_gdn_dense_gate_i8_p16",
         _ => "fn_gdn_dense_gate_i8",
     };
     let k = p.value_heads * p.value_dim;
@@ -677,7 +686,7 @@ pub fn gate_i8(gpu: &mut Gpu, p: &GatedDeltaGateBatched<'_>) -> HipResult<*mut c
     launch(
         gpu,
         entry,
-        // One wave per 256-wide group, two groups per workgroup (rows * (24 or 12) is even).
+        // One wave per 256-wide group, two groups per workgroup (rows * (24, 16 or 12) is even).
         [(p.rows * (k / 256) / 2) as u32, 1, 1],
         64,
         &mut args,
@@ -1007,7 +1016,8 @@ pub fn stream_append(
 
 /// Seal an Open Scan64 stream once at the actual prompt end (finish the incomplete tile,
 /// quantize once) and hand the live Qwen4 convolution ring back at `meta.position`. A
-/// Sealed cursor is returned as is.
+/// Sealed cursor is returned as is. Refused before any launch inside a recorded or captured
+/// body ([`crate::gdn_stream::GdnStreamMeta::refuse_recorded_seal`]), as the WY seal is.
 #[cfg(feature = "deltanet")]
 #[allow(clippy::too_many_arguments)]
 pub fn stream_seal(
@@ -1029,6 +1039,7 @@ pub fn stream_seal(
     if meta.phase == GdnStreamPhase::Sealed {
         return Ok(*meta);
     }
+    meta.refuse_recorded_seal(gpu.replay.is_recording() || gpu.graphs.capture_mode)?;
     let geometry = Geometry::of(key_heads, value_heads).ok_or_else(|| {
         hip_bridge::HipError::new(0, "fn_gdn_dense stream: head geometry not admitted")
     })?;
@@ -1194,7 +1205,29 @@ mod tests {
             half.state_codes() + half.state_scales()
         );
         assert_eq!(half.channels() * 2, full.channels());
-        for (kh, vh) in [(8, 48), (16, 24), (4, 12), (32, 96), (16, 32), (0, 0)] {
+        // The Qwen4 35B-A3B geometry: 2048 q, 2048 k and 4096 v channels, 66 producer blocks,
+        // two thirds of the 48-head EF plane and state slot.
+        let mid = Geometry::of(16, 32).expect("35b-a3b");
+        assert_eq!(mid.qk(), 2048);
+        assert_eq!(mid.value_width(), 4096);
+        assert_eq!(mid.channels(), 8192);
+        assert_eq!(mid.producer_blocks(), 66);
+        assert_eq!(mid.ef_bytes() * 3, full.ef_bytes() * 2);
+        assert_eq!(mid.state_codes() * 3, full.state_codes() * 2);
+        assert_eq!(mid.state_scales() * 3, full.state_scales() * 2);
+        assert_eq!(
+            GdnStateFormat::Q8.state_bytes(32, 128, 128),
+            mid.state_codes() + mid.state_scales()
+        );
+        for (kh, vh) in [
+            (8, 48),
+            (16, 24),
+            (4, 12),
+            (32, 96),
+            (8, 16),
+            (16, 16),
+            (0, 0),
+        ] {
             assert_eq!(Geometry::of(kh, vh), None, "{kh}/{vh}");
         }
     }
@@ -1246,12 +1279,24 @@ mod tests {
             half.producer_entry(true, true),
             Some("fn_gdn_dense_producer_v2_bf16_k8v24")
         );
+        let mid = Geometry::of(16, 32).unwrap();
+        assert_eq!(mid.producer_entry(false, false), None);
+        assert_eq!(mid.producer_entry(false, true), None);
+        assert_eq!(
+            mid.producer_entry(true, false),
+            Some("fn_gdn_dense_producer_v2_f32_k16v32")
+        );
+        assert_eq!(
+            mid.producer_entry(true, true),
+            Some("fn_gdn_dense_producer_v2_bf16_k16v32")
+        );
     }
 
     /// `applies`' geometry part: the 16 / 48 pin (10240 channels) holds with the chain fusion on
-    /// or off, the 8 / 24 shard geometry (5120 channels) only with it on, nothing else runs.
+    /// or off, the 8 / 24 shard geometry (5120 channels) and the 16 / 32 35B-A3B geometry (8192
+    /// channels) only with it on, nothing else runs.
     #[test]
-    fn geometry_admission_pins_old_results_and_adds_the_shard_shape() {
+    fn geometry_admission_pins_old_results_and_adds_the_shard_and_35b_shapes() {
         for chain_fuse in [false, true] {
             assert!(geometry_runs(16, 48, 128, 128, 10240, chain_fuse));
             assert_eq!(
@@ -1259,13 +1304,21 @@ mod tests {
                 chain_fuse,
                 "the shard geometry has no v1 producer"
             );
+            assert_eq!(
+                geometry_runs(16, 32, 128, 128, 8192, chain_fuse),
+                chain_fuse,
+                "the 35B-A3B geometry has no v1 producer"
+            );
             for (kh, vh, kd, vd, qkv) in [
                 (16, 48, 128, 128, 5120),
+                (16, 48, 128, 128, 8192),
                 (8, 24, 128, 128, 10240),
-                (16, 32, 128, 128, 8192),
+                (16, 32, 128, 128, 10240),
+                (16, 32, 64, 128, 8192),
                 (16, 48, 64, 128, 10240),
                 (16, 48, 128, 64, 10240),
                 (8, 48, 128, 128, 8192),
+                (8, 16, 128, 128, 4096),
             ] {
                 assert!(!geometry_runs(kh, vh, kd, vd, qkv, chain_fuse));
             }
@@ -1296,26 +1349,21 @@ mod tests {
         }
     }
 
-    /// The fused gate + A8 producer: 48 value heads (24 pairs per row) as before, 24 value
-    /// heads (12 pairs) for the shard; a head width other than 128 or any other head count has no
-    /// entry (the unfused gate + `mq_rotate_x_i8_gfx12` chain runs).
+    /// The fused gate + A8 producer: 48 value heads (24 pairs per row) as before, 32 value
+    /// heads (16 pairs) for the 35B-A3B, 24 value heads (12 pairs) for the shard; a head width
+    /// other than 128 or any other head count has no entry (the unfused gate +
+    /// `mq_rotate_x_i8_gfx12` chain runs).
     #[test]
     fn gate_i8_entries_by_value_heads() {
         assert_eq!(gate_i8_entry(48, 128), Some("fn_gdn_dense_gate_i8"));
+        assert_eq!(gate_i8_entry(32, 128), Some("fn_gdn_dense_gate_i8_p16"));
         assert_eq!(gate_i8_entry(24, 128), Some("fn_gdn_dense_gate_i8_p12"));
-        for (heads, dim) in [
-            (48, 64),
-            (24, 64),
-            (32, 128),
-            (12, 128),
-            (0, 128),
-            (16, 128),
-        ] {
+        for (heads, dim) in [(48, 64), (32, 64), (24, 64), (12, 128), (0, 128), (16, 128)] {
             assert_eq!(gate_i8_entry(heads, dim), None, "{heads} x {dim}");
         }
         // Whole 256-wide rotation groups of head pairs, an even number of groups per launch row
         // pair: the launch grid `rows * pairs / 2` is exact for every row count.
-        for heads in [48usize, 24] {
+        for heads in [48usize, 32, 24] {
             assert_eq!(heads * 128 % 256, 0);
             assert_eq!((heads / 2) % 2, 0);
         }

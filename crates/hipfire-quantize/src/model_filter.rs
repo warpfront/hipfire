@@ -31,6 +31,15 @@ pub(crate) fn should_quantize(name: &str) -> bool {
         // LFM2/Idefics-style multimodal projector rides the vision group
         // (VL artifact contract) — F16 under --include-vision, skipped without.
         || name.starts_with("model.multi_modal_projector.")
+        // LFM3-Audio / LFM3-Omni towers (AUDIO-NAME-1): the conv2d downsampler +
+        // audio projector, and the omni depth decoder + shared codebook
+        // embedding, stay F16 like the vision tower during bring-up.
+        || name.starts_with("encoder.downsample.")
+        || name.starts_with("mlp.model.")
+        || name.starts_with("model.audio_encoder.")
+        || name.starts_with("model.audio_projector.")
+        || name.starts_with("model.depth_decoder.")
+        || name.starts_with("model.codebook_embedding.")
     {
         return false;
     }
@@ -38,6 +47,23 @@ pub(crate) fn should_quantize(name: &str) -> bool {
         return false;
     }
     name.contains("weight")
+}
+
+/// Inkling-2 small tensors the merged llama.cpp converter forces to F32:
+/// controllers, attention-residual queries, relative bias, clips, conv weights
+/// and every scale. Re-quantizing these to HFQ4G128 loses more than it saves.
+pub(crate) fn is_inkling2_keep_f16(name: &str) -> bool {
+    if !name.starts_with("model.llm.") {
+        return false;
+    }
+    name.contains(".controllers.")
+        || name.contains("res_query")
+        || name.contains("attn_rel_bias")
+        || name.contains(".q_l2_clip.")
+        || name.contains(".rel_l2_clip.")
+        || name.contains(".attn_sink_proj.")
+        || name.contains("conv")
+        || name.contains("scale")
 }
 
 pub(crate) fn is_deepseek4_keep_f16(name: &str) -> bool {

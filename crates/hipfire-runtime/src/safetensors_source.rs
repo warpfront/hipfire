@@ -923,11 +923,24 @@ mod tests {
         assert_eq!(derive_arch_id(&json!({ "model_type": "lfm2_moe" })), 11);
         assert_eq!(derive_arch_id(&json!({ "model_type": "lfm2" })), 11);
         assert_eq!(derive_arch_id(&json!({ "model_type": "cohere2_moe" })), 12);
+        assert_eq!(derive_arch_id(&json!({ "model_type": "lfm3" })), 26);
+        assert_eq!(derive_arch_id(&json!({ "model_type": "lfm3_vl" })), 26);
+        assert_eq!(derive_arch_id(&json!({ "model_type": "lfm3_audio" })), 26);
+        assert_eq!(derive_arch_id(&json!({ "model_type": "lfm3_omni" })), 26);
         assert_eq!(derive_arch_id(&json!({ "model_type": "qwen4_exp" })), 16);
         assert_eq!(
             derive_arch_id(&json!({
                 "model_type": "qwen4_exp",
                 "text_config": { "model_type": "qwen4_exp_text" }
+            })),
+            16
+        );
+        assert_eq!(derive_arch_id(&json!({ "model_type": "qwen4_moe" })), 16);
+        assert_eq!(
+            derive_arch_id(&json!({
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "text_config": { "model_type": "qwen4_moe_text" }
             })),
             16
         );

@@ -10,18 +10,19 @@
 //! [`Speculator`] trait, and [`build_dflash_speculator`] (its env-resolving
 //! constructor). All types here are qwen35 + runtime types — no loader types —
 //! so the loader only calls in; it never owns the DFlash mechanics.
-use crate::dflash_verify_pm4::{DflashVerifyPm4, DFLASH_VERIFY_PM4_BLOCK};
-use crate::qwen35::{self, DeltaNetState, Qwen35Config, Qwen35Weights, StateQuant};
+use crate::qwen35::{self, DeltaNetState, Qwen35Config, Qwen35Scratch, Qwen35Weights, StateQuant};
 use crate::speculative::{
-    apply_host_ar_trunc, sample_categorical, scatter_hidden_block_to_interleaved,
-    scatter_hidden_prefill_to_interleaved, seed_target_hidden_dense_tp2_abortable,
-    seed_target_hidden_from_prompt_abortable, seed_target_hidden_from_prompt_abortable_parts,
-    seed_target_hidden_suffix_abortable, seed_target_hidden_suffix_abortable_parts,
-    softmax_temp_into, spec_step_dflash_dense_tp2, spec_step_dflash_with_railgun,
-    xorshift_next_unit, DeltaNetSnapshot, DenseTpTargetView, DflashLookup, DflashTargetParts,
-    GdnTape, HiddenStateRingBuffer, ModelSlot, RailgunStep, SpecStepResult, TurnCheckpoint,
-    VerifyScratch,
+    apply_host_ar_trunc, bytes_fit_admitted_context, sample_categorical,
+    scatter_hidden_block_to_interleaved, scatter_hidden_prefill_to_interleaved,
+    seed_target_hidden_dense_tp2_abortable, seed_target_hidden_from_prompt_abortable,
+    seed_target_hidden_from_prompt_abortable_parts, seed_target_hidden_suffix_abortable,
+    seed_target_hidden_suffix_abortable_parts, softmax_temp_into, spec_step_dflash_dense_tp2,
+    spec_step_dflash_with_railgun, xorshift_next_unit, DeltaNetSnapshot, DenseTpTargetView,
+    DflashLookup, DflashTargetParts, GdnTape, HiddenStateRingBuffer, ModelSlot, RailgunStep,
+    SpecStepResult, TurnCheckpoint, VerifyScratch,
 };
+use hipfire_dispatch::dflash_verify_pm4::{DflashVerifyPm4, DFLASH_VERIFY_PM4_BLOCK};
+use hipfire_runtime::checkpoint_pool::prefix_fingerprint;
 use hipfire_runtime::dflash::{
     draft_seed_backfill_reads_host, DflashConfig, DflashScratch, DflashWeights, DraftCtxMode,
     TargetHiddenLogMark,
@@ -33,7 +34,8 @@ use hipfire_runtime::spec::{
     request_rng_state, terminal_prefix_replay, PrefillOutcome, SpecGrammar, SpecRequestConfig,
     SpecStep, SpecTarget, Speculator,
 };
-use rdna_compute::{Gpu, GpuTensor};
+use rdna_compute::replay::ReplayController;
+use rdna_compute::{DType, Gpu, GpuTensor};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -656,10 +658,8 @@ pub fn load_dflash_state(
 /// paired all-sliding draft therefore keeps every piece on device.
 /// `HIPFIRE_DFLASH_PREFILL_DEVICE=0` restores the per-piece capture.
 pub fn dflash_prefill_host_required(ctx_mode: DraftCtxMode, prompt_len: usize) -> bool {
-    static DEVICE_PREFILL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_bool("HIPFIRE_DFLASH_PREFILL_DEVICE", true)
-    });
-    !*DEVICE_PREFILL || draft_seed_backfill_reads_host(ctx_mode, prompt_len)
+    !rdna_compute::FeatureFlags::process().dflash_prefill_device
+        || draft_seed_backfill_reads_host(ctx_mode, prompt_len)
 }
 
 /// Cold/suffix DFlash prefill finishing steps shared by the singleton and the
@@ -761,6 +761,391 @@ pub(crate) fn dflash_first_token(
         let u = xorshift_next_unit(rng);
         sample_categorical(scratch, u)
     }
+}
+
+// ─── Prompt-end payload (exact whole-prompt retry) ───────────────────────
+
+/// Identity of the prompt a prompt-end payload was captured at: its token
+/// count and [`prefix_fingerprint`], the pair
+/// [`Speculator::prompt_end_checkpoint`] advertises and the planner compares
+/// with the whole rendered prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PromptEndKey {
+    len: usize,
+    prefix_hash: u64,
+}
+
+impl PromptEndKey {
+    fn of(prompt: &[u32]) -> Self {
+        Self {
+            len: prompt.len(),
+            prefix_hash: prefix_fingerprint(prompt),
+        }
+    }
+}
+
+/// The host half of a prompt-end payload. Present only while the device
+/// halves held by [`PromptEndStore`] describe the same prompt.
+struct PromptEndLive {
+    key: PromptEndKey,
+    /// The last prompt row's logits as the cold prefill downloaded them. The
+    /// first token is drawn from them again, never saved: the request's own
+    /// sampling config and RNG decide it.
+    logits: Vec<f32>,
+    /// The draft's `target_hidden` cursors exactly as
+    /// [`dflash_prefill_finish`] left them (backfill included).
+    thlog: TargetHiddenLogMark,
+    /// Rows `[0, feature_rows)` of `target_hidden` saved in
+    /// [`PromptEndStore::features`] (the windowed ring, which decode
+    /// rewrites); `0` for the Legacy context, whose prompt rows stay resident.
+    feature_rows: usize,
+}
+
+/// Device bytes and timings of the prompt-end payload
+/// ([`DflashSpeculator::prompt_end_stats`]). The microseconds are the wall
+/// time of the last capture / restore, synchronizations included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PromptEndStats {
+    /// Prompt length the payload covers.
+    pub len: usize,
+    /// Bytes of the retained DeltaNet snapshot.
+    pub dn_snapshot_bytes: u64,
+    /// Bytes of the saved `target_hidden` window rows (0: Legacy context).
+    pub feature_bytes: u64,
+    /// Host bytes of the saved last-row logits.
+    pub logits_bytes: u64,
+    pub capture_us: u64,
+    pub restore_us: u64,
+    pub captures: u64,
+    pub restores: u64,
+}
+
+/// Prompt-end payload of the last COLD prompt prefill: what a retry of the
+/// same rendered prompt needs to skip every prefill row and still start
+/// decode from the state a fresh prefill ends in.
+///
+/// - The sealed DeltaNet state ([`DeltaNetSnapshot`], taken after the seed's
+///   final seal, not a stride checkpoint) and the last-row logits.
+/// - The draft context the first window reads: `target_hidden` rows and the
+///   `TargetHiddenLog` cursors `dflash_prefill_finish` left, projection
+///   watermarks included (cold: zero, so the first draft re-projects exactly
+///   the rows a fresh prefill's first draft projects).
+///
+/// Target attention KV `[0, len)` is not copied: decode appends above it, and
+/// every write below `len` ([`Self::note_write`]) drops the payload.
+///
+/// The Legacy context keeps `target_hidden` as `[ctx x feature]` absolute
+/// rows, so decode (rows `>= len`) never touches the prompt's: nothing is
+/// saved. The windowed context is a ring (row `p` at slot `p % W`): decode
+/// overwrites the prompt's oldest rows, so rows `[0, min(len, W))` are saved
+/// (`4 x min(len, W) x E x D` bytes: 200 MiB for the 27B DFlash2 draft, five
+/// extracts, `D = 5120`, `W = 2048`). The raw per-layer
+/// `HiddenStateRingBuffer` is not saved: it is write-before-read staging (a
+/// verify window advances it by the whole block while only `accepted + 1`
+/// rows are scattered, so after decode it is no image of the committed rows)
+/// and no reader looks at a ring row older than the window being committed.
+///
+/// The buffers are allocated on the first capture, only from memory the
+/// admitted context does not need ([`bytes_fit_admitted_context`]), reused by
+/// later captures and freed by [`Self::release`] (reset, free, lane move). A
+/// payload that cannot be held is simply not retained: the route keeps the
+/// ordinary checkpoint behaviour.
+#[derive(Default)]
+struct PromptEndStore {
+    snap: Option<DeltaNetSnapshot>,
+    features: Option<GpuTensor>,
+    feature_cap_rows: usize,
+    /// Set only while `snap` (and `features`, when `feature_rows > 0`) hold
+    /// the state of exactly `key`.
+    live: Option<PromptEndLive>,
+    stats: PromptEndStats,
+    refusal_logged: bool,
+}
+
+impl PromptEndStore {
+    /// `(len, prefix fingerprint)` of the resident payload.
+    fn descriptor(&self) -> Option<(usize, u64)> {
+        self.live
+            .as_ref()
+            .map(|live| (live.key.len, live.key.prefix_hash))
+    }
+
+    /// Drop the payload's validity; the buffers stay for the next capture.
+    fn invalidate(&mut self) {
+        self.live = None;
+    }
+
+    /// A write to absolute rows `>= position` is about to land. Rows below
+    /// the payload's prompt end are what it describes, so a write below drops
+    /// it; appends at or above leave it intact.
+    fn note_write(&mut self, position: usize) {
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| position < live.key.len)
+        {
+            self.live = None;
+        }
+    }
+
+    /// Drop the payload and return its device memory.
+    fn release(&mut self, gpu: &mut Gpu) {
+        self.live = None;
+        if let Some(snap) = self.snap.take() {
+            snap.free_gpu(gpu);
+        }
+        if let Some(features) = self.features.take() {
+            let _ = gpu.free_tensor(features);
+        }
+        self.feature_cap_rows = 0;
+    }
+
+    /// Capture the payload of the cold prefill that just finished
+    /// (`first_logits` are its downloaded last-row logits). Runs after
+    /// `dflash_prefill_finish` and before the first token is drawn, so neither
+    /// the token nor the request RNG is part of it. Best effort: a payload that
+    /// cannot be held is not retained (logged once per load).
+    fn capture(
+        &mut self,
+        gpu: &mut Gpu,
+        slot: &ModelSlot,
+        df: &DflashState,
+        prompt: &[u32],
+        first_logits: &[f32],
+    ) {
+        self.live = None;
+        if let Err(why) = self.try_capture(gpu, slot, df, prompt, first_logits) {
+            self.live = None;
+            if !self.refusal_logged {
+                self.refusal_logged = true;
+                eprintln!(
+                    "[dflash] prompt-end payload not retained ({why}); an exact retry keeps the checkpoint reuse"
+                );
+            }
+        }
+    }
+
+    fn try_capture(
+        &mut self,
+        gpu: &mut Gpu,
+        slot: &ModelSlot,
+        df: &DflashState,
+        prompt: &[u32],
+        first_logits: &[f32],
+    ) -> Result<(), String> {
+        if prompt.is_empty() {
+            return Err("empty prompt".into());
+        }
+        let started = std::time::Instant::now();
+        let ds = &df.draft_scratch;
+        if ds.feature_stage_rows.is_some() {
+            return Err("draft feature rows are staged, not resident".into());
+        }
+        if first_logits.len() != slot.scratch.logits.numel() {
+            return Err(format!(
+                "logits row of {} values, target scratch holds {}",
+                first_logits.len(),
+                slot.scratch.logits.numel()
+            ));
+        }
+        let feature_row_bytes = df.draft_config.feature_width() * 4;
+        let feature_rows = match ds.ctx_mode {
+            DraftCtxMode::Windowed { w, .. } => prompt.len().min(w),
+            DraftCtxMode::Legacy => {
+                if prompt.len() > ds.max_ctx_len {
+                    return Err(format!(
+                        "prompt of {} rows exceeds the draft context {}",
+                        prompt.len(),
+                        ds.max_ctx_len
+                    ));
+                }
+                0
+            }
+        };
+        let feature_bytes = feature_rows * feature_row_bytes;
+        if ds.target_hidden.buf.size() < feature_bytes {
+            return Err("target_hidden is smaller than the window to save".into());
+        }
+        let snapshot_charge = if self.snap.is_none() {
+            usize::try_from(DeltaNetSnapshot::device_charge_for(&slot.dn_state))
+                .unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        let feature_charge = if feature_rows > self.feature_cap_rows {
+            feature_bytes
+        } else {
+            0
+        };
+        let charge = snapshot_charge.saturating_add(feature_charge);
+        if charge > 0 && !bytes_fit_admitted_context(gpu, &slot.kv_cache, charge) {
+            return Err(format!("{charge} B do not fit beside the admitted context"));
+        }
+        if self.snap.is_none() {
+            self.snap = Some(
+                DeltaNetSnapshot::new_for(gpu, &slot.dn_state)
+                    .map_err(|e| format!("DeltaNetSnapshot::new_for: {e}"))?,
+            );
+        }
+        if feature_charge > 0 {
+            if let Some(old) = self.features.take() {
+                let _ = gpu.free_tensor(old);
+            }
+            self.feature_cap_rows = 0;
+            let numel = feature_rows * (feature_row_bytes / 4);
+            self.features = Some(
+                gpu.alloc_tensor(&[numel], DType::F32)
+                    .map_err(|e| format!("feature backup alloc: {e}"))?,
+            );
+            self.feature_cap_rows = feature_rows;
+        }
+        let key = PromptEndKey::of(prompt);
+        // The prefill's scatter and backfill may still be queued on the
+        // execution stream: drain it before reading what they wrote.
+        gpu.hip
+            .device_synchronize()
+            .map_err(|e| format!("capture sync: {e}"))?;
+        let snap = self
+            .snap
+            .as_mut()
+            .ok_or_else(|| "prompt-end snapshot missing".to_string())?;
+        snap.save_from(&slot.dn_state, gpu)
+            .map_err(|e| format!("DeltaNetSnapshot::save_from: {e}"))?;
+        snap.prefix_hash = key.prefix_hash;
+        if feature_rows > 0 {
+            let backup = self
+                .features
+                .as_ref()
+                .ok_or_else(|| "prompt-end feature backup missing".to_string())?;
+            gpu.hip
+                .memcpy_dtod_at(&backup.buf, 0, &ds.target_hidden.buf, 0, feature_bytes)
+                .map_err(|e| format!("feature backup copy: {e}"))?;
+        }
+        gpu.hip
+            .device_synchronize()
+            .map_err(|e| format!("capture sync: {e}"))?;
+        let dn_snapshot_bytes = self.snap.as_ref().map_or(0, |s| s.bytes_len());
+        self.live = Some(PromptEndLive {
+            key,
+            logits: first_logits.to_vec(),
+            thlog: ds.thlog.mark(),
+            feature_rows,
+        });
+        self.stats.len = key.len;
+        self.stats.dn_snapshot_bytes = dn_snapshot_bytes;
+        self.stats.feature_bytes = feature_bytes as u64;
+        self.stats.logits_bytes = (first_logits.len() * 4) as u64;
+        self.stats.capture_us = started.elapsed().as_micros() as u64;
+        self.stats.captures += 1;
+        Ok(())
+    }
+
+    /// Return the target and the draft context to the end of the cold prefill
+    /// that captured the payload and give back its last-row logits (the
+    /// caller draws the first token from them). Refuses a payload that does
+    /// not describe exactly `prompt`; a failure after the first byte moved
+    /// leaves the payload dropped, and the caller's rollback resets the rest.
+    fn restore(
+        &mut self,
+        gpu: &mut Gpu,
+        slot: &mut ModelSlot,
+        df: &mut DflashState,
+        prompt: &[u32],
+    ) -> Result<Vec<f32>, String> {
+        let started = std::time::Instant::now();
+        let key = PromptEndKey::of(prompt);
+        match self.live.as_ref() {
+            Some(live) if live.key == key => {}
+            Some(live) => {
+                return Err(format!(
+                    "DFlash exact prompt-end restore: the payload covers {} tokens (fingerprint {:016x}), the prompt is {} tokens (fingerprint {:016x})",
+                    live.key.len, live.key.prefix_hash, key.len, key.prefix_hash
+                ));
+            }
+            None => {
+                return Err(
+                    "DFlash exact prompt-end restore without a resident payload".to_string()
+                );
+            }
+        }
+        let Some(live) = self.live.take() else {
+            return Err("DFlash exact prompt-end restore without a resident payload".to_string());
+        };
+        let snap = self
+            .snap
+            .as_ref()
+            .ok_or_else(|| "DFlash exact prompt-end restore: snapshot missing".to_string())?;
+        if live.logits.len() != slot.scratch.logits.numel() {
+            return Err(format!(
+                "DFlash exact prompt-end restore: payload logits {} != target scratch {}",
+                live.logits.len(),
+                slot.scratch.logits.numel()
+            ));
+        }
+        snap.restore_to(&mut slot.dn_state, gpu)
+            .map_err(|e| format!("DeltaNetSnapshot::restore_to: {e}"))?;
+        // SAFETY: `live.logits` is `len` initialized f32s viewed as bytes.
+        let logits_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(live.logits.as_ptr() as *const u8, live.logits.len() * 4)
+        };
+        gpu.hip
+            .memcpy_htod_offset(&slot.scratch.logits.buf, 0, logits_bytes)
+            .map_err(|e| format!("DFlash exact prompt-end restore: logits upload: {e}"))?;
+        if live.feature_rows > 0 {
+            let backup = self.features.as_ref().ok_or_else(|| {
+                "DFlash exact prompt-end restore: feature backup missing".to_string()
+            })?;
+            let bytes = live.feature_rows * df.draft_config.feature_width() * 4;
+            if backup.buf.size() < bytes || df.draft_scratch.target_hidden.buf.size() < bytes {
+                return Err(
+                    "DFlash exact prompt-end restore: feature window larger than its buffers"
+                        .to_string(),
+                );
+            }
+            gpu.hip
+                .memcpy_dtod_at(
+                    &df.draft_scratch.target_hidden.buf,
+                    0,
+                    &backup.buf,
+                    0,
+                    bytes,
+                )
+                .map_err(|e| format!("DFlash exact prompt-end restore: feature copy: {e}"))?;
+        }
+        // The cursors a cold prefill's finish leaves: a reset log, the prompt's
+        // contiguous rows, then the saved watermarks.
+        let thlog = &mut df.draft_scratch.thlog;
+        thlog.reset();
+        thlog.seed_prompt(key.len);
+        thlog.restore(live.thlog)?;
+        gpu.hip
+            .device_synchronize()
+            .map_err(|e| format!("DFlash exact prompt-end restore: sync: {e}"))?;
+        let logits = live.logits.clone();
+        self.live = Some(live);
+        self.stats.restore_us = started.elapsed().as_micros() as u64;
+        self.stats.restores += 1;
+        Ok(logits)
+    }
+}
+
+/// The planner's exact edge as `Speculator::prefill` sees it: the whole
+/// rendered prompt is cached (`prefill_start == prompt.len()`), nothing is
+/// left to prefill, and it is neither a checkpoint resume nor a cold prefill.
+/// The planner emits it only for a prompt-end descriptor this speculator
+/// advertised; the restore itself re-checks the payload's fingerprint.
+fn is_exact_prompt_end_request(
+    prompt_tokens: &[u32],
+    prefill_tokens: &[u32],
+    prefill_start: usize,
+    cache_hit: bool,
+    resume_from: Option<usize>,
+) -> bool {
+    cache_hit
+        && resume_from.is_none()
+        && prefill_tokens.is_empty()
+        && !prompt_tokens.is_empty()
+        && prefill_start == prompt_tokens.len()
 }
 
 // ─── DflashSpeculator ───────────────────────────────────────────────────
@@ -1091,8 +1476,6 @@ mod lookup {
     pub(super) struct ArmInputs {
         /// Resolved `speculation.dflash_lookup` (`auto` = on).
         pub on: bool,
-        /// `HIPFIRE_SPEC_LOOKUP_TAIL` is not `0`.
-        pub tail_env: bool,
         pub selector: bool,
         /// Retained-PM4 verify replay admitted (shape-frozen at B=16).
         pub pm4: bool,
@@ -1100,11 +1483,11 @@ mod lookup {
         pub block_size: usize,
     }
 
-    /// `Ok(tail_enabled)` when lookup may arm, else the reason it stays off.
+    /// `Ok(())` when lookup may arm, else the reason it stays off.
     /// Only the singleton `DflashSpeculator` calls this: the VMM/CB lanes and
     /// the dense-TP mesh speculator are different types that never arm, and
     /// CACTUS (a per-request setting) is excluded per window in `step`.
-    pub(super) fn arming(i: &ArmInputs) -> Result<bool, &'static str> {
+    pub(super) fn arming(i: &ArmInputs) -> Result<(), &'static str> {
         if !i.on {
             return Err("speculation.dflash_lookup is off");
         }
@@ -1117,13 +1500,12 @@ mod lookup {
         if i.block_size < 3 {
             return Err("verify block < 3 rows");
         }
-        Ok(i.tail_env)
+        Ok(())
     }
 
-    pub(super) fn load_line(arm: &Result<bool, String>, max_rows: usize) -> String {
+    pub(super) fn load_line(arm: &Result<(), String>, max_rows: usize) -> String {
         match arm {
-            Ok(true) => format!("[dflash] lookup: armed (copy+tail, rows<={max_rows})"),
-            Ok(false) => format!("[dflash] lookup: armed (copy, rows<={max_rows})"),
+            Ok(()) => format!("[dflash] lookup: armed (copy+tail, rows<={max_rows})"),
             Err(why) => format!("[dflash] lookup: off ({why})"),
         }
     }
@@ -1135,16 +1517,16 @@ mod lookup {
         triple: (usize, usize, usize),
     ) -> (Option<LookupState>, String) {
         let max_rows = i.block_size.min(LOOKUP_MAX_ROWS);
-        let arm = arming(i).map_err(str::to_string).and_then(|tail| {
+        let arm = arming(i).map_err(str::to_string).and_then(|()| {
             let ctx = copy_config(triple)
                 .and_then(|c| MtpCopyContext::new(c).map_err(str::to_string))
                 .map_err(|e| format!("copy context: {e}"))?;
-            Ok((tail, ctx))
+            Ok(ctx)
         });
         match arm {
-            Ok((tail, ctx)) => {
-                let line = load_line(&Ok(tail), max_rows);
-                (Some(LookupState::new(ctx, tail, max_rows)), line)
+            Ok(ctx) => {
+                let line = load_line(&Ok(()), max_rows);
+                (Some(LookupState::new(ctx, max_rows)), line)
             }
             Err(why) => (None, load_line(&Err(why), max_rows)),
         }
@@ -1440,7 +1822,6 @@ mod lookup {
     pub(super) struct LookupState {
         pub ctx: MtpCopyContext,
         pub ctl: LookupController,
-        pub tail: bool,
         pub max_rows: usize,
         prompt_len: usize,
         dirty: bool,
@@ -1451,11 +1832,15 @@ mod lookup {
     }
 
     impl LookupState {
-        fn new(ctx: MtpCopyContext, tail: bool, max_rows: usize) -> Self {
+        /// The controller of a fresh load: default policy, no prices.
+        fn fresh_controller() -> LookupController {
+            LookupController::new(LookupPolicy::default(), true)
+        }
+
+        fn new(ctx: MtpCopyContext, max_rows: usize) -> Self {
             Self {
                 ctx,
-                ctl: LookupController::new(LookupPolicy::default(), true),
-                tail,
+                ctl: Self::fresh_controller(),
                 max_rows,
                 prompt_len: 0,
                 dirty: false,
@@ -1480,6 +1865,13 @@ mod lookup {
             self.prompt_len = 0;
             self.dirty = false;
             self.proposal.clear();
+        }
+
+        /// Forget the load-scoped window prices and acceptance tables (back
+        /// to the controller a fresh load builds), then end the request.
+        pub fn reset_to_load(&mut self) {
+            self.ctl = Self::fresh_controller();
+            self.end_request();
         }
 
         /// A rewind / terminal repair may have shrunk or rewritten `emitted`:
@@ -1555,9 +1947,7 @@ mod lookup {
                     return WindowPlan::Probe { rows: r };
                 }
             }
-            WindowPlan::Native {
-                tail: self.tail && rows >= 3,
-            }
+            WindowPlan::Native { tail: rows >= 3 }
         }
     }
 
@@ -1565,15 +1955,14 @@ mod lookup {
     mod tests {
         use super::*;
 
-        fn st(tail: bool) -> LookupState {
+        fn st() -> LookupState {
             let ctx = MtpCopyContext::new(copy_config((5, 1, 63)).unwrap()).unwrap();
-            LookupState::new(ctx, tail, 16)
+            LookupState::new(ctx, 16)
         }
 
         fn inputs() -> ArmInputs {
             ArmInputs {
                 on: true,
-                tail_env: true,
                 selector: true,
                 pm4: false,
                 block_size: 16,
@@ -1861,7 +2250,7 @@ mod lookup {
         #[test]
         fn lookup_rewind_rebuilds_history_from_prompt() {
             let (prompt, a) = mk_history();
-            let mut s = st(true);
+            let mut s = st();
             s.begin_request(&prompt);
             let emitted: Vec<u32> = a[..8].to_vec();
             assert!(s.sync_history(&emitted));
@@ -1904,7 +2293,7 @@ mod lookup {
         #[test]
         fn lookup_plan_window_incumbent_paths() {
             let (prompt, a) = mk_history();
-            let mut s = st(true);
+            let mut s = st();
             // Before begin_request: lookup off for the window (incumbent call).
             let emitted: Vec<u32> = a[..8].to_vec();
             assert_eq!(
@@ -1925,15 +2314,8 @@ mod lookup {
                 WindowPlan::Native { tail: true }
             );
             assert_eq!(s.proposal, a[8..23].to_vec());
-            // Tail kill switch: still native, no tail offer.
-            let mut s2 = st(false);
-            s2.begin_request(&prompt);
-            assert_eq!(
-                s2.plan_window(&emitted, a[7], 1000, 16, 4096, 16, 100_000),
-                WindowPlan::Native { tail: false }
-            );
             // No proposal: `emitted` of tokens never seen before.
-            let mut s3 = st(true);
+            let mut s3 = st();
             s3.begin_request(&prompt);
             let novel: Vec<u32> = vec![5000, 5001, 5002, 5003, 5004, 5005];
             assert_eq!(
@@ -1951,7 +2333,7 @@ mod lookup {
         #[test]
         fn lookup_plan_window_takes_copy_after_priced_evidence() {
             let (prompt, a) = mk_history();
-            let mut s = st(true);
+            let mut s = st();
             s.begin_request(&prompt);
             let emitted: Vec<u32> = a[..8].to_vec();
             // Priced native 16-row windows whose lookup shadow always matches
@@ -1982,7 +2364,7 @@ mod lookup {
         #[test]
         fn no_tail_action_matches_the_splice_decision_space() {
             let (prompt, a) = mk_history();
-            let mut s = st(true);
+            let mut s = st();
             s.begin_request(&prompt);
             let base = lookup_budget(16, 16, 64, 1000, 100_000);
             let decides = |ctl: &LookupController, k: usize, offered: usize| -> bool {
@@ -2028,14 +2410,7 @@ mod lookup {
 
         #[test]
         fn lookup_arming_reasons_and_load_lines() {
-            assert_eq!(arming(&inputs()), Ok(true));
-            assert_eq!(
-                arming(&ArmInputs {
-                    tail_env: false,
-                    ..inputs()
-                }),
-                Ok(false)
-            );
+            assert_eq!(arming(&inputs()), Ok(()));
             assert_eq!(
                 arming(&ArmInputs {
                     on: false,
@@ -2065,12 +2440,8 @@ mod lookup {
                 Err("verify block < 3 rows")
             );
             assert_eq!(
-                load_line(&Ok(true), 16),
+                load_line(&Ok(()), 16),
                 "[dflash] lookup: armed (copy+tail, rows<=16)"
-            );
-            assert_eq!(
-                load_line(&Ok(false), 8),
-                "[dflash] lookup: armed (copy, rows<=8)"
             );
             assert_eq!(
                 load_line(&Err("no DFlash2 candidate selector".into()), 16),
@@ -2100,23 +2471,20 @@ mod lookup {
             }
             let (state, line) = build_state(&inputs(), (5, 1, 63));
             let state = state.expect("armed");
-            assert!(state.tail);
             assert_eq!(state.max_rows, 16);
             assert_eq!(line, "[dflash] lookup: armed (copy+tail, rows<=16)");
             assert!(!state.ctx.is_begun());
             assert!(state.proposal.capacity() >= LOOKUP_MAX_CANDIDATES);
             let (state, line) = build_state(
                 &ArmInputs {
-                    tail_env: false,
                     block_size: 8,
                     ..inputs()
                 },
                 (5, 1, 63),
             );
-            let state = state.expect("armed copy-only");
-            assert!(!state.tail);
+            let state = state.expect("armed");
             assert_eq!(state.max_rows, 8);
-            assert_eq!(line, "[dflash] lookup: armed (copy, rows<=8)");
+            assert_eq!(line, "[dflash] lookup: armed (copy+tail, rows<=8)");
             // An unrunnable triple never arms and says why.
             let (state, line) = build_state(&inputs(), (5, 9, 3));
             assert!(state.is_none());
@@ -2158,6 +2526,40 @@ fn lower_qwen35(r: &SpecStepResult) -> SpecStep {
 /// Error of every operation that needs the singleton's lane state while a VMM
 /// promotion has moved it out (see [`DflashSpeculator::take_vmm_lane`]).
 const SINGLETON_VACANT: &str = "DFlash singleton lane state is vacant; prefill first";
+
+/// Clear the plain-AR retained eligibility at the entry of every non-AR target
+/// operation of this speculator (prompt seed and reseed, verify, GDN replay,
+/// hidden scatter, terminal repair, rewind) before its first launch. The
+/// eligibility a plain-AR forward leaves set is sticky; on a load whose AR tape
+/// is `Ready`, `retained_body_active()` would otherwise read true through that
+/// work. The next eligible `forward_scratch` re-arms it.
+fn enter_non_ar_target_work(replay: &mut ReplayController) {
+    replay.enter_batched_forward();
+}
+
+/// Install the target's AR hidden staging for this attached draft (one row per
+/// draft extraction layer, the ring's width) and hand the state back; on
+/// failure the state is freed. Called once at load, when the DFlash sidecar is
+/// resolved, so every eligible AR forward of the load runs the staged
+/// `forward_scratch` variant from its first token and the variant never flips
+/// while the lane state is attached, vacant or restored.
+pub fn with_ar_hidden_staging(
+    gpu: &mut Gpu,
+    target_scratch: &mut Qwen35Scratch,
+    df: DflashState,
+) -> Result<DflashState, String> {
+    match target_scratch.install_ar_hidden_staging(
+        gpu,
+        &df.hidden_rb.extract_layers,
+        df.hidden_rb.hidden_dim,
+    ) {
+        Ok(()) => Ok(df),
+        Err(e) => {
+            df.free_gpu(gpu);
+            Err(format!("DFlash AR hidden staging: {e}"))
+        }
+    }
+}
 
 /// DFlash speculator: wraps the qwen35 `spec_step_*` chain
 /// kernels behind the arch-generic [`Speculator`] trait.
@@ -2203,8 +2605,8 @@ pub struct DflashSpeculator {
     last_window: Option<DflashWindowMark>,
     /// Adaptive verify-block controller (trailing-τ proposal shrink),
     /// owned by `hipfire_runtime::dflash_adaptive_block` so the policy is
-    /// family-free. Disabled (fixed full block) when the load knob opted out,
-    /// `HIPFIRE_DFLASH_ADAPTIVE_B=0` wins, or the retained-PM4 verify route
+    /// family-free. Disabled (fixed full block) when the load knob opted out
+    /// or the retained-PM4 verify route
     /// was admitted (its replay is shape-frozen at B=16; see
     /// `build_dflash_speculator`). Reset to full at request start.
     adaptive: DflashAdaptiveBlock,
@@ -2223,6 +2625,12 @@ pub struct DflashSpeculator {
     /// `HIPFIRE_DFLASH_RAILGUN_WINDOW=1` was read at build: the unset path
     /// never constructs it, so it is the incumbent speculator exactly.
     railgun: Option<crate::dflash_railgun::RailgunWindowOwner>,
+    /// The driver-owned speculate-vs-AR floor and per-load price cache
+    /// (`Speculator::floor_control`): allocated here, lives for the load.
+    floor: hipfire_runtime::spec::DriverFloor,
+    /// Prompt-end payload of the last cold prompt prefill (exact whole-prompt
+    /// retry); see [`PromptEndStore`].
+    prompt_end: PromptEndStore,
 }
 
 /// Pre-window mark of the last completed window (terminal-prefix repair).
@@ -2240,8 +2648,17 @@ impl DflashSpeculator {
     /// `adaptive_b` is the already-resolved knob (load param AND env
     /// kill-switch AND the retained-PM4 gate folded by `build_dflash_speculator`)
     /// — likewise env-free and PM4-free here.
-    pub fn new(df: DflashState, ck_interval: usize, ck_cap: usize, adaptive_b: bool) -> Self {
+    /// `floor_call_log` writes the driver floor's exact call log
+    /// (`HIPFIRE_DFLASH_FLOOR_CALL_LOG`, read by `build_dflash_speculator`).
+    pub fn new(
+        df: DflashState,
+        ck_interval: usize,
+        ck_cap: usize,
+        adaptive_b: bool,
+        floor_call_log: bool,
+    ) -> Self {
         let adaptive = DflashAdaptiveBlock::new(df.block_size, adaptive_b);
+        let floor = hipfire_runtime::spec::DriverFloor::new(df.block_size, floor_call_log);
         Self {
             df: Some(df),
             vacant: None,
@@ -2268,7 +2685,32 @@ impl DflashSpeculator {
             trace_cyc: 0,
             lookup: None,
             railgun: None,
+            floor,
+            prompt_end: PromptEndStore::default(),
         }
+    }
+
+    /// The live singleton lane state, read-only (`None` while vacant): the
+    /// state digests of `hipfire-generate`'s `spec_floor_schedule_hw` gate.
+    #[doc(hidden)]
+    pub fn lane_state(&self) -> Option<&DflashState> {
+        self.df.as_ref()
+    }
+
+    /// Device bytes and timings of the prompt-end payload this speculator
+    /// holds or last held (`None` before the first capture). Diagnostic and
+    /// state-oracle surface only.
+    #[doc(hidden)]
+    pub fn prompt_end_stats(&self) -> Option<PromptEndStats> {
+        self.prompt_end.snap.as_ref().map(|_| self.prompt_end.stats)
+    }
+
+    /// The request-seeded sampling RNG as it stands now (state-oracle
+    /// surface: a restored prompt end must leave it exactly where a fresh
+    /// prefill's first-token draw does).
+    #[doc(hidden)]
+    pub fn request_rng_state(&self) -> u64 {
+        self.rng_state
     }
 
     /// Borrow the retained-PM4 verify route (report / phase inspection).
@@ -2299,19 +2741,17 @@ impl DflashSpeculator {
     }
 
     /// Arm (or leave off) the verbatim-copy lookup and print the one load
-    /// line. `on` = resolved `speculation.dflash_lookup`, `tail_env` = the
-    /// `HIPFIRE_SPEC_LOOKUP_TAIL` kill switch is not `0`. Armed only on this
+    /// line. `on` = resolved `speculation.dflash_lookup`. Armed only on this
     /// singleton DFlash2 selector chain (no retained-PM4 verify);
     /// the VMM/CB lanes and the dense-TP mesh speculator are other types and
     /// never arm; CACTUS is excluded per window in `step`.
-    pub fn configure_lookup(&mut self, on: bool, tail_env: bool) {
+    pub fn configure_lookup(&mut self, on: bool) {
         let Some(df) = self.df.as_ref() else {
             self.lookup = None;
             return;
         };
         let inputs = lookup::ArmInputs {
             on,
-            tail_env,
             selector: df.draft_weights.has_candidate_selector(),
             pm4: df.verify_pm4.admitted(),
             block_size: df.block_size,
@@ -2350,6 +2790,26 @@ impl Speculator for DflashSpeculator {
         resume_from: Option<usize>,
         abort: &dyn Fn() -> bool,
     ) -> Result<PrefillOutcome, String> {
+        enter_non_ar_target_work(&mut gpu.replay);
+        // Whole-prompt reuse the planner authorised from
+        // `prompt_end_checkpoint` (its exact edge): no row to prefill, the
+        // prompt-end payload is restored instead.
+        let exact = is_exact_prompt_end_request(
+            prompt_tokens,
+            prefill_tokens,
+            prefill_start,
+            cache_hit,
+            resume_from,
+        );
+        if !exact {
+            // A cold prefill replaces the target state the payload was taken
+            // from; a suffix prefill rewrites rows from `prefill_start` on.
+            if cache_hit {
+                self.prompt_end.note_write(prefill_start);
+            } else {
+                self.prompt_end.invalidate();
+            }
+        }
         self.adaptive.reset();
         if let Some(lk) = self.lookup.as_mut() {
             lk.end_request();
@@ -2371,91 +2831,127 @@ impl Speculator for DflashSpeculator {
             t.seed_prompt(prompt_tokens);
         }
 
-        // A CPU shadow exists only while the cold backfill reads it (see
-        // `dflash_prefill_host_required`). Cold prompts drop draft
-        // upload/projection tracking; cache hits preserve the prior turn's GPU
-        // projections and extend its suffix.
-        let mut host_hidden = Vec::new();
-        let capture_host =
-            dflash_prefill_host_required(df.draft_scratch.ctx_mode, prompt_tokens.len());
-        if !cache_hit {
-            df.draft_scratch.reset_upload_tracking();
-        }
-
-        // Seed the target's hidden state into the drafter ring (chunked prefill
-        // with hidden extraction). Cache hit → seed only the suffix from
-        // `prefill_start`, reusing the prior turn's KV + recurrent state; miss →
-        // seed the full prompt (the seed fn resets target state itself).
-        let (ck_interval, ck_cap) = (self.ck_interval, self.ck_cap);
-        // This request's user-turn boundary: the seed snapshots at its newest
-        // chunk end at or before it; that snapshot stays pinned through the
-        // following tool-result requests until the next user turn. One-shot per
-        // request.
-        let mut turn = TurnCheckpoint {
-            boundary: self.turn_boundary.take(),
-            pin: self.pinned_boundary,
-        };
-        let ckpt_sink = Some(&mut self.checkpoints);
-        let aborted = if cache_hit {
-            seed_target_hidden_suffix_abortable(
-                gpu,
-                slot,
-                &mut df.hidden_rb,
-                prefill_tokens,
-                prefill_start,
-                prompt_tokens.get(..prefill_start).unwrap_or(&[]),
-                abort,
-                ckpt_sink,
-                ck_interval,
-                ck_cap,
-                &mut turn,
-            )
+        let first_logits = if exact {
+            // Restore the state the cold prefill that captured the payload
+            // ended in (the first token below is drawn from the restored
+            // logits through the same `dflash_first_token` call a fresh
+            // prefill makes).
+            let logits = self.prompt_end.restore(gpu, slot, df, prompt_tokens)?;
+            // The request's one-shot turn boundary is consumed as a fresh seed
+            // consumes it. Checkpoints above the prompt end belong to the
+            // superseded answer, and a pin on one of them goes with it.
+            self.turn_boundary = None;
+            if let Some(stale) = self
+                .checkpoints
+                .iter()
+                .position(|(pos, _)| *pos > prompt_tokens.len())
+            {
+                for (_, snap) in self.checkpoints.drain(stale..) {
+                    snap.free_gpu(gpu);
+                }
+            }
+            if self
+                .pinned_boundary
+                .is_some_and(|pin| self.checkpoints.iter().all(|(pos, _)| *pos != pin))
+            {
+                self.pinned_boundary = None;
+            }
+            logits
         } else {
-            seed_target_hidden_from_prompt_abortable(
-                gpu,
-                slot,
-                &mut df.hidden_rb,
-                capture_host.then_some(&mut host_hidden),
-                prefill_tokens,
-                abort,
-                ckpt_sink,
-                ck_interval,
-                ck_cap,
-                &mut turn,
-            )
-        }
-        .map_err(|e| {
-            hipfire_runtime::reset_core::note_hip_error(&e, "qwen35::dflash_prefill::seed");
-            e.to_string()
-        })?;
-        self.pinned_boundary = turn.pin;
-        if aborted {
-            // Caller resets conversation state + emits aborted/done; the slot
-            // guard restores the target bundle on the way out.
-            return Ok(PrefillOutcome::Aborted);
-        }
+            // A CPU shadow exists only while the cold backfill reads it (see
+            // `dflash_prefill_host_required`). Cold prompts drop draft
+            // upload/projection tracking; cache hits preserve the prior turn's GPU
+            // projections and extend its suffix.
+            let mut host_hidden = Vec::new();
+            let capture_host =
+                dflash_prefill_host_required(df.draft_scratch.ctx_mode, prompt_tokens.len());
+            if !cache_hit {
+                df.draft_scratch.reset_upload_tracking();
+            }
 
-        // Prime/extend the draft's GPU target_hidden buffer, backfill, seed the
-        // thlog and read the post-prompt logits (shared with the VMM lane
-        // prefill: `dflash_prefill_finish`).
-        //
-        // First emit = target draw at the final prompt position (seed already
-        // ran the per-token forward; scratch.logits holds the post-prompt logits).
-        // temp≈0 stays the historical host argmax fold (byte-identical greedy).
-        // temp>0 uses the same host nucleus sampler as chain DFlash verify so the
-        // post-prefill seed is not a special greedy exception on distribution-
-        // preserving requests.
-        let first_logits = dflash_prefill_finish(
-            gpu,
-            df,
-            &host_hidden,
-            &slot.scratch.logits,
-            prompt_tokens,
-            prefill_tokens.len(),
-            cache_hit,
-            prefill_start,
-            resume_from,
-        )?;
+            // Seed the target's hidden state into the drafter ring (chunked prefill
+            // with hidden extraction). Cache hit → seed only the suffix from
+            // `prefill_start`, reusing the prior turn's KV + recurrent state; miss →
+            // seed the full prompt (the seed fn resets target state itself).
+            let (ck_interval, ck_cap) = (self.ck_interval, self.ck_cap);
+            // This request's user-turn boundary: the seed snapshots at its newest
+            // chunk end at or before it; that snapshot stays pinned through the
+            // following tool-result requests until the next user turn. One-shot per
+            // request.
+            let mut turn = TurnCheckpoint {
+                boundary: self.turn_boundary.take(),
+                pin: self.pinned_boundary,
+            };
+            let ckpt_sink = Some(&mut self.checkpoints);
+            let aborted = if cache_hit {
+                seed_target_hidden_suffix_abortable(
+                    gpu,
+                    slot,
+                    &mut df.hidden_rb,
+                    prefill_tokens,
+                    prefill_start,
+                    prompt_tokens.get(..prefill_start).unwrap_or(&[]),
+                    abort,
+                    ckpt_sink,
+                    ck_interval,
+                    ck_cap,
+                    &mut turn,
+                )
+            } else {
+                seed_target_hidden_from_prompt_abortable(
+                    gpu,
+                    slot,
+                    &mut df.hidden_rb,
+                    capture_host.then_some(&mut host_hidden),
+                    prefill_tokens,
+                    abort,
+                    ckpt_sink,
+                    ck_interval,
+                    ck_cap,
+                    &mut turn,
+                )
+            }
+            .map_err(|e| {
+                hipfire_runtime::reset_core::note_hip_error(&e, "qwen35::dflash_prefill::seed");
+                e.to_string()
+            })?;
+            self.pinned_boundary = turn.pin;
+            if aborted {
+                // Caller resets conversation state + emits aborted/done; the slot
+                // guard restores the target bundle on the way out.
+                return Ok(PrefillOutcome::Aborted);
+            }
+
+            // Prime/extend the draft's GPU target_hidden buffer, backfill, seed the
+            // thlog and read the post-prompt logits (shared with the VMM lane
+            // prefill: `dflash_prefill_finish`).
+            //
+            // First emit = target draw at the final prompt position (seed already
+            // ran the per-token forward; scratch.logits holds the post-prompt logits).
+            // temp≈0 stays the historical host argmax fold (byte-identical greedy).
+            // temp>0 uses the same host nucleus sampler as chain DFlash verify so the
+            // post-prefill seed is not a special greedy exception on distribution-
+            // preserving requests.
+            let first_logits = dflash_prefill_finish(
+                gpu,
+                df,
+                &host_hidden,
+                &slot.scratch.logits,
+                prompt_tokens,
+                prefill_tokens.len(),
+                cache_hit,
+                prefill_start,
+                resume_from,
+            )?;
+            // The prompt end of a cold prefill, after its final seal and before
+            // the first token is drawn (no chunk boundary, seal or forward is
+            // added): a later exact retry of this prompt restores it.
+            if !cache_hit && prefill_tokens == prompt_tokens {
+                self.prompt_end
+                    .capture(gpu, slot, df, prompt_tokens, &first_logits);
+            }
+            first_logits
+        };
         let first_token = dflash_first_token(
             &first_logits,
             crate::speculative::DflashSampleCfg {
@@ -2503,9 +2999,11 @@ impl Speculator for DflashSpeculator {
         start_pos: usize,
         abort: &dyn Fn() -> bool,
     ) -> Result<bool, String> {
+        enter_non_ar_target_work(&mut gpu.replay);
         if tokens.is_empty() {
             return Ok(true);
         }
+        self.prompt_end.note_write(start_pos);
         let slot = target
             .as_any_mut()
             .downcast_mut::<ModelSlot>()
@@ -2562,9 +3060,29 @@ impl Speculator for DflashSpeculator {
         self.df.is_some()
     }
 
-    /// AR's single-token decode forward plus this position's hidden rows, then
-    /// the same scatter + log append a forced advance does, so the draft
-    /// context stays whole for a later request on this prompt cache.
+    /// The driver owns speculate-vs-AR while the singleton lane state is
+    /// present (a vacant speculator has no AR step).
+    fn floor_control(&mut self) -> hipfire_runtime::spec::FloorControl<'_> {
+        if self.df.is_some() {
+            hipfire_runtime::spec::FloorControl::Driver(&mut self.floor)
+        } else {
+            hipfire_runtime::spec::FloorControl::Unsupported
+        }
+    }
+
+    /// A floor re-arm (think-close) reopens the adaptive window at the full
+    /// block, so a width shrunk on the earlier text is not judged on the new.
+    fn rearm_spec_epoch(&mut self) {
+        self.adaptive.reset();
+    }
+
+    /// AR's single-token decode forward on the load's own executor (PM4 where
+    /// admitted, else the AR HipGraph or eager), whose staged hidden rows are
+    /// then committed to the ring, scattered and logged exactly as a forced
+    /// advance does, so the draft context stays whole for a later request on
+    /// this prompt cache. The forward is the plain-AR `forward_scratch`; the
+    /// load's [`crate::speculative::ArHiddenStaging`] makes it the staged
+    /// variant, and everything head-dependent stays outside it.
     fn ar_step(
         &mut self,
         gpu: &mut Gpu,
@@ -2573,6 +3091,7 @@ impl Speculator for DflashSpeculator {
         seed: u32,
         _emitted: &[u32],
     ) -> Result<u32, String> {
+        self.prompt_end.note_write(position);
         let slot = target
             .as_any_mut()
             .downcast_mut::<ModelSlot>()
@@ -2581,9 +3100,13 @@ impl Speculator for DflashSpeculator {
             .df
             .as_mut()
             .ok_or_else(|| SINGLETON_VACANT.to_string())?;
+        let staging = slot
+            .scratch
+            .ar_hidden_staging()
+            .ok_or("DflashSpeculator: the target load has no AR hidden staging")?;
         // No retained window: a terminal stop after this token flushes plainly.
         self.last_window = None;
-        qwen35::forward_scratch_with_hidden(
+        qwen35::forward_scratch(
             gpu,
             &slot.weights,
             &slot.config,
@@ -2592,9 +3115,11 @@ impl Speculator for DflashSpeculator {
             &mut slot.kv_cache,
             &mut slot.dn_state,
             &slot.scratch,
-            &mut df.hidden_rb,
         )
         .map_err(|e| e.to_string())?;
+        staging
+            .commit_to_ring(gpu, &mut df.hidden_rb)
+            .map_err(|e| e.to_string())?;
         scatter_hidden_block_to_interleaved(
             gpu,
             &df.hidden_rb,
@@ -2648,6 +3173,8 @@ impl Speculator for DflashSpeculator {
         temp: f32,
         max_emit: usize,
     ) -> Result<SpecStep, String> {
+        enter_non_ar_target_work(&mut gpu.replay);
+        self.prompt_end.note_write(position);
         let t0 = cycle_trace::enabled().then(std::time::Instant::now);
         let slot = target
             .as_any_mut()
@@ -2945,6 +3472,8 @@ impl Speculator for DflashSpeculator {
     }
 
     fn reset(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        enter_non_ar_target_work(&mut gpu.replay);
+        self.prompt_end.release(gpu);
         if cycle_trace::enabled() {
             cycle_trace::emit(&cycle_trace::reset_line(std::process::id(), self.trace_seq));
         }
@@ -2970,6 +3499,23 @@ impl Speculator for DflashSpeculator {
         Ok(())
     }
 
+    /// [`Self::reset`] plus the load-scoped state a fresh load has not
+    /// built yet: the hidden-ring cursor, the lookup controller's prices and
+    /// acceptance tables, and the turn-boundary pin. (The sampling RNG is
+    /// re-seeded by every request's `set_sampling`.)
+    fn reset_to_load(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.reset(gpu)?;
+        if let Some(df) = self.df.as_mut() {
+            df.hidden_rb.reset();
+        }
+        if let Some(lk) = self.lookup.as_mut() {
+            lk.reset_to_load();
+        }
+        self.turn_boundary = None;
+        self.pinned_boundary = None;
+        Ok(())
+    }
+
     fn repair_terminal_prefix(
         &mut self,
         gpu: &mut Gpu,
@@ -2978,6 +3524,8 @@ impl Speculator for DflashSpeculator {
         window_seed: u32,
         consumed: &[u32],
     ) -> Result<bool, String> {
+        enter_non_ar_target_work(&mut gpu.replay);
+        self.prompt_end.note_write(window_start);
         if let Some(lk) = self.lookup.as_mut() {
             // `emitted` shrinks to the consumed prefix: rebuild the history.
             lk.mark_dirty();
@@ -3067,12 +3615,20 @@ impl Speculator for DflashSpeculator {
             .collect()
     }
 
+    fn prompt_end_checkpoint(&self) -> Option<(usize, u64)> {
+        // A vacant speculator (a VMM lane owns the state) holds no payload.
+        self.df.as_ref()?;
+        self.prompt_end.descriptor()
+    }
+
     fn rewind_to(
         &mut self,
         gpu: &mut Gpu,
         target: &mut dyn SpecTarget,
         position: usize,
     ) -> Result<usize, String> {
+        enter_non_ar_target_work(&mut gpu.replay);
+        self.prompt_end.note_write(position);
         if let Some(lk) = self.lookup.as_mut() {
             // Divergent re-render: the request restarts from `prefill`; any
             // surviving history is rebuilt from the prompt.
@@ -3157,8 +3713,10 @@ impl Speculator for DflashSpeculator {
             vacant,
             checkpoints,
             railgun,
+            mut prompt_end,
             ..
         } = *self;
+        prompt_end.release(gpu);
         // Prepared windows and the builder's staging/selector buffers first:
         // nothing is in flight between windows.
         if let Some(owner) = railgun {
@@ -3180,9 +3738,7 @@ impl Speculator for DflashSpeculator {
 /// the env config the daemon's old `generate_dflash` read inline: checkpoint
 /// interval/cap
 /// (`HIPFIRE_CACHE_CKPT_INTERVAL`/`_MAX`, matching the daemon's
-/// `ckpt_interval()`/`ckpt_max()` defaults), plus the adaptive-B kill-switch
-/// (`HIPFIRE_DFLASH_ADAPTIVE_B=0` forces the fixed full block). Called once
-/// at load.
+/// `ckpt_interval()`/`ckpt_max()` defaults). Called once at load.
 /// `adaptive_b` is the `SpecLoadCfg::dflash_adaptive_b` load param (None =
 /// default off).
 pub fn build_dflash_speculator(df: DflashState, adaptive_b: bool) -> Box<dyn Speculator> {
@@ -3196,16 +3752,7 @@ pub fn build_dflash_speculator(df: DflashState, adaptive_b: bool) -> Box<dyn Spe
         .and_then(|v| v.parse().ok())
         .unwrap_or(8usize)
         .max(1);
-    // Opt-in (load param, default off); HIPFIRE_DFLASH_ADAPTIVE_B=0 still
-    // forces the fixed block when the param is on.
-    // The load param ANDs into this here so the constructor stays the single
-    // env-touching site and `new` stays pure (mirrors
-    // build_dspark_speculator).
-    let adaptive_b = adaptive_b
-        && hipfire_config::developer_var("HIPFIRE_DFLASH_ADAPTIVE_B")
-            .ok()
-            .as_deref()
-            != Some("0");
+    // Opt-in (load param, default off).
     // Retained-PM4 verify replay is shape-frozen at B=16: an adaptive
     // controller shrinks windows below DFLASH_VERIFY_PM4_BLOCK, the PM4
     // window's `eligible_shape()` then refuses (`batch == B` only) and every
@@ -3219,11 +3766,10 @@ pub fn build_dflash_speculator(df: DflashState, adaptive_b: bool) -> Box<dyn Spe
         );
     }
     let adaptive_b = adaptive_b && !pm4_replay;
-    let mut speculator = DflashSpeculator::new(df, ck_interval, ck_cap, adaptive_b);
-    speculator.configure_lookup(
-        hipfire_config::dflash_lookup_enabled(),
-        hipfire_config::dflash_lookup_tail_enabled(),
-    );
+    let floor_call_log = hipfire_config::developer_var("HIPFIRE_DFLASH_FLOOR_CALL_LOG")
+        .is_ok_and(|value| value == "1");
+    let mut speculator = DflashSpeculator::new(df, ck_interval, ck_cap, adaptive_b, floor_call_log);
+    speculator.configure_lookup(hipfire_config::dflash_lookup_enabled());
     if crate::dflash_railgun::window_var_enabled() {
         speculator.enable_railgun_window();
     }
@@ -3495,6 +4041,7 @@ impl DflashSpeculator {
         }
         let assets = self.vmm_assets()?;
         quiesce_for_lane_move(gpu)?;
+        self.prompt_end.release(gpu);
         let df = self.df.take().ok_or_else(|| SINGLETON_VACANT.to_string())?;
         self.vacant = Some(assets);
         Ok(DflashLaneSnapshot {
@@ -3546,6 +4093,7 @@ impl DflashSpeculator {
             snap.free_gpu(gpu);
             return Err(e);
         }
+        self.prompt_end.release(gpu);
         let DflashLaneSnapshot {
             df,
             position: _,
@@ -3773,9 +4321,11 @@ pub fn admit_dflash_verify_pm4(
     if !env_opt_in {
         return Err("HIPFIRE_DFLASH_VERIFY_PM4 is not set to 1".into());
     }
-    if arch != "gfx1201" && !(arch == "gfx1100" && gfx1100_split_verify) {
+    // gfx1151 is admitted opt-in only: HIPF-1143 measured armed decode 22-24%
+    // slower than the HIP verify route there, with byte-equal output.
+    if arch != "gfx1201" && arch != "gfx1151" && !(arch == "gfx1100" && gfx1100_split_verify) {
         return Err(format!(
-            "arch is {arch}, not exact gfx1201 or admitted gfx1100 split verifier"
+            "arch is {arch}, not exact gfx1201, gfx1151 or admitted gfx1100 split verifier"
         ));
     }
     if !single_gpu {
@@ -4207,6 +4757,102 @@ impl DenseTpDflashSpeculator {
 }
 
 #[cfg(test)]
+mod non_ar_entry_eligibility_tests {
+    use super::enter_non_ar_target_work;
+    use rdna_compute::replay::{ReplayBackendRequest, ReplayController, ShadowValidation};
+
+    fn passing() -> ShadowValidation {
+        ShadowValidation {
+            bit_exact: true,
+            guards_intact: true,
+            same_artifact: true,
+            abi_valid: true,
+            automatic_clocks: true,
+            gpu_timed: true,
+            speedup_over_hip: 2.0,
+        }
+    }
+
+    /// The sticky plain-AR eligibility left by an AR forward makes the retained
+    /// body active (recording, or a `Ready` route); a non-AR entry clears it.
+    #[test]
+    fn non_ar_entry_clears_a_live_retained_body() {
+        // Recording warmup with the last forward eligible.
+        let mut recording = ReplayController::new(ReplayBackendRequest::Auto);
+        assert!(recording.retained_body_active());
+        enter_non_ar_target_work(&mut recording);
+        assert!(!recording.retained_body_active());
+
+        // A prepared (`Ready`) route after an eligible AR forward.
+        let mut ready = ReplayController::new(ReplayBackendRequest::Auto);
+        ready.observe_shadow(passing());
+        ready.observe_shadow(passing());
+        ready.install_prepared_plan().unwrap();
+        ready.set_forward_eligible(true);
+        assert!(ready.retained_body_active());
+        enter_non_ar_target_work(&mut ready);
+        assert!(!ready.retained_body_active());
+        // The next eligible AR forward re-arms it.
+        ready.set_forward_eligible(true);
+        assert!(ready.retained_body_active());
+    }
+
+    /// The body of `fn name(` inside `src`, from the line after its opening
+    /// brace, searching from `from`.
+    fn body_after<'a>(src: &'a str, from: usize, name: &str) -> &'a str {
+        let sig = format!("fn {name}(");
+        let at = from + src[from..].find(&sig).unwrap_or_else(|| panic!("no {sig}"));
+        let open = at + src[at..].find("{\n").expect("body");
+        &src[open + 2..]
+    }
+
+    fn first_statement(body: &str) -> &str {
+        body.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//"))
+            .expect("statement")
+    }
+
+    /// Every non-AR target entry clears the eligibility before its first
+    /// launch: the speculator's prompt seed/reseed, forced advance (hidden
+    /// scatter), verify step (GDN replay included), reset, terminal repair and
+    /// rewind, and the per-token prefill fallback row.
+    #[test]
+    fn every_non_ar_target_entry_clears_eligibility_first() {
+        let src = include_str!("dflash_spec.rs");
+        let impl_at = src
+            .find("impl Speculator for DflashSpeculator {")
+            .expect("impl");
+        for entry in [
+            "prefill",
+            "on_forced_advance",
+            "step",
+            "reset",
+            "repair_terminal_prefix",
+            "rewind_to",
+        ] {
+            assert_eq!(
+                first_statement(body_after(src, impl_at, entry)),
+                "enter_non_ar_target_work(&mut gpu.replay);",
+                "DflashSpeculator::{entry}"
+            );
+        }
+        // The AR step is the one entry that stays eligible.
+        assert_ne!(
+            first_statement(body_after(src, impl_at, "ar_step")),
+            "enter_non_ar_target_work(&mut gpu.replay);"
+        );
+        let forward = include_str!("qwen35/forward.rs");
+        assert_eq!(
+            first_statement(body_after(forward, 0, "forward_scratch_ring_row")),
+            "gpu.replay.enter_batched_forward();"
+        );
+        let prefill = include_str!("qwen35/prefill.rs");
+        assert!(prefill.contains("forward_scratch_ring_row("));
+    }
+}
+
+#[cfg(test)]
 mod admit_dflash_verify_pm4_tests {
     use super::*;
 
@@ -4301,7 +4947,7 @@ mod admit_dflash_verify_pm4_tests {
         .unwrap_err();
         assert_eq!(
             err,
-            "arch is gfx1100, not exact gfx1201 or admitted gfx1100 split verifier"
+            "arch is gfx1100, not exact gfx1201, gfx1151 or admitted gfx1100 split verifier"
         );
     }
 
@@ -4313,6 +4959,24 @@ mod admit_dflash_verify_pm4_tests {
             ..Args::default()
         })
         .is_ok());
+    }
+
+    #[test]
+    fn admits_gfx1151() {
+        assert!(admit(Args {
+            arch: "gfx1151",
+            ..Args::default()
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn rejects_gfx1150() {
+        assert!(admit(Args {
+            arch: "gfx1150",
+            ..Args::default()
+        })
+        .is_err());
     }
 
     #[test]
@@ -4466,5 +5130,94 @@ mod admit_dflash_verify_pm4_tests {
         for (args, expected) in cases {
             assert_eq!(admit(args).unwrap_err(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod prompt_end_store_tests {
+    use super::*;
+    use hipfire_runtime::dflash::TargetHiddenLog;
+
+    fn live(len: usize) -> PromptEndLive {
+        PromptEndLive {
+            key: PromptEndKey {
+                len,
+                prefix_hash: 7,
+            },
+            logits: vec![0.0; 4],
+            thlog: TargetHiddenLog::new().mark(),
+            feature_rows: 0,
+        }
+    }
+
+    #[test]
+    fn descriptor_is_the_payload_key_and_empty_without_one() {
+        let mut store = PromptEndStore::default();
+        assert_eq!(store.descriptor(), None);
+        store.live = Some(live(10));
+        assert_eq!(store.descriptor(), Some((10, 7)));
+        store.invalidate();
+        assert_eq!(store.descriptor(), None);
+    }
+
+    #[test]
+    fn only_writes_below_the_prompt_end_drop_the_payload() {
+        let mut store = PromptEndStore::default();
+        store.live = Some(live(10));
+        store.note_write(10);
+        assert_eq!(
+            store.descriptor(),
+            Some((10, 7)),
+            "append at the prompt end"
+        );
+        store.note_write(4096);
+        assert_eq!(store.descriptor(), Some((10, 7)), "append above it");
+        store.note_write(9);
+        assert_eq!(store.descriptor(), None, "a row below the prompt end");
+    }
+
+    #[test]
+    fn key_follows_length_and_every_token() {
+        let prompt = [1u32, 2, 3, 4, 5];
+        let key = PromptEndKey::of(&prompt);
+        assert_eq!(key.len, 5);
+        assert_eq!(key.prefix_hash, prefix_fingerprint(&prompt));
+        assert_eq!(key, PromptEndKey::of(&prompt));
+        assert_ne!(key, PromptEndKey::of(&[1, 2, 3, 4, 6]));
+        assert_ne!(key, PromptEndKey::of(&[1, 2, 3, 4]));
+    }
+}
+
+#[cfg(test)]
+mod prompt_end_request_tests {
+    use super::is_exact_prompt_end_request;
+
+    #[test]
+    fn only_the_whole_prompt_hit_with_nothing_to_fill_is_exact() {
+        let prompt = [1u32, 2, 3, 4];
+        assert!(is_exact_prompt_end_request(&prompt, &[], 4, true, None));
+        // A suffix hit, a checkpoint resume, a cold prefill and an empty
+        // prompt keep the ordinary prefill.
+        assert!(!is_exact_prompt_end_request(
+            &prompt,
+            &prompt[3..],
+            3,
+            true,
+            None
+        ));
+        assert!(!is_exact_prompt_end_request(&prompt, &[], 4, true, Some(2)));
+        assert!(!is_exact_prompt_end_request(
+            &prompt, &prompt, 0, false, None
+        ));
+        assert!(!is_exact_prompt_end_request(&[], &[], 0, true, None));
+        // Rows left to fill, or a start short of the prompt end.
+        assert!(!is_exact_prompt_end_request(
+            &prompt,
+            &prompt[2..],
+            4,
+            true,
+            None
+        ));
+        assert!(!is_exact_prompt_end_request(&prompt, &[], 3, true, None));
     }
 }

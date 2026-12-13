@@ -47,6 +47,10 @@ pub mod ar;
 /// `generate_multi` alone is ~5,300 lines.
 pub mod qwen;
 
+/// The driver-owned speculate-vs-AR floor's load-time calibration
+/// (SPEC-AR-FLOOR S2a-5): prices fixed at load, never inside a request.
+pub mod spec_floor_load;
+
 /// DeepSeek-V4 plus the smaller dense and MoE architectures: LFM2.5,
 /// MiniMax-M2, Cohere2-MoE, Gemma4, Muse Glimmer, Qwen2, LLaMA.
 pub mod dense;
@@ -54,6 +58,10 @@ pub mod dense;
 /// Raon-1-mini (arch 19): prompt render, sampling defaults and the
 /// `generate_ar_with_forward` wiring for `GenerationRoute::RaonAr`.
 pub mod raon;
+
+/// G12 PoC engine loop behind `generation.engine_loop`: one request state
+/// machine and batch-of-one driver over the mesh executor.
+pub mod engine;
 
 /// Image generation: the `img_generate` wire body (FLUX.1/FLUX.2),
 /// including reference-image decode and the GPU/CPU denoise split.
@@ -65,6 +73,12 @@ pub mod embed;
 /// Vision and OCR: Qwen3.5-VL and dots.ocr, including the text-only
 /// dots.ocr path.
 pub mod vision;
+
+/// Flash-Next image-conditioned AR generation.
+pub mod qwen4_vision;
+
+/// LFM3 (arch_id 26) generation bodies (text / VL / audio / omni).
+pub mod lfm3;
 
 /// Redline capture/replay fixtures lifted out of the daemon.
 pub mod redline;
@@ -78,6 +92,9 @@ pub mod batch;
 
 /// Flash-Next exact autoregressive request lanes.
 pub mod fn_batch;
+
+/// The shared fixed-lane continuous-batch driver and its family adapters.
+pub mod lanes;
 
 /// VMM batch route: per-request singleton semantics on batch lanes —
 /// conversation continuity (prefix pool) and think control.

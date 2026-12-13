@@ -24,8 +24,8 @@
 //! so model-free spec wins broadly.
 
 use crate::spec::{
-    accept_greedy_prefix, NgramCache, PldMatcher, PrefillOutcome, SpecAdvance, SpecGrammar,
-    SpecRequestConfig, SpecScratch, SpecStep, SpecTarget, Speculator,
+    accept_greedy_prefix, terminal_prefix_replay, NgramCache, PldMatcher, PrefillOutcome,
+    SpecAdvance, SpecGrammar, SpecRequestConfig, SpecScratch, SpecStep, SpecTarget, Speculator,
 };
 use crate::spec_sampling::sample_host_nucleus;
 use rdna_compute::Gpu;
@@ -336,6 +336,25 @@ impl<D: BlockDrafter> Speculator for ChainSpeculator<D> {
             acc.accepted,
         )
         .cap_emit(max_emit))
+    }
+
+    /// A token-only drafter keeps no window state: the target alone repairs
+    /// (`SpecTarget::repair_committed_prefix`; default: unsupported).
+    fn repair_terminal_prefix(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        window_start: usize,
+        window_seed: u32,
+        consumed: &[u32],
+    ) -> Result<bool, String> {
+        let replay = terminal_prefix_replay(window_seed, consumed);
+        match self.scratch.as_deref_mut() {
+            Some(scratch) if !replay.is_empty() => {
+                target.repair_committed_prefix(gpu, scratch, window_start, &replay)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn reset(&mut self, _gpu: &mut Gpu) -> Result<(), String> {

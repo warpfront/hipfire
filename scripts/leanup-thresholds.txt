@@ -4,7 +4,10 @@
 #   ==  must equal exactly
 #   <=  ceiling; may only decrease
 #
-# A metric with no line here is informational and never fails the run.
+# A metric with no line here is informational and never fails the run (the
+# `gauge_*` metrics of check-direction-ratchets.py are printed, never asserted).
+# `scripts/check-direction-ratchets.py --lower` rewrites direction_* ceilings
+# that sit above their measured value down to it; it never raises one.
 #
 # Lowering a ceiling after an improvement is expected and encouraged. RAISING
 # one requires a sentence in the commit message saying what was traded for it --
@@ -103,6 +106,11 @@ daemon_lines                <= 5850
 # route-043 sub-4 oracles; Kaden-approved raise 2026-10-15
 # RATCHET-RAISE 67 -> 68: `rdna-compute/gdn_wy_repeat_check`, the synthetic GPU oracle for the Qwen GDN WY
 # T-inverse fix (repeated-token NaN); its gate runs it without `--features lab`.
+# RATCHET-RAISE 68 -> 69: Lloyd prefill PR evidence pair. `tmp_lloyd_i8_twin_t0`
+# (this branch) is gated behind `lab`; `tmp_lloyd_gfx11_t0` stayed ungated while
+# the branch's measurement runs invoked it bare. Resolved at merge prep:
+# `tmp_lloyd_gfx11_t0` gated behind `lab` (run with `--features lab`), ceiling
+# restored to 68. Lowering a ceiling is routine (no trade).
 ungated_examples            <= 68
 
 # --- layering, derived from the Cargo graph (scripts/check-layering.py) ---
@@ -207,3 +215,18 @@ topology_arch_arms_caps          == 0
 topology_arch_arms_generate_qwen == 0
 topology_arch_arms_generate_bench == 0
 topology_arch_arms_total         <= 43
+
+# --- direction ratchets (check-direction-ratchets.py) ---
+# Shrink-only. Pinned at the 2026-11-24 counts on origin/beta-candidate
+# (non-test code). A failure prints what to do instead: a carrier feature trait
+# instead of a bundle downcast, an ArchCaps capability instead of a "gfx…"
+# string match, a typed hipfire-config key instead of a raw HIPFIRE_* read.
+direction_bundle_downcasts    <= 163
+direction_gfx_string_matches  <= 857
+direction_raw_hipfire_env     <= 32
+
+# --- scripts/ top level (check-direction-ratchets.py) ---
+# Shrink-only count of files directly in scripts/ (directories not counted). New
+# tooling is a `cargo xtask` subcommand, not a script; one-offs go in an archived
+# subdirectory. `gauge_scripts_total` (informational) shows whether files only moved.
+scripts_top_level_files       <= 224

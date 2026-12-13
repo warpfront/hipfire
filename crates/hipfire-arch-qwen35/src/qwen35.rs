@@ -40,9 +40,8 @@ pub use forward::{
     dump_expert_stats, forward, forward_gpu, forward_prefill_dense_tp,
     forward_prefill_dense_tp_with_hidden, forward_scratch, forward_scratch_dense_tp,
     forward_scratch_embed, forward_scratch_embed_mrope, forward_scratch_mrope,
-    forward_scratch_with_hidden, forward_with_embedding, prepare_scratch_inputs,
-    shard_all_moe_layers, shard_all_moe_layers_with_fault, shard_moe_experts, Qwen35Scratch,
-    Qwen35ScratchSet,
+    forward_with_embedding, prepare_scratch_inputs, shard_all_moe_layers,
+    shard_all_moe_layers_with_fault, shard_moe_experts, Qwen35Scratch, Qwen35ScratchSet,
 };
 pub use load::{
     host_mapped_expert_accounting, load_weights, load_weights_dense_tp_rank, load_weights_ep_rank,
@@ -55,7 +54,7 @@ pub use prefill::{
     forward_prefill_batch_single_chunk_captured, forward_prefill_batch_single_chunk_captured_opts,
     forward_prefill_batch_with_pbs, forward_prefill_batch_with_pbs_opts,
     ordinary_prefill_chunk_limit, prefill_batch_pbs_eligible, prefill_max_batch,
-    prefill_max_batch_ep, prefill_max_batch_tp, provision_gdn_stream,
+    prefill_max_batch_ep, prefill_max_batch_planned, prefill_max_batch_tp, provision_gdn_stream,
     qwen35_layer_batch_admissible, upload_prefill_batch_inputs, PREFILL_MAX_BATCH,
 };
 pub(crate) use prefill::{moe_prefill_dtypes, prefill_moe_ffn_body_batched};

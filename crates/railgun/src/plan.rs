@@ -7,16 +7,16 @@
 //!
 //! Edges are derived from A1 effects at allocation granularity over the open
 //! queue epoch (§1.4 rules 1, 3, 5): between a node and every earlier node of
-//! its segment since the last completion wait. The gfx12 writer-side
-//! retained-vector-line hazard that Redline encodes by name
+//! its segment a boundary has not yet answered for ([`Retired`]: a wait
+//! answers WAR/WAW; RAW needs a wait followed by the row's acquire). The
+//! gfx12 writer-side retained-vector-line hazard that Redline encodes by name
 //! (`requires_gfx12_pre_dispatch_vmem_acquire`, `mq_rotate_x` and
 //! `fused_silu_mul_mq_rotate`) is the derived [`Hazard::WarPreWriter`] rule of
 //! §1.3: a VMEM store into an allocation that an earlier node of the same
 //! segment loaded through VMEM, with no system acquire in between.
 //!
 //! Each edge takes its row's visibility; a boundary emits the join of its
-//! uncovered edges. An edge is covered by an earlier boundary of the segment
-//! that already carries at least its visibility after the producer.
+//! uncovered edges.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -74,6 +74,61 @@ impl Visibility {
     }
 }
 
+/// What the boundaries issued after an earlier node have done for it: a wait
+/// that retired it (ordering) and the strongest acquire at or after that wait
+/// (invalidation; a boundary lowers its wait before its acquire, and an
+/// acquire before the node completes invalidates nothing it wrote).
+///
+/// The planner and the plan guard both decide from this alone whether an
+/// earlier node still needs a boundary, so the two cannot drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Retired {
+    pub ordered: bool,
+    pub acquired: Rung,
+}
+
+impl Retired {
+    /// The state after one more `boundary`.
+    pub fn after(self, boundary: Visibility) -> Self {
+        let ordered = self.ordered || boundary.wait_idle;
+        Self {
+            ordered,
+            acquired: if ordered {
+                self.acquired.max(boundary.acquire)
+            } else {
+                Rung::None
+            },
+        }
+    }
+
+    /// The state of a node reached by two control paths: what both did.
+    pub fn meet(self, other: Self) -> Self {
+        Self {
+            ordered: self.ordered && other.ordered,
+            acquired: self.acquired.min(other.acquired),
+        }
+    }
+
+    /// An edge of `hazard` from this node, whose row is `need`, is already
+    /// answered. WAR and WAW only order the two accesses, so a wait answers
+    /// them. RAW (and the writer-side hazard) is about stale cache lines: a
+    /// wait makes the producer complete, not its data visible, so it is
+    /// answered only once an acquire of at least the row's rung followed that
+    /// wait.
+    pub fn discharges(self, hazard: Hazard, need: Visibility) -> bool {
+        match hazard {
+            Hazard::War | Hazard::Waw => self.ordered,
+            Hazard::Raw | Hazard::WarPreWriter => self.ordered && self.acquired >= need.acquire,
+        }
+    }
+
+    /// Nothing later can need a boundary for the node any more: it is
+    /// ordered and, if it `writes`, its RAW row (`raw`) is answered too.
+    pub fn settled(self, writes: bool, raw: Visibility) -> bool {
+        self.ordered && (!writes || self.discharges(Hazard::Raw, raw))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Hazard {
@@ -112,10 +167,10 @@ const GFX12_PRE_WRITER: &str = "Redline's name-keyed writer-side system acquire 
      (replay.rs:2987-2989, 5343-5376: a retained GC12 vector-cache line of the reused rotate destination), parity as above";
 const GFX1100_PARITY: &str = "Redline gfx1100 retained PM4 (prepare_pm4_prefix_inner): CS_PARTIAL_FLUSH + acquire_inter_node_same_agent (GCR 0x380) \
      on every resource-dependent boundary (the HIPFIRE_REPLAY_PM4_GFX11_VMEM_ACQUIRE rung is opt-in, default off and not modelled); \
-     tier-D evidence class only: no railgun G4 silicon receipt exists for gfx1100";
+     tier-D evidence class; G4 silicon receipt: the pinned XTX requalification (railgun::g4, sha da2cf3b4…, 2026-11-30, 4/4 rows)";
 const GFX1100_PRE_WRITER: &str = "Redline gfx11 has NO writer-side pre-dispatch acquire (requires_gfx12_pre_dispatch_vmem_acquire is gfx12-only); \
-     the tier-D row is a bare WaitIdle (G4 probe rung `wait`, the weakest rung that is safe for war_pre_writer on gfx1100 in the September run), \
-     so a boundary joined with the dependent row is byte-identical to Redline's. Until it is receipted the strict policy \
+     the tier-D row is a bare WaitIdle (G4 probe rung `wait`, clean for war_pre_writer on gfx1100 in the September and November runs), \
+     so a boundary joined with the dependent row is byte-identical to Redline's. Without an admitted receipt the strict policy \
      (RowPolicy::UnreceiptedSystem) lowers this hazard WaitIdle + System";
 
 impl CacheTable {
@@ -167,8 +222,9 @@ impl CacheTable {
     /// removes the WAR wait itself and is stale by construction): Redline
     /// gfx11 has no counterpart of the gfx12 pre-dispatch acquire. Joined
     /// with a WAR/WAW/RAW row it lowers byte-identically to Redline. A
-    /// product MUST lower under [`RowPolicy::UnreceiptedSystem`] until
-    /// [`Self::attach_receipts`] has attached a gfx1100 G4 probe table.
+    /// product MUST lower under [`RowPolicy::UnreceiptedSystem`] unless
+    /// [`crate::g4::plan_with_pinned_g4`] admitted the pinned gfx1100 G4
+    /// table for the plan (full dependent traces on the probed host only).
     fn gfx1100() -> Self {
         let dependent = Visibility {
             wait_idle: true,
@@ -401,6 +457,11 @@ pub struct Pm4Plan {
     /// order, with their member-member classification and, once admitted,
     /// their residency proof.
     pub groups: Vec<GroupPlan>,
+    /// Set only by [`crate::g4::plan_with_pinned_g4`] on a verified G4 attach:
+    /// the unforgeable witness a plan guard reads to floor the plan at the
+    /// policy's admission table instead of the product table
+    /// ([`crate::g4::admission_floor_table`]). `None` everywhere else.
+    pub g4_admission: Option<crate::g4::G4Admission>,
     /// Why the program is not certified: its `LabPending` nodes and
     /// uncertified group orderings ([`Pm4Plan::admission`]; empty in a
     /// product build).
@@ -456,7 +517,18 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
     let mut boundaries = Vec::with_capacity(n);
     let mut segments = Vec::new();
     let mut rows_used = BTreeMap::new();
-    let mut open: Vec<usize> = Vec::new();
+    // Nodes of the segment a later edge may still need a boundary for, with
+    // what the boundaries since have done for each ([`Retired`]): a node
+    // leaves once ordered and, if it writes, once its RAW row's acquire
+    // followed that wait.
+    let mut open: Vec<(usize, Retired)> = Vec::new();
+    let raw_need = visibility_of(Hazard::Raw);
+    let settled = |i: usize, r: Retired| {
+        r.settled(
+            program.nodes[i].effects.iter().any(|e| e.writes()),
+            raw_need,
+        )
+    };
     let mut last_vmem_load: HashMap<ResourceId, usize> = HashMap::new();
     // Boundary position (node index) of the latest system acquire in the
     // segment: readers before it are covered for WarPreWriter.
@@ -472,7 +544,7 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
     // provide must not outlive the body. The epoch state at the body's
     // entry is kept and joined back at its end (a skipped body is treated as
     // executed: its own effects stay open).
-    let mut entry_state: Option<(Vec<usize>, HashMap<ResourceId, usize>, usize)> = None;
+    let mut entry_state: Option<(Vec<(usize, Retired)>, HashMap<ResourceId, usize>, usize)> = None;
     let mut open_group: Option<usize> = None;
     let group_plans: Vec<GroupPlan> = program
         .groups
@@ -497,9 +569,14 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
     for (j, node) in program.nodes.iter().enumerate() {
         if skips.iter().any(|c| c.body.end == j) {
             if let Some((was_open, loads, system)) = entry_state.take() {
-                open.extend(was_open);
-                open.sort_unstable();
-                open.dedup();
+                // A node open on both paths keeps what both did for it.
+                for (i, r) in was_open {
+                    match open.iter_mut().find(|(o, _)| *o == i) {
+                        Some((_, now)) => *now = now.meet(r),
+                        None => open.push((i, r)),
+                    }
+                }
+                open.sort_unstable_by_key(|&(i, _)| i);
                 for (resource, i) in loads {
                     last_vmem_load.entry(resource).or_insert(i);
                 }
@@ -537,7 +614,7 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
                     edges: Vec::new(),
                     split: false,
                 });
-                open.push(j);
+                open.push((j, Retired::default()));
                 note_loads(program, j, &mut last_vmem_load);
                 continue;
             }
@@ -546,7 +623,7 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
         let Some(first) = segment_start else {
             segment_start = Some(j);
             open.clear();
-            open.push(j);
+            open.push((j, Retired::default()));
             last_vmem_load.clear();
             last_system = j;
             open_group = group_start;
@@ -571,18 +648,20 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
         let mut edges = Vec::new();
         for m in consumers {
             for effect in &program.nodes[m].effects {
-                for &i in &open {
+                for &(i, retired) in &open {
                     for earlier in &program.nodes[i].effects {
                         if earlier.resource != effect.resource {
                             continue;
                         }
                         let mut push = |hazard| {
-                            edges.push(Edge {
-                                producer: i,
-                                consumer: m,
-                                hazard,
-                                resource: effect.resource.0,
-                            })
+                            if !retired.discharges(hazard, visibility_of(hazard)) {
+                                edges.push(Edge {
+                                    producer: i,
+                                    consumer: m,
+                                    hazard,
+                                    resource: effect.resource.0,
+                                })
+                            }
                         };
                         if earlier.writes() && effect.reads() {
                             push(Hazard::Raw);
@@ -621,10 +700,11 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
         {
             *rows_used.entry(hazard).or_insert(0usize) += 1;
         }
-        if visibility.wait_idle {
-            open.clear();
+        for (_, r) in &mut open {
+            *r = r.after(visibility);
         }
-        open.push(j);
+        open.retain(|&(i, r)| !settled(i, r));
+        open.push((j, Retired::default()));
         if visibility.acquire == Rung::System {
             last_system = j;
         }
@@ -639,15 +719,25 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
     if let Some(first) = segment_start {
         segments.push(Segment { first, end: n });
     }
-    Pm4Plan {
+    let planned = Pm4Plan {
         policy,
         segments,
         boundaries,
         rows_used,
         skips,
         groups: group_plans,
+        g4_admission: None,
         pending: crate::admission::program_pending(program),
+    };
+    // Every plan any unit test derives must pass the independent owned-lowering
+    // guard (`crate::planguard`): the two derivations agree on the whole
+    // existing test corpus (single-segment plans over the table's own arch).
+    #[cfg(test)]
+    if planned.is_single_segment(n) && table.arch == program.arch {
+        crate::planguard::check_plan_floor(program, &planned, table)
+            .unwrap_or_else(|e| panic!("planner/guard disagree: {e}"));
     }
+    planned
 }
 
 fn note_loads(
@@ -660,6 +750,136 @@ fn note_loads(
             last_vmem_load.insert(effect.resource, node);
         }
     }
+}
+
+/// Evidence label of every row of the exact-gfx1151 PM twin table.
+pub const GFX1151_PM_TWINS_EVIDENCE: &str = "conservative, no Halo G4 receipt";
+
+/// The exact-gfx1151 PM twin table of [`plan_gfx1151_pm_twins`]:
+/// every hazard row is `WaitIdle + System` (the `WarPreWriter` row also marks
+/// `pre_writer`). It is deliberately not reachable through
+/// [`CacheTable::for_arch`], which keeps no rows for gfx1151.
+pub fn gfx1151_pm_twins_table() -> CacheTable {
+    let row = |hazard| CacheRow {
+        hazard,
+        visibility: Visibility {
+            wait_idle: true,
+            acquire: Rung::System,
+            pre_writer: hazard == Hazard::WarPreWriter,
+        },
+        evidence: GFX1151_PM_TWINS_EVIDENCE,
+        g4_receipt: None,
+    };
+    CacheTable {
+        arch: "gfx1151".to_owned(),
+        rows: [Hazard::Raw, Hazard::War, Hazard::Waw, Hazard::WarPreWriter]
+            .into_iter()
+            .map(row)
+            .collect(),
+    }
+}
+
+/// The strict plan of a certified, fixed, straight-line PM program for exact
+/// `gfx1151`: one nonempty PM4 segment of certified nodes with constant
+/// positive grids, no conditional, co-resident group, `LabPending` or
+/// non-PM4 node. Every RAW / WAR / WAW / pre-writer edge takes
+/// `WaitIdle + System` under [`RowPolicy::UnreceiptedSystem`]; edges already
+/// covered by an earlier boundary, and independent nodes, add none. The
+/// evidence is [`GFX1151_PM_TWINS_EVIDENCE`]; no G4 receipt backs it.
+pub fn plan_gfx1151_pm_twins(program: &KernelProgram) -> Result<Pm4Plan, String> {
+    if program.arch != "gfx1151" {
+        return Err(format!(
+            "gfx1151 PM twin plan needs arch exactly \"gfx1151\", got {:?}",
+            program.arch
+        ));
+    }
+    if program.nodes.is_empty() {
+        return Err("gfx1151 PM twin plan needs a nonempty program".to_owned());
+    }
+    if !program.conditionals.is_empty() {
+        return Err("gfx1151 PM twin plan refuses conditionals".to_owned());
+    }
+    if !program.groups.is_empty() {
+        return Err("gfx1151 PM twin plan refuses co-resident groups".to_owned());
+    }
+    for (i, node) in program.nodes.iter().enumerate() {
+        if !node.lowering.is_pm4() {
+            return Err(format!(
+                "gfx1151 PM twin plan: node {i} ({}) is not certified PM4 ({:?})",
+                node.symbol, node.lowering
+            ));
+        }
+        if node.segment_bytes.is_none() {
+            return Err(format!(
+                "gfx1151 PM twin plan: node {i} ({}) has no certified kernarg segment",
+                node.symbol
+            ));
+        }
+        if node.grid.contains(&0) {
+            return Err(format!(
+                "gfx1151 PM twin plan: node {i} ({}) has a zero grid {:?}",
+                node.symbol, node.grid
+            ));
+        }
+    }
+    let pending = crate::admission::program_pending(program);
+    if !pending.is_empty() {
+        return Err(format!(
+            "gfx1151 PM twin plan refuses a pending admission: {}",
+            pending.join("; ")
+        ));
+    }
+    let plan = plan(
+        program,
+        &gfx1151_pm_twins_table(),
+        RowPolicy::UnreceiptedSystem,
+    );
+    if !plan.skips.is_empty() || !plan.is_single_segment(program.nodes.len()) {
+        return Err("gfx1151 PM twin plan needs one segment of every node".to_owned());
+    }
+    Ok(plan)
+}
+
+/// Evidence label of every row of the kill-sizing table.
+pub const GFX1151_KILL_SIZING_EVIDENCE: &str =
+    "kill-sizing only, no Halo G4 receipt, never admitted";
+
+/// The kill-sizing table: [`gfx1151_pm_twins_table`] with every internal
+/// boundary's acquire at [`Rung::InterNode`] instead of [`Rung::System`].
+/// Kill-sizing only: no G4 receipt backs it and it is never admitted.
+pub fn gfx1151_pm_twins_kill_table() -> CacheTable {
+    let row = |hazard| CacheRow {
+        hazard,
+        visibility: Visibility {
+            wait_idle: true,
+            acquire: Rung::InterNode,
+            pre_writer: hazard == Hazard::WarPreWriter,
+        },
+        evidence: GFX1151_KILL_SIZING_EVIDENCE,
+        g4_receipt: None,
+    };
+    CacheTable {
+        arch: "gfx1151".to_owned(),
+        rows: [Hazard::Raw, Hazard::War, Hazard::Waw, Hazard::WarPreWriter]
+            .into_iter()
+            .map(row)
+            .collect(),
+    }
+}
+
+/// Kill-sizing plan: exactly [`plan_gfx1151_pm_twins`] (same admission, same
+/// boundary set, same edges and row counts), with every INTERNAL boundary's
+/// `System` acquire lowered to `InterNode`; `wait_idle` and `pre_writer` are
+/// kept and the segment-entry boundary stays the System entry acquire.
+/// Kill-sizing only: never admitted, never reported as a result.
+pub fn plan_gfx1151_kill_sizing(program: &KernelProgram) -> Result<Pm4Plan, String> {
+    let mut plan = plan_gfx1151_pm_twins(program)?;
+    for boundary in plan.boundaries.iter_mut().skip(1) {
+        if boundary.visibility.acquire == Rung::System {
+            boundary.visibility.acquire = Rung::InterNode;
+        }
+    }
+    Ok(plan)
 }
 
 impl Pm4Plan {
@@ -1046,6 +1266,63 @@ mod tests {
             .unwrap()
             .stale_trials = 5;
         assert!(t.attach_receipts(&stale, "p", M).is_err());
+    }
+
+    /// G4Soundness repro: on a gfx1100 table whose pre-writer row is a bare
+    /// `WaitIdle` (tier D, or every row G4-receipted under the strict
+    /// policy), n0 loads R and writes T, n1 reads T and writes A, n2 stores R
+    /// (a pre-writer-only boundary: a wait that invalidates nothing), n3
+    /// reads A. n1 is complete after n2's wait but its data is not visible
+    /// to n3 until an acquire: the RAW 1→3 needs a wait AND the RAW row's
+    /// acquire before n3.
+    #[test]
+    fn a_bare_wait_does_not_discharge_a_raw_writer() {
+        let (r, t, a) = (0x7000_0000u64, 0x7100_0000u64, 0x7200_0000u64);
+        let launches = vec![
+            launch(
+                &[(0, r), (8, t)],
+                16,
+                vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])],
+            ),
+            launch(
+                &[(0, t), (8, a)],
+                16,
+                vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])],
+            ),
+            launch(&[(8, r)], 16, vec![ptr(8, &[VmemStore])]),
+            launch(&[(0, a)], 16, vec![ptr(0, &[VmemLoad])]),
+        ];
+        let program = author("gfx1100", &launches);
+        let mut receipted = CacheTable::for_arch("gfx1100").unwrap();
+        for row in &mut receipted.rows {
+            row.g4_receipt = Some("receipt".into());
+        }
+        for (table, policy) in [
+            (CacheTable::for_arch("gfx1100").unwrap(), RowPolicy::TierD),
+            (receipted, RowPolicy::UnreceiptedSystem),
+        ] {
+            let p = plan(&program, &table, policy);
+            let bare_wait = Visibility {
+                wait_idle: true,
+                acquire: Rung::None,
+                pre_writer: true,
+            };
+            assert_eq!(p.boundaries[2].visibility, bare_wait, "{policy:?}");
+            let b = &p.boundaries[3];
+            assert!(
+                b.visibility.covers(&table.row(Hazard::Raw).visibility),
+                "{policy:?}: the read of A after a bare wait has {:?}",
+                b.visibility
+            );
+            assert_eq!(
+                b.edges
+                    .iter()
+                    .map(|e| (e.hazard, e.producer, e.resource))
+                    .collect::<Vec<_>>(),
+                [(Hazard::Raw, 1, program.nodes[3].effects[0].resource.0)],
+                "{policy:?}"
+            );
+        }
     }
 
     #[test]

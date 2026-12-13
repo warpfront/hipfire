@@ -2195,7 +2195,7 @@ impl PleCursor {
         let ids = self.histories[ti].row_ids(&owner.metadata, w.tile_tokens(ti));
         let mut fetch = RowFetch::begin_or_adopt(&owner.rows, self.retained.take(), ids)
             .map_err(|error| Qwen4GpuForwardError::Ple(error.to_string()))?;
-        let mode = if ple_async_upload(host.enabled(), false, true, gpu.graphs.capture_mode) {
+        let mode = if ple_async_upload(false, true, gpu.graphs.capture_mode) {
             PleUploadMode::Async
         } else {
             PleUploadMode::Blocking
@@ -3207,6 +3207,7 @@ fn with_tile_frames<T>(
                 geo.few_row_limit,
                 rdna_compute::gemm::QWEN4_MOE_SYM_IU4_MIN_ROWS,
                 None,
+                false,
             )?;
             if let Qwen4FfnBinding::Moe(moe) = &mut description.ffn {
                 // S1 runs no host arithmetic: `layer_desc` copied the layer's D1

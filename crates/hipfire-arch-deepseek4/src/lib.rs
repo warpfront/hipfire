@@ -68,10 +68,13 @@ pub mod deepseek4;
 pub mod dsml;
 pub mod dspark_speculator;
 pub mod ep;
+pub mod expert_source;
 pub mod forward;
 pub mod mtp;
 pub use saddle_core::grammar::dsml as grammar;
 pub mod heterogeneous;
+#[cfg(feature = "lab")]
+pub mod lab_mapped;
 
 pub mod mtp_speculator;
 mod program;
@@ -81,6 +84,7 @@ pub mod sampling;
 pub mod spec_decode;
 pub mod spec_emit;
 pub mod spec_impl;
+mod verify_rollback;
 
 pub use arch::{DeepseekV4, DeepseekV4HeterogeneousFault, DeepseekV4HeterogeneousProjection};
 pub use carrier::{

@@ -59,6 +59,9 @@ required-features = ["lab"]
 name = "bench_moe_grouped_qt44_iu4"
 required-features = ["lab"]
 [[example]]
+name = "dispatch_cliff_pad"
+required-features = ["lab"]
+[[example]]
 name = "npu_trunk_glue_check"
 required-features = ["lab"]
 [[example]]
@@ -79,11 +82,11 @@ name = "device_wait_deadline"
 required-features = ["lab"]
 
 [[example]]
-name = "otile_bf16_rows_oracle"
+name = "bf16_allrows_oracle"
 required-features = ["lab"]
 
 [[example]]
-name = "bf16_allrows_oracle"
+name = "bf16_rows35_bench"
 required-features = ["lab"]
 
 # Hardware smoke of weight slabs (HIPFIRE_WEIGHT_SLAB): packing, readback,
@@ -1010,6 +1013,21 @@ required-features = ["lab"]
 name = "bench_attention_flux_vt"
 required-features = ["lab"]
 
+# fwht4 GQA vs scalar tile bit-identity oracle (needs a gfx1100 device).
+[[example]]
+name = "fwht_gqa_oracle"
+required-features = ["lab"]
+
+[[example]]
+name = "tmp_lloyd_i8_twin_t0"
+required-features = ["lab"]
+
+# T0 experiment (throwaway): gated behind `lab` at merge prep (was the last
+# ungated example keeping the ungated_examples ratchet at 69; see
+# scripts/leanup-thresholds.txt). Run with `--features lab`.
+[[example]]
+name = "tmp_lloyd_gfx11_t0"
+required-features = ["lab"]
 
 [[example]]
 name = "test_kv_slot_desc_ports"
@@ -1116,6 +1134,10 @@ name = "mq6_r8_pk_oracle"
 required-features = ["lab"]
 
 [[example]]
+name = "q8g_tile_oracle"
+required-features = ["lab"]
+
+[[example]]
 name = "bf16_rows_pm_oracle"
 required-features = ["lab"]
 
@@ -1180,6 +1202,10 @@ required-features = ["deltanet"]
 
 [[example]]
 name = "moe_router_topk_multirow_oracle"
+required-features = ["lab"]
+
+[[example]]
+name = "moe_route_scatter_k8_oracle"
 required-features = ["lab"]
 
 [[example]]
@@ -1263,11 +1289,41 @@ name = "lane_rows_pm_gfx1201_h0"
 required-features = ["lab"]
 
 [[example]]
+name = "vmm_page_mapper_smoke"
+required-features = ["lab"]
+
+[[example]]
+name = "vmm_paged_kernel_parity"
+required-features = ["lab"]
+
+[[example]]
+name = "vmm_paged_pool_smoke"
+required-features = ["lab"]
+
+[[example]]
+name = "vmm_paged_reclaim_smoke"
+required-features = ["lab"]
+
+[[example]]
 name = "gate_up_tiles_oracle"
 required-features = ["lab"]
 
 [[example]]
+name = "qsa_mrope_parity"
+required-features = ["lab"]
+
+[[example]]
 name = "mq6_railgun_oracle"
+required-features = ["lab"]
+
+# I2 / D1: exact gfx1151 RAW/WAR/WAW eager oracle (no executor); `--features lab`.
+[[example]]
+name = "railgun_gfx1151_owned"
+required-features = ["lab"]
+
+# Halo slice 0a: owned one-IB-per-token falsifier on exact gfx1151; `--features lab`.
+[[example]]
+name = "halo0a_transport"
 required-features = ["lab"]
 
 [[example]]
@@ -1289,6 +1345,12 @@ required-features = ["lab"]
 # teardown escalation, device quarantine); `--features lab`.
 [[example]]
 name = "railgun_persistent_cancel_smoke"
+required-features = ["lab"]
+
+# Owned-lowering plan guard on one gfx1201 or exact gfx1100 card: refusal of
+# weakened plans before submit, planner plans equal eager; `--features lab`.
+[[example]]
+name = "railgun_planguard_smoke"
 required-features = ["lab"]
 
 
@@ -1386,4 +1448,22 @@ required-features = ["lab"]
 
 [[example]]
 name = "qwen4_g942_moe_gemm_oracle"
+required-features = ["lab"]
+
+[[example]]
+name = "fn_expert_table_indirection"
+required-features = ["lab"]
+
+# Q8 flash-attention head_dim=96 probe (needs a GPU).
+[[example]]
+name = "q8_flash_head96_test"
+required-features = ["lab"]
+
+[[example]]
+name = "bench_q8_decode35"
+required-features = ["lab"]
+
+# Gemma 4 lane kernel oracle (HIPF-545); run with --features lab.
+[[example]]
+name = "verify_gemma4_lanes"
 required-features = ["lab"]

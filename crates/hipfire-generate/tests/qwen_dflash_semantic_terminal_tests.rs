@@ -485,6 +485,7 @@ fn render_spec_turn(
                 1.0,
                 1.0,
                 1.0,
+                1.0,
                 1,
                 0,
                 finish_reason,
@@ -1483,7 +1484,7 @@ fn serde_done_v2_hostile_id_roundtrip() {
     set_active_attempt_id(5);
     let mut sink = Vec::new();
     emit_qwen_dflash_done_terminal(
-        &mut sink, id, 2, 1.0, 1, 1.0, 1.0, 1.0, 1.0, 1.0, 1, 0, "stop",
+        &mut sink, id, 2, 1.0, 1, 1.0, 1.0, 1.0, 2000.0, 1.0, 1.0, 1, 0, "stop",
     );
     let out = String::from_utf8(sink).unwrap();
     let lines = parse_jsonl(&out);
@@ -1669,13 +1670,15 @@ fn no_whole_output_parser_in_terminal_path() {
 #[test]
 fn production_done_value_builder_matches_epilogue_shape() {
     let v = hipfire_generate::qwen::qwen_dflash_done_value(
-        "r", 3, 1.5, 10, 2.0, 5.0, 1.2, 2.0, 0.5, 2, 0, "length", 99,
+        "r", 3, 1.5, 10, 2.0, 5.0, 1.2, 2500.0, 2.0, 0.5, 2, 0, "length", 99,
     );
     assert_eq!(v["type"], "done");
     assert_eq!(v["finish_reason"], "length");
     assert_eq!(v["attempt_id"], 99);
     assert_eq!(v["dflash"], true);
     assert_eq!(v["tokens"], 3);
+    assert_eq!(v["decode_ms"], 2500.0);
+    assert_eq!(v["ttft_ms"], 2.0);
 }
 
 // --- Task 4 production-seam invariants (pending-seed / cancel /
@@ -3257,11 +3260,7 @@ fn forced_commit_admission_uses_tx_commit_len_not_forced_count() {
 
 #[test]
 fn dflash_client_commit_preserves_release_and_store() {
-    let e = hipfire_generate::qwen::qwen_client_commit_effects(
-        ClientTerminalDecision::Commit,
-        true,
-        true,
-    );
+    let e = ClientTerminalDecision::Commit.commit_effects(true, true);
     assert!(e.release_tool_calls && e.store_cache && e.emit_done);
     // Successful Done classify → intended flags gate release/store.
     let tc = ToolCall {
@@ -3284,8 +3283,7 @@ fn dflash_client_commit_preserves_release_and_store() {
             wire_tool_calls,
             ..
         } => {
-            let effects = hipfire_generate::qwen::qwen_client_commit_effects(
-                ClientTerminalDecision::Commit,
+            let effects = ClientTerminalDecision::Commit.commit_effects(
                 *release_tool_calls && !wire_tool_calls.is_empty(),
                 *store_cache,
             );
@@ -3326,8 +3324,7 @@ fn dflash_client_abort_suppresses_release_store_done() {
     else {
         panic!("expected Done");
     };
-    let effects = hipfire_generate::qwen::qwen_client_commit_effects(
-        ClientTerminalDecision::Abort,
+    let effects = ClientTerminalDecision::Abort.commit_effects(
         *release_tool_calls && !wire_tool_calls.is_empty(),
         *store_cache,
     );

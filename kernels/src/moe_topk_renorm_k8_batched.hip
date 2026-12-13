@@ -281,6 +281,25 @@ __global__ void moe_topk_renorm_k8_batched(
 #define WAVE_ROWS 8  // rows (waves) per 256-thread block
 #define WAVE_NEXP 256
 
+// With ROUTER_WAVE_BF16RT defined (the `_bf16rt` export, see kernels.rs)
+// the wave kernel owns the two BF16 storage boundaries of the Qwen4 BF16-recipe
+// router: each logit is rounded through BF16 as it is loaded (the in-place
+// `bf16_round_trip_f32` over the score rows the unfused chain launches first)
+// and each stored top-k weight is rounded (the `bf16_round_trip_f32` it launches
+// over the weights afterwards). Same RN-even, non-finite-unchanged expression as
+// kernels/src/bf16_round_trip.hip. Without the macro the translation unit is
+// unchanged.
+#ifdef ROUTER_WAVE_BF16RT
+static __device__ __forceinline__ float topk_wave_bf16_rt(float v) {
+    if (!isfinite(v)) return v;
+    const unsigned int u = __float_as_uint(v);
+    return __uint_as_float((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
+}
+#define TOPK_WAVE_RT(v) topk_wave_bf16_rt(v)
+#else
+#define TOPK_WAVE_RT(v) (v)
+#endif
+
 __device__ __forceinline__ bool topk_wave_better(float va, int pa, float vb, int pb) {
     return va > vb || (va == vb && pa < pb);
 }
@@ -301,7 +320,8 @@ __global__ void moe_router_softmax_topk_k8_wave(
         reinterpret_cast<const float4*>(logits + (long long)row * WAVE_NEXP);
     const float4 qa = rp[lane];
     const float4 qb = rp[32 + lane];
-    float x[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+    float x[8] = {TOPK_WAVE_RT(qa.x), TOPK_WAVE_RT(qa.y), TOPK_WAVE_RT(qa.z), TOPK_WAVE_RT(qa.w),
+                  TOPK_WAVE_RT(qb.x), TOPK_WAVE_RT(qb.y), TOPK_WAVE_RT(qb.z), TOPK_WAVE_RT(qb.w)};
 
     // Row max.
     float m = -1e30f;
@@ -388,6 +408,6 @@ __global__ void moe_router_softmax_topk_k8_wave(
     }
     if (lane < K_TOP) {
         topk_idx[row * K_TOP + lane] = oi;
-        topk_w[row * K_TOP + lane]   = ow;
+        topk_w[row * K_TOP + lane]   = TOPK_WAVE_RT(ow);
     }
 }

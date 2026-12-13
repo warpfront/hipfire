@@ -1,0 +1,3 @@
+### Changes: owned decode parity pins follow the compact-controller program
+
+- **Changed: the pinned `RedlineParity` census digests of the exact-gfx1201 and exact-gfx1100 owned decode programs were recaptured for the compact-controller program.** The controller down projection and gain/forget blend now read the compact F16 backing (flat object on gfx1201, PM objects on gfx1100), which changes the programs' node symbols and object digests. Every pinned cell of the split route row (F16 and Q8 KV, the qt44 and the qt49 gate/up artifacts, origin and non-origin digests) and the gfx1201 fused cells carry the new values; each census still has zero owned boundaries weaker than Redline's, and the Redline profile digests are unchanged.

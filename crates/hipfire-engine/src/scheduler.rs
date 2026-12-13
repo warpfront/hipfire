@@ -143,6 +143,9 @@ pub struct ContinuousBatchScheduler {
     pub pending_sampling: std::collections::HashMap<AttemptKey, BatchSampling>,
     pub cohort_key: Option<BatchSamplingKey>,
     pub next_generation: u64,
+    /// The driving family samples each lane with its own config, so lanes
+    /// of different sampling keys share a batch (no cohort gate).
+    pub per_lane_sampling: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +185,7 @@ impl ContinuousBatchScheduler {
             pending_sampling: std::collections::HashMap::new(),
             cohort_key: None,
             next_generation: 1,
+            per_lane_sampling: false,
         }
     }
 
@@ -260,7 +264,7 @@ impl ContinuousBatchScheduler {
         let lane_idx = self.lanes.iter().position(|l| l.is_empty())?;
         let front_key = self.inbox.front()?.clone();
         let req_sampling_key = self.cohort_key_for(&front_key)?;
-        if let Some(cohort) = &self.cohort_key {
+        if let Some(cohort) = self.cohort_key.as_ref().filter(|_| !self.per_lane_sampling) {
             if cohort != &req_sampling_key {
                 return None;
             }
@@ -308,7 +312,7 @@ impl ContinuousBatchScheduler {
             max_active_lanes: 0,
         };
         self.lanes[lane_idx] = BatchLane::Running(lane);
-        if self.cohort_key.is_none() {
+        if self.cohort_key.is_none() && !self.per_lane_sampling {
             self.cohort_key = Some(req_sampling_key);
         }
         Some((key, ticket))
@@ -417,9 +421,8 @@ impl ContinuousBatchScheduler {
 
     /// Commit a ready lane while retaining its keyed terminal registry entry.
     ///
-    /// Continuous-batch callers use this when a staged `done` still needs to
-    /// claim the request-owned terminal slot. They must clear the entry after
-    /// the terminal writer has claimed and emitted the envelope.
+    /// For a staged `done`, claim the request-owned terminal slot, retire
+    /// the matching registry entry, then publish the envelope.
     pub fn commit_lane_retain_terminal(
         &mut self,
         lane: usize,
@@ -771,7 +774,7 @@ pub fn request_seed_for(key: &AttemptKey, client_seed: Option<u64>) -> u32 {
 }
 
 /// Eligibility for continuous batching. Conservative: only single-GPU
-/// exact HIP Qwen 5/6, Flash-Next (qwen4, 16) exact AR lanes and dense LFM 11
+/// exact HIP Qwen 5/6, Flash-Next (qwen4, 16) exact AR lanes and Glimmer 14
 /// stateless text without excluded features.
 ///
 /// This is the architecture-capability and request-shape gate only: it reads
@@ -1009,123 +1012,6 @@ pub fn resolve_batch_sampling(
     }
 }
 
-pub fn lfm_fast_path_candidate_len(sched: &ContinuousBatchScheduler) -> usize {
-    if sched.active_count() != 0 || sched.awaiting_count() != 0 {
-        return 0;
-    }
-    if sched.inbox.len() < 2 {
-        return 0;
-    }
-    // Peek front without mutating.
-    let front_key = match sched.inbox.front() {
-        Some(k) => k.clone(),
-        None => return 0,
-    };
-    let front_req = match sched.pending.get(&front_key) {
-        Some(r) => r,
-        None => return 0,
-    };
-    // Front must be ordinary: non-thinking, max_tokens>0, within capacity, not aborted.
-    if front_req.started_in_think {
-        return 0;
-    }
-    if front_req.max_tokens == 0 {
-        return 0;
-    }
-    if front_req.prompt_tokens.is_empty()
-        || front_req.prompt_tokens.len() >= sched.lane_capacity
-        || !crate::terminal::batch_lfm_admission_ok(
-            front_req.prompt_tokens.len(),
-            front_req.max_tokens,
-            sched.lane_capacity,
-        )
-    {
-        return 0;
-    }
-    if !crate::terminal::batch_is_current(&front_key.id, front_key.attempt_id, front_req.admission)
-        || crate::terminal::batch_check_abort(
-            &front_key.id,
-            front_key.attempt_id,
-            front_req.admission,
-        )
-    {
-        return 0;
-    }
-    let first_len = front_req.prompt_tokens.len();
-    let first_cohort = match sched.pending_sampling.get(&front_key) {
-        Some(s) => s.key(),
-        None => return 0,
-    };
-    let mut count = 1usize;
-    for key in sched.inbox.iter().skip(1) {
-        if count >= sched.max_batch {
-            break;
-        }
-        let req = match sched.pending.get(key) {
-            Some(r) => r,
-            None => break,
-        };
-        if req.started_in_think {
-            break;
-        }
-        if req.max_tokens == 0 {
-            break;
-        }
-        if req.prompt_tokens.len() != first_len {
-            break;
-        }
-        if req.prompt_tokens.is_empty()
-            || req.prompt_tokens.len() >= sched.lane_capacity
-            || !crate::terminal::batch_lfm_admission_ok(
-                req.prompt_tokens.len(),
-                req.max_tokens,
-                sched.lane_capacity,
-            )
-        {
-            break;
-        }
-        if !crate::terminal::batch_is_current(&key.id, key.attempt_id, req.admission)
-            || crate::terminal::batch_check_abort(&key.id, key.attempt_id, req.admission)
-        {
-            break;
-        }
-        let cohort = match sched.pending_sampling.get(key) {
-            Some(s) => s.key(),
-            None => break,
-        };
-        if cohort != first_cohort {
-            break;
-        }
-        count += 1;
-    }
-    if count >= 2 {
-        count
-    } else {
-        0
-    }
-}
-
-/// Small helper that reuses the existing `sample_lane_product` contract and
-/// populates the same lane fields as the sequential `while let try_assign_one` path.
-pub fn lfm_populate_lane_after_sample(
-    sched: &mut ContinuousBatchScheduler,
-    lane_idx: usize,
-    next_token: u32,
-    next_rng: u32,
-    prompt_len: usize,
-) {
-    if let BatchLane::Running(lane) = &mut sched.lanes[lane_idx] {
-        lane.prompt_len = prompt_len;
-        lane.seq_pos = prompt_len;
-        lane.next_token = Some(next_token);
-        lane.rng_state = next_rng as u64;
-        lane.conversation_tokens = Vec::new();
-        lane.streamed_tokens = Vec::new();
-        lane.bytes_fed_to_filter = 0;
-        lane.prefill_done_at = Some(Instant::now());
-    }
-}
-
 // ── Daemon inbox with barrier pushback ─────────────────────────────────
 
 /// Async inbox for DaemonMsg. The reader announces keys before queuing;
@@ -1313,6 +1199,9 @@ pub struct BatchLaneDoneMetrics {
     pub prefill_tok_s: f64,
     pub tok_s: f64,
     pub decode_tok_s: f64,
+    /// Measured decode wall time (first token to finish), the span
+    /// `decode_tok_s` divides by; 0 without a first-token stamp.
+    pub decode_ms: f64,
 }
 
 pub fn batch_lane_done_metrics(
@@ -1352,13 +1241,16 @@ pub fn batch_lane_done_metrics(
 
     // Decode rate over the post-first-token interval. Zero/one-token and missing
     // first-token stamps stay finite zero (no positive span to amortize).
-    let decode_tok_s = match first_token_at {
-        Some(ft) if generated > 0 => {
-            let decode_s = finished_at.saturating_duration_since(ft).as_secs_f64();
-            batch_finite_rate(generated, decode_s)
-        }
+    let decode_s = match first_token_at {
+        Some(ft) if generated > 0 => finished_at.saturating_duration_since(ft).as_secs_f64(),
         _ => 0.0,
     };
+    let decode_tok_s = if decode_s > 0.0 {
+        batch_finite_rate(generated, decode_s)
+    } else {
+        0.0
+    };
+    let decode_ms = decode_s * 1000.0;
 
     BatchLaneDoneMetrics {
         latency_ms: if latency_ms.is_finite() {
@@ -1375,6 +1267,11 @@ pub fn batch_lane_done_metrics(
         prefill_tok_s,
         tok_s,
         decode_tok_s,
+        decode_ms: if decode_ms.is_finite() {
+            decode_ms
+        } else {
+            0.0
+        },
     }
 }
 

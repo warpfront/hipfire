@@ -36,6 +36,26 @@
    "size_bytes": 698641072,
    "source": "https://huggingface.co/hipfire-models/LFM2.5-1.2B/resolve/925450193fe1cc66b9130ee1939b5f97651fb1fc/lfm2.5-1.2b.mq4"
   },
+  "lfm2.5-vl-3b.mq4v2.hfq": {
+   "sha256": "ce009cd0170171dd041b00c2a50f40c7103ee2e3c938f81562319ede501bd5d2",
+   "size_bytes": 2307116928,
+   "source": "TODO: no download URL yet (no registry card). Halo copy: /mnt/models/hipfire-models/lfm2.5-vl-3b.mq4v2.hfq"
+  },
+  "MiniMax-M2.7.mq2": {
+   "sha256": "deb83795df6fdb31c72c4821eb5173b1c57968926871d27e77ebb761539aaa5f",
+   "size_bytes": 79169220197,
+   "source": "https://huggingface.co/hipfire-models/MiniMax-M2.7/resolve/483e7bdc45b43d3534afebc56f0956df0b468d79/MiniMax-M2.7.mq2"
+  },
+  "muse-glimmer-30b-dflash.mq4": {
+   "sha256": "6fc0988e51689abf24c2e43d5b1f44794be3409484f99a115d36484ea0e23d2d",
+   "size_bytes": 1357990400,
+   "source": "https://huggingface.co/hipfire-models/muse-glimmer-30b/resolve/060933b95869c8502a7b012b498678b7cdabfe4f/muse-glimmer-30b-dflash.mq4"
+  },
+  "muse-glimmer-30b.mq4": {
+   "sha256": "87bc776a36e0c4b55edfd1f0da1104c966eb43f59aa6fdd0ee33a14ecc0fc052",
+   "size_bytes": 18614785024,
+   "source": "https://huggingface.co/hipfire-models/muse-glimmer-30b/resolve/060933b95869c8502a7b012b498678b7cdabfe4f/muse-glimmer-30b.mq4"
+  },
   "ornith-1.5-35b-a3b.mq4r": {
    "sha256": "84103fcc8ade42aa2ac8ec01176df7a4ead5e94810597c9fae2f6763152a3ac6",
    "size_bytes": 18700570368,
@@ -1834,7 +1854,7 @@
      "HIPFIRE_DENSE_FIXTURE=$MODEL_DIR cargo test -p hipfire-generate --locked --test dense_rollback_gpu dense_reset_phase_error_visible_and_unattested -- --ignored --exact --test-threads=1 # unattested reset-phase counterpart (rolled_back=false, still exactly one terminal)"
     ],
     "positive": [
-     "HIPFIRE_DENSE_FIXTURE=$MODEL_DIR cargo test -p hipfire-generate --locked --test dense_rollback_gpu -- --ignored --test-threads=1"
+     "HIPFIRE_DENSE_FIXTURE=$MODEL_DIR cargo test -p hipfire-generate --locked --test dense_rollback_gpu -- dense_llama_fault_rolls_back_and_retry_matches_fresh dense_lfm_fault_rolls_back_and_retry_matches_fresh dense_reset_phase_error_visible_and_unattested --exact --ignored --test-threads=1 --nocapture"
     ]
    },
    "env": {
@@ -1855,6 +1875,10 @@
     "min_passed": 1
    },
    "predicate": {
+    "forbid": [
+     "skip: dense fixture",
+     "skip: no GPU"
+    ],
     "kind": "cargo",
     "min_passed": 3
    },
@@ -1867,7 +1891,74 @@
   {
    "commands": {
     "positive": [
-     "HIPFIRE_VISION_FIXTURE=\"$MODELS_DIR/qwen3.8-27b.mq4-xts,$MODELS_DIR/qwen3.8-27b-vision.hfq\" HIPFIRE_DOTS_OCR_FIXTURE=$MODELS_DIR/dots-ocr.q8.hfq cargo test -p hipfire-generate --locked --test vision_lifecycle_tests -- --ignored --test-threads=1"
+     "HIPFIRE_DENSE_FIXTURE=$MODEL_DIR cargo test -p hipfire-generate --locked --test dense_rollback_gpu -- glimmer_dflash_request_that_fits_max_seq_completes glimmer_client_abort_stops_decode --exact --ignored --test-threads=1 --nocapture",
+     "HIPFIRE_DENSE_FIXTURE=$MODEL_DIR cargo test -p hipfire-arch-muse-glimmer --locked --test kv_cap_gpu -- rows_past_max_seq_are_an_error --exact --ignored --test-threads=1 --nocapture"
+    ]
+   },
+   "env": {
+    "HIPFIRE_DENSE_FIXTURE": "$MODEL_DIR"
+   },
+   "fixtures": [
+    "muse-glimmer",
+    "muse-glimmer:draft"
+   ],
+   "hosts": [
+    "gfx1151",
+    "gfx1201",
+    "gfx1100"
+   ],
+   "id": "g11-glimmer-dflash-max-seq",
+   "milestone": "G11",
+   "note": "HIPF-86 regression (a greedy DFlash request that fits max_seq completes on DFlash) plus the Glimmer client-abort test (HIPF-276). Own row so hosts without the 20 GB Glimmer pair keep g4-dense-rollback current (an absent fixture blocks the whole row). Also runs kv_cap_gpu rows_past_max_seq_are_an_error (#666 G11): a verify/prefill row ending past max_seq returns an error.",
+   "predicate": {
+    "forbid": [
+     "skip: dense fixture",
+     "skip: no GPU",
+     "skip: muse-glimmer-30b.mq4 not found"
+    ],
+    "kind": "cargo",
+    "min_passed": 3
+   },
+   "probe": "existing",
+   "route": "single/glimmer-dflash-max-seq"
+  },
+  {
+   "commands": {
+    "positive": [
+     "HIPFIRE_DENSE_FIXTURE=$MODEL_DIR cargo test -p hipfire-generate --locked --test dense_rollback_gpu -- dense_minimax_fault_rolls_back_and_retry_matches_fresh minimax_eight_cycle_unload_drift --exact --ignored --test-threads=1 --nocapture"
+    ]
+   },
+   "env": {
+    "HIPFIRE_DENSE_FIXTURE": "$MODEL_DIR"
+   },
+   "fixtures": [
+    "minimax-m2.7"
+   ],
+   "hosts": [
+    "gfx1151"
+   ],
+   "id": "g7-minimax-dense-rollback",
+   "milestone": "G7",
+   "note": "G7 MiniMax dense rollback + COR-007 eight-cycle unload drift (#884). gfx1151 only: the fixture is 79 GB. Own row so the G4.10 row is not blocked on hosts without it. Timeout: measured halo row time 550-648 s (HIPF-232, HIPF-535), about 1.7x headroom incl. a cold test build.",
+   "predicate": {
+    "forbid": [
+     "skip: dense fixture",
+     "skip: no GPU"
+    ],
+    "kind": "cargo",
+    "min_passed": 2,
+    "require": [
+     "cor007: steady free"
+    ]
+   },
+   "probe": "existing",
+   "route": "single/minimax-dense-rollback",
+   "timeout": 1200
+  },
+  {
+   "commands": {
+    "positive": [
+     "HIPFIRE_VISION_FIXTURE=\"$MODELS_DIR/qwen3.8-27b.mq4-xts,$MODELS_DIR/qwen3.8-27b-vision.hfq\" HIPFIRE_DOTS_OCR_FIXTURE=$MODELS_DIR/dots-ocr.q8.hfq HIPFIRE_LFM2_VL_FIXTURE=$MODELS_DIR/lfm2.5-vl-3b.mq4v2.hfq cargo test -p hipfire-generate --locked --test vision_lifecycle_tests -- --ignored --test-threads=1"
     ],
     "negative": [
      "cargo test -p hipfire-generate --locked --test vision_lifecycle_tests vision_fixture_pair_rejects -- --test-threads=1"
@@ -1875,7 +1966,8 @@
    },
    "env": {
     "HIPFIRE_VISION_FIXTURE": "$MODELS_DIR/qwen3.8-27b.mq4-xts,$MODELS_DIR/qwen3.8-27b-vision.hfq",
-    "HIPFIRE_DOTS_OCR_FIXTURE": "$MODELS_DIR/dots-ocr.q8.hfq"
+    "HIPFIRE_DOTS_OCR_FIXTURE": "$MODELS_DIR/dots-ocr.q8.hfq",
+    "HIPFIRE_LFM2_VL_FIXTURE": "$MODELS_DIR/lfm2.5-vl-3b.mq4v2.hfq"
    },
    "fixtures": [
     "qwen3.8:27b-mq4-xts"
@@ -1893,13 +1985,14 @@
    },
    "predicate": {
     "kind": "cargo",
-    "min_passed": 2
+    "min_passed": 3
    },
    "probe": "existing",
    "route": "single/vision-ocr-lifecycle",
    "fixture_files": [
     "$MODELS_DIR/qwen3.8-27b-vision.hfq",
-    "$MODELS_DIR/dots-ocr.q8.hfq"
+    "$MODELS_DIR/dots-ocr.q8.hfq",
+    "$MODELS_DIR/lfm2.5-vl-3b.mq4v2.hfq"
    ],
    "timeout": 6000
   },

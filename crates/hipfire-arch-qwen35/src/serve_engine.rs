@@ -25,20 +25,30 @@ use hipfire_runtime::admission::{AdmissionController, AdmitError, ModelFootprint
 use hipfire_runtime::serve::{
     send_event, Continuation, DoneReason, EngineStats, Event, RejectClass, SubmitRequest,
 };
-use hipfire_runtime::session_table::{SessionId, SessionTable};
-use hipfire_runtime::swap::snapshot::{capture_slot, restore_slot, SnapshotStamp};
-use hipfire_runtime::swap::SwapManager;
+use hipfire_runtime::session_table::{Residency, SessionId, SessionTable};
+use hipfire_runtime::swap::snapshot::{
+    capture_slot, capture_slot_mapped, restore_slot, restore_slot_mapped, SnapshotStamp,
+};
+use hipfire_runtime::swap::{SwapError, SwapManager};
 use rdna_compute::page_pool::PAGE_TOKENS;
 use rdna_compute::sampling::SlotSampleParams;
 use rdna_compute::slot_pool::{SlotId, SlotPool};
+use rdna_compute::vmm_page_pool::{
+    check_table_ownership, VmmGranuleGeometry, VmmPageLayout, VmmPageMapper,
+};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
-use crate::checkpoint::{capture_checkpoint, plan_resume, CheckpointId, CheckpointPool};
+use crate::checkpoint::{
+    capture_checkpoint_excluding, free_checkpoints_for_vmm_map, plan_resume,
+    should_drain_checkpoints_for_vmm_map, CheckpointId, CheckpointPool,
+    CHECKPOINT_MAP_RESERVE_BYTES,
+};
 use crate::forward_slots::{forward_batch_slots_graphed_opts, SlotDecodeGraph, SlotDescStaging};
 use crate::grammar;
 use crate::qwen35::{
     self, DeltaNetState, LayerType, PrefillBatchScratch, Qwen35Scratch, Qwen35Weights,
 };
+
 use crate::speculative::DeltaNetSnapshot;
 use hipfire_runtime::llama::{KvCache, VMode};
 use hipfire_runtime::prefix_index::{Handle, PinTicket, PrefixIndex};
@@ -51,6 +61,7 @@ use hipfire_runtime::serve_contract::{
 use hipfire_runtime::serve_fairness::{FairQueue, Grant, Selection};
 use hipfire_runtime::serve_wait::WaitQueue;
 use hipfire_runtime::slot_batch::SlotBatch;
+use hipfire_runtime::spec::{request_rng_state, SpecRequestConfig};
 use hipfire_runtime::tokenizer::Tokenizer;
 
 /// Internal control plane for the engine thread. Public methods map onto these
@@ -119,10 +130,22 @@ pub struct EngineConfig {
     /// explicitly so a bypass of the daemon capability gate still fails
     /// closed inside the engine thread.
     pub kv_mode_raw: String,
-    /// Effective `--kv-backend` for this load (`legacy` default). Slot
-    /// arenas are fixed contiguous `SlotPool` allocations; `vmm` is rejected
-    /// in `Rig::build` before any GPU allocation.
+    /// Effective `--kv-backend` for this load (`legacy` default).
+    ///
+    /// `legacy` keeps the fixed slab or the shared page pool. `vmm` alone is
+    /// refused in `Rig::build`: the multi-slot VMM cache is the shared page
+    /// pool, selected with `serve.multi_slot_paged_backend=vmm`.
     pub kv_backend: String,
+    /// Multi-slot KV: use the shared `PagePool` instead of fixed per-slot
+    /// slabs. Every slot draws 128-token physical pages from one pool; block
+    /// tables resolve logical rows, and pages are refcounted/COW-shared for
+    /// the prefix cache. Implied by `prefix_cache`.
+    pub multi_slot_paged: bool,
+    /// Physical pages in the shared paged pool. 0 = auto-size from free VRAM
+    /// after weights and prefill scratch (leaving the VMM map reserve).
+    pub multi_slot_paged_pages: usize,
+    /// `arena` (default) or experimental `vmm` physical backend.
+    pub multi_slot_paged_backend: String,
     /// Cross-session prefix cache (radix index + checkpoint pool). Default
     /// false: the existing session-local continuation path (convo hashes)
     /// is unchanged. When true, cold admits consult a PrefixIndex for
@@ -244,7 +267,8 @@ impl SlotEngine {
         *self.stats.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Drain the ids of sessions the engine closed on its own (idle sweep).
+    /// Drain the ids of sessions the engine closed on its own (the TTL/cap
+    /// sweep; the idle paged reclaim parks Cold and does not close).
     pub fn take_closed_sessions(&self) -> Vec<u64> {
         let mut guard = self.closed.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut *guard)
@@ -395,6 +419,10 @@ struct ModelRig {
     /// Per-slot MTP spec state. None for slots that haven't started MTP yet
     /// or when MTP is off. Allocated lazily on first MTP prefill.
     mtp_states: Vec<Option<crate::mtp_spec::MtpSpecState>>,
+    /// The current request's speculative-sampling contract per slot. Installed
+    /// at admission; applied to the MTP/DFlash state then or when prefill
+    /// lazily allocates it. Greedy requests keep the default temp=0 contract.
+    spec_sampling: Vec<SpecRequestConfig>,
     /// Batched scratch (+ per-row FWHT-rot buffer) for MTP head-KV prefill
     /// from the scheduler's batched prompt chunks. None when MTP is off.
     mtp_prefill_batched: Option<(crate::mtp_head::Qwen35MtpHeadBatchedScratch, GpuTensor)>,
@@ -436,7 +464,16 @@ struct ModelRig {
     /// Cross-session recurrent-state checkpoint pool (spec §4.5 C5).
     /// None when `prefix_cache` is off.
     checkpoint_pool: Option<crate::checkpoint::CheckpointPool<DeltaNetSnapshot>>,
+    /// VMM-paged shared pool mapper (`serve.multi_slot_paged_backend=vmm`).
+    /// The owners live in `k_arenas`/`v_arenas`; this maps granules on first
+    /// page allocation and never unmaps them before teardown (see
+    /// `VmmPageMapper::sync`).
+    paged_vmm: Option<VmmPageMapper>,
 }
+
+/// Empty soft-protection set for engines without a prefix index.
+static NO_SOFT_CHECKPOINTS: std::sync::LazyLock<HashSet<CheckpointId>> =
+    std::sync::LazyLock::new(HashSet::new);
 
 impl ModelRig {
     /// One batched forward step across the N slots (spec §5.2). Wraps
@@ -445,6 +482,63 @@ impl ModelRig {
     /// `any_verify`/`any_dflash_rows` so the engine loop never names model
     /// buffers. `gpu`/`pool`/`graph`/`batch`/`lm_head_skip` are the
     /// family-neutral engine pieces passed in by the caller.
+    /// Map the granules of newly allocated pages immediately before a
+    /// forward, and check that no two slots share a writable page. Mapping is
+    /// an admission/provisioning boundary, never inside a kernel step. The
+    /// mapper never unmaps while serving (see `VmmPageMapper::sync`).
+    fn sync_paged_vmm(
+        &mut self,
+        gpu: &mut Gpu,
+        pool: &SlotPool,
+        soft_checkpoints: &HashSet<CheckpointId>,
+    ) -> rdna_compute::HipResult<()> {
+        let Some(mapper) = self.paged_vmm.as_mut() else {
+            return Ok(());
+        };
+        let states = pool
+            .page_pool()
+            .ok_or_else(|| rdna_compute::HipError::new(0, "VMM-paged mapper without a page pool"))?
+            .page_states();
+        // A map that cannot get device memory poisons the mapper, so make
+        // room first. Zero pending bytes is the common path: no device query
+        // and no checkpoint bookkeeping at all.
+        let need = mapper.pending_map_bytes(&states) as u64;
+        if should_drain_checkpoints_for_vmm_map(
+            need,
+            mapper.mapped_bytes() as u64,
+            mapper.budget_bytes() as u64,
+        ) {
+            if let Some(ckpts) = self.checkpoint_pool.as_mut() {
+                free_checkpoints_for_vmm_map(gpu, ckpts, need, soft_checkpoints);
+            }
+        }
+        mapper
+            .sync(gpu, &states)
+            .map_err(|e| rdna_compute::HipError::new(0, &e))?;
+        let mut live = Vec::new();
+        for slot in 0..pool.descriptors().len() {
+            if let Some(bt) = pool.block_table(SlotId(slot)) {
+                mapper
+                    .check_table(bt.page_indices(), bt.num_pages())
+                    .map_err(|e| rdna_compute::HipError::new(0, &e))?;
+                live.push((slot, &bt.page_indices()[..bt.num_pages()]));
+            }
+        }
+        if let Err(e) = check_table_ownership(&states, live) {
+            // Two requests sharing writable KV is a page-pool logic bug, not
+            // a capacity refusal: poison so the engine fails closed.
+            mapper.mark_poisoned();
+            return Err(rdna_compute::HipError::new(
+                0,
+                &format!("VMM-paged block tables are inconsistent: {e}"),
+            ));
+        }
+        for tensor in self.k_arenas.iter_mut().chain(self.v_arenas.iter_mut()) {
+            gpu.refresh_vmm_owner_size(tensor)?;
+        }
+        Ok(())
+    }
+
     fn forward_step(
         &mut self,
         gpu: &mut Gpu,
@@ -454,6 +548,134 @@ impl ModelRig {
         lm_head_skip: &[bool],
         any_verify: bool,
         any_dflash_rows: bool,
+        prefill_slots: &[bool],
+        soft_checkpoints: &HashSet<CheckpointId>,
+    ) -> rdna_compute::HipResult<()> {
+        if self.paged_vmm.is_some() {
+            // `forward_batch_slots` provisions each slot's write frontier
+            // inside the step; VMM must map any new pages before the forward
+            // starts. Do the same `max_pos + 1` provisioning here first so the
+            // in-forward call is a no-op.
+            for slot in 0..pool.descriptors().len() {
+                let mut frontier = 0usize;
+                for (row, &slot_id) in batch.row_slot.iter().enumerate() {
+                    if slot_id as usize == slot && slot_id >= 0 {
+                        frontier = frontier.max(batch.positions[row] as usize + 1);
+                    }
+                }
+                if frontier > 0 {
+                    pool.set_seq_len(SlotId(slot), frontier)
+                        .map_err(|e| rdna_compute::HipError::new(0, &e))?;
+                }
+            }
+        }
+        self.sync_paged_vmm(gpu, pool, soft_checkpoints)?;
+        // Shared paged has no per-slot KvCache owner. Isolate MoE prompt
+        // chunks so they never share a step (or a Redline tape) with decode:
+        // the mixed `_vmm` batched prefill hung on 35B-A3B before sampling.
+        // Paged only: the fixed-slab route shares one forward already and its
+        // rows must keep their established packing.
+        if pool.is_paged() && self.config.num_experts > 0 {
+            let isolate: Vec<bool> = (0..batch.m_per_slot.len())
+                .map(|s| prefill_slots.get(s).copied().unwrap_or(false))
+                .collect();
+            if isolate.iter().any(|&b| b) {
+                let (moe_prefills, rest) = split_isolated_prefill(batch, &isolate);
+                gpu.replay.set_forward_eligible(false);
+                if gpu.slot_trace() && !moe_prefills.is_empty() {
+                    eprintln!(
+                        "[slot-trace] VMM-paged MoE prefill: {} isolated slot(s)",
+                        moe_prefills.len()
+                    );
+                }
+                // No slot may appear in both an isolated prefill and the
+                // decode remainder: each writes that slot's DeltaNet state,
+                // KV frontier and logit row, and the remainder may replay a
+                // retained tape recorded without the prefill's rows.
+                for pref in &moe_prefills {
+                    for (slot, &m) in pref.m_per_slot.iter().enumerate() {
+                        if m > 0 && rest.m_per_slot.get(slot).copied().unwrap_or(0) > 0 {
+                            return Err(rdna_compute::HipError::new(
+                                0,
+                                &format!(
+                                    "MoE prefill isolation split slot {slot} into both \
+                                     the prefill and the decode step"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if !moe_prefills.is_empty() {
+                    // One forward for every prefilling slot. Mixing those
+                    // rows with decode hung 35B-A3B (the decode half stays
+                    // in `rest`); splitting one slot per launch serialized
+                    // prefill even when the scheduler had packed several
+                    // slots into this step. The MoE FFN is stateless per
+                    // row and the paged attention path is slot-addressed.
+                    let combined = merge_isolated_prefills(&moe_prefills);
+                    let n_pref = combined.m_per_slot.iter().filter(|&&m| m > 0).count();
+                    if n_pref > 1 && gpu.slot_trace() {
+                        eprintln!(
+                            "[slot-trace] batched MoE prefill: {n_pref} slots, {} rows",
+                            combined.total_rows()
+                        );
+                    }
+                    self.forward_paged_batch(
+                        gpu,
+                        &combined,
+                        pool,
+                        graph,
+                        lm_head_skip,
+                        false,
+                        false,
+                        prefill_slots,
+                    )?;
+                }
+                if rest.is_empty() {
+                    return Ok(());
+                }
+                // The prefills ran eagerly on the HIP stream and the
+                // remainder may replay on the PM4 queue. Both use the same
+                // step scratch (pbs, Qwen35Scratch, MoE routing buffers) and
+                // the PM4 queue is not ordered after the HIP stream. Today
+                // the remainder's synchronous hipMemcpy uploads happen to
+                // drain the stream first; make the ordering explicit so the
+                // scratch is never shared across queues in flight.
+                gpu.hip.device_synchronize()?;
+                return self.forward_paged_batch(
+                    gpu,
+                    &rest,
+                    pool,
+                    graph,
+                    lm_head_skip,
+                    any_verify,
+                    any_dflash_rows,
+                    prefill_slots,
+                );
+            }
+        }
+        self.forward_paged_batch(
+            gpu,
+            batch,
+            pool,
+            graph,
+            lm_head_skip,
+            any_verify,
+            any_dflash_rows,
+            prefill_slots,
+        )
+    }
+
+    fn forward_paged_batch(
+        &mut self,
+        gpu: &mut Gpu,
+        batch: &SlotBatch,
+        pool: &mut SlotPool,
+        graph: &mut SlotDecodeGraph,
+        lm_head_skip: &[bool],
+        any_verify: bool,
+        any_dflash_rows: bool,
+        prefill_slots: &[bool],
     ) -> rdna_compute::HipResult<()> {
         let mut capture = (any_verify || any_dflash_rows).then(|| {
             let tape = self
@@ -491,8 +713,72 @@ impl ModelRig {
             self.spec_rows,
             lm_head_skip,
             capture.as_mut(),
+            paged_decode_redline_ok(batch, prefill_slots),
         )
     }
+}
+
+/// Verify rows one speculative slot may inject in a step: the last DFlash
+/// window / MTP draft plus the finish drain. Mirrors the VMM reserve slack.
+const MAX_VERIFY_ROWS_PER_SLOT: usize = crate::forward_slots::vmm::VMM_RESERVE_SLACK_ROWS;
+
+/// Rows the shared multi-slot prefill scratch must hold.
+///
+/// This is a **total** row budget: a single prefilling slot may use the full
+/// `prefill_chunk`, while verify rows for every slot must still fit. It is not
+/// `prefill_chunk × n_slots` — that sized the scratch for every slot prefilling
+/// at once and cost several GiB of KV headroom on large models.
+fn multi_slot_prefill_rows(prefill_chunk: usize, n_slots: usize) -> usize {
+    prefill_chunk.max(MAX_VERIFY_ROWS_PER_SLOT.saturating_mul(n_slots))
+}
+
+/// Rows the multi-slot prefill scratch holds for this pool, which is also the
+/// step's trunk-row ceiling (`max_batch_tokens` is clamped to it).
+///
+/// - **Paged pool:** one total budget, [`multi_slot_prefill_rows`]. Sizing the
+///   PBS for every slot prefilling a whole chunk at once (4 x 1024 = 4096 rows
+///   on a 4-slot engine) cost ~2.7 GiB on a 27B model and starved the paged
+///   KV budget. The page quantum then splits that budget across prefilling
+///   slots in whole pages.
+/// - **Fixed-slab pool:** `max(prefill_chunk, spec_rows) x n_slots`, as before
+///   the paged pool existed, so every slot can take a whole chunk in the same
+///   step. With the shared total budget on slab, a long prompt's prefill chunk
+///   boundaries depended on how many rows its companions took that step (on
+///   A3B four simultaneous requests: first chunk 945 or 1000 rows instead of
+///   1024), so the same request set decoded differently from run to run.
+fn multi_slot_scratch_rows(
+    prefill_chunk: usize,
+    spec_rows: usize,
+    n_slots: usize,
+    paged: bool,
+) -> usize {
+    if paged {
+        multi_slot_prefill_rows(prefill_chunk, n_slots)
+    } else {
+        prefill_chunk.max(spec_rows).saturating_mul(n_slots)
+    }
+}
+
+/// Headroom the auto-sized paged pool leaves free for the map reserve, graph
+/// capture, JIT and driver allocations. Mirrors the VMM map reserve.
+const PAGED_MAP_RESERVE_BYTES: usize = 512 << 20;
+
+/// Physical pages the shared paged pool may own from `free` device bytes.
+///
+/// `page_bytes` is the cost of one 128-token page across every full-attention
+/// layer's K and V arenas. Auto-sizing never exceeds `cap_pages` (the pool
+/// cannot usefully hold more than `n_slots × cap` tokens) and always returns
+/// at least one page so a zero/overflowing free figure fails later with a
+/// real allocation error instead of panicking here.
+fn paged_pool_pages_from_free(free: usize, page_bytes: usize, cap_pages: usize) -> usize {
+    if page_bytes == 0 {
+        return 1;
+    }
+    free.saturating_sub(PAGED_MAP_RESERVE_BYTES)
+        .checked_div(page_bytes)
+        .unwrap_or(0)
+        .min(cap_pages)
+        .max(1)
 }
 
 struct Rig {
@@ -529,9 +815,15 @@ struct Rig {
     prefill_chunk: usize,
     /// Close parked sessions after this idle period (None = never).
     session_ttl: Option<std::time::Duration>,
+    /// Paged route only: how long the engine must stay continuously idle
+    /// before the reclaim parks sessions `Cold` and drains the prefix cache.
+    /// 0 keeps the immediate reclaim; a turn inside the window reaches the
+    /// still-resident KV instead of re-prefilling the whole context.
+    paged_idle_reclaim: std::time::Duration,
     /// Hard cap on session-table entries; 0 = auto max(64, 16 x n_slots).
     session_max: usize,
-    /// Ids the engine closed internally, for the daemon's broker.
+    /// Ids the engine closed internally (TTL/cap sweep only), for the
+    /// daemon's pending-tool broker.
     closed_sessions: Arc<Mutex<Vec<u64>>>,
     /// Global trunk-row budget (spec §5.2 S2). Enforced in `next_batch` and
     /// the MTP verify injection path; the forward assert is a backstop.
@@ -682,6 +974,23 @@ fn slot_snapshot_kv_tag(kv_mode: hipfire_runtime::kv_mode::KvMode) -> u32 {
     }
 }
 
+/// The DFlash draft the slots route pairs, for the placement's draft reserve.
+/// This route runs its DFlash2 chain at the unbatched proposal width
+/// (`DFLASH_BLOCK_UNBATCHED`, as the engine's own block pre-parse does).
+fn slots_dflash_draft<'a>(
+    cfg: &'a EngineConfig,
+    config: &'a crate::qwen35::Qwen35Config,
+) -> Option<crate::carrier::DflashDraft<'a>> {
+    cfg.dflash_draft
+        .as_deref()
+        .map(|path| crate::carrier::DflashDraft {
+            path,
+            target: config,
+            block: hipfire_runtime::dflash::DFLASH_BLOCK_UNBATCHED,
+            context_rows: cfg.cap_tokens,
+        })
+}
+
 impl Rig {
     /// Resolve the placement the slots path loads with.
     ///
@@ -744,10 +1053,9 @@ impl Rig {
             } else {
                 None
             };
-            let draft = crate::carrier::draft_device_reserve_bytes(
-                mtp_head.as_ref(),
-                cfg.dflash_draft.as_deref(),
-            );
+            let dflash = slots_dflash_draft(cfg, config);
+            let draft =
+                crate::carrier::draft_device_reserve_bytes(mtp_head.as_ref(), dflash.as_ref());
             let capacity = offload::weight_capacity(
                 free_vram,
                 kv.bytes,
@@ -789,10 +1097,8 @@ impl Rig {
             // runs its own chain and stays on the device.
             None
         };
-        let draft = crate::carrier::draft_device_reserve_bytes(
-            mtp_head.as_ref(),
-            cfg.dflash_draft.as_deref(),
-        );
+        let dflash = slots_dflash_draft(cfg, config);
+        let draft = crate::carrier::draft_device_reserve_bytes(mtp_head.as_ref(), dflash.as_ref());
         // The slots KV footprint is an arena product, but the caller factored
         // it through `offload::kv_reserve`, so the shared line names its real
         // rows × stride shape.
@@ -831,7 +1137,7 @@ impl Rig {
         use hipfire_runtime::tokenizer::Tokenizer;
         use rdna_compute::kv_slots::preflight_alloc;
 
-        let (session_ttl, session_max) = session_policy_from_config();
+        let (session_ttl, session_max, paged_idle_reclaim) = session_policy_from_config();
         let mut hfq = HfqFile::open(&cfg.model_path).map_err(|e| format!("open model: {e}"))?;
         let config = qwen35::config_from_hfq(&hfq).map_err(|e| format!("config: {e}"))?;
         let tokenizer = Tokenizer::from_hfq_metadata(&hfq.metadata_json)
@@ -841,16 +1147,22 @@ impl Rig {
             .iter()
             .filter(|t| **t == LayerType::FullAttention)
             .count();
-        // Slot arenas are `SlotPool` allocations under a resolved KV tier.
-        // `kv_backend` other than `legacy` has no slot path at all; reject
-        // before any GPU allocation. The daemon capability gate normally
-        // refuses these first; this is the fail-closed inner check.
-        if cfg.kv_backend != "legacy" {
-            return Err(format!(
-                "experimental multi-slot requires kv_backend=legacy (got {:?})",
-                cfg.kv_backend
-            ));
-        }
+        // Slot KV storage. `legacy` keeps the slab or arena page pool.
+        // `vmm` is the shared VMM page pool, the same cache as
+        // `serve.multi_slot_paged_backend=vmm`. Tiers that pool cannot
+        // serve are refused before any GPU allocation.
+        let kv_backend: hipfire_runtime::kv_backend::KvBackend = cfg
+            .kv_backend
+            .parse()
+            .map_err(|e| format!("kv_backend {:?}: {e}", cfg.kv_backend))?;
+        // `kv_backend=vmm` alone is refused below (`resolve_slot_kv_storage`):
+        // the multi-slot VMM cache is the shared page pool, selected with
+        // `serve.multi_slot_paged_backend=vmm`.
+        let kv_backend_vmm = kv_backend == hipfire_runtime::kv_backend::KvBackend::Vmm;
+        let vl_env = hipfire_config::developer_var("HIPFIRE_VL_SEQUENTIAL")
+            .ok()
+            .is_some_and(|v| v == "1" || v == "on" || v == "true");
+        let vl_sequential = vl_env;
         // Resolve the KV tier through the slots site policy — same config
         // source and alias table as the sequential carrier, but with q8 as
         // the slots engine's own default (the longest-validated slots path;
@@ -908,99 +1220,128 @@ impl Rig {
         // verify tape are sized by — both allocated before the GPU-side
         // draft load below. A parse failure here is non-fatal unless
         // `dflash_required` (the load itself re-parses and reports).
-        let dflash_block = cfg.dflash_draft.as_ref().and_then(|p| {
+        let (mtp_k, dflash_draft) = (cfg.mtp_k, cfg.dflash_draft.clone());
+        let dflash_block = dflash_draft.as_ref().and_then(|p| {
             hipfire_runtime::hfq::HfqFile::open(p)
                 .ok()
                 .and_then(|h| hipfire_runtime::dflash::DflashConfig::from_hfq(&h))
                 .map(|c| c.runtime_block_size(hipfire_runtime::dflash::DFLASH_BLOCK_UNBATCHED))
         });
-        if cfg.dflash_required && cfg.dflash_draft.is_some() && dflash_block.is_none() {
+        if cfg.dflash_required && dflash_draft.is_some() && dflash_block.is_none() {
             return Err(format!(
                 "dflash_mode=on: failed to parse DflashConfig from {}",
-                cfg.dflash_draft.as_ref().unwrap().display()
+                dflash_draft.as_ref().unwrap().display()
             ));
         }
         // Verify rows per spec slot: MTP k+1, DFlash2 B — the larger wins so
         // the tape stride and batch sizing cover either mechanism.
-        let spec_rows = (cfg.mtp_k + 1).max(dflash_block.unwrap_or(0));
-        // A step carries at most max(prefill_chunk, spec_rows) rows per
-        // slot: prefilling slots contribute up to `prefill_chunk` rows, and
-        // a decoding spec slot injects `spec_rows` verify rows. Sizing
-        // without the spec term let a small `prefill_chunk` (operator knob)
-        // overflow `pbs.max_batch` on the first verify step — an
-        // engine-thread panic, the serve-hang failure class.
-        let max_batch = prefill_chunk.max(spec_rows) * cfg.n_slots;
+        let spec_rows = (mtp_k + 1).max(dflash_block.unwrap_or(0));
 
-        // ── Paged KV opt-in ────────────────────────────────────────────────
-        // Default OFF: the pool stays legacy (fixed per-slot slabs). With
-        // HIPFIRE_SLOTS_PAGED=1 the pool becomes a PagePool: slots draw
-        // physical pages on demand, so short sessions don't pre-reserve
-        // their full cap. HIPFIRE_SLOTS_PAGED_PAGES overrides the physical
-        // page count; the default matches legacy total capacity
-        // (n_slots × ceil(cap/128) pages), so admission behaviour is
-        // unchanged and only the allocation pattern is paged. A smaller
-        // count under-subscribes (pool exhaustion fails the step CLOSED —
-        // set_seq_len errors before any kernel writes through the missing
-        // page); a larger count over-subscribes physical VRAM and is the
-        // operator's call.
-        // Prefix cache requires paged KV: the radix index shares physical
-        // pages across sessions via PagePool refcounting, which is only
-        // available in paged mode. Force it on when prefix_cache is enabled.
+        // ── Shared paged KV pool ───────────────────────────────────────────
+        // `serve.multi_slot_paged` (or `--multi-slot-paged`) selects the
+        // shared `PagePool`: every slot draws 128-token physical pages from
+        // one pool, block tables resolve logical rows, and pages are
+        // refcounted/COW-shared for the prefix cache. Pages are provisioned
+        // as a request grows, not per slot at admission. Pages=0 auto-sizes
+        // the pool after every non-KV owner is resident (see Rig::build);
+        // an explicit count is the operator's physical ceiling.
+        //
+        // `prefix_cache` requires paged KV (the radix index shares physical
+        // pages through PagePool refcounting). The `HIPFIRE_SLOTS_PAGED` /
+        // `HIPFIRE_SLOTS_PAGED_PAGES` developer knobs remain aliases for the
+        // schema keys and were the only way to select this route before it
+        // became first-class.
         let prefix_cache = cfg.prefix_cache;
-        let paged_pages = if prefix_cache {
-            let legacy_equivalent = cfg.n_slots * cfg.cap_tokens.div_ceil(PAGE_TOKENS);
-            // Cache-retained pages share the same physical pool as active slots.
-            // Keep one prefill chunk plus one page per slot available beyond
-            // the legacy active-session capacity so publication cannot consume
-            // the last page needed by an admitted request.
-            let cache_headroom = cfg.prefill_chunk.div_ceil(PAGE_TOKENS) + cfg.n_slots;
-            Some(
-                hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED_PAGES")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    // Clamp to >= 1: a literal "0" reaches PagePool's
-                    // `assert!(n_pages > 0)` inside Rig::build, which runs on
-                    // the engine thread before ready_tx — the spawn then
-                    // reports the opaque "engine thread died during startup".
-                    .map(|p| p.max(1))
-                    .unwrap_or_else(|| legacy_equivalent.saturating_add(cache_headroom)),
-            )
-        } else {
-            match hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED")
-                .ok()
-                .as_deref()
-            {
-                Some("1") | Some("on") | Some("true") => {
-                    // Batched VL is paged-capable (block-table indirection all
-                    // the way down), so paged is refused only when the operator
-                    // forced the legacy sequential VL path — that path writes
-                    // through a flat contiguous slab view which aliases every
-                    // slot onto the arena prefix in paged mode.
-                    let sequential_vl = hipfire_config::developer_var("HIPFIRE_VL_SEQUENTIAL")
-                        .ok()
-                        .is_some_and(|v| v == "1" || v == "on" || v == "true");
-                    if cfg.is_vl && sequential_vl {
-                        eprintln!(
-                            "  [hipfire] paged KV disabled: HIPFIRE_VL_SEQUENTIAL=1 \
-                             requires contiguous KV slots"
-                        );
-                        None
-                    } else {
-                        let legacy_equivalent = cfg.n_slots * cfg.cap_tokens.div_ceil(PAGE_TOKENS);
-                        Some(
-                            hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED_PAGES")
-                                .ok()
-                                .and_then(|v| v.trim().parse::<usize>().ok())
-                                // Same >= 1 clamp as the prefix-cache arm: a
-                                // literal "0" would panic PagePool's build.
-                                .map(|p| p.max(1))
-                                .unwrap_or(legacy_equivalent),
-                        )
-                    }
-                }
+        let env_paged = hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED")
+            .ok()
+            .and_then(|v| match v.as_str() {
+                "1" | "on" | "true" => Some(true),
+                "0" | "off" | "false" => Some(false),
                 _ => None,
-            }
+            });
+        let env_pages = hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED_PAGES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        // Physical backend for the shared paged pool. `arena` (default) keeps
+        // the existing zeroed full-size arenas; `vmm` reserves VA and maps
+        // granule groups as pages become resident.
+        // `HIPFIRE_SLOTS_PAGED_BACKEND` is the developer alias and wins when
+        // it is set. An unknown spelling is a refusal, not a silent fall
+        // through to the arena pool: that pool has a different descriptor
+        // ABI and would hide a misconfigured VMM run.
+        let paged_backend_vmm = select_paged_vmm_backend(
+            hipfire_config::developer_var("HIPFIRE_SLOTS_PAGED_BACKEND")
+                .ok()
+                .as_deref(),
+            &cfg.multi_slot_paged_backend,
+        )?;
+        let pool_requested = cfg.multi_slot_paged
+            || cfg.multi_slot_paged_pages > 0
+            || env_paged == Some(true)
+            || env_pages.is_some_and(|p| p > 0)
+            || prefix_cache
+            || paged_backend_vmm;
+        let paged_explicit = if cfg.multi_slot_paged_pages > 0 {
+            Some(cfg.multi_slot_paged_pages)
+        } else {
+            env_pages
         };
+        // The legacy sequential VL path writes through a flat contiguous
+        // slab view that aliases every slot onto the arena prefix in paged
+        // mode; batched VL is paged-capable.
+        let storage = resolve_slot_kv_storage(
+            kv_backend_vmm,
+            paged_backend_vmm,
+            pool_requested,
+            paged_explicit,
+            cfg.is_vl && vl_sequential,
+            env_paged == Some(false),
+        )?;
+        let paged_vmm = storage.paged_vmm;
+        let paged_pages = storage.paged_pages;
+        // One shared prefill scratch, not one per slot; its row count is also
+        // the step's trunk-row ceiling. See `multi_slot_scratch_rows`: the
+        // paged pool shares one total budget, the fixed-slab pool keeps a
+        // whole chunk per slot.
+        let max_batch =
+            multi_slot_scratch_rows(prefill_chunk, spec_rows, cfg.n_slots, paged_pages.is_some());
+        if paged_vmm {
+            if paged_pages.is_none() {
+                return Err("VMM-paged backend requires the shared paged pool".to_string());
+            }
+
+            if per_pos_bytes != per_pos_v_bytes {
+                return Err(format!(
+                    "VMM-paged backend requires equal K/V strides (K {per_pos_bytes}, V {per_pos_v_bytes})"
+                ));
+            }
+            // fp8 descriptor kernels exist for the arena-paged route. The
+            // shared VMM-paged route only compiles q8
+            // `_vmm_paged` bodies; admitting fp8 loads the model and then
+            // fails the first forward (and every in-flight request with it).
+            if !matches!(kv_mode, hipfire_runtime::kv_mode::KvMode::Q8) {
+                return Err(format!(
+                    "VMM-paged backend supports q8 only (selected {kv_mode:?}); \
+                     fp8 _vmm_paged kernels are not implemented"
+                ));
+            }
+        }
+        // Auto page sizing needs the post-weight free-VRAM figure. Partial
+        // offload's placement pass needs the KV reserve up front, so require
+        // an explicit page count there rather than over- or under-placing the
+        // trunk.
+        if paged_pages == Some(0) {
+            use hipfire_config::memory::OffloadBudget;
+            let (host, experts) = hipfire_config::memory::effective_offload_budgets();
+            if !matches!(host, OffloadBudget::Full) || !matches!(experts, OffloadBudget::Full) {
+                return Err(
+                    "serve.multi_slot_paged_pages=0 (auto) requires fully resident \
+                     weights; set an explicit page count when \
+                     memory.gpu_layer_budget/memory.moe_expert_budget request a spill"
+                        .to_string(),
+                );
+            }
+        }
 
         // Model-file size doubles as the load identity (`model_hash` below).
         let weight_bytes = std::fs::metadata(&cfg.model_path)
@@ -1010,6 +1351,12 @@ impl Rig {
         // total come from the live device so gfx1100 is not over-admitted
         // against a hardcoded R9700 budget.
         let mut gpu = Gpu::init().map_err(|e| format!("gpu init: {e}"))?;
+        configure_slots_redline(
+            &mut gpu,
+            hfq.arch_id,
+            &cfg.model_path,
+            cfg.mtp_k > 0 || cfg.dflash_draft.is_some(),
+        );
         // Native fp8 KV admission gate (gfx1201-only): the descriptor-aware
         // fp8 writer/reader kernels compile `#error` off gfx1201 (OCP E4M3FN
         // cvt), so admitting the tier anywhere else fails at first kernel
@@ -1038,14 +1385,24 @@ impl Rig {
         eprintln!("slots: admission decision: weight placement capacity from {planned}");
 
         let cap_rounded = cfg.cap_tokens.div_ceil(128) * 128;
-        let kv_pages = paged_pages.unwrap_or(cfg.n_slots * cap_rounded / 128);
+        // An auto-sized paged pool has no page count until the post-weight
+        // free-VRAM query; charge zero here (like VMM) so placement does not
+        // budget an arena that will be sized later. Explicit pages and the
+        // legacy slab route stay fully charged.
+        let kv_pages = match paged_pages {
+            Some(0) => 0,
+            Some(p) => p,
+            None => cfg.n_slots * cap_rounded / 128,
+        };
         let kv_rows = n_fa_layers
             .saturating_mul(kv_pages)
             .saturating_mul(PAGE_TOKENS);
         let kv_stride = per_pos_bytes.saturating_add(per_pos_v_bytes) as u64;
         let kv = hipfire_runtime::offload::kv_reserve(kv_stride, kv_rows)
             .ok_or("slots KV reservation overflow")?;
-        let kv_bytes = kv.bytes;
+        // An auto-sized paged pool is sized after non-KV allocations, so it
+        // is not charged against VRAM at this point.
+        let kv_bytes = if paged_pages == Some(0) { 0 } else { kv.bytes };
 
         // Partial GPU offload is resolved here, once, before the preflight — the
         // same call the sequential carrier makes, so both routes place
@@ -1053,13 +1410,22 @@ impl Rig {
         // placement and skips the capacity check entirely, keeping a no-knob load
         // byte-identical to the pre-offload loader.
         let layer_bytes = qwen35::load::qwen35_layer_bytes(&hfq, &config);
+        // An auto-sized pool reserves no up-front KV, so the placement search
+        // must not budget an arena it will never allocate (that would spill
+        // layers to buy capacity this route already has).
+        let kv_plan_reserve = if paged_pages == Some(0) {
+            hipfire_runtime::offload::kv_reserve(kv_stride, 0)
+                .ok_or("slots KV reservation overflow")?
+        } else {
+            kv
+        };
         let placement = Self::resolve_slot_offload(
             &layer_bytes,
             &config,
             cfg,
             &gpu,
             planned.bytes as u64,
-            kv,
+            kv_plan_reserve,
             hfq.arch_id,
         )?;
 
@@ -1082,10 +1448,7 @@ impl Rig {
         // default `evict_page_cache=true` drops the mmap in prepare(), and
         // post-weight tensor reads (e.g. vision weights) panic on None.
         hfq.set_evict_page_cache(
-            hipfire_config::developer_var("HIPFIRE_PAGE_EVICTION")
-                .ok()
-                .map(|v| v != "0")
-                .unwrap_or_else(|| gpu.is_uma()),
+            rdna_compute::FeatureFlags::process().page_eviction_enabled(gpu.is_uma()),
         );
         // The capture gate and the CPU-exec coverage line are model-scoped: this
         // slots path loads weights directly (not through
@@ -1183,7 +1546,6 @@ impl Rig {
         // not engage under paged (the graphed entry falls back to the plain
         // step), and `mtp_verify_fits_cap` retires MTP before a verify's
         // k+1-row frontier could fail the paged provision closed.
-        let mtp_k = cfg.mtp_k;
         // MTP over a host spill declines like the sequential route: the
         // verify re-reads host-mapped experts over the link, and a head that
         // is unverified there has garbled windows (`qwen3.6-35b-a3b.mq6` at
@@ -1299,7 +1661,7 @@ impl Rig {
         // slot path runs the DFlash2 selector chain only — legacy DFlash
         // drafts are refused inside `load_dflash_shared`. `dflash_required`
         // (dflash_mode=on) fails the load; auto warns and serves AR.
-        let dflash = match &cfg.dflash_draft {
+        let dflash = match &dflash_draft {
             Some(path) => match crate::dflash_slot::load_dflash_shared(
                 &mut gpu,
                 &path.to_string_lossy(),
@@ -1452,55 +1814,6 @@ impl Rig {
             out_tokens: None,
             committed: false,
         };
-        let pool = if let Some(pages) = paged_pages {
-            SlotPool::new_paged_with_strides(
-                cfg.n_slots,
-                cfg.cap_tokens,
-                per_pos_bytes,
-                per_pos_v_bytes,
-                pages,
-            )
-        } else {
-            SlotPool::new_with_strides(cfg.n_slots, cfg.cap_tokens, per_pos_bytes, per_pos_v_bytes)
-        }
-        .map_err(|e| format!("SlotPool: {e}"))?;
-        if !kv_plan.kv_strides_differ() {
-            // q8/bf16: nothing else to log; the tier banner below covers it.
-        } else {
-            eprintln!(
-                "[hipfire] slot KV tier {kv_mode:?}: K {per_pos_bytes} B/pos, \
-                 V {per_pos_v_bytes} B/pos (strides differ; descriptors carry \
-                 separate K/V slab bases)"
-            );
-        }
-        if pool.is_paged() {
-            eprintln!(
-                "[hipfire] paged KV pool: {} slots x cap {} tokens over {} physical pages \
-                 ({} tokens/page)",
-                cfg.n_slots,
-                pool.cap_tokens(),
-                pool.free_pages(),
-                PAGE_TOKENS
-            );
-        }
-        let k_arena_bytes = pool.k_arena_bytes();
-        let v_arena_bytes = pool.v_arena_bytes();
-        for _ in 0..n_fa_layers {
-            let k = g
-                .gpu
-                .as_mut()
-                .unwrap()
-                .zeros(&[k_arena_bytes], DType::Raw)
-                .map_err(|e| format!("k arena: {e}"))?;
-            g.k_arenas.push(k);
-            let v = g
-                .gpu
-                .as_mut()
-                .unwrap()
-                .zeros(&[v_arena_bytes], DType::Raw)
-                .map_err(|e| format!("v arena: {e}"))?;
-            g.v_arenas.push(v);
-        }
         // Rotation tables for the resolved tier: Givens angles (asym) or
         // FWHT sign vectors (fwht), model-global and shared by every slot
         // and layer. Seeds match the sequential path's cache constructors
@@ -1536,21 +1849,6 @@ impl Rig {
                 .map_err(|e| format!("dn: {e}"))?;
             g.dn_states.push(dn);
         }
-        // Paged mode needs per-slot block-table staging sized to the slot
-        // cap; legacy mode passes 0 and the staging stays empty.
-        let max_pages_per_slot = if pool.is_paged() {
-            pool.cap_tokens().div_ceil(PAGE_TOKENS)
-        } else {
-            0
-        };
-        let desc_staging = SlotDescStaging::new(
-            g.gpu.as_mut().unwrap(),
-            cfg.n_slots,
-            max_batch,
-            max_pages_per_slot,
-        )
-        .map_err(|e| format!("staging: {e}"))?;
-        g.desc_staging = Some(desc_staging);
         // Slots do plain prefill only.
         let pbs = PrefillBatchScratch::new(g.gpu.as_mut().unwrap(), &config, max_batch)
             .map_err(|e| format!("pbs: {e}"))?;
@@ -1573,6 +1871,136 @@ impl Rig {
             .zeros(&[cfg.n_slots], DType::F32)
             .map_err(|e| format!("out_tokens: {e}"))?;
         g.out_tokens = Some(out_tokens);
+        // The shared KV pool is the last large allocation: every non-KV owner
+        // (weights, prefill scratch, sampler state) is already resident, so
+        // post-allocation free VRAM is exactly the budget the pool can own.
+        // Auto-sizing leaves the VMM route's 512 MiB map reserve.
+        // VMM auto-sizing charges a whole granule group per packed page run.
+        // The arena route still charges the logical K+V page.
+        let mut paged_vmm_budget = 0usize;
+        let mut pool = if let Some(requested_pages) = paged_pages {
+            let pages = if requested_pages == 0 {
+                let gpu = g.gpu.as_mut().unwrap();
+                let free = gpu
+                    .device_mem_info()
+                    .map_err(|e| format!("paged pool VRAM query: {e}"))?
+                    .0;
+                let cap_pages = cfg
+                    .n_slots
+                    .saturating_mul(cfg.cap_tokens.div_ceil(PAGE_TOKENS));
+                if paged_vmm {
+                    let granularity = gpu.vmm_recommended_granularity().map_err(|e| {
+                        format!("VMM-paged auto pool: granularity unavailable: {e}")
+                    })?;
+                    let geom = VmmGranuleGeometry::plan(granularity, PAGE_TOKENS, per_pos_bytes, 0)
+                        .map_err(|e| format!("VMM-paged auto pool: {e}"))?;
+                    let usable = free.saturating_sub(PAGED_MAP_RESERVE_BYTES);
+                    let pages = geom
+                        .pages_fitting(n_fa_layers, usable, cap_pages)
+                        .map_err(|e| format!("VMM-paged auto pool: {e}"))?;
+                    paged_vmm_budget = geom
+                        .physical_bytes(n_fa_layers, pages)
+                        .map_err(|e| format!("VMM-paged auto pool: {e}"))?;
+                    eprintln!(
+                        "[hipfire] paged KV auto pool (vmm): free={free} B usable={usable} B \
+                         granule={} B pages/granule={} physical={paged_vmm_budget} B -> \
+                         {pages} pages (cap {cap_pages})",
+                        geom.granule_bytes, geom.pages_per_granule
+                    );
+                    pages
+                } else {
+                    let page_bytes = n_fa_layers
+                        .checked_mul(PAGE_TOKENS)
+                        .and_then(|v| v.checked_mul(per_pos_bytes.saturating_add(per_pos_v_bytes)))
+                        .ok_or_else(|| "multi-slot paged page size overflow".to_string())?;
+                    let pages = paged_pool_pages_from_free(free, page_bytes, cap_pages);
+                    eprintln!(
+                        "[hipfire] paged KV auto pool: free={free} B page={page_bytes} B -> \
+                         {pages} pages (cap {cap_pages}, {} tokens/page)",
+                        PAGE_TOKENS
+                    );
+                    pages
+                }
+            } else {
+                requested_pages
+            };
+            SlotPool::new_paged_with_strides(
+                cfg.n_slots,
+                cfg.cap_tokens,
+                per_pos_bytes,
+                per_pos_v_bytes,
+                pages,
+            )
+        } else {
+            SlotPool::new_with_strides(cfg.n_slots, cfg.cap_tokens, per_pos_bytes, per_pos_v_bytes)
+        }
+        .map_err(|e| format!("SlotPool: {e}"))?;
+        if kv_plan.kv_strides_differ() {
+            eprintln!(
+                "[hipfire] slot KV tier {kv_mode:?}: K {per_pos_bytes} B/pos, \
+                 V {per_pos_v_bytes} B/pos (strides differ; descriptors carry \
+                 separate K/V slab bases)"
+            );
+        }
+        if let Some(pp) = pool.page_pool() {
+            eprintln!(
+                "[hipfire] paged KV pool: {} slots x cap {} tokens over {} physical pages \
+                 ({} tokens/page){}",
+                cfg.n_slots,
+                pool.cap_tokens(),
+                pp.n_pages(),
+                PAGE_TOKENS,
+                if cfg.multi_slot_paged_pages == 0 {
+                    " [auto]"
+                } else {
+                    ""
+                }
+            );
+        }
+        let k_arena_bytes = pool.k_arena_bytes();
+        let v_arena_bytes = pool.v_arena_bytes();
+        if !paged_vmm {
+            for _ in 0..n_fa_layers {
+                let k = g
+                    .gpu
+                    .as_mut()
+                    .unwrap()
+                    .zeros(&[k_arena_bytes], DType::Raw)
+                    .map_err(|e| format!("k arena: {e}"))?;
+                g.k_arenas.push(k);
+                let v = g
+                    .gpu
+                    .as_mut()
+                    .unwrap()
+                    .zeros(&[v_arena_bytes], DType::Raw)
+                    .map_err(|e| format!("v arena: {e}"))?;
+                g.v_arenas.push(v);
+            }
+        }
+        // Paged mode needs per-slot block-table staging sized to the slot
+        // cap; legacy mode passes 0 and the staging stays empty.
+        let max_pages_per_slot = if pool.is_paged() {
+            pool.cap_tokens().div_ceil(PAGE_TOKENS)
+        } else {
+            0
+        };
+        let desc_staging = if paged_vmm {
+            SlotDescStaging::new_vmm(
+                g.gpu.as_mut().unwrap(),
+                cfg.n_slots,
+                max_batch,
+                max_pages_per_slot,
+            )
+        } else {
+            SlotDescStaging::new(
+                g.gpu.as_mut().unwrap(),
+                cfg.n_slots,
+                max_batch,
+                max_pages_per_slot,
+            )
+        }
+        .map_err(|e| format!("staging: {e}"))?;
+        g.desc_staging = Some(desc_staging);
         let sample_params = (0..cfg.n_slots)
             .map(|_| SlotSampleParams {
                 temperature: 0.0,
@@ -1605,9 +2033,6 @@ impl Rig {
         let vl_ext_devs: Vec<Option<GpuTensor>> = (0..cfg.n_slots).map(|_| None).collect();
         let vl_tower_jobs: Vec<Option<hipfire_arch_qwen35_vl::qwen35_vl::VisionTowerJob>> =
             (0..cfg.n_slots).map(|_| None).collect();
-        let vl_sequential = hipfire_config::developer_var("HIPFIRE_VL_SEQUENTIAL")
-            .ok()
-            .is_some_and(|v| v == "1" || v == "on" || v == "true");
         if vl_sequential && !matches!(kv_mode, hipfire_runtime::kv_mode::KvMode::Q8) {
             return Err(
                 "HIPFIRE_VL_SEQUENTIAL=1 writes KV through the q8-only flat slab \
@@ -1660,12 +2085,13 @@ impl Rig {
         )
         .map_err(|e| format!("SwapManager: {e}"))?;
         eprintln!(
-            "serve: swap host-budget={} B disk-budget={} B dir={} session-ttl={:?} session-max={} model-fingerprint={:016x} instance-id={:016x}",
+            "serve: swap host-budget={} B disk-budget={} B dir={} session-ttl={:?} session-max={} paged-idle-reclaim={:?} model-fingerprint={:016x} instance-id={:016x}",
             cfg.host_budget_bytes,
             swap.store().disk_budget(),
             cfg.swap_dir.display(),
             session_ttl,
             session_max,
+            paged_idle_reclaim,
             model_fingerprint,
             instance_id
         );
@@ -1680,8 +2106,35 @@ impl Rig {
         let vision_weights = g.vision_weights.take();
         let mtp_head = g.mtp_head.take();
         let dflash = g.dflash.take();
-        let k_arenas = std::mem::take(&mut g.k_arenas);
-        let v_arenas = std::mem::take(&mut g.v_arenas);
+        let mut k_arenas = std::mem::take(&mut g.k_arenas);
+        let mut v_arenas = std::mem::take(&mut g.v_arenas);
+        let mut paged_vmm_mapper = None;
+        if paged_vmm {
+            let n_pages = pool
+                .page_pool()
+                .ok_or_else(|| "VMM-paged backend requires a page pool".to_string())?
+                .n_pages();
+            let (mapper, arenas) = VmmPageMapper::new(
+                &mut gpu,
+                n_fa_layers,
+                n_pages,
+                PAGE_TOKENS,
+                per_pos_bytes,
+                0,
+                paged_vmm_budget,
+            )
+            .map_err(|e| format!("VMM-paged KV: {e}"))?;
+            let layout = mapper.page_layout();
+            pool.set_vmm_layout(layout)
+                .map_err(|e| format!("VMM-paged descriptors: {e}"))?;
+            k_arenas = arenas.k;
+            v_arenas = arenas.v;
+            paged_vmm_mapper = Some(mapper);
+            eprintln!(
+                "[hipfire] paged KV backend=vmm: {} pages, granule {} B, {} pages/granule, VA-only at load",
+                layout.n_pages, layout.granule_bytes, layout.pages_per_granule
+            );
+        }
         let kv_tier = g.kv_tier.take().expect("kv tier built");
         let dn_states = std::mem::take(&mut g.dn_states);
         let desc_staging = g.desc_staging.take().unwrap();
@@ -1735,27 +2188,27 @@ impl Rig {
             .zeros(&[prefill_chunk.max(1) * config.dim], DType::F32)
             .map_err(|e| format!("mtp prefill hidden staging: {e}"))?;
         // ── Prefix cache (spec §4.1–4.6) ──────────────────────────────────
+        // `prefix_cache_max_bytes` is a hard retention ceiling including
+        // hybrid snapshots; zero means NO retained cache, never unlimited
+        // (spec §9.1). A zero ceiling cannot retain a checkpoint, so reuse
+        // can never satisfy the hybrid resumability requirement — refuse the
+        // combination on both storage routes.
+        if prefix_cache && cfg.prefix_cache_max_bytes == 0 {
+            return Err(
+                "serve.prefix_cache requires serve.prefix_cache_max_bytes > 0 \
+                 (0 means no retained cache, never unlimited)"
+                    .to_string(),
+            );
+        }
         // Build the CacheDomain ONCE from available identities. When
         // prefix_cache is off, all three are None and the existing path is
         // bitwise unchanged.
         let (prefix_index, checkpoint_pool, cache_domain) = if prefix_cache {
-            // `prefix_cache_max_bytes` is a hard retention ceiling including
-            // hybrid snapshots; zero means NO retained cache, never
-            // unlimited (spec §9.1). A zero ceiling cannot retain a
-            // checkpoint, so reuse can never satisfy the hybrid resumability
-            // requirement — refuse the combination instead of running a
-            // churn cache that publishes pages it can never resume.
-            if cfg.prefix_cache_max_bytes == 0 {
-                return Err(
-                    "serve.prefix_cache requires serve.prefix_cache_max_bytes > 0 \
-                     (0 means no retained cache, never unlimited)"
-                        .to_string(),
-                );
-            }
             use hipfire_runtime::serve_contract::{
                 ArchPolicy, CacheDomain, DeviceTopology, KvLayout, SharingNamespace,
                 TemplateIdentity, TokenizerIdentity,
             };
+            use hipfire_runtime::spec::{request_rng_state, SpecRequestConfig};
             // C1 identity: SHA-256 of HFQ content, tokenizer vocab/config,
             // and the rendered chat-template program (spec §4.1). Sidecars
             // (MTP, optional VL) are hashed independently so a changed
@@ -1806,7 +2259,7 @@ impl Rig {
                 },
                 arch_policy: ArchPolicy {
                     arch_tag: "qwen35-deltanet".to_string(),
-                    state_abi_tag: g.dn_states[0].stream.identity().state_abi_tag("dn-q8"),
+                    state_abi_tag: dn_states[0].stream.identity().state_abi_tag("dn-q8"),
                     position_attention_tag: "causal-mrope".to_string(),
                 },
                 kv_layout: KvLayout {
@@ -1890,6 +2343,7 @@ impl Rig {
                 logits_out,
                 mtp_head,
                 mtp_states: (0..cfg.n_slots).map(|_| None).collect(),
+                spec_sampling: vec![SpecRequestConfig::default(); cfg.n_slots],
                 mtp_prefill_batched,
                 spec_verify_tape,
                 mtp_prefill_hidden,
@@ -1902,6 +2356,7 @@ impl Rig {
                 vl_ext_devs,
                 vl_tower_jobs,
                 checkpoint_pool,
+                paged_vmm: paged_vmm_mapper,
             },
             out_tokens,
             sample_params,
@@ -1916,6 +2371,7 @@ impl Rig {
             cap_tokens: cfg.cap_tokens,
             prefill_chunk,
             session_ttl,
+            paged_idle_reclaim,
             session_max,
             closed_sessions,
             max_batch_tokens,
@@ -1974,6 +2430,7 @@ impl Rig {
                     vl_ext_devs,
                     vl_tower_jobs,
                     checkpoint_pool,
+                    mut paged_vmm,
                     ..
                 },
             ..
@@ -2003,6 +2460,12 @@ impl Rig {
         kv_tier.free_gpu(&mut gpu);
         for dn in dn_states.into_iter().rev() {
             dn.free_gpu(&mut gpu);
+        }
+        // The mapper borrows the arena base addresses only; clear its
+        // bookkeeping before the owner tensors are freed. `free_tensor` runs
+        // the actual unmap/release for every segment.
+        if let Some(mapper) = paged_vmm.as_mut() {
+            mapper.release();
         }
         // Arenas were allocated per FA layer as k then v; free reverse layers
         // as v then k.
@@ -2124,6 +2587,7 @@ impl ModelRig {
             givens_sin: None,
             layer_is_boundary: vec![],
             compact_offset: 0,
+            admitted_tokens: None,
             v_mode: VMode::Q8,
         }
     }
@@ -2150,12 +2614,18 @@ impl ModelRig {
         work: &mut PendingWork,
         image_pad_id: u32,
         mut grammar: Option<&mut GrammarConstraint>,
-    ) -> Result<u32, String> {
+        logprobs_top_k: Option<usize>,
+    ) -> Result<(u32, Option<(f32, Vec<(u32, f32)>)>), String> {
         let mut vl = work
             .vl_prefill
             .take()
             .ok_or_else(|| "vl_forward_remaining: slot has no VL state".to_string())?;
-        let first_step = vl.embeddings.is_empty();
+        // A text continuation of an image conversation has no patches and no
+        // visual tokens: it still needs this per-token M-RoPE path (the
+        // batched `_vmm` kernels do not write M-RoPE rows), but there is
+        // nothing to encode.
+        let first_step =
+            vl.embeddings.is_empty() && (!vl.images.is_empty() || !vl.patches.is_empty());
         if first_step {
             let weights = self
                 .vision_weights
@@ -2165,18 +2635,39 @@ impl ModelRig {
                 .vision_config
                 .as_ref()
                 .ok_or_else(|| "VL request but model has no vision config".to_string())?;
-            let emb = hipfire_arch_qwen35_vl::qwen35_vl::vision_forward(
-                &mut gpu,
-                weights,
-                config,
-                &vl.patches,
-                vl.grid_h,
-                vl.grid_w,
-            )
-            .map_err(|e| format!("vision_forward: {e}"))?;
-            vl.embeddings = emb;
+            if vl.images.is_empty() {
+                let emb = hipfire_arch_qwen35_vl::qwen35_vl::vision_forward(
+                    &mut gpu,
+                    weights,
+                    config,
+                    &vl.patches,
+                    vl.grid_h,
+                    vl.grid_w,
+                )
+                .map_err(|e| format!("vision_forward: {e}"))?;
+                vl.embeddings = emb;
+                vl.patches.clear();
+            } else {
+                // Mixed image grids cannot share one tower launch; encode each
+                // image on its own grid and concatenate in request order. The
+                // prompt's image-pad runs are laid out in the same order.
+                let mut all = Vec::new();
+                for image in &vl.images {
+                    let emb = hipfire_arch_qwen35_vl::qwen35_vl::vision_forward(
+                        &mut gpu,
+                        weights,
+                        config,
+                        &image.patches,
+                        image.grid_h,
+                        image.grid_w,
+                    )
+                    .map_err(|e| format!("vision_forward: {e}"))?;
+                    all.extend_from_slice(&emb);
+                }
+                vl.embeddings = all;
+                vl.images.clear();
+            }
             vl.dim = self.config.dim;
-            vl.patches.clear();
             hipfire_runtime::llama::reset_cpu_sampler_rng(sample_params[slot.0].seed);
         }
 
@@ -2270,7 +2761,9 @@ impl ModelRig {
             },
             min_p: (sp.min_p > 0.0).then_some(sp.min_p),
         };
-        Ok(hipfire_runtime::sampler::sample_cpu(&mut logits, &[], &cfg))
+        let tok = hipfire_runtime::sampler::sample_cpu(&mut logits, &[], &cfg);
+        let logprob = logprobs_top_k.and_then(|k| host_token_logprob(&logits, tok, k));
+        Ok((tok, logprob))
     }
 }
 
@@ -2308,6 +2801,46 @@ impl ModelRig {
         let vl_ext_devs = &mut self.vl_ext_devs;
         let config = &self.config;
         let job = &mut self.vl_tower_jobs[s];
+        if !vl.images.is_empty() {
+            // The arena batched path has one tower job slot per request; a
+            // mixed-grid multi-image request encodes its images sequentially
+            // here and uploads the concatenated matrix in one go. The VMM
+            // route (which forces the sequential VL path) uses
+            // `vl_forward_remaining` instead.
+            let weights = vision_weights
+                .as_ref()
+                .ok_or("VL request but model has no vision encoder")?;
+            let vconfig = vision_config
+                .as_ref()
+                .ok_or("VL request but model has no vision config")?;
+            let mut all = Vec::new();
+            for image in &vl.images {
+                let emb = hipfire_arch_qwen35_vl::qwen35_vl::vision_forward(
+                    gpu,
+                    weights,
+                    vconfig,
+                    &image.patches,
+                    image.grid_h,
+                    image.grid_w,
+                )
+                .map_err(|e| format!("vision_forward: {e}"))?;
+                all.extend_from_slice(&emb);
+            }
+            let dev = gpu
+                .zeros(&[all.len()], DType::F32)
+                .map_err(|e| format!("vl ext alloc: {e}"))?;
+            let bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(all.as_ptr() as *const u8, all.len() * 4) };
+            if let Err(e) = gpu.hip.memcpy_htod(&dev.buf, bytes) {
+                let _ = gpu.free_tensor(dev);
+                return Err(format!("vl ext upload: {e}"));
+            }
+            *vl_ext_devs.get_mut(s).expect("vl_ext_devs slot") = Some(dev);
+            vl.embeddings = all;
+            vl.dim = config.dim;
+            vl.images.clear();
+            return Ok(true);
+        }
         if job.is_none() {
             let weights = vision_weights
                 .as_ref()
@@ -2407,6 +2940,18 @@ impl ModelRig {
 ///
 /// `row_off` is the slot's first row in the step batch; `m` its row count.
 impl ModelRig {
+    /// Apply the slot's current request sampling law to whichever speculative
+    /// state already exists. Called at admission and again by each prefill
+    /// path immediately after it lazily allocates the state.
+    fn apply_spec_sampling(&mut self, slot: SlotId, cfg: SpecRequestConfig) {
+        if let Some(state) = self.mtp_states[slot.0].as_mut() {
+            apply_mtp_sampling(state, cfg);
+        }
+        if let Some(state) = self.dflash_states[slot.0].as_mut() {
+            apply_dflash_sampling(state, cfg);
+        }
+    }
+
     fn mtp_head_prefill_chunk(
         &mut self,
         mut gpu: &mut Gpu,
@@ -2424,7 +2969,7 @@ impl ModelRig {
             return Err("mtp_head_prefill_chunk: batched head scratch missing".to_string());
         };
         if self.mtp_states[slot.0].is_none() {
-            let state = crate::mtp_spec::MtpSpecState::new_for_components(
+            let mut state = crate::mtp_spec::MtpSpecState::new_for_components(
                 &mut gpu,
                 &self.config,
                 &self.dn_states[slot.0],
@@ -2433,6 +2978,8 @@ impl ModelRig {
                 crate::mtp_head::MtpKvMode::Q8,
             )
             .map_err(|e| format!("mtp state alloc: {e}"))?;
+            let cfg = self.spec_sampling[slot.0];
+            apply_mtp_sampling(&mut state, cfg);
             self.mtp_states[slot.0] = Some(state);
         }
         if let Some(cvs) = head.weights.compressed_vocab_size {
@@ -2457,10 +3004,11 @@ impl ModelRig {
             .expect("just ensured it exists");
 
         // The head consumes POST-output-norm trunk hidden (the convention it was
-        // exported with and the one the sequential path feeds it); pbs.x_batch
-        // holds the PRE-norm residual, so norm the chunk's rows into staging.
-        let hidden_rows = self.pbs.x_batch.sub_offset(row_off * dim, m * dim);
+        // exported with and the one the sequential path feeds it). The batched
+        // body leaves the PRE-norm residual in pbs.x_batch, so those rows are
+        // normed into staging here.
         let staged = self.mtp_prefill_hidden.sub_offset(0, m * dim);
+        let hidden_rows = self.pbs.x_batch.sub_offset(row_off * dim, m * dim);
         let norm_outcome = gpu
             .rmsnorm_batched(
                 &hidden_rows,
@@ -2534,7 +3082,7 @@ impl ModelRig {
             .ok_or_else(|| "mtp_draft_step: MTP head not loaded".to_string())?;
 
         if self.mtp_states[slot.0].is_none() {
-            let state = crate::mtp_spec::MtpSpecState::new_for_components(
+            let mut state = crate::mtp_spec::MtpSpecState::new_for_components(
                 &mut gpu,
                 &self.config,
                 &self.dn_states[slot.0],
@@ -2543,6 +3091,8 @@ impl ModelRig {
                 crate::mtp_head::MtpKvMode::Q8,
             )
             .map_err(|e| format!("mtp state alloc: {e}"))?;
+            let cfg = self.spec_sampling[slot.0];
+            apply_mtp_sampling(&mut state, cfg);
             self.mtp_states[slot.0] = Some(state);
         }
         let mut state = self.mtp_states[slot.0]
@@ -2706,6 +3256,12 @@ impl ModelRig {
 
         let prompt_tokens = std::mem::take(&mut work.remaining_prompt);
         let pos = work.next_pos;
+        if gpu.slot_trace() {
+            eprintln!(
+                "[slot-trace] DFlash draft slot={} pos={pos} block={}",
+                slot.0, shared.block_size
+            );
+        }
         let outcome: Result<crate::dflash_slot::DflashSlotDraft, String> = (|| {
             let seed = *prompt_tokens
                 .last()
@@ -2788,6 +3344,13 @@ impl ModelRig {
             )
             .map_err(|e| format!("dflash verify: {e}"))?;
 
+            if gpu.slot_trace() {
+                eprintln!(
+                    "[slot-trace] DFlash accept slot={} pos={pos} committed={}",
+                    slot.0,
+                    committed.len()
+                );
+            }
             let new_pos = pos + committed.len();
             work.next_pos = new_pos;
             pool.set_seq_len(slot, new_pos)
@@ -2817,7 +3380,7 @@ impl ModelRig {
         chunk_pos: usize,
     ) -> Result<(), String> {
         if self.dflash_states[slot.0].is_none() {
-            let st = crate::dflash_slot::new_dflash_slot_state(
+            let mut st = crate::dflash_slot::new_dflash_slot_state(
                 &mut gpu,
                 self.dflash
                     .as_ref()
@@ -2826,6 +3389,8 @@ impl ModelRig {
                 &self.dn_states[slot.0],
             )
             .map_err(|e| format!("dflash state alloc: {e}"))?;
+            let cfg = self.spec_sampling[slot.0];
+            apply_dflash_sampling(&mut st, cfg);
             self.dflash_states[slot.0] = Some(st);
         }
         let st = self.dflash_states[slot.0].as_mut().unwrap();
@@ -3021,6 +3586,298 @@ fn rebuild_batch_excluding_failed(batch: &mut SlotBatch, failed: &[usize]) {
     batch.ext_emb = new_ext_emb;
 }
 
+/// Model-arch label for the retained-PM4 default predicate and log lines.
+fn slots_model_arch(arch_id: u32) -> &'static str {
+    match arch_id {
+        6 => "qwen3_5_moe",
+        _ => "qwen3_5",
+    }
+}
+
+/// Arm the slots `Gpu` the same way the sequential load does.
+///
+/// Without this the multi-slot executor never called
+/// `configure_model_default`, so an explicit `HIPFIRE_REPLAY_BACKEND=pm4`
+/// or an automatic gfx1201 dense MQ4R default left the controller on
+/// HIP. MoE is not an automatic gfx1201 default (`qwen3_5` only); an
+/// A3B load still follows the route-SKU predicate, matching sequential.
+///
+/// **MoE (arch 6) is admitted.** The slots body is the per-slot descriptor
+/// path, not the sequential dense tape, so it needed its own receipt: on
+/// gfx1100 `nex-n2.5-mini.mq4r` (qwen3_5_moe, 40 layers, 256 experts top-8,
+/// q8 paged VMM) a 320-token greedy decode is byte-identical to eager HIP
+/// (`329482bef799`, `prepared=2`, no fallback, no fault) at 125.5 vs 94.4
+/// tok/s. Three fixes got there, each one making the retained body compute
+/// what the eager body computes instead of a near-equivalent: the per-step
+/// upload path and `max_ctx_len` bound are shared, the one-row MQ4V2 MoE
+/// projections take the GEMV rather than zero+GEMM (the
+/// `effect-incomplete capture` refusals were 120 host memsets per step), and
+/// the gfx1100 `ldsstage` residual/gate_up kernels are admitted under
+/// recording (their `replay.rs` kernarg contracts already existed).
+fn configure_slots_redline(
+    gpu: &mut Gpu,
+    arch_id: u32,
+    model_path: &std::path::Path,
+    has_drafter: bool,
+) {
+    let path = model_path.to_string_lossy();
+    let arch = slots_model_arch(arch_id);
+    // The multi-slot retained tape is validated on gfx1100 (the paged pool's
+    // supported arch) and on gfx1201 (the documented MQ4R policy). On any
+    // other arch the slots engine keeps the eager HIP route: gfx1151 never had
+    // a slots tape, and arming one there is unvalidated.
+    let slots_arch_supported = matches!(gpu.arch.as_str(), "gfx1100" | "gfx1201");
+    // Route identity is the same one the single-slot loader derives from the
+    // file (`route_sku::identify_path`), so an MQ4R/MQ4RS slots load gets
+    // the same MQ4R policy; an unresolvable route yields `None`, which is
+    // the "do not auto-arm" direction.
+    // One open yields the SKU and the dense decode weight format (tensor
+    // index + HFQ metadata, never the name), as the daemon derives them.
+    let identity =
+        hipfire_runtime::route_sku::identify_path(std::path::Path::new(path.as_ref()), None).ok();
+    let route_sku = identity
+        .as_ref()
+        .and_then(|identity| identity.route)
+        .map(|route| route.sku);
+    let dense_weights = identity.and_then(|identity| identity.dense_weights);
+    let redline_default = slots_arch_supported
+        && hipfire_runtime::config::retained_redline_default(
+            &gpu.arch,
+            arch,
+            route_sku,
+            dense_weights,
+            1,
+            1,
+            1,
+            // The slot route's speculation keeps the HIP graph: any attached
+            // drafter excludes the retained default, as before `AttachedDraft`.
+            if has_drafter {
+                hipfire_runtime::config::AttachedDraft::Other
+            } else {
+                hipfire_runtime::config::AttachedDraft::None
+            },
+        )
+        && hipfire_config::devices::redline_platform_refusal().is_none();
+    if gpu.replay.configure_model_default(redline_default) && redline_default {
+        eprintln!(
+            "[redline] slots: enabling fail-closed retained default on {} \
+             (model_arch={arch}, drafter={}, transport={})",
+            gpu.arch,
+            if has_drafter { "on" } else { "off" },
+            gpu.replay.transport_name()
+        );
+    }
+}
+
+/// Retained PM4 is a continuation tape. Any live prefill row, including a
+/// one-token prompt tail, stays on eager HIP.
+fn paged_decode_redline_ok(batch: &SlotBatch, prefill_slots: &[bool]) -> bool {
+    let mut live = false;
+    for (slot, &rows) in batch.m_per_slot.iter().enumerate() {
+        if rows == 0 {
+            continue;
+        }
+        live = true;
+        if prefill_slots.get(slot).copied().unwrap_or(false) {
+            return false;
+        }
+    }
+    live
+}
+
+/// Pull isolated prefilling slots out of a mixed batch so each runs as its
+/// own `_vmm_paged` step. `isolate[s]` is true for a slot whose rows must
+/// not share a forward with anyone else.
+fn split_isolated_prefill(batch: &SlotBatch, isolate: &[bool]) -> (Vec<SlotBatch>, SlotBatch) {
+    let n = batch.m_per_slot.len();
+    let mut isolated = Vec::new();
+    let mut rest = SlotBatch {
+        m_per_slot: vec![0; n],
+        ..SlotBatch::default()
+    };
+    let has_pos3 = !batch.pos3.is_empty();
+    let has_ext = !batch.ext_emb.is_empty();
+    let mut off = 0usize;
+    for s in 0..n {
+        let m = batch.m_per_slot.get(s).copied().unwrap_or(0);
+        if m == 0 {
+            continue;
+        }
+        let rows = off..off + m;
+        off += m;
+        if isolate.get(s).copied().unwrap_or(false) {
+            let mut one = SlotBatch {
+                m_per_slot: vec![0; n],
+                ..SlotBatch::default()
+            };
+            one.m_per_slot[s] = m;
+            one.tokens.extend_from_slice(&batch.tokens[rows.clone()]);
+            one.positions
+                .extend_from_slice(&batch.positions[rows.clone()]);
+            one.row_slot
+                .extend_from_slice(&batch.row_slot[rows.clone()]);
+            if has_pos3 {
+                one.pos3.extend_from_slice(&batch.pos3[rows.clone()]);
+            }
+            if has_ext {
+                one.ext_emb.extend_from_slice(&batch.ext_emb[rows.clone()]);
+            }
+            isolated.push(one);
+        } else {
+            rest.m_per_slot[s] = m;
+            rest.tokens.extend_from_slice(&batch.tokens[rows.clone()]);
+            rest.positions
+                .extend_from_slice(&batch.positions[rows.clone()]);
+            rest.row_slot
+                .extend_from_slice(&batch.row_slot[rows.clone()]);
+            if has_pos3 {
+                rest.pos3.extend_from_slice(&batch.pos3[rows.clone()]);
+            }
+            if has_ext {
+                rest.ext_emb.extend_from_slice(&batch.ext_emb[rows.clone()]);
+            }
+        }
+    }
+    (isolated, rest)
+}
+
+/// Pack per-slot prefill batches back into one step, preserving slot order.
+/// `split_isolated_prefill` emits one batch per slot; the MoE prefill forward
+/// runs that pack as a single launch.
+fn merge_isolated_prefills(parts: &[SlotBatch]) -> SlotBatch {
+    let Some(first) = parts.first() else {
+        return SlotBatch::default();
+    };
+    let n = first.m_per_slot.len();
+    let mut out = SlotBatch {
+        m_per_slot: vec![0; n],
+        ..SlotBatch::default()
+    };
+    for part in parts {
+        for (s, &m) in part.m_per_slot.iter().enumerate() {
+            if m > 0 {
+                out.m_per_slot[s] = m;
+            }
+        }
+        out.tokens.extend_from_slice(&part.tokens);
+        out.positions.extend_from_slice(&part.positions);
+        out.row_slot.extend_from_slice(&part.row_slot);
+        if !part.pos3.is_empty() {
+            out.pos3.extend_from_slice(&part.pos3);
+        }
+        if !part.ext_emb.is_empty() {
+            out.ext_emb.extend_from_slice(&part.ext_emb);
+        }
+    }
+    out
+}
+
+/// The engine's view of the shared paged pool's physical backend. The
+/// resolver itself lives in `hipfire_config` so the CLI's startup gate and
+/// the daemon's KV diagnostic cannot drift from the engine.
+pub fn select_paged_vmm_backend(
+    env_backend: Option<&str>,
+    configured: &str,
+) -> Result<bool, String> {
+    hipfire_config::select_paged_vmm_backend(env_backend, configured)
+}
+
+/// Resolved multi-slot KV storage.
+///
+/// `paged_pages` is the shared pool (`Some(0)` auto-sizes from free VRAM).
+/// `None` is the fixed per-slot slab. `paged_vmm` maps that pool with VMM
+/// granules instead of a preallocated arena.
+#[derive(Debug)]
+struct SlotKvStorage {
+    paged_pages: Option<usize>,
+    paged_vmm: bool,
+}
+
+/// One VMM cache on this engine: the shared page pool.
+///
+/// `kv_backend=vmm` and `serve.multi_slot_paged_backend=vmm` name that pool.
+/// They do not select two caches. `kv_backend=vmm` alone is refused; it must
+/// come with `serve.multi_slot_paged_backend=vmm`. An explicit arena spelling
+/// next to `kv_backend=vmm` is the same pool; the caller logs that once.
+fn resolve_slot_kv_storage(
+    kv_backend_vmm: bool,
+    paged_backend_vmm: bool,
+    pool_requested: bool,
+    explicit_pages: Option<usize>,
+    sequential_vl: bool,
+    pool_forced_off: bool,
+) -> Result<SlotKvStorage, String> {
+    if kv_backend_vmm || paged_backend_vmm {
+        if pool_forced_off {
+            return Err("the multi-slot VMM cache is the shared page pool; \
+                 HIPFIRE_SLOTS_PAGED=0 turns that pool off"
+                .to_string());
+        }
+        if sequential_vl {
+            return Err("the multi-slot VMM cache is the shared page pool; \
+                 HIPFIRE_VL_SEQUENTIAL=1 needs contiguous slots and cannot use it"
+                .to_string());
+        }
+        if kv_backend_vmm && !paged_backend_vmm {
+            // `memory.kv_backend=vmm` used to be silently promoted to the
+            // shared experimental pool here. Refuse instead (the daemon's
+            // admission does the same): the request did not ask for this cache.
+            return Err(
+                "kv_backend=vmm on the multi-slot engine is the shared VMM page pool; \
+                 request it with serve.multi_slot_paged + \
+                 serve.multi_slot_paged_backend=vmm"
+                    .to_string(),
+            );
+        }
+        return Ok(SlotKvStorage {
+            paged_pages: Some(explicit_pages.unwrap_or(0)),
+            paged_vmm: true,
+        });
+    }
+    if pool_requested {
+        if sequential_vl {
+            eprintln!(
+                "  [hipfire] paged KV disabled: HIPFIRE_VL_SEQUENTIAL=1 \
+                 requires contiguous KV slots"
+            );
+            return Ok(SlotKvStorage {
+                paged_pages: None,
+                paged_vmm: false,
+            });
+        }
+        return Ok(SlotKvStorage {
+            paged_pages: Some(explicit_pages.unwrap_or(0)),
+            paged_vmm: false,
+        });
+    }
+    Ok(SlotKvStorage {
+        paged_pages: None,
+        paged_vmm: false,
+    })
+}
+
+fn cow_offset(phys: u32, page_bytes: usize, layout: Option<VmmPageLayout>) -> Option<usize> {
+    match layout {
+        Some(layout) => {
+            let p = layout.pages_per_granule as usize;
+            if p == 0 || page_bytes != layout.page_bytes {
+                // The device offset is `within * page_tokens * per_pos_bytes`,
+                // which is `layout.page_bytes`. A mismatched K or V page
+                // would copy onto the wrong granule slot.
+                return None;
+            }
+            let base = (phys as usize / p).checked_mul(layout.granule_bytes)?;
+            let within = (phys as usize % p).checked_mul(layout.page_bytes)?;
+            base.checked_add(within)
+        }
+        None => (phys as usize).checked_mul(page_bytes),
+    }
+}
+
+fn cow_copy_fits(buf_size: usize, offset: usize, len: usize) -> bool {
+    len == 0 || offset.checked_add(len).is_some_and(|end| end <= buf_size)
+}
+
 /// Execute the raw device-to-device copies of a [`CowPlan`] (spec §4.3):
 /// for every copy, `valid_prefix_tokens` positions' worth of K and V bytes
 /// are copied from the sealed source page to the reserved private
@@ -3042,17 +3899,39 @@ fn execute_cow_copies(rig: &Rig, plan: &rdna_compute::page_pool::CowPlan) -> boo
     };
     let k_page = pp.k_page_bytes();
     let v_page = pp.v_page_bytes();
+    let layout = rig.model.paged_vmm.as_ref().map(|m| m.page_layout());
     for copy in plan.copies() {
         for (layer, k_arena) in rig.model.k_arenas.iter().enumerate() {
             let Some(v_arena) = rig.model.v_arenas.get(layer) else {
                 return false;
             };
             if copy.k_copy_bytes > 0 {
+                let (Some(dst_off), Some(src_off)) = (
+                    cow_offset(copy.dst_phys, k_page, layout),
+                    cow_offset(copy.src_phys, k_page, layout),
+                ) else {
+                    eprintln!(
+                        "[cow] K offset refused (layer {layer}): page {k_page} B \
+                         does not match the VMM layout"
+                    );
+                    return false;
+                };
+                if !cow_copy_fits(k_arena.buf.size(), dst_off, copy.k_copy_bytes)
+                    || !cow_copy_fits(k_arena.buf.size(), src_off, copy.k_copy_bytes)
+                {
+                    eprintln!(
+                        "[cow] K copy out of mapped prefix (layer {layer}): \
+                         src {src_off} dst {dst_off} len {} prefix {}",
+                        copy.k_copy_bytes,
+                        k_arena.buf.size()
+                    );
+                    return false;
+                }
                 let res = rig.gpu.hip.memcpy_dtod_at(
                     &k_arena.buf,
-                    copy.dst_phys as usize * k_page,
+                    dst_off,
                     &k_arena.buf,
-                    copy.src_phys as usize * k_page,
+                    src_off,
                     copy.k_copy_bytes,
                 );
                 if let Err(e) = res {
@@ -3061,11 +3940,32 @@ fn execute_cow_copies(rig: &Rig, plan: &rdna_compute::page_pool::CowPlan) -> boo
                 }
             }
             if copy.v_copy_bytes > 0 {
+                let (Some(dst_off), Some(src_off)) = (
+                    cow_offset(copy.dst_phys, v_page, layout),
+                    cow_offset(copy.src_phys, v_page, layout),
+                ) else {
+                    eprintln!(
+                        "[cow] V offset refused (layer {layer}): page {v_page} B \
+                         does not match the VMM layout"
+                    );
+                    return false;
+                };
+                if !cow_copy_fits(v_arena.buf.size(), dst_off, copy.v_copy_bytes)
+                    || !cow_copy_fits(v_arena.buf.size(), src_off, copy.v_copy_bytes)
+                {
+                    eprintln!(
+                        "[cow] V copy out of mapped prefix (layer {layer}): \
+                         src {src_off} dst {dst_off} len {} prefix {}",
+                        copy.v_copy_bytes,
+                        v_arena.buf.size()
+                    );
+                    return false;
+                }
                 let res = rig.gpu.hip.memcpy_dtod_at(
                     &v_arena.buf,
-                    copy.dst_phys as usize * v_page,
+                    dst_off,
                     &v_arena.buf,
-                    copy.src_phys as usize * v_page,
+                    src_off,
                     copy.v_copy_bytes,
                 );
                 if let Err(e) = res {
@@ -3136,13 +4036,84 @@ fn effective_repeat_window(
     }
 }
 
-/// True when the request asks for real sampling. Sampled requests decode AR
-/// for the same reason penalized ones do: the verify accept is a bare greedy
-/// argmax and cannot reproduce a sampled pick — running MTP anyway would emit
-/// a greedy/spec hybrid instead of the requested distribution. The daemon
-/// defaults temperature to 0.0 (greedy), so MTP stays on for default requests.
-fn request_sampled(req: &SubmitRequest) -> bool {
-    req.temperature > 0.0
+fn apply_mtp_sampling(state: &mut crate::mtp_spec::MtpSpecState, cfg: SpecRequestConfig) {
+    let top_p = if cfg.top_p > 0.0 {
+        cfg.top_p.min(1.0)
+    } else {
+        1.0
+    };
+    state.set_sampling(
+        crate::mtp_spec::MtpSamplingConfig {
+            temp: cfg.temp,
+            top_k: cfg.ar_candidate_cap(),
+            top_p,
+            min_p: cfg.min_p,
+            repeat_penalty: cfg.repeat_penalty,
+            repeat_window: 0,
+            presence_penalty: cfg.presence_penalty,
+            frequency_penalty: cfg.frequency_penalty,
+        },
+        cfg.rng_seed,
+    );
+    state.penalty = hipfire_runtime::spec_sampling::PenaltyHistory::new(0);
+}
+
+fn apply_dflash_sampling(state: &mut crate::dflash_slot::DflashSlotState, cfg: SpecRequestConfig) {
+    let top_p = if cfg.top_p > 0.0 {
+        cfg.top_p.min(1.0)
+    } else {
+        1.0
+    };
+    state.configure_sampling(
+        crate::speculative::DflashSampleCfg {
+            temp: cfg.temp,
+            top_p,
+            top_k: cfg.ar_candidate_cap(),
+            cactus_delta: 0.0,
+        },
+        cfg.rng_seed,
+    );
+}
+
+/// Build the generic speculative-sampling contract from a slot request.
+/// Both slot drafters consume the same fields; each converts them to its own
+/// law (`MtpSamplingConfig` or `DflashSampleCfg`). `top_k` is kept as sent so
+/// [`SpecRequestConfig::ar_candidate_cap`] reproduces the AR sampler's
+/// absent-vs-zero pool distinction.
+fn spec_request_config(req: &SubmitRequest) -> SpecRequestConfig {
+    SpecRequestConfig {
+        temp: req.temperature,
+        top_p: req.top_p,
+        top_k: Some(req.top_k.max(0) as u32),
+        min_p: req.min_p.clamp(0.0, 1.0),
+        cactus_delta: 0.0,
+        rng_seed: request_rng_state(req.seed as u64),
+        allow_ngram_modifier: false,
+        repeat_penalty: req.repeat_penalty,
+        repeat_window: req.repeat_window,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        // Slot requests with a user stop sequence or a logprobs request are
+        // forced off the speculative route before this config is installed;
+        // neither needs target logit rows or terminal-prefix repair.
+        stop_sequences: false,
+        logprobs: false,
+        // Beta's `SpecRequestConfig::penalty_generated_only` is Raon's AR
+        // producer only (arch 19); the multi-slot engine serves the Qwen
+        // family, whose speculators penalize `prompt ‖ generated` like AR.
+        penalty_generated_only: false,
+    }
+}
+
+/// Install a request's sampling law on the slot's speculative state. The
+/// state may not exist yet (prefill allocates it lazily); the prefill paths
+/// call [`apply_spec_sampling`] again after allocation. Applying here for an
+/// existing state is what makes a continuation change sampling without
+/// restarting the process.
+fn install_spec_sampling(rig: &mut Rig, slot: SlotId, req: &SubmitRequest) {
+    rig.model.spec_sampling[slot.0] = spec_request_config(req);
+    let cfg = rig.model.spec_sampling[slot.0];
+    rig.model.apply_spec_sampling(slot, cfg);
 }
 
 /// Install a request's sampling parameters (including token penalties and
@@ -3181,6 +4152,337 @@ fn inject_publish_fault() -> bool {
         }
     }
     ARMED.swap(false, Ordering::Relaxed)
+}
+
+/// Rebuild the prefix index's live-session protection set.
+///
+/// A session's `prefix_boundary` is the last page-aligned boundary it
+/// published into the cross-session radix. Walking those prefixes gives the
+/// exact pages and checkpoints still present, so an edited, partially
+/// evicted or already-swept session contributes only what exists. Called
+/// before every reclaim and before a publish (the index's own ceiling
+/// eviction consults the same set).
+fn refresh_prefix_soft_protection(rig: &mut Rig) {
+    if rig.prefix_index.is_none() {
+        return;
+    }
+    let Some(domain) = rig.cache_domain.as_ref() else {
+        return;
+    };
+    let Some(pool) = rig.pool.page_pool() else {
+        return;
+    };
+    let prefixes: Vec<&[u32]> = rig
+        .sessions
+        .iter()
+        .filter(|(_, s)| !s.has_image && s.prefix_boundary > 0)
+        .map(|(_, s)| &s.tokens[..s.prefix_boundary.min(s.tokens.len())])
+        .collect();
+    let ckpt_pool = rig.model.checkpoint_pool.as_ref();
+    let (pages, checkpoints) = rig
+        .prefix_index
+        .as_ref()
+        .expect("checked above")
+        .protection_for_live(domain, &prefixes, pool, |id| {
+            ckpt_pool.is_none_or(|cp| cp.contains_id(id))
+        });
+    rig.prefix_index
+        .as_mut()
+        .expect("checked above")
+        .set_soft_protection(pages, checkpoints);
+}
+
+/// Capture a checkpoint for `slot` at `boundary`, refreshing soft protection
+/// lazily when `checkpoint_pool` may need to evict and honoring soft-protected
+/// live-session checkpoint ids.
+fn capture_slot_checkpoint(
+    rig: &mut Rig,
+    slot: usize,
+    boundary: u64,
+    tokens: &[u32],
+    log_prefix: &str,
+) -> Option<CheckpointId> {
+    if rig.model.checkpoint_pool.is_none() || rig.cache_domain.is_none() {
+        return None;
+    }
+    let bytes = crate::speculative::DeltaNetSnapshot::bytes_for(&rig.model.dn_states[slot]);
+    let needs_ckpt_refresh = rig.model.checkpoint_pool.as_ref().is_some_and(|cp| {
+        if cp.is_empty() {
+            return false;
+        }
+        if cp.total_bytes().saturating_add(bytes) > cp.max_bytes() {
+            return true;
+        }
+        let free = rig
+            .gpu
+            .device_mem_info()
+            .map(|(free, _)| free as u64)
+            .unwrap_or(0);
+        free < bytes.saturating_add(CHECKPOINT_MAP_RESERVE_BYTES)
+    });
+    if needs_ckpt_refresh {
+        refresh_prefix_soft_protection(rig);
+    }
+    let domain = rig.cache_domain.as_ref().unwrap();
+    let ckpt_pool = rig.model.checkpoint_pool.as_mut().unwrap();
+    let soft = rig
+        .prefix_index
+        .as_ref()
+        .map(|idx| idx.soft_checkpoints())
+        .unwrap_or(&NO_SOFT_CHECKPOINTS);
+    match capture_checkpoint_excluding(
+        &mut rig.gpu,
+        ckpt_pool,
+        domain,
+        boundary,
+        tokens,
+        &rig.model.dn_states[slot],
+        soft,
+    ) {
+        Ok(id) if id.is_some() => Some(id),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("[prefix-cache] {log_prefix}capture_checkpoint failed: {e}");
+            None
+        }
+    }
+}
+
+/// Refresh soft checkpoint protection only when a VMM granule map is pending
+/// and both the checkpoint pool and prefix index are active. Zero cost on the
+/// common path (`pending_map_bytes == 0`).
+fn refresh_soft_if_vmm_pending(rig: &mut Rig) {
+    let need = match (rig.model.paged_vmm.as_ref(), rig.pool.page_pool()) {
+        (Some(mapper), Some(pp)) => mapper.pending_map_bytes(&pp.page_states()),
+        _ => 0,
+    };
+    if need > 0 && rig.model.checkpoint_pool.is_some() && rig.prefix_index.is_some() {
+        refresh_prefix_soft_protection(rig);
+    }
+}
+
+/// Sync the paged VMM mapper with fresh soft-checkpoint protection when a map
+/// is pending.
+fn sync_paged_vmm(rig: &mut Rig) -> rdna_compute::HipResult<()> {
+    refresh_soft_if_vmm_pending(rig);
+    let soft = rig
+        .prefix_index
+        .as_ref()
+        .map(|idx| idx.soft_checkpoints())
+        .unwrap_or(&NO_SOFT_CHECKPOINTS);
+    rig.model.sync_paged_vmm(&mut rig.gpu, &rig.pool, soft)
+}
+
+/// Drop every parked session's KV pages without destroying the session.
+///
+/// A finished request leaves its session resident so a continuation can
+/// reuse the slot. Nothing is in flight here, so those pages are only
+/// holding VMM granules. Parking the session `Cold` returns its slot and
+/// admission grant to the pool while keeping its tokens, conversation
+/// identity and session id: the next turn names that id, whether it is a
+/// user turn or a tool result. Closing the entry would strand a row per
+/// user turn and, for tool results, make the daemon reap its pending-tool
+/// record and answer with `unknown or stale tool_call_id`. A `Cold` reentry
+/// re-prefills the full prompt into that same id (never wrong, and the KV is
+/// coming back anyway). The prefix-cache reclaim that follows drops any
+/// cache refs, so
+/// the next request reuses the committed granules in place instead of
+/// mapping new ones. A used VA keeps its physical binding until teardown
+/// ([`VmmPageMapper::sync`]), so nothing is unmapped.
+///
+/// Only currently `Resident` sessions (`slot.is_some()`) are transitioned:
+/// `Cold` sessions already hold no GPU state and must not be recounted on
+/// subsequent idle passes, and `Swapped` sessions hold only host/disk
+/// snapshots (zero GPU pages) whose swap entries and `parked_streams` must
+/// remain intact.
+///
+/// These ids are deliberately NOT reported through `closed_sessions`: the
+/// session still exists and stays addressable. Only the TTL/cap sweep
+/// ([`sweep_sessions`]) closes parked entries, and that is the point where a
+/// pending tool turn becomes stale.
+fn release_idle_sessions_in(
+    sessions: &mut SessionTable,
+    pool: &mut SlotPool,
+    adm: &mut AdmissionController,
+    swap: &mut SwapManager,
+    fair_queue: &mut FairQueue,
+    parked_streams: &mut std::collections::HashMap<u64, crate::qwen35::weights::GdnStreamImage>,
+    n_slots: usize,
+) -> usize {
+    let ids: Vec<u64> = sessions
+        .iter()
+        .filter(|(_, s)| s.slot.is_some())
+        .map(|(id, _)| id)
+        .collect();
+    for &id in &ids {
+        sessions.mark_cold(pool, adm, SessionId(id));
+        swap.forget(id);
+        let _ = fair_queue.remove(id);
+        parked_streams.remove(&id);
+    }
+    // A session that lost its slot without `pool.release` would leave the
+    // block table, and one live page pins the whole VMM granule.
+    let mut released_orphan = false;
+    for s in 0..n_slots {
+        if pool.block_table(SlotId(s)).is_some() {
+            pool.release(SlotId(s));
+            released_orphan = true;
+        }
+    }
+    if !ids.is_empty() || released_orphan {
+        if let Some(pp) = pool.page_pool_mut() {
+            pp.drain_completed();
+        }
+    }
+    ids.len()
+}
+
+fn release_idle_sessions(rig: &mut Rig) -> usize {
+    release_idle_sessions_in(
+        &mut rig.sessions,
+        &mut rig.pool,
+        &mut rig.adm,
+        &mut rig.swap,
+        &mut rig.fair_queue,
+        &mut rig.parked_streams,
+        rig.n_slots,
+    )
+}
+
+/// Park one LRU idle resident session `Cold` to return its KV pages now.
+///
+/// Step-time page pressure (a failed `set_seq_len` or granule map) arrives
+/// after admission, when the grace window may still be holding finished
+/// sessions resident. This is the single-session form of
+/// [`release_idle_sessions`]: the same release operations, no
+/// `closed_sessions` report, so the session id stays addressable for a
+/// pending tool turn. Returns false when no victim is left.
+fn park_idle_session_cold(rig: &mut Rig, exclude: &[SessionId]) -> bool {
+    let Some(victim) = rig.sessions.lru_idle_victim(exclude) else {
+        return false;
+    };
+    rig.sessions.mark_cold(&mut rig.pool, &mut rig.adm, victim);
+    rig.swap.forget(victim.0);
+    let _ = rig.fair_queue.remove(victim.0);
+    // A page held only by the retired block table stays non-Free until its
+    // in-flight refs drain; without this the retry can see no new pages.
+    if let Some(pp) = rig.pool.page_pool_mut() {
+        pp.drain_completed();
+    }
+    true
+}
+
+/// Drop unpinned, unreferenced prefix-cache pages and DeltaNet snapshots.
+///
+/// Finished requests publish KV pages and a recurrent-state snapshot so a
+/// later turn can resume. Those snapshots are `hipMalloc`s beside the VMM
+/// page pool, and the configured ceiling is larger than the free memory on
+/// a 24 GB card, so leaving them resident fills the device and the next
+/// granule map fails. Cache refs are what keep the pages non-Free; evicting
+/// unreferenced leaves makes them Free, so the pool reuses those granules'
+/// committed pages in place instead of mapping more
+/// ([`VmmPageMapper::sync`] never unmaps a used VA). Live slots hold table
+/// refs, so their pages stay.
+///
+/// Live sessions' published prefixes are soft-protected: this idle pass
+/// skips them (and their checkpoints) so a parked tool turn or continuation
+/// can still hit. They become ordinary eviction candidates when the session
+/// closes or ages out, and real pressure may still reclaim them.
+///
+/// Returns `(kv pages returned to the free list, checkpoint bytes freed)`.
+fn release_unpinned_device_cache(rig: &mut Rig) -> (usize, u64) {
+    refresh_prefix_soft_protection(rig);
+    let pages = if let (Some(idx), Some(pp)) = (rig.prefix_index.as_mut(), rig.pool.page_pool_mut())
+    {
+        let before = pp.free_pages();
+        idx.evict_unprotected_leaves(pp, usize::MAX);
+        pp.drain_completed();
+        pp.free_pages().saturating_sub(before)
+    } else {
+        0
+    };
+    let protected = rig
+        .prefix_index
+        .as_ref()
+        .map(|idx| idx.soft_checkpoints().clone())
+        .unwrap_or_default();
+    let blobs = rig
+        .model
+        .checkpoint_pool
+        .as_mut()
+        .map(|pool| {
+            let mut out = Vec::new();
+            while let Some((_, blob)) = pool.pop_lru_excluding(&protected) {
+                out.push(blob);
+            }
+            out
+        })
+        .unwrap_or_default();
+    let mut ckpt_bytes = 0u64;
+    for blob in blobs {
+        ckpt_bytes += blob.bytes_len();
+        blob.free_gpu(&mut rig.gpu);
+    }
+    (pages, ckpt_bytes)
+}
+
+/// True when the pending VMM granule map fits within the mapper's configured
+/// byte budget and could benefit from draining checkpoints on retry.
+fn vmm_pending_map_within_budget(rig: &Rig) -> bool {
+    let (Some(mapper), Some(pp)) = (rig.model.paged_vmm.as_ref(), rig.pool.page_pool()) else {
+        return false;
+    };
+    let need = mapper.pending_map_bytes(&pp.page_states()) as u64;
+    should_drain_checkpoints_for_vmm_map(
+        need,
+        mapper.mapped_bytes() as u64,
+        mapper.budget_bytes() as u64,
+    )
+}
+
+/// Emergency device-cache reclaim when a VMM granule map has been refused.
+///
+/// Reclaims unreferenced (`evict_unprotected_leaves`) radix leaves only:
+/// soft-protected KV pages sit in already-mapped granules whose VA stays
+/// bound until teardown, so freeing them returns no device memory to
+/// `hipMemCreate`. When `drain_checkpoints` is `true` (the pending map fits
+/// within `mapper.budget_bytes()`), drains all unpinned checkpoints
+/// (unprotected first, then soft-protected; hard pins survive) and drains the
+/// GPU tensor pool so freed bytes are immediately visible to HIP.
+fn release_device_cache_under_pressure(rig: &mut Rig, drain_checkpoints: bool) -> (usize, u64) {
+    refresh_prefix_soft_protection(rig);
+    let pages = if let (Some(idx), Some(pp)) = (rig.prefix_index.as_mut(), rig.pool.page_pool_mut())
+    {
+        let before = pp.free_pages();
+        idx.evict_unprotected_leaves(pp, usize::MAX);
+        pp.drain_completed();
+        pp.free_pages().saturating_sub(before)
+    } else {
+        0
+    };
+    let ckpt_bytes = if drain_checkpoints {
+        let protected = rig
+            .prefix_index
+            .as_ref()
+            .map(|idx| idx.soft_checkpoints().clone())
+            .unwrap_or_default();
+        let blobs = rig
+            .model
+            .checkpoint_pool
+            .as_mut()
+            .map(|pool| crate::checkpoint::drain_checkpoints_under_pressure(pool, &protected))
+            .unwrap_or_default();
+        let mut freed = 0u64;
+        for blob in blobs {
+            freed += blob.bytes_len();
+            blob.free_gpu(&mut rig.gpu);
+        }
+        rig.gpu.drain_pool();
+        freed
+    } else {
+        0
+    };
+    (pages, ckpt_bytes)
 }
 
 /// Publish generated-prefix pages at the client-commit boundary (Done event
@@ -3276,36 +4578,30 @@ fn publish_generated_prefix(
     if tokens.len() != new_boundary {
         return;
     }
-    let domain = rig.cache_domain.as_ref().unwrap();
-    let idx = rig.prefix_index.as_mut().unwrap();
-    let pp = rig.pool.page_pool_mut().unwrap();
+    let page_bytes = rig
+        .pool
+        .page_pool()
+        .map(|p| p.k_page_bytes() + p.v_page_bytes())
+        .unwrap_or(0);
+    if rig
+        .prefix_index
+        .as_ref()
+        .is_some_and(|idx| idx.needs_reclaim_before(n_new_pages, page_bytes))
+    {
+        refresh_prefix_soft_protection(rig);
+    }
     // Capture a checkpoint only when the published boundary is exactly the
     // recurrent-state boundary (spec §4.5). A ceiling-refused capture
     // (CheckpointId::NONE) publishes pages without a checkpoint — the
     // boundary stays honestly unresumable.
     let checkpoint = if new_boundary == state_boundary {
-        if let Some(ckpt_pool) = rig.model.checkpoint_pool.as_mut() {
-            match capture_checkpoint(
-                &mut rig.gpu,
-                ckpt_pool,
-                domain,
-                new_boundary as u64,
-                &tokens,
-                &rig.model.dn_states[s],
-            ) {
-                Ok(id) if id.is_some() => Some(id),
-                Ok(_) => None,
-                Err(e) => {
-                    eprintln!("[prefix-cache] generated-prefix capture_checkpoint failed: {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        }
+        capture_slot_checkpoint(rig, s, new_boundary as u64, &tokens, "generated-prefix ")
     } else {
         None
     };
+    let domain = rig.cache_domain.as_ref().unwrap();
+    let idx = rig.prefix_index.as_mut().unwrap();
+    let pp = rig.pool.page_pool_mut().unwrap();
     if let Err(e) = idx.publish_sealed_pages(domain, &tokens, &handles, checkpoint, pp) {
         eprintln!("[prefix-cache] generated-prefix publish_sealed_pages failed: {e:?}");
         // No cache refs to roll back — the index owns them and releases on
@@ -3316,13 +4612,42 @@ fn publish_generated_prefix(
         }
         if let Some(sess) = rig.sessions.get_mut(session) {
             sess.published_boundary = new_boundary;
+            sess.prefix_boundary = sess.prefix_boundary.max(new_boundary);
         }
+        refresh_prefix_soft_protection(rig);
         if rig.gpu.slot_trace() {
             eprintln!(
                 "[slot-trace] generated-prefix published {n_new_pages} pages at boundary {new_boundary}"
             );
         }
     }
+}
+
+/// Log-probability of `tok` plus the top-`k` candidates from a host logits
+/// slice. `None` when the token or the row is non-finite.
+fn host_token_logprob(logits: &[f32], tok: u32, k: usize) -> Option<(f32, Vec<(u32, f32)>)> {
+    let lp = saddle_core::logprobs::logprob_of(logits, tok)?;
+    let top = saddle_core::logprobs::top_k_logprobs(logits, k)
+        .into_iter()
+        .map(|t| (t.token_id, t.logprob))
+        .collect();
+    Some((lp, top))
+}
+
+/// Download one slot's sampled logits row and compute its logprob fields.
+/// Opt-in: only logprobs requests call this, and the request is forced to AR
+/// so the row sampled for `tok` is the one that produced it.
+fn slot_token_logprob(
+    gpu: &mut Gpu,
+    logits_out: &GpuTensor,
+    slot: usize,
+    vocab: usize,
+    tok: u32,
+    k: usize,
+) -> Option<(f32, Vec<(u32, f32)>)> {
+    let row = logits_out.sub_offset(slot * vocab, vocab);
+    let logits = gpu.download_f32(&row).ok()?;
+    host_token_logprob(&logits, tok, k)
 }
 
 fn commit_sampled_token(
@@ -3332,6 +4657,7 @@ fn commit_sampled_token(
     stats: &Mutex<EngineStats>,
     s: usize,
     tok: u32,
+    logprob: Option<(f32, Vec<(u32, f32)>)>,
 ) {
     let Some(f) = slots[s].as_mut() else { return };
     let session = f.session;
@@ -3352,7 +4678,15 @@ fn commit_sampled_token(
     let gone = if hit_eos {
         false
     } else {
-        send_event(&f.reply, Event::Token { id: tok }).is_err()
+        send_event(
+            &f.reply,
+            Event::Token {
+                id: tok,
+                logprob: logprob.as_ref().map(|(lp, _)| *lp),
+                top_logprobs: logprob.map(|(_, top)| top),
+            },
+        )
+        .is_err()
     };
     f.produced += 1;
     let hit_max = f.produced >= f.max_tokens;
@@ -3508,6 +4842,9 @@ struct InFlight {
     /// (spec §4.4 C4). Empty when prefix_cache is off or the lookup missed.
     /// Released by [`release_pin_ticket`] on every terminal path.
     pin_ticket: PinTicket,
+    /// OpenAI `top_logprobs` count for this request; `None` = no logprobs.
+    /// Such requests run AR so each committed token has its own sampling row.
+    logprobs_top_k: Option<usize>,
 }
 
 /// Per-request grammar constraint state (spec §7 G1/G2).
@@ -3810,6 +5147,99 @@ impl GrammarConstraint {
     }
 }
 
+/// How long the idle engine may block, and whether the paged reclaim is due.
+///
+/// The grace deadline and the TTL sweep share one `recv_timeout` so a command
+/// arriving mid-grace is handled at once: that is the tool-result turn whose
+/// KV is still resident. `None` means block without a deadline — used once
+/// the reclaim is done and no TTL sweep is configured, so an idle engine
+/// never wakes just to re-run work it already did. The 1 ms floor keeps a
+/// just-expired deadline from spinning when a wake finds no command.
+fn idle_wait(
+    now: std::time::Instant,
+    idle_since: std::time::Instant,
+    grace: std::time::Duration,
+    ttl_wake: Option<std::time::Duration>,
+) -> (Option<std::time::Duration>, bool) {
+    const MIN_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
+    let remaining = grace.saturating_sub(now.saturating_duration_since(idle_since));
+    let due = remaining.is_zero();
+    let wait = match (ttl_wake, due) {
+        (Some(ttl), true) => Some(ttl.max(MIN_WAIT)),
+        (Some(ttl), false) => Some(ttl.min(remaining).max(MIN_WAIT)),
+        (None, true) => None,
+        (None, false) => Some(remaining.max(MIN_WAIT)),
+    };
+    (wait, due)
+}
+
+/// Clear `idle_reclaimed` after a TTL/cap sweep closed at least one parked
+/// session on a paged pool so the next idle iteration immediately reclaims
+/// the newly unprotected KV pages and checkpoints (since `idle_since` is
+/// untouched, `reclaim_due` stays true).
+fn reset_idle_reclaim_on_sweep(swept: usize, is_paged: bool, idle_reclaimed: &mut bool) {
+    if swept > 0 && is_paged && *idle_reclaimed {
+        *idle_reclaimed = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleCommandKind {
+    Submit,
+    CancelWaiting,
+    Close { session_exists: bool },
+    Reset,
+}
+
+fn note_idle_command_kind(
+    kind: IdleCommandKind,
+    is_paged: bool,
+    prefix_cache: bool,
+    idle_since: &mut Option<std::time::Instant>,
+    idle_reclaimed: &mut bool,
+) {
+    match kind {
+        IdleCommandKind::Submit => {
+            *idle_since = None;
+            *idle_reclaimed = false;
+        }
+        IdleCommandKind::CancelWaiting | IdleCommandKind::Reset => {}
+        IdleCommandKind::Close { session_exists } => {
+            if session_exists && is_paged && prefix_cache && *idle_reclaimed {
+                *idle_reclaimed = false;
+            }
+        }
+    }
+}
+
+/// Update idle grace/reclaim state before handling a command that arrived
+/// while the engine was idle. Only `Submit` resets the grace timer; closing an
+/// existing session on a paged prefix-cached rig re-arms idle reclaim so its
+/// newly unprotected pages/checkpoints can be freed without resetting
+/// `idle_since`.
+fn note_idle_command(
+    rig: &Rig,
+    cmd: &EngineCommand,
+    idle_since: &mut Option<std::time::Instant>,
+    idle_reclaimed: &mut bool,
+) {
+    let kind = match cmd {
+        EngineCommand::Submit(_) => IdleCommandKind::Submit,
+        EngineCommand::CancelWaiting { .. } => IdleCommandKind::CancelWaiting,
+        EngineCommand::Close { session, .. } => IdleCommandKind::Close {
+            session_exists: rig.sessions.get(SessionId(*session)).is_some(),
+        },
+        EngineCommand::Reset { .. } => IdleCommandKind::Reset,
+    };
+    note_idle_command_kind(
+        kind,
+        rig.pool.is_paged(),
+        rig.prefix_cache,
+        idle_since,
+        idle_reclaimed,
+    );
+}
+
 fn run_loop(
     mut rig: Rig,
     rx: Receiver<EngineCommand>,
@@ -3838,6 +5268,11 @@ fn run_loop(
     };
     let mut graph = SlotDecodeGraph::new();
     let mut poison: Option<String> = None;
+    // A grace window starts when the engine first has nothing in flight and
+    // no queued work. Any command restarts it, so a tool turn inside the
+    // window sees its still-resident KV instead of a re-prefill.
+    let mut idle_since: Option<std::time::Instant> = None;
+    let mut idle_reclaimed = false;
 
     // Helper to fail every active request, close sessions, clear work, forget swap.
     // Used for HIP poison and shutdown drain. Returns the reason used.
@@ -3877,20 +5312,111 @@ fn run_loop(
         let check_pool_invariants =
             hipfire_config::developer_var("HIPFIRE_DEBUG_POOL_INVARIANTS").as_deref() == Ok("1");
         'serve: loop {
-            let idle = slots.iter().all(|s| s.is_none());
-            if idle && rig.wait_queue.queued_count() == 0 {
-                // Nothing in flight and nothing queued: block rather than spin.
-                // With an idle TTL configured, wake periodically to close
-                // abandoned parked sessions instead of waiting for the next
-                // request.
-                match rig.session_ttl.map(|ttl| {
+            let idle = slots.iter().all(|s| s.is_none()) && rig.wait_queue.queued_count() == 0;
+            if !idle {
+                // Work or a queued request restarts the continuous quiet
+                // period; the next idle window gets a fresh grace deadline.
+                idle_since = None;
+                idle_reclaimed = false;
+            }
+            if idle {
+                // A command already queued (a continuation, a new request)
+                // must run before parked KV is dropped.
+                match rx.try_recv() {
+                    Ok(cmd) => {
+                        note_idle_command(&rig, &cmd, &mut idle_since, &mut idle_reclaimed);
+                        handle_command(&mut rig, &mut slots, &mut work, &stats, cmd);
+                        continue 'serve;
+                    }
+                    Err(TryRecvError::Disconnected) => break 'serve,
+                    Err(TryRecvError::Empty) => {}
+                }
+                let now = std::time::Instant::now();
+                let since = *idle_since.get_or_insert(now);
+                // The slab route has no VMM granules to reclaim: keep its
+                // original blocking recv when no TTL sweep is configured.
+                let grace = if rig.pool.is_paged() {
+                    rig.paged_idle_reclaim
+                } else {
+                    std::time::Duration::ZERO
+                };
+                let ttl_wake = rig.session_ttl.map(|ttl| {
                     ttl.min(std::time::Duration::from_secs(30))
                         .max(std::time::Duration::from_secs(1))
-                }) {
+                });
+                let (wait, reclaim_due) = idle_wait(now, since, grace, ttl_wake);
+                if reclaim_due && !idle_reclaimed {
+                    // Nothing in flight and nothing queued. Parked sessions
+                    // still own KV pages, and the prefix cache owns snapshots
+                    // allocated beside the VMM pool. Drop both so the pool's
+                    // committed granules are reused in place by the next
+                    // request, and the snapshot bytes go back to the device. A
+                    // used VA keeps its physical binding until teardown (see
+                    // `VmmPageMapper::sync`), so no granule is unmapped here.
+                    // A later request with the same prefix misses and prefills
+                    // again. A failed map poisons the mapper.
+                    // Paged pool only. The fixed slabs hold no VMM granules, and
+                    // with this reclaim on the slab route concurrent greedy output
+                    // varied from run to run; without it the slab route keeps the
+                    // parked-session and prefix-cache behaviour it had before.
+                    let (sessions, (pages, ckpt_bytes)) = if rig.pool.is_paged() {
+                        (
+                            release_idle_sessions(&mut rig),
+                            release_unpinned_device_cache(&mut rig),
+                        )
+                    } else {
+                        (0, (0, 0))
+                    };
+                    if sessions > 0 || pages > 0 || ckpt_bytes > 0 {
+                        // Checkpoint snapshots are raw hipMallocs. The tensor pool
+                        // can still be holding other freed buffers, which
+                        // hipMemGetInfo counts as used.
+                        rig.gpu.drain_pool();
+                        let held = rig.pool.page_pool().map(|pp| {
+                            pp.page_states()
+                                .iter()
+                                .filter(|s| **s != rdna_compute::page_pool::PageState::Free)
+                                .count()
+                        });
+                        eprintln!(
+                            "[hipfire] idle cache reclaim: {sessions} sessions, {pages} kv pages, {ckpt_bytes} checkpoint bytes, held_pages={held:?}"
+                        );
+                    }
+                    if let Err(e) = sync_paged_vmm(&mut rig) {
+                        let reason = format!("VMM-paged reclaim failed: {e}");
+                        poison = Some(reason);
+                        break 'serve;
+                    }
+                    if sessions > 0 || pages > 0 || ckpt_bytes > 0 {
+                        let mapped = rig
+                            .model
+                            .paged_vmm
+                            .as_ref()
+                            .map(|mapper| mapper.mapped_bytes())
+                            .unwrap_or(0);
+                        eprintln!("[hipfire] idle cache reclaim mapped_bytes={mapped}");
+                    }
+                    // One reclaim per quiet window. Later TTL wakes only
+                    // sweep sessions; re-parking nothing would spin the log.
+                    idle_reclaimed = true;
+                }
+                // Nothing in flight and nothing queued: block rather than spin.
+                // Wake at the earlier of the TTL sweep and the reclaim grace;
+                // a command arriving inside the grace window is handled at
+                // once, with its KV still resident.
+                match wait {
                     Some(wait) => match rx.recv_timeout(wait) {
-                        Ok(cmd) => handle_command(&mut rig, &mut slots, &mut work, &stats, cmd),
+                        Ok(cmd) => {
+                            note_idle_command(&rig, &cmd, &mut idle_since, &mut idle_reclaimed);
+                            handle_command(&mut rig, &mut slots, &mut work, &stats, cmd)
+                        }
                         Err(RecvTimeoutError::Timeout) => {
-                            sweep_sessions(&mut rig);
+                            let swept = sweep_sessions(&mut rig);
+                            reset_idle_reclaim_on_sweep(
+                                swept,
+                                rig.pool.is_paged(),
+                                &mut idle_reclaimed,
+                            );
                             let mut st = stats.lock().expect("stats");
                             st.note_swap(&rig.swap);
                             drop(st);
@@ -3899,7 +5425,10 @@ fn run_loop(
                         Err(RecvTimeoutError::Disconnected) => break 'serve,
                     },
                     None => match rx.recv() {
-                        Ok(cmd) => handle_command(&mut rig, &mut slots, &mut work, &stats, cmd),
+                        Ok(cmd) => {
+                            note_idle_command(&rig, &cmd, &mut idle_since, &mut idle_reclaimed);
+                            handle_command(&mut rig, &mut slots, &mut work, &stats, cmd)
+                        }
                         Err(_) => break 'serve, // all senders gone: shut down after drain
                     },
                 }
@@ -3930,6 +5459,18 @@ fn run_loop(
                 }
                 st.note_swap(&rig.swap);
             }
+            // Same soak signal for the VMM-paged pool: mapped bytes must plateau.
+            if let Some(mapper) = rig.model.paged_vmm.as_ref() {
+                stats
+                    .lock()
+                    .expect("stats")
+                    .note_mapped_kv_bytes(mapper.mapped_bytes());
+            }
+            let (captures, replays) = graph.stats();
+            stats
+                .lock()
+                .expect("stats")
+                .note_graph_stats(captures, replays);
             // Expire timed-out waiters → typed queue timeout rejection. The
             // deadline is WALL-CLOCK (`serve.queue_timeout_ms` against the
             // enqueue Instant), not a tick count: ticks advance once per serve
@@ -4041,6 +5582,7 @@ fn run_loop(
                     continue;
                 }
                 let pad = image_pad_id.unwrap_or(u32::MAX);
+                let logprobs_top_k = slots[s].as_ref().and_then(|f| f.logprobs_top_k);
                 let grammar = slots[s].as_mut().and_then(|f| f.grammar.as_mut());
                 match rig.model.vl_forward_remaining(
                     &mut rig.gpu,
@@ -4051,10 +5593,11 @@ fn run_loop(
                     &mut work[s],
                     pad,
                     grammar,
+                    logprobs_top_k,
                 ) {
-                    Ok(tok) => {
-                        commit_sampled_token(&mut rig, &mut slots, &mut work, &stats, s, tok)
-                    }
+                    Ok((tok, logprob)) => commit_sampled_token(
+                        &mut rig, &mut slots, &mut work, &stats, s, tok, logprob,
+                    ),
                     Err(reason) => {
                         if let Some(mut f) = slots[s].take() {
                             let _ = send_event(
@@ -4360,7 +5903,27 @@ fn run_loop(
                 remaining_for_sched,
                 prefill_min_tokens,
                 &eligible,
+                rig.pool.is_paged(),
             );
+            if rig.gpu.slot_trace() {
+                // Step packing: who got rows this step, prefill (P) or decode
+                // (D), how many, from which position. Diff two builds on the
+                // same request set to see where their step shapes diverge.
+                let rows: Vec<String> = (0..n)
+                    .filter(|&s| sched_batch.m_per_slot.get(s).copied().unwrap_or(0) > 0)
+                    .map(|s| {
+                        let m = sched_batch.m_per_slot[s];
+                        let sess = slots[s].as_ref().map(|f| f.session.0);
+                        let phase = if work[s].decoding { "D" } else { "P" };
+                        format!("s{s}/{sess:?}:{phase}{m}@{}", work[s].next_pos - m)
+                    })
+                    .collect();
+                eprintln!(
+                    "[slot-trace] pack t={:.1}ms [{}]",
+                    slot_trace_ms(),
+                    rows.join(" ")
+                );
+            }
 
             // Count prefill + decode rows the scheduler emitted.
             let prefill_rows: u64 = (0..n)
@@ -4477,26 +6040,204 @@ fn run_loop(
             // refusal instead of an engine-thread failure.
             let mut provision_failed = Vec::new();
             let mut row = 0usize;
+            let mut vmm_map_poison: Option<String> = None;
             for s in 0..n {
                 let m = batch.m_per_slot[s];
                 if m == 0 {
                     continue;
                 }
-                let frontier = batch.positions[row + m - 1] as usize + 1;
+                // Max position, not the last row. `forward_step` provisions
+                // the same way; a short frontier here lets that later call
+                // allocate a page whose granule map then fails the whole step.
+                let frontier = batch.positions[row..row + m]
+                    .iter()
+                    .map(|pos| *pos as usize + 1)
+                    .max()
+                    .unwrap_or(0);
                 row += m;
-                let first = rig.pool.set_seq_len(SlotId(s), frontier);
-                if first.is_ok() {
+                let mut reserved = rig.pool.set_seq_len(SlotId(s), frontier).is_ok();
+                if !reserved {
+                    let cur_pages = rig
+                        .pool
+                        .block_table(SlotId(s))
+                        .map(|bt| bt.num_pages())
+                        .unwrap_or(0);
+                    let target_pages = frontier.div_ceil(PAGE_TOKENS);
+                    let shortfall_pages = target_pages.saturating_sub(cur_pages).max(1);
+                    let page_bytes = rig
+                        .pool
+                        .page_pool()
+                        .map(|p| p.k_page_bytes() + p.v_page_bytes())
+                        .unwrap_or(0);
+                    let needed_bytes = shortfall_pages.saturating_mul(page_bytes).max(1);
+                    let mut provision_error = None;
+
+                    // 1) Evict only the shortfall from unprotected leaves.
+                    refresh_prefix_soft_protection(&mut rig);
+                    if let (Some(idx), Some(pp)) =
+                        (rig.prefix_index.as_mut(), rig.pool.page_pool_mut())
+                    {
+                        idx.evict_unprotected_leaves(pp, needed_bytes);
+                        pp.drain_completed();
+                    }
+                    match rig.pool.set_seq_len(SlotId(s), frontier) {
+                        Ok(()) => reserved = true,
+                        Err(error) => provision_error = Some(error),
+                    }
+
+                    // 2) Evict all unprotected leaves.
+                    if !reserved {
+                        if let (Some(idx), Some(pp)) =
+                            (rig.prefix_index.as_mut(), rig.pool.page_pool_mut())
+                        {
+                            idx.evict_unprotected_leaves(pp, usize::MAX);
+                            pp.drain_completed();
+                        }
+                        match rig.pool.set_seq_len(SlotId(s), frontier) {
+                            Ok(()) => reserved = true,
+                            Err(error) => provision_error = Some(error),
+                        }
+                    }
+
+                    // 3) Park idle resident sessions LRU-first.
+                    if !reserved {
+                        // Cache leaves are gone, but the grace window can
+                        // still be holding finished sessions in their slots.
+                        // Park them LRU-first before evicting soft-protected
+                        // cache leaves or refusing this request.
+                        let exclude: Vec<SessionId> =
+                            slots.iter().flatten().map(|f| f.session).collect();
+                        while park_idle_session_cold(&mut rig, &exclude) {
+                            if rig.pool.set_seq_len(SlotId(s), frontier).is_ok() {
+                                reserved = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // 4) Evict the shortfall from any unpinned leaves
+                    //    (unprotected first, then soft-protected).
+                    if !reserved {
+                        if let (Some(idx), Some(pp)) =
+                            (rig.prefix_index.as_mut(), rig.pool.page_pool_mut())
+                        {
+                            idx.evict_unpinned_leaves(pp, needed_bytes);
+                            pp.drain_completed();
+                        }
+                        match rig.pool.set_seq_len(SlotId(s), frontier) {
+                            Ok(()) => reserved = true,
+                            Err(error) => provision_error = Some(error),
+                        }
+                    }
+
+                    // 5) Evict all unpinned leaves and make one final attempt.
+                    if !reserved {
+                        if let (Some(idx), Some(pp)) =
+                            (rig.prefix_index.as_mut(), rig.pool.page_pool_mut())
+                        {
+                            idx.evict_unpinned_leaves(pp, usize::MAX);
+                            pp.drain_completed();
+                        }
+                        match rig.pool.set_seq_len(SlotId(s), frontier) {
+                            Ok(()) => reserved = true,
+                            Err(error) => provision_error = Some(error),
+                        }
+                    }
+
+                    if !reserved {
+                        eprintln!(
+                            "[serve] page provisioning refused slot {s}: {}",
+                            provision_error.expect("set_seq_len failed at least once")
+                        );
+                        provision_failed.push(s);
+                    }
+                }
+                if !reserved || rig.model.paged_vmm.is_none() {
                     continue;
                 }
-                if let (Some(idx), Some(pp)) = (rig.prefix_index.as_mut(), rig.pool.page_pool_mut())
-                {
-                    idx.evict_unpinned_leaves(pp, usize::MAX);
-                    pp.drain_completed();
-                }
-                if let Err(error) = rig.pool.set_seq_len(SlotId(s), frontier) {
-                    eprintln!("[serve] page provisioning refused slot {s}: {error}");
+                // Logical pages are not physical memory. Map this slot's
+                // granule before the next slot allocates, and drop only this
+                // request when the budget or `hipMemCreate` refuses. A
+                // poisoned mapper has a VA range that no longer matches the
+                // bitmap; keep serving and the next map faults or overlaps.
+                if let Err(error) = sync_paged_vmm(&mut rig) {
+                    let poisoned = rig
+                        .model
+                        .paged_vmm
+                        .as_ref()
+                        .is_some_and(|mapper| mapper.is_poisoned());
+                    if poisoned {
+                        vmm_map_poison = Some(format!(
+                            "VMM-paged map failed and the mapper is poisoned: {error}"
+                        ));
+                        break;
+                    }
+                    let within_budget = vmm_pending_map_within_budget(&rig);
+                    let (pages, ckpt_bytes) =
+                        release_device_cache_under_pressure(&mut rig, within_budget);
+                    eprintln!(
+                        "[serve] VMM page map refused slot {s}: {error}; \
+                         reclaimed {pages} kv pages and {ckpt_bytes} checkpoint bytes"
+                    );
+                    if within_budget {
+                        // Parking idle sessions here would not help: a used VA
+                        // keeps its physical binding until teardown, so freeing
+                        // their pages returns no device memory to this map. The
+                        // checkpoint drain inside `sync_paged_vmm` is the lever.
+                        match sync_paged_vmm(&mut rig) {
+                            Ok(()) => continue,
+                            Err(retry_error) => {
+                                let poisoned = rig
+                                    .model
+                                    .paged_vmm
+                                    .as_ref()
+                                    .is_some_and(|mapper| mapper.is_poisoned());
+                                if poisoned {
+                                    vmm_map_poison = Some(format!(
+                                        "VMM-paged map failed and the mapper is poisoned: {retry_error}"
+                                    ));
+                                    break;
+                                }
+                                eprintln!(
+                                    "[serve] VMM page map refused slot {s} after reclaim: {retry_error}; \
+                                     rejecting that request"
+                                );
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "[serve] VMM page map refused slot {s} (budget exceeded); \
+                             rejecting that request"
+                        );
+                    }
                     provision_failed.push(s);
+                    if let Some(mut flight) = slots[s].take() {
+                        let _ = send_event(
+                            &flight.reply,
+                            Event::Rejected {
+                                class: RejectClass::Overload,
+                                reason: "server capacity exhausted while mapping KV pages; \
+                                          retry later"
+                                    .to_owned(),
+                            },
+                        );
+                        release_pin_ticket(&mut rig, &mut flight.pin_ticket);
+                        rig.swap.forget(flight.session.0);
+                        let _ = rig.fair_queue.remove(flight.session.0);
+                        rig.sessions
+                            .close(&mut rig.pool, &mut rig.adm, flight.session);
+                        clear_work_slot(&mut work[s]);
+                        rig.model.clear_slot_vl_state(&mut rig.gpu, s);
+                        if let Some(draft) = spec_drafts[s].take() {
+                            draft.free_gpu(&mut rig.gpu);
+                        }
+                    }
                 }
+            }
+            if let Some(reason) = vmm_map_poison {
+                fail_all_active(&mut rig, &mut slots, &mut work, reason.clone());
+                poison = Some(reason);
+                break 'serve;
             }
             if !provision_failed.is_empty() {
                 for &s in &provision_failed {
@@ -4542,6 +6283,7 @@ fn run_loop(
             // its reserved pages until the failed-slot handler aborts it, so no
             // half-installed COW mappings survive (spec §4.3).
             let mut failed_slots: Vec<usize> = Vec::new();
+            let mut cow_overload: Vec<usize> = Vec::new();
             for s in 0..n {
                 let m = batch.m_per_slot[s];
                 if m == 0 || !rig.pool.is_paged() {
@@ -4549,8 +6291,12 @@ fn run_loop(
                     row_offset += m;
                     continue;
                 }
-                let write_start = batch.positions[row_offset] as usize;
-                let write_end = batch.positions[row_offset + m - 1] as usize + 1;
+                let rows = &batch.positions[row_offset..row_offset + m];
+                // Span every position this slot will write, not only the
+                // first and last row. An unsorted row range would otherwise
+                // copy-on-write the wrong pages and mutate a shared one.
+                let write_start = rows.iter().map(|pos| *pos as usize).min().unwrap_or(0);
+                let write_end = rows.iter().map(|pos| *pos as usize + 1).max().unwrap_or(0);
                 match rig
                     .pool
                     .plan_cow_for_slot(SlotId(s), write_start, write_end)
@@ -4566,12 +6312,31 @@ fn run_loop(
                         // write rows into uninitialized pages, and writing
                         // before the rebind would mutate the sealed shared
                         // source in place.
-                        let copy_ok = if plan.is_empty() {
-                            true
-                        } else {
-                            execute_cow_copies(&rig, &plan)
-                        };
-                        if copy_ok {
+                        if plan.is_empty() {
+                            cow_plans.push(Some((s, plan)));
+                        } else if let Err(e) = sync_paged_vmm(&mut rig) {
+                            let poisoned = rig
+                                .model
+                                .paged_vmm
+                                .as_ref()
+                                .is_some_and(|mapper| mapper.is_poisoned());
+                            // Release the reserved destination before the next
+                            // slot maps. Leaving it Private makes the refused
+                            // granule look live, so every later sync retries
+                            // the same allocation and fails the whole batch.
+                            rig.pool.abort_cow_for_slot(plan);
+                            if poisoned {
+                                let reason = format!(
+                                    "VMM-paged COW map failed and the mapper is poisoned: {e}"
+                                );
+                                fail_all_active(&mut rig, &mut slots, &mut work, reason.clone());
+                                poison = Some(reason);
+                                break 'serve;
+                            }
+                            eprintln!("[cow] VMM map of COW destination refused slot {s}: {e}");
+                            cow_plans.push(None);
+                            cow_overload.push(s);
+                        } else if execute_cow_copies(&rig, &plan) {
                             cow_plans.push(Some((s, plan)));
                         } else {
                             eprintln!(
@@ -4595,6 +6360,38 @@ fn run_loop(
                     }
                 }
                 row_offset += m;
+            }
+            // A refused COW destination map is capacity, not a broken table:
+            // the plan was already aborted and the source page is unchanged.
+            // Reject only that request so the client can retry. Copy failures
+            // below stay Internal — the bytes did not land.
+            if !cow_overload.is_empty() {
+                for &s in &cow_overload {
+                    if let Some(mut f) = slots[s].take() {
+                        let _ = send_event(
+                            &f.reply,
+                            Event::Rejected {
+                                class: RejectClass::Overload,
+                                reason: "server capacity exhausted while mapping a copy-on-write \
+                                          KV page; retry later"
+                                    .to_owned(),
+                            },
+                        );
+                        release_pin_ticket(&mut rig, &mut f.pin_ticket);
+                        rig.swap.forget(f.session.0);
+                        let _ = rig.fair_queue.remove(f.session.0);
+                        rig.sessions.close(&mut rig.pool, &mut rig.adm, f.session);
+                        clear_work_slot(&mut work[s]);
+                        rig.model.clear_slot_vl_state(&mut rig.gpu, s);
+                    }
+                    if let Some(d) = spec_drafts[s].take() {
+                        d.free_gpu(&mut rig.gpu);
+                    }
+                }
+                rebuild_batch_excluding_failed(&mut batch, &cow_overload);
+                if batch.is_empty() {
+                    continue;
+                }
             }
             // Fail the isolated slots: reject their requests, clear their work,
             // and zero their batch rows so the forward skips them. COW plans
@@ -4762,6 +6559,18 @@ fn run_loop(
             // already runs; no new sync, no order change.
             let t_step = std::time::Instant::now();
             let t_forward = std::time::Instant::now();
+            // Prefilling slots, from the work state (`decoding` flips only at
+            // the first committed generated token). The paged MoE route keeps
+            // their rows out of decode steps.
+            let prefill_slots: Vec<bool> = (0..n)
+                .map(|s| !work[s].decoding && batch.m_per_slot.get(s).copied().unwrap_or(0) > 0)
+                .collect();
+            refresh_soft_if_vmm_pending(&mut rig);
+            let soft = rig
+                .prefix_index
+                .as_ref()
+                .map(|idx| idx.soft_checkpoints())
+                .unwrap_or(&NO_SOFT_CHECKPOINTS);
             let fwd = rig.model.forward_step(
                 &mut rig.gpu,
                 &batch,
@@ -4770,6 +6579,8 @@ fn run_loop(
                 &lm_head_skip,
                 any_verify,
                 any_dflash_rows,
+                &prefill_slots,
+                soft,
             );
             let forward_ns = t_forward.elapsed().as_nanos() as u64;
             // ── Publication (spec §4.6 C6) ──────────────────────────────────
@@ -4868,9 +6679,21 @@ fn run_loop(
                         .map(|sess| sess.tokens[..new_boundary].to_vec())
                         .unwrap_or_default();
                     if tokens.len() == new_boundary {
-                        let domain = rig.cache_domain.as_ref().unwrap();
-                        let idx = rig.prefix_index.as_mut().unwrap();
-                        let pp = rig.pool.page_pool_mut().unwrap();
+                        // Only a publish that can hit the index's own ceiling
+                        // needs a fresh protection set; walking every session
+                        // prefix on every chunk would be O(tokens) per chunk.
+                        let page_bytes = rig
+                            .pool
+                            .page_pool()
+                            .map(|p| p.k_page_bytes() + p.v_page_bytes())
+                            .unwrap_or(0);
+                        if rig
+                            .prefix_index
+                            .as_ref()
+                            .is_some_and(|idx| idx.needs_reclaim_before(n_new_pages, page_bytes))
+                        {
+                            refresh_prefix_soft_protection(&mut rig);
+                        }
                         // Capture a checkpoint at the boundary — ONLY when the
                         // published boundary is exactly the recurrent-state
                         // boundary (`next_pos`). The live DeltaNetState sits at
@@ -4881,28 +6704,13 @@ fn run_loop(
                         // checkpoint, so lookups fall back to an earlier aligned
                         // checkpoint or an honest cold recompute.
                         let checkpoint = if new_boundary == work[s].next_pos {
-                            if let Some(ckpt_pool) = rig.model.checkpoint_pool.as_mut() {
-                                match capture_checkpoint(
-                                    &mut rig.gpu,
-                                    ckpt_pool,
-                                    domain,
-                                    new_boundary as u64,
-                                    &tokens,
-                                    &rig.model.dn_states[s],
-                                ) {
-                                    Ok(id) if id.is_some() => Some(id),
-                                    Ok(_) => None, // pool at ceiling: publish pages only
-                                    Err(e) => {
-                                        eprintln!("[prefix-cache] capture_checkpoint failed: {e}");
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            }
+                            capture_slot_checkpoint(&mut rig, s, new_boundary as u64, &tokens, "")
                         } else {
                             None
                         };
+                        let domain = rig.cache_domain.as_ref().unwrap();
+                        let idx = rig.prefix_index.as_mut().unwrap();
+                        let pp = rig.pool.page_pool_mut().unwrap();
                         // A19 fault injection (host test seam): with
                         // HIPFIRE_FAULT_PREFIX_PUBLISH=1 the first publish
                         // attempt fails so the honest-miss behavior (and the
@@ -4926,6 +6734,7 @@ fn run_loop(
                             if let Some(session) = slots[s].as_ref().map(|f| f.session) {
                                 if let Some(sess) = rig.sessions.get_mut(session) {
                                     sess.published_boundary = new_boundary;
+                                    sess.prefix_boundary = sess.prefix_boundary.max(new_boundary);
                                 }
                             }
                             if rig.gpu.slot_trace() {
@@ -5302,7 +7111,7 @@ fn run_loop(
                         Ok(tokens) => {
                             for tok in &tokens {
                                 commit_sampled_token(
-                                    &mut rig, &mut slots, &mut work, &stats, s, *tok,
+                                    &mut rig, &mut slots, &mut work, &stats, s, *tok, None,
                                 );
                                 if slots[s].is_none() {
                                     break;
@@ -5420,7 +7229,7 @@ fn run_loop(
                                     eprintln!("[mtp-trace] prefill done seed={seed}");
                                 }
                                 commit_sampled_token(
-                                    &mut rig, &mut slots, &mut work, &stats, s, seed,
+                                    &mut rig, &mut slots, &mut work, &stats, s, seed, None,
                                 );
                             }
                         }
@@ -5462,17 +7271,37 @@ fn run_loop(
                 // it as prefill (writing its KV) in subsequent steps. The
                 // FairQueue is not jumped — the scheduler still respects its
                 // eligibility mask for the forced prefill rows.
-                if let Some(forced) = jump_forced[s].take() {
-                    if !forced.token_ids.is_empty() {
-                        for &tok in &forced.token_ids {
-                            commit_sampled_token(&mut rig, &mut slots, &mut work, &stats, s, tok);
-                            if slots[s].is_none() {
-                                break;
+                let logprobs_off = slots[s]
+                    .as_ref()
+                    .is_some_and(|f| f.logprobs_top_k.is_none());
+                if logprobs_off {
+                    if let Some(forced) = jump_forced[s].take() {
+                        if !forced.token_ids.is_empty() {
+                            for &tok in &forced.token_ids {
+                                commit_sampled_token(
+                                    &mut rig, &mut slots, &mut work, &stats, s, tok, None,
+                                );
+                                if slots[s].is_none() {
+                                    break;
+                                }
                             }
+                            continue;
                         }
-                        continue;
                     }
                 }
+                let logprob = slots[s]
+                    .as_ref()
+                    .and_then(|f| f.logprobs_top_k)
+                    .and_then(|k| {
+                        slot_token_logprob(
+                            &mut rig.gpu,
+                            &rig.model.logits_out,
+                            s,
+                            rig.model.config.vocab_size,
+                            ids[s] as u32,
+                            k,
+                        )
+                    });
                 let Some(f) = slots[s].as_mut() else { continue };
                 let tok = ids[s] as u32;
                 // Advance the grammar parser cursor on the accepted token
@@ -5494,7 +7323,15 @@ fn run_loop(
                 let gone = if hit_eos {
                     false
                 } else {
-                    send_event(&f.reply, Event::Token { id: tok }).is_err()
+                    send_event(
+                        &f.reply,
+                        Event::Token {
+                            id: tok,
+                            logprob: logprob.as_ref().map(|(lp, _)| *lp),
+                            top_logprobs: logprob.clone().map(|(_, top)| top),
+                        },
+                    )
+                    .is_err()
                 };
                 f.produced += 1;
                 let hit_max = f.produced >= f.max_tokens;
@@ -5788,11 +7625,6 @@ fn handle_command(
                 rig.sessions
                     .close(&mut rig.pool, &mut rig.adm, SessionId(id));
             }
-            // Drop prefix cache state so subsequent lookups miss (spec §4.6).
-            // The radix index owns cache leases taken at publication: it
-            // MUST release them into the pool before being replaced, or
-            // every published page strands CacheOnly and the pool drains to
-            // zero free pages within a few reset cycles (A20 leak).
             if rig.prefix_cache {
                 if let Some(pp) = rig.pool.page_pool_mut() {
                     if let Some(idx) = rig.prefix_index.as_mut() {
@@ -5904,6 +7736,139 @@ fn sync_fair_needs(
     let _ = q.set_uncached_prefill(id, uncached);
 }
 
+/// Reclaim pages for a request entering `admit()` in priority order:
+/// 1) drain completed in-flight page refs;
+/// 2) evict unprotected prefix-cache leaves (shortfall first, then all);
+/// 3) evict/swap LRU idle resident sessions (excluding `exclude`);
+/// 4) under remaining pressure, evict soft-protected prefix-cache leaves.
+/// Returns the resulting `free_pages()` count.
+fn reclaim_pages_for_admit(
+    rig: &mut Rig,
+    needed_pages: usize,
+    exclude: &[SessionId],
+    stats: &Arc<Mutex<EngineStats>>,
+    trace_cold: bool,
+) -> usize {
+    if let Some(pp) = rig.pool.page_pool_mut() {
+        pp.drain_completed();
+    }
+    let free = rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0);
+    if free >= needed_pages {
+        return free;
+    }
+
+    refresh_prefix_soft_protection(rig);
+    let page_bytes = rig
+        .pool
+        .page_pool()
+        .map(|pp| pp.k_page_bytes() + pp.v_page_bytes())
+        .unwrap_or(0);
+
+    // 1) Unprotected prefix-cache leaves (shortfall first, then remaining).
+    if page_bytes > 0 {
+        if let (Some(idx), Some(pp)) = (rig.prefix_index.as_mut(), rig.pool.page_pool_mut()) {
+            let shortfall_bytes = needed_pages.saturating_sub(free).saturating_mul(page_bytes);
+            let mut evicted = idx.evict_unprotected_leaves(pp, shortfall_bytes);
+            pp.drain_completed();
+            if pp.free_pages() < needed_pages {
+                evicted.extend(idx.evict_unprotected_leaves(pp, usize::MAX));
+                pp.drain_completed();
+            }
+            if trace_cold && !evicted.is_empty() && rig.gpu.slot_trace() {
+                eprintln!(
+                    "[slot-trace] reclaimed {} cache-only pages under admission pressure",
+                    evicted.len()
+                );
+            }
+        }
+    }
+
+    // 2) Evict/swap LRU idle resident sessions.
+    loop {
+        let free = rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0);
+        if free >= needed_pages {
+            return free;
+        }
+        let Some(victim) = rig.sessions.lru_idle_victim(exclude) else {
+            break;
+        };
+        if !evict(rig, victim, stats) {
+            break;
+        }
+        if let Some(pp) = rig.pool.page_pool_mut() {
+            pp.drain_completed();
+        }
+        lock_stats(stats).note_eviction();
+        if trace_cold && rig.gpu.slot_trace() {
+            eprintln!(
+                "[slot-trace] evicted idle session {victim:?} for page demand \
+                 ({free} free < {needed_pages} needed)"
+            );
+        }
+    }
+
+    // 3) Soft-protected prefix-cache leaves under real pressure.
+    let free = rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0);
+    if free < needed_pages && page_bytes > 0 {
+        if let (Some(idx), Some(pp)) = (rig.prefix_index.as_mut(), rig.pool.page_pool_mut()) {
+            let shortfall_bytes = needed_pages.saturating_sub(free).saturating_mul(page_bytes);
+            let mut evicted = idx.evict_unpinned_leaves(pp, shortfall_bytes);
+            pp.drain_completed();
+            if pp.free_pages() < needed_pages {
+                evicted.extend(idx.evict_unpinned_leaves(pp, usize::MAX));
+                pp.drain_completed();
+            }
+            if trace_cold && !evicted.is_empty() && rig.gpu.slot_trace() {
+                eprintln!(
+                    "[slot-trace] reclaimed {} soft-protected cache pages under admission pressure",
+                    evicted.len()
+                );
+            }
+        }
+    }
+
+    rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0)
+}
+
+/// Roll back a post-`admit_cold` admission failure. If `id` was reopened from
+/// a `Cold` session (`cold_backup`), park it `Cold` again and restore its
+/// saved tokens and `prefix_boundary` so a transient error (e.g. `Overload`)
+/// leaves the `SessionId` retryable. Fresh sessions are closed.
+fn abort_cold_admit_in(
+    sessions: &mut SessionTable,
+    pool: &mut SlotPool,
+    adm: &mut AdmissionController,
+    id: SessionId,
+    cold_backup: Option<(SessionId, Vec<u32>, usize)>,
+) {
+    match cold_backup {
+        Some((cid, tokens, prefix_boundary)) if cid == id => {
+            sessions.mark_cold(pool, adm, id);
+            if let Some(sess) = sessions.get_mut(id) {
+                sess.tokens = tokens;
+                sess.prefix_boundary = prefix_boundary;
+            }
+        }
+        _ => {
+            sessions.close(pool, adm, id);
+        }
+    }
+}
+
+fn abort_cold_admit(
+    rig: &mut Rig,
+    id: SessionId,
+    cold_backup: Option<(SessionId, Vec<u32>, usize)>,
+) {
+    abort_cold_admit_in(
+        &mut rig.sessions,
+        &mut rig.pool,
+        &mut rig.adm,
+        id,
+        cold_backup,
+    );
+}
+
 /// Admit one request, evicting an idle session if that is what it takes.
 fn admit(
     rig: &mut Rig,
@@ -5956,7 +7921,7 @@ fn admit(
     // Bound parked-session growth before matching: close swapped/cold
     // sessions idle past the TTL, then enforce the non-resident cap. A
     // resident session is never a sweep victim.
-    sweep_sessions(rig);
+    let _ = sweep_sessions(rig);
 
     // Multi-turn continuation. The client resends the whole conversation, so a
     // follow-up turn is matched by its USER turns and then built by APPENDING
@@ -5965,9 +7930,11 @@ fn admit(
     // turn began after an OpenThink opener that history rendering does not
     // replay, and re-encoding the decoded reply is not guaranteed to round
     // trip. Reuse also keeps the DeltaNet state, which is the point.
-    // Set when a matched session's snapshot was lost and restore marked it
-    // Cold: the cold path below re-prefills into that same session instead of
-    // minting a new id (which would strand the old entry).
+    // Set when a continuation match names a Cold session: the idle paged
+    // reclaim parks sessions instead of closing them, so a user turn (like a
+    // tool-result turn) after that gap must re-enter the SAME id. The cold
+    // path re-prefills the request's full prompt into that id instead of
+    // minting a new one and stranding the parked row until the TTL/cap sweep.
     let mut cold_reuse: Option<SessionId> = None;
     if req.visual_data.is_none() && !req.continuation.tokens().is_empty() {
         if rig.gpu.slot_trace() {
@@ -5995,9 +7962,9 @@ fn admit(
         }
         // The suffix shape decides which match is legal — never both. A user
         // turn searches for the session one turn behind; tool results confirm
-        // the session that emitted the calls being answered. Either way the
-        // suffix is appended to the session's exact stored tokens, so the KV
-        // and DeltaNet state extend strictly.
+        // the session that emitted the calls being answered. Either way a
+        // resident/swapped match is extended from its exact stored tokens so
+        // the KV and DeltaNet state extend strictly.
         let matched = match &req.continuation {
             Continuation::Cold => None,
             Continuation::UserTurn(_) => rig.sessions.find_continuation(&req.convo, &busy),
@@ -6006,6 +7973,17 @@ fn admit(
                     .confirm_reentry(SessionId(*session), &req.convo, &busy)
             }
         };
+        // A parked Cold session owns the conversation and tokens but has no
+        // KV or snapshot to extend. Both continuation shapes can name one:
+        // the idle reclaim parks idle sessions after ANY finished turn, not
+        // just tool calls. Re-enter through admit_cold (reopen_cold + full
+        // re-prefill under the same id) rather than falling through to a new
+        // session, which would leak a table row per user turn.
+        let cold_match = matched_cold_session(&rig.sessions, matched);
+        if cold_match.is_some() {
+            cold_reuse = cold_match;
+        }
+        let matched = matched.filter(|id| Some(*id) != cold_match);
         if let Some(existing) = matched {
             let base = rig
                 .sessions
@@ -6135,40 +8113,9 @@ fn admit(
                         .saturating_add(req.max_tokens.max(1))
                         .div_ceil(PAGE_TOKENS)
                         .saturating_add(1);
-                    if let (Some(idx), Some(domain)) =
-                        (rig.prefix_index.as_mut(), rig.cache_domain.as_ref())
-                    {
-                        let free = rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0);
-                        if free < needed_pages {
-                            let page_bytes = rig
-                                .pool
-                                .page_pool()
-                                .map(|pp| pp.k_page_bytes() + pp.v_page_bytes())
-                                .unwrap_or(0);
-                            let pp = rig.pool.page_pool_mut().expect("paged pool");
-                            idx.evict_unpinned_leaves(
-                                pp,
-                                needed_pages.saturating_sub(free) * page_bytes,
-                            );
-                        }
-                        let _ = domain;
-                    }
                     let mut exclude: Vec<SessionId> = busy.clone();
                     exclude.push(existing);
-                    loop {
-                        let free = rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0);
-                        if free >= needed_pages {
-                            break;
-                        }
-                        let Some(victim) = rig.sessions.lru_idle_victim(&exclude) else {
-                            break;
-                        };
-                        if !evict(rig, victim, stats) {
-                            break;
-                        }
-                        lock_stats(stats).note_eviction();
-                    }
-                    let free = rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0);
+                    let free = reclaim_pages_for_admit(rig, needed_pages, &exclude, stats, false);
                     if free < needed_pages {
                         // Keep the session resident — a smaller retry can
                         // still continue it; only this request is refused.
@@ -6317,10 +8264,11 @@ fn admit(
                             && rig.model.mtp_k > 0
                             && req.visual_data.is_none()
                             && !request_penalized(&req)
-                            && !request_sampled(&req)
                             && req.json_schema.is_none()
                             && mtp_head_kv_valid
-                            && rig.model.mtp_states[slot.0].is_some();
+                            && rig.model.mtp_states[slot.0].is_some()
+                            && work[slot.0].vl_prefill.is_none()
+                            && req.logprobs_top_k.is_none();
                         // DFlash2 admit: same request-shape gates as MTP (text
                         // only, greedy, no grammar). The draft's private state
                         // survives on this slot across turns, so a continuation
@@ -6355,10 +8303,11 @@ fn admit(
                         let dflash_ok = rig.model.dflash.is_some()
                             && req.visual_data.is_none()
                             && !request_penalized(&req)
-                            && !request_sampled(&req)
                             && req.json_schema.is_none()
                             && dflash_ctx_fits
-                            && (plan.reused == 0 || dflash_ring_valid);
+                            && (plan.reused == 0 || dflash_ring_valid)
+                            && work[slot.0].vl_prefill.is_none()
+                            && req.logprobs_top_k.is_none();
                         if !dflash_ring_valid {
                             if let Some(st) = rig.model.dflash_states[slot.0].take() {
                                 st.free_gpu(&mut rig.gpu);
@@ -6377,6 +8326,7 @@ fn admit(
                             }
                         }
                         install_sample_params(rig, slot, &req);
+                        install_spec_sampling(rig, slot, &req);
                         // Publication continuity (spec §4.6 C6): the session's
                         // previously published boundary seeds the new InFlight so
                         // this turn's publications start BEYOND pages the radix
@@ -6394,6 +8344,7 @@ fn admit(
                             .unwrap_or(0);
                         if let Some(sess) = rig.sessions.get_mut(existing) {
                             sess.published_boundary = session_pub;
+                            sess.prefix_boundary = sess.prefix_boundary.max(session_pub);
                         }
                         let repeat_window_req = effective_repeat_window(
                             req.repeat_window,
@@ -6412,6 +8363,7 @@ fn admit(
                             // Continuation reuse is session-local (convo hash),
                             // not a radix lookup — no pin to hold.
                             pin_ticket: PinTicket::none(),
+                            logprobs_top_k: req.logprobs_top_k,
                         });
                         rig.sessions.touch(existing);
                         if rig.gpu.slot_trace() {
@@ -6454,7 +8406,16 @@ fn admit(
             }
         }
         if rig.gpu.slot_trace() {
-            eprintln!("[slot-trace] continuation MISS -- falling back to cold prefill");
+            match cold_reuse {
+                Some(id) => eprintln!(
+                    "[slot-trace] continuation names session {} (Cold) -- re-entering \
+                     the same id with a cold prefill",
+                    id.0
+                ),
+                None => {
+                    eprintln!("[slot-trace] continuation MISS -- falling back to cold prefill")
+                }
+            }
         }
     }
 
@@ -6495,6 +8456,12 @@ fn admit(
     // request's grant did not fit and it parked behind the first until its
     // session closed — slots serialized for long generations even though
     // both had free pages and free rows.
+    let cold_backup = cold_reuse.and_then(|cid| {
+        rig.sessions
+            .get(cid)
+            .filter(|s| s.residency == Residency::Cold)
+            .map(|s| (cid, s.tokens.clone(), s.prefix_boundary))
+    });
     let grant_tokens = req
         .prompt_tokens
         .len()
@@ -6624,7 +8591,7 @@ fn admit(
                 reason: format!("state reset failed: {e}"),
             },
         );
-        rig.sessions.close(&mut rig.pool, &mut rig.adm, id);
+        abort_cold_admit(rig, id, cold_backup);
         lock_stats(stats).note_rejected();
         return;
     }
@@ -6681,7 +8648,6 @@ fn admit(
                 && rig.model.mtp_k > 0
                 && req.visual_data.is_none()
                 && !request_penalized(&req)
-                && !request_sampled(&req)
                 && req.json_schema.is_none();
             let drafter = if mtp_will_be_active {
                 DrafterDecision::Reseed
@@ -6726,6 +8692,10 @@ fn admit(
                             if shared_ok {
                                 prefix_reused = boundary;
                                 prefix_hit = true;
+                                if let Some(sess) = rig.sessions.get_mut(id) {
+                                    sess.published_boundary = prefix_reused;
+                                    sess.prefix_boundary = sess.prefix_boundary.max(prefix_reused);
+                                }
                                 if rig.gpu.slot_trace() {
                                     eprintln!(
                                         "[slot-trace] prefix cache HIT: \
@@ -6774,50 +8744,10 @@ fn admit(
         }
     }
 
-    // ── Cache reclaim under page pressure (spec §4.4 C4) ────────────────
-    // Running work has priority over cache-only residency: before this
-    // request's prefill starts allocating, make sure the pool can back the
-    // suffix plus the generation budget. If free pages are short, evict
-    // oldest unpinned radix leaves (their cache-only pages return to the
-    // free list) rather than letting a mid-prefill provision fail.
-    if rig.prefix_cache {
-        let suffix_tokens = req.prompt_tokens.len().saturating_sub(prefix_reused);
-        let needed_pages = suffix_tokens
-            .saturating_add(req.max_tokens.max(1))
-            .div_ceil(PAGE_TOKENS)
-            .saturating_add(1);
-        let page_bytes = rig
-            .pool
-            .page_pool()
-            .map(|pp| pp.k_page_bytes() + pp.v_page_bytes())
-            .unwrap_or(0);
-        let free = rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0);
-        if page_bytes > 0 && free < needed_pages {
-            let evict_bytes = needed_pages.saturating_sub(free) * page_bytes;
-            let evicted = if let (Some(idx), Some(_domain)) =
-                (rig.prefix_index.as_mut(), rig.cache_domain.as_ref())
-            {
-                let pp = rig.pool.page_pool_mut().expect("paged pool");
-                idx.evict_unpinned_leaves(pp, evict_bytes)
-            } else {
-                Vec::new()
-            };
-            if !evicted.is_empty() && rig.gpu.slot_trace() {
-                eprintln!(
-                    "[slot-trace] reclaimed {} cache-only pages under admission pressure",
-                    evicted.len()
-                );
-            }
-        }
-    }
-
-    // ── Idle-session reclaim under page pressure (spec §5.4 S4 row 3) ──
-    // Radix-leaf eviction only frees cache-only pages. Pages held by idle
-    // resident sessions' table refs are neither free nor radix-evictable,
-    // so a shortfall here means the forward WILL fail mid-prefill with
-    // "need N more pages". Evict LRU idle sessions (snapshot to swap, or
-    // cold on snapshot failure) until the demand is backed; if no victim
-    // remains, reject at admit instead of letting the forward die.
+    // ── Cache & idle-session reclaim under page pressure (spec §4.4/5.4) ──
+    // Before prefill starts allocating, make sure the pool can back the
+    // suffix plus the generation budget: unprotected radix leaves first, then
+    // LRU idle resident sessions, then soft-protected radix leaves.
     if rig.pool.is_paged() {
         let suffix_tokens = req.prompt_tokens.len().saturating_sub(prefix_reused);
         let needed_pages = suffix_tokens
@@ -6828,26 +8758,7 @@ fn admit(
         // exclude it explicitly so it is never its own eviction victim.
         let mut exclude: Vec<SessionId> = busy.clone();
         exclude.push(id);
-        loop {
-            let free = rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0);
-            if free >= needed_pages {
-                break;
-            }
-            let Some(victim) = rig.sessions.lru_idle_victim(&exclude) else {
-                break;
-            };
-            if !evict(rig, victim, stats) {
-                break;
-            }
-            lock_stats(stats).note_eviction();
-            if rig.gpu.slot_trace() {
-                eprintln!(
-                    "[slot-trace] evicted idle session {victim:?} for page demand \
-                     ({free} free < {needed_pages} needed)"
-                );
-            }
-        }
-        let free = rig.pool.page_pool().map(|pp| pp.free_pages()).unwrap_or(0);
+        let free = reclaim_pages_for_admit(rig, needed_pages, &exclude, stats, true);
         if free < needed_pages {
             let _ = send_event(
                 &req.reply,
@@ -6860,7 +8771,7 @@ fn admit(
                 },
             );
             release_pin_ticket(rig, &mut pin_ticket);
-            rig.sessions.close(&mut rig.pool, &mut rig.adm, id);
+            abort_cold_admit(rig, id, cold_backup);
             lock_stats(stats).note_rejected();
             return;
         }
@@ -6891,31 +8802,13 @@ fn admit(
                         reason: e,
                     },
                 );
-                rig.sessions.close(&mut rig.pool, &mut rig.adm, id);
+                abort_cold_admit(rig, id, cold_backup);
                 lock_stats(stats).note_rejected();
                 return;
             }
         };
         plan.reused
     };
-    if let Some(sess) = rig.sessions.get_mut(id) {
-        sess.tokens = req.prompt_tokens.clone();
-        sess.convo = req.convo.clone();
-        // An image turn defines the conversation's M-RoPE phase offset for
-        // every later text continuation; a text-only conversation stays 0
-        // (fresh sessions are, but this path also serves continuation-miss
-        // re-prefills, which must not inherit anything stale).
-        sess.rope_delta = req
-            .visual_data
-            .as_ref()
-            .map(|vd| vd.rope_delta)
-            .unwrap_or(0);
-        // Sticky image marker: `rope_delta` is 0 for a thin (single-row/col)
-        // image, so it cannot stand in for "this conversation carries an
-        // image turn". `has_image` is the publish/lookup gate for the prefix
-        // cache (spec §6 X2).
-        sess.has_image = sess.has_image || req.visual_data.is_some();
-    }
 
     if send_event(
         &req.reply,
@@ -6928,9 +8821,9 @@ fn admit(
     .is_err()
     {
         // A prefix hit still holds its PinTicket — release it before
-        // closing so the path does not pin the radix forever.
+        // aborting so the path does not pin the radix forever.
         release_pin_ticket(rig, &mut pin_ticket);
-        rig.sessions.close(&mut rig.pool, &mut rig.adm, id);
+        abort_cold_admit(rig, id, cold_backup);
         return;
     }
 
@@ -6954,12 +8847,13 @@ fn admit(
         frequency_penalty: req.frequency_penalty,
         min_p: req.min_p,
     };
+    install_spec_sampling(rig, slot, &req);
     // Compile the JSON Schema (if present) into a per-request SchemaMatcher
     // cursor (spec §7 G1/G2). The schema was already validated in
     // validate_generate_caps; recompile here to build the per-request
     // mutable cursor. CompiledSchema is immutable and Send+Sync; the
     // SchemaMatcher is request-local mutable state (spec §7.2 G2).
-    let grammar_constraint = req.json_schema.as_ref().and_then(|schema| {
+    let grammar_constraint = if let Some(schema) = req.json_schema.as_ref() {
         match cached_compile_schema(rig, schema) {
             Ok(compiled) => Some(GrammarConstraint {
                 matcher: grammar::json_schema::SchemaMatcher::from_compiled(&compiled),
@@ -6983,15 +8877,31 @@ fn admit(
                     },
                 );
                 release_pin_ticket(rig, &mut pin_ticket);
-                rig.sessions.close(&mut rig.pool, &mut rig.adm, id);
+                abort_cold_admit(rig, id, cold_backup);
                 lock_stats(stats).note_rejected();
-                return None;
+                return;
             }
         }
-    });
-    // If compilation failed and we already sent Rejected, bail out.
-    if req.json_schema.is_some() && grammar_constraint.is_none() {
-        return;
+    } else {
+        None
+    };
+    if let Some(sess) = rig.sessions.get_mut(id) {
+        sess.tokens = req.prompt_tokens.clone();
+        sess.convo = req.convo.clone();
+        // An image turn defines the conversation's M-RoPE phase offset for
+        // every later text continuation; a text-only conversation stays 0
+        // (fresh sessions are, but this path also serves continuation-miss
+        // re-prefills, which must not inherit anything stale).
+        sess.rope_delta = req
+            .visual_data
+            .as_ref()
+            .map(|vd| vd.rope_delta)
+            .unwrap_or(0);
+        // Sticky image marker: `rope_delta` is 0 for a thin (single-row/col)
+        // image, so it cannot stand in for "this conversation carries an
+        // image turn". `has_image` is the publish/lookup gate for the prefix
+        // cache (spec §6 X2).
+        sess.has_image = sess.has_image || req.visual_data.is_some();
     }
     let grammar_constrained = grammar_constraint.is_some();
     if let Some(vd) = req.visual_data {
@@ -7008,6 +8918,7 @@ fn admit(
             patches: vd.patches,
             grid_h: vd.grid_h,
             grid_w: vd.grid_w,
+            images: vd.images,
             n_visual_tokens: vd.n_visual_tokens,
             embeddings: Vec::new(),
             dim: rig.model.config.dim,
@@ -7043,9 +8954,10 @@ fn admit(
                                      // identical output without the overhead.
         let mtp_ok = rig.model.mtp_head.is_some()
             && rig.model.mtp_k > 0
+            && req.visual_data.is_none()
             && !penalized
-            && !request_sampled(&req)
             && !grammar_constrained
+            && req.logprobs_top_k.is_none()
             && reused == 0;
         // DFlash2 admit on the new-session arm: same request-shape gates as
         // MTP, including the reused==0 rule — a radix hit's reused span was
@@ -7071,7 +8983,6 @@ fn admit(
         });
         let dflash_ok = rig.model.dflash.is_some()
             && !penalized
-            && !request_sampled(&req)
             && !grammar_constrained
             && dflash_ctx_fits
             && reused == 0;
@@ -7091,6 +9002,7 @@ fn admit(
     if prefix_hit {
         if let Some(sess) = rig.sessions.get_mut(id) {
             sess.published_boundary = reused;
+            sess.prefix_boundary = sess.prefix_boundary.max(reused);
         }
     }
     let repeat_window_req = effective_repeat_window(
@@ -7108,10 +9020,12 @@ fn admit(
         last_published_boundary: reused,
         grammar: grammar_constraint,
         pin_ticket,
+        logprobs_top_k: req.logprobs_top_k,
     });
     if rig.gpu.slot_trace() {
         eprintln!(
-            "[slot-trace] cold ADMIT session {} slot={} prompt={} tokens",
+            "[slot-trace] cold ADMIT t={:.1}ms session {} slot={} prompt={} tokens",
+            slot_trace_ms(),
             id.0,
             slot.0,
             req.prompt_tokens.len()
@@ -7127,10 +9041,10 @@ fn admit(
     lock_stats(stats).note_admitted();
 }
 
-/// Read the session sweep policy from the process config. The engine already
-/// reads developer config directly; these two keys are process-scoped policy,
-/// like the swap budgets.
-fn session_policy_from_config() -> (Option<std::time::Duration>, usize) {
+/// Read the session sweep and paged idle-reclaim policy from the process
+/// config. The engine already reads developer config directly; these keys are
+/// process-scoped policy, like the swap budgets.
+fn session_policy_from_config() -> (Option<std::time::Duration>, usize, std::time::Duration) {
     let process = hipfire_config::active_or_local_process_config();
     let value = |key: &str| {
         process.values.get(key).and_then(|value| match value {
@@ -7140,6 +9054,7 @@ fn session_policy_from_config() -> (Option<std::time::Duration>, usize) {
     };
     let ttl = value("serve.multi_slot_session_ttl_secs").unwrap_or(3600);
     let max = value("serve.multi_slot_max_sessions").unwrap_or(0);
+    let reclaim_ms = value("serve.paged_idle_reclaim_ms").unwrap_or(0);
     (
         if ttl == 0 {
             None
@@ -7147,6 +9062,7 @@ fn session_policy_from_config() -> (Option<std::time::Duration>, usize) {
             Some(std::time::Duration::from_secs(ttl))
         },
         usize::try_from(max).unwrap_or(usize::MAX),
+        std::time::Duration::from_millis(reclaim_ms),
     )
 }
 
@@ -7156,7 +9072,7 @@ fn session_policy_from_config() -> (Option<std::time::Duration>, usize) {
 /// The TTL is wall-clock and the cap is generous (16 parked conversations per
 /// slot, at least 64): a parked session is only a cache entry, so closing one
 /// costs a cold re-prefill, never correctness.
-fn sweep_sessions(rig: &mut Rig) {
+fn sweep_sessions(rig: &mut Rig) -> usize {
     const CAP_MIN: usize = 64;
     const PER_SLOT: usize = 16;
     let ttl = rig.session_ttl.unwrap_or(std::time::Duration::MAX);
@@ -7173,15 +9089,16 @@ fn sweep_sessions(rig: &mut Rig) {
         cap,
     );
     if closed.is_empty() {
-        return;
+        return 0;
     }
+    let count = closed.len();
     if let Ok(mut ids) = rig.closed_sessions.lock() {
         ids.extend(closed.iter().map(|id| id.0));
     }
     if rig.gpu.slot_trace() {
         eprintln!(
             "[slot-trace] swept {} parked session(s) (ttl {ttl:?}, cap {cap})",
-            closed.len()
+            count
         );
     }
     for id in closed {
@@ -7190,12 +9107,28 @@ fn sweep_sessions(rig: &mut Rig) {
         // normal Close command does the same.)
         let _ = rig.fair_queue.remove(id.0);
     }
+    count
 }
 
-/// Admit the cold path's session. When a matched session's snapshot was lost,
-/// restore marked that session Cold; reopen the same id (it still owns the
-/// conversation identity) instead of minting a new one, which would strand the
-/// old entry in the table forever.
+/// Return a continuation match that must re-enter through [`admit_cold`].
+///
+/// A `Cold` session has no slot and no snapshot: extending it in place is
+/// impossible, and opening a new session would strand the parked row until
+/// the TTL/cap sweep (one leak per user turn after an idle gap). Both the
+/// user-turn and tool-result matchers can produce one, so the routing decision
+/// lives here rather than in either matcher's arm.
+fn matched_cold_session(sessions: &SessionTable, matched: Option<SessionId>) -> Option<SessionId> {
+    matched.filter(|id| {
+        sessions
+            .get(*id)
+            .is_some_and(|s| s.residency == Residency::Cold)
+    })
+}
+
+/// Admit the cold path's session. A matched session may be Cold because its
+/// snapshot was lost or because the idle paged reclaim parked it; reopen the
+/// same id (it still owns conversation identity and tokens) instead of
+/// minting a new one, which would strand the old entry in the table forever.
 fn admit_cold(
     rig: &mut Rig,
     reuse: &mut Option<SessionId>,
@@ -7227,41 +9160,56 @@ fn evict(rig: &mut Rig, victim: SessionId, stats: &Arc<Mutex<EngineStats>>) -> b
 
     let stream_image = rig.model.dn_states[slot.0].stream.image();
     let dn_refs = dn_buffers(&rig.model.dn_states[slot.0]);
-    let snap = capture_slot(
-        &mut rig.gpu,
-        &rig.pool,
-        slot,
-        &rig.model.k_arenas,
-        &rig.model.v_arenas,
-        &dn_refs,
-        &tokens,
-        rig.stamp,
-    );
+    let snap = {
+        let layout = rig.model.paged_vmm.as_ref().map(|m| m.page_layout());
+        capture_slot_mapped(
+            &mut rig.gpu,
+            &rig.pool,
+            slot,
+            &rig.model.k_arenas,
+            &rig.model.v_arenas,
+            &dn_refs,
+            &tokens,
+            rig.stamp,
+            layout,
+        )
+    };
     drop(dn_refs);
 
     let evicted = match snap {
-        Ok(snap) => match rig.swap.park(victim.0, snap) {
-            Ok(()) => {
-                rig.parked_streams.insert(victim.0, stream_image);
-                let sessions = &rig.sessions;
-                rig.parked_streams
-                    .retain(|key, _| sessions.get(SessionId(*key)).is_some());
-                rig.sessions
-                    .mark_swapped(&mut rig.pool, &mut rig.adm, victim);
-                true
-            }
-            Err(e) => {
-                warn_once(
-                    &SWAP_PARK_WARNED,
-                    &format!(
-                        "swap park failed for session {}: {e}; the session is Cold and will re-prefill",
-                        victim.0
-                    ),
+        Ok(snap) => {
+            if rig.gpu.slot_trace() {
+                eprintln!(
+                    "[slot-trace] swap-out session {} slot={} seq_len={} bytes={}",
+                    victim.0,
+                    slot.0,
+                    snap.seq_len,
+                    snap.payload.len()
                 );
-                rig.sessions.mark_cold(&mut rig.pool, &mut rig.adm, victim);
-                true
             }
-        },
+            match rig.swap.park(victim.0, snap) {
+                Ok(()) => {
+                    rig.parked_streams.insert(victim.0, stream_image);
+                    let sessions = &rig.sessions;
+                    rig.parked_streams
+                        .retain(|key, _| sessions.get(SessionId(*key)).is_some());
+                    rig.sessions
+                        .mark_swapped(&mut rig.pool, &mut rig.adm, victim);
+                    true
+                }
+                Err(e) => {
+                    warn_once(
+                        &SWAP_PARK_WARNED,
+                        &format!(
+                            "swap park failed for session {}: {e}; the session is Cold and will re-prefill",
+                            victim.0
+                        ),
+                    );
+                    rig.sessions.mark_cold(&mut rig.pool, &mut rig.adm, victim);
+                    true
+                }
+            }
+        }
         Err(e) => {
             warn_once(
                 &SWAP_PARK_WARNED,
@@ -7300,18 +9248,56 @@ fn restore(rig: &mut Rig, id: SessionId, slot: SlotId, stats: &Arc<Mutex<EngineS
     }
     match rig.swap.unpark(id.0) {
         Ok(snap) => {
-            let dn_refs = dn_buffers(&rig.model.dn_states[slot.0]);
-            let r = restore_slot(
-                &mut rig.gpu,
-                &mut rig.pool,
-                slot,
-                &rig.model.k_arenas,
-                &rig.model.v_arenas,
-                &dn_refs,
-                &snap,
-                rig.stamp,
-            );
-            drop(dn_refs);
+            let r = if rig.model.paged_vmm.is_some() {
+                let layout = rig.model.paged_vmm.as_ref().map(|m| m.page_layout());
+                match rig.pool.provision_pages_for(slot, snap.seq_len) {
+                    Err(e) => Err(SwapError::Gpu(e)),
+                    Ok(()) => match sync_paged_vmm(rig) {
+                        Err(e) => Err(SwapError::Gpu(e.to_string())),
+                        Ok(()) => {
+                            let dn_refs = dn_buffers(&rig.model.dn_states[slot.0]);
+                            let r = restore_slot_mapped(
+                                &mut rig.gpu,
+                                &mut rig.pool,
+                                slot,
+                                &rig.model.k_arenas,
+                                &rig.model.v_arenas,
+                                &dn_refs,
+                                &snap,
+                                rig.stamp,
+                                layout,
+                            );
+                            drop(dn_refs);
+                            r
+                        }
+                    },
+                }
+            } else {
+                let dn_refs = dn_buffers(&rig.model.dn_states[slot.0]);
+                let r = restore_slot(
+                    &mut rig.gpu,
+                    &mut rig.pool,
+                    slot,
+                    &rig.model.k_arenas,
+                    &rig.model.v_arenas,
+                    &dn_refs,
+                    &snap,
+                    rig.stamp,
+                );
+                drop(dn_refs);
+                r
+            };
+            // Publish the restored frontier in the pool's descriptor. The
+            // arena restore does this itself; the VMM restore writes the
+            // owner but has no pool. Without it `begin_turn` reads `held = 0`
+            // and re-prefills the entire conversation after every swap-in.
+            let r = match r {
+                Ok(()) => rig
+                    .pool
+                    .set_seq_len(slot, snap.seq_len)
+                    .map_err(|e| SwapError::Gpu(e.to_string())),
+                Err(e) => Err(e),
+            };
             // The cursors parked with the tensors; a missing or mismatching
             // image fails closed to Cold below (never a guessed position).
             let stream_applied: Result<(), String> = match rig.parked_streams.remove(&id.0) {
@@ -7335,6 +9321,12 @@ fn restore(rig: &mut Rig, id: SessionId, slot: SlotId, stats: &Arc<Mutex<EngineS
             let r = r.map_err(|e| e.to_string()).and_then(|()| stream_applied);
             match r {
                 Ok(()) => {
+                    if rig.gpu.slot_trace() {
+                        eprintln!(
+                            "[slot-trace] swap-in session {} slot={} seq_len={}",
+                            id.0, slot.0, snap.seq_len
+                        );
+                    }
                     rig.sessions.mark_resident(id, slot, snap.seq_len);
                     lock_stats(stats).note_swap(&rig.swap);
                     true
@@ -7347,6 +9339,12 @@ fn restore(rig: &mut Rig, id: SessionId, slot: SlotId, stats: &Arc<Mutex<EngineS
                             id.0
                         ),
                     );
+                    if rig.gpu.slot_trace() {
+                        eprintln!(
+                            "[slot-trace] swap-in FAILED session {} slot={}: {e}",
+                            id.0, slot.0
+                        );
+                    }
                     rig.sessions.mark_cold(&mut rig.pool, &mut rig.adm, id);
                     lock_stats(stats).note_swap(&rig.swap);
                     false
@@ -7372,6 +9370,313 @@ fn restore(rig: &mut Rig, id: SessionId, slot: SlotId, stats: &Arc<Mutex<EngineS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_wait_zero_grace_keeps_the_immediate_reclaim() {
+        let since = std::time::Instant::now();
+        // No TTL: block without a deadline, exactly as the old recv() path.
+        assert_eq!(
+            idle_wait(since, since, std::time::Duration::ZERO, None),
+            (None, true)
+        );
+        // With a TTL: reuse the periodic sweep as the wake, as before.
+        let ttl = std::time::Duration::from_secs(5);
+        assert_eq!(
+            idle_wait(since, since, std::time::Duration::ZERO, Some(ttl)),
+            (Some(ttl), true)
+        );
+    }
+
+    #[test]
+    fn idle_wait_wakes_at_the_earlier_of_grace_and_ttl() {
+        let since = std::time::Instant::now();
+        let grace = std::time::Duration::from_secs(30);
+        let ttl = std::time::Duration::from_secs(5);
+        // At the start of the window the TTL sweep is the earlier wake.
+        assert_eq!(
+            idle_wait(since, since, grace, Some(ttl)),
+            (Some(ttl), false)
+        );
+        // 28 s in, the 2 s left of grace wins over the 5 s TTL interval.
+        assert_eq!(
+            idle_wait(
+                since + std::time::Duration::from_secs(28),
+                since,
+                grace,
+                Some(ttl)
+            ),
+            (Some(std::time::Duration::from_secs(2)), false)
+        );
+        // Without a TTL the sole wake is the grace deadline.
+        assert_eq!(idle_wait(since, since, grace, None), (Some(grace), false));
+        assert_eq!(
+            idle_wait(
+                since + std::time::Duration::from_secs(29),
+                since,
+                grace,
+                None
+            ),
+            (Some(std::time::Duration::from_secs(1)), false)
+        );
+    }
+
+    #[test]
+    fn idle_wait_reports_due_and_does_not_spin_after_the_deadline() {
+        let since = std::time::Instant::now();
+        let grace = std::time::Duration::from_secs(30);
+        let late = since + std::time::Duration::from_secs(31);
+        // No TTL: due once, then the caller blocks on recv() with no deadline.
+        assert_eq!(idle_wait(late, since, grace, None), (None, true));
+        // With a TTL: still due, but the sweep interval bounds the wake so a
+        // wake that finds no command does not spin.
+        let ttl = std::time::Duration::from_secs(1);
+        assert_eq!(idle_wait(late, since, grace, Some(ttl)), (Some(ttl), true));
+    }
+    #[test]
+    fn multi_slot_scratch_rows_keep_a_whole_chunk_per_slab_slot() {
+        // Paged: the shared total budget.
+        assert_eq!(multi_slot_scratch_rows(1024, 4, 4, true), 1024);
+        assert_eq!(multi_slot_scratch_rows(32, 4, 4, true), 256);
+        // Fixed slab: every slot may prefill a whole chunk in one step, so a
+        // prompt's chunk boundaries never depend on its companions.
+        assert_eq!(multi_slot_scratch_rows(1024, 4, 4, false), 4096);
+        assert_eq!(multi_slot_scratch_rows(1024, 1, 1, false), 1024);
+        // A verify window wider than the chunk still fits per slot.
+        assert_eq!(multi_slot_scratch_rows(8, 16, 4, false), 64);
+    }
+
+    #[test]
+    fn multi_slot_prefill_rows_share_one_total_budget() {
+        // One full chunk for a single prefilling slot; not one per slot.
+        assert_eq!(multi_slot_prefill_rows(1024, 4), 1024);
+        assert_eq!(multi_slot_prefill_rows(512, 4), 512);
+        assert_eq!(multi_slot_prefill_rows(1024, 1), 1024);
+        // Every slot's verify rows still fit when the chunk is smaller.
+        assert_eq!(multi_slot_prefill_rows(32, 4), 256);
+        assert_eq!(multi_slot_prefill_rows(64, 8), 512);
+        // Saturating: an absurd slot count must not wrap or panic.
+        assert!(multi_slot_prefill_rows(1024, usize::MAX) >= 1024);
+    }
+
+    #[test]
+    fn vmm_cow_offset_matches_the_kernel_and_refuses_a_mismatched_page() {
+        let layout = VmmPageLayout {
+            page_tokens: 128,
+            page_bytes: 139_264,
+            granule_bytes: 2 * 1024 * 1024,
+            pages_per_granule: 15,
+            n_pages: 30,
+            n_granules: 2,
+        };
+        // Page 15 is the first page of the next granule, not 15 * page_bytes.
+        assert_eq!(
+            cow_offset(15, layout.page_bytes, Some(layout)),
+            Some(layout.granule_bytes)
+        );
+        assert_eq!(
+            cow_offset(14, layout.page_bytes, Some(layout)),
+            Some(14 * layout.page_bytes)
+        );
+        assert_eq!(cow_offset(15, layout.page_bytes - 1, Some(layout)), None);
+        assert_eq!(cow_offset(3, 64, None), Some(192));
+    }
+
+    #[test]
+    fn paged_vmm_backend_refuses_unknown_spellings() {
+        assert_eq!(select_paged_vmm_backend(None, "vmm").unwrap(), true);
+        assert_eq!(select_paged_vmm_backend(None, "arena").unwrap(), false);
+        assert_eq!(
+            select_paged_vmm_backend(Some("VMM"), "arena").unwrap(),
+            true
+        );
+        assert_eq!(
+            select_paged_vmm_backend(Some(" arena "), "vmm").unwrap(),
+            false
+        );
+        // An empty override does not hide the configured backend.
+        assert_eq!(select_paged_vmm_backend(Some("  "), "vmm").unwrap(), true);
+        let err = select_paged_vmm_backend(Some("vm"), "vmm").unwrap_err();
+        assert!(err.contains("vm"), "{err}");
+        assert!(select_paged_vmm_backend(None, "paged").is_err());
+    }
+
+    #[test]
+    fn kv_backend_vmm_is_the_shared_page_pool() {
+        let both = resolve_slot_kv_storage(true, true, true, None, false, false).unwrap();
+        assert!(both.paged_vmm);
+        assert_eq!(both.paged_pages, Some(0));
+
+        // `--kv-backend vmm` alone is NOT an opt-in: the request must name the
+        // shared pool (`serve.multi_slot_paged`) or the load is refused, so an
+        // alias never lands on a cache the request did not name.
+        let from_kv = resolve_slot_kv_storage(true, false, false, None, false, false)
+            .expect_err("bare kv_backend=vmm must be refused");
+        assert!(from_kv.contains("multi_slot_paged"), "{from_kv}");
+
+        // The paged-backend spelling is the same pool.
+        let from_paged =
+            resolve_slot_kv_storage(false, true, true, Some(64), false, false).unwrap();
+        assert!(from_paged.paged_vmm);
+        assert_eq!(from_paged.paged_pages, Some(64));
+
+        // Legacy KV still has the slab route and the preallocated page pool.
+        let slabs = resolve_slot_kv_storage(false, false, false, None, false, false).unwrap();
+        assert!(!slabs.paged_vmm);
+        assert_eq!(slabs.paged_pages, None);
+        let arena = resolve_slot_kv_storage(false, false, true, Some(32), false, false).unwrap();
+        assert!(!arena.paged_vmm);
+        assert_eq!(arena.paged_pages, Some(32));
+
+        let off = resolve_slot_kv_storage(true, true, true, None, false, true).unwrap_err();
+        assert!(off.contains("HIPFIRE_SLOTS_PAGED=0"), "{off}");
+        let vl = resolve_slot_kv_storage(true, false, true, None, true, false).unwrap_err();
+        assert!(vl.contains("HIPFIRE_VL_SEQUENTIAL=1"), "{vl}");
+    }
+
+    #[test]
+    fn slots_model_arch_names_dense_and_moe() {
+        assert_eq!(slots_model_arch(5), "qwen3_5");
+        assert_eq!(slots_model_arch(6), "qwen3_5_moe");
+        assert_eq!(slots_model_arch(0), "qwen3_5");
+    }
+
+    #[test]
+    fn slots_redline_default_admits_moe_like_sequential() {
+        // The slots body takes the same automatic default as the sequential
+        // loader, MoE included: the parity receipt is a 320-token
+        // byte-identical gfx1100 qwen3_5_moe decode (see
+        // `configure_slots_redline`).
+        assert_eq!(slots_model_arch(6), "qwen3_5_moe");
+        // The automatic default keys on the model's RESOLVED route SKU and
+        // dense weight format, never on the file name; `configure_slots_redline`
+        // passes the same `route_sku::identify_path` identity the daemon derives.
+        for arch in ["qwen3_5", slots_model_arch(6)] {
+            assert!(hipfire_runtime::config::retained_redline_default(
+                "gfx1100",
+                arch,
+                Some(hipfire_runtime::route_sku::RouteSku::Mq4r),
+                None,
+                1,
+                1,
+                1,
+                hipfire_runtime::config::AttachedDraft::None
+            ));
+            // No resolved SKU keeps the HIP graph.
+            assert!(!hipfire_runtime::config::retained_redline_default(
+                "gfx1100",
+                arch,
+                None,
+                None,
+                1,
+                1,
+                1,
+                hipfire_runtime::config::AttachedDraft::None
+            ));
+        }
+        // Still fail-closed where the shared predicate withholds it: no
+        // resolved SKU, or expert parallelism.
+        assert!(!hipfire_runtime::config::retained_redline_default(
+            "gfx1100",
+            "qwen3_5_moe",
+            None,
+            None,
+            1,
+            1,
+            1,
+            hipfire_runtime::config::AttachedDraft::None
+        ));
+        assert!(!hipfire_runtime::config::retained_redline_default(
+            "gfx1100",
+            "qwen3_5_moe",
+            Some(hipfire_runtime::route_sku::RouteSku::Mq4r),
+            None,
+            1,
+            1,
+            2,
+            hipfire_runtime::config::AttachedDraft::None
+        ));
+    }
+
+    #[test]
+    fn split_isolated_prefill_keeps_other_slots_and_side_arrays() {
+        let batch = SlotBatch {
+            m_per_slot: vec![2, 1, 3],
+            tokens: vec![10, 11, 20, 30, 31, 32],
+            positions: vec![0, 1, 7, 2, 3, 4],
+            row_slot: vec![0, 0, 1, 2, 2, 2],
+            pos3: vec![[0; 3], [1; 3], [7; 3], [2; 3], [3; 3], [4; 3]],
+            ext_emb: vec![-1, -1, 0, -1, -1, -1],
+        };
+        let (iso, rest) = split_isolated_prefill(&batch, &[true, false, true]);
+        assert_eq!(iso.len(), 2);
+        assert_eq!(iso[0].m_per_slot, vec![2, 0, 0]);
+        assert_eq!(iso[0].tokens, vec![10, 11]);
+        assert_eq!(iso[0].positions, vec![0, 1]);
+        assert_eq!(iso[0].row_slot, vec![0, 0]);
+        assert_eq!(iso[0].ext_emb, vec![-1, -1]);
+        assert_eq!(iso[1].m_per_slot, vec![0, 0, 3]);
+        assert_eq!(iso[1].tokens, vec![30, 31, 32]);
+        assert_eq!(rest.m_per_slot, vec![0, 1, 0]);
+        assert_eq!(rest.tokens, vec![20]);
+        assert_eq!(rest.positions, vec![7]);
+        assert_eq!(rest.pos3, vec![[7; 3]]);
+        assert_eq!(rest.ext_emb, vec![0]);
+        let merged = merge_isolated_prefills(&iso);
+        assert_eq!(merged.m_per_slot, vec![2, 0, 3]);
+        assert_eq!(merged.tokens, vec![10, 11, 30, 31, 32]);
+        assert_eq!(merged.positions, vec![0, 1, 2, 3, 4]);
+        assert_eq!(merged.row_slot, vec![0, 0, 2, 2, 2]);
+        assert_eq!(merged.total_rows(), 5);
+    }
+
+    #[test]
+    fn paged_decode_redline_ok_rejects_a_live_prefill_row() {
+        let mixed = SlotBatch {
+            m_per_slot: vec![1, 1],
+            tokens: vec![1, 2],
+            positions: vec![4, 4],
+            row_slot: vec![0, 1],
+            ..SlotBatch::default()
+        };
+        assert!(paged_decode_redline_ok(&mixed, &[false, false]));
+        assert!(!paged_decode_redline_ok(&mixed, &[true, false]));
+        assert!(!paged_decode_redline_ok(&mixed, &[false, true]));
+
+        // A prefill flag on an idle slot does not block the live decode slot.
+        let decode = SlotBatch {
+            m_per_slot: vec![0, 1],
+            tokens: vec![2],
+            positions: vec![4],
+            row_slot: vec![1],
+            ..SlotBatch::default()
+        };
+        assert!(paged_decode_redline_ok(&decode, &[true, false]));
+
+        // One-token prompt tail: shape matches decode, admission does not.
+        let tail = SlotBatch {
+            m_per_slot: vec![1],
+            tokens: vec![9],
+            positions: vec![1024],
+            row_slot: vec![0],
+            ..SlotBatch::default()
+        };
+        assert!(!paged_decode_redline_ok(&tail, &[true]));
+        assert!(!paged_decode_redline_ok(&SlotBatch::default(), &[false]));
+    }
+
+    #[test]
+    fn paged_pool_pages_from_free_reserves_headroom_and_caps_at_slot_capacity() {
+        // 10 GiB free, ~4.25 MiB/page, cap 8192: (10 GiB - 512 MiB)/4.25 MiB.
+        let pages = paged_pool_pages_from_free(10 << 30, 4_456_448, 8192);
+        assert!(pages > 2000 && pages < 8192, "{pages}");
+        // More free than the slots can ever use: the cap wins.
+        assert_eq!(paged_pool_pages_from_free(1 << 40, 4_456_448, 2048), 2048);
+        // Below the reserve: one page, never zero or a panic.
+        assert_eq!(paged_pool_pages_from_free(0, 4_456_448, 8192), 1);
+        assert_eq!(paged_pool_pages_from_free(1024, 4_456_448, 8192), 1);
+        // Defensive: a zero page size must not divide by zero.
+        assert_eq!(paged_pool_pages_from_free(1 << 30, 0, 8192), 1);
+    }
 
     #[test]
     fn slot_snapshot_kv_tags_are_stable_and_unique() {
@@ -7685,6 +9990,7 @@ mod tests {
         // bumped epoch must differ from the pre-reset domain (spec §4.6:
         // "unload/reload advances the epoch and invalidates lookups").
         use hipfire_runtime::serve_contract::{CacheDomain, DeviceTopology, SharingNamespace};
+        use hipfire_runtime::spec::{request_rng_state, SpecRequestConfig};
         let mk = |epoch: u64| CacheDomain {
             model_content_digest: vec![1, 2, 3],
             model_load_epoch: 0,
@@ -7989,6 +10295,396 @@ mod tests {
         );
         assert_eq!(run.token_ids, vec![0, 1, 2, 3], "forced tokens are t,r,u,e");
     }
+
+    #[test]
+    fn continuation_cold_match_routes_to_cold_reentry_not_resident_extend() {
+        // CPU-level model of admit's match routing: after the idle paged
+        // reclaim parks a session Cold, the next USER turn still matches its
+        // convo and must take the cold path under the same id, not mint a new
+        // session and leave a row behind.
+        let mut pool = SlotPool::new(2, 4096, 1088).unwrap();
+        let mut adm = AdmissionController::new(
+            ModelFootprint {
+                weights_bytes: 0,
+                kv_bytes_per_token: 1024,
+                pinned_host_bytes: 0,
+            },
+            32 * 1024 * 1024 * 1024,
+        );
+        let mut sessions = SessionTable::default();
+        let id = sessions.open(&mut pool, &mut adm, 1024).unwrap();
+        {
+            let s = sessions.get_mut(id).unwrap();
+            s.convo = vec![11];
+            s.tokens = vec![1, 2, 3];
+        }
+        let want = [11, 22];
+        let resident = sessions.find_continuation(&want, &[]);
+        assert_eq!(resident, Some(id));
+        assert_eq!(matched_cold_session(&sessions, resident), None);
+
+        sessions.mark_swapped(&mut pool, &mut adm, id);
+        assert_eq!(
+            matched_cold_session(&sessions, sessions.find_continuation(&want, &[])),
+            None,
+            "a swapped session is restored and extended in place"
+        );
+
+        sessions.mark_cold(&mut pool, &mut adm, id);
+        let cold = sessions.find_continuation(&want, &[]);
+        assert_eq!(cold, Some(id), "the parked id must still match");
+        assert_eq!(matched_cold_session(&sessions, cold), Some(id));
+        assert_eq!(
+            sessions.reopen_cold(&mut pool, &mut adm, id, 1024).unwrap(),
+            id,
+            "cold re-entry reuses the same row"
+        );
+        assert_eq!(sessions.active(), 1, "no new session was minted");
+    }
+
+    fn test_swap_snapshot() -> hipfire_runtime::swap::snapshot::SlotSnapshot {
+        let payload = vec![0x5Au8; 64];
+        let checksum = hipfire_runtime::swap::snapshot::checksum_of(&payload);
+        hipfire_runtime::swap::snapshot::SlotSnapshot {
+            stamp: SnapshotStamp {
+                model_hash: 1,
+                instance_id: 1,
+                kv_dtype_tag: 1,
+                per_pos_bytes: 4,
+                per_pos_v_bytes: 4,
+                n_fa_layers: 1,
+                dn_layout_version: 1,
+                cap: 64,
+                dn_bytes: 56,
+            },
+            seq_len: 1,
+            tokens: vec![1],
+            payload,
+            checksum,
+        }
+    }
+
+    fn test_stream_image() -> crate::qwen35::weights::GdnStreamImage {
+        crate::qwen35::weights::GdnStreamImage {
+            identity: crate::qwen35::weights::GdnStreamIdentity {
+                schema_version: 1,
+                recipe_id: 42,
+                geometry: None,
+                lanes: 1,
+                layers: 0,
+            },
+            meta: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn release_idle_sessions_skips_cold_sessions_and_only_counts_resident() {
+        let n_slots = 4;
+        let mut pool = SlotPool::new(n_slots, 4096, 1088).unwrap();
+        let mut adm = AdmissionController::new(
+            ModelFootprint {
+                weights_bytes: 0,
+                kv_bytes_per_token: 1024,
+                pinned_host_bytes: 0,
+            },
+            32 * 1024 * 1024 * 1024,
+        );
+        let mut sessions = SessionTable::default();
+        let dir =
+            std::env::temp_dir().join(format!("hipfire-release-idle-cold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut swap = SwapManager::new(dir.clone(), 64 * 1024, 0).unwrap();
+        let mut fair_queue = FairQueue::new(1024, n_slots as u64, 64).unwrap();
+        let mut parked_streams = std::collections::HashMap::new();
+
+        let cold1 = sessions.open(&mut pool, &mut adm, 1024).unwrap();
+        let cold2 = sessions.open(&mut pool, &mut adm, 1024).unwrap();
+        let res = sessions.open(&mut pool, &mut adm, 1024).unwrap();
+        sessions.mark_cold(&mut pool, &mut adm, cold1);
+        sessions.mark_cold(&mut pool, &mut adm, cold2);
+
+        // 1 Resident + 2 Cold -> only the 1 Resident session is reclaimed.
+        let released = release_idle_sessions_in(
+            &mut sessions,
+            &mut pool,
+            &mut adm,
+            &mut swap,
+            &mut fair_queue,
+            &mut parked_streams,
+            n_slots,
+        );
+        assert_eq!(released, 1, "only resident sessions must be counted");
+        assert_eq!(sessions.get(res).unwrap().residency, Residency::Cold);
+        assert!(sessions.get(res).unwrap().slot.is_none());
+        assert_eq!(sessions.get(cold1).unwrap().residency, Residency::Cold);
+        assert_eq!(sessions.get(cold2).unwrap().residency, Residency::Cold);
+        assert_eq!(sessions.active(), 3);
+
+        // Second idle pass with only Cold sessions -> returns 0, no recounting.
+        let released_again = release_idle_sessions_in(
+            &mut sessions,
+            &mut pool,
+            &mut adm,
+            &mut swap,
+            &mut fair_queue,
+            &mut parked_streams,
+            n_slots,
+        );
+        assert_eq!(released_again, 0, "cold sessions must not be recounted");
+
+        drop(swap);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_idle_sessions_preserves_swapped_sessions_and_parked_streams() {
+        let n_slots = 4;
+        let mut pool = SlotPool::new(n_slots, 4096, 1088).unwrap();
+        let mut adm = AdmissionController::new(
+            ModelFootprint {
+                weights_bytes: 0,
+                kv_bytes_per_token: 1024,
+                pinned_host_bytes: 0,
+            },
+            32 * 1024 * 1024 * 1024,
+        );
+        let mut sessions = SessionTable::default();
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-release-idle-swapped-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut swap = SwapManager::new(dir.clone(), 64 * 1024, 0).unwrap();
+        let mut fair_queue = FairQueue::new(1024, n_slots as u64, 64).unwrap();
+        let mut parked_streams = std::collections::HashMap::new();
+
+        let swapped = sessions.open(&mut pool, &mut adm, 1024).unwrap();
+        let res = sessions.open(&mut pool, &mut adm, 1024).unwrap();
+
+        swap.park(swapped.0, test_swap_snapshot()).unwrap();
+        parked_streams.insert(swapped.0, test_stream_image());
+        sessions.mark_swapped(&mut pool, &mut adm, swapped);
+        // Also plant a stale stream image on the resident session to confirm
+        // resident cleanup removes it without touching the swapped session.
+        parked_streams.insert(res.0, test_stream_image());
+
+        let released = release_idle_sessions_in(
+            &mut sessions,
+            &mut pool,
+            &mut adm,
+            &mut swap,
+            &mut fair_queue,
+            &mut parked_streams,
+            n_slots,
+        );
+        assert_eq!(released, 1, "only the resident session should be reclaimed");
+        assert_eq!(sessions.get(res).unwrap().residency, Residency::Cold);
+        assert!(!parked_streams.contains_key(&res.0));
+
+        // Swapped session survives completely intact.
+        let s = sessions.get(swapped).unwrap();
+        assert_eq!(s.residency, Residency::Swapped);
+        assert!(s.slot.is_none());
+        assert_eq!(
+            swap.store().tier_of(swapped.0),
+            Some("host"),
+            "swapped snapshot must remain in the swap store"
+        );
+        assert!(
+            parked_streams.contains_key(&swapped.0),
+            "swapped session's parked GDN stream image must remain untouched"
+        );
+
+        // Subsequent idle pass with only Swapped + Cold returns 0 and preserves swap.
+        let released_again = release_idle_sessions_in(
+            &mut sessions,
+            &mut pool,
+            &mut adm,
+            &mut swap,
+            &mut fair_queue,
+            &mut parked_streams,
+            n_slots,
+        );
+        assert_eq!(released_again, 0);
+        assert_eq!(sessions.get(swapped).unwrap().residency, Residency::Swapped);
+        assert_eq!(swap.store().tier_of(swapped.0), Some("host"));
+        assert!(parked_streams.contains_key(&swapped.0));
+
+        drop(swap);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_idle_reclaim_on_sweep_rearms_only_when_paged_and_swept() {
+        let mut reclaimed = true;
+        reset_idle_reclaim_on_sweep(0, true, &mut reclaimed);
+        assert!(
+            reclaimed,
+            "zero swept sessions must leave idle_reclaimed alone"
+        );
+
+        reset_idle_reclaim_on_sweep(2, false, &mut reclaimed);
+        assert!(reclaimed, "non-paged pool must not rearm idle_reclaimed");
+
+        reset_idle_reclaim_on_sweep(1, true, &mut reclaimed);
+        assert!(
+            !reclaimed,
+            "sweeping >=1 session on paged pool must rearm reclaim"
+        );
+
+        // Already false stays false.
+        reset_idle_reclaim_on_sweep(3, true, &mut reclaimed);
+        assert!(!reclaimed);
+    }
+
+    #[test]
+    fn note_idle_command_transitions() {
+        let t0 = std::time::Instant::now();
+
+        // Submit resets both idle_since and idle_reclaimed.
+        let mut idle_since = Some(t0);
+        let mut idle_reclaimed = true;
+        note_idle_command_kind(
+            IdleCommandKind::Submit,
+            true,
+            true,
+            &mut idle_since,
+            &mut idle_reclaimed,
+        );
+        assert!(idle_since.is_none());
+        assert!(!idle_reclaimed);
+
+        // CancelWaiting touches neither.
+        let mut idle_since = Some(t0);
+        let mut idle_reclaimed = true;
+        note_idle_command_kind(
+            IdleCommandKind::CancelWaiting,
+            true,
+            true,
+            &mut idle_since,
+            &mut idle_reclaimed,
+        );
+        assert_eq!(idle_since, Some(t0));
+        assert!(idle_reclaimed);
+
+        // Reset touches neither.
+        let mut idle_since = Some(t0);
+        let mut idle_reclaimed = true;
+        note_idle_command_kind(
+            IdleCommandKind::Reset,
+            true,
+            true,
+            &mut idle_since,
+            &mut idle_reclaimed,
+        );
+        assert_eq!(idle_since, Some(t0));
+        assert!(idle_reclaimed);
+
+        // Close on an existing session on a paged prefix-cached rig clears
+        // idle_reclaimed while preserving idle_since.
+        let mut idle_since = Some(t0);
+        let mut idle_reclaimed = true;
+        note_idle_command_kind(
+            IdleCommandKind::Close {
+                session_exists: true,
+            },
+            true,
+            true,
+            &mut idle_since,
+            &mut idle_reclaimed,
+        );
+        assert_eq!(idle_since, Some(t0));
+        assert!(!idle_reclaimed);
+
+        // Close on a missing session touches neither.
+        let mut idle_since = Some(t0);
+        let mut idle_reclaimed = true;
+        note_idle_command_kind(
+            IdleCommandKind::Close {
+                session_exists: false,
+            },
+            true,
+            true,
+            &mut idle_since,
+            &mut idle_reclaimed,
+        );
+        assert_eq!(idle_since, Some(t0));
+        assert!(idle_reclaimed);
+
+        // Close on non-paged or without prefix_cache touches neither.
+        for (is_paged, prefix_cache) in [(false, true), (true, false)] {
+            let mut idle_since = Some(t0);
+            let mut idle_reclaimed = true;
+            note_idle_command_kind(
+                IdleCommandKind::Close {
+                    session_exists: true,
+                },
+                is_paged,
+                prefix_cache,
+                &mut idle_since,
+                &mut idle_reclaimed,
+            );
+            assert_eq!(idle_since, Some(t0));
+            assert!(idle_reclaimed);
+        }
+    }
+
+    #[test]
+    fn abort_cold_admit_restores_reopened_cold_session_and_closes_fresh_session() {
+        let n_slots = 2;
+        let mut pool = SlotPool::new(n_slots, 4096, 1088).unwrap();
+        let mut adm = AdmissionController::new(
+            ModelFootprint {
+                weights_bytes: 0,
+                kv_bytes_per_token: 1024,
+                pinned_host_bytes: 0,
+            },
+            32 * 1024 * 1024 * 1024,
+        );
+        let mut sessions = SessionTable::default();
+
+        // Seed a session, park it Cold with saved tokens and prefix_boundary,
+        // then reopen it (which clears tokens and prefix_boundary).
+        let cold_id = sessions.open(&mut pool, &mut adm, 1024).unwrap();
+        {
+            let s = sessions.get_mut(cold_id).unwrap();
+            s.tokens = vec![10, 20, 30, 40];
+            s.prefix_boundary = 256;
+            s.published_boundary = 256;
+            s.convo = vec![111];
+        }
+        sessions.mark_cold(&mut pool, &mut adm, cold_id);
+        let cold_backup = sessions
+            .get(cold_id)
+            .map(|s| (cold_id, s.tokens.clone(), s.prefix_boundary));
+        sessions
+            .reopen_cold(&mut pool, &mut adm, cold_id, 1024)
+            .unwrap();
+        assert_eq!(
+            sessions.get(cold_id).unwrap().residency,
+            Residency::Resident
+        );
+        assert!(sessions.get(cold_id).unwrap().tokens.is_empty());
+        assert_eq!(sessions.get(cold_id).unwrap().prefix_boundary, 0);
+
+        // Aborting the reopened Cold admit restores Cold residency, tokens, and
+        // prefix_boundary while returning its slot and grant.
+        abort_cold_admit_in(&mut sessions, &mut pool, &mut adm, cold_id, cold_backup);
+        let restored = sessions
+            .get(cold_id)
+            .expect("reopened Cold session must survive abort");
+        assert_eq!(restored.residency, Residency::Cold);
+        assert!(restored.slot.is_none());
+        assert_eq!(restored.tokens, vec![10, 20, 30, 40]);
+        assert_eq!(restored.prefix_boundary, 256);
+        assert_eq!(restored.published_boundary, 0);
+        assert_eq!(restored.convo, vec![111]);
+
+        // Aborting a fresh session (cold_backup == None) closes it completely.
+        let fresh_id = sessions.open(&mut pool, &mut adm, 1024).unwrap();
+        abort_cold_admit_in(&mut sessions, &mut pool, &mut adm, fresh_id, None);
+        assert!(sessions.get(fresh_id).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -8177,4 +10873,14 @@ mod mtp_spill_decline_tests {
         assert_eq!(slot_mtp_k(MtpMode::On, 4, false), 4);
         assert_eq!(slot_mtp_k(MtpMode::On, 0, false), 0);
     }
+}
+
+/// Milliseconds since the first `[slot-trace]` timing call
+/// (`HIPFIRE_SLOT_TRACE=1`), so admission and step-packing lines share one clock.
+fn slot_trace_ms() -> f64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1e3
 }

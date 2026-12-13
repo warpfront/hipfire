@@ -1,0 +1,23 @@
+Qwen4-35B-A3B prefill on R9700 (gfx1201), MQ6-trunk GPTQ3 artifact, `hipfire bench --matrix --ctx 128 --tg 1 --runs 5 --warmups 2 --spec off`,
+one fresh process per arm, order A1 B1 B2 A2, prefill tok/s medians, exclusive timing-class card.
+A = build without the 35B fused HC prefill kernels (split-K HC down chain + unfused mixer) in both sweeps.
+
+Sweep 1 - B = 35B fused HC prefill kernels, fused HC down taken for every prompt (no physical-row floor):
+  pp32   897 / 792 / 792 / 900
+  pp64   1656 / 1483 / 1481 / 1653
+  pp128  2866 / 2535 / 2537 / 2865
+  pp256  4342 / 4249 / 4237 / 4366
+  pp512  6183 / 6512 / 6654 / 6121
+  pp1024 7281 / 8527 / 8590 / 7191
+  pp2048 7422 / 9810 / 9869 / 7358
+  => with the fused down at every length the build loses at <= 256 rows and wins from 512 rows.
+
+Sweep 2 - B = the same kernels with HC_DOWN_FUSED_35B_MIN_ROWS = 512 (physical rows; below it the split-K down chain runs):
+  pp32   891 / 1013 / 1010 / 901
+  pp64   1647 / 1913 / 1907 / 1661
+  pp128  2852 / 3368 / 3352 / 2886
+  pp256  4330 / 5205 / 5170 / 4365
+  pp512  6213 / 6623 / 6549 / 6185
+  pp1024 7338 / 8697 / 8421 / 7328
+  pp2048 7487 / 9998 / 9781 / 7387
+  => B is faster at every length; no prompt length regresses, so the fused down never loses at or above the floor.

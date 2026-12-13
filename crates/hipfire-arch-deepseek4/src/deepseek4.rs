@@ -417,6 +417,18 @@ struct RawYarnScaling {
 
 impl DeepseekV4Config {
     pub fn from_hfq(hfq: &HfqFile) -> Result<Self, String> {
+        Self::parse(hfq, false)
+    }
+
+    /// Config of an MQ2R DSpark sidecar. The sidecar carries only the draft
+    /// tensors, so the file-identity route check refuses it; the product takes
+    /// the config from the P3 target instead. Verify the sidecar identity
+    /// (`validate_mq2r_dspark_sidecar`) before this call.
+    pub fn from_mq2r_dspark_sidecar(hfq: &HfqFile) -> Result<Self, String> {
+        Self::parse(hfq, true)
+    }
+
+    fn parse(hfq: &HfqFile, mq2r_sidecar: bool) -> Result<Self, String> {
         // The quantizer wraps the DeepSeek V4 config inside an outer
         // `{"architecture":..., "config":{...}, "tokenizer":...,
         // "tokenizer_config":...}` envelope (matches the Qwen3.5
@@ -438,6 +450,7 @@ impl DeepseekV4Config {
         // map in the tensor index (hipfire_runtime::route_sku). A file that
         // carries E8 tensors without the exact recipe fails here.
         let mq2r = mq2rxt
+            || mq2r_sidecar
             || hipfire_runtime::route_sku::header_route(&hfq.metadata_json)?
                 == Some(hipfire_runtime::route_sku::RouteSku::Mq2r)
             || hipfire_runtime::route_sku::structural_route(hfq)?
@@ -1262,10 +1275,19 @@ pub struct DeepseekV4Weights {
     /// `<stem>-dspark.<ext>` sidecar. Additive to `mtp_layer` — both can be
     /// present. `None` when no DSpark sidecar exists (silent no-op).
     pub dspark: Option<DsparkWeights>,
+    /// The pinned-host canonical owner of the routed experts and its per-layer
+    /// mutable-residency capabilities. `Some` only when the load opted into
+    /// `HIPFIRE_DS4_EXPERT_SOURCE=mapped`; `None` for the resident loader.
+    pub(crate) expert_owner: Option<std::sync::Arc<crate::routed_seal::MappedExperts>>,
     pub _scaffold: (),
 }
 
 impl DeepseekV4Weights {
+    /// The mapped canonical owner of this model's routed experts, `None` when they are resident.
+    pub fn mapped_expert_owner(&self) -> Option<&crate::expert_source::Ds4MappedOwner> {
+        self.expert_owner.as_deref().map(|mapped| mapped.owner())
+    }
+
     /// Look up the layer-shaped weight bundle by index. Resolves to
     /// `layers[idx]` for the main `0..num_hidden_layers` range and to
     /// `mtp_layer` for `idx == layers.len()`. Used by the per-layer
@@ -1978,6 +2000,9 @@ pub struct DeepseekV4State {
     /// and sized to the DSpark block, not the trunk verify window).
     /// Lazily allocated by `capture_seed_main_hidden` / `new_spec_scratch`.
     pub dspark_verify_pbs: Option<crate::forward::PrefillBatchScratch>,
+    /// What the armed speculative verify window's rejected rows can destroy,
+    /// restored on its commit (`crate::verify_rollback`).
+    pub(crate) verify_rollback: crate::verify_rollback::VerifyRollback,
 
     /// Monotonic position counter — how many tokens this session has
     /// processed. Used to compute the SWA cache slot (`pos % window`)
@@ -2103,6 +2128,7 @@ impl DeepseekV4State {
             dspark_cap_ones: None,
             dspark_main_hidden: None,
             dspark_verify_pbs: None,
+            verify_rollback: Default::default(),
             n_tokens: 0,
             _scaffold: (),
         })
@@ -2168,6 +2194,8 @@ impl DeepseekV4State {
         // is one extra direct-dispatch decode per turn, which is
         // dwarfed by the prefill it follows.
         self.ar_forward_warmed_up = false;
+        // A new conversation commits no window armed by the previous one.
+        self.verify_rollback.disarm();
         // Other transient scratch tensors (`tmp`, `tmp_plain`, residual_streams,
         // attn_state_host, …) are pure per-step working memory: each
         // forward step writes them before reading, so stale contents
@@ -2347,6 +2375,7 @@ impl DeepseekV4State {
         if let Some(pbs) = self.dspark_verify_pbs.take() {
             pbs.free_gpu(gpu);
         }
+        self.verify_rollback.free_gpu(gpu);
     }
 }
 

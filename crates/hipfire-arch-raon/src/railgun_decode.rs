@@ -19,9 +19,9 @@
 //! * `1` forces the owner (whatever the arch or corpus) and logs every
 //!   decline once per kind.
 //!
-//! With no corpus anywhere the owner (unless `HIPFIRE_RAON_RAILGUN_LOCAL_CORPUS=0`)
-//! builds the per-user one once, right after the decode graph's warm-up step,
-//! from the objects the process loaded (see [`crate::railgun_provision`]).
+//! With no corpus anywhere the owner builds the per-user one once, right after
+//! the decode graph's warm-up step, from the objects the process loaded (see
+//! [`railgun_corpus::provision`]).
 //!
 //! A step through the owner:
 //!
@@ -87,9 +87,7 @@ use crate::forward::{
     admit_decode_context, decode_binding, decode_body, mla_route, stage_decode_token_on_stream,
 };
 use crate::mla::MlaRoute;
-use crate::railgun_provision::{
-    locate_binary, provision, BinaryLookup, ProvisionSpec, BINARY, ENV_LOCAL_CORPUS, TIMEOUT,
-};
+use railgun_corpus::provision::{provision, ProvisionSpec, TIMEOUT};
 
 /// `HIPFIRE_RAON_RAILGUN`: `auto` (default) | `1` | `0` (hard kill).
 pub const ENV_ENABLE: &str = "HIPFIRE_RAON_RAILGUN";
@@ -213,7 +211,7 @@ pub enum RaonRailgunRefusal {
     /// `HIPFIRE_RAON_RAILGUN_CORPUS` is unset.
     CorpusUnset,
     /// The first-load local receipt corpus could not be built (the exact
-    /// reason of `railgun_provision`).
+    /// reason of `railgun_corpus::provision`).
     CorpusProvision(String),
     /// The corpus could not be opened under the loaded toolchain.
     Corpus(String),
@@ -537,9 +535,6 @@ pub struct Candidates<'a> {
     pub pack: Option<&'a str>,
     /// The per-user directory a first-load build publishes to.
     pub local: Option<&'a str>,
-    /// `HIPFIRE_RAON_RAILGUN_LOCAL_CORPUS` (default on): a missing corpus may
-    /// be built into `local`.
-    pub may_provision: bool,
 }
 
 /// The first of `dirs` that holds a corpus.
@@ -566,7 +561,7 @@ pub fn decide_owner(
     has_index: &dyn Fn(&str) -> bool,
 ) -> Result<OwnerPlan, NoOwner> {
     let env = c.env.filter(|d| !d.is_empty());
-    let buildable = c.may_provision && c.local.is_some();
+    let buildable = c.local.is_some();
     match mode {
         RailgunMode::Off => Err(NoOwner::Killed),
         RailgunMode::Force => {
@@ -1370,12 +1365,11 @@ impl RaonRailgunOwner {
     /// before reading anything else. An unrecognised spelling fails closed to
     /// `0` with a message. In `auto` an explicitly set
     /// `HIPFIRE_RAON_RAILGUN_CORPUS` that holds no corpus is reported once;
-    /// every other reason for no owner is silent. With no corpus anywhere and
-    /// `HIPFIRE_RAON_RAILGUN_LOCAL_CORPUS` not `0`, the owner is created
-    /// waiting to build the per-user corpus after the decode graph's warm-up.
+    /// every other reason for no owner is silent. With no corpus anywhere the
+    /// owner is created, waiting to build the per-user corpus after the decode
+    /// graph's warm-up.
     pub(crate) fn from_config(b: &RaonBundle, gpu: &Gpu) -> Option<Box<Self>> {
-        let raw = hipfire_config::developer_var(ENV_ENABLE).ok();
-        let mode = parse_mode(raw.as_deref()).unwrap_or_else(|e| {
+        let mode = parse_mode(gpu.flags.raon_railgun.as_deref()).unwrap_or_else(|e| {
             eprintln!("[raon-railgun] {e}");
             RailgunMode::Off
         });
@@ -1414,7 +1408,6 @@ impl RaonRailgunOwner {
                 env: env_corpus.as_deref(),
                 pack: pack_corpus.as_deref(),
                 local: Some(&local_corpus),
-                may_provision: hipfire_config::developer_bool(ENV_LOCAL_CORPUS, true),
             },
             &|dir| Path::new(dir).join(railgun_corpus::CORPUS_INDEX).is_file(),
         );
@@ -1999,19 +1992,8 @@ fn attach_g4(table: &mut CacheTable, path: &str, bytes: &[u8]) -> Result<usize, 
 /// The `railgun-jit-corpus` binary beside the running executable, in
 /// `$HIPFIRE_HOME/bin`, or on `PATH`.
 fn locate_default_binary() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf));
     let home_bin = hipfire_config::hipfire_home().ok().map(|h| h.join("bin"));
-    let path = std::env::var_os("PATH");
-    locate_binary(
-        &BinaryLookup {
-            exe_dir: exe_dir.as_deref(),
-            home_bin: home_bin.as_deref(),
-            path: path.as_deref(),
-        },
-        BINARY,
-    )
+    railgun_corpus::provision::locate_default_binary(home_bin.as_deref())
 }
 
 /// Digest of the bundle's model identity: fixed for its lifetime.

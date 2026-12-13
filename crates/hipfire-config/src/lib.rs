@@ -672,6 +672,10 @@ pub const REASONING_EFFORTS: &[&str] = &["auto", "none", "low", "medium", "high"
 // a value the schema accepts becomes unselectable (and an unselectable value
 // cycles from the wrong place).
 pub const OFFLOAD_EXECS: &[&str] = &["pcie", "cpu", "passback"];
+/// Values of `memory.moe_expert_cache`; exported so the TUI offers exactly this list.
+pub const MOE_EXPERT_CACHE_MODES: &[&str] = &["off", "auto", "on"];
+/// Largest accepted `memory.moe_expert_cache_tail_bytes` (64 TiB), in bytes.
+pub const MOE_EXPERT_CACHE_TAIL_BYTES_MAX: i64 = 70_368_744_177_664;
 /// Values of `memory.ple_format`; exported so the TUI offers exactly this list.
 pub const PLE_FORMATS: &[&str] = &["auto", "q4", "q8"];
 /// Values of `speculation.mode`; exported so the TUI offers exactly this list.
@@ -851,6 +855,33 @@ pub static FIELDS: &[ConfigField] = &[
         Some("HIPFIRE_MOE_EXPERT_BUDGET"),
         "Resident routed-expert budget for a Mixture-of-Experts model whose experts exceed VRAM: N keeps the last N layers' routed experts on the GPU and spills the rest to system RAM; unset/null keeps every routed expert on the GPU. The number counts layers whose expert weights stay ON the GPU — llama.cpp's `--n-cpu-moe K` is this value written as `n_layers - K`. Only routed experts move: attention, router, shared expert and KV stay on the card. Explicit 'auto' (-1) opts into placement by fit, spilling routed experts before whole layers. No effect on a dense model, and none on an architecture that cannot spill experts (a configured spill fails that arch's load rather than being ignored)."
     ),
+    field!(
+        "memory.moe_expert_cache",
+        "moe_expert_cache",
+        Memory,
+        ModelLoad,
+        DefaultValue::String("off"),
+        ValueRule::Enum(MOE_EXPERT_CACHE_MODES),
+        true,
+        true,
+        Some("HIPFIRE_MOE_EXPERT_CACHE"),
+        "Experimental. Dynamic routed-expert cache for a Mixture-of-Experts model whose routed experts do not all fit in VRAM: off (default) keeps static placement; on requests a bounded reusable tail of device slots filled from the canonical host bytes, never changing which experts are selected or their arithmetic. Only the Qwen4 / Flash-Next load route reads it, on a single exact-gfx1201 GPU with a ranked expert hotset and uniform QT44/QT53 experts; every unqualified route (speculation, EP/PP/TP, CPU/D2 splice, continuous batching, NPU, decode-share, expert-keep, HIPFIRE_RAILGUN_CHECK=always, ...) refuses the load with a named error when this is on. A placement that leaves no evictable slot (every routed expert resident, or a zero tail cap) runs static. auto is currently the same as off: no route has passed its measured qualification, so auto resolves to static placement and logs one line naming why (it is not an error). The cache is carved from the expert allocation the placement admitted (memory.moe_expert_budget keeps its layer-count/auto/full meaning), never added to it. Size cap: memory.moe_expert_cache_tail_bytes, which requires this key to be auto or on."
+    ),
+    field!(
+        "memory.moe_expert_cache_tail_bytes",
+        "moe_expert_cache_tail_bytes",
+        Memory,
+        ModelLoad,
+        DefaultValue::Null,
+        ValueRule::NullableInteger {
+            min: 0,
+            max: MOE_EXPERT_CACHE_TAIL_BYTES_MAX
+        },
+        true,
+        true,
+        Some("HIPFIRE_MOE_EXPERT_CACHE_TAIL_BYTES"),
+        "Experimental. Upper bound, in BYTES (plain integer, no unit suffix), on the evictable donor bytes of the dynamic routed-expert cache (memory.moe_expert_cache=on), rounded DOWN to whole expert spans. Unset/null sizes the tail at 50% of the ranked device expert owner (also rounded down); 0 is a valid static-only plan (cache requested, no evictable slots, nothing attached); a cap above the eligible donor bytes takes every eligible expert. Read only by the Qwen4 / Flash-Next route on a single exact-gfx1201 GPU. Never reinterprets memory.moe_expert_budget, which counts layers. Setting it while memory.moe_expert_cache is off is a configuration error."
+    ),
     // Sparse in the process config (like `replay.backend`): when the user,
     // registry or a compatibility env never set it, the key is absent, so the
     // loader can tell "unset" (a Flash-Next load then picks the engine from a
@@ -892,6 +923,56 @@ pub static FIELDS: &[ConfigField] = &[
         false,
         "HIPFIRE_OOM_GUARD",
         "Memory preflight OOM guard. Default auto: on for unified-memory APU architectures (GPU allocations come out of system RAM, so an overshoot can globally OOM the desktop), off for discrete GPUs, and for GPU-less processes decided by host swap state. Set true to force on, false to force off (HIPFIRE_OOM_GUARD)."
+    ),
+    process_auto_bool_field!(
+        "memory.page_eviction",
+        "page_eviction",
+        Memory,
+        true,
+        "HIPFIRE_PAGE_EVICTION",
+        "Drop the model file's page cache after each tensor read. Default auto: on for unified-memory GPUs (avoids OOM against hipMalloc staging), off for discrete GPUs (fadvise-per-tensor forces a full disk re-read on every load). Set true to force eviction, false to keep the page cache (HIPFIRE_PAGE_EVICTION)."
+    ),
+    process_field!(
+        "memory.widened_pbs_grow_only",
+        "widened_pbs_grow_only",
+        Memory,
+        DefaultValue::String("auto"),
+        ValueRule::Enum(&["auto", "off"]),
+        true,
+        "HIPFIRE_WIDENED_PBS_GROW_ONLY",
+        "Owns large PBS buffers across requests instead of bouncing them through the pool. Default auto: on for discrete gfx1100 and gfx1201, off for UMA and other architectures. Set off to keep the conservative lifecycle (HIPFIRE_WIDENED_PBS_GROW_ONLY)."
+    ),
+    process_auto_bool_field!(
+        "memory.qwen4_expert_hotset_gfx1100",
+        "qwen4_expert_hotset_gfx1100",
+        Memory,
+        true,
+        "HIPFIRE_QWEN4_EXPERT_HOTSET_GFX1100",
+        "Qwen4 gfx1100 (7900 XTX) single-card tier package: the default expert hot-set sidecar, S1 slow-link prefill over its tier plan, the census hot-set reserve, event readiness for tier D2 splits and the mixed-layer CP-wait join. Default auto: on for exact gfx1100, inert elsewhere. Set false to turn the package off (each member returns to its previous default); true is the same as auto (HIPFIRE_QWEN4_EXPERT_HOTSET_GFX1100)."
+    ),
+    process_auto_bool_field!(
+        "memory.qwen4_d2_mixed_cpwait",
+        "qwen4_d2_mixed_cpwait",
+        Memory,
+        true,
+        "HIPFIRE_QWEN4_D2_MIXED_CPWAIT",
+        "Mixed-layer CP-wait join for tier D2 splits (copy transport when off). Default auto: on for exact gfx1100 while the gfx1100 tier package is on, off elsewhere. Set true or false to force it on any arch (HIPFIRE_QWEN4_D2_MIXED_CPWAIT)."
+    ),
+    process_auto_bool_field!(
+        "memory.qwen4_expert_hotset_census_reserve",
+        "qwen4_expert_hotset_census_reserve",
+        Memory,
+        true,
+        "HIPFIRE_QWEN4_EXPERT_HOTSET_CENSUS_RESERVE",
+        "Census hot-set reserve for the Qwen4 expert hot set, applied on exact gfx1100 only. Default auto: on while the gfx1100 tier package is on. Set true or false to force it either way on gfx1100 (HIPFIRE_QWEN4_EXPERT_HOTSET_CENSUS_RESERVE)."
+    ),
+    process_auto_bool_field!(
+        "memory.qwen4_s1_tier",
+        "qwen4_s1_tier",
+        Memory,
+        true,
+        "HIPFIRE_QWEN4_S1_TIER",
+        "S1 slow-link prefill over a ranked expert hot-set tier plan. Default auto: on for exact gfx1100 while the gfx1100 tier package is on, off elsewhere. Set true or false to force it on any arch (HIPFIRE_QWEN4_S1_TIER)."
     ),
     field!(
         "model.deepseek4_experts_per_token",
@@ -1016,6 +1097,53 @@ pub static FIELDS: &[ConfigField] = &[
         false,
         Some("HIPFIRE_SERVE_MULTI_SLOT_PREFILL_CHUNK"),
         "Prefill tokens taken from one slot per multi-slot step; batch scratch is sized n_slots x this."
+    ),
+    process_bool_field!(
+        "serve.multi_slot_paged",
+        "multi_slot_paged",
+        Serve,
+        false,
+        false,
+        "HIPFIRE_SERVE_MULTI_SLOT_PAGED",
+        "Multi-slot KV: use the shared PagePool (128-token physical pages, per-slot block tables, \
+         refcounted prefix sharing and COW) instead of fixed per-slot slabs. The pool is shared by \
+         every slot; pages are allocated as a request grows. Pair with \
+         serve.multi_slot_paged_pages=0 for automatic sizing from post-weight free VRAM."
+    ),
+    field!(
+        "serve.multi_slot_paged_pages",
+        "multi_slot_paged_pages",
+        Serve,
+        Process,
+        DefaultValue::Integer(0),
+        ValueRule::Integer {
+            min: 0,
+            max: 1048576
+        },
+        false,
+        false,
+        Some("HIPFIRE_SERVE_MULTI_SLOT_PAGED_PAGES"),
+        "Physical pages in the shared multi-slot paged KV pool (128 tokens per page). 0 = auto-size \
+         from free VRAM after weights and prefill scratch; ignored when the paged pool is off."
+    ),
+    field!(
+        "serve.multi_slot_paged_backend",
+        "multi_slot_paged_backend",
+        Serve,
+        Process,
+        DefaultValue::String("arena"),
+        ValueRule::Enum(&["arena", "vmm"]),
+        false,
+        true,
+        Some("HIPFIRE_SERVE_MULTI_SLOT_PAGED_BACKEND"),
+        "Physical backend for the shared paged KV pool (`serve.multi_slot_paged`). `vmm` \
+         reserves VA only at load and maps 2 MiB granule groups as pages first become \
+         resident; a mapped granule stays mapped until the engine shuts down, and freed pages \
+         are reused in place (a used VA is never remapped). `arena` (default) preallocates the \
+         pool. `memory.kv_backend=vmm` does not select this pool: on the multi-slot engine it is \
+         refused unless `serve.multi_slot_paged` is on and this key is `vmm`. `vmm` admits q8 \
+         equal-stride pools only. On MoE models, prompt chunks run in their own forward, apart \
+         from decode. Not a production default."
     ),
     field!(
         "generation.temperature",
@@ -1427,7 +1555,7 @@ pub static FIELDS: &[ConfigField] = &[
         ValueRule::Enum(&["off", "greedy", "seeded"]),
         true,
         "HIPFIRE_QWEN4_LANE_ROW_EXACT",
-        "Opt-in (default off). Flash-Next native-MTP lanes on exact gfx1201: greedy makes greedy output independent of batch composition, seeded also seeded sampled requests. Costs decode step time at C4/C8 (0.54-0.74x tok/s measured on R9700 EP2); off is the default."
+        "Opt-in (default off). Flash-Next native-MTP lanes on exact gfx1201: greedy makes greedy output independent of batch composition, seeded also seeded sampled requests. Costs decode step time at C4/C8 (0.54-0.74x tok/s measured on R9700 EP2); off is the default. Gemma 4 and Inkling-2 engine lanes: greedy (seeded: every) lane row keeps the one-row decode instead of the shared lane forward."
     ),
     field!(
         "serve.queue_timeout_ms",
@@ -1571,6 +1699,18 @@ pub static FIELDS: &[ConfigField] = &[
         "Multi-slot route: close a parked (swapped or cold) session after this many seconds idle; 0 disables the idle sweep (the hard session cap still applies)."
     ),
     field!(
+        "serve.paged_idle_reclaim_ms",
+        "paged_idle_reclaim_ms",
+        Serve,
+        Process,
+        DefaultValue::Integer(0),
+        ValueRule::Integer { min: 0, max: 3600000 },
+        true,
+        true,
+        Some("HIPFIRE_SERVE_PAGED_IDLE_RECLAIM_MS"),
+        "Multi-slot paged route: keep resident sessions and the prefix cache intact for this many milliseconds after the engine goes idle before reclaiming them; 0 (the default) keeps the immediate reclaim. A command arriving in the window resets the timer, so a tool-result turn reaches the still-resident KV. Pressure evicts idle sessions before this deadline. Opt-in: a turn that extends a still-resident session continues from decode-written (session-exact) state instead of a cold re-prefill, and on the tool-chain fixture that changes the first tool-result turn."
+    ),
+    field!(
         "serve.multi_slot_max_sessions",
         "multi_slot_max_sessions",
         Serve,
@@ -1667,6 +1807,18 @@ pub static FIELDS: &[ConfigField] = &[
         "Opt in to the DFlash trailing-τ adaptive verify-block width (default fixed block)."
     ),
     field!(
+        "speculation.inkling_window_tape",
+        "inkling_window_tape",
+        Speculation,
+        ModelLoad,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        true,
+        None,
+        "Inkling-2-Mini's retained verify-window tape on exact gfx1201: auto (default) runs it under the DFlash 2 route on gfx1201 (the measured configuration) and keeps the eager window elsewhere; true opts in on gfx1201 for any Inkling speculation route; false keeps the eager window."
+    ),
+    field!(
         "speculation.dflash_block",
         "dflash_block",
         Speculation,
@@ -1688,7 +1840,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         false,
         Some("HIPFIRE_DFLASH_LOOKUP"),
-        "Request-local verbatim-copy lookup composed into the dense Qwen3.5-class DFlash2 singleton verify window: a Copy window (lookup candidates replace the learned candidates) or a Tail window (first K learned candidates plus a lookup tail, at most 16 verify rows), taken only when measured acceptance per measured window price pays; a request with no lookup proposal runs the incumbent window unchanged. auto (default) and on/1 arm it on a singleton DFlash2 selector chain (no retained-PM4 verify, no CACTUS); off/0 disables it. Developer `HIPFIRE_SPEC_LOOKUP_TAIL=0` disables only the Tail windows."
+        "Request-local verbatim-copy lookup composed into the dense Qwen3.5-class DFlash2 singleton verify window: a Copy window (lookup candidates replace the learned candidates) or a Tail window (first K learned candidates plus a lookup tail, at most 16 verify rows), taken only when measured acceptance per measured window price pays; a request with no lookup proposal runs the incumbent window unchanged. auto (default) and on/1 arm it on a singleton DFlash2 selector chain (no retained-PM4 verify, no CACTUS); off/0 disables it."
     ),
     field!(
         "speculation.dflash",
@@ -1897,6 +2049,15 @@ pub static FIELDS: &[ConfigField] = &[
         "HIPFIRE_PROMPT_CACHE_UNBOUNDED",
         "Remove the assistant-turn cache capacity bound."
     ),
+    process_bool_field!(
+        "memory.embed_host",
+        "embed_host",
+        Memory,
+        true,
+        false,
+        "HIPFIRE_EMBED_HOST",
+        "Keep the Qwen3.5/3.6/3.8 token embedding table in pinned host RAM instead of VRAM on a discrete GPU (default on; the gather kernels read one row per token over PCIe, byte-identical output). A tied lm_head, a widen-to-f32 table and unified-memory GPUs keep the device copy; false restores it everywhere."
+    ),
     field!(
         "speculation.mtp",
         "mtp_mode",
@@ -1943,7 +2104,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         false,
         Some("HIPFIRE_MTP_NGRAM_COPY"),
-        "Native Qwen4 MTP n-gram copy lane (verbatim-copy matcher, adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests). on/1 arms it wherever the native Qwen4 n-gram source is armed (triple 5/1/63); off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch); auto (default) arms it for native Qwen4 MTP (arch 16) on gfx1151 and gfx1201 and leaves every other GPU off."
+        "N-gram copy lane (verbatim-copy matcher, triple 5/1/63). Native Qwen4 MTP: adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests; on/1 arms it wherever the native Qwen4 n-gram source is armed; off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch). Inkling-2-Mini (arch 24), explicit route only (--spec mtp / --spec dspark; auto and off speculation never arm it): a copy hit takes the window (up to 8 rows) through the exact batched verify, point-mass proposal law on sampled requests, request-local index; --spec mtp without the DSpark sidecar runs the lane alone (copy-only, mechanism=copy); on/1 arms it, off/0 leaves DSpark-only windows. auto (default) arms Qwen4 on gfx1151 and gfx1201 and Inkling on gfx1201, gfx1100 and gfx1151 (INKLING2_COPY_AUTO_GPUS, per-card kill gate); every other GPU stays off."
     ),
     field!(
         "speculation.mode",
@@ -2113,6 +2274,16 @@ pub static FIELDS: &[ConfigField] = &[
         false,
         "HIPFIRE_NGRAM_WINDOW",
         "Token window inspected by the repeated 4-gram loop guard."
+    ),
+    process_field!(
+        "generation.engine_loop",
+        "engine_loop",
+        Generation,
+        DefaultValue::String("legacy"),
+        ValueRule::Enum(&["legacy", "engine"]),
+        true,
+        "HIPFIRE_ENGINE_LOOP",
+        "Which generation loop runs an allowlisted route (G12 PoC): `legacy` (default) = the route's own loop, `engine` = the shared engine loop over the mesh executor. Today only the Qwen4 single-card AR route is allowlisted; every other route keeps its own loop whatever this says. Read once per process; every done envelope reports the loop that produced it as `loop`."
     ),
     process_field!(
         "kernel.flash_partials_batch",
@@ -2326,7 +2497,7 @@ pub static FIELDS: &[ConfigField] = &[
         ValueRule::Integer { min: 2, max: 1048576 },
         false,
         "HIPFIRE_PREFILL_CHUNK_ROWS",
-        "Widened ordinary-prefill chunk ceiling in rows (arch default 8192 on exact gfx1100/gfx1151/gfx1201, 512 elsewhere; HIPFIRE_PREFILL_MAX_BATCH overrides; per-device VRAM admission may select a smaller rung). Resident Qwen3.5/3.6 MoE models (fully resident, single device, grouped MQ4 producers) take one widened rung instead: unset requests 4096 rows, admitted only when the projected prefill batch scratch plus grouped/projection workspace plus the 1 GiB margin fit the free VRAM, else the incumbent 512 (arch default) ceiling with no intermediate rung; an explicit value below 4096 or HIPFIRE_PREFILL_MAX_BATCH keeps the incumbent, one at or above 4096 requests the admitted rung (the actual admitted chunk is logged as `prefill_chunk: requested=… admitted=…`). Dense Qwen3.5/3.6 keeps the 8192 ladder above. Qwen4 (Flash-Next) rounds it down to 256 rows; its auto expert placement is sized from the same chunk: the explicit value, else 8192 on exact gfx1151, 4096 on exact gfx1201, 1536 elsewhere; exact gfx1100 on a measured narrow discrete host link (below 16 GB/s, probed before placement is sized) defaults to 8192, ceding resident expert layers for the wider chunk (an explicit value never probes and is authoritative for placement; 1536 opts out)."
+        "Widened ordinary-prefill chunk ceiling in rows (arch default 8192 on exact gfx1100/gfx1151/gfx1201, 512 elsewhere; HIPFIRE_PREFILL_MAX_BATCH overrides; per-device VRAM admission may select a smaller rung). Resident Qwen3.5/3.6 MoE models (fully resident, single device, grouped MQ4 producers) take one widened rung instead: unset requests 4096 rows, admitted only when the projected prefill batch scratch plus grouped/projection workspace plus the 1 GiB margin fit the free VRAM, else the incumbent 512 (arch default) ceiling with no intermediate rung; an explicit value below 4096 or HIPFIRE_PREFILL_MAX_BATCH keeps the incumbent, one at or above 4096 requests the admitted rung (the actual admitted chunk is logged as `prefill_chunk: requested=… admitted=…`). Dense Qwen3.5/3.6 keeps the 8192 ladder above. Qwen4 (Flash-Next) rounds it down to 256 rows; its auto expert placement is sized from the same chunk: the explicit value, else 8192 on exact gfx1151, 4096 on exact gfx1201, 1536 elsewhere; exact gfx1100 on a measured narrow discrete host link (below 16 GB/s, probed before placement is sized) defaults to 8192, ceding resident expert layers for the wider chunk unless a smaller admission rung (4096, then 2048) keeps every expert layer resident, in which case an unset load takes the largest such rung (an explicit value never probes and is authoritative for placement; 1536 opts out)."
     ),
     diagnostic_bool_field!(
         "diagnostic.prompt_token_heat",
@@ -2541,69 +2712,6 @@ pub static FIELDS: &[ConfigField] = &[
         "Enable the gfx1201 MQ4v2 FP8 WMMA staged-tile v2 prefill route (default on exact gfx1201; set to false or HIPFIRE_GFX12_MQ4V2_FP8_V2=0 to opt out; selects the _v2_gfx1201 symbols at N>=256 with 128x128 geometry and 2 slabs unless HIPFIRE_GFX12_MQ4V2_FP8_V2_GEOM/_SLABS override, the four family flags remain prerequisites)."
     ),
     process_bool_field!(
-        "kernel.gfx12_gdn_pre_fused",
-        "gfx12_gdn_pre_fused",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_GFX12_GDN_PRE_FUSED",
-        "Enable the gfx1201 batched prefill GDN preamble fusion (default on exact gfx1201; set to false or HIPFIRE_GFX12_GDN_PRE_FUSED=0 to opt out; fuses sigmoid+conv+qknorm into gdn_pre_batched_gfx1201, byte-exact)."
-    ),
-    process_bool_field!(
-        "kernel.gfx12_gdn_chunk_scan",
-        "gfx12_gdn_chunk_scan",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_GFX12_GDN_CHUNK_SCAN",
-        "Enable the fused chunked gated-delta-net prefill scan on gfx1100/gfx1151/gfx1201 (default on; set to false or HIPFIRE_GFX12_GDN_CHUNK_SCAN=0 to opt out; exact-shape ordinary prefill only)."
-    ),
-    process_bool_field!(
-        "kernel.gfx12_silu_quant_fused",
-        "gfx12_silu_quant_fused",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_GFX12_SILU_QUANT_FUSED",
-        "Fuse the int4 activation quantiser into fused_silu_mul_mq_rotate_awq on gfx1201 (default on exact gfx1201; set to false or HIPFIRE_GFX12_SILU_QUANT_FUSED=0 to opt out; emits block_i4_128 from the down-proj SwiGLU/FWHT producer so the standalone quantize_int4_mmq_ds128 launch disappears, bit-identical)."
-    ),
-    process_bool_field!(
-        "kernel.gfx12_producer_quant_fused",
-        "gfx12_producer_quant_fused",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_GFX12_PRODUCER_QUANT_FUSED",
-        "Fuse the activation quantiser into the gfx1201 producers (default on exact gfx1201; set to false or HIPFIRE_GFX12_PRODUCER_QUANT_FUSED=0 to opt out). IU4: emits block_i4_128 from the RMSNorm/rotate/gated-norm _gfx12 producer twins so the standalone quantize_int4_mmq_ds128 launch disappears at each admitted site. A8 (grouped MoE / gated-FFN down, W4A8 tier): one launch forms the SwiGLU/SiTU activation, casts, pads, divides by the AWQ scale, rotates and emits block_i8_128, replacing the activation + mq_rotate_x + quantize_int8_mmq_ds128 chain (the F32 activation/rotation planes are never written). Bit-identical."
-    ),
-    process_bool_field!(
-        "kernel.g12_norm",
-        "g12_norm",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_G12_NORM",
-        "Launch the gfx1201 _v2 RMSNorm and gated-norm int4 producers (default on exact gfx1201; set to false or HIPFIRE_G12_NORM=0 to restore the incumbent _gfx12 symbols; batched sum-of-squares loads, one-reciprocal RTN codes and one wave per gated-norm group, bit-identical)."
-    ),
-    process_bool_field!(
-        "kernel.g12_dec_norm",
-        "g12_dec_norm",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_G12_DEC_NORM",
-        "Launch the gfx1201 and gfx1151 decode norms as multi-workgroup grids (default on exact gfx1201 and exact gfx1151; set to false or HIPFIRE_G12_DEC_NORM=0 to restore the single-workgroup launches; f32 AWQ RMSNorm+FWHT K/256 workgroups, out-of-place rmsnorm_f32 n/256 workgroups per row, half-split partial RoPE one workgroup per head, bit-identical)."
-    ),
-    process_bool_field!(
-        "kernel.gfx1100_dec_norm",
-        "gfx1100_dec_norm",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_GFX1100_DEC_NORM",
-        "Launch the gfx1100 decode norms as multi-workgroup grids (default on exact gfx1100; set to false or HIPFIRE_GFX1100_DEC_NORM=0 to restore the single-workgroup launches; f32 AWQ RMSNorm+FWHT K/256 workgroups, out-of-place rmsnorm_f32 n/256 workgroups per row, bit-identical)."
-    ),
-    process_bool_field!(
         "kernel.g12_a4c2",
         "g12_a4c2",
         Kernel,
@@ -2611,24 +2719,6 @@ pub static FIELDS: &[ConfigField] = &[
         false,
         "HIPFIRE_G12_A4C2",
         "Search two activation-quantization scales ({5,7}, as on gfx11) inside the gfx1201 int4 producers (default on exact gfx1201; set to false or HIPFIRE_G12_A4C2=0 to restore round-to-nearest d = amax/7; compiles the gfx1201 JIT with -DIU4_A4_CANDIDATES=2, whose one-pass producer-layout search is bit-identical to the generic candidate loop)."
-    ),
-    process_bool_field!(
-        "kernel.gfx11_producer_quant_fused",
-        "gfx11_producer_quant_fused",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_GFX11_PRODUCER_QUANT_FUSED",
-        "Fuse the int4 activation quantiser into the gfx11 sigmoid/gated-norm producers (default on gfx1100/gfx1151; set to false or HIPFIRE_GFX11_PRODUCER_QUANT_FUSED=0 to opt out; emits block_i4_128 from the _gfx11 producer twins so the standalone quantize_int4_mmq_ds128 launch disappears at each admitted site, bit-identical)."
-    ),
-    process_bool_field!(
-        "kernel.gfx11_lean_pbs",
-        "gfx11_lean_pbs",
-        Kernel,
-        true,
-        true,
-        "HIPFIRE_GFX11_LEAN_PBS",
-        "Size fallback-only ordinary gfx11 MQ4V2 prefill scratch for at most 64 rows (default on for the admitted fused gfx1100/gfx1151 route); verify, non-fused, and other architectures retain full scratch. Set false or HIPFIRE_GFX11_LEAN_PBS=0 to opt out."
     ),
     process_field!(
         "kernel.gfx11_a4_candidates",
@@ -2640,14 +2730,25 @@ pub static FIELDS: &[ConfigField] = &[
         "HIPFIRE_GFX11_A4_CANDIDATES",
         "Number of activation-quantization candidates searched inside fused gfx1100/gfx1151 IU4 producers (default 2, selecting {5,7}); 8 restores the full-grid search. Other architectures and the standalone quantizer are unchanged."
     ),
-    process_bool_field!(
-        "kernel.gfx12_fp8_stream",
-        "gfx12_fp8_stream",
+    process_field!(
+        "kernel.gfx1100_router_w64",
+        "gfx1100_router_w64",
         Kernel,
+        DefaultValue::String("exact"),
+        ValueRule::Enum(&["exact", "off", "approx"]),
         true,
-        false,
-        "HIPFIRE_GFX12_FP8_STREAM",
-        "Fuse the MQ4v2 FP8 activation pre-pass into the gfx1201 RMSNorm/rotate producers (default on exact gfx1201; set to false or HIPFIRE_GFX12_FP8_STREAM=0 to opt out; emits byte-identical prepare_mq4v2_fp8_x_f32 outputs for the qkvza/gate_up/qkv inputs so the standalone pack_f32_to_fp8_mq4v2_gfx12 launch disappears at each admitted site)."
+        "HIPFIRE_GFX1100_ROUTER_W64",
+        "MoE router for 256-expert models on exact gfx1100: exact (default) = exact wave64 router, approx = approximate wave64 router, off = baseline router. gfx1151 and gfx1201 keep their fixed router."
+    ),
+    process_field!(
+        "kernel.qwen4_hc_fuse",
+        "qwen4_hc_fuse",
+        Kernel,
+        DefaultValue::Null,
+        ValueRule::NullableInteger { min: 0, max: 3 },
+        true,
+        "HIPFIRE_QWEN4_HC_FUSE",
+        "Qwen4 HC read/write fusion level 0-3 on exact gfx1151 and gfx1201 (other architectures stay 0): 1 = read side, 2 = + attention output projection writes the HC streams, 3 = + shared-down fold writes them. Unset: 3 on gfx1151, 1 on gfx1201."
     ),
     process_bool_field!(
         "kernel.gfx12_fa2_prefill",
@@ -2659,15 +2760,6 @@ pub static FIELDS: &[ConfigField] = &[
         "Enable the gfx1201 GQA-fused FA2 prefill attention route (default on exact gfx1201; set to false or HIPFIRE_GFX12_FA2_PREFILL=0 to opt out)."
     ),
     process_bool_field!(
-        "kernel.gfx12_fa_packet",
-        "gfx12_fa_packet",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_GFX12_FA_PACKET",
-        "Enable the gfx1201 packet-minimal Q128 FA2 attention body (default on exact gfx1201; set to false or HIPFIRE_GFX12_FA_PACKET=0 to opt out to route-N; exact stage-b arithmetic)."
-    ),
-    process_bool_field!(
         "kernel.attn_qresident",
         "attn_qresident",
         Kernel,
@@ -2677,22 +2769,13 @@ pub static FIELDS: &[ConfigField] = &[
         "Enable the gfx1201 register-resident-Q wide-workgroup FA2 prefill route (default on exact gfx1201; set to false or HIPFIRE_ATTN_QRESIDENT=0 to opt out; exact H24/KV4/D256 native-fp8-KV shapes only)."
     ),
     process_bool_field!(
-        "kernel.attn_qresident_v2",
-        "attn_qresident_v2",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_ATTN_QRESIDENT_V2",
-        "Use the bit-exact v2 schedule of the gfx1201 Q-resident FA2 prefill kernel (default on exact gfx1201; set to false or HIPFIRE_ATTN_QRESIDENT_V2=0 to restore the v1 Q-resident kernel; only applies where kernel.attn_qresident selects the Q-resident route)."
-    ),
-    process_bool_field!(
         "kernel.verify_attn",
         "verify_attn",
         Kernel,
         true,
         false,
         "HIPFIRE_VERIFY_ATTN",
-        "Run speculative-verify attention (1..=32 rows, non-tree) through VerifyAttn: on gfx1201 and gfx1100 the GQA-shared split-K twin of the batched flash tile + reduce (on gfx1100 also of the multi-row R4/R8 Q8 tile), on gfx1151 the context-parallel twin of the single-slot WMMA flash prefill (default on exact gfx1201, gfx1100 and gfx1151; byte-identical output; set to false or HIPFIRE_VERIFY_ATTN=0 to opt out to attention_flash_*_tile_batched / attention_flash_q8_0_rows{4,8}_d8 / attention_q8_0_flash_prefill_wmma)."
+        "Run speculative-verify attention (1..=32 rows, non-tree) through VerifyAttn: on gfx1201 and gfx1100 the GQA-shared split-K twin of the batched flash tile + reduce (on gfx1100 also of the multi-row R4/R8 Q8 tile), on gfx1151 the context-parallel twin of the single-slot WMMA flash prefill (default on exact gfx1201, gfx1100 and gfx1151; these twins are byte-identical, but on gfx1100 the 1..=8-row WMMA split-K child, kernel.gfx1100_wmma_verify_attn, is numeric and KLD-gated; set to false or HIPFIRE_VERIFY_ATTN=0 to opt out to attention_flash_*_tile_batched / attention_flash_q8_0_rows{4,8}_d8 / attention_q8_0_flash_prefill_wmma)."
     ),
     process_bool_field!(
         "kernel.gfx1100_fa2_split_verify",
@@ -2702,6 +2785,15 @@ pub static FIELDS: &[ConfigField] = &[
         false,
         "HIPFIRE_GFX1100_FA2_SPLIT_VERIFY",
         "Use the Q8 FA2 split-KV VerifyAttn route by default on exact gfx1100 inside the existing dense H24/KV4/HD256 long-context VMM-KV envelope (false or HIPFIRE_GFX1100_FA2_SPLIT_VERIFY=0 restores the established VerifyAttn/R4-R8/batched route). The independent parent kernel.verify_attn=false / HIPFIRE_VERIFY_ATTN=0 also opts out. Other architectures remain off."
+    ),
+    process_bool_field!(
+        "kernel.gfx1100_dflash_snapshot_overlap",
+        "gfx1100_dflash_snapshot_overlap",
+        Kernel,
+        true,
+        false,
+        "HIPFIRE_GFX1100_DFLASH_SNAPSHOT_OVERLAP",
+        "Overlap the existing DN bulk snapshot with CPU candidate scoring for the validated dense Qwen3.8 B16 greedy selector on exact gfx1100. No new resident buffers; stale bulk tables retain the synchronous save. False or HIPFIRE_GFX1100_DFLASH_SNAPSHOT_OVERLAP=0 restores original timing; admitted PM4, capture and other architectures retain the incumbent path."
     ),
     process_bool_field!(
         "kernel.gfx12_fa_prep_fused",
@@ -2745,7 +2837,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         false,
         "HIPFIRE_IU4_PREFILL",
-        "Enable the W4A4 iu4-direct MMQ prefill route (default on exact gfx1100/gfx1151/gfx1201, other arches keep their incumbent route; set to false or HIPFIRE_IU4_PREFILL=0 to opt out)."
+        "Enable the W4A4 iu4-direct MMQ prefill route (default on exact gfx1100/gfx1151/gfx1201, other arches keep their incumbent route; set to false or HIPFIRE_IU4_PREFILL=0 to opt out; also turns off the MQ3 W3A4 prefill route)."
     ),
     process_auto_bool_field!(
         "kernel.pm_decode",
@@ -2774,15 +2866,6 @@ pub static FIELDS: &[ConfigField] = &[
         "Use the 16-wave low-footprint IU4 full-tile entry on gfx1100 (default on); ignored on other architectures. Set false or HIPFIRE_GFX11_IU4_SHAPE=0 to restore the prior gfx1100 shape."
     ),
     process_bool_field!(
-        "kernel.gfx11_iu4_symfold",
-        "gfx11_iu4_symfold",
-        Kernel,
-        true,
-        true,
-        "HIPFIRE_IU4_SYMFOLD",
-        "Exploit symmetric MQ4V2 weights on exact gfx1100/gfx1151 by rebiasing q to q-8 and using signed-weight IU4 WMMA (default on for symmetric artifacts only); set false or HIPFIRE_IU4_SYMFOLD=0 to opt out. Asymmetric artifacts and other architectures are unchanged."
-    ),
-    process_bool_field!(
         "kernel.gfx11_a8_prefill",
         "gfx11_a8_prefill",
         Kernel,
@@ -2790,6 +2873,15 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         "HIPFIRE_GFX11_A8_PREFILL",
         "Opt in to the W4A8 MQ4V2 prefill route on exact gfx1100/gfx1151 (symmetric MQ4V2, eager, batch >= 64, K % 256 == 0): int8 per-128 activations from the fused producers and an iu8-WMMA GEMM: about 43% lower KLD than IU4 W4A4 on Strix Halo, prompts about 1.5-1.6x slower. Default off on every architecture (IU4 W4A4 stays the default); other architectures ignore it."
+    ),
+    process_bool_field!(
+        "kernel.fa2_lloydv_q16",
+        "fa2_lloydv_q16",
+        Kernel,
+        false,
+        true,
+        "HIPFIRE_FA2_LLOYDV_Q16",
+        "Opt in to the pre-split gfx11 FA2 lloyd-V path with Q16 (16 query rows per workgroup) and warp-specialized lloyd-V FILL for KMODE4/VMODE4. Default off; the default split path and its VMODE 4/3 guard are unchanged. Output byte-identical."
     ),
     process_bool_field!(
         "kernel.npu_spillover",
@@ -2979,33 +3071,6 @@ pub static FIELDS: &[ConfigField] = &[
         "Keep native-BF16 calibration teachers in BF16 instead of widening to F32 (calibration only; shipped inference is unaffected)."
     ),
     process_bool_field!(
-        "kernel.draft_shared_qkv_rotation",
-        "draft_shared_qkv_rotation",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_DRAFT_SHARED_QKV_ROTATION",
-        "Rotate the DFlash draft's MQ4V2 noise Q/K/V input once and reuse it for all three projections (default on exact gfx1100, ignored elsewhere; set to false or HIPFIRE_DRAFT_SHARED_QKV_ROTATION=0 to rotate once per projection; same GEMMs, bit-identical)."
-    ),
-    process_bool_field!(
-        "kernel.draft_shared_ffn_rotation",
-        "draft_shared_ffn_rotation",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_DRAFT_SHARED_FFN_ROTATION",
-        "Rotate the DFlash draft's MQ4V2 FFN input once and reuse it for gate and up (default on exact gfx1100, ignored elsewhere; set to false or HIPFIRE_DRAFT_SHARED_FFN_ROTATION=0 to rotate once per projection; same GEMMs, bit-identical)."
-    ),
-    process_bool_field!(
-        "kernel.draft_shared_ctx_kv_rotation",
-        "draft_shared_ctx_kv_rotation",
-        Kernel,
-        true,
-        false,
-        "HIPFIRE_DRAFT_SHARED_CTX_KV_ROTATION",
-        "Rotate the DFlash draft's MQ4V2 incremental context input once and reuse it for K and V (default on exact gfx1100, ignored elsewhere; set to false or HIPFIRE_DRAFT_SHARED_CTX_KV_ROTATION=0 to rotate once per projection; same GEMMs, bit-identical)."
-    ),
-    process_bool_field!(
         "kernel.qkvza_split_tail",
         "qkvza_split_tail",
         Kernel,
@@ -3013,6 +3078,790 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         "HIPFIRE_QKVZA_SPLIT_TAIL",
         "Enable the RDNA3 QKVZA split-tail prefill route."
+    ),
+    // Kept kernel-side developer flags given typed keys (HIPF-430 stage 1). Their
+    // env spellings keep the exact legacy grammar (see `load_env_layer`); TOML and
+    // `config set` use the schema boolean grammar.
+    process_bool_field!(
+        "kernel.cb_verify_pm",
+        "cb_verify_pm",
+        Kernel,
+        true,
+        true,
+        "HIPFIRE_CB_VERIFY_PM",
+        "Run the 64..=128-row exact wide-verify kernels from the embedded PeaceMaker bundle (default on; false or HIPFIRE_CB_VERIFY_PM=0 runs their byte-identical hipcc twins). Only meaningful with the wide verify route (HIPFIRE_CB_VERIFY_CHUNK128)."
+    ),
+    process_bool_field!(
+        "kernel.draft_collapse_off",
+        "draft_collapse_off",
+        Kernel,
+        false,
+        true,
+        "HIPFIRE_DRAFT_COLLAPSE_OFF",
+        "Kill switch of the DFlash draft GEMM launch collapse (gfx1100 rotate-to-F16 + overwrite GEMMs, gfx1201 draft overwrite GEMM); true restores the scalar draft embeddings and memset + residual."
+    ),
+    process_bool_field!(
+        "kernel.hidden_scatter_fuse_off",
+        "hidden_scatter_fuse_off",
+        Kernel,
+        false,
+        true,
+        "HIPFIRE_HIDDEN_SCATTER_FUSE_OFF",
+        "Kill switch of the fused DFlash hidden-ring scatter kernels; true restores the per-row copy loops (byte-identical reference arm)."
+    ),
+    process_bool_field!(
+        "kernel.gate_up_bt",
+        "gate_up_bt",
+        Kernel,
+        true,
+        true,
+        "HIPFIRE_GATE_UP_BT",
+        "Batch-tiled (bt4/bt8/bt12) gfx12 MQ V2 WMMA projection kernels for 64+ rows (default on); false keeps the one-tile (bt1) kernel at every batch. Pinned off by the certified gfx1201 batched Redline profile."
+    ),
+    process_bool_field!(
+        "kernel.a4_slab",
+        "a4_slab",
+        Kernel,
+        true,
+        true,
+        "HIPFIRE_A4_SLAB",
+        "gfx1201 B-1 slab layout of the A4 activation producers and `_b1s` consumers (default on, byte-identical); false keeps the token-order block_i4_128 layout."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_moe_ep_a8",
+        "qwen4_moe_ep_a8",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_MOE_EP_A8",
+        "Qwen4 A8 routed-MoE chain on exact gfx1201: auto (default) runs it inside expert-parallel forwards below the owner-routed floor (Flash-Next) and in the generic-route expert prefill of a non-Flash-Next geometry (Qwen4-35B-A3B); true runs it in every forward it serves; false keeps the A4 chain (Flash-Next) and the F32 expert route (generic route)."
+    ),
+    process_auto_bool_field!(
+        "kernel.mq6_i8",
+        "mq6_i8",
+        Kernel,
+        true,
+        "HIPFIRE_MQ6_I8",
+        "Exact-INT8 MQ6G256V2 prefill GEMM on gfx1201 / gfx1151 (eager, K % 256 == 0): auto (default) runs it in the Qwen4 forward at 512+ rows on the default archs; true runs it in any scope; false keeps the incumbent MQ6 route."
+    ),
+    process_field!(
+        "kernel.v2b_a4_epi",
+        "v2b_a4_epi",
+        Kernel,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_V2B_A4_EPI",
+        "Exact-gfx1151 V2B gate/up SiLU A4 epilogue arm: retile runs the M512xN128 twin in place of the fused A4 kernel (diagnostic bisect arm); anything else (unset) keeps the fused kernel."
+    ),
+    // Qwen4 FeatureFlags-only kernel levers (HIPF-487, HIPF-396 tier C S5b).
+    // `auto` (default) keeps the per-arch default; the env keeps the
+    // `parse_legacy_flag_bool` grammar (any other spelling is auto).
+    process_auto_bool_field!(
+        "kernel.qwen4_gdn_conv_qknorm",
+        "qwen4_gdn_conv_qknorm",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_GDN_CONV_QKNORM",
+        "Qwen4 GDN conv + QK-norm fusion: auto (default) is on exact gfx1151 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_gdn_i8_fuse",
+        "qwen4_gdn_i8_fuse",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_GDN_I8_FUSE",
+        "Qwen4 GDN int8 producer fusion: auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_hc_up_tile",
+        "qwen4_hc_up_tile",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_HC_UP_TILE",
+        "Qwen4 retiled operand-swapped HC up+mix read tail: auto (default) is on exact gfx1151 / gfx1201; true / false force it (needs HC fusion level 1+)."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_hc_up_v2",
+        "qwen4_hc_up_v2",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_HC_UP_V2",
+        "Qwen4 HC up v2 kernel: auto (default) is on exact gfx1151 / gfx1201; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_hc_row_fold",
+        "qwen4_hc_row_fold",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_HC_ROW_FOLD",
+        "Qwen4 HC row fold: auto (default) is on exact gfx1151 / gfx1201; true / false force it (the accessors keep their HC level and zinit gates)."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_moe_combine_zinit",
+        "qwen4_moe_combine_zinit",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_MOE_COMBINE_ZINIT",
+        "Qwen4 MoE combine zero-init fold: auto (default) is on exact gfx1151 / gfx1201; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_moe_combine_inline_order",
+        "qwen4_moe_combine_inline_order",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_MOE_COMBINE_INLINE_ORDER",
+        "Qwen4 MoE combine inline ordering: auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_moe_down_r4",
+        "qwen4_moe_down_r4",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_MOE_DOWN_R4",
+        "Qwen4 routed-MoE down projection, 4-row variant: auto (default) is on exact gfx1100 / gfx1151 / gfx1201. False disables it; true still requires one of these architectures."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_moe_scatter_scan",
+        "qwen4_moe_scatter_scan",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_MOE_SCATTER_SCAN",
+        "Qwen4 MoE scatter block-wide scan: auto (default) is on exact gfx1201 only; true / false force it (the scan kernel is built for gfx1151 / gfx1201)."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_router_fast",
+        "qwen4_router_fast",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_ROUTER_FAST",
+        "Qwen4 wave-per-token E512 / top-10 router: auto (default) is on exact gfx1151 / gfx1201; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_shared_down_fuse",
+        "qwen4_shared_down_fuse",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_SHARED_DOWN_FUSE",
+        "Qwen4 shared-expert down fusion: auto (default) is on exact gfx1151 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_ffn_clear_absorb",
+        "qwen4_ffn_clear_absorb",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_FFN_CLEAR_ABSORB",
+        "Qwen4 FFN output clear absorbed into the producer: auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_ffn_clear_absorb_rows",
+        "qwen4_ffn_clear_absorb_rows",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_FFN_CLEAR_ABSORB_ROWS",
+        "Qwen4 FFN clear absorb, multi-row steps: auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_decode_zba_x3",
+        "qwen4_decode_zba_x3",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_DECODE_ZBA_X3",
+        "Qwen4 decode ZBA x3 lever: auto (default) is on exact gfx1151 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_decode_head_fuse",
+        "qwen4_decode_head_fuse",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_DECODE_HEAD_FUSE",
+        "Qwen4 decode head fusion: auto (default) is on exact gfx1151 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_ple_fuse",
+        "qwen4_ple_fuse",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_PLE_FUSE",
+        "Qwen4 per-layer-embedding fusion: auto (default) is on exact gfx1100 / gfx1151 / gfx1201. False disables it; true still requires one of these architectures."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_gdn_lanes",
+        "qwen4_gdn_lanes",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_GDN_LANES",
+        "Qwen4 batched-lane GDN route: auto (default) is on exact gfx1151 / gfx1201; true / false force it; exact gfx942 is always on."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_qsa_lanes",
+        "qwen4_qsa_lanes",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_QSA_LANES",
+        "Qwen4 batched-lane QSA route: auto (default) is on exact gfx1151 / gfx1201; true / false force it; exact gfx942 is always on."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_lane_prepare_async",
+        "qwen4_lane_prepare_async",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_LANE_PREPARE_ASYNC",
+        "Qwen4 asynchronous lane prepare: auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_ep_pmask_implicit_zero",
+        "qwen4_ep_pmask_implicit_zero",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_EP_PMASK_IMPLICIT_ZERO",
+        "Qwen4 expert-parallel presence mask with implicit zero rows: auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_draft_glue_fold",
+        "qwen4_draft_glue_fold",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_DRAFT_GLUE_FOLD",
+        "Qwen4 MTP draft glue fold: auto (default) is on exact gfx1201 / gfx942; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_draft_topk8_rows",
+        "qwen4_draft_topk8_rows",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_DRAFT_TOPK8_ROWS",
+        "Qwen4 MTP draft top-8 over rows: auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    // Kept tier-C kernel-side levers (HIPF-488, HIPF-396 tier C S5b). Each env keeps
+    // its legacy reader grammar (`promoted_flag_env_value`); `auto` keeps the
+    // per-arch / per-shape default at the use site.
+    process_field!(
+        "kernel.verify_graph",
+        "verify_graph",
+        Kernel,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        "HIPFIRE_VERIFY_GRAPH",
+        "HIP-graph replay of the DFlash / MTP batched verify forward: auto (default) is on except exact gfx1100 MQ*G256V2 / MQ4G256 and exact gfx1201 MQ4G256 output heads (measured slower or wrong there); true also enables those; false forces the direct verify everywhere."
+    ),
+    process_field!(
+        "kernel.moe_mq6_admit",
+        "moe_mq6_admit",
+        Kernel,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        "HIPFIRE_MOE_MQ6_ADMIT",
+        "Admit MQ6 routed experts to the batched Qwen3.5 MoE prefill: auto (default) is on for gfx11* and gfx12*; true / false force it."
+    ),
+    process_field!(
+        "kernel.deepseek4_graph",
+        "deepseek4_graph",
+        Kernel,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        "HIPFIRE_DEEPSEEK4_GRAPH",
+        "HIP-graph capture of the DeepSeek V4 decode step: auto (default) is on for gfx11* and gfx12*; true forces it on older archs (untested); false runs direct dispatch."
+    ),
+    process_field!(
+        "kernel.deepseek4_attn_topk_direct",
+        "deepseek4_attn_topk_direct",
+        Kernel,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        "HIPFIRE_DEEPSEEK4_ATTN_TOPK_DIRECT",
+        "DeepSeek V4 direct top-k sparse attention prefill on the replicated F32 ratio-4 compressor (eager only): auto (default) is on exact gfx1151 at 64+ rows; true forces it at any arch / row count; false keeps the gather route. Env: 0 is off, any other value is on."
+    ),
+    process_field!(
+        "kernel.deepseek4_wo_q8_wmma",
+        "deepseek4_wo_q8_wmma",
+        Kernel,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        "HIPFIRE_DEEPSEEK4_WO_Q8_WMMA",
+        "DeepSeek V4 grouped Q8 wo projection on the strided WMMA kernel (K % 32 == 0): auto (default) is on exact gfx1151 at M >= 64 and 64+ rows; true forces it; false keeps the scalar per-row kernel. Env: 0 is off, any other value is on."
+    ),
+    process_bool_field!(
+        "kernel.conv_qknorm",
+        "conv_qknorm",
+        Kernel,
+        true,
+        true,
+        "HIPFIRE_CONV_QKNORM",
+        "Fused DeltaNet conv + QK-norm decode on Q8 state with key_dim 128 (default on exact gfx1201, gfx1100 and gfx1151; gfx1101 via the campaign switch); false keeps the unfused chain. Env: only 0 is off."
+    ),
+    process_bool_field!(
+        "kernel.gdn_compact2",
+        "gdn_compact2",
+        Kernel,
+        true,
+        true,
+        "HIPFIRE_GDN_COMPACT2",
+        "Compact 2:1 DeltaNet QK decode (each Q/K head serves two value heads, Q8 state; default on exact gfx1201, gfx1100 and gfx1151); false materializes the repeated Q/K. Env: only 0 is off."
+    ),
+    process_field!(
+        "attention.flash_prefill",
+        "flash_prefill",
+        Attention,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        "HIPFIRE_FLASH_PREFILL",
+        "Flash (WMMA) prefill attention: auto (default) is on for gfx11* and, on exact gfx1201, inside the query16 / long-context FA2 envelopes; true opts in wherever the kernel is admitted; false forces the native prefill attention (and skips the CK route)."
+    ),
+    process_field!(
+        "kernel.mq4v2_gate_up_tight_grid",
+        "mq4v2_gate_up_tight_grid",
+        Kernel,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        "HIPFIRE_MQ4V2_GATE_UP_TIGHT_GRID",
+        "Half-size launch grid for the MQ4G256V2 fused gate/up GEMV: auto (default) is on exact gfx1151 and gfx1201 (the measured archs); true / false force it."
+    ),
+    process_field!(
+        "speculation.gfx1100_draft_vocab",
+        "gfx1100_draft_vocab",
+        Speculation,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        "HIPFIRE_GFX1100_DRAFT_VOCAB",
+        "Compressed 65,536-row MTP draft lm_head sliced from the trunk lm_head: auto (default) is on exact gfx1100 only; true also enables it elsewhere (untested); false keeps the full-vocab draft."
+    ),
+    process_auto_bool_field!(
+        "kernel.residual_ldsstage",
+        "residual_ldsstage",
+        Kernel,
+        true,
+        "HIPFIRE_RESIDUAL_LDSSTAGE",
+        "LDS-staged MQ residual GEMM for DFlash verify (K % 512 == 0): auto (default) is on exact gfx1100 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.gateup_ldsstage",
+        "gateup_ldsstage",
+        Kernel,
+        true,
+        "HIPFIRE_GATEUP_LDSSTAGE",
+        "LDS-staged packed gate/up GEMM (1..=16 rows, K % 512 == 0): auto (default) is on exact gfx1100 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.gfx11_mmq_x128",
+        "gfx11_mmq_x128",
+        Kernel,
+        true,
+        "HIPFIRE_GFX11_MMQ_X128",
+        "Per-128 MMQ prefill tile: auto (default) is on exact gfx1100 and gfx1151; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.cb_verify_chunk128",
+        "cb_verify_chunk128",
+        Kernel,
+        true,
+        "HIPFIRE_CB_VERIFY_CHUNK128",
+        "128-row chunked continuous-batch verify GEMM (with kernel.wmma_batch_tiles): auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.wmma_batch_tiles",
+        "wmma_batch_tiles",
+        Kernel,
+        true,
+        "HIPFIRE_WMMA_BATCH_TILES",
+        "Batch-tiled WMMA verify GEMM for 17..64 rows (K % 256 == 0): auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.fn_lane_pm_rows",
+        "fn_lane_pm_rows",
+        Kernel,
+        true,
+        "HIPFIRE_FN_LANE_PM_ROWS",
+        "PeaceMaker few-row lane GEMV kernels: auto (default) is on exact gfx1151 only (the arch with the kernel artifacts); true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.gfx1100_q8x_verify",
+        "gfx1100_q8x_verify",
+        Kernel,
+        true,
+        "HIPFIRE_GFX1100_Q8X_VERIFY",
+        "Q8X multi-row verify GEMV: auto (default) is on exact gfx1100 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.gfx12_gate_up_tile_loop",
+        "gfx12_gate_up_tile_loop",
+        Kernel,
+        true,
+        "HIPFIRE_GFX12_GATE_UP_TILE_LOOP",
+        "Tile-loop gate/up producer: auto (default) is on exact gfx1201 only; true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.mq6_rows_split",
+        "mq6_rows_split",
+        Kernel,
+        true,
+        "HIPFIRE_MQ6_ROWS_SPLIT",
+        "Stream-split MQ6 few-row verify GEMV: auto (default) is on exact gfx1201 and gfx1100 (the archs with a split geometry); true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.gfx1100_wmma_verify_attn",
+        "gfx1100_wmma_verify_attn",
+        Kernel,
+        true,
+        "HIPFIRE_GFX1100_WMMA_VERIFY_ATTN",
+        "WMMA split-K child of VerifyAttn for 1..=8 rows (numeric, KLD-gated): auto (default) is on exact gfx1100 only; true / false force it. kernel.verify_attn=false also opts out."
+    ),
+    process_auto_bool_field!(
+        "kernel.mq3v25_a4",
+        "mq3v25_a4",
+        Kernel,
+        true,
+        "HIPFIRE_MQ3V25_A4",
+        "Symmetric MQ3G256V2 W3A4 prefill: auto (default) is on exact gfx1100 and gfx1201, the archs with a consumer (it also needs kernel.iu4_prefill); false keeps the F16 route; true cannot enable it on other archs."
+    ),
+    process_auto_bool_field!(
+        "attention.fa_qresident_pm",
+        "fa_qresident_pm",
+        Attention,
+        true,
+        "HIPFIRE_FA_QRESIDENT_PM",
+        "PeaceMaker twin of the fp8 Q-resident FA2 prefill: auto (default) is on exact gfx1201 only (the arch with the embedded artifact); true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_lane_commit_fill",
+        "qwen4_lane_commit_fill",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_LANE_COMMIT_FILL",
+        "Qwen4 lane commit fill (one batched decode-fill Append per lane for a window's kept drafts): auto (default) is on exact gfx1201 only; false turns it off; true cannot enable it on other archs."
+    ),
+    process_bool_field!(
+        "attention.qwen4_qsa_wmma_gather",
+        "qwen4_qsa_wmma_gather",
+        Attention,
+        true,
+        true,
+        "HIPFIRE_QWEN4_QSA_WMMA_GATHER",
+        "Qwen4 QSA prefill attention chunks past the dense route run the gathered F16 WMMA kernels (gfx1151 F32/q8 state, gfx1201 fp8 state; default on); false keeps the hg4 kernel."
+    ),
+    process_bool_field!(
+        "attention.qwen4_qsa_pooled_bf16",
+        "qwen4_qsa_pooled_bf16",
+        Attention,
+        true,
+        true,
+        "HIPFIRE_QWEN4_QSA_POOLED_BF16",
+        "Derived BF16 mirror of the Qwen4 QSA pooled index keys for the PM BF16 score kernel (exact gfx1151, F32 state, index_dim 128; default on); false scores from the F32 keys."
+    ),
+    diagnostic_field!(
+        "diagnostic.dump_hidden",
+        "dump_hidden",
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        "HIPFIRE_DUMP_HIDDEN",
+        "File prefix of the hidden-state / router-logit dumps; set (even empty) arms the dump and vetoes the fusions that would hide the dumped tensors."
+    ),
+    // Kept arch-crate and runtime developer flags given typed keys (HIPF-430
+    // stage 2). Same contract as the kernel-side block above: the env spelling
+    // keeps the exact legacy grammar (`promoted_flag_env_value`); value-carrying
+    // and multi-valued flags are nullable strings parsed by their arch crate.
+    process_bool_field!(
+        "speculation.glimmer_spec_profit_guard",
+        "glimmer_spec_profit_guard",
+        Speculation,
+        true,
+        true,
+        "HIPFIRE_GLIMMER_SPEC_PROFIT_GUARD",
+        "Glimmer greedy DFlash request-local profit guard (default on); false keeps speculating when the spec windows lose to AR. Pinned off by dense_rollback_gpu."
+    ),
+    process_auto_bool_field!(
+        "topology.ep_peer_allreduce",
+        "ep_peer_allreduce",
+        Hardware,
+        true,
+        "HIPFIRE_EP_PEER_ALLREDUCE",
+        "Qwen3.5 EP prefill routed-partial reduce: auto (default) the canonical rooted peer reduce (RCCL without peer access); true the legacy unrooted peer reduce; false RCCL. Diagnostic variants for EP proof runs."
+    ),
+    process_auto_bool_field!(
+        "topology.ep_peer_allreduce_decode",
+        "ep_peer_allreduce_decode",
+        Hardware,
+        true,
+        "HIPFIRE_EP_PEER_ALLREDUCE_DECODE",
+        "EP decode all-reduce: auto (default) the canonical rooted peer reduce (RCCL without peer access); true the legacy unrooted peer reduce; false RCCL."
+    ),
+    diagnostic_field!(
+        "diagnostic.ep_dump_pos",
+        "ep_dump_pos",
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        "HIPFIRE_EP_DUMP_POS",
+        "DeepSeek V4 EP divergence dump: comma-separated positions whose per-layer, per-rank residual fingerprints are printed; set (any value) also keeps the forward off the captured TP graph."
+    ),
+    process_field!(
+        "topology.ep_unit_tail",
+        "ep_unit_tail",
+        Hardware,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_EP_UNIT_TAIL",
+        "Qwen4 EP D2 expert unit tail `T,F[,b=N]`; unset is the shipped default tail over a per-expert unit plan, empty / 0 / off disables it."
+    ),
+    process_field!(
+        "topology.qwen4_ep_tail_borrow",
+        "qwen4_ep_tail_borrow",
+        Hardware,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_QWEN4_EP_TAIL_BORROW",
+        "Qwen4 EP prefill borrow of the D2 tail: unset or empty the shipped default (8192 rows), 0 off, 1 8192 rows, an integer that many rows; anything else (or an out-of-range count) prints a note and the borrow stays off."
+    ),
+    process_field!(
+        "memory.qwen4_decode_share",
+        "qwen4_decode_share",
+        Memory,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_QWEN4_DECODE_SHARE",
+        "Qwen4 decode-share mode (off | bind | bank | fixed | on, case-insensitive); unset or auto is the product default (on), any other value is off."
+    ),
+    process_field!(
+        "topology.qwen4_ep_expert_hotset",
+        "qwen4_ep_expert_hotset",
+        Hardware,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_QWEN4_EP_EXPERT_HOTSET",
+        "Qwen4 EP per-expert plan sidecar path; empty or 0 keeps whole-layer placement, unset follows the shipped discovery default."
+    ),
+    process_field!(
+        "topology.qwen4_ep_draft_vocab_shard",
+        "qwen4_ep_draft_vocab_shard",
+        Hardware,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_QWEN4_EP_DRAFT_VOCAB_SHARD",
+        "Qwen4 EP vocabulary-sharded MQ2 draft head: unset attaches when the target shard exchange is attached, 0 off, 1 requires it."
+    ),
+    process_auto_bool_field!(
+        "memory.qwen4_expert_drop_zero",
+        "qwen4_expert_drop_zero",
+        Memory,
+        true,
+        "HIPFIRE_QWEN4_EXPERT_DROP_ZERO",
+        "Qwen4 drop-zero planar repack of the symmetric MQ4-XTS routed experts on exact-gfx1201 EP loads: auto (default) on only with the shipped EP expert hot set and its sidecar; true requests it on every EP load it applies to; false keeps the shipped layout."
+    ),
+    process_field!(
+        "topology.tp_exchange",
+        "tp_exchange",
+        Hardware,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_TP_EXCHANGE",
+        "Dense Qwen TP partial exchange format (trimmed): unset, empty or auto the measured policy (bf16 except TP2 single-row decode, which keeps f32); f32, bf16 or f16 forces one format; anything else prints an error and uses f32."
+    ),
+    process_auto_bool_field!(
+        "topology.tp_peer_alternating",
+        "tp_peer_alternating",
+        Hardware,
+        true,
+        "HIPFIRE_TP_PEER_ALTERNATING",
+        "TP2 alternating-partial direct-peer reduction: auto (default) follows the mesh's effective whole-token graph request; true on; false off (and with it the whole-token graph)."
+    ),
+    process_auto_bool_field!(
+        "topology.tp_peer_push",
+        "tp_peer_push",
+        Hardware,
+        true,
+        "HIPFIRE_TP_PEER_PUSH",
+        "gfx1201 tagged peer-VRAM TP residual reduction: auto (default) on for four ranks, off for a pair; true forces it on; false off."
+    ),
+    process_bool_field!(
+        "speculation.mtp_ar_floor",
+        "mtp_ar_floor",
+        Speculation,
+        true,
+        true,
+        "HIPFIRE_MTP_AR_FLOOR",
+        "Qwen4 MTP AR floor (default on); false never falls back to AR when MTP windows lose. Pinned off by MTP GPU tests and oracles."
+    ),
+    process_field!(
+        "memory.qwen4_expert_stage",
+        "qwen4_expert_stage",
+        Memory,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_QWEN4_EXPERT_STAGE",
+        "Qwen4 long-prefill expert staging: exact 1 opts in, exact 0 opts out, anything else (unset) follows the arch policy."
+    ),
+    process_auto_bool_field!(
+        "speculation.qwen4_mtp_draft_rounds",
+        "qwen4_mtp_draft_rounds",
+        Speculation,
+        true,
+        "HIPFIRE_QWEN4_MTP_DRAFT_ROUNDS",
+        "Qwen4 batched MTP head rounds: auto (default) on for EP >= 2 or stock-FP8 loads, true on for every load, false off."
+    ),
+    process_bool_field!(
+        "speculation.qwen4_mtp_batched_fill",
+        "qwen4_mtp_batched_fill",
+        Speculation,
+        true,
+        true,
+        "HIPFIRE_QWEN4_MTP_BATCHED_FILL",
+        "Qwen4 MTP batched prompt-fill Append pass (default on); false runs the serial fill (mtp_takeover_fill_hw reference arm)."
+    ),
+    process_bool_field!(
+        "kernel.qwen4_penalty_prepass",
+        "qwen4_penalty_prepass",
+        Kernel,
+        true,
+        true,
+        "HIPFIRE_QWEN4_PENALTY_PREPASS",
+        "Qwen4 GPU repeat/presence/frequency penalty prepass (default on, bit-identical); false applies the penalties on the host (A/B arm)."
+    ),
+    process_field!(
+        "vision.vit_attn",
+        "vit_attn",
+        Vision,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_VIT_ATTN",
+        "Qwen3.5-VL vision tower attention kernel: naive | qtiled | wmma; anything else (unset, auto) picks by arch and head_dim."
+    ),
+    process_field!(
+        "vision.vit_gemm",
+        "vit_gemm",
+        Vision,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_VIT_GEMM",
+        "Qwen3.5-VL vision tower GEMM: mb8 forces the register-blocked WMMA GEMM; anything else (unset, auto) lets the LDS-tiled route pick."
+    ),
+    process_bool_field!(
+        "speculation.mtp_fill_fast",
+        "mtp_fill_fast",
+        Speculation,
+        true,
+        true,
+        "HIPFIRE_MTP_FILL_FAST",
+        "Qwen3.5 MTP kv_only prompt-fill concat acceleration (default on); false restores the per-row D2D concat loop."
+    ),
+    process_bool_field!(
+        "speculation.mtp_fill_pm_gemm",
+        "mtp_fill_pm_gemm",
+        Speculation,
+        true,
+        true,
+        "HIPFIRE_MTP_FILL_PM_GEMM",
+        "Qwen3.5 MTP prompt-fill PeaceMaker GEMM (default on); false restores the incumbent v1 GEMM."
+    ),
+    process_bool_field!(
+        "speculation.dflash_prefill_device",
+        "dflash_prefill_device",
+        Speculation,
+        true,
+        true,
+        "HIPFIRE_DFLASH_PREFILL_DEVICE",
+        "DFlash cold prefill keeps the hidden rows on device (default on); false restores the per-piece host capture."
+    ),
+    process_bool_field!(
+        "speculation.dflash_prefill_scatter_fast",
+        "dflash_prefill_scatter_fast",
+        Speculation,
+        true,
+        true,
+        "HIPFIRE_DFLASH_PREFILL_SCATTER_FAST",
+        "DFlash prefill pitched hidden-row scatter (default on); false restores the per-block scatter."
+    ),
+    process_bool_field!(
+        "kernel.route_plan",
+        "route_plan",
+        Kernel,
+        true,
+        true,
+        "HIPFIRE_ROUTE_PLAN",
+        "Preload the load's sealed kernel route plan (default on); false loads every kernel lazily (scripts/route_plan_walk.py)."
+    ),
+    process_bool_field!(
+        "kernel.t5_gpu",
+        "t5_gpu",
+        Kernel,
+        true,
+        true,
+        "HIPFIRE_T5_GPU",
+        "Diffusion T5/CLIP text conditioning on the GPU (default on); false runs the f32 host reference encoders."
+    ),
+    process_field!(
+        "attention.raon_mirror_q8",
+        "raon_mirror_q8",
+        Attention,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_RAON_MIRROR_Q8",
+        "Raon MLA Q8 K/V mirror: 1/true/on (default) or 0/false/off, force takes Q8 for speculative slots too; anything else is a load error."
+    ),
+    process_field!(
+        "kernel.raon_prefill",
+        "raon_prefill",
+        Kernel,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_RAON_PREFILL",
+        "Raon prefill mode: batched (default) or serial (oracle); anything else is a load error."
+    ),
+    process_field!(
+        "speculation.raon_dflash_rollback",
+        "raon_dflash_rollback",
+        Speculation,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_RAON_DFLASH_ROLLBACK",
+        "Raon DFlash rollback mode: recurrence (default, also unset or empty) or replay, case-insensitive; anything else is an error."
+    ),
+    process_field!(
+        "kernel.raon_railgun",
+        "raon_railgun",
+        Kernel,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_RAON_RAILGUN",
+        "Raon railgun decode: auto (default, also unset or empty), 1/true/on forces it, 0/false/off disables it; anything else logs an error and is off."
+    ),
+    process_field!(
+        "speculation.raon_verify_rowexact",
+        "raon_verify_rowexact",
+        Speculation,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_RAON_VERIFY_ROWEXACT",
+        "Raon row-exact verify blocks: auto (default, per arch), 1/on/true every block, 0/off/false never; anything else warns and is auto."
+    ),
+    process_field!(
+        "kernel.raon_shared_ffn",
+        "raon_shared_ffn",
+        Kernel,
+        DefaultValue::Null,
+        ValueRule::NullableString,
+        true,
+        "HIPFIRE_RAON_SHARED_FFN",
+        "Quantizer only: storage of the Raon always-active FFN weights, qt44 (default) | q8f16 | bf16 (exact); anything else is a conversion error."
     ),
     process_field!(
         "attention.ck_runtime_lib",
@@ -3232,7 +4081,7 @@ pub static FIELDS: &[ConfigField] = &[
         Kernel,
         true,
         "HIPFIRE_GEMMA4_BATCHED_EMBEDDING_PREFILL",
-        "Batch eligible Gemma 4 embedding lookups; auto enables validated gfx1100/gfx1201."
+        "Batch eligible Gemma 4 embedding lookups; auto enables validated gfx1100/gfx1151/gfx1201."
     ),
     process_bool_field!(
         "kernel.gemma4_ple_batched_prefill",
@@ -3249,7 +4098,7 @@ pub static FIELDS: &[ConfigField] = &[
         Kernel,
         true,
         "HIPFIRE_GEMMA4_PLE_BRANCH_BATCHED_PREFILL",
-        "Exact-arithmetic Gemma 4 E-series PLE branch batching; auto-enabled on validated gfx1100/gfx1201 paths."
+        "Exact-arithmetic Gemma 4 E-series PLE branch batching; auto-enabled on validated gfx1100/gfx1151/gfx1201 paths."
     ),
     process_auto_bool_field!(
         "kernel.gemma4_ple_activation_fused_prefill",
@@ -3257,7 +4106,7 @@ pub static FIELDS: &[ConfigField] = &[
         Kernel,
         true,
         "HIPFIRE_GEMMA4_PLE_ACTIVATION_FUSED_PREFILL",
-        "Fuse the Gemma 4 E-series PLE activation and strided multiply; auto enables validated gfx1100/gfx1201."
+        "Fuse the Gemma 4 E-series PLE activation and strided multiply; auto enables validated gfx1100/gfx1151/gfx1201."
     ),
     process_bool_field!(
         "kernel.rope_interleaved_legacy",
@@ -3543,6 +4392,18 @@ pub static FIELDS: &[ConfigField] = &[
         "Qwen4 trunk projection engine; auto admits calibrated gfx1151 NPU prefill, off is the GPU-only kill switch."
     ),
     field!(
+        "fusions.qwen35_npu_trunk",
+        "qwen35_npu_trunk",
+        Fusions,
+        ModelLoad,
+        DefaultValue::String("off"),
+        ValueRule::Enum(&["off", "auto", "on", "emulate"]),
+        false,
+        true,
+        Some("HIPFIRE_QWEN35_NPU_TRUNK"),
+        "Experimental qwen3.8-27b dense NPU stage: off, auto, on or emulate. on runs AR prefill in bank pairs (8192 + 512..8192 rows) with every GDN/FA in-projection on the gfx1151 NPU; emulate runs the same W8xA8 math on the GPU; auto stays GPU-only until a measured 27B calibration exists."
+    ),
+    field!(
         "fusions.npu_trunk_calibration",
         "npu_trunk_calibration",
         Fusions,
@@ -3610,7 +4471,6 @@ const TYPED_BOOL_DEVELOPER_KEYS: &[&str] = &[
     "developer.qwen4_moe_down_a8",
     "developer.qwen4_moe_down_a8_indexed",
     "developer.qwen4_d2_default",
-    "developer.qwen4_mtp_head_d2",
     "developer.qwen4_mtp_head_resident",
     "developer.qwen4_sp",
     "developer.qwen4_sp_touched",
@@ -3624,13 +4484,10 @@ const TYPED_BOOL_DEVELOPER_KEYS: &[&str] = &[
     "developer.fa_prefill_pm",
     "developer.moe_router_topk_multirow",
     "developer.moe_combine_v2",
-    "developer.moe_iu4_wide_tiles",
-    "developer.prefill_iu4_producer_fused",
     "developer.fa_prefill_pm_qprep",
-    "developer.moe_rotate_i4_pm",
-    "developer.prefill_iu4_c8_pm",
-    "developer.gdn_chunk_prep_pm",
     "developer.moe_shared_down_sigmoid_epi",
+    "developer.qwen4_moe_wmma_chain",
+    "developer.qwen4_dflash2_rank_head",
 ];
 
 pub fn is_typed_bool_developer_key(key: &str) -> bool {
@@ -4063,6 +4920,14 @@ pub static RETIRED_CONFIG_KEYS: &[RetiredConfigKey] = &[
         replacement: "none; supported retained PM4 routes always trim redundant GCR operations",
     },
     RetiredConfigKey {
+        key: "developer.bf16w_tiled_rows",
+        legacy_key: "bf16w_tiled_rows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the BF16W tiled-rows kill switch was removed (HIPF-489)",
+        replacement: "none; the tiled BF16 rows route is gated by arch and row count alone (no kill switch)",
+    },
+    RetiredConfigKey {
         key: "developer.lane_reset_batch",
         legacy_key: "lane_reset_batch",
         shipped_in: "0.4.5",
@@ -4071,12 +4936,28 @@ pub static RETIRED_CONFIG_KEYS: &[RetiredConfigKey] = &[
         replacement: "none; supported lane resets always batch their zero-fills on the steady copy stream",
     },
     RetiredConfigKey {
+        key: "developer.tp_full_graph",
+        legacy_key: "tp_full_graph",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the TP full-graph kill switch was removed (HIPF-489)",
+        replacement: "none; the per-arch topology default applies (TP2 whole-token graph on exact gfx1100 or gfx1201 pairs, TP4 on four gfx1201 ranks unless `HIPFIRE_TP_PEER_PUSH=0`); `HIPFIRE_TP_PEER_ALTERNATING=0` also disables the TP2 whole-token graph",
+    },
+    RetiredConfigKey {
         key: "developer.ep_balanced_owners",
         legacy_key: "ep_balanced_owners",
         shipped_in: "0.4.2",
         removed_in: "0.5.0",
         reason: "the balanced EP owner kill switch was removed (HIPF-396)",
         replacement: "none; balanced EP owners are always used on gfx1201 at 2 to 4 ranks, other arches and larger N keep the static split",
+    },
+    RetiredConfigKey {
+        key: "developer.mtp_verify_decouple",
+        legacy_key: "mtp_verify_decouple",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the MTP verify-decouple kill switch was removed (HIPF-489)",
+        replacement: "none; the decoupled verify applies on gfx11 (RDNA3) for n <= 32 (unchanged default); no override",
     },
     RetiredConfigKey {
         key: "developer.ep_unit_pinned_owners",
@@ -4245,6 +5126,3035 @@ pub static RETIRED_CONFIG_KEYS: &[RetiredConfigKey] = &[
         removed_in: "0.5.0",
         reason: "the Qwen4 compact capture ring kill switch was removed (HIPF-396)",
         replacement: "none; the capture ring always uses the compact rows + 1 slot layout",
+    },
+    // Developer spellings of the kept flags promoted to typed keys (HIPF-430). The
+    // typed key owns the `HIPFIRE_*` spelling, so a `[developer]` entry would be
+    // silently ignored; fail it with the replacement instead.
+    RetiredConfigKey {
+        key: "developer.cb_verify_pm",
+        legacy_key: "developer.cb_verify_pm",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_CB_VERIFY_PM is unchanged",
+        replacement: "kernel.cb_verify_pm",
+    },
+    RetiredConfigKey {
+        key: "developer.draft_collapse_off",
+        legacy_key: "developer.draft_collapse_off",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_DRAFT_COLLAPSE_OFF is unchanged",
+        replacement: "kernel.draft_collapse_off",
+    },
+    RetiredConfigKey {
+        key: "developer.hidden_scatter_fuse_off",
+        legacy_key: "developer.hidden_scatter_fuse_off",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_HIDDEN_SCATTER_FUSE_OFF is unchanged",
+        replacement: "kernel.hidden_scatter_fuse_off",
+    },
+    RetiredConfigKey {
+        key: "developer.gate_up_bt",
+        legacy_key: "developer.gate_up_bt",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_GATE_UP_BT is unchanged",
+        replacement: "kernel.gate_up_bt",
+    },
+    RetiredConfigKey {
+        key: "developer.a4_slab",
+        legacy_key: "developer.a4_slab",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_A4_SLAB is unchanged",
+        replacement: "kernel.a4_slab",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_ep_a8",
+        legacy_key: "developer.qwen4_moe_ep_a8",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_MOE_EP_A8 is unchanged",
+        replacement: "kernel.qwen4_moe_ep_a8",
+    },
+    RetiredConfigKey {
+        key: "developer.mq6_i8",
+        legacy_key: "developer.mq6_i8",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-438); HIPFIRE_MQ6_I8 is unchanged",
+        replacement: "kernel.mq6_i8",
+    },
+    RetiredConfigKey {
+        key: "developer.v2b_a4_epi",
+        legacy_key: "developer.v2b_a4_epi",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-438); HIPFIRE_V2B_A4_EPI is unchanged",
+        replacement: "kernel.v2b_a4_epi",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_gdn_conv_qknorm",
+        legacy_key: "developer.qwen4_gdn_conv_qknorm",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_GDN_CONV_QKNORM is unchanged",
+        replacement: "kernel.qwen4_gdn_conv_qknorm",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_gdn_i8_fuse",
+        legacy_key: "developer.qwen4_gdn_i8_fuse",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_GDN_I8_FUSE is unchanged",
+        replacement: "kernel.qwen4_gdn_i8_fuse",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_up_tile",
+        legacy_key: "developer.qwen4_hc_up_tile",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_HC_UP_TILE is unchanged",
+        replacement: "kernel.qwen4_hc_up_tile",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_up_v2",
+        legacy_key: "developer.qwen4_hc_up_v2",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_HC_UP_V2 is unchanged",
+        replacement: "kernel.qwen4_hc_up_v2",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_row_fold",
+        legacy_key: "developer.qwen4_hc_row_fold",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_HC_ROW_FOLD is unchanged",
+        replacement: "kernel.qwen4_hc_row_fold",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_combine_zinit",
+        legacy_key: "developer.qwen4_moe_combine_zinit",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_MOE_COMBINE_ZINIT is unchanged",
+        replacement: "kernel.qwen4_moe_combine_zinit",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_combine_inline_order",
+        legacy_key: "developer.qwen4_moe_combine_inline_order",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_MOE_COMBINE_INLINE_ORDER is unchanged",
+        replacement: "kernel.qwen4_moe_combine_inline_order",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_down_r4",
+        legacy_key: "developer.qwen4_moe_down_r4",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_MOE_DOWN_R4 is unchanged",
+        replacement: "kernel.qwen4_moe_down_r4",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_scatter_scan",
+        legacy_key: "developer.qwen4_moe_scatter_scan",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_MOE_SCATTER_SCAN is unchanged",
+        replacement: "kernel.qwen4_moe_scatter_scan",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_router_fast",
+        legacy_key: "developer.qwen4_router_fast",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_ROUTER_FAST is unchanged",
+        replacement: "kernel.qwen4_router_fast",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_shared_down_fuse",
+        legacy_key: "developer.qwen4_shared_down_fuse",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_SHARED_DOWN_FUSE is unchanged",
+        replacement: "kernel.qwen4_shared_down_fuse",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ffn_clear_absorb",
+        legacy_key: "developer.qwen4_ffn_clear_absorb",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_FFN_CLEAR_ABSORB is unchanged",
+        replacement: "kernel.qwen4_ffn_clear_absorb",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ffn_clear_absorb_rows",
+        legacy_key: "developer.qwen4_ffn_clear_absorb_rows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_FFN_CLEAR_ABSORB_ROWS is unchanged",
+        replacement: "kernel.qwen4_ffn_clear_absorb_rows",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_decode_zba_x3",
+        legacy_key: "developer.qwen4_decode_zba_x3",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_DECODE_ZBA_X3 is unchanged",
+        replacement: "kernel.qwen4_decode_zba_x3",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_decode_head_fuse",
+        legacy_key: "developer.qwen4_decode_head_fuse",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_DECODE_HEAD_FUSE is unchanged",
+        replacement: "kernel.qwen4_decode_head_fuse",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ple_fuse",
+        legacy_key: "developer.qwen4_ple_fuse",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_PLE_FUSE is unchanged",
+        replacement: "kernel.qwen4_ple_fuse",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_gdn_lanes",
+        legacy_key: "developer.qwen4_gdn_lanes",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_GDN_LANES is unchanged",
+        replacement: "kernel.qwen4_gdn_lanes",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_lanes",
+        legacy_key: "developer.qwen4_qsa_lanes",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_QSA_LANES is unchanged",
+        replacement: "kernel.qwen4_qsa_lanes",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_prepare_async",
+        legacy_key: "developer.qwen4_lane_prepare_async",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_LANE_PREPARE_ASYNC is unchanged",
+        replacement: "kernel.qwen4_lane_prepare_async",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ep_pmask_implicit_zero",
+        legacy_key: "developer.qwen4_ep_pmask_implicit_zero",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_EP_PMASK_IMPLICIT_ZERO is unchanged",
+        replacement: "kernel.qwen4_ep_pmask_implicit_zero",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_draft_glue_fold",
+        legacy_key: "developer.qwen4_draft_glue_fold",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_DRAFT_GLUE_FOLD is unchanged",
+        replacement: "kernel.qwen4_draft_glue_fold",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_draft_topk8_rows",
+        legacy_key: "developer.qwen4_draft_topk8_rows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-487); HIPFIRE_QWEN4_DRAFT_TOPK8_ROWS is unchanged",
+        replacement: "kernel.qwen4_draft_topk8_rows",
+    },
+    RetiredConfigKey {
+        key: "developer.verify_graph",
+        legacy_key: "developer.verify_graph",
+        shipped_in: "0.1.8",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_VERIFY_GRAPH is unchanged",
+        replacement: "kernel.verify_graph",
+    },
+    RetiredConfigKey {
+        key: "developer.moe_mq6_admit",
+        legacy_key: "developer.moe_mq6_admit",
+        shipped_in: "0.2.0",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_MOE_MQ6_ADMIT is unchanged",
+        replacement: "kernel.moe_mq6_admit",
+    },
+    RetiredConfigKey {
+        key: "developer.deepseek4_graph",
+        legacy_key: "developer.deepseek4_graph",
+        shipped_in: "0.2.0",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_DEEPSEEK4_GRAPH is unchanged",
+        replacement: "kernel.deepseek4_graph",
+    },
+    RetiredConfigKey {
+        key: "developer.deepseek4_attn_topk_direct",
+        legacy_key: "developer.deepseek4_attn_topk_direct",
+        shipped_in: "0.2.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_DEEPSEEK4_ATTN_TOPK_DIRECT is unchanged",
+        replacement: "kernel.deepseek4_attn_topk_direct",
+    },
+    RetiredConfigKey {
+        key: "developer.deepseek4_wo_q8_wmma",
+        legacy_key: "developer.deepseek4_wo_q8_wmma",
+        shipped_in: "0.2.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_DEEPSEEK4_WO_Q8_WMMA is unchanged",
+        replacement: "kernel.deepseek4_wo_q8_wmma",
+    },
+    RetiredConfigKey {
+        key: "developer.conv_qknorm",
+        legacy_key: "developer.conv_qknorm",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_CONV_QKNORM is unchanged",
+        replacement: "kernel.conv_qknorm",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_compact2",
+        legacy_key: "developer.gdn_compact2",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_GDN_COMPACT2 is unchanged",
+        replacement: "kernel.gdn_compact2",
+    },
+    RetiredConfigKey {
+        key: "developer.flash_prefill",
+        legacy_key: "developer.flash_prefill",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_FLASH_PREFILL is unchanged",
+        replacement: "attention.flash_prefill",
+    },
+    RetiredConfigKey {
+        key: "developer.mq4v2_gate_up_tight_grid",
+        legacy_key: "developer.mq4v2_gate_up_tight_grid",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_MQ4V2_GATE_UP_TIGHT_GRID is unchanged",
+        replacement: "kernel.mq4v2_gate_up_tight_grid",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_draft_vocab",
+        legacy_key: "developer.gfx1100_draft_vocab",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_GFX1100_DRAFT_VOCAB is unchanged",
+        replacement: "speculation.gfx1100_draft_vocab",
+    },
+    RetiredConfigKey {
+        key: "developer.residual_ldsstage",
+        legacy_key: "developer.residual_ldsstage",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_RESIDUAL_LDSSTAGE is unchanged",
+        replacement: "kernel.residual_ldsstage",
+    },
+    RetiredConfigKey {
+        key: "developer.gateup_ldsstage",
+        legacy_key: "developer.gateup_ldsstage",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_GATEUP_LDSSTAGE is unchanged",
+        replacement: "kernel.gateup_ldsstage",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx11_mmq_x128",
+        legacy_key: "developer.gfx11_mmq_x128",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_GFX11_MMQ_X128 is unchanged",
+        replacement: "kernel.gfx11_mmq_x128",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_verify_chunk128",
+        legacy_key: "developer.cb_verify_chunk128",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_CB_VERIFY_CHUNK128 is unchanged",
+        replacement: "kernel.cb_verify_chunk128",
+    },
+    RetiredConfigKey {
+        key: "developer.wmma_batch_tiles",
+        legacy_key: "developer.wmma_batch_tiles",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_WMMA_BATCH_TILES is unchanged",
+        replacement: "kernel.wmma_batch_tiles",
+    },
+    RetiredConfigKey {
+        key: "developer.fn_lane_pm_rows",
+        legacy_key: "developer.fn_lane_pm_rows",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_FN_LANE_PM_ROWS is unchanged",
+        replacement: "kernel.fn_lane_pm_rows",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_q8x_verify",
+        legacy_key: "developer.gfx1100_q8x_verify",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_GFX1100_Q8X_VERIFY is unchanged",
+        replacement: "kernel.gfx1100_q8x_verify",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx12_gate_up_tile_loop",
+        legacy_key: "developer.gfx12_gate_up_tile_loop",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_GFX12_GATE_UP_TILE_LOOP is unchanged",
+        replacement: "kernel.gfx12_gate_up_tile_loop",
+    },
+    RetiredConfigKey {
+        key: "developer.mq6_rows_split",
+        legacy_key: "developer.mq6_rows_split",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_MQ6_ROWS_SPLIT is unchanged",
+        replacement: "kernel.mq6_rows_split",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_wmma_verify_attn",
+        legacy_key: "developer.gfx1100_wmma_verify_attn",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_GFX1100_WMMA_VERIFY_ATTN is unchanged",
+        replacement: "kernel.gfx1100_wmma_verify_attn",
+    },
+    RetiredConfigKey {
+        key: "developer.mq3v25_a4",
+        legacy_key: "developer.mq3v25_a4",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_MQ3V25_A4 is unchanged",
+        replacement: "kernel.mq3v25_a4",
+    },
+    RetiredConfigKey {
+        key: "developer.fa_qresident_pm",
+        legacy_key: "developer.fa_qresident_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-488); HIPFIRE_FA_QRESIDENT_PM is unchanged",
+        replacement: "attention.fa_qresident_pm",
+    },
+    RetiredConfigKey {
+        key: "developer.deepseek4_indexer_wmma",
+        legacy_key: "deepseek4_indexer_wmma",
+        shipped_in: "0.2.0",
+        removed_in: "0.5.0",
+        reason: "the DeepSeek V4 indexer WMMA switch was removed (HIPF-488)",
+        replacement: "none; the indexer takes its WMMA route wherever ArchCaps::has_wmma holds",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_commit_fill",
+        legacy_key: "developer.qwen4_lane_commit_fill",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-500); HIPFIRE_QWEN4_LANE_COMMIT_FILL is unchanged",
+        replacement: "kernel.qwen4_lane_commit_fill",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_wmma_gather",
+        legacy_key: "developer.qwen4_qsa_wmma_gather",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_QSA_WMMA_GATHER is unchanged",
+        replacement: "attention.qwen4_qsa_wmma_gather",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_pooled_bf16",
+        legacy_key: "developer.qwen4_qsa_pooled_bf16",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_QSA_POOLED_BF16 is unchanged",
+        replacement: "attention.qwen4_qsa_pooled_bf16",
+    },
+    RetiredConfigKey {
+        key: "developer.dump_hidden",
+        legacy_key: "developer.dump_hidden",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_DUMP_HIDDEN is unchanged",
+        replacement: "diagnostic.dump_hidden",
+    },
+    // HIPF-430 stage 2 (arch-crate and runtime flags).
+    RetiredConfigKey {
+        key: "developer.glimmer_spec_profit_guard",
+        legacy_key: "developer.glimmer_spec_profit_guard",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_GLIMMER_SPEC_PROFIT_GUARD is unchanged",
+        replacement: "speculation.glimmer_spec_profit_guard",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_peer_allreduce",
+        legacy_key: "developer.ep_peer_allreduce",
+        shipped_in: "0.2.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_EP_PEER_ALLREDUCE is unchanged",
+        replacement: "topology.ep_peer_allreduce",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_peer_allreduce_decode",
+        legacy_key: "developer.ep_peer_allreduce_decode",
+        shipped_in: "0.2.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_EP_PEER_ALLREDUCE_DECODE is unchanged",
+        replacement: "topology.ep_peer_allreduce_decode",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_dump_pos",
+        legacy_key: "developer.ep_dump_pos",
+        shipped_in: "0.2.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_EP_DUMP_POS is unchanged",
+        replacement: "diagnostic.ep_dump_pos",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_unit_tail",
+        legacy_key: "developer.ep_unit_tail",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_EP_UNIT_TAIL is unchanged",
+        replacement: "topology.ep_unit_tail",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ep_tail_borrow",
+        legacy_key: "developer.qwen4_ep_tail_borrow",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_EP_TAIL_BORROW is unchanged",
+        replacement: "topology.qwen4_ep_tail_borrow",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_decode_share",
+        legacy_key: "developer.qwen4_decode_share",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_DECODE_SHARE is unchanged",
+        replacement: "memory.qwen4_decode_share",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ep_expert_hotset",
+        legacy_key: "developer.qwen4_ep_expert_hotset",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_EP_EXPERT_HOTSET is unchanged",
+        replacement: "topology.qwen4_ep_expert_hotset",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ep_draft_vocab_shard",
+        legacy_key: "developer.qwen4_ep_draft_vocab_shard",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_EP_DRAFT_VOCAB_SHARD is unchanged",
+        replacement: "topology.qwen4_ep_draft_vocab_shard",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_expert_drop_zero",
+        legacy_key: "developer.qwen4_expert_drop_zero",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-437); HIPFIRE_QWEN4_EXPERT_DROP_ZERO is unchanged",
+        replacement: "memory.qwen4_expert_drop_zero",
+    },
+    RetiredConfigKey {
+        key: "developer.tp_exchange",
+        legacy_key: "developer.tp_exchange",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-437); HIPFIRE_TP_EXCHANGE is unchanged",
+        replacement: "topology.tp_exchange",
+    },
+    RetiredConfigKey {
+        key: "developer.tp_peer_alternating",
+        legacy_key: "developer.tp_peer_alternating",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-437); HIPFIRE_TP_PEER_ALTERNATING is unchanged",
+        replacement: "topology.tp_peer_alternating",
+    },
+    RetiredConfigKey {
+        key: "developer.tp_peer_push",
+        legacy_key: "developer.tp_peer_push",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-437); HIPFIRE_TP_PEER_PUSH is unchanged",
+        replacement: "topology.tp_peer_push",
+    },
+    RetiredConfigKey {
+        key: "developer.mtp_ar_floor",
+        legacy_key: "developer.mtp_ar_floor",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_MTP_AR_FLOOR is unchanged",
+        replacement: "speculation.mtp_ar_floor",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_expert_stage",
+        legacy_key: "developer.qwen4_expert_stage",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_EXPERT_STAGE is unchanged",
+        replacement: "memory.qwen4_expert_stage",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_draft_rounds",
+        legacy_key: "developer.qwen4_mtp_draft_rounds",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_MTP_DRAFT_ROUNDS is unchanged",
+        replacement: "speculation.qwen4_mtp_draft_rounds",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_batched_fill",
+        legacy_key: "developer.qwen4_mtp_batched_fill",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_MTP_BATCHED_FILL is unchanged",
+        replacement: "speculation.qwen4_mtp_batched_fill",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_penalty_prepass",
+        legacy_key: "developer.qwen4_penalty_prepass",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_QWEN4_PENALTY_PREPASS is unchanged",
+        replacement: "kernel.qwen4_penalty_prepass",
+    },
+    RetiredConfigKey {
+        key: "developer.vit_attn",
+        legacy_key: "developer.vit_attn",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_VIT_ATTN is unchanged",
+        replacement: "vision.vit_attn",
+    },
+    RetiredConfigKey {
+        key: "developer.vit_gemm",
+        legacy_key: "developer.vit_gemm",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_VIT_GEMM is unchanged",
+        replacement: "vision.vit_gemm",
+    },
+    RetiredConfigKey {
+        key: "developer.mtp_fill_fast",
+        legacy_key: "developer.mtp_fill_fast",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_MTP_FILL_FAST is unchanged",
+        replacement: "speculation.mtp_fill_fast",
+    },
+    RetiredConfigKey {
+        key: "developer.mtp_fill_pm_gemm",
+        legacy_key: "developer.mtp_fill_pm_gemm",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_MTP_FILL_PM_GEMM is unchanged",
+        replacement: "speculation.mtp_fill_pm_gemm",
+    },
+    RetiredConfigKey {
+        key: "developer.dflash_prefill_device",
+        legacy_key: "developer.dflash_prefill_device",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_DFLASH_PREFILL_DEVICE is unchanged",
+        replacement: "speculation.dflash_prefill_device",
+    },
+    RetiredConfigKey {
+        key: "developer.dflash_prefill_scatter_fast",
+        legacy_key: "developer.dflash_prefill_scatter_fast",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_DFLASH_PREFILL_SCATTER_FAST is unchanged",
+        replacement: "speculation.dflash_prefill_scatter_fast",
+    },
+    RetiredConfigKey {
+        key: "developer.route_plan",
+        legacy_key: "developer.route_plan",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_ROUTE_PLAN is unchanged",
+        replacement: "kernel.route_plan",
+    },
+    RetiredConfigKey {
+        key: "developer.t5_gpu",
+        legacy_key: "developer.t5_gpu",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_T5_GPU is unchanged",
+        replacement: "kernel.t5_gpu",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_mirror_q8",
+        legacy_key: "developer.raon_mirror_q8",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_RAON_MIRROR_Q8 is unchanged",
+        replacement: "attention.raon_mirror_q8",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_prefill",
+        legacy_key: "developer.raon_prefill",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_RAON_PREFILL is unchanged",
+        replacement: "kernel.raon_prefill",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_dflash_rollback",
+        legacy_key: "developer.raon_dflash_rollback",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_RAON_DFLASH_ROLLBACK is unchanged",
+        replacement: "speculation.raon_dflash_rollback",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_railgun",
+        legacy_key: "developer.raon_railgun",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_RAON_RAILGUN is unchanged",
+        replacement: "kernel.raon_railgun",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_verify_rowexact",
+        legacy_key: "developer.raon_verify_rowexact",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_RAON_VERIFY_ROWEXACT is unchanged",
+        replacement: "speculation.raon_verify_rowexact",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_shared_ffn",
+        legacy_key: "developer.raon_shared_ffn",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-430); HIPFIRE_RAON_SHARED_FFN is unchanged",
+        replacement: "kernel.raon_shared_ffn",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_router_w64",
+        legacy_key: "developer.gfx1100_router_w64",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-489); HIPFIRE_GFX1100_ROUTER_W64 is unchanged",
+        replacement: "kernel.gfx1100_router_w64",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_fuse",
+        legacy_key: "developer.qwen4_hc_fuse",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-489); HIPFIRE_QWEN4_HC_FUSE is unchanged",
+        replacement: "kernel.qwen4_hc_fuse",
+    },
+    RetiredConfigKey {
+        key: "developer.page_eviction",
+        legacy_key: "developer.page_eviction",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-489); HIPFIRE_PAGE_EVICTION is unchanged",
+        replacement: "memory.page_eviction",
+    },
+    RetiredConfigKey {
+        key: "developer.widened_pbs_grow_only",
+        legacy_key: "developer.widened_pbs_grow_only",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-489); HIPFIRE_WIDENED_PBS_GROW_ONLY is unchanged",
+        replacement: "memory.widened_pbs_grow_only",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_expert_hotset_gfx1100",
+        legacy_key: "developer.qwen4_expert_hotset_gfx1100",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-489); HIPFIRE_QWEN4_EXPERT_HOTSET_GFX1100 is unchanged",
+        replacement: "memory.qwen4_expert_hotset_gfx1100",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_d2_mixed_cpwait",
+        legacy_key: "developer.qwen4_d2_mixed_cpwait",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-489); HIPFIRE_QWEN4_D2_MIXED_CPWAIT is unchanged",
+        replacement: "memory.qwen4_d2_mixed_cpwait",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_expert_hotset_census_reserve",
+        legacy_key: "developer.qwen4_expert_hotset_census_reserve",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-489); HIPFIRE_QWEN4_EXPERT_HOTSET_CENSUS_RESERVE is unchanged",
+        replacement: "memory.qwen4_expert_hotset_census_reserve",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_s1_tier",
+        legacy_key: "developer.qwen4_s1_tier",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-489); HIPFIRE_QWEN4_S1_TIER is unchanged",
+        replacement: "memory.qwen4_s1_tier",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_append_share",
+        legacy_key: "qwen4_lane_append_share",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane append scratch sharing kill switch was removed (HIPF-396)",
+        replacement: "none; the native-MTP drafter always views the lane store's Append scratch",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_cost",
+        legacy_key: "qwen4_lane_cost",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane cost profile kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always uses the gfx1201 lane cost profile",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_measured_depth",
+        legacy_key: "qwen4_lane_measured_depth",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 measured lane depth kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always prices drafting windows with the measured step cost",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_pinned_logits",
+        legacy_key: "qwen4_lane_pinned_logits",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 pinned sampled-logits kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always lands sampled lane logits in pinned host memory",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_device_sample",
+        legacy_key: "qwen4_lane_device_sample",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane-wide device draw kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 draws on the device unless serve.batch_exact = seeded",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_ple_batch",
+        legacy_key: "qwen4_lane_ple_batch",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane-batched PLE chain kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the lane-batched PLE chain",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_ple_project",
+        legacy_key: "qwen4_lane_ple_project",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane-wide PLE projection kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 and gfx942 always run the lane-wide PLE projection",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_reserve_trim",
+        legacy_key: "qwen4_lane_reserve_trim",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane capture-ring pool kill switch was removed (HIPF-396)",
+        replacement: "none; the capture ring is always one shared pool allocation",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ep_trunk_shard_mtp",
+        legacy_key: "qwen4_ep_trunk_shard_mtp",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 trunk-shard MTP head drop switch was removed (HIPF-396)",
+        replacement: "none; the trunk shard always keeps the native MTP head, replicated on every rank",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mq4_rows_pm",
+        legacy_key: "qwen4_mq4_rows_pm",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MQ4 few-row PeaceMaker kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 and gfx1201 always take the PeaceMaker MQ4 rows kernels",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_append_det",
+        legacy_key: "qwen4_mtp_append_det",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MTP prompt-fill DET Append kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always runs the DET Append projections",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_draft_proj_batch",
+        legacy_key: "qwen4_mtp_draft_proj_batch",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 batched MTP draft-projection kill switch was removed (HIPF-396)",
+        replacement: "none; batched draft rounds always run one projection op over the lanes where the route admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_draft_rounds_xbatch",
+        legacy_key: "qwen4_mtp_draft_rounds_xbatch",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 x-batched MTP draft ranking kill switch was removed (HIPF-396)",
+        replacement: "none; draft rounds always rank rows with the x-batched GEMV",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_fc_one_launch",
+        legacy_key: "qwen4_mtp_fc_one_launch",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MTP fc_hidden one-launch kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs MTP fc_hidden in one launch",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_skip_intermediate_pick",
+        legacy_key: "qwen4_mtp_skip_intermediate_pick",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MTP intermediate prefill pick switch was removed (HIPF-396)",
+        replacement: "none; only the final prefill chunk runs the LM head pick",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ple_async_upload",
+        legacy_key: "qwen4_ple_async_upload",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 asynchronous PLE upload kill switch was removed (HIPF-396)",
+        replacement: "none; deferred PLE uploads are always asynchronous outside capture",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ple_wide_readers",
+        legacy_key: "qwen4_ple_wide_readers",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 wide PLE reader kill switch was removed (HIPF-396)",
+        replacement: "none; large PLE requests always scale to the maximum reader count",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_prefill_lwmma_wave_floor",
+        legacy_key: "qwen4_prefill_lwmma_wave_floor",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane WMMA prefill wave floor kill switch was removed (HIPF-396)",
+        replacement: "none; the 49-row floor applies whenever the dense and HC entries are enabled",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_shared_int8",
+        legacy_key: "qwen4_shared_int8",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 shared-expert INT8 kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always takes the INT8 shared-expert route; other arches keep F16",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_sp_slab",
+        legacy_key: "qwen4_sp_slab",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 slab-profile hybrid SP kill switch was removed (HIPF-396)",
+        replacement: "none; hybrid SP is admitted on the slab route like the aggregate route",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_sym_verdict_cache",
+        legacy_key: "qwen4_sym_verdict_cache",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 symmetry verdict cache kill switch was removed (HIPF-396)",
+        replacement: "none; the routed-header symmetry verdict is always memoized",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_tail_snapshot",
+        legacy_key: "qwen4_tail_snapshot",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 session tail snapshot kill switch was removed (HIPF-396)",
+        replacement: "none; the tail snapshot is always taken",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_token_readback_early",
+        legacy_key: "qwen4_token_readback_early",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 early token readback kill switch was removed (HIPF-396)",
+        replacement: "none; the sampled token is always read back early through the pinned buffer",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_vmm_gfx1100",
+        legacy_key: "qwen4_vmm_gfx1100",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 gfx1100 VMM admission kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 is always a certified Qwen4 VMM arch",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_wave_head_one",
+        legacy_key: "qwen4_wave_head_one",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 EP wave head-one kill switch was removed (HIPF-396)",
+        replacement: "none; the final rows of EP waves are always head-one-treated",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_head_d2",
+        legacy_key: "qwen4_mtp_head_d2",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the native MTP head D2 kill switch was removed (HIPF-396)",
+        replacement: "none; the head follows the trunk's D2 split on non-EP loads (a resident head is never split)",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_expert_stage_capture",
+        legacy_key: "qwen4_expert_stage_capture",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 expert-stage capture kill switch was removed (HIPF-396)",
+        replacement: "none; capture forwards always stage expert rows above the stage threshold",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ep_trunk_shard_pmask",
+        legacy_key: "qwen4_ep_trunk_shard_pmask",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 trunk-shard partial tile mask kill switch was removed (HIPF-396)",
+        replacement: "none; the shard partial tile mask applies wherever the partial route is admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_f16_wmma",
+        legacy_key: "qwen4_f16_wmma",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 F16 WMMA kill switch was removed (HIPF-396)",
+        replacement: "none; the F16 WMMA route is gated by device capability and the batch threshold",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_f16_wmma_gfx1201",
+        legacy_key: "qwen4_f16_wmma_gfx1201",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 gfx1201 F16 WMMA kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 takes the F16 WMMA route where its batch threshold and shape gates admit it",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc8",
+        legacy_key: "qwen4_hc8",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 HC8 gfx1201 kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 takes the HC8 sidecar route whenever the sidecar is present",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_k4_allrows",
+        legacy_key: "qwen4_hc_k4_allrows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 HC K4 all-rows kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 takes the all-rows HC K4 route where its shape gates admit it",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx11_lean_pbs",
+        legacy_key: "gfx11_lean_pbs",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx11 lean prefill scratch kill switch was removed (HIPF-396)",
+        replacement: "none; the admitted fused gfx1100 and gfx1151 route takes the 64-row lean scratch",
+    },
+    RetiredConfigKey {
+        key: "developer.a3b_lane_head",
+        legacy_key: "a3b_lane_head",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the A3B lane LM-head batch kill switch was removed (HIPF-396)",
+        replacement: "none; A3B lanes batch the LM head wherever the lane route admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.a3b_lane_proj",
+        legacy_key: "a3b_lane_proj",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the A3B lane projection batch kill switch was removed (HIPF-396)",
+        replacement: "none; A3B lanes batch their projections wherever the lane route admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.a3b_lane_wo",
+        legacy_key: "a3b_lane_wo",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the A3B lane output-projection batch kill switch was removed (HIPF-396)",
+        replacement: "none; A3B lanes batch wo wherever the lane route admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.a3b_vmm_batch",
+        legacy_key: "a3b_vmm_batch",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the A3B VMM batch kill switch was removed (HIPF-396)",
+        replacement: "none; the A3B VMM batch route runs wherever it is admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.a4_rms_fdiv",
+        legacy_key: "a4_rms_fdiv",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the A4 RMSNorm reciprocal-plane divide kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 A4 RMSNorm producers always use the reciprocal-plane divide",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_dflash_draft_batch",
+        legacy_key: "cb_dflash_draft_batch",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB DFlash draft batch kill switch was removed (HIPF-396)",
+        replacement: "none; CB lanes always batch the DFlash draft where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_dn_save_free",
+        legacy_key: "cb_dn_save_free",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB DeltaNet save-free kill switch was removed (HIPF-396)",
+        replacement: "none; the DeltaNet SAVE copy is skipped wherever save-free admission holds",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_draft_rows64",
+        legacy_key: "cb_draft_rows64",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB 64-row draft kill switch was removed (HIPF-396)",
+        replacement: "none; CB drafts use the 64-row route where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_lane_fa_batch",
+        legacy_key: "cb_lane_fa_batch",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB lane FA batch kill switch was removed (HIPF-396)",
+        replacement: "none; CB lanes batch full attention where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_lane_gdn_batch",
+        legacy_key: "cb_lane_gdn_batch",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB lane GDN batch kill switch was removed (HIPF-396)",
+        replacement: "none; CB lanes batch the GDN recurrence where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_lane_gdn_varrows",
+        legacy_key: "cb_lane_gdn_varrows",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB lane GDN variable-rows kill switch was removed (HIPF-396)",
+        replacement: "none; batched CB GDN lanes accept variable row counts",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_sampled_draft_batch",
+        legacy_key: "cb_sampled_draft_batch",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB sampled draft batch kill switch was removed (HIPF-396)",
+        replacement: "none; sampled CB drafts are batched where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_sampled_target_batch",
+        legacy_key: "cb_sampled_target_batch",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB sampled target batch kill switch was removed (HIPF-396)",
+        replacement: "none; sampled CB targets are batched where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_seg_twins",
+        legacy_key: "cb_seg_twins",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB segment twin kill switch was removed (HIPF-396)",
+        replacement: "none; CB prefill uses the segment twins where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_tape_copy_batch",
+        legacy_key: "cb_tape_copy_batch",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB tape copy batch kill switch was removed (HIPF-396)",
+        replacement: "none; CB tape copies are one batched launch",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_upload_coalesce",
+        legacy_key: "cb_upload_coalesce",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the CB position upload coalescing kill switch was removed (HIPF-396)",
+        replacement: "none; CB lane positions are uploaded in one copy",
+    },
+    RetiredConfigKey {
+        key: "developer.dflash_ordered_draft",
+        legacy_key: "dflash_ordered_draft",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the DFlash ordered draft kill switch was removed (HIPF-396)",
+        replacement: "none; DFlash drafts are always ordered",
+    },
+    RetiredConfigKey {
+        key: "developer.dflash_selector_lanes",
+        legacy_key: "dflash_selector_lanes",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the DFlash selector lanes kill switch was removed (HIPF-396)",
+        replacement: "none; the DFlash selector runs on lanes where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.dflash_sparse_target",
+        legacy_key: "dflash_sparse_target",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the DFlash sparse target kill switch was removed (HIPF-396)",
+        replacement: "none; DFlash keeps sparse target probabilities (dense only for CACTUS)",
+    },
+    RetiredConfigKey {
+        key: "developer.dn_snapshot_bulk_off",
+        legacy_key: "dn_snapshot_bulk_off",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the DeltaNet bulk snapshot opt-out was removed (HIPF-396)",
+        replacement: "none; the bulk snapshot runs on gfx1100, gfx1151 and gfx1201",
+    },
+    RetiredConfigKey {
+        key: "developer.dn_snapshot_flip",
+        legacy_key: "dn_snapshot_flip",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the DeltaNet snapshot flip kill switch was removed (HIPF-396)",
+        replacement: "none; DFlash replay tapes always carry the snapshot-source tables",
+    },
+    RetiredConfigKey {
+        key: "developer.draft_noise_embed_batch",
+        legacy_key: "draft_noise_embed_batch",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the draft noise embed batch kill switch was removed (HIPF-396)",
+        replacement: "none; draft noise embeds are batched",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_zba_fold",
+        legacy_key: "gdn_zba_fold",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 GDN Z/beta/alpha fold kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 always folds the GDN input projections",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx11_lean_pbs",
+        legacy_key: "developer.gfx11_lean_pbs",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx11 lean prefill scratch kill switch (developer spelling) was removed (HIPF-396)",
+        replacement: "none; the admitted fused gfx1100 and gfx1151 route takes the 64-row lean scratch",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen_kv_default_q8",
+        legacy_key: "qwen_kv_default_q8",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the Qwen q8 KV default kill switch was removed (HIPF-396)",
+        replacement: "none; Qwen loads default to q8 KV",
+    },
+    RetiredConfigKey {
+        key: "developer.spec_lookup_tail",
+        legacy_key: "spec_lookup_tail",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the DFlash lookup Tail-window kill switch was removed (HIPF-396)",
+        replacement: "none; an armed lookup always offers Tail windows",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_compact_scratch",
+        legacy_key: "ep_compact_scratch",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP compact forward scratch kill switch was removed (HIPF-396)",
+        replacement: "none; an expert-parallel load takes the compact forward scratch plan its source admits",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_gather_direct",
+        legacy_key: "ep_gather_direct",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP direct unit-arena gather kill switch was removed (HIPF-396)",
+        replacement: "none; loads with a direct source always gather owned experts with parallel O_DIRECT reads",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_mtp_lanes",
+        legacy_key: "ep_mtp_lanes",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP native-MTP lanes kill switch was removed (HIPF-396)",
+        replacement: "none; EP loads with serve.batch_spec and --spec mtp always stage native-MTP lanes",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_share_host",
+        legacy_key: "ep_share_host",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP shared pinned host copy kill switch was removed (HIPF-396)",
+        replacement: "none; the ranks of one process always share one pinned host copy of a replicated host-mapped weight",
+    },
+    RetiredConfigKey {
+        key: "developer.flux_f16_act",
+        legacy_key: "flux_f16_act",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the FLUX f16 activation kill switch was removed (HIPF-396)",
+        replacement: "none; FLUX activations are always carried as f16",
+    },
+    RetiredConfigKey {
+        key: "developer.flux_gemm_lds",
+        legacy_key: "flux_gemm_lds",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the FLUX LDS GEMM kill switch was removed (HIPF-396)",
+        replacement: "none; FLUX GEMMs always take the LDS-staged macro-tile route when K is a multiple of 64",
+    },
+    RetiredConfigKey {
+        key: "developer.flux_gemm_wide",
+        legacy_key: "flux_gemm_wide",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the FLUX wide GEMM tile kill switch was removed (HIPF-396)",
+        replacement: "none; FLUX GEMMs always pick the per-arch macro-tile",
+    },
+    RetiredConfigKey {
+        key: "developer.flux_mod_gemv",
+        legacy_key: "flux_mod_gemv",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the FLUX modulation GEMV kill switch was removed (HIPF-396)",
+        replacement: "none; FLUX modulation linears always run as GEMVs into one per-forward buffer",
+    },
+    RetiredConfigKey {
+        key: "developer.gated_delta_vector_chunked",
+        legacy_key: "gated_delta_vector_chunked",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the chunked vector gated-delta kill switch was removed (HIPF-396)",
+        replacement: "none; the chunked core runs wherever its arch and shape admission holds",
+    },
+    RetiredConfigKey {
+        key: "developer.img_cond_cache",
+        legacy_key: "img_cond_cache",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the image conditioning cache kill switch was removed (HIPF-396)",
+        replacement: "none; prompt conditioning is always cached per daemon",
+    },
+    RetiredConfigKey {
+        key: "developer.lane_admit_coalesce_first",
+        legacy_key: "lane_admit_coalesce_first",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the lone-first-arrival admission coalescing kill switch was removed (HIPF-396)",
+        replacement: "none; a lone request that stays a lane always waits one coalescing gap; HIPFIRE_LANE_ADMIT_COALESCE_MS=0 turns the wait off",
+    },
+    RetiredConfigKey {
+        key: "developer.lane_early_first_token",
+        legacy_key: "lane_early_first_token",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the early lane first token kill switch was removed (HIPF-396)",
+        replacement: "none; a lane's first token always streams in its prefill step",
+    },
+    RetiredConfigKey {
+        key: "developer.lane_first_token_before_mesh",
+        legacy_key: "lane_first_token_before_mesh",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the first token before the EP mesh window kill switch was removed (HIPF-396)",
+        replacement: "none; prefill ticks always stream before the EP mesh decode window",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_direct_load",
+        legacy_key: "qwen4_direct_load",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 direct weight load kill switch was removed (HIPF-396)",
+        replacement: "none; discrete GPUs always use the direct weight reader",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ep_lone_mtp_lane",
+        legacy_key: "qwen4_ep_lone_mtp_lane",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP lone native-MTP lane kill switch was removed (HIPF-396)",
+        replacement: "none; a lone EP request with native MTP always enters the lane driver",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_page_budget",
+        legacy_key: "qwen4_lane_page_budget",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane page budget kill switch was removed (HIPF-396)",
+        replacement: "none; Qwen4 lane admission always applies the page budget",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_tool_arg_replay",
+        legacy_key: "qwen4_tool_arg_replay",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the tool argument replay kill switch was removed (HIPF-396)",
+        replacement: "none; tool argument replay always runs",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_a8_fuse_round",
+        legacy_key: "raon_a8_fuse_round",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon A8 fused BF16 rounding kill switch was removed (HIPF-396)",
+        replacement: "none; Raon GEMMs always round BF16 in the epilogue",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_a8_reuse",
+        legacy_key: "raon_a8_reuse",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon A8 reuse kill switch was removed (HIPF-396)",
+        replacement: "none; Raon always reuses a prepared A8 activation",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_attn_tiled",
+        legacy_key: "raon_attn_tiled",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon tiled MLA attention kill switch was removed (HIPF-396)",
+        replacement: "none; Raon MLA always runs the tiled kernels",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_mhc_bf16_streams",
+        legacy_key: "raon_mhc_bf16_streams",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon mHC BF16 streams kill switch was removed (HIPF-396)",
+        replacement: "none; Raon mHC stream planes are BF16 wherever the fused aggregate and BF16 selectors admit it",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_mhc_fused",
+        legacy_key: "raon_mhc_fused",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon fused mHC aggregate kill switch was removed (HIPF-396)",
+        replacement: "none; the Raon mHC route finalize is fused wherever its shape admission holds",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_mla_absorb",
+        legacy_key: "raon_mla_absorb",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon absorbed MLA kill switch was removed (HIPF-396)",
+        replacement: "none; Raon attends over the latent cache once a context exceeds the mirror budget",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_railgun_local_corpus",
+        legacy_key: "raon_railgun_local_corpus",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon per-user railgun corpus kill switch was removed (HIPF-396)",
+        replacement: "none; the per-user receipt corpus is provisioned at first load when buildable; HIPFIRE_RAON_RAILGUN=0 stays the hard kill",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_rda_fused_prep",
+        legacy_key: "raon_rda_fused_prep",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon RDA fused prepare kill switch was removed (HIPF-396)",
+        replacement: "none; the fused RDA producer runs wherever its wave admission holds",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_rda_segment",
+        legacy_key: "raon_rda_segment",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon RDA 256-row segments kill switch was removed (HIPF-396)",
+        replacement: "none; chunked RDA prefill always runs in 256-row segments",
+    },
+    RetiredConfigKey {
+        key: "developer.spec_window_rollback",
+        legacy_key: "spec_window_rollback",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the speculative window rollback kill switch was removed (HIPF-396)",
+        replacement: "none; strict-prefix terminal repair always replays the retained window",
+    },
+    RetiredConfigKey {
+        key: "developer.vae_conv",
+        legacy_key: "vae_conv",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the VAE GEMM convolution kill switch was removed (HIPF-396)",
+        replacement: "none; VAE convolutions take the f16 GEMM route wherever K admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.vae_fuse_norm",
+        legacy_key: "vae_fuse_norm",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the VAE fused GroupNorm+SiLU kill switch was removed (HIPF-396)",
+        replacement: "none; VAE GroupNorm and SiLU are always fused",
+    },
+    RetiredConfigKey {
+        key: "developer.vae_gpu",
+        legacy_key: "vae_gpu",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the GPU VAE decode kill switch was removed (HIPF-396)",
+        replacement: "none; the FLUX pipeline always decodes on the GPU",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_draft_lane_conv",
+        legacy_key: "cb_draft_lane_conv",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the DFlash CB lane-batched draft convolution kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the lane-batched draft convolution where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_draft_lane_ctx",
+        legacy_key: "cb_draft_lane_ctx",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the DFlash CB lane-batched draft ctx/fc kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always packs the draft ctx/fc rows where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.cb_sampled_packed_head",
+        legacy_key: "cb_sampled_packed_head",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the DFlash CB sampled packed-head kill switch was removed (HIPF-396)",
+        replacement: "none; sampled chunks always share one exact F16 head where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.dflash_adaptive_b",
+        // The bare `dflash_adaptive_b` is the live legacy spelling of speculation.dflash_adaptive_b.
+        legacy_key: "developer.dflash_adaptive_b",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the DFlash adaptive-B kill switch was removed (HIPF-396)",
+        replacement: "speculation.dflash_adaptive_b alone decides the adaptive verify block",
+    },
+    RetiredConfigKey {
+        key: "developer.dflash_draft_penalty",
+        legacy_key: "dflash_draft_penalty",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the DFlash2 draft-side penalty kill switch was removed (HIPF-396)",
+        replacement: "none; the selector always scores candidates after the request's penalties",
+    },
+    RetiredConfigKey {
+        key: "developer.dflash_fc_skinny",
+        legacy_key: "dflash_fc_skinny",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the DFlash skinny fc projection kill switch was removed (HIPF-396)",
+        replacement: "none; the staged fc projection takes gemm_f16_skinny_xf32 where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_ar_host_gate",
+        legacy_key: "ep_ar_host_gate",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP all-reduce host arrival gate kill switch was removed (HIPF-396)",
+        replacement: "none; every fused all-reduce launch passes the host arrival gate",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_ar_wire_dense",
+        legacy_key: "ep_ar_wire_dense",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP all-reduce dense wire kill switch was removed (HIPF-396)",
+        replacement: "none; the fused all-reduce always uses the hybrid tagged/dense wire",
+    },
+    RetiredConfigKey {
+        key: "developer.fn_gdn_dense_scan",
+        legacy_key: "fn_gdn_dense_scan",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the Flash-Next dense GDN scan opt-out was removed (HIPF-396)",
+        replacement: "none; admitted gfx1201 GDN prefill steps always take the dense scan",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_replay_ml_off",
+        legacy_key: "gdn_replay_ml_off",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the GDN multi-layer replay opt-out was removed (HIPF-396)",
+        replacement: "none; gfx1201 always takes the two-launch multi-layer GDN replay where supported",
+    },
+    RetiredConfigKey {
+        key: "developer.ple_inline_fetch",
+        legacy_key: "ple_inline_fetch",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the PLE inline fetch kill switch was removed (HIPF-396)",
+        replacement: "none; small PLE fetches always try their reads inline first",
+    },
+    RetiredConfigKey {
+        key: "developer.prefill_progress",
+        legacy_key: "prefill_progress",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the prefill_progress event kill switch was removed (HIPF-396)",
+        replacement: "none; the daemon always emits prefill_progress events",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_g942_fold_elem",
+        legacy_key: "qwen4_g942_fold_elem",
+        shipped_in: "0.4.6",
+        removed_in: "0.5.0",
+        reason: "the gfx942 HC down elementwise fold kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx942 always runs the folded HC down activation",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_g942_hc_quarters_gates",
+        legacy_key: "qwen4_g942_hc_quarters_gates",
+        shipped_in: "0.4.6",
+        removed_in: "0.5.0",
+        reason: "the gfx942 HC quarters-gates kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx942 unfused HC writes always take the quarters-equivalent gates",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_gdn_capture_direct",
+        legacy_key: "qwen4_gdn_capture_direct",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 direct GDN capture kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 verify lanes always write the capture in place where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_gdn_lanes_fuse",
+        legacy_key: "qwen4_gdn_lanes_fuse",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 fused GDN lanes Core kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the fused lanes Core (HIPFIRE_QWEN4_GDN_LANES=0 still kills the lanes route)",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_gdn_lanes_rows",
+        legacy_key: "qwen4_gdn_lanes_rows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 GDN verify-rows lanes kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the verify-rows lanes core (HIPFIRE_QWEN4_GDN_LANES=0 still kills the lanes route)",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_gdn_pipe",
+        legacy_key: "qwen4_gdn_pipe",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 pipelined GDN recurrence kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 and gfx942 always take the pipe128 GDN recurrence where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_down_fused",
+        legacy_key: "qwen4_hc_down_fused",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 fused HC-down + activation kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 and gfx1151 always fuse the HC-down activation where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_down_tile",
+        legacy_key: "qwen4_hc_down_tile",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 HC-down tile kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 and gfx1151 always take the HC-down tile where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_pair_wide",
+        legacy_key: "qwen4_hc_pair_wide",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 wide HC pair kill switch was removed (HIPF-396)",
+        replacement: "none; the wide verify takes the fused HC pair whenever the decode pair is on",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_up_rot",
+        legacy_key: "qwen4_hc_up_rot",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 HC up rotation fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always fuses the next mixer's rotation where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_down_dni",
+        legacy_key: "qwen4_moe_down_dni",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 dni MoE down kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the dni per-pick down where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_gu_few_pm",
+        legacy_key: "qwen4_moe_gu_few_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 few-row MoE gate/up PeaceMaker kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the PeaceMaker module at its row counts",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mq4_x4_pm",
+        legacy_key: "qwen4_mq4_x4_pm",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MQ4 X4 PeaceMaker kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always runs the certified PeaceMaker MQ4 prefill module",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_token_ring",
+        legacy_key: "qwen4_mtp_token_ring",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MTP pinned token ring kill switch was removed (HIPF-396)",
+        replacement: "none; MTP token ids always stage through the pinned token ring outside capture",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_bf16_split",
+        legacy_key: "qwen4_qsa_bf16_split",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 BF16 split QSA selector kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 and gfx1100 always take the split selector where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_split_gfx1100",
+        legacy_key: "qwen4_qsa_split_gfx1100",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 BF16 split QSA selector kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always takes the split selector where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.stream_ordered_copies",
+        legacy_key: "stream_ordered_copies",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the stream-ordered steady copies kill switch was removed (HIPF-396)",
+        replacement: "none; steady-state copies and fills always run on the active stream",
+    },
+    RetiredConfigKey {
+        key: "developer.tp_peer_direct",
+        legacy_key: "tp_peer_direct",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the TP direct-peer-read allreduce kill switch was removed (HIPF-396)",
+        replacement: "none; two-rank peer meshes always take the symmetric direct-peer read",
+    },
+    RetiredConfigKey {
+        key: "developer.a3b_norm_fold",
+        legacy_key: "a3b_norm_fold",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the A3B decode norm fold kill switch was removed (HIPF-396)",
+        replacement: "none; A3B-class gfx1201 single-row decode always folds the norm into its projection GEMV where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.a4_attn_epi",
+        legacy_key: "a4_attn_epi",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the A4 attention epilogue kill switch was removed (HIPF-396)",
+        replacement: "none; the A4 attention epilogue always runs where its shape and slab gates admit it",
+    },
+    RetiredConfigKey {
+        key: "developer.a4_fa_gate_il",
+        legacy_key: "a4_fa_gate_il",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the A4 FA gate-in-place kill switch was removed (HIPF-396)",
+        replacement: "none; the fp8q prep route always reads the sigmoid gate in place where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.attn_fa2_generic",
+        legacy_key: "attn_fa2_generic",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the FA2 latent-attention flash kill switch was removed (HIPF-396)",
+        replacement: "none; the FA2 latent-attention flash body is always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.bf16w_small_rows",
+        legacy_key: "bf16w_small_rows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the BF16 small-rows GEMM kill switch was removed (HIPF-396)",
+        replacement: "none; the register-tiled small-rows BF16 GEMM is always used on its admitted arches and shapes",
+    },
+    RetiredConfigKey {
+        key: "developer.cpu_expert_pin",
+        legacy_key: "cpu_expert_pin",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the CPU splice worker pinning kill switch was removed (HIPF-396)",
+        replacement: "none; CPU splice workers are always pinned to physical cores",
+    },
+    RetiredConfigKey {
+        key: "developer.cpu_pool_spin",
+        legacy_key: "cpu_pool_spin",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the CPU splice pool spin kill switch was removed (HIPF-396)",
+        replacement: "none; the CPU splice pool always spins before blocking",
+    },
+    RetiredConfigKey {
+        key: "developer.dflash_device_accept",
+        legacy_key: "dflash_device_accept",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the DFlash device-accept kill switch was removed (HIPF-396)",
+        replacement: "none; singleton sampled DFlash windows always accept on the device where supported",
+    },
+    RetiredConfigKey {
+        key: "developer.f1lite",
+        legacy_key: "f1lite",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the F1-lite gate/up SwiGLU fold kill switch was removed (HIPF-396)",
+        replacement: "none; F1-lite fused gate/up+SwiGLU always runs where shape and tile admit it",
+    },
+    RetiredConfigKey {
+        key: "developer.fa_batch_fuse_off",
+        legacy_key: "fa_batch_fuse_off",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the FA batch fusion opt-out was removed (HIPF-396)",
+        replacement: "none; DFlash FA prep and KV writes are always batched where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.fa_ragged_packet",
+        legacy_key: "fa_ragged_packet",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the FA ragged-packet kill switch was removed (HIPF-396)",
+        replacement: "none; ragged chunk tails always take the fp8q prep / Q-resident attention packet where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.fp8_prod_inreg",
+        legacy_key: "fp8_prod_inreg",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the in-register fp8 producer kill switch was removed (HIPF-396)",
+        replacement: "none; fp8 producers always run in-register for K up to 17408",
+    },
+    RetiredConfigKey {
+        key: "developer.g942_bf16_wide",
+        legacy_key: "g942_bf16_wide",
+        shipped_in: "0.4.6",
+        removed_in: "0.5.0",
+        reason: "the gfx942 BF16 wide64 kill switch was removed (HIPF-396)",
+        replacement: "none; 17+ row gfx942 BF16 groups always take the wide64 entry where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.g942_rows16_chain",
+        legacy_key: "g942_rows16_chain",
+        shipped_in: "0.4.6",
+        removed_in: "0.5.0",
+        reason: "the gfx942 BF16 rows16 chain kill switch was removed (HIPF-396)",
+        replacement: "none; gfx942 BF16 projections over 16 rows always chain rows16 launches",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_fa_prep",
+        legacy_key: "gfx1100_fa_prep",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 fused FA prep kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 always takes the fused FA prep where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1151_fa_prep",
+        legacy_key: "gfx1151_fa_prep",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 fused FA prep kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1151 always takes the fused FA prep twin where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.moe_a8_xlds",
+        legacy_key: "moe_a8_xlds",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the MoE A8 X-in-LDS kill switch was removed (HIPF-396)",
+        replacement: "none; the X-in-LDS grouped routed GEMM is always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.moe_iu4_wide_tiles",
+        legacy_key: "moe_iu4_wide_tiles",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the IU4 MoE wide-tile kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always widens resident symmetric IU4 gate/up to NT8 where occupancy admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.mq4v2_shared_down_fused",
+        legacy_key: "mq4v2_shared_down_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the fused MQ4V2 shared-down kill switch was removed (HIPF-396)",
+        replacement: "none; the fused shared-down GEMV always runs on gfx1100/gfx1201 where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.pinned_xfer_default",
+        legacy_key: "pinned_xfer_default",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the pinned-transfer default opt-out was removed (HIPF-396)",
+        replacement: "none; hipfire always sets GPU_PINNED_MIN_XFER_SIZE unless it is already set",
+    },
+    RetiredConfigKey {
+        key: "developer.prefill_iu4_c8_pm",
+        legacy_key: "prefill_iu4_c8_pm",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the IU4 C8 PeaceMaker producer kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the C8 PM producers where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.prefill_iu4_producer_fused",
+        legacy_key: "prefill_iu4_producer_fused",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the exact IU4 producer fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always fuses the exact IU4 producer where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.q8a8_ps",
+        legacy_key: "q8a8_ps",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Q8 A8 pipelined-schedule kill switch was removed (HIPF-396)",
+        replacement: "none; T128x128 fast Q8 A8 launches always use the pipelined single-buffer schedule",
+    },
+    RetiredConfigKey {
+        key: "developer.q8_mmq_gfx11_tiles",
+        legacy_key: "q8_mmq_gfx11_tiles",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx11 Q8 MMQ tiles kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100/gfx1151 always take the tiled Q8 MMQ route where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_pair_allrows",
+        legacy_key: "qwen4_hc_pair_allrows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 wide-verify HC pair kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 wide-verify HC reads always hand gates to the paired write",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_pair_decode",
+        legacy_key: "qwen4_hc_pair_decode",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 decode HC pair kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 1..=8-row decode always fuses hyper_norm with its GEMV",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lwmma_multi_part",
+        legacy_key: "qwen4_lwmma_multi_part",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane-WMMA multi-part kill switch was removed (HIPF-396)",
+        replacement: "none; lane-WMMA projections always share one multi-part launch where planned",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_epilogue_fuse",
+        legacy_key: "qwen4_moe_epilogue_fuse",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MoE epilogue fusion kill switch was removed (HIPF-396)",
+        replacement: "none; the Qwen4 MoE epilogue is always fused where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_front_fuse",
+        legacy_key: "qwen4_moe_front_fuse",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MoE front fusion kill switch was removed (HIPF-396)",
+        replacement: "none; the Qwen4 MoE front producers are always fused where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_glue_fold",
+        legacy_key: "qwen4_moe_glue_fold",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MoE glue fold switch was removed (HIPF-396)",
+        replacement: "none; all Qwen4 wide-verify MoE glue folds always run where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_gu_a8",
+        legacy_key: "qwen4_moe_gu_a8",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MoE gate/up A8 switch was removed (HIPF-396)",
+        replacement: "none; the owner-masked wide-verify A8 MoE chain always runs where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_route_scatter",
+        legacy_key: "qwen4_moe_route_scatter",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MoE route-scatter kill switch was removed (HIPF-396)",
+        replacement: "none; the Qwen4 MoE route always scatters where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_sym_pm",
+        legacy_key: "qwen4_moe_sym_pm",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the symmetric MoE PeaceMaker kill switch was removed (HIPF-396)",
+        replacement: "none; the PeaceMaker symmetric MoE route is always used",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_prefill_lwmma_hc",
+        legacy_key: "qwen4_prefill_lwmma_hc",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 prefill lane-WMMA HC kill switch was removed (HIPF-396)",
+        replacement: "none; HC read down/up projections always take the lane-WMMA kernels where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_prefill_lwmma_tile",
+        legacy_key: "qwen4_prefill_lwmma_tile",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 prefill lane-WMMA tile kill switch was removed (HIPF-396)",
+        replacement: "none; lane-WMMA GEMMs above 64 rows always take the staged-tile kernel where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_lanes_fuse",
+        legacy_key: "qwen4_qsa_lanes_fuse",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 QSA lanes fusion kill switch was removed (HIPF-396)",
+        replacement: "none; the fused QSA lanes path is always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_pm",
+        legacy_key: "qwen4_qsa_pm",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 QSA PeaceMaker kill switch was removed (HIPF-396)",
+        replacement: "none; the PeaceMaker gathered-route producer is always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_shared_gu_pm",
+        legacy_key: "qwen4_shared_gu_pm",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 shared-expert gate/up PM kill switch was removed (HIPF-396)",
+        replacement: "none; the fused shared-expert gate/up + SwiGLU always runs where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_trunk_a8_x4",
+        legacy_key: "qwen4_trunk_a8_x4",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 trunk A8 x4 kill switch was removed (HIPF-396)",
+        replacement: "none; same-K trunk members always share one x4 launch where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.v2b_addepi",
+        legacy_key: "v2b_addepi",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the V2B residual add epilogue kill switch was removed (HIPF-396)",
+        replacement: "none; the V2B residual add epilogue is always used",
+    },
+    RetiredConfigKey {
+        key: "developer.verify_tape_copy_batch",
+        legacy_key: "verify_tape_copy_batch",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the verify tape copy batching kill switch was removed (HIPF-396)",
+        replacement: "none; singleton chain-verify tape copies are always one batched launch",
+    },
+    RetiredConfigKey {
+        key: "developer.a3b_moe_dedup",
+        legacy_key: "a3b_moe_dedup",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the A3B lane MoE decode dedup kill switch was removed (HIPF-396)",
+        replacement: "none; A3B lane decode of 2+ lanes always runs the expert-deduplicating routed kernels",
+    },
+    RetiredConfigKey {
+        key: "developer.a3b_moe_dedup_down",
+        legacy_key: "a3b_moe_dedup_down",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the A3B lane MoE routed-down dedup kill switch was removed (HIPF-396)",
+        replacement: "none; A3B lane decode of 2+ lanes always runs the expert-deduplicating routed down",
+    },
+    RetiredConfigKey {
+        key: "developer.a4_hin_tokfast",
+        legacy_key: "a4_hin_tokfast",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the A4 slab HIN producer token-fastest grid kill switch was removed (HIPF-396)",
+        replacement: "none; the slab HIN producer always runs the token-fastest grid",
+    },
+    RetiredConfigKey {
+        key: "developer.a8_fused_prod",
+        legacy_key: "a8_fused_prod",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the fused A8 sidecar producer kill switch was removed (HIPF-396)",
+        replacement: "none; admitted A8 prefill sites always emit the A8 sidecar from the fused producers",
+    },
+    RetiredConfigKey {
+        key: "developer.argmax_regrid_pm",
+        legacy_key: "argmax_regrid_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 PeaceMaker batched argmax kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the builder argmax twin where the row length admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.bf16_h_fp8",
+        legacy_key: "bf16_h_fp8",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the fp8 bf16 SiLU-h kill switch was removed (HIPF-396)",
+        replacement: "none; the fp8 F2 and v2 SiLU-h routes always hand off packed bf16 h",
+    },
+    RetiredConfigKey {
+        key: "developer.ddtree_topk_direct_off",
+        legacy_key: "ddtree_topk_direct_off",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the DDTree direct top-K opt-out was removed (HIPF-396)",
+        replacement: "none; the switch had no consumer left",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_ar_fast_apply",
+        legacy_key: "ep_ar_fast_apply",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP2 all-reduce HC apply fast-path kill switch was removed (HIPF-396)",
+        replacement: "none; the gfx1201 EP2 AR / SP HC apply always rounds by selects and splits short tagged launches",
+    },
+    RetiredConfigKey {
+        key: "developer.ep_ar_wide_grid",
+        legacy_key: "ep_ar_wide_grid",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP2 all-reduce wide launch grid kill switch was removed (HIPF-396)",
+        replacement: "none; the gfx1201 EP2 AR non-split entries always take the wide launch grid where it fits",
+    },
+    RetiredConfigKey {
+        key: "developer.fa2_fill",
+        legacy_key: "fa2_fill",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx11 FA2 warp-specialized fill kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 and gfx1151 always run their warp-specialized FA2 fill builds",
+    },
+    RetiredConfigKey {
+        key: "developer.flux_rope_fast",
+        legacy_key: "flux_rope_fast",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the FLUX RoPE fast-kernel kill switch was removed (HIPF-396)",
+        replacement: "none; FLUX RoPE always runs the tuned kernel",
+    },
+    RetiredConfigKey {
+        key: "developer.fp8_decode_attn_gqa",
+        legacy_key: "fp8_decode_attn_gqa",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 fp8 GQA decode attention kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 fp8 decode attention always takes the GQA-shared tile where its shape admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.fp8_silu_h",
+        legacy_key: "fp8_silu_h",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the fp8 paired-row SiLU-h epilogue kill switch was removed (HIPF-396)",
+        replacement: "none; the gfx1201 fp8 v2 gate/up always uses the SiLU-h epilogue where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.g12_fp8_isa",
+        legacy_key: "g12_fp8_isa",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 builder fp8 GEMM kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 fp8 prefill always takes the builder F2 GEMM where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.g12_iu4_isa",
+        legacy_key: "g12_iu4_isa",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 builder IU4 GEMM kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 symmetric A4 prefill always takes the builder _b1 GEMM where the shape admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.g12_iu4_v3",
+        legacy_key: "g12_iu4_v3",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 K1 IU4 module kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 symmetric IU4 always uses the K1 V3 module where the builder GEMM does not run",
+    },
+    RetiredConfigKey {
+        key: "developer.g12_raster",
+        legacy_key: "g12_raster",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 banded IU4 raster kill switch was removed (HIPF-396)",
+        replacement: "none; the gfx1201 asymmetric IU4 GEMM always uses the banded raster module",
+    },
+    RetiredConfigKey {
+        key: "developer.gated_delta_vector_pm",
+        legacy_key: "gated_delta_vector_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gated-delta vector PeaceMaker twin kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 and gfx1201 always run the twins where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_chunk_pm",
+        legacy_key: "gdn_chunk_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the chunked-GDN PeaceMaker twin kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 and gfx1100 always run the sealed twins of their variants",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_chunk_prep_pm",
+        legacy_key: "gdn_chunk_prep_pm",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the GDN chunk-prep PeaceMaker twin switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the twin where the chunk scan admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_kkt_gfx1100",
+        legacy_key: "gdn_kkt_gfx1100",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 GDN KKT kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 always takes its GDN KKT path",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_persistent_staged",
+        legacy_key: "gdn_persistent_staged",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx12 GDN persistent staged-body kill switch was removed (HIPF-396)",
+        replacement: "none; gfx12 always compiles the staged persistent GDN body",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_pre_fuse_off",
+        legacy_key: "gdn_pre_fuse_off",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the GDN pre-kernel fusion opt-out was removed (HIPF-396)",
+        replacement: "none; the fused GDN pre-kernels always run where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_prep_fused",
+        legacy_key: "gdn_prep_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 fused QKVZA+GDN prep kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 always takes the fused GDN prep route where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_prep_gfx11",
+        legacy_key: "gdn_prep_gfx11",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx11 row-major GDN prep kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 and gfx1151 always take the row-major GDN prep",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_scan_mseg",
+        legacy_key: "gdn_scan_mseg",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the GDN multi-segment chunk-scan kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1201 always runs one chunk-scan launch per layer where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_decode_attn_gqa",
+        legacy_key: "gfx1100_decode_attn_gqa",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 Q8 GQA decode attention kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 Q8 decode attention always takes the GQA-shared tile where its shape admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_fa2_r3",
+        legacy_key: "gfx1100_fa2_r3",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 FA2 r3 fill kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 always runs its CU-mode FA2 fill variant",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_gated_norm_v2",
+        legacy_key: "gfx1100_gated_norm_v2",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 gated-norm v2 kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 always runs the v2 gated-norm IU4 producers",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_pm_gemm",
+        legacy_key: "gfx1100_pm_gemm",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 builder V2C GEMM kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 always runs the builder V2C tile where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1151_fa2_twin",
+        legacy_key: "gfx1151_fa2_twin",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 FA2 twin kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1151 always runs its FA2 fill twin",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1151_q8_decode_attn_gqa",
+        legacy_key: "gfx1151_q8_decode_attn_gqa",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 Q8 GQA decode attention kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1151 Q8 decode attention always takes the GQA-shared tile where its shape admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1151_q8_decode_attn_gqa_gemma",
+        legacy_key: "gfx1151_q8_decode_attn_gqa_gemma",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 Gemma Q8 GQA decode attention kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1151 Gemma 4 Q8 decode always takes the GQA tile where its shape admits it",
+    },
+    RetiredConfigKey {
+        key: "developer.iu4_bafold",
+        legacy_key: "iu4_bafold",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the IU4 DeltaNet beta/alpha fold kill switch was removed (HIPF-396)",
+        replacement: "none; the beta/alpha fold always applies where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.iu4_v2b",
+        legacy_key: "iu4_v2b",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 IU4 V2B GEMM kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1151 always takes the V2B tile where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.iu4_v2c",
+        legacy_key: "iu4_v2c",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 IU4 V2C GEMM kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1100 always takes the V2C tile where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.iu4_x5",
+        legacy_key: "iu4_x5",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx11 IU4 X5 packet kill switch was removed (HIPF-396)",
+        replacement: "none; gfx11 IU4 always uses X5 packets where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.moe_grouped_k2_pm",
+        legacy_key: "moe_grouped_k2_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 grouped MoE k2 PeaceMaker twin kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always runs the twin where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.moe_rotate_i4_pm",
+        legacy_key: "moe_rotate_i4_pm",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 PeaceMaker down-A4 producer switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the twin where the symmetric IU4 route admits it",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx11_iu4_symfold",
+        legacy_key: "gfx11_iu4_symfold",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the symmetric MQ4V2 IU4 rebias fold switch was removed (HIPF-396)",
+        replacement: "none; symmetric MQ4V2 artifacts always take the signed-weight IU4 fold",
+    },
+    RetiredConfigKey {
+        key: "developer.iu4_symfold",
+        legacy_key: "iu4_symfold",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the symmetric MQ4V2 IU4 rebias fold switch (developer spelling) was removed (HIPF-396)",
+        replacement: "none; symmetric MQ4V2 artifacts always take the signed-weight IU4 fold",
+    },
+    RetiredConfigKey {
+        key: "developer.mq4v2_k512_r2",
+        legacy_key: "mq4v2_k512_r2",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "the MQ4V2 k512 shared-expert two-row GEMV kill switch was removed (HIPF-396)",
+        replacement: "none; the k512 shared-expert GEMV always runs its two-row kernel where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.mq6_resid_pm_gfx1100",
+        legacy_key: "mq6_resid_pm_gfx1100",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 MQ6 residual PeaceMaker twin kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always runs the MQ6 residual PM twin where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.mq6_resid_port_gfx1100",
+        legacy_key: "mq6_resid_port_gfx1100",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 MQ6 residual port kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always runs the card-proven MQ6 residual ports where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.mq_f16_projection_off",
+        legacy_key: "mq_f16_projection_off",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the F16 projection producer kill switch was removed (HIPF-396)",
+        replacement: "none; the F16 projection producers are always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.mq_f16_residual_off",
+        legacy_key: "mq_f16_residual_off",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the F16 residual producer kill switch was removed (HIPF-396)",
+        replacement: "none; the F16 residual producers are always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.mq_prologue_fuse_off",
+        legacy_key: "mq_prologue_fuse_off",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the MQ producer prologue fusion kill switch was removed (HIPF-396)",
+        replacement: "none; producer + GEMM prologues are always fused where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.npu_trunk_pack_a_pm",
+        legacy_key: "npu_trunk_pack_a_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the NPU trunk pack-A PeaceMaker producer switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always runs the PM pack-A producer",
+    },
+    RetiredConfigKey {
+        key: "developer.pmscratch_pm4_scratch",
+        legacy_key: "pmscratch_pm4_scratch",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the PM4 scratch-ring kill switch was removed (HIPF-396)",
+        replacement: "none; retained PM4 dispatch always uses the scratch rings where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.q8_gemv_fast",
+        legacy_key: "q8_gemv_fast",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the fast Q8 GEMV kill switch was removed (HIPF-396)",
+        replacement: "none; the fast Q8 GEMV is always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.q8_prefill_gqa_wmma",
+        legacy_key: "q8_prefill_gqa_wmma",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the Q8 GQA WMMA prefill attention kill switch was removed (HIPF-396)",
+        replacement: "none; Q8 prefill attention always takes the GQA WMMA kernel where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_bf16_allrows",
+        legacy_key: "qwen4_bf16_allrows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 all-rows BF16 GEMV kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 9..=64-row BF16 router / shared GEMVs always run in one launch",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_bf16_rows_otile",
+        legacy_key: "qwen4_bf16_rows_otile",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 output-tiled BF16 rows GEMV kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always takes the output-tiled BF16 rows GEMVs where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_mix_fill80_gfx1100",
+        legacy_key: "qwen4_hc_mix_fill80_gfx1100",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 HC input_mix_down fill-tile kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always takes the 80x32 fill tile where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_up_t1",
+        legacy_key: "qwen4_hc_up_t1",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 one-token-per-wave HC read-up kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 <= 8-row HC read-ups always take the t1 entry",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_up_t1_k320",
+        legacy_key: "qwen4_hc_up_t1_k320",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 K=320 HC read-up kill switch was removed (HIPF-396)",
+        replacement: "none; t1 HC read-ups with low_rank 320 always take the k320 entry",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_hc_up_twin",
+        legacy_key: "qwen4_hc_up_twin",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the HC read-up twin kill switch was removed (HIPF-396)",
+        replacement: "none; the HC read-up twins are always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_wmma",
+        legacy_key: "qwen4_lane_wmma",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 lane WMMA kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 16..=64-row BF16 rows projections always take the lane WMMA route",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_down_c8_pm",
+        legacy_key: "qwen4_moe_down_c8_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MoE down C8 PeaceMaker kill switch was removed (HIPF-396)",
+        replacement: "none; the PM C8 down module is always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_down_twin",
+        legacy_key: "qwen4_moe_down_twin",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 Qwen4 MoE down twin kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always runs the X-in-LDS down twin where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_gateup_twin",
+        legacy_key: "qwen4_moe_gateup_twin",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 Qwen4 MoE gate/up twin kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always runs the pipelined gate/up twin where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_gu_c8_pm",
+        legacy_key: "qwen4_moe_gu_c8_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MoE gate/up C8 PeaceMaker kill switch was removed (HIPF-396)",
+        replacement: "none; the PM C8 gate/up entries are always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_moe_x_lds",
+        legacy_key: "qwen4_moe_x_lds",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 Qwen4 MoE X-LDS switch was removed (HIPF-396)",
+        replacement: "none; the gfx1151 F16 WMMA MoE route always takes the X-LDS entries",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mq6_r8_pk",
+        legacy_key: "qwen4_mq6_r8_pk",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 packed-epilogue MQ6 rows kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 3..=8-row MQ6 projections always take the packed-epilogue kernels",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mq6_x4_pm",
+        legacy_key: "qwen4_mq6_x4_pm",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MQ6 x4 PeaceMaker kill switch was removed (HIPF-396)",
+        replacement: "none; the PM MQ6 overwrite GEMM is always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_mtp_draft_head_pm",
+        legacy_key: "qwen4_mtp_draft_head_pm",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 MTP draft-head PeaceMaker kill switch was removed (HIPF-396)",
+        replacement: "none; the PM draft-head GEMV is always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_prefill_lwmma_dense",
+        legacy_key: "qwen4_prefill_lwmma_dense",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 dense prefill lane-WMMA kill switch was removed (HIPF-396)",
+        replacement: "none; dense BF16 prefill GEMMs above 64 rows always take the lane-WMMA kernels where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_decode_splitk",
+        legacy_key: "qwen4_qsa_decode_splitk",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the QSA split decode kill switch was removed (HIPF-396)",
+        replacement: "none; QSA decode attention always splits where admitted (F32 split-K on gfx1151, q8 split-KV on gfx1151 and gfx1100)",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_filter_select",
+        legacy_key: "qwen4_qsa_filter_select",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the QSA filter-select switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always takes the filter trio where admitted, other arches never do",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_hg4_q8_lite",
+        legacy_key: "qwen4_qsa_hg4_q8_lite",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 QSA hg4 q8 lite kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 q8 grouped prefill attention always takes the low-LDS twin",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_norm_epi",
+        legacy_key: "qwen4_qsa_norm_epi",
+        shipped_in: "0.4.4",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 QSA norm epilogue kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always fuses q/k norm + RoPE into the PM GEMM epilogue where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_scores_reserve",
+        legacy_key: "qwen4_qsa_scores_reserve",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 QSA score-scratch reserve kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always reserves the QSA score scratch at its shape bound",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_score_pm",
+        legacy_key: "qwen4_qsa_score_pm",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the QSA PeaceMaker score kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always uses the PM score kernels where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_select_pm",
+        legacy_key: "qwen4_qsa_select_pm",
+        shipped_in: "0.4.1",
+        removed_in: "0.5.0",
+        reason: "the QSA PeaceMaker select kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always uses the PM select kernel where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_qsa_select_pm_decode",
+        legacy_key: "qwen4_qsa_select_pm_decode",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the QSA PeaceMaker decode-rows kill switch was removed (HIPF-396)",
+        replacement: "none; the PM QSA score/select pair runs at every admitted row count",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_trunk_a8_x4_shard",
+        legacy_key: "qwen4_trunk_a8_x4_shard",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the EP2 trunk-shard x4 tile kill switch was removed (HIPF-396)",
+        replacement: "none; the EP2 trunk-shard GDN group always takes the m32n32 x4 tile where measured",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_trunk_iu4_ragged",
+        legacy_key: "qwen4_trunk_iu4_ragged",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the ragged zab trunk A4 prefill kill switch was removed (HIPF-396)",
+        replacement: "none; ragged prefill chunks always arm on the zab trunk A4 route where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.residual_ksplit_off",
+        legacy_key: "residual_ksplit_off",
+        shipped_in: "0.3.1",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 residual split-K kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 N<=16 residuals always take the ldsstage / split-K tiers where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.rmsnorm_p1a_batched",
+        legacy_key: "rmsnorm_p1a_batched",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the batched phase-1a RMSNorm kill switch was removed (HIPF-396)",
+        replacement: "none; the batched phase-1a RMSNorm producers are always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.select_regrid_off",
+        legacy_key: "select_regrid_off",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the regridded top-K / argmax kill switch was removed (HIPF-396)",
+        replacement: "none; the regridded top-K / argmax kernels are always used where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.v2b_pm",
+        legacy_key: "v2b_pm",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the V2B PeaceMaker twin kill switch was removed (HIPF-396)",
+        replacement: "none; gfx1151 V2B entries always run their builder twins where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.v2b_zba_scatter",
+        legacy_key: "v2b_zba_scatter",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the V2B ZBA scatter kill switch was removed (HIPF-396)",
+        replacement: "none; the V2B Z|beta|alpha SET always scatters where admitted",
+    },
+    RetiredConfigKey {
+        key: "developer.v2c_addepi",
+        legacy_key: "v2c_addepi",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the V2C residual-touch ADD kill switch was removed (HIPF-396)",
+        replacement: "none; the V2C ADD always takes the residual-touch entry",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_allrows",
+        legacy_key: "qwen4_lane_allrows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the all-rows lane kill switch was removed (HIPF-489)",
+        replacement: "none; on by arch (exact gfx1201 or gfx942); no kill switch",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_allrows_moe",
+        legacy_key: "qwen4_lane_allrows_moe",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the all-rows MoE lane kill switch was removed (HIPF-489)",
+        replacement: "none; on by arch (exact gfx1201 or gfx942); no kill switch",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_hc_allrows",
+        legacy_key: "qwen4_lane_hc_allrows",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the all-rows HC lane kill switch was removed (HIPF-489)",
+        replacement: "none; on by arch (exact gfx1201 or gfx942); no kill switch",
+    },
+    RetiredConfigKey {
+        key: "developer.verify_v64",
+        legacy_key: "verify_v64",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the wave64 verify GEMM kill switch was removed (HIPF-396)",
+        replacement: "none; the verify GEMM always takes the wave64 variant where admitted",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx12_gdn_pre_fused",
+        legacy_key: "gfx12_gdn_pre_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 GDN preamble fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the fused GDN preamble (byte-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx12_gdn_pre_fused",
+        legacy_key: "gfx12_gdn_pre_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 GDN preamble fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the fused GDN preamble (byte-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx12_silu_quant_fused",
+        legacy_key: "gfx12_silu_quant_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 SwiGLU int4 quantiser fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 IU4 always fuses the quantiser into the SwiGLU producer (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx12_silu_quant_fused",
+        legacy_key: "gfx12_silu_quant_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 SwiGLU int4 quantiser fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 IU4 always fuses the quantiser into the SwiGLU producer (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx12_producer_quant_fused",
+        legacy_key: "gfx12_producer_quant_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 producer quantiser fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always fuses the quantiser into the admitted producers (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx12_producer_quant_fused",
+        legacy_key: "gfx12_producer_quant_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 producer quantiser fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always fuses the quantiser into the admitted producers (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.g12_norm",
+        legacy_key: "g12_norm",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 _v2 norm producer kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always launches the _v2 norm producers (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.g12_norm",
+        legacy_key: "g12_norm",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 _v2 norm producer kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always launches the _v2 norm producers (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.g12_dec_norm",
+        legacy_key: "g12_dec_norm",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201/gfx1151 decode norm grid kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 and gfx1151 always launch the multi-workgroup decode norms (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.g12_dec_norm",
+        legacy_key: "g12_dec_norm",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201/gfx1151 decode norm grid kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 and gfx1151 always launch the multi-workgroup decode norms (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx1100_dec_norm",
+        legacy_key: "gfx1100_dec_norm",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 decode norm grid kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always launches the multi-workgroup decode norms (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1100_dec_norm",
+        legacy_key: "gfx1100_dec_norm",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 decode norm grid kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always launches the multi-workgroup decode norms (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx11_producer_quant_fused",
+        legacy_key: "gfx11_producer_quant_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx11 producer quantiser fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 and gfx1151 always fuse the quantiser into the admitted producers (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx11_producer_quant_fused",
+        legacy_key: "gfx11_producer_quant_fused",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx11 producer quantiser fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 and gfx1151 always fuse the quantiser into the admitted producers (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx12_fp8_stream",
+        legacy_key: "gfx12_fp8_stream",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 FP8 pre-pass fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always fuses the MQ4v2 FP8 pre-pass into the producers (byte-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx12_fp8_stream",
+        legacy_key: "gfx12_fp8_stream",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 FP8 pre-pass fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always fuses the MQ4v2 FP8 pre-pass into the producers (byte-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx12_fa_packet",
+        legacy_key: "gfx12_fa_packet",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 packet-minimal FA2 body kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always takes the packet-minimal Q128 FA2 body (exact arithmetic)",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx12_fa_packet",
+        legacy_key: "gfx12_fa_packet",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 packet-minimal FA2 body kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always takes the packet-minimal Q128 FA2 body (exact arithmetic)",
+    },
+    RetiredConfigKey {
+        key: "kernel.attn_qresident_v2",
+        legacy_key: "attn_qresident_v2",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 Q-resident v2 schedule kill switch was removed (HIPF-396)",
+        replacement: "none; the gfx1201 Q-resident FA2 route always takes the v2 schedule (bit-exact)",
+    },
+    RetiredConfigKey {
+        key: "developer.attn_qresident_v2",
+        legacy_key: "attn_qresident_v2",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 Q-resident v2 schedule kill switch was removed (HIPF-396)",
+        replacement: "none; the gfx1201 Q-resident FA2 route always takes the v2 schedule (bit-exact)",
+    },
+    RetiredConfigKey {
+        key: "kernel.draft_shared_qkv_rotation",
+        legacy_key: "draft_shared_qkv_rotation",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 DFlash draft shared QKV rotation kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always rotates the draft Q/K/V input once (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.draft_shared_qkv_rotation",
+        legacy_key: "draft_shared_qkv_rotation",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 DFlash draft shared QKV rotation kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always rotates the draft Q/K/V input once (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.draft_shared_ffn_rotation",
+        legacy_key: "draft_shared_ffn_rotation",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 DFlash draft shared FFN rotation kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always rotates the draft FFN input once (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.draft_shared_ffn_rotation",
+        legacy_key: "draft_shared_ffn_rotation",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 DFlash draft shared FFN rotation kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always rotates the draft FFN input once (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "kernel.draft_shared_ctx_kv_rotation",
+        legacy_key: "draft_shared_ctx_kv_rotation",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 DFlash draft shared context K/V rotation kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always rotates the draft context input once (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.draft_shared_ctx_kv_rotation",
+        legacy_key: "draft_shared_ctx_kv_rotation",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the gfx1100 DFlash draft shared context K/V rotation kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always rotates the draft context input once (bit-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.gdn_kkt_batched",
+        legacy_key: "gdn_kkt_batched",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 batched GDN KKT kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs one KKT launch per layer (byte-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1151_gdn_scan",
+        legacy_key: "gfx1151_gdn_scan",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 GDN chunk-scan twin kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always runs gdn_chunk_scan_gfx1151 for F32 scan output (bit-exact)",
+    },
+    RetiredConfigKey {
+        key: "developer.gfx1151_xlds",
+        legacy_key: "gfx1151_xlds",
+        shipped_in: "0.4.2",
+        removed_in: "0.5.0",
+        reason: "the gfx1151 1..=16-row WMMA GEMM kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1151 always takes the 1..=16-row GEMM twins where admitted (identical outputs)",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_gdn_chain_fuse",
+        legacy_key: "qwen4_gdn_chain_fuse",
+        shipped_in: "0.4.3",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 gfx1201 dense-GDN chain fusion kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 always runs the fused dense-GDN producer (byte-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.batched_head",
+        legacy_key: "batched_head",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the gfx1201 batched multi-slot LM head kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1201 multi-slot decode always batches the LM head (byte-identical)",
+    },
+    RetiredConfigKey {
+        key: "developer.raon_gfx1100_down_producer",
+        legacy_key: "raon_gfx1100_down_producer",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Raon gfx1100 grouped down producer kill switch was removed (HIPF-396)",
+        replacement: "none; exact gfx1100 always runs the fused grouped down producer (bytewise the chain)",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_ep_vocab_shard",
+        legacy_key: "qwen4_ep_vocab_shard",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "the Qwen4 EP2 vocabulary-shard kill switch was removed (HIPF-396)",
+        replacement: "none; EP2 over two gfx1201 cards always shards the LM head where admitted (bitwise the whole head)",
+    },
+    RetiredConfigKey {
+        key: "kernel.gfx12_gdn_chunk_scan",
+        legacy_key: "gfx12_gdn_chunk_scan",
+        shipped_in: "0.4.0",
+        removed_in: "0.5.0",
+        reason: "the fused GDN chunk-scan kill switch was removed (HIPF-489)",
+        replacement: "none; the arch default applies (on for gfx1100, gfx1151 and gfx1201)",
     },
 ];
 
@@ -4611,7 +8521,8 @@ pub fn oom_guard_mode() -> OomGuardMode {
 /// same physical memory as the desktop. An overshoot here is a global OOM,
 /// not a failed hipMalloc.
 pub const UNIFIED_MEMORY_ARCHS: &[&str] = &[
-    "gfx1035", "gfx1036", // RDNA2 APU (Van Gogh / Steam Deck class)
+    "gfx1033", "gfx1035",
+    "gfx1036", // RDNA2 APU (Van Gogh 1033, Rembrandt 1035, Raphael 1036)
     "gfx1103", // RDNA3 APU (Phoenix orphan)
     "gfx1150", "gfx1151", "gfx1152", // RDNA3.5 APU (Strix Point / Strix Halo)
 ];
@@ -4621,7 +8532,7 @@ pub const UNIFIED_MEMORY_ARCHS: &[&str] = &[
 pub const DISCRETE_MEMORY_ARCHS: &[&str] = &[
     "gfx906", "gfx908", "gfx940", "gfx941", "gfx942", // CDNA (HBM)
     "gfx1010", "gfx1011", "gfx1012", // RDNA1
-    "gfx1030", "gfx1031", "gfx1032", // RDNA2 dGPU
+    "gfx1030", "gfx1031", "gfx1032", "gfx1034", // RDNA2 dGPU
     "gfx1100", "gfx1101", "gfx1102", // RDNA3 dGPU
     "gfx1200", "gfx1201", // RDNA4
 ];
@@ -4773,49 +8684,6 @@ pub fn qwen4_lane_row_exact() -> LaneRowExact {
     *MODE
 }
 
-/// `HIPFIRE_QWEN4_LANE_RESERVE_TRIM` (developer, default ON, exact `0` is the kill
-/// switch): the Flash-Next GDN verify capture ring of every state (an MTP lane's, the
-/// singleton's) is laid out as ONE shared pool allocation whose per-layer windows overlap
-/// only in ring slots no kernel touches, instead of `rows + 1` slots per GDN layer. Same
-/// kernels, same views, same bytes written; it only removes dead allocation, which an EP2
-/// serve load turns into resident expert units (see `Qwen4State::ensure_row_capture`).
-/// `0` restores the per-layer allocation (and the old lane reservation) byte for byte.
-pub const QWEN4_LANE_RESERVE_TRIM_ENV: &str = "HIPFIRE_QWEN4_LANE_RESERVE_TRIM";
-
-/// [`QWEN4_LANE_RESERVE_TRIM_ENV`] read through the process snapshot.
-pub fn qwen4_lane_reserve_trim() -> bool {
-    developer_bool(QWEN4_LANE_RESERVE_TRIM_ENV, true)
-}
-
-/// `HIPFIRE_QWEN4_LANE_APPEND_SHARE` (developer, default ON, exact `0` is the kill switch):
-/// the native-MTP singleton drafter's prompt-fill Append scratch (`MtpAppendScratch`) is a
-/// non-owning view of the staged lane store's own scratch instead of a second allocation
-/// of the same shape, and an EP load with spec lanes does not reserve it twice. The two
-/// are never in use at the same time (one driver thread, one stream, and the lane store and
-/// the singleton already share the bundle's one forward scratch), and the scratch is
-/// rewritten by every pass before it is read (see `Qwen4MtpDrafter::ensure_resources`).
-/// `0` restores the per-drafter allocation and the old reservation byte for byte.
-pub const QWEN4_LANE_APPEND_SHARE_ENV: &str = "HIPFIRE_QWEN4_LANE_APPEND_SHARE";
-
-/// [`QWEN4_LANE_APPEND_SHARE_ENV`] read through the process snapshot.
-pub fn qwen4_lane_append_share() -> bool {
-    developer_bool(QWEN4_LANE_APPEND_SHARE_ENV, true)
-}
-
-/// `HIPFIRE_QWEN4_LANE_PAGE_BUDGET` (developer, default ON, exact `0` is the kill switch):
-/// Flash-Next Qwen4 VMM lanes (single device and EP) reserve a request's worst-case context
-/// growth when it is admitted and admit it only while the unmapped growth already promised to
-/// live lanes plus its own fits the device's free memory (minus the load-time lane charge not
-/// yet consumed and a safety margin); a request that does not fit stays queued and is retried
-/// at the next step boundary instead of failing mid-step on a mapping refusal. `0` restores the
-/// previous admission (slots and context length only) exactly.
-pub const QWEN4_LANE_PAGE_BUDGET_ENV: &str = "HIPFIRE_QWEN4_LANE_PAGE_BUDGET";
-
-/// [`QWEN4_LANE_PAGE_BUDGET_ENV`] read through the process snapshot.
-pub fn qwen4_lane_page_budget() -> bool {
-    developer_bool(QWEN4_LANE_PAGE_BUDGET_ENV, true)
-}
-
 /// `HIPFIRE_QWEN4_LANE_PAGE_BUDGET_MARGIN_MIB` (developer): free device memory, in MiB, the lane
 /// page budget keeps untouched on every rank (unmodelled transient allocations, driver slack).
 /// Unset or unparsable = [`QWEN4_LANE_PAGE_BUDGET_MARGIN_DEFAULT_MIB`].
@@ -4926,6 +8794,34 @@ pub fn qwen4_ep_wide_verify_rows_explicit() -> Option<usize> {
 pub fn developer_var_os(name: &str) -> Option<std::ffi::OsString> {
     process_value(name).map(Into::into)
 }
+
+/// Resolve the shared paged pool's physical backend.
+///
+/// `env_backend` is `HIPFIRE_SLOTS_PAGED_BACKEND` when the process snapshot
+/// has it; it overrides `configured` (`serve.multi_slot_paged_backend`).
+/// Only `arena` and `vmm` are accepted, trimmed and case-insensitively;
+/// anything else, including a padded or empty override, is an error so a typo
+/// cannot silently select arena.
+///
+/// One implementation for the engine, the CLI's startup gate and the daemon's
+/// KV diagnostic: those three used to disagree on trimming and on which flags
+/// select the pool, which let a running VMM-paged server be reported as
+/// legacy KV.
+pub fn select_paged_vmm_backend(
+    env_backend: Option<&str>,
+    configured: &str,
+) -> std::result::Result<bool, String> {
+    let override_backend = env_backend.map(str::trim).filter(|value| !value.is_empty());
+    let value = override_backend.unwrap_or(configured.trim());
+    match value.to_ascii_lowercase().as_str() {
+        "vmm" => Ok(true),
+        "arena" => Ok(false),
+        other => Err(format!(
+            "paged KV backend must be `arena` or `vmm`, got {other:?}"
+        )),
+    }
+}
+
 /// Strict process-snapshot boolean for the `HIPFIRE_*` long tail.
 /// Reads exactly one snapshot value: `"1"` is true, `"0"` is false, and
 /// anything else (absent, empty, or any other spelling) falls back to
@@ -5181,10 +9077,9 @@ pub fn mtp_host_spill_reason() -> &'static str {
 ///
 /// Resolved once at drafter construction from the documented process-snapshot
 /// keys (see `docs/env-vars.md`):
-/// `HIPFIRE_CACHE_CKPT_INTERVAL` / `HIPFIRE_CACHE_CKPT_MAX`, and
-/// `HIPFIRE_SPEC_WINDOW_ROLLBACK`. Defaults match the MTP PRs that introduced
-/// the consumers: rollback on, interval 2048 (floor 256), cap 8
-/// (floor 1). Reads go through the versioned [`ProcessConfig`] snapshot so
+/// `HIPFIRE_CACHE_CKPT_INTERVAL` / `HIPFIRE_CACHE_CKPT_MAX`. Defaults match
+/// the MTP PRs that introduced the consumers: interval 2048 (floor 256),
+/// cap 8 (floor 1). Reads go through the versioned [`ProcessConfig`] snapshot so
 /// TOML `[developer]` overrides and the env-beats-config-beats-default
 /// precedence apply; arch crates receive these resolved values and perform
 /// no policy reads of their own.
@@ -5192,7 +9087,6 @@ pub fn mtp_host_spill_reason() -> &'static str {
 pub struct MtpCachePolicy {
     pub checkpoint_interval: usize,
     pub checkpoint_cap: usize,
-    pub window_rollback: bool,
 }
 /// Resolve the [`MtpCachePolicy`] from the process snapshot. Called once at
 /// load (mirrors `build_dflash_speculator`'s one-shot resolution); never
@@ -5209,7 +9103,6 @@ pub fn mtp_cache_policy() -> MtpCachePolicy {
             .and_then(|v| v.parse().ok())
             .unwrap_or(8usize)
             .max(1),
-        window_rollback: developer_bool("HIPFIRE_SPEC_WINDOW_ROLLBACK", true),
     }
 }
 /// MTP n-gram-modifier explicit-arm check (`speculation.mtp_ngram`, env
@@ -5325,15 +9218,34 @@ pub fn ngram_mod_triple() -> (usize, usize, usize) {
 }
 /// Arch-aware `(n_match, n_min, n_max)` triple. `5/3/3` is the approved
 /// arch-16 (native Qwen4 MTP) default on gfx1151 and gfx1201; with the copy
-/// lane armed ([`mtp_ngram_copy_enabled_for_arch`]) arch 16 resolves
+/// lane armed ([`mtp_ngram_copy_enabled_for_arch`]) arch 16 and arch 24
+/// (Inkling-2-Mini's explicit speculation route) resolve
 /// [`NGRAM_MOD_COPY_TRIPLE`] instead. Every other family keeps the
-/// production `24/48/64`. A `HIPFIRE_NGRAM_MOD_{N_MATCH,N_MIN,N_MAX}`
-/// override wins per component. Validation stays with the consumer.
+/// production `24/48/64` (which never proposes at a verify width of 8 or
+/// less: `n_min` 48 exceeds the cap, so an arch-24 route without the copy
+/// lane armed offers no n-gram candidate). A
+/// `HIPFIRE_NGRAM_MOD_{N_MATCH,N_MIN,N_MAX}` override wins per component.
+/// Validation stays with the consumer.
 pub fn ngram_mod_triple_for_arch(model_arch: u32, gpu_arch: &str) -> (usize, usize, usize) {
-    if model_arch == 16 && mtp_ngram_copy_enabled_for_arch(model_arch, gpu_arch) {
-        return ngram_mod_copy_triple();
-    }
-    ngram_mod_triple_with_defaults(ngram_mod_default_triple(model_arch, gpu_arch))
+    ngram_mod_triple_resolve_for_arch(
+        model_arch,
+        gpu_arch,
+        mtp_ngram_copy_enabled_for_arch(model_arch, gpu_arch),
+        |name| developer_var(name).ok(),
+    )
+}
+fn ngram_mod_triple_resolve_for_arch(
+    model_arch: u32,
+    gpu_arch: &str,
+    copy_armed: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> (usize, usize, usize) {
+    let defaults = if copy_lane_declared_arch(model_arch) && copy_armed {
+        NGRAM_MOD_COPY_TRIPLE
+    } else {
+        ngram_mod_default_triple(model_arch, gpu_arch)
+    };
+    ngram_mod_triple_resolve(defaults, get)
 }
 fn ngram_mod_default_triple(model_arch: u32, gpu_arch: &str) -> (usize, usize, usize) {
     if ngram_mod_arch_admitted(model_arch, gpu_arch) {
@@ -5353,19 +9265,33 @@ pub const NGRAM_MOD_COPY_TRIPLE: (usize, usize, usize) = (5, 1, 63);
 pub fn ngram_mod_copy_triple() -> (usize, usize, usize) {
     ngram_mod_triple_with_defaults(NGRAM_MOD_COPY_TRIPLE)
 }
-/// Native Qwen4 MTP n-gram copy lane arming (`speculation.mtp_ngram_copy`,
-/// env override `HIPFIRE_MTP_NGRAM_COPY`). `on`/`1` arms it wherever the
-/// native Qwen4 n-gram source is armed ([`mtp_ngram_enabled_for_arch`]),
-/// `off`/`0` keeps the 5/3/3 pool with row-0 confirmation on every takeover
-/// (the kill switch), and `auto` (the schema default; an unset key also
-/// resolves to `auto`) arms it for native Qwen4 MTP (`model_arch == 16`) on
-/// gfx1151 and gfx1201, the GPUs whose greedy-identity and timing receipts
-/// flipped it; every other GPU stays off until its own receipts say otherwise.
+/// N-gram copy lane arming (`speculation.mtp_ngram_copy`, env override
+/// `HIPFIRE_MTP_NGRAM_COPY`). `on`/`1` arms it wherever the lane exists: the
+/// native Qwen4 n-gram source ([`mtp_ngram_enabled_for_arch`]) and the
+/// Inkling-2-Mini explicit route (`--spec mtp` / `--spec dspark`; `auto` and
+/// `off` speculation never reach it). `off`/`0` keeps the 5/3/3 pool with
+/// row-0 confirmation on every takeover for Qwen4 and DSpark-only windows on
+/// Inkling (the kill switch), and `auto` (the schema default; an unset key
+/// also resolves to `auto`) arms it for native Qwen4 MTP (`model_arch == 16`)
+/// on gfx1151 and gfx1201 and for Inkling (`model_arch == 24`) on
+/// [`INKLING2_COPY_AUTO_GPUS`], the GPUs whose greedy-identity and timing
+/// receipts flipped it; every other GPU stays off until its own receipts say
+/// otherwise.
 pub fn mtp_ngram_copy_enabled_for_arch(model_arch: u32, gpu_arch: &str) -> bool {
     mtp_ngram_copy_enabled_for_arch_value(
         process_value("HIPFIRE_MTP_NGRAM_COPY").as_deref(),
         model_arch,
         gpu_arch,
+    )
+}
+/// Whether `speculation.mtp_ngram_copy` / `HIPFIRE_MTP_NGRAM_COPY` is an
+/// explicit `off`/`0`: the copy lane is disabled on every GPU (the kill
+/// switch). A GPU-blind admission uses it to tell "the lane may arm on some
+/// GPU" from "never".
+pub fn mtp_ngram_copy_off() -> bool {
+    matches!(
+        process_value("HIPFIRE_MTP_NGRAM_COPY").as_deref(),
+        Some("0" | "off")
     )
 }
 fn mtp_ngram_copy_enabled_for_arch_value(
@@ -5379,9 +9305,26 @@ fn mtp_ngram_copy_enabled_for_arch_value(
         _ => copy_lane_arch_admitted(model_arch, gpu_arch),
     }
 }
-/// Native Qwen4 MTP (model arch 16) on the GPUs the copy lane's `auto` arms.
+/// Model families that own an n-gram copy lane: native Qwen4 MTP (16) and the
+/// Inkling-2-Mini explicit speculation route (24).
+fn copy_lane_declared_arch(model_arch: u32) -> bool {
+    matches!(model_arch, 16 | 24)
+}
+/// GPUs on which `auto` arms the Inkling-2-Mini copy lane (`model_arch == 24`):
+/// those whose paired lower-95% served-gain bound against the PM4 AR default
+/// cleared 1.10 on the copy prompt class (`B4-REPORT`, VERDICT §3 experiment
+/// 1). Everywhere else the lane stays opt-in (`speculation.mtp_ngram_copy =
+/// on`).
+pub const INKLING2_COPY_AUTO_GPUS: &[&str] = &["gfx1201", "gfx1100", "gfx1151"];
+/// The GPUs the copy lane's `auto` arms: native Qwen4 MTP (model arch 16) on
+/// gfx1151 and gfx1201, Inkling-2-Mini (model arch 24) on
+/// [`INKLING2_COPY_AUTO_GPUS`].
 fn copy_lane_arch_admitted(model_arch: u32, gpu_arch: &str) -> bool {
-    model_arch == 16 && matches!(gpu_arch, "gfx1151" | "gfx1201")
+    match model_arch {
+        16 => matches!(gpu_arch, "gfx1151" | "gfx1201"),
+        24 => INKLING2_COPY_AUTO_GPUS.contains(&gpu_arch),
+        _ => false,
+    }
 }
 /// Dense Qwen3.5-class DFlash2 verbatim-copy lookup arming
 /// (`speculation.dflash_lookup`, env override `HIPFIRE_DFLASH_LOOKUP`).
@@ -5396,16 +9339,6 @@ pub fn dflash_lookup_enabled() -> bool {
 }
 fn dflash_lookup_enabled_value(value: Option<&str>) -> bool {
     !matches!(value, Some("0" | "off"))
-}
-/// Developer kill switch for the Tail windows of the DFlash lookup
-/// (`HIPFIRE_SPEC_LOOKUP_TAIL=0`, read through the `[developer]` namespace):
-/// an exact `0` disables only the Tail windows (Copy windows stay); anything
-/// else, including unset, leaves them on.
-pub fn dflash_lookup_tail_enabled() -> bool {
-    dflash_lookup_tail_enabled_value(process_value("HIPFIRE_SPEC_LOOKUP_TAIL").as_deref())
-}
-fn dflash_lookup_tail_enabled_value(value: Option<&str>) -> bool {
-    value != Some("0")
 }
 fn ngram_mod_triple_with_defaults(defaults: (usize, usize, usize)) -> (usize, usize, usize) {
     ngram_mod_triple_resolve(defaults, |name| developer_var(name).ok())
@@ -6331,6 +10264,162 @@ fn normalize_lane_row_exact_env(raw: &str) -> &'static str {
     }
 }
 
+/// The exact legacy env grammar of the kept developer flags promoted to typed
+/// keys (HIPF-430): each raw value maps to the value the old `developer_*` /
+/// `FeatureFlags` reader produced, so an env setting behaves as before
+/// (unrecognised spellings included; none fails the load). `None`: the schema
+/// grammar of the key applies.
+fn promoted_flag_env_value(legacy_key: &str, raw: &str) -> Option<ConfigValue> {
+    Some(match legacy_key {
+        // `parse_legacy_flag_bool(..).unwrap_or(true)`: only its false spellings are off.
+        "cb_verify_pm" => {
+            ConfigValue::Bool(!matches!(raw, "0" | "false" | "FALSE" | "off" | "OFF"))
+        }
+        // `== "1"`.
+        "draft_collapse_off" | "hidden_scatter_fuse_off" => ConfigValue::Bool(raw == "1"),
+        // `!= "0" && !is_empty()`.
+        "gate_up_bt" => ConfigValue::Bool(!matches!(raw, "0" | "")),
+        // `developer_bool(name, true)`, `!= Some("0")`, `map_or(true, |v| v != "0")`:
+        // only exact `0` is off.
+        "a4_slab"
+        | "qwen4_qsa_wmma_gather"
+        | "qwen4_qsa_pooled_bf16"
+        | "glimmer_spec_profit_guard"
+        | "mtp_ar_floor"
+        | "qwen4_mtp_batched_fill"
+        | "qwen4_penalty_prepass"
+        | "mtp_fill_fast"
+        | "mtp_fill_pm_gemm"
+        | "dflash_prefill_device"
+        | "dflash_prefill_scatter_fast"
+        | "route_plan"
+        | "t5_gpu"
+        | "conv_qknorm"
+        | "gdn_compact2" => ConfigValue::Bool(raw != "0"),
+        // `.map(|s| s != "0").unwrap_or(shape default)`: set to anything but `0` forces on.
+        "deepseek4_attn_topk_direct" | "deepseek4_wo_q8_wmma" => ConfigValue::Bool(raw != "0"),
+        // Untrimmed exact `1` / `0`; anything else is the conditional default.
+        "ep_peer_allreduce"
+        | "ep_peer_allreduce_decode"
+        | "qwen4_mtp_draft_rounds"
+        | "qwen4_lane_commit_fill"
+        | "qwen4_expert_drop_zero"
+        | "tp_peer_alternating"
+        | "tp_peer_push"
+        | "verify_graph"
+        | "deepseek4_graph"
+        | "mq4v2_gate_up_tight_grid"
+        | "gfx1100_draft_vocab" => match raw {
+            "1" => ConfigValue::Bool(true),
+            "0" => ConfigValue::Bool(false),
+            _ => ConfigValue::String("auto".to_owned()),
+        },
+        // `parse_legacy_flag_bool`: its true / false spellings; anything else is auto.
+        "mq6_i8"
+        | "qwen4_gdn_conv_qknorm"
+        | "qwen4_gdn_i8_fuse"
+        | "qwen4_hc_up_tile"
+        | "qwen4_hc_up_v2"
+        | "qwen4_hc_row_fold"
+        | "qwen4_moe_combine_zinit"
+        | "qwen4_moe_combine_inline_order"
+        | "qwen4_moe_down_r4"
+        | "qwen4_moe_scatter_scan"
+        | "qwen4_router_fast"
+        | "qwen4_shared_down_fuse"
+        | "qwen4_ffn_clear_absorb"
+        | "qwen4_ffn_clear_absorb_rows"
+        | "qwen4_decode_zba_x3"
+        | "qwen4_decode_head_fuse"
+        | "qwen4_ple_fuse"
+        | "qwen4_gdn_lanes"
+        | "qwen4_qsa_lanes"
+        | "qwen4_lane_prepare_async"
+        | "qwen4_ep_pmask_implicit_zero"
+        | "qwen4_draft_glue_fold"
+        | "qwen4_draft_topk8_rows"
+        | "residual_ldsstage"
+        | "gateup_ldsstage"
+        | "gfx11_mmq_x128"
+        | "cb_verify_chunk128"
+        | "wmma_batch_tiles"
+        | "fn_lane_pm_rows"
+        | "gfx1100_q8x_verify"
+        | "gfx12_gate_up_tile_loop"
+        | "mq6_rows_split"
+        | "gfx1100_wmma_verify_attn"
+        | "mq3v25_a4"
+        | "fa_qresident_pm" => match raw {
+            "1" | "true" | "TRUE" | "on" | "ON" => ConfigValue::Bool(true),
+            "0" | "false" | "FALSE" | "off" | "OFF" => ConfigValue::Bool(false),
+            _ => ConfigValue::String("auto".to_owned()),
+        },
+        // Lower-case `0`/`off`/`false` and `1`/`on`/`true`; anything else is auto.
+        "moe_mq6_admit" | "flash_prefill" => match raw {
+            "1" | "on" | "true" => ConfigValue::Bool(true),
+            "0" | "off" | "false" => ConfigValue::Bool(false),
+            _ => ConfigValue::String("auto".to_owned()),
+        },
+        // Trimmed exact `1` / `0`; anything else is the load-conditional default.
+        "qwen4_moe_ep_a8" => match raw.trim() {
+            "1" => ConfigValue::Bool(true),
+            "0" => ConfigValue::Bool(false),
+            _ => ConfigValue::String("auto".to_owned()),
+        },
+        // Presence arms the dump; the value (even empty or `null`) is the file prefix.
+        "dump_hidden" => ConfigValue::String(raw.to_owned()),
+        // Value-carrying and multi-valued selectors: the raw value, parsed (with
+        // its own errors and quirks) by the arch crate that owns it.
+        "ep_dump_pos"
+        | "ep_unit_tail"
+        | "qwen4_ep_tail_borrow"
+        | "qwen4_decode_share"
+        | "qwen4_ep_expert_hotset"
+        | "qwen4_ep_draft_vocab_shard"
+        | "qwen4_expert_stage"
+        | "vit_attn"
+        | "vit_gemm"
+        | "raon_mirror_q8"
+        | "raon_prefill"
+        | "raon_dflash_rollback"
+        | "raon_railgun"
+        | "raon_verify_rowexact"
+        | "raon_shared_ffn"
+        | "v2b_a4_epi"
+        | "tp_exchange" => ConfigValue::String(raw.to_owned()),
+        // HIPF-489: each arm keeps its legacy grammar as a typed value.
+        "gfx1100_router_w64" => {
+            let mode = match raw {
+                "0" => "off",
+                "approx" => "approx",
+                _ => "exact",
+            };
+            ConfigValue::String(mode.to_owned())
+        }
+        "qwen4_hc_fuse" => match raw.trim().parse::<u8>() {
+            Ok(level) => ConfigValue::Integer(i64::from(level.min(3))),
+            Err(_) => ConfigValue::Null,
+        },
+        "page_eviction" => ConfigValue::Bool(raw != "0"),
+        "widened_pbs_grow_only" => {
+            let mode = match raw {
+                "0" => "off",
+                _ => "auto",
+            };
+            ConfigValue::String(mode.to_owned())
+        }
+        "qwen4_expert_hotset_gfx1100"
+        | "qwen4_d2_mixed_cpwait"
+        | "qwen4_expert_hotset_census_reserve"
+        | "qwen4_s1_tier" => match raw {
+            "1" => ConfigValue::Bool(true),
+            "0" => ConfigValue::Bool(false),
+            _ => ConfigValue::String("auto".to_owned()),
+        },
+        _ => return None,
+    })
+}
+
 pub fn load_env_layer() -> Result<ConfigLayer> {
     let mut layer = ConfigLayer::default();
     let mut stable_names = BTreeSet::new();
@@ -6350,7 +10439,10 @@ pub fn load_env_layer() -> Result<ConfigLayer> {
             ("dflash_ngram_block", "1") => ConfigValue::Bool(true),
             ("prompt_normalize", "0" | "false" | "off" | "no") => ConfigValue::Bool(false),
             ("prompt_normalize", _) => ConfigValue::Bool(true),
-            _ => field.parse_cli(&raw)?,
+            _ => match promoted_flag_env_value(field.legacy_key, &raw) {
+                Some(value) => value,
+                None => field.parse_cli(&raw)?,
+            },
         };
         layer.set(field.key, value)?;
     }
@@ -6948,7 +11040,7 @@ fn config_profile_bundle(name: &str) -> Option<Vec<(&'static str, ConfigValue)>>
                 "diagnostic.kernel.gfx11_weight_load_policy",
                 ConfigValue::String("buffer".to_owned()),
             ),
-            ("developer.verify_graph", ConfigValue::Bool(false)),
+            ("kernel.verify_graph", ConfigValue::Bool(false)),
             ("developer.dspark_profile", ConfigValue::Bool(true)),
         ],
         "hip" => vec![("replay.backend", ConfigValue::String("hip".to_owned()))],
@@ -7089,6 +11181,51 @@ mod tests {
                 "{spelling:?}"
             );
         }
+    }
+
+    #[test]
+    fn paged_idle_reclaim_ms_default_and_override() {
+        let f = field("serve.paged_idle_reclaim_ms").expect("paged idle reclaim schema field");
+        assert_eq!(f.env_compat, Some("HIPFIRE_SERVE_PAGED_IDLE_RECLAIM_MS"));
+        assert!(matches!(f.default, DefaultValue::Integer(0)));
+        for valid in [0, 1, 30_000, 3_600_000] {
+            assert!(
+                f.validate(&ConfigValue::Integer(valid)).is_ok(),
+                "{valid} should validate"
+            );
+        }
+        for invalid in [-1, 3_600_001] {
+            assert!(
+                f.validate(&ConfigValue::Integer(invalid)).is_err(),
+                "{invalid} should be refused"
+            );
+        }
+        // The resolved process snapshot carries the default without an env layer.
+        let process =
+            ProcessConfig::from_resolved(&resolve([]).expect("empty resolve")).expect("process");
+        assert_eq!(
+            process.values.get("serve.paged_idle_reclaim_ms"),
+            Some(&ConfigValue::Integer(0))
+        );
+        // One legacy env spelling resolves to the same canonical key.
+        let mut env_layer = ConfigLayer::default();
+        env_layer
+            .set("serve.paged_idle_reclaim_ms", ConfigValue::Integer(0))
+            .expect("zero validates");
+        let process = ProcessConfig::from_resolved(
+            &resolve([NamedLayer {
+                source: ConfigSource::LegacyEnv {
+                    name: "HIPFIRE_SERVE_PAGED_IDLE_RECLAIM_MS".into(),
+                },
+                layer: env_layer,
+            }])
+            .expect("env resolve"),
+        )
+        .expect("process");
+        assert_eq!(
+            process.values.get("serve.paged_idle_reclaim_ms"),
+            Some(&ConfigValue::Integer(0))
+        );
     }
 
     fn temp_root(name: &str) -> PathBuf {
@@ -7265,6 +11402,270 @@ mod tests {
             assert_eq!(parse_developer_bool(Some("yes"), default), default);
             assert_eq!(parse_developer_bool(Some(""), default), default);
             assert_eq!(parse_developer_bool(Some("2"), default), default);
+        }
+    }
+
+    /// The env spelling of each flag promoted in HIPF-430 resolves, through the
+    /// typed key and its rendered `HIPFIRE_*` value, to what the old reader
+    /// returned for the raw string; no spelling fails the load.
+    #[test]
+    fn promoted_flag_env_values_keep_the_legacy_reader_grammar() {
+        let inputs = [
+            "", "0", "1", " 1", "0 ", "true", "false", "TRUE", "FALSE", "True", "False", "on",
+            "off", "ON", "OFF", "yes", "no", "2", "garbage", "null", "auto", "3", " 3", "255",
+            "256",
+        ];
+        let on = |key: &str, raw: &str| {
+            let schema = FIELDS.iter().find(|f| f.legacy_key == key).unwrap();
+            let value = promoted_flag_env_value(key, raw).unwrap();
+            schema.validate(&value).unwrap();
+            render_compat_value(&value)
+        };
+        for raw in inputs {
+            for key in [
+                "a4_slab",
+                "qwen4_qsa_wmma_gather",
+                "qwen4_qsa_pooled_bf16",
+                "glimmer_spec_profit_guard",
+                "mtp_ar_floor",
+                "qwen4_mtp_batched_fill",
+                "qwen4_penalty_prepass",
+                "mtp_fill_fast",
+                "mtp_fill_pm_gemm",
+                "dflash_prefill_device",
+                "dflash_prefill_scatter_fast",
+                "route_plan",
+                "t5_gpu",
+                "conv_qknorm",
+                "gdn_compact2",
+                "deepseek4_attn_topk_direct",
+                "deepseek4_wo_q8_wmma",
+            ] {
+                let want = parse_developer_bool(Some(raw), true);
+                assert_eq!(on(key, raw).as_deref() == Some("1"), want, "{key}={raw:?}");
+            }
+            for key in ["draft_collapse_off", "hidden_scatter_fuse_off"] {
+                assert_eq!(
+                    on(key, raw).as_deref() == Some("1"),
+                    raw == "1",
+                    "{key}={raw:?}"
+                );
+            }
+            let gate_up_bt = raw != "0" && !raw.is_empty();
+            assert_eq!(
+                on("gate_up_bt", raw).as_deref() == Some("1"),
+                gate_up_bt,
+                "{raw:?}"
+            );
+            let cb_off = matches!(raw, "0" | "false" | "FALSE" | "off" | "OFF");
+            assert_eq!(
+                on("cb_verify_pm", raw).as_deref() == Some("1"),
+                !cb_off,
+                "{raw:?}"
+            );
+            let ep_a8 = match raw.trim() {
+                "1" => "1",
+                "0" => "0",
+                _ => "auto",
+            };
+            assert_eq!(
+                on("qwen4_moe_ep_a8", raw).as_deref(),
+                Some(ep_a8),
+                "{raw:?}"
+            );
+            let mq6_i8 = match raw {
+                "1" | "true" | "TRUE" | "on" | "ON" => "1",
+                "0" | "false" | "FALSE" | "off" | "OFF" => "0",
+                _ => "auto",
+            };
+            assert_eq!(on("mq6_i8", raw).as_deref(), Some(mq6_i8), "{raw:?}");
+            for key in [
+                "qwen4_gdn_conv_qknorm",
+                "qwen4_gdn_i8_fuse",
+                "qwen4_hc_up_tile",
+                "qwen4_hc_up_v2",
+                "qwen4_hc_row_fold",
+                "qwen4_moe_combine_zinit",
+                "qwen4_moe_combine_inline_order",
+                "qwen4_moe_down_r4",
+                "qwen4_moe_scatter_scan",
+                "qwen4_router_fast",
+                "qwen4_shared_down_fuse",
+                "qwen4_ffn_clear_absorb",
+                "qwen4_ffn_clear_absorb_rows",
+                "qwen4_decode_zba_x3",
+                "qwen4_decode_head_fuse",
+                "qwen4_ple_fuse",
+                "qwen4_gdn_lanes",
+                "qwen4_qsa_lanes",
+                "qwen4_lane_prepare_async",
+                "qwen4_ep_pmask_implicit_zero",
+                "qwen4_draft_glue_fold",
+                "qwen4_draft_topk8_rows",
+                "residual_ldsstage",
+                "gateup_ldsstage",
+                "gfx11_mmq_x128",
+                "cb_verify_chunk128",
+                "wmma_batch_tiles",
+                "fn_lane_pm_rows",
+                "gfx1100_q8x_verify",
+                "gfx12_gate_up_tile_loop",
+                "mq6_rows_split",
+                "gfx1100_wmma_verify_attn",
+                "mq3v25_a4",
+                "fa_qresident_pm",
+            ] {
+                assert_eq!(on(key, raw).as_deref(), Some(mq6_i8), "{key}={raw:?}");
+            }
+            let lower_tri = match raw {
+                "1" | "on" | "true" => "1",
+                "0" | "off" | "false" => "0",
+                _ => "auto",
+            };
+            for key in ["moe_mq6_admit", "flash_prefill"] {
+                assert_eq!(on(key, raw).as_deref(), Some(lower_tri), "{key}={raw:?}");
+            }
+            for key in [
+                "ep_peer_allreduce",
+                "ep_peer_allreduce_decode",
+                "qwen4_mtp_draft_rounds",
+                "qwen4_lane_commit_fill",
+                "qwen4_expert_drop_zero",
+                "tp_peer_alternating",
+                "tp_peer_push",
+                "verify_graph",
+                "deepseek4_graph",
+                "mq4v2_gate_up_tight_grid",
+                "gfx1100_draft_vocab",
+            ] {
+                let want = match raw {
+                    "1" => "1",
+                    "0" => "0",
+                    _ => "auto",
+                };
+                assert_eq!(on(key, raw).as_deref(), Some(want), "{key}={raw:?}");
+            }
+            for key in [
+                "dump_hidden",
+                "ep_dump_pos",
+                "ep_unit_tail",
+                "qwen4_ep_tail_borrow",
+                "qwen4_decode_share",
+                "qwen4_ep_expert_hotset",
+                "qwen4_ep_draft_vocab_shard",
+                "qwen4_expert_stage",
+                "vit_attn",
+                "vit_gemm",
+                "raon_mirror_q8",
+                "raon_prefill",
+                "raon_dflash_rollback",
+                "raon_railgun",
+                "raon_verify_rowexact",
+                "raon_shared_ffn",
+                "v2b_a4_epi",
+                "tp_exchange",
+            ] {
+                assert_eq!(on(key, raw).as_deref(), Some(raw), "{key}={raw:?}");
+            }
+        }
+        // Keys outside the promoted set keep the schema grammar.
+        assert_eq!(promoted_flag_env_value("fp16", "0"), None);
+    }
+
+    /// Every flag with a legacy env grammar arm was a `[developer]` read before
+    /// HIPF-430; the typed key now shadows that spelling, so it must fail the
+    /// load naming the key instead of being silently ignored (the certified
+    /// Redline profile pinned `[developer] gate_up_bt = false`).
+    #[test]
+    fn promoted_flags_retire_their_developer_spelling() {
+        let promoted: Vec<_> = FIELDS
+            .iter()
+            .filter(|f| promoted_flag_env_value(f.legacy_key, "").is_some())
+            .collect();
+        // 9 kernel-side (stage 1) + 28 arch-crate / runtime (stage 2) + 2 tier-B kernel-side
+        // (HIPF-438) + 4 tier-B arch-crate / runtime (HIPF-437) + 2 kernel-side (HIPF-489)
+        // + 2 memory-side (HIPF-489 case 6) + 4 Qwen4 gfx1100 package keys
+        // (HIPF-489 case 6 part B) + 22 Qwen4 tier-C S5b (HIPF-487)
+        // + 22 tier-C kernel-side (HIPF-488) + 1 (HIPF-500).
+        assert_eq!(promoted.len(), 96);
+        for f in promoted {
+            let dev = developer_key_for_env(f.env_compat.unwrap()).unwrap();
+            let err = ConfigLayer::default().set_cli(&dev, "1").unwrap_err();
+            assert!(
+                matches!(err, ConfigError::RetiredKey { .. }),
+                "{dev}: {err:?}"
+            );
+            assert!(err.to_string().contains(f.key), "{dev}: {err}");
+        }
+    }
+
+    #[test]
+    fn page_eviction_and_widened_arms_keep_their_legacy_meaning() {
+        for (raw, want) in [("0", false), ("1", true), ("", true)] {
+            assert_eq!(
+                promoted_flag_env_value("page_eviction", raw),
+                Some(ConfigValue::Bool(want)),
+                "{raw:?}"
+            );
+        }
+        for (raw, want) in [("0", "off"), ("1", "auto"), ("", "auto"), ("off", "auto")] {
+            assert_eq!(
+                promoted_flag_env_value("widened_pbs_grow_only", raw),
+                Some(ConfigValue::String(want.to_owned())),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_gfx1100_package_arms_keep_their_legacy_meaning() {
+        for key in [
+            "qwen4_expert_hotset_gfx1100",
+            "qwen4_d2_mixed_cpwait",
+            "qwen4_expert_hotset_census_reserve",
+            "qwen4_s1_tier",
+        ] {
+            for (raw, want) in [
+                ("1", ConfigValue::Bool(true)),
+                ("0", ConfigValue::Bool(false)),
+                ("", ConfigValue::String("auto".to_owned())),
+                ("true", ConfigValue::String("auto".to_owned())),
+            ] {
+                assert_eq!(
+                    promoted_flag_env_value(key, raw),
+                    Some(want),
+                    "{key} {raw:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn router_w64_and_hc_fuse_promoted_arms_keep_their_legacy_meaning() {
+        for (raw, want) in [
+            ("0", "off"),
+            ("approx", "approx"),
+            ("1", "exact"),
+            ("", "exact"),
+        ] {
+            assert_eq!(
+                promoted_flag_env_value("gfx1100_router_w64", raw),
+                Some(ConfigValue::String(want.into())),
+                "{raw:?}"
+            );
+        }
+        for (raw, want) in [
+            ("0", ConfigValue::Integer(0)),
+            (" 3 ", ConfigValue::Integer(3)),
+            ("9", ConfigValue::Integer(3)),
+            ("300", ConfigValue::Null),
+            ("x", ConfigValue::Null),
+        ] {
+            assert_eq!(
+                promoted_flag_env_value("qwen4_hc_fuse", raw),
+                Some(want),
+                "{raw:?}"
+            );
         }
     }
 
@@ -7464,14 +11865,14 @@ mod tests {
     fn other_developer_keys_keep_their_free_form_spelling() {
         let mut layer = ConfigLayer::default();
         layer.set_cli("developer.experimental_mode", "on").unwrap();
-        layer.set_cli("developer.qwen4_moe_x_lds", "auto").unwrap();
+        layer.set_cli("developer.free_form_probe", "3").unwrap();
         assert_eq!(
             layer.get("developer.experimental_mode"),
             Some(&ConfigValue::String("on".into()))
         );
         assert_eq!(
-            layer.get("developer.qwen4_moe_x_lds"),
-            Some(&ConfigValue::String("auto".into()))
+            layer.get("developer.free_form_probe"),
+            Some(&ConfigValue::String("3".into()))
         );
     }
 
@@ -7481,22 +11882,6 @@ mod tests {
         for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
             assert_eq!(
                 typed_developer_bool_value(SYM_IU4_ENV, Some(raw)),
-                Some(want),
-                "{raw}"
-            );
-        }
-    }
-
-    #[test]
-    fn qwen4_mtp_head_d2_is_a_typed_bool_developer_key_with_the_d2_default_spellings() {
-        const KEY: &str = "developer.qwen4_mtp_head_d2";
-        const ENV: &str = "HIPFIRE_QWEN4_MTP_HEAD_D2";
-        assert!(is_developer_key(KEY));
-        assert!(is_typed_bool_developer_key(KEY));
-        assert_eq!(typed_developer_bool_value(ENV, None), None);
-        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
-            assert_eq!(
-                typed_developer_bool_value(ENV, Some(raw)),
                 Some(want),
                 "{raw}"
             );
@@ -7633,14 +12018,6 @@ mod tests {
         // The process snapshot of a test binary carries no knob.
         assert_eq!(memory::hfq_reader_lanes(), Ok(None));
         assert_eq!(memory::hfq_reader_chunk_mib(), Ok(None));
-    }
-
-    #[test]
-    fn ep_gather_direct_is_on_unless_exactly_zero() {
-        use memory::parse_ep_gather_direct as parse;
-        assert!(parse(None) && parse(Some("")) && parse(Some("1")) && parse(Some("off")));
-        assert!(!parse(Some("0")) && !parse(Some(" 0 ")));
-        assert!(memory::ep_gather_direct());
     }
 
     #[test]
@@ -8151,151 +12528,11 @@ mod tests {
     }
 
     #[test]
-    fn moe_iu4_wide_tiles_is_a_typed_bool_developer_key() {
-        const KEY: &str = "developer.moe_iu4_wide_tiles";
-        const ENV: &str = "HIPFIRE_MOE_IU4_WIDE_TILES";
-        assert!(is_developer_key(KEY));
-        assert!(is_typed_bool_developer_key(KEY));
-        // Independent of the symmetric IU4 route keys and of the FA PM key.
-        for other in [MOE_SYM_IU4_KEY, SYM_IU4_KEY, MOE_SHARED_PREPARED_IU4_KEY] {
-            assert_ne!(KEY, other);
-        }
-        assert_ne!(ENV, MOE_SYM_IU4_ENV);
-        assert_eq!(typed_developer_bool_value(ENV, None), None);
-        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
-            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
-            let mut layer = ConfigLayer::default();
-            layer.set_cli(KEY, raw).unwrap();
-            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
-            layer.validate().unwrap();
-        }
-        for bad in ["", "2", "on", "off", "yes", "maybe"] {
-            let mut layer = ConfigLayer::default();
-            assert!(matches!(
-                layer.set_cli(KEY, bad),
-                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
-            ));
-            assert!(layer.values.is_empty());
-        }
-        // Setting it never writes the route's own keys.
-        let mut layer = ConfigLayer::default();
-        layer.set_cli(KEY, "1").unwrap();
-        assert_eq!(layer.get(MOE_SYM_IU4_KEY), None);
-        assert_eq!(layer.get(SYM_IU4_KEY), None);
-    }
-
-    #[test]
-    fn prefill_iu4_producer_fused_is_a_typed_bool_developer_key() {
-        const KEY: &str = "developer.prefill_iu4_producer_fused";
-        const ENV: &str = "HIPFIRE_PREFILL_IU4_PRODUCER_FUSED";
-        assert!(is_developer_key(KEY));
-        assert!(is_typed_bool_developer_key(KEY));
-        // The raw typed lookup of an unset variable is None: qualification resolves the
-        // architecture default later, never a schema default.
-        assert_eq!(typed_developer_bool_value(ENV, None), None);
-        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
-            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
-            let mut layer = ConfigLayer::default();
-            layer.set_cli(KEY, raw).unwrap();
-            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
-            layer.validate().unwrap();
-        }
-        for bad in ["", "2", "on", "off", "yes", "maybe"] {
-            let mut layer = ConfigLayer::default();
-            assert!(matches!(
-                layer.set_cli(KEY, bad),
-                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
-            ));
-            assert!(layer.values.is_empty());
-        }
-    }
-
-    #[test]
     fn fa_prefill_pm_qprep_is_a_typed_bool_developer_key() {
         const KEY: &str = "developer.fa_prefill_pm_qprep";
         const ENV: &str = "HIPFIRE_FA_PREFILL_PM_QPREP";
         assert!(is_developer_key(KEY));
         assert!(is_typed_bool_developer_key(KEY));
-        assert_eq!(typed_developer_bool_value(ENV, None), None);
-        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
-            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
-            let mut layer = ConfigLayer::default();
-            layer.set_cli(KEY, raw).unwrap();
-            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
-            layer.validate().unwrap();
-        }
-        for bad in ["", "2", "on", "off", "yes", "maybe"] {
-            let mut layer = ConfigLayer::default();
-            assert!(matches!(
-                layer.set_cli(KEY, bad),
-                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
-            ));
-            assert!(layer.values.is_empty());
-        }
-    }
-
-    #[test]
-    fn moe_rotate_i4_pm_is_a_typed_bool_developer_key() {
-        const KEY: &str = "developer.moe_rotate_i4_pm";
-        const ENV: &str = "HIPFIRE_MOE_ROTATE_I4_PM";
-        assert!(is_developer_key(KEY));
-        assert!(is_typed_bool_developer_key(KEY));
-        assert_eq!(typed_developer_bool_value(ENV, None), None);
-        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
-            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
-            let mut layer = ConfigLayer::default();
-            layer.set_cli(KEY, raw).unwrap();
-            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
-            layer.validate().unwrap();
-        }
-        for bad in ["", "2", "on", "off", "yes", "maybe"] {
-            let mut layer = ConfigLayer::default();
-            assert!(matches!(
-                layer.set_cli(KEY, bad),
-                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
-            ));
-            assert!(layer.values.is_empty());
-        }
-    }
-
-    #[test]
-    fn prefill_iu4_c8_pm_is_a_typed_bool_developer_key() {
-        const KEY: &str = "developer.prefill_iu4_c8_pm";
-        const ENV: &str = "HIPFIRE_PREFILL_IU4_C8_PM";
-        assert!(is_developer_key(KEY));
-        assert!(is_typed_bool_developer_key(KEY));
-        // Unset is None: the capability table (raw inventory, no qualified row) resolves it
-        // off; the schema never supplies a default.
-        assert_eq!(typed_developer_bool_value(ENV, None), None);
-        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
-            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
-            let mut layer = ConfigLayer::default();
-            layer.set_cli(KEY, raw).unwrap();
-            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
-            layer.validate().unwrap();
-        }
-        for bad in ["", "2", "on", "off", "yes", "maybe"] {
-            let mut layer = ConfigLayer::default();
-            assert!(matches!(
-                layer.set_cli(KEY, bad),
-                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
-            ));
-            assert!(layer.values.is_empty());
-        }
-        // Independent of the F3 flag it nests under at the consumer.
-        let mut layer = ConfigLayer::default();
-        layer.set_cli(KEY, "1").unwrap();
-        assert_eq!(layer.get("developer.prefill_iu4_producer_fused"), None);
-    }
-
-    #[test]
-    fn gdn_chunk_prep_pm_is_a_typed_bool_developer_key() {
-        const KEY: &str = "developer.gdn_chunk_prep_pm";
-        const ENV: &str = "HIPFIRE_GDN_CHUNK_PREP_PM";
-        assert!(is_developer_key(KEY));
-        assert!(is_typed_bool_developer_key(KEY));
-        // Unset is None: the consumer resolves it with `PrefillRoute::GdnChunkPrepPm`, which
-        // has no qualified row, so unset is off.
         assert_eq!(typed_developer_bool_value(ENV, None), None);
         for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
             assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
@@ -8338,6 +12575,79 @@ mod tests {
                 Err(ConfigError::InvalidValue { key, .. }) if key == KEY
             ));
             assert!(layer.values.is_empty());
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_wmma_chain_is_a_typed_bool_developer_key() {
+        const KEY: &str = "developer.qwen4_moe_wmma_chain";
+        const ENV: &str = "HIPFIRE_QWEN4_MOE_WMMA_CHAIN";
+        assert!(is_developer_key(KEY));
+        assert!(is_typed_bool_developer_key(KEY));
+        // Unset is None (the dispatch policy reads it as on where qualified); `0` / `false`
+        // restores the F32 grouped-row chain.
+        assert_eq!(typed_developer_bool_value(ENV, None), None);
+        assert_eq!(developer_env_for_key(KEY).as_deref(), Some(ENV));
+        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
+            let mut layer = ConfigLayer::default();
+            layer.set_cli(KEY, raw).unwrap();
+            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
+            layer.validate().unwrap();
+        }
+        for bad in ["", "2", "on", "off", "yes", "maybe"] {
+            let mut layer = ConfigLayer::default();
+            assert!(matches!(
+                layer.set_cli(KEY, bad),
+                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
+            ));
+            assert!(layer.values.is_empty());
+        }
+    }
+
+    #[test]
+    fn qwen4_dflash2_rank_head_is_a_typed_bool_developer_key() {
+        const KEY: &str = "developer.qwen4_dflash2_rank_head";
+        const ENV: &str = "HIPFIRE_QWEN4_DFLASH2_RANK_HEAD";
+        assert!(is_developer_key(KEY));
+        assert!(is_typed_bool_developer_key(KEY));
+        // Unset is None, which the Qwen4 DFlash2 target reads as on (the ranked head, exact
+        // gfx1201); `false` opts out to the dense head.
+        assert_eq!(typed_developer_bool_value(ENV, None), None);
+        assert_eq!(developer_env_for_key(KEY).as_deref(), Some(ENV));
+        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
+            let mut layer = ConfigLayer::default();
+            layer.set_cli(KEY, raw).unwrap();
+            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
+            layer.validate().unwrap();
+        }
+        for bad in ["", "2", "on", "off", "yes", "maybe"] {
+            let mut layer = ConfigLayer::default();
+            assert!(matches!(
+                layer.set_cli(KEY, bad),
+                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
+            ));
+            assert!(layer.values.is_empty());
+        }
+    }
+
+    #[test]
+    fn inkling_window_tape_is_a_typed_env_less_auto_setting() {
+        let field = FIELDS
+            .iter()
+            .find(|field| field.key == "speculation.inkling_window_tape")
+            .expect("speculation.inkling_window_tape is in the schema");
+        assert_eq!(field.env_compat, None, "typed, no environment spelling");
+        assert!(matches!(field.default, DefaultValue::String("auto")));
+        assert!(matches!(field.rule, ValueRule::AutoBool));
+        // Configs written while the key was a plain bool stay valid.
+        for value in [
+            ConfigValue::Bool(true),
+            ConfigValue::Bool(false),
+            ConfigValue::String("auto".into()),
+        ] {
+            assert!(field.validate(&value).is_ok(), "{value:?}");
         }
     }
 
@@ -8828,6 +13138,86 @@ mod tests {
     }
 
     #[test]
+    fn inkling_copy_triple_is_declared_for_arch_24() {
+        let none = |_: &str| None;
+        // The production fallback (24/48/64) has `n_min` 48 above any verify
+        // width of 8 or less: arch 24 without an armed lane never proposes.
+        for gpu in ["gfx1201", "gfx1100", "gfx1151"] {
+            assert_eq!(
+                ngram_mod_triple_resolve_for_arch(24, gpu, false, none),
+                (24, 48, 64),
+                "{gpu}"
+            );
+            // Armed: the explicit copy triple, the same one Qwen4 resolves.
+            assert_eq!(
+                ngram_mod_triple_resolve_for_arch(24, gpu, true, none),
+                NGRAM_MOD_COPY_TRIPLE,
+                "{gpu}"
+            );
+            assert_eq!(
+                ngram_mod_triple_resolve_for_arch(24, gpu, true, none),
+                (5, 1, 63),
+                "{gpu}"
+            );
+            assert_eq!(
+                ngram_mod_triple_resolve_for_arch(16, gpu, true, none),
+                (5, 1, 63),
+                "{gpu}"
+            );
+        }
+        // A family without a copy lane never takes the copy triple.
+        assert_eq!(
+            ngram_mod_triple_resolve_for_arch(5, "gfx1201", true, none),
+            (24, 48, 64)
+        );
+        // The same per-component environment overrides apply.
+        let env = |name: &str| match name {
+            "HIPFIRE_NGRAM_MOD_N_MATCH" => Some("8".to_string()),
+            "HIPFIRE_NGRAM_MOD_N_MIN" => Some("2".to_string()),
+            "HIPFIRE_NGRAM_MOD_N_MAX" => Some("junk".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            ngram_mod_triple_resolve_for_arch(24, "gfx1201", true, env),
+            (8, 2, 63)
+        );
+        assert_eq!(
+            ngram_mod_triple_resolve_for_arch(24, "gfx1201", false, env),
+            (8, 2, 64)
+        );
+        // The copy lane is a valid proposal source at every verify width the
+        // exact window serves (2..=8 rows): n_min 1 <= caller cap 1..=7.
+        let (n_match, n_min, n_max) = NGRAM_MOD_COPY_TRIPLE;
+        assert!(n_match >= 1 && n_min == 1 && n_max >= 7);
+    }
+
+    #[test]
+    fn inkling_copy_lane_arming_follows_the_declared_gpus() {
+        // `on`/`1` arms every GPU, `off`/`0` none, `auto`/unset exactly the
+        // declared ones (and never an undeclared GPU).
+        for gpu in ["gfx1201", "gfx1100", "gfx1151", "gfx942"] {
+            let declared = INKLING2_COPY_AUTO_GPUS.contains(&gpu);
+            for (raw, expect) in [
+                (Some("on"), true),
+                (Some("1"), true),
+                (Some("off"), false),
+                (Some("0"), false),
+                (Some("auto"), declared),
+                (None, declared),
+            ] {
+                assert_eq!(
+                    mtp_ngram_copy_enabled_for_arch_value(raw, 24, gpu),
+                    expect,
+                    "{raw:?} gpu={gpu}"
+                );
+            }
+        }
+        // Qwen4's admission is unchanged by the Inkling declaration.
+        assert!(mtp_ngram_copy_enabled_for_arch_value(None, 16, "gfx1201"));
+        assert!(!mtp_ngram_copy_enabled_for_arch_value(None, 16, "gfx1100"));
+    }
+
+    #[test]
     fn dflash_lookup_key_and_resolver() {
         let field = field("speculation.dflash_lookup").expect("dflash_lookup schema field");
         assert_eq!(field.env_compat, Some("HIPFIRE_DFLASH_LOOKUP"));
@@ -8856,18 +13246,6 @@ mod tests {
         }
         // The live (unset) snapshot resolves to the auto default: on.
         assert!(dflash_lookup_enabled());
-    }
-
-    #[test]
-    fn dflash_lookup_tail_kill_switch_is_strict_zero() {
-        // Default on (lookup itself is gated by `speculation.dflash_lookup`);
-        // only an exact `0` disables the Tail windows.
-        assert!(dflash_lookup_tail_enabled_value(None));
-        assert!(dflash_lookup_tail_enabled_value(Some("1")));
-        assert!(dflash_lookup_tail_enabled_value(Some("")));
-        assert!(dflash_lookup_tail_enabled_value(Some("off")));
-        assert!(!dflash_lookup_tail_enabled_value(Some("0")));
-        assert!(dflash_lookup_tail_enabled());
     }
 
     #[test]
@@ -8935,6 +13313,8 @@ mod tests {
             assert!(is_discrete_memory_arch(arch));
         }
         assert!(is_unified_memory_arch("gfx1151"));
+        assert!(is_unified_memory_arch("gfx1033"));
+        assert!(is_discrete_memory_arch("gfx1034"));
         assert!(!is_unified_memory_arch("gfx1100"));
     }
 
@@ -10043,12 +14423,18 @@ overrides = { decide = { calibration = { choice = 1.3, score = 2, noul = 0.7 } }
     #[test]
     fn documented_config_profiles_match_the_schema() {
         let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/configs");
-        for name in ["user.toml", "developer.toml", "redline-pm4.toml"] {
-            let path = docs.join(name);
+        let mut checked = 0;
+        for entry in fs::read_dir(&docs).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+                continue;
+            }
             load_toml_layer(&path).unwrap_or_else(|error| {
                 panic!("{} is not a valid config profile: {error}", path.display())
             });
+            checked += 1;
         }
+        assert!(checked >= 4, "expected the shipped profiles under {docs:?}");
     }
 
     #[test]
@@ -11130,6 +15516,19 @@ pub mod memory {
         PathBuf::from(path)
     }
 
+    /// Extension of a DFlash draft's identity manifest (JSON naming the
+    /// draft's source files and the trunk digests it binds to): it replaces
+    /// the draft file's own extension (`inkling2-mini-dflash2.hfq` →
+    /// `inkling2-mini-dflash2.manifest.json`).
+    pub const DFLASH_MANIFEST_EXTENSION: &str = "manifest.json";
+
+    /// Path of the identity manifest of the DFlash draft `draft`, beside it:
+    /// the draft's path with its extension replaced by
+    /// [`DFLASH_MANIFEST_EXTENSION`].
+    pub fn dflash_manifest_path(draft: &Path) -> PathBuf {
+        draft.with_extension(DFLASH_MANIFEST_EXTENSION)
+    }
+
     /// Suffix of a Flash-Next expert hot set sidecar: the decode-ranked
     /// per-expert VRAM placement of a Qwen4 aggregate-MQ4 base (JSON, bound to
     /// its base by size and index sha256).
@@ -11226,6 +15625,191 @@ pub mod memory {
     /// the device.
     pub fn moe_expert_budget() -> OffloadBudget {
         parse_gpu_layer_budget(process_value("HIPFIRE_MOE_EXPERT_BUDGET").as_deref())
+    }
+
+    /// Typed mode of the dynamic routed-expert cache (`memory.moe_expert_cache`,
+    /// compat env `HIPFIRE_MOE_EXPERT_CACHE`).
+    ///
+    /// * [`MoeExpertCacheMode::Off`] (default): every routed expert follows its
+    ///   static placement; no cache is built.
+    /// * [`MoeExpertCacheMode::Auto`]: the cache is built only for a route that
+    ///   has passed its measured qualification and only when placement leaves
+    ///   experts outside VRAM. Not "spend every remaining byte".
+    /// * [`MoeExpertCacheMode::On`]: the cache is requested explicitly. When the
+    ///   placement already keeps every routed expert resident it is a no-op,
+    ///   not an error; an unqualified route refuses rather than ignoring it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub enum MoeExpertCacheMode {
+        #[default]
+        Off,
+        Auto,
+        On,
+    }
+
+    impl MoeExpertCacheMode {
+        /// The schema spelling of this mode.
+        pub fn as_str(self) -> &'static str {
+            match self {
+                MoeExpertCacheMode::Off => "off",
+                MoeExpertCacheMode::Auto => "auto",
+                MoeExpertCacheMode::On => "on",
+            }
+        }
+    }
+
+    impl std::fmt::Display for MoeExpertCacheMode {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    /// A named configuration error of the dynamic routed-expert cache keys.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum MoeExpertCacheConfigError {
+        /// `memory.moe_expert_cache` is not `off`, `auto` or `on`.
+        InvalidMode { value: String },
+        /// `memory.moe_expert_cache_tail_bytes` is not a plain byte count in
+        /// `0..=`[`MOE_EXPERT_CACHE_TAIL_BYTES_MAX`].
+        InvalidTailBytes { value: String },
+        /// A tail cap was configured while the cache is off. A cap with nothing
+        /// to cap is a contradictory request, refused rather than ignored.
+        TailBytesWithCacheOff { tail_bytes: u64 },
+    }
+
+    impl std::fmt::Display for MoeExpertCacheConfigError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::InvalidMode { value } => write!(
+                    f,
+                    "memory.moe_expert_cache = {value:?} is not one of off|auto|on"
+                ),
+                Self::InvalidTailBytes { value } => write!(
+                    f,
+                    "memory.moe_expert_cache_tail_bytes = {value:?} is not a plain byte count \
+                     (an integer in 0..={}; no unit suffix)",
+                    super::MOE_EXPERT_CACHE_TAIL_BYTES_MAX
+                ),
+                Self::TailBytesWithCacheOff { tail_bytes } => write!(
+                    f,
+                    "memory.moe_expert_cache_tail_bytes = {tail_bytes} conflicts with \
+                     memory.moe_expert_cache = off: set memory.moe_expert_cache to auto or on, \
+                     or unset the tail cap"
+                ),
+            }
+        }
+    }
+
+    impl std::error::Error for MoeExpertCacheConfigError {}
+
+    /// The resolved dynamic-expert-cache request, beside (never replacing) the
+    /// layer-count/`auto`/`full` [`OffloadBudget`] of `memory.moe_expert_budget`.
+    ///
+    /// Precedence: the budget keeps its spelling and units. An explicit
+    /// [`OffloadBudget::Layers`] is a hard pin and stays one; the cache may use
+    /// only what the admitted expert allocation leaves after those pins.
+    /// `tail_bytes_cap`, when present, is an upper bound in **bytes** on the
+    /// reusable tail carved from that allocation (`Some(0)` = static-only);
+    /// absent leaves the size to the planner. It is never derived from, or
+    /// converted into, the budget.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MoeExpertCachePolicy {
+        pub mode: MoeExpertCacheMode,
+        pub tail_bytes_cap: Option<u64>,
+        pub budget: OffloadBudget,
+    }
+
+    impl MoeExpertCachePolicy {
+        /// Whether the cache was requested at all (`auto` or `on`).
+        pub fn enabled(&self) -> bool {
+            self.mode != MoeExpertCacheMode::Off
+        }
+
+        /// The cache was requested but the generic expert budget is
+        /// [`OffloadBudget::Full`] (every routed expert on the device), so the
+        /// generic placement route has nothing to cache. A no-op, not an error.
+        /// Routes that place experts through their own resolver (Qwen4's hot-set
+        /// residency) report their own all-resident fact to admission.
+        pub fn is_noop_on_generic_budget(&self) -> bool {
+            self.enabled() && self.budget == OffloadBudget::Full
+        }
+    }
+
+    /// Pure parser behind `memory.moe_expert_cache`: unset/empty is
+    /// [`MoeExpertCacheMode::Off`]; anything but `off|auto|on` is named.
+    pub fn parse_moe_expert_cache_mode(
+        raw: Option<&str>,
+    ) -> Result<MoeExpertCacheMode, MoeExpertCacheConfigError> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("off") => Ok(MoeExpertCacheMode::Off),
+            Some("auto") => Ok(MoeExpertCacheMode::Auto),
+            Some("on") => Ok(MoeExpertCacheMode::On),
+            Some(other) => Err(MoeExpertCacheConfigError::InvalidMode {
+                value: other.to_owned(),
+            }),
+        }
+    }
+
+    /// Pure parser behind `memory.moe_expert_cache_tail_bytes`: unset, empty or
+    /// `null` is `None`; otherwise a plain unsigned decimal byte count no
+    /// larger than [`MOE_EXPERT_CACHE_TAIL_BYTES_MAX`] (no unit suffixes, the
+    /// same convention as `memory.session_cache_disk_bytes`).
+    pub fn parse_moe_expert_cache_tail_bytes(
+        raw: Option<&str>,
+    ) -> Result<Option<u64>, MoeExpertCacheConfigError> {
+        let Some(text) = raw.map(str::trim) else {
+            return Ok(None);
+        };
+        if text.is_empty() || text.eq_ignore_ascii_case("null") {
+            return Ok(None);
+        }
+        let invalid = || MoeExpertCacheConfigError::InvalidTailBytes {
+            value: text.to_owned(),
+        };
+        if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let bytes: u64 = text.parse().map_err(|_| invalid())?;
+        if bytes > super::MOE_EXPERT_CACHE_TAIL_BYTES_MAX as u64 {
+            return Err(invalid());
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Resolve the raw cache keys against the expert budget. Pure; the process
+    /// reader is [`moe_expert_cache_policy`].
+    ///
+    /// Conflicts: a tail cap with the cache off is
+    /// [`MoeExpertCacheConfigError::TailBytesWithCacheOff`]. Cache `on`/`auto`
+    /// with [`OffloadBudget::Full`] is valid (a no-op, see
+    /// [`MoeExpertCachePolicy::is_noop_on_generic_budget`]).
+    pub fn resolve_moe_expert_cache(
+        mode: Option<&str>,
+        tail_bytes: Option<&str>,
+        budget: OffloadBudget,
+    ) -> Result<MoeExpertCachePolicy, MoeExpertCacheConfigError> {
+        let mode = parse_moe_expert_cache_mode(mode)?;
+        let tail_bytes_cap = parse_moe_expert_cache_tail_bytes(tail_bytes)?;
+        if mode == MoeExpertCacheMode::Off {
+            if let Some(tail_bytes) = tail_bytes_cap {
+                return Err(MoeExpertCacheConfigError::TailBytesWithCacheOff { tail_bytes });
+            }
+        }
+        Ok(MoeExpertCachePolicy {
+            mode,
+            tail_bytes_cap,
+            budget,
+        })
+    }
+
+    /// The configured dynamic-expert-cache request from the process snapshot
+    /// (`memory.moe_expert_cache`, `memory.moe_expert_cache_tail_bytes`)
+    /// resolved against [`moe_expert_budget`].
+    pub fn moe_expert_cache_policy() -> Result<MoeExpertCachePolicy, MoeExpertCacheConfigError> {
+        resolve_moe_expert_cache(
+            process_value("HIPFIRE_MOE_EXPERT_CACHE").as_deref(),
+            process_value("HIPFIRE_MOE_EXPERT_CACHE_TAIL_BYTES").as_deref(),
+            moe_expert_budget(),
+        )
     }
 
     /// The configured placement budgets. Unset is [`OffloadBudget::Full`] on
@@ -11423,15 +16007,6 @@ pub mod memory {
         super::developer_typed_bool("HIPFIRE_QWEN4_D2_DEFAULT")
     }
 
-    /// `developer.qwen4_mtp_head_d2` (env `HIPFIRE_QWEN4_MTP_HEAD_D2`), a typed
-    /// boolean read once per load by the native MTP head attach: `Some(false)`
-    /// never arms the head's rows=1 D2 CPU split executor (the kill); `Some(true)`
-    /// and `None` (unset) arm it whenever the trunk's D2 split is armed on the
-    /// same load (non-EP), otherwise the head keeps the GPU route.
-    pub fn qwen4_mtp_head_d2() -> Option<bool> {
-        super::developer_typed_bool("HIPFIRE_QWEN4_MTP_HEAD_D2")
-    }
-
     /// `developer.qwen4_mtp_head_resident` (env `HIPFIRE_QWEN4_MTP_HEAD_RESIDENT`),
     /// a typed boolean read once per single-card load (default off, unset ==
     /// `0`): `Some(true)` asks the loader to keep the native MTP head's routed
@@ -11439,7 +16014,7 @@ pub mod memory {
     /// instead of pinned host RAM, charging their bytes against the expert hot
     /// set's budget; a load that cannot afford them refuses the request with
     /// one log line and keeps the host-mapped head. A resident head never runs
-    /// the head's rows=1 D2 CPU split (`qwen4_mtp_head_d2`): there is no host
+    /// the head's rows=1 D2 CPU split: there is no host
     /// copy to read.
     pub fn qwen4_mtp_head_resident() -> Option<bool> {
         super::developer_typed_bool("HIPFIRE_QWEN4_MTP_HEAD_RESIDENT")
@@ -11560,21 +16135,6 @@ pub mod memory {
         super::developer_typed_bool("HIPFIRE_QWEN4_SP_TOUCHED")
     }
 
-    /// Developer kill switch `HIPFIRE_QWEN4_DIRECT_LOAD` for the discrete-GPU
-    /// Qwen4 direct weight reader (parallel `O_DIRECT`/buffered file reads
-    /// straight into pinned or staged device memory). Default on; exactly `0`
-    /// restores the unchanged mmap + single-thread copy path. Unified-memory
-    /// devices never take the direct reader regardless of this value.
-    pub fn qwen4_direct_load() -> bool {
-        parse_qwen4_direct_load(process_value("HIPFIRE_QWEN4_DIRECT_LOAD").as_deref())
-    }
-
-    /// Pure truth table behind [`qwen4_direct_load`]: only a trimmed `0` is
-    /// off; unset, empty and every other spelling keep the default (on).
-    pub fn parse_qwen4_direct_load(raw: Option<&str>) -> bool {
-        raw.map(str::trim) != Some("0")
-    }
-
     /// Env name of the HFQ weight reader's lane count ([`hfq_reader_lanes`]).
     pub const HFQ_READER_LANES_ENV: &str = "HIPFIRE_HFQ_READER_LANES";
     /// Env name of the HFQ weight reader's read size ([`hfq_reader_chunk_mib`]).
@@ -11639,31 +16199,6 @@ pub mod memory {
     /// reader read. Unset keeps the built-in default.
     pub fn hfq_reader_chunk_mib() -> std::result::Result<Option<usize>, String> {
         parse_hfq_reader_chunk_mib(process_value(HFQ_READER_CHUNK_MIB_ENV).as_deref())
-    }
-
-    /// Developer kill switch `HIPFIRE_EP_GATHER_DIRECT` for the expert-parallel unit-arena
-    /// gather (`qwen4_unit_arena_payload`): default on, the owned experts' shipped spans are
-    /// read with the parallel `O_DIRECT` reader and repacked on every core. Exactly `0` keeps
-    /// the serial walk over the mapped stacks (mmap page faults + single-thread repack).
-    pub fn ep_gather_direct() -> bool {
-        parse_ep_gather_direct(process_value("HIPFIRE_EP_GATHER_DIRECT").as_deref())
-    }
-
-    /// Pure truth table behind [`ep_gather_direct`]: only a trimmed `0` is off.
-    pub fn parse_ep_gather_direct(raw: Option<&str>) -> bool {
-        raw.map(str::trim) != Some("0")
-    }
-
-    /// Developer kill switch `HIPFIRE_EP_SHARE_HOST` for sharing one pinned host copy of a
-    /// replicated host-mapped weight (the EP embedding table) between the ranks of one
-    /// process. Default on; exactly `0` pins one private copy per rank as before.
-    pub fn ep_share_host() -> bool {
-        parse_ep_share_host(process_value("HIPFIRE_EP_SHARE_HOST").as_deref())
-    }
-
-    /// Pure truth table behind [`ep_share_host`]: only a trimmed `0` is off.
-    pub fn parse_ep_share_host(raw: Option<&str>) -> bool {
-        raw.map(str::trim) != Some("0")
     }
 
     /// Environment variable of the hot-unit loan's sidecar: [`ep_hot_units`].
@@ -11938,39 +16473,6 @@ pub mod memory {
         }
     }
 
-    /// The Qwen4 gfx1100 (7900 XTX) single-card tier package, default ON on exact `gfx1100`
-    /// and inert everywhere else: the default sibling expert hot set sidecar
-    /// (`HIPFIRE_QWEN4_EXPERT_HOTSET`), S1 slow-link prefill over its tier plan
-    /// (`HIPFIRE_QWEN4_S1_TIER`), the census hot-set reserve
-    /// (`HIPFIRE_QWEN4_EXPERT_HOTSET_CENSUS_RESERVE`), event input readiness for tier D2 splits
-    /// (`HIPFIRE_QWEN4_D2_READY`) and the mixed-layer CP-wait join
-    /// (`HIPFIRE_QWEN4_D2_MIXED_CPWAIT`). The one switch is
-    /// `HIPFIRE_QWEN4_EXPERT_HOTSET_GFX1100` (`developer.qwen4_expert_hotset_gfx1100`): `0`
-    /// turns the whole package off (every member returns to its previous default: no default
-    /// sidecar on gfx1100, S1 declines a hot set, the incumbent reserve, sync readiness, the copy
-    /// transport on mixed layers); any other value, including unset, leaves it on. Each member
-    /// keeps its own variable, which always wins over the package for that member (`=1` / `=0`).
-    pub const QWEN4_GFX1100_TIER_PACKAGE_ENV: &str = "HIPFIRE_QWEN4_EXPERT_HOTSET_GFX1100";
-
-    /// Pure body of [`qwen4_gfx1100_tier_package`]: `arch` is exact `gfx1100` and the switch
-    /// (`package_switch`, the process value; `None` unset) is not `0`.
-    pub fn gfx1100_tier_package_for(arch: &str, package_switch: Option<bool>) -> bool {
-        arch == "gfx1100" && package_switch.unwrap_or(true)
-    }
-
-    /// Whether the gfx1100 tier package defaults apply to a load on `arch` (see
-    /// [`QWEN4_GFX1100_TIER_PACKAGE_ENV`]). Read from the process snapshot.
-    pub fn qwen4_gfx1100_tier_package(arch: &str) -> bool {
-        gfx1100_tier_package_for(
-            arch,
-            match process_value(QWEN4_GFX1100_TIER_PACKAGE_ENV).as_deref() {
-                Some("1") => Some(true),
-                Some("0") => Some(false),
-                _ => None,
-            },
-        )
-    }
-
     /// Pure body of [`qwen4_d2_ready_for`]: an explicit value (`sync` / `event`) always wins; unset
     /// is `Event` for a tier split on a load where the gfx1100 tier package applies
     /// (`package`), `Sync` for every other split and arch. An invalid spelling is an error.
@@ -11986,14 +16488,15 @@ pub mod memory {
     }
 
     /// [`qwen4_d2_ready`] with the per-arch default: event readiness for the D2 tier split
-    /// (`tier_split`: the layer's cold experts live in a hot-set tier owner) of a gfx1100
-    /// tier-package load. `HIPFIRE_QWEN4_D2_READY=sync` is the kill value for it.
+    /// (`tier_split`: the layer's cold experts live in a hot-set tier owner) of a load on the
+    /// Qwen4 gfx1100 tier package (`package`: `memory.qwen4_expert_hotset_gfx1100` resolved for
+    /// this arch). `HIPFIRE_QWEN4_D2_READY=sync` is the kill value for it.
     pub fn qwen4_d2_ready_for(
-        arch: &str,
+        package: bool,
         tier_split: bool,
     ) -> std::result::Result<D2Ready, String> {
         resolve_d2_ready(
-            qwen4_gfx1100_tier_package(arch),
+            package,
             tier_split,
             process_value("HIPFIRE_QWEN4_D2_READY").as_deref(),
         )
@@ -12134,24 +16637,6 @@ pub mod memory {
         parse_d2_pcie_share(process_value("HIPFIRE_QWEN4_D2_PCIE_SHARE").as_deref())
     }
 
-    /// `developer.qwen4_d2_mixed_cpwait` (env `HIPFIRE_QWEN4_D2_MIXED_CPWAIT`), a
-    /// boolean read once per load (default ON on exact gfx1100 as part of the tier package,
-    /// [`QWEN4_GFX1100_TIER_PACKAGE_ENV`]; off on every other arch; `=0` is the kill, `=1` forces
-    /// it anywhere the load requests `mapped` + `cpwait`): a MIXED hot/cold D2 tier layer
-    /// takes the mapped staging + CP-wait join instead of the copy transport +
-    /// host join, whenever the load requests `mapped` and `cpwait` (the gfx1100
-    /// default, or an explicit `HIPFIRE_QWEN4_D2_RETURN=mapped
-    /// HIPFIRE_QWEN4_D2_JOIN=cpwait`). The CPU arm computes the same bytes and the
-    /// canonical combine reads the same device rows; only the cold-row install
-    /// and the combine's enqueue move behind a command-processor wait. Off keeps
-    /// every layer's transport exactly as before.
-    pub fn qwen4_d2_mixed_cpwait(arch: &str) -> bool {
-        super::developer_bool(
-            "HIPFIRE_QWEN4_D2_MIXED_CPWAIT",
-            qwen4_gfx1100_tier_package(arch),
-        )
-    }
-
     /// Pure body of [`qwen4_d2_pcie_contention`]: unset is `1.0` (no
     /// contention); otherwise a plain decimal in `[1, 8]` (digits and one dot,
     /// no sign or exponent). Anything else, including the empty string, is an
@@ -12284,51 +16769,6 @@ pub mod memory {
             }
             for mode in [D2Ready::Sync, D2Ready::Event] {
                 assert_eq!(parse_d2_ready(Some(mode.as_str())), Ok(mode));
-            }
-        }
-
-        #[test]
-        fn gfx1100_tier_package_is_on_for_exact_gfx1100_only_and_one_switch_turns_it_off() {
-            // (arch, switch, package)
-            for (arch, switch, want) in [
-                ("gfx1100", None, true),
-                ("gfx1100", Some(true), true),
-                ("gfx1100", Some(false), false),
-                ("gfx1101", None, false),
-                ("gfx1102", None, false),
-                ("gfx1151", None, false),
-                ("gfx1201", None, false),
-                ("gfx1201", Some(true), false),
-                ("gfx942", None, false),
-                ("", None, false),
-            ] {
-                assert_eq!(
-                    gfx1100_tier_package_for(arch, switch),
-                    want,
-                    "{arch} {switch:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn gfx1100_tier_package_members_default_on_for_gfx1100_and_off_elsewhere() {
-            // The process snapshot of a unit test carries none of the package variables, so
-            // these are the shipped defaults.
-            for arch in ["gfx1100"] {
-                assert!(qwen4_gfx1100_tier_package(arch));
-                assert!(qwen4_d2_mixed_cpwait(arch), "{arch}");
-                assert_eq!(qwen4_d2_ready_for(arch, true), Ok(D2Ready::Event));
-                assert_eq!(qwen4_d2_ready_for(arch, false), Ok(D2Ready::Sync));
-            }
-            // gfx1201, gfx1151 and everything else: byte-unchanged defaults.
-            for arch in [
-                "gfx1201", "gfx1200", "gfx1151", "gfx1101", "gfx942", "gfx90a", "",
-            ] {
-                assert!(!qwen4_gfx1100_tier_package(arch), "{arch}");
-                assert!(!qwen4_d2_mixed_cpwait(arch), "{arch}");
-                for tier in [true, false] {
-                    assert_eq!(qwen4_d2_ready_for(arch, tier), Ok(D2Ready::Sync), "{arch}");
-                }
             }
         }
 
@@ -12528,17 +16968,6 @@ pub mod memory {
             assert_eq!(OffloadExec::Pcie.to_string(), "pcie");
             assert_eq!(OffloadExec::Cpu.to_string(), "cpu");
             assert_eq!(OffloadExec::Passback.to_string(), "passback");
-        }
-
-        #[test]
-        fn qwen4_direct_load_is_default_on_and_only_zero_is_off() {
-            assert!(parse_qwen4_direct_load(None));
-            assert!(parse_qwen4_direct_load(Some("")));
-            assert!(parse_qwen4_direct_load(Some("1")));
-            assert!(parse_qwen4_direct_load(Some(" 1 ")));
-            assert!(parse_qwen4_direct_load(Some("true")));
-            assert!(!parse_qwen4_direct_load(Some("0")));
-            assert!(!parse_qwen4_direct_load(Some(" 0 ")));
         }
 
         #[test]
@@ -12992,6 +17421,229 @@ pub mod memory {
             assert_eq!(OffloadBudget::Full.to_string(), "full");
             assert_eq!(OffloadBudget::Auto.to_string(), "auto");
             assert_eq!(OffloadBudget::Layers(5).to_string(), "5");
+        }
+
+        #[test]
+        fn moe_expert_cache_keys_are_typed_and_default_off() {
+            let mode = crate::field("memory.moe_expert_cache").expect("mode key");
+            assert_eq!(
+                mode.default.to_value(),
+                crate::ConfigValue::String("off".into())
+            );
+            assert_eq!(mode.env_compat, Some("HIPFIRE_MOE_EXPERT_CACHE"));
+            let tail = crate::field("memory.moe_expert_cache_tail_bytes").expect("tail key");
+            assert_eq!(tail.default.to_value(), crate::ConfigValue::Null);
+            assert_eq!(tail.env_compat, Some("HIPFIRE_MOE_EXPERT_CACHE_TAIL_BYTES"));
+            for spelling in ["off", "auto", "on"] {
+                let parsed = mode.parse_cli(spelling).unwrap();
+                mode.validate(&parsed).unwrap();
+            }
+            for spelling in ["true", "ON", "yes", "", "dynamic"] {
+                assert!(mode.parse_cli(spelling).is_err(), "{spelling:?}");
+            }
+            for spelling in ["null", "0", "1", "4294967296", "70368744177664"] {
+                let parsed = tail.parse_cli(spelling).unwrap();
+                tail.validate(&parsed).unwrap();
+            }
+            // Bytes only: no unit suffix, no negative, nothing above the schema cap.
+            for spelling in ["-1", "1GiB", "1.5", "auto", "70368744177665"] {
+                assert!(tail.parse_cli(spelling).is_err(), "{spelling:?}");
+            }
+            // The existing layer-count key keeps its spelling and units.
+            let budget = crate::field("memory.moe_expert_budget").unwrap();
+            assert!(matches!(
+                budget.rule,
+                crate::ValueRule::NullableIntegerOrAuto {
+                    min: -1,
+                    max: 65536
+                }
+            ));
+        }
+
+        #[test]
+        fn removed_qwen4_expert_cache_developer_keys_are_gone() {
+            // The typed keys replace the two removed Qwen4 developer cache keys (spelled in
+            // pieces so the removed names never appear in the tree): neither is a schema key,
+            // the on/off one is no longer a typed-boolean developer key, and the non-developer
+            // spellings are unknown keys.
+            let stem = format!("qwen4_expert_{}", "cache");
+            let removed = [
+                format!("developer.{stem}"),
+                format!("developer.{stem}_tail_{}", "percent"),
+            ];
+            for key in &removed {
+                assert!(crate::field(key).is_none(), "{key}");
+                assert!(!crate::is_typed_bool_developer_key(key), "{key}");
+            }
+            for key in [
+                format!("memory.{stem}"),
+                format!("memory.{stem}_tail_{}", "percent"),
+                stem.clone(),
+                format!("moe_expert_cache_tail_{}", "percent"),
+            ] {
+                let mut layer = crate::ConfigLayer::default();
+                assert!(
+                    matches!(
+                        layer.set(&key, crate::ConfigValue::String("on".into())),
+                        Err(crate::ConfigError::UnknownKey(_))
+                    ),
+                    "{key}"
+                );
+            }
+            // The typed replacements are real schema keys.
+            assert!(crate::field("memory.moe_expert_cache").is_some());
+            assert!(crate::field("memory.moe_expert_cache_tail_bytes").is_some());
+        }
+
+        #[test]
+        fn moe_expert_cache_mode_parses_strictly() {
+            assert_eq!(
+                parse_moe_expert_cache_mode(None),
+                Ok(MoeExpertCacheMode::Off)
+            );
+            assert_eq!(
+                parse_moe_expert_cache_mode(Some("")),
+                Ok(MoeExpertCacheMode::Off)
+            );
+            assert_eq!(
+                parse_moe_expert_cache_mode(Some(" auto ")),
+                Ok(MoeExpertCacheMode::Auto)
+            );
+            assert_eq!(
+                parse_moe_expert_cache_mode(Some("on")),
+                Ok(MoeExpertCacheMode::On)
+            );
+            assert_eq!(
+                parse_moe_expert_cache_mode(Some("true")),
+                Err(MoeExpertCacheConfigError::InvalidMode {
+                    value: "true".into()
+                })
+            );
+            assert_eq!(MoeExpertCacheMode::default(), MoeExpertCacheMode::Off);
+            assert_eq!(MoeExpertCacheMode::Auto.to_string(), "auto");
+        }
+
+        #[test]
+        fn moe_expert_cache_tail_bytes_are_plain_bytes() {
+            assert_eq!(parse_moe_expert_cache_tail_bytes(None), Ok(None));
+            assert_eq!(parse_moe_expert_cache_tail_bytes(Some("")), Ok(None));
+            assert_eq!(parse_moe_expert_cache_tail_bytes(Some("null")), Ok(None));
+            assert_eq!(parse_moe_expert_cache_tail_bytes(Some("0")), Ok(Some(0)));
+            assert_eq!(
+                parse_moe_expert_cache_tail_bytes(Some(" 4294967296 ")),
+                Ok(Some(4 << 30))
+            );
+            assert_eq!(
+                parse_moe_expert_cache_tail_bytes(Some("70368744177664")),
+                Ok(Some(70_368_744_177_664))
+            );
+            for bad in ["-1", "1GiB", "1.5", "auto", "0x10", "70368744177665"] {
+                assert_eq!(
+                    parse_moe_expert_cache_tail_bytes(Some(bad)),
+                    Err(MoeExpertCacheConfigError::InvalidTailBytes { value: bad.into() }),
+                    "{bad:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn moe_expert_cache_resolution_precedence_and_conflicts() {
+            use OffloadBudget::{Auto, Full, Layers};
+            // Default is off, whatever the budget, and never touches the budget.
+            for budget in [Full, Auto, Layers(7)] {
+                let policy = resolve_moe_expert_cache(None, None, budget).unwrap();
+                assert_eq!(policy.mode, MoeExpertCacheMode::Off);
+                assert_eq!(policy.tail_bytes_cap, None);
+                assert_eq!(policy.budget, budget);
+                assert!(!policy.enabled());
+                assert!(!policy.is_noop_on_generic_budget());
+            }
+            // A tail cap with the cache off is the named conflict, even a zero cap.
+            for tail in ["0", "1048576"] {
+                for mode in [None, Some("off")] {
+                    assert!(matches!(
+                        resolve_moe_expert_cache(mode, Some(tail), Auto),
+                        Err(MoeExpertCacheConfigError::TailBytesWithCacheOff { .. })
+                    ));
+                }
+            }
+            // Cache on with every expert resident (Full) is not an error: it is a no-op.
+            let noop = resolve_moe_expert_cache(Some("on"), None, Full).unwrap();
+            assert!(noop.enabled() && noop.is_noop_on_generic_budget());
+            let capped = resolve_moe_expert_cache(Some("on"), Some("0"), Full).unwrap();
+            assert_eq!(capped.tail_bytes_cap, Some(0));
+            assert!(capped.is_noop_on_generic_budget());
+            // Explicit layer pins stay pins; the cap is carried alongside, unconverted.
+            let pinned =
+                resolve_moe_expert_cache(Some("auto"), Some("2147483648"), Layers(12)).unwrap();
+            assert_eq!(pinned.budget, Layers(12));
+            assert_eq!(pinned.tail_bytes_cap, Some(2 << 30));
+            assert!(pinned.enabled() && !pinned.is_noop_on_generic_budget());
+            // Parse failures are named, mode first.
+            assert!(matches!(
+                resolve_moe_expert_cache(Some("maybe"), Some("x"), Full),
+                Err(MoeExpertCacheConfigError::InvalidMode { .. })
+            ));
+            assert!(matches!(
+                resolve_moe_expert_cache(Some("on"), Some("x"), Full),
+                Err(MoeExpertCacheConfigError::InvalidTailBytes { .. })
+            ));
+            // The messages name the keys.
+            let message = resolve_moe_expert_cache(Some("off"), Some("5"), Auto)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("memory.moe_expert_cache_tail_bytes"),
+                "{message}"
+            );
+            assert!(
+                message.contains("memory.moe_expert_cache = off"),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn moe_expert_cache_process_snapshot_defaults_to_off() {
+            let defaults =
+                crate::ProcessConfig::from_resolved(&crate::resolve([]).unwrap()).unwrap();
+            assert_eq!(
+                parse_moe_expert_cache_mode(
+                    defaults.legacy_value("HIPFIRE_MOE_EXPERT_CACHE").as_deref()
+                ),
+                Ok(MoeExpertCacheMode::Off)
+            );
+            for (spelling, expected) in [
+                ("auto", MoeExpertCacheMode::Auto),
+                ("on", MoeExpertCacheMode::On),
+            ] {
+                let mut layer = crate::ConfigLayer::default();
+                layer.set_cli("memory.moe_expert_cache", spelling).unwrap();
+                layer
+                    .set_cli("memory.moe_expert_cache_tail_bytes", "1048576")
+                    .unwrap();
+                let resolved = crate::resolve([crate::NamedLayer {
+                    source: crate::ConfigSource::OneShot {
+                        argument: format!("memory.moe_expert_cache={spelling}"),
+                    },
+                    layer,
+                }])
+                .unwrap();
+                let process = crate::ProcessConfig::from_resolved(&resolved).unwrap();
+                assert_eq!(
+                    parse_moe_expert_cache_mode(
+                        process.legacy_value("HIPFIRE_MOE_EXPERT_CACHE").as_deref()
+                    ),
+                    Ok(expected)
+                );
+                assert_eq!(
+                    parse_moe_expert_cache_tail_bytes(
+                        process
+                            .legacy_value("HIPFIRE_MOE_EXPERT_CACHE_TAIL_BYTES")
+                            .as_deref()
+                    ),
+                    Ok(Some(1_048_576))
+                );
+            }
         }
 
         #[test]

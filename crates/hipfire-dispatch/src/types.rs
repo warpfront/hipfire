@@ -386,6 +386,9 @@ pub enum KernelKey {
     GemmF16,
     GemmF16Tiled,
     GemmF16WmmaMb8,
+    // gfx12 MB8 with one wave per 16x16 tile (`Gpu::gemm_f16_wmma_cols_gfx12`):
+    // bitwise MB8 at ceil(n / 16) times its waves (prefill row blocks).
+    GemmF16WmmaColsGfx12,
     GemmF32Batched,
     // BF16 x BF16 -> F32 via CDNA3 `v_mfma_f32_16x16x16bf16_1k`
     // (kernels/src/gemm_bf16_mfma.gfx942.hip). gfx942-only: the wrapper
@@ -394,6 +397,11 @@ pub enum KernelKey {
     // model to F32 would land on `GemmF32Batched`, a warp-per-output-element
     // dot product with no data reuse, at a fraction of MFMA throughput.
     GemmBf16Mfma,
+    // BF16 weight x F32 activation -> F32 (`Gpu::gemm_bf16_xf32_batched`,
+    // kernels/src/gemm_bf16_xf32_batched.hip): exact BF16 widening, the
+    // `gemm_f32_batched` per-output arithmetic, every arch. The Inkling-2
+    // DSpark draft's projections (raw BF16 sidecar weights, F32 activations).
+    GemmBf16XF32Batched,
     GemmQ8_0ResidualWmma,
     GemmQ8_0ResidualWmmaGfx12,
     GemmHfq4G256Dp4a,
@@ -1030,6 +1038,9 @@ impl KernelKey {
             // implementation (only the typed Qwen4 HC route reads it, gated by
             // `qwen4_hc8_enabled()` = exact gfx1201). Same stance as qt=55/56.
             HC8E4M3Row => ArchPredicate::Always,
+            // Q8G256 (Qwen4 gfx1201 HC decode copy): no generic family implementation (only the
+            // typed Qwen4 HC read and its few-row verify read it). Same stance as qt=57.
+            Q8G256 => ArchPredicate::Always,
             // MQ-I4 (qt=131..=136): typed-qwen4-only, no generic kernel; same
             // explicit stance as qt=53.
             MQ3I4G128R256 | MQ3I4G128R128 | MQ2I4G128R256 | MQ2I4G128R128 | E8PI4G128R256
