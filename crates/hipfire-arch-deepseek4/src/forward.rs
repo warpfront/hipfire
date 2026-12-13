@@ -1022,13 +1022,27 @@ fn admit_compressor_growth(
     Ok(())
 }
 
-// Dense caches can move within one score bucket. VMM maps more pages at the same base.
-fn compressor_may_move(
-    plan: crate::deepseek4::CompressorCapacityPlan,
+fn grow_compressor_cache(
+    plan: &mut crate::deepseek4::CompressorCapacityPlan,
     required_tokens: usize,
     uses_vmm: bool,
-) -> bool {
-    required_tokens > plan.prepared_tokens() && !uses_vmm
+    parked: Option<&mut BatchBodies>,
+    detached: Option<&mut BatchBodies>,
+    grow_layers: impl FnOnce(usize, usize) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let mut next = *plan;
+    let bucket_grew = next.activate_for_tokens(required_tokens)?;
+    let target = next.prepared_target_for_tokens(required_tokens)?;
+    // Dense caches can move within one score bucket, even if a later layer fails.
+    if !uses_vmm {
+        for tapes in [parked, detached].into_iter().flatten() {
+            tapes.clear();
+        }
+    }
+    let layout_grew = grow_layers(next.active_rows(), target)?;
+    next.mark_prepared(target);
+    *plan = next;
+    Ok(bucket_grew || layout_grew)
 }
 
 /// Ensure every compressed cache covers a complete request before prefill or
@@ -1053,70 +1067,65 @@ fn ensure_compressor_capacity_with_tapes(
         return Ok(false);
     }
     admit_compressor_growth(cfg, state, gpu, None, required_tokens)?;
-    let mut next_plan = state.compressor_capacity;
-    let bucket_grew = next_plan.activate_for_tokens(required_tokens)?;
-    let active_rows = next_plan.active_rows();
-    let prepared_target = next_plan.prepared_target_for_tokens(required_tokens)?;
-    let mut layout_grew = bucket_grew;
+    let max_tokens = state.compressor_capacity.max_tokens();
     let access_devices =
         &state.compressor_cache_access_devices[..state.compressor_cache_access_count];
     let placement = state.compressor_cache_placement;
     let backend = state.compressor_cache_backend;
-    // Drop tapes before the first replacement, even if a later layer fails.
-    BatchBodies::before_cache_growth(
+    let layout_grew = grow_compressor_cache(
+        &mut state.compressor_capacity,
+        required_tokens,
+        compressor_cache_uses_vmm(gpu, backend),
         state
             .dspark_verify_pbs
             .as_mut()
             .map(|pbs| &mut pbs.dspark_verify_pm4),
         detached,
-        compressor_may_move(
-            state.compressor_capacity,
-            required_tokens,
-            compressor_cache_uses_vmm(gpu, backend),
-        ),
-    );
-
-    for (layer_idx, layer) in state._indexer.iter_mut().enumerate() {
-        let ratio = layer.compress_ratio as usize;
-        if ratio == 0 {
-            continue;
-        }
-        let logical_rows = next_plan.max_tokens().div_ceil(ratio);
-        let required_layer_rows = prepared_target.div_ceil(ratio).max(1);
-        let local_logical_rows = placement.local_rows(logical_rows);
-        let local_required_rows = placement.local_rows(required_layer_rows).max(1);
-        layout_grew |= ensure_cache_tensor_rows(
-            gpu,
-            &mut layer.main_kv_cache,
-            local_logical_rows,
-            local_required_rows,
-            cfg.head_dim,
-            state.compressor_cache_dtype,
-            access_devices,
-            backend,
-            &format!("main_kv_cache l{layer_idx}"),
-        )?;
-        if ratio == 4 {
-            layout_grew |= ensure_cache_tensor_rows(
-                gpu,
-                &mut layer.indexer_kv_cache,
-                local_logical_rows,
-                local_required_rows,
-                cfg.index_head_dim,
-                state.compressor_cache_dtype,
-                access_devices,
-                backend,
-                &format!("indexer_kv_cache l{layer_idx}"),
-            )?;
-            layout_grew |= ensure_indexer_scratch_rows(gpu, layer, active_rows, layer_idx)?;
-        }
-    }
-
-    next_plan.mark_prepared(prepared_target);
-    state.compressor_capacity = next_plan;
+        |active_rows, prepared_target| {
+            let mut layout_grew = false;
+            for (layer_idx, layer) in state._indexer.iter_mut().enumerate() {
+                let ratio = layer.compress_ratio as usize;
+                if ratio == 0 {
+                    continue;
+                }
+                let logical_rows = max_tokens.div_ceil(ratio);
+                let required_layer_rows = prepared_target.div_ceil(ratio).max(1);
+                let local_logical_rows = placement.local_rows(logical_rows);
+                let local_required_rows = placement.local_rows(required_layer_rows).max(1);
+                layout_grew |= ensure_cache_tensor_rows(
+                    gpu,
+                    &mut layer.main_kv_cache,
+                    local_logical_rows,
+                    local_required_rows,
+                    cfg.head_dim,
+                    state.compressor_cache_dtype,
+                    access_devices,
+                    backend,
+                    &format!("main_kv_cache l{layer_idx}"),
+                )?;
+                if ratio == 4 {
+                    layout_grew |= ensure_cache_tensor_rows(
+                        gpu,
+                        &mut layer.indexer_kv_cache,
+                        local_logical_rows,
+                        local_required_rows,
+                        cfg.index_head_dim,
+                        state.compressor_cache_dtype,
+                        access_devices,
+                        backend,
+                        &format!("indexer_kv_cache l{layer_idx}"),
+                    )?;
+                    layout_grew |= ensure_indexer_scratch_rows(gpu, layer, active_rows, layer_idx)?;
+                }
+            }
+            Ok(layout_grew)
+        },
+    )?;
     if layout_grew {
         state.ar_forward_warmed_up = false;
         gpu.invalidate_for_layout_growth();
+        let prepared_target = state.compressor_capacity.prepared_tokens();
+        let active_rows = state.compressor_capacity.active_rows();
         eprintln!(
             "[DeepSeek V4] compressed capacity prepared through {prepared_target} tokens ({active_rows} active ratio-4 rows)",
         );
@@ -9403,9 +9412,39 @@ mod tests {
         plan.mark_prepared(plan.prepared_target_for_tokens(16_385).unwrap());
         assert_eq!(plan.prepared_tokens(), 24_576);
         assert_eq!(plan.rows_for_tokens(24_577).unwrap(), plan.active_rows());
-        assert!(!compressor_may_move(plan, 24_576, false));
-        assert!(compressor_may_move(plan, 24_577, false));
-        assert!(!compressor_may_move(plan, 24_577, true));
+        use rdna_compute::replay::ReplayController;
+        for parked in [true, false] {
+            for uses_vmm in [false, true] {
+                let mut tapes = BatchBodies::default();
+                let entries = tapes.controllers_for_test();
+                entries.insert(2, ReplayController::new_manual_pm4());
+                entries.insert(3, ReplayController::new_manual_aql());
+                let (state, request) = if parked {
+                    (Some(&mut tapes), None)
+                } else {
+                    (None, Some(&mut tapes))
+                };
+                let mut current = plan;
+                let result = grow_compressor_cache(
+                    &mut current,
+                    24_577,
+                    uses_vmm,
+                    state,
+                    request,
+                    |rows, target| {
+                        assert_eq!((rows, target), (8_192, 32_768));
+                        Err("later layer allocation failed".into())
+                    },
+                );
+                assert_eq!(result.unwrap_err(), "later layer allocation failed");
+                assert_eq!(current, plan);
+                assert_eq!(
+                    tapes.controllers_for_test().len(),
+                    if uses_vmm { 2 } else { 0 },
+                    "parked={parked}, uses_vmm={uses_vmm}"
+                );
+            }
+        }
     }
 
     #[test]
