@@ -19,7 +19,8 @@
 
 use crate::context::DispatchCtx;
 use crate::families::attention::{
-    validate_slot_flash_partials, AttentionFamily, AttnParams, AttnSlots, FullAttnParams,
+    validate_slot_flash_partials, validate_slot_rows, AttentionFamily, AttnParams, AttnSlots,
+    FullAttnParams,
 };
 use crate::families::fused_qkv::{FusedQkvFamily, FusedQkvParams};
 use crate::families::gemm::{GemmFamily, GemmParams};
@@ -1275,6 +1276,13 @@ impl SandwichAttentionOp<'_> {
                 self.n_heads, self.n_kv_heads
             )));
         }
+        if matches!(self.kv.route, KvRoute::Slots { .. }) {
+            if !s.batched() {
+                return Err(invalid(format!("{L}: slot rows need the batched route")));
+            }
+            let (plan, io) = self.slot_params()?;
+            validate_slot_rows(&io, plan.attend_key, self.kv_proj.is_some())?;
+        }
         let q_len = rows * self.n_heads * hd;
         let kv_len = rows * self.n_kv_heads * hd;
         need(self.q, q_len, L, "q")?;
@@ -1426,9 +1434,6 @@ impl SandwichAttentionOp<'_> {
                 Ok(())
             }
             KvRoute::Slots { ctx_len, .. } => {
-                if !s.batched() {
-                    return Err(invalid(format!("{L}: slot rows need the batched route")));
-                }
                 if *ctx_len == 0 || *ctx_len > kv.physical_cap {
                     return Err(invalid(format!(
                         "{L}: slot context {ctx_len} outside a slot of {} rows",
@@ -1683,23 +1688,14 @@ impl SandwichAttentionOp<'_> {
                 row_lanes.map(|m| m.map),
                 *flash_partials,
             ),
-            KvRoute::Slots {
-                tier,
-                givens_cos,
-                givens_sin,
-                slots,
-                ctx_len,
-                flash_partials,
-            } => self.attend_slots(
-                gpu,
-                ctx,
-                tier,
-                *givens_cos,
-                *givens_sin,
-                *slots,
-                *ctx_len,
-                flash_partials,
-            ),
+            KvRoute::Slots { .. } => {
+                let (plan, io) = self.slot_params()?;
+                if self.kv_proj.is_some() {
+                    ATTENTION.run_attention(ctx, gpu, &plan, &io)
+                } else {
+                    ATTENTION.run_attend_only(ctx, gpu, &plan, &io)
+                }
+            }
         }
     }
 
@@ -1760,20 +1756,18 @@ impl SandwichAttentionOp<'_> {
         }
     }
 
-    /// [`KvRoute::Slots`]: the shared attention family's slot write (none
-    /// for a query-only sublayer) and slot attend, for any row count.
-    #[allow(clippy::too_many_arguments)]
-    fn attend_slots(
-        &self,
-        gpu: &mut Gpu,
-        ctx: &DispatchCtx,
-        tier: &KvTierInputs,
-        givens_cos: Option<&GpuTensor>,
-        givens_sin: Option<&GpuTensor>,
-        slots: AttnSlots<'_>,
-        ctx_len: usize,
-        flash_partials: &GpuTensor,
-    ) -> Result<(), DispatchError> {
+    fn slot_params(&self) -> Result<(KvTierPlan, AttnParams<'_>), DispatchError> {
+        let KvRoute::Slots {
+            tier,
+            givens_cos,
+            givens_sin,
+            slots,
+            ctx_len,
+            flash_partials,
+        } = self.kv.route
+        else {
+            unreachable!("only called for a slot route")
+        };
         let kv = &self.kv;
         let rows = self.stream.rows;
         // The slot path keys on the tier and applies `window` on every tier,
@@ -1784,7 +1778,7 @@ impl SandwichAttentionOp<'_> {
             is_tree: false,
             q8_windowed: false,
             window: kv.window as i32,
-            ..*tier
+            ..tier
         })
         .map_err(hip)?;
         let io = AttnParams {
@@ -1815,11 +1809,7 @@ impl SandwichAttentionOp<'_> {
             output: self.attn_out,
             slots: Some(slots),
         };
-        if self.kv_proj.is_some() {
-            ATTENTION.run_attention(ctx, gpu, &plan, &io)
-        } else {
-            ATTENTION.run_attend_only(ctx, gpu, &plan, &io)
-        }
+        Ok((plan, io))
     }
 
     /// Causal attention for `rows` consecutive positions over a Q8 cache.
@@ -2260,6 +2250,9 @@ pub fn execute_sandwich_attention_partial(
     op: &SandwichAttentionOp<'_>,
 ) -> Result<(), DispatchError> {
     let s = op.stream;
+    if matches!(op.kv.route, KvRoute::Slots { .. }) {
+        op.validate_for_gpu(gpu)?;
+    }
     op.project(gpu, ctx)?;
     op.position_encode(gpu)?;
     op.attend(gpu, ctx)?;

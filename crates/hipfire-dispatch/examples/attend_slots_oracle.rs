@@ -655,6 +655,12 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             let pv = gpu
                 .upload_raw(&perturb(&arena.v, vs), &[arena.v.len()])
                 .map_err(e("prefix V"))?;
+            // A window one token too short also ignores the prefix, but loses this row.
+            let mut edge = arena.v.clone();
+            edge.copy_within((excluded - 1) * vs..excluded * vs, excluded * vs);
+            let ev = gpu
+                .upload_raw(&edge, &[edge.len()])
+                .map_err(e("window edge V"))?;
             let mut probe = |shape: &Shape, caches: (&GpuTensor, &GpuTensor)| -> R<Vec<f32>> {
                 step_attend(
                     gpu,
@@ -672,23 +678,27 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
                 gpu.download_f32(&out).map_err(e("prefix output"))
             };
             let changed = probe(s, (&pk, &pv))?;
+            let included = probe(s, (&ka, &ev))?;
+            let edge_detected = !bits_equal(&r.2, &included);
             let full = Shape { window: 0, ..*s };
             let original_full = probe(&full, (&ka, &va))?;
             let changed_full = probe(&full, (&pk, &pv))?;
             let detects = !bits_equal(&original_full, &changed_full);
             prefix_ok = detects
+                && edge_detected
                 && bits_equal(&r.2, &changed)
                 && changed
                     .iter()
+                    .chain(&included)
                     .chain(&original_full)
                     .chain(&changed_full)
                     .all(|x| x.is_finite());
             println!(
-                "  {} {} {tier:?} excluded-prefix rows={excluded} window=0 detects={detects}",
+                "  {} {} {tier:?} excluded-prefix rows={excluded} window=0 detects={detects} included-edge={edge_detected}",
                 if prefix_ok { "PASS" } else { "FAIL" },
                 s.name
             );
-            for t in [pk, pv] {
+            for t in [pk, pv, ev] {
                 let _ = gpu.free_tensor(t);
             }
         }
@@ -803,9 +813,12 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
     // of the slot route. Without one, the one-sequence kernel is the reference.
     let cpu_ok = cpu_slot <= CPU_TOL;
     let seq_in_tol = seq_bits && finite && seq_abs <= TOL;
-    let seq_ok = !one_seq
-        || seq_in_tol
-        || (tier == Tier::Q8 && seq_bits && finite && cpu_ok && cpu_seq > CPU_TOL);
+    let hipf_1156 = gpu.arch == "gfx1151"
+        && tier == Tier::Q8
+        && (s.hd, s.nh, s.nkv, s.window) == (256, 16, 8, 0)
+        && matches!(lname, "verify4x4" | "mixed64");
+    let seq_ok =
+        !one_seq || seq_in_tol || (hipf_1156 && seq_bits && finite && cpu_ok && cpu_seq > CPU_TOL);
     ok &= lane_bits && seq_ok && (tier != Tier::Q8 || cpu_ok);
     println!(
         "  {} {:<11} {:<5} {lname:<9} rows {n:>2}: 1-lane bit-equal={lane_bits} | 1-seq {}{}",
@@ -1085,8 +1098,8 @@ fn main() {
     let mut gpu = match Gpu::init() {
         Ok(g) => g,
         Err(err) => {
-            eprintln!("SKIP: no GPU ({err})");
-            return;
+            eprintln!("GPU initialization failed: {err}");
+            std::process::exit(1);
         }
     };
     let ctx = DispatchCtx::new(&gpu);

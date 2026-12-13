@@ -878,13 +878,76 @@ fn slot_route<'a>(
     Ok((tier, positions))
 }
 
+/// Both slot entry points use float pointers, even when the cache is quantized.
+/// Sandwich must check these buffers before the projections write them.
+pub(crate) fn validate_slot_rows(
+    io: &AttnParams<'_>,
+    key: KernelKey,
+    write_kv: bool,
+) -> Result<(), DispatchError> {
+    let extent = |heads: usize| {
+        io.batch_size
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(io.head_dim))
+            .ok_or_else(|| DispatchError::Hip("slot row extent overflows".into()))
+    };
+    let floats = |t: &GpuTensor, n: usize, name: &str| {
+        let bytes = n
+            .checked_mul(4)
+            .ok_or_else(|| DispatchError::Hip("slot byte extent overflows".into()))?;
+        if t.dtype != DType::F32
+            || !t
+                .shape
+                .iter()
+                .try_fold(1usize, |v, &d| v.checked_mul(d))
+                .is_some_and(|len| len >= n)
+        {
+            return Err(DispatchError::Hip(format!(
+                "{name} needs {n} FP32 elements"
+            )));
+        }
+        need_buffer_bytes(t, bytes, name)
+    };
+    let q = extent(io.n_heads)?;
+    floats(io.q, q, "slot Q")?;
+    floats(io.output, q, "slot output")?;
+    if write_kv {
+        let kv = extent(io.n_kv_heads)?;
+        floats(io.k, kv, "slot K")?;
+        floats(io.v, kv, "slot V")?;
+    }
+    let signs = match SlotTier::of(key) {
+        Some(SlotTier::Fwht3) => 256,
+        Some(SlotTier::Fwht2 | SlotTier::Fwht4) => 128,
+        Some(SlotTier::Fp8) => {
+            // Match the native launcher's one-row minimum before either write.
+            let row = io
+                .n_kv_heads
+                .checked_mul(io.head_dim + 2)
+                .ok_or_else(|| DispatchError::Hip("fp8 row extent overflows".into()))?;
+            for (cache, name) in [(io.k_cache, "fp8 K"), (io.v_cache, "fp8 V")] {
+                if !cache.buf.is_vmm_owner() {
+                    need_buffer_bytes(cache, row, name)?;
+                }
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    let (a, b) = fwht_signs(io)?;
+    floats(a, signs, "slot FWHT signs1")?;
+    floats(b, signs, "slot FWHT signs2")
+}
+
 fn validate_slot_buffers<'a>(
     plan: &crate::families::kv_tier::KvTierPlan,
     io: &AttnParams<'a>,
     slots: AttnSlots<'_>,
     tile_size: usize,
+    write_kv: bool,
 ) -> Result<(SlotTier, &'a GpuTensor, &'a GpuTensor), DispatchError> {
     let (tier, positions) = slot_route(plan, io)?;
+    validate_slot_rows(io, plan.attend_key, write_kv)?;
     slots.validate_indices(positions, io.batch_size)?;
     let partials = io
         .flash_partials
@@ -956,7 +1019,8 @@ fn slot_attend(
     slots: AttnSlots,
     write_kv: bool,
 ) -> Result<(), DispatchError> {
-    let (tier, pos, partials) = validate_slot_buffers(plan, io, slots, gpu.attn_tile_size())?;
+    let (tier, pos, partials) =
+        validate_slot_buffers(plan, io, slots, gpu.attn_tile_size(), write_kv)?;
     if write_kv {
         slot_kv_write(gpu, tier, pos, io, slots).map_err(|error| {
             DispatchError::Hip(format!(
@@ -3234,6 +3298,96 @@ mod tests {
             shape: vec![bytes],
             dtype: DType::Raw,
         };
+        let f32_buf = |bytes: usize| GpuTensor {
+            dtype: DType::F32,
+            shape: vec![bytes.div_ceil(4)],
+            ..raw(bytes)
+        };
+        let full = f32_buf(512);
+        let short = f32_buf(511);
+        let io = AttnParams {
+            q: &full,
+            k: &full,
+            v: &full,
+            output: &full,
+            ..io
+        };
+        let check =
+            |params: &AttnParams, write| validate_slot_rows(params, q8.attend_key, write).is_ok();
+        let half = GpuTensor {
+            dtype: DType::F16,
+            shape: vec![128],
+            ..raw(256)
+        };
+        for write in [false, true] {
+            assert!(check(&io, write));
+            assert!(!check(&AttnParams { q: &short, ..io }, write));
+            assert!(!check(
+                &AttnParams {
+                    output: &short,
+                    ..io
+                },
+                write
+            ));
+            assert!(!check(&AttnParams { q: &half, ..io }, write));
+            assert_eq!(check(&AttnParams { k: &short, ..io }, write), !write);
+            assert_eq!(check(&AttnParams { v: &short, ..io }, write), !write);
+        }
+        for (key, bytes) in [(fwht4.attend_key, 512), (lloyd3.attend_key, 1024)] {
+            let signs = f32_buf(bytes);
+            let small = f32_buf(bytes - 1);
+            let signed = AttnParams {
+                givens_cos: Some(&signs),
+                givens_sin: Some(&signs),
+                ..io
+            };
+            assert!(validate_slot_rows(&signed, key, true).is_ok());
+            assert!(validate_slot_rows(
+                &AttnParams {
+                    givens_cos: Some(&small),
+                    ..signed
+                },
+                key,
+                false
+            )
+            .is_err());
+            assert!(validate_slot_rows(
+                &AttnParams {
+                    givens_sin: Some(&small),
+                    ..signed
+                },
+                key,
+                true
+            )
+            .is_err());
+        }
+        let plane = raw(34);
+        let small = raw(33);
+        let fp8 = AttnParams {
+            k_cache: &plane,
+            v_cache: &plane,
+            ..io
+        };
+        let key = AttnFp8E4m3KvBatchedMasked;
+        assert!(validate_slot_rows(&fp8, key, true).is_ok());
+        assert!(validate_slot_rows(
+            &AttnParams {
+                k_cache: &small,
+                ..fp8
+            },
+            key,
+            true
+        )
+        .is_err());
+        assert!(validate_slot_rows(
+            &AttnParams {
+                v_cache: &small,
+                ..fp8
+            },
+            key,
+            true
+        )
+        .is_err());
         let valid = |pos, rows, desc, scratch, elements| {
             let positions = raw(pos);
             let row_slot = raw(rows);
@@ -3252,7 +3406,7 @@ mod tests {
                 flash_partials: Some(&partials),
                 ..io
             };
-            validate_slot_buffers(&q8, &params, slots, 128).is_ok()
+            validate_slot_buffers(&q8, &params, slots, 128, true).is_ok()
         };
         assert!(valid(16, 16, 32, 136, 34));
         assert!(!valid(15, 16, 32, 136, 34));
