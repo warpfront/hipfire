@@ -1365,7 +1365,15 @@ mod validate_tests {
         let p = planes(4);
         let (slab, bytes) = slab_layer(&p.geom);
         let n = bytes / 4;
-        let pool = f32(4 * n);
+        // sub_offset uses ptr.add, so all four slab views need live backing.
+        let mut storage = Vec::<f32>::with_capacity(4 * n);
+        let pool = GpuTensor {
+            buf: unsafe {
+                hip_bridge::DeviceBuffer::from_raw(storage.as_mut_ptr().cast(), 4 * bytes)
+            },
+            shape: vec![4 * n],
+            dtype: DType::F32,
+        };
         let snap = pool.sub_offset(0, n);
         let live = pool.sub_offset(n, n);
         let next = pool.sub_offset(2 * n, n);

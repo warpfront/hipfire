@@ -190,6 +190,8 @@ static __device__ __forceinline__ void gdv_scan_tile(
 // Grid (n_heads, 128 / GDV_TV, n_lanes * n_layers), block 32 (one wave32 per
 // head and 8-row value tile, as the serial kernel). blockIdx.z = layer *
 // n_lanes + lane. The row strides hold for every layer.
+// The second bound targets at least 8 waves per execution unit by limiting
+// VGPR use. Each thread holds 8 x 4 state floats; wave shuffles need no LDS.
 extern "C" __launch_bounds__(GDV_LANES, 8)
 __global__ void gated_delta_net_vector_lanes_f32(
     const GdvLayers layers,

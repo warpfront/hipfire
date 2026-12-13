@@ -459,45 +459,68 @@ fn scan_case(
                 &format!("{at} beta"),
                 diff(gpu, &ref_tape.beta, cand_beta, n * h),
             );
-            if !out_of_place || l + 1 == s.layers {
-                for lane in 0..lanes {
+            let written = if out_of_place {
+                (l + 1) * s.layer_elems()
+            } else {
+                s.slab_elems()
+            };
+            let tail = s.slab_elems() - written;
+            for lane in 0..lanes {
+                rep.check(
+                    &format!("{at} lane {lane} slab"),
+                    diff(gpu, &ref_slabs[lane], &cand_dst[lane], written),
+                );
+                if tail != 0 {
+                    // The destination started with the next lane's initial slab.
+                    let initial = &init[(lane + 1) % lanes][written..];
+                    let untouched = cand_dst[lane].sub_offset(written, tail);
                     rep.check(
-                        &format!("{at} lane {lane} slab"),
-                        diff(gpu, &ref_slabs[lane], &cand_dst[lane], s.slab_elems()),
+                        &format!("{at} lane {lane} untouched layers"),
+                        bits(gpu, &untouched, tail)
+                            .iter()
+                            .zip(initial)
+                            .filter(|(got, expected)| **got != expected.to_bits())
+                            .count(),
                     );
                 }
             }
             if out_of_place && step == 0 && l == 0 {
-                let control_row0 = r0[0] + 1;
-                assert!(control_row0 + step_rows[0] <= n, "scan control row range");
+                assert!(step_rows[0] < n, "scan control row range");
                 let probe = control_probe.as_ref().expect("out-of-place control probe");
-                let lane = [RecLane {
-                    src: &cand_src[0],
-                    dst: probe,
-                    row0: control_row0,
-                    rows: step_rows[0],
-                }];
-                execute_rda_lanes(
-                    gpu,
-                    &RdaLanesOp {
-                        geom: s.geom,
-                        layer: w.layer(),
-                        slab,
-                        lanes: &lane,
-                        x: x_of(raw_src, &planes),
-                        scratch: &cand_scratch,
-                        gated: &cand_gated,
-                        rows: n,
-                        tape: armed.then_some(&cand_tape),
-                    },
-                )
-                .expect("scan negative control");
-                let words = diff(gpu, &ref_slabs[0], probe, s.slab_elems());
-                if words == 0 {
-                    rep.fails += 1;
-                    println!("FAIL {label} control row0 + 1: not detected");
-                } else {
-                    println!("{label} control row0 + 1: detected ({words} words)");
+                for row0 in [0, 1] {
+                    if row0 == 1 {
+                        fill(gpu, probe, &init[0]);
+                    }
+                    let lane = [RecLane {
+                        src: &cand_src[0],
+                        dst: probe,
+                        row0,
+                        rows: step_rows[0],
+                    }];
+                    execute_rda_lanes(
+                        gpu,
+                        &RdaLanesOp {
+                            geom: s.geom,
+                            layer: w.layer(),
+                            slab,
+                            lanes: &lane,
+                            x: x_of(raw_src, &planes),
+                            scratch: &cand_scratch,
+                            gated: &cand_gated,
+                            rows: n,
+                            tape: armed.then_some(&cand_tape),
+                        },
+                    )
+                    .expect("one-lane scan control");
+                    let words = diff(gpu, &ref_slabs[0], probe, s.slab_elems());
+                    if row0 == 0 {
+                        rep.check(&format!("{label} control row0 = 0"), words);
+                    } else if words == 0 {
+                        rep.fails += 1;
+                        println!("FAIL {label} control row0 + 1: not detected");
+                    } else {
+                        println!("{label} control row0 + 1: detected ({words} words)");
+                    }
                 }
             }
             for t in [planes.z, planes.b, planes.delta, planes.f] {
