@@ -208,11 +208,27 @@ impl Gpu {
         }
     }
 
-    /// Launch the preamble and Q8 recurrence over the same lane-major rows.
+    /// Launch the preamble and Q8 recurrence over lane-major rows.
+    ///
+    /// # Safety
+    /// `pre_table` and `gdn_table` must point to contiguous, aligned device
+    /// arrays of [`DflashReplayPreTapeLaneFrom`] and [`GdnLayerTapeLaneFrom`]
+    /// rows, respectively. Each array must hold `lanes * layers` rows in
+    /// lane-major order.
+    /// Every row's `lane_steps` and `lane_tokens` must be in `1..=max_keep`,
+    /// and `max_keep` must be in `1..=DFLASH_GDN_REPLAY_MAX_STEPS`.
+    /// Every pointer field must address a valid range for the launch geometry
+    /// and meet its required alignment.
+    /// Scratch addresses must be 16-byte aligned. Each recurrence frame offset
+    /// plus its token count must fit within `total_frames`.
+    /// Writable ranges must not overlap each other or snapshot inputs. Keep
+    /// both tables and every referenced allocation alive and unchanged until
+    /// both launches complete.
+    ///
     /// `total_frames` is `layers * sum(keep)` and is reserved once, so every
     /// row uses the frame offset of sequential per-lane singleton replays.
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_tape_rollback_lanes(
+    pub unsafe fn gdn_tape_rollback_lanes(
         &mut self,
         pre_table: *const c_void,
         gdn_table: *const c_void,

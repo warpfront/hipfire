@@ -1369,18 +1369,27 @@ pub struct GatedDeltaRollbackLayers<'a> {
     pub position: usize,
 }
 
+fn rollback_output_len(output: &GpuTensor, keep: usize, width: usize) -> HipResult<usize> {
+    ensure_f32(output)?;
+    let len = checked_product(keep, width, "GDN rollback output")?;
+    if output.numel() < len || output.buf.size() < len * size_of::<f32>() {
+        return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
+    }
+    Ok(len)
+}
+
 pub fn gated_delta_rollback_layers(
     gpu: &mut Gpu,
     p: &GatedDeltaRollbackLayers<'_>,
 ) -> HipResult<()> {
     let value = checked_product(p.value_heads, 128, "GDN rollback value width")?;
+    rollback_output_len(p.discard, p.keep, value)?;
     if p.keep == 0
         || p.keep > p.rows
         || p.key_heads == 0
         || !p.value_heads.is_multiple_of(p.key_heads)
         || p.qkv_width != 2 * 128 * p.key_heads + value
         || p.table.buf.size() < 16 * p.layers
-        || p.discard.numel() < checked_product(p.keep, value, "GDN rollback output")?
     {
         return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
     }
@@ -1509,12 +1518,12 @@ pub fn gated_delta_rollback_layers_ef(
     p: &GatedDeltaRollbackEf<'_>,
 ) -> HipResult<()> {
     let value = checked_product(p.value_heads, 128, "GDN EF rollback value width")?;
+    let output_len = rollback_output_len(p.discard, p.keep, value)?;
     if p.keep == 0
         || p.keep > p.rows
         || p.key_heads == 0
         || !p.value_heads.is_multiple_of(p.key_heads)
         || p.qkv_width != 2 * 128 * p.key_heads + value
-        || p.discard.numel() < checked_product(p.keep, value, "GDN EF rollback output")?
     {
         return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
     }
@@ -1524,9 +1533,7 @@ pub fn gated_delta_rollback_layers_ef(
     let head_rows = checked_product(p.rows, p.value_heads, "GDN EF rollback parameter rows")?;
     let kept_qkv = checked_product(p.keep, p.qkv_width, "GDN EF rollback kept rows")?;
     let kept_heads = checked_product(p.keep, p.value_heads, "GDN EF rollback kept parameters")?;
-    let output = p
-        .discard
-        .sub_offset(0, checked_product(p.keep, value, "GDN EF rollback output")?);
+    let output = p.discard.sub_offset(0, output_len);
     for layer in p.layers {
         if layer.recurrence.numel()
             < checked_add(
@@ -1598,7 +1605,7 @@ pub struct GatedDeltaRollbackLane<'a> {
 /// geometry, the state format and `discard`; they never share a ring or a residual plane.
 pub struct GatedDeltaRollbackLanes<'a> {
     pub lanes: &'a [GatedDeltaRollbackLane<'a>],
-    /// The recurrence output nobody reads, at least `[max keep, value_heads * 128]` F32.
+    /// Scratch for the gfx942 F32 singleton fallback. Grouped kernels never write it.
     pub discard: &'a GpuTensor,
     pub format: GdnStateFormat,
     pub layers: usize,
@@ -1613,12 +1620,12 @@ impl GatedDeltaRollbackLanes<'_> {
         let wrong = || Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
         let value = checked_product(self.value_heads, 128, "GDN lanes rollback value width")?;
         let max_keep = self.lanes.iter().map(|lane| lane.keep).max().unwrap_or(0);
+        rollback_output_len(self.discard, max_keep, value)?;
         if self.lanes.is_empty()
             || self.layers == 0
             || self.key_heads == 0
             || !self.value_heads.is_multiple_of(self.key_heads)
             || self.qkv_width != 2 * 128 * self.key_heads + value
-            || self.discard.numel() < checked_product(max_keep, value, "GDN lanes rollback output")?
         {
             return wrong();
         }
@@ -1643,9 +1650,13 @@ impl GatedDeltaRollbackLanes<'_> {
                 || lane.keep > lane.rows
                 || lane.table.buf.size() < 16 * self.layers
                 || !residuals_fit
-                || self.lanes[..i]
-                    .iter()
-                    .any(|other| other.table.buf.as_ptr() == lane.table.buf.as_ptr())
+                || self.lanes[..i].iter().any(|other| {
+                    other.table.buf.as_ptr() == lane.table.buf.as_ptr()
+                        || other
+                            .residuals
+                            .zip(lane.residuals)
+                            .is_some_and(|(a, b)| a.buf.as_ptr() == b.buf.as_ptr())
+                })
             {
                 return wrong();
             }
@@ -1693,7 +1704,6 @@ pub fn gated_delta_rollback_lanes(gpu: &mut Gpu, p: &GatedDeltaRollbackLanes<'_>
     // validate() checked every value below against its i32 / u32 kernarg.
     for chunk in p.lanes.chunks(GDN_ROLLBACK_LANES_MAX) {
         let mut args = KernargBlob::new();
-        args.push_ptr(p.discard.buf.as_ptr());
         args.push_i32(p.qkv_width as i32);
         args.push_i32(p.key_heads as i32);
         args.push_i32(p.value_heads as i32);
@@ -25168,6 +25178,48 @@ mod gdn_q8ef_tests {
             shape: shape.to_vec(),
             dtype,
         }
+    }
+
+    #[test]
+    fn rollback_requires_f32_capacity_and_distinct_residual_tables() {
+        let output = tensor(0x1000, &[128], DType::F32, 512);
+        let short = tensor(0x1000, &[128], DType::F32, 511);
+        let half = tensor(0x1000, &[128], DType::F16, 512);
+        assert!(rollback_output_len(&short, 1, 128).is_err());
+        assert!(rollback_output_len(&half, 1, 128).is_err());
+
+        let table = |address| tensor(address, &[16], DType::Raw, 16);
+        let (a, b, ra, rb) = (table(0x2000), table(0x3000), table(0x4000), table(0x5000));
+        let lane = GatedDeltaRollbackLane {
+            table: &a,
+            residuals: Some(&ra),
+            rows: 2,
+            keep: 1,
+            from: 0,
+            to: 1,
+            position: 0,
+        };
+        let validate = |residuals| {
+            GatedDeltaRollbackLanes {
+                lanes: &[
+                    lane,
+                    GatedDeltaRollbackLane {
+                        table: &b,
+                        residuals: Some(residuals),
+                        ..lane
+                    },
+                ],
+                discard: &output,
+                format: EF,
+                layers: 1,
+                qkv_width: 384,
+                key_heads: 1,
+                value_heads: 1,
+            }
+            .validate()
+        };
+        validate(&rb).unwrap();
+        assert!(validate(&ra).is_err());
     }
 
     #[derive(Clone, Copy)]

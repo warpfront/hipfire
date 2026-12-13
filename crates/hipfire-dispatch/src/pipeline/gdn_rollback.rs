@@ -40,7 +40,7 @@ pub struct GdnRollbackLane<'a> {
 /// `discard`, and never share a ring, a residual plane or a copy destination.
 pub struct GdnRollbackOp<'a> {
     pub lanes: &'a [GdnRollbackLane<'a>],
-    /// The recurrence output nobody reads, at least `[max keep, value_heads * 128]` F32.
+    /// Scratch for the gfx942 F32 fallback, at least `[max keep, value_heads * 128]` F32.
     pub discard: &'a GpuTensor,
     pub format: GdnStateFormat,
     pub layers: usize,

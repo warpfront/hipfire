@@ -58,9 +58,9 @@
 //! else 2), negative controls the oracle MUST detect (two lanes' capture rings
 //! swapped, two lanes' live slots swapped, one lane's Q8 frame off by one, one
 //! lane's convolution cursor off by one, one lane's rows claimed one short, an
-//! AR lane's Q8 frame off by one), admission probes (flags included), and a
-//! timing arm (N = 8 lanes, rows 2..4 by default, `--reps` replays with event
-//! timing).
+//! AR lane's Q8 frame off by one), admission probes (flags, recorder and
+//! architecture/state-format refusals), and a timing arm (N = 8 lanes, rows
+//! 2..4 by default, `--reps` replays with event timing).
 //!
 //! `cargo run --release -p rdna-compute --features lab --example
 //!    gdn_lanes_rows_oracle -- [--out DIR] [--steps S] [--lanes 1,2,3,8]
@@ -79,6 +79,7 @@
 //! gfx1151 F32 or gfx1201 Q8).
 
 use hip_bridge::memory_effects;
+use rdna_compute::replay::ReplayController;
 use rdna_compute::tensor_ops::{
     gated_delta_conv_params, gated_delta_conv_params_batched, gated_delta_core_lanes,
     gated_delta_core_lanes_rows, gated_delta_gate_batched, gated_delta_gate_batched_rotate,
@@ -1784,6 +1785,46 @@ fn admission_probes(
         check(gpu, "refuse_lanes_flag_off", &l, false);
         Arc::make_mut(&mut gpu.flags).qwen4_gdn_lanes = true;
         check(gpu, "admit_after_lanes_flag_back_on", &l, true);
+    }
+    {
+        let q8 = probe_set(gpu, rng, &[2, 3], StateMode::Q8);
+        let q8_views: Vec<Vw> = (0..2).map(|i| Vw::new(&q8.arm, i, &q8.plan[i])).collect();
+        let q8_lanes: Vec<GdnCoreRowsLane<'_>> =
+            q8_views.iter().map(|v| verify_lane(v, w)).collect();
+        if matches!(mode, StateMode::F32) {
+            check(gpu, "refuse_q8_on_gfx1151", &q8_lanes, false);
+        }
+
+        // A Q8 ring and full F16 residual isolate the Q8Ef format refusal.
+        let residual_units = GdnStateFormat::Q8Ef.residual_units(NV, HD, HD);
+        let residuals: Vec<GpuTensor> = (0..q8_lanes.len())
+            .map(|_| {
+                gpu.zeros(&[residual_units], DType::F16)
+                    .expect("allocate q8ef residual")
+            })
+            .collect();
+        let mut q8ef_lanes = q8_lanes;
+        for (lane, residual) in q8ef_lanes.iter_mut().zip(&residuals) {
+            lane.step.format = GdnStateFormat::Q8Ef;
+            lane.step.residual = Some(residual);
+        }
+        check(gpu, "refuse_q8_ef", &q8ef_lanes, false);
+        drop(q8ef_lanes);
+        for residual in residuals {
+            gpu.free_tensor(residual).expect("free q8ef residual");
+        }
+        drop(q8_views);
+        q8.arm.free(gpu);
+    }
+    {
+        // A valid enabled-format group isolates the recorder refusal.
+        let lanes = lanes_of(2);
+        let replay = std::mem::replace(&mut gpu.replay, ReplayController::new_manual_pm4());
+        gpu.replay.set_forward_eligible(true);
+        gpu.replay.begin_capture().expect("begin recorder probe");
+        check(gpu, "refuse_recorder", &lanes, false);
+        gpu.replay.finish_capture().expect("finish recorder probe");
+        gpu.replay = replay;
     }
     drop(views);
     set.arm.free(gpu);

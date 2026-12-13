@@ -591,7 +591,8 @@ static __device__ __forceinline__ float gdn_q8_round_value(
 // as described above. The `canon_q8` entry sets it without `kCapture`: the
 // final state is stored to `state` (not a ring slot), so the result is the
 // token-canonical recurrence, independent of how rows split into launches.
-template <bool kCapture, bool kQ8 = false, bool kTokenQ8 = kCapture, bool kEf = false>
+template <bool kCapture, bool kQ8 = false, bool kTokenQ8 = kCapture, bool kEf = false,
+          bool kRollback = false>
 __device__ __forceinline__ void gated_delta_step_persistent256_body(
     const float* projection,
     const float* gate,
@@ -892,7 +893,8 @@ __device__ __forceinline__ void gated_delta_step_persistent256_body(
             }
             gdn_lds_barrier();
 
-            if (half == 1) {
+            // Lane rollback needs only state. The singleton output has space for one layer.
+            if (half == 1 && (!kRollback || (output && blockIdx.y == 0))) {
                 out = handoff_out[value_index];
                 #pragma unroll
                 for (int kd = 0; kd < 64; ++kd) {
@@ -1601,7 +1603,7 @@ extern "C" __global__ void gated_delta_step_pipe128_q8ef(
 // [rows, value_heads] each), `table[2 * layer + 1]` its state ring: the rows
 // re-run from ring slot `from` and the last kept row's state lands in slot
 // `to + keep - 1`, bitwise the verify's own prefix. `discard` takes the
-// recurrence output ([keep, value_heads * 128], shared by all layers).
+// first layer's recurrence output ([keep, value_heads * 128]).
 __launch_bounds__(256)
 extern "C" __global__ void gated_delta_rollback_layers_f32(
     const unsigned long long* table, float* discard, int rows, int keep, int from, int to,
@@ -1610,7 +1612,7 @@ extern "C" __global__ void gated_delta_rollback_layers_f32(
     float* ring = reinterpret_cast<float*>(table[2 * blockIdx.y + 1]);
     const size_t state = (size_t)value_heads * 128 * 128;
     const size_t gate = (size_t)rows * qkv_width;
-    gated_delta_step_persistent256_body<true>(recurrence, recurrence + gate,
+    gated_delta_step_persistent256_body<true, false, true, false, true>(recurrence, recurrence + gate,
         recurrence + gate + (size_t)rows * value_heads, ring + from * state, discard,
         ring + to * state, keep, qkv_width, key_heads, value_heads, 128, 128, query_scale);
 }
@@ -1626,7 +1628,7 @@ extern "C" __global__ void gated_delta_rollback_layers_q8(
     signed char* ring = reinterpret_cast<signed char*>(table[2 * blockIdx.y + 1]);
     const size_t slot = gdn_q8_slot_bytes(value_heads);
     const size_t gate = (size_t)rows * qkv_width;
-    gated_delta_step_persistent256_body<true, true>(recurrence, recurrence + gate,
+    gated_delta_step_persistent256_body<true, true, true, false, true>(recurrence, recurrence + gate,
         recurrence + gate + (size_t)rows * value_heads, ring + from * slot, discard,
         ring + to * slot, keep, qkv_width, key_heads, value_heads, 128, 128, query_scale,
         frame);
