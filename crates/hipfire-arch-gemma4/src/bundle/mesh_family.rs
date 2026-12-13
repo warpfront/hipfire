@@ -293,7 +293,7 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
                     && self.tokens.len() == rows
                     && lanes.positions.len() == rows
                     && lanes.row_slot.is_none_or(|slots| slots.len() == rows)
-                    && self.head.is_some()
+                    && self.head.is_none()
                     && self.bundle.lanes.is_some()
             }
             None => {
@@ -349,7 +349,7 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
             lanes,
             ..
         } = &mut *self.bundle;
-        if let (Some(rows), Some(head)) = (&self.lanes, self.head) {
+        if let Some(rows) = &self.lanes {
             let staged = lanes.as_mut().ok_or("no gemma4 engine lanes staged")?;
             return super::lanes::run_lane_epoch(
                 config,
@@ -359,7 +359,7 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
                 gpu,
                 self.tokens,
                 rows,
-                head,
+                None,
             );
         }
         let position = epoch.start_position;

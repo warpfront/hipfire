@@ -13,8 +13,8 @@
 //! into and out of a lane, and the kernels of each [`EpochRecipe`].
 
 use crate::mesh_family::{
-    DecodeOut, EpochHead, EpochInput, EpochRecipe, LanePick, LaneRows, LaneTransferError,
-    LaneWindow, MeshFamily, MeshLanes,
+    DecodeOut, EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots,
+    LaneTransferError, LaneWindow, MeshFamily, MeshLanes,
 };
 use crate::multi_gpu::executor::{ForwardEpoch, MeshRoute, Result};
 use crate::multi_gpu::Gpus;
@@ -51,6 +51,9 @@ pub struct LaneAlloc {
 /// The lane-state hooks of a family on the runtime's [`MeshLanes`]: the
 /// family allocates and moves its lanes' state, the runtime runs the epochs.
 pub trait LaneStateFamily: MeshFamily {
+    /// Allocate the slot-owned bases. The store frees them after the
+    /// family's non-owning views, including on a failed stage.
+    fn lane_slots(&self, gpu: &mut Gpu, n: usize) -> Result<LaneSlots>;
     /// Allocate the state of `n` lanes. `exact` is `serve.batch_exact`, for
     /// a lane format that depends on it. With the load's `drafter`, each lane
     /// also gets that drafter's per-request state.
@@ -58,6 +61,7 @@ pub trait LaneStateFamily: MeshFamily {
         &mut self,
         gpu: &mut Gpu,
         n: usize,
+        slots: &LaneSlots,
         exact: LaneRowExact,
         drafter: Option<&mut dyn Speculator>,
     ) -> Result<LaneAlloc>;
@@ -118,8 +122,15 @@ pub fn stage_lanes<F: LaneStateFamily>(
         return Err("engine lanes are already staged".into());
     }
     let exact = hipfire_config::qwen4_lane_row_exact();
-    let alloc = family.alloc_lane_state(gpu, n, exact, drafter)?;
-    match LaneStore::new(gpu, n, alloc, sampled, exact, family.vocab_size()) {
+    let slots = family.lane_slots(gpu, n)?;
+    let alloc = match family.alloc_lane_state(gpu, n, &slots, exact, drafter) {
+        Ok(alloc) => alloc,
+        Err(error) => {
+            slots.free_gpu(gpu);
+            return Err(error);
+        }
+    };
+    match LaneStore::new(gpu, n, alloc, sampled, exact, family.vocab_size(), slots) {
         Ok(store) => {
             *family.lane_store_mut() = Some(store);
             Ok(())
@@ -149,11 +160,20 @@ struct Lane {
     seed: u32,
 }
 
+impl LaneSlots {
+    fn free_gpu(self, gpu: &mut Gpu) {
+        for arena in self.arenas {
+            let _ = arena.free_gpu(gpu);
+        }
+    }
+}
+
 /// The runtime half of staged lanes: the lane table, the epoch policy and
 /// the head rows every epoch writes.
 pub struct LaneStore {
     lanes: Vec<Lane>,
     alloc: LaneAlloc,
+    slots: LaneSlots,
     sampled: bool,
     exact: LaneRowExact,
     vocab: usize,
@@ -171,22 +191,29 @@ impl LaneStore {
         sampled: bool,
         exact: LaneRowExact,
         vocab: usize,
+        slots: LaneSlots,
     ) -> Result<Self> {
         // A padded tile's `active_mask` holds 64 lanes.
         alloc.shared &= alloc.policy == LaneBackingPolicy::DescriptorSwap || n <= 64;
-        let logits = gpu
-            .alloc_tensor(&[n * vocab], DType::F32)
-            .map_err(|e| format!("lane logits rows: {e:?}"))?;
+        let logits = match gpu.alloc_tensor(&[n * vocab], DType::F32) {
+            Ok(logits) => logits,
+            Err(error) => {
+                slots.free_gpu(gpu);
+                return Err(format!("lane logits rows: {error:?}"));
+            }
+        };
         let top1 = match gpu.alloc_tensor(&[n], DType::F32) {
             Ok(top1) => top1,
             Err(error) => {
                 let _ = gpu.free_tensor(logits);
+                slots.free_gpu(gpu);
                 return Err(format!("lane argmax rows: {error:?}"));
             }
         };
         Ok(Self {
             lanes: vec![Lane::default(); n],
             alloc,
+            slots,
             sampled,
             exact,
             vocab,
@@ -196,8 +223,13 @@ impl LaneStore {
     }
 
     pub fn free_gpu(self, gpu: &mut Gpu) {
+        self.slots.free_gpu(gpu);
         let _ = gpu.free_tensor(self.logits);
         let _ = gpu.free_tensor(self.top1);
+    }
+
+    pub fn slots(&self) -> &LaneSlots {
+        &self.slots
     }
 
     pub fn capacity(&self) -> usize {
@@ -317,13 +349,14 @@ impl LaneStore {
                 &tokens,
                 LaneRows {
                     recipe,
+                    slots: &self.slots,
+                    capture: LaneCapture::Head(EpochHead {
+                        logits: &self.logits,
+                        top1: want_top1.then_some(&self.top1),
+                    }),
                     positions: &positions,
                     row_slot: (!padded).then_some(slots.as_slice()),
                     active_mask: mask,
-                },
-                EpochHead {
-                    logits: &self.logits,
-                    top1: want_top1.then_some(&self.top1),
                 },
             )?;
             let gpu = one_owner(gpus)?;
@@ -406,7 +439,6 @@ fn run_lane_epoch<F: MeshFamily + ?Sized>(
     gpus: &mut Gpus,
     tokens: &[u32],
     lanes: LaneRows<'_>,
-    head: EpochHead<'_>,
 ) -> Result<()> {
     let rows = tokens.len();
     let epoch = ForwardEpoch {
@@ -425,7 +457,7 @@ fn run_lane_epoch<F: MeshFamily + ?Sized>(
         tokens,
         route: MeshRoute::Decode,
         route_rows: rows,
-        head: Some(head),
+        head: None,
         device_token: None,
         edge_epochs: Vec::new(),
         lanes: Some(lanes),

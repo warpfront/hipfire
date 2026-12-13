@@ -110,7 +110,7 @@ pub struct EpochInput<'a> {
     pub tokens: &'a [u32],
     pub route: MeshRoute,
     pub route_rows: usize,
-    /// `None` commits state only.
+    /// Resident head (`None` commits state only). Lane epochs use [`LaneRows::capture`].
     pub head: Option<EpochHead<'a>>,
     /// `Some(row)`: the one Decode token is the device argmax of `row` as
     /// the previous epoch left it (`tokens` holds a placeholder).
@@ -130,21 +130,38 @@ pub enum EpochRecipe {
     /// the family's lane-row kernel choices. Rows may drift from the
     /// singleton's (`serve.batch_exact`).
     LaneRows,
-    /// Rows of the row-exact class: the family runs a per-request singleton
-    /// sub-program for each row in order, on that row's lane, so every row
+    /// Rows of the row-exact class: dispatch runs the bound singleton
+    /// sub-program for each compact row in order, on that row's lane, so every row
     /// is byte-equal to the singleton's row. A family whose layers are not
     /// all batch-exact runs its whole decode program per row; a family can
     /// batch only its byte-identical super-ops.
     ExactLaneRows,
 }
 
-/// The rows of a lane epoch ([`EpochInput::lanes`]). The family owns the
-/// lanes' state ([`crate::lane_store::LaneStateFamily`]) and addresses lane
-/// `l` by its index. The head writes row `r`'s logits at `r * vocab` of
+/// Lane-major KV arenas in the family's binding order. Each lane owns
+/// `lane_capacity` consecutive positions in every arena.
+pub struct LaneSlots {
+    pub arenas: Vec<crate::llama::KvCache>,
+    pub lane_capacity: usize,
+}
+
+/// AR picks and logits use the one-row head. Hidden rows select the
+/// batched verify head, even when the caller only needs its picks.
+#[derive(Clone, Copy)]
+pub enum LaneCapture<'a> {
+    Head(EpochHead<'a>),
+    Hidden(&'a GpuTensor),
+}
+
+/// The rows of a lane epoch ([`EpochInput::lanes`]). The store owns the
+/// arenas and the family binds each lane by index. The head writes
+/// row `r`'s logits at `r * vocab` of
 /// [`EpochHead::logits`] and its argmax at `r` of [`EpochHead::top1`].
 #[derive(Clone, Copy)]
 pub struct LaneRows<'a> {
     pub recipe: EpochRecipe,
+    pub slots: &'a LaneSlots,
+    pub capture: LaneCapture<'a>,
     /// The position of each row in its lane.
     pub positions: &'a [usize],
     /// `None`: row `r` is lane `r` in a tile padded to the highest lane in

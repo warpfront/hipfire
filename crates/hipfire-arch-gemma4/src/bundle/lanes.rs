@@ -43,7 +43,7 @@ use hipfire_config::LaneRowExact;
 use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
-    EpochHead, EpochRecipe, LaneRows, LaneTransferError, LaneWindow,
+    EpochHead, EpochRecipe, LaneCapture, LaneRows, LaneSlots, LaneTransferError, LaneWindow,
 };
 use hipfire_runtime::multi_gpu::executor::Result;
 use hipfire_runtime::multi_gpu::Gpus;
@@ -56,12 +56,8 @@ struct LaneKv {
     kv_full: KvCache,
 }
 
-/// The staged lanes' state: the K/V arenas and each lane's views and
-/// drafter fork.
+/// Views of the store's arenas and each lane's drafter fork.
 pub(super) struct Gemma4Lanes {
-    /// Lane-major arenas of `lanes.len() * max_seq` rows per slot.
-    arena_sliding: KvCache,
-    arena_full: KvCache,
     lanes: Vec<LaneKv>,
     /// Window lanes: each lane's drafter fork; empty on AR lanes.
     drafters: Vec<Gemma4Drafter>,
@@ -75,8 +71,6 @@ impl Gemma4Lanes {
         for drafter in self.drafters {
             drafter.free_gpu(gpu);
         }
-        let _ = self.arena_sliding.free_gpu(gpu);
-        let _ = self.arena_full.free_gpu(gpu);
         if let Some(hidden) = self.verify_hidden {
             let _ = gpu.free_tensor(hidden);
         }
@@ -143,7 +137,7 @@ fn shares_verify(shared: bool, exact: LaneRowExact, lanes: usize, block_rows: us
     shared && exact == LaneRowExact::Off && lanes >= SHARED_VERIFY_MIN_LANES && block_rows <= 64
 }
 
-/// Run lane epoch `rows` over the staged lanes into `head`: one shared
+/// Bind the lane epoch's forward and capture: one shared
 /// forward ([`EpochRecipe::LaneRows`]), or each row as the one-row decode on
 /// its lane's caches ([`EpochRecipe::ExactLaneRows`]).
 #[allow(clippy::too_many_arguments)]
@@ -155,41 +149,55 @@ pub(super) fn run_lane_epoch(
     gpu: &mut Gpu,
     tokens: &[u32],
     rows: &LaneRows<'_>,
-    head: EpochHead<'_>,
+    picks: Option<&mut Vec<u32>>,
 ) -> Result<()> {
     match rows.recipe {
-        EpochRecipe::LaneRows => forward::forward_lane_rows(
-            cfg,
-            weights,
-            state,
-            gpu,
-            tokens,
-            &forward::LaneRows {
-                kv_sliding: &staged.arena_sliding,
-                kv_full: &staged.arena_full,
-                positions: rows.positions,
-                active_mask: rows.active_mask,
-                row_lanes: rows.row_slot,
-                head: Some(head),
-            },
-            None,
-            None,
-            None,
-        ),
-        EpochRecipe::ExactLaneRows => {
-            let lanes = rows
-                .row_slot
-                .ok_or("gemma4 exact lane rows name their lanes")?;
-            for (row, ((&token, &position), &lane)) in
-                tokens.iter().zip(rows.positions).zip(lanes).enumerate()
-            {
-                let lane = staged
-                    .lanes
-                    .get_mut(lane)
-                    .ok_or_else(|| format!("gemma4 lane {lane} is not staged"))?;
-                step_one(cfg, weights, state, gpu, lane, token, position, &head, row)?;
+        EpochRecipe::LaneRows => {
+            let [kv_sliding, kv_full] = rows.slots.arenas.as_slice() else {
+                return Err("gemma4 requires sliding and full KV arenas".into());
+            };
+            if rows.slots.lane_capacity != state.max_seq {
+                return Err("gemma4 lane capacity differs from the resident KV".into());
             }
-            Ok(())
+            let (head, hidden) = match rows.capture {
+                LaneCapture::Head(head) => (Some(head), None),
+                LaneCapture::Hidden(hidden) => (None, Some(hidden)),
+            };
+            forward::forward_lane_rows(
+                cfg,
+                weights,
+                state,
+                gpu,
+                tokens,
+                &forward::LaneRows {
+                    kv_sliding,
+                    kv_full,
+                    positions: rows.positions,
+                    active_mask: rows.active_mask,
+                    row_lanes: rows.row_slot,
+                    head,
+                },
+                hidden,
+                picks,
+                None,
+            )
+        }
+        EpochRecipe::ExactLaneRows => {
+            let LaneCapture::Head(head) = rows.capture else {
+                return Err("gemma4 exact decode requires a one-row head".into());
+            };
+            hipfire_dispatch::pipeline::singleton::run(
+                tokens,
+                rows.positions,
+                rows.row_slot,
+                |row, lane, token, position| {
+                    let lane = staged
+                        .lanes
+                        .get_mut(lane)
+                        .ok_or_else(|| format!("gemma4 lane {lane} is not staged"))?;
+                    step_one(cfg, weights, state, gpu, lane, token, position, &head, row)
+                },
+            )
         }
     }
 }
@@ -231,24 +239,7 @@ fn step_one(
 }
 
 impl LaneStateFamily for Gemma4Bundle {
-    /// Lanes shaped like the resident caches in lane-major arenas, with a
-    /// fork of the load's EAGLE `drafter` each. Q8 caches only (a park
-    /// copies Q8 rows).
-    fn alloc_lane_state(
-        &mut self,
-        gpu: &mut Gpu,
-        n: usize,
-        _exact: LaneRowExact,
-        drafter: Option<&mut dyn Speculator>,
-    ) -> Result<LaneAlloc> {
-        let drafter = match drafter {
-            None => None,
-            Some(spec) => Some(
-                spec.drafter_any_mut()
-                    .and_then(|any| any.downcast_mut::<Gemma4Drafter>())
-                    .ok_or("gemma4 window lanes take the Gemma 4 EAGLE drafter")?,
-            ),
-        };
+    fn lane_slots(&self, gpu: &mut Gpu, n: usize) -> Result<LaneSlots> {
         let (sliding, full) = (&self.state.kv_sliding, &self.state.kv_full);
         if !(sliding.quant_q8 && full.quant_q8) {
             return Err("gemma4 engine lanes need Q8 KV caches".into());
@@ -261,6 +252,35 @@ impl LaneStateFamily for Gemma4Bundle {
                 return Err(error);
             }
         };
+        Ok(LaneSlots {
+            arenas: vec![arena_sliding, arena_full],
+            lane_capacity: sliding.max_seq,
+        })
+    }
+
+    /// Lanes shaped like the resident caches in lane-major arenas, with a
+    /// fork of the load's EAGLE `drafter` each. Q8 caches only (a park
+    /// copies Q8 rows).
+    fn alloc_lane_state(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        slots: &LaneSlots,
+        _exact: LaneRowExact,
+        drafter: Option<&mut dyn Speculator>,
+    ) -> Result<LaneAlloc> {
+        let drafter = match drafter {
+            None => None,
+            Some(spec) => Some(
+                spec.drafter_any_mut()
+                    .and_then(|any| any.downcast_mut::<Gemma4Drafter>())
+                    .ok_or("gemma4 window lanes take the Gemma 4 EAGLE drafter")?,
+            ),
+        };
+        let (sliding, full) = (&self.state.kv_sliding, &self.state.kv_full);
+        let [arena_sliding, arena_full] = slots.arenas.as_slice() else {
+            return Err("gemma4 requires sliding and full KV arenas".into());
+        };
         // The lane attention sizes its LDS by one lane's rows.
         let head_dim = sliding.head_dim.max(full.head_dim);
         let lds_ok =
@@ -270,29 +290,23 @@ impl LaneStateFamily for Gemma4Bundle {
         let verify_hidden = match drafter.as_deref() {
             Some(drafter) if shared => {
                 let rows = n * (drafter.k() + 1);
-                match gpu.zeros(&[rows * self.config.dim], DType::F32) {
-                    Ok(hidden) => Some(hidden),
-                    Err(error) => {
-                        let _ = arena_sliding.free_gpu(gpu);
-                        let _ = arena_full.free_gpu(gpu);
-                        return Err(format!("gemma4 lane verify hidden: {error:?}"));
-                    }
-                }
+                Some(
+                    gpu.zeros(&[rows * self.config.dim], DType::F32)
+                        .map_err(|error| format!("gemma4 lane verify hidden: {error:?}"))?,
+                )
             }
             _ => None,
         };
         let mut staged = Gemma4Lanes {
-            arena_sliding,
-            arena_full,
             lanes: Vec::with_capacity(n),
             drafters: Vec::new(),
             verify_hidden,
         };
         for i in 0..n {
-            let lane = lane_view(gpu, &staged.arena_sliding, sliding, i).and_then(|kv_sliding| {
+            let lane = lane_view(gpu, arena_sliding, sliding, i).and_then(|kv_sliding| {
                 let lane = LaneKv {
                     kv_sliding,
-                    kv_full: lane_view(gpu, &staged.arena_full, full, i)?,
+                    kv_full: lane_view(gpu, arena_full, full, i)?,
                 };
                 let fork = drafter.as_deref().map(|d| d.fork(gpu)).transpose()?;
                 Ok((lane, fork))
@@ -487,23 +501,22 @@ impl Gemma4Bundle {
             .ok_or("gemma4 window lanes have no shared verify rows")?
             .try_sub_offset(0, n * dim)?;
         let mut picks = Vec::with_capacity(n);
-        forward::forward_lane_rows(
+        run_lane_epoch(
             &self.config,
             &self.weights,
             &mut self.state,
+            staged,
             gpu,
             &tokens,
-            &forward::LaneRows {
-                kv_sliding: &staged.arena_sliding,
-                kv_full: &staged.arena_full,
+            &LaneRows {
+                recipe: EpochRecipe::LaneRows,
+                slots: store.slots(),
+                capture: LaneCapture::Hidden(&hidden),
                 positions: &positions,
                 active_mask: u64::MAX >> (64 - n),
-                row_lanes: Some(&row_lanes),
-                head: None,
+                row_slot: Some(&row_lanes),
             },
-            Some(&hidden),
             Some(&mut picks),
-            None,
         )?;
         let eos = self.eos_tok;
         let mut windows = Vec::with_capacity(blocks.len());

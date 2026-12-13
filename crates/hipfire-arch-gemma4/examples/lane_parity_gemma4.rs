@@ -42,6 +42,38 @@ fn argmax(row: &[f32]) -> u32 {
     best as u32
 }
 
+const CUT: [usize; 8] = [0, 32, 8, 16, 24, 4, 28, 12];
+
+fn validate_schedule(lanes: usize, decode: usize, pick_mode: &str) -> Result<(), &'static str> {
+    if !matches!(pick_mode, "top1" | "logits" | "mixed") {
+        return Err("--pick must be top1, logits, or mixed");
+    }
+    if lanes == 0 {
+        return Err("--lanes must be positive");
+    }
+    for &cut in CUT.iter().take(lanes.min(CUT.len())) {
+        if !matches!(decode.checked_sub(cut), Some(rows) if rows > 0) {
+            return Err("--decode must exceed every active lane cut");
+        }
+    }
+    // The cut table repeats every eight lanes, and later lanes have larger bounds.
+    for i in lanes.saturating_sub(CUT.len())..lanes {
+        let remaining = decode - CUT[i % CUT.len()];
+        let join_step = i.checked_mul(3).ok_or("lane schedule overflows")?;
+        let _last_step = join_step
+            .checked_add(remaining)
+            .ok_or("lane schedule overflows")?;
+        let prompt_len = i
+            .checked_mul(5)
+            .and_then(|n| n.checked_add(12))
+            .ok_or("lane prompt length overflows")?;
+        let _end_position = prompt_len
+            .checked_add(remaining)
+            .ok_or("lane position overflows")?;
+    }
+    Ok(())
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     let arg = |name: &str| {
@@ -54,6 +86,11 @@ fn main() {
     let pick_mode = arg("--pick").unwrap_or_else(|| "mixed".into());
     let max_seq: usize = arg("--max-seq").map_or(2048, |s| s.parse().unwrap());
     let decode: usize = arg("--decode").map_or(48, |s| s.parse().unwrap());
+
+    if let Err(error) = validate_schedule(lanes, decode, &pick_mode) {
+        eprintln!("invalid lane schedule: {error}");
+        std::process::exit(2);
+    }
 
     let mut gpu = rdna_compute::Gpu::init().expect("gpu");
     let hfq = HfqFile::open(std::path::Path::new(&model)).expect("open");
@@ -68,27 +105,31 @@ fn main() {
 
     // Request `i`: a prompt of `12 + 5 i` tokens joins at step `3 i` and
     // decodes `decode` rows, minus a per-request cut (lane 1 ends first).
-    let cut = [0, 32, 8, 16, 24, 4, 28, 12];
     let prompt = |i: usize| -> Vec<u32> {
         std::iter::once(cfg.bos_token)
-            .chain((1..12 + 5 * i).map(|j| 100 + ((i * 7919 + j * 104_729) % 20_000) as u32))
+            .chain((1..12 + 5 * i).map(|j| {
+                // Reduce the indices first so the token pattern cannot overflow.
+                let offset = ((i % 20_000) * 7_919 + (j % 20_000) * 4_729) % 20_000;
+                100 + offset as u32
+            }))
             .collect()
     };
     let pick = |i: usize| match pick_mode.as_str() {
         "top1" => LanePick::Top1,
         "logits" => LanePick::SampledLogits,
-        _ => [
+        "mixed" => [
             LanePick::Top1,
             LanePick::SampledLogits,
             LanePick::GreedyLogits,
         ][i % 3],
+        _ => unreachable!("pick mode validated before GPU setup"),
     };
     // (tag, next token, remaining rows, position)
     let mut live: Vec<(u64, u32, usize, usize)> = Vec::new();
     let mut joined = 0;
     let mut step = 0;
     while joined < lanes || !live.is_empty() {
-        while joined < lanes && 3 * joined <= step {
+        while joined < lanes && joined <= step / 3 {
             let i = joined;
             let prompt = prompt(i);
             let logits = bundle
@@ -100,7 +141,7 @@ fn main() {
                 prompt.len(),
                 fnv(logits.iter().flat_map(|v| v.to_le_bytes()))
             );
-            let remaining = decode - cut[i % cut.len()];
+            let remaining = decode - CUT[i % CUT.len()];
             MeshLanes::park(
                 &mut bundle,
                 &mut gpus,
@@ -156,5 +197,21 @@ fn main() {
         }
         live.retain(|entry| entry.2 > 0);
         step += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_schedule;
+
+    #[test]
+    fn rejects_invalid_pick_short_rows_and_overflow() {
+        assert!(validate_schedule(1, 48, "unknown").is_err());
+        for decode in [0, 31, 32] {
+            assert!(validate_schedule(2, decode, "top1").is_err());
+        }
+        assert!(validate_schedule(2, 33, "top1").is_ok());
+        assert!(validate_schedule(usize::MAX, 48, "top1").is_err());
+        assert!(validate_schedule(2, usize::MAX, "top1").is_err());
     }
 }
