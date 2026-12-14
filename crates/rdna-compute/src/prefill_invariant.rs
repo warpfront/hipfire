@@ -509,6 +509,16 @@ impl Gpu {
         self.qwen4_qsa_splitk_q8_long
     }
 
+    pub fn with_qwen4_singleton_ar<T>(&mut self, forward: impl FnOnce(&mut Self) -> T) -> T {
+        if !self.flags.gfx1030_qsa_ar_select && !self.flags.gfx1030_qsa_ar_attend {
+            return forward(self);
+        }
+        let prior = std::mem::replace(&mut self.qwen4_singleton_ar, true);
+        let result = forward(self);
+        self.qwen4_singleton_ar = prior;
+        result
+    }
+
     /// Set the verify forward's row-exact rows (`0` = not in a verify
     /// forward); returns the previous value.
     #[inline]

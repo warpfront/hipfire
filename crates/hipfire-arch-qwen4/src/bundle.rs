@@ -4916,11 +4916,14 @@ impl Qwen4Bundle {
         let mut forward = self.execution.take().ok_or_else(|| {
             BundleError::Forward("Qwen4 forward resources are not attached".to_string())
         })?;
-        let result = forward
-            .forward_token(self, gpu, token, logits, top1)
-            .map_err(|error| BundleError::Forward(error.to_string()));
+        // EP fanout temporarily detaches the mesh, but leaves rank placement intact.
+        let result = if forward.ep_placement().is_none() {
+            gpu.with_qwen4_singleton_ar(|gpu| forward.forward_token(self, gpu, token, logits, top1))
+        } else {
+            forward.forward_token(self, gpu, token, logits, top1)
+        };
         self.execution = Some(forward);
-        result
+        result.map_err(|error| BundleError::Forward(error.to_string()))
     }
 
     /// [`Self::forward_token`] of `token`, or (`None`) of the GPU argmax of
@@ -4941,11 +4944,13 @@ impl Qwen4Bundle {
         let mut forward = self.execution.take().ok_or_else(|| {
             BundleError::Forward("Qwen4 forward resources are not attached".to_string())
         })?;
-        let result = forward
-            .forward_token_or_argmax(self, gpu, token, logits)
-            .map_err(|error| BundleError::Forward(error.to_string()));
+        let result = if forward.ep_placement().is_none() {
+            gpu.with_qwen4_singleton_ar(|gpu| forward.forward_token_or_argmax(self, gpu, token, logits))
+        } else {
+            forward.forward_token_or_argmax(self, gpu, token, logits)
+        };
         self.execution = Some(forward);
-        result
+        result.map_err(|error| BundleError::Forward(error.to_string()))
     }
 
     /// Run a token sequence through the shared execution owner.  The forward
