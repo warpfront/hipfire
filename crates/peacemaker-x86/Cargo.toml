@@ -1,0 +1,14 @@
+[package]
+name = "peacemaker-x86"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PeaceMaker for x86-64 (Zen 5): a small offline typed emitter for one SysV leaf. Typed forms, byte codec, ELF ET_REL adapter and a deterministic GNU ar writer. A toolchain proof; never a runtime dependency."
+publish = false
+
+[dependencies]
+object = { version = "0.38", default-features = false, features = ["read", "write"] }
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

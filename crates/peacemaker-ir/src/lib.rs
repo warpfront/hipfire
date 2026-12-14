@@ -796,12 +796,13 @@ mod tests {
     /// through normal (non-dev, non-build) dependency edges. `peacemaker-npu` is
     /// deliberately absent: it is the sanctioned runtime hardware builder, and
     /// its own normal children are still traversed and checked.
-    const FORBIDDEN_GPU_COMPILER_CRATES: [&str; 5] = [
+    const FORBIDDEN_GPU_COMPILER_CRATES: [&str; 6] = [
         "peacemaker-ir",
         "peacemaker-lift",
         "peacemaker-author",
         "peacemaker-isa",
         "peacemaker-rip",
+        "peacemaker-x86",
     ];
 
     /// Walks only normal (`dep_kinds.kind == null`) edges of a `cargo metadata`
@@ -860,7 +861,13 @@ mod tests {
     fn runtime_dependency_graph_does_not_include_peacemaker() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
         let output = Command::new("cargo")
-            .args(["metadata", "--format-version", "1", "--manifest-path"])
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--all-features",
+                "--manifest-path",
+            ])
             .arg(manifest)
             .output()
             .expect("cargo metadata");
@@ -876,6 +883,8 @@ mod tests {
             "rdna-compute",
             "railgun-corpus",
             "railgun",
+            "hipfire-cpu",
+            "hipfire-dispatch",
         ] {
             if let Some(reached) = runtime_reached_gpu_compiler(&meta, root) {
                 panic!("{root} reaches GPU compiler crate {reached} through normal dependencies");

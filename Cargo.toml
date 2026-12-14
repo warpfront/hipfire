@@ -70,6 +70,7 @@ members = [
     "crates/hipfire-xdna",
     "crates/peacemaker-npu",
     "crates/peacemaker-cdna",
+    "crates/peacemaker-x86",
     "crates/npu-tools",
     "crates/xtask",
 ]
@@ -122,6 +123,9 @@ opt-level = 3
 [profile.dev.package.peacemaker-lift]
 opt-level = 3
 
+[profile.dev.package.peacemaker-x86]
+opt-level = 3
+
 # CI test/build profile (`cargo test --profile ci`, see .github/workflows/ci.yml).
 #
 # The GPU-free CI job runs exhaustive CPU oracle/emulator tests (the rowtile
@@ -159,6 +163,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.ci.package.peacemaker-npu]
+opt-level = 3
+
+[profile.ci.package.peacemaker-x86]
 opt-level = 3
 
 [profile.ci.package.hipfire-cpu]
