@@ -1330,7 +1330,8 @@ impl Dflash2Lane {
     /// drafts) at the context's end; `rows` holds at least their feature
     /// rows, in order.
     pub fn commit(&mut self, rows: &[f32], tokens: &[u32]) -> Result<(), String> {
-        let elems = tokens.len() * self.row_elems();
+        let row_elems = self.row_elems();
+        let elems = tokens.len() * row_elems;
         if rows.len() < elems {
             return Err(format!(
                 "Dflash2Lane: {} feature floats, the commit of {} tokens needs {elems}",
@@ -1338,12 +1339,8 @@ impl Dflash2Lane {
                 tokens.len()
             ));
         }
-        self.rows.extend_from_slice(&rows[..elems]);
+        self.base += append_lane_features(&mut self.rows, &rows[..elems], row_elems, self.window);
         self.tokens.extend_from_slice(tokens);
-        if let Some(window) = self.window {
-            let row_elems = self.row_elems();
-            self.base += trim_feature_rows(&mut self.rows, row_elems, window);
-        }
         Ok(())
     }
 
@@ -1644,6 +1641,19 @@ pub fn trim_feature_rows(rows: &mut Vec<f32>, row_elems: usize, keep: usize) -> 
     drop
 }
 
+/// Only the previous window is final. A stop can still undo all but the
+/// seed of this commit, so evict old rows before appending the new ones.
+fn append_lane_features(
+    rows: &mut Vec<f32>,
+    committed: &[f32],
+    row_elems: usize,
+    window: Option<usize>,
+) -> usize {
+    let dropped = window.map_or(0, |keep| trim_feature_rows(rows, row_elems, keep));
+    rows.extend_from_slice(committed);
+    dropped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1761,6 +1771,28 @@ mod tests {
             "keep 0 never trims"
         );
     }
+    #[test]
+    fn terminal_trim_preserves_live_draft_resume_after_full_lane_commit() {
+        const WINDOW: usize = 2048;
+        // Cross the eviction threshold, then repeat with eviction already due.
+        for start in [4093, 4097] {
+            let mut rows: Vec<_> = (0..start).map(|i| i as f32).collect();
+            let block: [f32; 8] = std::array::from_fn(|i| (start + i) as f32);
+            let base = append_lane_features(&mut rows, &block, 1, Some(WINDOW));
+            // Keep the seed, flush the stop, and resume with one new token.
+            rows.truncate(start + 1 - base);
+            rows.push((start + 1) as f32);
+            let end = start + 2;
+            let prompt = vec![1; end + 1];
+            assert_eq!(
+                draft_resume_base(&prompt[..end], base, Some(WINDOW), &prompt, end),
+                Some(base)
+            );
+            let first = prompt.len() - WINDOW;
+            assert_eq!(rows[first - base], first as f32);
+        }
+    }
+
     #[test]
     fn lane_parking_requires_a_greedy_neutral_aligned_context() {
         assert!(lane_context_is_parkable(false, false, 4, 0, 20, 20, 20, 20));

@@ -1775,6 +1775,18 @@ impl DflashTurn<'_> {
 #[test]
 #[ignore = "needs a HIP GPU, HIPFIRE_SESSION_CACHE_MODEL and HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT"]
 fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
+    check_full_lane_window(false);
+}
+
+/// A full commit crosses the draft's 4096-row eviction threshold. A stop
+/// after one token and a one-token follow-up still need feature row 2048.
+#[test]
+#[ignore = "needs a HIP GPU, HIPFIRE_SESSION_CACHE_MODEL and HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT"]
+fn dflash2_lane_terminal_stop_preserves_live_draft_at_eviction_boundary() {
+    check_full_lane_window(true);
+}
+
+fn check_full_lane_window(at_eviction: bool) {
     let draft = std::env::var(DFLASH2_DRAFT_ENV)
         .unwrap_or_else(|_| panic!("{DFLASH2_DRAFT_ENV} must name the Flash-Next DFlash2 draft"));
     let trim = std::env::var("HIPFIRE_SESSION_CACHE_LANE_TRIM").as_deref() != Ok("off");
@@ -1812,7 +1824,17 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
     // The text and continuation of the singleton test.
     let text: Vec<String> = (1..=1700).map(|i| i.to_string()).collect();
     let a = tokenizer.encode(&text.join(", "));
+    let a = if at_eviction {
+        &a[a.len() - 4093..]
+    } else {
+        &a[..]
+    };
     let suffix = tokenizer.encode(" And now count backwards from 50:");
+    let suffix = if at_eviction {
+        &suffix[..1]
+    } else {
+        &suffix[..]
+    };
 
     // The request's prompt on the resident state, then its windows in lane
     // `tag`, window `i` with at most `cap(i)` drafts, until `pick`: the
@@ -1825,10 +1847,10 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
                        cap: &dyn Fn(usize) -> usize,
                        pick: &dyn Fn(usize, &LaneWindow) -> bool| {
         let first = spec
-            .prefill(&mut gpus.devices[0], bundle, &a, &a, 0, false, None, &never)
+            .prefill(&mut gpus.devices[0], bundle, a, a, 0, false, None, &never)
             .and_then(|outcome| outcome.into_first_token())
             .expect("DFlash2 prefill");
-        MeshLanes::park_window(bundle, gpus, tag, &a, &[first], spec, 512).expect("lane park");
+        MeshLanes::park_window(bundle, gpus, tag, a, &[first], spec, 512).expect("lane park");
         spec.reset(&mut gpus.devices[0])
             .expect("parked drafter reset");
         let mut stream = vec![first];
@@ -1857,16 +1879,21 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
         before.last().unwrap()
     );
     let turn = DflashTurn {
-        prompt: &a,
+        prompt: a,
         before: &before,
         window: &window,
-        suffix: &suffix,
+        suffix,
     };
-    let logits = gpus.devices[0]
-        .alloc_tensor(&[vocab], DType::F32)
-        .expect("AR logits");
     let mut mismatches = Vec::new();
-    for n in 1..=window.len() {
+    if at_eviction {
+        assert_eq!(
+            (k, window.len()),
+            (0, 8),
+            "the first commit must cross 4096"
+        );
+    }
+    let last = if at_eviction { 1 } else { window.len() };
+    for n in 1..=last {
         if n == window.len() {
             // No stop inside: nothing to trim, the run is its own reference.
             // Its distance from AR (a lane row is not AR's decode row) is
@@ -1884,7 +1911,11 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
                 Some(&mut *spec),
             )
             .expect("full window record");
+            let logits = gpus.devices[0]
+                .alloc_tensor(&[vocab], DType::F32)
+                .expect("AR logits");
             let _ = turn.against_ar(spec, &mut bundle, &mut gpus.devices[0], &logits, n);
+            gpus.devices[0].free_tensor(logits).expect("free logits");
             continue;
         }
         // Run window `k` in lane `tag` with at most `drafts` drafts; its
@@ -1933,7 +1964,6 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
          (n, differing state parts (0 = metadata), repaired next, reference next): {mismatches:?}"
     );
     let gpu = &mut gpus.devices[0];
-    gpu.free_tensor(logits).expect("free logits");
     speculator.free(gpu);
     bundle.free_gpu(gpu).expect("free bundle");
 }
@@ -1947,6 +1977,7 @@ fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
 /// same state and next turn as the same epoch with that lane's window capped
 /// to `n - 1` drafts (a window that ends at the stop). The control
 /// `HIPFIRE_SESSION_CACHE_LANE_TRIM=off` must fail.
+#[cfg(feature = "lab")]
 #[test]
 #[ignore = "needs a HIP GPU, HIPFIRE_SESSION_CACHE_MODEL and HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT"]
 fn dflash2_lane_terminal_stop_partial_window_second_lane_on_flash_next() {
@@ -1971,14 +2002,11 @@ fn dflash2_lane_terminal_stop_partial_window_second_lane_on_flash_next() {
     let rows = speculator
         .block_size()
         .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS);
+    let eos = tokenizer
+        .special_token_id("<|im_end|>")
+        .expect("Flash-Next EOS");
     bundle
-        .stage_lanes_external(
-            &mut gpus.devices[0],
-            2,
-            2,
-            rows,
-            tokenizer.special_token_id("<|im_end|>"),
-        )
+        .stage_lanes_external(&mut gpus.devices[0], 2, 2, rows, Some(eos))
         .expect("DFlash2 lanes");
     let spec = speculator.as_mut();
     let never = || false;
@@ -1993,17 +2021,14 @@ fn dflash2_lane_terminal_stop_partial_window_second_lane_on_flash_next() {
     ];
     let suffix = tokenizer.encode(" Now summarize that in one sentence:");
 
-    // Each prompt on the resident state, then lane `tags[i]`; then epochs of
-    // both lanes, lane `i` of epoch `e` with at most `cap(e, i)` drafts,
-    // until `pick`: the epoch's index, each lane's generated tokens before it
-    // (ending with its seed) and each lane's committed window.
+    // Find a rejected draft on lane 1, or replay that epoch with a draft cap.
+    // Return the epoch, both streams through their seeds and the two windows.
     type Picked = (usize, Vec<Vec<u32>>, Vec<Vec<u32>>);
     let epochs = |spec: &mut dyn Speculator,
                   bundle: &mut Qwen4Bundle,
                   gpus: &mut Gpus,
                   tags: [u64; 2],
-                  cap: &dyn Fn(usize, usize) -> usize,
-                  pick: &dyn Fn(usize, &[LaneWindow]) -> bool|
+                  replay: Option<(usize, usize)>|
      -> Picked {
         let mut streams = Vec::new();
         for (prompt, &tag) in prompts.iter().zip(&tags) {
@@ -2027,13 +2052,28 @@ fn dflash2_lane_terminal_stop_partial_window_second_lane_on_flash_next() {
             streams.push(vec![first]);
         }
         for index in 0..256 {
-            let windows = MeshLanes::step_windows(
-                bundle,
-                gpus,
-                &[(tags[0], cap(index, 0)), (tags[1], cap(index, 1))],
-            )
-            .expect("lane epoch");
-            if pick(index, &windows) {
+            let drafts = match replay {
+                Some((epoch, cap)) if epoch == index => cap,
+                _ => usize::MAX,
+            };
+            let windows =
+                MeshLanes::step_windows(bundle, gpus, &[(tags[0], usize::MAX), (tags[1], drafts)])
+                    .expect("lane epoch");
+            // A short proposal can be fully accepted. Only a shorter commit
+            // without EOS proves that a rejected draft caused the first rollback.
+            let picked = match replay {
+                Some((epoch, _)) => index == epoch,
+                None => {
+                    index >= 2
+                        && !windows[1].committed.contains(&eos)
+                        && bundle
+                            .lab_retained_window_rows(tags[1])
+                            .is_some_and(|(begin, width)| {
+                                begin > 0 && (3..width).contains(&windows[1].committed.len())
+                            })
+                }
+            };
+            if picked {
                 return (
                     index,
                     streams,
@@ -2046,25 +2086,21 @@ fn dflash2_lane_terminal_stop_partial_window_second_lane_on_flash_next() {
         }
         panic!("no DFlash2 lane epoch in 256 matched");
     };
-    let whole = |_: usize, _: usize| usize::MAX;
-
-    // Lane 1's window: at index 2 or later, at least 3 rows consumed, fewer
-    // than the block (a rejected draft).
-    let (k, before, windows) = epochs(spec, &mut bundle, &mut gpus, [0, 1], &whole, &|i, w| {
-        i >= 2 && (3..rows).contains(&w[1].committed.len())
-    });
-    MeshLanes::free_lane(&mut bundle, 0);
-    MeshLanes::free_lane(&mut bundle, 1);
-    let window = windows[1].clone();
+    let (k, before, windows) = epochs(spec, &mut bundle, &mut gpus, [0, 1], None);
+    let (row_begin, verified_rows) = bundle.lab_retained_window_rows(1).expect("retained verify");
+    let window = &windows[1];
+    assert!(row_begin > 0 && window.len() < verified_rows);
     println!(
-        "epoch {k}: lane 1 at {}: seed {}, committed {window:?} of {rows} rows, trim {trim}",
+        "epoch {k}: lane 1 at {}: seed {}, row_begin {row_begin}, committed {window:?} of {verified_rows} verified rows, trim {trim}",
         prompts[1].len() + before[1].len() - 1,
         before[1].last().unwrap()
     );
+    MeshLanes::free_lane(&mut bundle, 0);
+    MeshLanes::free_lane(&mut bundle, 1);
     let turn = DflashTurn {
         prompt: &prompts[1],
         before: &before[1],
-        window: &window,
+        window,
         suffix: &suffix,
     };
     let mut mismatches = Vec::new();
@@ -2075,15 +2111,14 @@ fn dflash2_lane_terminal_stop_partial_window_second_lane_on_flash_next() {
         let mut lane_turn = |drafts: usize, trim_to: Option<usize>| {
             let tags = [tag, tag + 1];
             tag += 2;
-            let cap = |i: usize, lane: usize| {
-                if i == k && lane == 1 {
-                    drafts
-                } else {
-                    usize::MAX
-                }
-            };
-            let (_, again, w) = epochs(spec, &mut bundle, &mut gpus, tags, &cap, &|i, _| i == k);
+            let (_, again, w) = epochs(spec, &mut bundle, &mut gpus, tags, Some((k, drafts)));
             assert_eq!(again, before, "the rerun reproduces the history");
+            if trim_to.is_some() {
+                assert_eq!(
+                    bundle.lab_retained_window_rows(tags[1]),
+                    Some((row_begin, verified_rows))
+                );
+            }
             assert_eq!(
                 (w[0].as_slice(), w[1].as_slice()),
                 (

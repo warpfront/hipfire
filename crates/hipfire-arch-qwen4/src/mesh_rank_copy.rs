@@ -1047,6 +1047,14 @@ pub(crate) struct RetainedWindow {
     row_begin: usize,
 }
 
+impl RetainedWindow {
+    /// Lab: `(row_begin, verified_rows)` from this retained verify.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_diagnostics(&self) -> (usize, usize) {
+        (self.row_begin, self.rows.len())
+    }
+}
+
 /// The target half of a verify window on a head-free lane: the ring rollback
 /// to the consumed rows and the target ticket's validation (no head, no
 /// pending hidden: a head-free lane never drafts again). `row_begin`: the

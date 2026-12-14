@@ -365,6 +365,16 @@ impl Qwen4Bundle {
         self.dflash.is_some() && self.lanes().is_some_and(|store| store.external_rows() > 1)
     }
 
+    /// Lab: `(row_begin, verified_rows)` of a lane's retained multi-row verify.
+    #[cfg(feature = "lab")]
+    pub fn lab_retained_window_rows(&self, tag: u64) -> Option<(usize, usize)> {
+        self.lanes()?
+            .lane(&lane_epoch(tag))?
+            .retained
+            .as_ref()
+            .map(crate::mesh_rank_copy::RetainedWindow::lab_diagnostics)
+    }
+
     /// DFlash2 contexts of lanes released elsewhere (a poisoned step) become
     /// spares.
     fn settle_dflash_lanes(&mut self) {
