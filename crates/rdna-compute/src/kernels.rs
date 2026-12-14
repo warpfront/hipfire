@@ -5067,15 +5067,61 @@ pub fn qwen4_moe_sym_check_gfx1100_src() -> &'static str {
 /// the same six outputs as [`MOE_SCATTER_FUSED_TOP10_SRC`].
 pub const QWEN4_MOE_SCATTER_STABLE_TOP10_SRC: &str =
     include_str!("../../../kernels/src/qwen4_moe_scatter_stable_top10.hip");
-/// Removes exactly one occurrence of the arch guard text `guard` from `src` and nothing else (the
-/// assembler of the gfx1100 slab sources; panics when the guard text drifted from the source).
+/// Canonicalize CRLF to LF, then remove exactly one occurrence of the arch guard text `guard`.
+/// The gfx1100 slab assembler still panics when the guard text drifted from the source.
 fn strip_exact_arch_guard(src: &str, guard: &str) -> String {
+    let normalized;
+    let src = if src.contains("\r\n") {
+        normalized = src.replace("\r\n", "\n");
+        normalized.as_str()
+    } else {
+        src
+    };
     assert_eq!(
         src.matches(guard).count(),
         1,
         "the arch guard text drifted from the source"
     );
     src.replacen(guard, "", 1)
+}
+
+#[cfg(test)]
+mod arch_guard_tests {
+    use super::*;
+
+    #[test]
+    fn crlf_sources_produce_the_same_gfx1100_kernel_text() {
+        for (src, guard) in [
+            (
+                QWEN4_MOE_SYM_CHECK_GFX1201_SRC,
+                QWEN4_MOE_SYM_CHECK_GFX1201_ARCH_GUARD,
+            ),
+            (
+                QWEN4_MOE_SCATTER_STABLE_TOP10_SRC,
+                QWEN4_MOE_SCATTER_STABLE_TOP10_ARCH_GUARD,
+            ),
+            (QWEN4_SLAB_UNION_PLAN_SRC, QWEN4_SLAB_UNION_PLAN_ARCH_GUARD),
+        ] {
+            let expected = strip_exact_arch_guard(src, guard);
+            assert_eq!(expected, src.replacen(guard, "", 1));
+            assert_eq!(
+                strip_exact_arch_guard(&src.replace('\n', "\r\n"), guard),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the arch guard text drifted from the source")]
+    fn crlf_does_not_hide_a_changed_guard() {
+        strip_exact_arch_guard("#if A\r\n#endif\r\n", "#if B\n#endif\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "the arch guard text drifted from the source")]
+    fn crlf_does_not_hide_a_duplicate_guard() {
+        strip_exact_arch_guard("#if A\r\n#endif\r\n#if A\r\n#endif\r\n", "#if A\n#endif\n");
+    }
 }
 /// Exact arch-guard text of the stable-grouping source (`#if`/`#error`/`#endif`).
 pub const QWEN4_MOE_SCATTER_STABLE_TOP10_ARCH_GUARD: &str = concat!(
