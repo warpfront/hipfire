@@ -75,6 +75,7 @@ use hipfire_arch_qwen4::bundle::{session_snapshot_bytes, Qwen4Bundle};
 use hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter;
 use hipfire_arch_qwen4::{admit_hfqm_artifact, GdnStateFormat, Qwen4KvBackend, Qwen4StateFormat};
 use hipfire_runtime::arch_model::ArchModel;
+use hipfire_runtime::batch_exact::RequestClass;
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::{HfqFile, HfqModelSource};
 use hipfire_runtime::mesh_family::{LaneWindow, MeshLanes};
@@ -1850,7 +1851,17 @@ fn check_full_lane_window(at_eviction: bool) {
             .prefill(&mut gpus.devices[0], bundle, a, a, 0, false, None, &never)
             .and_then(|outcome| outcome.into_first_token())
             .expect("DFlash2 prefill");
-        MeshLanes::park_window(bundle, gpus, tag, a, &[first], spec, 512).expect("lane park");
+        MeshLanes::park_window(
+            bundle,
+            gpus,
+            tag,
+            a,
+            &[first],
+            spec,
+            512,
+            RequestClass::Greedy,
+        )
+        .expect("lane park");
         spec.reset(&mut gpus.devices[0])
             .expect("parked drafter reset");
         let mut stream = vec![first];
@@ -2045,8 +2056,17 @@ fn dflash2_lane_terminal_stop_partial_window_second_lane_on_flash_next() {
                 )
                 .and_then(|outcome| outcome.into_first_token())
                 .expect("DFlash2 prefill");
-            MeshLanes::park_window(bundle, gpus, tag, prompt, &[first], spec, 2048)
-                .expect("lane park");
+            MeshLanes::park_window(
+                bundle,
+                gpus,
+                tag,
+                prompt,
+                &[first],
+                spec,
+                2048,
+                RequestClass::Greedy,
+            )
+            .expect("lane park");
             spec.reset(&mut gpus.devices[0])
                 .expect("parked drafter reset");
             streams.push(vec![first]);
