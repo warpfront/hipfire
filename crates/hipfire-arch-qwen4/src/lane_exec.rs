@@ -1445,6 +1445,10 @@ fn run_prefill_tiles(
     let n_prefill = tiles.len();
     // (prefill ordinal, plan row of its pick) of AR-lane completing tiles.
     let mut final_tiles: Vec<(usize, usize)> = Vec::new();
+    // Prefill ordinals whose tile completes the lane's prompt (AR and MTP lanes, serial or wave).
+    let completing: Vec<usize> = (0..n_prefill)
+        .filter(|&i| wants_pick(&lanes[i].host, tiles[i]))
+        .collect();
     // A step's prefill tiles are one whole-prompt entry: on an EP
     // reserve-sharing load the donors are borrowed by every tile of more than
     // the resident rows and restored ONCE when the entry ends (the decode rows
@@ -1686,6 +1690,21 @@ fn run_prefill_tiles(
         .map_err(|error| error.to_string());
     tiles_ran?;
     ended?;
+    // The terminal fence of each completed lane prompt, as the singleton's prefill seals its
+    // resident state at the prompt end: a streamed GDN carry (Q8 state under
+    // `serve.batch_exact`) is folded into the lane's live slot before any decode or verify row
+    // reads it. The lane steps never take the singleton's eager pre-decode seal, so without
+    // this the lane decodes from an unsealed state. A no-op on a carry-less lane format.
+    for &i in &completing {
+        bundle
+            .seal_state_gdn_streams(gpu, &mut lanes[i].state)
+            .map_err(|error| {
+                format!(
+                    "lane {:?}: seal the prompt's GDN stream: {error}",
+                    lanes[i].host.epoch
+                )
+            })?;
+    }
     if !final_tiles.is_empty() {
         let used = (rows_cap + n_prefill) * std::mem::size_of::<i32>();
         gpu.dtoh_stream_ordered(&mut top1_host[..used], &top1.buf)
@@ -2131,6 +2150,15 @@ pub(crate) fn prefill_joint(
                 fill_head_after_wave(bundle, gpu, lane, tokens, hidden_row0, scratch)?;
                 hidden_row0 += tokens.len();
             }
+        }
+        // Each prompt's terminal fence (as in `run_prefill_tiles`): fold a streamed GDN carry
+        // into the lane's live slot before its first decode or verify row.
+        for (lane, &(epoch, _)) in lanes.iter_mut().zip(prompts) {
+            bundle
+                .seal_state_gdn_streams(gpu, &mut lane.state)
+                .map_err(|error| {
+                    format!("lane {epoch:?}: seal the prompt's GDN stream: {error}")
+                })?;
         }
         let mut picks = vec![0u8; top1_len];
         gpu.dtoh_stream_ordered(&mut picks, &top1_view.buf)
@@ -3086,6 +3114,16 @@ mod wave_tests {
         assert!(begin < wave && wave < wide && wide < gate);
         assert!(gate < batched && batched < fill && fill < finals);
         assert!(finals < tile && tile < end);
+        // Every completed lane prompt is sealed once, after the prompt bracket closes and before
+        // its pick is read (the singleton's terminal fence); the joint prompt seals the same way.
+        let seal = body.find(".seal_state_gdn_streams(gpu, &mut lanes[i].state)");
+        let picks = body.find("gpu.dtoh_stream_ordered(&mut top1_host").unwrap();
+        assert!(seal.is_some_and(|seal| end < seal && seal < picks));
+        assert!(body.contains(".filter(|&i| wants_pick(&lanes[i].host, tiles[i]))"));
+        let joint = fn_src(src, "pub(crate) fn prefill_joint(");
+        let joint_seal = joint.find(".seal_state_gdn_streams(gpu, &mut lane.state)");
+        let joint_picks = joint.find("gpu.dtoh_stream_ordered(&mut picks").unwrap();
+        assert!(joint_seal.is_some_and(|seal| seal < joint_picks));
         // The wave arm feeds the shared tail (top-1 download, sampled draws).
         let wave_arm = &body[wave..tile];
         assert!(wave_arm.contains("wants_pick(&lanes[ordinal].host, r)"));
