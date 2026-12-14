@@ -130,3 +130,43 @@ with the symmetric RTN encoder and stamps `hipfire_qwen4_expert_calibration` wit
 `calibration: rtn-sym`. Its expert bytes are exactly the fallback bytes of the
 records route. `asymmetric` (the default) is the unchanged production encoder;
 `--qwen4-expert-codes` implies `symmetric` and refuses `asymmetric`.
+
+## Reproducing the published `qwen4-35b-a3b.mq4-xts`
+
+The published Qwen4-35B-A3B file (`hipfire-models/qwen4-35b-a3b`,
+`qwen4-35b-a3b.mq4-xts`, 42,370,588,696 B, sha256
+`820bbad2a8641813551a459c351238823bbd58f81f92b85a42a189aaee9a10c6`) is one producer
+run over the upstream checkpoint at revision
+`c93e56b887…` (`Qwen/Qwen4-35B-A3B`) with the gptq3 record set applied, and the
+default manifest: the 35B profile declares its rank-2 trunk attention/GDN
+projections at MQ6G256V2 (qt 47), so no `HIPFIRE_QWEN4_TRUNK_TIER` is set.
+
+```bash
+hipfire-quantize --qwen4-flash-next --threads 16 \
+  --input /path/to/Qwen4-35B-A3B@c93e56b8 \
+  --qwen4-expert-codes /path/to/codes \
+  --output qwen4-35b-a3b.mq4-xts
+```
+
+The summary line reads `20480 expert matrices from records (20090 measured, 390
+rtn_fallback), 512 symmetric-RTN fallback without a record` (the 512 are the native
+MTP experts), and the artifact metadata stamps `record_set_sha256`
+`24ba1050afb9d0d10a5dc5619b20d78abfd39d5a662760b8760d05ad2c0e26f1`. With that record
+set the output is byte-identical to the published file.
+
+The record set is the only calibrated input. It was solved layer by layer
+(L00-L39) with the commands above:
+
+* capture model: the symmetric RTN control (`--qwen4-expert-grid symmetric`) with
+  the eight-bit trunk (`HIPFIRE_QWEN4_TRUNK_TIER=q8`, the tier at capture time),
+  produced from the earlier upstream revision `c06f0c19`, whose layers 0-39 are
+  identical to `c93e56b8` (the revisions differ only in the MTP head);
+* tokens: a 262,144-token `u32` stream of bartowski's `calibration_datav5` text
+  (sha256 `06631f5d84c51a0b2b7e0216d3e99e5cb478bea8c94cdb288361e7890b8f533a`);
+* capture: `qwen4_kld hessian --n-ctx 512 --hess-weights p2`, `--hess-split even`
+  (train) and `--hess-split odd` (held out), two layers per pass;
+* solve: `hipfire-quantize qwen4-gptq3 solve --workers 16` with the defaults above.
+
+The Hessians are deleted after each layer's solve. A fresh capture accumulates on the
+GPU, so a re-solved record set is a valid gptq3 artifact but is not claimed to match
+the published bytes; only the published record set reproduces the published hash.

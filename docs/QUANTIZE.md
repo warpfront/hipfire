@@ -353,7 +353,9 @@ thin `hipfire quantize` wrapper does not expose it. Source: `crates/hipfire-quan
   exercising the full transactional writer, with the production admission counts
   (shards, source tensors, output entries) not applied.
 - **No legacy recipe flags.** The recipe is fixed by the Qwen4 manifest. The route
-  accepts only `--input`, `--output`, `--threads` and `--qwen4-component-mode`; any
+  accepts only `--input`, `--output`, `--threads`, `--qwen4-component-mode` and the
+  routed-expert flags `--qwen4-expert-grid` / `--qwen4-expert-codes`
+  ([QWEN4-GPTQ3.md](QWEN4-GPTQ3.md)); any
   other flag given explicitly on the command line (`--format`, `--imatrix`, AWQ,
   symmetric-requant, `--tier`, `--fixed-tier`, `--hessian-dir`, …) is refused, not
   ignored, with `--<flag> has no effect with --qwen4-flash-next; remove it`. It also
@@ -385,6 +387,9 @@ The direct producer does not claim to reproduce the shipped XTS file: the pinned
 Flash-Next XTS artifact is defined by size and SHA-256 in
 `pin:model/qwen3.8-flash-next.mq4-xts` ([`fixtures/pins.toml`](../fixtures/pins.toml)) (its experts are GPTQ-solved, a calibrated recipe this
 route does not read). Check any candidate against that pin before comparing results.
+The published Qwen4-35B-A3B `qwen4-35b-a3b.mq4-xts` is reproducible byte for byte
+from this route with its gptq3 record set; the command and inputs are in
+[QWEN4-GPTQ3.md](QWEN4-GPTQ3.md#reproducing-the-published-qwen4-35b-a3bmq4-xts).
 
 ### PLE row sidecars (`.ple-q4`, `.ple-q8`)
 
