@@ -1132,7 +1132,14 @@ impl Qwen4Bundle {
         if !mesh {
             // The verify leaves per-row rollback points, so a rejected suffix is
             // dropped without re-running the accepted rows (armed before the
-            // snapshot: the GDN states then need no copy).
+            // snapshot: the GDN states then need no copy). An open prompt stream
+            // is sealed first: the ticket must hold the sealed state (the forward's
+            // own seal comes after the ticket and would leave it stale).
+            if self.state.gdn_stream_open() {
+                self.seal_gdn_streams(ops.gpu()?).map_err(|error| {
+                    format!("Qwen4 verify block: seal the GDN stream before the ticket: {error}")
+                })?;
+            }
             self.state.row_capture_armed =
                 block.len() >= 2 && self.state.row_capture_rows() >= block.len();
             let snapshot = match self.snapshot(ops.gpu()?) {
@@ -6681,6 +6688,13 @@ impl Qwen4MtpDrafter {
             return Ok((TargetTicket::Mesh(window), HeadTicket::Mesh(window)));
         }
         let gpu = ops.gpu()?;
+        // A prompt leaves the GDN stream open: seal it before the ticket, so the
+        // snapshot holds the sealed state a rollback restores.
+        if bundle.state.gdn_stream_open() {
+            bundle.seal_gdn_streams(gpu).map_err(|error| {
+                format!("Qwen4 window: seal the GDN stream before the ticket: {error}")
+            })?;
+        }
         let target_ticket = bundle.snapshot(gpu).map_err(|error| error.to_string())?;
         match bundle.mtp_snapshot(gpu) {
             Ok(head_ticket) => Ok((
