@@ -24,6 +24,8 @@
 
 use core::fmt;
 
+pub mod table;
+
 /// Authored form ids. `repr(u16)` and the declaration order are frozen (R4):
 /// ids `0..=18` are the A forms; R-only ids are appended after M0 evidence.
 #[repr(u16)]
@@ -85,6 +87,31 @@ impl FormId {
     /// The form with wire id `id`, if it is an authored form.
     pub fn from_id(id: u16) -> Option<FormId> {
         Self::ALL.get(usize::from(id)).copied()
+    }
+
+    /// The operand class/width signature of the form, in Intel operand order
+    /// (the same order as the row's slots and [`Inst::args`]). The table
+    /// supplies encodings; this supplies meaning.
+    pub const fn classes(self) -> [OperandClass; 4] {
+        use OperandClass::{Imm, Mem, None as N, X, Y, Z};
+        match self {
+            FormId::Vmovdqu64Zm => [Z, Mem(64), N, N],
+            FormId::VpbroadcastdZm => [Z, Mem(4), N, N],
+            FormId::VpmultishiftqbZZmb => [Z, Z, Mem(8), N],
+            FormId::VpanddZZZ | FormId::VpxordZZZ => [Z, Z, Z, N],
+            FormId::Vcvtdq2psZZ => [Z, Z, N, N],
+            FormId::Vfmadd231psZZm => [Z, Z, Mem(64), N],
+            FormId::Vextractf64x4YZi => [Y, Z, Imm(Width::B8), N],
+            FormId::VaddpsYYY => [Y, Y, Y, N],
+            FormId::Vextractf128XYi => [X, Y, Imm(Width::B8), N],
+            FormId::VaddpsXXX | FormId::VhaddpsXXX | FormId::VmulssXXX | FormId::VaddssXXX => {
+                [X, X, X, N]
+            }
+            FormId::Vcvtph2psXm => [X, Mem(8), N, N],
+            FormId::VmovshdupXX => [X, X, N, N],
+            FormId::VmulssXXm => [X, X, Mem(4), N],
+            FormId::Vzeroupper | FormId::Ret => [N, N, N, N],
+        }
     }
 }
 
@@ -523,7 +550,25 @@ impl Row {
 }
 
 /// Validated encoding choices, kept separate from operand meaning. Construct
-/// with [`Choices::canonical`] or [`Choices::new`].
+/// with [`Choices::canonical`] or [`Choices::new`]. Field meanings, shared by
+/// `decode` and `encode`:
+///
+/// * `prefix`: the prefix kind actually used (`Vex2` vs `Vex3` is preserved).
+/// * `legacy`: the ordered legacy prefix bytes before REX/VEX/EVEX.
+/// * `w`: the encoded W bit (REX.W, VEX.W, EVEX.W); always `false` for `Vex2`.
+///   For a `W`-ignored row it is whatever the encoding carried.
+/// * `ll`: the encoded VEX.L (`0..=1`) or EVEX.L'L (`0..=3`), also for an
+///   `L`-ignored row.
+/// * `sib`: a SIB byte is present; `sib_scale_if_no_index`: its `ss` bits when
+///   it carries no index (otherwise `0`).
+/// * `disp`: the encoded displacement width; an EVEX `B8` is the compressed
+///   `disp8*N`. `imm`: the encoded immediate width (equal to the row's).
+/// * `mask`/`zero`/`b`: EVEX `aaa` (`None` for `aaa=0`), `z` and `b`.
+/// * `ignored_ext`: extension bits the encoding carries but the operands do
+///   not consume and the manual marks ignored (never reserved), in
+///   architectural (un-inverted) polarity: bit 0 R, bit 1 X, bit 2 B, bit 3
+///   EVEX R', bit 4 EVEX V'. Reserved values are rejected, never stored.
+///   Canonical new code stores `0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Choices {
     prefix: Prefix,
@@ -670,12 +715,61 @@ pub struct Inst {
     choices: Choices,
 }
 
+/// The class and width of one operand position of a [`FormId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OperandClass {
+    None,
+    Gpr(GprWidth),
+    X,
+    Y,
+    Z,
+    K,
+    /// A memory operand accessing this many bytes (for a broadcast form, one
+    /// element).
+    Mem(u8),
+    /// An immediate encoded at this width.
+    Imm(Width),
+    /// A relative branch displacement encoded at this width.
+    Rel(Width),
+}
+
+impl OperandClass {
+    /// Whether `op` belongs to this class. Immediates must fit the width as
+    /// unsigned bits; relative displacements must fit it as signed values.
+    pub fn admits(self, op: Option<Operand>) -> bool {
+        let fits_unsigned =
+            |v: u64, w: Width| w.bytes() >= 8 || v >> (8 * u32::from(w.bytes())) == 0;
+        let fits_signed = |v: i32, w: Width| match w {
+            Width::B8 => i8::try_from(v).is_ok(),
+            Width::B16 => i16::try_from(v).is_ok(),
+            Width::B32 | Width::B64 => true,
+            Width::None => false,
+        };
+        match (self, op) {
+            (OperandClass::None, None) => true,
+            (OperandClass::Gpr(w), Some(Operand::Reg(Reg::Gpr(_, rw)))) => w == rw,
+            (OperandClass::X, Some(Operand::Reg(Reg::X(_))))
+            | (OperandClass::Y, Some(Operand::Reg(Reg::Y(_))))
+            | (OperandClass::Z, Some(Operand::Reg(Reg::Z(_))))
+            | (OperandClass::K, Some(Operand::Reg(Reg::K(_)))) => true,
+            (OperandClass::Mem(n), Some(Operand::Mem(m))) => m.bytes == n,
+            (OperandClass::Imm(w), Some(Operand::Imm(v))) => {
+                w != Width::None && fits_unsigned(v, w)
+            }
+            (OperandClass::Rel(w), Some(Operand::Rel(v))) => fits_signed(v, w),
+            _ => false,
+        }
+    }
+}
+
 impl Inst {
     /// Builds an instruction for `row`. Checks that an argument is present
     /// exactly where the row has a slot, that each operand's kind fits its slot
     /// (`Reg`/`Vvvv`/`OpcodeReg` take registers, `Rm` a register or memory,
     /// `Imm` an immediate, `Rel` a relative displacement), that every register
-    /// is valid and that the prefix agrees with the row's family.
+    /// is valid, that each operand belongs to the form's [`FormId::classes`],
+    /// that the immediate width choice equals the row's and that the prefix
+    /// agrees with the row's family.
     pub fn new(row: &Row, args: [Option<Operand>; 4], choices: Choices) -> Result<Inst> {
         let bad = |why: String| Err(Error::table(format!("inst {:?}: {why}", row.id)));
         let family_ok = match row.family {
@@ -705,6 +799,16 @@ impl Inst {
             if !ok {
                 return bad(format!("operand {i} ({arg:?}) does not fit slot {slot:?}"));
             }
+            let class = row.id.classes()[i];
+            if !class.admits(arg) {
+                return bad(format!("operand {i} ({arg:?}) is not of class {class:?}"));
+            }
+        }
+        if choices.imm != row.imm {
+            return bad(format!(
+                "immediate width {:?} differs from the row's {:?}",
+                choices.imm, row.imm
+            ));
         }
         Ok(Inst {
             id: row.id,
@@ -821,6 +925,407 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 pub enum Selector<'a> {
     Symbol(&'a str),
     Anchor(&'a str),
+}
+
+/// A relocation kind admitted inside a selected extent, its constants or an
+/// anchor. Every other ELF relocation type is rejected where it matters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RelocKind {
+    /// `R_X86_64_PC32`: a 4-byte field holding `S + A - P`.
+    Pc32,
+    /// `R_X86_64_PLT32`: as `Pc32` for a local, non-interposable callee.
+    Plt32,
+    /// `R_X86_64_64`: an 8-byte field holding `S + A`.
+    Abs64,
+}
+
+impl RelocKind {
+    /// Field width in bytes.
+    pub const fn width(self) -> u8 {
+        match self {
+            RelocKind::Pc32 | RelocKind::Plt32 => 4,
+            RelocKind::Abs64 => 8,
+        }
+    }
+}
+
+/// One relocation of an ELF64 `ET_REL` object, kept as read: the section that
+/// holds the field, the section-relative field start `P`, the kind, the symbol
+/// name (a section symbol carries its section's name), the symbol's defining
+/// section index and section-relative value when it is defined, and the signed
+/// addend. The prelink field bytes stay in the object.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Fixup {
+    section: usize,
+    offset: u64,
+    kind: RelocKind,
+    symbol: String,
+    target: Option<(usize, u64)>,
+    addend: i64,
+}
+
+impl Fixup {
+    pub fn new(
+        section: usize,
+        offset: u64,
+        kind: RelocKind,
+        symbol: impl Into<String>,
+        target: Option<(usize, u64)>,
+        addend: i64,
+    ) -> Fixup {
+        Fixup {
+            section,
+            offset,
+            kind,
+            symbol: symbol.into(),
+            target,
+            addend,
+        }
+    }
+    pub fn section(&self) -> usize {
+        self.section
+    }
+    /// Section-relative start of the relocated field (`P`).
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+    pub fn kind(&self) -> RelocKind {
+        self.kind
+    }
+    pub fn symbol(&self) -> &str {
+        &self.symbol
+    }
+    /// `(defining section index, section-relative st_value)` of `S`, or `None`
+    /// for an undefined symbol.
+    pub fn target(&self) -> Option<(usize, u64)> {
+        self.target
+    }
+    pub fn addend(&self) -> i64 {
+        self.addend
+    }
+}
+
+/// The bytes of one non-executable section that a selected extent references
+/// through a fixup (a constant pool). `section` is the ELF section index.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DataSection {
+    section: usize,
+    name: String,
+    align: u64,
+    bytes: Vec<u8>,
+}
+
+impl DataSection {
+    pub fn new(section: usize, name: impl Into<String>, align: u64, bytes: Vec<u8>) -> DataSection {
+        DataSection {
+            section,
+            name: name.into(),
+            align,
+            bytes,
+        }
+    }
+    pub fn section(&self) -> usize {
+        self.section
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn align(&self) -> u64 {
+        self.align
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// One decoded instruction at its section-relative byte PC. `fixup` indexes
+/// [`Lifted::fixups`] when a relocated field lies inside the instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LiftedInst {
+    pc: u64,
+    len: u8,
+    inst: Inst,
+    fixup: Option<usize>,
+}
+
+impl LiftedInst {
+    pub fn new(pc: u64, len: u8, inst: Inst, fixup: Option<usize>) -> Result<LiftedInst> {
+        if !(1..=15).contains(&len) {
+            return Err(Error::new(
+                Stage::Cfg,
+                0,
+                pc,
+                format!("instruction length {len} not in 1..=15"),
+            ));
+        }
+        Ok(LiftedInst {
+            pc,
+            len,
+            inst,
+            fixup,
+        })
+    }
+    pub fn pc(&self) -> u64 {
+        self.pc
+    }
+    pub fn len(&self) -> u8 {
+        self.len
+    }
+    /// Always `false`: an instruction has at least one byte.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+    /// PC of the next instruction (`pc + len`).
+    pub fn next_pc(&self) -> u64 {
+        self.pc + u64::from(self.len)
+    }
+    pub fn inst(&self) -> &Inst {
+        &self.inst
+    }
+    pub fn fixup(&self) -> Option<usize> {
+        self.fixup
+    }
+}
+
+/// The kind of a control edge leaving an instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EdgeKind {
+    Fallthrough,
+    Branch,
+    Call,
+    Return,
+}
+
+/// A control edge: `function` indexes [`Lifted::functions`]; `from` is the
+/// section-relative PC of the transferring instruction; `to` the resolved
+/// target PC in the same section (`None` for a return). A call edge's target
+/// is the callee's entry in its own section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Edge {
+    function: usize,
+    from: u64,
+    to: Option<u64>,
+    kind: EdgeKind,
+}
+
+impl Edge {
+    pub fn new(function: usize, from: u64, to: Option<u64>, kind: EdgeKind) -> Edge {
+        Edge {
+            function,
+            from,
+            to,
+            kind,
+        }
+    }
+    pub fn function(&self) -> usize {
+        self.function
+    }
+    pub fn from(&self) -> u64 {
+        self.from
+    }
+    pub fn to(&self) -> Option<u64> {
+        self.to
+    }
+    pub fn kind(&self) -> EdgeKind {
+        self.kind
+    }
+}
+
+/// One lifted function extent: symbol, ELF section index, section-relative
+/// start (`st_value`) and size (`st_size`), every instruction in PC order and
+/// the SHA-256 of the extent's bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Function {
+    symbol: String,
+    section: usize,
+    start: u64,
+    size: u64,
+    insts: Vec<LiftedInst>,
+    sha256: [u8; 32],
+}
+
+impl Function {
+    /// Validated constructor: the instructions tile `[start, start + size)`
+    /// exactly, in order, with no gap or overlap.
+    pub fn new(
+        symbol: impl Into<String>,
+        section: usize,
+        start: u64,
+        size: u64,
+        insts: Vec<LiftedInst>,
+        sha256: [u8; 32],
+    ) -> Result<Function> {
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| Error::new(Stage::Cfg, section, start, "extent overflows"))?;
+        let mut pc = start;
+        for i in &insts {
+            if i.pc != pc {
+                return Err(Error::new(
+                    Stage::Cfg,
+                    section,
+                    i.pc,
+                    format!("instruction at {:#x} does not follow {pc:#x}", i.pc),
+                ));
+            }
+            pc = i.next_pc();
+        }
+        if pc != end {
+            return Err(Error::new(
+                Stage::Cfg,
+                section,
+                pc,
+                format!("instructions end at {pc:#x}, extent at {end:#x}"),
+            ));
+        }
+        Ok(Function {
+            symbol: symbol.into(),
+            section,
+            start,
+            size,
+            insts,
+            sha256,
+        })
+    }
+    pub fn symbol(&self) -> &str {
+        &self.symbol
+    }
+    pub fn section(&self) -> usize {
+        self.section
+    }
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    pub fn insts(&self) -> &[LiftedInst] {
+        &self.insts
+    }
+    pub fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+}
+
+/// A checked lift: the selected functions (A has exactly one; R may own a
+/// call closure), control edges, every fixup inside a selected extent (plus,
+/// for R, the anchor's), the constant sections those fixups reference and the
+/// SHA-256 of the whole input object. Produced by `lift::checked`; consumed by
+/// `effects::verify_leaf` and `model::run`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Lifted {
+    functions: Vec<Function>,
+    edges: Vec<Edge>,
+    fixups: Vec<Fixup>,
+    data: Vec<DataSection>,
+    sha256: [u8; 32],
+}
+
+impl Lifted {
+    /// Validated constructor: at least one function; every edge names a
+    /// function; every instruction fixup index is in range, lies in the
+    /// instruction's section and its field lies wholly inside the instruction.
+    pub fn new(
+        functions: Vec<Function>,
+        edges: Vec<Edge>,
+        fixups: Vec<Fixup>,
+        data: Vec<DataSection>,
+        sha256: [u8; 32],
+    ) -> Result<Lifted> {
+        if functions.is_empty() {
+            return Err(Error::new(Stage::Cfg, 0, 0, "no function selected"));
+        }
+        for e in &edges {
+            if e.function >= functions.len() {
+                return Err(Error::new(Stage::Cfg, 0, e.from, "edge names no function"));
+            }
+        }
+        for f in &functions {
+            for i in &f.insts {
+                let Some(x) = i.fixup else { continue };
+                let bad = |why: &str| Err(Error::new(Stage::Elf, f.section, i.pc, why.to_string()));
+                let Some(fx) = fixups.get(x) else {
+                    return bad("instruction fixup index out of range");
+                };
+                let field_end = fx.offset.checked_add(u64::from(fx.kind.width()));
+                if fx.section != f.section
+                    || fx.offset < i.pc
+                    || field_end.is_none_or(|e| e > i.next_pc())
+                {
+                    return bad("fixup field is not inside its instruction");
+                }
+            }
+        }
+        Ok(Lifted {
+            functions,
+            edges,
+            fixups,
+            data,
+            sha256,
+        })
+    }
+    pub fn functions(&self) -> &[Function] {
+        &self.functions
+    }
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+    pub fn fixups(&self) -> &[Fixup] {
+        &self.fixups
+    }
+    pub fn data(&self) -> &[DataSection] {
+        &self.data
+    }
+    /// SHA-256 of the whole input object.
+    pub fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+
+    /// Resolves the RIP-relative memory operand of instruction `inst` of
+    /// function `function` to `(index into data(), byte offset in it)`. The
+    /// instruction must carry a `Pc32` fixup to a defined symbol in one of
+    /// [`Lifted::data`]'s sections, with a zero prelink displacement. The
+    /// target is `S + A + (next_pc - P)`; the whole access must lie inside the
+    /// section's bytes.
+    pub fn rip_target(&self, function: usize, inst: usize) -> Result<(usize, u64)> {
+        let f = self
+            .functions
+            .get(function)
+            .ok_or_else(|| Error::new(Stage::Abi, 0, 0, "no such function"))?;
+        let i = f
+            .insts
+            .get(inst)
+            .ok_or_else(|| Error::new(Stage::Abi, f.section, f.start, "no such instruction"))?;
+        let bad = |why: &str| Err(Error::new(Stage::Abi, f.section, i.pc, why.to_string()));
+        let Some(mem) = i.inst.args.iter().find_map(|a| match a {
+            Some(Operand::Mem(m)) if m.base == Base::Rip => Some(*m),
+            _ => None,
+        }) else {
+            return bad("no RIP-relative operand");
+        };
+        if mem.disp != 0 {
+            return bad("RIP-relative prelink displacement is not zero");
+        }
+        let Some(fx) = i.fixup.and_then(|x| self.fixups.get(x)) else {
+            return bad("RIP-relative operand has no fixup");
+        };
+        if fx.kind != RelocKind::Pc32 {
+            return bad("RIP-relative fixup is not R_X86_64_PC32");
+        }
+        let Some((sec, value)) = fx.target else {
+            return bad("RIP-relative fixup targets an undefined symbol");
+        };
+        let Some(d) = self.data.iter().position(|d| d.section == sec) else {
+            return bad("RIP-relative fixup targets a section outside the constants");
+        };
+        let target = i128::from(value) + i128::from(fx.addend) + i128::from(i.next_pc())
+            - i128::from(fx.offset);
+        let end = target + i128::from(mem.bytes);
+        if target < 0 || end > self.data[d].bytes.len() as i128 {
+            return bad("RIP-relative access is outside its constant section");
+        }
+        Ok((d, target as u64))
+    }
 }
 
 #[cfg(test)]
@@ -946,7 +1451,34 @@ mod tests {
         let evex = Choices::canonical(Prefix::Evex);
         assert!(Inst::new(&r, [y(1), y(2), y(3), None], evex).is_err());
         let mem = Mem::new(Base::Rip, None, 1, 0, 32).unwrap();
-        assert!(Inst::new(&r, [y(1), y(2), Some(Operand::Mem(mem)), None], vex).is_ok());
+        // VaddpsYYY is register-only: its signature rejects a memory operand
+        // even though the Rm slot could encode one.
+        assert!(Inst::new(&r, [y(1), y(2), Some(Operand::Mem(mem)), None], vex).is_err());
+        assert!(Inst::new(&r, [y(1), Some(Operand::Reg(Reg::X(2))), y(3), None], vex).is_err());
+    }
+
+    #[test]
+    fn classes_follow_intel_operand_order() {
+        for id in FormId::ALL {
+            let c = id.classes();
+            let n = c.iter().take_while(|c| **c != OperandClass::None).count();
+            assert!(c[n..].iter().all(|c| *c == OperandClass::None), "{id:?}");
+        }
+        assert_eq!(
+            FormId::Vextractf64x4YZi.classes()[..3],
+            [
+                OperandClass::Y,
+                OperandClass::Z,
+                OperandClass::Imm(Width::B8)
+            ]
+        );
+        assert!(OperandClass::Imm(Width::B8).admits(Some(Operand::Imm(0xff))));
+        assert!(!OperandClass::Imm(Width::B8).admits(Some(Operand::Imm(0x100))));
+        assert!(OperandClass::Rel(Width::B8).admits(Some(Operand::Rel(-128))));
+        assert!(!OperandClass::Rel(Width::B8).admits(Some(Operand::Rel(128))));
+        let m8 = Mem::new(Base::Gpr(7), None, 1, 4, 8).unwrap();
+        assert!(OperandClass::Mem(8).admits(Some(Operand::Mem(m8))));
+        assert!(!OperandClass::Mem(64).admits(Some(Operand::Mem(m8))));
     }
 
     #[test]
