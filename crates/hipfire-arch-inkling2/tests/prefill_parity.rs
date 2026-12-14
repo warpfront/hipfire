@@ -557,8 +557,8 @@ fn report(
             "  {label} decode {d}: r={r:.7} KL={k:.3e} argmax {}",
             if argmax(g) == argmax(s) { "=" } else { "DIFF" }
         );
-        if r < decode_floor {
-            fails.push(format!("{label} decode {d}: r {r} (floor {decode_floor})"));
+        if !r.is_finite() || !k.is_finite() || r < decode_floor {
+            fails.push(format!("{label} decode {d}: r {r} KL {k} (floor {decode_floor}, finite)"));
         }
     }
     eprintln!("  {label}: decode mean KL {:.3e}", klsum / DECODE as f64);
@@ -633,13 +633,14 @@ fn setup(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
 
 /// Crate-internal Q4 bring-up: flip the loaded F16 state to Q4 KV (there is
 /// no public selector) by reallocating every cache plane to 72-byte Raw
-/// records. Packed modes keep scalar attention.
+/// records. The load-time FA2 admission stands (exact gfx1100 admits the
+/// KT64 one-row route); scalar arms still use the scalar kernels because
+/// the scalar visit gate excludes packed codecs from `fa2_decode`.
 fn force_q4_state(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
     let hd = b.config.head_dim;
     assert_eq!(hd, 128);
     let gs = b.gpu_state.as_mut().unwrap();
     gs.kv_codec = Inkling2KvCodec::Q4;
-    gs.attn_fa2 = false;
     let mut kv_bytes = 0u64;
     for planes in gs.k_cache.iter_mut().chain(gs.v_cache.iter_mut()) {
         for t in planes.iter_mut() {

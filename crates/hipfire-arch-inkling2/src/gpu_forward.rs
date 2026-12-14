@@ -2875,8 +2875,13 @@ fn run_visit(
         }
     }
     let attn_heads = step!(at(gpu, &mut tmp, &[eattn], "attn_heads"), "alloc");
-    if gs.attn_fa2 && gs.kv_codec.supports_fa2() {
-        // F16 split-KV FA2 (gfx1201): same q / KV / biased scores / ring slots;
+    if gs.attn_fa2
+        && matches!(
+            gs.kv_codec,
+            Inkling2KvCodec::F16 | Inkling2KvCodec::Q8
+        )
+    {
+        // F16/Q8 split-KV FA2: same q / KV / biased scores / ring slots;
         // partition scratch is the state's persistent `fa2_lse` / `fa2_oacc`.
         // Packed modes keep the scalar kernel here; Q4 decode FA2 lives in
         // the one-row blocked path.
@@ -6251,7 +6256,7 @@ mod tests {
         let mut state =
             Inkling2GpuState::new_with_max_seq_and_codec(&mut gpu, &cfg, 1025, mode).unwrap();
         assert_eq!(state.kv_codec, mode);
-        assert!(!state.attn_fa2);
+        assert_eq!(state.attn_fa2, mode == Inkling2KvCodec::Fwht4Lloyd4);
         let full_visit = (0..cfg.loop_cfg.n_slot())
             .find(|&visit| !cfg.swa_layers[cfg.loop_cfg.layer_phys(visit)])
             .unwrap();
@@ -6547,7 +6552,7 @@ mod tests {
             .flat_map(|tags| tags.iter())
             .all(|&tag| tag == 0));
         assert_eq!(state.kv_codec, mode);
-        assert!(!state.attn_fa2);
+        assert_eq!(state.attn_fa2, mode == Inkling2KvCodec::Fwht4Lloyd4);
         eprintln!(
             "{label} codec + reversed/wrap/bad slots + reset: PASS full_diff={full_diff:.3e} wrap_diff={wrap_diff:.3e}"
         );
@@ -6560,7 +6565,7 @@ mod tests {
         let swapped =
             Inkling2GpuState::new_with_max_seq_and_codec(&mut gpu, &cfg, 2, mode).unwrap();
         assert_eq!(swapped.kv_codec, mode);
-        assert!(!swapped.attn_fa2);
+        assert_eq!(swapped.attn_fa2, mode == Inkling2KvCodec::Fwht4Lloyd4);
         assert_eq!(swapped.k_cache[0][0].shape, vec![2 * row_bytes]);
         swapped.free_gpu(&mut gpu);
     }

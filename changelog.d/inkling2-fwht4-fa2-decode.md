@@ -9,13 +9,14 @@
   as the blocked fwht4 prefill arm does. Lloyd4 rides free: the V records
   share the rotated 68-byte `cnorm * TURBO_C4` codec, so no second kernel
   exists. Admission is codec-aware
-  (`Inkling2KvMode::decode_fa2_admitted`): F16 on every blocked-prefill card
-  as before, Q4, Q8 and fwht4 on exact gfx1100 only, every other packed mode
-  scalar. No parser/CLI/config/registry change (fwht4 keeps no public
+  (`Inkling2KvCodec::decode_fa2_admitted`): F16 on every blocked-prefill card
+  as before, Q4 and fwht4 on exact gfx1100 only, every other packed mode
+  scalar (Q8 decode stays on the native FA2 stack). No
+  parser/CLI/config/registry change (fwht4 keeps no public
   selector); frozen, graph and retained-PM4 routes stay F16-only by their
-  existing checks; multi-row blocked prefill and the scalar loop keep the
-  scalar packed kernels (no prefill change). Row-exact stays scalar for every
-  packed mode. HW gates still owed (not run here): the fwht4 FA2 decode
+  existing checks; multi-row blocked prefill is the separate
+  packed-fwht4 entry, and the scalar loop keeps the scalar packed kernel.
+  Row-exact stays scalar for every packed mode. HW gates still owed (not run here): the fwht4 FA2 decode
   oracle
   (`gpu_fwht4_fa2_kt64_matches_scalar_fwht4_maps_wrap_bad_slots_and_empty_splits`),
   and model decode-continuation parity (`fwht4_decode_route_parity`) of the

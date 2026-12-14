@@ -220,8 +220,10 @@ class Inkling2RouteProofTests(unittest.TestCase):
         return {"arms": arms}
 
     def test_graph_and_default_opt_ar_graph_in_on_windows(self):
-        for arm in ("pm4", "graph", "default"):
+        for arm in ("pm4", "graph"):
             self.assertEqual(harness.INKLING2_ARMS[arm][0]["HIPFIRE_AR_GRAPH"], "1")
+        # The default arm stays unpinned: no AR graph env at all.
+        self.assertIsNone(harness.INKLING2_ARMS["default"][0]["HIPFIRE_AR_GRAPH"])
         self.assertEqual(harness.INKLING2_ARMS["eager"][0]["HIPFIRE_GRAPH"], "0")
 
     def test_exact_route_and_digest_pass(self):

@@ -1423,15 +1423,23 @@ fn prefill_impl(
                 Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4
             ) && s.attn_fa2
         });
+        // The scalar peel/singleton routes below cannot populate the visit
+        // trace (device logits still flow through `logits`); fail closed
+        // instead of silently dropping it. Tapped DSpark calls never reach
+        // this wrapper (`forward_prefill_gpu_taps` enters `prefill_impl`
+        // directly and runs the blocked body for every row).
+        if trace.is_some()
+            && ((ids.len() == 1 && !packed_fa2_decode)
+                || (ids.len() > block_rows && ids.len() % block_rows == 1))
+        {
+            return Err(
+                "inkling2 prefill: packed scalar route cannot populate visit trace".into(),
+            );
+        }
         if ids.len() == 1 && !packed_fa2_decode {
             return scalar_prefill(bundle, gpu, ids, start_pos, logits);
         }
         if ids.len() > block_rows && ids.len() % block_rows == 1 {
-            if trace.is_some() {
-                return Err(
-                    "inkling2 prefill: packed tail peel cannot populate visit trace".into(),
-                );
-            }
             match &mut logits {
                 PrefillLogits::Rows { from, sink } => {
                     scalar_prefill(
@@ -1481,6 +1489,15 @@ fn prefill_impl(
         .ok_or("inkling2 prefill: no gpu state")?;
     if gs.verify_open {
         return Err("inkling2 prefill: a verify window is open on this state".into());
+    }
+    // Reject unsupported blocked KV encodings before any KV write or
+    // verify-window launch touches the cache.
+    if mode.blocked_attn && !blocked_prefill_kv_supported(gs.kv_codec, gpu) {
+        return Err(format!(
+            "inkling2 prefill: blocked {} KV is not admitted on {}",
+            gs.kv_codec.name(),
+            gpu.arch
+        ));
     }
     gs.check_decode_health()?;
     if gw.layers.iter().any(|l| l.xts.is_none()) {
@@ -3768,8 +3785,13 @@ fn attn_row_exact(
         }
         let qv = view(ar.get(q), i * eattn, &[nh, hd])?;
         let out = view(ar.get(attn_heads), i * eattn, &[eattn])?;
-        if gs.attn_fa2 && gs.kv_codec.supports_fa2() {
-            // F16 only: Q4 keeps the scalar per-row kernel here (no
+        if gs.attn_fa2
+            && matches!(
+                gs.kv_codec,
+                Inkling2KvCodec::F16 | Inkling2KvCodec::Q8
+            )
+        {
+            // F16/Q8 only: Q4 keeps the scalar per-row kernel here (no
             // blocked-prefill change); its FA2 route is the one-row path.
             let splits =
                 inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
@@ -4197,8 +4219,11 @@ fn attn_one_row(
                 ),
                 "attn fa2 fwht4",
             );
+            // Return the attention error before the inverse transform: O is
+            // not valid rotated output to post-invert on failure.
+            r?;
             crate::gpu_forward::launch_fwht_o_postinvert(gpu, &out, 1)?;
-            return r;
+            return Ok(());
         }
         // The relative bias is computed inside the partial kernel (bitwise
         // `inkling2_rel_bias_gather_f32`).
@@ -5801,6 +5826,38 @@ mod tests {
         assert!(pick(Some(need(512))).unfit(&cfg).is_none());
         assert!(pick(None).unfit(&cfg).is_none());
         assert!(pick(Some(32 << 30)).unfit(&cfg).is_none());
+    }
+
+    #[test]
+    fn one_row_glue_is_a_fact_of_the_exact_arch() {
+        use rdna_compute::arch_caps::ArchCaps;
+        use rdna_compute::FeatureFlags;
+        use std::sync::Arc;
+        let glue =
+            |arch: &str| one_row_glue(&ArchCaps::new(arch, Arc::new(FeatureFlags::for_test(arch))));
+        let all = |on| OneRowGlue {
+            route_row: on,
+            down_producer: on,
+            segs: on,
+            conv_res: on,
+        };
+        assert_eq!(glue("gfx1201"), all(true));
+        assert_eq!(glue("gfx1151"), all(true));
+        // gfx1100: its fused segs / conv_res are not bitwise the split gfx11 leaf.
+        assert_eq!(
+            glue("gfx1100"),
+            OneRowGlue {
+                segs: false,
+                conv_res: false,
+                ..all(true)
+            }
+        );
+        // Never an arch family: neighbours of the three exact cards keep the split chain.
+        for other in [
+            "gfx1101", "gfx1102", "gfx1150", "gfx1200", "gfx1030", "gfx942",
+        ] {
+            assert_eq!(glue(other), all(false), "{other}");
+        }
     }
 
     /// `ink_pf_kv_commit_packed` with 72-byte HFQ4-G128 rows against a host

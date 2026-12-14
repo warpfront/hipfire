@@ -708,7 +708,7 @@ INKLING2_ARMS = {
             "HIPFIRE_REPLAY_BACKEND": None,
             "HIPFIRE_REPLAY_TRANSPORT": None,
             "HIPFIRE_REPLAY_MANUAL_CAPTURE": None,
-            "HIPFIRE_AR_GRAPH": "1",
+            "HIPFIRE_AR_GRAPH": None,
             "HIPFIRE_GRAPH": None,
         },
         "graph",
