@@ -133,28 +133,33 @@ pub fn stage_lanes<F: LaneStateFamily>(
     // A padded tile's `active_mask` holds 64 lanes.
     alloc.shared &= alloc.policy == LaneBackingPolicy::DescriptorSwap || n <= 64;
     let vocab = family.vocab_size();
-    let head = if alloc.windows {
-        None
-    } else {
-        match ArHead::new(gpu, n, vocab) {
-            Ok(head) => Some(head),
-            Err(error) => {
-                family.free_lane_state(gpu);
-                slots.free_gpu(gpu);
-                return Err(error);
-            }
-        }
-    };
-    *family.lane_store_mut() = Some(LaneStore {
-        lanes: vec![Lane::default(); n],
-        alloc,
-        slots,
-        sampled,
-        exact,
-        vocab,
-        head,
-    });
-    Ok(())
+    finish_stage(
+        (family, gpu, slots),
+        alloc.windows,
+        |(_, gpu, _), buffer| {
+            let len = match buffer {
+                HeadBuffer::Logits => n * vocab,
+                HeadBuffer::Argmax => n,
+            };
+            gpu.alloc_tensor(&[len], DType::F32)
+        },
+        |(_, gpu, _), logits| {
+            let _ = gpu.free_tensor(logits);
+        },
+        |(family, gpu, _)| family.free_lane_state(gpu),
+        |(_, gpu, slots)| slots.free_gpu(gpu),
+        |(family, _, slots), head| {
+            *family.lane_store_mut() = Some(LaneStore {
+                lanes: vec![Lane::default(); n],
+                alloc,
+                slots,
+                sampled,
+                exact,
+                vocab,
+                head,
+            });
+        },
+    )
 }
 
 /// Whether every row a store with these flags runs is the singleton's row
@@ -195,26 +200,52 @@ pub struct LaneStore {
     head: Option<ArHead>,
 }
 
-struct ArHead {
+struct ArHead<T = GpuTensor> {
     /// `[lanes, vocab]` logits rows of an epoch.
-    logits: GpuTensor,
+    logits: T,
     /// `[lanes]` device argmax of an epoch's rows (i32 in F32 slots).
-    top1: GpuTensor,
+    top1: T,
 }
 
-impl ArHead {
-    fn new(gpu: &mut Gpu, n: usize, vocab: usize) -> Result<Self> {
-        let logits = gpu
-            .alloc_tensor(&[n * vocab], DType::F32)
-            .map_err(|error| format!("lane logits rows: {error:?}"))?;
-        let top1 = match gpu.alloc_tensor(&[n], DType::F32) {
-            Ok(top1) => top1,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadBuffer {
+    Logits,
+    Argmax,
+}
+
+/// Once views exist, only publication or the final release can consume the bases.
+fn finish_stage<C, T, E: std::fmt::Debug>(
+    mut state: C,
+    windows: bool,
+    mut allocate: impl FnMut(&mut C, HeadBuffer) -> Result<T, E>,
+    free_logits: impl FnOnce(&mut C, T),
+    free_views: impl FnOnce(&mut C),
+    free_bases: impl FnOnce(C),
+    publish: impl FnOnce(C, Option<ArHead<T>>),
+) -> Result<()> {
+    if windows {
+        publish(state, None);
+        return Ok(());
+    }
+    let result = allocate(&mut state, HeadBuffer::Logits)
+        .map_err(|error| format!("lane logits rows: {error:?}"))
+        .and_then(|logits| match allocate(&mut state, HeadBuffer::Argmax) {
+            Ok(top1) => Ok(ArHead { logits, top1 }),
             Err(error) => {
-                let _ = gpu.free_tensor(logits);
-                return Err(format!("lane argmax rows: {error:?}"));
+                free_logits(&mut state, logits);
+                Err(format!("lane argmax rows: {error:?}"))
             }
-        };
-        Ok(Self { logits, top1 })
+        });
+    match result {
+        Ok(head) => {
+            publish(state, Some(head));
+            Ok(())
+        }
+        Err(error) => {
+            free_views(&mut state);
+            free_bases(state);
+            Err(error)
+        }
     }
 }
 
@@ -614,6 +645,46 @@ mod tests {
     use crate::mesh_family::LanePick::{GreedyLogits, SampledLogits, Top1};
     use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
     use LaneBackingPolicy::{ArenaCopy, DescriptorSwap};
+
+    #[test]
+    fn stage_releases_views_before_bases_and_publishes_only_complete_stores() {
+        use super::HeadBuffer::{Argmax, Logits};
+        for (windows, failure, expected) in [
+            (false, Some(Logits), &["views", "bases"][..]),
+            (false, Some(Argmax), &["logits", "views", "bases"]),
+            (true, None, &[]),
+            (false, None, &[]),
+        ] {
+            let mut releases = Vec::new();
+            let mut allocations = 0;
+            let mut published = None;
+            let result = super::finish_stage(
+                &mut releases,
+                windows,
+                |_, buffer| {
+                    allocations += 1;
+                    if Some(buffer) == failure {
+                        Err("out of memory")
+                    } else {
+                        Ok(buffer)
+                    }
+                },
+                |log, buffer| {
+                    assert!(buffer == Logits);
+                    log.push("logits");
+                },
+                |log| log.push("views"),
+                |log| log.push("bases"),
+                |_, head| published = Some(head.is_some()),
+            );
+            assert_eq!(releases, expected);
+            assert_eq!(result.is_err(), failure.is_some());
+            assert_eq!(published, failure.is_none().then_some(!windows));
+            if windows {
+                assert_eq!(allocations, 0);
+            }
+        }
+    }
 
     /// The `beta` Gemma 4 tile rule (HIPF-545, HIPF-1007 S4): sparse pairs
     /// and lone rows step one row each on the arena; descriptor lanes have
