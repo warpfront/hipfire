@@ -174,9 +174,16 @@ impl RetainedKey {
             return KeyWindow::Replay;
         }
         match &self.calibration {
-            Some((_, first)) if position < first.saturating_add(cal_gap) => KeyWindow::None,
+            // A new request can reuse the state at a lower position.
+            Some((_, first)) if position >= *first && position - first < cal_gap => KeyWindow::None,
             _ => KeyWindow::Record,
         }
+    }
+
+    fn take_prior_sample(&mut self, position: usize) -> Option<(RecordedKernargSnapshot, usize)> {
+        self.calibration
+            .take()
+            .filter(|(_, first)| *first < position)
     }
 }
 
@@ -609,7 +616,7 @@ impl RetainedKeys {
             effects.memset,
             gpu.replay.untyped_body_launches()
         );
-        let Some((earlier, earlier_position)) = key.calibration.take() else {
+        let Some((earlier, earlier_position)) = key.take_prior_sample(position) else {
             key.calibration = Some((gpu.replay.snapshot_recorded_kernargs(), position));
             gpu.replay.rearm_after_layout_growth();
             return;
@@ -977,6 +984,17 @@ mod tests {
         assert!(!old.superseded_by(&layers(true, &[19], 0x9000)));
         assert!(!old.superseded_by(&CaptureKind::WideHidden));
         assert!(!CaptureKind::WideHidden.superseded_by(&moved));
+    }
+
+    #[test]
+    fn rewind_restarts_unfinished_calibration() {
+        let mut pending = key(false, Some(4000));
+        assert_eq!(pending.window(4000, 1), KeyWindow::None);
+        assert_eq!(pending.window(0, 1), KeyWindow::Record);
+        assert!(pending.take_prior_sample(0).is_none());
+        pending.calibration = Some((RecordedKernargSnapshot::default(), 0));
+        assert_eq!(pending.window(1, 1), KeyWindow::Record);
+        assert_eq!(pending.take_prior_sample(1).unwrap().1, 0);
     }
 
     /// The S9 query: a key records until prepared, waits out the calibration

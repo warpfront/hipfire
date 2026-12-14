@@ -148,7 +148,7 @@ struct SerialPm4QueueGroup {
 }
 
 impl SerialPm4Queue {
-    /// Once a replay fails, none of the attached tapes may reuse this queue.
+    /// A submit or wait failure prevents all attached tapes from reusing this queue.
     pub fn is_poisoned(&self) -> bool {
         self.group
             .as_ref()
