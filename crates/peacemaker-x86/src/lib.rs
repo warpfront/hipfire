@@ -26,11 +26,11 @@ use core::fmt;
 
 pub mod decode;
 pub mod effects;
+pub mod elf;
 pub mod encode;
 pub mod model;
 pub mod qt53;
 pub mod table;
-pub mod elf;
 
 /// Authored form ids. `repr(u16)` and the declaration order are frozen (R4):
 /// ids `0..=18` are the A forms; R-only ids are appended after M0 evidence.

@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 
 use crate::table;
-use crate::{Base, Error, Features, FormId, GprWidth, Inst, Mem, Operand, Reg, Result, Stage};
+use crate::{Base, Error, Features, FormId, Inst, Mem, Operand, Reg, Result, Stage};
 
 /// Exported symbol of the leaf.
 pub const SYMBOL: &str = "pm_qt53_k640_cached_v1";
@@ -222,8 +222,6 @@ const RDX: u8 = 2;
 
 /// Build the 230-instruction `k640` leaf.
 pub fn k640() -> Result<Recipe> {
-    // Keep GprWidth referenced: bases are 64-bit by construction.
-    let _ = GprWidth::W64;
     let n = None;
     let mut v: Vec<Inst> = Vec::with_capacity(230);
     let mut c = |id: FormId, a: [Option<Operand>; 4]| -> Result<()> {
