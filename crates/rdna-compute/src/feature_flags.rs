@@ -899,6 +899,8 @@ pub struct FeatureFlags {
     pub gfx1030_qsa_ar_select: bool,
     /// Per-head parallel F32 QSA attention for gfx1030 singleton AR, on unless disabled.
     pub gfx1030_qsa_ar_attend: bool,
+    /// FP32 Q8_0 LDS prefill tile, off by default and limited to exact gfx1030.
+    pub gfx1030_q8_prefill_lds: bool,
     /// Lab arm of the Qwen4 35B long-prompt QSA route (`developer.qwen4_qsa_long_arm`:
     /// `incumbent`, `select`, `select-set`, `select-set-pair`, `attend`, `both`). `None` (unset) is the
     /// default policy: the `select-set-pair` arm on the qualified shape, the incumbent route elsewhere.
@@ -1714,6 +1716,8 @@ impl FeatureFlags {
                 && parse_bool("HIPFIRE_GFX1030_QSA_AR_SELECT").unwrap_or(true),
             gfx1030_qsa_ar_attend: arch == "gfx1030"
                 && parse_bool("HIPFIRE_GFX1030_QSA_AR_ATTEND").unwrap_or(true),
+            gfx1030_q8_prefill_lds: arch == "gfx1030"
+                && parse_bool("HIPFIRE_GFX1030_Q8_PREFILL_LDS").unwrap_or(false),
             qwen4_qsa_long_arm: value("HIPFIRE_QWEN4_QSA_LONG_ARM")
                 .ok()
                 .filter(|raw| !raw.trim().is_empty())
@@ -2613,6 +2617,7 @@ impl FeatureFlags {
             gfx1030_qsa_prefill_attend: false,
             gfx1030_qsa_ar_select: false,
             gfx1030_qsa_ar_attend: false,
+            gfx1030_q8_prefill_lds: false,
             qwen4_qsa_long_arm: None,
             fwht4_gqa_decode_gfx1100: false,
             lloyd_mmq_off: false,

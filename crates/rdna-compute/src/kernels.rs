@@ -8189,6 +8189,8 @@ pub const REQUANT_G256_SRC: &str = include_str!("../../../kernels/src/requant_g2
 /// all batch elements. Saves the (batch_size - 1)× weight re-reads of the
 /// serial-GEMV loop for DFlash lm_heads.
 pub const GEMM_Q8_0_BATCHED_SRC: &str = include_str!("../../../kernels/src/gemm_q8_0_batched.hip");
+pub const GEMM_Q8_0_BATCHED_LDS_GFX1030_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_batched_lds.gfx1030.hip");
 
 /// WMMA-accelerated 3-way fused QKV GEMM for Q8_0 weights. gfx1100+ wave32.
 /// Recipe-selected per docs/plans/q8-fused-prefill-kernels.md T3-1a microbench

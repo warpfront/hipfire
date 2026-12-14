@@ -3339,6 +3339,15 @@ pub static FIELDS: &[ConfigField] = &[
         "HIPFIRE_GFX1030_QSA_AR_ATTEND",
         "Use the portable per-head parallel F32 QSA attention for eligible eager single-token Qwen4 AR on exact gfx1030."
     ),
+    process_bool_field!(
+        "kernel.gfx1030_q8_prefill_lds",
+        "gfx1030_q8_prefill_lds",
+        Kernel,
+        false,
+        true,
+        "HIPFIRE_GFX1030_Q8_PREFILL_LDS",
+        "Opt in to the LDS-tiled FP32 Q8_0 GEMM for ordinary Qwen4 prefill on exact gfx1030."
+    ),
     process_auto_bool_field!(
         "kernel.qwen4_lane_prepare_async",
         "qwen4_lane_prepare_async",
