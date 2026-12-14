@@ -1453,6 +1453,7 @@ fn reset_cell_into(
         .map_err(|e| format!("admit: reset lane {slot}: {e}"))?;
     cell.state.row_capture_armed = false;
     cell.window = None;
+    cell.retained = None;
     match (store_has_spec, cell.spec.as_mut()) {
         (true, Some(spec)) => spec
             .reset_into(gpu, batch)
@@ -1520,6 +1521,10 @@ pub struct Qwen4LaneState {
     pub spec: Option<LaneSpec>,
     /// The routed window between `draft_step` and `commit_step`.
     pub(crate) window: Option<PendingWindow>,
+    /// The last committed verify window of a head-free lane, its target
+    /// ticket retained until the next snapshot
+    /// ([`crate::mesh_rank_copy::trim_target_only`]).
+    pub(crate) retained: Option<crate::mesh_rank_copy::RetainedWindow>,
 }
 
 /// A lane-table cell: host bookkeeping plus a device payload that outlives
@@ -1540,6 +1545,7 @@ impl LaneCell for Qwen4LaneState {
             state,
             spec,
             window: None,
+            retained: None,
         }
     }
 
@@ -3110,6 +3116,7 @@ impl Qwen4LaneStore {
                     }
                     cell.state.row_capture_armed = false;
                     cell.window = None;
+                    cell.retained = None;
                     Ok(None)
                 }
                 None => {
@@ -3186,6 +3193,7 @@ impl Qwen4LaneStore {
             // reset invalidates them.
             lane.state.row_capture_armed = false;
             lane.window = None;
+            lane.retained = None;
         }
         self.table.poison(epoch);
     }

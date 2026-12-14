@@ -373,6 +373,16 @@ impl Qwen4Bundle {
         self.dflash.is_some() && self.lanes().is_some_and(|store| store.external_rows() > 1)
     }
 
+    /// Lab: `(row_begin, verified_rows)` of a lane's retained multi-row verify.
+    #[cfg(feature = "lab")]
+    pub fn lab_retained_window_rows(&self, tag: u64) -> Option<(usize, usize)> {
+        self.lanes()?
+            .lane(&lane_epoch(tag))?
+            .retained
+            .as_ref()
+            .map(crate::mesh_rank_copy::RetainedWindow::lab_diagnostics)
+    }
+
     /// DFlash2 contexts of lanes released elsewhere (a poisoned step) become
     /// spares.
     fn settle_dflash_lanes(&mut self) {
@@ -891,6 +901,26 @@ impl MeshLanes for Qwen4Bundle {
             return self.dflash_step(device(gpus)?, rows);
         }
         self.windows(device(gpus)?, rows, &[])
+    }
+
+    /// A DFlash2 lane keeps the stop token as its unrun pick
+    /// ([`crate::mesh_rank_copy::trim_target_only`]); [`Self::unpark`] cuts its
+    /// draft context to the kept rows. Native MTP lanes still keep the whole
+    /// window: their record then does not continue (HIPF-1109).
+    fn trim_window(&mut self, gpus: &mut Gpus, tag: u64, kept: usize) -> Result<()> {
+        if !self.dflash_windows() {
+            return Ok(());
+        }
+        let gpu = device(gpus)?;
+        let epoch = lane_epoch(tag);
+        self.with_lanes(|store, bundle| {
+            let lane = store
+                .lane_mut(&epoch)
+                .ok_or_else(|| format!("engine lane {tag} is not admitted"))?;
+            let stop = crate::mesh_rank_copy::trim_target_only(bundle, gpu, lane, kept)?;
+            store.force_seed(&epoch, stop)
+        })
+        .map_err(text)
     }
 
     /// The reverse of the promotion's swap: the lane's request states (on an
