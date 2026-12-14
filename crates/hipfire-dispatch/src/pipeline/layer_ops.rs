@@ -761,6 +761,11 @@ fn project_weights_inner(
         for j in i..projections.len() {
             let (w, _) = projections[j];
             let same_input = j == i
+                // Unrotated Q8_0 members of one K read the natural input:
+                // group them so the i8 route's one prepared quantization
+                // (below) serves every member instead of re-quantizing per
+                // projection.
+                || (w.dtype == DType::Q8_0 && weight.dtype == DType::Q8_0 && w.k == weight.k)
                 || (rotated.is_some()
                     && w.k == weight.k
                     && rotation_basis(w.dtype) == rotation_basis(weight.dtype));

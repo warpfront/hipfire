@@ -202,9 +202,10 @@ enum PreparedActs {
 }
 
 /// Quantize `x[rows, k]` once when an A8 Q8_0 projection `[m, k]` runs a W8A8 route whose
-/// quantizer can be shared ([`q8_0_prefill_runs`]): the gfx1201 W8A8 route, or the gfx1100/gfx1151
+/// quantizer can be shared ([`q8_0_prefill_runs`]): the gfx1201 W8A8 route, or the gfx1100
 /// tiled i8-MMQ route (`gemm_q8_0_mmq_gfx11_batched`; the 64x64 fallback quantizes inside
-/// its own call). `None` (nothing launched) otherwise: the consumers then take their ordinary
+/// its own call), plus gfx1151 under the Qwen4 i8 load flag only. `None` (nothing launched)
+/// otherwise: the consumers then take their ordinary
 /// route. Bit-identical to what each [`q8_0_prefill_gemm`] call quantizes itself.
 pub fn q8_0_prefill_prepare(
     gpu: &mut Gpu,
@@ -219,7 +220,13 @@ pub fn q8_0_prefill_prepare(
     }
     let acts = match gpu.arch.as_str() {
         "gfx1201" => PreparedActs::Gfx12(hip!(gpu.q8_a8_quantize_x(x, rows, k))?),
-        "gfx1100" | "gfx1151" if q8_mmq_gfx11_admits(&gpu.arch, k) => {
+        // gfx1151 reuse is scoped to the Qwen4 35B i8 route (its load flag):
+        // Raon and other gfx1151 Q8_0 callers keep their previous per-call
+        // quantization route untouched.
+        "gfx1100" if q8_mmq_gfx11_admits(&gpu.arch, k) => {
+            PreparedActs::Gfx11(hip!(gpu.q8_mmq_quantize_x(x, rows, k))?)
+        }
+        "gfx1151" if gpu.qwen4_q8_prefill_i8 && q8_mmq_gfx11_admits(&gpu.arch, k) => {
             PreparedActs::Gfx11(hip!(gpu.q8_mmq_quantize_x(x, rows, k))?)
         }
         _ => return Ok(None),
@@ -290,7 +297,7 @@ pub fn q8_0_prefill_gemm_prepared(
         });
     }
     if tier == PrefillActTier::A8
-        && matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151")
+        && (gpu.arch == "gfx1100" || (gpu.arch == "gfx1151" && gpu.qwen4_q8_prefill_i8))
         && q8_0_prefill_runs(gpu, tier, m, k, rows)
         && gpu.q8_mmq_gfx11_supported(k, w.buf.as_ptr())
     {
