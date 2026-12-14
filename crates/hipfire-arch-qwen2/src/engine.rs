@@ -16,6 +16,7 @@ use crate::carrier::Qwen2Bundle;
 use crate::qwen2::{self, Qwen2Config, Qwen2LaneScratch, Qwen2State, Qwen2Weights};
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, StepGraph};
+use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
 use hipfire_runtime::mesh_family::{
     dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick, LaneTransferError, MeshFamily,
     MeshLanes,
@@ -107,10 +108,6 @@ impl Qwen2Lanes {
     }
 }
 
-pub fn lanes_exact(mixed: bool, sampled: bool, exact: LaneRowExact) -> bool {
-    !mixed || exact == LaneRowExact::GreedySeeded || (exact == LaneRowExact::Greedy && !sampled)
-}
-
 /// Shared engine state embedded by both [`Qwen2Bundle`] and `DotsOcrBundle`.
 pub struct Qwen2EngineState {
     pub mesh_state: Vec<StateEntry>,
@@ -154,10 +151,12 @@ impl Qwen2EngineState {
         self.lanes.as_ref().map(|s| s.sampled)
     }
 
-    pub fn engine_lanes_exact(&self) -> Option<bool> {
-        self.lanes
-            .as_ref()
-            .map(|s| lanes_exact(s.mixed, s.sampled, s.exact))
+    pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
+        self.lanes.as_ref().map(|s| {
+            ExactAck::of(s.sampled, row_budget, |phase, rows, class| {
+                decode_lane_row_exact(s.mixed, s.exact, phase, rows, class)
+            })
+        })
     }
 
     pub fn lane_capacity(&self) -> usize {
@@ -465,12 +464,9 @@ impl Qwen2EngineState {
             })
             .collect::<Result<Vec<_>>>()?;
         let mode = staged.exact;
-        let is_exact = |pick| match mode {
-            LaneRowExact::Off => false,
-            LaneRowExact::Greedy => pick != LanePick::SampledLogits,
-            LaneRowExact::GreedySeeded => true,
-        };
-        let shared: Vec<usize> = (0..rows.len()).filter(|&i| !is_exact(rows[i].2)).collect();
+        let shared: Vec<usize> = (0..rows.len())
+            .filter(|&i| !class_row_exact(mode, rows[i].2.class()))
+            .collect();
         let mut outs: Vec<Option<DecodeOut>> = (0..rows.len()).map(|_| None).collect();
 
         if staged.mixed && shared.len() >= 2 {
@@ -824,8 +820,11 @@ impl Qwen2Bundle {
         self.engine.engine_lanes_sampled()
     }
 
-    pub fn engine_lanes_exact(&self) -> Option<bool> {
-        self.engine.engine_lanes_exact()
+    pub fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        self.engine.engine_lanes_exact(row_budget)
     }
 }
 
@@ -975,9 +974,8 @@ impl MeshLanes for Qwen2Bundle {
 
 #[cfg(test)]
 mod tests {
-    use super::{lanes_exact, qwen2_state_manifest, qwen2_step_graph};
+    use super::{qwen2_state_manifest, qwen2_step_graph};
     use crate::qwen2::Qwen2Config;
-    use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
     use hipfire_runtime::device_mesh::DeviceMesh;
     use hipfire_runtime::mesh_placement::BandPlacement;
     use hipfire_runtime::mesh_split::split_program;
@@ -1009,15 +1007,6 @@ mod tests {
             let graph = qwen2_step_graph("Qwen2", &cfg, head, top1).unwrap();
             split_program(&graph, &planned, &mesh).unwrap();
         }
-    }
-
-    #[test]
-    fn exactness_matches_serve_batch_exact_contract() {
-        assert!(!lanes_exact(true, false, Off));
-        assert!(lanes_exact(true, false, Greedy));
-        assert!(!lanes_exact(true, true, Greedy));
-        assert!(lanes_exact(true, true, GreedySeeded));
-        assert!(lanes_exact(false, true, Off));
     }
 
     #[test]

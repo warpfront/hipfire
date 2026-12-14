@@ -45,6 +45,9 @@ pub const CONFIG_SCHEMA_VERSION: i64 = 1;
 /// still allow fewer live lanes, and per-chunk verify row limits bound rows
 /// per chunk, not the total lane count.
 pub const MAX_CONTINUOUS_BATCH_SIZE: u64 = 256;
+/// Largest `serve.max_batch_tokens` accepted by config and the daemon wire
+/// parser.
+pub const MAX_SERVE_BATCH_TOKENS: u64 = 1_048_576;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -1555,7 +1558,7 @@ pub static FIELDS: &[ConfigField] = &[
         ValueRule::Enum(&["off", "greedy", "seeded"]),
         true,
         "HIPFIRE_QWEN4_LANE_ROW_EXACT",
-        "Opt-in (default off). Flash-Next native-MTP lanes on exact gfx1201: greedy makes greedy output independent of batch composition, seeded also seeded sampled requests. Costs decode step time at C4/C8 (0.54-0.74x tok/s measured on R9700 EP2); off is the default. Gemma 4 and Inkling-2 engine lanes: greedy (seeded: every) lane row keeps the one-row decode instead of the shared lane forward."
+        "Default off: rows may drift. Greedy preserves singleton tokens for greedy requests (temperature <= 0). Seeded also preserves them for sampled requests with a client seed. Qwen4 runs those samples on the singleton route, at the cost of concurrency. Unseeded samples have no deterministic reference. The load ack reports continuous_batch_exact (every admitted deterministic class exact) and continuous_batch_exact_greedy. Legacy Qwen3.5 VMM ignores this setting: only its exact route reports both flags true."
     ),
     field!(
         "serve.queue_timeout_ms",
@@ -1728,7 +1731,7 @@ pub static FIELDS: &[ConfigField] = &[
         Serve,
         Process,
         DefaultValue::Integer(4096),
-        ValueRule::Integer { min: 1, max: 1048576 },
+        ValueRule::Integer { min: 1, max: MAX_SERVE_BATCH_TOKENS as i64 },
         true,
         true,
         Some("HIPFIRE_SERVE_MAX_BATCH_TOKENS"),

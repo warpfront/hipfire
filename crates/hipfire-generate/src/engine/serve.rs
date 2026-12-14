@@ -35,6 +35,7 @@ use hipfire_engine::scheduler::*;
 use hipfire_engine::terminal::*;
 use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::arch_model::ArchModel;
+use hipfire_runtime::batch_exact::RequestClass;
 use hipfire_runtime::mesh_family::{
     DecodeOut, LanePick, LaneRecord, LaneTransferError, MeshFamily, MeshLanes, MeshRequest,
     MeshRunner,
@@ -104,6 +105,9 @@ struct Live {
     budget: usize,
     sampler: SamplerConfig,
     seed: u32,
+    /// The client sent a seed: a sampled request then has a deterministic
+    /// reference (`serve.batch_exact = seeded`).
+    client_seeded: bool,
     wire: Wire,
     /// Lane identity (unique per request).
     tag: u64,
@@ -738,6 +742,7 @@ impl Driver {
             min_p: s.min_p,
         };
         let seed = request_seed_for(&key, req.client_seed);
+        let client_seeded = req.client_seed.is_some();
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
         let spec = speculative(
             m,
@@ -768,6 +773,7 @@ impl Driver {
         }
         let live = Live {
             seed,
+            client_seeded,
             key,
             admission: ticket.admission,
             prompt,
@@ -1230,7 +1236,7 @@ fn park_record(
     }
     let parked = match drafter {
         Some(drafter) => lanes
-            .park_window(gpus, tag, ran, &[0], &mut *drafter, 0)
+            .park_window(gpus, tag, ran, &[0], &mut *drafter, 0, RequestClass::Greedy)
             .map(|()| Some(drafter)),
         None => lanes.park(gpus, tag, ran, &[], 0, 0).map(|()| None),
     };
@@ -2263,6 +2269,13 @@ impl Batch for Ctx<'_> {
             .as_mut()
             .ok_or("park of a missing request")?;
         let d = run.draft.as_mut().ok_or("a window lane needs a drafter")?;
+        let request_class = if live.sampler.temperature <= 0.0 {
+            RequestClass::Greedy
+        } else if live.client_seeded {
+            RequestClass::SeededSampled
+        } else {
+            RequestClass::UnseededSampled
+        };
         let lanes = self
             .state
             .mesh_family()
@@ -2276,6 +2289,7 @@ impl Batch for Ctx<'_> {
             &d.emitted,
             &mut *d.drafter,
             remaining,
+            request_class,
         ) {
             return Err(transfer_failure(&mut self.transfer_failure, error));
         }
@@ -2305,6 +2319,8 @@ impl Batch for Ctx<'_> {
                     LanePick::Top1
                 } else if live.sampler.temperature <= 0.0 {
                     LanePick::GreedyLogits
+                } else if live.client_seeded {
+                    LanePick::SeededLogits
                 } else {
                     LanePick::SampledLogits
                 };

@@ -1227,9 +1227,14 @@ the singleton's after some tokens (greedy included). EP2 lanes are unchanged.
 The loaded ack reports `continuous_batch_route: "fn-lanes"`,
 `continuous_batch_history_capable: true` (the typed capability the serve
 gateway uses to admit appended multi-turn histories; it never matches route
-names),
-`continuous_batch_slots`, `continuous_batch_exact: true`,
-`continuous_batch_sampling: "greedy_only"`, the speculation state
+names), `continuous_batch_slots` and `continuous_batch_sampling` (`"sampled"`
+or `"greedy_only"`). The pair `continuous_batch_exact` / `continuous_batch_exact_greedy`
+is `false` / `false` at `serve.batch_exact = off`, `false` / `true` at `greedy`
+with sampled lanes enabled, and `true` / `true` at `greedy` with sampled lanes
+disabled or at `seeded`. In `seeded` mode, sampled requests with a client seed
+run on the singleton route. Unseeded samples have no deterministic reference.
+`continuous_batch_nonexact` is the inverse of `continuous_batch_exact`.
+The ack also reports the speculation state
 (`continuous_batch_spec`, `continuous_batch_spec_mode` = `"mtp"` or `"off"`,
 `continuous_batch_spec_k` with MTP lanes, `continuous_batch_spec_requested`)
 and the lane-store receipt:

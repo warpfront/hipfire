@@ -201,7 +201,22 @@ pub trait MeshFamily {
 pub enum LanePick {
     Top1,
     GreedyLogits,
+    /// A sampled request with a client seed.
+    SeededLogits,
+    /// A sampled request without a client seed.
     SampledLogits,
+}
+
+impl LanePick {
+    /// The request's `serve.batch_exact` class.
+    pub fn class(self) -> crate::batch_exact::RequestClass {
+        use crate::batch_exact::RequestClass;
+        match self {
+            Self::Top1 | Self::GreedyLogits => RequestClass::Greedy,
+            Self::SeededLogits => RequestClass::SeededSampled,
+            Self::SampledLogits => RequestClass::UnseededSampled,
+        }
+    }
 }
 
 /// One decode epoch over N requests, each in its own state slot (a lane) at
@@ -336,6 +351,7 @@ pub trait MeshLanes {
         _emitted: &[u32],
         _drafter: &mut dyn crate::spec::Speculator,
         _remaining: usize,
+        _request_class: crate::batch_exact::RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
         Err("these lanes run no speculative windows".into())
     }

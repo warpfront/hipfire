@@ -1109,6 +1109,7 @@ fn run_arm_inner(
                 context_left: max_seq.saturating_sub(position),
                 forced: None,
                 sampling: SamplingMode::NaiveSampled,
+                request_class: hipfire_runtime::batch_exact::RequestClass::UnseededSampled,
             });
         }
         let report = mesh

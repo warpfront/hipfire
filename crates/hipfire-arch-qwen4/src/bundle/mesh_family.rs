@@ -24,6 +24,7 @@ use hipfire_runtime::slot_batch::{
 };
 use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
 
+use hipfire_runtime::batch_exact::RequestClass;
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
@@ -133,6 +134,7 @@ impl Qwen4Bundle {
         remaining: usize,
         parts: Option<crate::mtp_spec::Qwen4PromotionParts<'_>>,
         sampling: Option<crate::lane::LaneSampling>,
+        request_class: RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
         let epoch = lane_epoch(tag);
         let seed = *generated.last().ok_or("park: no pending seed")?;
@@ -154,13 +156,19 @@ impl Qwen4Bundle {
             parts,
         )
         .map_err(text)?;
-        if let Some(sampling) = sampling {
-            if let Err(error) =
-                self.with_lanes(|store, _| store.set_promoted_sampling(&epoch, sampling))
-            {
-                let _ = self.abort_promotion(&epoch);
-                return Err(LaneTransferError::Refused(text(error)));
+        if let Err(error) = self.with_lanes(|store, _| {
+            if let Some(sampling) = sampling {
+                store.set_promoted_sampling(&epoch, sampling)?;
             }
+            store
+                .lane_mut(&epoch)
+                .ok_or_else(|| format!("promote: unknown lane {epoch:?}"))?
+                .host
+                .request_class = request_class;
+            Ok(())
+        }) {
+            let _ = self.abort_promotion(&epoch);
+            return Err(LaneTransferError::Refused(text(error)));
         }
         // The prompt's boundary snapshots stay published: the reset that
         // follows the swap drops the resident turn.
@@ -664,7 +672,16 @@ impl MeshLanes for Qwen4Bundle {
         // The lane's committed picks end with its pending seed.
         let mut generated = ran.to_vec();
         generated.push(seed);
-        self.promote(device(gpus)?, tag, prompt, generated, remaining, None, None)
+        self.promote(
+            device(gpus)?,
+            tag,
+            prompt,
+            generated,
+            remaining,
+            None,
+            None,
+            RequestClass::Greedy,
+        )
     }
 
     /// A Single gfx1151 Flash-Next AR or native-MTP store admitted on `gpus`: a prompt of at
@@ -801,6 +818,7 @@ impl MeshLanes for Qwen4Bundle {
         emitted: &[u32],
         drafter: &mut dyn hipfire_runtime::spec::Speculator,
         remaining: usize,
+        request_class: RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
         let gpu = device(gpus)?;
         if self.dflash_windows() {
@@ -815,7 +833,16 @@ impl MeshLanes for Qwen4Bundle {
                 .checked_sub(1)
                 .ok_or("park: no pending seed")?;
             let lane = drafter.take_lane(gpu, position, self.dflash_spare.pop())?;
-            let promoted = self.promote(gpu, tag, prompt, emitted.to_vec(), remaining, None, None);
+            let promoted = self.promote(
+                gpu,
+                tag,
+                prompt,
+                emitted.to_vec(),
+                remaining,
+                None,
+                None,
+                request_class,
+            );
             match &promoted {
                 Ok(()) => self.dflash_lanes.push((tag, lane)),
                 Err(LaneTransferError::Refused(_)) => {
@@ -835,7 +862,7 @@ impl MeshLanes for Qwen4Bundle {
                 .catch_up_head_for_promotion(gpu, self)
                 .map_err(|error| lane_error(true, error))?;
         }
-        let sampling = drafter.naive_lane_sampling()?;
+        let sampling = drafter.naive_lane_sampling(request_class)?;
         let parts = drafter.promotion_parts()?;
         self.promote(
             gpu,
@@ -845,6 +872,7 @@ impl MeshLanes for Qwen4Bundle {
             remaining,
             Some(parts),
             sampling,
+            request_class,
         )
     }
 
@@ -1104,19 +1132,29 @@ impl MeshLanes for Qwen4Bundle {
         rows: &[(u64, u32, LanePick)],
     ) -> Result<Vec<DecodeOut>> {
         let gpu = device(gpus)?;
+        let mut slotted = self
+            .with_lanes(|store, _| {
+                if store.spec().is_some() {
+                    return Err("MTP lanes step in windows".into());
+                }
+                // The executor takes a plan's requests in stable slot order.
+                let mut slotted = Vec::with_capacity(rows.len());
+                for &(tag, token, pick) in rows {
+                    let epoch = lane_epoch(tag);
+                    let slot = store
+                        .slot_of(&epoch)
+                        .ok_or_else(|| format!("engine lane {tag} is not admitted"))?;
+                    store
+                        .lane_mut(&epoch)
+                        .ok_or_else(|| format!("engine lane {tag} is not admitted"))?
+                        .host
+                        .request_class = pick.class();
+                    slotted.push((slot, epoch, token));
+                }
+                Ok(slotted)
+            })
+            .map_err(text)?;
         let store = self.lanes().ok_or("Qwen4 lanes are not staged")?;
-        if store.spec().is_some() {
-            return Err("MTP lanes step in windows".into());
-        }
-        // The executor takes a plan's requests in stable slot order.
-        let mut slotted = Vec::with_capacity(rows.len());
-        for &(tag, token, _) in rows {
-            let epoch = lane_epoch(tag);
-            let slot = store
-                .slot_of(&epoch)
-                .ok_or_else(|| format!("engine lane {tag} is not admitted"))?;
-            slotted.push((slot, epoch, token));
-        }
         slotted.sort_unstable_by_key(|&(slot, ..)| slot);
         let mut plan = BatchStepPlan::default();
         plan.batch.m_per_slot = vec![0; store.max_lanes()];

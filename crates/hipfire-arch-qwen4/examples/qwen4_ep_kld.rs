@@ -1241,6 +1241,7 @@ fn run_group(
                 context_left: max_seq.saturating_sub(position),
                 forced: Some(chunk[at + 1..at + 1 + t.rows].to_vec()),
                 sampling: SamplingMode::Greedy,
+                request_class: hipfire_runtime::batch_exact::RequestClass::Greedy,
             });
         }
         let tensor = bundle

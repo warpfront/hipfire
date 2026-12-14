@@ -28,6 +28,7 @@ use crate::bundle::Qwen4Bundle;
 use crate::ep_mesh_lanes::{EpMeshLanes, MeshLaneAdmission, MeshStepError};
 use crate::lane::{LaneSampling, LaneSpecStats, LaneStatus};
 use crate::mesh_lane_protocol::{ConfirmOutcome, LaneRequest, ProposalSource, SamplingMode};
+use hipfire_runtime::batch_exact::RequestClass;
 use hipfire_runtime::slot_batch::{RequestAdvance, RequestEpoch};
 use hipfire_runtime::spec::SpecRequestConfig;
 use rdna_compute::Gpu;
@@ -400,6 +401,9 @@ impl Qwen4Bundle {
             retired_before.push(mesh.root().lane_retired(request.epoch).unwrap_or(false));
             lane_requests.push(LaneRequest {
                 // Unseeded sampled lanes may verify in the wide pass.
+                request_class: sampling
+                    .as_ref()
+                    .map_or(RequestClass::Greedy, LaneSampling::request_class),
                 wide_verify: lane_wide_eligible(sampling.as_ref()),
                 epoch: request.epoch,
                 remaining: request.tokens_left.max(1),
@@ -508,12 +512,18 @@ mod wide_route_tests {
         }
     }
 
-    /// Greedy and seeded sampled requests land on the row-exact route; only an
-    /// unseeded sampled request is wide-eligible.
+    /// Greedy, seeded sampled and unseeded sampled classes remain distinct even
+    /// when their wide eligibility differs.
     #[test]
-    fn seeded_and_greedy_lanes_are_row_exact_unseeded_sampled_is_wide() {
+    fn client_seed_class_is_independent_of_wide_eligibility() {
+        use hipfire_runtime::batch_exact::RequestClass;
+
+        let seeded = sampling(true);
+        let unseeded = sampling(false);
+        assert_eq!(seeded.request_class(), RequestClass::SeededSampled);
+        assert_eq!(unseeded.request_class(), RequestClass::UnseededSampled);
         assert!(!lane_wide_eligible(None));
-        assert!(!lane_wide_eligible(Some(&sampling(true))));
-        assert!(lane_wide_eligible(Some(&sampling(false))));
+        assert!(!lane_wide_eligible(Some(&seeded)));
+        assert!(lane_wide_eligible(Some(&unseeded)));
     }
 }

@@ -15,6 +15,7 @@
  "chat_system": true,
  "name": "gemma4-26b-eagle-shared",
  "conc": {
+  "ack_exact_greedy": false,
   "k": "1,2,3,4",
   "runs": 3,
   "arms": [

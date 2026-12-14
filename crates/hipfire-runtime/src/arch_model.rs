@@ -195,10 +195,11 @@ pub trait ArchModel: Send + std::any::Any {
         None
     }
 
-    /// Whether every request class admitted to the staged engine lanes keeps
-    /// the singleton's exact row (`serve.batch_exact`). `None` when no engine
+    /// The `serve.batch_exact` ack of the staged engine lanes
+    /// ([`crate::batch_exact::ExactAck::of`] over the family's row-exact
+    /// predicate, steps of at most `row_budget` rows). `None` when no engine
     /// lanes are staged.
-    fn engine_lanes_exact(&self) -> Option<bool> {
+    fn engine_lanes_exact(&self, _row_budget: usize) -> Option<crate::batch_exact::ExactAck> {
         None
     }
 

@@ -12,6 +12,7 @@ use super::*;
 use crate::lane::LabRoutes;
 use crate::mesh_lane_protocol::scripted::{Call, FailAt, Script, ScriptedExecutor, WindowScript};
 use crate::mesh_lane_protocol::{run_mesh_step, GreedyRule, LaneAdmission, MeshKind, SamplingMode};
+use hipfire_runtime::batch_exact::RequestClass;
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -48,6 +49,7 @@ fn req(tag: u64, remaining: usize) -> LaneRequest {
         context_left: 10_000,
         forced: None,
         sampling: SamplingMode::Greedy,
+        request_class: RequestClass::Greedy,
     }
 }
 
@@ -1258,6 +1260,7 @@ fn sampled_req(tag: u64) -> LaneRequest {
     LaneRequest {
         wide_verify: false,
         sampling: SamplingMode::Leviathan,
+        request_class: RequestClass::SeededSampled,
         ..req(tag, 64)
     }
 }

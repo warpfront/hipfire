@@ -2258,6 +2258,7 @@ mod tests {
             status,
             stamp: tag,
             sampling: None,
+            request_class: hipfire_runtime::batch_exact::RequestClass::Greedy,
             rng: 0,
             ignore_eos: false,
         }
