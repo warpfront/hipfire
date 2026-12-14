@@ -25,6 +25,7 @@
 use core::fmt;
 
 pub mod decode;
+pub mod effects;
 pub mod encode;
 pub mod table;
 pub mod elf;
