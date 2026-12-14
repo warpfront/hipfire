@@ -81,38 +81,48 @@ fn args(ops: &[Operand]) -> [Option<Operand>; 4] {
 /// Editable view of the choices a sample may deviate on.
 struct Fields {
     prefix: Prefix,
+    legacy: Vec<u8>,
     w: bool,
     ll: u8,
     sib: bool,
     ss: u8,
     disp: Width,
+    mask: Option<u8>,
+    zero: bool,
+    b: bool,
     ignored: u8,
 }
 
+/// `inst` with its choices edited by `f`. Panics if the edited choices or the
+/// instruction are not even constructible (only the codec rejects semantics).
 fn tweak(inst: &Inst, f: impl FnOnce(&mut Fields)) -> Inst {
     let c = inst.choices();
     let mut fields = Fields {
         prefix: c.prefix(),
+        legacy: c.legacy().to_vec(),
         w: c.w(),
         ll: c.ll(),
         sib: c.sib(),
         ss: c.sib_scale_if_no_index(),
         disp: c.disp(),
+        mask: c.mask(),
+        zero: c.zero(),
+        b: c.b(),
         ignored: c.ignored_ext(),
     };
     f(&mut fields);
     let choices = Choices::new(
         fields.prefix,
-        c.legacy(),
+        &fields.legacy,
         fields.w,
         fields.ll,
         fields.sib,
         fields.ss,
         fields.disp,
         c.imm(),
-        c.mask(),
-        c.zero(),
-        c.b(),
+        fields.mask,
+        fields.zero,
+        fields.b,
         fields.ignored,
     )
     .unwrap();
@@ -1520,4 +1530,713 @@ fn receipt_matches_the_typed_sample_list() {
     let from_json: Vec<Inst> = load_samples().into_iter().map(|s| s.inst).collect();
     let from_rust: Vec<Inst> = samples().into_iter().map(|s| s.inst).collect();
     assert_eq!(from_json, from_rust);
+}
+
+// ---------------------------------------------------------------------------
+// Codec tests: the committed receipt against `decode` and `encode`.
+// ---------------------------------------------------------------------------
+
+mod codec {
+    use super::*;
+    use peacemaker_x86::{decode, encode, Family, Features, Slot, Stage};
+
+    fn enc(inst: &Inst) -> Vec<u8> {
+        encode::one(inst)
+            .unwrap_or_else(|e| panic!("encode {inst:?}: {e}"))
+            .as_bytes()
+            .to_vec()
+    }
+
+    #[test]
+    fn encode_reproduces_every_committed_sample() {
+        for s in load_samples() {
+            let e = encode::one(&s.inst).unwrap_or_else(|e| panic!("{}: {e}", s.id));
+            assert_eq!(e.as_bytes(), s.bytes.as_slice(), "{}", s.id);
+            assert_eq!(e.len(), s.bytes.len(), "{}", s.id);
+        }
+    }
+
+    #[test]
+    fn decode_reproduces_every_committed_sample_exactly() {
+        for s in load_samples() {
+            let (inst, len) = decode::one(&s.bytes).unwrap_or_else(|e| panic!("{}: {e}", s.id));
+            assert_eq!(inst, s.inst, "{}: operands, order and choices", s.id);
+            assert_eq!(usize::from(len), s.bytes.len(), "{}", s.id);
+            // Decoding consumes exactly one instruction and ignores what follows.
+            let mut padded = s.bytes.clone();
+            padded.extend_from_slice(&[0xcc; 16]);
+            let (again, len2) = decode::one(&padded).unwrap();
+            assert_eq!((again, len2), (inst, len), "{}: trailing bytes", s.id);
+        }
+    }
+
+    #[test]
+    fn every_a_form_is_covered_by_a_roundtrip() {
+        let mut seen = BTreeSet::new();
+        for s in load_samples() {
+            let (inst, _) = decode::one(&s.bytes).unwrap();
+            seen.insert(inst.id());
+        }
+        assert_eq!(seen, FormId::ALL.into_iter().collect::<BTreeSet<_>>());
+    }
+
+    #[test]
+    fn reencoding_after_discarding_the_original_span_is_byte_identical() {
+        for s in load_samples() {
+            let mut span = s.bytes.clone();
+            let (inst, _) = decode::one(&span).unwrap();
+            // Poison and drop the original bytes: the typed value alone must
+            // reproduce the encoding.
+            span.fill(0xcc);
+            drop(span);
+            assert_eq!(enc(&inst), s.bytes, "{}", s.id);
+            let (back, _) = decode::one(&enc(&inst)).unwrap();
+            assert_eq!(back, inst, "{}", s.id);
+        }
+    }
+
+    /// Every single-bit flip of every sample either is rejected or decodes to
+    /// an instruction that re-encodes to exactly the flipped bytes, and the
+    /// decoded value is stable under another round trip. Nothing is
+    /// canonicalized and nothing is silently dropped.
+    #[test]
+    fn bit_flips_are_rejected_or_roundtrip_exactly() {
+        let (mut accepted, mut rejected) = (0usize, 0usize);
+        for s in load_samples() {
+            for at in 0..s.bytes.len() {
+                for bit in 0..8 {
+                    let mut b = s.bytes.clone();
+                    b[at] ^= 1 << bit;
+                    match decode::one(&b) {
+                        Err(e) => {
+                            assert_eq!(e.stage, Stage::Decode, "{} byte {at} bit {bit}", s.id);
+                            rejected += 1;
+                        }
+                        Ok((inst, len)) => {
+                            accepted += 1;
+                            let n = usize::from(len);
+                            assert!(n <= b.len(), "{} byte {at} bit {bit}", s.id);
+                            let again = encode::one(&inst).unwrap_or_else(|e| {
+                                panic!("{} byte {at} bit {bit} ({}): {e}", s.id, hex(&b))
+                            });
+                            assert_eq!(
+                                again.as_bytes(),
+                                &b[..n],
+                                "{} byte {at} bit {bit}: encode(decode(b)) != b",
+                                s.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted > 1000 && rejected > 1000, "{accepted}/{rejected}");
+    }
+
+    // -- operand mutation ----------------------------------------------------
+
+    fn mutations(inst: &Inst) -> Vec<(String, [Option<Operand>; 4])> {
+        let row = table::row(inst.id());
+        let reg_limit = if row.family() == Family::Evex { 32 } else { 16 };
+        let mut out = Vec::new();
+        for (i, op) in inst.args().iter().enumerate() {
+            let Some(op) = op else { continue };
+            let new: Vec<Operand> = match *op {
+                Operand::Reg(r) => {
+                    let bump = |n: u8| (n + 1) % reg_limit;
+                    vec![Operand::Reg(match r {
+                        Reg::X(n) => Reg::X(bump(n)),
+                        Reg::Y(n) => Reg::Y(bump(n)),
+                        Reg::Z(n) => Reg::Z(bump(n)),
+                        other => other,
+                    })]
+                }
+                Operand::Imm(v) => vec![Operand::Imm(v ^ 1)],
+                Operand::Rel(_) => vec![],
+                Operand::Mem(m) => {
+                    let mk = |base, index, scale, disp| {
+                        Mem::new(base, index, scale, disp, m.bytes())
+                            .ok()
+                            .map(Operand::Mem)
+                    };
+                    let mut v = vec![
+                        mk(m.base(), m.index(), m.scale(), m.disp().wrapping_add(1)),
+                        mk(m.base(), m.index(), m.scale(), m.disp().wrapping_sub(1)),
+                    ];
+                    v.push(match m.base() {
+                        Base::Gpr(b) => mk(Base::Gpr((b + 1) & 15), m.index(), m.scale(), m.disp()),
+                        Base::None => mk(Base::Gpr(0), m.index(), m.scale(), m.disp()),
+                        Base::Rip => mk(Base::Gpr(0), None, 1, m.disp()),
+                    });
+                    v.push(match m.index() {
+                        Some(ix) => {
+                            let n = match (ix + 1) & 15 {
+                                4 => 5,
+                                n => n,
+                            };
+                            mk(m.base(), Some(n), m.scale(), m.disp())
+                        }
+                        None => mk(m.base(), Some(1), 1, m.disp()),
+                    });
+                    if m.index().is_some() {
+                        let next = match m.scale() {
+                            1 => 2,
+                            2 => 4,
+                            4 => 8,
+                            _ => 1,
+                        };
+                        v.push(mk(m.base(), m.index(), next, m.disp()));
+                    }
+                    v.into_iter().flatten().collect()
+                }
+            };
+            for (k, n) in new.into_iter().enumerate() {
+                let mut a = *inst.args();
+                a[i] = Some(n);
+                out.push((format!("slot{i}#{k}"), a));
+            }
+        }
+        // Operand order: swap two distinct registers of one class.
+        for i in 0..4 {
+            for j in i + 1..4 {
+                if let (Some(Operand::Reg(a)), Some(Operand::Reg(b))) =
+                    (inst.args()[i], inst.args()[j])
+                {
+                    if a != b && core::mem::discriminant(&a) == core::mem::discriminant(&b) {
+                        let mut args = *inst.args();
+                        args.swap(i, j);
+                        out.push((format!("swap{i}{j}"), args));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Changing any one operand changes the bytes, and the new bytes decode to
+    /// the mutated instruction. Where the sample's choices cannot carry the new
+    /// operand (a disp8 that no longer fits, VEX2 with an extended `rm`) the
+    /// encoder must refuse it, never silently re-choose; the canonical choices
+    /// of the mutated operands then round-trip.
+    #[test]
+    fn operand_mutation_changes_bytes_and_decodes_to_the_mutant() {
+        let (mut kept, mut refused) = (0usize, 0usize);
+        for s in load_samples() {
+            let row = table::row(s.form);
+            for (what, args) in mutations(&s.inst) {
+                let ctx = format!("{} {what}", s.id);
+                let mutated = Inst::new(row, args, *s.inst.choices()).unwrap();
+                let (inst, bytes) = match encode::one(&mutated) {
+                    Ok(e) => {
+                        kept += 1;
+                        (mutated, e.as_bytes().to_vec())
+                    }
+                    Err(e) => {
+                        refused += 1;
+                        assert_eq!(e.stage, Stage::Encode, "{ctx}");
+                        let c = table::canonical(s.form, args).unwrap();
+                        let b = enc(&c);
+                        (c, b)
+                    }
+                };
+                assert_ne!(
+                    bytes, s.bytes,
+                    "{ctx}: bytes unchanged by an operand change"
+                );
+                let (dec, len) = decode::one(&bytes).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                assert_eq!(dec, inst, "{ctx}");
+                assert_eq!(usize::from(len), bytes.len(), "{ctx}");
+                assert_ne!(dec.args(), s.inst.args(), "{ctx}");
+            }
+        }
+        assert!(kept > 500 && refused > 100, "{kept}/{refused}");
+    }
+
+    // -- decode negatives ----------------------------------------------------
+
+    fn samples_where(pred: impl Fn(&Sample) -> bool) -> Vec<Sample> {
+        let v: Vec<Sample> = load_samples().into_iter().filter(|s| pred(s)).collect();
+        assert!(!v.is_empty());
+        v
+    }
+
+    fn is_evex(s: &Sample) -> bool {
+        s.bytes[0] == 0x62
+    }
+
+    fn rejects(what: &str, b: &[u8]) {
+        match decode::one(b) {
+            Err(e) => assert_eq!(e.stage, Stage::Decode, "{what}: {e}"),
+            Ok((i, n)) => panic!("{what}: {} decoded as {i:?} ({n} bytes)", hex(b)),
+        }
+    }
+
+    fn patched(s: &Sample, f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut b = s.bytes.clone();
+        f(&mut b);
+        b
+    }
+
+    #[test]
+    fn evex_masking_zeroing_and_b_misuse_are_rejected() {
+        for s in samples_where(is_evex) {
+            let broadcast = s.form == FormId::VpmultishiftqbZZmb;
+            for aaa in 1..=7u8 {
+                rejects(
+                    &format!("{} aaa={aaa}", s.id),
+                    &patched(&s, |b| b[3] = (b[3] & !7) | aaa),
+                );
+                rejects(
+                    &format!("{} aaa={aaa} z", s.id),
+                    &patched(&s, |b| b[3] = (b[3] & !7) | aaa | 0x80),
+                );
+            }
+            // z without a mask.
+            rejects(&format!("{} z", s.id), &patched(&s, |b| b[3] |= 0x80));
+            if broadcast {
+                // The broadcast row requires b=1; b=0 is a different physical form.
+                rejects(&format!("{} b=0", s.id), &patched(&s, |b| b[3] &= !0x10));
+            } else {
+                // b on a non-broadcast row: a memory operand (embedded broadcast
+                // the form does not have) or a register-direct operand (SAE/ER).
+                rejects(&format!("{} b=1", s.id), &patched(&s, |b| b[3] |= 0x10));
+            }
+        }
+        // Register-direct b specifically (SAE/ER), on the register rows.
+        for form in [FormId::VpanddZZZ, FormId::VpxordZZZ, FormId::Vcvtdq2psZZ] {
+            for s in samples_where(|s| s.form == form) {
+                rejects(&s.id, &patched(&s, |b| b[3] |= 0x10));
+                rejects(&s.id, &patched(&s, |b| b[3] |= 0x10 | 0x20));
+            }
+        }
+        // L'L must equal the row's 512-bit value.
+        for s in samples_where(is_evex) {
+            for ll in [0u8, 1, 3] {
+                rejects(
+                    &format!("{} L'L={ll}", s.id),
+                    &patched(&s, |b| b[3] = (b[3] & !0x60) | ll << 5),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_evex_bits_and_maps_are_rejected() {
+        for s in samples_where(is_evex) {
+            rejects(&format!("{} P0.3", s.id), &patched(&s, |b| b[1] |= 0x08));
+            rejects(&format!("{} P0.2", s.id), &patched(&s, |b| b[1] |= 0x04));
+            rejects(&format!("{} P1.2", s.id), &patched(&s, |b| b[2] &= !0x04));
+            rejects(&format!("{} mm=0", s.id), &patched(&s, |b| b[1] &= !0x03));
+            // W flipped: the table has no sibling row for any A EVEX form.
+            rejects(&format!("{} W", s.id), &patched(&s, |b| b[2] ^= 0x80));
+            // A different pp has no row either.
+            for pp in 0..4u8 {
+                if pp != s.bytes[2] & 3 {
+                    rejects(
+                        &format!("{} pp={pp}", s.id),
+                        &patched(&s, |b| b[2] = (b[2] & !3) | pp),
+                    );
+                }
+            }
+        }
+        // VEX3 map 0 is reserved.
+        for s in samples_where(|s| s.bytes[0] == 0xc4) {
+            rejects(
+                &format!("{} mmmmm=0", s.id),
+                &patched(&s, |b| b[1] &= !0x1f),
+            );
+            rejects(
+                &format!("{} mmmmm=4", s.id),
+                &patched(&s, |b| b[1] = (b[1] & !0x1f) | 4),
+            );
+        }
+    }
+
+    #[test]
+    fn unused_vvvv_must_be_all_ones() {
+        let mut checked = 0;
+        for s in load_samples() {
+            if s.bytes[0] == 0xc3 {
+                continue;
+            }
+            let row = table::row(s.form);
+            if row.slots().contains(&Slot::Vvvv) {
+                continue;
+            }
+            // The vvvv field lives in byte 1 (VEX2) or byte 2 (VEX3, EVEX P1).
+            let at = if s.bytes[0] == 0xc5 { 1 } else { 2 };
+            for v in 0..15u8 {
+                rejects(
+                    &format!("{} vvvv={v:04b}", s.id),
+                    &patched(&s, |b| b[at] = (b[at] & 0x87) | (v << 3)),
+                );
+                checked += 1;
+            }
+            if is_evex(&s) {
+                // V' clear with no vvvv slot would name register 16+ of nothing.
+                rejects(&format!("{} V'=0", s.id), &patched(&s, |b| b[3] &= !0x08));
+            }
+        }
+        assert!(checked > 1000, "{checked}");
+    }
+
+    #[test]
+    fn used_vvvv_and_v_prime_are_consumed_not_ignored() {
+        // The inverse control: where a Vvvv slot exists, toggling V' selects
+        // the other half (0..=15 <-> 16..=31) and must decode to exactly that.
+        for s in samples_where(|s| is_evex(s) && table::row(s.form).slots().contains(&Slot::Vvvv)) {
+            let b = patched(&s, |b| b[3] ^= 0x08);
+            let (inst, _) = decode::one(&b).unwrap();
+            assert_ne!(inst.args(), s.inst.args(), "{}", s.id);
+            assert_eq!(enc(&inst), b, "{}", s.id);
+        }
+    }
+
+    #[test]
+    fn legacy_and_rex_prefixes_before_an_a_form_are_rejected() {
+        let prefixes: [u8; 17] = [
+            0x66, 0xf2, 0xf3, 0xf0, 0x2e, 0x36, 0x3e, 0x26, 0x64, 0x65, 0x67, 0x40, 0x48, 0x4f,
+            0x41, 0x44, 0x49,
+        ];
+        for s in load_samples() {
+            for p in prefixes {
+                let mut b = vec![p];
+                b.extend_from_slice(&s.bytes);
+                rejects(&format!("{} prefix {p:#04x}", s.id), &b);
+            }
+            // Two and several prefixes.
+            let mut b = vec![0x66, 0x66];
+            b.extend_from_slice(&s.bytes);
+            rejects(&format!("{} 66 66", s.id), &b);
+        }
+    }
+
+    #[test]
+    fn overlong_and_unknown_streams_are_rejected() {
+        for s in load_samples().iter().take(64) {
+            // A prefix run that pushes the instruction past 15 bytes.
+            for n in [14usize, 15, 16, 20] {
+                let mut b = vec![0x66; n];
+                b.extend_from_slice(&s.bytes);
+                rejects(&format!("{} {n}x66", s.id), &b);
+            }
+        }
+        // 15 and 16 bytes that never complete an instruction.
+        rejects("16x62", &[0x62; 16]);
+        rejects("16xc5", &[0xc5; 16]);
+        rejects("16xc4", &[0xc4; 16]);
+        rejects("empty", &[]);
+        for op in [0x00u8, 0x0f, 0x90, 0xc2, 0xc9, 0xcc, 0xe8, 0xe9, 0xeb, 0xff] {
+            rejects(&format!("opcode {op:#04x}"), &[op, 0, 0, 0, 0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn every_proper_prefix_of_every_sample_is_truncated() {
+        for s in load_samples() {
+            for n in 0..s.bytes.len() {
+                rejects(&format!("{} first {n} bytes", s.id), &s.bytes[..n]);
+            }
+        }
+    }
+
+    #[test]
+    fn modrm_mod_must_agree_with_the_row_operand_class() {
+        let mut checked = 0;
+        for s in load_samples() {
+            // VMULSS has a register and a memory row on one opcode: changing
+            // `mod` legitimately selects the sibling row.
+            if matches!(s.form, FormId::VmulssXXX | FormId::VmulssXXm) {
+                continue;
+            }
+            if s.bytes[0] == 0xc3 || table::row(s.form).modrm() == peacemaker_x86::ModRm::None {
+                continue;
+            }
+            // ModRM is the byte after the opcode: EVEX 5, VEX3 4, VEX2 3.
+            let at = match s.bytes[0] {
+                0x62 => 5,
+                0xc4 => 4,
+                _ => 3,
+            };
+            let direct = s.bytes[at] >> 6 == 3;
+            let has_mem_class = s
+                .form
+                .classes()
+                .iter()
+                .any(|c| matches!(c, peacemaker_x86::OperandClass::Mem(_)));
+            let has_reg_rm = !has_mem_class;
+            // Register-only rows reject memory mod; memory-only rows reject mod=3.
+            if direct && has_reg_rm {
+                for md in 0..3u8 {
+                    rejects(
+                        &format!("{} mod={md}", s.id),
+                        &patched(&s, |b| b[at] = (b[at] & 0x3f) | md << 6),
+                    );
+                    checked += 1;
+                }
+            } else if !direct && has_mem_class {
+                rejects(&format!("{} mod=3", s.id), &patched(&s, |b| b[at] |= 0xc0));
+                checked += 1;
+            }
+        }
+        assert!(checked > 300, "{checked}");
+    }
+
+    #[test]
+    fn ret_admits_nothing_around_it() {
+        let (inst, len) = decode::one(&[0xc3]).unwrap();
+        assert_eq!((inst.id(), len), (FormId::Ret, 1));
+        for p in [0x66u8, 0xf2, 0xf3, 0x48, 0x2e] {
+            rejects("prefix before ret", &[p, 0xc3]);
+        }
+        // C2 iw (ret imm16) and far returns are not A forms.
+        rejects("ret imm16", &[0xc2, 0x08, 0x00]);
+        rejects("retf", &[0xcb]);
+    }
+
+    // -- encode negatives ----------------------------------------------------
+
+    fn refuses(what: &str, inst: &Inst) {
+        match encode::one(inst) {
+            Err(e) => assert_eq!(e.stage, Stage::Encode, "{what}: {e}"),
+            Ok(b) => panic!("{what}: encoded {inst:?} as {}", hex(b.as_bytes())),
+        }
+    }
+
+    fn canon(form: FormId, ops: &[Operand]) -> Inst {
+        table::canonical(form, args(ops)).unwrap()
+    }
+
+    #[test]
+    fn encoder_refuses_choices_the_operands_cannot_carry() {
+        use FormId::*;
+        let fma = |m: Operand| canon(Vfmadd231psZZm, &[z(1), z(8), m]);
+        let ss = |m: Operand| canon(VmulssXXm, &[x(1), x(2), m]);
+        let m64 = |base, index, scale, disp| mem(base, index, scale, disp, 64);
+        let m4 = |base, index, scale, disp| mem(base, index, scale, disp, 4);
+
+        // VEX2 cannot carry an extended rm/base/index, map 0F38, or W.
+        let v = canon(VaddpsYYY, &[y(1), y(2), y(9)]);
+        refuses(
+            "vex2 + extended rm",
+            &tweak(&v, |f| f.prefix = Prefix::Vex2),
+        );
+        let v = ss(m4(g(8), None, 1, 4));
+        refuses(
+            "vex2 + extended base",
+            &tweak(&v, |f| f.prefix = Prefix::Vex2),
+        );
+        let v = ss(m4(g(RDI), Some(9), 1, 4));
+        refuses(
+            "vex2 + extended index",
+            &tweak(&v, |f| f.prefix = Prefix::Vex2),
+        );
+        let v = canon(Vcvtph2psXm, &[x(1), mem(g(RDI), None, 1, 8, 8)]);
+        refuses("vex2 + map 0F38", &tweak(&v, |f| f.prefix = Prefix::Vex2));
+        let v = canon(Vextractf128XYi, &[x(1), y(2), imm(1)]);
+        refuses("vex2 + map 0F3A", &tweak(&v, |f| f.prefix = Prefix::Vex2));
+        let v = canon(VaddpsXXX, &[x(1), x(2), x(3)]);
+        refuses("vex2 + W", &tweak(&v, |f| f.w = true));
+        // Wrong fixed fields.
+        let e = fma(m64(g(RSI), None, 1, 64));
+        refuses("EVEX W flipped", &tweak(&e, |f| f.w = true));
+        refuses("EVEX L'L=1", &tweak(&e, |f| f.ll = 1));
+        refuses("EVEX L'L=3", &tweak(&e, |f| f.ll = 3));
+        let v = canon(VaddpsXXX, &[x(1), x(2), x(3)]);
+        refuses("VEX L=1 on a 128-bit row", &tweak(&v, |f| f.ll = 1));
+        let v = canon(Vextractf128XYi, &[x(1), y(2), imm(1)]);
+        refuses("VEX W=1 on W0", &tweak(&v, |f| f.w = true));
+
+        // Displacement widths.
+        refuses("disp none, nonzero", &tweak(&e, |f| f.disp = Width::None));
+        refuses(
+            "disp none, rbp base",
+            &tweak(&fma(m64(g(RBP), None, 1, 0)), |f| f.disp = Width::None),
+        );
+        refuses(
+            "disp none, r13 base",
+            &tweak(&fma(m64(g(13), None, 1, 0)), |f| f.disp = Width::None),
+        );
+        let off = fma(m64(g(RSI), None, 1, 68));
+        refuses("disp8*N off-grid", &tweak(&off, |f| f.disp = Width::B8));
+        let far = fma(m64(g(RSI), None, 1, 128 * 64));
+        refuses("disp8*N beyond +127", &tweak(&far, |f| f.disp = Width::B8));
+        let far = fma(m64(g(RSI), None, 1, -129 * 64));
+        refuses("disp8*N beyond -128", &tweak(&far, |f| f.disp = Width::B8));
+        let far = ss(m4(g(RDX), None, 1, 128));
+        refuses(
+            "VEX disp8 beyond +127",
+            &tweak(&far, |f| f.disp = Width::B8),
+        );
+        let far = ss(m4(g(RDX), None, 1, -129));
+        refuses(
+            "VEX disp8 beyond -128",
+            &tweak(&far, |f| f.disp = Width::B8),
+        );
+        let rip = fma(m64(Base::Rip, None, 1, 64));
+        refuses("RIP with disp8", &tweak(&rip, |f| f.disp = Width::B8));
+        refuses("RIP with no disp", &tweak(&rip, |f| f.disp = Width::None));
+        let nb = fma(m64(Base::None, Some(RCX), 4, 64));
+        refuses("no base with disp8", &tweak(&nb, |f| f.disp = Width::B8));
+        refuses(
+            "no base with no disp",
+            &tweak(&nb, |f| f.disp = Width::None),
+        );
+
+        // SIB requirements.
+        let idx = fma(m64(g(RDI), Some(RCX), 2, 128));
+        refuses("index without SIB", &tweak(&idx, |f| f.sib = false));
+        refuses(
+            "rsp base without SIB",
+            &tweak(&fma(m64(g(RSP), None, 1, 0)), |f| f.sib = false),
+        );
+        refuses(
+            "r12 base without SIB",
+            &tweak(&fma(m64(g(12), None, 1, 0)), |f| f.sib = false),
+        );
+        refuses("no base without SIB", &tweak(&nb, |f| f.sib = false));
+        refuses("ss with an index", &tweak(&idx, |f| f.ss = 1));
+        refuses("SIB on RIP", &tweak(&rip, |f| f.sib = true));
+        let plain = fma(m64(g(RBX), None, 1, 0));
+        refuses("ss without SIB", &tweak(&plain, |f| f.ss = 2));
+        // A register-direct operand has no SIB or displacement.
+        let r = canon(VpanddZZZ, &[z(1), z(2), z(3)]);
+        refuses("SIB on a register form", &tweak(&r, |f| f.sib = true));
+        refuses(
+            "disp on a register form",
+            &tweak(&r, |f| f.disp = Width::B8),
+        );
+
+        // Ignored extension bits only where the instruction does not consume them.
+        let v = canon(VaddpsYYY, &[y(1), y(2), y(3)]);
+        refuses(
+            "R set in ignored_ext, consumed",
+            &tweak(&v, |f| f.ignored = 0b001),
+        );
+        refuses(
+            "B set in ignored_ext, consumed",
+            &tweak(&v, |f| f.ignored = 0b100),
+        );
+        let r = canon(VpanddZZZ, &[z(1), z(2), z(3)]);
+        for bits in [0b00001u8, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111] {
+            refuses(
+                &format!("EVEX reg-direct ignored {bits:#07b}"),
+                &tweak(&r, |f| f.ignored = bits),
+            );
+        }
+        for bits in [0b01000u8, 0b10000] {
+            refuses(
+                &format!("EVEX mem ignored {bits:#07b}"),
+                &tweak(&e, |f| f.ignored = bits),
+            );
+        }
+        refuses(
+            "undefined ignored_ext bit",
+            &tweak(&e, |f| f.ignored = 0x20),
+        );
+        // X is consumed with a SIB index; B with a real base.
+        refuses(
+            "X consumed by an index",
+            &tweak(&idx, |f| f.ignored = 0b010),
+        );
+        refuses("B consumed by a base", &tweak(&e, |f| f.ignored = 0b100));
+
+        // No legacy bytes, REX, masking, zeroing or stray b on A rows.
+        refuses("legacy byte", &tweak(&e, |f| f.legacy = vec![0x66]));
+        refuses("masked", &tweak(&e, |f| f.mask = Some(1)));
+        refuses(
+            "masked+zero",
+            &tweak(&e, |f| {
+                f.mask = Some(1);
+                f.zero = true;
+            }),
+        );
+        refuses(
+            "b on a non-broadcast memory form",
+            &tweak(&e, |f| f.b = true),
+        );
+        refuses("b on a register form", &tweak(&r, |f| f.b = true));
+        let ms = canon(
+            VpmultishiftqbZZmb,
+            &[z(8), z(6), mem(g(RDI), None, 1, 8, 8)],
+        );
+        refuses("broadcast row with b=0", &tweak(&ms, |f| f.b = false));
+        let ret = canon(Ret, &[]);
+        refuses("REX before ret", &tweak(&ret, |f| f.prefix = Prefix::Rex));
+        refuses("legacy before ret", &tweak(&ret, |f| f.legacy = vec![0xf3]));
+        let vz = canon(Vzeroupper, &[]);
+        refuses(
+            "legacy before vzeroupper",
+            &tweak(&vz, |f| f.legacy = vec![0x66]),
+        );
+    }
+
+    // -- feature negatives ---------------------------------------------------
+
+    /// What each A form needs, written out here from the SDM instruction
+    /// pages, independently of the table's rows.
+    fn required(form: FormId) -> Features {
+        use FormId::*;
+        match form {
+            Vmovdqu64Zm | VpbroadcastdZm | VpanddZZZ | Vcvtdq2psZZ | Vfmadd231psZZm
+            | Vextractf64x4YZi | VpxordZZZ => Features::AVX512F.union(Features::OS_VECTOR_STATE),
+            VpmultishiftqbZZmb => Features::AVX512F
+                .union(Features::AVX512VBMI)
+                .union(Features::OS_VECTOR_STATE),
+            VaddpsYYY | Vextractf128XYi | VaddpsXXX | VhaddpsXXX | VmovshdupXX | VmulssXXX
+            | VmulssXXm | VaddssXXX | Vzeroupper => Features::AVX.union(Features::OS_VECTOR_STATE),
+            Vcvtph2psXm => Features::AVX
+                .union(Features::F16C)
+                .union(Features::OS_VECTOR_STATE),
+            Ret => Features::NONE,
+        }
+    }
+
+    #[test]
+    fn every_required_feature_bit_is_necessary_and_sufficient() {
+        let all = Features::from_bits(Features::DEFINED).unwrap();
+        for form in FormId::ALL {
+            let need = required(form);
+            assert!(
+                table::legal(form, need).is_ok(),
+                "{form:?} with exactly its needs"
+            );
+            assert!(table::legal(form, all).is_ok(), "{form:?} with everything");
+            for bit in 0..7 {
+                let one = 1u32 << bit;
+                if need.bits() & one != 0 {
+                    // Removing a required bit (including OS vector state) fails.
+                    let without = Features::from_bits(all.bits() & !one).unwrap();
+                    let e = table::legal(form, without)
+                        .expect_err(&format!("{form:?} without feature bit {bit}"));
+                    assert_eq!(e.stage, Stage::Table);
+                    let only = Features::from_bits(need.bits() & !one).unwrap();
+                    assert!(
+                        table::legal(form, only).is_err(),
+                        "{form:?} minus bit {bit}"
+                    );
+                }
+            }
+            if need != Features::NONE {
+                assert!(table::legal(form, Features::NONE).is_err(), "{form:?}");
+            }
+            // The table's own declaration matches the independent expectation.
+            let r = table::row(form);
+            let mut declared = r.cpuid();
+            if r.family() != Family::Legacy {
+                declared = declared.union(Features::OS_VECTOR_STATE);
+            }
+            assert_eq!(declared, need, "{form:?}");
+        }
+        // CPUID bits alone never stand in for OS vector state, nor the reverse.
+        let cpuid_only = Features::AVX512F
+            .union(Features::AVX512VBMI)
+            .union(Features::AVX)
+            .union(Features::AVX2)
+            .union(Features::FMA)
+            .union(Features::F16C);
+        assert!(table::legal(FormId::VpanddZZZ, cpuid_only).is_err());
+        assert!(table::legal(FormId::Vzeroupper, Features::OS_VECTOR_STATE).is_err());
+        assert!(table::legal(FormId::Ret, Features::NONE).is_ok());
+    }
 }
