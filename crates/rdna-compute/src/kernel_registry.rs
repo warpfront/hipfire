@@ -484,6 +484,13 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::fused_gate_up_mq4g256v2_k5120_gfx1100_src(),
             ["fused_gate_up_mq4g256v2_k5120_gfx1100"]
         );
+        // Qwen4 routed-down vec4 combine: default-on on exact gfx1100
+        // (`moe_down_combine_vec4`), opt-in elsewhere on rdna3 dGPUs.
+        add!(
+            "moe_down_combine_k8_batched_vec4",
+            kernels::MOE_DOWN_COMBINE_K8_BATCHED_VEC4_SRC,
+            ["moe_down_combine_k8_batched_vec4"]
+        );
         // Default gfx1100 precompile branches (dispatch.rs:4944-4962,5304-5308).
         add!(
             "fused_qkvza_hfq4g256_k2048_gfx1100",
@@ -10001,7 +10008,6 @@ const WALKED_ROUTE_PLAN_FILES: &[&str] = &[
     include_str!("route_plans/qwen3.5-4b.mq4.gfx1030.tsv"),
     include_str!("route_plans/qwen3.5-9b.mq4.gfx1030.tsv"),
     include_str!("route_plans/qwen3.8-27b.mq4-xts.gfx1100.tsv"),
-    include_str!("route_plans/qwen4-35b-a3b.gfx1100.tsv"),
 ];
 
 /// One parsed `route_plans/*.tsv`.

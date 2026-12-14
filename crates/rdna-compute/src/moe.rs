@@ -7343,4 +7343,53 @@ mod ep_tile_tests {
             gpu.free_tensor(owner_gpu).expect("free owner");
         }
     }
+
+    #[test]
+    #[ignore = "requires an rdna3 dGPU (gfx1100/1101/1102) and working HIP toolchain"]
+    fn moe_down_combine_vec4_matches_scalar_bitwise() {
+        let mut gpu = match crate::gpu_test::init() {
+            Ok(gpu) => gpu,
+            Err(_) => {
+                eprintln!("skip: no GPU");
+                return;
+            }
+        };
+        if !gpu.arch_caps.is_rdna3_dgpu() {
+            eprintln!("skip: vec4 combine is rdna3-dGPU only");
+            return;
+        }
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as u8 as f32 / 128.0 - 1.0
+        };
+        for (batch, m) in [(3usize, 512usize), (2, 256), (1, 508)] {
+            let k_top = 8usize;
+            let expert: Vec<f32> = (0..batch * k_top * m).map(|_| next()).collect();
+            let weights: Vec<f32> = (0..batch * k_top).map(|_| next().abs()).collect();
+            let residual: Vec<f32> = (0..batch * m).map(|_| next()).collect();
+            let expert_t = gpu.upload_f32(&expert, &[batch * k_top * m]).expect("upload");
+            let weights_t = gpu.upload_f32(&weights, &[batch * k_top]).expect("upload");
+            let run = |gpu: &mut Gpu, vec4: bool| {
+                std::sync::Arc::make_mut(&mut gpu.flags).moe_down_combine_vec4 = vec4;
+                let out_t = gpu.upload_f32(&residual, &[batch * m]).expect("residual");
+                gpu.moe_down_combine_k8_batched(&expert_t, &weights_t, &out_t, m, k_top, batch)
+                    .expect("combine");
+                gpu.hip.device_synchronize().expect("sync");
+                let got = gpu.download_f32(&out_t).expect("download");
+                gpu.free_tensor(out_t).expect("free out");
+                got
+            };
+            let scalar = run(&mut gpu, false);
+            let vec4 = run(&mut gpu, true);
+            assert_eq!(scalar.len(), vec4.len());
+            for (i, (a, b)) in scalar.iter().zip(&vec4).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "batch {batch} m {m} element {i}");
+            }
+            gpu.free_tensor(expert_t).expect("free expert");
+            gpu.free_tensor(weights_t).expect("free weights");
+        }
+    }
 }
