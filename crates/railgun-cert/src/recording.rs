@@ -845,7 +845,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "steady-copy-pinned-staging",
         predicates: &[IsRecording, CaptureMode],
-        condition: "Gpu::dtoh_stream_ordered (HIPFIRE_STEADY_READBACK_PINNED): outside capture / recording the steady-stream D2H lands in the Gpu's reusable pinned buffer, then one wait and a host copy-out; while capturing or recording the pageable async D2H plus one wait as before. mtp_gpu.rs upload_token_ids: outside capture / recording the head token ids stage through a pinned fenced LaneTokenRing slot with no host wait; while capturing or recording Gpu::upload_stream_ordered as before (a captured copy bakes its host pointer, and a ring slot rotates)",
+        condition: "Gpu::dtoh_stream_ordered (HIPFIRE_STEADY_READBACK_PINNED): outside capture / recording the D2H lands in the Gpu's reusable pinned buffer, on the steady stream or (with none) the legacy null stream, then one wait and a host copy-out; while capturing or recording the pageable async D2H plus one wait as before (with no stream, the blocking pageable hipMemcpy). mtp_gpu.rs upload_token_ids: outside capture / recording the head token ids stage through a pinned fenced LaneTokenRing slot with no host wait; while capturing or recording Gpu::upload_stream_ordered as before (a captured copy bakes its host pointer, and a ring slot rotates)",
         effect: LaunchMechanism,
         switches: "pinned vs pageable host staging of the same steady-stream copy; same bytes",
         kernels: &[],
