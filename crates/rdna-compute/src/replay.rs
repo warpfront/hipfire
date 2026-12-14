@@ -27,7 +27,7 @@ use redline_dispatch::aql::{
     Gfx12DispatchPacing, Gfx12Pm4CommandBuffer, Gfx12RmwAcquirePolicy, GpuBatchTiming, GpuDevice,
     GpuMultiQueueTiming, GpuSelector, HeaderPolicy, KernargBuffer, KernargPool, Kernel,
     LaunchGeometry, PhasedMultiQueuePm4Ib, QueuePolicy, Quiescence, RecordedDispatch, Runtime,
-    SingleQueueBatchGraph, SingleQueuePm4Ib,
+    SerialPm4Queue, SingleQueueBatchGraph, SingleQueuePm4Ib,
 };
 use redline_dispatch::{
     AllocationPolicy, BindingRevision, KernargAbi, KernargField, Recorder, ReplayBindings,
@@ -659,6 +659,7 @@ impl Pm4Commands {
         pool: &KernargPool,
         ib_pool: Option<&KernargPool>,
         dispatch_profile: bool,
+        serial: Option<&mut SerialPm4Queue>,
     ) -> Result<SingleQueuePm4Ib, String> {
         let graph = match self {
             Self::Legacy {
@@ -673,6 +674,8 @@ impl Pm4Commands {
             } => {
                 if dispatch_profile {
                     SingleQueuePm4Ib::create_boundary_profiled_legacy(device, pool, commands)
+                } else if let Some(queue) = serial {
+                    queue.create_profiled_gfx11(device, pool, ib_pool, commands)
                 } else if let Some(ib_pool) = ib_pool {
                     SingleQueuePm4Ib::create_profiled_legacy_with_ib_pool(
                         device, pool, ib_pool, commands,
@@ -7241,7 +7244,7 @@ impl ReplayController {
         device_ordinal: usize,
         prefix: usize,
     ) -> Result<(usize, u32, u64), String> {
-        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, true)
+        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, true, None)
     }
 
     /// Position-aware variant: refuses to prepare unless
@@ -7253,7 +7256,16 @@ impl ReplayController {
         device_ordinal: usize,
         prefix: usize,
     ) -> Result<(usize, u32, u64), String> {
-        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, false)
+        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, false, None)
+    }
+
+    pub(crate) fn prepare_verify_pm4(
+        &mut self,
+        device_ordinal: usize,
+        prefix: usize,
+        queue: Option<&mut SerialPm4Queue>,
+    ) -> Result<(usize, u32, u64), String> {
+        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, false, queue)
     }
 
     /// Lower a captured prefix to a single GFX12 IB with per-dispatch timestamps.
@@ -7262,7 +7274,7 @@ impl ReplayController {
         device_ordinal: usize,
         prefix: usize,
     ) -> Result<(usize, u32, u64), String> {
-        self.prepare_pm4_prefix_inner(device_ordinal, prefix, true, true)
+        self.prepare_pm4_prefix_inner(device_ordinal, prefix, true, true, None)
     }
 
     fn prepare_pm4_prefix_inner(
@@ -7271,6 +7283,7 @@ impl ReplayController {
         prefix: usize,
         dispatch_profile: bool,
         allow_uncalibrated: bool,
+        serial_pm4_queue: Option<&mut SerialPm4Queue>,
     ) -> Result<(usize, u32, u64), String> {
         // `HIPFIRE_REDLINE_LEDGER_TIMING=1` (ledger on): prepare the per-dispatch
         // timestamp tape. Perturbing and recorded as such; off unless requested.
@@ -7864,8 +7877,19 @@ impl ReplayController {
             } else {
                 None
             };
-            let graph =
-                commands.create_graph(&device, &pool, ib_pool.as_ref(), dispatch_profile)?;
+            let serial = serial_pm4_queue.filter(|_| {
+                !dispatch_profile_enabled()
+                    && !stream_accounting
+                    && !self.route_proof_log
+                    && self.railgun_shadow.is_none()
+            });
+            let graph = commands.create_graph(
+                &device,
+                &pool,
+                ib_pool.as_ref(),
+                dispatch_profile,
+                serial,
+            )?;
             (PreparedPm4Graph::Single(graph), command_dwords)
         } else {
             if self

@@ -18,8 +18,11 @@
 //! later records again, is differenced against it
 //! ([`ReplayController::synthesize_position_bindings`]) and is prepared with
 //! [`ReplayController::prepare_pm4_prefix_calibrated`]; later forwards replay.
-//! A layout change drops the old keys, whose slot identities no longer
-//! describe the ring. A scratch growth while the keys are parked keeps a
+//! A key belongs to one state allocation (`state_id`, `ring_rows`): the engine
+//! loop moves the resident state between request records, so each state keeps
+//! its own keys and the keys of a state that leaves stay for its return (HIPF-1126).
+//! A new ring on a state drops that state's keys; a new output buffer drops
+//! every key. A scratch growth while the keys are parked keeps a
 //! prepared key only if no allocation its tape names was touched (HIPF-677):
 //! at prepare the key resolves every pointer-like kernarg word of every
 //! recorded launch (typed and untyped) to its allocation; after a growth the
@@ -30,11 +33,12 @@
 //! growth since admit is unchecked ([`RetainedKeys::replay_allowed`]). A
 //! recording that spans either change is discarded. Any synthesized position
 //! binding fails the key (HIPF-297 M4).
-//! A prepared key that falls back stops every key. A prepare failure stops
-//! only its key.
+//! A prepared key that falls back stops every key. A poisoned shared queue
+//! also stops every key. Other prepare failures stop only their key.
 
 use crate::replay::{RecordedKernargSnapshot, ReplayController, ReplayState};
 use crate::Gpu;
+use redline_dispatch::aql::SerialPm4Queue;
 
 /// What a verify forward captures besides its logits, as part of a key's
 /// identity. The tape bakes the capture launches and the capture buffer
@@ -111,9 +115,10 @@ pub struct KeyStats {
 
 struct RetainedKey {
     rows: usize,
-    state_id: u64,
     identity: usize,
     capture: CaptureKind,
+    /// The state allocation the tape names (see [`state_key`]).
+    state: StateKey,
     controller: ReplayController,
     calibration: Option<(RecordedKernargSnapshot, usize)>,
     prepared: bool,
@@ -169,9 +174,16 @@ impl RetainedKey {
             return KeyWindow::Replay;
         }
         match &self.calibration {
-            Some((_, first)) if position < first.saturating_add(cal_gap) => KeyWindow::None,
+            // A new request can reuse the state at a lower position.
+            Some((_, first)) if position >= *first && position - first < cal_gap => KeyWindow::None,
             _ => KeyWindow::Record,
         }
+    }
+
+    fn take_prior_sample(&mut self, position: usize) -> Option<(RecordedKernargSnapshot, usize)> {
+        self.calibration
+            .take()
+            .filter(|(_, first)| *first < position)
     }
 }
 
@@ -184,6 +196,18 @@ pub struct RetainedStorageLayout {
     pub output_base: usize,
 }
 
+/// `(state_id, ring_rows)`: one state allocation and the ring its GDN slots name.
+type StateKey = (u64, usize);
+
+fn state_key(layout: &RetainedStorageLayout) -> StateKey {
+    (layout.state_id, layout.ring_rows)
+}
+
+/// Every key shares the output buffer: a new one drops every key.
+fn same_output(a: &RetainedStorageLayout, b: &RetainedStorageLayout) -> bool {
+    (a.output_generation, a.output_base) == (b.output_generation, b.output_base)
+}
+
 pub struct RetainedKeys {
     rows: Vec<usize>,
     routes_recordable: bool,
@@ -191,17 +215,20 @@ pub struct RetainedKeys {
     /// Keys per row count and capture variant: two (the two GDN ring halves)
     /// for each GDN state that runs verify windows ([`Self::set_lane_count`]); a
     /// further identity is refused.
+    /// ponytail: keys of a freed state stay until the output buffer changes
+    /// (states are rarely freed: lane cells keep theirs); evict if that changes.
     keys_per_rows: usize,
     /// Scratch and model storage generations at the last admission.
     generations: Option<(u64, RetainedStorageLayout)>,
     poisoned: bool,
     keys: Vec<RetainedKey>,
     active: Option<usize>,
+    /// Keep the queue alive until every attached graph has dropped.
+    serial_pm4_queue: SerialPm4Queue,
 }
 
-// SAFETY: the controllers hold HSA queue and kernarg pointers, like the
-// `Gpu::replay` they swap with; they are used only by the thread that drives
-// that `Gpu` and move with the model like the `Gpu` does.
+// SAFETY: the controllers and serial queue hold HSA queue and kernarg pointers,
+// like the `Gpu::replay` they swap with; they move and run with one model `Gpu`.
 unsafe impl Send for RetainedKeys {}
 
 impl RetainedKeys {
@@ -218,6 +245,7 @@ impl RetainedKeys {
             poisoned: false,
             keys: Vec::new(),
             active: None,
+            serial_pm4_queue: SerialPm4Queue::default(),
         }
     }
 
@@ -227,13 +255,18 @@ impl RetainedKeys {
     }
 
     // Promotion swaps whole states. The ring address alone can recur after replacement.
-    fn find(&self, rows: usize, slot: (u64, usize), capture: &CaptureKind) -> Option<usize> {
-        let (state_id, identity) = slot;
+    fn find(
+        &self,
+        rows: usize,
+        identity: usize,
+        capture: &CaptureKind,
+        state: StateKey,
+    ) -> Option<usize> {
         let own = self.keys.iter().position(|key| {
             key.rows == rows
-                && key.state_id == state_id
                 && key.identity == identity
                 && key.capture == *capture
+                && key.state == state
         })?;
         // Lab control of the verify-key oracle: once both halves of this shape hold a prepared
         // tape, serve each half from the other half's tape (a wrong-half replay). Recording
@@ -244,9 +277,9 @@ impl RetainedKeys {
         {
             if let Some(other) = self.keys.iter().position(|key| {
                 key.rows == rows
-                    && key.state_id == state_id
                     && key.identity != identity
                     && key.capture == *capture
+                    && key.state == state
                     && key.prepared
             }) {
                 return Some(other);
@@ -268,26 +301,26 @@ impl RetainedKeys {
             && rows_covered(&self.rows, rows)
     }
 
-    /// Room for another identity of this `(rows, capture)`: the halves of one
-    /// capture variant never crowd out another variant's keys.
-    fn has_room(&self, rows: usize, capture: &CaptureKind) -> bool {
-        self.keys
-            .iter()
-            .filter(|key| key.rows == rows && key.capture == *capture)
-            .count()
-            < self.keys_per_rows
-    }
-
-    fn layout_changed(
-        &self,
-        mut previous: RetainedStorageLayout,
-        next: RetainedStorageLayout,
-    ) -> bool {
-        // Staged rings coexist. Their state IDs select keys, not a new shared layout.
-        if self.keys_per_rows > 2 {
-            previous.state_id = next.state_id;
+    /// Room for another identity of this `(rows, capture, state)`: the halves
+    /// of one capture variant never crowd out another variant's keys, and the
+    /// keys of one state never crowd out another state's.
+    fn has_room(&self, rows: usize, capture: &CaptureKind, state: StateKey) -> bool {
+        let mut total = 0;
+        let mut halves = 0;
+        for key in &self.keys {
+            if key.rows != rows || key.capture != *capture {
+                continue;
+            }
+            // Admission drops the previous ring of this state before insertion.
+            if key.state.0 == state.0 {
+                if key.state != state {
+                    continue;
+                }
+                halves += 1;
+            }
+            total += 1;
         }
-        previous != next
+        halves < 2 && total < self.keys_per_rows
     }
 
     /// Bring the parked keys up to the storage of this admission. `hazard`
@@ -300,7 +333,7 @@ impl RetainedKeys {
     ) {
         debug_assert!(self.active.is_none());
         if let Some((old_scratch, old_layout)) = self.generations.replace((scratch, layout)) {
-            if self.layout_changed(old_layout, layout) {
+            if !same_output(&old_layout, &layout) {
                 self.keys.clear();
             } else if old_scratch != scratch {
                 for key in &mut self.keys {
@@ -316,6 +349,10 @@ impl RetainedKeys {
                 }
             }
         }
+        // A state whose ring was reallocated: its old keys name freed slots.
+        let (state_id, ring_rows) = state_key(&layout);
+        self.keys
+            .retain(|key| key.state.0 != state_id || key.state.1 == ring_rows);
     }
 
     /// The next forward of this shape, without side effects. A key not yet
@@ -334,36 +371,40 @@ impl RetainedKeys {
         }
         if self
             .generations
-            .is_some_and(|(_, previous)| self.layout_changed(previous, layout))
+            .is_some_and(|(_, previous)| !same_output(&previous, &layout))
         {
             return KeyWindow::Record;
         }
+        let state = state_key(&layout);
         // A growth since the last admission: a prepared tape replays only if
         // the check at admit will keep it.
-        let slot = (layout.state_id, identity);
-        if self.find(rows, slot, capture).is_some_and(|index| {
-            let key = &self.keys[index];
-            !key.poisoned
-                && !self.replay_allowed()
-                && !(key.prepared
-                    && tape_hazard(gpu, &key.allocations, key.prepared_epoch).is_none())
-        }) {
+        if self
+            .find(rows, identity, capture, state)
+            .is_some_and(|index| {
+                let key = &self.keys[index];
+                !key.poisoned
+                    && !self.replay_allowed()
+                    && !(key.prepared
+                        && tape_hazard(gpu, &key.allocations, key.prepared_epoch).is_none())
+            })
+        {
             return KeyWindow::Record;
         }
-        self.lookup_window(rows, slot, capture, position)
+        self.lookup_window(rows, identity, capture, state, position)
     }
 
     /// [`Self::window`] past the arch and row-count admission.
     fn lookup_window(
         &self,
         rows: usize,
-        slot: (u64, usize),
+        identity: usize,
         capture: &CaptureKind,
+        state: StateKey,
         position: usize,
     ) -> KeyWindow {
-        match self.find(rows, slot, capture) {
+        match self.find(rows, identity, capture, state) {
             Some(index) => self.keys[index].window(position, self.cal_gap),
-            None if self.has_room(rows, capture) => KeyWindow::Record,
+            None if self.has_room(rows, capture, state) => KeyWindow::Record,
             None => KeyWindow::None,
         }
     }
@@ -401,16 +442,17 @@ impl RetainedKeys {
         if dropped != 0 {
             eprintln!("[retained-keys] dropped {dropped} keys of a moved layer-capture buffer");
         }
-        let index = match self.find(rows, (layout.state_id, identity), capture) {
+        let state = state_key(&layout);
+        let index = match self.find(rows, identity, capture, state) {
             Some(index) => index,
-            None if self.has_room(rows, capture) => {
+            None if self.has_room(rows, capture, state) => {
                 let mut controller = ReplayController::new_auto_pm4();
                 controller.set_verify_routes_recordable(self.routes_recordable);
                 self.keys.push(RetainedKey {
                     rows,
-                    state_id: layout.state_id,
                     identity,
                     capture: capture.clone(),
+                    state,
                     controller,
                     calibration: None,
                     prepared: false,
@@ -421,7 +463,8 @@ impl RetainedKeys {
                 });
                 eprintln!(
                     "[retained-keys] key rows={rows} identity={identity:#x} capture={capture:?} \
-                     keys={}",
+                     state={} keys={}",
+                    state.0,
                     self.keys.len()
                 );
                 self.keys.len() - 1
@@ -455,9 +498,11 @@ impl RetainedKeys {
         };
         let key = &mut self.keys[index];
         std::mem::swap(&mut gpu.replay, &mut key.controller);
-        // A prepared key's fallback poisons every key, before anything else
-        // can rearm it.
-        if key.controller.state() == ReplayState::Fallback && !key.poisoned {
+        // A poisoned shared queue stops every key. Keep its owner alive with
+        // the parked graphs; a key rearm must not create a replacement queue.
+        if self.serial_pm4_queue.is_poisoned() {
+            self.poison_all("shared gfx1151 verify queue is poisoned");
+        } else if key.controller.state() == ReplayState::Fallback && !key.poisoned {
             let reason = key
                 .controller
                 .fallback_reason()
@@ -571,7 +616,7 @@ impl RetainedKeys {
             effects.memset,
             gpu.replay.untyped_body_launches()
         );
-        let Some((earlier, earlier_position)) = key.calibration.take() else {
+        let Some((earlier, earlier_position)) = key.take_prior_sample(position) else {
             key.calibration = Some((gpu.replay.snapshot_recorded_kernargs(), position));
             gpu.replay.rearm_after_layout_growth();
             return;
@@ -608,9 +653,13 @@ impl RetainedKeys {
             );
         }
         let launches = gpu.replay.retained_body_launches();
+        let queue = gpu
+            .arch_caps
+            .is_gfx1151()
+            .then_some(&mut self.serial_pm4_queue);
         match gpu
             .replay
-            .prepare_pm4_prefix_calibrated(gpu.device_id as usize, launches)
+            .prepare_verify_pm4(gpu.device_id as usize, launches, queue)
         {
             Ok(_) => {
                 key.prepared = true;
@@ -765,12 +814,15 @@ mod tests {
         assert!(!rows_covered(&[], 2..=2));
     }
 
+    /// The state of every test key unless a test names another.
+    const S: StateKey = (1, 8);
+
     fn key(prepared: bool, calibration_at: Option<usize>) -> RetainedKey {
         RetainedKey {
             rows: 3,
-            state_id: 1,
             identity: 1,
             capture: CaptureKind::WideHidden,
+            state: S,
             controller: ReplayController::new_auto_pm4(),
             calibration: calibration_at.map(|at| (RecordedKernargSnapshot::default(), at)),
             prepared,
@@ -806,31 +858,30 @@ mod tests {
         let mut keys = RetainedKeys::new(vec![2, 3, 4], true, 1);
         let dflash = layers(true, &[19, 23, 27], 0x1000);
         push(&mut keys, 3, 7, &CaptureKind::WideHidden);
-        let slot = (1, 7);
-        assert_eq!(keys.find(3, slot, &CaptureKind::WideHidden), Some(0));
-        assert_eq!(keys.find(3, slot, &dflash), None, "MTP key admitted DFlash");
+        assert_eq!(keys.find(3, 7, &CaptureKind::WideHidden, S), Some(0));
+        assert_eq!(keys.find(3, 7, &dflash, S), None, "MTP key admitted DFlash");
         push(&mut keys, 3, 7, &dflash);
-        assert_eq!(keys.find(3, slot, &CaptureKind::WideHidden), Some(0));
-        assert_eq!(keys.find(3, slot, &dflash), Some(1));
-        assert_eq!(keys.find(3, (1, 8), &dflash), None);
-        assert_eq!(keys.find(4, slot, &dflash), None);
+        assert_eq!(keys.find(3, 7, &CaptureKind::WideHidden, S), Some(0));
+        assert_eq!(keys.find(3, 7, &dflash, S), Some(1));
+        assert_eq!(keys.find(3, 8, &dflash, S), None);
+        assert_eq!(keys.find(4, 7, &dflash, S), None);
         assert_eq!(
-            keys.find(3, slot, &layers(false, &[19, 23, 27], 0x1000)),
+            keys.find(3, 7, &layers(false, &[19, 23, 27], 0x1000), S),
             None
         );
-        assert_eq!(keys.find(3, slot, &layers(true, &[19, 23], 0x1000)), None);
+        assert_eq!(keys.find(3, 7, &layers(true, &[19, 23], 0x1000), S), None);
         assert_eq!(
-            keys.find(3, slot, &layers(true, &[19, 23, 28], 0x1000)),
+            keys.find(3, 7, &layers(true, &[19, 23, 28], 0x1000), S),
             None
         );
         assert_eq!(
-            keys.find(3, slot, &layers(true, &[19, 23, 27], 0x2000)),
+            keys.find(3, 7, &layers(true, &[19, 23, 27], 0x2000), S),
             None
         );
         // A DFlash-only table never admits an MTP window.
         let mut only = RetainedKeys::new(vec![3], true, 1);
         push(&mut only, 3, 7, &dflash);
-        assert_eq!(only.find(3, slot, &CaptureKind::WideHidden), None);
+        assert_eq!(only.find(3, 7, &CaptureKind::WideHidden, S), None);
     }
 
     /// NEGATIVE: a prepared key recorded under one capture never replays for a
@@ -844,11 +895,11 @@ mod tests {
         push(&mut mtp_first, 3, 7, &CaptureKind::WideHidden);
         mtp_first.keys[0].prepared = true;
         assert_eq!(
-            mtp_first.lookup_window(3, (1, 7), &CaptureKind::WideHidden, 0),
+            mtp_first.lookup_window(3, 7, &CaptureKind::WideHidden, S, 0),
             KeyWindow::Replay
         );
         assert_eq!(
-            mtp_first.lookup_window(3, (1, 7), &dflash, 0),
+            mtp_first.lookup_window(3, 7, &dflash, S, 0),
             KeyWindow::Record
         );
 
@@ -856,11 +907,11 @@ mod tests {
         push(&mut dflash_first, 3, 7, &dflash);
         dflash_first.keys[0].prepared = true;
         assert_eq!(
-            dflash_first.lookup_window(3, (1, 7), &dflash, 0),
+            dflash_first.lookup_window(3, 7, &dflash, S, 0),
             KeyWindow::Replay
         );
         assert_eq!(
-            dflash_first.lookup_window(3, (1, 7), &CaptureKind::WideHidden, 0),
+            dflash_first.lookup_window(3, 7, &CaptureKind::WideHidden, S, 0),
             KeyWindow::Record
         );
 
@@ -871,7 +922,7 @@ mod tests {
         assert_eq!(dflash_first.keys.len(), 1);
         assert_eq!(dflash_first.keys[0].capture, CaptureKind::WideHidden);
         assert_eq!(
-            dflash_first.lookup_window(3, (1, 7), &dflash, 0),
+            dflash_first.lookup_window(3, 7, &dflash, S, 0),
             KeyWindow::Record
         );
         assert_eq!(dflash_first.drop_superseded(&CaptureKind::WideHidden), 0);
@@ -883,15 +934,15 @@ mod tests {
     fn key_room_is_per_capture_variant() {
         let mut keys = RetainedKeys::new(vec![3], true, 1);
         let dflash = layers(true, &[19], 0x1000);
-        assert!(keys.has_room(3, &CaptureKind::WideHidden));
+        assert!(keys.has_room(3, &CaptureKind::WideHidden, S));
         push(&mut keys, 3, 1, &CaptureKind::WideHidden);
         push(&mut keys, 3, 2, &CaptureKind::WideHidden);
-        assert!(!keys.has_room(3, &CaptureKind::WideHidden));
-        assert!(keys.has_room(3, &dflash));
+        assert!(!keys.has_room(3, &CaptureKind::WideHidden, S));
+        assert!(keys.has_room(3, &dflash, S));
         push(&mut keys, 3, 1, &dflash);
         push(&mut keys, 3, 2, &dflash);
-        assert!(!keys.has_room(3, &dflash));
-        assert!(keys.has_room(4, &dflash));
+        assert!(!keys.has_room(3, &dflash, S));
+        assert!(keys.has_room(4, &dflash, S));
     }
 
     /// HIPF-1080: lane keys must not crowd out the singleton.
@@ -901,11 +952,23 @@ mod tests {
             let mut keys = RetainedKeys::new(vec![3], true, 1);
             keys.set_lane_count(lanes);
             for identity in 1..=capacity {
-                assert!(keys.has_room(3, &CaptureKind::WideHidden), "{identity}");
-                push(&mut keys, 3, identity, &CaptureKind::WideHidden);
+                let state = (1 + (identity as u64 - 1) / 2, S.1);
+                assert!(
+                    keys.has_room(3, &CaptureKind::WideHidden, state),
+                    "{identity}"
+                );
+                keys.keys.push(RetainedKey {
+                    identity,
+                    state,
+                    ..key(false, None)
+                });
             }
-            assert!(!keys.has_room(3, &CaptureKind::WideHidden), "{lanes}");
-            assert!(keys.has_room(4, &CaptureKind::WideHidden));
+            let extra = (lanes as u64 + 2, S.1);
+            assert!(
+                !keys.has_room(3, &CaptureKind::WideHidden, extra),
+                "{lanes}"
+            );
+            assert!(keys.has_room(4, &CaptureKind::WideHidden, extra));
         }
     }
 
@@ -921,6 +984,17 @@ mod tests {
         assert!(!old.superseded_by(&layers(true, &[19], 0x9000)));
         assert!(!old.superseded_by(&CaptureKind::WideHidden));
         assert!(!CaptureKind::WideHidden.superseded_by(&moved));
+    }
+
+    #[test]
+    fn rewind_restarts_unfinished_calibration() {
+        let mut pending = key(false, Some(4000));
+        assert_eq!(pending.window(4000, 1), KeyWindow::None);
+        assert_eq!(pending.window(0, 1), KeyWindow::Record);
+        assert!(pending.take_prior_sample(0).is_none());
+        pending.calibration = Some((RecordedKernargSnapshot::default(), 0));
+        assert_eq!(pending.window(1, 1), KeyWindow::Record);
+        assert_eq!(pending.take_prior_sample(1).unwrap().1, 0);
     }
 
     /// The S9 query: a key records until prepared, waits out the calibration
@@ -1016,15 +1090,25 @@ mod tests {
         }
     }
 
+    /// HIPF-1126: the engine loop moves the resident state into a request
+    /// record and takes another state for the next request. The new state
+    /// gets its own room; the old state's prepared keys stay and replay when
+    /// it returns; no key of one state matches another state's slot.
     #[test]
-    fn equal_capacity_replacement_admits_the_new_rings_slots() {
+    fn each_state_keeps_its_keys_across_a_rotation() {
         let mut keys = RetainedKeys::new(vec![3], true, 1);
+        keys.set_lane_count(1);
         let layout = RetainedStorageLayout {
             state_id: 1,
             ring_rows: 8,
             output_generation: 1,
             output_base: 0x1000,
         };
+        let other = RetainedStorageLayout {
+            state_id: 2,
+            ..layout
+        };
+        let wide = CaptureKind::WideHidden;
         keys.observe_parked_generations(0, layout, |_, _| None);
         for identity in [1, 2] {
             keys.keys.push(RetainedKey {
@@ -1032,18 +1116,34 @@ mod tests {
                 ..key(true, None)
             });
         }
-        assert!(!keys.has_room(3, &CaptureKind::WideHidden));
+        assert!(!keys.has_room(3, &wide, S));
+        keys.observe_parked_generations(0, other, |_, _| None);
+        let s2 = state_key(&other);
+        assert!(keys.has_room(3, &wide, s2));
+        // Equal slot addresses on another state never match the old tapes.
+        assert!(keys.find(3, 1, &wide, s2).is_none());
+        assert_eq!(keys.lookup_window(3, 1, &wide, s2, 0), KeyWindow::Record);
+        keys.keys.push(RetainedKey {
+            identity: 1,
+            state: s2,
+            ..key(true, None)
+        });
+        keys.observe_parked_generations(0, layout, |_, _| None);
+        assert_eq!(keys.keys.len(), 3);
+        assert_eq!(keys.lookup_window(3, 1, &wide, S, 0), KeyWindow::Replay);
+        assert_eq!(keys.lookup_window(3, 2, &wide, S, 0), KeyWindow::Replay);
+        assert_eq!(keys.lookup_window(3, 1, &wide, s2, 0), KeyWindow::Replay);
+        // A new ring on state 2 drops state 2's keys only.
         keys.observe_parked_generations(
             0,
             RetainedStorageLayout {
-                state_id: 2,
-                ..layout
+                ring_rows: 16,
+                ..other
             },
             |_, _| None,
         );
-        assert!(keys.has_room(3, &CaptureKind::WideHidden));
-        assert!(keys.find(3, (1, 1), &CaptureKind::WideHidden).is_none());
-        assert!(keys.find(3, (1, 2), &CaptureKind::WideHidden).is_none());
+        assert_eq!(keys.keys.len(), 2);
+        assert!(keys.keys.iter().all(|key| key.state == S));
     }
 
     #[test]
@@ -1068,14 +1168,11 @@ mod tests {
             |_, _| None,
         );
         assert_eq!(
-            keys.lookup_window(3, (2, 1), &capture, 0),
+            keys.lookup_window(3, 1, &capture, (2, S.1), 0),
             KeyWindow::Record
         );
         keys.observe_parked_generations(0, layout, |_, _| None);
-        assert_eq!(
-            keys.lookup_window(3, (1, 1), &capture, 0),
-            KeyWindow::Replay
-        );
+        assert_eq!(keys.lookup_window(3, 1, &capture, S, 0), KeyWindow::Replay);
         keys.observe_parked_generations(
             0,
             RetainedStorageLayout {
@@ -1084,10 +1181,7 @@ mod tests {
             },
             |_, _| None,
         );
-        assert_eq!(
-            keys.lookup_window(3, (1, 1), &capture, 0),
-            KeyWindow::Record
-        );
+        assert_eq!(keys.lookup_window(3, 1, &capture, S, 0), KeyWindow::Record);
     }
 
     /// S1 (HIPF-677): a freed range touching any tape allocation (edges

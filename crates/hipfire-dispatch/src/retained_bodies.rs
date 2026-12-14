@@ -337,12 +337,12 @@ impl RetainedBodies {
                     true
                 }
                 Err(failure) => {
-                    quiescent
-                        .set(failure.quiescence == rdna_compute::replay::ReplayQuiescence::Proven);
-                    let reason = failure.error;
-                    gpu.replay
-                        .poison(format!("Qwen4 PM4 replay failed: {reason}"));
-                    return Err(invalid(format!("Qwen4 retained replay failed: {reason}")));
+                    return Err(invalid(pm4_failure(
+                        gpu,
+                        self.verify.as_mut(),
+                        quiescent,
+                        failure,
+                    )));
                 }
             }
         } else if shadow_route == Some(ShadowBodyRoute::HipOracle) {
@@ -490,5 +490,75 @@ fn finish_qwen4_capture(gpu: &mut Gpu, diagnostic_capture: bool) {
             gpu.replay.poison(reason.clone());
             eprintln!("[redline] falling back to HIP: {reason}; {RECORDED_FORWARD_NOTE}");
         }
+    }
+}
+
+fn pm4_failure(
+    gpu: &mut Gpu,
+    verify: Option<&mut RetainedKeys>,
+    quiescent: &Cell<bool>,
+    failure: rdna_compute::replay::RetainedReplayFailure,
+) -> String {
+    let reason = failure.error;
+    let retired = failure.quiescence == rdna_compute::replay::ReplayQuiescence::Proven;
+    quiescent.set(retired);
+    if retired {
+        gpu.replay
+            .poison(format!("Qwen4 PM4 replay failed: {reason}"));
+        return format!("Qwen4 retained replay failed: {reason}");
+    }
+    // Neither a HIP wait nor cache cancellation can retire a PM4 submission.
+    let message = format!(
+        "Qwen4 retained replay failed: {reason}; PM4 retirement is unknown; process restart required"
+    );
+    gpu.quarantine_retained_replay_owners(message.clone());
+    if let Some(keys) = verify {
+        keys.poison_all(&message);
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdna_compute::replay::{ReplayQuiescence, RetainedReplayFailure};
+
+    #[test]
+    #[ignore = "requires HIP"]
+    fn pm4_failure_without_expert_cache() {
+        // Quarantine is process-wide. Do not poison unrelated tests or the other arm.
+        let Ok(arm) = std::env::var("TEST_PM4_FAILURE_ARM") else {
+            for arm in ["ar", "verify"] {
+                assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "pm4_failure_without_expert_cache"])
+                    .env("TEST_PM4_FAILURE_ARM", arm)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            return;
+        };
+        let mut verify = (arm == "verify").then(|| RetainedKeys::new(vec![2], true, 1));
+        let mut gpu = Gpu::init().unwrap();
+        let retired = Cell::new(false);
+        let failure = |quiescence| RetainedReplayFailure {
+            error: "test submit failure".into(),
+            quiescence,
+        };
+        pm4_failure(
+            &mut gpu,
+            verify.as_mut(),
+            &retired,
+            failure(ReplayQuiescence::Proven),
+        );
+        assert!(retired.get() && gpu.quarantined().is_none());
+        pm4_failure(
+            &mut gpu,
+            verify.as_mut(),
+            &retired,
+            failure(ReplayQuiescence::Unknown),
+        );
+        assert!(!retired.get() && gpu.quarantined().is_some());
+        assert!(Gpu::init().is_err());
     }
 }
