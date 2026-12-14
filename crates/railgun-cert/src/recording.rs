@@ -1711,6 +1711,17 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "gfx1030-qwen4-q8-lds-prefill",
+        predicates: &[IsRecording, CaptureMode],
+        condition: "rdna-compute gemm.rs gemm_q8_0_batched: exact gfx1030, explicit HIPFIRE_GFX1030_Q8_PREFILL_LDS, ordinary Qwen4 prefill with qualified F32 inputs and output, no verify reference, and neither Redline recording nor HIP graph capture",
+        effect: KernelSelection,
+        switches: "eligible eager: gemm_q8_0_batched_lds_gfx1030; recording or capture: unchanged chunked gemm_q8_0_batched launches",
+        kernels: &["gemm_q8_0_batched_lds_gfx1030", "gemm_q8_0_batched"],
+        verdict: ByteExact,
+        evidence: "the LDS tile shares F32 input loads without changing Q8_0 decoding, accumulation or reduction order; the W6800 comparison matched output bytes at the tested projection shapes, including 1536-row prefill. This ordinary-prefill route is not reached by the default recorded decode or verify programs",
+        reaches: &[],
+    },
+    Decision {
         id: "qwen4-opt-in-eager-fusions",
         predicates: &[IsRecording, CaptureMode],
         condition: "opt-in Qwen4 prefill fusions and exact-gfx1151 single-token decode fusions taken only with `!is_recording() && !capture_mode`: hyper_read_pairs_write (HIPFIRE_QWEN4_HC_FUSE >= 1, layer_ops.rs), hyper_pair_fused_rows (the 9..=64-row wide pair: the read takes hyper_norm_gate_k4_outputs_f32 only eagerly; recording/capture keep the hyper_norm + k4 allrows pair, layer_ops.rs), gemm_mq6g256v2_hcw_applies (HC_FUSE >= 2, gemm.rs), absorbs_clear (HIPFIRE_QWEN4_MOE_COMBINE_ZINIT, and the few-row HIPFIRE_QWEN4_FFN_CLEAR_ABSORB_ROWS shared-down `_zinit` absorb, default on for exact gfx1201, 0 kills; moe_program.rs; also not under a retained body), indexed_attention_select_batch_impl (HIPFIRE_QWEN4_QSA_SELECT_EXACT, and the default rows8/rows16 scoring route for F32 pooled keys, 4 index heads, budget <= 512, tensor_ops.rs), execute_grouped_depthwise (HIPFIRE_QWEN4_PLE_FUSE, layer_ops.rs), gemm_bf16_xf16_f16_wmma's gfx1201 and gfx1151 arms through hc_down_tile_selected (gemm.rs; recording/capture gate the gfx1151 arm only), qwen4_trunk_iu4_applies (HIPFIRE_QWEN4_TRUNK_IU4, gemm.rs), gemm_mq4g256v2_xf16_applies (the gfx1151 MQ4G256V2 shared-F16 PeaceMaker prefill route with its BF16-out / regions / HC-write entries, gemm.rs), hc_row_fold_applies (HIPFIRE_QWEN4_HC_ROW_FOLD, hc_row_fold.rs), moe_router_softmax_top10_f32 (HIPFIRE_QWEN4_ROUTER_FAST, moe.rs), project_trunk_masked_inner (HIPFIRE_QWEN4_DECODE_ZBA_X3, layer_ops.rs: exact gfx1151, one-row F32 FN GDN decode with an MQ6G256V2 qkv and MQ4G256V2 a/b/z, no trunk IU4), decode_gate_side_stage (HIPFIRE_QWEN4_DECODE_HEAD_FUSE, pipeline/mod.rs: exact gfx1151, batch 1, K = 2560, Q8_0 shared gate/up, and additionally no active_capture, hessian_capture, MoE dump, hidden dump or EP)",
@@ -4009,6 +4020,12 @@ pub const SITES: &[Site] = &[
         function: "gemm_mq4g256v2_residual_wmma_gfx11_lloyd",
         occurrences: 2,
         decisions: &["eager-only-refusals"],
+    },
+    Site {
+        file: "rdna-compute/src/gemm.rs",
+        function: "gemm_q8_0_batched",
+        occurrences: 2,
+        decisions: &["gfx1030-qwen4-q8-lds-prefill"],
     },
     Site {
         file: "rdna-compute/src/gemm.rs",
