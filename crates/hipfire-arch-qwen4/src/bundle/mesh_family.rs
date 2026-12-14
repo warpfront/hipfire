@@ -1249,7 +1249,7 @@ fn unrun_seed(window: bool, at: usize, seed: Option<u32>, tokens: &[u32]) -> Opt
 }
 
 /// Apply the lane row limit unless this scheduled segment contains both NPU banks.
-fn apply_prompt_row_budget(
+pub(crate) fn apply_prompt_row_budget(
     position: usize,
     end: usize,
     limit: usize,

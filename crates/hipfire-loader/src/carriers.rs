@@ -1123,24 +1123,11 @@ impl Carrier for Qwen4Carrier {
                 let fit = (|| {
                     let bundle = model.qwen4().ok_or("qwen4 vision: missing loaded bundle")?;
                     let mtp_request = if model.mtp_weights_present {
-                        let config = &bundle.config;
-                        let drafts = hipfire_arch_qwen4::mtp_spec::native_mtp_proposal_drafts(
+                        qwen4_attached_native_mtp_request_bytes(
+                            ctx.gpu,
+                            bundle,
                             model.mtp_k,
-                            &ctx.gpu.arch,
-                        );
-                        hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
-                            config,
-                            bundle.spec_chunk_rows().unwrap_or(1).max(1),
-                            drafts,
-                            hipfire_arch_qwen4::mtp_spec::native_mtp_capture(
-                                ctx.gpu,
-                                config,
-                                bundle.state_format().gdn,
-                                drafts,
-                            )
-                            .filter(|(_, rows)| bundle.native_mtp_capture_rows() < *rows),
-                            hipfire_arch_qwen4::mtp_spec::native_mtp_fill_scratch(ctx.gpu),
-                            bundle.npu_trunk_pipelined(),
+                            bundle.state_format().gdn,
                         )
                         .ok_or("qwen4 vision: native MTP request bytes overflow")?
                     } else {
@@ -1352,6 +1339,26 @@ pub(crate) fn qwen4_native_mtp_k(spec: SpecLoadCfg, gpu_arch: &str) -> usize {
     qwen4_explicit_mtp_k(spec)
         .map(|k| k.clamp(1, hipfire_runtime::spec_economics::DERIVED_MAX_DRAFTS))
         .unwrap_or_else(|| qwen4_auto_mtp_k(gpu_arch, None))
+}
+
+/// Size native MTP from the attached chunk, which context admission does not shrink.
+fn qwen4_attached_native_mtp_request_bytes(
+    gpu: &rdna_compute::Gpu,
+    bundle: &hipfire_arch_qwen4::bundle::Qwen4Bundle,
+    max_k: usize,
+    gdn: hipfire_arch_qwen4::GdnStateFormat,
+) -> Option<u64> {
+    let config = &bundle.config;
+    let drafts = hipfire_arch_qwen4::mtp_spec::native_mtp_proposal_drafts(max_k, &gpu.arch);
+    hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
+        config,
+        bundle.spec_chunk_rows().unwrap_or(1).max(1),
+        drafts,
+        hipfire_arch_qwen4::mtp_spec::native_mtp_capture(gpu, config, gdn, drafts)
+            .filter(|(_, rows)| bundle.native_mtp_capture_rows() < *rows),
+        hipfire_arch_qwen4::mtp_spec::native_mtp_fill_scratch(gpu),
+        bundle.npu_trunk_pipelined(),
+    )
 }
 
 /// Qwen4 DFlash2 width under `speculation.dflash_block = auto`: B=8 (seven
@@ -10696,24 +10703,8 @@ fn load_qwen4_rank_unscoped(
     let admission = (ctx.sequence.is_some() && band.is_none()).then(
         || -> Result<crate::admission::Qwen4MemoryAdmission, String> {
             let mtp_request = if native_mtp {
-                let config = &bundle.config;
-                let drafts =
-                    hipfire_arch_qwen4::mtp_spec::native_mtp_proposal_drafts(max_k, &ctx.gpu.arch);
-                hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
-                    config,
-                    bundle.spec_chunk_rows().unwrap_or(1).max(1),
-                    drafts,
-                    hipfire_arch_qwen4::mtp_spec::native_mtp_capture(
-                        ctx.gpu,
-                        config,
-                        state_format.gdn,
-                        drafts,
-                    )
-                    .filter(|(_, rows)| bundle.native_mtp_capture_rows() < *rows),
-                    hipfire_arch_qwen4::mtp_spec::native_mtp_fill_scratch(ctx.gpu),
-                    bundle.npu_trunk_pipelined(),
-                )
-                .ok_or("qwen4: native MTP request bytes overflow")?
+                qwen4_attached_native_mtp_request_bytes(ctx.gpu, &bundle, max_k, state_format.gdn)
+                    .ok_or("qwen4: native MTP request bytes overflow")?
             } else {
                 0
             };

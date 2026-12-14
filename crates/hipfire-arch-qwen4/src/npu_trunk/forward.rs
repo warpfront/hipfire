@@ -1225,11 +1225,7 @@ impl NpuForward {
         remaining: usize,
         chunk: usize,
     ) -> Option<[usize; 2]> {
-        if self.route_off() {
-            return None;
-        }
-        self.bank_b.as_ref()?;
-        if self.guard_tripped || self.request_families.is_empty() {
+        if !self.pairs_enabled() {
             return None;
         }
         if self.calibration.is_none() {
@@ -1243,19 +1239,36 @@ impl NpuForward {
             chunk,
         )
     }
-    /// Absolute start of the next planned pair after `position`, if one exists.
-    pub(super) fn next_pair_start(&self, position: usize, chunk: usize) -> Option<usize> {
-        if chunk != coproc::CHUNK
-            || self.route_off()
-            || self.bank_b.is_none()
-            || self.guard_tripped
-            || self.request_families.is_empty()
-        {
-            return None;
+    fn pairs_enabled(&self) -> bool {
+        !self.route_off()
+            && self.bank_b.is_some()
+            && !self.guard_tripped
+            && !self.request_families.is_empty()
+    }
+
+    pub(super) fn segment_rows(
+        &self,
+        position: usize,
+        end: usize,
+        chunk: usize,
+        boundaries: SessionBoundaries,
+    ) -> usize {
+        let enabled = self.pairs_enabled();
+        if enabled && self.calibration.is_some() {
+            if let Some(plan) = &self.request_plan {
+                return planned_segment_rows(
+                    plan,
+                    self.request_origin,
+                    position,
+                    end,
+                    chunk,
+                    boundaries,
+                );
+            }
         }
-        let offset = position.checked_sub(self.request_origin)?;
-        let pair = coproc::next_planned_pair_start(self.request_plan.as_ref()?, offset)?;
-        self.request_origin.checked_add(pair)
+        let planned =
+            enabled && self.calibration.is_none() && pair_rows(end - position, chunk).is_some();
+        qwen4_prefill_segment_rows(position, end, chunk, boundaries, planned)
     }
 
     pub(super) fn note_pair(&mut self, rows: [usize; 2], position: usize) {
@@ -2931,6 +2944,28 @@ fn planned_banks(
     (a + b <= remaining).then_some([a, b])
 }
 
+fn planned_segment_rows(
+    plan: &coproc::Plan,
+    origin: usize,
+    position: usize,
+    end: usize,
+    chunk: usize,
+    boundaries: SessionBoundaries,
+) -> usize {
+    // A lane budget can leave the cursor inside a GPU step. Stop at the next pair.
+    let end = if chunk == coproc::CHUNK {
+        position
+            .checked_sub(origin)
+            .and_then(|offset| coproc::next_planned_pair_start(plan, offset))
+            .and_then(|start| origin.checked_add(start))
+            .map_or(end, |start| end.min(start))
+    } else {
+        end
+    };
+    let planned = planned_banks(plan, origin, position, end - position, chunk).is_some();
+    qwen4_prefill_segment_rows(position, end, chunk, boundaries, planned)
+}
+
 /// The natural pair: 8192 + B (B in 512..=8192); bank B may be partial.
 pub(super) fn pair_rows(remaining: usize, chunk: usize) -> Option<usize> {
     if remaining < chunk + 512 {
@@ -3612,22 +3647,21 @@ mod tests {
         let mut position = 32_768;
         let mut segments = Vec::new();
         while position < prompt_end {
-            let segment_end = coproc::next_planned_pair_start(&plan, position)
-                .unwrap_or(prompt_end)
-                .min(prompt_end);
-            let planned = coproc::planned_pair(&plan, position).is_some();
-            let rows = qwen4_prefill_segment_rows(
+            let rows = planned_segment_rows(
+                &plan,
+                0,
                 position,
-                segment_end,
+                prompt_end,
                 chunk,
                 SessionBoundaries::default(),
-                planned,
             );
-            let end = if rows > chunk {
-                position + rows
-            } else {
-                (position + rows).min(position + 3_000)
-            };
+            let end = crate::bundle::apply_prompt_row_budget(
+                position,
+                position + rows,
+                3_000,
+                chunk,
+                true,
+            );
             assert!(end > position);
             segments.push(position..end);
             position = end;

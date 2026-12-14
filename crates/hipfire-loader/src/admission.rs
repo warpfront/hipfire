@@ -6657,16 +6657,18 @@ mod tests {
                 "../../hipfire-arch-qwen4/tests/fixtures/qwen4_vision_config.json"
             ))
             .expect("Flash-Next vision config");
-            let request = hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
-                &config, 8192, 3, None, false, false,
-            )
-            .unwrap();
+            let request = || {
+                hipfire_arch_qwen4::mtp_spec::native_mtp_request_bytes_for_pipeline(
+                    &config, 8192, 3, None, false, false,
+                )
+                .unwrap()
+            };
             let admit = |capacity, requested, free| {
                 qwen4_memory_admission_with_reserve(
                     capacity,
                     requested,
                     free,
-                    request,
+                    request(),
                     0,
                     QWEN4_MEMORY_HEADROOM_BYTES,
                     1_261_871_104,
@@ -6676,7 +6678,12 @@ mod tests {
             let floor = 3_879_239_680;
             let reduced = admit(40_960, None, floor).unwrap().max_seq;
             assert_eq!(reduced, 4096);
-            assert!(admit(reduced, Some(reduced), floor - 1).is_err());
+            assert_eq!(
+                admit(reduced, Some(reduced), floor).unwrap().max_seq,
+                reduced
+            );
+            let below_floor = admit(reduced, Some(reduced), floor - 1).unwrap_err();
+            assert!(below_floor.contains("max_seq 4096 does not fit"));
         }
 
         #[test]

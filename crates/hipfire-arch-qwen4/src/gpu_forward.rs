@@ -14633,18 +14633,18 @@ impl Qwen4GpuForward {
             None
         }
     }
-    pub(crate) fn npu_trunk_next_pair_start(&self, position: usize, chunk: usize) -> Option<usize> {
+    pub(crate) fn prefill_segment_rows(
+        &self,
+        position: usize,
+        end: usize,
+        chunk: usize,
+        boundaries: SessionBoundaries,
+    ) -> usize {
         #[cfg(target_os = "linux")]
-        {
-            self.npu_trunk
-                .as_ref()
-                .and_then(|n| n.next_pair_start(position, chunk))
+        if let Some(npu) = &self.npu_trunk {
+            return npu.segment_rows(position, end, chunk, boundaries);
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (position, chunk);
-            None
-        }
+        qwen4_prefill_segment_rows(position, end, chunk, boundaries, false)
     }
 
     pub(crate) fn note_npu_trunk_pair(&mut self, rows: [usize; 2], position: usize) {

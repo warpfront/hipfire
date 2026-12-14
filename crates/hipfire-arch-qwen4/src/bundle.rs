@@ -65,6 +65,8 @@ use pp::{Qwen4PpBandMeta, Qwen4PpMesh};
 pub use pp::{Qwen4PpLaneExecutor, Qwen4PpWindow};
 #[path = "bundle/mesh_family.rs"]
 mod mesh_family;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use mesh_family::apply_prompt_row_budget;
 
 mod image_context;
 use image_context::ImageContext;
@@ -2806,30 +2808,20 @@ impl Qwen4Bundle {
             self.session_next_boundary(),
         ))
     }
-    pub(crate) fn npu_trunk_next_pair_start(&self, position: usize, chunk: usize) -> Option<usize> {
-        self.execution
-            .as_ref()?
-            .npu_trunk_next_pair_start(position, chunk)
-    }
 
     pub(crate) fn prefill_schedule_rows(&self, position: usize, end: usize, chunk: usize) -> usize {
         let end = self
             .session_lineage_after(position)
             .map_or(end, |p| p.min(end));
-        let end = self
-            .npu_trunk_next_pair_start(position, chunk)
-            .filter(|&pair_start| pair_start > position)
-            .map_or(end, |pair_start| end.min(pair_start));
         let next = self.session_next_boundary();
         let boundaries = crate::gpu_forward::SessionBoundaries {
             next,
             after: next.and_then(|next| self.session_boundary_after(next)),
         };
-        let planned = self
-            .execution
-            .as_ref()
-            .is_some_and(|f| f.npu_trunk_pair(position, end - position, chunk).is_some());
-        crate::gpu_forward::qwen4_prefill_segment_rows(position, end, chunk, boundaries, planned)
+        if let Some(forward) = &self.execution {
+            return forward.prefill_segment_rows(position, end, chunk, boundaries);
+        }
+        crate::gpu_forward::qwen4_prefill_segment_rows(position, end, chunk, boundaries, false)
     }
 
     fn spec_prefill_capacity(&self, chunk: usize) -> usize {
