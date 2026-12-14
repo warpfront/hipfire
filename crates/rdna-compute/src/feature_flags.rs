@@ -1165,6 +1165,7 @@ impl FeatureFlags {
         windows: bool,
         value: impl Fn(&str) -> std::result::Result<String, ()>,
     ) -> Self {
+        let gfx1030 = crate::arch_caps::ArchCaps::arch_is_gfx1030(arch);
         let on_unless_zero = |name: &str| value(name).ok().as_deref() != Some("0");
         let exact_tri = |name: &str| match value(name).ok().as_deref() {
             Some("1") => Some(true),
@@ -1708,15 +1709,15 @@ impl FeatureFlags {
                 .unwrap_or(QSA_SPLITK_Q8_G8_DEFAULT),
             qwen4_qsa_code_check: value("HIPFIRE_QWEN4_QSA_CODE_CHECK").ok().as_deref()
                 == Some("1"),
-            gfx1030_qsa_prefill_select: arch == "gfx1030"
+            gfx1030_qsa_prefill_select: gfx1030
                 && parse_bool("HIPFIRE_GFX1030_QSA_PREFILL_SELECT").unwrap_or(false),
-            gfx1030_qsa_prefill_attend: arch == "gfx1030"
+            gfx1030_qsa_prefill_attend: gfx1030
                 && parse_bool("HIPFIRE_GFX1030_QSA_PREFILL_ATTEND").unwrap_or(false),
-            gfx1030_qsa_ar_select: arch == "gfx1030"
+            gfx1030_qsa_ar_select: gfx1030
                 && parse_bool("HIPFIRE_GFX1030_QSA_AR_SELECT").unwrap_or(true),
-            gfx1030_qsa_ar_attend: arch == "gfx1030"
+            gfx1030_qsa_ar_attend: gfx1030
                 && parse_bool("HIPFIRE_GFX1030_QSA_AR_ATTEND").unwrap_or(true),
-            gfx1030_q8_prefill_lds: arch == "gfx1030"
+            gfx1030_q8_prefill_lds: gfx1030
                 && parse_bool("HIPFIRE_GFX1030_Q8_PREFILL_LDS").unwrap_or(false),
             qwen4_qsa_long_arm: value("HIPFIRE_QWEN4_QSA_LONG_ARM")
                 .ok()

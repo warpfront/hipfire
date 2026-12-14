@@ -11789,7 +11789,7 @@ fn gfx1030_qsa_ar_admits(gpu: &Gpu, rows: usize, start: usize) -> bool {
 
 /// Qualification envelope for the two portable prefill kernels only.
 fn gfx1030_qsa_prefill_admits(gpu: &Gpu, rows: usize, start: usize) -> bool {
-    gpu.arch_caps.arch() == "gfx1030"
+    gpu.arch_caps.is_gfx1030()
         && rows >= 32
         && start.checked_add(rows).is_some_and(|end| end <= 4096)
         && gpu.qwen4_verify_reference().is_none()
