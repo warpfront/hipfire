@@ -474,7 +474,9 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
         &self,
         row_budget: usize,
     ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
-        self.lane_store.as_ref().map(|store| store.rows_exact(row_budget))
+        self.lane_store
+            .as_ref()
+            .map(|store| store.rows_exact(row_budget))
     }
     fn stage_engine_lanes(
         &mut self,

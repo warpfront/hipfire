@@ -12,6 +12,9 @@
 //! head rows. The family owns its lane buffers, the moves of request state
 //! into and out of a lane, and the kernels of each [`EpochRecipe`].
 
+use crate::batch_exact::{
+    class_row_exact, decode_lane_row_exact, ExactAck, LanePhase, RequestClass,
+};
 use crate::mesh_family::{
     DecodeOut, EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots,
     LaneTransferError, LaneWindow, MeshFamily, MeshLanes,
@@ -162,12 +165,19 @@ pub fn stage_lanes<F: LaneStateFamily>(
     )
 }
 
-/// Whether every row a store with these flags runs is the singleton's row
-/// (the load ack's `continuous_batch_exact`). Window lanes are greedy.
-pub fn lane_rows_exact(shared: bool, windows: bool, sampled: bool, exact: LaneRowExact) -> bool {
-    !shared
-        || exact == LaneRowExact::GreedySeeded
-        || (exact == LaneRowExact::Greedy && (windows || !sampled))
+/// Load acknowledgement for the store's admitted classes and row budget.
+pub fn lane_rows_exact(
+    shared: bool,
+    windows: bool,
+    sampled: bool,
+    exact: LaneRowExact,
+    row_budget: usize,
+) -> ExactAck {
+    ExactAck::of(sampled, row_budget, |phase, rows, class| match phase {
+        LanePhase::Verify => !(windows && shared && exact == LaneRowExact::Off && rows >= 2),
+        LanePhase::Decode if windows => true,
+        _ => decode_lane_row_exact(shared, exact, phase, rows, class),
+    })
 }
 
 #[derive(Clone, Copy, Default)]
@@ -280,12 +290,13 @@ impl LaneStore {
     }
 
     /// [`lane_rows_exact`] of these lanes.
-    pub fn rows_exact(&self) -> bool {
+    pub fn rows_exact(&self, row_budget: usize) -> ExactAck {
         lane_rows_exact(
             self.alloc.shared,
             self.alloc.windows,
             self.sampled,
             self.exact,
+            row_budget,
         )
     }
 
@@ -443,13 +454,8 @@ fn plan_step(
     lanes: &[usize],
     picks: &[LanePick],
 ) -> (Vec<usize>, Vec<usize>) {
-    let row_exact = |pick| match exact {
-        LaneRowExact::Off => false,
-        LaneRowExact::Greedy => pick != LanePick::SampledLogits,
-        LaneRowExact::GreedySeeded => true,
-    };
     let (shared, rest): (Vec<usize>, Vec<usize>) =
-        (0..lanes.len()).partition(|&i| !row_exact(picks[i]));
+        (0..lanes.len()).partition(|&i| !class_row_exact(exact, picks[i].class()));
     let tile_ok = match policy {
         LaneBackingPolicy::ArenaCopy => shared.len() > 2 || shared.iter().all(|&i| lanes[i] < 2),
         LaneBackingPolicy::DescriptorSwap => true,
@@ -628,6 +634,7 @@ impl<F: LaneStateFamily> MeshLanes for F {
         emitted: &[u32],
         drafter: &mut dyn Speculator,
         _remaining: usize,
+        _request_class: RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
         let seed = *emitted.last().ok_or("a window lane parks with its seed")?;
         let position = prompt.len() + emitted.len() - 1;
@@ -642,7 +649,7 @@ impl<F: LaneStateFamily> MeshLanes for F {
 #[cfg(test)]
 mod tests {
     use super::{lane_rows_exact, plan_step, LaneBackingPolicy};
-    use crate::mesh_family::LanePick::{GreedyLogits, SampledLogits, Top1};
+    use crate::mesh_family::LanePick::{GreedyLogits, SampledLogits, SeededLogits, Top1};
     use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
     use LaneBackingPolicy::{ArenaCopy, DescriptorSwap};
 
@@ -675,7 +682,12 @@ mod tests {
                 },
                 |log| log.push("views"),
                 |log| log.push("bases"),
-                |_, head| published = Some(head.is_some()),
+                |_, head| {
+                    if let Some(head) = &head {
+                        assert!(head.logits == Logits && head.top1 == Argmax);
+                    }
+                    published = Some(head.is_some());
+                },
             );
             assert_eq!(releases, expected);
             assert_eq!(result.is_err(), failure.is_some());
@@ -721,7 +733,7 @@ mod tests {
     fn exact_rows_never_share() {
         // The sampled rows sit in lanes 0 and 1, a dense pair.
         let lanes = [2, 0, 1];
-        let picks = [Top1, SampledLogits, SampledLogits];
+        let picks = [Top1, SeededLogits, SeededLogits];
         assert_eq!(
             plan_step(ArenaCopy, true, Off, &lanes, &picks),
             (vec![0, 1, 2], vec![])
@@ -734,6 +746,16 @@ mod tests {
             plan_step(ArenaCopy, true, GreedySeeded, &lanes, &picks),
             (vec![], vec![0, 1, 2])
         );
+        assert_eq!(
+            plan_step(
+                ArenaCopy,
+                true,
+                GreedySeeded,
+                &lanes,
+                &[SeededLogits, SampledLogits, SampledLogits]
+            ),
+            (vec![1, 2], vec![0])
+        );
         let picks = [GreedyLogits, SampledLogits, Top1];
         assert_eq!(
             plan_step(ArenaCopy, true, Greedy, &lanes, &picks),
@@ -742,23 +764,13 @@ mod tests {
         );
     }
 
-    /// AR lanes (HIPF-545): shared rows drift unless the mode keeps every
-    /// admitted row on the one-row program; `greedy` does only when sampled
-    /// requests stay out of the lanes.
     #[test]
-    fn ar_lanes_report_exact_only_when_every_row_is_one_row() {
-        for (shared, exact, sampled, want) in [
-            (false, Off, true, true),
-            (true, Off, false, false),
-            (true, Greedy, false, true),
-            (true, Greedy, true, false),
-            (true, GreedySeeded, true, true),
-        ] {
-            assert_eq!(
-                lane_rows_exact(shared, false, sampled, exact),
-                want,
-                "shared {shared}, {exact:?}, sampled {sampled}"
-            );
+    fn a_single_row_budget_never_shares_decode_or_verify() {
+        for windows in [false, true] {
+            let ack = lane_rows_exact(true, windows, true, Off, 1);
+            assert!(ack.exact && ack.exact_greedy);
+            let ack = lane_rows_exact(true, windows, true, Off, 2);
+            assert!(!ack.exact && !ack.exact_greedy);
         }
     }
 }
