@@ -879,12 +879,26 @@ fn rollback_temporary(temporary: &Path) {
     let keep = hipfire_config::developer_var_os("HIPFIRE_QWEN4_KEEP_TEMP")
         .is_some_and(|value| !value.is_empty() && value != "0");
     if keep {
-        let size = fs::metadata(temporary).map_or(0, |meta| meta.len());
-        eprintln!(
-            "warning: HIPFIRE_QWEN4_KEEP_TEMP set: keeping temporary Qwen4 artifact {} \
-             ({size} bytes); delete it to reclaim the space",
-            temporary.display()
-        );
+        // A publication that renamed the temporary before a later step
+        // failed (e.g. the directory sync) leaves no temporary to keep:
+        // check before reporting a retained path that does not exist.
+        match fs::metadata(temporary) {
+            Ok(meta) => {
+                eprintln!(
+                    "warning: HIPFIRE_QWEN4_KEEP_TEMP set: keeping temporary Qwen4 artifact {} \
+                     ({} bytes); delete it to reclaim the space",
+                    temporary.display(),
+                    meta.len()
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "warning: HIPFIRE_QWEN4_KEEP_TEMP set: temporary Qwen4 artifact {} \
+                     no longer exists (already published); nothing retained",
+                    temporary.display()
+                );
+            }
+        }
         return;
     }
     let _ = fs::remove_file(temporary);

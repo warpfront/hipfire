@@ -368,7 +368,10 @@ daemon after changing one.
 
 **Generic route (Qwen4-35B-A3B, arch 16, non-Flash-Next):** its expert-prefill
 fast paths are opt-in, unlike the Qwen3.5 MoE symmetric-IU4 route (on by
-capability on gfx1100/gfx1151/gfx1201). `developer.moe_sym_iu4`
+capability on gfx1100/gfx1151/gfx1201) — with one exception:
+`developer.qwen4_moe_sym_iu4` is requested by default on
+gfx1100/gfx1151/gfx1201 for symmetric artifacts (see its table row).
+`developer.moe_sym_iu4`
 (`HIPFIRE_MOE_SYM_IU4`) defaults off (F32 expert route); `true`/`1` binds the
 A4 (IU4) numerics. `kernel.qwen4_moe_ep_a8` (`HIPFIRE_QWEN4_MOE_EP_A8`)
 defaults `auto` (A8 only on exact gfx1201 for a symmetric layer; `false` keeps

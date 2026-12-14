@@ -774,7 +774,13 @@ pub fn pinnable_host_ram(gpu: Option<&rdna_compute::Gpu>) -> PinnableHostRam {
     let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
         // No /proc/meminfo (notably Windows): fall back to the platform host
         // snapshot instead of refusing every spill. No TTM page pool there.
-        let available = hipfire_config::host_memory().map(|m| m.available_physical_bytes);
+        // Bound by the commit limit when the snapshot reports one: on
+        // Windows the page-file-backed commit charge, not free physical
+        // RAM, is what a pinned allocation actually consumes.
+        let available = hipfire_config::host_memory().map(|m| {
+            m.commit_available_bytes
+                .unwrap_or(m.available_physical_bytes)
+        });
         return PinnableHostRam {
             mem_available: available,
             ttm_pool: 0,
