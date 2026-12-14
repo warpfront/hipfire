@@ -2447,6 +2447,10 @@ mod tests {
         assert!(src.contains("const int tiles_total = (n_kv + 63) / 64;"));
         assert!(src.contains("INK_FA2_LONG_SPLITS"));
         assert!(src.contains("n <= 8192 ? 8 : INK_FA2_LONG_SPLITS"));
+        // Host/device split tables agree at the 8192 boundary (POS vs mapped).
+        assert_eq!(inkling2_attn_fa2_splits(8192, 32), 8);
+        assert_eq!(inkling2_attn_fa2_splits(8193, 32), 32);
+        assert_eq!(inkling2_attn_fa2_splits(8193, 8), 8);
         assert!(src.contains("row[8 + c * 4 + (i >> 1)]"));
         assert!(src.contains("(packed >> 4) : (packed & 0xF)"));
         assert!(src.contains("(_Float16)(scale * (float)code + zero)"));
@@ -2724,6 +2728,10 @@ mod tests {
         assert!(src.contains("const int tiles_total = (n_kv + 63) / 64;"));
         assert!(src.contains("INK_FA2_LONG_SPLITS"));
         assert!(src.contains("n <= 8192 ? 8 : INK_FA2_LONG_SPLITS"));
+        // Host/device split tables agree at the 8192 boundary (POS vs mapped).
+        assert_eq!(inkling2_attn_fa2_splits(8192, 32), 8);
+        assert_eq!(inkling2_attn_fa2_splits(8193, 32), 32);
+        assert_eq!(inkling2_attn_fa2_splits(8193, 8), 8);
         assert!(src.contains("row[4 + c * 4 + (i >> 1)]"));
         assert!(!src.contains("row[8 + c * 4 + (i >> 1)]"));
         assert!(src.contains("(packed >> 4) : (packed & 0xF)"));

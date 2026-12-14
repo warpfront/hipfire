@@ -1408,38 +1408,35 @@ fn prefill_impl(
     if block_rows == 0 {
         return Err("inkling2 prefill: block_rows must be > 0".into());
     }
-    let packed = bundle
-        .gpu_state
-        .as_ref()
-        .is_some_and(|s| s.kv_codec == Inkling2KvCodec::Q4);
+    let packed = bundle.gpu_state.as_ref().is_some_and(|s| {
+        matches!(
+            s.kv_codec,
+            Inkling2KvCodec::Q4
+                | Inkling2KvCodec::Fwht4Lloyd4
+                | Inkling2KvCodec::Fwht3Lloyd3
+                | Inkling2KvCodec::Fwht2Lloyd2
+        )
+    });
     if packed && mode == PrefillMode::BLOCKED {
-        // The blocked packed kernel is multi-row only. Keep singleton calls and
-        // a one-row tail on the scalar packed path, including score sinks —
-        // except exact-gfx1100 Q4/fwht4 decode on an FA2 load, which runs
-        // the one-row blocked body (`attn_one_row` dispatches the KT64 kernel).
+        // The blocked packed kernel is multi-row only. Untapped singleton
+        // calls and a one-row tail keep the scalar packed path, including
+        // score sinks — except exact-gfx1100 Q4/fwht4 decode on an FA2 load,
+        // which runs the one-row blocked body (`attn_one_row` dispatches
+        // the KT64 kernel). When taps, trace, or device-head logits ride
+        // along, the scalar routes cannot produce them, so those calls take
+        // the normal blocked loop below instead (its one-row tail runs the
+        // same body), preserving every output.
         let packed_fa2_decode = bundle.gpu_state.as_ref().is_some_and(|s| {
             matches!(
                 s.kv_codec,
                 Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4
             ) && s.attn_fa2
         });
-        // The scalar peel/singleton routes below cannot populate the visit
-        // trace (device logits still flow through `logits`); fail closed
-        // instead of silently dropping it. Tapped DSpark calls never reach
-        // this wrapper (`forward_prefill_gpu_taps` enters `prefill_impl`
-        // directly and runs the blocked body for every row).
-        if trace.is_some()
-            && ((ids.len() == 1 && !packed_fa2_decode)
-                || (ids.len() > block_rows && ids.len() % block_rows == 1))
-        {
-            return Err(
-                "inkling2 prefill: packed scalar route cannot populate visit trace".into(),
-            );
-        }
-        if ids.len() == 1 && !packed_fa2_decode {
+        let scalar_route_ok = taps.is_none() && trace.is_none() && device_head.is_none();
+        if scalar_route_ok && ids.len() == 1 && !packed_fa2_decode {
             return scalar_prefill(bundle, gpu, ids, start_pos, logits);
         }
-        if ids.len() > block_rows && ids.len() % block_rows == 1 {
+        if scalar_route_ok && ids.len() > block_rows && ids.len() % block_rows == 1 {
             match &mut logits {
                 PrefillLogits::Rows { from, sink } => {
                     scalar_prefill(
@@ -1455,7 +1452,7 @@ fn prefill_impl(
                 }
                 _ => scalar_prefill(bundle, gpu, &ids[..1], start_pos, PrefillLogits::None)?,
             }
-            return forward_prefill_gpu_with(
+            return prefill_impl(
                 bundle,
                 gpu,
                 &ids[1..],
@@ -1465,6 +1462,8 @@ fn prefill_impl(
                 routes,
                 block_rows,
                 trace,
+                taps,
+                device_head,
             );
         }
     }
@@ -1489,6 +1488,19 @@ fn prefill_impl(
         .ok_or("inkling2 prefill: no gpu state")?;
     if gs.verify_open {
         return Err("inkling2 prefill: a verify window is open on this state".into());
+    }
+    // fwht3/fwht2 have no blocked or row-exact route (their scalar kernels
+    // are decode-only): refuse before any mode touches the packed planes
+    // (the row-exact writer would put F16 rows into 36/52-byte records).
+    // The scalar fallback in `forward_prefill_gpu` never reaches here.
+    if matches!(
+        gs.kv_codec,
+        Inkling2KvCodec::Fwht3Lloyd3 | Inkling2KvCodec::Fwht2Lloyd2
+    ) {
+        return Err(format!(
+            "inkling2 prefill: {} KV has no blocked/row-exact route; use scalar prefill",
+            gs.kv_codec.name()
+        ));
     }
     // Reject unsupported blocked KV encodings before any KV write or
     // verify-window launch touches the cache.
@@ -3967,6 +3979,15 @@ fn kv_commit_packed(
     let ring = gs.visit_rows[visit];
     let first = n.saturating_sub(ring);
     let row_bytes = gs.kv_codec.kv_row_bytes(cfg.head_dim);
+    // The commit reads rows [first, n) of every staged head plane: refuse
+    // (never launch) when the staging allocation cannot hold them.
+    let staged_need = n * nkv * row_bytes;
+    if ar.get(ks).buf.size() < staged_need || ar.get(vs).buf.size() < staged_need {
+        return Err(format!(
+            "inkling2 prefill: packed commit staging holds {} B, need {staged_need} B",
+            ar.get(ks).buf.size()
+        ));
+    }
     let mut b = KernargBlob::new();
     b.push_ptr(ptr(ar.get(ks)));
     b.push_ptr(ptr(ar.get(vs)));

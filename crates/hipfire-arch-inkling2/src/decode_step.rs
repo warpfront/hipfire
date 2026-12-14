@@ -644,6 +644,18 @@ impl DecodeArena {
         gs: &Inkling2GpuState,
         embed_row_bytes: usize,
     ) -> Result<Self, String> {
+        // The frozen body reads F16 planes (or the shared Q8_0 plane); the
+        // packed bring-up codecs have no frozen body and must fail closed
+        // here rather than run F16 kernels over packed records.
+        if !matches!(
+            gs.kv_codec,
+            Inkling2KvCodec::F16 | Inkling2KvCodec::Q8
+        ) {
+            return Err(format!(
+                "inkling2 decode: packed KV codec {} requires F16 KV for the frozen body",
+                gs.kv_codec.name()
+            ));
+        }
         let e = cfg.n_embd;
         if embed_row_bytes != e / 256 * 136 {
             return Err(format!(
