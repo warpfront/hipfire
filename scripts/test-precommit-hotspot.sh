@@ -60,6 +60,7 @@ run() { # name expect(gates|none|any) paths...; WANT_RC (default 0), GATE_RC (wo
     elif [ -n "${WANT_QWEN:-}" ] && ! grep -Fxq "$WANT_QWEN" "$T/calls"; then reason="Qwen2 gate did not receive its exact daemon path"
     elif [ -n "${WANT_FIRST:-}" ] && ! head -n1 "$T/calls" | grep -q "$WANT_FIRST"; then reason="first call is not $WANT_FIRST"
     elif [ -n "${WANT_OUT:-}" ] && ! grep -Fq "$WANT_OUT" "$T/out"; then reason="output lacks $WANT_OUT"
+    elif [ -n "${WANT_OUT2:-}" ] && ! grep -Fq "$WANT_OUT2" "$T/out"; then reason="output lacks $WANT_OUT2"
     elif [ -n "${WANT_NOT_OUT:-}" ] && grep -Fq "$WANT_NOT_OUT" "$T/out"; then reason="output contains $WANT_NOT_OUT"
     elif [ -n "${WANT_HINT:-}" ] && [ "$WANT_HINT" = yes ] && ! grep -q halo-gpu-run "$T/out"; then reason="no queue hint"
     elif [ "${WANT_HINT:-}" = no ] && grep -q halo-gpu-run "$T/out"; then reason="queue hint on a box without the lock"
@@ -130,6 +131,9 @@ make_qwen_log "$T/qwen-reset-noop.log" 1 15 0
 HOOK_ENV="HOME=$T/plain HIPFIRE_MODELS_DIR=$T/models QWEN_TEST_LOG=$T/qwen-reset-noop.log QWEN_TEST_RC=0" REAL_QWEN=1 WANT_RC=1 WANT_NOT_CALL="agentic-gate" WANT_OUT="COMMIT BLOCKED: qwen2 reset gate reported a failure" run qwen2-real-reset-noop gates crates/hipfire-daemon/src/main.rs
 make_qwen_log "$T/qwen-panic.log" 0 16 1
 HOOK_ENV="HOME=$T/plain HIPFIRE_MODELS_DIR=$T/models QWEN_TEST_LOG=$T/qwen-panic.log QWEN_TEST_RC=0" REAL_QWEN=1 WANT_RC=1 WANT_NOT_CALL="agentic-gate" WANT_OUT="COMMIT BLOCKED: qwen2 reset gate reported a failure" run qwen2-real-panic-exit-zero gates crates/hipfire-daemon/src/main.rs
+make_qwen_log "$T/qwen-panic-line.log" 0 16 0
+echo "thread worker panicked" >> "$T/qwen-panic-line.log"
+HOOK_ENV="HOME=$T/plain HIPFIRE_MODELS_DIR=$T/models QWEN_TEST_LOG=$T/qwen-panic-line.log QWEN_TEST_RC=0" REAL_QWEN=1 WANT_RC=1 WANT_NOT_CALL="agentic-gate" WANT_OUT="COMMIT BLOCKED: qwen2 reset gate reported a failure" run qwen2-real-plain-panic-exit-zero gates crates/hipfire-daemon/src/main.rs
 make_qwen_log "$T/qwen-daemon-exit.log" 0 16 0
 HOOK_ENV="HOME=$T/plain HIPFIRE_MODELS_DIR=$T/models QWEN_TEST_LOG=$T/qwen-daemon-exit.log QWEN_TEST_RC=42" REAL_QWEN=1 WANT_RC=1 WANT_NOT_CALL="agentic-gate" WANT_OUT="COMMIT BLOCKED: qwen2 reset gate reported a failure" run qwen2-real-nonzero-daemon-exit gates crates/hipfire-daemon/src/main.rs
 make_qwen_log "$T/qwen-zero-tokens.log" 0 16 0 0
