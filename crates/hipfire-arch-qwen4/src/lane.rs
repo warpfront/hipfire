@@ -2428,6 +2428,8 @@ pub struct Qwen4LaneStore {
     spec: Option<SpecStore>,
     /// `serve.batch_sampled`: lanes may carry a [`LaneSampling`].
     sampled: bool,
+    /// This lab route only qualifies greedy requests.
+    greedy_only_lab: bool,
     /// Sampled requests may be promoted mid-turn (host naive draws continue
     /// the singleton's stream); `false` where lanes draw on the device.
     promote_sampled: bool,
@@ -2477,12 +2479,31 @@ impl Qwen4LaneStore {
         copy: Option<LaneCopyConfig>,
         external_rows: usize,
     ) -> Result<Self, String> {
-        crate::gpu_forward_lanes::admit_lane_profile(
-            &bundle.config.profile,
-            &gpu.arch,
-            lane_topology(bundle),
-        )
-        .map_err(|error| format!("lane store: {error}"))?;
+        let topology = lane_topology(bundle);
+        let format = bundle.state_format();
+        let greedy_only_lab = crate::state::gfx1100_ar_lanes_lab_enabled()
+            && gpu.arch_caps.is_gfx1100()
+            && bundle.config.profile.is_moe_35b()
+            && topology == LaneTopology::Single
+            && (1..=4).contains(&max_lanes)
+            && spec.is_none()
+            && copy.is_none()
+            && external_rows == 0
+            && hipfire_config::qwen4_lane_row_exact() == hipfire_config::LaneRowExact::Greedy
+            && bundle.state.qsa_backend() == Qwen4KvBackend::Vmm
+            && format.gdn == crate::GdnStateFormat::Q8
+            && format.qsa == rdna_compute::tensor_ops::QsaKvFormat::Q8
+            && lane_expert_route(bundle) == LaneExpertRoute::ResidentPacked;
+        if greedy_only_lab {
+            eprintln!("  qwen4 lanes: lab-only gfx1100 35B greedy AR qualification");
+        } else {
+            crate::gpu_forward_lanes::admit_lane_profile(
+                &bundle.config.profile,
+                &gpu.arch,
+                topology,
+            )
+            .map_err(|error| format!("lane store: {error}"))?;
+        }
         if max_lanes == 0 || max_lanes > MAX_LANES {
             return Err(format!(
                 "lane store: max_lanes {max_lanes} outside 1..={MAX_LANES}"
@@ -2698,6 +2719,7 @@ impl Qwen4LaneStore {
             },
             spec: spec_store,
             sampled: false,
+            greedy_only_lab,
             promote_sampled: true,
             sample_host: SampleScratch::new(),
             sample_arena: None,
@@ -3316,6 +3338,7 @@ impl Qwen4LaneStore {
     /// row or `k + 1` verify rows, once; turning it off clears every lane's
     /// sampler. Staging-time call: no step may be in flight.
     pub(crate) fn set_sampled(&mut self, on: bool, vocab: usize) {
+        let on = on && !self.greedy_only_lab;
         self.sampled = on;
         if on {
             if self.logits.is_some() {
