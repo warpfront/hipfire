@@ -2744,10 +2744,12 @@ impl Qwen4State {
         let hyper_feedback = map.owns_input().then(|| next_tensor());
         let model_id = next_qwen4_model_id();
         let ple_history = PleHistory::new(config.eos_token_id);
-        // The stream recipe follows the format's resolved kind (static device facts, once);
-        // a state that is only stepped (no mirror: an AR lane) never prefills and carries
-        // nothing.
-        let stream_kind = if mirror == StateMirror::Snapshot && map.gdn_count() != 0 {
+        // The stream recipe follows the format's resolved kind (static device facts, once),
+        // mirror or not: an AR lane (no mirror) prefills its prompt tiles through the same
+        // forward as the resident state, so a `serve.batch_exact` lane, whose format keeps the
+        // kind ([`Qwen4StateFormat::lane`]), needs the live carry to stay singleton-exact. Only
+        // the carry's snapshot mirror follows `mirror`.
+        let stream_kind = if map.gdn_count() != 0 {
             format.gdn_stream
         } else {
             GdnStreamKind::None
@@ -3263,9 +3265,9 @@ impl Qwen4State {
 
     /// Device bytes of the stream carry a state of `kind` with `mirror` allocates for the band
     /// `scope` owns: per GDN layer the tile-entry state and pending rows (plus their snapshot
-    /// mirror), and the shared edge staging once. Zero unless the state mirrors (a stepped-only
-    /// AR lane carries nothing) and `kind` carries. Added to [`Self::device_bytes_with_mirror`]
-    /// from the format's resolved [`GdnStreamKind`].
+    /// mirror under [`StateMirror::Snapshot`]), and the shared edge staging once. Zero unless
+    /// `kind` carries. Added to [`Self::device_bytes_with_mirror`] from the format's resolved
+    /// [`GdnStreamKind`].
     pub(crate) fn gdn_stream_device_bytes(
         config: &Qwen4Config,
         kind: GdnStreamKind,
@@ -3283,15 +3285,15 @@ impl Qwen4State {
     }
 
     /// One entry per stream-carry allocation (live per layer, mirror per
-    /// layer, then the edge staging), zero-byte entries omitted; empty without a carrying
-    /// kind or without a mirror.
+    /// layer under [`StateMirror::Snapshot`], then the edge staging), zero-byte entries
+    /// omitted; empty without a carrying kind.
     pub(crate) fn gdn_stream_allocation_sizes(
         config: &Qwen4Config,
         kind: GdnStreamKind,
         gdn_layers: usize,
         mirror: StateMirror,
     ) -> Option<Vec<u64>> {
-        if kind == GdnStreamKind::None || mirror != StateMirror::Snapshot {
+        if kind == GdnStreamKind::None {
             return Some(Vec::new());
         }
         let layer_bytes = gdn_carry::carry_layer_specs(config, kind)
@@ -3301,7 +3303,9 @@ impl Qwen4State {
         let mut sizes = Vec::new();
         for _ in 0..gdn_layers {
             sizes.extend(layer_bytes.iter().copied());
-            sizes.extend(layer_bytes.iter().copied());
+            if mirror == StateMirror::Snapshot {
+                sizes.extend(layer_bytes.iter().copied());
+            }
         }
         for &(_, elements, dtype) in &gdn_carry::edge_specs(config, kind) {
             sizes.push(elements.checked_mul(dtype.size())?);
