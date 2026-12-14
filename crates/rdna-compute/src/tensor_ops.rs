@@ -7734,8 +7734,17 @@ fn indexed_attention_select_fused(
     let lds_bytes = shape_blocks
         .checked_mul(std::mem::size_of::<f32>())
         .ok_or_else(|| HipError::new(0, "QSA batch select shape overflow"))?;
-    let parallel =
-        gpu.arch_caps.has_qwen4_parallel_qsa_gdn() && shape_blocks > 0 && !select_forced_serial();
+    let gfx1030_select = gpu.flags.gfx1030_qsa_prefill_select
+        && p.pooled.dtype == DType::F32
+        && p.index_heads == 4
+        && p.index_dim == 128
+        && p.compress == 4
+        && p.budget_blocks == 512
+        && lds_bytes <= QSA_SELECT_DYNAMIC_LDS_LIMIT_BYTES - QSA_SELECT_BATCHED_STATIC_LDS_BYTES
+        && gfx1030_qsa_prefill_admits(gpu, p.rows, p.position_start);
+    let parallel = (gpu.arch_caps.has_qwen4_parallel_qsa_gdn() || gfx1030_select)
+        && shape_blocks > 0
+        && !select_forced_serial();
     // Past the LDS row the scores go to global rows (one per workgroup, at
     // most QSA_SELECT_GLOBAL_ROWS per launch); the selection is the same.
     let global = parallel
@@ -11255,6 +11264,14 @@ fn indexed_attention_attention_batch_launch(
     let capacity = checked_i32(p.capacity, "QSA batch attention capacity")?;
     let full_capacity = checked_i32(p.full_capacity, "QSA batch attention cache capacity")?;
     let row_grid = checked_u32(run_rows, "QSA batch attention row grid")?;
+    let gfx1030_parallel = allow_fast
+        && !decode
+        && gpu.flags.gfx1030_qsa_prefill_attend
+        && p.format == QsaKvFormat::F32
+        && p.head_dim == 256
+        && p.compress == 4
+        && p.budget_blocks == 512
+        && gfx1030_qsa_prefill_admits(gpu, run_rows, p.position_start + first);
     let hg12 = allow_fast
         && !decode
         && p.format == QsaKvFormat::F32
@@ -11303,7 +11320,7 @@ fn indexed_attention_attention_batch_launch(
         let dim_grid = blocks(p.head_dim)?;
         match shape_selected.checked_mul(QSA_ATTENTION_LDS_BYTES_PER_ROW) {
             Some(bytes)
-                if gpu.arch_caps.has_qwen4_parallel_qsa_gdn()
+                if (gpu.arch_caps.has_qwen4_parallel_qsa_gdn() || gfx1030_parallel)
                     && shape_selected > 0
                     // The kernel adds 32 bytes of static LDS (per-wave maxes).
                     && bytes + 32 <= QSA_ATTENTION_DYNAMIC_LDS_LIMIT_BYTES
@@ -11752,6 +11769,15 @@ fn qsa_decode_reference_eager(gpu: &Gpu) -> bool {
             gpu.qwen4_verify_reference(),
             Some(crate::prefill_invariant::Qwen4VerifyReference::Recorded)
         )
+}
+
+/// Qualification envelope for the two portable prefill kernels only.
+fn gfx1030_qsa_prefill_admits(gpu: &Gpu, rows: usize, start: usize) -> bool {
+    gpu.arch_caps.arch() == "gfx1030"
+        && rows >= 32
+        && start.checked_add(rows).is_some_and(|end| end <= 4096)
+        && gpu.qwen4_verify_reference().is_none()
+        && qsa_decode_splitk_eager(gpu)
 }
 
 fn qsa_decode_attention_policy_for_row(

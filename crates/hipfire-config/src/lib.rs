@@ -3303,6 +3303,24 @@ pub static FIELDS: &[ConfigField] = &[
         "HIPFIRE_QWEN4_QSA_LANES",
         "Qwen4 batched-lane QSA route: auto (default) is on exact gfx1151 / gfx1201; true / false force it; exact gfx942 is always on."
     ),
+    process_bool_field!(
+        "kernel.gfx1030_qsa_prefill_select",
+        "gfx1030_qsa_prefill_select",
+        Kernel,
+        false,
+        true,
+        "HIPFIRE_GFX1030_QSA_PREFILL_SELECT",
+        "Opt in to the portable F32 parallel QSA prefill selector on exact gfx1030."
+    ),
+    process_bool_field!(
+        "kernel.gfx1030_qsa_prefill_attend",
+        "gfx1030_qsa_prefill_attend",
+        Kernel,
+        false,
+        true,
+        "HIPFIRE_GFX1030_QSA_PREFILL_ATTEND",
+        "Opt in to the portable F32 parallel QSA prefill attention on exact gfx1030."
+    ),
     process_auto_bool_field!(
         "kernel.qwen4_lane_prepare_async",
         "qwen4_lane_prepare_async",

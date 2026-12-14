@@ -892,6 +892,9 @@ pub struct FeatureFlags {
     pub qwen4_qsa_splitk_q8_g8: bool,
     /// Developer CPU-visible loaded-code snapshot; exactly `1`, default off.
     pub qwen4_qsa_code_check: bool,
+    /// Developer opt-ins for the portable F32 QSA prefill kernels on gfx1030.
+    pub gfx1030_qsa_prefill_select: bool,
+    pub gfx1030_qsa_prefill_attend: bool,
     /// Lab arm of the Qwen4 35B long-prompt QSA route (`developer.qwen4_qsa_long_arm`:
     /// `incumbent`, `select`, `select-set`, `select-set-pair`, `attend`, `both`). `None` (unset) is the
     /// default policy: the `select-set-pair` arm on the qualified shape, the incumbent route elsewhere.
@@ -1699,6 +1702,10 @@ impl FeatureFlags {
                 .unwrap_or(QSA_SPLITK_Q8_G8_DEFAULT),
             qwen4_qsa_code_check: value("HIPFIRE_QWEN4_QSA_CODE_CHECK").ok().as_deref()
                 == Some("1"),
+            gfx1030_qsa_prefill_select: arch == "gfx1030"
+                && parse_bool("HIPFIRE_GFX1030_QSA_PREFILL_SELECT").unwrap_or(false),
+            gfx1030_qsa_prefill_attend: arch == "gfx1030"
+                && parse_bool("HIPFIRE_GFX1030_QSA_PREFILL_ATTEND").unwrap_or(false),
             qwen4_qsa_long_arm: value("HIPFIRE_QWEN4_QSA_LONG_ARM")
                 .ok()
                 .filter(|raw| !raw.trim().is_empty())
@@ -2594,6 +2601,8 @@ impl FeatureFlags {
             qwen4_qsa_extent_sync: false,
             qwen4_qsa_splitk_q8_g8: false,
             qwen4_qsa_code_check: false,
+            gfx1030_qsa_prefill_select: false,
+            gfx1030_qsa_prefill_attend: false,
             qwen4_qsa_long_arm: None,
             fwht4_gqa_decode_gfx1100: false,
             lloyd_mmq_off: false,
@@ -5137,6 +5146,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gfx1030_qsa_prefill_flags_are_independent_opt_ins() {
+        let flags = |arch: &str, select: Option<&str>, attend: Option<&str>| {
+            let config = FeatureFlags::from_lookup(arch, |name| {
+                match name {
+                    "HIPFIRE_GFX1030_QSA_PREFILL_SELECT" => select,
+                    "HIPFIRE_GFX1030_QSA_PREFILL_ATTEND" => attend,
+                    _ => None,
+                }
+                .map(str::to_owned)
+                .ok_or(())
+            });
+            (
+                config.gfx1030_qsa_prefill_select,
+                config.gfx1030_qsa_prefill_attend,
+            )
+        };
+        assert_eq!(flags("gfx1030", None, None), (false, false));
+        assert_eq!(flags("gfx1030", Some("1"), Some("0")), (true, false));
+        assert_eq!(flags("gfx1030", None, Some("1")), (false, true));
+        assert_eq!(flags("gfx1030", Some("bad"), Some("bad")), (false, false));
+        for arch in ["gfx1031", "gfx1100", "gfx1201", "gfx942"] {
+            assert_eq!(flags(arch, Some("1"), Some("1")), (false, false), "{arch}");
+        }
+
+        let mut layer = ConfigLayer::default();
+        layer
+            .set_cli("kernel.gfx1030_qsa_prefill_select", "true")
+            .unwrap();
+        layer
+            .set_cli("kernel.gfx1030_qsa_prefill_attend", "true")
+            .unwrap();
+        let resolved = resolve([NamedLayer {
+            source: ConfigSource::GlobalUser {
+                path: "config.toml".into(),
+            },
+            layer,
+        }])
+        .unwrap();
+        let process = ProcessConfig::from_resolved(&resolved).unwrap();
+        let flags = FeatureFlags::from_process_config("gfx1030", &process);
+        assert!(flags.gfx1030_qsa_prefill_select && flags.gfx1030_qsa_prefill_attend);
     }
 
     /// `HIPFIRE_QWEN4_QSA_LANES`: exact gfx1151 and gfx1201 default on (`=0` kills it), exact

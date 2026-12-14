@@ -999,6 +999,8 @@ is `auto`, the per-arch default. The `FeatureFlags` field has the key's name.
 | `HIPFIRE_QWEN4_PLE_FUSE` | `kernel.qwen4_ple_fuse` | on exact gfx1100 / gfx1151 / gfx1201 | |
 | `HIPFIRE_QWEN4_GDN_LANES` | `kernel.qwen4_gdn_lanes` | on exact gfx1151 / gfx1201 | Exact gfx942 is always on. |
 | `HIPFIRE_QWEN4_QSA_LANES` | `kernel.qwen4_qsa_lanes` | on exact gfx1151 / gfx1201 | Exact gfx942 is always on. |
+| `HIPFIRE_GFX1030_QSA_PREFILL_SELECT` | `kernel.gfx1030_qsa_prefill_select` | off | Opt in to the existing LDS F32 selector on exact gfx1030 for eager Qwen4 QSA prefill (4 index heads, index dimension 128, compression 4, budget 512, at least 32 query rows, context through 4096). Does not affect decode or graph/replay. |
+| `HIPFIRE_GFX1030_QSA_PREFILL_ATTEND` | `kernel.gfx1030_qsa_prefill_attend` | off | Opt in to the existing per-head parallel F32 attention on exact gfx1030 for eager Qwen4 QSA prefill (head dimension 256, compression 4, budget 512, at least 32 query rows, context through 4096). Independent of the selector opt-in. |
 | `HIPFIRE_QWEN4_LANE_PREPARE_ASYNC` | `kernel.qwen4_lane_prepare_async` | on exact gfx1201 | |
 | `HIPFIRE_QWEN4_EP_PMASK_IMPLICIT_ZERO` | `kernel.qwen4_ep_pmask_implicit_zero` | on exact gfx1201 | |
 | `HIPFIRE_QWEN4_DRAFT_GLUE_FOLD` | `kernel.qwen4_draft_glue_fold` | on exact gfx1201 / gfx942 | |
