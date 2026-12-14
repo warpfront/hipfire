@@ -1225,9 +1225,10 @@ def self_test():
 
 
 def run_perf_self_test():
-    """Exercise the G-perf decision through run_perf with fake daemon data."""
+    """Exercise the G-perf decision through run_perf with fake daemon data. Rep N of both arms gets the
+    same prompt, so the gate pairs the reps: the median of the per-rep engine/legacy ratios must be at
+    least 98 %, a gain of any size passes, and one metric cannot offset a loss in the other."""
     rates = {"legacy": ((100.0, 50.0), (103.0, 51.5), (97.0, 48.5)), "engine": ()}
-    reps = {"legacy": 0, "engine": 0}
 
     class FakeDaemon:
         def __init__(self, _binary, env, _log_prefix, _timeout):
@@ -1235,14 +1236,14 @@ def run_perf_self_test():
             self.p = argparse.Namespace(pid=0)
 
         def load(self, *_args, **_kwargs):
-            pass
+            return {"cache_capable": True}
 
-        def generate(self, *_args, **_kwargs):
-            i = reps[self.arm]
-            prefill, decode = rates[self.arm][i]
-            if _args[0] == "perf":
-                reps[self.arm] += 1
-            return {"done": {"prefill_tok_s": prefill, "decode_tok_s": decode}}
+        def generate(self, rid, *_args, **_kwargs):
+            if rid == "warm":
+                return {"type": "done", "done": {"finish_reason": "length", "cached_tokens": 0}}
+            prefill, decode = rates[self.arm][int(rid[4:])]
+            return {"type": "done", "done": {"finish_reason": "length", "cached_tokens": 0, "prefill_tokens": 2955,
+                                             "prefill_tok_s": prefill, "decode_tok_s": decode}}
 
         def close(self):
             pass
@@ -1256,15 +1257,15 @@ def run_perf_self_test():
         for engine, expected in (
             (((103.0, 53.0), (104.0, 54.0), (102.0, 52.0)), "intended"),
             (((98.0, 49.0), (99.0, 50.0), (97.0, 48.0)), True),
-            (((97.996, 53.0), (110.0, 55.0), (97.996, 54.0)), False),
-            (((103.0, 48.998), (104.0, 55.0), (102.0, 48.998)), False),
+            # two of three reps under 98 % (97.996 and 94.0 of legacy 100 and 103): the median ratio is 97.96 %
+            (((97.996, 53.0), (100.9, 55.0), (94.0, 54.0)), False),
+            # prefill gains, decode median ratio is 97.09 %: one metric cannot offset the other
+            (((103.0, 48.998), (104.0, 50.0), (102.0, 45.0)), False),
         ):
             rates["engine"] = engine
-            reps.update(legacy=0, engine=0)
             median = run_perf(args, route, "unused")["median"]
             assert median["g_perf"] == expected, (engine, median)
-        rates["engine"] = ((97.9996, 53.0), (110.0, 54.0), (97.9996, 55.0))
-        reps.update(legacy=0, engine=0)
+        rates["engine"] = ((97.9996, 53.0), (97.9996, 54.0), (110.0, 55.0))
         median = run_perf(args, route, "unused")["median"]
         assert median["g_perf"] is False, median
         assert median["prefill_tok_s_delta_pct"] == -2.0004, median
@@ -2460,84 +2461,167 @@ def perf_ok(legacy, engine, decode_gain=False):
     return "intended" if decode_gain and d > 1.02 * ld else True
 
 
+PERF_RATES = ("prefill_tok_s", "decode_tok_s")
+
+
+def perf_rates(arm, rid, r, cache_capable):
+    """The rates and cached tokens of one finished perf-stage request. A failed request, a missing
+    rate or a prefix reuse above 5 % of the prompt stops the run: G-perf pairs the reps of the two
+    arms, so a missing rep must not shrink a median (HIPF-1129). A route that reports no
+    `cached_tokens` is unknown (None), not zero, and fails when its load ack says `cache_capable`."""
+    dn = r["done"]
+    if r["type"] != "done" or dn.get("finish_reason") not in NORMAL_FINISH:
+        raise RuntimeError(f"perf {arm} {rid} did not finish normally: {r['type']} {json.dumps(dn)[:200]}")
+    cached = dn.get("cached_tokens")
+    if cached is None and cache_capable:
+        raise RuntimeError(f"perf {arm} {rid}: cache capable route reports no cached_tokens")
+    fresh = dn.get("prefill_tokens") or 0
+    if (cached or 0) > 0.05 * ((cached or 0) + fresh):
+        raise RuntimeError(f"perf {arm} {rid} reused {cached} of {cached + fresh} prompt tokens")
+    # Routes without the *_tok_s fields: same prompt on both arms, so a rate
+    # from prefill_ms (and tokens/decode_ms) gives the same relative delta.
+    pre = dn.get("prefill_tok_s") or (1000 / dn["prefill_ms"] if dn.get("prefill_ms") else None)
+    dec = dn.get("decode_tok_s") or (1000 * dn.get("tokens", 0) / dn["decode_ms"] if dn.get("decode_ms") else None)
+    if not pre or not dec:
+        raise RuntimeError(f"perf {arm} {rid}: no prefill or decode rate in {json.dumps(dn)[:200]}")
+    return {"prefill_tok_s": pre, "decode_tok_s": dec, "cached_tokens": cached,
+            "prefill_field": "prefill_tok_s" if dn.get("prefill_tok_s") else "1000/prefill_ms"}
+
+
 def run_perf(args, route, out):
-    """One daemon per arm serves all --perf-reps (HIPF-1129): the reps share binary, fixture,
-    env and load, so they share the load. Each rep's prompt opens with its number, so no rep
-    reuses the prefix of another beyond the chat template (more than 5 % of the prompt fails)."""
+    """One daemon per arm serves all --perf-reps (HIPF-1129), legacy arm first. Rep N sends the same
+    prompt to both arms, and it opens with N, so no rep reuses the prefix of another beyond the chat
+    template. The reps are different workloads (speculation follows the text), so G-perf takes the
+    median of the per-rep deltas, not the delta of the arm medians."""
     rows = {arm: [] for arm in ARMS}
     for arm in ARMS:
         env = dict(os.environ, **route.get("env", {}), HIPFIRE_ENGINE_LOOP=arm)
         d = Daemon(args.daemon, env, f"{out}/{route['name']}.perf.{arm}", args.timeout)
         try:
-            d.load(route["model"], route.get("load", {}))
-            d.generate("warm", greedy("Hello.", 8))
+            cache_capable = bool(d.load(route["model"], route.get("load", {})).get("cache_capable"))
+            w = d.generate("warm", greedy("Hello.", 8))
+            if w["type"] != "done" or w["done"].get("finish_reason") not in NORMAL_FINISH:
+                raise RuntimeError(f"perf {arm} warm did not finish normally: {w['type']} {json.dumps(w['done'])[:200]}")
             for rep in range(args.perf_reps):
                 host = host_state(d.p.pid)
                 # no ignore_eos on the wire: the counting tail keeps decode going to the budget
-                r = d.generate(f"perf{rep}", greedy(f"{rep}. " + LONG + "\nThen count from 1 to 500, comma separated.",
-                                                    route.get("perf_decode_tokens", 256)))
-                dn = r["done"]
-                cached, fresh = dn.get("cached_tokens") or 0, dn.get("prefill_tokens") or 0
-                if cached > 0.05 * (cached + fresh):
-                    raise RuntimeError(f"perf {arm} rep {rep} reused {cached} of {cached + fresh} prompt tokens")
-                # Routes without the *_tok_s fields: same prompt on both arms, so a rate
-                # from prefill_ms (and tokens/decode_ms) gives the same relative delta.
-                pre = dn.get("prefill_tok_s") or (1000 / dn["prefill_ms"] if dn.get("prefill_ms") else None)
-                dec = dn.get("decode_tok_s") or (1000 * dn["tokens"] / dn["decode_ms"] if dn.get("decode_ms") else None)
-                rows[arm].append({"prefill_tok_s": pre, "decode_tok_s": dec, "host": host, "cached_tokens": cached,
-                                  "prefill_field": "prefill_tok_s" if dn.get("prefill_tok_s") else "1000/prefill_ms"})
+                prompt = f"{rep}. " + LONG + "\nThen count from 1 to 500, comma separated."
+                r = d.generate(f"perf{rep}", greedy(prompt, route.get("perf_decode_tokens", 256)))
+                rows[arm].append({**perf_rates(arm, f"perf{rep}", r, cache_capable), "host": host,
+                                  "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:16]})
         finally:
             d.close()
-    summary = {}
-    for arm in ARMS:
-        summary[arm] = {k: statistics.median(x[k] for x in rows[arm] if x[k] is not None)
-                        if any(x[k] is not None for x in rows[arm]) else None
-                        for k in ("prefill_tok_s", "decode_tok_s")}
-    for k in ("prefill_tok_s", "decode_tok_s"):
-        lg, en = summary["legacy"][k], summary["engine"][k]
-        summary[f"{k}_delta_pct"] = round(100 * (en - lg) / lg, 4) if lg and en else None
-    summary["g_perf"] = perf_ok(summary["legacy"], summary["engine"], route.get("perf_decode_gain", False))
+    summary = {arm: {k: statistics.median(x[k] for x in rows[arm]) for k in PERF_RATES} for arm in ARMS}
+    # The reps are different workloads, so the gate compares the two arms rep by rep (engine/legacy ratio of
+    # the same prompt) and takes the median ratio. perf_ok then reads it against a baseline of 1.0.
+    ratios = {k: [e[k] / l[k] for l, e in zip(rows["legacy"], rows["engine"])] for k in PERF_RATES}
+    ratio = {k: statistics.median(v) for k, v in ratios.items()}
+    for k in PERF_RATES:
+        summary[f"{k}_delta_pct"] = round(100 * (ratio[k] - 1), 4)
+    summary["paired_delta_pct"] = {k: [round(100 * (x - 1), 4) for x in v] for k, v in ratios.items()}
+    summary["g_perf"] = perf_ok({k: 1.0 for k in PERF_RATES}, ratio, route.get("perf_decode_gain", False))
     return {"reps": rows, "median": summary}
 
 
-def perf_self_test():
-    """run_perf starts one daemon per arm for all reps, gives each rep its own prompt, and refuses reps that reuse a prefix."""
-    fake = '''#!{py}
+# A fake daemon for perf_self_test. FAKE_* env vars pick one fault: FAKE_CACHED=arm:rep:n,
+# FAKE_ERROR=arm:id, FAKE_FINISH=arm:id:reason, FAKE_NORATE=arm:id, FAKE_NOCACHED=1, FAKE_CC=0.
+# The engine arm is faster than legacy by a different factor in each rep.
+FAKE_PERF_DAEMON = '''#!PY
 import json, os, sys
-open(os.environ["FAKE_OUT"] + ".starts", "a").write("x\\n")
-calls = 0
+arm, out = os.environ["HIPFIRE_ENGINE_LOOP"], os.environ["FAKE_OUT"]
+PRE, DEC = (1.01, 1.03, 0.98), (0.97, 1.05, 1.02)
+log = lambda name, *x: open(f"{out}.{name}", "a").write(json.dumps(x) + "\\n")
+log("starts", arm)
 for line in sys.stdin:
     m = json.loads(line)
-    if m["type"] == "generate":
-        calls += 1
-        open(os.environ["FAKE_OUT"] + ".prompts", "a").write(json.dumps(m["prompt"]) + "\\n")
-        cached = 1000 if os.environ.get("FAKE_REUSE") and calls > 2 else 0  # call 1 is the warm request
-        print(json.dumps({{"type": "token", "id": m["id"], "text": "x"}}))
-        print(json.dumps({{"type": "done", "id": m["id"], "tokens": 4, "prefill_ms": 100.0, "decode_ms": 40.0,
-                          "cached_tokens": cached, "prefill_tokens": 1000 - cached}}))
-    elif m["type"] in ("load", "unload"):
-        print(json.dumps({{"type": m["type"] + "ed"}}))
+    if m["type"] == "load":
+        print(json.dumps({"type": "loaded", "cache_capable": os.environ.get("FAKE_CC") != "0"}))
+    elif m["type"] == "unload":
+        log("unloads", arm)
+        print(json.dumps({"type": "unloaded"}))
+    elif m["type"] == "generate":
+        rid = m["id"]
+        log("reqs", arm, rid, m["prompt"], m["max_tokens"])
+        rep = int(rid[4:]) if rid.startswith("perf") else None
+        pms, dms = (100.0, 40.0) if rep is None else (100 * 1.25 ** rep, 40.0 + 10 * rep)
+        if arm == "engine" and rep is not None:
+            pms, dms = pms / PRE[rep], dms / DEC[rep]
+        want = lambda name: os.environ.get(name, "").split(":")[:2] == [arm, rid]
+        cached = 0
+        c = os.environ.get("FAKE_CACHED", "").split(":")
+        if c[:2] == [arm, str(rep)]:
+            cached = int(c[2])
+        done = {"type": "done", "id": rid, "tokens": 4, "prefill_ms": pms, "decode_ms": dms,
+                "finish_reason": "length", "cached_tokens": cached, "prefill_tokens": 2955 - cached}
+        if want("FAKE_FINISH"):
+            done["finish_reason"] = os.environ["FAKE_FINISH"].split(":")[2]
+        if want("FAKE_NORATE"):
+            del done["prefill_ms"]
+        if os.environ.get("FAKE_NOCACHED"):
+            del done["cached_tokens"]
+        print(json.dumps({"type": "token", "id": rid, "text": "x"}))
+        print(json.dumps({"type": "error", "id": rid, "message": "boom"} if want("FAKE_ERROR") else done))
     sys.stdout.flush()
 '''
+
+
+def perf_self_test():
+    """run_perf: one daemon per arm in order, the same ordered requests on both arms, a distinct
+    prompt for each rep, paired deltas, and a stop on a failed request, a missing rate, a missing
+    cache count or a prefix reuse above 5 % (147 of 2955 passes, 148 fails), on either arm."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         daemon = tmp / "daemon"
-        daemon.write_text(fake.format(py=sys.executable))
+        daemon.write_text(FAKE_PERF_DAEMON.replace("PY", sys.executable, 1))
         daemon.chmod(0o755)
         args = types.SimpleNamespace(daemon=str(daemon), timeout=30, perf_reps=3)
-        route = {"name": "t", "model": "m", "env": {"FAKE_OUT": str(tmp / "fake")}}
-        got = run_perf(args, route, tmp)
-        assert len((tmp / "fake.starts").read_text().split()) == len(ARMS)  # one start per arm, not per rep
-        prompts = [json.loads(x) for x in (tmp / "fake.prompts").read_text().splitlines()]
-        assert len(prompts) == len(ARMS) * (1 + args.perf_reps) and len(set(prompts)) == 1 + args.perf_reps
-        assert all(len(rows) == args.perf_reps for rows in got["reps"].values()) and got["median"]["g_perf"]
-        route["env"]["FAKE_REUSE"] = "1"
-        try:
-            run_perf(args, route, tmp)
-        except RuntimeError as err:
-            assert "reused 1000 of 1000" in str(err), err
-        else:
-            raise AssertionError("a rep that reused its predecessor's prompt passed")
+        n = [0]
+
+        def run(**fake):
+            n[0] += 1
+            for f in tmp.glob("fake.*"):
+                f.unlink()
+            out = tmp / f"out{n[0]}"
+            out.mkdir()
+            route = {"name": "t", "model": "m", "perf_decode_tokens": 77, "env": {"FAKE_OUT": str(tmp / "fake"), **fake}}
+            return run_perf(args, route, out)
+
+        def log(name):
+            return [json.loads(x) for x in (tmp / f"fake.{name}").read_text().splitlines()]
+
+        def fails(why, **fake):
+            try:
+                run(**fake)
+            except RuntimeError as err:
+                assert why in str(err), (why, err)
+            else:
+                raise AssertionError(f"run_perf passed {fake}")
+            assert len(log("unloads")) == len(log("starts"))  # the daemon of the failed arm is closed too
+
+        got = run()
+        assert log("starts") == [["legacy"], ["engine"]]  # one start per arm, legacy first, the arm from the env
+        reqs = {arm: [(rid, p) for a, rid, p, _ in log("reqs") if a == arm] for arm in ARMS}
+        assert [t for _, _, _, t in log("reqs")] == [8, 77, 77, 77] * 2  # the route sets the perf decode budget
+        assert [rid for rid, _ in reqs["legacy"]] == ["warm", "perf0", "perf1", "perf2"]
+        assert reqs["legacy"] == reqs["engine"] and len({p for _, p in reqs["legacy"]}) == 4
+        assert reqs["legacy"][0][1] == "Hello." and all(p.startswith(f"{i}. ") for i, (_, p) in enumerate(reqs["legacy"][1:]))
+        for arm in ARMS:
+            assert [x["cached_tokens"] for x in got["reps"][arm]] == [0, 0, 0]
+            assert [x["prompt_sha256"] for x in got["reps"][arm]] == [
+                hashlib.sha256(p.encode()).hexdigest()[:16] for _, p in reqs[arm][1:]]
+        m = got["median"]
+        # paired deltas +1/+3/-2 % (prefill) and -3/+5/+2 % (decode); the arm medians would give +3 % and +5 %
+        assert (m["prefill_tok_s_delta_pct"], m["decode_tok_s_delta_pct"]) == (1.0, 2.0) and m["g_perf"] is True
+        assert m["legacy"]["prefill_tok_s"] == 8.0 and abs(m["engine"]["prefill_tok_s"] - 8.24) < 1e-9
+        assert run(FAKE_CACHED="engine:1:147")["reps"]["engine"][1]["cached_tokens"] == 147
+        assert run(FAKE_NOCACHED="1", FAKE_CC="0")["reps"]["legacy"][0]["cached_tokens"] is None
+        fails("engine perf0 reused 148 of 2955", FAKE_CACHED="engine:0:148")
+        fails("legacy perf2 reused 148 of 2955", FAKE_CACHED="legacy:2:148")
+        fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1")
+        fails("perf legacy warm did not finish normally", FAKE_ERROR="legacy:warm")
+        fails("perf engine perf2 did not finish normally", FAKE_FINISH="engine:perf2:aborted")
+        fails("perf legacy perf0: no prefill or decode rate", FAKE_NORATE="legacy:perf0")
+        fails("cache capable route reports no cached_tokens", FAKE_NOCACHED="1")
 
 
 # ── Concurrency matrix (`--conc`, HIPF-472) ─────────────────────────────────
