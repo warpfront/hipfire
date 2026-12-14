@@ -25,6 +25,7 @@
 use core::fmt;
 
 pub mod decode;
+pub mod encode;
 pub mod table;
 
 /// Authored form ids. `repr(u16)` and the declaration order are frozen (R4):
