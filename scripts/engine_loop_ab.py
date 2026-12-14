@@ -1246,7 +1246,7 @@ def run_perf_self_test():
                                              "prefill_tok_s": prefill, "decode_tok_s": decode}}
 
         def close(self):
-            pass
+            return 0
 
     old_daemon, old_host_state = Daemon, host_state
     try:
@@ -2461,6 +2461,13 @@ def perf_ok(legacy, engine, decode_gain=False):
     return "intended" if decode_gain and d > 1.02 * ld else True
 
 
+def positive_int(s):
+    n = int(s)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
+
+
 PERF_RATES = ("prefill_tok_s", "decode_tok_s")
 
 
@@ -2509,8 +2516,12 @@ def run_perf(args, route, out):
                 r = d.generate(f"perf{rep}", greedy(prompt, route.get("perf_decode_tokens", 256)))
                 rows[arm].append({**perf_rates(arm, f"perf{rep}", r, cache_capable), "host": host,
                                   "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:16]})
-        finally:
-            d.close()
+        except BaseException:
+            d.close()  # keep the request error; a daemon status after a failure is not the cause
+            raise
+        rc = d.close()
+        if rc != 0:  # None: the daemon had to be killed
+            raise RuntimeError(f"perf {arm} daemon exited rc={rc} after unload")
     summary = {arm: {k: statistics.median(x[k] for x in rows[arm]) for k in PERF_RATES} for arm in ARMS}
     # The reps are different workloads, so the gate compares the two arms rep by rep (engine/legacy ratio of
     # the same prompt) and takes the median ratio. perf_ok then reads it against a baseline of 1.0.
@@ -2524,51 +2535,73 @@ def run_perf(args, route, out):
 
 
 # A fake daemon for perf_self_test. FAKE_* env vars pick one fault: FAKE_CACHED=arm:rep:n,
-# FAKE_ERROR=arm:id, FAKE_FINISH=arm:id:reason, FAKE_NORATE=arm:id, FAKE_NOCACHED=1, FAKE_CC=0.
-# The engine arm is faster than legacy by a different factor in each rep.
+# FAKE_ERROR=arm:id, FAKE_FINISH=arm:id:reason, FAKE_NORATE=arm:id, FAKE_NOCACHED=1, FAKE_CC=0,
+# FAKE_EXIT=arm:code (exit status after the unload), FAKE_PRE and FAKE_DEC (one engine rate factor
+# for every rep). By default the engine arm is faster than legacy by a different factor in each rep.
+# Reps 0 and 1 send explicit `prefill_tok_s` and `decode_tok_s` that differ from the rates that
+# `prefill_ms` and `decode_ms` give, and a `tok_s` that is neither. Rep 2 and the warm request send ms only.
 FAKE_PERF_DAEMON = '''#!PY
 import json, os, sys
 arm, out = os.environ["HIPFIRE_ENGINE_LOOP"], os.environ["FAKE_OUT"]
-PRE, DEC = (1.01, 1.03, 0.98), (0.97, 1.05, 1.02)
+PRE, DEC = (1.01, 1.03, 0.98), (0.97, 1.05, 1.015)
+P_RATE, D_RATE = (800.0, 900.0), (50.0, 55.0)
 log = lambda name, *x: open(f"{out}.{name}", "a").write(json.dumps(x) + "\\n")
-log("starts", arm)
+log("events", "start", arm)
 for line in sys.stdin:
     m = json.loads(line)
     if m["type"] == "load":
         print(json.dumps({"type": "loaded", "cache_capable": os.environ.get("FAKE_CC") != "0"}))
     elif m["type"] == "unload":
-        log("unloads", arm)
+        log("events", "unload", arm)
         print(json.dumps({"type": "unloaded"}))
     elif m["type"] == "generate":
         rid = m["id"]
         log("reqs", arm, rid, m["prompt"], m["max_tokens"])
         rep = int(rid[4:]) if rid.startswith("perf") else None
-        pms, dms = (100.0, 40.0) if rep is None else (100 * 1.25 ** rep, 40.0 + 10 * rep)
-        if arm == "engine" and rep is not None:
-            pms, dms = pms / PRE[rep], dms / DEC[rep]
+        pms, dms, prate, drate = 100.0, 40.0, None, None
+        if rep is not None:
+            pms, dms = 100 * 1.25 ** rep, 40.0 + 10 * rep
+            prate, drate = (P_RATE[rep], D_RATE[rep]) if rep < 2 else (None, None)
+            if arm == "engine":
+                pf, df = float(os.environ.get("FAKE_PRE", PRE[rep])), float(os.environ.get("FAKE_DEC", DEC[rep]))
+                pms, dms = pms / pf, dms / df
+                if prate:
+                    prate, drate = prate * pf, drate * df
         want = lambda name: os.environ.get(name, "").split(":")[:2] == [arm, rid]
         cached = 0
         c = os.environ.get("FAKE_CACHED", "").split(":")
         if c[:2] == [arm, str(rep)]:
             cached = int(c[2])
-        done = {"type": "done", "id": rid, "tokens": 4, "prefill_ms": pms, "decode_ms": dms,
+        done = {"type": "done", "id": rid, "tokens": 4, "prefill_ms": pms, "decode_ms": dms, "tok_s": 33.0,
                 "finish_reason": "length", "cached_tokens": cached, "prefill_tokens": 2955 - cached}
+        if prate:
+            done.update(prefill_tok_s=prate, decode_tok_s=drate)
         if want("FAKE_FINISH"):
             done["finish_reason"] = os.environ["FAKE_FINISH"].split(":")[2]
         if want("FAKE_NORATE"):
-            del done["prefill_ms"]
+            for k in ("prefill_ms", "prefill_tok_s"):
+                done.pop(k, None)
         if os.environ.get("FAKE_NOCACHED"):
             del done["cached_tokens"]
         print(json.dumps({"type": "token", "id": rid, "text": "x"}))
         print(json.dumps({"type": "error", "id": rid, "message": "boom"} if want("FAKE_ERROR") else done))
     sys.stdout.flush()
+log("events", "exit", arm)
+code = os.environ.get("FAKE_EXIT", "").split(":")
+sys.exit(int(code[1]) if code[0] == arm else 0)
 '''
 
 
 def perf_self_test():
-    """run_perf: one daemon per arm in order, the same ordered requests on both arms, a distinct
-    prompt for each rep, paired deltas, and a stop on a failed request, a missing rate, a missing
-    cache count or a prefix reuse above 5 % (147 of 2955 passes, 148 fails), on either arm."""
+    """run_perf: one daemon per arm, legacy stopped before engine starts, the same ordered requests on
+    both arms, a distinct prompt for each rep, the explicit and the ms-derived rates, paired deltas
+    that the gate reads unrounded (+-2.004 % fails), and a stop on a failed request, a missing rate, a
+    missing cache count, a daemon exit status or a prefix reuse above 5 % (147 of 2955 passes in
+    engine rep 1, 148 fails in engine rep 0 and in legacy rep 2)."""
+    for bad in ("0", "-1"):  # argument parsing stops it, before any daemon starts
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--perf-reps", bad],
+                           capture_output=True, text=True)
+        assert r.returncode == 2 and "--perf-reps: must be 1 or more" in r.stderr, (bad, r.returncode, r.stderr[-200:])
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         daemon = tmp / "daemon"
@@ -2596,10 +2629,13 @@ def perf_self_test():
                 assert why in str(err), (why, err)
             else:
                 raise AssertionError(f"run_perf passed {fake}")
-            assert len(log("unloads")) == len(log("starts"))  # the daemon of the failed arm is closed too
+            events = log("events")
+            assert sum(e[0] == "start" for e in events) == sum(e[0] == "exit" for e in events)  # every daemon is stopped
 
         got = run()
-        assert log("starts") == [["legacy"], ["engine"]]  # one start per arm, legacy first, the arm from the env
+        # one daemon per arm, legacy first and stopped before the engine daemon starts
+        assert [e for e in log("events") if e[0] != "unload"] == [
+            ["start", "legacy"], ["exit", "legacy"], ["start", "engine"], ["exit", "engine"]]
         reqs = {arm: [(rid, p) for a, rid, p, _ in log("reqs") if a == arm] for arm in ARMS}
         assert [t for _, _, _, t in log("reqs")] == [8, 77, 77, 77] * 2  # the route sets the perf decode budget
         assert [rid for rid, _ in reqs["legacy"]] == ["warm", "perf0", "perf1", "perf2"]
@@ -2609,10 +2645,23 @@ def perf_self_test():
             assert [x["cached_tokens"] for x in got["reps"][arm]] == [0, 0, 0]
             assert [x["prompt_sha256"] for x in got["reps"][arm]] == [
                 hashlib.sha256(p.encode()).hexdigest()[:16] for _, p in reqs[arm][1:]]
+            assert [x["prefill_field"] for x in got["reps"][arm]] == ["prefill_tok_s", "prefill_tok_s", "1000/prefill_ms"]
         m = got["median"]
-        # paired deltas +1/+3/-2 % (prefill) and -3/+5/+2 % (decode); the arm medians would give +3 % and +5 %
-        assert (m["prefill_tok_s_delta_pct"], m["decode_tok_s_delta_pct"]) == (1.0, 2.0) and m["g_perf"] is True
-        assert m["legacy"]["prefill_tok_s"] == 8.0 and abs(m["engine"]["prefill_tok_s"] - 8.24) < 1e-9
+        # paired deltas +1/+3/-2 % (prefill) and -3/+5/+1.5 % (decode); the arm medians would give +1 % and +5 %
+        assert (m["prefill_tok_s_delta_pct"], m["decode_tok_s_delta_pct"]) == (1.0, 1.5) and m["g_perf"] is True
+        # rates: explicit for reps 0 and 1 (800, 900 and 50, 55), the ms fallback for rep 2 (6.4 and 66.67)
+        close = lambda a, b: abs(a - b) < 1e-6
+        assert close(m["legacy"]["prefill_tok_s"], 800.0) and close(m["engine"]["prefill_tok_s"], 808.0)
+        assert close(m["legacy"]["decode_tok_s"], 55.0) and close(m["engine"]["decode_tok_s"], 57.75)
+        assert close(got["reps"]["legacy"][2]["prefill_tok_s"], 6.4) and close(got["reps"]["legacy"][2]["decode_tok_s"], 1000 * 4 / 60)
+        # one-sided gate: at least 98 % of legacy on each metric, a gain of any size passes, and the gate reads
+        # the unrounded medians (the receipt keeps four decimals)
+        for fake, ok in (({"FAKE_PRE": "1.5"}, True), ({"FAKE_PRE": "0.98004"}, True), ({"FAKE_PRE": "0.97996"}, False),
+                         ({"FAKE_DEC": "1.5"}, True), ({"FAKE_DEC": "0.98004"}, True), ({"FAKE_DEC": "0.97996"}, False)):
+            assert run(**fake)["median"]["g_perf"] is ok, fake
+        # 97.99996 % prints as -2.0 and still fails
+        fast = run(FAKE_PRE="0.9799996")["median"]
+        assert fast["prefill_tok_s_delta_pct"] == -2.0 and fast["g_perf"] is False
         assert run(FAKE_CACHED="engine:1:147")["reps"]["engine"][1]["cached_tokens"] == 147
         assert run(FAKE_NOCACHED="1", FAKE_CC="0")["reps"]["legacy"][0]["cached_tokens"] is None
         fails("engine perf0 reused 148 of 2955", FAKE_CACHED="engine:0:148")
@@ -2621,7 +2670,19 @@ def perf_self_test():
         fails("perf legacy warm did not finish normally", FAKE_ERROR="legacy:warm")
         fails("perf engine perf2 did not finish normally", FAKE_FINISH="engine:perf2:aborted")
         fails("perf legacy perf0: no prefill or decode rate", FAKE_NORATE="legacy:perf0")
+        fails("perf engine perf2: no prefill or decode rate", FAKE_NORATE="engine:perf2")
         fails("cache capable route reports no cached_tokens", FAKE_NOCACHED="1")
+        # a daemon that exits non-zero after a clean run fails the run; after a failed request the request error stays
+        fails("perf engine daemon exited rc=17 after unload", FAKE_EXIT="engine:17")
+        fails("perf legacy daemon exited rc=3 after unload", FAKE_EXIT="legacy:3")
+        fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1", FAKE_EXIT="engine:17")
+        # a daemon that had to be killed has no status (None): the run fails
+        real_close = Daemon.close
+        Daemon.close = lambda self: (real_close(self), None)[1]
+        try:
+            fails("perf legacy daemon exited rc=None after unload")
+        finally:
+            Daemon.close = real_close
 
 
 # ── Concurrency matrix (`--conc`, HIPF-472) ─────────────────────────────────
@@ -3872,7 +3933,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=8, help="seed sweep size for the distribution check")
     ap.add_argument("--tvd-max", type=float, default=0.35)
     ap.add_argument("--perf", action="store_true", help="also run the perf arm")
-    ap.add_argument("--perf-reps", type=int, default=3)
+    ap.add_argument("--perf-reps", type=positive_int, default=3)
     ap.add_argument("--timeout", type=float, default=1800, help="per-event timeout, seconds")
     ap.add_argument("--conc", action="store_true", help="also run the route's concurrency matrix (`conc`)")
     ap.add_argument("--conc-only", action="store_true", help="skip the A/B scenarios; run the concurrency matrix")

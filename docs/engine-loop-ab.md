@@ -256,17 +256,21 @@ A run passes when all of these hold:
   prefix of another. The reps are different workloads: the generated text and
   the speculation change with the prompt. The gate takes the delta of the two
   arms for each rep and then the median of these deltas, so it never compares
-  two arm medians that come from different prompts. Each median delta must be
+  two arm medians that come from different prompts. The gate reads the
+  unrounded medians; the receipt keeps four decimals. Each median delta must be
   at least −2 %. Gains of any size pass, and one metric cannot offset a loss in
   the other. Each rep records the loadavg, foreign `/dev/kfd` holders, the
-  current gfxclk, `cached_tokens` and the sha256 of its prompt. Take perf numbers only under the lock with no foreign
+  current gfxclk, `cached_tokens` and the sha256 of its prompt. Take perf
+  numbers only under the lock with no foreign
   `cargo`/`rustc`, and treat a single delta under ~5 % on halo as noise until
   it repeats.
   - The run stops with exit code 2 and writes no receipt (the raw daemon logs
     stay in `--out`) when a perf request fails or ends with a finish reason
     that is not normal, when a rate is missing, when a route that is
-    `cache_capable` in its load ack reports no `cached_tokens`, or when a rep
-    reuses more than 5 % of its prompt.
+    `cache_capable` in its load ack reports no `cached_tokens`, when a rep
+    reuses more than 5 % of its prompt, or when a perf daemon does not exit 0
+    after its unload (a daemon that had to be killed counts). A failed request
+    keeps its own error. `--perf-reps` must be 1 or more.
   - A resident daemon cannot show a load-time effect or a first-request
     effect, and the arm order is fixed. The gate is not a fresh-process commit
     A/B. A number that you cite later still needs the matched fresh-process
