@@ -722,6 +722,7 @@ fn mnemonic(form: FormId) -> &'static str {
         VaddssXXX => "vaddss",
         Vzeroupper => "vzeroupper",
         Ret => "ret",
+        r_only => panic!("{r_only:?} is an R form: the MC receipt covers A forms only"),
     }
 }
 
@@ -1829,13 +1830,21 @@ mod codec {
             rejects(&format!("{} mm=0", s.id), &patched(&s, |b| b[1] &= !0x03));
             // W flipped: the table has no sibling row for any A EVEX form.
             rejects(&format!("{} W", s.id), &patched(&s, |b| b[2] ^= 0x80));
-            // A different pp has no row either.
+            // A different pp has no A row either. It may select an R sibling
+            // (66 0F 6F W1 is vmovdqa64, witnessed in M0), never an A form.
             for pp in 0..4u8 {
                 if pp != s.bytes[2] & 3 {
-                    rejects(
-                        &format!("{} pp={pp}", s.id),
-                        &patched(&s, |b| b[2] = (b[2] & !3) | pp),
-                    );
+                    let b = patched(&s, |b| b[2] = (b[2] & !3) | pp);
+                    match decode::one(&b) {
+                        Err(e) => assert_eq!(e.stage, Stage::Decode, "{} pp={pp}: {e}", s.id),
+                        Ok((i, _)) => assert!(
+                            !i.id().is_authored(),
+                            "{} pp={pp}: {} decoded as A form {:?}",
+                            s.id,
+                            hex(&b),
+                            i.id()
+                        ),
+                    }
                 }
             }
         }
@@ -1926,7 +1935,8 @@ mod codec {
         rejects("16xc5", &[0xc5; 16]);
         rejects("16xc4", &[0xc4; 16]);
         rejects("empty", &[]);
-        for op in [0x00u8, 0x0f, 0x90, 0xc2, 0xc9, 0xcc, 0xe8, 0xe9, 0xeb, 0xff] {
+        // (`e8` call rel32 and `eb` jmp rel8 are R forms since M3.)
+        for op in [0x00u8, 0x0f, 0x90, 0xc2, 0xc9, 0xcc, 0xe9, 0xff] {
             rejects(&format!("opcode {op:#04x}"), &[op, 0, 0, 0, 0, 0, 0, 0]);
         }
     }
@@ -2189,6 +2199,7 @@ mod codec {
                 .union(Features::F16C)
                 .union(Features::OS_VECTOR_STATE),
             Ret => Features::NONE,
+            r_only => panic!("{r_only:?} is an R form: this table lists A forms only"),
         }
     }
 

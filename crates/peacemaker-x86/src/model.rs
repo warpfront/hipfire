@@ -637,6 +637,14 @@ fn exec(m: &mut Machine<'_>, idx: usize, inst: &Inst, stack: &mut Vec<u64>) -> R
             Some(SENTINEL) => None,
             other => return Err(m.err(format!("ret popped {other:?}, not the return sentinel"))),
         },
+        r_only => {
+            return Err(Error::new(
+                Stage::Unsupported,
+                m.section,
+                m.pc,
+                format!("{r_only:?} is an R-only form: identity only, not modelled"),
+            ))
+        }
     };
     Ok(out)
 }

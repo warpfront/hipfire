@@ -34,8 +34,13 @@ pub mod model;
 pub mod qt53;
 pub mod table;
 
-/// Authored form ids. `repr(u16)` and the declaration order are frozen (R4):
-/// ids `0..=18` are the A forms; R-only ids are appended after M0 evidence.
+/// Form ids. `repr(u16)` and the declaration order are frozen (R4): ids
+/// `0..=18` are the authored (A) forms; ids `19..=37` are the R-only forms
+/// witnessed in the M0 rustc object (`tests/fixtures/qt53-forms.json`),
+/// appended after M0 in order of first appearance; id 38, `call rel32`, is the
+/// one R form the M0 pin does not contain (it fully inlines) but R6 requires
+/// for its local-call closure fixture. R forms are identity-only: `effects`
+/// and `model` return `Stage::Unsupported` for them.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FormId {
@@ -58,11 +63,56 @@ pub enum FormId {
     VaddssXXX,
     Vzeroupper,
     Ret,
+    // R-only forms, M0 witnesses (first PC in the fixture function).
+    /// `mov r/m64, r64` — REX.W 89 /r (pc 0).
+    MovRm64R64,
+    /// `shr r/m64, imm8` — REX.W C1 /5 ib (pc 3).
+    ShrRm64I8,
+    /// `cmp r/m64, imm32` — REX.W 81 /7 id, sign-extended (pc 7).
+    CmpRm64I32,
+    /// `jb rel32` — 0F 82 cd (pc 14).
+    JbRel32,
+    /// `lea r64, m` — REX.W 8D /r (pc 20).
+    LeaR64M,
+    /// `vxorps xmm, xmm, xmm` — VEX.128.0F.WIG 57 /r (pc 34).
+    VxorpsXXX,
+    /// `xor r/m32, r32` — 31 /r (pc 38).
+    XorRm32R32,
+    /// `vmovdqa64 zmm, m512` — EVEX.512.66.0F.W1 6F /r (pc 41).
+    Vmovdqa64Zm,
+    /// `nop r/m16` — 66 0F 1F /0, operand never accessed (pc 65).
+    NopRm16,
+    /// `vfmadd132ps zmm, zmm, m512` — EVEX.512.66.0F38.W0 98 /r (pc 162).
+    Vfmadd132psZZm,
+    /// `vinsertps xmm, xmm, xmm, imm8` — VEX.128.66.0F3A.WIG 21 /r ib (pc 580).
+    VinsertpsXXXi,
+    /// `vmovsd xmm, m64` — VEX.LIG.F2.0F.WIG 10 /r (pc 586).
+    VmovsdXm,
+    /// `vmulps xmm, xmm, xmm` — VEX.128.0F.WIG 59 /r (pc 592).
+    VmulpsXXX,
+    /// `add r/m64, imm32` — REX.W 81 /0 id, sign-extended (pc 626).
+    AddRm64I32,
+    /// `add r/m64, imm8` — REX.W 83 /0 ib, sign-extended (pc 640).
+    AddRm64I8,
+    /// `cmp r/m64, r64` — REX.W 39 /r (pc 644).
+    CmpRm64R64,
+    /// `jae rel32` — 0F 83 cd (pc 659).
+    JaeRel32,
+    /// `shl r/m64, imm8` — REX.W C1 /4 ib (pc 668).
+    ShlRm64I8,
+    /// `jmp rel8` — EB cb (pc 1035).
+    JmpRel8,
+    /// `call rel32` — E8 cd, to a local non-interposable function (R6;
+    /// exercised by a synthetic fixture, absent from the M0 pin).
+    CallRel32,
 }
 
 impl FormId {
-    /// Number of authored (A) forms; the first unassigned id for R forms.
+    /// Number of authored (A) forms; the first R id.
     pub const A_COUNT: u16 = 19;
+
+    /// Number of R-only forms.
+    pub const R_COUNT: u16 = 20;
 
     /// Every A form in id order.
     pub const ALL: [FormId; 19] = [
@@ -87,21 +137,61 @@ impl FormId {
         FormId::Ret,
     ];
 
+    /// Every R-only form in id order.
+    pub const R: [FormId; 20] = [
+        FormId::MovRm64R64,
+        FormId::ShrRm64I8,
+        FormId::CmpRm64I32,
+        FormId::JbRel32,
+        FormId::LeaR64M,
+        FormId::VxorpsXXX,
+        FormId::XorRm32R32,
+        FormId::Vmovdqa64Zm,
+        FormId::NopRm16,
+        FormId::Vfmadd132psZZm,
+        FormId::VinsertpsXXXi,
+        FormId::VmovsdXm,
+        FormId::VmulpsXXX,
+        FormId::AddRm64I32,
+        FormId::AddRm64I8,
+        FormId::CmpRm64R64,
+        FormId::JaeRel32,
+        FormId::ShlRm64I8,
+        FormId::JmpRel8,
+        FormId::CallRel32,
+    ];
+
     /// The wire id.
     pub const fn id(self) -> u16 {
         self as u16
     }
 
-    /// The form with wire id `id`, if it is an authored form.
+    /// Whether this is an authored (A) form.
+    pub const fn is_authored(self) -> bool {
+        self.id() < Self::A_COUNT
+    }
+
+    /// The form with wire id `id` (A or R), if any.
     pub fn from_id(id: u16) -> Option<FormId> {
-        Self::ALL.get(usize::from(id)).copied()
+        let i = usize::from(id);
+        Self::ALL
+            .get(i)
+            .or_else(|| Self::R.get(i.checked_sub(Self::ALL.len())?))
+            .copied()
+    }
+
+    /// Every form, A then R, in id order.
+    pub fn every() -> impl Iterator<Item = FormId> {
+        Self::ALL.into_iter().chain(Self::R)
     }
 
     /// The operand class/width signature of the form, in Intel operand order
     /// (the same order as the row's slots and [`Inst::args`]). The table
     /// supplies encodings; this supplies meaning.
     pub const fn classes(self) -> [OperandClass; 4] {
-        use OperandClass::{Imm, Mem, None as N, X, Y, Z};
+        use OperandClass::{Agen, Gpr, Imm, Mem, None as N, Rel, X, Y, Z};
+        const Q: OperandClass = Gpr(GprWidth::W64);
+        const D: OperandClass = Gpr(GprWidth::W32);
         match self {
             FormId::Vmovdqu64Zm => [Z, Mem(64), N, N],
             FormId::VpbroadcastdZm => [Z, Mem(4), N, N],
@@ -119,6 +209,19 @@ impl FormId {
             FormId::VmovshdupXX => [X, X, N, N],
             FormId::VmulssXXm => [X, X, Mem(4), N],
             FormId::Vzeroupper | FormId::Ret => [N, N, N, N],
+            FormId::MovRm64R64 | FormId::CmpRm64R64 => [Q, Q, N, N],
+            FormId::ShrRm64I8 | FormId::ShlRm64I8 | FormId::AddRm64I8 => [Q, Imm(Width::B8), N, N],
+            FormId::CmpRm64I32 | FormId::AddRm64I32 => [Q, Imm(Width::B32), N, N],
+            FormId::JbRel32 | FormId::JaeRel32 | FormId::CallRel32 => [Rel(Width::B32), N, N, N],
+            FormId::JmpRel8 => [Rel(Width::B8), N, N, N],
+            FormId::LeaR64M => [Q, Agen, N, N],
+            FormId::XorRm32R32 => [D, D, N, N],
+            FormId::NopRm16 => [Agen, N, N, N],
+            FormId::VxorpsXXX | FormId::VmulpsXXX => [X, X, X, N],
+            FormId::Vmovdqa64Zm => [Z, Mem(64), N, N],
+            FormId::Vfmadd132psZZm => [Z, Z, Mem(64), N],
+            FormId::VinsertpsXXXi => [X, X, X, Imm(Width::B8)],
+            FormId::VmovsdXm => [X, Mem(8), N, N],
         }
     }
 }
@@ -197,7 +300,8 @@ pub enum Base {
 }
 
 /// A memory operand. `disp` is the effective byte displacement; `bytes` is the
-/// access width in bytes.
+/// access width in bytes, or `0` for an address that is generated but never
+/// accessed (`lea`, multi-byte `nop`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Mem {
     base: Base,
@@ -211,7 +315,7 @@ impl Mem {
     /// Validated constructor. Rejects a base or index `>= 16`, RSP (4) as an
     /// index, a scale outside `{1,2,4,8}`, an index with a RIP base, a scale other
     /// than 1 without an index, and an access width outside
-    /// `{1,2,4,8,16,32,64}`.
+    /// `{0,1,2,4,8,16,32,64}` (`0`: address generation only).
     pub fn new(base: Base, index: Option<u8>, scale: u8, disp: i32, bytes: u8) -> Result<Mem> {
         let bad = |why: &str| Err(Error::table(format!("invalid memory operand: {why}")));
         if matches!(base, Base::Gpr(b) if b >= 16) {
@@ -227,8 +331,8 @@ impl Mem {
             None if scale != 1 => return bad("scale without an index"),
             _ => {}
         }
-        if !matches!(bytes, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
-            return bad("access width not in {1,2,4,8,16,32,64}");
+        if !matches!(bytes, 0 | 1 | 2 | 4 | 8 | 16 | 32 | 64) {
+            return bad("access width not in {0,1,2,4,8,16,32,64}");
         }
         Ok(Mem {
             base,
@@ -732,9 +836,12 @@ pub enum OperandClass {
     Y,
     Z,
     K,
-    /// A memory operand accessing this many bytes (for a broadcast form, one
-    /// element).
+    /// A memory operand accessing this many bytes, `>= 1` (for a broadcast
+    /// form, one element).
     Mem(u8),
+    /// An address that is generated but never accessed (memory operand with
+    /// `bytes == 0`).
+    Agen,
     /// An immediate encoded at this width.
     Imm(Width),
     /// A relative branch displacement encoded at this width.
@@ -760,7 +867,8 @@ impl OperandClass {
             | (OperandClass::Y, Some(Operand::Reg(Reg::Y(_))))
             | (OperandClass::Z, Some(Operand::Reg(Reg::Z(_))))
             | (OperandClass::K, Some(Operand::Reg(Reg::K(_)))) => true,
-            (OperandClass::Mem(n), Some(Operand::Mem(m))) => m.bytes == n,
+            (OperandClass::Mem(n), Some(Operand::Mem(m))) => n != 0 && m.bytes == n,
+            (OperandClass::Agen, Some(Operand::Mem(m))) => m.bytes == 0,
             (OperandClass::Imm(w), Some(Operand::Imm(v))) => {
                 w != Width::None && fits_unsigned(v, w)
             }
@@ -1368,8 +1476,16 @@ mod tests {
             assert_eq!(usize::from(f.id()), i);
             assert_eq!(format!("{f:?}"), n);
             assert_eq!(FormId::from_id(i as u16), Some(*f));
+            assert!(f.is_authored());
         }
-        assert_eq!(FormId::from_id(FormId::A_COUNT), None);
+        for (i, f) in FormId::R.iter().enumerate() {
+            let id = FormId::A_COUNT + i as u16;
+            assert_eq!(f.id(), id);
+            assert_eq!(FormId::from_id(id), Some(*f));
+            assert!(!f.is_authored());
+        }
+        assert_eq!(FormId::from_id(FormId::A_COUNT + FormId::R_COUNT), None);
+        assert_eq!(FormId::every().count(), 39);
         assert_eq!(core::mem::size_of::<FormId>(), 2);
     }
 
@@ -1395,6 +1511,7 @@ mod tests {
         assert!(Mem::new(Base::Gpr(3), None, 2, 0, 4).is_err());
         assert!(Mem::new(Base::Gpr(3), Some(1), 3, 0, 4).is_err());
         assert!(Mem::new(Base::Gpr(3), None, 1, 0, 3).is_err());
+        assert!(Mem::new(Base::Gpr(3), None, 1, 0, 0).is_ok());
     }
 
     #[test]
@@ -1467,7 +1584,7 @@ mod tests {
 
     #[test]
     fn classes_follow_intel_operand_order() {
-        for id in FormId::ALL {
+        for id in FormId::every() {
             let c = id.classes();
             let n = c.iter().take_while(|c| **c != OperandClass::None).count();
             assert!(c[n..].iter().all(|c| *c == OperandClass::None), "{id:?}");
@@ -1487,6 +1604,10 @@ mod tests {
         let m8 = Mem::new(Base::Gpr(7), None, 1, 4, 8).unwrap();
         assert!(OperandClass::Mem(8).admits(Some(Operand::Mem(m8))));
         assert!(!OperandClass::Mem(64).admits(Some(Operand::Mem(m8))));
+        let agen = Mem::new(Base::Gpr(2), None, 1, 0x3c0, 0).unwrap();
+        assert!(OperandClass::Agen.admits(Some(Operand::Mem(agen))));
+        assert!(!OperandClass::Agen.admits(Some(Operand::Mem(m8))));
+        assert!(!OperandClass::Mem(8).admits(Some(Operand::Mem(agen))));
     }
 
     #[test]

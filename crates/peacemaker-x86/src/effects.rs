@@ -292,7 +292,6 @@ pub fn effects(inst: &Inst) -> Result<Effects> {
             e.read_mem(Mem::new(Base::Gpr(RSP), None, 1, 0, 8)?);
             e.writes.gpr[usize::from(RSP)] = 0xff;
         }
-        #[allow(unreachable_patterns)]
         other => {
             return Err(Error::new(
                 Stage::Unsupported,
