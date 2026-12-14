@@ -28,6 +28,7 @@ pub mod decode;
 pub mod effects;
 pub mod encode;
 pub mod model;
+pub mod qt53;
 pub mod table;
 pub mod elf;
 
