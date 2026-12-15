@@ -1,3 +1,3 @@
 ### Fixed
 
-- Windows checkouts keep embedded HIP kernel sources on LF, preventing a kernel precompile panic with Git's `core.autocrlf=true`. The gfx1100 source assembler also handles existing CRLF copies of its guarded kernels.
+- Windows checkouts keep HIP sources and headers on LF, preventing kernel precompile panics with Git's `core.autocrlf=true`. The gfx1100 guard rewrites and gfx1151/gfx1201 MoE source assemblers also handle existing CRLF copies.

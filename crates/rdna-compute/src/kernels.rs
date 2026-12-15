@@ -4521,30 +4521,36 @@ const MOE_ROUTER_K8_WAVE_KERNEL_HEADER: &str = concat!(
 /// workgroup barrier; no arithmetic is new.
 pub fn moe_route_scatter_k8_wave_src() -> &'static str {
     static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        assert_eq!(
-            MOE_TOPK_RENORM_K8_BATCHED_SRC
-                .matches(MOE_ROUTER_K8_WAVE_KERNEL_HEADER)
-                .count(),
-            1,
-            "the wave router kernel header drifted from the source"
-        );
-        let router = MOE_TOPK_RENORM_K8_BATCHED_SRC.replacen(
-            MOE_ROUTER_K8_WAVE_KERNEL_HEADER,
-            "__device__ __forceinline__ void moe_router_k8_wave_body(\n",
-            1,
-        );
-        let mut src = router;
-        src.push('\n');
-        src.push_str(include_str!(
-            "../../../kernels/src/qwen4_moe_scatter_fused_k8.hip"
-        ));
-        src.push('\n');
-        src.push_str(include_str!(
-            "../../../kernels/src/moe_route_scatter_k8_wave.gfx1201.hip"
-        ));
-        src
+        assemble_moe_route_scatter_k8_wave(
+            MOE_TOPK_RENORM_K8_BATCHED_SRC,
+            include_str!("../../../kernels/src/qwen4_moe_scatter_fused_k8.hip"),
+            include_str!("../../../kernels/src/moe_route_scatter_k8_wave.gfx1201.hip"),
+        )
     });
     &SRC
+}
+
+fn assemble_moe_route_scatter_k8_wave(router: &str, scatter: &str, entry: &str) -> String {
+    let router = lf_kernel_source(router);
+    assert_eq!(
+        router.matches(MOE_ROUTER_K8_WAVE_KERNEL_HEADER).count(),
+        1,
+        "the wave router kernel header drifted from the source"
+    );
+    let router = router.replacen(
+        MOE_ROUTER_K8_WAVE_KERNEL_HEADER,
+        "__device__ __forceinline__ void moe_router_k8_wave_body(\n",
+        1,
+    );
+    join_moe_route_scatter(router, scatter, entry)
+}
+
+fn join_moe_route_scatter(mut router: String, scatter: &str, entry: &str) -> String {
+    router.push('\n');
+    router.push_str(&lf_kernel_source(scatter));
+    router.push('\n');
+    router.push_str(&lf_kernel_source(entry));
+    router
 }
 /// BF16-recipe twin of [`moe_route_scatter_k8_wave_src`]: the same assembled module with
 /// `ROUTER_WAVE_BF16RT` defined (the router body rounds each logit through BF16 as it loads it and
@@ -4582,40 +4588,41 @@ const MOE_ROUTER_WAVE64_EXACT_LANE_LINE: &str =
 /// workgroup barrier; no arithmetic is new.
 pub fn moe_route_scatter_k8_wave64_exact_src() -> &'static str {
     static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let router = MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC;
-        assert_eq!(
-            router
-                .matches(MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER)
-                .count(),
-            1,
-            "the wave64 exact router kernel header drifted from the source"
-        );
-        assert_eq!(
-            router.matches(MOE_ROUTER_WAVE64_EXACT_LANE_LINE).count(),
-            1,
-            "the wave64 exact router lane line drifted from the source"
-        );
-        let router = router
-            .replacen(
-                MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER,
-                "__device__ __forceinline__ void moe_router_k8_wave64_exact_body(\n",
-                1,
-            )
-            .replacen(
-                MOE_ROUTER_WAVE64_EXACT_LANE_LINE,
-                "    const int lane = threadIdx.x & 63;\n    float prob[ROUTER_EXACT_PER_LANE];\n",
-                1,
-            );
-        let mut src = router;
-        src.push('\n');
-        src.push_str(QWEN4_MOE_SCATTER_FUSED_K8_SRC);
-        src.push('\n');
-        src.push_str(include_str!(
-            "../../../kernels/src/moe_route_scatter_k8_wave64_exact.gfx1151.hip"
-        ));
-        src
+        assemble_moe_route_scatter_k8_wave64_exact(
+            MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC,
+            QWEN4_MOE_SCATTER_FUSED_K8_SRC,
+            include_str!("../../../kernels/src/moe_route_scatter_k8_wave64_exact.gfx1151.hip"),
+        )
     });
     &SRC
+}
+
+fn assemble_moe_route_scatter_k8_wave64_exact(router: &str, scatter: &str, entry: &str) -> String {
+    let router = lf_kernel_source(router);
+    assert_eq!(
+        router
+            .matches(MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER)
+            .count(),
+        1,
+        "the wave64 exact router kernel header drifted from the source"
+    );
+    assert_eq!(
+        router.matches(MOE_ROUTER_WAVE64_EXACT_LANE_LINE).count(),
+        1,
+        "the wave64 exact router lane line drifted from the source"
+    );
+    let router = router
+        .replacen(
+            MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER,
+            "__device__ __forceinline__ void moe_router_k8_wave64_exact_body(\n",
+            1,
+        )
+        .replacen(
+            MOE_ROUTER_WAVE64_EXACT_LANE_LINE,
+            "    const int lane = threadIdx.x & 63;\n    float prob[ROUTER_EXACT_PER_LANE];\n",
+            1,
+        );
+    join_moe_route_scatter(router, scatter, entry)
 }
 /// BF16-recipe twin of [`moe_route_scatter_k8_wave64_exact_src`]: the same assembled module with
 /// `ROUTER_EXACT_BF16RT` defined (the router body rounds each logit through BF16 as it loads it
@@ -5041,42 +5048,48 @@ pub const QWEN4_MOE_SYM_CHECK_GFX1100_ENTRY_DECL: &str =
 /// text occurs exactly once, so a drifted source panics instead of mis-assembling.
 pub fn qwen4_moe_sym_check_gfx1100_src() -> &'static str {
     static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let src = QWEN4_MOE_SYM_CHECK_GFX1201_SRC;
-        assert_eq!(
-            src.matches("qwen4_moe_sym_check_gfx1201").count(),
-            1,
-            "the gfx1201 checker entry name drifted from the source"
-        );
-        let unguarded = strip_exact_arch_guard(src, QWEN4_MOE_SYM_CHECK_GFX1201_ARCH_GUARD);
-        assert_eq!(
-            unguarded
-                .matches(QWEN4_MOE_SYM_CHECK_GFX1201_ENTRY_DECL)
-                .count(),
-            1,
-            "the gfx1201 checker entry declaration drifted from the source"
-        );
-        unguarded.replacen(
-            QWEN4_MOE_SYM_CHECK_GFX1201_ENTRY_DECL,
-            QWEN4_MOE_SYM_CHECK_GFX1100_ENTRY_DECL,
-            1,
-        )
+        assemble_qwen4_moe_sym_check_gfx1100(QWEN4_MOE_SYM_CHECK_GFX1201_SRC)
     });
     &SRC
+}
+
+fn assemble_qwen4_moe_sym_check_gfx1100(src: &str) -> String {
+    assert_eq!(
+        src.matches("qwen4_moe_sym_check_gfx1201").count(),
+        1,
+        "the gfx1201 checker entry name drifted from the source"
+    );
+    let unguarded = strip_exact_arch_guard(src, QWEN4_MOE_SYM_CHECK_GFX1201_ARCH_GUARD);
+    assert_eq!(
+        unguarded
+            .matches(QWEN4_MOE_SYM_CHECK_GFX1201_ENTRY_DECL)
+            .count(),
+        1,
+        "the gfx1201 checker entry declaration drifted from the source"
+    );
+    unguarded.replacen(
+        QWEN4_MOE_SYM_CHECK_GFX1201_ENTRY_DECL,
+        QWEN4_MOE_SYM_CHECK_GFX1100_ENTRY_DECL,
+        1,
+    )
 }
 /// Stable `(expert, flat_slot)` pad16 grouping in three launches, no atomics;
 /// the same six outputs as [`MOE_SCATTER_FUSED_TOP10_SRC`].
 pub const QWEN4_MOE_SCATTER_STABLE_TOP10_SRC: &str =
     include_str!("../../../kernels/src/qwen4_moe_scatter_stable_top10.hip");
+/// Keep exact-text rewrites and their output independent of historical CRLF checkouts.
+fn lf_kernel_source(src: &str) -> std::borrow::Cow<'_, str> {
+    if src.contains("\r\n") {
+        std::borrow::Cow::Owned(src.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(src)
+    }
+}
+
 /// Canonicalize CRLF to LF, then remove exactly one occurrence of the arch guard text `guard`.
 /// The gfx1100 slab assembler still panics when the guard text drifted from the source.
 fn strip_exact_arch_guard(src: &str, guard: &str) -> String {
-    let normalized;
-    let src = if src.contains("\r\n") {
-        normalized = src.replace("\r\n", "\n");
-        normalized.as_str()
-    } else {
-        src
-    };
+    let src = lf_kernel_source(src);
     assert_eq!(
         src.matches(guard).count(),
         1,
@@ -5086,7 +5099,7 @@ fn strip_exact_arch_guard(src: &str, guard: &str) -> String {
 }
 
 #[cfg(test)]
-mod arch_guard_tests {
+mod exact_source_assembly_tests {
     use super::*;
 
     #[test]
@@ -5102,13 +5115,60 @@ mod arch_guard_tests {
             ),
             (QWEN4_SLAB_UNION_PLAN_SRC, QWEN4_SLAB_UNION_PLAN_ARCH_GUARD),
         ] {
-            let expected = strip_exact_arch_guard(src, guard);
+            let src = src.replace("\r\n", "\n");
+            let expected = strip_exact_arch_guard(&src, guard);
             assert_eq!(expected, src.replacen(guard, "", 1));
             assert_eq!(
                 strip_exact_arch_guard(&src.replace('\n', "\r\n"), guard),
                 expected,
             );
         }
+        let src = QWEN4_MOE_SYM_CHECK_GFX1201_SRC.replace("\r\n", "\n");
+        let expected = assemble_qwen4_moe_sym_check_gfx1100(&src);
+        assert_eq!(qwen4_moe_sym_check_gfx1100_src(), expected);
+        assert_eq!(
+            assemble_qwen4_moe_sym_check_gfx1100(&src.replace('\n', "\r\n")),
+            expected,
+        );
+    }
+
+    fn check_moe_assembly(
+        assemble: fn(&str, &str, &str) -> String,
+        inputs: [&str; 3],
+        actual: &str,
+    ) {
+        let [router, scatter, entry] = inputs.map(|text| text.replace("\r\n", "\n"));
+        let expected = assemble(&router, &scatter, &entry);
+        assert_eq!(actual, expected);
+        let [router_crlf, scatter_crlf, entry_crlf] =
+            [&router, &scatter, &entry].map(|text| text.replace('\n', "\r\n"));
+        assert_eq!(assemble(&router_crlf, &scatter_crlf, &entry_crlf), expected,);
+    }
+
+    #[test]
+    fn gfx1201_moe_route_scatter_is_identical_with_crlf_sources() {
+        check_moe_assembly(
+            assemble_moe_route_scatter_k8_wave,
+            [
+                MOE_TOPK_RENORM_K8_BATCHED_SRC,
+                QWEN4_MOE_SCATTER_FUSED_K8_SRC,
+                include_str!("../../../kernels/src/moe_route_scatter_k8_wave.gfx1201.hip"),
+            ],
+            moe_route_scatter_k8_wave_src(),
+        );
+    }
+
+    #[test]
+    fn gfx1151_moe_route_scatter_is_identical_with_crlf_sources() {
+        check_moe_assembly(
+            assemble_moe_route_scatter_k8_wave64_exact,
+            [
+                MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC,
+                QWEN4_MOE_SCATTER_FUSED_K8_SRC,
+                include_str!("../../../kernels/src/moe_route_scatter_k8_wave64_exact.gfx1151.hip"),
+            ],
+            moe_route_scatter_k8_wave64_exact_src(),
+        );
     }
 
     #[test]

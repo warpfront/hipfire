@@ -11251,7 +11251,7 @@ mod tests {
     /// only in the gfx1100 arm under its own module key.
     #[test]
     fn gfx1100_sym_check_is_the_gfx1201_source_with_two_exact_edits() {
-        let original = kernels::QWEN4_MOE_SYM_CHECK_GFX1201_SRC;
+        let original = kernels::QWEN4_MOE_SYM_CHECK_GFX1201_SRC.replace("\r\n", "\n");
         let assembled = kernels::qwen4_moe_sym_check_gfx1100_src();
         assert_eq!(
             original
@@ -11337,7 +11337,7 @@ mod tests {
         );
         // The grouping source is the gfx1201/gfx1151/gfx942 file minus ONLY its exact arch guard:
         // no fake compiler arch macro, and no wave-sensitive construct remains in the body.
-        let original = kernels::QWEN4_MOE_SCATTER_STABLE_TOP10_SRC;
+        let original = kernels::QWEN4_MOE_SCATTER_STABLE_TOP10_SRC.replace("\r\n", "\n");
         let assembled = kernels::qwen4_moe_scatter_stable_top10_gfx1100_src();
         assert_eq!(
             assembled,
