@@ -43,6 +43,9 @@ use hipfire_runtime::spec_economics::{
     valid_us, Action, NativeWindow, WindowStats, AGREEMENT_PRIOR, DEFAULT_DECAY,
 };
 use hipfire_runtime::spec_economics::{
+    decode_rows_prior, decode_rows_window_cost, DecodeRowsArch,
+};
+use hipfire_runtime::spec_economics::{
     derived_offer_bin, fn_measured_ar_price, fn_measured_depth_counts, fn_measured_load_identity,
     fn_measured_reference_supported, fn_measured_window_price, fn_phase1_ar_price,
     fn_phase1_window_price, native_margin_bin, CalibrationCounts, ContextBucket, DerivedAction,
@@ -3975,6 +3978,12 @@ pub struct Qwen4MtpDrafter {
     /// bitwise the single-row decode and only measured gfx942 costs price a
     /// native depth.
     g942: bool,
+    /// The 35B-A3B row-exact plan's window-cost table of the bound arch
+    /// ([`MTP_WINDOW_COST`] plus the measured `DecodeRows` window delta,
+    /// [`decode_rows_window_cost`]); `None` until [`Self::bind_arch`] or on an
+    /// arch without a prior. Read only while a sampled request runs the exact
+    /// plan ([`Self::exact_cost`]).
+    exact_window_cost: Option<[f32; MTP_WINDOW_COST.len()]>,
     /// gfx942 window costs in ms ([`MTP_WINDOW_COST_MS_GFX942`]).
     g942_cost_ms: G942CostMs,
     /// [`MTP_G942_DEPTH_ENV`] as bound on gfx942 (`Err`: malformed).
@@ -5718,6 +5727,7 @@ impl Qwen4MtpDrafter {
             ngram_row_cost: None,
             agreement_decay: DEFAULT_DECAY,
             g942: false,
+            exact_window_cost: None,
             g942_cost_ms: MTP_WINDOW_COST_MS_GFX942,
             g942_depth: Ok(None),
             g942_gemv: false,
@@ -6352,15 +6362,28 @@ impl Qwen4MtpDrafter {
             economics_batched_depth(&self.agreement, k, &g942_cost_ratios(&self.g942_cost_ms))
         } else if self.agreement.iter().all(|&entry| entry == AGREEMENT_PRIOR) {
             k.min(3)
+        } else if let Some(cost) = self.exact_cost() {
+            economics_batched_depth(&self.agreement, k, cost)
         } else {
             self.floor.provisional_depth(&self.agreement, k)
         }
     }
 
+    /// The row-exact plan's window-cost table while a sampled request runs
+    /// the exact plan on a bound arch with a prior: the deterministic sampled
+    /// chooser prices that request's windows with it, never with the grouped
+    /// table ([`Self::batched_depth`]).
+    fn exact_cost(&self) -> Option<&[f32; MTP_WINDOW_COST.len()]> {
+        self.exact_window_cost
+            .as_ref()
+            .filter(|_| self.exact_rows_cap().is_some())
+    }
+
     /// The window-cost prior of `depth` in [`MTP_WINDOW_COST`] units: the
     /// gfx1151 table everywhere except gfx942, which has its own measured
     /// table and is infinite where that has no measurement (never the
-    /// gfx1151 value).
+    /// gfx1151 value), and a sampled request on the row-exact plan, which has
+    /// its own table ([`Self::exact_cost`]).
     fn window_cost_prior(&self, depth: usize) -> f32 {
         if self.g942 {
             g942_cost_ratios(&self.g942_cost_ms)
@@ -6368,7 +6391,11 @@ impl Qwen4MtpDrafter {
                 .copied()
                 .unwrap_or(f32::INFINITY)
         } else {
-            MTP_WINDOW_COST.get(depth).copied().unwrap_or(f32::INFINITY)
+            self.exact_cost()
+                .unwrap_or(&MTP_WINDOW_COST)
+                .get(depth)
+                .copied()
+                .unwrap_or(f32::INFINITY)
         }
     }
 
@@ -9026,6 +9053,18 @@ impl Qwen4MtpDrafter {
         self.ngram_row_cost = Self::ngram_row_cost_for(gpu);
         self.agreement_decay = singleton_agreement_decay(&gpu.arch);
         self.floor.set_decay(self.agreement_decay);
+        self.exact_window_cost = if self.exact_sampled_rows.is_some() {
+            let arch = if gpu.arch_caps.is_gfx1201() {
+                Some(DecodeRowsArch::Gfx1201)
+            } else if gpu.arch_caps.is_gfx1151() {
+                Some(DecodeRowsArch::Gfx1151)
+            } else {
+                None
+            };
+            arch.map(|arch| decode_rows_window_cost(MTP_WINDOW_COST, decode_rows_prior(arch)))
+        } else {
+            None
+        };
         self.g942 = gpu.arch_caps.is_gfx942();
         if self.g942 {
             self.g942_gemv = g942_trunk_gemv_requested();
@@ -13674,6 +13713,50 @@ mod tests {
             ..wide
         };
         assert!(drafter.check_plan_rows(&fits).is_ok());
+    }
+
+    /// The R9700 row-exact table of a drafter with a sampled-exact cell of
+    /// `rows` rows, as `bind_arch` binds it.
+    fn exact_priced_drafter(rows: usize) -> Qwen4MtpDrafter {
+        use hipfire_runtime::spec_economics::DECODE_ROWS_PRIOR_GFX1201;
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None)
+            .with_sampled_decision(Qwen4SampledMtp::AllowedExact { max_rows: rows });
+        drafter.sampled_mode = Ok(SampledMode::Leviathan);
+        drafter.exact_window_cost = Some(decode_rows_window_cost(
+            MTP_WINDOW_COST,
+            &DECODE_ROWS_PRIOR_GFX1201,
+        ));
+        drafter
+    }
+
+    #[test]
+    fn sampled_exact_chooser_prices_the_row_exact_windows() {
+        let mut drafter = exact_priced_drafter(8);
+        let steady = |drafter: &mut Qwen4MtpDrafter| {
+            // Evidence past the prior at 0.85 conditional acceptance per depth.
+            drafter.agreement.fill((3.4, 4.0));
+            drafter.floor_off_depth(7)
+        };
+        // A sampled request on the exact plan prices its windows with the
+        // steeper rows: depth 2 where the grouped table runs deeper.
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.7));
+        assert!(drafter.exact_cost().is_some());
+        let exact = steady(&mut drafter);
+        assert_eq!(exact, 2);
+        assert_eq!(drafter.window_cost_prior(2), drafter.exact_window_cost.unwrap()[2]);
+        assert!(drafter.window_cost_prior(2) > MTP_WINDOW_COST[2]);
+        // The same drafter on a greedy request keeps the grouped table.
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.0));
+        assert!(drafter.exact_cost().is_none());
+        let grouped = steady(&mut drafter);
+        assert!(grouped >= 4, "grouped depth {grouped}");
+        assert_eq!(drafter.window_cost_prior(2), MTP_WINDOW_COST[2]);
+        // Without a bound prior (no arch binding) the sampled chooser keeps
+        // the grouped table.
+        let mut unbound = exact_priced_drafter(8);
+        unbound.exact_window_cost = None;
+        MtpDrafter::configure_request(&mut unbound, sampled_cfg(0.7));
+        assert_eq!(steady(&mut unbound), grouped);
     }
 
     #[test]
