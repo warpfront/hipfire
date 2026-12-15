@@ -112,6 +112,20 @@ fn attention(g: &mut Gpu, positions: &[u32], lanes: &[u32], cap: usize) {
         .unwrap();
         println!("old attention pos={positions:?} diffs={}", diff(g));
     }
+    // At position zero both kernels return V, so stale output can hide a skipped row.
+    g.hip
+        .memcpy_htod(
+            &out.buf,
+            &vec![0xff; std::mem::size_of_val(expected.as_slice())],
+        )
+        .unwrap();
+    if rows == 1 {
+        assert_eq!(
+            diff(g),
+            qdim,
+            "skipped row must fail every finite comparison"
+        );
+    }
     run(g, true);
     assert_eq!(diff(g), 0, "attention pos={positions:?}");
     let [serial, shared] = times(g, run);
@@ -142,6 +156,7 @@ fn times(g: &mut Gpu, run: impl Fn(&mut Gpu, bool)) -> [f64; 2] {
 fn main() {
     let mut g = Gpu::init().unwrap();
     assert!(g.arch_caps.is_gfx1151());
+    attention(&mut g, &[0], &[3], 512);
     for n in 2..=4 {
         attention(&mut g, &[1, 2, 3, 4][..n], &[3, 0, 2, 1][..n], 512);
         attention(
