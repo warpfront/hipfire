@@ -104,10 +104,6 @@ extern "C" __global__ void indexer_relu_score_wmma_batched_f32(
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag, k_frag, acc);
     }
 
-    // Tile result layout (RDNA3 wave32 WMMA): acc[j] = C[2*j + (tid >> 4)][lane16].
-    // → tile_row (=head_in_tile) = 2*j + (lane >> 4 within warp), tile_col (=slot_in_tile) = lane16.
-    // Translate to absolute (h, slot).
-
     __shared__ float lds[MAX_HEADS][WMMA_TILE];
 
     // Initialize the warp's slice of LDS to zero so masked-out lanes
@@ -122,7 +118,7 @@ extern "C" __global__ void indexer_relu_score_wmma_batched_f32(
     __syncthreads();
 
     // Per-element ReLU + weights multiply, then deposit into LDS.
-    // Per RDNA3 wave32 WMMA spec, acc[j] on lane L holds C[2*j+(tid>>4)][lane16].
+    // h_start already includes the wave offset. Only the lane selects row parity.
     // → lanes 0..15 carry the even tile rows (0,2,4,...,14);
     //   lanes 16..31 carry the odd  tile rows (1,3,5,...,15).
     // ALL 32 lanes per warp must deposit (each owns 8 unique rows) — gating
@@ -131,7 +127,7 @@ extern "C" __global__ void indexer_relu_score_wmma_batched_f32(
     if (slot_col < n_valid_b) {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int tile_row = 2 * j + (tid >> 4); // 0..15 within tile
+            const int tile_row = 2 * j + (lane >> 4); // 0..15 within tile
             const int head     = h_start + tile_row;
             if (head < H) {
                 const float qk = acc[j];

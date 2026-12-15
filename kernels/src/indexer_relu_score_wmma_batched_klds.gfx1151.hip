@@ -101,7 +101,7 @@ indexer_relu_score_wmma_batched_klds_gfx1151(
     if (slot_col < n_valid_b) {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int tile_row = 2 * j + (tid >> 4);
+            const int tile_row = 2 * j + (lane >> 4);
             const int head = h_start + tile_row;
             if (head < H) {
                 const float qk = acc[j];
