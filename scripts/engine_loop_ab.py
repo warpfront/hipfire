@@ -998,8 +998,54 @@ def tap_self_test():
             p.stdin.close()
         assert json.loads((d / "wire.in").read_text()) == {"type": "load", "params": {"spec": 3}}
         assert (d / "wire").read_text() == "reply\n"
-        assert sealed_tape(d / "wire", env["TAP_INVOCATION"]) == out
-        assert json.loads(sealed_tape(d / "wire.in", env["TAP_INVOCATION"])) == {"type": "load", "params": {"spec": 3}}
+        ready = time.monotonic() + 5
+        assert sealed_tape(d / "wire", env["TAP_INVOCATION"], ready) == out
+        assert json.loads(sealed_tape(d / "wire.in", env["TAP_INVOCATION"], ready)) == {"type": "load", "params": {"spec": 3}}
+
+
+def seal_self_test():
+    """A tape is accepted only with its seal: late seals wait, missing or wrong ones fail (HIPF-1345)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        # Teardown slower than the old fixed 5 s window: the daemon closes its output 6 s after stdin EOF.
+        daemon, tap = d / "daemon", d / "tap"
+        daemon.write_text('#!/usr/bin/env bash\nIFS= read -r request\necho reply\nIFS= read -r eof\nsleep 6\n')
+        tap.write_text(TAP)
+        for f in (daemon, tap):
+            f.chmod(0o755)
+        env = {**os.environ, "TAP_DAEMON": str(daemon), "TAP_OUT": str(d / "wire"), "TAP_FILTER": TAP_FILTER,
+               "TAP_LOAD": "{}", "TAP_INVOCATION": "seal-self-test"}
+        with subprocess.Popen([str(tap)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env) as p:
+            p.stdin.write(b'{"type": "load"}\n')
+            p.stdin.close()
+            start = time.monotonic()
+            assert sealed_tape(d / "wire", "seal-self-test", start + SEAL_WAIT_S) == b"reply\n"
+            assert time.monotonic() - start > 5, "the seal did not arrive late"
+            assert sealed_tape(d / "wire.in", "seal-self-test", start + SEAL_WAIT_S) == b'{"type": "load"}\n'
+        # Fail closed: a seal that never arrives, another invocation, another digest.
+        tape = d / "t.jsonl"
+        tape.write_bytes(b"x\n")
+        good = hashlib.sha256(b"x\n").hexdigest()
+
+        def refused(seal, text):
+            if seal is None:
+                Path(f"{tape}.complete").unlink(missing_ok=True)
+            else:
+                Path(f"{tape}.complete").write_text(seal)
+            start = time.monotonic()
+            try:
+                sealed_tape(tape, "inv", start + 0.2)
+            except ValueError as err:
+                assert text in str(err), err
+            else:
+                raise AssertionError(f"{text}: accepted")
+            assert time.monotonic() - start < 2  # the wait ends at the deadline
+        refused(None, "capture did not complete")
+        refused(f"other {good}\n", "invocation differs")
+        refused("inv " + "0" * 64 + "\n", "digest differs")
+        Path(f"{tape}.complete").write_text(f"inv {good}\n")
+        assert sealed_tape(tape, "inv", time.monotonic()) == b"x\n"
 
 
 def self_test():
@@ -1225,6 +1271,7 @@ def self_test():
     part["isolation"][0]["done"]["cached_tokens"] = 5  # the whole prompt restored: judged
     assert isolation_check(part) is False
     tap_self_test()
+    seal_self_test()
     conc_self_test()
     batch_occupancy_self_test()
     print("self-test ok")
@@ -2497,9 +2544,14 @@ def wire_generation_key(frame):
     return None
 
 
-def sealed_tape(path, invocation):
+# The daemon behind the tap unloads its model after the bench has returned, and the tap seals each
+# tape only when its writer ends: 6.9 s after the CLI report on halo with a foreign build (HIPF-1345).
+# One bound for both tapes of a capture; a seal that is still missing after it fails the capture.
+SEAL_WAIT_S = 120
+
+
+def sealed_tape(path, invocation, deadline):
     complete = Path(f"{path}.complete")
-    deadline = time.monotonic() + 5
     while not complete.exists():
         if time.monotonic() >= deadline:
             raise ValueError(f"{path.name}: capture did not complete")
@@ -2906,8 +2958,9 @@ def read_conc_capture(wire, order, report, log, cli, backend, invocation, proven
         raise ValueError("invalid CLI planned prompt count")
     check_conc_report(report, backend)
     # Verify both retained byte sequences before replaying either.
-    output = sealed_tape(wire, invocation)
-    requests = sealed_tape(Path(f"{wire}.in"), invocation)
+    deadline = time.monotonic() + SEAL_WAIT_S
+    output = sealed_tape(wire, invocation, deadline)
+    requests = sealed_tape(Path(f"{wire}.in"), invocation, deadline)
     inputs = parse_wire(cli, requests)
     submitted = wire_submissions(inputs)
     lines = parse_wire(cli, output)
