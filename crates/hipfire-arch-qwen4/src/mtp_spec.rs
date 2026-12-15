@@ -13807,8 +13807,8 @@ mod tests {
 
         // A sampled request of a load without an exact cell (every non-35B
         // profile) takes the ordinary target and no row cap.
-        let mut plain = Qwen4MtpDrafter::new(7, 4096, None)
-            .with_sampled_decision(Qwen4SampledMtp::Allowed);
+        let mut plain =
+            Qwen4MtpDrafter::new(7, 4096, None).with_sampled_decision(Qwen4SampledMtp::Allowed);
         plain.sampled_mode = Ok(SampledMode::Leviathan);
         assert_eq!(plain.request_proposal_capacity(&sampled), 7);
         MtpDrafter::configure_request(&mut plain, sampled);
@@ -13863,7 +13863,10 @@ mod tests {
         assert!(drafter.exact_cost().is_some());
         let exact = steady(&mut drafter);
         assert_eq!(exact, 2);
-        assert_eq!(drafter.window_cost_prior(2), drafter.exact_window_cost.unwrap()[2]);
+        assert_eq!(
+            drafter.window_cost_prior(2),
+            drafter.exact_window_cost.unwrap()[2]
+        );
         assert!(drafter.window_cost_prior(2) > MTP_WINDOW_COST[2]);
         // The same drafter on a greedy request keeps the grouped table.
         MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.0));
@@ -13934,7 +13937,9 @@ mod tests {
         assert_eq!(routes[127], WindowRoute::ArRetired);
         // A request whose drafts are all accepted never retires.
         let good = exact_route_script(7, 120, false);
-        assert!(good.iter().all(|r| matches!(r, WindowRoute::Native { depth } if *depth > 0)));
+        assert!(good
+            .iter()
+            .all(|r| matches!(r, WindowRoute::Native { depth } if *depth > 0)));
         // A retired AR window verifies one row, whatever the plan's budget.
         assert_eq!(window_verify_rows(WindowRoute::ArRetired, false, 0), 1);
     }
