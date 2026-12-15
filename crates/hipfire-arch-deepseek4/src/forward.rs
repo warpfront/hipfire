@@ -7801,6 +7801,80 @@ fn forward_prefill_batch_chunk_impl(
     Ok(())
 }
 
+#[path = "lane_inputs.rs"]
+mod lane_inputs;
+
+/// One single-device AR epoch, in request order. Use only with batch exactness
+/// off: the rows projections and MoE can differ from singleton decode.
+/// Each state owns its caches and next position. On success each advances once.
+/// After a dispatch error discard the affected caches; this is not a verify tape.
+pub fn forward_lane_rows(
+    cfg: &DeepseekV4Config,
+    weights: &DeepseekV4Weights,
+    states: &mut [&mut DeepseekV4State],
+    gpu: &mut Gpu,
+    pbs: &mut PrefillBatchScratch,
+    tokens: &[u32],
+) -> Result<Vec<Vec<f32>>, String> {
+    let rows = tokens.len();
+    if rows == 0 || rows != states.len() || rows > pbs.max_batch {
+        return Err(format!(
+            "invalid DeepSeek V4 lane width {rows} for {} states and {} scratch rows",
+            states.len(),
+            pbs.max_batch
+        ));
+    }
+    if !gpu.arch_caps.is_gfx1151()
+        || gpu.graphs.capture_mode
+        || states.iter().any(|s| {
+            !matches!(
+                s.compressor_cache_placement,
+                CompressorCachePlacement::Replicated
+            ) || s.dspark_capture_active
+        })
+    {
+        return Err("DeepSeek V4 lanes require single-device gfx1151 AR without capture".into());
+    }
+    for (state, &token) in states.iter().zip(tokens) {
+        if token as usize >= cfg.vocab_size || state.n_tokens >= i32::MAX as u64 {
+            return Err(format!(
+                "invalid DeepSeek V4 token {token} at {}",
+                state.n_tokens
+            ));
+        }
+    }
+    for state in states.iter_mut() {
+        ensure_request_capacity(cfg, state, gpu, pbs, state.n_tokens as usize + 1)?;
+        for layer in 0..cfg.num_hidden_layers {
+            rows_program::ensure_rows_layer(cfg, weights, state, gpu, layer)?;
+        }
+    }
+    lane_inputs::upload(cfg, gpu, pbs, tokens, states)?;
+    let lanes: Vec<_> = states
+        .iter()
+        .enumerate()
+        .map(|(b, state)| rows_program::Lane::new(cfg, pbs, state, b))
+        .collect();
+    let mut window = RowsWindow::new(pbs, 0, rows, tokens, true);
+    window.lanes = &lanes;
+    let embed = rows_program::embed_rows_program(cfg, weights, window)?;
+    rows_program::run_rows(&embed, cfg, gpu, window, Observed::Embed)?;
+    drop(embed);
+    let slots = RowSlots::new(cfg, pbs, rows);
+    for layer in 0..cfg.num_hidden_layers {
+        let program = rows_program::rows_layer_program(
+            cfg, weights, states[0], gpu, layer, window, &slots, None,
+        )?;
+        let observed = Observed::Layer(layer, weights.resolve_layer(layer));
+        rows_program::run_rows(&program, cfg, gpu, window, observed)?;
+    }
+    let logits = final_norm_and_head_all_batched(cfg, weights, states[0], pbs, gpu, rows)?;
+    for state in states {
+        state.n_tokens += 1;
+    }
+    Ok(logits)
+}
+
 /// Assemble the captured per-target-layer hidden states for batch position
 /// `batch_pos` into a contiguous `[n_target_layers * hidden]` tensor — the
 /// `main_hidden` input to [`dspark_forward`]. Target layers appear in

@@ -5,8 +5,8 @@
 //! Declarative DeepSeek-V4 decoder layer over a window of rows: batched
 //! prefill, speculative verify and the MTP layer block.
 //!
-//! A window is `rows` consecutive positions `start_pos..` held in a
-//! [`PrefillBatchScratch`]. Each layer is one step program of
+//! A window holds consecutive positions or one row per independent AR lane
+//! in a [`PrefillBatchScratch`]. Each layer is one step program of
 //! `hipfire_dispatch::pipeline::mla` steps, one `Step` variant per operation:
 //!
 //! ```text
@@ -65,9 +65,44 @@ pub(crate) struct RowsWindow<'a> {
     /// The window's tokens (hash-routed layers read them; empty when no
     /// layer of the program hash-routes).
     pub tokens: &'a [u32],
+    pub lanes: &'a [Lane<'a>],
+}
+
+/// Only cache operations split by request. All projections use the full window.
+pub(crate) struct Lane<'a> {
+    state: &'a DeepseekV4State,
+    kv: GpuTensor,
+    swa: GpuTensor,
+    topk: GpuTensor,
+    position: GpuTensor,
+}
+
+impl<'a> Lane<'a> {
+    pub(crate) fn new(
+        cfg: &DeepseekV4Config,
+        pbs: &PrefillBatchScratch,
+        state: &'a DeepseekV4State,
+        b: usize,
+    ) -> Self {
+        let row = |t: &GpuTensor, width| t.sub_offset(b * width, width);
+        Self {
+            state,
+            kv: row(&pbs.kv_batch, cfg.num_key_value_heads * cfg.head_dim),
+            swa: row(&pbs.swa_staged_batch, cfg.head_dim * cfg.sliding_window),
+            topk: row(&pbs.topk_staged_batch, cfg.head_dim * cfg.index_topk),
+            position: row(&pbs.positions, 1),
+        }
+    }
 }
 
 impl<'a> RowsWindow<'a> {
+    fn position(self, b: usize) -> u32 {
+        self.lanes.get(b).map_or_else(
+            || self.start_pos + b as u32,
+            |lane| lane.state.n_tokens as u32,
+        )
+    }
+
     /// `rows` positions from `start_pos`; `uploaded_counts` reads every
     /// position-dependent count from the window's device arrays (the
     /// capture-safe verify body).
@@ -84,6 +119,7 @@ impl<'a> RowsWindow<'a> {
             rows,
             capture_safe: uploaded_counts,
             tokens,
+            lanes: &[],
         }
     }
 }
@@ -758,24 +794,39 @@ pub(crate) fn push_attention<'a>(
     let (n_heads, head_dim) = (cfg.num_attention_heads, cfg.head_dim);
     let (n_kv, win) = (cfg.num_key_value_heads, cfg.sliding_window);
     let packed = push_attention_input(program, cfg, layer, pbs, gpu, layer_idx, rows, projection)?;
-    let attn = &state._attention[layer_idx];
-    let swa_k = attn.swa_k.as_ref().unwrap();
-    let swa_v = attn.swa_v.as_ref().unwrap();
-    program.push(
-        Stage::SwaStaging,
-        Step::SwaStage(SwaStageOp {
-            swa_k,
-            kv: &pbs.kv_batch,
-            staged: &pbs.swa_staged_batch,
-            positions: &pbs.positions,
-            start_pos,
-            win,
-            head_dim,
-            capture_safe,
-            rows,
-            layer: layer_idx,
-        }),
-    );
+    // A prompt shares one ring. Lane rows each stage and advance their own ring.
+    let rings = || {
+        (0..window.lanes.len().max(1)).map(|b| {
+            let (owner, kv, staged, positions, count) = match window.lanes.get(b) {
+                Some(lane) => (lane.state, &lane.kv, &lane.swa, &lane.position, 1),
+                None => (
+                    state,
+                    &pbs.kv_batch,
+                    &pbs.swa_staged_batch,
+                    &pbs.positions,
+                    rows,
+                ),
+            };
+            (&owner._attention[layer_idx], kv, staged, positions, count)
+        })
+    };
+    for (attn, kv, staged, positions, rows) in rings() {
+        program.push(
+            Stage::SwaStaging,
+            Step::SwaStage(SwaStageOp {
+                swa_k: attn.swa_k.as_ref().unwrap(),
+                kv,
+                staged,
+                positions,
+                start_pos,
+                win,
+                head_dim,
+                capture_safe,
+                rows,
+                layer: layer_idx,
+            }),
+        );
+    }
     let sink = req(&layer.attn_sink, "attn_sink", layer_idx)?;
     if ratio == 0 {
         program.push(
@@ -794,9 +845,10 @@ pub(crate) fn push_attention<'a>(
                     staged: &pbs.swa_staged_batch,
                     n_valid: &pbs.n_valid_swa_arr,
                     start_pos,
-                    per_position: hipfire_config::developer_var("HIPFIRE_DEEPSEEK4_ATTN_PER_POS")
-                        .as_deref()
-                        == Ok("1"),
+                    per_position: window.lanes.is_empty()
+                        && hipfire_config::developer_var("HIPFIRE_DEEPSEEK4_ATTN_PER_POS")
+                            .as_deref()
+                            == Ok("1"),
                 },
             }),
         );
@@ -823,24 +875,26 @@ pub(crate) fn push_attention<'a>(
         q8_multirow,
         projection,
     )?;
-    program.push(
-        Stage::AttentionEnd,
-        Step::SwaRingWrite(SwaRingWriteOp {
-            kv: &pbs.kv_batch,
-            swa_k,
-            swa_v,
-            n_kv,
-            head_dim,
-            win,
-            rows,
-            layer: layer_idx,
-            route: SwaRingWriteRoute::Batched {
-                positions: &pbs.positions,
-                start_pos,
-                capture_safe,
-            },
-        }),
-    );
+    for (attn, kv, _, positions, rows) in rings() {
+        program.push(
+            Stage::AttentionEnd,
+            Step::SwaRingWrite(SwaRingWriteOp {
+                kv,
+                swa_k: attn.swa_k.as_ref().unwrap(),
+                swa_v: attn.swa_v.as_ref().unwrap(),
+                n_kv,
+                head_dim,
+                win,
+                rows,
+                layer: layer_idx,
+                route: SwaRingWriteRoute::Batched {
+                    positions,
+                    start_pos,
+                    capture_safe,
+                },
+            }),
+        );
+    }
     Ok(())
 }
 
@@ -962,10 +1016,10 @@ fn compressed_attention_rows<'a>(
                 let mut op = compressor_op(
                     cfg,
                     weights,
-                    state,
+                    window.lanes.get(b).map_or(state, |lane| lane.state),
                     gpu,
                     layer_idx,
-                    start_pos + b as u32,
+                    window.position(b),
                     is_indexer,
                     Some((kv, score, b)),
                     capture_safe,
@@ -974,7 +1028,7 @@ fn compressed_attention_rows<'a>(
                 .ok_or_else(|| format!("compressor does not run on layer {layer_idx}"))?;
                 // The last row's op stashes the whole window (every row's APE
                 // add has run by then).
-                if b + 1 == rows {
+                if window.lanes.is_empty() && b + 1 == rows {
                     op.stash = state
                         .verify_rollback
                         .compressor_stash(layer_idx, is_indexer, start_pos, rows);
@@ -990,15 +1044,19 @@ fn compressed_attention_rows<'a>(
     let main_cache_t = req(&l_state.main_kv_cache, "main_kv_cache", layer_idx)?;
     let main_cache = compressed_rows(state, main_cache_t, &l_state.main_kv_cache_shards);
     let main_cache_f16 = main_cache_t.dtype == DType::F16;
-    let mut n_active = vec![0i32; rows];
+    let mut n_active = if capture_safe {
+        Vec::new()
+    } else {
+        vec![0i32; rows]
+    };
     // Whether the window gathers compressed rows into the staging buffer.
     let gathers;
-    let (index_step, n_compressed_direct) = if ratio == 4 {
+    let n_compressed_direct = if ratio == 4 {
         let n_per_row: Vec<i32> = (0..rows)
-            .map(|b| ((start_pos as usize + b + 1) / ratio).min(capacity) as i32)
+            .map(|b| ((window.position(b) as usize + 1) / ratio).min(capacity) as i32)
             .collect();
         let n_max = *n_per_row.iter().max().unwrap_or(&0) as usize;
-        if n_max > 0 {
+        if !capture_safe && n_max > 0 {
             for b in 0..rows {
                 n_active[b] = topk.min(n_per_row[b] as usize) as i32;
             }
@@ -1044,6 +1102,25 @@ fn compressed_attention_rows<'a>(
             rope_theta: cfg.compress_rope_theta,
             route: attention::SparseIndexRoute::Batched {
                 cache,
+                lanes: window
+                    .lanes
+                    .iter()
+                    .map(|lane| {
+                        let idx = &lane.state._indexer[layer_idx];
+                        Ok::<_, String>((
+                            compressed_rows(
+                                lane.state,
+                                req(&idx.indexer_kv_cache, "indexer_kv_cache", layer_idx)?,
+                                &idx.indexer_kv_cache_shards,
+                            ),
+                            compressed_rows(
+                                lane.state,
+                                req(&idx.main_kv_cache, "main_kv_cache", layer_idx)?,
+                                &idx.main_kv_cache_shards,
+                            ),
+                        ))
+                    })
+                    .collect::<Result<_, _>>()?,
                 wmma: h_idx == 64 && d_idx == 128 && gpu.arch_caps.has_wmma(),
                 x_f16: &pbs.wmma_x_scratch_f16,
                 n_compressed: if capture_safe {
@@ -1067,21 +1144,46 @@ fn compressed_attention_rows<'a>(
                 gather_head_dim: head_dim,
             },
         };
-        (Step::SparseIndex(op), n_max)
+        program.push(Stage::Other, Step::SparseIndex(op));
+        n_max
+    } else if !window.lanes.is_empty() {
+        gathers = false;
+        for (b, lane) in window.lanes.iter().enumerate() {
+            let idx = &lane.state._indexer[layer_idx];
+            let n = ((window.position(b) as usize + 1) / ratio).min(topk);
+            program.push(
+                Stage::Other,
+                Step::IdentityGather(IdentityGatherOp {
+                    cache: compressed_rows(
+                        lane.state,
+                        req(&idx.main_kv_cache, "main_kv_cache", layer_idx)?,
+                        &idx.main_kv_cache_shards,
+                    ),
+                    staged: &lane.topk,
+                    head_dim,
+                    top_k_max: topk,
+                    rows: 1,
+                    layer: layer_idx,
+                    route: IdentityGatherRoute::Batched { n },
+                }),
+            );
+        }
+        0
     } else {
         let n = ((start_pos as usize + rows) / ratio)
             .min(capacity)
             .min(topk);
         let n_gather = if capture_safe { topk } else { n };
         gathers = n_gather > 0;
-        if n_gather > 0 {
+        if !capture_safe && n_gather > 0 {
             for b in 0..rows {
                 n_active[b] = ((start_pos as usize + b + 1) / ratio)
                     .min(capacity)
                     .min(topk) as i32;
             }
         }
-        (
+        program.push(
+            Stage::Other,
             Step::IdentityGather(IdentityGatherOp {
                 cache: main_cache,
                 staged: &pbs.topk_staged_batch,
@@ -1091,15 +1193,14 @@ fn compressed_attention_rows<'a>(
                 layer: layer_idx,
                 route: IdentityGatherRoute::Batched { n: n_gather },
             }),
-            0,
-        )
+        );
+        0
     };
     if gathers && main_cache_f16 && matches!(main_cache, CompressedCache::Sharded { .. }) {
         return Err(format!(
             "F16 compressor cache does not support block-cyclic batched gather l{layer_idx}"
         ));
     }
-    program.push(Stage::Other, index_step);
 
     let wmma_flag = gpu.arch_caps.has_wmma();
     let wmma = if direct {
