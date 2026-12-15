@@ -112,7 +112,7 @@ impl ArchCaps {
         let is_gfx1010 = arch == "gfx1010";
         let is_gfx1011 = arch == "gfx1011";
         let is_gfx1012 = arch == "gfx1012";
-        let is_gfx1030 = Self::arch_is_gfx1030(arch);
+        let is_gfx1030 = arch == "gfx1030";
         let is_gfx1031 = arch == "gfx1031";
         let is_gfx1032 = arch == "gfx1032";
         let is_gfx1100 = arch == "gfx1100";

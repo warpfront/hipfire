@@ -3,13 +3,12 @@
 
 use std::sync::Arc;
 
-use hipfire_config::{resolve, ConfigLayer, ConfigSource, NamedLayer, ProcessConfig};
 use rdna_compute::prefill_invariant::Qwen4VerifyReference;
 use rdna_compute::tensor_ops::{
     indexed_attention_attention_batch, indexed_attention_select_batch_mirrored,
     IndexedAttentionAttentionBatch, IndexedAttentionSelectBatch, QsaKvFormat,
 };
-use rdna_compute::{DType, FeatureFlags, Gpu, GpuTensor};
+use rdna_compute::{DType, Gpu, GpuTensor};
 
 const CAPACITY: usize = 2051;
 const INDEX_WIDTH: usize = 5 * 128;
@@ -114,7 +113,9 @@ fn run_case(gpu: &mut Gpu, start: usize, rows: usize, ties: bool, parallel: bool
         assert_eq!(download(gpu, &mirror), want[(rows - 1) * CAPACITY * 4..]);
     }
     if rows == 1 {
-        assert!(!indexed_attention_select_batch_mirrored(gpu, &select(&fast_ids), &mirror).unwrap());
+        assert!(
+            !indexed_attention_select_batch_mirrored(gpu, &select(&fast_ids), &mirror).unwrap()
+        );
         assert_eq!(
             gpu.last_launched_kernel(),
             Some("indexed_attention_select_f32_batched_serial")
@@ -203,45 +204,17 @@ fn run_case(gpu: &mut Gpu, start: usize, rows: usize, ties: bool, parallel: bool
 }
 
 #[test]
-fn gfx1030_ar_defaults_and_independent_opt_outs() {
-    let flags = |arch: &str, disabled: Option<&str>| {
-        let mut layer = ConfigLayer::default();
-        if let Some(key) = disabled {
-            layer.set_cli(key, "false").unwrap();
-        }
-        let resolved = resolve([NamedLayer {
-            source: ConfigSource::LegacyEnv {
-                name: "HIPFIRE_GFX1030_QSA_AR_*".into(),
-            },
-            layer,
-        }])
-        .unwrap();
-        let process = ProcessConfig::from_resolved(&resolved).unwrap();
-        let flags = FeatureFlags::from_process_config(arch, &process);
-        (flags.gfx1030_qsa_ar_select, flags.gfx1030_qsa_ar_attend)
-    };
-    assert_eq!(flags("gfx1030", None), (true, true));
-    assert_eq!(flags("gfx1031", None), (false, false));
-    assert_eq!(flags("gfx1100", None), (false, false));
-    assert_eq!(
-        flags("gfx1030", Some("kernel.gfx1030_qsa_ar_select")),
-        (false, true)
-    );
-    assert_eq!(
-        flags("gfx1030", Some("kernel.gfx1030_qsa_ar_attend")),
-        (true, false)
-    );
-}
-
-#[test]
 #[ignore = "requires a gfx1030 GPU; run without other QSA diagnostic overrides"]
 fn portable_qsa_ar_matches_serial_bytes() {
     let mut gpu = Gpu::init().unwrap();
     assert_eq!(gpu.arch_caps.arch(), "gfx1030");
     run_case(&mut gpu, 126, 1, false, false);
-    run_case(&mut gpu, 738, 1, false, true);
-    run_case(&mut gpu, 1872, 1, false, true);
+    run_case(&mut gpu, 127, 1, false, true);
+    run_case(&mut gpu, 2047, 1, false, true);
+    run_case(&mut gpu, 2048, 1, false, true);
     run_case(&mut gpu, 2056, 1, true, true);
+    run_case(&mut gpu, 4095, 1, false, true);
+    run_case(&mut gpu, 4096, 1, false, false);
     let prior = gpu.set_qwen4_verify_reference(Some(Qwen4VerifyReference::Recorded));
     run_case(&mut gpu, 738, 1, false, false);
     gpu.set_qwen4_verify_reference(prior);
@@ -252,11 +225,13 @@ fn portable_qsa_ar_matches_serial_bytes() {
 fn portable_qsa_prefill_matches_serial_bytes() {
     let mut gpu = Gpu::init().unwrap();
     assert_eq!(gpu.arch_caps.arch(), "gfx1030");
+    run_case(&mut gpu, 0, 31, false, false);
     run_case(&mut gpu, 0, 32, false, true);
     run_case(&mut gpu, 37, 39, false, true);
     run_case(&mut gpu, 2037, 33, false, true);
     run_case(&mut gpu, 2051, 32, true, true);
     run_case(&mut gpu, 4059, 37, false, true);
+    run_case(&mut gpu, 4060, 37, false, false);
     let prior = gpu.set_qwen4_verify_reference(Some(Qwen4VerifyReference::Eager));
     run_case(&mut gpu, 0, 32, false, false);
     gpu.set_qwen4_verify_reference(prior);

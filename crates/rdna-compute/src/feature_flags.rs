@@ -5165,6 +5165,57 @@ mod tests {
     }
 
     #[test]
+    fn gfx1030_qwen4_defaults_and_independent_opt_outs() {
+        let flags = |arch: &str, disabled: Option<&str>| {
+            let mut layer = ConfigLayer::default();
+            if let Some(key) = disabled {
+                layer.set_cli(key, "false").unwrap();
+            }
+            let resolved = resolve([NamedLayer {
+                source: ConfigSource::GlobalUser {
+                    path: "config.toml".into(),
+                },
+                layer,
+            }])
+            .unwrap();
+            let process = ProcessConfig::from_resolved(&resolved).unwrap();
+            let flags = FeatureFlags::from_process_config(arch, &process);
+            [
+                flags.gfx1030_qsa_ar_select,
+                flags.gfx1030_qsa_ar_attend,
+                flags.gfx1030_qsa_prefill_select,
+                flags.gfx1030_qsa_prefill_attend,
+                flags.gfx1030_q8_prefill_lds,
+            ]
+        };
+        assert_eq!(flags("gfx1030", None), [true, true, false, false, false]);
+        assert_eq!(
+            flags("gfx1030", Some("kernel.gfx1030_qsa_ar_select")),
+            [false, true, false, false, false]
+        );
+        assert_eq!(
+            flags("gfx1030", Some("kernel.gfx1030_qsa_ar_attend")),
+            [true, false, false, false, false]
+        );
+        for arch in ["gfx1031", "gfx1100", "gfx1201", "gfx942"] {
+            assert_eq!(flags(arch, None), [false; 5], "{arch}");
+        }
+        let off = FeatureFlags::from_lookup("gfx1030", |name| match name {
+            "HIPFIRE_GFX1030_QSA_AR_SELECT"
+            | "HIPFIRE_GFX1030_QSA_AR_ATTEND"
+            | "HIPFIRE_GFX1030_QSA_PREFILL_SELECT"
+            | "HIPFIRE_GFX1030_QSA_PREFILL_ATTEND"
+            | "HIPFIRE_GFX1030_Q8_PREFILL_LDS" => Ok("0".into()),
+            _ => Err(()),
+        });
+        assert!(!off.gfx1030_qsa_ar_select);
+        assert!(!off.gfx1030_qsa_ar_attend);
+        assert!(!off.gfx1030_qsa_prefill_select);
+        assert!(!off.gfx1030_qsa_prefill_attend);
+        assert!(!off.gfx1030_q8_prefill_lds);
+    }
+
+    #[test]
     fn gfx1030_qsa_prefill_flags_are_independent_opt_ins() {
         let flags = |arch: &str, select: Option<&str>, attend: Option<&str>| {
             let config = FeatureFlags::from_lookup(arch, |name| {

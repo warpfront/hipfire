@@ -7734,8 +7734,8 @@ fn indexed_attention_select_fused(
     let lds_bytes = shape_blocks
         .checked_mul(std::mem::size_of::<f32>())
         .ok_or_else(|| HipError::new(0, "QSA batch select shape overflow"))?;
-    let gfx1030_ar = gpu.flags.gfx1030_qsa_ar_select
-        && gfx1030_qsa_ar_admits(gpu, p.rows, p.position_start);
+    let gfx1030_ar =
+        gpu.flags.gfx1030_qsa_ar_select && gfx1030_qsa_ar_admits(gpu, p.rows, p.position_start);
     let gfx1030_select = p.pooled.dtype == DType::F32
         && p.index_heads == 4
         && p.index_dim == 128
@@ -11779,19 +11779,25 @@ fn qsa_decode_reference_eager(gpu: &Gpu) -> bool {
         )
 }
 
+fn gfx1030_qsa_ar_extent_admits(rows: usize, start: usize) -> bool {
+    rows == 1 && (127..4096).contains(&start)
+}
+
 fn gfx1030_qsa_ar_admits(gpu: &Gpu, rows: usize, start: usize) -> bool {
     gpu.qwen4_singleton_ar
         && gpu.arch_caps.is_gfx1030()
-        && rows == 1
-        && (127..4096).contains(&start)
+        && gfx1030_qsa_ar_extent_admits(rows, start)
         && qsa_decode_reference_eager(gpu)
+}
+
+fn gfx1030_qsa_prefill_extent_admits(rows: usize, start: usize) -> bool {
+    rows >= 32 && start.checked_add(rows).is_some_and(|end| end <= 4096)
 }
 
 /// Qualification envelope for the two portable prefill kernels only.
 fn gfx1030_qsa_prefill_admits(gpu: &Gpu, rows: usize, start: usize) -> bool {
     gpu.arch_caps.is_gfx1030()
-        && rows >= 32
-        && start.checked_add(rows).is_some_and(|end| end <= 4096)
+        && gfx1030_qsa_prefill_extent_admits(rows, start)
         && gpu.qwen4_verify_reference().is_none()
         && qsa_decode_splitk_eager(gpu)
 }
@@ -13940,6 +13946,26 @@ pub fn argmax_f32_host_stream_ordered(gpu: &mut Gpu, logits: &GpuTensor) -> HipR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gfx1030_qsa_extent_boundaries() {
+        for (visible, expected) in [
+            (127, false),
+            (128, true),
+            (2048, true),
+            (2049, true),
+            (4096, true),
+            (4097, false),
+        ] {
+            assert_eq!(gfx1030_qsa_ar_extent_admits(1, visible - 1), expected);
+        }
+        assert!(!gfx1030_qsa_ar_extent_admits(2, 127));
+        assert!(!gfx1030_qsa_prefill_extent_admits(31, 0));
+        assert!(gfx1030_qsa_prefill_extent_admits(32, 0));
+        assert!(gfx1030_qsa_prefill_extent_admits(32, 4064));
+        assert!(!gfx1030_qsa_prefill_extent_admits(32, 4065));
+        assert!(!gfx1030_qsa_prefill_extent_admits(32, usize::MAX));
+    }
 
     #[test]
     fn qsa_bf16_split_arch_predicate_is_gfx1201_or_gfx1100() {
