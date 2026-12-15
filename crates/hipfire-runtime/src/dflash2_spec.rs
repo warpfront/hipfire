@@ -32,6 +32,7 @@
 //! to the draft rows on the device ([`SpecTarget::lm_head_logits_device`]).
 //! Chain only: there is no tree arm (the selector is the proposal).
 
+use crate::copy_lane::CopyLane;
 use crate::dflash::{
     draft_forward_based, propose_candidates_device_penalized, propose_candidates_selector_traced,
     DflashCandidateProposal, DflashConfig, DflashScratch, SelectorLogits, SelectorPenalty,
@@ -43,6 +44,10 @@ use crate::sampler::{apply_logit_policy_cpu, SamplerConfig};
 use crate::spec::{
     accept_greedy_prefix, terminal_prefix_replay, PrefillOutcome, RowPick, SpecAdvance,
     SpecGrammar, SpecRequestConfig, SpecScratch, SpecStep, SpecTarget, Speculator,
+};
+use crate::spec_lookup::{
+    choose_lookup, LookupAcceptance, LookupAction, LookupBudget, LookupController, LookupCosts,
+    LookupKind, LookupPolicy, WindowOutcome, LOOKUP_MAX_ROWS,
 };
 use crate::spec_sampling::{
     accept_sampled_prefix, PenaltyHistory, SampleSpec, SparseDist, SpecRng,
@@ -283,6 +288,195 @@ pub struct Dflash2Speculator {
     /// The host sampler stream of one-token picks: AR's xorshift32 state, so a
     /// pick draws exactly what `sampler::sample_cpu` draws from that state.
     ar_state: u32,
+    /// The request-local verbatim-copy lookup ([`DflashLookup`]); `None` = not
+    /// armed (`speculation.dflash_lookup`): every window is the neural draft.
+    lookup: Option<DflashLookup>,
+}
+
+/// The request-local verbatim-copy window source of the chain: a
+/// [`CopyLane`] (the `MtpCopyContext` the Qwen4 MTP copy lane and the DSpark
+/// route share, indexed from this request's own prompt and emitted tokens
+/// only) gated by the shared [`LookupController`] tables. A window with a
+/// copy proposal that the request's own measured acceptance says beats the
+/// neural window verifies `[seed, candidates..]` in its place: the draft
+/// forward and the selector do not run, greedy keeps
+/// [`accept_greedy_prefix`] and a sampled request verifies the candidates
+/// under the point mass δ(candidate) (`q = 1` on it), the rule the native
+/// Qwen4 MTP n-gram takeover uses, so the emitted stream keeps AR's law.
+struct DflashLookup {
+    lane: CopyLane,
+    /// Per-depth acceptance of the neural windows and of the copy source.
+    ctl: LookupController,
+    /// Length of the `emitted` stream the lane has indexed. The loop's stream
+    /// only grows; one that shrinks stops proposing for the rest of the request.
+    synced: usize,
+    stalled: bool,
+}
+
+/// The copy decision's policy. A copy window and a neural window of the same
+/// rows cost the same on the R9700 (file edit: 15.7 ms per all-copy window
+/// against 15.3 ms per neural window), so the windows are priced equal
+/// ([`COPY_WINDOW_PRICE`]) and the choice is the expected tokens per window:
+/// a copy window is taken once the request's copy source has been observed
+/// to accept its first candidate (`min_first_accept` over `min_evidence`
+/// decayed windows, shadows of the neural windows included) and its
+/// expected tokens beat the neural window's by `margin`.
+const LOOKUP_POLICY: LookupPolicy = LookupPolicy {
+    margin: 1.1,
+    min_first_accept: 0.8,
+    min_evidence: 3.0,
+    n_min: 1,
+    decay: 0.875,
+};
+
+/// Every window row count is priced the same (see [`LOOKUP_POLICY`]).
+const COPY_WINDOW_PRICE: [Option<f64>; LOOKUP_MAX_ROWS + 1] = [Some(1.0); LOOKUP_MAX_ROWS + 1];
+
+impl DflashLookup {
+    fn new(lane: CopyLane) -> Self {
+        Self {
+            lane,
+            ctl: LookupController::new(LOOKUP_POLICY, false),
+            synced: 0,
+            stalled: false,
+        }
+    }
+
+    /// Request boundary: a fresh index over the request's full canonical
+    /// prompt and fresh acceptance tables, never the previous request's.
+    fn begin(&mut self, prompt: &[u32]) {
+        self.lane.begin_request(prompt);
+        self.ctl.begin_request();
+        self.synced = 0;
+        self.stalled = false;
+    }
+
+    /// The copy proposal for the window of `b` rows that follows `emitted`
+    /// (at most `b - 1` candidates), or `None`. A window whose `emitted` does
+    /// not end with its seed (a grammar-rejected token) has no proposal and no
+    /// bookkeeping.
+    fn proposal(&mut self, seed: u32, emitted: &[u32], b: usize) -> Option<Vec<u32>> {
+        if self.stalled || emitted.last() != Some(&seed) {
+            return None;
+        }
+        if emitted.len() < self.synced {
+            self.stalled = true;
+            return None;
+        }
+        self.synced = emitted.len();
+        self.lane.propose(emitted, b - 1).map(<[u32]>::to_vec)
+    }
+
+    /// Candidates a copy window takes out of `offered` for a `b`-row window,
+    /// or `None` (the neural window).
+    fn plan(
+        &self,
+        offered: usize,
+        b: usize,
+        max_emit: usize,
+        position: usize,
+        ctx_capacity: usize,
+    ) -> Option<usize> {
+        let budget = LookupBudget {
+            native_candidates: b - 1,
+            model_drafts: 0,
+            lookup_available: offered,
+            max_rows: b,
+            remaining_emit: max_emit,
+            context_rows_left: ctx_capacity.saturating_sub(position).saturating_sub(1),
+        };
+        let costs = LookupCosts {
+            native_us: Some(1.0),
+            copy_us: &COPY_WINDOW_PRICE,
+            tail_us: &COPY_WINDOW_PRICE,
+        };
+        let acceptance = LookupAcceptance {
+            model: self.ctl.model(),
+            lookup: self.ctl.lookup(),
+        };
+        match choose_lookup(budget, &costs, &acceptance, self.ctl.policy()) {
+            LookupAction::Copy { take } => Some(take),
+            _ => None,
+        }
+    }
+
+    /// Learn from a finished copy window of `take` candidates.
+    fn observe_copy(&mut self, take: usize, accepted: usize, position: usize) {
+        self.lane.observe(take, accepted);
+        self.ctl.observe(&WindowOutcome {
+            kind: LookupKind::Copy,
+            rows: 1 + take,
+            model_drafts: 0,
+            lookup_len: take,
+            accepted,
+            shadow: None,
+            ctx: position,
+            wall_us: 1.0,
+        });
+    }
+
+    /// Learn from a finished neural window of `rows` rows whose committed
+    /// tokens were `emit`; `proposal` is the copy proposal it passed over:
+    /// the part of it that matches `emit` is the copy source's shadow
+    /// observation.
+    fn observe_neural(
+        &mut self,
+        rows: usize,
+        accepted: usize,
+        emit: &[u32],
+        proposal: Option<&[u32]>,
+        position: usize,
+    ) {
+        let shadow = proposal.filter(|p| !p.is_empty()).map(|p| {
+            let matched = p.iter().zip(emit).take_while(|(a, b)| a == b).count();
+            (matched, p.len())
+        });
+        self.ctl.observe(&WindowOutcome {
+            kind: LookupKind::Native,
+            rows,
+            model_drafts: rows.saturating_sub(1),
+            lookup_len: 0,
+            accepted,
+            shadow,
+            ctx: position,
+            wall_us: 1.0,
+        });
+    }
+}
+
+/// The draft laws of a copy window: the point mass on each candidate.
+fn point_mass_q(drafts: &[u32]) -> Vec<SparseDist> {
+    drafts
+        .iter()
+        .map(|&token| {
+            let mut q = SparseDist::default();
+            q.set_point_mass(token);
+            q
+        })
+        .collect()
+}
+
+impl Dflash2Speculator {
+    /// One window of `take` copy candidates: the shared verify with the
+    /// point-mass draft law, then what the lane and the controller learn.
+    fn lookup_window(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        candidates: &[u32],
+        max_emit: usize,
+    ) -> Result<SpecStep, String> {
+        let mut block = Vec::with_capacity(candidates.len() + 1);
+        block.push(seed);
+        block.extend_from_slice(candidates);
+        let step = self.verify_window(gpu, target, position, &block, None, max_emit)?;
+        if let Some(lookup) = self.lookup.as_mut() {
+            lookup.observe_copy(step.proposed, step.accepted, position);
+        }
+        Ok(step)
+    }
 }
 
 impl Dflash2Speculator {
@@ -555,6 +749,9 @@ impl Speculator for Dflash2Speculator {
             } else {
                 prompt_tokens
             });
+        if let Some(lookup) = self.lookup.as_mut() {
+            lookup.begin(prompt_tokens);
+        }
         // A cold prefill resets the target and a hit restores or continues
         // it: either way no verify ticket is outstanding.
         if let Some(vs) = self.verify_scratch.as_mut() {
@@ -674,6 +871,17 @@ impl Speculator for Dflash2Speculator {
         }
         // Block of b rows: b-1 drafts + bonus never exceed the budget.
         let b = self.block_size.min(max_emit).max(2);
+        let copy_offer = match self.lookup.as_mut() {
+            Some(lookup) => lookup.proposal(seed, emitted, b),
+            None => None,
+        };
+        if let (Some(lookup), Some(offer)) = (self.lookup.as_ref(), copy_offer.as_deref()) {
+            if let Some(take) = lookup.plan(offer.len(), b, max_emit, position, self.ctx_capacity) {
+                let result =
+                    self.lookup_window(gpu, target, position, seed, &offer[..take], max_emit);
+                return self.settle(gpu, target, result);
+            }
+        }
         let h = self.config.hidden;
         let drafts_n = b - 1;
         let traced = tracing_windows();
@@ -756,8 +964,18 @@ impl Speculator for Dflash2Speculator {
         let mut block = Vec::with_capacity(drafts.len() + 1);
         block.push(seed);
         block.extend_from_slice(drafts);
-        let result = self.verify_window(gpu, target, position, &block, &proposal, max_emit);
-        self.settle(gpu, target, result)
+        let result = self.verify_window(gpu, target, position, &block, Some(&proposal), max_emit);
+        let step = self.settle(gpu, target, result)?;
+        if let Some(lookup) = self.lookup.as_mut() {
+            lookup.observe_neural(
+                block.len(),
+                step.accepted,
+                &step.emit,
+                copy_offer.as_deref(),
+                position,
+            );
+        }
+        Ok(step)
     }
 
     fn on_forced_advance(
@@ -828,8 +1046,30 @@ impl Speculator for Dflash2Speculator {
         self.retire
     }
 
+    fn request_stats(&self) -> crate::spec::MtpRequestStats {
+        let Some(lookup) = self.lookup.as_ref() else {
+            return crate::spec::MtpRequestStats::default();
+        };
+        let c = lookup.lane.stats();
+        crate::spec::MtpRequestStats {
+            mtp_ngram: true,
+            ngram_mod_windows: c.windows,
+            ngram_mod_drafts: c.drafts,
+            ngram_mod_accepted: c.accepted,
+            ngram_mod_accept_rate: if c.drafts > 0 {
+                (c.accepted as f64 / c.drafts as f64 * 1000.0).round() / 1000.0
+            } else {
+                0.0
+            },
+            ..Default::default()
+        }
+    }
+
     fn reset(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
         self.clear_host();
+        if let Some(lookup) = self.lookup.as_mut() {
+            lookup.lane.end_request();
+        }
         // The target was reset with the drafter: drop a stale verify ticket.
         if let Some(vs) = self.verify_scratch.as_mut() {
             vs.clear();
@@ -960,7 +1200,7 @@ impl Dflash2Speculator {
         target: &mut dyn SpecTarget,
         position: usize,
         block: &[u32],
-        proposal: &crate::dflash::DflashCandidateProposal,
+        proposal: Option<&crate::dflash::DflashCandidateProposal>,
         max_emit: usize,
     ) -> Result<SpecStep, String> {
         let drafts = &block[1..];
@@ -1022,7 +1262,7 @@ impl Dflash2Speculator {
     /// (`(drafts + 1) × vocab`): the selector's sparse `q` per draft row.
     fn accept_sampled(
         &mut self,
-        proposal: &crate::dflash::DflashCandidateProposal,
+        proposal: Option<&crate::dflash::DflashCandidateProposal>,
         drafts: &[u32],
         logits: &[f32],
     ) -> Result<crate::spec::GreedyAccept, String> {
@@ -1034,7 +1274,12 @@ impl Dflash2Speculator {
                 drafts.len() + 1
             ));
         }
-        let q = selector_q(proposal, drafts.len())?;
+        let q = match proposal {
+            Some(proposal) => selector_q(proposal, drafts.len())?,
+            // A copied candidate is drawn from no distribution: its proposal
+            // law is the point mass on it.
+            None => point_mass_q(drafts),
+        };
         let spec = self.sample_spec();
         let mut scratch = Vec::new();
         accept_sampled_prefix(
@@ -1521,6 +1766,22 @@ pub fn build_dflash2_speculator(
     ctx_capacity: usize,
     block: usize,
 ) -> Result<Box<dyn Speculator>, String> {
+    build_dflash2_speculator_with_lookup(gpu, draft_hfq_path, target, ctx_capacity, block, None)
+}
+
+/// [`build_dflash2_speculator`] with the verbatim-copy lookup armed
+/// (`speculation.dflash_lookup`): `lookup` is the request-local copy lane
+/// ([`CopyLane::new_wide`], at most `block - 1` candidates per window) every
+/// request this speculator serves takes copy windows from; `None` is the
+/// neural-only chain.
+pub fn build_dflash2_speculator_with_lookup(
+    gpu: &mut Gpu,
+    draft_hfq_path: &str,
+    target: &mut dyn SpecTarget,
+    ctx_capacity: usize,
+    block: usize,
+    lookup: Option<CopyLane>,
+) -> Result<Box<dyn Speculator>, String> {
     let draft_hfq = HfqFile::open(Path::new(draft_hfq_path)).map_err(|e| format!("{e}"))?;
     let config = DflashConfig::from_hfq(&draft_hfq)
         .ok_or_else(|| "DFlash2 draft: missing or malformed `dflash` metadata".to_string())?;
@@ -1599,6 +1860,7 @@ pub fn build_dflash2_speculator(
         retire,
         logits_buf: Vec::new(),
         ar_state: 1,
+        lookup: lookup.map(DflashLookup::new),
     }))
 }
 
@@ -1722,6 +1984,158 @@ mod tests {
             (rate - 0.5).abs() < 0.004,
             "acceptance {rate} vs Σ min(p, q) = 0.5"
         );
+    }
+
+    /// A copy window's candidates are drawn from no distribution; verified
+    /// under the point mass δ(candidate) the committed pair keeps the
+    /// target's law (`P(t1 = a) = 0.5`, `P(c | a) = 0.3`), whatever the
+    /// candidates are.
+    #[test]
+    fn copy_window_point_mass_keeps_the_target_law() {
+        let (a, b, c, d) = (1u32, 2u32, 3u32, 4u32);
+        let dist = |e: &[(u32, f32)]| {
+            let mut s = SparseDist::default();
+            s.set_entries(e.iter().copied());
+            s
+        };
+        let p1 = [(a, 0.5f32), (b, 0.5)];
+        let p2 = |x: u32| {
+            if x == a {
+                [(c, 0.3f32), (d, 0.7)]
+            } else {
+                [(c, 0.5), (d, 0.5)]
+            }
+        };
+        let drafts = [a, c];
+        let q = point_mass_q(&drafts);
+        assert_eq!(q.len(), 2);
+        let mut rng = SpecRng::new(23);
+        let mut target = SparseDist::default();
+        let n = 400_000u64;
+        let (mut first_a, mut ac, mut ad) = (0u64, 0u64, 0u64);
+        for _ in 0..n {
+            let verdict =
+                accept_sampled_prefix(&drafts, &q, None, &mut rng, &mut target, |row, out| {
+                    match row {
+                        0 => out.set_entries(p1),
+                        _ => out.set_entries(p2(drafts[0])),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let t1 = verdict.committed[0];
+            let t2 = match verdict.committed.get(1) {
+                Some(&t) => t,
+                None => dist(&p2(t1)).sample(rng.next_f32()),
+            };
+            if t1 == a {
+                first_a += 1;
+                if t2 == c {
+                    ac += 1;
+                } else if t2 == d {
+                    ad += 1;
+                }
+            }
+        }
+        let p_a = first_a as f64 / n as f64;
+        let p_c_given_a = ac as f64 / (ac + ad) as f64;
+        assert!((p_a - 0.5).abs() < 0.005, "P(t1 = a) = {p_a}, target 0.5");
+        assert!(
+            (p_c_given_a - 0.3).abs() < 0.006,
+            "P(c | a) = {p_c_given_a}, target 0.3"
+        );
+    }
+
+    fn lookup_prompt() -> Vec<u32> {
+        let span: Vec<u32> = (100..140).collect();
+        let mut p: Vec<u32> = (1000..1010).collect();
+        p.extend(&span);
+        p.extend(2000..2010);
+        p.extend(&span[..8]);
+        p
+    }
+
+    #[test]
+    fn lookup_windows_follow_the_emitted_stream_of_this_request_only() {
+        let lane = CopyLane::new_wide((5, 1, 63), 16).unwrap();
+        let mut lookup = DflashLookup::new(lane);
+        // Before a request begins nothing proposes.
+        assert_eq!(lookup.proposal(108, &[108], 16), None);
+        lookup.begin(&lookup_prompt());
+        // The prompt ends 8 tokens into a 40-token span; the seed 108 extends
+        // the matched key, so the copy is the span's next tokens, capped by
+        // the window (`b - 1` candidates).
+        assert_eq!(
+            lookup.proposal(108, &[108], 16),
+            Some((109..124).collect::<Vec<u32>>())
+        );
+        assert_eq!(lookup.proposal(108, &[108], 4), Some(vec![109, 110, 111]));
+        // A stream that does not end with the seed runs neural, untouched.
+        assert_eq!(lookup.proposal(999, &[108], 16), None);
+        assert_eq!(
+            lookup.proposal(108, &[108], 3),
+            Some(vec![109, 110]),
+            "a skipped window leaves no trace"
+        );
+        // A stream that shrinks stops proposing until the next request.
+        assert!(lookup.proposal(110, &[108, 109, 110], 16).is_some());
+        assert_eq!(lookup.proposal(108, &[108], 16), None);
+        assert_eq!(lookup.proposal(110, &[108, 109, 110], 16), None);
+        lookup.begin(&lookup_prompt());
+        assert!(lookup.proposal(108, &[108], 16).is_some());
+        // A second request's prompt shares no history with the first.
+        let other: Vec<u32> = [7000u32, 7001, 7002].into_iter().chain(100..105).collect();
+        lookup.begin(&other);
+        assert_eq!(lookup.proposal(105, &[105], 16), None);
+    }
+
+    /// The copy decision follows the request's own measured acceptance: no
+    /// copy window before the source is observed to match, one once neural
+    /// windows passed over proposals that kept matching, none after copy
+    /// windows that accept nothing, and a new request starts cold again.
+    #[test]
+    fn the_copy_window_is_taken_only_on_the_requests_own_evidence() {
+        let mut lookup = DflashLookup::new(CopyLane::new_wide((5, 1, 63), 8).unwrap());
+        let (b, max_emit, ctx) = (8usize, 512usize, 1 << 16);
+        let offer: Vec<u32> = (109..116).collect();
+        lookup.begin(&lookup_prompt());
+        let plan = |l: &DflashLookup| l.plan(offer.len(), b, max_emit, 4000, ctx);
+        // Cold: the prior alone is never evidence.
+        assert_eq!(plan(&lookup), None);
+        // Neural windows (2 accepted of 7) passed over a proposal that matched
+        // the whole committed run: the copy source is the better one.
+        let committed: Vec<u32> = offer[..3].to_vec();
+        lookup.observe_neural(b, 2, &committed, Some(&offer), 4000);
+        assert_eq!(plan(&lookup), None, "one window is not enough evidence");
+        lookup.observe_neural(b, 2, &committed, Some(&offer), 4000);
+        assert_eq!(plan(&lookup), Some(7));
+        // A one-candidate proposal cannot beat a full neural window; none
+        // offered, none taken.
+        assert_eq!(lookup.plan(1, b, max_emit, 4000, ctx), None);
+        assert_eq!(lookup.plan(0, b, max_emit, 4000, ctx), None);
+        // The window never exceeds the remaining output budget (accepted +
+        // bonus) or the context.
+        assert!(lookup.plan(3, 4, 4, 4000, ctx).is_none_or(|take| take <= 3));
+        assert_eq!(lookup.plan(7, b, 1, 4000, ctx), None);
+        assert!(lookup
+            .plan(7, b, max_emit, 4000, 4000 + 3)
+            .is_none_or(|take| take <= 2));
+        // Copy windows that accept nothing close the gate.
+        for _ in 0..3 {
+            lookup.observe_copy(7, 0, 4000);
+        }
+        assert_eq!(plan(&lookup), None);
+        // A neural window that kept accepting more than the proposal matched
+        // keeps it closed: the copy source mismatches at its first candidate.
+        let committed: Vec<u32> = vec![500, 501, 502, 503];
+        for _ in 0..4 {
+            lookup.observe_neural(b, 6, &committed, Some(&offer), 4000);
+        }
+        assert_eq!(plan(&lookup), None);
+        // A new request starts from the prior again.
+        lookup.begin(&lookup_prompt());
+        assert_eq!(plan(&lookup), None);
+        assert_eq!(lookup.lane.stats().windows, 0);
     }
 
     #[test]

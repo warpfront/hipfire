@@ -1843,7 +1843,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         false,
         Some("HIPFIRE_DFLASH_LOOKUP"),
-        "Request-local verbatim-copy lookup composed into the dense Qwen3.5-class DFlash2 singleton verify window: a Copy window (lookup candidates replace the learned candidates) or a Tail window (first K learned candidates plus a lookup tail, at most 16 verify rows), taken only when measured acceptance per measured window price pays; a request with no lookup proposal runs the incumbent window unchanged. auto (default) and on/1 arm it on a singleton DFlash2 selector chain (no retained-PM4 verify, no CACTUS); off/0 disables it."
+        "Request-local verbatim-copy lookup composed into DFlash2 verify windows. Dense Qwen3.5-class singleton chain: a Copy window (lookup candidates replace the learned candidates) or a Tail window (first K learned candidates plus a lookup tail, at most 16 verify rows), taken only when measured acceptance per measured window price pays; a request with no lookup proposal runs the incumbent window unchanged; auto (default) and on/1 arm it on a singleton DFlash2 selector chain (no retained-PM4 verify, no CACTUS), off/0 disables it. Generic Qwen4 DFlash2 chain (`--spec dflash`): a window whose request-local copy matcher (prompt plus emitted tokens only) proposes verifies those candidates, at most the block width minus one, in place of the neural draft (greedy through the exact accept-prefix rule, sampled with a point-mass draft law); a window with no proposal is the neural window. There auto arms it on gfx1201 only (the GPU whose paired screen cleared the landing rule); on/1 arms it on every GPU, off/0 disables it."
     ),
     field!(
         "speculation.dflash",
@@ -9343,6 +9343,21 @@ pub fn dflash_lookup_enabled() -> bool {
 fn dflash_lookup_enabled_value(value: Option<&str>) -> bool {
     !matches!(value, Some("0" | "off"))
 }
+/// The explicit `speculation.dflash_lookup` / `HIPFIRE_DFLASH_LOOKUP` choice
+/// for a DFlash2 route whose `auto` is decided per GPU by its consumer: `on`/`1`
+/// → `Some(true)`, `off`/`0` → `Some(false)`, `auto` or unset → `None` (the
+/// consumer's own arch rule; the generic Qwen4 chain resolves it through
+/// `arch_caps`, the dense Qwen3.5-class route keeps [`dflash_lookup_enabled`]).
+pub fn dflash_lookup_policy() -> Option<bool> {
+    dflash_lookup_policy_value(process_value("HIPFIRE_DFLASH_LOOKUP").as_deref())
+}
+fn dflash_lookup_policy_value(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("1" | "on") => Some(true),
+        Some("0" | "off") => Some(false),
+        _ => None,
+    }
+}
 fn ngram_mod_triple_with_defaults(defaults: (usize, usize, usize)) -> (usize, usize, usize) {
     ngram_mod_triple_resolve(defaults, |name| developer_var(name).ok())
 }
@@ -13249,6 +13264,20 @@ mod tests {
         }
         // The live (unset) snapshot resolves to the auto default: on.
         assert!(dflash_lookup_enabled());
+        // The explicit policy: only on/1 and off/0 decide; auto and unset defer
+        // to the consumer's per-GPU rule.
+        for (raw, expect) in [
+            (Some("on"), Some(true)),
+            (Some("1"), Some(true)),
+            (Some("off"), Some(false)),
+            (Some("0"), Some(false)),
+            (Some("auto"), None),
+            (Some(""), None),
+            (None, None),
+        ] {
+            assert_eq!(dflash_lookup_policy_value(raw), expect, "{raw:?}");
+        }
+        assert_eq!(dflash_lookup_policy(), None);
     }
 
     #[test]

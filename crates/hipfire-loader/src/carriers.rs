@@ -1404,14 +1404,56 @@ fn qwen4_dflash2_speculator(
             config.hidden, config.vocab_size, bundle.config.hidden_size, bundle.config.vocab_size
         ));
     }
-    let speculator =
-        hipfire_runtime::dflash2_spec::build_dflash2_speculator(gpu, draft, bundle, max_seq, block)
-            .map_err(|error| format!("qwen4: DFlash2 speculator: {error}"))?;
+    let lookup = qwen4_dflash2_lookup_lane(&gpu.arch_caps, block);
+    let speculator = hipfire_runtime::dflash2_spec::build_dflash2_speculator_with_lookup(
+        gpu, draft, bundle, max_seq, block, lookup,
+    )
+    .map_err(|error| format!("qwen4: DFlash2 speculator: {error}"))?;
     eprintln!(
         "  qwen4 DFlash2 speculator: {draft} (block {block}, target layers {:?}, verify rows {verify_rows})",
         config.target_layer_ids
     );
     Ok(speculator)
+}
+
+/// `speculation.dflash_lookup = auto` on the generic Qwen4 DFlash2 chain:
+/// armed only on the GPUs whose paired screen against the neural-only window
+/// cleared the landing rule (`qwen4/DF2-PROMPT-LOOKUP.md`: gfx1201, the R9700).
+/// `on`/`off` decide every GPU.
+fn qwen4_dflash2_lookup_auto(caps: &rdna_compute::arch_caps::ArchCaps) -> bool {
+    caps.is_gfx1201()
+}
+
+/// The request-local verbatim-copy lane of the generic Qwen4 DFlash2 chain
+/// (`speculation.dflash_lookup`), or `None` when the key resolves off; logs
+/// the outcome. A window takes at most `block - 1` copy candidates.
+fn qwen4_dflash2_lookup_lane(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    block: usize,
+) -> Option<hipfire_runtime::copy_lane::CopyLane> {
+    let on =
+        hipfire_config::dflash_lookup_policy().unwrap_or_else(|| qwen4_dflash2_lookup_auto(caps));
+    if !on {
+        eprintln!("  qwen4 DFlash2 lookup: off");
+        return None;
+    }
+    let rows = block.min(hipfire_runtime::spec_lookup::LOOKUP_MAX_ROWS);
+    match hipfire_runtime::copy_lane::CopyLane::new_wide(
+        hipfire_config::ngram_mod_copy_triple(),
+        rows,
+    ) {
+        Ok(lane) => {
+            eprintln!(
+                "  qwen4 DFlash2 lookup: on (copy windows, take_cap={})",
+                rows - 1
+            );
+            Some(lane)
+        }
+        Err(error) => {
+            eprintln!("  qwen4 DFlash2 lookup: unavailable ({error})");
+            None
+        }
+    }
 }
 
 /// The generic speculator around the native Qwen4 MTP head, with the load log

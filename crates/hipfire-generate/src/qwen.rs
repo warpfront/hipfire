@@ -4263,6 +4263,12 @@ pub fn generate_dflash(
                         m.speculator.as_ref().map(|s| s.request_stats()),
                     );
                 }
+                if spec_name == "dflash2" {
+                    dflash_lookup_done_fields(
+                        &mut pending_done,
+                        m.speculator.as_ref().map(|s| s.request_stats()),
+                    );
+                }
                 // Stage canonical calls before handshake so pure-tool HTTP
                 // terminals are complete at commit_ready. Final done is identical.
                 stage_terminal_tool_calls(&mut pending_done, finish_reason, wire_tool_calls);
@@ -4406,6 +4412,12 @@ pub fn generate_dflash(
             qwen_mtp_done_fields(
                 &mut pending_done,
                 run.spec_accepted,
+                m.speculator.as_ref().map(|s| s.request_stats()),
+            );
+        }
+        if spec_name == "dflash2" {
+            dflash_lookup_done_fields(
+                &mut pending_done,
                 m.speculator.as_ref().map(|s| s.request_stats()),
             );
         }
@@ -8992,6 +9004,34 @@ pub fn qwen_dflash_done_value(
         "finish_reason": finish_reason,
         "attempt_id": attempt_id,
     })
+}
+
+/// The verbatim-copy lookup fields of a generic DFlash2 `done`
+/// (`speculation.dflash_lookup`): the windows that verified copy candidates
+/// in place of the neural draft, the candidates they offered and the ones
+/// accepted. Absent when the lookup is not armed.
+fn dflash_lookup_done_fields(
+    done: &mut serde_json::Value,
+    stats: Option<hipfire_runtime::spec::MtpRequestStats>,
+) {
+    let (Some(obj), Some(stats)) = (done.as_object_mut(), stats) else {
+        return;
+    };
+    if !stats.mtp_ngram {
+        return;
+    }
+    obj.insert(
+        "dflash_lookup_windows".into(),
+        serde_json::json!(stats.ngram_mod_windows),
+    );
+    obj.insert(
+        "dflash_lookup_drafts".into(),
+        serde_json::json!(stats.ngram_mod_drafts),
+    );
+    obj.insert(
+        "dflash_lookup_accepted".into(),
+        serde_json::json!(stats.ngram_mod_accepted),
+    );
 }
 
 /// The native MTP fields of a spec-route `done` (`spec_name == "mtp"`):

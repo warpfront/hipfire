@@ -4060,6 +4060,17 @@ fn format_run_stats(tokens: Option<u64>, timings: &serde_json::Value) -> String 
     if (!has_route || speculative) && timings.get("tau").is_some_and(|value| !value.is_null()) {
         footer.push_str(&format!(" tau={}", metric("tau", 2)));
     }
+    // The generic DFlash2 verbatim-copy lookup (`speculation.dflash_lookup`):
+    // present only when it is armed.
+    let count = |key: &str| timings.get(key).and_then(serde_json::Value::as_u64);
+    if let Some(windows) = count("dflash_lookup_windows") {
+        footer.push_str(&format!(
+            " lookup_windows={windows} lookup_drafts={} lookup_accepted={} windows={}",
+            count("dflash_lookup_drafts").unwrap_or(0),
+            count("dflash_lookup_accepted").unwrap_or(0),
+            count("cycles").map_or_else(|| "n/a".to_owned(), |c| c.to_string()),
+        ));
+    }
     footer
 }
 
