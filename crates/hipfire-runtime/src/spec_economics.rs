@@ -315,6 +315,25 @@ pub fn decode_rows_window_cost<const W: usize>(
     cost
 }
 
+/// The fixed-window floor's pinned prices of a window-cost table (`cost[d]`:
+/// AR tokens of a window drafting `d` tokens, so `d + 1` rows): the AR token
+/// is 1000 units and a window of `rows` rows costs `1000 * cost[rows - 1]`,
+/// so the floor's break-even of a window is `cost[rows - 1]` AR tokens. A row
+/// count outside the table takes the full block's price
+/// ([`PinnedPrices::window`]). Constants of the load: no wall time enters.
+pub fn pinned_prices_from_cost(cost: &[f32]) -> PinnedPrices {
+    let full_rows = cost.len().clamp(1, LOAD_PRICE_WINDOW_ROWS);
+    let mut window_us = [0.0; LOAD_PRICE_WINDOW_ROWS + 1];
+    for (slot, &cost) in window_us[1..=full_rows].iter_mut().zip(cost) {
+        *slot = 1000.0 * cost;
+    }
+    PinnedPrices {
+        ar_us: 1000.0,
+        window_us,
+        full_rows,
+    }
+}
+
 /// One finished native window as the floor prices it.
 #[derive(Clone, Copy, Debug)]
 pub struct WindowStats {
@@ -2490,6 +2509,19 @@ impl<const W: usize, const E: usize> Floor<W, E> {
         if let Some(log) = self.call_log {
             log.emit("rearm_fixed", self.id, format_args!("{}", self.after()));
         }
+    }
+
+    /// Retire the epoch on a verdict the caller priced from token counts and
+    /// the pinned prices (a chooser that finds no batched depth worth more
+    /// than an AR token): AR for the re-entry gap of a window that fell
+    /// `deficit` AR tokens short, then a fresh epoch. No-op while retired. Not
+    /// logged: it is a caller decision, not a floor judgement.
+    pub fn retire_fixed(&mut self, deficit: f64) {
+        if self.retired {
+            return;
+        }
+        self.retired = true;
+        self.fixed.reentry_left = fixed_reentry_gap(deficit);
     }
 
     /// The checkpoints the last [`Self::observe_fixed`] judged.
@@ -5299,6 +5331,115 @@ mod tests {
             }
         }
         assert!(shallower > 0, "the steeper rows must move some depth");
+    }
+
+    /// A fixed-window floor pinned from the R9700 row-exact table.
+    fn row_exact_floor() -> (TestFloor, [f32; 8]) {
+        let cost = decode_rows_window_cost(WINDOW_COST, &DECODE_ROWS_PRIOR_GFX1201);
+        let mut floor = TestFloor::new(WINDOW_COST);
+        floor.reset_fixed();
+        floor.pin_fixed(&pinned_prices_from_cost(&cost));
+        (floor, cost)
+    }
+
+    fn observe_rows(floor: &mut TestFloor, settled: usize, rows: usize) {
+        let action = floor.plan_fixed(rows - 1);
+        floor.observe_fixed(FloorObservation {
+            action,
+            settled,
+            rows,
+        });
+    }
+
+    #[test]
+    fn pinned_prices_carry_the_window_cost_table_in_ar_tokens() {
+        let (floor, cost) = row_exact_floor();
+        let prices = pinned_prices_from_cost(&cost);
+        assert_eq!(prices.ar_us, 1000.0);
+        assert_eq!(prices.full_rows, 8);
+        for rows in 1..=8usize {
+            assert_eq!(prices.window(rows), 1000.0 * cost[rows - 1]);
+            let b = floor.fixed_break_even(rows).unwrap();
+            assert!((b - f64::from(cost[rows - 1])).abs() < 1e-5, "rows {rows}");
+        }
+        // Past the table: the full block's price.
+        assert_eq!(prices.window(12), prices.window(8));
+    }
+
+    #[test]
+    fn fixed_floor_on_row_exact_prices_retires_on_counts_alone() {
+        // Four-row windows break even at 2.495 settled tokens (R9700).
+        let (mut floor, cost) = row_exact_floor();
+        assert!((cost[3] - 2.495).abs() < 0.01);
+        // One token per window loses to AR: the epoch retires at its first
+        // checkpoint (3 windows), no wall time involved.
+        for window in 1..=3 {
+            assert!(!floor.retired(), "window {window}");
+            observe_rows(&mut floor, 1, 4);
+        }
+        assert!(floor.retired());
+        // Re-entry is a count of AR tokens: the deficit of the last windows
+        // over the 2% scout share (275 here), then a fresh epoch.
+        let gap = floor.fixed_reentry_left();
+        assert_eq!(gap, fixed_reentry_gap(3.0 * f64::from(cost[3]) - 3.0));
+        for ar in 1..gap {
+            assert_eq!(floor.plan_fixed(3), Action::ArHeadFree, "ar {ar}");
+            floor.observe_fixed(FloorObservation {
+                action: Action::ArHeadFree,
+                settled: 1,
+                rows: 0,
+            });
+            assert!(floor.retired(), "ar {ar}");
+        }
+        floor.observe_fixed(FloorObservation {
+            action: Action::ArHeadFree,
+            settled: 1,
+            rows: 0,
+        });
+        assert!(!floor.retired());
+        assert_eq!(floor.plan_fixed(3), Action::Native(3));
+
+        // Windows that beat the break-even never retire; two tokens a window
+        // on the same windows loses only at the 32-window checkpoint.
+        let (mut good, _) = row_exact_floor();
+        for _ in 0..64 {
+            observe_rows(&mut good, 3, 4);
+        }
+        assert!(!good.retired());
+        let (mut marginal, _) = row_exact_floor();
+        for window in 1..=40 {
+            observe_rows(&mut marginal, 2, 4);
+            assert_eq!(marginal.retired(), window >= 32, "window {window}");
+        }
+    }
+
+    #[test]
+    fn caller_priced_retirement_reenters_after_the_count_gap() {
+        let (mut floor, cost) = row_exact_floor();
+        // A probe of the 4-row window the chooser would start at costs
+        // `cost[3] - 1` AR tokens more than AR.
+        let deficit = f64::from(cost[3]) - 1.0;
+        floor.retire_fixed(deficit);
+        assert!(floor.retired());
+        let gap = fixed_reentry_gap(deficit);
+        assert_eq!(floor.fixed_reentry_left(), gap);
+        // A second verdict while retired changes nothing.
+        floor.retire_fixed(100.0);
+        assert_eq!(floor.fixed_reentry_left(), gap);
+        for _ in 1..gap {
+            floor.observe_fixed(FloorObservation {
+                action: Action::ArHeadFree,
+                settled: 1,
+                rows: 0,
+            });
+            assert!(floor.retired());
+        }
+        floor.observe_fixed(FloorObservation {
+            action: Action::ArHeadFree,
+            settled: 1,
+            rows: 0,
+        });
+        assert!(!floor.retired());
     }
 
     fn window(accepted: usize, drafts: usize) -> MtpWindow {

@@ -43,7 +43,8 @@ use hipfire_runtime::spec_economics::{
     valid_us, Action, NativeWindow, WindowStats, AGREEMENT_PRIOR, DEFAULT_DECAY,
 };
 use hipfire_runtime::spec_economics::{
-    decode_rows_prior, decode_rows_window_cost, DecodeRowsArch,
+    decode_rows_prior, decode_rows_window_cost, pinned_prices_from_cost, DecodeRowsArch,
+    FloorObservation,
 };
 use hipfire_runtime::spec_economics::{
     derived_offer_bin, fn_measured_ar_price, fn_measured_depth_counts, fn_measured_load_identity,
@@ -3984,6 +3985,11 @@ pub struct Qwen4MtpDrafter {
     /// arch without a prior. Read only while a sampled request runs the exact
     /// plan ([`Self::exact_cost`]).
     exact_window_cost: Option<[f32; MTP_WINDOW_COST.len()]>,
+    /// The current request's count-priced retire floor is pinned from
+    /// [`Self::exact_window_cost`] ([`Self::exact_retire_bind`]). The floor is
+    /// `self.floor` driven through its fixed-window entry points, which read
+    /// token counts and the pinned prices and never a wall time.
+    exact_retire_pinned: bool,
     /// gfx942 window costs in ms ([`MTP_WINDOW_COST_MS_GFX942`]).
     g942_cost_ms: G942CostMs,
     /// [`MTP_G942_DEPTH_ENV`] as bound on gfx942 (`Err`: malformed).
@@ -5728,6 +5734,7 @@ impl Qwen4MtpDrafter {
             agreement_decay: DEFAULT_DECAY,
             g942: false,
             exact_window_cost: None,
+            exact_retire_pinned: false,
             g942_cost_ms: MTP_WINDOW_COST_MS_GFX942,
             g942_depth: Ok(None),
             g942_gemv: false,
@@ -6379,6 +6386,94 @@ impl Qwen4MtpDrafter {
             .filter(|_| self.exact_rows_cap().is_some())
     }
 
+    /// Deterministic retire-to-AR of a sampled request on a row-exact cell.
+    ///
+    /// The decision is made from token counts and the arch's fixed
+    /// `DecodeRows` window-cost prior alone (never a clock), through the
+    /// fixed-window floor (`Floor::{pin,observe,rearm}_fixed`) on `self.floor`:
+    ///
+    /// - A window of `rows` verified rows costs `b = cost[rows - 1]` AR tokens
+    ///   ([`Self::exact_window_cost`]). Every native batched window is observed
+    ///   as (tokens it committed, rows).
+    /// - At the epoch checkpoints (3, 8, 16, 32, ... windows) the epoch retires
+    ///   when its committed tokens `S` fall below `sum(b) - 1.28 *
+    ///   sqrt(sum(b * (b - 1)))` with `sum(b)` above the window count; two
+    ///   consecutive failing 16-window blocks retire too. That is the expected
+    ///   MTP throughput, priced by the request's own acceptance counts, falling
+    ///   below AR with 90% confidence.
+    /// - Retired, every window is the sampled AR step (`ArRetired`: one target
+    ///   row, its draw taken from the same seeded stream). Each AR token counts
+    ///   down `ceil((deficit + 1) / 0.02)` tokens, `deficit` the AR tokens the
+    ///   last (at most 16) judged windows fell short by; at zero a fresh epoch
+    ///   starts with the chooser's agreement reset to the prior. A new think
+    ///   block also starts a fresh epoch.
+    /// - Before each window the chooser prices every depth from the decayed
+    ///   acceptance counts and the same table. When no depth's expected
+    ///   tokens per AR token exceeds 1 (it would pick the interleaved route,
+    ///   which only adds head work to AR) and no n-gram takeover is offered,
+    ///   the request retires at once, with the re-entry gap of the
+    ///   `min(k, 3)`-draft probe window it would restart at
+    ///   (`cost[probe] - 1` AR tokens of deficit).
+    ///
+    /// N-gram takeover windows are not observed: the takeover rule prices
+    /// them. Both the plan and the observations are functions of the
+    /// committed tokens, so the same seed and tokens make the same decisions
+    /// whatever the timing; every window, native or AR, still samples AR's
+    /// distribution from the exact target.
+    fn exact_retire_active(&self) -> bool {
+        self.exact_retire_pinned && self.exact_cost().is_some()
+    }
+
+    /// Pin the request's retire floor from the bound prior, once per request
+    /// (the request's first window after the arch is known).
+    fn exact_retire_bind(&mut self) {
+        if self.exact_retire_pinned || self.follower {
+            return;
+        }
+        let Some(cost) = self.exact_cost().copied() else {
+            return;
+        };
+        self.floor.reset_fixed();
+        self.floor.pin_fixed(&pinned_prices_from_cost(&cost));
+        self.exact_retire_pinned = true;
+    }
+
+    /// Count one finished native batched window of `settled` committed tokens
+    /// that drafted `drafts` tokens for the retire floor.
+    fn exact_observe_window(&mut self, settled: usize, drafts: usize) {
+        if !self.exact_retire_active() {
+            return;
+        }
+        let was_retired = self.floor.retired();
+        self.floor.observe_fixed(FloorObservation {
+            action: Action::Native(drafts),
+            settled,
+            rows: drafts + 1,
+        });
+        if !was_retired && self.floor.retired() {
+            self.stats.mtp_retired = true;
+        }
+    }
+
+    /// Count one finished AR window for the retire floor: while retired it
+    /// counts the re-entry gap down, and the epoch that follows starts from
+    /// the chooser's prior agreement.
+    fn exact_observe_ar(&mut self) {
+        if !self.exact_retire_active() {
+            return;
+        }
+        let was_retired = self.floor.retired();
+        self.floor.observe_fixed(FloorObservation {
+            action: Action::ArHeadFree,
+            settled: 1,
+            rows: 0,
+        });
+        if was_retired && !self.floor.retired() {
+            self.agreement.fill(AGREEMENT_PRIOR);
+            self.stats.mtp_retired = false;
+        }
+    }
+
     /// The window-cost prior of `depth` in [`MTP_WINDOW_COST`] units: the
     /// gfx1151 table everywhere except gfx942, which has its own measured
     /// table and is infinite where that has no measurement (never the
@@ -6697,6 +6792,7 @@ impl Qwen4MtpDrafter {
                 );
             }
             self.stats.ar_windows += 1;
+            self.exact_observe_ar();
         }
         Ok(MtpWindow {
             committed: vec![pick],
@@ -7210,6 +7306,9 @@ impl Qwen4MtpDrafter {
             self.warm_depths |= bit;
             first
         };
+        if route == NativeWindow::Batched {
+            self.exact_observe_window(window.emitted, window.drafts);
+        }
         if bypass || self.follower {
             return;
         }
@@ -9065,6 +9164,7 @@ impl Qwen4MtpDrafter {
         } else {
             None
         };
+        self.exact_retire_bind();
         self.g942 = gpu.arch_caps.is_gfx942();
         if self.g942 {
             self.g942_gemv = g942_trunk_gemv_requested();
@@ -9133,13 +9233,16 @@ impl Qwen4MtpDrafter {
             .unwrap_or_else(|| emitted.len().saturating_sub(1))
             .min(emitted.len());
         self.emitted_seen = Some(emitted.len());
-        if floor_active
-            && self.floor.retired()
-            && self
-                .think_close
-                .is_some_and(|close| emitted[start..].contains(&close))
-        {
+        let closed = self
+            .think_close
+            .is_some_and(|close| emitted[start..].contains(&close));
+        if floor_active && self.floor.retired() && closed {
             self.floor.rearm();
+            self.agreement.fill(AGREEMENT_PRIOR);
+            self.stats.mtp_retired = false;
+        } else if self.exact_retire_active() && self.floor.retired() && closed {
+            // A new think block starts a new epoch of the count-priced floor.
+            self.floor.rearm_fixed();
             self.agreement.fill(AGREEMENT_PRIOR);
             self.stats.mtp_retired = false;
         }
@@ -9205,6 +9308,9 @@ impl Qwen4MtpDrafter {
             ngram_confirm: true,
             ngram_candidates: Vec::new(),
         };
+        if !forced && self.exact_retire_active() && self.floor.retired() {
+            return Ok(ar(WindowRoute::ArRetired));
+        }
         if floor_active && self.floor.retired() {
             if !self.copy_lane {
                 return Ok(ar(WindowRoute::ArRetired));
@@ -9273,6 +9379,19 @@ impl Qwen4MtpDrafter {
                 Action::Native(depth) => depth,
             },
         };
+        // A sampled request on a row-exact cell whose chooser finds no depth
+        // worth more than one AR token retires to the sampled AR step, priced
+        // by the same count-only floor ([`Self::exact_retire_active`]).
+        if !forced && depth == 0 && k > 0 && !ngram_hit && self.exact_retire_active() {
+            let probe = k.min(3);
+            let deficit = self
+                .exact_cost()
+                .and_then(|cost| cost.get(probe))
+                .map_or(0.0, |&cost| f64::from(cost) - 1.0);
+            self.floor.retire_fixed(deficit);
+            self.stats.mtp_retired = true;
+            return Ok(ar(WindowRoute::ArRetired));
+        }
         // gfx942 prices only measured depths: a chosen depth without a
         // measurement drops to the deepest measured one below it (the
         // interleaved baseline included), else the request runs AR.
@@ -11431,6 +11550,7 @@ impl MtpDrafter for Qwen4MtpDrafter {
         // chooser: the same seed must give the same text (HIPF-474).
         self.floor_enabled = rdna_compute::FeatureFlags::process().mtp_ar_floor && !sampled;
         self.floor.clear_call_log();
+        self.exact_retire_pinned = false;
         self.floor.reset_request(
             singleton_floor_min_windows(),
             self.agreement_decay,
@@ -13757,6 +13877,99 @@ mod tests {
         unbound.exact_window_cost = None;
         MtpDrafter::configure_request(&mut unbound, sampled_cfg(0.7));
         assert_eq!(steady(&mut unbound), grouped);
+    }
+
+    /// Run `windows` planned windows of one sampled request on the R9700
+    /// row-exact cell, each native batched window accepting up to `accepted`
+    /// drafts, and return the route of every window. `jitter` sleeps a
+    /// different, scripted time before each plan: the routes must not change.
+    fn exact_route_script(accepted: usize, windows: usize, jitter: bool) -> Vec<WindowRoute> {
+        let mut drafter = exact_priced_drafter(8);
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.7));
+        drafter.exact_retire_bind();
+        assert!(drafter.exact_retire_active());
+        let mut routes = Vec::new();
+        for i in 0..windows {
+            if jitter {
+                std::thread::sleep(std::time::Duration::from_micros(((i * 7919) % 300) as u64));
+            }
+            let plan = drafter
+                .plan_window_with(&[0, 1], 7, None, false)
+                .expect("plan");
+            match plan.route {
+                WindowRoute::Native { depth } if depth > 0 => {
+                    let w = window(accepted.min(depth), depth);
+                    drafter.observe_agreement(&w);
+                    // As `run_window_ops_body` calls it for a sampled request:
+                    // `bypass` (the wall-clock floor is off), counts only.
+                    drafter.finish_floor_window(
+                        true,
+                        NativeWindow::Batched,
+                        WindowStats::of(&w, depth),
+                        depth,
+                        Instant::now(),
+                        false,
+                    );
+                }
+                WindowRoute::ArRetired => drafter.exact_observe_ar(),
+                other => panic!("window {i}: unexpected route {other:?}"),
+            }
+            // The target of every window, retired or not, stays the exact one.
+            assert_eq!(drafter.native_intent(), Qwen4TargetIntent::NativeExact);
+            routes.push(plan.route);
+        }
+        routes
+    }
+
+    #[test]
+    fn sampled_exact_retires_to_ar_on_counts_and_re_enters_after_the_gap() {
+        // Nothing accepted: after one losing window the chooser finds no
+        // depth above an AR token, the request retires, runs the re-entry gap
+        // of a 4-row probe (cost 2.495 AR tokens -> ceil(2.495 / 0.02) = 125
+        // AR windows, the retiring plan's included), then probes again.
+        let routes = exact_route_script(0, 300, false);
+        assert_eq!(routes[0], WindowRoute::Native { depth: 3 });
+        assert!(routes[1..=125].iter().all(|r| *r == WindowRoute::ArRetired));
+        assert_eq!(routes[126], WindowRoute::Native { depth: 3 });
+        assert_eq!(routes[127], WindowRoute::ArRetired);
+        // A request whose drafts are all accepted never retires.
+        let good = exact_route_script(7, 120, false);
+        assert!(good.iter().all(|r| matches!(r, WindowRoute::Native { depth } if *depth > 0)));
+        // A retired AR window verifies one row, whatever the plan's budget.
+        assert_eq!(window_verify_rows(WindowRoute::ArRetired, false, 0), 1);
+    }
+
+    #[test]
+    fn sampled_exact_retire_decisions_do_not_depend_on_timing() {
+        for accepted in [0, 1, 2, 7] {
+            let steady = exact_route_script(accepted, 260, false);
+            let jittered = exact_route_script(accepted, 260, true);
+            let again = exact_route_script(accepted, 260, true);
+            assert_eq!(steady, jittered, "accepted {accepted}");
+            assert_eq!(jittered, again, "accepted {accepted}");
+        }
+    }
+
+    #[test]
+    fn sampled_exact_retire_floor_rearms_on_a_new_think_block_and_stays_off_for_greedy() {
+        let mut drafter = exact_priced_drafter(8);
+        drafter.think_close = Some(99);
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.7));
+        drafter.exact_retire_bind();
+        drafter.floor.retire_fixed(1.5);
+        assert!(drafter.floor.retired());
+        drafter.observe_think_close(&[5, 6, 99], false);
+        assert!(!drafter.floor.retired());
+
+        // A greedy request (or a load without an exact cell) never pins the
+        // retire floor and never plans an exact AR route.
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.0));
+        drafter.exact_retire_bind();
+        assert!(!drafter.exact_retire_active());
+        let mut plain = Qwen4MtpDrafter::new(7, 4096, None);
+        MtpDrafter::configure_request(&mut plain, sampled_cfg(0.7));
+        plain.exact_retire_bind();
+        assert!(!plain.exact_retire_active());
     }
 
     #[test]

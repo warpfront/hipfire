@@ -779,7 +779,17 @@ on)`. On a qualified cell a sampled request verifies each window with the
 routed MoE run one row at a time exactly as AR decodes it, so the verify rows
 equal AR's and the AR law holds; the load logs `qwen4 native MTP sampled: on
 for the 35B-A3B profile (row-exact verify, up to N rows per window; ...)`, and a
-sampled window never offers more than N rows.
+sampled window never offers more than N rows. The row-exact rows cost more than
+the grouped ones, so a sampled request is priced with a per-arch window-cost
+prior (measured gfx1201 and gfx1151 deltas) and retires to plain sampled AR
+when its own acceptance counts price native MTP below AR. The rule uses token
+counts and those fixed priors only, never wall-clock time, so a seeded request
+makes the same choices on every run: it retires when no draft depth's expected
+tokens per AR token exceeds 1, or when an epoch's committed tokens fall below
+its break-even by more than 1.28 standard deviations (checked at 3, 8, 16, 32,
+... windows), stays on AR for a count of tokens set by the shortfall (2% scout
+share), then re-enters with a fresh epoch. Every window, AR or native, samples
+the exact target, so the output law is unchanged.
 
 **Greedy native MTP on the 35B-A3B profile is not AR-identical on gfx1201 and
 gfx1151.** Greedy windows keep the grouped MoE for their verify rows, so the
