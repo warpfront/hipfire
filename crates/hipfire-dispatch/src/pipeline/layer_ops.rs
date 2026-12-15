@@ -820,9 +820,12 @@ fn project_weights_inner(
         // activation quantization for the whole group, so the four GDN input projections
         // (in_proj_qkv/z/a/b) over this shared input quantize once. `None` (route refused, or
         // no Q8_0 member in the group) keeps the per-call path; a member whose `k`
-        // differs from the prepared one re-quantizes inside its own call.
+        // differs from the prepared one re-quantizes inside its own call. The hoist
+        // is gfx11 only: on gfx1201 the reuse path stays per-call until it is
+        // validated on that card.
         let mut q8_i8_prepared: Option<PreparedA8> = None;
         if input.dtype == DType::F32
+            && (gpu.arch == "gfx1100" || gpu.arch == "gfx1151")
             && q8_trunk_prefill_i8(gpu.qwen4_q8_prefill_i8, route, gpu.few_row_limit())
         {
             // The group is already marked done above, so the member to

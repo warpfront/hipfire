@@ -7383,6 +7383,16 @@ mod ep_tile_tests {
             let weights_t = gpu.upload_f32(&weights, &[batch * k_top]).expect("upload");
             let run = |gpu: &mut Gpu, vec4: bool| {
                 std::sync::Arc::make_mut(&mut gpu.flags).moe_down_combine_vec4 = vec4;
+                // Evict the cached module and function so the contains_key
+                // asserts after this run prove this case loaded them, not
+                // an earlier one (ensure_kernel checks functions first).
+                let kernel = if vec4 {
+                    "moe_down_combine_k8_batched_vec4"
+                } else {
+                    "moe_down_combine_k8_batched"
+                };
+                gpu.modules.remove(kernel);
+                gpu.functions.remove(kernel);
                 let out_t = gpu.upload_f32(&residual, &[batch * m]).expect("residual");
                 gpu.moe_down_combine_k8_batched(&expert_t, &weights_t, &out_t, m, k_top, batch)
                     .expect("combine");
