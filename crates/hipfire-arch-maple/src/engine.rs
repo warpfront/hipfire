@@ -133,9 +133,6 @@ pub struct MapleLanes {
     /// `[lanes]` u32 argmax slots (raw bytes).
     top1: GpuTensor,
     sampled: bool,
-    /// The head is BF16 or Q8, so 2+ shared rows take one
-    /// [`forward_lane_rows`](crate::forward::forward_lane_rows).
-    mixed: bool,
     exact: LaneRowExact,
 }
 
@@ -159,6 +156,15 @@ impl MapleBundle {
         if !(2..=64).contains(&n) {
             return Err(format!("maple engine lanes: lane count {n} outside 2..=64"));
         }
+        // Lane rows share one head step (`forward_lane_rows`), which reads
+        // only a BF16 or Q8 head; any other head (a rotated overlay) keeps the
+        // singleton.
+        let head = self.weights.lm_head.gpu_dtype;
+        if !matches!(head, DType::BF16 | DType::Q8_0) {
+            return Err(format!(
+                "maple engine lanes: head dtype {head:?} is not BF16 or Q8"
+            ));
+        }
         let kv = &self.state.kv;
         kv_row_bytes(kv)?;
         let vocab = self.config.vocab_size;
@@ -172,14 +178,11 @@ impl MapleBundle {
                 return Err(format!("maple lane argmax slots: {e:?}"));
             }
         };
-        // The shared head reads the weight once only on a BF16 or Q8 head;
-        // a rotated head overlay keeps the one-row decode.
         let mut staged = MapleLanes {
             lanes: Vec::with_capacity(n),
             logits,
             top1,
             sampled,
-            mixed: matches!(self.weights.lm_head.gpu_dtype, DType::BF16 | DType::Q8_0),
             exact: hipfire_config::qwen4_lane_row_exact(),
         };
         let (layers, heads, head_dim, max_seq) =
@@ -213,7 +216,7 @@ impl MapleBundle {
     pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
         self.lanes.as_ref().map(|l| {
             ExactAck::of(l.sampled, row_budget, |phase, rows, class| {
-                decode_lane_row_exact(l.mixed, l.exact, phase, rows, class)
+                decode_lane_row_exact(true, l.exact, phase, rows, class)
             })
         })
     }
@@ -626,7 +629,7 @@ impl MeshLanes for MapleBundle {
         let vocab = config.vocab_size;
         let mut outs: Vec<Option<DecodeOut>> = rows.iter().map(|_| None).collect();
 
-        if staged.mixed && shared.len() >= 2 {
+        if shared.len() >= 2 {
             let n = shared.len();
             let tokens: Vec<u32> = shared.iter().map(|&i| rows[i].1).collect();
             let kvs: Vec<(&KvCache, usize)> = shared

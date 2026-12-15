@@ -8,7 +8,7 @@
 
 use super::chatml::{Host, ProtocolEmit, WireProtocol};
 use super::{DoneMetrics, Emit, Verdict};
-use crate::dense::{emit_dense_token_text, MapleThoughtRouter};
+use crate::dense::MapleTokenText;
 use hipfire_engine::terminal::check_abort;
 use hipfire_loader::AsstTurnCache;
 use hipfire_runtime::prompt_frame::ToolCall;
@@ -49,27 +49,24 @@ impl WireProtocol for MapleWire {
 /// One request's Maple stream state, apart from the host state it commits
 /// into.
 pub struct MapleStream {
-    router: MapleThoughtRouter,
-    /// Decoded bytes of the committed tokens, and how many were emitted (a
-    /// trailing partial code point waits for the next token).
+    text: MapleTokenText,
+    /// Decoded bytes of the committed tokens (the tool-call scan reads them).
     bytes: Vec<u8>,
-    emitted: usize,
     generated: usize,
 }
 
 impl MapleStream {
     pub fn new(spec: &MapleWire) -> Self {
         Self {
-            router: MapleThoughtRouter::new(spec.started_in_think, spec.max_think_tokens),
+            text: MapleTokenText::new(spec.started_in_think, spec.max_think_tokens),
             bytes: Vec::new(),
-            emitted: 0,
             generated: 0,
         }
     }
 
     /// An EOS id ends the turn uncommitted; any other token is committed and
-    /// its longest valid UTF-8 delta emitted. A spent think cap emits a
-    /// `</think>` text (the model does not run it, as on the legacy loop).
+    /// its text emitted as on the legacy loop (`MapleTokenText`). A spent
+    /// think cap emits a `</think>` text the model does not run.
     pub fn emit(
         &mut self,
         spec: &MapleWire,
@@ -89,30 +86,10 @@ impl MapleStream {
         self.generated += 1;
         host.conversation.push(token);
         *host.seq_pos += 1;
+        let start = self.bytes.len();
         host.tokenizer
             .decode_token_bytes_into(token, &mut self.bytes);
-        let pending = &self.bytes[self.emitted..];
-        let valid = match std::str::from_utf8(pending) {
-            Ok(_) => pending.len(),
-            // Hold back only a truncated final code point; invalid bytes are
-            // emitted lossily, or the stream would stall.
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            Err(_) => pending.len(),
-        };
-        if valid > 0 {
-            let frag = String::from_utf8_lossy(&pending[..valid]).into_owned();
-            self.emitted += valid;
-            emit_dense_token_text(host.out, host.id, &frag);
-            if let Some(close) = self.router.observe(&frag) {
-                emit_dense_token_text(host.out, host.id, &close);
-            }
-        } else {
-            // Keep the think-token count in step on a split code point.
-            let frag = String::from_utf8_lossy(pending);
-            if frag.contains("<think>") || frag.contains("</think>") {
-                let _ = self.router.observe(&frag);
-            }
-        }
+        self.text.push(host.out, host.id, &self.bytes[start..]);
         Ok((Verdict::Continue, Vec::new()))
     }
 
@@ -124,11 +101,7 @@ impl MapleStream {
         id: &str,
         length: bool,
     ) -> Result<(&'static str, Vec<ToolCall>), String> {
-        if self.emitted < self.bytes.len() {
-            let tail = String::from_utf8_lossy(&self.bytes[self.emitted..]).into_owned();
-            self.emitted = self.bytes.len();
-            emit_dense_token_text(out, id, &tail);
-        }
+        self.text.flush(out, id);
         let calls = if length {
             Vec::new()
         } else {

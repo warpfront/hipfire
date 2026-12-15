@@ -10222,19 +10222,13 @@ impl MapleThoughtRouter {
         }
     }
 
-    /// Observe a newly decoded text fragment, update think state, enforce the
-    /// explicit cap, and return the text to emit (with an injected close tag
-    /// when the cap is hit). The caller still emits the returned text as a
-    /// generic token envelope; the router's job is solely to track the state
-    /// and inject the forced closure so the cap is honoured.
+    /// Observe the text fragment of one committed token (empty while a code
+    /// point is split), update think state, enforce the explicit cap, and
+    /// return the close tag to inject when the cap is hit. Each call counts
+    /// one reasoning token, so the cap counts token ids, not fragments.
     pub fn observe(&mut self, frag: &str) -> Option<String> {
-        if frag.is_empty() {
-            return None;
-        }
-        // Detect transitions in this fragment. Markers may be split across
-        // fragments, but Maple's `<think>` / `</think>` are each encoded as
-        // single tokens in practice, so a per-fragment scan is sufficient for
-        // the cap-enforcement contract (the unit test covers split cases).
+        // Maple's `<think>` / `</think>` are each one token, so a per-token
+        // scan sees every marker whole.
         if frag.contains("<think>") {
             self.in_think = true;
         }
@@ -10258,6 +10252,38 @@ impl MapleThoughtRouter {
             self.in_think = false;
         }
         close_injected
+    }
+}
+
+/// The text of the committed Maple tokens, shared by the legacy and engine
+/// loops: incremental UTF-8 (`TokenTextStream`) plus the think-cap router,
+/// which sees one fragment per token.
+pub struct MapleTokenText {
+    utf8: hipfire_runtime::tokenizer::TokenTextStream,
+    router: MapleThoughtRouter,
+}
+
+impl MapleTokenText {
+    pub fn new(primed_think: bool, max_think_tokens: usize) -> Self {
+        Self {
+            utf8: hipfire_runtime::tokenizer::TokenTextStream::new(),
+            router: MapleThoughtRouter::new(primed_think, max_think_tokens),
+        }
+    }
+
+    /// Emit the text one committed token completes from its decoded bytes,
+    /// then a forced `</think>` when the token spends the think cap.
+    pub fn push(&mut self, out: &mut impl std::io::Write, id: &str, bytes: &[u8]) {
+        let frag = self.utf8.push_bytes(bytes);
+        emit_dense_token_text(out, id, &frag);
+        if let Some(close) = self.router.observe(&frag) {
+            emit_dense_token_text(out, id, &close);
+        }
+    }
+
+    /// Emit the held bytes of a turn that stopped mid-code-point.
+    pub fn flush(&mut self, out: &mut impl std::io::Write, id: &str) {
+        emit_dense_token_text(out, id, &self.utf8.flush());
     }
 }
 
@@ -10285,6 +10311,19 @@ pub fn generate_maple(
             stdout,
             Some(id),
             "tokenizer not loaded",
+            "validation",
+            false,
+            false,
+        );
+        let _ = stdout.flush();
+        return;
+    }
+    // Before the loop choice, so neither loop commits an empty turn.
+    if max_tokens == 0 {
+        emit_active_attempt_error(
+            stdout,
+            Some(id),
+            "max_tokens must be > 0",
             "validation",
             false,
             false,
@@ -10565,24 +10604,12 @@ pub fn generate_maple(
     // continuing past it produces garbage. Stop on both.
     let eos_set: [u32; 2] = [eos_tok, hipfire_runtime::chatml::ENDOFTEXT];
     let mut hit_eos = false;
-    // Explicit thinking cap enforcement. The HTTP layer resolves `max_think_tokens`
-    // via the QwenJinja contract; without this router Maple would ignore it and
-    // think indefinitely (or ignore a user's `reasoning_effort:"none"` which
-    // surfaces as `enable_thinking=false` + `max_think_tokens=1`).
-    let mut maple_router = MapleThoughtRouter::new(primed_think, max_think_tokens);
-
-    // Streaming UTF-8 reassembly. A per-token `tokenizer.decode(&[tok])` is
-    // WRONG on a byte-level BPE: one emoji or CJK character is several tokens,
-    // and decoding each in isolation runs `from_utf8_lossy` over half a code
-    // point, so the client receives U+FFFD replacement chars. Observed live —
-    // "Got it — Zebedee, acknowledged. \u{fffd}\u{fffd}\u{fffd}" — before this
-    // was added. Decode the whole run and emit only the delta's longest valid
-    // UTF-8 prefix, carrying any partial trailing code point into the next
-    // token. Mirrors the `decode_bytes` + `bytes_fed_to_filter` pattern the
-    // Qwen/LLaMA AR bodies use, minus the EosFilter that arch 15 has no
-    // overrides for.
+    // Streaming text: incremental UTF-8 (a per-token `decode(&[tok])` sends
+    // U+FFFD for each byte of a split CJK character or emoji) and the explicit
+    // think cap the HTTP layer resolves via the QwenJinja contract. The engine
+    // loop shares it (`MapleStream`).
+    let mut text = MapleTokenText::new(primed_think, max_think_tokens);
     let mut streamed_tokens: Vec<u32> = Vec::with_capacity(max_tokens);
-    let mut bytes_emitted: usize = 0;
     let mut aborted = false;
 
     loop {
@@ -10613,47 +10640,7 @@ pub fn generate_maple(
             t0.elapsed().as_millis() as u64,
         );
         streamed_tokens.push(next_tok);
-        let all_bytes = tokenizer.decode_bytes(&streamed_tokens);
-        let pending = &all_bytes[bytes_emitted.min(all_bytes.len())..];
-        let valid_len = match std::str::from_utf8(pending) {
-            Ok(_) => pending.len(),
-            // Only a truncated final code point may be held back. Genuinely
-            // invalid bytes (error_len() is Some) must not be buffered forever
-            // — emit them lossily and move on, or the stream would stall.
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            Err(_) => pending.len(),
-        };
-        if valid_len > 0 {
-            let frag = String::from_utf8_lossy(&pending[..valid_len]).into_owned();
-            bytes_emitted += valid_len;
-            let envelope = serde_json::json!({
-                "type": "token",
-                "id": id,
-                "text": frag,
-                "attempt_id": active_attempt_id(),
-            });
-            let _ = writeln!(stdout, "{}", envelope);
-            let _ = stdout.flush();
-            if let Some(close) = maple_router.observe(&frag) {
-                let close_envelope = serde_json::json!({
-                    "type": "token",
-                    "id": id,
-                    "text": close,
-                    "attempt_id": active_attempt_id(),
-                });
-                let _ = writeln!(stdout, "{}", close_envelope);
-                let _ = stdout.flush();
-                // The close is text only: the byte cursor stays where it is.
-            }
-        } else {
-            // Still advance the router even when no valid UTF-8 delta was
-            // emitted (e.g. a split code point), so the think-token count
-            // stays in sync with the model's token stream.
-            let frag = String::from_utf8_lossy(pending).into_owned();
-            if frag.contains("<think>") || frag.contains("</think>") {
-                let _ = maple_router.observe(&frag);
-            }
-        }
+        text.push(stdout, id, &tokenizer.decode_bytes(&[next_tok]));
         m.conversation_tokens.push(next_tok);
         generated_count += 1;
 
@@ -10676,25 +10663,8 @@ pub fn generate_maple(
         return;
     }
 
-    // Flush any bytes still held back by the UTF-8 carry. Reaching here with a
-    // non-empty tail means the run ended (EOS or max_tokens) mid-code-point;
-    // dropping it would silently truncate the reply's last character.
-    if !streamed_tokens.is_empty() {
-        let all_bytes = tokenizer.decode_bytes(&streamed_tokens);
-        if bytes_emitted < all_bytes.len() {
-            let frag = String::from_utf8_lossy(&all_bytes[bytes_emitted..]).into_owned();
-            bytes_emitted = all_bytes.len();
-            let envelope = serde_json::json!({
-                "type": "token",
-                "id": id,
-                "text": frag,
-                "attempt_id": active_attempt_id(),
-            });
-            let _ = writeln!(stdout, "{}", envelope);
-            let _ = stdout.flush();
-        }
-    }
-    let _ = bytes_emitted;
+    // A run that ended (EOS or max_tokens) mid-code-point keeps its last bytes.
+    text.flush(stdout, id);
 
     // Daemon bookkeeping: seq_pos matches MapleState's internal cursor.
     m.seq_pos = state.n_tokens;
@@ -10981,4 +10951,45 @@ fn maple_chatml_frame(
 /// for.
 fn maple_argmax(logits: &[f32], vocab_size: usize) -> u32 {
     hipfire_runtime::llama::argmax(&logits[..vocab_size.min(logits.len())])
+}
+
+#[cfg(test)]
+mod maple_token_text_tests {
+    use super::MapleTokenText;
+
+    /// The streamed text of committed tokens given as decoded bytes.
+    fn stream(primed_think: bool, cap: usize, tokens: &[&[u8]]) -> String {
+        let mut text = MapleTokenText::new(primed_think, cap);
+        let mut out = Vec::new();
+        for bytes in tokens {
+            text.push(&mut out, "r", bytes);
+        }
+        text.flush(&mut out, "r");
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_invalid_byte_keeps_the_code_point_that_follows() {
+        assert_eq!(
+            stream(false, 0, &[b"\xE4", b"\xE4", b"\xB8", b"\xAD"]),
+            "\u{FFFD}\u{4E2D}"
+        );
+    }
+
+    #[test]
+    fn the_think_cap_counts_tokens_not_text_fragments() {
+        assert_eq!(
+            stream(true, 2, &[b"\xC3", b"\xA9", b"x"]),
+            "\u{E9}</think>x"
+        );
+    }
 }

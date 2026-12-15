@@ -333,10 +333,7 @@ pub fn is_batch_request_eligible(
     serve_continuous_batch: bool,
 ) -> bool {
     let has_image = hipfire_engine::prompt::wire_has_image(msg);
-    let has_tools = msg
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
+    let has_tools = !request_tools_batchable(msg);
     // Any stop (string or array form), or an invalid one, takes the sequential
     // path, which honours or rejects it.
     let has_stop = request_has_stop(msg);
@@ -2939,6 +2936,19 @@ pub fn is_vmm_batch_request_eligible(
     sampling.temp <= 0.0 || vmm_sampled_lane(msg, m, &sampling).is_some()
 }
 
+/// Whether a request's `tools` let it batch: absent, `null` or an empty
+/// array, which the singleton treats as no tools. Any other value stays
+/// sequential, where the singleton serves a non-empty array or rejects a
+/// malformed value. The one tools rule of every batch gate (lanes,
+/// continuous batch, EP batch).
+pub(crate) fn request_tools_batchable(msg: &serde_json::Value) -> bool {
+    match msg.get("tools") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(tools)) => tools.is_empty(),
+        Some(_) => false,
+    }
+}
+
 /// The request checks every lane route shares: a text chat without tools,
 /// images, logprobs, budget alerts or an invalid stop, on a load without
 /// adaptive KV.
@@ -2948,11 +2958,7 @@ fn lane_request_shape_ok(
     multi_turn_without_jinja: bool,
 ) -> bool {
     let has_image = hipfire_engine::prompt::wire_has_image(msg);
-    // Lanes run without tools: anything but an absent field or an empty
-    // array (the singleton rejects other values) stays sequential.
-    let has_tools = msg
-        .get("tools")
-        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()));
+    let has_tools = !request_tools_batchable(msg);
     let jinja = m.chat_template.is_some();
     let shape_ok = if jinja || multi_turn_without_jinja {
         batch_messages_are_text_chat(msg)
@@ -3191,27 +3197,22 @@ fn qwen4_lane_sampling_admits(
         && qwen4_lane_request_supported(msg, sampling)
 }
 
-/// Qwen4 lane request gate beyond the shared text-chat predicate: neutral
-/// resolved penalties (the lane sampler is the singleton's `sample_cpu` with
-/// neutral penalties), no tools (absent/empty array only; a non-array value
-/// is a validation error the singleton reports), images, or logprobs.
+/// Qwen4 lane request gate beyond the shared text-chat predicate (which owns
+/// the tools rule, `request_tools_batchable`): neutral resolved penalties
+/// (the lane sampler is the singleton's `sample_cpu` with neutral
+/// penalties), no images, no logprobs.
 fn qwen4_lane_request_supported(
     msg: &serde_json::Value,
     sampling: &hipfire_engine::scheduler::BatchSampling,
 ) -> bool {
     use serde_json::Value;
-    let tools_ok = match msg.get("tools") {
-        None => true,
-        Some(Value::Array(a)) => a.is_empty(),
-        Some(_) => false,
-    };
     let images_ok = !hipfire_engine::prompt::wire_has_image(msg);
     let logprobs_ok = matches!(msg.get("logprobs"), None | Some(Value::Bool(false)))
         && matches!(msg.get("top_logprobs"), None | Some(Value::Null))
         && sampling.repeat_penalty == 1.0
         && sampling.presence_penalty == 0.0
         && sampling.frequency_penalty == 0.0;
-    tools_ok && images_ok && logprobs_ok
+    images_ok && logprobs_ok
 }
 
 /// Qwen4 load-ack fields: `fn-lanes` route, exact lanes (native MTP lanes
@@ -5732,10 +5733,7 @@ pub fn is_qwen_ep_batch_request_eligible(
     // Staged `batch` above is the admission: staging already passed the full
     // `validate_ep_batch_compatibility` (embd/lm_head/all-global-experts).
     let has_image = hipfire_engine::prompt::wire_has_image(msg);
-    let has_tools = msg
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
+    let has_tools = !request_tools_batchable(msg);
     let has_stop = request_has_stop(msg);
     if has_image || has_tools || has_stop {
         return false;
@@ -7184,7 +7182,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_lane_request_gate_refuses_penalties_tools_images_logprobs() {
+    fn qwen4_lane_request_gate_refuses_penalties_images_logprobs() {
         use serde_json::json;
         let neutral = qwen4_neutral_sampling();
         assert!(qwen4_lane_request_supported(&json!({}), &neutral));
@@ -7221,10 +7219,6 @@ mod tests {
             assert!(!qwen4_lane_request_supported(&json!({}), s), "{s:?}");
         }
         for refused in [
-            json!({"tools": [{"type": "function"}]}),
-            json!({"tools": {"type": "function"}}),
-            json!({"tools": "none"}),
-            json!({"tools": null}),
             json!({"image": "x"}),
             json!({"image_base64": "x"}),
             json!({"images_base64": ["x"]}),
@@ -8983,11 +8977,13 @@ mod tests {
         );
     }
 
-    /// A lane runs without tools: only an absent `tools` or an empty array
-    /// may batch. Any other value stays sequential, where the singleton
-    /// serves it or rejects it (`{}` and `null` are invalid there).
+    /// One tools rule for every batch gate: absent, `null` or an empty array
+    /// batch (the singleton treats them as no tools); a non-empty array or a
+    /// malformed value stays sequential, where the singleton serves or
+    /// rejects it.
     #[test]
-    fn lane_shape_admits_only_absent_or_empty_tools() {
+    fn batch_gates_admit_only_absent_null_or_empty_tools() {
+        use serde_json::json;
         let model = LoadedModel::skeleton(
             15,
             hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
@@ -9000,18 +8996,30 @@ mod tests {
             None,
             None,
         );
-        let shape = |tools: Option<serde_json::Value>| {
-            let mut msg = serde_json::json!({"prompt": "hi"});
+        let msg = |tools: Option<serde_json::Value>| {
+            let mut msg = json!({"prompt": "hi"});
             if let Some(t) = tools {
                 msg["tools"] = t;
             }
-            lane_request_shape_ok(&msg, &model, true)
+            msg
         };
-        assert!(shape(None));
-        assert!(shape(Some(serde_json::json!([]))));
-        assert!(!shape(Some(serde_json::json!({}))));
-        assert!(!shape(Some(serde_json::Value::Null)));
-        assert!(!shape(Some(serde_json::json!([{"type": "function"}]))));
+        for (tools, batches) in [
+            (None, true),
+            (Some(serde_json::Value::Null), true),
+            (Some(json!([])), true),
+            (Some(json!({})), false),
+            (Some(json!("none")), false),
+            (Some(json!({"type": "function"})), false),
+            (Some(json!([{"type": "function"}])), false),
+        ] {
+            let m = msg(tools.clone());
+            assert_eq!(request_tools_batchable(&m), batches, "{tools:?}");
+            assert_eq!(
+                lane_request_shape_ok(&m, &model, true),
+                batches,
+                "{tools:?}"
+            );
+        }
     }
 
     #[test]

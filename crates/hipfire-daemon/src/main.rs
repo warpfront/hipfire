@@ -3382,8 +3382,11 @@ fn main() {
                 // `JinjaChatFrame::render()` single-turn path.
                 //
                 // Parse errors emit a structured error event and skip the
-                // request (rather than silently dropping the fields).
-                let tools_json: Option<Vec<serde_json::Value>> = match msg.get("tools") {
+                // request (rather than silently dropping the fields). `null`
+                // is absent, as in the serve layer and the batch gates
+                // (`request_tools_batchable`).
+                let tools_field = msg.get("tools").filter(|v| !v.is_null());
+                let tools_json: Option<Vec<serde_json::Value>> = match tools_field {
                     Some(v) => match serde_json::from_value::<Vec<serde_json::Value>>(v.clone()) {
                         Ok(t) => (!t.is_empty()).then_some(t),
                         Err(e) => {
