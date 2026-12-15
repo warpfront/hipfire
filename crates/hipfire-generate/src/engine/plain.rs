@@ -204,11 +204,7 @@ impl PlainStream {
         host: &mut Host<'_>,
         token: u32,
     ) -> Result<(Verdict, Vec<u32>), String> {
-        // `Work::Decode` already ran `token` through the trunk (advancing the
-        // KV position by 1). Keep `host.conversation` and `*host.seq_pos` in
-        // lockstep with the device KV on EOS too (matching `ChatMlStream`) so
-        // multi-turn prefix reuse and resident-to-lane `park` see the exact
-        // resident token count.
+        // Like ChatML, commit EOS so the final KV row matches the reusable prefix.
         host.conversation.push(token);
         *host.seq_pos += 1;
         if eos.contains(&token) {
@@ -871,6 +867,7 @@ mod tests {
             cached_tokens: 0,
             generated: 5,
             prefill_ms: 12.34,
+            ttft_ms: 13.0,
             decode_ms: 45.67,
             total_ms: 58.04,
         };
