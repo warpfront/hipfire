@@ -16,15 +16,16 @@
 //! [`forward_lane_rows`](crate::forward::forward_lane_rows): each row runs
 //! the decode trunk on its own lane, and one LM head projection reads the
 //! head (the largest weight of a token) once for all rows. Rows of the
-//! `serve.batch_exact` class and lone rows run the one-row
-//! [`decode_step_device`] on their lane instead.
+//! `serve.batch_exact` class join it only when it is row-exact (at most
+//! [`FEW_ROW_ROUTE_ROWS`] rows); they and lone rows run the one-row
+//! [`decode_step_device`] on their lane otherwise.
 
 use crate::bundle::MapleBundle;
 use crate::forward::{decode_step_device, forward_batch_device, forward_batch_supported, view};
 use crate::maple::MapleState;
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
-use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
+use hipfire_runtime::batch_exact::{class_row_exact, ExactAck, LanePhase};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
     dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick, LaneTransferError, MeshFamily,
@@ -38,6 +39,7 @@ use hipfire_runtime::multi_gpu::executor::{
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::spec::Speculator;
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
+use rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS;
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -214,12 +216,29 @@ impl MapleBundle {
     }
 
     pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
-        self.lanes.as_ref().map(|l| {
-            ExactAck::of(l.sampled, row_budget, |phase, rows, class| {
-                decode_lane_row_exact(true, l.exact, phase, rows, class)
-            })
-        })
+        self.lanes
+            .as_ref()
+            .map(|l| lane_exact_ack(l.exact, row_budget))
     }
+}
+
+/// The lanes' exactness ack. Maple forces greedy (`generate_maple` ignores
+/// the sampling fields), so its lanes never hold a seeded sampled row,
+/// whatever the staging's `sampled` says.
+fn lane_exact_ack(mode: LaneRowExact, row_budget: usize) -> ExactAck {
+    ExactAck::of(false, row_budget, |phase, rows, class| {
+        phase != LanePhase::Decode || shared_step_row_exact(rows) || class_row_exact(mode, class)
+    })
+}
+
+/// Whether a shared lane step of `rows` gives each row the singleton's bits:
+/// at most [`FEW_ROW_ROUTE_ROWS`] rows. Each row runs the one-row decode
+/// kernels on its lane, and the shared head takes the few-row projection,
+/// whose rows are bitwise the one-row GEMV (`maple_lane_parity` proves both
+/// on the fixture). A wider step can drift, so its exact-class rows run the
+/// one-row decode.
+fn shared_step_row_exact(rows: usize) -> bool {
+    rows <= FEW_ROW_ROUTE_ROWS
 }
 
 impl MeshFamily for MapleBundle {
@@ -267,14 +286,18 @@ impl MeshFamily for MapleBundle {
         self.state.n_tokens
     }
 
-    /// Every turn starts cold, as `generate_maple` does.
-    fn begin_prompt(&mut self, gpus: &mut Gpus, _prompt: &[u32], reused: usize) -> Result<()> {
+    /// Every turn starts cold, as `generate_maple` does: no committed row.
+    /// The KV rows are not cleared (that costs 1.6 ms at `max_seq` 8192 on
+    /// gfx1151 before the first token): attention reads only rows below the
+    /// position, as on a lane, whose stale rows past its position stay too.
+    fn begin_prompt(&mut self, _gpus: &mut Gpus, _prompt: &[u32], reused: usize) -> Result<()> {
         if reused != 0 {
             return Err(format!(
                 "maple keeps no session to reuse {reused} rows from"
             ));
         }
-        self.state.reset(device(gpus)?)
+        self.state.n_tokens = 0;
+        Ok(())
     }
 
     /// The legacy cadence: `MAPLE_PREFILL_CHUNK` chunks from the prompt start,
@@ -623,8 +646,11 @@ impl MeshLanes for MapleBundle {
                     .ok_or_else(|| format!("no maple lane holds request {tag}"))
             })
             .collect::<Result<Vec<_>>>()?;
+        // An exact-class row joins the shared step only when that step is
+        // row-exact; otherwise it runs the one-row decode below.
+        let row_exact = shared_step_row_exact(rows.len());
         let shared: Vec<usize> = (0..rows.len())
-            .filter(|&i| !class_row_exact(staged.exact, rows[i].2.class()))
+            .filter(|&i| row_exact || !class_row_exact(staged.exact, rows[i].2.class()))
             .collect();
         let vocab = config.vocab_size;
         let mut outs: Vec<Option<DecodeOut>> = rows.iter().map(|_| None).collect();
@@ -662,7 +688,7 @@ impl MeshLanes for MapleBundle {
             }
         }
 
-        // Lone rows, and exact-class rows when the shared step can drift: the
+        // Lone rows, and exact-class rows of a step that can drift: the
         // one-row decode on the lane's KV, swapped into the resident state.
         for (i, &(_, token, pick)) in rows.iter().enumerate() {
             if outs[i].is_some() {
@@ -709,6 +735,23 @@ mod tests {
     use hipfire_runtime::mesh_placement::BandPlacement;
     use hipfire_runtime::mesh_split::split_program;
     use hipfire_runtime::weight_manifest::plan_manifest;
+
+    /// A shared step of up to `FEW_ROW_ROUTE_ROWS` rows is row-exact, so an
+    /// exact mode is exact up to that row budget even under `off`; past it
+    /// only the exact class is. Sampled requests are greedy on Maple, so the
+    /// ack never waits on a seeded sampled class.
+    #[test]
+    fn lane_exact_ack_follows_the_row_exact_step_and_forced_greedy() {
+        use LaneRowExact::{Greedy, GreedySeeded, Off};
+        let ack = |mode, budget| {
+            let a = lane_exact_ack(mode, budget);
+            (a.exact, a.exact_greedy)
+        };
+        assert_eq!(ack(Off, FEW_ROW_ROUTE_ROWS), (true, true));
+        assert_eq!(ack(Off, FEW_ROW_ROUTE_ROWS + 1), (false, false));
+        assert_eq!(ack(Greedy, FEW_ROW_ROUTE_ROWS + 1), (true, true));
+        assert_eq!(ack(GreedySeeded, 64), (true, true));
+    }
 
     /// Every output mode of the Maple program plans on a one-owner mesh (the
     /// engine's `MeshRunner::begin`) with the KV state manifest alone.

@@ -49,6 +49,10 @@ name = "maple_kld"
 required-features = ["lab"]
 
 [[example]]
+name = "maple_lane_parity"
+required-features = ["lab"]
+
+[[example]]
 name = "maple_perplexity"
 required-features = ["lab"]
 
