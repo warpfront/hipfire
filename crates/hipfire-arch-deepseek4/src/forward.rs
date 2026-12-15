@@ -7826,8 +7826,8 @@ fn forward_prefill_batch_chunk_impl(
 #[path = "lane_inputs.rs"]
 mod lane_inputs;
 
-/// One single-device AR epoch, in request order. Use only with batch exactness
-/// off: the rows projections and MoE can differ from singleton decode.
+/// One single-device AR epoch with F32 compressor caches, in request order.
+/// Use only with batch exactness off: projections and MoE can differ from singleton decode.
 /// Each state owns its caches and next position. On success each advances once.
 /// After a dispatch error discard the affected caches; this is not a verify tape.
 pub fn forward_lane_rows(
@@ -7858,6 +7858,9 @@ pub fn forward_lane_rows(
         return Err("DeepSeek V4 lanes require single-device gfx1151 AR without capture".into());
     }
     for (state, &token) in states.iter().zip(tokens) {
+        if state.compressor_cache_dtype != DType::F32 {
+            return Err("DeepSeek V4 lanes require F32 compressor caches".into());
+        }
         if token as usize >= cfg.vocab_size || state.n_tokens >= i32::MAX as u64 {
             return Err(format!(
                 "invalid DeepSeek V4 token {token} at {}",

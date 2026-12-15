@@ -149,6 +149,67 @@ fn check_writes(gpu: &Gpu, cfg: &DeepseekV4Config, s: &DeepseekV4State, before: 
     }
 }
 
+fn recurrent(gpu: &Gpu, s: &DeepseekV4State) -> Vec<(usize, Vec<f32>)> {
+    let mut rows = Vec::new();
+    for idx in &s._indexer {
+        for t in [
+            &idx.main_kv_state,
+            &idx.main_score_state,
+            &idx.indexer_kv_state,
+            &idx.indexer_score_state,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            rows.push((t.shape[1], gpu.download_f32(t).unwrap()));
+        }
+    }
+    rows
+}
+
+fn check_recurrent(
+    before: &[(usize, Vec<f32>)],
+    after: &[(usize, Vec<f32>)],
+    single_before: &[(usize, Vec<f32>)],
+    single_after: &[(usize, Vec<f32>)],
+) {
+    assert_eq!(before.len(), after.len());
+    assert_eq!(single_before.len(), after.len());
+    assert_eq!(single_after.len(), after.len());
+    let mut peak = 0.0_f64;
+    for (i, (width, values)) in after.iter().enumerate() {
+        let mut writes = 0;
+        for (row, a) in values.chunks_exact(*width).enumerate() {
+            let range = row * width..(row + 1) * width;
+            let b = &single_after[i].1[range.clone()];
+            let changed = a != &before[i].1[range.clone()];
+            assert_eq!(
+                changed,
+                b != &single_before[i].1[range],
+                "tensor {i} row {row}"
+            );
+            if !changed {
+                continue;
+            }
+            writes += 1;
+            let mut error = 0.0;
+            let mut norm = 0.0;
+            for (&x, &y) in a.iter().zip(b) {
+                error += f64::from(x - y).powi(2);
+                norm += f64::from(y).powi(2);
+            }
+            let relative = (error / norm).sqrt();
+            assert!(
+                relative <= 0.02,
+                "tensor {i} row {row} relative L2 {relative}"
+            );
+            peak = peak.max(relative);
+        }
+        assert!(writes > 0, "missing recurrent write in tensor {i}");
+    }
+    eprintln!("recurrent tensors={} peak relative L2={peak}", after.len());
+}
+
 fn check_rank(
     gpu: &Gpu,
     cfg: &DeepseekV4Config,
@@ -260,6 +321,19 @@ fn staggered() {
     let mut pbs = PrefillBatchScratch::new(&mut gpu, &cfg, 128).unwrap();
     let positions = [2, 127, 2051, 4095];
     let mut lanes = positions.map(|_| DeepseekV4State::new(&cfg).unwrap());
+    lanes[1].compressor_cache_dtype = rdna_compute::DType::F16;
+    let err = forward::forward_lane_rows(
+        &cfg,
+        &weights,
+        &mut lanes.each_mut(),
+        &mut gpu,
+        &mut pbs,
+        &[1; 4],
+    )
+    .unwrap_err();
+    assert!(err.contains("F32"));
+    assert!(lanes.iter().all(|s| s.n_tokens == 0));
+    lanes[1].compressor_cache_dtype = rdna_compute::DType::F32;
     for (i, n) in positions.into_iter().enumerate() {
         let prefix: Vec<_> = (0..n)
             .map(|p| ((7919 * p + i * 31 + 42) % cfg.vocab_size) as u32)
@@ -333,8 +407,20 @@ fn staggered() {
             for s in [&mut controls[0], &mut singles[0]] {
                 std::mem::replace(s, DeepseekV4State::new(&cfg).unwrap()).free_gpu(&mut gpu);
             }
+            forward::ensure_compressor_capacity(&cfg, &mut singles[0], &mut gpu, 1).unwrap();
+            for layer in 0..cfg.num_hidden_layers {
+                crate::rows_program::ensure_rows_layer(
+                    &cfg,
+                    &weights,
+                    &mut singles[0],
+                    &mut gpu,
+                    layer,
+                )
+                .unwrap();
+            }
         }
         let mut before = lanes.each_ref().map(|s| write_targets(&gpu, &cfg, s));
+        let prior = lanes.each_ref().map(|s| recurrent(&gpu, s));
         let tokens = [1234, 8789, 405, 945].map(|t| t + epoch as u32);
         let mut order = [0, 1, 2, 3];
         order.rotate_right((epoch % 2) + 1);
@@ -364,9 +450,16 @@ fn staggered() {
         .unwrap();
         for (row, i) in order.into_iter().enumerate() {
             let pos = singles[i].n_tokens as u32;
+            let single_before = recurrent(&gpu, &singles[i]);
             let expected =
                 forward::decode_step(&cfg, &weights, &mut singles[i], &mut gpu, tokens[i], pos)
                     .unwrap();
+            check_recurrent(
+                &prior[i],
+                &recurrent(&gpu, &lanes[i]),
+                &single_before,
+                &recurrent(&gpu, &singles[i]),
+            );
             for s in [&lanes[i], &singles[i], &controls[i]] {
                 assert_eq!(s.n_tokens, u64::from(pos) + 1);
             }
@@ -386,6 +479,11 @@ fn staggered() {
                     rms(&prompt_logits, &expected),
                     rms(&actual[row], &one_logits)
                 );
+                assert!(actual[row]
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(one_logits.iter().map(|x| x.to_bits())));
+                assert!(rms(&one_logits, &expected) <= 0.01);
             }
             let data = snapshot(&gpu, &cfg, &lanes[i]);
             let reference = snapshot(&gpu, &cfg, &singles[i]);
@@ -416,7 +514,8 @@ fn staggered() {
                     .eq(control[i].iter().map(|x| x.to_bits())),
                 "logits depend on row at epoch {epoch} lane {i}"
             );
-            assert!(rms < 0.5, "singleton logit RMS {rms}");
+            assert!(rms <= 0.01, "singleton logit RMS {rms}");
+            assert_eq!(top(logits), top(&expected));
         }
     }
 }
