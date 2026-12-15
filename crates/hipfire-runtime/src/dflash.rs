@@ -6236,7 +6236,7 @@ pub fn selector_readback_with(
     let mut host_proj = vec![0f32; rows * rank];
     let mut ids_bytes = vec![0u8; rows * k * 4];
     let mut vals_bytes = vec![0u8; rows * k * 4];
-    gpu.dtoh_stream_ordered_batch(&mut [
+    gpu.dtoh_pinned_batch(&mut [
         (&proj_slice.buf, f32_bytes_mut(&mut host_proj)),
         (&ids_slice.buf, &mut ids_bytes[..]),
         (&vals_slice.buf, &mut vals_bytes[..]),
@@ -6259,7 +6259,7 @@ pub fn selector_readback_with(
                 return Err(hip_bridge::HipError::new(0, "logits buffer too small"));
             }
             gpu.topk_values_batched_f32(&logits, &ids_slice, &vals_slice, vocab, k, rows)?;
-            gpu.dtoh_stream_ordered_batch(&mut [
+            gpu.dtoh_pinned_batch(&mut [
                 (&ids_slice.buf, &mut ids_bytes[..]),
                 (&vals_slice.buf, &mut vals_bytes[..]),
             ])?;

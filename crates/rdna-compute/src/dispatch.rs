@@ -9549,6 +9549,52 @@ impl Gpu {
         self.take_device_wait_error()
     }
 
+    /// [`Self::dtoh_stream_ordered_batch`] through the reusable pinned buffer: every part is
+    /// queued as an async copy on [`Self::steady_copy_stream`] (the null stream when there is
+    /// none) and the host waits once, then copies out. One wait instead of one per part; the
+    /// plain batch when the pinned readback is off, a graph is captured or a replay records.
+    #[track_caller]
+    pub fn dtoh_pinned_batch(
+        &self,
+        parts: &mut [(&hip_bridge::DeviceBuffer, &mut [u8])],
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !self.steady_readback_pinned_on || self.graphs.capture_mode || self.replay.is_recording()
+        {
+            return self.dtoh_stream_ordered_batch(parts);
+        }
+        let total: usize = parts.iter().map(|(_, dst)| dst.len()).sum();
+        let stream = self.steady_copy_stream();
+        let mut guard = self
+            .steady_readback_pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|b| b.size() < total) {
+            // First use or (rare) growth; the old buffer drains in its Drop.
+            *guard = None;
+            *guard = Some(self.hip.transfer_buffer(total.max(64 * 1024))?);
+        }
+        let buf = guard.as_mut().expect("pinned readback buffer");
+        let mut offset = 0;
+        for (src, dst) in parts.iter() {
+            if let Err(error) = buf.download_async(&self.hip, src, offset, dst.len(), stream) {
+                // Retire the copies already queued before reporting the failure.
+                let _ = buf.complete(&self.hip);
+                return Err(error);
+            }
+            offset += dst.len();
+        }
+        buf.complete(&self.hip)?;
+        let bytes = buf.as_bytes_mut();
+        let mut offset = 0;
+        for (_, dst) in parts.iter_mut() {
+            dst.copy_from_slice(&bytes[offset..offset + dst.len()]);
+            offset += dst.len();
+        }
+        drop(guard);
+        self.take_device_wait_error()
+    }
+
     /// The active stream, which the steady-state copies run on; `None` (no active stream) puts
     /// them on the legacy null stream. A blocking copy on the null stream enqueues a packet on
     /// its own hardware queue that

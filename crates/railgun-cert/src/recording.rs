@@ -845,7 +845,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "steady-copy-pinned-staging",
         predicates: &[IsRecording, CaptureMode],
-        condition: "Gpu::dtoh_stream_ordered (HIPFIRE_STEADY_READBACK_PINNED): outside capture / recording the steady-stream D2H lands in the Gpu's reusable pinned buffer, then one wait and a host copy-out; while capturing or recording the pageable async D2H plus one wait as before. mtp_gpu.rs upload_token_ids: outside capture / recording the head token ids stage through a pinned fenced LaneTokenRing slot with no host wait; while capturing or recording Gpu::upload_stream_ordered as before (a captured copy bakes its host pointer, and a ring slot rotates)",
+        condition: "Gpu::dtoh_stream_ordered (HIPFIRE_STEADY_READBACK_PINNED): outside capture / recording the steady-stream D2H lands in the Gpu's reusable pinned buffer, then one wait and a host copy-out; while capturing or recording the pageable async D2H plus one wait as before. Gpu::dtoh_pinned_batch (the DFlash2 selector readback): outside capture / recording every part is an async D2H into that same pinned buffer at its own offset with one wait and one host copy-out; while capturing or recording (or with the pinned readback off) it is Gpu::dtoh_stream_ordered_batch, one copy per part, as before. mtp_gpu.rs upload_token_ids: outside capture / recording the head token ids stage through a pinned fenced LaneTokenRing slot with no host wait; while capturing or recording Gpu::upload_stream_ordered as before (a captured copy bakes its host pointer, and a ring slot rotates)",
         effect: LaunchMechanism,
         switches: "pinned vs pageable host staging of the same steady-stream copy; same bytes",
         kernels: &[],
@@ -3688,6 +3688,12 @@ pub const SITES: &[Site] = &[
     Site {
         file: "rdna-compute/src/dispatch.rs",
         function: "dtoh_stream_ordered",
+        occurrences: 2,
+        decisions: &["steady-copy-pinned-staging"],
+    },
+    Site {
+        file: "rdna-compute/src/dispatch.rs",
+        function: "dtoh_pinned_batch",
         occurrences: 2,
         decisions: &["steady-copy-pinned-staging"],
     },

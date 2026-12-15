@@ -1,0 +1,3 @@
+### Performance: the DFlash2 selector reads its three tensors in one pinned wait
+
+- **Faster DFlash2 draft window.** The selector readback copied the projection, the top-K ids and the top-K values to the host with three blocking null-stream copies (three host round trips) whenever no stream is active, which is the Qwen4 DFlash2 route. `Gpu::dtoh_pinned_batch` queues the three copies as async copies into the reusable pinned readback buffer and waits once, then copies out; it is the plain batch when the pinned readback is off (`HIPFIRE_STEADY_READBACK_PINNED=0`), a graph is captured or a replay records. The bytes read are identical, so the selected candidates and every output are unchanged.
