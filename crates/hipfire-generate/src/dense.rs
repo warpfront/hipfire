@@ -214,6 +214,7 @@ pub fn ds4_cache_action(
 /// Callers must pass host fields reborrowed from `LoadedModel` separately from
 /// `state` (which is already borrowed from `m.state` as `ModelState::Deepseek4`).
 pub fn ds4_ar_client_abort(
+    on_engine: bool,
     stdout: &mut impl std::io::Write,
     id: &str,
     seq_pos: &mut usize,
@@ -240,6 +241,11 @@ pub fn ds4_ar_client_abort(
     let epilogue = fail_closed_epilogue_after_sync(spec_reset, fail_closed_device_sync(gpu));
     if epilogue.rolled_back {
         gpu.replay.begin_replay_observation_window();
+        let route = crate::ar::GenerationRoute::Deepseek4Ar;
+        if on_engine {
+            crate::ar::emit_engine_cancel(route, stdout, id, completion_tokens);
+            return;
+        }
     }
     emit_spec_cancel_after_rollback(stdout, id, completion_tokens, &epilogue);
 }
@@ -829,6 +835,15 @@ pub fn generate_deepseek4(
             return;
         }
     };
+    use crate::engine::{self, Exit, Finish};
+    let on_engine = engine::runs_on_engine(crate::ar::GenerationRoute::Deepseek4Ar)
+        && match engine::deepseek4_admits(m) {
+            Ok(()) => true,
+            Err(reason) => {
+                engine::fell_back(id, engine::Fallback::EngineToLegacy, &reason);
+                false
+            }
+        };
     // The single-GPU ds4 bundle (config/weights/state/eos/pbs) lives in `Deepseek4Bundle`.
     // `pbs` is now inside the bundle so we downcast once and split fields disjointly.
     let Some(b) = m.state.as_mut().and_then(|s| {
@@ -1167,6 +1182,7 @@ pub fn generate_deepseek4(
     // Prefill-complete abort observation (full route reset, not cursor-only).
     if check_abort(id) {
         ds4_ar_client_abort(
+            on_engine,
             stdout,
             id,
             &mut m.seq_pos,
@@ -1181,7 +1197,6 @@ pub fn generate_deepseek4(
         return;
     }
 
-    let mut generated_count: usize = 0;
     let decode_t0 = Instant::now();
     let pos_after_prefill = state.n_tokens as u32;
 
@@ -1337,7 +1352,6 @@ pub fn generate_deepseek4(
         }
         let mut next_tok: u32 =
             deepseek4::sampling::sample_token(&first_logits, temp, top_k, top_p, &mut rng);
-        let mut pos = pos_after_prefill;
         // Token-cache capture for the prefix-cache replay path. We
         // mirror the parser events into local accumulators so that —
         // after decode completes — we can fingerprint the just-emitted
@@ -1370,22 +1384,7 @@ pub fn generate_deepseek4(
         // parser (and the client) never sees half a code point as U+FFFD.
         let mut text_stream = TokenTextStream::new();
 
-        while generated_count < max_tokens && next_tok != eos_tok {
-            if check_abort(id) {
-                ds4_ar_client_abort(
-                    stdout,
-                    id,
-                    &mut m.seq_pos,
-                    &mut m.conversation_tokens,
-                    &mut m.prefill_checkpoints,
-                    &mut m.dflash_checkpoints,
-                    &mut m.speculator,
-                    gpu,
-                    state,
-                    generated_count,
-                );
-                return;
-            }
+        let mut decode = |next_tok: u32, generated_count: usize| {
             let frag = text_stream.push(tokenizer, next_tok);
             for ev in parser.feed(&frag) {
                 absorb_event(&ev);
@@ -1404,36 +1403,68 @@ pub fn generate_deepseek4(
                 // Grammar masks come from per-token decoded text; advance on the same.
                 matcher.advance(&tokenizer.decode(&[next_tok]));
             }
-            generated_count += 1;
-            match deepseek4::forward::decode_step_with_graph(
-                cfg, weights, state, gpu, next_tok, pos,
-            ) {
-                Ok(mut logits) => {
-                    if grammar_active && !matcher.is_free() {
-                        matcher.token_mask(&decoded_vocab, &mut grammar_mask);
-                        deepseek4::grammar::Matcher::apply_mask_to_logits(
-                            &grammar_mask,
-                            &mut logits,
-                        );
+            let pos = pos_after_prefill + generated_count as u32;
+            let mut logits =
+                deepseek4::forward::decode_step_with_graph(cfg, weights, state, gpu, next_tok, pos)
+                    .map_err(|e| format!("deepseek4decode failed: {e:?}"))?;
+            if grammar_active && !matcher.is_free() {
+                matcher.token_mask(decoded_vocab, &mut grammar_mask);
+                deepseek4::grammar::Matcher::apply_mask_to_logits(&grammar_mask, &mut logits);
+            }
+            Ok(deepseek4::sampling::sample_token(
+                &logits, temp, top_k, top_p, &mut rng,
+            ))
+        };
+        let exit = if on_engine {
+            engine::drive_host_picks(
+                prompt_ids.len(),
+                lcp,
+                max_tokens,
+                next_tok,
+                eos_tok,
+                || check_abort(id),
+                decode,
+            )
+        } else {
+            'legacy: {
+                for index in 0..max_tokens {
+                    if next_tok == eos_tok {
+                        break 'legacy Exit::Finished(Finish::Stop);
                     }
-                    next_tok =
-                        deepseek4::sampling::sample_token(&logits, temp, top_k, top_p, &mut rng);
-                    pos += 1;
+                    if check_abort(id) {
+                        break 'legacy Exit::Aborted;
+                    }
+                    next_tok = match decode(next_tok, index) {
+                        Ok(token) => token,
+                        Err(error) => break 'legacy Exit::Failed(error),
+                    };
                 }
-                Err(e) => {
-                    // Post-gen_start operation failure: complete rollback +
-                    // one correlated fail-closed error (no `done`, no cache).
-                    let ep = production_fail_closed_rollback(m, gpu, None, None);
-                    emit_fail_closed_error(
-                        stdout,
-                        Some(id),
-                        &format!("deepseek4decode failed: {e:?}"),
-                        "internal",
-                        false,
-                        &ep,
-                    );
-                    return;
-                }
+                Exit::Finished(Finish::Length)
+            }
+        };
+        let generated_count = m.conversation_tokens.len() - decode_start_tokens_idx;
+        match exit {
+            Exit::Finished(_) => {}
+            Exit::Aborted => {
+                ds4_ar_client_abort(
+                    on_engine,
+                    stdout,
+                    id,
+                    &mut m.seq_pos,
+                    &mut m.conversation_tokens,
+                    &mut m.prefill_checkpoints,
+                    &mut m.dflash_checkpoints,
+                    &mut m.speculator,
+                    gpu,
+                    state,
+                    generated_count,
+                );
+                return;
+            }
+            Exit::Failed(error) => {
+                let ep = production_fail_closed_rollback(m, gpu, None, None);
+                emit_fail_closed_error(stdout, Some(id), &error, "internal", false, &ep);
+                return;
             }
         }
         // Flush any buffered partial markers / content.
@@ -1457,6 +1488,7 @@ pub fn generate_deepseek4(
                             // Final mid-turn abort observation before terminal classification.
         if check_abort(id) {
             ds4_ar_client_abort(
+                on_engine,
                 stdout,
                 id,
                 &mut m.seq_pos,
@@ -1531,6 +1563,7 @@ pub fn generate_deepseek4(
             "total_ms": total_ms,
             "finish_reason": finish_reason,
             "drafter": "ar",
+            "loop": if on_engine { "engine" } else { "legacy" },
             "attempt_id": active_attempt_id(),
         });
         // Stage canonical calls before handshake; no post-commit tool_calls event.
@@ -1540,6 +1573,7 @@ pub fn generate_deepseek4(
         let effects = decision.commit_effects(!wire_tool_calls.is_empty(), store_cache);
         if !effects.emit_done {
             ds4_ar_client_abort(
+                on_engine,
                 stdout,
                 id,
                 &mut m.seq_pos,

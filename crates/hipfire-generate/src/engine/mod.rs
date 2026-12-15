@@ -59,6 +59,7 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Qwen2Spec,
     crate::ar::GenerationRoute::DotsOcr,
     crate::ar::GenerationRoute::MapleAr,
+    crate::ar::GenerationRoute::Deepseek4Ar,
 ];
 
 /// How a request left the route it asked for on the engine loop. Each step is
@@ -124,8 +125,8 @@ pub fn loaded_ack(
 }
 
 /// Whether this load's default route (`ar` without a speculator, `verify` with
-/// one) runs on the engine loop on `gpu`. Uses the same route allowlist and
-/// `MeshFamily::admit` check as [`loaded_ack`] and [`run::run`].
+/// one) runs on the engine loop on `gpu`. Uses the route allowlist and
+/// route-specific load admission, as does [`loaded_ack`].
 pub fn load_admits_default_route(
     m: &mut hipfire_loader::LoadedModel,
     gpu: &mut rdna_compute::Gpu,
@@ -143,7 +144,45 @@ pub fn load_admits_default_route(
     if !runs_on_engine(route) {
         return Err(format!("route {} has no engine loop", route.name()));
     }
-    run::load_admits(m, gpu, spec)
+    load_admits_for_route(m, gpu, route, spec)
+}
+
+fn load_admits_for_route(
+    m: &mut hipfire_loader::LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    route: crate::ar::GenerationRoute,
+    spec: bool,
+) -> Result<(), String> {
+    if route == crate::ar::GenerationRoute::Deepseek4Ar {
+        if spec {
+            return Err("DeepSeek4 verification keeps the legacy loop".into());
+        }
+        deepseek4_admits(m)
+    } else {
+        run::load_admits(m, gpu, spec)
+    }
+}
+
+/// Whether this load can run a single-device DeepSeek4 AR request on the
+/// engine loop. DeepSeek4 uses its bundle and prefill scratch, not a
+/// `MeshFamily`.
+pub(crate) fn deepseek4_admits(m: &hipfire_loader::LoadedModel) -> Result<(), String> {
+    if m.ep.is_some() {
+        return Err("DeepSeek4 EP keeps the legacy loop".into());
+    }
+    if m.pp > 1 || m.pp_gpus.is_some() {
+        return Err("DeepSeek4 pipeline parallel keeps the legacy loop".into());
+    }
+    let Some(bundle) = m.deepseek4() else {
+        return Err("the model has no single-device DeepSeek4 bundle".into());
+    };
+    if bundle.pbs.is_none() {
+        return Err("DeepSeek4 prefill scratch is missing".into());
+    }
+    if m.tokenizer.is_none() {
+        return Err("the model has no tokenizer".into());
+    }
+    Ok(())
 }
 
 /// Decide `generation.engine_loop = auto` for `model` (the loaded model, or
@@ -236,7 +275,7 @@ fn capabilities(
         }
     };
     let ar_route = route(m, None);
-    let ar = on_engine(ar_route).and_then(|()| run::load_admits(m, gpu, false));
+    let ar = on_engine(ar_route).and_then(|()| load_admits_for_route(m, gpu, ar_route, false));
     let mut ar = decision(ar);
     ar["route"] = ar_route.name().into();
     let drafter = m.speculator.as_deref().map(|drafter| {
@@ -286,10 +325,10 @@ fn capabilities(
             verify
         }
     };
-    let session_reuse = m
-        .state
-        .as_deref()
-        .is_some_and(|state| state.session_cache_attached());
+    let session_reuse = m.deepseek4().is_some_and(|bundle| bundle.pbs.is_some())
+        || m.state
+            .as_deref()
+            .is_some_and(|state| state.session_cache_attached());
     let lanes = crate::batch::engine_lanes_route(m)
         .and_then(|_| m.state.as_deref_mut()?.mesh_family()?.mesh_lanes())
         .map_or(serde_json::Value::Null, |lanes| {
@@ -913,6 +952,20 @@ pub fn drive(
     forwards: &mut impl Forwards,
     emit: &mut (impl Emit + ?Sized),
 ) -> Exit {
+    drive_steps(
+        run,
+        emit,
+        |io| io.aborted(),
+        |run, io| step(run, &mut Both(forwards, io)),
+    )
+}
+
+fn drive_steps<T: ?Sized>(
+    run: &mut RequestRun,
+    io: &mut T,
+    aborted: impl Fn(&T) -> bool,
+    mut advance: impl FnMut(&mut RequestRun, &mut T) -> Result<(), String>,
+) -> Exit {
     loop {
         if run.interrupted {
             return Exit::Aborted;
@@ -920,13 +973,50 @@ pub fn drive(
         if let Work::Done(finish) = run.next_work() {
             return Exit::Finished(finish);
         }
-        if emit.aborted() {
+        if aborted(io) {
             return Exit::Aborted;
         }
-        if let Err(error) = step(run, &mut Both(forwards, emit)) {
+        if let Err(error) = advance(run, io) {
             return Exit::Failed(error);
         }
     }
+}
+
+/// Resume after a resident prompt fill. The protocol picks each token with
+/// its grammar and RNG, emits before the forward and never runs EOS.
+pub(crate) fn drive_host_picks(
+    prompt_len: usize,
+    reused: usize,
+    budget: usize,
+    first: u32,
+    eos: u32,
+    aborted: impl Fn() -> bool,
+    mut decode: impl FnMut(u32, usize) -> Result<u32, String>,
+) -> Exit {
+    if budget == 0 {
+        return Exit::Finished(Finish::Length);
+    }
+    let mut run = RequestRun::new(prompt_len, reused, budget, SamplerConfig::greedy(), 1);
+    if let Err(error) = run.apply_prefill_pick(prompt_len, first) {
+        return Exit::Failed(error);
+    }
+    drive_steps(
+        &mut run,
+        &mut decode,
+        |_| aborted(),
+        |run, decode| {
+            let Work::Decode { token: Some(token) } = run.next_work() else {
+                return Err("expected a host token after the prompt pick".into());
+            };
+            if token == eos {
+                run.apply_decode(Next::Device, Verdict::Eos, &[], &[]);
+            } else {
+                let next = decode(token, run.generated())?;
+                run.apply_decode(Next::Top1(next), Verdict::Continue, &[], &[]);
+            }
+            Ok(())
+        },
+    )
 }
 
 /// One forward of a request and its apply: the next prompt epoch (reporting
@@ -1222,6 +1312,32 @@ mod tests {
                 !auto_runs_engine(false, false, None, arch),
                 "Raon, Inkling-2-Mini and every other family"
             );
+        }
+    }
+
+    #[test]
+    fn host_picks_run_the_last_budget_token_but_never_eos() {
+        for (budget, finish, expected) in [
+            (0, Finish::Length, &[][..]),
+            (1, Finish::Length, &[7][..]),
+            (3, Finish::Stop, &[7, 8][..]),
+        ] {
+            let mut rows = Vec::new();
+            let exit = drive_host_picks(
+                5,
+                3,
+                budget,
+                7,
+                9,
+                || false,
+                |token, index| {
+                    assert_eq!(index, rows.len());
+                    rows.push(token);
+                    Ok(token + 1)
+                },
+            );
+            assert_eq!(exit, Exit::Finished(finish));
+            assert_eq!(rows, expected);
         }
     }
 
