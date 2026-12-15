@@ -1806,9 +1806,17 @@ impl SpecTarget for Qwen4Bundle {
         scratch: &mut dyn SpecScratch,
         hidden_out: Option<&mut Vec<f32>>,
     ) -> Result<Vec<u32>, String> {
+        let hidden_out = hidden_out.filter(|_| self.dflash.is_some());
+        if hidden_out.is_some() {
+            // The capture readback is queued ahead of the head, not after the
+            // top-1 read.
+            self.arm_dflash_capture_prefetch(block.len());
+        }
         let picks =
-            self.verify_block_rows(&mut Qwen4Ops::Single(gpu), block, position, scratch, true)?;
-        if let Some(out) = hidden_out.filter(|_| self.dflash.is_some()) {
+            self.verify_block_rows(&mut Qwen4Ops::Single(gpu), block, position, scratch, true);
+        self.disarm_dflash_capture_prefetch();
+        let picks = picks?;
+        if let Some(out) = hidden_out {
             self.read_dflash_capture(gpu, block.len(), out)
                 .map_err(|error| error.to_string())?;
         }

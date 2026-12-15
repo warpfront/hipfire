@@ -1,0 +1,3 @@
+### Performance: the DFlash2 verify capture readback overlaps the lm-head
+
+- **Faster DFlash2 verify window.** `verify_block` read the captured feature rows back with a blocking pageable copy after the top-1 read, with the GPU already idle. The verify forward now queues that copy into a pinned buffer right after the body (between the last captured layer and the final hyper read), so it runs ahead of the lm-head and the host's top-1 wait covers it; `read_dflash_capture` then only waits on an already complete copy. Only the production `verify_block` window arms it (prefill advances, lane steps, recording windows and graph capture keep the blocking read). The same bytes are read from the same buffer, so no GPU work moves and no output changes.

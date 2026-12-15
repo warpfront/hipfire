@@ -30,6 +30,20 @@ pub(crate) struct Qwen4DflashTarget {
     rank: Option<Qwen4RankHead>,
     /// Building the ranked head failed once: the dense head stays for this target.
     rank_unavailable: bool,
+    /// Pinned readback of the capture rows, queued by the verify forward.
+    prefetch: std::sync::Mutex<CapturePrefetch>,
+}
+
+/// The capture rows' pinned readback. The verify forward queues the copy right
+/// after its body, so it runs ahead of the lm-head instead of after the
+/// top-1 read; [`Qwen4Bundle::read_dflash_capture`] then finds it complete.
+#[derive(Default)]
+struct CapturePrefetch {
+    /// Row count of the verify window that asked for the prefetch (0: none).
+    armed_rows: usize,
+    buffer: Option<hip_bridge::PinnedTransferBuffer>,
+    /// Bytes of the copy queued into `buffer` and not yet read (0: none).
+    queued_bytes: usize,
 }
 
 /// Device state of the ranked draft head: the MQ2 copy of the target's MQ6 `lm_head` and the
@@ -143,6 +157,7 @@ impl Qwen4Bundle {
             window: None,
             rank: None,
             rank_unavailable: false,
+            prefetch: Default::default(),
         });
     }
 
@@ -340,10 +355,90 @@ impl Qwen4Bundle {
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(out[start..].as_mut_ptr() as *mut u8, elements * 4)
         };
+        {
+            let target = self.dflash.as_ref().expect("a capture implies its target");
+            let mut prefetch = target
+                .prefetch
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let queued = std::mem::take(&mut prefetch.queued_bytes);
+            if let Some(buffer) = prefetch.buffer.as_mut().filter(|_| queued != 0) {
+                // The copy was queued ahead of the head; the top-1 read already
+                // waited past it, so this wait returns at once.
+                buffer.complete(&gpu.hip).map_err(BundleError::Hip)?;
+                if queued == bytes.len() {
+                    bytes.copy_from_slice(&buffer.as_bytes_mut()[..queued]);
+                    return gpu.take_device_wait_error().map_err(BundleError::Hip);
+                }
+            }
+        }
         gpu.hip
             .memcpy_dtoh(bytes, &capture.sub_offset(0, elements).buf)
             .map_err(BundleError::Hip)?;
         gpu.take_device_wait_error().map_err(BundleError::Hip)
+    }
+
+    /// Ask the next verify forward of `rows` rows to queue the capture
+    /// readback ahead of its head.
+    pub(crate) fn arm_dflash_capture_prefetch(&self, rows: usize) {
+        if let Some(target) = self.dflash.as_ref() {
+            target
+                .prefetch
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .armed_rows = rows;
+        }
+    }
+
+    /// Withdraw [`Self::arm_dflash_capture_prefetch`].
+    pub(crate) fn disarm_dflash_capture_prefetch(&self) {
+        self.arm_dflash_capture_prefetch(0);
+    }
+
+    /// Queue the pinned readback of `capture` (the `rows`-row view the forward
+    /// just filled) when this window armed it. Called by the forward between
+    /// its body and its head, on the stream the body ran on.
+    pub(crate) fn prefetch_dflash_capture(
+        &self,
+        gpu: &mut Gpu,
+        capture: &GpuTensor,
+        rows: usize,
+    ) -> Result<(), BundleError> {
+        let Some(target) = self.dflash.as_ref() else {
+            return Ok(());
+        };
+        let mut prefetch = target
+            .prefetch
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let bytes = rows * self.dflash_row_width() * 4;
+        if prefetch.armed_rows != rows
+            || gpu.graphs.capture_mode
+            || gpu.replay.is_recording()
+            || bytes > capture.buf.size()
+        {
+            return Ok(());
+        }
+        prefetch.armed_rows = 0;
+        if prefetch
+            .buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < bytes)
+        {
+            // First use or growth; the old buffer drains in its Drop.
+            prefetch.buffer = None;
+            prefetch.buffer = Some(
+                gpu.hip
+                    .transfer_buffer(bytes.max(64 * 1024))
+                    .map_err(BundleError::Hip)?,
+            );
+        }
+        let buffer = prefetch.buffer.as_mut().expect("pinned capture buffer");
+        buffer
+            .download_async(&gpu.hip, &capture.buf, 0, bytes, gpu.active_stream.as_ref())
+            .map_err(BundleError::Hip)?;
+        prefetch.queued_bytes = bytes;
+        Ok(())
     }
 
     /// The embedding table's row of `token`, as F32 (the drafter's raw

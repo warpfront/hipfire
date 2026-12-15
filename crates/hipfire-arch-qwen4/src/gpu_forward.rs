@@ -20184,6 +20184,13 @@ impl Qwen4GpuForward {
             // top-1, whose addresses change per request, and it runs on HIP below on
             // every route, so the tape must not replay it a second time.
             gpu.replay.mark_body_end();
+            // The capture rows are complete: queue their pinned readback now, so it
+            // runs ahead of the head and the host's top-1 wait covers it.
+            if let Some(capture) = self.layer_capture.as_ref().filter(|_| last) {
+                bundle
+                    .prefetch_dflash_capture(gpu, &capture.rows, n)
+                    .map_err(|error| invalid(error.to_string()))?;
+            }
             if let Some(requested_rows) = requested_rows.filter(|_| last && !aux.hessian_truncated) {
                 let final_hyper = final_hyper
                     .as_ref()
