@@ -12342,10 +12342,13 @@ mod mqv2_moe {
             GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_RPB
         );
         assert!(GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC.contains(&want));
-        assert!(GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC
-            .contains("void gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt(")
-            || GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC
-                .contains("HIPFIRE_MQ4G128V2_NINEPATH_KERNEL gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt"));
+        assert!(
+            GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC
+                .contains("void gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt(")
+                || GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC.contains(
+                    "HIPFIRE_MQ4G128V2_NINEPATH_KERNEL gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt"
+                )
+        );
     }
 
     #[test]

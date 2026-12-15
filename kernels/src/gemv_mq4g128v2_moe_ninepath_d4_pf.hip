@@ -14,7 +14,10 @@
 // wave), so the DRAM stream of the 4.5 MB of weights starts after the ALU
 // phase and the two never overlap. This twin
 //   1. resolves the expert id and weight pointer first,
-//   2. issues the loads of the first PF rows (4 scalar header words and 4
+//   0. issues the prologue inputs (gate / up / signs, L2 hits) FIRST: loads complete in
+//      issue order, and this ordering alone drops the kernel from 101 to 66 VGPRs (occupancy
+//      12 -> 14 waves/SIMD, so all 128 workgroups are resident at once instead of 120);
+//   2. (optional, default PF=0) issues the loads of the first PF rows (4 scalar header words and 4
 //      u16 nibble words per row per lane) before the prologue and keeps them
 //      in registers, with a scheduler barrier so the compiler cannot sink
 //      them back to their use,
@@ -26,10 +29,15 @@
 //   HIPFIRE_MQ4G128V2_NINEPATH_BF16RT  BF16-recipe rounding (the AR route)
 //   HIPFIRE_MQ4G128V2_NINEPATH_RPB     output rows per workgroup (grid = down_m / RPB)
 //   HIPFIRE_MQ4G128V2_NINEPATH_PF      rows preloaded before the prologue (0..RPB)
-//   HIPFIRE_MQ4G128V2_NINEPATH_UNROLL  unroll of the streamed row loop
-//   HIPFIRE_MQ4G128V2_NINEPATH_GLOBAL  type the weight pointer global (1) or leave it flat (0)
-//   HIPFIRE_MQ4G128V2_NINEPATH_WPE     amdgpu_waves_per_eu minimum (0 = off; caps VGPRs)
-//   HIPFIRE_MQ4G128V2_NINEPATH_MINB    __launch_bounds__ min workgroups per CU hint
+//   NINEPATH_UNROLL  unroll of the streamed row loop
+//   NINEPATH_GLOBAL  type the weight pointer global (1) or leave it flat (0)
+//   NINEPATH_TOUCH   1: touch the wave's weight tile with one dword load per
+//                    128 B line before the prologue (cache warm-up, no registers kept)
+//   NINEPATH_DIAG_*  lab-only decompositions (NOT exact): skip the activation
+//                    math / skip the weight loads
+//   NINEPATH_WPE     amdgpu_waves_per_eu minimum (0 = off; caps VGPRs)
+//   NINEPATH_MINB    __launch_bounds__ min workgroups per CU hint
+// (Lab macros are compile-time defines from the screening example, not environment variables.)
 //
 // Launch contract is the incumbent's: block 256, no dynamic LDS, 76-byte ABI.
 
@@ -42,17 +50,26 @@
 #ifndef HIPFIRE_MQ4G128V2_NINEPATH_PF
 #define HIPFIRE_MQ4G128V2_NINEPATH_PF 0
 #endif
-#ifndef HIPFIRE_MQ4G128V2_NINEPATH_UNROLL
-#define HIPFIRE_MQ4G128V2_NINEPATH_UNROLL 16
+#ifndef NINEPATH_UNROLL
+#define NINEPATH_UNROLL 4
 #endif
-#ifndef HIPFIRE_MQ4G128V2_NINEPATH_GLOBAL
-#define HIPFIRE_MQ4G128V2_NINEPATH_GLOBAL 1
+#ifndef NINEPATH_GLOBAL
+#define NINEPATH_GLOBAL 1
 #endif
-#ifndef HIPFIRE_MQ4G128V2_NINEPATH_WPE
-#define HIPFIRE_MQ4G128V2_NINEPATH_WPE 0
+#ifndef NINEPATH_TOUCH
+#define NINEPATH_TOUCH 0
 #endif
-#ifndef HIPFIRE_MQ4G128V2_NINEPATH_MINB
-#define HIPFIRE_MQ4G128V2_NINEPATH_MINB 4
+#ifndef NINEPATH_DIAG_NOACT
+#define NINEPATH_DIAG_NOACT 0
+#endif
+#ifndef NINEPATH_DIAG_NOLOAD
+#define NINEPATH_DIAG_NOLOAD 0
+#endif
+#ifndef NINEPATH_WPE
+#define NINEPATH_WPE 0
+#endif
+#ifndef NINEPATH_MINB
+#define NINEPATH_MINB 4
 #endif
 
 #ifdef HIPFIRE_MQ4G128V2_NINEPATH_BF16RT
@@ -72,7 +89,7 @@ static __device__ __forceinline__ float mq4g128v2_np_bf16rt(float v) {
 // so they cannot be hoisted past those stores and every row pays a full
 // memory round trip (and waits on both vmcnt and lgkmcnt). The pointee is
 // global memory by construction: type it as such.
-#if HIPFIRE_MQ4G128V2_NINEPATH_GLOBAL
+#if NINEPATH_GLOBAL
 typedef const char __attribute__((address_space(1))) mq4g128v2_np_char;
 #else
 typedef const char mq4g128v2_np_char;
@@ -109,10 +126,10 @@ static __device__ __forceinline__ float mq4g128v2_np_row_dot(
     return acc;
 }
 
-#if HIPFIRE_MQ4G128V2_NINEPATH_WPE > 0
-__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(HIPFIRE_MQ4G128V2_NINEPATH_WPE)))
+#if NINEPATH_WPE > 0
+__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(NINEPATH_WPE)))
 #else
-__launch_bounds__(256, HIPFIRE_MQ4G128V2_NINEPATH_MINB)
+__launch_bounds__(256, NINEPATH_MINB)
 #endif
 extern "C" __global__ void HIPFIRE_MQ4G128V2_NINEPATH_KERNEL(
     const unsigned long long* __restrict__ expert_ptrs, // [n_exp] device pointers
@@ -137,6 +154,18 @@ extern "C" __global__ void HIPFIRE_MQ4G128V2_NINEPATH_KERNEL(
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5); // 0..7 = krank
     const int d0 = lane * 4;
 
+    // ---- prologue inputs first: they are L2 hits and complete in issue order, so they
+    // must be issued before any DRAM-latency load (touch / weight rows) of this wave ----
+    const float4 s1v = *reinterpret_cast<const float4*>(signs1 + d0);
+    const float4 s2v = *reinterpret_cast<const float4*>(signs2 + d0);
+    float4 gate_v[4], up_v[4];
+    #pragma unroll
+    for (int g = 0; g < 4; g++) {
+        const int base = warp * 512 + g * 128 + d0;
+        gate_v[g] = *reinterpret_cast<const float4*>(gate + base);
+        up_v[g] = *reinterpret_cast<const float4*>(up + base);
+    }
+
     // ---- 0. route: expert id -> weight pointer, then the first PF rows ----
     const int expert_id = __builtin_amdgcn_readfirstlane(topk_indices[warp]);
     const bool expert_valid = (unsigned)expert_id < (unsigned)n_experts;
@@ -159,22 +188,54 @@ extern "C" __global__ void HIPFIRE_MQ4G128V2_NINEPATH_KERNEL(
             }
         }
     }
-    if (PF > 0) __builtin_amdgcn_sched_barrier(0);
+#if NINEPATH_TOUCH
+    // Pull the wave's weight tile (RPB rows of its expert, contiguous) towards the
+    // caches with one dword load per 128 B line, 32 lines per load instruction, so the
+    // DRAM stream overlaps the activation prologue; the real row loads then hit cache.
+    // No branch and no use until the row loop is done (asm sink below), so the wave
+    // does not wait for these loads; lanes past the last line re-touch it.
+    constexpr long long TB_LEN = (long long)RPB * ROW_BYTES;
+    constexpr int TOUCH_LOADS = (int)((TB_LEN / 128 + 2 + 31) / 32);
+    unsigned int touch_sink[TOUCH_LOADS];
+    {
+        // Branch-free (a conditional load makes the compiler drain vmcnt to 0 at the join):
+        // an invalid expert touches the first bytes of `gate` instead.
+        mq4g128v2_np_char* const tp = expert_valid
+            ? A
+            : (mq4g128v2_np_char*)(const char*)gate;
+        const long long tb = (long long)r0 * ROW_BYTES;
+        const long long te = tb + TB_LEN - 4;
+        const long long first_line = tb >> 7;
+        const int nl = (int)((te >> 7) - first_line + 1);
+        #pragma unroll
+        for (int j = 0; j < TOUCH_LOADS; j++) {
+            int i = lane + 32 * j;
+            i = i < nl ? i : nl - 1;
+            long long off = (first_line + i) << 7;
+            off = off < tb ? tb : (off > te ? te : off);
+            off = expert_valid ? off : 0;
+            touch_sink[j] = *reinterpret_cast<const unsigned int*>(tp + off);
+        }
+    }
+#endif
+    if (PF > 0 || NINEPATH_TOUCH) __builtin_amdgcn_sched_barrier(0);
 
     // ---- 1. activation: silu(gate)*up -> FWHT128 (qt53), in registers ----
     float xs[4][4];
     {
-        const float4 s1v = *reinterpret_cast<const float4*>(signs1 + d0);
-        const float4 s2v = *reinterpret_cast<const float4*>(signs2 + d0);
         const float sg1[4] = {s1v.x, s1v.y, s1v.z, s1v.w};
         const float sg2[4] = {s2v.x, s2v.y, s2v.z, s2v.w};
         #pragma unroll
         for (int g = 0; g < 4; g++) {
-            const int base = warp * 512 + g * 128 + d0;
-            const float4 gv = *reinterpret_cast<const float4*>(gate + base);
-            const float4 uv = *reinterpret_cast<const float4*>(up + base);
+            const float4 gv = gate_v[g];
+            const float4 uv = up_v[g];
             const float gg[4] = {gv.x, gv.y, gv.z, gv.w};
             const float uu[4] = {uv.x, uv.y, uv.z, uv.w};
+#if NINEPATH_DIAG_NOACT
+            // DIAGNOSTIC ONLY (not exact): skip the activation math, keep the loads.
+            xs[g][0] = gg[0] * uu[0]; xs[g][1] = gg[1] * uu[1]; xs[g][2] = gg[2] * uu[2]; xs[g][3] = gg[3] * uu[3];
+            continue;
+#endif
             float a[4];
             #pragma unroll
             for (int i = 0; i < 4; i++) {
@@ -220,7 +281,7 @@ extern "C" __global__ void HIPFIRE_MQ4G128V2_NINEPATH_KERNEL(
         if (expert_valid) acc = mq4g128v2_np_row_dot(hdr_pre[r], pk_pre[r], xs);
         lp[r * 33 + lane] = acc;
     }
-    #pragma unroll HIPFIRE_MQ4G128V2_NINEPATH_UNROLL
+    #pragma unroll NINEPATH_UNROLL
     for (int r = PF; r < RPB; r++) {
         float acc = 0.0f;
         if (expert_valid) {
@@ -229,13 +290,24 @@ extern "C" __global__ void HIPFIRE_MQ4G128V2_NINEPATH_KERNEL(
             #pragma unroll
             for (int g = 0; g < 4; g++) {
                 mq4g128v2_np_char* gp = row_ptr + g * 68;
+#if NINEPATH_DIAG_NOLOAD
+                // DIAGNOSTIC ONLY (not exact): no weight traffic, same ALU.
+                hdr[g] = 0x2c002c00u + (unsigned)(r * 4 + g);
+                pk[g] = ((unsigned)lane * 2654435761u + (unsigned)(r * 4 + g) * 40503u) & 0xFFFFu;
+                (void)gp;
+#else
                 hdr[g] = *reinterpret_cast<const unsigned int*>(gp);
                 pk[g] = *reinterpret_cast<const unsigned short*>(gp + 4 + lane * 2);
+#endif
             }
             acc = mq4g128v2_np_row_dot(hdr, pk, xs);
         }
         lp[r * 33 + lane] = acc;
     }
+#if NINEPATH_TOUCH
+    #pragma unroll
+    for (int j = 0; j < TOUCH_LOADS; j++) asm volatile("" :: "v"(touch_sink[j]));
+#endif
     __syncthreads();
 
     // ---- 3. per-(warp,row) lane reduction, shfl_down tree order ----

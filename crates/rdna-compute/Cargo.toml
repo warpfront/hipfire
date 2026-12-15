@@ -1467,3 +1467,8 @@ required-features = ["lab"]
 [[example]]
 name = "verify_gemma4_lanes"
 required-features = ["lab"]
+
+# Down + combine ninepath screening harness (lab); run with --features lab.
+[[example]]
+name = "ninepath_down_screen"
+required-features = ["lab"]

@@ -60,11 +60,11 @@ fn incumbent(name: &str, rpb: usize) -> Variant {
     }
 }
 
-fn pf(name: &str, rpb: usize, pf_rows: usize, unroll: usize, global: u32, minb: usize) -> Variant {
+fn pf(name: &str, rpb: usize, pf_rows: usize, unroll: usize, global: u32, extra: &str) -> Variant {
     Variant {
         name: name.to_string(),
         src: format!(
-            "#define HIPFIRE_MQ4G128V2_NINEPATH_BF16RT 1\n#define HIPFIRE_MQ4G128V2_NINEPATH_KERNEL {name}\n#define HIPFIRE_MQ4G128V2_NINEPATH_RPB {rpb}\n#define HIPFIRE_MQ4G128V2_NINEPATH_PF {pf_rows}\n#define HIPFIRE_MQ4G128V2_NINEPATH_UNROLL {unroll}\n#define HIPFIRE_MQ4G128V2_NINEPATH_GLOBAL {global}\n#define HIPFIRE_MQ4G128V2_NINEPATH_MINB {minb}\n{PF_SRC}"
+            "#define HIPFIRE_MQ4G128V2_NINEPATH_BF16RT 1\n#define HIPFIRE_MQ4G128V2_NINEPATH_KERNEL {name}\n#define HIPFIRE_MQ4G128V2_NINEPATH_RPB {rpb}\n#define HIPFIRE_MQ4G128V2_NINEPATH_PF {pf_rows}\n#define NINEPATH_UNROLL {unroll}\n#define NINEPATH_GLOBAL {global}\n{extra}{PF_SRC}"
         ),
         rpb,
     }
@@ -72,28 +72,33 @@ fn pf(name: &str, rpb: usize, pf_rows: usize, unroll: usize, global: u32, minb: 
 
 fn variants() -> Vec<Variant> {
     let mut v = vec![incumbent("inc_r16", 16)];
-    // The pointer-typing fix alone, then with early loads, then the grid.
-    v.push(pf("pf_flat_r16", 16, 0, 4, 0, 4));
-    for &(rpb, pfr, un, mb) in &[
-        (16usize, 0usize, 4usize, 4usize),
-        (16, 0, 8, 4),
-        (16, 0, 16, 4),
-        (16, 2, 4, 4),
-        (16, 4, 4, 4),
-        (16, 8, 8, 4),
-        (16, 16, 16, 4),
-        (8, 0, 8, 4),
-        (8, 4, 8, 4),
-        (8, 8, 8, 4),
-        (32, 0, 8, 4),
-        (32, 4, 8, 4),
-        (4, 0, 4, 4),
-        (4, 4, 4, 4),
-        (16, 0, 4, 6),
-        (16, 0, 4, 8),
+    // name, rpb, preload rows, unroll, extra defines
+    for &(rpb, pfr, un, touch) in &[
+        (16usize, 0usize, 16usize, 0u32),
+        (16, 0, 4, 0),
+        (16, 0, 16, 1),
+        (16, 0, 8, 1),
+        (16, 0, 4, 1),
+        (16, 2, 16, 1),
+        (16, 4, 16, 1),
+        (8, 0, 8, 0),
+        (8, 0, 8, 1),
+        (8, 4, 8, 1),
+        (32, 0, 16, 1),
+        (4, 0, 4, 1),
     ] {
-        let name = format!("pf_g_r{rpb}_p{pfr}_u{un}_b{mb}");
-        v.push(pf(&name, rpb, pfr, un, 1, mb));
+        let name = format!("pf_r{rpb}_p{pfr}_u{un}_t{touch}");
+        let extra = format!("#define NINEPATH_TOUCH {touch}\n");
+        v.push(pf(&name, rpb, pfr, un, 1, &extra));
+    }
+    // lab-only decompositions (NOT exact): where does a cold launch go?
+    for (name, a, l) in [
+        ("diag_noact_r16", 1, 0),
+        ("diag_noload_r16", 0, 1),
+        ("diag_neither_r16", 1, 1),
+    ] {
+        let extra = format!("#define NINEPATH_DIAG_NOACT {a}\n#define NINEPATH_DIAG_NOLOAD {l}\n");
+        v.push(pf(name, 16, 0, 16, 1, &extra));
     }
     v
 }
@@ -149,7 +154,11 @@ fn main() {
     }
 
     let mut gpu = Gpu::init().expect("gpu init");
-    println!("arch {} variants {} reps {reps} chain {chain}", gpu.arch, vars.len());
+    println!(
+        "arch {} variants {} reps {reps} chain {chain}",
+        gpu.arch,
+        vars.len()
+    );
 
     // ---- synthetic qt53 experts ----
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -174,7 +183,9 @@ fn main() {
     let gate: Vec<f32> = (0..4096).map(|_| (rng.f32() - 0.5) * 6.0).collect();
     let up: Vec<f32> = (0..4096).map(|_| (rng.f32() - 0.5) * 4.0).collect();
     let sign = |rng: &mut Rng| -> Vec<f32> {
-        (0..128).map(|_| if rng.next() & 1 == 0 { 1.0 } else { -1.0 }).collect()
+        (0..128)
+            .map(|_| if rng.next() & 1 == 0 { 1.0 } else { -1.0 })
+            .collect()
     };
     let (s1, s2) = (sign(&mut rng), sign(&mut rng));
     let up_t = he(gpu.upload_raw(&bytes_of_f32(&up), &[4096 * 4]));
@@ -238,13 +249,20 @@ fn main() {
             he(gpu.hip.memcpy_htod(&out_t.buf, &out_bytes));
             launch(&gpu, v, &routes[r % n_sets][r % chain]);
             he(gpu.hip.device_synchronize());
-            let got: Vec<u32> = he(gpu.download_f32(&out_t)).iter().map(|x| x.to_bits()).collect();
+            let got: Vec<u32> = he(gpu.download_f32(&out_t))
+                .iter()
+                .map(|x| x.to_bits())
+                .collect();
             if vi == 0 {
                 ref_out.push(got);
             } else if got != ref_out[ri] {
-                ok = false;
+                if !v.name.starts_with("diag_") {
+                    ok = false;
+                }
                 let bad = got.iter().zip(&ref_out[ri]).filter(|(a, b)| a != b).count();
-                println!("MISMATCH {} route {ri}: {bad}/{DOWN_M} words", v.name);
+                if !v.name.starts_with("diag_") {
+                    println!("MISMATCH {} route {ri}: {bad}/{DOWN_M} words", v.name);
+                }
             }
         }
         byte_ok.push(ok);
@@ -299,7 +317,13 @@ fn main() {
         println!(
             "{:<28} {:>6} {:>9.2} {:>9.2} {:>9.2} {:>8.1} {:>9.2} {:>+7.2}",
             v.name,
-            if byte_ok[vi] { "same" } else { "DIFF" },
+            if v.name.starts_with("diag_") {
+                "n/a"
+            } else if byte_ok[vi] {
+                "same"
+            } else {
+                "DIFF"
+            },
             p10,
             med,
             p90,
