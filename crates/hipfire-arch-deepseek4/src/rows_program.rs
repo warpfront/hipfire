@@ -1121,7 +1121,12 @@ fn compressed_attention_rows<'a>(
                         ))
                     })
                     .collect::<Result<_, _>>()?,
-                wmma: h_idx == 64 && d_idx == 128 && gpu.arch_caps.has_wmma(),
+                // Match decode scoring for independent rows. The gfx1151 WMMA
+                // scorer uses block-wide thread IDs to select wave-local heads.
+                wmma: window.lanes.is_empty()
+                    && h_idx == 64
+                    && d_idx == 128
+                    && gpu.arch_caps.has_wmma(),
                 x_f16: &pbs.wmma_x_scratch_f16,
                 n_compressed: if capture_safe {
                     &pbs.n_compressed_4_arr

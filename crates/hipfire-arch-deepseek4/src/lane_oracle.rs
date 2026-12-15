@@ -182,10 +182,10 @@ fn check_rank(
             }
             reference += dot.max(0.0) * weight;
         }
-        // Two F16 input roundings plus FP32 accumulation. ReLU is 1-Lipschitz.
+        // FP32 dot products and different head reduction orders.
         let err = (scores[slot] - reference).abs();
         assert!(
-            err <= 0.0011 * magnitude + 1e-5,
+            err <= 0.00002 * magnitude + 1e-5,
             "score row={row} slot={slot} err={err} ref={reference}"
         );
         peak = peak.max(err);
@@ -285,6 +285,7 @@ fn staggered() {
             .unwrap()
             .pop()
             .unwrap();
+    check_rank(&gpu, &cfg, &pbs, 0, &one);
     let prompt_logits = forward::forward_prefill_batch_chunked(
         &cfg,
         &weights,
@@ -296,9 +297,31 @@ fn staggered() {
     )
     .unwrap();
     prompt.n_tokens += 1;
-    assert!(
-        snapshot(&gpu, &cfg, &one) == snapshot(&gpu, &cfg, &prompt),
-        "one-lane state differs from the one-row prompt"
+    // Both paths share the first compressed layer's input. After its top-k,
+    // the prompt uses WMMA scores and the lane uses decode-style F32 scores.
+    for (a, b) in [
+        (
+            &one._indexer[2].indexer_kv_cache,
+            &prompt._indexer[2].indexer_kv_cache,
+        ),
+        (
+            &one._indexer[2].main_kv_cache,
+            &prompt._indexer[2].main_kv_cache,
+        ),
+    ] {
+        let live = |t: &Option<GpuTensor>| {
+            let t = t.as_ref().unwrap();
+            gpu.download_f32(&t.sub_offset(0, 513 * t.shape[1]))
+                .unwrap()
+        };
+        assert!(
+            live(a) == live(b),
+            "first compressed layer differs before ranking"
+        );
+    }
+    eprintln!(
+        "513 state one/prompt equal={}",
+        snapshot(&gpu, &cfg, &one) == snapshot(&gpu, &cfg, &prompt)
     );
     one.free_gpu(&mut gpu);
     prompt.free_gpu(&mut gpu);
