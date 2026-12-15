@@ -848,8 +848,8 @@ mod tests {
         rel(section, offset, symbol, addend, oelf::R_X86_64_PLT32)
     }
 
-    /// ELF with one `.text.sN` section per entry of `sections` (ELF section
-    /// index `N + 1`), function symbols `defs`, undefined function symbols
+    /// ELF with one `.text.sN` section per entry of `sections`, function
+    /// symbols `defs`, undefined function symbols
     /// `externs`, relocations `relocs` against them by name and, optionally, an
     /// anchor `(name, target function)`: an 8-byte data symbol in
     /// `.data.rel.ro.<name>` with an `R_X86_64_64` to the target at addend 0.
@@ -987,6 +987,14 @@ mod tests {
     fn symbols(l: &Lifted) -> Vec<&str> {
         l.functions().iter().map(Function::symbol).collect()
     }
+    /// ELF section index of the function symbol `name` (relocation sections
+    /// sit between the text sections, so indices are not `N + 1`).
+    fn section_of(file: &[u8], name: &str) -> usize {
+        use object::{Object as _, ObjectSymbol as _};
+        let f = object::File::parse(file).unwrap();
+        let s = f.symbols().find(|s| s.name() == Ok(name)).unwrap();
+        s.section_index().unwrap().0
+    }
     fn stage_of(file: &[u8]) -> Stage {
         checked(file, Selector::Symbol(SYM)).unwrap_err().stage
     }
@@ -1122,7 +1130,8 @@ mod tests {
             assert_eq!(l.fixups()[0].kind(), kind);
             assert_eq!(l.functions()[0].insts()[0].fixup(), Some(0));
             assert_eq!(l.functions()[0].insts()[0].inst().id(), FormId::CallRel32);
-            assert_eq!(l.functions()[1].section(), l.functions()[0].section() + 1);
+            assert_eq!(l.functions()[0].section(), section_of(&file, SYM));
+            assert_eq!(l.functions()[1].section(), section_of(&file, "g"));
             assert!(l.data().is_empty());
         }
     }
@@ -1227,7 +1236,7 @@ mod tests {
             None,
         );
         let e = fails(&file, Stage::Cfg, 0);
-        assert_eq!(e.section, 3, "{e}");
+        assert_eq!(e.section, section_of(&file, "b"), "{e}");
     }
 
     #[test]
@@ -1305,7 +1314,7 @@ mod tests {
                 None,
             );
             let e = fails(&file, Stage::Cfg, 0);
-            assert_eq!(e.section, 2, "{e}");
+            assert_eq!(e.section, section_of(&file, "g"), "{e}");
         }
     }
 
@@ -1377,7 +1386,7 @@ mod tests {
         assert_eq!(&by_anchor.fixups()[..1], by_sym.fixups());
         let a = &by_anchor.fixups()[1];
         assert_eq!((a.kind(), a.offset(), a.addend()), (RelocKind::Abs64, 0, 0));
-        assert_eq!(a.target(), Some((1, 0)));
+        assert_eq!(a.target(), Some((section_of(&file, SYM), 0)));
         assert!(by_anchor
             .functions()
             .iter()
