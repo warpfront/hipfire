@@ -232,6 +232,12 @@ pub trait Carrier: Send + Sync {
         saddle_core::caps::ArchCaps::default()
     }
 
+    /// Whether `generation.engine_loop = auto` may route this carrier to the
+    /// G12 engine loop. Only opt in after its lane gate passes.
+    fn engine_loop_auto(&self) -> bool {
+        false
+    }
+
     /// Per-arch sampling defaults (`temp`, `top_p`, `repeat_penalty`).
     /// Default is the `else` arm of the daemon ladder (`0.3/0.8/1.0`).
     fn sampling_defaults(&self) -> saddle_core::sampling::SamplingDefaults {
@@ -1757,8 +1763,8 @@ impl LoadedModel {
             .and_then(|s| (s as &mut dyn Any).downcast_mut::<Inkling2Bundle>())
     }
 
-    /// Qwen2 bundle if this model is arch_id=7 (plain qwen2 via `Qwen2Carrier`),
-    /// else None.
+    /// Mutable Qwen2 bundle if this model is arch_id=7 (plain qwen2 via
+    /// `Qwen2Carrier`), else None.
     pub fn qwen2_mut(&mut self) -> Option<&mut hipfire_arch_qwen2::Qwen2Bundle> {
         self.state
             .as_deref_mut()
