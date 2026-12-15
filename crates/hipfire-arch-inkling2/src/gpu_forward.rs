@@ -2886,12 +2886,7 @@ fn run_visit(
         }
     }
     let attn_heads = step!(at(gpu, &mut tmp, &[eattn], "attn_heads"), "alloc");
-    if gs.attn_fa2
-        && matches!(
-            gs.kv_codec,
-            Inkling2KvCodec::F16 | Inkling2KvCodec::Q8
-        )
-    {
+    if gs.attn_fa2 && matches!(gs.kv_codec, Inkling2KvCodec::F16 | Inkling2KvCodec::Q8) {
         // F16/Q8 split-KV FA2: same q / KV / biased scores / ring slots;
         // partition scratch is the state's persistent `fa2_lse` / `fa2_oacc`.
         // Packed modes keep the scalar kernel here; Q4 decode FA2 lives in
@@ -4982,10 +4977,12 @@ mod tests {
     const FWHT4_FA2_NREL: usize = 16;
     const FWHT4_FA2_EXTENT: usize = 1024;
     const FWHT4_FA2_MAX_SPLITS: usize = 32;
-    // Measured on gfx1100 (7900 XTX): every map cell ≤ 7.6e-5 except the
-    // single-key empty-splits cell at 3.675e-4 (one tile through the FWHT
-    // rotation, FA2 hi/lo reduction vs the scalar F32 reference).
-    const FWHT4_FA2_BAR: f32 = 5e-4;
+    // Measured on gfx1100 (7900 XTX): every map and POS cell ≤ 7.6e-5
+    // against the scalar F32 reference, except the single-key
+    // empty-splits cell at 3.675e-4 (one tile through the FWHT rotation,
+    // FA2 hi/lo reduction). The raised bar covers that cell only.
+    const FWHT4_FA2_BAR: f32 = 1e-4;
+    const FWHT4_FA2_EMPTY_SPLITS_BAR: f32 = 5e-4;
 
     struct Fwht4Fa2Planes {
         k: Vec<GpuTensor>,
@@ -5279,7 +5276,7 @@ mod tests {
         )
     }
 
-    fn fwht4_fa2_assert_close(what: &str, got: &[f32], scalar: &[f32]) -> f32 {
+    fn fwht4_fa2_assert_close(what: &str, got: &[f32], scalar: &[f32], bar: f32) -> f32 {
         assert_eq!(got.len(), scalar.len(), "{what}: length");
         assert!(got.iter().all(|v| v.is_finite()), "{what}: FA2 non-finite");
         assert!(
@@ -5292,8 +5289,8 @@ mod tests {
             .map(|(g, s)| (g - s).abs())
             .fold(0.0f32, f32::max);
         assert!(
-            worst <= FWHT4_FA2_BAR,
-            "{what}: max |FA2-scalar FWHT4| {worst:.3e}"
+            worst <= bar,
+            "{what}: max |FA2-scalar FWHT4| {worst:.3e} over bar {bar:.3e}"
         );
         worst
     }
@@ -5446,7 +5443,16 @@ mod tests {
             assert_eq!(rows.0, relb.0, "{name}: Rows vs RELB out");
             assert_eq!(rows.1, relb.1, "{name}: Rows vs RELB lse");
             assert_eq!(rows.2, relb.2, "{name}: Rows vs RELB oacc");
-            let case_worst = fwht4_fa2_assert_close(name, &rows.0, &scalar);
+            let case_worst = fwht4_fa2_assert_close(
+                name,
+                &rows.0,
+                &scalar,
+                if *name == "empty-splits" {
+                    FWHT4_FA2_EMPTY_SPLITS_BAR
+                } else {
+                    FWHT4_FA2_BAR
+                },
+            );
             worst = worst.max(case_worst);
             fwht4_fa2_check_empty_splits(name, *n, *splits, &rows.1, &rows.2);
             if *name == "bad-slots" {
@@ -5495,7 +5501,7 @@ mod tests {
                 cap,
                 0xf450_0000 + pos_value as u32,
             );
-            let case_worst = fwht4_fa2_assert_close("POS", &pos.0, &scalar);
+            let case_worst = fwht4_fa2_assert_close("POS", &pos.0, &scalar, FWHT4_FA2_BAR);
             worst = worst.max(case_worst);
             let live = inkling2_attn_fa2_splits(
                 n,
@@ -5526,7 +5532,10 @@ mod tests {
                 gpu.free_tensor(t).unwrap();
             }
         }
-        eprintln!("FWHT4 FA2 vs scalar FWHT4: PASS worst={worst:.3e} bar={FWHT4_FA2_BAR:.3e}");
+        eprintln!(
+            "FWHT4 FA2 vs scalar FWHT4: PASS worst={worst:.3e} bar={FWHT4_FA2_BAR:.3e} \
+             empty-splits bar={FWHT4_FA2_EMPTY_SPLITS_BAR:.3e}"
+        );
 
         for t in [scalar_out, q, q_rot, rel, table, sink] {
             gpu.free_tensor(t).unwrap();

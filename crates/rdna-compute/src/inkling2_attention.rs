@@ -874,8 +874,7 @@ fn inkling2_fa2_q4_kt64_planes(
                 "inkling2_attn_decode_fa2_q4_kt64: K/V plane {i} logical extent is not a 72-byte record multiple"
             ));
         }
-        cache_rows =
-            cache_rows.min(logical.min(t.buf.size()) / INKLING2_Q4_RECORD_BYTES);
+        cache_rows = cache_rows.min(logical.min(t.buf.size()) / INKLING2_Q4_RECORD_BYTES);
     }
     i32::try_from(cache_rows)
         .map_err(|_| "inkling2_attn_decode_fa2_q4_kt64: K/V cache row capacity exceeds i32".into())
@@ -1111,8 +1110,7 @@ fn inkling2_fa2_fwht4_kt64_planes(
                 "inkling2_attn_decode_fa2_fwht4_kt64: K/V plane {i} logical extent is not a 68-byte record multiple"
             ));
         }
-        cache_rows =
-            cache_rows.min(logical.min(t.buf.size()) / INKLING2_FWHT4_RECORD_BYTES);
+        cache_rows = cache_rows.min(logical.min(t.buf.size()) / INKLING2_FWHT4_RECORD_BYTES);
     }
     i32::try_from(cache_rows).map_err(|_| {
         "inkling2_attn_decode_fa2_fwht4_kt64: K/V cache row capacity exceeds i32".into()
@@ -2709,10 +2707,6 @@ mod tests {
         assert!(inkling2_fa2_q4_kt64_pos_admit(&wrong_pos.pos(16)).is_err());
     }
 
-
-
-
-
     #[test]
     fn fwht4_kt64_source_symbols_and_fill_contract_are_separate() {
         let src = INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_HIP_SRC;
@@ -2751,7 +2745,6 @@ mod tests {
             INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MODULE,
             INKLING2_ATTN_FA2_Q4_KT64_GFX11_MODULE
         );
-
     }
 
     /// Host copy of the device `TURBO_C4` Lloyd-Max centroids the 68-byte

@@ -46,11 +46,14 @@
 //! arithmetic flips different rows: the ungated grouped-only arm (Stage-1
 //! grouped experts) alone reaches r 0.99458 / KL 1.0e-2 at row 999 (visit 45;
 //! `blocked/runs/oracle3`, 2026-11-27), while rows 0..3 sit near KL 1e-7. So no
-//! absolute per-row r and no per-row KL ratio is a bar. Each single-site arm
-//! (FA2 attention, dense GEMM, grouped experts) is accepted arithmetic on its
-//! own (paired KLD), so the gated arm's per-row reference is the worst of them
+//! absolute per-row r and no per-row KL ratio is a bar. The gemm-only and
+//! grouped-only single-site arms are accepted arithmetic on their own
+//! (paired KLD), so the gated arm's per-row reference is the worst of them
 //! at that row, measured in this process on the same card and prompt: per
-//! probe row `r >= min(r_attn, r_gemm, r_grouped)(row) - 0.001`. A near-tie
+//! probe row `r >= min(r_gemm, r_grouped)(row) - 0.001`. The attn-only arm
+//! is gated on the absolute floors below and stays out of that reference
+//! (and out of the packed tests' worst-KL pool), so a degraded attention
+//! arm fails on its own floors instead of moving the bars. A near-tie
 //! that one accepted site flips may be flipped by the full arm too (gfx1151
 //! row 200: gemm-only r 0.99630, grouped-only r 0.99921, blocked A8/A8 r
 //! 0.99617; gfx1201's grouped-only arm happened to flip the same row). The
@@ -558,7 +561,9 @@ fn report(
             if argmax(g) == argmax(s) { "=" } else { "DIFF" }
         );
         if !r.is_finite() || !k.is_finite() || r < decode_floor {
-            fails.push(format!("{label} decode {d}: r {r} KL {k} (floor {decode_floor}, finite)"));
+            fails.push(format!(
+                "{label} decode {d}: r {r} KL {k} (floor {decode_floor}, finite)"
+            ));
         }
     }
     eprintln!("  {label}: decode mean KL {:.3e}", klsum / DECODE as f64);
@@ -887,7 +892,10 @@ fn blocked_prefill_oracle() {
             0.99,
             0.995,
         );
-        if !gate {
+        // attn-only is gated on its own floors (extended below) and stays
+        // out of r_ref: a degraded attn arm must fail here, not lower the
+        // bar the blocked arms are measured against.
+        if name != "attn-only" && !gate {
             for (m, row) in r_ref.iter_mut().zip(&rows) {
                 *m = m.min(row.0);
             }
@@ -895,8 +903,10 @@ fn blocked_prefill_oracle() {
         if name == "grouped-only" {
             grouped = rows.clone();
         }
-        if gate {
+        if gate || name == "attn-only" {
             fails.extend(arm_fails);
+        }
+        if gate {
             envelope(
                 c,
                 &format!("{name}/{block}"),
@@ -982,7 +992,7 @@ fn blocked_prefill_q4_oracle_rungs() {
         0,
         &mut fails,
     );
-    // Single-site references under Q4 (ungated): attn-only isolates the
+    // Single-site references under Q4: attn-only isolates the
     // blocked FA2 kernel, gemm-only the dense GEMMs, grouped-only the routed
     // experts. r_ref is their per-row worst, as in `blocked_prefill_oracle`;
     // kl_ref pools their per-row worst KL so the pooled bars reference the
@@ -995,7 +1005,7 @@ fn blocked_prefill_q4_oracle_rungs() {
         ("gemm-only", only(true, false, false)),
         ("grouped-only", only(false, true, false)),
     ] {
-        let (_, rows, _) = arm(
+        let (_, rows, arm_fails) = arm(
             &mut b,
             &mut gpu,
             c,
@@ -1006,9 +1016,16 @@ fn blocked_prefill_q4_oracle_rungs() {
             0.90,
             0.95,
         );
-        for ((m, k), row) in r_ref.iter_mut().zip(kl_ref.iter_mut()).zip(&rows) {
-            *m = m.min(row.0);
-            *k = k.max(row.1);
+        // attn-only is gated on its own floors and stays out of the
+        // worst-of refs: a degraded attn arm must fail here, not raise
+        // the pooled KL bar (or lower the r bar) for the blocked arms.
+        if name == "attn-only" {
+            fails.extend(arm_fails);
+        } else {
+            for ((m, k), row) in r_ref.iter_mut().zip(kl_ref.iter_mut()).zip(&rows) {
+                *m = m.min(row.0);
+                *k = k.max(row.1);
+            }
         }
     }
     // envelope() pools `grouped` for its bars; pass the per-row worst-KL
@@ -1237,7 +1254,7 @@ fn blocked_prefill_fwht4_oracle_rungs() {
         0,
         &mut fails,
     );
-    // Single-site references under fwht4 (ungated), as in the Q4 oracle:
+    // Single-site references under fwht4, as in the Q4 oracle:
     // attn-only isolates the blocked FA2 kernel plus its Q pre-convert / O
     // post-invert pair, gemm-only the dense GEMMs, grouped-only the routed
     // experts. r_ref is their per-row worst; kl_ref pools their per-row
@@ -1250,7 +1267,7 @@ fn blocked_prefill_fwht4_oracle_rungs() {
         ("gemm-only", only(true, false, false)),
         ("grouped-only", only(false, true, false)),
     ] {
-        let (_, rows, _) = arm(
+        let (_, rows, arm_fails) = arm(
             &mut b,
             &mut gpu,
             c,
@@ -1261,9 +1278,16 @@ fn blocked_prefill_fwht4_oracle_rungs() {
             0.90,
             0.95,
         );
-        for ((m, k), row) in r_ref.iter_mut().zip(kl_ref.iter_mut()).zip(&rows) {
-            *m = m.min(row.0);
-            *k = k.max(row.1);
+        // attn-only is gated on its own floors and stays out of the
+        // worst-of refs: a degraded attn arm must fail here, not raise
+        // the pooled KL bar (or lower the r bar) for the blocked arms.
+        if name == "attn-only" {
+            fails.extend(arm_fails);
+        } else {
+            for ((m, k), row) in r_ref.iter_mut().zip(kl_ref.iter_mut()).zip(&rows) {
+                *m = m.min(row.0);
+                *k = k.max(row.1);
+            }
         }
     }
     // envelope() pools `grouped` for its bars; pass the per-row worst-KL
@@ -1294,4 +1318,56 @@ fn blocked_prefill_fwht4_oracle_rungs() {
         }
     }
     finish(gpu, b, fails);
+}
+
+/// An explicit blocked call that cannot run (here: no prefill scratch)
+/// must refuse before any row is written: with B=2 and 3 rows the old
+/// first-row peel committed row 0 through the scalar path and only then
+/// hit the scratch check, so a retry at the original position failed
+/// out-of-order. The refusal must leave `seq_pos` untouched and the same
+/// call must succeed once the scratch is back.
+#[test]
+#[ignore = "needs exact gfx1100, crate-internal fwht4 state, and the typed-XTS artifact"]
+fn blocked_prefill_refuses_before_any_write_without_scratch() {
+    let c = &ORIGINAL;
+    let (mut gpu, mut b, toks, _scalar, _cont) = setup_fwht4(c);
+    reset(&mut b, &mut gpu);
+    let scratch = b
+        .gpu_state
+        .as_mut()
+        .unwrap()
+        .prefill_scratch
+        .take()
+        .expect("setup load carries prefill scratch");
+    let err = forward_prefill_gpu_with(
+        &mut b,
+        &mut gpu,
+        &toks[..3],
+        0,
+        PrefillLogits::None,
+        PrefillMode::BLOCKED,
+        oracle_routes(),
+        2,
+        None,
+    );
+    assert!(err.is_err(), "no-scratch blocked call must refuse: {err:?}");
+    assert_eq!(
+        b.gpu_state.as_ref().unwrap().seq_pos,
+        0,
+        "refusal must not commit any row"
+    );
+    b.gpu_state.as_mut().unwrap().prefill_scratch = Some(scratch);
+    forward_prefill_gpu_with(
+        &mut b,
+        &mut gpu,
+        &toks[..3],
+        0,
+        PrefillLogits::None,
+        PrefillMode::BLOCKED,
+        oracle_routes(),
+        2,
+        None,
+    )
+    .expect("retry at the original position succeeds once scratch is back");
+    assert_eq!(b.gpu_state.as_ref().unwrap().seq_pos, 3);
 }
