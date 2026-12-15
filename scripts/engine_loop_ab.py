@@ -186,18 +186,29 @@ class Daemon:
                     generate(*follow, None)
         return out
 
+    close_wait_s = 120  # a daemon that has not exited this long after its unload is killed
+
     def close(self):
+        """Unload, close stdin, reap the child, close the log; returns the exit status. `unload_problem`
+        names an unload error or a missing `unloaded` acknowledgement (HIPF-1129). A daemon that
+        had to be killed has status -9."""
+        self.unload_problem = None
         try:
             self.send({"type": "unload"})
-            while self.recv().get("type") != "unloaded":
-                pass
+            while (e := self.recv()).get("type") != "unloaded":
+                if e.get("type") == "error":
+                    self.unload_problem = self.unload_problem or f"unload error {json.dumps(e)[:200]}"
+        except (BrokenPipeError, OSError, RuntimeError, queue.Empty) as err:
+            self.unload_problem = self.unload_problem or f"no unloaded acknowledgement ({err!r})"
+        try:
             self.p.stdin.close()
-        except (BrokenPipeError, OSError, RuntimeError, queue.Empty):
+        except OSError:
             pass
         try:
-            self.p.wait(timeout=120)
+            self.p.wait(timeout=self.close_wait_s)
         except subprocess.TimeoutExpired:
             self.p.kill()
+            self.p.wait()
         self.log.close()
         return self.p.returncode
 
@@ -1233,7 +1244,8 @@ def run_perf_self_test():
     class FakeDaemon:
         def __init__(self, _binary, env, _log_prefix, _timeout):
             self.arm = env["HIPFIRE_ENGINE_LOOP"]
-            self.p = argparse.Namespace(pid=0)
+            self.p = argparse.Namespace(pid=0, returncode=0)
+            self.unload_problem = None
 
         def load(self, *_args, **_kwargs):
             return {"cache_capable": True}
@@ -2452,11 +2464,15 @@ def wait_gpu_released(timeout_s=120):
                     time.sleep(0.5)
 
 
+PERF_EPS = 1e-9  # float noise only: a ratio of exactly 98 % passes, 97.9996 % does not
+
+
 def perf_ok(legacy, engine, decode_gain=False):
     """G-perf: each engine median must stay at or above 98 % of legacy."""
     p, lp = engine.get("prefill_tok_s"), legacy.get("prefill_tok_s")
     d, ld = engine.get("decode_tok_s"), legacy.get("decode_tok_s")
-    if not lp or not p or not ld or not d or p < 0.98 * lp or d < 0.98 * ld:
+    floor = 0.98 - PERF_EPS
+    if not lp or not p or not ld or not d or p < floor * lp or d < floor * ld:
         return False
     return "intended" if decode_gain and d > 1.02 * ld else True
 
@@ -2516,11 +2532,20 @@ def run_perf(args, route, out):
                 r = d.generate(f"perf{rep}", greedy(prompt, route.get("perf_decode_tokens", 256)))
                 rows[arm].append({**perf_rates(arm, f"perf{rep}", r, cache_capable), "host": host,
                                   "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:16]})
-        except BaseException:
-            d.close()  # keep the request error; a daemon status after a failure is not the cause
+        except BaseException as err:
+            try:
+                d.close()  # keep the request error; a daemon status after a failure is not the cause
+            except OSError as cleanup:
+                if isinstance(err, RuntimeError):
+                    raise RuntimeError(f"{err} (cleanup also failed: {cleanup})") from err
             raise
-        rc = d.close()
-        if rc != 0:  # None: the daemon had to be killed
+        try:
+            rc = d.close()
+        except OSError as err:
+            raise RuntimeError(f"perf {arm} daemon cleanup failed: {err}") from err
+        if d.unload_problem:
+            raise RuntimeError(f"perf {arm} daemon shutdown not clean: {d.unload_problem} (rc={rc})")
+        if rc != 0:
             raise RuntimeError(f"perf {arm} daemon exited rc={rc} after unload")
     summary = {arm: {k: statistics.median(x[k] for x in rows[arm]) for k in PERF_RATES} for arm in ARMS}
     # The reps are different workloads, so the gate compares the two arms rep by rep (engine/legacy ratio of
@@ -2531,29 +2556,45 @@ def run_perf(args, route, out):
         summary[f"{k}_delta_pct"] = round(100 * (ratio[k] - 1), 4)
     summary["paired_delta_pct"] = {k: [round(100 * (x - 1), 4) for x in v] for k, v in ratios.items()}
     summary["g_perf"] = perf_ok({k: 1.0 for k in PERF_RATES}, ratio, route.get("perf_decode_gain", False))
-    return {"reps": rows, "median": summary}
+    return {"policy": "resident-daemon", "reps": rows, "median": summary}
 
 
 # A fake daemon for perf_self_test. FAKE_* env vars pick one fault: FAKE_CACHED=arm:rep:n,
 # FAKE_ERROR=arm:id, FAKE_FINISH=arm:id:reason, FAKE_NORATE=arm:id, FAKE_NOCACHED=1, FAKE_CC=0,
-# FAKE_EXIT=arm:code (exit status after the unload), FAKE_PRE and FAKE_DEC (one engine rate factor
-# for every rep). By default the engine arm is faster than legacy by a different factor in each rep.
+# FAKE_EXIT=arm:code (exit status after the unload), FAKE_UNLOAD=arm:err_ack|err_exit|eof (an unload
+# error then `unloaded`; an unload error then exit 0; exit 0 with no answer), FAKE_SIGNAL=arm (SIGTERM
+# after `unloaded`), FAKE_HANG=arm (no exit after `unloaded`), FAKE_PRE and FAKE_DEC (one engine rate
+# factor for every rep). By default the engine arm is faster than legacy by a different factor in each rep.
 # Reps 0 and 1 send explicit `prefill_tok_s` and `decode_tok_s` that differ from the rates that
 # `prefill_ms` and `decode_ms` give, and a `tok_s` that is neither. Rep 2 and the warm request send ms only.
 FAKE_PERF_DAEMON = '''#!PY
-import json, os, sys
+import json, os, signal, sys, time
 arm, out = os.environ["HIPFIRE_ENGINE_LOOP"], os.environ["FAKE_OUT"]
 PRE, DEC = (1.01, 1.03, 0.98), (0.97, 1.05, 1.015)
-P_RATE, D_RATE = (800.0, 900.0), (50.0, 55.0)
+P_RATE, D_RATE = (800.0, 910.0), (50.0, 55.0)
 log = lambda name, *x: open(f"{out}.{name}", "a").write(json.dumps(x) + "\\n")
 log("events", "start", arm)
+log("pids", arm, os.getpid())
+def stop(code=0):
+    log("events", "exit", arm)
+    sys.exit(code)
 for line in sys.stdin:
     m = json.loads(line)
     if m["type"] == "load":
         print(json.dumps({"type": "loaded", "cache_capable": os.environ.get("FAKE_CC") != "0"}))
     elif m["type"] == "unload":
         log("events", "unload", arm)
-        print(json.dumps({"type": "unloaded"}))
+        mode = os.environ.get("FAKE_UNLOAD", "").split(":")
+        mode = mode[1] if mode[0] == arm else ""
+        if mode in ("err_ack", "err_exit"):
+            print(json.dumps({"type": "error", "message": "unload failed"}), flush=True)
+        if mode in ("err_exit", "eof"):
+            stop()
+        print(json.dumps({"type": "unloaded"}), flush=True)
+        if os.environ.get("FAKE_SIGNAL") == arm:
+            os.kill(os.getpid(), signal.SIGTERM)
+        if os.environ.get("FAKE_HANG") == arm:
+            time.sleep(60)
     elif m["type"] == "generate":
         rid = m["id"]
         log("reqs", arm, rid, m["prompt"], m["max_tokens"])
@@ -2586,18 +2627,19 @@ for line in sys.stdin:
         print(json.dumps({"type": "token", "id": rid, "text": "x"}))
         print(json.dumps({"type": "error", "id": rid, "message": "boom"} if want("FAKE_ERROR") else done))
     sys.stdout.flush()
-log("events", "exit", arm)
 code = os.environ.get("FAKE_EXIT", "").split(":")
-sys.exit(int(code[1]) if code[0] == arm else 0)
+stop(int(code[1]) if code[0] == arm else 0)
 '''
 
 
 def perf_self_test():
     """run_perf: one daemon per arm, legacy stopped before engine starts, the same ordered requests on
     both arms, a distinct prompt for each rep, the explicit and the ms-derived rates, paired deltas
-    that the gate reads unrounded (+-2.004 % fails), and a stop on a failed request, a missing rate, a
-    missing cache count, a daemon exit status or a prefix reuse above 5 % (147 of 2955 passes in
-    engine rep 1, 148 fails in engine rep 0 and in legacy rep 2)."""
+    that the gate reads unrounded (+-2.004 % fails, exactly +-2 % passes despite float noise), and a
+    stop on a failed request, a missing rate, a missing cache count, an unload error or a missing
+    `unloaded`, a daemon exit status (also a signal and a kill), a failed log close, or a prefix reuse
+    above 5 % (147 of 2955 passes in engine rep 1, 148 fails in engine rep 0 and in legacy rep 2).
+    Every daemon is reaped, also after a failure."""
     for bad in ("0", "-1"):  # argument parsing stops it, before any daemon starts
         r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--perf-reps", bad],
                            capture_output=True, text=True)
@@ -2607,32 +2649,41 @@ def perf_self_test():
         daemon = tmp / "daemon"
         daemon.write_text(FAKE_PERF_DAEMON.replace("PY", sys.executable, 1))
         daemon.chmod(0o755)
-        args = types.SimpleNamespace(daemon=str(daemon), timeout=30, perf_reps=3)
         n = [0]
 
-        def run(**fake):
+        def run(reps=3, link=(), **fake):
+            """link: arms whose daemon log is /dev/full, so that closing it fails."""
             n[0] += 1
             for f in tmp.glob("fake.*"):
                 f.unlink()
             out = tmp / f"out{n[0]}"
             out.mkdir()
+            for arm in link:
+                (out / f"t.perf.{arm}.jsonl").symlink_to("/dev/full")
+            args = types.SimpleNamespace(daemon=str(daemon), timeout=30, perf_reps=reps)
             route = {"name": "t", "model": "m", "perf_decode_tokens": 77, "env": {"FAKE_OUT": str(tmp / "fake"), **fake}}
             return run_perf(args, route, out)
 
         def log(name):
             return [json.loads(x) for x in (tmp / f"fake.{name}").read_text().splitlines()]
 
-        def fails(why, **fake):
+        def fails(why, *more, **fake):
             try:
                 run(**fake)
             except RuntimeError as err:
-                assert why in str(err), (why, err)
+                for w in (why, *more):
+                    assert w in str(err), (w, err)
             else:
                 raise AssertionError(f"run_perf passed {fake}")
-            events = log("events")
-            assert sum(e[0] == "start" for e in events) == sum(e[0] == "exit" for e in events)  # every daemon is stopped
+            for _, pid in log("pids"):  # every daemon is stopped and reaped (a zombie still answers kill 0)
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    continue
+                raise AssertionError(f"daemon {pid} not reaped after {fake}")
 
         got = run()
+        assert got["policy"] == "resident-daemon"
         # one daemon per arm, legacy first and stopped before the engine daemon starts
         assert [e for e in log("events") if e[0] != "unload"] == [
             ["start", "legacy"], ["exit", "legacy"], ["start", "engine"], ["exit", "engine"]]
@@ -2649,7 +2700,7 @@ def perf_self_test():
         m = got["median"]
         # paired deltas +1/+3/-2 % (prefill) and -3/+5/+1.5 % (decode); the arm medians would give +1 % and +5 %
         assert (m["prefill_tok_s_delta_pct"], m["decode_tok_s_delta_pct"]) == (1.0, 1.5) and m["g_perf"] is True
-        # rates: explicit for reps 0 and 1 (800, 900 and 50, 55), the ms fallback for rep 2 (6.4 and 66.67)
+        # rates: explicit for reps 0 and 1 (800, 910 and 50, 55), the ms fallback for rep 2 (6.4 and 66.67)
         close = lambda a, b: abs(a - b) < 1e-6
         assert close(m["legacy"]["prefill_tok_s"], 800.0) and close(m["engine"]["prefill_tok_s"], 808.0)
         assert close(m["legacy"]["decode_tok_s"], 55.0) and close(m["engine"]["decode_tok_s"], 57.75)
@@ -2662,6 +2713,10 @@ def perf_self_test():
         # 97.99996 % prints as -2.0 and still fails
         fast = run(FAKE_PRE="0.9799996")["median"]
         assert fast["prefill_tok_s_delta_pct"] == -2.0 and fast["g_perf"] is False
+        # exactly 98 % passes on both rates. With 2 reps the median is the mean of two pairs, and the rate
+        # pairs 800 and 910 (prefill), 50 and 55 (decode) carry float noise (a ratio a few ulp under 0.98)
+        for pre, dec, ok in (("0.98", "1.0", True), ("0.97996", "1.0", False), ("1.0", "0.98", True), ("1.0", "0.97996", False)):
+            assert run(reps=2, FAKE_PRE=pre, FAKE_DEC=dec)["median"]["g_perf"] is ok, (pre, dec)
         assert run(FAKE_CACHED="engine:1:147")["reps"]["engine"][1]["cached_tokens"] == 147
         assert run(FAKE_NOCACHED="1", FAKE_CC="0")["reps"]["legacy"][0]["cached_tokens"] is None
         fails("engine perf0 reused 148 of 2955", FAKE_CACHED="engine:0:148")
@@ -2676,13 +2731,22 @@ def perf_self_test():
         fails("perf engine daemon exited rc=17 after unload", FAKE_EXIT="engine:17")
         fails("perf legacy daemon exited rc=3 after unload", FAKE_EXIT="legacy:3")
         fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1", FAKE_EXIT="engine:17")
-        # a daemon that had to be killed has no status (None): the run fails
-        real_close = Daemon.close
-        Daemon.close = lambda self: (real_close(self), None)[1]
+        fails("perf engine daemon exited rc=-15 after unload", FAKE_SIGNAL="engine")  # a signal exit
+        # the unload must be answered with `unloaded` and without an error, whatever the exit status
+        fails("perf engine daemon shutdown not clean: unload error", FAKE_UNLOAD="engine:err_ack")
+        fails("perf engine daemon shutdown not clean: unload error", FAKE_UNLOAD="engine:err_exit")
+        fails("perf legacy daemon shutdown not clean: no unloaded acknowledgement", FAKE_UNLOAD="legacy:eof")
+        fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1", FAKE_UNLOAD="engine:eof")
+        # a daemon that does not exit after its unload is killed and reaped (status -9)
+        wait, Daemon.close_wait_s = Daemon.close_wait_s, 1
         try:
-            fails("perf legacy daemon exited rc=None after unload")
+            fails("perf legacy daemon exited rc=-9 after unload", FAKE_HANG="legacy")
         finally:
-            Daemon.close = real_close
+            Daemon.close_wait_s = wait
+        # a log that cannot be closed (disk full) fails the run, and never replaces the request error
+        if Path("/dev/full").exists():
+            fails("perf legacy daemon cleanup failed", link=("legacy",))
+            fails("perf engine perf1 did not finish normally", "cleanup also failed", link=("engine",), FAKE_ERROR="engine:perf1")
 
 
 # ── Concurrency matrix (`--conc`, HIPF-472) ─────────────────────────────────
