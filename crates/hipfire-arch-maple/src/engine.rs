@@ -25,7 +25,7 @@ use crate::forward::{decode_step_device, forward_batch_device, forward_batch_sup
 use crate::maple::MapleState;
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
-use hipfire_runtime::batch_exact::{class_row_exact, ExactAck, LanePhase};
+use hipfire_runtime::batch_exact::{class_row_exact, ExactAck, LanePhase, RequestClass};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
     dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick, LaneTransferError, MeshFamily,
@@ -136,6 +136,9 @@ pub struct MapleLanes {
     top1: GpuTensor,
     sampled: bool,
     exact: LaneRowExact,
+    /// Rows up to which a shared step is row-exact on this load
+    /// ([`shared_exact_rows`]).
+    shared_rows: usize,
 }
 
 impl MapleLanes {
@@ -167,6 +170,14 @@ impl MapleBundle {
                 "maple engine lanes: head dtype {head:?} is not BF16 or Q8"
             ));
         }
+        let exact = hipfire_config::qwen4_lane_row_exact();
+        let shared_rows = shared_exact_rows(gpu.arch_caps.is_gfx1151(), head);
+        let n = exact_lane_count(n, exact, shared_rows).ok_or_else(|| {
+            format!(
+                "maple engine lanes: serve.batch_exact has no row-exact shared step on {} with a {head:?} head",
+                gpu.arch
+            )
+        })?;
         let kv = &self.state.kv;
         kv_row_bytes(kv)?;
         let vocab = self.config.vocab_size;
@@ -185,7 +196,8 @@ impl MapleBundle {
             logits,
             top1,
             sampled,
-            exact: hipfire_config::qwen4_lane_row_exact(),
+            exact,
+            shared_rows,
         };
         let (layers, heads, head_dim, max_seq) =
             (kv.k_gpu.len(), kv.n_kv_heads, kv.head_dim, kv.max_seq);
@@ -218,27 +230,44 @@ impl MapleBundle {
     pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
         self.lanes
             .as_ref()
-            .map(|l| lane_exact_ack(l.exact, row_budget))
+            .map(|l| lane_exact_ack(l.exact, l.shared_rows, row_budget))
     }
+}
+
+/// Rows up to which a shared lane step gives each row the singleton's bits on
+/// this load. Each row runs the one-row decode kernels on its lane; the head
+/// takes the few-row projection. `maple_lane_parity` proved rows 2 to 8
+/// bitwise on gfx1151 with a Q8_0 head (bf16 and q8 KV). No other arch or head
+/// has a receipt (the Q8 rows-exact GEMV exists only on gfx1100, gfx1151 and
+/// gfx1201; the BF16 one is unproven for Maple), so there no shared step
+/// counts as row-exact.
+fn shared_exact_rows(gfx1151: bool, head: DType) -> usize {
+    if gfx1151 && head == DType::Q8_0 {
+        FEW_ROW_ROUTE_ROWS
+    } else {
+        1
+    }
+}
+
+/// Lanes to stage for `requested`. Under `off` all of them. Under an exact
+/// mode every Maple row is in the exact class (Maple decodes greedy), so at
+/// most `shared_rows` lanes: every lane epoch then shares one row-exact
+/// forward. `None`: an exact mode on a load without a row-exact shared step
+/// (the requests stay sequential, which is exact).
+fn exact_lane_count(requested: usize, mode: LaneRowExact, shared_rows: usize) -> Option<usize> {
+    if !class_row_exact(mode, RequestClass::Greedy) {
+        return Some(requested);
+    }
+    (shared_rows >= 2).then(|| requested.min(shared_rows))
 }
 
 /// The lanes' exactness ack. Maple forces greedy (`generate_maple` ignores
 /// the sampling fields), so its lanes never hold a seeded sampled row,
 /// whatever the staging's `sampled` says.
-fn lane_exact_ack(mode: LaneRowExact, row_budget: usize) -> ExactAck {
+fn lane_exact_ack(mode: LaneRowExact, shared_rows: usize, row_budget: usize) -> ExactAck {
     ExactAck::of(false, row_budget, |phase, rows, class| {
-        phase != LanePhase::Decode || shared_step_row_exact(rows) || class_row_exact(mode, class)
+        phase != LanePhase::Decode || rows <= shared_rows || class_row_exact(mode, class)
     })
-}
-
-/// Whether a shared lane step of `rows` gives each row the singleton's bits:
-/// at most [`FEW_ROW_ROUTE_ROWS`] rows. Each row runs the one-row decode
-/// kernels on its lane, and the shared head takes the few-row projection,
-/// whose rows are bitwise the one-row GEMV (`maple_lane_parity` proves both
-/// on the fixture). A wider step can drift, so its exact-class rows run the
-/// one-row decode.
-fn shared_step_row_exact(rows: usize) -> bool {
-    rows <= FEW_ROW_ROUTE_ROWS
 }
 
 impl MeshFamily for MapleBundle {
@@ -605,7 +634,7 @@ impl MeshLanes for MapleBundle {
             .map_err(LaneTransferError::Refused)?;
         lane.n_tokens = position;
         lane.tag = Some(tag);
-        // The next turn's `begin_prompt` resets the resident KV.
+        // The next turn's `begin_prompt` resets the resident position.
         self.state.n_tokens = 0;
         Ok(())
     }
@@ -648,7 +677,7 @@ impl MeshLanes for MapleBundle {
             .collect::<Result<Vec<_>>>()?;
         // An exact-class row joins the shared step only when that step is
         // row-exact; otherwise it runs the one-row decode below.
-        let row_exact = shared_step_row_exact(rows.len());
+        let row_exact = rows.len() <= staged.shared_rows;
         let shared: Vec<usize> = (0..rows.len())
             .filter(|&i| row_exact || !class_row_exact(staged.exact, rows[i].2.class()))
             .collect();
@@ -736,21 +765,45 @@ mod tests {
     use hipfire_runtime::mesh_split::split_program;
     use hipfire_runtime::weight_manifest::plan_manifest;
 
-    /// A shared step of up to `FEW_ROW_ROUTE_ROWS` rows is row-exact, so an
-    /// exact mode is exact up to that row budget even under `off`; past it
-    /// only the exact class is. Sampled requests are greedy on Maple, so the
-    /// ack never waits on a seeded sampled class.
+    /// The shared step is row-exact only where the oracle proved it: gfx1151
+    /// with a Q8_0 head.
     #[test]
-    fn lane_exact_ack_follows_the_row_exact_step_and_forced_greedy() {
+    fn only_the_proven_route_has_a_row_exact_shared_step() {
+        assert_eq!(shared_exact_rows(true, DType::Q8_0), FEW_ROW_ROUTE_ROWS);
+        assert_eq!(shared_exact_rows(true, DType::BF16), 1);
+        assert_eq!(shared_exact_rows(false, DType::Q8_0), 1);
+    }
+
+    /// Under an exact mode a lane epoch never exceeds the row-exact width:
+    /// 9 requested lanes stage 8, 8 stage 8. `off` stages all. An exact mode
+    /// without a row-exact step stages none (sequential).
+    #[test]
+    fn exact_modes_cap_the_lanes_at_the_row_exact_width() {
         use LaneRowExact::{Greedy, GreedySeeded, Off};
-        let ack = |mode, budget| {
-            let a = lane_exact_ack(mode, budget);
+        let w = FEW_ROW_ROUTE_ROWS;
+        assert_eq!(exact_lane_count(w + 1, Greedy, w), Some(w));
+        assert_eq!(exact_lane_count(w, Greedy, w), Some(w));
+        assert_eq!(exact_lane_count(w + 1, GreedySeeded, w), Some(w));
+        assert_eq!(exact_lane_count(w + 1, Off, w), Some(w + 1));
+        assert_eq!(exact_lane_count(4, Greedy, 1), None);
+        assert_eq!(exact_lane_count(4, Off, 1), Some(4));
+    }
+
+    /// The ack follows the row-exact width; Maple's rows are greedy, so it
+    /// never waits on a seeded sampled class.
+    #[test]
+    fn lane_exact_ack_follows_the_row_exact_width_and_forced_greedy() {
+        use LaneRowExact::{Greedy, GreedySeeded, Off};
+        let w = FEW_ROW_ROUTE_ROWS;
+        let ack = |mode, shared, budget| {
+            let a = lane_exact_ack(mode, shared, budget);
             (a.exact, a.exact_greedy)
         };
-        assert_eq!(ack(Off, FEW_ROW_ROUTE_ROWS), (true, true));
-        assert_eq!(ack(Off, FEW_ROW_ROUTE_ROWS + 1), (false, false));
-        assert_eq!(ack(Greedy, FEW_ROW_ROUTE_ROWS + 1), (true, true));
-        assert_eq!(ack(GreedySeeded, 64), (true, true));
+        assert_eq!(ack(Off, w, w), (true, true));
+        assert_eq!(ack(Off, w, w + 1), (false, false));
+        assert_eq!(ack(Off, 1, 2), (false, false));
+        assert_eq!(ack(Greedy, w, w + 1), (true, true));
+        assert_eq!(ack(GreedySeeded, w, 64), (true, true));
     }
 
     /// Every output mode of the Maple program plans on a one-owner mesh (the

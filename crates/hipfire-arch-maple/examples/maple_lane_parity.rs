@@ -8,17 +8,20 @@
 //! bits of the one-row `decode_step_device` on the same lane KV before exact
 //! rows (`serve.batch_exact`) may share it. Each lane holds its own prompt
 //! (different lengths, so the rows sit at different positions). Lane set A
-//! first holds a 64-row junk prompt, so its rows past each position are stale
-//! (as on a reused lane); set B starts zeroed. Every step runs the shared
-//! forward on A and the one-row decode on B, then compares every logit word
-//! and, at the end, every KV byte of the committed rows. The next token of
-//! each row is the singleton's argmax. A last check prefills the resident
-//! state after a junk prompt without the KV clear (the engine's cold
-//! `begin_prompt`) and after the clear (`generate_maple`): same bits. Exit 1
-//! on any differing word.
+//! first holds a 64-row junk prompt, then every byte of its KV is poisoned to
+//! `0xFF` (a bf16 NaN, a Q8 NaN scale), so a kernel that reads a row past the
+//! position fails the compare (finite junk would hide behind weight 0); set B
+//! starts zeroed. Every step runs the shared forward on A and the one-row
+//! decode on B, then compares every logit word and, at the end, every KV byte
+//! of the committed rows. The next token of each row is the singleton's
+//! argmax. A last check prefills the resident state, plus 8 decode rows, over
+//! poisoned KV with only the position reset (the engine's cold
+//! `begin_prompt`) and after the clear (`generate_maple`): same bits.
+//! `--control` poisons the committed rows too and must fail. Exit 1 on any
+//! differing word.
 //!
 //! cargo run --release -p hipfire-arch-maple --features lab --example maple_lane_parity -- \
-//!     --model maple-preview.mq2lloydu [--steps 32] [--rows 2,3,4,5,6,7,8]
+//!     --model maple-preview.mq2lloydu [--steps 32] [--rows 2,3,4,5,6,7,8] [--kv q8] [--control]
 
 use hipfire_arch_maple::bundle::load_maple_from_hfq;
 use hipfire_arch_maple::forward::{decode_step_device, forward_batch_device, forward_lane_rows};
@@ -71,7 +74,21 @@ fn main() {
     let mut gpu = Gpu::init().expect("gpu init");
     let mut hfq = HfqFile::open(Path::new(&model)).expect("open model");
     assert_eq!(hfq.arch_id, 15, "expected arch_id 15");
-    let mut b = load_maple_from_hfq(&mut hfq, &mut gpu, 512, "").expect("load maple");
+    let kv_mode = arg("--kv").unwrap_or_default();
+    let control = argv.iter().any(|a| a == "--control");
+    let poison = |gpu: &mut Gpu, kv: &KvCache| {
+        for t in kv
+            .k_gpu
+            .iter()
+            .chain(&kv.v_gpu)
+            .chain(&kv.k_scales)
+            .chain(&kv.v_scales)
+        {
+            gpu.hip.memset(&t.buf, 0xFF, t.buf.size()).expect("poison");
+        }
+    };
+    let mut b = load_maple_from_hfq(&mut hfq, &mut gpu, 512, &kv_mode).expect("load maple");
+    println!("control {control} kv_mode {kv_mode:?}");
     let vocab = b.config.vocab_size;
     println!(
         "arch {} head {:?} kv {} vocab {vocab} steps {steps}",
@@ -97,6 +114,9 @@ fn main() {
             }
             std::mem::swap(&mut b.state.kv, kv);
         }
+        for kv in a.iter() {
+            poison(&mut gpu, kv);
+        }
         for r in 0..rows {
             let mut x = 0x9E37_79B9u32.wrapping_mul(r as u32 + 1);
             let prompt: Vec<u32> = (0..7 + 5 * r)
@@ -116,17 +136,31 @@ fn main() {
             at[r] = prompt.len();
             next[r] = argmax(&gpu.download_f32(&b.state.logits).expect("logits"));
         }
+        if control {
+            for kv in a.iter() {
+                poison(&mut gpu, kv);
+            }
+        }
         let shared = gpu.zeros(&[rows * vocab], DType::F32).expect("lane logits");
         let mut row_differ = 0usize;
         for _ in 0..steps {
             let kvs: Vec<(&KvCache, usize)> = a.iter().zip(&at).map(|(kv, &p)| (kv, p)).collect();
-            forward_lane_rows(&b.config, &b.weights, &b.state, &mut gpu, &next, &kvs, &shared)
-                .expect("lane rows");
+            forward_lane_rows(
+                &b.config, &b.weights, &b.state, &mut gpu, &next, &kvs, &shared,
+            )
+            .expect("lane rows");
             let got = gpu.download_f32(&shared).expect("lane logits");
             for r in 0..rows {
                 std::mem::swap(&mut b.state.kv, &mut s[r]);
-                decode_step_device(&b.config, &b.weights, &mut b.state, &mut gpu, next[r], at[r] as u32)
-                    .expect("one-row decode");
+                decode_step_device(
+                    &b.config,
+                    &b.weights,
+                    &mut b.state,
+                    &mut gpu,
+                    next[r],
+                    at[r] as u32,
+                )
+                .expect("one-row decode");
                 std::mem::swap(&mut b.state.kv, &mut s[r]);
                 let want = gpu.download_f32(&b.state.logits).expect("logits");
                 let row = &got[r * vocab..(r + 1) * vocab];
@@ -147,7 +181,12 @@ fn main() {
         let mut kv_differ = 0usize;
         for r in 0..rows {
             let n = at[r] * row_bytes;
-            for (x, y) in a[r].k_gpu.iter().chain(&a[r].v_gpu).zip(s[r].k_gpu.iter().chain(&s[r].v_gpu)) {
+            for (x, y) in a[r]
+                .k_gpu
+                .iter()
+                .chain(&a[r].v_gpu)
+                .zip(s[r].k_gpu.iter().chain(&s[r].v_gpu))
+            {
                 kv_differ += bytes(&gpu, x, n)
                     .iter()
                     .zip(bytes(&gpu, y, n))
@@ -170,16 +209,48 @@ fn main() {
     let junk: Vec<u32> = (0..200).map(|i| 3000 + i * 97).collect();
     let prompt: Vec<u32> = (0..40).map(|i| 1000 + i * 37).collect();
     let mut prefill = |clear: bool| {
-        forward_batch_device(&b.config, &b.weights, &mut b.state, &mut gpu, &junk, 0, true)
-            .expect("junk prefill");
+        forward_batch_device(
+            &b.config,
+            &b.weights,
+            &mut b.state,
+            &mut gpu,
+            &junk,
+            0,
+            true,
+        )
+        .expect("junk prefill");
         if clear {
             b.state.reset(&mut gpu).expect("reset");
         } else {
             b.state.n_tokens = 0;
+            poison(&mut gpu, &b.state.kv);
         }
-        forward_batch_device(&b.config, &b.weights, &mut b.state, &mut gpu, &prompt, 0, true)
-            .expect("prefill");
-        gpu.download_f32(&b.state.logits).expect("logits")
+        forward_batch_device(
+            &b.config,
+            &b.weights,
+            &mut b.state,
+            &mut gpu,
+            &prompt,
+            0,
+            true,
+        )
+        .expect("prefill");
+        let mut out = gpu.download_f32(&b.state.logits).expect("logits");
+        // 8 greedy decode rows on the resident state after the cold prefill.
+        for p in 0..8 {
+            let t = argmax(&out[out.len() - vocab..]);
+            decode_step_device(
+                &b.config,
+                &b.weights,
+                &mut b.state,
+                &mut gpu,
+                t,
+                (prompt.len() + p) as u32,
+            )
+            .expect("cold decode");
+            out.extend(gpu.download_f32(&b.state.logits).expect("logits"));
+        }
+        out
     };
     let (cleared, stale) = (prefill(true), prefill(false));
     let cold_differ = cleared
@@ -187,7 +258,10 @@ fn main() {
         .zip(&stale)
         .filter(|(x, y)| x.to_bits() != y.to_bits())
         .count();
-    println!("cold prefill over stale KV: {} logit words, {cold_differ} differ", cleared.len());
+    println!(
+        "cold prefill over stale KV: {} logit words, {cold_differ} differ",
+        cleared.len()
+    );
     differ += cold_differ;
     println!("{}", if differ == 0 { "PASS: bitwise" } else { "FAIL" });
     std::process::exit(i32::from(differ != 0));
