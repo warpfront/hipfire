@@ -1025,6 +1025,7 @@ Qwen3.5 / DeepSeek V4 arch crates. The `FeatureFlags` field has the key's name
 | `HIPFIRE_GDN_COMPACT2` | `kernel.gdn_compact2` (bool, default `true`) | on exact gfx1201 / gfx1100 / gfx1151 | zero-off | Kill switch; the arch gate stays in `hybrid.rs`. |
 | `HIPFIRE_FLASH_PREFILL` | `attention.flash_prefill` | on gfx11*; exact gfx1201 inside the query16 / long-context FA2 envelopes | lower-case tri | `false` also skips the CK route. |
 | `HIPFIRE_MQ4V2_GATE_UP_TIGHT_GRID` | `kernel.mq4v2_gate_up_tight_grid` | on exact gfx1151 / gfx1201 | exact tri | |
+| `HIPFIRE_MQ4G128V2_NINEPATH_PF` | `kernel.mq4g128v2_ninepath_pf` | on exact gfx1151 | exact tri | Prefetching, byte-identical twin of the qt53 nine-path routed down + combine (Qwen4 35B decode). `true` cannot enable it off gfx1151. |
 | `HIPFIRE_GFX1100_DRAFT_VOCAB` | `speculation.gfx1100_draft_vocab` | on exact gfx1100 | exact tri | Read by `hipfire fit` before a device is open. |
 | `HIPFIRE_RESIDUAL_LDSSTAGE` | `kernel.residual_ldsstage` | on exact gfx1100 | legacy bool | |
 | `HIPFIRE_GATEUP_LDSSTAGE` | `kernel.gateup_ldsstage` | on exact gfx1100 | legacy bool | |
@@ -1247,7 +1248,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1738
+**Count:** 1740
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -2196,6 +2197,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_MQ4C_VGPR_CAP` | crates/rdna-compute/examples/bench_vgpr_cap_sweep.rs | harness |
 | `HIPFIRE_MQ4G128V2_NINEPATH_BF16RT` | crates/hipfire-runtime/examples/qwen4_expert_ar_oracle.rs, crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_MQ4G128V2_NINEPATH_KERNEL` | crates/hipfire-runtime/examples/qwen4_expert_ar_oracle.rs, crates/rdna-compute/src/kernels.rs | developer |
+| `HIPFIRE_MQ4G128V2_NINEPATH_PF` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
+| `HIPFIRE_MQ4G128V2_NINEPATH_RPB` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_MQ4G256V2_K4096` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_MQ4G256V2_K512` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_MQ4G256V2_K512_R2_KERNEL` | crates/rdna-compute/src/moe_decode_lanes.rs | developer |

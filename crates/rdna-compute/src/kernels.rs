@@ -3179,6 +3179,23 @@ pub const GEMV_MQ4G128V2_MOE_NINEPATH_D4_BF16RT_SRC: &str = concat!(
     include_str!("../../../kernels/src/gemv_mq4g128v2_moe_ninepath_d4.hip")
 );
 
+/// Prefetching twin of [`GEMV_MQ4G128V2_MOE_NINEPATH_D4_BF16RT_SRC`]
+/// (`gemv_mq4g128v2_moe_ninepath_d4_pf.hip`): byte-identical output, same 76-byte
+/// ABI and launch contract (grid `down_m / NINEPATH_PF_RPB`, block 256). The
+/// weight pointer is typed global so the row loads hoist past the lane-partial
+/// LDS stores, and the first rows are loaded before the activation prologue.
+/// Export `gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt`.
+pub const GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4G128V2_NINEPATH_BF16RT 1\n",
+    "#define HIPFIRE_MQ4G128V2_NINEPATH_KERNEL gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt\n",
+    include_str!("../../../kernels/src/gemv_mq4g128v2_moe_ninepath_d4_pf.hip")
+);
+
+/// Output rows per workgroup of [`GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC`]
+/// (the launch grid is `down_m / this`); equals the source's default
+/// `HIPFIRE_MQ4G128V2_NINEPATH_RPB`.
+pub const GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_RPB: usize = 16;
+
 /// Exact K640/top-10 QT53 indexed down: the original 48-byte ABI, wave32
 /// reduction, flat output and asymmetric scale/zero arithmetic. The generic
 /// entry additionally accepts runtime `k_top` (52 explicit bytes).
@@ -12315,6 +12332,20 @@ mod mqv2_moe {
         assert!(GEMV_MQ6G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC
             .contains("gemv_mq6g256v2_moe_down_k8_indexed_batched_expanded"));
         assert!(GEMV_MQ6G256V2_MOE_NINEPATH_D4_SRC.contains("void gemv_mq6g256v2_moe_ninepath_d4("));
+    }
+
+    /// The launcher's grid divisor is the prefetching twin's own default rows per workgroup.
+    #[test]
+    fn ninepath_pf_rows_per_block_matches_the_source_default() {
+        let want = format!(
+            "#define HIPFIRE_MQ4G128V2_NINEPATH_RPB {}\n",
+            GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_RPB
+        );
+        assert!(GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC.contains(&want));
+        assert!(GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC
+            .contains("void gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt(")
+            || GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC
+                .contains("HIPFIRE_MQ4G128V2_NINEPATH_KERNEL gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt"));
     }
 
     #[test]

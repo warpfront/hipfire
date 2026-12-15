@@ -18293,6 +18293,7 @@ impl Gpu {
             down_m,
             down_k,
             n_experts,
+            16,
         )
     }
 
@@ -18318,6 +18319,27 @@ impl Gpu {
         down_k: usize,
         n_experts: usize,
     ) -> HipResult<()> {
+        // Prefetching twin (`gemv_mq4g128v2_moe_ninepath_d4_pf.hip`): byte-identical
+        // output; resolves the expert pointer and loads the first rows before the
+        // activation prologue and types the weight pointer global so the row loads
+        // hoist past the lane-partial LDS stores. Exact gfx1151 only (the measured arch);
+        // `kernel.mq4g128v2_ninepath_pf = false` keeps the plain kernel.
+        if self.arch_caps.is_gfx1151() && self.flags.mq4g128v2_ninepath_pf.unwrap_or(true) {
+            return self.gemv_mq4g128v2_moe_ninepath_impl(
+                "gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt",
+                kernels::GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC,
+                expert_ptrs,
+                topk_indices,
+                topk_weights,
+                gate,
+                up,
+                out,
+                down_m,
+                down_k,
+                n_experts,
+                kernels::GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_RPB,
+            );
+        }
         self.gemv_mq4g128v2_moe_ninepath_impl(
             "gemv_mq4g128v2_moe_ninepath_d4_bf16rt",
             kernels::GEMV_MQ4G128V2_MOE_NINEPATH_D4_BF16RT_SRC,
@@ -18330,6 +18352,7 @@ impl Gpu {
             down_m,
             down_k,
             n_experts,
+            16,
         )
     }
 
@@ -18347,8 +18370,8 @@ impl Gpu {
         down_m: usize,
         down_k: usize,
         n_experts: usize,
+        rpb: usize,
     ) -> HipResult<()> {
-        const RPB: usize = 16;
         self.bind_thread()?;
         if !(self.arch_caps.is_gfx1100()
             || self.arch_caps.is_gfx1151()
@@ -18359,10 +18382,10 @@ impl Gpu {
                 "gemv_mq4g128v2_moe_ninepath_d4: requires wave32 gfx1100|gfx1151|gfx1201",
             ));
         }
-        if down_k != 512 || down_m == 0 || down_m % RPB != 0 || n_experts == 0 {
+        if down_k != 512 || down_m == 0 || down_m % rpb != 0 || n_experts == 0 {
             return Err(hip_bridge::HipError::new(
                 0,
-                "gemv_mq4g128v2_moe_ninepath_d4: requires down_k == 512, down_m % 16 == 0",
+                "gemv_mq4g128v2_moe_ninepath_d4: requires down_k == 512, down_m % rows-per-block == 0",
             ));
         }
         let live = 8 * down_k * 4;
@@ -18408,7 +18431,7 @@ impl Gpu {
         let timer = crate::profile::begin_timer(&self.hip, "gemv", func, bytes);
         let result = self.launch_maybe_blob(
             func,
-            [(down_m / RPB) as u32, 1, 1],
+            [(down_m / rpb) as u32, 1, 1],
             [256, 1, 1],
             0,
             &mut params,

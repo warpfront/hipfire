@@ -1022,6 +1022,10 @@ pub struct FeatureFlags {
     /// `HIPFIRE_MQ4V2_GATE_UP_TIGHT_GRID` / `kernel.mq4v2_gate_up_tight_grid` (untrimmed
     /// exact `1` / `0`). `None` = exact gfx1151 or gfx1201.
     pub mq4v2_gate_up_tight_grid: Option<bool>,
+    /// `HIPFIRE_MQ4G128V2_NINEPATH_PF` / `kernel.mq4g128v2_ninepath_pf` (untrimmed exact
+    /// `1` / `0`). `None` = exact gfx1151: the prefetching, byte-identical twin of the qt53
+    /// nine-path routed down + combine (`gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt`).
+    pub mq4g128v2_ninepath_pf: Option<bool>,
     /// `HIPFIRE_GFX1100_DRAFT_VOCAB` / `speculation.gfx1100_draft_vocab` (untrimmed
     /// exact `1` / `0`). `None` = exact gfx1100.
     pub gfx1100_draft_vocab: Option<bool>,
@@ -1743,6 +1747,7 @@ impl FeatureFlags {
             gdn_compact2: on_unless_zero("HIPFIRE_GDN_COMPACT2"),
             flash_prefill: exact_tri("HIPFIRE_FLASH_PREFILL"),
             mq4v2_gate_up_tight_grid: exact_tri("HIPFIRE_MQ4V2_GATE_UP_TIGHT_GRID"),
+            mq4g128v2_ninepath_pf: exact_tri("HIPFIRE_MQ4G128V2_NINEPATH_PF"),
             gfx1100_draft_vocab: exact_tri("HIPFIRE_GFX1100_DRAFT_VOCAB"),
             mtp_ar_floor: on_unless_zero("HIPFIRE_MTP_AR_FLOOR"),
             qwen4_expert_stage: value("HIPFIRE_QWEN4_EXPERT_STAGE").ok(),
@@ -2612,6 +2617,7 @@ impl FeatureFlags {
             gdn_compact2: true,
             flash_prefill: None,
             mq4v2_gate_up_tight_grid: None,
+            mq4g128v2_ninepath_pf: None,
             gfx1100_draft_vocab: None,
             mtp_ar_floor: false,
             qwen4_expert_stage: None,
@@ -5302,6 +5308,7 @@ mod tests {
                 f.gdn_compact2.to_string(),
                 format!("{:?}", f.flash_prefill),
                 format!("{:?}", f.mq4v2_gate_up_tight_grid),
+                format!("{:?}", f.mq4g128v2_ninepath_pf),
                 format!("{:?}", f.gfx1100_draft_vocab),
                 f.residual_ldsstage.to_string(),
                 f.gate_up_ldsstage.to_string(),
@@ -5383,6 +5390,7 @@ mod tests {
                 Bool(false),
                 "Some(false)",
             ),
+            ("kernel.mq4g128v2_ninepath_pf", Bool(false), "Some(false)"),
             ("speculation.gfx1100_draft_vocab", Bool(true), "Some(true)"),
             ("kernel.residual_ldsstage", Bool(true), "true"),
             ("kernel.gateup_ldsstage", Bool(true), "true"),

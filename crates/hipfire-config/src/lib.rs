@@ -3426,6 +3426,14 @@ pub static FIELDS: &[ConfigField] = &[
         "HIPFIRE_MQ4V2_GATE_UP_TIGHT_GRID",
         "Half-size launch grid for the MQ4G256V2 fused gate/up GEMV: auto (default) is on exact gfx1151 and gfx1201 (the measured archs); true / false force it."
     ),
+    process_auto_bool_field!(
+        "kernel.mq4g128v2_ninepath_pf",
+        "mq4g128v2_ninepath_pf",
+        Kernel,
+        true,
+        "HIPFIRE_MQ4G128V2_NINEPATH_PF",
+        "Prefetching twin of the qt53 (MQ4G128V2) fused routed down + combine for the Qwen4 35B decode (`gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt`, byte-identical to the plain kernel): auto (default) is on exact gfx1151, the measured arch; false keeps the plain kernel; true cannot enable it on other archs."
+    ),
     process_field!(
         "speculation.gfx1100_draft_vocab",
         "gfx1100_draft_vocab",

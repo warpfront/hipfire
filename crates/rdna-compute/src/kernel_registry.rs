@@ -5852,6 +5852,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ["gemv_mq4g128v2_moe_ninepath_d4_bf16rt"]
         );
         add!(
+            "gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt",
+            kernels::GEMV_MQ4G128V2_MOE_NINEPATH_D4_PF_BF16RT_SRC,
+            ["gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt"]
+        );
+        add!(
             "gemv_mq6g256v2_moe_ninepath_d4",
             kernels::GEMV_MQ6G256V2_MOE_NINEPATH_D4_SRC,
             ["gemv_mq6g256v2_moe_ninepath_d4"]
@@ -13118,7 +13123,10 @@ mod tests {
             "gemv_mq4g128v2_moe_ninepath_d4_rows",
         ];
         // The Qwen4 35B BF16-recipe twin of the qt53 nine-path routed down.
-        const NINEPATH_BF16RT_ADDED_MODULES: [&str; 1] = ["gemv_mq4g128v2_moe_ninepath_d4_bf16rt"];
+        const NINEPATH_BF16RT_ADDED_MODULES: [&str; 2] = [
+            "gemv_mq4g128v2_moe_ninepath_d4_bf16rt",
+            "gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt",
+        ];
         for module in NINEPATH_BF16RT_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),
