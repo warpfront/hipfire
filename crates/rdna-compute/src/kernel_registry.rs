@@ -11180,9 +11180,11 @@ mod tests {
                 "const int lane = threadIdx.x;",
                 1,
             );
-        assert!(restored.starts_with(kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC));
+        let original = kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC.replace("\r\n", "\n");
+        let scatter = kernels::QWEN4_MOE_SCATTER_FUSED_K8_SRC.replace("\r\n", "\n");
+        assert!(restored.starts_with(original.as_str()));
         assert!(fused.contains("// HIPFIRE_COMPILER_FLAGS: -mwavefrontsize64\n"));
-        assert!(fused.contains(kernels::QWEN4_MOE_SCATTER_FUSED_K8_SRC));
+        assert!(fused.contains(scatter.as_str()));
         for arch in ["gfx1100", "gfx1201"] {
             assert!(
                 !entries(arch, "")
