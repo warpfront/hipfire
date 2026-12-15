@@ -200,6 +200,11 @@ required-features = ["lab"]
 name = "mtp_takeover_fill_hw"
 required-features = ["reference-parity"]
 
+# Sampled q8_ef terminal repair against its twins (needs the lab forced-window hooks).
+[[test]]
+name = "q8ef_terminal_repair_hw"
+required-features = ["lab", "reference-parity"]
+
 # S1 slow-link layer-major prefill gate (frozen CLI; see docs/VALIDATION.md).
 [[example]]
 name = "qwen4_slowlink_gate"

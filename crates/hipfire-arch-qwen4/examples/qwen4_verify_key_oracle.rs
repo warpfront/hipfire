@@ -36,13 +36,17 @@
 //! stale A8 scratch generation: the oracle must flag every planted window, a
 //! tape recorded from planted windows must not replay unflagged, and every
 //! clean window must stay byte-identical). Run `fault` in its own process:
-//! it leaves faulted keys behind.
+//! it leaves faulted keys behind. `unarmed` (control: an armed recording of
+//! a width, then an unarmed multi-row forward at the same rows and ring half,
+//! the shape of a terminal repair replay; it must replay nothing and match
+//! the keys-armed eager pass, and fails on a tree that admits an unarmed
+//! forward to an armed key).
 //!
 //! Build: `cargo build --release --features lab,reference-parity -p
 //! hipfire-arch-qwen4 --example qwen4_verify_key_oracle`.
 //! Usage (with `HIPFIRE_QWEN4_VERIFY_TAPE_ROWS=2-8`):
 //! `qwen4_verify_key_oracle --model M.hfq [--prompt-file P.txt] [--out OUT.json]
-//! [--n-ctx 4096] [--windows 12] [--phase walk|fault|det|cross]
+//! [--n-ctx 4096] [--windows 12] [--phase walk|fault|det|cross|unarmed]
 //! [--dflash-layers 19,23,27,31,35] [--cross-first mtp|dflash] [--uniform-poison]`.
 //! `--uniform-poison` restores the old half-blind uniform 0xA5 fill (gap demonstration only).
 //!
@@ -132,7 +136,10 @@ fn parse_args() -> Result<Args, String> {
     if args.model.as_os_str().is_empty() {
         return Err("--model is required".into());
     }
-    if !matches!(args.phase.as_str(), "walk" | "fault" | "det" | "cross") {
+    if !matches!(
+        args.phase.as_str(),
+        "walk" | "fault" | "det" | "cross" | "unarmed"
+    ) {
         return Err(format!("unknown phase {}", args.phase));
     }
     if args.phase == "cross" && args.dflash_layers.is_empty() {
@@ -822,6 +829,199 @@ fn fault_phase(
     ))
 }
 
+/// One window of the `unarmed` phase.
+#[derive(Clone)]
+struct CtlStep {
+    r: usize,
+    pos: usize,
+    live: usize,
+    /// A control window (armed verify, rollback, unarmed forward over the same
+    /// rows) rather than a plain armed window committed in full.
+    control: bool,
+    /// What the key of this width said its next forward would do, were it
+    /// admitted (control windows: before the unarmed forward).
+    key_would_replay: bool,
+    /// The unarmed forward replayed a key body (the replay counter moved).
+    replayed: bool,
+    replay_hip_launches: u64,
+    picks: Vec<u32>,
+    logits_sha: String,
+    state: Vec<(String, String)>,
+}
+
+/// Walk `windows` windows of each width over the continuation, alternating a
+/// plain armed window (committed in full) with a control window: an armed
+/// verify of the block (which records or replays the width's key), its
+/// rollback, then an UNARMED multi-row forward over the same rows at the same
+/// ring half, the shape of a terminal repair replay. `paused` runs every
+/// window on the keys-armed eager route.
+fn unarmed_pass(
+    rig: &mut Rig,
+    scratch: &mut dyn SpecScratch,
+    plan: &[usize],
+    windows: usize,
+    paused: bool,
+) -> Result<Vec<CtlStep>, String> {
+    rig.prefill()?;
+    rig.bundle.lab_pause_verify_keys(paused)?;
+    let mut steps = Vec::new();
+    let mut idx = 0;
+    for &r in plan {
+        for w in 0..windows {
+            if idx + r + 1 >= rig.cont.len() {
+                return Err("the continuation trace is exhausted".into());
+            }
+            let block: Vec<u32> = rig.cont[idx..idx + r].to_vec();
+            let pos = rig.p0 + idx;
+            if oracle::dev_position(&rig.bundle) != pos {
+                return Err(format!(
+                    "state is at {}, the walk expects {pos}",
+                    oracle::dev_position(&rig.bundle)
+                ));
+            }
+            let live = rig.live();
+            let control = w % 2 == 1;
+            let tag = |e: String| format!("unarmed R={r} w={w} at {pos} (paused={paused}): {e}");
+            let out = run_window(rig, scratch, &block).map_err(tag)?;
+            if control {
+                oracle::dev_rollback_verify(&mut rig.bundle, &mut rig.gpu, scratch)
+                    .map_err(|e| tag(format!("rollback: {e}")))?;
+                rig.sync()?;
+                let key_would_replay = matches!(
+                    rig.bundle.lab_verify_key_window(&rig.gpu, r),
+                    Some(KeyWindow::Replay)
+                );
+                let before = rig.replays();
+                let (picks, logits) =
+                    oracle::dev_unarmed_rows(&mut rig.bundle, &mut rig.gpu, &block)
+                        .map_err(|e| tag(format!("unarmed forward: {e}")))?;
+                let after = rig.replays();
+                let bits: Vec<u8> = logits
+                    .iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+                    .collect();
+                rig.sync()?;
+                let state = oracle::dev_state_digest(&mut rig.bundle, &mut rig.gpu)?;
+                steps.push(CtlStep {
+                    r,
+                    pos,
+                    live,
+                    control: true,
+                    key_would_replay,
+                    replayed: after.0 > before.0,
+                    replay_hip_launches: after.1 - before.1,
+                    picks,
+                    logits_sha: hex(&bits),
+                    state,
+                });
+            } else {
+                rig.bundle
+                    .commit_prefix(&mut rig.gpu, &block, r - 1, pos, scratch)
+                    .map_err(|e| tag(format!("commit_prefix: {e}")))?;
+                rig.sync()?;
+                let state = oracle::dev_state_digest(&mut rig.bundle, &mut rig.gpu)?;
+                steps.push(CtlStep {
+                    r,
+                    pos,
+                    live,
+                    control: false,
+                    key_would_replay: false,
+                    replayed: false,
+                    replay_hip_launches: 0,
+                    picks: out.picks,
+                    logits_sha: out.logits_sha,
+                    state,
+                });
+            }
+            idx += r;
+        }
+    }
+    rig.bundle.lab_pause_verify_keys(false)?;
+    Ok(steps)
+}
+
+/// Control for the verify-key admission: an armed recording, then an unarmed
+/// forward at the same rows and ring half. The key says nothing about
+/// armed-ness, so an unarmed forward admitted to it replays the armed body
+/// (which writes the other ring half and skips the host's ring commit):
+/// the control window then differs from the keys-armed eager pass (a flag) and
+/// the replay counter moves. A correct admission runs it eager: zero
+/// replays, zero flags. The phase passes only then, so it fails on a tree
+/// whose admission ignores armed-ness (the planted control catches the old
+/// behaviour), and it requires per width that the key could have replayed
+/// (the control has teeth) at both ring halves.
+fn unarmed_phase(
+    rig: &mut Rig,
+    scratch: &mut dyn SpecScratch,
+    args: &Args,
+    ring_rows: usize,
+) -> Result<(bool, Value), String> {
+    let windows = args.windows.max(12);
+    // Warm-up pass (see `fault_phase`), the eager reference, then the keys pass.
+    unarmed_pass(rig, scratch, &ROWS, windows, true)?;
+    let eager = unarmed_pass(rig, scratch, &ROWS, windows, true)?;
+    let keys = unarmed_pass(rig, scratch, &ROWS, windows, false)?;
+    let mut ok = eager.len() == keys.len();
+    let mut cells = Vec::new();
+    for r in ROWS {
+        let (mut controls, mut replayed, mut flagged, mut would) = (0, 0, 0, 0);
+        let mut replay_hip = 0u64;
+        let mut halves = (false, false);
+        let mut plain_flagged = 0;
+        let mut first_bad = Vec::new();
+        for (e, k) in eager.iter().zip(&keys).filter(|(_, k)| k.r == r) {
+            let mut bad = Vec::new();
+            if e.picks != k.picks {
+                bad.push("picks".to_owned());
+            }
+            if e.logits_sha != k.logits_sha {
+                bad.push("logits".to_owned());
+            }
+            bad.extend(
+                diff_digest(&e.state, &k.state)
+                    .into_iter()
+                    .map(|s| format!("state:{s}")),
+            );
+            if k.control {
+                controls += 1;
+                replayed += usize::from(k.replayed);
+                replay_hip += k.replay_hip_launches;
+                would += usize::from(k.key_would_replay);
+                if k.live >= ring_rows {
+                    halves.0 = true;
+                } else {
+                    halves.1 = true;
+                }
+                flagged += usize::from(!bad.is_empty());
+            } else {
+                plain_flagged += usize::from(!bad.is_empty());
+            }
+            if !bad.is_empty() && first_bad.len() < 4 {
+                first_bad.push(json!({"pos": k.pos, "control": k.control, "bad": bad}));
+            }
+        }
+        let cell_ok = replayed == 0
+            && flagged == 0
+            && plain_flagged == 0
+            && would > 0
+            && halves.0
+            && halves.1;
+        ok &= cell_ok;
+        cells.push(json!({
+            "rows": r, "ok": cell_ok, "controls": controls,
+            "unarmed_replays": replayed, "unarmed_replay_hip_launches": replay_hip,
+            "flagged_controls": flagged,
+            "flagged_plain": plain_flagged, "key_would_replay": would,
+            "halves": {"upper": halves.0, "lower": halves.1},
+            "first_bad": first_bad,
+        }));
+    }
+    Ok((
+        ok,
+        json!({"ok": ok, "per_width": cells, "keys": key_report(rig)}),
+    ))
+}
+
 /// Size the spec hidden / DFlash2 capture once for `sizing_rows` (the widest consumer, prompt
 /// prefill with capture) before the verify-width scratch, and return the verify-width scratch.
 fn new_verify_scratch(rig: &mut Rig, sizing_rows: usize) -> Result<Box<dyn SpecScratch>, String> {
@@ -937,6 +1137,7 @@ fn run() -> Result<bool, String> {
             match phase {
                 "walk" => walk_phase(&mut rig, scratch, &args, ring_rows, false)?,
                 "det" => det_phase(&mut rig, scratch, &args, ring_rows)?,
+                "unarmed" => unarmed_phase(&mut rig, scratch, &args, ring_rows)?,
                 _ => fault_phase(&mut rig, scratch, &args, ring_rows)?,
             }
         }

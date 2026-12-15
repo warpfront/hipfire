@@ -3807,11 +3807,19 @@ struct WindowSpan {
 /// pre-window pending hidden (the target hidden of `span.start - 1`, which
 /// the seed's head row pairs with): the replay needs it after the window
 /// moved `pending_hidden` on.
+///
+/// `captured_rows` is `Some(R)` only where the window's verify was armed for
+/// row capture over `R` rows: its captured recurrence inputs then repair any
+/// kept prefix from the window's entry ticket. `one_row` marks a window whose
+/// target rows ran one forward each (the interleaved routes), so a
+/// token-by-token replay is its own arithmetic.
 #[derive(Clone, Copy)]
 struct RetainedWindow {
     span: WindowSpan,
     target: TargetTicket,
     head: HeadTicket,
+    captured_rows: Option<usize>,
+    one_row: bool,
 }
 
 /// The tokens a terminal repair replays after restoring `span`'s pre-window
@@ -4048,6 +4056,8 @@ pub struct Qwen4MtpDrafter {
     /// or a lab forced-cost window is armed; the off path stores nothing.
     derived_margins: Option<Vec<Option<f32>>>,
     #[cfg(feature = "reference-parity")]
+    lab_force_accept: Option<usize>,
+    #[cfg(feature = "reference-parity")]
     lab_force_drafts: Option<usize>,
     #[cfg(feature = "reference-parity")]
     lab_copy_enabled: Option<bool>,
@@ -4081,6 +4091,57 @@ impl Qwen4MtpDrafter {
         self.lab_force_drafts = drafts;
         self.refresh_chooser_capacity();
         Ok(())
+    }
+
+    /// Pin the next batched native windows' accepted-draft count (the target
+    /// state and the head keep exactly `accepted + 1` rows, whatever the
+    /// verdict said): a state-transaction qualification hook. The committed
+    /// tokens are the first `accepted` drafts and the verdict's last
+    /// committed token. Clearing restores the verdict.
+    pub fn lab_force_window_accept(&mut self, accepted: Option<usize>) {
+        self.lab_force_accept = accepted;
+    }
+
+    /// Planted fault: the retained window is treated as not captured (its
+    /// verify ran without row capture), the state a capture ring narrower
+    /// than the window would leave. Returns whether a window was retained.
+    pub fn lab_plant_uncaptured_retained(&mut self) -> bool {
+        self.retained
+            .as_mut()
+            .map(|window| window.captured_rows = None)
+            .is_some()
+    }
+
+    /// The sampled request's draw stream position, `None` for a greedy
+    /// request: a twin that skips a window resumes the same draws.
+    pub fn lab_sampled_rng(&self) -> Option<hipfire_runtime::spec_sampling::SpecRng> {
+        self.sampled.as_ref().map(|state| state.rng)
+    }
+
+    /// Resume the sampled request's draw stream at `rng`. Returns whether a
+    /// sampled request is configured.
+    pub fn lab_set_sampled_rng(&mut self, rng: hipfire_runtime::spec_sampling::SpecRng) -> bool {
+        self.sampled.as_mut().map(|state| state.rng = rng).is_some()
+    }
+
+    /// `acceptance` with the pinned accepted count applied, when one is set
+    /// and fits the window's drafts.
+    fn lab_pinned_acceptance(
+        forced: Option<usize>,
+        acceptance: GreedyAccept,
+        drafts: &[u32],
+    ) -> GreedyAccept {
+        let Some(accepted) = forced.filter(|&a| a <= drafts.len()) else {
+            return acceptance;
+        };
+        let bonus = acceptance.committed.last().copied().unwrap_or_default();
+        let mut committed = drafts[..accepted].to_vec();
+        committed.push(bonus);
+        GreedyAccept {
+            committed,
+            accepted,
+            hit_eos: false,
+        }
     }
 
     /// Gate copy offers without clearing either pool or resetting evidence.
@@ -5670,6 +5731,8 @@ impl Qwen4MtpDrafter {
             measured_load_identity: None,
             derived_margins: None,
             #[cfg(feature = "reference-parity")]
+            lab_force_accept: None,
+            #[cfg(feature = "reference-parity")]
             lab_force_drafts: None,
             #[cfg(feature = "reference-parity")]
             lab_copy_enabled: None,
@@ -6777,10 +6840,101 @@ impl Qwen4MtpDrafter {
                 },
                 target: target_ticket,
                 head: head_ticket,
+                captured_rows: None,
+                one_row: true,
             });
         } else {
             bundle.ops_release_window(target_ticket, head_ticket);
         }
+    }
+
+    /// Whether `window`'s terminal repair takes the sampled error-feedback
+    /// paths: a sampled request on a GDN state that carries a live residual.
+    /// Their state must equal the per-token chain's, which an unarmed
+    /// multi-row launch (one requantization at the launch's end) does not.
+    fn repair_uses_ef_paths(&self, bundle: &Qwen4Bundle) -> bool {
+        self.sampled.is_some() && bundle.state.gdn_format().has_residual()
+    }
+
+    /// Both owners (every band and the head, under a mesh) back to
+    /// `window`'s start, its tickets staying active.
+    fn restore_window_owners(
+        ops: &mut Qwen4Ops<'_>,
+        bundle: &mut Qwen4Bundle,
+        window: RetainedWindow,
+    ) -> Result<(), String> {
+        match (window.target, window.head) {
+            (TargetTicket::Mesh(ticket), HeadTicket::Mesh(_)) => {
+                // Every band and the head back to the window's start in one
+                // aggregate restore (the ticket stays valid), then the same
+                // replay forward over every band.
+                bundle
+                    .pp_window_restore(ops.gpus()?, &ticket, true)
+                    .map_err(|error| format!("Qwen4 terminal repair window restore: {error}"))
+            }
+            (TargetTicket::Local(target_ticket), HeadTicket::Local(head_ticket)) => {
+                bundle
+                    .restore_retain(ops.gpu()?, target_ticket)
+                    .map_err(|error| format!("Qwen4 terminal repair target restore: {error}"))?;
+                bundle
+                    .mtp_restore_retain(ops.gpu()?, head_ticket)
+                    .map_err(|error| format!("Qwen4 terminal repair head restore: {error}"))
+            }
+            _ => Err("Qwen4 terminal repair: target and head tickets disagree".to_string()),
+        }
+    }
+
+    /// The head's rows for `replay` after a repair: the head is back at
+    /// `start`, its seed row pairs with the hidden of `start - 1` that the
+    /// window saved, each later row with the spec hidden row before it
+    /// ([`fill_head_rows`]); `pending_hidden` ends on the last replayed row.
+    fn refill_head_after_repair(
+        &mut self,
+        ops: &mut Qwen4Ops<'_>,
+        bundle: &mut Qwen4Bundle,
+        replay: &[u32],
+        start: usize,
+    ) -> Result<(), String> {
+        let row_hidden = self
+            .row_hidden
+            .as_ref()
+            .ok_or_else(|| "Qwen4 MTP row hidden is not allocated".to_string())?;
+        let pending = self
+            .pending_hidden
+            .as_ref()
+            .ok_or_else(|| "Qwen4 MTP pending hidden is not allocated".to_string())?;
+        let saved = self
+            .retained_pending
+            .as_ref()
+            .ok_or_else(|| "Qwen4 MTP retained pending hidden is not allocated".to_string())?;
+        ops.gpu()?
+            .copy_d2d(saved, pending, pending.byte_size())
+            .map_err(|error| format!("Qwen4 terminal repair pending restore: {error}"))?;
+        fill_head_rows(
+            bundle,
+            ops.gpu()?,
+            self.append_scratch.as_mut(),
+            row_hidden,
+            pending,
+            replay,
+            start,
+        )
+        .map_err(|error| format!("Qwen4 terminal repair head fill: {error}"))?;
+        bundle
+            .copy_spec_hidden_row_to(ops.gpu()?, replay.len() - 1, pending)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Target and head positions after a repair must both sit at `end`.
+    fn check_repair_end(bundle: &Qwen4Bundle, end: usize) -> Result<(), String> {
+        let head = bundle.mtp_position().map_err(|error| error.to_string())?;
+        if bundle.state.position != end || head != end {
+            return Err(format!(
+                "Qwen4 terminal repair ended at target={} mtp={head}, expected {end}",
+                bundle.state.position
+            ));
+        }
+        Ok(())
     }
 
     /// The restore-and-replay body of [`MtpDrafter::mtp_repair_terminal_prefix`]:
@@ -6791,6 +6945,12 @@ impl Qwen4MtpDrafter {
     /// (`retained_pending`; `pending_hidden` has moved on since), each later
     /// row with the replayed row before it. The retained tickets stay active
     /// for the caller to release.
+    ///
+    /// A sampled request on an error-feedback GDN state never takes the
+    /// unarmed multi-row replay: a captured window repairs from its entry
+    /// ticket by the captured recurrence ([`Self::repair_captured_prefix`]),
+    /// any other replays token by token ([`Self::replay_window_tokens`]; the
+    /// caller refused a multi-row window that is not a one-row window).
     fn replay_window_prefix(
         &mut self,
         ops: &mut Qwen4Ops<'_>,
@@ -6802,73 +6962,105 @@ impl Qwen4MtpDrafter {
         let end = start + replay.len();
         let bundle = Self::bundle(target)?;
         bundle.require_spec_verify_rows(replay.len(), "Qwen4 terminal repair replay")?;
-        match (window.target, window.head) {
-            (TargetTicket::Mesh(ticket), HeadTicket::Mesh(_)) => {
-                // Every band and the head back to the window's start in one
-                // aggregate restore (the ticket stays valid), then the same
-                // replay forward over every band.
-                bundle
-                    .pp_window_restore(ops.gpus()?, &ticket, true)
-                    .map_err(|error| format!("Qwen4 terminal repair window restore: {error}"))?;
-            }
-            (TargetTicket::Local(target_ticket), HeadTicket::Local(head_ticket)) => {
-                bundle
-                    .restore_retain(ops.gpu()?, target_ticket)
-                    .map_err(|error| format!("Qwen4 terminal repair target restore: {error}"))?;
-                bundle
-                    .mtp_restore_retain(ops.gpu()?, head_ticket)
-                    .map_err(|error| format!("Qwen4 terminal repair head restore: {error}"))?;
-            }
-            _ => return Err("Qwen4 terminal repair: target and head tickets disagree".to_string()),
+        if self.repair_uses_ef_paths(bundle) {
+            return match window.captured_rows {
+                Some(rows) => self.repair_captured_prefix(ops, target, window, rows, replay),
+                None => self.replay_window_tokens(ops, target, window, replay),
+            };
         }
+        Self::restore_window_owners(ops, bundle, window)?;
         // `replay` is never empty: a repair needs a consumed token.
         bundle
             .ops_spec_rows(ops, replay, false)
             .map_err(|error| format!("Qwen4 terminal repair replay: {error}"))?;
-        {
-            let row_hidden = self
-                .row_hidden
-                .as_ref()
-                .ok_or_else(|| "Qwen4 MTP row hidden is not allocated".to_string())?;
-            let pending = self
-                .pending_hidden
-                .as_ref()
-                .ok_or_else(|| "Qwen4 MTP pending hidden is not allocated".to_string())?;
-            let saved = self
-                .retained_pending
-                .as_ref()
-                .ok_or_else(|| "Qwen4 MTP retained pending hidden is not allocated".to_string())?;
-            // The head is back at `start`: its row pairs with the hidden of
-            // `start - 1`, which the window saved.
-            ops.gpu()?
-                .copy_d2d(saved, pending, pending.byte_size())
-                .map_err(|error| format!("Qwen4 terminal repair pending restore: {error}"))?;
-            fill_head_rows(
-                bundle,
-                ops.gpu()?,
-                self.append_scratch.as_mut(),
-                row_hidden,
-                pending,
-                replay,
-                start,
-            )
-            .map_err(|error| format!("Qwen4 terminal repair head fill: {error}"))?;
+        self.refill_head_after_repair(ops, bundle, replay, start)?;
+        Self::check_repair_end(bundle, end)
+    }
+
+    /// A captured window's repair: the kept end already at the replay's end
+    /// keeps both owners; otherwise the target re-rolls from the window's
+    /// entry ticket with the original `rows` and the replay as the kept
+    /// prefix (the captured recurrence, as the window's own partial keep),
+    /// and the head restores to the window's start and refills from the
+    /// verify's own hidden rows.
+    fn repair_captured_prefix(
+        &mut self,
+        ops: &mut Qwen4Ops<'_>,
+        target: &mut dyn SpecTarget,
+        window: RetainedWindow,
+        rows: usize,
+        replay: &[u32],
+    ) -> Result<(), String> {
+        let start = window.span.start;
+        let end = start + replay.len();
+        let bundle = Self::bundle(target)?;
+        if end != window.span.end {
+            let (TargetTicket::Local(target_ticket), HeadTicket::Local(head_ticket)) =
+                (window.target, window.head)
+            else {
+                return Err(
+                    "Qwen4 terminal repair: a captured window has local tickets".to_string()
+                );
+            };
+            let ple_normed = bundle
+                .lane_ple_normed_rows(0, rows)
+                .map_err(|error| error.to_string())?;
+            bundle
+                .rollback_verify_rows_retain_with(
+                    ops.gpu()?,
+                    target_ticket,
+                    replay.len(),
+                    rows,
+                    replay,
+                    &ple_normed,
+                )
+                .map_err(|error| format!("Qwen4 terminal repair rollback: {error}"))?;
+            bundle
+                .mtp_restore_retain(ops.gpu()?, head_ticket)
+                .map_err(|error| format!("Qwen4 terminal repair head restore: {error}"))?;
+            self.refill_head_after_repair(ops, bundle, replay, start)?;
         }
+        Self::check_repair_end(bundle, end)
+    }
+
+    /// Both owners back to the window's start, then `replay` one token at a
+    /// time as [`Self::mtp_forced_advance_ops`] advances them: one target
+    /// row forward, the head's teacher-forced append, the row's hidden as the
+    /// next pending.
+    fn replay_window_tokens(
+        &mut self,
+        ops: &mut Qwen4Ops<'_>,
+        target: &mut dyn SpecTarget,
+        window: RetainedWindow,
+        replay: &[u32],
+    ) -> Result<(), String> {
+        let start = window.span.start;
+        let end = start + replay.len();
+        let bundle = Self::bundle(target)?;
+        Self::restore_window_owners(ops, bundle, window)?;
         let pending = self
             .pending_hidden
             .as_ref()
             .ok_or_else(|| "Qwen4 MTP pending hidden is not allocated".to_string())?;
-        bundle
-            .copy_spec_hidden_row_to(ops.gpu()?, replay.len() - 1, pending)
-            .map_err(|error| error.to_string())?;
-        let head = bundle.mtp_position().map_err(|error| error.to_string())?;
-        if bundle.state.position != end || head != end {
-            return Err(format!(
-                "Qwen4 terminal repair ended at target={} mtp={head}, expected {end}",
-                bundle.state.position
-            ));
+        let saved = self
+            .retained_pending
+            .as_ref()
+            .ok_or_else(|| "Qwen4 MTP retained pending hidden is not allocated".to_string())?;
+        ops.gpu()?
+            .copy_d2d(saved, pending, pending.byte_size())
+            .map_err(|error| format!("Qwen4 terminal repair pending restore: {error}"))?;
+        for (index, &token) in replay.iter().enumerate() {
+            bundle
+                .ops_capture_token(ops, token, true)
+                .map_err(|error| format!("Qwen4 terminal repair token replay: {error}"))?;
+            bundle
+                .mtp_append_token(ops.gpu()?, token, Some(pending), start + index)
+                .map_err(|error| error.to_string())?;
+            bundle
+                .copy_spec_hidden_row_to(ops.gpu()?, 0, pending)
+                .map_err(|error| error.to_string())?;
         }
-        Ok(())
+        Self::check_repair_end(bundle, end)
     }
 
     /// Observe one timed calibration-path AR token (the request's
@@ -7721,6 +7913,16 @@ impl Qwen4MtpDrafter {
                     .rollback_verify_rows_retain(gpu, target_snapshot, consumed, &block)
                     .map_err(|error| error.to_string())?;
             } else if consumed < block.len() {
+                // A sampled error-feedback target never replays several rows
+                // as one unarmed launch (its residual would requantize once at
+                // the launch's end, not per token): the window fails closed.
+                if consumed > 1 && sampled.is_some() && bundle.state.gdn_format().has_residual() {
+                    return Err(format!(
+                        "Qwen4 MTP takeover: a sampled error-feedback window of {} rows has no \
+                         captured rows to keep {consumed} of",
+                        block.len()
+                    ));
+                }
                 timers.mark(gpu, "target_replay");
                 bundle
                     .restore_retain(gpu, target_snapshot)
@@ -7796,6 +7998,9 @@ impl Qwen4MtpDrafter {
                 .map_err(|error| error.to_string())?;
             target_scratch.target_snapshot = None;
             snapshot = None;
+            let captured_rows = (block.len() >= 2
+                && bundle.state.row_capture_rows() >= block.len())
+            .then_some(block.len());
             self.retained = Some(RetainedWindow {
                 span: WindowSpan {
                     start: position,
@@ -7804,6 +8009,8 @@ impl Qwen4MtpDrafter {
                 },
                 target: TargetTicket::Local(target_snapshot),
                 head: HeadTicket::Local(mtp_ticket),
+                captured_rows,
+                one_row: false,
             });
             emitted_len = acceptance.committed.len();
             Ok(MtpWindow {
@@ -9640,6 +9847,9 @@ impl Qwen4MtpDrafter {
                 Some(s) => s.accept_leviathan(ops.gpu()?, picks, &drafts, false, eos)?,
                 None => accept_native_greedy(&drafts, &target_picks, Some(eos))?,
             };
+            #[cfg(feature = "reference-parity")]
+            let acceptance =
+                Self::lab_pinned_acceptance(self.lab_force_accept, acceptance, &drafts);
             accepted_drafts = acceptance.accepted;
             drafts_verified = drafts.len();
             emitted_len = acceptance.committed.len();
@@ -9703,6 +9913,19 @@ impl Qwen4MtpDrafter {
                         .map_err(|error| error.to_string())?,
                 )
             };
+            let kept_rows = target_commit_accept_len(&acceptance) + 1;
+            if kept_rows > 1
+                && kept_rows < block.len()
+                && sampled.is_some()
+                && picks.state.gdn_format().has_residual()
+                && !picks.ops_ring_eligible(target_snapshot, block.len())
+            {
+                return Err(format!(
+                    "Qwen4 native MTP: a sampled error-feedback window of {} rows has no \
+                     captured rows to keep {kept_rows} of",
+                    block.len()
+                ));
+            }
             let window = finish_native_window(
                 picks,
                 ops,
@@ -9723,6 +9946,17 @@ impl Qwen4MtpDrafter {
             )?;
             target_scratch.target_snapshot = None;
             snapshot = None;
+            // Armed exactly where the verify armed row capture
+            // (`verify_block_rows`): a local ticket over two or more rows the
+            // capture ring covers.
+            let captured_rows = match target_snapshot {
+                TargetTicket::Local(_)
+                    if block.len() >= 2 && picks.state.row_capture_rows() >= block.len() =>
+                {
+                    Some(block.len())
+                }
+                _ => None,
+            };
             self.retained = Some(RetainedWindow {
                 span: WindowSpan {
                     start: position,
@@ -9731,6 +9965,8 @@ impl Qwen4MtpDrafter {
                 },
                 target: target_snapshot,
                 head: mtp_ticket,
+                captured_rows,
+                one_row: false,
             });
             Ok(NativeOutcome::Window(window))
         })();
@@ -10321,9 +10557,17 @@ impl Qwen4MtpDrafter {
         };
         let replay = terminal_repair_replay(window.span, window_start, window_seed, consumed);
         let bundle = Self::bundle(target)?;
+        // A sampled error-feedback window of several rows that was not
+        // captured has no exact repair (its replay would be an unarmed
+        // multi-row launch): the caller's reset path, nothing touched.
+        let fail_closed = self.repair_uses_ef_paths(bundle)
+            && window.captured_rows.is_none()
+            && !window.one_row
+            && replay.as_ref().is_some_and(|rows| rows.len() > 1);
         let usable = replay
             .as_ref()
             .is_some_and(|rows| rows.len() <= bundle.spec_verify_rows_cap())
+            && !fail_closed
             && bundle.ep_mesh().is_none()
             && bundle.state.position == window.span.end
             && bundle

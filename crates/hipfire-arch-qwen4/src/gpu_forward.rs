@@ -18355,7 +18355,16 @@ impl Qwen4GpuForward {
         let tapes_paused = self.lab_verify_tape_paused;
         #[cfg(not(feature = "lab"))]
         let tapes_paused = false;
+        // A body recorded under an armed verify writes the capture ring's
+        // other half; the key (rows, live slot) does not say armed. A
+        // multi-row forward the capture ring could have armed but did not
+        // (a terminal repair or a non-ring replay at a recorded width) must
+        // never match that key: it runs eager.
+        let unarmed_in_ring = tokens.len() >= 2
+            && tokens.len() <= bundle.state.row_capture_rows()
+            && !bundle.state.row_capture_armed;
         let capture = (!tapes_paused
+            && !unarmed_in_ring
             && !self.prefill_scope
             && self.expert_cache.is_none()
             && self.mesh_segment.is_none()

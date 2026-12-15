@@ -293,6 +293,31 @@ pub fn dev_verify_logits(
     }
 }
 
+/// One UNARMED multi-row forward over `block` at the live position (hidden
+/// captured, no snapshot, row capture not armed: the shape of a terminal
+/// repair replay or a non-ring replay), with every row's logits downloaded:
+/// returns `(picks, logits)` as [`dev_verify_logits`] does.
+pub fn dev_unarmed_rows(
+    bundle: &mut Qwen4Bundle,
+    gpu: &mut Gpu,
+    block: &[u32],
+) -> Result<(Vec<u32>, Vec<f32>), String> {
+    if bundle.state.row_capture_armed {
+        return Err("dev_unarmed_rows: row capture is armed".to_string());
+    }
+    let picks = bundle
+        .spec_forward_rows(gpu, block, true)
+        .map_err(|error| error.to_string())?;
+    gpu.hip
+        .device_synchronize()
+        .map_err(|error| error.to_string())?;
+    let rows = bundle
+        .spec_logits_rows(0, block.len())
+        .map_err(|error| error.to_string())?;
+    let logits = gpu.download_f32(&rows).map_err(|error| error.to_string())?;
+    Ok((picks, logits))
+}
+
 /// The same verify transaction with the logits left resident and no pick
 /// readback (`verify_block_resident`'s route): the timed variant.
 pub fn dev_verify_resident(
