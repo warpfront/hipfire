@@ -1047,6 +1047,52 @@ pub fn seal_moe_for_layer<'a>(
     }
 }
 
+/// The layer's MoE of a row-exact verify window as the batched-rows program
+/// ([`SealedMoeCall::batched_rows`]): each of the window's rows sealed exactly as the AR forward
+/// seals its one row (`seal_moe_for_layer(.., 1, 1)` on `row_scratches[row]`), then bound as one
+/// call whose row-independent stages run once for all rows.
+///
+/// `row_scratches[row]` views row `row` of `x_norm` (the provided natural activation) and of
+/// `x_residual` (the routed accumulator) and of every scratch the batched stages write (offset
+/// `row` rows; row 0 binds those tensors whole, whose capacity the program reads), and shares the
+/// rest of the layer scratch with the other rows. Refused unless every row is a singleton call
+/// whose views are those of the all-row tensors; a refusal never falls back to another program.
+pub fn seal_moe_batched_rows_for_layer<'a>(
+    ctx: &'a hipfire_dispatch::context::DispatchCtx,
+    dims: Qwen4ProgramDims,
+    moe: Qwen4MoeBinding<'a>,
+    row_scratches: &'a [Qwen4LayerScratch<'a>],
+    x_norm: &'a GpuTensor,
+    x_residual: &'a GpuTensor,
+) -> Result<hipfire_dispatch::pipeline::sealed_moe::SealedMoeCall<'a>, DispatchError> {
+    use hipfire_dispatch::pipeline::sealed_moe::{BatchedRowViews, SealedMoeCall};
+    let first = row_scratches
+        .first()
+        .ok_or_else(|| DispatchError::Hip("Qwen4 batched MoE rows: no row scratch".into()))?;
+    let mut calls = Vec::with_capacity(row_scratches.len());
+    for row_scratch in row_scratches {
+        let sealed = seal_moe_for_layer(ctx, dims, moe, row_scratch, 1, 1)?;
+        #[cfg(feature = "lab")]
+        crate::lab_route::record(usize::from(moe.layer_idx), 1, sealed.lab_route_label());
+        calls.push(sealed);
+    }
+    SealedMoeCall::batched_rows(
+        calls,
+        BatchedRowViews {
+            rows: row_scratches.len(),
+            x_norm,
+            x_rot: first.moe_x_rot,
+            router_logits: first.moe_router_logits,
+            scalar: first.moe_scalar,
+            shared_gate: first.moe_gate,
+            shared_up: first.moe_up,
+            shared_hidden: first.moe_hidden,
+            shared_out: first.moe_shared_output,
+            x_residual,
+        },
+    )
+}
+
 /// Constant-time per-seal proof that a tier layer's binding is the exact
 /// incumbent aggregate-MQ4 single-device route and nothing else.
 ///

@@ -42,13 +42,17 @@ use redline_dispatch::aql::SerialPm4Queue;
 
 /// The MoE program a wide-hidden verify window runs, as part of its key's identity. The tape
 /// bakes the MoE launches, so a body recorded under one recipe must never replay for a window
-/// of the other (a grouped greedy body for an exact sampled window, and the reverse).
+/// of another (a grouped greedy body for an exact sampled window, and the reverse).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerifyRecipe {
     /// The incumbent grouped MoE over all window rows (documented approximate against AR).
     Grouped,
     /// One indexed decode MoE call per row: the rows of the window are the AR model's.
     DecodeRows,
+    /// The row-exact program with its row-independent stages batched: one all-row rotation, one
+    /// all-row gate side and one all-row shared tail around the per-row router, routed gate/up and
+    /// routed down of the AR singleton. Bit-equal to `DecodeRows`, with a different launch tape.
+    BatchedRows,
 }
 
 /// What a verify forward captures besides its logits, as part of a key's
@@ -900,6 +904,47 @@ mod tests {
         push(&mut room, 3, 2, &grouped);
         assert!(!room.has_room(3, &grouped, S));
         assert!(room.has_room(3, &rows, S));
+    }
+
+    /// All three recipes are distinct key identities: no key of one admits a window of another,
+    /// each recipe keeps its own key beside the other two at the same rows and slot, and none
+    /// supersedes another.
+    #[test]
+    fn grouped_decode_rows_and_batched_rows_are_three_key_identities() {
+        let kinds = [
+            VerifyRecipe::Grouped,
+            VerifyRecipe::DecodeRows,
+            VerifyRecipe::BatchedRows,
+        ]
+        .map(|recipe| CaptureKind::WideHidden { recipe });
+        for (i, a) in kinds.iter().enumerate() {
+            for (j, b) in kinds.iter().enumerate() {
+                assert_eq!(a == b, i == j, "{a:?} vs {b:?}");
+                assert!(!a.superseded_by(b));
+            }
+        }
+        let mut keys = RetainedKeys::new(vec![3], true, 1);
+        for (index, kind) in kinds.iter().enumerate() {
+            for other in &kinds[index..] {
+                if other != kind {
+                    assert_eq!(keys.find(3, 7, other, S), None);
+                }
+            }
+            assert_eq!(keys.lookup_window(3, 7, kind, S, 0), KeyWindow::Record);
+            push(&mut keys, 3, 7, kind);
+            keys.keys[index].prepared = true;
+        }
+        for (index, kind) in kinds.iter().enumerate() {
+            assert_eq!(keys.find(3, 7, kind, S), Some(index), "{kind:?}");
+            assert_eq!(keys.lookup_window(3, 7, kind, S, 0), KeyWindow::Replay);
+            assert_eq!(keys.drop_superseded(kind), 0);
+        }
+        let mut room = RetainedKeys::new(vec![3], true, 1);
+        push(&mut room, 3, 1, &kinds[0]);
+        push(&mut room, 3, 2, &kinds[0]);
+        assert!(!room.has_room(3, &kinds[0], S));
+        assert!(room.has_room(3, &kinds[1], S));
+        assert!(room.has_room(3, &kinds[2], S));
     }
 
     /// An MTP key (wide hidden) never admits a DFlash2 layer-capture window of

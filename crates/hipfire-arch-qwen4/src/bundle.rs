@@ -3072,8 +3072,8 @@ impl Qwen4Bundle {
     }
 
     /// Lab: replace the verify plan after load, before the first verify key records.
-    /// `Unqualified` always; `DecodeRows` only up to what the load qualified, with every check of
-    /// the load-time qualification except the cell table.
+    /// `Unqualified` always; `DecodeRows` and `BatchedRows` only up to what the load qualified
+    /// (`BatchedRows`), with every check of the load-time qualification except the cell table.
     #[cfg(feature = "lab")]
     pub fn lab_force_moe35b_verify_plan(&mut self, plan: Moe35bVerifyPlan) -> Result<(), String> {
         self.execution

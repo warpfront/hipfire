@@ -22,9 +22,9 @@ pub mod router_observer;
 pub mod sealed_moe;
 pub use sealed_moe::{
     checked_grouped_m_total_bound, checked_tp_local_shapes, seal_decode, seal_ep_routed_contrib,
-    seal_prefill, seal_prefill_ep, ActivationIdentity, ActivationInput, BoundMoeExperts,
-    ExpertBindingCache, ExpertMetadata, ExpertResource, ExpertResources, ExpertTable,
-    MoeContribution, MoePrefillRouteProducerProof, MoeProtocol, MoeRouteProducerProof,
+    seal_prefill, seal_prefill_ep, ActivationIdentity, ActivationInput, BatchedRowViews,
+    BoundMoeExperts, ExpertBindingCache, ExpertMetadata, ExpertResource, ExpertResources,
+    ExpertTable, MoeContribution, MoePrefillRouteProducerProof, MoeProtocol, MoeRouteProducerProof,
     MoeRouterInput, MoeSharedContribution, PrefillRouteMode, ResourceAlias, SealedMoeCall,
 };
 pub(crate) mod moe_program;

@@ -843,7 +843,12 @@ pub const QWEN4_FORWARD_HEADROOM_BYTES: u64 = 1 << 30;
 ///
 /// `Unqualified` is every load that has not passed the row-exact qualification: the window runs
 /// the grouped MoE. `DecodeRows` runs the window's MoE as one indexed decode call per row, so
-/// each row is the AR model's (`max_rows` is the most rows one window may have).
+/// each row is the AR model's. `BatchedRows` runs the same per-row singleton calls with the
+/// stages that are row independent bit for bit (the FWHT256 rotation, the router/selector/shared
+/// gate and up projections, and the shared expert's activation, down and scaled add) launched
+/// once for all rows: bit-equal to `DecodeRows`, with fewer launches. `max_rows` is the most rows
+/// one window may have. The load qualification returns `BatchedRows`; `DecodeRows` is the
+/// unbatched comparison plan, which no load selects (the lab forces it).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Moe35bVerifyPlan {
     #[default]
@@ -851,6 +856,28 @@ pub enum Moe35bVerifyPlan {
     DecodeRows {
         max_rows: u8,
     },
+    BatchedRows {
+        max_rows: u8,
+    },
+}
+
+impl Moe35bVerifyPlan {
+    /// The most rows of one row-exact window the plan runs; `None` for `Unqualified`.
+    pub const fn exact_max_rows(self) -> Option<u8> {
+        match self {
+            Self::Unqualified => None,
+            Self::DecodeRows { max_rows } | Self::BatchedRows { max_rows } => Some(max_rows),
+        }
+    }
+
+    /// The MoE recipe a native-exact window of this plan runs; `None` for `Unqualified`.
+    pub const fn exact_recipe(self) -> Option<VerifyRecipe> {
+        match self {
+            Self::Unqualified => None,
+            Self::DecodeRows { .. } => Some(VerifyRecipe::DecodeRows),
+            Self::BatchedRows { .. } => Some(VerifyRecipe::BatchedRows),
+        }
+    }
 }
 
 /// What a target forward is for, per forward and typed: never inferred from the row count, the
@@ -931,7 +958,7 @@ pub(crate) struct Moe35bPlanFacts {
     pub(crate) allocated_rows: usize,
 }
 
-/// The verify plan of a load: `DecodeRows { max_rows: min(8, allocated) }` for the production
+/// The verify plan of a load: `BatchedRows { max_rows: min(8, allocated) }` for the production
 /// single-GPU 35B geometry on gfx1201 and gfx1151, `Unqualified` for everything else. The
 /// per-cell promotion table ([`moe35b_cell_qualified`]) is separate: the plan says the route
 /// exists on this load, the table says the cell passed its gates.
@@ -948,7 +975,7 @@ pub(crate) fn moe35b_verify_plan_of(facts: &Moe35bPlanFacts) -> Moe35bVerifyPlan
         && facts.bindings_equal
         && max_rows >= 2
     {
-        Moe35bVerifyPlan::DecodeRows {
+        Moe35bVerifyPlan::BatchedRows {
             max_rows: max_rows as u8,
         }
     } else {
@@ -990,10 +1017,12 @@ pub(crate) struct VerifyWindowFacts {
 }
 
 /// The MoE recipe of one target forward. The intent is the typed latch and decides alone:
-/// `Ordinary` runs the grouped recipe; `NativeExact` runs one decode MoE call per row on a
-/// `DecodeRows` plan for a whole non-prefill window of `2..=max_rows` rows whose routing rows
-/// are its rows. A prefill tile and a one-row forward keep their recipe (the one-row forward is
-/// the actual decode). Any other `NativeExact` window is an error: never a grouped fallback.
+/// `Ordinary` runs the grouped recipe; `NativeExact` runs the plan's row-exact recipe
+/// ([`Moe35bVerifyPlan::exact_recipe`]: one singleton decode MoE call per row, `BatchedRows`
+/// batching the row-independent stages) for a whole non-prefill window of `2..=max_rows` rows
+/// whose routing rows are its rows. A prefill tile and a one-row forward keep their recipe (the
+/// one-row forward is the actual decode). Any other `NativeExact` window is an error: never a
+/// grouped fallback.
 pub(crate) fn verify_recipe_decision(
     plan: Moe35bVerifyPlan,
     intent: Qwen4TargetIntent,
@@ -1002,7 +1031,7 @@ pub(crate) fn verify_recipe_decision(
     if intent == Qwen4TargetIntent::Ordinary || window.prefill_scope || window.rows < 2 {
         return Ok(VerifyRecipe::Grouped);
     }
-    let Moe35bVerifyPlan::DecodeRows { max_rows } = plan else {
+    let (Some(max_rows), Some(recipe)) = (plan.exact_max_rows(), plan.exact_recipe()) else {
         return Err(format!(
             "a native-exact {}-row verify window on a load with no row-exact verify plan",
             window.rows
@@ -1021,7 +1050,7 @@ pub(crate) fn verify_recipe_decision(
             window.rows, window.route_rows, max_rows
         ));
     }
-    Ok(VerifyRecipe::DecodeRows)
+    Ok(recipe)
 }
 
 /// Step-count ceiling of a layer program: the inline capacity, the sequence-parallel gathers,
@@ -1040,6 +1069,31 @@ pub(crate) const fn qwen4_step_limit(sequence_parallel: bool, row_extra: usize) 
 /// one in each of `moe_layers` layers. Computed, never a fixed slack.
 pub(crate) const fn qwen4_row_extra_steps(rows: usize, moe_layers: usize) -> usize {
     rows.saturating_sub(1).saturating_mul(moe_layers)
+}
+
+/// Extra steps a window of `rows` rows under `recipe` emits over the grouped program across
+/// `moe_layers` MoE layers: `DecodeRows` one step per extra row, `BatchedRows` none (its R row
+/// calls are one step), `Grouped` none.
+pub(crate) const fn qwen4_recipe_extra_steps(
+    recipe: VerifyRecipe,
+    rows: usize,
+    moe_layers: usize,
+) -> usize {
+    match recipe {
+        VerifyRecipe::DecodeRows => qwen4_row_extra_steps(rows, moe_layers),
+        VerifyRecipe::Grouped | VerifyRecipe::BatchedRows => 0,
+    }
+}
+
+/// The row views of the shared layer scratch one row of a batched-rows window binds (rows past
+/// the first; row 0 binds the whole tensors): what the all-row stages write for that row and
+/// the row's own stages read.
+struct BatchedRowScratch {
+    x_rot: GpuTensor,
+    router_logits: GpuTensor,
+    scalar: GpuTensor,
+    shared_gate: GpuTensor,
+    shared_up: GpuTensor,
 }
 
 const QWEN4_STEP_INLINE_CAPACITY: usize = 384;
@@ -5409,7 +5463,7 @@ impl Qwen4MoeLayerRuntime {
     /// Whether this layer is a plain resident layer of an immutable single-card table: not
     /// host-mapped, split, owned by a peer, tiered, slab, stock-FP8, masked or under mutable
     /// residency, with no CPU-owned experts. The row-exact verify recipe
-    /// ([`Moe35bVerifyPlan::DecodeRows`]) qualifies only on loads whose every MoE layer is.
+    /// ([`Moe35bVerifyPlan::BatchedRows`]) qualifies only on loads whose every MoE layer is.
     pub(crate) fn moe35b_resident_immutable(&self) -> bool {
         !self.host_mapped
             && !self.static_owners
@@ -10766,8 +10820,8 @@ pub(crate) struct LayerPhaseEnv<'a> {
     /// the HC reads and writes run over the own rows and a `RowGather` follows each read.
     /// `None` everywhere else.
     pub(crate) sp: Option<&'a SpViews>,
-    /// Steps the per-row MoE recipe adds over the grouped one ([`qwen4_row_extra_steps`]);
-    /// zero for every other program.
+    /// Steps the per-row MoE recipe adds over the grouped one ([`qwen4_recipe_extra_steps`]);
+    /// zero for every other program, `BatchedRows` included.
     pub(crate) row_extra_steps: usize,
 }
 
@@ -11240,6 +11294,54 @@ impl<'a> LayerPhaseEnv<'a> {
             crate::lab_route::record(usize::from(moe.layer_idx), 1, sealed.lab_route_label());
             steps.push(Step::Moe(sealed));
         }
+        Ok(())
+    }
+
+    /// The batched-rows MoE steps of a layer ([`VerifyRecipe::BatchedRows`]): the routed
+    /// accumulator clear over all rows, then ONE call holding the window's single-row decode
+    /// calls (each sealed exactly as the AR forward seals its one row) and the stages that run
+    /// once for all rows ([`crate::program::seal_moe_batched_rows_for_layer`]). `row_scratches`
+    /// are the row views of [`Self::moe_row_steps`] plus, for each row past the first, row views
+    /// of the shared layer scratch the batched stages write.
+    pub(crate) fn moe_batched_rows_steps(
+        &self,
+        steps: &mut Vec<Step<'a>>,
+        ctx: &'a DispatchCtx,
+        moe: Qwen4MoeBinding<'a>,
+        row_scratches: &'a [Qwen4LayerScratch<'a>],
+    ) -> Result<(), Qwen4GpuForwardError> {
+        if self.rows < 2 || self.rows != self.route_n || row_scratches.len() != self.rows {
+            return Err(invalid(format!(
+                "the batched-rows MoE recipe needs {} row views of a whole window (routing rows {}), got {}",
+                self.rows,
+                self.route_n,
+                row_scratches.len()
+            )));
+        }
+        if steps.len() + 2 > self.step_limit() {
+            return Err(invalid(
+                "Qwen4 generic layer program inline capacity exhausted by the batched-rows MoE recipe",
+            ));
+        }
+        steps.push(Step::Clear(ClearOp {
+            tensor: &self.scratch.ffn_output,
+            elements: self.rows * self.bundle.config.hidden_size,
+        }));
+        let sealed = crate::program::seal_moe_batched_rows_for_layer(
+            ctx,
+            self.dims,
+            moe,
+            row_scratches,
+            &self.scratch.hc_mixed,
+            &self.scratch.ffn_output,
+        )
+        .map_err(|error| {
+            Qwen4GpuForwardError::Dispatch(format!(
+                "seal Qwen4 batched-rows MoE (layer {}): {error:?}",
+                moe.layer_idx
+            ))
+        })?;
+        steps.push(Step::Moe(sealed));
         Ok(())
     }
 
@@ -17580,7 +17682,7 @@ impl Qwen4GpuForward {
     /// Whether this load's cell passed the row-exact promotion gates: the plan runs rows and
     /// the (architecture, GDN format) cell is in the qualification table.
     pub(crate) fn moe35b_cell_qualified(&self) -> bool {
-        self.moe35b_cell && matches!(self.moe35b_plan, Moe35bVerifyPlan::DecodeRows { .. })
+        self.moe35b_cell && self.moe35b_plan.exact_max_rows().is_some()
     }
 
     /// What [`moe35b_verify_plan_of`] reads for this load.
@@ -17646,8 +17748,9 @@ impl Qwen4GpuForward {
         }
     }
 
-    /// Lab: replace the plan after load. `Unqualified` always; `DecodeRows` only up to what the
-    /// load qualified (every check but the cell table), and only before any verify key exists.
+    /// Lab: replace the plan after load. `Unqualified` always; `DecodeRows` and `BatchedRows`
+    /// only up to what the load qualified (every check but the cell table), and only before any
+    /// verify key exists.
     #[cfg(feature = "lab")]
     pub(crate) fn lab_force_moe35b_verify_plan(
         &mut self,
@@ -17662,14 +17765,17 @@ impl Qwen4GpuForward {
                 "a verify key already exists; the plan must be set before the first".into(),
             );
         }
-        if let Moe35bVerifyPlan::DecodeRows { max_rows } = plan {
-            let qualified = self.moe35b_facts.as_ref().map(moe35b_verify_plan_of);
+        if let Some(max_rows) = plan.exact_max_rows() {
+            let qualified = self
+                .moe35b_facts
+                .as_ref()
+                .map(moe35b_verify_plan_of)
+                .and_then(Moe35bVerifyPlan::exact_max_rows);
             match qualified {
-                Some(Moe35bVerifyPlan::DecodeRows { max_rows: most })
-                    if (2..=most).contains(&max_rows) => {}
+                Some(most) if (2..=most).contains(&max_rows) => {}
                 other => {
                     return Err(format!(
-                        "this load qualifies {other:?}, not {plan:?} (DecodeRows needs 2..=its max_rows)"
+                        "this load qualifies a row-exact plan of {other:?} rows, not {plan:?} (a row-exact plan needs 2..=its max_rows)"
                     ))
                 }
             }
@@ -19397,15 +19503,21 @@ impl Qwen4GpuForward {
             }
             _ => None,
         };
-        // Rows of a per-row MoE window and the steps it adds over the grouped program.
-        let exact_rows = self.window_recipe == VerifyRecipe::DecodeRows;
+        // Rows of a row-exact MoE window (both per-row recipes) and the steps it adds over the
+        // grouped program.
+        let exact_rows = matches!(
+            self.window_recipe,
+            VerifyRecipe::DecodeRows | VerifyRecipe::BatchedRows
+        );
+        let batched_rows = self.window_recipe == VerifyRecipe::BatchedRows;
         if exact_rows && (n < 2 || n != route_n) {
             return Err(invalid(format!(
                 "the per-row MoE recipe needs a whole window of rows, got {n} rows (routing rows {route_n})"
             )));
         }
         let row_extra_steps = if exact_rows {
-            qwen4_row_extra_steps(
+            qwen4_recipe_extra_steps(
+                self.window_recipe,
                 n,
                 band.clone()
                     .filter(|index| {
@@ -19605,12 +19717,58 @@ impl Qwen4GpuForward {
         } else {
             Vec::new()
         };
+        // The batched-rows recipe also binds, for every row past the first, row views of the
+        // shared layer scratch its all-row stages write (row 0 binds the whole tensors, which the
+        // all-row stages read and write).
+        let batched_row_views: Vec<BatchedRowScratch> = if batched_rows {
+            let Qwen4FfnDims::Moe {
+                num_experts,
+                shared_intermediate,
+                ..
+            } = dims.ffn
+            else {
+                return Err(invalid("the batched-rows MoE recipe needs a MoE program"));
+            };
+            (1..n)
+                .map(|row| BatchedRowScratch {
+                    x_rot: scratch_desc
+                        .moe_x_rot
+                        .sub_offset(row * config.hidden_size, config.hidden_size),
+                    router_logits: scratch_desc
+                        .moe_router_logits
+                        .sub_offset(row * num_experts, num_experts),
+                    scalar: scratch_desc.moe_scalar.sub_offset(row, 1),
+                    shared_gate: scratch_desc
+                        .moe_gate
+                        .sub_offset(row * shared_intermediate, shared_intermediate),
+                    shared_up: scratch_desc
+                        .moe_up
+                        .sub_offset(row * shared_intermediate, shared_intermediate),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let exact_row_scratches: Vec<Qwen4LayerScratch<'_>> = exact_row_views
             .iter()
-            .map(|(hc_mixed, ffn_output)| Qwen4LayerScratch {
-                hc_mixed,
-                ffn_output,
-                ..scratch_desc
+            .enumerate()
+            .map(|(row, (hc_mixed, ffn_output))| {
+                let base = Qwen4LayerScratch {
+                    hc_mixed,
+                    ffn_output,
+                    ..scratch_desc
+                };
+                match row.checked_sub(1).and_then(|i| batched_row_views.get(i)) {
+                    Some(view) => Qwen4LayerScratch {
+                        moe_x_rot: &view.x_rot,
+                        moe_router_logits: &view.router_logits,
+                        moe_scalar: &view.scalar,
+                        moe_gate: &view.shared_gate,
+                        moe_up: &view.shared_up,
+                        ..base
+                    },
+                    None => base,
+                }
             })
             .collect();
         // DFlash2 layer capture: each captured layer's slot, keyed by the
@@ -19808,12 +19966,21 @@ impl Qwen4GpuForward {
                                 )
                             });
                         if let Some(ctx_row) = ctx_row.as_ref() {
-                            layer_env.moe_row_steps(
-                                &mut steps,
-                                ctx_row,
-                                moe,
-                                &exact_row_scratches,
-                            )?;
+                            if batched_rows {
+                                layer_env.moe_batched_rows_steps(
+                                    &mut steps,
+                                    ctx_row,
+                                    moe,
+                                    &exact_row_scratches,
+                                )?;
+                            } else {
+                                layer_env.moe_row_steps(
+                                    &mut steps,
+                                    ctx_row,
+                                    moe,
+                                    &exact_row_scratches,
+                                )?;
+                            }
                         } else {
                             layer_env.moe_steps(
                                 &mut steps,
@@ -22700,13 +22867,14 @@ mod row_exact_verify_tests {
         shared_intermediate: 512,
     };
 
-    /// (a) The plan is `DecodeRows { min(8, allocated) }` only when every term of the production
-    /// single-GPU 35B geometry holds; every term alone refuses it.
+    /// (a) The plan is `BatchedRows { min(8, allocated) }` only when every term of the production
+    /// single-GPU 35B geometry holds; every term alone refuses it. The load never selects
+    /// `DecodeRows`.
     #[test]
     fn plan_qualifies_only_the_production_single_gpu_geometry() {
         assert_eq!(
             moe35b_verify_plan_of(&qualified_facts()),
-            Moe35bVerifyPlan::DecodeRows { max_rows: 8 }
+            Moe35bVerifyPlan::BatchedRows { max_rows: 8 }
         );
         for (allocated, expected) in [(64, 8), (9, 8), (8, 8), (5, 5), (2, 2)] {
             let facts = Moe35bPlanFacts {
@@ -22715,7 +22883,7 @@ mod row_exact_verify_tests {
             };
             assert_eq!(
                 moe35b_verify_plan_of(&facts),
-                Moe35bVerifyPlan::DecodeRows { max_rows: expected },
+                Moe35bVerifyPlan::BatchedRows { max_rows: expected },
                 "{allocated} allocated rows"
             );
         }
@@ -22839,56 +23007,64 @@ mod row_exact_verify_tests {
     /// an error, never a grouped fallback.
     #[test]
     fn recipe_decision_is_intent_driven_and_never_falls_back_to_grouped() {
-        let rows = Moe35bVerifyPlan::DecodeRows { max_rows: 8 };
         let exact = Qwen4TargetIntent::NativeExact;
         let ordinary = Qwen4TargetIntent::Ordinary;
-        for plan in [Moe35bVerifyPlan::Unqualified, rows] {
-            for n in 1..=64 {
+        type Plan = fn(u8) -> Moe35bVerifyPlan;
+        let plans: [(Plan, VerifyRecipe); 2] = [
+            (
+                |max_rows| Moe35bVerifyPlan::DecodeRows { max_rows },
+                VerifyRecipe::DecodeRows,
+            ),
+            (
+                |max_rows| Moe35bVerifyPlan::BatchedRows { max_rows },
+                VerifyRecipe::BatchedRows,
+            ),
+        ];
+        for (plan_of, recipe) in plans {
+            let rows = plan_of(8);
+            for plan in [Moe35bVerifyPlan::Unqualified, rows] {
+                for n in 1..=64 {
+                    assert_eq!(
+                        verify_recipe_decision(plan, ordinary, &window(n)),
+                        Ok(VerifyRecipe::Grouped)
+                    );
+                }
+            }
+            for n in 2..=8 {
                 assert_eq!(
-                    verify_recipe_decision(plan, ordinary, &window(n)),
-                    Ok(VerifyRecipe::Grouped)
+                    verify_recipe_decision(rows, exact, &window(n)),
+                    Ok(recipe),
+                    "{rows:?} {n} rows"
                 );
             }
-        }
-        for n in 2..=8 {
+            // A one-row forward is the actual decode; a prefill tile keeps its recipe.
             assert_eq!(
-                verify_recipe_decision(rows, exact, &window(n)),
-                Ok(VerifyRecipe::DecodeRows),
-                "{n} rows"
+                verify_recipe_decision(rows, exact, &window(1)),
+                Ok(VerifyRecipe::Grouped)
             );
+            let prefill = VerifyWindowFacts {
+                prefill_scope: true,
+                ..window(64)
+            };
+            assert_eq!(
+                verify_recipe_decision(rows, exact, &prefill),
+                Ok(VerifyRecipe::Grouped)
+            );
+            // Violations after entry are errors.
+            assert!(verify_recipe_decision(rows, exact, &window(9)).is_err());
+            assert!(verify_recipe_decision(plan_of(4), exact, &window(5)).is_err());
+            let routed = VerifyWindowFacts {
+                route_rows: 64,
+                ..window(4)
+            };
+            assert!(verify_recipe_decision(rows, exact, &routed).is_err());
+            let partial = VerifyWindowFacts {
+                whole: false,
+                ..window(4)
+            };
+            assert!(verify_recipe_decision(rows, exact, &partial).is_err());
         }
-        // A one-row forward is the actual decode; a prefill tile keeps its recipe.
-        assert_eq!(
-            verify_recipe_decision(rows, exact, &window(1)),
-            Ok(VerifyRecipe::Grouped)
-        );
-        let prefill = VerifyWindowFacts {
-            prefill_scope: true,
-            ..window(64)
-        };
-        assert_eq!(
-            verify_recipe_decision(rows, exact, &prefill),
-            Ok(VerifyRecipe::Grouped)
-        );
-        // Violations after entry are errors.
-        assert!(verify_recipe_decision(rows, exact, &window(9)).is_err());
-        assert!(verify_recipe_decision(
-            Moe35bVerifyPlan::DecodeRows { max_rows: 4 },
-            exact,
-            &window(5)
-        )
-        .is_err());
         assert!(verify_recipe_decision(Moe35bVerifyPlan::Unqualified, exact, &window(4)).is_err());
-        let routed = VerifyWindowFacts {
-            route_rows: 64,
-            ..window(4)
-        };
-        assert!(verify_recipe_decision(rows, exact, &routed).is_err());
-        let partial = VerifyWindowFacts {
-            whole: false,
-            ..window(4)
-        };
-        assert!(verify_recipe_decision(rows, exact, &partial).is_err());
     }
 
     /// (d) The step bound is the existing one plus `(R - 1) * moe_layers`, computed at the
@@ -22920,6 +23096,33 @@ mod row_exact_verify_tests {
         // The bound is tight: one more step than the computed limit is refused by the check.
         let extra = qwen4_row_extra_steps(8, 40);
         assert!(40 * 7 + 1 + extra + QWEN4_STEP_INLINE_CAPACITY > qwen4_step_limit(false, extra));
+    }
+
+    /// (d) Step count of the batched-rows program: its R row calls are ONE step, so it adds no
+    /// step over the grouped program at any R (the clear and the call are the same two steps per
+    /// MoE layer), while the unbatched per-row recipe adds one per extra row. The 35B program
+    /// (40 layers, 7 steps each and the head) fits the inline capacity with no extra steps.
+    #[test]
+    fn batched_rows_adds_no_steps_and_the_unbatched_recipe_adds_one_per_extra_row() {
+        for rows in 0..=8 {
+            assert_eq!(qwen4_recipe_extra_steps(VerifyRecipe::Grouped, rows, 40), 0);
+            assert_eq!(
+                qwen4_recipe_extra_steps(VerifyRecipe::BatchedRows, rows, 40),
+                0,
+                "{rows} rows"
+            );
+            assert_eq!(
+                qwen4_recipe_extra_steps(VerifyRecipe::DecodeRows, rows, 40),
+                qwen4_row_extra_steps(rows, 40)
+            );
+        }
+        assert_eq!(
+            qwen4_recipe_extra_steps(VerifyRecipe::DecodeRows, 8, 40),
+            280
+        );
+        let extra = qwen4_recipe_extra_steps(VerifyRecipe::BatchedRows, 8, 40);
+        assert_eq!(qwen4_step_limit(false, extra), QWEN4_STEP_INLINE_CAPACITY);
+        assert!(40 * 7 + 1 + extra <= qwen4_step_limit(false, extra));
     }
 
     /// (e) The recipe of the program that is built is part of the retained key: the capture
@@ -22958,6 +23161,40 @@ mod row_exact_verify_tests {
             ),
             grouped
         );
+    }
+
+    /// The plan selects the recipe: `BatchedRows` and `DecodeRows` plans give distinct recipes,
+    /// hence distinct retained keys, and neither is the grouped key.
+    #[test]
+    fn grouped_decode_rows_and_batched_rows_keys_are_distinct() {
+        let key = |plan, intent| {
+            verify_capture_kind_of(
+                Some(verify_recipe_decision(plan, intent, &window(4)).unwrap()),
+                None,
+            )
+            .unwrap()
+        };
+        let grouped = key(
+            Moe35bVerifyPlan::BatchedRows { max_rows: 8 },
+            Qwen4TargetIntent::Ordinary,
+        );
+        let decode_rows = key(
+            Moe35bVerifyPlan::DecodeRows { max_rows: 8 },
+            Qwen4TargetIntent::NativeExact,
+        );
+        let batched_rows = key(
+            Moe35bVerifyPlan::BatchedRows { max_rows: 8 },
+            Qwen4TargetIntent::NativeExact,
+        );
+        assert_eq!(
+            batched_rows,
+            CaptureKind::WideHidden {
+                recipe: VerifyRecipe::BatchedRows
+            }
+        );
+        assert_ne!(grouped, decode_rows);
+        assert_ne!(grouped, batched_rows);
+        assert_ne!(decode_rows, batched_rows);
     }
 }
 

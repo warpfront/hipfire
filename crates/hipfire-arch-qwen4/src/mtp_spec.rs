@@ -11732,9 +11732,10 @@ impl Qwen4SampledMtp {
 /// profile until its law is verified on a GPU (the match is exhaustive so a
 /// new format forces a decision here). Every profile but the 35B-A3B keeps
 /// sampled verification. The 35B-A3B profile is allowed only when its load
-/// plan is [`Moe35bVerifyPlan::DecodeRows`] **and** its cell passed
-/// qualification (`cell_qualified`), with at least two rows; a plan without a
-/// qualified cell, or a qualified cell without the exact plan, is refused.
+/// plan is a row-exact one ([`Moe35bVerifyPlan::exact_max_rows`]: `BatchedRows` or
+/// `DecodeRows`) **and** its cell passed qualification (`cell_qualified`), with at least two
+/// rows; a plan without a qualified cell, or a qualified cell without the exact plan, is
+/// refused.
 pub fn qwen4_mtp_sampled_decision(
     gdn: crate::GdnStateFormat,
     profile: &crate::Qwen4Profile,
@@ -11750,15 +11751,11 @@ pub fn qwen4_mtp_sampled_decision(
     if !profile.is_moe_35b() {
         return Qwen4SampledMtp::Allowed;
     }
-    match plan {
-        Moe35bVerifyPlan::DecodeRows { max_rows } if cell_qualified && max_rows >= 2 => {
-            Qwen4SampledMtp::AllowedExact {
-                max_rows: usize::from(max_rows),
-            }
-        }
-        Moe35bVerifyPlan::DecodeRows { .. } | Moe35bVerifyPlan::Unqualified => {
-            Qwen4SampledMtp::Refused(Qwen4SampledRefusal::Moe35bUnqualified)
-        }
+    match plan.exact_max_rows() {
+        Some(max_rows) if cell_qualified && max_rows >= 2 => Qwen4SampledMtp::AllowedExact {
+            max_rows: usize::from(max_rows),
+        },
+        _ => Qwen4SampledMtp::Refused(Qwen4SampledRefusal::Moe35bUnqualified),
     }
 }
 
@@ -13674,7 +13671,7 @@ mod tests {
     #[test]
     fn sampled_decision_matrix_admits_35b_only_on_a_qualified_exact_cell() {
         use crate::GdnStateFormat::{Q8Ef, F32, Q8};
-        use Moe35bVerifyPlan::{DecodeRows, Unqualified};
+        use Moe35bVerifyPlan::{BatchedRows, DecodeRows, Unqualified};
         use Qwen4SampledMtp::{Allowed, AllowedExact, Refused};
         use Qwen4SampledRefusal::{GdnQ8Ef, Moe35bUnqualified};
         let plans = [
@@ -13682,6 +13679,9 @@ mod tests {
             DecodeRows { max_rows: 1 },
             DecodeRows { max_rows: 4 },
             DecodeRows { max_rows: 8 },
+            BatchedRows { max_rows: 1 },
+            BatchedRows { max_rows: 4 },
+            BatchedRows { max_rows: 8 },
         ];
         // Every profile but the 35B-A3B keeps the policy that predates the
         // plan: only `q8_ef` is refused, whatever the plan or qualification.
@@ -13709,8 +13709,8 @@ mod tests {
         for gdn in [F32, Q8] {
             for plan in plans {
                 for qualified in [false, true] {
-                    let want = match (plan, qualified) {
-                        (DecodeRows { max_rows }, true) if max_rows >= 2 => AllowedExact {
+                    let want = match (plan.exact_max_rows(), qualified) {
+                        (Some(max_rows), true) if max_rows >= 2 => AllowedExact {
                             max_rows: usize::from(max_rows),
                         },
                         _ => Refused(Moe35bUnqualified),

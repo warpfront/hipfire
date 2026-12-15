@@ -30,6 +30,8 @@ use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::OnceLock;
 
+pub(super) mod batched_rows;
+
 const INLINE_STEP_CAPACITY: usize = 32;
 
 /// One operation in a sealed MoE program. The lowerer alone chooses and orders
@@ -3592,6 +3594,9 @@ fn lower_prefill<'a>(
 
 /// Lower and execute a sealed call using the shared Step interpreter.
 pub(super) fn execute(gpu: &mut Gpu, call: &SealedMoeCall<'_>) -> Result<(), DispatchError> {
+    if call.batched().is_some() {
+        return batched_rows::execute(gpu, call);
+    }
     // Reborrow the call at the execution lifetime. The state and every Step
     // borrow only this invocation and are dropped before the call returns.
     let state = MoeStepState::new(call);
@@ -3873,6 +3878,16 @@ pub(super) fn execute_after_clear(
         &super::layer_ops::HyperWriteOp<'_>,
     )>,
 ) -> Result<AfterClear, DispatchError> {
+    if call.batched().is_some() {
+        // Batched-rows layer program (decode protocol): the clear runs as its own launch and no
+        // HC write is offered, as for the per-row calls it carries.
+        super::layer_ops::execute_clear(gpu, clear)?;
+        batched_rows::execute(gpu, call)?;
+        return Ok(AfterClear {
+            folded: false,
+            row_folded: false,
+        });
+    }
     let state = MoeStepState::new(call);
     state.front_allowed.set(true);
     state.epilogue_fuse_allowed.set(true);

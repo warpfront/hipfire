@@ -143,6 +143,9 @@ impl RetainedBodies {
                     CaptureKind::WideHidden {
                         recipe: VerifyRecipe::DecodeRows,
                     } => "wide_hidden_decode_rows",
+                    CaptureKind::WideHidden {
+                        recipe: VerifyRecipe::BatchedRows,
+                    } => "wide_hidden_batched_rows",
                     CaptureKind::Layers { .. } => "layers",
                 }
             );

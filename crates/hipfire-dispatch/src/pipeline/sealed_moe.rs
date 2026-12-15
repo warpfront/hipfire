@@ -2026,6 +2026,76 @@ pub struct SealedMoeCall<'a> {
     selection: MoeKernelSelection,
     params: SealedParams<'a>,
     route_receipt: Option<MoeRouteReceipt<'a>>,
+    /// The remaining row calls and the all-row scratch of a batched-rows layer program
+    /// ([`SealedMoeCall::batched_rows`]); `None` for every other call.
+    batched: Option<Box<BatchedRows<'a>>>,
+}
+
+/// The all-row layer scratch a batched-rows layer program ([`SealedMoeCall::batched_rows`])
+/// writes once for every row. Row `r` of each tensor is the region the call of row `r` binds
+/// as its own view (offset by `r` rows; row 0 binds the tensor whole), so a stage that runs once
+/// for all rows leaves exactly what each row call's later stages read, and a stage that runs
+/// after all rows reads what each row call left.
+pub struct BatchedRowViews<'a> {
+    pub rows: usize,
+    /// The provided natural activation, `[rows, hidden]`.
+    pub x_norm: &'a GpuTensor,
+    /// The F32 FWHT256 basis of `x_norm`, `[rows, hidden]`.
+    pub x_rot: &'a GpuTensor,
+    /// The router logits, `[rows, n_exp]`.
+    pub router_logits: &'a GpuTensor,
+    /// The shared-expert selector scalars, `[rows]`.
+    pub scalar: &'a GpuTensor,
+    /// The shared gate and up projections, `[rows, shared_intermediate]`.
+    pub shared_gate: &'a GpuTensor,
+    pub shared_up: &'a GpuTensor,
+    /// The shared activation, `[rows, shared_intermediate]`.
+    pub shared_hidden: &'a GpuTensor,
+    /// The shared down projection, `[rows, hidden]`.
+    pub shared_out: &'a GpuTensor,
+    /// The routed accumulator every row combines into and the shared tail adds to,
+    /// `[rows, hidden]`.
+    pub x_residual: &'a GpuTensor,
+}
+
+pub(super) struct BatchedRows<'a> {
+    /// Rows `1..R`; the call that carries this record is row 0.
+    pub(super) rest: Vec<SealedMoeCall<'a>>,
+    pub(super) wide: BatchedRowViews<'a>,
+}
+
+impl<'a> SealedMoeCall<'a> {
+    /// The R single-row decode calls of one layer (`rows[r]` is row `r`) as ONE call: one
+    /// all-row FWHT256, one all-row gate side (router, selector, shared gate and up), then per
+    /// row, in order, the singleton's router top-k, routed gate/up, routed activation, routed
+    /// down and combine, then one all-row shared activation, shared down and scaled add. Every
+    /// per-row stage is the AR singleton's own export (each row call is sealed as the AR forward
+    /// seals its one row); the three batched stages are the row-independent launches the
+    /// singleton's one-row twins are bitwise (`gemv_q8g_multi`, `gemv_q8g_rows`, row-wise
+    /// `rotate_x_mq_batched` and `bf16_scaled_add_batched`).
+    ///
+    /// Refused, before any launch exists, unless every row call is such a singleton and the row
+    /// views are those of `wide` ([`moe_program::batched_rows::validate`]); there is no fallback
+    /// to another program.
+    pub fn batched_rows(
+        rows: Vec<SealedMoeCall<'a>>,
+        wide: BatchedRowViews<'a>,
+    ) -> Result<SealedMoeCall<'a>, DispatchError> {
+        moe_program::batched_rows::validate(&rows, &wide)?;
+        let mut rows = rows.into_iter();
+        let mut first = rows
+            .next()
+            .ok_or_else(|| invalid("batched MoE rows: no row calls"))?;
+        first.batched = Some(Box::new(BatchedRows {
+            rest: rows.collect(),
+            wide,
+        }));
+        Ok(first)
+    }
+
+    pub(super) fn batched(&self) -> Option<&BatchedRows<'a>> {
+        self.batched.as_deref()
+    }
 }
 
 enum SealedParams<'a> {
@@ -2352,6 +2422,11 @@ impl<'a> SealedMoeCall<'a> {
     /// This method contains no allocation and must run before any launch in a
     /// step list.
     pub(crate) fn validate_for_gpu(&self, gpu: &Gpu) -> Result<(), DispatchError> {
+        if let Some(batched) = &self.batched {
+            for row in &batched.rest {
+                row.validate_for_gpu(gpu)?;
+            }
+        }
         // Single calls run only on rank 0 of 1; root-routed EP calls run
         // on their plan-bound compact rank (root or not). The sealer proved
         // the mode/binding combination; this re-checks the rank shape and
@@ -3260,6 +3335,11 @@ impl SealedMoeCall<'_> {
     /// is qualified for eager HIP only, so a retained body (recording or a
     /// prepared PM4/AQL route) of it is refused too.
     fn note_retained_route_identity(&self, gpu: &mut Gpu) -> Result<(), DispatchError> {
+        if let Some(batched) = &self.batched {
+            for row in &batched.rest {
+                row.note_retained_route_identity(gpu)?;
+            }
+        }
         let mutable = self.carried_mutable_residency();
         if mutable.is_some() && gpu.graphs.capture_mode {
             return Err(invalid(
@@ -3669,6 +3749,7 @@ fn seal_indexed_decode<'a>(
         selection: MoeKernelSelection::Decode(selection),
         params: SealedParams::Decode(params),
         route_receipt: None,
+        batched: None,
     })
 }
 
@@ -3842,6 +3923,7 @@ fn seal_prefill_with_router<'a>(
         selection: MoeKernelSelection::Prefill(selection),
         params: SealedParams::Prefill(params),
         route_receipt: None,
+        batched: None,
     };
     if let SealedParams::Prefill(params) = &call.params {
         if let PrefillRouteMode::AdoptRoot { proof } = params.prelude.route {
@@ -3918,6 +4000,7 @@ pub fn seal_prefill_ep<'a>(
         selection: MoeKernelSelection::Prefill(selection),
         params: SealedParams::Prefill(params),
         route_receipt: None,
+        batched: None,
     };
     if let SealedParams::Prefill(params) = &call.params {
         if let PrefillRouteMode::AdoptRoot { proof } = params.prelude.route {
@@ -10279,6 +10362,7 @@ mod tests {
             selection,
             params,
             route_receipt: None,
+            batched: None,
         }
     }
 
