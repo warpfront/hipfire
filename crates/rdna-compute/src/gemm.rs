@@ -58988,13 +58988,10 @@ mod route_selector_tests {
         );
         assert_eq!(registered.source(), src, "registered twin source contents");
         // The twin is the bare source minus only the exact arch guard.
+        let original = kernels::QWEN4_MOE_SCATTER_STABLE_TOP10_SRC.replace("\r\n", "\n");
         assert_eq!(
             src,
-            kernels::QWEN4_MOE_SCATTER_STABLE_TOP10_SRC.replacen(
-                kernels::QWEN4_MOE_SCATTER_STABLE_TOP10_ARCH_GUARD,
-                "",
-                1
-            )
+            original.replacen(kernels::QWEN4_MOE_SCATTER_STABLE_TOP10_ARCH_GUARD, "", 1)
         );
         for arch in ["gfx1151", "gfx1201", "gfx942"] {
             let (module, src) = qwen4_moe_group_module_src(arch);

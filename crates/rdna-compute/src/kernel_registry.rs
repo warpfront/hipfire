@@ -11088,13 +11088,10 @@ mod tests {
         assert_eq!(entry.source(), kernels::qwen4_slab_union_plan_gfx1100_src());
         // Registry and launcher share one assembled expression: the shared planner file minus ONLY
         // its exact arch guard (the runtime table test pins the body and the forbidden constructs).
+        let original = kernels::QWEN4_SLAB_UNION_PLAN_SRC.replace("\r\n", "\n");
         assert_eq!(
             kernels::qwen4_slab_union_plan_gfx1100_src(),
-            kernels::QWEN4_SLAB_UNION_PLAN_SRC.replacen(
-                kernels::QWEN4_SLAB_UNION_PLAN_ARCH_GUARD,
-                "",
-                1
-            )
+            original.replacen(kernels::QWEN4_SLAB_UNION_PLAN_ARCH_GUARD, "", 1)
         );
         // The gfx1201 entry keeps its historical key; neither arch carries the other's.
         assert!(entries("gfx1201", "")
