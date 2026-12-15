@@ -652,7 +652,7 @@ pub(crate) fn drain_qwen_batch_inbox(
                     let thinking_enabled = json.get("thinking_enabled").and_then(|v| v.as_bool());
                     let (batch_enable_thinking, batch_reasoning_effort) =
                         qwen_jinja_reasoning(thinking_enabled, raw_effort, max_think);
-                    // Qwen4Ar / Gemma4Ar / InklingAr: the engine driver renders the exact
+                    // Qwen4Ar / Gemma4Ar / InklingAr / MapleAr: the engine driver renders the exact
                     // prompt at assignment (its own template/think handling),
                     // so the shared qwen35 render must neither run nor reject.
                     let renders_at_assignment = matches!(
@@ -660,6 +660,7 @@ pub(crate) fn drain_qwen_batch_inbox(
                         GenerationRoute::Qwen4Ar
                             | GenerationRoute::Gemma4Ar
                             | GenerationRoute::InklingAr
+                            | GenerationRoute::MapleAr
                     );
                     let rendered = if renders_at_assignment {
                         Ok((Vec::new(), false))
@@ -2947,10 +2948,11 @@ fn lane_request_shape_ok(
     multi_turn_without_jinja: bool,
 ) -> bool {
     let has_image = hipfire_engine::prompt::wire_has_image(msg);
+    // Lanes run without tools: anything but an absent field or an empty
+    // array (the singleton rejects other values) stays sequential.
     let has_tools = msg
         .get("tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
+        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()));
     let jinja = m.chat_template.is_some();
     let shape_ok = if jinja || multi_turn_without_jinja {
         batch_messages_are_text_chat(msg)
@@ -8979,6 +8981,37 @@ mod tests {
             engine_lanes_route_with(&model, |r| r == GenerationRoute::Qwen4Ar),
             None
         );
+    }
+
+    /// A lane runs without tools: only an absent `tools` or an empty array
+    /// may batch. Any other value stays sequential, where the singleton
+    /// serves it or rejects it (`{}` and `null` are invalid there).
+    #[test]
+    fn lane_shape_admits_only_absent_or_empty_tools() {
+        let model = LoadedModel::skeleton(
+            15,
+            hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+            )
+            .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        let shape = |tools: Option<serde_json::Value>| {
+            let mut msg = serde_json::json!({"prompt": "hi"});
+            if let Some(t) = tools {
+                msg["tools"] = t;
+            }
+            lane_request_shape_ok(&msg, &model, true)
+        };
+        assert!(shape(None));
+        assert!(shape(Some(serde_json::json!([]))));
+        assert!(!shape(Some(serde_json::json!({}))));
+        assert!(!shape(Some(serde_json::Value::Null)));
+        assert!(!shape(Some(serde_json::json!([{"type": "function"}]))));
     }
 
     #[test]

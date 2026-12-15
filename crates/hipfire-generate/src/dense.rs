@@ -10643,12 +10643,7 @@ pub fn generate_maple(
                 });
                 let _ = writeln!(stdout, "{}", close_envelope);
                 let _ = stdout.flush();
-                // Also extend the streamed buffer so tool-call extraction sees
-                // the forced close.
-                bytes_emitted = bytes_emitted.saturating_sub(close.len());
-                // Append close bytes to streamed_tokens via re-encoding? Instead
-                // just track that we are now in answer mode; the textual close
-                // is sufficient for downstream parsing.
+                // The close is text only: the byte cursor stays where it is.
             }
         } else {
             // Still advance the router even when no valid UTF-8 delta was
@@ -10978,20 +10973,12 @@ fn maple_chatml_frame(
     s
 }
 
-/// Greedy argmax over the host-side logits row, bounded by `vocab_size`.
+/// Greedy argmax over the host-side logits row, bounded by `vocab_size`: the
+/// first maximum among the finite logits, as the engine's `argmax_f32` kernel.
 ///
 /// The bound matters: the lm_head output row can be padded past `vocab_size`
 /// and an argmax over the padding can return an id the tokenizer has no entry
 /// for.
 fn maple_argmax(logits: &[f32], vocab_size: usize) -> u32 {
-    let n = vocab_size.min(logits.len());
-    let mut best = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().take(n).enumerate() {
-        if v > best_v {
-            best_v = v;
-            best = i;
-        }
-    }
-    best as u32
+    hipfire_runtime::llama::argmax(&logits[..vocab_size.min(logits.len())])
 }

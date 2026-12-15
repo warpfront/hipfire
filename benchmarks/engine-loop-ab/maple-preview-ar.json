@@ -11,6 +11,7 @@
   "expect_engine": true,
   "chat_system": false,
   "legacy_cold": true,
+  "perf_decode_gain": true,
   "conc": {
     "ack_exact_greedy": false,
     "k": "1,2,3,4",
