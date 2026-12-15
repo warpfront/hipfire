@@ -158,9 +158,6 @@ impl MapleBundle {
         if self.lanes.is_some() {
             return Err("maple engine lanes are already staged".into());
         }
-        if !(2..=64).contains(&n) {
-            return Err(format!("maple engine lanes: lane count {n} outside 2..=64"));
-        }
         // Lane rows share one head step (`forward_lane_rows`), which reads
         // only a BF16 or Q8 head; any other head (a rotated overlay) keeps the
         // singleton.
@@ -178,6 +175,10 @@ impl MapleBundle {
                 gpu.arch
             )
         })?;
+        // The range applies to the staged count, after an exact mode's cap.
+        if !(2..=64).contains(&n) {
+            return Err(format!("maple engine lanes: lane count {n} outside 2..=64"));
+        }
         let kv = &self.state.kv;
         kv_row_bytes(kv)?;
         let vocab = self.config.vocab_size;
@@ -227,10 +228,12 @@ impl MapleBundle {
         self.lanes.as_ref().map(|l| l.sampled)
     }
 
+    /// A lane step runs at most one row per staged lane, so the ack folds
+    /// rows up to that count, not the whole row budget.
     pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
         self.lanes
             .as_ref()
-            .map(|l| lane_exact_ack(l.exact, l.shared_rows, row_budget))
+            .map(|l| lane_exact_ack(l.exact, l.shared_rows, row_budget.min(l.lanes.len())))
     }
 }
 
@@ -676,7 +679,9 @@ impl MeshLanes for MapleBundle {
             })
             .collect::<Result<Vec<_>>>()?;
         // An exact-class row joins the shared step only when that step is
-        // row-exact; otherwise it runs the one-row decode below.
+        // row-exact; otherwise it runs the one-row decode below. Staging caps
+        // an exact mode at `shared_rows` lanes, so today the fallback serves
+        // only a lone row; the filter guards a load that changes that cap.
         let row_exact = rows.len() <= staged.shared_rows;
         let shared: Vec<usize> = (0..rows.len())
             .filter(|&i| row_exact || !class_row_exact(staged.exact, rows[i].2.class()))
@@ -717,8 +722,9 @@ impl MeshLanes for MapleBundle {
             }
         }
 
-        // Lone rows, and exact-class rows of a step that can drift: the
-        // one-row decode on the lane's KV, swapped into the resident state.
+        // Lone rows (and exact-class rows of a step wider than `shared_rows`,
+        // which the staging cap rules out): the one-row decode on the lane's
+        // KV, swapped into the resident state.
         for (i, &(_, token, pick)) in rows.iter().enumerate() {
             if outs[i].is_some() {
                 continue;
@@ -783,6 +789,7 @@ mod tests {
         let w = FEW_ROW_ROUTE_ROWS;
         assert_eq!(exact_lane_count(w + 1, Greedy, w), Some(w));
         assert_eq!(exact_lane_count(w, Greedy, w), Some(w));
+        assert_eq!(exact_lane_count(4, Greedy, w), Some(4));
         assert_eq!(exact_lane_count(w + 1, GreedySeeded, w), Some(w));
         assert_eq!(exact_lane_count(w + 1, Off, w), Some(w + 1));
         assert_eq!(exact_lane_count(4, Greedy, 1), None);
