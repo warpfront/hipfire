@@ -1712,6 +1712,7 @@ impl<'a> Ctx<'a> {
             place,
             exit,
             generated,
+            first_commit,
             drafting,
             fed,
         } = ended;
@@ -1732,10 +1733,12 @@ impl<'a> Ctx<'a> {
             None => (self.live(idx).lane_spec.take().map(|s| (s, false)), false),
         };
         let exit = match exit {
-            Exit::Finished(finish) => match self.finish(idx, place, finish, generated, done_spec) {
-                Ok(()) => return Ok(()),
-                Err(error) => Exit::Failed(error),
-            },
+            Exit::Finished(finish) => {
+                match self.finish(idx, place, finish, generated, first_commit, done_spec) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => Exit::Failed(error),
+                }
+            }
             exit => exit,
         };
         // An aborted resident request may leave epochs in flight; a failed
@@ -1824,6 +1827,7 @@ impl<'a> Ctx<'a> {
         place: Place,
         finish: Finish,
         generated: usize,
+        first_commit: Option<Instant>,
         spec: Option<(SpecDone, bool)>,
     ) -> Result<(), String> {
         if place == Place::Resident {
@@ -1853,6 +1857,7 @@ impl<'a> Ctx<'a> {
             // stream also holds the EOS id.
             generated,
             prefill_ms: millis(prompt_done - live.t0),
+            ttft_ms: millis(first_commit.unwrap_or(prompt_done) - live.t0),
             decode_ms: millis(end - prompt_done),
             total_ms: millis(end - live.t0),
         };
@@ -2412,7 +2417,6 @@ impl Batch for Ctx<'_> {
             live.key.attempt_id,
             live.admission,
         );
-        lane.first_token_at.get_or_insert_with(Instant::now);
         let QwenBatchLane {
             key,
             conversation_tokens,

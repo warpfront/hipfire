@@ -394,6 +394,7 @@ impl Job<'_> {
             cached_tokens: reused,
             generated: run.generated(),
             prefill_ms: millis(prompt_done - t0),
+            ttft_ms: millis(run.first_commit.unwrap_or(prompt_done) - t0),
             decode_ms: millis(end - prompt_done),
             total_ms: millis(end - t0),
         };
@@ -710,6 +711,7 @@ impl SpecEnd<'_> {
             cached_tokens: reused,
             generated,
             prefill_ms: millis(prompt_done - t0),
+            ttft_ms: millis(prompt_done - t0),
             decode_ms: millis(end - prompt_done),
             total_ms: millis(end - t0),
         };
