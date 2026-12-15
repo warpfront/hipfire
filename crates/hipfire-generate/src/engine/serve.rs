@@ -2497,6 +2497,7 @@ impl Batch for Ctx<'_> {
                         tally: Default::default(),
                         block,
                         stats: None,
+                        fields: None,
                     });
                     Next::Top1(seed)
                 }

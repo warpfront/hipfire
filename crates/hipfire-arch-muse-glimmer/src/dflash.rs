@@ -190,6 +190,36 @@ impl GlimmerSpecProfitGuard {
         self.retire_cycle
     }
 
+    /// The guard's fields of a speculative request's done event.
+    pub fn done_fields(&self) -> serde_json::Value {
+        let label = if !self.enabled {
+            "disabled"
+        } else if self.retired {
+            "retired"
+        } else if self.evaluations > 0 {
+            "continue"
+        } else if self.warmup_done {
+            "monitoring"
+        } else {
+            "warming"
+        };
+        let mut v = serde_json::json!({
+            "dflash_profit_guard": label,
+            "dflash_retired": self.retired,
+            "dflash_guard_evaluations": self.evaluations,
+        });
+        if self.evaluations > 0 {
+            let ratio = self.last_ratio_milli as f64 / 1000.0;
+            v["dflash_profit_ratio"] = ((ratio * 1000.0).round() / 1000.0).into();
+            let ms = self.last_ar_probe_ns as f64 / 1_000_000.0;
+            v["dflash_ar_b1_ms"] = ((ms * 1000.0).round() / 1000.0).into();
+        }
+        if self.retired {
+            v["dflash_retire_cycle"] = self.retire_cycle.into();
+        }
+        v
+    }
+
     /// Observe one eligible full speculative window.
     ///
     /// `spec_ns` is the synchronized draft+verify(+commit tail) cost; `productive_rows`
@@ -640,7 +670,6 @@ impl GlimmerDflash {
             crate::forward::commit_device_verify_capture(&mut b.state, gpu, keep)?;
         }
         b.rewind_session_to(cur_pos + keep)?;
-        let accepted = accept.min(keep - 1);
         let probe = if full
             && emit.len() < max_emit
             && b.state.n_tokens < b.state.max_seq
@@ -667,7 +696,8 @@ impl GlimmerDflash {
             emit.push(next);
         }
         let next_seed = *emit.last().expect("a window emits its bonus");
-        Ok(SpecStep::new(emit, next_seed, drafts.len(), accepted))
+        // `accepted` is the whole window's, as the legacy tau counts it.
+        Ok(SpecStep::new(emit, next_seed, drafts.len(), accept))
     }
 }
 
@@ -840,6 +870,10 @@ impl Speculator for GlimmerDflash {
         self.chain_rng = cfg.rng_seed;
         self.gpu_rng = (first_xorshift(cfg.rng_seed) as u32) | 1;
         self.guard = GlimmerSpecProfitGuard::new(self.guard_on);
+    }
+
+    fn done_fields(&self) -> Option<serde_json::Value> {
+        Some(self.guard.done_fields())
     }
 }
 

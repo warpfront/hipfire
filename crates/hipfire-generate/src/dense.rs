@@ -7,6 +7,9 @@
 //! See `lib.rs` for the layering rationale.
 
 use gemma4::emit::{GemmaEmit, GemmaThoughtRouter};
+use glimmer::dflash::{
+    glimmer_ar_forward_pending, glimmer_tap_layers, GlimmerProfitProbeKind, GlimmerSpecProfitGuard,
+};
 use hipfire_arch_cohere2moe as cohere2moe;
 use hipfire_arch_deepseek4 as deepseek4;
 use hipfire_arch_gemma4 as gemma4;
@@ -14,10 +17,6 @@ use hipfire_arch_inkling2 as inkling2;
 use hipfire_arch_lfm2moe as lfm2moe;
 use hipfire_arch_minimax as minimax;
 use hipfire_arch_muse_glimmer as glimmer;
-use glimmer::dflash::{
-    glimmer_ar_forward_pending, glimmer_tap_layers, GlimmerProfitGuardStatus,
-    GlimmerProfitProbeKind, GlimmerSpecProfitGuard,
-};
 use hipfire_arch_qwen2::qwen2;
 use std::any::Any;
 use std::path::PathBuf;
@@ -3958,6 +3957,25 @@ pub fn glimmer_assistant_ordinal(
     })
 }
 
+/// The committed-id event of the `committed`-th generated token (the
+/// `HIPFIRE_EMIT_TOKEN_IDS` tap), stamped with its decode index, on the
+/// legacy and the engine Glimmer loops alike.
+pub fn emit_glimmer_committed(
+    out: &mut std::io::Stdout,
+    id: &str,
+    token: u32,
+    committed: usize,
+    t0: Instant,
+) {
+    emit_committed_event(
+        out,
+        id,
+        token,
+        committed - 1,
+        t0.elapsed().as_millis() as u64,
+    );
+}
+
 pub fn glimmer_store_cached_turn(
     cache: &mut hipfire_loader::AsstTurnCache,
     recorder: GlimmerChannelRecorder,
@@ -4133,23 +4151,6 @@ pub fn glimmer_profit_ledger_route_prediction(led: GlimmerProfitLedger) -> Glimm
     GlimmerProfitLedger {
         mirror_len: led.mirror_len.saturating_add(1),
         state_n_tokens: led.state_n_tokens,
-    }
-}
-
-pub fn glimmer_profit_guard_status_label(g: &GlimmerSpecProfitGuard) -> &'static str {
-    if !g.enabled() {
-        "disabled"
-    } else if g.is_retired() {
-        "retired"
-    } else if g.evaluations() > 0 {
-        "continue"
-    } else {
-        match g.status() {
-            GlimmerProfitGuardStatus::Warming => "warming",
-            GlimmerProfitGuardStatus::Monitoring => "monitoring",
-            GlimmerProfitGuardStatus::Disabled => "disabled",
-            GlimmerProfitGuardStatus::Retired => "retired",
-        }
     }
 }
 
@@ -4419,8 +4420,7 @@ pub fn generate_muse_glimmer(
         let mode =
             glimmer_spec_admission(b.drafter.is_some(), max_tokens, temp, min_p, batched_logits);
         (b.config.bos_token, b.config.eos_token, b.eos_tok, mode)
-    })
-    else {
+    }) else {
         emit_error_with_id(
             stdout,
             id,
@@ -4838,6 +4838,7 @@ pub fn generate_muse_glimmer(
             // Seed was routed through harmony; if it indicated stop, we still count it but don't enter spec loop
             m.conversation_tokens.push(last_pick);
             glimmer_emitted_ids.push(last_pick);
+            emit_glimmer_committed(stdout, id, last_pick, glimmer_emitted_ids.len(), t0);
             generated_count += 1;
             if should_stop_seed {
                 let tau = 0.0;
@@ -5149,6 +5150,13 @@ pub fn generate_muse_glimmer(
                             glimmer_recorder.push(next_tok, &frag);
                             m.conversation_tokens.push(next_tok);
                             glimmer_emitted_ids.push(next_tok);
+                            emit_glimmer_committed(
+                                stdout,
+                                id,
+                                next_tok,
+                                glimmer_emitted_ids.len(),
+                                t0,
+                            );
                             generated_count += 1;
                             last_pick = next_tok;
                             if should_stop_fb {
@@ -5508,6 +5516,7 @@ pub fn generate_muse_glimmer(
                         last_pick = tok;
                         m.conversation_tokens.push(tok);
                         glimmer_emitted_ids.push(tok);
+                        emit_glimmer_committed(stdout, id, tok, glimmer_emitted_ids.len(), t0);
                         generated_count += 1;
                         should_stop_block = true;
                         break;
@@ -5532,6 +5541,7 @@ pub fn generate_muse_glimmer(
                     glimmer_recorder.push(tok, &frag);
                     m.conversation_tokens.push(tok);
                     glimmer_emitted_ids.push(tok);
+                    emit_glimmer_committed(stdout, id, tok, glimmer_emitted_ids.len(), t0);
                     generated_count += 1;
                     if should_stop {
                         last_pick = tok;
@@ -5702,6 +5712,7 @@ pub fn generate_muse_glimmer(
                             glimmer_recorder.push(pred, &frag);
                             m.conversation_tokens.push(pred);
                             glimmer_emitted_ids.push(pred);
+                            emit_glimmer_committed(stdout, id, pred, glimmer_emitted_ids.len(), t0);
                             generated_count += 1;
                             last_pick = pred;
                             if should_stop_pred {
@@ -5842,6 +5853,7 @@ pub fn generate_muse_glimmer(
                     gpu_rng = new_rng;
                     m.conversation_tokens.push(next_tok);
                     glimmer_emitted_ids.push(next_tok);
+                    emit_glimmer_committed(stdout, id, next_tok, glimmer_emitted_ids.len(), t0);
                     generated_count += 1;
                     next_tok = sampled;
                 }
@@ -5971,20 +5983,10 @@ pub fn generate_muse_glimmer(
         pending_done["dflash_mode"] = serde_json::Value::String(mode_str.into());
     }
     if use_spec {
-        pending_done["dflash_profit_guard"] =
-            serde_json::Value::String(glimmer_profit_guard_status_label(&profit_guard).into());
-        pending_done["dflash_retired"] = serde_json::Value::Bool(profit_guard.is_retired());
-        pending_done["dflash_guard_evaluations"] = serde_json::json!(profit_guard.evaluations());
-        if profit_guard.evaluations() > 0 {
-            let ratio = profit_guard.last_ratio_milli() as f64 / 1000.0;
-            pending_done["dflash_profit_ratio"] =
-                serde_json::json!((ratio * 1000.0).round() / 1000.0);
-            pending_done["dflash_ar_b1_ms"] = serde_json::json!(
-                ((profit_guard.last_ar_probe_ns() as f64 / 1_000_000.0) * 1000.0).round() / 1000.0
-            );
-        }
-        if profit_guard.is_retired() {
-            pending_done["dflash_retire_cycle"] = serde_json::json!(profit_guard.retire_cycle());
+        if let serde_json::Value::Object(fields) = profit_guard.done_fields() {
+            for (key, value) in fields {
+                pending_done[key] = value;
+            }
         }
     }
 

@@ -52,4 +52,10 @@ fn stamp(done: &mut serde_json::Value, s: &super::spec::SpecDone, mode: &str) {
         done["cycles"] = t.windows.into();
         done["tau"] = ((tau * 1000.0).round() / 1000.0).into();
     }
+    // The profit guard's fields (`GlimmerDflash::done_fields`).
+    if let Some(serde_json::Value::Object(fields)) = &s.fields {
+        for (key, value) in fields {
+            done[key] = value.clone();
+        }
+    }
 }
