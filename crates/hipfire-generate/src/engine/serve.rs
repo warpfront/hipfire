@@ -19,6 +19,7 @@
 
 use super::chatml::{ChatMl, ChatMlStream, Host, WireProtocol};
 use super::gemma::{Gemma4Stream, Gemma4Wire};
+use super::glimmer::{GlimmerStream, GlimmerWire};
 use super::inkling::{InklingStream, InklingWire};
 use super::maple::{MapleStream, MapleWire};
 use super::plain::PlainStream;
@@ -212,6 +213,11 @@ enum Wire {
     Deepseek4 {
         stream: super::deepseek4::Deepseek4Stream,
     },
+    /// Muse Glimmer AR (its Harmony router forces no token).
+    Glimmer {
+        spec: GlimmerWire,
+        stream: GlimmerStream,
+    },
 }
 
 impl Wire {
@@ -230,7 +236,8 @@ impl Wire {
             Wire::Inkling { .. }
             | Wire::Plain { .. }
             | Wire::Maple { .. }
-            | Wire::Deepseek4 { .. } => false,
+            | Wire::Deepseek4 { .. }
+            | Wire::Glimmer { .. } => false,
         }
     }
 
@@ -300,6 +307,13 @@ impl Wire {
                 Ok(out)
             }
             Wire::Deepseek4 { stream } => stream.emit(host, streamed, token),
+            Wire::Glimmer { spec, stream } => {
+                let out = stream.emit(spec, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -315,7 +329,8 @@ impl Wire {
             | Wire::Inkling { .. }
             | Wire::Plain { .. }
             | Wire::Maple { .. }
-            | Wire::Deepseek4 { .. } => None,
+            | Wire::Deepseek4 { .. }
+            | Wire::Glimmer { .. } => None,
         }
     }
 
@@ -332,8 +347,10 @@ impl Wire {
             Wire::Plain { stream, .. } => stream.finish(out, id, length),
             Wire::Maple { stream, .. } => stream.finish(out, id, length),
             Wire::Deepseek4 { stream } => stream.finish(out, id, length),
+            Wire::Glimmer { stream, .. } => Ok(stream.finish(out, id, length)),
         }
     }
+
     fn malformed_action(&self) -> Option<&crate::common::Ds4MalformedTerminalAction> {
         match self {
             Wire::Deepseek4 { stream } => stream.malformed_action(),
@@ -341,30 +358,33 @@ impl Wire {
         }
     }
 
-    /// After the client commits, keep the ChatML or DSML turn for reuse (not
-    /// LLaMA's `relative_pos` wire, whose history renders from text, see
-    /// [`super::plain::render_llama_prompt`]).
-    fn commit_turn(&self, tokenizer: &Tokenizer, streamed: &[u32], cache: &mut AsstTurnCache) {
-        if let Wire::ChatMl {
-            started_in_think,
-            stop,
-            min_tokens,
-            max_think_tokens,
-            eos,
-            stream,
-            relative_pos: false,
-            ..
-        } = self
-        {
-            let spec = ChatMl {
-                started_in_think: *started_in_think,
-                tools: false,
+    /// After the client committed: store the turn for reuse (ChatML, DSML and
+    /// Glimmer; not LLaMA's `relative_pos` wire, whose history renders from
+    /// text, see [`super::plain::render_llama_prompt`]).
+    fn commit_turn(&mut self, tokenizer: &Tokenizer, streamed: &[u32], cache: &mut AsstTurnCache) {
+        match self {
+            Wire::ChatMl {
+                started_in_think,
                 stop,
-                min_tokens: *min_tokens,
-                max_think_tokens: *max_think_tokens,
+                min_tokens,
+                max_think_tokens,
                 eos,
-            };
-            stream.commit_turn(&spec, tokenizer, streamed, cache);
+                stream,
+                relative_pos: false,
+                ..
+            } => {
+                let spec = ChatMl {
+                    started_in_think: *started_in_think,
+                    tools: false,
+                    stop,
+                    min_tokens: *min_tokens,
+                    max_think_tokens: *max_think_tokens,
+                    eos,
+                };
+                stream.commit_turn(&spec, tokenizer, streamed, cache);
+            }
+            Wire::Glimmer { spec, stream } => stream.commit_turn(spec, cache),
+            _ => {}
         }
         if let Wire::Deepseek4 { stream } = self {
             stream.commit_turn(streamed, cache);
@@ -375,6 +395,7 @@ impl Wire {
         match self {
             Wire::Inkling { spec, .. } => spec.stamp_done(done, metrics),
             Wire::Maple { spec, .. } => spec.stamp_done(done, metrics),
+            Wire::Glimmer { spec, .. } => spec.stamp_done(done, metrics),
             Wire::Gemma {
                 enable_thinking,
                 max_think_tokens,
@@ -634,6 +655,9 @@ impl Driver {
             GenerationRoute::InklingAr => {
                 super::inkling::render_request(m, &req).map(|ids| (ids, false))
             }
+            GenerationRoute::GlimmerAr => {
+                super::glimmer::render_request(m, &req).map(|ids| (ids, false))
+            }
             GenerationRoute::Qwen2Ar => {
                 super::plain::render_qwen2_request(m, &req).map(|ids| (ids, false))
             }
@@ -698,6 +722,18 @@ impl Driver {
             };
             Wire::Deepseek4 {
                 stream: super::deepseek4::Deepseek4Stream::new(started_in_think, eos_tok),
+            }
+        } else if route == GenerationRoute::GlimmerAr {
+            let spec = match super::glimmer::lane_wire(m, &req) {
+                Ok(spec) => spec,
+                Err(message) => {
+                    refuse(sched, stdout, &message, "validation");
+                    return Ok(());
+                }
+            };
+            Wire::Glimmer {
+                stream: GlimmerStream::new(&spec),
+                spec,
             }
         } else if route == GenerationRoute::InklingAr {
             let spec = match super::inkling::lane_wire(m) {
@@ -798,6 +834,8 @@ impl Driver {
         let sampler = if route == GenerationRoute::MapleAr {
             // `generate_maple` ignores the sampling fields: greedy.
             SamplerConfig::greedy()
+        } else if route == GenerationRoute::GlimmerAr {
+            super::glimmer::sampler(s.temp, s.top_p, s.top_k)
         } else {
             SamplerConfig {
                 temperature: s.temp,
@@ -927,7 +965,7 @@ impl Driver {
             } else {
                 commit
             };
-            let live = self.lives[idx]
+            let mut live = self.lives[idx]
                 .take()
                 .ok_or("awaiting terminal has no request")?;
             // A cancel's `done` carries the request's fallbacks too.

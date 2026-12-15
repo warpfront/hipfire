@@ -17,16 +17,18 @@ use hipfire_generate::ar::*;
 use hipfire_generate::batch::*;
 use hipfire_generate::common::*;
 
-use hipfire_generate::{
-    dense::glimmer_profit_ledger_after_bonus_decode, dense::glimmer_profit_ledger_post_window,
-    dense::glimmer_profit_ledger_route_prediction, dense::GlimmerProfitGuardStatus,
-    dense::GlimmerProfitProbeKind, dense::GlimmerSpecProfitGuard,
+use hipfire_arch_muse_glimmer::dflash::{
+    GlimmerProfitGuardStatus, GlimmerProfitProbeKind, GlimmerSpecProfitGuard,
+};
+use hipfire_generate::dense::{
+    glimmer_profit_ledger_after_bonus_decode, glimmer_profit_ledger_post_window,
+    glimmer_profit_ledger_route_prediction,
 };
 
 /// Drive four identical measured windows that sum to (s_total, p_total), then
 /// apply ar_probe_ns. Returns the guard after observe_probe.
 fn eval_group(
-    g: &mut hipfire_generate::dense::GlimmerSpecProfitGuard,
+    g: &mut hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard,
     s_total: u128,
     p_total: u128,
     ar_probe_ns: u128,
@@ -43,13 +45,13 @@ fn eval_group(
         if i < 3 {
             assert_eq!(
                 kind,
-                hipfire_generate::dense::GlimmerProfitProbeKind::None,
+                hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None,
                 "window {i}"
             );
         } else {
             assert_eq!(
                 kind,
-                hipfire_generate::dense::GlimmerProfitProbeKind::Measured,
+                hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::Measured,
                 "window {i}"
             );
         }
@@ -57,26 +59,26 @@ fn eval_group(
     g.observe_probe(ar_probe_ns);
 }
 
-fn warmup(g: &mut hipfire_generate::dense::GlimmerSpecProfitGuard) {
+fn warmup(g: &mut hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard) {
     assert_eq!(
         g.observe_full_window(1_000, 4),
-        hipfire_generate::dense::GlimmerProfitProbeKind::Warmup
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::Warmup
     );
     g.observe_probe(999); // discarded
 }
 
 #[test]
 fn disabled_never_probes_or_retires() {
-    let mut g = hipfire_generate::dense::GlimmerSpecProfitGuard::new(false);
+    let mut g = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(false);
     assert_eq!(
         g.status(),
-        hipfire_generate::dense::GlimmerProfitGuardStatus::Disabled
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitGuardStatus::Disabled
     );
     assert!(!g.enabled());
     for _ in 0..20 {
         assert_eq!(
             g.observe_full_window(10_000, 8),
-            hipfire_generate::dense::GlimmerProfitProbeKind::None
+            hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
         );
         g.observe_probe(1);
     }
@@ -85,25 +87,25 @@ fn disabled_never_probes_or_retires() {
     assert_eq!(g.eligible_windows(), 0);
     assert_eq!(
         g.pending_probe(),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
 }
 
 #[test]
 fn first_window_is_warmup_and_excluded() {
-    let mut g = hipfire_generate::dense::GlimmerSpecProfitGuard::new(true);
+    let mut g = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(true);
     assert_eq!(
         g.status(),
-        hipfire_generate::dense::GlimmerProfitGuardStatus::Warming
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitGuardStatus::Warming
     );
     assert_eq!(
         g.observe_full_window(50_000, 16),
-        hipfire_generate::dense::GlimmerProfitProbeKind::Warmup
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::Warmup
     );
     assert_eq!(g.eligible_windows(), 1);
     assert_eq!(
         g.pending_probe(),
-        hipfire_generate::dense::GlimmerProfitProbeKind::Warmup
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::Warmup
     );
     // Warmup probe discarded — no evaluation, no S/P carried.
     g.observe_probe(1);
@@ -111,28 +113,28 @@ fn first_window_is_warmup_and_excluded() {
     assert_eq!(g.bad_evaluations(), 0);
     assert_eq!(
         g.pending_probe(),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     assert_eq!(
         g.status(),
-        hipfire_generate::dense::GlimmerProfitGuardStatus::Monitoring
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitGuardStatus::Monitoring
     );
     // Next four windows: only the 4th requests Measured.
     assert_eq!(
         g.observe_full_window(10_000, 4),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     assert_eq!(
         g.observe_full_window(10_000, 4),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     assert_eq!(
         g.observe_full_window(10_000, 4),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     assert_eq!(
         g.observe_full_window(10_000, 4),
-        hipfire_generate::dense::GlimmerProfitProbeKind::Measured
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::Measured
     );
     // Completing the measured probe with S=40k, P=16, A=2500:
     // ratio = 40000/(16*2500) = 1.0 — deadband; one evaluation counted.
@@ -145,7 +147,7 @@ fn first_window_is_warmup_and_excluded() {
 
 #[test]
 fn four_window_cadence() {
-    let mut g = hipfire_generate::dense::GlimmerSpecProfitGuard::new(true);
+    let mut g = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(true);
     warmup(&mut g);
     // Two full evaluation groups: only every 4th window is Measured.
     let mut measured = 0u32;
@@ -153,12 +155,12 @@ fn four_window_cadence() {
     for i in 0..8 {
         let k = g.observe_full_window(1_000, 2);
         match k {
-            hipfire_generate::dense::GlimmerProfitProbeKind::Measured => {
+            hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::Measured => {
                 measured += 1;
                 g.observe_probe(1_000); // ratio = 4000/(8*1000)=0.5 good
             }
-            hipfire_generate::dense::GlimmerProfitProbeKind::None => none += 1,
-            hipfire_generate::dense::GlimmerProfitProbeKind::Warmup => {
+            hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None => none += 1,
+            hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::Warmup => {
                 panic!("unexpected warmup at {i}")
             }
         }
@@ -177,7 +179,7 @@ fn boundary_1049_deadband_105_bad_098_reset() {
     // Exactly 1.049: S = 104_900 => left=10_490_000 < 10_500_000 and > 9_800_000.
 
     // --- 1.049 deadband retains ---
-    let mut g = hipfire_generate::dense::GlimmerSpecProfitGuard::new(true);
+    let mut g = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(true);
     warmup(&mut g);
     // Seed one bad so deadband retention is observable.
     eval_group(&mut g, 105_000, 100, 1_000);
@@ -190,14 +192,14 @@ fn boundary_1049_deadband_105_bad_098_reset() {
     assert_eq!(g.evaluations(), 2);
 
     // --- exactly 1.05 is bad ---
-    let mut g = hipfire_generate::dense::GlimmerSpecProfitGuard::new(true);
+    let mut g = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(true);
     warmup(&mut g);
     eval_group(&mut g, 105_000, 100, 1_000);
     assert_eq!(g.bad_evaluations(), 1);
     assert!(!g.is_retired());
 
     // --- exactly 0.98 resets ---
-    let mut g = hipfire_generate::dense::GlimmerSpecProfitGuard::new(true);
+    let mut g = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(true);
     warmup(&mut g);
     eval_group(&mut g, 105_000, 100, 1_000); // bad -> 1
     assert_eq!(g.bad_evaluations(), 1);
@@ -209,7 +211,7 @@ fn boundary_1049_deadband_105_bad_098_reset() {
 
 #[test]
 fn two_bad_retires_sticky_good_resets_deadband_retains() {
-    let mut g = hipfire_generate::dense::GlimmerSpecProfitGuard::new(true);
+    let mut g = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(true);
     warmup(&mut g);
 
     // bad #1
@@ -234,7 +236,7 @@ fn two_bad_retires_sticky_good_resets_deadband_retains() {
     assert!(g.is_retired());
     assert_eq!(
         g.status(),
-        hipfire_generate::dense::GlimmerProfitGuardStatus::Retired
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitGuardStatus::Retired
     );
     assert_eq!(g.retire_evaluation(), g.evaluations());
     assert!(g.retire_cycle() > 0);
@@ -242,7 +244,7 @@ fn two_bad_retires_sticky_good_resets_deadband_retains() {
     // sticky: further windows/probes are inert
     assert_eq!(
         g.observe_full_window(200_000, 1),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     let evals = g.evaluations();
     g.observe_probe(1);
@@ -252,69 +254,69 @@ fn two_bad_retires_sticky_good_resets_deadband_retains() {
 
 #[test]
 fn fresh_object_after_retirement_starts_warmup() {
-    let mut old = hipfire_generate::dense::GlimmerSpecProfitGuard::new(true);
+    let mut old = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(true);
     warmup(&mut old);
     eval_group(&mut old, 105_000, 100, 1_000);
     eval_group(&mut old, 105_000, 100, 1_000);
     assert!(old.is_retired());
 
-    let mut fresh = hipfire_generate::dense::GlimmerSpecProfitGuard::new(true);
+    let mut fresh = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(true);
     assert_eq!(
         fresh.status(),
-        hipfire_generate::dense::GlimmerProfitGuardStatus::Warming
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitGuardStatus::Warming
     );
     assert!(!fresh.is_retired());
     assert_eq!(
         fresh.observe_full_window(1_000, 4),
-        hipfire_generate::dense::GlimmerProfitProbeKind::Warmup
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::Warmup
     );
 }
 
 #[test]
 fn zero_progress_and_zero_time_ignored() {
-    let mut g = hipfire_generate::dense::GlimmerSpecProfitGuard::new(true);
+    let mut g = hipfire_arch_muse_glimmer::dflash::GlimmerSpecProfitGuard::new(true);
     // Zero time
     assert_eq!(
         g.observe_full_window(0, 8),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     // Zero rows
     assert_eq!(
         g.observe_full_window(10_000, 0),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     assert_eq!(g.eligible_windows(), 0);
     assert_eq!(
         g.status(),
-        hipfire_generate::dense::GlimmerProfitGuardStatus::Warming
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitGuardStatus::Warming
     );
 
     warmup(&mut g);
     // Build three of four measured windows, then inject zeros (ignored).
     assert_eq!(
         g.observe_full_window(1_000, 2),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     assert_eq!(
         g.observe_full_window(1_000, 2),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     assert_eq!(
         g.observe_full_window(1_000, 2),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     assert_eq!(
         g.observe_full_window(0, 2),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     assert_eq!(
         g.observe_full_window(1_000, 0),
-        hipfire_generate::dense::GlimmerProfitProbeKind::None
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::None
     );
     // Fourth real window still completes the group.
     assert_eq!(
         g.observe_full_window(1_000, 2),
-        hipfire_generate::dense::GlimmerProfitProbeKind::Measured
+        hipfire_arch_muse_glimmer::dflash::GlimmerProfitProbeKind::Measured
     );
     // Zero probe is not evidence: evaluation not counted.
     g.observe_probe(0);

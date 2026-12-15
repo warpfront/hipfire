@@ -9,6 +9,7 @@ developer_callsite	*	?name#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	?name#developer_var=ok.filter
 developer_callsite	*	?name#developer_var=ok.filter.map
 developer_callsite	*	?name#developer_var=ok.is_some_and
+developer_callsite	*	?v#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	?v#developer_var=ok.filter.map
 developer_callsite	*	?var#developer_var=-
 developer_callsite	*	?var#developer_var=ok
@@ -313,6 +314,7 @@ developer_callsite	*	HIPFIRE_GGUF_A8_EMU#developer_var=is_ok_and
 developer_callsite	*	HIPFIRE_GGUF_CODEC_ONLY#developer_var=is_ok_and
 developer_callsite	*	HIPFIRE_GGUF_NATIVE#developer_var=is_ok_and
 developer_callsite	*	HIPFIRE_GLIMMER_CACHE_TRACE#developer_var=ok.as_deref.==Some("1")
+developer_callsite	*	HIPFIRE_GLIMMER_CTX_CAP#developer_var=ok.and_then.filter.unwrap_or(crate::drafter::GLIMMER_DRAFTER_CTX_C...)
 developer_callsite	*	HIPFIRE_GLIMMER_CTX_CAP#developer_var=ok.and_then.filter.unwrap_or(glimmer::drafter::GLIMMER_DRAFTER_CTX...)
 developer_callsite	*	HIPFIRE_GLIMMER_CTX_CAP#developer_var=ok.and_then.filter.unwrap_or(hipfire_arch_muse_glimmer::drafter::G...)
 developer_callsite	*	HIPFIRE_GLIMMER_DEVICE_CAPTURE#developer_var=ok.as_deref.==Some("1")

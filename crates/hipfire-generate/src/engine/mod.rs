@@ -25,6 +25,8 @@
 pub mod chatml;
 mod deepseek4;
 pub mod gemma;
+pub mod glimmer;
+pub mod glimmer_spec;
 pub mod inkling;
 pub mod maple;
 pub mod mesh;
@@ -61,6 +63,8 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::DotsOcr,
     crate::ar::GenerationRoute::MapleAr,
     crate::ar::GenerationRoute::Deepseek4Ar,
+    crate::ar::GenerationRoute::GlimmerAr,
+    crate::ar::GenerationRoute::GlimmerSpec,
 ];
 
 /// How a request left the route it asked for on the engine loop. Each step is
@@ -252,6 +256,8 @@ pub fn configure_load_replay_and_lanes(
     drafter_label: &str,
     redline_default: bool,
 ) {
+    // A Glimmer drafter lives on its bundle; the engine drives it as a speculator.
+    glimmer_spec::attach(m, gpu);
     select_auto_loop(Some(m), &gpu.arch);
     if gpu.replay.configure_model_default(redline_default) && redline_default {
         eprintln!(

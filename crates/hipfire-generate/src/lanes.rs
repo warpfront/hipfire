@@ -232,10 +232,9 @@ pub(crate) fn emit_lane_assignment_capacity_error(
 }
 
 /// The generation route of a model served by this driver; `None` for every
-/// other family.
+/// other family, and when the engine's scheduler serves the load's lanes.
 pub fn lane_family_route(m: &LoadedModel) -> Option<GenerationRoute> {
-    m.muse_glimmer()
-        .is_some()
+    (m.muse_glimmer().is_some() && crate::batch::engine_lanes_route(m).is_none())
         .then_some(GenerationRoute::GlimmerAr)
 }
 
