@@ -264,17 +264,9 @@ impl Qwen2EngineState {
         Ok(())
     }
 
-    pub fn uses_batched_prefill(&self) -> bool {
-        self.batched_prefill
-            || self
-                .lanes
-                .as_ref()
-                .is_some_and(|l| l.exact == LaneRowExact::Off)
-    }
-
     pub fn next_prompt_rows(&self, state: &Qwen2State, prompt: &[u32]) -> usize {
         let rem = prompt.len().saturating_sub(state.next_pos);
-        if self.uses_batched_prefill() {
+        if self.batched_prefill {
             rem
         } else {
             rem.min(QWEN2_SEQ_PREFILL_CHUNK)
@@ -657,7 +649,7 @@ impl MeshStepBindings for Qwen2EngineBindings<'_> {
                         &all_embeds[start..end],
                     )
                     .map_err(|e| format!("qwen2 prefill batch embeds: {e:?}"))?;
-                } else if self.engine.uses_batched_prefill() {
+                } else if self.engine.batched_prefill {
                     let mut embeds = vec![0f32; tokens.len() * dim];
                     for (i, &tok) in tokens.iter().enumerate() {
                         let row =
