@@ -3344,6 +3344,11 @@ impl Qwen4Bundle {
                     .map_or(0, |t| t.buf.as_ptr() as usize),
                 rdna_compute::retained_keys::CaptureKind::Layers { .. } => 0,
             },
+            qsa_long: gpu.arch_caps.has_qwen4_qsa_splitk_q8_g8()
+                && crate::gpu_forward::qsa_splitk_q8_long(
+                    self.state.position,
+                    self.config.qsa_selected_capacity(),
+                ),
         };
         self.execution.as_ref()?.lab_verify_key_window(
             gpu,

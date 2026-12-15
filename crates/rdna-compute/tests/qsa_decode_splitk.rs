@@ -1525,6 +1525,9 @@ fn production_bound(
         QsaDecodeAttentionPolicy::SplitKFp8 { .. } => {
             return Err("F32 candidate unexpectedly selected fp8 split-K".into());
         }
+        QsaDecodeAttentionPolicy::SplitKQ8 { .. } => {
+            return Err("F32 candidate unexpectedly selected q8 split-K".into());
+        }
     };
     assert_eq!(
         terminal, expected_terminal,

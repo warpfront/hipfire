@@ -2092,6 +2092,11 @@ pub struct Gpu {
     /// owner restores this host scope binding after success or error; it never
     /// changes recorder/graph state.
     pub(crate) qwen4_verify_reference: Option<crate::prefill_invariant::Qwen4VerifyReference>,
+    /// The Qwen4 tile's attended KV length reaches
+    /// [`crate::prefill_invariant::QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED`]: the q8 split-K decode
+    /// attention is admitted. Bound per tile by the forward owner (and part of the retained AR
+    /// tape and verify key identity); `false` keeps the per-head kernel.
+    pub(crate) qwen4_qsa_splitk_q8_long: bool,
     /// SKU-emulation state (`HIPFIRE_EMU`): profile, host facts and the
     /// installed budget id. `None` when emulation is off (the default).
     pub(crate) emu: Option<crate::emu::EmuGpuState>,
@@ -3645,6 +3650,7 @@ impl Gpu {
             lane_row_exact_scope: false,
             prefill_lwmma_dense_hold: false,
             qwen4_verify_reference: None,
+            qwen4_qsa_splitk_q8_long: false,
             emu,
             qwen4_append_f16_moe_scope: false,
             qwen4_ep_a8_scope: false,

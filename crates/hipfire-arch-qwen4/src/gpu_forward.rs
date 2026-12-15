@@ -11850,6 +11850,15 @@ fn plant_wrong_half_tape() -> bool {
     false
 }
 
+/// Whether the tile starting at absolute `position` attends at least
+/// `QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED` KV entries on its first row (the QSA selected length:
+/// `position + 1` capped at the selected capacity). The whole tile, a verify window or a
+/// recorded body included, takes one attention program, so this is also a tape identity.
+pub(crate) fn qsa_splitk_q8_long(position: usize, selected_capacity: usize) -> bool {
+    position.saturating_add(1).min(selected_capacity)
+        >= rdna_compute::prefill_invariant::QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED
+}
+
 /// The ring only grows, so its row count identifies its allocation within a state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ArTapeCapture {
@@ -11857,6 +11866,8 @@ struct ArTapeCapture {
     ring_rows: usize,
     slot: usize,
     scratch_epoch: u64,
+    /// The attention program class the tape baked ([`qsa_splitk_q8_long`]).
+    qsa_long: bool,
 }
 
 impl ArTapeCapture {
@@ -18351,6 +18362,11 @@ impl Qwen4GpuForward {
         let prior_rows_scope = gpu.lane_rows_scope;
         gpu.lane_rows_scope |= wide_verify > 0;
         let prior_verify_reference = gpu.set_qwen4_verify_reference(verify_reference);
+        // Only an arch that admits the route has a second attention program; elsewhere the
+        // class stays `false`, so tapes and keys are never split by context length.
+        let qsa_long = gpu.arch_caps.has_qwen4_qsa_splitk_q8_g8()
+            && qsa_splitk_q8_long(bundle.state.position, bundle.config.qsa_selected_capacity());
+        let prior_qsa_long = gpu.set_qwen4_qsa_splitk_q8_long(qsa_long);
         #[cfg(feature = "lab")]
         let tapes_paused = self.lab_verify_tape_paused;
         #[cfg(not(feature = "lab"))]
@@ -18395,6 +18411,7 @@ impl Qwen4GpuForward {
                     // The layer-capture base is part of `capture` itself.
                     output_base: wide_hidden_capture
                         .map_or(0, |hidden| hidden.buf.as_ptr() as usize),
+                    qsa_long,
                 },
             );
         }
@@ -18413,6 +18430,7 @@ impl Qwen4GpuForward {
         gpu.set_wide_verify_rows(prior_wide_verify);
         gpu.lane_rows_scope = prior_rows_scope;
         gpu.set_qwen4_verify_reference(prior_verify_reference);
+        gpu.set_qwen4_qsa_splitk_q8_long(prior_qsa_long);
         result
     }
 
@@ -19763,6 +19781,7 @@ impl Qwen4GpuForward {
                         ring_rows: bundle.state.row_capture_rows(),
                         slot,
                         scratch_epoch: rdna_compute::scratch::scratch_growth_epoch(),
+                        qsa_long: gpu.qwen4_qsa_splitk_q8_long(),
                     },
                     Self::RETAINED_TAPES_PER_STATE * states - 1,
                 );
@@ -20394,6 +20413,7 @@ mod wide_verify_guard_tests {
             ring_rows: 4,
             slot: 123,
             scratch_epoch: 7,
+            qsa_long: false,
         };
         let sibling = ArTapeCapture {
             state_id: 2,
@@ -20417,6 +20437,32 @@ mod wide_verify_guard_tests {
             ..captured
         }));
         assert!(!captured.obsolete(captured));
+        // The attention program class is part of the identity: the same state, ring half and
+        // slot at the other class is a sibling tape (parked, not obsolete), never the same one.
+        let long = ArTapeCapture {
+            qsa_long: true,
+            ..captured
+        };
+        assert_ne!(captured, long);
+        assert!(!captured.obsolete(long));
+        assert!(!long.obsolete(captured));
+    }
+
+    #[test]
+    fn qsa_split_admission_is_by_first_row_attended_length() {
+        use super::qsa_splitk_q8_long;
+        let cap = 2051;
+        assert!(!qsa_splitk_q8_long(0, cap));
+        assert!(!qsa_splitk_q8_long(2046, cap), "attended 2047");
+        assert!(qsa_splitk_q8_long(2047, cap), "attended 2048");
+        assert!(
+            qsa_splitk_q8_long(100_000, cap),
+            "capped at the capacity, still admitted"
+        );
+        assert!(
+            !qsa_splitk_q8_long(100_000, 1024),
+            "capacity below the threshold"
+        );
     }
 
     #[test]

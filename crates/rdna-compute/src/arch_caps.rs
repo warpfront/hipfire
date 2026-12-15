@@ -495,6 +495,14 @@ impl ArchCaps {
     pub fn has_qwen4_parallel_qsa_gdn(&self) -> bool {
         self.has_gfx11_plus_simt || self.is_gfx942
     }
+    /// Qwen4 q8 K/V split-K QSA decode with eight query heads per KV head
+    /// (`qsa_decode_splitk_partial_q8_g8`, recordable): exact gfx1151 only (the
+    /// F32-FMA body also runs on gfx1100 and passes the hardware oracle there, but gfx1100 is
+    /// admitted only once an end-to-end win is measured), behind the typed key
+    /// `developer.qwen4_qsa_splitk_q8_g8`.
+    pub fn has_qwen4_qsa_splitk_q8_g8(&self) -> bool {
+        self.is_gfx1151 && self.flags.qwen4_qsa_splitk_q8_g8
+    }
     /// Qwen4 native-MTP GDN verify-row capture (the `row_states` capture
     /// recurrence `gated_delta_step_*_persistent256_capture_*` and the
     /// recurrence-only rollback `gated_delta_rollback_layers_*`): every

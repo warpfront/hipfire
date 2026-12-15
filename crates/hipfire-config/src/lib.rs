@@ -4499,6 +4499,7 @@ const TYPED_BOOL_DEVELOPER_KEYS: &[&str] = &[
     "developer.moe_shared_down_sigmoid_epi",
     "developer.qwen4_moe_wmma_chain",
     "developer.qwen4_dflash2_rank_head",
+    "developer.qwen4_qsa_splitk_q8_g8",
 ];
 
 pub fn is_typed_bool_developer_key(key: &str) -> bool {

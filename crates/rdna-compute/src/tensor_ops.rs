@@ -11207,7 +11207,24 @@ fn indexed_attention_attention_batch_launch(
                 return qsa_decode_splitkv_q8_launch_run(gpu, p, splits, first, run_rows);
             }
             Some(QsaDecodeAttentionPolicy::SplitKFp8 { splits }) => {
-                return qsa_decode_splitk_fp8_launch_run(gpu, p, splits, first, run_rows);
+                return qsa_decode_splitk_g8_launch_run(
+                    gpu,
+                    p,
+                    QsaSplitKG8::Fp8,
+                    splits,
+                    first,
+                    run_rows,
+                );
+            }
+            Some(QsaDecodeAttentionPolicy::SplitKQ8 { splits }) => {
+                return qsa_decode_splitk_g8_launch_run(
+                    gpu,
+                    p,
+                    QsaSplitKG8::Q8,
+                    splits,
+                    first,
+                    run_rows,
+                );
             }
             Some(QsaDecodeAttentionPolicy::PerHead) | None => {}
         }
@@ -11463,6 +11480,28 @@ fn qsa_decode_splitk_fp8_fits(
         && qsa_decode_splitk_fp8_lds_bytes(shape_selected, splits).is_some()
 }
 
+/// Module and partial kernel of the Q8 twin of the FP8 route (`QsaDecodeAttentionPolicy::SplitKQ8`):
+/// the same launch shape, workspace and combine kernel, with the Q8_0 K/V decode.
+const QSA_DECODE_SPLITK_Q8_G8_MODULE: &str = "qsa_decode_splitk_q8_g8";
+const QSA_DECODE_SPLITK_Q8_G8_PARTIAL: &str = "qsa_decode_splitk_partial_q8_g8";
+
+/// Whether the Q8 split-K route at `splits` fits the shape: q8 K/V, head_dim 256, exactly
+/// [`QSA_DECODE_SPLITK_FP8_GROUP`] query heads per KV head, and the slice LDS (the same
+/// 36 B per entry as the FP8 kernel) fits the bound `shape_selected`.
+fn qsa_decode_splitk_q8_g8_fits(
+    format: QsaKvFormat,
+    head_dim: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    shape_selected: usize,
+    splits: usize,
+) -> bool {
+    format == QsaKvFormat::Q8
+        && head_dim == 256
+        && n_kv_heads.checked_mul(QSA_DECODE_SPLITK_FP8_GROUP) == Some(n_heads)
+        && qsa_decode_splitk_fp8_lds_bytes(shape_selected, splits).is_some()
+}
+
 /// The split-K route is eager only: its host-computed grid, LDS and position
 /// scalars are baked into the launch, so no recorder or capture may be armed.
 fn qsa_decode_splitk_eager(gpu: &Gpu) -> bool {
@@ -11539,6 +11578,12 @@ pub enum QsaDecodeAttentionPolicy {
     /// (position-rebindable kernarg, LDS from the shape bound), so it has no
     /// launch-mode term.
     SplitKFp8 { splits: usize },
+    /// `qsa_decode_splitk_partial_q8_g8` + `qsa_decode_splitk_combine_lds_f32`: the
+    /// [`Self::SplitKFp8`] launch shape (32 splits, position-rebindable kernarg, LDS from the
+    /// shape bound, so the same arithmetic recorded, captured and eager) with the q8 K/V decode.
+    /// q8 K/V, head_dim 256, eight query heads per KV head, exact gfx1151
+    /// (`ArchCaps::has_qwen4_qsa_splitk_q8_g8`).
+    SplitKQ8 { splits: usize },
     /// The one-row per-head kernels (`indexed_attention_attention_*_batched`
     /// / `_serial`), grid z = rows. Never hg4, hg12 or WMMA.
     PerHead,
@@ -11562,7 +11607,7 @@ fn qsa_decode_attention_policy_for(
     shape_selected: usize,
     eager: bool,
 ) -> QsaDecodeAttentionPolicy {
-    qsa_decode_attention_policy_with(
+    qsa_decode_attention_policy_gated(
         &gpu.arch_caps,
         format,
         head_dim,
@@ -11571,11 +11616,13 @@ fn qsa_decode_attention_policy_for(
         max_selected,
         shape_selected,
         eager,
+        gpu.qwen4_qsa_splitk_q8_long(),
     )
 }
 
 /// [`qsa_decode_attention_policy_for`] over the flags and architecture alone
-/// (no device), so the policy is unit-testable without a GPU.
+/// (no device), so the policy is unit-testable without a GPU. The q8 split-K route is
+/// admitted (the tile's attended length is at or above the threshold).
 #[allow(clippy::too_many_arguments)]
 fn qsa_decode_attention_policy_with(
     arch_caps: &crate::arch_caps::ArchCaps,
@@ -11586,6 +11633,34 @@ fn qsa_decode_attention_policy_with(
     max_selected: usize,
     shape_selected: usize,
     eager: bool,
+) -> QsaDecodeAttentionPolicy {
+    qsa_decode_attention_policy_gated(
+        arch_caps,
+        format,
+        head_dim,
+        n_heads,
+        n_kv_heads,
+        max_selected,
+        shape_selected,
+        eager,
+        true,
+    )
+}
+
+/// The policy proper with the q8 split-K admission by attended length made explicit:
+/// `long_context` is [`Gpu::qwen4_qsa_splitk_q8_long`]. When false the q8 split-K route
+/// is not taken and the route is exactly the one of a build without it.
+#[allow(clippy::too_many_arguments)]
+fn qsa_decode_attention_policy_gated(
+    arch_caps: &crate::arch_caps::ArchCaps,
+    format: QsaKvFormat,
+    head_dim: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    max_selected: usize,
+    shape_selected: usize,
+    eager: bool,
+    long_context: bool,
 ) -> QsaDecodeAttentionPolicy {
     if arch_caps.is_gfx1201()
         && qsa_decode_splitk_fp8_fits(
@@ -11598,6 +11673,21 @@ fn qsa_decode_attention_policy_with(
         )
     {
         return QsaDecodeAttentionPolicy::SplitKFp8 {
+            splits: QSA_DECODE_SPLITK_FP8_SPLITS,
+        };
+    }
+    if long_context
+        && arch_caps.has_qwen4_qsa_splitk_q8_g8()
+        && qsa_decode_splitk_q8_g8_fits(
+            format,
+            head_dim,
+            n_heads,
+            n_kv_heads,
+            shape_selected,
+            QSA_DECODE_SPLITK_FP8_SPLITS,
+        )
+    {
+        return QsaDecodeAttentionPolicy::SplitKQ8 {
             splits: QSA_DECODE_SPLITK_FP8_SPLITS,
         };
     }
@@ -11985,27 +12075,88 @@ fn qsa_decode_splitk_launch_run(
     Ok(())
 }
 
-/// The FP8 split-K partial + combine launches of rows `first..first + run_rows`
-/// of `p` (see [`QsaDecodeAttentionPolicy::SplitKFp8`]). Unlike the F32 route
+/// K/V format of the recordable eight-heads-per-KV-head split-K route: picks the partial kernel
+/// (the merge, workspace and launch shape are shared).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QsaSplitKG8 {
+    /// [`QsaDecodeAttentionPolicy::SplitKFp8`].
+    Fp8,
+    /// [`QsaDecodeAttentionPolicy::SplitKQ8`].
+    Q8,
+}
+
+impl QsaSplitKG8 {
+    /// (module, source, partial kernel).
+    fn partial(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Fp8 => (
+                QSA_DECODE_SPLITK_MODULE,
+                crate::kernels::QSA_DECODE_SPLITK_SRC,
+                QSA_DECODE_SPLITK_FP8_PARTIAL,
+            ),
+            Self::Q8 => (
+                QSA_DECODE_SPLITK_Q8_G8_MODULE,
+                crate::kernels::QSA_DECODE_SPLITK_Q8_G8_SRC,
+                QSA_DECODE_SPLITK_Q8_G8_PARTIAL,
+            ),
+        }
+    }
+
+    fn fits(
+        self,
+        format: QsaKvFormat,
+        head_dim: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        shape_selected: usize,
+        splits: usize,
+    ) -> bool {
+        match self {
+            Self::Fp8 => qsa_decode_splitk_fp8_fits(
+                format,
+                head_dim,
+                n_heads,
+                n_kv_heads,
+                shape_selected,
+                splits,
+            ),
+            Self::Q8 => qsa_decode_splitk_q8_g8_fits(
+                format,
+                head_dim,
+                n_heads,
+                n_kv_heads,
+                shape_selected,
+                splits,
+            ),
+        }
+    }
+}
+
+/// The split-K partial + combine launches of rows `first..first + run_rows`
+/// of `p` (see [`QsaDecodeAttentionPolicy::SplitKFp8`] and
+/// [`QsaDecodeAttentionPolicy::SplitKQ8`], which differ in the partial kernel
+/// only). Unlike the F32 route
 /// it runs under a recorder or capture as well: the partial kernel derives its
 /// slice bounds from `position_start`, which is declared as a position-derived
 /// kernarg, the dynamic LDS comes from the position-independent
 /// `p.shape_selected`, and the (m, l, acc) workspace is the selector's score
 /// slot ([`Gpu::qsa_select_scores`], reserved at its final size at load, dead
 /// between the selector and the next layer's selector on the same stream).
-fn qsa_decode_splitk_fp8_launch_run(
+fn qsa_decode_splitk_g8_launch_run(
     gpu: &mut Gpu,
     p: &IndexedAttentionAttentionBatch<'_>,
+    route: QsaSplitKG8,
     splits: usize,
     first: usize,
     run_rows: usize,
 ) -> HipResult<()> {
     let wrong_shape = || HipError::new(0, &ComputeError::WrongShape.to_string());
+    let (partial_module, partial_src, partial_kernel) = route.partial();
     if splits == 0
         || splits > QSA_DECODE_SPLITK_MAX_SPLITS
         || run_rows == 0
         || run_rows > gpu.few_row_limit()
-        || !qsa_decode_splitk_fp8_fits(
+        || !route.fits(
             p.format,
             p.head_dim,
             p.n_heads,
@@ -12048,13 +12199,12 @@ fn qsa_decode_splitk_fp8_launch_run(
         .and_then(|value| value.checked_mul(p.head_dim + 2))
         .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
         .ok_or_else(|| HipError::new(0, "QSA fp8 split-K workspace size overflows"))?;
-    for kernel in [QSA_DECODE_SPLITK_FP8_PARTIAL, QSA_DECODE_SPLITK_FP8_COMBINE] {
-        gpu.ensure_kernel_public(
-            QSA_DECODE_SPLITK_MODULE,
-            crate::kernels::QSA_DECODE_SPLITK_SRC,
-            kernel,
-        )?;
-    }
+    gpu.ensure_kernel_public(partial_module, partial_src, partial_kernel)?;
+    gpu.ensure_kernel_public(
+        QSA_DECODE_SPLITK_MODULE,
+        crate::kernels::QSA_DECODE_SPLITK_SRC,
+        QSA_DECODE_SPLITK_FP8_COMBINE,
+    )?;
     let workspace = gpu.qsa_select_scores(workspace_bytes)?;
     let mut partial = KernargBlob::new();
     for ptr in [
@@ -12122,20 +12272,20 @@ fn qsa_decode_splitk_fp8_launch_run(
         )
     });
     if let Some((e, ws_len)) = &extents {
-        e.check_query(gpu, p, QSA_DECODE_SPLITK_FP8_PARTIAL);
-        e.check_kv(gpu, p, QSA_DECODE_SPLITK_FP8_PARTIAL);
-        e.check_selected(gpu, p, QSA_DECODE_SPLITK_FP8_PARTIAL);
+        e.check_query(gpu, p, partial_kernel);
+        e.check_kv(gpu, p, partial_kernel);
+        e.check_selected(gpu, p, partial_kernel);
         gpu.qsa_extent_check_ptr(
             "qsa_splitk_workspace",
             workspace,
             0,
             *ws_len,
             e.depth,
-            QSA_DECODE_SPLITK_FP8_PARTIAL,
+            partial_kernel,
         );
     }
     gpu.launch_blob_recorded(
-        QSA_DECODE_SPLITK_FP8_PARTIAL,
+        partial_kernel,
         [kv_head_grid, split_grid, row_grid],
         [QSA_ATTENTION_PARALLEL_THREADS, 1, 1],
         lds,
@@ -12152,7 +12302,7 @@ fn qsa_decode_splitk_fp8_launch_run(
             0,
             *ws_len,
             e.depth,
-            QSA_DECODE_SPLITK_FP8_PARTIAL,
+            partial_kernel,
         );
     }
     // Combine: grid `[n_heads, 1, rows]`, `channel = threadIdx.x < head_dim`
@@ -12322,7 +12472,20 @@ pub fn indexed_attention_attention_splitk_fp8_for_test(
     p: &IndexedAttentionAttentionBatch<'_>,
     splits: usize,
 ) -> HipResult<()> {
-    qsa_decode_splitk_fp8_launch_run(gpu, p, splits, 0, p.rows)
+    qsa_decode_splitk_g8_launch_run(gpu, p, QsaSplitKG8::Fp8, splits, 0, p.rows)
+}
+
+/// [`indexed_attention_attention_splitk_fp8_for_test`] for the q8 route
+/// ([`QsaDecodeAttentionPolicy::SplitKQ8`], `qsa_decode_splitk_partial_q8_g8`): q8 K/V,
+/// head_dim 256, eight query heads per KV head. Does not check the arch or the typed key.
+#[cfg(any(test, feature = "lab"))]
+#[doc(hidden)]
+pub fn indexed_attention_attention_splitk_q8_g8_for_test(
+    gpu: &mut Gpu,
+    p: &IndexedAttentionAttentionBatch<'_>,
+    splits: usize,
+) -> HipResult<()> {
+    qsa_decode_splitk_g8_launch_run(gpu, p, QsaSplitKG8::Q8, splits, 0, p.rows)
 }
 
 /// Splits, shape and geometry of the q8 split-KV decode route (the measured
@@ -13984,6 +14147,133 @@ mod tests {
             Some(2340)
         );
         assert_eq!(qsa_decode_splitk_fp8_lds_bytes(usize::MAX, 32), None);
+    }
+
+    /// Below the attended-length threshold (`long_context` false) the q8 split-K route is not
+    /// taken and the policy is the per-head kernel; at or above it the route is taken.
+    #[test]
+    fn qsa_decode_attention_policy_q8_split_k_needs_the_long_context_binding() {
+        let mut flags = crate::feature_flags::FeatureFlags::for_test("gfx1151");
+        flags.qwen4_qsa_splitk_q8_g8 = true;
+        let caps = crate::arch_caps::ArchCaps::new("gfx1151", std::sync::Arc::new(flags));
+        for eager in [true, false] {
+            let policy = |long| {
+                qsa_decode_attention_policy_gated(
+                    &caps,
+                    QsaKvFormat::Q8,
+                    256,
+                    16,
+                    2,
+                    2051,
+                    2051,
+                    eager,
+                    long,
+                )
+            };
+            assert_eq!(policy(false), QsaDecodeAttentionPolicy::PerHead);
+            assert_eq!(
+                policy(true),
+                QsaDecodeAttentionPolicy::SplitKQ8 {
+                    splits: QSA_DECODE_SPLITK_FP8_SPLITS
+                }
+            );
+        }
+    }
+
+    /// The q8 split-K route (`SplitKQ8`): q8 K/V, head_dim 256, eight query heads per KV head,
+    /// exact gfx1151, behind `developer.qwen4_qsa_splitk_q8_g8`; the same choice recorded,
+    /// captured and eager. Other geometries, formats, archs and the key off keep their routes.
+    #[test]
+    fn qsa_decode_attention_policy_q8_split_k_is_launch_mode_independent() {
+        let policy = |arch: &str,
+                      on: bool,
+                      format,
+                      heads: usize,
+                      kv_heads: usize,
+                      head_dim: usize,
+                      shape: usize,
+                      eager: bool| {
+            let mut flags = crate::feature_flags::FeatureFlags::for_test(arch);
+            flags.qwen4_qsa_splitk_q8_g8 = on;
+            let caps = crate::arch_caps::ArchCaps::new(arch, std::sync::Arc::new(flags));
+            qsa_decode_attention_policy_with(
+                &caps, format, head_dim, heads, kv_heads, 1, shape, eager,
+            )
+        };
+        let split = QsaDecodeAttentionPolicy::SplitKQ8 {
+            splits: QSA_DECODE_SPLITK_FP8_SPLITS,
+        };
+        let per_head = QsaDecodeAttentionPolicy::PerHead;
+        for eager in [true, false] {
+            for arch in ["gfx1151"] {
+                for shape in [1usize, 130, 2051, 8192] {
+                    assert_eq!(
+                        policy(arch, true, QsaKvFormat::Q8, 16, 2, 256, shape, eager),
+                        split,
+                        "{arch} shape {shape} eager {eager}"
+                    );
+                }
+                assert_eq!(
+                    policy(arch, false, QsaKvFormat::Q8, 16, 2, 256, 2051, eager),
+                    per_head,
+                    "{arch} key off"
+                );
+                for (format, heads, kv, head_dim) in [
+                    (QsaKvFormat::Q8, 16, 1, 256),
+                    (QsaKvFormat::Q8, 12, 2, 256),
+                    (QsaKvFormat::Q8, 16, 2, 128),
+                    (QsaKvFormat::Fp8, 16, 2, 256),
+                    (QsaKvFormat::F32, 16, 2, 256),
+                ] {
+                    assert_ne!(
+                        policy(arch, true, format, heads, kv, head_dim, 2051, eager),
+                        split,
+                        "{arch} {format:?} {heads}/{kv} hd{head_dim}"
+                    );
+                }
+            }
+            // The 24 / 2 production shape keeps its split-KV q8 route (eager only).
+            assert_eq!(
+                policy("gfx1151", true, QsaKvFormat::Q8, 24, 2, 256, 2051, eager),
+                if eager {
+                    QsaDecodeAttentionPolicy::SplitKvQ8 {
+                        splits: QSA_DECODE_SPLITK_SPLITS,
+                    }
+                } else {
+                    per_head
+                }
+            );
+            // Other architectures never take it.
+            for arch in ["gfx1100", "gfx1201", "gfx1200", "gfx1101", "gfx942"] {
+                assert_ne!(
+                    policy(arch, true, QsaKvFormat::Q8, 16, 2, 256, 2051, eager),
+                    split,
+                    "{arch}"
+                );
+            }
+        }
+        // The slice LDS bound is the FP8 kernel's: 36 B per entry of ceil(shape / 32) + 256 B.
+        let max_fit = (QSA_ATTENTION_DYNAMIC_LDS_LIMIT_BYTES
+            - QSA_DECODE_SPLITK_FP8_STATIC_LDS_BYTES)
+            / QSA_DECODE_SPLITK_FP8_LDS_BYTES_PER_ROW
+            * QSA_DECODE_SPLITK_FP8_SPLITS;
+        assert_eq!(
+            policy("gfx1151", true, QsaKvFormat::Q8, 16, 2, 256, max_fit, false),
+            split
+        );
+        assert_eq!(
+            policy(
+                "gfx1151",
+                true,
+                QsaKvFormat::Q8,
+                16,
+                2,
+                256,
+                max_fit + 1,
+                false
+            ),
+            per_head
+        );
     }
 
     /// Trunk shard (`HIPFIRE_QWEN4_EP_TRUNK_SHARD`): a rank runs 12 q heads over the SAME 2

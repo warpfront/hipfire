@@ -111,6 +111,16 @@ pub fn qwen4_append_wmma_route(
 /// lane->K map, FMA chain and reduction tree). Shared with `hipfire-config`,
 /// whose `auto` MTP cap derives from the same row-exact rows.
 pub const FEW_ROW_ROUTE_ROWS: usize = hipfire_config::QWEN4_FEW_ROW_ROUTE_ROWS;
+/// Attended KV length (the QSA selected length of the tile's first row, capped at the selected
+/// capacity) from which the gfx1151 q8 split-K decode attention is admitted; below it the
+/// per-head kernel runs, byte-identical to the build without the split. Measured on Strix
+/// Halo: per call per layer the split costs 37 us at position 127 against 45 us per-head and
+/// 25 us against 336 us at 2047, so it is never slower; but below 2K the end-to-end gain is
+/// small (AR @128 +1.9 %) and the one-word text flips it causes move MTP acceptance both ways
+/// (6-prompt MTP mean -0.2 %, code -9 %, json -13.5 %), while at 2K and above it wins clearly
+/// (AR @2048 +32.7 %, @4096 +33.5 %, MTP longctx4k +10.4 %). The data does not pin a sharper
+/// crossover (the split is not slower anywhere), so the round number 2048 is used.
+pub const QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED: usize = 2048;
 /// Physical verify capacity, independent of the proven per-architecture
 /// admission table. Projection twins use fixed eight-row tiles through this
 /// bound; this constant alone does not qualify a route.
@@ -477,6 +487,19 @@ impl Gpu {
     #[inline]
     pub fn qwen4_verify_reference(&self) -> Option<Qwen4VerifyReference> {
         self.qwen4_verify_reference
+    }
+
+    /// Bind whether this tile's attended length admits the q8 split-K decode attention
+    /// ([`QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED`]); returns the prior binding for restore.
+    #[inline]
+    pub fn set_qwen4_qsa_splitk_q8_long(&mut self, long: bool) -> bool {
+        std::mem::replace(&mut self.qwen4_qsa_splitk_q8_long, long)
+    }
+
+    /// The binding of [`Self::set_qwen4_qsa_splitk_q8_long`].
+    #[inline]
+    pub fn qwen4_qsa_splitk_q8_long(&self) -> bool {
+        self.qwen4_qsa_splitk_q8_long
     }
 
     /// Set the verify forward's row-exact rows (`0` = not in a verify

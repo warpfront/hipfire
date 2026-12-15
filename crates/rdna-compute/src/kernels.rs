@@ -8146,6 +8146,12 @@ pub const QSA_DECODE_SPLITK_SRC: &str = include_str!("../../../kernels/src/qsa_d
 /// bit-exact.
 pub const QSA_DECODE_SPLITKV_Q8_SRC: &str =
     include_str!("../../../kernels/src/qsa_decode_splitkv_q8.hip");
+/// Module `qsa_decode_splitk_q8_g8` (exact gfx1151; q8 K/V, eight query heads per KV
+/// head, head_dim 256, 1..=`few_row_limit` rows, recorded, captured or eager):
+/// `qsa_decode_splitk_partial_q8_g8`, merged by `qsa_decode_splitk_combine_lds_f32` of module
+/// `qsa_decode_splitk`. KLD-gated, not bit-exact.
+pub const QSA_DECODE_SPLITK_Q8_G8_SRC: &str =
+    include_str!("../../../kernels/src/qsa_decode_splitk_q8_g8.hip");
 /// The MQ6G256V2 draft-head re-score (`Gpu::topk8_rescore_k2560`).
 pub const TOPK8_RESCORE_MQ6G256V2_SRC: &str = concat!(
     "#define HIPFIRE_TOPK8_RESCORE 1\n",

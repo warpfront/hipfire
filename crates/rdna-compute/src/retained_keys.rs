@@ -194,13 +194,18 @@ pub struct RetainedStorageLayout {
     pub ring_rows: usize,
     pub output_generation: u64,
     pub output_base: usize,
+    /// The tape bakes the q8 split-K QSA decode attention (the tile's attended length reached
+    /// `QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED`) instead of the per-head kernel: a different
+    /// program, so a distinct key of the same state and ring half.
+    pub qsa_long: bool,
 }
 
-/// `(state_id, ring_rows)`: one state allocation and the ring its GDN slots name.
-type StateKey = (u64, usize);
+/// `(state_id, ring_rows, qsa_long)`: one state allocation, the ring its GDN slots name, and
+/// the attention program class.
+type StateKey = (u64, usize, bool);
 
 fn state_key(layout: &RetainedStorageLayout) -> StateKey {
-    (layout.state_id, layout.ring_rows)
+    (layout.state_id, layout.ring_rows, layout.qsa_long)
 }
 
 /// Every key shares the output buffer: a new one drops every key.
@@ -350,7 +355,7 @@ impl RetainedKeys {
             }
         }
         // A state whose ring was reallocated: its old keys name freed slots.
-        let (state_id, ring_rows) = state_key(&layout);
+        let (state_id, ring_rows, _) = state_key(&layout);
         self.keys
             .retain(|key| key.state.0 != state_id || key.state.1 == ring_rows);
     }
@@ -815,7 +820,7 @@ mod tests {
     }
 
     /// The state of every test key unless a test names another.
-    const S: StateKey = (1, 8);
+    const S: StateKey = (1, 8, false);
 
     fn key(prepared: bool, calibration_at: Option<usize>) -> RetainedKey {
         RetainedKey {
@@ -952,7 +957,7 @@ mod tests {
             let mut keys = RetainedKeys::new(vec![3], true, 1);
             keys.set_lane_count(lanes);
             for identity in 1..=capacity {
-                let state = (1 + (identity as u64 - 1) / 2, S.1);
+                let state = (1 + (identity as u64 - 1) / 2, S.1, S.2);
                 assert!(
                     keys.has_room(3, &CaptureKind::WideHidden, state),
                     "{identity}"
@@ -963,13 +968,37 @@ mod tests {
                     ..key(false, None)
                 });
             }
-            let extra = (lanes as u64 + 2, S.1);
+            let extra = (lanes as u64 + 2, S.1, S.2);
             assert!(
                 !keys.has_room(3, &CaptureKind::WideHidden, extra),
                 "{lanes}"
             );
             assert!(keys.has_room(4, &CaptureKind::WideHidden, extra));
         }
+    }
+
+    /// A tape bakes one QSA attention program: the same state, ring and half at the other
+    /// `qsa_long` class is a different key, never served by the first, and holds its own halves.
+    #[test]
+    fn the_qsa_program_class_is_part_of_the_key_identity() {
+        let long = (S.0, S.1, true);
+        let mut keys = RetainedKeys::new(vec![3], true, 1);
+        let wide = CaptureKind::WideHidden;
+        keys.keys.push(RetainedKey {
+            identity: 7,
+            ..key(true, None)
+        });
+        assert_eq!(keys.find(3, 7, &wide, S), Some(0));
+        assert_eq!(keys.find(3, 7, &wide, long), None);
+        assert!(keys.has_room(3, &wide, long));
+        assert_eq!(keys.lookup_window(3, 7, &wide, long, 0), KeyWindow::Record);
+        keys.keys.push(RetainedKey {
+            identity: 7,
+            state: long,
+            ..key(true, None)
+        });
+        assert_eq!(keys.find(3, 7, &wide, long), Some(1));
+        assert_eq!(keys.find(3, 7, &wide, S), Some(0));
     }
 
     /// A layer-capture buffer that moved (freed and reallocated) supersedes
@@ -1022,6 +1051,7 @@ mod tests {
             ring_rows: 8,
             output_generation: 1,
             output_base: 0x1000,
+            qsa_long: false,
         };
         let clear = |_: &[(u64, u64)], _: u64| None;
         keys.observe_parked_generations(before, layout, clear);
@@ -1103,6 +1133,7 @@ mod tests {
             ring_rows: 8,
             output_generation: 1,
             output_base: 0x1000,
+            qsa_long: false,
         };
         let other = RetainedStorageLayout {
             state_id: 2,
@@ -1155,6 +1186,7 @@ mod tests {
             ring_rows: 8,
             output_generation: 1,
             output_base: 0x1000,
+            qsa_long: false,
         };
         let capture = CaptureKind::WideHidden;
         keys.observe_parked_generations(0, layout, |_, _| None);
@@ -1168,7 +1200,7 @@ mod tests {
             |_, _| None,
         );
         assert_eq!(
-            keys.lookup_window(3, 1, &capture, (2, S.1), 0),
+            keys.lookup_window(3, 1, &capture, (2, S.1, S.2), 0),
             KeyWindow::Record
         );
         keys.observe_parked_generations(0, layout, |_, _| None);

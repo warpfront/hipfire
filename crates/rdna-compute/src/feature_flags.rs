@@ -80,6 +80,9 @@ impl QsaLongArm {
 /// dense stages.
 pub const QWEN4_PREFILL_LWMMA_WAVE_FLOOR_ROWS: usize = 49;
 
+/// Default of `developer.qwen4_qsa_splitk_q8_g8` (the arch gate stays `ArchCaps`).
+const QSA_SPLITK_Q8_G8_DEFAULT: bool = true;
+
 #[derive(Debug, Clone)]
 pub struct FeatureFlags {
     // ── Arch identity ──────────────────────────────────────────────
@@ -879,6 +882,14 @@ pub struct FeatureFlags {
     pub qwen4_qsa_extent_check: bool,
     /// Exactly `2` also synchronizes immediately after each checked launch.
     pub qwen4_qsa_extent_sync: bool,
+    /// Qwen4 split-K QSA decode for q8 K/V with eight query heads per KV head
+    /// (`developer.qwen4_qsa_splitk_q8_g8`, env `HIPFIRE_QWEN4_QSA_SPLITK_Q8_G8`): the
+    /// recordable `qsa_decode_splitk_partial_q8_g8` + `qsa_decode_splitk_combine_lds_f32` route on
+    /// exact gfx1151, which replaces the per-head kernel (one workgroup per query
+    /// head) once the tile's attended length reaches
+    /// `prefill_invariant::QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED`. KLD-gated, not bit-exact. The arch
+    /// gate is `ArchCaps::has_qwen4_qsa_splitk_q8_g8`.
+    pub qwen4_qsa_splitk_q8_g8: bool,
     /// Developer CPU-visible loaded-code snapshot; exactly `1`, default off.
     pub qwen4_qsa_code_check: bool,
     /// Lab arm of the Qwen4 35B long-prompt QSA route (`developer.qwen4_qsa_long_arm`:
@@ -1684,6 +1695,8 @@ impl FeatureFlags {
                 .unwrap_or(arch == "gfx1201"),
             qwen4_qsa_extent_check: matches!(qsa_extent_mode.as_deref(), Some("1" | "2")),
             qwen4_qsa_extent_sync: qsa_extent_mode.as_deref() == Some("2"),
+            qwen4_qsa_splitk_q8_g8: parse_bool("HIPFIRE_QWEN4_QSA_SPLITK_Q8_G8")
+                .unwrap_or(QSA_SPLITK_Q8_G8_DEFAULT),
             qwen4_qsa_code_check: value("HIPFIRE_QWEN4_QSA_CODE_CHECK").ok().as_deref()
                 == Some("1"),
             qwen4_qsa_long_arm: value("HIPFIRE_QWEN4_QSA_LONG_ARM")
@@ -2579,6 +2592,7 @@ impl FeatureFlags {
             gfx12_gate_up_tile_loop: false,
             qwen4_qsa_extent_check: false,
             qwen4_qsa_extent_sync: false,
+            qwen4_qsa_splitk_q8_g8: false,
             qwen4_qsa_code_check: false,
             qwen4_qsa_long_arm: None,
             fwht4_gqa_decode_gfx1100: false,

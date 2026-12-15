@@ -2217,6 +2217,14 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         );
     }
     if arch == "gfx1151" {
+        // Qwen4 QSA split-K decode for q8 K/V with eight query heads per KV head on exact gfx1151,
+        // recorded or eager (KLD-gated; tensor_ops.rs qsa_decode_splitk_g8_launch_run): the q8 partial
+        // kernel here, the merge in `qsa_decode_splitk` (already inventoried on gfx1151).
+        add!(
+            "qsa_decode_splitk_q8_g8",
+            kernels::QSA_DECODE_SPLITK_Q8_G8_SRC,
+            ["qsa_decode_splitk_partial_q8_g8"]
+        );
         add!(
             "gemma4_rmsnorm_f32",
             kernels::GEMMA4_RMSNORM_F32_SRC,

@@ -101,6 +101,7 @@ caps_accessors!(
     has_wmma_w32_gfx12,
     has_gfx11_plus_simt,
     has_qwen4_parallel_qsa_gdn,
+    has_qwen4_qsa_splitk_q8_g8,
     has_qwen4_gdn_row_capture,
     has_dot2_f32_f16,
     has_mmq,
