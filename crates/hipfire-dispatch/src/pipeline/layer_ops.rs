@@ -825,7 +825,7 @@ fn project_weights_inner(
         // validated on that card.
         let mut q8_i8_prepared: Option<PreparedA8> = None;
         if input.dtype == DType::F32
-            && (gpu.arch == "gfx1100" || gpu.arch == "gfx1151")
+            && (gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151())
             && q8_trunk_prefill_i8(gpu.qwen4_q8_prefill_i8, route, gpu.few_row_limit())
         {
             // The group is already marked done above, so the member to
