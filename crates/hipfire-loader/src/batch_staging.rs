@@ -107,7 +107,7 @@ pub fn stage_continuous_batch(
             // Engine-loop families that stage lanes through `ArchModel`
             // (Gemma 4, LLaMA, Qwen2, dots-ocr; Qwen4 keeps `stage_qwen4_lanes`
             // below).
-            if hipfire_runtime::config::get().engine_loop && !m.engine_lanes_declined {
+            if hipfire_runtime::config::engine_loop() && !m.engine_lanes_declined {
                 let max_seq = m.max_seq;
                 let arch_key = m.state.as_deref().map_or("unknown", |s| s.arch_key());
                 let mut speculator = m.speculator.take();
@@ -729,7 +729,7 @@ fn stage_qwen4_lanes(
             Some("native-MTP unsupported under topology.pp".to_string())
         }
         (None, "single")
-            if hipfire_runtime::config::get().engine_loop
+            if hipfire_runtime::config::engine_loop()
                 && !m.engine_lanes_declined
                 && !m.speculator.as_ref().is_some_and(|s| s.name() == "mtp") =>
         {
@@ -762,7 +762,7 @@ fn stage_qwen4_lanes(
     let external_rows = (req.spec
         && spec.is_none()
         && topology == "single"
-        && hipfire_runtime::config::get().engine_loop
+        && hipfire_runtime::config::engine_loop()
         && !m.engine_lanes_declined)
         .then(|| {
             m.speculator
@@ -910,7 +910,7 @@ fn stage_qwen4_lanes(
     // continues the singleton's seeded stream. Device lane draws (gfx1201)
     // are another rule: there sampled requests stay resident.
     if topology == "single"
-        && hipfire_runtime::config::get().engine_loop
+        && hipfire_runtime::config::engine_loop()
         && !m.engine_lanes_declined
         && spec_on_k.is_some()
         && req.sampled
