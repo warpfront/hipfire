@@ -114,6 +114,12 @@ const INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC: &str =
     include_str!("../../../kernels/src/indexed_attention_gathered_wmma.gfx1201.hip");
 const INDEXED_ATTENTION_SELECT_EXACT_SRC: &str =
     include_str!("../../../kernels/src/indexed_attention_select_exact.hip");
+/// `HIPFIRE_QWEN4_QSA_Q8_GATHER_GFX1201=0` keeps q8 QSA prefill attention on
+/// gfx1201 on `indexed_attention_attention_q8_batched_hg4` instead of the gfx12
+/// gathered F16 WMMA route over the dequantized rows (not bit-exact; KLD-gated).
+static QWEN4_QSA_Q8_GATHER_GFX1201: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    hipfire_config::developer_bool("HIPFIRE_QWEN4_QSA_Q8_GATHER_GFX1201", true)
+});
 /// Persistent per-QSA-layer F16 K/V for exact gfx1151 F32-state prefill.
 /// Opt-in (`HIPFIRE_QWEN4_QSA_F16_ARENA=1`); off keeps per-launch
 /// conversion. Resolved once at load; decode keeps the F32 state.
@@ -12835,6 +12841,19 @@ fn qsa_dense_wmma(
 /// sets of F16 probabilities (8 waves x 16 x 16) and of the per-wave max/sum.
 const QSA_GATHERED_STATIC_LDS_BYTES: usize = 16 * 256 * 2 + 2 * 8 * 256 * 2 + 2 * 2 * 8 * 16 * 4;
 
+/// One stderr line the first time this process runs a q8 QSA prefill chunk on the gfx1201
+/// gathered F16 WMMA route, so a run shows the route it took
+/// (`HIPFIRE_QWEN4_QSA_Q8_GATHER_GFX1201=0` keeps `indexed_attention_attention_q8_batched_hg4`).
+fn qsa_q8_gfx1201_gathered_receipt(rows: usize) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        eprintln!(
+            "[INFO] qwen4 QSA prefill: q8 state on the gfx1201 gathered F16 WMMA route \
+             (first chunk {rows} rows; HIPFIRE_QWEN4_QSA_Q8_GATHER_GFX1201=0 keeps hg4)"
+        )
+    });
+}
+
 /// Whether `gpu` runs QSA prefill attention in `format` on the gathered F16
 /// WMMA route: `HIPFIRE_QWEN4_QSA_WMMA_GATHER` / `attention.qwen4_qsa_wmma_gather`
 /// (`FeatureFlags::qwen4_qsa_wmma_gather`, on unless `0`; read first, so with it
@@ -12850,7 +12869,12 @@ pub fn qsa_gathered_wmma_enabled(gpu: &Gpu, format: QsaKvFormat) -> bool {
         && match format {
             QsaKvFormat::F32 => gpu.arch_caps.is_gfx1151(),
             QsaKvFormat::Fp8 => gpu.arch_caps.is_gfx1201(),
-            QsaKvFormat::Q8 => gpu.arch_caps.is_gfx1151(),
+            // gfx1201: the gfx12 attention over the Q8 rows dequantized to F16
+            // (`HIPFIRE_QWEN4_QSA_Q8_GATHER_GFX1201=0` keeps the hg4 kernel).
+            QsaKvFormat::Q8 => {
+                gpu.arch_caps.is_gfx1151()
+                    || (gpu.arch_caps.is_gfx1201() && *QWEN4_QSA_Q8_GATHER_GFX1201)
+            }
             QsaKvFormat::Fp8Fnuz => false,
         }
 }
@@ -13051,6 +13075,29 @@ fn qsa_gathered_wmma_launch_with(
             ),
             attend_gfx1151,
         ),
+        (QsaKvFormat::Q8, pm) if gpu.arch_caps.is_gfx1201() => {
+            qsa_q8_gfx1201_gathered_receipt(p.rows);
+            (
+                hip(
+                    GFX1201,
+                    INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC,
+                    "indexed_attention_kv_f16vb_q8_gfx1201",
+                ),
+                if pm {
+                    built(
+                        PM_GFX1201,
+                        crate::kernels::QSA_GATHER_PM_GFX1201,
+                        "indexed_attention_gathered_wmma_f16_pm_gfx1201",
+                    )
+                } else {
+                    hip(
+                        GFX1201,
+                        INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC,
+                        "indexed_attention_gathered_wmma_f16_gfx1201",
+                    )
+                },
+            )
+        }
         (QsaKvFormat::Q8, _) => (
             hip(
                 GFX1151,

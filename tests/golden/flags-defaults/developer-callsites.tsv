@@ -544,6 +544,7 @@ developer_callsite	*	HIPFIRE_QWEN4_NPU_TRUNK_TRACE#developer_var=ok.filter.map.t
 developer_callsite	*	HIPFIRE_QWEN4_PROJ_REGIONS#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_QSA_F16_ARENA#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_QSA_FILTER_FEW_ROWS32#developer_bool=false
+developer_callsite	*	HIPFIRE_QWEN4_QSA_Q8_GATHER_GFX1201#developer_bool=true
 developer_callsite	*	HIPFIRE_QWEN4_QSA_SCORE_ROWS32#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_QSA_SELECT_EXACT#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_REQUANT#developer_var=-
