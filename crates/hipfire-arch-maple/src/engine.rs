@@ -13,10 +13,9 @@
 //!
 //! A decoding request moves into a lane of its own (a KV of the resident's
 //! shape). An epoch of two or more shared lane rows runs one
-//! [`forward_lane_rows`](crate::forward::forward_lane_rows): each row
-//! attends its own lane, the routed experts of 3+ rows run batched, and one
-//! LM head projection reads the head (the largest weight of a token) once for
-//! all rows. Those rows can drift from the one-row decode; rows of the
+//! [`forward_lane_rows`](crate::forward::forward_lane_rows): each row runs
+//! the decode trunk on its own lane, and one LM head projection reads the
+//! head (the largest weight of a token) once for all rows. Rows of the
 //! `serve.batch_exact` class and lone rows run the one-row
 //! [`decode_step_device`] on their lane instead.
 

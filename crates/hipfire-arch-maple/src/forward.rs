@@ -101,25 +101,16 @@ pub fn decode_step_device(
     Ok(())
 }
 
-/// From this many lane rows, the routed experts of a lane step run as one
-/// batched (prefill) MoE over all rows; fewer rows run the one-row decode
-/// MoE each. Measured on gfx1151 (`maple-preview.mq2lloydu`, HIPF-1284):
-/// batched 10.47 / 12.36 / 14.16 ms per step of 2 / 3 / 4 rows, one-row
-/// 9.59 / 13.62 / 17.64 ms (singleton decode 5.54 ms).
-const LANE_BATCHED_MOE_ROWS: usize = 3;
-
-/// One decode row for each `(kv, position)` lane in one forward. Each row
-/// runs the decode attention of [`decode_step`] on its own lane KV; the
-/// routed experts run as one batched MoE over all rows from
-/// [`LANE_BATCHED_MOE_ROWS`] rows on (fewer rows: the one-row decode MoE);
-/// one LM head projection reads the head weight once for all rows. Leaves
-/// the `[rows, vocab]` logits in `logits`. Rows of a batched-MoE step can
-/// drift from the one-row decode (F16 router, batched expert GEMVs).
+/// One decode row for each `(kv, position)` lane in one forward: each row
+/// runs the decode trunk of [`decode_step`] on its own lane KV, then one LM
+/// head projection reads the head weight (the largest weight of a token)
+/// once for all rows. Leaves the `[rows, vocab]` logits in `logits`.
 /// `state.kv` is not touched.
 ///
-/// ponytail: the q/k/v/o projections and the norms run once per row: no
-/// few-row MQ2G256LloydU GEMV exists (the grouped prefill GEMM is slower at
-/// these row counts). Batch them once such a kernel lands.
+/// ponytail: the trunk runs once per row: no few-row MQ2G256LloydU GEMV
+/// exists, and the batched (prefill) MoE is slower than per-row decode MoE
+/// for 3 and 4 rows with distinct tokens (halo, HIPF-1284). Batch the trunk
+/// once HIPF-1297 lands.
 pub fn forward_lane_rows(
     cfg: &MapleConfig,
     weights: &MapleWeights,
@@ -137,19 +128,6 @@ pub fn forward_lane_rows(
             state.max_b
         ));
     }
-    if let Some(&(kv, at)) = lanes.iter().find(|&&(kv, at)| at >= kv.max_seq) {
-        return Err(format!(
-            "maple lane rows: position {at} exceeds the lane's max_seq {}",
-            kv.max_seq
-        ));
-    }
-    let batched_moe = b >= LANE_BATCHED_MOE_ROWS && forward_batch_supported(weights);
-    let hidden = cfg.hidden_size;
-    let (n_exp, k_top, mi) = (
-        cfg.num_experts,
-        cfg.num_experts_per_tok,
-        cfg.moe_intermediate_size,
-    );
     let pos_bytes: Vec<u8> = lanes
         .iter()
         .flat_map(|&(_, at)| (at as i32).to_ne_bytes())
@@ -157,104 +135,20 @@ pub fn forward_lane_rows(
     gpu.hip
         .memcpy_htod(&state.b_positions.buf, &pos_bytes)
         .map_err(|e| format!("maple: htod lane positions: {e:?}"))?;
+    let hidden = cfg.hidden_size;
     let h_rows: Vec<GpuTensor> = (0..b)
         .map(|r| view(&state.b_h, r * hidden, &[hidden]))
         .collect();
-    let pos_bufs: Vec<hip_bridge::DeviceBuffer> = (0..b)
-        .map(|r| state.b_positions.buf.byte_view(r * 4, 4))
-        .collect();
-    for (h, &token) in h_rows.iter().zip(tokens) {
-        embed_lookup(gpu, weights, hidden, token, h)?;
-    }
-    let row_bufs: Vec<Bufs<'_>> = lanes
-        .iter()
-        .enumerate()
-        .map(|(r, &(kv, at))| decode_bufs(state, kv, &pos_bufs[r], &h_rows[r], at))
-        .collect();
-    let rows = |t: &GpuTensor, width: usize| view(t, 0, &[b * width]);
-    let (q_dim, kv_dim) = (cfg.q_dim(), cfg.kv_dim());
-    let h = rows(&state.b_h, hidden);
-    let normed = rows(&state.b_normed, hidden);
-    let (fa_q, fa_k, fa_v) = (
-        rows(&state.b_q, q_dim),
-        rows(&state.b_k, kv_dim),
-        rows(&state.b_v, kv_dim),
-    );
-    let attn_out = rows(&state.b_attn_out, q_dim);
-    let positions = rows(&state.b_positions, 1);
-    let router_logits = rows(&state.b_router_logits, n_exp);
-    let router_scores = view(&state.b_router_probs, 0, &[b, n_exp]);
-    let (topk_indices, topk_weights) = (
-        rows(&state.b_topk_indices, k_top),
-        rows(&state.b_topk_weights, k_top),
-    );
-    let act = rows(&state.b_act, k_top * mi);
-    // The batched MoE's program buffers; its attention fields stay unread.
-    let moe_bufs = Bufs {
-        h: &h,
-        normed: &normed,
-        fa_q: &fa_q,
-        fa_k: &fa_k,
-        fa_v: &fa_v,
-        attn_out: &attn_out,
-        proj_out: &state.b_proj_out,
-        pos_buf: &state.pos_buf,
-        kv: &state.kv,
-        flash_partials: &state.flash_partials,
-        route: Route::Prefill {
-            rows: b,
-            positions: &positions,
-            last_pos: 0,
-            full_causal: false,
-            dense_slot_index: &state.b_slot_index,
-            dense_tile_ids: &state.b_tile_ids,
-            hidden_f16: &state.b_normed_f16,
-            attn_f16: &state.b_attn_out_f16,
-            moe: MoeRows {
-                router_logits: &router_logits,
-                router_scores: &router_scores,
-                topk_indices: &topk_indices,
-                topk_weights: &topk_weights,
-                x_f16: &state.b_normed_f16,
-                act: &act,
-                act_f16: &state.b_act_f16,
-                expert_token_counts: &state.b_expert_counts,
-                expert_offsets: &state.b_expert_offsets,
-                sorted_slot_index: &state.b_sorted_slot,
-                expert_tile_ids: &state.b_expert_tiles,
-                inverse_perm: &state.b_inverse_perm,
-                y_gate_up_grouped: &state.b_y_gate_up,
-                y_down_grouped: &state.b_y_down,
-                m_total: moe_grouped_m_total_bound(b * k_top, n_exp),
-            },
-        },
-    };
-    for (l, layer) in weights.layers.iter().enumerate() {
-        let refs = LayerRefs::new(layer);
-        for rb in &row_bufs {
-            let ctx = DispatchCtx::new(gpu);
-            let attn = refs
-                .attention_steps(cfg, rb, l)
-                .map_err(|e| format!("maple L{l}: lane attention: {e}"))?;
-            execute_steps(gpu, &ctx, &attn)
-                .map_err(|e| format!("maple L{l}: lane attention: {e:?}"))?;
-        }
-        let moe_rows: &[Bufs<'_>] = if batched_moe {
-            std::slice::from_ref(&moe_bufs)
-        } else {
-            &row_bufs
-        };
-        for mb in moe_rows {
-            let ctx = DispatchCtx::new(gpu);
-            let moe = refs
-                .moe_steps(cfg, &ctx, mb, l)
-                .map_err(|e| format!("maple L{l}: lane moe: {e}"))?;
-            execute_steps(gpu, &ctx, &moe).map_err(|e| format!("maple L{l}: lane moe: {e:?}"))?;
-        }
+    for (r, (&(kv, at), &token)) in lanes.iter().zip(tokens).enumerate() {
+        let pos_buf = state.b_positions.buf.byte_view(r * 4, 4);
+        decode_trunk(
+            cfg, weights, state, gpu, kv, &pos_buf, &h_rows[r], token, at,
+        )?;
     }
     let normed_rows: Vec<GpuTensor> = (0..b)
         .map(|r| view(&state.b_normed, r * hidden, &[hidden]))
         .collect();
+    let normed = view(&state.b_normed, 0, &[b * hidden]);
     let ctx = DispatchCtx::new(gpu);
     let head = rows_head_steps(cfg, weights, &h_rows, &normed_rows, &normed, logits);
     execute_steps(gpu, &ctx, &head).map_err(|e| format!("maple: lane head: {e:?}"))
