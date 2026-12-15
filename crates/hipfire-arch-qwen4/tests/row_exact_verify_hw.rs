@@ -287,6 +287,8 @@ struct Rig {
     wide: usize,
     layers: usize,
     forced_plan: bool,
+    /// Beta's grouped route (verify plan `Unqualified`): its AR twins prefill greedy.
+    grouped: bool,
     out: Option<PathBuf>,
     state_tag: &'static str,
     prefixes: Vec<Prefix>,
@@ -295,6 +297,12 @@ struct Rig {
 }
 
 fn rig(name: &str) -> Rig {
+    rig_with_plan(name, false)
+}
+
+/// `grouped`: the load runs beta's grouped route: verify plan `Unqualified`, intent never
+/// set, no row-exact recipe anywhere (the plan every unqualified load keeps).
+fn rig_with_plan(name: &str, grouped: bool) -> Rig {
     let model = std::env::var(MODEL_ENV)
         .unwrap_or_else(|_| panic!("{MODEL_ENV} must name the 35B-A3B artifact"));
     let backend = Backend::from_env();
@@ -319,17 +327,24 @@ fn rig(name: &str) -> Rig {
     // The qualification table starts empty: an unqualified cell is forced onto the plan
     // under test (the acceptance run is what qualifies it).
     let mut forced_plan = false;
-    if !bundle.moe35b_cell_qualified() {
+    if grouped {
         bundle
-            .lab_force_moe35b_verify_plan(Moe35bVerifyPlan::DecodeRows {
-                max_rows: MAX_ROWS as u8,
-            })
-            .expect("force the DecodeRows verify plan");
-        forced_plan = true;
-    }
-    match bundle.moe35b_verify_plan() {
-        Moe35bVerifyPlan::DecodeRows { max_rows } if usize::from(max_rows) >= MAX_ROWS => {}
-        other => panic!("the load's verify plan {other:?} does not cover {MAX_ROWS} rows"),
+            .lab_force_moe35b_verify_plan(Moe35bVerifyPlan::Unqualified)
+            .expect("force the Unqualified verify plan");
+        assert_eq!(bundle.moe35b_verify_plan(), Moe35bVerifyPlan::Unqualified);
+    } else {
+        if !bundle.moe35b_cell_qualified() {
+            bundle
+                .lab_force_moe35b_verify_plan(Moe35bVerifyPlan::DecodeRows {
+                    max_rows: MAX_ROWS as u8,
+                })
+                .expect("force the DecodeRows verify plan");
+            forced_plan = true;
+        }
+        match bundle.moe35b_verify_plan() {
+            Moe35bVerifyPlan::DecodeRows { max_rows } if usize::from(max_rows) >= MAX_ROWS => {}
+            other => panic!("the load's verify plan {other:?} does not cover {MAX_ROWS} rows"),
+        }
     }
     oracle::dev_arm_row_capture(&mut bundle, &mut gpu, MAX_ROWS).expect("arm the row capture");
 
@@ -361,6 +376,7 @@ fn rig(name: &str) -> Rig {
         wide,
         layers,
         forced_plan,
+        grouped,
         out: std::env::var(OUT_ENV).ok().map(PathBuf::from),
         state_tag,
         prefixes,
@@ -463,7 +479,7 @@ impl Rig {
     /// The AR chain over `tokens` from a fresh prefill of `prefix`: row `i` is the
     /// output of consuming `tokens[i]`.
     fn ar_over(&mut self, prefix: &[u32], tokens: &[u32]) -> ArChain {
-        self.prefill(prefix, sampled_request(1));
+        self.prefill(prefix, self.plain_request());
         let mut chain = ArChain::default();
         for &token in tokens {
             let (logits, hidden) = self.ar_step(token);
@@ -476,7 +492,8 @@ impl Rig {
 
     /// The greedy teacher-forced AR chain of `len` consumed tokens, `[seed, argmax, ...]`.
     fn ar_greedy(&mut self, prefix: &[u32], len: usize) -> ArChain {
-        let mut tokens = vec![self.prefill(prefix, sampled_request(1))];
+        let first = self.prefill(prefix, self.plain_request());
+        let mut tokens = vec![first];
         let mut chain = ArChain::default();
         for i in 0..len {
             let (logits, hidden) = self.ar_step(tokens[i]);
@@ -1076,7 +1093,7 @@ impl Rig {
     /// The sequential AR twin of a left state: fresh prefill, `consumed`, the pending token,
     /// its successor. Returns the same triple as [`Self::next_two`].
     fn twin_next_two(&mut self, prefix: &[u32], left: &Left) -> (Vec<u32>, Vec<u32>, u32) {
-        self.prefill(prefix, sampled_request(1));
+        self.prefill(prefix, self.plain_request());
         for &token in &left.consumed {
             self.ar_step(token);
         }
@@ -1324,6 +1341,196 @@ impl Rig {
             self.fail(format!(
                 "terminal repair {label}: next logits differ from sequential AR ({d1}/{d2} words)"
             ));
+        }
+    }
+}
+
+/// Beta's grouped route (plan `Unqualified`, intent `Ordinary`, greedy requests): the two shapes
+/// of the row-exact named cases, with a grouped oracle. The oracle holds the block shape and the
+/// MoE recipe fixed and changes only whether the verify capture is armed: an armed n-row grouped
+/// verify kept whole is what an unarmed n-row grouped replay (a terminal repair) must reproduce.
+#[test]
+#[ignore = "needs a HIP GPU and the 35B-A3B artifact, inside a fabric hold"]
+fn g2_grouped_named_cases() {
+    let mut rig = rig_with_plan("g2_grouped_named_cases", true);
+    rig.g2_grouped_unarmed_vs_armed();
+    rig.g2_grouped_terminal_repair();
+    rig.finish("g2-grouped-named");
+}
+
+impl Rig {
+    /// The request a sequential AR twin prefills with: sampled (the AR law under test) on the
+    /// row-exact plan, greedy on the grouped route (no sampled decision is admitted there).
+    fn plain_request(&self) -> SpecRequestConfig {
+        if self.grouped {
+            greedy_request()
+        } else {
+            sampled_request(1)
+        }
+    }
+
+    /// `max_abs=<largest logit difference> argmax_equal=<same top-1>` of two logits rows as bits.
+    fn logit_gap(a: &[u32], b: &[u32]) -> String {
+        let row = |bits: &[u32]| bits.iter().map(|w| f32::from_bits(*w)).collect::<Vec<f32>>();
+        let (fa, fb) = (row(a), row(b));
+        let max_abs = fa.iter().zip(&fb).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        format!("max_abs={max_abs:.4} argmax_equal={}", argmax(&fa) == argmax(&fb))
+    }
+
+    /// An armed n-row grouped verify of `block` kept whole at the live prefill: the rows' logits and
+    /// the two AR forwards after it, from `pending` (default: the last row's argmax).
+    fn grouped_armed_reference(
+        &mut self,
+        prefix: &[u32],
+        block: &[u32],
+        pending: Option<u32>,
+    ) -> (Vec<u32>, Vec<u32>, Vec<u32>, u32) {
+        self.prefill(prefix, greedy_request());
+        let position = self.position();
+        let obs = self.verify_window(block, Qwen4TargetIntent::Ordinary);
+        SpecTarget::commit_prefix(
+            &mut self.bundle,
+            &mut self.gpu,
+            block,
+            block.len() - 1,
+            position,
+            self.scratch.as_mut(),
+        )
+        .expect("commit whole window");
+        let last = &obs.logits[(block.len() - 1) * self.vocab..];
+        let pending = pending.unwrap_or_else(|| {
+            argmax(&last.iter().map(|b| f32::from_bits(*b)).collect::<Vec<_>>())
+        });
+        let (a1, a2, _) = self.next_two(pending);
+        (obs.logits, a1, a2, pending)
+    }
+
+    /// An unarmed multi-row grouped forward equals the armed one over the same block (rows and
+    /// the AR forwards after it).
+    fn g2_grouped_unarmed_vs_armed(&mut self) {
+        let prefix = self.prefixes[0].tokens.clone();
+        let chain = self.ar_greedy(&prefix, MAX_ROWS);
+        for rows in 2..=5usize {
+            let block = chain.tokens[..rows].to_vec();
+            let (armed_logits, armed1, armed2, pending) = self.grouped_armed_reference(&prefix, &block, None);
+            self.prefill(&prefix, greedy_request());
+            let _ = lab_route::take_routes();
+            let result = oracle::dev_unarmed_rows(&mut self.bundle, &mut self.gpu, &block);
+            let routes = lab_route::take_routes();
+            let (_, logits) = match result {
+                Ok(ok) => ok,
+                Err(why) => {
+                    self.fail(format!("grouped unarmed R={rows}: {why}"));
+                    continue;
+                }
+            };
+            let got = bits(&logits);
+            let per_row: Vec<usize> = (0..rows)
+                .map(|r| {
+                    word_diffs(
+                        &got[r * self.vocab..(r + 1) * self.vocab],
+                        &armed_logits[r * self.vocab..(r + 1) * self.vocab],
+                    )
+                    .len()
+                })
+                .collect();
+            let (u1, u2, _) = self.next_two(pending);
+            let d1 = word_diffs(&u1, &armed1).len();
+            let d2 = word_diffs(&u2, &armed2).len();
+            let decode = routes
+                .iter()
+                .filter(|(_, sealed, l)| *sealed == 1 && l.starts_with("decode"))
+                .count();
+            let row_gaps: Vec<String> = (1..rows)
+                .map(|r| {
+                    Self::logit_gap(
+                        &got[r * self.vocab..(r + 1) * self.vocab],
+                        &armed_logits[r * self.vocab..(r + 1) * self.vocab],
+                    )
+                })
+                .collect();
+            let next_gap = Self::logit_gap(&u1, &armed1);
+            // The scale of grouped-versus-AR drift the route already ships with.
+            let scale = Self::logit_gap(&armed_logits[self.vocab..2 * self.vocab], &chain.logits[1]);
+            self.emit(format!(
+                "GROUPED unarmed_vs_armed R={rows} rows_bad_words={per_row:?} next1_bad_words={d1} next2_bad_words={d2} decode_calls={decode} sealed_calls={} row_gaps(1..)={row_gaps:?} next1_gap[{next_gap}] (scale: armed_grouped_row1_vs_ar[{scale}])",
+                routes.len()
+            ));
+            if per_row.iter().sum::<usize>() != 0 || d1 != 0 || d2 != 0 {
+                self.fail(format!(
+                    "grouped unarmed R={rows}: differs from the armed grouped verify (rows {per_row:?}, next {d1}/{d2})"
+                ));
+            }
+            self.intent_is_clear("grouped unarmed");
+        }
+    }
+
+    /// A greedy full-keep R4 window, terminal repair of its first n rows; the AR forwards after it
+    /// equal those after an armed n-row grouped verify of the replayed block kept whole.
+    fn g2_grouped_terminal_repair(&mut self) {
+        let prefix = self.prefixes[0].tokens.clone();
+        let probe = Win { drafts: 3, accept: 3 };
+        for n_rows in 1..=4usize {
+            let seed0 = self.prefill(&prefix, greedy_request());
+            let position = self.position();
+            let window = match self.drafter_window(probe, position, seed0, &[seed0], NO_EOS) {
+                Ok(window) => window,
+                Err(why) => {
+                    self.fail(format!("grouped repair n={n_rows}: window failed: {why}"));
+                    continue;
+                }
+            };
+            if n_rows > window.len() {
+                self.fail(format!("grouped repair n={n_rows}: window committed {} tokens", window.len()));
+                continue;
+            }
+            let repaired = self.drafter.mtp_repair_terminal_prefix(
+                &mut self.gpu,
+                &mut self.bundle,
+                position,
+                seed0,
+                &window[..n_rows],
+            );
+            self.intent_is_clear("grouped terminal repair");
+            if !matches!(repaired, Ok(true)) {
+                self.fail(format!("grouped repair n={n_rows}: terminal repair returned {repaired:?}"));
+                continue;
+            }
+            let pending = window[n_rows - 1];
+            let (r1, r2, _) = self.next_two(pending);
+            let mut block = vec![seed0];
+            block.extend_from_slice(&window[..n_rows - 1]);
+            // The reference is an armed grouped verify of the replayed block (n = 1: the AR forward).
+            let (e1, e2) = if n_rows == 1 {
+                self.prefill(&prefix, greedy_request());
+                self.ar_step(seed0);
+                let (e1, e2, _) = self.next_two(pending);
+                (e1, e2)
+            } else {
+                let (_, e1, e2, _) = self.grouped_armed_reference(&prefix, &block, Some(pending));
+                (e1, e2)
+            };
+            // Informational: the sequential AR twin (grouped MoE rows are not AR rows).
+            let left = Left {
+                consumed: block.clone(),
+                pending,
+                committed: vec![window.clone()],
+            };
+            let (t1, t2, _) = self.twin_next_two(&prefix, &left);
+            let d1 = word_diffs(&r1, &e1).len();
+            let d2 = word_diffs(&r2, &e2).len();
+            let t1d = word_diffs(&r1, &t1).len();
+            let t2d = word_diffs(&r2, &t2).len();
+            let repair_gap = Self::logit_gap(&r1, &e1);
+            let twin_gap = Self::logit_gap(&r1, &t1);
+            self.emit(format!(
+                "GROUPED terminal_repair n={n_rows} window={window:?} vs_armed_grouped next1_bad_words={d1} next2_bad_words={d2} next1_gap[{repair_gap}] (info: repaired_vs_sequential_ar {t1d}/{t2d} words, next1_gap[{twin_gap}])"
+            ));
+            if d1 != 0 || d2 != 0 {
+                self.fail(format!(
+                    "grouped terminal repair n={n_rows}: next logits differ from the armed grouped verify kept whole ({d1}/{d2} words)"
+                ));
+            }
         }
     }
 }
