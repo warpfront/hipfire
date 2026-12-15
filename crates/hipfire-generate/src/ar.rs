@@ -4049,6 +4049,10 @@ pub fn generate(
         ) {
             return;
         }
+        // Legacy writes the resident KV without updating the engine's token record.
+        if let Some(state) = m.state.as_deref_mut() {
+            state.session_commit_live(&[]);
+        }
     }
 
     // Auto-reset on multi-turn rollover: physical grows up to max_seq; reset
