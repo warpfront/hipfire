@@ -2186,6 +2186,7 @@ impl Qwen4Bundle {
                 return Err(BundleError::Hip(error));
             }
         };
+        forward.qualify_moe35b_verify(&*gpu, &*self);
         self.selector_context_limit = Some(selector_context_limit);
         self.execution = Some(forward);
         self.spec_logits = Some(spec_logits);
@@ -3046,13 +3047,39 @@ impl Qwen4Bundle {
     }
 
     /// The 35B verify plan of this load ([`Moe35bVerifyPlan`]): fixed when the forward is
-    /// attached, `Unqualified` when no forward is attached.
+    /// attached, `Unqualified` when no forward is attached and on a load that is (or became)
+    /// expert- or pipeline-parallel.
     pub fn moe35b_verify_plan(&self) -> Moe35bVerifyPlan {
+        if self.ep.is_some() || self.pp.is_some() || self.pp_band.is_some() {
+            return Moe35bVerifyPlan::Unqualified;
+        }
         self.execution
             .as_ref()
             .map_or(Moe35bVerifyPlan::Unqualified, |forward| {
                 forward.moe35b_verify_plan()
             })
+    }
+
+    /// Whether this load's (architecture, GDN state format) cell passed the row-exact
+    /// promotion gates: the load's plan runs rows and the cell is in the qualification table
+    /// ([`crate::gpu_forward::moe35b_cell_qualified`], empty until a cell's gates pass).
+    pub fn moe35b_cell_qualified(&self) -> bool {
+        self.moe35b_verify_plan() != Moe35bVerifyPlan::Unqualified
+            && self
+                .execution
+                .as_ref()
+                .is_some_and(|forward| forward.moe35b_cell_qualified())
+    }
+
+    /// Lab: replace the verify plan after load, before the first verify key records.
+    /// `Unqualified` always; `DecodeRows` only up to what the load qualified, with every check of
+    /// the load-time qualification except the cell table.
+    #[cfg(feature = "lab")]
+    pub fn lab_force_moe35b_verify_plan(&mut self, plan: Moe35bVerifyPlan) -> Result<(), String> {
+        self.execution
+            .as_mut()
+            .ok_or("no forward resources")?
+            .lab_force_moe35b_verify_plan(plan)
     }
 
     /// The current target intent latch.
@@ -3373,10 +3400,19 @@ impl Qwen4Bundle {
             .first()
             .map(|layer| layer.recurrent.buf.as_ptr() as usize)?;
         let layer_capture = self.dflash_layer_capture(rows).ok()?;
+        let recipe = crate::gpu_forward::verify_recipe_decision(
+            self.moe35b_verify_plan(),
+            self.target_intent,
+            &crate::gpu_forward::VerifyWindowFacts {
+                prefill_scope: false,
+                rows,
+                route_rows: rows,
+                whole: true,
+            },
+        )
+        .unwrap_or(rdna_compute::retained_keys::VerifyRecipe::Grouped);
         let capture = crate::gpu_forward::verify_capture_kind(
-            layer_capture
-                .is_none()
-                .then_some(rdna_compute::retained_keys::VerifyRecipe::Grouped),
+            layer_capture.is_none().then_some(recipe),
             layer_capture.as_ref(),
         )?;
         let layout = hipfire_dispatch::retained_bodies::RetainedStorageLayout {

@@ -86,6 +86,10 @@ pub(crate) mod lab_draft_rounds;
 /// and the CPU-side contract analysis (`examples/trunk_shard_layer_oracle.rs`).
 #[cfg(feature = "lab")]
 pub mod lab_trunk_oracle;
+/// Log of the MoE route every sealed call of a forward selected (route proof of the row-exact
+/// verify gates).
+#[cfg(feature = "lab")]
+pub mod lab_route;
 /// Read-only lab observation of the production sampled MTP accepting window.
 #[cfg(feature = "lab")]
 pub mod lab_window;

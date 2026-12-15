@@ -3254,6 +3254,7 @@ fn with_tile_frames<T>(
             gates: &forward.scratch.hc_gates,
             ffn_partial: false,
             sp: None,
+            row_extra_steps: 0,
         })
         .collect();
     let frames: Vec<TileFrame<'_>> = (0..tiles.len())

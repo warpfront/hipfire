@@ -2057,6 +2057,26 @@ impl SealedMoeCall<'_> {
         self.contribution
     }
 
+    /// Lab only: the static kernel selection of this call as text (decode
+    /// resolution, or the grouped-prefill route with its verify flags), so a
+    /// test can name the route a sealed call actually took.
+    #[cfg(feature = "test-utils")]
+    pub fn lab_route_label(&self) -> String {
+        match &self.selection {
+            MoeKernelSelection::Decode(d) => format!("decode {d:?}"),
+            MoeKernelSelection::Prefill(p) => format!(
+                "prefill route={:?} path2={} coalesced_verify={} grouped_fp16={} path2_m_total={} expert_iu4_numerics={:?}",
+                p.route,
+                p.resolution.use_path2,
+                p.coalesced_verify,
+                p.force_mq4_grouped_fp16,
+                p.path2_m_total,
+                self.prefill_params()
+                    .and_then(|params| params.expert_iu4.map(|(spec, _)| spec.numerics))
+            ),
+        }
+    }
+
     pub fn shared_contribution(&self) -> MoeSharedContribution {
         self.shared
     }

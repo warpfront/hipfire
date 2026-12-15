@@ -869,6 +869,39 @@ mod tests {
         });
     }
 
+    /// The MoE recipe is part of the key: a prepared grouped key never replays a window of the
+    /// per-row recipe (and the reverse), it records its own key; the halves of one recipe never
+    /// crowd out the other; and a moved layer capture never supersedes across recipes.
+    #[test]
+    fn verify_recipe_is_part_of_the_key_identity() {
+        let grouped = CaptureKind::WideHidden {
+            recipe: VerifyRecipe::Grouped,
+        };
+        let rows = CaptureKind::WideHidden {
+            recipe: VerifyRecipe::DecodeRows,
+        };
+        let mut keys = RetainedKeys::new(vec![3], true, 1);
+        push(&mut keys, 3, 7, &grouped);
+        keys.keys[0].prepared = true;
+        assert_eq!(keys.find(3, 7, &rows, S), None, "grouped key admitted rows");
+        assert_eq!(keys.lookup_window(3, 7, &grouped, S, 0), KeyWindow::Replay);
+        assert_eq!(keys.lookup_window(3, 7, &rows, S, 0), KeyWindow::Record);
+        push(&mut keys, 3, 7, &rows);
+        keys.keys[1].prepared = true;
+        assert_eq!(keys.find(3, 7, &grouped, S), Some(0));
+        assert_eq!(keys.find(3, 7, &rows, S), Some(1));
+        assert_eq!(keys.lookup_window(3, 7, &rows, S, 0), KeyWindow::Replay);
+        assert_eq!(keys.drop_superseded(&rows), 0);
+        assert_eq!(keys.drop_superseded(&grouped), 0);
+        assert!(!grouped.superseded_by(&rows));
+        assert!(!rows.superseded_by(&grouped));
+        let mut room = RetainedKeys::new(vec![3], true, 1);
+        push(&mut room, 3, 1, &grouped);
+        push(&mut room, 3, 2, &grouped);
+        assert!(!room.has_room(3, &grouped, S));
+        assert!(room.has_room(3, &rows, S));
+    }
+
     /// An MTP key (wide hidden) never admits a DFlash2 layer-capture window of
     /// the same rows and GDN slot, and the reverse; every part of the layer
     /// capture (mixed read, layer list, buffer base) is identity.
