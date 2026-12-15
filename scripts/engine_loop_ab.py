@@ -187,29 +187,44 @@ class Daemon:
         return out
 
     close_wait_s = 120  # a daemon that has not exited this long after its unload is killed
+    # Returned by close() when the daemon exited 0 but did not unload clean. It is no possible exit
+    # status, so the callers that only compare the status with 0 reject it (HIPF-1129).
+    UNLOAD_FAILED_RC = 256
 
     def close(self):
         """Unload, close stdin, reap the child, close the log; returns the exit status. `unload_problem`
-        names an unload error or a missing `unloaded` acknowledgement (HIPF-1129). A daemon that
-        had to be killed has status -9."""
+        names an unload error (an `error` event with no request id), a non-object answer or a missing
+        `unloaded` acknowledgement. A daemon that had to be killed has status -9. A daemon that exits 0
+        after such a problem gives UNLOAD_FAILED_RC, so a caller that checks only the status fails too."""
         self.unload_problem = None
+        problem = lambda why: setattr(self, "unload_problem", self.unload_problem or why)
         try:
-            self.send({"type": "unload"})
-            while (e := self.recv()).get("type") != "unloaded":
-                if e.get("type") == "error":
-                    self.unload_problem = self.unload_problem or f"unload error {json.dumps(e)[:200]}"
-        except (BrokenPipeError, OSError, RuntimeError, queue.Empty) as err:
-            self.unload_problem = self.unload_problem or f"no unloaded acknowledgement ({err!r})"
-        try:
-            self.p.stdin.close()
-        except OSError:
-            pass
-        try:
-            self.p.wait(timeout=self.close_wait_s)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-            self.p.wait()
-        self.log.close()
+            try:
+                self.send({"type": "unload"})
+                while True:
+                    e = self.recv()
+                    if not isinstance(e, dict):
+                        problem(f"unload answer is not an object: {json.dumps(e)[:200]}")
+                    elif e.get("type") == "unloaded":
+                        break
+                    elif e.get("type") == "error" and e.get("id") is None:
+                        problem(f"unload error {json.dumps(e)[:200]}")
+            except (BrokenPipeError, OSError, RuntimeError, queue.Empty) as err:
+                problem(f"no unloaded acknowledgement ({err!r})")
+        finally:  # also after an unexpected error: the child must not outlive the call
+            try:
+                self.p.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.p.wait(timeout=self.close_wait_s)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+            self.log.close()
+        if self.unload_problem and self.p.returncode == 0:
+            print(f"engine_loop_ab: {self.log.name}: daemon shutdown not clean: {self.unload_problem}", file=sys.stderr)
+            return self.UNLOAD_FAILED_RC
         return self.p.returncode
 
 
@@ -2536,15 +2551,16 @@ def run_perf(args, route, out):
             try:
                 d.close()  # keep the request error; a daemon status after a failure is not the cause
             except OSError as cleanup:
-                if isinstance(err, RuntimeError):
-                    raise RuntimeError(f"{err} (cleanup also failed: {cleanup})") from err
+                if isinstance(err, (RuntimeError, queue.Empty)):
+                    what = str(err) or f"perf {arm}: no daemon output within --timeout ({args.timeout:g} s)"
+                    raise RuntimeError(f"{what} (cleanup also failed: {cleanup})") from err
             raise
         try:
             rc = d.close()
         except OSError as err:
             raise RuntimeError(f"perf {arm} daemon cleanup failed: {err}") from err
         if d.unload_problem:
-            raise RuntimeError(f"perf {arm} daemon shutdown not clean: {d.unload_problem} (rc={rc})")
+            raise RuntimeError(f"perf {arm} daemon shutdown not clean: {d.unload_problem} (rc={d.p.returncode})")
         if rc != 0:
             raise RuntimeError(f"perf {arm} daemon exited rc={rc} after unload")
     summary = {arm: {k: statistics.median(x[k] for x in rows[arm]) for k in PERF_RATES} for arm in ARMS}
@@ -2561,10 +2577,12 @@ def run_perf(args, route, out):
 
 # A fake daemon for perf_self_test. FAKE_* env vars pick one fault: FAKE_CACHED=arm:rep:n,
 # FAKE_ERROR=arm:id, FAKE_FINISH=arm:id:reason, FAKE_NORATE=arm:id, FAKE_NOCACHED=1, FAKE_CC=0,
-# FAKE_EXIT=arm:code (exit status after the unload), FAKE_UNLOAD=arm:err_ack|err_exit|eof (an unload
-# error then `unloaded`; an unload error then exit 0; exit 0 with no answer), FAKE_SIGNAL=arm (SIGTERM
-# after `unloaded`), FAKE_HANG=arm (no exit after `unloaded`), FAKE_PRE and FAKE_DEC (one engine rate
-# factor for every rep). By default the engine arm is faster than legacy by a different factor in each rep.
+# FAKE_EXIT=arm:code (exit status after the unload), FAKE_UNLOAD=arm:MODE (MODE: err_ack = an unload
+# error, then `unloaded`; err_exit = an unload error, then exit 0; eof = exit 0 with no answer; null = a
+# JSON null, then `unloaded`; null_silent = a JSON null, then silence; silent = no answer, exit 0 on stdin
+# EOF; deaf = no answer, ignores stdin EOF), FAKE_SIGNAL=arm (SIGTERM after `unloaded`), FAKE_HANG=arm (no
+# exit after `unloaded`), FAKE_PRE and FAKE_DEC (one engine rate factor for every rep). By default the
+# engine arm is faster than legacy by a different factor in each rep.
 # Reps 0 and 1 send explicit `prefill_tok_s` and `decode_tok_s` that differ from the rates that
 # `prefill_ms` and `decode_ms` give, and a `tok_s` that is neither. Rep 2 and the warm request send ms only.
 FAKE_PERF_DAEMON = '''#!PY
@@ -2588,8 +2606,16 @@ for line in sys.stdin:
         mode = mode[1] if mode[0] == arm else ""
         if mode in ("err_ack", "err_exit"):
             print(json.dumps({"type": "error", "message": "unload failed"}), flush=True)
+        if mode == "late_err":  # a late error of an earlier request is not an unload error
+            print(json.dumps({"type": "error", "id": "old", "message": "late"}), flush=True)
+        if mode in ("null", "null_silent"):
+            print("null", flush=True)
         if mode in ("err_exit", "eof"):
             stop()
+        if mode == "deaf":
+            time.sleep(60)
+        if mode in ("silent", "null_silent", "deaf"):
+            continue
         print(json.dumps({"type": "unloaded"}), flush=True)
         if os.environ.get("FAKE_SIGNAL") == arm:
             os.kill(os.getpid(), signal.SIGTERM)
@@ -2598,6 +2624,8 @@ for line in sys.stdin:
     elif m["type"] == "generate":
         rid = m["id"]
         log("reqs", arm, rid, m["prompt"], m["max_tokens"])
+        if os.environ.get("FAKE_MUTE", "").split(":")[:2] == [arm, rid]:
+            continue  # a request that never gets an answer
         rep = int(rid[4:]) if rid.startswith("perf") else None
         pms, dms, prate, drate = 100.0, 40.0, None, None
         if rep is not None:
@@ -2633,6 +2661,18 @@ stop(int(code[1]) if code[0] == arm else 0)
 
 
 def perf_self_test():
+    """The shutdown notes that `Daemon.close` prints go to a buffer, so that a good run prints nothing."""
+    import contextlib, io
+    wait = Daemon.close_wait_s
+    Daemon.close_wait_s = 1  # a fake daemon exits at once, or never
+    try:
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            _perf_self_test(err)
+    finally:
+        Daemon.close_wait_s = wait
+
+
+def _perf_self_test(err):
     """run_perf: one daemon per arm, legacy stopped before engine starts, the same ordered requests on
     both arms, a distinct prompt for each rep, the explicit and the ms-derived rates, paired deltas
     that the gate reads unrounded (+-2.004 % fails, exactly +-2 % passes despite float noise), and a
@@ -2651,7 +2691,7 @@ def perf_self_test():
         daemon.chmod(0o755)
         n = [0]
 
-        def run(reps=3, link=(), **fake):
+        def run(reps=3, link=(), timeout=30, **fake):
             """link: arms whose daemon log is /dev/full, so that closing it fails."""
             n[0] += 1
             for f in tmp.glob("fake.*"):
@@ -2660,7 +2700,7 @@ def perf_self_test():
             out.mkdir()
             for arm in link:
                 (out / f"t.perf.{arm}.jsonl").symlink_to("/dev/full")
-            args = types.SimpleNamespace(daemon=str(daemon), timeout=30, perf_reps=reps)
+            args = types.SimpleNamespace(daemon=str(daemon), timeout=timeout, perf_reps=reps)
             route = {"name": "t", "model": "m", "perf_decode_tokens": 77, "env": {"FAKE_OUT": str(tmp / "fake"), **fake}}
             return run_perf(args, route, out)
 
@@ -2737,16 +2777,51 @@ def perf_self_test():
         fails("perf engine daemon shutdown not clean: unload error", FAKE_UNLOAD="engine:err_exit")
         fails("perf legacy daemon shutdown not clean: no unloaded acknowledgement", FAKE_UNLOAD="legacy:eof")
         fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1", FAKE_UNLOAD="engine:eof")
+        # a malformed answer (JSON null) is a protocol error and never replaces the request error
+        fails("perf legacy daemon shutdown not clean: unload answer is not an object", FAKE_UNLOAD="legacy:null")
+        fails("perf legacy perf0 did not finish normally", FAKE_ERROR="legacy:perf0", FAKE_UNLOAD="legacy:null_silent", timeout=1)
+        # a live daemon that never answers the unload (queue.Empty): one that exits 0 on stdin EOF fails, and so does one
+        # that ignores EOF and is killed
+        fails("perf legacy daemon shutdown not clean: no unloaded acknowledgement (Empty())", "rc=0",
+              FAKE_UNLOAD="legacy:silent", timeout=1)
+        fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1", FAKE_UNLOAD="engine:silent", timeout=1)
+        # a request that times out says so, also when the log close fails too
+        fails("no daemon output within --timeout (1 s) (cleanup also failed", link=("legacy",), FAKE_MUTE="legacy:warm", timeout=1)
         # a daemon that does not exit after its unload is killed and reaped (status -9)
-        wait, Daemon.close_wait_s = Daemon.close_wait_s, 1
-        try:
-            fails("perf legacy daemon exited rc=-9 after unload", FAKE_HANG="legacy")
-        finally:
-            Daemon.close_wait_s = wait
+        fails("perf legacy daemon exited rc=-9 after unload", FAKE_HANG="legacy")
+        # a daemon that ignores the unload and the stdin EOF is killed and reaped
+        fails("perf legacy daemon shutdown not clean: no unloaded acknowledgement (Empty())", "rc=-9",
+              FAKE_UNLOAD="legacy:deaf", timeout=1)
         # a log that cannot be closed (disk full) fails the run, and never replaces the request error
         if Path("/dev/full").exists():
             fails("perf legacy daemon cleanup failed", link=("legacy",))
             fails("perf engine perf1 did not finish normally", "cleanup also failed", link=("engine",), FAKE_ERROR="engine:perf1")
+        # the callers that check only the status (A/B, batch, MTP prefill, two test scripts): a daemon that exits 0
+        # without a clean unload does not give 0, a late error of an earlier request does not count as an unload error
+        def direct(mode):
+            for f in tmp.glob("fake.*"):
+                f.unlink()
+            env = {**os.environ, "HIPFIRE_ENGINE_LOOP": "legacy", "FAKE_OUT": str(tmp / "fake"), "FAKE_UNLOAD": mode}
+            d = Daemon(str(daemon), env, str(tmp / "direct"), 1)
+            d.load("m", {})
+            return d, d.close()
+        d, rc = direct("legacy:silent")
+        assert rc == Daemon.UNLOAD_FAILED_RC != 0 and d.p.returncode == 0, (rc, d.p.returncode)
+        assert "no unloaded acknowledgement" in d.unload_problem and "daemon shutdown not clean" in err.getvalue()
+        d, rc = direct("legacy:err_ack")
+        assert rc == Daemon.UNLOAD_FAILED_RC and d.unload_problem.startswith("unload error"), (rc, d.unload_problem)
+        d, rc = direct("legacy:late_err")
+        assert rc == 0 and d.unload_problem is None, (rc, d.unload_problem)
+        d, rc = direct("")
+        assert rc == 0 and d.unload_problem is None, (rc, d.unload_problem)
+        # a daemon that never answers: the CLI exits 2 and names the timeout (queue.Empty has no message)
+        mute = tmp / "mute"
+        mute.write_text("#!/bin/sh\ncat > /dev/null\n")  # exits when its stdin closes
+        mute.chmod(0o755)
+        (tmp / "route.json").write_text(json.dumps({"name": "t", "model": "m"}))
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--daemon", str(mute), "--route", str(tmp / "route.json"),
+                            "--out", str(tmp / "cli"), "--perf", "--timeout", "1"], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 2 and "engine_loop_ab: no daemon output within --timeout" in r.stderr, (r.returncode, r.stderr[-300:])
 
 
 # ── Concurrency matrix (`--conc`, HIPF-472) ─────────────────────────────────
@@ -4142,5 +4217,6 @@ if __name__ == "__main__":
     try:
         main()
     except (RuntimeError, queue.Empty) as e:
-        print(f"engine_loop_ab: {e}", file=sys.stderr)
+        # queue.Empty has no message: name the timeout
+        print(f"engine_loop_ab: {str(e) or 'no daemon output within --timeout'}", file=sys.stderr)
         sys.exit(2)
