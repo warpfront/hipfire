@@ -279,11 +279,14 @@ A run passes when all of these hold:
     request, a cleanup failure (a daemon log that cannot be closed) is an
     error of its own. `--perf-reps` must be 1 or more.
   - `Daemon.close` does the same for every stage: an `error` event with no
-    request id, a malformed answer or a missing `unloaded` is an unload
-    problem. A daemon that exits 0 after such a problem gives `daemon_rc` 256
-    (no real exit status), so the A/B, batch and MTP prefill stages, which
-    compare the status with 0, fail on it too. A late `error` event that
-    carries the id of an earlier request is not an unload problem.
+    request id, a JSON answer that is not an object or a missing `unloaded` is
+    an unload problem. A line that is not JSON is skipped, as everywhere in the
+    harness. A daemon that exits 0 after such a problem gives `daemon_rc` 256
+    (no real exit status), so the A/B stage, the engine arm of the batch stage
+    and the MTP prefill pair, which compare the status with 0, fail on it too.
+    The legacy arm of the batch stage is a reference row and does not gate the
+    run. A late `error` event that carries the id of an earlier request is not
+    an unload problem.
   - A resident daemon cannot show a load-time effect or a first-request
     effect, and the arm order is fixed. The gate is not a fresh-process commit
     A/B. A number that you cite later still needs the matched fresh-process
