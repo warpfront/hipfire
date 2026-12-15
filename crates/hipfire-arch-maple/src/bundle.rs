@@ -22,6 +22,10 @@ pub struct MapleBundle {
     pub weights: MapleWeights,
     pub state: MapleState,
     pub eos_tok: u32,
+    /// State manifest of the engine loop (`MeshFamily::manifest`).
+    pub(crate) mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
+    /// Staged engine lanes (`serve.vmm_batch` on the engine loop).
+    pub(crate) lanes: Option<crate::engine::MapleLanes>,
 }
 
 impl ArchModel for MapleBundle {
@@ -50,13 +54,51 @@ impl ArchModel for MapleBundle {
         self.state.reset(gpu)
     }
 
+    /// `generate_maple`'s stop set: the declared end of turn, and
+    /// `<|endoftext|>`, which ends a chat turn too.
+    fn eos_ids(&self) -> Vec<u32> {
+        let mut ids = vec![self.eos_tok, hipfire_runtime::chatml::ENDOFTEXT];
+        ids.dedup();
+        ids
+    }
+
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        MapleBundle::engine_lanes_sampled(self)
+    }
+
+    fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        MapleBundle::engine_lanes_exact(self, row_budget)
+    }
+
+    fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        _drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        Some(MapleBundle::stage_engine_lanes(self, gpu, n, sampled))
+    }
+
+    fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
+        Some(self)
+    }
+
     fn free_gpu(self: Box<Self>, gpu: &mut Gpu) {
         let MapleBundle {
             config: _,
             weights,
             state,
             eos_tok: _,
+            mesh_state: _,
+            lanes,
         } = *self;
+        if let Some(lanes) = lanes {
+            lanes.free_gpu(gpu);
+        }
         state.free_gpu(gpu);
         weights.free_gpu(gpu);
     }
@@ -128,11 +170,14 @@ pub fn load_maple_from_hfq_with_head(
     let tokenizer = hipfire_runtime::tokenizer::Tokenizer::from_hfq_metadata(&hfq.metadata_json)
         .map_err(|e| format!("maple: tokenizer not found: {e}"))?;
     let eos_tok = resolve_eos(&tokenizer);
+    let mesh_state = crate::engine::maple_state_manifest(&state);
     Ok(MapleBundle {
         config,
         weights,
         state,
         eos_tok,
+        mesh_state,
+        lanes: None,
     })
 }
 

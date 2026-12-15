@@ -25,6 +25,7 @@
 pub mod chatml;
 pub mod gemma;
 pub mod inkling;
+pub mod maple;
 pub mod mesh;
 pub mod plain;
 pub mod run;
@@ -57,6 +58,7 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Qwen2Ar,
     crate::ar::GenerationRoute::Qwen2Spec,
     crate::ar::GenerationRoute::DotsOcr,
+    crate::ar::GenerationRoute::MapleAr,
 ];
 
 /// How a request left the route it asked for on the engine loop. Each step is

@@ -10280,42 +10280,18 @@ pub fn generate_maple(
     _repeat_penalty: f32,
     _repeat_window: usize,
 ) {
-    let tokenizer = match m.tokenizer.as_ref() {
-        Some(t) => t,
-        None => {
-            emit_active_attempt_error(
-                stdout,
-                Some(id),
-                "tokenizer not loaded",
-                "validation",
-                false,
-                false,
-            );
-            let _ = stdout.flush();
-            return;
-        }
-    };
-    let bundle = match m.state.as_mut().and_then(|s| {
-        (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_arch_maple::MapleBundle>()
-    }) {
-        Some(b) => b,
-        _ => {
-            emit_active_attempt_error(
-                stdout,
-                Some(id),
-                "maple state missing on arch_id=15 generate",
-                "validation",
-                false,
-                false,
-            );
-            let _ = stdout.flush();
-            return;
-        }
-    };
-    let cfg = &bundle.config;
-    let weights = &bundle.weights;
-    let state = &mut bundle.state;
-    let eos_tok = bundle.eos_tok;
+    if m.tokenizer.is_none() {
+        emit_active_attempt_error(
+            stdout,
+            Some(id),
+            "tokenizer not loaded",
+            "validation",
+            false,
+            false,
+        );
+        let _ = stdout.flush();
+        return;
+    }
 
     // Arch gating — fail closed, never panic. Maple's ternary MoE kernels are
     // WMMA-based (gfx11/gfx12). An unsupported arch must return a clear error
@@ -10364,141 +10340,81 @@ pub fn generate_maple(
         return;
     }
 
-    // Render the WHOLE conversation, not just the newest user turn: prior turns
-    // reach the model through the prompt and never through retained KV, which
-    // is what makes the cold reset below safe.
-    //
-    // The Jinja branch is the LIVE path for any `.hfq` repacked with the
-    // vendor's chat template embedded (see `pipeline_maple::build_metadata` —
-    // the sidecar `chat_template.jinja` is folded into `tokenizer_config`).
-    // Maple-Preview's HF `tokenizer_config.json` genuinely ships no template;
-    // the vendor bakes theirs into GGUF metadata instead. The `.hfq` built
-    // BEFORE that repack has no template, and for it the hand-rolled ChatML
-    // frame below is still the live path — hence it is kept, not deleted.
-    //
-    // The fallback must replay history itself: an earlier revision that framed
-    // only `prompt` made the model answer "I don't have memory of previous
-    // conversations" to a request whose `messages` array plainly contained the
-    // answer. The Jinja branch gets the same treatment via `render_messages`.
-    //
-    // `tools` is threaded into `render_messages` exactly as `generate_qwen*`
-    // does. Without it the template's `{%- if tools %}` block never fires, no
-    // `<tools>` schema list reaches the model, and the observed failure is not
-    // silence but a CONFIDENT HALLUCINATION: asked to write code, the model
-    // emitted a well-formed `<tool_call>` naming `str_replace_editor` — a tool
-    // the client never declared. It knows the FORMAT from pretraining; only the
-    // template can tell it the INVENTORY.
-    //
-    // `primed_think` records whether the rendered prompt left the model inside
-    // an already-open `<think>` span. False for the hand-rolled ChatML
-    // fallback, which stops at `<|im_start|>assistant\n`.
-    // Honour the HTTP-resolved reasoning contract (QwenJinja): `enable_thinking`
-    // comes from `thinking_enabled`, `assistant_prefix` from the contract's
-    // prefix mapping, and `max_think_tokens` is the explicit cap. Hardcoding
-    // `true` here would ignore a user's `reasoning_effort:"none"` or an
-    // explicit thinking cap.
-    let mut primed_think = false;
-    let prompt_ids = if let Some(template) = m.chat_template.as_ref() {
-        let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-            tokenizer,
-            template,
-            system: system_prompt,
-            user: prompt,
-            enable_thinking,
-            bos_token: None,
-            reasoning_strength: None,
-            reasoning_effort: None,
+    let (prompt_ids, primed_think) = match maple_prompt_ids(
+        m.tokenizer.as_ref().expect("checked above"),
+        m.chat_template.as_deref(),
+        prompt,
+        system_prompt,
+        messages_history,
+        tools,
+        enable_thinking,
+        assistant_prefix,
+    ) {
+        Ok(rendered) => rendered,
+        Err(e) => {
+            emit_active_attempt_error(stdout, Some(id), &e, "validation", false, false);
+            let _ = stdout.flush();
+            return;
+        }
+    };
+
+    // G12: the turn runs on the engine loop when the flag is set and the load
+    // admits it; a decline (nothing emitted) keeps the loop below. Both loops
+    // decode greedy: this route ignores the request's sampling fields.
+    if crate::engine::runs_on_engine(crate::ar::GenerationRoute::MapleAr) {
+        let protocol = crate::engine::maple::MapleWire {
+            started_in_think: primed_think,
+            max_think_tokens,
+            eos: m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids()),
         };
-        // `frame.render()` cannot carry tools (it renders `system`/`user`
-        // scalars, not a message array), so any tools request must go through
-        // `render_messages` — synthesizing the [system?, user] turn when the
-        // caller supplied no history. Mirrors the qwen EP/AR pattern.
-        let rendered = if tools.is_some() || messages_history.is_some() {
-            let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-            let messages_slice: &[hipfire_runtime::prompt_frame::Message] = match messages_history {
-                Some(h) if !h.is_empty() => h,
-                _ => {
-                    let mut v = Vec::new();
-                    if let Some(sys) = system_prompt {
-                        v.push(hipfire_runtime::prompt_frame::Message {
-                            role: hipfire_runtime::prompt_frame::Role::System,
-                            content: sys.to_string(),
-                            reasoning_content: None,
-                            name: None,
-                            rendered_name: None,
-                            tool_calls: Vec::new(),
-                            tool_call_id: None,
-                            tool_plan: String::new(),
-                        });
-                    }
-                    v.push(hipfire_runtime::prompt_frame::Message {
-                        role: hipfire_runtime::prompt_frame::Role::User,
-                        content: prompt.to_string(),
-                        reasoning_content: None,
-                        name: None,
-                        rendered_name: None,
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                        tool_plan: String::new(),
-                    });
-                    synthesized = v;
-                    &synthesized
-                }
-            };
-            frame.render_messages(messages_slice, tools, None)
-        } else {
-            frame.render()
+        let request = crate::engine::run::Request {
+            sampler: hipfire_runtime::sampler::SamplerConfig::greedy(),
+            max_tokens,
+            seed: 0,
+            opened: false,
+            context_fit: false,
+            generated_only_penalties: false,
+            spec: None,
         };
-        match rendered {
-            Ok(rendered) => {
-                // The vendor template's generation prompt ends
-                // `<|im_start|>assistant\n<think>\n`, so the model resumes
-                // INSIDE an already-open reasoning span and never emits a
-                // `<think>` of its own. Same `primed_think` probe the qwen
-                // paths use. See `started_in_think` at the gen_start below.
-                primed_think = rendered.trim_end().ends_with("<think>");
-                tokenizer.encode(&rendered)
-            }
-            Err(e) => {
-                eprintln!(
-                    "[daemon] maple jinja render failed ({e}) — falling back to ChatML frame"
-                );
-                primed_think = matches!(
-                    assistant_prefix,
-                    hipfire_runtime::prompt_frame::AssistantPrefix::OpenThink
-                );
-                tokenizer.encode(&maple_chatml_frame(
-                    system_prompt,
-                    prompt,
-                    messages_history,
-                    assistant_prefix,
-                ))
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            crate::ar::GenerationRoute::MapleAr,
+            &prompt_ids,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
             }
         }
-    } else {
-        primed_think = matches!(
-            assistant_prefix,
-            hipfire_runtime::prompt_frame::AssistantPrefix::OpenThink
-        );
-        tokenizer.encode(&maple_chatml_frame(
-            system_prompt,
-            prompt,
-            messages_history,
-            assistant_prefix,
-        ))
-    };
-    if prompt_ids.is_empty() {
-        emit_active_attempt_error(
-            stdout,
-            Some(id),
-            "empty prompt after tokenize",
-            "validation",
-            false,
-            false,
-        );
-        let _ = stdout.flush();
-        return;
     }
+
+    let tokenizer = m.tokenizer.as_ref().expect("checked above");
+    let bundle = match m.state.as_mut().and_then(|s| {
+        (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_arch_maple::MapleBundle>()
+    }) {
+        Some(b) => b,
+        _ => {
+            emit_active_attempt_error(
+                stdout,
+                Some(id),
+                "maple state missing on arch_id=15 generate",
+                "validation",
+                false,
+                false,
+            );
+            let _ = stdout.flush();
+            return;
+        }
+    };
+    let cfg = &bundle.config;
+    let weights = &bundle.weights;
+    let state = &mut bundle.state;
+    let eos_tok = bundle.eos_tok;
 
     // Cold reset EVERY turn. The rendered prompt above already carries the full
     // conversation, so retaining the previous turn's KV would not add context —
@@ -10667,8 +10583,15 @@ pub fn generate_maple(
     // overrides for.
     let mut streamed_tokens: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut bytes_emitted: usize = 0;
+    let mut aborted = false;
 
     loop {
+        // A client abort ends the turn at the next token, as on the engine
+        // route, instead of only at the terminal.
+        if check_abort(id) {
+            aborted = true;
+            break;
+        }
         if generated_count >= max_tokens {
             break;
         }
@@ -10680,6 +10603,15 @@ pub fn generate_maple(
         // verbatim, but the explicit `max_think_tokens` cap (when set) is
         // honoured by the router which injects a forced `</think>` when the
         // budget is exhausted.
+        // Token-id events (`HIPFIRE_EMIT_TOKEN_IDS`) at decode-relative
+        // positions, as the engine route stamps them.
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            generated_count,
+            t0.elapsed().as_millis() as u64,
+        );
         streamed_tokens.push(next_tok);
         let all_bytes = tokenizer.decode_bytes(&streamed_tokens);
         let pending = &all_bytes[bytes_emitted.min(all_bytes.len())..];
@@ -10741,6 +10673,12 @@ pub fn generate_maple(
                 return;
             }
         }
+    }
+
+    if aborted {
+        let ep = production_fail_closed_rollback(m, gpu, None, None);
+        emit_spec_cancel_after_rollback(stdout, id, generated_count, &ep);
+        return;
     }
 
     // Flush any bytes still held back by the UTF-8 carry. Reaching here with a
@@ -10833,6 +10771,140 @@ pub fn generate_maple(
             emit_aborted_terminal_after_abort(stdout, id, generated_count);
         }
     }
+}
+
+/// Maple's prompt ids for a turn and whether the rendered prompt left the
+/// model inside an open `<think>` span (`primed_think`).
+///
+/// Render the WHOLE conversation, not just the newest user turn: prior turns
+/// reach the model through the prompt and never through retained KV, which
+/// is what makes the cold reset of every turn safe.
+///
+/// The Jinja branch is the LIVE path for any `.hfq` repacked with the
+/// vendor's chat template embedded (see `pipeline_maple::build_metadata` —
+/// the sidecar `chat_template.jinja` is folded into `tokenizer_config`).
+/// Maple-Preview's HF `tokenizer_config.json` genuinely ships no template;
+/// the vendor bakes theirs into GGUF metadata instead. The `.hfq` built
+/// BEFORE that repack has no template, and for it the hand-rolled ChatML
+/// frame ([`maple_chatml_frame`]) is still the live path — hence it is kept.
+///
+/// The fallback must replay history itself: an earlier revision that framed
+/// only `prompt` made the model answer "I don't have memory of previous
+/// conversations" to a request whose `messages` array plainly contained the
+/// answer. The Jinja branch gets the same treatment via `render_messages`.
+///
+/// `tools` is threaded into `render_messages` exactly as `generate_qwen*`
+/// does. Without it the template's `{%- if tools %}` block never fires, no
+/// `<tools>` schema list reaches the model, and the observed failure is not
+/// silence but a CONFIDENT HALLUCINATION: asked to write code, the model
+/// emitted a well-formed `<tool_call>` naming `str_replace_editor` — a tool
+/// the client never declared. It knows the FORMAT from pretraining; only the
+/// template can tell it the INVENTORY.
+///
+/// `primed_think` is false for the hand-rolled ChatML fallback, which stops
+/// at `<|im_start|>assistant\n`. The HTTP-resolved reasoning contract
+/// (QwenJinja) is honoured: `enable_thinking` comes from `thinking_enabled`
+/// and `assistant_prefix` from the contract's prefix mapping. Hardcoding
+/// `true` here would ignore a user's `reasoning_effort:"none"`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maple_prompt_ids(
+    tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+    chat_template: Option<&str>,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    messages_history: Option<&[hipfire_runtime::prompt_frame::Message]>,
+    tools: Option<&[serde_json::Value]>,
+    enable_thinking: bool,
+    assistant_prefix: AssistantPrefix,
+) -> Result<(Vec<u32>, bool), String> {
+    let primed_think;
+    let prompt_ids = if let Some(template) = chat_template {
+        let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
+            tokenizer,
+            template,
+            system: system_prompt,
+            user: prompt,
+            enable_thinking,
+            bos_token: None,
+            reasoning_strength: None,
+            reasoning_effort: None,
+        };
+        // `frame.render()` cannot carry tools (it renders `system`/`user`
+        // scalars, not a message array), so any tools request must go through
+        // `render_messages` — synthesizing the [system?, user] turn when the
+        // caller supplied no history. Mirrors the qwen EP/AR pattern.
+        let rendered = if tools.is_some() || messages_history.is_some() {
+            let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
+            let messages_slice: &[hipfire_runtime::prompt_frame::Message] = match messages_history {
+                Some(h) if !h.is_empty() => h,
+                _ => {
+                    let mut v = Vec::new();
+                    if let Some(sys) = system_prompt {
+                        v.push(hipfire_runtime::prompt_frame::Message {
+                            role: hipfire_runtime::prompt_frame::Role::System,
+                            content: sys.to_string(),
+                            reasoning_content: None,
+                            name: None,
+                            rendered_name: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_plan: String::new(),
+                        });
+                    }
+                    v.push(hipfire_runtime::prompt_frame::Message {
+                        role: hipfire_runtime::prompt_frame::Role::User,
+                        content: prompt.to_string(),
+                        reasoning_content: None,
+                        name: None,
+                        rendered_name: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_plan: String::new(),
+                    });
+                    synthesized = v;
+                    &synthesized
+                }
+            };
+            frame.render_messages(messages_slice, tools, None)
+        } else {
+            frame.render()
+        };
+        match rendered {
+            Ok(rendered) => {
+                // The vendor template's generation prompt ends
+                // `<|im_start|>assistant\n<think>\n`, so the model resumes
+                // INSIDE an already-open reasoning span and never emits a
+                // `<think>` of its own. Same `primed_think` probe the qwen
+                // paths use.
+                primed_think = rendered.trim_end().ends_with("<think>");
+                tokenizer.encode(&rendered)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[daemon] maple jinja render failed ({e}) — falling back to ChatML frame"
+                );
+                primed_think = matches!(assistant_prefix, AssistantPrefix::OpenThink);
+                tokenizer.encode(&maple_chatml_frame(
+                    system_prompt,
+                    prompt,
+                    messages_history,
+                    assistant_prefix,
+                ))
+            }
+        }
+    } else {
+        primed_think = matches!(assistant_prefix, AssistantPrefix::OpenThink);
+        tokenizer.encode(&maple_chatml_frame(
+            system_prompt,
+            prompt,
+            messages_history,
+            assistant_prefix,
+        ))
+    };
+    if prompt_ids.is_empty() {
+        return Err("empty prompt after tokenize".into());
+    }
+    Ok((prompt_ids, primed_think))
 }
 
 /// Literal ChatML frame for Maple. This is the LIVE prompt path — the published

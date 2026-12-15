@@ -2990,7 +2990,10 @@ fn engine_lane_request_eligible(
     let qwen4 = route == GenerationRoute::Qwen4Ar;
     let multi_turn_no_jinja = matches!(
         route,
-        GenerationRoute::DotsOcr | GenerationRoute::LlamaAr | GenerationRoute::Qwen2Ar
+        GenerationRoute::DotsOcr
+            | GenerationRoute::LlamaAr
+            | GenerationRoute::Qwen2Ar
+            | GenerationRoute::MapleAr
     );
     if !lane_request_shape_ok(msg, m, multi_turn_no_jinja)
         || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
@@ -3011,7 +3014,7 @@ fn engine_lane_request_eligible(
 
 /// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for
 /// non-Qwen4 engine-lane families (`LlamaAr`, `Qwen2Ar`, `DotsOcr`, `Gemma4Ar`,
-/// `InklingAr`).
+/// `InklingAr`, `MapleAr`).
 fn engine_lane_policy_admits(
     route: GenerationRoute,
     msg: &serde_json::Value,
@@ -3021,8 +3024,9 @@ fn engine_lane_policy_admits(
     if route == GenerationRoute::LlamaAr {
         return temp <= 0.0 || sampled;
     }
+    // Maple decodes greedy on both loops, so a sampled request takes a lane too.
     !request_sets_min_tokens(msg)
-        && (temp <= 0.0 || sampled)
+        && (temp <= 0.0 || sampled || route == GenerationRoute::MapleAr)
         && hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop"))
             .is_ok_and(|stop| stop.is_empty())
 }

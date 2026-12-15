@@ -70,6 +70,7 @@ pub fn qwen2_step_graph(
         cfg.hidden_size,
         cfg.num_key_value_heads * cfg.head_dim,
         cfg.vocab_size,
+        hipfire_dispatch::pipeline::step_graph::OpKind::GatedMlp,
         head,
         top1,
     )

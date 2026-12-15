@@ -20,6 +20,7 @@
 use super::chatml::{ChatMl, ChatMlStream, Host, WireProtocol};
 use super::gemma::{Gemma4Stream, Gemma4Wire};
 use super::inkling::{InklingStream, InklingWire};
+use super::maple::{MapleStream, MapleWire};
 use super::plain::PlainStream;
 use super::sched::{Batch, Ended, Place, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
@@ -198,6 +199,11 @@ enum Wire {
         include_total_ms: bool,
         stream: PlainStream,
     },
+    /// Maple AR.
+    Maple {
+        spec: MapleWire,
+        stream: MapleStream,
+    },
 }
 
 impl Wire {
@@ -213,7 +219,7 @@ impl Wire {
             Wire::Gemma {
                 max_think_tokens, ..
             } => *max_think_tokens > 0,
-            Wire::Inkling { .. } | Wire::Plain { .. } => false,
+            Wire::Inkling { .. } | Wire::Plain { .. } | Wire::Maple { .. } => false,
         }
     }
 
@@ -275,6 +281,13 @@ impl Wire {
                 }
                 Ok(out)
             }
+            Wire::Maple { spec, stream } => {
+                let out = stream.emit(spec, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -286,7 +299,9 @@ impl Wire {
                 stream,
                 ..
             } => stream.window_cap(*started_in_think),
-            Wire::Gemma { .. } | Wire::Inkling { .. } | Wire::Plain { .. } => None,
+            Wire::Gemma { .. } | Wire::Inkling { .. } | Wire::Plain { .. } | Wire::Maple { .. } => {
+                None
+            }
         }
     }
 
@@ -301,6 +316,7 @@ impl Wire {
             Wire::Gemma { stream, .. } => stream.finish(out, id, length),
             Wire::Inkling { stream, .. } => stream.finish(out, id, length),
             Wire::Plain { stream, .. } => stream.finish(out, id, length),
+            Wire::Maple { stream, .. } => stream.finish(out, id, length),
         }
     }
 
@@ -334,6 +350,7 @@ impl Wire {
     fn stamp_done(&self, done: &mut serde_json::Value, metrics: &DoneMetrics) {
         match self {
             Wire::Inkling { spec, .. } => spec.stamp_done(done, metrics),
+            Wire::Maple { spec, .. } => spec.stamp_done(done, metrics),
             Wire::Gemma {
                 enable_thinking,
                 max_think_tokens,
@@ -597,6 +614,7 @@ impl Driver {
                 super::plain::render_dots_request(m, &req).map(|ids| (ids, false))
             }
             GenerationRoute::LlamaAr => super::plain::render_llama_request(m, &req),
+            GenerationRoute::MapleAr => super::maple::render_request(m, &req),
             _ => crate::fn_batch::render_request(m, &req),
         };
         let (prompt, started_in_think) = match rendered {
@@ -665,6 +683,12 @@ impl Driver {
                 max_think_tokens: spec.max_think_tokens,
                 stop: crate::dense::gemma4_stop_set(m),
             }
+        } else if route == GenerationRoute::MapleAr {
+            let spec = super::maple::lane_wire(m, &req, started_in_think);
+            Wire::Maple {
+                stream: MapleStream::new(&spec),
+                spec,
+            }
         } else if matches!(route, GenerationRoute::Qwen2Ar | GenerationRoute::DotsOcr) {
             let eos = m
                 .state
@@ -730,16 +754,21 @@ impl Driver {
             }
         };
         let s = &req.sampling;
-        let sampler = SamplerConfig {
-            temperature: s.temp,
-            top_p: s.top_p,
-            repeat_penalty: s.repeat_penalty,
-            repeat_window: s.repeat_window,
-            presence_penalty: s.presence_penalty,
-            frequency_penalty: s.frequency_penalty,
-            blocked_tokens: Vec::new(),
-            top_k: s.top_k,
-            min_p: s.min_p,
+        let sampler = if route == GenerationRoute::MapleAr {
+            // `generate_maple` ignores the sampling fields: greedy.
+            SamplerConfig::greedy()
+        } else {
+            SamplerConfig {
+                temperature: s.temp,
+                top_p: s.top_p,
+                repeat_penalty: s.repeat_penalty,
+                repeat_window: s.repeat_window,
+                presence_penalty: s.presence_penalty,
+                frequency_penalty: s.frequency_penalty,
+                blocked_tokens: Vec::new(),
+                top_k: s.top_k,
+                min_p: s.min_p,
+            }
         };
         let seed = request_seed_for(&key, req.client_seed);
         let client_seeded = req.client_seed.is_some();

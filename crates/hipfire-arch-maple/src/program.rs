@@ -531,6 +531,47 @@ pub(crate) fn head_steps<'a>(
     ]
 }
 
+/// The final norm of each row of `x_rows` into the same row of `normed`
+/// (`normed_rows` are its row views), then the untied LM head over all rows
+/// in one projection into `logits` (`[rows, vocab]`). Each norm is the
+/// one-row norm of [`head_steps`], and `TrunkRowExact` reads a BF16 head once
+/// for the rows, each row bitwise its one-row GEMV.
+pub(crate) fn rows_head_steps<'a>(
+    cfg: &MapleConfig,
+    weights: &'a MapleWeights,
+    x_rows: &'a [GpuTensor],
+    normed_rows: &'a [GpuTensor],
+    normed: &'a GpuTensor,
+    logits: &'a GpuTensor,
+) -> Vec<Step<'a>> {
+    let mut steps: Vec<Step<'a>> = x_rows
+        .iter()
+        .zip(normed_rows)
+        .map(|(x, out)| Step::RmsnormAutomatic {
+            x,
+            norm_weight: &weights.final_norm,
+            x_plain: out,
+            out,
+            awq_scale: None,
+            k: cfg.hidden_size,
+            eps: cfg.rms_norm_eps,
+            rotation: RotationPlan::None,
+            rows: 1,
+        })
+        .collect();
+    steps.push(Step::Project(ProjectOp {
+        weight: lm_head_ref(weights),
+        input: normed,
+        output: logits,
+        rows: x_rows.len(),
+        rotation: None,
+        ladder: ProjectLadder::TrunkRowExact,
+        residual: None,
+        grouped: None,
+    }));
+    steps
+}
+
 /// The LM head's GEMV form.
 pub(crate) fn lm_head_ref(weights: &MapleWeights) -> WeightRef<'_> {
     plain_ref(&weights.lm_head)
