@@ -21,7 +21,7 @@ use object::{
 };
 
 use crate::qt53;
-use crate::{encode, table, Error, Result, Stage};
+use crate::{effects, encode, lift, table, Error, Result, Selector, Stage};
 
 /// Archive member written by [`qt53_archive`].
 const MEMBER: &str = "qt53.o";
@@ -68,12 +68,6 @@ fn layout_constants(recipe: &qt53::Recipe) -> Result<Rodata> {
         offsets,
         align,
     })
-}
-
-/// The constant section bytes `object(recipe)` emits: the constants in recipe
-/// order, each zero-padded to its own alignment.
-pub(crate) fn constant_bytes(recipe: &qt53::Recipe) -> Result<Vec<u8>> {
-    Ok(layout_constants(recipe)?.bytes)
 }
 
 /// Writes the ELF64 `ET_REL` object for `recipe`. Unchecked: the result is only
@@ -170,6 +164,103 @@ pub fn object(recipe: &qt53::Recipe) -> Result<Vec<u8>> {
 
     obj.write()
         .map_err(|e| elf_err(format!("object write failed: {e}")))
+}
+
+/// Emits the `k640` leaf and proves it: the object is re-lifted with
+/// `lift::checked`, its instructions and constants must equal the recipe
+/// exactly, and the lifted stream must satisfy the leaf ABI.
+pub fn qt53_object() -> Result<Vec<u8>> {
+    let recipe = qt53::k640()?;
+    let file = object(&recipe)?;
+    let lifted = lift::checked(&file, Selector::Symbol(qt53::SYMBOL))?;
+
+    let [func] = lifted.functions() else {
+        return Err(elf_err(format!(
+            "re-lift found {} functions, expected 1",
+            lifted.functions().len()
+        )));
+    };
+    if func.symbol() != recipe.symbol() || func.start() != 0 {
+        return Err(elf_err(format!(
+            "re-lift function {:?} at {:#x}, expected {:?} at 0",
+            func.symbol(),
+            func.start(),
+            recipe.symbol()
+        )));
+    }
+    let section = func.section();
+    if func.insts().len() != recipe.insts().len() {
+        return Err(Error::new(
+            Stage::Encode,
+            section,
+            0,
+            format!(
+                "re-lift has {} instructions, recipe has {}",
+                func.insts().len(),
+                recipe.insts().len()
+            ),
+        ));
+    }
+    for (i, (got, want)) in func.insts().iter().zip(recipe.insts()).enumerate() {
+        if got.inst() != want {
+            return Err(Error::new(
+                Stage::Encode,
+                section,
+                got.pc(),
+                format!(
+                    "instruction {i} differs after re-lift: got {:?}, recipe {:?}",
+                    got.inst(),
+                    want
+                ),
+            ));
+        }
+    }
+
+    let want = layout_constants(&recipe)?;
+    if recipe.fixups().is_empty() || recipe.constants().is_empty() {
+        if !lifted.data().is_empty() {
+            return Err(elf_err(
+                "re-lift found constants the recipe does not reference",
+            ));
+        }
+    } else {
+        let [data] = lifted.data() else {
+            return Err(elf_err(format!(
+                "re-lift found {} constant sections, expected 1",
+                lifted.data().len()
+            )));
+        };
+        if data.name() != RODATA || data.align() != want.align {
+            return Err(elf_err(format!(
+                "constant section {:?} align {}, expected {RODATA:?} align {}",
+                data.name(),
+                data.align(),
+                want.align
+            )));
+        }
+        if data.bytes() != want.bytes.as_slice() {
+            let at = data
+                .bytes()
+                .iter()
+                .zip(&want.bytes)
+                .position(|(a, b)| a != b)
+                .unwrap_or_else(|| data.bytes().len().min(want.bytes.len()));
+            return Err(Error::new(
+                Stage::Elf,
+                data.section(),
+                at as u64,
+                format!("constant bytes differ from the recipe at offset {at}"),
+            ));
+        }
+    }
+
+    effects::verify_leaf(&lifted, effects::Abi::qt53_k640())?;
+    Ok(file)
+}
+
+/// The checked object wrapped in the R8 GNU `ar` archive.
+pub fn qt53_archive() -> Result<Vec<u8>> {
+    gnu_ar(&qt53_object()?, qt53::SYMBOL, MEMBER)
 }
 
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
@@ -328,7 +419,7 @@ mod tests {
         let mut want = r.constants()[0].bytes().to_vec();
         want.extend_from_slice(r.constants()[1].bytes());
         assert_eq!(sec.data().expect("data"), &want[..]);
-        assert_eq!(constant_bytes(&r).expect("layout"), want);
+        assert_eq!(layout_constants(&r).expect("layout").bytes, want);
     }
 
     #[test]
@@ -592,5 +683,59 @@ mod tests {
         assert_eq!(members[0].file_range().0, (member_off + 60) as u64);
         let via_index = file.member(syms[0].offset()).expect("member by index");
         assert_eq!(via_index.data(&*ar).expect("data"), &obj[..]);
+    }
+
+    // ---- checked path ------------------------------------------------------
+
+    #[test]
+    fn qt53_object_is_checked_and_deterministic() {
+        let a = qt53_object().expect("object");
+        let b = qt53_object().expect("object");
+        assert_eq!(a, b);
+        assert_eq!(a, object(&recipe()).expect("object"));
+    }
+
+    #[test]
+    fn qt53_archive_is_deterministic_and_wraps_the_object() {
+        let a = qt53_archive().expect("archive");
+        assert_eq!(a, qt53_archive().expect("archive"));
+        let obj = qt53_object().expect("object");
+        assert_eq!(a, gnu_ar(&obj, qt53::SYMBOL, MEMBER).expect("ar"));
+        let file = ArchiveFile::parse(&*a).expect("archive");
+        let members: Vec<_> = file.members().map(|m| m.expect("member")).collect();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].data(&*a).expect("data"), &obj[..]);
+    }
+
+    #[test]
+    fn mutated_recipe_fails_the_checked_path_only() {
+        use crate::{Base, Mem, Operand};
+        use qt53::Recipe;
+        let base = recipe();
+        let mut insts = base.insts().to_vec();
+        let at = insts
+            .iter()
+            .position(|i| i.id() == crate::FormId::Vfmadd231psZZm)
+            .expect("fma");
+        let mut args = *insts[at].args();
+        args[2] = Some(Operand::Mem(
+            Mem::new(Base::Gpr(6), None, 1, 2560, 64).expect("mem"),
+        ));
+        insts[at] = table::canonical(crate::FormId::Vfmadd231psZZm, args).expect("canonical");
+        let bad = Recipe::new(
+            qt53::SYMBOL,
+            insts,
+            base.constants().to_vec(),
+            base.fixups().to_vec(),
+        )
+        .expect("recipe");
+
+        // The unchecked writer still emits it...
+        let bytes = object(&bad).expect("object");
+        assert_ne!(bytes, object(&base).expect("object"));
+        // ...but the ABI proof rejects the out-of-bounds load.
+        let lifted = lift::checked(&bytes, Selector::Symbol(qt53::SYMBOL)).expect("lift");
+        let e = effects::verify_leaf(&lifted, effects::Abi::qt53_k640()).unwrap_err();
+        assert_eq!(e.stage, Stage::Abi, "{e}");
     }
 }
