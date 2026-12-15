@@ -257,6 +257,22 @@ pub fn dev_position(bundle: &Qwen4Bundle) -> usize {
     bundle.state.position
 }
 
+/// The wide hidden row (`hc_count * hidden_size` F32) the last ordinary one-token forward
+/// (`Qwen4Bundle::forward_token`, eager or retained replay) left, copied through the caller's
+/// `destination` (F32, exactly that many elements; allocated once by the caller so no
+/// allocation lands between AR forwards) to the host. Valid until the next forward; the
+/// row-exact verify oracle compares it with a verify window's wide-hidden capture row.
+pub fn dev_ar_hidden_row(
+    bundle: &Qwen4Bundle,
+    gpu: &mut Gpu,
+    destination: &rdna_compute::GpuTensor,
+) -> Result<Vec<f32>, String> {
+    bundle
+        .copy_ar_hidden_to(gpu, destination)
+        .map_err(|error| error.to_string())?;
+    gpu.download_f32(destination).map_err(|e| e.to_string())
+}
+
 /// Run the production verify transaction over `block` at the live position
 /// (picks downloaded, hidden captured) and download every row's logits:
 /// returns `(picks, logits)` with `logits` row-major `block.len() * vocab`.

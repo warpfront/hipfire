@@ -210,6 +210,11 @@ required-features = ["lab", "reference-parity"]
 name = "gdn_repair_canon_hw"
 required-features = ["lab", "reference-parity"]
 
+# Row-exact native verify of the 35B-A3B against the AR object (gates G1 and G2).
+[[test]]
+name = "row_exact_verify_hw"
+required-features = ["lab", "reference-parity"]
+
 # S1 slow-link layer-major prefill gate (frozen CLI; see docs/VALIDATION.md).
 [[example]]
 name = "qwen4_slowlink_gate"

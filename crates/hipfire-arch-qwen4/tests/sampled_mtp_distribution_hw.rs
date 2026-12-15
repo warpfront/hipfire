@@ -448,7 +448,7 @@
 
 use hipfire_arch_qwen4::bundle::Qwen4Bundle;
 use hipfire_arch_qwen4::expert_residency as residency;
-use hipfire_arch_qwen4::mtp_spec::{qwen4_ngram_mod_config, Qwen4MtpDrafter};
+use hipfire_arch_qwen4::mtp_spec::{build_qwen4_mtp_speculator, qwen4_ngram_mod_config, Qwen4MtpDrafter};
 use hipfire_arch_qwen4::Qwen4KvBackend;
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::{HfqFile, HfqModelSource};
@@ -1575,6 +1575,16 @@ fn new_drafter_with(
 
 /// [`new_drafter_with`] for a target loaded with context `max_seq`
 /// ([`load_with_max_seq`]).
+///
+/// The drafter is the one production admission builds: `build_qwen4_mtp_speculator` with
+/// the load's GDN format, profile, verify rows and verify plan (the same call the loader
+/// makes), so a cell the product refuses for sampled requests fails here at
+/// `supports_temp_verify` instead of being bypassed. The 35B-A3B cell table starts empty, so
+/// the gate binary of a cell is built from a local commit that adds exactly that cell to the
+/// table (never landed); a binary without it is refused here, by design. The
+/// speculator box keeps a bare placeholder; the production-configured drafter is moved
+/// out. A `q8_ef` load keeps the bare diagnostic drafter: the product keeps sampled
+/// verification closed there and its verify-law case builds the drafter directly.
 fn new_drafter_with_max_seq(
     loaded: &mut Loaded,
     ngram: Option<NgramModConfig>,
@@ -1587,13 +1597,55 @@ fn new_drafter_with_max_seq(
             .attach_mtp(&mut loaded.gpu, max_seq)
             .map_err(|e| e.to_string())?;
     }
-    let drafter = Qwen4MtpDrafter::new(MTP_K, max_seq, None)
-        .with_ngram(ngram)
-        .with_copy_lane(copy_lane);
+    let drafter = if loaded.bundle.state_format().gdn == hipfire_arch_qwen4::GdnStateFormat::Q8Ef {
+        Qwen4MtpDrafter::new(MTP_K, max_seq, None)
+            .with_ngram(ngram)
+            .with_copy_lane(copy_lane)
+    } else {
+        production_drafter(loaded, ngram, copy_lane, max_seq)?
+    };
     if !drafter.supports_temp_verify() {
-        return Err("drafter does not advertise sampled verification".into());
+        return Err(
+            "drafter does not advertise sampled verification (the production admission refused this cell)"
+                .into(),
+        );
     }
     Ok(drafter)
+}
+
+/// The production-admitted drafter of `loaded` (see [`new_drafter_with_max_seq`]).
+fn production_drafter(
+    loaded: &mut Loaded,
+    ngram: Option<NgramModConfig>,
+    copy_lane: bool,
+    max_seq: usize,
+) -> Result<Qwen4MtpDrafter, String> {
+    let verify_rows = rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows(&loaded.gpu.arch);
+    println!(
+        "ADMISSION arch={} gdn={:?} moe_35b={} verify_plan={:?} cell_qualified={} verify_rows={verify_rows}",
+        loaded.gpu.arch,
+        loaded.bundle.state_format().gdn,
+        loaded.bundle.config.profile.is_moe_35b(),
+        loaded.bundle.moe35b_verify_plan(),
+        loaded.bundle.moe35b_cell_qualified()
+    );
+    let mut speculator = build_qwen4_mtp_speculator(
+        MTP_K,
+        None,
+        max_seq,
+        loaded.tokenizer.special_token_id("<|im_end|>"),
+        loaded.tokenizer.special_token_id("</think>"),
+        ngram,
+        copy_lane,
+        (verify_rows, loaded.bundle.spec_verify_rows_cap()),
+        loaded.bundle.sampled_mtp_decision(),
+        None,
+    );
+    let drafter = pp_drafter(speculator.as_mut())?;
+    Ok(std::mem::replace(
+        drafter,
+        Qwen4MtpDrafter::new(MTP_K, max_seq, None),
+    ))
 }
 
 fn run_arm(arm: &str, model: &Path, dir: &Path) -> Result<(), String> {
@@ -2867,6 +2919,10 @@ struct Evidence {
     mtp_windows: usize,
     ar_windows: usize,
     ngram_windows: usize,
+    /// Native windows that drafted at least one token (`drafts + 1` target rows), and their
+    /// row-count histogram. On a batched route each is one multi-row verify forward.
+    native_draft_windows: usize,
+    draft_window_rows: BTreeMap<usize, usize>,
     steps: usize,
     drafted: usize,
     accepted: usize,
@@ -2912,6 +2968,10 @@ impl Evidence {
         self.mtp_windows += run.stats.mtp_windows;
         self.ar_windows += run.stats.ar_windows;
         self.ngram_windows += run.stats.ngram_mod_windows;
+        for window in run.windows.iter().filter(|w| is_native_window(w) && w.drafts > 0) {
+            self.native_draft_windows += 1;
+            *self.draft_window_rows.entry(window.drafts + 1).or_default() += 1;
+        }
         self.steps += run.windows.len();
         self.drafted += run.drafted;
         self.accepted += run.accepted;
@@ -2982,6 +3042,8 @@ impl Evidence {
             "mtp_windows": self.mtp_windows,
             "ar_windows": self.ar_windows,
             "ngram_windows": self.ngram_windows,
+            "native_draft_windows": self.native_draft_windows,
+            "draft_window_rows": self.draft_window_rows,
             "steps": self.steps,
             "drafted": self.drafted,
             "accepted": self.accepted,
@@ -3029,15 +3091,25 @@ fn short_arm_coverage(
         count("calibration_ok_trials"),
         count("no_window_trials"),
     );
+    // Batched windows: the native windows that drafted, on a route that verifies them as one
+    // multi-row forward (every arm but the interleaved one, which runs one target row per step).
+    let draft_windows = count("native_draft_windows");
+    let batched = if arm_route(arm) == Some("1") { 0 } else { draft_windows };
     let line = format!(
-        "{arm}: trials={trials} steps={} mtp_windows={} ar_windows={ar} ngram_windows={} retired_trials={retired} calibration_first_window_trials={calibrated} no_window_trials={no_window} drafted={} accepted={}\n",
+        "{arm}: trials={trials} steps={} mtp_windows={} ar_windows={ar} ngram_windows={} retired_trials={retired} calibration_first_window_trials={calibrated} no_window_trials={no_window} batched_windows={batched} draft_windows={draft_windows} draft_window_rows={} drafted={} accepted={}\n",
         count("steps"),
         count("mtp_windows"),
         count("ngram_windows"),
+        evidence["draft_window_rows"],
         count("drafted"),
         count("accepted"),
     );
     report.push_str(&line);
+    if arm_route(arm) != Some("1") && batched == 0 {
+        coverage.push(format!(
+            "{line}  a batched or adaptive arm must run genuine batched verify windows (production admission must not have degraded it to one-row windows)\n"
+        ));
+    }
     if arm_route(arm).is_some() {
         if ar != 0 || retired != 0 || count("mtp_windows") == 0 {
             coverage.push(format!(
