@@ -15495,6 +15495,7 @@ impl Carrier for MuseGlimmerCarrier {
         prefill_err: &mut Option<String>,
     ) -> Option<bool> {
         let bundle = m.muse_glimmer_mut().unwrap();
+        bundle.leave_engine_session();
         Some(if bundle.device_hidden_capture_enabled() {
             match hipfire_arch_muse_glimmer::forward::prefill_with_device_capture(
                 &bundle.config,
@@ -15811,15 +15812,9 @@ impl Carrier for MuseGlimmerCarrier {
                     .chat_template_source
                     .map(|s| format!("{s} (muse-glimmer onyx rewrite)"));
                 Ok(LoadedModel {
-                    state: Some(Box::new(crate::MuseGlimmerBundle {
-                        config,
-                        weights,
-                        state,
-                        eos_tok,
-                        drafter,
-                        target_hidden_host: Vec::new(),
-                        lanes: None,
-                    })),
+                    state: Some(Box::new(crate::MuseGlimmerBundle::new(
+                        config, weights, state, eos_tok, drafter,
+                    ))),
                     speculator,
                     ..LoadedModel::skeleton(
                         meta.arch_id,

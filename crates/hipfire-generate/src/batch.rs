@@ -416,6 +416,7 @@ fn renders_at_assignment(route: GenerationRoute) -> bool {
             | GenerationRoute::Gemma4Ar
             | GenerationRoute::InklingAr
             | GenerationRoute::MapleAr
+            | GenerationRoute::GlimmerAr
     )
 }
 
