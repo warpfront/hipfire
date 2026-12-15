@@ -2195,10 +2195,10 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_MQ3_MB4` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/examples/test_gemm_hfq3g256_wmma.rs | experimental |
 | `HIPFIRE_MQ4C_RESIDUAL_KERNEL` | crates/rdna-compute/examples/bench_vgpr_cap_sweep.rs, crates/rdna-compute/examples/mq4c_parity.rs | harness |
 | `HIPFIRE_MQ4C_VGPR_CAP` | crates/rdna-compute/examples/bench_vgpr_cap_sweep.rs | harness |
-| `HIPFIRE_MQ4G128V2_NINEPATH_BF16RT` | crates/hipfire-runtime/examples/qwen4_expert_ar_oracle.rs, crates/rdna-compute/src/kernels.rs | developer |
-| `HIPFIRE_MQ4G128V2_NINEPATH_KERNEL` | crates/hipfire-runtime/examples/qwen4_expert_ar_oracle.rs, crates/rdna-compute/src/kernels.rs | developer |
-| `HIPFIRE_MQ4G128V2_NINEPATH_PF` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
-| `HIPFIRE_MQ4G128V2_NINEPATH_RPB` | crates/rdna-compute/src/kernels.rs | developer |
+| `HIPFIRE_MQ4G128V2_NINEPATH_BF16RT` | crates/hipfire-runtime/examples/qwen4_expert_ar_oracle.rs, crates/rdna-compute/examples/ninepath_down_screen.rs | developer |
+| `HIPFIRE_MQ4G128V2_NINEPATH_KERNEL` | crates/hipfire-runtime/examples/qwen4_expert_ar_oracle.rs, crates/rdna-compute/examples/ninepath_down_screen.rs | developer |
+| `HIPFIRE_MQ4G128V2_NINEPATH_PF` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/examples/ninepath_down_screen.rs | experimental |
+| `HIPFIRE_MQ4G128V2_NINEPATH_RPB` | crates/rdna-compute/examples/ninepath_down_screen.rs, crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_MQ4G256V2_K4096` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_MQ4G256V2_K512` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_MQ4G256V2_K512_R2_KERNEL` | crates/rdna-compute/src/moe_decode_lanes.rs | developer |
