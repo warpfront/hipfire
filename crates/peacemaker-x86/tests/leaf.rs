@@ -51,13 +51,13 @@ const SEED: u64 = 0x5154_3533_4B36_3430;
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Number of cases in the committed corpus.
-const CASE_COUNT: u32 = 0;
+const CASE_COUNT: u32 = 202;
 /// SHA-256 of the committed corpus file.
-const CORPUS_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const CORPUS_SHA256: &str = "381ff17a4a3e4f364ae1773a4c6fa90e73eeb258c98d3fc5fde8431ab6a5f20a";
 /// SHA-256 of `emit::qt53_object()`.
-const OBJECT_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const OBJECT_SHA256: &str = "1a2ef2d0292717c3030c6d592a056e257945e656345732750d17248c0484509e";
 /// SHA-256 of `emit::qt53_archive()`.
-const ARCHIVE_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const ARCHIVE_SHA256: &str = "b1abb7da0497b3bebc2f1ce07b8221157ca852e85473bfd2cef6a0dad727ec95";
 
 const WRITE_ENV: &str = "PM_X86_WRITE_VECTORS";
 
@@ -176,10 +176,9 @@ fn parse_corpus(b: &[u8]) -> Result<Vec<Record>, CorpusError> {
             extra: b.len() - need,
         });
     }
-    Ok(b[FILE_HEADER..]
-        .chunks_exact(CASE_LEN)
-        .map(Record::decode)
-        .collect())
+    let (cases, rest) = b[FILE_HEADER..].as_chunks::<CASE_LEN>();
+    debug_assert!(rest.is_empty());
+    Ok(cases.iter().map(|c| Record::decode(c)).collect())
 }
 
 fn serialize_corpus(records: &[Record]) -> Vec<u8> {
@@ -1196,11 +1195,18 @@ fn recipe() -> Recipe {
 fn object_and_archive_are_deterministic_and_pinned() {
     let a = emit::qt53_object().expect("object");
     let b = emit::qt53_object().expect("object");
-    assert_eq!(a, b, "two object emissions");
-    assert_eq!(hex_sha256(&a), OBJECT_SHA256, "object SHA-256");
     let x = emit::qt53_archive().expect("archive");
     let y = emit::qt53_archive().expect("archive");
+    eprintln!(
+        "object SHA-256 {} ({} bytes), archive SHA-256 {} ({} bytes)",
+        hex_sha256(&a),
+        a.len(),
+        hex_sha256(&x),
+        x.len()
+    );
+    assert_eq!(a, b, "two object emissions");
     assert_eq!(x, y, "two archive emissions");
+    assert_eq!(hex_sha256(&a), OBJECT_SHA256, "object SHA-256");
     assert_eq!(hex_sha256(&x), ARCHIVE_SHA256, "archive SHA-256");
     // The unchecked writer is deterministic on the same recipe.
     assert_eq!(emit::object(&recipe()).unwrap(), a);
@@ -2003,9 +2009,8 @@ fn same_class(a: u32, b: u32) -> bool {
     let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
     if fa.is_nan() || fb.is_nan() {
         fa.is_nan() && fb.is_nan()
-    } else if fa.is_infinite() || fb.is_infinite() {
-        a == b
     } else {
+        // Infinities of the same sign and all other classes: identical bits.
         a == b
     }
 }
