@@ -26882,23 +26882,16 @@ impl Gpu {
         // WMMA Q8 kernels are unavailable and everything lands here).
         let bytes = m.saturating_mul(k) / 32 * 34 + batch_size.saturating_mul(k) * 4;
         let timer = crate::profile::begin_timer(&self.hip, "gemm", kernel, bytes);
-        let result = self.launch_maybe_blob(
-            kernel,
-            grid,
-            [threads, 1, 1],
-            0,
-            &mut params,
-            || {
-                let mut b = hip_bridge::KernargBlob::new();
-                b.push_ptr(a_ptr);
-                b.push_ptr(x_ptr);
-                b.push_ptr(y_ptr);
-                b.push_i32(m_val);
-                b.push_i32(k_val);
-                b.push_i32(bs_val);
-                b
-            },
-        );
+        let result = self.launch_maybe_blob(kernel, grid, [threads, 1, 1], 0, &mut params, || {
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(a_ptr);
+            b.push_ptr(x_ptr);
+            b.push_ptr(y_ptr);
+            b.push_i32(m_val);
+            b.push_i32(k_val);
+            b.push_i32(bs_val);
+            b
+        });
         if let Some(t) = timer {
             t.finish(&self.hip);
         }

@@ -4945,7 +4945,9 @@ impl Qwen4Bundle {
             BundleError::Forward("Qwen4 forward resources are not attached".to_string())
         })?;
         let result = if forward.ep_placement().is_none() {
-            gpu.with_qwen4_singleton_ar(|gpu| forward.forward_token_or_argmax(self, gpu, token, logits))
+            gpu.with_qwen4_singleton_ar(|gpu| {
+                forward.forward_token_or_argmax(self, gpu, token, logits)
+            })
         } else {
             forward.forward_token_or_argmax(self, gpu, token, logits)
         };
