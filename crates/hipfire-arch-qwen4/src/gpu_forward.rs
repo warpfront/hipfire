@@ -417,6 +417,48 @@ pub(crate) fn qwen4_spec_logit_rows(max_chunk: usize) -> usize {
     QWEN4_SPEC_VERIFY_ROWS.min(max_chunk)
 }
 
+/// QSA host commits of one forward: `(ordinal, full_len, raw_len, pooled_len,
+/// selected_len, position)` per indexed-attention step.
+type QsaCommits = SmallVec<[(usize, usize, usize, usize, usize, usize); QWEN4_QSA_INLINE_CAPACITY]>;
+
+/// What a built step program leaves for the code after it (cut points, dump
+/// boundaries, capture steps); empty until the plan is built.
+#[derive(Default)]
+struct PlanAux {
+    capture_at: SmallVec<[(usize, usize); 8]>,
+    dump_ends: Vec<(usize, usize, bool)>,
+    hessian_layers: Vec<usize>,
+    hessian_truncated: bool,
+    cut_steps: [usize; MAX_CUT_LAYERS],
+    cut_count: usize,
+}
+
+/// The QSA commits a program's `IndexedAttention` steps declare, read off the
+/// built steps.
+fn qsa_commits_from_steps(steps: &[Step<'_>]) -> Result<QsaCommits, Qwen4GpuForwardError> {
+    let mut qsa_commits = QsaCommits::new();
+    for step in steps {
+        if let Step::IndexedAttention(op) = step {
+            if qsa_commits.len() >= QWEN4_QSA_INLINE_CAPACITY {
+                return Err(invalid("Qwen4 QSA commit inline capacity exhausted"));
+            }
+            let (full_len, raw_len, pooled_len, selected_len, position) =
+                op.next_lengths().map_err(|error| {
+                    Qwen4GpuForwardError::Dispatch(format!("derive Qwen4 QSA state: {error:?}"))
+                })?;
+            qsa_commits.push((
+                qsa_commits.len(),
+                full_len,
+                raw_len,
+                pooled_len,
+                selected_len,
+                position,
+            ));
+        }
+    }
+    Ok(qsa_commits)
+}
+
 // Below this point the QSA program omits the pool launch.
 fn retained_pool_ready(position: usize, rows: usize, compress: usize) -> bool {
     position
@@ -10612,6 +10654,24 @@ impl<'a> LayerPhaseEnv<'a> {
         Ok((step, rows_f16))
     }
 
+    /// The PLE row precision [`Self::ple_step`] lowers, without building the step.
+    pub(crate) fn ple_rows_f16(
+        &self,
+        gpu: &Gpu,
+        ple_weights: &crate::weights::PleWeights,
+    ) -> Result<bool, Qwen4GpuForwardError> {
+        let bundle = self.bundle;
+        let ple = ple_desc(&bundle.weights, ple_weights)?;
+        Ok(qwen4_ple_rows_f16(
+            gpu,
+            self.bf16_state,
+            self.dims.hc_count,
+            bundle.config.hidden_size,
+            &ple,
+            self.rows,
+        ))
+    }
+
     /// The layer's prefix: attention HC read, the mixer (GDN or QSA), the
     /// attention HC write and the MLP HC read. After it the prepared MLP input
     /// is in `scratch.hc_mixed`.
@@ -18982,20 +19042,8 @@ impl Qwen4GpuForward {
         let ctx = DispatchCtx::new(gpu)
             .with_batch_size(route_n)
             .with_cpu_wide_verify(cpu_wide_verify);
-        // Heap, not an inline SmallVec: 384 inline steps are ~567 KiB, and the `attempt`
-        // closure below moves `steps`, so the frame held three copies (~1.7 MiB). That
-        // overflowed the 2 MiB stack of an EP peer rank's worker thread in a chunk forward.
-        let mut steps: Vec<Step<'_>> = Vec::with_capacity(step_capacity);
-        // `HIPFIRE_QWEN4_PLE_FUSE`: the PLE rows are staged straight as F16 for
-        // the BF16 key/value projections (decided once; the step op and the
-        // staging closure agree on it).
-        let mut ple_rows_f16 = false;
         // `HIPFIRE_CHUNK_DUMP_DIR` (developer diagnostic; off by default).
         let chunk_dump = crate::chunk_dump::config().filter(|_| route_n > 1);
-        let mut dump_ends: Vec<(usize, usize, bool)> = Vec::new();
-        // Layer index of each `Step::Moe` of this program, kept only while the routed-expert
-        // Hessian capture is attached (`crate::hessian_capture`).
-        let mut hessian_layers: Vec<usize> = Vec::new();
         // Hessian capture stops the program after the last layer it observes (the later layers
         // and the head feed nothing the capture reads). Not with a staged expert set, whose
         // later-layer refills the program would leave unjoined.
@@ -19004,11 +19052,7 @@ impl Qwen4GpuForward {
             .as_ref()
             .filter(|_| expert_stage.is_none() && segment.is_none())
             .and_then(|capture| capture.last_layer());
-        let mut hessian_truncated = false;
-        // `HIPFIRE_QWEN4_CUT_LAYERS`: step index at which each listed layer starts.
         let cut_layers = self.cut_layers;
-        let mut cut_steps = [0usize; MAX_CUT_LAYERS];
-        let mut cut_count = 0usize;
         // One typed per-layer step builder serves this chunk-major program and the S1
         // layer-major prompt schedule (`crate::slowlink_prefill`): the phase methods of
         // `LayerPhaseEnv` are the only place those steps are lowered.
@@ -19041,229 +19085,312 @@ impl Qwen4GpuForward {
             .as_ref()
             .map(|capture| capture.layers.clone())
             .unwrap_or_default();
-        let mut capture_at: SmallVec<[(usize, usize); 8]> = SmallVec::new();
-        for layer_index in band.clone() {
-            if let Some(cuts) = cut_layers.as_ref() {
-                if cuts.contains(layer_index) {
-                    cut_steps[cut_count] = steps.len();
-                    cut_count += 1;
-                }
-            }
-            let layer = bundle
-                .weights
-                .layer(layer_index)
-                .ok_or_else(|| invalid(format!("layer {layer_index} is not owned by this band")))?;
-            if ple_layer_index == Some(layer_index) {
-                let ple_weights = layer
-                    .ple
-                    .as_ref()
+        // The PLE staging reads the row precision before any step exists.
+        let ple_rows_f16 = match ple_layer_index.filter(|index| band.contains(index)) {
+            Some(index) => {
+                let ple_weights = bundle
+                    .weights
+                    .layer(index)
+                    .and_then(|layer| layer.ple.as_ref())
                     .ok_or_else(|| invalid("PLE weights missing"))?;
-                if steps.len() >= layer_env.step_limit() {
-                    return Err(invalid(
-                        "Qwen4 generic layer program inline capacity exhausted",
-                    ));
-                }
-                // Sequence-parallel chunk: the PLE depthwise conv reads and writes EVERY row of
-                // the streams, but each rank holds only its own rows current: rejoin them first.
-                // (At the band's first layer the streams are still the replicated embedding.)
-                if let Some(sp) = layer_env.sp.filter(|_| layer_index != band.start) {
-                    steps.push(Step::RowGather(RowGatherOp {
-                        tensor: &self.scratch.streams,
-                        f32_bf16: !bf16_state,
-                        row_elems: dims.wide(),
-                        rows: sp.rows.n,
-                        exec: sp.exec,
-                    }));
-                }
-                let (ple_step, rows_f16) =
-                    layer_env.ple_step(gpu, ple_weights, ple_head_count, ple_row_width)?;
-                ple_rows_f16 = rows_f16;
-                steps.push(ple_step);
+                layer_env.ple_rows_f16(gpu, ple_weights)?
             }
-
-            // Balanced ownership: a host-mapped trunk layer of a gathered EP
-            // forward (one row, or few rows) binds its live runtime, whose
-            // tables the layer's owner assignment rewrites after routing.
-            // Every other layer keeps the static EP table (or the full table
-            // for chunk forwards). `ep.balanced` is empty unless the env
-            // lever was on at attach, so off binds exactly what it always did.
-            let balanced_live = ep
-                .filter(|_| ep_gathered)
-                .and_then(|ep| ep.balanced.get(layer_index))
-                .and_then(Option::as_ref)
-                .map(|balanced| &balanced.live);
-            let layer_moe = select_layer_moe(
-                balanced_live,
-                ep.map(|ep| ep.moe_full.get(layer_index)),
-                route_n > 1 && !ep_few_rows,
-                tile_route.is_some() || trunk_chunk_partial,
-                tile_moe.get(layer_index).and_then(Option::as_ref),
-            );
-            if let Some(stage) = expert_stage {
-                stage.prepare_runtime(gpu, layer_index, layer_moe)?;
-            }
-            let mut description = layer_desc(
-                &bundle.weights,
-                layer,
-                layer_moe,
-                &config,
-                &self.decode_q8,
-                route_n,
-                few_row_limit,
-                gpu.qwen4_moe_sym_iu4_floor,
-                // Staged expert tables never replace the live table.
-                expert_stage.filter(|_| balanced_live.is_none()),
-                // A few-row window (2..=`Gpu::few_row_limit` physical rows: the native-MTP verify
-                // window and the agent-turn append, never a prompt prefill chunk) keeps the A8
-                // numerics on every layer; the profile's per-layer A4 set is for prefill. The
-                // physical row count, not `route_n`: the invariant prefill scope reports the
-                // canonical chunk as the routing rows of a short append.
-                (2..=few_row_limit).contains(&n),
-            )?;
-            if let (Some(gather), Qwen4FfnBinding::Moe(binding)) = (ep_gather, &mut description.ffn)
-            {
-                binding.row_gather = Some(gather);
-                if ep_few_rows {
-                    // The gather buffer is the combine's `down_expanded`; the
-                    // unfused shared down writes the ordinary scratch.
-                    binding.shared_down_out = Some(&self.scratch.moe_down_expanded);
-                }
-            }
-            if let (Some(route), Some(mask), Qwen4FfnBinding::Moe(binding)) = (
-                partial_mask_route,
-                partial_mask_exchange.as_ref(),
-                &mut description.ffn,
-            ) {
-                // Partial mask: drop the non-owned experts' tiles from the grouped launches
-                // (their rows are zero-filled); no exchange, the all-reduce completes the FFN.
-                binding.tile_exchange = Some(MoeTileExchangeParams {
-                    exchange: mask,
-                    tile_ids_owned: &route.tile_ids_owned,
-                });
-            }
-            if let (Some(route), Qwen4FfnBinding::Moe(binding)) = (tile_route, &mut description.ffn)
-            {
-                if let Some(hook) = route.hook.as_deref() {
-                    binding.tile_exchange = Some(MoeTileExchangeParams {
-                        exchange: hook,
-                        tile_ids_owned: &route.tile_ids_owned,
-                    });
-                }
-            }
-            // DFlash2 layer capture of the previous layer: keyed by this
-            // layer's mixer, the step after `push_mixer_prefix`'s HC read.
-            let captured_slot = layer_index
-                .checked_sub(1)
-                .and_then(|previous| capture_layers.iter().position(|&l| l == previous));
-            if let Some(slot) = captured_slot {
-                if ple_layer_index == Some(layer_index) {
-                    return Err(invalid(format!(
-                        "DFlash2 layer capture of layer {} would include the PLE layer",
-                        layer_index - 1
-                    )));
-                }
-                capture_at.push((steps.len() + 1, slot));
-            }
-            layer_env.push_mixer_prefix(&mut steps, layer_index, layer, &description)?;
-
-            match &description.ffn {
-                Qwen4FfnBinding::Moe(moe) => {
-                    // The D2 executor gate sees the whole routing window plus
-                    // this call's qualified width and allocated capacity, so a
-                    // call whose real rows are not its whole routing window (a
-                    // short tail of a long prefill) or that is wider than the
-                    // qualified cap is bound to a view of the runtime this
-                    // layer actually selected (`layer_moe`: balanced live, EP
-                    // full chunk, or static) with no executor. The view must be
-                    // of that same runtime: its table and cache were bound to
-                    // it, and the seal compares them. An admitted whole-window
-                    // 1..64-row verify keeps one forward with full-window
-                    // state/capture, never chunked.
-                    let mut moe = *moe;
-                    let verify_rows = qwen4_row_exact_verify_rows(gpu);
-                    let lab_armed =
-                        !self.prefill_scope && n >= 2 && Self::cpu_lab_override_present(gpu);
-                    moe.routed_experts =
-                        bind_routed_view(layer_moe, moe.routed_experts, |runtime| {
-                            runtime.routed_view(
-                                !self.prefill_scope,
-                                n,
-                                route_n,
-                                lab_armed,
-                                verify_rows,
-                            )
-                        });
-                    layer_env.moe_steps(
-                        &mut steps,
-                        &ctx,
-                        moe,
-                        ep_scratches.as_ref().map_or(&scratch_desc, |parity| {
-                            &parity[qwen4_ep_buffer_index(layer_index, config.num_hidden_layers)]
-                        }),
-                    )?;
-                    if self.hessian.is_some() {
-                        hessian_layers.push(layer_index);
-                    }
-                }
-                Qwen4FfnBinding::Dense(dense) => {
-                    steps.push(layer_env.dense_step(dense));
-                }
-            }
-
-            if hessian_stop == Some(layer_index) {
-                // Hessian capture: nothing after this layer's MoE step is observed.
-                hessian_truncated = true;
-                break;
-            }
-            steps.push(layer_env.mlp_write_step(&description, &self.scratch.ffn_output));
-            if chunk_dump.is_some_and(|dump| dump.wants(layer_index)) {
-                let bf16_grouped = layer_moe.is_some_and(|moe| moe.symmetric)
-                    && gpu.qwen4_moe_sym_iu4_applies(route_n);
-                dump_ends.push((layer_index, steps.len(), bf16_grouped));
-            }
-        }
-        // Sequence-parallel chunk: the final hyper read, the head and the wide-hidden capture
-        // read every row of the streams.
-        if let Some(sp) = layer_env.sp {
-            steps.push(Step::RowGather(RowGatherOp {
-                tensor: &self.scratch.streams,
-                f32_bf16: !bf16_state,
-                row_elems: dims.wide(),
-                rows: sp.rows.n,
-                exec: sp.exec,
-            }));
-        }
+            None => false,
+        };
         let capture_last = capture_layers
             .iter()
             .position(|&layer| layer + 1 == band.end);
-        if self.layer_capture.as_ref().is_some_and(|c| c.mixed_read) && capture_last.is_some() {
-            return Err(invalid(
-                "DFlash2 mixed-read capture cannot capture the last trunk layer",
-            ));
-        }
-        if capture_at.len() + usize::from(capture_last.is_some()) != capture_layers.len()
-            || capture_layers.len() > 32
-        {
-            return Err(invalid(format!(
-                "DFlash2 layer capture {capture_layers:?} is outside trunk layers {}..{}",
-                band.start, band.end
-            )));
-        }
-        validate_steps(gpu, &steps).map_err(|error| {
-            Qwen4GpuForwardError::Dispatch(format!("preflight Qwen4 typed program: {error:?}"))
-        })?;
+        // The typed step program of this forward. A retained replay never runs
+        // the steps, so a verify window builds it only when the replay is not
+        // taken (see `plan_deferrable`).
+        let build_plan = |gpu: &mut Gpu| -> Result<(Vec<Step<'_>>, PlanAux), Qwen4GpuForwardError> {
+            // Heap, not an inline SmallVec: 384 inline steps are ~567 KiB, and the `attempt`
+            // closure below moves `steps`, so the frame held three copies (~1.7 MiB). That
+            // overflowed the 2 MiB stack of an EP peer rank's worker thread in a chunk forward.
+            let mut steps: Vec<Step<'_>> = Vec::with_capacity(step_capacity);
+            // `HIPFIRE_CHUNK_DUMP_DIR` boundaries (developer diagnostic; off by default).
+            let mut dump_ends: Vec<(usize, usize, bool)> = Vec::new();
+            // Layer index of each `Step::Moe` of this program, kept only while the routed-expert
+            // Hessian capture is attached (`crate::hessian_capture`).
+            let mut hessian_layers: Vec<usize> = Vec::new();
+            let mut hessian_truncated = false;
+            // `HIPFIRE_QWEN4_CUT_LAYERS`: step index at which each listed layer starts.
+            let mut cut_steps = [0usize; MAX_CUT_LAYERS];
+            let mut cut_count = 0usize;
+            let mut capture_at: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+            for layer_index in band.clone() {
+                if let Some(cuts) = cut_layers.as_ref() {
+                    if cuts.contains(layer_index) {
+                        cut_steps[cut_count] = steps.len();
+                        cut_count += 1;
+                    }
+                }
+                let layer = bundle.weights.layer(layer_index).ok_or_else(|| {
+                    invalid(format!("layer {layer_index} is not owned by this band"))
+                })?;
+                if ple_layer_index == Some(layer_index) {
+                    let ple_weights = layer
+                        .ple
+                        .as_ref()
+                        .ok_or_else(|| invalid("PLE weights missing"))?;
+                    if steps.len() >= layer_env.step_limit() {
+                        return Err(invalid(
+                            "Qwen4 generic layer program inline capacity exhausted",
+                        ));
+                    }
+                    // Sequence-parallel chunk: the PLE depthwise conv reads and writes EVERY row of
+                    // the streams, but each rank holds only its own rows current: rejoin them first.
+                    // (At the band's first layer the streams are still the replicated embedding.)
+                    if let Some(sp) = layer_env.sp.filter(|_| layer_index != band.start) {
+                        steps.push(Step::RowGather(RowGatherOp {
+                            tensor: &self.scratch.streams,
+                            f32_bf16: !bf16_state,
+                            row_elems: dims.wide(),
+                            rows: sp.rows.n,
+                            exec: sp.exec,
+                        }));
+                    }
+                    let (ple_step, rows_f16) =
+                        layer_env.ple_step(gpu, ple_weights, ple_head_count, ple_row_width)?;
+                    debug_assert_eq!(rows_f16, ple_rows_f16);
+                    steps.push(ple_step);
+                }
+
+                // Balanced ownership: a host-mapped trunk layer of a gathered EP
+                // forward (one row, or few rows) binds its live runtime, whose
+                // tables the layer's owner assignment rewrites after routing.
+                // Every other layer keeps the static EP table (or the full table
+                // for chunk forwards). `ep.balanced` is empty unless the env
+                // lever was on at attach, so off binds exactly what it always did.
+                let balanced_live = ep
+                    .filter(|_| ep_gathered)
+                    .and_then(|ep| ep.balanced.get(layer_index))
+                    .and_then(Option::as_ref)
+                    .map(|balanced| &balanced.live);
+                let layer_moe = select_layer_moe(
+                    balanced_live,
+                    ep.map(|ep| ep.moe_full.get(layer_index)),
+                    route_n > 1 && !ep_few_rows,
+                    tile_route.is_some() || trunk_chunk_partial,
+                    tile_moe.get(layer_index).and_then(Option::as_ref),
+                );
+                if let Some(stage) = expert_stage {
+                    stage.prepare_runtime(gpu, layer_index, layer_moe)?;
+                }
+                let mut description = layer_desc(
+                    &bundle.weights,
+                    layer,
+                    layer_moe,
+                    &config,
+                    &self.decode_q8,
+                    route_n,
+                    few_row_limit,
+                    gpu.qwen4_moe_sym_iu4_floor,
+                    // Staged expert tables never replace the live table.
+                    expert_stage.filter(|_| balanced_live.is_none()),
+                    // A few-row window (2..=`Gpu::few_row_limit` physical rows: the native-MTP verify
+                    // window and the agent-turn append, never a prompt prefill chunk) keeps the A8
+                    // numerics on every layer; the profile's per-layer A4 set is for prefill. The
+                    // physical row count, not `route_n`: the invariant prefill scope reports the
+                    // canonical chunk as the routing rows of a short append.
+                    (2..=few_row_limit).contains(&n),
+                )?;
+                if let (Some(gather), Qwen4FfnBinding::Moe(binding)) =
+                    (ep_gather, &mut description.ffn)
+                {
+                    binding.row_gather = Some(gather);
+                    if ep_few_rows {
+                        // The gather buffer is the combine's `down_expanded`; the
+                        // unfused shared down writes the ordinary scratch.
+                        binding.shared_down_out = Some(&self.scratch.moe_down_expanded);
+                    }
+                }
+                if let (Some(route), Some(mask), Qwen4FfnBinding::Moe(binding)) = (
+                    partial_mask_route,
+                    partial_mask_exchange.as_ref(),
+                    &mut description.ffn,
+                ) {
+                    // Partial mask: drop the non-owned experts' tiles from the grouped launches
+                    // (their rows are zero-filled); no exchange, the all-reduce completes the FFN.
+                    binding.tile_exchange = Some(MoeTileExchangeParams {
+                        exchange: mask,
+                        tile_ids_owned: &route.tile_ids_owned,
+                    });
+                }
+                if let (Some(route), Qwen4FfnBinding::Moe(binding)) =
+                    (tile_route, &mut description.ffn)
+                {
+                    if let Some(hook) = route.hook.as_deref() {
+                        binding.tile_exchange = Some(MoeTileExchangeParams {
+                            exchange: hook,
+                            tile_ids_owned: &route.tile_ids_owned,
+                        });
+                    }
+                }
+                // DFlash2 layer capture of the previous layer: keyed by this
+                // layer's mixer, the step after `push_mixer_prefix`'s HC read.
+                let captured_slot = layer_index
+                    .checked_sub(1)
+                    .and_then(|previous| capture_layers.iter().position(|&l| l == previous));
+                if let Some(slot) = captured_slot {
+                    if ple_layer_index == Some(layer_index) {
+                        return Err(invalid(format!(
+                            "DFlash2 layer capture of layer {} would include the PLE layer",
+                            layer_index - 1
+                        )));
+                    }
+                    capture_at.push((steps.len() + 1, slot));
+                }
+                layer_env.push_mixer_prefix(&mut steps, layer_index, layer, &description)?;
+
+                match &description.ffn {
+                    Qwen4FfnBinding::Moe(moe) => {
+                        // The D2 executor gate sees the whole routing window plus
+                        // this call's qualified width and allocated capacity, so a
+                        // call whose real rows are not its whole routing window (a
+                        // short tail of a long prefill) or that is wider than the
+                        // qualified cap is bound to a view of the runtime this
+                        // layer actually selected (`layer_moe`: balanced live, EP
+                        // full chunk, or static) with no executor. The view must be
+                        // of that same runtime: its table and cache were bound to
+                        // it, and the seal compares them. An admitted whole-window
+                        // 1..64-row verify keeps one forward with full-window
+                        // state/capture, never chunked.
+                        let mut moe = *moe;
+                        let verify_rows = qwen4_row_exact_verify_rows(gpu);
+                        let lab_armed =
+                            !self.prefill_scope && n >= 2 && Self::cpu_lab_override_present(gpu);
+                        moe.routed_experts =
+                            bind_routed_view(layer_moe, moe.routed_experts, |runtime| {
+                                runtime.routed_view(
+                                    !self.prefill_scope,
+                                    n,
+                                    route_n,
+                                    lab_armed,
+                                    verify_rows,
+                                )
+                            });
+                        layer_env.moe_steps(
+                            &mut steps,
+                            &ctx,
+                            moe,
+                            ep_scratches.as_ref().map_or(&scratch_desc, |parity| {
+                                &parity
+                                    [qwen4_ep_buffer_index(layer_index, config.num_hidden_layers)]
+                            }),
+                        )?;
+                        if self.hessian.is_some() {
+                            hessian_layers.push(layer_index);
+                        }
+                    }
+                    Qwen4FfnBinding::Dense(dense) => {
+                        steps.push(layer_env.dense_step(dense));
+                    }
+                }
+
+                if hessian_stop == Some(layer_index) {
+                    // Hessian capture: nothing after this layer's MoE step is observed.
+                    hessian_truncated = true;
+                    break;
+                }
+                steps.push(layer_env.mlp_write_step(&description, &self.scratch.ffn_output));
+                if chunk_dump.is_some_and(|dump| dump.wants(layer_index)) {
+                    let bf16_grouped = layer_moe.is_some_and(|moe| moe.symmetric)
+                        && gpu.qwen4_moe_sym_iu4_applies(route_n);
+                    dump_ends.push((layer_index, steps.len(), bf16_grouped));
+                }
+            }
+            // Sequence-parallel chunk: the final hyper read, the head and the wide-hidden capture
+            // read every row of the streams.
+            if let Some(sp) = layer_env.sp {
+                steps.push(Step::RowGather(RowGatherOp {
+                    tensor: &self.scratch.streams,
+                    f32_bf16: !bf16_state,
+                    row_elems: dims.wide(),
+                    rows: sp.rows.n,
+                    exec: sp.exec,
+                }));
+            }
+            if self.layer_capture.as_ref().is_some_and(|c| c.mixed_read) && capture_last.is_some() {
+                return Err(invalid(
+                    "DFlash2 mixed-read capture cannot capture the last trunk layer",
+                ));
+            }
+            if capture_at.len() + usize::from(capture_last.is_some()) != capture_layers.len()
+                || capture_layers.len() > 32
+            {
+                return Err(invalid(format!(
+                    "DFlash2 layer capture {capture_layers:?} is outside trunk layers {}..{}",
+                    band.start, band.end
+                )));
+            }
+            validate_steps(gpu, &steps).map_err(|error| {
+                Qwen4GpuForwardError::Dispatch(format!("preflight Qwen4 typed program: {error:?}"))
+            })?;
+            Ok((
+                steps,
+                PlanAux {
+                    capture_at,
+                    dump_ends,
+                    hessian_layers,
+                    hessian_truncated,
+                    cut_steps,
+                    cut_count,
+                },
+            ))
+        };
+        // Nothing before the replay attempt reads the steps of a whole-window
+        // verify forward on the plain single-rank route, and the QSA commit is
+        // a function of the layer state alone, so the plan is built only when
+        // the replay is not taken.
+        let plan_deferrable = verify
+            && n > 1
+            && segment.is_none()
+            && expert_stage.is_none()
+            && ep.is_none()
+            && sp_views.is_none()
+            && !mesh_run
+            && !self.prefill_scope
+            && !self.lane_scope
+            && self.hessian.is_none()
+            && chunk_dump.is_none()
+            && self.cut_layers.is_none()
+            && self.qsa_tap.is_none();
+        let (mut steps, mut aux) = if plan_deferrable {
+            (Vec::new(), PlanAux::default())
+        } else {
+            build_plan(gpu)?
+        };
         // A retained replay does not execute host code inside its steps. Derive
         // the same QSA commit for either route before any forward-side effects.
-        let mut qsa_commits: SmallVec<
-            [(usize, usize, usize, usize, usize, usize); QWEN4_QSA_INLINE_CAPACITY],
-        > = SmallVec::new();
-        for step in &steps {
-            if let Step::IndexedAttention(op) = step {
+        let qsa_commits: QsaCommits = if plan_deferrable {
+            let mut qsa_commits = QsaCommits::new();
+            for layer_index in band.clone() {
+                let layer = bundle.weights.layer(layer_index).ok_or_else(|| {
+                    invalid(format!("layer {layer_index} is not owned by this band"))
+                })?;
+                if !matches!(layer.kind, LayerType::FullAttention) {
+                    continue;
+                }
                 if qsa_commits.len() >= QWEN4_QSA_INLINE_CAPACITY {
                     return Err(invalid("Qwen4 QSA commit inline capacity exhausted"));
                 }
+                let state = bundle
+                    .state
+                    .qsa_local(layer_index)
+                    .and_then(|slot| bundle.state.qsa.get(slot))
+                    .ok_or_else(|| invalid("QSA state slot missing"))?;
                 let (full_len, raw_len, pooled_len, selected_len, position) =
-                    op.next_lengths().map_err(|error| {
+                    hipfire_dispatch::pipeline::indexed_next_lengths(
+                        &IndexedAttentionMode::Full,
+                        state.position,
+                        state.selected_len,
+                        state.selected_capacity,
+                        dims.indexer_budget,
+                        dims.indexer_compress_ratio,
+                        n,
+                    )
+                    .map_err(|error| {
                         Qwen4GpuForwardError::Dispatch(format!("derive Qwen4 QSA state: {error:?}"))
                     })?;
                 qsa_commits.push((
@@ -19275,7 +19402,10 @@ impl Qwen4GpuForward {
                     position,
                 ));
             }
-        }
+            qsa_commits
+        } else {
+            qsa_commits_from_steps(&steps)?
+        };
         // A mesh segment executes only its steps; the QSA commit above is of
         // the whole program and lands with the last segment.
         if let Some(segment) = segment.as_ref().filter(|s| !(s.first && s.last)) {
@@ -19287,7 +19417,7 @@ impl Qwen4GpuForward {
                     steps.len()
                 )));
             }
-            if !dump_ends.is_empty() {
+            if !aux.dump_ends.is_empty() {
                 return Err(invalid(
                     "the chunk dump (HIPFIRE_CHUNK_DUMP_DIR) cannot run a mesh segment",
                 ));
@@ -19690,6 +19820,19 @@ impl Qwen4GpuForward {
             }?;
 
             if !routed {
+                if plan_deferrable {
+                    (steps, aux) = build_plan(gpu)?;
+                    debug_assert_eq!(qsa_commits_from_steps(&steps)?, qsa_commits);
+                }
+                let PlanAux {
+                    capture_at,
+                    dump_ends,
+                    hessian_layers,
+                    cut_steps,
+                    cut_count,
+                    ..
+                } = &aux;
+                let cut_count = *cut_count;
                 // Parity harness only: a QSA projection hook counts slots from
                 // each forward's first QSA step (no-op with no hook installed).
                 hipfire_dispatch::pipeline::reset_qsa_projection_slot();
@@ -20041,7 +20184,7 @@ impl Qwen4GpuForward {
             // top-1, whose addresses change per request, and it runs on HIP below on
             // every route, so the tape must not replay it a second time.
             gpu.replay.mark_body_end();
-            if let Some(requested_rows) = requested_rows.filter(|_| last && !hessian_truncated) {
+            if let Some(requested_rows) = requested_rows.filter(|_| last && !aux.hessian_truncated) {
                 let final_hyper = final_hyper
                     .as_ref()
                     .ok_or_else(|| invalid("Qwen4 final hyper disappeared before execution"))?;

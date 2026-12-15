@@ -5636,40 +5636,60 @@ impl IndexedAttentionOp<'_> {
         &self,
         rows: usize,
     ) -> Result<(usize, usize, usize, usize, usize), DispatchError> {
-        let final_position = self
-            .state
-            .position
-            .checked_add(rows)
-            .ok_or_else(|| DispatchError::Hip("indexed attention position overflows".into()))?;
-        if self.compress == 0 {
-            return Err(DispatchError::Hip(
-                "indexed attention compress is zero".into(),
-            ));
-        }
-        let complete = final_position / self.compress;
-        let selected_len = match self.mode {
-            IndexedAttentionMode::Full => {
-                let budget_blocks = self.budget / self.compress;
-                (budget_blocks.min(complete) * self.compress + final_position
-                    - complete * self.compress)
-                    .min(self.state.selected_capacity)
-            }
-            IndexedAttentionMode::AppendOnly => 0,
-            // The reuse kernel keeps the prior rows (all before this
-            // position) and appends this one; a dropped row pads with -1,
-            // which the attention skips exactly.
-            IndexedAttentionMode::ReuseSelection { .. } => (self.state.selected_len + 1)
-                .min(self.state.selected_capacity)
-                .min(final_position),
-        };
-        Ok((
-            final_position,
-            final_position,
-            complete,
-            selected_len,
-            final_position,
-        ))
+        indexed_next_lengths(
+            &self.mode,
+            self.state.position,
+            self.state.selected_len,
+            self.state.selected_capacity,
+            self.budget,
+            self.compress,
+            rows,
+        )
     }
+}
+
+/// The lengths a QSA step over `rows` rows commits, from the layer's state
+/// alone (`position`, `selected_len`, `selected_capacity`) so a caller can
+/// derive the commit without building the step.
+pub fn indexed_next_lengths(
+    mode: &IndexedAttentionMode<'_>,
+    position: usize,
+    selected_len: usize,
+    selected_capacity: usize,
+    budget: usize,
+    compress: usize,
+    rows: usize,
+) -> Result<(usize, usize, usize, usize, usize), DispatchError> {
+    let final_position = position
+        .checked_add(rows)
+        .ok_or_else(|| DispatchError::Hip("indexed attention position overflows".into()))?;
+    if compress == 0 {
+        return Err(DispatchError::Hip(
+            "indexed attention compress is zero".into(),
+        ));
+    }
+    let complete = final_position / compress;
+    let selected_len = match mode {
+        IndexedAttentionMode::Full => {
+            let budget_blocks = budget / compress;
+            (budget_blocks.min(complete) * compress + final_position - complete * compress)
+                .min(selected_capacity)
+        }
+        IndexedAttentionMode::AppendOnly => 0,
+        // The reuse kernel keeps the prior rows (all before this
+        // position) and appends this one; a dropped row pads with -1,
+        // which the attention skips exactly.
+        IndexedAttentionMode::ReuseSelection { .. } => (selected_len + 1)
+            .min(selected_capacity)
+            .min(final_position),
+    };
+    Ok((
+        final_position,
+        final_position,
+        complete,
+        selected_len,
+        final_position,
+    ))
 }
 
 /// Developer observer of the QSA reference harness: called with `(gpu, qsa
