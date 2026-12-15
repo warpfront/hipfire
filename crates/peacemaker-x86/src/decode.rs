@@ -9,8 +9,8 @@
 
 use crate::table::{self, ROWS};
 use crate::{
-    Base, Choices, Error, Family, Field, FormId, Inst, Map, Mem, ModRm, Operand, OperandClass, Pp,
-    Prefix, Reg, Result, Row, Slot, Stage, Width,
+    Base, Choices, Error, Family, Field, Inst, Map, Mem, ModRm, Operand, OperandClass, Pp, Prefix,
+    Reg, Result, Row, Slot, Stage, Width,
 };
 
 fn err<T>(reason: impl Into<String>) -> Result<T> {
@@ -156,6 +156,7 @@ fn mkreg(class: OperandClass, n: u8) -> Result<Operand> {
         OperandClass::X => Reg::x(n)?,
         OperandClass::Y => Reg::y(n)?,
         OperandClass::Z => Reg::z(n)?,
+        OperandClass::Gpr(w) => Reg::gpr(n, w)?,
         _ => return err(format!("register class {class:?} is not decodable")),
     };
     Ok(Operand::Reg(r))
@@ -169,8 +170,15 @@ fn rm_class(row: &Row) -> Option<OperandClass> {
         .map(|i| row.id().classes()[i])
 }
 
-/// Decode exactly one A-form instruction from the start of `bytes`; returns the
-/// typed instruction and its length in bytes.
+fn is_legacy_prefix(b: u8) -> bool {
+    matches!(
+        b,
+        0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+    )
+}
+
+/// Decode exactly one instruction (an A or R form) from the start of `bytes`;
+/// returns the typed instruction and its length in bytes.
 pub fn one(bytes: &[u8]) -> Result<(Inst, u8)> {
     let lim = bytes.len().min(15);
     let mut c = Cur {
@@ -178,33 +186,145 @@ pub fn one(bytes: &[u8]) -> Result<(Inst, u8)> {
         pos: 0,
         whole: bytes.len(),
     };
-    let first = c.u8()?;
-    match first {
-        0xc3 => {
-            let row = table::row(FormId::Ret);
-            let ch = Choices::new(
-                Prefix::Legacy,
-                &[],
-                false,
-                0,
-                false,
-                0,
-                Width::None,
-                Width::None,
-                None,
-                false,
-                false,
-                0,
-            )?;
-            Ok((Inst::new(row, [None; 4], ch)?, 1))
+    let mut legacy: Vec<u8> = Vec::new();
+    let mut first = c.u8()?;
+    while is_legacy_prefix(first) {
+        if legacy.len() == 14 {
+            return err("instruction exceeds 15 bytes");
         }
-        0xc4 | 0xc5 | 0x62 => vex_evex(first, &mut c),
-        0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 => {
-            err(format!("legacy prefix {first:#04x} before an A form"))
-        }
-        0x40..=0x4f => err(format!("REX prefix {first:#04x} before an A form")),
-        _ => err(format!("unknown opcode {first:#04x}")),
+        legacy.push(first);
+        first = c.u8()?;
     }
+    let mut rex = None;
+    if (0x40..=0x4f).contains(&first) {
+        rex = Some(first);
+        first = c.u8()?;
+        if is_legacy_prefix(first) || (0x40..=0x4f).contains(&first) {
+            return err("REX prefix is not immediately before the opcode");
+        }
+    }
+    match first {
+        0xc4 | 0xc5 | 0x62 => {
+            if !legacy.is_empty() {
+                return err(format!("legacy prefix {:#04x} before VEX/EVEX", legacy[0]));
+            }
+            if let Some(r) = rex {
+                return err(format!("REX prefix {r:#04x} before VEX/EVEX"));
+            }
+            vex_evex(first, &mut c)
+        }
+        0x0f => {
+            let op = c.u8()?;
+            legacy_form(Map::M0f, op, &legacy, rex, &mut c)
+        }
+        _ => legacy_form(Map::Primary, first, &legacy, rex, &mut c),
+    }
+}
+
+/// A legacy-family row: legacy prefix sequence, optional REX, Primary or 0F
+/// map, optional ModRM, immediate or relative displacement.
+fn legacy_form(
+    map: Map,
+    opcode: u8,
+    legacy: &[u8],
+    rex: Option<u8>,
+    c: &mut Cur,
+) -> Result<(Inst, u8)> {
+    let mut cand: Vec<&'static Row> = ROWS
+        .iter()
+        .filter(|r| r.family() == Family::Legacy && r.map() == map && r.opcode() == opcode)
+        .collect();
+    if cand.is_empty() {
+        return err(format!("unknown opcode {opcode:#04x} in map {map:?}"));
+    }
+    cand.retain(|r| {
+        legacy
+            .iter()
+            .all(|b| table::admitted_legacy(r.id()).contains(b))
+    });
+    if cand.is_empty() {
+        return err(format!(
+            "legacy prefix sequence {legacy:02x?} is not admitted for opcode {opcode:#04x}"
+        ));
+    }
+    cand.retain(|r| rex.is_none() || !r.id().is_authored());
+    if cand.is_empty() {
+        return err(format!(
+            "REX prefix is not admitted for opcode {opcode:#04x}"
+        ));
+    }
+    cand.retain(|r| match r.pp() {
+        Pp::None => true,
+        Pp::P66 => legacy.contains(&0x66),
+        Pp::F3 => legacy.contains(&0xf3),
+        Pp::F2 => legacy.contains(&0xf2),
+    });
+    if cand.is_empty() {
+        return err(format!(
+            "mandatory prefix for opcode {opcode:#04x} is absent from the legacy sequence"
+        ));
+    }
+    let w = rex.is_some_and(|r| r & 8 != 0);
+    cand.retain(|r| match r.w() {
+        Field::Fixed(v) => (v == 1) == w,
+        Field::Ignored => true,
+    });
+    if cand.is_empty() {
+        return err(format!(
+            "no form for opcode {opcode:#04x} with REX.W={}",
+            u8::from(w)
+        ));
+    }
+    let has_modrm = cand[0].modrm() != ModRm::None;
+    cand.retain(|r| (r.modrm() != ModRm::None) == has_modrm);
+    let mut modrm = 0u8;
+    if has_modrm {
+        modrm = c.u8()?;
+        let (md, reg) = (modrm >> 6, modrm >> 3 & 7);
+        cand.retain(|r| {
+            let digit_ok = match r.modrm() {
+                ModRm::Digit(d) => d == reg,
+                ModRm::RegRm => true,
+                _ => false,
+            };
+            let direct_ok = match rm_class(r) {
+                Some(OperandClass::Mem(_) | OperandClass::Agen) => md != 3,
+                Some(_) => md == 3,
+                None => false,
+            };
+            digit_ok && direct_ok
+        });
+    }
+    let row = match cand.as_slice() {
+        [r] => *r,
+        [] => {
+            return err(format!(
+                "no form matches opcode {opcode:#04x} with this ModRM"
+            ))
+        }
+        _ => return err(format!("ambiguous forms for opcode {opcode:#04x}")),
+    };
+    let r = rex.unwrap_or(0);
+    let h = Head {
+        prefix: if rex.is_some() {
+            Prefix::Rex
+        } else {
+            Prefix::Legacy
+        },
+        map,
+        pp: Pp::None,
+        w,
+        ll: 0,
+        r: r & 4 != 0,
+        x: r & 2 != 0,
+        b: r & 1 != 0,
+        rp: false,
+        vnum: 0,
+        mask: 0,
+        zero: false,
+        bcst: false,
+    };
+    finish(c, row, &h, modrm, legacy)
 }
 
 fn vex_evex(first: u8, c: &mut Cur) -> Result<(Inst, u8)> {
@@ -253,7 +373,7 @@ fn vex_evex(first: u8, c: &mut Cur) -> Result<(Inst, u8)> {
                 _ => false,
             };
             let direct_ok = match rm_class(r) {
-                Some(OperandClass::Mem(_)) => md != 3,
+                Some(OperandClass::Mem(_) | OperandClass::Agen) => md != 3,
                 Some(_) => md == 3,
                 None => false,
             };
@@ -269,12 +389,25 @@ fn vex_evex(first: u8, c: &mut Cur) -> Result<(Inst, u8)> {
         }
         _ => return err(format!("ambiguous forms for opcode {opcode:#04x}")),
     };
+    finish(c, row, &h, modrm, &[])
+}
+
+/// Everything after row selection: SIB/displacement, immediate, operands and
+/// the preserved choices. `modrm` is meaningful only for a row with ModRM.
+fn finish(
+    c: &mut Cur,
+    row: &'static Row,
+    h: &Head,
+    modrm: u8,
+    legacy: &[u8],
+) -> Result<(Inst, u8)> {
+    let evex = h.prefix == Prefix::Evex;
+    let has_modrm = row.modrm() != ModRm::None;
 
     // Vvvv / V' not consumed: reserved unless "unused" value.
     if !row.slots().contains(&Slot::Vvvv) && h.vnum != 0 {
         return err("vvvv/V' must be unused (1111) for a form without a vvvv operand");
     }
-
     let mut sib = false;
     let mut ss_no_index = 0u8;
     let mut disp_w = Width::None;
@@ -367,14 +500,25 @@ fn vex_evex(first: u8, c: &mut Cur) -> Result<(Inst, u8)> {
             Slot::Rm => match mem_parts {
                 None => Some(mkreg(classes[i], rm_reg)?),
                 Some((base, index, scale, disp)) => {
-                    let OperandClass::Mem(n) = classes[i] else {
-                        return err("memory operand where the form takes a register");
+                    let n = match classes[i] {
+                        OperandClass::Mem(n) => n,
+                        OperandClass::Agen => 0,
+                        _ => return err("memory operand where the form takes a register"),
                     };
                     Some(Operand::Mem(Mem::new(base, index, scale, disp, n)?))
                 }
             },
             Slot::Imm => Some(Operand::Imm(imm)),
-            Slot::OpcodeReg | Slot::Rel => return err("slot kind is not decodable by A forms"),
+            Slot::Rel => Some(Operand::Rel(match row.imm() {
+                Width::B8 => i32::from(imm as u8 as i8),
+                Width::B32 => imm as u32 as i32,
+                w => {
+                    return err(format!(
+                        "relative displacement width {w:?} is not decodable"
+                    ))
+                }
+            })),
+            Slot::OpcodeReg => return err("slot kind is not decodable"),
         };
     }
 
@@ -387,7 +531,7 @@ fn vex_evex(first: u8, c: &mut Cur) -> Result<(Inst, u8)> {
 
     let ch = Choices::new(
         h.prefix,
-        &[],
+        legacy,
         h.w,
         h.ll,
         sib,
@@ -748,5 +892,373 @@ mod tests {
         rej("62f17c085bd2", "no A form");
         // Register-direct form of the memory-only broadcast row.
         rej("62d2f55883c1", "no A form");
+    }
+
+    // ---- R rows: the qt53 fixture. ----
+
+    use crate::{FormId, GprWidth};
+
+    const OBJ: &[u8] = include_bytes!("../tests/fixtures/qt53.o");
+    const FUNC_OFF: usize = 144;
+    const FUNC_LEN: usize = 1037;
+
+    fn receipt() -> Vec<(u64, usize, String, String)> {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/qt53-forms.json")).unwrap();
+        v["instructions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["pc"].as_u64().unwrap(),
+                    i["len"].as_u64().unwrap() as usize,
+                    i["bytes"].as_str().unwrap().to_string(),
+                    i["text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn gpr(name: &str) -> Option<Reg> {
+        const Q: [&str; 8] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"];
+        const D: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+        let hi = |s: &str| s.parse::<u8>().ok().filter(|n| (8..16).contains(n));
+        if let Some(i) = Q.iter().position(|n| *n == name) {
+            return Some(Reg::Gpr(i as u8, GprWidth::W64));
+        }
+        if let Some(i) = D.iter().position(|n| *n == name) {
+            return Some(Reg::Gpr(i as u8, GprWidth::W32));
+        }
+        let n = name.strip_prefix('r')?;
+        match n.strip_suffix('d') {
+            Some(d) => hi(d).map(|i| Reg::Gpr(i, GprWidth::W32)),
+            None => hi(n).map(|i| Reg::Gpr(i, GprWidth::W64)),
+        }
+    }
+
+    fn vreg(name: &str) -> Option<Reg> {
+        let (ctor, n): (fn(u8) -> Result<Reg>, &str) = if let Some(n) = name.strip_prefix("xmm") {
+            (Reg::x, n)
+        } else if let Some(n) = name.strip_prefix("ymm") {
+            (Reg::y, n)
+        } else {
+            (Reg::z, name.strip_prefix("zmm")?)
+        };
+        ctor(n.parse().ok()?).ok()
+    }
+
+    fn number(t: &str) -> i64 {
+        let (neg, t) = match t.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, t),
+        };
+        let v = match t.strip_prefix("0x") {
+            Some(h) => i64::from_str_radix(h, 16).unwrap(),
+            None => t.parse().unwrap(),
+        };
+        if neg {
+            -v
+        } else {
+            v
+        }
+    }
+
+    /// `[rdx + 0x3c0]`, `qword ptr [rcx + 4*r9]`, `word ptr cs:[rax + rax]`, ...
+    fn text_mem(tok: &str) -> Operand {
+        let tok = tok.split('{').next().unwrap();
+        let (size, rest) = match tok.split_once(" ptr ") {
+            Some((s, r)) => (s, r),
+            None => ("", tok),
+        };
+        let bytes = match size {
+            "" => 0,
+            "word" => 2,
+            "dword" => 4,
+            "qword" => 8,
+            "xmmword" => 16,
+            "ymmword" => 32,
+            "zmmword" => 64,
+            s => panic!("size {s}"),
+        };
+        let inner = rest
+            .split_once('[')
+            .and_then(|(_, r)| r.strip_suffix(']'))
+            .unwrap();
+        let mut base = Base::None;
+        let mut index = None;
+        let mut scale = 1u8;
+        let mut disp = 0i64;
+        let mut sign = 1i64;
+        for t in inner.split_whitespace() {
+            match t {
+                "+" => sign = 1,
+                "-" => sign = -1,
+                "rip" => base = Base::Rip,
+                _ if t.contains('*') => {
+                    let (s, r) = t.split_once('*').unwrap();
+                    scale = s.parse().unwrap();
+                    let Some(Reg::Gpr(i, _)) = gpr(r) else {
+                        panic!("{t}")
+                    };
+                    index = Some(i);
+                }
+                _ => match gpr(t) {
+                    Some(Reg::Gpr(i, _)) if base == Base::None => base = Base::Gpr(i),
+                    Some(Reg::Gpr(i, _)) => index = Some(i),
+                    _ => disp = sign * number(t),
+                },
+            }
+        }
+        Operand::Mem(Mem::new(base, index, scale, disp as i32, bytes).unwrap())
+    }
+
+    /// The form and operands an R-witness text shows (`None`: an A form).
+    fn expected(pc: u64, len: usize, text: &str) -> Option<(FormId, [Option<Operand>; 4])> {
+        use FormId::*;
+        let text = text.split('#').next().unwrap().trim();
+        let (mn, ops) = text.split_once(' ').unwrap_or((text, ""));
+        let toks: Vec<&str> = if ops.is_empty() {
+            vec![]
+        } else {
+            ops.split(", ").collect()
+        };
+        let reg =
+            |t: &str| Operand::Reg(gpr(t).or_else(|| vreg(t)).unwrap_or_else(|| panic!("{t}")));
+        let rm = |t: &str| {
+            if t.contains('[') {
+                text_mem(t)
+            } else {
+                reg(t)
+            }
+        };
+        // Address-only operands carry no access width.
+        let agen = |t: &str| match text_mem(t) {
+            Operand::Mem(m) => {
+                Operand::Mem(Mem::new(m.base(), m.index(), m.scale(), m.disp(), 0).unwrap())
+            }
+            o => o,
+        };
+        let imm_of =
+            |t: &str, bits: u32| Operand::Imm(number(t) as u64 & (u64::MAX >> (64 - bits)));
+        let rel = |t: &str| {
+            let target = number(t.split(' ').next().unwrap());
+            Operand::Rel((target - (pc as i64 + len as i64)) as i32)
+        };
+        let args = |v: &[Operand]| {
+            let mut a = [None; 4];
+            for (i, o) in v.iter().enumerate() {
+                a[i] = Some(*o);
+            }
+            a
+        };
+        let t = &toks;
+        Some(match mn {
+            "mov" => (MovRm64R64, args(&[reg(t[0]), reg(t[1])])),
+            "shr" => (ShrRm64I8, args(&[reg(t[0]), imm_of(t[1], 8)])),
+            "shl" => (ShlRm64I8, args(&[reg(t[0]), imm_of(t[1], 8)])),
+            "cmp" if gpr(t[1]).is_some() => (CmpRm64R64, args(&[reg(t[0]), reg(t[1])])),
+            "cmp" => (CmpRm64I32, args(&[reg(t[0]), imm_of(t[1], 32)])),
+            "add" if (-128..128).contains(&number(t[1])) => {
+                (AddRm64I8, args(&[reg(t[0]), imm_of(t[1], 8)]))
+            }
+            "add" => (AddRm64I32, args(&[reg(t[0]), imm_of(t[1], 32)])),
+            "lea" => (LeaR64M, args(&[reg(t[0]), agen(t[1])])),
+            "xor" => (XorRm32R32, args(&[reg(t[0]), reg(t[1])])),
+            "nop" => (NopRm16, args(&[agen(t[0])])),
+            "jb" => (JbRel32, args(&[rel(t[0])])),
+            "jae" => (JaeRel32, args(&[rel(t[0])])),
+            "jmp" => (JmpRel8, args(&[rel(t[0])])),
+            "ret" => (Ret, args(&[])),
+            "vxorps" => (VxorpsXXX, args(&[reg(t[0]), reg(t[1]), reg(t[2])])),
+            "vmulps" => (VmulpsXXX, args(&[reg(t[0]), reg(t[1]), reg(t[2])])),
+            "vmovdqa64" => (Vmovdqa64Zm, args(&[reg(t[0]), rm(t[1])])),
+            "vmovsd" => (VmovsdXm, args(&[reg(t[0]), rm(t[1])])),
+            "vfmadd132ps" => (Vfmadd132psZZm, args(&[reg(t[0]), reg(t[1]), rm(t[2])])),
+            "vinsertps" => (
+                VinsertpsXXXi,
+                args(&[reg(t[0]), reg(t[1]), reg(t[2]), imm_of(t[3], 8)]),
+            ),
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn every_r_witness_decodes_to_the_form_and_operands_its_text_shows() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (pc, len, bytes, text) in receipt() {
+            let Some((id, args)) = expected(pc, len, &text) else {
+                continue;
+            };
+            let (i, n) = dec(&bytes);
+            assert_eq!(usize::from(n), len, "{text}");
+            assert_eq!(i.id(), id, "{text}");
+            assert_eq!(i.args(), &args, "{text}");
+            seen.insert(id);
+        }
+        // Every fixture R row except the synthetic call, plus the A `ret`.
+        let want: std::collections::BTreeSet<FormId> = FormId::R
+            .into_iter()
+            .filter(|i| *i != FormId::CallRel32)
+            .chain([FormId::Ret])
+            .collect();
+        assert_eq!(seen, want);
+    }
+
+    #[test]
+    fn whole_function_decodes_sequentially_to_the_receipt() {
+        let f = &OBJ[FUNC_OFF..FUNC_OFF + FUNC_LEN];
+        let r = receipt();
+        assert_eq!(r.len(), 166);
+        let mut pc = 0usize;
+        for (rpc, rlen, rbytes, text) in &r {
+            assert_eq!(pc as u64, *rpc, "{text}");
+            let (i, n) = one(&f[pc..]).unwrap_or_else(|e| panic!("pc {pc} {text}: {e}"));
+            assert_eq!(usize::from(n), *rlen, "{text}");
+            let want = hex(rbytes);
+            assert_eq!(&f[pc..pc + usize::from(n)], &want[..], "{text}");
+            let e = crate::encode::one(&i).unwrap_or_else(|e| panic!("pc {pc} {text}: {e}"));
+            assert_eq!(e.as_bytes(), &want[..], "{text}");
+            pc += usize::from(n);
+        }
+        assert_eq!(pc, FUNC_LEN);
+    }
+
+    #[test]
+    fn every_proper_prefix_of_an_r_witness_is_truncated() {
+        for (_, _, bytes, text) in receipt() {
+            let b = hex(&bytes);
+            for n in 0..b.len() {
+                let e = one(&b[..n]).expect_err(&text);
+                assert_eq!(e.stage, Stage::Decode, "{text}[..{n}]");
+                assert!(
+                    e.reason.contains("truncated"),
+                    "{text}[..{n}]: {}",
+                    e.reason
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn call_rel32_round_trips() {
+        for (s, rel) in [
+            ("e810000000", 16),
+            ("e8f0ffffff", -16),
+            ("e800000000", 0),
+            ("e8ffffff7f", i32::MAX),
+            ("e800000080", i32::MIN),
+        ] {
+            let i = check(s, FormId::CallRel32, [Some(Operand::Rel(rel)), N, N, N]);
+            assert_eq!(i.choices().prefix(), Prefix::Legacy);
+            assert_eq!(crate::encode::one(&i).unwrap().as_bytes(), &hex(s)[..]);
+        }
+    }
+
+    #[test]
+    fn legacy_row_witnesses_beyond_the_fixture() {
+        let rax = Some(Operand::Reg(Reg::Gpr(0, GprWidth::W64)));
+        // Signed immediates keep their raw bits; negative displacements.
+        check("4883c0ff", FormId::AddRm64I8, [rax, imm(0xff), N, N]);
+        check("ebfe", FormId::JmpRel8, [Some(Operand::Rel(-2)), N, N, N]);
+        // Memory operand of an address-only form: base + disp8, SIB, RIP.
+        let lea = |bytes: &str, mem: Option<Operand>| {
+            check(
+                bytes,
+                FormId::LeaR64M,
+                [Some(Operand::Reg(Reg::Gpr(8, GprWidth::W64))), mem, N, N],
+            )
+        };
+        lea("4c8d4510", m(Base::Gpr(5), None, 1, 16, 0));
+        lea("4c8d0500000000", m(Base::Rip, None, 1, 0, 0));
+        lea("4c8d0424", m(Base::Gpr(4), None, 1, 0, 0));
+        lea("4e8d04a0", m(Base::Gpr(0), Some(12), 4, 0, 0));
+        // REX preserved: bare 40, ignored R/X, W on a W-ignored row.
+        let c = |s: &str| *dec(s).0.choices();
+        let r = c("4031c9");
+        assert_eq!(
+            (r.prefix(), r.w(), r.ignored_ext()),
+            (Prefix::Rex, false, 0)
+        );
+        assert_eq!(c("4231c9").ignored_ext(), 0b010);
+        assert_eq!(c("4cc1e807").ignored_ext(), 0b001);
+        assert_eq!(c("4531c9").ignored_ext(), 0);
+        let r = c("4feb00");
+        assert_eq!((r.w(), r.ignored_ext()), (true, 0b111));
+        assert_eq!(c("eb00").prefix(), Prefix::Legacy);
+        // The multi-byte NOP keeps its exact prefix order.
+        let (i, n) = dec("66662e0f1f840000000000");
+        assert_eq!((i.id(), n), (FormId::NopRm16, 11));
+        assert_eq!(i.choices().legacy(), &[0x66, 0x66, 0x2e]);
+        let (i, n) = dec("6666666666662e0f1f840000000000");
+        assert_eq!((i.id(), n), (FormId::NopRm16, 15));
+        assert_eq!(i.choices().legacy().len(), 7);
+        assert_eq!(dec("660f1f00").0.args()[0], m(Base::Gpr(0), None, 1, 0, 0));
+        assert_eq!(dec("2e660f1f00").0.choices().legacy(), &[0x2e, 0x66]);
+    }
+
+    #[test]
+    fn rejects_unadmitted_or_misplaced_legacy_prefixes_and_rex() {
+        // Prefix not admitted for the row.
+        for s in [
+            "664889f0",
+            "f34889f0",
+            "2e4889f0",
+            "674889f0",
+            "f04889f0",
+            "66e800000000",
+            "66eb00",
+            "f30f1f00",
+            "3e660f1f00",
+            "64660f1f00",
+            "67660f1f00",
+            "f0660f1f00",
+            "f2660f1f00",
+            "66c5f877",
+        ] {
+            rej(s, "legacy prefix");
+        }
+        // REX not immediately before the opcode.
+        rej("48660f1f00", "REX");
+        rej("48662e0f1f00", "REX");
+        rej("404889f0", "REX");
+        rej("48c5f877", "REX");
+        rej("4062f27d48581500000000", "REX");
+        rej("48c4e17877", "REX");
+        // The mandatory prefix of a pp row.
+        rej("0f1f00", "mandatory prefix");
+        rej("2e0f1f00", "mandatory prefix");
+        // /digit mismatch.
+        rej("48c1f807", "ModRM");
+        rej("4881c8ff000000", "ModRM");
+        rej("4883f001", "ModRM");
+        rej("48c1c007", "ModRM");
+        rej("660f1f08", "ModRM");
+    }
+
+    #[test]
+    fn rejects_wrong_w_and_shapes() {
+        // Wrong REX.W for a Fixed row.
+        rej("89f0", "REX.W");
+        rej("4831c9", "REX.W");
+        rej("66480f1f00", "REX.W");
+        rej("488b00", "unknown opcode");
+        // Memory where the row takes a register.
+        rej("488900", "ModRM");
+        rej("3100", "ModRM");
+        // Register-direct form of a memory-only row.
+        rej("488dc0", "ModRM");
+        rej("660f1fc0", "ModRM");
+        // Unknown map-0F opcodes and three-byte maps.
+        rej("0f05", "unknown opcode");
+        rej("0f3800c0", "unknown opcode");
+    }
+
+    #[test]
+    fn sixteen_byte_nop_exceeds_fifteen_bytes() {
+        rej("666666666666662e0f1f840000000000", "exceeds 15");
+        rej("66666666666666666666666666666666", "exceeds 15");
+        let e = one(&hex("6666666666662e0f1f84000000")).unwrap_err();
+        assert!(e.reason.contains("truncated"), "{}", e.reason);
     }
 }

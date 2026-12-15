@@ -191,11 +191,26 @@ pub fn one(inst: &Inst) -> Result<Encoded> {
     let family = row.family();
     let evex = family == Family::Evex;
 
-    if !c.legacy().is_empty() {
+    if family == Family::Legacy && !id.is_authored() {
+        let admitted = table::admitted_legacy(id);
+        if c.legacy().iter().any(|b| !admitted.contains(b)) {
+            return fail(id, "legacy prefix byte not admitted for this row");
+        }
+        let need = match row.pp() {
+            Pp::None => None,
+            Pp::P66 => Some(0x66),
+            Pp::F3 => Some(0xf3),
+            Pp::F2 => Some(0xf2),
+        };
+        if need.is_some_and(|b| !c.legacy().contains(&b)) {
+            return fail(id, "the row's mandatory prefix is missing");
+        }
+    } else if !c.legacy().is_empty() {
         return fail(id, "legacy prefix bytes are not admitted on A rows");
     }
     match (family, c.prefix()) {
         (Family::Legacy, Prefix::Legacy) => {}
+        (Family::Legacy, Prefix::Rex) if !id.is_authored() => {}
         (Family::Legacy, Prefix::Rex) => return fail(id, "REX is not admitted on A rows"),
         (Family::Vex, Prefix::Vex2 | Prefix::Vex3) | (Family::Evex, Prefix::Evex) => {}
         (_, p) => return fail(id, format!("prefix {p:?} does not fit family {family:?}")),
@@ -206,14 +221,14 @@ pub fn one(inst: &Inst) -> Result<Encoded> {
 
     // Slots → operands.
     let has_modrm = match row.modrm() {
-        ModRm::RegRm => true,
+        ModRm::RegRm | ModRm::Digit(_) => true,
         ModRm::None => false,
         other => {
             return Err(Error::new(
                 Stage::Unsupported,
                 0,
                 0,
-                format!("{id:?}: ModRM form {other:?} is not an A form"),
+                format!("{id:?}: ModRM form {other:?} is not encodable"),
             ))
         }
     };
@@ -225,6 +240,7 @@ pub fn one(inst: &Inst) -> Result<Encoded> {
             (Slot::Vvvv, Some(Operand::Reg(r))) => vvvv = Some(number(*r)),
             (Slot::Rm, Some(op @ (Operand::Reg(_) | Operand::Mem(_)))) => rm = Some(*op),
             (Slot::Imm, Some(Operand::Imm(v))) => imm = Some(*v),
+            (Slot::Rel, Some(Operand::Rel(v))) => imm = Some(u64::from(*v as u32)),
             (s, _) => {
                 return Err(Error::new(
                     Stage::Unsupported,
@@ -235,7 +251,8 @@ pub fn one(inst: &Inst) -> Result<Encoded> {
             }
         }
     }
-    if has_modrm != (reg.is_some() && rm.is_some()) {
+    let want_reg = row.modrm() == ModRm::RegRm;
+    if has_modrm != rm.is_some() || want_reg != reg.is_some() {
         return fail(id, "ModRM presence disagrees with the row's slots");
     }
     let rm_reg = match rm {
@@ -268,17 +285,11 @@ pub fn one(inst: &Inst) -> Result<Encoded> {
         _ => {}
     }
     if family == Family::Legacy {
-        if c.w()
-            || c.ll() != 0
-            || c.sib()
-            || c.disp() != Width::None
-            || c.mask().is_some()
-            || c.zero()
-            || c.b()
-            || c.ignored_ext() != 0
-            || c.sib_scale_if_no_index() != 0
-        {
+        if c.ll() != 0 || c.mask().is_some() || c.zero() || c.b() {
             return fail(id, "non-default choices on a legacy row");
+        }
+        if c.prefix() == Prefix::Legacy && c.w() {
+            return fail(id, "REX.W requires a REX prefix");
         }
     } else if c.ll() > ll_max {
         return fail(id, "L'L out of range");
@@ -292,7 +303,10 @@ pub fn one(inst: &Inst) -> Result<Encoded> {
     // Operand-derived extension bits (architectural polarity).
     let mut ext = 0u8;
     let mut consumed = 0u8;
-    let mut modrm_reg = 0u8;
+    let mut modrm_reg = match row.modrm() {
+        ModRm::Digit(d) => d,
+        _ => 0,
+    };
     let mut vvvv_n = 0u8;
     let mut v_hi = false;
     if let Some(n) = reg {
@@ -404,6 +418,7 @@ pub fn one(inst: &Inst) -> Result<Encoded> {
     };
     let inv = |mask: u8| u8::from(ext & mask == 0);
     let mut out: Vec<u8> = Vec::with_capacity(15);
+    out.extend_from_slice(c.legacy());
     match c.prefix() {
         Prefix::Vex2 => {
             if row.map() != Map::M0f {
@@ -435,8 +450,17 @@ pub fn one(inst: &Inst) -> Result<Encoded> {
             out.push(u8::from(c.w()) << 7 | (!vvvv_n & 15) << 3 | 1 << 2 | pp_bits(row.pp()));
             out.push(c.ll() << 5 | u8::from(c.b()) << 4 | u8::from(!v_hi) << 3);
         }
-        Prefix::Legacy => {}
-        Prefix::Rex => unreachable!("rejected above"),
+        Prefix::Legacy => {
+            if ext != 0 || c.w() {
+                return fail(id, "REX bits are set but the prefix kind is not REX");
+            }
+        }
+        Prefix::Rex => {
+            out.push(0x40 | u8::from(c.w()) << 3 | (ext & R) << 2 | (ext & X) | (ext & B) >> 2)
+        }
+    }
+    if row.map() == Map::M0f && family == Family::Legacy {
+        out.push(0x0f);
     }
     out.push(row.opcode());
     if has_modrm {
@@ -1605,5 +1629,342 @@ mod tests {
         let g = Some(Operand::Reg(Reg::Gpr(1, GprWidth::W64)));
         let c = Choices::canonical(Prefix::Vex3);
         assert!(Inst::new(row, a3(g, y(2), y(3)), c).is_err());
+    }
+
+    // ---- R rows. ----
+
+    fn q(i: u8) -> Option<Operand> {
+        Some(Operand::Reg(Reg::Gpr(i, GprWidth::W64)))
+    }
+    fn d(i: u8) -> Option<Operand> {
+        Some(Operand::Reg(Reg::Gpr(i, GprWidth::W32)))
+    }
+    fn rel(v: i32) -> Option<Operand> {
+        Some(Operand::Rel(v))
+    }
+
+    /// Legacy-family choices: `legacy` bytes, `prefix`, `W`, SIB/disp, ignored bits.
+    fn lch(
+        id: FormId,
+        prefix: Prefix,
+        legacy: &[u8],
+        w: bool,
+        sib: bool,
+        disp: Width,
+        ign: u8,
+    ) -> Choices {
+        Choices::new(
+            prefix,
+            legacy,
+            w,
+            0,
+            sib,
+            0,
+            disp,
+            table::row(id).imm(),
+            None,
+            false,
+            false,
+            ign,
+        )
+        .unwrap()
+    }
+
+    fn plain(id: FormId, prefix: Prefix, w: bool) -> Choices {
+        lch(id, prefix, &[], w, false, Width::None, 0)
+    }
+
+    #[test]
+    fn r_rows_encode_their_witness_bytes() {
+        use FormId::*;
+        let nop_mem = mem(Base::Gpr(0), Some(0), 1, 0, 0);
+        let cases: Vec<(Inst, &str)> = vec![
+            (
+                inst(
+                    MovRm64R64,
+                    a2(q(0), q(6)),
+                    plain(MovRm64R64, Prefix::Rex, true),
+                ),
+                "4889f0",
+            ),
+            (
+                inst(
+                    XorRm32R32,
+                    a2(d(9), d(9)),
+                    plain(XorRm32R32, Prefix::Rex, false),
+                ),
+                "4531c9",
+            ),
+            (
+                inst(
+                    XorRm32R32,
+                    a2(d(1), d(1)),
+                    plain(XorRm32R32, Prefix::Legacy, false),
+                ),
+                "31c9",
+            ),
+            (
+                inst(
+                    ShrRm64I8,
+                    a2(q(0), imm(7)),
+                    plain(ShrRm64I8, Prefix::Rex, true),
+                ),
+                "48c1e807",
+            ),
+            (
+                inst(
+                    ShlRm64I8,
+                    a2(q(0), imm(6)),
+                    plain(ShlRm64I8, Prefix::Rex, true),
+                ),
+                "48c1e006",
+            ),
+            (
+                inst(
+                    CmpRm64I32,
+                    a2(q(6), imm(0x100)),
+                    plain(CmpRm64I32, Prefix::Rex, true),
+                ),
+                "4881fe00010000",
+            ),
+            (
+                inst(
+                    AddRm64I32,
+                    a2(q(6), imm(0x400)),
+                    plain(AddRm64I32, Prefix::Rex, true),
+                ),
+                "4881c600040000",
+            ),
+            (
+                inst(
+                    AddRm64I8,
+                    a2(q(0), imm(0xff)),
+                    plain(AddRm64I8, Prefix::Rex, true),
+                ),
+                "4883c0ff",
+            ),
+            (
+                inst(
+                    CmpRm64R64,
+                    a2(q(1), q(2)),
+                    plain(CmpRm64R64, Prefix::Rex, true),
+                ),
+                "4839d1",
+            ),
+            (
+                inst(
+                    JbRel32,
+                    a2(rel(0x3e7), None),
+                    plain(JbRel32, Prefix::Legacy, false),
+                ),
+                "0f82e7030000",
+            ),
+            (
+                inst(
+                    JaeRel32,
+                    a2(rel(0x15e), None),
+                    plain(JaeRel32, Prefix::Legacy, false),
+                ),
+                "0f835e010000",
+            ),
+            (
+                inst(
+                    JmpRel8,
+                    a2(rel(-22), None),
+                    plain(JmpRel8, Prefix::Legacy, false),
+                ),
+                "ebea",
+            ),
+            (
+                inst(
+                    CallRel32,
+                    a2(rel(16), None),
+                    plain(CallRel32, Prefix::Legacy, false),
+                ),
+                "e810000000",
+            ),
+            (
+                inst(
+                    CallRel32,
+                    a2(rel(-16), None),
+                    plain(CallRel32, Prefix::Legacy, false),
+                ),
+                "e8f0ffffff",
+            ),
+            (
+                inst(
+                    LeaR64M,
+                    a2(q(6), mem(Base::Gpr(2), None, 1, 0x3c0, 0)),
+                    lch(LeaR64M, Prefix::Rex, &[], true, false, Width::B32, 0),
+                ),
+                "488db2c0030000",
+            ),
+            (
+                inst(
+                    NopRm16,
+                    a2(nop_mem, None),
+                    lch(
+                        NopRm16,
+                        Prefix::Legacy,
+                        &[0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2e],
+                        false,
+                        true,
+                        Width::B32,
+                        0,
+                    ),
+                ),
+                "6666666666662e0f1f840000000000",
+            ),
+            (
+                inst(
+                    NopRm16,
+                    a2(at(0, 0, 0), None),
+                    lch(
+                        NopRm16,
+                        Prefix::Legacy,
+                        &[0x2e, 0x66],
+                        false,
+                        false,
+                        Width::None,
+                        0,
+                    ),
+                ),
+                "2e660f1f00",
+            ),
+        ];
+        for (i, want) in cases {
+            assert_eq!(enc(&i), hex(want), "{want}");
+        }
+    }
+
+    #[test]
+    fn rex_choices_are_reproduced_exactly() {
+        use FormId::*;
+        // Bare 40 and ignored X on a register-direct operand.
+        let i = inst(
+            XorRm32R32,
+            a2(d(1), d(1)),
+            plain(XorRm32R32, Prefix::Rex, false),
+        );
+        assert_eq!(enc(&i), hex("4031c9"));
+        let c = lch(XorRm32R32, Prefix::Rex, &[], false, false, Width::None, X);
+        assert_eq!(enc(&inst(XorRm32R32, a2(d(1), d(1)), c)), hex("4231c9"));
+        // R is ignored for a /digit row.
+        let c = lch(ShrRm64I8, Prefix::Rex, &[], true, false, Width::None, R);
+        assert_eq!(enc(&inst(ShrRm64I8, a2(q(0), imm(7)), c)), hex("4cc1e807"));
+        // W on a W-ignored row, and every ignored bit on a ModRM-less row.
+        let c = lch(
+            JmpRel8,
+            Prefix::Rex,
+            &[],
+            true,
+            false,
+            Width::None,
+            R | X | B,
+        );
+        assert_eq!(enc(&inst(JmpRel8, a2(rel(0), None), c)), hex("4feb00"));
+        let c = plain(CallRel32, Prefix::Rex, true);
+        assert_eq!(
+            enc(&inst(CallRel32, a2(rel(0), None), c)),
+            hex("48e800000000")
+        );
+    }
+
+    #[test]
+    fn rejects_r_row_choices_the_architecture_does_not_admit() {
+        use FormId::*;
+        let mv = |c: Choices| inst(MovRm64R64, a2(q(0), q(6)), c);
+        // Legacy bytes not admitted for the row (any prefix on mov/call).
+        for b in [0x66u8, 0xf3, 0x2e, 0x67, 0xf0] {
+            let c = lch(MovRm64R64, Prefix::Rex, &[b], true, false, Width::None, 0);
+            rejected(&mv(c));
+        }
+        let c = lch(
+            CallRel32,
+            Prefix::Legacy,
+            &[0x66],
+            false,
+            false,
+            Width::None,
+            0,
+        );
+        rejected(&inst(CallRel32, a2(rel(0), None), c));
+        // The pp row needs its prefix; other bytes are not admitted.
+        let sets: [&[u8]; 5] = [&[], &[0x2e], &[0x66, 0x67], &[0x66, 0xf0], &[0x66, 0x3e]];
+        for legacy in sets {
+            let c = lch(
+                NopRm16,
+                Prefix::Legacy,
+                legacy,
+                false,
+                false,
+                Width::None,
+                0,
+            );
+            rejected(&inst(NopRm16, a2(at(0, 0, 0), None), c));
+        }
+        // REX.W: required by a Fixed(1) row, forbidden by a Fixed(0) row, and
+        // it cannot ride on a non-REX prefix kind.
+        rejected(&mv(plain(MovRm64R64, Prefix::Rex, false)));
+        rejected(&mv(plain(MovRm64R64, Prefix::Legacy, true)));
+        rejected(&mv(plain(MovRm64R64, Prefix::Legacy, false)));
+        rejected(&inst(
+            XorRm32R32,
+            a2(d(1), d(1)),
+            plain(XorRm32R32, Prefix::Rex, true),
+        ));
+        // A register above 7 needs a REX prefix.
+        rejected(&inst(
+            XorRm32R32,
+            a2(d(9), d(9)),
+            plain(XorRm32R32, Prefix::Legacy, false),
+        ));
+        // Ignored bits may not name a consumed field, nor ride without REX.
+        let c = lch(XorRm32R32, Prefix::Rex, &[], false, false, Width::None, R);
+        rejected(&inst(XorRm32R32, a2(d(1), d(1)), c));
+        let c = lch(JmpRel8, Prefix::Legacy, &[], false, false, Width::None, B);
+        rejected(&inst(JmpRel8, a2(rel(0), None), c));
+        // Stray SIB/displacement on a register-direct or ModRM-less row.
+        let c = lch(MovRm64R64, Prefix::Rex, &[], true, false, Width::B8, 0);
+        rejected(&mv(c));
+        let c = lch(JbRel32, Prefix::Legacy, &[], false, true, Width::None, 0);
+        rejected(&inst(JbRel32, a2(rel(0), None), c));
+        // Fifteen bytes is the limit.
+        let c = lch(
+            NopRm16,
+            Prefix::Legacy,
+            &[0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2e],
+            false,
+            true,
+            Width::B32,
+            0,
+        );
+        let e = one(&inst(
+            NopRm16,
+            a2(mem(Base::Gpr(0), Some(0), 1, 0, 0), None),
+            c,
+        ))
+        .expect_err("16 bytes");
+        assert!(
+            e.reason.contains("15") || e.reason.contains("exceed"),
+            "{}",
+            e.reason
+        );
+    }
+
+    #[test]
+    fn the_fixture_function_re_encodes_identically_instruction_by_instruction() {
+        let obj: &[u8] = include_bytes!("../tests/fixtures/qt53.o");
+        let f = &obj[144..144 + 1037];
+        let mut pc = 0usize;
+        let mut count = 0;
+        while pc < f.len() {
+            let (i, n) = crate::decode::one(&f[pc..]).unwrap_or_else(|e| panic!("pc {pc}: {e}"));
+            let got = one(&i).unwrap_or_else(|e| panic!("pc {pc}: {e}"));
+            assert_eq!(got.as_bytes(), &f[pc..pc + usize::from(n)], "pc {pc}");
+            pc += usize::from(n);
+            count += 1;
+        }
+        assert_eq!((pc, count), (1037, 166));
     }
 }
