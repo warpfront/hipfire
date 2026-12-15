@@ -118,8 +118,7 @@ pub struct Qwen2EngineState {
     /// prior turn boundary.
     pub resident_turn_start: usize,
     pub lanes: Option<Qwen2Lanes>,
-    /// True when prefill epochs use `forward_prefill_batch_embeds` (dots-ocr),
-    /// false when prefill epochs use per-token `forward_step` (qwen2 parity).
+    /// Fixed for the whole prompt: dots-ocr or concurrent Qwen2 in off mode.
     pub batched_prefill: bool,
 }
 
@@ -851,8 +850,24 @@ impl MeshFamily for Qwen2Bundle {
     }
 
     fn begin_prompt(&mut self, _gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
+        self.engine.batched_prefill = false;
         self.engine
             .begin_prompt(&mut self.state, prompt, None, reused)
+    }
+
+    fn begin_concurrent_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+    ) -> Result<()> {
+        self.begin_prompt(gpus, prompt, reused)?;
+        self.engine.batched_prefill = self
+            .engine
+            .lanes
+            .as_ref()
+            .is_some_and(|lanes| lanes.exact == LaneRowExact::Off);
+        Ok(())
     }
 
     fn next_prompt_rows(

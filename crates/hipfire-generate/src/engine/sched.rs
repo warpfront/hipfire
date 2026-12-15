@@ -87,7 +87,8 @@ pub trait Batch {
     /// held for a burst never wait for prompt rows past it.
     fn row_budget(&mut self) -> usize;
     /// Begin `idx` on the resident state (session restore or reset).
-    fn begin(&mut self, idx: usize) -> Result<RequestRun, String>;
+    /// `concurrent` excludes idle slots and completed conversation records.
+    fn begin(&mut self, idx: usize, concurrent: bool) -> Result<RequestRun, String>;
     /// [`Forwards::prefill`] of the resident `idx`.
     fn prefill(
         &mut self,
@@ -454,7 +455,7 @@ impl Scheduler {
         self.resident = Some(idx);
         let req = self.reqs[idx].as_mut().expect("a queued request is live");
         req.place = Place::Resident;
-        match b.begin(idx) {
+        match b.begin(idx, lanes > 0 || !self.queue.is_empty()) {
             Ok(run) => {
                 req.run = Some(run);
                 true
@@ -1119,7 +1120,7 @@ mod tests {
             self.row_budget
         }
 
-        fn begin(&mut self, idx: usize) -> Result<RequestRun, String> {
+        fn begin(&mut self, idx: usize, _concurrent: bool) -> Result<RequestRun, String> {
             self.state.insert(idx, Vec::new());
             let len = self.prompts[&idx].len();
             let sampler = if self.sampled.contains(&idx) {
@@ -1237,7 +1238,7 @@ mod tests {
             }
             idxs.iter()
                 .map(|&idx| {
-                    let mut run = self.begin(idx)?;
+                    let mut run = self.begin(idx, true)?;
                     let state = self.state.get_mut(&idx).unwrap();
                     state.extend_from_slice(&self.prompts[&idx]);
                     self.in_lane.insert(idx, true);
