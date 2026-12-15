@@ -32,8 +32,8 @@
 //!   epoch that runs their first tokens; requests that arrive while the
 //!   resident state is free join the burst ([`Scheduler::takes_arrivals`]).
 //!   The requests that moved this tick stream their first lane token
-//!   together right before that epoch, not after it ran them; one that this
-//!   token ends never runs it. A prompt epoch that takes the tick past its
+//!   together right before that epoch. Later AR tokens stream before the
+//!   epoch that runs them too. A prompt epoch that takes the tick past its
 //!   row budget ([`Batch::row_budget`]) streams the tokens held so far
 //!   first: a held token never waits for more prompt rows than one tick
 //!   runs. While lanes decode, a resident prompt epoch runs at most that
@@ -139,7 +139,7 @@ pub trait Batch {
     fn note_active_lanes(&mut self, idx: usize, active: usize);
     /// [`Emit::commit_prompt`] of `idx`.
     fn commit_prompt(&mut self, idx: usize);
-    /// [`Emit::emit`] of `idx`.
+    /// Like [`Emit::emit`], but an AR lane streams before it runs the row.
     fn emit(&mut self, idx: usize, token: u32) -> Result<(Verdict, Vec<u32>), String>;
     /// [`Emit::history`] of `idx`.
     fn history(&self, idx: usize) -> &[u32];
@@ -293,8 +293,8 @@ impl Scheduler {
         }
         self.queue.retain(|&queued| queued != idx);
         // A token streamed ahead of its lane row counts too.
-        let generated =
-            req.run.as_ref().map_or(0, RequestRun::generated) + usize::from(req.ahead.is_some());
+        let generated = req.run.as_ref().map_or(0, RequestRun::generated)
+            + usize::from(req.ahead.is_some_and(|(v, _)| v != Verdict::Eos));
         Ended {
             idx,
             place: req.place,
@@ -583,7 +583,7 @@ impl Scheduler {
     /// Stream the first lane token of every request that moved into its lane
     /// this tick, all at once before the lane epoch runs them (a burst's
     /// first tokens go out together, one lane step earlier than run-then-
-    /// emit). A token that ends its request never runs.
+    /// emit).
     fn stream_fresh(&mut self, b: &mut impl Batch, ended: &mut Vec<Ended>) {
         // A seed can finish its request before the lane epoch counts it.
         let active = self.active().count();
@@ -611,23 +611,43 @@ impl Scheduler {
                 self.window_token(b, idx, seed, None, ended);
                 continue;
             }
-            let remaining = run.remaining();
-            match b.emit(idx, seed) {
-                Ok((verdict, close)) if verdict == Verdict::Continue && remaining > 1 => {
-                    self.reqs[idx]
-                        .as_mut()
-                        .expect("a lane request is live")
-                        .ahead = Some((verdict, close));
-                }
-                Ok((verdict, close)) => {
-                    let run = self.run_mut(idx);
-                    // The pick is never read: the request finishes on this token.
-                    run.apply_decode(Next::Top1(seed), verdict, &close, b.history(idx));
-                    if let Work::Done(finish) = run.next_work() {
-                        ended.push(self.end(idx, Exit::Finished(finish)));
-                    }
-                }
-                Err(error) => ended.push(self.end(idx, Exit::Failed(error))),
+            self.stream_ar(b, idx, seed, ended);
+        }
+    }
+
+    /// Stream once, even if the burst sent this row before its turn.
+    /// Only a terminal token absent from history can skip its forward.
+    fn stream_ar(
+        &mut self,
+        b: &mut impl Batch,
+        idx: usize,
+        token: u32,
+        ended: &mut Vec<Ended>,
+    ) -> bool {
+        let req = self.reqs[idx].as_mut().expect("a lane request is live");
+        if req.ahead.is_some() {
+            return true;
+        }
+        let before = b.history(idx).len();
+        match b.emit(idx, token) {
+            Ok((verdict, close))
+                if verdict != Verdict::Continue && b.history(idx).len() == before =>
+            {
+                let run = self.run_mut(idx);
+                run.apply_decode(Next::Top1(token), verdict, &close, b.history(idx));
+                let Work::Done(finish) = run.next_work() else {
+                    unreachable!("a terminal verdict finishes the request");
+                };
+                ended.push(self.end(idx, Exit::Finished(finish)));
+                false
+            }
+            Ok(emitted) => {
+                req.ahead = Some(emitted);
+                true
+            }
+            Err(error) => {
+                ended.push(self.end(idx, Exit::Failed(error)));
+                false
             }
         }
     }
@@ -656,7 +676,12 @@ impl Scheduler {
                 Work::Decode { token: Some(_) } if window => {
                     windows.push((idx, run.remaining() - 1));
                 }
-                Work::Decode { token: Some(token) } => rows.push((idx, token, !run.greedy())),
+                Work::Decode { token: Some(token) } => {
+                    let logits = !run.greedy();
+                    if self.stream_ar(b, idx, token, ended) {
+                        rows.push((idx, token, logits));
+                    }
+                }
                 work => {
                     let error = format!("a lane request has no host token to run: {work:?}");
                     ended.push(self.end(idx, Exit::Failed(error)));
@@ -682,17 +707,13 @@ impl Scheduler {
                 return;
             }
         };
-        for (&(idx, token, _), pick) in rows.iter().zip(picks) {
-            let ahead = self.reqs[idx].as_mut().and_then(|req| req.ahead.take());
-            let emitted = ahead.map_or_else(|| b.emit(idx, token), Ok);
+        for (&(idx, ..), pick) in rows.iter().zip(picks) {
+            let (verdict, close) = self.reqs[idx]
+                .as_mut()
+                .and_then(|req| req.ahead.take())
+                .expect("each AR row streamed before its forward");
             let run = self.run_mut(idx);
-            match emitted {
-                Ok((verdict, close)) => run.apply_decode(pick, verdict, &close, b.history(idx)),
-                Err(error) => {
-                    ended.push(self.end(idx, Exit::Failed(error)));
-                    continue;
-                }
-            }
+            run.apply_decode(pick, verdict, &close, b.history(idx));
             if let Work::Done(finish) = run.next_work() {
                 ended.push(self.end(idx, Exit::Finished(finish)));
             }
@@ -918,6 +939,7 @@ mod tests {
         one_token: Vec<usize>,
         lane_peaks: HashMap<usize, usize>,
         eos: u32,
+        lanes_fail: bool,
         capacity: usize,
         rows: usize,
         /// [`Batch::row_budget`].
@@ -1260,6 +1282,9 @@ mod tests {
         fn step_lanes(&mut self, rows: &[(usize, u32, bool)]) -> Result<Vec<Next>, String> {
             self.calls
                 .push(Call::Lanes(rows.iter().map(|r| r.0).collect()));
+            if self.lanes_fail {
+                return Err("lane forward failed".into());
+            }
             Ok(rows
                 .iter()
                 .map(|&(idx, token, logits)| {
@@ -1932,8 +1957,36 @@ mod tests {
         s.tick(&mut b);
         assert_eq!(
             b.calls,
-            vec![Call::Prefill(2), Call::Lanes(vec![0]), Call::Emit(0)]
+            vec![Call::Prefill(2), Call::Emit(0), Call::Lanes(vec![0])]
         );
+    }
+
+    #[test]
+    fn fresh_and_parked_lanes_stream_once_before_each_forward() {
+        let reference = alone();
+        let mut b = fake(&prompts(), 2, 2);
+        let mut s = Scheduler::default();
+        s.admit(2);
+        for _ in 0..5 {
+            s.tick(&mut b);
+        }
+        s.admit(3);
+        run_all(&mut s, &mut b);
+        for idx in [2, 3] {
+            let events: String = b
+                .calls
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Park(i) if *i == idx => Some('P'),
+                    Call::Emit(i) if *i == idx => Some('E'),
+                    Call::Lanes(rows) if rows.contains(&idx) => Some('L'),
+                    _ => None,
+                })
+                .collect();
+            assert!(events.contains("PELEL"), "{idx}: {events}");
+            assert_eq!(b.emitted[&idx], reference[idx]);
+            assert_eq!(b.state[&idx], b.history[&idx]);
+        }
     }
 
     #[test]
@@ -2220,7 +2273,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_token_that_ends_the_request_never_runs_in_its_lane() {
+    fn a_committed_eos_seed_runs_in_its_lane_without_counting_as_output() {
         let prompts = vec![vec![1, 2], vec![3, 4, 5, 6]];
         let mut b = fake(&prompts, 4, 4);
         b.eos = pick(&prompts[0]);
@@ -2233,13 +2286,41 @@ mod tests {
         assert_eq!(ended[0].place, Place::Lane);
         assert_eq!(ended[0].exit, Exit::Finished(super::super::Finish::Stop));
         assert_eq!(b.emitted[&0], vec![b.eos]);
-        assert!(
-            !b.calls
-                .iter()
-                .any(|c| matches!(c, Call::Lanes(rows) if rows.contains(&0))),
-            "{:?}",
-            b.calls
-        );
+        assert_eq!(ended[0].generated, 0);
+        assert_eq!(b.state[&0], b.history[&0]);
+    }
+
+    #[test]
+    fn an_uncommitted_eos_does_not_advance_the_lane() {
+        let mut b = fake(&[vec![2], vec![3]], 2, 2);
+        b.uncommitted_eos = Some(pick(&[2, pick(&[2])]));
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        let ended = run_all(&mut s, &mut b);
+        let eos = ended.iter().find(|e| e.idx == 0).unwrap();
+        assert_eq!(eos.exit, Exit::Finished(super::super::Finish::Stop));
+        assert_eq!(eos.generated, 1);
+        assert_eq!(b.state[&0], b.history[&0]);
+    }
+
+    #[test]
+    fn failed_lane_forward_counts_streamed_tokens_but_not_eos() {
+        let mut b = fake(&[vec![2], vec![3]], 2, 2);
+        b.sampled.clear();
+        b.eos = pick(&[2, pick(&[2])]);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        assert!(s.tick(&mut b).is_empty());
+        b.lanes_fail = true;
+        let ended = s.tick(&mut b);
+        assert_eq!(ended.len(), 2);
+        for e in ended {
+            assert!(matches!(e.exit, Exit::Failed(_)));
+            assert_eq!(e.place, Place::Lane);
+            assert_eq!(e.generated, if e.idx == 0 { 1 } else { 2 });
+        }
     }
 
     #[test]
