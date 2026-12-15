@@ -635,7 +635,10 @@ impl Scheduler {
             {
                 let run = self.run_mut(idx);
                 run.apply_decode(Next::Top1(token), verdict, &close, b.history(idx));
-                ended.push(self.end(idx, Exit::Finished(super::Finish::Stop)));
+                let Work::Done(finish) = run.next_work() else {
+                    unreachable!("a terminal verdict finishes the request");
+                };
+                ended.push(self.end(idx, Exit::Finished(finish)));
                 false
             }
             Ok(emitted) => {
@@ -2295,7 +2298,9 @@ mod tests {
         s.admit(0);
         s.admit(1);
         let ended = run_all(&mut s, &mut b);
-        assert_eq!(ended.iter().find(|e| e.idx == 0).unwrap().generated, 1);
+        let eos = ended.iter().find(|e| e.idx == 0).unwrap();
+        assert_eq!(eos.exit, Exit::Finished(super::super::Finish::Stop));
+        assert_eq!(eos.generated, 1);
         assert_eq!(b.state[&0], b.history[&0]);
     }
 

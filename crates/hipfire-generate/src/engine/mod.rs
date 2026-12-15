@@ -854,9 +854,11 @@ pub trait Emit {
     /// The whole prompt is resident: it joins the committed history.
     fn commit_prompt(&mut self);
     /// Classify `token` and return any template tokens to force next.
-    /// Resident AR emits host tokens before their forward. A client can
+    /// Resident AR and AR lanes emit host tokens before their forward. A client can
     /// receive a token and then a forward error. Rollback cannot retract it.
     /// An uncommitted stop leaves `history` unchanged.
+    /// Add each committed token to [`Self::history`] before return so the
+    /// scheduler knows which rows to run.
     fn emit(&mut self, token: u32) -> Result<(Verdict, Vec<u32>), String>;
     /// Committed conversation the host sampler penalizes over.
     fn history(&self) -> &[u32];
