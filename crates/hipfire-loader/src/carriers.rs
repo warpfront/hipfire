@@ -1093,6 +1093,7 @@ impl Carrier for Qwen4Carrier {
                         verify_rows,
                         loaded.bundle.spec_verify_rows_cap(),
                         loaded.bundle.state_format().gdn,
+                        loaded.bundle.config.profile.is_moe_35b(),
                         loaded.measured_load_identity.clone(),
                     )
                 }),
@@ -1466,7 +1467,8 @@ fn qwen4_dflash2_lookup_lane(
 /// selection. `verify_rows` is the verify window the n-gram copy lane's take
 /// cap reads: the per-GPU row-exact rows, or the 4-row CPU splice window when
 /// host-placed routed experts run on the CPU. `gdn` is the loaded GDN state
-/// format; under `q8_ef` sampled requests stay on AR
+/// format and `moe_35b` the 35B-A3B profile flag; the 35B-A3B profile and
+/// `q8_ef` keep sampled requests on AR
 /// ([`hipfire_arch_qwen4::mtp_spec::qwen4_mtp_sampled_allowed`]).
 /// `measured_load_identity` is the settled descriptor composed once per rank
 /// at the return site (already `Arc`-shared, never re-hashed).
@@ -1481,6 +1483,7 @@ fn qwen4_native_mtp_speculator(
     verify_rows: usize,
     physical_verify_rows: usize,
     gdn: hipfire_arch_qwen4::GdnStateFormat,
+    moe_35b: bool,
     measured_load_identity: Option<
         std::sync::Arc<hipfire_arch_qwen4::measured_identity::Qwen4MeasuredLoadIdentity>,
     >,
@@ -1490,10 +1493,16 @@ fn qwen4_native_mtp_speculator(
         hipfire_config::load_summary::Facet::SpecOn,
         format!("qwen4 native mtp K={max_k}"),
     );
-    if !hipfire_arch_qwen4::mtp_spec::qwen4_mtp_sampled_allowed(gdn) {
-        eprintln!(
-            "  qwen4 native MTP sampled: off for GDN q8_ef (sampled requests use AR until the sampled-MTP law is verified)"
-        );
+    if !hipfire_arch_qwen4::mtp_spec::qwen4_mtp_sampled_allowed(gdn, moe_35b) {
+        if moe_35b {
+            eprintln!(
+                "  qwen4 native MTP sampled: off for the 35B-A3B profile (sampled requests run AR; greedy MTP stays on)"
+            );
+        } else {
+            eprintln!(
+                "  qwen4 native MTP sampled: off for GDN q8_ef (sampled requests use AR until the sampled-MTP law is verified)"
+            );
+        }
     }
     let arch = hipfire_arch_qwen4::ARCH_ID;
     let mut copy_lane = false;
@@ -1550,6 +1559,7 @@ fn qwen4_native_mtp_speculator(
         copy_lane,
         (verify_rows, physical_verify_rows),
         gdn,
+        moe_35b,
         measured_load_identity,
     )
 }
@@ -11853,6 +11863,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
             rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows(&ctx.gpu.arch),
             bundle.spec_verify_rows_cap(),
             bundle.state_format().gdn,
+            bundle.config.profile.is_moe_35b(),
             None,
         )
     });

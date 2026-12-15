@@ -11405,8 +11405,8 @@ impl MtpDrafter for Qwen4MtpDrafter {
 /// `ngram` is the n-gram pool configuration requests may arm, and
 /// `copy_lane` runs that pool as the copy lane
 /// (`hipfire_config::mtp_ngram_copy_enabled_for_arch`); `gdn` is the loaded
-/// GDN state format, which gates sampled verification
-/// ([`qwen4_mtp_sampled_allowed`]).
+/// GDN state format and `moe_35b` the 35B-A3B profile flag; together they
+/// gate sampled verification ([`qwen4_mtp_sampled_allowed`]).
 pub fn build_qwen4_mtp_speculator(
     max_k: usize,
     explicit_mtp_k: Option<usize>,
@@ -11417,6 +11417,7 @@ pub fn build_qwen4_mtp_speculator(
     copy_lane: bool,
     admission_rows: (usize, usize),
     gdn: crate::GdnStateFormat,
+    moe_35b: bool,
     measured_load_identity: Option<
         std::sync::Arc<crate::measured_identity::Qwen4MeasuredLoadIdentity>,
     >,
@@ -11425,7 +11426,7 @@ pub fn build_qwen4_mtp_speculator(
         .with_explicit_mtp_k_override(explicit_mtp_k)
         .with_ngram(ngram)
         .with_copy_lane(copy_lane)
-        .with_sampled_allowed(qwen4_mtp_sampled_allowed(gdn))
+        .with_sampled_allowed(qwen4_mtp_sampled_allowed(gdn, moe_35b))
         .with_measured_load_identity(measured_load_identity);
     drafter.admission_rows = admission_rows;
     (drafter.row_exact_rows, drafter.spec_rows_cap) = admission_rows;
@@ -11435,11 +11436,17 @@ pub fn build_qwen4_mtp_speculator(
 }
 
 /// Whether a load with GDN state format `gdn` may verify sampled requests
-/// (temperature > 0) through native MTP. Under `q8_ef` they run AR instead
-/// until the sampled-MTP law (G5) is verified on a GPU; greedy native MTP is
-/// unchanged. Every other format keeps sampled verification. The match
-/// is exhaustive so a new format forces a decision here.
-pub fn qwen4_mtp_sampled_allowed(gdn: crate::GdnStateFormat) -> bool {
+/// (temperature > 0) through native MTP. The Qwen4 35B-A3B profile
+/// (`moe_35b`) never does, on any format: its multi-row verify logits differ
+/// from one-row decode, so sampled native MTP fails the AR law on measured
+/// hardware and sampled requests run AR. Under `q8_ef` they run AR too until
+/// the sampled-MTP law (G5) is verified on a GPU. Greedy native MTP is
+/// unchanged. Every other profile and format keeps sampled verification. The
+/// match is exhaustive so a new format forces a decision here.
+pub fn qwen4_mtp_sampled_allowed(gdn: crate::GdnStateFormat, moe_35b: bool) -> bool {
+    if moe_35b {
+        return false;
+    }
     match gdn {
         crate::GdnStateFormat::Q8Ef => false,
         crate::GdnStateFormat::F32 | crate::GdnStateFormat::Q8 => true,
@@ -13328,13 +13335,8 @@ mod tests {
         assert!(replica.ngram_active());
     }
 
-    #[test]
-    fn q8_ef_sampled_requests_route_to_ar() {
-        use crate::GdnStateFormat;
-        assert!(!qwen4_mtp_sampled_allowed(GdnStateFormat::Q8Ef));
-        assert!(qwen4_mtp_sampled_allowed(GdnStateFormat::Q8));
-        assert!(qwen4_mtp_sampled_allowed(GdnStateFormat::F32));
-        let speculator = build_qwen4_mtp_speculator(
+    fn build_for(gdn: crate::GdnStateFormat, moe_35b: bool) -> Box<dyn Speculator> {
+        build_qwen4_mtp_speculator(
             3,
             None,
             4096,
@@ -13343,11 +13345,48 @@ mod tests {
             None,
             false,
             (8, usize::MAX),
-            GdnStateFormat::Q8Ef,
+            gdn,
+            moe_35b,
             None,
-        );
-        assert!(speculator.requires_greedy());
-        assert!(!speculator.supports_temp_verify());
+        )
+    }
+
+    #[test]
+    fn sampled_policy_matrix_routes_35b_and_q8_ef_to_ar() {
+        use crate::GdnStateFormat::{Q8Ef, F32, Q8};
+        // (gdn, moe_35b, sampled allowed). Flash-Next (moe_35b = false) is
+        // the unchanged policy: only EF is refused.
+        let matrix = [
+            (F32, false, true),
+            (Q8, false, true),
+            (Q8Ef, false, false),
+            (F32, true, false),
+            (Q8, true, false),
+            (Q8Ef, true, false),
+        ];
+        for (gdn, moe_35b, allowed) in matrix {
+            assert_eq!(
+                qwen4_mtp_sampled_allowed(gdn, moe_35b),
+                allowed,
+                "{gdn:?} 35b={moe_35b}"
+            );
+            // The builder carries the one decision: a refused load reports
+            // greedy-only, which is what selects AR for a sampled request.
+            let speculator = build_for(gdn, moe_35b);
+            assert_eq!(
+                speculator.requires_greedy(),
+                !allowed,
+                "{gdn:?} 35b={moe_35b}"
+            );
+            assert_eq!(
+                speculator.supports_temp_verify(),
+                allowed,
+                "{gdn:?} 35b={moe_35b}"
+            );
+            // Greedy native MTP stays on for every cell (a greedy request is
+            // never refused by `require_native_greedy`).
+            assert!(require_native_greedy(0.0).is_ok());
+        }
 
         // A replica mirrors its leader's sampled gate.
         let leader = Qwen4MtpDrafter::new(3, 4096, None).with_sampled_allowed(false);
@@ -13357,32 +13396,6 @@ mod tests {
         let leader = Qwen4MtpDrafter::new(3, 4096, None);
         let replica = Qwen4MtpDrafter::new_replica(leader.replica_params());
         assert_eq!(replica.sampled_enabled, leader.sampled_enabled);
-    }
-
-    #[test]
-    fn q8_and_fp32_sampled_mtp_unchanged() {
-        use crate::GdnStateFormat;
-        let plain = Qwen4MtpDrafter::new(3, 4096, None);
-        assert!(plain.sampled_enabled);
-        for gdn in [GdnStateFormat::Q8, GdnStateFormat::F32] {
-            let speculator = build_qwen4_mtp_speculator(
-                3,
-                None,
-                4096,
-                None,
-                None,
-                None,
-                false,
-                (8, usize::MAX),
-                gdn,
-                None,
-            );
-            assert!(speculator.supports_temp_verify(), "{gdn:?}");
-            assert!(!speculator.requires_greedy(), "{gdn:?}");
-            let gated = Qwen4MtpDrafter::new(3, 4096, None)
-                .with_sampled_allowed(qwen4_mtp_sampled_allowed(gdn));
-            assert_eq!(gated.sampled_enabled, plain.sampled_enabled, "{gdn:?}");
-        }
     }
 
     #[test]
