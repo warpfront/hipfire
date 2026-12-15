@@ -162,6 +162,7 @@ pub struct Ended {
     pub exit: Exit,
     /// Completion tokens it counted.
     pub generated: usize,
+    pub(super) first_commit: Option<std::time::Instant>,
     /// A speculative request's drafter and windows.
     pub drafting: Option<Drafting>,
     /// Rows its model state ran (prompt included).
@@ -299,6 +300,7 @@ impl Scheduler {
             place: req.place,
             exit,
             generated,
+            first_commit: req.run.as_ref().and_then(|run| run.first_commit),
             fed: req.run.as_ref().map_or(0, |run| run.position),
             drafting: req.run.and_then(RequestRun::into_drafting),
         }
@@ -895,7 +897,11 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum Call {
         Prefill(usize),
-        Decode { idx: usize, keep: bool },
+        Decode {
+            idx: usize,
+            token: Option<u32>,
+            keep: bool,
+        },
         Park(usize),
         Lanes(Vec<usize>),
         Emit(usize),
@@ -955,6 +961,11 @@ mod tests {
         /// [`Batch::joins`] calls.
         joins_asked: usize,
         calls: Vec<Call>,
+        host_only: bool,
+        abort_at_emit: Option<u32>,
+        decode_fails: Option<u32>,
+        uncommitted_eos: Option<u32>,
+        counted_stop: Option<u32>,
     }
 
     /// A speculative request's forwards on the fake model.
@@ -1147,18 +1158,24 @@ mod tests {
             keep: bool,
         ) -> Result<(u32, Next), String> {
             assert_eq!(top1, !self.sampled.contains(&idx));
-            self.calls.push(Call::Decode { idx, keep });
+            self.calls.push(Call::Decode { idx, token, keep });
+            if token.is_some() && self.decode_fails == token {
+                return Err(format!("decode of {idx} failed"));
+            }
             let ran = match token {
                 Some(token) => token,
                 None => self.device.remove(&idx).expect("a device token was left"),
             };
             let state = self.state.get_mut(&idx).unwrap();
             state.push(ran);
+            if self.host_only {
+                assert_eq!(state, &self.history[&idx], "commit before forward");
+            }
             if !top1 {
                 return Ok((ran, Next::Logits(row_of(state))));
             }
             let next = pick(state);
-            if keep {
+            if keep && !self.host_only {
                 self.device.insert(idx, next);
                 Ok((ran, Next::Device))
             } else {
@@ -1172,6 +1189,9 @@ mod tests {
                 "parks with its token on the host"
             );
             self.calls.push(Call::Park(idx));
+            if self.host_only {
+                assert_eq!(self.state[&idx], self.history[&idx], "aligned at park");
+            }
             self.in_lane.insert(idx, true);
             Ok(())
         }
@@ -1305,10 +1325,18 @@ mod tests {
             if self.emit_fails.contains(&idx) {
                 return Err(format!("emit of {idx} failed"));
             }
+            if self.abort_at_emit == Some(token) {
+                self.aborted.insert(idx, true);
+            }
             self.emitted.entry(idx).or_default().push(token);
-            self.history.get_mut(&idx).unwrap().push(token);
-            let verdict = if token == self.eos {
+            let uncommitted = self.uncommitted_eos == Some(token);
+            if !uncommitted {
+                self.history.get_mut(&idx).unwrap().push(token);
+            }
+            let verdict = if token == self.eos || uncommitted {
                 Verdict::Eos
+            } else if self.counted_stop == Some(token) {
+                Verdict::Stop
             } else {
                 Verdict::Continue
             };
@@ -1870,7 +1898,14 @@ mod tests {
             s.tick(&mut b);
         }
         let last_forward = b.calls.iter().rev().find(|c| !matches!(c, Call::Emit(_)));
-        assert_eq!(last_forward, Some(&Call::Decode { idx: 0, keep: true }));
+        assert!(matches!(
+            last_forward,
+            Some(Call::Decode {
+                idx: 0,
+                token: Some(_),
+                keep: true
+            })
+        ));
         s.admit(2);
         b.calls.clear();
         s.tick(&mut b);
@@ -1883,6 +1918,7 @@ mod tests {
             vec![
                 Call::Decode {
                     idx: 0,
+                    token: None,
                     keep: false
                 },
                 Call::Emit(0),
@@ -2370,5 +2406,115 @@ mod tests {
             !b.calls[before..].contains(&Call::Prefill(1)),
             "request 1 waits for the lane request 0 holds"
         );
+    }
+
+    fn host_reference() -> Vec<u32> {
+        host_lone(|_| {}).0.emitted.remove(&0).unwrap()
+    }
+
+    fn host_lone(setup: impl FnOnce(&mut Fake)) -> (Fake, Vec<Ended>) {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        b.host_only = true;
+        b.eos = u32::MAX;
+        setup(&mut b);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        let ended = run_all(&mut s, &mut b);
+        (b, ended)
+    }
+
+    #[test]
+    fn resident_host_runs_each_commit_before_the_next_emit() {
+        use super::super::Finish;
+        let reference = host_reference();
+        let last = reference[2];
+        assert!(!reference[..2].contains(&last));
+        for (finish, eos, counted) in [
+            (Finish::Length, false, 3),
+            (Finish::Stop, true, 2),
+            (Finish::Stop, false, 3),
+        ] {
+            let (b, ended) = host_lone(|b| {
+                if eos {
+                    b.eos = last;
+                } else if finish == Finish::Stop {
+                    b.counted_stop = Some(last);
+                } else {
+                    b.budget = 3;
+                }
+            });
+            assert_eq!(ended[0].exit, Exit::Finished(finish));
+            assert_eq!(ended[0].generated, counted);
+            assert!(ended[0].first_commit.is_some());
+            assert_eq!(b.emitted[&0], reference[..3]);
+            let mut calls = b
+                .calls
+                .iter()
+                .filter(|c| matches!(c, Call::Emit(_) | Call::Decode { .. }));
+            for &token in &reference[..3] {
+                assert_eq!(calls.next(), Some(&Call::Emit(0)));
+                assert_eq!(
+                    calls.next(),
+                    Some(&Call::Decode {
+                        idx: 0,
+                        token: Some(token),
+                        keep: true
+                    })
+                );
+            }
+            assert_eq!(calls.next(), None);
+            assert_eq!(b.state[&0], b.history[&0]);
+        }
+    }
+
+    #[test]
+    fn uncommitted_stop_has_no_row_or_first_commit() {
+        let stop = host_reference()[0];
+        let (b, ended) = host_lone(|b| b.uncommitted_eos = Some(stop));
+        assert_eq!(ended[0].exit, Exit::Finished(super::super::Finish::Stop));
+        assert_eq!(ended[0].generated, 0);
+        assert!(ended[0].first_commit.is_none());
+        assert_eq!(b.state[&0], prompts()[0]);
+        assert_eq!(b.history[&0], prompts()[0]);
+    }
+
+    #[test]
+    fn cancellation_during_emit_takes_effect_after_the_forward() {
+        let first = host_reference()[0];
+        let (b, ended) = host_lone(|b| b.abort_at_emit = Some(first));
+        assert_eq!(ended[0].exit, Exit::Aborted);
+        assert_eq!(ended[0].generated, 1);
+        assert_eq!(b.emitted[&0], [first]);
+        assert_eq!(b.state[&0], b.history[&0]);
+    }
+
+    #[test]
+    fn failed_forward_cannot_retract_its_visible_input() {
+        let reference = host_reference();
+        let (b, ended) = host_lone(|b| b.decode_fails = Some(reference[1]));
+        assert!(matches!(ended[0].exit, Exit::Failed(_)));
+        assert_eq!(ended[0].generated, 2);
+        assert_eq!(b.emitted[&0], reference[..2]);
+        assert_eq!(b.state[&0], b.history[&0][..prompts()[0].len() + 1]);
+    }
+
+    #[test]
+    fn resident_host_tokens_run_exactly_once_across_a_park() {
+        let mut b = fake(&prompts(), 4, 4);
+        b.host_only = true;
+        b.eos = u32::MAX;
+        b.sampled.clear();
+        let mut s = Scheduler::default();
+        s.admit(0);
+        for _ in 0..4 {
+            assert!(s.tick(&mut b).is_empty());
+        }
+        assert!(!b.emitted[&0].is_empty());
+        s.admit(3);
+        run_all(&mut s, &mut b);
+        assert!(b.calls.contains(&Call::Park(0)));
+        assert_eq!(b.emitted[&0], host_reference());
+        assert_eq!(b.state[&0], b.history[&0]);
     }
 }

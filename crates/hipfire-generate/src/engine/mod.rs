@@ -36,6 +36,7 @@ use hipfire_runtime::sampler::{apply_logit_policy_cpu, SamplerConfig};
 use hipfire_runtime::spec::{SpecStep, Speculator};
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::time::Instant;
 
 /// Whether `route` runs on the engine loop for the loaded model: the loop is
 /// `engine` ([`hipfire_runtime::config::engine_loop`]) and the route is on the
@@ -392,6 +393,7 @@ pub struct RequestRun {
     position: usize,
     budget: usize,
     generated: usize,
+    first_commit: Option<Instant>,
     /// The next decode's input: `Some(Some(t))` a host token, `Some(None)`
     /// the device argmax of the last row.
     pending: Option<Option<u32>>,
@@ -427,6 +429,7 @@ impl RequestRun {
             position: reused,
             budget,
             generated: 0,
+            first_commit: None,
             pending: None,
             forced: VecDeque::new(),
             finish: None,
@@ -738,6 +741,7 @@ pub struct DoneMetrics {
     pub cached_tokens: usize,
     pub generated: usize,
     pub prefill_ms: f64,
+    pub ttft_ms: f64,
     pub decode_ms: f64,
     pub total_ms: f64,
 }
@@ -763,7 +767,7 @@ impl DoneMetrics {
             rate(computed, self.prefill_ms),
             rate(self.generated, self.decode_ms),
             self.decode_ms,
-            self.prefill_ms,
+            self.ttft_ms,
             self.cached_tokens,
         );
         done["loop"] = "engine".into();
@@ -849,8 +853,10 @@ const NO_DRAFTER: &str = "these forwards run no drafter";
 pub trait Emit {
     /// The whole prompt is resident: it joins the committed history.
     fn commit_prompt(&mut self);
-    /// Commit and emit `token` (it has run); returns how it classified and
-    /// any template tokens to force next.
+    /// Classify `token` and return any template tokens to force next.
+    /// Resident AR emits host tokens before their forward. A client can
+    /// receive a token and then a forward error. Rollback cannot retract it.
+    /// An uncommitted stop leaves `history` unchanged.
     fn emit(&mut self, token: u32) -> Result<(Verdict, Vec<u32>), String>;
     /// Committed conversation the host sampler penalizes over.
     fn history(&self) -> &[u32];
@@ -935,8 +941,26 @@ pub fn step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> R
                 Err(error) => Err(error),
             }
         }
-        Work::Decode { token } => {
-            let (ran, next) = io.decode(token, run.wants_top1())?;
+        Work::Decode { token: Some(token) } => {
+            let before = io.history().len();
+            let (verdict, close) = io.emit(token)?;
+            if verdict == Verdict::Eos && io.history().len() == before {
+                run.pending = None;
+                run.finish = Some(Finish::Stop);
+                return Ok(());
+            }
+            if verdict != Verdict::Eos {
+                run.first_commit.get_or_insert_with(Instant::now);
+            }
+            // Even the last committed token needs a row before we can park or finish.
+            let (_, next) = io.decode(Some(token), run.wants_top1()).inspect_err(|_| {
+                run.generated += usize::from(verdict != Verdict::Eos);
+            })?;
+            run.apply_decode(next, verdict, &close, io.history());
+            Ok(())
+        }
+        Work::Decode { token: None } => {
+            let (ran, next) = io.decode(None, run.wants_top1())?;
             let (verdict, close) = io.emit(ran)?;
             run.apply_decode(next, verdict, &close, io.history());
             Ok(())
