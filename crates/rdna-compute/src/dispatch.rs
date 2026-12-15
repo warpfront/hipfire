@@ -2097,6 +2097,11 @@ pub struct Gpu {
     /// attention is admitted. Bound per tile by the forward owner (and part of the retained AR
     /// tape and verify key identity); `false` keeps the per-head kernel.
     pub(crate) qwen4_qsa_splitk_q8_long: bool,
+    /// True while a multi-row non-prefill Qwen4 forward runs: an uncaptured Q8-family GDN
+    /// recurrence then requantizes every row at its own position (the token-canonical kernel),
+    /// so its rows and final state equal the sequential decode chain. Host scope binding,
+    /// restored by the forward owner on success and error.
+    pub(crate) qwen4_gdn_token_exact: bool,
     /// SKU-emulation state (`HIPFIRE_EMU`): profile, host facts and the
     /// installed budget id. `None` when emulation is off (the default).
     pub(crate) emu: Option<crate::emu::EmuGpuState>,
@@ -3651,6 +3656,7 @@ impl Gpu {
             prefill_lwmma_dense_hold: false,
             qwen4_verify_reference: None,
             qwen4_qsa_splitk_q8_long: false,
+            qwen4_gdn_token_exact: false,
             emu,
             qwen4_append_f16_moe_scope: false,
             qwen4_ep_a8_scope: false,

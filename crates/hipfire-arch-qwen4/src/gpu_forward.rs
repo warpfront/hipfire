@@ -18367,6 +18367,12 @@ impl Qwen4GpuForward {
         let qsa_long = gpu.arch_caps.has_qwen4_qsa_splitk_q8_g8()
             && qsa_splitk_q8_long(bundle.state.position, bundle.config.qsa_selected_capacity());
         let prior_qsa_long = gpu.set_qwen4_qsa_splitk_q8_long(qsa_long);
+        // A multi-row non-prefill forward (verify, terminal repair, restore+replay of a consumed
+        // prefix) whose GDN recurrence has no verify capture requantizes a Q8-family state after
+        // every row, as the AR decode and the captured verify do, so its rows and final state
+        // equal the sequential chain. Prefill chunks keep their recurrence.
+        let prior_gdn_token_exact =
+            gpu.set_qwen4_gdn_token_exact(!self.prefill_scope && tokens.len() >= 2);
         #[cfg(feature = "lab")]
         let tapes_paused = self.lab_verify_tape_paused;
         #[cfg(not(feature = "lab"))]
@@ -18431,6 +18437,7 @@ impl Qwen4GpuForward {
         gpu.lane_rows_scope = prior_rows_scope;
         gpu.set_qwen4_verify_reference(prior_verify_reference);
         gpu.set_qwen4_qsa_splitk_q8_long(prior_qsa_long);
+        gpu.set_qwen4_gdn_token_exact(prior_gdn_token_exact);
         result
     }
 

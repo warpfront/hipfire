@@ -508,6 +508,13 @@ impl Gpu {
     pub fn set_wide_verify_rows(&mut self, rows: usize) -> usize {
         std::mem::replace(&mut self.wide_verify_rows, rows)
     }
+
+    /// Bind the token-exact GDN recurrence for a multi-row non-prefill forward (see
+    /// `Gpu::qwen4_gdn_token_exact`); returns the previous value.
+    #[inline]
+    pub fn set_qwen4_gdn_token_exact(&mut self, exact: bool) -> bool {
+        std::mem::replace(&mut self.qwen4_gdn_token_exact, exact)
+    }
 }
 
 /// Numerical routing intent of a forward: the typed form of the scope flags that decide

@@ -1124,7 +1124,13 @@ pub fn gated_delta_step_batched(gpu: &mut Gpu, p: &GatedDeltaStepBatched<'_>) ->
         format,
         qwen4_scope: gpu.qwen4_scope,
         policy: if GdnBatchedSelect::reads_policy(captured, format, gpu.qwen4_scope) {
-            qwen4_gdn_prefill()
+            // An uncaptured multi-row verify-class forward is the token-canonical recurrence:
+            // the sequential decode requantizes the state after every token.
+            if gpu.qwen4_gdn_token_exact {
+                Qwen4GdnPrefill::Canon
+            } else {
+                qwen4_gdn_prefill()
+            }
         } else {
             Qwen4GdnPrefill::Wy
         },
