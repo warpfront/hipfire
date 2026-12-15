@@ -205,6 +205,11 @@ required-features = ["reference-parity"]
 name = "q8ef_terminal_repair_hw"
 required-features = ["lab", "reference-parity"]
 
+# An unarmed multi-row forward equals the armed verify of the same rows (Q8 GDN recurrence per token).
+[[test]]
+name = "gdn_repair_canon_hw"
+required-features = ["lab", "reference-parity"]
+
 # S1 slow-link layer-major prefill gate (frozen CLI; see docs/VALIDATION.md).
 [[example]]
 name = "qwen4_slowlink_gate"
