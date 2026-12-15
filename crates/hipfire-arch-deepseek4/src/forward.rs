@@ -7214,40 +7214,49 @@ fn compute_batched_head_logits(
 ) -> Result<(), String> {
     let hidden = cfg.hidden_size;
     let vocab = cfg.vocab_size;
-    if state
-        .head_norm_batch
-        .as_ref()
-        .map(|t| t.numel() != batch_size * hidden)
-        .unwrap_or(true)
-    {
-        state.head_norm_batch = Some(
-            gpu.alloc_tensor(&[batch_size, hidden], DType::F32)
-                .map_err(|e| format!("alloc head_norm_batch: {e:?}"))?,
-        );
-    }
-    if state
-        .head_x_f16
-        .as_ref()
-        .map(|t| t.numel() != batch_size * hidden)
-        .unwrap_or(true)
-    {
-        state.head_x_f16 = Some(
-            gpu.alloc_tensor(&[batch_size * hidden], DType::F16)
-                .map_err(|e| format!("alloc head_x_f16: {e:?}"))?,
-        );
-    }
-    if state
-        .head_logits_batch
-        .as_ref()
-        .map(|t| t.numel() != batch_size * vocab)
-        .unwrap_or(true)
-    {
-        state.head_logits_batch = Some(
-            gpu.alloc_tensor(&[batch_size, vocab], DType::F32)
-                .map_err(|e| format!("alloc head_logits_batch: {e:?}"))?,
-        );
+    for (slot, shape, dtype, name) in [
+        (
+            &mut state.head_norm_batch,
+            &[batch_size, hidden][..],
+            DType::F32,
+            "head_norm_batch",
+        ),
+        (
+            &mut state.head_x_f16,
+            &[batch_size * hidden][..],
+            DType::F16,
+            "head_x_f16",
+        ),
+        (
+            &mut state.head_logits_batch,
+            &[batch_size, vocab][..],
+            DType::F32,
+            "head_logits_batch",
+        ),
+    ] {
+        if slot.as_ref().is_none_or(|t| t.shape != shape) {
+            replace_head_tensor(gpu, slot, shape, dtype, name)?;
+        }
     }
     crate::rows_program::run_head_rows(cfg, weights, state, gpu, pbs, batch_size, true)
+}
+
+fn replace_head_tensor(
+    gpu: &mut Gpu,
+    slot: &mut Option<GpuTensor>,
+    shape: &[usize],
+    dtype: DType,
+    name: &str,
+) -> Result<(), String> {
+    if let Some(old) = slot.take() {
+        gpu.free_tensor(old)
+            .map_err(|e| format!("free {name}: {e:?}"))?;
+    }
+    *slot = Some(
+        gpu.alloc_tensor(shape, dtype)
+            .map_err(|e| format!("alloc {name}: {e:?}"))?,
+    );
+    Ok(())
 }
 
 /// Calibration-only head prologue for batched prefill. Normal serving needs
@@ -7273,10 +7282,13 @@ fn capture_head_norm_batched(
         .map(|tensor| tensor.numel() < batch_size * hidden)
         .unwrap_or(true)
     {
-        state.head_norm_batch = Some(
-            gpu.alloc_tensor(&[batch_size, hidden], DType::F32)
-                .map_err(|error| format!("alloc calibration head_norm_batch: {error:?}"))?,
-        );
+        replace_head_tensor(
+            gpu,
+            &mut state.head_norm_batch,
+            &[batch_size, hidden],
+            DType::F32,
+            "calibration head_norm_batch",
+        )?;
     }
     crate::rows_program::run_head_rows(cfg, weights, state, gpu, pbs, batch_size, false)?;
     let active = state

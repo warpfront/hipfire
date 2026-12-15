@@ -46,32 +46,167 @@ fn snapshot(gpu: &Gpu, cfg: &DeepseekV4Config, state: &DeepseekV4State) -> Vec<u
     bytes
 }
 
-// Different reductions can change written values, but not the write addresses.
-fn check_writes(
-    gpu: &Gpu,
+// Copy just the recurrent state. All arms start with the same prefix bytes.
+fn fork(
+    gpu: &mut Gpu,
     cfg: &DeepseekV4Config,
-    state: &DeepseekV4State,
-    single: &DeepseekV4State,
-    steps: usize,
-) {
-    let n = state.n_tokens as usize;
+    weights: &crate::DeepseekV4Weights,
+    src: &DeepseekV4State,
+) -> DeepseekV4State {
+    let mut dst = DeepseekV4State::new(cfg).unwrap();
+    dst.n_tokens = src.n_tokens;
+    forward::ensure_compressor_capacity(cfg, &mut dst, gpu, src.n_tokens as usize + 1).unwrap();
     for l in 0..cfg.num_hidden_layers {
-        let a = &state._attention[l];
-        let b = &single._attention[l];
-        let x = gpu.download_f32(a.swa_k.as_ref().unwrap()).unwrap();
-        let y = gpu.download_f32(b.swa_k.as_ref().unwrap()).unwrap();
-        for slot in 0..cfg.sliding_window {
-            let mut col = x.iter().skip(slot).step_by(cfg.sliding_window);
-            if (n - steps..n).any(|p| p % cfg.sliding_window == slot) {
-                assert!(col.any(|&v| v != 0.0), "empty SWA slot {slot} l{l}");
-            } else {
-                assert!(
-                    col.eq(y.iter().skip(slot).step_by(cfg.sliding_window)),
-                    "wrong SWA slot {slot} l{l}"
+        crate::rows_program::ensure_rows_layer(cfg, weights, &mut dst, gpu, l).unwrap();
+        let copy = |a: &Option<GpuTensor>, b: &Option<GpuTensor>| {
+            if let Some(a) = a {
+                let b = b.as_ref().unwrap();
+                assert_eq!(a.buf.size(), b.buf.size());
+                gpu.memcpy_dtod_auto(&b.buf, &a.buf, a.buf.size()).unwrap();
+            }
+        };
+        let (a, b) = (&src._attention[l], &dst._attention[l]);
+        copy(&a.swa_k, &b.swa_k);
+        copy(&a.swa_v, &b.swa_v);
+        let (a, b) = (&src._indexer[l], &dst._indexer[l]);
+        copy(&a.main_kv_state, &b.main_kv_state);
+        copy(&a.main_score_state, &b.main_score_state);
+        copy(&a.main_kv_cache, &b.main_kv_cache);
+        copy(&a.indexer_kv_state, &b.indexer_kv_state);
+        copy(&a.indexer_score_state, &b.indexer_score_state);
+        copy(&a.indexer_kv_cache, &b.indexer_kv_cache);
+    }
+    dst
+}
+
+// Keep F32 bit patterns, including the mapped cache tail, to detect stray writes.
+fn write_targets(gpu: &Gpu, cfg: &DeepseekV4Config, s: &DeepseekV4State) -> Vec<Vec<u32>> {
+    let mut out = Vec::new();
+    let mut read = |t: &Option<GpuTensor>| {
+        let t = t.as_ref().unwrap();
+        assert_eq!(t.dtype, rdna_compute::DType::F32);
+        let count = t.numel().min(t.buf.size() / 4);
+        out.push(
+            gpu.download_f32(&t.sub_offset(0, count))
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect(),
+        );
+    };
+    for l in 0..cfg.num_hidden_layers {
+        read(&s._attention[l].swa_k);
+        read(&s._attention[l].swa_v);
+        let idx = &s._indexer[l];
+        if cfg.compress_ratios[l] != 0 {
+            read(&idx.main_kv_cache);
+        }
+        if cfg.compress_ratios[l] == 4 {
+            read(&idx.indexer_kv_cache);
+        }
+    }
+    out
+}
+
+fn check_writes(gpu: &Gpu, cfg: &DeepseekV4Config, s: &DeepseekV4State, before: Vec<Vec<u32>>) {
+    let n = s.n_tokens as usize;
+    let after = write_targets(gpu, cfg, s);
+    let mut pairs = before.iter().zip(&after);
+    for l in 0..cfg.num_hidden_layers {
+        for _ in 0..2 {
+            let (a, b) = pairs.next().unwrap();
+            let mut changed = false;
+            for (j, (x, y)) in a.iter().zip(b).enumerate() {
+                if x != y {
+                    assert_eq!(
+                        j % cfg.sliding_window,
+                        (n - 1) % cfg.sliding_window,
+                        "SWA l{l}"
+                    );
+                    changed = true;
+                }
+            }
+            assert!(changed, "missing SWA write l{l}");
+        }
+        let ratio = cfg.compress_ratios[l] as usize;
+        if ratio == 0 {
+            continue;
+        }
+        for width in [cfg.head_dim, cfg.index_head_dim]
+            .into_iter()
+            .take(if ratio == 4 { 2 } else { 1 })
+        {
+            let (a, b) = pairs.next().unwrap();
+            for (slot, (x, y)) in a.chunks_exact(width).zip(b.chunks_exact(width)).enumerate() {
+                // A commit is the only permitted change in the compressed cache.
+                assert_eq!(
+                    x != y,
+                    (slot + 1) * ratio == n,
+                    "cache l{l} n={n} width={width} slot={slot}"
                 );
             }
         }
     }
+}
+
+fn check_rank(
+    gpu: &Gpu,
+    cfg: &DeepseekV4Config,
+    pbs: &PrefillBatchScratch,
+    row: usize,
+    s: &DeepseekV4State,
+) {
+    let n = s.n_tokens as usize / 4;
+    let k = cfg.index_topk;
+    if n <= k {
+        return;
+    }
+    let l = cfg.num_hidden_layers - 1;
+    assert_eq!(cfg.compress_ratios[l], 4);
+    let idx = &s._indexer[l];
+    let (h, d, hd) = (cfg.index_n_heads, cfg.index_head_dim, cfg.head_dim);
+    let read = |t: &GpuTensor, start, len| gpu.download_f32(&t.sub_offset(start, len)).unwrap();
+    let q = read(&pbs.idx_q_batch, row * h * d, h * d);
+    let w = read(&pbs.idx_w_batch, row * h, h);
+    let keys = read(idx.indexer_kv_cache.as_ref().unwrap(), 0, n * d);
+    let scores = read(&pbs.idx_scores_batch, row * pbs.idx_score_capacity, n);
+    let mut peak = 0.0f32;
+    for (slot, key) in keys.chunks_exact(d).enumerate() {
+        let mut reference = 0.0;
+        let mut magnitude = 0.0;
+        for (query, weight) in q.chunks_exact(d).zip(&w) {
+            let mut dot = 0.0f32;
+            for (x, y) in query.iter().zip(key) {
+                dot += x * y;
+                magnitude += (x * y * weight).abs();
+            }
+            reference += dot.max(0.0) * weight;
+        }
+        // Two F16 input roundings plus FP32 accumulation. ReLU is 1-Lipschitz.
+        let err = (scores[slot] - reference).abs();
+        assert!(
+            err <= 0.0011 * magnitude + 1e-5,
+            "score row={row} slot={slot} err={err} ref={reference}"
+        );
+        peak = peak.max(err);
+    }
+    let mut rank: Vec<_> = (0..n).collect();
+    rank.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap());
+    let indices = read(&pbs.idx_topk_indices_batch, row * k, k);
+    let cache = read(idx.main_kv_cache.as_ref().unwrap(), 0, n * hd);
+    let staged = read(&pbs.topk_staged_batch, row * k * hd, k * hd);
+    for (j, &slot) in rank[..k].iter().enumerate() {
+        assert_eq!(indices[j].to_bits() as usize, slot, "top-k row={row} j={j}");
+        for i in 0..hd {
+            assert_eq!(
+                staged[i * k + j].to_bits(),
+                cache[slot * hd + i].to_bits(),
+                "gather row={row} j={j} d={i}"
+            );
+        }
+    }
+    assert!(scores.iter().any(|&v| v != 0.0), "empty score slab");
+    eprintln!("rank row={row} n={n} peak_score_error={peak} topk/gather exact");
 }
 
 #[test]
@@ -89,34 +224,88 @@ fn staggered() {
     let weights = DeepseekV4::load_weights(&mut hfq, &cfg, &mut gpu).unwrap();
     drop(hfq);
     let mut pbs = PrefillBatchScratch::new(&mut gpu, &cfg, 128).unwrap();
-    // The last lane needs ranked indexer scores, not the identity top-k.
-    let positions = [3, 127, 4 * cfg.index_topk + 3];
-    let new_states = || positions.map(|_| DeepseekV4State::new(&cfg).unwrap());
-    let mut lanes = new_states();
-    let mut controls = new_states();
-    let mut singles = new_states();
+    let positions = [2, 127, 2051, 4095];
+    let mut lanes = positions.map(|_| DeepseekV4State::new(&cfg).unwrap());
     for (i, n) in positions.into_iter().enumerate() {
         let prefix: Vec<_> = (0..n)
             .map(|p| ((7919 * p + i * 31 + 42) % cfg.vocab_size) as u32)
             .collect();
-        for state in [&mut lanes[i], &mut controls[i], &mut singles[i]] {
-            forward::forward_prefill_batch_chunked(
-                &cfg, &weights, state, &mut gpu, &prefix, 0, &mut pbs,
+        forward::forward_prefill_batch_chunked(
+            &cfg,
+            &weights,
+            &mut lanes[i],
+            &mut gpu,
+            &prefix,
+            0,
+            &mut pbs,
+        )
+        .unwrap();
+        lanes[i].n_tokens = n as u64;
+    }
+    let mut controls = lanes.each_ref().map(|s| fork(&mut gpu, &cfg, &weights, s));
+    let mut singles = lanes.each_ref().map(|s| fork(&mut gpu, &cfg, &weights, s));
+    let mut one = fork(&mut gpu, &cfg, &weights, &lanes[2]);
+    let mut prompt = fork(&mut gpu, &cfg, &weights, &lanes[2]);
+    let one_logits =
+        forward::forward_lane_rows(&cfg, &weights, &mut [&mut one], &mut gpu, &mut pbs, &[405])
+            .unwrap()
+            .pop()
+            .unwrap();
+    let prompt_logits = forward::forward_prefill_batch_chunked(
+        &cfg,
+        &weights,
+        &mut prompt,
+        &mut gpu,
+        &[405],
+        2051,
+        &mut pbs,
+    )
+    .unwrap();
+    prompt.n_tokens += 1;
+    assert!(
+        snapshot(&gpu, &cfg, &one) == snapshot(&gpu, &cfg, &prompt),
+        "one-lane state differs from the one-row prompt"
+    );
+    one.free_gpu(&mut gpu);
+    prompt.free_gpu(&mut gpu);
+    let mut head = DeepseekV4State::new(&cfg).unwrap();
+    for cycle in 0..4 {
+        let before = gpu.pool_stats();
+        for width in [2, 1, 2] {
+            forward::final_norm_and_head_all_batched(
+                &cfg, &weights, &mut head, &pbs, &mut gpu, width,
             )
             .unwrap();
-            state.n_tokens = n as u64;
+        }
+        let after = gpu.pool_stats();
+        eprintln!("head cycle={cycle} pool={after:?}");
+        if cycle > 0 {
+            assert_eq!(before.0, after.0);
         }
     }
+    let parked = gpu.pool_parked_bytes();
+    let bytes: usize = [
+        &head.head_norm_batch,
+        &head.head_logits_batch,
+        &head.head_x_f16,
+    ]
+    .iter()
+    .map(|t| t.as_ref().unwrap().byte_size())
+    .sum();
+    head.free_gpu(&mut gpu);
+    assert!(gpu.pool_parked_bytes() >= parked + bytes);
     // The control keeps a fixed order. Only the test side reuses a dirty slot.
     for epoch in 0..3 {
         if epoch == 2 {
             lanes[0].reset();
             lanes[0].zero_decode_caches(&mut gpu);
-            controls[0] = DeepseekV4State::new(&cfg).unwrap();
-            singles[0] = DeepseekV4State::new(&cfg).unwrap();
+            for s in [&mut controls[0], &mut singles[0]] {
+                std::mem::replace(s, DeepseekV4State::new(&cfg).unwrap()).free_gpu(&mut gpu);
+            }
         }
-        let tokens = [1234, 8789, 405].map(|t| t + epoch as u32);
-        let mut order = [0, 1, 2];
+        let mut before = lanes.each_ref().map(|s| write_targets(&gpu, &cfg, s));
+        let tokens = [1234, 8789, 405, 945].map(|t| t + epoch as u32);
+        let mut order = [0, 1, 2, 3];
         order.rotate_right((epoch % 2) + 1);
         let mut refs = lanes.each_mut();
         refs.rotate_right((epoch % 2) + 1);
@@ -129,6 +318,10 @@ fn staggered() {
             &order.map(|i| tokens[i]),
         )
         .unwrap();
+        for (row, i) in order.into_iter().enumerate() {
+            check_rank(&gpu, &cfg, &pbs, row, &lanes[i]);
+            check_writes(&gpu, &cfg, &lanes[i], std::mem::take(&mut before[i]));
+        }
         let control = forward::forward_lane_rows(
             &cfg,
             &weights,
@@ -146,13 +339,23 @@ fn staggered() {
             for s in [&lanes[i], &singles[i], &controls[i]] {
                 assert_eq!(s.n_tokens, u64::from(pos) + 1);
             }
-            check_writes(
-                &gpu,
-                &cfg,
-                &lanes[i],
-                &singles[i],
-                (epoch + 1).min(pos as usize + 1),
-            );
+            if epoch == 0 && i == 2 {
+                let rms = |a: &[f32], b: &[f32]| {
+                    (a.iter()
+                        .zip(b)
+                        .map(|(x, y)| f64::from(x - y).powi(2))
+                        .sum::<f64>()
+                        / a.len() as f64)
+                        .sqrt()
+                };
+                eprintln!(
+                    "513 RMS one/prompt={} one/decode={} prompt/decode={} batch/one={}",
+                    rms(&one_logits, &prompt_logits),
+                    rms(&one_logits, &expected),
+                    rms(&prompt_logits, &expected),
+                    rms(&actual[row], &one_logits)
+                );
+            }
             let data = snapshot(&gpu, &cfg, &lanes[i]);
             let reference = snapshot(&gpu, &cfg, &singles[i]);
             let fixed = snapshot(&gpu, &cfg, &controls[i]);

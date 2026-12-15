@@ -166,6 +166,7 @@ impl SparseIndexOp<'_> {
         if let SparseIndexRoute::Batched {
             lanes,
             n_per_row,
+            capacity,
             direct,
             capture_safe,
             ..
@@ -174,6 +175,7 @@ impl SparseIndexOp<'_> {
             if !lanes.is_empty()
                 && (lanes.len() != self.rows
                     || n_per_row.len() != self.rows
+                    || n_per_row.iter().any(|&n| n < 0 || n as usize > *capacity)
                     || *direct
                     || !capture_safe)
             {

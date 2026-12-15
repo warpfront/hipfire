@@ -1150,7 +1150,9 @@ fn compressed_attention_rows<'a>(
         gathers = false;
         for (b, lane) in window.lanes.iter().enumerate() {
             let idx = &lane.state._indexer[layer_idx];
-            let n = ((window.position(b) as usize + 1) / ratio).min(topk);
+            let n = ((window.position(b) as usize + 1) / ratio)
+                .min(capacity)
+                .min(topk);
             program.push(
                 Stage::Other,
                 Step::IdentityGather(IdentityGatherOp {
