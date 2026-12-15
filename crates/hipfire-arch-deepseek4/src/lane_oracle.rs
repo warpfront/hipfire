@@ -221,7 +221,41 @@ fn staggered() {
     cfg.load_dspark = false;
     let mut gpu = Gpu::init().unwrap();
     assert!(gpu.arch_caps.is_gfx1151());
+    // Flash MQ2R uses a rotated head. Exercise the Q8 scratch owner directly.
+    let mut head = DeepseekV4State::new(&cfg).unwrap();
+    for cycle in 0..4 {
+        let before = gpu.pool_stats();
+        for width in [2, 1, 2] {
+            forward::ensure_head_batch(&cfg, &mut head, &mut gpu, width).unwrap();
+            assert_eq!(
+                head.head_logits_batch.as_ref().unwrap().numel(),
+                width * cfg.vocab_size
+            );
+        }
+        let after = gpu.pool_stats();
+        eprintln!("head cycle={cycle} pool={after:?}");
+        if cycle > 0 {
+            assert_eq!(before.0, after.0);
+            assert_eq!(after.1 - before.1, 6);
+        }
+    }
+    let parked = gpu.pool_parked_bytes();
+    let bytes: usize = [
+        &head.head_norm_batch,
+        &head.head_logits_batch,
+        &head.head_x_f16,
+    ]
+    .iter()
+    .map(|t| t.as_ref().unwrap().byte_size())
+    .sum();
+    head.free_gpu(&mut gpu);
+    assert!(gpu.pool_parked_bytes() >= parked + bytes);
+    eprintln!(
+        "head teardown returned {} bytes",
+        gpu.pool_parked_bytes() - parked
+    );
     let weights = DeepseekV4::load_weights(&mut hfq, &cfg, &mut gpu).unwrap();
+    eprintln!("head dtype={:?}", weights.head.as_ref().unwrap().dtype);
     drop(hfq);
     let mut pbs = PrefillBatchScratch::new(&mut gpu, &cfg, 128).unwrap();
     let positions = [2, 127, 2051, 4095];
@@ -268,32 +302,6 @@ fn staggered() {
     );
     one.free_gpu(&mut gpu);
     prompt.free_gpu(&mut gpu);
-    let mut head = DeepseekV4State::new(&cfg).unwrap();
-    for cycle in 0..4 {
-        let before = gpu.pool_stats();
-        for width in [2, 1, 2] {
-            forward::final_norm_and_head_all_batched(
-                &cfg, &weights, &mut head, &pbs, &mut gpu, width,
-            )
-            .unwrap();
-        }
-        let after = gpu.pool_stats();
-        eprintln!("head cycle={cycle} pool={after:?}");
-        if cycle > 0 {
-            assert_eq!(before.0, after.0);
-        }
-    }
-    let parked = gpu.pool_parked_bytes();
-    let bytes: usize = [
-        &head.head_norm_batch,
-        &head.head_logits_batch,
-        &head.head_x_f16,
-    ]
-    .iter()
-    .map(|t| t.as_ref().unwrap().byte_size())
-    .sum();
-    head.free_gpu(&mut gpu);
-    assert!(gpu.pool_parked_bytes() >= parked + bytes);
     // The control keeps a fixed order. Only the test side reuses a dirty slot.
     for epoch in 0..3 {
         if epoch == 2 {

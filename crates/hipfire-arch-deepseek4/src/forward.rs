@@ -7212,6 +7212,16 @@ fn compute_batched_head_logits(
     gpu: &mut Gpu,
     batch_size: usize,
 ) -> Result<(), String> {
+    ensure_head_batch(cfg, state, gpu, batch_size)?;
+    crate::rows_program::run_head_rows(cfg, weights, state, gpu, pbs, batch_size, true)
+}
+
+pub(crate) fn ensure_head_batch(
+    cfg: &DeepseekV4Config,
+    state: &mut DeepseekV4State,
+    gpu: &mut Gpu,
+    batch_size: usize,
+) -> Result<(), String> {
     let hidden = cfg.hidden_size;
     let vocab = cfg.vocab_size;
     for (slot, shape, dtype, name) in [
@@ -7238,7 +7248,7 @@ fn compute_batched_head_logits(
             replace_head_tensor(gpu, slot, shape, dtype, name)?;
         }
     }
-    crate::rows_program::run_head_rows(cfg, weights, state, gpu, pbs, batch_size, true)
+    Ok(())
 }
 
 fn replace_head_tensor(
