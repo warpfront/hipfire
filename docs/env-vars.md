@@ -224,7 +224,10 @@ Read only by the Qwen4 carrier and its kernels; no other model reads them.
 **Opt-in posture for the generic route (Qwen4-35B-A3B, arch 16, non-Flash-Next):**
 unlike the Qwen3.5 MoE symmetric-IU4 route, which is on by capability on
 gfx1100/gfx1151/gfx1201, the generic route's expert-prefill fast paths are
-opt-in. `developer.moe_sym_iu4` (`HIPFIRE_MOE_SYM_IU4`) defaults off (F32
+opt-in, with one exception: `developer.qwen4_moe_sym_iu4`
+(`HIPFIRE_QWEN4_MOE_SYM_IU4`) is requested by default on
+gfx1100/gfx1151/gfx1201 for symmetric artifacts (see its table row below).
+`developer.moe_sym_iu4` (`HIPFIRE_MOE_SYM_IU4`) defaults off (F32
 expert route); `true`/`1` binds the A4 (IU4) numerics, and `kernel.qwen4_moe_ep_a8`
 (`HIPFIRE_QWEN4_MOE_EP_A8`) defaults `auto` (A8 only on exact gfx1201 for a
 layer whose headers verified symmetric; `0` keeps the F32 route). MTP is the

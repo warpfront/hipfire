@@ -819,14 +819,19 @@ fn project_weights_inner(
         // Qwen4 35B-class Q8_0 trunk prefill on the i8 route (`Gpu::qwen4_q8_prefill_i8`): one
         // activation quantization for the whole group, so the four GDN input projections
         // (in_proj_qkv/z/a/b) over this shared input quantize once. `None` (route refused, or
-        // no Q8_0 member left in the group) keeps the per-call path; a member whose `k`
+        // no Q8_0 member in the group) keeps the per-call path; a member whose `k`
         // differs from the prepared one re-quantizes inside its own call.
         let mut q8_i8_prepared: Option<PreparedA8> = None;
         if input.dtype == DType::F32
             && q8_trunk_prefill_i8(gpu.qwen4_q8_prefill_i8, route, gpu.few_row_limit())
         {
-            let first_q8 =
-                (0..projections.len()).find(|&j| !done[j] && projections[j].0.dtype == DType::Q8_0);
+            // The group is already marked done above, so the member to
+            // prepare from must come from the group itself, not from the
+            // not-done remainder of `projections`.
+            let first_q8 = group
+                .iter()
+                .copied()
+                .find(|&j| projections[j].0.dtype == DType::Q8_0);
             if let Some(j) = first_q8 {
                 let w = projections[j].0;
                 q8_i8_prepared = q8_0_prefill_prepare(gpu, PrefillActTier::A8, x, w.m, w.k, rows)?;
@@ -9003,6 +9008,116 @@ mod tests {
                         differing, 0,
                         "{differing} streams words differ: rows={rows} state_bf16={state_bf16} \
                          bf16_activation={bf16_activation}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Four Q8_0 projections sharing one input: at 64 rows the group takes
+    /// the i8 route with one activation quantization for all four (Q8_1
+    /// scratch generation delta 1) and outputs bitwise the per-member
+    /// prepared route; at 63 rows no quantization runs (the F16 fallback)
+    /// and outputs stay bitwise the per-member route.
+    #[test]
+    fn q8_trunk_group_prepares_once_at_64_rows_and_falls_back_at_63() {
+        let Ok(mut gpu) = Gpu::init() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if gpu.arch != "gfx1100" {
+            eprintln!("skip: needs gfx1100, got {}", gpu.arch);
+            return;
+        }
+        gpu.qwen4_q8_prefill_wmma = true;
+        gpu.qwen4_q8_prefill_i8 = true;
+        let (m, k) = (64usize, 512usize);
+        let make_weights = |seed: u32| -> Vec<u8> {
+            let mut state = seed;
+            let mut next = move || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            };
+            let mut bytes = Vec::with_capacity(m * (k / 32) * 34);
+            for _ in 0..m * (k / 32) {
+                bytes.extend_from_slice(&0x2000u16.to_le_bytes());
+                for _ in 0..32 {
+                    bytes.push(next());
+                }
+            }
+            bytes
+        };
+        let wave = |seed: u32, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let h = (i as u32)
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(seed * 131)
+                        % 8191;
+                    (h as f32 - 4095.0) / 4095.0 * 1.7
+                })
+                .collect()
+        };
+        let wbufs: Vec<GpuTensor> = (0..4)
+            .map(|idx| {
+                let bytes = make_weights(0x1234 + idx * 7919);
+                gpu.upload_raw(&bytes, &[bytes.len()]).expect("weights")
+            })
+            .collect();
+        let weights: Vec<WeightRef<'_>> = wbufs
+            .iter()
+            .map(|b| plain_weight(b, DType::Q8_0, m, k))
+            .collect();
+        for rows in [64usize, 63] {
+            let x = gpu
+                .upload_f32(&wave(7, rows * k), &[rows * k])
+                .expect("input");
+            let outs: Vec<GpuTensor> = (0..4)
+                .map(|_| gpu.zeros(&[rows * m], DType::F32).expect("out"))
+                .collect();
+            let refs: Vec<GpuTensor> = (0..4)
+                .map(|_| gpu.zeros(&[rows * m], DType::F32).expect("ref"))
+                .collect();
+            let projections: Vec<(&WeightRef<'_>, &GpuTensor)> =
+                weights.iter().zip(&outs).map(|(w, o)| (w, o)).collect();
+            let before = gpu
+                .q8_mmq_quantize_x(&x, rows, k)
+                .expect("probe quantize")
+                .generation();
+            project_weights_inner(&mut gpu, &x, rows, None, &projections, None, &[])
+                .expect("group project");
+            let after = gpu
+                .q8_mmq_quantize_x(&x, rows, k)
+                .expect("probe quantize")
+                .generation();
+            // The closing probe is itself one quantization.
+            let quantizers = after.wrapping_sub(before).wrapping_sub(1);
+            assert_eq!(
+                quantizers,
+                if rows == 64 { 1 } else { 0 },
+                "rows={rows}: activation quantizations for the four-member group"
+            );
+            for idx in 0..4 {
+                q8_0_prefill_gemm_prepared(
+                    &mut gpu,
+                    PrefillActTier::A8,
+                    None,
+                    &wbufs[idx],
+                    &x,
+                    &refs[idx],
+                    m,
+                    k,
+                    rows,
+                    false,
+                )
+                .expect("per-member reference");
+                let got = gpu.download_f32(&outs[idx]).expect("download out");
+                let want = gpu.download_f32(&refs[idx]).expect("download ref");
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "rows={rows} member={idx} element={i}"
                     );
                 }
             }

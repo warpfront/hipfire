@@ -87,6 +87,12 @@ impl Q8MmqActivations {
     pub fn k(&self) -> usize {
         self.k
     }
+    /// Scratch generation this quantization was produced at. Each
+    /// `quantize_q8_1_mmq_ds4` launch bumps it, so the difference between
+    /// two handles' generations counts the quantizer launches between them.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 fn q8_bytes(m: usize, k: usize) -> usize {

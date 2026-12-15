@@ -983,7 +983,8 @@ mod tests {
                         done += n;
                     }
                     assert_eq!(
-                        got, expected[lane * CHUNK..(lane + 1) * CHUNK],
+                        got,
+                        expected[lane * CHUNK..(lane + 1) * CHUNK],
                         "lane {lane} read wrong data"
                     );
                 }));

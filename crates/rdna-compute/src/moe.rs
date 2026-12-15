@@ -7361,12 +7361,25 @@ mod ep_tile_tests {
             // between the scalar and vec4 accumulation orders must show.
             (state >> 40) as u32 as f32 / 1_000_003.0 - 0.5
         };
-        for (batch, m) in [(3usize, 512usize), (2, 256), (1, 508), (1, 2048), (2, 1024)] {
+        // The 509-wide case runs first: with the vec4 flag on it must fall
+        // back to the scalar kernel (m % 4 != 0), so the vec4 module must
+        // not load for it. Every later width is a multiple of 4 and must
+        // load the vec4 module in its own case.
+        for (batch, m) in [
+            (1usize, 509usize),
+            (3, 512),
+            (2, 256),
+            (1, 508),
+            (1, 2048),
+            (2, 1024),
+        ] {
             let k_top = 8usize;
             let expert: Vec<f32> = (0..batch * k_top * m).map(|_| next()).collect();
             let weights: Vec<f32> = (0..batch * k_top).map(|_| next().abs()).collect();
             let residual: Vec<f32> = (0..batch * m).map(|_| next()).collect();
-            let expert_t = gpu.upload_f32(&expert, &[batch * k_top * m]).expect("upload");
+            let expert_t = gpu
+                .upload_f32(&expert, &[batch * k_top * m])
+                .expect("upload");
             let weights_t = gpu.upload_f32(&weights, &[batch * k_top]).expect("upload");
             let run = |gpu: &mut Gpu, vec4: bool| {
                 std::sync::Arc::make_mut(&mut gpu.flags).moe_down_combine_vec4 = vec4;
@@ -7384,10 +7397,17 @@ mod ep_tile_tests {
                 "scalar combine module must have loaded"
             );
             let vec4 = run(&mut gpu, true);
-            assert!(
-                gpu.modules.contains_key("moe_down_combine_k8_batched_vec4"),
-                "vec4 combine module must have loaded"
-            );
+            if m.is_multiple_of(4) {
+                assert!(
+                    gpu.modules.contains_key("moe_down_combine_k8_batched_vec4"),
+                    "vec4 combine module must have loaded for batch {batch} m {m}"
+                );
+            } else {
+                assert!(
+                    !gpu.modules.contains_key("moe_down_combine_k8_batched_vec4"),
+                    "m {m} must take the scalar fallback even with the vec4 flag on"
+                );
+            }
             assert_eq!(scalar.len(), vec4.len());
             for (i, (a, b)) in scalar.iter().zip(&vec4).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "batch {batch} m {m} element {i}");
