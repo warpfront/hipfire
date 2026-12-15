@@ -1329,6 +1329,11 @@ pub trait Speculator {
     fn request_stats(&self) -> MtpRequestStats {
         MtpRequestStats::default()
     }
+    /// Drafter-specific fields of the request's wire done event (an object
+    /// the route folds in). Default `None`.
+    fn done_fields(&self) -> Option<serde_json::Value> {
+        None
+    }
     /// Prove no retained speculative IB is in flight before model free.
     /// Default no-op. Drafters that own a retained-PM4 route override this and
     /// return `Err` when quiescence is unknown — the unload path must then

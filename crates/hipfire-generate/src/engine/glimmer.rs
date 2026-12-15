@@ -122,6 +122,7 @@ impl GlimmerStream {
             return Ok((Verdict::Eos, Vec::new()));
         }
         self.committed += 1;
+        crate::dense::emit_glimmer_committed(host.out, host.id, token, self.committed, host.t0);
         host.conversation.push(token);
         *host.seq_pos += 1;
         Ok((Verdict::Continue, Vec::new()))
