@@ -401,6 +401,9 @@ pub struct LaneWindow {
 pub struct LaneRecord {
     pub tag: u64,
     pub tokens: Vec<u32>,
+    /// Tokens that must match before the lane can resume. Normally the
+    /// whole record; a rewindable text-rendered turn needs its prompt.
+    pub required: usize,
 }
 
 /// What a decode epoch leaves for choosing the next token.

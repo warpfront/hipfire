@@ -73,6 +73,8 @@ impl SpecTarget for LlamaBundle {
         abort: &dyn Fn() -> bool,
         mut hidden_out: Option<&mut Vec<f32>>,
     ) -> Result<SpecAdvance, String> {
+        // Speculative turns bypass begin_prompt and require a full continuation.
+        self.live_prompt_len = usize::MAX;
         // Pure attention: "reset" just rewinds the eviction offset; the prefill
         // forward overwrites KV at the absolute positions it writes.
         if reset {

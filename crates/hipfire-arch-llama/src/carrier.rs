@@ -67,6 +67,8 @@ pub struct LlamaBundle {
     pub(crate) n_tokens: usize,
     /// Committed token prefix resident in `self.kv` for multi-turn KV reuse.
     pub(crate) live_tokens: Vec<u32>,
+    /// Only the generated suffix may change when history renders from text.
+    pub(crate) live_prompt_len: usize,
     /// Reused prefix length of the current resident turn, carried into
     /// `lane.turn_start` on `park` so a mid-decode cancel can rewind to the
     /// prior turn boundary.
@@ -818,6 +820,7 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<LlamaBundle, S
         mesh_state,
         n_tokens: 0,
         live_tokens: Vec::new(),
+        live_prompt_len: 0,
         resident_turn_start: 0,
         lanes: None,
         prefill_scratch: None,

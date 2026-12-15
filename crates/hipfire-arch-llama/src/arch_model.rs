@@ -114,6 +114,7 @@ impl ArchModel for LlamaBundle {
             mesh_state: _,
             n_tokens: _,
             live_tokens: _,
+            live_prompt_len: _,
             resident_turn_start: _,
             lanes,
             prefill_scratch,

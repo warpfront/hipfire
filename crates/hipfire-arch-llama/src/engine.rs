@@ -216,21 +216,17 @@ impl LlamaBundle {
         })
     }
 
-    /// Strict-extension live prefix reuse matching `SessionDriver::live_start`:
-    /// reuses resident KV only when the entire live conversation is a strict
-    /// prefix of `prompt` (never partial prefix reuse across unrelated prompts).
     pub(crate) fn live_prefix_len(&self, prompt: &[u32], cap: usize) -> usize {
-        if self.kv.compact_offset != 0 || self.live_tokens.is_empty() {
+        if self.kv.compact_offset != 0 || self.n_tokens != self.live_tokens.len() {
             return 0;
         }
-        let end = self.live_tokens.len();
-        if end > 0
-            && end < prompt.len()
-            && end <= cap
-            && self.n_tokens == end
-            && prompt[..end] == self.live_tokens[..]
-        {
-            end
+        let matched = hipfire_runtime::prefix::continuation(
+            &self.live_tokens,
+            self.live_prompt_len.min(self.live_tokens.len()),
+            prompt,
+        );
+        if matched <= cap {
+            matched
         } else {
             0
         }
@@ -296,6 +292,7 @@ impl MeshFamily for LlamaBundle {
             ));
         }
         if reused == 0 {
+            self.live_prompt_len = prompt.len();
             self.kv.compact_offset = 0;
             self.n_tokens = 0;
             self.live_tokens.clear();
@@ -315,6 +312,7 @@ impl MeshFamily for LlamaBundle {
         self.n_tokens = reused;
         self.live_tokens.truncate(reused);
         self.resident_turn_start = reused;
+        self.live_prompt_len = prompt.len();
         Ok(())
     }
 
@@ -728,6 +726,7 @@ impl MeshLanes for LlamaBundle {
         self.live_tokens.clear();
         self.live_tokens.extend_from_slice(&tokens[..keep]);
         self.resident_turn_start = 0;
+        self.live_prompt_len = keep;
         lane.tag = None;
         lane.n_tokens = 0;
         lane.live_tokens.clear();

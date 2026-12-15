@@ -14,6 +14,18 @@ pub fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+/// A follow-up must extend the entire prior prompt. Re-rendered answer
+/// tokens can differ; only their exact common prefix has valid KV.
+pub fn continuation(cached: &[u32], required: usize, prompt: &[u32]) -> usize {
+    if required == 0 || required >= prompt.len() || required > cached.len() {
+        return 0;
+    }
+    if !prompt.starts_with(&cached[..required]) {
+        return 0;
+    }
+    required + lcp(&cached[required..], &prompt[required..prompt.len() - 1])
+}
+
 /// What a turn can reuse and what it must compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnPlan {
