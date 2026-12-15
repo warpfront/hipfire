@@ -210,6 +210,9 @@ pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &
             m.qwen4().map(|b| &b.config.profile),
             gpu_arch,
             deepseek4_ar,
+            hipfire_loader::carrier_for(m.arch_id)
+                .is_some_and(|carrier| carrier.engine_loop_auto()),
+            m.dots_ocr().is_some(),
         )
     });
     hipfire_runtime::config::set_engine_loop_auto(lane_gated);
@@ -232,16 +235,22 @@ fn deepseek4_auto_ar(supported: bool, has_speculator: bool, admits: Result<(), S
 /// by family (HIPF-1016 D1). Maple-Preview has no receipt on another arch, so
 /// it keeps its own loop there. DeepSeek V4 admits only the gated single-device
 /// Flash MQ2R AR route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other
-/// family (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes.
+/// family (Qwen4-35B-A3B and LLaMA included) keeps its own loop until its lane
+/// gate passes. Qwen2 (carrier opt-in) and dots-ocr join in HIPF-1047; LLaMA
+/// stays out until its multi-turn overlap gate passes.
 fn auto_runs_engine(
     gemma4: bool,
     maple: bool,
     qwen4: Option<&hipfire_arch_qwen4::config::Qwen4Profile>,
     gpu_arch: &str,
     deepseek4_ar: bool,
+    qwen2: bool,
+    dots_ocr: bool,
 ) -> bool {
     gemma4
         || deepseek4_ar
+        || qwen2
+        || dots_ocr
         || (maple && gpu_arch == "gfx1151")
         || qwen4.is_some_and(|p| p.is_flash_next())
 }
@@ -1345,7 +1354,7 @@ mod tests {
         for arch in ["gfx1151", "gfx1100", "gfx1201"] {
             for p in [P::FlashNext, P::FlashNextArOnly, P::FlashNextStockMtp] {
                 assert!(
-                    auto_runs_engine(false, false, Some(&p), arch, false),
+                    auto_runs_engine(false, false, Some(&p), arch, false, false, false),
                     "{p:?} {arch}"
                 );
             }
@@ -1355,26 +1364,34 @@ mod tests {
             });
             for p in [P::Moe35bA3b, synthetic] {
                 assert!(
-                    !auto_runs_engine(false, false, Some(&p), arch, false),
+                    !auto_runs_engine(false, false, Some(&p), arch, false, false, false),
                     "{p:?} {arch}"
                 );
             }
             assert!(
-                auto_runs_engine(true, false, None, arch, false),
+                auto_runs_engine(true, false, None, arch, false, false, false),
                 "Gemma 4 {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, true, None, arch, false),
+                auto_runs_engine(false, true, None, arch, false, false, false),
                 arch == "gfx1151",
                 "Maple-Preview {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, true),
+                auto_runs_engine(false, false, None, arch, true, false, false),
                 "DeepSeek V4 Flash AR {arch}"
             );
             assert!(
-                !auto_runs_engine(false, false, None, arch, false),
-                "Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
+                auto_runs_engine(false, false, None, arch, false, true, false),
+                "Qwen2 {arch}"
+            );
+            assert!(
+                auto_runs_engine(false, false, None, arch, false, false, true),
+                "dots-ocr {arch}"
+            );
+            assert!(
+                !auto_runs_engine(false, false, None, arch, false, false, false),
+                "LLaMA, Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
             );
         }
     }
