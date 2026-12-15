@@ -406,6 +406,19 @@ pub fn is_batch_request_eligible(
     true
 }
 
+/// Whether the engine driver of `route` renders the exact prompt at lane
+/// assignment (its own template and think handling), so the shared qwen35
+/// render at queue admission must neither run nor reject.
+fn renders_at_assignment(route: GenerationRoute) -> bool {
+    matches!(
+        route,
+        GenerationRoute::Qwen4Ar
+            | GenerationRoute::Gemma4Ar
+            | GenerationRoute::InklingAr
+            | GenerationRoute::MapleAr
+    )
+}
+
 /// The generation route a batched request would take as a singleton
 /// ([`select_generation_route`] over [`batch_route_inputs`]).
 pub(crate) fn batch_generation_route(
@@ -649,16 +662,7 @@ pub(crate) fn drain_qwen_batch_inbox(
                     let thinking_enabled = json.get("thinking_enabled").and_then(|v| v.as_bool());
                     let (batch_enable_thinking, batch_reasoning_effort) =
                         qwen_jinja_reasoning(thinking_enabled, raw_effort, max_think);
-                    // Qwen4Ar / Gemma4Ar / InklingAr / MapleAr: the engine driver renders the exact
-                    // prompt at assignment (its own template/think handling),
-                    // so the shared qwen35 render must neither run nor reject.
-                    let renders_at_assignment = matches!(
-                        route,
-                        GenerationRoute::Qwen4Ar
-                            | GenerationRoute::Gemma4Ar
-                            | GenerationRoute::InklingAr
-                            | GenerationRoute::MapleAr
-                    );
+                    let renders_at_assignment = renders_at_assignment(route);
                     let rendered = if renders_at_assignment {
                         Ok((Vec::new(), false))
                     } else {
@@ -8975,6 +8979,14 @@ mod tests {
             engine_lanes_route_with(&model, |r| r == GenerationRoute::Qwen4Ar),
             None
         );
+    }
+
+    /// Engine drivers that render their own prompt skip the qwen35 render at
+    /// queue admission; Maple renders at assignment like Qwen4/Gemma 4/Inkling.
+    #[test]
+    fn maple_renders_its_prompt_at_lane_assignment() {
+        assert!(renders_at_assignment(GenerationRoute::MapleAr));
+        assert!(!renders_at_assignment(GenerationRoute::QwenAr));
     }
 
     /// One tools rule for every batch gate: absent, `null` or an empty array

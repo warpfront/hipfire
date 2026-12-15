@@ -86,18 +86,29 @@ impl MapleStream {
         self.generated += 1;
         host.conversation.push(token);
         *host.seq_pos += 1;
-        let start = self.bytes.len();
-        host.tokenizer
-            .decode_token_bytes_into(token, &mut self.bytes);
-        self.text.push(host.out, host.id, &self.bytes[start..]);
+        self.push_text(host.out, host.id, host.tokenizer, token);
         Ok((Verdict::Continue, Vec::new()))
+    }
+
+    /// Decode a committed token into the turn's bytes and emit the text it
+    /// completes.
+    fn push_text(
+        &mut self,
+        out: &mut impl Write,
+        id: &str,
+        tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+        token: u32,
+    ) {
+        let start = self.bytes.len();
+        tokenizer.decode_token_bytes_into(token, &mut self.bytes);
+        self.text.push(out, id, &self.bytes[start..]);
     }
 
     /// Flush a held partial code point; a turn that stopped on EOS releases
     /// the `<tool_call>` calls of its text, a length cut releases none.
     pub fn finish(
         &mut self,
-        out: &mut Stdout,
+        out: &mut impl Write,
         id: &str,
         length: bool,
     ) -> Result<(&'static str, Vec<ToolCall>), String> {
@@ -216,5 +227,40 @@ pub fn lane_wire(
             .state
             .as_deref()
             .map_or_else(Vec::new, |state| state.eos_ids()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MapleStream, MapleWire};
+
+    /// Each committed token emits only its own text, and a turn that stops
+    /// mid-code-point flushes the held bytes at the terminal.
+    #[test]
+    fn stream_emits_each_token_once_and_flushes_the_held_tail() {
+        let tokenizer = hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"a":1,"b":2,"<0xE4>":3,"<0xB8>":4},"merges":[]}}"#,
+        )
+        .expect("test tokenizer");
+        let spec = MapleWire {
+            started_in_think: false,
+            max_think_tokens: 0,
+            eos: Vec::new(),
+        };
+        let mut stream = MapleStream::new(&spec);
+        let mut out = Vec::new();
+        for token in [1, 2, 3, 4] {
+            stream.push_text(&mut out, "r", &tokenizer, token);
+        }
+        let (reason, calls) = stream.finish(&mut out, "r", true).expect("finish");
+        assert_eq!((reason, calls.len()), ("length", 0));
+        let texts: Vec<String> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|e| e["type"] == "token")
+            .map(|e| e["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(texts, ["a", "b", "\u{FFFD}"]);
     }
 }

@@ -10225,7 +10225,9 @@ impl MapleThoughtRouter {
     /// Observe the text fragment of one committed token (empty while a code
     /// point is split), update think state, enforce the explicit cap, and
     /// return the close tag to inject when the cap is hit. Each call counts
-    /// one reasoning token, so the cap counts token ids, not fragments.
+    /// one reasoning token, so the cap counts token ids, not fragments. When
+    /// the cap token is the first byte of a split character, the whole
+    /// character streams after the forced `</think>` (no text is lost).
     pub fn observe(&mut self, frag: &str) -> Option<String> {
         // Maple's `<think>` / `</think>` are each one token, so a per-token
         // scan sees every marker whole.
@@ -10983,6 +10985,11 @@ mod maple_token_text_tests {
             stream(false, 0, &[b"\xE4", b"\xE4", b"\xB8", b"\xAD"]),
             "\u{FFFD}\u{4E2D}"
         );
+    }
+
+    #[test]
+    fn a_turn_that_stops_mid_code_point_flushes_its_bytes() {
+        assert_eq!(stream(false, 0, &[b"a", b"\xE4\xB8"]), "a\u{FFFD}");
     }
 
     #[test]
