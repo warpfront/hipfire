@@ -73,7 +73,7 @@ use hipfire_runtime::multi_gpu::executor::MeshRoute;
 use hipfire_runtime::weight_manifest::ExpertSourceLayout;
 use rdna_compute::moe::{qwen4_ep_owner_pins_check, Qwen4EpOwnerTables};
 use rdna_compute::replay::ReplayState;
-use rdna_compute::retained_keys::CaptureKind;
+use rdna_compute::retained_keys::{CaptureKind, VerifyRecipe};
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{DType, Gpu, GpuTensor, TrunkFamily};
 use smallvec::SmallVec;
@@ -838,6 +838,30 @@ pub fn qwen4_decode_share_class_spans(
 /// resources for the kernels' lazily sized workspaces (333-347 MiB at
 /// pp8192 on gfx1201, measured as load-time free minus prefill-time free).
 pub const QWEN4_FORWARD_HEADROOM_BYTES: u64 = 1 << 30;
+
+/// How a Qwen4-35B-A3B native verify window's MoE is executed, fixed at load and immutable.
+///
+/// `Unqualified` is every load that has not passed the row-exact qualification: the window runs
+/// the grouped MoE. `DecodeRows` runs the window's MoE as one indexed decode call per row, so
+/// each row is the AR model's (`max_rows` is the most rows one window may have).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Moe35bVerifyPlan {
+    #[default]
+    Unqualified,
+    DecodeRows {
+        max_rows: u8,
+    },
+}
+
+/// What a target forward is for, per forward and typed: never inferred from the row count, the
+/// capture, the route scope or the verify window. `NativeExact` is a native-MTP window of a
+/// request whose output law is the AR model's; every other forward is `Ordinary`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Qwen4TargetIntent {
+    #[default]
+    Ordinary,
+    NativeExact,
+}
 
 const QWEN4_STEP_INLINE_CAPACITY: usize = 384;
 /// Extra step capacity of a sequence-parallel chunk program:
@@ -11078,7 +11102,7 @@ pub(crate) struct Qwen4LayerCapture {
 /// layer-capture tile starts past row 0 (a verify window never does; the tape
 /// would bake a shifted address): such a forward is not admitted.
 pub(crate) fn verify_capture_kind(
-    wide_hidden: bool,
+    wide_hidden: Option<VerifyRecipe>,
     layer_capture: Option<&Qwen4LayerCapture>,
 ) -> Option<CaptureKind> {
     verify_capture_kind_of(
@@ -11095,12 +11119,12 @@ pub(crate) fn verify_capture_kind(
 }
 
 fn verify_capture_kind_of(
-    wide_hidden: bool,
+    wide_hidden: Option<VerifyRecipe>,
     layers: Option<(bool, &[usize], usize, usize)>,
 ) -> Option<CaptureKind> {
     match (wide_hidden, layers) {
-        (true, None) => Some(CaptureKind::WideHidden),
-        (false, Some((mixed_read, layers, base, 0))) => Some(CaptureKind::Layers {
+        (Some(recipe), None) => Some(CaptureKind::WideHidden { recipe }),
+        (None, Some((mixed_read, layers, base, 0))) => Some(CaptureKind::Layers {
             mixed_read,
             layers: layers.to_vec(),
             base,
@@ -12006,6 +12030,12 @@ pub struct Qwen4GpuForward {
     /// runs always on gfx942 and with `HIPFIRE_PREFILL_PM_INVARIANT` on gfx1151. Never
     /// set for decode, MTP verify or the MTP head.
     pub(crate) prefill_scope: bool,
+    /// The intent of the forward in flight ([`Qwen4TargetIntent`]): set by the bundle around
+    /// its speculative-forward entry from the bundle's latch and restored on every exit;
+    /// `Ordinary` otherwise.
+    pub(crate) target_intent: Qwen4TargetIntent,
+    /// The 35B verify plan of this load, fixed when the forward is attached.
+    moe35b_plan: Moe35bVerifyPlan,
     /// Lab receipt of the reference actually bound by the most recent
     /// multi-row verify attempt, retained after the temporary GPU scope exits.
     #[cfg(feature = "lab")]
@@ -14568,6 +14598,8 @@ impl Qwen4GpuForward {
             lane_tile_note: None,
             wave_route: None,
             prefill_scope: false,
+            target_intent: Qwen4TargetIntent::Ordinary,
+            moe35b_plan: Moe35bVerifyPlan::Unqualified,
             #[cfg(feature = "lab")]
             last_verify_reference: None,
             scope,
@@ -17274,6 +17306,11 @@ impl Qwen4GpuForward {
         self.moe.iter().flatten().count()
     }
 
+    /// The 35B verify plan of this load, fixed when the forward is attached.
+    pub(crate) fn moe35b_verify_plan(&self) -> Moe35bVerifyPlan {
+        self.moe35b_plan
+    }
+
     fn npu_trunk_loaded(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -18396,7 +18433,12 @@ impl Qwen4GpuForward {
                 tokens.len(),
                 bundle.config.indexer_compress_ratio,
             ))
-        .then(|| verify_capture_kind(wide_hidden_capture.is_some(), self.layer_capture.as_ref()))
+        .then(|| {
+            verify_capture_kind(
+                wide_hidden_capture.map(|_| VerifyRecipe::Grouped),
+                self.layer_capture.as_ref(),
+            )
+        })
         .flatten();
         if let Some(capture) = capture {
             self.retained.admit_verify(
@@ -22106,7 +22148,7 @@ mod d2_split_enabled_tests {
 
 #[cfg(test)]
 mod verify_capture_kind_tests {
-    use super::{verify_capture_kind_of, CaptureKind};
+    use super::{verify_capture_kind_of, CaptureKind, VerifyRecipe};
 
     /// The MTP wide hidden and the DFlash2 layer capture are distinct key
     /// identities; a forward with no capture, both captures, or a layer-capture
@@ -22115,7 +22157,7 @@ mod verify_capture_kind_tests {
     #[test]
     fn capture_kinds_are_distinct_and_fail_closed() {
         let layers = [19usize, 23, 27];
-        let dflash = verify_capture_kind_of(false, Some((true, &layers, 0x1000, 0)));
+        let dflash = verify_capture_kind_of(None, Some((true, &layers, 0x1000, 0)));
         assert_eq!(
             dflash,
             Some(CaptureKind::Layers {
@@ -22124,22 +22166,30 @@ mod verify_capture_kind_tests {
                 base: 0x1000
             })
         );
-        let mtp = verify_capture_kind_of(true, None);
-        assert_eq!(mtp, Some(CaptureKind::WideHidden));
-        assert_ne!(mtp, dflash);
-        assert_eq!(verify_capture_kind_of(false, None), None);
+        let mtp = verify_capture_kind_of(Some(VerifyRecipe::Grouped), None);
         assert_eq!(
-            verify_capture_kind_of(true, Some((true, &layers, 0x1000, 0))),
+            mtp,
+            Some(CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped
+            })
+        );
+        assert_ne!(mtp, dflash);
+        assert_eq!(verify_capture_kind_of(None, None), None);
+        assert_eq!(
+            verify_capture_kind_of(
+                Some(VerifyRecipe::Grouped),
+                Some((true, &layers, 0x1000, 0))
+            ),
             None
         );
         assert_eq!(
-            verify_capture_kind_of(false, Some((true, &layers, 0x1000, 3))),
+            verify_capture_kind_of(None, Some((true, &layers, 0x1000, 3))),
             None
         );
         for other in [
-            verify_capture_kind_of(false, Some((false, &layers, 0x1000, 0))),
-            verify_capture_kind_of(false, Some((true, &layers[..2], 0x1000, 0))),
-            verify_capture_kind_of(false, Some((true, &layers, 0x2000, 0))),
+            verify_capture_kind_of(None, Some((false, &layers, 0x1000, 0))),
+            verify_capture_kind_of(None, Some((true, &layers[..2], 0x1000, 0))),
+            verify_capture_kind_of(None, Some((true, &layers, 0x2000, 0))),
         ] {
             assert_ne!(other, dflash);
         }

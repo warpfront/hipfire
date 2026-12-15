@@ -17,6 +17,7 @@ use crate::gpu_forward::{
     qwen4_spec_logit_rows, Qwen4ForwardScratchMode, Qwen4GpuForward, Qwen4GpuForwardError,
     Qwen4OutputRows, Qwen4PeerExpertSource, Qwen4PeerLayerSource, QWEN4_FORWARD_HEADROOM_BYTES,
 };
+pub use crate::gpu_forward::{Moe35bVerifyPlan, Qwen4TargetIntent};
 use crate::kv_backend::Qwen4KvBackend;
 use crate::mtp_gpu::{
     MtpAppendScratch, MtpFillContext, MtpGpuStateSnapshot, MtpStep, Qwen4MtpGpu,
@@ -209,6 +210,11 @@ pub struct Qwen4Bundle {
     /// the published bundle so unload owns the scratch, expert pointer tables,
     /// and all per-layer dispatch state exactly once.
     pub(crate) execution: Option<Qwen4GpuForward>,
+    /// The target intent latch: what the next speculative target forwards are for. The native
+    /// drafter sets [`Qwen4TargetIntent::NativeExact`] for one native window and clears it on
+    /// every exit; [`Self::spec_forward_rows_with_output`] hands it to the forward for the
+    /// duration of the call. Default `Ordinary`; nothing infers it.
+    target_intent: Qwen4TargetIntent,
     /// The layout `MeshFamily::prepare_epoch` settled for the epoch the next
     /// `with_bindings` binds (engine loop, one-owner mesh).
     pub(crate) mesh_epoch_layout: Option<crate::gpu_forward::Qwen4MeshLayout>,
@@ -1068,6 +1074,7 @@ impl Qwen4Bundle {
             ple,
             weight_store: AttachedWeightStore::new(transaction),
             execution: None,
+            target_intent: Qwen4TargetIntent::Ordinary,
             mesh_epoch_layout: None,
             expert_cache: None,
             mtp: None,
@@ -3038,6 +3045,41 @@ impl Qwen4Bundle {
         result
     }
 
+    /// The 35B verify plan of this load ([`Moe35bVerifyPlan`]): fixed when the forward is
+    /// attached, `Unqualified` when no forward is attached.
+    pub fn moe35b_verify_plan(&self) -> Moe35bVerifyPlan {
+        self.execution
+            .as_ref()
+            .map_or(Moe35bVerifyPlan::Unqualified, |forward| {
+                forward.moe35b_verify_plan()
+            })
+    }
+
+    /// The current target intent latch.
+    pub fn target_intent(&self) -> Qwen4TargetIntent {
+        self.target_intent
+    }
+
+    /// Set the target intent latch for the next speculative target forwards and return the
+    /// prior value. The caller owns clearing it (back to the returned value) on every exit,
+    /// success or error; prefer [`Self::with_target_intent`].
+    pub fn set_target_intent(&mut self, intent: Qwen4TargetIntent) -> Qwen4TargetIntent {
+        std::mem::replace(&mut self.target_intent, intent)
+    }
+
+    /// Run `body` with the target intent latch set to `intent`, restoring the prior value on
+    /// return (the body's success or error alike).
+    pub fn with_target_intent<T>(
+        &mut self,
+        intent: Qwen4TargetIntent,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prior = self.set_target_intent(intent);
+        let result = body(self);
+        self.target_intent = prior;
+        result
+    }
+
     /// One spec forward. `download_picks` reads the per-row argmax back; when
     /// `false` the argmax is still computed on the device (head and logits are
     /// unchanged) and the returned `Vec` is empty.
@@ -3147,6 +3189,7 @@ impl Qwen4Bundle {
             BundleError::Forward("Qwen4 forward resources are not attached".to_string())
         })?;
         let prior_scope = std::mem::replace(&mut forward.prefill_scope, prefill);
+        let prior_intent = std::mem::replace(&mut forward.target_intent, self.target_intent);
         forward.layer_capture = layer_capture;
         let result = forward
             .forward_chunk(
@@ -3161,6 +3204,7 @@ impl Qwen4Bundle {
             .map_err(|error| BundleError::Forward(error.to_string()));
         forward.layer_capture = None;
         forward.prefill_scope = prior_scope;
+        forward.target_intent = prior_intent;
         self.execution = Some(forward);
         result?;
         #[cfg(feature = "lab")]
@@ -3330,7 +3374,9 @@ impl Qwen4Bundle {
             .map(|layer| layer.recurrent.buf.as_ptr() as usize)?;
         let layer_capture = self.dflash_layer_capture(rows).ok()?;
         let capture = crate::gpu_forward::verify_capture_kind(
-            layer_capture.is_none(),
+            layer_capture
+                .is_none()
+                .then_some(rdna_compute::retained_keys::VerifyRecipe::Grouped),
             layer_capture.as_ref(),
         )?;
         let layout = hipfire_dispatch::retained_bodies::RetainedStorageLayout {
@@ -3338,7 +3384,7 @@ impl Qwen4Bundle {
             ring_rows: self.state.row_capture_rows(),
             output_generation: self.spec_hidden_generation,
             output_base: match capture {
-                rdna_compute::retained_keys::CaptureKind::WideHidden => self
+                rdna_compute::retained_keys::CaptureKind::WideHidden { .. } => self
                     .spec_hidden
                     .as_ref()
                     .map_or(0, |t| t.buf.as_ptr() as usize),

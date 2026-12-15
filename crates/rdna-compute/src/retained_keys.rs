@@ -40,6 +40,17 @@ use crate::replay::{RecordedKernargSnapshot, ReplayController, ReplayState};
 use crate::Gpu;
 use redline_dispatch::aql::SerialPm4Queue;
 
+/// The MoE program a wide-hidden verify window runs, as part of its key's identity. The tape
+/// bakes the MoE launches, so a body recorded under one recipe must never replay for a window
+/// of the other (a grouped greedy body for an exact sampled window, and the reverse).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VerifyRecipe {
+    /// The incumbent grouped MoE over all window rows (documented approximate against AR).
+    Grouped,
+    /// One indexed decode MoE call per row: the rows of the window are the AR model's.
+    DecodeRows,
+}
+
 /// What a verify forward captures besides its logits, as part of a key's
 /// identity. The tape bakes the capture launches and the capture buffer
 /// addresses, so a key recorded for one variant must never admit another: a
@@ -47,8 +58,9 @@ use redline_dispatch::aql::SerialPm4Queue;
 /// forward without a capture is not admitted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CaptureKind {
-    /// The MTP wide hidden, copied into the speculative hidden rows.
-    WideHidden,
+    /// The MTP wide hidden, copied into the speculative hidden rows, under the MoE recipe of
+    /// the program the window runs.
+    WideHidden { recipe: VerifyRecipe },
     /// The DFlash2 layer capture: `layers` (zero-based trunk layers) of each
     /// row into the capture rows at `base` (the buffer address the tape
     /// bakes, the running tile's row offset included).
@@ -826,7 +838,9 @@ mod tests {
         RetainedKey {
             rows: 3,
             identity: 1,
-            capture: CaptureKind::WideHidden,
+            capture: CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped,
+            },
             state: S,
             controller: ReplayController::new_auto_pm4(),
             calibration: calibration_at.map(|at| (RecordedKernargSnapshot::default(), at)),
@@ -862,11 +876,38 @@ mod tests {
     fn capture_variant_is_part_of_the_key_identity() {
         let mut keys = RetainedKeys::new(vec![2, 3, 4], true, 1);
         let dflash = layers(true, &[19, 23, 27], 0x1000);
-        push(&mut keys, 3, 7, &CaptureKind::WideHidden);
-        assert_eq!(keys.find(3, 7, &CaptureKind::WideHidden, S), Some(0));
+        push(
+            &mut keys,
+            3,
+            7,
+            &CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped,
+            },
+        );
+        assert_eq!(
+            keys.find(
+                3,
+                7,
+                &CaptureKind::WideHidden {
+                    recipe: VerifyRecipe::Grouped
+                },
+                S
+            ),
+            Some(0)
+        );
         assert_eq!(keys.find(3, 7, &dflash, S), None, "MTP key admitted DFlash");
         push(&mut keys, 3, 7, &dflash);
-        assert_eq!(keys.find(3, 7, &CaptureKind::WideHidden, S), Some(0));
+        assert_eq!(
+            keys.find(
+                3,
+                7,
+                &CaptureKind::WideHidden {
+                    recipe: VerifyRecipe::Grouped
+                },
+                S
+            ),
+            Some(0)
+        );
         assert_eq!(keys.find(3, 7, &dflash, S), Some(1));
         assert_eq!(keys.find(3, 8, &dflash, S), None);
         assert_eq!(keys.find(4, 7, &dflash, S), None);
@@ -886,7 +927,17 @@ mod tests {
         // A DFlash-only table never admits an MTP window.
         let mut only = RetainedKeys::new(vec![3], true, 1);
         push(&mut only, 3, 7, &dflash);
-        assert_eq!(only.find(3, 7, &CaptureKind::WideHidden, S), None);
+        assert_eq!(
+            only.find(
+                3,
+                7,
+                &CaptureKind::WideHidden {
+                    recipe: VerifyRecipe::Grouped
+                },
+                S
+            ),
+            None
+        );
     }
 
     /// NEGATIVE: a prepared key recorded under one capture never replays for a
@@ -897,10 +948,25 @@ mod tests {
     fn prepared_key_never_replays_under_a_foreign_capture() {
         let dflash = layers(true, &[19, 23, 27], 0x1000);
         let mut mtp_first = RetainedKeys::new(vec![3], true, 1);
-        push(&mut mtp_first, 3, 7, &CaptureKind::WideHidden);
+        push(
+            &mut mtp_first,
+            3,
+            7,
+            &CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped,
+            },
+        );
         mtp_first.keys[0].prepared = true;
         assert_eq!(
-            mtp_first.lookup_window(3, 7, &CaptureKind::WideHidden, S, 0),
+            mtp_first.lookup_window(
+                3,
+                7,
+                &CaptureKind::WideHidden {
+                    recipe: VerifyRecipe::Grouped
+                },
+                S,
+                0
+            ),
             KeyWindow::Replay
         );
         assert_eq!(
@@ -916,21 +982,46 @@ mod tests {
             KeyWindow::Replay
         );
         assert_eq!(
-            dflash_first.lookup_window(3, 7, &CaptureKind::WideHidden, S, 0),
+            dflash_first.lookup_window(
+                3,
+                7,
+                &CaptureKind::WideHidden {
+                    recipe: VerifyRecipe::Grouped
+                },
+                S,
+                0
+            ),
             KeyWindow::Record
         );
 
         // Moved base: the old prepared key is dropped; MTP's key survives.
         let moved = layers(true, &[19, 23, 27], 0x9000);
-        push(&mut dflash_first, 3, 8, &CaptureKind::WideHidden);
+        push(
+            &mut dflash_first,
+            3,
+            8,
+            &CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped,
+            },
+        );
         assert_eq!(dflash_first.drop_superseded(&moved), 1);
         assert_eq!(dflash_first.keys.len(), 1);
-        assert_eq!(dflash_first.keys[0].capture, CaptureKind::WideHidden);
+        assert_eq!(
+            dflash_first.keys[0].capture,
+            CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped
+            }
+        );
         assert_eq!(
             dflash_first.lookup_window(3, 7, &dflash, S, 0),
             KeyWindow::Record
         );
-        assert_eq!(dflash_first.drop_superseded(&CaptureKind::WideHidden), 0);
+        assert_eq!(
+            dflash_first.drop_superseded(&CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped
+            }),
+            0
+        );
     }
 
     /// The two GDN halves of one capture variant fill that variant's room
@@ -939,10 +1030,36 @@ mod tests {
     fn key_room_is_per_capture_variant() {
         let mut keys = RetainedKeys::new(vec![3], true, 1);
         let dflash = layers(true, &[19], 0x1000);
-        assert!(keys.has_room(3, &CaptureKind::WideHidden, S));
-        push(&mut keys, 3, 1, &CaptureKind::WideHidden);
-        push(&mut keys, 3, 2, &CaptureKind::WideHidden);
-        assert!(!keys.has_room(3, &CaptureKind::WideHidden, S));
+        assert!(keys.has_room(
+            3,
+            &CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped
+            },
+            S
+        ));
+        push(
+            &mut keys,
+            3,
+            1,
+            &CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped,
+            },
+        );
+        push(
+            &mut keys,
+            3,
+            2,
+            &CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped,
+            },
+        );
+        assert!(!keys.has_room(
+            3,
+            &CaptureKind::WideHidden {
+                recipe: VerifyRecipe::Grouped
+            },
+            S
+        ));
         assert!(keys.has_room(3, &dflash, S));
         push(&mut keys, 3, 1, &dflash);
         push(&mut keys, 3, 2, &dflash);
@@ -959,7 +1076,13 @@ mod tests {
             for identity in 1..=capacity {
                 let state = (1 + (identity as u64 - 1) / 2, S.1, S.2);
                 assert!(
-                    keys.has_room(3, &CaptureKind::WideHidden, state),
+                    keys.has_room(
+                        3,
+                        &CaptureKind::WideHidden {
+                            recipe: VerifyRecipe::Grouped
+                        },
+                        state
+                    ),
                     "{identity}"
                 );
                 keys.keys.push(RetainedKey {
@@ -970,10 +1093,22 @@ mod tests {
             }
             let extra = (lanes as u64 + 2, S.1, S.2);
             assert!(
-                !keys.has_room(3, &CaptureKind::WideHidden, extra),
+                !keys.has_room(
+                    3,
+                    &CaptureKind::WideHidden {
+                        recipe: VerifyRecipe::Grouped
+                    },
+                    extra
+                ),
                 "{lanes}"
             );
-            assert!(keys.has_room(4, &CaptureKind::WideHidden, extra));
+            assert!(keys.has_room(
+                4,
+                &CaptureKind::WideHidden {
+                    recipe: VerifyRecipe::Grouped
+                },
+                extra
+            ));
         }
     }
 
@@ -1011,8 +1146,13 @@ mod tests {
         assert!(!old.superseded_by(&old));
         assert!(!old.superseded_by(&layers(false, &[19, 23], 0x9000)));
         assert!(!old.superseded_by(&layers(true, &[19], 0x9000)));
-        assert!(!old.superseded_by(&CaptureKind::WideHidden));
-        assert!(!CaptureKind::WideHidden.superseded_by(&moved));
+        assert!(!old.superseded_by(&CaptureKind::WideHidden {
+            recipe: VerifyRecipe::Grouped
+        }));
+        assert!(!CaptureKind::WideHidden {
+            recipe: VerifyRecipe::Grouped
+        }
+        .superseded_by(&moved));
     }
 
     #[test]
@@ -1139,7 +1279,9 @@ mod tests {
             state_id: 2,
             ..layout
         };
-        let wide = CaptureKind::WideHidden;
+        let wide = CaptureKind::WideHidden {
+            recipe: VerifyRecipe::Grouped,
+        };
         keys.observe_parked_generations(0, layout, |_, _| None);
         for identity in [1, 2] {
             keys.keys.push(RetainedKey {
@@ -1188,7 +1330,9 @@ mod tests {
             output_base: 0x1000,
             qsa_long: false,
         };
-        let capture = CaptureKind::WideHidden;
+        let capture = CaptureKind::WideHidden {
+            recipe: VerifyRecipe::Grouped,
+        };
         keys.observe_parked_generations(0, layout, |_, _| None);
         keys.keys.push(key(true, None));
         keys.observe_parked_generations(

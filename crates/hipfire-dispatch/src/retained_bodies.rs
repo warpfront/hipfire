@@ -10,7 +10,7 @@ use crate::pipeline::sealed_moe::{
 };
 use rdna_compute::replay::{ReplayController, ShadowBodyRoute};
 pub use rdna_compute::retained_keys::RetainedStorageLayout;
-use rdna_compute::retained_keys::{CaptureKind, KeyStats, KeyWindow, RetainedKeys};
+use rdna_compute::retained_keys::{CaptureKind, KeyStats, KeyWindow, RetainedKeys, VerifyRecipe};
 use rdna_compute::Gpu;
 use std::cell::Cell;
 
@@ -137,7 +137,12 @@ impl RetainedBodies {
                  capture={} admitted={admitted}",
                 key.rows,
                 match capture {
-                    CaptureKind::WideHidden => "wide_hidden",
+                    CaptureKind::WideHidden {
+                        recipe: VerifyRecipe::Grouped,
+                    } => "wide_hidden",
+                    CaptureKind::WideHidden {
+                        recipe: VerifyRecipe::DecodeRows,
+                    } => "wide_hidden_decode_rows",
                     CaptureKind::Layers { .. } => "layers",
                 }
             );
