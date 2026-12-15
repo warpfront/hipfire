@@ -2658,7 +2658,7 @@ branch) or a misspelled key is unknown and fails the load with
 | `developer.g12_raster` | `g12_raster` | 0.4.0 | 0.5.0 | none; the gfx1201 asymmetric IU4 GEMM always uses the banded raster module |
 | `developer.gated_delta_vector_pm` | `gated_delta_vector_pm` | 0.4.5 | 0.5.0 | none; exact gfx1100 and gfx1201 always run the twins where admitted |
 | `developer.gdn_chunk_pm` | `gdn_chunk_pm` | 0.4.5 | 0.5.0 | none; exact gfx1151 and gfx1100 always run the sealed twins of their variants |
-| `developer.gdn_chunk_prep_pm` | `gdn_chunk_prep_pm` | 0.4.3 | 0.5.0 | none; exact gfx1201 always runs the twin where the chunk scan admits it |
+| `developer.gdn_chunk_prep_pm` | `gdn_chunk_prep_pm` | 0.4.3 | 0.5.0 | none; the switch is gone and no route selects the twin: since `3f4ae83087` the canonical GDN stream path always launches the hipcc `gdn_chunk_prep` (the twin is kept with its byte oracle; re-wired it was speed-neutral on 2026-12-15) |
 | `developer.gdn_kkt_gfx1100` | `gdn_kkt_gfx1100` | 0.4.0 | 0.5.0 | none; gfx1100 always takes its GDN KKT path |
 | `developer.gdn_persistent_staged` | `gdn_persistent_staged` | 0.4.5 | 0.5.0 | none; gfx12 always compiles the staged persistent GDN body |
 | `developer.gdn_pre_fuse_off` | `gdn_pre_fuse_off` | 0.4.0 | 0.5.0 | none; the fused GDN pre-kernels always run where admitted |
