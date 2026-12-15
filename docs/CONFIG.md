@@ -766,13 +766,28 @@ measured cost), independent of the capture-ring rows R and with no growth of
 the ring, mirror or any cache entry; each reset also writes that plane once.
 Admission charges the live plane once per owner.
 
-**Sampled requests use AR on the Qwen4 35B-A3B profile and under `q8_ef`.**
-On the 35B-A3B profile, on every GDN state format, temperature > 0 requests run
-AR instead of native MTP: its multi-row verify logits differ from one-row
-decode, and sampled native MTP failed the AR law on measured hardware (gfx1201
-and gfx1151). The load logs `qwen4 native MTP sampled: off for the 35B-A3B
-profile (sampled requests run AR; greedy MTP stays on)`. Greedy native MTP is
-unchanged, and Flash-Next keeps sampled native MTP on `q8` and `fp32`.
+**Sampled requests use AR on the Qwen4 35B-A3B profile unless the load's cell is
+qualified for the row-exact verify, and under `q8_ef`.**
+On the 35B-A3B profile temperature > 0 requests run AR instead of native MTP
+unless the load is on a *qualified cell* (architecture × GDN state format that
+passed the row-exact verify gates): the grouped multi-row verify logits differ
+from one-row decode, and sampled native MTP on them failed the AR law on
+measured hardware (gfx1201 and gfx1151). Nothing is qualified until a cell
+passes its gates, so every 35B-A3B load logs `qwen4 native MTP sampled: off for
+the 35B-A3B profile on this cell (sampled requests run AR; greedy MTP stays
+on)`. On a qualified cell a sampled request verifies each window with the
+routed MoE run one row at a time exactly as AR decodes it, so the verify rows
+equal AR's and the AR law holds; the load logs `qwen4 native MTP sampled: on
+for the 35B-A3B profile (row-exact verify, up to N rows per window; ...)`, and a
+sampled window never offers more than N rows.
+
+**Greedy native MTP on the 35B-A3B profile is not AR-identical on gfx1201 and
+gfx1151.** Greedy windows keep the grouped MoE for their verify rows, so the
+tokens can differ from `--spec off` greedy output (the difference is larger on
+gfx1201). A session's KV and GDN state after a greedy MTP turn carry those
+grouped-verify bits; a later sampled turn on that session is exact given that
+state, not given the text AR would have produced.
+Flash-Next keeps sampled native MTP on `q8` and `fp32`.
 Under `q8_ef` (Flash-Next only), temperature > 0 requests also run AR until
 the sampled-MTP law is verified on a GPU, and the load logs `qwen4 native MTP
 sampled: off for GDN q8_ef (sampled requests use AR until the sampled-MTP law
@@ -2437,7 +2452,7 @@ branch) or a misspelled key is unknown and fails the load with
 | `speculation.ddtree_tree_la` | `ddtree_tree_la` | 0.3.1 | 0.5.0 | none; DDTree tree verify was removed (`HIPFIRE_DDTREE_TREE_LA` is no longer read) |
 | `diagnostic.kernel.ddtree_logw_cutoff` | `ddtree_logw_cutoff` | 0.3.1 | 0.5.0 | none; DDTree tree verify was removed (`HIPFIRE_DDTREE_LOGW_CUTOFF` is no longer read) |
 | `speculation.dflash_q8_lmhead_wmma` | `dflash_q8_lmhead_wmma` | 0.3.1 | 0.5.0 | none; WMMA runs wherever the arch has it |
-| `speculation.mtp_sampled` | `mtp_sampled` | 0.4.1 | 0.5.0 | none; sampled native MTP is on wherever the GDN state format admits it, except on the Qwen4 35B-A3B profile (sampled requests run AR) |
+| `speculation.mtp_sampled` | `mtp_sampled` | 0.4.1 | 0.5.0 | none; sampled native MTP is on wherever the GDN state format admits it, except on the Qwen4 35B-A3B profile off a cell qualified for the row-exact verify (sampled requests run AR) |
 | `prompt.jinja_chat` | `jinja_chat` | 0.3.1 | 0.5.0 | none; chat prompts render through the model template when one is present |
 | `speculation.draft_f16` | `draft_f16` | 0.3.1 | 0.5.0 | none; F16 draft weights always stay F16 |
 | `experimental.graph.moe` | `graph_moe` | 0.3.1 | 0.5.0 | `experimental.graph.forward = false` disables forward graph capture for every model |

@@ -1092,8 +1092,7 @@ impl Carrier for Qwen4Carrier {
                         true,
                         verify_rows,
                         loaded.bundle.spec_verify_rows_cap(),
-                        loaded.bundle.state_format().gdn,
-                        loaded.bundle.config.profile.is_moe_35b(),
+                        loaded.bundle.sampled_mtp_decision(),
                         loaded.measured_load_identity.clone(),
                     )
                 }),
@@ -1466,10 +1465,11 @@ fn qwen4_dflash2_lookup_lane(
 /// `max_k`: `mode auto` must not become an economic ceiling for derived
 /// selection. `verify_rows` is the verify window the n-gram copy lane's take
 /// cap reads: the per-GPU row-exact rows, or the 4-row CPU splice window when
-/// host-placed routed experts run on the CPU. `gdn` is the loaded GDN state
-/// format and `moe_35b` the 35B-A3B profile flag; the 35B-A3B profile and
-/// `q8_ef` keep sampled requests on AR
-/// ([`hipfire_arch_qwen4::mtp_spec::qwen4_mtp_sampled_allowed`]).
+/// host-placed routed experts run on the CPU. `sampled` is the load's one
+/// sampled-verification decision
+/// ([`hipfire_arch_qwen4::mtp_spec::qwen4_mtp_sampled_decision`]): the
+/// 35B-A3B profile off a qualified exact cell and `q8_ef` keep sampled
+/// requests on AR; the same value gates the drafter and prints the load line.
 /// `measured_load_identity` is the settled descriptor composed once per rank
 /// at the return site (already `Arc`-shared, never re-hashed).
 fn qwen4_native_mtp_speculator(
@@ -1482,8 +1482,7 @@ fn qwen4_native_mtp_speculator(
     ngram_modifier: bool,
     verify_rows: usize,
     physical_verify_rows: usize,
-    gdn: hipfire_arch_qwen4::GdnStateFormat,
-    moe_35b: bool,
+    sampled: hipfire_arch_qwen4::mtp_spec::Qwen4SampledMtp,
     measured_load_identity: Option<
         std::sync::Arc<hipfire_arch_qwen4::measured_identity::Qwen4MeasuredLoadIdentity>,
     >,
@@ -1493,16 +1492,8 @@ fn qwen4_native_mtp_speculator(
         hipfire_config::load_summary::Facet::SpecOn,
         format!("qwen4 native mtp K={max_k}"),
     );
-    if !hipfire_arch_qwen4::mtp_spec::qwen4_mtp_sampled_allowed(gdn, moe_35b) {
-        if moe_35b {
-            eprintln!(
-                "  qwen4 native MTP sampled: off for the 35B-A3B profile (sampled requests run AR; greedy MTP stays on)"
-            );
-        } else {
-            eprintln!(
-                "  qwen4 native MTP sampled: off for GDN q8_ef (sampled requests use AR until the sampled-MTP law is verified)"
-            );
-        }
+    if let Some(note) = sampled.load_note() {
+        eprintln!("  {note}");
     }
     let arch = hipfire_arch_qwen4::ARCH_ID;
     let mut copy_lane = false;
@@ -1558,8 +1549,7 @@ fn qwen4_native_mtp_speculator(
         ngram,
         copy_lane,
         (verify_rows, physical_verify_rows),
-        gdn,
-        moe_35b,
+        sampled,
         measured_load_identity,
     )
 }
@@ -11862,8 +11852,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
             false,
             rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows(&ctx.gpu.arch),
             bundle.spec_verify_rows_cap(),
-            bundle.state_format().gdn,
-            bundle.config.profile.is_moe_35b(),
+            bundle.sampled_mtp_decision(),
             None,
         )
     });

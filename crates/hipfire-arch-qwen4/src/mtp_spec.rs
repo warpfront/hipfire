@@ -16,7 +16,9 @@
 //! consumed-row count, which adds the seed.
 
 use crate::bundle::{penalty_prepass_enabled, BundleError, Qwen4Bundle, Qwen4PpWindow};
-use crate::gpu_forward::{Qwen4OutputRows, QWEN4_SPEC_VERIFY_ROWS};
+use crate::gpu_forward::{
+    Moe35bVerifyPlan, Qwen4OutputRows, Qwen4TargetIntent, QWEN4_SPEC_VERIFY_ROWS,
+};
 use crate::mtp_gpu::{
     mtp_append_det_enabled, prompt_fill_uses_rows, MtpAppendScratch, MtpFillContext,
     MtpGpuStateSnapshot, MTP_FILL_ROWS,
@@ -3717,6 +3719,7 @@ pub(crate) struct ReplicaParams {
     ngram_config: Option<NgramModConfig>,
     copy_lane: bool,
     sampled_enabled: bool,
+    exact_sampled_rows: Option<usize>,
 }
 
 /// The host-visible part of a window every EP rank must agree on:
@@ -3880,6 +3883,11 @@ pub struct Qwen4MtpDrafter {
     agreement: Vec<(f32, f32)>,
     /// Sampled verification; `with_sampled_allowed` clears it for refused GDN formats.
     sampled_enabled: bool,
+    /// The 35B-A3B exact cell's window cap: the most rows (seed included) a
+    /// sampled request's window verifies ([`Qwen4SampledMtp::AllowedExact`]).
+    /// `None`: no exact cell, so a sampled request runs the ordinary verify
+    /// and no row cap applies. A greedy request never reads it.
+    exact_sampled_rows: Option<usize>,
     /// `HIPFIRE_MTP_SAMPLED_MODE`, resolved at construction; an invalid
     /// value fails sampled requests with its message.
     sampled_mode: Result<SampledMode, String>,
@@ -5684,6 +5692,7 @@ impl Qwen4MtpDrafter {
             prefill_rewind: None,
             agreement: vec![AGREEMENT_PRIOR; capacity],
             sampled_enabled: true,
+            exact_sampled_rows: None,
             sampled_mode: SampledMode::from_env(),
             sampled: None,
             append_scratch: None,
@@ -5798,6 +5807,14 @@ impl Qwen4MtpDrafter {
         self
     }
 
+    /// Apply the load's sampled-verification decision: a refused load turns
+    /// sampled verification off; an exact cell also latches its row cap.
+    pub fn with_sampled_decision(mut self, decision: Qwen4SampledMtp) -> Self {
+        self.sampled_enabled &= decision.allowed();
+        self.exact_sampled_rows = decision.exact_rows();
+        self
+    }
+
     /// Only the resident batch prompt has a lane to park the rewound state.
     pub fn set_prefill_rewind(&mut self, start: Option<usize>) {
         self.prefill_rewind = start;
@@ -5873,9 +5890,42 @@ impl Qwen4MtpDrafter {
         Ok(())
     }
 
-    /// Most drafts one window of this load verifies: the row cap less the seed.
+    /// Whether the configured request is sampled (temperature > 0) and this
+    /// load verifies sampled requests natively.
+    fn sampled_request(&self) -> bool {
+        self.sampled_enabled && self.request.temp.is_finite() && self.request.temp > 1.0e-6
+    }
+
+    /// The window row cap of an exact cell for the configured request
+    /// ([`Qwen4SampledMtp::AllowedExact`]): `Some` only for a sampled request
+    /// on a qualified 35B-A3B cell. Greedy requests verify the grouped rows
+    /// and are never capped by it.
+    fn exact_rows_cap(&self) -> Option<usize> {
+        self.exact_sampled_rows.filter(|_| self.sampled_request())
+    }
+
+    /// The target intent of this request's native verify forwards: a sampled
+    /// request on an exact cell asks for the AR model's rows
+    /// ([`Qwen4TargetIntent::NativeExact`]); everything else, greedy included,
+    /// is [`Qwen4TargetIntent::Ordinary`].
+    fn native_intent(&self) -> Qwen4TargetIntent {
+        if self.exact_rows_cap().is_some() {
+            Qwen4TargetIntent::NativeExact
+        } else {
+            Qwen4TargetIntent::Ordinary
+        }
+    }
+
+    /// Most rows (the seed included) one window of this request verifies: the
+    /// load's row cap, and on an exact cell the sampled request's `max_rows`.
+    fn rows_cap(&self) -> usize {
+        self.exact_rows_cap()
+            .map_or(self.spec_rows_cap, |rows| self.spec_rows_cap.min(rows))
+    }
+
+    /// Most drafts one window of this request verifies: the row cap less the seed.
     fn draft_rows_cap(&self) -> usize {
-        self.spec_rows_cap.saturating_sub(1)
+        self.rows_cap().saturating_sub(1)
     }
 
     /// Refuse a plan that would verify more rows than the CPU splice window
@@ -5887,7 +5937,7 @@ impl Qwen4MtpDrafter {
             self.ngram_candidates.len()
         };
         check_spec_verify_rows(
-            self.spec_rows_cap,
+            self.rows_cap(),
             window_verify_rows(plan.route, plan.ngram_hit, candidates),
             "Qwen4 native MTP window",
         )
@@ -6958,6 +7008,7 @@ impl Qwen4MtpDrafter {
         window: RetainedWindow,
         replay: &[u32],
     ) -> Result<(), String> {
+        let intent = self.native_intent();
         let start = window.span.start;
         let end = start + replay.len();
         let bundle = Self::bundle(target)?;
@@ -6971,7 +7022,7 @@ impl Qwen4MtpDrafter {
         Self::restore_window_owners(ops, bundle, window)?;
         // `replay` is never empty: a repair needs a consumed token.
         bundle
-            .ops_spec_rows(ops, replay, false)
+            .with_target_intent(intent, |bundle| bundle.ops_spec_rows(ops, replay, false))
             .map_err(|error| format!("Qwen4 terminal repair replay: {error}"))?;
         self.refill_head_after_repair(ops, bundle, replay, start)?;
         Self::check_repair_end(bundle, end)
@@ -7452,7 +7503,7 @@ impl Qwen4MtpDrafter {
         // splice window is refused here, not mid-verify.
         self.bind_spec_rows(target)?;
         check_spec_verify_rows(
-            self.spec_rows_cap,
+            self.rows_cap(),
             candidates.len() + 1,
             "Qwen4 n-gram takeover window",
         )?;
@@ -7837,6 +7888,7 @@ impl Qwen4MtpDrafter {
         block.clear();
         block.push(seed);
         block.extend_from_slice(candidates);
+        let intent = self.native_intent();
         let mut timers = MtpPhaseTimers::new().silenced(self.follower);
         let window_start = probe.map_or_else(Instant::now, |probe| probe.start);
         let mut accepted_drafts = 0usize;
@@ -7865,16 +7917,19 @@ impl Qwen4MtpDrafter {
             let mut target_picks = if skip_picks {
                 // Resident acceptance reads this window's logits on the
                 // device: no argmax pick is downloaded or consulted.
-                bundle.verify_block_resident(
-                    &mut Qwen4Ops::Single(&mut *gpu),
-                    &block,
-                    position,
-                    scratch.as_mut(),
-                )?;
+                bundle.with_target_intent(intent, |bundle| {
+                    bundle.verify_block_resident(
+                        &mut Qwen4Ops::Single(&mut *gpu),
+                        &block,
+                        position,
+                        scratch.as_mut(),
+                    )
+                })?;
                 Vec::new()
             } else {
-                let target_picks =
-                    bundle.verify_block(gpu, &block, position, scratch.as_mut(), None)?;
+                let target_picks = bundle.with_target_intent(intent, |bundle| {
+                    bundle.verify_block(gpu, &block, position, scratch.as_mut(), None)
+                })?;
                 if target_picks.len() < block.len() {
                     return Err(format!(
                         "Qwen4 MTP takeover verifier returned {} rows for {n} candidates",
@@ -7928,7 +7983,9 @@ impl Qwen4MtpDrafter {
                     .restore_retain(gpu, target_snapshot)
                     .map_err(|error| error.to_string())?;
                 bundle
-                    .spec_forward_rows(gpu, &block[..consumed], true)
+                    .with_target_intent(intent, |bundle| {
+                        bundle.spec_forward_rows(gpu, &block[..consumed], true)
+                    })
                     .map_err(|error| error.to_string())?;
             }
             // The kept rows' captured hiddens are spec hidden rows
@@ -9293,6 +9350,7 @@ impl Qwen4MtpDrafter {
             ngram_config: self.ngram_config,
             copy_lane: self.copy_lane,
             sampled_enabled: self.sampled_enabled,
+            exact_sampled_rows: self.exact_sampled_rows,
         }
     }
 
@@ -9302,6 +9360,7 @@ impl Qwen4MtpDrafter {
             .with_ngram(params.ngram_config)
             .with_copy_lane(params.copy_lane);
         replica.sampled_enabled = params.sampled_enabled;
+        replica.exact_sampled_rows = params.exact_sampled_rows;
         replica.follower = true;
         replica
     }
@@ -9799,6 +9858,7 @@ impl Qwen4MtpDrafter {
             let skip_picks = sampled
                 .as_ref()
                 .is_some_and(|s| s.device_skip_picks(k, trace || timers.enabled()));
+            let intent = self.native_intent();
             let picks = Self::bundle(target)?;
             let pending_hidden = self
                 .pending_hidden
@@ -9816,12 +9876,16 @@ impl Qwen4MtpDrafter {
                 // Resident acceptance reads this window's logits on the
                 // device: no argmax pick is downloaded or consulted.
                 picks
-                    .verify_block_resident(ops, &block, position, scratch.as_mut())
+                    .with_target_intent(intent, |picks| {
+                        picks.verify_block_resident(ops, &block, position, scratch.as_mut())
+                    })
                     .map_err(|error| error.to_string())?;
                 Vec::new()
             } else {
                 let target_picks = picks
-                    .verify_block_rows(ops, &block, position, scratch.as_mut(), true)
+                    .with_target_intent(intent, |picks| {
+                        picks.verify_block_rows(ops, &block, position, scratch.as_mut(), true)
+                    })
                     .map_err(|error| error.to_string())?;
                 if sampled.is_some() && target_picks.len() < k + 1 {
                     return Err(format!(
@@ -9926,24 +9990,26 @@ impl Qwen4MtpDrafter {
                     block.len()
                 ));
             }
-            let window = finish_native_window(
-                picks,
-                ops,
-                NativeFinish {
-                    position,
-                    block: &block,
-                    acceptance,
-                    target_snapshot,
-                    mtp_ticket,
-                    pending_hidden,
-                    verify_hidden: &verify_hidden,
-                    ple_normed: ple_normed.as_ref(),
-                    retain: true,
-                    head_at_start: false,
-                    fill: None,
-                },
-                Some(&mut timers),
-            )?;
+            let window = picks.with_target_intent(intent, |picks| {
+                finish_native_window(
+                    picks,
+                    ops,
+                    NativeFinish {
+                        position,
+                        block: &block,
+                        acceptance,
+                        target_snapshot,
+                        mtp_ticket,
+                        pending_hidden,
+                        verify_hidden: &verify_hidden,
+                        ple_normed: ple_normed.as_ref(),
+                        retain: true,
+                        head_at_start: false,
+                        fill: None,
+                    },
+                    Some(&mut timers),
+                )
+            })?;
             target_scratch.target_snapshot = None;
             snapshot = None;
             // Armed exactly where the verify armed row capture
@@ -11293,6 +11359,12 @@ impl MtpDrafter for Qwen4MtpDrafter {
             };
             width = width.max(ngram.min(physical.saturating_sub(1)));
         }
+        // A sampled request on an exact cell never offers more rows than the
+        // cell's exact plan runs: the cap applies before any drafting.
+        let sampled = self.sampled_enabled && cfg.temp.is_finite() && cfg.temp > 1.0e-6;
+        if let Some(rows) = self.exact_sampled_rows.filter(|_| sampled) {
+            width = width.min(rows.saturating_sub(1));
+        }
         width
     }
 
@@ -11314,7 +11386,7 @@ impl MtpDrafter for Qwen4MtpDrafter {
         self.g942_refused = false;
         self.retained = None;
         self.floor_pending = None;
-        let sampled = self.sampled_enabled && cfg.temp.is_finite() && cfg.temp > 1.0e-6;
+        let sampled = self.sampled_request();
         // The floor routes on wall time, and a Leviathan window's draws depend
         // on its depth, so a sampled request runs the deterministic floor-off
         // chooser: the same seed must give the same text (HIPF-474).
@@ -11404,9 +11476,9 @@ impl MtpDrafter for Qwen4MtpDrafter {
 /// `think_close` is the tokenizer's `</think>` id, when it has one;
 /// `ngram` is the n-gram pool configuration requests may arm, and
 /// `copy_lane` runs that pool as the copy lane
-/// (`hipfire_config::mtp_ngram_copy_enabled_for_arch`); `gdn` is the loaded
-/// GDN state format and `moe_35b` the 35B-A3B profile flag; together they
-/// gate sampled verification ([`qwen4_mtp_sampled_allowed`]).
+/// (`hipfire_config::mtp_ngram_copy_enabled_for_arch`); `sampled` is the
+/// load's one sampled-verification decision ([`qwen4_mtp_sampled_decision`]),
+/// the same value the loader logs.
 pub fn build_qwen4_mtp_speculator(
     max_k: usize,
     explicit_mtp_k: Option<usize>,
@@ -11416,8 +11488,7 @@ pub fn build_qwen4_mtp_speculator(
     ngram: Option<NgramModConfig>,
     copy_lane: bool,
     admission_rows: (usize, usize),
-    gdn: crate::GdnStateFormat,
-    moe_35b: bool,
+    sampled: Qwen4SampledMtp,
     measured_load_identity: Option<
         std::sync::Arc<crate::measured_identity::Qwen4MeasuredLoadIdentity>,
     >,
@@ -11426,7 +11497,7 @@ pub fn build_qwen4_mtp_speculator(
         .with_explicit_mtp_k_override(explicit_mtp_k)
         .with_ngram(ngram)
         .with_copy_lane(copy_lane)
-        .with_sampled_allowed(qwen4_mtp_sampled_allowed(gdn, moe_35b))
+        .with_sampled_decision(sampled)
         .with_measured_load_identity(measured_load_identity);
     drafter.admission_rows = admission_rows;
     (drafter.row_exact_rows, drafter.spec_rows_cap) = admission_rows;
@@ -11435,21 +11506,112 @@ pub fn build_qwen4_mtp_speculator(
     Box::new(MtpSpeculator::new(drafter))
 }
 
-/// Whether a load with GDN state format `gdn` may verify sampled requests
-/// (temperature > 0) through native MTP. The Qwen4 35B-A3B profile
-/// (`moe_35b`) never does, on any format: its multi-row verify logits differ
-/// from one-row decode, so sampled native MTP fails the AR law on measured
-/// hardware and sampled requests run AR. Under `q8_ef` they run AR too until
-/// the sampled-MTP law (G5) is verified on a GPU. Greedy native MTP is
-/// unchanged. Every other profile and format keeps sampled verification. The
-/// match is exhaustive so a new format forces a decision here.
-pub fn qwen4_mtp_sampled_allowed(gdn: crate::GdnStateFormat, moe_35b: bool) -> bool {
-    if moe_35b {
-        return false;
+/// Why a load refuses sampled native MTP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Qwen4SampledRefusal {
+    /// GDN `q8_ef`: the sampled-MTP law under the EF reset history has not
+    /// been verified on a GPU.
+    GdnQ8Ef,
+    /// The Qwen4 35B-A3B profile on a cell that has not passed the row-exact
+    /// verify qualification (or whose plan admits no multi-row window): its
+    /// grouped multi-row verify logits differ from one-row decode, so sampled
+    /// native MTP fails the AR law there.
+    Moe35bUnqualified,
+}
+
+/// What a load admits for sampled (temperature > 0) native MTP: decided once,
+/// from the GDN format, the profile, the load's [`Moe35bVerifyPlan`] and
+/// whether its cell passed qualification, then used for both the drafter and
+/// the load log line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Qwen4SampledMtp {
+    /// Sampled verification on the ordinary verify (every non-35B profile).
+    Allowed,
+    /// The 35B-A3B profile on a qualified cell: a sampled request verifies
+    /// each window row by row against the AR model ([`Qwen4TargetIntent::NativeExact`])
+    /// and offers at most `max_rows` rows (seed included) per window.
+    AllowedExact { max_rows: usize },
+    /// Sampled requests run AR.
+    Refused(Qwen4SampledRefusal),
+}
+
+impl Qwen4SampledMtp {
+    /// Whether sampled requests may take native MTP windows.
+    pub fn allowed(self) -> bool {
+        !matches!(self, Self::Refused(_))
     }
+
+    /// The most rows a sampled window may verify on the exact route.
+    pub fn exact_rows(self) -> Option<usize> {
+        match self {
+            Self::AllowedExact { max_rows } => Some(max_rows),
+            Self::Allowed | Self::Refused(_) => None,
+        }
+    }
+
+    /// The load log line for this decision; `None` where sampled native MTP
+    /// is simply on (nothing to report).
+    pub fn load_note(self) -> Option<String> {
+        match self {
+            Self::Allowed => None,
+            Self::AllowedExact { max_rows } => Some(format!(
+                "qwen4 native MTP sampled: on for the 35B-A3B profile (row-exact verify, up to {max_rows} rows per window; greedy windows verify grouped rows and can differ from AR)"
+            )),
+            Self::Refused(Qwen4SampledRefusal::GdnQ8Ef) => Some(
+                "qwen4 native MTP sampled: off for GDN q8_ef (sampled requests use AR until the sampled-MTP law is verified)"
+                    .to_string(),
+            ),
+            Self::Refused(Qwen4SampledRefusal::Moe35bUnqualified) => Some(
+                "qwen4 native MTP sampled: off for the 35B-A3B profile on this cell (sampled requests run AR; greedy MTP stays on)"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// The sampled-verification decision of a load. `q8_ef` is refused on every
+/// profile until its law is verified on a GPU (the match is exhaustive so a
+/// new format forces a decision here). Every profile but the 35B-A3B keeps
+/// sampled verification. The 35B-A3B profile is allowed only when its load
+/// plan is [`Moe35bVerifyPlan::DecodeRows`] **and** its cell passed
+/// qualification (`cell_qualified`), with at least two rows; a plan without a
+/// qualified cell, or a qualified cell without the exact plan, is refused.
+pub fn qwen4_mtp_sampled_decision(
+    gdn: crate::GdnStateFormat,
+    profile: &crate::Qwen4Profile,
+    plan: Moe35bVerifyPlan,
+    cell_qualified: bool,
+) -> Qwen4SampledMtp {
     match gdn {
-        crate::GdnStateFormat::Q8Ef => false,
-        crate::GdnStateFormat::F32 | crate::GdnStateFormat::Q8 => true,
+        crate::GdnStateFormat::Q8Ef => {
+            return Qwen4SampledMtp::Refused(Qwen4SampledRefusal::GdnQ8Ef)
+        }
+        crate::GdnStateFormat::F32 | crate::GdnStateFormat::Q8 => {}
+    }
+    if !profile.is_moe_35b() {
+        return Qwen4SampledMtp::Allowed;
+    }
+    match plan {
+        Moe35bVerifyPlan::DecodeRows { max_rows } if cell_qualified && max_rows >= 2 => {
+            Qwen4SampledMtp::AllowedExact {
+                max_rows: usize::from(max_rows),
+            }
+        }
+        Moe35bVerifyPlan::DecodeRows { .. } | Moe35bVerifyPlan::Unqualified => {
+            Qwen4SampledMtp::Refused(Qwen4SampledRefusal::Moe35bUnqualified)
+        }
+    }
+}
+
+impl Qwen4Bundle {
+    /// The sampled-verification decision of this load ([`qwen4_mtp_sampled_decision`]).
+    pub fn sampled_mtp_decision(&self) -> Qwen4SampledMtp {
+        qwen4_mtp_sampled_decision(
+            self.state_format().gdn,
+            &self.config.profile,
+            self.moe35b_verify_plan(),
+            self.moe35b_cell_qualified(),
+        )
     }
 }
 
@@ -13335,7 +13497,7 @@ mod tests {
         assert!(replica.ngram_active());
     }
 
-    fn build_for(gdn: crate::GdnStateFormat, moe_35b: bool) -> Box<dyn Speculator> {
+    fn build_for(sampled: Qwen4SampledMtp) -> Box<dyn Speculator> {
         build_qwen4_mtp_speculator(
             3,
             None,
@@ -13345,57 +13507,173 @@ mod tests {
             None,
             false,
             (8, usize::MAX),
-            gdn,
-            moe_35b,
+            sampled,
             None,
         )
     }
 
     #[test]
-    fn sampled_policy_matrix_routes_35b_and_q8_ef_to_ar() {
+    fn sampled_decision_matrix_admits_35b_only_on_a_qualified_exact_cell() {
         use crate::GdnStateFormat::{Q8Ef, F32, Q8};
-        // (gdn, moe_35b, sampled allowed). Flash-Next (moe_35b = false) is
-        // the unchanged policy: only EF is refused.
-        let matrix = [
-            (F32, false, true),
-            (Q8, false, true),
-            (Q8Ef, false, false),
-            (F32, true, false),
-            (Q8, true, false),
-            (Q8Ef, true, false),
+        use Moe35bVerifyPlan::{DecodeRows, Unqualified};
+        use Qwen4SampledMtp::{Allowed, AllowedExact, Refused};
+        use Qwen4SampledRefusal::{GdnQ8Ef, Moe35bUnqualified};
+        let plans = [
+            Unqualified,
+            DecodeRows { max_rows: 1 },
+            DecodeRows { max_rows: 4 },
+            DecodeRows { max_rows: 8 },
         ];
-        for (gdn, moe_35b, allowed) in matrix {
-            assert_eq!(
-                qwen4_mtp_sampled_allowed(gdn, moe_35b),
-                allowed,
-                "{gdn:?} 35b={moe_35b}"
-            );
+        // Every profile but the 35B-A3B keeps the policy that predates the
+        // plan: only `q8_ef` is refused, whatever the plan or qualification.
+        for profile in [
+            crate::Qwen4Profile::FlashNext,
+            crate::Qwen4Profile::FlashNextArOnly,
+        ] {
+            for plan in plans {
+                for qualified in [false, true] {
+                    for (gdn, want) in [(F32, Allowed), (Q8, Allowed), (Q8Ef, Refused(GdnQ8Ef))] {
+                        assert_eq!(
+                            qwen4_mtp_sampled_decision(gdn, &profile, plan, qualified),
+                            want,
+                            "{profile:?} {gdn:?} {plan:?} qualified={qualified}"
+                        );
+                    }
+                }
+            }
+        }
+        // The 35B-A3B profile: allowed only with the exact plan (two or more
+        // rows) on a qualified cell. A plan without qualification, a
+        // qualification without the plan and a one-row plan are all refused,
+        // and `q8_ef` stays refused even on a qualified plan.
+        let profile = crate::Qwen4Profile::Moe35bA3b;
+        for gdn in [F32, Q8] {
+            for plan in plans {
+                for qualified in [false, true] {
+                    let want = match (plan, qualified) {
+                        (DecodeRows { max_rows }, true) if max_rows >= 2 => AllowedExact {
+                            max_rows: usize::from(max_rows),
+                        },
+                        _ => Refused(Moe35bUnqualified),
+                    };
+                    assert_eq!(
+                        qwen4_mtp_sampled_decision(gdn, &profile, plan, qualified),
+                        want,
+                        "35b {gdn:?} {plan:?} qualified={qualified}"
+                    );
+                }
+            }
+        }
+        for plan in plans {
+            for qualified in [false, true] {
+                assert_eq!(
+                    qwen4_mtp_sampled_decision(Q8Ef, &profile, plan, qualified),
+                    Refused(GdnQ8Ef),
+                    "35b q8_ef {plan:?} qualified={qualified}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_decision_feeds_the_builder_the_log_line_and_the_replica() {
+        use Qwen4SampledMtp::{Allowed, AllowedExact, Refused};
+        use Qwen4SampledRefusal::{GdnQ8Ef, Moe35bUnqualified};
+        let cells = [
+            (Allowed, true, None, false),
+            (AllowedExact { max_rows: 6 }, true, Some(6), true),
+            (Refused(GdnQ8Ef), false, None, true),
+            (Refused(Moe35bUnqualified), false, None, true),
+        ];
+        for (decision, allowed, exact_rows, noted) in cells {
+            assert_eq!(decision.allowed(), allowed, "{decision:?}");
+            assert_eq!(decision.exact_rows(), exact_rows, "{decision:?}");
+            assert_eq!(decision.load_note().is_some(), noted, "{decision:?}");
             // The builder carries the one decision: a refused load reports
             // greedy-only, which is what selects AR for a sampled request.
-            let speculator = build_for(gdn, moe_35b);
-            assert_eq!(
-                speculator.requires_greedy(),
-                !allowed,
-                "{gdn:?} 35b={moe_35b}"
-            );
-            assert_eq!(
-                speculator.supports_temp_verify(),
-                allowed,
-                "{gdn:?} 35b={moe_35b}"
-            );
+            let speculator = build_for(decision);
+            assert_eq!(speculator.requires_greedy(), !allowed, "{decision:?}");
+            assert_eq!(speculator.supports_temp_verify(), allowed, "{decision:?}");
             // Greedy native MTP stays on for every cell (a greedy request is
             // never refused by `require_native_greedy`).
             assert!(require_native_greedy(0.0).is_ok());
+            // A replica mirrors its leader's sampled gate and row cap.
+            let leader = Qwen4MtpDrafter::new(3, 4096, None).with_sampled_decision(decision);
+            assert_eq!(leader.sampled_enabled, allowed, "{decision:?}");
+            assert_eq!(leader.exact_sampled_rows, exact_rows, "{decision:?}");
+            let replica = Qwen4MtpDrafter::new_replica(leader.replica_params());
+            assert_eq!(replica.sampled_enabled, leader.sampled_enabled);
+            assert_eq!(replica.exact_sampled_rows, leader.exact_sampled_rows);
         }
+        // The log lines name the cell (q8_ef, unqualified 35B, exact 35B).
+        let note = |d: Qwen4SampledMtp| d.load_note().unwrap();
+        assert!(note(Refused(GdnQ8Ef)).contains("q8_ef"));
+        assert!(note(Refused(Moe35bUnqualified)).contains("sampled requests run AR"));
+        assert!(note(AllowedExact { max_rows: 6 }).contains("row-exact verify, up to 6 rows"));
+    }
 
-        // A replica mirrors its leader's sampled gate.
-        let leader = Qwen4MtpDrafter::new(3, 4096, None).with_sampled_allowed(false);
-        assert!(!leader.sampled_enabled);
-        let replica = Qwen4MtpDrafter::new_replica(leader.replica_params());
-        assert!(!replica.sampled_enabled);
-        let leader = Qwen4MtpDrafter::new(3, 4096, None);
-        let replica = Qwen4MtpDrafter::new_replica(leader.replica_params());
-        assert_eq!(replica.sampled_enabled, leader.sampled_enabled);
+    fn sampled_cfg(temp: f32) -> SpecRequestConfig {
+        SpecRequestConfig {
+            temp,
+            rng_seed: 11,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exact_cell_caps_and_tags_only_sampled_requests() {
+        let exact = Qwen4SampledMtp::AllowedExact { max_rows: 4 };
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None).with_sampled_decision(exact);
+        drafter.sampled_mode = Ok(SampledMode::Leviathan);
+
+        // A sampled request on an exact cell runs the exact target and is
+        // offered at most `max_rows - 1` drafts, before any drafting.
+        let sampled = sampled_cfg(0.7);
+        assert_eq!(drafter.request_proposal_capacity(&sampled), 3);
+        MtpDrafter::configure_request(&mut drafter, sampled);
+        assert_eq!(drafter.native_intent(), Qwen4TargetIntent::NativeExact);
+        assert_eq!(drafter.rows_cap(), 4);
+        assert_eq!(drafter.draft_rows_cap(), 3);
+        assert!(drafter.proposal_capacity() <= 3 && drafter.k() <= 3);
+        assert!(drafter.incumbent_max_k() <= 3);
+
+        // A greedy request is neither tagged nor capped: grouped rows, the
+        // load's own cap.
+        let greedy = sampled_cfg(0.0);
+        assert_eq!(drafter.request_proposal_capacity(&greedy), 7);
+        MtpDrafter::configure_request(&mut drafter, greedy);
+        assert_eq!(drafter.native_intent(), Qwen4TargetIntent::Ordinary);
+        assert_eq!(drafter.rows_cap(), usize::MAX);
+        assert!(drafter.proposal_capacity() > 3);
+
+        // A sampled request of a load without an exact cell (every non-35B
+        // profile) takes the ordinary target and no row cap.
+        let mut plain = Qwen4MtpDrafter::new(7, 4096, None)
+            .with_sampled_decision(Qwen4SampledMtp::Allowed);
+        plain.sampled_mode = Ok(SampledMode::Leviathan);
+        assert_eq!(plain.request_proposal_capacity(&sampled), 7);
+        MtpDrafter::configure_request(&mut plain, sampled);
+        assert_eq!(plain.native_intent(), Qwen4TargetIntent::Ordinary);
+        assert_eq!(plain.rows_cap(), usize::MAX);
+
+        // A plan wider than the exact cap is refused before any state moves.
+        MtpDrafter::configure_request(&mut drafter, sampled);
+        let wide = WindowPlan {
+            route: WindowRoute::Native { depth: 4 },
+            k: 4,
+            trace: false,
+            floor_active: false,
+            ngram_hit: false,
+            ngram_confirm: true,
+            ngram_candidates: Vec::new(),
+        };
+        assert!(drafter.check_plan_rows(&wide).is_err());
+        let fits = WindowPlan {
+            route: WindowRoute::Native { depth: 3 },
+            k: 3,
+            ..wide
+        };
+        assert!(drafter.check_plan_rows(&fits).is_ok());
     }
 
     #[test]
