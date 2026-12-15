@@ -101,16 +101,21 @@ pub fn decode_step_device(
     Ok(())
 }
 
-/// One decode row for each `(kv, position)` lane in one forward: each row
-/// runs the decode trunk of [`decode_step`] on its own lane KV, then one LM
-/// head projection reads the head weight (the largest weight of a token)
-/// once for all rows. Leaves the `[rows, vocab]` logits in `logits`.
-/// `state.kv` is not touched.
+/// One decode row for each `(kv, position)` lane in one forward, layer by
+/// layer: each layer runs every row's one-row decode attention (on the row's
+/// own lane KV), then every row's decode MoE, so the layer's weights serve
+/// all rows while they are still in the GPU cache; then one LM head
+/// projection reads the head weight (the largest weight of a token) once for
+/// all rows. Leaves the `[rows, vocab]` logits in `logits`. Every row runs
+/// the kernels of [`decode_step`] on its own data. `state.kv` is not touched.
 ///
-/// ponytail: the trunk runs once per row: no few-row MQ2G256LloydU GEMV
-/// exists, and the batched (prefill) MoE is slower than per-row decode MoE
-/// for 3 and 4 rows with distinct tokens (halo, HIPF-1284). Batch the trunk
-/// once HIPF-1297 lands.
+/// Measured on halo (HIPF-1284, conc k=2 stateless): layer by layer 202.7
+/// out tok/s, row by row (each row's whole trunk in turn) 166.1. The batched
+/// (prefill) MoE for 3+ rows was slower than the per-row decode MoE with
+/// distinct tokens and drifted rows.
+///
+/// ponytail: the projections still launch once per row: no few-row
+/// MQ2G256LloydU GEMV exists. Batch them once HIPF-1297 lands.
 pub fn forward_lane_rows(
     cfg: &MapleConfig,
     weights: &MapleWeights,
@@ -128,6 +133,12 @@ pub fn forward_lane_rows(
             state.max_b
         ));
     }
+    if let Some(&(kv, at)) = lanes.iter().find(|&&(kv, at)| at >= kv.max_seq) {
+        return Err(format!(
+            "maple lane rows: position {at} exceeds the lane's max_seq {}",
+            kv.max_seq
+        ));
+    }
     let pos_bytes: Vec<u8> = lanes
         .iter()
         .flat_map(|&(_, at)| (at as i32).to_ne_bytes())
@@ -139,11 +150,34 @@ pub fn forward_lane_rows(
     let h_rows: Vec<GpuTensor> = (0..b)
         .map(|r| view(&state.b_h, r * hidden, &[hidden]))
         .collect();
-    for (r, (&(kv, at), &token)) in lanes.iter().zip(tokens).enumerate() {
-        let pos_buf = state.b_positions.buf.byte_view(r * 4, 4);
-        decode_trunk(
-            cfg, weights, state, gpu, kv, &pos_buf, &h_rows[r], token, at,
-        )?;
+    let pos_bufs: Vec<hip_bridge::DeviceBuffer> = (0..b)
+        .map(|r| state.b_positions.buf.byte_view(r * 4, 4))
+        .collect();
+    for (h, &token) in h_rows.iter().zip(tokens) {
+        embed_lookup(gpu, weights, hidden, token, h)?;
+    }
+    let row_bufs: Vec<Bufs<'_>> = lanes
+        .iter()
+        .enumerate()
+        .map(|(r, &(kv, at))| decode_bufs(state, kv, &pos_bufs[r], &h_rows[r], at))
+        .collect();
+    for (l, layer) in weights.layers.iter().enumerate() {
+        let refs = LayerRefs::new(layer);
+        for rb in &row_bufs {
+            let ctx = DispatchCtx::new(gpu);
+            let attn = refs
+                .attention_steps(cfg, rb, l)
+                .map_err(|e| format!("maple L{l}: lane attention: {e}"))?;
+            execute_steps(gpu, &ctx, &attn)
+                .map_err(|e| format!("maple L{l}: lane attention: {e:?}"))?;
+        }
+        for rb in &row_bufs {
+            let ctx = DispatchCtx::new(gpu);
+            let moe = refs
+                .moe_steps(cfg, &ctx, rb, l)
+                .map_err(|e| format!("maple L{l}: lane moe: {e}"))?;
+            execute_steps(gpu, &ctx, &moe).map_err(|e| format!("maple L{l}: lane moe: {e:?}"))?;
+        }
     }
     let normed_rows: Vec<GpuTensor> = (0..b)
         .map(|r| view(&state.b_normed, r * hidden, &[hidden]))
