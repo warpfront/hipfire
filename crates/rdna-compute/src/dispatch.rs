@@ -2588,7 +2588,9 @@ impl Gpu {
     /// instead of the null stream.
     pub fn ensure_capture_stream(&mut self) -> HipResult<()> {
         self.bind_thread()?;
-        if self.active_stream.is_none() {
+        if let Some(stream) = &self.active_stream {
+            self.hip.claim_phase_stream(stream);
+        } else {
             self.active_stream = Some(self.hip.stream_create()?);
         }
         Ok(())
@@ -11635,6 +11637,9 @@ impl Drop for Gpu {
                     "[rdna-compute] failed to release the F16 shadow arena during Gpu drop: {err}"
                 );
             }
+        }
+        if let Err(err) = self.hip.release_phase_stream(&mut self.active_stream) {
+            eprintln!("[rdna-compute] failed to release phase stream during Gpu drop: {err}");
         }
     }
 }

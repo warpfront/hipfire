@@ -395,13 +395,8 @@ impl RaonBundle {
             }
         }
         self.spec.clear_ring_ticket();
-        if gpu.active_stream.is_none() {
-            let stream = gpu
-                .hip
-                .stream_create()
-                .map_err(|e| format!("raon1_mini: verify graph stream: {e:?}"))?;
-            gpu.active_stream = Some(stream);
-        }
+        gpu.ensure_phase_stream()
+            .map_err(|e| format!("raon1_mini: verify graph stream: {e:?}"))?;
         self.stage_block_on_stream(gpu, block)?;
         if fresh {
             self.spec.verify_graphs.replays += 1;
