@@ -213,6 +213,8 @@ jobs:
             run: |
               cargo test --profile ci --locked -p peacemaker-rip --features certify,hw-diff,l1 --test cdna --test check --test cli --test cookbook_a --test cookbook_b --test diag --test docs --test eval --test fa_prefill_twin --test features --test fmt --test fp8_gemm_twin --test gemv_mq2_xbatch_twin --test hc8_wmma_twin --test iu4_gemm_fine_emu --test iu4_gemm_fine_twin --test iu4_gemm_twin --test mq6_i8_gemm_twin --test producers_twin --test qsa --test qsa_select --test qsa_select_bf16 --test qwen4_moe_sym_twin --test ring_depth_script --test run --test runtime_join --test search --test validate --test vocabulary --test workgroup_id
               cargo test --profile ci --locked -p peacemaker-cdna --test enc_ds --test enc_flat --test enc_mubuf --test enc_smem --test enc_sop --test enc_vop --test enc_vop3 --test enc_vop3p --test enc_vopk --test float --test sim_coverage --test sim_gemm --test sim_load --test sim_mem --test sim_mfma --test sim_salu --test sim_valu --test sim_xlane --test text_parse --test xml_inst --test xml_mix_alias_receipt --test xml_sdwa_receipt
+              # peacemaker-x86 (GPU-free; the ignored MC, corpus and rustc drift regenerations need ROCm's LLVM tools and run outside CI).
+              cargo test --profile ci --locked -p peacemaker-x86 --lib --test forms --test leaf --test corpus
               cargo test --profile ci --locked -p peacemaker-ir --test emu_helpers --test handler_semantics_drift --test kernarg_indexed
               cargo test --profile ci --locked -p peacemaker-isa --features lab,toolchain --test ds_bpermute --test native_identity --test pm_decode_load_fifo
           - name: unrun-rdna
