@@ -28,3 +28,8 @@
   (default) shares greedy, seeded and sampled rows; `greedy` and `seeded` keep
   exact-class rows, and a lone row, on the singleton decode over the lane's
   KV. A DFlash load stages no engine lanes.
+- **engine_loop_ab: Glimmer DFlash judgment** (HIPF-1363). The harness
+  does not compare `dflash_profit_ratio`, because it is a wall-time ratio.
+  The new route key `legacy_spec_eos` (intended diff 8) accepts the terminal
+  EOS that the legacy Glimmer speculative window commits and counts. The
+  legacy Glimmer AR loop and the engine do not commit it.
