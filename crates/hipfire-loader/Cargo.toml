@@ -130,3 +130,7 @@ required-features = ["lab"]
 [[example]]
 name = "omni_tts"
 required-features = ["lab"]
+
+[[example]]
+name = "minimax_rows_oracle"
+required-features = ["lab"]

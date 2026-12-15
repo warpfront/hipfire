@@ -16,6 +16,11 @@ use std::ffi::c_void;
 #[path = "rows_batched.rs"]
 pub mod rows_batched;
 
+pub(crate) const Q8_KV_ROWS_SRC: &str = concat!(
+    "#define HIPFIRE_Q8_KV_ROWS 1\n",
+    include_str!("../../../kernels/src/attention_q8_0_kv.hip")
+);
+
 /// HIP `hipDeviceAttributeMaxSharedMemoryPerBlock` (CUDA-compatible block).
 /// Verified against ROCm 5.x/6.x/7.x headers: ordinal 74.
 const HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: i32 = 74;
@@ -16185,6 +16190,82 @@ impl Gpu {
             v_mode_bits,
         )?;
         Ok(())
+    }
+
+    /// Full-causal Q8 attention over compact active rows. The caller validates
+    /// positions and lane IDs before the KV writes. Repeated lanes are legal.
+    /// Keep the singleton's online softmax, including the final division.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_q8_0_kv_rows_exact(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        row_lane: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        lane_capacity: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        const NAME: &str = "attention_q8_0_kv_rows_exact";
+        if !self.arch_caps.is_gfx1151()
+            || !(1..=4).contains(&rows)
+            || (n_heads, n_kv_heads, head_dim) != (48, 8, 128)
+            || !(1..=i32::MAX as usize).contains(&lane_capacity)
+        {
+            return Err(hip_bridge::HipError::new(
+                1,
+                "unsupported Q8 exact lane geometry",
+            ));
+        }
+        let stride = lane_capacity * n_kv_heads * (head_dim / 32) * 34;
+        let lanes = k_cache.buf.size().min(v_cache.buf.size()) / stride;
+        if lanes == 0
+            || lanes > i32::MAX as usize
+            || q.dtype != DType::F32
+            || out.dtype != DType::F32
+            || q.buf.size().min(out.buf.size()) < rows * n_heads * head_dim * 4
+            || positions.buf.size().min(row_lane.buf.size()) < rows * 4
+        {
+            return Err(hip_bridge::HipError::new(
+                1,
+                "invalid Q8 exact lane buffers",
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_kernel(NAME, Q8_KV_ROWS_SRC, NAME)?;
+        let mut ptrs = [q, k_cache, v_cache, out, positions, row_lane].map(|t| t.buf.as_ptr());
+        let mut dims = [lanes, n_heads, n_kv_heads, head_dim, lane_capacity].map(|v| v as i32);
+        let mut scale = 1.0 / (head_dim as f32).sqrt();
+        let mut args = [std::ptr::null_mut::<c_void>(); 12];
+        for (arg, p) in args.iter_mut().zip(&mut ptrs) {
+            *arg = std::ptr::from_mut(p).cast();
+        }
+        for (arg, d) in args[6..].iter_mut().zip(&mut dims) {
+            *arg = std::ptr::from_mut(d).cast();
+        }
+        args[11] = std::ptr::from_mut(&mut scale).cast();
+        self.launch_maybe_blob(
+            NAME,
+            [n_heads as u32, rows as u32, 1],
+            [256, 1, 1],
+            ((2048 + head_dim + 256) * 4) as u32,
+            &mut args,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                for p in ptrs {
+                    b.push_ptr(p);
+                }
+                for d in dims {
+                    b.push_i32(d);
+                }
+                b.push_f32(scale);
+                b
+            },
+        )
     }
 
     /// Attention with Q8_0 quantized KV cache.

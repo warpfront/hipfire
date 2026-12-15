@@ -17,18 +17,37 @@
 #define ATT_Q8_TILE 2048
 #define ATT_Q8_ACC_MAX 16
 
+#ifdef HIPFIRE_Q8_KV_ROWS
+extern "C" __global__ void attention_q8_0_kv_rows_exact(
+#else
 extern "C" __global__ void attention_q8_0_kv(
+#endif
     const float* __restrict__ q,         // [n_heads, head_dim]
     const unsigned char* __restrict__ k_cache,  // [max_seq, n_kv_heads*blocks_per_head*34]
     const unsigned char* __restrict__ v_cache,
     float* __restrict__ out,             // [n_heads, head_dim]
     const int* __restrict__ pos_buf,
+#ifdef HIPFIRE_Q8_KV_ROWS
+    const int* __restrict__ row_lane,
+    int lanes,
+#endif
     int n_heads,
     int n_kv_heads,
     int head_dim,
     int max_seq,
     float scale_attn
 ) {
+#ifdef HIPFIRE_Q8_KV_ROWS
+    const int r = blockIdx.y;
+    const int lane = row_lane[r];
+    if ((unsigned)lane >= (unsigned)lanes || (unsigned)pos_buf[r] >= (unsigned)max_seq) return;
+    const size_t offset = (size_t)lane * max_seq * n_kv_heads * (head_dim / 32) * 34;
+    k_cache += offset;
+    v_cache += offset;
+    q += r * n_heads * head_dim;
+    out += r * n_heads * head_dim;
+    pos_buf += r;
+#endif
     const int seq_len = pos_buf[0] + 1;
     extern __shared__ float sdata[];
 

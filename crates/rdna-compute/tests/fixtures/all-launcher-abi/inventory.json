@@ -563,6 +563,14 @@
     "crates/hipfire-runtime/examples/qwen4_expert_ar_oracle.rs::run": "Oracle driver: names the two production AR expert kernels to compile the harness incumbents from source and calls the production launchers (Gpu::gemv_mq4g256v2_moe_gate_up_k8_indexed, gemv_mq4g128v2_moe_ninepath_d4_bf16rt), whose live launch sites are independently checked in rdna-compute; its own raw launches (launch_gu, launch_dn) take a Function loaded from a hipcc-built image and mention no kernel symbol."
   },
   "forwarders": {
+    "crates/rdna-compute/src/gemv.rs::gemv_mq2g256_lloyd_down_rows_exact": {
+      "to": "gemv_mqg256_lloyd_down_rows_exact",
+      "reason": "passes the MQ2 symbol to the shared rank-ordered launcher with the same ABI as MQ3"
+    },
+    "crates/rdna-compute/src/gemv.rs::gemv_mq3g256_lloyd_down_rows_exact": {
+      "to": "gemv_mqg256_lloyd_down_rows_exact",
+      "reason": "passes the MQ3 symbol to the shared rank-ordered launcher with the same ABI as MQ2"
+    },
     "crates/rdna-compute/src/gemv.rs::gemv_mq4g128v2_moe_ninepath_d4": {
       "to": "gemv_mq4g128v2_moe_ninepath_impl",
       "reason": "passes the base nine-path export through func to the shared launcher; the BF16-recipe twin shares the same 76-byte ABI and launch site"

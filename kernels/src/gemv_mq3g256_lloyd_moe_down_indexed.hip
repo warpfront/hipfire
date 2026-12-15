@@ -22,6 +22,14 @@
 // Block layout (112 B / 256 weights): see
 // gemv_mq3g256_lloyd_moe_gate_up_indexed.hip for design notes.
 
+#ifdef HIPFIRE_MQ3_DOWN_ROWS
+__device__ __forceinline__ float down_rows_dot(
+    const char* row_ptr, const float* x, int K, float* cb_lds
+) {
+    const int tid = threadIdx.x;
+    const int groups_per_row = K / 256;
+    const int boff = tid * 3;
+#else
 __launch_bounds__(32, 16)
 extern "C" __global__ void gemv_mq3g256_lloyd_moe_down_residual_scaled_k8_indexed(
     const unsigned long long* __restrict__ expert_ptrs, // [n_exp] device pointers
@@ -49,6 +57,7 @@ extern "C" __global__ void gemv_mq3g256_lloyd_moe_down_residual_scaled_k8_indexe
 
     // 32-slot LDS codebook: 4 groups × 8 entries.
     __shared__ float cb_lds[32];
+#endif
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     const int quads = groups_per_row >> 2;
@@ -129,8 +138,12 @@ extern "C" __global__ void gemv_mq3g256_lloyd_moe_down_residual_scaled_k8_indexe
     for (int offset = 16; offset > 0; offset >>= 1)
         acc += __shfl_down(acc, offset);
 
+#ifdef HIPFIRE_MQ3_DOWN_ROWS
+    return acc;
+#else
     if (tid == 0) {
         const float scale = topk_weights[krank];
         atomicAdd(&x_residual[row], scale * acc);
     }
+#endif
 }
