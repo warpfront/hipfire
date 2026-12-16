@@ -928,6 +928,7 @@ impl Moe35bCellArch {
 const MOE35B_QUALIFIED_CELLS: &[(Moe35bCellArch, crate::GdnStateFormat)] = &[
     (Moe35bCellArch::Gfx1201, crate::GdnStateFormat::Q8),
     (Moe35bCellArch::Gfx1201, crate::GdnStateFormat::F32),
+    (Moe35bCellArch::Gfx1151, crate::GdnStateFormat::Q8),
 ];
 
 fn moe35b_cell_in(
