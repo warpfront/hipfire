@@ -14,6 +14,9 @@
 //! No operation owns a tensor or allocates execution-local storage.
 
 use super::projection_split::{is_split, split_projections};
+use super::q8_prefill::{
+    q8_0_prefill_gemm_prepared, q8_0_prefill_prepare, q8_0_prefill_runs, PrefillActTier, PreparedA8,
+};
 use crate::context::DispatchCtx;
 use crate::families::gemm::{GemmFamily, GemmParams};
 use crate::families::gemv::WeightRef;
@@ -345,9 +348,19 @@ pub(super) fn q8_trunk_prefill_wmma(declared: bool, route: usize, few_row_limit:
     declared && route > few_row_limit
 }
 
+/// Whether a Q8_0 trunk projection of `route` routing rows takes the W8A8 i8-MMQ GEMM: the
+/// load declared it (`Gpu::qwen4_q8_prefill_i8`: 35B-class geometry plus the opt-in) and the
+/// call is wider than the few-row window `few_row_limit` (a verify forward raises that limit
+/// to its own width, so its rows stay on the row-exact launches). The per-call admission
+/// (at least 64 rows, no graph capture or recording, gfx11 `K % 128 == 0`) is the GEMM's
+/// ([`q8_0_prefill_runs`]): wherever it refuses, the caller keeps the F16 route.
+pub(super) fn q8_trunk_prefill_i8(declared: bool, route: usize, few_row_limit: usize) -> bool {
+    declared && route > few_row_limit
+}
+
 #[cfg(test)]
 mod q8_trunk_prefill_route_tests {
-    use super::q8_trunk_prefill_wmma;
+    use super::{q8_trunk_prefill_i8, q8_trunk_prefill_wmma};
 
     #[test]
     fn only_a_declared_call_wider_than_the_few_row_window_takes_the_f16_route() {
@@ -364,6 +377,20 @@ mod q8_trunk_prefill_route_tests {
         // A wide verify forward raises the limit to its window: those rows stay exact.
         assert!(!q8_trunk_prefill_wmma(true, 24, 32));
         assert!(q8_trunk_prefill_wmma(true, 33, 32));
+    }
+
+    #[test]
+    fn only_a_declared_call_wider_than_the_few_row_window_takes_the_i8_route() {
+        for route in [1usize, 2, 8, 9, 64, 2048] {
+            assert!(!q8_trunk_prefill_i8(false, route, 8), "undeclared {route}");
+        }
+        assert!(!q8_trunk_prefill_i8(true, 1, 8));
+        assert!(!q8_trunk_prefill_i8(true, 8, 8));
+        assert!(q8_trunk_prefill_i8(true, 9, 8));
+        assert!(q8_trunk_prefill_i8(true, 2048, 8));
+        // A wide verify forward raises the limit to its window: those rows stay exact.
+        assert!(!q8_trunk_prefill_i8(true, 24, 32));
+        assert!(q8_trunk_prefill_i8(true, 33, 32));
     }
 }
 
@@ -734,6 +761,11 @@ fn project_weights_inner(
         for j in i..projections.len() {
             let (w, _) = projections[j];
             let same_input = j == i
+                // Unrotated Q8_0 members of one K read the natural input:
+                // group them so the i8 route's one prepared quantization
+                // (below) serves every member instead of re-quantizing per
+                // projection.
+                || (w.dtype == DType::Q8_0 && weight.dtype == DType::Q8_0 && w.k == weight.k)
                 || (rotated.is_some()
                     && w.k == weight.k
                     && rotation_basis(w.dtype) == rotation_basis(weight.dtype));
@@ -784,12 +816,36 @@ fn project_weights_inner(
             let parts = [part(0), part(1), part(2), part(3)];
             hip(gpu.gemv_mq4g256v2_rows_x4(parts, x, weight.k, rows))?;
         }
+        // Qwen4 35B-class Q8_0 trunk prefill on the i8 route (`Gpu::qwen4_q8_prefill_i8`): one
+        // activation quantization for the whole group, so the four GDN input projections
+        // (in_proj_qkv/z/a/b) over this shared input quantize once. `None` (route refused, or
+        // no Q8_0 member in the group) keeps the per-call path; a member whose `k`
+        // differs from the prepared one re-quantizes inside its own call. The hoist
+        // is gfx11 only: on gfx1201 the reuse path stays per-call until it is
+        // validated on that card.
+        let mut q8_i8_prepared: Option<PreparedA8> = None;
+        if input.dtype == DType::F32
+            && (gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151())
+            && q8_trunk_prefill_i8(gpu.qwen4_q8_prefill_i8, route, gpu.few_row_limit())
+        {
+            // The group is already marked done above, so the member to
+            // prepare from must come from the group itself, not from the
+            // not-done remainder of `projections`.
+            let first_q8 = group
+                .iter()
+                .copied()
+                .find(|&j| projections[j].0.dtype == DType::Q8_0);
+            if let Some(j) = first_q8 {
+                let w = projections[j].0;
+                q8_i8_prepared = q8_0_prefill_prepare(gpu, PrefillActTier::A8, x, w.m, w.k, rows)?;
+            }
+        }
         for &j in group
             .iter()
             .filter(|j| !mq6.contains(j) && !mq4.contains(j))
         {
             let (w, out) = projections[j];
-            project_rotated(gpu, w, x, out, rows)?;
+            project_rotated(gpu, w, x, out, rows, q8_i8_prepared.as_ref())?;
         }
     }
     Ok(())
@@ -948,7 +1004,7 @@ fn project_trunk_masked_inner(
             let elements = checked_mul(rows, qkv.k, "rotation scratch")?;
             let x = view(rotation, 0, elements);
             hip(gpu.rotate_x_mq(input, &x, qkv.k))?;
-            project_rotated(gpu, qkv, &x, y_qkv, rows)?;
+            project_rotated(gpu, qkv, &x, y_qkv, rows, None)?;
             return hip(gpu.gemv_mq4g256v2_multirow_r2_x3(
                 a.buf, y_a, a.m, b.buf, y_b, b.m, z.buf, y_z, z.m, &x, qkv.k,
             ));
@@ -1186,6 +1242,11 @@ fn rotate_input(
 
 /// Run one projection on an input already in the weight's basis.
 ///
+/// `prepared` is the layer prelude's one shared activation quantization
+/// ([`q8_0_prefill_prepare`]) when the caller hoisted it: the Q8_0 i8-MMQ arm consumes it
+/// (and re-quantizes internally for a member whose `k` or `rows` differ); `None` (decode,
+/// the non-i8 route) quantizes per call as before.
+///
 /// gfx942 BF16 weights never reach this on the MFMA route
 /// ([`project_weights_inner`] takes them first); the BF16 arms below are
 /// the non-gfx942 arms and, on gfx942, the `HIPFIRE_G942_TRUNK_GEMV=1` one-row
@@ -1196,6 +1257,7 @@ fn project_rotated(
     x: &GpuTensor,
     output: &GpuTensor,
     rows: usize,
+    prepared: Option<&PreparedA8>,
 ) -> Result<(), DispatchError> {
     let route = gpu.route_rows(rows);
     // These are post-load HIPFIRE_QWEN4_REQUANT experiments, not packed
@@ -1316,11 +1378,15 @@ fn project_rotated(
         // Q8_0 trunk, more rows than the few-row window: on a Qwen4 geometry that declared the
         // F16 prefill (`Gpu::qwen4_q8_prefill_wmma`, never the sealed Flash-Next geometry) the
         // chunked entry, which routes to the F16 WMMA GEMM on a WMMA arch with `K % 32 == 0`
-        // and otherwise to the scalar kernel below.
+        // and otherwise to the scalar kernel below. With the i8 route declared as well
+        // (`Gpu::qwen4_q8_prefill_i8`), an admitted call takes the W8A8 i8-MMQ GEMM with the
+        // layer prelude's one shared activation quantization instead; wherever the
+        // admission refuses (fewer than 64 rows, graph capture, recording, or a `K` the
+        // gfx11 kernel does not serve) the F16 route runs.
         (DType::Q8_0, true)
             if q8_trunk_prefill_wmma(gpu.qwen4_q8_prefill_wmma, route, gpu.few_row_limit()) =>
         {
-            gpu.gemm_q8_0_batched_chunked(weight.buf, x, output, weight.m, weight.k, rows)
+            project_q8_0_prefill(gpu, weight, x, output, rows, route, prepared)
         }
         // Every other Q8_0 prefill keeps the F32-preserving chunked entry (F32 activations and
         // dequant: gfx1151 few-row calls at K <= 1536 or K = 2560 run row kernels bitwise
@@ -1347,6 +1413,42 @@ fn project_rotated(
         )),
     };
     hip(result)
+}
+
+/// One Q8_0 trunk prefill projection wider than the few-row window on the declared F16
+/// route: the W8A8 i8-MMQ GEMM when the i8 route is declared (`Gpu::qwen4_q8_prefill_i8`) and
+/// the call is admitted ([`q8_0_prefill_runs`]), else the incumbent F16 chunked entry. The
+/// i8 GEMM consumes the layer prelude's `prepared` quantization when it still describes this
+/// call and quantizes `x` itself otherwise, so a member the prelude did not cover (a
+/// different `k`) still runs the i8 route rather than falling back.
+fn project_q8_0_prefill(
+    gpu: &mut Gpu,
+    weight: &WeightRef<'_>,
+    x: &GpuTensor,
+    output: &GpuTensor,
+    rows: usize,
+    route: usize,
+    prepared: Option<&PreparedA8>,
+) -> hip_bridge::HipResult<()> {
+    if q8_trunk_prefill_i8(gpu.qwen4_q8_prefill_i8, route, gpu.few_row_limit())
+        && q8_0_prefill_runs(gpu, PrefillActTier::A8, weight.m, weight.k, rows)
+    {
+        return q8_0_prefill_gemm_prepared(
+            gpu,
+            PrefillActTier::A8,
+            prepared,
+            weight.buf,
+            x,
+            output,
+            weight.m,
+            weight.k,
+            rows,
+            false,
+        )
+        .map(|_| ())
+        .map_err(|error| hip_bridge::HipError::new(0, &error.to_string()));
+    }
+    gpu.gemm_q8_0_batched_chunked(weight.buf, x, output, weight.m, weight.k, rows)
 }
 
 /// `HIPFIRE_G942_TRUNK_GEMV=1` (read once): on gfx942, one-row BF16 trunk
@@ -8921,6 +9023,116 @@ mod tests {
                         differing, 0,
                         "{differing} streams words differ: rows={rows} state_bf16={state_bf16} \
                          bf16_activation={bf16_activation}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Four Q8_0 projections sharing one input: at 64 rows the group takes
+    /// the i8 route with one activation quantization for all four (Q8_1
+    /// scratch generation delta 1) and outputs bitwise the per-member
+    /// prepared route; at 63 rows no quantization runs (the F16 fallback)
+    /// and outputs stay bitwise the per-member route.
+    #[test]
+    fn q8_trunk_group_prepares_once_at_64_rows_and_falls_back_at_63() {
+        let Ok(mut gpu) = Gpu::init() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if gpu.arch != "gfx1100" {
+            eprintln!("skip: needs gfx1100, got {}", gpu.arch);
+            return;
+        }
+        gpu.qwen4_q8_prefill_wmma = true;
+        gpu.qwen4_q8_prefill_i8 = true;
+        let (m, k) = (64usize, 512usize);
+        let make_weights = |seed: u32| -> Vec<u8> {
+            let mut state = seed;
+            let mut next = move || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            };
+            let mut bytes = Vec::with_capacity(m * (k / 32) * 34);
+            for _ in 0..m * (k / 32) {
+                bytes.extend_from_slice(&0x2000u16.to_le_bytes());
+                for _ in 0..32 {
+                    bytes.push(next());
+                }
+            }
+            bytes
+        };
+        let wave = |seed: u32, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let h = (i as u32)
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(seed * 131)
+                        % 8191;
+                    (h as f32 - 4095.0) / 4095.0 * 1.7
+                })
+                .collect()
+        };
+        let wbufs: Vec<GpuTensor> = (0..4)
+            .map(|idx| {
+                let bytes = make_weights(0x1234 + idx * 7919);
+                gpu.upload_raw(&bytes, &[bytes.len()]).expect("weights")
+            })
+            .collect();
+        let weights: Vec<WeightRef<'_>> = wbufs
+            .iter()
+            .map(|b| plain_weight(b, DType::Q8_0, m, k))
+            .collect();
+        for rows in [64usize, 63] {
+            let x = gpu
+                .upload_f32(&wave(7, rows * k), &[rows * k])
+                .expect("input");
+            let outs: Vec<GpuTensor> = (0..4)
+                .map(|_| gpu.zeros(&[rows * m], DType::F32).expect("out"))
+                .collect();
+            let refs: Vec<GpuTensor> = (0..4)
+                .map(|_| gpu.zeros(&[rows * m], DType::F32).expect("ref"))
+                .collect();
+            let projections: Vec<(&WeightRef<'_>, &GpuTensor)> =
+                weights.iter().zip(&outs).map(|(w, o)| (w, o)).collect();
+            let before = gpu
+                .q8_mmq_quantize_x(&x, rows, k)
+                .expect("probe quantize")
+                .generation();
+            project_weights_inner(&mut gpu, &x, rows, None, &projections, None, &[])
+                .expect("group project");
+            let after = gpu
+                .q8_mmq_quantize_x(&x, rows, k)
+                .expect("probe quantize")
+                .generation();
+            // The closing probe is itself one quantization.
+            let quantizers = after.wrapping_sub(before).wrapping_sub(1);
+            assert_eq!(
+                quantizers,
+                if rows == 64 { 1 } else { 0 },
+                "rows={rows}: activation quantizations for the four-member group"
+            );
+            for idx in 0..4 {
+                q8_0_prefill_gemm_prepared(
+                    &mut gpu,
+                    PrefillActTier::A8,
+                    None,
+                    &wbufs[idx],
+                    &x,
+                    &refs[idx],
+                    m,
+                    k,
+                    rows,
+                    false,
+                )
+                .expect("per-member reference");
+                let got = gpu.download_f32(&outs[idx]).expect("download out");
+                let want = gpu.download_f32(&refs[idx]).expect("download ref");
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "rows={rows} member={idx} element={i}"
                     );
                 }
             }

@@ -65,7 +65,8 @@ fn q8_0_mmq_4w_error_vs_f64_and_no_out_of_range_writes() {
     const PAD: usize = 8192;
     // (m, k, n): tileable, M tail (40, 200, 1088 = 17 x 64), N tail (1 .. 255), K = 512 / 1280 / 2560.
     for (i, &(m, k, n)) in [
-        (128usize, 640usize, 64usize),
+        (128usize, 512usize, 2usize),
+        (128, 640, 64),
         (5120, 2560, 512),
         (576, 2560, 100),
         (40, 2560, 70),

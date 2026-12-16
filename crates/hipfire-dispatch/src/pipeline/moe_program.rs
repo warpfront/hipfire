@@ -219,8 +219,10 @@ fn down_last_combine_allowed(
 /// Qwen4 35B (`hidden == 2048`) rides the `_bf16rt` twin, which reproduces the
 /// chain's BF16 storage boundaries and leaves `out` unrounded: that is exact only
 /// when the shared-expert add follows the routed fold (`shared_after_combine`,
-/// natural shared layout, not skipped). gfx1100/gfx1151 are admitted for the twin
-/// where the kernel launcher admits wave32.
+/// natural shared layout, not skipped). gfx1100/gfx1151/gfx1201 are admitted
+/// for the twin where the kernel launcher admits wave32, with the same
+/// default admission in AR decode and row-exact verify. The F32 arm is
+/// unchanged.
 #[allow(clippy::too_many_arguments)]
 fn ninepath_mq4g128v2_arch_recipe_ok(
     is_gfx1201: bool,

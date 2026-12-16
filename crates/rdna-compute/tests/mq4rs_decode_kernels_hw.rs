@@ -492,11 +492,19 @@ fn synth_mq4v2_rows(seed: u64) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "needs an exact gfx1201 GPU"]
+#[ignore = "needs exact gfx1201, or exact gfx1100 with HIPFIRE_QWEN4_MOE_K512_R2=1"]
 fn mq4g256v2_k512_two_row_matches_one_row_hw() {
     let mut gpu = Gpu::init().expect("GPU required");
-    if !gpu.arch_caps.is_gfx1201() {
-        eprintln!("SKIP — requires exact gfx1201.");
+    // The two-row twin is default on gfx1201 and opt-in on gfx1100
+    // (`HIPFIRE_QWEN4_MOE_K512_R2=1`, read by the launcher); run the oracle
+    // wherever the launcher admits it.
+    let gfx1100_optin = gpu.arch_caps.is_gfx1100()
+        && std::env::var("HIPFIRE_QWEN4_MOE_K512_R2").ok().as_deref() == Some("1");
+    if !gpu.arch_caps.is_gfx1201() && !gfx1100_optin {
+        eprintln!(
+            "SKIP — requires exact gfx1201, or exact gfx1100 with HIPFIRE_QWEN4_MOE_K512_R2=1 (got {}).",
+            gpu.arch
+        );
         return;
     }
     let mut total_mismatch = 0usize;

@@ -7343,4 +7343,87 @@ mod ep_tile_tests {
             gpu.free_tensor(owner_gpu).expect("free owner");
         }
     }
+
+    #[test]
+    #[ignore = "requires an rdna3 dGPU (gfx1100/1101/1102) and working HIP toolchain"]
+    fn moe_down_combine_vec4_matches_scalar_bitwise() {
+        let mut gpu = crate::gpu_test::init().expect("GPU required for the vec4 combine oracle");
+        if !gpu.arch_caps.is_rdna3_dgpu() {
+            eprintln!("skip: vec4 combine is rdna3-dGPU only");
+            return;
+        }
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Not FP32-exact dyadic values: a reassociation difference
+            // between the scalar and vec4 accumulation orders must show.
+            (state >> 40) as u32 as f32 / 1_000_003.0 - 0.5
+        };
+        // The 509-wide case runs first: with the vec4 flag on it must fall
+        // back to the scalar kernel (m % 4 != 0), so the vec4 module must
+        // not load for it. Every later width is a multiple of 4 and must
+        // load the vec4 module in its own case.
+        for (batch, m) in [
+            (1usize, 509usize),
+            (3, 512),
+            (2, 256),
+            (1, 508),
+            (1, 2048),
+            (2, 1024),
+        ] {
+            let k_top = 8usize;
+            let expert: Vec<f32> = (0..batch * k_top * m).map(|_| next()).collect();
+            let weights: Vec<f32> = (0..batch * k_top).map(|_| next().abs()).collect();
+            let residual: Vec<f32> = (0..batch * m).map(|_| next()).collect();
+            let expert_t = gpu
+                .upload_f32(&expert, &[batch * k_top * m])
+                .expect("upload");
+            let weights_t = gpu.upload_f32(&weights, &[batch * k_top]).expect("upload");
+            let run = |gpu: &mut Gpu, vec4: bool| {
+                std::sync::Arc::make_mut(&mut gpu.flags).moe_down_combine_vec4 = vec4;
+                // Evict the cached module and function so the contains_key
+                // asserts after this run prove this case loaded them, not
+                // an earlier one (ensure_kernel checks functions first).
+                let kernel = if vec4 {
+                    "moe_down_combine_k8_batched_vec4"
+                } else {
+                    "moe_down_combine_k8_batched"
+                };
+                gpu.modules.remove(kernel);
+                gpu.functions.remove(kernel);
+                let out_t = gpu.upload_f32(&residual, &[batch * m]).expect("residual");
+                gpu.moe_down_combine_k8_batched(&expert_t, &weights_t, &out_t, m, k_top, batch)
+                    .expect("combine");
+                gpu.hip.device_synchronize().expect("sync");
+                let got = gpu.download_f32(&out_t).expect("download");
+                gpu.free_tensor(out_t).expect("free out");
+                got
+            };
+            let scalar = run(&mut gpu, false);
+            assert!(
+                gpu.modules.contains_key("moe_down_combine_k8_batched"),
+                "scalar combine module must have loaded"
+            );
+            let vec4 = run(&mut gpu, true);
+            if m.is_multiple_of(4) {
+                assert!(
+                    gpu.modules.contains_key("moe_down_combine_k8_batched_vec4"),
+                    "vec4 combine module must have loaded for batch {batch} m {m}"
+                );
+            } else {
+                assert!(
+                    !gpu.modules.contains_key("moe_down_combine_k8_batched_vec4"),
+                    "m {m} must take the scalar fallback even with the vec4 flag on"
+                );
+            }
+            assert_eq!(scalar.len(), vec4.len());
+            for (i, (a, b)) in scalar.iter().zip(&vec4).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "batch {batch} m {m} element {i}");
+            }
+            gpu.free_tensor(expert_t).expect("free expert");
+            gpu.free_tensor(weights_t).expect("free weights");
+        }
+    }
 }

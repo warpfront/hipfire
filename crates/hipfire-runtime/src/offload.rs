@@ -762,6 +762,17 @@ impl PinnableHostRam {
     }
 }
 
+/// Pinnable room from a host snapshot without `/proc/meminfo`: the lesser
+/// of available physical RAM and commit availability when the snapshot
+/// reports one. A pinned allocation consumes both (resident pages and a
+/// commit charge), so the smaller figure is the limit; when commit
+/// availability is higher than physical RAM, physical RAM limits, and
+/// vice versa. [`PinnableHostRam::admit`] applies the reserve against
+/// this measure.
+fn snapshot_available(physical: u64, commit: Option<u64>) -> u64 {
+    commit.map_or(physical, |commit| physical.min(commit))
+}
+
 /// Live [`PinnableHostRam`] for a load: the one host-RAM measure every loader
 /// that pins host memory admits against. The pool counts when `hipHostMalloc`
 /// is GTT-backed ([`host_mapped_is_gtt`]) or when `gpu` is a GTT-backed
@@ -772,8 +783,12 @@ impl PinnableHostRam {
 pub fn pinnable_host_ram(gpu: Option<&rdna_compute::Gpu>) -> PinnableHostRam {
     let pool_counts = gpu.is_some_and(rdna_compute::Gpu::is_gtt_backed_apu) || host_mapped_is_gtt();
     let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        // No /proc/meminfo (notably Windows): fall back to the platform host
+        // snapshot instead of refusing every spill. No TTM page pool there.
+        let available = hipfire_config::host_memory()
+            .map(|m| snapshot_available(m.available_physical_bytes, m.commit_available_bytes));
         return PinnableHostRam {
-            mem_available: None,
+            mem_available: available,
             ttm_pool: 0,
         };
     };
@@ -1133,6 +1148,41 @@ mod tests {
         // Saturating, never wrapping.
         assert_eq!(ram(Some(u64::MAX), u64::MAX).bytes(), Some(u64::MAX));
         assert!(ram(Some(u64::MAX), 0).admit(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn snapshot_available_takes_the_lesser_of_physical_and_commit() {
+        assert_eq!(snapshot_available(100, Some(40)), 40);
+        assert_eq!(snapshot_available(40, Some(100)), 40);
+        assert_eq!(snapshot_available(40, None), 40);
+        let host = 60u64 << 30;
+        // Commit is the limit: the reserve leaves admission one byte short.
+        let commit_limited = ram(
+            Some(snapshot_available(
+                host + HOST_RAM_HEADROOM_BYTES + (10 << 30),
+                Some(host + HOST_RAM_HEADROOM_BYTES - 1),
+            )),
+            0,
+        );
+        assert!(commit_limited.admit(host).is_err());
+        // Physical RAM is the limit, even with commit room to spare.
+        let physical_limited = ram(
+            Some(snapshot_available(
+                host + HOST_RAM_HEADROOM_BYTES - 1,
+                Some(u64::MAX),
+            )),
+            0,
+        );
+        assert!(physical_limited.admit(host).is_err());
+        // Both measures at host + reserve admit.
+        let both_roomy = ram(
+            Some(snapshot_available(
+                host + HOST_RAM_HEADROOM_BYTES,
+                Some(host + HOST_RAM_HEADROOM_BYTES),
+            )),
+            0,
+        );
+        assert!(both_roomy.admit(host).is_ok());
     }
 
     #[test]
