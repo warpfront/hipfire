@@ -1137,12 +1137,14 @@ byte-identical to the same request run alone: the tile leaves a GDN recurrent
 state that differs from the singleton prefill's, so its text can diverge from
 the singleton's after some tokens (greedy included). EP2 lanes are unchanged.
 
-Qwen4-35B-A3B on gfx1151 lanes with the MoE stage per lane (`moe=lane`): the
-once-over-all-rows MoE is not byte-identical to the singleton's one-row MoE on
-that model (#1360), so only Flash-Next keeps the shared MoE. The 35B's
-native-MTP lanes are refused (the load logs `qwen4 lanes refused: ... — fallback
-to sequential`): their verify windows are not byte-identical to the AR
-singleton even with one lane.
+Qwen4-35B-A3B on gfx1151 lanes share the MoE stage once over all rows (`moe=once`)
+only on the 35B's own proof row: a single-device load whose experts are resident
+packed and whose router and shared expert bind BF16 / Q8G256. Any other 35B
+expert binding, or a PP / EP topology, runs the MoE per lane (`moe=lane`; #1360).
+The 35B's native-MTP lanes run on gfx1151: with the seed-matched few-row gate/up,
+a lane's verify window commits the AR singleton's ids. On the Q8 GDN state a
+lane whose prompt is 2048 tokens long still diverges from the singleton at
+prefill, independent of the share policy.
 
 - **Enable:** `serve.vmm_batch = true` (`HIPFIRE_SERVE_VMM_BATCH=1`) **and**
   `serve.continuous_batch_size >= 2` (`HIPFIRE_CONTINUOUS_BATCH_SIZE`); the

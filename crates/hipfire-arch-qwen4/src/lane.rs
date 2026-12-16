@@ -2573,17 +2573,6 @@ impl Qwen4LaneStore {
                     "lane store: MTP lanes need the GDN row capture this GPU lacks".to_string(),
                 );
             }
-            // #1360: a 35B lane window verifies its rows through the grouped few-row MoE,
-            // which is not byte-identical to the AR singleton's one-row decode (the lane
-            // oracle diverges from the AR singleton at 1, 2 and 4 MTP lanes on gfx1151 with
-            // `moe=lane`, every route), so the store refuses MTP lanes for the profile
-            // until a verify route that matches decode is proven.
-            if bundle.config.profile.is_moe_35b() {
-                return Err(format!(
-                    "lane store: {} native-MTP lanes are not byte-identical to the AR singleton (#1360)",
-                    bundle.config.profile.id()
-                ));
-            }
             // gfx942 captures the F32 recurrent state only and runs the single-card
             // topology (the capture recurrence and its rollback are the gfx942-pinned
             // F32 persistent body; PP/EP rings were never proven there).
