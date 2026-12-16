@@ -23,8 +23,9 @@ pub fn builtin_record(route: &str) -> &'static str {
 pub fn builtin_record_for(geom: &TrunkGeometry, route: &str) -> Option<&'static str> {
     match geom.id {
         GeometryId::FlashNext => Some(builtin_record(route)),
-        GeometryId::Qwen4_35bA3b => (route == "stock")
-            .then_some(include_str!("calibrations/halo-xdna2-35b-a3b-v1.json")),
+        GeometryId::Qwen4_35bA3b => {
+            (route == "stock").then_some(include_str!("calibrations/halo-xdna2-35b-a3b-v1.json"))
+        }
     }
 }
 
@@ -812,7 +813,8 @@ mod geometry_tests {
     use hipfire_runtime::coproc::{auto_admission, calibration_build_identity, calibration_key};
 
     /// Normalized trunk index of the real Qwen4-35B-A3B MQ4 (`qwen4-35b-a3b.mq4-xts`).
-    const Q35_TRUNK_INDEX: &str = "fb8599ef30f0614d002fe68e8dacc9085365743d309be2560c46defa1af56775";
+    const Q35_TRUNK_INDEX: &str =
+        "fb8599ef30f0614d002fe68e8dacc9085365743d309be2560c46defa1af56775";
 
     #[test]
     fn q35_stock_builtin_record_validates_and_admits_for_this_build() {

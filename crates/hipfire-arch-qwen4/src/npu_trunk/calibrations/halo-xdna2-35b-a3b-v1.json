@@ -70,7 +70,7 @@
   },
   "contention": {
     "alpha_overlap": 1.0461877032446565,
-    "model": "alpha_overlap=1.0462 (source max; E0-S j8279 whole-prefill slowdown with a continuous npu-gemm G80 BF16 K2048 stream 1.0385; forced-on vs off rocprofv3 common-kernel delta 1.0462); burst model, ms_per_gb not measured (absent)"
+    "model": "alpha_overlap=1.0462 (source max; E0-S whole-prefill slowdown with a continuous npu-gemm G80 BF16 K2048 stream 1.0385; forced-on vs off rocprofv3 common-kernel delta 1.0462); burst model, ms_per_gb not measured (absent)"
   },
   "margin": 0.0
 }

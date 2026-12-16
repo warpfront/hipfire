@@ -450,6 +450,51 @@ It prints old/new pack GPU-event timings and bandwidth for each row count, plus
 full-width consumer and integer GEMM timings; any mismatch exits 1. CPU layout/map tests:
 `cargo test --release -p hipfire-arch-qwen4 --lib npu_trunk::gpu::tests -j 12`.
 
+## Qwen4-35B-A3B route (K = 2048, 0.5.0)
+
+The same trunk engine serves Qwen4-35B-A3B on gfx1151 with K = 2048.
+
+- **Geometry.** 30 GDN layers and 10 QSA layers. The GDN in-projections are
+  qkv 8192 plus zab 4160 (z 4096, a 32, b 32), 12352 columns in 10 N1280
+  panels at pitch 12800. The QSA in-projections are q 8192 plus kvidx 1664
+  (k 512, v 512, idx 640), 9856 columns in 8 panels at pitch 10240. The
+  epilogue is BF16-direct. The out-projections stay on the GPU.
+- **Route.** Stock route only; there is no trunk overlay for this model.
+- **Consume.** Arena-native: GDN and QSA read the BF16 arena in place, and only
+  the QSA index-key tail is copied.
+- **Bank pairs.** 8192 rows plus up to 8192 rows.
+- **Modes.** `off|auto|on|emulate` under the same `fusions.npu_trunk` switch
+  and `HIPFIRE_QWEN4_NPU_TRUNK` env. The developer variable
+  `HIPFIRE_QWEN4_NPU_TRUNK_FAULT_CHAIN` exercises the fault chain: the first
+  fault latches the route off and reruns the pair GPU-only.
+- **Calibration.** The built-in record `calibrations/halo-xdna2-35b-a3b-v1.json`
+  is keyed by arch gfx1151, build, model trunk index, bf16 epilogue and stock
+  route. Like the Flash-Next record, it rebinds the PCI address, NPU firmware
+  and kernel. Produce one with
+  `hipfire calibrate-npu-trunk --geometry qwen4-35b-a3b --from measurements.json --out ...`.
+
+Measured on Strix Halo at pp16384 with 8192-row chunks:
+
+| Item | Value |
+|---|---|
+| GPU-only | 6735 ms |
+| Forced `on` | 5900 ms (12.4 % faster) |
+| Record prediction | 5914 ms |
+| NPU co-run | 3.10 ms per panel (13.8 TOPS) |
+| Pack | 0.34 ms per 8192 rows |
+| Boundary tax | 43 ms |
+
+Speed gate (`auto` vs `off`, same binary, 3 fresh processes per arm in ABBAAB order,
+median of process medians): pp16384 2775.5 vs 2428.0 tok/s (`auto` takes 0.875x
+the `off` time; the gate is 1/1.03). pp2048 2426.5 vs 2424.4 tok/s (that load sizes no
+8192-row prefill scratch, so the trunk stays off) and decode 68.0 vs 67.9 tok/s, both within 1 %.
+
+Quality. With the lab hook on all rows, WT2 24x2048 prompt KLD rises by
+0.00057 (mean+1SE 0.0011) and decode by 0.00019 (mean+1SE 0.00065).
+code24 prompt rises by 0.000038 and decode by 0.000831. Greedy output of
+`on` equals `emulate` at 16K and 57K (AR and native MTP, including
+session-cache hits); `off` is bit-identical to the GPU-only route.
+
 ## Generic co-processor stage (`hipfire_runtime::coproc`, 0.4.4)
 
 The route's topology-free parts are shared runtime code; the Qwen4 module keeps
