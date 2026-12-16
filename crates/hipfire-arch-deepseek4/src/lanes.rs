@@ -19,6 +19,16 @@ struct Lane {
     state: DeepseekV4State,
     tag: Option<u64>,
 }
+impl Lane {
+    fn swap_resident(&mut self, gpu: &mut Gpu, resident: &mut DeepseekV4State) {
+        std::mem::swap(resident, &mut self.state);
+        resident.ar_forward_warmed_up = false;
+        self.state.ar_forward_warmed_up = false;
+        // Both HIP graphs and retained replay embed the old resident's addresses.
+        gpu.invalidate_graph_state();
+        gpu.replay.rearm_after_layout_growth();
+    }
+}
 
 /// DeepSeek V4's independent autoregressive lane cache states.
 pub struct Deepseek4Lanes {
@@ -165,13 +175,10 @@ impl MeshLanes for Deepseek4Bundle {
         self.state.live_tokens.reserve(position);
         self.state.live_tokens.extend_from_slice(prompt);
         self.state.live_tokens.extend_from_slice(ran);
-        std::mem::swap(&mut self.state, &mut lane.state);
-        lane.state.ar_forward_warmed_up = false;
+        lane.swap_resident(gpu, &mut self.state);
         lane.tag = Some(tag);
         self.state.n_tokens = 0;
         self.state.live_tokens.clear();
-        self.state.ar_forward_warmed_up = false;
-        gpu.invalidate_graph_state();
         Ok(())
     }
 
@@ -207,13 +214,10 @@ impl MeshLanes for Deepseek4Bundle {
             )));
         }
 
-        std::mem::swap(&mut self.state, &mut lane.state);
-        self.state.ar_forward_warmed_up = false;
+        lane.swap_resident(gpu, &mut self.state);
         lane.state.n_tokens = 0;
         lane.state.live_tokens.clear();
-        lane.state.ar_forward_warmed_up = false;
         lane.tag = None;
-        gpu.invalidate_graph_state();
         Ok(())
     }
 
