@@ -3185,9 +3185,6 @@ impl DraftGraphState {
         if crate::config::get().draft_gemm_dump {
             return Ok(false);
         }
-        if gpu.active_stream.is_none() {
-            gpu.active_stream = Some(gpu.hip.stream_create()?);
-        }
         let binding = Self::binding(gpu, weights, cfg, scratch, b);
         if self.bound.get(&b) != Some(&binding) {
             self.drop_block(gpu, b);
@@ -3260,11 +3257,13 @@ impl DraftGraphState {
             return f(gpu);
         }
         if self.segments.contains_key(&key) {
+            gpu.ensure_phase_stream()?;
             return self.launch(gpu, key);
         }
         if self.warmed.insert(key) {
             return f(gpu);
         }
+        gpu.ensure_phase_stream()?;
         begin_draft_ffn_graph_capture(gpu)?;
         match f(gpu) {
             Ok(()) => match end_draft_ffn_graph_capture(gpu) {
@@ -3291,7 +3290,7 @@ impl DraftGraphState {
         let stream = gpu
             .active_stream
             .as_ref()
-            .expect("draft graph stream ensured by admit");
+            .expect("draft graph stream ensured by run_segment");
         let entry = self
             .segments
             .get(&key)
@@ -3404,11 +3403,8 @@ fn draft_ffn_layer_maybe_graph(
         return draft_ffn_layer(gpu, layer, scratch, b, h, eps, false);
     }
 
-    if gpu.active_stream.is_none() {
-        gpu.active_stream = Some(gpu.hip.stream_create()?);
-    }
-
     if scratch.draft_ffn_graphs[layer_idx].contains_key(&b) {
+        gpu.ensure_phase_stream()?;
         let stream = gpu.active_stream.as_ref().unwrap();
         let entry = scratch.draft_ffn_graphs[layer_idx]
             .get(&b)
@@ -3421,6 +3417,7 @@ fn draft_ffn_layer_maybe_graph(
         return draft_ffn_layer(gpu, layer, scratch, b, h, eps, false);
     }
 
+    gpu.ensure_phase_stream()?;
     begin_draft_ffn_graph_capture(gpu)?;
     let r = draft_ffn_layer(gpu, layer, scratch, b, h, eps, true);
     if r.is_ok() {

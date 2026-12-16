@@ -504,6 +504,7 @@ fn mock_runtime() -> HipRuntime {
     let lib: Library = libloading::os::unix::Library::this().into();
     HipRuntime {
         _lib: Arc::new(lib),
+        phase_stream: Default::default(),
         fn_init: mock_init,
         fn_runtime_get_version: mock_get_version,
         fn_get_device_count: mock_get_count,

@@ -1136,6 +1136,10 @@ pub(super) fn plan_reuse(
     prompt: &[u32],
     mut drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<usize, LaneTransferError> {
+    if let [gpu] = &mut gpus.devices[..] {
+        gpu.resume_eager()
+            .map_err(|e| LaneTransferError::Transferred(e.to_string()))?;
+    }
     let plan = |state: &dyn ArchModel, drafter: Option<&dyn Speculator>| match drafter {
         Some(drafter) => Plan::reuse(state, drafter, prompt),
         None => state.session_plan(prompt, SessionRoute::Ar),
@@ -2163,6 +2167,14 @@ impl Batch for Ctx<'_> {
     /// window lane's run holds no drafter, as a parked one's: its `done`
     /// names the load's drafter and counts the lane's windows.
     fn prefill_joint(&mut self, idxs: &[usize]) -> Result<Option<Vec<(RequestRun, Next)>>, String> {
+        if let [gpu] = &mut self.gpus.devices[..] {
+            gpu.resume_eager().map_err(|e| {
+                transfer_failure(
+                    &mut self.transfer_failure,
+                    LaneTransferError::Transferred(e.to_string()),
+                )
+            })?;
+        }
         let drafter = self
             .speculator
             .as_deref()

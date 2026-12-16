@@ -1706,14 +1706,8 @@ impl RaonRailgunOwner {
             gpu,
             pos + 1,
         )?;
-        // The decode stream the graph route creates on its first recorded step.
-        if gpu.active_stream.is_none() {
-            let stream = gpu
-                .hip
-                .stream_create()
-                .map_err(|e| format!("raon1_mini: railgun decode stream: {e:?}"))?;
-            gpu.active_stream = Some(stream);
-        }
+        gpu.ensure_phase_stream()
+            .map_err(|e| format!("raon1_mini: railgun decode stream: {e:?}"))?;
         let base = BaseKey {
             binding: decode_binding(&b.weights, &b.state, &b.scratch, &b.work),
             mapped_rows: b.state.capacity_rows(),

@@ -687,10 +687,84 @@ impl GraphState {
     }
 }
 
+impl crate::Gpu {
+    /// Acquire the stream only after the operation selects capture or replay.
+    pub fn ensure_phase_stream(&mut self) -> HipResult<()> {
+        self.bind_thread()?;
+        if self.active_stream.is_none() {
+            self.active_stream = Some(self.hip.phase_stream()?);
+        }
+        Ok(())
+    }
+
+    /// Speculative windows can finish outside the mesh ticket drain.
+    pub fn resume_eager(&mut self) -> HipResult<()> {
+        self.bind_thread()?;
+        if let Some(stream) = self
+            .active_stream
+            .as_ref()
+            .filter(|s| self.hip.is_phase_stream(s))
+        {
+            if self.graphs.capture_mode || self.hip.stream_is_capturing(stream)? {
+                return Err(HipError::new(0, "cannot switch streams during capture"));
+            }
+            self.hip.stream_synchronize(stream)?;
+            self.park_phase_stream_after_drain();
+        }
+        Ok(())
+    }
+
+    /// Only after a successful mesh drain.
+    pub fn park_phase_stream_after_drain(&mut self) {
+        // bind_thread: skip — host-only handle transfer.
+        self.hip
+            .park_phase_stream_after_drain(&mut self.active_stream);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dispatch::VmmResourceMove;
+
+    #[test]
+    #[ignore = "requires HIP"]
+    fn phase_stream_reuses_the_handle_and_leaves_persistent_streams_installed() {
+        let _guard = crate::gpu_test::lock();
+        let mut gpu = crate::Gpu::init().unwrap();
+        gpu.resume_eager().unwrap();
+        assert!(gpu.active_stream.is_none());
+        gpu.ensure_phase_stream().unwrap();
+        let handle = gpu.active_stream.as_ref().unwrap().as_raw();
+        gpu.resume_eager().unwrap();
+        assert!(gpu.active_stream.is_none());
+        gpu.ensure_phase_stream().unwrap();
+        assert_eq!(gpu.active_stream.as_ref().unwrap().as_raw(), handle);
+        gpu.resume_eager().unwrap();
+        gpu.ensure_capture_stream().unwrap();
+        let persistent = gpu.active_stream.as_ref().unwrap().as_raw();
+        gpu.ensure_phase_stream().unwrap();
+        gpu.resume_eager().unwrap();
+        assert_eq!(gpu.active_stream.as_ref().unwrap().as_raw(), persistent);
+        gpu.hip
+            .stream_destroy(gpu.active_stream.take().unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires HIP"]
+    fn phase_stream_claim_survives_eager_and_mesh_drains() {
+        let _guard = crate::gpu_test::lock();
+        let mut gpu = crate::Gpu::init().unwrap();
+        gpu.ensure_phase_stream().unwrap();
+        let handle = gpu.active_stream.as_ref().unwrap().as_raw();
+        gpu.ensure_capture_stream().unwrap();
+        gpu.resume_eager().unwrap();
+        gpu.park_phase_stream_after_drain();
+        let stream = gpu.active_stream.take().unwrap();
+        assert_eq!(stream.as_raw(), handle);
+        gpu.hip.stream_destroy(stream).unwrap();
+    }
 
     fn one_move() -> VmmResourceMove {
         VmmResourceMove {

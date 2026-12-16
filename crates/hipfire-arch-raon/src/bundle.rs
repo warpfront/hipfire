@@ -877,13 +877,8 @@ impl RaonBundle {
             self.graph.warmed = true;
             return Ok(());
         }
-        if gpu.active_stream.is_none() {
-            let stream = gpu
-                .hip
-                .stream_create()
-                .map_err(|e| format!("raon1_mini: decode graph stream: {e:?}"))?;
-            gpu.active_stream = Some(stream);
-        }
+        gpu.ensure_phase_stream()
+            .map_err(|e| format!("raon1_mini: decode graph stream: {e:?}"))?;
         // The token id rides the decode stream (one queue, no null-stream hop).
         if let Some(token) = token {
             stage_decode_token_on_stream(&self.config, &self.scratch, gpu, token)?;

@@ -204,7 +204,7 @@ impl DecodeGraph {
             });
         }
         ensure_decode_arena(gpu, bundle)?;
-        gpu.ensure_capture_stream()
+        gpu.ensure_phase_stream()
             .map_err(|e| format!("inkling2 graph: owned stream: {e:?}"))?;
         let plan = plan_decode_step(bundle, gpu, pos)?;
         let layout = layout_fingerprint(bundle, gpu, false)?;
@@ -862,7 +862,7 @@ impl DecodePm4 {
             ensure_decode_taps(gpu, bundle)?;
         }
         if self.stream_ordered {
-            gpu.ensure_capture_stream()
+            gpu.ensure_phase_stream()
                 .map_err(|e| format!("inkling2 pm4: owned stream: {e:?}"))?;
         }
         let plan = plan_decode_step_with(bundle, gpu, pos, tapped)?;

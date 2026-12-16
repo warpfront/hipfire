@@ -719,6 +719,11 @@ trait DrainBackend {
     fn quarantine(&mut self, reason: &str);
 }
 
+// Only cross-device transport requires a dedicated stream on every rank.
+fn launch_stream_ready(ranks: usize, has_stream: bool) -> bool {
+    ranks == 1 || has_stream
+}
+
 trait Backend: DrainBackend {
     fn ready(&self, owner: usize) -> bool;
     fn boundary(
@@ -927,7 +932,7 @@ fn prepare(plan: &SplitPlan, epoch: &ForwardEpoch, backend: &impl Backend) -> Re
     let mut occurrences = vec![0usize; metas.len()];
     let mut item_count = 0;
     for (owner, rank) in plan.ranks.iter().enumerate() {
-        if rank.device != owner || !backend.ready(owner) {
+        if rank.device != owner || !launch_stream_ready(ranks, backend.ready(owner)) {
             return Err("rank program device mismatch or missing non-null launch stream".into());
         }
         for item in &rank.items {
@@ -2333,10 +2338,8 @@ impl Gpus {
                     rank.arch, gpu.arch
                 ));
             }
-            if gpu.active_stream.is_none() {
-                return Err(format!(
-                    "device of rank {owner} has no launch stream (mesh work never runs on the null stream)"
-                ));
+            if !launch_stream_ready(self.devices.len(), gpu.active_stream.is_some()) {
+                return Err(format!("device of rank {owner} has no launch stream"));
             }
             if let Some(expected_pci) = &rank.pci_bus_id {
                 gpu.bind_thread().map_err(|e| e.to_string())?;
@@ -2803,7 +2806,7 @@ mod tests {
         missing: bool,
         oversize: bool,
         wrong_descriptor: bool,
-        no_stream: bool,
+        missing_stream: Option<usize>,
         fail_ops: Option<usize>,
         fail_drain: Option<usize>,
         fail_prepare: bool,
@@ -2830,7 +2833,7 @@ mod tests {
                 missing: false,
                 oversize: false,
                 wrong_descriptor: false,
-                no_stream: false,
+                missing_stream: None,
                 fail_ops: None,
                 fail_drain: None,
                 fail_prepare: false,
@@ -2886,8 +2889,8 @@ mod tests {
     }
 
     impl Backend for Toy {
-        fn ready(&self, _: usize) -> bool {
-            !self.no_stream
+        fn ready(&self, owner: usize) -> bool {
+            self.missing_stream != Some(owner)
         }
         fn boundary(
             &self,
@@ -3666,6 +3669,17 @@ mod tests {
             family: "tp-oracle".into(),
             numerical_policy: "f32".into(),
         };
+        // Rank zero alone cannot supply the streams for transport.
+        let stream = gpus.devices[1].active_stream.take().unwrap();
+        let refused = gpus.provision_mesh_edges(
+            &admitted(&mesh, &gpus),
+            &BandPlacement::uniform(&mesh, 1).unwrap(),
+            bytes,
+        );
+        gpus.devices[1].active_stream = Some(stream);
+        assert!(refused.is_err());
+        assert!(gpus.mesh_tp_epoch().is_none());
+
         // A TP×EP mesh is refused and leaves nothing provisioned.
         let composed = DeviceMesh::rect(&[(DimKind::Tp, ranks), (DimKind::Ep, 2)]).unwrap();
         let refused = gpus
@@ -3829,12 +3843,25 @@ mod tests {
     }
 
     #[test]
+    fn one_rank_can_issue_on_the_null_stream() {
+        let (_, plan, epoch) = toy_plan(1, 1);
+        let mut toy = Toy::new(1);
+        toy.missing_stream = Some(0);
+        let mut prepared = prepare(&plan, &epoch, &toy).unwrap();
+        issue(&mut prepared, &plan, &epoch, &mut toy).unwrap();
+        assert_eq!(
+            toy.calls,
+            [Call::Ops(0, vec![OpId(0), OpId(1)]), Call::Marks(0)]
+        );
+    }
+
+    #[test]
     fn wrong_descriptor_and_null_stream_refused_before_calls() {
         let (_, plan, epoch) = toy_plan(2, 1);
-        for no_stream in [false, true] {
+        for missing_stream in [None, Some(0), Some(1)] {
             let mut toy = Toy::new(2);
-            toy.no_stream = no_stream;
-            toy.wrong_descriptor = !no_stream;
+            toy.missing_stream = missing_stream;
+            toy.wrong_descriptor = missing_stream.is_none();
             assert!(prepare(&plan, &epoch, &toy).is_err());
             assert!(toy.calls.is_empty());
         }

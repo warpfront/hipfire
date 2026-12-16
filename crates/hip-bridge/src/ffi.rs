@@ -665,6 +665,7 @@ impl HipMemAccessDesc {
 /// Loaded HIP runtime — holds the dlopen'd library and resolved function pointers.
 pub struct HipRuntime {
     _lib: Arc<Library>,
+    phase_stream: PhaseStream,
 
     // Init
     fn_init: unsafe extern "C" fn(c_uint) -> u32,
@@ -836,14 +837,20 @@ pub struct HipRuntime {
 }
 
 // HipRuntime is Send+Sync — the underlying HIP runtime is thread-safe for API calls.
-// SAFETY: HipRuntime holds only function pointers and a Library; HIP's C API
-// is documented as safe to call from multiple threads. Sync allows
-// shared refs; individual buffer/stream races remain the caller's.
+// SAFETY: HIP permits calls from multiple threads. Stream is Send.
 unsafe impl Send for HipRuntime {}
-// SAFETY: HipRuntime holds only function pointers and a Library; HIP's C API
-// is documented as safe to call from multiple threads. Sync allows
-// shared refs; individual buffer/stream races remain the caller's.
+// SAFETY: Only exclusive access can move the phase stream. Shared references
+// never expose the parked handle. HIP permits concurrent API calls.
 unsafe impl Sync for HipRuntime {}
+
+/// One blocking stream per device runtime. The caller owns the live handle.
+#[derive(Default)]
+enum PhaseStream {
+    #[default]
+    Empty,
+    Active(usize),
+    Parked(Stream),
+}
 
 macro_rules! load_fn {
     ($lib:expr, $name:expr, $ty:ty) => {{
@@ -1752,6 +1759,7 @@ impl HipRuntime {
                 )
             },
             _lib: Arc::new(lib),
+            phase_stream: PhaseStream::Empty,
             launch_grid_yz_limit: AtomicU32::new(u32::MAX),
             own_device_bytes: AtomicUsize::new(0),
             own_vmm_handles: Default::default(),
@@ -3456,6 +3464,58 @@ impl HipRuntime {
     }
 
     // ── Streams ─────────────────────────────────────────────────
+
+    /// Acquire a dedicated stream on the bound device for a graph or staging fence.
+    /// A blocking stream also orders with later work on the legacy null stream.
+    pub fn phase_stream(&mut self) -> HipResult<Stream> {
+        let stream = match std::mem::take(&mut self.phase_stream) {
+            PhaseStream::Empty => {
+                self.stream_synchronize_default()?;
+                self.stream_create()?
+            }
+            PhaseStream::Parked(stream) => stream,
+            active @ PhaseStream::Active(_) => {
+                self.phase_stream = active;
+                return Err(HipError::new(0, "phase stream already active"));
+            }
+        };
+        self.phase_stream = PhaseStream::Active(stream.as_raw() as usize);
+        Ok(stream)
+    }
+
+    pub fn is_phase_stream(&self, stream: &Stream) -> bool {
+        matches!(self.phase_stream, PhaseStream::Active(id) if id == stream.as_raw() as usize)
+    }
+
+    /// A persistent route takes ownership of the live handle, not a parked sibling.
+    pub fn claim_phase_stream(&mut self, stream: &Stream) {
+        if self.is_phase_stream(stream) {
+            self.phase_stream = PhaseStream::Empty;
+        }
+    }
+
+    /// After a successful drain, keep the handle alive for the next replay.
+    /// A transfer plan or another rank owns its stream independently.
+    pub fn park_phase_stream_after_drain(&mut self, active: &mut Option<Stream>) {
+        if active.as_ref().is_some_and(|s| self.is_phase_stream(s)) {
+            self.phase_stream = PhaseStream::Parked(active.take().unwrap());
+        }
+    }
+
+    /// On owner teardown, only the phase handle belongs to this runtime.
+    pub fn release_phase_stream(&mut self, active: &mut Option<Stream>) -> HipResult<()> {
+        if let Some(stream) = active.as_ref().filter(|s| self.is_phase_stream(s)) {
+            if self.stream_is_capturing(stream)? {
+                return Err(HipError::new(0, "cannot release a stream during capture"));
+            }
+            self.stream_synchronize(stream)?;
+            self.park_phase_stream_after_drain(active);
+        }
+        if let PhaseStream::Parked(stream) = std::mem::take(&mut self.phase_stream) {
+            self.stream_destroy(stream)?;
+        }
+        Ok(())
+    }
 
     pub fn stream_create(&self) -> HipResult<Stream> {
         self.plan_deny("hipStreamCreate")?;
