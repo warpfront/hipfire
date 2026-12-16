@@ -681,47 +681,62 @@ impl GlimmerDflash {
             crate::forward::commit_device_verify_capture(&mut b.state, gpu, keep)?;
         }
         b.rewind_session_to(cur_pos + keep)?;
-        if full
-            && emit.len() < max_emit
-            && b.state.n_tokens < b.state.max_seq
-            && self.guard.enabled()
-            && !self.guard.is_retired()
-        {
+        let eligible = full && emit.len() < max_emit && b.state.n_tokens < b.state.max_seq;
+        let timed = eligible && self.guard.enabled() && !self.guard.is_retired();
+        if timed {
             gpu.hip
                 .device_synchronize()
                 .map_err(|e| format!("glimmer profit guard sync: {e:?}"))?;
-            self.unobserved = Some((t0.elapsed().as_nanos(), keep));
         }
-        // `accepted` is the whole window's, as the legacy tau counts it.
-        self.windows += 1;
-        self.accepted += accept;
+        self.windowed(accept, timed.then(|| (t0.elapsed().as_nanos(), keep)));
         let next_seed = *emit.last().expect("a window emits its bonus");
         Ok(SpecStep::new(emit, next_seed, drafts.len(), accept))
     }
 
-    /// The guard observes the last full window now that the request
-    /// continues. A probe runs that window's bonus (`seed`) once, greedy as
-    /// the legacy probe, and its step emits the target's next pick.
-    fn observe_last_window(
-        &mut self,
-        gpu: &mut Gpu,
-        b: &mut MuseGlimmerBundle,
-        seed: u32,
-    ) -> Result<Option<SpecStep>, String> {
-        let Some((spec_ns, keep)) = self.unobserved.take() else {
-            return Ok(None);
-        };
-        if self.guard.observe_full_window(spec_ns, keep) == GlimmerProfitProbeKind::None {
-            return Ok(None);
-        }
-        let t_probe = Instant::now();
-        let next = self.ar_forward(gpu, b, seed, true)?;
-        gpu.hip
-            .device_synchronize()
-            .map_err(|e| format!("glimmer profit probe sync: {e:?}"))?;
-        self.guard.observe_probe(t_probe.elapsed().as_nanos());
-        Ok(Some(SpecStep::new([next], next, 0, 0)))
+    /// A verified window kept `accept` drafts; `timed`: its synchronized
+    /// cost and kept rows, for the guard to observe at the next step.
+    /// `accepted` is the whole window's, as the legacy tau counts it.
+    fn windowed(&mut self, accept: usize, timed: Option<(u128, usize)>) {
+        self.windows += 1;
+        self.accepted += accept;
+        self.unobserved = timed;
     }
+
+    /// What the step on `position` runs: the guard observes the last full
+    /// window now that the request continues (the legacy loop breaks on a
+    /// stop before it observes), and may ask for its probe; a window that
+    /// would cross the cache, or a retired guard, decodes one AR step.
+    fn next_step(&mut self, position: usize, max_seq: usize) -> NextStep {
+        if let Some((spec_ns, keep)) = self.unobserved.take() {
+            if self.guard.observe_full_window(spec_ns, keep) != GlimmerProfitProbeKind::None {
+                return NextStep::Probe;
+            }
+        }
+        let past_cap = position + self.block > max_seq;
+        if past_cap || self.guard.is_retired() {
+            NextStep::Ar { greedy: past_cap }
+        } else {
+            NextStep::Window
+        }
+    }
+
+    /// The request ended: its last window is never observed.
+    fn end_request(&mut self) {
+        self.unobserved = None;
+    }
+}
+
+/// The work of one [`GlimmerDflash`] step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextStep {
+    /// The guard's probe: the last window's bonus once (greedy, as the legacy
+    /// probe); the step emits the target's next pick.
+    Probe,
+    /// One capture-aware AR step (greedy past the cache, else the request's mode).
+    Ar {
+        greedy: bool,
+    },
+    Window,
 }
 
 impl Speculator for GlimmerDflash {
@@ -797,17 +812,21 @@ impl Speculator for GlimmerDflash {
                 b.state.n_tokens
             ));
         }
-        // A window that would cross the cache decodes one greedy AR step, and
-        // a retired guard one AR step of the request's mode, as the legacy
-        // loop does (after the last window's probe).
-        let past_cap = position + self.block > b.state.max_seq;
-        let result = match self.observe_last_window(gpu, b, seed) {
-            Ok(Some(probe)) => Ok(probe),
-            Ok(None) if past_cap || self.guard.is_retired() => self
-                .ar_forward(gpu, b, seed, past_cap)
+        let result = match self.next_step(position, b.state.max_seq) {
+            NextStep::Probe => {
+                let t_probe = Instant::now();
+                self.ar_forward(gpu, b, seed, true).and_then(|next| {
+                    gpu.hip
+                        .device_synchronize()
+                        .map_err(|e| format!("glimmer profit probe sync: {e:?}"))?;
+                    self.guard.observe_probe(t_probe.elapsed().as_nanos());
+                    Ok(SpecStep::new([next], next, 0, 0))
+                })
+            }
+            NextStep::Ar { greedy } => self
+                .ar_forward(gpu, b, seed, greedy)
                 .map(|next| SpecStep::new([next], next, 0, 0)),
-            Ok(None) => self.window(gpu, b, position, seed, max_emit),
-            Err(e) => Err(e),
+            NextStep::Window => self.window(gpu, b, position, seed, max_emit),
         };
         if result.is_err() {
             crate::forward::abort_device_capture_stage(&mut b.state);
@@ -825,8 +844,7 @@ impl Speculator for GlimmerDflash {
         start_pos: usize,
         _abort: &dyn Fn() -> bool,
     ) -> Result<bool, String> {
-        // The request ended: its last window is never observed.
-        self.unobserved = None;
+        self.end_request();
         let b = bundle(target)?;
         if b.state.n_tokens != start_pos {
             return Err(format!(
@@ -854,7 +872,7 @@ impl Speculator for GlimmerDflash {
         _window_seed: u32,
         consumed: &[u32],
     ) -> Result<bool, String> {
-        self.unobserved = None;
+        self.end_request();
         bundle(target)?.rewind_session_to(window_start + consumed.len())?;
         Ok(true)
     }
@@ -926,4 +944,55 @@ fn first_xorshift(seed: u64) -> u64 {
     x ^= x << 25;
     x ^= x >> 27;
     x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The legacy sequence of a guarded request (HIPF-1373 S1/S2): the
+    /// guard observes a window only at the next step, a probe and a retired
+    /// AR step are not windows, and a terminal window is never observed.
+    #[test]
+    fn probes_and_retired_steps_are_not_windows() {
+        let mut d = GlimmerDflash::new(16, 4096, true);
+        d.configure_request(SpecRequestConfig::default());
+        let (spec_ns, keep, probe_ns) = (10_000, 2, 1_000); // ratio 5: unprofitable
+        let mut steps = Vec::new();
+        for pos in (0..40).map(|i| 100 + i * 4) {
+            let step = d.next_step(pos, 4096);
+            steps.push(step);
+            match step {
+                NextStep::Window => d.windowed(1, Some((spec_ns, keep))),
+                NextStep::Probe => d.guard.observe_probe(probe_ns),
+                NextStep::Ar { greedy } => assert!(!greedy),
+            }
+        }
+        let count = |s: NextStep| steps.iter().filter(|&&x| x == s).count();
+        // Warmup after window 1, measured probes after windows 5 and 9; two
+        // bad evaluations retire the guard, then every step is AR.
+        assert_eq!((count(NextStep::Window), count(NextStep::Probe)), (9, 3));
+        assert!(d.guard.is_retired());
+        assert_eq!(d.guard.retire_cycle(), 9);
+        let fields = d.done_fields().unwrap();
+        assert_eq!(fields["cycles"], 9);
+        assert_eq!(fields["tau"], 2.0);
+        assert_eq!(fields["dflash_guard_evaluations"], 2);
+
+        // A request whose fifth measured window is its last: never observed.
+        let mut d = GlimmerDflash::new(16, 4096, true);
+        d.configure_request(SpecRequestConfig::default());
+        for _ in 0..5 {
+            while d.next_step(100, 4096) == NextStep::Probe {
+                d.guard.observe_probe(probe_ns);
+            }
+            d.windowed(1, Some((spec_ns, keep)));
+        }
+        d.end_request();
+        assert_eq!(d.next_step(100, 4096), NextStep::Window);
+        assert_eq!(d.guard.evaluations, 0);
+        // Past the cache a step decodes one greedy AR step, not a window.
+        assert_eq!(d.next_step(4090, 4096), NextStep::Ar { greedy: true });
+        assert_eq!(d.done_fields().unwrap()["cycles"], 5);
+    }
 }
