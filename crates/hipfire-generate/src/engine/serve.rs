@@ -2796,6 +2796,38 @@ mod tests {
         );
     }
 
+    /// HIPF-1377 B1: a Glimmer request that stays on the lanes gets its whole
+    /// budget, fit or not (legacy admits it); one that may reach the last
+    /// rows goes to the singleton instead of a `context_length` or a cut.
+    #[test]
+    fn glimmer_lanes_keep_only_requests_they_serve_whole() {
+        let cap = 4096;
+        for prompt in [1, 53, 77, 2000, 4094] {
+            for max_tokens in 1..=cap {
+                if crate::batch::glimmer_near_cap(prompt, max_tokens, cap) {
+                    continue;
+                }
+                for fit in [false, true] {
+                    assert_eq!(
+                        admit_lane_budget(
+                            GenerationRoute::GlimmerAr,
+                            fit,
+                            prompt,
+                            max_tokens,
+                            cap,
+                            cap
+                        ),
+                        Ok(max_tokens),
+                        "prompt {prompt} max_tokens {max_tokens} fit {fit}"
+                    );
+                }
+            }
+            // The legacy boundary itself never stays on the lanes.
+            assert!(crate::batch::glimmer_near_cap(prompt, cap - prompt, cap));
+        }
+        assert!(crate::batch::glimmer_near_cap(77, usize::MAX, cap));
+    }
+
     /// HIPF-1034 S1: every rule of [`spec_joins`] alone refuses a joint
     /// window lane; the drafter-home rule guards the resident `HeadLag` rows.
     #[test]

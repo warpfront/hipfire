@@ -32,7 +32,10 @@
   shared rows runs one forward over all of them. `serve.batch_exact = off`
   (default) shares greedy, seeded and sampled rows; `greedy` and `seeded` keep
   exact-class rows, and a lone row, on the singleton decode over the lane's
-  KV. A DFlash load stages no engine lanes.
+  KV. A DFlash load stages no engine lanes. A request whose prompt and
+  `max_tokens` come within the fit margin of `max_seq` goes to the singleton
+  (and from there to the legacy loop at the last row), so a lane never
+  refuses or shortens a request that the legacy loop admits.
 - **engine_loop_ab: Glimmer DFlash judgment** (HIPF-1363). The harness
   does not compare `dflash_profit_ratio`, because it is a wall-time ratio.
   The new route key `legacy_spec_eos` (intended diff 8) accepts the terminal

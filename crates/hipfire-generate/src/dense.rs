@@ -4479,7 +4479,7 @@ pub fn generate_muse_glimmer(
     };
     // The engine reserves a trailer row that the legacy loop does not need: a
     // request that may reach the last context row keeps the legacy loop.
-    let last_row = prompt_ids.len() + max_tokens >= m.max_seq;
+    let last_row = prompt_ids.len().saturating_add(max_tokens) >= m.max_seq;
     if last_row && crate::engine::runs_on_engine(engine_route) {
         crate::engine::fell_back(
             id,
@@ -4554,7 +4554,12 @@ pub fn generate_muse_glimmer(
 
     // Capacity guard. No eviction on arch_id=14 — reset the KV cursors when
     // the requested run would overflow the physical cache.
-    let overflow = { bundle.state.n_tokens + prompt_ids.len() + max_tokens > bundle.state.max_seq };
+    let overflow = bundle
+        .state
+        .n_tokens
+        .saturating_add(prompt_ids.len())
+        .saturating_add(max_tokens)
+        > bundle.state.max_seq;
     if overflow {
         let (n, cap) = (bundle.state.n_tokens, bundle.state.max_seq);
         eprintln!("[daemon] arch_id=14 context full ({n}/{cap}) — resetting GlimmerState");
