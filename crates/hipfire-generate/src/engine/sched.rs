@@ -32,10 +32,10 @@
 //!   epoch that runs their first tokens; requests that arrive while the
 //!   resident state is free join the burst ([`Scheduler::takes_arrivals`]).
 //!   The requests that moved this tick stream their first lane token
-//!   together right before that epoch. Later AR tokens stream before the
-//!   epoch that runs them too. A prompt epoch that takes the tick past its
-//!   row budget ([`Batch::row_budget`]) streams the tokens held so far
-//!   first: a held token never waits for more prompt rows than one tick
+//!   together right before that epoch. Established AR lanes can stream before
+//!   resident prefill when every lane fits in the next epoch. A prompt epoch
+//!   that takes the tick past its row budget ([`Batch::row_budget`]) streams
+//!   held tokens first: they never wait for more prompt rows than one tick
 //!   runs. While lanes decode, a resident prompt epoch runs at most that
 //!   budget (where the family's prompt bytes do not follow the cut), so a
 //!   long prompt stalls them for one budget of rows per tick, not a chunk.
@@ -177,11 +177,16 @@ struct Req {
     /// Moved into its lane this tick; its next row's token is not streamed
     /// yet ([`Scheduler::stream_fresh`]).
     fresh: bool,
-    /// The next lane row's token was already streamed, with this
-    /// classification: the lane epoch only runs it.
-    ahead: Option<(Verdict, Vec<u32>)>,
+    /// The next AR row's wire result, if it already streamed.
+    ahead: Option<Result<ArEmit, String>>,
     /// Its lane runs speculative windows.
     window: bool,
+}
+
+struct ArEmit {
+    verdict: Verdict,
+    close: Vec<u32>,
+    forward: bool,
 }
 
 #[derive(Default)]
@@ -295,7 +300,9 @@ impl Scheduler {
         self.queue.retain(|&queued| queued != idx);
         // A token streamed ahead of its lane row counts too.
         let generated = req.run.as_ref().map_or(0, RequestRun::generated)
-            + usize::from(req.ahead.is_some_and(|(v, _)| v != Verdict::Eos));
+            + usize::from(req.ahead.is_some_and(|result| {
+                result.is_ok_and(|emit| emit.forward && emit.verdict != Verdict::Eos)
+            }));
         Ended {
             idx,
             place: req.place,
@@ -483,9 +490,11 @@ impl Scheduler {
         // While lanes decode, a prompt epoch runs at most the tick's row
         // budget, so a long prompt never stalls them past it (an AR prompt:
         // a speculative one's drafter owns its chunking).
-        let cap = match self.lanes().next() {
-            Some(_) => b.row_budget().max(1),
-            None => usize::MAX,
+        let has_lanes = self.lanes().next().is_some();
+        let cap = if has_lanes {
+            b.row_budget().max(1)
+        } else {
+            usize::MAX
         };
         let prompt = match self.run_mut(idx).next_work() {
             Work::Prefill { rows } => Some(rows.len().min(cap)),
@@ -495,6 +504,11 @@ impl Scheduler {
         // ones hold theirs for the burst ([`Emit::holds_first`]).
         let later = self.prompt_rows > 0;
         if let Some(rows) = prompt {
+            // A snapshot drain must not hold ready tokens. Do not send ahead
+            // if a new lane could displace a committed row from this epoch.
+            if has_lanes && b.lane_capacity() <= b.lane_rows().max(1) {
+                self.stream_ready_ar(b);
+            }
             // First tokens held for this tick's burst go out before a prompt
             // epoch that takes the tick past its row budget.
             self.prompt_rows += rows;
@@ -616,8 +630,38 @@ impl Scheduler {
         }
     }
 
-    /// Stream once, even if the burst sent this row before its turn.
-    /// Only a terminal token absent from history can skip its forward.
+    fn stream_ready_ar(&mut self, b: &mut impl Batch) {
+        for (idx, req) in self.reqs.iter_mut().enumerate() {
+            let Some(req) = req else {
+                continue;
+            };
+            if req.place != Place::Lane
+                || req.fresh
+                || req.window
+                || req.ahead.is_some()
+                || b.aborted(idx)
+            {
+                continue;
+            }
+            let run = req.run.as_ref().expect("a lane request has its run");
+            if let Work::Decode { token: Some(token) } = run.next_work() {
+                // Keep the lane reserved until its epoch handles the result.
+                req.ahead = Some(Self::emit_ar(b, idx, token));
+            }
+        }
+    }
+
+    fn emit_ar(b: &mut impl Batch, idx: usize, token: u32) -> Result<ArEmit, String> {
+        let before = b.history(idx).len();
+        let (verdict, close) = b.emit(idx, token)?;
+        Ok(ArEmit {
+            verdict,
+            close,
+            forward: verdict == Verdict::Continue || b.history(idx).len() != before,
+        })
+    }
+
+    /// Stream once, even if a prompt epoch or the burst sent the token.
     fn stream_ar(
         &mut self,
         b: &mut impl Batch,
@@ -626,16 +670,19 @@ impl Scheduler {
         ended: &mut Vec<Ended>,
     ) -> bool {
         let req = self.reqs[idx].as_mut().expect("a lane request is live");
-        if req.ahead.is_some() {
-            return true;
-        }
-        let before = b.history(idx).len();
-        match b.emit(idx, token) {
-            Ok((verdict, close))
-                if verdict != Verdict::Continue && b.history(idx).len() == before =>
-            {
+        match req
+            .ahead
+            .take()
+            .unwrap_or_else(|| Self::emit_ar(b, idx, token))
+        {
+            Ok(emitted) if !emitted.forward => {
                 let run = self.run_mut(idx);
-                run.apply_decode(Next::Top1(token), verdict, &close, b.history(idx));
+                run.apply_decode(
+                    Next::Top1(token),
+                    emitted.verdict,
+                    &emitted.close,
+                    b.history(idx),
+                );
                 let Work::Done(finish) = run.next_work() else {
                     unreachable!("a terminal verdict finishes the request");
                 };
@@ -643,7 +690,7 @@ impl Scheduler {
                 false
             }
             Ok(emitted) => {
-                req.ahead = Some(emitted);
+                req.ahead = Some(Ok(emitted));
                 true
             }
             Err(error) => {
@@ -709,10 +756,11 @@ impl Scheduler {
             }
         };
         for (&(idx, ..), pick) in rows.iter().zip(picks) {
-            let (verdict, close) = self.reqs[idx]
+            let ArEmit { verdict, close, .. } = self.reqs[idx]
                 .as_mut()
                 .and_then(|req| req.ahead.take())
-                .expect("each AR row streamed before its forward");
+                .expect("each AR row streamed before its forward")
+                .expect("each scheduled AR row has a successful emit");
             let run = self.run_mut(idx);
             run.apply_decode(pick, verdict, &close, b.history(idx));
             if let Work::Done(finish) = run.next_work() {
@@ -1981,8 +2029,34 @@ mod tests {
         s.tick(&mut b);
         assert_eq!(
             b.calls,
-            vec![Call::Prefill(2), Call::Emit(0), Call::Lanes(vec![0])]
+            vec![Call::Emit(0), Call::Prefill(2), Call::Lanes(vec![0])]
         );
+    }
+
+    #[test]
+    fn an_early_omitted_eos_does_not_make_its_lane_available_to_the_prompt_burst() {
+        let mut b = fake(&[vec![1], vec![2; CHUNK + 1], vec![3]], 2, 2);
+        b.eos = u32::MAX;
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        assert!(s.tick(&mut b).is_empty());
+        b.uncommitted_eos = Some(pick(&b.state[&0]));
+
+        s.admit(2);
+        b.calls.clear();
+        let ended = s.tick(&mut b);
+        assert_eq!(b.calls.first(), Some(&Call::Emit(0)));
+        assert!(!b.calls.contains(&Call::Prefill(2)));
+        assert!(b.calls.contains(&Call::Lanes(vec![1])));
+        assert_eq!(ended[0].idx, 0);
+        assert_eq!(ended[0].exit, Exit::Finished(super::super::Finish::Stop));
+        assert_eq!(ended[0].generated, 1);
+        assert_eq!(b.state[&0], b.history[&0]);
+
+        b.calls.clear();
+        s.tick(&mut b);
+        assert!(b.calls.contains(&Call::Prefill(2)));
     }
 
     #[test]
