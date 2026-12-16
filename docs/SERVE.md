@@ -1139,7 +1139,10 @@ the singleton's after some tokens (greedy included). EP2 lanes are unchanged.
 
 Qwen4-35B-A3B on gfx1151 lanes with the MoE stage per lane (`moe=lane`): the
 once-over-all-rows MoE is not byte-identical to the singleton's one-row MoE on
-that model (#1360), so only Flash-Next keeps the shared MoE.
+that model (#1360), so only Flash-Next keeps the shared MoE. The 35B's
+native-MTP lanes are refused (the load logs `qwen4 lanes refused: ... — fallback
+to sequential`): their verify windows are not byte-identical to the AR
+singleton even with one lane.
 
 - **Enable:** `serve.vmm_batch = true` (`HIPFIRE_SERVE_VMM_BATCH=1`) **and**
   `serve.continuous_batch_size >= 2` (`HIPFIRE_CONTINUOUS_BATCH_SIZE`); the

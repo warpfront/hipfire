@@ -459,9 +459,10 @@ const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151"];
 ///
 /// - Flash-Next profiles run every lane route (AR, native MTP, external verify,
 ///   single-card, PP and EP) on every arch.
-/// - Qwen4-35B-A3B runs single-card AR, native MTP and external-verify
-///   (DFlash2) lanes on gfx1151 only: other archs and PP / EP topologies are
-///   refused with a stated reason until evidenced.
+/// - Qwen4-35B-A3B runs single-card AR and external-verify (DFlash2) lanes
+///   on gfx1151 only, with the MoE per lane ([`LaneProofProfile`]); other
+///   archs and PP / EP topologies are refused with a stated reason until
+///   evidenced. Its native-MTP lanes are refused by the lane store (#1360).
 /// - Synthetic profiles never run lanes.
 pub(crate) fn admit_lane_profile(
     profile: &Qwen4Profile,
