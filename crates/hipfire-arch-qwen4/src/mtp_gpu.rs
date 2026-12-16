@@ -2691,7 +2691,7 @@ pub struct Qwen4MtpGpu {
     /// `Q8G256` decode copies of the head's BF16 GEMV weights, [`HEAD_DECODE_Q8_SLOTS`] of them
     /// in the slot order of [`head_decode_q8_sources`] (attn HC down / up, mlp HC down / up, shared
     /// gate / up / down, router, selector, final HC down / up, `fc_embedding`, `fc_hidden`), read
-    /// by the one-row head step only; empty when none are built (any arch but gfx1201, an EP head,
+    /// by the one-row head step only; empty when none are built (any arch but gfx1201 and gfx1151, an EP head,
     /// a batched head round, a source that is not the shipped BF16 shape). The verify and the AR
     /// trunk never bind them.
     pub(crate) decode_q8: Vec<GpuTensor>,
@@ -3459,7 +3459,7 @@ impl Qwen4MtpGpu {
                 return Err(error);
             }
         };
-        // The `Q8G256` decode copies of the head's BF16 GEMVs (gfx1201 only, one-row steps only:
+        // The `Q8G256` decode copies of the head's BF16 GEMVs (gfx1201 and gfx1151, one-row steps only:
         // an expert-parallel head and a batched head round keep the BF16 sources their row
         // stages are bitwise-tied to).
         let decode_q8 = if rows.is_none()

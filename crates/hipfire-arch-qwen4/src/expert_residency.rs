@@ -1905,7 +1905,7 @@ pub fn head_decode_q8_copy_bytes_at(weights: &[WeightEntry]) -> Result<u64, Stri
 /// returns (the forward's own rule, over a whole single-scope model, which is what a census
 /// describes) for the Qwen4-35B-A3B profile, plus the native MTP head's own copies
 /// ([`head_decode_q8_copy_bytes_at`], where [`crate::gpu_forward::qwen4_head_decode_copies`]
-/// builds them: exact gfx1201, never a trunk-shard rank); 0 otherwise. Flash-Next's gfx1151
+/// builds them: exact gfx1201 and gfx1151, never a trunk-shard rank); 0 otherwise. Flash-Next's gfx1151
 /// copies are the existing recipe and stay as they were: not charged here.
 pub fn decode_q8_charge_at(
     profile: &crate::config::Qwen4Profile,
@@ -7740,9 +7740,10 @@ mod tests {
         // gfx1201 and gfx1151 add the router [256, 2048] and the selector [1, 2048] per layer.
         let g1201 = full + layers as u64 * (q8(256, 2048) + q8(1, 2048));
         assert_eq!(g1201, 512_578_560);
-        // The MTP head's copies (exact gfx1201 only): the two FC projections [2048, 2048], the
-        // three HC mixers' down [256, 8192] and up [8192, 256], the shared expert's gate / up
-        // [512, 2048] and down [2048, 512], the router [256, 2048] and the selector [1, 2048].
+        // The MTP head's copies (exact gfx1201 and gfx1151): the two FC projections
+        // [2048, 2048], the three HC mixers' down [256, 8192] and up [8192, 256], the shared
+        // expert's gate / up [512, 2048] and down [2048, 512], the router [256, 2048] and the
+        // selector [1, 2048].
         let head = 2 * q8(2048, 2048)
             + 3 * (q8(256, 8192) + q8(8192, 256))
             + 3 * q8(512, 2048)
@@ -7755,7 +7756,7 @@ mod tests {
             decode_q8_charge_at(profile, &caps(arch), &manifest.weights, layers, None).unwrap()
         };
         for (arch, kind, expected) in [
-            ("gfx1151", DecodeCopyKind::Q8g, g1201),
+            ("gfx1151", DecodeCopyKind::Q8g, g1201 + head),
             ("gfx1201", DecodeCopyKind::Q8g, g1201 + head),
         ] {
             assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), expected, "{arch}");
@@ -7797,7 +7798,9 @@ mod tests {
                 );
             }
         }
-        // A manifest missing one source (or one that is not BF16) builds, hence charges, none.
+        // A manifest missing one source (or one that is not BF16) builds, hence charges, none of
+        // the trunk's copies (the head's own copies, a different layer's sources, are still
+        // charged).
         let mut dtype_drift = manifest.weights.clone();
         dtype_drift
             .iter_mut()
@@ -7814,10 +7817,9 @@ mod tests {
                 layers,
                 None
             ),
-            Ok(0)
+            Ok(head)
         );
-        // The gfx1201 census reads the shared expert too: the same drift builds, hence charges,
-        // no trunk copy (the head's own copies, a different layer's sources, are still charged).
+        // The gfx1201 census reads the shared expert too: the same drift charges the same.
         assert_eq!(
             decode_q8_charge_at(
                 &Qwen4Profile::Moe35bA3b,
@@ -7852,12 +7854,13 @@ mod tests {
         assert!(include_str!("../../rdna-compute/src/gemv_q8g.rs").contains("q8g256_bytes(m, k)"));
     }
 
-    /// The native MTP head's decode copies are built on exact gfx1201 for the Qwen4-35B-A3B only,
-    /// every source named by `HEAD_DECODE_Q8_NAMES` is a BF16 matrix of the checkpoint geometry the
-    /// `Q8G256` kernels serve at its slot (`q8g_decode_slot_admits`), and the head's census bytes
-    /// are those matrices' (written from the geometry, never from the function under test).
+    /// The native MTP head's decode copies are built on exact gfx1201 and gfx1151 for the
+    /// Qwen4-35B-A3B only, every source named by `HEAD_DECODE_Q8_NAMES` is a BF16 matrix of the
+    /// checkpoint geometry the `Q8G256` kernels serve at its slot (`q8g_decode_slot_admits`), and
+    /// the head's census bytes are those matrices' (written from the geometry, never from the
+    /// function under test).
     #[test]
-    fn head_decode_copies_are_gfx1201_35b_only_and_cover_the_head_gemvs() {
+    fn head_decode_copies_are_gfx1201_gfx1151_35b_only_and_cover_the_head_gemvs() {
         use crate::config::Qwen4Profile;
         use crate::gpu_forward::{
             q8g_decode_slot_admits, qwen4_head_decode_copies, HEAD_DECODE_Q8_SLOTS,
@@ -7873,7 +7876,7 @@ mod tests {
             |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
         for (arch, expected) in [
             ("gfx1201", true),
-            ("gfx1151", false),
+            ("gfx1151", true),
             ("gfx1100", false),
             ("gfx1200", false),
             ("gfx942", false),

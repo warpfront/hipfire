@@ -1637,7 +1637,8 @@ pub(crate) fn decode_q8_layer_sources(
 pub(crate) const HEAD_DECODE_Q8_SLOTS: usize = DECODE_Q8_PER_LAYER + 4;
 
 /// Whether the native MTP head of `profile` on `caps` builds [`HEAD_DECODE_Q8_SLOTS`] `Q8G256`
-/// decode copies of its BF16 GEMV weights: the Qwen4-35B-A3B on exact gfx1201 only (the head step
+/// decode copies of its BF16 GEMV weights: the Qwen4-35B-A3B on exact gfx1201 and gfx1151, the
+/// architectures whose trunk builds `Q8G256` copies too ([`qwen4_decode_q8_copies`]; the head step
 /// reads them once per draft; the verify and AR trunk never bind them). The load additionally
 /// refuses them for an expert-parallel head and a batched head round (`MtpRowsScratch`), whose row
 /// stages stay bitwise the one-row step by reading the BF16 sources.
@@ -1645,7 +1646,7 @@ pub(crate) fn qwen4_head_decode_copies(
     profile: &Qwen4Profile,
     caps: &rdna_compute::arch_caps::ArchCaps,
 ) -> bool {
-    caps.is_gfx1201() && profile.is_moe_35b()
+    (caps.is_gfx1201() || caps.is_gfx1151()) && profile.is_moe_35b()
 }
 
 /// The BF16 sources of the head's decode copies in slot order ([`HEAD_DECODE_Q8_SLOTS`]); `None`
