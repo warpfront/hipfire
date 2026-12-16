@@ -2403,6 +2403,12 @@ pub const SITES: &[Site] = &[
         decisions: &["dspark-capture-safe-verify-body"],
     },
     Site {
+        file: "hipfire-arch-deepseek4/src/lanes.rs",
+        function: "stage_engine_lanes",
+        occurrences: 1,
+        decisions: &["eager-only-refusals"],
+    },
+    Site {
         file: "hipfire-arch-deepseek4/src/rows_program.rs",
         function: "<item>",
         occurrences: 1,
