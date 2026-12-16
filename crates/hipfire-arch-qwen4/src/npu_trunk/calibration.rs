@@ -18,13 +18,13 @@ pub fn builtin_record(route: &str) -> &'static str {
     }
 }
 
-/// The compiled-in measured Halo record of `route` for `geom`; `None` when the geometry has none. Qwen4-35B-A3B has no
-/// built-in record until its measured calibration (`calibrations/halo-xdna2-35b-a3b-v1.json`) is added here: a trunk
-/// with nothing to bind never arms under `auto`.
+/// The compiled-in measured Halo record of `route` for `geom`; `None` when the geometry has none. Qwen4-35B-A3B has only
+/// the stock route (no trunk overlay artifact): any other route has nothing to bind and never arms under `auto`.
 pub fn builtin_record_for(geom: &TrunkGeometry, route: &str) -> Option<&'static str> {
     match geom.id {
         GeometryId::FlashNext => Some(builtin_record(route)),
-        GeometryId::Qwen4_35bA3b => None,
+        GeometryId::Qwen4_35bA3b => (route == "stock")
+            .then_some(include_str!("calibrations/halo-xdna2-35b-a3b-v1.json")),
     }
 }
 
@@ -807,21 +807,47 @@ mod trunk_index_tests {
 
 #[cfg(test)]
 mod geometry_tests {
-    use super::super::shapes::QWEN4_35B_GEOM;
+    use super::super::shapes::{QWEN4_35B, QWEN4_35B_GEOM};
     use super::*;
+    use hipfire_runtime::coproc::{auto_admission, calibration_build_identity, calibration_key};
+
+    /// Normalized trunk index of the real Qwen4-35B-A3B MQ4 (`qwen4-35b-a3b.mq4-xts`).
+    const Q35_TRUNK_INDEX: &str = "fb8599ef30f0614d002fe68e8dacc9085365743d309be2560c46defa1af56775";
 
     #[test]
-    fn q35_has_no_builtin_record_so_a_missing_file_is_an_error() {
-        for route in ["stock", "overlay:gfx1151-zab-v1"] {
-            assert_eq!(builtin_record_for(&QWEN4_35B_GEOM, route), None);
-            let err =
-                load_calibration_for(&QWEN4_35B_GEOM, "/nonexistent/npu-trunk-35b.json", route)
-                    .unwrap_err();
-            assert!(
-                err.contains("Qwen4-35B-A3B") && err.contains("no built-in record"),
-                "{err}"
-            );
-        }
+    fn q35_stock_builtin_record_validates_and_admits_for_this_build() {
+        let json = builtin_record_for(&QWEN4_35B_GEOM, "stock").unwrap();
+        let cal: Calibration = serde_json::from_str(json).unwrap();
+        cal.validate(&QWEN4_35B).unwrap();
+        assert_eq!(cal.key.build, calibration_build_identity());
+        assert_eq!(cal.key.trunk_route, "stock");
+        assert_eq!(cal.key.model_trunk_index_sha256, Q35_TRUNK_INDEX);
+        let key = calibration_key(
+            "gfx1151",
+            "0000:c0:00.0",
+            "1.1.2.65",
+            "7.3.0-rc7-perfopt+",
+            Q35_TRUNK_INDEX,
+            "stock",
+        );
+        cal.key_matches(&key).unwrap();
+        assert!(!auto_admission(&QWEN4_35B, &cal, &key).unwrap().is_empty());
+        let (_, source) =
+            load_calibration_for(&QWEN4_35B_GEOM, "/nonexistent/npu-trunk-35b.json", "stock")
+                .unwrap();
+        assert_eq!(source, "builtin");
+    }
+
+    #[test]
+    fn q35_overlay_route_has_no_builtin_record_so_a_missing_file_is_an_error() {
+        let route = "overlay:gfx1151-zab-v1";
+        assert_eq!(builtin_record_for(&QWEN4_35B_GEOM, route), None);
+        let err = load_calibration_for(&QWEN4_35B_GEOM, "/nonexistent/npu-trunk-35b.json", route)
+            .unwrap_err();
+        assert!(
+            err.contains("Qwen4-35B-A3B") && err.contains("no built-in record"),
+            "{err}"
+        );
     }
 
     #[test]
