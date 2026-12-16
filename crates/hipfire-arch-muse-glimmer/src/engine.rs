@@ -85,10 +85,16 @@ impl MuseGlimmerBundle {
     }
 
     /// A cancelled turn: the state rewinds to the conversation the turn
-    /// continued, which stays live. The turn wrote no row below it.
+    /// continued, which stays live. The turn wrote no row below it. A turn
+    /// cancelled before it began on the state (a speculative one before its
+    /// prefill) left the live conversation in place.
     pub(crate) fn keep_turn_start(&mut self) -> bool {
+        if self.turn_start.is_empty() {
+            let n = self.live_tokens.len();
+            return n > 0 && self.rewind_session_to(n).is_ok();
+        }
         let n = self.turn_start.len();
-        if n == 0 || self.rewind_session_to(n).is_err() {
+        if self.rewind_session_to(n).is_err() {
             return false;
         }
         self.live_tokens = std::mem::take(&mut self.turn_start);
