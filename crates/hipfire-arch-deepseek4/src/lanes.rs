@@ -31,7 +31,7 @@ impl Lane {
         self.state.ar_forward_warmed_up = false;
         gpu.invalidate_graph_state();
         let epoch = scratch_growth_epoch();
-        let incoming = self.tape.take().filter(|(saved, _)| *saved == epoch);
+        let incoming = self.tape.take();
         let status = gpu.replay.state();
         if status == ReplayState::Fallback {
             return; // A poisoned controller must stay installed.
@@ -46,6 +46,8 @@ impl Lane {
             gpu.replay.rearm_after_layout_growth();
             return;
         }
+        let incoming = incoming
+            .filter(|(saved, tape)| *saved == epoch || tape.survived_scratch_growth(gpu, *saved));
         if status == ReplayState::Ready {
             // AR waits for PM4 completion before returning logits. Only idle tapes park.
             let next = incoming.map_or_else(

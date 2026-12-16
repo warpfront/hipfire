@@ -760,7 +760,11 @@ fn allocation_census<'a>(
 }
 
 /// Why a prepared tape is not proven clear of the growths since `epoch`.
-fn tape_hazard(gpu: &Gpu, allocations: &[(u64, u64)], epoch: u64) -> Option<String> {
+pub(crate) fn tape_hazard<'a>(
+    gpu: &Gpu,
+    allocations: impl IntoIterator<Item = &'a (u64, u64)> + Clone,
+    epoch: u64,
+) -> Option<String> {
     growth_hazard(
         allocations,
         crate::scratch::freed_scratch_since(epoch).as_deref(),
@@ -776,30 +780,34 @@ fn tape_hazard(gpu: &Gpu, allocations: &[(u64, u64)], epoch: u64) -> Option<Stri
 /// The keep/rearm decision: `freed` is the logged frees since prepare
 /// (`None`: the log no longer reaches back), `live(base)` the allocation the
 /// base resolves to now.
-fn growth_hazard(
-    allocations: &[(u64, u64)],
+fn growth_hazard<'a>(
+    allocations: impl IntoIterator<Item = &'a (u64, u64)> + Clone,
     freed: Option<&[(u64, u64)]>,
     live: impl Fn(u64) -> Option<(u64, u64)>,
 ) -> Option<String> {
     let Some(freed) = freed else {
         return Some("the freed-scratch log no longer reaches the prepare epoch".to_owned());
     };
-    if let Some(hit) = overlapping(allocations, freed) {
+    if let Some(hit) = overlapping(allocations.clone(), freed) {
         return Some(format!("the tape names freed scratch {hit:#x?}"));
     }
     // A growth outside the scratch helpers frees without logging: every
     // allocation must still resolve to the base and size it had at prepare.
-    allocations.iter().find_map(|&(base, size)| {
+    allocations.into_iter().find_map(|&(base, size)| {
         (live(base) != Some((base, size)))
             .then(|| format!("allocation {base:#x}+{size:#x} changed"))
     })
 }
 
 /// The first freed range that overlaps a tape allocation.
-fn overlapping(allocations: &[(u64, u64)], freed: &[(u64, u64)]) -> Option<(u64, u64)> {
+fn overlapping<'a>(
+    allocations: impl IntoIterator<Item = &'a (u64, u64)> + Clone,
+    freed: &[(u64, u64)],
+) -> Option<(u64, u64)> {
     freed.iter().copied().find(|&(fb, fs)| {
         allocations
-            .iter()
+            .clone()
+            .into_iter()
             .any(|&(ab, asz)| fb < ab.saturating_add(asz) && ab < fb.saturating_add(fs))
     })
 }

@@ -8947,6 +8947,15 @@ impl ReplayController {
         (typed, self.recorded.len().saturating_sub(typed))
     }
 
+    /// A parked tape missed active scratch invalidation. Only a complete typed
+    /// census can rule out both freed-and-reused addresses and moved allocations.
+    pub fn survived_scratch_growth(&self, gpu: &crate::Gpu, epoch: u64) -> bool {
+        !self.binding_refresh_pending
+            && !self.tape_resources.is_empty()
+            && matches!(self.binding_layout_summary(), (1.., 0))
+            && crate::retained_keys::tape_hazard(gpu, self.tape_resources.keys(), epoch).is_none()
+    }
+
     /// Revision the prepared kernarg segments are encoded at.
     pub fn binding_revision(&self) -> BindingRevision {
         self.binding_revision
