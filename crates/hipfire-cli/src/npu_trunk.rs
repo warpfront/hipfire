@@ -2,7 +2,7 @@
 //! Offline calibration assembly. This command never runs a benchmark or opens a device.
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use hipfire_arch_qwen4::npu_trunk::FLASH_NEXT;
+use hipfire_arch_qwen4::npu_trunk::{TrunkGeometry, FLASH_NEXT_GEOM, QWEN4_35B_GEOM};
 use hipfire_runtime::coproc::{
     CalKey, Calibration, ContentionCalibration, FamilyCalibration, GlueCalibration, GpuCalibration,
     NpuCalibration, QsaOrder, CALIBRATION_SCHEMA_VERSION,
@@ -16,6 +16,24 @@ pub(crate) struct CalibrateArgs {
     from: PathBuf,
     #[arg(long, value_name = "CAL.JSON")]
     out: PathBuf,
+    /// Trunk geometry the record is validated and stored against.
+    #[arg(long, value_enum, default_value = "flash-next")]
+    geometry: GeometryArg,
+}
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum GeometryArg {
+    #[value(name = "flash-next")]
+    FlashNext,
+    #[value(name = "qwen4-35b-a3b")]
+    Qwen435bA3b,
+}
+impl GeometryArg {
+    fn geom(self) -> &'static TrunkGeometry {
+        match self {
+            Self::FlashNext => &FLASH_NEXT_GEOM,
+            Self::Qwen435bA3b => &QWEN4_35B_GEOM,
+        }
+    }
 }
 /// All measured costs are mandatory; only build defaults to the release contract.
 #[derive(Deserialize)]
@@ -33,7 +51,11 @@ struct Measurements {
     qsa_order: Option<QsaOrder>,
 }
 impl Measurements {
+    #[cfg(test)]
     fn assemble(self, uname_release: &str) -> Result<Calibration> {
+        self.assemble_for(&FLASH_NEXT_GEOM, uname_release)
+    }
+    fn assemble_for(self, geom: &TrunkGeometry, uname_release: &str) -> Result<Calibration> {
         if self.schema_version != CALIBRATION_SCHEMA_VERSION {
             bail!("unsupported measurements schema_version");
         }
@@ -57,7 +79,7 @@ impl Measurements {
             margin: self.margin,
             qsa_order: self.qsa_order,
         };
-        cal.validate(&FLASH_NEXT).map_err(anyhow::Error::msg)?;
+        cal.validate(geom.stage).map_err(anyhow::Error::msg)?;
         Ok(cal)
     }
 }
@@ -75,8 +97,9 @@ pub(crate) fn calibrate_command(args: CalibrateArgs) -> Result<()> {
     let release = std::str::from_utf8(&output.stdout)
         .context("uname output is not UTF-8")?
         .trim();
-    let cal = input.assemble(release)?;
-    cal.store(&args.out, &FLASH_NEXT)
+    let geom = args.geometry.geom();
+    let cal = input.assemble_for(geom, release)?;
+    cal.store(&args.out, geom.stage)
         .map_err(anyhow::Error::msg)?;
     println!(
         "npu-trunk: calibration={} schema_version={}",
@@ -155,5 +178,51 @@ mod tests {
                 assert!(serde_json::from_value::<Measurements>(incomplete).is_err());
             }
         }
+    }
+    #[test]
+    fn npu_trunk_cli_geometry_flag() {
+        use clap::Parser;
+        for g in ["flash-next", "qwen4-35b-a3b"] {
+            assert!(crate::Cli::try_parse_from([
+                "hipfire",
+                "calibrate-npu-trunk",
+                "--from",
+                "in.json",
+                "--out",
+                "out.json",
+                "--geometry",
+                g
+            ])
+            .is_ok());
+        }
+        assert!(crate::Cli::try_parse_from([
+            "hipfire",
+            "calibrate-npu-trunk",
+            "--from",
+            "in.json",
+            "--out",
+            "out.json",
+            "--geometry",
+            "bogus"
+        ])
+        .is_err());
+    }
+    #[test]
+    fn npu_trunk_35b_record_validates_under_35b_geometry() {
+        // Both geometries share group and layer names, so the record structure is the same; the model trunk index
+        // digest in `key` is what binds a record to one model at load.
+        let source = include_str!(
+            "../../hipfire-arch-qwen4/tests/fixtures/npu_trunk/g80bf16-stock-v2.json"
+        );
+        let mut v: serde_json::Value = serde_json::from_str(source).unwrap();
+        v["families"] = serde_json::json!({
+            "qkv": {"layer": "gdn", "cols": 8192, "out_dtype": "bf16"},
+            "zab": {"layer": "gdn", "cols": 4128, "out_dtype": "f32"},
+            "q": {"layer": "qsa", "cols": 8192, "out_dtype": "f32"},
+            "kvidx": {"layer": "qsa", "cols": 1664, "out_dtype": "f32"}
+        });
+        let input: Measurements = serde_json::from_value(v.clone()).unwrap();
+        let release = input.key.kernel.uname_release.clone();
+        assert!(input.assemble_for(&QWEN4_35B_GEOM, &release).is_ok());
     }
 }
