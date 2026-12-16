@@ -7212,42 +7212,61 @@ fn compute_batched_head_logits(
     gpu: &mut Gpu,
     batch_size: usize,
 ) -> Result<(), String> {
+    ensure_head_batch(cfg, state, gpu, batch_size)?;
+    crate::rows_program::run_head_rows(cfg, weights, state, gpu, pbs, batch_size, true)
+}
+
+pub(crate) fn ensure_head_batch(
+    cfg: &DeepseekV4Config,
+    state: &mut DeepseekV4State,
+    gpu: &mut Gpu,
+    batch_size: usize,
+) -> Result<(), String> {
     let hidden = cfg.hidden_size;
     let vocab = cfg.vocab_size;
-    if state
-        .head_norm_batch
-        .as_ref()
-        .map(|t| t.numel() != batch_size * hidden)
-        .unwrap_or(true)
-    {
-        state.head_norm_batch = Some(
-            gpu.alloc_tensor(&[batch_size, hidden], DType::F32)
-                .map_err(|e| format!("alloc head_norm_batch: {e:?}"))?,
-        );
+    for (slot, shape, dtype, name) in [
+        (
+            &mut state.head_norm_batch,
+            &[batch_size, hidden][..],
+            DType::F32,
+            "head_norm_batch",
+        ),
+        (
+            &mut state.head_x_f16,
+            &[batch_size * hidden][..],
+            DType::F16,
+            "head_x_f16",
+        ),
+        (
+            &mut state.head_logits_batch,
+            &[batch_size, vocab][..],
+            DType::F32,
+            "head_logits_batch",
+        ),
+    ] {
+        if slot.as_ref().is_none_or(|t| t.shape != shape) {
+            replace_head_tensor(gpu, slot, shape, dtype, name)?;
+        }
     }
-    if state
-        .head_x_f16
-        .as_ref()
-        .map(|t| t.numel() != batch_size * hidden)
-        .unwrap_or(true)
-    {
-        state.head_x_f16 = Some(
-            gpu.alloc_tensor(&[batch_size * hidden], DType::F16)
-                .map_err(|e| format!("alloc head_x_f16: {e:?}"))?,
-        );
+    Ok(())
+}
+
+fn replace_head_tensor(
+    gpu: &mut Gpu,
+    slot: &mut Option<GpuTensor>,
+    shape: &[usize],
+    dtype: DType,
+    name: &str,
+) -> Result<(), String> {
+    if let Some(old) = slot.take() {
+        gpu.free_tensor(old)
+            .map_err(|e| format!("free {name}: {e:?}"))?;
     }
-    if state
-        .head_logits_batch
-        .as_ref()
-        .map(|t| t.numel() != batch_size * vocab)
-        .unwrap_or(true)
-    {
-        state.head_logits_batch = Some(
-            gpu.alloc_tensor(&[batch_size, vocab], DType::F32)
-                .map_err(|e| format!("alloc head_logits_batch: {e:?}"))?,
-        );
-    }
-    crate::rows_program::run_head_rows(cfg, weights, state, gpu, pbs, batch_size, true)
+    *slot = Some(
+        gpu.alloc_tensor(shape, dtype)
+            .map_err(|e| format!("alloc {name}: {e:?}"))?,
+    );
+    Ok(())
 }
 
 /// Calibration-only head prologue for batched prefill. Normal serving needs
@@ -7273,10 +7292,13 @@ fn capture_head_norm_batched(
         .map(|tensor| tensor.numel() < batch_size * hidden)
         .unwrap_or(true)
     {
-        state.head_norm_batch = Some(
-            gpu.alloc_tensor(&[batch_size, hidden], DType::F32)
-                .map_err(|error| format!("alloc calibration head_norm_batch: {error:?}"))?,
-        );
+        replace_head_tensor(
+            gpu,
+            &mut state.head_norm_batch,
+            &[batch_size, hidden],
+            DType::F32,
+            "calibration head_norm_batch",
+        )?;
     }
     crate::rows_program::run_head_rows(cfg, weights, state, gpu, pbs, batch_size, false)?;
     let active = state
@@ -7799,6 +7821,83 @@ fn forward_prefill_batch_chunk_impl(
         rows_program::run_rows(&program, cfg, gpu, window, observed)?;
     }
     Ok(())
+}
+
+#[path = "lane_inputs.rs"]
+mod lane_inputs;
+
+/// One single-device AR epoch with F32 compressor caches, in request order.
+/// Use only with batch exactness off: projections and MoE can differ from singleton decode.
+/// Each state owns its caches and next position. On success each advances once.
+/// After a dispatch error discard the affected caches; this is not a verify tape.
+pub fn forward_lane_rows(
+    cfg: &DeepseekV4Config,
+    weights: &DeepseekV4Weights,
+    states: &mut [&mut DeepseekV4State],
+    gpu: &mut Gpu,
+    pbs: &mut PrefillBatchScratch,
+    tokens: &[u32],
+) -> Result<Vec<Vec<f32>>, String> {
+    let rows = tokens.len();
+    if rows == 0 || rows != states.len() || rows > pbs.max_batch {
+        return Err(format!(
+            "invalid DeepSeek V4 lane width {rows} for {} states and {} scratch rows",
+            states.len(),
+            pbs.max_batch
+        ));
+    }
+    if !gpu.arch_caps.is_gfx1151()
+        || gpu.graphs.capture_mode
+        || states.iter().any(|s| {
+            !matches!(
+                s.compressor_cache_placement,
+                CompressorCachePlacement::Replicated
+            ) || s.dspark_capture_active
+        })
+    {
+        return Err("DeepSeek V4 lanes require single-device gfx1151 AR without capture".into());
+    }
+    for (state, &token) in states.iter().zip(tokens) {
+        if state.compressor_cache_dtype != DType::F32 {
+            return Err("DeepSeek V4 lanes require F32 compressor caches".into());
+        }
+        if token as usize >= cfg.vocab_size || state.n_tokens >= i32::MAX as u64 {
+            return Err(format!(
+                "invalid DeepSeek V4 token {token} at {}",
+                state.n_tokens
+            ));
+        }
+    }
+    for state in states.iter_mut() {
+        ensure_request_capacity(cfg, state, gpu, pbs, state.n_tokens as usize + 1)?;
+        for layer in 0..cfg.num_hidden_layers {
+            rows_program::ensure_rows_layer(cfg, weights, state, gpu, layer)?;
+        }
+    }
+    lane_inputs::upload(cfg, gpu, pbs, tokens, states)?;
+    let lanes: Vec<_> = states
+        .iter()
+        .enumerate()
+        .map(|(b, state)| rows_program::Lane::new(cfg, pbs, state, b))
+        .collect();
+    let mut window = RowsWindow::new(pbs, 0, rows, tokens, true);
+    window.lanes = &lanes;
+    let embed = rows_program::embed_rows_program(cfg, weights, window)?;
+    rows_program::run_rows(&embed, cfg, gpu, window, Observed::Embed)?;
+    drop(embed);
+    let slots = RowSlots::new(cfg, pbs, rows);
+    for layer in 0..cfg.num_hidden_layers {
+        let program = rows_program::rows_layer_program(
+            cfg, weights, states[0], gpu, layer, window, &slots, None,
+        )?;
+        let observed = Observed::Layer(layer, weights.resolve_layer(layer));
+        rows_program::run_rows(&program, cfg, gpu, window, observed)?;
+    }
+    let logits = final_norm_and_head_all_batched(cfg, weights, states[0], pbs, gpu, rows)?;
+    for state in states {
+        state.n_tokens += 1;
+    }
+    Ok(logits)
 }
 
 /// Assemble the captured per-target-layer hidden states for batch position

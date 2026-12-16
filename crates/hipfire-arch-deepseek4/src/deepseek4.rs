@@ -2358,6 +2358,9 @@ impl DeepseekV4State {
         free_opt(gpu, &mut self.wo_a_out_rot);
         free_opt(gpu, &mut self.head_hc_pre);
         free_opt(gpu, &mut self.head_hc_out);
+        free_opt(gpu, &mut self.head_norm_batch);
+        free_opt(gpu, &mut self.head_x_f16);
+        free_opt(gpu, &mut self.head_logits_batch);
         // DSpark draft-module state.
         for ring in self.dspark_swa_k.drain(..) {
             if let Some(t) = ring {

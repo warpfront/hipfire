@@ -128,6 +128,8 @@ pub enum SparseIndexRoute<'a> {
     },
     Batched {
         cache: CompressedCache<'a>,
+        /// Independent (indexer, main) cache pairs. Empty for consecutive rows.
+        lanes: Vec<(CompressedCache<'a>, CompressedCache<'a>)>,
         wmma: bool,
         x_f16: &'a GpuTensor,
         /// Per-row compressed counts: the device array of the capture route, or
@@ -159,6 +161,27 @@ impl SparseIndexOp<'_> {
             if self.heads == 0 || self.head_dim == 0 || self.top_k_max == 0 || *max_compressed == 0
             {
                 return Err(DispatchError::Hip("sparse index has empty geometry".into()));
+            }
+        }
+        if let SparseIndexRoute::Batched {
+            lanes,
+            n_per_row,
+            capacity,
+            direct,
+            capture_safe,
+            ..
+        } = &self.route
+        {
+            if !lanes.is_empty()
+                && (lanes.len() != self.rows
+                    || n_per_row.len() != self.rows
+                    || n_per_row.iter().any(|&n| n < 0 || n as usize > *capacity)
+                    || *direct
+                    || !capture_safe)
+            {
+                return Err(DispatchError::Hip(
+                    "invalid independent indexer rows".into(),
+                ));
             }
         }
         Ok(())
@@ -338,6 +361,8 @@ fn execute_batched_indexer(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), 
         direct,
         capture_safe,
         main_cache,
+        ref lanes,
+        ref n_per_row,
         tiled_gather,
         staged,
         gather_head_dim,
@@ -356,10 +381,59 @@ fn execute_batched_indexer(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), 
     if direct {
         return Ok(());
     }
+    if !lanes.is_empty() {
+        let k = op.top_k_max;
+        let width = gather_head_dim * k;
+        for (row, &(_, main)) in lanes.iter().enumerate() {
+            let n = n_per_row[row] as usize;
+            if n != 0 {
+                gather_indexed(
+                    gpu,
+                    main,
+                    &op.topk_indices.sub_offset(row * k, k),
+                    &staged.sub_offset(row * width, width),
+                    k,
+                    gather_head_dim,
+                    n,
+                    1,
+                    tiled_gather,
+                    l,
+                )?;
+            }
+        }
+        return Ok(());
+    }
     let n_gather = if capture_safe { capacity } else { n_max };
+    gather_indexed(
+        gpu,
+        main_cache,
+        op.topk_indices,
+        staged,
+        op.top_k_max,
+        gather_head_dim,
+        n_gather,
+        rows,
+        tiled_gather,
+        l,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_indexed(
+    gpu: &mut Gpu,
+    main_cache: CompressedCache<'_>,
+    indices: &GpuTensor,
+    staged: &GpuTensor,
+    top_k: usize,
+    gather_head_dim: usize,
+    n_gather: usize,
+    rows: usize,
+    tiled_gather: bool,
+    l: usize,
+) -> Result<(), DispatchError> {
     let (hd, k, b, n) = (
         gather_head_dim as i32,
-        op.top_k_max as i32,
+        top_k as i32,
         rows as i32,
         n_gather as i32,
     );
@@ -371,7 +445,7 @@ fn execute_batched_indexer(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), 
         } => gpu
             .deepseek4_topk_kv_gather_batched_tiled_sharded_gfx1201(
                 shards,
-                op.topk_indices,
+                indices,
                 staged,
                 k,
                 hd,
@@ -391,16 +465,7 @@ fn execute_batched_indexer(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), 
             }),
         CompressedCache::F16(cache) => gpu
             .deepseek4_topk_kv_gather_batched_tiled_f16(
-                cache,
-                op.topk_indices,
-                staged,
-                k,
-                hd,
-                n,
-                k,
-                0,
-                1.0,
-                b,
+                cache, indices, staged, k, hd, n, k, 0, 1.0, b,
             )
             .map_err(|e| {
                 hip_err(
@@ -411,16 +476,7 @@ fn execute_batched_indexer(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), 
         // The LDS-transpose gather (coalesced stores).
         CompressedCache::F32(cache) if tiled_gather => gpu
             .deepseek4_topk_kv_gather_batched_tiled_gfx1201(
-                cache,
-                op.topk_indices,
-                staged,
-                k,
-                hd,
-                n,
-                k,
-                0,
-                1.0,
-                b,
+                cache, indices, staged, k, hd, n, k, 0, 1.0, b,
             )
             .map_err(|e| {
                 hip_err(
@@ -429,18 +485,7 @@ fn execute_batched_indexer(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), 
                 )
             }),
         CompressedCache::F32(cache) => gpu
-            .deepseek4_topk_kv_gather_batched_f32(
-                cache,
-                op.topk_indices,
-                staged,
-                k,
-                hd,
-                n,
-                k,
-                0,
-                1.0,
-                b,
-            )
+            .deepseek4_topk_kv_gather_batched_f32(cache, indices, staged, k, hd, n, k, 0, 1.0, b)
             .map_err(|e| hip_err(format_args!("deepseek4_topk_kv_gather_batched l{l}"), e)),
     }
 }
@@ -448,6 +493,7 @@ fn execute_batched_indexer(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), 
 fn batched_indexer_scores(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), DispatchError> {
     let &SparseIndexRoute::Batched {
         cache,
+        ref lanes,
         wmma,
         x_f16,
         n_compressed,
@@ -505,106 +551,41 @@ fn batched_indexer_scores(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), D
             &projection,
         )?;
     }
-    // Scores are written at the allocated row stride; slots past a row's
-    // count read stale cache rows but score -inf.
-    let (h, d, cap, b) = (
-        op.heads as i32,
-        op.head_dim as i32,
-        capacity as i32,
-        rows as i32,
-    );
-    match cache {
-        CompressedCache::Sharded {
-            shards,
-            world,
-            block_rows,
-        } => gpu
-            .indexer_relu_score_wmma_batched_sharded_gfx1201(
-                op.q_idx,
-                shards,
-                op.idx_weights,
-                n_compressed,
-                op.scores,
-                h,
-                d,
-                cap,
-                b,
-                world as i32,
-                block_rows as i32,
-            )
-            .map_err(|e| {
-                hip_err(
-                    format_args!("indexer_relu_score_wmma_batched_sharded l{l}"),
-                    e,
-                )
-            })?,
-        CompressedCache::F16(cache) if wmma => gpu
-            .indexer_relu_score_wmma_batched_f16(
-                op.q_idx,
-                cache,
-                op.idx_weights,
-                n_compressed,
-                op.scores,
-                h,
-                d,
-                cap,
-                b,
-            )
-            .map_err(|e| hip_err(format_args!("indexer_relu_score_wmma_batched_f16 l{l}"), e))?,
-        CompressedCache::F16(cache) => gpu
-            .indexer_relu_score_batched_f16(
-                op.q_idx,
-                cache,
-                op.idx_weights,
-                n_compressed,
-                op.scores,
-                h,
-                d,
-                cap,
-                b,
-            )
-            .map_err(|e| hip_err(format_args!("indexer_relu_score_batched_f16 l{l}"), e))?,
-        // All four WMMA warps consume the same 16x128 K tile: gfx1151 stages
-        // it once in LDS.
-        CompressedCache::F32(cache) if wmma && gpu.arch.eq_ignore_ascii_case("gfx1151") => gpu
-            .indexer_relu_score_wmma_batched_klds_gfx1151(
-                op.q_idx,
-                cache,
-                op.idx_weights,
-                n_compressed,
-                op.scores,
-                h,
-                d,
-                cap,
-                b,
-            )
-            .map_err(|e| hip_err(format_args!("indexer_relu_score_wmma_batched_klds l{l}"), e))?,
-        CompressedCache::F32(cache) if wmma => gpu
-            .indexer_relu_score_wmma_batched_f32(
-                op.q_idx,
-                cache,
-                op.idx_weights,
-                n_compressed,
-                op.scores,
-                h,
-                d,
-                cap,
-                b,
-            )
-            .map_err(|e| hip_err(format_args!("indexer_relu_score_wmma_batched l{l}"), e))?,
-        CompressedCache::F32(cache) => gpu
-            .indexer_relu_score_batched_f32(
-                op.q_idx,
-                cache,
-                op.idx_weights,
-                n_compressed,
-                op.scores,
-                h,
-                d,
-                cap,
-                b,
-            )
-            .map_err(|e| hip_err(format_args!("indexer_relu_score_batched l{l}"), e))?,
+    let (cap, b) = (capacity as i32, rows as i32);
+    if lanes.is_empty() {
+        score_indexed(
+            gpu,
+            op,
+            cache,
+            op.q_idx,
+            op.idx_weights,
+            n_compressed,
+            op.scores,
+            capacity,
+            rows,
+            wmma,
+        )?;
+    } else {
+        let width = op.heads * op.head_dim;
+        for (row, &(index, _)) in lanes.iter().enumerate() {
+            let n = n_per_row[row] as usize;
+            // Top-k emits the identity when every entry fits. Otherwise bound
+            // reads by the lane's mapped prefix, not the shared score stride.
+            if n > op.top_k_max {
+                score_indexed(
+                    gpu,
+                    op,
+                    index,
+                    &op.q_idx.sub_offset(row * width, width),
+                    &op.idx_weights.sub_offset(row * op.heads, op.heads),
+                    &n_compressed.sub_offset(row, 1),
+                    &op.scores.sub_offset(row * capacity, n),
+                    n,
+                    1,
+                    wmma,
+                )?;
+            }
+        }
     }
     // Top-k over the window's live range (`n_max`), not the capacity stride.
     let k_fill = op.top_k_max.min(n_max) as i32;
@@ -652,6 +633,122 @@ fn batched_indexer_scores(gpu: &mut Gpu, op: &SparseIndexOp<'_>) -> Result<(), D
         gpu.indexer_top_k_batched(op.scores, op.topk_indices, 1, cap, n_max, k, k_fill, b)
             .map_err(|e| hip_err(format_args!("indexer_top_k_batched l{l}"), e))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_indexed(
+    gpu: &mut Gpu,
+    op: &SparseIndexOp<'_>,
+    cache: CompressedCache<'_>,
+    q_idx: &GpuTensor,
+    weights: &GpuTensor,
+    n_compressed: &GpuTensor,
+    scores: &GpuTensor,
+    capacity: usize,
+    rows: usize,
+    wmma: bool,
+) -> Result<(), DispatchError> {
+    let l = op.layer;
+    let (h, d, cap, b) = (
+        op.heads as i32,
+        op.head_dim as i32,
+        capacity as i32,
+        rows as i32,
+    );
+    match cache {
+        CompressedCache::Sharded {
+            shards,
+            world,
+            block_rows,
+        } => gpu
+            .indexer_relu_score_wmma_batched_sharded_gfx1201(
+                q_idx,
+                shards,
+                weights,
+                n_compressed,
+                scores,
+                h,
+                d,
+                cap,
+                b,
+                world as i32,
+                block_rows as i32,
+            )
+            .map_err(|e| {
+                hip_err(
+                    format_args!("indexer_relu_score_wmma_batched_sharded l{l}"),
+                    e,
+                )
+            })?,
+        CompressedCache::F16(cache) if wmma => gpu
+            .indexer_relu_score_wmma_batched_f16(
+                q_idx,
+                cache,
+                weights,
+                n_compressed,
+                scores,
+                h,
+                d,
+                cap,
+                b,
+            )
+            .map_err(|e| hip_err(format_args!("indexer_relu_score_wmma_batched_f16 l{l}"), e))?,
+        CompressedCache::F16(cache) => gpu
+            .indexer_relu_score_batched_f16(
+                q_idx,
+                cache,
+                weights,
+                n_compressed,
+                scores,
+                h,
+                d,
+                cap,
+                b,
+            )
+            .map_err(|e| hip_err(format_args!("indexer_relu_score_batched_f16 l{l}"), e))?,
+        // All four WMMA warps consume the same 16x128 K tile: gfx1151 stages
+        // it once in LDS.
+        CompressedCache::F32(cache) if wmma && gpu.arch.eq_ignore_ascii_case("gfx1151") => gpu
+            .indexer_relu_score_wmma_batched_klds_gfx1151(
+                q_idx,
+                cache,
+                weights,
+                n_compressed,
+                scores,
+                h,
+                d,
+                cap,
+                b,
+            )
+            .map_err(|e| hip_err(format_args!("indexer_relu_score_wmma_batched_klds l{l}"), e))?,
+        CompressedCache::F32(cache) if wmma => gpu
+            .indexer_relu_score_wmma_batched_f32(
+                q_idx,
+                cache,
+                weights,
+                n_compressed,
+                scores,
+                h,
+                d,
+                cap,
+                b,
+            )
+            .map_err(|e| hip_err(format_args!("indexer_relu_score_wmma_batched l{l}"), e))?,
+        CompressedCache::F32(cache) => gpu
+            .indexer_relu_score_batched_f32(
+                q_idx,
+                cache,
+                weights,
+                n_compressed,
+                scores,
+                h,
+                d,
+                cap,
+                b,
+            )
+            .map_err(|e| hip_err(format_args!("indexer_relu_score_batched l{l}"), e))?,
+    }
+    Ok(())
 }
 
 /// A decode route serves exactly one row; every route at least one.

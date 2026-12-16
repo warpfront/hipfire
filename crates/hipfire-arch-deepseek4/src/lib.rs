@@ -75,6 +75,8 @@ pub use saddle_core::grammar::dsml as grammar;
 pub mod heterogeneous;
 #[cfg(feature = "lab")]
 pub mod lab_mapped;
+#[cfg(test)]
+mod lane_oracle;
 
 pub mod mtp_speculator;
 mod program;
