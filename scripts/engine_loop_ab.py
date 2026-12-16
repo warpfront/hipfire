@@ -1604,6 +1604,31 @@ def conc_self_test():
     verdict = judge_conc({"engine-noslots": engine_noslots_ref, "engine-batch": short_lane},
                          engine_ref_grid, True)
     assert "engine-batch: max_active_lanes != k 1" in verdict["fails"], verdict["fails"]
+    bad_reference = copy.deepcopy(engine_noslots_ref)
+    bad_reference["reqs"]["stateless/4/1/0/0"]["ids"][0][0] += 1
+    verdict = judge_conc({"engine-noslots": bad_reference, "engine-batch": engine_batch},
+                         engine_ref_grid, True)
+    assert "engine-noslots: C1 != CN 1" in verdict["fails"], verdict["fails"]
+    low_cache_ref = copy.deepcopy(engine_noslots_ref)
+    low_cache_batch = copy.deepcopy(engine_batch)
+    for key in ("multiturn/1/1/0/1", "multiturn/4/1/0/1"):
+        low_cache_ref["reqs"][key]["done"]["cached_tokens"] = 0
+    low_cache_batch["reqs"]["multiturn/4/1/0/1"]["done"]["cached_tokens"] = 4
+    verdict = judge_conc({"engine-noslots": low_cache_ref, "engine-batch": low_cache_batch},
+                         engine_ref_grid, True)
+    assert "engine-batch: cached_tokens < C1 1" in verdict["fails"], verdict["fails"]
+    flat_reference = copy.deepcopy(engine_noslots_ref)
+    flat_reference["phases"] = {"k1": {"foreign_build_s": 0.0}, "k4": {"foreign_build_s": 0.0}}
+    verdict = judge_conc({"engine-noslots": flat_reference, "engine-batch": engine_batch},
+                         engine_ref_grid, True)
+    assert verdict["ok"], verdict
+    changed_prefix = copy.deepcopy(engine_batch)
+    changed_row = changed_prefix["reqs"]["stateless/1/1/0/0"]
+    changed_row["done"]["cached_tokens"] = 1
+    changed_row["events"][0][1], changed_row["ids"][0][0] = "z", ord("z")
+    verdict = judge_conc({"engine-noslots": engine_noslots_ref, "engine-batch": changed_prefix},
+                         engine_ref_grid, True)
+    assert "engine-batch: tokens != ref 1" in verdict["fails"], verdict["fails"]
 
 
     # C1 parity on engine-batch cannot use a larger cached prefix as an exemption.
@@ -3400,9 +3425,12 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                    and x["ids"] == [[t, p + cached(y) + (y["done"].get("prefill_tokens") or 0)]
                                     for t, p in y["ids"]])
                   if c.get("spec") == "gemma4_eagle" and (ref or {}).get("loop") == "legacy" else same)
+        # A k=1 engine-noslots reference is exact; a changed prefix cannot make it partial.
+        unmatched_c1 = ({k for k in reqs if k in rr and k.split("/")[1] == "1" and refs[k] is None}
+                        if ref_tag == "engine-noslots" else set())
         r["ne_ref"] = sorted(k for k, x in reqs.items()
                              if (k not in rr and k.rsplit("/", 3)[0] in ref_cells)
-                             or (refs[k] and not tok_eq(x, refs[k])))
+                             or k in unmatched_c1 or (refs[k] and not tok_eq(x, refs[k])))
         r["lane_drift_bad"], r["lane_drift_over"] = [], False
         if arm_drift:
             first_last = lambda x: ([t for t, _ in x["ids"]][:1], [t for t, _ in x["ids"]][-1:], len(x["ids"]),
