@@ -5181,6 +5181,13 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
                 ]
             );
+            // The seed-matched split gate/up of the few-row verify stage (gemv.rs
+            // `gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt`), compiled before ready.
+            add!(
+                "gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt",
+                kernels::QWEN4_GEMV_MQ4G256V2_MOE_GATE_UP_K8_SPLIT_ROWS_BF16RT_GFX1151_SRC,
+                ["gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt"]
+            );
         }
         // The 35B-A3B verify window's few-row router + scatter on exact gfx1151: every row's wave64
         // exact router (as a device function) and the scatter in one launch, so it compiles before
@@ -11158,6 +11165,30 @@ mod tests {
                 MODULE
             ]
         );
+        for arch in ["gfx1100", "gfx1201"] {
+            assert!(
+                !entries(arch, "")
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.module == MODULE),
+                "{arch}"
+            );
+        }
+    }
+
+    /// The seed-matched split gate/up of the few-row verify stage is inventoried on exact
+    /// gfx1151 only, with its own source.
+    #[test]
+    fn gfx1151_inventories_the_seed_matched_split_gate_up_gemv() {
+        const MODULE: &str = "gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt";
+        let gfx1151 = entries("gfx1151", "").unwrap();
+        let matches: Vec<_> = gfx1151.iter().filter(|e| e.module == MODULE).collect();
+        assert_eq!(matches.len(), 1, "registered exactly once on gfx1151");
+        assert_eq!(
+            matches[0].source,
+            kernels::QWEN4_GEMV_MQ4G256V2_MOE_GATE_UP_K8_SPLIT_ROWS_BF16RT_GFX1151_SRC
+        );
+        assert_eq!(matches[0].symbols, [MODULE]);
         for arch in ["gfx1100", "gfx1201"] {
             assert!(
                 !entries(arch, "")
