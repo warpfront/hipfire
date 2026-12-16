@@ -121,6 +121,13 @@ pub const FEW_ROW_ROUTE_ROWS: usize = hipfire_config::QWEN4_FEW_ROW_ROUTE_ROWS;
 /// (AR @2048 +32.7 %, @4096 +33.5 %, MTP longctx4k +10.4 %). The data does not pin a sharper
 /// crossover (the split is not slower anywhere), so the round number 2048 is used.
 pub const QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED: usize = 2048;
+
+/// Whether a tile starting at absolute `position` attends at least
+/// [`QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED`] KV entries on its first row (`position + 1` capped at the
+/// QSA selected capacity): the attention program class of a decode, verify or lane tile.
+pub fn qwen4_qsa_splitk_q8_long_at(position: usize, selected_capacity: usize) -> bool {
+    position.saturating_add(1).min(selected_capacity) >= QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED
+}
 /// Physical verify capacity, independent of the proven per-architecture
 /// admission table. Projection twins use fixed eight-row tiles through this
 /// bound; this constant alone does not qualify a route.

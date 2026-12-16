@@ -5854,6 +5854,18 @@ pub fn execute_indexed_attention_core_lanes(
     {
         return Ok(false);
     }
+    // The multi-lane attention is the incumbent program only; a lane in the split-K q8 class
+    // (the singleton's attended-length admission) runs its own per-lane launch.
+    if gpu.arch_caps.has_qwen4_qsa_splitk_q8_g8()
+        && ops.iter().any(|op| {
+            rdna_compute::prefill_invariant::qwen4_qsa_splitk_q8_long_at(
+                op.state.position,
+                op.state.selected_capacity,
+            )
+        })
+    {
+        return Ok(false);
+    }
     let i32_bytes = std::mem::size_of::<i32>();
     // One lane's scratch views: rows of the lane's first row.
     struct LaneViews {

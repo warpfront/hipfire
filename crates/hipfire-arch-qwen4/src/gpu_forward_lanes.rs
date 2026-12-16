@@ -2233,6 +2233,8 @@ struct LaneCapture<'h> {
 struct LaneStepHooks<'h> {
     scope: Option<HcAllRowsScope>,
     capture: Option<LaneCapture<'h>>,
+    /// The arch admits the split-K q8 QSA class: each lane core sets its class before launch.
+    qsa_splitk: bool,
 }
 
 impl MoeStepHooks for LaneStepHooks<'_> {
@@ -2247,6 +2249,18 @@ impl MoeStepHooks for LaneStepHooks<'_> {
         gpu: &mut Gpu,
         step: &Step<'_>,
     ) -> Result<(), hipfire_dispatch::types::DispatchError> {
+        if self.qsa_splitk {
+            if let Step::IndexedAttention(op) = step {
+                if matches!(op.phase, MixerPhase::Whole | MixerPhase::Core) {
+                    gpu.set_qwen4_qsa_splitk_q8_long(
+                        rdna_compute::prefill_invariant::qwen4_qsa_splitk_q8_long_at(
+                            op.state.position,
+                            op.state.selected_capacity,
+                        ),
+                    );
+                }
+            }
+        }
         if let Some(scope) = self.scope.as_mut() {
             scope.before_step(gpu, step)?;
         }
@@ -4923,6 +4937,10 @@ fn forward_lanes_scoped(
             .collect();
         let capture_fired = std::cell::Cell::new(0usize);
         let execute = |gpu: &mut Gpu, steps: &[Step<'_>]| {
+            // The singleton picks the QSA attention program class by the tile's first-row
+            // attended length; a lane's core takes its own class by the same rule.
+            let qsa_splitk = gpu.arch_caps.has_qwen4_qsa_splitk_q8_g8();
+            let prior_qsa_long = gpu.qwen4_qsa_splitk_q8_long();
             let mut hooks = LaneStepHooks {
                 scope: hc_seg.is_some().then_some(HcAllRowsScope {
                     rows: n,
@@ -4939,12 +4957,16 @@ fn forward_lanes_scoped(
                     bf16: bf16_state,
                     fired: &capture_fired,
                 }),
+                qsa_splitk,
             };
-            let result = if hooks.scope.is_some() || hooks.capture.is_some() {
+            let result = if hooks.scope.is_some() || hooks.capture.is_some() || hooks.qsa_splitk {
                 execute_validated_steps_with_moe_hooks(gpu, &ctx, steps, &mut hooks)
             } else {
                 execute_validated_steps(gpu, &ctx, steps)
             };
+            if hooks.qsa_splitk {
+                gpu.set_qwen4_qsa_splitk_q8_long(prior_qsa_long);
+            }
             if hooks.scope.is_some() {
                 gpu.set_wide_verify_rows(prior_wide);
             }

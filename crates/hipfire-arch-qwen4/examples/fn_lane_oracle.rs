@@ -430,7 +430,8 @@ fn required_lanes(args: &Args) -> usize {
     if args.controls {
         max_k = max_k.max(*args.control_ks.iter().max().unwrap());
     }
-    max_k
+    // The S1 prefill-parity run drives two lanes even when `--ks` lacks 2.
+    max_k.max(2)
 }
 
 /// Lanes (and row budget) the store is staged with: the override, else

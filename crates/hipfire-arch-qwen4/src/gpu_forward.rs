@@ -12239,8 +12239,7 @@ fn plant_wrong_half_tape() -> bool {
 /// `position + 1` capped at the selected capacity). The whole tile, a verify window or a
 /// recorded body included, takes one attention program, so this is also a tape identity.
 pub(crate) fn qsa_splitk_q8_long(position: usize, selected_capacity: usize) -> bool {
-    position.saturating_add(1).min(selected_capacity)
-        >= rdna_compute::prefill_invariant::QWEN4_QSA_SPLITK_Q8_MIN_ATTENDED
+    rdna_compute::prefill_invariant::qwen4_qsa_splitk_q8_long_at(position, selected_capacity)
 }
 
 /// The ring only grows, so its row count identifies its allocation within a state.
