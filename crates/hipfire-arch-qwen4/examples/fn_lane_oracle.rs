@@ -5,7 +5,7 @@
 //! Flash-Next exact AR lane oracle (fn-batch PLAN §2, §6 S2 G0).
 //!
 //! fn_lane_oracle MODEL.mq4 TEXT.txt OUT_DIR [--ks 1,2,4,8] [--contexts 512,2048,8192]
-//!     [--steps 64] [--max-seq 16384] [--policy production|per-lane|<spec>]
+//!     [--steps 64] [--max-seq 16384] [--policy production|per-lane|bound|<spec>]
 //!     [--g0] [--controls] [--bench N] [--spec ar|mtp] [--k K] [--routes floor|cycle|batched] [--promote P]
 //!
 //! The model loads once. Request `i` gets a unique prompt of exactly
@@ -258,7 +258,7 @@ fn parse_args() -> R<Args> {
 
 fn parse_args_from(raw: &[String]) -> R<Args> {
     let usage = "usage: fn_lane_oracle MODEL.mq4 TEXT.txt OUT_DIR [--ks 1,2,4,8] [--contexts 512,2048,8192] \
-                 [--steps 64] [--max-seq 16384] [--policy production|per-lane|<spec>] [--g0] [--controls] [--bench N] \
+                 [--steps 64] [--max-seq 16384] [--policy production|per-lane|bound|<spec>] [--g0] [--controls] [--bench N] \
                  [--control-ks 2] [--g0-probe-ks 2,8] \
                  [--spec ar|mtp] [--k K] [--routes floor|cycle|batched] [--promote P] [--lane-capacity N] \
                  [--copy [--repeat P] [--lag-rows N]] [--wave-prefill] [--joint] [--decode-rows N]";
@@ -3896,7 +3896,11 @@ fn main() {
 fn real_main() -> R<bool> {
     let args = parse_args()?;
     fs::create_dir_all(&args.out).map_err(e)?;
-    let primary = LaneStagePolicy::parse(&args.policy)?;
+    let parsed_policy = if args.policy == "bound" {
+        None
+    } else {
+        Some(LaneStagePolicy::parse(&args.policy)?)
+    };
     let spec_cfg = if args.spec_mtp {
         // The copy run replays nothing on the singleton (its windows are not
         // the singleton's), so it does not need the batched singleton route.
@@ -3984,6 +3988,16 @@ fn real_main() -> R<bool> {
             log.say(format!("lanes spec: spec={} spec_k={}", r.spec, r.spec_k));
         }
         store.evidence().to_string()
+    };
+    // `--policy bound`: the policy the store resolved from its bound weights at staging (the
+    // serve policy, so a profile-narrowed proof row is what the oracle drives).
+    let primary = match parsed_policy {
+        Some(policy) => policy,
+        None => w
+            .bundle
+            .lanes()
+            .ok_or("lane store is not staged")?
+            .stage_policy(),
     };
     log.say(format!(
         "args: ks={:?} contexts={:?} steps={} max_seq={} lane_capacity={} policy={} ({}) g0={} controls={} bench={}",
