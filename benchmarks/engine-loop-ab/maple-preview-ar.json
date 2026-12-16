@@ -13,7 +13,7 @@
   "legacy_cold": true,
   "perf_decode_gain": true,
   "conc": {
-    "ack_exact_greedy": false,
+    "ack_exact_greedy": true,
     "k": "1,2,3,4",
     "workloads": [
       "stateless",
