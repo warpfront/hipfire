@@ -913,8 +913,8 @@ impl Moe35bCellArch {
 
 /// The (architecture x GDN state format) cells whose row-exact verify passed the promotion
 /// gates (bit-exact logits, replay and rollback, the sampled law, end to end). A cell is added
-/// by a one-line change here after its gate receipts; it starts empty, so no cell is
-/// qualified until one is added.
+/// by a one-line change here after its gate receipts; a cell not listed stays on the
+/// sampled AR guard.
 const MOE35B_QUALIFIED_CELLS: &[(Moe35bCellArch, crate::GdnStateFormat)] = &[];
 
 fn moe35b_cell_in(
@@ -22918,11 +22918,11 @@ mod row_exact_verify_tests {
         }
     }
 
-    /// (a) Only gfx1201 and gfx1151 are cell architectures, and the promotion table starts empty:
-    /// no (architecture, GDN format) cell is qualified, while a table entry matches its own cell
-    /// exactly and nothing else.
+    /// (a) Only gfx1201 and gfx1151 are cell architectures, exactly the cells in the promotion
+    /// table qualify (never `q8_ef`, never another arch), and a table entry matches its own
+    /// cell exactly and nothing else.
     #[test]
-    fn cell_table_starts_empty_and_matches_exactly() {
+    fn cell_table_matches_exactly() {
         assert_eq!(
             Moe35bCellArch::of(&caps("gfx1201")),
             Some(Moe35bCellArch::Gfx1201)
@@ -22933,14 +22933,31 @@ mod row_exact_verify_tests {
         );
         assert_eq!(Moe35bCellArch::of(&caps("gfx1100")), None);
         assert_eq!(Moe35bCellArch::of(&caps("gfx942")), None);
-        assert!(MOE35B_QUALIFIED_CELLS.is_empty());
+        // Only gfx1201 and gfx1151 Q8/F32 cells may ever be listed, and exactly the
+        // listed ones qualify.
+        for &(arch, gdn) in MOE35B_QUALIFIED_CELLS {
+            assert!(matches!(
+                gdn,
+                crate::GdnStateFormat::F32 | crate::GdnStateFormat::Q8
+            ));
+            assert!(matches!(
+                arch,
+                Moe35bCellArch::Gfx1201 | Moe35bCellArch::Gfx1151
+            ));
+        }
         for arch in ["gfx1201", "gfx1151", "gfx1100", "gfx942"] {
             for gdn in [
                 crate::GdnStateFormat::F32,
                 crate::GdnStateFormat::Q8,
                 crate::GdnStateFormat::Q8Ef,
             ] {
-                assert!(!moe35b_cell_qualified(&caps(arch), gdn), "{arch} {gdn:?}");
+                let listed = Moe35bCellArch::of(&caps(arch))
+                    .is_some_and(|cell| MOE35B_QUALIFIED_CELLS.contains(&(cell, gdn)));
+                assert_eq!(
+                    moe35b_cell_qualified(&caps(arch), gdn),
+                    listed,
+                    "{arch} {gdn:?}"
+                );
             }
         }
         let table = [(Moe35bCellArch::Gfx1201, crate::GdnStateFormat::Q8)];
