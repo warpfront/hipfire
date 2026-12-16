@@ -915,7 +915,9 @@ impl Moe35bCellArch {
 /// gates (bit-exact logits, replay and rollback, the sampled law, end to end). A cell is added
 /// by a one-line change here after its gate receipts; a cell not listed stays on the
 /// sampled AR guard.
-const MOE35B_QUALIFIED_CELLS: &[(Moe35bCellArch, crate::GdnStateFormat)] = &[];
+const MOE35B_QUALIFIED_CELLS: &[(Moe35bCellArch, crate::GdnStateFormat)] = &[
+    (Moe35bCellArch::Gfx1201, crate::GdnStateFormat::Q8),
+];
 
 fn moe35b_cell_in(
     table: &[(Moe35bCellArch, crate::GdnStateFormat)],
