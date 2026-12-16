@@ -403,7 +403,8 @@ fn sim_all_families(shape: Shape) {
                         .position(|f| f.family == family)
                         .expect("family in fixture");
                     for row in 0..WAVE_M {
-                        out[fi][row * FLASH_NEXT_GEOM.family_cols(family) + col] = c[row * PANEL_COLS + j];
+                        out[fi][row * FLASH_NEXT_GEOM.family_cols(family) + col] =
+                            c[row * PANEL_COLS + j];
                     }
                     written[fi] += 1;
                 }

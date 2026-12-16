@@ -1124,9 +1124,7 @@ pub fn build_panel_program_rowmajor(
     k: usize,
 ) -> Result<ArrayDesign, String> {
     if k == 0 || k % 64 != 0 || k / 64 > 40 {
-        return Err(format!(
-            "G80 K {k} is not a multiple of 64 in 64..=2560"
-        ));
+        return Err(format!("G80 K {k} is not a multiple of 64 in 64..=2560"));
     }
     if !(1..=256 * WAVE_M).contains(&rows_max) {
         return Err(format!(

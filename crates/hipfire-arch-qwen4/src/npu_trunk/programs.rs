@@ -147,8 +147,7 @@ pub fn build_rowmajor_programs_for_families(
     let program = |shape: Shape| -> Result<ShapeProgram, String> {
         let map = geom.column_map(shape, families);
         // A zero-panel record carries a valid unused design, never an arena.
-        let design =
-            build_panel_program_rowmajor(rows, map.padded_cols().max(1280), 0, geom.k())?;
+        let design = build_panel_program_rowmajor(rows, map.padded_cols().max(1280), 0, geom.k())?;
         Ok(ShapeProgram {
             shape,
             panel_count: map.panel_count(),
@@ -386,8 +385,8 @@ mod rowmajor_tests {
     #[test]
     fn q35_rowmajor_programs_follow_the_geometry() {
         use super::super::QWEN4_35B_GEOM;
-        let q35 = build_rowmajor_programs_for_families(&QWEN4_35B_GEOM, 256, FamilyMask::ALL)
-            .unwrap();
+        let q35 =
+            build_rowmajor_programs_for_families(&QWEN4_35B_GEOM, 256, FamilyMask::ALL).unwrap();
         let gdn = q35.get(Shape::GdnIn);
         let qsa = q35.get(Shape::QsaIn);
         assert_eq!((gdn.panel_count, gdn.padded_cols), (10, 12800));
@@ -397,26 +396,38 @@ mod rowmajor_tests {
         // K2048: the packed A stream scales with K (9 * K / 8 bytes per row), and the program is a different PDI.
         let flash =
             build_rowmajor_programs_for_families(&FLASH_NEXT_GEOM, 256, FamilyMask::ALL).unwrap();
-        assert_eq!(gdn.arg_bytes[0] * 2560, flash.get(Shape::GdnIn).arg_bytes[0] * 2048);
+        assert_eq!(
+            gdn.arg_bytes[0] * 2560,
+            flash.get(Shape::GdnIn).arg_bytes[0] * 2048
+        );
         assert_ne!(gdn.design.pdi, flash.get(Shape::GdnIn).design.pdi);
         // Both 35B input shapes share one PDI (same rows and K); the full-row builder is the 256-row case byte for byte.
         assert_eq!(gdn.design.pdi, qsa.design.pdi);
         let (pdi, txn) =
             build_program_for_rows(&QWEN4_35B_GEOM, Shape::GdnIn, gdn.padded_cols, 256).unwrap();
-        assert_eq!((pdi, txn), (gdn.design.pdi.clone(), gdn.design.insts.clone()));
+        assert_eq!(
+            (pdi, txn),
+            (gdn.design.pdi.clone(), gdn.design.insts.clone())
+        );
         // Masked 35B: k|v|idx only is 1664 columns, two compact panels of pitch 2560.
         let kvidx =
             build_rowmajor_programs_for_families(&QWEN4_35B_GEOM, 256, FamilyMask::from_bits(0xe0))
                 .unwrap();
         assert_eq!(kvidx.get(Shape::GdnIn).panel_count, 0);
         assert_eq!(
-            (kvidx.get(Shape::QsaIn).panel_count, kvidx.get(Shape::QsaIn).padded_cols),
+            (
+                kvidx.get(Shape::QsaIn).panel_count,
+                kvidx.get(Shape::QsaIn).padded_cols
+            ),
             (2, 2560)
         );
         // The 35B has no NPU out projections.
         for shape in Shape::OUT {
             let err = build_program_for_rows(&QWEN4_35B_GEOM, shape, 0, 512).unwrap_err();
-            assert!(err.contains("Qwen4-35B-A3B") && err.contains("out projections"), "{err}");
+            assert!(
+                err.contains("Qwen4-35B-A3B") && err.contains("out projections"),
+                "{err}"
+            );
         }
     }
 }

@@ -62,7 +62,10 @@ impl Shape {
     }
     /// Runs the G80 N512 program (512-row waves, 512-column panels, the `a_out` A arena); otherwise the N1280 one.
     pub fn is_n512(self) -> bool {
-        !matches!(self, Self::GdnIn | Self::QsaIn | Self::Q35GdnIn | Self::Q35QsaIn)
+        !matches!(
+            self,
+            Self::GdnIn | Self::QsaIn | Self::Q35GdnIn | Self::Q35QsaIn
+        )
     }
     pub fn panels(self) -> usize {
         match self {

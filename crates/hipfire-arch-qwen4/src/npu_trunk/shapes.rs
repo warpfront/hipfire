@@ -818,19 +818,13 @@ mod tests {
             (m.useful_cols(), m.panel_count(), m.padded_cols()),
             (64, 1, 1280)
         );
-        assert_eq!(
-            q35_map(Shape::GdnIn, FamilyMask::QSA),
-            ColumnMap::default()
-        );
+        assert_eq!(q35_map(Shape::GdnIn, FamilyMask::QSA), ColumnMap::default());
     }
 
     #[test]
     fn masked_maps_are_contiguous_and_shape_local() {
         // The other shape's bits never leak in.
-        assert_eq!(
-            fn_map(Shape::GdnIn, FamilyMask::QSA),
-            ColumnMap::default()
-        );
+        assert_eq!(fn_map(Shape::GdnIn, FamilyMask::QSA), ColumnMap::default());
         let m = Family::GdnZ | Family::GdnB | Family::QsaQ;
         let g = fn_map(Shape::GdnIn, m);
         assert_eq!(g.parts, [(Family::GdnZ, 0, 6144), (Family::GdnB, 6144, 48)]);

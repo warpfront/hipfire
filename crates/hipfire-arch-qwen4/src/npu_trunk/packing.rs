@@ -270,9 +270,7 @@ fn select<'m, 'a>(
 /// The design whose `B` packer is the canonical one: one panel (`N = 1280`), reduction `k`, one A row, direct BF16.
 fn packing_design_with_contract(contract: EpilogueContract, k: usize) -> ArrayDesign {
     match contract {
-        EpilogueContract::Bf16Direct => {
-            design_g80(1, PANEL_COLS, k, Epilogue::Bf16, Control::Fast)
-        }
+        EpilogueContract::Bf16Direct => design_g80(1, PANEL_COLS, k, Epilogue::Bf16, Control::Fast),
     }
 }
 
@@ -890,8 +888,13 @@ mod tests {
         ]);
         assert!(e.contains("bytes"), "{e}");
         // Order is enforced even when the offender is unselected.
-        let e = pack_shape(&FLASH_NEXT_GEOM, Shape::GdnIn, &[ok_b, ok_a], Family::GdnA.into())
-            .unwrap_err();
+        let e = pack_shape(
+            &FLASH_NEXT_GEOM,
+            Shape::GdnIn,
+            &[ok_b, ok_a],
+            Family::GdnA.into(),
+        )
+        .unwrap_err();
         assert!(e.contains("out of order"), "{e}");
     }
 
@@ -1054,8 +1057,14 @@ mod tests {
         assert!(none.ws.iter().all(Vec::is_empty));
         let empty = pack_trunk(&FLASH_NEXT_GEOM, &[], FamilyMask::ALL).unwrap();
         assert!(empty.per_layer.is_empty() && empty.ws.is_empty());
-        assert_eq!(empty.map[0], FLASH_NEXT_GEOM.column_map(Shape::GdnIn, FamilyMask::ALL));
-        assert_eq!(empty.map[1], FLASH_NEXT_GEOM.column_map(Shape::QsaIn, FamilyMask::ALL));
+        assert_eq!(
+            empty.map[0],
+            FLASH_NEXT_GEOM.column_map(Shape::GdnIn, FamilyMask::ALL)
+        );
+        assert_eq!(
+            empty.map[1],
+            FLASH_NEXT_GEOM.column_map(Shape::QsaIn, FamilyMask::ALL)
+        );
     }
 
     #[test]

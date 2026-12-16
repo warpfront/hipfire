@@ -933,7 +933,11 @@ fn q35_stage_map_shares_the_flash_next_groups_and_contract() {
         FLASH_NEXT.kinds.map(|k| k.out_family)
     );
     assert_eq!(
-        QWEN4_35B.families.iter().map(|f| f.cols).collect::<Vec<_>>(),
+        QWEN4_35B
+            .families
+            .iter()
+            .map(|f| f.cols)
+            .collect::<Vec<_>>(),
         [8192, 4096, 32, 32, 8192, 512, 512, 640]
     );
 }
@@ -946,7 +950,11 @@ fn flash_next_geometry_is_the_unchanged_flash_next_map() {
         [("gdn", 36, 2560), ("qsa", 12, 2560)]
     );
     assert_eq!(
-        FLASH_NEXT.families.iter().map(|f| f.cols).collect::<Vec<_>>(),
+        FLASH_NEXT
+            .families
+            .iter()
+            .map(|f| f.cols)
+            .collect::<Vec<_>>(),
         [10240, 6144, 48, 48, 12288, 512, 512, 640]
     );
     assert_eq!(FLASH_NEXT_GEOM.stage.families.len(), 8);
@@ -969,9 +977,13 @@ fn wrong_geometry_refuses_in_both_directions() {
     // The planner prices layer counts and K: each stage map refuses the other model's dimensions.
     FLASH_NEXT.check_model(&layer_kinds(36, 12), 2560).unwrap();
     QWEN4_35B.check_model(&layer_kinds(30, 10), 2048).unwrap();
-    let e = QWEN4_35B.check_model(&layer_kinds(36, 12), 2048).unwrap_err();
+    let e = QWEN4_35B
+        .check_model(&layer_kinds(36, 12), 2048)
+        .unwrap_err();
     assert!(e.contains("30 gdn layers") && e.contains("36"), "{e}");
-    let e = QWEN4_35B.check_model(&layer_kinds(30, 10), 2560).unwrap_err();
+    let e = QWEN4_35B
+        .check_model(&layer_kinds(30, 10), 2560)
+        .unwrap_err();
     assert!(e.contains("K = 2048") && e.contains("2560"), "{e}");
     assert!(FLASH_NEXT.check_model(&layer_kinds(30, 10), 2560).is_err());
     assert!(FLASH_NEXT.check_model(&layer_kinds(36, 12), 2048).is_err());

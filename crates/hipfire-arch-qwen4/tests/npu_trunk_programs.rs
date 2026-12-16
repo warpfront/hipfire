@@ -4,8 +4,8 @@
 //! Nothing here runs the simulator or touches a device.
 use hipfire_arch_qwen4::npu_trunk::{
     build_out_programs, build_programs, build_programs_for_families, Family, FamilyMask,
-    NpuPrograms, Shape, FLASH_NEXT_GEOM, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, QWEN4_35B_GEOM,
-    TRUNK_K,
+    NpuPrograms, Shape, FLASH_NEXT_GEOM, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS,
+    QWEN4_35B_GEOM, TRUNK_K,
 };
 use hipfire_runtime::coproc::EpilogueContract;
 
@@ -366,9 +366,15 @@ fn rowmajor_programs_follow_the_geometry() {
     assert_eq!(QWEN4_35B_GEOM.pitch(Shape::QsaIn), 10240);
     let gdn = [GdnQkv, GdnZ, GdnA, GdnB];
     let qsa = [QsaQ, QsaK, QsaV, QsaIdx];
-    let fn_gdn: Vec<usize> = gdn.iter().map(|&f| FLASH_NEXT_GEOM.family_cols(f)).collect();
+    let fn_gdn: Vec<usize> = gdn
+        .iter()
+        .map(|&f| FLASH_NEXT_GEOM.family_cols(f))
+        .collect();
     let b_gdn: Vec<usize> = gdn.iter().map(|&f| QWEN4_35B_GEOM.family_cols(f)).collect();
-    let fn_qsa: Vec<usize> = qsa.iter().map(|&f| FLASH_NEXT_GEOM.family_cols(f)).collect();
+    let fn_qsa: Vec<usize> = qsa
+        .iter()
+        .map(|&f| FLASH_NEXT_GEOM.family_cols(f))
+        .collect();
     let b_qsa: Vec<usize> = qsa.iter().map(|&f| QWEN4_35B_GEOM.family_cols(f)).collect();
     assert_eq!(fn_gdn, [10240, 6144, 48, 48]);
     assert_eq!(b_gdn, [8192, 4096, 32, 32]);

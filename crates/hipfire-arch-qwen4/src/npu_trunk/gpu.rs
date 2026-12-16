@@ -66,9 +66,7 @@ impl ColumnMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::npu_trunk::{
-        FamilyMask, Shape, TrunkGeometry, FLASH_NEXT_GEOM, QWEN4_35B_GEOM,
-    };
+    use crate::npu_trunk::{FamilyMask, Shape, TrunkGeometry, FLASH_NEXT_GEOM, QWEN4_35B_GEOM};
     use peacemaker_npu::kernels::{
         gemm_core::{Control, Epilogue},
         gemm_g80::{bf16_output_offset, design_g80},

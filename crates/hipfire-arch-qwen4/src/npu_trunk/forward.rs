@@ -514,7 +514,8 @@ impl NpuForward {
                 let geom = TrunkGeometry::for_config(&bundle.config).map_err(fail)?;
                 geom_cell.set(Some(geom));
                 if mode == Mode::Auto {
-                    if let Some(reason) = calibration_record_missing(geom, &trunk_route_name(route)) {
+                    if let Some(reason) = calibration_record_missing(geom, &trunk_route_name(route))
+                    {
                         return Err(fail(reason));
                     }
                 }
@@ -851,7 +852,11 @@ impl NpuForward {
                     let shape = geom.shape_of_transport(transport).ok_or_else(|| {
                         format!("{transport:?} is not a {} trunk shape", geom.name)
                     })?;
-                    let cols = if shape.is_out() { 0 } else { cols[shape.index()] };
+                    let cols = if shape.is_out() {
+                        0
+                    } else {
+                        cols[shape.index()]
+                    };
                     trunk::build_program_for_rows(geom, shape, cols, rows)
                         .map(|(pdi, txn)| PanelBuild { pdi, txn })
                 });
@@ -3504,7 +3509,14 @@ mod tests {
             );
         }
         for mode in [Mode::Auto, Mode::On, Mode::Emulate] {
-            let plan = request_plan(&FLASH_NEXT_GEOM, &cal, mode, FamilyMask::NONE, Some(0), 16384);
+            let plan = request_plan(
+                &FLASH_NEXT_GEOM,
+                &cal,
+                mode,
+                FamilyMask::NONE,
+                Some(0),
+                16384,
+            );
             assert!(plan
                 .steps
                 .iter()
@@ -3557,7 +3569,12 @@ mod tests {
         let nine = request_plan(&FLASH_NEXT_GEOM, &cal, Mode::Auto, families, star, 9319);
         let mut first = Vec::new();
         assert_eq!(
-            admitted_plan(&FLASH_NEXT_GEOM, nine.clone(), &mut first, |_| unreachable!()),
+            admitted_plan(
+                &FLASH_NEXT_GEOM,
+                nine.clone(),
+                &mut first,
+                |_| unreachable!()
+            ),
             nine
         );
         assert_eq!(first, vec![4864]);

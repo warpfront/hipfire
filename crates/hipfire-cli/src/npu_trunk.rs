@@ -211,9 +211,8 @@ mod tests {
     fn npu_trunk_35b_record_validates_under_35b_geometry() {
         // Both geometries share group and layer names, so the record structure is the same; the model trunk index
         // digest in `key` is what binds a record to one model at load.
-        let source = include_str!(
-            "../../hipfire-arch-qwen4/tests/fixtures/npu_trunk/g80bf16-stock-v2.json"
-        );
+        let source =
+            include_str!("../../hipfire-arch-qwen4/tests/fixtures/npu_trunk/g80bf16-stock-v2.json");
         let mut v: serde_json::Value = serde_json::from_str(source).unwrap();
         v["families"] = serde_json::json!({
             "qkv": {"layer": "gdn", "cols": 8192, "out_dtype": "bf16"},

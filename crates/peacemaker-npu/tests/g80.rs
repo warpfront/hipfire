@@ -4054,10 +4054,16 @@ fn g80_bf16_rowmajor_builder_bounds() {
 fn g80_bf16_rowmajor_builder_k_bounds() {
     use peacemaker_npu::kernels::gemm_g80::build_panel_program_rowmajor;
     for k in [0, 1, 63, 2561, 2624, 2560 + 64] {
-        assert!(build_panel_program_rowmajor(256, 16640, 0, k).is_err(), "k={k}");
+        assert!(
+            build_panel_program_rowmajor(256, 16640, 0, k).is_err(),
+            "k={k}"
+        );
     }
     for k in [64, 2048, 2560] {
-        assert!(build_panel_program_rowmajor(256, 16640, 0, k).is_ok(), "k={k}");
+        assert!(
+            build_panel_program_rowmajor(256, 16640, 0, k).is_ok(),
+            "k={k}"
+        );
     }
 }
 
