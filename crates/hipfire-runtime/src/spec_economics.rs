@@ -255,10 +255,11 @@ pub enum DecodeRowsArch {
     Gfx1151,
 }
 
-/// Fixed window-cost prior of the Qwen4-35B-A3B row-exact (`DecodeRows`)
-/// verify plan, one per card: what its windows cost over the grouped windows
-/// the shared [`window_cost`](Floor::new) tables were fitted on. The row-exact
-/// plan runs each row's MoE as the AR decode call, so a row costs more than
+/// Fixed window-cost prior of the Qwen4-35B-A3B row-exact verify plan the
+/// load qualifies (`BatchedRows`), one per card: what its windows cost over
+/// the grouped windows the shared [`window_cost`](Floor::new) tables were
+/// fitted on. The row-exact plan runs each row's routed experts as the AR
+/// decode call (the row-independent stages batched), so a row costs more than
 /// the grouped verify's marginal row and the sampled chooser must not price it
 /// with the grouped table. A constant of the load, never measured per request.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -267,24 +268,30 @@ pub struct DecodeRowsPrior {
     pub ar_ms: f32,
     /// `extra_ms[d]`: added ms of a window drafting `d` tokens (`d + 1` rows)
     /// under the row-exact plan over the grouped plan, replayed windows,
-    /// swap-keys minus grouped-keys. `[0]` is zero: one row is the AR decode.
+    /// row-exact keys minus grouped keys. `[0]` is zero: one row is the AR
+    /// decode.
     pub extra_ms: [f32; DECODE_ROWS_PRIOR_DEPTHS + 1],
 }
 
-/// R9700 (gfx1201): AR 156.1 tok/s; swap-keys minus grouped-keys window ms at
-/// R = 2..8 (per-row MoE cost fixture, first repeat; marginal row 1.72 ms
-/// against 0.83 ms grouped).
+/// R9700 (gfx1201): AR 156.1 tok/s. `BatchedRows` keys minus grouped keys,
+/// window ms at R = 2..8, ctx 36: the per-row swap's delta (0.17 / 0.82 /
+/// 1.57 / 2.47 / 3.31 / 4.06 / 5.51) less the measured saving of the batched
+/// FWHT, gate side and shared tail under keys (0.08 / 0.34 / 0.47 / 0.73 /
+/// 0.92 / 1.01 / 1.28).
 pub const DECODE_ROWS_PRIOR_GFX1201: DecodeRowsPrior = DecodeRowsPrior {
     ar_ms: 6.406,
-    extra_ms: [0.0, 0.17, 0.82, 1.57, 2.47, 3.31, 4.06, 5.51],
+    extra_ms: [0.0, 0.09, 0.48, 1.10, 1.74, 2.39, 3.05, 4.23],
 };
 
-/// Strix Halo (gfx1151): AR 66.8 tok/s; swap-keys minus grouped-keys window ms
-/// at R = 2..8 (grouped-keys absolute 18.05 / 20.13 / 22.75 / 25.09 / 27.16 /
-/// 29.35 / 31.81 ms).
+/// Strix Halo (gfx1151): AR 66.8 tok/s. `BatchedRows` keys minus grouped
+/// keys, window ms at R = 2..8, ctx 36: the per-row swap's delta (0.77 / 1.68
+/// / 2.23 / 2.96 / 3.83 / 4.57 / 5.27 over grouped-keys 18.05 / 20.13 / 22.75
+/// / 25.09 / 27.16 / 29.35 / 31.81 ms) less the measured saving of the batched
+/// FWHT, gate side and shared tail under keys (0.28 / 0.53 / 0.54 / 0.84 /
+/// 1.12 / 1.18 / 1.28).
 pub const DECODE_ROWS_PRIOR_GFX1151: DecodeRowsPrior = DecodeRowsPrior {
     ar_ms: 14.97,
-    extra_ms: [0.0, 0.77, 1.68, 2.23, 2.96, 3.83, 4.57, 5.27],
+    extra_ms: [0.0, 0.49, 1.15, 1.69, 2.12, 2.71, 3.39, 3.99],
 };
 
 /// The prior of `arch`.
@@ -5308,19 +5315,19 @@ mod tests {
                 assert!(prior.extra_ms[depth] >= prior.extra_ms[depth - 1]);
             }
         }
-        // R9700: R=8 adds 5.51 ms on a 6.406 ms AR token.
+        // R9700: R=8 adds 4.23 ms on a 6.406 ms AR token.
         let r9700 = decode_rows_window_cost(WINDOW_COST, &DECODE_ROWS_PRIOR_GFX1201);
-        assert!((r9700[7] - (3.6 + 5.51 / 6.406)).abs() < 1e-6);
+        assert!((r9700[7] - (3.6 + 4.23 / 6.406)).abs() < 1e-6);
         // A table wider than the prior extends with its last marginal row.
         let wide = decode_rows_window_cost([1.0f32; 10], &DECODE_ROWS_PRIOR_GFX1201);
-        let marginal = (5.51 - 4.06) / 6.406;
+        let marginal = (4.23 - 3.05) / 6.406;
         assert!((wide[9] - wide[7] - 2.0 * marginal).abs() < 1e-5);
     }
 
     #[test]
     fn decode_rows_prior_makes_the_chooser_draft_shallower_never_deeper() {
         let mut shallower = 0;
-        for accepted in [0.45f32, 0.55, 0.65, 0.75, 0.85, 0.92] {
+        for accepted in (40..=95).map(|percent| percent as f32 / 100.0) {
             let agreement = [(accepted * 4.0, 4.0); MAX_DEPTH];
             for arch in [DecodeRowsArch::Gfx1201, DecodeRowsArch::Gfx1151] {
                 let exact = decode_rows_window_cost(WINDOW_COST, decode_rows_prior(arch));
@@ -5368,9 +5375,9 @@ mod tests {
 
     #[test]
     fn fixed_floor_on_row_exact_prices_retires_on_counts_alone() {
-        // Four-row windows break even at 2.495 settled tokens (R9700).
+        // Four-row windows break even at 2.422 settled tokens (R9700).
         let (mut floor, cost) = row_exact_floor();
-        assert!((cost[3] - 2.495).abs() < 0.01);
+        assert!((cost[3] - 2.422).abs() < 0.01);
         // One token per window loses to AR: the epoch retires at its first
         // checkpoint (3 windows), no wall time involved.
         for window in 1..=3 {
