@@ -87,7 +87,8 @@ pub trait Batch {
     /// held for a burst never wait for prompt rows past it.
     fn row_budget(&mut self) -> usize;
     /// Begin `idx` on the resident state (session restore or reset).
-    fn begin(&mut self, idx: usize) -> Result<RequestRun, String>;
+    /// `concurrent` excludes idle slots and completed conversation records.
+    fn begin(&mut self, idx: usize, concurrent: bool) -> Result<RequestRun, String>;
     /// [`Forwards::prefill`] of the resident `idx`.
     fn prefill(
         &mut self,
@@ -454,7 +455,7 @@ impl Scheduler {
         self.resident = Some(idx);
         let req = self.reqs[idx].as_mut().expect("a queued request is live");
         req.place = Place::Resident;
-        match b.begin(idx) {
+        match b.begin(idx, lanes > 0 || !self.queue.is_empty()) {
             Ok(run) => {
                 req.run = Some(run);
                 true
@@ -935,6 +936,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         prompts: HashMap<usize, Vec<u32>>,
+        prompt_starts: Vec<(usize, bool)>,
         budget: usize,
         one_token: Vec<usize>,
         lane_peaks: HashMap<usize, usize>,
@@ -1119,7 +1121,8 @@ mod tests {
             self.row_budget
         }
 
-        fn begin(&mut self, idx: usize) -> Result<RequestRun, String> {
+        fn begin(&mut self, idx: usize, concurrent: bool) -> Result<RequestRun, String> {
+            self.prompt_starts.push((idx, concurrent));
             self.state.insert(idx, Vec::new());
             let len = self.prompts[&idx].len();
             let sampler = if self.sampled.contains(&idx) {
@@ -1237,7 +1240,7 @@ mod tests {
             }
             idxs.iter()
                 .map(|&idx| {
-                    let mut run = self.begin(idx)?;
+                    let mut run = self.begin(idx, true)?;
                     let state = self.state.get_mut(&idx).unwrap();
                     state.extend_from_slice(&self.prompts[&idx]);
                     self.in_lane.insert(idx, true);
@@ -1909,6 +1912,27 @@ mod tests {
             }
         }
         assert!(trims > 0, "no stop fell inside a lane window");
+    }
+
+    #[test]
+    fn prompt_concurrency_counts_queued_and_decoding_peers_only_at_start() {
+        for late in [false, true] {
+            let mut b = fake(&prompts(), 4, 4);
+            b.eos = u32::MAX;
+            let mut s = Scheduler::default();
+            s.admit(0);
+            if late {
+                // Request 0 has more than one prompt chunk. A peer cannot restart it.
+                s.tick(&mut b);
+                assert_eq!(b.prompt_starts, [(0, false)]);
+            }
+            s.admit(1);
+            run_all(&mut s, &mut b);
+            // Request 1 starts beside lane 0 with no queued peers.
+            s.admit(2);
+            run_all(&mut s, &mut b);
+            assert_eq!(b.prompt_starts, [(0, !late), (1, true), (2, false)]);
+        }
     }
 
     #[test]
