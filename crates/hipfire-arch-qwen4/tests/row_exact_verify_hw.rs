@@ -27,9 +27,12 @@
 //! none.
 //!
 //! The load runs the product single-GPU 35B path. The per-cell qualification table
-//! starts empty, so an unqualified cell is forced onto `Moe35bVerifyPlan::DecodeRows`
-//! through the lab hook (`lab_force_moe35b_verify_plan`) and the receipt says so; a
-//! cell the product already qualified runs its own plan.
+//! starts empty, so `cell_qualified` is false and the sampled admission is taken as for
+//! a qualified cell for this acceptance run only. The test runs the plan the load
+//! qualified (`BatchedRows` for the production cell, reported as `plan=` in SETUP); no lab
+//! override. Under `BatchedRows` the route log holds the per-row single-row decode seals
+//! (the batched FWHT, gate-side and shared tail stages seal no route of their own), so the
+//! decode-call count is rows x layers there as for `DecodeRows`.
 //!
 //! # G1 (`g1_native_verify_equals_ar`)
 //!
@@ -324,25 +327,20 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
     };
     assert_eq!(resolved, backend, "{BACKEND_ENV} resolved to another backend");
 
-    // The qualification table starts empty: an unqualified cell is forced onto the plan
-    // under test (the acceptance run is what qualifies it).
-    let mut forced_plan = false;
+    // The grouped-route test forces the Unqualified plan; every other test runs the plan the
+    // load qualified (no lab override). The cell table starts empty, so `cell_qualified` is
+    // false and the sampled admission is taken as for a qualified cell for this acceptance
+    // run only.
+    let forced_plan = !grouped && !bundle.moe35b_cell_qualified();
     if grouped {
         bundle
             .lab_force_moe35b_verify_plan(Moe35bVerifyPlan::Unqualified)
             .expect("force the Unqualified verify plan");
         assert_eq!(bundle.moe35b_verify_plan(), Moe35bVerifyPlan::Unqualified);
     } else {
-        if !bundle.moe35b_cell_qualified() {
-            bundle
-                .lab_force_moe35b_verify_plan(Moe35bVerifyPlan::DecodeRows {
-                    max_rows: MAX_ROWS as u8,
-                })
-                .expect("force the DecodeRows verify plan");
-            forced_plan = true;
-        }
         match bundle.moe35b_verify_plan() {
-            Moe35bVerifyPlan::DecodeRows { max_rows } if usize::from(max_rows) >= MAX_ROWS => {}
+            Moe35bVerifyPlan::BatchedRows { max_rows } | Moe35bVerifyPlan::DecodeRows { max_rows }
+                if usize::from(max_rows) >= MAX_ROWS => {}
             other => panic!("the load's verify plan {other:?} does not cover {MAX_ROWS} rows"),
         }
     }
@@ -384,7 +382,7 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
         failures: Vec::new(),
     };
     let setup = format!(
-        "SETUP test={name} arch={} gdn={:?} backend={} plan={:?} plan_forced_by_lab_hook={} cell_qualified={} ring_rows={} layers={layers} vocab={vocab} wide={wide}",
+        "SETUP test={name} arch={} gdn={:?} backend={} plan={:?} admission_bypass_unqualified_cell={} cell_qualified={} ring_rows={} layers={layers} vocab={vocab} wide={wide}",
         rig.gpu.arch,
         rig.bundle.state_format().gdn,
         backend.name(),
