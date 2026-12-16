@@ -5543,10 +5543,22 @@ mod tests {
                 gpu.free_tensor(t).unwrap();
             }
         }
-        eprintln!(
-            "FWHT4 FA2 vs scalar FWHT4: worst-other={worst_other:.3e} at bar={FWHT4_FA2_BAR:.3e}; \
-             KNOWN FAILURE empty-splits worst={empty_splits_worst:.3e} over the standard bar \
-             (separately bounded at {FWHT4_FA2_EMPTY_SPLITS_KNOWN_FAILURE_BAR:.3e}); overall worst={worst:.3e}"
+        if empty_splits_worst > FWHT4_FA2_BAR {
+            eprintln!(
+                "FWHT4 FA2 vs scalar FWHT4: worst-other={worst_other:.3e} at bar={FWHT4_FA2_BAR:.3e}; \
+                 KNOWN FAILURE empty-splits worst={empty_splits_worst:.3e} over the standard bar \
+                 (separately bounded at {FWHT4_FA2_EMPTY_SPLITS_KNOWN_FAILURE_BAR:.3e}); overall worst={worst:.3e}"
+            );
+        } else {
+            eprintln!(
+                "FWHT4 FA2 vs scalar FWHT4: PASS worst={worst:.3e} at bar={FWHT4_FA2_BAR:.3e} \
+                 (empty-splits worst={empty_splits_worst:.3e} within the standard bar)"
+            );
+        }
+        assert!(
+            empty_splits_worst <= FWHT4_FA2_EMPTY_SPLITS_KNOWN_FAILURE_BAR,
+            "empty-splits worst {empty_splits_worst:.3e} over known-failure bound \
+             {FWHT4_FA2_EMPTY_SPLITS_KNOWN_FAILURE_BAR:.3e}"
         );
 
         for t in [scalar_out, q, q_rot, rel, table, sink] {

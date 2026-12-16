@@ -242,6 +242,26 @@ fn snapshot(b: &Inkling2Bundle, gpu: &Gpu, arm: &mut Arm) {
     arm.seq_pos = gs.seq_pos;
 }
 
+/// Raw KV bytes of the ring slot `pos` maps to, every visit, K then V.
+/// [`snapshot`] only reads live rows, so a refusal test uses this to prove
+/// the refused slot itself did not change.
+fn kv_slot_snapshot(b: &Inkling2Bundle, gpu: &Gpu, pos: usize) -> Vec<u8> {
+    let gs = b.gpu_state.as_ref().unwrap();
+    let mut out = Vec::new();
+    for v in 0..gs.k_cache.len() {
+        let rows = gs.visit_rows[v].max(1);
+        let slot = pos % rows;
+        for planes in [&gs.k_cache[v], &gs.v_cache[v]] {
+            for t in planes.iter() {
+                let all = gpu.download_raw_bytes(t).expect("kv slot download");
+                let per_row = t.byte_size() / rows;
+                out.extend_from_slice(&all[slot * per_row..(slot + 1) * per_row]);
+            }
+        }
+    }
+    out
+}
+
 fn decode(b: &mut Inkling2Bundle, gpu: &mut Gpu, c: &Case, toks: &[u32], arm: &mut Arm) {
     for (d, &t) in toks.iter().enumerate() {
         let l = forward_token_gpu(b, gpu, t, c.n_tok + d).expect("decode");
@@ -1053,18 +1073,16 @@ fn blocked_prefill_q4_oracle_rungs() {
     finish(gpu, b, fails);
 }
 
-fn loaded_kernel_set(gpu: &Gpu) -> std::collections::HashSet<String> {
-    gpu.loaded_kernel_names().into_iter().collect()
-}
-
-/// Kernel symbols loaded since `before` (the KT64 dispatch witness: the
-/// scalar arm must load none of them, the FA2 arm must load its partial
-/// and merge symbols during its decode steps).
-fn newly_loaded_kernels(
-    gpu: &Gpu,
-    before: &std::collections::HashSet<String>,
-) -> std::collections::HashSet<String> {
-    loaded_kernel_set(gpu).difference(before).cloned().collect()
+/// Run one decode step under launch-level profiling and return its logits
+/// plus every kernel name launched during it. This is the per-step KT64
+/// dispatch witness: the scalar arm must launch neither KT64 symbol in
+/// any step, the FA2 arm must launch its partial and merge symbols in
+/// every step (a loaded-module check would only prove one launch total).
+fn launches_during<F: FnOnce() -> Vec<f32>>(f: F) -> (Vec<f32>, Vec<String>) {
+    rdna_compute::profile::start_launches();
+    let out = f();
+    let entries = rdna_compute::profile::stop_launches().expect("launch profile was started above");
+    (out, entries.into_iter().map(|entry| entry.kernel).collect())
 }
 
 /// Q4 decode trajectory through the new KT64 one-row FA2 route
@@ -1095,45 +1113,45 @@ fn q4_decode_route_parity() {
         "inkling2_attn_fa2_partial_relb_q4_kt64_gfx11",
         "inkling2_attn_fa2_merge_q4_kt64_gfx11",
     ];
-    let loaded_at_start = loaded_kernel_set(&gpu);
-    // Arm A: scalar loop throughout.
+    // Arm A: scalar loop throughout, profiled per step.
     reset(&mut b, &mut gpu);
     for (pos, &t) in toks[..prefix].iter().enumerate() {
         forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
     }
     let mut dec_a = Vec::new();
     for d in 0..steps {
-        let l = forward_token_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d)
-            .expect("scalar decode");
+        let pos = prefix + d;
+        let t = toks[pos];
+        let (l, kernels) =
+            launches_during(|| forward_token_gpu(&mut b, &mut gpu, t, pos).expect("scalar decode"));
+        for sym in KT64 {
+            assert!(
+                !kernels.iter().any(|k| k == sym),
+                "scalar arm A step {d} must not dispatch KT64 ({sym} launched)"
+            );
+        }
         dec_a.push(l);
     }
     let mut end_a = Arm::default();
     snapshot(&b, &gpu, &mut end_a);
-    let loaded_a = newly_loaded_kernels(&gpu, &loaded_at_start);
-    for sym in KT64 {
-        assert!(
-            !loaded_a.contains(sym),
-            "scalar arm A must not dispatch KT64 ({sym} loaded)"
-        );
-    }
     // Arm B: the one-row blocked FA2 body for the decode steps.
     reset(&mut b, &mut gpu);
     for (pos, &t) in toks[..prefix].iter().enumerate() {
         forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
     }
-    let loaded_before_b = loaded_kernel_set(&gpu);
     let mut dec_b = Vec::new();
     for d in 0..steps {
-        let l =
-            forward_decode_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d).expect("fa2 decode");
+        let pos = prefix + d;
+        let t = toks[pos];
+        let (l, kernels) =
+            launches_during(|| forward_decode_gpu(&mut b, &mut gpu, t, pos).expect("fa2 decode"));
+        for sym in KT64 {
+            assert!(
+                kernels.iter().any(|k| k == sym),
+                "FA2 arm B step {d} must dispatch KT64 ({sym} not launched)"
+            );
+        }
         dec_b.push(l);
-    }
-    let loaded_b = newly_loaded_kernels(&gpu, &loaded_before_b);
-    for sym in KT64 {
-        assert!(
-            loaded_b.contains(sym),
-            "FA2 arm B must dispatch KT64 ({sym} not loaded during its decode steps)"
-        );
     }
     let mut end_b = Arm::default();
     snapshot(&b, &gpu, &mut end_b);
@@ -1209,45 +1227,45 @@ fn fwht4_decode_route_parity() {
         "inkling2_attn_fa2_partial_relb_fwht4_kt64_gfx11",
         "inkling2_attn_fa2_merge_fwht4_kt64_gfx11",
     ];
-    let loaded_at_start = loaded_kernel_set(&gpu);
-    // Arm A: scalar loop throughout.
+    // Arm A: scalar loop throughout, profiled per step.
     reset(&mut b, &mut gpu);
     for (pos, &t) in toks[..prefix].iter().enumerate() {
         forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
     }
     let mut dec_a = Vec::new();
     for d in 0..steps {
-        let l = forward_token_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d)
-            .expect("scalar decode");
+        let pos = prefix + d;
+        let t = toks[pos];
+        let (l, kernels) =
+            launches_during(|| forward_token_gpu(&mut b, &mut gpu, t, pos).expect("scalar decode"));
+        for sym in KT64 {
+            assert!(
+                !kernels.iter().any(|k| k == sym),
+                "scalar arm A step {d} must not dispatch KT64 ({sym} launched)"
+            );
+        }
         dec_a.push(l);
     }
     let mut end_a = Arm::default();
     snapshot(&b, &gpu, &mut end_a);
-    let loaded_a = newly_loaded_kernels(&gpu, &loaded_at_start);
-    for sym in KT64 {
-        assert!(
-            !loaded_a.contains(sym),
-            "scalar arm A must not dispatch KT64 ({sym} loaded)"
-        );
-    }
     // Arm B: the one-row blocked FA2 body for the decode steps.
     reset(&mut b, &mut gpu);
     for (pos, &t) in toks[..prefix].iter().enumerate() {
         forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
     }
-    let loaded_before_b = loaded_kernel_set(&gpu);
     let mut dec_b = Vec::new();
     for d in 0..steps {
-        let l =
-            forward_decode_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d).expect("fa2 decode");
+        let pos = prefix + d;
+        let t = toks[pos];
+        let (l, kernels) =
+            launches_during(|| forward_decode_gpu(&mut b, &mut gpu, t, pos).expect("fa2 decode"));
+        for sym in KT64 {
+            assert!(
+                kernels.iter().any(|k| k == sym),
+                "FA2 arm B step {d} must dispatch KT64 ({sym} not launched)"
+            );
+        }
         dec_b.push(l);
-    }
-    let loaded_b = newly_loaded_kernels(&gpu, &loaded_before_b);
-    for sym in KT64 {
-        assert!(
-            loaded_b.contains(sym),
-            "FA2 arm B must dispatch KT64 ({sym} not loaded during its decode steps)"
-        );
     }
     let mut end_b = Arm::default();
     snapshot(&b, &gpu, &mut end_b);
@@ -1413,6 +1431,7 @@ fn blocked_prefill_refuses_before_any_write_without_scratch() {
     let mut before = Arm::default();
     snapshot(&b, &gpu, &mut before);
     assert_eq!(before.seq_pos, 2);
+    let slot_before = kv_slot_snapshot(&b, &gpu, 2);
     let scratch = b
         .gpu_state
         .as_mut()
@@ -1442,6 +1461,11 @@ fn blocked_prefill_refuses_before_any_write_without_scratch() {
     assert_eq!(after.conv, before.conv, "refusal changed conv state");
     assert_eq!(after.tags, before.tags, "refusal changed visit tags");
     assert_eq!(after.caps, before.caps, "refusal changed visit caps");
+    assert_eq!(
+        kv_slot_snapshot(&b, &gpu, 2),
+        slot_before,
+        "refusal changed the refused KV slot"
+    );
     b.gpu_state.as_mut().unwrap().prefill_scratch = Some(scratch);
     forward_prefill_gpu_with(
         &mut b,
