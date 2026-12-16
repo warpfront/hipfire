@@ -904,13 +904,18 @@ impl Driver {
                 continue;
             }
             let keeps_records = lanes_of(m).is_some_and(|lanes| lanes.keeps_records());
+            let record = committed_record(self.route, live.tag, live.prompt.len(), live.history);
             match live.held {
                 Some(Place::Resident) => {
                     // The singleton's commit, then the conversation moves into
                     // a lane record so another conversation's turn on the
                     // resident state does not drop it. An unrepaired terminal
                     // window left no live state: its snapshots only.
-                    let kept: &[u32] = if live.invalidated { &[] } else { &live.history };
+                    let kept: &[u32] = if live.invalidated {
+                        &[]
+                    } else {
+                        &record.tokens
+                    };
                     let LoadedModel {
                         state, speculator, ..
                     } = &mut *m;
@@ -922,8 +927,7 @@ impl Driver {
                                 lanes,
                                 runner,
                                 gpus,
-                                live.tag,
-                                &live.history,
+                                record,
                                 speculator.as_deref_mut().filter(|_| live.spec.is_some()),
                             ) {
                                 self.poisoned = true;
@@ -936,10 +940,7 @@ impl Driver {
                     }
                     self.core.release_resident();
                 }
-                _ if keeps_records => runner.records.push(LaneRecord {
-                    tag: live.tag,
-                    tokens: live.history,
-                }),
+                _ if keeps_records => runner.records.push(record),
                 _ => {
                     if let Some(lanes) = lanes_of(m) {
                         lanes.free_lane(live.tag);
@@ -1113,15 +1114,16 @@ fn speculative(
     }
 }
 
-/// The record whose conversation `prompt` continues (the longest): its
-/// tokens are a proper prefix of `prompt`, the live-continuation rule.
-fn continued_record(records: &[LaneRecord], prompt: &[u32]) -> Option<usize> {
+/// Record index and the number of matching KV rows to move.
+fn continued_record(records: &[LaneRecord], prompt: &[u32]) -> Option<(usize, usize)> {
     records
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.tokens.len() < prompt.len() && prompt.starts_with(&r.tokens))
-        .max_by_key(|(_, r)| r.tokens.len())
-        .map(|(at, _)| at)
+        .filter_map(|(at, r)| {
+            let rows = hipfire_runtime::prefix::continuation(&r.tokens, r.required, prompt);
+            (rows > 0).then_some((at, rows))
+        })
+        .max_by_key(|&(_, rows)| rows)
 }
 
 /// The prefix `prompt` reuses on the resident state. The longest record whose
@@ -1145,17 +1147,17 @@ pub(super) fn plan_reuse(
         None => state.session_plan(prompt, SessionRoute::Ar),
     };
     let resident = plan(&*state, drafter.as_deref());
-    let Some(at) = continued_record(records, prompt) else {
+    let Some((at, rows)) = continued_record(records, prompt) else {
         return Ok(resident);
     };
     // A parked lane must not displace a longer resident continuation.
-    if resident > records[at].tokens.len() {
+    if resident > rows {
         return Ok(resident);
     }
     let record = records.remove(at);
     if let Some(lanes) = state.mesh_family().and_then(|family| family.mesh_lanes()) {
         let unpark_drafter = drafter.as_deref_mut().map(|d| d as &mut dyn Speculator);
-        match lanes.unpark(gpus, record.tag, &record.tokens, unpark_drafter) {
+        match lanes.unpark(gpus, record.tag, &record.tokens[..rows], unpark_drafter) {
             Ok(()) => {}
             Err(LaneTransferError::Refused(error)) => {
                 eprintln!("[engine] lane record {} not continued: {error}", record.tag);
@@ -1174,6 +1176,7 @@ fn cancel_lane(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>, tag: u6
     match lanes.rewind_point(tag) {
         Some(at) if lanes.keeps_records() && at < prompt.len() => records.push(LaneRecord {
             tag,
+            required: at,
             tokens: prompt[..at].to_vec(),
         }),
         _ => lanes.free_lane(tag),
@@ -1193,30 +1196,44 @@ fn make_room(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>) -> bool {
     true
 }
 
-/// Keep the resident conversation that just committed (`tokens`, live) as a
+fn committed_record(
+    route: GenerationRoute,
+    tag: u64,
+    prompt_len: usize,
+    tokens: Vec<u32>,
+) -> LaneRecord {
+    let required = if route == GenerationRoute::LlamaAr {
+        prompt_len
+    } else {
+        tokens.len()
+    };
+    LaneRecord {
+        tag,
+        required,
+        tokens,
+    }
+}
+
+/// Keep the resident conversation that just committed as a
 /// lane record; without room it stays the resident live state alone.
 /// `drafter`: a speculative request's, whose state a window lane takes.
 fn keep_record(
     lanes: &mut dyn MeshLanes,
     runner: &mut MeshRunner,
     gpus: &mut Gpus,
-    tag: u64,
-    tokens: &[u32],
+    record: LaneRecord,
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<(), String> {
     if park_record(
         lanes,
         gpus,
         &mut runner.records,
-        tag,
-        tokens,
-        tokens.len(),
+        record.tag,
+        &record.tokens,
+        record.tokens.len(),
         drafter,
     )? {
-        runner.records.push(LaneRecord {
-            tag,
-            tokens: tokens.to_vec(),
-        });
+        runner.records.push(record);
     }
     Ok(())
 }
@@ -1458,6 +1475,7 @@ fn park_cancelled(
         // Without a mark, keep only the prompt prefix that the park attested.
         runner.records.push(LaneRecord {
             tag,
+            required: ran.len(),
             tokens: ran.to_vec(),
         });
     } else {
@@ -2498,6 +2516,23 @@ impl Batch for Ctx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llama_followup_reuses_only_the_matching_part_of_the_answer() {
+        let record = |route| committed_record(route, 1, 2, vec![10, 11, 12, 198, 198]);
+        let records = [record(GenerationRoute::LlamaAr)];
+        // The text renderer encodes the two generated newlines as one token.
+        let followup = [10, 11, 12, 1116, 20, 21];
+        assert_eq!(continued_record(&records, &followup), Some((0, 3)));
+        assert_eq!(continued_record(&records, &[10, 99, 12]), None);
+        assert_eq!(continued_record(&records, &[10, 11]), None);
+        let records = [record(GenerationRoute::Qwen2Ar)];
+        assert_eq!(continued_record(&records, &followup), None);
+        assert_eq!(
+            continued_record(&records, &[10, 11, 12, 198, 198, 20]),
+            Some((0, 5))
+        );
+    }
 
     /// HIPF-1034 S1: every rule of [`spec_joins`] alone refuses a joint
     /// window lane; the drafter-home rule guards the resident `HeadLag` rows.
