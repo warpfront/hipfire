@@ -332,6 +332,7 @@ fn capabilities(
                 | GenerationRoute::LlamaSpec
                 | GenerationRoute::Qwen2Spec
                 | GenerationRoute::DotsOcr
+                | GenerationRoute::GlimmerSpec
         ) {
             Ok(())
         } else {

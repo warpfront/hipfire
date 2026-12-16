@@ -10,17 +10,22 @@
   AR rule: temperature, top-k and top-p, no penalty and no min_p. A turn whose
   prompt strictly extends the committed conversation continues the live
   state, as the legacy prefix reuse does. `auto` keeps Glimmer on the legacy
-  loop. The legacy `done` now reports `prefill_tokens` and `cached_tokens`.
+  loop. A cancelled engine turn rewinds the state to the conversation that it
+  continued, so a retry reuses that prefix. A request that can reach the last
+  context row keeps the legacy loop, because the engine reserves a trailer
+  row. The legacy `done` now reports `prefill_tokens` and `cached_tokens`.
 - **Muse Glimmer DFlash runs on the engine loop** (HIPF-1287). A load with
   the Glimmer DFlash drafter attaches it as the engine's speculator
   (`glimmer_spec`, drafter `dflash`). Each window is the legacy window: the
   drafter forward over the captured target rows, one verify of the seed and
   the drafts, the greedy or `ChainSampled` accept, and the commit of
   `accepted + 1` rows. The request-local profit guard keeps its probes and its
-  retirement to AR inside the speculator. An AR request on a DFlash load
+  retirement to AR inside the speculator; the guard observes a window only
+  when the request continues past it, and `cycles` and `tau` count only the
+  verified windows, as on the legacy loop. An AR request on a DFlash load
   (for example `min_p`) keeps the legacy loop and reports `engine_to_legacy`.
-  The legacy gen_start of a greedy turn on a DFlash load now names
-  `glimmer_spec`.
+  On the legacy loop, a greedy turn on a DFlash load now selects the
+  internal generation route `glimmer_spec` (before: `glimmer_ar`).
 - **Muse Glimmer engine lanes** (HIPF-1287). With `serve_vmm_batch` on the
   engine loop, each decoding request of an AR load moves into a lane of a
   lane-major Q8 KV arena of the resident context. An epoch with two or more

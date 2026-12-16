@@ -43,16 +43,9 @@ pub fn stamp_chain_sampled(done: &mut serde_json::Value, s: &super::spec::SpecDo
 }
 
 fn stamp(done: &mut serde_json::Value, s: &super::spec::SpecDone, mode: &str) {
-    let t = &s.tally;
     done["dflash_mode"] = mode.into();
-    if t.windows > 0 {
-        // `tau` counts the free bonus token per window, as the legacy loop.
-        let tau = (t.accepted + t.windows) as f64 / t.windows as f64;
-        done["dflash"] = true.into();
-        done["cycles"] = t.windows.into();
-        done["tau"] = ((tau * 1000.0).round() / 1000.0).into();
-    }
-    // The profit guard's fields (`GlimmerDflash::done_fields`).
+    // `cycles`, `tau` and the profit guard's fields (`GlimmerDflash::done_fields`):
+    // the engine tally also counts the guard's AR steps as windows.
     if let Some(serde_json::Value::Object(fields)) = &s.fields {
         for (key, value) in fields {
             done[key] = value.clone();

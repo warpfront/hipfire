@@ -42,6 +42,9 @@ pub struct MuseGlimmerBundle {
     /// The committed conversation the live state holds (engine loop): a
     /// prompt that strictly extends it continues the state.
     pub(crate) live_tokens: Vec<u32>,
+    /// The live conversation the running engine turn continued: a cancel
+    /// rolls the state back to it.
+    pub(crate) turn_start: Vec<u32>,
     /// Where the running engine prompt began (its prefill chunk grid).
     pub(crate) prompt_start: usize,
 }
@@ -66,6 +69,7 @@ impl MuseGlimmerBundle {
             engine_lanes: None,
             mesh_state,
             live_tokens: Vec::new(),
+            turn_start: Vec::new(),
             prompt_start: 0,
         }
     }
@@ -84,6 +88,7 @@ impl MuseGlimmerBundle {
     pub fn reset_session_state(&mut self) {
         self.state.reset();
         self.live_tokens.clear();
+        self.turn_start.clear();
         self.target_hidden_host.clear();
         if let Some(d) = self.drafter.as_mut() {
             d.scratch.reset_history();
@@ -94,6 +99,7 @@ impl MuseGlimmerBundle {
     /// longer describes it.
     pub fn leave_engine_session(&mut self) {
         self.live_tokens.clear();
+        self.turn_start.clear();
     }
 
     /// Whether [`Self::rewind_session_to`] can safely land on `target`.
@@ -265,6 +271,9 @@ impl ArchModel for MuseGlimmerBundle {
     }
     fn session_commit_live(&mut self, consumed: &[u32]) {
         self.commit_live(consumed);
+    }
+    fn session_keep_turn_start(&mut self) -> bool {
+        self.keep_turn_start()
     }
     fn engine_lanes_sampled(&self) -> Option<bool> {
         MuseGlimmerBundle::engine_lanes_sampled(self)
