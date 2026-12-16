@@ -1724,6 +1724,7 @@ fn run_arm(arm: &str, model: &Path, dir: &Path) -> Result<(), String> {
         let mut drafter = new_drafter(&mut loaded)?;
         let budget = floor_probe_budget()?;
         let mut evidence = Evidence::with_samples(EVIDENCE_SAMPLES);
+        evidence.exact_rows = loaded.bundle.sampled_mtp_decision().exact_rows();
         let mut run = |loaded: &mut Loaded, seed: u64| {
             let cfg = spec_request(temp, top_p, top_k, min_p, seed, &pen);
             loaded.mtp_request(&mut drafter, &prompt, cfg, TOKENS)
@@ -2932,6 +2933,8 @@ struct Evidence {
     per_trial: Vec<Value>,
     samples: Vec<Value>,
     sampled_full: bool,
+    /// `Qwen4SampledMtp::exact_rows` of the load's sampled decision (`None` off the exact route).
+    exact_rows: Option<usize>,
     texts: String,
 }
 
@@ -3045,6 +3048,7 @@ impl Evidence {
             "native_draft_windows": self.native_draft_windows,
             "draft_window_rows": self.draft_window_rows,
             "steps": self.steps,
+            "exact_rows": self.exact_rows,
             "drafted": self.drafted,
             "accepted": self.accepted,
             "post_retirement_ar_steps": self.post_retirement_ar_steps,
@@ -3114,6 +3118,20 @@ fn short_arm_coverage(
         if ar != 0 || retired != 0 || count("mtp_windows") == 0 {
             coverage.push(format!(
                 "{line}  a forced floor-off arm must run native windows and never an AR window or retirement\n"
+            ));
+        }
+    } else if let Some(exact_rows) = evidence["exact_rows"].as_u64() {
+        // Sampled decision AllowedExact (qualified 35B cell): a request retires to AR on
+        // acceptance counts and never runs the floor's AR calibration window, so the
+        // calibration expectation does not apply. The arm must instead run batched native
+        // windows that every verify row-exact: no window offers more rows than the exact route admits.
+        let widest = evidence["draft_window_rows"]
+            .as_object()
+            .and_then(|rows| rows.keys().filter_map(|k| k.parse::<u64>().ok()).max())
+            .unwrap_or(0);
+        if batched == 0 || count("mtp_windows") == 0 || widest > exact_rows {
+            coverage.push(format!(
+                "{line}  the adaptive arm on an AllowedExact cell must run batched native windows of at most {exact_rows} rows (widest {widest})\n"
             ));
         }
     } else if calibrated + no_window != trials {
