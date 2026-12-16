@@ -190,11 +190,15 @@ pub(crate) fn deepseek4_admits(m: &hipfire_loader::LoadedModel) -> Result<(), St
 /// `None`) on a device of `gpu_arch` by [`auto_runs_engine`].
 pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) {
     let lane_gated = model.is_some_and(|m| {
+        let deepseek4_ar = m.deepseek4().is_some_and(|b| {
+            m.speculator.is_none() && b.engine_auto_supported() && deepseek4_admits(m).is_ok()
+        });
         auto_runs_engine(
             m.gemma4().is_some(),
             m.maple().is_some(),
             m.qwen4().map(|b| &b.config.profile),
             gpu_arch,
+            deepseek4_ar,
         )
     });
     hipfire_runtime::config::set_engine_loop_auto(lane_gated);
@@ -206,15 +210,20 @@ pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &
 /// gates ran on gfx1151 with Gemma 4 26B-A4B, packed Flash-Next `mq4-xts` and
 /// Maple-Preview `mq2lloydu`; Björn approved the Gemma 4 and Flash-Next flip
 /// by family (HIPF-1016 D1). Maple-Preview has no receipt on another arch, so
-/// it keeps its own loop there. Every other family (Qwen4-35B-A3B included)
-/// keeps its own loop until its lane gate passes.
+/// it keeps its own loop there. DeepSeek V4 admits only the gated single-device
+/// Flash MQ2R AR route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other
+/// family (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes.
 fn auto_runs_engine(
     gemma4: bool,
     maple: bool,
     qwen4: Option<&hipfire_arch_qwen4::config::Qwen4Profile>,
     gpu_arch: &str,
+    deepseek4_ar: bool,
 ) -> bool {
-    gemma4 || (maple && gpu_arch == "gfx1151") || qwen4.is_some_and(|p| p.is_flash_next())
+    gemma4
+        || deepseek4_ar
+        || (maple && gpu_arch == "gfx1151")
+        || qwen4.is_some_and(|p| p.is_flash_next())
 }
 
 /// Decide the newly loaded model's loop ([`select_auto_loop`]), configure
@@ -1294,14 +1303,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_runs_engine_only_for_gemma4_qwen4_flash_next_and_maple_on_gfx1151() {
+    fn auto_runs_engine_only_for_gated_routes() {
         use hipfire_arch_qwen4::config::{
             Qwen4EquationSource, Qwen4Profile as P, Qwen4SyntheticProfile,
         };
         for arch in ["gfx1151", "gfx1100", "gfx1201"] {
             for p in [P::FlashNext, P::FlashNextArOnly, P::FlashNextStockMtp] {
                 assert!(
-                    auto_runs_engine(false, false, Some(&p), arch),
+                    auto_runs_engine(false, false, Some(&p), arch, false),
                     "{p:?} {arch}"
                 );
             }
@@ -1311,19 +1320,26 @@ mod tests {
             });
             for p in [P::Moe35bA3b, synthetic] {
                 assert!(
-                    !auto_runs_engine(false, false, Some(&p), arch),
+                    !auto_runs_engine(false, false, Some(&p), arch, false),
                     "{p:?} {arch}"
                 );
             }
-            assert!(auto_runs_engine(true, false, None, arch), "Gemma 4 {arch}");
+            assert!(
+                auto_runs_engine(true, false, None, arch, false),
+                "Gemma 4 {arch}"
+            );
             assert_eq!(
-                auto_runs_engine(false, true, None, arch),
+                auto_runs_engine(false, true, None, arch, false),
                 arch == "gfx1151",
                 "Maple-Preview {arch}"
             );
             assert!(
-                !auto_runs_engine(false, false, None, arch),
-                "Raon, Inkling-2-Mini and every other family"
+                auto_runs_engine(false, false, None, arch, true),
+                "DeepSeek V4 Flash AR {arch}"
+            );
+            assert!(
+                !auto_runs_engine(false, false, None, arch, false),
+                "Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
             );
         }
     }

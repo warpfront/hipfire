@@ -96,6 +96,21 @@ fn device(gpus: &mut Gpus) -> std::result::Result<&mut Gpu, LaneTransferError> {
 }
 
 impl Deepseek4Bundle {
+    /// The loaded backend attests the P3 tensor map and device, not the filename.
+    /// MQ2RXT shares that backend but did not run the Flash MQ2R lane gate.
+    pub fn engine_auto_supported(&self) -> bool {
+        self.weights.mq2r_backend.is_gfx1151()
+            && !self.config.mq2rxt
+            && self.config.num_hidden_layers == 43
+            && self.config.num_experts_per_tok == 6
+            && self.replicated_f32_cache()
+    }
+
+    fn replicated_f32_cache(&self) -> bool {
+        self.state.compressor_cache_placement == CompressorCachePlacement::Replicated
+            && self.state.compressor_cache_dtype == DType::F32
+    }
+
     pub fn stage_engine_lanes(
         &mut self,
         gpu: &mut Gpu,
@@ -117,11 +132,7 @@ impl Deepseek4Bundle {
         if hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off {
             return Err("DeepSeek V4 engine lanes require serve.batch_exact=off".into());
         }
-        if !gpu.arch_caps.is_gfx1151()
-            || gpu.graphs.capture_mode
-            || self.state.compressor_cache_placement != CompressorCachePlacement::Replicated
-            || self.state.compressor_cache_dtype != DType::F32
-        {
+        if !gpu.arch_caps.is_gfx1151() || gpu.graphs.capture_mode || !self.replicated_f32_cache() {
             return Err(
                 "DeepSeek V4 engine lanes require uncaptured gfx1151 with replicated F32 caches"
                     .into(),
