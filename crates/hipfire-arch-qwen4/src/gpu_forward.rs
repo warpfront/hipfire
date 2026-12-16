@@ -952,7 +952,8 @@ pub(crate) struct Moe35bPlanFacts {
     /// No CPU-owned experts (splice, D2 split).
     pub(crate) no_cpu_experts: bool,
     /// No tap, capture or trace that changes the program (QSA tap, Hessian, cut layers,
-    /// route trace, NPU trunk).
+    /// route trace). The NPU trunk is not one: it owns only prompt-prefill banks at or above
+    /// its row floor, never a verify or decode launch.
     pub(crate) no_taps: bool,
     /// A rows=R binding of every MoE layer equals its rows=1 binding (decode copies, route
     /// policy) for every R the plan admits.
@@ -17722,8 +17723,7 @@ impl Qwen4GpuForward {
             no_taps: self.qsa_tap.is_none()
                 && self.hessian.is_none()
                 && self.cut_layers.is_none()
-                && self.route_trace.is_none()
-                && !self.npu_trunk_loaded(),
+                && self.route_trace.is_none(),
             bindings_equal: self.moe.iter().flatten().all(|layer| {
                 moe35b_row_binding_equal(
                     |rows| layer.route_capability(rows, sym_floor),

@@ -7,7 +7,7 @@ use rdna_compute::{
     Gpu, GpuTensor,
 };
 impl ColumnMap {
-    /// Bind a selected family to its native [rows,family.cols()] destination.
+    /// Bind a selected family to its native [rows, family cols] destination.
     /// Construct once per bank; no fused output allocation or launch-time map upload.
     pub fn gpu_output<'a>(
         &self,
@@ -66,7 +66,9 @@ impl ColumnMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::npu_trunk::{FamilyMask, Shape};
+    use crate::npu_trunk::{
+        FamilyMask, Shape, TrunkGeometry, FLASH_NEXT_GEOM, QWEN4_35B_GEOM,
+    };
     use peacemaker_npu::kernels::{
         gemm_core::{Control, Epilogue},
         gemm_g80::{bf16_output_offset, design_g80},
@@ -97,42 +99,44 @@ mod tests {
     }
     #[test]
     fn all_masks_scatter_to_native_family_columns() {
-        for shape in Shape::ALL {
-            for bits in 1..=255 {
-                let map = shape.column_map(FamilyMask::from_bits(bits));
-                if map.parts.is_empty() {
-                    continue;
-                }
-                let layout = map.gpu_layout(4864, 2560).unwrap();
-                assert_eq!(layout.padded_cols(), map.padded_cols());
-                for &(family, col0, cols) in &map.parts {
-                    for local in 0..cols {
-                        assert_eq!(
-                            map.locate((col0 + local) as usize),
-                            Some((family, local as usize))
-                        );
+        for geom in TrunkGeometry::all() {
+            for shape in Shape::ALL {
+                for bits in 1..=255 {
+                    let map = geom.column_map(shape, FamilyMask::from_bits(bits));
+                    if map.parts.is_empty() {
+                        continue;
                     }
-                    // Family ranges may cross panels (q, qkv, z); they have no per-family padding.
-                    let first = col0 as usize;
-                    let last = first + cols as usize - 1;
-                    for t in [0, 127, 128, 255, 256, 4646] {
-                        for col in [first, last] {
-                            let offset = col / 1280 * 4864 * 1280 * 2
-                                + bf16_output_offset(4864, t, col % 1280);
-                            assert!(offset + 2 <= layout.c_bytes());
+                    let layout = map.gpu_layout(4864, geom.k()).unwrap();
+                    assert_eq!(layout.padded_cols(), map.padded_cols());
+                    for &(family, col0, cols) in &map.parts {
+                        for local in 0..cols {
+                            assert_eq!(
+                                map.locate((col0 + local) as usize),
+                                Some((family, local as usize))
+                            );
+                        }
+                        // Family ranges may cross panels (q, qkv, z); they have no per-family padding.
+                        let first = col0 as usize;
+                        let last = first + cols as usize - 1;
+                        for t in [0, 127, 128, 255, 256, 4646] {
+                            for col in [first, last] {
+                                let offset = col / 1280 * 4864 * 1280 * 2
+                                    + bf16_output_offset(4864, t, col % 1280);
+                                assert!(offset + 2 <= layout.c_bytes());
+                            }
                         }
                     }
-                }
-                for n in map.useful_cols()..map.padded_cols() {
-                    assert_eq!(map.locate(n), None);
+                    for n in map.useful_cols()..map.padded_cols() {
+                        assert_eq!(map.locate(n), None);
+                    }
                 }
             }
         }
     }
     #[test]
     fn full_maps_have_frozen_panel_counts() {
-        let g = Shape::GdnIn.column_map(FamilyMask::ALL);
-        let q = Shape::QsaIn.column_map(FamilyMask::ALL);
+        let g = FLASH_NEXT_GEOM.column_map(Shape::GdnIn, FamilyMask::ALL);
+        let q = FLASH_NEXT_GEOM.column_map(Shape::QsaIn, FamilyMask::ALL);
         assert_eq!(
             g.parts.iter().map(|&(_, c, m)| (c, m)).collect::<Vec<_>>(),
             vec![(0, 10240), (10240, 6144), (16384, 48), (16432, 48)]
@@ -142,5 +146,20 @@ mod tests {
             vec![(0, 12288), (12288, 512), (12800, 512), (13312, 640)]
         );
         assert_eq!((g.padded_cols(), q.padded_cols()), (16640, 14080));
+    }
+    #[test]
+    fn q35_full_maps_have_frozen_panel_counts() {
+        let g = QWEN4_35B_GEOM.column_map(Shape::GdnIn, FamilyMask::ALL);
+        let q = QWEN4_35B_GEOM.column_map(Shape::QsaIn, FamilyMask::ALL);
+        assert_eq!(
+            g.parts.iter().map(|&(_, c, m)| (c, m)).collect::<Vec<_>>(),
+            vec![(0, 8192), (8192, 4096), (12288, 32), (12320, 32)]
+        );
+        assert_eq!(
+            q.parts.iter().map(|&(_, c, m)| (c, m)).collect::<Vec<_>>(),
+            vec![(0, 8192), (8192, 512), (8704, 512), (9216, 640)]
+        );
+        assert_eq!((g.padded_cols(), q.padded_cols()), (12800, 10240));
+        assert_eq!((g.panel_count(), q.panel_count()), (10, 8));
     }
 }

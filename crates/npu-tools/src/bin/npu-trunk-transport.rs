@@ -14,7 +14,11 @@ use railgun::npu::{
     Bo, Device, HwCtx, ERT_STATE_COMPLETED,
 };
 use std::time::{Duration, Instant};
-const ROWS: usize = 8192;
+/// Padded rows of every chain (`--rows`, default 8192; a multiple of 512 so both the 256- and 512-row waves fit).
+static ROWS_CFG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(8192);
+fn rows() -> usize {
+    ROWS_CFG.load(std::sync::atomic::Ordering::Relaxed)
+}
 const CLASSES: usize = 16;
 const DEFAULT_ROUNDS: usize = 20;
 const POISON: u8 = 0xa5;
@@ -60,6 +64,10 @@ fn consumer_columns(shape: Shape) -> Vec<std::ops::Range<usize>> {
             vec![0..10240, 10240..16384, 16384..16432, 16432..16480]
         }
         Shape::QsaIn => vec![0..12288, 12288..12800, 12800..13312, 13312..13952],
+        // Qwen4-35B fused qkv 8192 | z 4096 | a 32 | b 32 = 12352 of 12800.
+        Shape::Q35GdnIn => vec![0..8192, 8192..12288, 12288..12320, 12320..12352],
+        // Qwen4-35B fused q 8192 | k 512 | v 512 | idx 640 = 9856 of 10240.
+        Shape::Q35QsaIn => vec![0..8192, 8192..8704, 8704..9216, 9216..9856],
         // The out projection feeds the whole 2560-wide residual: quarters stand in for the consumer windows.
         Shape::GdnOut | Shape::QsaO => vec![0..640, 640..1280, 1280..1920, 1920..2560],
         // 27B gated q, k, v: 28 panels exactly, no padding.
@@ -105,9 +113,9 @@ fn run(
         None,
         "build-panel",
         if shape.is_n512() {
-            gemm_g80_n512::build_panel_program_n512(ROWS, shape.pitch(), 0, kdim)
+            gemm_g80_n512::build_panel_program_n512(rows(), shape.pitch(), 0, kdim)
         } else {
-            gemm_g80::build_panel_program_rowmajor(ROWS, shape.pitch(), 0)
+            gemm_g80::build_panel_program_rowmajor(rows(), shape.pitch(), 0, kdim)
         },
     )?;
     let mut panels = Vec::with_capacity(panels_count);
@@ -138,7 +146,7 @@ fn run(
         shape,
         pdi: design.pdi.clone(),
         txn: design.insts.clone(),
-        padded_rows: ROWS,
+        padded_rows: rows(),
         pitch: shape.pitch(),
     };
     let runtime = at(
@@ -152,7 +160,7 @@ fn run(
                 panels,
             }],
             2,
-            ROWS,
+            rows(),
             pci,
             OpenOptions {
                 cpu_reads: true,
@@ -229,8 +237,8 @@ fn run(
             hip.wait_event_timeout(&end, WAIT_TIMEOUT)
         };
         let mut observed = vec![0u8; c_bytes];
-        let mut a = vec![0i8; ROWS * kdim];
-        let mut scales = vec![(0u16, 0i16); ROWS];
+        let mut a = vec![0i8; rows() * kdim];
+        let mut scales = vec![(0u16, 0i16); rows()];
         let mut reference = vec![0u16; panels_count * CLASSES * CLASSES * 3];
         let mut latencies = Vec::with_capacity(rounds);
         let mut busies = Vec::with_capacity(rounds);
@@ -241,7 +249,7 @@ fn run(
         println!("transport shape={shape:?} layout=rowmajor pitch={} live={live} banks=2 panels={panels_count} rounds={rounds} corun={corun} A={} C={c_bytes} bytes/bank ready_timeout={WAIT_TIMEOUT:?} chain_watchdog={CHAIN_WATCHDOG:?} shim_axi=default consumer_windows={columns:?} anchor_uncertainty_ns={anchor_uncertainty_ns}", shape.pitch(), a_bytes);
         for round in 0..rounds {
             let bank = round % 2;
-            for row in 0..ROWS {
+            for row in 0..rows() {
                 scales[row] = dm(row, round);
                 for k in 0..kdim {
                     a[row * kdim + k] = a_code(row, k, round);
@@ -316,7 +324,7 @@ fn run(
                 )?;
             }
             let seq = at(Some(round), "kick", unsafe {
-                runtime.kick(0, shape, bank, ROWS, stream.raw())
+                runtime.kick(0, shape, bank, rows(), stream.raw())
             })?;
             at(Some(round), "wait-GPU-enqueue-ahead", unsafe {
                 runtime.wait_gpu(seq, stream.raw())
@@ -393,7 +401,7 @@ fn run(
                 );
             }
             for panel in 0..panels_count {
-                for row in 0..ROWS {
+                for row in 0..rows() {
                     for col in 0..pn {
                         let fused_col = panel * pn + col;
                         let offset = 2 * (row * shape.pitch() + fused_col);
@@ -422,10 +430,11 @@ fn run(
         println!("EXACT rounds={rounds} p50={:.3} p99={:.3} max={:.3} ms npu_busy_envelope={:.3} ms wall={:.3} ms (busy=submit-to-timeline host envelope, wall includes CPU oracle/copies)",
             percentile(&latencies, 0.5), percentile(&latencies, 0.99), latencies[rounds - 1], busy.as_secs_f64() * 1000.0, wall.elapsed().as_secs_f64() * 1000.0);
         // Useful work counts the live columns only (padding columns are computed but not useful).
-        let ops = 2.0 * (ROWS * live * kdim) as f64;
+        let rows_n = rows();
+        let ops = 2.0 * (rows_n * live * kdim) as f64;
         let tops = |ms: f64| ops / (ms * 1e-3) / 1e12;
         let (busy50, wall50) = (percentile(&busies, 0.5), percentile(&latencies, 0.5));
-        println!("RATE shape={shape:?} m={ROWS} n_live={live} n_padded={} k={kdim} corun={corun} busy_p50={busy50:.3} ms busy_TOPS={:.2} kick->done_p50={wall50:.3} ms wall_TOPS={:.2} (measured, live columns)",
+        println!("RATE shape={shape:?} m={rows_n} n_live={live} n_padded={} k={kdim} corun={corun} busy_p50={busy50:.3} ms busy_TOPS={:.2} kick->done_p50={wall50:.3} ms wall_TOPS={:.2} (measured, live columns)",
             shape.pitch(), tops(busy50), tops(wall50));
         // Negative controls run only AFTER every exact round has reported.
         // This generation was never submitted; Shared::wait rejects it in
@@ -524,7 +533,7 @@ fn watchdog_negative(
     txn: Vec<u8>,
     serving: Option<&gpu::Serving>,
 ) -> Result<(), String> {
-    let layout = railgun::npu::trunk::ArenaLayout::new(ROWS)?;
+    let layout = railgun::npu::trunk::ArenaLayout::new(rows())?;
     // Valid zero operands/program, but a deliberately impossible chain budget:
     // EXEC_CMD must return before its 1 ns deadline can be checked. This exercises
     // production watchdog cancellation, not an environment-dependent test shim.
@@ -539,7 +548,7 @@ fn watchdog_negative(
                 shape,
                 pdi,
                 txn,
-                padded_rows: ROWS,
+                padded_rows: rows(),
                 pitch: shape.pitch(),
             }],
             vec![LayerPanels {
@@ -548,7 +557,7 @@ fn watchdog_negative(
                 panels,
             }],
             1,
-            ROWS,
+            rows(),
             pci,
             OpenOptions {
                 watchdog: Duration::from_nanos(1),
@@ -567,7 +576,7 @@ fn watchdog_negative(
         let resumed = at(None, "negative-timeout-resume-event", hip.system_event())?;
         let start = Instant::now();
         let seq = at(None, "negative-timeout-kick", unsafe {
-            runtime.kick(0, shape, 0, ROWS, stream.raw())
+            runtime.kick(0, shape, 0, rows(), stream.raw())
         })?;
         at(None, "negative-timeout-wait-enqueue", unsafe {
             runtime.wait_gpu(seq, stream.raw())
@@ -789,7 +798,7 @@ fn coexistence(reps: usize) -> Result<(), String> {
     let d_in = at(
         None,
         "build-in",
-        gemm_g80::build_panel_program_rowmajor(rows, PANEL_N, 0),
+        gemm_g80::build_panel_program_rowmajor(rows, PANEL_N, 0, PANEL_K),
     )?;
     let d_out = at(
         None,
@@ -847,9 +856,10 @@ fn coexistence(reps: usize) -> Result<(), String> {
     Ok(())
 }
 
-const USAGE: &str = "npu-trunk-transport [--pci 0000:c0:00.0] [--shape gdn_in|qsa_in|gdn_out|qsa_o|dense_gdn_in|dense_fa_in]... [--rounds N] [--corun] [--gpu-runtime relay|serving] [--coexist [--reps N]]\n\
+const USAGE: &str = "npu-trunk-transport [--pci 0000:c0:00.0] [--shape gdn_in|qsa_in|gdn_out|qsa_o|dense_gdn_in|dense_fa_in|q35_gdn_in|q35_qsa_in]... [--rows N] [--rounds N] [--corun] [--gpu-runtime relay|serving] [--coexist [--reps N]]\n\
 Default (no --shape/--coexist): 8192 rows, row-major GdnIn + QsaIn (13/11 panels), 2 banks, 20 enqueue-ahead exact rounds/shape FIRST; negatives AFTER include forced chain timeout and bounded GPU release. Prints npu_done->GPU resume event latency; 3 s ready waits, 300 ms chain watchdog, default shim AXI.\n\
---shape selects shapes (repeatable): gdn_out / qsa_o are the K=6144 out-projection programs (N512 panels, 5 panels/chain, own PDI); dense_gdn_in / dense_fa_in are the qwen3.8-27b K=5120 in-projections (N512 panels, 33 / 28 panels/chain, own PDI). Oracle = whole-K int32 sum + bf16_direct, exact on both banks every round.\n\
+--shape selects shapes (repeatable): gdn_out / qsa_o are the K=6144 out-projection programs (N512 panels, 5 panels/chain, own PDI); dense_gdn_in / dense_fa_in are the qwen3.8-27b K=5120 in-projections (N512 panels, 33 / 28 panels/chain, own PDI); q35_gdn_in / q35_qsa_in are the Qwen4-35B-A3B K=2048 in-projections (N1280 panels, 10 / 8 panels/chain, own PDI). Oracle = whole-K int32 sum + bf16_direct, exact on both banks every round.\n\
+--rows N: padded rows per chain (default 8192; a positive multiple of 512).\n\
 --corun: queue 16 GiB of GPU copies per round concurrently with every NPU chain (co-run rate).\n\
 --gpu-runtime: relay (default) uses railgun's GPU resources; serving loads hip-bridge first and uses its streams, kernels, allocations and events for producers/consumers, including co-run and watchdog controls. Different HIP implementations refuse before any cross-runtime work.\n\
 --coexist: second-HwCtx probe (create + config_cu cost, context-switch cost, no transport/HIP).";
@@ -900,6 +910,14 @@ fn main() {
             }
             "--coexist" => coexist = true,
             "--corun" => corun = true,
+            "--rows" => ROWS_CFG.store(
+                value("--rows")
+                    .parse()
+                    .ok()
+                    .filter(|&r: &usize| r >= 512 && r % 512 == 0 && r <= 65536)
+                    .unwrap_or_else(|| usage("--rows needs a multiple of 512 in 512..=65536")),
+                std::sync::atomic::Ordering::Relaxed,
+            ),
             "--shape" => shapes.push(match value("--shape").as_str() {
                 "gdn_in" => Shape::GdnIn,
                 "qsa_in" => Shape::QsaIn,
@@ -907,6 +925,8 @@ fn main() {
                 "qsa_o" => Shape::QsaO,
                 "dense_gdn_in" => Shape::DenseGdnIn,
                 "dense_fa_in" => Shape::DenseFaIn,
+                "q35_gdn_in" => Shape::Q35GdnIn,
+                "q35_qsa_in" => Shape::Q35QsaIn,
                 other => usage(&format!("unknown shape {other:?}")),
             }),
             other => usage(&format!("unknown argument {other:?}")),
@@ -943,7 +963,7 @@ mod tests {
 
     #[test]
     fn consumer_windows_exclude_panel_padding() {
-        for shape in [Shape::GdnIn, Shape::QsaIn] {
+        for shape in [Shape::GdnIn, Shape::QsaIn, Shape::Q35GdnIn, Shape::Q35QsaIn] {
             let columns = consumer_columns(shape);
             assert_eq!(columns[0].start, 0);
             for pair in columns.windows(2) {
@@ -952,7 +972,7 @@ mod tests {
             let live = columns[3].end;
             assert!(live < shape.pitch());
             for window in columns {
-                for row in [0, ROWS - 1] {
+                for row in [0, rows() - 1] {
                     let end = 2 * (row * shape.pitch() + window.end);
                     assert!(end <= 2 * (row * shape.pitch() + live));
                 }
@@ -971,6 +991,7 @@ mod tests {
             assert_eq!((shape.k(), shape.panel_n(), shape.panels()), (6144, 512, 5));
         }
         assert_eq!((Shape::GdnIn.k(), Shape::QsaIn.k()), (2560, 2560));
+        assert_eq!((Shape::Q35GdnIn.k(), Shape::Q35QsaIn.k()), (2048, 2048));
         // 27B dense in-projections: K5120, 16480 live of 16896 (GDN) and 14336 of 14336 (FA).
         for (shape, live) in [(Shape::DenseGdnIn, 16480), (Shape::DenseFaIn, 14336)] {
             assert_eq!(

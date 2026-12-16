@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Route-A PeaceMaker twin source (scripts/pm-hip-twin.sh) of the Flash-Next A-pack fast producers of
-// src/npu_trunk.hip (`npu_trunk_pack_a_bf16`, K=2560, and `npu_trunk_pack_a_bf16_k5120`): the code below is a verbatim copy
-// of the incumbent's a_column (lines 6-11) and pack_a_bf16_fixed (lines 51-123); only the two entry symbols carry the `_pm`
+// src/npu_trunk.hip (`npu_trunk_pack_a_bf16`, K=2560, `npu_trunk_pack_a_bf16_k5120` and `npu_trunk_pack_a_bf16_k2048`): the code below is a verbatim copy
+// of the incumbent's a_column (lines 6-11) and pack_a_bf16_fixed (lines 51-123); only the three entry symbols carry the `_pm`
 // suffix. The sealed `.text` of each twin must equal the incumbent's hipcc `.text` byte for byte (pm-hip-twin.sh
 // `judged_text_check`). The scale snap `ceilf` lowers to `v_ceil_f32` (peacemaker-ir isa/*.tbl row, swept over all 2^32 inputs).
 #include <hip/hip_runtime.h>
@@ -97,4 +97,10 @@ extern "C" __global__ __launch_bounds__(256) void npu_trunk_pack_a_bf16_k5120_pm
     const __half* __restrict__ x, unsigned char* __restrict__ a,
     unsigned int* __restrict__ d, int rows, int k, int padded_rows, int wave_rows) {
     pack_a_bf16_fixed<5120>(x,a,d,rows,padded_rows,wave_rows);
+}
+// Qwen4-35B-A3B NPU trunk in-projections (hidden 2048): 32 VGPRs of halves per lane.
+extern "C" __global__ __launch_bounds__(256) void npu_trunk_pack_a_bf16_k2048_pm(
+    const __half* __restrict__ x, unsigned char* __restrict__ a,
+    unsigned int* __restrict__ d, int rows, int k, int padded_rows, int wave_rows) {
+    pack_a_bf16_fixed<2048>(x,a,d,rows,padded_rows,wave_rows);
 }

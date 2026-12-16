@@ -1113,7 +1113,7 @@ pub fn build_panel_program(rows_max: usize, epilogue: Epilogue) -> Result<ArrayD
     ))
 }
 
-/// K2560 BF16 panel into a fused row-major arena (M padded to 256).
+/// BF16 panel of reduction `k` (`64 * kc`, `kc` in `1..=40`) into a fused row-major arena (M padded to 256).
 /// Build once with col0=0 and advance arg2's base by `panel_col0 * 2`
 /// through `append_run_body` / `append_lean_run_body` for every panel.
 /// The caller must retain the full arena allocation behind that offset.
@@ -1121,7 +1121,13 @@ pub fn build_panel_program_rowmajor(
     rows_max: usize,
     pitch: usize,
     col0: usize,
+    k: usize,
 ) -> Result<ArrayDesign, String> {
+    if k == 0 || k % 64 != 0 || k / 64 > 40 {
+        return Err(format!(
+            "G80 K {k} is not a multiple of 64 in 64..=2560"
+        ));
+    }
     if !(1..=256 * WAVE_M).contains(&rows_max) {
         return Err(format!(
             "G80 rows_max {rows_max} outside 1..={}",
@@ -1137,7 +1143,7 @@ pub fn build_panel_program_rowmajor(
     Ok(design_g80_bf16_layout(
         rows,
         WAVE_N,
-        2560,
+        k,
         Epilogue::Bf16,
         Control::Fast,
         layout,

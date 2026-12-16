@@ -101,8 +101,8 @@ impl Shape {
 }
 
 /// One row-major design per shape, with col0=0; every panel reuses it.
-/// Supply build_panel_program_rowmajor(rows_max, pitch, 0)'s bytes (N1280 shapes) or
-/// build_panel_program_n512(rows_max, pitch, 0, shape.k())'s bytes (N512 shapes: one PDI, hence one hardware context, per K).
+/// Supply build_panel_program_rowmajor(rows_max, pitch, 0, shape.k())'s bytes (N1280 shapes) or
+/// build_panel_program_n512(rows_max, pitch, 0, shape.k())'s bytes (N512 shapes): one PDI, hence one hardware context, per K.
 pub struct PanelProgram {
     pub shape: Shape,
     pub pdi: Vec<u8>,
@@ -136,7 +136,7 @@ pub struct LayerPanels {
 }
 
 /// Per-bank arenas: N1280 shapes use `a` and N512 shapes `a_out`, each sized for the largest K of its open shapes
-/// (`rows * K * 9 / 8` B of packed A: 2880 B per row at K2560, 6912 at K6144, 5760 at K5120), plus one BF16 C arena per
+/// (`rows * K * 9 / 8` B of packed A, i.e. 9 * K / 8 B per row: 2880 B at K2560, 2304 at K2048, 6912 at K6144, 5760 at K5120), plus one BF16 C arena per
 /// shape (row-major at the shape's pitch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArenaLayout {
@@ -1711,7 +1711,7 @@ mod tests {
     #[test]
     fn compacted_qkv_arena_has_eight_panel_windows() {
         let mut l = ArenaLayout::new(8192).unwrap();
-        l.pitches = [10240, 0, 0, 0, 0, 0];
+        l.pitches = [10240, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(l.c_bytes(Shape::GdnIn), 8192 * 10240 * 2);
         assert_eq!(l.c_bytes(Shape::QsaIn), 0);
         for panel in 0..8 {
@@ -1744,14 +1744,14 @@ mod tests {
         }
         assert_eq!(l.c_bytes(Shape::GdnIn), 272_629_760);
         assert_eq!(l.c_bytes(Shape::QsaIn), 230_686_720);
-        // Two banks x (A 8192x2880, GdnIn + QsaIn C, five 4 KiB placeholders): the shipped trunk's pin.
+        // Two banks x (A 8192x2880, GdnIn + QsaIn C, seven 4 KiB placeholders): the shipped trunk's pin.
         let shipped = [
             (Shape::GdnIn, Shape::GdnIn.pitch()),
             (Shape::QsaIn, Shape::QsaIn.pitch()),
         ];
         assert_eq!(
             ArenaLayout::trunk_pinned_bytes(8192, 2, &shipped).unwrap(),
-            1_053_859_840
+            1_053_876_224
         );
         assert!(ArenaLayout::trunk_pinned_bytes(0, 2, &shipped).is_err());
         assert_eq!(ArenaLayout::new(257).unwrap().padded_rows, 512);
@@ -1858,7 +1858,7 @@ mod tests {
         assert_eq!(l.a_out_bytes, 8192 * 6912);
         assert_eq!(
             ArenaLayout::trunk_pinned_bytes(8192, 2, &shapes).unwrap(),
-            2 * (8192 * 5760 + 8192 * (16896 + 14336) * 2 + 5 * 4096)
+            2 * (8192 * 5760 + 8192 * (16896 + 14336) * 2 + 7 * 4096)
         );
     }
     #[test]

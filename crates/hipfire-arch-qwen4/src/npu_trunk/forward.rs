@@ -2,7 +2,7 @@
 //! Calibrated Halo scheduler. Effective off performs no new I/O or allocation.
 use super::*;
 use crate::npu_trunk::{
-    self as trunk, arch_admits_auto, Family, FamilyMask, Shape, FLASH_NEXT, SWITCH,
+    self as trunk, arch_admits_auto, Family, FamilyMask, Shape, TrunkGeometry, SWITCH,
 };
 use hipfire_dispatch::pipeline::{
     execute_gated_delta_net_core_rows, execute_gated_delta_net_uncovered,
@@ -22,6 +22,8 @@ use std::{ffi::c_void, io::Write};
 
 pub(super) struct NpuForward {
     mode: Mode,
+    /// The static geometry (K, family widths, panels, railgun shapes, stage map) this load serves.
+    geom: &'static TrunkGeometry,
     families: FamilyMask,
     request_families: FamilyMask,
     family_override: Option<FamilyMask>,
@@ -108,10 +110,10 @@ fn stream(gpu: &Gpu) -> *mut c_void {
         .as_ref()
         .map_or(std::ptr::null_mut(), |s| s.as_raw())
 }
-fn layout(map: &trunk::ColumnMap, rows: usize) -> NpuBf16Layout {
+fn layout(geom: &TrunkGeometry, map: &trunk::ColumnMap, rows: usize) -> NpuBf16Layout {
     NpuBf16Layout {
         padded_rows: rows.div_ceil(256) * 256,
-        k: 2560,
+        k: geom.k(),
         panels: map.panel_count(),
         n512: false,
     }
@@ -129,15 +131,6 @@ fn family_view<'a>(
             row_pitch_elems: map.padded_cols(),
             col0_elems: col as usize,
         })
-}
-fn transport_shape(shape: Shape) -> railgun::npu::trunk::Shape {
-    use railgun::npu::trunk::Shape as T;
-    match shape {
-        Shape::GdnIn => T::GdnIn,
-        Shape::QsaIn => T::QsaIn,
-        Shape::GdnOut => T::GdnOut,
-        Shape::QsaO => T::QsaO,
-    }
 }
 
 fn parse_family_override(value: &str) -> Result<FamilyMask, String> {
@@ -171,16 +164,17 @@ fn family_names(mask: FamilyMask) -> String {
 }
 
 fn registered_c_view(
+    geom: &TrunkGeometry,
     rt: &NpuTrunkRuntime,
     bank: usize,
     shape: Shape,
     families: FamilyMask,
 ) -> Result<Option<GpuTensor>, Qwen4GpuForwardError> {
-    let map = shape.column_map(families);
+    let map = geom.column_map(shape, families);
     if map.panel_count() == 0 {
         return Ok(None);
     }
-    let arena = rt.c_arena(bank, transport_shape(shape)).map_err(fail)?;
+    let arena = rt.c_arena(bank, geom.transport(shape)).map_err(fail)?;
     // Borrowed metadata only: runtime owns the registration/pages until all
     // bank retirement events complete. Never free this as a GPU allocation.
     Ok(Some(GpuTensor {
@@ -318,6 +312,7 @@ enum PreparedLayers {
 }
 pub(crate) struct PreparedTrunk {
     mode: Mode,
+    geom: &'static TrunkGeometry,
     layers: PreparedLayers,
     download_ms: f64,
     pack_ms: f64,
@@ -333,7 +328,34 @@ impl PreparedTrunk {
     }
 }
 
+/// The trunk route key of a calibration: `stock` or `overlay:<marker>`.
+fn trunk_route_name(default: Option<rdna_compute::TrunkIu4Default>) -> String {
+    default.map_or_else(
+        || "stock".to_owned(),
+        |default| format!("overlay:{}", default.marker()),
+    )
+}
+
+/// Why `auto` has no measured calibration record to bind for `geom` (`None`: it has one). A geometry with no built-in
+/// record (Qwen4-35B-A3B until its measured calibration ships) arms under `auto` only from a calibration file at the
+/// configured path; the forced modes (`emulate`, `on`) are its lab routes.
+fn calibration_record_missing(geom: &TrunkGeometry, route: &str) -> Option<String> {
+    if trunk::builtin_record_for(geom, route).is_some() {
+        return None;
+    }
+    let path = hipfire_config::npu_trunk_calibration_path();
+    let path = std::path::Path::new(&path);
+    (!path.is_file()).then(|| {
+        format!(
+            "{} has no measured calibration record (none built in, none at {}); its trunk is a lab route (npu_trunk=emulate or on)",
+            geom.name,
+            path.display()
+        )
+    })
+}
+
 fn match_calibration(
+    geom: &TrunkGeometry,
     gpu: &Gpu,
     bundle: &Qwen4Bundle,
     route: &str,
@@ -349,7 +371,7 @@ fn match_calibration(
     String,
 > {
     let (mut cal, source) =
-        trunk::load_calibration(hipfire_config::npu_trunk_calibration_path(), route)
+        trunk::load_calibration_for(geom, hipfire_config::npu_trunk_calibration_path(), route)
             .map_err(|e| format!("calibration unavailable: {e}"))?;
     let index = bundle
         .npu_model_index
@@ -382,25 +404,27 @@ fn match_calibration(
         }
     }
     let families = if mode == Mode::Auto {
-        coproc::auto_admission(&FLASH_NEXT, &cal, &key)?
+        coproc::auto_admission(geom.stage, &cal, &key)?
     } else {
         cal.key_matches(&key)?;
-        coproc::select_families(&FLASH_NEXT, &cal).0
+        coproc::select_families(geom.stage, &cal).0
     };
     Ok((cal, key, source, families.into()))
 }
 
 fn pack_stock(
+    geom: &TrunkGeometry,
     mode: Mode,
     raw: Vec<(Shape, Vec<(usize, Vec<u8>)>)>,
     families: FamilyMask,
 ) -> Result<Vec<(Shape, trunk::PackedB, Vec<u8>)>, Qwen4GpuForwardError> {
+    let k = geom.k();
     let refs: Vec<_> = raw
         .iter()
         .map(|(shape, mats)| trunk::LayerTrunkRefs {
             shape: *shape,
-            matrices: shape
-                .column_map(FamilyMask::ALL)
+            matrices: geom
+                .column_map(*shape, FamilyMask::ALL)
                 .parts
                 .iter()
                 .zip(mats)
@@ -408,13 +432,13 @@ fn pack_stock(
                     family,
                     mq6: bytes,
                     m: *m,
-                    k: 2560,
+                    k,
                 })
                 .collect(),
         })
         .collect();
     let packed_trunk =
-        trunk::pack_trunk_with_contract(EpilogueContract::Bf16Direct, &refs, families)
+        trunk::pack_trunk_with_contract(geom, EpilogueContract::Bf16Direct, &refs, families)
             .map_err(fail)?;
     drop(refs);
     let mut packed = Vec::with_capacity(raw.len());
@@ -423,15 +447,15 @@ fn pack_stock(
             panels: Vec::new(),
             ws: Vec::new(),
             scales: Vec::new(),
-            map: shape.column_map(families),
+            map: geom.column_map(shape, families),
         });
         let mut codes = if mode == Mode::Emulate {
-            vec![0u8; b.map.padded_cols() * 2560]
+            vec![0u8; b.map.padded_cols() * k]
         } else {
             Vec::new()
         };
         if mode == Mode::Emulate {
-            let full = shape.column_map(FamilyMask::ALL);
+            let full = geom.column_map(shape, FamilyMask::ALL);
             for &(family, col, width) in &b.map.parts {
                 let i = full
                     .parts
@@ -443,8 +467,8 @@ fn pack_stock(
                 trunk::pack_matrix_direct(
                     bytes,
                     *m,
-                    2560,
-                    &mut codes[col as usize * 2560..(col as usize + m) * 2560],
+                    k,
+                    &mut codes[col as usize * k..(col as usize + m) * k],
                 );
             }
         }
@@ -467,6 +491,14 @@ impl NpuForward {
         if mode.is_off() {
             return Ok(None);
         }
+        // The overlay (or stock) route the trunk's calibration is keyed on.
+        let route = bundle
+            .trunk_overlay
+            .as_ref()
+            .map(|overlay| overlay.default)
+            .or(bundle.config.trunk_iu4_default);
+        // Selected by the eligibility check from the typed profile and the exact model dimensions.
+        let geom_cell = std::cell::Cell::new(None::<&'static TrunkGeometry>);
         let result = coproc::admission::prepare_after_checks(
             || {
                 if *bundle.weights.band_scope()
@@ -474,11 +506,17 @@ impl NpuForward {
                 {
                     return Err(fail("requires the whole-model scope; the NPU trunk refuses pipeline-parallel bands"));
                 }
-                if gpu.arch != "gfx1151"
-                    || !bundle.config.profile.is_flash_next()
-                    || bundle.config.hidden_size != 2560
-                {
-                    return Err(fail("requires Flash-Next family B, K=2560, gfx1151"));
+                if !gpu.arch_caps.is_gfx1151() {
+                    return Err(fail("requires gfx1151"));
+                }
+                // The typed profile AND the exact dimensions (K, layer counts) pick the geometry; any other model
+                // refuses here, before any download, packing or NPU allocation.
+                let geom = TrunkGeometry::for_config(&bundle.config).map_err(fail)?;
+                geom_cell.set(Some(geom));
+                if mode == Mode::Auto {
+                    if let Some(reason) = calibration_record_missing(geom, &trunk_route_name(route)) {
+                        return Err(fail(reason));
+                    }
                 }
                 if mode != Mode::Emulate
                     && (rows != 8192
@@ -491,23 +529,19 @@ impl NpuForward {
                 }
                 // Validate every source before any download, packing or NPU allocation.
                 for l in &bundle.weights.layer_refs {
-                    let (refs, widths) = if let Some(g) = &l.gdn {
-                        (
-                            [&g.qkv, &g.z, &g.in_proj_a, &g.in_proj_b],
-                            [10240, 6144, 48, 48],
-                        )
+                    let (shape, refs) = if let Some(g) = &l.gdn {
+                        (Shape::GdnIn, [&g.qkv, &g.z, &g.in_proj_a, &g.in_proj_b])
                     } else if let Some(q) = &l.attention {
-                        ([&q.q, &q.k, &q.v, &q.indexer_qk], [12288, 512, 512, 640])
+                        (Shape::QsaIn, [&q.q, &q.k, &q.v, &q.indexer_qk])
                     } else {
                         return Err(fail("layer has no trunk projections"));
                     };
-                    for (reference, width) in refs.into_iter().zip(widths) {
+                    for (reference, &family) in refs.into_iter().zip(shape.families()) {
+                        let (width, k) = (geom.family_cols(family), geom.k());
                         let w = bundle.weights.resident(reference)?;
-                        if w.dtype != DType::MQ6G256V2
-                            || reference.shape.as_slice() != [width, 2560]
-                        {
+                        if w.dtype != DType::MQ6G256V2 || reference.shape.as_slice() != [width, k] {
                             return Err(fail(format!(
-                                "{} requires stock MQ6G256V2 [{width},2560]",
+                                "{} requires stock MQ6G256V2 [{width},{k}]",
                                 reference.name
                             )));
                         }
@@ -520,7 +554,7 @@ impl NpuForward {
                     .iter()
                     .map(|l| usize::from(l.gdn.is_none()))
                     .collect();
-                FLASH_NEXT
+                geom.stage
                     .check_model(&kinds, bundle.config.hidden_size)
                     .map_err(fail)?;
                 if mode == Mode::Auto {
@@ -544,24 +578,22 @@ impl NpuForward {
                 }
             },
             |firmware| {
-                let route = bundle
-                    .trunk_overlay
-                    .as_ref()
-                    .map(|overlay| overlay.default)
-                    .or(bundle.config.trunk_iu4_default);
+                let geom = geom_cell
+                    .get()
+                    .expect("eligibility selected the trunk geometry");
                 if mode != Mode::Auto {
                     return Ok((None, FamilyMask::ALL, route));
                 }
-                let trunk_route = route.map_or_else(
-                    || "stock".to_owned(),
-                    |default| format!("overlay:{}", default.marker()),
-                );
+                let trunk_route = trunk_route_name(route);
                 let (cal, key, source, _) =
-                    match_calibration(gpu, bundle, &trunk_route, mode, firmware.as_deref())
+                    match_calibration(geom, gpu, bundle, &trunk_route, mode, firmware.as_deref())
                         .map_err(fail)?;
                 Ok((Some((cal, key, source)), FamilyMask::ALL, route))
             },
             |(matched, families, overlay_route)| {
+                let geom = geom_cell
+                    .get()
+                    .expect("eligibility selected the trunk geometry");
                 let started = Instant::now();
                 let mut raw = Vec::with_capacity(bundle.weights.layer_refs.len());
                 for l in &bundle.weights.layer_refs {
@@ -577,7 +609,7 @@ impl NpuForward {
                         let m = reference.shape[0];
                         let bytes = if mode != Mode::Auto || families.contains(family) {
                             let w = bundle.weights.resident(reference)?;
-                            let mut bytes = vec![0; m * 2560 / 256 * 200];
+                            let mut bytes = vec![0; m * geom.k() / 256 * 200];
                             gpu.hip.memcpy_dtoh(&mut bytes, &w.buf)?;
                             bytes
                         } else {
@@ -590,12 +622,13 @@ impl NpuForward {
                 let download_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let packing_started = Instant::now();
                 let layers = if mode == Mode::Auto {
-                    PreparedLayers::Packed(pack_stock(mode, raw, families)?)
+                    PreparedLayers::Packed(pack_stock(geom, mode, raw, families)?)
                 } else {
                     PreparedLayers::Stock(raw)
                 };
                 let pack_ms = packing_started.elapsed().as_secs_f64() * 1000.0;
                 Ok(Some(PreparedTrunk {
+                    geom,
                     mode,
                     layers,
                     download_ms,
@@ -648,6 +681,7 @@ impl NpuForward {
             return Ok(None);
         };
         let PreparedTrunk {
+            geom,
             mode,
             layers,
             download_ms,
@@ -672,14 +706,11 @@ impl NpuForward {
                     Err(fail(reason))
                 }
             })?;
-        let trunk_route = overlay_route.map_or_else(
-            || "stock".to_owned(),
-            |default| format!("overlay:{}", default.marker()),
-        );
+        let trunk_route = trunk_route_name(overlay_route);
         let matched = if mode == Mode::Auto {
             matched
         } else {
-            match match_calibration(gpu, bundle, &trunk_route, mode, None) {
+            match match_calibration(geom, gpu, bundle, &trunk_route, mode, None) {
                 Ok((cal, key, source, selected)) => {
                     families = selected;
                     Some((cal, key, source))
@@ -694,7 +725,7 @@ impl NpuForward {
             Some((cal, mut key, source)) => {
                 key.trunk_route.clone_from(&trunk_route);
                 cal.key_matches(&key).map_err(fail)?;
-                let n_star = coproc::crossover(&FLASH_NEXT, &cal, families.into());
+                let n_star = coproc::crossover(geom.stage, &cal, families.into());
                 (Some(cal), n_star, Some(key), source)
             }
             None => (None, None, None, "none"),
@@ -715,7 +746,7 @@ impl NpuForward {
         let packing_started = Instant::now();
         let packed = match layers {
             PreparedLayers::Packed(packed) => packed,
-            PreparedLayers::Stock(raw) => pack_stock(mode, raw, families)?,
+            PreparedLayers::Stock(raw) => pack_stock(geom, mode, raw, families)?,
         };
         pack_ms += packing_started.elapsed().as_secs_f64() * 1000.0;
         let started = Instant::now();
@@ -745,7 +776,7 @@ impl NpuForward {
                     npu_panels_bytes += b.panels.iter().map(Vec::len).sum::<usize>();
                     resident.push(LayerPanels {
                         layer: index,
-                        shape: transport_shape(shape),
+                        shape: geom.transport(shape),
                         panels: b.panels,
                     });
                 }
@@ -761,7 +792,7 @@ impl NpuForward {
                 // A geometry depends only on rows and K, not selected columns.
                 let a_bytes = NpuBf16Layout {
                     padded_rows: rows.div_ceil(256) * 256,
-                    k: 2560,
+                    k: geom.k(),
                     panels: 1,
                     n512: false,
                 }
@@ -798,14 +829,14 @@ impl NpuForward {
             pack_ms += started.elapsed().as_secs_f64() * 1000.0;
             let mut gpu_pci: Option<String> = None;
             let runtime = if physical {
-                let programs =
-                    trunk::build_rowmajor_programs_for_families(8192, families).map_err(fail)?;
+                let programs = trunk::build_rowmajor_programs_for_families(geom, 8192, families)
+                    .map_err(fail)?;
                 let programs = programs
                     .per_shape
                     .into_iter()
                     .filter(|p| p.panel_count != 0)
                     .map(|p| PanelProgram {
-                        shape: transport_shape(p.shape),
+                        shape: geom.transport(p.shape),
                         pdi: p.design.pdi,
                         txn: p.design.insts,
                         padded_rows: 8192,
@@ -815,20 +846,13 @@ impl NpuForward {
                 let pci = gpu.hip.device_pci_bus_id(gpu.device_id)?;
                 // Row-adaptive chains: a bank of fewer rows runs the program of its own wave count (the cores' wave loop
                 // count is in the PDI), built on the relay thread the first time that row count is kicked.
-                let cols = [Shape::GdnIn, Shape::QsaIn]
-                    .map(|shape| shape.column_map(families).padded_cols());
-                let builder: TxnBuilder = std::sync::Arc::new(move |shape, rows| {
-                    use railgun::npu::trunk::Shape as T;
-                    let (shape, cols) = match shape {
-                        T::GdnIn => (Shape::GdnIn, cols[0]),
-                        T::QsaIn => (Shape::QsaIn, cols[1]),
-                        T::GdnOut => (Shape::GdnOut, 0),
-                        T::QsaO => (Shape::QsaO, 0),
-                        T::DenseGdnIn | T::DenseFaIn => {
-                            return Err(format!("{shape:?} is not a Flash-Next trunk shape"))
-                        }
-                    };
-                    trunk::build_program_for_rows(shape, cols, rows)
+                let cols = Shape::ALL.map(|shape| geom.column_map(shape, families).padded_cols());
+                let builder: TxnBuilder = std::sync::Arc::new(move |transport, rows| {
+                    let shape = geom.shape_of_transport(transport).ok_or_else(|| {
+                        format!("{transport:?} is not a {} trunk shape", geom.name)
+                    })?;
+                    let cols = if shape.is_out() { 0 } else { cols[shape.index()] };
+                    trunk::build_program_for_rows(geom, shape, cols, rows)
                         .map(|(pdi, txn)| PanelBuild { pdi, txn })
                 });
                 gpu_pci = Some(pci.clone());
@@ -874,12 +898,12 @@ impl NpuForward {
                 .map(|rt| -> Result<_, Qwen4GpuForwardError> {
                     Ok([
                         [
-                            registered_c_view(rt, 0, Shape::GdnIn, families)?,
-                            registered_c_view(rt, 0, Shape::QsaIn, families)?,
+                            registered_c_view(geom, rt, 0, Shape::GdnIn, families)?,
+                            registered_c_view(geom, rt, 0, Shape::QsaIn, families)?,
                         ],
                         [
-                            registered_c_view(rt, 1, Shape::GdnIn, families)?,
-                            registered_c_view(rt, 1, Shape::QsaIn, families)?,
+                            registered_c_view(geom, rt, 1, Shape::GdnIn, families)?,
+                            registered_c_view(geom, rt, 1, Shape::QsaIn, families)?,
                         ],
                     ])
                 })
@@ -911,7 +935,7 @@ impl NpuForward {
                 eprintln!(
                     "{} cal_source={cal_source} host=[{}]",
                     coproc::load_log_line(
-                        &FLASH_NEXT,
+                        geom.stage,
                         cal,
                         &coproc::LoadLogKey {
                             current: key,
@@ -919,8 +943,8 @@ impl NpuForward {
                             families: families.into(),
                         },
                         n_star,
-                        &coproc::plan(&FLASH_NEXT, cal, families.into(), 16384),
-                        &coproc::plan(&FLASH_NEXT, cal, families.into(), 65536)
+                        &coproc::plan(geom.stage, cal, families.into(), 16384),
+                        &coproc::plan(geom.stage, cal, families.into(), 65536)
                     ),
                     trunk::host_facts(gpu_pci.as_deref())
                 );
@@ -941,6 +965,7 @@ impl NpuForward {
             let request_families =
                 intersect_families(family_override.unwrap_or(families), families);
             Ok(Some(Self {
+                geom,
                 mode,
                 families,
                 request_families,
@@ -977,6 +1002,12 @@ impl NpuForward {
             }
         }
         result
+    }
+    /// The static geometry this load serves (K, family widths, panels, railgun transport shapes, stage map). The
+    /// layer-op wiring outside this module reads it.
+    #[allow(dead_code)]
+    pub(super) fn geometry(&self) -> &'static TrunkGeometry {
+        self.geom
     }
     /// Pairs run layer-major through the pair executor: `on`/`auto` on the NPU,
     /// `emulate` with the GPU twin projection in its place.
@@ -1059,14 +1090,15 @@ impl NpuForward {
         let cal = snapshot
             .map(|snapshot| &snapshot.calibration)
             .or(self.calibration.as_ref());
+        let stage = self.geom.stage;
         let selected = self.family_override.unwrap_or_else(|| match cal {
             Some(cal) if self.mode == Mode::Auto => FamilyMask::from(coproc::choose_families(
-                &FLASH_NEXT,
+                stage,
                 cal,
                 self.families.into(),
                 rows,
             )),
-            Some(cal) => coproc::select_families(&FLASH_NEXT, cal).0.into(),
+            Some(cal) => coproc::select_families(stage, cal).0.into(),
             None => self.families,
         });
         self.request_families = intersect_families(selected, self.families);
@@ -1079,7 +1111,7 @@ impl NpuForward {
             match self.n_star_cache {
                 Some((g, mask, star)) if g == generation && mask == families => star,
                 _ => {
-                    let star = coproc::crossover(&FLASH_NEXT, cal, families.into());
+                    let star = coproc::crossover(stage, cal, families.into());
                     self.n_star_cache = Some((generation, families, star));
                     star
                 }
@@ -1088,11 +1120,12 @@ impl NpuForward {
             Some(0)
         };
         let executable = admitted_plan(
-            request_plan(cal, self.mode, families, n_star, rows),
+            self.geom,
+            request_plan(self.geom, cal, self.mode, families, n_star, rows),
             &mut self.adaptive,
             |planned| {
                 coproc::executable_plan_for(
-                    &FLASH_NEXT,
+                    stage,
                     cal,
                     families.into(),
                     planned,
@@ -1102,7 +1135,7 @@ impl NpuForward {
             },
         );
         if self.mode == Mode::Auto {
-            let line = coproc::request_log_line(&FLASH_NEXT, rows, &executable);
+            let line = coproc::request_log_line(stage, rows, &executable);
             let rest = line
                 .strip_prefix(&format!("npu-trunk: rows={rows}"))
                 .unwrap_or(&line);
@@ -1196,14 +1229,18 @@ impl NpuForward {
     fn qkv_view(&self, gpu: &Gpu, step: &Step<'_>) -> Result<GpuTensor, Qwen4GpuForwardError> {
         match step {
             Step::GatedDeltaNet(op) => {
-                let mut qkv = op.projection.sub_offset(0, op.rows * 10240);
+                let mut qkv = op
+                    .projection
+                    .sub_offset(0, op.rows * self.geom.family_cols(Family::GdnQkv));
                 // Match the core's native projection dtype, including chunk-off.
                 if gdn_qkv_projection_bf16(gpu, op) {
                     qkv.dtype = DType::BF16;
                 }
                 Ok(qkv)
             }
-            Step::IndexedAttention(op) => Ok(op.qgate_scratch.sub_offset(0, op.rows * 12288)),
+            Step::IndexedAttention(op) => Ok(op
+                .qgate_scratch
+                .sub_offset(0, op.rows * self.geom.family_cols(Family::QsaQ))),
             _ => Err(fail("expected mixer step")),
         }
     }
@@ -1212,7 +1249,7 @@ impl NpuForward {
             .layers
             .iter()
             .find(|l| l.shape == shape)
-            .expect("Flash-Next shape")
+            .expect("trunk shape")
             .map
     }
     fn destinations<'a>(
@@ -1262,7 +1299,7 @@ impl NpuForward {
             _ => return Err(fail("pack expected mixer")),
         };
         let map = self.shape_map(shape);
-        let x = gpu.rotate_x_mq_batched_f16(input, 2560, rows)?;
+        let x = gpu.rotate_x_mq_batched_f16(input, self.geom.k(), rows)?;
         if let Some(event) = prep_end {
             gpu.hip.event_record(event, gpu.active_stream.as_ref())?;
         }
@@ -1278,12 +1315,12 @@ impl NpuForward {
                 .ok_or_else(|| fail("runtime missing"))?;
             // The A stream is laid out for the bank's own wave count: the chain the relay runs for this kick has exactly that
             // many waves (`chain_rows` is the one decision both sides use).
-            let padded = rt.chain_rows(transport_shape(shape), rows);
+            let padded = rt.chain_rows(self.geom.transport(shape), rows);
             unsafe {
                 gpu.npu_trunk_pack_a_bf16_ptr(
                     &x,
                     rows,
-                    layout(map, padded),
+                    layout(self.geom, map, padded),
                     rt.a_arena(bank).map_err(fail)?.device as *mut c_void,
                     &self.scales[bank],
                 )?;
@@ -1292,7 +1329,7 @@ impl NpuForward {
             gpu.npu_trunk_pack_a_bf16(
                 &x,
                 rows,
-                layout(map, rows),
+                layout(self.geom, map, rows),
                 &self.emulation.as_ref().expect("emulate scratch").a,
                 &self.scales[bank],
             )?;
@@ -1322,7 +1359,7 @@ impl NpuForward {
             &twin.scales,
             &self.scales[0],
             &scratch.sums,
-            layout(&l.map, rows),
+            layout(self.geom, &l.map, rows),
             rows,
             l.map.padded_cols(),
             &outs,
@@ -1649,10 +1686,11 @@ impl NpuForward {
             }
             let span_ms = gpu.hip.event_elapsed_ms(set.pair_start(), set.pair_end())? as f64;
             let pending = set.pending.take().expect("completed sample");
+            let stage = self.geom.stage;
             let model = coproc::pair_model(
-                &FLASH_NEXT,
+                stage,
                 rates.prior(),
-                coproc::Moved::of(&FLASH_NEXT, pending.mask.into()),
+                coproc::Moved::of(stage, pending.mask.into()),
                 pending.rows,
                 pending.prefixes,
                 &pending.kinds,
@@ -1667,19 +1705,19 @@ impl NpuForward {
             // The pair loses to GPU-only once the GPU's measured waits on the NPU exceed what pairing saves it. Both
             // sides avoid the model's prefix-dependent terms, so the model's error at depth cannot trip the guard.
             let savings = coproc::pair_model(
-                &FLASH_NEXT,
+                stage,
                 &snapshot.calibration,
-                coproc::Moved::of(&FLASH_NEXT, pending.mask.into()),
+                coproc::Moved::of(stage, pending.mask.into()),
                 pending.rows,
                 pending.prefixes,
                 &pending.kinds,
             )
             .savings_ms;
             if self.sample_log || self.trace.is_some() {
-                let moved = coproc::Moved::of(&FLASH_NEXT, pending.mask.into());
+                let moved = coproc::Moved::of(stage, pending.mask.into());
                 let planned = pending.planned.as_ref().map_or_else(|| "planned=n/a".to_owned(), |(generation, cal)| {
-                    let m = coproc::pair_model(&FLASH_NEXT, cal, moved, pending.rows, pending.prefixes, &pending.kinds);
-                    let t = coproc::pair_time_moved(&FLASH_NEXT, cal, moved, pending.rows[0], pending.prefixes[0], pending.rows[1], pending.prefixes[1]);
+                    let m = coproc::pair_model(stage, cal, moved, pending.rows, pending.prefixes, &pending.kinds);
+                    let t = coproc::pair_time_moved(stage, cal, moved, pending.rows[0], pending.prefixes[0], pending.rows[1], pending.prefixes[1]);
                     format!("planned(gen{generation}) npu={:.1} window={:.1} wait={:.1} pair={:.1} gpu_only={:.1} saving={:.1}",
                         m.npu_ms, m.window_ms, t.stall + t.fill, t.t, m.gpu_only_ms, m.savings_ms)
                 });
@@ -1888,7 +1926,7 @@ impl NpuForward {
         let seq = unsafe {
             rt.kick_panels(
                 layer,
-                transport_shape(self.layers[layer].shape),
+                self.geom.transport(self.layers[layer].shape),
                 bank,
                 program.rows,
                 panels,
@@ -2724,19 +2762,20 @@ fn finish_bank(
 /// The request's executable plan. `auto` arms it from the crossover `n_star`; the forced modes (`on`, `emulate`)
 /// take the planner's pairs from the first row.
 fn request_plan(
+    geom: &TrunkGeometry,
     cal: &coproc::Calibration,
     mode: Mode,
     families: FamilyMask,
     n_star: Option<usize>,
     rows: usize,
 ) -> coproc::Plan {
-    let planned = coproc::plan_executable(&FLASH_NEXT, cal, families.into(), rows);
+    let planned = coproc::plan_executable(geom.stage, cal, families.into(), rows);
     let armed = if families.is_empty() {
         None
     } else {
         armed_from(mode, n_star)
     };
-    coproc::executable_plan_for(&FLASH_NEXT, cal, families.into(), &planned, rows, armed)
+    coproc::executable_plan_for(geom.stage, cal, families.into(), &planned, rows, armed)
 }
 /// The row the executable plan arms pairs from: the crossover `n_star` in `auto`, the first row in the forced modes.
 fn armed_from(mode: Mode, n_star: Option<usize>) -> Option<usize> {
@@ -2750,6 +2789,7 @@ fn armed_from(mode: Mode, n_star: Option<usize>) -> Option<usize> {
 /// count and at most [`MAX_ADAPTIVE_CONTEXTS`] per load (the max-window budget, [`coproc::admit_wave_budget`]). Every
 /// mode applies it, so `on` and `emulate` demote the same pairs.
 fn admitted_plan(
+    geom: &TrunkGeometry,
     executable: coproc::Plan,
     admitted: &mut Vec<usize>,
     replan: impl Fn(&coproc::Plan) -> coproc::Plan,
@@ -2758,7 +2798,7 @@ fn admitted_plan(
         executable,
         admitted,
         MAX_ADAPTIVE_CONTEXTS,
-        |rows| padded_rows_of(transport_shape(Shape::GdnIn), rows),
+        |rows| padded_rows_of(geom.transport(Shape::GdnIn), rows),
         replan,
     )
 }
@@ -2789,7 +2829,7 @@ pub(super) fn pair_rows(remaining: usize, chunk: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::npu_trunk::load_calibration;
+    use crate::npu_trunk::{load_calibration, FLASH_NEXT, FLASH_NEXT_GEOM};
     use hipfire_runtime::coproc::Calibration;
     #[test]
     fn two_hip_runtime_guard_uses_live_symbol_identity() {
@@ -2911,7 +2951,7 @@ mod tests {
         for bits in 0..=u8::MAX {
             let mask = FamilyMask::from_bits(bits);
             for shape in Shape::ALL {
-                let map = shape.column_map(mask);
+                let map = FLASH_NEXT_GEOM.column_map(shape, mask);
                 let tensor = GpuTensor {
                     buf: unsafe {
                         hip_bridge::DeviceBuffer::from_raw(
@@ -2931,7 +2971,7 @@ mod tests {
                             (view.col0_elems, view.row_pitch_elems),
                             (col, map.padded_cols())
                         );
-                        col += family.cols();
+                        col += FLASH_NEXT_GEOM.family_cols(family);
                     }
                 }
                 assert_eq!(map.panel_count(), col.div_ceil(1280));
@@ -3058,7 +3098,7 @@ mod tests {
     #[test]
     fn arena_family_windows_never_include_padding() {
         for (shape, live, pitch) in [(Shape::GdnIn, 16480, 16640), (Shape::QsaIn, 13952, 14080)] {
-            let map = shape.column_map(FamilyMask::ALL);
+            let map = FLASH_NEXT_GEOM.column_map(shape, FamilyMask::ALL);
             assert_eq!(map.padded_cols(), pitch);
             assert_eq!(
                 map.parts.last().map(|&(_, col, width)| col + width),
@@ -3396,7 +3436,7 @@ mod tests {
         let families = FamilyMask::from(coproc::select_families(&FLASH_NEXT, &cal).0);
         let star = coproc::crossover(&FLASH_NEXT, &cal, families.into());
         let pairs = |mode: Mode, rows: usize| {
-            let plan = request_plan(&cal, mode, families, star, rows);
+            let plan = request_plan(&FLASH_NEXT_GEOM, &cal, mode, families, star, rows);
             let mut at = 0;
             let mut out = Vec::new();
             while at < rows {
@@ -3422,7 +3462,7 @@ mod tests {
         assert!(pairs(Mode::Auto, 4096).is_empty());
         assert_eq!(
             planned_banks(
-                &request_plan(&cal, Mode::On, families, star, 9319),
+                &request_plan(&FLASH_NEXT_GEOM, &cal, Mode::On, families, star, 9319),
                 0,
                 0,
                 9319,
@@ -3440,8 +3480,15 @@ mod tests {
         .unwrap();
         for names in ["qkv", "zab", "q", "kvidx", "qkv,q", "all"] {
             let mask = parse_family_override(names).unwrap();
-            let on = request_plan(&cal, Mode::On, mask, None, 16384);
-            let emulate = request_plan(&cal, Mode::Emulate, mask, Some(usize::MAX), 16384);
+            let on = request_plan(&FLASH_NEXT_GEOM, &cal, Mode::On, mask, None, 16384);
+            let emulate = request_plan(
+                &FLASH_NEXT_GEOM,
+                &cal,
+                Mode::Emulate,
+                mask,
+                Some(usize::MAX),
+                16384,
+            );
             assert_eq!(on, emulate, "{names}");
             assert_eq!(
                 on,
@@ -3457,7 +3504,7 @@ mod tests {
             );
         }
         for mode in [Mode::Auto, Mode::On, Mode::Emulate] {
-            let plan = request_plan(&cal, mode, FamilyMask::NONE, Some(0), 16384);
+            let plan = request_plan(&FLASH_NEXT_GEOM, &cal, mode, FamilyMask::NONE, Some(0), 16384);
             assert!(plan
                 .steps
                 .iter()
@@ -3482,14 +3529,14 @@ mod tests {
                     coproc::Step::Pipe { a, b } => vec![a.len(), b.len()],
                     coproc::Step::Gpu { .. } => Vec::new(),
                 })
-                .map(|rows| padded_rows_of(transport_shape(Shape::GdnIn), rows))
+                .map(|rows| padded_rows_of(FLASH_NEXT_GEOM.transport(Shape::GdnIn), rows))
                 .filter(|&rows| rows < coproc::CHUNK)
                 .collect::<Vec<_>>()
         };
         let (mut admitted, mut demoted) = (Vec::new(), 0);
         for rows in (8704..16384).step_by(256) {
-            let full = request_plan(&cal, Mode::Auto, families, star, rows);
-            let got = admitted_plan(full.clone(), &mut admitted, |kept| {
+            let full = request_plan(&FLASH_NEXT_GEOM, &cal, Mode::Auto, families, star, rows);
+            let got = admitted_plan(&FLASH_NEXT_GEOM, full.clone(), &mut admitted, |kept| {
                 coproc::executable_plan(&FLASH_NEXT, &cal, kept, rows, armed_from(Mode::Auto, star))
             });
             assert!(admitted.len() <= MAX_ADAPTIVE_CONTEXTS, "{rows}");
@@ -3507,10 +3554,10 @@ mod tests {
         assert_eq!(admitted.len(), MAX_ADAPTIVE_CONTEXTS);
         assert!(demoted > 0);
         // An admitted wave count keeps its rebalanced pair.
-        let nine = request_plan(&cal, Mode::Auto, families, star, 9319);
+        let nine = request_plan(&FLASH_NEXT_GEOM, &cal, Mode::Auto, families, star, 9319);
         let mut first = Vec::new();
         assert_eq!(
-            admitted_plan(nine.clone(), &mut first, |_| unreachable!()),
+            admitted_plan(&FLASH_NEXT_GEOM, nine.clone(), &mut first, |_| unreachable!()),
             nine
         );
         assert_eq!(first, vec![4864]);

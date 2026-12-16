@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Flash-Next calibration identity: the compiled-in measured Halo records, the model trunk index digest and the
-//! host facts a record is keyed on. The schema-4 record itself is `hipfire_runtime::coproc::calibration`.
-use super::{arch_admits_auto, shapes::FLASH_NEXT, SWITCH};
+//! Trunk calibration identity (Flash-Next and Qwen4-35B-A3B): the compiled-in measured Halo records, the model trunk
+//! index digest and the host facts a record is keyed on. The schema-4 record itself is `hipfire_runtime::coproc::calibration`.
+use super::{
+    arch_admits_auto,
+    shapes::{GeometryId, TrunkGeometry, FLASH_NEXT_GEOM},
+    SWITCH,
+};
 use hipfire_runtime::coproc::calibration::model_trunk_index_sha256;
 use hipfire_runtime::coproc::{Calibration, Mode};
 use std::{fs, path::Path};
 
-/// The compiled-in measured Halo record of a trunk route (`stock` or the overlay).
+/// The compiled-in measured Halo record of a Flash-Next trunk route (`stock` or the overlay).
 pub fn builtin_record(route: &str) -> &'static str {
     match route {
         "stock" => include_str!("calibrations/halo-xdna2-stock-v2.json"),
@@ -14,13 +18,46 @@ pub fn builtin_record(route: &str) -> &'static str {
     }
 }
 
-/// The calibration at `path`, else the built-in record of `route`, validated against [`FLASH_NEXT`]. Only a
+/// The compiled-in measured Halo record of `route` for `geom`; `None` when the geometry has none. Qwen4-35B-A3B has no
+/// built-in record until its measured calibration (`calibrations/halo-xdna2-35b-a3b-v1.json`) is added here: a trunk
+/// with nothing to bind never arms under `auto`.
+pub fn builtin_record_for(geom: &TrunkGeometry, route: &str) -> Option<&'static str> {
+    match geom.id {
+        GeometryId::FlashNext => Some(builtin_record(route)),
+        GeometryId::Qwen4_35bA3b => None,
+    }
+}
+
+/// The Flash-Next calibration at `path`, else the built-in record of `route`, validated against its stage map. Only a
 /// missing file falls back; invalid/unreadable files are authoritative.
 pub fn load_calibration(
     path: impl AsRef<Path>,
     route: &str,
 ) -> Result<(Calibration, &'static str), String> {
-    Calibration::load_with_builtin(path, &FLASH_NEXT, builtin_record(route))
+    load_calibration_for(&FLASH_NEXT_GEOM, path, route)
+}
+
+/// [`load_calibration`] for `geom`. A geometry without a built-in record ([`builtin_record_for`]) needs the file: its
+/// absence is an error naming the path, never an invented record.
+pub fn load_calibration_for(
+    geom: &TrunkGeometry,
+    path: impl AsRef<Path>,
+    route: &str,
+) -> Result<(Calibration, &'static str), String> {
+    match builtin_record_for(geom, route) {
+        Some(builtin) => Calibration::load_with_builtin(path, geom.stage, builtin),
+        None => {
+            let path = path.as_ref();
+            if matches!(fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                return Err(format!(
+                    "no measured {} calibration record (route {route}): no built-in record and no file at {}",
+                    geom.name,
+                    path.display()
+                ));
+            }
+            Calibration::load(path, geom.stage).map(|cal| (cal, "file"))
+        }
+    }
 }
 
 /// Host facts the armed `npu-trunk:` line reports so stock-kernel reports are triageable:
@@ -103,20 +140,28 @@ pub(crate) const TRUNK_ROWS_MAX: usize = 8192;
 #[cfg(target_os = "linux")]
 pub(crate) const TRUNK_BANKS: usize = 2;
 
-/// Bytes the armed trunk pins against `RLIMIT_MEMLOCK` (userptr arenas of both banks), computed by
+/// Bytes the armed Flash-Next trunk pins against `RLIMIT_MEMLOCK` (userptr arenas of both banks), computed by
 /// the layout code the transport open itself uses, for the serving 8192-row, all-family programs.
 #[cfg(target_os = "linux")]
 pub fn trunk_pin_bytes() -> u64 {
+    trunk_pin_bytes_for(&FLASH_NEXT_GEOM)
+}
+
+/// [`trunk_pin_bytes`] for `geom`'s input shapes (its all-family programs at the serving rows and banks).
+#[cfg(target_os = "linux")]
+pub fn trunk_pin_bytes_for(geom: &TrunkGeometry) -> u64 {
     use super::shapes::{FamilyMask, Shape};
     use railgun::npu::trunk::{ArenaLayout, Shape as Transport};
-    let programs: Vec<(Transport, usize)> = [
-        (Shape::GdnIn, Transport::GdnIn),
-        (Shape::QsaIn, Transport::QsaIn),
-    ]
-    .into_iter()
-    .map(|(shape, transport)| (transport, shape.column_map(FamilyMask::ALL).padded_cols()))
-    .filter(|&(_, pitch)| pitch != 0)
-    .collect();
+    let programs: Vec<(Transport, usize)> = Shape::ALL
+        .into_iter()
+        .map(|shape| {
+            (
+                geom.transport(shape),
+                geom.column_map(shape, FamilyMask::ALL).padded_cols(),
+            )
+        })
+        .filter(|&(_, pitch)| pitch != 0)
+        .collect();
     ArenaLayout::trunk_pinned_bytes(TRUNK_ROWS_MAX, TRUNK_BANKS, &programs)
         .expect("serving trunk rows are a valid layout") as u64
 }
@@ -142,6 +187,7 @@ pub fn model_index_identity(
 
 #[cfg(test)]
 mod builtin_tests {
+    use super::super::shapes::FLASH_NEXT;
     use super::*;
     use hipfire_runtime::coproc::*;
 
@@ -369,6 +415,7 @@ mod builtin_tests {
 
 #[cfg(test)]
 mod trunk_index_tests {
+    use super::super::shapes::FLASH_NEXT;
     use super::*;
     use hipfire_runtime::coproc::calibration_key;
     use hipfire_runtime::hfq::HfqFile;
@@ -758,6 +805,40 @@ mod trunk_index_tests {
     }
 }
 
+#[cfg(test)]
+mod geometry_tests {
+    use super::super::shapes::QWEN4_35B_GEOM;
+    use super::*;
+
+    #[test]
+    fn q35_has_no_builtin_record_so_a_missing_file_is_an_error() {
+        for route in ["stock", "overlay:gfx1151-zab-v1"] {
+            assert_eq!(builtin_record_for(&QWEN4_35B_GEOM, route), None);
+            let err =
+                load_calibration_for(&QWEN4_35B_GEOM, "/nonexistent/npu-trunk-35b.json", route)
+                    .unwrap_err();
+            assert!(
+                err.contains("Qwen4-35B-A3B") && err.contains("no built-in record"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn flash_next_keeps_its_builtin_records() {
+        for route in ["stock", "overlay:gfx1151-zab-v1"] {
+            assert_eq!(
+                builtin_record_for(&FLASH_NEXT_GEOM, route),
+                Some(builtin_record(route))
+            );
+            let (_, source) =
+                load_calibration_for(&FLASH_NEXT_GEOM, "/nonexistent/npu-trunk.json", route)
+                    .unwrap();
+            assert_eq!(source, "builtin");
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod host_facts_tests {
     use super::*;
@@ -873,8 +954,8 @@ mod pin_tests {
 
     #[test]
     fn serving_trunk_pins_two_banks_of_userptr_arenas() {
-        // 2 x (A 8192x2880 + GdnIn C 272,629,760 + QsaIn C 230,686,720 + five 4 KiB pages).
-        assert_eq!(trunk_pin_bytes(), 1_053_859_840);
+        // 2 x (A 8192x2880 + GdnIn C 272,629,760 + QsaIn C 230,686,720 + seven 4 KiB pages).
+        assert_eq!(trunk_pin_bytes(), 1_053_876_224);
         assert_eq!(bounded_memlock_bytes(trunk_pin_bytes()), 1_318_060_032);
     }
 }

@@ -4041,13 +4041,75 @@ fn g80_bf16_rowmajor_builder_bounds() {
         (256, 16640, 1),
         (256, 16640, 16640),
     ] {
-        assert!(build_panel_program_rowmajor(rows, pitch, col0).is_err());
+        assert!(build_panel_program_rowmajor(rows, pitch, col0, 2560).is_err());
     }
     for pitch in [14080, 16640] {
-        let d = build_panel_program_rowmajor(65536, pitch, 0).unwrap();
+        let d = build_panel_program_rowmajor(65536, pitch, 0, 2560).unwrap();
         assert_eq!(d.args[2].bytes, 65536 * pitch * 2);
         assert_eq!(d.waves(), 256);
     }
+}
+
+#[test]
+fn g80_bf16_rowmajor_builder_k_bounds() {
+    use peacemaker_npu::kernels::gemm_g80::build_panel_program_rowmajor;
+    for k in [0, 1, 63, 2561, 2624, 2560 + 64] {
+        assert!(build_panel_program_rowmajor(256, 16640, 0, k).is_err(), "k={k}");
+    }
+    for k in [64, 2048, 2560] {
+        assert!(build_panel_program_rowmajor(256, 16640, 0, k).is_ok(), "k={k}");
+    }
+}
+
+/// K2048 (kc 32) row-major builder: simulator output bytes equal the `bf16_direct` twin over the limb x sign x tie fixture.
+#[test]
+fn g80_bf16_rowmajor_k2048_limb_fixture_matches_bf16_direct() {
+    use peacemaker_npu::kernels::gemm_g80::{
+        build_panel_program_rowmajor, pack_a_bf16, pack_b_bf16,
+    };
+    use peacemaker_npu::kernels::w8a8_epi::bf16_direct;
+    let (m, k, pitch, col0) = (256, 2048, 14080, 0);
+    let d = build_panel_program_rowmajor(m, pitch, col0, k).unwrap();
+    let mut a = vec![0i8; m * k];
+    for t in 0..m {
+        let s = limb_sum(t, k) as i64;
+        let base = s / k as i64;
+        let rem = (s - base * k as i64).unsigned_abs() as usize;
+        let step = if s < 0 { -1 } else { 1 };
+        for kk in 0..k {
+            a[t * k + kk] = (base + if kk < rem { step } else { 0 }) as i8;
+        }
+    }
+    let mut b = vec![0i8; k * N];
+    for kk in 0..k {
+        for j in 0..N {
+            b[kk * N + j] = OUT_BCOL[j % 8] as i8;
+        }
+    }
+    let ds = out_token_scales(m, 0);
+    let ss = out_feature_scales(N, 1);
+    let mut expected = vec![POISON; d.args[2].bytes];
+    for row in 0..d.waves() * WAVE_M {
+        for col in 0..N {
+            let bits = if row < m {
+                let (sm, se) = ss[col];
+                let (dm, de) = ds[row];
+                bf16_direct(OUT_BCOL[col % 8] * limb_sum(row, k), sm, se, dm, de)
+            } else {
+                0
+            };
+            let off = 2 * (row * pitch + col0 + col);
+            expected[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    let mut args = vec![
+        pack_a_bf16(&d, &a, &ds),
+        pack_b_bf16(&d, &b, &ss),
+        vec![POISON; d.args[2].bytes],
+    ];
+    let mut sim = fresh(&d);
+    sim.submit(&d.insts, &mut args).unwrap();
+    assert_eq!(args[2], expected, "K2048 rowmajor limb fixture");
 }
 
 /// Exercise the maximal 256-wave deployment with one output allocation, not

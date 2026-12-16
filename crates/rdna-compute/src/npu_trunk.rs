@@ -244,7 +244,7 @@ impl Gpu {
         a: *mut c_void,
         d: &GpuTensor,
     ) -> HipResult<()> {
-        let fast = matches!(layout.k, 2560 | 5120) && self.arch_caps.is_gfx1151();
+        let fast = matches!(layout.k, 2048 | 2560 | 5120) && self.arch_caps.is_gfx1151();
         let route = if fast {
             PackRoute::Pm
         } else {
@@ -267,17 +267,19 @@ impl Gpu {
         }
         need(x, rows * layout.k * 2)?;
         need(d, rows * 4)?;
-        if route != PackRoute::Scalar && !matches!(layout.k, 2560 | 5120) {
+        if route != PackRoute::Scalar && !matches!(layout.k, 2048 | 2560 | 5120) {
             return Err(HipError::new(
                 1,
-                "npu trunk: fast pack supports K 2560 / 5120",
+                "npu trunk: fast pack supports K 2048 / 2560 / 5120",
             ));
         }
         let fast = route != PackRoute::Scalar;
         let symbol = match (route, layout.k) {
             (PackRoute::Scalar, _) => "npu_trunk_pack_a_bf16_old",
+            (PackRoute::Hipcc, 2048) => "npu_trunk_pack_a_bf16_k2048",
             (PackRoute::Hipcc, 2560) => "npu_trunk_pack_a_bf16",
             (PackRoute::Hipcc, _) => "npu_trunk_pack_a_bf16_k5120",
+            (PackRoute::Pm, 2048) => "npu_trunk_pack_a_bf16_k2048_pm",
             (PackRoute::Pm, 2560) => "npu_trunk_pack_a_bf16_pm",
             (PackRoute::Pm, _) => "npu_trunk_pack_a_bf16_k5120_pm",
         };

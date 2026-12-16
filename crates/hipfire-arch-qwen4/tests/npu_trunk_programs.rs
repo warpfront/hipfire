@@ -4,7 +4,8 @@
 //! Nothing here runs the simulator or touches a device.
 use hipfire_arch_qwen4::npu_trunk::{
     build_out_programs, build_programs, build_programs_for_families, Family, FamilyMask,
-    NpuPrograms, Shape, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, TRUNK_K,
+    NpuPrograms, Shape, FLASH_NEXT_GEOM, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, QWEN4_35B_GEOM,
+    TRUNK_K,
 };
 use hipfire_runtime::coproc::EpilogueContract;
 
@@ -41,7 +42,7 @@ fn expected_panels(shape: Shape, selected: FamilyMask) -> (usize, usize) {
         .families()
         .iter()
         .filter(|&&f| selected.contains(f))
-        .map(|f| f.cols())
+        .map(|&f| FLASH_NEXT_GEOM.family_cols(f))
         .sum();
     (
         useful.div_ceil(PANEL_COLS),
@@ -214,7 +215,7 @@ fn masked_programs_follow_the_column_map_panel_counts() {
             let progs = build_programs_for_families(EpilogueContract::Bf16Direct, rows, m).unwrap();
             check(&progs, rows, m, name);
             for shape in Shape::ALL {
-                let map = shape.column_map(m);
+                let map = FLASH_NEXT_GEOM.column_map(shape, m);
                 let p = progs.get(shape);
                 assert_eq!(
                     (p.panel_count, p.padded_cols),
@@ -229,7 +230,7 @@ fn masked_programs_follow_the_column_map_panel_counts() {
             }
         }
     }
-    // Hand-checked values independent of Family::cols().
+    // Hand-checked values independent of TrunkGeometry::family_cols().
     let p = build_programs_for_families(EpilogueContract::Bf16Direct, 256, mask(&[GdnA, GdnB]))
         .unwrap();
     assert_eq!(
@@ -351,4 +352,26 @@ fn out_programs_are_k6144_n512_with_their_own_pdi() {
         );
     }
     let _ = (PANEL_COLS, TRUNK_K);
+}
+
+#[test]
+fn rowmajor_programs_follow_the_geometry() {
+    use Family::*;
+    // Hand-checked numbers (not derived from the API under test).
+    assert_eq!(FLASH_NEXT_GEOM.k(), 2560);
+    assert_eq!(QWEN4_35B_GEOM.k(), 2048);
+    assert_eq!(FLASH_NEXT_GEOM.pitch(Shape::GdnIn), 16640);
+    assert_eq!(FLASH_NEXT_GEOM.pitch(Shape::QsaIn), 14080);
+    assert_eq!(QWEN4_35B_GEOM.pitch(Shape::GdnIn), 12800);
+    assert_eq!(QWEN4_35B_GEOM.pitch(Shape::QsaIn), 10240);
+    let gdn = [GdnQkv, GdnZ, GdnA, GdnB];
+    let qsa = [QsaQ, QsaK, QsaV, QsaIdx];
+    let fn_gdn: Vec<usize> = gdn.iter().map(|&f| FLASH_NEXT_GEOM.family_cols(f)).collect();
+    let b_gdn: Vec<usize> = gdn.iter().map(|&f| QWEN4_35B_GEOM.family_cols(f)).collect();
+    let fn_qsa: Vec<usize> = qsa.iter().map(|&f| FLASH_NEXT_GEOM.family_cols(f)).collect();
+    let b_qsa: Vec<usize> = qsa.iter().map(|&f| QWEN4_35B_GEOM.family_cols(f)).collect();
+    assert_eq!(fn_gdn, [10240, 6144, 48, 48]);
+    assert_eq!(b_gdn, [8192, 4096, 32, 32]);
+    assert_eq!(fn_qsa, [12288, 512, 512, 640]);
+    assert_eq!(b_qsa, [8192, 512, 512, 640]);
 }

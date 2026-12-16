@@ -32,7 +32,8 @@ use peacemaker_npu::kernels::gemm_g80_n512::design_g80_n512;
 use peacemaker_npu::kernels::{gemm_g80::pack_b_bf16, w8a8_epi::w8_direct_row};
 
 use super::shapes::{
-    ColumnMap, Family, FamilyMask, Shape, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, TRUNK_K,
+    ColumnMap, Family, FamilyMask, Shape, TrunkGeometry, OUT_COLS, OUT_K, OUT_PANEL_COLS,
+    PANEL_COLS,
 };
 use hipfire_runtime::coproc::EpilogueContract;
 
@@ -60,7 +61,7 @@ pub struct LayerTrunkRefs<'a> {
 /// One layer's fused `B`: the G80-packed panels, the padded per-column scales and the column map.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackedB {
-    /// `map.panel_count()` panels, each in peacemaker-npu G80 `pack_b` layout for `K = 2560`, `N = 1280`.
+    /// `map.panel_count()` panels, each in peacemaker-npu G80 `pack_b` layout for `N = 1280` and the geometry's `K`.
     pub panels: Vec<Vec<u8>>,
     /// Per fused column row scale `ws_n`, zero padded to `map.padded_cols()`.
     pub ws: Vec<f32>,
@@ -183,15 +184,19 @@ pub fn pack_matrix(mq6: &[u8], m: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
     (w8, ws)
 }
 
-/// Row-major direct-BF16 GPU twin of the resident panel quantizer.
+/// Row-major direct-BF16 GPU twin of the resident panel quantizer, for any `k` that is a whole number of MQ6G256V2 groups
+/// (the trunk geometry's K; the caller validates it against the geometry).
 pub(crate) fn pack_matrix_direct(mq6: &[u8], m: usize, k: usize, output: &mut [u8]) {
-    assert_eq!(k, TRUNK_K);
+    assert!(
+        k > 0 && k % GROUP_K == 0,
+        "k must be a positive multiple of {GROUP_K}, got {k}"
+    );
     assert_eq!(mq6.len(), m * row_bytes(k));
     assert_eq!(output.len(), m * k);
     // i8/u8 have identical size/alignment and every bit pattern is valid.
     let codes =
         unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<i8>(), output.len()) };
-    let mut row = [0.0; TRUNK_K];
+    let mut row = vec![0.0f32; k];
     for (raw, dst) in mq6
         .chunks_exact(row_bytes(k))
         .zip(codes.chunks_exact_mut(k))
@@ -200,13 +205,14 @@ pub(crate) fn pack_matrix_direct(mq6: &[u8], m: usize, k: usize, output: &mut [u
     }
 }
 
-/// Validate `matrices` against `shape`/`families` and return the selected ones in fused order.
+/// Validate `matrices` against `shape`/`families` of `geom` and return the selected ones in fused order.
 ///
 /// Every present entry must belong to the shape and appear strictly in fused order (so no
 /// duplicates). Unselected entries may be absent and are not otherwise inspected; each
-/// selected family must appear exactly once with its full row count, `K = 2560` and the exact
+/// selected family must appear exactly once with its full row count, the geometry's `K` and the exact
 /// MQ6G256V2 byte length.
 fn select<'m, 'a>(
+    geom: &TrunkGeometry,
     shape: Shape,
     matrices: &'m [MatrixRef<'a>],
     families: FamilyMask,
@@ -237,15 +243,15 @@ fn select<'m, 'a>(
         let Some(mat) = matrices.iter().find(|m| m.family == family) else {
             return Err(format!("missing selected {family} in shape {shape}"));
         };
-        if mat.m != family.cols() {
+        if mat.m != geom.family_cols(family) {
             return Err(format!(
                 "{family}: expected {} rows, got {}",
-                family.cols(),
+                geom.family_cols(family),
                 mat.m
             ));
         }
-        if mat.k != TRUNK_K {
-            return Err(format!("{family}: expected K {TRUNK_K}, got {}", mat.k));
+        if mat.k != geom.k() {
+            return Err(format!("{family}: expected K {}, got {}", geom.k(), mat.k));
         }
         let want = mat.m * row_bytes(mat.k);
         if mat.mq6.len() != want {
@@ -261,24 +267,29 @@ fn select<'m, 'a>(
     Ok(selected)
 }
 
-/// The design whose `B` packer is the canonical one: one panel (`N = 1280`), `K = 2560`, one A row, direct BF16.
-fn packing_design_with_contract(contract: EpilogueContract) -> ArrayDesign {
+/// The design whose `B` packer is the canonical one: one panel (`N = 1280`), reduction `k`, one A row, direct BF16.
+fn packing_design_with_contract(contract: EpilogueContract, k: usize) -> ArrayDesign {
     match contract {
         EpilogueContract::Bf16Direct => {
-            design_g80(1, PANEL_COLS, TRUNK_K, Epilogue::Bf16, Control::Fast)
+            design_g80(1, PANEL_COLS, k, Epilogue::Bf16, Control::Fast)
         }
     }
 }
 
-/// Pack validated selected matrices (`selected[i]` is `map.parts[i]`).
-fn pack_validated(design: &ArrayDesign, map: ColumnMap, selected: &[&MatrixRef<'_>]) -> PackedB {
+/// Pack validated selected matrices (`selected[i]` is `map.parts[i]`) of reduction width `k` (the design's K).
+fn pack_validated(
+    design: &ArrayDesign,
+    k: usize,
+    map: ColumnMap,
+    selected: &[&MatrixRef<'_>],
+) -> PackedB {
     let panels = map.panel_count();
     let mut ws = vec![0.0f32; map.padded_cols()];
     let mut scales = vec![(0, 0); map.padded_cols()];
-    let mut b = vec![0i8; TRUNK_K * PANEL_COLS];
-    let mut w = vec![0.0f32; TRUNK_K];
-    let mut codes = vec![0i8; TRUNK_K];
-    let rb = row_bytes(TRUNK_K);
+    let mut b = vec![0i8; k * PANEL_COLS];
+    let mut w = vec![0.0f32; k];
+    let mut codes = vec![0i8; k];
+    let rb = row_bytes(k);
     let mut out = Vec::with_capacity(panels);
     for p in 0..panels {
         b.fill(0);
@@ -306,28 +317,36 @@ fn pack_validated(design: &ArrayDesign, map: ColumnMap, selected: &[&MatrixRef<'
     }
 }
 
-/// Pack one layer's fused `B` for the families of `families` that belong to `shape`
+/// Pack one layer's fused `B` for the families of `families` that belong to `shape` of `geom`
 /// (contract [`EpilogueContract::Bf16Direct`]).
 ///
 /// `matrices` are the layer's projections strictly in fused family order; unselected ones may
 /// be absent. Zero selected columns gives zero panels.
 pub fn pack_shape(
+    geom: &TrunkGeometry,
     shape: Shape,
     matrices: &[MatrixRef<'_>],
     families: FamilyMask,
 ) -> Result<PackedB, String> {
-    pack_shape_with_contract(EpilogueContract::Bf16Direct, shape, matrices, families)
+    pack_shape_with_contract(
+        geom,
+        EpilogueContract::Bf16Direct,
+        shape,
+        matrices,
+        families,
+    )
 }
 
 /// [`pack_shape`] for an explicit numerical contract.
 pub fn pack_shape_with_contract(
+    geom: &TrunkGeometry,
     contract: EpilogueContract,
     shape: Shape,
     matrices: &[MatrixRef<'_>],
     families: FamilyMask,
 ) -> Result<PackedB, String> {
-    let selected = select(shape, matrices, families)?;
-    let map = shape.column_map(families);
+    let selected = select(geom, shape, matrices, families)?;
+    let map = geom.column_map(shape, families);
     if map.panel_count() == 0 {
         return Ok(PackedB {
             panels: Vec::new(),
@@ -337,7 +356,8 @@ pub fn pack_shape_with_contract(
         });
     }
     Ok(pack_validated(
-        &packing_design_with_contract(contract),
+        &packing_design_with_contract(contract, geom.k()),
+        geom.k(),
         map,
         &selected,
     ))
@@ -345,10 +365,11 @@ pub fn pack_shape_with_contract(
 
 /// Pack every layer (contract [`EpilogueContract::Bf16Direct`]).
 pub fn pack_trunk(
+    geom: &TrunkGeometry,
     layers: &[LayerTrunkRefs<'_>],
     families: FamilyMask,
 ) -> Result<PackedTrunk, String> {
-    pack_trunk_with_contract(EpilogueContract::Bf16Direct, layers, families)
+    pack_trunk_with_contract(geom, EpilogueContract::Bf16Direct, layers, families)
 }
 
 /// [`pack_trunk`] for an explicit numerical contract.
@@ -358,14 +379,15 @@ pub fn pack_trunk(
 /// is independent of thread count and scheduling. A layer whose shape has no selected family
 /// is `None` with an empty `ws`.
 pub fn pack_trunk_with_contract(
+    geom: &TrunkGeometry,
     contract: EpilogueContract,
     layers: &[LayerTrunkRefs<'_>],
     families: FamilyMask,
 ) -> Result<PackedTrunk, String> {
-    let maps = Shape::ALL.map(|s| s.column_map(families));
+    let maps = Shape::ALL.map(|s| geom.column_map(s, families));
     let mut jobs = Vec::new();
     for (i, layer) in layers.iter().enumerate() {
-        let selected = select(layer.shape, &layer.matrices, families)
+        let selected = select(geom, layer.shape, &layer.matrices, families)
             .map_err(|e| format!("layer {i}: {e}"))?;
         if maps[layer.shape.index()].panel_count() > 0 {
             jobs.push((i, layer.shape, selected));
@@ -374,13 +396,13 @@ pub fn pack_trunk_with_contract(
 
     let mut packed: Vec<Option<PackedB>> = (0..layers.len()).map(|_| None).collect();
     if !jobs.is_empty() {
-        let design = packing_design_with_contract(contract);
+        let design = packing_design_with_contract(contract, geom.k());
         let done: Vec<(usize, PackedB)> = jobs
             .par_iter()
             .map(|(i, shape, selected)| {
                 (
                     *i,
-                    pack_validated(&design, maps[shape.index()].clone(), selected),
+                    pack_validated(&design, geom.k(), maps[shape.index()].clone(), selected),
                 )
             })
             .collect();
@@ -501,6 +523,7 @@ pub fn pack_out_layers(layers: &[(Shape, &[u8])]) -> Result<Vec<PackedOut>, Stri
 
 #[cfg(test)]
 mod tests {
+    use super::super::shapes::{FLASH_NEXT_GEOM, QWEN4_35B_GEOM, TRUNK_K};
     use super::*;
 
     // ---- synthetic MQ6G256V2 data -------------------------------------------------------
@@ -603,7 +626,7 @@ mod tests {
         MatrixRef {
             family,
             mq6,
-            m: family.cols(),
+            m: FLASH_NEXT_GEOM.family_cols(family),
             k: TRUNK_K,
         }
     }
@@ -729,7 +752,7 @@ mod tests {
         let mut codes = vec![0i8; TRUNK_K];
         let mut rows: Vec<(Vec<i8>, f32, (u16, i16))> = Vec::new();
         for &(f, mq6) in mats {
-            for r in 0..f.cols() {
+            for r in 0..FLASH_NEXT_GEOM.family_cols(f) {
                 let (ws, grid) =
                     quantize_scaled_row(&mq6[r * rb..(r + 1) * rb], &mut w, &mut codes, true);
                 rows.push((codes.clone(), ws, grid));
@@ -737,7 +760,7 @@ mod tests {
         }
         let panels = rows.len().div_ceil(PANEL_COLS);
         let mut ws = vec![0.0f32; panels * PANEL_COLS];
-        let design = packing_design_with_contract(EpilogueContract::Bf16Direct);
+        let design = packing_design_with_contract(EpilogueContract::Bf16Direct, TRUNK_K);
         let mut out = Vec::new();
         for p in 0..panels {
             let mut b = vec![0i8; TRUNK_K * PANEL_COLS];
@@ -762,12 +785,12 @@ mod tests {
         let (a, b) = (synth(48, 1), synth(48, 2));
         let mats = [mref(Family::GdnA, &a), mref(Family::GdnB, &b)];
         let mask = Family::GdnA | Family::GdnB;
-        let packed = pack_shape(Shape::GdnIn, &mats, mask).unwrap();
-        assert_eq!(packed.map, Shape::GdnIn.column_map(mask));
+        let packed = pack_shape(&FLASH_NEXT_GEOM, Shape::GdnIn, &mats, mask).unwrap();
+        assert_eq!(packed.map, FLASH_NEXT_GEOM.column_map(Shape::GdnIn, mask));
         assert_eq!(packed.panels.len(), 1);
         assert_eq!(
             packed.panels[0].len(),
-            packing_design_with_contract(EpilogueContract::Bf16Direct).args[1].bytes
+            packing_design_with_contract(EpilogueContract::Bf16Direct, TRUNK_K).args[1].bytes
         );
         assert_eq!(packed.ws.len(), PANEL_COLS);
         assert!(packed.ws[96..].iter().all(|&s| s == 0.0));
@@ -798,7 +821,7 @@ mod tests {
             mref(Family::QsaIdx, &idx),
         ];
         let mask = Family::QsaK | Family::QsaV | Family::QsaIdx;
-        let packed = pack_shape(Shape::QsaIn, &mats, mask).unwrap();
+        let packed = pack_shape(&FLASH_NEXT_GEOM, Shape::QsaIn, &mats, mask).unwrap();
         assert_eq!(packed.panels.len(), 2);
         assert_eq!(packed.ws.len(), 2 * PANEL_COLS);
         assert!(packed.ws[1664..].iter().all(|&s| s == 0.0));
@@ -813,7 +836,7 @@ mod tests {
             ws.iter().map(|s| s.to_bits()).collect::<Vec<_>>()
         );
         // The same selection without the placeholder is identical.
-        let again = pack_shape(Shape::QsaIn, &mats[1..], mask).unwrap();
+        let again = pack_shape(&FLASH_NEXT_GEOM, Shape::QsaIn, &mats[1..], mask).unwrap();
         assert_eq!(again, packed);
     }
 
@@ -821,10 +844,16 @@ mod tests {
     fn pack_shape_empty_selection_has_zero_panels() {
         let a = synth(48, 6);
         // Other-shape bits are ignored; present-but-unselected matrices are not packed.
-        let packed = pack_shape(Shape::GdnIn, &[mref(Family::GdnA, &a)], FamilyMask::QSA).unwrap();
+        let packed = pack_shape(
+            &FLASH_NEXT_GEOM,
+            Shape::GdnIn,
+            &[mref(Family::GdnA, &a)],
+            FamilyMask::QSA,
+        )
+        .unwrap();
         assert!(packed.panels.is_empty() && packed.ws.is_empty());
         assert_eq!(packed.map, ColumnMap::default());
-        let packed = pack_shape(Shape::QsaIn, &[], FamilyMask::NONE).unwrap();
+        let packed = pack_shape(&FLASH_NEXT_GEOM, Shape::QsaIn, &[], FamilyMask::NONE).unwrap();
         assert!(packed.panels.is_empty());
     }
 
@@ -834,7 +863,9 @@ mod tests {
         let mask = Family::GdnA | Family::GdnB;
         let ok_a = mref(Family::GdnA, &a);
         let ok_b = mref(Family::GdnB, &b);
-        let err = |mats: &[MatrixRef<'_>]| pack_shape(Shape::GdnIn, mats, mask).unwrap_err();
+        let err = |mats: &[MatrixRef<'_>]| {
+            pack_shape(&FLASH_NEXT_GEOM, Shape::GdnIn, mats, mask).unwrap_err()
+        };
 
         let e = err(&[ok_a]);
         assert!(e.contains("missing") && e.contains("gdn_b"), "{e}");
@@ -859,7 +890,8 @@ mod tests {
         ]);
         assert!(e.contains("bytes"), "{e}");
         // Order is enforced even when the offender is unselected.
-        let e = pack_shape(Shape::GdnIn, &[ok_b, ok_a], Family::GdnA.into()).unwrap_err();
+        let e = pack_shape(&FLASH_NEXT_GEOM, Shape::GdnIn, &[ok_b, ok_a], Family::GdnA.into())
+            .unwrap_err();
         assert!(e.contains("out of order"), "{e}");
     }
 
@@ -867,6 +899,7 @@ mod tests {
     fn bf16_direct_validates_inputs_and_empty_masks() {
         let bad = [mref(Family::GdnB, &[])];
         let err = pack_shape_with_contract(
+            &FLASH_NEXT_GEOM,
             EpilogueContract::Bf16Direct,
             Shape::GdnIn,
             &bad,
@@ -874,25 +907,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("missing") || err.contains("expected"), "{err}");
-        let empty =
-            pack_trunk_with_contract(EpilogueContract::Bf16Direct, &[], FamilyMask::NONE).unwrap();
+        let empty = pack_trunk_with_contract(
+            &FLASH_NEXT_GEOM,
+            EpilogueContract::Bf16Direct,
+            &[],
+            FamilyMask::NONE,
+        )
+        .unwrap();
         assert!(empty.per_layer.is_empty());
         let layers = [LayerTrunkRefs {
             shape: Shape::GdnIn,
             matrices: bad.to_vec(),
         }];
-        let err = pack_trunk_with_contract(EpilogueContract::Bf16Direct, &layers, FamilyMask::ALL)
-            .unwrap_err();
+        let err = pack_trunk_with_contract(
+            &FLASH_NEXT_GEOM,
+            EpilogueContract::Bf16Direct,
+            &layers,
+            FamilyMask::ALL,
+        )
+        .unwrap_err();
         assert!(err.starts_with("layer 0:"), "{err}");
     }
 
     #[test]
     fn bf16_direct_weights_match_independent_upward_grid_quantization() {
-        let rows = Family::GdnA.cols();
+        let rows = FLASH_NEXT_GEOM.family_cols(Family::GdnA);
         let mut mq6 = synth(rows, 0x846271);
         mq6[..row_bytes(TRUNK_K)].fill(0);
         let mat = mref(Family::GdnA, &mq6);
         let packed = pack_shape_with_contract(
+            &FLASH_NEXT_GEOM,
             EpilogueContract::Bf16Direct,
             Shape::GdnIn,
             &[mat],
@@ -940,7 +984,7 @@ mod tests {
             }
         }
         assert_eq!(packed.scales, expected_scales);
-        let design = packing_design_with_contract(EpilogueContract::Bf16Direct);
+        let design = packing_design_with_contract(EpilogueContract::Bf16Direct, TRUNK_K);
         assert_eq!(packed.panels[0], pack_b_bf16(&design, &b, &expected_scales));
         assert_eq!(packed.ws[0], 0.0);
     }
@@ -966,12 +1010,12 @@ mod tests {
                 matrices: vec![mref(Family::GdnA, &data[2]), mref(Family::GdnB, &data[3])],
             },
         ];
-        let trunk = pack_trunk(&layers, mask).unwrap();
+        let trunk = pack_trunk(&FLASH_NEXT_GEOM, &layers, mask).unwrap();
         assert_eq!(trunk.per_layer.len(), 3);
-        assert_eq!(trunk.map[0], Shape::GdnIn.column_map(mask));
-        assert_eq!(trunk.map[1], Shape::QsaIn.column_map(mask));
+        assert_eq!(trunk.map[0], FLASH_NEXT_GEOM.column_map(Shape::GdnIn, mask));
+        assert_eq!(trunk.map[1], FLASH_NEXT_GEOM.column_map(Shape::QsaIn, mask));
         for (i, layer) in layers.iter().enumerate() {
-            let want = pack_shape(layer.shape, &layer.matrices, mask).unwrap();
+            let want = pack_shape(&FLASH_NEXT_GEOM, layer.shape, &layer.matrices, mask).unwrap();
             let (shape, got) = trunk.per_layer[i].as_ref().unwrap();
             assert_eq!(*shape, layer.shape);
             assert_eq!(got, &want, "layer {i}");
@@ -998,20 +1042,20 @@ mod tests {
             },
         ];
         let mask = Family::GdnA | Family::GdnB;
-        let trunk = pack_trunk(&layers, mask).unwrap();
+        let trunk = pack_trunk(&FLASH_NEXT_GEOM, &layers, mask).unwrap();
         assert!(trunk.per_layer[0].is_some());
         assert!(trunk.per_layer[1].is_none());
         assert_eq!(trunk.ws[0].len(), PANEL_COLS);
         assert!(trunk.ws[1].is_empty());
         assert!(trunk.map[1].parts.is_empty());
 
-        let none = pack_trunk(&layers, FamilyMask::NONE).unwrap();
+        let none = pack_trunk(&FLASH_NEXT_GEOM, &layers, FamilyMask::NONE).unwrap();
         assert!(none.per_layer.iter().all(Option::is_none));
         assert!(none.ws.iter().all(Vec::is_empty));
-        let empty = pack_trunk(&[], FamilyMask::ALL).unwrap();
+        let empty = pack_trunk(&FLASH_NEXT_GEOM, &[], FamilyMask::ALL).unwrap();
         assert!(empty.per_layer.is_empty() && empty.ws.is_empty());
-        assert_eq!(empty.map[0], Shape::GdnIn.column_map(FamilyMask::ALL));
-        assert_eq!(empty.map[1], Shape::QsaIn.column_map(FamilyMask::ALL));
+        assert_eq!(empty.map[0], FLASH_NEXT_GEOM.column_map(Shape::GdnIn, FamilyMask::ALL));
+        assert_eq!(empty.map[1], FLASH_NEXT_GEOM.column_map(Shape::QsaIn, FamilyMask::ALL));
     }
 
     #[test]
@@ -1027,7 +1071,7 @@ mod tests {
                 matrices: vec![mref(Family::GdnA, &a)],
             },
         ];
-        let e = pack_trunk(&layers, Family::GdnA | Family::GdnB).unwrap_err();
+        let e = pack_trunk(&FLASH_NEXT_GEOM, &layers, Family::GdnA | Family::GdnB).unwrap_err();
         assert!(
             e.starts_with("layer 1:") && e.contains("missing") && e.contains("gdn_b"),
             "{e}"
@@ -1036,11 +1080,98 @@ mod tests {
             shape: Shape::GdnIn,
             matrices: vec![mref(Family::GdnB, &b), mref(Family::GdnA, &a)],
         }];
-        let e = pack_trunk(&swapped, Family::GdnA | Family::GdnB).unwrap_err();
+        let e = pack_trunk(&FLASH_NEXT_GEOM, &swapped, Family::GdnA | Family::GdnB).unwrap_err();
         assert!(
             e.starts_with("layer 0:") && e.contains("out of order"),
             "{e}"
         );
+    }
+
+    // ---- Qwen4-35B-A3B geometry (K = 2048) -------------------------------------------------
+
+    fn mref_k(family: Family, mq6: &[u8], m: usize, k: usize) -> MatrixRef<'_> {
+        MatrixRef { family, mq6, m, k }
+    }
+
+    #[test]
+    fn pack_shape_q35_gdn_columns_and_panels() {
+        let k = QWEN4_35B_GEOM.k();
+        assert_eq!(k, 2048);
+        let (a, b) = (synth_k(32, k, 61), synth_k(32, k, 62));
+        assert_eq!(a.len(), 32 * k / 256 * 200);
+        let mats = [
+            mref_k(Family::GdnA, &a, 32, k),
+            mref_k(Family::GdnB, &b, 32, k),
+        ];
+        let mask = Family::GdnA | Family::GdnB;
+        let packed = pack_shape(&QWEN4_35B_GEOM, Shape::GdnIn, &mats, mask).unwrap();
+        assert_eq!(packed.panels.len(), 1);
+        assert_eq!(
+            packed.map.parts,
+            vec![(Family::GdnA, 0, 32), (Family::GdnB, 32, 32)]
+        );
+        assert_eq!(packed.map.padded_cols(), 1280);
+        assert_eq!(packed.ws.len(), 1280);
+        assert_eq!(packed.scales.len(), 1280);
+        assert_eq!(packed.map, QWEN4_35B_GEOM.column_map(Shape::GdnIn, mask));
+
+        // Full GDN width: column map only (no packing of the huge matrices).
+        let full = QWEN4_35B_GEOM.column_map(Shape::GdnIn, FamilyMask::ALL);
+        assert_eq!(full.useful_cols(), 12352);
+        assert_eq!(full.panel_count(), 10);
+        assert_eq!(full.padded_cols(), 12800);
+        assert_eq!(QWEN4_35B_GEOM.pitch(Shape::GdnIn), 12800);
+    }
+
+    #[test]
+    fn pack_shape_q35_refuses_flash_next_dimensions() {
+        let mask = Family::GdnA | Family::GdnB;
+        // Flash-Next K = 2560 against the 35B geometry.
+        let (a, b) = (synth(32, 63), synth(32, 64));
+        let mats = [
+            mref_k(Family::GdnA, &a, 32, TRUNK_K),
+            mref_k(Family::GdnB, &b, 32, TRUNK_K),
+        ];
+        let e = pack_shape(&QWEN4_35B_GEOM, Shape::GdnIn, &mats, mask).unwrap_err();
+        assert!(e.contains("expected K 2048"), "{e}");
+        // Flash-Next row count (48) at K = 2048.
+        let k = 2048;
+        let (a48, b48) = (synth_k(48, k, 65), synth_k(48, k, 66));
+        let mats = [
+            mref_k(Family::GdnA, &a48, 48, k),
+            mref_k(Family::GdnB, &b48, 48, k),
+        ];
+        let e = pack_shape(&QWEN4_35B_GEOM, Shape::GdnIn, &mats, mask).unwrap_err();
+        assert!(e.contains("expected 32 rows"), "{e}");
+        // 35B-shaped matrices against the Flash-Next geometry.
+        let (a32, b32) = (synth_k(32, k, 67), synth_k(32, k, 68));
+        let mats = [
+            mref_k(Family::GdnA, &a32, 32, k),
+            mref_k(Family::GdnB, &b32, 32, k),
+        ];
+        let e = pack_shape(&FLASH_NEXT_GEOM, Shape::GdnIn, &mats, mask).unwrap_err();
+        assert!(e.contains("expected 48 rows"), "{e}");
+        let mats = [
+            mref_k(Family::GdnA, &a32, 48, k),
+            mref_k(Family::GdnB, &b32, 48, k),
+        ];
+        let e = pack_shape(&FLASH_NEXT_GEOM, Shape::GdnIn, &mats, mask).unwrap_err();
+        assert!(e.contains("expected K 2560"), "{e}");
+    }
+
+    #[test]
+    fn pack_matrix_direct_is_k_generic() {
+        for k in [2048usize, TRUNK_K] {
+            let m = 3;
+            let mq6 = synth_k(m, k, 70 + k as u64);
+            assert_eq!(mq6.len(), m * k / 256 * 200);
+            let mut out = vec![0u8; m * k];
+            pack_matrix_direct(&mq6, m, k, &mut out);
+            assert!(out.iter().any(|&c| c != 0), "k {k}");
+            let mut again = vec![0u8; m * k];
+            pack_matrix_direct(&mq6, m, k, &mut again);
+            assert_eq!(out, again, "k {k}");
+        }
     }
 
     // ---- out-projection (N512 K6144) packing ---------------------------------------------

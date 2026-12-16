@@ -125,7 +125,8 @@ seal_module gfx1201 gated_delta_vector_pm_gfx1201 gated_delta_vector_pm_gfx1201.
 # the twin must equal it byte for byte.
 seal_module gfx1151 npu_trunk_pack_pm_gfx1151 npu_trunk_pack_pm_gfx1151.hip \
   "npu_trunk_pack_a_bf16_pm:npu_trunk.hip:npu_trunk_pack_a_bf16:incumbent-hipcc:33b905ec30f54cf0cd09b9ea24d1f6d32406aaffd942b4ec5b78128dc06aaf5d" \
-  "npu_trunk_pack_a_bf16_k5120_pm:npu_trunk.hip:npu_trunk_pack_a_bf16_k5120:incumbent-hipcc:812d6c31c54276fe6525b6741a5b043099ce117588b674b2a988873996d91943"
+  "npu_trunk_pack_a_bf16_k5120_pm:npu_trunk.hip:npu_trunk_pack_a_bf16_k5120:incumbent-hipcc:812d6c31c54276fe6525b6741a5b043099ce117588b674b2a988873996d91943" \
+  "npu_trunk_pack_a_bf16_k2048_pm:npu_trunk.hip:npu_trunk_pack_a_bf16_k2048:incumbent-hipcc:incumbent"
 
 # GDN chunk recurrence + gated RMSNorm (`gated_delta_chunk_gate_wmma` and the NPU-arena / inline-Q8 variants): the
 # shipped hipcc kernel itself, renamed by a macro before `#include`-ing the shared source (no copy of the source).

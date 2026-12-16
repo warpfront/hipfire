@@ -415,6 +415,7 @@ fn run() {
             ("DenseFaIn", &[12288, 1024, 1024]),
         ],
     );
+    run_k2048(&mut gpu);
     println!("RESULT PASS");
 }
 /// Pack (both layouts the K has an NPU program for), then per shape: consume (K2560, the N1280 native tiles) and the
@@ -670,6 +671,19 @@ fn run_k(mut gpu: &mut Gpu, k: usize, shapes: &[(&str, &[usize])]) {
             gpu.free_tensor(t).unwrap();
         }
     }
+}
+/// Qwen4-35B-A3B in-projections (hidden 2048). GDN `qkv|z|a|b` = 12352 cols: 10 panels, pitch 12800. QSA `q|k|v|idx` =
+/// 9856 cols: 8 panels, pitch 10240; the `QsaTail` split starts its second output at panel col0 8960.
+fn run_k2048(gpu: &mut Gpu) {
+    run_k(
+        gpu,
+        2048,
+        &[
+            ("Gdn35In", &[8192, 4096, 32, 32]),
+            ("Qsa35In", &[8192, 512, 512, 640]),
+            ("Qsa35Tail", &[8960, 896]),
+        ],
+    );
 }
 fn main() {
     if std::panic::catch_unwind(run).is_err() {

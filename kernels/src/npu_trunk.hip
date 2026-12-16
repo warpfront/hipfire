@@ -132,6 +132,12 @@ extern "C" __global__ __launch_bounds__(256) void npu_trunk_pack_a_bf16_k5120(
     unsigned int* __restrict__ d, int rows, int k, int padded_rows, int wave_rows) {
     pack_a_bf16_fixed<5120>(x,a,d,rows,padded_rows,wave_rows);
 }
+// Qwen4-35B-A3B NPU trunk in-projections (hidden 2048): 32 VGPRs of halves per lane.
+extern "C" __global__ __launch_bounds__(256) void npu_trunk_pack_a_bf16_k2048(
+    const __half* __restrict__ x, unsigned char* __restrict__ a,
+    unsigned int* __restrict__ d, int rows, int k, int padded_rows, int wave_rows) {
+    pack_a_bf16_fixed<2048>(x,a,d,rows,padded_rows,wave_rows);
+}
 static __device__ __forceinline__ unsigned short direct(int isum,int sm,int se,int dm,int de){
     const long long j=((long long)isum*sm)*dm;
     if(j==0)return 0;

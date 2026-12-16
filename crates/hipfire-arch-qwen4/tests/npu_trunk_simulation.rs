@@ -19,7 +19,8 @@
 //! `tick_limit` as in the peacemaker-npu harness (`Config` default, per wait, so a stall is an `Err`, not a hang).
 use hipfire_arch_qwen4::npu_trunk::{
     build_out_programs, build_programs_for_families, pack_out, pack_shape, Family, FamilyMask,
-    MatrixRef, PackedB, Shape, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS, TRUNK_K,
+    MatrixRef, PackedB, Shape, FLASH_NEXT_GEOM, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS,
+    TRUNK_K,
 };
 use hipfire_runtime::coproc::EpilogueContract;
 use peacemaker_npu::kernels::gemm_array::ArrayDesign;
@@ -154,7 +155,7 @@ fn fixture(shape: Shape, which: FamilyMask, keep_k: usize) -> Vec<Fam> {
         .iter()
         .filter(|&&f| which.contains(f))
         .map(|&family| {
-            let m = family.cols();
+            let m = FLASH_NEXT_GEOM.family_cols(family);
             let mq6 = random_mq6(m, 0x5eed_0000 + family.index() as u64);
             let (mut w8, mut ws, mut grid) = (
                 Vec::with_capacity(m * keep_k),
@@ -206,7 +207,7 @@ fn refs(fams: &[Fam]) -> Vec<MatrixRef<'_>> {
         .map(|f| MatrixRef {
             family: f.family,
             mq6: &f.mq6,
-            m: f.family.cols(),
+            m: FLASH_NEXT_GEOM.family_cols(f.family),
             k: TRUNK_K,
         })
         .collect()
@@ -237,15 +238,15 @@ fn expected_parts(shape: Shape, mask: FamilyMask) -> Vec<(Family, usize, usize)>
     let mut parts = Vec::new();
     for &f in shape.families() {
         if mask.contains(f) {
-            parts.push((f, at, f.cols()));
-            at += f.cols();
+            parts.push((f, at, FLASH_NEXT_GEOM.family_cols(f)));
+            at += FLASH_NEXT_GEOM.family_cols(f);
         }
     }
     parts
 }
 
 fn assert_map(shape: Shape, mask: FamilyMask) -> hipfire_arch_qwen4::npu_trunk::ColumnMap {
-    let map = shape.column_map(mask);
+    let map = FLASH_NEXT_GEOM.column_map(shape, mask);
     let got: Vec<_> = map
         .parts
         .iter()
@@ -299,7 +300,8 @@ fn fused_scales(shape: Shape, mask: FamilyMask, fams: &[Fam], panel: usize) -> V
 }
 
 fn pack(shape: Shape, fams: &[Fam], mask: FamilyMask) -> PackedB {
-    pack_shape(shape, &refs(fams), mask).unwrap_or_else(|e| panic!("{shape:?} pack_shape: {e}"))
+    pack_shape(&FLASH_NEXT_GEOM, shape, &refs(fams), mask)
+        .unwrap_or_else(|e| panic!("{shape:?} pack_shape: {e}"))
 }
 
 /// First `kc` K chunks of every column segment of a K = 2560 panel: the G80 B stream is `[col 0..8][chunk][even, odd tile]`
@@ -374,7 +376,7 @@ fn sim_all_families(shape: Shape) {
     // Per-family output tensors filled ONLY through ColumnMap::locate.
     let mut out: Vec<Vec<i32>> = fams
         .iter()
-        .map(|f| vec![i32::MIN; WAVE_M * f.family.cols()])
+        .map(|f| vec![i32::MIN; WAVE_M * FLASH_NEXT_GEOM.family_cols(f.family)])
         .collect();
     let mut written = vec![0usize; fams.len()];
     for p in 0..packed.panels.len() {
@@ -401,7 +403,7 @@ fn sim_all_families(shape: Shape) {
                         .position(|f| f.family == family)
                         .expect("family in fixture");
                     for row in 0..WAVE_M {
-                        out[fi][row * family.cols() + col] = c[row * PANEL_COLS + j];
+                        out[fi][row * FLASH_NEXT_GEOM.family_cols(family) + col] = c[row * PANEL_COLS + j];
                     }
                     written[fi] += 1;
                 }
@@ -418,11 +420,11 @@ fn sim_all_families(shape: Shape) {
     for (fi, fam) in fams.iter().enumerate() {
         assert_eq!(
             written[fi],
-            fam.family.cols(),
+            FLASH_NEXT_GEOM.family_cols(fam.family),
             "{:?}: every column scattered exactly once",
             fam.family
         );
-        for c in 0..fam.family.cols() {
+        for c in 0..FLASH_NEXT_GEOM.family_cols(fam.family) {
             let w = fam.row(c);
             for row in 0..WAVE_M {
                 let want = want_bf16(
@@ -430,7 +432,7 @@ fn sim_all_families(shape: Shape) {
                     fam.grid[c],
                     ds[row],
                 );
-                let got = out[fi][row * fam.family.cols() + c];
+                let got = out[fi][row * FLASH_NEXT_GEOM.family_cols(fam.family) + c];
                 assert_eq!(
                     got, want,
                     "{:?} row {row} col {c}: sim {got:#06x} != twin {want:#06x}",
@@ -442,7 +444,7 @@ fn sim_all_families(shape: Shape) {
             "PASS {:?}: {} x {} BF16 outputs equal the bf16_direct twin through ColumnMap",
             fam.family,
             WAVE_M,
-            fam.family.cols()
+            FLASH_NEXT_GEOM.family_cols(fam.family)
         );
     }
 }

@@ -873,3 +873,106 @@ fn npu_trunk_v5_validation() {
         roundtrip["contention"].get("ms_per_gb").is_none() && roundtrip.get("qsa_order").is_none()
     );
 }
+
+// ---- Qwen4-35B-A3B geometry (K = 2048, 30 GDN + 10 QSA layers) --------------------------------------------------
+
+fn layer_kinds(gdn: usize, qsa: usize) -> Vec<usize> {
+    vec![0; gdn].into_iter().chain(vec![1; qsa]).collect()
+}
+
+#[test]
+fn q35_column_maps_pitches_and_kvidx_panel_range() {
+    let g = QWEN4_35B_GEOM.column_map(Shape::GdnIn, FamilyMask::ALL);
+    assert_eq!(
+        (g.useful_cols(), g.panel_count(), g.padded_cols()),
+        (12352, 10, 12800)
+    );
+    assert_eq!(
+        g.parts,
+        [
+            (Family::GdnQkv, 0, 8192),
+            (Family::GdnZ, 8192, 4096),
+            (Family::GdnA, 12288, 32),
+            (Family::GdnB, 12320, 32),
+        ]
+    );
+    let q = QWEN4_35B_GEOM.column_map(Shape::QsaIn, FamilyMask::ALL);
+    assert_eq!(
+        (q.useful_cols(), q.panel_count(), q.padded_cols()),
+        (9856, 8, 10240)
+    );
+    // kvidx starts at col 8192 (panel 6) and its last panel starts at col 8960.
+    assert_eq!(q.parts[1], (Family::QsaK, 8192, 512));
+    assert_eq!(q.panel_range(FamilyMask::from_bits(0xe0)), Some(6..8));
+    assert_eq!(q.panel_range(FamilyMask::from_bits(0x10)), Some(0..7));
+    assert_eq!(q.panel_count() - 1, 7);
+    assert_eq!((q.panel_count() - 1) * PANEL_COLS, 8960);
+    assert_eq!(
+        (
+            QWEN4_35B_GEOM.pitch(Shape::GdnIn),
+            QWEN4_35B_GEOM.pitch(Shape::QsaIn)
+        ),
+        (12800, 10240)
+    );
+}
+
+#[test]
+fn q35_stage_map_shares_the_flash_next_groups_and_contract() {
+    QWEN4_35B.validate().unwrap();
+    assert_eq!(QWEN4_35B.contract, FLASH_NEXT.contract);
+    assert_eq!(QWEN4_35B.tag, FLASH_NEXT.tag);
+    for (a, b) in QWEN4_35B.groups.iter().zip(&FLASH_NEXT.groups) {
+        assert_eq!((a.name, a.kind, a.families), (b.name, b.kind, b.families));
+    }
+    assert_eq!(
+        QWEN4_35B.kinds.map(|k| (k.name, k.layers, k.in_k)),
+        [("gdn", 30, 2048), ("qsa", 10, 2048)]
+    );
+    assert_eq!(
+        QWEN4_35B.kinds.map(|k| k.out_family),
+        FLASH_NEXT.kinds.map(|k| k.out_family)
+    );
+    assert_eq!(
+        QWEN4_35B.families.iter().map(|f| f.cols).collect::<Vec<_>>(),
+        [8192, 4096, 32, 32, 8192, 512, 512, 640]
+    );
+}
+
+#[test]
+fn flash_next_geometry_is_the_unchanged_flash_next_map() {
+    FLASH_NEXT.validate().unwrap();
+    assert_eq!(
+        FLASH_NEXT.kinds.map(|k| (k.name, k.layers, k.in_k)),
+        [("gdn", 36, 2560), ("qsa", 12, 2560)]
+    );
+    assert_eq!(
+        FLASH_NEXT.families.iter().map(|f| f.cols).collect::<Vec<_>>(),
+        [10240, 6144, 48, 48, 12288, 512, 512, 640]
+    );
+    assert_eq!(FLASH_NEXT_GEOM.stage.families.len(), 8);
+    let g = FLASH_NEXT_GEOM.column_map(Shape::GdnIn, FamilyMask::ALL);
+    let q = FLASH_NEXT_GEOM.column_map(Shape::QsaIn, FamilyMask::ALL);
+    assert_eq!(
+        (g.useful_cols(), g.panel_count(), g.padded_cols()),
+        (16480, 13, 16640)
+    );
+    assert_eq!(
+        (q.useful_cols(), q.panel_count(), q.padded_cols()),
+        (13952, 11, 14080)
+    );
+    assert_eq!(TRUNK_K, 2560);
+    assert_eq!(FLASH_NEXT_GEOM.k(), TRUNK_K);
+}
+
+#[test]
+fn wrong_geometry_refuses_in_both_directions() {
+    // The planner prices layer counts and K: each stage map refuses the other model's dimensions.
+    FLASH_NEXT.check_model(&layer_kinds(36, 12), 2560).unwrap();
+    QWEN4_35B.check_model(&layer_kinds(30, 10), 2048).unwrap();
+    let e = QWEN4_35B.check_model(&layer_kinds(36, 12), 2048).unwrap_err();
+    assert!(e.contains("30 gdn layers") && e.contains("36"), "{e}");
+    let e = QWEN4_35B.check_model(&layer_kinds(30, 10), 2560).unwrap_err();
+    assert!(e.contains("K = 2048") && e.contains("2560"), "{e}");
+    assert!(FLASH_NEXT.check_model(&layer_kinds(30, 10), 2560).is_err());
+    assert!(FLASH_NEXT.check_model(&layer_kinds(36, 12), 2048).is_err());
+}
