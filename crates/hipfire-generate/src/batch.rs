@@ -2986,11 +2986,11 @@ fn lane_request_shape_ok(
 }
 
 /// [`is_vmm_batch_request_eligible`] on the engine's lanes
-/// ([`engine_lanes_route`]): the model's lane facts come through
-/// `ArchModel`, so an engine arrival reaches no bundle downcast. Gemma 4
-/// lanes refuse `min_tokens` and stop sequences, as its singleton route
-/// does, and take sampled requests only when the lanes are sampled; Qwen4
-/// lanes admit as [`qwen4_lane_sampling_admits`].
+/// ([`engine_lanes_route`]): lane facts come through `ArchModel`, so an engine
+/// arrival reaches no bundle downcast. DeepSeek4 admits text history without
+/// Jinja and refuses stops and `min_tokens`; Gemma 4 also refuses those
+/// controls. Both routes admit sampled requests only when their lanes are
+/// sampled; Qwen4 uses [`qwen4_lane_sampling_admits`].
 fn engine_lane_request_eligible(
     msg: &serde_json::Value,
     m: &LoadedModel,
@@ -3002,7 +3002,8 @@ fn engine_lane_request_eligible(
     let qwen4 = route == GenerationRoute::Qwen4Ar;
     let multi_turn_no_jinja = matches!(
         route,
-        GenerationRoute::DotsOcr
+        GenerationRoute::Deepseek4Ar
+            | GenerationRoute::DotsOcr
             | GenerationRoute::LlamaAr
             | GenerationRoute::Qwen2Ar
             | GenerationRoute::MapleAr
@@ -3025,8 +3026,8 @@ fn engine_lane_request_eligible(
 }
 
 /// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for
-/// non-Qwen4 engine-lane families (`LlamaAr`, `Qwen2Ar`, `DotsOcr`, `Gemma4Ar`,
-/// `InklingAr`, `MapleAr`).
+/// non-Qwen4 engine-lane families (`Deepseek4Ar`, `LlamaAr`, `Qwen2Ar`,
+/// `DotsOcr`, `Gemma4Ar`, `InklingAr`, `MapleAr`).
 fn engine_lane_policy_admits(
     route: GenerationRoute,
     msg: &serde_json::Value,
@@ -3395,7 +3396,7 @@ pub fn vmm_loaded_ack(
         let windows = m
             .state
             .as_deref_mut()
-            .and_then(|s| s.mesh_family()?.mesh_lanes())
+            .and_then(|s| s.engine_lanes())
             .is_some_and(|l| l.windows());
         v["continuous_batch_spec"] = serde_json::json!(windows);
         v["continuous_batch_spec_mode"] = m
@@ -9086,5 +9087,123 @@ mod tests {
             assert!(!engine_lane_policy_admits(route, &with_stop, 0.0, true));
             assert!(!engine_lane_policy_admits(route, &with_min, 0.0, true));
         }
+    }
+
+    #[test]
+    fn deepseek4_engine_lanes_admit_history_and_only_staged_sampling() {
+        struct StubLanesModel(bool);
+        impl hipfire_runtime::arch_model::ArchModel for StubLanesModel {
+            fn dim(&self) -> usize {
+                64
+            }
+            fn n_layers(&self) -> usize {
+                1
+            }
+            fn vocab_size(&self) -> usize {
+                16
+            }
+            fn arch_key(&self) -> &'static str {
+                "deepseek4"
+            }
+            fn eos_ids(&self) -> Vec<u32> {
+                vec![1]
+            }
+            fn engine_lanes_sampled(&self) -> Option<bool> {
+                Some(self.0)
+            }
+            fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
+                None
+            }
+            fn reset_session_state(&mut self, _gpu: &mut rdna_compute::Gpu) -> Result<(), String> {
+                Ok(())
+            }
+            fn free_gpu(self: Box<Self>, _gpu: &mut rdna_compute::Gpu) {}
+        }
+
+        fn make_model(sampled: bool) -> LoadedModel {
+            let mut model = LoadedModel::skeleton(
+                hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID,
+                hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                    r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+                )
+                .expect("test tokenizer"),
+                4096,
+                4096,
+                String::new(),
+                None,
+                None,
+            );
+            model.state = Some(Box::new(StubLanesModel(sampled)));
+            model
+        }
+
+        let model = make_model(false);
+        let history = serde_json::json!({
+            "temperature": 0.0,
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": "follow-up"}
+            ]
+        });
+        assert_eq!(
+            batch_generation_route(&serde_json::Value::Null, &model, None),
+            GenerationRoute::Deepseek4Ar
+        );
+        assert_eq!(
+            engine_lanes_route_with(&model, |route| route == GenerationRoute::Deepseek4Ar),
+            Some(GenerationRoute::Deepseek4Ar)
+        );
+        assert!(vmm_route_active(
+            Some(VmmBatchParams {
+                spec: false,
+                nonexact: false,
+                sampled: false,
+                max_batch_tokens: 32,
+                prefill_min_tokens: 1,
+            }),
+            &model
+        ));
+        assert!(engine_lane_request_eligible(
+            &history,
+            &model,
+            GenerationRoute::Deepseek4Ar
+        ));
+        for unsupported in [
+            serde_json::json!({"tools": [{}]}),
+            serde_json::json!({"tools": 17}),
+            serde_json::json!({"messages": [{"role": "tool", "content": "output"}]}),
+            serde_json::json!({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}),
+            serde_json::json!({"stop": ["END"]}),
+            serde_json::json!({"stop": 17}),
+            serde_json::json!({"min_tokens": 1}),
+            serde_json::json!({"logprobs": true}),
+            serde_json::json!({"budget_alert_at_tok": 10}),
+        ] {
+            let mut request = history.clone();
+            if let Some(fields) = unsupported.as_object() {
+                for (key, value) in fields {
+                    request[key] = value.clone();
+                }
+            }
+            assert!(
+                !engine_lane_request_eligible(&request, &model, GenerationRoute::Deepseek4Ar),
+                "{request}"
+            );
+        }
+        let sampled = serde_json::json!({
+            "temperature": 0.7,
+            "messages": history["messages"].clone()
+        });
+        assert!(!engine_lane_request_eligible(
+            &sampled,
+            &model,
+            GenerationRoute::Deepseek4Ar
+        ));
+        assert!(engine_lane_request_eligible(
+            &sampled,
+            &make_model(true),
+            GenerationRoute::Deepseek4Ar
+        ));
     }
 }

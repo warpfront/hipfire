@@ -78,6 +78,7 @@ pub mod lab_mapped;
 #[cfg(test)]
 mod lane_oracle;
 
+mod lanes;
 pub mod mtp_speculator;
 mod program;
 mod routed_seal;
@@ -103,4 +104,5 @@ pub use heterogeneous::{
     DeepseekV4HeterogeneousLoadPlan, DeepseekV4HeterogeneousLoadReport,
     DeepseekV4HeterogeneousModel, DeepseekV4VerifiedArtifact,
 };
+pub use lanes::Deepseek4Lanes;
 pub use spec_impl::Deepseek4Bundle;

@@ -615,6 +615,7 @@ mod tests {
             state,
             eos_tok: 0,
             pbs: None,
+            lanes: None,
         }
     }
 

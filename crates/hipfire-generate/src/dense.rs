@@ -791,6 +791,14 @@ pub fn generate_deepseek4_spec(
         }
     }
 }
+
+pub(crate) fn deepseek4_top_k() -> usize {
+    hipfire_config::developer_var("HIPFIRE_DEEPSEEK4_TOP_K")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
 pub fn generate_deepseek4(
     m: &mut LoadedModel,
     gpu: &mut rdna_compute::Gpu,
@@ -857,35 +865,7 @@ pub fn generate_deepseek4(
         let _ = stdout.flush();
         return;
     };
-    // Split the bundle's fields disjointly so pbs (+state) and config/weights/eos do not overlap.
-    let hipfire_arch_deepseek4::Deepseek4Bundle {
-        config: cfg,
-        weights,
-        state,
-        pbs,
-        eos_tok,
-        ..
-    } = &mut *b;
-    let pbs = match pbs.as_mut() {
-        Some(p) => p,
-        None => {
-            // Pre-mutation validation (no GPU work yet): bare correlated error,
-            // never a panic. A missing PBS is a load-time invariant violation.
-            emit_active_attempt_error(
-                stdout,
-                Some(id),
-                "deepseek4_pbs missing on arch_id=9 generate",
-                "internal",
-                false,
-                false,
-            );
-            let _ = stdout.flush();
-            return;
-        }
-    };
-    let cfg = &*cfg;
-    let weights = &*weights;
-    let eos_tok = *eos_tok;
+    let eos_tok = b.eos_tok;
 
     let prompt_ids = build_deepseek4_dsml_prompt(
         tokenizer,
@@ -907,6 +887,48 @@ pub fn generate_deepseek4(
         let _ = stdout.flush();
         return;
     }
+
+    if on_engine {
+        if let Some(runner) = m.engine.as_mut() {
+            if let Err(error) = engine::serve::resume_deepseek4_record(
+                b,
+                runner,
+                gpu,
+                &prompt_ids,
+                &mut m.conversation_tokens,
+            ) {
+                emit_active_attempt_error(stdout, Some(id), &error, "gpu", false, false);
+                return;
+            }
+        }
+    }
+    // Split the bundle's fields disjointly so pbs (+state) and config/weights/eos do not overlap.
+    let hipfire_arch_deepseek4::Deepseek4Bundle {
+        config: cfg,
+        weights,
+        state,
+        pbs,
+        ..
+    } = &mut *b;
+    let pbs = match pbs.as_mut() {
+        Some(p) => p,
+        None => {
+            // Pre-mutation validation (no GPU work yet): bare correlated error,
+            // never a panic. A missing PBS is a load-time invariant violation.
+            emit_active_attempt_error(
+                stdout,
+                Some(id),
+                "deepseek4_pbs missing on arch_id=9 generate",
+                "internal",
+                false,
+                false,
+            );
+            let _ = stdout.flush();
+            return;
+        }
+    };
+    let cfg = &*cfg;
+    let weights = &*weights;
 
     if hipfire_config::developer_var("HIPFIRE_DEEPSEEK4_DUMP_PROMPT")
         .ok()
@@ -1204,10 +1226,8 @@ pub fn generate_deepseek4(
     // for local deployment; we honor that as the default. Pure greedy
     // (temp <= 1e-6) is supported but enters block-level attractors on
     // structured prompts.
-    let top_k: usize = hipfire_config::developer_var("HIPFIRE_DEEPSEEK4_TOP_K")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    // The lane and resident routes use the same model-specific top-k filter.
+    let top_k = deepseek4_top_k();
     // request_seed honours the wire `seed` (greedy stays deterministic).
     let mut rng = deepseek4::sampling::Xorshift::new(request_seed as u64);
 

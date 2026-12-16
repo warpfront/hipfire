@@ -1228,21 +1228,15 @@ impl Drop for AdmissionGuard {
 
 /// Conservative batch eligibility for independent continuous-batch decode.
 ///
-/// Eligible only for Qwen (arch 5/6) or dense LFM2 (`lfm` arch identity),
-/// stateless text with no tools/images/stops/spec/adaptive/prefix behavior.
-/// TP policy: Qwen admits ordinary tp=1 or pure expert-parallel tp=4 when the
-/// daemon advertises batch capability; dense LFM remains tp=1 only. All other
-/// tp/arch combinations fall back to sequential. Check is intentionally strict
-/// and synchronous; model arch is taken from `current_arch` when available,
-/// otherwise inferred from the requested model name containing `qwen` or `lfm`.
+/// Eligible for Qwen, dense LFM2, or DeepSeek4 when the daemon reports batch
+/// capability. Qwen admits tp=1 or pure expert-parallel tp=4; the other routes
+/// admit tp=1. Other arch/topology combinations use sequential service. Check
+/// the loaded arch when available, else the model name.
 ///
-/// Message-shape gate: absent/empty `messages` are eligible. Routes without
-/// history support (`history_capable == false`) admit exactly one `user`
-/// message with plain string content (no tool_calls, no multipart/array
-/// content) and no `stop`, matching daemon admission. Routes that advertise
-/// `continuous_batch_history_capable` (qwen35 `vmm`, qwen4 `fn-lanes`) admit
-/// multi-turn text chats via `batch_messages_are_text_chat`, with or without
-/// `stop` (their lanes run the singleton's stop matcher).
+/// Message shape follows the load ack. Routes without history capability admit
+/// one plain user turn. Routes with `continuous_batch_history_capable` admit
+/// multi-turn text chats. DeepSeek4 still refuses stop sequences because its
+/// engine lanes do not run the singleton stop matcher.
 pub(crate) fn is_batch_eligible_request(
     body: &serde_json::Value,
     tp: Option<u64>,
@@ -1253,17 +1247,25 @@ pub(crate) fn is_batch_eligible_request(
     if !daemon_batch_capable {
         return false;
     }
-    // Qwen or LFM2 only. Prefer runtime arch when known.
-    let (is_qwen, is_lfm) = if let Some(arch) = current_arch {
+    // Qwen, dense LFM2, or single-device DeepSeek4. Prefer the loaded arch.
+    let (is_qwen, is_lfm, is_deepseek4) = if let Some(arch) = current_arch {
         let arch_l = arch.to_ascii_lowercase();
-        (arch_l.contains("qwen"), arch_l.contains("lfm"))
+        (
+            arch_l.contains("qwen"),
+            arch_l.contains("lfm"),
+            arch_l.contains("deepseek4"),
+        )
     } else if let Some(model) = body.get("model").and_then(|v| v.as_str()) {
         let model_l = model.to_ascii_lowercase();
-        (model_l.contains("qwen"), model_l.contains("lfm"))
+        (
+            model_l.contains("qwen"),
+            model_l.contains("lfm"),
+            model_l.contains("deepseek4"),
+        )
     } else {
-        (false, false)
+        (false, false, false)
     };
-    if !is_qwen && !is_lfm {
+    if !is_qwen && !is_lfm && !is_deepseek4 {
         return false;
     }
     // TP policy: Qwen tp=1 ordinary or tp=4 pure EP; dense LFM tp=1 only.
@@ -1299,7 +1301,13 @@ pub(crate) fn is_batch_eligible_request(
     }) {
         return false;
     }
-    if !history_capable && body.get("stop").is_some() {
+    if is_deepseek4 {
+        if !hipfire_runtime::stop_sequence::parse_stop_field(body.get("stop"))
+            .is_ok_and(|stops| stops.is_empty())
+        {
+            return false;
+        }
+    } else if !history_capable && body.get("stop").is_some() {
         return false;
     }
     // Speculation / adaptive / prefix behavior disqualifies.
@@ -4309,9 +4317,9 @@ mod tests {
             true,
             false
         ));
-        // Non-qwen disqualifies.
+        // DeepSeek4 single-turn requests use the same staged batch authority.
         let body = serde_json::json!({"model":"deepseek4:671b"});
-        assert!(!is_batch_eligible_request(
+        assert!(is_batch_eligible_request(
             &body,
             Some(1),
             Some("deepseek4"),
@@ -4451,6 +4459,45 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn deepseek4_batch_admission_uses_history_ack_and_refuses_unsupported_inputs() {
+        let history = serde_json::json!({"model":"deepseek4:671b","messages":[
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"answer"},
+            {"role":"user","content":"follow-up"}
+        ]});
+        // The daemon's engine-lane ack permits history without a Jinja template.
+        assert!(is_batch_eligible_request(
+            &history,
+            Some(1),
+            Some("deepseek4"),
+            true,
+            true
+        ));
+        assert!(!is_batch_eligible_request(
+            &history,
+            Some(1),
+            Some("deepseek4"),
+            true,
+            false
+        ));
+        let stop = serde_json::json!({"model":"deepseek4:671b","stop":["END"]});
+        assert!(!is_batch_eligible_request(
+            &stop,
+            Some(1),
+            Some("deepseek4"),
+            true,
+            true
+        ));
+        let tools = serde_json::json!({"model":"deepseek4:671b","tools":[{}]});
+        assert!(!is_batch_eligible_request(
+            &tools,
+            Some(1),
+            Some("deepseek4"),
+            true,
+            true
+        ));
+    }
     #[test]
     fn ack_history_capability_is_typed_not_route_named() {
         let fn_lanes = serde_json::json!({

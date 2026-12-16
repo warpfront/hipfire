@@ -23,6 +23,7 @@
 //! `tokens`, and a stop on the last budget token finishes `stop`.
 
 pub mod chatml;
+mod deepseek4;
 pub mod gemma;
 pub mod inkling;
 pub mod maple;
@@ -330,7 +331,7 @@ fn capabilities(
             .as_deref()
             .is_some_and(|state| state.session_cache_attached());
     let lanes = crate::batch::engine_lanes_route(m)
-        .and_then(|_| m.state.as_deref_mut()?.mesh_family()?.mesh_lanes())
+        .and_then(|_| m.state.as_deref_mut()?.engine_lanes())
         .map_or(serde_json::Value::Null, |lanes| {
             serde_json::json!({
                 "capacity": lanes.lane_capacity(),
@@ -461,6 +462,8 @@ pub struct RequestRun {
     finish: Option<Finish>,
     interrupted: bool,
     sampler: SamplerConfig,
+    /// G9 draws with xorshift64* and its own nucleus filter, as in singleton AR.
+    deepseek4_rng: Option<(hipfire_arch_deepseek4::sampling::Xorshift, usize)>,
     /// Penalties see the generated tokens only, not the prompt (Raon).
     generated_only_penalties: bool,
     rng: u32,
@@ -497,6 +500,7 @@ impl RequestRun {
             generated_only_penalties: false,
             // xorshift32 has a fixed point at 0.
             rng: seed.max(1),
+            deepseek4_rng: None,
             prompt_base: reused,
             reran: false,
             draft: None,
@@ -777,6 +781,15 @@ impl RequestRun {
     }
 
     fn sample(&mut self, row: &mut [f32], history: &[u32]) -> u32 {
+        if let Some((rng, top_k)) = self.deepseek4_rng.as_mut() {
+            return hipfire_arch_deepseek4::sampling::sample_token(
+                row,
+                self.sampler.temperature,
+                *top_k,
+                self.sampler.top_p,
+                rng,
+            );
+        }
         let history = if self.generated_only_penalties {
             &history[self.prompt_len.min(history.len())..]
         } else {
@@ -1457,6 +1470,26 @@ mod tests {
             Work::Decode { token: Some(9) },
             "a forced close token replaces the device argmax"
         );
+    }
+
+    #[test]
+    fn deepseek4_draws_follow_the_singleton_stream_across_prefill_and_decode() {
+        use hipfire_arch_deepseek4::sampling::{sample_token, Xorshift};
+        let sampler = SamplerConfig {
+            temperature: 0.8,
+            top_p: 0.95,
+            ..greedy()
+        };
+        let mut run = RequestRun::new(1, 0, 32, sampler, 1285);
+        run.deepseek4_rng = Some((Xorshift::new(1285), 3));
+        let mut reference = Xorshift::new(1285);
+        let row = [0.1, 0.4, 0.2, 0.3];
+        run.apply_prefill(1, Some(row.to_vec()), &[]).unwrap();
+        for _ in 0..16 {
+            let token = sample_token(&row, 0.8, 3, 0.95, &mut reference);
+            assert_eq!(run.next_work(), Work::Decode { token: Some(token) });
+            run.apply_decode(Next::Logits(row.to_vec()), Verdict::Continue, &[], &[]);
+        }
     }
 
     #[test]

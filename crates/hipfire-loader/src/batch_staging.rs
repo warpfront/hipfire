@@ -105,9 +105,28 @@ pub fn stage_continuous_batch(
     if let Some(req) = vmm {
         if requested > 1 {
             // Engine-loop families that stage lanes through `ArchModel`
-            // (Gemma 4, LLaMA, Qwen2, dots-ocr; Qwen4 keeps `stage_qwen4_lanes`
-            // below).
-            if hipfire_runtime::config::engine_loop() && !m.engine_lanes_declined {
+            // (Gemma 4, LLaMA, Qwen2, dots-ocr, and eligible single-device DS4).
+            let ds4_lanes_allowed = m.arch_id != hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID
+                || ds4_engine_lanes_allowed(
+                    m.deepseek4().is_some(),
+                    m.speculator.is_some(),
+                    m.pp,
+                    m.ep.is_some(),
+                    req.row_budget,
+                    requested,
+                );
+            if m.arch_id == hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID
+                && req.row_budget < requested
+            {
+                eprintln!(
+                    "[daemon] deepseek4 engine lanes refused: row_budget={} is below lanes={requested} — fallback to sequential",
+                    req.row_budget
+                );
+            }
+            if hipfire_runtime::config::engine_loop()
+                && !m.engine_lanes_declined
+                && ds4_lanes_allowed
+            {
                 let max_seq = m.max_seq;
                 let arch_key = m.state.as_deref().map_or("unknown", |s| s.arch_key());
                 let mut speculator = m.speculator.take();
@@ -128,8 +147,7 @@ pub fn stage_continuous_batch(
                             let (lanes, windows) = m
                                 .state
                                 .as_deref_mut()
-                                .and_then(|s| s.mesh_family())
-                                .and_then(|f| f.mesh_lanes())
+                                .and_then(|s| s.engine_lanes())
                                 .map_or((requested, false), |l| (l.lane_capacity(), l.windows()));
                             eprintln!("[daemon] {arch_key} engine lanes staged: lanes={lanes} windows={windows}");
                             BatchStaging {
@@ -551,6 +569,19 @@ pub fn stage_continuous_batch(
         }
     }
     Ok(out)
+}
+
+/// DeepSeek4 engine lanes use only the ordinary single-device AR bundle.
+/// A loaded drafter disables them even when `serve.batch_spec` is off.
+fn ds4_engine_lanes_allowed(
+    single_gpu_bundle: bool,
+    has_speculator: bool,
+    pp: usize,
+    has_ep: bool,
+    row_budget: usize,
+    requested: usize,
+) -> bool {
+    single_gpu_bundle && !has_speculator && pp == 1 && !has_ep && row_budget >= requested
 }
 
 /// Return `gpu` from a finished planned kernel route to lazy loading: the
@@ -1236,7 +1267,8 @@ fn stage_qwen_vmm_dflash(m: &mut LoadedModel, gpu: &mut Gpu, row_budget: usize) 
 #[cfg(test)]
 mod tests {
     use super::{
-        d2_single_card_lane_refusal, ep_spec_lane_reservation, qwen4_lane_capacity_refusal,
+        d2_single_card_lane_refusal, ds4_engine_lanes_allowed, ep_spec_lane_reservation,
+        qwen4_lane_capacity_refusal,
     };
     use hipfire_runtime::loader_api::SpecLoadCfg;
 
@@ -1326,5 +1358,17 @@ mod tests {
             ep_spec_lane_reservation(true, SpecLoadCfg::default(), "gfx1201"),
             (None, false)
         );
+    }
+
+    #[test]
+    fn ds4_engine_lanes_require_single_device_ar_without_a_drafter_or_split_epoch() {
+        assert!(ds4_engine_lanes_allowed(true, false, 1, false, 4, 4));
+        // The attached draft is disqualifying even when the request flag is off.
+        assert!(!ds4_engine_lanes_allowed(true, true, 1, false, 4, 4));
+        // Heterogeneous bundles are not the single-GPU DeepSeek4 bundle.
+        assert!(!ds4_engine_lanes_allowed(false, false, 1, false, 4, 4));
+        assert!(!ds4_engine_lanes_allowed(true, false, 2, false, 4, 4));
+        assert!(!ds4_engine_lanes_allowed(true, false, 1, true, 4, 4));
+        assert!(!ds4_engine_lanes_allowed(true, false, 1, false, 3, 4));
     }
 }

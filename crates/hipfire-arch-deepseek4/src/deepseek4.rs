@@ -2004,10 +2004,10 @@ pub struct DeepseekV4State {
     /// restored on its commit (`crate::verify_rollback`).
     pub(crate) verify_rollback: crate::verify_rollback::VerifyRollback,
 
-    /// Monotonic position counter — how many tokens this session has
-    /// processed. Used to compute the SWA cache slot (`pos % window`)
-    /// and number of valid cached positions.
     pub n_tokens: u64,
+
+    /// Tokens represented by this state's cached rows, when session reuse is live.
+    pub(crate) live_tokens: Vec<u32>,
 
     pub _scaffold: (),
 }
@@ -2129,6 +2129,7 @@ impl DeepseekV4State {
             dspark_main_hidden: None,
             dspark_verify_pbs: None,
             verify_rollback: Default::default(),
+            live_tokens: Vec::new(),
             n_tokens: 0,
             _scaffold: (),
         })
@@ -2165,6 +2166,7 @@ impl DeepseekV4State {
     /// reset and uses `start_pos = lcp_len` instead.
     pub fn reset(&mut self) {
         self.n_tokens = 0;
+        self.live_tokens.clear();
         // mtp_last_hidden carries the prior decode's full HC residual
         // stream and is only consumed by `mtp_forward` (spec decode).
         // Leaving it populated would let the first MTP step of a new

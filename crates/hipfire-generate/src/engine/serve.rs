@@ -5,7 +5,7 @@
 //! The daemon side of the engine's N-request scheduler: the staged
 //! continuous-batch admissions (`ContinuousBatchScheduler`) feed
 //! [`Scheduler`], whose ticks run on the load's one-owner mesh through its
-//! family ([`MeshFamily`]) and the family's lanes ([`MeshLanes`]). Every
+//! resident forward and the family's lanes ([`MeshLanes`]). Every
 //! request keeps the singleton engine route's contract: its own RNG, the
 //! batch of one's prompt cadence and session restore on the resident state,
 //! `loop: engine` on its terminal. Between ticks the driver settles client
@@ -38,8 +38,7 @@ use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::batch_exact::RequestClass;
 use hipfire_runtime::mesh_family::{
-    DecodeOut, LanePick, LaneRecord, LaneTransferError, MeshFamily, MeshLanes, MeshRequest,
-    MeshRunner,
+    DecodeOut, LanePick, LaneRecord, LaneTransferError, MeshLanes, MeshRequest, MeshRunner,
 };
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::sampler::SamplerConfig;
@@ -50,7 +49,7 @@ use std::io::{Stdout, Write};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-/// Serve the staged continuous batch of `route` (Qwen4 AR or Gemma 4 AR) on
+/// Serve the staged continuous batch of `route` on
 /// the engine loop until no request is queued or live. `Err`: a
 /// driver-level failure; every request it held got its terminal.
 pub fn drive(
@@ -65,13 +64,18 @@ pub fn drive(
     let _serving = m.ple_serving_guard();
     // Every RequestRun samples with its own config and RNG: no cohort gate.
     sched.per_lane_sampling = true;
-    let n_layers = m
+    let state = m
         .state
         .as_deref_mut()
-        .and_then(|state| state.mesh_family())
-        .map(|family| family.n_layers())
-        .ok_or("the model declares no engine family")
-        .map_err(|e| BatchDriveError::Gpu(e.into()))?;
+        .ok_or_else(|| BatchDriveError::Gpu("missing model state".into()))?;
+    let n_layers = if route == GenerationRoute::Deepseek4Ar {
+        state.n_layers()
+    } else {
+        state
+            .mesh_family()
+            .ok_or_else(|| BatchDriveError::Gpu("the model declares no engine family".into()))?
+            .n_layers()
+    };
     let mut driver = Driver {
         lives: (0..sched.max_batch).map(|_| None).collect(),
         core: Scheduler::new(
@@ -204,6 +208,10 @@ enum Wire {
         spec: MapleWire,
         stream: MapleStream,
     },
+    /// DeepSeek V4 DSML.
+    Deepseek4 {
+        stream: super::deepseek4::Deepseek4Stream,
+    },
 }
 
 impl Wire {
@@ -219,7 +227,10 @@ impl Wire {
             Wire::Gemma {
                 max_think_tokens, ..
             } => *max_think_tokens > 0,
-            Wire::Inkling { .. } | Wire::Plain { .. } | Wire::Maple { .. } => false,
+            Wire::Inkling { .. }
+            | Wire::Plain { .. }
+            | Wire::Maple { .. }
+            | Wire::Deepseek4 { .. } => false,
         }
     }
 
@@ -288,6 +299,7 @@ impl Wire {
                 }
                 Ok(out)
             }
+            Wire::Deepseek4 { stream } => stream.emit(host, streamed, token),
         }
     }
 
@@ -299,9 +311,11 @@ impl Wire {
                 stream,
                 ..
             } => stream.window_cap(*started_in_think),
-            Wire::Gemma { .. } | Wire::Inkling { .. } | Wire::Plain { .. } | Wire::Maple { .. } => {
-                None
-            }
+            Wire::Gemma { .. }
+            | Wire::Inkling { .. }
+            | Wire::Plain { .. }
+            | Wire::Maple { .. }
+            | Wire::Deepseek4 { .. } => None,
         }
     }
 
@@ -317,10 +331,17 @@ impl Wire {
             Wire::Inkling { stream, .. } => stream.finish(out, id, length),
             Wire::Plain { stream, .. } => stream.finish(out, id, length),
             Wire::Maple { stream, .. } => stream.finish(out, id, length),
+            Wire::Deepseek4 { stream } => stream.finish(out, id, length),
+        }
+    }
+    fn malformed_action(&self) -> Option<&crate::common::Ds4MalformedTerminalAction> {
+        match self {
+            Wire::Deepseek4 { stream } => stream.malformed_action(),
+            _ => None,
         }
     }
 
-    /// After the client committed: store the turn for reuse (ChatML only; not
+    /// After the client commits, keep the ChatML or DSML turn for reuse (not
     /// LLaMA's `relative_pos` wire, whose history renders from text, see
     /// [`super::plain::render_llama_prompt`]).
     fn commit_turn(&self, tokenizer: &Tokenizer, streamed: &[u32], cache: &mut AsstTurnCache) {
@@ -344,6 +365,9 @@ impl Wire {
                 eos,
             };
             stream.commit_turn(&spec, tokenizer, streamed, cache);
+        }
+        if let Wire::Deepseek4 { stream } = self {
+            stream.commit_turn(streamed, cache);
         }
     }
 
@@ -370,6 +394,9 @@ impl Wire {
                 ..
             } => {
                 done["total_ms"] = ((metrics.total_ms * 10.0).round() / 10.0).into();
+            }
+            Wire::Deepseek4 { .. } => {
+                done["drafter"] = "ar".into();
             }
             _ => {}
         }
@@ -615,6 +642,7 @@ impl Driver {
             }
             GenerationRoute::LlamaAr => super::plain::render_llama_request(m, &req),
             GenerationRoute::MapleAr => super::maple::render_request(m, &req),
+            GenerationRoute::Deepseek4Ar => super::deepseek4::render_request(m, &req),
             _ => crate::fn_batch::render_request(m, &req),
         };
         let (prompt, started_in_think) = match rendered {
@@ -658,7 +686,20 @@ impl Driver {
                 return Ok(());
             }
         };
-        let wire = if route == GenerationRoute::InklingAr {
+        let wire = if route == GenerationRoute::Deepseek4Ar {
+            let Some(eos_tok) = m.deepseek4().map(|bundle| bundle.eos_tok) else {
+                refuse(
+                    sched,
+                    stdout,
+                    "DeepSeek4 bundle missing on engine route",
+                    "internal",
+                );
+                return Ok(());
+            };
+            Wire::Deepseek4 {
+                stream: super::deepseek4::Deepseek4Stream::new(started_in_think, eos_tok),
+            }
+        } else if route == GenerationRoute::InklingAr {
             let spec = match super::inkling::lane_wire(m) {
                 Ok(spec) => spec,
                 Err(message) => {
@@ -961,7 +1002,7 @@ impl Driver {
                     let state = state.as_deref_mut().ok_or("the model has no state")?;
                     state.session_commit_live_mesh(gpus, kept);
                     if keeps_records && !live.invalidated {
-                        if let Some(lanes) = state.mesh_family().and_then(|f| f.mesh_lanes()) {
+                        if let Some(lanes) = state.engine_lanes() {
                             if let Err(error) = keep_record(
                                 lanes,
                                 runner,
@@ -1017,12 +1058,7 @@ impl Driver {
             if let Some(request) = live.request {
                 let _ = runner.end(request, gpus);
             }
-            if let Some(lanes) = m
-                .state
-                .as_deref_mut()
-                .and_then(|state| state.mesh_family())
-                .and_then(|family| family.mesh_lanes())
-            {
+            if let Some(lanes) = lanes_of(m) {
                 lanes.free_lane(live.tag);
             }
             held.push((live.key, live.admission));
@@ -1049,10 +1085,13 @@ pub fn forget_records(m: &mut LoadedModel) {
 
 /// The load's engine lanes, when its family staged them.
 fn lanes_of(m: &mut LoadedModel) -> Option<&mut dyn MeshLanes> {
-    m.state
-        .as_deref_mut()
-        .and_then(|state| state.mesh_family())
-        .and_then(|family| family.mesh_lanes())
+    m.state.as_deref_mut()?.engine_lanes()
+}
+
+fn g9(state: &mut dyn ArchModel) -> Result<&mut hipfire_arch_deepseek4::Deepseek4Bundle, String> {
+    (state as &mut dyn std::any::Any)
+        .downcast_mut()
+        .ok_or_else(|| "missing single-device DeepSeek V4 state".into())
 }
 
 fn admit_lane_budget(
@@ -1063,6 +1102,14 @@ fn admit_lane_budget(
     max_seq: usize,
     physical_cap: usize,
 ) -> Result<usize, String> {
+    // G9 omits EOS; it needs no trailer row.
+    if route == GenerationRoute::Deepseek4Ar {
+        let budget = fit_max_tokens_if(fit, max_tokens, prompt_len, physical_cap);
+        if budget == 0 || budget > physical_cap.saturating_sub(prompt_len) {
+            return Err(format!("DeepSeek V4 request exceeds capacity: prompt={prompt_len} + max_tokens={max_tokens} > {physical_cap}"));
+        }
+        return Ok(budget);
+    }
     admit_budget(
         prompt_len,
         max_tokens,
@@ -1168,6 +1215,42 @@ fn continued_record(records: &[LaneRecord], prompt: &[u32]) -> Option<(usize, us
         .max_by_key(|&(_, rows)| rows)
 }
 
+/// A request outside the batch can continue a turn that ended in a G9 lane.
+/// The singleton owns its live prefix in `conversation_tokens`, not the bundle.
+pub(crate) fn resume_deepseek4_record(
+    bundle: &mut hipfire_arch_deepseek4::Deepseek4Bundle,
+    runner: &mut MeshRunner,
+    gpu: &mut rdna_compute::Gpu,
+    prompt: &[u32],
+    conversation: &mut Vec<u32>,
+) -> Result<(), String> {
+    if let Some(error) = runner.quarantined() {
+        return Err(error.to_owned());
+    }
+    if continued_record(&runner.records, prompt).is_none() {
+        bundle.session_commit_live(&[]);
+        return Ok(());
+    }
+    let mesh = runner.mesh().clone();
+    Gpus::lend_single(gpu, &mesh, bundle.n_layers(), |gpus| {
+        bundle.session_commit_live(conversation);
+        let reused = plan_reuse(bundle, &mut runner.records, gpus, prompt, None);
+        bundle.session_commit_live(&[]);
+        conversation.clear();
+        match reused {
+            Ok(n) => {
+                conversation.extend_from_slice(&prompt[..n]);
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!("G9 lane record transfer: {error}");
+                runner.quarantine(gpus, message.clone());
+                Err(message)
+            }
+        }
+    })
+}
+
 /// The prefix `prompt` reuses on the resident state. The longest record whose
 /// conversation `prompt` continues moves onto the resident state first,
 /// unless the resident state continues it further; a refused move frees the
@@ -1197,7 +1280,7 @@ pub(super) fn plan_reuse(
         return Ok(resident);
     }
     let record = records.remove(at);
-    if let Some(lanes) = state.mesh_family().and_then(|family| family.mesh_lanes()) {
+    if let Some(lanes) = state.engine_lanes() {
         let unpark_drafter = drafter.as_deref_mut().map(|d| d as &mut dyn Speculator);
         match lanes.unpark(gpus, record.tag, &record.tokens[..rows], unpark_drafter) {
             Ok(()) => {}
@@ -1445,12 +1528,9 @@ fn release_cancelled(
         (false, _) => &prompt[..fed.min(prompt.len())],
     };
     let drafter = speculator.as_deref_mut().filter(|_| spec);
-    let parked = state
-        .mesh_family()
-        .and_then(|family| family.mesh_lanes())
-        .and_then(|lanes| {
-            park_cancelled(lanes, runner, gpus, tag, prompt, ran, &mut request, drafter)
-        });
+    let parked = state.engine_lanes().and_then(|lanes| {
+        park_cancelled(lanes, runner, gpus, tag, prompt, ran, &mut request, drafter)
+    });
     if let Some(parked) = parked {
         return parked;
     }
@@ -1689,6 +1769,14 @@ fn rollback(
         let _ = runner.end(request, gpus);
     }
     *spec_deferred_seed = None;
+    if (state as &dyn std::any::Any).is::<hipfire_arch_deepseek4::Deepseek4Bundle>() {
+        let gpu = &mut gpus.devices[0];
+        state.reset_session_state(gpu)?;
+        return gpu
+            .hip
+            .device_synchronize()
+            .map_err(|e| format!("G9 reset: {e:?}"));
+    }
     let family = state
         .mesh_family()
         .ok_or("the model declares no engine family")?;
@@ -1738,15 +1826,9 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    fn family(&mut self) -> Result<&mut dyn MeshFamily, String> {
-        self.state
-            .mesh_family()
-            .ok_or_else(|| "the model declares no engine family".to_string())
-    }
-
     fn lanes(&mut self) -> Result<&mut dyn MeshLanes, String> {
-        self.family()?
-            .mesh_lanes()
+        self.state
+            .engine_lanes()
             .ok_or_else(|| "the load staged no engine lanes".to_string())
     }
 
@@ -1848,15 +1930,13 @@ impl<'a> Ctx<'a> {
             }
             .and_then(|()| self.rollback(live.request)),
             Place::Resident => self.rollback(live.request),
-            Place::Lane if matches!(exit, Exit::Aborted) => {
-                match self.state.mesh_family().and_then(|f| f.mesh_lanes()) {
-                    Some(lanes) => {
-                        cancel_lane(lanes, &mut self.runner.records, live.tag, &live.prompt);
-                        Ok(())
-                    }
-                    None => Err("the load staged no engine lanes".to_string()),
+            Place::Lane if matches!(exit, Exit::Aborted) => match self.state.engine_lanes() {
+                Some(lanes) => {
+                    cancel_lane(lanes, &mut self.runner.records, live.tag, &live.prompt);
+                    Ok(())
                 }
-            }
+                None => Err("the load staged no engine lanes".to_string()),
+            },
             Place::Lane => self.lanes().map(|lanes| lanes.free_lane(live.tag)),
             Place::Queued => Ok(()),
         };
@@ -1874,6 +1954,24 @@ impl<'a> Ctx<'a> {
                 || self.sched.abort_lane(idx, &key, admission),
             ),
             Exit::Failed(error) => {
+                if let Some(action) = live.wire.malformed_action() {
+                    publish_terminal(
+                        self.stdout,
+                        || self.sched.abort_lane(idx, &key, admission),
+                        |out| {
+                            emit_generation_error(
+                                self.route,
+                                out,
+                                Some(&key.id),
+                                &action.message,
+                                action.class,
+                                action.retryable,
+                                released.is_ok(),
+                            );
+                        },
+                    );
+                    return released.map_err(unattested);
+                }
                 fail_execution(self.route, self.stdout, &key.id, &error, released, || {
                     self.sched.abort_lane(idx, &key, admission)
                 })
@@ -1903,11 +2001,10 @@ impl<'a> Ctx<'a> {
             }
         }
         let (slots, lane_capacity) = (self.sched.lanes.len(), self.sched.lane_capacity);
-        let stdout = &mut *self.stdout;
         let live = self.lives[idx].as_mut().ok_or("finished request missing")?;
         let (finish_reason, tool_calls) =
             live.wire
-                .finish(stdout, &live.key.id, finish == Finish::Length)?;
+                .finish(self.stdout, &live.key.id, finish == Finish::Length)?;
         let BatchLane::Running(lane) = &mut self.sched.lanes[idx] else {
             return Err("a finished request's lane is not running".into());
         };
@@ -1986,6 +2083,10 @@ impl Batch for Ctx<'_> {
     /// The singleton's request start on the resident state: the session plan
     /// picks the reused prefix (restore, live continuation or reset).
     fn begin(&mut self, idx: usize, concurrent: bool) -> Result<RequestRun, String> {
+        if self.route == GenerationRoute::Deepseek4Ar && !self.conversation.is_empty() {
+            // A singleton can leave a live prefix before the first peer arrives.
+            self.state.session_commit_live(self.conversation);
+        }
         self.conversation.clear();
         *self.seq_pos = 0;
         let live = self.lives[idx]
@@ -2015,6 +2116,33 @@ impl Batch for Ctx<'_> {
             drafter,
         )
         .map_err(|error| transfer_failure(&mut self.transfer_failure, error))?;
+        if self.route == GenerationRoute::Deepseek4Ar {
+            let gpu = &mut self.gpus.devices[0];
+            let b = g9(self.state)?;
+            hipfire_arch_deepseek4::forward::ensure_request_capacity(
+                &b.config,
+                &mut b.state,
+                gpu,
+                b.pbs.as_mut().ok_or("missing G9 prompt scratch")?,
+                prompt.len() + budget,
+            )?;
+            if reused == 0 {
+                b.reset_session_state(gpu)?;
+            }
+            live.reused = reused;
+            let mut run = RequestRun::new(
+                prompt.len(),
+                reused,
+                budget,
+                live.sampler.clone(),
+                live.seed,
+            );
+            run.deepseek4_rng = Some((
+                hipfire_arch_deepseek4::sampling::Xorshift::new(live.seed.into()),
+                crate::dense::deepseek4_top_k(),
+            ));
+            return Ok(run);
+        }
         if let Some(spec) = live.spec.as_ref() {
             let drafter = self.speculator.as_deref_mut().expect("checked above");
             let plan = Plan::new(drafter, reused, &spec.config, live.sampler.temperature)?;
@@ -2064,6 +2192,28 @@ impl Batch for Ctx<'_> {
             .ok_or("prefill of a missing request")?;
         let _progress =
             hipfire_runtime::prefill_progress::scope(&live.key.id, Some(live.key.attempt_id));
+        if self.route == GenerationRoute::Deepseek4Ar {
+            let b = g9(self.state)?;
+            let logits = hipfire_arch_deepseek4::forward::forward_prefill_batch_chunked(
+                &b.config,
+                &b.weights,
+                &mut b.state,
+                &mut self.gpus.devices[0],
+                &live.prompt[rows.clone()],
+                rows.start as u32,
+                b.pbs.as_mut().ok_or("missing G9 prompt scratch")?,
+            )?;
+            b.state.n_tokens = rows.end as u64;
+            hipfire_runtime::prefill_progress::report(
+                rows.end - live.reused,
+                live.prompt.len() - live.reused,
+            );
+            let last = rows.end == live.prompt.len();
+            if last {
+                live.prompt_done = Some(Instant::now());
+            }
+            return Ok((rows.end, last.then_some(logits)));
+        }
         let request = live
             .request
             .as_ref()
@@ -2100,6 +2250,9 @@ impl Batch for Ctx<'_> {
     }
 
     fn prefill_rerun(&mut self, idx: usize) -> Result<Option<usize>, String> {
+        if self.route == GenerationRoute::Deepseek4Ar {
+            return Ok(None);
+        }
         let live = self.lives[idx]
             .as_mut()
             .ok_or("rerun of a missing request")?;
@@ -2129,6 +2282,20 @@ impl Batch for Ctx<'_> {
         top1: bool,
         keep: bool,
     ) -> Result<(u32, Next), String> {
+        if self.route == GenerationRoute::Deepseek4Ar {
+            let token = token.ok_or("G9 requires a host token")?;
+            let b = g9(self.state)?;
+            let pos = b.state.n_tokens as u32;
+            let logits = hipfire_arch_deepseek4::forward::decode_step_with_graph(
+                &b.config,
+                &b.weights,
+                &mut b.state,
+                &mut self.gpus.devices[0],
+                token,
+                pos,
+            )?;
+            return Ok((token, Next::Logits(logits)));
+        }
         let live = self.lives[idx]
             .as_mut()
             .ok_or("decode of a missing request")?;
@@ -2165,8 +2332,7 @@ impl Batch for Ctx<'_> {
             .ok_or("park of a missing request")?;
         let lanes = self
             .state
-            .mesh_family()
-            .and_then(|family| family.mesh_lanes())
+            .engine_lanes()
             .ok_or("the load staged no engine lanes")?;
         make_room(lanes, &mut self.runner.records);
         if let Err(error) = lanes.park(
@@ -2216,7 +2382,7 @@ impl Batch for Ctx<'_> {
                 )
             }
         };
-        let lanes = self.state.mesh_family()?.mesh_lanes()?;
+        let lanes = self.state.engine_lanes()?;
         let route = match live.spec {
             None => lanes.ar_lanes(),
             Some(_) => lanes.windows(),
@@ -2420,8 +2586,7 @@ impl Batch for Ctx<'_> {
         let gpus = &mut *self.gpus;
         let outs = self
             .state
-            .mesh_family()
-            .and_then(|family| family.mesh_lanes())
+            .engine_lanes()
             .ok_or("the load staged no engine lanes")?
             .step_lanes(gpus, &tagged)?;
         Ok(outs
@@ -2598,6 +2763,15 @@ mod tests {
         ] {
             assert!(!join(broken), "{case}");
         }
+    }
+
+    #[test]
+    fn deepseek4_can_use_the_last_physical_row_but_not_overrun_it() {
+        let admit =
+            |len, n| admit_lane_budget(GenerationRoute::Deepseek4Ar, false, len, n, 512, 512);
+        assert_eq!(admit(511, 1), Ok(1));
+        assert!(admit(511, 2).is_err());
+        assert!(admit(512, 1).is_err());
     }
 
     #[test]
