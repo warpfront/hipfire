@@ -221,13 +221,8 @@ pub fn decode_step_with_graph_device(
     }
 
     // Capture + replay both need an explicit (non-null) stream.
-    if gpu.active_stream.is_none() {
-        let s = gpu
-            .hip
-            .stream_create()
-            .map_err(|e| format!("gemma4 graph: stream_create: {e:?}"))?;
-        gpu.active_stream = Some(s);
-    }
+    gpu.ensure_phase_stream()
+        .map_err(|e| format!("gemma4 graph: stream: {e:?}"))?;
     // A replay step is steady state: no null-stream submission from here to the logits
     // (`HIPFIRE_NULL_STREAM_LEDGER=deny` fails one).
     let _step = gpu

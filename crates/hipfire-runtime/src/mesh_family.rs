@@ -589,6 +589,8 @@ impl MeshRunner {
         let result = gpus.drain_mesh_epochs(std::mem::take(&mut self.outstanding));
         if let Err(error) = &result {
             self.note_quarantine(gpus, error);
+        } else if let [gpu] = &mut gpus.devices[..] {
+            gpu.park_phase_stream_after_drain();
         }
         result
     }
@@ -703,6 +705,7 @@ impl MeshRunner {
         if gpus.devices.len() != 1 {
             return Err("a multi-owner mesh is recovered by its loader".into());
         }
+        gpus.devices[0].park_phase_stream_after_drain();
         provision_one_owner(gpus, family.n_layers())
     }
 
@@ -726,7 +729,12 @@ impl MeshRunner {
         };
         let result = family.with_bindings(input, &mut |bindings| gpus.reset_mesh(bindings, &epoch));
         match &result {
-            Ok(()) => self.unsettled = false,
+            Ok(()) => {
+                self.unsettled = false;
+                if let [gpu] = &mut gpus.devices[..] {
+                    gpu.park_phase_stream_after_drain();
+                }
+            }
             Err(error) => self.note_quarantine(gpus, error),
         }
         for gpu in gpus.devices.iter_mut() {
@@ -822,14 +830,13 @@ fn edge_epochs(gpus: &Gpus) -> Result<Vec<u64>> {
         .collect()
 }
 
-/// Provision a one-device `gpus` as its own one-owner mesh: no edges, the
-/// device's launch stream installed (mesh work never runs on the null stream).
+/// No transport edges need a stream. The selected operation acquires one if required.
 fn provision_one_owner(gpus: &mut Gpus, n_layers: usize) -> Result<()> {
     if gpus.devices.len() != 1 || gpus.mesh.n_devices() != 1 {
         return Err("only a one-device mesh is provisioned by the engine".into());
     }
     let gpu = &mut gpus.devices[0];
-    gpu.ensure_capture_stream().map_err(|e| e.to_string())?;
+    gpu.bind_thread().map_err(|e| e.to_string())?;
     let admitted = AdmittedMesh {
         mesh: gpus.mesh.clone(),
         ranks: vec![AdmittedRank {

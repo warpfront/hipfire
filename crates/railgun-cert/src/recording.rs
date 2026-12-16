@@ -4330,6 +4330,12 @@ pub const SITES: &[Site] = &[
     },
     Site {
         file: "rdna-compute/src/graph.rs",
+        function: "resume_eager",
+        occurrences: 1,
+        decisions: &["graph-capture-lifecycle"],
+    },
+    Site {
+        file: "rdna-compute/src/graph.rs",
         function: "verify_graph_destroy_all",
         occurrences: 1,
         decisions: &["graph-capture-lifecycle"],
