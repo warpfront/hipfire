@@ -875,8 +875,10 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
             continue
         if x["events"] != y["events"]:
             note(DIFF, f"[{i}] tokens differ ({x['sha']} vs {y['sha']})")
-        # Intended diff 8: legacy ids = engine ids + the terminal EOS of a spec window.
-        spec_eos_drop = spec_eos and terminal_eos(x, eos_ids) and x["ids"][:-1] == y.get("ids", [])
+        # Intended diff 8: legacy ids = engine ids + the terminal EOS of a spec
+        # window, and each count follows its ids (legacy counts the EOS).
+        spec_eos_drop = (spec_eos and terminal_eos(x, eos_ids) and x["ids"][:-1] == y.get("ids", [])
+                         and (dx.get("tokens"), dy.get("tokens")) == (len(x["ids"]), len(x["ids"]) - 1))
         if toks(x) != toks(y):
             note(INTENDED if spec_eos_drop else DIFF,
                  f"[{i}] token ids differ" + (f" (legacy commits EOS {toks(x)[-1]})" if spec_eos_drop else ""))
@@ -1138,6 +1140,14 @@ def self_test():
     assert st("cold", leg, [{**r("ab", tokens=1, finish_reason="stop"), "ids": ids(1, 2)}],
               spec_eos=True, **eos) == "diff"
     assert st("cold", [{**leg[0], "ids": ids(1, 2, 3)}], eng, spec_eos=True, **eos) == "diff"
+    # ... only when each count follows its ids: equal, missing or wrong counts are diffs
+    assert st("cold", leg, [{**eng[0], "done": {"tokens": 3, "finish_reason": "stop"}}],
+              spec_eos=True, **eos) == "diff"
+    no_count = [{**leg[0], "done": {"finish_reason": "stop"}}]
+    assert st("cold", no_count, [{**eng[0], "done": {"finish_reason": "stop"}}], spec_eos=True, **eos) == "diff"
+    lone = [{**r("ab", tokens=1, finish_reason="stop"), "ids": ids(9)}]
+    assert st("cold", lone, [{**r("ab", tokens=0, finish_reason="stop"), "ids": []}], spec_eos=True, **eos) == "intended"
+    assert st("cold", lone, [{**r("ab", tokens=1, finish_reason="stop"), "ids": []}], spec_eos=True, **eos) == "diff"
     # aborts
     fx = r("x", cached_tokens=3)  # a follow-up that reused the prompt prefix
     ab = [r("abcd", finish_reason="aborted"), fx]

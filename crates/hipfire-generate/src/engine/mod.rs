@@ -334,6 +334,7 @@ fn capabilities(
                 | GenerationRoute::Qwen2Spec
                 | GenerationRoute::MiniMaxSpec
                 | GenerationRoute::DotsOcr
+                | GenerationRoute::GlimmerSpec
         ) {
             Ok(())
         } else {

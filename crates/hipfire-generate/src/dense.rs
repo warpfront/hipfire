@@ -4514,7 +4514,16 @@ pub fn generate_muse_glimmer(
     } else {
         crate::ar::GenerationRoute::GlimmerSpec
     };
-    if crate::engine::runs_on_engine(engine_route) {
+    // The engine reserves a trailer row that the legacy loop does not need: a
+    // request that may reach the last context row keeps the legacy loop.
+    let last_row = prompt_ids.len() + max_tokens >= m.max_seq;
+    if last_row && crate::engine::runs_on_engine(engine_route) {
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::EngineToLegacy,
+            "the request may reach the last context row",
+        );
+    } else if crate::engine::runs_on_engine(engine_route) {
         let protocol = crate::engine::glimmer::GlimmerWire {
             stop_set: stop_set.clone(),
             max_think_tokens,

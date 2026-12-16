@@ -171,7 +171,8 @@ exactly by default. With `"spec_noise": true` a differing value is a
 `spec-stat` note and only G-spec judges it. On Qwen4 native MTP these counters
 differ between two **legacy** processes even when the tokens are identical,
 with or without the AR floor (HIPF-474). A counter present on one arm only is
-a diff in both modes.
+a diff in both modes. These comparisons cover the greedy scenarios; the
+`seeded*` scenarios compare only the prompt-side fields.
 
 ### EOS at the minimum token count (HIPF-902)
 
@@ -240,8 +241,9 @@ These are reported as `intended` and do not fail the run:
    `legacy_spec_eos`, a legacy speculative window that ends on an id in
    `eos_ids` commits that id and counts it. The legacy Glimmer AR loop and
    the engine end the turn on it and do not commit it (HIPF-1363). Legacy
-   ids = engine ids + that EOS id, and legacy `tokens` = engine `tokens` + 1,
-   is `intended`. The text events stay equal.
+   ids = engine ids + that EOS id, with legacy `tokens` = its ids and engine
+   `tokens` = its ids, is `intended`. Any other count is a diff. The text
+   events stay equal.
 Every other difference is a diff.
 
 ## Gates

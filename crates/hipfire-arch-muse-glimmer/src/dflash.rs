@@ -411,6 +411,14 @@ pub struct GlimmerDflash {
     /// The sampled AR step's device RNG (the legacy derivation).
     gpu_rng: u32,
     guard: GlimmerSpecProfitGuard,
+    /// The last full window, not yet observed: its synchronized cost and kept
+    /// rows. The guard observes it at the next step, so only when the request
+    /// continues (the legacy loop breaks on a stop before it observes).
+    unobserved: Option<(u128, usize)>,
+    /// Verified windows and their accepted drafts (the legacy `cycles` and
+    /// `tau`); AR steps (probe, retired, past the cache) are not windows.
+    windows: usize,
+    accepted: usize,
 }
 
 impl GlimmerDflash {
@@ -425,6 +433,9 @@ impl GlimmerDflash {
             chain_rng: 0,
             gpu_rng: 1,
             guard: GlimmerSpecProfitGuard::new(false),
+            unobserved: None,
+            windows: 0,
+            accepted: 0,
         }
     }
 }
@@ -670,7 +681,7 @@ impl GlimmerDflash {
             crate::forward::commit_device_verify_capture(&mut b.state, gpu, keep)?;
         }
         b.rewind_session_to(cur_pos + keep)?;
-        let probe = if full
+        if full
             && emit.len() < max_emit
             && b.state.n_tokens < b.state.max_seq
             && self.guard.enabled()
@@ -679,25 +690,37 @@ impl GlimmerDflash {
             gpu.hip
                 .device_synchronize()
                 .map_err(|e| format!("glimmer profit guard sync: {e:?}"))?;
-            self.guard
-                .observe_full_window(t0.elapsed().as_nanos(), keep)
-        } else {
-            GlimmerProfitProbeKind::None
-        };
-        if probe != GlimmerProfitProbeKind::None {
-            // The probe runs the window's bonus once (greedy, as the legacy
-            // probe) and emits the target's next pick.
-            let t_probe = Instant::now();
-            let next = self.ar_forward(gpu, b, bonus, true)?;
-            gpu.hip
-                .device_synchronize()
-                .map_err(|e| format!("glimmer profit probe sync: {e:?}"))?;
-            self.guard.observe_probe(t_probe.elapsed().as_nanos());
-            emit.push(next);
+            self.unobserved = Some((t0.elapsed().as_nanos(), keep));
         }
-        let next_seed = *emit.last().expect("a window emits its bonus");
         // `accepted` is the whole window's, as the legacy tau counts it.
+        self.windows += 1;
+        self.accepted += accept;
+        let next_seed = *emit.last().expect("a window emits its bonus");
         Ok(SpecStep::new(emit, next_seed, drafts.len(), accept))
+    }
+
+    /// The guard observes the last full window now that the request
+    /// continues. A probe runs that window's bonus (`seed`) once, greedy as
+    /// the legacy probe, and its step emits the target's next pick.
+    fn observe_last_window(
+        &mut self,
+        gpu: &mut Gpu,
+        b: &mut MuseGlimmerBundle,
+        seed: u32,
+    ) -> Result<Option<SpecStep>, String> {
+        let Some((spec_ns, keep)) = self.unobserved.take() else {
+            return Ok(None);
+        };
+        if self.guard.observe_full_window(spec_ns, keep) == GlimmerProfitProbeKind::None {
+            return Ok(None);
+        }
+        let t_probe = Instant::now();
+        let next = self.ar_forward(gpu, b, seed, true)?;
+        gpu.hip
+            .device_synchronize()
+            .map_err(|e| format!("glimmer profit probe sync: {e:?}"))?;
+        self.guard.observe_probe(t_probe.elapsed().as_nanos());
+        Ok(Some(SpecStep::new([next], next, 0, 0)))
     }
 }
 
@@ -721,12 +744,7 @@ impl Speculator for GlimmerDflash {
         _abort: &dyn Fn() -> bool,
     ) -> Result<PrefillOutcome, String> {
         let b = bundle(target)?;
-        if cache_hit && prefill_start > 0 {
-            b.rewind_session_to(prefill_start)?;
-            b.leave_engine_session();
-        } else {
-            b.reset_session_state();
-        }
+        b.begin_turn(if cache_hit { prefill_start } else { 0 })?;
         let start = prefill_start as u32;
         let logits = if b.device_hidden_capture_enabled() {
             crate::forward::prefill_with_device_capture(
@@ -781,13 +799,15 @@ impl Speculator for GlimmerDflash {
         }
         // A window that would cross the cache decodes one greedy AR step, and
         // a retired guard one AR step of the request's mode, as the legacy
-        // loop does.
+        // loop does (after the last window's probe).
         let past_cap = position + self.block > b.state.max_seq;
-        let result = if past_cap || self.guard.is_retired() {
-            self.ar_forward(gpu, b, seed, past_cap)
-                .map(|next| SpecStep::new([next], next, 0, 0))
-        } else {
-            self.window(gpu, b, position, seed, max_emit)
+        let result = match self.observe_last_window(gpu, b, seed) {
+            Ok(Some(probe)) => Ok(probe),
+            Ok(None) if past_cap || self.guard.is_retired() => self
+                .ar_forward(gpu, b, seed, past_cap)
+                .map(|next| SpecStep::new([next], next, 0, 0)),
+            Ok(None) => self.window(gpu, b, position, seed, max_emit),
+            Err(e) => Err(e),
         };
         if result.is_err() {
             crate::forward::abort_device_capture_stage(&mut b.state);
@@ -805,6 +825,8 @@ impl Speculator for GlimmerDflash {
         start_pos: usize,
         _abort: &dyn Fn() -> bool,
     ) -> Result<bool, String> {
+        // The request ended: its last window is never observed.
+        self.unobserved = None;
         let b = bundle(target)?;
         if b.state.n_tokens != start_pos {
             return Err(format!(
@@ -832,6 +854,7 @@ impl Speculator for GlimmerDflash {
         _window_seed: u32,
         consumed: &[u32],
     ) -> Result<bool, String> {
+        self.unobserved = None;
         bundle(target)?.rewind_session_to(window_start + consumed.len())?;
         Ok(true)
     }
@@ -864,16 +887,29 @@ impl Speculator for GlimmerDflash {
         true
     }
 
-    /// The request's sampling, its seeded RNGs and a fresh profit guard.
+    /// The request's sampling, its seeded RNGs, a fresh profit guard and
+    /// window count.
     fn configure_request(&mut self, cfg: SpecRequestConfig) {
         self.cfg = cfg;
         self.chain_rng = cfg.rng_seed;
         self.gpu_rng = (first_xorshift(cfg.rng_seed) as u32) | 1;
         self.guard = GlimmerSpecProfitGuard::new(self.guard_on);
+        self.unobserved = None;
+        self.windows = 0;
+        self.accepted = 0;
     }
 
+    /// The legacy speculation fields: `cycles` and `tau` (with the free
+    /// bonus token) over the verified windows, and the guard's fields.
     fn done_fields(&self) -> Option<serde_json::Value> {
-        Some(self.guard.done_fields())
+        let mut fields = self.guard.done_fields();
+        if self.windows > 0 {
+            let tau = (self.accepted + self.windows) as f64 / self.windows as f64;
+            fields["dflash"] = true.into();
+            fields["cycles"] = self.windows.into();
+            fields["tau"] = ((tau * 1000.0).round() / 1000.0).into();
+        }
+        Some(fields)
     }
 }
 

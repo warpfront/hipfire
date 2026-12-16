@@ -67,6 +67,32 @@ impl MuseGlimmerBundle {
         let keep = consumed.len().min(self.state.n_tokens);
         self.live_tokens.clear();
         self.live_tokens.extend_from_slice(&consumed[..keep]);
+        self.turn_start.clear();
+    }
+
+    /// Continue the live conversation at `reused` rows (planned by
+    /// `live_prefix_len`: all of it), or start cold at 0.
+    pub(crate) fn begin_turn(&mut self, reused: usize) -> Result<()> {
+        if reused == 0 {
+            self.reset_session_state();
+            return Ok(());
+        }
+        self.rewind_session_to(reused)?;
+        let mut start = std::mem::take(&mut self.live_tokens);
+        start.truncate(reused);
+        self.turn_start = start;
+        Ok(())
+    }
+
+    /// A cancelled turn: the state rewinds to the conversation the turn
+    /// continued, which stays live. The turn wrote no row below it.
+    pub(crate) fn keep_turn_start(&mut self) -> bool {
+        let n = self.turn_start.len();
+        if n == 0 || self.rewind_session_to(n).is_err() {
+            return false;
+        }
+        self.live_tokens = std::mem::take(&mut self.turn_start);
+        true
     }
 }
 
@@ -115,16 +141,12 @@ impl MeshFamily for MuseGlimmerBundle {
     /// Continue the live conversation at `reused` (planned by
     /// `live_prefix_len`), or start cold.
     fn begin_prompt(&mut self, _gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
-        if reused == 0 {
-            self.reset_session_state();
-        } else if self.live_prefix_len(prompt, reused) != reused {
+        if reused > 0 && self.live_prefix_len(prompt, reused) != reused {
             return Err(format!(
                 "glimmer: cannot reuse {reused} rows of the live conversation"
             ));
-        } else {
-            self.rewind_session_to(reused)?;
-            self.live_tokens.clear();
         }
+        self.begin_turn(reused)?;
         self.prompt_start = reused;
         Ok(())
     }
