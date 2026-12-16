@@ -172,10 +172,6 @@ class DflashShadowVerdictTests(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DaemonPipeTests(unittest.TestCase):
     def test_windows_queue_preserves_line_protocol_and_timeout(self):
         class Proc:
@@ -248,3 +244,7 @@ class Inkling2RouteProofTests(unittest.TestCase):
         report = self.report()
         del report["arms"]["graph"]
         self.assertTrue(any("graph: arm missing" in f for f in harness.inkling2_failures(report)))
+
+
+if __name__ == "__main__":
+    unittest.main()

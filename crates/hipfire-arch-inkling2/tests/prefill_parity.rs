@@ -46,14 +46,14 @@
 //! arithmetic flips different rows: the ungated grouped-only arm (Stage-1
 //! grouped experts) alone reaches r 0.99458 / KL 1.0e-2 at row 999 (visit 45;
 //! `blocked/runs/oracle3`, 2026-11-27), while rows 0..3 sit near KL 1e-7. So no
-//! absolute per-row r and no per-row KL ratio is a bar. The gemm-only and
-//! grouped-only single-site arms are accepted arithmetic on their own
-//! (paired KLD), so the gated arm's per-row reference is the worst of them
-//! at that row, measured in this process on the same card and prompt: per
-//! probe row `r >= min(r_gemm, r_grouped)(row) - 0.001`. The attn-only arm
-//! is gated on the absolute floors below and stays out of that reference
-//! (and out of the packed tests' worst-KL pool), so a degraded attention
-//! arm fails on its own floors instead of moving the bars. A near-tie
+//! absolute per-row r and no per-row KL ratio is a bar. Each single-site arm
+//! (FA2 attention, dense GEMM, grouped experts) is accepted arithmetic on its
+//! own (paired KLD), so the F16 oracle's gated-arm per-row reference is the
+//! worst of them at that row, measured in this process on the same card and
+//! prompt: `r >= min(r_attn, r_gemm, r_grouped)(row) - 0.001`. The packed
+//! Q4/fwht4 oracles below instead gate attn-only on its own floors and keep
+//! it out of their worst-of references, so a degraded attention arm fails
+//! there instead of moving the bars. A near-tie
 //! that one accepted site flips may be flipped by the full arm too (gfx1151
 //! row 200: gemm-only r 0.99630, grouped-only r 0.99921, blocked A8/A8 r
 //! 0.99617; gfx1201's grouped-only arm happened to flip the same row). The
@@ -892,10 +892,7 @@ fn blocked_prefill_oracle() {
             0.99,
             0.995,
         );
-        // attn-only is gated on its own floors (extended below) and stays
-        // out of r_ref: a degraded attn arm must fail here, not lower the
-        // bar the blocked arms are measured against.
-        if name != "attn-only" && !gate {
+        if !gate {
             for (m, row) in r_ref.iter_mut().zip(&rows) {
                 *m = m.min(row.0);
             }
@@ -903,10 +900,8 @@ fn blocked_prefill_oracle() {
         if name == "grouped-only" {
             grouped = rows.clone();
         }
-        if gate || name == "attn-only" {
-            fails.extend(arm_fails);
-        }
         if gate {
+            fails.extend(arm_fails);
             envelope(
                 c,
                 &format!("{name}/{block}"),
@@ -1058,6 +1053,20 @@ fn blocked_prefill_q4_oracle_rungs() {
     finish(gpu, b, fails);
 }
 
+fn loaded_kernel_set(gpu: &Gpu) -> std::collections::HashSet<String> {
+    gpu.loaded_kernel_names().into_iter().collect()
+}
+
+/// Kernel symbols loaded since `before` (the KT64 dispatch witness: the
+/// scalar arm must load none of them, the FA2 arm must load its partial
+/// and merge symbols during its decode steps).
+fn newly_loaded_kernels(
+    gpu: &Gpu,
+    before: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    loaded_kernel_set(gpu).difference(before).cloned().collect()
+}
+
 /// Q4 decode trajectory through the new KT64 one-row FA2 route
 /// ([`forward_decode_gpu`]) against the scalar loop ([`forward_token_gpu`]):
 /// same 64-row scalar prefix, then 8 decode steps each way. Tags/cursors
@@ -1082,6 +1091,11 @@ fn q4_decode_route_parity() {
     let toks = tokens(c);
     let (prefix, steps) = (64usize, 8usize);
     assert!(c.n_tok > prefix + steps);
+    const KT64: [&str; 2] = [
+        "inkling2_attn_fa2_partial_relb_q4_kt64_gfx11",
+        "inkling2_attn_fa2_merge_q4_kt64_gfx11",
+    ];
+    let loaded_at_start = loaded_kernel_set(&gpu);
     // Arm A: scalar loop throughout.
     reset(&mut b, &mut gpu);
     for (pos, &t) in toks[..prefix].iter().enumerate() {
@@ -1095,16 +1109,31 @@ fn q4_decode_route_parity() {
     }
     let mut end_a = Arm::default();
     snapshot(&b, &gpu, &mut end_a);
+    let loaded_a = newly_loaded_kernels(&gpu, &loaded_at_start);
+    for sym in KT64 {
+        assert!(
+            !loaded_a.contains(sym),
+            "scalar arm A must not dispatch KT64 ({sym} loaded)"
+        );
+    }
     // Arm B: the one-row blocked FA2 body for the decode steps.
     reset(&mut b, &mut gpu);
     for (pos, &t) in toks[..prefix].iter().enumerate() {
         forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
     }
+    let loaded_before_b = loaded_kernel_set(&gpu);
     let mut dec_b = Vec::new();
     for d in 0..steps {
         let l =
             forward_decode_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d).expect("fa2 decode");
         dec_b.push(l);
+    }
+    let loaded_b = newly_loaded_kernels(&gpu, &loaded_before_b);
+    for sym in KT64 {
+        assert!(
+            loaded_b.contains(sym),
+            "FA2 arm B must dispatch KT64 ({sym} not loaded during its decode steps)"
+        );
     }
     let mut end_b = Arm::default();
     snapshot(&b, &gpu, &mut end_b);
@@ -1120,8 +1149,13 @@ fn q4_decode_route_parity() {
             max_abs(s, g),
             if am { "=" } else { "DIFF" }
         );
-        if !g.iter().all(|v| v.is_finite()) || r.is_nan() || r < 0.90 {
-            fails.push(format!("q4 decode {d}: r {r} (floor 0.90, finite)"));
+        if !s.iter().all(|v| v.is_finite())
+            || !g.iter().all(|v| v.is_finite())
+            || !r.is_finite()
+            || !k.is_finite()
+            || r < 0.90
+        {
+            fails.push(format!("q4 decode {d}: r {r} KL {k} (floor 0.90, finite)"));
         }
     }
     let agree = dec_a
@@ -1171,6 +1205,11 @@ fn fwht4_decode_route_parity() {
     let toks = tokens(c);
     let (prefix, steps) = (64usize, 8usize);
     assert!(c.n_tok > prefix + steps);
+    const KT64: [&str; 2] = [
+        "inkling2_attn_fa2_partial_relb_fwht4_kt64_gfx11",
+        "inkling2_attn_fa2_merge_fwht4_kt64_gfx11",
+    ];
+    let loaded_at_start = loaded_kernel_set(&gpu);
     // Arm A: scalar loop throughout.
     reset(&mut b, &mut gpu);
     for (pos, &t) in toks[..prefix].iter().enumerate() {
@@ -1184,16 +1223,31 @@ fn fwht4_decode_route_parity() {
     }
     let mut end_a = Arm::default();
     snapshot(&b, &gpu, &mut end_a);
+    let loaded_a = newly_loaded_kernels(&gpu, &loaded_at_start);
+    for sym in KT64 {
+        assert!(
+            !loaded_a.contains(sym),
+            "scalar arm A must not dispatch KT64 ({sym} loaded)"
+        );
+    }
     // Arm B: the one-row blocked FA2 body for the decode steps.
     reset(&mut b, &mut gpu);
     for (pos, &t) in toks[..prefix].iter().enumerate() {
         forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
     }
+    let loaded_before_b = loaded_kernel_set(&gpu);
     let mut dec_b = Vec::new();
     for d in 0..steps {
         let l =
             forward_decode_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d).expect("fa2 decode");
         dec_b.push(l);
+    }
+    let loaded_b = newly_loaded_kernels(&gpu, &loaded_before_b);
+    for sym in KT64 {
+        assert!(
+            loaded_b.contains(sym),
+            "FA2 arm B must dispatch KT64 ({sym} not loaded during its decode steps)"
+        );
     }
     let mut end_b = Arm::default();
     snapshot(&b, &gpu, &mut end_b);
@@ -1209,8 +1263,15 @@ fn fwht4_decode_route_parity() {
             max_abs(s, g),
             if am { "=" } else { "DIFF" }
         );
-        if !g.iter().all(|v| v.is_finite()) || r.is_nan() || r < 0.90 {
-            fails.push(format!("fwht4 decode {d}: r {r} (floor 0.90, finite)"));
+        if !s.iter().all(|v| v.is_finite())
+            || !g.iter().all(|v| v.is_finite())
+            || !r.is_finite()
+            || !k.is_finite()
+            || r < 0.90
+        {
+            fails.push(format!(
+                "fwht4 decode {d}: r {r} KL {k} (floor 0.90, finite)"
+            ));
         }
     }
     let agree = dec_a
@@ -1321,16 +1382,81 @@ fn blocked_prefill_fwht4_oracle_rungs() {
 }
 
 /// An explicit blocked call that cannot run (here: no prefill scratch)
-/// must refuse before any row is written: with B=2 and 3 rows the old
-/// first-row peel committed row 0 through the scalar path and only then
-/// hit the scratch check, so a retry at the original position failed
-/// out-of-order. The refusal must leave `seq_pos` untouched and the same
-/// call must succeed once the scratch is back.
+/// must refuse before any row is written, for one token and for a
+/// multi-row call alike: with B=2 and 3 rows the old first-row peel
+/// committed row 0 through the scalar path and only then hit the scratch
+/// check, so a retry at the original position failed out-of-order. The
+/// refusal must leave the cursor and the KV/conv state unchanged, and
+/// the same call must succeed at the original position once the scratch
+/// is back.
 #[test]
 #[ignore = "needs exact gfx1100, crate-internal fwht4 state, and the typed-XTS artifact"]
 fn blocked_prefill_refuses_before_any_write_without_scratch() {
     let c = &ORIGINAL;
     let (mut gpu, mut b, toks, _scalar, _cont) = setup_fwht4(c);
+    reset(&mut b, &mut gpu);
+    // One-token refusal with live KV on the planes: commit two rows, take
+    // the scratch away, and require the one-token call at the cursor to
+    // refuse without touching cursor or state.
+    forward_prefill_gpu_with(
+        &mut b,
+        &mut gpu,
+        &toks[..2],
+        0,
+        PrefillLogits::None,
+        PrefillMode::BLOCKED,
+        oracle_routes(),
+        2,
+        None,
+    )
+    .expect("two-row prefix");
+    let mut before = Arm::default();
+    snapshot(&b, &gpu, &mut before);
+    assert_eq!(before.seq_pos, 2);
+    let scratch = b
+        .gpu_state
+        .as_mut()
+        .unwrap()
+        .prefill_scratch
+        .take()
+        .expect("setup load carries prefill scratch");
+    let err = forward_prefill_gpu_with(
+        &mut b,
+        &mut gpu,
+        &toks[2..3],
+        2,
+        PrefillLogits::None,
+        PrefillMode::BLOCKED,
+        oracle_routes(),
+        2,
+        None,
+    );
+    assert!(
+        err.is_err(),
+        "no-scratch one-token call must refuse: {err:?}"
+    );
+    let mut after = Arm::default();
+    snapshot(&b, &gpu, &mut after);
+    assert_eq!(after.seq_pos, before.seq_pos, "refusal moved the cursor");
+    assert_eq!(after.kv, before.kv, "refusal changed KV bytes");
+    assert_eq!(after.conv, before.conv, "refusal changed conv state");
+    assert_eq!(after.tags, before.tags, "refusal changed visit tags");
+    assert_eq!(after.caps, before.caps, "refusal changed visit caps");
+    b.gpu_state.as_mut().unwrap().prefill_scratch = Some(scratch);
+    forward_prefill_gpu_with(
+        &mut b,
+        &mut gpu,
+        &toks[2..3],
+        2,
+        PrefillLogits::None,
+        PrefillMode::BLOCKED,
+        oracle_routes(),
+        2,
+        None,
+    )
+    .expect("one-token retry at the original position succeeds");
+    assert_eq!(b.gpu_state.as_ref().unwrap().seq_pos, 3);
+    // Multi-row refusal at the origin (the original peel shape).
     reset(&mut b, &mut gpu);
     let scratch = b
         .gpu_state

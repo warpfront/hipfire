@@ -1408,96 +1408,10 @@ fn prefill_impl(
     if block_rows == 0 {
         return Err("inkling2 prefill: block_rows must be > 0".into());
     }
-    let packed = bundle.gpu_state.as_ref().is_some_and(|s| {
-        matches!(
-            s.kv_codec,
-            Inkling2KvCodec::Q4
-                | Inkling2KvCodec::Fwht4Lloyd4
-                | Inkling2KvCodec::Fwht3Lloyd3
-                | Inkling2KvCodec::Fwht2Lloyd2
-        )
-    });
-    if packed && mode == PrefillMode::BLOCKED {
-        // The blocked packed kernel is multi-row only. An untapped
-        // singleton call keeps the scalar packed path, including score
-        // sinks — except exact-gfx1100 Q4/fwht4 decode on an FA2 load,
-        // which runs the one-row blocked body (`attn_one_row` dispatches
-        // the KT64 kernel). Every other call takes the normal blocked
-        // loop below, whose one-row tail runs the same body. There is no
-        // first-row peel: a scalar row committed ahead of a blocked call
-        // that then refuses (unsupported codec or route, absent or
-        // undersized scratch) would leave KV written at a position the
-        // caller still owns, and a retry there fails out-of-order.
-        let packed_fa2_decode = bundle.gpu_state.as_ref().is_some_and(|s| {
-            matches!(
-                s.kv_codec,
-                Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4
-            ) && s.attn_fa2
-        });
-        let scalar_route_ok = taps.is_none() && trace.is_none() && device_head.is_none();
-        if scalar_route_ok && ids.len() == 1 && !packed_fa2_decode {
-            // The scalar singleton writes its row at once, so it runs only
-            // when the blocked call it stands in for is itself eligible:
-            // mirror the checks the normal path runs below (arch, routes,
-            // codec admission, verify window, decode health, typed-XTS
-            // layout, position, scratch presence and capacity) before it.
-            if !blocked_prefill_arch(&gpu.arch_caps) {
-                return Err(format!(
-                    "inkling2 prefill: blocked sites are not available on {}",
-                    gpu.arch
-                ));
-            }
-            prefill_routes_executable(&gpu.arch_caps, routes, mode).map_err(|e| {
-                format!("inkling2 prefill: {} cannot run {routes:?}: {e}", gpu.arch)
-            })?;
-            let s = bundle.gpu_state.as_ref().expect("packed implies gpu state");
-            if matches!(
-                s.kv_codec,
-                Inkling2KvCodec::Fwht3Lloyd3 | Inkling2KvCodec::Fwht2Lloyd2
-            ) {
-                return Err(format!(
-                    "inkling2 prefill: {} KV has no blocked/row-exact route; use scalar prefill",
-                    s.kv_codec.name()
-                ));
-            }
-            if mode.blocked_attn && !blocked_prefill_kv_supported(s.kv_codec, gpu) {
-                return Err(format!(
-                    "inkling2 prefill: blocked {} KV is not admitted on {}",
-                    s.kv_codec.name(),
-                    gpu.arch
-                ));
-            }
-            if s.verify_open {
-                return Err("inkling2 prefill: a verify window is open on this state".into());
-            }
-            s.check_decode_health()?;
-            if let Some(gw) = bundle.gpu_weights.as_ref() {
-                if gw.layers.iter().any(|l| l.xts.is_none()) {
-                    return Err("inkling2 prefill: needs the typed-XTS layout".into());
-                }
-            }
-            if start_pos != s.seq_pos {
-                return Err(format!(
-                    "inkling2 prefill: start_pos {start_pos} != seq_pos {} (out-of-order)",
-                    s.seq_pos
-                ));
-            }
-            match s.prefill_scratch.as_ref() {
-                None => {
-                    return Err("inkling2 prefill: this load has no prefill scratch".into());
-                }
-                Some(scratch) if block_rows.min(ids.len()) > scratch.rows => {
-                    return Err(format!(
-                        "inkling2 prefill: block_rows {block_rows} exceeds the load's prefill scratch \
-                         ({} rows; Inkling2GpuState::resize_prefill_scratch)",
-                        scratch.rows
-                    ));
-                }
-                Some(_) => {}
-            }
-            return scalar_prefill(bundle, gpu, ids, start_pos, logits);
-        }
-    }
+    // Packed BLOCKED calls, including one-row tails, take the blocked body
+    // below. There is no scalar peel or singleton shortcut: eligibility is
+    // checked before any KV write, so a refusal leaves the cursor untouched
+    // and a retry at the original position can succeed.
     if (mode.gemm || mode.grouped || mode.blocked_attn) && !blocked_prefill_arch(&gpu.arch_caps) {
         return Err(format!(
             "inkling2 prefill: blocked sites are not available on {}",

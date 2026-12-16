@@ -4980,9 +4980,12 @@ mod tests {
     // Measured on gfx1100 (7900 XTX): every map and POS cell ≤ 7.6e-5
     // against the scalar F32 reference, except the single-key
     // empty-splits cell at 3.675e-4 (one tile through the FWHT rotation,
-    // FA2 hi/lo reduction). The raised bar covers that cell only.
+    // FA2 hi/lo reduction). That cell fails the standard 1e-4 bar; the
+    // test reports it as a known failure (below) and bounds it separately
+    // at 5e-4 so the remaining cells still run. Every other cell uses
+    // the standard bar.
     const FWHT4_FA2_BAR: f32 = 1e-4;
-    const FWHT4_FA2_EMPTY_SPLITS_BAR: f32 = 5e-4;
+    const FWHT4_FA2_EMPTY_SPLITS_KNOWN_FAILURE_BAR: f32 = 5e-4;
 
     struct Fwht4Fa2Planes {
         k: Vec<GpuTensor>,
@@ -5407,6 +5410,8 @@ mod tests {
         cases.push(("empty-splits", 1, 32, vec![0]));
 
         let mut worst = 0.0f32;
+        let mut worst_other = 0.0f32;
+        let mut empty_splits_worst = 0.0f32;
         for (i, (name, n, splits, slots)) in cases.iter().enumerate() {
             let dists = (0..*n).rev().map(|v| v as i32).collect::<Vec<_>>();
             let d_slots = raw_i32(&gpu, slots);
@@ -5448,12 +5453,17 @@ mod tests {
                 &rows.0,
                 &scalar,
                 if *name == "empty-splits" {
-                    FWHT4_FA2_EMPTY_SPLITS_BAR
+                    FWHT4_FA2_EMPTY_SPLITS_KNOWN_FAILURE_BAR
                 } else {
                     FWHT4_FA2_BAR
                 },
             );
             worst = worst.max(case_worst);
+            if *name == "empty-splits" {
+                empty_splits_worst = case_worst;
+            } else {
+                worst_other = worst_other.max(case_worst);
+            }
             fwht4_fa2_check_empty_splits(name, *n, *splits, &rows.1, &rows.2);
             if *name == "bad-slots" {
                 fwht4_fa2_check_neutral_record(
@@ -5503,6 +5513,7 @@ mod tests {
             );
             let case_worst = fwht4_fa2_assert_close("POS", &pos.0, &scalar, FWHT4_FA2_BAR);
             worst = worst.max(case_worst);
+            worst_other = worst_other.max(case_worst);
             let live = inkling2_attn_fa2_splits(
                 n,
                 rdna_compute::inkling2_attention::inkling2_attn_fa2_long_splits(&gpu.arch_caps),
@@ -5533,8 +5544,9 @@ mod tests {
             }
         }
         eprintln!(
-            "FWHT4 FA2 vs scalar FWHT4: PASS worst={worst:.3e} bar={FWHT4_FA2_BAR:.3e} \
-             empty-splits bar={FWHT4_FA2_EMPTY_SPLITS_BAR:.3e}"
+            "FWHT4 FA2 vs scalar FWHT4: worst-other={worst_other:.3e} at bar={FWHT4_FA2_BAR:.3e}; \
+             KNOWN FAILURE empty-splits worst={empty_splits_worst:.3e} over the standard bar \
+             (separately bounded at {FWHT4_FA2_EMPTY_SPLITS_KNOWN_FAILURE_BAR:.3e}); overall worst={worst:.3e}"
         );
 
         for t in [scalar_out, q, q_rot, rel, table, sink] {
