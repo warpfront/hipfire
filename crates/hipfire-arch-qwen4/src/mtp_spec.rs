@@ -3892,7 +3892,8 @@ pub struct Qwen4MtpDrafter {
     /// The 35B-A3B exact cell's window cap: the most rows (seed included) a
     /// sampled request's window verifies ([`Qwen4SampledMtp::AllowedExact`]).
     /// `None`: no exact cell, so a sampled request runs the ordinary verify
-    /// and no row cap applies. A greedy request never reads it.
+    /// and no row cap applies. A greedy request reads it only where the exact plan is the
+    /// grouped program ([`Self::greedy_exact`]).
     exact_sampled_rows: Option<usize>,
     /// The MoE recipe of the exact cell's plan ([`Qwen4SampledMtp::AllowedExact`]): prices
     /// the exact windows ([`Self::exact_window_cost`]). `None` with `exact_sampled_rows`.
@@ -5923,18 +5924,33 @@ impl Qwen4MtpDrafter {
 
     /// The window row cap of an exact cell for the configured request
     /// ([`Qwen4SampledMtp::AllowedExact`]): `Some` only for a sampled request
-    /// on a qualified 35B-A3B cell. Greedy requests verify the grouped rows
-    /// and are never capped by it.
+    /// on a qualified 35B-A3B cell. It prices the request's windows and decides its
+    /// count-based retire ([`Self::exact_cost`]); a greedy request has neither.
     fn exact_rows_cap(&self) -> Option<usize> {
         self.exact_sampled_rows.filter(|_| self.sampled_request())
     }
 
-    /// The target intent of this request's native verify forwards: a sampled
-    /// request on an exact cell asks for the AR model's rows
-    /// ([`Qwen4TargetIntent::NativeExact`]); everything else, greedy included,
-    /// is [`Qwen4TargetIntent::Ordinary`].
+    /// Whether greedy requests verify exact too: the cell's exact plan is the grouped program
+    /// itself ([`VerifyRecipe::Grouped`], gfx1151), so exactness costs only the row cap and
+    /// the window checks. On a per-row plan (gfx1201) greedy keeps the grouped rows, which are
+    /// cheaper than the plan's and not AR's.
+    fn greedy_exact(&self) -> bool {
+        self.exact_recipe == Some(VerifyRecipe::Grouped)
+    }
+
+    /// The window row cap of the configured request's native windows: the cell's `max_rows` for a
+    /// sampled request, and for a greedy request where [`Self::greedy_exact`].
+    fn native_exact_rows(&self) -> Option<usize> {
+        self.exact_sampled_rows
+            .filter(|_| self.sampled_request() || self.greedy_exact())
+    }
+
+    /// The target intent of this request's native verify forwards: a request on an exact cell
+    /// whose windows are exact ([`Self::native_exact_rows`]) asks for the AR model's rows
+    /// ([`Qwen4TargetIntent::NativeExact`]); everything else is
+    /// [`Qwen4TargetIntent::Ordinary`].
     fn native_intent(&self) -> Qwen4TargetIntent {
-        if self.exact_rows_cap().is_some() {
+        if self.native_exact_rows().is_some() {
             Qwen4TargetIntent::NativeExact
         } else {
             Qwen4TargetIntent::Ordinary
@@ -5942,9 +5958,9 @@ impl Qwen4MtpDrafter {
     }
 
     /// Most rows (the seed included) one window of this request verifies: the
-    /// load's row cap, and on an exact cell the sampled request's `max_rows`.
+    /// load's row cap, and on an exact cell the request's `max_rows`.
     fn rows_cap(&self) -> usize {
-        self.exact_rows_cap()
+        self.native_exact_rows()
             .map_or(self.spec_rows_cap, |rows| self.spec_rows_cap.min(rows))
     }
 
@@ -11530,10 +11546,13 @@ impl MtpDrafter for Qwen4MtpDrafter {
             };
             width = width.max(ngram.min(physical.saturating_sub(1)));
         }
-        // A sampled request on an exact cell never offers more rows than the
+        // A request whose windows are exact on an exact cell never offers more rows than the
         // cell's exact plan runs: the cap applies before any drafting.
         let sampled = self.sampled_enabled && cfg.temp.is_finite() && cfg.temp > 1.0e-6;
-        if let Some(rows) = self.exact_sampled_rows.filter(|_| sampled) {
+        if let Some(rows) = self
+            .exact_sampled_rows
+            .filter(|_| sampled || self.greedy_exact())
+        {
             width = width.min(rows.saturating_sub(1));
         }
         width
@@ -11738,8 +11757,13 @@ impl Qwen4SampledMtp {
     pub fn load_note(self) -> Option<String> {
         match self {
             Self::Allowed => None,
-            Self::AllowedExact { max_rows, .. } => Some(format!(
-                "qwen4 native MTP sampled: on for the 35B-A3B profile (row-exact verify, up to {max_rows} rows per window; greedy windows verify grouped rows and can differ from AR)"
+            Self::AllowedExact { max_rows, recipe } => Some(format!(
+                "qwen4 native MTP sampled: on for the 35B-A3B profile (row-exact verify, up to {max_rows} rows per window; {})",
+                if recipe == VerifyRecipe::Grouped {
+                    "greedy windows verify exact too and match AR"
+                } else {
+                    "greedy windows verify grouped rows and can differ from AR"
+                }
             )),
             Self::Refused(Qwen4SampledRefusal::GdnQ8Ef) => Some(
                 "qwen4 native MTP sampled: off for GDN q8_ef (sampled requests use AR until the sampled-MTP law is verified)"
@@ -13889,6 +13913,48 @@ mod tests {
             ..wide
         };
         assert!(drafter.check_plan_rows(&fits).is_ok());
+    }
+
+    /// Where the exact plan is the grouped program itself (gfx1151), greedy requests are tagged
+    /// and capped like sampled ones: the same recipe, so the same retained keys; the count-based
+    /// retire and its exact window prices stay the sampled request's.
+    #[test]
+    fn grouped_exact_cell_caps_and_tags_greedy_requests_too() {
+        let exact = Qwen4SampledMtp::AllowedExact {
+            max_rows: 4,
+            recipe: VerifyRecipe::Grouped,
+        };
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None).with_sampled_decision(exact);
+        drafter.sampled_mode = Ok(SampledMode::Leviathan);
+        for temp in [0.7, 0.0] {
+            let cfg = sampled_cfg(temp);
+            assert_eq!(drafter.request_proposal_capacity(&cfg), 3, "temp {temp}");
+            MtpDrafter::configure_request(&mut drafter, cfg);
+            assert_eq!(
+                drafter.native_intent(),
+                Qwen4TargetIntent::NativeExact,
+                "temp {temp}"
+            );
+            assert_eq!(drafter.rows_cap(), 4, "temp {temp}");
+            assert!(drafter.proposal_capacity() <= 3 && drafter.k() <= 3);
+        }
+        // Only the sampled request is priced and retired by the exact table.
+        drafter.exact_window_cost = Some(MTP_WINDOW_COST);
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.7));
+        assert!(drafter.exact_cost().is_some());
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.0));
+        assert!(drafter.exact_cost().is_none());
+        // A load whose cell is not exact (no decision) never tags or caps a greedy request.
+        let mut plain =
+            Qwen4MtpDrafter::new(7, 4096, None).with_sampled_decision(Qwen4SampledMtp::Allowed);
+        MtpDrafter::configure_request(&mut plain, sampled_cfg(0.0));
+        assert_eq!(plain.native_intent(), Qwen4TargetIntent::Ordinary);
+        assert_eq!(plain.rows_cap(), usize::MAX);
+        // The load note says greedy windows are exact too.
+        assert!(exact
+            .load_note()
+            .unwrap()
+            .contains("greedy windows verify exact too"));
     }
 
     /// The R9700 row-exact table of a drafter with a sampled-exact cell of

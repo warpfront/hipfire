@@ -795,11 +795,14 @@ its break-even by more than 1.28 standard deviations (checked at 3, 8, 16, 32,
 share), then re-enters with a fresh epoch. Every window, AR or native, samples
 the exact target, so the output law is unchanged.
 
-**Greedy native MTP on the 35B-A3B profile is not AR-identical on gfx1201 and
-gfx1151.** Greedy windows keep the grouped MoE for their verify rows, so the
-tokens can differ from `--spec off` greedy output (the difference is larger on
-gfx1201). A session's KV and GDN state after a greedy MTP turn carry those
-grouped-verify bits; a later sampled turn on that session is exact given that
+**Greedy native MTP on the 35B-A3B profile is AR-identical on gfx1151 and not on
+gfx1201.** On gfx1151 a greedy window verifies exactly as a sampled one does (the
+grouped few-row MoE with the seed-matched split gate/up, at most N rows per
+window), so its tokens equal `--spec off` greedy output and the KV and GDN state
+a greedy MTP turn leaves are AR's. On gfx1201 greedy windows keep the grouped MoE
+for their verify rows, so the tokens can differ from `--spec off` greedy output;
+a session's KV and GDN state after a greedy MTP turn there carry those
+grouped-verify bits, and a later sampled turn on that session is exact given that
 state, not given the text AR would have produced.
 Flash-Next keeps sampled native MTP on `q8` and `fp32`.
 Under `q8_ef` (Flash-Next only), temperature > 0 requests also run AR until

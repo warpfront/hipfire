@@ -1,0 +1,3 @@
+### Changed: 35B greedy native MTP on gfx1151 becomes AR-identical
+
+- **Changed (Qwen4 35B-A3B on gfx1151): greedy native MTP windows verify exact like sampled ones.** On the qualified Q8 and F32 GDN cells a greedy native window runs the exact verify (the grouped few-row MoE with the seed-matched split gate/up, at most 8 rows per window), so the text equals `--spec off` greedy output and the KV and GDN state a greedy MTP turn leaves are AR's. The exact plan is the grouped program, so greedy and sampled windows share one retained key set and exactness costs only the 8-row cap. gfx1201 greedy windows keep the grouped MoE.
