@@ -1,0 +1,135 @@
+# HIPF-675 fn_prefill_g0 --mode bench on halo (gfx1151, ROCm HIP 7.2)
+# Fixture: qwen3.8-flash-next-base.mq4-xts sha256=eafaff94fb9c6bb51282942e0ea6441cbdc266b634bb003b5913cfe2ccb90f45 (70888270360 B), PLE .ple-q4, HIPFIRE_PLE_FORMAT=q4
+# Env: FN_PREFILL_G0_POOL=ar FN_PREFILL_G0_LANE_EXACT=1
+# Stage share: joint_prompt_policy (production minus GDN in/out per-lane)
+# Note: p8 load 3.4-5.2; p10 load 6-14 (indicative); both arms alternated per rep (3 reps after warmup)
+
+== p8/6c_bench45 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[45, 45, 45, 45] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=1024
+bench warmup 0: concat 0.4341s (415 rows/s)  one-lane waves 0.8503s (212 rows/s)  singleton 0.8719s (206 rows/s)
+bench rep 1: concat 0.4520s (398 rows/s)  one-lane waves 0.8539s (211 rows/s)  singleton 0.8687s (207 rows/s)
+bench rep 2: concat 0.4531s (397 rows/s)  one-lane waves 0.8586s (210 rows/s)  singleton 0.9075s (198 rows/s)
+bench rep 3: concat 0.4988s (361 rows/s)  one-lane waves 0.8877s (203 rows/s)  singleton 0.8722s (206 rows/s)
+bench concat_wave: median 0.4531s = 397 rows/s over 180 rows
+bench sum_one_lane_waves: median 0.8586s = 210 rows/s over 180 rows
+bench sum_product_singletons: median 0.8722s = 206 rows/s over 180 rows
+OVERALL PASS 1 runs in 8.9s
+
+== p10/b2_128 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[128, 128] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=4096
+bench warmup 0: concat 0.4366s (586 rows/s)  one-lane waves 0.5757s (445 rows/s)  singleton 0.5904s (434 rows/s)
+bench rep 1: concat 0.4052s (632 rows/s)  one-lane waves 0.5625s (455 rows/s)  singleton 0.5647s (453 rows/s)
+bench rep 2: concat 0.3939s (650 rows/s)  one-lane waves 0.5760s (444 rows/s)  singleton 0.5823s (440 rows/s)
+bench rep 3: concat 0.4070s (629 rows/s)  one-lane waves 0.5717s (448 rows/s)  singleton 0.5596s (458 rows/s)
+bench concat_wave: median 0.4052s = 632 rows/s over 256 rows
+bench sum_one_lane_waves: median 0.5717s = 448 rows/s over 256 rows
+bench sum_product_singletons: median 0.5647s = 453 rows/s over 256 rows
+OVERALL PASS 1 runs in 6.3s
+
+== p10/b2_256 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[256, 256] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=4096
+bench warmup 0: concat 0.5025s (1019 rows/s)  one-lane waves 0.7039s (727 rows/s)  singleton 0.7136s (717 rows/s)
+bench rep 1: concat 0.5055s (1013 rows/s)  one-lane waves 0.6961s (736 rows/s)  singleton 0.6990s (733 rows/s)
+bench rep 2: concat 0.5065s (1011 rows/s)  one-lane waves 0.6969s (735 rows/s)  singleton 0.6973s (734 rows/s)
+bench rep 3: concat 0.5064s (1011 rows/s)  one-lane waves 0.6950s (737 rows/s)  singleton 0.6976s (734 rows/s)
+bench concat_wave: median 0.5064s = 1011 rows/s over 512 rows
+bench sum_one_lane_waves: median 0.6961s = 736 rows/s over 512 rows
+bench sum_product_singletons: median 0.6976s = 734 rows/s over 512 rows
+OVERALL PASS 1 runs in 7.7s
+
+== p10/b4_256 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[256, 256, 256, 256] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=4096
+bench warmup 0: concat 0.9847s (1040 rows/s)  one-lane waves 1.4099s (726 rows/s)  singleton 1.4240s (719 rows/s)
+bench rep 1: concat 0.7734s (1324 rows/s)  one-lane waves 1.3972s (733 rows/s)  singleton 1.4243s (719 rows/s)
+bench rep 2: concat 0.7511s (1363 rows/s)  one-lane waves 1.3813s (741 rows/s)  singleton 1.3848s (739 rows/s)
+bench rep 3: concat 0.7639s (1340 rows/s)  one-lane waves 1.3790s (743 rows/s)  singleton 1.3881s (738 rows/s)
+bench concat_wave: median 0.7639s = 1340 rows/s over 1024 rows
+bench sum_one_lane_waves: median 1.3813s = 741 rows/s over 1024 rows
+bench sum_product_singletons: median 1.3881s = 738 rows/s over 1024 rows
+OVERALL PASS 1 runs in 14.9s
+
+== p10/b2_384 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[384, 384] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=4096
+bench warmup 0: concat 0.9618s (799 rows/s)  one-lane waves 0.9378s (819 rows/s)  singleton 0.9785s (785 rows/s)
+bench rep 1: concat 0.7803s (984 rows/s)  one-lane waves 1.1478s (669 rows/s)  singleton 0.9036s (850 rows/s)
+bench rep 2: concat 0.6495s (1183 rows/s)  one-lane waves 0.8924s (861 rows/s)  singleton 0.8997s (854 rows/s)
+bench rep 3: concat 0.7752s (991 rows/s)  one-lane waves 1.0186s (754 rows/s)  singleton 0.9376s (819 rows/s)
+bench concat_wave: median 0.7752s = 991 rows/s over 768 rows
+bench sum_one_lane_waves: median 1.0186s = 754 rows/s over 768 rows
+bench sum_product_singletons: median 0.9036s = 850 rows/s over 768 rows
+OVERALL PASS 1 runs in 10.9s
+
+== p10/b2_512 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[512, 512] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=4096
+bench warmup 0: concat 0.8747s (1171 rows/s)  one-lane waves 0.9926s (1032 rows/s)  singleton 0.9925s (1032 rows/s)
+bench rep 1: concat 0.7427s (1379 rows/s)  one-lane waves 0.9713s (1054 rows/s)  singleton 0.9659s (1060 rows/s)
+bench rep 2: concat 0.7217s (1419 rows/s)  one-lane waves 1.1352s (902 rows/s)  singleton 0.9876s (1037 rows/s)
+bench rep 3: concat 0.7291s (1405 rows/s)  one-lane waves 0.9751s (1050 rows/s)  singleton 0.9752s (1050 rows/s)
+bench concat_wave: median 0.7291s = 1405 rows/s over 1024 rows
+bench sum_one_lane_waves: median 0.9751s = 1050 rows/s over 1024 rows
+bench sum_product_singletons: median 0.9752s = 1050 rows/s over 1024 rows
+OVERALL PASS 1 runs in 11.1s
+
+== p10/b4_512 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[512, 512, 512, 512] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=4096
+bench warmup 0: concat 1.7611s (1163 rows/s)  one-lane waves 1.9733s (1038 rows/s)  singleton 1.9524s (1049 rows/s)
+bench rep 1: concat 1.2642s (1620 rows/s)  one-lane waves 1.9160s (1069 rows/s)  singleton 1.9322s (1060 rows/s)
+bench rep 2: concat 1.2637s (1621 rows/s)  one-lane waves 1.9218s (1066 rows/s)  singleton 1.9300s (1061 rows/s)
+bench rep 3: concat 1.2702s (1612 rows/s)  one-lane waves 2.2272s (920 rows/s)  singleton 2.2088s (927 rows/s)
+bench concat_wave: median 1.2642s = 1620 rows/s over 2048 rows
+bench sum_one_lane_waves: median 1.9218s = 1066 rows/s over 2048 rows
+bench sum_product_singletons: median 1.9322s = 1060 rows/s over 2048 rows
+OVERALL PASS 1 runs in 21.7s
+
+== p10/b2_768 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[768, 768] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=4096
+bench warmup 0: concat 1.5528s (989 rows/s)  one-lane waves 1.2623s (1217 rows/s)  singleton 1.2805s (1200 rows/s)
+bench rep 1: concat 1.0748s (1429 rows/s)  one-lane waves 1.2062s (1273 rows/s)  singleton 1.2219s (1257 rows/s)
+bench rep 2: concat 1.0201s (1506 rows/s)  one-lane waves 1.2409s (1238 rows/s)  singleton 1.2113s (1268 rows/s)
+bench rep 3: concat 1.0183s (1508 rows/s)  one-lane waves 1.2308s (1248 rows/s)  singleton 1.2179s (1261 rows/s)
+bench concat_wave: median 1.0201s = 1506 rows/s over 1536 rows
+bench sum_one_lane_waves: median 1.2308s = 1248 rows/s over 1536 rows
+bench sum_product_singletons: median 1.2179s = 1261 rows/s over 1536 rows
+OVERALL PASS 1 runs in 14.6s
+
+== p10/b2_1100 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[1100, 1100] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=4096
+bench warmup 0: concat 1.7303s (1271 rows/s)  one-lane waves 1.8201s (1209 rows/s)  singleton 1.6154s (1362 rows/s)
+bench rep 1: concat 1.3960s (1576 rows/s)  one-lane waves 1.5538s (1416 rows/s)  singleton 1.7627s (1248 rows/s)
+bench rep 2: concat 1.8057s (1218 rows/s)  one-lane waves 1.5819s (1391 rows/s)  singleton 1.8269s (1204 rows/s)
+bench rep 3: concat 1.4879s (1479 rows/s)  one-lane waves 1.8525s (1188 rows/s)  singleton 1.6800s (1310 rows/s)
+bench concat_wave: median 1.4879s = 1479 rows/s over 2200 rows
+bench sum_one_lane_waves: median 1.5819s = 1391 rows/s over 2200 rows
+bench sum_product_singletons: median 1.7627s = 1248 rows/s over 2200 rows
+OVERALL PASS 1 runs in 20.2s
+
+== p10/b3_1100 ==
+gpu arch: gfx1151
+env: HIPFIRE_PREFILL_PM_INVARIANT=false (effective=false) HIPFIRE_QWEN4_GDN_PREFILL=wy
+args: mode=bench mix=[1100, 1100, 1100] depths=[0] orders=["given"] chunkings=["1+*", "7+*", "100+*"] policy=per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once (embed=once,ple_rows=once,hc_read=once,hc_write=once,ple_conv=lane,gdn_in=lane,gdn_core=lane,gdn_out=lane,qsa_in=once,qsa_core=lane,qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once) stage_g0=false controls=false all_logits=false reps=3 max_seq=4096
+bench warmup 0: concat 2.0538s (1607 rows/s)  one-lane waves 2.3604s (1398 rows/s)  singleton 2.3581s (1399 rows/s)
+bench rep 1: concat 1.9373s (1703 rows/s)  one-lane waves 2.2910s (1440 rows/s)  singleton 2.3165s (1425 rows/s)
+bench rep 2: concat 1.9396s (1701 rows/s)  one-lane waves 2.2932s (1439 rows/s)  singleton 2.3224s (1421 rows/s)
+bench rep 3: concat 1.9387s (1702 rows/s)  one-lane waves 2.3076s (1430 rows/s)  singleton 2.3241s (1420 rows/s)
+bench concat_wave: median 1.9387s = 1702 rows/s over 3300 rows
+bench sum_one_lane_waves: median 2.2932s = 1439 rows/s over 3300 rows
+bench sum_product_singletons: median 2.3224s = 1421 rows/s over 3300 rows
+OVERALL PASS 1 runs in 26.5s

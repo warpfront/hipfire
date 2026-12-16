@@ -20,6 +20,10 @@ use crate::families::gemv::WeightRef;
 use crate::types::DispatchError;
 use crate::types::KernelKey;
 use rdna_compute::gdn_stream::GdnStreamPhase;
+use rdna_compute::qsa_dense_fa::{indexed_attention_dense_fa, qsa_dense_fa_applies};
+use rdna_compute::qsa_long_route::{
+    indexed_attention_attend_routed, indexed_attention_select_routed,
+};
 use rdna_compute::qsa_sp_select::QsaSpBlocks;
 use rdna_compute::tensor_ops::gdn_wy_stream::{
     gdn_wy_stream_append, gdn_wy_stream_seal, wy_stream_admitted, GdnWyAppend, GdnWyCarry,
@@ -34,15 +38,14 @@ use rdna_compute::tensor_ops::{
     hyper_norm, hyper_norm_f16, hyper_norm_gate, hyper_norm_gate_k4_outputs,
     hyper_norm_gate_outputs, hyper_read_projected, hyper_read_up_fused, hyper_read_up_fused_rotate,
     hyper_read_up_wmma, hyper_write, hyper_write_norm, indexed_attention_attention,
-    indexed_attention_attention_batch_with_arena, indexed_attention_cache_append_batch,
-    indexed_attention_decode_prologue, indexed_attention_index_key_append_batch,
-    indexed_attention_norm_rope_batch, indexed_attention_pool_rope_incremental,
-    indexed_attention_reuse_selection, indexed_attention_select_batch,
-    indexed_attention_select_batch_mirrored, scale_f32, ArgmaxF32, Bf16Roundtrip, GatedDeltaConv,
-    GatedDeltaConvBatched, GatedDeltaGate, GatedDeltaGateBatched, GatedDeltaParams,
-    GatedDeltaParamsBatched, GatedDeltaStep, GatedDeltaStepBatched, GdnStateFormat,
-    HcActivationFused, HyperNextGates, HyperNorm, HyperNormGate, HyperNormGateK4Outputs,
-    HyperNormGateOutputs, HyperReadProjected, HyperReadUpFused, HyperWrite,
+    indexed_attention_cache_append_batch, indexed_attention_decode_prologue,
+    indexed_attention_index_key_append_batch, indexed_attention_norm_rope_batch,
+    indexed_attention_pool_rope_incremental, indexed_attention_reuse_selection,
+    indexed_attention_select_batch, indexed_attention_select_batch_mirrored, scale_f32, ArgmaxF32,
+    Bf16Roundtrip, GatedDeltaConv, GatedDeltaConvBatched, GatedDeltaGate, GatedDeltaGateBatched,
+    GatedDeltaParams, GatedDeltaParamsBatched, GatedDeltaStep, GatedDeltaStepBatched,
+    GdnStateFormat, HcActivationFused, HyperNextGates, HyperNorm, HyperNormGate,
+    HyperNormGateK4Outputs, HyperNormGateOutputs, HyperReadProjected, HyperReadUpFused, HyperWrite,
     IndexedAttentionAttention, IndexedAttentionAttentionBatch, IndexedAttentionCacheAppendBatch,
     IndexedAttentionDecodePrologue, IndexedAttentionIndexKeyAppendBatch,
     IndexedAttentionNormRopeBatch, IndexedAttentionPoolRope, IndexedAttentionReuseSelection,
@@ -98,6 +101,7 @@ fn projection_weight_dtype(dtype: DType) -> bool {
         dtype,
         DType::BF16
             | DType::Q8_0
+            | DType::Q8G256
             | DType::MQ4G256V2
             | DType::MQ4G128V2
             | DType::MQ6G256V2
@@ -331,6 +335,36 @@ pub(super) fn wide_exact_route(route: usize, limit: usize) -> bool {
 
 pub(super) fn wide_exact_rows(gpu: &Gpu, rows: usize) -> bool {
     wide_exact_route(gpu.route_rows(rows), gpu.few_row_limit())
+}
+
+/// Whether a Q8_0 trunk projection of `route` routing rows takes the F16 WMMA GEMM: the load
+/// declared it (`Gpu::qwen4_q8_prefill_wmma`) and the call is wider than the few-row window
+/// `few_row_limit` (a verify forward raises that limit to its own width, so its rows stay on
+/// the row-exact launches).
+pub(super) fn q8_trunk_prefill_wmma(declared: bool, route: usize, few_row_limit: usize) -> bool {
+    declared && route > few_row_limit
+}
+
+#[cfg(test)]
+mod q8_trunk_prefill_route_tests {
+    use super::q8_trunk_prefill_wmma;
+
+    #[test]
+    fn only_a_declared_call_wider_than_the_few_row_window_takes_the_f16_route() {
+        for route in [1usize, 2, 8, 9, 64, 2048] {
+            assert!(
+                !q8_trunk_prefill_wmma(false, route, 8),
+                "undeclared {route}"
+            );
+        }
+        assert!(!q8_trunk_prefill_wmma(true, 1, 8));
+        assert!(!q8_trunk_prefill_wmma(true, 8, 8));
+        assert!(q8_trunk_prefill_wmma(true, 9, 8));
+        assert!(q8_trunk_prefill_wmma(true, 2048, 8));
+        // A wide verify forward raises the limit to its window: those rows stay exact.
+        assert!(!q8_trunk_prefill_wmma(true, 24, 32));
+        assert!(q8_trunk_prefill_wmma(true, 33, 32));
+    }
 }
 
 /// [`wide_exact_rows`] for the routed-expert chain of the sealed QT44/QT53 MoE.
@@ -1122,9 +1156,9 @@ fn rotate_input(
     rotation: Option<&GpuTensor>,
 ) -> Result<Option<GpuTensor>, DispatchError> {
     let basis = match weight.dtype {
-        // BF16 and Q8F16 read the natural activation: neither carries an FWHT
-        // basis, so no rotation is owed and the scratch stays untouched.
-        DType::BF16 | DType::Q8_0 => return Ok(None),
+        // BF16, Q8F16 and the Q8G256 decode copies read the natural activation: none carries an
+        // FWHT basis, so no rotation is owed and the scratch stays untouched.
+        DType::BF16 | DType::Q8_0 | DType::Q8G256 => return Ok(None),
         dtype => rotation_basis(dtype).ok_or(DispatchError::UnsupportedVariant {
             family: "layer-operations",
             variant: "unprojectable-payload",
@@ -1187,16 +1221,32 @@ fn project_rotated(
         }
         return Ok(());
     }
+    // The Q8G256 decode copy (the Qwen4-35B-A3B HC mixers on gfx1201 / gfx1151): one launch for the
+    // `1..=few_row_limit` route rows of a decode or verify forward (groups of eight past eight),
+    // each output row bitwise the rows == 1 launch on that activation row.
+    if weight.dtype == DType::Q8G256 {
+        if !(1..=gpu.few_row_limit()).contains(&route)
+            || !Gpu::gemv_q8g_rows_admits(weight.m, weight.k, rows)
+        {
+            return Err(DispatchError::UnsupportedVariant {
+                family: "layer-operations",
+                variant: "q8g256-projection-shape",
+                arch: "",
+                quant: "Q8G256",
+            });
+        }
+        return hip(gpu.gemv_q8g_rows(weight.buf, x, output, weight.m, weight.k, rows));
+    }
     // Few-row Q8F16 (2..=`few_row_limit` route rows) where the multi-row hipcc kernels exist
     // (gfx1100 / gfx1201, and gfx1151 at K > 1536 with its `gemv_q8_0_rows` tile):
     // `gemv_q8_0_rows_exact`, each output row bitwise the rows == 1
     // `gemv_q8_0` decode singleton, weights read once per group of rows. This is the Q8 twin of
     // the MQ6 / MQ4 few-row arms below and what the lane (once-over-all-rows) QSA in / out
-    // stages bind for a Q8F16 trunk-overlay projection. gfx1151 at K <= 1536 keeps its
-    // staged-rows decode kernels in `gemm_q8_0_batched_f32_chunked`; larger row counts keep the
-    // batched GEMM.
+    // stages bind for a Q8F16 trunk-overlay projection. On gfx1151, K <= 1536 and
+    // K = 2560 use the route in `gemm_q8_0_batched_f32_chunked`.
     if weight.dtype == DType::Q8_0
         && (2..=gpu.few_row_limit()).contains(&route)
+        && !(weight.k == 2560 && gpu.arch_caps.is_gfx1151())
         && rdna_compute::gemv::q8_0_rows_exact_route(&gpu.arch, weight.k)
             != rdna_compute::gemv::Q8RowsExactRoute::PerRowSingleton
     {
@@ -1263,15 +1313,20 @@ fn project_rotated(
             gpu.gemm_mq2g256v2(weight.buf, x, output, weight.m, weight.k, rows)
         }
         (DType::Q8_0, false) => gpu.gemv_q8_0(weight.buf, x, output, weight.m, weight.k),
-        // The F32-preserving chunked entry keeps F32 activations and dequant:
-        // gfx1151 few-row calls run row kernels bitwise `gemv_q8_0`, other
-        // calls the scalar `gemm_q8_0_batched` kernel in 64-row launches.
-        //
-        // Deliberately not `gemm_q8_0_batched_chunked`: on gfx11/gfx1151 that
-        // routes to the WMMA kernel, which rounds the activations and the
-        // dequantised weights to F16. The trunk is Q8 precisely because these
-        // projections write straight into the residual stream, and decode reads
-        // them with the F32 `gemv_q8_0` — an F16-rounded prefill would also
+        // Q8_0 trunk, more rows than the few-row window: on a Qwen4 geometry that declared the
+        // F16 prefill (`Gpu::qwen4_q8_prefill_wmma`, never the sealed Flash-Next geometry) the
+        // chunked entry, which routes to the F16 WMMA GEMM on a WMMA arch with `K % 32 == 0`
+        // and otherwise to the scalar kernel below.
+        (DType::Q8_0, true)
+            if q8_trunk_prefill_wmma(gpu.qwen4_q8_prefill_wmma, route, gpu.few_row_limit()) =>
+        {
+            gpu.gemm_q8_0_batched_chunked(weight.buf, x, output, weight.m, weight.k, rows)
+        }
+        // Every other Q8_0 prefill keeps the F32-preserving chunked entry (F32 activations and
+        // dequant: gfx1151 few-row calls at K <= 1536 or K = 2560 run row kernels bitwise
+        // `gemv_q8_0`, other calls the scalar `gemm_q8_0_batched` kernel in 64-row launches).
+        // The Flash-Next trunk is Q8 so these projections write straight into the residual
+        // stream in the precision decode reads them with, and an F16-rounded prefill would
         // disagree with decode.
         (DType::Q8_0, true) => {
             gpu.gemm_q8_0_batched_f32_chunked(weight.buf, x, output, weight.m, weight.k, rows)
@@ -1607,14 +1662,28 @@ pub fn hyper_read_prenorm_applies(
 
 /// [`execute_hyper_read_paired`] for a read whose `hyper_norm_gate_outputs`
 /// already ran (the HC row fold wrote its F16 normalized row and `write`'s
-/// gates).  Requires [`hyper_read_prenorm_applies`].
+/// gates).  Requires [`hyper_read_prenorm_applies`].  `mixed_f16`: the read's
+/// F32 `mixed` rows feed a MoE that converts them to F16, so the read tail also
+/// stores that copy when its route admits (`Gpu::take_hc_mixed_f16` hands it on;
+/// nothing changes when the route declines).
 pub fn execute_hyper_read_prenormed(
     gpu: &mut Gpu,
     read: &HyperReadOp<'_>,
     write: &HyperWriteOp<'_>,
+    mixed_f16: bool,
 ) -> Result<(), DispatchError> {
     let mut written = false;
-    execute_hyper_read_inner(gpu, read, false, None, Some(write), &mut written, true)?;
+    execute_hyper_read_core(
+        gpu,
+        read,
+        false,
+        None,
+        Some(write),
+        &mut written,
+        true,
+        None,
+        mixed_f16,
+    )?;
     if written {
         Ok(())
     } else {
@@ -1632,8 +1701,20 @@ fn hc_decode_partitions(dtype: DType, k: usize, route: usize, limit: usize) -> O
     match dtype {
         DType::BF16 if k.is_multiple_of(32) => Some(4),
         DType::Q8_0 if k.is_multiple_of(256) => Some(8),
+        DType::Q8G256 if k.is_multiple_of(256) => Some(4),
         _ => None,
     }
+}
+
+/// Low ranks the HC read's fused up projection takes: 257..=512 on the SIMT fused read and the F16
+/// WMMA read tails (`hidden % 8 == 0`), and 256 (the Qwen4-35B-A3B HC low rank) on the F16 WMMA
+/// read tail alone (`hidden % 16 == 0`): the `hyper_read_up_wmma*` entries serve any
+/// `low_rank % 16 == 0 <= 504`, the SIMT kernel's tile does not reach 256. The callers therefore
+/// take rank 256 only together with their F16 WMMA route.
+fn hc_up_fused_shape(low_rank: usize, hidden: usize) -> bool {
+    low_rank % 8 == 0
+        && ((257..=512).contains(&low_rank) && hidden % 8 == 0
+            || low_rank == 256 && hidden % 16 == 0)
 }
 
 /// The F16 WMMA read route of [`execute_hyper_read_inner`]: the norm writes
@@ -1646,9 +1727,7 @@ fn hyper_read_wmma_route(gpu: &Gpu, op: &HyperReadOp<'_>) -> bool {
         && matches!(op.input_mix_up.dtype, DType::BF16 | DType::HC8E4M3Row)
         && op.input_mix_up.m == wide
         && op.input_mix_up.k == op.low_rank
-        && op.low_rank % 8 == 0
-        && (257..=512).contains(&op.low_rank)
-        && op.hidden % 8 == 0;
+        && hc_up_fused_shape(op.low_rank, op.hidden);
     let f16 = !wide_exact_rows(gpu, op.rows)
         && up_fused
         && matches!(op.input_mix_down.dtype, DType::BF16 | DType::HC8E4M3Row)
@@ -1706,9 +1785,7 @@ fn hyper_read_f16_route(gpu: &Gpu, op: &HyperReadOp<'_>) -> bool {
         && op.input_mix_up.dtype == DType::BF16
         && op.input_mix_up.m == wide
         && op.input_mix_up.k == op.low_rank
-        && op.low_rank % 8 == 0
-        && (257..=512).contains(&op.low_rank)
-        && op.hidden % 8 == 0;
+        && hc_up_fused_shape(op.low_rank, op.hidden);
     !wide_exact_rows(gpu, op.rows)
         && up_fused
         && matches!(op.input_mix_down.dtype, DType::BF16 | DType::HC8E4M3Row)
@@ -1965,6 +2042,7 @@ fn execute_hyper_read_inner(
         gates_written,
         prenormed,
         None,
+        false,
     )
 }
 
@@ -1981,6 +2059,7 @@ fn execute_hyper_read_core(
     gates_written: &mut bool,
     prenormed: bool,
     staged_norm: Option<GpuTensor>,
+    mixed_f16: bool,
 ) -> Result<(), DispatchError> {
     // The HC8 sidecar (`DType::HC8E4M3Row`, exact gfx1201): decode / verify rows read the E4M3
     // weights through the PeaceMaker `hc8_gemm`; prefill-class rows get exact BF16 operands.
@@ -2032,9 +2111,7 @@ fn execute_hyper_read_core(
         && op.input_mix_up.dtype == DType::BF16
         && op.input_mix_up.m == wide
         && op.input_mix_up.k == op.low_rank
-        && op.low_rank % 8 == 0
-        && (257..=512).contains(&op.low_rank)
-        && op.hidden % 8 == 0;
+        && hc_up_fused_shape(op.low_rank, op.hidden);
     // F16 WMMA down projection: the norm writes its F16 input directly.  The
     // BF16 WMMA up read reuses that F16 copy; the SIMT fused read instead
     // takes `normalized` as BF16 bits, which only it reads.
@@ -2042,6 +2119,8 @@ fn execute_hyper_read_core(
         && up_fused
         && matches!(op.input_mix_down.dtype, DType::BF16 | DType::HC8E4M3Row)
         && gpu.qwen4_f16_wmma_applies(op.input_mix_down.buf, op.input_mix_down.k, op.rows);
+    // Rank 256 has no SIMT fused read: it is `up_fused` only on the F16 WMMA read route.
+    let up_fused = up_fused && (op.low_rank != 256 || f16);
     let wmma_read = f16 && op.low_rank % 16 == 0 && op.low_rank <= 504 && op.hidden % 16 == 0;
     let mut normalized_f16 = None;
     let mut activated = false;
@@ -2187,10 +2266,28 @@ fn execute_hyper_read_core(
         // row-tile twins past eight rows whole: they admit only full shapes).
         let launch = |gpu: &mut Gpu, projections: &[(&WeightRef<'_>, &GpuTensor)]| {
             let (down, low) = projections[0];
-            hip(if down.dtype == DType::Q8_0 {
-                gpu.gemv_q8_0_k8_rows(down.buf, &normalized, low, down.m, down.k, act, op.rows)
-            } else {
-                gpu.gemv_bf16_xf32_k4_rows(down.buf, &normalized, low, down.m, down.k, act, op.rows)
+            hip(match down.dtype {
+                DType::Q8_0 => {
+                    gpu.gemv_q8_0_k8_rows(down.buf, &normalized, low, down.m, down.k, act, op.rows)
+                }
+                DType::Q8G256 => gpu.gemv_q8g_hc_down_rows(
+                    down.buf,
+                    &normalized,
+                    low,
+                    down.m,
+                    down.k,
+                    act,
+                    op.rows,
+                ),
+                _ => gpu.gemv_bf16_xf32_k4_rows(
+                    down.buf,
+                    &normalized,
+                    low,
+                    down.m,
+                    down.k,
+                    act,
+                    op.rows,
+                ),
             })
         };
         if gpu.lane_wmma_applies(op.rows)
@@ -2393,6 +2490,11 @@ fn execute_hyper_read_core(
             normalized_bf16,
         };
         if wmma_read {
+            // The MoE this read feeds converts `mixed` to F16 itself unless the read tail stores the
+            // F16 copy (`mixed_f16`): bytewise `convert_f32_to_f16` of the same F32 rows.
+            if mixed_f16 && hip(gpu.hyper_read_up_wmma_into_f16(&read))? {
+                return Ok(());
+            }
             return hip(hyper_read_up_wmma(gpu, &read));
         }
         // The next step rotates `mixed` into `rotated` first: the HC read tail writes that
@@ -2886,7 +2988,7 @@ pub fn execute_hyper_write_then_read(
         && !write.state_bf16
         && !read.state_bf16
         && write.branches == 4
-        && write.hidden == 2560
+        && rdna_compute::tensor_ops::hyper_write_norm_hidden_supported(gpu, write.hidden)
         && read.hidden == write.hidden
         && read.branches == write.branches
         && read.input.buf.as_ptr() == write.output.buf.as_ptr();
@@ -2986,6 +3088,7 @@ pub fn execute_hyper_write_then_read(
         &mut false,
         false,
         staged_norm,
+        false,
     )?;
     Ok(Some(next_gates.is_some()))
 }
@@ -3100,17 +3203,17 @@ fn g942_hc_quarters_gates(gpu: &Gpu, op: &HyperWriteOp<'_>) -> bool {
 }
 
 /// Whether the read's row count takes the fused `hyper_norm_gate_k4_outputs_f32` launch: 1..=8
-/// rows on exact gfx1201, 9..=64 rows (wide verify) additionally only eagerly (the kernel's
+/// rows on exact gfx1201 (or exact gfx1151 at hidden 2048), 9..=64 rows (wide verify) additionally only eagerly (the kernel's
 /// persistent counter buffer is refused under replay recording / graph capture, where the
 /// allrows pair runs instead).
 fn hyper_pair_fused_rows(gpu: &Gpu, read: &HyperReadOp<'_>) -> bool {
     HyperNormGateK4Outputs::supports(read.branches, read.hidden, read.rows)
-        && gpu.flags.qwen4_hc_pair_decode_enabled()
+        && gpu.flags.qwen4_hc_pair_decode_enabled(read.hidden)
         && (read.rows <= 8 || (!gpu.replay.is_recording() && !gpu.graphs.capture_mode))
 }
 
 /// Whether the decode read `read` also produces its paired write's gates in the same launch
-/// (exact gfx1201): the write's gate route is the k4 route and
+/// (exact gfx1201, or exact gfx1151 at hidden 2048): the write's gate route is the k4 route and
 /// the geometry is the kernel's (four branches, hidden 2560, 1..=8 rows, BF16 `block_inject`
 /// `[4, 4 * hidden]` without AWQ scale, F32 gates). `hyper_norm_gate_k4_outputs_f32` is bitwise
 /// `hyper_norm` followed by that k4 gate GEMV, so the write then runs pregated.
@@ -3130,12 +3233,12 @@ fn hyper_pair_decode_applies(gpu: &Gpu, read: &HyperReadOp<'_>, write: &HyperWri
 }
 
 /// Whether the k4-route read `read` (every wide row count [`hyper_pair_fused_rows`] does not take) hands its
-/// paired write the gates (exact gfx1201): the write's gate
+/// paired write the gates (exact gfx1201, or exact gfx1151 at hidden 2048): the write's gate
 /// route is the k4 GEMV over its own `hyper_norm` of the same streams with the same norm weight
 /// ([`hyper_read_pairs_write`]), so running that GEMV on the read's `normalized` is the write's
 /// launch on the same bytes, and the write skips its norm (`hyper_write` never reads it).
 fn hyper_pair_allrows_applies(gpu: &Gpu, read: &HyperReadOp<'_>, write: &HyperWriteOp<'_>) -> bool {
-    gpu.flags.qwen4_hc_pair_allrows_enabled()
+    gpu.flags.qwen4_hc_pair_allrows_enabled(read.hidden)
         && !(read.rows <= 8
             && HyperNormGateK4Outputs::supports(read.branches, read.hidden, read.rows))
         && !hyper_pair_fused_rows(gpu, read)
@@ -5533,40 +5636,60 @@ impl IndexedAttentionOp<'_> {
         &self,
         rows: usize,
     ) -> Result<(usize, usize, usize, usize, usize), DispatchError> {
-        let final_position = self
-            .state
-            .position
-            .checked_add(rows)
-            .ok_or_else(|| DispatchError::Hip("indexed attention position overflows".into()))?;
-        if self.compress == 0 {
-            return Err(DispatchError::Hip(
-                "indexed attention compress is zero".into(),
-            ));
-        }
-        let complete = final_position / self.compress;
-        let selected_len = match self.mode {
-            IndexedAttentionMode::Full => {
-                let budget_blocks = self.budget / self.compress;
-                (budget_blocks.min(complete) * self.compress + final_position
-                    - complete * self.compress)
-                    .min(self.state.selected_capacity)
-            }
-            IndexedAttentionMode::AppendOnly => 0,
-            // The reuse kernel keeps the prior rows (all before this
-            // position) and appends this one; a dropped row pads with -1,
-            // which the attention skips exactly.
-            IndexedAttentionMode::ReuseSelection { .. } => (self.state.selected_len + 1)
-                .min(self.state.selected_capacity)
-                .min(final_position),
-        };
-        Ok((
-            final_position,
-            final_position,
-            complete,
-            selected_len,
-            final_position,
-        ))
+        indexed_next_lengths(
+            &self.mode,
+            self.state.position,
+            self.state.selected_len,
+            self.state.selected_capacity,
+            self.budget,
+            self.compress,
+            rows,
+        )
     }
+}
+
+/// The lengths a QSA step over `rows` rows commits, from the layer's state
+/// alone (`position`, `selected_len`, `selected_capacity`) so a caller can
+/// derive the commit without building the step.
+pub fn indexed_next_lengths(
+    mode: &IndexedAttentionMode<'_>,
+    position: usize,
+    selected_len: usize,
+    selected_capacity: usize,
+    budget: usize,
+    compress: usize,
+    rows: usize,
+) -> Result<(usize, usize, usize, usize, usize), DispatchError> {
+    let final_position = position
+        .checked_add(rows)
+        .ok_or_else(|| DispatchError::Hip("indexed attention position overflows".into()))?;
+    if compress == 0 {
+        return Err(DispatchError::Hip(
+            "indexed attention compress is zero".into(),
+        ));
+    }
+    let complete = final_position / compress;
+    let selected_len = match mode {
+        IndexedAttentionMode::Full => {
+            let budget_blocks = budget / compress;
+            (budget_blocks.min(complete) * compress + final_position - complete * compress)
+                .min(selected_capacity)
+        }
+        IndexedAttentionMode::AppendOnly => 0,
+        // The reuse kernel keeps the prior rows (all before this
+        // position) and appends this one; a dropped row pads with -1,
+        // which the attention skips exactly.
+        IndexedAttentionMode::ReuseSelection { .. } => (selected_len + 1)
+            .min(selected_capacity)
+            .min(final_position),
+    };
+    Ok((
+        final_position,
+        final_position,
+        complete,
+        selected_len,
+        final_position,
+    ))
 }
 
 /// Developer observer of the QSA reference harness: called with `(gpu, qsa
@@ -5765,6 +5888,10 @@ pub fn execute_indexed_attention_core_lanes(
             || op.index_dim > 256
             || op.head_dim > 256
             || !prologue_rotary
+            // The per-lane path takes the image-mRoPE launches or the sequence-parallel
+            // select there; no lane form twins them.
+            || op.mrope.is_some()
+            || op.sp_select.is_some()
         {
             return Ok(false);
         }
@@ -5891,6 +6018,11 @@ pub fn execute_indexed_attention_core_lanes(
     // (`pipeline/qsa.rs`); the gfx1201 kernels below are not admitted there.
     if gpu.arch_caps.is_gfx942() {
         return super::qsa::execute_core_lanes_gfx942(gpu, &lanes, before_launch);
+    }
+    // Exact gfx1151: five launches over every lane (prologue, pool, fused BF16 select,
+    // split-KV partial, merge).
+    if gpu.arch_caps.is_gfx1151() {
+        return super::qsa::execute_core_lanes_gfx1151(gpu, &lanes, before_launch);
     }
     let Some(plan) = hip(qsa_core_lanes(gpu, &lanes))? else {
         return Ok(false);
@@ -6568,82 +6700,127 @@ fn execute_indexed_attention_hc_impl(
         op.rows * op.state.selected_capacity * std::mem::size_of::<i32>(),
     );
     let budget_blocks = op.budget / op.compress;
-    let select = IndexedAttentionSelectBatch {
-        query: &index_batch,
-        pooled: op.state.pooled_keys,
-        pooled_bf16: op.state.pooled_bf16.as_ref().and_then(|mirror| {
-            (mirror.valid_blocks.valid(complete) >= complete).then_some(mirror.mirror)
-        }),
-        // Extent-check metadata only; computed solely under the flag.
-        pooled_bf16_valid_blocks: if gpu.flags.qwen4_qsa_extent_check {
-            op.state
-                .pooled_bf16
-                .as_ref()
-                .map_or(0, |mirror| mirror.valid_blocks.valid(complete))
-        } else {
-            0
-        },
+    let pooled_bf16 = op.state.pooled_bf16.as_ref().and_then(|mirror| {
+        (mirror.valid_blocks.valid(complete) >= complete).then_some(mirror.mirror)
+    });
+    // Extent-check metadata only; computed solely under the flag.
+    let pooled_bf16_valid_blocks = if gpu.flags.qwen4_qsa_extent_check {
+        op.state
+            .pooled_bf16
+            .as_ref()
+            .map_or(0, |mirror| mirror.valid_blocks.valid(complete))
+    } else {
+        0
+    };
+    macro_rules! select_for {
+        ($query:expr, $selected:expr, $rows:expr, $position_start:expr) => {
+            IndexedAttentionSelectBatch {
+                query: $query,
+                pooled: op.state.pooled_keys,
+                pooled_bf16,
+                pooled_bf16_valid_blocks,
+                selected: $selected,
+                rows: $rows,
+                query_row_stride: index_width,
+                block_count: complete,
+                index_heads: op.index_heads,
+                index_dim: op.index_dim,
+                budget_blocks,
+                compress: op.compress,
+                position_start: $position_start,
+                capacity: op.state.selected_capacity,
+                shape_blocks: op.state.pooled_capacity,
+            }
+        };
+    }
+    let attention = IndexedAttentionAttentionBatch {
+        q_with_gate: &qgate_batch,
+        full_keys: op.state.full_keys,
+        full_values: op.state.full_values,
         selected: &selected_batch,
+        output: &qsa_output_batch,
         rows,
-        query_row_stride: index_width,
-        block_count: complete,
-        index_heads: op.index_heads,
-        index_dim: op.index_dim,
+        position_start: initial_position,
+        n_heads: op.heads,
+        n_kv_heads: op.kv_heads,
+        head_dim: op.head_dim,
         budget_blocks,
         compress: op.compress,
-        position_start: initial_position,
         capacity: op.state.selected_capacity,
-        shape_blocks: op.state.pooled_capacity,
+        full_capacity: op.state.full_capacity,
+        format: op.state.format,
+        shape_selected: op.state.selected_capacity,
+    };
+    // When the whole context fits the selection budget every row selects every
+    // visible token, so QSA attention is dense causal attention (see
+    // `rdna_compute::qsa_dense_fa`): the per-row selection is then not needed
+    // and the attention runs on the dense fp8 FA2 kernel. Decode still needs
+    // the final row's selection in the persistent selected indices, so that one
+    // row is still selected (into the leading region of the scratch).
+    let dense = op.sp_select.is_none() && qsa_dense_fa_applies(gpu, &attention);
+    let final_selected = if dense {
+        view(
+            &selected_batch,
+            0,
+            op.state.selected_capacity * std::mem::size_of::<i32>(),
+        )
+    } else {
+        view(
+            &selected_batch,
+            (op.rows - 1) * op.state.selected_capacity * std::mem::size_of::<i32>(),
+            op.state.selected_capacity * std::mem::size_of::<i32>(),
+        )
     };
     // The final row's selection also lands in the persistent selected indices
     // (the copy at the end is then skipped). Under the sequence-parallel selection the rank
     // holding the tile's last row does that.
-    let selection_persisted = match op.sp_select {
-        None => hip(indexed_attention_select_batch_mirrored(
+    let (selection_persisted, pair_attention) = if dense {
+        let last_query = view(&index_batch, (rows - 1) * index_width, index_width);
+        let persisted = hip(indexed_attention_select_batch_mirrored(
             gpu,
-            &select,
+            &select_for!(&last_query, &final_selected, 1, initial_position + rows - 1),
             op.state.selected_indices,
-        ))?,
-        Some(sp) => qsa_sp_select(
-            gpu,
-            op,
-            &select,
-            &selected_batch,
-            &index_batch,
-            index_width,
-            &sp,
-        )?,
+        ))?;
+        (persisted, false)
+    } else {
+        let select = select_for!(&index_batch, &selected_batch, rows, initial_position);
+        match op.sp_select {
+            None => {
+                let routed = hip(indexed_attention_select_routed(
+                    gpu,
+                    &select,
+                    &attention,
+                    op.state.selected_indices,
+                ))?;
+                (routed.mirror_written, routed.pair_attention)
+            }
+            Some(sp) => (
+                qsa_sp_select(
+                    gpu,
+                    op,
+                    &select,
+                    &selected_batch,
+                    &index_batch,
+                    index_width,
+                    &sp,
+                )?,
+                false,
+            ),
+        }
     };
-    hip(indexed_attention_attention_batch_with_arena(
-        gpu,
-        &IndexedAttentionAttentionBatch {
-            q_with_gate: &qgate_batch,
-            full_keys: op.state.full_keys,
-            full_values: op.state.full_values,
-            selected: &selected_batch,
-            output: &qsa_output_batch,
-            rows,
-            position_start: initial_position,
-            n_heads: op.heads,
-            n_kv_heads: op.kv_heads,
-            head_dim: op.head_dim,
-            budget_blocks,
-            compress: op.compress,
-            capacity: op.state.selected_capacity,
-            full_capacity: op.state.full_capacity,
-            format: op.state.format,
-            shape_selected: op.state.selected_capacity,
-        },
-        op.state.f16_arena.as_ref(),
-    ))?;
+    if dense {
+        hip(indexed_attention_dense_fa(gpu, &attention))?;
+    } else {
+        hip(indexed_attention_attend_routed(
+            gpu,
+            &attention,
+            op.state.f16_arena.as_ref(),
+            pair_attention,
+        ))?;
+    }
     if phase != MixerPhase::Core {
         qsa_project_output(gpu, op, &qsa_output_batch, hc, fused)?;
     }
-    let final_selected = view(
-        &selected_batch,
-        (op.rows - 1) * op.state.selected_capacity * std::mem::size_of::<i32>(),
-        op.state.selected_capacity * std::mem::size_of::<i32>(),
-    );
     // A recorded launch, not a `copy_d2d`: the retained tape replays dispatches,
     // so a device copy inside the body would be state the replay cannot
     // reproduce. `copy_f32_buffer` moves the same bytes with an explicit ABI.
@@ -7403,7 +7580,7 @@ impl ProjectOp<'_> {
         }
         let rotated = match self.ladder {
             ProjectLadder::Trunk | ProjectLadder::TrunkRowExact => {
-                !matches!(self.weight.dtype, DType::BF16 | DType::Q8_0)
+                !matches!(self.weight.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
             }
             ProjectLadder::GemmQ8Fp16 | ProjectLadder::EncoderF16 => {
                 let scratch = self.rotation.ok_or_else(|| {
@@ -7990,6 +8167,27 @@ mod tests {
         assert_eq!(hc_decode_partitions(DType::Q8_0, 320, 64, 64), None);
         assert_eq!(hc_decode_partitions(DType::F32, 10240, 64, 64), None);
         assert_eq!(hc_decode_partitions(DType::BF16, 10240, 5, 4), None);
+    }
+
+    /// The fused HC up projection takes the Flash-Next rank 320 and, on the F16 WMMA read tail
+    /// alone, the Qwen4-35B-A3B rank 256 (hidden 2048): never a rank the WMMA read cannot launch.
+    #[test]
+    fn hc_up_fused_shape_admits_rank_256_only_with_wmma_hidden() {
+        assert!(hc_up_fused_shape(320, 2560));
+        assert!(hc_up_fused_shape(320, 2568));
+        assert!(hc_up_fused_shape(264, 2560));
+        assert!(hc_up_fused_shape(512, 2560));
+        assert!(hc_up_fused_shape(256, 2048));
+        assert!(hc_up_fused_shape(256, 2560));
+        // rank 256 needs the WMMA read's hidden % 16.
+        assert!(!hc_up_fused_shape(256, 2056));
+        assert!(!hc_up_fused_shape(256, 2052));
+        // below 256 and above 512 stay on the unfused chain; ranks off a multiple of 8 never fuse.
+        assert!(!hc_up_fused_shape(248, 2048));
+        assert!(!hc_up_fused_shape(128, 2048));
+        assert!(!hc_up_fused_shape(520, 2048));
+        assert!(!hc_up_fused_shape(321, 2560));
+        assert!(!hc_up_fused_shape(0, 2048));
     }
 
     /// gfx942 unfused HC gates take the quarters-equivalent k4 route exactly where

@@ -58,6 +58,24 @@
 #define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed
 #endif
 
+// With MQ4V2_GATE_UP_BF16RT defined (the `_bf16rt` export, see
+// kernels.rs) both stored accumulators are rounded through BF16 in the store:
+// the two `bf16_round_trip_f32` launches the Qwen4 BF16-recipe decode chain
+// runs over `y_gate` / `y_up` (the same RN-even, non-finite-unchanged
+// expression as kernels/src/bf16_round_trip.hip). The zero stores of an
+// out-of-range expert are unchanged (BF16 round of 0.0f is 0.0f). Without the
+// macro the translation unit is unchanged.
+#ifdef MQ4V2_GATE_UP_BF16RT
+static __device__ __forceinline__ float mq4v2_gate_up_bf16_rt(float v) {
+    if (!isfinite(v)) return v;
+    const unsigned int u = __float_as_uint(v);
+    return __uint_as_float((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
+}
+#define MQ4V2_GATE_UP_STORE(v) mq4v2_gate_up_bf16_rt(v)
+#else
+#define MQ4V2_GATE_UP_STORE(v) (v)
+#endif
+
 #if defined(HIPFIRE_MQ4V2_GATE_UP_NOLDS)
 __launch_bounds__(32, 8)
 #else
@@ -244,7 +262,7 @@ extern "C" __global__ void HIPFIRE_MQ4V2_GATE_UP_KERNEL(
         uacc += __shfl_down(uacc, offset);
 
     if (tid == 0) {
-        y_gate[krank * mi + row] = gacc;
-        y_up[krank * mi + row] = uacc;
+        y_gate[krank * mi + row] = MQ4V2_GATE_UP_STORE(gacc);
+        y_up[krank * mi + row] = MQ4V2_GATE_UP_STORE(uacc);
     }
 }

@@ -638,7 +638,7 @@ fn gateup_rotates_f16(gpu: &Gpu, p: &MoePrefillParams<'_>, use_path2: bool) -> b
         })
 }
 
-fn batch_projection(
+pub(super) fn batch_projection(
     gpu: &mut Gpu,
     weight: &WeightRef<'_>,
     x: &GpuTensor,
@@ -666,6 +666,9 @@ fn batch_projection(
         DType::Q8_0 => {
             hip(gpu.gemm_q8_0_batched_f32_chunked(weight.buf, x, y, weight.m, weight.k, batch_size))
         }
+        // The exact gfx1201 / gfx1151 Q8G256 decode copies: one launch per eight rows, each row bitwise the
+        // one-row GEMV's.
+        DType::Q8G256 => super::project_weight(gpu, weight, x, y, batch_size, None),
         _ => Err(DispatchError::UnsupportedVariant {
             family: "moe",
             variant: "qt44-qt53-shared-projection-dtype",
@@ -865,7 +868,7 @@ fn shared_down_input(
 
 /// The shared expert's weights as the INT8 route reads them
 /// ([`Gpu::qwen4_shared_i8_applies`]).
-fn shared_i8_weights<'a>(shared: &MoeSharedPrefill<'a>) -> SharedI8Weights<'a> {
+pub(super) fn shared_i8_weights<'a>(shared: &MoeSharedPrefill<'a>) -> SharedI8Weights<'a> {
     let w = &shared.weights;
     SharedI8Weights {
         gate: w.gate.buf,
@@ -1607,7 +1610,7 @@ fn row_fold_gfx1201_applies(
         && p.k_top == 10
         && p.down_expanded.buf.size() >= p.batch_size * 10 * 8
         && (p.y_down_grouped.buf.as_ptr() as usize) % 16 == 0
-        && gpu.hc_row_fold_gfx1201_applies(hc.rows, hc.hidden, &hc.streams, target)
+        && gpu.hc_row_fold_moe_gfx1201_applies(hc.rows, hc.hidden, &hc.streams, target)
 }
 
 /// The row-folded combine stage: only the rank order (the row kernel reads the
@@ -2604,28 +2607,43 @@ pub(crate) fn unscatter(
         return fp8_unscatter(gpu, p, grouped_rows);
     }
     require_geometry(p)?;
+    // A SwiGLU tap (calibration capture) reads the raw rows of the F32 grouped chain; every
+    // other route reports itself instead of silently skipping rows.
+    let tapped = super::moe_capture::swiglu_tap_installed();
+    let unavailable = |route: &'static str| {
+        if tapped {
+            super::moe_capture::swiglu_tap_unavailable(route);
+        }
+    };
     if super::layer_ops::wide_exact_moe_rows(gpu, p.batch_size) {
+        unavailable("exact few-row verify chain");
         return Ok(());
     }
     validate_scratch(gpu, p, true, grouped_rows)?;
     // The slab route has no unscatter: K2 keeps SwiGLU in the gate/up epilogue
     // and rotates in `down`; K1 writes slot-ordered F32 rows.
     if is_slab(p) {
+        unavailable("expert slab");
         return Ok(());
     }
     // Symmetric IU4: SiLU in the gate/up epilogue, rotation + A4 in `down`.
     if sym_iu4(gpu, p, true) {
+        unavailable("symmetric IU4 grouped chain");
         return Ok(());
     }
     // Wide-verify int8 chain: SiLU in the gate/up epilogue, rotation + A8 in `down`.
     if ep_a8_wide(gpu, p, true) {
+        unavailable("wide-verify int8 chain");
         return Ok(());
     }
     // SiLU in the gate/up epilogue, unscatter + rotation in the down stage.
     if gateup_silu(gpu, p) {
+        unavailable("gate/up SiLU epilogue");
         return Ok(());
     }
     if gateup_bf16(gpu, p) {
+        unavailable("BF16 grouped gate/up");
+        // The route's own launch follows; a tap has been told it gets no rows.
         return hip(gpu.moe_gate_up_unscatter_silu_top10_bf16in(
             p.y_gate_up_grouped,
             p.sorted_slot_index,
@@ -2634,6 +2652,26 @@ pub(crate) fn unscatter(
             grouped_rows,
             p.recipe.bf16_round_trip(),
         ));
+    }
+    if tapped {
+        // The grouped gate/up rows are raw F32 logits here: one extra read-only unscatter
+        // of them (the rotation-free twin of the launch below) hands the observer the
+        // down input before its FWHT; the call's own launches follow unchanged.
+        super::moe_capture::swiglu_tap_expose(
+            gpu,
+            p.batch_size * p.k_top,
+            p.mi,
+            |gpu, destination| {
+                hip(gpu.moe_gate_up_unscatter_silu_top10(
+                    p.y_gate_up_grouped,
+                    p.sorted_slot_index,
+                    destination,
+                    p.mi,
+                    grouped_rows,
+                    p.recipe.bf16_round_trip(),
+                ))
+            },
+        )?;
     }
     if unscatter_rotates(gpu, p) {
         // The shared expert's activation rides in the same launch; its stage
@@ -2763,6 +2801,7 @@ pub(crate) fn activation(
     let up = f32_view(p.up_batch, 0, live);
     let rotated = f32_view(p.rot_batch, 0, live);
     if wide_exact {
+        super::moe_capture::swiglu_tap_unavailable("exact few-row verify chain");
         return hip(gpu.silu_mul_bf16_rt_rotate_x_mq_128_v2_shared(
             &gate,
             &up,
@@ -2778,6 +2817,10 @@ pub(crate) fn activation(
         if p.recipe.bf16_round_trip() {
             hip(gpu.bf16_round_trip_f32(&rotated))?;
         }
+        // Slot-ordered raw SwiGLU rows (the product before the down rotation).
+        super::moe_capture::swiglu_tap_expose(gpu, total_slots, p.mi, |gpu, destination| {
+            hip(gpu.copy_d2d(&rotated, destination, live * F32_BYTES))
+        })?;
     }
     hip(gpu.rotate_x_mq_128_v2(&rotated, &rotated, p.mi, total_slots))
 }

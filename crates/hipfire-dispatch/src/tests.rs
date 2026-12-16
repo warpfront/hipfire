@@ -797,6 +797,7 @@ const ALL_DTYPES: &[DType] = &[
     DType::FP8E4M3B128,
     DType::FP8E4M3PT,
     DType::HC8E4M3Row,
+    DType::Q8G256,
     DType::Raw,
     DType::MQ3I4G128R256,
     DType::MQ3I4G128R128,

@@ -81,8 +81,16 @@ fn legacy_retained_redline_default(
     {
         return false;
     }
-    if model_arch.eq_ignore_ascii_case("qwen4") && matches!(gpu_arch, "gfx1100" | "gfx1151") {
+    if model_arch.eq_ignore_ascii_case("qwen4") && gpu_arch == "gfx1100" {
         return false;
+    }
+    if model_arch.eq_ignore_ascii_case("qwen4")
+        && matches!(gpu_arch, "gfx1150" | "gfx1151" | "gfx1152")
+        && pp == 1
+        && tp == 1
+        && (!has_drafter || (draft == AttachedDraft::NativeMtp && gpu_arch == "gfx1151"))
+    {
+        return true;
     }
     // (gfx1100 Qwen3.5-dense `.mq3-xt` rule: see the doc comment.)
     if matches!(gpu_arch, "gfx1100" | "gfx1151" | "gfx1201") && pp == 1 && tp == 1 && ext("mq4r") {
@@ -92,7 +100,8 @@ fn legacy_retained_redline_default(
         && pp == 1
         && tp == 1
         && ((model_arch.eq_ignore_ascii_case("qwen3_5") && draft == AttachedDraft::None)
-            || (model_arch.eq_ignore_ascii_case("qwen4") && !has_drafter))
+            || (model_arch.eq_ignore_ascii_case("qwen4")
+                && matches!(draft, AttachedDraft::None | AttachedDraft::NativeMtp)))
     {
         return true;
     }
@@ -132,7 +141,7 @@ fn registry_identity_route_equals_the_removed_extension_route_for_every_artifact
         assert_eq!(old, new, "{tag} ({}): old vs new SKU", entry.file);
         sku_rows += usize::from(new.is_some());
         for gpu_arch in [
-            "gfx1030", "gfx1100", "gfx1101", "gfx1151", "gfx1200", "gfx1201", "gfx942",
+            "gfx1030", "gfx1100", "gfx1101", "gfx1150", "gfx1151", "gfx1200", "gfx1201", "gfx942",
         ] {
             for model_arch in &arches {
                 for (pp, tp, ep) in [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2)] {

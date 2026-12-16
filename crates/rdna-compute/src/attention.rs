@@ -710,6 +710,37 @@ fn q8_decode_attn_gqa_gemma_gfx1151(
 /// Grid-y cap of the Gemma GQA tile; its workgroups loop over the tiles.
 const Q8_DECODE_GQA_GEMMA_GRID_Y_CAP: usize = 64;
 
+/// Lane twin of [`q8_decode_attn_gqa_gemma_gfx1151`] (HIPF-697): the tile entry
+/// of the split-K engine-lane attention for lanes of `lane_capacity` rows, at
+/// the shapes and tile the one-row Gemma decode admits over a cache of that
+/// many rows. Paired with `attention_flash_q8_0_reduce_skip_lanes`.
+fn q8_lanes_attn_gqa_gemma_gfx1151(
+    gpu: &Gpu,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    lane_capacity: usize,
+) -> Option<&'static str> {
+    let tile = q8_flash_tile_size(&gpu.arch, n_heads, n_kv_heads, head_dim, lane_capacity);
+    q8_decode_attn_gqa_gemma_gfx1151(gpu, n_heads, n_kv_heads, head_dim, tile)?;
+    Some(if head_dim == 256 {
+        "attention_flash_q8_0_tile_gqa_lanes_d256g2_gfx1151"
+    } else {
+        "attention_flash_q8_0_tile_gqa_lanes_d512g8_gfx1151"
+    })
+}
+
+/// F32 partials of [`Gpu::attention_flash_q8_0_lanes_gemma`]:
+/// `[rows, n_heads, ceil(lane_capacity / 128), 2 + head_dim]`.
+pub fn attention_flash_q8_0_lanes_gemma_partials_len(
+    n_heads: usize,
+    head_dim: usize,
+    lane_capacity: usize,
+    rows: usize,
+) -> usize {
+    rows * n_heads * lane_capacity.div_ceil(128) * (2 + head_dim)
+}
+
 /// Kernel pair of a GQA-shared decode attention route: a 13-arg tile with one
 /// 256-thread workgroup per (kv head, tile) and a 7-arg head-dim-split reduce.
 struct DecodeGqaPair {
@@ -2827,11 +2858,14 @@ impl Gpu {
             },
         )
     }
-    /// Masked independent-sequence Q8_0 KV write. Derives physical lane from
+    /// Masked independent-sequence Q8_0 KV write. Takes the batch row from
     /// grid y (blockIdx.y, same as the unmasked independent kernel) and
-    /// returns before any inactive-lane read/write. Full-mask callers are
-    /// routed through the existing unmasked `kv_cache_write_q8_0_independent`
-    /// for exact ABI parity. Supports up to 64 lanes without unsafe shift.
+    /// returns before any inactive-row read/write. Row `i` writes lane
+    /// `row_lane[i]` (`None`: lane `i`), so one lane can take several rows.
+    /// Full-mask callers without `row_lane` are routed through the existing
+    /// unmasked `kv_cache_write_q8_0_independent` for exact ABI parity.
+    /// Supports up to 64 rows without unsafe shift.
+    #[allow(clippy::too_many_arguments)]
     pub fn kv_cache_write_q8_0_independent_masked(
         &mut self,
         dst: &GpuTensor,
@@ -2842,6 +2876,7 @@ impl Gpu {
         batch_size: usize,
         lane_capacity: usize,
         active_mask: u64,
+        row_lane: Option<&GpuTensor>,
     ) -> HipResult<()> {
         let full_mask = if batch_size >= 64 {
             u64::MAX
@@ -2850,7 +2885,7 @@ impl Gpu {
         } else {
             (1u64 << batch_size) - 1
         };
-        if active_mask == full_mask {
+        if active_mask == full_mask && row_lane.is_none() {
             return self.kv_cache_write_q8_0_independent(
                 dst,
                 src,
@@ -2892,6 +2927,7 @@ impl Gpu {
         let mut bs = batch_size as i32;
         let mut cap = lane_capacity as i32;
         let mut mask = active_mask;
+        let mut rl: *mut c_void = row_lane.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         let mut params: Vec<*mut c_void> = vec![
             &mut d as *mut _ as *mut c_void,
             &mut s as *mut _ as *mut c_void,
@@ -2901,6 +2937,7 @@ impl Gpu {
             &mut bs as *mut _ as *mut c_void,
             &mut cap as *mut _ as *mut c_void,
             &mut mask as *mut _ as *mut c_void,
+            &mut rl as *mut _ as *mut c_void,
         ];
         let total_blocks = (n_kv_heads * head_dim / 32) as u32;
         self.launch_maybe_blob(
@@ -2919,6 +2956,7 @@ impl Gpu {
                 b.push_i32(bs);
                 b.push_i32(cap);
                 b.push_u64(mask);
+                b.push_ptr(rl);
                 b
             },
         )
@@ -5440,11 +5478,12 @@ impl Gpu {
 
     /// Independent-sequence Q8 attention with active-mask and sliding window.
     ///
-    /// Additive path for continuous-batch Glimmer decode. Physical lane index
-    /// is grid y; inactive lanes return before any Q/KV dereference. Lane-major
-    /// absolute Q8 cache with positive `lane_capacity`. `window == 0` is full
-    /// causal; otherwise `t_lo = max(0, positions[b] + 1 - window)`.
-    /// Full-mask + window-zero routes through existing
+    /// Additive path for continuous-batch Glimmer decode. The batch row is
+    /// grid y; inactive rows return before any Q/KV dereference. Row `b`
+    /// reads lane `row_lane[b]` (`None`: lane `b`) of a lane-major absolute
+    /// Q8 cache with positive `lane_capacity`. `window == 0` is full causal;
+    /// otherwise `t_lo = max(0, positions[b] + 1 - window)`.
+    /// Full-mask + window-zero without `row_lane` routes through existing
     /// [`Self::attention_q8_0_kv_independent`] for exact ABI parity.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_q8_0_kv_independent_masked_windowed(
@@ -5462,6 +5501,7 @@ impl Gpu {
         batch_size: usize,
         active_mask: u64,
         window: usize,
+        row_lane: Option<&GpuTensor>,
     ) -> HipResult<()> {
         if batch_size == 0 {
             return Err(hip_bridge::HipError::new(
@@ -5534,7 +5574,7 @@ impl Gpu {
             ));
         }
         // Full-mask + full-causal may reuse the existing independent API.
-        if active_mask == full_mask && window == 0 {
+        if active_mask == full_mask && window == 0 && row_lane.is_none() {
             return self.attention_q8_0_kv_independent(
                 q,
                 k_cache,
@@ -5589,6 +5629,7 @@ impl Gpu {
         let mut bs = batch_size as i32;
         let mut mask = active_mask;
         let mut win = window as i32;
+        let mut rl: *mut c_void = row_lane.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         let mut params: Vec<*mut c_void> = vec![
             &mut q_ptr as *mut _ as *mut c_void,
             &mut k_ptr as *mut _ as *mut c_void,
@@ -5603,6 +5644,7 @@ impl Gpu {
             &mut bs as *mut _ as *mut c_void,
             &mut mask as *mut _ as *mut c_void,
             &mut win as *mut _ as *mut c_void,
+            &mut rl as *mut _ as *mut c_void,
         ];
         let block_size = (lane_capacity.max(head_dim) as u32)
             .next_power_of_two()
@@ -5638,6 +5680,209 @@ impl Gpu {
                 b.push_i32(bs);
                 b.push_u64(mask);
                 b.push_i32(win);
+                b.push_ptr(rl);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// Whether [`Self::attention_flash_q8_0_lanes_gemma`] serves this lane
+    /// geometry: gfx1151 at the Gemma 4 GQA shapes of the one-row Gemma decode
+    /// tile (head_dim 256 / group 2, head_dim 512 / group 8), tile 128.
+    pub fn attention_flash_q8_0_lanes_gemma_admitted(
+        &self,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        lane_capacity: usize,
+    ) -> bool {
+        q8_lanes_attn_gqa_gemma_gfx1151(self, n_heads, n_kv_heads, head_dim, lane_capacity)
+            .is_some()
+    }
+
+    /// Split-K engine-lane attention for the gfx1151 Gemma 4 shapes (HIPF-697):
+    /// the lane twin of the one-row Gemma decode pair
+    /// ([`Self::attention_flash_q8_0_windowed_gemma`] on the GQA tile). Same
+    /// contract as [`Self::attention_q8_0_kv_independent_masked_windowed`]
+    /// (lane-major Q8 cache of `lane_capacity` rows per lane, batch row `r` is
+    /// lane `r` at `positions[r]`, `window` 0 = full causal, lanes outside
+    /// `active_mask` read and write nothing). Each lane runs the one-row tile
+    /// code on the same 128-key tiles and the same reduce, so its output is
+    /// the one-row decode's over a cache of `lane_capacity` rows and does not
+    /// depend on the other rows. One 256-thread workgroup per (kv head, tile,
+    /// lane) instead of one per (head, lane); `partials` holds at least
+    /// [`attention_flash_q8_0_lanes_gemma_partials_len`] floats. The grid
+    /// depends only on the geometry, not on the positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_flash_q8_0_lanes_gemma(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        lane_capacity: usize,
+        rows: usize,
+        active_mask: u64,
+        window: usize,
+        partials: &GpuTensor,
+    ) -> HipResult<()> {
+        let fail = |msg: String| {
+            Err(hip_bridge::HipError::new(
+                0,
+                &format!("attention_flash_q8_0_lanes_gemma: {msg}"),
+            ))
+        };
+        if !(1..=64).contains(&rows) {
+            return fail(format!("{rows} rows outside 1..=64"));
+        }
+        if rows < 64 && active_mask >> rows != 0 {
+            return fail(format!(
+                "active_mask {active_mask:#x} names lanes past {rows}"
+            ));
+        }
+        if active_mask == 0 {
+            return Ok(());
+        }
+        let Some(tile_fn) =
+            q8_lanes_attn_gqa_gemma_gfx1151(self, n_heads, n_kv_heads, head_dim, lane_capacity)
+        else {
+            return fail(format!(
+                "not admitted on {} (heads {n_heads}, kv heads {n_kv_heads}, head_dim {head_dim}, \
+                 lane capacity {lane_capacity})",
+                self.arch
+            ));
+        };
+        let need =
+            attention_flash_q8_0_lanes_gemma_partials_len(n_heads, head_dim, lane_capacity, rows);
+        if partials.numel() < need {
+            return fail(format!(
+                "partials hold {} floats, {rows} lanes need {need}",
+                partials.numel()
+            ));
+        }
+        if lane_capacity > i32::MAX as usize || window > i32::MAX as usize {
+            return fail(format!(
+                "lane capacity {lane_capacity} / window {window} exceed i32"
+            ));
+        }
+        self.bind_thread()?;
+        const TILE: usize = 128;
+        let max_tiles = lane_capacity.div_ceil(TILE);
+        // A window spans at most ceil(window / TILE) + 1 tiles; the full
+        // layers loop over the tiles like the one-row grid cap.
+        let grid_y = if window > 0 {
+            window.div_ceil(TILE) + 1
+        } else {
+            max_tiles
+        }
+        .min(max_tiles)
+        .min(Q8_DECODE_GQA_GEMMA_GRID_Y_CAP);
+        let bytes =
+            crate::profile::attention_q8_0_kv_bytes(n_heads, n_kv_heads, head_dim, lane_capacity)
+                * rows;
+        let q_ptr = q.buf.as_ptr();
+        let k_ptr = k_cache.buf.as_ptr();
+        let v_ptr = v_cache.buf.as_ptr();
+        let p_ptr = partials.buf.as_ptr();
+        let o_ptr = out.buf.as_ptr();
+        let pos_ptr = positions.buf.as_ptr();
+        let nh = n_heads as i32;
+        let nkv = n_kv_heads as i32;
+        let hd = head_dim as i32;
+        let cap = lane_capacity as i32;
+        let sc = 1.0f32 / (head_dim as f32).sqrt();
+        let wn = window as i32;
+        let ts = TILE as i32;
+        let mt = max_tiles as i32;
+        let mask = active_mask;
+
+        self.ensure_kernel(
+            "attention_flash_q8_0_tile_gqa_gemma_lanes_gfx1151",
+            kernels::ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_LANES_GFX1151_SRC,
+            tile_fn,
+        )?;
+        let mut params: Vec<*mut c_void> = vec![
+            &q_ptr as *const _ as *mut c_void,
+            &k_ptr as *const _ as *mut c_void,
+            &v_ptr as *const _ as *mut c_void,
+            &p_ptr as *const _ as *mut c_void,
+            &pos_ptr as *const _ as *mut c_void,
+            &nkv as *const _ as *mut c_void,
+            &cap as *const _ as *mut c_void,
+            &sc as *const _ as *mut c_void,
+            &wn as *const _ as *mut c_void,
+            &mask as *const _ as *mut c_void,
+        ];
+        let timer = crate::profile::begin_timer(&self.hip, "attention", tile_fn, bytes);
+        let result = self.launch_maybe_blob(
+            tile_fn,
+            [n_kv_heads as u32, grid_y as u32, rows as u32],
+            [256, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(q_ptr);
+                b.push_ptr(k_ptr);
+                b.push_ptr(v_ptr);
+                b.push_ptr(p_ptr);
+                b.push_ptr(pos_ptr);
+                b.push_i32(nkv);
+                b.push_i32(cap);
+                b.push_f32(sc);
+                b.push_i32(wn);
+                b.push_u64(mask);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result?;
+
+        const REDUCE: &str = "attention_flash_q8_0_reduce_skip_lanes";
+        self.ensure_kernel(
+            "attention_flash_q8_0_reduce_skip",
+            kernels::ATTENTION_FLASH_Q8_0_REDUCE_SKIP_SRC,
+            REDUCE,
+        )?;
+        let mut params: Vec<*mut c_void> = vec![
+            &p_ptr as *const _ as *mut c_void,
+            &o_ptr as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &pos_ptr as *const _ as *mut c_void,
+            &ts as *const _ as *mut c_void,
+            &mt as *const _ as *mut c_void,
+            &wn as *const _ as *mut c_void,
+            &mask as *const _ as *mut c_void,
+        ];
+        let timer = crate::profile::begin_timer(&self.hip, "attention", REDUCE, 0);
+        let result = self.launch_maybe_blob(
+            REDUCE,
+            [n_heads as u32, rows as u32, 1],
+            [256, 1, 1],
+            (max_tiles * 4) as u32,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(p_ptr);
+                b.push_ptr(o_ptr);
+                b.push_i32(nh);
+                b.push_i32(hd);
+                b.push_ptr(pos_ptr);
+                b.push_i32(ts);
+                b.push_i32(mt);
+                b.push_i32(wn);
+                b.push_u64(mask);
                 b
             },
         );
@@ -6408,15 +6653,17 @@ impl Gpu {
         // float8_t output fragments stay in VGPRs. Leaving it dynamic spills
         // 544 B/thread to scratch (and reserves ~34 MiB of global scratch on
         // gfx1201), roughly halving this kernel's measured throughput.
-        let module = if gfx12 && split_q {
-            format!("attention_q8_0_flash_prefill_wmma_gfx12_hd{head_dim}_splitq")
-        } else if gfx12 {
-            format!("attention_q8_0_flash_prefill_wmma_gfx12_hd{head_dim}")
-        } else if split_q {
-            format!("attention_q8_0_flash_prefill_wmma_gfx11_hd{head_dim}_splitq")
+        let arch = if gfx12 { "gfx12" } else { "gfx11" };
+        let split = if split_q { "_splitq" } else { "" };
+        let layout = if vmm_paged {
+            "_vmm_paged"
+        } else if multi_slot {
+            "_paged"
         } else {
-            format!("attention_q8_0_flash_prefill_wmma_gfx11_hd{head_dim}")
+            ""
         };
+        let module =
+            format!("attention_q8_0_flash_prefill_wmma_{arch}_hd{head_dim}{split}{layout}");
         let kernel_src = if gfx12 {
             kernels::ATTENTION_Q8_0_FLASH_PREFILL_WMMA_GFX12_SRC
         } else {
@@ -6425,15 +6672,17 @@ impl Gpu {
         // The kernel source `#include`s kv_slot_desc.h, but the runtime hipcc
         // compile happens in a cache dir with no -I to kernels/src. Strip the
         // directive and prepend the header body instead (same pattern as
-        // attention_q8_0_flash_prefill_slots and ensure_fwht_kv_kernel). The
-        // module name varies by variant but the loaded function name does
-        // not, so gate on that — mirrors the scalar port's guard.
-        // Descriptor launches compile the paged module (see the scalar port).
+        // attention_q8_0_flash_prefill_slots and ensure_fwht_kv_kernel).
         assert!(
             !vmm_paged || multi_slot,
             "VMM-paged WMMA prefill requires slot descriptors"
         );
-        let func = if vmm_paged {
+        // The function cache keys on the symbol alone. Only the registry's
+        // HD256, unsplit modules can use the original symbols (HIPF-1156).
+        let specialized = head_dim != 256 || split_q;
+        let func = if specialized {
+            module.as_str()
+        } else if vmm_paged {
             "attention_q8_0_flash_prefill_wmma_vmm_paged"
         } else if multi_slot {
             "attention_q8_0_flash_prefill_wmma_paged"
@@ -6457,17 +6706,15 @@ impl Gpu {
                         "attention_q8_0_flash_prefill_wmma",
                         func,
                     )
+                } else if specialized {
+                    format!(
+                        "#define attention_q8_0_flash_prefill_wmma {func}\n{}",
+                        kernels::kv_slot_desc_source(kernel_src, false)
+                    )
                 } else {
                     kernels::kv_slot_desc_source(kernel_src, false)
                 }
             );
-            let module = if vmm_paged {
-                format!("{module}_vmm_paged")
-            } else if multi_slot {
-                format!("{module}_paged")
-            } else {
-                module
-            };
             self.ensure_kernel(&module, &src, func)?;
         }
         const M_TILE: usize = 16;
@@ -11978,10 +12225,12 @@ impl Gpu {
             ));
         }
         self.bind_thread()?;
-        let func = if head_dim == 256 {
-            "attention_q8_0_prefill_gqa_wmma_d256"
-        } else {
-            "attention_q8_0_prefill_gqa_wmma_d512"
+        // The short prompt prefill needs row-independent bits (HIPF-790).
+        let func = match (self.short_prefill_scope, head_dim) {
+            (false, 256) => "attention_q8_0_prefill_gqa_wmma_d256",
+            (false, _) => "attention_q8_0_prefill_gqa_wmma_d512",
+            (true, 256) => "attention_q8_0_prefill_gqa_wmma_exact_d256",
+            (true, _) => "attention_q8_0_prefill_gqa_wmma_exact_d512",
         };
         self.ensure_kernel(
             "attention_q8_0_prefill_gqa_wmma",
@@ -16890,12 +17139,12 @@ impl Gpu {
         }
     }
 
-    /// Faithful non-causal sliding-window DFlash attention (scalar, tiled
+    /// Faithful sliding-window DFlash attention (scalar, tiled
     /// online-softmax). Reuses the `attention_dflash_f32` algorithm and
     /// launch conventions, adding visibility masking per the shared
     /// contract.
     ///
-    /// Contract (mirrors upstream DFlash2 `is_causal=false`):
+    /// Contract (supports both `is_causal=false` and `is_causal=true`):
     /// - Q: [B * n_heads    * head_dim]  (block queries at positions base .. base+B-1)
     /// - K: [L * n_kv_heads * head_dim]  where L = ctx_span + B
     /// - V: [L * n_kv_heads * head_dim]
@@ -16907,6 +17156,8 @@ impl Gpu {
     ///   visible to query qi iff `abs((ctx_span + qi) - kj) < sliding_window`.
     ///   This retains bidirectional within-block attention and matches
     ///   DFlash2's non-causal window. Context positions are contiguous.
+    ///   `causal` (a draft with `is_causal: true`) also hides every key
+    ///   after the query: `0 <= (ctx_span + qi) - kj < sliding_window`.
     /// - GQA: n_heads must be divisible by n_kv_heads.
     /// - Numerical structure: dot-product unroll, cooperative
     ///   V-accumulation, and tiled online-softmax are preserved verbatim
@@ -16932,6 +17183,7 @@ impl Gpu {
         head_dim: usize,
         ctx_span: usize,
         sliding_window: usize,
+        causal: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
         // ── Validation: dimensions and window ─────────────────────────
@@ -17008,6 +17260,7 @@ impl Gpu {
         let ts = tile_size as i32;
         let cs = ctx_span as i32;
         let sw = sliding_window as i32;
+        let causal_i = i32::from(causal);
         let mut params: Vec<*mut c_void> = vec![
             &q_ptr as *const _ as *mut c_void,
             &k_ptr as *const _ as *mut c_void,
@@ -17022,6 +17275,7 @@ impl Gpu {
             &ts as *const _ as *mut c_void,
             &cs as *const _ as *mut c_void,
             &sw as *const _ as *mut c_void,
+            &causal_i as *const _ as *mut c_void,
         ];
         self.launch_maybe_blob(
             "attention_dflash_sliding_f32",
@@ -17044,6 +17298,7 @@ impl Gpu {
                 blob.push_i32(ts);
                 blob.push_i32(cs);
                 blob.push_i32(sw);
+                blob.push_i32(causal_i);
                 blob
             },
         )
@@ -17080,6 +17335,7 @@ impl Gpu {
             head_dim,
             ctx_span,
             sliding_window,
+            false,
         )
     }
 

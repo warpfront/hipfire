@@ -73,9 +73,24 @@ impl CopyLane {
     /// A lane for the copy triple `(n_match, n_min, n_max)` taking at most
     /// `max_rows - 1` candidates per window (`2..=`[`COPY_LANE_WINDOW_ROWS`]).
     pub fn new(triple: (usize, usize, usize), max_rows: usize) -> Result<Self, String> {
-        if !(2..=COPY_LANE_WINDOW_ROWS).contains(&max_rows) {
+        Self::with_row_limit(triple, max_rows, COPY_LANE_WINDOW_ROWS)
+    }
+
+    /// [`Self::new`] for a route whose verify window is wider than the exact
+    /// batched window (the DFlash2 chain verifies up to
+    /// [`crate::spec_lookup::LOOKUP_MAX_ROWS`] rows): `2..=LOOKUP_MAX_ROWS`.
+    pub fn new_wide(triple: (usize, usize, usize), max_rows: usize) -> Result<Self, String> {
+        Self::with_row_limit(triple, max_rows, crate::spec_lookup::LOOKUP_MAX_ROWS)
+    }
+
+    fn with_row_limit(
+        triple: (usize, usize, usize),
+        max_rows: usize,
+        row_limit: usize,
+    ) -> Result<Self, String> {
+        if !(2..=row_limit).contains(&max_rows) {
             return Err(format!(
-                "copy lane: {max_rows} window rows outside 2..={COPY_LANE_WINDOW_ROWS}"
+                "copy lane: {max_rows} window rows outside 2..={row_limit}"
             ));
         }
         let config = NgramModConfig {
@@ -313,6 +328,19 @@ mod tests {
         );
         l.begin_request(&prompt());
         assert_eq!(l.stats(), CopyLaneStats::default());
+    }
+
+    #[test]
+    fn the_wide_lane_serves_the_dflash2_chain_window() {
+        use crate::spec_lookup::LOOKUP_MAX_ROWS;
+        let mut l = CopyLane::new_wide((5, 1, 63), LOOKUP_MAX_ROWS).unwrap();
+        assert_eq!(l.max_candidates(), LOOKUP_MAX_ROWS - 1);
+        l.begin_request(&prompt());
+        assert_eq!(l.propose(&[], 63).unwrap().len(), LOOKUP_MAX_ROWS - 1);
+        assert!(CopyLane::new_wide((5, 1, 63), 1).is_err());
+        assert!(CopyLane::new_wide((5, 1, 63), LOOKUP_MAX_ROWS + 1).is_err());
+        // The exact-window lane keeps its own limit.
+        assert!(CopyLane::new((5, 1, 63), COPY_LANE_WINDOW_ROWS + 1).is_err());
     }
 
     #[test]

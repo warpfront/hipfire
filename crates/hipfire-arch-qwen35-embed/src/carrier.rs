@@ -163,7 +163,13 @@ pub(crate) fn load_qwen35_embed_from_source_with_vision_mode(
     let skiplist_ids = skiplist_token_ids(&BundleVocab(&tokenizer), &config.skiplist_words);
 
     let weights = load_weights(gpu, &src, &config, vision_mode)?;
-    let state = GdnEncodeState::new(gpu, &config)?;
+    let state = match GdnEncodeState::new(gpu, &config) {
+        Ok(state) => state,
+        Err(error) => {
+            weights.free_gpu(gpu);
+            return Err(error);
+        }
+    };
 
     eprintln!(
         "  qwen35-embed: {} layers ({} GDN / {} full-attn, bidirectional), dense {}→{}, \

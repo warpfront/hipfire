@@ -127,6 +127,7 @@ use crate::mesh_lane_protocol::{
 use crate::mtp_lanes::{
     fill_head_after_wave, fill_heads_after_wave, prefill_tile, wave_heads_batchable, WaveHeadFill,
 };
+use hipfire_runtime::mesh_family::DecodeOut;
 use hipfire_runtime::slot_batch::{
     BatchStepPlan, RequestAdvance, RequestEpoch, RequestRows, RequestStepKind, StepOutput,
 };
@@ -385,7 +386,7 @@ pub(crate) struct LaneView<'a> {
     position: usize,
     /// `state.max_seq_len`.
     max_seq_len: usize,
-    /// `Some` on an MTP lane.
+    /// `Some` on an MTP lane, or on an external-verify lane with an open window.
     spec: Option<SpecView<'a>>,
 }
 
@@ -395,8 +396,8 @@ pub(crate) fn view_of(lane: &Qwen4LaneState) -> LaneView<'_> {
         host: &lane.host,
         position: lane.state.position,
         max_seq_len: lane.state.max_seq_len,
-        spec: lane.spec.as_ref().map(|spec| SpecView {
-            window: spec.window.as_ref().map(|w| WindowView {
+        spec: (lane.spec.is_some() || lane.window.is_some()).then(|| SpecView {
+            window: lane.window.as_ref().map(|w| WindowView {
                 route: w.route,
                 position: w.position,
                 seed: w.seed,
@@ -753,7 +754,26 @@ impl Qwen4LaneExecutor<'_> {
             }
             return self.bundle.ep_lane_draft_step(gpu, requests);
         }
-        self.draft_step_local(gpu, requests, forced)
+        self.draft_step_local(gpu, requests, forced, &[])
+    }
+
+    /// [`Self::draft_step`] on an external-verify store
+    /// ([`Qwen4Bundle::stage_lanes_external`]): each `(epoch, drafts)` lane
+    /// verifies exactly `drafts`, proposed outside the store (a point-mass
+    /// copy window, greedy accept; empty: one AR row). Drafts past the
+    /// store's verify rows are refused, never clamped. Single card only.
+    pub fn draft_step_external(
+        &mut self,
+        gpu: &mut Gpu,
+        external: &[(RequestEpoch, Vec<u32>)],
+    ) -> Result<Vec<LaneDraft>, String> {
+        let rows = self.bundle.lanes.as_ref().map_or(0, |s| s.external_rows());
+        if self.bundle.ep.is_some() || rows == 0 {
+            return Err("draft_step_external: needs a single-card external-verify store".into());
+        }
+        let requests: Vec<(RequestEpoch, usize)> =
+            external.iter().map(|(e, d)| (*e, d.len())).collect();
+        self.draft_step_local(gpu, &requests, &[], external)
     }
 
     fn draft_step_local(
@@ -761,6 +781,7 @@ impl Qwen4LaneExecutor<'_> {
         gpu: &mut Gpu,
         requests: &[(RequestEpoch, usize)],
         forced: &[(RequestEpoch, Vec<u32>)],
+        external: &[(RequestEpoch, Vec<u32>)],
     ) -> Result<Vec<LaneDraft>, String> {
         let mut store = self
             .bundle
@@ -770,7 +791,8 @@ impl Qwen4LaneExecutor<'_> {
         let result = match store.phase.check_draft() {
             Ok(()) => {
                 store.step_started = Some(Instant::now());
-                let drafted = plan_and_draft(self.bundle, gpu, &mut store, requests, forced);
+                let drafted =
+                    plan_and_draft(self.bundle, gpu, &mut store, requests, forced, external);
                 if drafted.is_err() {
                     let epochs: Vec<RequestEpoch> = requests.iter().map(|(e, _)| *e).collect();
                     for epoch in &epochs {
@@ -1133,7 +1155,7 @@ fn provision_inner(
         .collect();
     if store.spec().is_none() && !decode.is_empty() && !store.proto_mut()?.has_flight() {
         let requests: Vec<(RequestEpoch, usize)> = decode.iter().map(|e| (*e, 0)).collect();
-        plan_and_draft(bundle, gpu, store, &requests, &[])?;
+        plan_and_draft(bundle, gpu, store, &requests, &[], &[])?;
     }
     check_sealed(plan, store.proto_mut()?)?;
     // `HIPFIRE_QWEN4_LANE_PAGE_TRACE`: free bytes before/after every lane map and what the budget planned.
@@ -1166,11 +1188,11 @@ fn provision_lane_maps(
     lane.state
         .ensure_mapped_capacity(gpu, end)
         .map_err(|e| format!("{PROVISION_MAP_REFUSED}{end} positions for {epoch:?}: {e}"))?;
+    let head_live = lane.window.as_ref().is_none_or(|w| w.head_live);
     if let Some(spec) = lane.spec.as_mut() {
         // A head-free (retired, no copy future) lane's head lags the
         // trunk and is never touched; a lagging head (copy future) is
         // mapped like a live one: its owed rows are appended at prepare.
-        let head_live = spec.window.as_ref().is_none_or(|w| w.head_live);
         if head_live {
             spec.head.ensure_mapped_capacity(gpu, end).map_err(|e| {
                 format!("{PROVISION_MAP_REFUSED}{end} head positions for {epoch:?}: {e}")
@@ -1401,9 +1423,7 @@ fn run_prefill_tiles(
     }
     let vocab = bundle.lane_vocab();
     let spec_config = store.spec();
-    let lane_eos = spec_config
-        .and_then(|config| config.end_of_turn)
-        .unwrap_or(bundle.config.eos_token_id);
+    let lane_eos = store.lane_eos(bundle.config.eos_token_id);
     // The step's bracket continues the lane prompt when some lane of this store still has
     // prompt rows after the tiles of this step: an EP tail-borrow epoch then stays open for the
     // next step (one restore per long prompt) instead of closing at the bracket's end.
@@ -1778,9 +1798,7 @@ fn commit_inner(
         }
     }
     let spec_config = store.spec();
-    let eos = spec_config
-        .and_then(|config| config.end_of_turn)
-        .unwrap_or(bundle.config.eos_token_id);
+    let eos = store.lane_eos(bundle.config.eos_token_id);
     let mut proto = store.take_proto()?;
     let result = commit_with_proto(
         bundle,
@@ -1942,6 +1960,8 @@ fn commit_with_proto(
                         prompt: &lane.host.prompt,
                         spec_k: spec_config.map(|config| config.k),
                         promoted: None,
+                        // Read only for a retired promotion.
+                        owes_rows: false,
                     })?;
                 }
                 (ids, 0, 0)
@@ -1953,9 +1973,7 @@ fn commit_with_proto(
                     .ok_or_else(|| format!("commit_step: {:?} has no published window", r.epoch))?;
                 // The window ends with its step (its tickets were consumed at
                 // the publish).
-                if let Some(spec) = lane.spec.as_mut() {
-                    spec.window = None;
-                }
+                lane.window = None;
                 // The host table mirrors the root's published state.
                 lane.host.generated.extend_from_slice(&out.emitted);
                 lane.host.pending_seed = Some(out.next_seed);
@@ -1978,6 +1996,215 @@ fn commit_with_proto(
         });
     }
     Ok(advances)
+}
+
+/// The most rows a cold prompt may have to join a joint prefill ([`prefill_joint`]). A joint
+/// wave of k prompts saves the fixed per-forward cost of k - 1 singletons, but every prompt
+/// waits for the whole wave: it lowers the mean time to first token only while that wave is
+/// shorter than the singletons' mean wait, `s * (k + 1) / 2`. gfx1151 (HIPF-675 `fn_prefill_g0`
+/// bench, joint wave over the mean serial wait): k=4 at 45 rows 0.8312 (run p8); k=2 at
+/// 128/256 rows 0.9567/0.9679 and k=4 at 256 rows 0.8805; at 384..1100 rows 0.9969..1.2522
+/// (run p10; Loki HIPF-957 S1: 3x1.1k).
+// selector-receipt: receipts/selectors/qwen4_joint_prompt_max_rows.json
+pub(crate) const JOINT_PROMPT_MAX_ROWS: usize = 256;
+
+/// The stage share of a joint lane prompt ([`prefill_joint`]): every row-local stage once over
+/// all rows but the GDN projections, which run per lane. The gfx1151 receipt (HIPF-675
+/// `fn_prefill_g0` p3/p4: concat waves of 1..1350-row prompts byte-equal to the product
+/// singleton) covers exactly this share.
+pub(crate) fn joint_prompt_policy() -> Result<crate::gpu_forward_lanes::LaneStagePolicy, String> {
+    use crate::gpu_forward_lanes::{LaneStagePolicy, StageName, StageShare};
+    LaneStagePolicy::production()
+        .with(StageName::GdnInProj, StageShare::PerLane)?
+        .with(StageName::GdnOutProj, StageShare::PerLane)
+}
+
+/// Prefill every `(epoch, prompt)` (admitted, cold, `Prefilling`) whole on its own lane, the
+/// prompts together in one [`Qwen4Bundle::prefill_wave_wide`] under the ordinary-prefill intent
+/// (`Qwen4GpuForward::lane_exact`), so each lane's state and final logits row are the
+/// singleton chunk program's for that prompt. On an MTP store the wave captures every row's wide
+/// hidden into the resident spec hidden buffer and each lane's head fill follows from its own
+/// rows of it ([`fill_head_after_wave`], the singleton `mtp_prefill` chunk's head append), so its
+/// head, draft state and pending hidden are the singleton's too. Each lane then decodes: its
+/// prompt-final pick is its pending seed and the root learns it, as a prompt-completing tile
+/// commits. Returns, in order, each AR lane's final logits row ([`DecodeOut::Logits`]) or each
+/// MTP lane's pick ([`DecodeOut::Top1`], the seed of its first window). The total rows must fit
+/// the forward's chunk rows (and, on an MTP store, the spec hidden buffer).
+pub(crate) fn prefill_joint(
+    bundle: &mut Qwen4Bundle,
+    gpu: &mut Gpu,
+    prompts: &[(RequestEpoch, &[u32])],
+) -> Result<Vec<DecodeOut>, String> {
+    let vocab = bundle.lane_vocab();
+    let policy = joint_prompt_policy()?;
+    let count = prompts.len();
+    let epochs: Vec<RequestEpoch> = prompts.iter().map(|&(epoch, _)| epoch).collect();
+    let total_rows: usize = prompts.iter().map(|(_, prompt)| prompt.len()).sum();
+    let wide_width = bundle.config.hc_count * bundle.config.hidden_size;
+    let mut store = bundle
+        .lanes
+        .take()
+        .ok_or_else(|| "Qwen4 lanes are not staged".to_string())?;
+    let ran = (|| {
+        store.phase.check_idle()?;
+        let eos = store.lane_eos(bundle.config.eos_token_id);
+        let spec_k = store.spec().map(|config| config.k);
+        let StepParts {
+            mut lanes,
+            logits,
+            top1,
+            rows_cap,
+            spec,
+            ..
+        } = store.step_parts(&epochs)?;
+        let mut append = spec.map(|spec| &mut spec.append_scratch);
+        // The wave's wide-hidden capture, the MTP lanes' head fill input.
+        let wide = match spec_k {
+            Some(_) if bundle.spec_hidden_rows() < total_rows => {
+                return Err(format!(
+                    "joint prefill: {total_rows} rows exceed the spec hidden buffer's {}",
+                    bundle.spec_hidden_rows()
+                ))
+            }
+            Some(_) => Some(
+                bundle
+                    .spec_hidden
+                    .as_ref()
+                    .map(|hidden| hidden.sub_offset(0, total_rows * wide_width))
+                    .ok_or("joint prefill: an MTP store without a spec hidden buffer")?,
+            ),
+            None => None,
+        };
+        if lanes
+            .iter()
+            .any(|lane| lane.spec.is_some() != spec_k.is_some())
+        {
+            return Err("joint prefill: a lane's MTP state disagrees with its store".into());
+        }
+        for (lane, &(epoch, prompt)) in lanes.iter().zip(prompts) {
+            if lane.host.status != LaneStatus::Prefilling
+                || lane.host.prefilled != 0
+                || lane.host.prompt != prompt
+            {
+                return Err(format!(
+                    "joint prefill: lane {epoch:?} is not a cold prompt"
+                ));
+            }
+        }
+        let (row0, top1_off, top1_len) = wave_head_slots(rows_cap, 0, count);
+        let logits_view = logits.sub_offset(row0 * vocab, count * vocab);
+        let top1_view = top1.sub_offset(top1_off, top1_len);
+        {
+            let mut wave: Vec<WaveLane<'_>> = lanes
+                .iter_mut()
+                .zip(prompts)
+                .map(|(lane, &(_, tokens))| WaveLane {
+                    state: &mut lane.state,
+                    tokens,
+                })
+                .collect();
+            let forward = bundle
+                .execution
+                .as_mut()
+                .ok_or_else(|| "Qwen4 forward resources are not attached".to_string())?;
+            let prior = std::mem::replace(&mut forward.lane_exact, true);
+            let waved = bundle.prefill_wave_wide(
+                gpu,
+                &mut wave,
+                WaveHead::Final,
+                &logits_view,
+                Some(&top1_view),
+                &policy,
+                wide.as_ref(),
+            );
+            if let Some(forward) = bundle.execution.as_mut() {
+                forward.lane_exact = prior;
+            }
+            waved.map_err(|e| e.to_string())?;
+        }
+        // Each MTP lane's head fill from its own rows of the capture, before its prompt commits
+        // (the fill reads the lane's `prefilled` as its start).
+        if spec_k.is_some() {
+            let mut hidden_row0 = 0;
+            for (lane, &(_, tokens)) in lanes.iter_mut().zip(prompts) {
+                let scratch = append.as_deref_mut().and_then(Option::as_mut);
+                fill_head_after_wave(bundle, gpu, lane, tokens, hidden_row0, scratch)?;
+                hidden_row0 += tokens.len();
+            }
+        }
+        let mut picks = vec![0u8; top1_len];
+        gpu.dtoh_stream_ordered(&mut picks, &top1_view.buf)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(count);
+        for lane in 0..count {
+            out.push(match spec_k {
+                Some(_) => DecodeOut::Top1(pick_at(&picks, lane)),
+                None => DecodeOut::Logits(download_row(gpu, &logits_view, lane, vocab)?),
+            });
+        }
+        gpu.take_device_wait_error().map_err(|e| e.to_string())?;
+        let mut admitted = Vec::with_capacity(count);
+        for (i, (lane, &(epoch, prompt))) in lanes.iter_mut().zip(prompts).enumerate() {
+            if lane.state.position != prompt.len() {
+                return Err(format!(
+                    "joint prefill: lane {epoch:?} sits at {}, not after its {} prompt rows",
+                    lane.state.position,
+                    prompt.len()
+                ));
+            }
+            let tile = RequestRows {
+                epoch,
+                rows: hipfire_runtime::slot_batch::RowRange {
+                    begin: 0,
+                    len: prompt.len(),
+                },
+                kind: RequestStepKind::Prefill,
+            };
+            let pick = pick_at(&picks, i);
+            commit_host(&mut lane.host, &tile, pick);
+            admitted.push((
+                epoch,
+                pick,
+                (!lane.host.ignore_eos).then_some(eos),
+                lane.host.sampling.map_or(0, |s| u64::from(s.seed)),
+            ));
+        }
+        drop(lanes);
+        let proto = store.proto_mut()?;
+        for (&(epoch, prompt), (_, seed, eos, rng_seed)) in prompts.iter().zip(admitted) {
+            proto.admit_decoding(DecodeAdmission {
+                epoch,
+                position: prompt.len(),
+                seed,
+                eos,
+                rng_seed,
+                prompt,
+                spec_k,
+                promoted: None,
+                owes_rows: false,
+            })?;
+        }
+        Ok(out)
+    })();
+    bundle.lanes = Some(store);
+    ran
+}
+
+/// Logits row `row` of `logits` (F32, `vocab` per row) on the host.
+fn download_row(
+    gpu: &Gpu,
+    logits: &GpuTensor,
+    row: usize,
+    vocab: usize,
+) -> Result<Vec<f32>, String> {
+    let view = logits.sub_offset(row * vocab, vocab);
+    let mut bytes = vec![0u8; vocab * 4];
+    gpu.dtoh_stream_ordered(&mut bytes, &view.buf)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
 }
 
 #[cfg(test)]
@@ -2031,6 +2258,7 @@ mod tests {
             status,
             stamp: tag,
             sampling: None,
+            request_class: hipfire_runtime::batch_exact::RequestClass::Greedy,
             rng: 0,
             ignore_eos: false,
         }
@@ -2543,7 +2771,7 @@ mod commit_window_tests {
             .find("RequestStepKind::Ar | RequestStepKind::Verify { .. } =>")
             .expect("decode arm");
         let arm = &body[ar..];
-        let clear = arm.find("spec.window = None;").expect("window cleared");
+        let clear = arm.find("lane.window = None;").expect("window cleared");
         let mirror = arm
             .find("lane.host.pending_seed = Some(out.next_seed)")
             .expect("mirror");
@@ -2573,6 +2801,18 @@ mod wave_tests {
                 PrefillPart::Serial(_) => None,
             })
             .collect()
+    }
+
+    /// HIPF-675: a joint lane prompt runs exactly the stage share its gfx1151 receipt covers
+    /// (`fn_prefill_g0 --policy` below); a change to the production share must not move it.
+    #[test]
+    fn the_joint_prompt_share_is_the_receipt_share() {
+        let receipt = crate::gpu_forward_lanes::LaneStagePolicy::parse(
+            "per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,\
+             qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once",
+        )
+        .unwrap();
+        assert_eq!(joint_prompt_policy().unwrap(), receipt);
     }
 
     #[test]

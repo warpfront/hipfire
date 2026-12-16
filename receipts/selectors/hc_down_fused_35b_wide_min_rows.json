@@ -1,0 +1,16 @@
+{
+  "schema": "pm.selector_receipt.v1",
+  "constant": "HC_DOWN_FUSED_35B_WIDE_MIN_ROWS",
+  "value": 2049,
+  "row_key": "rows",
+  "covers": true,
+  "arch": "gfx1201",
+  "card": "R9700 (exclusive diagnostic run, per-call microbench of the production kernel source at the 35B shape)",
+  "summary": "Qwen4-35B-A3B HC down + activation, us per call (min over 9 x 40 back-to-back launches, two fresh-process passes), four M groups (shipped) vs whole-M 512-thread workgroup: 512 rows 75.5 vs 135.5, 1024 86 vs 138, 1536 123-126 vs 137, 2048 114-115 vs 137-139 (four groups win up to here), 2049 178-181 vs 133-134, 2304 202-204 vs 140-141, 2560 240 vs 142, 3072 291 vs 150-153, 3584 348-350 vs 168, 4096 344-346 vs 182-185, 4097 415 vs 258-261, 4608 436-438 vs 273-276. Output bytes hash-identical in both geometries at every row count. The four-group grid is 128 workgroups at 2048 rows; the first row past it costs +65 us per call, so the wide entry is taken from 2049 rows.",
+  "records": [
+    {
+      "path": "receipts/selectors/evidence/hc_down_fused_35b_wide_rows_sweep_gfx1201.txt",
+      "sha256": "c7327b5a1b1fa64b0a511edd24514662f41c3e8529afffdf534fcdc524051729"
+    }
+  ]
+}

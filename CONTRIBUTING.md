@@ -80,6 +80,18 @@ first load. See
 `core.hooksPath=.githooks` and makes the local pre-commit hook
 executable.
 
+The hook skips its GPU gates (speed, serve-loop, qwen2 reset, agentic, pp) where
+the halo GPU lock exists (`${HALO_GPU_LOCK:-~/.halo-gpu.lock}`). A box with that
+lock sends all GPU commands through `halo-gpu-run`. Set `HIPFIRE_PRECOMMIT_GPU=1`
+to run the gates. Any other value, an empty one too, skips them on any box.
+
+On halo, nothing at commit checks the speed floor. The speed gate skips there,
+because no `qwen3.5-*.mq4` model is installed. The A/B run of the PR review gives
+the perf cover. To run the qwen2 reset gate for a change to the reset handler
+(`crates/hipfire-daemon/src/main.rs`) or to `speculative.rs`, build the daemon outside the queue:
+`cargo build --release -p hipfire-daemon`. Then run
+`halo-gpu-run --issue HIPF-N --class short -- ./scripts/qwen2-reset-gate.sh`.
+
 Generated files are never hand-edited: `cargo xtask regen` rebuilds them
 from the tree. The mechanical half of each crate map is not committed at
 all: it is written to the git-ignored `crates/<name>/map.generated.md` (a
@@ -229,7 +241,7 @@ evidence. No local planning tool is merge evidence.
 ```bash
 python3 scripts/redline_daemon_harness.py --model /path/to/model --pm4
 python3 scripts/serve_harness.py --model /path/to/model --mode battery --sampling greedy
-./scripts/speed-gate.sh --fast          # 4B prefill+decode regression vs tests/speed-baselines/<arch>.txt
+./scripts/speed-gate.sh --fast          # 4B prefill+decode regression vs tests/speed-baselines/<arch>.txt (skips on halo: no model)
 ```
 
 **Don't bypass with `--no-verify`.** A regression the gate catches is

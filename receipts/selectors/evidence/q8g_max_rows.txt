@@ -1,0 +1,12 @@
+# Q8G256 decode-row admission (rows <= 8): evidence
+# micro-bench bench_q8_decode35 (crates/rdna-compute/examples), device times, Q8G256 vs the BF16 sources it replaces
+
+## HC down (us)
+rows 1:    Q8G256 5.7        BF16 17.9
+rows 2..6: Q8G256 6.6-8.7    BF16 otile 9.1-9.5
+rows 8:    Q8G256 10.4       BF16 10.2
+
+## HC up (us)
+rows 1..3: Q8G256 5.1-5.8    BF16 8.4
+rows 4..6: Q8G256 7.4-9.2
+rows 8:    Q8G256 11.0       BF16 13.7

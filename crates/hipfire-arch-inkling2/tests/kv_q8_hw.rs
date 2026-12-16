@@ -80,6 +80,8 @@ fn tokens(n: usize, seed: u64) -> Vec<u32> {
 }
 
 fn load(gpu: &mut Gpu, max_seq: usize, codec: Inkling2KvCodec) -> Inkling2Bundle {
+    // The owned decode default's registry (the ledger's provenance) records from before the first model allocation.
+    hipfire_arch_inkling2::decode_serve::owned_registry_prelude(gpu).expect("owned prelude");
     let (hfq, cfg) = open();
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
     let (gw, gs) = upload(&weights, &cfg, gpu, max_seq, codec).expect("upload");
@@ -349,6 +351,35 @@ fn served_arm(
         rows.push(l);
     }
     let route = serve_stats(&b).and_then(|s| s.last_route);
+    // STATUS gate 6 with the owned opt-in on: every served step after R's warm token was one G4-admitted submit.
+    if graph {
+        if let Some(s) = hipfire_arch_inkling2::decode_serve::owned_stats(&b) {
+            let c = s.counters;
+            eprintln!(
+                "kv_q8 owned ledger: {c:?} decline {:?} failure {:?}",
+                s.first_decline, s.first_failure
+            );
+            assert!(
+                c.owned_steps == c.g4_admitted_steps
+                    && c.g4_admitted_steps == c.submits
+                    && c.submits == c.retired
+                    && c.retired == c.commits
+                    && c.fallback_tokens == 0
+                    && s.first_decline.is_none()
+                    && s.first_failure.is_none(),
+                "owned ledger not clean: {c:?} {:?} {:?}",
+                s.first_decline,
+                s.first_failure
+            );
+            if matches!(route, Some(ServeRoute::Owned)) {
+                assert_eq!(
+                    c.owned_steps as usize,
+                    dec.len() - 1,
+                    "every step after R's warm token ran owned"
+                );
+            }
+        }
+    }
     let planes = q8_planes(&b, gpu);
     teardown(b, gpu);
     (rows, planes, route)
@@ -377,13 +408,30 @@ fn q8_served_decode_graph_equals_eager() {
     let route = route.expect("a served step ran");
     eprintln!("kv_q8 served route after {} steps: {route:?}", dec.len());
     if gfx1151_unpinned_eager(&gpu).is_none() {
+        let retained = match route {
+            ServeRoute::Graph(StepRoute::Replay) | ServeRoute::Pm4(Pm4Route::Replay) => true,
+            ServeRoute::Owned => true,
+            _ => false,
+        };
         assert!(
-            matches!(
-                route,
-                ServeRoute::Graph(StepRoute::Replay) | ServeRoute::Pm4(Pm4Route::Replay)
-            ),
+            retained,
             "the last of {} steps must be a replay of the retained route, got {route:?}",
             dec.len()
+        );
+    }
+    // Halo with the default policy (unpinned, not killed): the served arm must have been the owned program,
+    // not a silent eager fall-through (a declined route is caught by the ledger above; this catches "never
+    // selected").
+    #[cfg(feature = "lab")]
+    if gpu.arch_caps.is_gfx1151()
+        && hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps)
+            == hipfire_arch_inkling2::OwnedDecodePolicy::StrictGfx1151
+        && gfx1151_unpinned_eager(&gpu).is_some()
+    {
+        assert_eq!(
+            route,
+            ServeRoute::Owned,
+            "the Halo default is on: the last served step must be an owned step"
         );
     }
     for (i, (a, b)) in eager_rows.iter().zip(&rows).enumerate() {

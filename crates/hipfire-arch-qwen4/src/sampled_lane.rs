@@ -905,6 +905,10 @@ mod tests {
             native_depth: 3,
             catch_up: None,
             sampling,
+            request_class: match sampling {
+                SamplingMode::Greedy => hipfire_runtime::batch_exact::RequestClass::Greedy,
+                _ => hipfire_runtime::batch_exact::RequestClass::UnseededSampled,
+            },
             eos,
             remaining: 1_000_000,
             budget: 3,
@@ -2048,6 +2052,10 @@ mod tests {
                     context_left: 1_000_000,
                     forced: None,
                     sampling: mode,
+                    request_class: match mode {
+                        SamplingMode::Greedy => hipfire_runtime::batch_exact::RequestClass::Greedy,
+                        _ => hipfire_runtime::batch_exact::RequestClass::UnseededSampled,
+                    },
                 })
                 .collect();
             let mut refs: Vec<&mut dyn LaneMeshExecutor> = self
@@ -2256,6 +2264,7 @@ mod tests {
                 context_left: 1_000_000,
                 forced: None,
                 sampling: SamplingMode::Greedy,
+                request_class: hipfire_runtime::batch_exact::RequestClass::Greedy,
             }];
             let mut refs: Vec<&mut dyn LaneMeshExecutor> = m
                 .ranks

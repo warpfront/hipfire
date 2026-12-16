@@ -338,31 +338,59 @@ pub fn build_speculator(
     None
 }
 
+/// What drafts the learned windows of the Inkling explicit route
+/// ([`build_inkling2_speculator`]).
+pub enum Inkling2Draft<'a> {
+    /// No learned draft: the copy-only route. `copy_triple` must arm the copy
+    /// lane; a window without a copy proposal is one plain target row.
+    CopyOnly,
+    /// The paired DSpark head's weights
+    /// ([`crate::carriers::inkling2_open_dspark`] validated them against the
+    /// trunk file): its packed body drafts every window the copy lane does not
+    /// take; those windows verify through the lazy one-row walk.
+    Dspark(&'a hipfire_arch_inkling2::InklingDsparkWeights),
+    /// Inco's DFlash 2 draft, bound to the trunk by its identity manifest
+    /// ([`crate::carriers::inkling2_open_dflash2`] checked both against the
+    /// trunk file before any allocation; the bind checks again). Every
+    /// non-copy window drafts a block and verifies it through the target's
+    /// exact batched window.
+    Dflash2 {
+        manifest: &'a hipfire_arch_inkling2::dflash2_body::InklingDflash2Manifest,
+        draft: &'a hipfire_runtime::hfq::HfqFile,
+        trunk: &'a hipfire_arch_inkling2::InklingDsparkTargetIdentity,
+    },
+}
+
 /// The arch-24 (Inkling-2-Mini) arm of the registry: the explicit speculation
 /// route over the loaded trunk, driven by the shared committed-context driver
 /// ([`hipfire_runtime::dspark_core::build_dspark_committed_speculator`]).
-/// `sidecar` is the paired DSpark head's weights
-/// ([`crate::carriers::inkling2_open_dspark`] validated them against the trunk
-/// file): its packed body drafts every window the copy lane does not take.
-/// `None` is the copy-only route: no drafting body, a window without a copy
-/// proposal is one plain target row. `copy` is the n-gram copy lane
+/// `draft` names what drafts every window the copy lane does not take
+/// ([`Inkling2Draft`]). `copy` is the n-gram copy lane
 /// (`hipfire_config::ngram_mod_triple_for_arch` triple, the exact batched
-/// verify window attached to the trunk); a copy-only route needs it.
+/// verify window attached to the trunk); a copy-only route needs it, and the
+/// DFlash 2 route attaches the same window for its learned blocks whether or
+/// not the copy lane is armed.
 /// It cannot sit inside [`build_speculator`]: the body binds the loaded trunk's
 /// device weights, so it needs the bundle and the device, which the generic
-/// cascade (arch id and policy only) never holds. The carrier calls this only
-/// for an explicit `--spec mtp` / `--spec dspark`.
+/// cascade (arch id and policy only) never holds. The carrier calls this for
+/// an explicit `--spec mtp` / `--spec dspark` / `--spec dflash`, and for the
+/// DFlash 2 route `speculation.dflash = auto` arms on a measured GPU.
+/// `retire` is the route's measured spec → AR line for this card × KV codec
+/// (`None` states none).
 ///
 /// The body borrows the trunk's unembed, embed norm and host embedding, so it
 /// must be freed before the bundle: `unload_model` frees `m.speculator` ahead of
 /// `m.state`, and a failed load frees the bundle after this refusal, never the
 /// other way round.
+#[allow(clippy::too_many_arguments)]
 pub fn build_inkling2_speculator(
     gpu: &mut rdna_compute::Gpu,
-    sidecar: Option<&hipfire_arch_inkling2::InklingDsparkWeights>,
+    draft: Inkling2Draft<'_>,
     bundle: &mut hipfire_arch_inkling2::Inkling2Bundle,
     ctx_capacity: usize,
     copy_triple: Option<(usize, usize, usize)>,
+    window_tape: bool,
+    retire: Option<hipfire_runtime::spec_retire::BreakEven>,
 ) -> Result<Box<dyn Speculator>, String> {
     if !hipfire_arch_inkling2::prefill_supported(bundle, gpu) {
         return Err(
@@ -370,7 +398,7 @@ pub fn build_inkling2_speculator(
                 .into(),
         );
     }
-    if sidecar.is_none() && copy_triple.is_none() {
+    if matches!(draft, Inkling2Draft::CopyOnly) && copy_triple.is_none() {
         return Err(
             "inkling2: the copy-only route needs the n-gram copy lane armed (speculation.mtp_ngram_copy)"
                 .into(),
@@ -386,15 +414,15 @@ pub fn build_inkling2_speculator(
         Some(triple) => {
             // The exact batched window the copy windows verify through: its
             // journal arena lives in the GPU state, freed with it.
-            hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu)?;
+            hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu, window_tape)?;
             Some(hipfire_runtime::copy_lane::CopyLane::new(
                 triple,
                 hipfire_runtime::copy_lane::COPY_LANE_WINDOW_ROWS,
             )?)
         }
     };
-    let body: Box<dyn hipfire_runtime::dspark_core::DsparkCommittedBody> = match sidecar {
-        Some(sidecar) => {
+    let body: Box<dyn hipfire_runtime::dspark_core::DsparkCommittedBody> = match draft {
+        Inkling2Draft::Dspark(sidecar) => {
             let weights = bundle
                 .gpu_weights
                 .as_ref()
@@ -414,9 +442,39 @@ pub fn build_inkling2_speculator(
             }?;
             Box::new(body)
         }
-        None => Box::new(hipfire_arch_inkling2::copy_body::CopyOnlyBody::new(
+        Inkling2Draft::Dflash2 {
+            manifest,
+            draft,
+            trunk,
+        } => {
+            // The learned blocks verify through the exact batched window; the
+            // copy lane's arrangement above did not attach it when it is off.
+            hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu, window_tape)?;
+            let weights = bundle
+                .gpu_weights
+                .as_ref()
+                .ok_or("inkling2: speculation needs the GPU weights")?;
+            // SAFETY: as for the DSpark body above.
+            let body = unsafe {
+                hipfire_arch_inkling2::dflash2_body::load_dflash2_body(
+                    gpu,
+                    manifest,
+                    draft,
+                    trunk,
+                    weights,
+                    position_capacity,
+                )
+            }?;
+            Box::new(body)
+        }
+        Inkling2Draft::CopyOnly => Box::new(hipfire_arch_inkling2::copy_body::CopyOnlyBody::new(
             position_capacity,
         )),
     };
-    hipfire_runtime::dspark_core::build_dspark_committed_speculator(body, ctx_capacity, copy)
+    hipfire_runtime::dspark_core::build_dspark_committed_speculator(
+        body,
+        ctx_capacity,
+        copy,
+        retire,
+    )
 }

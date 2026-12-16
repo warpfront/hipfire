@@ -175,6 +175,12 @@ pub trait Carrier: Send + Sync {
         None
     }
 
+    /// Load-start hook, run after the request is admitted and before the load's weight-slab scope opens
+    /// and before the carrier allocates anything on the device. The default does nothing.
+    fn prepare_load(&self, _gpu: &rdna_compute::Gpu) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Read-only, per-carrier request-option refusal before GPU allocation.
     /// The default leaves other architectures' option behavior unchanged.
     fn admit_options(
@@ -197,6 +203,14 @@ pub trait Carrier: Send + Sync {
         _options: admission::SourceAdmissionOptions,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Whether this carrier admits a DFlash draft itself (in
+    /// [`Carrier::admit_source`]), so the admission front door skips the
+    /// Qwen-family verifier's DFlash lm-head and weight-format admissions.
+    /// Default: `false` (they apply).
+    fn owns_dflash_draft_admission(&self) -> bool {
+        false
     }
 
     /// Read-only, per-carrier request-option refusal for a `topology.pp` > 1
@@ -1308,6 +1322,11 @@ pub struct LoadedModel {
     /// The engine loop's execution state for this load (G12): split plans and
     /// epoch identity on the load's mesh. Created by the first engine request.
     pub engine: Option<hipfire_runtime::mesh_family::MeshRunner>,
+    /// Set once at load: the load's default route was declined by the engine
+    /// loop (for example by an explicit retained replay backend on Qwen4 or an
+    /// unsupported speculative profile), so staged lanes keep the legacy batch
+    /// driver.
+    pub engine_lanes_declined: bool,
     pub pp_dn_la_to_device: Option<Vec<u8>>,
     pub ep: Option<EpState>,
     // Shared arch state — every arch lives here as `Box<dyn ArchModel>`.
@@ -1425,6 +1444,7 @@ impl LoadedModel {
             ep: None,
             pp_gpus: None,
             engine: None,
+            engine_lanes_declined: false,
             pp_dn_la_to_device: None,
             state: None,
             deepseek4_eos_tok: 0,
@@ -1518,13 +1538,13 @@ impl LoadedModel {
         })
     }
 
-    /// Whole-request PLE serving guard of a Qwen4 model: while it is held
-    /// the PLE row store counts as busy, so background PLE prewarm readers
-    /// stay paused. `None` for any other architecture, or a Qwen4 profile
-    /// without PLE. Hold it for the full lifespan of a request (admission to
-    /// terminal event) and drop it on every exit.
+    /// Whole-request serving guard over the model's external weight rows
+    /// (the Qwen4 PLE row store): while it is held the store counts as busy,
+    /// so background PLE prewarm readers stay paused. `None` for a model
+    /// without external rows. Hold it for the full lifespan of a request
+    /// (admission to terminal event) and drop it on every exit.
     pub fn ple_serving_guard(&self) -> Option<hipfire_runtime::external_rows::ServingGuard> {
-        self.qwen4().and_then(|bundle| bundle.ple_serving_guard())
+        self.state.as_deref()?.serving_guard()
     }
 
     /// The Qwen4 PP root bundle and its generic `Gpus` as disjoint borrows
@@ -4081,16 +4101,16 @@ fn resolve_qwen4_route_plan(
     let route = hipfire_runtime::route_sku::resolve(hfq, None)
         .map_err(|error| format!("route identity: {error}"))?
         .map(|route| route.sku);
-    // Qwen4 is not a Qwen3.5-dense trunk: no dense-weights admission applies.
-    if hipfire_runtime::config::retained_redline_default(
+    let receipt = hipfire_arch_qwen4::admit_hfqm_artifact_on(hfq, Some(&gpu.arch))
+        .map_err(|error| error.to_string())?;
+    // The registry still requires a matching walk for this GPU and mode.
+    if hipfire_runtime::config::qwen4_mq4r_excludes_mtp(
         &gpu.arch,
-        "qwen4",
         route,
-        None,
         req.pp,
         1,
         ep,
-        hipfire_runtime::config::AttachedDraft::NativeMtp,
+        receipt.config.profile.is_flash_next(),
     ) {
         return Err("retained Redline route".into());
     }
@@ -4106,10 +4126,11 @@ fn resolve_qwen4_route_plan(
     {
         return Err(format!("MTP K={k} (walked K={default_k})"));
     }
-    let native_mtp =
-        crate::admission::qwen4_native_mtp(req.spec, &gpu.arch, req.path, req.pp, 1, ep)?;
-    let receipt = hipfire_arch_qwen4::admit_hfqm_artifact_on(hfq, Some(&gpu.arch))
-        .map_err(|error| error.to_string())?;
+    let native_mtp = crate::admission::qwen4_native_mtp_for_floor(
+        req.spec.mtp,
+        false,
+        hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR,
+    )?;
     if hipfire_arch_qwen4::resolve_trunk_overlay(
         hfq,
         Path::new(req.path),
@@ -4615,6 +4636,14 @@ pub fn load_admitted_with_gemma4_drafter(
         batch_request,
         ep_ar_wire,
     };
+    // Carrier load-start hook (Inkling-2: the owned decode default's allocation registry; it leaves weight-slab
+    // packing on for the scope opened just below).
+    if let Err(error) = carrier.prepare_load(ctx.gpu) {
+        return Err(match ctx.gpu.abort_route_kernel_load() {
+            Ok(()) => error,
+            Err(e) => format!("{error}; kernel compile cleanup also failed: {e}"),
+        });
+    }
     // Weight uploads of this load are packed into slabs per
     // `HIPFIRE_WEIGHT_SLAB`, else the carrier's default (a no-op when off); the
     // scope closes — sealing every slab — whether or not the carrier succeeds.

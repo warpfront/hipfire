@@ -281,6 +281,7 @@ fn load_inner(
                 expert_parallel: false,
                 pipeline_band: false,
                 routed_experts,
+                sealed_route: s1::load_has_sealed_route(&receipt.manifest.weights, &receipt.config),
                 expert_keep: receipt.config.expert_keep.is_some(),
                 hotset_sidecar: tier_hotset_path.is_some(),
                 whole_first: false,

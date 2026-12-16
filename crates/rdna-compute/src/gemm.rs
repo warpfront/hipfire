@@ -602,13 +602,114 @@ pub(crate) fn hc_mix_fill80_gfx1100_selected(arch: &str, m: usize, k: usize) -> 
 /// three-launch chain wins.
 pub const HC_DOWN_FUSED_MIN_ROWS: usize = 1536;
 
+/// Smallest PHYSICAL row count the gfx1201 fused HC-down + activation kernel takes at the
+/// Qwen4-35B-A3B shape (256 x 8192). The Flash-Next floor above is read off `route_rows`, which
+/// under the canonical prefill recipe is the bulk chunk whatever the prompt length, so a 32-token
+/// prompt took the fused launch: one 64-token tile walking K serially (about 200 us per HC read)
+/// against the split-K chain's ~50 us. The 35B reads its own row count and its own floor.
+// selector-receipt: receipts/selectors/hc_down_fused_35b_min_rows.json
+pub const HC_DOWN_FUSED_35B_MIN_ROWS: usize = 512;
+
+/// Smallest PHYSICAL row count at which the Qwen4-35B-A3B fused HC-down launch takes its whole-M
+/// 512-thread entry (`qwen4_hc_down_fused_m256_b128_k32`, 128 tokens per workgroup) instead of the
+/// four M-group 64-thread entry. Same bytes (the accumulator chain per output is the same), the
+/// four-group grid is 128 workgroups at 2048 rows and one more 64-token tile (2049 rows) costs it
+/// ~65 us per call, while the wide entry is flat there: 2048 rows 116 vs 139 us (four-group wins),
+/// 2049 rows 182 vs 136 us, 4096 rows 354 vs 186 us (receipt evidence).
+// selector-receipt: receipts/selectors/hc_down_fused_35b_wide_min_rows.json
+pub const HC_DOWN_FUSED_35B_WIDE_MIN_ROWS: usize = 2049;
+
 /// Smallest route-row count the gfx1151 fused HC-down + activation kernel takes. Measured on
 /// Halo (fused vs the chain's GEMM + activation, us per call, 3 runs agree to 1 %): 512 rows
 /// 209 vs 178, 1024 rows 272 vs 309, 1536 rows 508 vs 557, 2048 rows 527 vs 862; the chain
 /// (64 x 64 tile below 2048 rows, 160 x 64 from there) stays below 1024.
 pub const HC_DOWN_FUSED_GFX1151_MIN_ROWS: usize = 1024;
 
-/// gfx1201 / gfx1151 HC-down (320 x 10240) + activation fused into one launch.
+/// Whether `(m, k)` is an HC-down shape the fused kernels are built for: the Flash-Next
+/// 320 x 10240 (low rank 320, 4 x hidden 2560) or the Qwen4-35B-A3B 256 x 8192 (low rank 256,
+/// 4 x hidden 2048). Each shape has its own entry of the same kernel text
+/// ([`Gpu::gemm_bf16_xf16_hc_down_fused`]).
+pub(crate) fn hc_down_fused_shape(m: usize, k: usize) -> bool {
+    matches!((m, k), (320, 10240) | (256, 8192))
+}
+
+/// Launch geometry of one HC-down fused entry: tokens per workgroup, threads per workgroup and
+/// workgroups along M (`grid.y`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HcDownFusedGeometry {
+    pub(crate) tile_rows: usize,
+    pub(crate) threads: u32,
+    pub(crate) m_groups: u32,
+}
+
+impl HcDownFusedGeometry {
+    pub(crate) fn grid(&self, rows: usize) -> [u32; 3] {
+        [rows.div_ceil(self.tile_rows) as u32, self.m_groups, 1]
+    }
+}
+
+/// `(module, source, entry, geometry)` of the fused HC-down kernel for the arch, shape and
+/// physical row count. gfx1151 runs five (M = 320) or four (M = 256) 64-row M waves over 32 tokens.
+/// gfx1201 runs four 80-row waves over the whole M = 320 and 64 tokens per workgroup; at M = 256
+/// the workgroup is split along M (`HD_MSPLIT_DEF` of the kernel module, four groups): the
+/// whole-M workgroup left half the CUs idle and ran its X loads one DRAM latency apart, so each
+/// group is one 64-row M wave by two 32-token B waves over the same 64 tokens. From
+/// [`HC_DOWN_FUSED_35B_WIDE_MIN_ROWS`] rows the 35B launch takes the whole-M 512-thread
+/// workgroup of 128 tokens instead (`HD_MSPLIT_DEF` 1, `HD_NWN_DEF` 4): the four-group entry's
+/// per-call time climbs steeply once its grid passes 128 workgroups, the wide entry's does not.
+/// Both entries run every output's accumulator chain in the same order.
+pub(crate) fn hc_down_fused_entry(
+    gfx1151: bool,
+    m256: bool,
+    rows: usize,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    HcDownFusedGeometry,
+) {
+    let geometry = |tile_rows, threads, m_groups| HcDownFusedGeometry {
+        tile_rows,
+        threads,
+        m_groups,
+    };
+    match (gfx1151, m256) {
+        (true, false) => (
+            "qwen4_hc_down_fused_gfx1151",
+            kernels::QWEN4_HC_DOWN_FUSED_GFX1151_SRC,
+            "qwen4_hc_down_fused_gfx1151",
+            geometry(32, 160, 1),
+        ),
+        (true, true) => (
+            "qwen4_hc_down_fused_gfx1151_m256",
+            kernels::QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC,
+            "qwen4_hc_down_fused_m256_gfx1151",
+            geometry(32, 128, 1),
+        ),
+        (false, false) => (
+            "qwen4_hc_down_fused",
+            kernels::QWEN4_HC_DOWN_FUSED_SRC,
+            "qwen4_hc_down_fused_b64_k32",
+            geometry(64, 256, 1),
+        ),
+        (false, true) if rows >= HC_DOWN_FUSED_35B_WIDE_MIN_ROWS => (
+            "qwen4_hc_down_fused_m256_wide",
+            kernels::QWEN4_HC_DOWN_FUSED_M256_WIDE_SRC,
+            "qwen4_hc_down_fused_m256_b128_k32",
+            geometry(128, 512, 1),
+        ),
+        (false, true) => (
+            "qwen4_hc_down_fused_m256",
+            kernels::QWEN4_HC_DOWN_FUSED_M256_SRC,
+            "qwen4_hc_down_fused_m256_b64_k32",
+            geometry(64, 64, 4),
+        ),
+    }
+}
+
+/// gfx1201 / gfx1151 HC-down (320 x 10240 or 256 x 8192) + activation fused into one launch.
+/// `rows` is the route-row count at 320 x 10240 and the physical row count at 256 x 8192
+/// ([`Gpu::qwen4_hc_down_fused_applies`]); gfx1201 has a floor per shape.
 pub(crate) fn hc_down_fused_selected(
     arch: &str,
     m: usize,
@@ -618,12 +719,12 @@ pub(crate) fn hc_down_fused_selected(
     capturing: bool,
 ) -> bool {
     let min_rows = match arch {
+        "gfx1201" if (m, k) == (256, 8192) => HC_DOWN_FUSED_35B_MIN_ROWS,
         "gfx1201" => HC_DOWN_FUSED_MIN_ROWS,
         "gfx1151" => HC_DOWN_FUSED_GFX1151_MIN_ROWS,
         _ => return false,
     };
-    m == 320
-        && k == 10240
+    hc_down_fused_shape(m, k)
         && rows >= min_rows
         && rows.checked_mul(k * 2).is_some_and(|b| b < (1usize << 32))
         && !recording
@@ -633,6 +734,70 @@ pub(crate) fn hc_down_fused_selected(
 /// Tokens from which the F16 WMMA arms are used (measured on gfx1151; the MoE gate/up
 /// arm is slower below ~450; the others break even or win).
 pub const QWEN4_F16_WMMA_MIN_TOKENS: usize = 512;
+
+/// Top-k of the 35B-A3B Qwen4 routed experts (one X row per pick on the down).
+pub(crate) const QWEN4_MOE_DOWN_WMMA_35B_TOP_K: usize = 8;
+
+/// Whether the generic grouped qt53 down of the 35B geometry (`m == 2048`,
+/// `k == 512`, top-8) takes the gfx11 F16 WMMA grouped down
+/// (`gemm_mq4g128v2_moe_grouped_wmma_gfx1151`, F32 Y rows) instead of the
+/// portable `Multirow` kernel: gfx11 wave32 WMMA, shipped expert layout, one X
+/// row per slot, and at least [`QWEN4_F16_WMMA_MIN_TOKENS`] tokens of
+/// `route_slots` (raw slots, `tokens * 8` here). The Flash-Next geometry
+/// (2560 / 640 / top-10) keeps its own predicate.
+pub(crate) fn qwen4_moe_down_wmma_35b_applies(
+    wmma_w32: bool,
+    planar: bool,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    route_slots: usize,
+) -> bool {
+    wmma_w32
+        && !planar
+        && m == 2048
+        && k == 512
+        && x_row_div == 1
+        && route_slots >= QWEN4_F16_WMMA_MIN_TOKENS * QWEN4_MOE_DOWN_WMMA_35B_TOP_K
+}
+
+/// Whether the generic grouped k8 route of the 35B geometry (gate/up `m == 2 * 512`, `k == 2048`,
+/// down `m == 2048`, `k == 512`, top-8) runs the F16 WMMA SwiGLU-epilogue chain of the sealed
+/// Flash-Next route on exact gfx1151 and exact gfx1100 (`chain_arch`): gate/up with the SwiGLU in
+/// its epilogue and BF16 grouped rows (`gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4` on
+/// gfx1151, its bitwise per-wave entry `..._silu_bf16out` on gfx1100), the fused unscatter + FWHT128
+/// to F16 rows (`moe_unscatter_rotate128_f16`), the BF16-row WMMA down
+/// (`gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out` on gfx1151, `..._bf16out` on gfx1100) and
+/// the BF16-input slot-ops combine.
+/// It replaces the F32 grouped rows, `moe_gate_up_unscatter_k8`, `silu_mul_f32` and
+/// `rotate_x_mq_128_v2`. Shipped expert layout only (the planar twins have no WMMA entries),
+/// at least [`QWEN4_F16_WMMA_MIN_TOKENS`] route tokens (the F16 WMMA break-even), and the
+/// kernels' own shape contract (`m % 64`, `k % 256`, `mi % 128`).
+pub(crate) fn qwen4_moe_wmma_chain_35b_shape(
+    chain_arch: bool,
+    wmma_w32: bool,
+    planar: bool,
+    gate_up: (usize, usize),
+    down: (usize, usize),
+    k_top: usize,
+    route_tokens: usize,
+) -> bool {
+    chain_arch
+        && wmma_w32
+        && !planar
+        && gate_up == (1024, 2048)
+        && down == (2048, 512)
+        && k_top == QWEN4_MOE_DOWN_WMMA_35B_TOP_K
+        && route_tokens >= QWEN4_F16_WMMA_MIN_TOKENS
+}
+
+/// The architectures that run the 35B F16 WMMA SwiGLU-epilogue chain
+/// ([`qwen4_moe_wmma_chain_35b_shape`]): exact gfx1151 (the X-LDS `_x4`/`_x8` entries) and exact
+/// gfx1100 (the bitwise per-wave entries, as the Flash-Next owner-routed prefill already runs
+/// them). Every sibling part keeps the F32 grouped-row chain.
+pub(crate) fn qwen4_moe_wmma_chain_arch(caps: &crate::arch_caps::ArchCaps) -> bool {
+    caps.is_gfx1151() || caps.is_gfx1100()
+}
 
 /// The capability half of the Qwen4 F16 WMMA route, the ONE predicate behind
 /// both the runtime ([`Gpu::qwen4_f16_wmma_applies`]) and the placement census
@@ -23953,6 +24118,9 @@ impl Gpu {
         n: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        if let Some(r) = self.owned_router_set(w, x, y, m, k, n) {
+            return r;
+        }
         let bad = |msg: String| {
             Err(hip_bridge::HipError::new(
                 0,
@@ -23984,6 +24152,9 @@ impl Gpu {
         }
         if !(w.buf.as_ptr() as usize).is_multiple_of(32) {
             return bad("weight not 32-byte aligned".into());
+        }
+        if let Some(r) = self.owned_router_set(w, x, y, m, k, n) {
+            return r;
         }
         self.ensure_kernel(
             "gemm_mw16_residual_wmma",
@@ -26838,15 +27009,12 @@ impl Gpu {
 
     /// Explicit F32-precision Q8_0 batched GEMM, unlike the automatic F16 WMMA
     /// selector in [`Self::gemm_q8_0_batched_chunked`]. On gfx1151 few-row
-    /// calls every row is bitwise [`Self::gemv_q8_0`]: the staged / wide row
-    /// kernels ([`Self::gemv_q8_0_staged_rows`]) at K <= 1536 and at K = 2560
-    /// for 1 or 2 rows or past 8 route rows, else [`Self::gemv_q8_0_rows_exact`]
-    /// (its `gemv_q8_0_rows` tile) at K > 1536 up to 8 route rows. In admitted
-    /// eager verify, other shapes use an admitted architecture's actual row
-    /// tile when supported, otherwise [`Self::gemv_q8_0`] for each row; the
-    /// tile method owns architecture, family, scope, K-domain, and full-window
-    /// validation. Every other call runs scalar `gemm_q8_0_batched` (F32
-    /// activations/dequant), which owns the physical 64-row split.
+    /// calls every row is bitwise [`Self::gemv_q8_0`]. K = 2560 shares its
+    /// few-row route with the trunk projection; other shapes use staged / wide
+    /// row kernels at K <= 1536 or the row tile at K > 1536 up to 8 route rows.
+    /// In admitted eager verify, the fallthrough uses a supported row tile
+    /// or [`Self::gemv_q8_0`] for each row. Every other call runs scalar
+    /// `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up to 64 rows.
     /// Y[n, m] = X[n, k] @ A_q8[m, k]^T.
     pub fn gemm_q8_0_batched_f32_chunked(
         &mut self,
@@ -26857,6 +27025,23 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
+        let route_rows = self.route_rows(n);
+        let staged_rows = self.gemv_q8_0_staged_rows_supported(k, route_rows);
+        let shared_k2560 = k == 2560 && staged_rows && route_rows > 1;
+        if shared_k2560
+            && (match route_rows {
+                // At two rows the tile wins only on smaller matrices.
+                2 => m <= 4096,
+                3..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS => true,
+                // At nine rows the tile and singleton tail win even at small M.
+                rows => {
+                    (rows == crate::prefill_invariant::FEW_ROW_ROUTE_ROWS + 1 || m >= 1024)
+                        && !self.gemv_q8_0_rowtile_supported(k, n)
+                }
+            } || !(a_raw.buf.as_ptr() as usize).is_multiple_of(4))
+        {
+            return self.gemv_q8_0_rows_exact(a_raw, x, y, m, k, n);
+        }
         let exact_verify = q8_0_exact_verify_scope(
             n,
             self.wide_verify_rows,
@@ -26864,7 +27049,8 @@ impl Gpu {
             self.replay.is_recording(),
             self.graphs.capture_mode,
         );
-        if exact_verify {
+        // Keep the projection's full-window checks when the shared route stages rows.
+        if exact_verify || shared_k2560 {
             let bytes = q8_0_verify_extents(m, k, n).ok_or_else(|| {
                 hip_bridge::HipError::new(1, "Q8 verify dimensions or byte extents overflow")
             })?;
@@ -26880,15 +27066,7 @@ impl Gpu {
                 ));
             }
         }
-        // Few rows (speculative verify) on gfx1151: the decode kernels over
-        // every row, weights read once. K = 2560 takes the `gemv_q8_0_rows`
-        // tile below from 3 rows (same bits; at 2 rows it is up to 3% slower
-        // on a large M, at 3 to 8 rows 2-45% faster).
-        let route_rows = self.route_rows(n);
-        if self.gemv_q8_0_staged_rows_supported(k, route_rows)
-            && !(k == 2560
-                && (3..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&route_rows))
-        {
+        if staged_rows {
             return self.gemv_q8_0_staged_rows(a_raw, x, y, m, k, n);
         }
         if self.arch_caps.is_gfx1151()
@@ -30178,7 +30356,11 @@ impl Gpu {
             self.arch.as_str(),
             m,
             k,
-            self.route_rows(rows),
+            if (m, k) == (256, 8192) {
+                rows
+            } else {
+                self.route_rows(rows)
+            },
             self.replay.is_recording(),
             self.graphs.capture_mode,
         )
@@ -30201,8 +30383,8 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         assert!(
-            matches!(self.arch.as_str(), "gfx1201" | "gfx1151") && m == 320 && k == 10240,
-            "gemm_bf16_xf16_hc_down_fused: gfx1201/gfx1151 M=320 K=10240 only (arch {}, m {m}, k {k})",
+            matches!(self.arch.as_str(), "gfx1201" | "gfx1151") && hc_down_fused_shape(m, k),
+            "gemm_bf16_xf16_hc_down_fused: gfx1201/gfx1151 M=320 K=10240 or M=256 K=8192 only (arch {}, m {m}, k {k})",
             self.arch
         );
         assert!(
@@ -30228,26 +30410,8 @@ impl Gpu {
             (w16 as usize) % 16 == 0 && (xp as usize) % 16 == 0 && (op as usize) % 16 == 0,
             "gemm_bf16_xf16_hc_down_fused: operands must be 16-byte aligned"
         );
-        // (module, source, entry, tokens per workgroup, threads per workgroup): gfx1151 runs
-        // five 64-row M waves over 32 tokens, gfx1201 four 80-row waves over 64.
-        let (module, src, entry, tile_rows, threads): (&str, &str, &str, usize, u32) =
-            if self.arch == "gfx1151" {
-                (
-                    "qwen4_hc_down_fused_gfx1151",
-                    kernels::QWEN4_HC_DOWN_FUSED_GFX1151_SRC,
-                    "qwen4_hc_down_fused_gfx1151",
-                    32,
-                    160,
-                )
-            } else {
-                (
-                    "qwen4_hc_down_fused",
-                    kernels::QWEN4_HC_DOWN_FUSED_SRC,
-                    "qwen4_hc_down_fused_b64_k32",
-                    64,
-                    256,
-                )
-            };
+        let (module, src, entry, geometry) =
+            hc_down_fused_entry(self.arch == "gfx1151", m == 256, batch_size);
         self.ensure_kernel(module, src, entry)?;
         let ap = w16;
         let ki = k as i32;
@@ -30262,8 +30426,8 @@ impl Gpu {
         ];
         self.launch_maybe_blob(
             entry,
-            [batch_size.div_ceil(tile_rows) as u32, 1, 1],
-            [threads, 1, 1],
+            geometry.grid(batch_size),
+            [geometry.threads, 1, 1],
             0,
             &mut params,
             || {
@@ -51143,6 +51307,27 @@ pub(crate) fn moe_sym_iu4_killed(flag: Option<bool>, iu4_prefill: Option<bool>) 
     flag == Some(false) || iu4_prefill == Some(false)
 }
 
+/// Pure form of [`moe_sym_iu4_opted_in`]: only an explicit `true` opts in; unset and `false` do
+/// not (unlike [`moe_sym_iu4_admits`], where unset is on).
+pub fn moe_sym_iu4_opt_in_from(flag: Option<bool>) -> bool {
+    flag == Some(true)
+}
+
+/// The user explicitly requested the symmetric IU4 expert prefill
+/// (`HIPFIRE_MOE_SYM_IU4=1` / `developer.moe_sym_iu4 = true`, read once). The Qwen4 generic
+/// route (a QT44/QT53 layer of a geometry the sealed Flash-Next route does not serve) takes the
+/// int4-activation expert prefill only on this opt-in; its default is the F32 expert route.
+pub fn moe_sym_iu4_opted_in() -> bool {
+    moe_sym_iu4_opt_in_from(*MOE_SYM_IU4)
+}
+
+/// `developer.moe_sym_iu4` as set (`None` = unset), read once. The Qwen4 generic route reads it
+/// as the layer-wide verdict that outranks a per-layer A4 selection: `Some(true)` is every layer
+/// on A4, `Some(false)` none ([`moe_sym_iu4_opted_in`] is the `Some(true)` case).
+pub fn moe_sym_iu4_global() -> Option<bool> {
+    *MOE_SYM_IU4
+}
+
 #[cfg(test)]
 mod moe_sym_iu4_admits_tests {
     use super::{moe_sym_iu4_admits, moe_sym_iu4_killed};
@@ -51217,6 +51402,14 @@ mod moe_sym_iu4_admits_tests {
         assert!(moe_sym_iu4_killed(Some(false), Some(true)));
         assert!(moe_sym_iu4_killed(Some(true), Some(false)));
         assert!(moe_sym_iu4_killed(Some(false), Some(false)));
+    }
+
+    #[test]
+    fn opt_in_is_explicit_true_only() {
+        use super::moe_sym_iu4_opt_in_from;
+        assert!(!moe_sym_iu4_opt_in_from(None));
+        assert!(!moe_sym_iu4_opt_in_from(Some(false)));
+        assert!(moe_sym_iu4_opt_in_from(Some(true)));
     }
 }
 
@@ -54713,11 +54906,119 @@ impl Gpu {
 mod tests {
     use super::*;
 
+    /// The fused HC-down launch geometry per arch, shape and row count: Flash-Next and the gfx1151
+    /// entries keep their whole-M workgroups (grid.y 1); the gfx1201 35B entry splits M into four
+    /// groups of one 64-row wave by two B waves up to `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS - 1` rows,
+    /// and the kernel module defines the same split; from there on the 35B launch is the whole-M
+    /// 512-thread entry of 128 tokens per workgroup.
+    #[test]
+    fn hc_down_fused_geometry_matches_the_kernel_modules() {
+        let rows = 2048;
+        let (_, _, entry, fn_1201) = hc_down_fused_entry(false, false, rows);
+        assert_eq!(entry, "qwen4_hc_down_fused_b64_k32");
+        assert_eq!(fn_1201.grid(rows), [32, 1, 1]);
+        assert_eq!(fn_1201.threads, 256);
+        assert_eq!(fn_1201.grid(2049), [33, 1, 1]);
+        // The Flash-Next shape never takes the 35B wide entry, whatever the rows.
+        let (_, _, entry, _) = hc_down_fused_entry(false, false, 4096);
+        assert_eq!(entry, "qwen4_hc_down_fused_b64_k32");
+        let (_, src, entry, a35) = hc_down_fused_entry(false, true, rows);
+        assert_eq!(entry, "qwen4_hc_down_fused_m256_b64_k32");
+        assert_eq!(a35.grid(rows), [32, 4, 1]);
+        assert_eq!(a35.grid(2049), [33, 4, 1]);
+        // One 64-row M wave by two B waves: 64 threads, the module's own HD_MSPLIT_DEF.
+        assert_eq!(a35.threads, 64);
+        assert!(src.contains("#define HD_MSPLIT_DEF 4\n"));
+        assert!(src.contains("#define HD_WP_DEF 4\n") && src.contains("#define HD_M_DEF 256\n"));
+        assert!(!kernels::QWEN4_HC_DOWN_FUSED_SRC.contains("#define HD_MSPLIT_DEF 4"));
+        // The four-group entry is taken at every row count below the wide floor, the wide one from it.
+        for rows in [1, 512, 1536, HC_DOWN_FUSED_35B_WIDE_MIN_ROWS - 1] {
+            let (_, _, entry, _) = hc_down_fused_entry(false, true, rows);
+            assert_eq!(entry, "qwen4_hc_down_fused_m256_b64_k32", "rows {rows}");
+        }
+        let wide_floor = HC_DOWN_FUSED_35B_WIDE_MIN_ROWS;
+        assert_eq!(wide_floor, 2049);
+        for rows in [wide_floor, 3072, 4096, 4097, 8192] {
+            let (module, wide_src, entry, wide) = hc_down_fused_entry(false, true, rows);
+            assert_eq!(module, "qwen4_hc_down_fused_m256_wide", "rows {rows}");
+            assert_eq!(entry, "qwen4_hc_down_fused_m256_b128_k32", "rows {rows}");
+            // Whole-M workgroup of four 64-row M waves by four 32-token B waves: 512 threads,
+            // 128 tokens per workgroup, the module's own HD_MSPLIT_DEF 1 / HD_NWN_DEF 4.
+            assert_eq!((wide.tile_rows, wide.threads, wide.m_groups), (128, 512, 1));
+            assert_eq!(wide.grid(rows)[1..], [1, 1]);
+            assert!(wide_src.contains("#define HD_MSPLIT_DEF 1\n"));
+            assert!(wide_src.contains("#define HD_NWN_DEF 4\n"));
+            assert!(
+                wide_src.contains("#define HD_WP_DEF 4\n")
+                    && wide_src.contains("#define HD_M_DEF 256\n")
+            );
+        }
+        assert_eq!(
+            hc_down_fused_entry(false, true, 4096).3.grid(4096),
+            [32, 1, 1]
+        );
+        assert_eq!(
+            hc_down_fused_entry(false, true, 4097).3.grid(4097),
+            [33, 1, 1]
+        );
+        for (gfx1151, m256) in [(true, false), (true, true)] {
+            // gfx1151 keeps its whole-M entries at any row count.
+            for rows in [rows, 4096] {
+                let (_, _, _, g) = hc_down_fused_entry(gfx1151, m256, rows);
+                assert_eq!(g.grid(rows)[1..], [1, 1], "gfx1151 m256={m256}");
+            }
+            let (_, _, _, g) = hc_down_fused_entry(gfx1151, m256, rows);
+            assert_eq!(g.grid(rows), [64, 1, 1], "gfx1151 m256={m256}");
+        }
+    }
+
     #[test]
     fn hc_down_fused_predicate_covers_arch_shape_flags_and_boundaries() {
         let ok = |arch, m, k, rows, rec, cap| hc_down_fused_selected(arch, m, k, rows, rec, cap);
         let min = HC_DOWN_FUSED_MIN_ROWS;
+        let min35 = HC_DOWN_FUSED_35B_MIN_ROWS;
         assert!(ok("gfx1201", 320, 10240, min, false, false));
+        // The Qwen4-35B-A3B shape (low rank 256, K = 4 x 2048): same arch / row / flag rules,
+        // and neither half of either shape mixes with the other.
+        assert!(ok("gfx1201", 256, 8192, min35, false, false));
+        assert!(ok("gfx1201", 256, 8192, 4096, false, false));
+        assert!(!ok("gfx1201", 256, 8192, min35 - 1, false, false));
+        assert!(!ok("gfx1201", 256, 8192, 32, false, false));
+        assert!(min35 <= min);
+        assert!(!ok("gfx1201", 256, 8192, 4096, true, false));
+        assert!(!ok("gfx1201", 256, 8192, 4096, false, true));
+        assert!(!ok("gfx1201", 256, 10240, 4096, false, false));
+        assert!(!ok("gfx1201", 320, 8192, 4096, false, false));
+        assert!(!ok("gfx1201", 255, 8192, 4096, false, false));
+        assert!(!ok("gfx1201", 256, 8191, 4096, false, false));
+        assert!(!ok("gfx1201", 256, 8448, 4096, false, false));
+        assert!(ok(
+            "gfx1151",
+            256,
+            8192,
+            HC_DOWN_FUSED_GFX1151_MIN_ROWS,
+            false,
+            false
+        ));
+        assert!(!ok(
+            "gfx1151",
+            256,
+            8192,
+            HC_DOWN_FUSED_GFX1151_MIN_ROWS - 1,
+            false,
+            false
+        ));
+        assert!(!ok("gfx1151", 256, 8192, 8192, true, false));
+        assert!(!ok("gfx1151", 256, 8192, 8192, false, true));
+        assert!(!ok("gfx1151", 256, 10240, 8192, false, false));
+        for arch in ["gfx1200", "gfx1100", "gfx1030", ""] {
+            assert!(!ok(arch, 256, 8192, 4096, false, false), "{arch}");
+        }
+        // rows * k * 2 < 2^32 at K = 8192: 262143 rows * 16384 B is under, 262144 rows is 2^32.
+        assert!(ok("gfx1201", 256, 8192, 262_143, false, false));
+        assert!(!ok("gfx1201", 256, 8192, 262_144, false, false));
+        assert!(hc_down_fused_shape(320, 10240) && hc_down_fused_shape(256, 8192));
+        assert!(!hc_down_fused_shape(256, 10240) && !hc_down_fused_shape(320, 8192));
         assert!(ok("gfx1201", 320, 10240, 4096, false, false));
         assert!(!ok("gfx1201", 320, 10240, min - 1, false, false));
         assert!(!ok("gfx1201", 320, 10240, 0, false, false));
@@ -56349,12 +56650,18 @@ mod tests {
                 return;
             }
         };
+        // Flash-Next (320 x 10240) and the Qwen4-35B-A3B HC down (256 x 8192).
+        for (m, k) in [(320usize, 10240usize), (256, 8192)] {
+            hc_down_fused_chain_bytes_at(&mut gpu, m, k);
+        }
+    }
+
+    fn hc_down_fused_chain_bytes_at(gpu: &mut Gpu, m: usize, k: usize) {
         let min_rows = if gpu.arch.as_str() == "gfx1151" {
             HC_DOWN_FUSED_GFX1151_MIN_ROWS
         } else {
             HC_DOWN_FUSED_MIN_ROWS
         };
-        let (m, k) = (320usize, 10240usize);
         let bytes = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         // BF16 weights |w| in [2^-9, 2^-6) and F16 inputs |x| in [0.25, 1), mixed signs;
         // some rows carry NaN / inf / +-0 / F16 subnormal inputs.
@@ -56366,7 +56673,15 @@ mod tests {
             .expect("weight upload");
         weight.dtype = DType::BF16;
         let specials = [0x7e00u16, 0xfc00, 0x7c00, 0x0000, 0x8000, 0x0001, 0x83ff];
-        for rows in [min_rows, 4099usize] {
+        // The 35B shape also walks both gfx1201 entries of the launch: the four-group entry up to
+        // 2048 rows, the whole-M 512-thread entry from `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS` (ragged
+        // last tiles at 2049 / 3073 / 4099, whole tiles at 4096, more than one 4096-row chunk at 4608).
+        let rows_list: &[usize] = if m == 256 && gpu.arch.as_str() == "gfx1201" {
+            &[min_rows, 2048, 2049, 3073, 4096, 4099, 4608]
+        } else {
+            &[min_rows, 4099]
+        };
+        for &rows in rows_list {
             let x_bits: Vec<u16> = (0..rows * k)
                 .map(|i| {
                     let row = i / k;
@@ -56397,7 +56712,7 @@ mod tests {
             gpu.gemm_bf16_xf16_f16_wmma(&weight, &x, &y, m, k, rows)
                 .expect("chain GEMM");
             crate::tensor_ops::hc_activation_fused_f32(
-                &mut gpu,
+                gpu,
                 &crate::tensor_ops::HcActivationFused {
                     values: &y,
                     scale: 0.25,
@@ -57015,6 +57330,110 @@ mod lds_epi_tests {
 #[cfg(test)]
 mod route_selector_tests {
     use super::*;
+
+    #[test]
+    fn qwen4_moe_wmma_chain_35b_shape_table() {
+        // (chain_arch, wmma_w32, planar, gate_up, down, k_top, tokens, expected)
+        for (chain_arch, wmma, planar, gu, down, top, tokens, want) in [
+            (true, true, false, (1024, 2048), (2048, 512), 8, 512, true),
+            (true, true, false, (1024, 2048), (2048, 512), 8, 2048, true),
+            (true, true, false, (1024, 2048), (2048, 512), 8, 511, false),
+            (true, true, false, (1024, 2048), (2048, 512), 8, 8, false),
+            (
+                false,
+                true,
+                false,
+                (1024, 2048),
+                (2048, 512),
+                8,
+                2048,
+                false,
+            ),
+            (
+                true,
+                false,
+                false,
+                (1024, 2048),
+                (2048, 512),
+                8,
+                2048,
+                false,
+            ),
+            (true, true, true, (1024, 2048), (2048, 512), 8, 2048, false),
+            (
+                true,
+                true,
+                false,
+                (1024, 2048),
+                (2048, 512),
+                10,
+                2048,
+                false,
+            ),
+            (
+                true,
+                true,
+                false,
+                (1280, 2560),
+                (2560, 640),
+                10,
+                2048,
+                false,
+            ),
+            (true, true, false, (1024, 2560), (2048, 512), 8, 2048, false),
+            (true, true, false, (1280, 2048), (2048, 512), 8, 2048, false),
+            (true, true, false, (1024, 2048), (2048, 640), 8, 2048, false),
+            (true, true, false, (1024, 2048), (2560, 512), 8, 2048, false),
+        ] {
+            assert_eq!(
+                qwen4_moe_wmma_chain_35b_shape(chain_arch, wmma, planar, gu, down, top, tokens),
+                want,
+                "chain_arch={chain_arch} wmma={wmma} planar={planar} gu={gu:?} down={down:?} top={top} tokens={tokens}",
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_wmma_chain_arch_is_exactly_gfx1100_and_gfx1151() {
+        for arch in [
+            "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200",
+            "gfx1201", "gfx906", "gfx942", "",
+        ] {
+            let caps = crate::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test(arch)),
+            );
+            assert_eq!(
+                qwen4_moe_wmma_chain_arch(&caps),
+                matches!(arch, "gfx1100" | "gfx1151"),
+                "{arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_down_wmma_35b_geometry_and_window_table() {
+        // (wmma_w32, planar, m, k, x_row_div, tokens, expected); slots = tokens * 8
+        for (wmma, planar, m, k, row_div, tokens, want) in [
+            (true, false, 2048, 512, 1, 512, true),
+            (true, false, 2048, 512, 1, 2048, true),
+            (true, false, 2048, 512, 1, 511, false),
+            (true, false, 2048, 512, 1, 8, false),
+            (false, false, 2048, 512, 1, 2048, false),
+            (true, true, 2048, 512, 1, 2048, false),
+            (true, false, 2048, 512, 8, 2048, false),
+            (true, false, 2560, 640, 1, 2048, false),
+            (true, false, 2048, 640, 1, 2048, false),
+            (true, false, 2560, 512, 1, 2048, false),
+            (true, false, 4096, 512, 1, 2048, false),
+        ] {
+            assert_eq!(
+                qwen4_moe_down_wmma_35b_applies(wmma, planar, m, k, row_div, tokens * 8),
+                want,
+                "wmma={wmma} planar={planar} m={m} k={k} x_row_div={row_div} tokens={tokens}",
+            );
+        }
+    }
 
     #[test]
     fn qwen4_moe_down_twin_window_and_shape_table() {

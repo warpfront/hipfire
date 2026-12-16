@@ -1070,6 +1070,11 @@ fn execute_window<'a>(
     let row_fold_mixer_1201 =
         !cpu_exec::cpu_exec_enabled() && gpu.flags.qwen4_hc_row_fold_mixer_gfx1201_enabled();
     while i < end {
+        // The F16 copy of the MoE input the HC read tail stored lives only from that read to the MoE
+        // it feeds: any other step may rewrite the F32 rows it copies.
+        if !matches!(steps[i], Step::Clear(_) | Step::MoeStage(..) | Step::Moe(_)) {
+            gpu.clear_hc_mixed_f16();
+        }
         // fn-lanes: consecutive GDN Core steps (one per lane: one AR row, or a
         // 2..=8-row verify window under its armed capture ring) run as
         // multi-lane launches; otherwise one by one below. The
@@ -1212,7 +1217,12 @@ fn execute_window<'a>(
                         if hyper_read_pairs_write(gpu, read, write) {
                             if *prenormed == Some(i) {
                                 *prenormed = None;
-                                execute_hyper_read_prenormed(gpu, read, write)?;
+                                // The MoE right after this read converts `mixed` to F16 for its
+                                // router and shared expert; the read tail stores that copy (the
+                                // F16 row fold key `HIPFIRE_QWEN4_HC_ROW_FOLD` also gates it).
+                                let mixed_f16 = row_fold_moe_1201
+                                    && moe_reads_mixed_f16(gpu, &steps[..end], i + 1, read);
+                                execute_hyper_read_prenormed(gpu, read, write, mixed_f16)?;
                                 *pregated = Some(j);
                             } else if execute_hyper_read_paired(gpu, read, write)? {
                                 *pregated = Some(j);
@@ -1500,6 +1510,30 @@ fn paired_hyper_write<'s, 'a>(
         }
     }
     None
+}
+
+/// Whether the step that runs right after `read` (past one `Clear`) is a prefill MoE that consumes
+/// `read`'s F32 `mixed` rows as its provided activation and converts them to F16 for its router and
+/// shared expert ([`crate::pipeline::natural_f16_shared_x`]): the read tail then stores that F16
+/// copy itself and the MoE takes it ([`Gpu::take_hc_mixed_f16`]) instead of converting.
+fn moe_reads_mixed_f16(
+    gpu: &Gpu,
+    steps: &[Step<'_>],
+    from: usize,
+    read: &crate::pipeline::layer_ops::HyperReadOp<'_>,
+) -> bool {
+    let at = match steps.get(from) {
+        Some(Step::Clear(_)) => from + 1,
+        _ => from,
+    };
+    matches!(
+        steps.get(at),
+        Some(Step::Moe(call)) if call.prefill_params().is_some_and(|p| {
+            matches!(p.prelude.normalization, crate::families::moe::MoeNormalization::Provided)
+                && p.x_norm_batch.buf.as_ptr() == read.mixed.buf.as_ptr()
+                && crate::pipeline::natural_f16_shared_x(gpu, p)
+        })
+    )
 }
 
 /// The index of the next hyper write of `read`'s streams when it is itself

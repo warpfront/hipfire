@@ -457,6 +457,11 @@ pub struct Pm4Plan {
     /// order, with their member-member classification and, once admitted,
     /// their residency proof.
     pub groups: Vec<GroupPlan>,
+    /// Set only by [`crate::g4::plan_with_pinned_g4`] on a verified G4 attach:
+    /// the unforgeable witness a plan guard reads to floor the plan at the
+    /// policy's admission table instead of the product table
+    /// ([`crate::g4::admission_floor_table`]). `None` everywhere else.
+    pub g4_admission: Option<crate::g4::G4Admission>,
     /// Why the program is not certified: its `LabPending` nodes and
     /// uncertified group orderings ([`Pm4Plan::admission`]; empty in a
     /// product build).
@@ -721,6 +726,7 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
         rows_used,
         skips,
         groups: group_plans,
+        g4_admission: None,
         pending: crate::admission::program_pending(program),
     };
     // Every plan any unit test derives must pass the independent owned-lowering
@@ -744,6 +750,136 @@ fn note_loads(
             last_vmem_load.insert(effect.resource, node);
         }
     }
+}
+
+/// Evidence label of every row of the exact-gfx1151 PM twin table.
+pub const GFX1151_PM_TWINS_EVIDENCE: &str = "conservative, no Halo G4 receipt";
+
+/// The exact-gfx1151 PM twin table of [`plan_gfx1151_pm_twins`]:
+/// every hazard row is `WaitIdle + System` (the `WarPreWriter` row also marks
+/// `pre_writer`). It is deliberately not reachable through
+/// [`CacheTable::for_arch`], which keeps no rows for gfx1151.
+pub fn gfx1151_pm_twins_table() -> CacheTable {
+    let row = |hazard| CacheRow {
+        hazard,
+        visibility: Visibility {
+            wait_idle: true,
+            acquire: Rung::System,
+            pre_writer: hazard == Hazard::WarPreWriter,
+        },
+        evidence: GFX1151_PM_TWINS_EVIDENCE,
+        g4_receipt: None,
+    };
+    CacheTable {
+        arch: "gfx1151".to_owned(),
+        rows: [Hazard::Raw, Hazard::War, Hazard::Waw, Hazard::WarPreWriter]
+            .into_iter()
+            .map(row)
+            .collect(),
+    }
+}
+
+/// The strict plan of a certified, fixed, straight-line PM program for exact
+/// `gfx1151`: one nonempty PM4 segment of certified nodes with constant
+/// positive grids, no conditional, co-resident group, `LabPending` or
+/// non-PM4 node. Every RAW / WAR / WAW / pre-writer edge takes
+/// `WaitIdle + System` under [`RowPolicy::UnreceiptedSystem`]; edges already
+/// covered by an earlier boundary, and independent nodes, add none. The
+/// evidence is [`GFX1151_PM_TWINS_EVIDENCE`]; no G4 receipt backs it.
+pub fn plan_gfx1151_pm_twins(program: &KernelProgram) -> Result<Pm4Plan, String> {
+    if program.arch != "gfx1151" {
+        return Err(format!(
+            "gfx1151 PM twin plan needs arch exactly \"gfx1151\", got {:?}",
+            program.arch
+        ));
+    }
+    if program.nodes.is_empty() {
+        return Err("gfx1151 PM twin plan needs a nonempty program".to_owned());
+    }
+    if !program.conditionals.is_empty() {
+        return Err("gfx1151 PM twin plan refuses conditionals".to_owned());
+    }
+    if !program.groups.is_empty() {
+        return Err("gfx1151 PM twin plan refuses co-resident groups".to_owned());
+    }
+    for (i, node) in program.nodes.iter().enumerate() {
+        if !node.lowering.is_pm4() {
+            return Err(format!(
+                "gfx1151 PM twin plan: node {i} ({}) is not certified PM4 ({:?})",
+                node.symbol, node.lowering
+            ));
+        }
+        if node.segment_bytes.is_none() {
+            return Err(format!(
+                "gfx1151 PM twin plan: node {i} ({}) has no certified kernarg segment",
+                node.symbol
+            ));
+        }
+        if node.grid.contains(&0) {
+            return Err(format!(
+                "gfx1151 PM twin plan: node {i} ({}) has a zero grid {:?}",
+                node.symbol, node.grid
+            ));
+        }
+    }
+    let pending = crate::admission::program_pending(program);
+    if !pending.is_empty() {
+        return Err(format!(
+            "gfx1151 PM twin plan refuses a pending admission: {}",
+            pending.join("; ")
+        ));
+    }
+    let plan = plan(
+        program,
+        &gfx1151_pm_twins_table(),
+        RowPolicy::UnreceiptedSystem,
+    );
+    if !plan.skips.is_empty() || !plan.is_single_segment(program.nodes.len()) {
+        return Err("gfx1151 PM twin plan needs one segment of every node".to_owned());
+    }
+    Ok(plan)
+}
+
+/// Evidence label of every row of the kill-sizing table.
+pub const GFX1151_KILL_SIZING_EVIDENCE: &str =
+    "kill-sizing only, no Halo G4 receipt, never admitted";
+
+/// The kill-sizing table: [`gfx1151_pm_twins_table`] with every internal
+/// boundary's acquire at [`Rung::InterNode`] instead of [`Rung::System`].
+/// Kill-sizing only: no G4 receipt backs it and it is never admitted.
+pub fn gfx1151_pm_twins_kill_table() -> CacheTable {
+    let row = |hazard| CacheRow {
+        hazard,
+        visibility: Visibility {
+            wait_idle: true,
+            acquire: Rung::InterNode,
+            pre_writer: hazard == Hazard::WarPreWriter,
+        },
+        evidence: GFX1151_KILL_SIZING_EVIDENCE,
+        g4_receipt: None,
+    };
+    CacheTable {
+        arch: "gfx1151".to_owned(),
+        rows: [Hazard::Raw, Hazard::War, Hazard::Waw, Hazard::WarPreWriter]
+            .into_iter()
+            .map(row)
+            .collect(),
+    }
+}
+
+/// Kill-sizing plan: exactly [`plan_gfx1151_pm_twins`] (same admission, same
+/// boundary set, same edges and row counts), with every INTERNAL boundary's
+/// `System` acquire lowered to `InterNode`; `wait_idle` and `pre_writer` are
+/// kept and the segment-entry boundary stays the System entry acquire.
+/// Kill-sizing only: never admitted, never reported as a result.
+pub fn plan_gfx1151_kill_sizing(program: &KernelProgram) -> Result<Pm4Plan, String> {
+    let mut plan = plan_gfx1151_pm_twins(program)?;
+    for boundary in plan.boundaries.iter_mut().skip(1) {
+        if boundary.visibility.acquire == Rung::System {
+            boundary.visibility.acquire = Rung::InterNode;
+        }
+    }
+    Ok(plan)
 }
 
 impl Pm4Plan {

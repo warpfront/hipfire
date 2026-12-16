@@ -1,0 +1,3 @@
+### Docs: the published Qwen4-35B-A3B file is reproducible from public hipfire
+
+- **Docs: `docs/QWEN4-GPTQ3.md` gains the recipe for the published `qwen4-35b-a3b.mq4-xts`.** One `hipfire-quantize --qwen4-flash-next --qwen4-expert-codes` run over the upstream checkpoint at revision `c93e56b8`, with the default six-bit trunk and the gptq3 record set (`record_set_sha256` `24ba1050…`), writes a file byte-identical to the published one (sha256 `820bbad2…`). The section lists the calibration inputs behind that record set. `docs/QUANTIZE.md` now names the routed-expert flags among those the Qwen4 route accepts.

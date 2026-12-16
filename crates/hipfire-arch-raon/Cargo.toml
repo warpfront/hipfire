@@ -53,6 +53,7 @@ name = "raon_mesh_oracle"
 required-features = ["lab"]
 [dev-dependencies]
 md5 = "0.8"
+railgun-corpus = { path = "../railgun-corpus", features = ["test-support"] }
 
 # One Raon RDA layer (`rda_forward_rows`) on synthetic raw projections: bit digest and per-layer
 # timing (needs a gfx1201 GPU). Built with --features lab.

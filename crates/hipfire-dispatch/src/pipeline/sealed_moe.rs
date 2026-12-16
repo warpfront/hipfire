@@ -103,6 +103,42 @@ fn moe_router_topk_multirow_on(arch: &str) -> bool {
         && raw_inventory(arch, PrefillRoute::MoeRouterTopkMultirow)
 }
 
+/// Per-row router route for generic BF16-recipe few-row verify windows (256 experts, top-8).
+/// Matches the single-row AR decode tie-breaking order across equal BF16-rounded logits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrefillFewRowExactRouter {
+    /// `moe_router_softmax_topk_k8_wave64_exact` per row (gfx1151, or gfx1100 in Exact mode).
+    Wave64ExactPerRow,
+    /// `softmax_f32` + `moe_topk_renorm_k8` per row (non-wave64 arches: gfx1150, gfx1152,
+    /// gfx1100 Off, gfx90c, gfx1036).
+    SoftmaxTopkPerRow,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_few_row_exact_router(
+    bf16_round_trip: bool,
+    k_top: usize,
+    n_exp: usize,
+    route_rows: usize,
+    few_row_limit: usize,
+    is_gfx1151: bool,
+    is_gfx1100: bool,
+    is_gfx1201: bool,
+    w64_mode: rdna_compute::feature_flags::RouterW64Mode,
+) -> Option<PrefillFewRowExactRouter> {
+    if !bf16_round_trip || k_top != 8 || n_exp != 256 || route_rows > few_row_limit {
+        return None;
+    }
+    if is_gfx1151 || (is_gfx1100 && w64_mode == rdna_compute::feature_flags::RouterW64Mode::Exact) {
+        return Some(PrefillFewRowExactRouter::Wave64ExactPerRow);
+    }
+    if is_gfx1201 || (is_gfx1100 && w64_mode == rdna_compute::feature_flags::RouterW64Mode::Approx)
+    {
+        return None;
+    }
+    Some(PrefillFewRowExactRouter::SoftmaxTopkPerRow)
+}
+
 /// What a model adapter's eligible-forward boundary must do with the retained
 /// body on one forward.
 ///
@@ -2601,14 +2637,72 @@ pub(super) fn produce_prefill_route<'a>(
             // row (prefill chunk offset + row in this batch).
             let router_layer = params.ep_layer_idx as usize;
             let row_base = gpu.router_row_base();
-            // The grouped top-10 router rounds each logit it reads itself.
-            if params.recipe.bf16_round_trip() && !grouped {
-                gpu.bf16_round_trip_f32(scores)
-                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
-            }
             let keep_mask = params
                 .route_policy
                 .map_or(0, |policy| policy.expert_keep_mask);
+            // Exact gfx1201 under a BF16 recipe, the wave-per-row fused router
+            // (the few-row verify route below): the launch rounds each logit
+            // as it loads it and each top-k weight as it stores it
+            // (`moe_router_softmax_topk_k8_wave_bf16rt`), so the in-place
+            // passes around it are not launched.
+            let wave_bf16rt = params.recipe.bf16_round_trip()
+                && !grouped
+                && keep_mask == 0
+                && gpu.arch_caps.is_gfx1201()
+                && params.k_top != 10
+                && Gpu::moe_router_fused_prefill_admitted(
+                    moe_router_fused_prefill_on(&gpu.arch)
+                        || (params.batch_size <= 8
+                            && gpu.arch_caps.is_wave32()
+                            && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    gpu.arch_caps.is_wave32(),
+                )
+                && Gpu::moe_router_topk_multirow_admitted(
+                    moe_router_topk_multirow_on(&gpu.arch)
+                        || (params.batch_size <= 8 && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    params.batch_size,
+                    gpu.arch_caps.is_wave32(),
+                );
+            // Exact gfx1151 under a BF16 recipe, the few-row exact wave64 router (the verify
+            // route below, alone per row or folded with the scatter): the launch rounds each
+            // logit as it loads it and each top-k weight as it stores it
+            // (`moe_router_softmax_topk_k8_wave64_exact_bf16rt`), so the in-place passes around
+            // it are not launched.
+            let few_row_exact = prefill_few_row_exact_router(
+                params.recipe.bf16_round_trip(),
+                params.k_top,
+                params.n_exp,
+                gpu.route_rows(params.batch_size),
+                gpu.few_row_limit(),
+                gpu.arch_caps.is_gfx1151(),
+                gpu.arch_caps.is_gfx1100(),
+                gpu.arch_caps.is_gfx1201(),
+                gpu.flags.gfx1100_router_w64,
+            );
+            let w64_bf16rt = params.recipe.bf16_round_trip()
+                && !grouped
+                && keep_mask == 0
+                && gpu.arch_caps.is_gfx1151()
+                && params.k_top != 10
+                && !Gpu::moe_router_fused_prefill_admitted(
+                    moe_router_fused_prefill_on(&gpu.arch)
+                        || (params.batch_size <= 8
+                            && gpu.arch_caps.is_wave32()
+                            && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    gpu.arch_caps.is_wave32(),
+                )
+                && few_row_exact == Some(PrefillFewRowExactRouter::Wave64ExactPerRow);
+            // The grouped top-10 router rounds each logit it reads itself.
+            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt && !w64_bf16rt {
+                gpu.bf16_round_trip_f32(scores)
+                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
+            }
             if keep_mask != 0 {
                 // The masked kernel reads unrounded logits whenever the in-place
                 // round above was skipped (a grouped route), so the observer
@@ -2795,12 +2889,13 @@ pub(super) fn produce_prefill_route<'a>(
                     params.n_exp,
                     gpu.arch_caps.is_wave32(),
                 ) {
-                    // Not grouped: the logits were rounded in place above.
+                    // Not grouped: the logits were rounded in place above
+                    // (or the fused BF16 router rounds them as it loads them).
                     #[cfg(feature = "moe-oracle")]
                     super::router_observer::record(
                         "prefill-fused-softmax-topk-k8",
                         super::router_observer::RouterScoresAfterRoute::Logits,
-                        false,
+                        wave_bf16rt,
                     );
                     // Wave-per-row launch (unset on at exact gfx1201 by qualification), nested
                     // under the fused route's own flag and admission: top-8, 256 experts,
@@ -2814,14 +2909,61 @@ pub(super) fn produce_prefill_route<'a>(
                         params.batch_size,
                         gpu.arch_caps.is_wave32(),
                     ) {
-                        gpu.moe_router_softmax_topk_k8_multirow_prefill(
-                            scores,
-                            topk_indices,
-                            params.topk_weights,
-                            params.n_exp,
-                            normalize,
-                            params.batch_size,
-                        )
+                        // E256/top-8 router + scatter in one launch when the route stage
+                        // offered it and the launcher admits the call; else the router alone.
+                        let fused = match fuse_scatter.as_ref() {
+                            Some(fuse) => {
+                                let launch = if wave_bf16rt {
+                                    Gpu::moe_route_scatter_k8_wave_bf16rt
+                                } else {
+                                    Gpu::moe_route_scatter_k8_wave
+                                };
+                                launch(
+                                    gpu,
+                                    scores,
+                                    topk_indices,
+                                    params.topk_weights,
+                                    params.batch_size,
+                                    normalize,
+                                    params.expert_token_counts,
+                                    params.expert_offsets,
+                                    params.sorted_slot_index,
+                                    params.expert_tile_ids,
+                                    params.inverse_perm,
+                                    params.n_exp,
+                                    params.k_top,
+                                    fuse.grouped_rows,
+                                    crate::families::moe::MOE_GROUPED_BLOCK_M,
+                                )
+                            }
+                            None => Ok(false),
+                        };
+                        match fused {
+                            Ok(true) => {
+                                if let Some(fuse) = fuse_scatter.as_ref() {
+                                    fuse.launched.set(true);
+                                }
+                                Ok(())
+                            }
+                            Ok(false) if wave_bf16rt => gpu
+                                .moe_router_softmax_topk_k8_multirow_prefill_bf16rt(
+                                    scores,
+                                    topk_indices,
+                                    params.topk_weights,
+                                    params.n_exp,
+                                    normalize,
+                                    params.batch_size,
+                                ),
+                            Ok(false) => gpu.moe_router_softmax_topk_k8_multirow_prefill(
+                                scores,
+                                topk_indices,
+                                params.topk_weights,
+                                params.n_exp,
+                                normalize,
+                                params.batch_size,
+                            ),
+                            Err(e) => Err(e),
+                        }
                     } else {
                         gpu.moe_router_softmax_topk_k8_prefill(
                             scores,
@@ -2832,6 +2974,139 @@ pub(super) fn produce_prefill_route<'a>(
                             params.batch_size,
                             Gpu::MOE_ROUTER_FUSED_PREFILL_LANES,
                         )
+                    }
+                } else if let Some(exact_router) = few_row_exact {
+                    match exact_router {
+                        PrefillFewRowExactRouter::Wave64ExactPerRow => {
+                            #[cfg(feature = "moe-oracle")]
+                            super::router_observer::record(
+                                "prefill-row-exact-wave64",
+                                super::router_observer::RouterScoresAfterRoute::Logits,
+                                w64_bf16rt,
+                            );
+                            // Exact gfx1151, 1..=8 rows: every row's router and the grouped
+                            // scatter in ONE launch when the route stage offered it and the
+                            // launcher admits the call (wave64 `w` runs the very body of the
+                            // one-row kernel on row `w`); else one router launch per row.
+                            let fused = match fuse_scatter.as_ref() {
+                                Some(fuse) => {
+                                    let launch = if w64_bf16rt {
+                                        Gpu::moe_route_scatter_k8_wave64_exact_bf16rt
+                                    } else {
+                                        Gpu::moe_route_scatter_k8_wave64_exact
+                                    };
+                                    launch(
+                                        gpu,
+                                        scores,
+                                        topk_indices,
+                                        params.topk_weights,
+                                        params.batch_size,
+                                        normalize,
+                                        params.expert_token_counts,
+                                        params.expert_offsets,
+                                        params.sorted_slot_index,
+                                        params.expert_tile_ids,
+                                        params.inverse_perm,
+                                        params.n_exp,
+                                        params.k_top,
+                                        fuse.grouped_rows,
+                                        crate::families::moe::MOE_GROUPED_BLOCK_M,
+                                    )
+                                    .map(|launched| {
+                                        if launched {
+                                            fuse.launched.set(true);
+                                        }
+                                        launched
+                                    })
+                                }
+                                None => Ok(false),
+                            };
+                            let mut r_res = Ok(());
+                            match fused {
+                                Ok(true) => {}
+                                Err(e) => r_res = Err(e),
+                                Ok(false) => {
+                                    for r in 0..params.batch_size {
+                                        let s_row = super::slice_moe_f32_view(
+                                            scores,
+                                            r * params.n_exp,
+                                            params.n_exp,
+                                        );
+                                        let i_row = super::slice_moe_i32_view(
+                                            topk_indices,
+                                            r * params.k_top,
+                                            params.k_top,
+                                        );
+                                        let w_row = super::slice_moe_f32_view(
+                                            params.topk_weights,
+                                            r * params.k_top,
+                                            params.k_top,
+                                        );
+                                        let launched = if w64_bf16rt {
+                                            gpu.moe_router_softmax_topk_k8_wave64_exact_bf16rt(
+                                                &s_row,
+                                                &i_row,
+                                                &w_row,
+                                                params.n_exp,
+                                                normalize,
+                                            )
+                                        } else {
+                                            gpu.moe_router_softmax_topk_k8_wave64_exact(
+                                                &s_row,
+                                                &i_row,
+                                                &w_row,
+                                                params.n_exp,
+                                                normalize,
+                                            )
+                                        };
+                                        if let Err(e) = launched {
+                                            r_res = Err(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            r_res
+                        }
+                        PrefillFewRowExactRouter::SoftmaxTopkPerRow => {
+                            #[cfg(feature = "moe-oracle")]
+                            super::router_observer::record(
+                                "prefill-row-exact-softmax-topk",
+                                super::router_observer::RouterScoresAfterRoute::Probabilities,
+                                false,
+                            );
+                            gpu.softmax_f32(scores)
+                                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                            let mut r_res = Ok(());
+                            for r in 0..params.batch_size {
+                                let s_row = super::slice_moe_f32_view(
+                                    scores,
+                                    r * params.n_exp,
+                                    params.n_exp,
+                                );
+                                let i_row = super::slice_moe_i32_view(
+                                    topk_indices,
+                                    r * params.k_top,
+                                    params.k_top,
+                                );
+                                let w_row = super::slice_moe_f32_view(
+                                    params.topk_weights,
+                                    r * params.k_top,
+                                    params.k_top,
+                                );
+                                if let Err(e) = gpu.moe_topk_renorm_k8(
+                                    &s_row,
+                                    &i_row,
+                                    &w_row,
+                                    params.n_exp,
+                                    normalize,
+                                ) {
+                                    r_res = Err(e);
+                                    break;
+                                }
+                            }
+                            r_res
+                        }
                     }
                 } else {
                     #[cfg(feature = "moe-oracle")]
@@ -2853,8 +3128,9 @@ pub(super) fn produce_prefill_route<'a>(
                 };
                 result.map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
-            // The grouped router already stores its weights BF16-rounded.
-            if params.recipe.bf16_round_trip() && !grouped {
+            // The grouped router already stores its weights BF16-rounded, as
+            // does the fused BF16 wave router.
+            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt && !w64_bf16rt {
                 gpu.bf16_round_trip_f32(params.topk_weights)
                     .map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
@@ -5340,6 +5616,35 @@ pub fn validate_retained_moe_binding(
     )
 }
 
+/// Validate the full frozen pointer-table mirrors for a retained verify body.
+/// Mutable Prefill remains eager-only and cannot use this proof.
+/// Both complete host mirrors are required: retained bodies bypass the sealer,
+/// so every live entry must still match the mapping bound before capture.
+pub fn validate_retained_frozen_moe_binding(
+    experts: &BoundMoeExperts<'_>,
+    routed_experts: &dyn RoutedExpertWeights,
+    gate_up_ptrs: &GpuTensor,
+    down_ptrs: &GpuTensor,
+    down_awq_ptrs: Option<&GpuTensor>,
+    dtype_tags: Option<&GpuTensor>,
+    host_entries: MoePointerEntries<'_>,
+) -> Result<(), DispatchError> {
+    if routed_experts.mutable_residency().is_some() {
+        return Err(invalid(
+            "mutable residency cannot use the frozen retained MoE binding proof",
+        ));
+    }
+    validate_retained_moe_binding(
+        experts,
+        routed_experts,
+        gate_up_ptrs,
+        down_ptrs,
+        down_awq_ptrs,
+        dtype_tags,
+        Some(host_entries),
+    )
+}
+
 fn validate_live_binding(
     experts: &BoundMoeExperts<'_>,
     routed_experts: Option<&dyn RoutedExpertWeights>,
@@ -6102,7 +6407,7 @@ mod tests {
                 Some(MoePointerEntries {
                     gate_up: &initial.gate_up,
                     down: &initial.down,
-                })
+                }),
             )
             .is_err(),
             "unacquired tables cannot launch"
@@ -6157,7 +6462,7 @@ mod tests {
                 Some(MoePointerEntries {
                     gate_up: &[0xdead, snapshot.gate_up[1]],
                     down: &snapshot.down,
-                })
+                }),
             )
             .is_err(),
             "unapproved host pointer must be rejected"
@@ -6170,7 +6475,7 @@ mod tests {
             &fixture.down_ptrs,
             None,
             None,
-            Some(entries())
+            Some(entries()),
         )
         .is_err());
         let changed = MutableRouted {
@@ -6185,7 +6490,7 @@ mod tests {
             &fixture.down_ptrs,
             None,
             None,
-            Some(entries())
+            Some(entries()),
         )
         .is_err());
         let changed_source = MutableRouted {
@@ -6200,7 +6505,7 @@ mod tests {
             &fixture.down_ptrs,
             None,
             None,
-            Some(entries())
+            Some(entries()),
         )
         .is_err());
 
@@ -6216,13 +6521,91 @@ mod tests {
                 &fixture.down_ptrs,
                 None,
                 None,
-                Some(entries())
+                Some(entries()),
             )
             .is_err(),
             "frozen binding cannot adopt a slot"
         );
         // SAFETY: no GPU work was submitted.
         unsafe { guard.retire_after_gpu_wait() }.unwrap();
+    }
+
+    #[test]
+    fn retained_binding_checks_every_frozen_gate_up_and_down_entry() {
+        let table = ExpertTable::new(
+            [
+                (DType::MQ4G256V2, DType::MQ4G128V2),
+                (DType::MQ3I4G128R256, DType::MQ3I4G128R128),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (gate_up, down))| {
+                ExpertMetadata::new(
+                    index,
+                    0,
+                    index,
+                    ExpertResources::fused(
+                        resource(&format!("gate_up_{index}"), gate_up, &[8, 256]),
+                        resource(&format!("down_{index}"), down, &[4, 256]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect(),
+        )
+        .unwrap();
+        let mut fixture = live_fixture(&table, 0x5A00_0000);
+        let n_experts = table.n_experts();
+        let tag_bytes = n_experts + dtype_tag_tail_bytes(&table).unwrap();
+        fixture.dtype_tags = Some(live_tensor(
+            0x5B00_0000,
+            tag_bytes,
+            &[n_experts],
+            DType::Raw,
+        ));
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        bind_fixture(&table, &mut cache, &fixture);
+        let bound = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let gate_up = fixture
+            .routed
+            .experts
+            .iter()
+            .map(|expert| expert.gate_up.buf.buf.as_ptr() as usize)
+            .collect::<Vec<_>>();
+        let down = fixture
+            .routed
+            .experts
+            .iter()
+            .map(|expert| expert.down.buf.buf.as_ptr() as usize)
+            .collect::<Vec<_>>();
+        let validate = |gate_up: &[usize], down: &[usize], dtype_tags: Option<&GpuTensor>| {
+            validate_retained_frozen_moe_binding(
+                &bound,
+                &fixture.routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                dtype_tags,
+                MoePointerEntries { gate_up, down },
+            )
+        };
+        validate(&gate_up, &down, fixture.dtype_tags.as_ref()).unwrap();
+
+        let missing_tags = validate(&gate_up, &down, None).unwrap_err();
+        assert!(format!("{missing_tags:?}").contains("dtype tag table is missing from the call"));
+
+        let wrong_tags = live_tensor(0x5B00_1000, tag_bytes, &[n_experts], DType::Raw);
+        let wrong_tag = validate(&gate_up, &down, Some(&wrong_tags)).unwrap_err();
+        assert!(format!("{wrong_tag:?}").contains("dtype tag table live buffer identity differs"));
+
+        let mut changed_gate_up = gate_up.clone();
+        *changed_gate_up.last_mut().unwrap() ^= 0x100;
+        assert!(validate(&changed_gate_up, &down, fixture.dtype_tags.as_ref()).is_err());
+
+        let mut changed_down = down.clone();
+        *changed_down.last_mut().unwrap() ^= 0x100;
+        assert!(validate(&gate_up, &changed_down, fixture.dtype_tags.as_ref()).is_err());
     }
 
     fn bound_mutable_cache(
@@ -9898,6 +10281,7 @@ mod tests {
             router_shared_fuse: false,
             exact_wave64_router: false,
             wave64_router: false,
+            router_bf16rt: false,
             down_last_combine: false,
             route,
             ninepath_d4: false,
@@ -11611,5 +11995,169 @@ mod retained_route_identity_tests {
         };
         let fresh: &'static [(u64, String)] = Box::leak(fresh.into_boxed_slice());
         assert!(bound(fresh).unwrap_err().contains("not bound"));
+    }
+
+    #[test]
+    fn prefill_few_row_exact_router_selects_by_arch_and_shape() {
+        use rdna_compute::feature_flags::RouterW64Mode;
+
+        // gfx1151: wave64 exact per row inside few_row_limit, None outside.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            Some(PrefillFewRowExactRouter::Wave64ExactPerRow)
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                8,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Off
+            ),
+            Some(PrefillFewRowExactRouter::Wave64ExactPerRow)
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                9,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        // Non-BF16 recipe or wrong expert/top-k geometry returns None.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                false,
+                8,
+                256,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                10,
+                256,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                128,
+                4,
+                8,
+                true,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        // gfx1100 follows RouterW64Mode: Exact -> wave64 exact, Approx -> None, Off -> softmax+topk.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                true,
+                false,
+                RouterW64Mode::Exact
+            ),
+            Some(PrefillFewRowExactRouter::Wave64ExactPerRow)
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                true,
+                false,
+                RouterW64Mode::Approx
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                true,
+                false,
+                RouterW64Mode::Off
+            ),
+            Some(PrefillFewRowExactRouter::SoftmaxTopkPerRow)
+        );
+        // gfx1201 stays untouched (None); other arches (gfx1150, gfx90c, gfx1036) use softmax+topk.
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                false,
+                true,
+                RouterW64Mode::Exact
+            ),
+            None
+        );
+        assert_eq!(
+            prefill_few_row_exact_router(
+                true,
+                8,
+                256,
+                4,
+                8,
+                false,
+                false,
+                false,
+                RouterW64Mode::Exact
+            ),
+            Some(PrefillFewRowExactRouter::SoftmaxTopkPerRow)
+        );
     }
 }

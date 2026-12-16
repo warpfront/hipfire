@@ -10,7 +10,9 @@ use crate::tables::KernelRegistry;
 use crate::types::*;
 #[allow(unused_imports)]
 use hip_bridge;
-use rdna_compute::tensor_ops::{bf16_scaled_add, Bf16ScaledAdd};
+use rdna_compute::tensor_ops::{
+    bf16_scaled_add, bf16_scaled_add_batched, Bf16ScaledAdd, Bf16ScaledAddBatched,
+};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::cell::OnceCell;
 use std::sync::{LazyLock, OnceLock};
@@ -91,13 +93,13 @@ pub use layer_ops::{
     execute_indexed_attention_arena, execute_indexed_attention_core_rows,
     execute_indexed_attention_uncovered, execute_lm_head, execute_project, execute_row_gather,
     g942_bf16_few_rows_invariant, gdn_qkv_projection_bf16, grouped_depthwise_lanes_admitted,
-    project_weight, project_weights, qsa_projection_hook_installed, reset_qsa_projection_slot,
-    set_qsa_projection_hook, validate_lm_head, BroadcastAddOp, ClearOp, CoreWindow,
-    DenseGroupedTables, EmbeddingOp, GatedDeltaNetOp, GatedShortConvOp, GdnCarryView, GdnEdgeView,
-    GdnRowCapture, GdnTrunkArenas, GroupedDepthwiseOp, HyperNormOp, HyperReadOp, HyperWriteAr,
-    HyperWriteOp, IndexedAttentionMode, IndexedAttentionOp, IndexedAttentionState, LaneAttentionOp,
-    MixerPhase, ProjectLadder, ProjectOp, QsaProjectionHook, QsaSelectGather, QsaSpSelect,
-    QsaTrunkArenas, RowGather, RowGatherOp,
+    indexed_next_lengths, project_weight, project_weights, qsa_projection_hook_installed,
+    reset_qsa_projection_slot, set_qsa_projection_hook, validate_lm_head, BroadcastAddOp, ClearOp,
+    CoreWindow, DenseGroupedTables, EmbeddingOp, GatedDeltaNetOp, GatedShortConvOp, GdnCarryView,
+    GdnEdgeView, GdnRowCapture, GdnTrunkArenas, GroupedDepthwiseOp, HyperNormOp, HyperReadOp,
+    HyperWriteAr, HyperWriteOp, IndexedAttentionMode, IndexedAttentionOp, IndexedAttentionState,
+    LaneAttentionOp, MixerPhase, ProjectLadder, ProjectOp, QsaProjectionHook, QsaSelectGather,
+    QsaSpSelect, QsaTrunkArenas, RowGather, RowGatherOp,
 };
 pub use step_graph::{
     op_kind_of, Alias, OpDecl, OpId, OpKind, ResourceClass, ResourceDecl, ResourceId, SplitRule,
@@ -936,6 +938,96 @@ mod qt53_fallback_tests {
         assert!(decode
             .check_generic_route(Some(MoeRouteCapability::Qt44Qt53Grouped))
             .is_ok());
+    }
+
+    /// Qwen4-35B-A3B (256 experts, top-8, hidden 2048, intermediate 512, qt44 gate/up +
+    /// qt53 down, BF16 router/selector, BF16 or Q8_0 shared expert): the architecture
+    /// declares no sealed-route policy for the geometry, so selection never yields the
+    /// fixed-shape grouped route on any RDNA arch, and the call resolves to the generic
+    /// route (GPU top-8 router, qt53 routed-down typed fallback) for decode, the few-row
+    /// verify windows and prefill, with no refusal. The Flash-Next shape keeps its sealed
+    /// route (`flash_next_route_policy_selection_is_unchanged`).
+    #[test]
+    fn qwen4_35b_geometry_takes_the_generic_route_on_every_rdna_arch() {
+        use crate::families::moe::{sealed_grouped_route_geometry, MoePrefillResolution};
+        let shape_35b = [256, 8, 2048, 512, 2048, 2048, 512];
+        let geometry_35b = MoeRouteGeometry {
+            experts: 256,
+            top_k: 8,
+            hidden: 2048,
+            routed_intermediate: 512,
+            shared_intermediate: 512,
+        };
+        // The declaration predicate: Flash-Next (and its shared K-slices) is sealed, the 35B is not.
+        assert!(sealed_grouped_route_geometry(
+            flash_next_policy(DType::BF16).geometry
+        ));
+        assert!(!sealed_grouped_route_geometry(geometry_35b));
+        for broken in [
+            MoeRouteGeometry {
+                experts: 256,
+                ..flash_next_policy(DType::BF16).geometry
+            },
+            MoeRouteGeometry {
+                top_k: 8,
+                ..flash_next_policy(DType::BF16).geometry
+            },
+            MoeRouteGeometry {
+                hidden: 2048,
+                ..flash_next_policy(DType::BF16).geometry
+            },
+            MoeRouteGeometry {
+                routed_intermediate: 512,
+                ..flash_next_policy(DType::BF16).geometry
+            },
+        ] {
+            assert!(!sealed_grouped_route_geometry(broken), "{broken:?}");
+        }
+
+        for shared in [DType::BF16, DType::Q8_0] {
+            let mut dtypes = fallback_dtypes();
+            let shared_dtypes = dtypes.shared.as_mut().unwrap();
+            shared_dtypes.gate = shared;
+            shared_dtypes.up = shared;
+            shared_dtypes.down = shared;
+            assert!(dtypes.qt53_routed_down_fallback(), "{shared:?}");
+            // No policy: no typed route, on every arch.
+            for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+                let selected = select_grouped_route(
+                    &dtypes, 256, 8, 2048, 512, 512, 2048, 2048, 512, None, false, None, arch,
+                );
+                assert_eq!(selected, None, "{arch} {shared:?}");
+                // The Flash-Next policy still refuses the 35B shape rather than serving it.
+                assert_eq!(
+                    select(&dtypes, Some(flash_next_policy(DType::BF16)), shape_35b),
+                    None
+                );
+                let ctx = crate::context::DispatchCtx::for_test(arch);
+                // Decode: the GPU top-8 route over the qt53 fallback shape, nothing refused.
+                let decode = MoeResolution::resolve_arch(&dtypes, 8, ctx.arch.has_wmma());
+                assert!(decode.use_gpu_topk, "{arch}");
+                assert!(decode.routed_indexable_qt53_f32, "{arch}");
+                assert!(!decode.qt53_fallback_refused, "{arch}");
+                assert!(decode.check_generic_route(None).is_ok(), "{arch}");
+                // Prefill and the few-row verify windows.
+                for (batch, verify) in [(1usize, false), (2, true), (8, true), (512, false)] {
+                    let prefill = MoePrefillResolution::resolve_with_batch_ctx(
+                        &dtypes, &ctx.arch, &ctx.flags, batch, verify, false,
+                    );
+                    assert!(!prefill.qt53_refused, "{arch} batch {batch}");
+                    assert!(
+                        prefill.check_generic_route(None).is_ok(),
+                        "{arch} batch {batch}"
+                    );
+                }
+            }
+            assert!(reject_mq4g128v2_moe(&dtypes).is_ok());
+            assert!(qt53_fallback_operand_refusal(&dtypes, None, false, false, false).is_ok());
+        }
+        // The generic decode route is the top-8 router: top-10 over the same dtypes is the
+        // Flash-Next selector's, not a generic one.
+        let decode = MoeResolution::resolve_arch(&fallback_dtypes(), 10, true);
+        assert!(!decode.use_gpu_topk && decode.qt53_fallback_refused);
     }
 
     /// Inventory of every qt53 routed-down mode and its pure outcome: a typed
@@ -2006,6 +2098,20 @@ fn slice_moe_f32_view(src: &GpuTensor, offset_elems: usize, len_elems: usize) ->
         buf: src.buf.byte_view(byte_offset, byte_len),
         shape: vec![len_elems],
         dtype: DType::F32,
+    }
+}
+
+fn slice_moe_i32_view(src: &GpuTensor, offset_elems: usize, len_elems: usize) -> GpuTensor {
+    let byte_offset = offset_elems
+        .checked_mul(4)
+        .expect("slice_moe_i32_view offset overflow");
+    let byte_len = len_elems
+        .checked_mul(4)
+        .expect("slice_moe_i32_view length overflow");
+    GpuTensor {
+        buf: src.buf.byte_view(byte_offset, byte_len),
+        shape: vec![byte_len],
+        dtype: DType::Raw,
     }
 }
 
@@ -3481,9 +3587,10 @@ fn dispatch_grouped_gemm_role(
         // grouped slot -> `sorted_slot_index` flat (skipped when -1) ->
         // `x_row = flat / x_row_div`, F32 X/Y (:27-28), unweighted F32 grouped
         // rows (:116) that the existing `moe_down_combine_grouped_k8` folds.
-        // A3B m=2048/k=512 is neither the 2560/640 WMMA / twin / O8R16
-        // specialization (rdna-compute moe.rs `gemm_mq4g128v2_moe_grouped_top10`),
-        // so it runs Multirow.
+        // A3B m=2048/k=512 is not the 2560/640 WMMA / twin / O8R16
+        // specialization; on gfx11 at >= 512 tokens (top-8) it takes the F16
+        // WMMA grouped down (rdna-compute `qwen4_moe_down_wmma_35b_applies`),
+        // otherwise it runs Multirow.
         return hip!(gpu.gemm_mq4g128v2_moe_grouped_top10(
             ptrs,
             tile_ids,
@@ -4043,6 +4150,284 @@ mod mixed_dispatch_tests {
         // and assert equality against the per-rank mixed reference.
     }
 }
+
+/// The BF16-recipe shared expert whose router, selector and shared projections all read the
+/// natural (unrotated) activation: a BF16 (or Q8G256) router and selector, BF16, Q8_0 or Q8G256
+/// gate/up (one dtype, no AWQ divide) and a BF16, Q8_0 or Q8G256 down, under the
+/// `shared_after_combine` BF16 recipe. These layers run on the generic route's k8 router and
+/// routed kernels with the shared expert added after the combine, exactly as the sealed grouped
+/// route orders it.
+fn natural_shared_dtypes(
+    recipe: crate::families::moe::MoeRecipe,
+    router: &WeightRef<'_>,
+    selector: &WeightRef<'_>,
+    gate: &WeightRef<'_>,
+    up: &WeightRef<'_>,
+    down: &WeightRef<'_>,
+) -> bool {
+    recipe.bf16_round_trip()
+        && recipe.shared_after_combine()
+        && (router.dtype == selector.dtype && matches!(router.dtype, DType::BF16 | DType::Q8G256))
+        && matches!(gate.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
+        && up.dtype == gate.dtype
+        && matches!(down.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
+        && [router, selector, gate, up, down]
+            .iter()
+            .all(|w| w.awq_scale.is_none())
+}
+
+/// [`natural_shared_dtypes`] of a decode call.
+fn natural_shared_decode(p: &crate::families::moe::MoeParams<'_>) -> bool {
+    p.shared.as_ref().is_some_and(|shared| {
+        natural_shared_dtypes(
+            p.recipe,
+            &p.router,
+            &shared.weights.selector,
+            &shared.weights.gate,
+            &shared.weights.up,
+            &shared.weights.down,
+        )
+    })
+}
+
+/// [`natural_shared_dtypes`] of a prefill call.
+fn natural_shared_prefill(p: &crate::families::moe::MoePrefillParams<'_>) -> bool {
+    p.prelude.shared.as_ref().is_some_and(|shared| {
+        natural_shared_dtypes(
+            p.recipe,
+            &p.prelude.router,
+            &shared.weights.selector,
+            &shared.weights.gate,
+            &shared.weights.up,
+            &shared.weights.down,
+        )
+    })
+}
+
+/// Whether the natural BF16 shared expert of this prefill call runs on the F16 WMMA route over ONE
+/// F16 conversion of `x_norm_batch` shared by the router, the selector and the shared gate/up:
+/// the Qwen4-35B-A3B shape (hidden 2048, 256 experts of top 8, shared intermediate 512), a BF16
+/// router, selector, gate and up of the router's K all admitted by the F16 WMMA route, an F32
+/// activation and more routed rows than the few-row window (verify and decode keep their
+/// row-exact launches). Pure over the call and device, so the router stage and the shared
+/// gate/up stage agree.
+pub(super) fn natural_f16_shared_x(
+    gpu: &Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> bool {
+    let router = &p.prelude.router;
+    p.gate_up_k == 2048
+        && p.mi == 512
+        && p.n_exp == 256
+        && p.k_top == 8
+        && p.x_norm_batch.dtype == DType::F32
+        && gpu.route_rows(p.batch_size) > gpu.few_row_limit()
+        && !layer_ops::wide_exact_rows(gpu, p.batch_size)
+        && router.dtype == DType::BF16
+        && natural_shared_prefill(p)
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            [
+                &shared.weights.selector,
+                &shared.weights.gate,
+                &shared.weights.up,
+            ]
+            .iter()
+            .all(|w| w.dtype == DType::BF16 && w.k == router.k)
+                && shared.weights.gate.m == shared.intermediate
+                && shared.weights.up.m == shared.intermediate
+        })
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            [
+                router,
+                &shared.weights.selector,
+                &shared.weights.gate,
+                &shared.weights.up,
+            ]
+            .iter()
+            .all(|w| gpu.qwen4_f16_wmma_applies(w.buf, w.k, p.batch_size))
+        })
+}
+
+/// The Q8G256 counterpart of [`natural_few_row_gate_side_x4`]: the Qwen4-35B-A3B verify at
+/// 2..=[`rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS`] route rows (exact gfx1201 / gfx1151) whose
+/// router, selector and shared gate/up are all the Q8G256 decode copies projects the four as ONE
+/// four-part `gemv_q8g_multi` launch in the shared gate/up stage, as the one-row decode does (each
+/// output row bitwise its own single-matrix launch's); the router stage then leaves its projection
+/// to that launch. Pure over the call and device, so both stages agree.
+pub(super) fn q8g_few_row_gate_side(
+    gpu: &Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> bool {
+    let router = &p.prelude.router;
+    let rows = gpu.route_rows(p.batch_size);
+    (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151())
+        && (2..=rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&rows)
+        && rows == p.batch_size
+        && p.x_norm_batch.dtype == DType::F32
+        && p.prelude.router_logits.dtype == DType::F32
+        && gpu.flags.dump_hidden.is_none()
+        && !matches!(
+            p.prelude.route,
+            sealed_moe::PrefillRouteMode::AdoptRoot { .. }
+        )
+        && router.dtype == DType::Q8G256
+        && router.awq_scale.is_none()
+        && natural_shared_prefill(p)
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            let w = &shared.weights;
+            [&w.selector, &w.gate, &w.up]
+                .iter()
+                .all(|m| m.dtype == DType::Q8G256 && m.k == router.k)
+                && w.gate.m == w.up.m
+                && [shared.scalar, shared.gate_out, shared.up_out]
+                    .iter()
+                    .all(|t| t.dtype == DType::F32)
+                && [router, &w.selector, &w.gate, &w.up]
+                    .iter()
+                    .all(|m| Gpu::gemv_q8g_multi_admits(m.m, m.k, rows))
+        })
+}
+
+/// Whether the generic grouped prefill call of the natural BF16 shared expert (the Qwen4-35B-A3B
+/// verify at 2..=[`rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS`] route rows, exact gfx1201)
+/// projects the router, the selector and the shared gate/up as ONE few-row BF16 x4 launch in the
+/// shared gate/up stage (`project_weights`: the four members read one K of `x_norm_batch`, each
+/// output bitwise its own single-matrix launch's) instead of four launches. The router stage then
+/// leaves its projection to that launch: the stages are adjacent in the lowering and nothing in
+/// between reads the logits or writes the activation. Pure over the call and device, so the
+/// router stage and the shared gate/up stage agree. Every member must be BF16, so a call that
+/// binds the Q8G256 decode copies (`DecodeCopyKind::Q8g`) never takes it: those run their own
+/// multi-segment launch in the shared gate/up stage.
+pub(super) fn natural_few_row_gate_side_x4(
+    gpu: &Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> bool {
+    let router = &p.prelude.router;
+    let rows = gpu.route_rows(p.batch_size);
+    gpu.arch_caps.is_gfx1201()
+        && (2..=rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&rows)
+        && rows == p.batch_size
+        && p.x_norm_batch.dtype == DType::F32
+        && p.prelude.router_logits.dtype == DType::F32
+        && gpu.flags.dump_hidden.is_none()
+        && !matches!(
+            p.prelude.route,
+            sealed_moe::PrefillRouteMode::AdoptRoot { .. }
+        )
+        && router.dtype == DType::BF16
+        && router.awq_scale.is_none()
+        && natural_shared_prefill(p)
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            let w = &shared.weights;
+            [&w.selector, &w.gate, &w.up]
+                .iter()
+                .all(|m| m.dtype == DType::BF16 && m.k == router.k)
+                && [shared.scalar, shared.gate_out, shared.up_out]
+                    .iter()
+                    .all(|t| t.dtype == DType::F32)
+                && [router, &w.selector, &w.gate, &w.up]
+                    .iter()
+                    .all(|m| !gpu.qwen4_f16_wmma_applies(m.buf, m.k, p.batch_size))
+        })
+}
+
+/// Whether the Qwen4-35B-A3B natural shared expert of this prefill call runs the INT8 route
+/// ([`Gpu::qwen4_shared_i8_applies`]: exact gfx1201, eager, BF16 weights with 16-byte aligned bases,
+/// `hidden % 256`, `intermediate % 128`, at least `QWEN4_F16_WMMA_MIN_TOKENS` route rows) that the
+/// sealed Flash-Next route already runs: the F16 WMMA route's gate and up (and its activation and
+/// down) become the INT8 gate/up GEMM with the SwiGLU epilogue (BF16 hidden in `gate_out`'s
+/// bytes), the FWHT-128 + A8 quantization of that hidden into `rotated`'s bytes (with the
+/// selector's sigmoid in place) and the INT8 down GEMM into the same F32 rows the F16 down
+/// produced. Numeric, KLD-gated: int8 weights and activations with per-128 scales, not bytewise the
+/// F16 route. The selector still reads the router's F16 conversion
+/// ([`natural_f16_shared_x`], whose Qwen4-35B-A3B geometry is this route's geometry). A BF16 down
+/// of the shared intermediate's width into the call's residual width, and no collector that reads
+/// the F32 shared intermediate the INT8 route never materializes. Pure over the call and device,
+/// so the gate/up, activation and down stages agree.
+pub(super) fn natural_shared_i8(gpu: &Gpu, p: &crate::families::moe::MoePrefillParams<'_>) -> bool {
+    natural_f16_shared_x(gpu, p)
+        && !shared_down_collectors_active(gpu)
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            let w = &shared.weights;
+            w.down.dtype == DType::BF16
+                && w.down.k == shared.intermediate
+                && w.down.m == p.down_m
+                && w.down.awq_scale.is_none()
+                && gpu.qwen4_shared_i8_applies(
+                    &qt44_qt53_prefill::shared_i8_weights(shared),
+                    p.batch_size,
+                )
+        })
+}
+
+/// The Qwen4-35B-A3B row-folded MoE tail ([`moe_program::MoeStepState`]'s `a3b_row_fold_applies`): the
+/// natural-basis BF16 shared down projection into F32 rows (as [`prefill_shared_down_stage`]'s
+/// natural arm leaves them), then one row kernel per token that combines the admitted IU4 grouped
+/// rows (`moe_down_combine_grouped_bf16in_v2_pm`'s law into a zero target), applies the source BF16
+/// scaled add, writes the paired HC write `hc` into the BF16 streams and runs the next read's
+/// norm and its paired write's gate projection. Bytewise the combine + shared down + scaled add +
+/// `hyper_write` + next `hyper_norm_gate_outputs` chain it replaces.
+fn prefill_shared_down_row_fold_k8(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    plan: &moe_program::ExpertIu4Plan,
+    hc: &qt44_qt53_prefill::HcSharedDown,
+    next: &qt44_qt53_prefill::HcRowFoldNext,
+) -> Result<(), DispatchError> {
+    expert_iu4_require_plan(p, plan)?;
+    let shared = p
+        .prelude
+        .shared
+        .as_ref()
+        .ok_or_else(|| DispatchError::Hip("shared down requires shared weights".into()))?;
+    let down = &shared.weights.down;
+    let y = expert_iu4_bf16_view(
+        p.y_down_grouped,
+        plan.grouped_rows,
+        plan.hidden,
+        "down rows",
+    )?;
+    // The shared rows land in the reused routed scratch (never a residual), like the natural arm.
+    let rows = GpuTensor {
+        buf: unsafe { p.down_expanded.buf.alias() },
+        shape: vec![p.batch_size * p.down_m],
+        dtype: DType::F32,
+    };
+    // The next read's F16 row lives in the shared F16 scratch, which the shared-down GEMM's own
+    // F16 input also uses (dead once the GEMM ran): size it first so nothing reallocates under
+    // the GEMM.
+    let x16 = hip!(gpu.qwen4_f16_x_scratch(hc.rows * 4 * hc.hidden))?;
+    if natural_shared_i8(gpu, p) {
+        // The INT8 route's A8 blocks (in `rotated`'s bytes) into the same F32 rows.
+        hip!(gpu.qwen4_shared_i8_down(
+            &qt44_qt53_prefill::shared_i8_weights(shared),
+            shared.rotated,
+            &rows,
+            p.batch_size,
+        ))?;
+    } else {
+        qt44_qt53_prefill::batch_projection(gpu, down, shared.rotated, &rows, p.batch_size)?;
+    }
+    hip!(
+        gpu.hc_row_fold_moe_k8_gfx1201(&rdna_compute::hc_row_fold::HcRowFoldMoeK8Gfx1201 {
+            grouped_down: &y,
+            inverse_perm: p.inverse_perm,
+            topk_weights: p.topk_weights,
+            shared_f32: &rows,
+            selector: shared.scalar,
+            streams: &hc.streams,
+            gates: &hc.gates,
+            norm_weight: &next.norm_weight,
+            gate_weight: &next.gate_weight,
+            next_gates: &next.next_gates,
+            normalized_f16: &x16,
+            rows: hc.rows,
+            hidden: hc.hidden,
+            grouped_rows: plan.grouped_rows,
+        })
+    )
+}
+
 fn prefill_shared_gemm_key(dtype: DType) -> Option<KernelKey> {
     Some(match dtype {
         DType::Q8_0 => KernelKey::GemmQ8_0BatchedChunked,
@@ -4135,6 +4520,7 @@ pub(super) fn prefill_shared_gate_up_stage(
     gpu: &mut Gpu,
     p: &crate::families::moe::MoePrefillParams<'_>,
     prepared: Option<&rdna_compute::scratch::Int4MmqPrepared>,
+    x16: Option<&GpuTensor>,
 ) -> Result<(), DispatchError> {
     reject_fp8_moe_unless_routed(&p.dtypes, p.route_policy.map(|policy| policy.capability))?;
     let shared =
@@ -4176,6 +4562,151 @@ pub(super) fn prefill_shared_gate_up_stage(
         return Err(DispatchError::Hip(
             "shared gate/up received a prepared IU4 token but the route is not admitted".into(),
         ));
+    }
+    if natural_shared_prefill(p) {
+        if natural_f16_shared_x(gpu, p) {
+            // The 35B BF16 shared expert: the selector (one row, the exact multirow kernel) and the
+            // gate/up WMMA GEMMs read one F16 conversion of `x_norm_batch`: the router stage's, when
+            // it left it in `x16`, else the one this launch converts. Bytes of three separate
+            // projections (each of which converted the same activation again).
+            if natural_shared_i8(gpu, p) {
+                // INT8 shared expert (the sealed Flash-Next route's, now on the 35B geometry): the
+                // selector alone on the F16 group (off the router's conversion), then the INT8 gate/up
+                // GEMM, whose A8 producer quantizes the F32 `x_norm_batch` itself and whose SwiGLU
+                // epilogue leaves the BF16 hidden in `gate_out`'s bytes.
+                let selector = &shared.weights.selector;
+                let launched = gpu
+                    .gemm_bf16_xf32_f16_wmma_qwen4_groups_x16(
+                        &[&[(selector.buf, shared.scalar, selector.m)]],
+                        p.x_norm_batch,
+                        x16,
+                        selector.k,
+                        n,
+                    )
+                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                if !launched {
+                    return Err(DispatchError::Hip(
+                        "natural shared selector F16 WMMA route admitted but the GPU declined"
+                            .into(),
+                    ));
+                }
+                return gpu
+                    .qwen4_shared_i8_gate_up(
+                        &qt44_qt53_prefill::shared_i8_weights(shared),
+                        p.x_norm_batch,
+                        shared.gate_out,
+                        n,
+                    )
+                    .map_err(|e| DispatchError::Hip(e.to_string()));
+            }
+            let (selector, gate, up) = (
+                &shared.weights.selector,
+                &shared.weights.gate,
+                &shared.weights.up,
+            );
+            let launched = gpu
+                .gemm_bf16_xf32_f16_wmma_qwen4_groups_x16(
+                    &[&[
+                        (selector.buf, shared.scalar, selector.m),
+                        (gate.buf, shared.gate_out, gate.m),
+                        (up.buf, shared.up_out, up.m),
+                    ]],
+                    p.x_norm_batch,
+                    x16,
+                    selector.k,
+                    n,
+                )
+                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+            if !launched {
+                return Err(DispatchError::Hip(
+                    "natural shared gate/up F16 WMMA route admitted but the GPU declined".into(),
+                ));
+            }
+            return Ok(());
+        }
+        if x16.is_some() {
+            return Err(DispatchError::Hip(
+                "natural shared gate/up received an F16 X but the route is not admitted".into(),
+            ));
+        }
+        // Exact gfx1201, 2..=8 route rows: the router, the selector and the shared gate/up are
+        // ONE few-row BF16 x4 launch (the router stage left its projection to this one).
+        if natural_few_row_gate_side_x4(gpu, p) {
+            return layer_ops::project_weights(
+                gpu,
+                p.x_norm_batch,
+                n,
+                None,
+                &[
+                    (&p.prelude.router, p.prelude.router_logits),
+                    (&shared.weights.selector, shared.scalar),
+                    (&shared.weights.gate, shared.gate_out),
+                    (&shared.weights.up, shared.up_out),
+                ],
+            );
+        }
+        // BF16 recipe: the selector and the shared gate/up are batched projections of the
+        // natural activation (BF16 rows through the native BF16 x F32 GEMM, a Q8_0 gate/up
+        // pair through the batched Q8_0 GEMM). Their readers round what they read.
+        let (selector, gate, up) = (
+            &shared.weights.selector,
+            &shared.weights.gate,
+            &shared.weights.up,
+        );
+        if q8g_few_row_gate_side(gpu, p) {
+            // Exact gfx1201 / gfx1151, 2..=8 route rows, every member a Q8G256 decode copy: the router (its
+            // stage left the projection to this launch), the selector and the shared gate/up are
+            // ONE four-part launch, as the one-row decode runs them.
+            let router = &p.prelude.router;
+            let parts = [
+                (router.buf, p.prelude.router_logits, router.m),
+                (selector.buf, shared.scalar, selector.m),
+                (gate.buf, shared.gate_out, gate.m),
+                (up.buf, shared.up_out, up.m),
+            ];
+            hip!(gpu.gemv_q8g_multi(&parts, p.x_norm_batch, gate.k, n))?;
+            return Ok(());
+        }
+        if gate.dtype == DType::Q8G256
+            && gate.m == up.m
+            && gate.k == up.k
+            && selector.k == gate.k
+            && Gpu::gemv_q8g_multi_admits(gate.m, gate.k, n)
+            && gpu.route_rows(n) <= gpu.few_row_limit()
+        {
+            // The Q8G256 decode copies (exact gfx1201 / gfx1151) of the shared gate and up read the same
+            // rows: one launch, each output row bitwise the one-row launch's. A Q8G256 selector
+            // rides it; a BF16 one keeps its own projection.
+            let q8g_selector = selector.dtype == DType::Q8G256;
+            if !q8g_selector {
+                qt44_qt53_prefill::batch_projection(
+                    gpu,
+                    selector,
+                    p.x_norm_batch,
+                    shared.scalar,
+                    n,
+                )?;
+            }
+            let selector_part = (selector.buf, shared.scalar, selector.m);
+            let gate_part = (gate.buf, shared.gate_out, gate.m);
+            let up_part = (up.buf, shared.up_out, up.m);
+            let parts = [gate_part, up_part, selector_part];
+            hip!(gpu.gemv_q8g_multi(
+                &parts[..if q8g_selector { 3 } else { 2 }],
+                p.x_norm_batch,
+                gate.k,
+                n,
+            ))?;
+        } else {
+            for (weight, out) in [
+                (selector, shared.scalar),
+                (gate, shared.gate_out),
+                (up, shared.up_out),
+            ] {
+                qt44_qt53_prefill::batch_projection(gpu, weight, p.x_norm_batch, out, n)?;
+            }
+        }
+        return Ok(());
     }
     let selector_x = match shared.weights.selector.dtype {
         DType::Q8_0 | DType::F32 => p.x_norm_batch,
@@ -4652,6 +5183,32 @@ fn prefill_shared_activation_stage(
             DispatchError::Hip("shared activation requires shared weights".into())
         })?;
     let down = &shared.weights.down;
+    if natural_shared_prefill(p) {
+        if natural_shared_i8(gpu, p) {
+            // The INT8 gate/up GEMM left the BF16 SwiGLU hidden in `gate_out`: FWHT-128 + A8
+            // blocks into `rotated`'s bytes, the selector's round trip and sigmoid in place.
+            gpu.qwen4_shared_i8_hidden(
+                &qt44_qt53_prefill::shared_i8_weights(shared),
+                shared.gate_out,
+                shared.rotated,
+                shared.scalar,
+                p.batch_size,
+            )
+            .map_err(|e| DispatchError::Hip(e.to_string()))?;
+            return Ok(None);
+        }
+        // BF16 recipe: SwiGLU of the rounded gate/up in the natural basis (no rotation for a
+        // BF16 or Q8_0 down) with the selector's round trip and sigmoid in the same launch.
+        let live = p.batch_size * shared.intermediate;
+        let (gate, up, hidden) = (
+            shared.gate_out.sub_offset(0, live),
+            shared.up_out.sub_offset(0, live),
+            shared.rotated.sub_offset(0, live),
+        );
+        gpu.shared_expert_activation_bf16_f32(&gate, &up, &hidden, shared.scalar, p.batch_size)
+            .map_err(|e| DispatchError::Hip(e.to_string()))?;
+        return Ok(None);
+    }
     if prefill_shared_down_producer_fused_admitted(gpu, p) {
         let (k, n) = (shared.intermediate, p.batch_size);
         let reservation = gpu
@@ -4722,6 +5279,35 @@ fn prefill_shared_down_stage(
         shape: vec![p.batch_size * dim],
         dtype: DType::F32,
     };
+    if natural_shared_prefill(p) {
+        // BF16-recipe shared down over the natural-basis activation the shared activation
+        // stage left in `rotated`: the projection into F32 rows, then the source BF16 scaled
+        // add (it rounds the residual, the rows and the selector it reads).
+        let out = down_tmp();
+        if natural_shared_i8(gpu, p) {
+            // The A8 blocks of the hidden the activation stage left in `rotated`'s bytes.
+            gpu.qwen4_shared_i8_down(
+                &qt44_qt53_prefill::shared_i8_weights(shared),
+                shared.rotated,
+                &out,
+                p.batch_size,
+            )
+            .map_err(|e| DispatchError::Hip(e.to_string()))?;
+        } else {
+            qt44_qt53_prefill::batch_projection(gpu, down, shared.rotated, &out, p.batch_size)?;
+        }
+        return bf16_scaled_add_batched(
+            gpu,
+            &Bf16ScaledAddBatched {
+                residual: p.routed_out.unwrap_or(p.x_batch),
+                value: &out,
+                scalar: shared.scalar,
+                rows: p.batch_size,
+                elements: dim,
+            },
+        )
+        .map_err(|error| DispatchError::Hip(error.to_string()));
+    }
     match down.dtype {
         DType::MQ4G256 => gpu
             .gemv_hfq4g256_residual_sigmoid_scaled_gpu_batched(
@@ -4908,6 +5494,7 @@ fn decode_gate_side_stage(
     shared_gate: &GpuTensor,
     shared_up: &GpuTensor,
     route: Option<MoeRouteCapability>,
+    router_bf16rt: bool,
 ) -> Result<(), DispatchError> {
     reject_fp8_moe_unless_routed(&p.dtypes, route)?;
     check_qt53_decode_fallback(p, route)?;
@@ -4984,12 +5571,17 @@ fn decode_gate_side_stage(
                 shared_up_w.m,
                 p.router.k,
             ))?;
-        } else if route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
+        } else if (route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
+            || natural_shared_decode(p))
             && [&p.router, shared_expert_gate, shared_gate_w, shared_up_w]
                 .iter()
                 .all(|w| w.awq_scale.is_none() && w.k == p.router.k)
-            && [p.router.dtype, shared_expert_gate.dtype] == [DType::BF16; 2]
-            && matches!(shared_gate_w.dtype, DType::BF16 | DType::Q8_0)
+            && p.router.dtype == shared_expert_gate.dtype
+            && matches!(p.router.dtype, DType::BF16 | DType::Q8G256)
+            && matches!(
+                shared_gate_w.dtype,
+                DType::BF16 | DType::Q8_0 | DType::Q8G256
+            )
             && shared_up_w.dtype == shared_gate_w.dtype
         {
             // Router, selector and shared gate/up are projections of the same
@@ -4997,11 +5589,37 @@ fn decode_gate_side_stage(
             // would: the BF16 ones share one launch, a Q8_0 gate/up pair
             // (recipe r2) shares another.
             let bf16_shared = shared_gate_w.dtype == DType::BF16;
-            // Exact gfx1151 decode (flag `qwen4_decode_head_fuse`): with a Q8_0
-            // gate/up pair at K = 2560 the two launches become one, every
-            // output row the incumbent's bitwise. Never under a recorder or a
-            // graph capture.
-            if !bf16_shared
+            let q8g_shared = shared_gate_w.dtype == DType::Q8G256;
+            if p.router.dtype == DType::Q8G256 {
+                // The Q8G256 router and selector (exact gfx1201 / gfx1151) with the shared gate and up: the
+                // four projections of the natural activation in one launch, each output row
+                // bitwise the one-row Q8G256 GEMV's.
+                if !q8g_shared
+                    || shared_gate_w.m != shared_up_w.m
+                    || ![&p.router, shared_expert_gate, shared_gate_w, shared_up_w]
+                        .iter()
+                        .all(|w| Gpu::gemv_q8g_multi_admits(w.m, w.k, 1))
+                {
+                    return Err(DispatchError::UnsupportedVariant {
+                        family: "moe",
+                        variant: "q8g256-gate-side-shape",
+                        arch: "",
+                        quant: "Q8G256",
+                    });
+                }
+                hip!(gpu.gemv_q8g_multi(
+                    &[
+                        (p.router.buf, p.router_logits, p.router.m),
+                        (shared_expert_gate.buf, scalar_buf, shared_expert_gate.m),
+                        (shared_gate_w.buf, shared_gate, shared_gate_w.m),
+                        (shared_up_w.buf, shared_up, shared_up_w.m),
+                    ],
+                    p.x_norm,
+                    p.router.k,
+                    1,
+                ))?;
+            } else if !bf16_shared
+                && !q8g_shared
                 && gpu.flags.qwen4_decode_head_fuse_enabled()
                 && p.batch_size == 1
                 && p.router.k == 2560
@@ -5015,6 +5633,9 @@ fn decode_gate_side_stage(
                 && p.ep_mode == crate::families::moe::MoeEpMode::None
                 && p.ep_row_gather.is_none()
             {
+                // Exact gfx1151 decode (flag `qwen4_decode_head_fuse`): with a Q8_0 gate/up pair
+                // at K = 2560 the two launches become one, every output row the incumbent's
+                // bitwise. Never under a recorder or a graph capture.
                 hip!(gpu.gemv_bf16_xf32_x2_q8_0_k2560_staged_pair(
                     [
                         (p.router.buf, p.router_logits, p.router.m),
@@ -5040,7 +5661,29 @@ fn decode_gate_side_stage(
                     p.x_norm,
                     p.router.k,
                 ))?;
-                if !bf16_shared {
+                if q8g_shared {
+                    // The Q8G256 decode copies (exact gfx1201 / gfx1151): the shared gate and up in one
+                    // launch, each row bitwise the one-row Q8G256 GEMV's.
+                    if shared_gate_w.m != shared_up_w.m
+                        || !Gpu::gemv_q8g_multi_admits(shared_gate_w.m, shared_gate_w.k, 1)
+                    {
+                        return Err(DispatchError::UnsupportedVariant {
+                            family: "moe",
+                            variant: "q8g256-shared-gate-up-shape",
+                            arch: "",
+                            quant: "Q8G256",
+                        });
+                    }
+                    hip!(gpu.gemv_q8g_multi(
+                        &[
+                            (shared_gate_w.buf, shared_gate, shared_gate_w.m),
+                            (shared_up_w.buf, shared_up, shared_up_w.m),
+                        ],
+                        p.x_norm,
+                        shared_gate_w.k,
+                        1,
+                    ))?;
+                } else if !bf16_shared {
                     hip!(gpu.gemv_q8_0_pair(
                         shared_gate_w.buf,
                         shared_up_w.buf,
@@ -5180,10 +5823,20 @@ fn decode_gate_side_stage(
         // traffic of the one live row, so each boundary is bound to the extent
         // its consumer actually reads: one router row (n_exp), the selector's
         // single scalar, and the already-live-sized shared gate/up slices.
-        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.router_logits, 0, p.n_exp)))?;
-        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(scalar_buf, 0, 1)))?;
-        hip!(gpu.bf16_round_trip_f32(shared_gate))?;
-        hip!(gpu.bf16_round_trip_f32(shared_up))?;
+        //
+        // The router rounds its own logits when the fused BF16 router
+        // (`router_bf16rt`) runs, and the natural shared activation
+        // (`shared_expert_activation_bf16_f32`) rounds the selector and the
+        // shared gate/up as it reads them (its only reader of the three), so
+        // those boundaries owe no pass here.
+        if !router_bf16rt {
+            hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.router_logits, 0, p.n_exp)))?;
+        }
+        if !(natural_shared_decode(p) && !p.skip_shared) {
+            hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(scalar_buf, 0, 1)))?;
+            hip!(gpu.bf16_round_trip_f32(shared_gate))?;
+            hip!(gpu.bf16_round_trip_f32(shared_up))?;
+        }
     }
     Ok(())
 }
@@ -5197,6 +5850,7 @@ fn decode_route_gpu_stage(
     exact_wave64_router: bool,
     wave64_router: bool,
     route: Option<MoeRouteCapability>,
+    router_bf16rt: bool,
 ) -> Result<(), DispatchError> {
     reject_fp8_moe_unless_routed(&p.dtypes, route)?;
     check_qt53_decode_fallback(p, route)?;
@@ -5309,29 +5963,53 @@ fn decode_route_gpu_stage(
             router_observer::record(
                 "decode-fused-wave64-exact",
                 router_observer::RouterScoresAfterRoute::Logits,
-                false,
+                router_bf16rt,
             );
-            hip!(gpu.moe_router_softmax_topk_k8_wave64_exact(
-                p.router_logits,
-                p.topk_indices,
-                p.topk_weights,
-                p.n_exp,
-                p.norm_topk_prob
-            ))?;
+            if router_bf16rt {
+                // Rounds the logits as it reads them and the weights as it
+                // stores them: the in-place passes around the plain launch.
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_exact_bf16rt(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            } else {
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_exact(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            }
         } else if wave64_router {
             #[cfg(feature = "moe-oracle")]
             router_observer::record(
                 "decode-fused-wave64",
                 router_observer::RouterScoresAfterRoute::Logits,
-                false,
+                router_bf16rt,
             );
-            hip!(gpu.moe_router_softmax_topk_k8_wave64(
-                p.router_logits,
-                p.topk_indices,
-                p.topk_weights,
-                p.n_exp,
-                p.norm_topk_prob
-            ))?;
+            if router_bf16rt {
+                // Rounds the logits as it reads them and the weights as it
+                // stores them: the in-place passes around the plain launch.
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_bf16rt(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            } else {
+                hip!(gpu.moe_router_softmax_topk_k8_wave64(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            }
         } else {
             #[cfg(feature = "moe-oracle")]
             router_observer::record(
@@ -5350,6 +6028,7 @@ fn decode_route_gpu_stage(
         }
         // The grouped top-10 router stores its weights BF16-rounded itself.
         if p.recipe.bf16_round_trip()
+            && !router_bf16rt
             && !route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
         {
             // Only the selected slots are live; scratch may be prefill-sized.
@@ -5384,7 +6063,9 @@ fn decode_shared_down_stage(
     // still ran above (fused with the router GEMV) — only the down/accumulate
     // is skipped here. Accumulates into `out_target` (= the EP partial when
     // `routed_out` is set, else `x_residual`).
-    if route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped) && !p.skip_shared {
+    if (route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped) || natural_shared_decode(p))
+        && !p.skip_shared
+    {
         #[cfg(feature = "deltanet")]
         {
             // Single-row decode consumes only selector scalar[0] for the
@@ -5409,6 +6090,30 @@ fn decode_shared_down_stage(
             }
             static GEMV_QT44_QT53_SHARED_DOWN: LazyLock<GemvFamily> =
                 LazyLock::new(GemvFamily::new);
+            if shared_down_w.dtype == DType::Q8G256 {
+                // The Q8G256 decode copy (exact gfx1201 / gfx1151): the GEMV folded into the residual by
+                // the same BF16 scaled add, one launch, bitwise the GEMV + `bf16_scaled_add`.
+                if !p.recipe.bf16_round_trip()
+                    || shared_down_w.awq_scale.is_some()
+                    || !Gpu::gemv_q8g_sadd_admits(shared_down_w.m, shared_down_w.k)
+                {
+                    return Err(DispatchError::UnsupportedVariant {
+                        family: "moe",
+                        variant: "q8g256-shared-down-shape",
+                        arch: "",
+                        quant: "Q8G256",
+                    });
+                }
+                hip!(gpu.gemv_q8g_sadd(
+                    shared_down_w.buf,
+                    &shared_hid,
+                    out_target,
+                    scalar_buf,
+                    shared_down_w.m,
+                    shared_down_w.k,
+                ))?;
+                return Ok(());
+            }
             if p.recipe.bf16_round_trip()
                 && shared_down_w.dtype == DType::BF16
                 && shared_down_w.awq_scale.is_none()
@@ -5719,6 +6424,21 @@ fn decode_gate_up_stage(
         // the misread is silent — fluent text, wrong numbers. Match on the
         // gate_up dtype (not only the coupled flag) so a split pair still
         // selects the V2 gate decoder.
+        if p.recipe.bf16_round_trip() && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151())
+        {
+            // The BF16 recipe's gate/up storage boundaries ride the GEMV's
+            // store (bitwise the plain launch + the two round trips below).
+            hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt(
+                p.expert_gate_up_ptrs,
+                p.topk_indices,
+                xr,
+                p.gate_batch,
+                p.up_batch,
+                2 * p.mi,
+                gate_up_k,
+            ))?;
+            return Ok(());
+        }
         hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed(
             p.expert_gate_up_ptrs,
             p.topk_indices,
@@ -6120,17 +6840,35 @@ fn decode_down_stage(
         // down GEMVs and the ascending-slot weighted fold into `out_target`
         // (single owner per row), so the shared combine below is skipped like
         // every other ninepath arm. Byte-exact with the sequence it replaces.
-        hip!(gpu.gemv_mq4g128v2_moe_ninepath_d4(
-            p.expert_down_ptrs,
-            p.topk_indices,
-            p.topk_weights,
-            p.gate_batch,
-            p.up_batch,
-            out_target,
-            down_m,
-            down_k,
-            p.n_exp,
-        ))?;
+        // The BF16 recipe (Qwen4) takes the `_bf16rt` twin: it rounds the rotated
+        // activation and each slot output to BF16 where the chain's
+        // `bf16_round_trip_f32` launches do, and leaves `out` unrounded because
+        // the shared add that follows rounds the residual it reads.
+        if p.recipe.bf16_round_trip() {
+            hip!(gpu.gemv_mq4g128v2_moe_ninepath_d4_bf16rt(
+                p.expert_down_ptrs,
+                p.topk_indices,
+                p.topk_weights,
+                p.gate_batch,
+                p.up_batch,
+                out_target,
+                down_m,
+                down_k,
+                p.n_exp,
+            ))?;
+        } else {
+            hip!(gpu.gemv_mq4g128v2_moe_ninepath_d4(
+                p.expert_down_ptrs,
+                p.topk_indices,
+                p.topk_weights,
+                p.gate_batch,
+                p.up_batch,
+                out_target,
+                down_m,
+                down_k,
+                p.n_exp,
+            ))?;
+        }
     } else if p.dtypes.routed_down == DType::MQ4G128V2 {
         // qwen35 qt53 routed-down typed fallback: unweighted F32 expanded rows
         // `[k, hidden]` for the live `p.k` slots (the launcher's runtime k_top);
@@ -6820,7 +7558,8 @@ fn decode_combine_stage(
     // The grouped route's shared stage then adds into this same target with
     // `bf16_scaled_add`, which rounds the residual it reads: the round trip is
     // owed only when nothing follows (mirrors the grouped prefill combine).
-    let shared_add_follows = route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
+    let shared_add_follows = (route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
+        || natural_shared_decode(p))
         && p.recipe.shared_after_combine()
         && !p.skip_shared
         && p.ep_mode == crate::families::moe::MoeEpMode::None;
@@ -7572,6 +8311,16 @@ fn expert_iu4_require_plan(
     Ok(())
 }
 
+/// Whether the call's admitted capability computes the A8 (int8 per-128 activation) numerics:
+/// the stages launch the int8 producers and signed-IU8 GEMMs of `qwen4_moe_ep_a8` over the same
+/// operands, tile contracts and BF16 grouped rows as the A4 chain (the combine stage is shared).
+fn expert_iu4_is_a8(p: &crate::families::moe::MoePrefillParams<'_>) -> bool {
+    p.expert_iu4.is_some_and(|(spec, _)| {
+        spec.numerics
+            == crate::families::moe_expert_iu4::ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine
+    })
+}
+
 /// F32 `x_norm_batch` (not `x_rot_batch`) -> FWHT256/C2 A4 -> symmetric gate/up
 /// with the SwiGLU epilogue into BF16 `y_gate_up_grouped [grouped_rows, I]`.
 fn prefill_expert_iu4_gate_up_stage(
@@ -7586,6 +8335,21 @@ fn prefill_expert_iu4_gate_up_stage(
         plan.intermediate,
         "gate/up rows",
     )?;
+    if expert_iu4_is_a8(p) {
+        let xq = hip!(gpu.qwen4_moe_rotate256_i8(p.x_norm_batch, plan.hidden, plan.rows))?;
+        return hip!(gpu.gemm_qwen4_moe_gate_up_silu_a8_sym(
+            p.expert_gate_up_ptrs,
+            p.expert_tile_ids,
+            p.sorted_slot_index,
+            &xq,
+            &y,
+            2 * plan.intermediate,
+            plan.hidden,
+            plan.k_top,
+            plan.grouped_rows,
+            plan.rows,
+        ));
+    }
     let xq = hip!(gpu.qwen4_moe_rotate256_i4(p.x_norm_batch, plan.hidden, plan.rows))?;
     hip!(gpu.gemm_qwen4_moe_gate_up_silu_iu4_sym(
         p.expert_gate_up_ptrs,
@@ -7623,6 +8387,27 @@ fn prefill_expert_iu4_down_stage(
         plan.hidden,
         "down rows",
     )?;
+    if expert_iu4_is_a8(p) {
+        let xq = hip!(gpu.qwen4_moe_rotate128_i8(
+            &h,
+            p.sorted_slot_index,
+            plan.intermediate,
+            plan.grouped_rows,
+            plan.total_slots,
+        ))?;
+        return hip!(gpu.gemm_qwen4_moe_down_a8_sym(
+            p.expert_down_ptrs,
+            p.expert_tile_ids,
+            p.sorted_slot_index,
+            &xq,
+            &y,
+            plan.hidden,
+            plan.intermediate,
+            1,
+            plan.grouped_rows,
+            plan.total_slots,
+        ));
+    }
     let xq = hip!(gpu.qwen4_moe_rotate128_i4_gp(
         &h,
         p.sorted_slot_index,
@@ -7686,6 +8471,251 @@ fn prefill_expert_iu4_combine_stage(
         plan.rows,
         plan.grouped_rows,
     ))
+}
+
+// ───────────────────── F16 WMMA SwiGLU-epilogue chain stages ─────────────────────
+//
+// The 35B grouped k8 route on exact gfx1151 and gfx1100 ([`moe_program::wmma_chain_admits`]):
+// the sealed Flash-Next route's gate/up, down and combine kernels over BF16 grouped rows, instead
+// of F32 grouped rows + `moe_gate_up_unscatter_k8` + `silu_mul_f32` + `rotate_x_mq_128_v2` + the
+// F32 combine. The scatter, the shared expert and everything around the five stages are the
+// generic route's.
+
+/// F16 WMMA gate/up with the SwiGLU in its epilogue: BF16 `rt(silu(rt(g)) * rt(u))` rows
+/// `[grouped_rows, mi]` over the front of `y_gate_up_grouped`.
+fn prefill_wmma_chain_gate_up_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    grouped_rows: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let y = expert_iu4_bf16_view(p.y_gate_up_grouped, grouped_rows, p.mi, "WMMA gate/up rows")?;
+    hip!(gpu.gemm_mq4g256v2_moe_grouped_top10_silu_bf16out(
+        p.expert_gate_up_ptrs,
+        p.expert_tile_ids,
+        p.sorted_slot_index,
+        p.x_rot_batch,
+        &y,
+        2 * p.mi,
+        p.gate_up_k,
+        p.k_top,
+        grouped_rows,
+        p.batch_size,
+    ))
+}
+
+/// BF16 grouped SwiGLU rows -> unscatter + FWHT128 to the shared F16 X scratch -> F16 WMMA
+/// qt53 down with BF16 rows `[grouped_rows, hidden]` over the front of `y_down_grouped`. The
+/// rotated F16 rows live in the shared FP16 scratch until the next conversion, which is the
+/// combine's successor, not a stage between.
+fn prefill_wmma_chain_down_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    grouped_rows: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let total_slots = p
+        .batch_size
+        .checked_mul(p.k_top)
+        .ok_or_else(|| DispatchError::Hip("WMMA chain: prefill slot count overflows".into()))?;
+    let act = expert_iu4_bf16_view(p.y_gate_up_grouped, grouped_rows, p.mi, "WMMA SwiGLU rows")?;
+    let x_f16 = hip!(gpu.moe_unscatter_rotate128_f16(
+        &act,
+        p.sorted_slot_index,
+        p.mi,
+        grouped_rows,
+        total_slots,
+    ))?;
+    let y = expert_iu4_bf16_view(p.y_down_grouped, grouped_rows, p.down_m, "WMMA down rows")?;
+    hip!(gpu.gemm_mq4g128v2_moe_grouped_top10_xf16(
+        p.expert_down_ptrs,
+        p.expert_tile_ids,
+        p.sorted_slot_index,
+        &x_f16,
+        &y,
+        p.down_m,
+        p.down_k,
+        grouped_rows,
+        true,
+    ))
+}
+
+/// BF16 grouped down rows widened to F32 and combined in ascending top-k slot order
+/// (`fma(w, v, acc)`), then `+=` into the target the Path-2 combine
+/// (`moe_down_combine_grouped_k8`) would use: the slot-ops BF16-input combine twin of the
+/// arch.
+fn prefill_wmma_chain_combine_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    res: &crate::families::moe::MoePrefillResolution,
+    grouped_rows: usize,
+) -> Result<(), DispatchError> {
+    res.check_generic_route(None)?;
+    let y = expert_iu4_bf16_view(p.y_down_grouped, grouped_rows, p.down_m, "WMMA down rows")?;
+    let target = p.routed_out.unwrap_or(p.x_batch);
+    hip!(gpu.moe_down_combine_grouped_bf16in_pm(
+        &y,
+        p.inverse_perm,
+        p.topk_weights,
+        target,
+        p.down_m,
+        p.k_top,
+        p.batch_size,
+        grouped_rows,
+    ))
+}
+
+fn prefill_qt53_row_exact_gate_up_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    moe_capture::act_capture(
+        gpu,
+        moe_capture::SITE_GATE_UP,
+        p.x_rot_batch,
+        p.batch_size,
+        p.gate_up_k,
+    )?;
+    let active = p
+        .batch_size
+        .checked_mul(p.k_top)
+        .and_then(|slots| slots.checked_mul(p.mi))
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact gate/up extent overflows".into()))?;
+    hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_batched(
+        p.expert_gate_up_ptrs,
+        p.topk_indices,
+        p.x_rot_batch,
+        p.gate_batch,
+        p.up_batch,
+        2 * p.mi,
+        p.gate_up_k,
+        p.k_top,
+        p.batch_size,
+    ))?;
+    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.gate_batch, 0, active)))?;
+    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.up_batch, 0, active)))?;
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_activation_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    total_slots: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let live = total_slots
+        .checked_mul(p.mi)
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact activation extent overflows".into()))?;
+    if moe_capture::swiglu_tap_installed() {
+        moe_capture::swiglu_tap_expose(gpu, total_slots, p.mi, |gpu, destination| {
+            let gate = slice_moe_f32_view(p.gate_batch, 0, live);
+            let up = slice_moe_f32_view(p.up_batch, 0, live);
+            gpu.silu_mul_f32(&gate, &up, destination)
+                .map_err(|e| DispatchError::Hip(e.to_string()))
+        })?;
+    }
+    let gate_live = slice_moe_f32_view(p.gate_batch, 0, live);
+    let up_live = slice_moe_f32_view(p.up_batch, 0, live);
+    let rot_live = slice_moe_f32_view(p.rot_batch, 0, live);
+    hip!(gpu.silu_mul_f32(&gate_live, &up_live, &rot_live))?;
+    hip!(gpu.rotate_x_mq_128_v2(&rot_live, &rot_live, p.mi, total_slots))?;
+    hip!(gpu.bf16_round_trip_f32(&rot_live))?;
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_down_ninepath_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    target: &GpuTensor,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let row_slots = 8usize
+        .checked_mul(p.mi)
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact ninepath slot width overflows".into()))?;
+    for r in 0..p.batch_size {
+        let idx_row = slice_moe_i32_view(p.topk_indices, r * 8, 8);
+        let wt_row = slice_moe_f32_view(p.topk_weights, r * 8, 8);
+        let gate_row = slice_moe_f32_view(p.gate_batch, r * row_slots, row_slots);
+        let up_row = slice_moe_f32_view(p.up_batch, r * row_slots, row_slots);
+        let out_row = slice_moe_f32_view(target, r * p.down_m, p.down_m);
+        hip!(gpu.gemv_mq4g128v2_moe_ninepath_d4_bf16rt(
+            p.expert_down_ptrs,
+            &idx_row,
+            &wt_row,
+            &gate_row,
+            &up_row,
+            &out_row,
+            p.down_m,
+            p.down_k,
+            p.n_exp,
+        ))?;
+    }
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_down_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    total_slots: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    moe_capture::act_capture(
+        gpu,
+        moe_capture::SITE_DOWN,
+        p.rot_batch,
+        total_slots,
+        p.down_k,
+    )?;
+    let active = total_slots
+        .checked_mul(p.down_m)
+        .ok_or_else(|| DispatchError::Hip("qt53 row-exact down extent overflows".into()))?;
+    hip!(gpu.gemv_mq4g128v2_moe_down_top10_indexed_batched_expanded(
+        p.expert_down_ptrs,
+        p.topk_indices,
+        p.rot_batch,
+        p.down_expanded,
+        p.down_m,
+        p.down_k,
+        p.batch_size,
+        p.n_exp,
+        p.k_top,
+    ))?;
+    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.down_expanded, 0, active)))?;
+    Ok(())
+}
+
+fn prefill_qt53_row_exact_combine_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    target: &GpuTensor,
+) -> Result<(), DispatchError> {
+    hip!(gpu.moe_down_combine_k8_batched(
+        p.down_expanded,
+        p.topk_weights,
+        target,
+        p.down_m,
+        p.k_top,
+        p.batch_size,
+    ))?;
+    let shared_add_follows = natural_shared_prefill(p)
+        && p.recipe.shared_after_combine()
+        && p.prelude.shared.is_some()
+        && p.routed_out.is_none();
+    if p.recipe.bf16_round_trip() && !shared_add_follows {
+        let active = p
+            .batch_size
+            .checked_mul(p.down_m)
+            .ok_or_else(|| DispatchError::Hip("qt53 row-exact combine extent overflows".into()))?;
+        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(target, 0, active)))?;
+    }
+    Ok(())
 }
 
 fn prefill_mutation_fence_stage() -> Result<(), DispatchError> {

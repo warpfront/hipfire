@@ -318,17 +318,18 @@ struct Fixture<'a> {
 }
 
 /// Whether the dense GDN scan's scratch is charged for `gdn` on `arch`: exact gfx1201, a Q8 or
-/// Q8Ef state (`qwen4_dense_gdn_admits`) and the pinned 16-key/48-value-head, 128-dim,
-/// 10240-wide geometry, the product loader's own condition.
+/// Q8Ef state (`qwen4_dense_gdn_admits`) and an admitted head geometry
+/// (`qwen4_dense_gdn_geometry_admits`), the product loader's own condition.
 fn dense_gdn_applies(arch: &str, gdn: GdnStateFormat, config: &Qwen4Config) -> bool {
     rdna_compute::scratch::qwen4_dense_gdn_admits(arch, gdn)
-        && config.linear_num_key_heads == 16
-        && config.linear_num_value_heads == 48
-        && config.linear_key_head_dim == 128
-        && config.linear_value_head_dim == 128
-        && 2 * config.linear_num_key_heads * config.linear_key_head_dim
-            + config.linear_num_value_heads * config.linear_value_head_dim
-            == 10240
+        && rdna_compute::scratch::qwen4_dense_gdn_geometry_admits(
+            config.linear_num_key_heads,
+            config.linear_num_value_heads,
+            config.linear_key_head_dim,
+            config.linear_value_head_dim,
+            2 * config.linear_num_key_heads * config.linear_key_head_dim
+                + config.linear_num_value_heads * config.linear_value_head_dim,
+        )
 }
 
 /// The `auto` reserve the product loader sizes for one rank on a discrete single device with
@@ -387,6 +388,18 @@ fn fixture_reserve(
         config.num_hidden_layers,
     )
     .map_err(|x| format!("qwen4: {x}"))?;
+    // The Q8_0 decode copies the forward builds (Qwen4-35B-A3B on gfx1201 / gfx1151).
+    let decode_q8_copies = residency::decode_q8_charge_at(
+        &config.profile,
+        &rdna_compute::arch_caps::ArchCaps::new(
+            fx.arch,
+            std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(fx.arch)),
+        ),
+        fx.weights,
+        config.num_hidden_layers,
+        None,
+    )
+    .map_err(|x| format!("qwen4: {x}"))?;
     let dense_gdn = dense_gdn_applies(fx.arch, gdn, config);
     let routed_experts = !config.ffn.is_dense();
     let routed_i4 = routed_experts
@@ -414,6 +427,7 @@ fn fixture_reserve(
         forward: state.forward,
         f16_shadows,
         shared_i8_shadows,
+        decode_q8_copies,
         workspace,
         qsa_selector: 0,
         mtp: 0,

@@ -716,6 +716,17 @@ fn plan_items_with_ep(
             sidecar.sidecar.size_bytes,
         ));
     }
+    // The draft's identity manifest rides with it (a client pin, see `pull`).
+    if let Some(manifest) =
+        hipfire_registry::dflash_manifest_in(entry, hipfire_registry::DFLASH_MANIFEST_PINS)
+            .filter(|_| entry.dflash.is_none() || choice.draft)
+    {
+        items.push(item(
+            "DFlash manifest".to_owned(),
+            &manifest.sidecar.file,
+            manifest.sidecar.size_bytes,
+        ));
+    }
     // A served monolithic is a different artifact from the split base: its
     // overlay and hot set are looked up by its own identity.
     let identity = served.map(|pin| ModelEntry {

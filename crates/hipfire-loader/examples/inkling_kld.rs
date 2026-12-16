@@ -3457,6 +3457,47 @@ fn bench(a: &Args) -> Result<(), String> {
         );
         ms.push(t);
     }
+    // `--digest`: sha256 of the live KV bytes, conv state, position tags, caps, seq_pos after the
+    // warm-up prefill, then of the logits of three decode steps (state mutated; every rep resets).
+    let mut digests = serde_json::Value::Null;
+    if a.0.contains_key("digest") {
+        let mut st = Sha256::new();
+        {
+            let gs = b.gpu_state.as_ref().ok_or("digest: no gpu state")?;
+            for v in 0..gs.k_cache.len() {
+                let rows = gs.visit_rows[v].max(1);
+                let live = gs.visit_cap[v].min(gs.visit_rows[v]);
+                for planes in [&gs.k_cache[v], &gs.v_cache[v]] {
+                    for t in planes.iter() {
+                        let all = gpu.download_raw_bytes(t).map_err(|e| format!("{e:?}"))?;
+                        let per = all.len() / rows;
+                        st.update(&all[..(live * per).min(all.len())]);
+                    }
+                }
+                for x in gpu
+                    .download_f32(&gs.conv[v])
+                    .map_err(|e| format!("{e:?}"))?
+                {
+                    st.update(x.to_le_bytes());
+                }
+                for t in &gs.visit_pos_tags[v] {
+                    st.update(t.to_le_bytes());
+                }
+                st.update((gs.visit_cap[v] as u64).to_le_bytes());
+            }
+            st.update((gs.seq_pos as u64).to_le_bytes());
+        }
+        let mut dd = Sha256::new();
+        for d in 0..3usize {
+            let id = tokens.get(n + d).copied().unwrap_or(ids[d]);
+            let l = hipfire_arch_inkling2::forward_token_gpu(b, &mut gpu, id, n + d)?;
+            for x in &l {
+                dd.update(x.to_le_bytes());
+            }
+        }
+        digests = serde_json::json!({"state_sha256": format!("{:x}", st.finalize()),
+                                     "decode3_sha256": format!("{:x}", dd.finalize())});
+    }
     let pool_bytes =
         free_before.and_then(|f0| gpu.device_mem_info().ok().map(|(f1, _)| f0 - f1 as i64));
     let parked_bytes = gpu.pool_parked_bytes();
@@ -3482,6 +3523,7 @@ fn bench(a: &Args) -> Result<(), String> {
         "median_ms": median,
         "median_tok_s": n as f64 * 1e3 / median,
         "last_row_logits_sha256": warm_sha,
+        "digests": digests,
     });
     std::fs::write(
         &output,
@@ -3513,6 +3555,34 @@ fn bench(a: &Args) -> Result<(), String> {
 /// turn; for `graph`/`pm4` it holds the eager token, the capture/recording and
 /// the prepare); every timed rep must generate the warm-up's token ids, and a
 /// graph/pm4 rep must be all replay.
+/// `(retained-PM4 replays, owned committed steps, owned fallback tokens)` of a load's serving state.
+fn serve_ledger(b: &hipfire_arch_inkling2::Inkling2Bundle) -> (u64, u64, u64) {
+    let r = hipfire_arch_inkling2::serve_stats(b).map_or(0, |s| s.counts.pm4_replays);
+    if let Some(o) = hipfire_arch_inkling2::decode_serve::owned_stats(b) {
+        return (r, o.counters.commits, o.counters.fallback_tokens);
+    }
+    (r, 0, 0)
+}
+
+/// The owned route's whole ledger of a load as JSON (`null` while the load is on the incumbent policy).
+fn owned_json(b: &hipfire_arch_inkling2::Inkling2Bundle) -> serde_json::Value {
+    if let Some(s) = hipfire_arch_inkling2::decode_serve::owned_stats(b) {
+        let c = s.counters;
+        return serde_json::json!({
+            "owned_steps": c.owned_steps, "g4_admitted_steps": c.g4_admitted_steps,
+            "submits": c.submits, "retired": c.retired, "commits": c.commits,
+            "fallback_tokens": c.fallback_tokens, "sticky_hits": c.sticky_hits, "prepares": c.prepares,
+            "clean": c.is_clean(),
+            "first_decline": format!("{:?}", s.first_decline),
+            "first_failure": format!("{:?}", s.first_failure),
+            "load_sticky": format!("{:?}", s.load_sticky),
+            "quarantined": s.quarantined,
+        });
+    }
+    let _ = b;
+    serde_json::Value::Null
+}
+
 fn bench_decode(a: &Args) -> Result<(), String> {
     let model = a.path("model")?;
     let ref_path = a.path("ref")?;
@@ -3529,10 +3599,16 @@ fn bench_decode(a: &Args) -> Result<(), String> {
         Some("pm4") => "pm4",
         Some("pm4-stream") => "pm4-stream",
         Some("pm4-blob") => "pm4-blob",
+        Some("serve") => "serve",
         Some(other) => return Err(format!(
-            "--body: expected stock|scalar|frozen|frozen-stream|graph|pm4|pm4-stream|pm4-blob, got {other}"
+            "--body: expected stock|scalar|frozen|frozen-stream|graph|pm4|pm4-stream|pm4-blob|serve, got {other}"
         )),
     };
+    // `serve`: the served wrapper (`forward_plain_ar_gpu`, what the daemon runs). On exact gfx1100 that is the
+    // owned whole-step program by default; `HIPFIRE_INKLING2_OWNED_DECODE=0` runs the retained PM4 route
+    // through the same wrapper. Both arms are this one body, so the comparison is owned vs retained PM4
+    // through the identical entry.
+    let serve = body == "serve";
     let blocked = body != "scalar";
     let frozen = body == "frozen" || body == "frozen-stream";
     let graph = body == "graph";
@@ -3549,13 +3625,12 @@ fn bench_decode(a: &Args) -> Result<(), String> {
     let routes = prefill_routes_arg(a)?;
     let mut gpu = rdna_compute::Gpu::init().map_err(|e| format!("gpu init: {e:?}"))?;
     let (kv, _) = kv_arg(a)?;
-    let mut m = load_inkling(
-        &model,
-        &mut gpu,
-        routes,
-        hipfire_arch_inkling2::INKLING2_MAX_CONTEXT,
-        kv.as_deref(),
-    )?;
+    let max_seq = a.num("max-seq", hipfire_arch_inkling2::INKLING2_MAX_CONTEXT)?;
+    let rss_before_load = rss_kib();
+    let t_load = Instant::now();
+    let mut m = load_inkling(&model, &mut gpu, routes, max_seq, kv.as_deref())?;
+    let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
+    let rss_after_load = rss_kib();
     let b = m
         .inkling2_mut()
         .ok_or("loaded model has no Inkling-2 bundle")?;
@@ -3611,9 +3686,13 @@ fn bench_decode(a: &Args) -> Result<(), String> {
                 .into(),
         );
     }
-    if pm4 && !hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu) {
+    // `serve` on exact gfx1151 is the served wrapper's owned program (default) or its eager step with the
+    // PM mix bound (kill switch): no PM4 there.
+    let serve_halo = serve && gpu.arch_caps.is_gfx1151();
+    if (pm4 || serve) && !serve_halo && !hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu)
+    {
         return Err(
-            "bench-decode --body pm4 is a dev opt-in: run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 or gfx1100"
+            "bench-decode --body pm4|serve is a dev opt-in: run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 or gfx1100"
                 .into(),
         );
     }
@@ -3657,6 +3736,7 @@ fn bench_decode(a: &Args) -> Result<(), String> {
         let mut frow: Vec<f32> = Vec::new();
         hip_bridge::launch_counters::reset();
         gpu.replay.begin_replay_observation_window();
+        let serve_pre = serve.then(|| serve_ledger(b));
         for s in 0..steps {
             gen.push(next);
             let t0 = Instant::now();
@@ -3679,6 +3759,9 @@ fn bench_decode(a: &Args) -> Result<(), String> {
                     }
                     StepRoute::Eager(_) => routes[2] += 1,
                 }
+                &frow
+            } else if serve {
+                hipfire_arch_inkling2::forward_plain_ar_gpu(b, &mut gpu, next, ctx + s, &mut frow)?;
                 &frow
             } else if pm4 {
                 let rep = if blob {
@@ -3710,6 +3793,17 @@ fn bench_decode(a: &Args) -> Result<(), String> {
             ms.push(t0.elapsed().as_secs_f64() * 1e3);
             digest.update(f32_bytes(row));
             next = argmax(row);
+        }
+        if let Some((r0, o0, f0)) = serve_pre {
+            let (r1, o1, f1) = serve_ledger(b);
+            let went = (r1 - r0 + o1 - o0).min(steps as u64);
+            routes = [went as u32, 0, (steps as u64 - went) as u32];
+            if f1 != f0 {
+                return Err(format!(
+                    "bench-decode: the owned route fell back {} token(s) inside a timed rep",
+                    f1 - f0
+                ));
+            }
         }
         let o = gpu.replay.replay_observation();
         let obs = [o.count, u64::from(o.failed)];
@@ -3751,7 +3845,7 @@ fn bench_decode(a: &Args) -> Result<(), String> {
                 "bench-decode: rep {r} generated ids or logits differ from the warm-up's"
             ));
         }
-        if (graph || pm4) && routes != [steps as u32, 0, 0] {
+        if (graph || pm4 || serve) && !serve_halo && routes != [steps as u32, 0, 0] {
             return Err(format!(
                 "bench-decode: graph/pm4 rep {r} was not all replay (replay/record/eager = {routes:?}): the run left its one-bucket envelope"
             ));
@@ -3849,6 +3943,21 @@ fn bench_decode(a: &Args) -> Result<(), String> {
         "pm4": pm4_stats,
         "generated_ids": warm_gen,
         "decode_logits_sha256": warm_sha,
+        "serve": serve.then(|| {
+            let (r, o, f) = serve_ledger(b);
+            serde_json::json!({
+                "route_pm4_replays": r, "route_owned_commits": o, "route_owned_fallback_tokens": f,
+                "owned": owned_json(b),
+                "route_row_fused_launches": rdna_compute::inkling2_fuse_row::inkling2_route_row_fused_launches(),
+                "registry_enabled": hip_bridge::registry::enabled(),
+                "max_seq": max_seq,
+                "load_ms": load_ms,
+                "rss_before_load_kib": rss_before_load.0,
+                "rss_after_load_kib": rss_after_load.0,
+                "rss_hwm_after_load_kib": rss_after_load.1,
+                "rss_end_kib": rss_kib().0,
+            })
+        }),
         // The lab mix PM binding (`HIPFIRE_INKLING2_MIX_PM`): null when this load is not bound.
         "inkling2_mix_pm": gpu.inkling2_mix_pm_stats().map(|s| serde_json::json!({
             "pm_launches": s.pm_total(),

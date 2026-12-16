@@ -45,6 +45,9 @@ pub const CONFIG_SCHEMA_VERSION: i64 = 1;
 /// still allow fewer live lanes, and per-chunk verify row limits bound rows
 /// per chunk, not the total lane count.
 pub const MAX_CONTINUOUS_BATCH_SIZE: u64 = 256;
+/// Largest `serve.max_batch_tokens` accepted by config and the daemon wire
+/// parser.
+pub const MAX_SERVE_BATCH_TOKENS: u64 = 1_048_576;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -1555,7 +1558,7 @@ pub static FIELDS: &[ConfigField] = &[
         ValueRule::Enum(&["off", "greedy", "seeded"]),
         true,
         "HIPFIRE_QWEN4_LANE_ROW_EXACT",
-        "Opt-in (default off). Flash-Next native-MTP lanes on exact gfx1201: greedy makes greedy output independent of batch composition, seeded also seeded sampled requests. Costs decode step time at C4/C8 (0.54-0.74x tok/s measured on R9700 EP2); off is the default."
+        "Default off: rows may drift. Greedy preserves singleton tokens for greedy requests (temperature <= 0). Seeded also preserves them for sampled requests with a client seed. Qwen4 runs those samples on the singleton route, at the cost of concurrency. Unseeded samples have no deterministic reference. The load ack reports continuous_batch_exact (every admitted deterministic class exact) and continuous_batch_exact_greedy. Legacy Qwen3.5 VMM ignores this setting: only its exact route reports both flags true."
     ),
     field!(
         "serve.queue_timeout_ms",
@@ -1728,7 +1731,7 @@ pub static FIELDS: &[ConfigField] = &[
         Serve,
         Process,
         DefaultValue::Integer(4096),
-        ValueRule::Integer { min: 1, max: 1048576 },
+        ValueRule::Integer { min: 1, max: MAX_SERVE_BATCH_TOKENS as i64 },
         true,
         true,
         Some("HIPFIRE_SERVE_MAX_BATCH_TOKENS"),
@@ -1807,6 +1810,18 @@ pub static FIELDS: &[ConfigField] = &[
         "Opt in to the DFlash trailing-τ adaptive verify-block width (default fixed block)."
     ),
     field!(
+        "speculation.inkling_window_tape",
+        "inkling_window_tape",
+        Speculation,
+        ModelLoad,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
+        true,
+        true,
+        None,
+        "Inkling-2-Mini's retained verify-window tape on exact gfx1201: auto (default) runs it under the DFlash 2 route on gfx1201 (the measured configuration) and keeps the eager window elsewhere; true opts in on gfx1201 for any Inkling speculation route; false keeps the eager window."
+    ),
+    field!(
         "speculation.dflash_block",
         "dflash_block",
         Speculation,
@@ -1828,7 +1843,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         false,
         Some("HIPFIRE_DFLASH_LOOKUP"),
-        "Request-local verbatim-copy lookup composed into the dense Qwen3.5-class DFlash2 singleton verify window: a Copy window (lookup candidates replace the learned candidates) or a Tail window (first K learned candidates plus a lookup tail, at most 16 verify rows), taken only when measured acceptance per measured window price pays; a request with no lookup proposal runs the incumbent window unchanged. auto (default) and on/1 arm it on a singleton DFlash2 selector chain (no retained-PM4 verify, no CACTUS); off/0 disables it."
+        "Request-local verbatim-copy lookup composed into DFlash2 verify windows. Dense Qwen3.5-class singleton chain: a Copy window (lookup candidates replace the learned candidates) or a Tail window (first K learned candidates plus a lookup tail, at most 16 verify rows), taken only when measured acceptance per measured window price pays; a request with no lookup proposal runs the incumbent window unchanged; auto (default) and on/1 arm it on a singleton DFlash2 selector chain (no retained-PM4 verify, no CACTUS), off/0 disables it. Generic Qwen4 DFlash2 chain (`--spec dflash`): a window whose request-local copy matcher (prompt plus emitted tokens only) proposes verifies those candidates, at most the block width minus one, in place of the neural draft (greedy through the exact accept-prefix rule, sampled with a point-mass draft law); a window with no proposal is the neural window. There auto arms it on gfx1201 only (the GPU whose paired screen cleared the landing rule); on/1 arms it on every GPU, off/0 disables it."
     ),
     field!(
         "speculation.dflash",
@@ -2267,11 +2282,11 @@ pub static FIELDS: &[ConfigField] = &[
         "generation.engine_loop",
         "engine_loop",
         Generation,
-        DefaultValue::String("legacy"),
-        ValueRule::Enum(&["legacy", "engine"]),
+        DefaultValue::String("auto"),
+        ValueRule::Enum(&["auto", "legacy", "engine"]),
         true,
         "HIPFIRE_ENGINE_LOOP",
-        "Which generation loop runs an allowlisted route (G12 PoC): `legacy` (default) = the route's own loop, `engine` = the shared engine loop over the mesh executor. Today only the Qwen4 single-card AR route is allowlisted; every other route keeps its own loop whatever this says. Read once per process; every done envelope reports the loop that produced it as `loop`."
+        "Which generation loop runs an allowlisted route (G12): `auto` (default) = the shared engine loop for the families whose lane gate passed (Qwen4 Flash-Next, Gemma 4), the route's own loop for every other family; `engine` = the engine loop for every allowlisted route; `legacy` = the route's own loop for every route (kept for one release). Routes off the allowlist keep their own loop whatever this says. Each load decides `auto` for its own model; every done envelope reports the loop that produced it as `loop`."
     ),
     process_field!(
         "kernel.flash_partials_batch",
@@ -2485,7 +2500,7 @@ pub static FIELDS: &[ConfigField] = &[
         ValueRule::Integer { min: 2, max: 1048576 },
         false,
         "HIPFIRE_PREFILL_CHUNK_ROWS",
-        "Widened ordinary-prefill chunk ceiling in rows (arch default 8192 on exact gfx1100/gfx1151/gfx1201, 512 elsewhere; HIPFIRE_PREFILL_MAX_BATCH overrides; per-device VRAM admission may select a smaller rung). Resident Qwen3.5/3.6 MoE models (fully resident, single device, grouped MQ4 producers) take one widened rung instead: unset requests 4096 rows, admitted only when the projected prefill batch scratch plus grouped/projection workspace plus the 1 GiB margin fit the free VRAM, else the incumbent 512 (arch default) ceiling with no intermediate rung; an explicit value below 4096 or HIPFIRE_PREFILL_MAX_BATCH keeps the incumbent, one at or above 4096 requests the admitted rung (the actual admitted chunk is logged as `prefill_chunk: requested=… admitted=…`). Dense Qwen3.5/3.6 keeps the 8192 ladder above. Qwen4 (Flash-Next) rounds it down to 256 rows; its auto expert placement is sized from the same chunk: the explicit value, else 8192 on exact gfx1151, 4096 on exact gfx1201, 1536 elsewhere; exact gfx1100 on a measured narrow discrete host link (below 16 GB/s, probed before placement is sized) defaults to 8192, ceding resident expert layers for the wider chunk (an explicit value never probes and is authoritative for placement; 1536 opts out)."
+        "Widened ordinary-prefill chunk ceiling in rows (arch default 8192 on exact gfx1100/gfx1151/gfx1201, 512 elsewhere; HIPFIRE_PREFILL_MAX_BATCH overrides; per-device VRAM admission may select a smaller rung). Resident Qwen3.5/3.6 MoE models (fully resident, single device, grouped MQ4 producers) take one widened rung instead: unset requests 4096 rows, admitted only when the projected prefill batch scratch plus grouped/projection workspace plus the 1 GiB margin fit the free VRAM, else the incumbent 512 (arch default) ceiling with no intermediate rung; an explicit value below 4096 or HIPFIRE_PREFILL_MAX_BATCH keeps the incumbent, one at or above 4096 requests the admitted rung (the actual admitted chunk is logged as `prefill_chunk: requested=… admitted=…`). Dense Qwen3.5/3.6 keeps the 8192 ladder above. Qwen4 (Flash-Next) rounds it down to 256 rows; its auto expert placement is sized from the same chunk: the explicit value, else 8192 on exact gfx1151, 4096 on exact gfx1201, 1536 elsewhere; exact gfx1100 on a measured narrow discrete host link (below 16 GB/s, probed before placement is sized) defaults to 8192, ceding resident expert layers for the wider chunk unless a smaller admission rung (4096, then 2048) keeps every expert layer resident, in which case an unset load takes the largest such rung (an explicit value never probes and is authoritative for placement; 1536 opts out)."
     ),
     diagnostic_bool_field!(
         "diagnostic.prompt_token_heat",
@@ -3121,7 +3136,7 @@ pub static FIELDS: &[ConfigField] = &[
         Kernel,
         true,
         "HIPFIRE_QWEN4_MOE_EP_A8",
-        "Qwen4 Flash-Next A8 routed-MoE chain on exact gfx1201: auto (default) runs it only inside expert-parallel forwards below the owner-routed floor; true runs it in every forward it serves; false keeps the A4 chain everywhere."
+        "Qwen4 A8 routed-MoE chain on exact gfx1201: auto (default) runs it inside expert-parallel forwards below the owner-routed floor (Flash-Next) and in the generic-route expert prefill of a non-Flash-Next geometry (Qwen4-35B-A3B); true runs it in every forward it serves; false keeps the A4 chain (Flash-Next) and the F32 expert route (generic route)."
     ),
     process_auto_bool_field!(
         "kernel.mq6_i8",
@@ -3286,7 +3301,7 @@ pub static FIELDS: &[ConfigField] = &[
         Kernel,
         true,
         "HIPFIRE_QWEN4_QSA_LANES",
-        "Qwen4 batched-lane QSA route: auto (default) is on exact gfx1201 only; true / false force it; exact gfx942 is always on."
+        "Qwen4 batched-lane QSA route: auto (default) is on exact gfx1151 / gfx1201; true / false force it; exact gfx942 is always on."
     ),
     process_auto_bool_field!(
         "kernel.qwen4_lane_prepare_async",
@@ -3516,6 +3531,14 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         "HIPFIRE_FA_QRESIDENT_PM",
         "PeaceMaker twin of the fp8 Q-resident FA2 prefill: auto (default) is on exact gfx1201 only (the arch with the embedded artifact); true / false force it."
+    ),
+    process_auto_bool_field!(
+        "kernel.qwen4_lane_commit_fill",
+        "qwen4_lane_commit_fill",
+        Kernel,
+        true,
+        "HIPFIRE_QWEN4_LANE_COMMIT_FILL",
+        "Qwen4 lane commit fill (one batched decode-fill Append per lane for a window's kept drafts): auto (default) is on exact gfx1201 only; false turns it off; true cannot enable it on other archs."
     ),
     process_bool_field!(
         "attention.qwen4_qsa_wmma_gather",
@@ -4466,6 +4489,8 @@ const TYPED_BOOL_DEVELOPER_KEYS: &[&str] = &[
     "developer.moe_combine_v2",
     "developer.fa_prefill_pm_qprep",
     "developer.moe_shared_down_sigmoid_epi",
+    "developer.qwen4_moe_wmma_chain",
+    "developer.qwen4_dflash2_rank_head",
 ];
 
 pub fn is_typed_bool_developer_key(key: &str) -> bool {
@@ -5531,6 +5556,14 @@ pub static RETIRED_CONFIG_KEYS: &[RetiredConfigKey] = &[
         removed_in: "0.5.0",
         reason: "the DeepSeek V4 indexer WMMA switch was removed (HIPF-488)",
         replacement: "none; the indexer takes its WMMA route wherever ArchCaps::has_wmma holds",
+    },
+    RetiredConfigKey {
+        key: "developer.qwen4_lane_commit_fill",
+        legacy_key: "developer.qwen4_lane_commit_fill",
+        shipped_in: "0.4.5",
+        removed_in: "0.5.0",
+        reason: "promoted to a typed key (HIPF-500); HIPFIRE_QWEN4_LANE_COMMIT_FILL is unchanged",
+        replacement: "kernel.qwen4_lane_commit_fill",
     },
     RetiredConfigKey {
         key: "developer.qwen4_qsa_wmma_gather",
@@ -9310,6 +9343,21 @@ pub fn dflash_lookup_enabled() -> bool {
 fn dflash_lookup_enabled_value(value: Option<&str>) -> bool {
     !matches!(value, Some("0" | "off"))
 }
+/// The explicit `speculation.dflash_lookup` / `HIPFIRE_DFLASH_LOOKUP` choice
+/// for a DFlash2 route whose `auto` is decided per GPU by its consumer: `on`/`1`
+/// → `Some(true)`, `off`/`0` → `Some(false)`, `auto` or unset → `None` (the
+/// consumer's own arch rule; the generic Qwen4 chain resolves it through
+/// `arch_caps`, the dense Qwen3.5-class route keeps [`dflash_lookup_enabled`]).
+pub fn dflash_lookup_policy() -> Option<bool> {
+    dflash_lookup_policy_value(process_value("HIPFIRE_DFLASH_LOOKUP").as_deref())
+}
+fn dflash_lookup_policy_value(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("1" | "on") => Some(true),
+        Some("0" | "off") => Some(false),
+        _ => None,
+    }
+}
 fn ngram_mod_triple_with_defaults(defaults: (usize, usize, usize)) -> (usize, usize, usize) {
     ngram_mod_triple_resolve(defaults, |name| developer_var(name).ok())
 }
@@ -10272,6 +10320,7 @@ fn promoted_flag_env_value(legacy_key: &str, raw: &str) -> Option<ConfigValue> {
         "ep_peer_allreduce"
         | "ep_peer_allreduce_decode"
         | "qwen4_mtp_draft_rounds"
+        | "qwen4_lane_commit_fill"
         | "qwen4_expert_drop_zero"
         | "tp_peer_alternating"
         | "tp_peer_push"
@@ -11498,6 +11547,7 @@ mod tests {
                 "ep_peer_allreduce",
                 "ep_peer_allreduce_decode",
                 "qwen4_mtp_draft_rounds",
+                "qwen4_lane_commit_fill",
                 "qwen4_expert_drop_zero",
                 "tp_peer_alternating",
                 "tp_peer_push",
@@ -11554,8 +11604,8 @@ mod tests {
         // (HIPF-438) + 4 tier-B arch-crate / runtime (HIPF-437) + 2 kernel-side (HIPF-489)
         // + 2 memory-side (HIPF-489 case 6) + 4 Qwen4 gfx1100 package keys
         // (HIPF-489 case 6 part B) + 22 Qwen4 tier-C S5b (HIPF-487)
-        // + 22 tier-C kernel-side (HIPF-488).
-        assert_eq!(promoted.len(), 95);
+        // + 22 tier-C kernel-side (HIPF-488) + 1 (HIPF-500).
+        assert_eq!(promoted.len(), 96);
         for f in promoted {
             let dev = developer_key_for_env(f.env_compat.unwrap()).unwrap();
             let err = ConfigLayer::default().set_cli(&dev, "1").unwrap_err();
@@ -12547,6 +12597,79 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_moe_wmma_chain_is_a_typed_bool_developer_key() {
+        const KEY: &str = "developer.qwen4_moe_wmma_chain";
+        const ENV: &str = "HIPFIRE_QWEN4_MOE_WMMA_CHAIN";
+        assert!(is_developer_key(KEY));
+        assert!(is_typed_bool_developer_key(KEY));
+        // Unset is None (the dispatch policy reads it as on where qualified); `0` / `false`
+        // restores the F32 grouped-row chain.
+        assert_eq!(typed_developer_bool_value(ENV, None), None);
+        assert_eq!(developer_env_for_key(KEY).as_deref(), Some(ENV));
+        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
+            let mut layer = ConfigLayer::default();
+            layer.set_cli(KEY, raw).unwrap();
+            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
+            layer.validate().unwrap();
+        }
+        for bad in ["", "2", "on", "off", "yes", "maybe"] {
+            let mut layer = ConfigLayer::default();
+            assert!(matches!(
+                layer.set_cli(KEY, bad),
+                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
+            ));
+            assert!(layer.values.is_empty());
+        }
+    }
+
+    #[test]
+    fn qwen4_dflash2_rank_head_is_a_typed_bool_developer_key() {
+        const KEY: &str = "developer.qwen4_dflash2_rank_head";
+        const ENV: &str = "HIPFIRE_QWEN4_DFLASH2_RANK_HEAD";
+        assert!(is_developer_key(KEY));
+        assert!(is_typed_bool_developer_key(KEY));
+        // Unset is None, which the Qwen4 DFlash2 target reads as on (the ranked head, exact
+        // gfx1201); `false` opts out to the dense head.
+        assert_eq!(typed_developer_bool_value(ENV, None), None);
+        assert_eq!(developer_env_for_key(KEY).as_deref(), Some(ENV));
+        for (raw, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            assert_eq!(typed_developer_bool_value(ENV, Some(raw)), Some(want));
+            let mut layer = ConfigLayer::default();
+            layer.set_cli(KEY, raw).unwrap();
+            assert_eq!(layer.get(KEY), Some(&ConfigValue::Bool(want)));
+            layer.validate().unwrap();
+        }
+        for bad in ["", "2", "on", "off", "yes", "maybe"] {
+            let mut layer = ConfigLayer::default();
+            assert!(matches!(
+                layer.set_cli(KEY, bad),
+                Err(ConfigError::InvalidValue { key, .. }) if key == KEY
+            ));
+            assert!(layer.values.is_empty());
+        }
+    }
+
+    #[test]
+    fn inkling_window_tape_is_a_typed_env_less_auto_setting() {
+        let field = FIELDS
+            .iter()
+            .find(|field| field.key == "speculation.inkling_window_tape")
+            .expect("speculation.inkling_window_tape is in the schema");
+        assert_eq!(field.env_compat, None, "typed, no environment spelling");
+        assert!(matches!(field.default, DefaultValue::String("auto")));
+        assert!(matches!(field.rule, ValueRule::AutoBool));
+        // Configs written while the key was a plain bool stay valid.
+        for value in [
+            ConfigValue::Bool(true),
+            ConfigValue::Bool(false),
+            ConfigValue::String("auto".into()),
+        ] {
+            assert!(field.validate(&value).is_ok(), "{value:?}");
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "is not a boolean: expected true, false, 1 or 0")]
     fn developer_typed_bool_panics_on_an_unparseable_snapshot_value() {
         typed_developer_bool_value(SYM_IU4_ENV, Some("2"));
@@ -13141,6 +13264,20 @@ mod tests {
         }
         // The live (unset) snapshot resolves to the auto default: on.
         assert!(dflash_lookup_enabled());
+        // The explicit policy: only on/1 and off/0 decide; auto and unset defer
+        // to the consumer's per-GPU rule.
+        for (raw, expect) in [
+            (Some("on"), Some(true)),
+            (Some("1"), Some(true)),
+            (Some("off"), Some(false)),
+            (Some("0"), Some(false)),
+            (Some("auto"), None),
+            (Some(""), None),
+            (None, None),
+        ] {
+            assert_eq!(dflash_lookup_policy_value(raw), expect, "{raw:?}");
+        }
+        assert_eq!(dflash_lookup_policy(), None);
     }
 
     #[test]
@@ -15409,6 +15546,19 @@ pub mod memory {
         let mut path = model.as_os_str().to_owned();
         path.push(HC8_SIDECAR_SUFFIX);
         PathBuf::from(path)
+    }
+
+    /// Extension of a DFlash draft's identity manifest (JSON naming the
+    /// draft's source files and the trunk digests it binds to): it replaces
+    /// the draft file's own extension (`inkling2-mini-dflash2.hfq` →
+    /// `inkling2-mini-dflash2.manifest.json`).
+    pub const DFLASH_MANIFEST_EXTENSION: &str = "manifest.json";
+
+    /// Path of the identity manifest of the DFlash draft `draft`, beside it:
+    /// the draft's path with its extension replaced by
+    /// [`DFLASH_MANIFEST_EXTENSION`].
+    pub fn dflash_manifest_path(draft: &Path) -> PathBuf {
+        draft.with_extension(DFLASH_MANIFEST_EXTENSION)
     }
 
     /// Suffix of a Flash-Next expert hot set sidecar: the decode-ranked

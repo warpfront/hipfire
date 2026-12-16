@@ -24,6 +24,7 @@ saddle-core = { path = "../saddle-core" }
 smallvec = "1.15.2"
 
 [dev-dependencies]
+hipfire-dispatch = { path = "../hipfire-dispatch", features = ["test-utils"] }
 libloading.workspace = true
 
 [features]

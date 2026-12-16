@@ -65,6 +65,7 @@ use crate::mtp_lanes::{
 };
 use crate::mtp_spec::{target_commit_accept_len, HeadLag, NGRAM_DEPTHS};
 use crate::sampled_lane::{DraftRead, LaneRng, RowHandle};
+use hipfire_runtime::batch_exact::{class_row_exact, RequestClass};
 use hipfire_runtime::ngram_mod::NgramModConfig;
 use hipfire_runtime::sampler::SamplerConfig;
 use hipfire_runtime::slot_batch::RequestEpoch;
@@ -503,9 +504,10 @@ pub struct LaneRequest {
     /// Forced control tokens (not proposals).
     pub forced: Option<Vec<u32>>,
     pub sampling: SamplingMode,
-    /// The lane may verify in the wide pass: unseeded sampled (a greedy lane, or a
-    /// lane whose request carries a seed, keeps the row-exact groups). Effective only
-    /// with `HIPFIRE_QWEN4_EP_SAMPLED_WIDE_VERIFY=1` (`lane_is_wide`).
+    /// The client sampling class, independent of wide-verify eligibility.
+    pub request_class: RequestClass,
+    /// Whether this lane may verify in the wide pass (unseeded sampled only).
+    /// Effective only with `HIPFIRE_QWEN4_EP_SAMPLED_WIDE_VERIFY=1` (`lane_is_wide`).
     pub wide_verify: bool,
 }
 
@@ -587,6 +589,8 @@ pub struct LanePlan {
     /// (a lagging head the window must draft from).
     pub catch_up: Option<CatchUp>,
     pub sampling: SamplingMode,
+    /// The client sampling class, independent of wide-verify eligibility.
+    pub request_class: RequestClass,
     /// See [`LaneRequest::wide_verify`].
     pub wide_verify: bool,
     pub eos: Option<u32>,
@@ -866,26 +870,37 @@ pub struct VerifyLane {
     /// all-lanes override): its rows pack into wide groups (32 rows by default, see
     /// `HIPFIRE_QWEN4_EP_WIDE_VERIFY_ROWS`) with other wide lanes.
     pub wide: bool,
-    /// The lane's request is in the row-exact class (`HIPFIRE_QWEN4_LANE_ROW_EXACT`: opt-in, default off: greedy, or
-    /// with `seeded` also sampled with an explicit seed): every all-rows step carrying it runs under the
-    /// row-exact scope, so its rows are bitwise its <=8-row rows whatever the batch composition.
+    /// Whether this request class is row-exact under `HIPFIRE_QWEN4_LANE_ROW_EXACT`.
+    /// This class decision is independent of whether the lane uses wide verification.
     pub exact: bool,
 }
 
-/// Whether a lane's request is in the row-exact class under `mode`. `wide_verify` is the request's
-/// unseeded-sampled bit ([`LaneRequest::wide_verify`]): greedy lanes are always row-exact (unless
-/// `Off`), and seeded sampled lanes (`!wide_verify`) in `GreedySeeded` mode.
-pub fn lane_row_exact(
+/// The `serve.batch_exact` predicate of the Flash-Next lane load ack (HIPF-940): whether the
+/// lanes keep `class` on the singleton's rows in `phase` at `rows` rows. A seeded sampled class
+/// selected by `mode` uses singleton admission before lane admission; this predicate reports that
+/// class as exact in the load ack. Other selected classes run lane phases under exact scopes.
+/// Outside a selected class, a lane prefill tile takes the product routes
+/// (`Qwen4GpuForward::enter_tile_scopes`), a lane of 9..=64 prompt rows joins the small-lane wave
+/// (`ep_wave::SMALL_LANE_MIN_ROWS`), an all-rows step of 9..=64 rows is not bitwise its <=8-row
+/// rows, and a sampled lane draws on the device (`FeatureFlags::qwen4_lane_device_sample`).
+pub fn lane_phase_row_exact(
     mode: hipfire_config::LaneRowExact,
-    sampling: SamplingMode,
-    wide_verify: bool,
+    phase: hipfire_runtime::batch_exact::LanePhase,
+    rows: usize,
+    class: RequestClass,
 ) -> bool {
-    use hipfire_config::LaneRowExact;
-    match mode {
-        LaneRowExact::Off => false,
-        LaneRowExact::Greedy => sampling == SamplingMode::Greedy,
-        LaneRowExact::GreedySeeded => sampling == SamplingMode::Greedy || !wide_verify,
-    }
+    use hipfire_runtime::batch_exact::LanePhase;
+    use rdna_compute::prefill_invariant::{FEW_ROW_ROUTE_ROWS, WIDE_VERIFY_MAX_ROWS};
+    class_row_exact(mode, class)
+        || match phase {
+            LanePhase::PrefillTile => false,
+            LanePhase::JointWave => {
+                !(FEW_ROW_ROUTE_ROWS + 1..=WIDE_VERIFY_MAX_ROWS).contains(&rows)
+            }
+            LanePhase::Decode | LanePhase::Verify => {
+                class == RequestClass::Greedy && rows <= FEW_ROW_ROUTE_ROWS
+            }
+        }
 }
 
 /// One packed once-over-all-rows group: consecutive whole lanes, at most
@@ -2455,6 +2470,21 @@ impl MeshRoot {
         requests: &[LaneRequest],
         budgets: &WindowBudgets,
     ) -> Result<WindowStart, ProtocolError> {
+        self.plan_window_external(prior_evidence, requests, &[], budgets)
+    }
+
+    /// [`Self::plan_window`] with `external`: per request epoch, the point-mass
+    /// drafts of an AR-store lane (greedy, no policy, no forced rows), planned
+    /// as one copy window whose proposals are exactly these; empty is one AR
+    /// row. An epoch absent from `external` plans as usual. Over-long drafts
+    /// are refused, never clamped.
+    pub fn plan_window_external(
+        &mut self,
+        prior_evidence: Option<&MergedCostEvidence>,
+        requests: &[LaneRequest],
+        external: &[(RequestEpoch, Vec<u32>)],
+        budgets: &WindowBudgets,
+    ) -> Result<WindowStart, ProtocolError> {
         self.check_live()?;
         if !matches!(self.phase, StepPhase::Idle | StepPhase::Published) {
             return Err(ProtocolError::Phase {
@@ -2495,6 +2525,14 @@ impl MeshRoot {
             _ => {}
         }
 
+        // Point-mass drafts of AR-store lanes, per epoch (see `plan_window_external`).
+        let ext_of = |epoch: RequestEpoch| {
+            external
+                .iter()
+                .find(|(e, _)| *e == epoch)
+                .map(|(_, d)| d.as_slice())
+        };
+
         // Resolve lanes in request order; duplicates and stale epochs fail.
         let mut seen = HashSet::new();
         for r in requests {
@@ -2523,6 +2561,25 @@ impl MeshRoot {
                     "{:?}: no tokens remaining",
                     r.epoch
                 )));
+            }
+            if let Some(ext) = ext_of(r.epoch) {
+                if lane.policy.is_some() || r.forced.is_some() || r.sampling != SamplingMode::Greedy
+                {
+                    return Err(ProtocolError::Config(format!(
+                        "{:?}: external drafts need a greedy lane with no policy and no forced rows",
+                        r.epoch
+                    )));
+                }
+                let room = (budgets.verify_rows_per_lane - 1)
+                    .min(r.remaining.saturating_sub(1))
+                    .min(r.context_left.saturating_sub(1));
+                if ext.len() > room {
+                    return Err(ProtocolError::Budget(format!(
+                        "{:?}: {} external drafts exceed the window's {room}",
+                        r.epoch,
+                        ext.len()
+                    )));
+                }
             }
         }
 
@@ -2619,6 +2676,7 @@ impl MeshRoot {
                 native_depth: 0,
                 catch_up: None,
                 sampling: r.sampling,
+                request_class: r.request_class,
                 eos: lane.eos,
                 remaining: r.remaining,
                 budget: 0,
@@ -2626,10 +2684,11 @@ impl MeshRoot {
                 head_rank: lane.head_rank,
             };
             let sl = staged.get_mut(&lane.epoch).expect("staged lane");
-            // A crowded step runs no copy window, so a retired lane owes the
-            // head no rows for one (no per-token owed-row copies, no capacity
-            // flush): it plans as a copy-free lane and its lag is dropped.
+            // A crowded step runs no copy window. A retired lane still owes
+            // its head rows where the store holds owed-row storage, so its
+            // record continues live (HIPF-590).
             let copy_active = copy_step && sl.copy.as_ref().is_some_and(|c| c.active);
+            let owes_rows = budgets.head_lag_rows > 0;
             if let Some(forced) = &r.forced {
                 if forced.is_empty() || forced.len() > budgets.verify_rows_per_lane {
                     return Err(ProtocolError::Budget(format!(
@@ -2647,11 +2706,21 @@ impl MeshRoot {
                 }
                 plan.kind = LaneKind::Forced(forced.clone());
                 // A forced advance realigns a lagging head (the owed rows
-                // first); without a copy future there is nothing to realign.
+                // first); without owed-row storage there is nothing to realign.
                 plan.head = match lane.head {
-                    HeadState::Lag { .. } if !copy_active => HeadState::Free,
+                    HeadState::Lag { .. } if !owes_rows => HeadState::Free,
                     h => h,
                 };
+            } else if let Some(ext) = ext_of(r.epoch).filter(|e| !e.is_empty()) {
+                // External drafts are a point-mass copy window with no head
+                // rounds, cut after the first EOS as the copy chooser does.
+                let cut = match lane.eos.and_then(|eos| ext.iter().position(|&t| t == eos)) {
+                    Some(i) => i + 1,
+                    None => ext.len(),
+                };
+                plan.source = ProposalSource::Copy;
+                plan.max_depth = cut;
+                plan.copy_drafts = ext[..cut].to_vec();
             } else if let Some(policy) = sl.policy.as_mut() {
                 let budget = max_drafts.min(policy.max_k());
                 plan.budget = budget;
@@ -2679,16 +2748,17 @@ impl MeshRoot {
                     plan.native_depth = k_max.min(max_drafts);
                     plan.max_depth = plan.native_depth;
                 }
-                // The head at the window's start. A retired lane keeps head
-                // work only for a copy future (owed rows, no per-token head
-                // work); without one it is truly head-free.
+                // The head at the window's start. A retired lane owes its
+                // head rows where the store holds owed-row storage (no
+                // per-token head work, as the singleton's `head_lag`);
+                // without it the lane is truly head-free.
                 plan.head = match lane.head {
                     HeadState::Free => HeadState::Free,
-                    HeadState::Aligned if matches!(route, LaneRoute::ArRetired) && !copy_active => {
+                    HeadState::Aligned if matches!(route, LaneRoute::ArRetired) && !owes_rows => {
                         HeadState::Free
                     }
                     HeadState::Aligned => HeadState::Aligned,
-                    HeadState::Lag { from } if copy_active => HeadState::Lag { from },
+                    HeadState::Lag { from } if owes_rows => HeadState::Lag { from },
                     HeadState::Lag { .. } => HeadState::Free,
                 };
                 // The copy source (its own chooser, apart from the native
@@ -3345,6 +3415,14 @@ impl MeshRoot {
         &mut self,
         rule: &mut dyn AcceptRule,
     ) -> Result<VerifyPlan, ProtocolError> {
+        self.seal_verify_with_mode(rule, hipfire_config::qwen4_lane_row_exact())
+    }
+
+    fn seal_verify_with_mode(
+        &mut self,
+        rule: &mut dyn AcceptRule,
+        exact_mode: hipfire_config::LaneRowExact,
+    ) -> Result<VerifyPlan, ProtocolError> {
         self.check_phase("seal_verify", StepPhase::Drafted)?;
         let s = self.step_ref();
         let mut lanes = Vec::with_capacity(s.start.lanes.len());
@@ -3391,11 +3469,7 @@ impl MeshRoot {
                 capture: rows.len() > 1,
                 rows,
                 wide,
-                exact: lane_row_exact(
-                    hipfire_config::qwen4_lane_row_exact(),
-                    l.sampling,
-                    l.wide_verify,
-                ),
+                exact: class_row_exact(exact_mode, l.request_class),
             });
         }
         let b = &s.start.budgets;
@@ -3781,6 +3855,11 @@ impl MeshRoot {
             .zip(&updates)
             .zip(&final_sources)
             .filter_map(|((l, (_, _, w)), &fsrc)| {
+                // A policy-less lane has no price to teach: an external
+                // (AR-store) copy window settles nothing.
+                if self.lanes[&l.key.request_epoch].policy.is_none() {
+                    return None;
+                }
                 let w = w.clone()?;
                 // Native windows and the synced/retired AR rows price the
                 // native floor; a copy window prices the external (copy)
@@ -5426,35 +5505,63 @@ mod tests {
     use hipfire_runtime::spec_sampling::SpecRng;
     use std::cell::RefCell;
     use std::rc::Rc;
-    /// The row-exact lane class per `HIPFIRE_QWEN4_LANE_ROW_EXACT` mode, request sampling and
-    /// unseeded-sampled bit.
+    /// Seeded and unseeded sampled requests can share wide eligibility but not row-exact class.
     #[test]
-    fn lane_row_exact_truth_table() {
-        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
-        for wide in [false, true] {
-            for mode in [Off, Greedy, GreedySeeded] {
-                for sampling in [
-                    SamplingMode::Greedy,
-                    SamplingMode::NaiveSampled,
-                    SamplingMode::Leviathan,
-                ] {
-                    let want = match mode {
-                        Off => false,
-                        Greedy => sampling == SamplingMode::Greedy,
-                        GreedySeeded => sampling == SamplingMode::Greedy || !wide,
-                    };
-                    assert_eq!(
-                        lane_row_exact(mode, sampling, wide),
-                        want,
-                        "{mode:?} {sampling:?} wide={wide}"
-                    );
-                }
-            }
-        }
-        assert!(lane_row_exact(GreedySeeded, SamplingMode::Leviathan, false));
-        assert!(!lane_row_exact(GreedySeeded, SamplingMode::Leviathan, true));
-        assert!(lane_row_exact(Greedy, SamplingMode::Greedy, true));
-        assert!(!lane_row_exact(Off, SamplingMode::Greedy, false));
+    fn verify_exactness_uses_request_class_not_wide_eligibility() {
+        use hipfire_config::LaneRowExact::GreedySeeded;
+        use hipfire_runtime::batch_exact::{LanePhase, RequestClass};
+
+        let mut mesh = Mesh::new(MeshKind::Single, false);
+        let seeded_epoch = mesh.admit(1, 10, 7, None, None);
+        let unseeded_epoch = mesh.admit(2, 10, 7, None, None);
+        let requests = [
+            LaneRequest {
+                epoch: seeded_epoch,
+                remaining: 1,
+                context_left: 1,
+                forced: None,
+                sampling: SamplingMode::NaiveSampled,
+                request_class: RequestClass::SeededSampled,
+                wide_verify: false,
+            },
+            LaneRequest {
+                epoch: unseeded_epoch,
+                remaining: 1,
+                context_left: 1,
+                forced: None,
+                sampling: SamplingMode::NaiveSampled,
+                request_class: RequestClass::UnseededSampled,
+                wide_verify: false,
+            },
+        ];
+        let budgets = budgets(LabRoutes::Batched, 3);
+        mesh.s_plan(None, &requests, &budgets).unwrap();
+        mesh.s_ready().unwrap();
+        mesh.s_draft().unwrap();
+        let verify = mesh
+            .root
+            .seal_verify_with_mode(&mut GreedyRule, GreedySeeded)
+            .unwrap();
+        assert_eq!(
+            verify
+                .lanes
+                .iter()
+                .map(|lane| lane.exact)
+                .collect::<Vec<_>>(),
+            vec![true, false]
+        );
+        assert!(lane_phase_row_exact(
+            GreedySeeded,
+            LanePhase::Verify,
+            16,
+            RequestClass::SeededSampled,
+        ));
+        assert!(!lane_phase_row_exact(
+            GreedySeeded,
+            LanePhase::Verify,
+            16,
+            RequestClass::UnseededSampled,
+        ));
     }
 
     /// A C8 / C4 MTP burst of K = 1, 2, 3 (16 / 24 / 32 rows at 8 lanes, 8 / 12 / 16 at 4): the
@@ -5540,6 +5647,7 @@ mod tests {
             context_left: 10_000,
             forced: None,
             sampling: SamplingMode::Greedy,
+            request_class: RequestClass::Greedy,
         }
     }
 
@@ -5717,6 +5825,18 @@ mod tests {
             Ok(s)
         }
 
+        fn s_plan_external(
+            &mut self,
+            prior: Option<&MergedCostEvidence>,
+            reqs: &[LaneRequest],
+            external: &[(RequestEpoch, Vec<u32>)],
+            b: &WindowBudgets,
+        ) -> Result<WindowStart, ProtocolError> {
+            let s = self.root.plan_window_external(prior, reqs, external, b)?;
+            self.start = Some(s.clone());
+            Ok(s)
+        }
+
         fn s_ready(&mut self) -> Result<(), ProtocolError> {
             let start = self.start.clone().unwrap();
             self.ready = self
@@ -5848,6 +5968,120 @@ mod tests {
             .iter()
             .find(|l| l.key.request_epoch.request_tag == tag)
             .unwrap()
+    }
+
+    #[test]
+    fn mesh_lane_protocol_external_row_room_rejects_without_consuming_step() {
+        let mut m = Mesh::new(MeshKind::Ep, false);
+        let e = m.admit(1, 100, 7, None, None);
+        let mut context_limited = req(1, 99);
+        context_limited.context_left = 2;
+        let cases = [
+            (req(1, 99), 2, vec![10, 11, 12]),
+            (req(1, 2), 4, vec![10, 11]),
+            (context_limited, 4, vec![10, 11]),
+        ];
+        for (request, k, drafts) in cases {
+            let b = budgets(LabRoutes::Batched, k);
+            let external = [(e, drafts)];
+            assert!(matches!(
+                m.s_plan_external(None, &[request], &external, &b),
+                Err(ProtocolError::Budget(_))
+            ));
+            assert_eq!(m.root.phase(), StepPhase::Idle);
+        }
+
+        let b = budgets(LabRoutes::Batched, 2);
+        let start = m
+            .s_plan_external(None, &[req(1, 99)], &[(e, vec![10, 11])], &b)
+            .unwrap();
+        assert_eq!(start.key.step_seq, 1);
+        assert_eq!(start.lanes[0].copy_drafts, [10, 11]);
+    }
+
+    #[test]
+    fn mesh_lane_protocol_external_rejects_policy_forced_and_sampled_requests() {
+        let b = budgets(LabRoutes::Batched, 3);
+        let mut policy_mesh = Mesh::new(MeshKind::Ep, false);
+        let policy_epoch = policy_mesh.admit(1, 100, 7, None, Some(2));
+        let policy_request = req(1, 99);
+        assert!(matches!(
+            policy_mesh.s_plan_external(
+                None,
+                &[policy_request.clone()],
+                &[(policy_epoch, vec![10])],
+                &b
+            ),
+            Err(ProtocolError::Config(_))
+        ));
+        assert_eq!(policy_mesh.root.phase(), StepPhase::Idle);
+        let start = policy_mesh
+            .root
+            .plan_window(None, &[policy_request], &b)
+            .unwrap();
+        assert_eq!(start.key.step_seq, 1);
+
+        let mut m = Mesh::new(MeshKind::Ep, false);
+        let e = m.admit(2, 100, 7, None, None);
+        let mut forced = req(2, 99);
+        forced.forced = Some(vec![8]);
+        assert!(matches!(
+            m.s_plan_external(None, &[forced], &[(e, vec![10])], &b),
+            Err(ProtocolError::Config(_))
+        ));
+        assert_eq!(m.root.phase(), StepPhase::Idle);
+
+        let mut sampled = req(2, 99);
+        sampled.sampling = SamplingMode::NaiveSampled;
+        assert!(matches!(
+            m.s_plan_external(None, &[sampled], &[(e, vec![10])], &b),
+            Err(ProtocolError::Config(_))
+        ));
+        assert_eq!(m.root.phase(), StepPhase::Idle);
+        let start = m
+            .s_plan_external(None, &[req(2, 99)], &[(e, vec![10])], &b)
+            .unwrap();
+        assert_eq!(start.key.step_seq, 1);
+    }
+
+    #[test]
+    fn mesh_lane_protocol_external_eos_truncates_and_commits_without_policy_observation() {
+        let mut m = Mesh::new(MeshKind::Ep, false);
+        let e = m.admit(1, 100, 7, Some(20), None);
+        let b = budgets(LabRoutes::Batched, 4);
+        let external = [(e, vec![10, 20, 30, 40])];
+        m.script_window(1, 0, &[], &[10, 20, 30, 40, 50]);
+
+        let start = m
+            .s_plan_external(None, &[req(1, 99)], &external, &b)
+            .unwrap();
+        assert_eq!(start.lanes[0].source, ProposalSource::Copy);
+        assert_eq!(start.lanes[0].copy_drafts, [10, 20]);
+        assert_eq!(start.lanes[0].max_depth, 2);
+        m.s_ready().unwrap();
+        m.s_draft().unwrap();
+        let verify = m.s_verify().unwrap();
+        assert_eq!(verify.lanes[0].rows, [7, 10, 20]);
+
+        let decision = m.s_decide(&mut GreedyRule).unwrap();
+        assert_eq!(decision.lanes[0].emitted, [10, 20]);
+        assert_eq!(decision.lanes[0].accepted, 2);
+        assert!(decision.lanes[0].hit_eos);
+        // EOS is the next seed, not a row in the committed target state.
+        assert_eq!(decision.lanes[0].consumed_rows, 2);
+        assert_eq!(decision.lanes[0].next_seed, 20);
+        assert_eq!(decision.lanes[0].source.offered, 2);
+        assert_eq!(decision.lanes[0].source.accepted, 2);
+        m.s_prepare().unwrap();
+        let out = m.s_publish();
+
+        let lane = lane_out(&out, 1);
+        assert_eq!(lane.emitted, [10, 20]);
+        assert!(lane.terminal);
+        assert_eq!(lane.consumed_rows, 2);
+        assert_eq!(m.root.generated(e), Some(&[10, 20][..]));
+        assert!(!m.root.pending_prices_copy());
+        assert_eq!(m.root.counters().observations_applied, 0);
     }
 
     /// A rule that draws from the staged request RNG (test stand-in for the
@@ -9072,8 +9306,11 @@ mod tests {
     }
 
     #[test]
-    fn mesh_lane_protocol_retired_lane_without_copy_future_is_head_free() {
-        let b = cycle_budgets();
+    fn mesh_lane_protocol_retired_lane_without_owed_row_storage_is_head_free() {
+        let b = WindowBudgets {
+            head_lag_rows: 0,
+            ..cycle_budgets()
+        };
         for kind in BOTH {
             let mut m = Mesh::new_with(kind, false, Some(copy_cfg()));
             let e = admit_retired(&mut m, false);
@@ -9099,6 +9336,23 @@ mod tests {
                 .calls
                 .iter()
                 .any(|c| matches!(c, Call::HeadRepair(h) if !h.is_empty()))));
+        }
+    }
+
+    /// With owed-row storage a retired lane owes its head rows also without
+    /// a copy future, so its record continues live (HIPF-590).
+    #[test]
+    fn mesh_lane_protocol_retired_lane_owes_rows_without_copy_future() {
+        let b = cycle_budgets(); // head_lag_rows = 4
+        for kind in BOTH {
+            let mut m = Mesh::new_with(kind, false, Some(copy_cfg()));
+            let e = admit_retired(&mut m, false);
+            m.script_window(1, 0, &[], &[1000]);
+            let (start, _) = m.step(&[req(1, 99)], &b);
+            assert_eq!(start.lanes[0].route, LaneRoute::ArRetired);
+            let (head, owed) = m.root.head_state(e).unwrap();
+            assert_eq!(head, HeadState::Lag { from: 30 }, "{kind:?}");
+            assert_eq!(owed.len(), 1);
         }
     }
 
@@ -9343,13 +9597,13 @@ mod tests {
         }
     }
 
-    /// A crowded step (more lanes than the copy cap) drops a retired copy
-    /// lane's owed head rows instead of accruing them (the copy window they
-    /// serve cannot run); a step within the cap keeps them.
+    /// A crowded step (more lanes than the copy cap) runs no copy window, but
+    /// a retired lane still owes its head rows (HIPF-590: its record
+    /// continues live).
     #[test]
-    fn mesh_lane_protocol_crowded_step_drops_a_retired_copy_lanes_owed_head_rows() {
+    fn mesh_lane_protocol_crowded_step_keeps_a_retired_lanes_owed_head_rows() {
         let b = cycle_budgets();
-        for (cap, expect_lag) in [(2usize, true), (1, false)] {
+        for cap in [2usize, 1] {
             let mut m = Mesh::new_with(MeshKind::Ep, false, Some(copy_cfg()));
             m.root.copy_max_lanes = cap;
             let e = admit_retired(&mut m, true);
@@ -9359,13 +9613,8 @@ mod tests {
             let (start, _) = m.step(&[req(1, 99), req(2, 99)], &b);
             assert_eq!(start.lanes[0].route, LaneRoute::ArRetired);
             let (head, owed) = m.root.head_state(e).unwrap();
-            if expect_lag {
-                assert_eq!(head, HeadState::Lag { from: 30 }, "cap {cap}");
-                assert_eq!(owed, &[5u32][..]);
-            } else {
-                assert_eq!(head, HeadState::Free, "cap {cap}");
-                assert!(owed.is_empty());
-            }
+            assert_eq!(head, HeadState::Lag { from: 30 }, "cap {cap}");
+            assert_eq!(owed, &[5u32][..]);
         }
     }
 

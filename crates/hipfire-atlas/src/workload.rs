@@ -16,7 +16,10 @@
 //! Identity rules (frozen):
 //!
 //! * `case_id` is the lowercase hex SHA-256 of `serde_json::to_vec` of the
-//!   case with `case_id` set to `""`.
+//!   case with `case_id` set to `""`, the whole `provenance` reset to its
+//!   default and every fixture `path` cleared. An identity must not depend on
+//!   where a file lived: provenance and fixture paths are locations, not
+//!   content (a fixture is its name, kind, sha256 and seed).
 //! * The corpus digest is the SHA-256 of the sorted `case_id`s joined by
 //!   `\n`.
 //! * A JSONL corpus is a header line `{schema, digest, cases}` followed by one
@@ -160,6 +163,7 @@ pub struct FixtureV1 {
     pub name: String,
     /// `synthetic` or `captured`.
     pub kind: String,
+    /// Where the fixture was read from; not part of the case id.
     pub path: Option<String>,
     pub sha256: Option<String>,
     pub seed: Option<u64>,
@@ -187,13 +191,20 @@ pub enum DenominatorV1 {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a case came from. Never part of the case's identity (see
+/// [`WorkloadCaseV1::compute_id`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceV1 {
     pub source_kind: String,
     pub source_path: String,
     pub source_sha256: String,
     pub extracted_by: String,
     pub commit: Option<String>,
+    /// Further source locators and descriptive source text by name (for
+    /// example the capture a manifest's node set was read from). Absent in
+    /// cases written before this field existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,10 +235,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 impl WorkloadCaseV1 {
-    /// Lowercase hex SHA-256 of the case serialized with `case_id` = `""`.
+    /// Lowercase hex SHA-256 of the case's content: the case serialized with
+    /// `case_id` = `""`, the whole [`ProvenanceV1`] reset to its default and
+    /// every [`FixtureV1::path`] cleared.
+    ///
+    /// An identity must not depend on where a file lived or how the case was
+    /// reached. Provenance (source kind, path and hash, extractor, commit,
+    /// locators) and fixture paths are locations: the same workload extracted
+    /// from a different path, checkout or tool commit is the same case. A
+    /// fixture is identified by its name, kind, sha256 and seed.
     pub fn compute_id(&self) -> String {
         let mut c = self.clone();
         c.case_id = String::new();
+        c.provenance = ProvenanceV1::default();
+        for f in &mut c.fixtures {
+            f.path = None;
+        }
         let bytes = serde_json::to_vec(&c).expect("WorkloadCaseV1 serializes");
         sha256_hex(&bytes)
     }
@@ -250,7 +273,7 @@ impl WorkloadCaseV1 {
         let want = self.compute_id();
         if self.case_id != want {
             return Err(format!(
-                "case_id {:?} does not match its content (computed {want})",
+                "case_id {:?} does not match its content (computed {want}); ids exclude provenance and fixture paths, so a case sealed before that rule must be re-extracted",
                 self.case_id
             ));
         }
@@ -279,13 +302,23 @@ struct CorpusHeader {
 }
 
 impl WorkloadCorpusV1 {
-    /// Verify every case, drop exact duplicates (same `case_id`), sort by
+    /// Verify every case, drop duplicates (same `case_id`), sort by
     /// `case_id`, and compute the digest. Input order never matters.
+    ///
+    /// Two cases with one `case_id` are the same workload reached from
+    /// different sources (provenance and fixture paths are not part of the
+    /// id); the one whose serialized form sorts first is kept, so the result
+    /// does not depend on input order.
     pub fn new(mut cases: Vec<WorkloadCaseV1>) -> Result<Self, String> {
         for c in &cases {
             c.verify_id()?;
         }
-        cases.sort_by(|a, b| a.case_id.cmp(&b.case_id));
+        cases.sort_by_cached_key(|c| {
+            (
+                c.case_id.clone(),
+                serde_json::to_string(c).expect("WorkloadCaseV1 serializes"),
+            )
+        });
         cases.dedup_by(|a, b| a.case_id == b.case_id);
         let digest = corpus_digest(&cases);
         Ok(Self {
@@ -464,6 +497,7 @@ mod tests {
                 source_sha256: "55".repeat(32),
                 extracted_by: "test".into(),
                 commit: None,
+                details: BTreeMap::new(),
             },
         }
     }
@@ -533,10 +567,6 @@ mod tests {
                 "denominator",
                 boxed(|c| c.denominator = DenominatorV1::Unmeasured { reason: "r".into() }),
             ),
-            (
-                "provenance.commit",
-                boxed(|c| c.provenance.commit = Some("abc".into())),
-            ),
         ];
         for (name, m) in mutations {
             let mut c = base.clone();
@@ -544,6 +574,111 @@ mod tests {
             assert_ne!(c.compute_id(), base.case_id, "{name} did not change the id");
             assert!(c.verify_id().is_err(), "{name}: stale id still verifies");
         }
+    }
+
+    #[test]
+    fn id_ignores_provenance_and_fixture_paths() {
+        let mut base = case("a");
+        base.fixtures[0].kind = "captured".into();
+        base.fixtures[0].path = Some("/lab/run1/capture.json".into());
+        base.fixtures[0].sha256 = Some("66".repeat(32));
+        let base = base.seal();
+        base.verify_id().unwrap();
+
+        type Mutation = Box<dyn Fn(&mut WorkloadCaseV1)>;
+        let moves: Vec<(&str, Mutation)> = vec![
+            (
+                "fixture path",
+                Box::new(|c| c.fixtures[0].path = Some("elsewhere/capture.json".into())),
+            ),
+            (
+                "fixture path removed",
+                Box::new(|c| c.fixtures[0].path = None),
+            ),
+            (
+                "provenance.source_kind",
+                Box::new(|c| c.provenance.source_kind = "other".into()),
+            ),
+            (
+                "provenance.source_path",
+                Box::new(|c| c.provenance.source_path = "/moved/here.json".into()),
+            ),
+            (
+                "provenance.source_sha256",
+                Box::new(|c| c.provenance.source_sha256 = "77".repeat(32)),
+            ),
+            (
+                "provenance.extracted_by",
+                Box::new(|c| c.provenance.extracted_by = "other-tool 2".into()),
+            ),
+            (
+                "provenance.commit",
+                Box::new(|c| c.provenance.commit = Some("abc".into())),
+            ),
+            (
+                "provenance.details",
+                Box::new(|c| {
+                    c.provenance
+                        .details
+                        .insert("capture".into(), "a1b2c3 gfx1201 decode capture".into());
+                }),
+            ),
+        ];
+        for (name, m) in moves {
+            let mut c = base.clone();
+            m(&mut c);
+            assert_eq!(c.compute_id(), base.case_id, "{name} changed the id");
+            c.verify_id().unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+
+        // Everything that names the fixture's content still counts.
+        for (name, m) in [
+            (
+                "fixture sha256",
+                Box::new(|c: &mut WorkloadCaseV1| c.fixtures[0].sha256 = Some("88".repeat(32)))
+                    as Mutation,
+            ),
+            ("fixture name", Box::new(|c| c.fixtures[0].name.push('x'))),
+            (
+                "fixture kind",
+                Box::new(|c| c.fixtures[0].kind = "synthetic".into()),
+            ),
+        ] {
+            let mut c = base.clone();
+            m(&mut c);
+            assert_ne!(c.compute_id(), base.case_id, "{name} did not change the id");
+        }
+    }
+
+    #[test]
+    fn a_case_written_without_provenance_details_still_deserializes() {
+        let c = case("a").seal();
+        let mut v = serde_json::to_value(&c).unwrap();
+        assert!(
+            v["provenance"].get("details").is_none(),
+            "empty details are not serialized"
+        );
+        let back: WorkloadCaseV1 = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(back, c);
+        v["provenance"]["details"] = serde_json::json!({"k": "v"});
+        let with: WorkloadCaseV1 = serde_json::from_value(v).unwrap();
+        assert_eq!(with.provenance.details["k"], "v");
+        with.verify_id().unwrap();
+    }
+
+    #[test]
+    fn corpus_keeps_one_case_per_id_whatever_the_input_order() {
+        let a = case("a").seal();
+        let mut moved = case("a");
+        moved.provenance.source_path = "/other/place.json".into();
+        let moved = moved.seal();
+        assert_eq!(a.case_id, moved.case_id);
+        assert_ne!(a, moved);
+        let one = WorkloadCorpusV1::new(vec![a.clone(), moved.clone()]).unwrap();
+        let two = WorkloadCorpusV1::new(vec![moved, a]).unwrap();
+        assert_eq!(one.cases.len(), 1);
+        assert_eq!(one, two);
+        one.verify().unwrap();
     }
 
     #[test]

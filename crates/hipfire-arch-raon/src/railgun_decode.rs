@@ -21,7 +21,7 @@
 //!
 //! With no corpus anywhere the owner builds the per-user one once, right after
 //! the decode graph's warm-up step, from the objects the process loaded (see
-//! [`crate::railgun_provision`]).
+//! [`railgun_corpus::provision`]).
 //!
 //! A step through the owner:
 //!
@@ -87,9 +87,7 @@ use crate::forward::{
     admit_decode_context, decode_binding, decode_body, mla_route, stage_decode_token_on_stream,
 };
 use crate::mla::MlaRoute;
-use crate::railgun_provision::{
-    locate_binary, provision, BinaryLookup, ProvisionSpec, BINARY, TIMEOUT,
-};
+use railgun_corpus::provision::{provision, ProvisionSpec, TIMEOUT};
 
 /// `HIPFIRE_RAON_RAILGUN`: `auto` (default) | `1` | `0` (hard kill).
 pub const ENV_ENABLE: &str = "HIPFIRE_RAON_RAILGUN";
@@ -213,7 +211,7 @@ pub enum RaonRailgunRefusal {
     /// `HIPFIRE_RAON_RAILGUN_CORPUS` is unset.
     CorpusUnset,
     /// The first-load local receipt corpus could not be built (the exact
-    /// reason of `railgun_provision`).
+    /// reason of `railgun_corpus::provision`).
     CorpusProvision(String),
     /// The corpus could not be opened under the loaded toolchain.
     Corpus(String),
@@ -1994,19 +1992,8 @@ fn attach_g4(table: &mut CacheTable, path: &str, bytes: &[u8]) -> Result<usize, 
 /// The `railgun-jit-corpus` binary beside the running executable, in
 /// `$HIPFIRE_HOME/bin`, or on `PATH`.
 fn locate_default_binary() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf));
     let home_bin = hipfire_config::hipfire_home().ok().map(|h| h.join("bin"));
-    let path = std::env::var_os("PATH");
-    locate_binary(
-        &BinaryLookup {
-            exe_dir: exe_dir.as_deref(),
-            home_bin: home_bin.as_deref(),
-            path: path.as_deref(),
-        },
-        BINARY,
-    )
+    railgun_corpus::provision::locate_default_binary(home_bin.as_deref())
 }
 
 /// Digest of the bundle's model identity: fixed for its lifetime.

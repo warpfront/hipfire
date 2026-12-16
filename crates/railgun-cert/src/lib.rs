@@ -978,34 +978,13 @@ fn metadata_effects(
     }
 }
 
-fn git_sha() -> String {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let run = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-    };
-    let head = run(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let dirty = run(&[
-        "status",
-        "--porcelain",
-        "--",
-        "crates/peacemaker-ir",
-        "crates/peacemaker-lift",
-        "crates/railgun-cert",
-    ])
-    .is_some_and(|s| !s.is_empty());
-    if dirty {
-        format!("{head}-dirty")
-    } else {
-        head
-    }
-}
+/// The `git_sha` every receipt carries. A receipt's bytes are hashed into a node's `receipt_sha256`, which the
+/// mixed-profile digests (`railgun::g4::mixed_profile_digest`) cover, so a receipt must be a pure function of
+/// the object and the certifier's code: it never reads the repository. (It used to run `git rev-parse HEAD` in
+/// the build-time source directory, so the digest followed whichever worktree, at whichever commit, the tool
+/// ran in, and a shipped binary on a host without that directory wrote `unknown`.) The commit that built a
+/// corpus is the index's `source_commit`, which no digest covers.
+pub const RECEIPT_GIT_SHA: &str = "not-recorded";
 
 /// Facts for one kernel of a lifted program: `edit::analyze` (the `Analyzed`
 /// revision) when it succeeds, else the kernargs pass alone.
@@ -1288,7 +1267,7 @@ pub(crate) fn certify_lifted(
         proof_bytes.extend(s.size.to_le_bytes());
         proof_bytes.extend(s.stream_sha256);
     }
-    let git = git_sha();
+    let git = RECEIPT_GIT_SHA;
     Receipt {
         schema: RECEIPT_SCHEMA.into(),
         schema_version: RECEIPT_SCHEMA_VERSION,
@@ -1300,12 +1279,12 @@ pub(crate) fn certify_lifted(
         lifter: Tool {
             name: "peacemaker-lift".into(),
             crate_version: env!("CARGO_PKG_VERSION").into(),
-            git_sha: git.clone(),
+            git_sha: git.into(),
         },
         certifier: Tool {
             name: "railgun-cert".into(),
             crate_version: env!("CARGO_PKG_VERSION").into(),
-            git_sha: git,
+            git_sha: git.into(),
         },
         round_trip_proof_sha256: sha256_hex(&proof_bytes),
         kernels: identities,

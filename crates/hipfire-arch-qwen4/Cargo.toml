@@ -55,6 +55,11 @@ kernel-timing = ["lab", "rdna-compute/kernel-timing"]
 name = "hc_pair_decode_oracle"
 required-features = ["lab"]
 
+# Retained verify-body key oracle (keys-armed eager vs replayed key, same trajectory).
+[[example]]
+name = "qwen4_verify_key_oracle"
+required-features = ["lab", "reference-parity"]
+
 [[example]]
 name = "qwen4_parity"
 required-features = ["reference-parity"]
@@ -82,6 +87,11 @@ required-features = ["lab", "reference-parity"]
 
 [[example]]
 name = "qwen4_kld"
+required-features = ["lab"]
+
+# The ranked DFlash2 draft head against the dense head over real windows (typed key `developer.qwen4_dflash2_rank_head`).
+[[example]]
+name = "qwen4_df2_head_oracle"
 required-features = ["lab"]
 
 # Served-route (EP) twin of `qwen4_kld eval --decode`: same references, estimator and decode route, loaded through the product loader.
@@ -189,6 +199,11 @@ required-features = ["lab"]
 [[test]]
 name = "mtp_takeover_fill_hw"
 required-features = ["reference-parity"]
+
+# Sampled q8_ef terminal repair against its twins (needs the lab forced-window hooks).
+[[test]]
+name = "q8ef_terminal_repair_hw"
+required-features = ["lab", "reference-parity"]
 
 # S1 slow-link layer-major prefill gate (frozen CLI; see docs/VALIDATION.md).
 [[example]]

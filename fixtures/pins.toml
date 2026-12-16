@@ -211,6 +211,23 @@ date = "2026-11-29"
 mirrored_in = ["registry/v1.json"]
 note = "pinned here with the gfx1100/gfx1151 KLD rows; local copy ~/qcal/models/inkling2/ on hipx and hiptrx"
 
+[model."qwen4-35b-a3b.mq4-xts"]
+status = "current"
+role = "Qwen4-35B-A3B (arch 16) default artifact `qwen4:35b-a3b-mq4-xts`: symmetric Hessian-GPTQ routed experts, MQ6G256V2 trunk, in-file PLE Q8 rows and native MTP head; the gfx1201/gfx1151 prompt and decode KLD rows are pinned on it"
+hf_repo = "hipfire-models/qwen4-35b-a3b"
+file = "qwen4-35b-a3b.mq4-xts"
+registry_tag = "qwen4:35b-a3b-mq4-xts"
+aliases = ["qwen4", "qwen4:35b-a3b"]
+size_bytes = 42370588696
+sha256 = "820bbad2a8641813551a459c351238823bbd58f81f92b85a42a189aaee9a10c6"
+md5 = "dd81cd1329793af07b51b4e2cd73809d"
+recipe = "hipfire-quantize --qwen4-flash-next --qwen4-expert-codes (qwen4-gptq3 records, p2 Hessians on 262,144 calibration tokens) from Qwen/Qwen4-35B-A3B@c06f0c19d9411aba77f8d5948f69ae825c7161cb with the 35B MQ6G256V2 trunk tier (1fcedd1e17, not on beta), then the 31 mtp.* entries byte-replaced from qwen4-35b-a3b.mq4-xts-rtn-sym (source c93e56b88723044caa5fb44d752795e41f7a0cc8) by hfq_split + hfq_overlay_bake"
+min_build = "a392714c71"
+validated_on = "4d29ebd33f"
+date = "2026-12-13"
+mirrored_in = ["registry/v1.json"]
+note = "20,090 of 20,480 trunk expert matrices GPTQ-solved, 390 RTN fallback, 512 MTP-layer expert matrices RTN; 1102 of 1133 entries byte-identical to the pre-MTP-splice artifact"
+
 # ---------------------------------------------------------------------------
 # DFlash drafts
 # ---------------------------------------------------------------------------
@@ -234,6 +251,18 @@ file = "qwen36-35b-a3b-dflash-mq4.hfq"
 md5 = "8254bbe1ffe31edf2b38f3889d6325f1"
 date = "2026-05-30"
 pinned_in = "1cafa19236"
+
+[draft."qwen4-35b-a3b-dflash2.mq4v2.hfq"]
+status = "current"
+role = "Qwen4-35B-A3B DFlash2 draft (radixark/Qwen4-35B-A3B-Dflash2@162f0a55 converted to MQ4V2), the registry `dflash` sidecar of qwen4:35b-a3b-mq4-xts"
+pairs_with = "qwen4-35b-a3b.mq4-xts"
+hf_repo = "hipfire-models/qwen4-35b-a3b"
+file = "qwen4-35b-a3b-dflash2.mq4v2.hfq"
+registry_tag = "qwen4:35b-a3b-draft"
+size_bytes = 396882944
+sha256 = "1f23d7b608b4b684271511449b120624a23c42aace11d0314f8367be44f41c40"
+date = "2026-12-13"
+mirrored_in = ["registry/v1.json"]
 
 [draft."qwen35-9b-dflash-mq4.hfq"]
 status = "historical"
@@ -385,6 +414,32 @@ receipt = "/home/kaden/qcal/release-0.5.0/inkling/teacher/RESULT.md"
 date = "2026-11-26"
 note = "inkling_kld ref; corpus heldout-hipfire-gptq-code.txt (the Qwen code24 text, sha256 bd185b2541498fa30835d4080200749c0e9413e81bd717d9c89ac00b9cf2ca25), Inkling tokenizer, scored [1024, 2047); 2048 wide, unlike the 512-wide Qwen code24 pin"
 
+[reference."q4-bf16-code24-24x512.v3.kldref"]
+status = "current"
+corpus = "code24"
+shape = "24 x 512"
+teacher = "Transformers BF16 forward of Qwen/Qwen4-35B-A3B@c06f0c19d9411aba77f8d5948f69ae825c7161cb (model.safetensors.index.json sha256 0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947), F32 logits; the trunk is byte-identical at c93e56b8"
+hf_repo = "hipfire-models/qwen4-35b-a3b"
+file = "kld/bf16-teacher/v3/q4-bf16-code24-24x512.v3.kldref"
+size_bytes = 12632592
+sha256 = "987e707f702c18775bee2f9bb930bf8b3a0bbf1cab4f07c6cb54ad6ba6b4be69"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "qwen4_kld ref; corpus heldout-hipfire-gptq-code.txt (sha256 bd185b2541498fa30835d4080200749c0e9413e81bd717d9c89ac00b9cf2ca25), Qwen4 tokenizer, scored [256, 511), teacher PPL 2.5402"
+
+[reference."q4-bf16-wt2-24x2048.v3.kldref"]
+status = "current"
+corpus = "WT2"
+shape = "24 x 2048"
+teacher = "Transformers BF16 forward of Qwen/Qwen4-35B-A3B@c06f0c19d9411aba77f8d5948f69ae825c7161cb (model.safetensors.index.json sha256 0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947), F32 logits; the trunk is byte-identical at c93e56b8"
+hf_repo = "hipfire-models/qwen4-35b-a3b"
+file = "kld/bf16-teacher/v3/q4-bf16-wt2-24x2048.v3.kldref"
+size_bytes = 50676280
+sha256 = "007eb3f78a9bc4231e6233823404a35b9954410c9943e57d2356f69df665d51d"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "qwen4_kld ref; corpus benchmarks/quality-baselines/slice/wikitext2-1024s-2048ctx.txt, Qwen4 tokenizer, scored [1024, 2047), teacher PPL 6.8734"
+
 # ---------------------------------------------------------------------------
 # Prompt fixtures (md5 verified against the committed file by check-pins)
 # ---------------------------------------------------------------------------
@@ -509,6 +564,20 @@ toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
 receipt = "/home/kaden/qcal/release-0.5.0/inkling/cards/hw-s6-out/bins.md5"
 date = "2026-11-29"
 note = "built on hiptrx from the slice-6 code tree (8e3ed35144; built pre-rebase from the identical source as e0bdf5615e, the rebase added only a docs/env-vars.md regen line); its kldseq receipts record engine_commit unknown; the pre-rebase binary (md5 34ce5ca3...) produced the same kldseq bytes"
+
+[evaluator."qwen4_kld-4d29ebd33f"]
+status = "current"
+role = "Qwen4-35B-A3B KLD evaluator (qwen4_kld eval, prompt route and --decode) of the gfx1201/gfx1151 35B pins"
+tool = "qwen4_kld"
+commit = "4d29ebd33f"
+branch = "beta"
+binary_md5 = "b2d75afe58d989a0a0886571e23db386"
+binary_sha256 = "afa63249ce019b664a82ff1919bc52a149d5aec4f2dae4617b5d8a6d785a5a60"
+build_arch = ["gfx1201", "gfx1151"]
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "cargo build --release --locked -p hipfire-arch-qwen4 --features lab --example qwen4_kld (CARGO_BUILD_JOBS=8, Rust 1.98.1); the same binary ran on both GPUs"
 
 # ---------------------------------------------------------------------------
 # KLD pins: Qwen3.8-27B (eval_hipfire --scoring-mode prefill --max-chunks 24)
@@ -796,6 +865,138 @@ evaluator = "inkling_kld-8e3ed35144"
 receipt = "hipx:/home/kaden/qcal/release-0.5.0/inkling/cards/s6-kld-run/kld/halo/code24/prefill-a8.kldseq.json"
 date = "2026-11-29"
 note = "Strix Halo (hipx card halo, fabric j6041); byte-identical to the gfx1100 kldseq and to the pre-rebase run (s3-run); scalar AR n=1 on the same card 0.014390, F16/F16 prefill 0.014135 (kldseq 8ee29440), both from the pre-rebase run"
+
+# Qwen4-35B-A3B (arch 16): qwen4_kld eval (prompt = all-row prefill route,
+# decode = --decode cached one-row AR route), embedded Q8 PLE rows, default env.
+# Method: docs/fixtures.md § Qwen4-35B-A3B. Each kldseq is byte-identical in
+# two fresh processes (gfx1201: two R9700 cards).
+[kld."gfx1201.qwen4-35b-mq4-xts.prompt.code24"]
+status = "current"
+arch = "gfx1201"
+route = "qwen4_kld eval (all-row prompt prefill route), embedded Q8 PLE rows"
+kv_flags = ""
+corpus = "code24"
+kld = 0.047700
+kldseq_sha256 = "7497ed6c82c4bfe2c6b1289d8a02faeb4fd6210a9ba345854bd8ab694f2ff760"
+model = "qwen4-35b-a3b.mq4-xts"
+reference = "q4-bf16-code24-24x512.v3.kldref"
+evaluator = "qwen4_kld-4d29ebd33f"
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "two fresh processes on two R9700 cards (C and E), fresh HOME and empty kernel cache each; byte-identical; NLL 0.941593, PPL 2.5641, top-1 0.9358"
+
+[kld."gfx1201.qwen4-35b-mq4-xts.prompt.wt2"]
+status = "current"
+arch = "gfx1201"
+route = "qwen4_kld eval (all-row prompt prefill route), embedded Q8 PLE rows"
+kv_flags = ""
+corpus = "WT2"
+kld = 0.084405
+kldseq_sha256 = "79bc5c6867bf4e74346cdb9ceacddbc201ae6d847d8a570df6191306e1c7209f"
+model = "qwen4-35b-a3b.mq4-xts"
+reference = "q4-bf16-wt2-24x2048.v3.kldref"
+evaluator = "qwen4_kld-4d29ebd33f"
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "two fresh processes on two R9700 cards (C and E), fresh HOME and empty kernel cache each; byte-identical; NLL 1.941878, PPL 6.9718, top-1 0.8807"
+
+[kld."gfx1201.qwen4-35b-mq4-xts.decode.code24"]
+status = "current"
+arch = "gfx1201"
+route = "qwen4_kld eval --decode (cached one-row AR route), embedded Q8 PLE rows"
+kv_flags = ""
+corpus = "code24"
+kld = 0.043375
+kldseq_sha256 = "9823e03fb8236f47ca856d0c168dc8c7cb72e4334c4e02f6d7393d425ee8ac1d"
+model = "qwen4-35b-a3b.mq4-xts"
+reference = "q4-bf16-code24-24x512.v3.kldref"
+evaluator = "qwen4_kld-4d29ebd33f"
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "two fresh processes on two R9700 cards (C and E), fresh HOME and empty kernel cache each; byte-identical; NLL 0.935536, PPL 2.5486, top-1 0.9386"
+
+[kld."gfx1201.qwen4-35b-mq4-xts.decode.wt2"]
+status = "current"
+arch = "gfx1201"
+route = "qwen4_kld eval --decode (cached one-row AR route), embedded Q8 PLE rows"
+kv_flags = ""
+corpus = "WT2"
+kld = 0.071988
+kldseq_sha256 = "7164decce3ef0db9a737627de9cb3e384d5aa130e5827c8f0d91272eeb560100"
+model = "qwen4-35b-a3b.mq4-xts"
+reference = "q4-bf16-wt2-24x2048.v3.kldref"
+evaluator = "qwen4_kld-4d29ebd33f"
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "two fresh processes on two R9700 cards (C and E), fresh HOME and empty kernel cache each; byte-identical; NLL 1.939311, PPL 6.9540, top-1 0.8902"
+
+[kld."gfx1151.qwen4-35b-mq4-xts.prompt.code24"]
+status = "current"
+arch = "gfx1151"
+route = "qwen4_kld eval (all-row prompt prefill route), embedded Q8 PLE rows"
+kv_flags = ""
+corpus = "code24"
+kld = 0.040564
+kldseq_sha256 = "1a3882f5c226b2110d7fee0c318b1d13a4761cefdcdfd4be70f5adc9b8633836"
+model = "qwen4-35b-a3b.mq4-xts"
+reference = "q4-bf16-code24-24x512.v3.kldref"
+evaluator = "qwen4_kld-4d29ebd33f"
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "Strix Halo; two fresh processes with fresh HOME sharing one kernel cache directory (concurrent); byte-identical; NLL 0.930490, PPL 2.5358, top-1 0.9397"
+
+[kld."gfx1151.qwen4-35b-mq4-xts.prompt.wt2"]
+status = "current"
+arch = "gfx1151"
+route = "qwen4_kld eval (all-row prompt prefill route), embedded Q8 PLE rows"
+kv_flags = ""
+corpus = "WT2"
+kld = 0.062923
+kldseq_sha256 = "ff8776b053f0182b47f17a0fbbd2c91fea96a9a990982b6b89339ae2b891e10f"
+model = "qwen4-35b-a3b.mq4-xts"
+reference = "q4-bf16-wt2-24x2048.v3.kldref"
+evaluator = "qwen4_kld-4d29ebd33f"
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "Strix Halo; two fresh processes with fresh HOME sharing one kernel cache directory (concurrent); byte-identical; NLL 1.933963, PPL 6.9169, top-1 0.8992"
+
+[kld."gfx1151.qwen4-35b-mq4-xts.decode.code24"]
+status = "current"
+arch = "gfx1151"
+route = "qwen4_kld eval --decode (cached one-row AR route), embedded Q8 PLE rows"
+kv_flags = ""
+corpus = "code24"
+kld = 0.039552
+kldseq_sha256 = "3d226ad53f2dab37eee5dbf87f6bc803afbacda170be4181190f0f597dcce7d8"
+model = "qwen4-35b-a3b.mq4-xts"
+reference = "q4-bf16-code24-24x512.v3.kldref"
+evaluator = "qwen4_kld-4d29ebd33f"
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "Strix Halo; two fresh processes with fresh HOME sharing one kernel cache directory (concurrent); byte-identical; NLL 0.936270, PPL 2.5505, top-1 0.9408"
+
+[kld."gfx1151.qwen4-35b-mq4-xts.decode.wt2"]
+status = "current"
+arch = "gfx1151"
+route = "qwen4_kld eval --decode (cached one-row AR route), embedded Q8 PLE rows"
+kv_flags = ""
+corpus = "WT2"
+kld = 0.062713
+kldseq_sha256 = "373f059c6050072f4fba5abee8e12723e984218f4b4f4550666da7408c746c09"
+model = "qwen4-35b-a3b.mq4-xts"
+reference = "q4-bf16-wt2-24x2048.v3.kldref"
+evaluator = "qwen4_kld-4d29ebd33f"
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/PUBLISH-35B.md"
+date = "2026-12-13"
+note = "Strix Halo; two fresh processes with fresh HOME sharing one kernel cache directory (concurrent); byte-identical; NLL 1.932395, PPL 6.9060, top-1 0.8969"
 
 # Previous: pre-canonical RDNA pins (ROCm 10.1 / HIP 7.16), superseded by the
 # canonical GDN prefill re-pin of 2026-11-12.

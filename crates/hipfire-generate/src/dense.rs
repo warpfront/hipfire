@@ -2284,133 +2284,38 @@ pub fn generate_gemma4(
         id,
         false,
     );
-    let Some(bundle) = m
+    let Some(cfg_eos_tok) = m
         .state
-        .as_mut()
-        .and_then(|s| (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_loader::Gemma4Bundle>())
+        .as_deref()
+        .and_then(|state| state.eos_ids().first().copied())
     else {
         emit_error_with_id(stdout, id, "gemma4 bundle missing on arch_id=13 generate");
         return;
     };
-
-    let bos_tok = bundle.config.bos_token;
-    let cfg_eos_tok = bundle.config.eos_token;
-
-    // ── Prompt build (same two-path branch as the lfm2moe AR path) ──
-    let prompt_ids: Vec<u32> = {
-        let tokenizer = m.tokenizer.as_ref().unwrap();
-        let try_jinja = m.chat_template.is_some();
-        let mut ids: Vec<u32> = if try_jinja {
-            let template = m.chat_template.as_ref().unwrap();
-            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-                tokenizer,
-                template,
-                system: system_prompt,
-                user: prompt,
-                enable_thinking,
-                bos_token: Some("<bos>"),
-                reasoning_strength: None,
-                reasoning_effort: None,
-            };
-            let render_result = if tools.is_some() || messages_history.is_some() {
-                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
-                    match messages_history {
-                        Some(h) => h,
-                        None => {
-                            let mut v = Vec::new();
-                            if let Some(sys) = system_prompt {
-                                v.push(hipfire_runtime::prompt_frame::Message {
-                                    role: hipfire_runtime::prompt_frame::Role::System,
-                                    content: sys.to_string(),
-                                    reasoning_content: None,
-                                    name: None,
-                                    rendered_name: None,
-                                    tool_calls: Vec::new(),
-                                    tool_call_id: None,
-                                    tool_plan: String::new(),
-                                });
-                            }
-                            v.push(hipfire_runtime::prompt_frame::Message {
-                                role: hipfire_runtime::prompt_frame::Role::User,
-                                content: prompt.to_string(),
-                                reasoning_content: None,
-                                name: None,
-                                rendered_name: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                tool_plan: String::new(),
-                            });
-                            synthesized = v;
-                            &synthesized
-                        }
-                    };
-                openai_template_messages(messages_slice)
-                    .and_then(|values| frame.render_message_values(values, tools, None))
-            } else {
-                frame.render()
-            };
-            match render_result {
-                Ok(rendered) => tokenizer.encode(&rendered),
-                // A raw-prompt fallback would silently drop the tool
-                // declarations and history the client sent.
-                Err(e) if tools_nonempty => {
-                    emit_active_attempt_error(
-                        stdout,
-                        Some(id),
-                        &format!("gemma4 chat template render failed for a tools request: {e}"),
-                        "validation",
-                        false,
-                        false,
-                    );
-                    let _ = stdout.flush();
-                    return;
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[daemon] jinja render failed in gemma4 path ({e}) —                          falling back to BOS + raw prompt"
-                    );
-                    tokenizer.encode(prompt)
-                }
-            }
-        } else {
-            tokenizer.encode(prompt)
-        };
-        if ids.first() != Some(&bos_tok) {
-            ids.insert(0, bos_tok);
+    let prompt_ids = match gemma4_prompt_ids(
+        m,
+        prompt,
+        system_prompt,
+        enable_thinking,
+        tools,
+        messages_history,
+    ) {
+        Ok(ids) => ids,
+        Err(message) => {
+            emit_active_attempt_error(stdout, Some(id), &message, "validation", false, false);
+            let _ = stdout.flush();
+            return;
         }
-        ids
     };
-
     if prompt_ids.is_empty() {
         emit_error_with_id(stdout, id, "empty prompt after tokenize");
         return;
     }
-
-    // Stop set (see doc comment item 4). `bundle.eos_tok` already resolved
-    // `<end_of_turn>` / `<turn|>` at load; union with config.eos_token
-    // (`<eos>`, id 1), the documented 106, and `<|tool_response>`, which
-    // ends a tool-call turn (the client sends the response).
-    let stop_set: Vec<u32> = {
-        let mut s = vec![cfg_eos_tok, bundle.eos_tok];
-        if !s.contains(&106) {
-            s.push(106);
-        }
-        if let Some(tool_response) = m
-            .tokenizer
-            .as_ref()
-            .and_then(|t| t.special_token_id("<|tool_response>"))
-        {
-            s.push(tool_response);
-        }
-        s.sort_unstable();
-        s.dedup();
-        s
-    };
+    let stop_set = gemma4_stop_set(m);
 
     // Hard refusal: the prompt alone must fit (KV writes at pos >= max_seq
-    // would be out of bounds).
-    let cache_cap = bundle.state.max_seq;
+    // would be out of bounds). The load sizes the state to `max_seq`.
+    let cache_cap = m.max_seq;
     if prompt_ids.len() >= cache_cap {
         emit_error_with_id(
             stdout,
@@ -2423,19 +2328,18 @@ pub fn generate_gemma4(
         return;
     }
 
-    // Tool-free requests that fit one verify block past their budget go to
-    // the EAGLE speculator. Greedy ones commit the target's batched verify
-    // argmax, which can differ from AR decode on near-tied logits; sampled
-    // and penalized ones draw each verify row with the AR sampler.
-    let spec = !tools_nonempty
-        && hipfire_config::developer_var("HIPFIRE_GEMMA4_EAGLE")
-            .ok()
-            .as_deref()
-            == Some("1")
-        && m.speculator.as_ref().is_some_and(|s| {
-            (temp <= 1e-6 || !s.requires_greedy())
-                && spec_ctx_request_fits(prompt_ids.len(), max_tokens, s.block_size(), cache_cap)
-        });
+    let spec_declined = gemma4_eagle_declines(
+        m.speculator.as_deref(),
+        tools_nonempty,
+        temp,
+        prompt_ids.len(),
+        max_tokens,
+        cache_cap,
+    );
+    if let (Some(reason), Some(_)) = (spec_declined, m.speculator.as_ref()) {
+        crate::engine::fell_back(id, crate::engine::Fallback::SpecToAr, reason);
+    }
+    let spec = spec_declined.is_none();
     let route = if spec {
         hipfire_runtime::session_cache::SessionRoute::Mtp
     } else {
@@ -2444,7 +2348,55 @@ pub fn generate_gemma4(
     // Plan against the canonical render: the previous turn's prompt on the
     // prefill grid or a cached snapshot. Prefill resumes there and computes
     // only the rest.
-    let reused = hipfire_runtime::arch_model::ArchModel::session_plan(&*bundle, &prompt_ids, route);
+    let reused = m
+        .state
+        .as_deref()
+        .map_or(0, |state| state.session_plan(&prompt_ids, route));
+    // G12: on the engine loop when the flag is set and the load admits it,
+    // AR and EAGLE alike; a decline (nothing emitted) keeps the loops below.
+    // Logprobs stay legacy.
+    if logprobs_top_k.is_some() {
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::NoAdmission,
+            "logprobs run on the legacy loop",
+        );
+    } else if crate::engine::runs_on_engine(crate::ar::GenerationRoute::Gemma4Ar) {
+        let protocol = crate::engine::gemma::Gemma4Wire {
+            enable_thinking,
+            max_think_tokens,
+            tools: tools_nonempty,
+            stop: &stop_set,
+        };
+        let request = crate::engine::run::Request {
+            sampler: sampler_cfg.clone(),
+            max_tokens,
+            seed: request_seed,
+            opened: true,
+            // A speculative request fits one window past its budget already.
+            context_fit: !spec,
+            spec: spec.then(|| crate::engine::spec::SpecRequest {
+                config: gemma4_spec_config(&sampler_cfg, request_seed, false),
+                stamp: gemma4_eagle_engine_done,
+            }),
+            generated_only_penalties: false,
+        };
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            crate::ar::GenerationRoute::Gemma4Ar,
+            &prompt_ids,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
     if spec {
         generate_gemma4_spec(
             m,
@@ -2463,6 +2415,11 @@ pub fn generate_gemma4(
         );
         return;
     }
+    let bundle = m
+        .state
+        .as_mut()
+        .and_then(|s| (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_loader::Gemma4Bundle>())
+        .expect("the gemma4 bundle was resolved above");
     m.seq_pos = 0;
     m.conversation_tokens.clear();
     let t0 = Instant::now();
@@ -2526,6 +2483,13 @@ pub fn generate_gemma4(
             emit_gemma4_malformed_tool_call(stdout, id, &error);
             return;
         }
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            m.conversation_tokens.len(),
+            t0.elapsed().as_millis() as u64,
+        );
         m.conversation_tokens.push(next_tok);
         generated_count += 1;
 
@@ -2576,6 +2540,123 @@ pub fn generate_gemma4(
     if gemma4_commit_terminal(stdout, id, pending_done, turn_text.calls(), generated_count) {
         hipfire_runtime::arch_model::ArchModel::session_commit(bundle);
     }
+}
+
+/// The Gemma 4 prompt ids of a request (same two-path branch as the lfm2moe
+/// AR path): the chat template rendered with an explicit `<bos>`, or the raw
+/// prompt when the template fails (a tools request fails instead: a raw
+/// fallback would drop its tool declarations and history), BOS-prefixed.
+pub(crate) fn gemma4_prompt_ids(
+    m: &LoadedModel,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    enable_thinking: bool,
+    tools: Option<&[serde_json::Value]>,
+    messages_history: Option<&[hipfire_runtime::prompt_frame::Message]>,
+) -> Result<Vec<u32>, String> {
+    let bos_tok = m
+        .state
+        .as_deref()
+        .and_then(|state| state.bos_id())
+        .ok_or("gemma4 bundle missing")?;
+    let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer not loaded")?;
+    let tools_nonempty = tools.is_some_and(|t| !t.is_empty());
+    let mut ids: Vec<u32> = if let Some(template) = m.chat_template.as_ref() {
+        let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
+            tokenizer,
+            template,
+            system: system_prompt,
+            user: prompt,
+            enable_thinking,
+            bos_token: Some("<bos>"),
+            reasoning_strength: None,
+            reasoning_effort: None,
+        };
+        let render_result = if tools.is_some() || messages_history.is_some() {
+            let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
+            let messages_slice: &[hipfire_runtime::prompt_frame::Message] = match messages_history {
+                Some(h) => h,
+                None => {
+                    let mut v = Vec::new();
+                    if let Some(sys) = system_prompt {
+                        v.push(hipfire_runtime::prompt_frame::Message {
+                            role: hipfire_runtime::prompt_frame::Role::System,
+                            content: sys.to_string(),
+                            reasoning_content: None,
+                            name: None,
+                            rendered_name: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_plan: String::new(),
+                        });
+                    }
+                    v.push(hipfire_runtime::prompt_frame::Message {
+                        role: hipfire_runtime::prompt_frame::Role::User,
+                        content: prompt.to_string(),
+                        reasoning_content: None,
+                        name: None,
+                        rendered_name: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_plan: String::new(),
+                    });
+                    synthesized = v;
+                    &synthesized
+                }
+            };
+            openai_template_messages(messages_slice)
+                .and_then(|values| frame.render_message_values(values, tools, None))
+        } else {
+            frame.render()
+        };
+        match render_result {
+            Ok(rendered) => tokenizer.encode(&rendered),
+            Err(e) if tools_nonempty => {
+                return Err(format!(
+                    "gemma4 chat template render failed for a tools request: {e}"
+                ))
+            }
+            Err(e) => {
+                eprintln!(
+                    "[daemon] jinja render failed in gemma4 path ({e}) —                          falling back to BOS + raw prompt"
+                );
+                tokenizer.encode(prompt)
+            }
+        }
+    } else {
+        tokenizer.encode(prompt)
+    };
+    if ids.first() != Some(&bos_tok) {
+        ids.insert(0, bos_tok);
+    }
+    Ok(ids)
+}
+
+/// The ids that end a Gemma 4 turn (see `generate_gemma4` item 4):
+/// `bundle.eos_tok` (`<end_of_turn>` / `<turn|>`, resolved at load), the
+/// config's `<eos>` (id 1), the documented 106, and `<|tool_response>`,
+/// which ends a tool-call turn (the client sends the response).
+pub(crate) fn gemma4_stop_set(m: &LoadedModel) -> Vec<u32> {
+    let mut s = m
+        .state
+        .as_deref()
+        .map_or_else(Vec::new, |state| state.eos_ids());
+    if s.is_empty() {
+        return s;
+    }
+    if !s.contains(&106) {
+        s.push(106);
+    }
+    if let Some(tool_response) = m
+        .tokenizer
+        .as_ref()
+        .and_then(|t| t.special_token_id("<|tool_response>"))
+    {
+        s.push(tool_response);
+    }
+    s.sort_unstable();
+    s.dedup();
+    s
 }
 
 /// Why a Gemma 4 load cannot serve `tools`, or `None` when it can. Tools need
@@ -2878,19 +2959,11 @@ fn generate_gemma4_spec(
     logprobs_top_k: Option<usize>,
 ) {
     if let Some(spec) = m.speculator.as_mut() {
-        spec.configure_request(SpecRequestConfig {
-            temp: sampler_cfg.temperature,
-            top_p: sampler_cfg.top_p,
-            top_k: sampler_cfg.top_k,
-            min_p: sampler_cfg.min_p.unwrap_or(0.0),
-            rng_seed: request_seed as u64,
-            repeat_penalty: sampler_cfg.repeat_penalty,
-            repeat_window: sampler_cfg.repeat_window,
-            presence_penalty: sampler_cfg.presence_penalty,
-            frequency_penalty: sampler_cfg.frequency_penalty,
-            logprobs: logprobs_top_k.is_some(),
-            ..SpecRequestConfig::default()
-        });
+        spec.configure_request(gemma4_spec_config(
+            sampler_cfg,
+            request_seed,
+            logprobs_top_k.is_some(),
+        ));
     }
     // Host mirrors match the reused prefix; the bundle owns device state.
     let prompt_tokens = prompt_ids.len();
@@ -2959,6 +3032,82 @@ fn generate_gemma4_spec(
             state.session_commit();
         }
     }
+}
+
+/// The EAGLE drafter's request configuration: the request's sampler
+/// (temperature, top-p/k, min-p, penalties, seed) and logprobs.
+pub(crate) fn gemma4_spec_config(
+    sampler_cfg: &hipfire_runtime::sampler::SamplerConfig,
+    request_seed: u32,
+    logprobs: bool,
+) -> SpecRequestConfig {
+    SpecRequestConfig {
+        temp: sampler_cfg.temperature,
+        top_p: sampler_cfg.top_p,
+        top_k: sampler_cfg.top_k,
+        min_p: sampler_cfg.min_p.unwrap_or(0.0),
+        rng_seed: request_seed as u64,
+        repeat_penalty: sampler_cfg.repeat_penalty,
+        repeat_window: sampler_cfg.repeat_window,
+        presence_penalty: sampler_cfg.presence_penalty,
+        frequency_penalty: sampler_cfg.frequency_penalty,
+        logprobs,
+        ..SpecRequestConfig::default()
+    }
+}
+
+/// The EAGLE route's `done` fields for an engine-loop request, as
+/// [`generate_gemma4_spec`] writes them (`tau`: tokens committed per window).
+pub(crate) fn gemma4_eagle_engine_done(
+    done: &mut serde_json::Value,
+    s: &crate::engine::spec::SpecDone,
+) {
+    let t = &s.tally;
+    let tau = if t.windows > 0 {
+        (t.accepted + t.windows) as f64 / t.windows as f64
+    } else {
+        0.0
+    };
+    done["spec"] = "gemma4_eagle".into();
+    done["rounds"] = t.windows.into();
+    done["tau"] = ((tau * 1000.0).round() / 1000.0).into();
+    done["draft_len"] = s.block.into();
+}
+
+/// Why a Gemma 4 request does not go to the EAGLE speculator (`drafter`);
+/// `None`: it does. It needs the developer opt-in `HIPFIRE_GEMMA4_EAGLE=1`,
+/// no tools, and one verify block past its budget within `cache_cap`. Greedy
+/// ones commit the target's batched verify argmax, which can differ from AR
+/// decode on near-tied logits; sampled and penalized ones draw each verify
+/// row with the AR sampler.
+pub(crate) fn gemma4_eagle_declines(
+    drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
+    tools: bool,
+    temp: f32,
+    prompt_len: usize,
+    max_tokens: usize,
+    cache_cap: usize,
+) -> Option<&'static str> {
+    if tools {
+        return Some("a request with tools decodes AR");
+    }
+    if hipfire_config::developer_var("HIPFIRE_GEMMA4_EAGLE")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return Some("EAGLE verify needs HIPFIRE_GEMMA4_EAGLE=1");
+    }
+    let Some(s) = drafter else {
+        return Some("no speculator is attached");
+    };
+    if temp > 1e-6 && s.requires_greedy() {
+        return Some("the drafter verifies greedy requests only");
+    }
+    if !spec_ctx_request_fits(prompt_len, max_tokens, s.block_size(), cache_cap) {
+        return Some("prompt + budget + one verify block exceed max_seq");
+    }
+    None
 }
 
 /// Muse Glimmer dense text (arch_id=14) eager AR path.
@@ -6764,6 +6913,104 @@ pub fn inkling_terminal(
     ))
 }
 
+/// The prompt ids of an Inkling-2-Mini turn, as `generate_inkling` renders
+/// them: the model's chat template over `messages_history` (or the system
+/// and user turn), raw encode when the template is absent or a tool-free
+/// render fails. `Err` is the validation message.
+pub fn inkling_prompt_ids(
+    m: &LoadedModel,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    reasoning_effort: Option<&str>,
+    tools: Option<&[serde_json::Value]>,
+    messages_history: Option<&[hipfire_runtime::prompt_frame::Message]>,
+) -> Result<Vec<u32>, String> {
+    if m.tokenizer.is_none() {
+        return Err("tokenizer not loaded".to_owned());
+    }
+    // A turn that declares tools or replays tool history must render exactly;
+    // the raw-encode fallback would silently drop the tool protocol.
+    let tool_turn = tools.is_some_and(|t| !t.is_empty())
+        || messages_history.is_some_and(|h| {
+            h.iter().any(|msg| {
+                !msg.tool_calls.is_empty()
+                    || matches!(msg.role, hipfire_runtime::prompt_frame::Role::Tool)
+            })
+        });
+
+    // Prompt build (same two-path branch as the lfm2moe AR path): the model
+    // carries an embedded chat template (brief 07 serves with it), so render
+    // through `JinjaChatFrame`; fall back to raw encode when absent.
+    {
+        let tokenizer = m.tokenizer.as_ref().unwrap();
+        let try_jinja = m.chat_template.is_some();
+        if try_jinja {
+            let template = m.chat_template.as_ref().unwrap();
+            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
+                tokenizer,
+                template,
+                system: system_prompt,
+                user: prompt,
+                // The template reads only `reasoning_effort`.
+                enable_thinking: true,
+                bos_token: None,
+                reasoning_strength: None,
+                reasoning_effort,
+            };
+            let render_result = if tools.is_some() || messages_history.is_some() {
+                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
+                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
+                    match messages_history {
+                        Some(h) => h,
+                        None => {
+                            let mut v = Vec::new();
+                            if let Some(sys) = system_prompt {
+                                v.push(hipfire_runtime::prompt_frame::Message {
+                                    role: hipfire_runtime::prompt_frame::Role::System,
+                                    content: sys.to_string(),
+                                    reasoning_content: None,
+                                    name: None,
+                                    rendered_name: None,
+                                    tool_calls: Vec::new(),
+                                    tool_call_id: None,
+                                    tool_plan: String::new(),
+                                });
+                            }
+                            v.push(hipfire_runtime::prompt_frame::Message {
+                                role: hipfire_runtime::prompt_frame::Role::User,
+                                content: prompt.to_string(),
+                                reasoning_content: None,
+                                name: None,
+                                rendered_name: None,
+                                tool_calls: Vec::new(),
+                                tool_call_id: None,
+                                tool_plan: String::new(),
+                            });
+                            synthesized = v;
+                            &synthesized
+                        }
+                    };
+                inkling_template_messages(messages_slice)
+                    .and_then(|values| frame.render_message_values(values, tools, None))
+            } else {
+                frame.render()
+            };
+            match render_result {
+                Ok(rendered) => Ok(tokenizer.encode(&rendered)),
+                Err(e) if tool_turn => Err(format!("inkling2 tool prompt render failed: {e}")),
+                Err(e) => {
+                    eprintln!("[daemon] jinja render failed in inkling2 path ({e}) — falling back to raw encode");
+                    Ok(tokenizer.encode(prompt))
+                }
+            }
+        } else if tool_turn {
+            Err("inkling2 tools need the model's chat template".to_owned())
+        } else {
+            Ok(tokenizer.encode(prompt))
+        }
+    }
+}
+
 /// Inkling-2-Mini (arch_id=24) generate path — plain GPU AR.
 ///
 /// Stateless like `generate_maple`: every turn cold-resets the GPU session
@@ -6849,87 +7096,14 @@ pub fn generate_inkling(
         return;
     };
 
-    // A turn that declares tools or replays tool history must render exactly;
-    // the raw-encode fallback would silently drop the tool protocol.
-    let tool_turn = tools.is_some_and(|t| !t.is_empty())
-        || messages_history.is_some_and(|h| {
-            h.iter().any(|msg| {
-                !msg.tool_calls.is_empty()
-                    || matches!(msg.role, hipfire_runtime::prompt_frame::Role::Tool)
-            })
-        });
-
-    // Prompt build (same two-path branch as the lfm2moe AR path): the model
-    // carries an embedded chat template (brief 07 serves with it), so render
-    // through `JinjaChatFrame`; fall back to raw encode when absent.
-    let prompt_ids: Result<Vec<u32>, String> = {
-        let tokenizer = m.tokenizer.as_ref().unwrap();
-        let try_jinja = m.chat_template.is_some();
-        if try_jinja {
-            let template = m.chat_template.as_ref().unwrap();
-            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-                tokenizer,
-                template,
-                system: system_prompt,
-                user: prompt,
-                // The template reads only `reasoning_effort`.
-                enable_thinking: true,
-                bos_token: None,
-                reasoning_strength: None,
-                reasoning_effort,
-            };
-            let render_result = if tools.is_some() || messages_history.is_some() {
-                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
-                    match messages_history {
-                        Some(h) => h,
-                        None => {
-                            let mut v = Vec::new();
-                            if let Some(sys) = system_prompt {
-                                v.push(hipfire_runtime::prompt_frame::Message {
-                                    role: hipfire_runtime::prompt_frame::Role::System,
-                                    content: sys.to_string(),
-                                    reasoning_content: None,
-                                    name: None,
-                                    rendered_name: None,
-                                    tool_calls: Vec::new(),
-                                    tool_call_id: None,
-                                    tool_plan: String::new(),
-                                });
-                            }
-                            v.push(hipfire_runtime::prompt_frame::Message {
-                                role: hipfire_runtime::prompt_frame::Role::User,
-                                content: prompt.to_string(),
-                                reasoning_content: None,
-                                name: None,
-                                rendered_name: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                tool_plan: String::new(),
-                            });
-                            synthesized = v;
-                            &synthesized
-                        }
-                    };
-                inkling_template_messages(messages_slice)
-                    .and_then(|values| frame.render_message_values(values, tools, None))
-            } else {
-                frame.render()
-            };
-            match render_result {
-                Ok(rendered) => Ok(tokenizer.encode(&rendered)),
-                Err(e) if tool_turn => Err(format!("inkling2 tool prompt render failed: {e}")),
-                Err(e) => {
-                    eprintln!("[daemon] jinja render failed in inkling2 path ({e}) — falling back to raw encode");
-                    Ok(tokenizer.encode(prompt))
-                }
-            }
-        } else if tool_turn {
-            Err("inkling2 tools need the model's chat template".to_owned())
-        } else {
-            Ok(tokenizer.encode(prompt))
-        }
-    };
+    let prompt_ids = inkling_prompt_ids(
+        m,
+        prompt,
+        system_prompt,
+        reasoning_effort,
+        tools,
+        messages_history,
+    );
     let prompt_ids = match prompt_ids {
         Ok(ids) => ids,
         Err(message) => {
@@ -6968,6 +7142,73 @@ pub fn generate_inkling(
         return;
     }
 
+    let spec = inkling_spec_route(
+        m,
+        temp,
+        repeat_penalty,
+        repeat_window,
+        presence_penalty,
+        frequency_penalty,
+    );
+    // G12: plain AR turns run on the engine loop when the flag is set and the
+    // load admits it; a decline (nothing emitted) keeps the loop below. Dispatch
+    // before `emit_generation_start` (`opened: false`) so engine-side pre-execution
+    // refusals (`max_tokens == 0`, `prompt_len == max_seq - 1`, quarantine) emit
+    // only `error`, matching the batch route. The speculative routes stay on their
+    // legacy loops.
+    if crate::engine::runs_on_engine(crate::ar::GenerationRoute::InklingAr) {
+        if spec {
+            crate::engine::fell_back(
+                id,
+                crate::engine::Fallback::EngineToLegacy,
+                "the Inkling-2 speculative route has no engine loop",
+            );
+        } else {
+            let protocol = crate::engine::inkling::InklingWire {
+                markers: frame_markers.clone(),
+                tools,
+                eos: eos_tok,
+            };
+            let request = crate::engine::run::Request {
+                sampler: hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    blocked_tokens: Vec::new(),
+                    top_k,
+                    min_p,
+                },
+                max_tokens,
+                seed: request_seed,
+                opened: false,
+                // The legacy admission above checked prompt + max_tokens <=
+                // max_seq; the engine keeps one trailer row, so at the cap it
+                // decodes one token less instead of refusing.
+                context_fit: true,
+                generated_only_penalties: false,
+                spec: None,
+            };
+            match crate::engine::run::run(
+                m,
+                gpu,
+                stdout,
+                id,
+                crate::ar::GenerationRoute::InklingAr,
+                &prompt_ids,
+                &protocol,
+                request,
+            ) {
+                crate::engine::run::Outcome::Served => return,
+                crate::engine::run::Outcome::Declined(reason) => {
+                    crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+                }
+            }
+        }
+    }
+
     crate::ar::emit_generation_start(
         crate::ar::active_generation_route().unwrap_or(crate::ar::GenerationRoute::InklingAr),
         stdout,
@@ -6998,14 +7239,7 @@ pub fn generate_inkling(
     // penalty-free turns, and sampled turns (law-equivalent to the AR below,
     // not draw-equivalent). A penalized greedy turn runs the plain AR below,
     // said on stderr.
-    if inkling_spec_route(
-        m,
-        temp,
-        repeat_penalty,
-        repeat_window,
-        presence_penalty,
-        frequency_penalty,
-    ) {
+    if spec {
         generate_inkling_spec(
             m,
             gpu,
@@ -7213,6 +7447,7 @@ pub fn generate_inkling(
             t0,
             decode_t0,
             prefill_s,
+            retire: None,
         },
     );
 }
@@ -7229,6 +7464,8 @@ struct InklingTurnEnd {
     t0: Instant,
     decode_t0: Instant,
     prefill_s: f64,
+    /// The spec → AR retirement of the DSpark route (`None`: the AR route).
+    retire: Option<InklingRetireReport>,
 }
 
 /// The turn's tail, after the last token: flush the frame router, honour a
@@ -7251,6 +7488,7 @@ fn inkling_finish_turn(
         t0,
         decode_t0,
         prefill_s,
+        retire,
     } = end;
     frames.finish_into(frame_events);
     hipfire_engine::emit::emit_channel_events(stdout, id, frame_events);
@@ -7307,6 +7545,9 @@ fn inkling_finish_turn(
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
     });
+    if let Some(retire) = &retire {
+        retire.write_done(&mut pending_done);
+    }
     // Calls are released only on this staged terminal (`tool_calls`), never
     // mid-stream.
     hipfire_engine::emit::stage_terminal_tool_calls(&mut pending_done, finish_reason, &tool_calls);
@@ -7378,8 +7619,15 @@ fn inkling_spec_route(
     ) {
         None => true,
         Some(reason) => {
+            // The DFlash 2 route names itself; the DSpark and copy-only routes
+            // keep their historical wording.
+            let mechanism = if spec.name() == "dflash2" {
+                "dflash2"
+            } else {
+                "dspark"
+            };
             eprintln!(
-                "[inkling2] speculation attached (mechanism=dspark) but this turn runs plain AR: {reason}"
+                "[inkling2] speculation attached (mechanism={mechanism}) but this turn runs plain AR: {reason}"
             );
             false
         }
@@ -7432,6 +7680,247 @@ mod inkling_spec_route_tests {
     }
 }
 
+/// What the spec → AR retirement policy did on one Inkling DSpark turn. Only a
+/// turn that retired reports it: a turn that never retires publishes the same
+/// `done` as before the policy existed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InklingRetireReport {
+    /// Absolute position of the window that retired the turn to AR.
+    retired_at: Option<usize>,
+    /// Speculative windows the turn ran before it retired.
+    retire_cycle: usize,
+    /// Plain-AR tokens after the retirement.
+    ar_tokens: usize,
+}
+
+impl InklingRetireReport {
+    /// `spec_retired`, `spec_retired_at`, `spec_retire_cycle` and `ar_tokens`
+    /// on the `done` envelope, the keys the Qwen speculative route publishes
+    /// (`hipfire_spec_retired_total` counts `spec_retired`).
+    fn write_done(&self, done: &mut serde_json::Value) {
+        let Some(at) = self.retired_at else {
+            return;
+        };
+        done["spec_retired"] = serde_json::Value::Bool(true);
+        done["spec_retired_at"] = serde_json::json!(at);
+        done["spec_retire_cycle"] = serde_json::json!(self.retire_cycle);
+        done["ar_tokens"] = serde_json::json!(self.ar_tokens);
+    }
+}
+
+/// The spec → AR retirement policy of one Inkling DSpark turn: the shared
+/// count-based [`hipfire_runtime::spec_retire::SpecRetire`] line, fed every
+/// speculative window, then plain [`Speculator::ar_step`] tokens for the rest
+/// of the turn (retirement is sticky). Retirement changes the route, never the
+/// tokens: an AR step is the one-row window the route already runs.
+struct InklingRetire {
+    policy: hipfire_runtime::spec_retire::SpecRetire,
+    report: InklingRetireReport,
+}
+
+impl InklingRetire {
+    /// The policy arms only on a speculator with an AR step, and for a sampled
+    /// turn only when that step draws with the request's own law.
+    fn armed(temp: f32, supports_ar_step: bool, supports_sampled_ar_step: bool) -> bool {
+        supports_ar_step && (temp <= 0.0 || supports_sampled_ar_step)
+    }
+
+    /// `HIPFIRE_SPEC_RETIRE` (`raw`) when set, else the drafter's measured
+    /// card × KV-codec line, else no retirement: this route has no measured
+    /// default line, so it does not borrow the shared one. A malformed value
+    /// turns retirement off and says so rather than guessing a line.
+    fn line(
+        raw: Option<&str>,
+        drafter: Option<hipfire_runtime::spec_retire::BreakEven>,
+    ) -> Option<hipfire_runtime::spec_retire::BreakEven> {
+        match hipfire_runtime::spec_retire::parse_break_even(raw) {
+            Ok(parsed) => parsed.unwrap_or(drafter),
+            Err(e) => {
+                eprintln!("[spec-retire] {e}; retirement off");
+                None
+            }
+        }
+    }
+
+    fn new(
+        armed: bool,
+        raw: Option<&str>,
+        drafter: Option<hipfire_runtime::spec_retire::BreakEven>,
+    ) -> Self {
+        let line = armed.then(|| Self::line(raw, drafter)).flatten();
+        Self {
+            policy: hipfire_runtime::spec_retire::SpecRetire::new(line),
+            report: InklingRetireReport::default(),
+        }
+    }
+
+    /// The next token is an AR step.
+    fn is_retired(&self) -> bool {
+        self.policy.is_retired()
+    }
+
+    /// A finished speculative window: `emitted` tokens committed, `proposed`
+    /// drafts offered (the window verified its seed row plus them), the turn
+    /// at absolute `position` after it, `windows` speculative windows run
+    /// including this one. True on the window that retires the turn.
+    fn observe_window(
+        &mut self,
+        emitted: usize,
+        proposed: usize,
+        position: usize,
+        windows: usize,
+    ) -> bool {
+        if !self.policy.observe(emitted, proposed + 1, position) {
+            return false;
+        }
+        self.report.retired_at = Some(position);
+        self.report.retire_cycle = windows;
+        true
+    }
+
+    /// A finished plain-AR token.
+    fn observe_ar_token(&mut self) {
+        self.report.ar_tokens += 1;
+    }
+
+    fn report(&self) -> InklingRetireReport {
+        self.report
+    }
+}
+
+#[cfg(test)]
+mod inkling_retire_tests {
+    use super::{InklingRetire, InklingRetireReport};
+    use hipfire_runtime::spec_retire::{
+        BreakEven, DEFAULT_BREAK_EVEN, EARLY_CYCLES, RETIRE_WINDOW,
+    };
+
+    /// The speculative windows a turn runs at `per_window` committed tokens
+    /// each (`proposed` drafts offered), then the AR steps once the policy
+    /// retires it, `tokens` committed in all. Returns `(spec windows, AR tokens)`.
+    fn run_turn(
+        retire: &mut InklingRetire,
+        per_window: usize,
+        proposed: usize,
+        tokens: usize,
+    ) -> (usize, usize) {
+        let (mut generated, mut position, mut windows, mut ar) = (0usize, 100usize, 0usize, 0usize);
+        while generated < tokens {
+            if retire.is_retired() {
+                retire.observe_ar_token();
+                ar += 1;
+                generated += 1;
+                position += 1;
+                continue;
+            }
+            windows += 1;
+            generated += per_window;
+            position += per_window;
+            retire.observe_window(per_window, proposed, position, windows);
+        }
+        (windows, ar)
+    }
+
+    #[test]
+    fn arms_on_an_ar_step_greedy_or_a_law_exact_sampled_one() {
+        // No AR step: never armed, greedy or sampled.
+        assert!(!InklingRetire::armed(0.0, false, false));
+        assert!(!InklingRetire::armed(0.7, false, true));
+        // Greedy needs only the AR step.
+        assert!(InklingRetire::armed(0.0, true, false));
+        assert!(InklingRetire::armed(0.0, true, true));
+        // A sampled turn needs the sampled AR step: a greedy-only AR step
+        // would change its law.
+        assert!(!InklingRetire::armed(0.7, true, false));
+        assert!(!InklingRetire::armed(f32::MIN_POSITIVE, true, false));
+        assert!(InklingRetire::armed(0.7, true, true));
+        assert!(InklingRetire::armed(f32::MIN_POSITIVE, true, true));
+    }
+
+    #[test]
+    fn line_is_env_then_drafter_and_never_the_shared_default() {
+        let drafter = BreakEven {
+            base: 2.5,
+            per_1k_ctx: 0.1,
+            per_row: 0.0,
+        };
+        // No env and no measured line: no retirement.
+        assert_eq!(InklingRetire::line(None, None), None);
+        assert_eq!(InklingRetire::line(None, Some(drafter)), Some(drafter));
+        let env = InklingRetire::line(Some("9,0,0"), Some(drafter)).expect("env line");
+        assert_eq!(env.base, 9.0);
+        assert_eq!(InklingRetire::line(Some("off"), Some(drafter)), None);
+        // A typo turns retirement off, never a guessed line.
+        assert_eq!(InklingRetire::line(Some("fast"), Some(drafter)), None);
+    }
+
+    #[test]
+    fn a_drafter_below_the_line_retires_after_the_early_verdict_and_stays_retired() {
+        // One committed token per window against a 1.5 line.
+        let mut retire = InklingRetire::new(true, None, Some(DEFAULT_BREAK_EVEN));
+        let (windows, ar) = run_turn(&mut retire, 1, 7, 64);
+        assert_eq!(windows, EARLY_CYCLES);
+        assert_eq!(ar, 64 - EARLY_CYCLES);
+        assert!(retire.is_retired());
+        let report = retire.report();
+        assert_eq!(report.retire_cycle, EARLY_CYCLES);
+        assert_eq!(report.retired_at, Some(100 + EARLY_CYCLES));
+        assert_eq!(report.ar_tokens, ar);
+    }
+
+    #[test]
+    fn a_drafter_above_the_line_never_retires() {
+        let mut retire = InklingRetire::new(true, None, Some(DEFAULT_BREAK_EVEN));
+        let (windows, ar) = run_turn(&mut retire, 3, 7, 3 * RETIRE_WINDOW * 4);
+        assert_eq!(windows, RETIRE_WINDOW * 4);
+        assert_eq!(ar, 0);
+        assert_eq!(retire.report(), InklingRetireReport::default());
+    }
+
+    #[test]
+    fn an_unarmed_unlined_or_disabled_policy_never_retires() {
+        let mut unarmed = InklingRetire::new(false, None, Some(DEFAULT_BREAK_EVEN));
+        assert_eq!(run_turn(&mut unarmed, 1, 7, 64), (64, 0));
+        // Armed, no env and no measured line: the default build never retires.
+        let mut unlined = InklingRetire::new(true, None, None);
+        assert_eq!(run_turn(&mut unlined, 1, 7, 64), (64, 0));
+        assert_eq!(unlined.report(), InklingRetireReport::default());
+        let mut off = InklingRetire::new(true, Some("off"), None);
+        assert_eq!(run_turn(&mut off, 1, 7, 64), (64, 0));
+        let mut typo = InklingRetire::new(true, Some("x"), None);
+        assert_eq!(run_turn(&mut typo, 1, 7, 64), (64, 0));
+        assert_eq!(off.report(), InklingRetireReport::default());
+    }
+
+    #[test]
+    fn the_env_line_forces_an_early_retirement() {
+        // `HIPFIRE_SPEC_RETIRE=100`: no window pays, so the early verdict
+        // retires the turn at its eighth window even for a 3-token drafter.
+        let mut retire = InklingRetire::new(true, Some("100"), None);
+        let (windows, ar) = run_turn(&mut retire, 3, 7, 200);
+        assert_eq!(windows, EARLY_CYCLES);
+        assert!(ar > 0);
+    }
+
+    #[test]
+    fn only_a_retired_turn_adds_done_fields() {
+        let mut done = serde_json::json!({"type": "done", "tokens": 5});
+        let before = done.clone();
+        InklingRetireReport::default().write_done(&mut done);
+        assert_eq!(done, before, "a turn that never retired keeps its done");
+        InklingRetireReport {
+            retired_at: Some(321),
+            retire_cycle: 8,
+            ar_tokens: 40,
+        }
+        .write_done(&mut done);
+        assert_eq!(done["spec_retired"], serde_json::json!(true));
+        assert_eq!(done["spec_retired_at"], serde_json::json!(321));
+        assert_eq!(done["spec_retire_cycle"], serde_json::json!(8));
+        assert_eq!(done["ar_tokens"], serde_json::json!(40));
+    }
+}
+
 /// What the speculative decode of one Inkling turn ended in, resolved once the
 /// target guard has handed the bundle back.
 enum InklingSpecEnd {
@@ -7447,6 +7936,8 @@ enum InklingSpecEnd {
         accepted: usize,
         /// The settle ran the terminal repair, flush or reset (diagnostics).
         settle: &'static str,
+        /// What the spec → AR retirement policy did (default: nothing).
+        retire: InklingRetireReport,
     },
     /// Client cancel before the first token (during or right after prefill).
     PrefillCancelled,
@@ -7496,6 +7987,9 @@ fn generate_inkling_spec(
     };
     let mut frame_events = Vec::new();
     let serve0 = m.inkling2().and_then(inkling2::serve_stats);
+    let tape0 = m
+        .inkling2()
+        .and_then(inkling2::spec_target::window_tape_report);
     let Some(carrier) = hipfire_loader::carrier_for(m.arch_id) else {
         dense_fail_closed_error(
             m,
@@ -7555,11 +8049,19 @@ fn generate_inkling_spec(
             proposed,
             accepted,
             settle,
+            retire,
         } => {
             // Served-route proof of this turn (stderr, one line): the draft
             // mechanism that ran, what its windows did, and which backend the
             // tapped one-row rows ran (deltas of the load's counters).
             let s1 = m.inkling2().and_then(inkling2::serve_stats);
+            let window_tape = m
+                .inkling2()
+                .and_then(inkling2::spec_target::window_tape_report)
+                .map_or_else(
+                    || "window_tape=none".to_owned(),
+                    |t| t.proof_since(tape0.as_ref()),
+                );
             let c0 = serve0
                 .as_ref()
                 .map(|s| s.counts.clone())
@@ -7574,7 +8076,7 @@ fn generate_inkling_spec(
                     (s.name(), s.request_stats())
                 });
             eprintln!(
-                "[inkling2] turn decode route: speculation route=mtp mechanism={mechanism} {}-verify steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} copy_windows={} copy_proposed={} copy_accepted={} dspark_windows={} ar_windows={} settle={settle} tapped_rows={} pm4_replays={} pm4_record_steps={} pm4_warm_steps={} pm4_failed_steps={} eager={} pm4_sticky={:?}",
+                "[inkling2] turn decode route: speculation route=mtp mechanism={mechanism} {}-verify steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} copy_windows={} copy_proposed={} copy_accepted={} dspark_windows={} ar_windows={} settle={settle} tapped_rows={} pm4_replays={} pm4_record_steps={} pm4_warm_steps={} pm4_failed_steps={} eager={} pm4_sticky={:?} {window_tape}",
                 if request.temp > 0.0 { "sampled" } else { "greedy" },
                 if windows > 0 {
                     (accepted + windows) as f64 / windows as f64
@@ -7594,6 +8096,12 @@ fn generate_inkling_spec(
                 c1.eager - c0.eager,
                 s1.and_then(|s| s.pm4_sticky)
             );
+            if let Some(at) = retire.retired_at {
+                eprintln!(
+                    "[inkling2] spec-retire: mechanism={mechanism} retired to AR at position {at} after {} windows, {} AR tokens",
+                    retire.retire_cycle, retire.ar_tokens
+                );
+            }
             inkling_finish_turn(
                 m,
                 gpu,
@@ -7609,6 +8117,7 @@ fn generate_inkling_spec(
                     t0,
                     decode_t0,
                     prefill_s,
+                    retire: Some(retire),
                 },
             );
         }
@@ -7667,6 +8176,21 @@ fn inkling_spec_decode(
     // whole request contract (temperature, truncation, penalties, seed). Either
     // way it is installed once per request like every speculator route.
     spec.configure_request(request);
+
+    // Spec → AR retirement (the shared count-based `spec_retire` policy, as
+    // `generate_spec` arms it): greedy turns, and sampled turns when the AR
+    // step draws with the request's law. Greedy output is unchanged by it:
+    // an AR step is the one-row window the route already runs.
+    let retire_raw = hipfire_config::developer_var("HIPFIRE_SPEC_RETIRE").ok();
+    let mut retire = InklingRetire::new(
+        InklingRetire::armed(
+            request.temp,
+            spec.supports_ar_step(),
+            spec.supports_sampled_ar_step(),
+        ),
+        retire_raw.as_deref(),
+        spec.retire_break_even(),
+    );
 
     // Cold prefill: the speculator resets the target and the draft context,
     // runs the load's blocked prefill with the taps captured and returns the
@@ -7734,27 +8258,47 @@ fn inkling_spec_decode(
         }
         let seed = *batch.last().expect("a window emits at least one token");
         let emitted_before = emitted.len();
-        let step = match spec.step(
-            gpu,
-            slot,
-            position,
-            seed,
-            &emitted,
-            None,
-            0.0,
-            max_tokens - generated,
-        ) {
+        let ar_step = retire.is_retired();
+        let step_result = if ar_step {
+            spec.ar_step(gpu, slot, position, seed, &emitted)
+                .map(|token| hipfire_runtime::spec::SpecStep::new([token], token, 0, 0))
+        } else {
+            spec.step(
+                gpu,
+                slot,
+                position,
+                seed,
+                &emitted,
+                None,
+                0.0,
+                max_tokens - generated,
+            )
+        };
+        let step = match step_result {
             Ok(step) => step,
             Err(e) => return InklingSpecEnd::Failed(format!("inkling2 decode failed: {e}")),
         };
-        windows += 1;
-        proposed += step.proposed;
-        accepted += step.accepted;
+        if ar_step {
+            retire.observe_ar_token();
+        } else {
+            windows += 1;
+            proposed += step.proposed;
+            accepted += step.accepted;
+        }
         last_window = Some((position, seed, emitted_before));
         // The window consumed the seed and every accepted draft (an accepted
         // EOS row included); the bonus / replacement is emitted, not forwarded.
         rows_consumed = position + 1 + step.accepted;
         position += step.emit.len();
+        // A window verifies its seed row plus the drafts it proposed.
+        if !ar_step && retire.observe_window(step.emit.len(), step.proposed, position, windows) {
+            eprintln!(
+                "[spec-retire] id={id} drafter={} retired to AR at position {position} (generated {}, {windows} windows, tau {:.2})",
+                spec.name(),
+                generated + step.emit.len(),
+                (accepted + windows) as f64 / windows as f64,
+            );
+        }
         batch = step.emit.to_vec();
     }
 
@@ -7812,6 +8356,7 @@ fn inkling_spec_decode(
         windows,
         proposed,
         accepted,
+        retire: retire.report(),
         settle,
     }
 }
@@ -7828,6 +8373,22 @@ pub fn inkling2_retained_facts(
     m.inkling2()
         .map(|b| inkling2::retained_facts(b, gpu))
         .unwrap_or_default()
+}
+
+/// The Inkling-2 load's owned preparation, run by the daemon where it finishes a load and before it reports
+/// `loaded` (`inkling2::decode_serve::prepare_owned_at_load`): the warm token, the first owned step, every
+/// bucket's program and its self-check, then a session reset. `Ok(None)` for every other model; for an
+/// Inkling-2 load `Ok(Some(report))`, the `owned_load` object of the `loaded` acknowledgement (what ran, or
+/// why the preparation does not apply to a load whose owned route is not the PM4 default). `Err` only when
+/// the session reset after it failed (state unknown: the load must not be published).
+pub fn inkling2_prepare_owned_at_load(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+) -> Result<Option<serde_json::Value>, String> {
+    match m.inkling2_mut() {
+        Some(b) => inkling2::decode_serve::prepare_owned_at_load(b, gpu).map(|p| Some(p.to_json())),
+        None => Ok(None),
+    }
 }
 
 /// Daemon `bench_decode` for Inkling-2-Mini (arch_id=24): the synthetic
@@ -9495,6 +10056,13 @@ pub fn generate_qwen2(
             hit_eos = true;
             break;
         }
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            generated_count,
+            t0.elapsed().as_millis() as u64,
+        );
         // Emit the text this token completed: one emoji or CJK character is
         // several byte-level tokens, so a per-token decode would send U+FFFD.
         emit_dense_token_text(stdout, id, &text_stream.push(tokenizer, next_tok));
@@ -9526,14 +10094,24 @@ pub fn generate_qwen2(
     } else {
         0.0
     };
+    let prefill_tokens = prompt_ids.len();
+    let prefill_tok_s = if prefill_ms > 0 {
+        (prefill_tokens as f64 * 1000.0) / prefill_ms as f64
+    } else {
+        0.0
+    };
     let pending_done = serde_json::json!({
         "type": "done",
         "id": id,
         "tokens": generated_count,
         "tok_s": (tok_s * 100.0).round() / 100.0,
+        "prefill_tokens": prefill_tokens,
         "prefill_ms": prefill_ms,
+        "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
+        "decode_tok_s": (tok_s * 10.0).round() / 10.0,
         "decode_ms": decode_ms as f64,
         "total_ms": total_ms,
+        "cached_tokens": 0,
         "finish_reason": if hit_eos { "stop" } else { "length" },
         "attempt_id": active_attempt_id(),
     });

@@ -687,7 +687,8 @@ builds the references on the CPU and scores candidates through the product path.
   cards, with fresh HOME and empty kernel caches.
 - **gfx1100 / gfx1151 prefill pins.** The default `inkling2:mini-mq4-xts` artifact
   (`pin:model/inkling2-mini.mq4-xts`, sha256 `3589198d...bc727b`, 14,442,113,024
-  bytes) scored through the blocked-prefill route that gfx11 serves:
+  bytes) scored through the A8/A8 blocked-prefill route (gfx11 serves dense A4 +
+  experts A8 by default; `kernel.gfx11_a8_prefill` selects this one):
   `inkling_kld eval --route prefill --prefill-routes dense=a8,experts=a8`, which
   runs `reset_session_state` + `forward_prefill_gpu` over `[0, 2047)` with the
   head on the scored rows, one fresh process per chunk, F16 KV. Pins
@@ -743,6 +744,31 @@ tensors as the quantizer ingests them, and `inkling_kld captest` shows the
 observer leaves the teacher's hidden states and logits bit-identical and the
 Grams equal an independent F64 recomputation. Without an observer the teacher is
 unchanged, so `fidelity` and the pinned references are unaffected.
+
+## Qwen4-35B-A3B (arch 16) quality pins
+
+Model `pin:model/qwen4-35b-a3b.mq4-xts` (registry `qwen4:35b-a3b-mq4-xts`,
+`hipfire-models/qwen4-35b-a3b`), evaluator `qwen4_kld`
+(`pin:evaluator/qwen4_kld-4d29ebd33f`), BF16-teacher references
+`pin:reference/q4-bf16-code24-24x512.v3.kldref` (24 x 512, scored `[256, 511)`)
+and `pin:reference/q4-bf16-wt2-24x2048.v3.kldref` (24 x 2048, scored
+`[1024, 2047)`), both published in the model repo under `kld/bf16-teacher/v3/`.
+
+- **Routes.** `prompt` is `qwen4_kld eval --model MODEL --ref REF --output OUT`
+  (the all-row prefill route; on gfx1201 the expert prefill logs
+  `A4 22/40 layers, A8 18/40 layers`); `decode` adds `--decode` (the cached
+  one-row AR route). The PLE rows are the Q8 rows embedded in the file. No
+  `HIPFIRE_*` knob is set beyond `HOME`/`HIPFIRE_HOME` and the card selector.
+  The native MTP head runs on neither route, so the pins are not MTP quality.
+- **Reproduction.** Every pin was reproduced byte for byte in two fresh
+  processes. On gfx1201 the two ran on different R9700 cards, each with a fresh
+  HOME and an empty kernel cache. On gfx1151 each had a fresh HOME, and the two
+  shared one kernel cache directory.
+- **Pins.**
+  - gfx1201 prompt: `pin:kld/gfx1201.qwen4-35b-mq4-xts.prompt.code24` (0.047700), `pin:kld/gfx1201.qwen4-35b-mq4-xts.prompt.wt2` (0.084405).
+  - gfx1201 decode: `pin:kld/gfx1201.qwen4-35b-mq4-xts.decode.code24` (0.043375), `pin:kld/gfx1201.qwen4-35b-mq4-xts.decode.wt2` (0.071988).
+  - gfx1151: the same four ids with the `gfx1151.` prefix (0.040564, 0.062923, 0.039552, 0.062713).
+- **One-command reproduction.** `kld/VERIFY.md` in `hipfire-models/qwen4-35b-a3b`.
 
 ## Dense Q8 attention conformance fixture (generated)
 

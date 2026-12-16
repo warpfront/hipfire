@@ -48,6 +48,81 @@ impl Mq4Layout {
     }
 }
 
+/// Top-level HFQ metadata key naming the routed-expert units stored natively
+/// as qt49 (`MQ3G256V2`, symmetric).
+pub const QT49_UNITS_KEY: &str = "hipfire_inkling2_qt49_units";
+/// The only wire tag of [`QT49_UNITS_KEY`]: qt49 `[d0 z0 d1 z1]` f16 + 96 B of LSB-first 3-bit
+/// codes per 256 K, `value = (c3 - 4) * d`, `z = f16(-4 d)`.
+pub const QT49_WIRE: &str = "qt49-sym-v1";
+
+/// The (layer, site) routed-expert units of a load stored as qt49. Only the
+/// gate/up site may be qt49; every other tensor of the artifact is qt44. The
+/// metadata value is a hint the loader certifies against the exact tensor census
+/// ([`crate::weights::certify_xts`]): a qt49 tensor outside this list, or a listed
+/// unit that is not wholly qt49, refuses the load.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Qt49Units {
+    /// Physical layers whose 128 `gate_up_proj` experts are qt49, ascending.
+    pub gate_up: Vec<usize>,
+}
+
+impl Qt49Units {
+    /// Read [`QT49_UNITS_KEY`]: absent is empty; anything but
+    /// `{"wire": QT49_WIRE, "gate_up": [layer, ...]}` (ascending, unique, no other
+    /// key) is a clean load error.
+    pub fn from_metadata(meta: &serde_json::Value) -> Result<Self, String> {
+        let Some(v) = meta.get(QT49_UNITS_KEY) else {
+            return Ok(Self::default());
+        };
+        let bad = |why: &str| format!("inkling2: {QT49_UNITS_KEY} {v}: {why}");
+        let obj = v.as_object().ok_or_else(|| bad("not an object"))?;
+        if obj.get("wire").and_then(|w| w.as_str()) != Some(QT49_WIRE) {
+            return Err(bad(&format!("wire must be \"{QT49_WIRE}\"")));
+        }
+        if let Some(k) = obj
+            .keys()
+            .find(|k| !matches!(k.as_str(), "wire" | "gate_up"))
+        {
+            return Err(bad(&format!(
+                "unknown key {k:?} (only gate_up may be qt49)"
+            )));
+        }
+        let layers = obj
+            .get("gate_up")
+            .and_then(|a| a.as_array())
+            .ok_or_else(|| bad("gate_up must be an array of layer indices"))?;
+        let mut gate_up = Vec::with_capacity(layers.len());
+        for l in layers {
+            let l = l
+                .as_u64()
+                .ok_or_else(|| bad("gate_up holds a non-integer"))? as usize;
+            if gate_up.last().is_some_and(|&p| p >= l) {
+                return Err(bad("gate_up must be strictly ascending"));
+            }
+            gate_up.push(l);
+        }
+        Ok(Self { gate_up })
+    }
+
+    /// The metadata member text naming `gate_up` (ascending, unique layer indices), member order
+    /// fixed (`wire`, then `gate_up`) so a writer's bytes never depend on the JSON library's map order.
+    pub fn metadata_json(gate_up: &[usize]) -> String {
+        let layers: Vec<String> = gate_up.iter().map(usize::to_string).collect();
+        format!(
+            "{{\"wire\":\"{QT49_WIRE}\",\"gate_up\":[{}]}}",
+            layers.join(",")
+        )
+    }
+
+    pub fn gate_up_is_qt49(&self, layer: usize) -> bool {
+        self.gate_up.binary_search(&layer).is_ok()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.gate_up.is_empty()
+    }
+}
+
 /// Verified Mini geometry from the live `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopConfig {
@@ -178,6 +253,8 @@ pub struct Inkling2Config {
     pub loop_cfg: LoopConfig,
     /// Typed layout hint from the HFQ metadata (`Legacy` when the key is absent).
     pub mq4_layout: Mq4Layout,
+    /// Routed-expert units stored as qt49 (empty when the key is absent).
+    pub qt49: Qt49Units,
 }
 
 impl Inkling2Config {
@@ -259,6 +336,7 @@ impl Inkling2Config {
             swa_layers,
             loop_cfg,
             mq4_layout: Mq4Layout::from_metadata(&meta)?,
+            qt49: Qt49Units::from_metadata(&meta)?,
         })
     }
 
@@ -407,5 +485,58 @@ mod tests {
             .replace("\"log_scaling_n_floor\":8192", "\"log_scaling_n_floor\":0");
         assert_ne!(bad, crate::TEST_METADATA);
         assert!(Inkling2Config::from_metadata_json(&bad).is_err());
+    }
+
+    #[test]
+    fn qt49_units_parse_and_refuse() {
+        let meta = |v: &str| -> Result<Qt49Units, String> {
+            Qt49Units::from_metadata(
+                &serde_json::from_str(&format!("{{\"{QT49_UNITS_KEY}\":{v}}}")).unwrap(),
+            )
+        };
+        assert_eq!(
+            Qt49Units::from_metadata(&serde_json::json!({})).unwrap(),
+            Qt49Units::default()
+        );
+        let ok = meta(&Qt49Units::metadata_json(&[0, 3, 23])).unwrap();
+        assert_eq!(ok.gate_up, [0, 3, 23]);
+        assert!(ok.gate_up_is_qt49(3) && !ok.gate_up_is_qt49(4) && !ok.is_empty());
+        assert_eq!(
+            Qt49Units::metadata_json(&[0, 1]),
+            "{\"wire\":\"qt49-sym-v1\",\"gate_up\":[0,1]}"
+        );
+        for bad in [
+            "\"qt49\"",
+            "{\"wire\":\"qt49-sym-v2\",\"gate_up\":[0]}",
+            "{\"gate_up\":[0]}",
+            "{\"wire\":\"qt49-sym-v1\"}",
+            "{\"wire\":\"qt49-sym-v1\",\"gate_up\":[1,1]}",
+            "{\"wire\":\"qt49-sym-v1\",\"gate_up\":[2,1]}",
+            "{\"wire\":\"qt49-sym-v1\",\"gate_up\":[\"a\"]}",
+            "{\"wire\":\"qt49-sym-v1\",\"gate_up\":[0],\"down\":[0]}",
+        ] {
+            assert!(meta(bad).is_err(), "{bad}");
+        }
+        // the key rides the config parse
+        let with = crate::TEST_METADATA.replacen(
+            "{\"config\"",
+            &format!(
+                "{{\"{QT49_UNITS_KEY}\":{},\"config\"",
+                Qt49Units::metadata_json(&[2])
+            ),
+            1,
+        );
+        assert_ne!(with, crate::TEST_METADATA);
+        assert_eq!(
+            Inkling2Config::from_metadata_json(&with)
+                .unwrap()
+                .qt49
+                .gate_up,
+            [2]
+        );
+        assert!(Inkling2Config::from_metadata_json(crate::TEST_METADATA)
+            .unwrap()
+            .qt49
+            .is_empty());
     }
 }

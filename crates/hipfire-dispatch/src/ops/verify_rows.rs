@@ -33,3 +33,17 @@ pub fn rows_x4(
 ) -> HipResult<()> {
     gpu.gemv_mq4g256v2_rows_x4(parts, x, k, rows)
 }
+
+/// The hipcc twin of [`rows_x4`] for the window (`Gpu::gemv_mq4g256v2_rows_x4_window`):
+/// same operands, 1..=8 rows on exact gfx1201, no PeaceMaker object. Each
+/// output element is bitwise the per-row singleton C1 GEMV. Not selected by
+/// any default route.
+pub fn rows_x4_window_hip(
+    gpu: &mut Gpu,
+    parts: [(&GpuTensor, &GpuTensor, usize); 4],
+    x: &GpuTensor,
+    k: usize,
+    rows: usize,
+) -> HipResult<()> {
+    gpu.gemv_mq4g256v2_rows_x4_window(parts, x, k, rows)
+}

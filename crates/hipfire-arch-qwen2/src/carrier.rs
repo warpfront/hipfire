@@ -9,6 +9,7 @@ pub struct Qwen2Bundle {
     pub config: Qwen2Config,
     pub weights: Qwen2Weights,
     pub state: Qwen2State,
+    pub(crate) engine: crate::engine::Qwen2EngineState,
 }
 
 /// Build the Qwen2 GPU bundle from an HFQ or safetensors-directory source.
@@ -54,9 +55,11 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Qwen2Bundle, S
     hipfire_runtime::maybe_screen_mmq(&weights, ctx.gpu);
     let state = Qwen2State::new_with_max_seq(ctx.gpu, &config, ctx.max_seq)
         .map_err(|e| format!("qwen2: Qwen2State::new_with_max_seq failed: {e:?}"))?;
+    let engine = crate::engine::Qwen2EngineState::new(&config, false);
     Ok(Qwen2Bundle {
         config,
         weights,
         state,
+        engine,
     })
 }

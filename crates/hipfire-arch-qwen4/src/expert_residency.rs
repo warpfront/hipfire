@@ -60,6 +60,31 @@ pub const AUTO_VRAM_RESERVE_BYTES: u64 = 6656 << 20;
 /// retired on this route the census carries it as [`ReserveCensus::runtime`].
 pub const QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES: u64 = 1408 << 20;
 
+/// Device memory the HIP runtime holds on an exact gfx1100 beyond every allocation the load and
+/// the forward make, the same quantity as [`QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES`] and measured
+/// the same way on a 7900 XTX (24 GiB, discrete, one device): the device-wide sysfs
+/// `mem_info_vram_used` (10 ms samples) minus every live allocation
+/// `rocprofv3 --memory-allocation-trace` reports, beyond the 25 MiB idle baseline. The overhead
+/// follows the load shape, not the context. Qwen4-35B-A3B (symmetric RTN `mq4-xts`):
+/// - default placement (36 of 40 layers resident), 32,768-token context, 768-row chunk, a
+///   31,003-token request: 291 MiB after load, 341 MiB at the peak (receipt
+///   `gfx1100-reserve/m1/def32k`);
+/// - all 40 layers resident, 2,208-token context, 2,208-row chunk, a 1,841-token request:
+///   564 MiB after load, 595 MiB at the peak (receipt `gfx1100-reserve/m1/l40p2k`);
+/// - 40, 39, 38 and 37 layers resident, 16,640-token context, a 16,372-token request (2,048-row
+///   chunk at 40 layers, 4,096 rows below): 520-521 MiB after load, 528, 529, 527 and 539 MiB at
+///   the peak (receipts `gfx1100-reserve/m2/l{40,39,38,37}x16k`).
+///
+/// Flash-Next `mq3-xts` (12-13 layers resident, the rest in pinned host RAM, default placement),
+/// on the bins before and after this term: a 1,830-token request at a 2,208-token context
+/// peaks at 647 and 661 MiB, a 16,361-token request at a 16,640-token context at 657 and
+/// 660 MiB (receipts `gfx1100-reserve/m3` and `m4`); 644-658 MiB after load.
+///
+/// The largest peak, 661 MiB, rounded up to 704 MiB. A request grows the figure by at most
+/// 50 MiB over its after-load value on every receipt. Only the discrete single-device load was
+/// measured; the EP term stays gfx1201's.
+pub const QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES: u64 = 704 << 20;
+
 /// Device memory the HIP runtime holds per rank of a Flash-Next EP2 load on two exact gfx1201
 /// R9700s, the same quantity as
 /// [`QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES`] measured on the EP route: the device-wide sysfs
@@ -93,23 +118,25 @@ pub const QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES: u64 = 1088 << 20;
 pub const QWEN4_EP2_HOT_LOAN_GFX1201_BYTES: u64 = 768 << 20;
 
 /// The measured HIP runtime overhead the census charges: only where it was
-/// measured, an exact gfx1201 discrete (not unified-memory) single-device
-/// load. `None` elsewhere, where the historical floor still applies. An
-/// expert-parallel load's term is [`runtime_overhead_bytes_ep`].
+/// measured, an exact gfx1201 or gfx1100 discrete (not unified-memory)
+/// single-device load. `None` elsewhere, where the historical floor still
+/// applies. An expert-parallel load's term is [`runtime_overhead_bytes_ep`].
 pub fn runtime_overhead_bytes(arch: &str, unified_memory: bool, ranks: usize) -> Option<u64> {
     runtime_overhead_bytes_ep(arch, unified_memory, ranks).filter(|_| ranks == 1)
 }
 
 /// [`runtime_overhead_bytes`] for a load that may be expert-parallel: an exact gfx1201
 /// discrete two-rank load charges [`QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES`] per rank, which
-/// retires the historical floor on it. Three or more ranks stay `None` (not measured).
+/// retires the historical floor on it. Three or more ranks stay `None` (not measured), and so
+/// does every gfx1100 load with more than one rank.
 pub fn runtime_overhead_bytes_ep(arch: &str, unified_memory: bool, ranks: usize) -> Option<u64> {
-    if arch != "gfx1201" || unified_memory {
+    if unified_memory {
         return None;
     }
-    match ranks {
-        1 => Some(QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES),
-        2 => Some(QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES),
+    match (arch, ranks) {
+        ("gfx1201", 1) => Some(QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES),
+        ("gfx1201", 2) => Some(QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES),
+        ("gfx1100", 1) => Some(QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES),
         _ => None,
     }
 }
@@ -570,6 +597,9 @@ pub struct ReserveCensus {
     pub f16_shadows: u64,
     /// The shared-expert INT8 weight shadows ([`shared_i8_shadow_bytes`]).
     pub shared_i8_shadows: u64,
+    /// The Q8_0 decode copies the forward builds after expert placement
+    /// ([`decode_q8_charge_at`], 0 where it builds none).
+    pub decode_q8_copies: u64,
     pub workspace: [(&'static str, u64); WORKSPACE_TERM_COUNT],
     pub qsa_selector: u64,
     pub mtp: u64,
@@ -587,6 +617,7 @@ impl ReserveCensus {
             ("forward", self.forward),
             ("F16 weight shadows", self.f16_shadows),
             ("INT8 shared-expert shadows", self.shared_i8_shadows),
+            ("Q8 decode copies", self.decode_q8_copies),
             ("QSA selector", self.qsa_selector),
             ("native MTP", self.mtp),
             ("QSA gather", self.gather),
@@ -1743,6 +1774,159 @@ pub fn shared_i8_charge_at(
         shared_i8_shadow_bytes_at(weights, num_layers, local_width)
     } else {
         Ok(0)
+    }
+}
+
+/// Name suffixes, below a trunk layer's `model.language_model.layers.{i}.` prefix, of the
+/// BF16 sources of the decode copies (`Qwen4GpuForward::decode_q8`), in slot order: attn HC
+/// down / up, mlp HC down / up, shared gate / up / down, router, shared-expert selector.
+pub(crate) const DECODE_Q8_LAYER_SUFFIXES: [&str; crate::gpu_forward::DECODE_Q8_PER_LAYER] = [
+    "attn_hyper_connection.input_mix_weight_down.weight",
+    "attn_hyper_connection.input_mix_weight_up.weight",
+    "mlp_hyper_connection.input_mix_weight_down.weight",
+    "mlp_hyper_connection.input_mix_weight_up.weight",
+    "mlp.shared_expert.gate_proj.weight",
+    "mlp.shared_expert.up_proj.weight",
+    "mlp.shared_expert.down_proj.weight",
+    "mlp.gate.weight",
+    "mlp.shared_expert_gate.weight",
+];
+
+/// Device bytes of one decode copy of an `[m, k]` BF16 matrix: what
+/// `Gpu::quantize_bf16_q8_0` allocates (`m * k / 32 * 34` Q8_0 elements, one byte each) and,
+/// for `k % 256 == 0`, what `Gpu::quantize_bf16_q8g256` allocates (`k / 256` records of 272
+/// bytes per row: the same count). `None` for a shape it refuses (`k % 32 != 0`) or an
+/// overflow.
+pub(crate) fn decode_q8_copy_bytes(m: usize, k: usize) -> Option<u64> {
+    if k % 32 != 0 {
+        return None;
+    }
+    m.checked_mul(k / 32)?
+        .checked_mul(34)?
+        .checked_mul(rdna_compute::DType::Q8_0.size())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+}
+
+/// Device bytes of the decode copies a forward over `weights` builds for trunk layers
+/// `0..num_layers`: [`decode_q8_copy_bytes`] summed over the first `slots` sources of every
+/// layer ([`crate::gpu_forward::DecodeCopyKind::slots`]).
+/// All or nothing, as the build is: 0 unless every layer owns all `slots` resident, non-tied,
+/// rank-2 BF16 sources and every `k % 32 == 0`. `local_width` narrows the shared expert's
+/// intermediate (gate / up rows, down columns) to the widest slice a trunk-shard rank keeps
+/// ([`shared_i8_shadow_layers_at`]); `None` is the manifest's own width.
+pub fn decode_q8_copy_bytes_at(
+    weights: &[WeightEntry],
+    num_layers: usize,
+    local_width: Option<usize>,
+    slots: usize,
+) -> Result<u64, String> {
+    use rdna_compute::DType;
+    let mut total = 0u64;
+    for layer in 0..num_layers {
+        for (slot, suffix) in DECODE_Q8_LAYER_SUFFIXES.iter().enumerate().take(slots) {
+            let name = format!("model.language_model.layers.{layer}.{suffix}");
+            let Some(entry) = weights.iter().find(|entry| {
+                entry.name == name
+                    && entry.dtype == DType::BF16
+                    && entry.logical_shape.len() == 2
+                    && !entry.residency.is_external()
+                    && !matches!(entry.policy, ShardPolicy::Tied { .. })
+            }) else {
+                return Ok(0);
+            };
+            let (mut m, mut k) = (entry.logical_shape[0], entry.logical_shape[1]);
+            if let Some(width) = local_width {
+                match slot {
+                    4 | 5 => m = m.min(width),
+                    6 => k = k.min(width),
+                    _ => {}
+                }
+            }
+            let Some(bytes) = decode_q8_copy_bytes(m, k) else {
+                return Ok(0);
+            };
+            total = total
+                .checked_add(bytes)
+                .ok_or_else(|| format!("Q8 decode copy bytes of layer {layer} overflow"))?;
+        }
+    }
+    Ok(total)
+}
+
+/// Names of the BF16 sources of the native MTP head's decode copies
+/// (`Qwen4MtpGpu::decode_q8`), in slot order ([`crate::gpu_forward::HEAD_DECODE_Q8_SLOTS`]): the
+/// trunk layout over the head's layer, then the final HC read's down / up and the two FC
+/// projections.
+pub(crate) const HEAD_DECODE_Q8_NAMES: [&str; crate::gpu_forward::HEAD_DECODE_Q8_SLOTS] = [
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+    "mtp.layers.0.mlp.gate.weight",
+    "mtp.layers.0.mlp.shared_expert_gate.weight",
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+    "mtp.fc_embedding.weight",
+    "mtp.fc_hidden.weight",
+];
+
+/// Device bytes of the native MTP head's decode copies ([`HEAD_DECODE_Q8_NAMES`], each
+/// [`decode_q8_copy_bytes`]): all or nothing like [`decode_q8_copy_bytes_at`], 0 unless every
+/// source is a resident, non-tied, rank-2 BF16 entry.
+pub fn head_decode_q8_copy_bytes_at(weights: &[WeightEntry]) -> Result<u64, String> {
+    use rdna_compute::DType;
+    let mut total = 0u64;
+    for name in HEAD_DECODE_Q8_NAMES {
+        let Some(entry) = weights.iter().find(|entry| {
+            entry.name == name
+                && entry.dtype == DType::BF16
+                && entry.logical_shape.len() == 2
+                && !entry.residency.is_external()
+                && !matches!(entry.policy, ShardPolicy::Tied { .. })
+        }) else {
+            return Ok(0);
+        };
+        let Some(bytes) = decode_q8_copy_bytes(entry.logical_shape[0], entry.logical_shape[1])
+        else {
+            return Ok(0);
+        };
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| "MTP head Q8 decode copy bytes overflow".to_string())?;
+    }
+    Ok(total)
+}
+
+/// The census charge of the decode copies the forward builds after expert placement:
+/// [`decode_q8_copy_bytes_at`] over the slots of the kind [`crate::gpu_forward::qwen4_decode_q8_copies`]
+/// returns (the forward's own rule, over a whole single-scope model, which is what a census
+/// describes) for the Qwen4-35B-A3B profile, plus the native MTP head's own copies
+/// ([`head_decode_q8_copy_bytes_at`], where [`crate::gpu_forward::qwen4_head_decode_copies`]
+/// builds them: exact gfx1201, never a trunk-shard rank); 0 otherwise. Flash-Next's gfx1151
+/// copies are the existing recipe and stay as they were: not charged here.
+pub fn decode_q8_charge_at(
+    profile: &crate::config::Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    weights: &[WeightEntry],
+    num_layers: usize,
+    local_width: Option<usize>,
+) -> Result<u64, String> {
+    match crate::gpu_forward::qwen4_decode_q8_copies(profile, caps, true) {
+        Some(kind) if profile.is_moe_35b() => {
+            let trunk = decode_q8_copy_bytes_at(weights, num_layers, local_width, kind.slots())?;
+            let head = if local_width.is_none()
+                && crate::gpu_forward::qwen4_head_decode_copies(profile, caps)
+            {
+                head_decode_q8_copy_bytes_at(weights)?
+            } else {
+                0
+            };
+            Ok(trunk + head)
+        }
+        _ => Ok(0),
     }
 }
 
@@ -4282,6 +4466,86 @@ pub fn ep_chunk_fit_pick(
     best.filter(|(_, plan)| plan.layers >= current_layers + EP_CHUNK_FIT_MIN_GAIN_LAYERS)
 }
 
+/// How a residency-first single-device placement ([`residency_first_chunk`]) trades the prefill
+/// chunk for resident expert layers.
+///
+/// A routed-expert layer left in host RAM is read in place by the grouped GEMMs and costs about
+/// 0.2-0.4 ms per prompt row per layer on a narrow link, whatever the chunk (measured on a 24 GiB
+/// gfx1100 running the 35B-A3B at a 131K-token context: pp18432 4,412 tok/s with all 40 trunk
+/// layers resident, 2,114 with 39, 700 with 37, 409 with 27), so one layer costs more than any
+/// chunk shrink: a 1024-row chunk with every layer resident runs 4,049 tok/s on the same load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidencyFirstPolicy {
+    /// The smallest chunk a rung may take.
+    pub min_chunk_rows: usize,
+    /// When no rung places every layer, still take the rung that places the most (the request's
+    /// own count excluded), rather than keep the request.
+    pub layers_first: bool,
+}
+
+impl ResidencyFirstPolicy {
+    /// Geometries the sealed S1 slow-link prefill serves (Flash-Next): the largest rung of the
+    /// post-load chunk search's own ladder (no smaller than 2048 rows, below which a prompt pays
+    /// more chunk launches for no further residency) that places every layer, else the request.
+    pub const ALL_OR_NOTHING: Self = Self {
+        min_chunk_rows: 2048,
+        layers_first: false,
+    };
+    /// Geometries with no sealed S1 route (the 35B-A3B): the same search down to 1024 rows, and
+    /// the rung placing the most layers when none places them all.
+    pub const LAYERS_FIRST: Self = Self {
+        min_chunk_rows: 1024,
+        layers_first: true,
+    };
+}
+
+/// The chunk rungs a residency-first placement tries below `requested`, largest first: the
+/// admission ladder's own rungs ([`crate::gpu_forward::qwen4_prefill_chunk_rungs`]) strictly
+/// below the request, then 1024 rows, none smaller than `policy.min_chunk_rows`. Empty when the
+/// request is already at or below that floor.
+pub fn residency_first_rungs(
+    requested: usize,
+    policy: ResidencyFirstPolicy,
+) -> impl Iterator<Item = usize> {
+    crate::gpu_forward::qwen4_prefill_chunk_rungs(requested)
+        .skip(1)
+        .chain(std::iter::once(1024).filter(move |&rows| rows < requested))
+        .filter(move |&rows| rows >= policy.min_chunk_rows)
+}
+
+/// The chunk below `requested` a residency-first placement takes, or `None` when the request
+/// keeps its placement. `layers_at(rows)` is the number of trunk expert layers the placement
+/// keeps resident from the census sized at `rows` (`all_layers` or more: every layer). `None`
+/// when the request already places every layer, or no rung improves on it
+/// ([`ResidencyFirstPolicy::layers_first`] off: no rung places every layer). Otherwise the
+/// largest rung that places every layer, or under `layers_first` the rung placing the most
+/// (the larger rung on a tie).
+pub fn residency_first_chunk(
+    requested: usize,
+    all_layers: usize,
+    policy: ResidencyFirstPolicy,
+    mut layers_at: impl FnMut(usize) -> Result<usize, String>,
+) -> Result<Option<usize>, String> {
+    if residency_first_rungs(requested, policy).next().is_none() {
+        return Ok(None);
+    }
+    let held = layers_at(requested)?;
+    if held >= all_layers {
+        return Ok(None);
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for rows in residency_first_rungs(requested, policy) {
+        let layers = layers_at(rows)?;
+        if layers >= all_layers {
+            return Ok(Some(rows));
+        }
+        if policy.layers_first && layers > held && best.map_or(true, |(_, most)| layers > most) {
+            best = Some((rows, layers));
+        }
+    }
+    Ok(best.map(|(rows, _)| rows))
+}
+
 /// The one load line of an auto-fit that moved the chunk.
 pub fn ep_chunk_fit_line(
     requested: usize,
@@ -4893,6 +5157,18 @@ fn placement_inputs_charged(
         local.shared_width,
     )
     .map_err(|error| format!("qwen4: {error}"))?;
+    // The Q8_0 decode copies the forward allocates after expert placement
+    // (`Qwen4GpuForward::decode_q8`): the same rule (`qwen4_decode_q8_copies`) the forward
+    // builds them by, so census and allocation cannot disagree. They are ordinary resident
+    // allocations (never donor-hosted), so no `ForwardCharge` variant discounts them.
+    let decode_q8_copies = decode_q8_charge_at(
+        &config.profile,
+        &gpu.arch_caps,
+        weights,
+        config.num_hidden_layers,
+        local.shared_width,
+    )
+    .map_err(|error| format!("qwen4: {error}"))?;
     // A decode-share load that keeps the shadows in the donor tail
     // ([`DecodeShareForward::shadows_borrowed`]) or an EP reserve that hosts them in its
     // donor segments ([`ForwardCharge::EpReserveShadowsInDonors`]) never holds them
@@ -4951,6 +5227,7 @@ fn placement_inputs_charged(
         forward: state.forward,
         f16_shadows,
         shared_i8_shadows,
+        decode_q8_copies,
         workspace,
         // The QSA selector's score/filter scratch at the pooled bound (0
         // unless a route that records into it can run).
@@ -5720,6 +5997,7 @@ mod tests {
             forward,
             f16_shadows,
             shared_i8_shadows: 0,
+            decode_q8_copies: 0,
             workspace,
             qsa_selector,
             mtp: 0,
@@ -5759,6 +6037,42 @@ mod tests {
         census.shared_i8_shadows = on;
         assert_eq!(census.total().unwrap(), base + on);
         assert!(census.describe().contains("INT8 shared-expert shadows"));
+    }
+
+    /// The Qwen4-35B-A3B shared expert (hidden 2048, intermediate 512, 40 layers) is charged by the
+    /// same census term its INT8 route builds against: the planes of each layer are
+    /// `16 * 1024` gate/up and `4 * 2048` down blocks of 136 B, taken on exact gfx1201 at the
+    /// route-rows threshold.
+    #[test]
+    fn shared_i8_shadows_are_charged_for_the_qwen4_35b_shared_expert() {
+        let layer = |i: usize, suffix: &str| format!("model.language_model.layers.{i}.{suffix}");
+        let mut weights = Vec::new();
+        for i in 0..40 {
+            weights.push(bf16(
+                &layer(i, "mlp.shared_expert.gate_proj.weight"),
+                &[512, 2048],
+            ));
+            weights.push(bf16(
+                &layer(i, "mlp.shared_expert.up_proj.weight"),
+                &[512, 2048],
+            ));
+            weights.push(bf16(
+                &layer(i, "mlp.shared_expert.down_proj.weight"),
+                &[2048, 512],
+            ));
+        }
+        let per_layer = (16 * 1024 + 4 * 2048) * 136u64;
+        assert_eq!(
+            rdna_compute::shared_i8::shared_i8_shadow_layer_bytes(512, 2048, 2048),
+            Some(per_layer)
+        );
+        assert_eq!(shared_i8_shadow_layers(&weights, 40).unwrap().len(), 40);
+        assert_eq!(
+            shared_i8_charge(true, 2048, &weights, 40).unwrap(),
+            40 * per_layer
+        );
+        assert_eq!(shared_i8_charge(false, 2048, &weights, 40).unwrap(), 0);
+        assert_eq!(shared_i8_charge(true, 511, &weights, 40).unwrap(), 0);
     }
 
     /// The 48-layer target's F16-shadowed owners (BF16, rank 2): the final
@@ -5837,6 +6151,7 @@ mod tests {
             forward: state.forward,
             f16_shadows,
             shared_i8_shadows: 0,
+            decode_q8_copies: 0,
             workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(chunk, &dims).unwrap(),
             qsa_selector: rdna_compute::tensor_ops::qsa_bf16_split_capacity_bytes() as u64,
             mtp: 0,
@@ -6822,8 +7137,9 @@ mod tests {
     }
 
     #[test]
-    fn runtime_overhead_is_charged_only_on_exact_discrete_single_device_gfx1201() {
+    fn runtime_overhead_is_charged_only_on_exact_discrete_single_device_gfx1201_and_gfx1100() {
         assert_eq!(QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES, 1408 << 20);
+        assert_eq!(QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES, 704 << 20);
         assert_eq!(QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES, 1088 << 20);
         assert_eq!(
             runtime_overhead_bytes("gfx1201", false, 1),
@@ -6848,7 +7164,22 @@ mod tests {
             runtime_overhead_bytes_ep("gfx1201", false, 2),
             Some(QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES)
         );
-        for arch in ["gfx1100", "gfx1151", "gfx1200", "gfx942", "gfx12010", ""] {
+        // gfx1100: the measured single-device term only; the EP entry and the ordinary entry
+        // with more than one rank stay unmeasured, unified memory is never charged.
+        assert_eq!(
+            runtime_overhead_bytes("gfx1100", false, 1),
+            Some(QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES)
+        );
+        assert_eq!(
+            runtime_overhead_bytes_ep("gfx1100", false, 1),
+            Some(QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES)
+        );
+        assert_eq!(runtime_overhead_bytes("gfx1100", true, 1), None);
+        for ranks in [0, 2, 3, 4, 8] {
+            assert_eq!(runtime_overhead_bytes("gfx1100", false, ranks), None);
+            assert_eq!(runtime_overhead_bytes_ep("gfx1100", false, ranks), None);
+        }
+        for arch in ["gfx1101", "gfx1151", "gfx1200", "gfx942", "gfx12010", ""] {
             assert_eq!(runtime_overhead_bytes(arch, false, 1), None, "{arch}");
             assert_eq!(runtime_overhead_bytes_ep(arch, false, 2), None, "{arch}");
         }
@@ -7079,6 +7410,7 @@ mod tests {
             forward: state.forward,
             f16_shadows: 0,
             shared_i8_shadows: 0,
+            decode_q8_copies: 0,
             workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(chunk, &dims).unwrap(),
             qsa_selector: 0,
             mtp: 0,
@@ -7372,6 +7704,247 @@ mod tests {
         assert!(!qwen4_f16_wmma_applies_for(&caps, true, 512, 640, false));
     }
 
+    /// The decode copies of the Qwen4-35B-A3B (40 layers) are charged exactly where the forward
+    /// builds them (`qwen4_decode_q8_copies`, a whole single-scope model) and nowhere else: on
+    /// gfx1151 and gfx1201 all nine per layer (2 HC down + 2 HC up + shared gate / up / down +
+    /// router + shared-expert selector) as Q8G256; not on gfx1100, not for Flash-Next off gfx1151
+    /// (Flash-Next on gfx1151 builds its own seven Q8_0 copies, not charged here), not
+    /// for a band. The expectation is written from the checkpoint's geometry (hidden 2048, HC
+    /// wide 4 x 2048, lowrank 256, shared intermediate 512), never from the function under test.
+    #[test]
+    fn decode_q8_census_charges_the_35b_where_the_forward_builds_the_copies() {
+        use crate::config::Qwen4Profile;
+        use crate::gpu_forward::{qwen4_decode_q8_copies, DecodeCopyKind};
+        use rdna_compute::arch_caps::ArchCaps;
+        use rdna_compute::feature_flags::FeatureFlags;
+        let config = Qwen4Config::from_nested_json(include_str!(
+            "../tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .unwrap();
+        assert_eq!(config.profile, Qwen4Profile::Moe35bA3b);
+        let manifest = crate::weights::Qwen4Manifest::build(&config).unwrap();
+        let layers = config.num_hidden_layers;
+        assert_eq!(layers, 40);
+        // Q8_0: 34 bytes per 32 weights; Q8G256: 272 bytes per 256 (the same count).
+        let q8 = |m: u64, k: u64| m * k / 32 * 34;
+        let hc_per_layer = 4 * q8(256, 8192);
+        assert_eq!(hc_per_layer, 8_912_896);
+        let full_per_layer = hc_per_layer + 3 * q8(512, 2048);
+        assert_eq!(full_per_layer, 12_255_232);
+        let full = layers as u64 * full_per_layer;
+        assert_eq!(full, 490_209_280);
+        let hc = layers as u64 * hc_per_layer;
+        assert_eq!(hc, 356_515_840);
+        // The shared expert's three Q8G256 copies of one layer: 3 * 512 * 2048 / 32 * 34 bytes.
+        assert_eq!(full - hc, 133_693_440);
+        // gfx1201 and gfx1151 add the router [256, 2048] and the selector [1, 2048] per layer.
+        let g1201 = full + layers as u64 * (q8(256, 2048) + q8(1, 2048));
+        assert_eq!(g1201, 512_578_560);
+        // The MTP head's copies (exact gfx1201 only): the two FC projections [2048, 2048], the
+        // three HC mixers' down [256, 8192] and up [8192, 256], the shared expert's gate / up
+        // [512, 2048] and down [2048, 512], the router [256, 2048] and the selector [1, 2048].
+        let head = 2 * q8(2048, 2048)
+            + 3 * (q8(256, 8192) + q8(8192, 256))
+            + 3 * q8(512, 2048)
+            + q8(256, 2048)
+            + q8(1, 2048);
+        assert_eq!(head, 26_183_808);
+        let caps =
+            |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
+        let charge = |profile: &Qwen4Profile, arch: &str| {
+            decode_q8_charge_at(profile, &caps(arch), &manifest.weights, layers, None).unwrap()
+        };
+        for (arch, kind, expected) in [
+            ("gfx1151", DecodeCopyKind::Q8g, g1201),
+            ("gfx1201", DecodeCopyKind::Q8g, g1201 + head),
+        ] {
+            assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), expected, "{arch}");
+            assert_eq!(
+                qwen4_decode_q8_copies(&Qwen4Profile::Moe35bA3b, &caps(arch), true),
+                Some(kind),
+                "{arch}"
+            );
+            // A pipeline-parallel band builds none, so the rule is empty for it.
+            assert_eq!(
+                qwen4_decode_q8_copies(&Qwen4Profile::Moe35bA3b, &caps(arch), false),
+                None,
+                "{arch}"
+            );
+        }
+        assert_eq!(DecodeCopyKind::Q8Full.slots(), 7);
+        assert_eq!(DecodeCopyKind::Q8g.slots(), 9);
+        for arch in ["gfx1100", "gfx1101", "gfx1200", "gfx942", "gfx1030"] {
+            assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), 0, "{arch}");
+            assert_eq!(
+                qwen4_decode_q8_copies(&Qwen4Profile::Moe35bA3b, &caps(arch), true),
+                None,
+                "{arch}"
+            );
+        }
+        // Flash-Next keeps its own recipe (gfx1151 only) and is never charged here.
+        for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+            for profile in [
+                Qwen4Profile::FlashNext,
+                Qwen4Profile::FlashNextArOnly,
+                Qwen4Profile::FlashNextStockMtp,
+            ] {
+                assert_eq!(charge(&profile, arch), 0, "{arch} {}", profile.id());
+                assert_eq!(
+                    qwen4_decode_q8_copies(&profile, &caps(arch), true),
+                    (arch == "gfx1151").then_some(DecodeCopyKind::Q8Full),
+                    "{arch} {}",
+                    profile.id()
+                );
+            }
+        }
+        // A manifest missing one source (or one that is not BF16) builds, hence charges, none.
+        let mut dtype_drift = manifest.weights.clone();
+        dtype_drift
+            .iter_mut()
+            .find(|entry| {
+                entry.name == "model.language_model.layers.39.mlp.shared_expert.down_proj.weight"
+            })
+            .unwrap()
+            .dtype = rdna_compute::DType::MQ4G256V2;
+        assert_eq!(
+            decode_q8_charge_at(
+                &Qwen4Profile::Moe35bA3b,
+                &caps("gfx1151"),
+                &dtype_drift,
+                layers,
+                None
+            ),
+            Ok(0)
+        );
+        // The gfx1201 census reads the shared expert too: the same drift builds, hence charges,
+        // no trunk copy (the head's own copies, a different layer's sources, are still charged).
+        assert_eq!(
+            decode_q8_charge_at(
+                &Qwen4Profile::Moe35bA3b,
+                &caps("gfx1201"),
+                &dtype_drift,
+                layers,
+                None
+            ),
+            Ok(head)
+        );
+        // An EP trunk-shard rank's shared slice (384 of 512) narrows only the shared
+        // projections: gate / up rows and down columns.
+        assert_eq!(
+            decode_q8_charge_at(
+                &Qwen4Profile::Moe35bA3b,
+                &caps("gfx1151"),
+                &manifest.weights,
+                layers,
+                Some(384),
+            ),
+            Ok(layers as u64
+                * (4 * q8(256, 8192)
+                    + 2 * q8(384, 2048)
+                    + q8(2048, 384)
+                    + q8(256, 2048)
+                    + q8(1, 2048)))
+        );
+        // The allocations the census mirrors are `Gpu::quantize_bf16_q8_0`'s and
+        // `Gpu::quantize_bf16_q8g256`'s.
+        assert!(include_str!("../../rdna-compute/src/gemv.rs")
+            .contains("self.alloc_tensor(&[m * k / 32 * 34], DType::Q8_0)?;"));
+        assert!(include_str!("../../rdna-compute/src/gemv_q8g.rs").contains("q8g256_bytes(m, k)"));
+    }
+
+    /// The native MTP head's decode copies are built on exact gfx1201 for the Qwen4-35B-A3B only,
+    /// every source named by `HEAD_DECODE_Q8_NAMES` is a BF16 matrix of the checkpoint geometry the
+    /// `Q8G256` kernels serve at its slot (`q8g_decode_slot_admits`), and the head's census bytes
+    /// are those matrices' (written from the geometry, never from the function under test).
+    #[test]
+    fn head_decode_copies_are_gfx1201_35b_only_and_cover_the_head_gemvs() {
+        use crate::config::Qwen4Profile;
+        use crate::gpu_forward::{
+            q8g_decode_slot_admits, qwen4_head_decode_copies, HEAD_DECODE_Q8_SLOTS,
+        };
+        use rdna_compute::arch_caps::ArchCaps;
+        use rdna_compute::feature_flags::FeatureFlags;
+        let config = Qwen4Config::from_nested_json(include_str!(
+            "../tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .unwrap();
+        let manifest = crate::weights::Qwen4Manifest::build(&config).unwrap();
+        let caps =
+            |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
+        for (arch, expected) in [
+            ("gfx1201", true),
+            ("gfx1151", false),
+            ("gfx1100", false),
+            ("gfx1200", false),
+            ("gfx942", false),
+        ] {
+            assert_eq!(
+                qwen4_head_decode_copies(&Qwen4Profile::Moe35bA3b, &caps(arch)),
+                expected,
+                "{arch}"
+            );
+        }
+        for profile in [
+            Qwen4Profile::FlashNext,
+            Qwen4Profile::FlashNextArOnly,
+            Qwen4Profile::FlashNextStockMtp,
+        ] {
+            assert!(!qwen4_head_decode_copies(&profile, &caps("gfx1201")));
+        }
+        // Geometry of the checkpoint: hidden 2048, HC wide 4 x 2048, lowrank 256, shared 512.
+        let shapes: [(usize, usize); HEAD_DECODE_Q8_SLOTS] = [
+            (256, 8192),
+            (8192, 256),
+            (256, 8192),
+            (8192, 256),
+            (512, 2048),
+            (512, 2048),
+            (2048, 512),
+            (256, 2048),
+            (1, 2048),
+            (256, 8192),
+            (8192, 256),
+            (2048, 2048),
+            (2048, 2048),
+        ];
+        let mut bytes = 0u64;
+        for (slot, (name, (m, k))) in HEAD_DECODE_Q8_NAMES.iter().zip(shapes).enumerate() {
+            let entry = manifest
+                .weights
+                .iter()
+                .find(|entry| entry.name == *name)
+                .unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(entry.dtype, rdna_compute::DType::BF16, "{name}");
+            assert_eq!(entry.logical_shape, vec![m, k], "{name}");
+            assert!(q8g_decode_slot_admits(slot, m, k), "slot {slot} {name}");
+            bytes += m as u64 * k as u64 / 32 * 34;
+        }
+        assert_eq!(head_decode_q8_copy_bytes_at(&manifest.weights), Ok(bytes));
+        // A shape the kernels do not serve is refused.
+        assert!(!q8g_decode_slot_admits(7, 256, 4096));
+        assert!(!q8g_decode_slot_admits(11, 2048, 2000));
+        // One source drifting off BF16 builds none, hence charges none.
+        let mut drift = manifest.weights.clone();
+        drift
+            .iter_mut()
+            .find(|entry| entry.name == "mtp.fc_hidden.weight")
+            .unwrap()
+            .dtype = rdna_compute::DType::MQ4G256V2;
+        assert_eq!(head_decode_q8_copy_bytes_at(&drift), Ok(0));
+        // An EP trunk-shard rank (a `local_width`) never builds the head's copies: gfx1201 charges
+        // what gfx1151 does there.
+        let shard = |arch: &str| {
+            decode_q8_charge_at(
+                &Qwen4Profile::Moe35bA3b,
+                &caps(arch),
+                &manifest.weights,
+                config.num_hidden_layers,
+                Some(384),
+            )
+        };
+        assert_eq!(shard("gfx1201"), shard("gfx1151"));
+    }
+
     /// The shadows are physical owners DUPLICATING the original BF16 weights:
     /// the weights base (`resident_split`'s non-expert bytes) already holds the
     /// originals once; the cold bound adds only the F16 copies, once, in the
@@ -7465,6 +8038,7 @@ mod tests {
                 forward: state.forward,
                 f16_shadows,
                 shared_i8_shadows: 0,
+                decode_q8_copies: 0,
                 workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(chunk, &dims)
                     .unwrap(),
                 qsa_selector: 0,
@@ -11118,6 +11692,7 @@ mod tests {
                 local.shared_width,
             )
             .unwrap(),
+            decode_q8_copies: 0,
             workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(chunk, &dims).unwrap(),
             qsa_selector: rdna_compute::tensor_ops::qsa_bf16_split_capacity_bytes() as u64,
             mtp,
@@ -11502,5 +12077,183 @@ mod decode_share_stage_tests {
         let (shared, tail) = plan.clone().with_decode_share(&rank, 2 * PADDED).unwrap();
         assert_eq!(tail.donors, vec![7 * 512, 47 * 512 + 1]);
         assert_eq!(expert_tier_stage_bytes_prefill(&shared), resident + PADDED);
+    }
+}
+
+#[cfg(test)]
+mod residency_first_tests {
+    use super::*;
+
+    const ALL: usize = 40;
+    const SEALED: ResidencyFirstPolicy = ResidencyFirstPolicy::ALL_OR_NOTHING;
+    const A3B: ResidencyFirstPolicy = ResidencyFirstPolicy::LAYERS_FIRST;
+
+    #[test]
+    fn rungs_are_the_admission_ladder_below_the_request_and_never_under_the_floor() {
+        let rungs =
+            |requested, policy| residency_first_rungs(requested, policy).collect::<Vec<_>>();
+        assert_eq!(rungs(8192, SEALED), [4096, 2048]);
+        assert_eq!(rungs(16384, SEALED), [8192, 4096, 2048]);
+        assert_eq!(rungs(4096, SEALED), [2048]);
+        // At or below the floor there is nothing to try.
+        assert!(rungs(2048, SEALED).is_empty());
+        assert!(rungs(1536, SEALED).is_empty());
+        assert!(rungs(256, SEALED).is_empty());
+        // The layers-first floor adds the 1536 rung of the ladder and the 1024-row rung.
+        assert_eq!(rungs(8192, A3B), [4096, 2048, 1536, 1024]);
+        assert_eq!(rungs(16384, A3B), [8192, 4096, 2048, 1536, 1024]);
+        assert_eq!(rungs(4096, A3B), [2048, 1536, 1024]);
+        assert_eq!(rungs(2048, A3B), [1536, 1024]);
+        assert_eq!(rungs(1536, A3B), [1024]);
+        assert!(rungs(1024, A3B).is_empty());
+        assert!(rungs(768, A3B).is_empty());
+        // Every rung above the layers-first floor is one of the admission search's own.
+        for requested in [3072, 8192, 16384] {
+            let admission: Vec<_> =
+                crate::gpu_forward::qwen4_prefill_chunk_rungs(requested).collect();
+            for rows in rungs(requested, SEALED) {
+                assert!(admission.contains(&rows), "{rows} of {requested}");
+                assert!(rows >= SEALED.min_chunk_rows && rows < requested);
+            }
+            for rows in rungs(requested, A3B) {
+                assert!(rows >= A3B.min_chunk_rows && rows < requested);
+            }
+        }
+    }
+
+    #[test]
+    fn the_chunk_is_the_largest_rung_that_places_every_layer() {
+        for policy in [SEALED, A3B] {
+            let pick = |fits_from: usize| {
+                let mut asked = Vec::new();
+                let picked = residency_first_chunk(8192, ALL, policy, |rows| {
+                    asked.push(rows);
+                    Ok(if rows <= fits_from { ALL } else { 30 })
+                })
+                .unwrap();
+                (picked, asked)
+            };
+            // The request already places every layer: unchanged, no rung is asked.
+            assert_eq!(pick(8192), (None, vec![8192]));
+            // Only 4096 fits: the largest fitting rung.
+            assert_eq!(pick(4096), (Some(4096), vec![8192, 4096]));
+            // Only 2048 fits.
+            assert_eq!(pick(2048), (Some(2048), vec![8192, 4096, 2048]));
+        }
+        // 1024 rows is a rung of the layers-first policy only.
+        let mut asked = Vec::new();
+        let picked = residency_first_chunk(8192, ALL, A3B, |rows| {
+            asked.push(rows);
+            Ok(if rows <= 1024 { ALL } else { 39 })
+        })
+        .unwrap();
+        assert_eq!(picked, Some(1024));
+        assert_eq!(asked, [8192, 4096, 2048, 1536, 1024]);
+        let picked = residency_first_chunk(8192, ALL, SEALED, |rows| {
+            Ok(if rows <= 1024 { ALL } else { 39 })
+        })
+        .unwrap();
+        assert_eq!(
+            picked, None,
+            "the sealed policy keeps the request when 2048 does not fit"
+        );
+    }
+
+    /// The 35B-A3B on a 24 GiB gfx1100 at a 131K-token context, layers kept by the placement at
+    /// each chunk (the logged loads: 27 at the 8192-row request, 35 at 4096, 39 at 2048 and 1536,
+    /// 40 at 1024).
+    fn a3b_131k_layers(rows: usize) -> usize {
+        match rows {
+            8192 => 27,
+            4096 => 35,
+            2048 | 1536 => 39,
+            1024 => 40,
+            other => panic!("no rung {other}"),
+        }
+    }
+
+    #[test]
+    fn the_131k_context_load_takes_the_1024_rung_under_layers_first_and_keeps_the_request_otherwise(
+    ) {
+        let picked =
+            residency_first_chunk(8192, ALL, A3B, |rows| Ok(a3b_131k_layers(rows))).unwrap();
+        assert_eq!(picked, Some(1024));
+        // 4096 and 2048 are asked in order; the floor of the sealed policy never reaches 1024.
+        let mut asked = Vec::new();
+        let picked = residency_first_chunk(8192, ALL, SEALED, |rows| {
+            asked.push(rows);
+            Ok(a3b_131k_layers(rows))
+        })
+        .unwrap();
+        assert_eq!(picked, None);
+        assert_eq!(asked, [8192, 4096, 2048]);
+    }
+
+    #[test]
+    fn when_no_rung_places_every_layer_layers_first_takes_the_rung_placing_the_most() {
+        // A longer context: 27 at the request, then 35, 37, 38, 38.
+        let layers = |rows: usize| match rows {
+            8192 => 27,
+            4096 => 35,
+            2048 => 37,
+            1536 | 1024 => 38,
+            other => panic!("no rung {other}"),
+        };
+        // The larger rung wins the 38-layer tie: nothing is gained by shrinking further.
+        assert_eq!(
+            residency_first_chunk(8192, ALL, A3B, |r| Ok(layers(r))).unwrap(),
+            Some(1536)
+        );
+        // Under the all-or-nothing policy no rung is taken.
+        assert_eq!(
+            residency_first_chunk(8192, ALL, SEALED, |r| Ok(layers(r))).unwrap(),
+            None
+        );
+        // A rung that gains no layer is never taken.
+        assert_eq!(
+            residency_first_chunk(8192, ALL, A3B, |_| Ok(27)).unwrap(),
+            None
+        );
+        // The request itself being the best is never replaced.
+        let layers = |rows: usize| if rows == 8192 { 36 } else { 30 };
+        assert_eq!(
+            residency_first_chunk(8192, ALL, A3B, |r| Ok(layers(r))).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_request_at_the_floor_asks_nothing() {
+        let mut asked = 0;
+        for requested in [2048, 1536, 768] {
+            let picked = residency_first_chunk(requested, ALL, SEALED, |_| {
+                asked += 1;
+                Ok(ALL)
+            })
+            .unwrap();
+            assert_eq!(picked, None);
+        }
+        for requested in [1024, 768] {
+            let picked = residency_first_chunk(requested, ALL, A3B, |_| {
+                asked += 1;
+                Ok(ALL)
+            })
+            .unwrap();
+            assert_eq!(picked, None);
+        }
+        assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn a_failed_census_fails_the_choice() {
+        let error = residency_first_chunk(8192, ALL, SEALED, |rows| {
+            if rows == 8192 {
+                Ok(30)
+            } else {
+                Err(format!("census at {rows}"))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error, "census at 4096");
     }
 }

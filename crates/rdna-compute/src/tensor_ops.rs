@@ -41,6 +41,18 @@ pub(crate) use qsa_core_lanes::{QSA_LANES_FUSE_SRC, QSA_LANES_SRC};
 mod qsa_core_lanes_gfx942;
 pub use qsa_core_lanes_gfx942::{qsa_core_lanes_gfx942, qsa_core_lanes_gfx942_min};
 
+// The same core on exact gfx1151 (q8 K/V, BF16 index keys, one-row AR lanes): five launches
+// over every lane (prologue, pool, select, split-KV partial and merge).
+#[path = "qsa_core_lanes_gfx1151.rs"]
+mod qsa_core_lanes_gfx1151;
+pub use qsa_core_lanes_gfx1151::{
+    qsa_core_lanes_gfx1151, qsa_core_lanes_gfx1151_min, QsaCoreLanesGfx1151Plan,
+    QSA_CORE_LANES_GFX1151_MAX, QSA_LANES_GFX1151_MODULE, QSA_LANES_GFX1151_POOL,
+    QSA_LANES_GFX1151_PROLOGUE, QSA_LANES_GFX1151_SELECT, QSA_SPLITKV_Q8_LANES_MODULE,
+    QSA_SPLITKV_Q8_LANES_PARTIAL,
+};
+pub(crate) use qsa_core_lanes_gfx1151::{QSA_LANES_GFX1151_SRC, QSA_SPLITKV_Q8_LANES_SRC};
+
 pub(crate) const TENSOR_OPS_SRC: &str = concat!(
     include_str!("../../../kernels/src/mq_fwht256.h"),
     include_str!("../../../kernels/src/rope_yarn.h"),
@@ -62,6 +74,33 @@ pub(crate) const HYPER_READ_UP_WMMA_GFX1201_SRC: &str =
     include_str!("../../../kernels/src/hyper_read_up_wmma.gfx1201.hip");
 pub(crate) const HYPER_READ_UP_WMMA_GFX1151_V2_SRC: &str =
     include_str!("../../../kernels/src/hyper_read_up_v2.gfx1151.hip");
+/// `HYPER_READ_UP_WMMA_GFX1201_SRC` built for the 35B HC read (low rank 256: 16 K steps, X loads
+/// four steps ahead), only its `_v2` entry, renamed `hyper_read_up_wmma_bf16_gfx1201_v2_k256`.
+pub(crate) const HYPER_READ_UP_WMMA_GFX1201_K256_SRC: &str = concat!(
+    "#define HRU2_V2_ONLY 1\n",
+    "#define HRU2_K_DEF 256\n",
+    "#define HRU2_XB_DEF 4\n",
+    "#define HRU2_ENTRY hyper_read_up_wmma_bf16_gfx1201_v2_k256\n",
+    include_str!("../../../kernels/src/hyper_read_up_wmma.gfx1201.hip")
+);
+/// [`HYPER_READ_UP_WMMA_GFX1201_K256_SRC`] with its trailing `mixed16` operand (`HRU2_X16`): the F16
+/// copy of `mixed`, entry `hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16`.
+pub(crate) const HYPER_READ_UP_WMMA_GFX1201_K256_X16_SRC: &str = concat!(
+    "#define HRU2_V2_ONLY 1\n",
+    "#define HRU2_X16 1\n",
+    "#define HRU2_K_DEF 256\n",
+    "#define HRU2_XB_DEF 4\n",
+    "#define HRU2_ENTRY hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16\n",
+    include_str!("../../../kernels/src/hyper_read_up_wmma.gfx1201.hip")
+);
+/// `HYPER_READ_UP_WMMA_GFX1151_V2_SRC` built for the 35B HC read (low rank 256), entry
+/// `hyper_read_up_wmma_bf16_gfx1151_v2_k256`.
+pub(crate) const HYPER_READ_UP_WMMA_GFX1151_K256_SRC: &str = concat!(
+    "#define HRU3_K_DEF 256\n",
+    "#define HRU3_XB 4\n",
+    "#define HRU3_ENTRY hyper_read_up_wmma_bf16_gfx1151_v2_k256\n",
+    include_str!("../../../kernels/src/hyper_read_up_v2.gfx1151.hip")
+);
 pub(crate) const GATED_DELTA_CHUNK_WMMA_SRC: &str =
     include_str!("../../../kernels/src/gated_delta_chunk_wmma.gfx1151.hip");
 pub(crate) const GATED_DELTA_CHUNK_Q8_WMMA_SRC: &str =
@@ -589,6 +628,43 @@ fn gdn_step_single_kernel(
     }
 }
 
+/// Module, symbol and source of the Qwen4-35B-A3B pair-block decode step (exact gfx1201): one
+/// block per head pair runs the Q8 recurrence, the gated RMSNorm and the pair's 256-wide
+/// rotation. Bytewise `gated_delta_step_gate_norm128_q8` (same float expressions, fused
+/// multiply-adds and serial chains; only the schedule differs), with the kernel arguments of
+/// that kernel; the arrival counters are unused.
+pub(crate) const GDN_STEP_PAIR_MODULE: &str = "gdn_step_pair";
+pub(crate) const GDN_STEP_PAIR_KERNEL: &str = "gated_delta_step_gate_norm128_q8_pair";
+pub(crate) const GDN_STEP_PAIR_SRC: &str = concat!(
+    include_str!("../../../kernels/src/mq_fwht256.h"),
+    include_str!("../../../kernels/src/gdn_step_pair.gfx1201.hip")
+);
+
+/// Threads of a pair block: two heads of 128 row threads plus the reduction / epilogue wave.
+const GDN_STEP_PAIR_BLOCK: u32 = 288;
+
+/// Whether a single-token GDN step launch takes [`GDN_STEP_PAIR_KERNEL`]: the fused (gated)
+/// plain-Q8 step of the Qwen4-35B-A3B geometry (16 key / 32 value heads of 128) on exact
+/// gfx1201. Every other geometry (Flash-Next's 48 value heads included), format and arch
+/// keeps the per-head kernels.
+pub(crate) fn gdn_step_pair_applies(
+    is_gfx1201: bool,
+    format: GdnStateFormat,
+    gated: bool,
+    key_heads: usize,
+    value_heads: usize,
+    key_dim: usize,
+    value_dim: usize,
+) -> bool {
+    is_gfx1201
+        && gated
+        && format == GdnStateFormat::Q8
+        && key_heads == 16
+        && value_heads == 32
+        && key_dim == 128
+        && value_dim == 128
+}
+
 /// Output arguments of a single-token GDN step launch.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum GdnStepOutput {
@@ -714,12 +790,43 @@ fn gated_delta_step_launch(
     rotate_into: Option<&GpuTensor>,
 ) -> HipResult<()> {
     let (format, [key_heads, value_heads, key_dim, value_dim]) = validate_gated_delta_step(p)?;
-    let value_heads_grid = checked_u32(p.value_heads, "GDN value-head grid")?;
     let value_dim_grid = blocks(p.value_dim)?;
     let gfx11_128 = gpu.arch_caps.has_gfx11_plus_simt() && p.key_dim == 128 && p.value_dim == 128;
-    let (kernel, shared_norm128) = gdn_step_single_kernel(format, gated.is_some(), gfx11_128);
-    let block_x = if shared_norm128 { 128 } else { 256 };
-    gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, kernel)?;
+    let pair = gdn_step_pair_applies(
+        gpu.arch_caps.is_gfx1201(),
+        format,
+        gated.is_some(),
+        p.key_heads,
+        p.value_heads,
+        p.key_dim,
+        p.value_dim,
+    );
+    let (kernel, shared_norm128) = if pair {
+        (GDN_STEP_PAIR_KERNEL, true)
+    } else {
+        gdn_step_single_kernel(format, gated.is_some(), gfx11_128)
+    };
+    // One block per value head, or per head pair for the pair kernel.
+    let value_heads_grid = checked_u32(
+        if pair {
+            p.value_heads / 2
+        } else {
+            p.value_heads
+        },
+        "GDN value-head grid",
+    )?;
+    let block_x = if pair {
+        GDN_STEP_PAIR_BLOCK
+    } else if shared_norm128 {
+        128
+    } else {
+        256
+    };
+    if pair {
+        gpu.ensure_kernel_public(GDN_STEP_PAIR_MODULE, GDN_STEP_PAIR_SRC, kernel)?;
+    } else {
+        gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, kernel)?;
+    }
     let output = match gated {
         Some(g) => {
             let rotate = if shared_norm128 {
@@ -727,15 +834,21 @@ fn gated_delta_step_launch(
                 Some(match rotate_into {
                     Some(rotated) => {
                         gpu.ensure_mq_signs()?;
-                        ensure_gdn_pair_counters(gpu)?;
-                        if p.value_heads / 2 > GDN_PAIR_COUNTERS {
-                            return Err(HipError::new(0, "GDN rotate: too many head pairs"));
-                        }
+                        // The pair kernel rotates from LDS: it takes no arrival counters.
+                        let counters = if pair {
+                            null
+                        } else {
+                            ensure_gdn_pair_counters(gpu)?;
+                            if p.value_heads / 2 > GDN_PAIR_COUNTERS {
+                                return Err(HipError::new(0, "GDN rotate: too many head pairs"));
+                            }
+                            gpu.scratch.gdn_pair_counters.as_ref().unwrap().as_ptr()
+                        };
                         [
                             rotated.buf.as_ptr(),
                             gpu.scratch.mq_signs1.as_ref().unwrap().buf.as_ptr(),
                             gpu.scratch.mq_signs2.as_ref().unwrap().buf.as_ptr(),
-                            gpu.scratch.gdn_pair_counters.as_ref().unwrap().as_ptr(),
+                            counters,
                         ]
                     }
                     None => [null, null, null, null],
@@ -1049,6 +1162,17 @@ pub fn gated_delta_step_batched(gpu: &mut Gpu, p: &GatedDeltaStepBatched<'_>) ->
         query_scale: (p.key_dim as f32).sqrt().recip(),
         frame,
     });
+    // The requantization frame is `position + rows - 1`: declared, so a retained
+    // body replays it at the replay position instead of leaving it to be
+    // synthesized from two recordings.
+    let frame_binding = if format.has_frame_kernarg() {
+        Some([crate::replay::ReplayKernargBinding::PositionPlusU32 {
+            offset: args.len() - 4,
+            addend: checked_u32(p.rows - 1, "GDN Q8 frame addend")?,
+        }])
+    } else {
+        None
+    };
     args.pad_to(16);
     gpu.launch_blob_recorded(
         kernel,
@@ -1056,7 +1180,13 @@ pub fn gated_delta_step_batched(gpu: &mut Gpu, p: &GatedDeltaStepBatched<'_>) ->
         [if pipe128 { 128 } else { 256 }, 1, 1],
         0,
         args.as_mut_slice(),
-        crate::dispatch::ReplayLaunchBindings::NONE,
+        match &frame_binding {
+            Some(bindings) => crate::dispatch::ReplayLaunchBindings {
+                grid: None,
+                kernargs: bindings,
+            },
+            None => crate::dispatch::ReplayLaunchBindings::NONE,
+        },
     )
 }
 
@@ -2377,7 +2507,10 @@ pub fn hyper_read_projected(gpu: &mut Gpu, p: &HyperReadProjected<'_>) -> HipRes
     let branches = checked_i32(p.branches, "projected HC branch count")?;
     let hidden = checked_i32(p.hidden, "projected HC hidden width")?;
     let rows_i = checked_i32(rows, "projected HC row count")?;
-    let grid_x = blocks(wide)?;
+    // Only the first `hidden` columns of a row do work (the kernel's `column < hidden` arm), so the
+    // grid covers `hidden` columns, not the `branches * hidden` input width: a quarter of the
+    // threads, and 8 rows x 8192 columns no longer lands in the 65536-thread dispatch-cliff window.
+    let grid_x = blocks(p.hidden)?;
     let grid_y = checked_u32(rows, "projected HC row grid")?;
     if p.norm_weight.numel() != wide
         || p.up.numel() != input_elements
@@ -2547,8 +2680,14 @@ pub struct HyperNextGates<'a> {
     pub quarters: &'a GpuTensor,
 }
 
+/// Stream widths [`hyper_write_norm`] runs: 2560 (the Flash-Next mixer, every arch) and 2048
+/// (the Qwen4 35B mixer, exact gfx1201 and exact gfx1151).
+pub fn hyper_write_norm_hidden_supported(gpu: &Gpu, hidden: usize) -> bool {
+    hidden == 2560 || (hidden == 2048 && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151()))
+}
+
 /// [`hyper_write`] of up to [`crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS`]
-/// F32 token rows (`hidden == 2560`, four branches; rows = `input` elements /
+/// F32 token rows (`hidden == 2560`, or 2048 on exact gfx1201 / exact gfx1151, four branches; rows = `input` elements /
 /// width) followed by [`hyper_norm`] of the written streams with
 /// `norm_weight` into `normalized`, one launch; bitwise the two launches.
 /// Block `(branch, row)` is the whole computation of its row (no state shared
@@ -2583,7 +2722,7 @@ pub fn hyper_write_norm(
     let quarters_ok = |q: &GpuTensor| q.dtype == DType::F32 && q.numel() == 16 * rows;
     if p.state_bf16
         || p.branches != 4
-        || p.hidden != 2560
+        || !hyper_write_norm_hidden_supported(gpu, p.hidden)
         || rows == 0
         || rows > max_rows
         || norm_weight.dtype != DType::BF16
@@ -2605,11 +2744,23 @@ pub fn hyper_write_norm(
     {
         return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
     }
-    gpu.ensure_kernel(
-        "qwen4_gemv_bf16_xf32",
-        crate::kernels::QWEN4_GEMV_BF16_XF32_SRC,
-        "hyper_write_norm_f32",
-    )?;
+    // Hidden 2048 (the Qwen4 35B mixer, exact gfx1201 and exact gfx1151) is its own module and entry: the same
+    // kernel text at eight columns per thread, so the 2560-wide entry is unchanged.
+    let symbol = if p.hidden == 2048 {
+        gpu.ensure_kernel(
+            "qwen4_hyper_write_norm_h2048",
+            crate::kernels::QWEN4_HYPER_WRITE_NORM_H2048_SRC,
+            "hyper_write_norm_h2048_f32",
+        )?;
+        "hyper_write_norm_h2048_f32"
+    } else {
+        gpu.ensure_kernel(
+            "qwen4_gemv_bf16_xf32",
+            crate::kernels::QWEN4_GEMV_BF16_XF32_SRC,
+            "hyper_write_norm_f32",
+        )?;
+        "hyper_write_norm_f32"
+    };
     let null = std::ptr::null_mut();
     let mut args = KernargBlob::new();
     for ptr in [
@@ -2629,10 +2780,10 @@ pub fn hyper_write_norm(
     }
     args.push_i32(clear.map_or(0, |c| c.numel() as i32));
     args.push_i32(4);
-    args.push_i32(2560);
+    args.push_i32(p.hidden as i32);
     args.pad_to(16);
     gpu.launch_blob_recorded(
-        "hyper_write_norm_f32",
+        symbol,
         [4, rows as u32, 1],
         [256, 1, 1],
         0,
@@ -2969,7 +3120,9 @@ pub fn hyper_norm_gate_outputs(gpu: &mut Gpu, p: &HyperNormGateOutputs<'_>) -> H
 /// (`hyper_norm_gate_k4_outputs_f32`): `normalized` is
 /// bitwise [`hyper_norm`]'s and `gates` bitwise the write's `gemv_bf16_xf32_k4` /
 /// `gemv_bf16_xf32_k4_rows_r<R>` / `_otile_r<R>` launch over that `normalized` (no
-/// `hc_act`), for 1..=64 rows (`WIDE_VERIFY_MAX_ROWS`). Four branches, hidden 2560.
+/// `hc_act`), for 1..=64 rows (`WIDE_VERIFY_MAX_ROWS`). Four branches, hidden 2560 (the
+/// Flash-Next mixer) or 2048 (the Qwen4 35B mixer, `hyper_norm_gate_k4_outputs_h2048_f32`; exact
+/// gfx1201 and exact gfx1151 compile it, the 2560-wide entry is gfx1201 only).
 pub struct HyperNormGateK4Outputs<'a> {
     pub input: &'a GpuTensor,
     pub norm_weight: &'a GpuTensor,
@@ -2995,9 +3148,18 @@ const HC_PAIR_SCRATCH_OFFSET: usize = (HC_PAIR_MAX_ROWS * 4).div_ceil(64) * 64;
 const HC_PAIR_SYNC_BYTES: usize = HC_PAIR_SCRATCH_OFFSET + HC_PAIR_MAX_ROWS * 16 * 4;
 
 impl HyperNormGateK4Outputs<'_> {
-    /// Geometry the kernel supports: four branches, hidden 2560, 1..=64 rows.
+    /// Geometry the kernel supports: four branches, hidden 2560 or 2048, 1..=64 rows.
     pub fn supports(branches: usize, hidden: usize, rows: usize) -> bool {
-        branches == 4 && hidden == 2560 && (1..=HC_PAIR_MAX_ROWS).contains(&rows)
+        branches == 4 && matches!(hidden, 2560 | 2048) && (1..=HC_PAIR_MAX_ROWS).contains(&rows)
+    }
+
+    /// The exported symbol that runs `hidden` (checked by [`Self::supports`]).
+    fn symbol(hidden: usize) -> &'static str {
+        if hidden == 2048 {
+            "hyper_norm_gate_k4_outputs_h2048_f32"
+        } else {
+            "hyper_norm_gate_k4_outputs_f32"
+        }
     }
 }
 
@@ -3031,11 +3193,8 @@ pub fn hyper_norm_gate_k4_outputs(gpu: &mut Gpu, p: &HyperNormGateK4Outputs<'_>)
     }
     let hidden = checked_i32(p.hidden, "HC norm-gate-k4 hidden width")?;
     let row_grid = checked_u32(p.rows, "HC norm-gate-k4 row grid")?;
-    gpu.ensure_kernel_public(
-        "tensor_ops",
-        TENSOR_OPS_SRC,
-        "hyper_norm_gate_k4_outputs_f32",
-    )?;
+    let symbol = HyperNormGateK4Outputs::symbol(p.hidden);
+    gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, symbol)?;
     // `[64 u32 counters | 64 rows x 4 gates x 4 quarters f32]`, zeroed once.
     if gpu.hc_pair_sync.is_none() {
         gpu.bind_thread()?;
@@ -3061,7 +3220,7 @@ pub fn hyper_norm_gate_k4_outputs(gpu: &mut Gpu, p: &HyperNormGateK4Outputs<'_>)
     args.pad_to(16);
     // Grid `[branches, rows]`, hyper_norm_f32's geometry: block (b, row) is one branch of one row.
     gpu.launch_blob_recorded(
-        "hyper_norm_gate_k4_outputs_f32",
+        symbol,
         [4, row_grid, 1],
         [256, 1, 1],
         0,
@@ -3343,6 +3502,109 @@ pub fn hyper_read_up_wmma(gpu: &mut Gpu, p: &HyperReadUpFused<'_>) -> HipResult<
     hyper_read_up_wmma_launch(gpu, p, select)
 }
 
+/// Whether [`Gpu::hyper_read_up_wmma_into_f16`] takes its F16-output entry for a read of `rows` rows:
+/// the arm [`hyper_read_up_wmma`] would launch is the gfx1201 persistent `_v2` entry at the 35B's
+/// low rank 256 (`HIPFIRE_QWEN4_HC_UP_V2` and the tiled route admitted, not recording, not capturing).
+pub fn hyper_read_up_wmma_x16_applies(
+    gpu: &Gpu,
+    rows: usize,
+    hidden: usize,
+    low_rank: usize,
+) -> bool {
+    gpu.arch == "gfx1201"
+        && !gpu.arch_caps.has_wmma_w32()
+        && gpu.qwen4_f16_wmma_gfx1201()
+        && low_rank == 256
+        && hc_up_v2_selected(
+            "gfx1201",
+            gpu.flags.qwen4_hc_up_v2_enabled(),
+            gpu.flags.qwen4_hc_up_tile_enabled() && low_rank % 64 == 0,
+            low_rank,
+            hidden,
+            rows,
+            gpu.replay.is_recording(),
+            gpu.graphs.capture_mode,
+        )
+}
+
+/// [`hyper_read_up_wmma`] that also stores the F16 copy of `mixed` into `x16` (an F16 tensor of at
+/// least `rows * hidden` elements): `convert_f32_to_f16` of the stored F32 rows, byte for byte, with
+/// the F32 rows bytewise [`hyper_read_up_wmma`]'s. Errors unless [`hyper_read_up_wmma_x16_applies`].
+pub fn hyper_read_up_wmma_x16(
+    gpu: &mut Gpu,
+    p: &HyperReadUpFused<'_>,
+    x16: &GpuTensor,
+) -> HipResult<()> {
+    let select = HcUpSelect::Auto {
+        tiled: gpu.flags.qwen4_hc_up_tile_enabled(),
+        v2: gpu.flags.qwen4_hc_up_v2_enabled(),
+    };
+    hyper_read_up_wmma_launch_x16(gpu, p, select, Some(x16))
+}
+
+impl Gpu {
+    /// [`hyper_read_up_wmma`] storing its F16 copy of `mixed` in the model-lifetime `hc_mixed_f16`
+    /// scratch and recording which F32 buffer it belongs to, for [`Gpu::take_hc_mixed_f16`].
+    /// Returns `false`, having launched nothing, when [`hyper_read_up_wmma_x16_applies`] does not
+    /// hold (the caller then runs [`hyper_read_up_wmma`]).
+    pub fn hyper_read_up_wmma_into_f16(&mut self, p: &HyperReadUpFused<'_>) -> HipResult<bool> {
+        if !hyper_read_up_wmma_x16_applies(self, p.rows, p.hidden, p.low_rank) {
+            return Ok(false);
+        }
+        let elems = checked_product(p.rows, p.hidden, "HC read mixed extent")?;
+        let grows = self
+            .scratch
+            .hc_mixed_f16
+            .as_ref()
+            .is_none_or(|t| t.buf.size() < elems * 2);
+        if grows {
+            self.invalidate_for_scratch_growth();
+        }
+        self.scratch
+            .ensure_hc_mixed_f16(&self.hip, self.device_id, elems)?;
+        let x16 = self
+            .scratch
+            .hc_mixed_f16
+            .take()
+            .ok_or_else(|| HipError::new(0, "HC mixed F16 scratch missing"))?;
+        let launched = hyper_read_up_wmma_x16(self, p, &x16);
+        self.scratch.hc_mixed_f16 = Some(x16);
+        launched?;
+        self.scratch.hc_mixed_f16_of = Some((p.mixed.buf.as_ptr() as usize, elems));
+        Ok(true)
+    }
+
+    /// The F16 copy [`Gpu::hyper_read_up_wmma_into_f16`] left of `x` (the F32 `[elems]` buffer that
+    /// launch wrote as `mixed`), as an F16 view, and retires it: `None` unless the last HC read tail
+    /// launched was that one for exactly this buffer and extent (any other tail launch, and
+    /// [`Gpu::clear_hc_mixed_f16`], retire it first). The view is valid until the next
+    /// [`Gpu::hyper_read_up_wmma_into_f16`].
+    pub fn take_hc_mixed_f16(&mut self, x: &GpuTensor, elems: usize) -> Option<GpuTensor> {
+        if x.dtype != DType::F32
+            || self.scratch.hc_mixed_f16_of != Some((x.buf.as_ptr() as usize, elems))
+        {
+            return None;
+        }
+        self.scratch.hc_mixed_f16_of = None;
+        let scratch = self.scratch.hc_mixed_f16.as_ref()?;
+        if scratch.buf.size() < elems * 2 {
+            return None;
+        }
+        Some(GpuTensor {
+            buf: unsafe { hip_bridge::DeviceBuffer::from_raw(scratch.buf.as_ptr(), elems * 2) },
+            shape: vec![elems],
+            dtype: DType::F16,
+        })
+    }
+
+    /// Retires the copy [`Gpu::take_hc_mixed_f16`] could hand out: the dispatcher calls it at every
+    /// step that is not the HC read tail or the MoE it feeds, because anything else may rewrite the
+    /// F32 `mixed` rows.
+    pub fn clear_hc_mixed_f16(&mut self) {
+        self.scratch.hc_mixed_f16_of = None;
+    }
+}
+
 /// Which launch of the gfx1201 HC read tail ([`hyper_read_up_wmma_route`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HcUpRoute {
@@ -3351,8 +3613,8 @@ pub enum HcUpRoute {
     /// `hyper_read_up_wmma_bf16_gfx1201_t128`: retiled, 128 rows per block
     /// (`low_rank % 64 == 0`).
     T128,
-    /// `hyper_read_up_wmma_bf16_gfx1201_v2`: persistent W-stationary
-    /// (`low_rank == 320`), bytewise `T128`'s output.
+    /// `hyper_read_up_wmma_bf16_gfx1201_v2` (`_v2_k256` at low rank 256): persistent
+    /// W-stationary (`low_rank` 320 or 256), bytewise `T128`'s output.
     V2,
 }
 
@@ -3365,9 +3627,16 @@ pub fn hc_up_v2_groups(rows: usize) -> usize {
     rows.div_ceil(8192).clamp(1, 4)
 }
 
-/// Dynamic LDS of the `_v2` entry: the 64 x (320 + 8) BF16 weight tile and the
+/// Low ranks the persistent `_v2` entries are built for: 320 (Flash-Next) and 256 (the 35B).
+pub(crate) fn hc_up_v2_rank_ok(low_rank: usize) -> bool {
+    matches!(low_rank, 320 | 256)
+}
+
+/// Dynamic LDS of the `_v2` entry: the 64 x (K + 8) BF16 weight tile and the
 /// 2 x 2048-entry gate table.
-const HC_UP_V2_LDS_BYTES: u32 = 64 * (320 + 8) * 2 + 16384;
+const fn hc_up_v2_lds_bytes(low_rank: usize) -> u32 {
+    (64 * (low_rank + 8) * 2 + 16384) as u32
+}
 
 /// Waves per block of the gfx1151 `_v2` entry (`HRU3_WAVES` in
 /// `hyper_read_up_v2.gfx1151.hip`).
@@ -3381,7 +3650,8 @@ pub fn hc_up_v2_1151_groups(rows: usize) -> usize {
 
 /// Whether [`hyper_read_up_wmma`] takes the persistent `_v2` entry: exact
 /// gfx1201 / gfx1151 with the tiled path admitted (`tiled`: `_t128` on gfx1201,
-/// `_swap` on gfx1151), `HIPFIRE_QWEN4_HC_UP_V2` on, `low_rank == 320`,
+/// `_swap` on gfx1151), `HIPFIRE_QWEN4_HC_UP_V2` on, `low_rank` 320 or 256 (the row floor was
+/// measured at 320 and applies unchanged to 256),
 /// `hidden % 16 == 0`, at least [`HC_UP_V2_MIN_ROWS`] rows, not recording and
 /// not capturing.
 #[allow(clippy::too_many_arguments)]
@@ -3398,7 +3668,7 @@ pub(crate) fn hc_up_v2_selected(
     enabled
         && matches!(arch, "gfx1201" | "gfx1151")
         && tiled
-        && low_rank == 320
+        && hc_up_v2_rank_ok(low_rank)
         && hidden != 0
         && hidden % 16 == 0
         && rows >= HC_UP_V2_MIN_ROWS
@@ -3438,6 +3708,20 @@ fn hyper_read_up_wmma_launch(
     p: &HyperReadUpFused<'_>,
     select: HcUpSelect,
 ) -> HipResult<()> {
+    hyper_read_up_wmma_launch_x16(gpu, p, select, None)
+}
+
+/// [`hyper_read_up_wmma_launch`], optionally also storing the F16 copy of `mixed` into `x16`
+/// (`hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16`: `convert_f32_to_f16` of the stored rows, byte for
+/// byte). A launch without `x16` rewrites `mixed` without refreshing the copy, so it also retires
+/// the one [`Gpu::take_hc_mixed_f16`] could hand out.
+fn hyper_read_up_wmma_launch_x16(
+    gpu: &mut Gpu,
+    p: &HyperReadUpFused<'_>,
+    select: HcUpSelect,
+    x16: Option<&GpuTensor>,
+) -> HipResult<()> {
+    gpu.scratch.hc_mixed_f16_of = None;
     ensure_f32(p.mixed)?;
     let wide = checked_product(4, p.hidden, "HC read width")?;
     let wrong_shape = || HipError::new(0, &ComputeError::WrongShape.to_string());
@@ -3506,11 +3790,16 @@ fn hyper_read_up_wmma_launch(
         HcUpSelect::Forced(HcUpRoute::T128) if !tile_1201 && !is_1151 => {
             return Err(wrong_shape());
         }
-        HcUpSelect::Forced(HcUpRoute::V2) if p.low_rank != 320 => return Err(wrong_shape()),
+        HcUpSelect::Forced(HcUpRoute::V2) if !hc_up_v2_rank_ok(p.low_rank) => {
+            return Err(wrong_shape())
+        }
         _ => {}
     }
+    let k256 = p.low_rank == 256;
     let entry = match (tiled, entry) {
+        _ if v2 && is_1151 && k256 => "hyper_read_up_wmma_bf16_gfx1151_v2_k256",
         _ if v2 && is_1151 => "hyper_read_up_wmma_bf16_gfx1151_v2",
+        _ if v2 && k256 => "hyper_read_up_wmma_bf16_gfx1201_v2_k256",
         _ if v2 => "hyper_read_up_wmma_bf16_gfx1201_v2",
         (true, "hyper_read_up_wmma_bf16") => "hyper_read_up_wmma_bf16_swap",
         (true, "hyper_read_up_wmma_bf16_gfx1201") if tile_1201 => {
@@ -3518,16 +3807,28 @@ fn hyper_read_up_wmma_launch(
         }
         (_, entry) => entry,
     };
+    // The F16 copy of `mixed` exists in one build only: the gfx1201 persistent `_v2` entry at the
+    // 35B's low rank. A caller asking for it elsewhere has not checked
+    // [`hyper_read_up_wmma_x16_applies`].
+    if let Some(x16) = x16 {
+        if !(v2 && !is_1151 && p.low_rank == 256)
+            || x16.dtype != DType::F16
+            || x16.numel() < p.rows * p.hidden
+        {
+            return Err(wrong_shape());
+        }
+    }
+    let v2_lds = hc_up_v2_lds_bytes(p.low_rank);
     let (grid, block, lds_bytes) = if v2 && is_1151 {
         let groups = checked_u32(hc_up_v2_1151_groups(p.rows), "HC read row groups")?;
         (
             [column_grid, groups, 1],
             [HC_UP_V2_1151_WAVES * 32, 1, 1],
-            HC_UP_V2_LDS_BYTES,
+            v2_lds,
         )
     } else if v2 {
         let groups = checked_u32(hc_up_v2_groups(p.rows), "HC read row groups")?;
-        ([column_grid, groups, 1], [512, 1, 1], HC_UP_V2_LDS_BYTES)
+        ([column_grid, groups, 1], [512, 1, 1], v2_lds)
     } else if tile_1201 {
         let row_grid = checked_u32(p.rows.div_ceil(128), "HC read row grid")?;
         ([column_grid, row_grid, 1], [256, 1, 1], 0)
@@ -3536,13 +3837,29 @@ fn hyper_read_up_wmma_launch(
         let lds = checked_u32(64 * (p.low_rank + 8) * 2, "HC read LDS")?;
         ([column_grid, row_grid, 1], [256, 1, 1], lds)
     };
-    let (module, source) = if v2 && is_1151 {
-        (
+    let (module, source) = match (v2, is_1151, k256) {
+        (true, true, false) => (
             "hyper_read_up_wmma_gfx1151_v2",
             HYPER_READ_UP_WMMA_GFX1151_V2_SRC,
+        ),
+        (true, true, true) => (
+            "hyper_read_up_wmma_gfx1151_v2_k256",
+            HYPER_READ_UP_WMMA_GFX1151_K256_SRC,
+        ),
+        (true, false, true) => (
+            "hyper_read_up_wmma_gfx1201_k256",
+            HYPER_READ_UP_WMMA_GFX1201_K256_SRC,
+        ),
+        _ => (module, source),
+    };
+    let (module, source, entry) = if x16.is_some() {
+        (
+            "hyper_read_up_wmma_gfx1201_k256_x16",
+            HYPER_READ_UP_WMMA_GFX1201_K256_X16_SRC,
+            "hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16",
         )
     } else {
-        (module, source)
+        (module, source, entry)
     };
     gpu.ensure_kernel_public(module, source, entry)?;
     let mut args = KernargBlob::new();
@@ -3553,6 +3870,9 @@ fn hyper_read_up_wmma_launch(
     args.push_i32(hidden);
     args.push_i32(low_rank);
     args.push_i32(rows);
+    if let Some(x16) = x16 {
+        args.push_ptr(x16.buf.as_ptr());
+    }
     args.pad_to(16);
     gpu.launch_blob_recorded(
         entry,
@@ -3737,6 +4057,9 @@ pub struct GdnCoreLanesPlan<'a, 'l> {
     conv: [i32; 3],
     /// `[key_heads, value_heads, key_dim, value_dim]` of the shared step.
     step: [i32; 4],
+    /// The lanes' shared state format: [`GdnStateFormat::Q8`], or [`GdnStateFormat::F32`] on
+    /// exact gfx1151.
+    format: GdnStateFormat,
 }
 
 /// Whether no two entries of `keys` are equal.
@@ -3747,7 +4070,8 @@ fn pairwise_distinct(keys: &[usize]) -> bool {
 /// Admission of the per-lane [`gated_delta_conv_params`] + unrotated
 /// [`gated_delta_step_gated`] calls of 2..=[`GDN_CORE_LANES_MAX`] lanes as two
 /// launches (see [`GdnCoreLanesPlan::launch`]). Lanes share the weights and
-/// shapes, hold Q8 state slots on the gfx11+ 128x128 route, and each step reads
+/// shapes, hold Q8 state slots (or F32 state slots on exact gfx1151) on the gfx11+ 128x128
+/// route, and each step reads
 /// q | k | v contiguously from its convolution output. Every shape,
 /// route and flag refusal happens here, before anything launches: `Ok(None)`
 /// means the set does not take this route (nothing launched; run the lanes one
@@ -3775,7 +4099,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
     }
     let (s0, c0, p0, g0) = (&first.step, &first.conv, &first.params, &first.gate);
     let qk = s0.key_heads * s0.key_dim;
-    let mut shape: Option<([i32; 3], [i32; 4])> = None;
+    let mut shape: Option<([i32; 3], [i32; 4], GdnStateFormat)> = None;
     for lane in lanes {
         let [channels, history_rows, kernel_size, _cursor] = validate_gated_delta_conv(&lane.conv)?;
         validate_gated_delta_params(&lane.params, heads)?;
@@ -3785,7 +4109,9 @@ pub fn gated_delta_core_lanes<'a, 'l>(
         let f32_at = |t: &GpuTensor, elements: usize| {
             c.output.buf.as_ptr() as usize + elements * 4 == t.buf.as_ptr() as usize
         };
-        let fits = format == GdnStateFormat::Q8
+        let format_fits = format == GdnStateFormat::Q8
+            || (format == GdnStateFormat::F32 && gpu.arch_caps.is_gfx1151());
+        let fits = format_fits
             && s.key_dim == 128
             && s.value_dim == 128
             && heads == s.value_heads
@@ -3801,7 +4127,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
             && p.a_log.buf.as_ptr() == p0.a_log.buf.as_ptr()
             && p.dt_bias.buf.as_ptr() == p0.dt_bias.buf.as_ptr()
             && g.norm.buf.as_ptr() == g0.norm.buf.as_ptr();
-        let lane_shape = ([channels, history_rows, kernel_size], step_args);
+        let lane_shape = ([channels, history_rows, kernel_size], step_args, format);
         if !fits || *shape.get_or_insert(lane_shape) != lane_shape {
             return Ok(None);
         }
@@ -3826,7 +4152,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
             return Ok(None);
         }
     }
-    let Some((conv, step)) = shape else {
+    let Some((conv, step, format)) = shape else {
         return Ok(None);
     };
     Ok(Some(GdnCoreLanesPlan {
@@ -3834,6 +4160,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
         heads,
         conv,
         step,
+        format,
     }))
 }
 
@@ -3847,7 +4174,15 @@ impl GdnCoreLanesPlan<'_, '_> {
             heads,
             conv: [channels, history_rows, kernel_size],
             step: [key_heads, value_heads, key_dim, value_dim],
+            format,
         } = self;
+        // The step kernel of the lanes' state format (the F32 twin passes frame 0, as the
+        // singleton F32 launch does).
+        let step_kernel = if format == GdnStateFormat::F32 {
+            "gated_delta_step_gate_norm128_f32_lanes"
+        } else {
+            "gated_delta_step_gate_norm128_q8_lanes"
+        };
         let first = &lanes[0];
         let (s0, c0, p0, g0) = (&first.step, &first.conv, &first.params, &first.gate);
         let qk = s0.key_heads * s0.key_dim;
@@ -3914,11 +4249,7 @@ impl GdnCoreLanesPlan<'_, '_> {
             crate::dispatch::ReplayLaunchBindings::NONE,
         )?;
 
-        gpu.ensure_kernel_public(
-            "gdn_lanes",
-            GDN_LANES_SRC,
-            "gated_delta_step_gate_norm128_q8_lanes",
-        )?;
+        gpu.ensure_kernel_public("gdn_lanes", GDN_LANES_SRC, step_kernel)?;
         let mut args = KernargBlob::new();
         args.push_ptr(g0.norm.buf.as_ptr());
         for v in [key_heads, value_heads, key_dim, value_dim] {
@@ -3947,7 +4278,7 @@ impl GdnCoreLanesPlan<'_, '_> {
         pad(&mut args, n, false);
         args.pad_to(16);
         gpu.launch_blob_recorded(
-            "gated_delta_step_gate_norm128_q8_lanes",
+            step_kernel,
             [
                 checked_u32(s0.value_heads, "GDN lane value-head grid")?,
                 1,
@@ -3990,6 +4321,7 @@ impl GdnCoreLanesPlan<'_, '_> {
         let pairs = value_heads as usize / 2;
         let counters_needed = n * (pairs + key_heads as usize);
         let fits = gpu.flags.qwen4_gdn_lanes_fuse_enabled()
+            && self.format == GdnStateFormat::Q8
             && history_rows == 3
             && kernel_size == 4
             && key_dim == 128
@@ -9102,6 +9434,104 @@ fn qsa_filter_launch_shaped(
     Ok(())
 }
 
+/// Crate-private surface of the exact filter trio for `qsa_long_select`: the
+/// scratch plan of one score + trio group, and the eager trio launch over
+/// caller-owned scores. Same layout, knobs and kernels as the split route.
+pub(crate) struct QsaLongTrioPlan {
+    /// Rows per group.
+    pub group: usize,
+    pub cand_off: usize,
+    pub ctl_off: usize,
+    /// Bytes of one group's scratch (scores, candidates, control rows).
+    pub total: usize,
+}
+
+/// Largest group (a multiple of 16, or all `rows` when fewer) whose scratch for a
+/// `bound`-block score stride fits the reserved selector scratch
+/// ([`qsa_bf16_split_capacity_bytes`]).
+pub(crate) fn qsa_long_trio_plan(bound: usize, rows: usize) -> HipResult<QsaLongTrioPlan> {
+    let cap = QSA_FILTER_PRODUCTION.cap;
+    let budget = qsa_bf16_split_capacity_bytes();
+    let layout = |group: usize| -> HipResult<QsaBf16SplitLayout> {
+        let score_bytes = group
+            .checked_mul(bound)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(qsa_filter_overflow)?;
+        qsa_bf16_split_layout(score_bytes, group, cap)
+    };
+    let per_row = bound
+        .checked_mul(std::mem::size_of::<f32>())
+        .and_then(|n| n.checked_add(cap * std::mem::size_of::<u64>() + 16))
+        .ok_or_else(qsa_filter_overflow)?;
+    // Three 256-byte alignment pads at most.
+    let mut group = (budget.saturating_sub(768) / per_row.max(1)).min(rows);
+    if group >= 16 {
+        group = group.min(qsa_filter_group_limit(cap)) / 16 * 16;
+    }
+    while group > 0 && layout(group)?.total > budget {
+        group = if group > 16 {
+            (group - 1) / 16 * 16
+        } else {
+            group - 1
+        };
+    }
+    if group == 0 {
+        return Err(HipError::new(
+            0,
+            "QSA long select: one score row exceeds the selector scratch",
+        ));
+    }
+    let l = layout(group)?;
+    Ok(QsaLongTrioPlan {
+        group,
+        cand_off: l.cand_off,
+        ctl_off: l.ctl_off,
+        total: l.total,
+    })
+}
+
+/// One eager filter-trio launch over `rows` rows of caller-owned `scores`
+/// (row stride `stride` words); `mirror` is null except for the last group.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qsa_long_trio_launch(
+    gpu: &mut Gpu,
+    scores: *mut std::ffi::c_void,
+    ctl: *mut std::ffi::c_void,
+    cand: *mut std::ffi::c_void,
+    selected: *mut std::ffi::c_void,
+    mirror: *mut std::ffi::c_void,
+    stride: usize,
+    rows: usize,
+    p: &IndexedAttentionSelectBatch<'_>,
+    position_start: usize,
+) -> HipResult<()> {
+    qsa_filter_ensure_kernels(gpu)?;
+    qsa_filter_launch(
+        gpu,
+        &QsaFilterTrio {
+            scores,
+            stride,
+            ctl,
+            cand,
+            selected,
+            mirror,
+            rows,
+            block_count: p.block_count,
+            budget: p.budget_blocks,
+            compress: p.compress,
+            position_start,
+            capacity: p.capacity,
+            knobs: QSA_FILTER_PRODUCTION,
+            extent: None,
+        },
+    )
+}
+
+/// [`qsa_select_batch_validate`] for `qsa_long_select`.
+pub(crate) fn qsa_long_select_validate(p: &IndexedAttentionSelectBatch<'_>) -> HipResult<()> {
+    qsa_select_batch_validate(p)
+}
+
 /// Downloads `rows` control rows `[threshold, count | repaired << 32]`
 /// (a host sync: labs only).
 fn qsa_filter_read_ctl(
@@ -10776,6 +11206,9 @@ fn indexed_attention_attention_batch_launch(
             Some(QsaDecodeAttentionPolicy::SplitKvQ8 { splits }) => {
                 return qsa_decode_splitkv_q8_launch_run(gpu, p, splits, first, run_rows);
             }
+            Some(QsaDecodeAttentionPolicy::SplitKFp8 { splits }) => {
+                return qsa_decode_splitk_fp8_launch_run(gpu, p, splits, first, run_rows);
+            }
             Some(QsaDecodeAttentionPolicy::PerHead) | None => {}
         }
     }
@@ -10985,6 +11418,50 @@ const QSA_DECODE_SPLITK_STATIC_LDS_BYTES: usize = 416;
 const QSA_DECODE_SPLITK_MODULE: &str = "qsa_decode_splitk";
 const QSA_DECODE_SPLITK_PARTIAL: &str = "qsa_decode_splitk_partial_f32";
 const QSA_DECODE_SPLITK_COMBINE: &str = "qsa_decode_splitk_combine_f32";
+/// Partial kernel of the FP8 split-K decode route (exact gfx1201, fp8 K/V,
+/// head_dim 256, eight query heads per KV head).
+const QSA_DECODE_SPLITK_FP8_PARTIAL: &str = "qsa_decode_splitk_partial_fp8";
+/// Combine kernel of the FP8 route: [`QSA_DECODE_SPLITK_COMBINE`]'s arithmetic
+/// over the same workspace records with the slice statistics staged through LDS.
+const QSA_DECODE_SPLITK_FP8_COMBINE: &str = "qsa_decode_splitk_combine_lds_f32";
+/// Split count of the FP8 split-K decode route.
+pub const QSA_DECODE_SPLITK_FP8_SPLITS: usize = 32;
+/// Query heads per KV head the FP8 partial kernel serves from one K/V read.
+const QSA_DECODE_SPLITK_FP8_GROUP: usize = 8;
+/// LDS bytes per slice entry of the FP8 partial kernel: eight F32 weights and
+/// the token (36 B).
+const QSA_DECODE_SPLITK_FP8_LDS_BYTES_PER_ROW: usize = 36;
+/// Static LDS of the FP8 partial kernel: `maxes[8][8]` F32 (256 B).
+const QSA_DECODE_SPLITK_FP8_STATIC_LDS_BYTES: usize = 256;
+
+/// Dynamic LDS of the FP8 partial kernel for a position-independent selected
+/// bound: the longest slice, `ceil(shape_selected / splits)`, at 36 B per entry.
+/// `None` when the slice plus the static budget does not fit the LDS limit.
+fn qsa_decode_splitk_fp8_lds_bytes(shape_selected: usize, splits: usize) -> Option<u32> {
+    let bytes = shape_selected
+        .div_ceil(splits)
+        .checked_mul(QSA_DECODE_SPLITK_FP8_LDS_BYTES_PER_ROW)?;
+    (bytes.checked_add(QSA_DECODE_SPLITK_FP8_STATIC_LDS_BYTES)?
+        <= QSA_ATTENTION_DYNAMIC_LDS_LIMIT_BYTES)
+        .then_some(bytes as u32)
+}
+
+/// Whether the FP8 split-K route at `splits` fits the shape: fp8 K/V, head_dim
+/// 256, exactly [`QSA_DECODE_SPLITK_FP8_GROUP`] query heads per KV head, and
+/// the slice LDS fits the bound `shape_selected`.
+fn qsa_decode_splitk_fp8_fits(
+    format: QsaKvFormat,
+    head_dim: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    shape_selected: usize,
+    splits: usize,
+) -> bool {
+    format == QsaKvFormat::Fp8
+        && head_dim == 256
+        && n_kv_heads.checked_mul(QSA_DECODE_SPLITK_FP8_GROUP) == Some(n_heads)
+        && qsa_decode_splitk_fp8_lds_bytes(shape_selected, splits).is_some()
+}
 
 /// The split-K route is eager only: its host-computed grid, LDS and position
 /// scalars are baked into the launch, so no recorder or capture may be armed.
@@ -11055,17 +11532,26 @@ pub enum QsaDecodeAttentionPolicy {
     /// selected list into `splits` slices. q8 K/V, 24 query heads over 2 KV
     /// heads, head_dim 256; the LDS is fixed, so no `max_selected` term.
     SplitKvQ8 { splits: usize },
+    /// `qsa_decode_splitk_partial_fp8` + `qsa_decode_splitk_combine_lds_f32`; every
+    /// row partitions its own selected length into `splits` slices. fp8 K/V,
+    /// head_dim 256, eight query heads per KV head, exact gfx1201. Unlike the
+    /// two routes above it is the same arithmetic recorded, captured and eager
+    /// (position-rebindable kernarg, LDS from the shape bound), so it has no
+    /// launch-mode term.
+    SplitKFp8 { splits: usize },
     /// The one-row per-head kernels (`indexed_attention_attention_*_batched`
     /// / `_serial`), grid z = rows. Never hg4, hg12 or WMMA.
     PerHead,
 }
 
 /// The policy proper. Inputs only: the architecture (F32 split-K: gfx1151; q8
-/// split-KV: gfx1151 or gfx1100), K/V format, head_dim, head grouping, the
-/// context-derived `max_selected` (LDS fit of the F32 slice; the q8 split-KV
-/// LDS is fixed) and the launch mode (`eager`: no recorder or capture armed;
-/// both split routes bake their grid, LDS and position into the launch and
-/// are eager only). No row count.
+/// split-KV: gfx1151 or gfx1100; fp8 split-K: gfx1201), K/V format, head_dim,
+/// head grouping, the context-derived `max_selected` (LDS fit of the F32 slice;
+/// the q8 split-KV LDS is fixed), the position-independent `shape_selected`
+/// bound (LDS fit of the fp8 slice) and the launch mode (`eager`: no recorder
+/// or capture armed; the F32 and q8 routes bake their grid, LDS and position
+/// into the launch and are eager only). No row count.
+#[allow(clippy::too_many_arguments)]
 fn qsa_decode_attention_policy_for(
     gpu: &Gpu,
     format: QsaKvFormat,
@@ -11073,6 +11559,7 @@ fn qsa_decode_attention_policy_for(
     n_heads: usize,
     n_kv_heads: usize,
     max_selected: usize,
+    shape_selected: usize,
     eager: bool,
 ) -> QsaDecodeAttentionPolicy {
     qsa_decode_attention_policy_with(
@@ -11082,12 +11569,14 @@ fn qsa_decode_attention_policy_for(
         n_heads,
         n_kv_heads,
         max_selected,
+        shape_selected,
         eager,
     )
 }
 
 /// [`qsa_decode_attention_policy_for`] over the flags and architecture alone
 /// (no device), so the policy is unit-testable without a GPU.
+#[allow(clippy::too_many_arguments)]
 fn qsa_decode_attention_policy_with(
     arch_caps: &crate::arch_caps::ArchCaps,
     format: QsaKvFormat,
@@ -11095,8 +11584,23 @@ fn qsa_decode_attention_policy_with(
     n_heads: usize,
     n_kv_heads: usize,
     max_selected: usize,
+    shape_selected: usize,
     eager: bool,
 ) -> QsaDecodeAttentionPolicy {
+    if arch_caps.is_gfx1201()
+        && qsa_decode_splitk_fp8_fits(
+            format,
+            head_dim,
+            n_heads,
+            n_kv_heads,
+            shape_selected,
+            QSA_DECODE_SPLITK_FP8_SPLITS,
+        )
+    {
+        return QsaDecodeAttentionPolicy::SplitKFp8 {
+            splits: QSA_DECODE_SPLITK_FP8_SPLITS,
+        };
+    }
     let split_k = eager
         && arch_caps.is_gfx1151()
         && format == QsaKvFormat::F32
@@ -11166,6 +11670,7 @@ fn qsa_decode_attention_policy_for_row(
         p.n_heads,
         p.n_kv_heads,
         qsa_attention_selected_at(p, row),
+        p.shape_selected,
         qsa_decode_reference_eager(gpu),
     )
 }
@@ -11232,6 +11737,7 @@ fn qsa_decode_attention_policy(
 /// irrelevant). True means AR decode in a replay or graph and eager verify
 /// are different attention arithmetic. Reads the flags and architecture only,
 /// not the Gpu's current launch mode.
+#[allow(clippy::too_many_arguments)]
 pub fn qsa_decode_attention_eager_differs_from_recorded(
     gpu: &Gpu,
     format: QsaKvFormat,
@@ -11239,6 +11745,7 @@ pub fn qsa_decode_attention_eager_differs_from_recorded(
     n_heads: usize,
     n_kv_heads: usize,
     max_selected: usize,
+    shape_selected: usize,
 ) -> bool {
     qsa_decode_attention_policy_for(
         gpu,
@@ -11247,6 +11754,7 @@ pub fn qsa_decode_attention_eager_differs_from_recorded(
         n_heads,
         n_kv_heads,
         max_selected,
+        shape_selected,
         true,
     ) != qsa_decode_attention_policy_for(
         gpu,
@@ -11255,6 +11763,7 @@ pub fn qsa_decode_attention_eager_differs_from_recorded(
         n_heads,
         n_kv_heads,
         max_selected,
+        shape_selected,
         false,
     )
 }
@@ -11476,6 +11985,205 @@ fn qsa_decode_splitk_launch_run(
     Ok(())
 }
 
+/// The FP8 split-K partial + combine launches of rows `first..first + run_rows`
+/// of `p` (see [`QsaDecodeAttentionPolicy::SplitKFp8`]). Unlike the F32 route
+/// it runs under a recorder or capture as well: the partial kernel derives its
+/// slice bounds from `position_start`, which is declared as a position-derived
+/// kernarg, the dynamic LDS comes from the position-independent
+/// `p.shape_selected`, and the (m, l, acc) workspace is the selector's score
+/// slot ([`Gpu::qsa_select_scores`], reserved at its final size at load, dead
+/// between the selector and the next layer's selector on the same stream).
+fn qsa_decode_splitk_fp8_launch_run(
+    gpu: &mut Gpu,
+    p: &IndexedAttentionAttentionBatch<'_>,
+    splits: usize,
+    first: usize,
+    run_rows: usize,
+) -> HipResult<()> {
+    let wrong_shape = || HipError::new(0, &ComputeError::WrongShape.to_string());
+    if splits == 0
+        || splits > QSA_DECODE_SPLITK_MAX_SPLITS
+        || run_rows == 0
+        || run_rows > gpu.few_row_limit()
+        || !qsa_decode_splitk_fp8_fits(
+            p.format,
+            p.head_dim,
+            p.n_heads,
+            p.n_kv_heads,
+            p.shape_selected,
+            splits,
+        )
+    {
+        return Err(wrong_shape());
+    }
+    let lds = qsa_decode_splitk_fp8_lds_bytes(p.shape_selected, splits)
+        .ok_or_else(|| HipError::new(0, "QSA fp8 split-K slice exceeds the dynamic LDS budget"))?;
+    // The kernels index with 32-bit ints: row * capacity (selected), and
+    // (row * heads) * splits (workspace record).
+    checked_product(p.rows, p.capacity, "QSA fp8 split-K selected rows")?;
+    checked_product3(
+        p.rows,
+        p.n_heads,
+        splits,
+        "QSA fp8 split-K workspace records",
+    )?;
+    let rows = checked_i32(run_rows, "QSA fp8 split-K rows")?;
+    let position_start = checked_i32(p.position_start + first, "QSA fp8 split-K position")?;
+    let n_heads = checked_i32(p.n_heads, "QSA fp8 split-K heads")?;
+    let n_kv_heads = checked_i32(p.n_kv_heads, "QSA fp8 split-K KV heads")?;
+    let head_dim = checked_i32(p.head_dim, "QSA fp8 split-K head width")?;
+    let budget_blocks = checked_i32(p.budget_blocks, "QSA fp8 split-K budget")?;
+    let compress = checked_i32(p.compress, "QSA fp8 split-K compress")?;
+    let capacity = checked_i32(p.capacity, "QSA fp8 split-K capacity")?;
+    let full_capacity = checked_i32(p.full_capacity, "QSA fp8 split-K cache capacity")?;
+    let splits_i = checked_i32(splits, "QSA fp8 split-K splits")?;
+    let kv_head_grid = checked_u32(p.n_kv_heads, "QSA fp8 split-K KV head grid")?;
+    let combine_head_grid = checked_u32(p.n_heads, "QSA fp8 split-K combine head grid")?;
+    let split_grid = checked_u32(splits, "QSA fp8 split-K split grid")?;
+    let row_grid = checked_u32(run_rows, "QSA fp8 split-K row grid")?;
+    // rows x n_heads x splits records of (head_dim + 2) F32 (m, l, acc[head_dim]).
+    let workspace_bytes = run_rows
+        .checked_mul(p.n_heads)
+        .and_then(|value| value.checked_mul(splits))
+        .and_then(|value| value.checked_mul(p.head_dim + 2))
+        .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| HipError::new(0, "QSA fp8 split-K workspace size overflows"))?;
+    for kernel in [QSA_DECODE_SPLITK_FP8_PARTIAL, QSA_DECODE_SPLITK_FP8_COMBINE] {
+        gpu.ensure_kernel_public(
+            QSA_DECODE_SPLITK_MODULE,
+            crate::kernels::QSA_DECODE_SPLITK_SRC,
+            kernel,
+        )?;
+    }
+    let workspace = gpu.qsa_select_scores(workspace_bytes)?;
+    let mut partial = KernargBlob::new();
+    for ptr in [
+        qsa_attention_row_ptr(p.q_with_gate, first, 2 * p.n_heads * p.head_dim * 4),
+        p.full_keys.buf.as_ptr(),
+        p.full_values.buf.as_ptr(),
+        qsa_attention_row_ptr(p.selected, first, p.capacity * 4),
+        workspace,
+    ] {
+        partial.push_ptr(ptr);
+    }
+    partial.push_i32(rows);
+    partial.push_i32(position_start);
+    // Declared dynamic field: the chunk's start position. Replay re-derives it.
+    let position_offset = partial.len() - 4;
+    for value in [
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        budget_blocks,
+        compress,
+        capacity,
+        full_capacity,
+        splits_i,
+    ] {
+        partial.push_i32(value);
+    }
+    partial.pad_to(16);
+    let position_binding = [crate::replay::ReplayKernargBinding::PositionPlusU32 {
+        offset: position_offset,
+        addend: first as u32,
+    }];
+    let mut combine = KernargBlob::new();
+    combine.push_ptr(qsa_attention_row_ptr(
+        p.q_with_gate,
+        first,
+        2 * p.n_heads * p.head_dim * 4,
+    ));
+    combine.push_ptr(workspace);
+    combine.push_ptr(qsa_attention_row_ptr(
+        p.output,
+        first,
+        p.n_heads * p.head_dim * 4,
+    ));
+    for value in [rows, n_heads, head_dim, splits_i] {
+        combine.push_i32(value);
+    }
+    combine.pad_to(16);
+    // Partial kernel, guarded vs grid-rounded: grid `[kv heads, splits, rows]`,
+    // every dimension exact (the kernel returns on `row >= rows` /
+    // `kv_head >= n_kv_heads` / `split >= splits`). Each split reads its slice
+    // of the row's selected list (below the row's `len`); tokens are validated
+    // `< full_capacity && < visible` (visible = position_start + row + 1 <=
+    // end_position), so K/V reads stay below `min(end_position, full_capacity)`
+    // cache rows whatever the selected contents. Every (head, split) record is
+    // written whole (empty slices write the sentinel record), so the workspace
+    // write extent is `rows * n_heads * splits` records. The slice length
+    // `ceil(len / splits) <= ceil(shape_selected / splits)` (the validated
+    // shape bound) is what the dynamic LDS holds.
+    let extents = gpu.flags.qwen4_qsa_extent_check.then(|| {
+        let ws_len = workspace_bytes;
+        (
+            QsaBatchExtents::new(p, p.position_start.saturating_add(p.rows)),
+            ws_len,
+        )
+    });
+    if let Some((e, ws_len)) = &extents {
+        e.check_query(gpu, p, QSA_DECODE_SPLITK_FP8_PARTIAL);
+        e.check_kv(gpu, p, QSA_DECODE_SPLITK_FP8_PARTIAL);
+        e.check_selected(gpu, p, QSA_DECODE_SPLITK_FP8_PARTIAL);
+        gpu.qsa_extent_check_ptr(
+            "qsa_splitk_workspace",
+            workspace,
+            0,
+            *ws_len,
+            e.depth,
+            QSA_DECODE_SPLITK_FP8_PARTIAL,
+        );
+    }
+    gpu.launch_blob_recorded(
+        QSA_DECODE_SPLITK_FP8_PARTIAL,
+        [kv_head_grid, split_grid, row_grid],
+        [QSA_ATTENTION_PARALLEL_THREADS, 1, 1],
+        lds,
+        partial.as_mut_slice(),
+        crate::dispatch::ReplayLaunchBindings {
+            grid: None,
+            kernargs: &position_binding,
+        },
+    )?;
+    if let Some((e, ws_len)) = &extents {
+        gpu.qsa_extent_post_launch_ptr(
+            "qsa_splitk_workspace",
+            workspace,
+            0,
+            *ws_len,
+            e.depth,
+            QSA_DECODE_SPLITK_FP8_PARTIAL,
+        );
+    }
+    // Combine: grid `[n_heads, 1, rows]`, `channel = threadIdx.x < head_dim`
+    // (256 = head_dim, exact). Reads the query gate, the `splits` records of
+    // each (row, head), writes the output row.
+    if let Some((e, ws_len)) = &extents {
+        e.check_query(gpu, p, QSA_DECODE_SPLITK_FP8_COMBINE);
+        gpu.qsa_extent_check_ptr(
+            "qsa_splitk_workspace",
+            workspace,
+            0,
+            *ws_len,
+            e.depth,
+            QSA_DECODE_SPLITK_FP8_COMBINE,
+        );
+        e.check_output(gpu, p, QSA_DECODE_SPLITK_FP8_COMBINE);
+    }
+    gpu.launch_blob_recorded(
+        QSA_DECODE_SPLITK_FP8_COMBINE,
+        [combine_head_grid, 1, row_grid],
+        [QSA_ATTENTION_PARALLEL_THREADS, 1, 1],
+        0,
+        combine.as_mut_slice(),
+        crate::dispatch::ReplayLaunchBindings::NONE,
+    )?;
+    if let Some((e, _)) = &extents {
+        e.post(gpu, p, QSA_DECODE_SPLITK_FP8_COMBINE);
+    }
+    Ok(())
+}
+
 /// Every shape, type and scalar check of the direct split-K entry; returns
 /// the chunk's longest selected length. Stricter than the production route's
 /// inline checks: all tensors' dtypes and byte extents, the full cache
@@ -11599,6 +12307,22 @@ pub fn indexed_attention_attention_splitk_for_test(
 ) -> HipResult<()> {
     let max_selected = qsa_decode_splitk_validate(gpu, p, splits, scoring_layout)?;
     qsa_decode_splitk_launch(gpu, p, max_selected, splits, scoring_layout)
+}
+
+/// Direct test route to the FP8 split-K partial + combine launches with an
+/// explicit `splits` (1..=48), bypassing the route predicates: the launch's own
+/// shape checks only (fp8 K/V, head_dim 256, eight query heads per KV head,
+/// slice LDS fit, 1..=few_row_limit rows), over tensors the caller has sized
+/// as [`indexed_attention_attention_batch`] requires. Gated behind `lab` (or
+/// test) like [`indexed_attention_attention_batch_exact`].
+#[cfg(any(test, feature = "lab"))]
+#[doc(hidden)]
+pub fn indexed_attention_attention_splitk_fp8_for_test(
+    gpu: &mut Gpu,
+    p: &IndexedAttentionAttentionBatch<'_>,
+    splits: usize,
+) -> HipResult<()> {
+    qsa_decode_splitk_fp8_launch_run(gpu, p, splits, 0, p.rows)
 }
 
 /// Splits, shape and geometry of the q8 split-KV decode route (the measured
@@ -13078,7 +13802,7 @@ mod tests {
                 let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test(arch));
                 let caps = crate::arch_caps::ArchCaps::new(arch, flags);
                 qsa_decode_attention_policy_with(
-                    &caps, format, head_dim, heads, kv_heads, 2051, eager,
+                    &caps, format, head_dim, heads, kv_heads, 2051, 2051, eager,
                 )
             };
         let q8 = QsaDecodeAttentionPolicy::SplitKvQ8 {
@@ -13157,6 +13881,7 @@ mod tests {
                 24,
                 2,
                 usize::MAX / 4,
+                usize::MAX / 4,
                 true
             ),
             q8
@@ -13169,10 +13894,96 @@ mod tests {
                 24,
                 2,
                 usize::MAX / 4,
+                usize::MAX / 4,
                 true
             ),
             per_head
         );
+    }
+
+    /// The fp8 split-K route: exact gfx1201, fp8 K/V, head_dim 256, eight query
+    /// heads per KV head, slice LDS fits the shape bound. It is the same policy
+    /// recorded, captured and eager (no launch-mode term), so the eager and
+    /// recorded arithmetic never differ, and every other shape or architecture
+    /// keeps its previous route.
+    #[test]
+    fn qsa_decode_attention_policy_fp8_split_k_is_launch_mode_independent() {
+        let policy = |arch: &str,
+                      format,
+                      heads: usize,
+                      kv_heads: usize,
+                      head_dim: usize,
+                      shape: usize,
+                      eager: bool| {
+            let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test(arch));
+            let caps = crate::arch_caps::ArchCaps::new(arch, flags);
+            qsa_decode_attention_policy_with(
+                &caps, format, head_dim, heads, kv_heads, 1, shape, eager,
+            )
+        };
+        let split = QsaDecodeAttentionPolicy::SplitKFp8 {
+            splits: QSA_DECODE_SPLITK_FP8_SPLITS,
+        };
+        let per_head = QsaDecodeAttentionPolicy::PerHead;
+        for eager in [true, false] {
+            for shape in [1usize, 130, 2051, 8192] {
+                assert_eq!(
+                    policy("gfx1201", QsaKvFormat::Fp8, 16, 2, 256, shape, eager),
+                    split,
+                    "shape {shape} eager {eager}"
+                );
+            }
+            // Geometry, format and architecture.
+            assert_eq!(
+                policy("gfx1201", QsaKvFormat::Fp8, 16, 1, 256, 2051, eager),
+                per_head
+            );
+            assert_eq!(
+                policy("gfx1201", QsaKvFormat::Fp8, 12, 2, 256, 2051, eager),
+                per_head
+            );
+            assert_eq!(
+                policy("gfx1201", QsaKvFormat::Fp8, 24, 2, 256, 2051, eager),
+                per_head
+            );
+            assert_eq!(
+                policy("gfx1201", QsaKvFormat::Fp8, 16, 2, 128, 2051, eager),
+                per_head
+            );
+            assert_eq!(
+                policy("gfx1201", QsaKvFormat::F32, 16, 2, 256, 2051, eager),
+                per_head
+            );
+            assert_eq!(
+                policy("gfx1201", QsaKvFormat::Q8, 16, 2, 256, 2051, eager),
+                per_head
+            );
+            for arch in ["gfx1100", "gfx1101", "gfx1151", "gfx1200"] {
+                assert_eq!(
+                    policy(arch, QsaKvFormat::Fp8, 16, 2, 256, 2051, eager),
+                    per_head
+                );
+            }
+        }
+        // The slice must fit the LDS limit at the route's split count: 36 B per
+        // entry of ceil(shape / 32) plus 256 B static.
+        let max_fit = (QSA_ATTENTION_DYNAMIC_LDS_LIMIT_BYTES
+            - QSA_DECODE_SPLITK_FP8_STATIC_LDS_BYTES)
+            / QSA_DECODE_SPLITK_FP8_LDS_BYTES_PER_ROW
+            * QSA_DECODE_SPLITK_FP8_SPLITS;
+        assert_eq!(
+            policy("gfx1201", QsaKvFormat::Fp8, 16, 2, 256, max_fit, false),
+            split
+        );
+        assert_eq!(
+            policy("gfx1201", QsaKvFormat::Fp8, 16, 2, 256, max_fit + 1, false),
+            per_head
+        );
+        assert_eq!(
+            qsa_decode_splitk_fp8_lds_bytes(2051, QSA_DECODE_SPLITK_FP8_SPLITS),
+            Some(2340)
+        );
+        assert_eq!(qsa_decode_splitk_fp8_lds_bytes(usize::MAX, 32), None);
     }
 
     /// Trunk shard (`HIPFIRE_QWEN4_EP_TRUNK_SHARD`): a rank runs 12 q heads over the SAME 2
@@ -13239,7 +14050,7 @@ mod tests {
                     for selected in [1usize, 2051, 8192] {
                         assert_eq!(
                             qsa_decode_attention_policy_with(
-                                &caps, format, 256, 12, 2, selected, eager
+                                &caps, format, 256, 12, 2, selected, selected, eager
                             ),
                             QsaDecodeAttentionPolicy::PerHead,
                             "{arch} {format:?} eager={eager} selected={selected}"
@@ -13431,7 +14242,7 @@ mod tests {
                                 storage.as_ptr() as usize + row * capacity * 4,
                             );
                             let eager = qsa_decode_attention_policy_with(
-                                &caps, p.format, 256, 24, 2, want, true,
+                                &caps, p.format, 256, 24, 2, want, want, true,
                             );
                             assert_eq!(
                                 eager,
@@ -13447,7 +14258,7 @@ mod tests {
                             );
                             assert_eq!(
                                 qsa_decode_attention_policy_with(
-                                    &caps, p.format, 256, 24, 2, want, false,
+                                    &caps, p.format, 256, 24, 2, want, want, false,
                                 ),
                                 QsaDecodeAttentionPolicy::PerHead,
                             );
@@ -14738,7 +15549,23 @@ mod tests {
         assert!(!ok("gfx1201", true, false, 320, 2560, 4096, false, false));
         assert!(!ok("gfx1201", true, true, 320, 2560, 4096, true, false));
         assert!(!ok("gfx1201", true, true, 320, 2560, 4096, false, true));
-        assert!(!ok("gfx1201", true, true, 256, 2560, 4096, false, false));
+        // The 35B (low rank 256, hidden 2048): admitted on the same terms as 320.
+        assert!(ok("gfx1201", true, true, 256, 2048, min, false, false));
+        assert!(ok("gfx1201", true, true, 256, 2048, 16384, false, false));
+        assert!(!ok("gfx1201", true, true, 256, 2048, min - 1, false, false));
+        assert!(!ok("gfx1201", false, true, 256, 2048, 4096, false, false));
+        assert!(!ok("gfx1201", true, false, 256, 2048, 4096, false, false));
+        assert!(!ok("gfx1201", true, true, 256, 2048, 4096, true, false));
+        assert!(!ok("gfx1201", true, true, 256, 2048, 4096, false, true));
+        assert!(!ok("gfx1201", true, true, 256, 2056, 4096, false, false));
+        assert!(ok("gfx1151", true, true, 256, 2048, min, false, false));
+        assert!(!ok("gfx1151", true, false, 256, 2048, 4096, false, false));
+        assert!(!ok("gfx1100", true, true, 256, 2048, 4096, false, false));
+        assert!(!ok("gfx1201", true, true, 192, 2560, 4096, false, false));
+        assert!(!ok("gfx1201", true, true, 288, 2560, 4096, false, false));
+        assert!(hc_up_v2_rank_ok(320) && hc_up_v2_rank_ok(256));
+        assert_eq!(hc_up_v2_lds_bytes(320), 64 * (320 + 8) * 2 + 16384);
+        assert_eq!(hc_up_v2_lds_bytes(256), 64 * (256 + 8) * 2 + 16384);
         assert!(!ok("gfx1201", true, true, 384, 2560, 4096, false, false));
         assert!(!ok("gfx1201", true, true, 320, 2568, 4096, false, false));
         assert!(!ok("gfx1201", true, true, 320, 0, 4096, false, false));
@@ -14769,16 +15596,20 @@ mod tests {
     /// (gfx1201), on random and on special (NaN, inf, zero, subnormal) operand bits.
     #[test]
     fn hyper_read_up_v2_is_bytewise_t128() {
-        hyper_read_up_v2_bytewise("gfx1201");
+        for (hidden, low_rank) in [(2560, 320), (2048, 256)] {
+            hyper_read_up_v2_bytewise("gfx1201", hidden, low_rank);
+        }
     }
 
     /// gfx1151 twin: `_gfx1151_v2` is bytewise the retiled `_swap` entry's.
     #[test]
     fn hyper_read_up_v2_is_bytewise_swap_gfx1151() {
-        hyper_read_up_v2_bytewise("gfx1151");
+        for (hidden, low_rank) in [(2560, 320), (2048, 256)] {
+            hyper_read_up_v2_bytewise("gfx1151", hidden, low_rank);
+        }
     }
 
-    fn hyper_read_up_v2_bytewise(want_arch: &str) {
+    fn hyper_read_up_v2_bytewise(want_arch: &str, hidden: usize, low_rank: usize) {
         let Some(mut gpu) = try_gpu() else {
             eprintln!("skip: no GPU");
             return;
@@ -14792,7 +15623,6 @@ mod tests {
             eprintln!("skip: needs exact {want_arch}");
             return;
         }
-        let (hidden, low_rank) = (2560usize, 320usize);
         let wide = 4 * hidden;
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = move || {
@@ -14885,6 +15715,170 @@ mod tests {
                 );
                 gpu.free_tensor(low).expect("free");
                 gpu.free_tensor(normalized).expect("free");
+            }
+            gpu.free_tensor(up_weight).expect("free");
+        }
+    }
+
+    /// The F16-output HC read tail (`hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16`, the Qwen4-35B MoE
+    /// input's F16 copy) stores the F32 rows the plain `_v2_k256` entry stores and an F16 row that is
+    /// `convert_f32_to_f16` of those rows bit for bit, on random and on special (NaN, inf, zero,
+    /// subnormal, F16-overflow) operand bits at ragged row counts; `take_hc_mixed_f16` hands the
+    /// copy out once, for exactly the buffer the launch wrote, and a later plain launch retires it.
+    #[test]
+    fn hyper_read_up_x16_is_bytewise_convert_f32_to_f16() {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !(gpu.arch == "gfx1201" && gpu.qwen4_f16_wmma_gfx1201()) {
+            eprintln!("skip: needs exact gfx1201");
+            return;
+        }
+        let (hidden, low_rank) = (2048usize, 256usize);
+        let wide = 4 * hidden;
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        const BF16_SPECIAL: [u16; 8] = [
+            0x7fc0, 0xff80, 0x7f80, 0x0000, 0x8000, 0x0001, 0x807f, 0x7f7f,
+        ];
+        const F16_SPECIAL: [u16; 8] = [
+            0x7e00, 0xfc00, 0x7c00, 0x0000, 0x8000, 0x0001, 0x03ff, 0xfbff,
+        ];
+        let bf16 = |next: &mut dyn FnMut() -> u64, special: bool| -> u16 {
+            let r = next();
+            if special && r % 97 == 0 {
+                return BF16_SPECIAL[(r >> 20) as usize % BF16_SPECIAL.len()];
+            }
+            let sign = ((r >> 8) & 1) as u16;
+            let exp = 120 + ((r >> 9) % 8) as u16;
+            (sign << 15) | (exp << 7) | ((r >> 16) & 0x7f) as u16
+        };
+        let f16 = |next: &mut dyn FnMut() -> u64, special: bool| -> u16 {
+            let r = next();
+            if special && r % 53 == 0 {
+                return F16_SPECIAL[(r >> 20) as usize % F16_SPECIAL.len()];
+            }
+            let sign = ((r >> 8) & 1) as u16;
+            // The special run spans the whole F16 exponent range, so the stored rows reach the F16
+            // subnormal range and (after the BF16 rounding of a 65504-class sum) its overflow.
+            let exp = if special {
+                ((r >> 9) % 31) as u16
+            } else {
+                12 + ((r >> 9) % 6) as u16
+            };
+            (sign << 15) | (exp << 10) | ((r >> 16) & 0x3ff) as u16
+        };
+        let upload = |gpu: &Gpu, bits: &[u16], dtype: DType| -> GpuTensor {
+            let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+            let mut t = gpu.upload_raw(&bytes, &[bytes.len()]).expect("upload");
+            t.dtype = dtype;
+            t.shape = vec![bits.len()];
+            t
+        };
+        for special in [false, true] {
+            let w: Vec<u16> = (0..wide * low_rank)
+                .map(|_| bf16(&mut next, special))
+                .collect();
+            let up_weight = upload(&gpu, &w, DType::BF16);
+            for rows in [128usize, 129, 2048, 4099] {
+                assert!(
+                    hyper_read_up_wmma_x16_applies(&gpu, rows, hidden, low_rank),
+                    "the F16 output entry is admitted at rows {rows}"
+                );
+                let l: Vec<u16> = (0..rows * low_rank)
+                    .map(|_| bf16(&mut next, special))
+                    .collect();
+                let n: Vec<u16> = (0..rows * wide).map(|_| f16(&mut next, special)).collect();
+                let low = upload(&gpu, &l, DType::BF16);
+                let normalized = upload(&gpu, &n, DType::F16);
+                let elems = rows * hidden;
+                macro_rules! read {
+                    ($mixed:expr) => {
+                        HyperReadUpFused {
+                            up_weight: &up_weight,
+                            low: &low,
+                            normalized: &normalized,
+                            mixed: $mixed,
+                            rows,
+                            hidden,
+                            low_rank,
+                            normalized_bf16: true,
+                        }
+                    };
+                }
+                let f32_bits = |gpu: &Gpu, t: &GpuTensor| -> Vec<u32> {
+                    gpu.download_f32(t)
+                        .expect("download")
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                // The plain `_v2_k256` entry.
+                let plain = gpu.zeros(&[elems], DType::F32).expect("plain");
+                hyper_read_up_wmma(&mut gpu, &read!(&plain)).expect("plain launch");
+                let plain_bits = f32_bits(&gpu, &plain);
+                // The F16-output entry into a caller buffer, against the real convert launch.
+                let mixed = gpu.zeros(&[elems], DType::F32).expect("mixed");
+                let x16 = gpu.zeros(&[elems], DType::F16).expect("x16");
+                hyper_read_up_wmma_x16(&mut gpu, &read!(&mixed), &x16).expect("x16 launch");
+                assert!(
+                    f32_bits(&gpu, &mixed) == plain_bits,
+                    "x16 entry stores different F32 rows (rows {rows}, special {special})"
+                );
+                let converted = gpu.zeros(&[elems], DType::F16).expect("converted");
+                gpu.convert_f32_to_f16_into(&mixed, &converted, elems)
+                    .expect("convert");
+                let got = gpu.download_f16_bits(&x16).expect("download");
+                let want = gpu.download_f16_bits(&converted).expect("download");
+                let differ = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+                assert_eq!(
+                    differ, 0,
+                    "F16 copy differs from convert_f32_to_f16 in {differ} of {elems} words \
+                     (rows {rows}, special {special})"
+                );
+                println!(
+                    "hyper_read_up_x16 rows={rows} special={special} {elems} words byte-equal ({} NaN, {} inf rows words)",
+                    want.iter().filter(|b| (**b & 0x7c00) == 0x7c00 && (**b & 0x3ff) != 0).count(),
+                    want.iter().filter(|b| (**b & 0x7fff) == 0x7c00).count()
+                );
+                // The scratch path the MoE takes.
+                let scratch_mixed = gpu.zeros(&[elems], DType::F32).expect("scratch mixed");
+                assert!(gpu
+                    .hyper_read_up_wmma_into_f16(&read!(&scratch_mixed))
+                    .expect("scratch launch"));
+                assert!(
+                    gpu.take_hc_mixed_f16(&mixed, elems).is_none(),
+                    "the copy is only for the buffer the launch wrote"
+                );
+                let view = gpu
+                    .take_hc_mixed_f16(&scratch_mixed, elems)
+                    .expect("the copy of the launched buffer");
+                assert_eq!(view.dtype, DType::F16);
+                assert_eq!(gpu.download_f16_bits(&view).expect("download"), want);
+                assert!(
+                    gpu.take_hc_mixed_f16(&scratch_mixed, elems).is_none(),
+                    "the copy is handed out once"
+                );
+                // A plain launch (or the dispatcher's clear) retires the copy.
+                assert!(gpu
+                    .hyper_read_up_wmma_into_f16(&read!(&scratch_mixed))
+                    .expect("scratch launch"));
+                hyper_read_up_wmma(&mut gpu, &read!(&plain)).expect("plain launch");
+                assert!(gpu.take_hc_mixed_f16(&scratch_mixed, elems).is_none());
+                assert!(gpu
+                    .hyper_read_up_wmma_into_f16(&read!(&scratch_mixed))
+                    .expect("scratch launch"));
+                gpu.clear_hc_mixed_f16();
+                assert!(gpu.take_hc_mixed_f16(&scratch_mixed, elems).is_none());
+                for t in [plain, mixed, x16, converted, scratch_mixed, low, normalized] {
+                    gpu.free_tensor(t).expect("free");
+                }
             }
             gpu.free_tensor(up_weight).expect("free");
         }
@@ -21416,12 +22410,17 @@ mod tests {
         }
     }
 
-    /// gfx1201 mixer-tail row fold: `hc_row_write_norm_gate_gfx1201` leaves the HC
-    /// streams, the next read's F16 row and its paired write's gates bytewise as
-    /// `hyper_write` (the x8 gfx1201 kernel, F32 `mixed` of the out projection) followed
-    /// by `hyper_norm_gate_outputs` do; rows below 16 and other widths fail closed.
+    /// Qwen4-35B-A3B MoE-tail row fold: `hc_row_fold_moe_k8_gfx1201` leaves the HC streams, the next
+    /// read's F16 normalized row and its paired write's gate logits bytewise as the 35B chain does:
+    /// the grouped BF16-input combine twin (`moe_down_combine_grouped_bf16in_v2_pm`, and the v1 twin
+    /// where its bundle is the only one) into a zeroed target -> `bf16_scaled_add_batched` (the
+    /// shared down F32 rows) -> `hyper_write` -> `hyper_norm_gate_outputs`. The same four data
+    /// variants as the Flash-Next oracle (clean; row-adversarial NaN / inf / zero / subnormal rows;
+    /// those with specials in the next read's norm and gate weights; isolated specials), unrouted
+    /// slots (negative and `>= grouped_rows`) and a row count of 16, 17, 2048 and 2049.
     #[test]
-    fn hc_row_write_norm_gate_gfx1201_is_bytewise_the_default_chain() {
+    #[ignore = "requires a gfx1201 GPU and working HIP toolchain"]
+    fn hc_row_fold_moe_k8_gfx1201_is_bytewise_the_a3b_chain() {
         let Some(mut gpu) = try_gpu() else {
             eprintln!("skip: no GPU");
             return;
@@ -21430,7 +22429,213 @@ mod tests {
             eprintln!("skip: needs gfx1201");
             return;
         }
-        let m = 2560usize;
+        let m = 2048usize;
+        let k_top = 8usize;
+        let wide = 4 * m;
+        let ints = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let v2 = gpu.moe_combine_v2_available();
+        for variant in 0..4usize {
+            let adversarial_data = variant >= 1;
+            let adversarial_weights = variant == 2;
+            for rows in [16usize, 17, 2048, 2049] {
+                let mut rng =
+                    FoldRng(0x517c_c1b7_2722_0a95 ^ ((variant as u64) << 32) ^ rows as u64);
+                let grouped_rows = (rows * k_top + 16).min(6000);
+                let (norm_weight, gate_weight) =
+                    fold_norm_gate_weights(&mut gpu, &mut rng, wide, adversarial_weights);
+                let grouped_bits = fold_bf16_data(&mut rng, grouped_rows, m, variant, 2.0);
+                let grouped = fold_bf16_tensor(&mut gpu, &grouped_bits);
+                let inverse: Vec<i32> = (0..rows * k_top)
+                    .map(|i| match i % 17 {
+                        5 => -1,
+                        11 => (grouped_rows + 3 + i % 7) as i32,
+                        _ => ((i * 7919 + variant) % grouped_rows) as i32,
+                    })
+                    .collect();
+                let inverse = gpu
+                    .upload_raw(&ints(&inverse), &[rows * k_top])
+                    .expect("inverse");
+                let mut weights = fold_f32_rows(&mut rng, rows, k_top, false, 1.0);
+                for w in weights.iter_mut() {
+                    *w = w.abs() / 3.0;
+                }
+                if adversarial_data {
+                    let dirty = if variant == 3 {
+                        (rows / 64).max(1)
+                    } else {
+                        (rows / 4).max(1)
+                    };
+                    for _ in 0..dirty {
+                        let i = rng.below(rows * k_top);
+                        weights[i] = fold_special_f32(&mut rng);
+                    }
+                }
+                let route_weights = gpu.upload_f32(&weights, &[rows * k_top]).expect("weights");
+                let shared_values = fold_f32_data(&mut rng, rows, m, variant, 2.0);
+                let shared = gpu.upload_f32(&shared_values, &[rows * m]).expect("shared");
+                let selector_values = fold_f32_data(&mut rng, rows, 1, variant, 1.0);
+                let selector = gpu.upload_f32(&selector_values, &[rows]).expect("selector");
+                let gate_values = fold_f32_data(&mut rng, rows, 4, variant, 3.0);
+                let gates = gpu.upload_f32(&gate_values, &[rows * 4]).expect("gates");
+                let stream_bits = fold_bf16_data(&mut rng, rows, wide, variant, 3.0);
+
+                // Reference: the 35B chain on the combine twin the route selects (v2, else v1).
+                let routed = gpu.zeros(&[rows * m], DType::F32).expect("routed");
+                if v2 {
+                    gpu.moe_down_combine_grouped_bf16in_v2_pm(
+                        &grouped,
+                        &inverse,
+                        &route_weights,
+                        &routed,
+                        m,
+                        k_top,
+                        rows,
+                        grouped_rows,
+                    )
+                    .expect("combine v2");
+                } else {
+                    gpu.moe_down_combine_grouped_bf16in_pm(
+                        &grouped,
+                        &inverse,
+                        &route_weights,
+                        &routed,
+                        m,
+                        k_top,
+                        rows,
+                        grouped_rows,
+                    )
+                    .expect("combine v1");
+                }
+                bf16_scaled_add_batched(
+                    &mut gpu,
+                    &Bf16ScaledAddBatched {
+                        residual: &routed,
+                        value: &shared,
+                        scalar: &selector,
+                        rows,
+                        elements: m,
+                    },
+                )
+                .expect("scaled add");
+                let ref_streams = fold_streams_tensor(&mut gpu, &stream_bits);
+                let (ref_gates, ref_row) = fold_reference_write_norm(
+                    &mut gpu,
+                    &ref_streams,
+                    &routed,
+                    &gates,
+                    &norm_weight,
+                    &gate_weight,
+                    rows,
+                    m,
+                );
+
+                // Fold: one row kernel (the combine output never exists).
+                let new_streams = fold_streams_tensor(&mut gpu, &stream_bits);
+                let new_gates = gpu.zeros(&[rows * 4], DType::F32).expect("new gates");
+                let new_row = gpu.zeros(&[rows * wide], DType::F16).expect("new row");
+                gpu.hc_row_fold_moe_k8_gfx1201(&crate::hc_row_fold::HcRowFoldMoeK8Gfx1201 {
+                    grouped_down: &grouped,
+                    inverse_perm: &inverse,
+                    topk_weights: &route_weights,
+                    shared_f32: &shared,
+                    selector: &selector,
+                    streams: &new_streams,
+                    gates: &gates,
+                    norm_weight: &norm_weight,
+                    gate_weight: &gate_weight,
+                    next_gates: &new_gates,
+                    normalized_f16: &new_row,
+                    rows,
+                    hidden: m,
+                    grouped_rows,
+                })
+                .expect("moe k8 row fold");
+
+                let words = |gpu: &Gpu, t: &GpuTensor| gpu.download_raw_bytes(t).expect("download");
+                let mut report = String::new();
+                let mut bad = 0usize;
+                for (name, want, got, width) in [
+                    (
+                        "streams",
+                        words(&gpu, &ref_streams),
+                        words(&gpu, &new_streams),
+                        2usize,
+                    ),
+                    (
+                        "gate_logits",
+                        words(&gpu, &ref_gates),
+                        words(&gpu, &new_gates),
+                        4,
+                    ),
+                    ("f16_row", words(&gpu, &ref_row), words(&gpu, &new_row), 2),
+                ] {
+                    assert_ne!(want.len(), 0);
+                    let diff = fold_byte_diff(&want, &got);
+                    bad += diff;
+                    report.push_str(&format!(
+                        " {name}:bytes={} diff={diff} nan_words={}",
+                        want.len(),
+                        if name == "f16_row" {
+                            0
+                        } else {
+                            fold_nan_words(&want, width)
+                        }
+                    ));
+                }
+                fold_receipt(&format!(
+                    "hc_row_fold_moe_k8_gfx1201 variant={variant} rows={rows} combine={}{report} {}",
+                    if v2 { "v2" } else { "v1" },
+                    if bad == 0 { "BYTE-EQUAL" } else { "MISMATCH" }
+                ));
+                assert_eq!(
+                    bad, 0,
+                    "35B moe fold differs: variant={variant} rows={rows}"
+                );
+                for t in [
+                    norm_weight,
+                    gate_weight,
+                    grouped,
+                    inverse,
+                    route_weights,
+                    shared,
+                    selector,
+                    gates,
+                    routed,
+                    ref_streams,
+                    ref_gates,
+                    ref_row,
+                    new_streams,
+                    new_gates,
+                    new_row,
+                ] {
+                    gpu.free_tensor(t).expect("free");
+                }
+            }
+        }
+    }
+
+    /// gfx1201 mixer-tail row fold: `hc_row_write_norm_gate_gfx1201` leaves the HC
+    /// streams, the next read's F16 row and its paired write's gates bytewise as
+    /// `hyper_write` (the x8 gfx1201 kernel, F32 `mixed` of the out projection) followed
+    /// by `hyper_norm_gate_outputs` do; rows below 16 and other widths fail closed.  Run at
+    /// hidden 2560 (Flash-Next) and 2048 (Qwen4-35B-A3B, entry
+    /// `hc_row_write_norm_gate_h2048_gfx1201`).
+    #[test]
+    fn hc_row_write_norm_gate_gfx1201_is_bytewise_the_default_chain() {
+        for m in [2560usize, 2048] {
+            hc_row_write_norm_gate_gfx1201_bytes_at(m);
+        }
+    }
+
+    fn hc_row_write_norm_gate_gfx1201_bytes_at(m: usize) {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !gpu.arch_caps.is_gfx1201() {
+            eprintln!("skip: needs gfx1201");
+            return;
+        }
         let wide = 4 * m;
         for variant in 0..4usize {
             let adversarial_weights = variant == 2;
@@ -21546,8 +22751,8 @@ mod tests {
             }
         }
         // Another width never takes the kernel.
-        let wide_bad = 4 * 2048;
-        let mixed = gpu.zeros(&[32 * 2048], DType::F32).expect("mixed");
+        let wide_bad = 4 * 1536;
+        let mixed = gpu.zeros(&[32 * 1536], DType::F32).expect("mixed");
         let gates = gpu.zeros(&[32 * 4], DType::F32).expect("gates");
         let streams = gpu.zeros(&[32 * wide_bad], DType::F32).expect("streams");
         let gate_logits = gpu.zeros(&[32 * 4], DType::F32).expect("gate logits");
@@ -21566,7 +22771,7 @@ mod tests {
                 next_gates: &gate_logits,
                 normalized_f16: &row,
                 rows: 32,
-                hidden: 2048,
+                hidden: 1536,
             })
             .is_err());
     }
@@ -22730,6 +23935,542 @@ mod tests {
             gpu.free_tensor(keys).expect("free");
             gpu.free_tensor(values).expect("free");
         }
+    }
+
+    /// The pair-block step is the 35B (16 key / 32 value heads of 128) fused plain-Q8 step on
+    /// exact gfx1201 and nothing else: Flash-Next (48 value heads), the unfused step, the Q8Ef
+    /// and F32 states and every other arch keep the per-head kernels.
+    #[test]
+    fn gdn_step_pair_applies_only_to_the_35b_fused_q8_step_on_gfx1201() {
+        let applies = |arch: &str, format, gated, kh, vh, kd, vd| {
+            gdn_step_pair_applies(arch == "gfx1201", format, gated, kh, vh, kd, vd)
+        };
+        let q8 = GdnStateFormat::Q8;
+        assert!(applies("gfx1201", q8, true, 16, 32, 128, 128));
+        assert!(!applies("gfx1201", q8, false, 16, 32, 128, 128));
+        assert!(!applies(
+            "gfx1201",
+            GdnStateFormat::Q8Ef,
+            true,
+            16,
+            32,
+            128,
+            128
+        ));
+        assert!(!applies(
+            "gfx1201",
+            GdnStateFormat::F32,
+            true,
+            16,
+            32,
+            128,
+            128
+        ));
+        for arch in ["gfx1100", "gfx1151", "gfx942", "gfx906"] {
+            assert!(!applies(arch, q8, true, 16, 32, 128, 128), "{arch}");
+        }
+        // Flash-Next (16 key / 48 value heads) and other head counts or widths.
+        for (kh, vh, kd, vd) in [
+            (16, 48, 128, 128),
+            (16, 31, 128, 128),
+            (8, 32, 128, 128),
+            (16, 32, 64, 128),
+            (16, 32, 128, 64),
+        ] {
+            assert!(
+                !applies("gfx1201", q8, true, kh, vh, kd, vd),
+                "{kh}/{vh}/{kd}/{vd}"
+            );
+        }
+        // The kernel is a block of two row heads and the epilogue wave.
+        assert_eq!(GDN_STEP_PAIR_BLOCK, 2 * 128 + 32);
+    }
+
+    /// The pair-block decode step of the Qwen4-35B-A3B geometry (`gated_delta_step_gated` on
+    /// exact gfx1201 launches `gated_delta_step_gate_norm128_q8_pair`) leaves the Q8 state slot
+    /// (codes and scales), the gated output and the head-pair rotation bytewise as the per-head
+    /// fused kernel `gated_delta_step_gate_norm128_q8` does (launched here with its own
+    /// kernargs), with and without the rotation, at several requantization frames. Data
+    /// variants: clean; wide dynamic range (heads scaled by up to 1e3, rows of zero scale and
+    /// all-zero rows); NaN / inf / subnormal elements in every input and in the norm weight and
+    /// the state scales; and all-zero heads (zero peak).
+    #[test]
+    #[ignore = "requires a gfx1201 GPU and working HIP toolchain"]
+    fn gdn_step_pair_is_bytewise_the_per_head_gate_norm_kernel() {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !gpu.arch_caps.is_gfx1201() {
+            eprintln!("skip: needs gfx1201");
+            return;
+        }
+        let (key_heads, value_heads, dim) = (16usize, 32usize, 128usize);
+        let (qk, value) = (key_heads * dim, value_heads * dim);
+        let slot_bytes = GdnStateFormat::Q8.state_bytes(value_heads, dim, dim);
+        assert!(gdn_step_pair_applies(
+            gpu.arch_caps.is_gfx1201(),
+            GdnStateFormat::Q8,
+            true,
+            key_heads,
+            value_heads,
+            dim,
+            dim
+        ));
+        for geometry in [(16usize, 48usize), (16, 31), (8, 32)] {
+            assert!(
+                !gdn_step_pair_applies(
+                    gpu.arch_caps.is_gfx1201(),
+                    GdnStateFormat::Q8,
+                    true,
+                    geometry.0,
+                    geometry.1,
+                    dim,
+                    dim
+                ),
+                "{geometry:?} must keep the per-head kernel"
+            );
+        }
+        gpu.ensure_mq_signs().expect("signs");
+        ensure_gdn_pair_counters(&mut gpu).expect("counters");
+        gpu.ensure_kernel_public(
+            "tensor_ops",
+            TENSOR_OPS_SRC,
+            "gated_delta_step_gate_norm128_q8",
+        )
+        .expect("per-head kernel");
+        let query_scale = (dim as f32).sqrt().recip();
+        let mut cases = 0usize;
+        for variant in 0..4usize {
+            for seed in 0..3u64 {
+                let mut rng = FoldRng(0x9e37_79b9_7f4a_7c15 ^ ((variant as u64) << 40) ^ seed);
+                let head_scale = |rng: &mut FoldRng, heads: usize| -> Vec<f32> {
+                    (0..heads)
+                        .map(|_| match variant {
+                            1 => 10f32.powf(3.0 * rng.unit()),
+                            _ => 1.0,
+                        })
+                        .collect()
+                };
+                let wide = |rng: &mut FoldRng, heads: usize, amp: f32| -> Vec<f32> {
+                    let scales = head_scale(rng, heads);
+                    (0..heads * dim)
+                        .map(|i| {
+                            if variant == 3 {
+                                0.0
+                            } else {
+                                amp * rng.unit() * scales[i / dim]
+                            }
+                        })
+                        .collect()
+                };
+                let mut q_data = wide(&mut rng, key_heads, 3.0);
+                let mut k_data = wide(&mut rng, key_heads, 3.0);
+                let mut v_data = wide(&mut rng, value_heads, 2.0);
+                let mut z_data = wide(&mut rng, value_heads, 6.0);
+                let mut gate_data: Vec<f32> = (0..value_heads)
+                    .map(|_| -0.3 * (rng.unit() * 0.5 + 0.5) - 0.001)
+                    .collect();
+                let mut beta_data: Vec<f32> =
+                    (0..value_heads).map(|_| rng.unit() * 0.5 + 0.5).collect();
+                let mut norm_bits: Vec<u16> = (0..dim)
+                    .map(|_| ((0.5 + (rng.unit() * 0.5 + 0.5)).to_bits() >> 16) as u16)
+                    .collect();
+                let mut codes: Vec<u8> = (0..value_heads * dim * dim)
+                    .map(|_| rng.next() as u8)
+                    .collect();
+                let mut scales: Vec<f32> = (0..value_heads * dim)
+                    .map(|_| {
+                        let s = 0.002 + 0.05 * (rng.unit() * 0.5 + 0.5);
+                        if rng.below(100) == 0 {
+                            s * 100.0
+                        } else {
+                            s
+                        }
+                    })
+                    .collect();
+                if variant == 1 {
+                    for row in 0..value_heads * dim {
+                        match rng.below(40) {
+                            0 => scales[row] = 0.0,
+                            1 => codes[row * dim..(row + 1) * dim].fill(0),
+                            2 => codes[row * dim..(row + 1) * dim].fill(0x80),
+                            3 => codes[row * dim..(row + 1) * dim].fill(0x7f),
+                            _ => {}
+                        }
+                    }
+                }
+                if variant == 2 {
+                    for _ in 0..6 {
+                        q_data[rng.below(qk)] = fold_special_f32(&mut rng);
+                        k_data[rng.below(qk)] = fold_special_f32(&mut rng);
+                        v_data[rng.below(value)] = fold_special_f32(&mut rng);
+                        z_data[rng.below(value)] = fold_special_f32(&mut rng);
+                        gate_data[rng.below(value_heads)] = fold_special_f32(&mut rng);
+                        beta_data[rng.below(value_heads)] = fold_special_f32(&mut rng);
+                        scales[rng.below(value_heads * dim)] = fold_special_f32(&mut rng);
+                    }
+                    for _ in 0..3 {
+                        norm_bits[rng.below(dim)] = FOLD_BF16_SPECIALS[rng.below(22)];
+                    }
+                }
+                if variant == 3 {
+                    // Zero peaks: all-zero rows, with and without a zero scale.
+                    codes.fill(0);
+                    for s in scales.iter_mut().step_by(3) {
+                        *s = 0.0;
+                    }
+                }
+                let mut state_bytes = codes;
+                state_bytes.extend(scales.iter().flat_map(|s| s.to_le_bytes()));
+                assert_eq!(state_bytes.len(), slot_bytes);
+
+                let q = gpu.upload_f32(&q_data, &[qk]).expect("q");
+                let k = gpu.upload_f32(&k_data, &[qk]).expect("k");
+                let v = gpu.upload_f32(&v_data, &[value]).expect("v");
+                let z = gpu.upload_f32(&z_data, &[value]).expect("z");
+                let gate = gpu.upload_f32(&gate_data, &[value_heads]).expect("gate");
+                let beta = gpu.upload_f32(&beta_data, &[value_heads]).expect("beta");
+                let norm = fold_bf16_tensor(&mut gpu, &norm_bits);
+                let recurrent = gpu.zeros(&[value], DType::F32).expect("recurrent");
+                for rotate in [true, false] {
+                    for frame in [0usize, 1, 4093, 0x7fff_fff0] {
+                        let state_ref = gpu
+                            .upload_raw(&state_bytes, &[slot_bytes])
+                            .expect("state ref");
+                        let state_new = gpu
+                            .upload_raw(&state_bytes, &[slot_bytes])
+                            .expect("state new");
+                        let out_ref = gpu.zeros(&[value], DType::F32).expect("out ref");
+                        let out_new = gpu.zeros(&[value], DType::F32).expect("out new");
+                        let rot_ref = gpu.zeros(&[value], DType::F32).expect("rot ref");
+                        let rot_new = gpu.zeros(&[value], DType::F32).expect("rot new");
+
+                        // Reference: the per-head kernel, its own kernargs.
+                        let null = std::ptr::null_mut();
+                        let rotation = if rotate {
+                            [
+                                rot_ref.buf.as_ptr(),
+                                gpu.scratch.mq_signs1.as_ref().unwrap().buf.as_ptr(),
+                                gpu.scratch.mq_signs2.as_ref().unwrap().buf.as_ptr(),
+                                gpu.scratch.gdn_pair_counters.as_ref().unwrap().as_ptr(),
+                            ]
+                        } else {
+                            [null, null, null, null]
+                        };
+                        let (mut args, _) = gdn_step_kernargs(&GdnStepKernargs {
+                            q: q.buf.as_ptr(),
+                            k: k.buf.as_ptr(),
+                            v: v.buf.as_ptr(),
+                            gate: gate.buf.as_ptr(),
+                            beta: beta.buf.as_ptr(),
+                            state: GdnStateKernarg::new(
+                                GdnStateFormat::Q8,
+                                state_ref.buf.as_ptr(),
+                                None,
+                            )
+                            .expect("state kernarg"),
+                            output: GdnStepOutput::Gated {
+                                z: z.buf.as_ptr(),
+                                norm: norm.buf.as_ptr(),
+                                output: out_ref.buf.as_ptr(),
+                                rotate: Some(rotation),
+                            },
+                            key_heads: key_heads as i32,
+                            value_heads: value_heads as i32,
+                            key_dim: dim as i32,
+                            value_dim: dim as i32,
+                            query_scale,
+                            frame: frame as u32,
+                        });
+                        args.pad_to(16);
+                        gpu.launch_blob_recorded(
+                            "gated_delta_step_gate_norm128_q8",
+                            [value_heads as u32, 1, 1],
+                            [128, 1, 1],
+                            0,
+                            args.as_mut_slice(),
+                            crate::dispatch::ReplayLaunchBindings::NONE,
+                        )
+                        .expect("per-head launch");
+
+                        // Candidate: the public launcher (the pair kernel on this geometry).
+                        let rotated = gated_delta_step_gated(
+                            &mut gpu,
+                            &GatedDeltaStep {
+                                q: &q,
+                                k: &k,
+                                v: &v,
+                                gate: &gate,
+                                beta: &beta,
+                                state: &state_new,
+                                format: GdnStateFormat::Q8,
+                                residual: None,
+                                output: &recurrent,
+                                key_heads,
+                                value_heads,
+                                key_dim: dim,
+                                value_dim: dim,
+                                position: frame,
+                            },
+                            &GatedDeltaGate {
+                                recurrent_output: &recurrent,
+                                z: &z,
+                                norm: &norm,
+                                output: &out_new,
+                                value_heads,
+                                value_dim: dim,
+                            },
+                            rotate.then_some(&rot_new),
+                        )
+                        .expect("pair launch");
+                        assert_eq!(rotated, rotate);
+                        assert!(
+                            gpu.functions.contains_key(GDN_STEP_PAIR_KERNEL),
+                            "the launcher did not take the pair kernel"
+                        );
+                        gpu.hip.device_synchronize().expect("sync");
+
+                        let bits = |gpu: &Gpu, t: &GpuTensor| -> Vec<u32> {
+                            gpu.download_f32(t)
+                                .expect("download")
+                                .into_iter()
+                                .map(f32::to_bits)
+                                .collect()
+                        };
+                        let tag =
+                            format!("variant={variant} seed={seed} rotate={rotate} frame={frame}");
+                        assert_eq!(
+                            gpu.download_raw_bytes(&state_ref).expect("state ref"),
+                            gpu.download_raw_bytes(&state_new).expect("state new"),
+                            "state {tag}"
+                        );
+                        assert_eq!(bits(&gpu, &out_ref), bits(&gpu, &out_new), "output {tag}");
+                        if rotate {
+                            assert_eq!(
+                                bits(&gpu, &rot_ref),
+                                bits(&gpu, &rot_new),
+                                "rotation {tag}"
+                            );
+                        }
+                        cases += 1;
+                        for t in [state_ref, state_new, out_ref, out_new, rot_ref, rot_new] {
+                            gpu.free_tensor(t).expect("free");
+                        }
+                    }
+                }
+                for t in [q, k, v, z, gate, beta, norm, recurrent] {
+                    gpu.free_tensor(t).expect("free");
+                }
+            }
+        }
+        eprintln!("gdn_step_pair: {cases} cases bytewise identical to the per-head kernel");
+    }
+
+    /// The pair-block step records into a retained PM4 body (a dispatch with a private segment
+    /// is refused, so the code object must stay scratch-free) and the body replays bytewise as
+    /// the eager launch: two layers' steps (distinct states) are captured at one position,
+    /// lowered by `prepare_pm4_prefix`, and replayed at a different position over restored
+    /// states and poisoned outputs; the Q8 state, gated output and rotation must equal the eager
+    /// launches at the replay position (the frame is a position-bound kernarg).
+    #[test]
+    #[ignore = "requires a gfx1201 GPU and working HIP toolchain"]
+    fn gdn_step_pair_retained_pm4_replay_is_bytewise_the_eager_launch() {
+        use crate::replay::{ReplayBackendRequest, ReplayController, ReplayQuiescence};
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !gpu.arch_caps.is_gfx1201() {
+            eprintln!("skip: needs gfx1201");
+            return;
+        }
+        let (key_heads, value_heads, dim) = (16usize, 32usize, 128usize);
+        let (qk, value) = (key_heads * dim, value_heads * dim);
+        let slot_bytes = GdnStateFormat::Q8.state_bytes(value_heads, dim, dim);
+        gpu.ensure_mq_signs().expect("signs");
+        struct Layer {
+            q: GpuTensor,
+            k: GpuTensor,
+            v: GpuTensor,
+            z: GpuTensor,
+            gate: GpuTensor,
+            beta: GpuTensor,
+            state: GpuTensor,
+            recurrent: GpuTensor,
+            out: GpuTensor,
+            rot: GpuTensor,
+            state_bytes: Vec<u8>,
+        }
+        let mut rng = FoldRng(0x5851_f42d_4c95_7f2d);
+        let norm_bits: Vec<u16> = (0..dim)
+            .map(|_| ((0.5 + (rng.unit() * 0.5 + 0.5)).to_bits() >> 16) as u16)
+            .collect();
+        let norm = fold_bf16_tensor(&mut gpu, &norm_bits);
+        let mut layers: Vec<Layer> = Vec::new();
+        for _ in 0..2 {
+            let mut data =
+                |n: usize, amp: f32| -> Vec<f32> { (0..n).map(|_| amp * rng.unit()).collect() };
+            let q = data(qk, 3.0);
+            let k = data(qk, 3.0);
+            let v = data(value, 2.0);
+            let z = data(value, 6.0);
+            let gate: Vec<f32> = (0..value_heads)
+                .map(|_| -0.3 * (rng.unit() * 0.5 + 0.5) - 0.001)
+                .collect();
+            let beta: Vec<f32> = (0..value_heads).map(|_| rng.unit() * 0.5 + 0.5).collect();
+            let mut state_bytes: Vec<u8> = (0..value_heads * dim * dim)
+                .map(|_| rng.next() as u8)
+                .collect();
+            for _ in 0..value_heads * dim {
+                let s = 0.002 + 0.05 * (rng.unit() * 0.5 + 0.5);
+                state_bytes.extend(s.to_le_bytes());
+            }
+            assert_eq!(state_bytes.len(), slot_bytes);
+            layers.push(Layer {
+                q: gpu.upload_f32(&q, &[qk]).expect("q"),
+                k: gpu.upload_f32(&k, &[qk]).expect("k"),
+                v: gpu.upload_f32(&v, &[value]).expect("v"),
+                z: gpu.upload_f32(&z, &[value]).expect("z"),
+                gate: gpu.upload_f32(&gate, &[value_heads]).expect("gate"),
+                beta: gpu.upload_f32(&beta, &[value_heads]).expect("beta"),
+                state: gpu.upload_raw(&state_bytes, &[slot_bytes]).expect("state"),
+                recurrent: gpu.zeros(&[value], DType::F32).expect("recurrent"),
+                out: gpu.zeros(&[value], DType::F32).expect("out"),
+                rot: gpu.zeros(&[value], DType::F32).expect("rot"),
+                state_bytes,
+            });
+        }
+        let step = |gpu: &mut Gpu, position: usize| {
+            for l in &layers {
+                gated_delta_step_gated(
+                    gpu,
+                    &GatedDeltaStep {
+                        q: &l.q,
+                        k: &l.k,
+                        v: &l.v,
+                        gate: &l.gate,
+                        beta: &l.beta,
+                        state: &l.state,
+                        format: GdnStateFormat::Q8,
+                        residual: None,
+                        output: &l.recurrent,
+                        key_heads,
+                        value_heads,
+                        key_dim: dim,
+                        value_dim: dim,
+                        position,
+                    },
+                    &GatedDeltaGate {
+                        recurrent_output: &l.recurrent,
+                        z: &l.z,
+                        norm: &norm,
+                        output: &l.out,
+                        value_heads,
+                        value_dim: dim,
+                    },
+                    Some(&l.rot),
+                )
+                .expect("pair step");
+            }
+        };
+        let restore = |gpu: &Gpu| {
+            for l in &layers {
+                gpu.hip
+                    .memcpy_htod(&l.state.buf, &l.state_bytes)
+                    .expect("restore state");
+            }
+        };
+        let poison = |gpu: &Gpu| {
+            let junk = vec![0xa5u8; value * 4];
+            for l in &layers {
+                for t in [&l.out, &l.rot] {
+                    gpu.hip.memcpy_htod(&t.buf, &junk).expect("poison");
+                }
+            }
+        };
+        let fetch = |gpu: &Gpu| -> Vec<Vec<u8>> {
+            let mut all = Vec::new();
+            for l in &layers {
+                all.push(gpu.download_raw_bytes(&l.state).expect("state"));
+                for t in [&l.out, &l.rot] {
+                    all.push(
+                        gpu.download_f32(t)
+                            .expect("download")
+                            .iter()
+                            .flat_map(|f| f.to_bits().to_le_bytes())
+                            .collect(),
+                    );
+                }
+            }
+            all
+        };
+        let (record_position, replay_position) = (5usize, 9usize);
+
+        // Eager truth at the replay position (also loads the kernels before the capture opens).
+        gpu.replay = ReplayController::new(ReplayBackendRequest::Hip);
+        step(&mut gpu, replay_position);
+        gpu.hip.device_synchronize().expect("sync");
+        let truth = fetch(&gpu);
+
+        restore(&gpu);
+        gpu.replay = ReplayController::new_manual_pm4();
+        gpu.replay.set_forward_eligible(true);
+        gpu.replay.begin_capture().expect("begin capture");
+        step(&mut gpu, record_position);
+        gpu.replay.finish_capture().expect("finish capture");
+        gpu.hip.device_synchronize().expect("sync");
+        let recorded: Vec<String> = gpu
+            .replay
+            .recorded_launches()
+            .iter()
+            .map(|l| l.kernel.clone())
+            .collect();
+        assert_eq!(recorded, [GDN_STEP_PAIR_KERNEL, GDN_STEP_PAIR_KERNEL]);
+        let n = recorded.len();
+        let device = gpu.device_id as usize;
+        let (dispatches, _, _) = gpu
+            .replay
+            .prepare_pm4_prefix(device, n)
+            .expect("prepare_pm4_prefix (a private segment is refused here)");
+        assert_eq!(dispatches, n);
+        assert!(gpu.replay.prepared_pm4_plan_ready());
+        // The capture ran the launches: restore the states, poison the outputs, replay only the body.
+        restore(&gpu);
+        poison(&gpu);
+        // SAFETY: every captured operand stays allocated and unmoved until after synchronisation.
+        match unsafe { gpu.replay.replay_pm4_checked(replay_position) } {
+            Ok(_) => {}
+            Err(failure) => panic!(
+                "PM4 replay: {}; quiescence proven {}",
+                failure.error,
+                failure.quiescence == ReplayQuiescence::Proven
+            ),
+        }
+        gpu.hip.device_synchronize().expect("sync");
+        let replayed = fetch(&gpu);
+        for (i, (a, b)) in truth.iter().zip(&replayed).enumerate() {
+            assert_eq!(a, b, "retained replay buffer {i} (layer {})", i / 3);
+        }
+        gpu.replay = ReplayController::new(ReplayBackendRequest::Hip);
+        eprintln!("gdn_step_pair: {n} launches recorded, retained PM4 body replayed bytewise");
+        for l in layers {
+            for t in [
+                l.q,
+                l.k,
+                l.v,
+                l.z,
+                l.gate,
+                l.beta,
+                l.state,
+                l.recurrent,
+                l.out,
+                l.rot,
+            ] {
+                gpu.free_tensor(t).expect("free");
+            }
+        }
+        gpu.free_tensor(norm).expect("free");
     }
 }
 

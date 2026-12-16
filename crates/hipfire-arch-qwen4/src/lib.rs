@@ -33,6 +33,7 @@ pub(crate) mod decode_share_loan;
 pub mod decode_share_shadows;
 /// Target side of the shared DFlash2 drafter (layer capture, embed, head).
 pub(crate) mod dflash_target;
+pub use dflash_target::RankHeadProbe;
 pub mod ep;
 pub mod ep_mesh_lanes;
 pub mod ep_mesh_serve;
@@ -73,6 +74,8 @@ pub(crate) mod expert_unit_tail_rank;
 pub mod gpu_forward;
 pub mod gpu_forward_lanes;
 pub mod hc8_sidecar;
+/// Routed-expert Hessian capture of the chunk forward (GPTQ requantization input).
+pub mod hessian_capture;
 /// Measured host-to-device link class (narrow-link G2 and chunk defaults).
 pub mod host_link;
 pub mod image;
@@ -151,9 +154,10 @@ pub use artifact::{
     Qwen4HfqmArtifact, Qwen4InventoryReceipt, Qwen4PleRows, SidecarRows,
 };
 pub use config::{
-    ple_head_vocab_sizes, LayerType, Qwen4Config, Qwen4EquationSource, Qwen4FfnConfig,
+    ple_head_vocab_sizes, LayerType, Qwen4Config, Qwen4EquationSource, Qwen4Family, Qwen4FfnConfig,
     Qwen4MtpConfig, Qwen4PleConfig, Qwen4Profile, Qwen4SyntheticProfile, RecurrentStateDType,
-    SourceDType, ARCHITECTURE_NAME, ARCH_ID, MODEL_TYPE, QWEN4_DEFAULT_CONTEXT, QWEN4_MAX_CONTEXT,
+    SourceDType, ARCHITECTURE_NAME, ARCH_ID, MODEL_TYPE, MOE_ARCHITECTURE_NAME, MOE_MODEL_TYPE,
+    MOE_TEXT_MODEL_TYPE, QWEN4_35B_A3B_PROFILE_ID, QWEN4_DEFAULT_CONTEXT, QWEN4_MAX_CONTEXT,
     TEXT_MODEL_TYPE,
 };
 pub use gpu_forward::{

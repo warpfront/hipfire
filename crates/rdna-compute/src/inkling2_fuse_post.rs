@@ -52,7 +52,14 @@ pub const FZ_N_REL: usize = 16;
 /// arguments `dpos, dring`).
 macro_rules! fz_attn_post_kernel {
     () => {
-        r#"
+        fz_attn_post_kernel!(
+            r#"FzPlanes8 k16, FzPlanes8 v16,"#,
+            r#"        _Float16* d = is_v ? v16.p[h] : k16.p[h];"#
+        )
+    };
+    ($params:literal, $plane:literal) => {
+        concat!(
+            r#"
 // Attention producers' epilogue of one visit, block (part, row b), 128 threads
 // (head_dim 128, n_rel 16). Parts [0, nkv): K head (conv, L2 clip at qk_clip);
 // [nkv, 2nkv): V head (conv, gamma-less RMSNorm); then nh Q heads (scaled L2
@@ -73,7 +80,9 @@ void FZ_KNAME(
     float conv_scale, float* state, int state_stride, int k_off, int v_off,
     int state_update, float v_eps,
     float* __restrict__ k_f32, float* __restrict__ v_f32,
-    FzPlanes8 k16, FzPlanes8 v16, int kv_ld,
+    "#,
+            $params,
+            r#" int kv_ld,
     int rows, int nh, int nkv,
     const float* __restrict__ tau_tab, unsigned tau_floor, unsigned tau_len,
     unsigned pos0 FZ_EXTRA)
@@ -111,7 +120,9 @@ void FZ_KNAME(
         }
         float* f = is_v ? v_f32 : k_f32;
         if (f) f[(size_t)b * ekv + ch] = o;
-        _Float16* d = is_v ? v16.p[h] : k16.p[h];
+"#,
+            $plane,
+            r#"
         if (d) {
 #if FZ_DEC
             // Decode: plane base + the device-formed ring slot (`kv_ld` is 0).
@@ -162,6 +173,7 @@ void FZ_KNAME(
     rel[idx] = o;
 }
 "#
+        )
     };
 }
 
@@ -219,15 +231,20 @@ __device__ __forceinline__ void fz_conv_shift(
 }
 pub(crate) use fz_conv_hip;
 
-pub const INKLING2_FUSE_POST_HIP_SRC: &str = concat!(
-    "#include <hip/hip_runtime.h>\n",
-    fz_awq_fwht_hip!(),
-    fz_conv_hip!(),
-    r#"
-
-
+/// `struct FzPlanes8` (the by-value K/V plane root table) of the K/V stores.
+macro_rules! fz_planes8_hip {
+    () => {
+        r#"
 struct FzPlanes8 { _Float16* p[8]; };
+"#
+    };
+}
 
+/// `fz_tau`: the full-attention log-position scale, shared by the incumbent and
+/// owned attention-epilogue modules.
+macro_rules! fz_tau_hip {
+    () => {
+        r#"
 // Full-attention log-position scale of a clipped Q/Rel element at absolute
 // position `p`: `tau_tab[p - floor]` for p >= floor (one F32 multiply of the
 // clipped value), untouched below the floor. A position past the table is a
@@ -239,7 +256,17 @@ __device__ __forceinline__ float fz_tau(float o, unsigned p, const float* __rest
     return o * (i < len ? tab[i] : __builtin_nanf(""));
 }
 
-"#,
+"#
+    };
+}
+
+pub const INKLING2_FUSE_POST_HIP_SRC: &str = concat!(
+    "#include <hip/hip_runtime.h>\n",
+    fz_awq_fwht_hip!(),
+    fz_conv_hip!(),
+    "\n\n",
+    fz_planes8_hip!(),
+    fz_tau_hip!(),
     // The attention epilogue is one text built twice: the legacy launcher's
     // kernel (K/V planes already offset to the slot, host `kv_ld`) and the
     // singleton decode kernel (plane BASES, slot `*dpos % dring` on the
@@ -325,6 +352,98 @@ extern "C" __global__ void inkling2_fz_conv_state4_f32(
 "#
 );
 
+/// Module of the gfx1100-certifiable owned singleton decode attention epilogue
+/// ([`INKLING2_FZ_ATTN_POST_DECODE_OWN`]); a separate module so the incumbent
+/// module's object, and every other kernel in it, is untouched.
+pub const INKLING2_FUSE_POST_OWN_MODULE: &str = "inkling2_fuse_post_own_gfx11";
+
+/// The owned twin of [`INKLING2_FZ_ATTN_POST_DECODE`]: the same 332 B kernarg
+/// layout byte for byte (the two 64 B by-value plane tables at +152 / +216 are
+/// sixteen separate 8 B pointer parameters `k0..k7, v0..v7` at the same offsets),
+/// the same kernel text but for the K/V plane selection, which picks one of the
+/// sixteen constant-offset roots by value (`fz_plane16`, no data-dependent
+/// kernarg read). Launched only by [`Gpu::inkling2_fz_attn_post_decode_owned`].
+pub const INKLING2_FZ_ATTN_POST_DECODE_OWN: &str = "inkling2_fz_attn_post_decode_f32_own_gfx11";
+
+/// Source of [`INKLING2_FUSE_POST_OWN_MODULE`]: the shared short-conv and τ
+/// helpers and the shared attention-epilogue body ([`fz_attn_post_kernel`]),
+/// instantiated once for the decode form with the plane parameters and the
+/// plane selection replaced.
+pub const INKLING2_FUSE_POST_OWN_HIP_SRC: &str = concat!(
+    "#include <hip/hip_runtime.h>\n",
+    fz_conv_hip!(),
+    "\n\n",
+    fz_tau_hip!(),
+    r#"
+// Plane root `pi` of the sixteen (K heads 0..7, then V heads 0..7) by value. Each
+// root arrives as its own 8 B kernarg parameter at a constant offset and is then
+// passed through an empty asm so the optimizer cannot fold the selection back into
+// one load at a data-dependent kernarg offset (`select(load a, load b)` ->
+// `load(select(&a, &b))`).
+__device__ __forceinline__ _Float16* fz_plane16(
+    _Float16* p0, _Float16* p1, _Float16* p2, _Float16* p3,
+    _Float16* p4, _Float16* p5, _Float16* p6, _Float16* p7,
+    _Float16* p8, _Float16* p9, _Float16* p10, _Float16* p11,
+    _Float16* p12, _Float16* p13, _Float16* p14, _Float16* p15, int pi) {
+    asm volatile("" : "+s"(p0), "+s"(p1), "+s"(p2), "+s"(p3), "+s"(p4), "+s"(p5), "+s"(p6), "+s"(p7));
+    asm volatile("" : "+s"(p8), "+s"(p9), "+s"(p10), "+s"(p11), "+s"(p12), "+s"(p13), "+s"(p14), "+s"(p15));
+    _Float16* r = p0;
+    r = pi == 1 ? p1 : r;
+    r = pi == 2 ? p2 : r;
+    r = pi == 3 ? p3 : r;
+    r = pi == 4 ? p4 : r;
+    r = pi == 5 ? p5 : r;
+    r = pi == 6 ? p6 : r;
+    r = pi == 7 ? p7 : r;
+    r = pi == 8 ? p8 : r;
+    r = pi == 9 ? p9 : r;
+    r = pi == 10 ? p10 : r;
+    r = pi == 11 ? p11 : r;
+    r = pi == 12 ? p12 : r;
+    r = pi == 13 ? p13 : r;
+    r = pi == 14 ? p14 : r;
+    r = pi == 15 ? p15 : r;
+    return r;
+}
+
+"#,
+    "#define FZ_KNAME inkling2_fz_attn_post_decode_f32_own_gfx11\n#define FZ_DEC 1\n",
+    "#define FZ_EXTRA , const unsigned* __restrict__ dpos, int dring\n",
+    "#define FZ_ROWPOS (*dpos)\n",
+    fz_attn_post_kernel!(
+        r#"_Float16* k0, _Float16* k1, _Float16* k2, _Float16* k3, _Float16* k4, _Float16* k5, _Float16* k6, _Float16* k7, _Float16* v0, _Float16* v1, _Float16* v2, _Float16* v3, _Float16* v4, _Float16* v5, _Float16* v6, _Float16* v7,"#,
+        r#"        _Float16* d = fz_plane16(k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, is_v ? 8 + h : h);"#
+    ),
+    "#undef FZ_KNAME\n#undef FZ_DEC\n#undef FZ_EXTRA\n#undef FZ_ROWPOS\n",
+);
+
+/// Module of the verify-window attention epilogue ([`INKLING2_FZ_ATTN_POST_WINDOW`]); a separate
+/// module so the incumbent [`INKLING2_FUSE_POST_MODULE`] object (and with it every retained
+/// one-row tape) is untouched.
+pub const INKLING2_FUSE_POST_WINDOW_MODULE: &str = "inkling2_fuse_post_window";
+
+/// The window twin of [`INKLING2_FZ_ATTN_POST`]: the same epilogue text and arithmetic with the
+/// staged K/V layout (`kv_ld` = head dim) and the absolute position of row `b` read from a device
+/// `pos[rows]` array instead of formed from a host `pos0`. Launched only by
+/// [`Gpu::inkling2_fz_attn_post_window`].
+pub const INKLING2_FZ_ATTN_POST_WINDOW: &str = "inkling2_fz_attn_post_window_f32";
+
+/// Source of [`INKLING2_FUSE_POST_WINDOW_MODULE`]: the shared short-conv and τ helpers and the
+/// shared attention-epilogue body ([`fz_attn_post_kernel`]) instantiated once with the staged
+/// layout and `FZ_ROWPOS = wpos[b]`.
+pub const INKLING2_FUSE_POST_WINDOW_HIP_SRC: &str = concat!(
+    "#include <hip/hip_runtime.h>\n",
+    fz_conv_hip!(),
+    "\n\n",
+    fz_planes8_hip!(),
+    fz_tau_hip!(),
+    "#define FZ_KNAME inkling2_fz_attn_post_window_f32\n#define FZ_DEC 0\n",
+    "#define FZ_EXTRA , const unsigned* __restrict__ wpos\n",
+    "#define FZ_ROWPOS (wpos[b])\n",
+    fz_attn_post_kernel!(),
+    "#undef FZ_KNAME\n#undef FZ_DEC\n#undef FZ_EXTRA\n#undef FZ_ROWPOS\n",
+);
+
 /// F16 K/V destinations of [`Gpu::inkling2_fz_attn_post`]: row `b` of head
 /// `h` lands at `k[h] + b * row_ld` (F16 elements): staging planes
 /// `[nkv, rows, 128]` (`row_ld` 128) or, for one row, the cache ring slot.
@@ -395,6 +514,30 @@ pub struct Inkling2FzAttnPost<'a> {
     pub pos0: usize,
 }
 
+/// Operand rules of the singleton decode launches ([`Gpu::inkling2_fz_attn_post_decode`]
+/// and its owned twin): one row with the in-kernel history shift; K/V land as
+/// F16 at the plane bases' device-formed slot (`kv16`, row_ld 0), as F32 rows
+/// (`k_f32` / `v_f32`: the Q8_0 KV codec quantizes them with the shared
+/// writers), or both; at least one destination per side.
+fn fz_decode_operands(
+    a: &Inkling2FzAttnPost<'_>,
+    addr: &Inkling2DecodeAddr<'_>,
+) -> Result<(), &'static str> {
+    if a.rows != 1 || !a.state_update {
+        return Err("one row with the in-kernel history shift only");
+    }
+    if a.kv16.as_ref().is_some_and(|kv| kv.row_ld != 0) {
+        return Err("kv16 plane bases need row_ld 0");
+    }
+    if a.kv16.is_none() && (a.k_f32.is_none() || a.v_f32.is_none()) {
+        return Err("needs kv16 plane bases or both F32 K/V rows");
+    }
+    if addr.ring_rows == 0 || addr.ring_rows > i32::MAX as u32 || addr.pos.buf.size() < 4 {
+        return Err("ring_rows 0 or position buffer smaller than one u32");
+    }
+    Ok(())
+}
+
 impl Gpu {
     fn fz_post_ensure(&mut self, sym: &str) -> HipResult<()> {
         self.ensure_kernel(INKLING2_FUSE_POST_MODULE, INKLING2_FUSE_POST_HIP_SRC, sym)
@@ -420,7 +563,7 @@ impl Gpu {
     /// L2 clips in place, and (one row) the K/V history shift. Bitwise the
     /// unfused conv / clip / norm / F16-stage chain.
     pub fn inkling2_fz_attn_post(&mut self, a: &Inkling2FzAttnPost<'_>) -> HipResult<()> {
-        self.fz_attn_post_launch(a, None)
+        self.fz_attn_post_launch(a, None, false, None)
     }
 
     /// [`Self::inkling2_fz_attn_post`] of the singleton decode body with the
@@ -437,35 +580,104 @@ impl Gpu {
         a: &Inkling2FzAttnPost<'_>,
         addr: Inkling2DecodeAddr<'_>,
     ) -> HipResult<()> {
+        if crate::owned_subst::active(crate::owned_subst::Subst::AttnPost) {
+            return self.inkling2_fz_attn_post_decode_owned(a, addr);
+        }
+        self.bind_thread()?;
+        if let Err(m) = fz_decode_operands(a, &addr) {
+            return Err(HipError::new(
+                0,
+                &format!("inkling2_fz_attn_post_decode: {m}"),
+            ));
+        }
+        self.fz_attn_post_launch(a, Some(&addr), false, None)
+    }
+
+    /// [`Self::inkling2_fz_attn_post_decode`] through the separately named
+    /// owned symbol [`INKLING2_FZ_ATTN_POST_DECODE_OWN`] (gfx1100 only: the
+    /// object is certified for that exact target). Same operands, same 332 B
+    /// kernarg bytes, same grid and block, bitwise the incumbent's outputs; only
+    /// the owned program collection calls it. The incumbent symbol and launcher
+    /// are untouched.
+    ///
+    /// The kernel writes each present K/V plane at the row `pos % ring_rows`
+    /// only. The caller binds the write footprint: every non-null `kv16` plane
+    /// must hold at least `ring_rows * 128` F16 elements (`FzKv16` carries raw
+    /// pointers, so the launcher cannot check it).
+    pub fn inkling2_fz_attn_post_decode_owned(
+        &mut self,
+        a: &Inkling2FzAttnPost<'_>,
+        addr: Inkling2DecodeAddr<'_>,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         let bad = |m: &str| {
             Err(HipError::new(
                 0,
-                &format!("inkling2_fz_attn_post_decode: {m}"),
+                &format!("inkling2_fz_attn_post_decode_owned: {m}"),
             ))
         };
-        if a.rows != 1 || !a.state_update {
-            return bad("one row with the in-kernel history shift only");
+        // The gfx11 own object: exact gfx1100, gfx1151 or gfx1201 only (the same source, recompiled per target).
+        if !matches!(
+            crate::owned_subst::OwnedArch::of(&self.arch_caps),
+            Some(
+                crate::owned_subst::OwnedArch::Gfx1100
+                    | crate::owned_subst::OwnedArch::Gfx1151
+                    | crate::owned_subst::OwnedArch::Gfx1201
+            )
+        ) {
+            return bad(&format!(
+                "the owned object is certified for exact gfx1100, gfx1151 or gfx1201 only, not {}",
+                self.arch
+            ));
         }
-        // K/V land as F16 at the plane bases' device-formed slot (`kv16`, row_ld
-        // 0), as F32 rows (`k_f32` / `v_f32`: the Q8_0 KV codec quantizes them
-        // with the shared writers), or both; at least one destination per side.
-        if a.kv16.as_ref().is_some_and(|kv| kv.row_ld != 0) {
-            return bad("kv16 plane bases need row_ld 0");
+        if let Err(m) = fz_decode_operands(a, &addr) {
+            return bad(m);
         }
-        if a.kv16.is_none() && (a.k_f32.is_none() || a.v_f32.is_none()) {
-            return bad("needs kv16 plane bases or both F32 K/V rows");
+        self.fz_attn_post_launch(a, Some(&addr), true, None)
+    }
+
+    /// [`Self::inkling2_fz_attn_post`] of the verify window's staged rows with the absolute
+    /// position of row `b` read from the device array `pos` (`pos[b]`, u32, at least `rows`
+    /// entries; `a.pos0` is not used and must stay 0): the full-attention τ scaling of the
+    /// clipped Q and Rel needs a position, and a retained window body keeps none in a kernel
+    /// argument. Staged layout only (`kv16.row_ld` = 128, or none), batched conv
+    /// (`state_update` false). Own module and symbol ([`INKLING2_FZ_ATTN_POST_WINDOW`]); the
+    /// per-element arithmetic is the shared epilogue text, so each row is bitwise the host-`pos0`
+    /// launch of the same rows.
+    pub fn inkling2_fz_attn_post_window(
+        &mut self,
+        a: &Inkling2FzAttnPost<'_>,
+        pos: &GpuTensor,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let bad = |m: String| {
+            Err(HipError::new(
+                0,
+                &format!("inkling2_fz_attn_post_window: {m}"),
+            ))
+        };
+        if a.state_update || a.pos0 != 0 {
+            return bad("batched conv (state_update false) and no host position (pos0 0)".into());
         }
-        if addr.ring_rows == 0 || addr.ring_rows > i32::MAX as u32 || addr.pos.buf.size() < 4 {
-            return bad("ring_rows 0 or position buffer smaller than one u32");
+        if a.kv16.as_ref().is_some_and(|kv| kv.row_ld != FZ_HEAD_DIM) {
+            return bad("staged K/V planes need row_ld 128".into());
         }
-        self.fz_attn_post_launch(a, Some(&addr))
+        if pos.buf.size() < a.rows * 4 {
+            return bad(format!(
+                "position array of {} bytes for {} rows",
+                pos.buf.size(),
+                a.rows
+            ));
+        }
+        self.fz_attn_post_launch(a, None, false, Some(pos))
     }
 
     fn fz_attn_post_launch(
         &mut self,
         a: &Inkling2FzAttnPost<'_>,
         decode: Option<&Inkling2DecodeAddr<'_>>,
+        owned: bool,
+        window: Option<&GpuTensor>,
     ) -> HipResult<()> {
         self.bind_thread()?;
         let bad = |m: String| Err(HipError::new(0, &format!("inkling2_fz_attn_post: {m}")));
@@ -497,12 +709,27 @@ impl Gpu {
         {
             return bad("operand too small".into());
         }
-        let sym = if decode.is_some() {
-            INKLING2_FZ_ATTN_POST_DECODE
-        } else {
-            INKLING2_FZ_ATTN_POST
+        let sym = match (decode.is_some(), owned, window.is_some()) {
+            (_, _, true) => INKLING2_FZ_ATTN_POST_WINDOW,
+            (true, true, _) => INKLING2_FZ_ATTN_POST_DECODE_OWN,
+            (true, false, _) => INKLING2_FZ_ATTN_POST_DECODE,
+            (false, _, _) => INKLING2_FZ_ATTN_POST,
         };
-        self.fz_post_ensure(sym)?;
+        if window.is_some() {
+            self.ensure_kernel(
+                INKLING2_FUSE_POST_WINDOW_MODULE,
+                INKLING2_FUSE_POST_WINDOW_HIP_SRC,
+                sym,
+            )?;
+        } else if owned {
+            self.ensure_kernel(
+                INKLING2_FUSE_POST_OWN_MODULE,
+                INKLING2_FUSE_POST_OWN_HIP_SRC,
+                sym,
+            )?;
+        } else {
+            self.fz_post_ensure(sym)?;
+        }
         let p = |t: &GpuTensor| t.buf.as_ptr() as *const c_void;
         let null = std::ptr::null::<c_void>();
         let mut b = KernargBlob::new();
@@ -562,11 +789,11 @@ impl Gpu {
             if tau_len == 0 || tau_len > u32::MAX as usize {
                 return bad(format!("tau table len {tau_len}"));
             }
-            // Host-known rows must stay inside the table (the decode row's
-            // device position is bounded by the visit capacity upstream).
+            // Host-known rows must stay inside the table (the decode row's and
+            // the window rows' device positions are bounded by their callers).
             let last = a.pos0 + rows - 1;
             let fl = t.floor as usize;
-            if decode.is_none() && last >= fl && last - fl >= tau_len {
+            if decode.is_none() && window.is_none() && last >= fl && last - fl >= tau_len {
                 return bad(format!(
                     "position {last} past the tau table ({tau_len} from {fl})"
                 ));
@@ -580,6 +807,9 @@ impl Gpu {
         if let Some(addr) = decode {
             b.push_ptr(p(addr.pos));
             b.push_i32(addr.ring_rows as i32);
+        }
+        if let Some(pos) = window {
+            b.push_ptr(p(pos));
         }
         b.pad_to(16);
         let parts = (2 * nkv + nh + nh / 8) as u32;

@@ -36,9 +36,13 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<DotsOcrBundle,
     let state =
         hipfire_arch_qwen2::qwen2::Qwen2State::new_with_max_seq(ctx.gpu, &config.text, ctx.max_seq)
             .map_err(|e| format!("dots-ocr: Qwen2State::new_with_max_seq failed: {e:?}"))?;
+    let engine = hipfire_arch_qwen2::engine::Qwen2EngineState::new(&config.text, true);
     Ok(DotsOcrBundle {
         config,
         weights,
         state,
+        engine,
+        pending_embeds: None,
+        pending_image_hash: None,
     })
 }

@@ -27,7 +27,7 @@ use redline_dispatch::aql::{
     Gfx12DispatchPacing, Gfx12Pm4CommandBuffer, Gfx12RmwAcquirePolicy, GpuBatchTiming, GpuDevice,
     GpuMultiQueueTiming, GpuSelector, HeaderPolicy, KernargBuffer, KernargPool, Kernel,
     LaunchGeometry, PhasedMultiQueuePm4Ib, QueuePolicy, Quiescence, RecordedDispatch, Runtime,
-    SingleQueueBatchGraph, SingleQueuePm4Ib,
+    SerialPm4Queue, SingleQueueBatchGraph, SingleQueuePm4Ib,
 };
 use redline_dispatch::{
     AllocationPolicy, BindingRevision, KernargAbi, KernargField, Recorder, ReplayBindings,
@@ -79,8 +79,8 @@ pub(crate) enum Pm4Architecture {
 pub struct RetainedTapeNeeds {
     /// Kernargs derived from the decode position (rebinding needs PM4).
     pub position_kernargs: bool,
-    /// Not validated on GFX10/GFX11 PM4 (scratch kernels, or decode parity vs HIP
-    /// not yet shown).
+    /// Decode parity vs HIP is not validated on this GFX10/GFX11 part (the
+    /// caller clears the flag per validated arch).
     pub gfx10_11_pm4_unvalidated: bool,
 }
 
@@ -659,6 +659,7 @@ impl Pm4Commands {
         pool: &KernargPool,
         ib_pool: Option<&KernargPool>,
         dispatch_profile: bool,
+        serial: Option<&mut SerialPm4Queue>,
     ) -> Result<SingleQueuePm4Ib, String> {
         let graph = match self {
             Self::Legacy {
@@ -673,6 +674,8 @@ impl Pm4Commands {
             } => {
                 if dispatch_profile {
                     SingleQueuePm4Ib::create_boundary_profiled_legacy(device, pool, commands)
+                } else if let Some(queue) = serial {
+                    queue.create_profiled_gfx11(device, pool, ib_pool, commands)
                 } else if let Some(ib_pool) = ib_pool {
                     SingleQueuePm4Ib::create_profiled_legacy_with_ib_pool(
                         device, pool, ib_pool, commands,
@@ -877,6 +880,11 @@ fn embeds_unnamed_pointers(kernel: &str) -> bool {
             | "inkling2_attn_fa2_partial_pos_gfx1201_q8"
             | "inkling2_attn_fa2_partial_pos_gfx11_q8"
             | "inkling2_fz_attn_post_decode_f32"
+            // The owned variants (never recorded: see `record_hip_launch_typed_bound`) keep the plane
+            // tables of their incumbents.
+            | "inkling2_attn_fa2_partial_pos_own_gfx11"
+            | "inkling2_attn_fa2_partial_pos_own_gfx11_q8"
+            | "inkling2_fz_attn_post_decode_f32_own_gfx11"
     )
 }
 
@@ -887,6 +895,29 @@ fn embeds_unnamed_pointers(kernel: &str) -> bool {
 /// their compute-idle boundaries. Offsets are the naturally aligned HIP
 /// kernarg ABI offsets verified by the captured-blob/loader parity gate.
 fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
+    // Q8G256 decode-copy GEMVs (`qwen4_gemv_q8g`): weight and activation read, the output rows
+    // (the HC k4 down's and the plain rows') written. The multi-segment launch carries four
+    // `(weight, y)` segments and one activation; an unused segment's null pointers are skipped.
+    // The shared down's scaled-add fold is a read-modify-write of the residual (recorded as Write).
+    if kernel.starts_with("gemv_q8g_k4_rows_") || kernel.starts_with("gemv_q8g_rows_g") {
+        return Some(vec![read(0), read(8), write(16)]);
+    }
+    if kernel.starts_with("gemv_q8g_multi_g8_") {
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            read(24),
+            write(32),
+            write(40),
+            write(48),
+            write(56),
+            read(64),
+        ]);
+    }
+    if kernel.starts_with("gemv_q8g_sadd_g2_") {
+        return Some(vec![read(0), read(8), write(16), read(24)]);
+    }
     // Shared-pool `_vmm_paged` decode. Descriptor bytes live in `descs_dev`
     // (kernarg holds the pointer); positions/row_slot are the same. Offsets
     // match `attention.rs` blob builders after natural alignment + pad_to(16).
@@ -1090,8 +1121,11 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
     if matches!(
         kernel,
         "gemv_mq4g256v2_moe_gate_up_k8_indexed"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt"
             | "gemv_mq6g256v2_moe_gate_up_k8_indexed"
             | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
             // Batched Path1 sisters: same pointer set/modes; K_TOP scalar
             // only changes the recorded kernarg length (64 B padded).
             | "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched"
@@ -1117,7 +1151,10 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
         // expert_ptrs, topk_indices, topk_weights, act (read); out is RMW.
         return Some(vec![read(0), read(8), read(16), read(24), write(32)]);
     }
-    if kernel == "gemv_mq4g128v2_moe_ninepath_d4" {
+    if matches!(
+        kernel,
+        "gemv_mq4g128v2_moe_ninepath_d4" | "gemv_mq4g128v2_moe_ninepath_d4_bf16rt"
+    ) {
         // expert_ptrs, topk_indices, topk_weights, gate, up, signs1, signs2
         // (read); out is RMW.
         return Some(vec![
@@ -1130,6 +1167,71 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             read(48),
             write(56),
         ]);
+    }
+    // Qwen4 A8 (int8 per-128 activation) expert chain. The FWHT256 gate/up producer
+    // (`mq_rotate_x_i8_*`: x_in, x_out [nullable, then skipped], signs1, signs2, Xq, K, N)
+    // and the FWHT128 down producer (`qwen4_moe_rotate128_i8`: h, sorted, Xq, signs1, signs2,
+    // K, P, L) read their inputs and write the `block_i8_128` sidecar; the grouped GEMMs
+    // (`qwen4_moe_ep_a8_{gate_up,down}[_planar]_nt{1,2}`: expert_weight_ptrs, tile_ids,
+    // sorted_slot_index, Xq read; Y_grouped write, then M, K, x_row_div, m_total, x_src_rows,
+    // n_experts) are the same ABI for both stages and both weight layouts.
+    if matches!(kernel, "mq_rotate_x_i8_gfx12" | "mq_rotate_x_i8_gfx11") {
+        return Some(vec![read(0), write(8), read(16), read(24), write(32)]);
+    }
+    if kernel == "qwen4_moe_rotate128_i8" {
+        return Some(vec![read(0), read(8), write(16), read(24), read(32)]);
+    }
+    if matches!(
+        kernel,
+        "qwen4_moe_ep_a8_gate_up_nt1"
+            | "qwen4_moe_ep_a8_gate_up_nt2"
+            | "qwen4_moe_ep_a8_gate_up_planar_nt1"
+            | "qwen4_moe_ep_a8_gate_up_planar_nt2"
+            | "qwen4_moe_ep_a8_down_nt1"
+            | "qwen4_moe_ep_a8_down_nt2"
+            | "qwen4_moe_ep_a8_down_planar_nt1"
+            | "qwen4_moe_ep_a8_down_planar_nt2"
+    ) {
+        return Some(vec![read(0), read(8), read(16), read(24), write(32)]);
+    }
+    // Grouped BF16-input down combine (v1 and v2 twins, all arches): y_grouped, inverse_perm,
+    // topk_weights read; x_residual is updated in place (`+=`), recorded as a write; then
+    // dim, k_top, grouped_rows, n_tokens.
+    if matches!(
+        kernel,
+        "moe_down_combine_grouped_bf16in_pm_gfx1201"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1100"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1151"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1150"
+            | "moe_down_combine_grouped_bf16in_v2_pm_gfx1201"
+    ) {
+        return Some(vec![read(0), read(8), read(16), write(24)]);
+    }
+    // Qwen4 QSA block score kernels (embedded PeaceMaker gfx1151 modules and hipcc twins):
+    // query (0), pooled (8) read; scores (16) write; then 7 i32 scalars (52 B, padded to 64 B).
+    if matches!(
+        kernel,
+        "indexed_attention_select_scores_rows16_bf16_pm_gfx1151"
+            | "indexed_attention_select_scores_rows32_bf16_pm_gfx1151"
+            | "indexed_attention_select_scores_rows16_f32_pm_gfx1151"
+            | "indexed_attention_select_scores_rows32_f32_pm_gfx1151"
+            | "indexed_attention_select_scores_rows8_f32"
+            | "indexed_attention_select_scores_rows16_f32"
+            | "indexed_attention_select_scores_rows32_f32"
+            | "indexed_attention_select_scores_rows8_bf16"
+            | "indexed_attention_select_scores_rows16_bf16"
+            | "indexed_attention_select_scores_rows32_bf16"
+    ) {
+        return Some(vec![read(0), read(8), write(16)]);
+    }
+    // Qwen4 QSA top-k block selector (embedded PeaceMaker gfx1151 module and hipcc twin):
+    // scores (0) read; score_stride (8, i32 + 4 B pad); selected (16) write; 6 i32 scalars;
+    // nullable mirror (48) write (56 B, padded to 64 B).
+    if matches!(
+        kernel,
+        "indexed_attention_select_from_scores_pm_gfx1151" | "indexed_attention_select_from_scores"
+    ) {
+        return Some(vec![read(0), write(16), write(48)]);
     }
     if kernel == "fused_rmsnorm_proj4_mq4g256v2_fold_gfx1201" {
         // A0..A3 weights, x, norm weight, signs1, signs2 (read); y0..y3 and
@@ -1265,6 +1367,40 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
         return Some(vec![read(0), read(8), write(16)]);
     }
 
+    // Qwen4 35B HC write + next read norm at hidden 2048 (11 pointers, 3 i32 = 100 B, padded 112):
+    // input r, mixed r, gates r, quarters_in r (null when unused), output w, norm_weight r,
+    // normalized w, next_norm r, next_inject r, quarters_out w (null when unused), clear w (null
+    // when unused). `output` may alias `input` (streams written in place): the merged access is
+    // a write.
+    if kernel == "hyper_write_norm_h2048_f32" {
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            read(24),
+            write(32),
+            read(40),
+            write(48),
+            read(56),
+            read(64),
+            write(72),
+            write(80),
+        ]);
+    }
+    // Qwen4 35B HC read norm + paired gate GEMV in one launch at hidden 2048 (7 pointers, 2 i32 =
+    // 64 B): input r, norm_weight r, gate_weight r, normalized w, gates w, quarter scratch w,
+    // row counters w (atomics, reset by the last block).
+    if kernel == "hyper_norm_gate_k4_outputs_h2048_f32" {
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            write(24),
+            write(32),
+            write(40),
+            write(48),
+        ]);
+    }
     if kernel == "moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate" {
         return Some(vec![
             read(0),
@@ -1277,9 +1413,31 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             write(64),
         ]);
     }
+    // Fused E256/top-8 router + grouped scatter (`moe_route_scatter_k8_wave`: logits, topk_idx,
+    // topk_w, n_rows, norm_topk, the five scatter tables, m_total_max, block_m). topk_idx is
+    // written by the router phase and re-read by the scatter phase of the same launch: a write.
+    if kernel == "moe_route_scatter_k8_wave"
+        || kernel == "moe_route_scatter_k8_wave_bf16rt"
+        || kernel == "moe_route_scatter_k8_wave64_exact"
+        || kernel == "moe_route_scatter_k8_wave64_exact_bf16rt"
+    {
+        return Some(vec![
+            read(0),
+            write(8),
+            write(16),
+            write(32),
+            write(40),
+            write(48),
+            write(56),
+            write(64),
+        ]);
+    }
     if kernel == "moe_router_softmax_topk_k8_wave64"
+        || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
+        || kernel == "moe_router_softmax_topk_k8_wave64_exact_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave"
+        || kernel == "moe_router_softmax_topk_k8_wave_bf16rt"
     {
         // wave: logits read, topk idx/weights write. 3 pointers + 2 i32 = 32 B.
         // Logits are not stored (the fused softmax stays in registers).
@@ -1597,6 +1755,9 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             write(48),
         ]),
         "gated_norm_f32" => Some(vec![read(0), read(8), read(16), write(24)]),
+        // DFlash2 layer capture: streams (read), capture rows (write; one layer slot per
+        // launch), then rows, hc, hidden, out_stride, out_offset, bf16 (40 B, padded to 48).
+        "hc_mean_capture_f32" => Some(vec![read(0), write(8)]),
         "gated_norm_mq_rotate_gfx1100"
         | "gated_norm_mq_rotate_k6144_gfx1100"
         | "gated_norm_mq_rotate_gfx1151"
@@ -1813,6 +1974,18 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
 }
 
 fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
+    // Q8G256 GEMVs: `W, x, y, M` (28 B), the HC k4 down `W, x, y, M, scale, hc_act` (36 B), the
+    // multi-segment `W0..3, y0..3, x, M0..3` (88 B), the shared down `W, x, residual, scalar, M`
+    // (36 B); the recorded block is padded to 16 B.
+    if kernel.starts_with("gemv_q8g_rows_g") {
+        return Some(32);
+    }
+    if kernel.starts_with("gemv_q8g_k4_rows_") || kernel.starts_with("gemv_q8g_sadd_g2_") {
+        return Some(48);
+    }
+    if kernel.starts_with("gemv_q8g_multi_g8_") {
+        return Some(96);
+    }
     if kernel == "kv_cache_write_q8_0_batched_vmm_paged" {
         return Some(64);
     }
@@ -1888,6 +2061,7 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "indexer_top_k_buf_parallel"
             | "rope_tail_interleaved_f32"
             | "swa_ring_write_f32_buf"
+            | "hc_mean_capture_f32"
     ) {
         return Some(48);
     }
@@ -2065,8 +2239,11 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
     if matches!(
         kernel,
         "gemv_mq4g256v2_moe_gate_up_k8_indexed"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt"
             | "gemv_mq6g256v2_moe_gate_up_k8_indexed"
             | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
             | "gemv_mq4g256v2_moe_ninepath_d4"
             | "gemv_mq4g256v2_moe_ninepath_rpb8_gfx1100"
             | "gemv_mq4g256v2_moe_ninepath_rpb8_slots_gfx1100"
@@ -2074,7 +2251,10 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
     ) {
         return Some(64);
     }
-    if kernel == "gemv_mq4g128v2_moe_ninepath_d4" {
+    if matches!(
+        kernel,
+        "gemv_mq4g128v2_moe_ninepath_d4" | "gemv_mq4g128v2_moe_ninepath_d4_bf16rt"
+    ) {
         // 8 ptr + down_m,down_k,n_experts = 76 explicit bytes, padded to 16 B.
         return Some(80);
     }
@@ -2096,6 +2276,57 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "gemm_mq6g256v2_moe_grouped_wmma_gfx12"
             | "gemv_mixed_moe_gate_up_k8_indexed_batched"
             | "gemv_mixed_moe_down_k8_indexed_batched_expanded"
+    ) {
+        return Some(64);
+    }
+    // Qwen4 A8 expert chain: 5 ptr + K,N = 48 explicit bytes; 5 ptr + K,P,L = 52, padded to 16 B;
+    // 5 ptr + M,K,x_row_div,m_total,x_src_rows,n_experts = 64 (already 16 B aligned).
+    if matches!(kernel, "mq_rotate_x_i8_gfx12" | "mq_rotate_x_i8_gfx11") {
+        return Some(48);
+    }
+    if kernel == "qwen4_moe_rotate128_i8" {
+        return Some(64);
+    }
+    if matches!(
+        kernel,
+        "qwen4_moe_ep_a8_gate_up_nt1"
+            | "qwen4_moe_ep_a8_gate_up_nt2"
+            | "qwen4_moe_ep_a8_gate_up_planar_nt1"
+            | "qwen4_moe_ep_a8_gate_up_planar_nt2"
+            | "qwen4_moe_ep_a8_down_nt1"
+            | "qwen4_moe_ep_a8_down_nt2"
+            | "qwen4_moe_ep_a8_down_planar_nt1"
+            | "qwen4_moe_ep_a8_down_planar_nt2"
+    ) {
+        return Some(64);
+    }
+    // Grouped BF16-input down combine: 4 ptr + dim,k_top,grouped_rows,n_tokens = 48 bytes.
+    if matches!(
+        kernel,
+        "moe_down_combine_grouped_bf16in_pm_gfx1201"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1100"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1151"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1150"
+            | "moe_down_combine_grouped_bf16in_v2_pm_gfx1201"
+    ) {
+        return Some(48);
+    }
+    // Qwen4 QSA score (3 ptr + 7 i32 = 52 B) and select (ptr + i32 + pad + ptr + 6 i32 + ptr = 56 B),
+    // both padded to 16 B = 64 bytes.
+    if matches!(
+        kernel,
+        "indexed_attention_select_scores_rows16_bf16_pm_gfx1151"
+            | "indexed_attention_select_scores_rows32_bf16_pm_gfx1151"
+            | "indexed_attention_select_scores_rows16_f32_pm_gfx1151"
+            | "indexed_attention_select_scores_rows32_f32_pm_gfx1151"
+            | "indexed_attention_select_scores_rows8_f32"
+            | "indexed_attention_select_scores_rows16_f32"
+            | "indexed_attention_select_scores_rows32_f32"
+            | "indexed_attention_select_scores_rows8_bf16"
+            | "indexed_attention_select_scores_rows16_bf16"
+            | "indexed_attention_select_scores_rows32_bf16"
+            | "indexed_attention_select_from_scores_pm_gfx1151"
+            | "indexed_attention_select_from_scores"
     ) {
         return Some(64);
     }
@@ -2187,11 +2418,28 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
     if kernel == "fused_qkvza_hfq4g256_k2048_scalar_prep" {
         return Some(112);
     }
+    // 3 ptr + n_rows, norm_topk (32 B), 5 ptr (72 B), m_total_max, block_m: 80 B.
+    if kernel == "moe_route_scatter_k8_wave"
+        || kernel == "moe_route_scatter_k8_wave_bf16rt"
+        || kernel == "moe_route_scatter_k8_wave64_exact"
+        || kernel == "moe_route_scatter_k8_wave64_exact_bf16rt"
+    {
+        return Some(80);
+    }
     if kernel == "moe_router_softmax_topk_k8_wave64"
+        || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
+        || kernel == "moe_router_softmax_topk_k8_wave64_exact_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave"
+        || kernel == "moe_router_softmax_topk_k8_wave_bf16rt"
     {
         return Some(32);
+    }
+    if kernel == "hyper_write_norm_h2048_f32" {
+        return Some(112);
+    }
+    if kernel == "hyper_norm_gate_k4_outputs_h2048_f32" {
+        return Some(64);
     }
     match kernel {
         "softmax_f32" => Some(16),
@@ -2359,25 +2607,87 @@ fn apply_qwen_q8_full_attention_visibility(
     }
 }
 
-fn recorded_resource_accesses(
+/// The pointer effects of one launch: the certified radiowave effects, else
+/// the fallback table gated on the expected kernarg length. `None` for an
+/// unknown kernel or a kernarg block of the wrong size.
+fn launch_pointer_effects<'a>(
+    kernel: &str,
+    kernarg: &[u8],
+    certified_effects: Option<&'a [PointerEffect]>,
+) -> Option<std::borrow::Cow<'a, [PointerEffect]>> {
+    if let Some(effects) = certified_effects {
+        return Some(std::borrow::Cow::Borrowed(effects));
+    }
+    if kernarg.len() != expected_kernarg_bytes(kernel)? {
+        return None;
+    }
+    pointer_effects(kernel).map(std::borrow::Cow::Owned)
+}
+
+/// What the recorder derives from one launch's pointer effects: the resource
+/// accesses the wait planner schedules by, and the slice-1 binding slots
+/// `(offset, allocation_base, allocation_bytes, interior_offset)`. Either is
+/// `None` when its launch must stay on the raw path (unknown kernel, a pointer
+/// the runtime no longer recognises, ...).
+struct LaunchPointers {
+    accesses: Option<Vec<RecordedResourceAccess>>,
+    slots: Option<Vec<(usize, u64, u64, u64)>>,
+}
+
+/// Resolve one launch's pointer effects against the live allocations while
+/// they are live. Both products share one `hipMemGetAddressRange` per
+/// distinct pointer value of the launch (each product used to query every
+/// pointer itself).
+fn resolve_launch_pointers(
     hip: &HipRuntime,
     kernel: &str,
     kernarg: &[u8],
     certified_effects: Option<&[PointerEffect]>,
-) -> Option<Vec<RecordedResourceAccess>> {
-    if std::mem::size_of::<usize>() != 8 {
-        return None;
-    }
-    let fallback;
-    let effects = if let Some(effects) = certified_effects {
-        effects
-    } else {
-        if kernarg.len() != expected_kernarg_bytes(kernel)? {
-            return None;
-        }
-        fallback = pointer_effects(kernel)?;
-        &fallback
+) -> LaunchPointers {
+    resolve_launch_pointers_with(kernel, kernarg, certified_effects, |address| {
+        let (base, size) = hip.mem_get_address_range(address as usize as *mut _).ok()?;
+        Some((base as usize as u64, u64::try_from(size).ok()?))
+    })
+}
+
+/// [`resolve_launch_pointers`] over an arbitrary `address -> (base, size)`
+/// resolver, called at most once per distinct address.
+fn resolve_launch_pointers_with(
+    kernel: &str,
+    kernarg: &[u8],
+    certified_effects: Option<&[PointerEffect]>,
+    mut resolve: impl FnMut(u64) -> Option<(u64, u64)>,
+) -> LaunchPointers {
+    let none = LaunchPointers {
+        accesses: None,
+        slots: None,
     };
+    if std::mem::size_of::<usize>() != 8 {
+        return none;
+    }
+    let Some(effects) = launch_pointer_effects(kernel, kernarg, certified_effects) else {
+        return none;
+    };
+    let mut resolved = Vec::<(u64, Option<(u64, u64)>)>::with_capacity(effects.len());
+    let mut resolve_once = |address: u64| -> Option<(u64, u64)> {
+        if let Some((_, answer)) = resolved.iter().find(|(known, _)| *known == address) {
+            return *answer;
+        }
+        let answer = resolve(address);
+        resolved.push((address, answer));
+        answer
+    };
+    LaunchPointers {
+        accesses: resource_accesses(&effects, kernarg, &mut resolve_once),
+        slots: binding_pointer_slots(&effects, kernarg, &mut resolve_once),
+    }
+}
+
+fn resource_accesses(
+    effects: &[PointerEffect],
+    kernarg: &[u8],
+    resolve: &mut impl FnMut(u64) -> Option<(u64, u64)>,
+) -> Option<Vec<RecordedResourceAccess>> {
     let mut accesses = BTreeMap::<(u64, u64), (u64, RecordedAccessMode)>::new();
     for effect in effects {
         let bytes: [u8; 8] = kernarg
@@ -2388,9 +2698,7 @@ fn recorded_resource_accesses(
         if address == 0 {
             continue;
         }
-        let (base, size) = hip.mem_get_address_range(address as usize as *mut _).ok()?;
-        let base = base as usize as u64;
-        let size = u64::try_from(size).ok()?;
+        let (base, size) = resolve(address)?;
         let entry = accesses
             .entry((base, address))
             .or_insert((size, effect.mode));
@@ -2420,32 +2728,16 @@ fn recorded_resource_accesses(
 
 /// Slice-1 binding resolver: resolve one launch's pointer-effect slots to
 /// `(offset, allocation_base, allocation_bytes, interior_offset)` while the
-/// allocations are live. Mirrors the effect selection of
-/// `recorded_resource_accesses` (certified radiowave effects, else the
-/// fallback table gated on the expected kernarg length). Returns `None` when
-/// the launch must stay on the raw snapshot path: unknown kernel, an effect
-/// outside the segment, a non-8-aligned effect offset (the `KernargAbi`
-/// contract), or an address the runtime no longer recognises. Null pointers
-/// are skipped, not refused: the snapshot zeros re-encode identically.
+/// allocations are live. Returns `None` when the launch must stay on the raw
+/// snapshot path: an effect outside the segment, a non-8-aligned effect offset
+/// (the `KernargAbi` contract), or an address the runtime no longer
+/// recognises. Null pointers are skipped, not refused: the snapshot zeros
+/// re-encode identically.
 fn binding_pointer_slots(
-    hip: &HipRuntime,
-    kernel: &str,
+    effects: &[PointerEffect],
     kernarg: &[u8],
-    certified_effects: Option<&[PointerEffect]>,
+    resolve: &mut impl FnMut(u64) -> Option<(u64, u64)>,
 ) -> Option<Vec<(usize, u64, u64, u64)>> {
-    if std::mem::size_of::<usize>() != 8 {
-        return None;
-    }
-    let fallback;
-    let effects = if let Some(effects) = certified_effects {
-        effects
-    } else {
-        if kernarg.len() != expected_kernarg_bytes(kernel)? {
-            return None;
-        }
-        fallback = pointer_effects(kernel)?;
-        &fallback
-    };
     let mut seen = BTreeSet::new();
     let mut slots = Vec::new();
     for effect in effects {
@@ -2463,9 +2755,7 @@ fn binding_pointer_slots(
         if address == 0 {
             continue;
         }
-        let (base, size) = hip.mem_get_address_range(address as usize as *mut _).ok()?;
-        let base = base as usize as u64;
-        let size = u64::try_from(size).ok()?;
+        let (base, size) = resolve(address)?;
         if size == 0 {
             return None;
         }
@@ -2478,6 +2768,96 @@ fn binding_pointer_slots(
         slots.push((effect.offset, base, size, interior));
     }
     Some(slots)
+}
+
+#[cfg(test)]
+mod launch_pointer_tests {
+    use super::*;
+
+    const ALLOCATIONS: [(u64, u64); 2] = [(0x1000, 0x100), (0x2000, 0x40)];
+
+    fn kernarg(words: [u64; 3]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 32];
+        for (index, word) in words.into_iter().enumerate() {
+            bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+        }
+        bytes
+    }
+
+    fn live(queries: &mut Vec<u64>, address: u64) -> Option<(u64, u64)> {
+        queries.push(address);
+        ALLOCATIONS
+            .into_iter()
+            .find(|(base, size)| (*base..*base + *size).contains(&address))
+    }
+
+    #[test]
+    fn accesses_and_slots_share_one_query_per_distinct_pointer() {
+        // `gemv_q8g_rows_g*`: read(0), read(8), write(16).
+        let kernarg = kernarg([0x1000, 0x1010, 0x2008]);
+        let mut queries = Vec::new();
+        let pointers =
+            resolve_launch_pointers_with("gemv_q8g_rows_g1_o2_r2", &kernarg, None, |a| {
+                live(&mut queries, a)
+            });
+        assert_eq!(queries, [0x1000, 0x1010, 0x2008]);
+        let accesses = pointers.accesses.expect("accesses resolve");
+        assert_eq!(
+            accesses
+                .iter()
+                .map(|a| (a.allocation_base, a.allocation_bytes, a.access_base, a.mode))
+                .collect::<Vec<_>>(),
+            [
+                (0x1000, 0x100, 0x1000, RecordedAccessMode::Read),
+                (0x1000, 0x100, 0x1010, RecordedAccessMode::Read),
+                (0x2000, 0x40, 0x2008, RecordedAccessMode::Write),
+            ]
+        );
+        assert_eq!(
+            pointers.slots.expect("slots resolve"),
+            [
+                (0, 0x1000, 0x100, 0),
+                (8, 0x1000, 0x100, 0x10),
+                (16, 0x2000, 0x40, 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_and_null_pointers_cost_no_extra_query() {
+        let kernarg = kernarg([0x1000, 0x1000, 0]);
+        let mut queries = Vec::new();
+        let pointers =
+            resolve_launch_pointers_with("gemv_q8g_rows_g1_o2_r2", &kernarg, None, |a| {
+                live(&mut queries, a)
+            });
+        assert_eq!(queries, [0x1000]);
+        assert_eq!(pointers.accesses.expect("accesses resolve").len(), 1);
+        assert_eq!(pointers.slots.expect("slots resolve").len(), 2);
+    }
+
+    #[test]
+    fn an_unrecognised_pointer_or_kernarg_size_leaves_the_launch_raw() {
+        let mut queries = Vec::new();
+        let pointers = resolve_launch_pointers_with(
+            "gemv_q8g_rows_g1_o2_r2",
+            &kernarg([0x1000, 0x9000, 0x2008]),
+            None,
+            |a| live(&mut queries, a),
+        );
+        assert!(pointers.accesses.is_none() && pointers.slots.is_none());
+        // The failed address is asked once, not once per product.
+        assert_eq!(queries.iter().filter(|a| **a == 0x9000).count(), 1);
+        let pointers = resolve_launch_pointers_with(
+            "gemv_q8g_rows_g1_o2_r2",
+            &kernarg([0x1000, 0x1010, 0x2008])[..24],
+            None,
+            |a| live(&mut Vec::new(), a),
+        );
+        assert!(pointers.accesses.is_none() && pointers.slots.is_none());
+        let pointers = resolve_launch_pointers_with("no_such_kernel", &[0; 32], None, |_| None);
+        assert!(pointers.accesses.is_none() && pointers.slots.is_none());
+    }
 }
 
 /// Re-encode one kernarg segment from `ReplayBindings`: pointer slots take
@@ -3943,6 +4323,55 @@ fn gfx1151_entry_acquire_policy_from_value(
     }
 }
 
+/// The HSA executable of one code object on one device and the kernels resolved from it.
+struct RetainedPm4Executable {
+    executable: Executable,
+    kernels: BTreeMap<String, Kernel>,
+}
+
+/// Executables of the retained PM4 tapes, keyed by device ordinal and code-object digest, shared
+/// by every tape of the process (the AR body and each verify key). A prepare used to load every
+/// code object its tape names into a fresh executable: a Qwen4-35B-A3B verify key names 19 and
+/// spent about 7 ms of its close there, once per key. Kernel code is immutable, so one executable
+/// serves every tape that names it; a [`Kernel`] keeps its executable alive, and an entry lives
+/// for the process.
+static RETAINED_PM4_EXECUTABLES: std::sync::Mutex<
+    BTreeMap<(usize, CodeObjectId), RetainedPm4Executable>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// `symbol` (a `.kd` loader symbol) of `artifact` on the device at `ordinal`, from the shared
+/// executable cache: loaded and resolved on first use.
+fn retained_pm4_kernel(
+    device: &GpuDevice,
+    ordinal: usize,
+    artifact: &RecordedArtifact,
+    symbol: &str,
+) -> Result<Kernel, String> {
+    let mut cache = RETAINED_PM4_EXECUTABLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = match cache.entry((ordinal, artifact.id())) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let executable = Executable::load(device, artifact.image().clone())
+                .map_err(|error| format!("load {artifact}: {error}"))?;
+            entry.insert(RetainedPm4Executable {
+                executable,
+                kernels: BTreeMap::new(),
+            })
+        }
+    };
+    if let Some(kernel) = entry.kernels.get(symbol) {
+        return Ok(kernel.clone());
+    }
+    let kernel = entry
+        .executable
+        .kernel(symbol)
+        .map_err(|error| format!("resolve {symbol}: {error}"))?;
+    entry.kernels.insert(symbol.to_owned(), kernel.clone());
+    Ok(kernel)
+}
+
 /// Pool for retained PM4 kernarg segments.
 ///
 /// Default `vram`: a host-writable GPU-agent pool. Kernels whose prologue
@@ -3974,6 +4403,82 @@ fn retained_kernarg_pool(
     };
     eprintln!("[redline] retained PM4 kernargs: pool=host ({fallback})");
     host_pool.clone()
+}
+
+/// The HSA runtime handle, GPU device and kernarg pools of one device ordinal
+/// as the retained PM4 prepares use them.
+struct RetainedPm4Device {
+    device: GpuDevice,
+    host_pool: KernargPool,
+    /// [`retained_kernarg_pool`]'s answer per `(entry acquire policy,
+    /// HIPFIRE_PM4_KERNARG_POOL)`: the inputs it reads besides the device.
+    kernarg_pools: Vec<(Gfx11EntryAcquirePolicy, Option<String>, KernargPool)>,
+}
+
+/// Per-ordinal device state shared by every retained PM4 prepare of the
+/// process. A prepare used to run `Runtime::initialize` (`hsa_init`),
+/// `select_gpu` (agent enumeration), `KernargPool::discover` and the VRAM pool
+/// discovery on every call, and print the pool choice every time: a Qwen4
+/// load prepares a dozen verify keys. The device, its pools and their policy
+/// are fixed for the life of the process, and the executable cache above
+/// already keeps this runtime alive for it.
+static RETAINED_PM4_DEVICES: std::sync::Mutex<BTreeMap<usize, RetainedPm4Device>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The GPU device at `ordinal` and the CPU-agent kernarg pool, discovered on
+/// first use.
+fn retained_pm4_device(ordinal: usize) -> Result<(GpuDevice, KernargPool), String> {
+    let mut devices = RETAINED_PM4_DEVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = devices.get(&ordinal) {
+        return Ok((cached.device.clone(), cached.host_pool.clone()));
+    }
+    let runtime = Runtime::initialize(load_symbols().map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    let device = runtime
+        .select_gpu(GpuSelector::Ordinal(ordinal))
+        .map_err(|error| error.to_string())?;
+    let host_pool = KernargPool::discover(&device).map_err(|error| error.to_string())?;
+    devices.insert(
+        ordinal,
+        RetainedPm4Device {
+            device: device.clone(),
+            host_pool: host_pool.clone(),
+            kernarg_pools: Vec::new(),
+        },
+    );
+    Ok((device, host_pool))
+}
+
+/// [`retained_kernarg_pool`] for the device at `ordinal`, decided (and logged)
+/// once per distinct policy input rather than once per prepare.
+fn retained_pm4_kernarg_pool(
+    ordinal: usize,
+    device: &GpuDevice,
+    host_pool: &KernargPool,
+    entry_acquire: Gfx11EntryAcquirePolicy,
+) -> KernargPool {
+    let requested = hipfire_config::process_value("HIPFIRE_PM4_KERNARG_POOL");
+    let mut devices = RETAINED_PM4_DEVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = devices.get(&ordinal) {
+        if let Some((_, _, pool)) = cached
+            .kernarg_pools
+            .iter()
+            .find(|(policy, key, _)| *policy == entry_acquire && *key == requested)
+        {
+            return pool.clone();
+        }
+    }
+    let pool = retained_kernarg_pool(device, host_pool, entry_acquire);
+    if let Some(cached) = devices.get_mut(&ordinal) {
+        cached
+            .kernarg_pools
+            .push((entry_acquire, requested, pool.clone()));
+    }
+    pool
 }
 
 impl Pm4WaitPolicy {
@@ -4401,7 +4906,7 @@ pub enum BindingRefreshReport {
 
 impl RecordedHipLaunch {
     /// Engine-declared dynamic kernarg fields for this launch.
-    pub(crate) fn declared_kernarg_bindings(&self) -> &[ReplayKernargBinding] {
+    pub fn declared_kernarg_bindings(&self) -> &[ReplayKernargBinding] {
         &self.declared_kernarg_bindings
     }
 }
@@ -4660,7 +5165,7 @@ fn write_kernarg_u32(
 }
 
 /// Opaque snapshot of one completed recording's per-launch kernarg blocks.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RecordedKernargSnapshot {
     entries: Vec<SnapshotEntry>,
 }
@@ -4687,7 +5192,7 @@ fn check_prepared_grid(device_name: &str, symbol: &str, grid: [u32; 3]) -> Resul
         .map_err(|error| format!("{symbol}: {}", error.message))
 }
 
-fn is_plausible_device_address(value: u64) -> bool {
+pub(crate) fn is_plausible_device_address(value: u64) -> bool {
     // Heuristic: real device pointers are at least page-aligned and in a
     // high virtual range. Small integers (positions, scales, sizes) are
     // < 1M or have low entropy. Use a conservative band that captures
@@ -5905,12 +6410,23 @@ pub struct ReplayController {
     /// program next to every recording and diffs its PM4 lowering against
     /// the prepared tape. Never changes the route.
     railgun_shadow: Option<railgun_shadow::RailgunShadow>,
+    /// Lab: host copy of the gfx11 command dwords of the last prepared single-queue PM4 tape (read-only
+    /// evidence for the owned route's Redline purity comparison; never read by the route).
+    #[cfg(feature = "lab")]
+    lab_ib_gfx11: Option<Vec<u32>>,
+    /// Lab: the same for a gfx12 single-queue tape (the parity census of the exact-gfx1201 owned route).
+    #[cfg(feature = "lab")]
+    lab_ib_gfx12: Option<Vec<u32>>,
     /// railgun M2 check mode (`HIPFIRE_RAILGUN_CHECK`): run by
     /// `Gpu::replay_pm4_routed`, parked here between steps.
     pub(crate) railgun_check: Option<Box<crate::railgun_check::CheckState>>,
     /// Count of PM4 programs prepared by this controller: the check mode's
     /// once-per-program weights verification keys on it.
     pm4_generation: u64,
+    /// HIPF-297 verify keys: the bitwise-identical eager verify routes
+    /// (lane-rows PM, router `_fast`, MoE down r4) may record into this
+    /// controller's tape. Only a secondary verify controller sets it.
+    verify_routes_recordable: bool,
 }
 
 /// Which executor the retained body uses on the next eligible forward.
@@ -5999,8 +6515,13 @@ impl ReplayController {
             window_effects: MemoryEffects::default(),
             g0_observation: None,
             railgun_shadow: railgun_shadow::RailgunShadow::from_config(),
+            #[cfg(feature = "lab")]
+            lab_ib_gfx11: None,
+            #[cfg(feature = "lab")]
+            lab_ib_gfx12: None,
             railgun_check: crate::railgun_check::CheckState::from_config().map(Box::new),
             pm4_generation: 0,
+            verify_routes_recordable: false,
         }
     }
 
@@ -6025,6 +6546,31 @@ impl ReplayController {
         // controller; the primary model controller retains its stricter cap.
         controller.max_recorded_launches = 8_192;
         controller
+    }
+
+    /// [`Self::new_manual_pm4`] with the automatic lifecycle: the model's
+    /// retained-body boundary opens the window and the commit closes it, as
+    /// for the AR controller. For a secondary verify-shape body (HIPF-297).
+    pub fn new_auto_pm4() -> Self {
+        let mut controller = Self::new_manual_pm4();
+        controller.auto_lifecycle = true;
+        controller
+    }
+
+    pub fn set_verify_routes_recordable(&mut self, on: bool) {
+        self.verify_routes_recordable = on;
+    }
+
+    /// Whether this controller admits the eager-only verify routes into its recording
+    /// ([`Self::set_verify_routes_recordable`]): true only for a Qwen4 verify key.
+    pub fn verify_routes_recordable(&self) -> bool {
+        self.verify_routes_recordable
+    }
+
+    /// A recording that must keep the incumbent kernels of the eager-only
+    /// verify routes (every recording, unless the controller admits them).
+    pub fn blocks_eager_verify_routes(&self) -> bool {
+        self.is_recording() && !self.verify_routes_recordable
     }
 
     /// Construct the AQL-packet twin of [`Self::new_manual_pm4`]. This exists
@@ -6178,6 +6724,20 @@ impl ReplayController {
         self.state
     }
 
+    /// Lab: the gfx11 command dwords of the last prepared single-queue PM4 tape (a host copy taken at
+    /// prepare time; read-only evidence, `None` before any prepare or on other architectures).
+    #[cfg(feature = "lab")]
+    pub fn lab_retained_pm4_gfx11_dwords(&self) -> Option<&[u32]> {
+        self.lab_ib_gfx11.as_deref()
+    }
+
+    /// Lab: the gfx12 command dwords of the last prepared single-queue PM4 tape (a host copy taken at prepare
+    /// time; read-only evidence, `None` before any prepare or on other architectures).
+    #[cfg(feature = "lab")]
+    pub fn lab_retained_pm4_gfx12_dwords(&self) -> Option<&[u32]> {
+        self.lab_ib_gfx12.as_deref()
+    }
+
     pub fn recorded_launches(&self) -> &[RecordedHipLaunch] {
         &self.recorded
     }
@@ -6195,6 +6755,16 @@ impl ReplayController {
     /// [`Self::mark_body_end`], or the whole window.
     pub fn retained_body_launches(&self) -> usize {
         self.body_end.unwrap_or(self.recorded.len())
+    }
+
+    /// Launches of the retained body recorded without a typed resource
+    /// contract (the untyped raw-snapshot path): a typed verify body has none.
+    pub fn untyped_body_launches(&self) -> usize {
+        self.recorded
+            .iter()
+            .take(self.retained_body_launches())
+            .filter(|launch| launch.accesses.is_none())
+            .count()
     }
 
     pub fn pm4_queue_policy(&self) -> QueuePolicy {
@@ -6674,7 +7244,7 @@ impl ReplayController {
         device_ordinal: usize,
         prefix: usize,
     ) -> Result<(usize, u32, u64), String> {
-        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, true)
+        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, true, None)
     }
 
     /// Position-aware variant: refuses to prepare unless
@@ -6686,7 +7256,16 @@ impl ReplayController {
         device_ordinal: usize,
         prefix: usize,
     ) -> Result<(usize, u32, u64), String> {
-        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, false)
+        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, false, None)
+    }
+
+    pub(crate) fn prepare_verify_pm4(
+        &mut self,
+        device_ordinal: usize,
+        prefix: usize,
+        queue: Option<&mut SerialPm4Queue>,
+    ) -> Result<(usize, u32, u64), String> {
+        self.prepare_pm4_prefix_inner(device_ordinal, prefix, false, false, queue)
     }
 
     /// Lower a captured prefix to a single GFX12 IB with per-dispatch timestamps.
@@ -6695,7 +7274,7 @@ impl ReplayController {
         device_ordinal: usize,
         prefix: usize,
     ) -> Result<(usize, u32, u64), String> {
-        self.prepare_pm4_prefix_inner(device_ordinal, prefix, true, true)
+        self.prepare_pm4_prefix_inner(device_ordinal, prefix, true, true, None)
     }
 
     fn prepare_pm4_prefix_inner(
@@ -6704,6 +7283,7 @@ impl ReplayController {
         prefix: usize,
         dispatch_profile: bool,
         allow_uncalibrated: bool,
+        serial_pm4_queue: Option<&mut SerialPm4Queue>,
     ) -> Result<(usize, u32, u64), String> {
         // `HIPFIRE_REDLINE_LEDGER_TIMING=1` (ledger on): prepare the per-dispatch
         // timestamp tape. Perturbing and recorded as such; off unless requested.
@@ -6723,11 +7303,7 @@ impl ReplayController {
             ));
         }
         self.refuse_effect_incomplete_window()?;
-        let runtime = Runtime::initialize(load_symbols().map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?;
-        let device = runtime
-            .select_gpu(GpuSelector::Ordinal(device_ordinal))
-            .map_err(|error| error.to_string())?;
+        let (device, pool) = retained_pm4_device(device_ordinal)?;
         let pm4_architecture = Pm4Architecture::from_device(&device)?;
         if dispatch_profile && pm4_architecture == Pm4Architecture::Gfx10 {
             return Err("per-dispatch PM4 profiling requires gfx11 or gfx12".to_owned());
@@ -6738,17 +7314,10 @@ impl ReplayController {
         let resource_limits_policy =
             gfx1151_resource_limits_policy(pm4_architecture, device.name());
         let entry_acquire_policy = gfx1151_entry_acquire_policy(pm4_architecture, device.name());
-        let pool = KernargPool::discover(&device).map_err(|error| error.to_string())?;
-        let kernarg_pool = retained_kernarg_pool(&device, &pool, entry_acquire_policy);
-        let mut executables = BTreeMap::<CodeObjectId, Executable>::new();
-        let mut resolved = BTreeMap::<(CodeObjectId, String), Kernel>::new();
+        let kernarg_pool =
+            retained_pm4_kernarg_pool(device_ordinal, &device, &pool, entry_acquire_policy);
         let mut kernels = Vec::with_capacity(prefix);
-        let mut kernargs = Vec::with_capacity(prefix);
-        let mut geometries = Vec::with_capacity(prefix);
-        let mut bound_explicit_lens = Vec::with_capacity(prefix);
-        let mut dynamic_gdn_frames = Vec::new();
-        let mut dynamic_grids = Vec::new();
-
+        let mut symbols = Vec::with_capacity(prefix);
         for launch in self.recorded.iter().take(prefix) {
             let artifact = launch.artifact.as_ref().ok_or_else(|| {
                 format!(
@@ -6756,29 +7325,35 @@ impl ReplayController {
                     launch.kernel
                 )
             })?;
-            let id = artifact.id();
-            if !executables.contains_key(&id) {
-                let executable = Executable::load(&device, artifact.image().clone())
-                    .map_err(|error| format!("load {artifact}: {error}"))?;
-                executables.insert(id, executable);
-            }
             let symbol = format!("{}.kd", launch.kernel);
-            let key = (id, symbol.clone());
-            if !resolved.contains_key(&key) {
-                let kernel = executables[&id]
-                    .kernel(&symbol)
-                    .map_err(|error| format!("resolve {symbol}: {error}"))?;
-                resolved.insert(key.clone(), kernel);
-            }
-            let kernel = resolved[&key].clone();
-            let metadata = kernel.metadata();
-            let mut kernarg = kernarg_pool
-                .allocate_for(metadata)
-                .map_err(|error| format!("allocate {symbol} kernarg: {error}"))?;
+            kernels.push(retained_pm4_kernel(
+                &device,
+                device_ordinal,
+                artifact,
+                &symbol,
+            )?);
+            symbols.push(symbol);
+        }
+        // One pool allocation for the whole tape; every dispatch's segment is a
+        // view into it, and the arena lives until the last view is dropped (the
+        // prepared replay owns them all, after its graph has quiesced).
+        let metadata = kernels.iter().map(Kernel::metadata).collect::<Vec<_>>();
+        let mut kernargs = kernarg_pool
+            .allocate_arena_for(&metadata)
+            .map_err(|error| format!("allocate {prefix} retained kernargs: {error}"))?;
+        let mut geometries = Vec::with_capacity(prefix);
+        let mut bound_explicit_lens = Vec::with_capacity(prefix);
+        let mut dynamic_gdn_frames = Vec::new();
+        let mut dynamic_grids = Vec::new();
+
+        for (index, launch) in self.recorded.iter().take(prefix).enumerate() {
+            let symbol = &symbols[index];
+            let metadata = metadata[index];
+            let kernarg = &mut kernargs[index];
             // Slice 1: typed segments re-encode from `ReplayBindings` (byte-
             // equal to the snapshot here); untyped segments copy the snapshot.
             let explicit_len = populate_gfx12_kernarg_bound(
-                &mut kernarg,
+                kernarg,
                 launch,
                 &self.replay_bindings,
                 metadata.kernarg_segment_size as usize,
@@ -6816,7 +7391,7 @@ impl ReplayController {
                     // Keep launch.grid replaced for geometry; dynamic_grids stores prepared_grid.
                 }
             }
-            check_prepared_grid(device.name(), &symbol, geometry_grid)?;
+            check_prepared_grid(device.name(), symbol, geometry_grid)?;
             let geometry = LaunchGeometry::from_hip_workgroups(geometry_grid, workgroup)
                 .map_err(|error| format!("{symbol}: {error}"))?;
             device
@@ -6833,10 +7408,8 @@ impl ReplayController {
                 } else {
                     launch.grid
                 };
-                dynamic_grids.push((kernargs.len(), binding, grid_to_store, launch.block));
+                dynamic_grids.push((index, binding, grid_to_store, launch.block));
             }
-            kernels.push(kernel);
-            kernargs.push(kernarg);
             geometries.push(geometry);
         }
         let mut scratch_rings = Pm4ScratchRings::for_kernels(pm4_architecture, &device, &kernels)?;
@@ -7274,6 +7847,11 @@ impl ReplayController {
                     }
                 }
             }
+            #[cfg(feature = "lab")]
+            {
+                self.lab_ib_gfx11 = commands.gfx11_dwords().map(<[u32]>::to_vec);
+                self.lab_ib_gfx12 = commands.gfx12_dwords().map(<[u32]>::to_vec);
+            }
             let command_dwords = commands.len_dwords();
             // HIPFIRE_REDLINE_IB_POOL=vmem: allocate the retained indirect
             // buffer from a GPU-agent (VRAM) pool so the command processor
@@ -7299,8 +7877,19 @@ impl ReplayController {
             } else {
                 None
             };
-            let graph =
-                commands.create_graph(&device, &pool, ib_pool.as_ref(), dispatch_profile)?;
+            let serial = serial_pm4_queue.filter(|_| {
+                !dispatch_profile_enabled()
+                    && !stream_accounting
+                    && !self.route_proof_log
+                    && self.railgun_shadow.is_none()
+            });
+            let graph = commands.create_graph(
+                &device,
+                &pool,
+                ib_pool.as_ref(),
+                dispatch_profile,
+                serial,
+            )?;
             (PreparedPm4Graph::Single(graph), command_dwords)
         } else {
             if self
@@ -7847,6 +8436,9 @@ impl ReplayController {
         if self.host_cpu_weights {
             return Err("the model owns CPU-executed (host) weights");
         }
+        if crate::owned_subst::scope_active() {
+            return Err("an M4b owned substitution scope is active");
+        }
         match self.state {
             ReplayState::Hip => return Err("replay backend is disabled"),
             ReplayState::Fallback => return Err("replay controller is in sticky fallback"),
@@ -8152,6 +8744,14 @@ impl ReplayController {
         if !self.is_recording() {
             return;
         }
+        // No owned object (an M4b hipcc owned variant or PM twin, or a pinned Halo-only PM object, by symbol or
+        // loaded digest) may enter a Redline tape: the recording is refused and the controller poisoned, so no
+        // tape becomes Ready.
+        let digest = artifact.as_ref().map(|a| a.id().to_hex());
+        if crate::owned_subst::is_redline_refused_object(kernel, digest.as_deref()) {
+            self.poison(format!("the recorder refuses the owned object {kernel}"));
+            return;
+        }
         let certified_effects = artifact
             .as_ref()
             .filter(|_| !embeds_unnamed_pointers(kernel))
@@ -8169,8 +8769,8 @@ impl ReplayController {
                     .collect::<Vec<_>>()
             });
         let certified = certified_effects.is_some();
-        let accesses =
-            recorded_resource_accesses(hip, kernel, kernarg, certified_effects.as_deref());
+        let pointers = resolve_launch_pointers(hip, kernel, kernarg, certified_effects.as_deref());
+        let accesses = pointers.accesses;
         if accesses.is_none() {
             self.unknown_effect_launches += 1;
         } else if certified {
@@ -8182,8 +8782,7 @@ impl ReplayController {
         // tape-global `ResourceId` now, while the allocations are live. Any
         // unresolvable slot (or unknown kernel) leaves the launch untyped on
         // the raw snapshot path — never a partial slot set.
-        let binding_layout =
-            self.build_binding_layout(hip, kernel, kernarg, certified_effects.as_deref());
+        let binding_layout = self.build_binding_layout(kernarg, pointers.slots);
         let before = self.recorded.len();
         self.record_hip_launch_with_accesses(
             kernel,
@@ -8284,12 +8883,10 @@ impl ReplayController {
     /// set: all slots resolve or the launch is untyped.
     fn build_binding_layout(
         &mut self,
-        hip: &HipRuntime,
-        kernel: &str,
         kernarg: &[u8],
-        certified_effects: Option<&[PointerEffect]>,
+        slots: Option<Vec<(usize, u64, u64, u64)>>,
     ) -> Option<LaunchBindingLayout> {
-        let slots = binding_pointer_slots(hip, kernel, kernarg, certified_effects)?;
+        let slots = slots?;
         let segment_size = u32::try_from(kernarg.len()).ok()?;
         let mut fields = Vec::with_capacity(slots.len());
         let mut bound = Vec::with_capacity(slots.len());
@@ -8812,14 +9409,14 @@ impl ReplayController {
             ReplayTransport::AqlPackets => None,
             ReplayTransport::Pm4Ib => match Pm4Architecture::from_name(arch) {
                 Err(_) => Some("retained PM4 has no register map for this arch"),
-                // ponytail: lift Gfx11 with HIPF-254 (after HIPF-253 gfx11 scratch);
-                // Gfx10 stays until gfx10 PM4 scratch exists.
+                // ponytail: the caller clears the flag per admitted arch (Qwen4: the RDNA3.5
+                // APUs; only gfx1151 has a parity run, HIPF-663); gfx1100 needs its own first.
                 Ok(Pm4Architecture::Gfx10 | Pm4Architecture::Gfx11)
                     if needs.gfx10_11_pm4_unvalidated =>
                 {
                     Some(
-                        "GFX10/GFX11 PM4 replay of this tape is unvalidated (scratch dispatch: \
-                         HIPF-253; decode parity vs HIP: HIPF-254)",
+                        "GFX10/GFX11 PM4 replay of this tape is unvalidated: decode parity vs \
+                         HIP is validated on exact gfx1151 only (HIPF-254, HIPF-663)",
                     )
                 }
                 Ok(_) => None,
@@ -9298,7 +9895,12 @@ mod tests {
         "softmax_f32",
         "moe_topk_renorm_k8",
         "moe_router_softmax_topk_k8_wave64",
+        "moe_router_softmax_topk_k8_wave64_bf16rt",
+        "moe_router_softmax_topk_k8_wave_bf16rt",
+        "hyper_write_norm_h2048_f32",
+        "hyper_norm_gate_k4_outputs_h2048_f32",
         "moe_router_softmax_topk_k8_wave64_exact",
+        "moe_router_softmax_topk_k8_wave64_exact_bf16rt",
         "moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate",
         "fused_silu_mul_mq_rotate",
         "gemv_hfq4g256_residual_sigmoid_scaled_gpu",
@@ -9321,6 +9923,7 @@ mod tests {
         "gemv_hfq4g256_moe_up_k8_indexed_k2048_gfx1151",
         "gemv_hfq4g256_moe_gate_up_k8_indexed_paired_waves_k2048_gfx1151",
         "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100",
+        "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
         "gemv_hfq4g256_moe_down_k8_indexed_batched_expanded",
         "gemv_hfq4g256_moe_down_k8_indexed_batched_expanded_cpol_slc",
         "gemv_hfq4g256_moe_down_k8_indexed_batched_expanded_row8_gfx1151",
@@ -10084,6 +10687,31 @@ mod tests {
         assert_eq!(expected_kernarg_bytes(kernel), Some(blob.len()));
     }
 
+    /// The DFlash2 layer-capture launch records typed (not on the raw snapshot path)
+    /// so a verify key's tape carries it: it reads the HC streams and writes the
+    /// capture rows.
+    #[test]
+    fn hc_mean_capture_keeps_padded_replay_contract() {
+        let kernel = "hc_mean_capture_f32";
+        let effects = pointer_effects(kernel).expect("hc mean capture contract");
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[0].offset, 0);
+        assert_eq!(effects[0].mode, RecordedAccessMode::Read);
+        assert_eq!(effects[1].offset, 8);
+        assert_eq!(effects[1].mode, RecordedAccessMode::Write);
+
+        let mut blob = hip_bridge::KernargBlob::new();
+        blob.push_ptr(std::ptr::null());
+        blob.push_ptr(std::ptr::null());
+        for _ in 0..6 {
+            blob.push_i32(0);
+        }
+        assert_eq!(blob.len(), 40, "explicit kernel arguments occupy 40 bytes");
+        blob.pad_to(16);
+        assert_eq!(blob.len(), 48, "recorded launches are padded to 16 bytes");
+        assert_eq!(expected_kernarg_bytes(kernel), Some(blob.len()));
+    }
+
     #[test]
     fn gqa_decode_attention_pairs_keep_padded_replay_contract() {
         for (tile, reduce) in [
@@ -10803,6 +11431,209 @@ mod tests {
         }
     }
 
+    // The Qwen4 A8 expert chain is recordable only with a typed contract per producer and GEMM
+    // entry: the padded recorded kernarg length is the real blob the launchers build.
+    #[test]
+    fn qwen4_a8_chain_symbols_have_resource_contracts() {
+        fn blob(ptrs: usize, scalars: usize) -> usize {
+            let mut b = hip_bridge::KernargBlob::new();
+            for _ in 0..ptrs {
+                b.push_ptr(std::ptr::null());
+            }
+            for _ in 0..scalars {
+                b.push_i32(0);
+            }
+            b.pad_to(16);
+            b.len()
+        }
+        let modes = |kernel: &str| -> Vec<(usize, RecordedAccessMode)> {
+            pointer_effects(kernel)
+                .unwrap_or_else(|| panic!("{kernel}: no pointer contract"))
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect()
+        };
+        use RecordedAccessMode::{Read, Write};
+        for kernel in ["mq_rotate_x_i8_gfx12", "mq_rotate_x_i8_gfx11"] {
+            assert_eq!(expected_kernarg_bytes(kernel), Some(blob(5, 2)));
+            assert_eq!(
+                modes(kernel),
+                [(0, Read), (8, Write), (16, Read), (24, Read), (32, Write)]
+            );
+        }
+        assert_eq!(
+            expected_kernarg_bytes("qwen4_moe_rotate128_i8"),
+            Some(blob(5, 3))
+        );
+        assert_eq!(
+            modes("qwen4_moe_rotate128_i8"),
+            [(0, Read), (8, Read), (16, Write), (24, Read), (32, Read)]
+        );
+        for planar in [false, true] {
+            for nt in crate::qwen4_moe_ep_a8::EP_A8_GATE_UP_NTS {
+                let kernel = crate::qwen4_moe_ep_a8::ep_a8_gate_up_symbol(planar, nt).unwrap();
+                assert_eq!(expected_kernarg_bytes(kernel), Some(blob(5, 6)), "{kernel}");
+                assert_eq!(
+                    modes(kernel),
+                    [(0, Read), (8, Read), (16, Read), (24, Read), (32, Write)]
+                );
+            }
+            for nt in crate::qwen4_moe_ep_a8::EP_A8_DOWN_NTS {
+                let kernel = crate::qwen4_moe_ep_a8::ep_a8_down_symbol(planar, nt).unwrap();
+                assert_eq!(expected_kernarg_bytes(kernel), Some(blob(5, 6)), "{kernel}");
+                assert_eq!(
+                    modes(kernel),
+                    [(0, Read), (8, Read), (16, Read), (24, Read), (32, Write)]
+                );
+            }
+        }
+    }
+
+    // The fused E256/top-8 router + scatter of the verify window records once per layer: its
+    // padded recorded kernarg length is the real blob the launcher builds, and its pointer
+    // effects name the logits read and the router / scatter table writes.
+    #[test]
+    fn moe_route_scatter_k8_wave_has_resource_contract() {
+        use RecordedAccessMode::{Read, Write};
+        let mut b = hip_bridge::KernargBlob::new();
+        for _ in 0..3 {
+            b.push_ptr(std::ptr::null());
+        }
+        b.push_i32(0);
+        b.push_i32(0);
+        for _ in 0..5 {
+            b.push_ptr(std::ptr::null());
+        }
+        b.push_i32(0);
+        b.push_i32(0);
+        b.pad_to(16);
+        for kernel in [
+            "moe_route_scatter_k8_wave",
+            "moe_route_scatter_k8_wave_bf16rt",
+            "moe_route_scatter_k8_wave64_exact",
+            "moe_route_scatter_k8_wave64_exact_bf16rt",
+        ] {
+            assert_eq!(expected_kernarg_bytes(kernel), Some(b.len()));
+            let modes: Vec<_> = pointer_effects(kernel)
+                .expect("fused route + scatter pointer contract")
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect();
+            assert_eq!(
+                modes,
+                [
+                    (0, Read),
+                    (8, Write),
+                    (16, Write),
+                    (32, Write),
+                    (40, Write),
+                    (48, Write),
+                    (56, Write),
+                    (64, Write),
+                ]
+            );
+        }
+    }
+
+    // The grouped BF16-input down combine twins carry a typed contract: the A8 verify window
+    // records the v2 entry once per layer.
+    #[test]
+    fn moe_down_combine_grouped_bf16in_has_resource_contract() {
+        use RecordedAccessMode::{Read, Write};
+        let mut b = hip_bridge::KernargBlob::new();
+        for _ in 0..4 {
+            b.push_ptr(std::ptr::null());
+        }
+        for _ in 0..4 {
+            b.push_i32(0);
+        }
+        b.pad_to(16);
+        for kernel in [
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_PM_GFX1201_SYMBOL,
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_PM_GFX1100_SYMBOL,
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_PM_GFX1151_SYMBOL,
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_PM_GFX1150_SYMBOL,
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL,
+        ] {
+            assert_eq!(expected_kernarg_bytes(kernel), Some(b.len()), "{kernel}");
+            let modes: Vec<_> = pointer_effects(kernel)
+                .unwrap_or_else(|| panic!("{kernel}: no pointer contract"))
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect();
+            assert_eq!(
+                modes,
+                [(0, Read), (8, Read), (16, Read), (24, Write)],
+                "{kernel}"
+            );
+        }
+    }
+
+    // QSA score and top-k selector contracts cover the embedded gfx1151 PeaceMaker images
+    // (which load without a Radiowave sidecar) and their hipcc twins.
+    #[test]
+    fn qsa_select_score_and_from_scores_have_resource_contracts() {
+        use RecordedAccessMode::{Read, Write};
+        let mut score_blob = hip_bridge::KernargBlob::new();
+        for _ in 0..3 {
+            score_blob.push_ptr(std::ptr::null());
+        }
+        for _ in 0..7 {
+            score_blob.push_i32(0);
+        }
+        score_blob.pad_to(16);
+        for kernel in [
+            "indexed_attention_select_scores_rows16_bf16_pm_gfx1151",
+            "indexed_attention_select_scores_rows32_bf16_pm_gfx1151",
+            "indexed_attention_select_scores_rows16_f32_pm_gfx1151",
+            "indexed_attention_select_scores_rows32_f32_pm_gfx1151",
+            "indexed_attention_select_scores_rows8_f32",
+            "indexed_attention_select_scores_rows16_f32",
+            "indexed_attention_select_scores_rows32_f32",
+            "indexed_attention_select_scores_rows8_bf16",
+            "indexed_attention_select_scores_rows16_bf16",
+            "indexed_attention_select_scores_rows32_bf16",
+        ] {
+            assert_eq!(
+                expected_kernarg_bytes(kernel),
+                Some(score_blob.len()),
+                "{kernel}"
+            );
+            let modes: Vec<_> = pointer_effects(kernel)
+                .unwrap_or_else(|| panic!("{kernel}: no pointer contract"))
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect();
+            assert_eq!(modes, [(0, Read), (8, Read), (16, Write)], "{kernel}");
+        }
+
+        let mut select_blob = hip_bridge::KernargBlob::new();
+        select_blob.push_ptr(std::ptr::null());
+        select_blob.push_i32(0);
+        select_blob.push_ptr(std::ptr::null());
+        for _ in 0..6 {
+            select_blob.push_i32(0);
+        }
+        select_blob.push_ptr(std::ptr::null());
+        select_blob.pad_to(16);
+        for kernel in [
+            "indexed_attention_select_from_scores_pm_gfx1151",
+            "indexed_attention_select_from_scores",
+        ] {
+            assert_eq!(
+                expected_kernarg_bytes(kernel),
+                Some(select_blob.len()),
+                "{kernel}"
+            );
+            let modes: Vec<_> = pointer_effects(kernel)
+                .unwrap_or_else(|| panic!("{kernel}: no pointer contract"))
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect();
+            assert_eq!(modes, [(0, Read), (16, Write), (48, Write)], "{kernel}");
+        }
+    }
+
     // Fail closed if an MQ4V2/MQ6V2 MoE kernel is admitted without a distinct
     // resource contract. V2 names must never silently fall through to V1.
     #[test]
@@ -10817,8 +11648,10 @@ mod tests {
         // as the generic gate_up, only workgroup/LDS/barrier removal differs.
         for symbol in [
             "gemv_mq4g256v2_moe_gate_up_k8_indexed",
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
             "gemv_mq6g256v2_moe_gate_up_k8_indexed",
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100",
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
             "gemv_mq4g256v2_moe_gate_up_k8_slots_gfx1100",
         ] {
             assert_eq!(expected_kernarg_bytes(symbol), Some(64));

@@ -35,13 +35,13 @@ use crate::arch_model::Inkling2Bundle;
 use crate::decode_serve::forward_plain_ar_gpu_taps;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
 use crate::gpu_prefill::{
-    forward_prefill_gpu_taps, prefill_chunk_rows, PrefillLogits, WindowSites,
+    forward_prefill_gpu_taps, prefill_chunk_rows, PrefillLogits, WindowDense, WindowSites,
 };
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTapSink, SpecTarget, SpecTargetGuard};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::any::Any;
-use verify_window::{HeadOut, Ticket, VerifyWindow, WindowRows, MAX_WINDOW_ROWS};
+use verify_window::{HeadOut, Ticket, VerifyWindow, WindowLease, WindowRows, MAX_WINDOW_ROWS};
 
 /// The scalar tap seam on the target forward.
 pub trait InklingTapForward {
@@ -128,10 +128,16 @@ pub trait InklingTapForward {
     }
     /// Open a window for `tokens` at `position` and run all its rows exactly
     /// (each row bitwise the one-row forward's), writing row `i`'s DSpark taps
-    /// to `taps` row `i`. Returns every row's greedy pick (and every row's
-    /// logits when `want_logits`). The committed prefix stays `[0, position)`
-    /// until [`Self::publish_window`] or [`Self::abort_window`]; on an error
-    /// no window is open and the state is untouched.
+    /// to `taps` row `i`. The requested output decides what comes back:
+    /// greedy (`want_logits == false`): every row's greedy pick in
+    /// [`WindowRows::picks`] and nothing else; sampled (`want_logits == true`):
+    /// no picks are required and no row is pulled eagerly: the rows are either
+    /// resident behind [`WindowRows::lease`] (read one at a time with
+    /// [`Self::read_window_logit_row`]) or, for a forward that keeps none,
+    /// downloaded in [`WindowRows::logits`]. The committed prefix stays
+    /// `[0, position)` until [`Self::publish_window`] or
+    /// [`Self::abort_window`]; on an error no window is open and the state is
+    /// untouched.
     fn forward_window(
         &mut self,
         _gpu: &mut Gpu,
@@ -141,6 +147,18 @@ pub trait InklingTapForward {
         _want_logits: bool,
     ) -> Result<WindowRows, String> {
         Err("inkling spec target: this forward has no batched window".into())
+    }
+    /// Row `row`'s unpadded logits of the open window `lease` names (replacing
+    /// `host`). Valid only while that window is open and not yet published,
+    /// aborted, trimmed or replaced; a stale lease is refused.
+    fn read_window_logit_row(
+        &mut self,
+        _gpu: &mut Gpu,
+        _lease: &WindowLease,
+        _row: usize,
+        _host: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        Err("inkling spec target: this forward keeps no resident window rows".into())
     }
     /// Keep the first `keep` rows of the open window: the committed prefix
     /// becomes `position + keep`, the rejected rows' state is undone.
@@ -164,6 +182,20 @@ pub struct InklingSpecTarget<F> {
     batched: bool,
 }
 
+/// Where the rows of an open sampled window are read from. Scoped to the
+/// outstanding verify's ticket: commit and abandon clear it.
+#[derive(Debug, Default)]
+pub enum LogitSource {
+    /// No rows requested (the greedy window, or no window).
+    #[default]
+    None,
+    /// Every row's unpadded logits, already on the host (a forward that keeps
+    /// no resident rows).
+    HostRows(Vec<Vec<f32>>),
+    /// The rows stay on the device; each is read on demand through the lease.
+    Resident(WindowLease),
+}
+
 /// The outstanding verify: `(window start, rows consumed)`, and for a batched
 /// window the rows it ran (not yet published, so `consumed` is the window's
 /// width and the target's own position still names the window start).
@@ -172,9 +204,9 @@ pub struct InklingSpecScratch {
     pending: Option<(usize, usize)>,
     /// The pending verify is an open batched window.
     windowed: bool,
-    /// Every row's logits of an open sampled window (row `i` served to the
-    /// lazy rejection walk once; the greedy window keeps none).
-    rows: WindowRows,
+    /// The rows of an open sampled window (row `i` served to the lazy
+    /// rejection walk as it asks; the greedy window keeps none).
+    source: LogitSource,
 }
 
 impl SpecScratch for InklingSpecScratch {
@@ -187,7 +219,7 @@ impl SpecScratch for InklingSpecScratch {
     fn clear(&mut self) {
         self.pending = None;
         self.windowed = false;
-        self.rows = WindowRows::default();
+        self.source = LogitSource::None;
     }
 }
 
@@ -295,9 +327,12 @@ impl<F: InklingTapForward> InklingSpecTarget<F> {
 
     /// Run `block` as one exact batched window at `position`: all rows run, the
     /// committed prefix stays `position` until [`SpecTarget::commit_prefix`]
-    /// publishes the accepted prefix. Returns every row's pick; with
-    /// `want_logits` the rows' logits stay in the scratch for the lazy
-    /// rejection walk.
+    /// publishes the accepted prefix. Validates the REQUESTED output only:
+    /// greedy (`want_logits == false`) must return one pick per row; sampled
+    /// must return a source for exactly this window's rows (a lease naming
+    /// `position` and `block.len()` rows, or one host row per block row) and no
+    /// picks are needed. The rows stay behind that source for the lazy
+    /// rejection walk; none is pulled here.
     fn window(
         &mut self,
         gpu: &mut Gpu,
@@ -312,28 +347,53 @@ impl<F: InklingTapForward> InklingSpecTarget<F> {
         if sc.pending.is_some() {
             return Err("inkling spec target: verify while another is uncommitted".into());
         }
-        if block.len() < 2
-            || block.len() > MAX_WINDOW_ROWS
-            || capture.buf.size() < block.len() * TAP_ROW * 4
-        {
+        let n = block.len();
+        if n < 2 || n > MAX_WINDOW_ROWS || capture.buf.size() < n * TAP_ROW * 4 {
             return Err("inkling spec target: window block or capture size out of range".into());
         }
         let mut rows = self
             .fwd
             .forward_window(gpu, block, position, capture, want_logits)?;
-        if rows.picks.len() != block.len() || (want_logits && rows.logits.len() != block.len()) {
-            let _ = self.fwd.abort_window(gpu);
-            return Err(format!(
-                "inkling spec target: the window returned {} picks / {} logit rows for {} rows",
-                rows.picks.len(),
-                rows.logits.len(),
-                block.len()
-            ));
-        }
+        let checked = if want_logits {
+            match rows.lease {
+                Some(l) if !rows.logits.is_empty() => Err(format!(
+                    "the window returned both a lease ({} rows) and {} host rows",
+                    l.rows(),
+                    rows.logits.len()
+                )),
+                Some(l) if l.start() != position || l.rows() != n => Err(format!(
+                    "the window's lease names {} rows at {}, not {n} rows at {position}",
+                    l.rows(),
+                    l.start()
+                )),
+                Some(l) => Ok(LogitSource::Resident(l)),
+                None if rows.logits.len() == n => {
+                    Ok(LogitSource::HostRows(std::mem::take(&mut rows.logits)))
+                }
+                None => Err(format!(
+                    "the window returned {} logit rows and no lease for {n} rows",
+                    rows.logits.len()
+                )),
+            }
+        } else if rows.picks.len() == n {
+            Ok(LogitSource::None)
+        } else {
+            Err(format!(
+                "the window returned {} picks for {n} rows",
+                rows.picks.len()
+            ))
+        };
+        let source = match checked {
+            Ok(source) => source,
+            Err(e) => {
+                let _ = self.fwd.abort_window(gpu);
+                return Err(format!("inkling spec target: {e}"));
+            }
+        };
         let picks = std::mem::take(&mut rows.picks);
-        sc.pending = Some((position, block.len()));
+        sc.pending = Some((position, n));
         sc.windowed = true;
-        sc.rows = rows;
+        sc.source = source;
         Ok(picks)
     }
 }
@@ -550,14 +610,32 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
             let Some((start, n)) = sc.pending else {
                 return Err("inkling spec target: a window flag without a window".into());
             };
-            if start != position || row >= n || sc.rows.logits.len() != n {
+            if start != position || row >= n {
                 return Err(format!(
                     "inkling spec target: window row {row} outside the {n}-row window at {start}"
                 ));
             }
-            logits.clear();
-            logits.extend_from_slice(&sc.rows.logits[row]);
-            return Ok(());
+            return match &sc.source {
+                LogitSource::Resident(lease) => {
+                    if lease.start() != start || lease.rows() != n {
+                        return Err(format!(
+                            "inkling spec target: the window's lease names {} rows at {}, not {n} at {start}",
+                            lease.rows(),
+                            lease.start()
+                        ));
+                    }
+                    let lease = *lease;
+                    self.fwd.read_window_logit_row(gpu, &lease, row, logits)
+                }
+                LogitSource::HostRows(rows) if rows.len() == n => {
+                    logits.clear();
+                    logits.extend_from_slice(&rows[row]);
+                    Ok(())
+                }
+                LogitSource::HostRows(_) | LogitSource::None => Err(format!(
+                    "inkling spec target: the {n}-row window at {start} holds no rows to serve"
+                )),
+            };
         }
         match (row, sc.pending) {
             (0, None) => {}
@@ -598,7 +676,7 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
         };
         if sc.windowed {
             sc.windowed = false;
-            sc.rows = WindowRows::default();
+            sc.source = LogitSource::None;
             if start != position || accept_len + 1 > consumed {
                 // A window that cannot publish is aborted so the state stays
                 // the entry state (the error is the caller's to surface).
@@ -627,7 +705,7 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
             // An open batched window is undone exactly from its journal.
             sc.windowed = false;
             sc.pending = None;
-            sc.rows = WindowRows::default();
+            sc.source = LogitSource::None;
             return self.fwd.abort_window(gpu);
         }
         // The walk's rows are committed target state; without a snapshot of
@@ -705,11 +783,26 @@ const COPY_WINDOW_SITES: WindowSites = WindowSites {
     head: true,
 };
 
+/// The dense tile the served window tape records: the hipcc tile (no PeaceMaker object in the
+/// recording). The PeaceMaker tile can be recorded only by tests.
+const SERVED_WINDOW_DENSE: WindowDense = WindowDense::Hipcc;
+
 /// Allocate the load's batched verify window (journal arena for windows of up
 /// to [`MAX_WINDOW_ROWS`] rows, every site on its exact tile) into the GPU
-/// state, for the explicit route's n-gram copy lane. Returns the arena's
-/// device bytes. Idempotent.
-pub fn attach_copy_window(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> Result<u64, String> {
+/// state, for the explicit route's n-gram copy lane and the learned drafts'
+/// blocks. Returns the arena's device bytes. Idempotent.
+///
+/// With `tape` on (the typed `speculation.inkling_window_tape` load key; `auto`, the default, turns it on for the DFlash 2 route on gfx1201) the load also opts its full eight-row windows in to the retained window tape
+/// ([`VerifyWindow::enable_tape`]). The arch and the frozen body are admitted or refused
+/// here; the retained PM4 route (which the daemon configures after the load) at the first
+/// window. A refusal is a typed reason the turn's proof line reports and leaves the eager
+/// window serving every window. With `tape` off nothing below runs: the window is the one
+/// it always was.
+pub fn attach_copy_window(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    tape: bool,
+) -> Result<u64, String> {
     if let Some(w) = bundle
         .gpu_state
         .as_ref()
@@ -719,6 +812,16 @@ pub fn attach_copy_window(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> Result<
     }
     let mut window = VerifyWindow::new(bundle, gpu, MAX_WINDOW_ROWS)?;
     window.set_sites(Some(COPY_WINDOW_SITES));
+    if tape {
+        match window.enable_tape(bundle, gpu, SERVED_WINDOW_DENSE) {
+            Ok(()) => eprintln!(
+                "[inkling2] window tape: requested (full eight-row verify windows run the retained PM4 window tape once the load's PM4 route is admitted, at the first window)"
+            ),
+            Err(why) => eprintln!(
+                "[inkling2] window tape: refused ({why}); the eager window serves every window"
+            ),
+        }
+    }
     let bytes = window.bytes();
     bundle
         .gpu_state
@@ -726,6 +829,14 @@ pub fn attach_copy_window(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> Result<
         .ok_or("inkling2: the copy window needs the GPU state")?
         .spec_window = Some(window);
     Ok(bytes)
+}
+
+/// The window tape's served-route evidence of a load (`None` before a verify window is
+/// attached, or while a request holds it): cumulative counters, for a per-turn delta
+/// ([`verify_window::WindowTapeReport::proof_since`]).
+pub fn window_tape_report(bundle: &Inkling2Bundle) -> Option<verify_window::WindowTapeReport> {
+    let window = bundle.gpu_state.as_ref()?.spec_window.as_ref()?;
+    Some(window.tape_report(crate::decode_serve::window_stats(bundle)))
 }
 
 impl BundleTapForward {
@@ -875,8 +986,10 @@ impl InklingTapForward for BundleTapForward {
             .as_mut()
             .ok_or("inkling spec target: no batched window attached")?;
         let ticket = w.prepare(&mut self.bundle, gpu, position, tokens)?;
+        // Greedy: the device argmax, 32 B back. Sampled: the rows stay resident
+        // and are read one at a time as the rejection walk asks.
         let head = if want_logits {
-            HeadOut::AllLogits
+            HeadOut::RowsOnDemand
         } else {
             HeadOut::Picks
         };
@@ -884,6 +997,19 @@ impl InklingTapForward for BundleTapForward {
         let rows = w.enqueue(&mut self.bundle, gpu, &ticket, head, Some(taps))?;
         self.ticket = Some((ticket, false));
         Ok(rows)
+    }
+
+    fn read_window_logit_row(
+        &mut self,
+        gpu: &mut Gpu,
+        lease: &WindowLease,
+        row: usize,
+        host: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        let (Some(w), Some((_, false))) = (self.window.as_ref(), self.ticket.as_ref()) else {
+            return Err("inkling spec target: no unpublished window to read a row from".into());
+        };
+        w.read_logit_row(gpu, lease, row, host)
     }
 
     fn publish_window(&mut self, gpu: &mut Gpu, keep: usize) -> Result<(), String> {

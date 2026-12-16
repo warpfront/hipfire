@@ -3064,8 +3064,27 @@ pub const MOE_SOFTMAX_TOPK_K8_SRC: &str =
     include_str!("../../../kernels/src/moe_softmax_topk_k8.hip");
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC: &str =
     include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64.hip");
+/// BF16-recipe twin of [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC`]: the same source
+/// with `ROUTER_BF16RT` defined, which rounds each logit through BF16 as
+/// it is read and each stored top-k weight, exactly like the Qwen4 BF16 decode
+/// chain's `bf16_round_trip_f32` launches before and after the router. Export
+/// `moe_router_softmax_topk_k8_wave64_bf16rt`.
+pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_BF16RT_SRC: &str = concat!(
+    "#define ROUTER_BF16RT 1\n",
+    "#define moe_router_softmax_topk_k8_wave64 moe_router_softmax_topk_k8_wave64_bf16rt\n",
+    include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64.hip")
+);
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC: &str =
     include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64_exact.hip");
+/// BF16-recipe twin of [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC`]: the same source with
+/// `ROUTER_EXACT_BF16RT` defined, which rounds each logit through BF16 as it is read and each
+/// stored top-k weight, exactly like the Qwen4 BF16 chain's `bf16_round_trip_f32` launches before
+/// and after the router. Export `moe_router_softmax_topk_k8_wave64_exact_bf16rt`.
+pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC: &str = concat!(
+    "#define ROUTER_EXACT_BF16RT 1\n",
+    "#define HIPFIRE_ROUTER_EXACT_KERNEL moe_router_softmax_topk_k8_wave64_exact_bf16rt\n",
+    include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64_exact.hip")
+);
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SHARED_SILU_MQ_ROTATE_SRC: &str = concat!(
     "#define HIPFIRE_ROUTER_SHARED_SILU_MQ_ROTATE 1\n",
     "#define HIPFIRE_ROUTER_EXACT_KERNEL moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate\n",
@@ -3087,6 +3106,17 @@ pub const MOE_TOPK_RENORM_K8_SRC: &str =
 /// Same per-block algorithm; one workgroup per token row.
 pub const MOE_TOPK_RENORM_K8_BATCHED_SRC: &str =
     include_str!("../../../kernels/src/moe_topk_renorm_k8_batched.hip");
+/// BF16-recipe twin of the wave-per-row symbol of [`MOE_TOPK_RENORM_K8_BATCHED_SRC`]
+/// (`moe_router_softmax_topk_k8_wave`): the same source with
+/// `ROUTER_WAVE_BF16RT` defined, which rounds each logit through BF16 as
+/// it is loaded and each stored top-k weight, exactly like the Qwen4 BF16 chain's
+/// `bf16_round_trip_f32` launches before and after the router. Export
+/// `moe_router_softmax_topk_k8_wave_bf16rt`.
+pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE_BF16RT_SRC: &str = concat!(
+    "#define ROUTER_WAVE_BF16RT 1\n",
+    "#define moe_router_softmax_topk_k8_wave moe_router_softmax_topk_k8_wave_bf16rt\n",
+    include_str!("../../../kernels/src/moe_topk_renorm_k8_batched.hip")
+);
 /// Batched top-10 companion used by the sealed Qwen4 prefill route.  It
 /// consumes already-softmaxed/sigmoid scores and applies renormalization once.
 pub const MOE_TOPK_RENORM_TOP10_BATCHED_SRC: &str =
@@ -3137,6 +3167,17 @@ pub const GEMV_MQ4G128V2_MOE_DOWN_TOP10_INDEXED_BATCHED_EXPANDED_SRC: &str =
 /// `gemv_mq4g128v2_moe_ninepath_d4`.
 pub const GEMV_MQ4G128V2_MOE_NINEPATH_D4_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq4g128v2_moe_ninepath_d4.hip");
+
+/// BF16-recipe twin of [`GEMV_MQ4G128V2_MOE_NINEPATH_D4_SRC`]: the same source
+/// with `HIPFIRE_MQ4G128V2_NINEPATH_BF16RT` defined, which rounds the rotated
+/// activation and every slot's down output to BF16 exactly like the BF16
+/// decode chain's `bf16_round_trip_f32` launches. Export
+/// `gemv_mq4g128v2_moe_ninepath_d4_bf16rt`.
+pub const GEMV_MQ4G128V2_MOE_NINEPATH_D4_BF16RT_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4G128V2_NINEPATH_BF16RT 1\n",
+    "#define HIPFIRE_MQ4G128V2_NINEPATH_KERNEL gemv_mq4g128v2_moe_ninepath_d4_bf16rt\n",
+    include_str!("../../../kernels/src/gemv_mq4g128v2_moe_ninepath_d4.hip")
+);
 
 /// Exact K640/top-10 QT53 indexed down: the original 48-byte ABI, wave32
 /// reduction, flat output and asymmetric scale/zero arithmetic. The generic
@@ -3627,6 +3668,17 @@ pub const GEMV_MQ6G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC: &str = concat
 pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip");
 
+/// BF16-recipe twin of [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC`]: the same
+/// source with `MQ4V2_GATE_UP_BF16RT` defined, which rounds both stored
+/// accumulators through BF16 in the store, exactly like the Qwen4 BF16 decode
+/// chain's two `bf16_round_trip_f32` launches over `y_gate` / `y_up`. Export
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt`.
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BF16RT_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt\n",
+    "#define MQ4V2_GATE_UP_BF16RT 1\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
+);
+
 /// Exact-shape gfx1100 MQ4G256V2 MoE gate_up specialization: drop LDS x
 /// staging and the dead-workgroup barrier while keeping one-wave/row
 /// arithmetic identical to [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC`].
@@ -3635,6 +3687,34 @@ pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC: &str =
 pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC: &str = concat!(
     "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100\n",
     "#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
+);
+
+/// Exact-shape gfx1201 twin of
+/// [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC`]: the same
+/// translation unit with the same `HIPFIRE_MQ4V2_GATE_UP_NOLDS` arm (no LDS x
+/// staging, no barrier, dead rows exit before any work), so the per-lane
+/// arithmetic is the incumbent's expression for expression. Symbol
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201`; the host
+/// selects it on exact gfx1201 for M=1024, K=2048 (Qwen4 35B-A3B one-row
+/// decode).
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201\n",
+    "#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
+);
+
+/// BF16-recipe twin of
+/// [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC`]: the same
+/// no-LDS arm with `MQ4V2_GATE_UP_BF16RT` defined, so both stored
+/// accumulators are rounded through BF16 in the store. Symbol
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201`; the host
+/// selects it on exact gfx1201 for M=1024, K=2048 where the plain launcher takes
+/// the no-LDS arm.
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_BF16RT_GFX1201_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201\n",
+    "#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1\n",
+    "#define MQ4V2_GATE_UP_BF16RT 1\n",
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
 );
 
@@ -4426,6 +4506,131 @@ pub const MOE_ROUTE_SCATTER_WIDE_SRC: &str = concat!(
     include_str!("../../../kernels/src/qwen4_moe_scatter_fused_k8.hip"),
     include_str!("../../../kernels/src/moe_route_scatter_wide.gfx1201.hip")
 );
+/// Header of the wave-per-row router kernel inside [`MOE_TOPK_RENORM_K8_BATCHED_SRC`] that
+/// [`moe_route_scatter_k8_wave_src`] turns into the device function `moe_router_k8_wave_body`.
+const MOE_ROUTER_K8_WAVE_KERNEL_HEADER: &str = concat!(
+    "extern \"C\" __launch_bounds__(WAVE_ROWS * 32)\n",
+    "__global__ void moe_router_softmax_topk_k8_wave(\n",
+);
+/// Fused Qwen4 E256/top-8 router + grouped scatter in one single-CTA launch (exact gfx1201,
+/// 1..=8 rows; the 35B-A3B verify window). The module is [`MOE_TOPK_RENORM_K8_BATCHED_SRC`] with
+/// ONLY the header of `moe_router_softmax_topk_k8_wave` rewritten to the device function
+/// `moe_router_k8_wave_body` (the body text is the incumbent kernel's, so the router bytes are the
+/// incumbent's by construction), then the scatter body of [`MOE_SCATTER_FUSED_TOP10_SRC`]'s source
+/// and the fused entry `moe_route_scatter_k8_wave`, which runs one after the other behind a
+/// workgroup barrier; no arithmetic is new.
+pub fn moe_route_scatter_k8_wave_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        assert_eq!(
+            MOE_TOPK_RENORM_K8_BATCHED_SRC
+                .matches(MOE_ROUTER_K8_WAVE_KERNEL_HEADER)
+                .count(),
+            1,
+            "the wave router kernel header drifted from the source"
+        );
+        let router = MOE_TOPK_RENORM_K8_BATCHED_SRC.replacen(
+            MOE_ROUTER_K8_WAVE_KERNEL_HEADER,
+            "__device__ __forceinline__ void moe_router_k8_wave_body(\n",
+            1,
+        );
+        let mut src = router;
+        src.push('\n');
+        src.push_str(include_str!(
+            "../../../kernels/src/qwen4_moe_scatter_fused_k8.hip"
+        ));
+        src.push('\n');
+        src.push_str(include_str!(
+            "../../../kernels/src/moe_route_scatter_k8_wave.gfx1201.hip"
+        ));
+        src
+    });
+    &SRC
+}
+/// BF16-recipe twin of [`moe_route_scatter_k8_wave_src`]: the same assembled module with
+/// `ROUTER_WAVE_BF16RT` defined (the router body rounds each logit through BF16 as it loads it and
+/// each stored top-k weight, exactly like [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE_BF16RT_SRC`]) and the
+/// fused entry exported as `moe_route_scatter_k8_wave_bf16rt`. The scatter phase is unchanged.
+pub fn moe_route_scatter_k8_wave_bf16rt_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "#define ROUTER_WAVE_BF16RT 1\n#define moe_route_scatter_k8_wave moe_route_scatter_k8_wave_bf16rt\n{}",
+            moe_route_scatter_k8_wave_src()
+        )
+    });
+    &SRC
+}
+/// Header of the one-row kernel in [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC`] that
+/// [`moe_route_scatter_k8_wave64_exact_src`] turns into the device function
+/// `moe_router_k8_wave64_exact_body`.
+const MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER: &str = concat!(
+    "extern \"C\" __launch_bounds__(64, 4)\n",
+    "__global__ void HIPFIRE_ROUTER_EXACT_KERNEL(\n",
+);
+/// The kernel's lane index line (with the declaration after it, which makes it unique: the shared
+/// SwiGLU rotation device function carries the same `lane` line); in the fused launch a wave is
+/// one of eight in the workgroup, so the lane is wave-relative.
+const MOE_ROUTER_WAVE64_EXACT_LANE_LINE: &str =
+    "    const int lane = threadIdx.x;\n    float prob[ROUTER_EXACT_PER_LANE];\n";
+/// Fused Qwen4 E256/top-8 router + grouped scatter in one single-CTA launch (exact gfx1151,
+/// 1..=8 rows; the 35B-A3B verify window). The module is
+/// [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC`] with ONLY the header of its kernel rewritten to
+/// the device function `moe_router_k8_wave64_exact_body` and its `lane` line made wave-relative
+/// (`threadIdx.x & 63`; the body text is the incumbent kernel's, so the router bytes are the
+/// incumbent's by construction, one row per wave64), then the scatter body of
+/// [`QWEN4_MOE_SCATTER_FUSED_K8_SRC`] (the text gfx1151 launches for `moe_scatter_fused_k8`) and
+/// the fused entry `moe_route_scatter_k8_wave64_exact`, which runs one after the other behind a
+/// workgroup barrier; no arithmetic is new.
+pub fn moe_route_scatter_k8_wave64_exact_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let router = MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC;
+        assert_eq!(
+            router
+                .matches(MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER)
+                .count(),
+            1,
+            "the wave64 exact router kernel header drifted from the source"
+        );
+        assert_eq!(
+            router.matches(MOE_ROUTER_WAVE64_EXACT_LANE_LINE).count(),
+            1,
+            "the wave64 exact router lane line drifted from the source"
+        );
+        let router = router
+            .replacen(
+                MOE_ROUTER_WAVE64_EXACT_KERNEL_HEADER,
+                "__device__ __forceinline__ void moe_router_k8_wave64_exact_body(\n",
+                1,
+            )
+            .replacen(
+                MOE_ROUTER_WAVE64_EXACT_LANE_LINE,
+                "    const int lane = threadIdx.x & 63;\n    float prob[ROUTER_EXACT_PER_LANE];\n",
+                1,
+            );
+        let mut src = router;
+        src.push('\n');
+        src.push_str(QWEN4_MOE_SCATTER_FUSED_K8_SRC);
+        src.push('\n');
+        src.push_str(include_str!(
+            "../../../kernels/src/moe_route_scatter_k8_wave64_exact.gfx1151.hip"
+        ));
+        src
+    });
+    &SRC
+}
+/// BF16-recipe twin of [`moe_route_scatter_k8_wave64_exact_src`]: the same assembled module with
+/// `ROUTER_EXACT_BF16RT` defined (the router body rounds each logit through BF16 as it loads it
+/// and each stored top-k weight, exactly like [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_BF16RT_SRC`])
+/// and the fused entry exported as `moe_route_scatter_k8_wave64_exact_bf16rt`. The scatter phase is
+/// unchanged.
+pub fn moe_route_scatter_k8_wave64_exact_bf16rt_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "#define ROUTER_EXACT_BF16RT 1\n#define moe_route_scatter_k8_wave64_exact moe_route_scatter_k8_wave64_exact_bf16rt\n{}",
+            moe_route_scatter_k8_wave64_exact_src()
+        )
+    });
+    &SRC
+}
 /// Opt-in Qwen4 symmetric IU4 MoE route (fn-moe-sym, gfx1151 and gfx1201),
 /// separately named modules; no incumbent module is extended.
 /// gfx1151 hipcc GEMMs (byte-oracle anchors, not launched by the route) and the gfx1151
@@ -5074,6 +5279,17 @@ pub const MOE_SCATTER_FUSED_K8_SRC: &str =
 /// exact-gfx1201 `moe_scatter_fused_k8` launcher selects it for large slot counts.
 pub const MOE_SCATTER_STABLE_K8_SRC: &str =
     include_str!("../../../kernels/src/moe_scatter_stable_k8.hip");
+/// Inkling-2 blocked-prefill router, gfx12: F16 projection, sigmoid + bias
+/// score, ordered top-8, renormalised weights and scatter histogram in one
+/// launch, then the stable placement in a second
+/// ([`crate::Gpu::inkling2_router_prefill_fused`]).
+pub const INKLING2_ROUTER_FUSED_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_router_fused_gfx12.hip");
+/// Inkling-2 blocked-prefill expert producers, gfx1201 (expert-sorted gate/up producer and SiTU down producer,
+/// byte-identical twins of `ink_pf_rotate_awq_slots_i8` and `ffn_situ_grouped_rotate_i8_gfx1201`);
+/// launched by the arch crate's `gpu_prefill.rs`.
+pub const INKLING2_PREFILL_PRODUCERS_GFX1201_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_prefill_producers_gfx1201.hip");
 /// `moe_scatter_fused_k8.hip` as #774 left it (block-wide scan on gfx1151).
 /// The shipped k8 module compiles it on gfx1151 only
 /// ([`moe_scatter_fused_k8_src`]); Qwen4's top-10 alias always does.
@@ -7862,6 +8078,11 @@ pub const QWEN4_DECODE_HEAD_FUSE_SRC: &str =
 /// outputs). Standalone source.
 pub const QWEN4_GEMV_BF16_XF32_OTILE_SRC: &str =
     include_str!("../../../kernels/src/qwen4_gemv_bf16_xf32_otile.hip");
+/// Module `qwen4_gemv_q8g` (exact gfx1201): the Q8G256 decode-copy GEMVs of the Qwen4-35B-A3B
+/// HC mixers (K-split HC down with the HC activation epilogue, plain rows GEMV) for one to eight
+/// activation rows, and the BF16 -> Q8G256 requantizer. Every output row is bitwise the R = 1
+/// launch's on that activation row. Standalone source.
+pub const QWEN4_GEMV_Q8G_SRC: &str = include_str!("../../../kernels/src/qwen4_gemv_q8g.hip");
 /// Module `qwen4_gemv_bf16_xf32_lane_allrows` (on for exact gfx1201 and gfx942 only):
 /// `gemv_bf16_xf32_k4_rows_lane_t8`, the HC k4 rows GEMV of 9..=64
 /// rows (the lane step's all-rows HC read down / write gates) in ONE launch, grid
@@ -7876,15 +8097,30 @@ pub const QWEN4_GEMV_BF16_XF32_LANE_ALLROWS_SRC: &str =
 /// Standalone source.
 pub const QWEN4_GEMV_BF16_XF32_ALLROWS_SRC: &str =
     include_str!("../../../kernels/src/qwen4_gemv_bf16_xf32_allrows.gfx1201.hip");
+/// Module `qwen4_gemv_bf16_xf32_dec35` (exact gfx1201): the Qwen4 35B-A3B single-token BF16 decode
+/// GEMVs specialised on their shapes: `gemv_bf16_xf32_k4_k8192_dec` (HC down and block-inject,
+/// K = 8192), `gemv_bf16_xf32_x4_k2048_dec` (router, selector, shared gate/up and the PLE
+/// projections, K = 2048) and `gemv_bf16_xf32_bf16_scaled_add_k512_dec` (shared-expert down, K =
+/// 512). Each output is bitwise the incumbent `qwen4_gemv_bf16_xf32` / `gemv_bf16_xf32` entry's
+/// (same per-lane chains, fold, pairing tree and epilogue). Standalone source.
+pub const QWEN4_GEMV_BF16_XF32_DEC35_SRC: &str =
+    include_str!("../../../kernels/src/qwen4_gemv_bf16_xf32_dec35.gfx1201.hip");
+/// Module `qwen4_hyper_write_norm_h2048` (exact gfx1201 and exact gfx1151): `hyper_write_norm_h2048_f32`, the
+/// `hyper_write_norm_f32` HC write + next-read norm (+ next write's k4 gate quarters, + absorbed
+/// clear) of `qwen4_gemv_bf16_xf32.hip` at the Qwen4 35B stream width (hidden 2048). Same
+/// expressions and orders at eight columns per thread; standalone source.
+pub const QWEN4_HYPER_WRITE_NORM_H2048_SRC: &str =
+    include_str!("../../../kernels/src/qwen4_hyper_write_norm_h2048.gfx1201.hip");
 /// Module `qsa_pooled_bf16_mirror` (`HIPFIRE_QWEN4_QSA_POOLED_BF16`, exact
 /// gfx1151): `qsa_pooled_f32_to_bf16_mirror`, the lossless high-half copy of
 /// the BF16-rounded F32 pooled index keys, and the lab exactness probe
 /// `qsa_pooled_f32_low_nonzero_count`.
 pub const QSA_POOLED_BF16_MIRROR_SRC: &str =
     include_str!("../../../kernels/src/qsa_pooled_bf16_mirror.hip");
-/// Module `qsa_decode_splitk` (exact gfx1151; F32 K/V, head_dim 256, 1..8 rows, eager
-/// only): split-K QSA decode attention, `qsa_decode_splitk_partial_f32` plus
-/// `qsa_decode_splitk_combine_f32`. KLD-gated, not bit-exact.
+/// Module `qsa_decode_splitk` (F32 K/V on exact gfx1151, head_dim 256, 1..8 rows, eager
+/// only: `qsa_decode_splitk_partial_f32`; fp8 K/V with eight query heads per KV head on
+/// exact gfx1201, recorded or eager: `qsa_decode_splitk_partial_fp8`): split-K QSA decode
+/// attention, each partial plus `qsa_decode_splitk_combine_f32`. KLD-gated, not bit-exact.
 pub const QSA_DECODE_SPLITK_SRC: &str = include_str!("../../../kernels/src/qsa_decode_splitk.hip");
 /// Module `qsa_decode_splitkv_q8` (exact gfx1151 and gfx1100; q8 K/V, 24 query heads over 2 KV heads,
 /// head_dim 256, 1..=`few_row_limit` rows, eager only): split-KV QSA decode
@@ -7898,6 +8134,13 @@ pub const TOPK8_RESCORE_MQ6G256V2_SRC: &str = concat!(
     "#define HIPFIRE_TOPK8_RESCORE 1\n",
     include_str!("../../../kernels/src/topk8_select.hip"),
     include_str!("../../../kernels/src/qwen4_gemv_mq6g256v2.hip")
+);
+/// The MQ6G256V2 draft-head re-score at K = 2048 (the Qwen4-35B-A3B head,
+/// `Gpu::topk8_rescore_k`): `topk8_rescore_mq6g256v2_k2048`.
+pub const TOPK8_RESCORE_MQ6G256V2_K2048_SRC: &str = concat!(
+    include_str!("../../../kernels/src/topk8_select.hip"),
+    include_str!("../../../kernels/src/qwen4_gemv_mq6g256v2.hip"),
+    include_str!("../../../kernels/src/topk8_rescore_mq6g256v2_k2048.hip")
 );
 /// Module `topk8_rows_mq6g256v2` (`HIPFIRE_QWEN4_DRAFT_TOPK8_ROWS`, exact gfx1201): the row-batched
 /// MQ6G256V2 draft-head re-score (`Gpu::topk8_rescore_k2560_rows`), `topk8_partial_f32_rows` and
@@ -7975,6 +8218,10 @@ pub const RMSNORM_ROWSPLIT_SRC: &str = include_str!("../../../kernels/src/rmsnor
 /// Collapses (rmsnorm + memcpy + add_inplace) 3 launches into 1 (gemma4 L4).
 pub const RMSNORM_RESIDUAL_ADD_SRC: &str =
     include_str!("../../../kernels/src/rmsnorm_residual_add.hip");
+
+/// Exact Gemma4 Q/K/V RMSNorm and residual-add fusion kernels.
+pub const GEMMA4_RMSNORM_F32_SRC: &str =
+    include_str!("../../../kernels/src/gemma4_rmsnorm_f32.hip");
 
 /// gemma4 L3: fused per-head weighted q/k RMSNorm + q prescale + dual RoPE.
 /// Collapses (q_norm + k_norm + scale_f32(q) + rope) 4 launches into 1.
@@ -9006,6 +9253,15 @@ pub const ATTENTION_FLASH_Q8_0_TILE_GQA_GFX1151_SRC: &str =
 /// gfx1151 only.
 pub const ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_GFX1151_SRC: &str =
     include_str!("../../../kernels/src/attention_flash_q8_0_tile_gqa_gemma.gfx1151.hip");
+/// Engine-lane twins of [`ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_GFX1151_SRC`]
+/// (`attention_flash_q8_0_tile_gqa_lanes_d256g2_gfx1151`, `..._d512g8_gfx1151`,
+/// HIPF-697): same TU with `GG_LANES=1`. Grid `[kv heads, y, rows]`,
+/// one lane per grid z; pair with `attention_flash_q8_0_reduce_skip_lanes`
+/// ([`ATTENTION_FLASH_Q8_0_REDUCE_SKIP_SRC`]). gfx1151 only.
+pub const ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_LANES_GFX1151_SRC: &str = concat!(
+    "#define GG_LANES 1\n",
+    include_str!("../../../kernels/src/attention_flash_q8_0_tile_gqa_gemma.gfx1151.hip")
+);
 /// gfx1151 twin of [`ATTENTION_FLASH_REDUCE_DSPLIT_GFX1201_SRC`]
 /// (`attention_flash_reduce_dsplit_gfx1151`): byte-identical to
 /// `attention_flash_q8_0_reduce` on the same partials, one workgroup per
@@ -10014,12 +10270,12 @@ pub const APPLY_ROPE_2D_VISION_SRC: &str =
 /// `kernels/src/attention_dflash.hip` for the full contract.
 pub const ATTENTION_DFLASH_SRC: &str = include_str!("../../../kernels/src/attention_dflash.hip");
 
-/// Faithful non-causal sliding-window DFlash attention (scalar, tiled
+/// Faithful sliding-window DFlash attention (scalar, tiled
 /// online-softmax). Same GQA/tiling/numerical structure as
-/// `ATTENTION_DFLASH_SRC` but applies the DFlash2 is_causal=false mask:
-/// key kj is visible iff abs(ctx_span + qi - kj) < sliding_window,
-/// where ctx_span = L - B, qi is the query's block index, and window
-/// is the training-time `sliding_window`. Context keys are the
+/// `ATTENTION_DFLASH_SRC` with window visibility masking and an optional
+/// `causal` flag: when `causal == 0`, key kj is visible iff
+/// abs(ctx_span + qi - kj) < sliding_window; when `causal != 0`, future
+/// keys (kj > ctx_span + qi) are also hidden. Context keys are the
 /// contiguous suffix base-ctx_span..base-1; block keys are base..base+B-1.
 /// Grid=[n_heads, B], block = next_pow2(max(L, head_dim)).min(256).
 /// See `kernels/src/attention_dflash_sliding.hip`.
@@ -10887,6 +11143,44 @@ pub const QWEN4_HC_DOWN_FUSED_SRC: &str =
 pub const QWEN4_HC_DOWN_FUSED_GFX1151_SRC: &str =
     include_str!("../../../kernels/src/qwen4_hc_down_fused.gfx1151.hip");
 
+/// `QWEN4_HC_DOWN_FUSED_SRC` built for the Qwen4-35B-A3B HC down (low rank M = 256, K = 4 x 2048 =
+/// 8192; four workgroups along M, each one 64-row M wave by two 32-row B waves): the same kernel
+/// text with its shape constants defined ahead of it, entry `qwen4_hc_down_fused_m256_b64_k32`.
+/// Byte-identical to the gfx1201 split-K=4 chain at that shape. Exact-arch gfx1201.
+pub const QWEN4_HC_DOWN_FUSED_M256_SRC: &str = concat!(
+    "#define HD_M_DEF 256\n",
+    "#define HD_K_DEF 8192\n",
+    "#define HD_WP_DEF 4\n",
+    "#define HD_MSPLIT_DEF 4\n",
+    "#define HD_ENTRY qwen4_hc_down_fused_m256_b64_k32\n",
+    include_str!("../../../kernels/src/qwen4_hc_down_fused.hip")
+);
+
+/// `QWEN4_HC_DOWN_FUSED_M256_SRC` with the whole low rank in one 512-thread workgroup (HD_MSPLIT_DEF 1,
+/// four 64-row M waves by four 32-row B waves, 128 tokens per workgroup), entry
+/// `qwen4_hc_down_fused_m256_b128_k32`. The same accumulator chain per output as the four-group
+/// entry, so the bytes are identical; it is the faster entry from
+/// `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS` rows. Exact-arch gfx1201.
+pub const QWEN4_HC_DOWN_FUSED_M256_WIDE_SRC: &str = concat!(
+    "#define HD_M_DEF 256\n",
+    "#define HD_K_DEF 8192\n",
+    "#define HD_WP_DEF 4\n",
+    "#define HD_NWN_DEF 4\n",
+    "#define HD_MSPLIT_DEF 1\n",
+    "#define HD_ENTRY qwen4_hc_down_fused_m256_b128_k32\n",
+    include_str!("../../../kernels/src/qwen4_hc_down_fused.hip")
+);
+
+/// `QWEN4_HC_DOWN_FUSED_GFX1151_SRC` built for the 35B HC down (M = 256, K = 8192, four M waves),
+/// entry `qwen4_hc_down_fused_m256_gfx1151`. Exact-arch gfx1151.
+pub const QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC: &str = concat!(
+    "#define HG_M_DEF 256\n",
+    "#define HG_K_DEF 8192\n",
+    "#define HG_NWAVE_DEF 4\n",
+    "#define HG_ENTRY qwen4_hc_down_fused_m256_gfx1151\n",
+    include_str!("../../../kernels/src/qwen4_hc_down_fused.gfx1151.hip")
+);
+
 /// LDS-staged 128×128 macro-tile sibling of `GEMM_F16_X_F16_WMMA_SRC`, with
 /// the bias fused into the epilogue. Raises arithmetic intensity from
 /// 8 to 64 FLOP/byte for the dense FLUX MMDiT linears. Requires K % 64 == 0.
@@ -10931,7 +11225,8 @@ pub const GEMV_HFQ4G128_MOE_DOWN_RESIDUAL_SCALED_K8_INDEXED_SRC: &str =
 pub const GEMV_HFQ4G128_MOE_DOWN_GROUPED_SRC: &str =
     include_str!("../../../kernels/src/gemv_hfq4g128_moe_down_grouped.hip");
 /// GQA-shared Q8_0 prefill attention on gfx11 wave32 WMMA, optional sliding
-/// window (`attention_q8_0_prefill_gqa_wmma_d256` / `_d512`).
+/// window (`attention_q8_0_prefill_gqa_wmma_d256` / `_d512`, and the row-exact
+/// `attention_q8_0_prefill_gqa_wmma_exact_d256` / `_d512`).
 pub const ATTENTION_Q8_0_PREFILL_GQA_WMMA_GFX11_SRC: &str =
     include_str!("../../../kernels/src/attention_q8_0_prefill_gqa_wmma.gfx11.hip");
 /// gfx11 wave32-WMMA twin of [`GEMV_HFQ4G128_MOE_DOWN_GROUPED_SRC`] (F16 X).
@@ -12051,6 +12346,26 @@ mod mqv2_moe {
         assert!(
             GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC
                 .contains("void HIPFIRE_MQ4V2_GATE_UP_KERNEL(")
+        );
+        assert!(GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC.contains(
+            "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
+        ));
+        assert!(
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
+                .contains("#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1")
+        );
+        // The gfx1201 twin is the same body as the gfx1100 one: only the symbol differs.
+        assert_eq!(
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
+                .replace("_nolds_gfx1201", "_nolds_gfx1100"),
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC
+        );
+        // The BF16-recipe no-LDS twin is the gfx1201 no-LDS body plus the BF16 store macro.
+        assert_eq!(
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_BF16RT_GFX1201_SRC
+                .replace("_nolds_bf16rt_gfx1201", "_nolds_gfx1201")
+                .replace("#define MQ4V2_GATE_UP_BF16RT 1\n", ""),
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
         );
         assert!(GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC.contains("void HIPFIRE_MQ4V2_NINEPATH_KERNEL("));
         assert!(GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC

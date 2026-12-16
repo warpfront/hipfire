@@ -145,7 +145,7 @@ fn chain(b: &mut Inkling2Bundle, gpu: &mut Gpu, p: usize) -> Chain {
 fn enter(b: Inkling2Bundle, gpu: &mut Gpu, p: usize) -> Target {
     let mut b = b;
     reset(&mut b, gpu);
-    attach_copy_window(&mut b, gpu).expect("attach window");
+    attach_copy_window(&mut b, gpu, false).expect("attach window");
     let mut target = InklingSpecTarget::new(BundleTapForward::new(Box::new(b)));
     let rows = target.spec_tap_chunk_rows(gpu).max(256);
     let chunk = gpu
@@ -474,7 +474,7 @@ fn copy_only_route_greedy_stream_is_the_lane_off_stream() {
     let mut gpu = Gpu::init().expect("gpu init");
     println!("[copy-route] arch={}", gpu.arch);
     let mut b = load(&mut gpu, MAX_SEQ);
-    attach_copy_window(&mut b, &mut gpu).expect("attach window");
+    attach_copy_window(&mut b, &mut gpu, false).expect("attach window");
     let passage = tokens(48);
     let mut seed_prompt: Vec<u32> = Vec::new();
     for _ in 0..3 {

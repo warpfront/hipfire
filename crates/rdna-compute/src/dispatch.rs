@@ -1033,6 +1033,12 @@ pub enum DType {
     /// BF16 / F16 (`Gpu::hc8_dequant_bf16`, the F16 shadow): every other consumer must refuse
     /// it by name.
     HC8E4M3Row,
+    /// Q8_0 values regrouped for wide decode loads (the Qwen4-35B-A3B decode copies of the HC
+    /// mixers, exact gfx1201). A row is `K / 256` records of 272 bytes: 256 offset-binary codes
+    /// (`u = q + 128`, `q` in `[-127, 127]`), then the eight f16 scales of the record's 32-element
+    /// blocks. Same values and bytes as `Q8_0` (34 B per 32), records 16-byte aligned. `K % 256
+    /// == 0`. Read only by the `qwen4_gemv_q8g` routes: every other consumer must refuse it.
+    Q8G256,
 }
 
 impl DType {
@@ -1101,7 +1107,8 @@ impl DType {
             | DType::GgmlQ6K
             | DType::GgmlQ8_0
             | DType::GgmlIQ4XS
-            | DType::HC8E4M3Row => 1, // byte-level
+            | DType::HC8E4M3Row
+            | DType::Q8G256 => 1, // byte-level
         }
     }
 
@@ -1150,6 +1157,8 @@ impl DType {
             DType::GgmlQ6K => grouped(256, 210),
             DType::GgmlQ8_0 => grouped(32, 34),
             DType::GgmlIQ4XS => grouped(256, 136),
+            // Q8G256: whole 272-byte records (256 codes + eight f16 scales).
+            DType::Q8G256 => grouped(256, 272),
             // MQ-I4 is planar (codes plane, then scale plane): no per-row
             // stride exists, and the size needs M as well as K.
             DType::MQ3I4G128R256
@@ -1845,6 +1854,8 @@ pub struct Gpu {
     #[cfg(feature = "lab")]
     lab_kernel_fault: LabKernelFaultCountdown,
     #[cfg(feature = "lab")]
+    pub(crate) lab_a8_stale_down_sidecar: bool,
+    #[cfg(feature = "lab")]
     lab_projection_observer: Option<Arc<LabProjectionObserver>>,
     #[cfg(feature = "lab")]
     lab_launch_observer: Option<Arc<LabLaunchObserver>>,
@@ -1921,6 +1932,11 @@ pub struct Gpu {
     pub qwen4_trunk_iu4: bool,
     /// Armed only by the noncompact Qwen4 eager prefill wrapper.
     pub qwen4_trunk_iu4_prefill_scope: bool,
+    /// Qwen4 Q8_0 trunk projections of a prefill wider than the few-row window take the F16
+    /// WMMA GEMM (`gemm_q8_0_batched_chunked`) instead of the F32-exact scalar one. Declared by
+    /// the Qwen4 load from the routed-expert geometry (false for the sealed Flash-Next
+    /// geometry, whose Q8F16 trunk overlay keeps the F32 route); false otherwise.
+    pub qwen4_q8_prefill_wmma: bool,
     /// Artifact-level MQ3V2 (qt49) symmetric grid contract. Set by the model
     /// loader from HFQ `mq3v2.symmetric` metadata after group validation;
     /// false for legacy/asymmetric artifacts.
@@ -2053,6 +2069,12 @@ pub struct Gpu {
     /// bulk recipe for every actual row count, and the Qwen4 route rows are the canonical
     /// chunk ([`Gpu::route_rows`]) WITHOUT the invariant profile's IU4 suppression.
     pub ordinary_prefill_scope: bool,
+    /// True while a split-exact short prompt prefill runs (Gemma 4 AR, HIPF-790): every
+    /// row's bits depend only on the rows up to it, so any prefix written by one such
+    /// prefill resumes another. No bulk prefill producer runs at any row count (the F16
+    /// WMMA projections stay row-independent), and the batched GQA attention takes its
+    /// row-exact entries.
+    pub short_prefill_scope: bool,
     /// Row-exact rows of the verify forward in flight (`0` = not a verify
     /// forward). Widens the few-row routes (`Gpu::few_row_limit`) so an
     /// n-row verify is bitwise the sequential decode rows; prefill and every
@@ -2835,6 +2857,15 @@ impl Gpu {
         self.lab_kernel_fault.disarm()
     }
 
+    /// Planted fault (oracle positive control): while armed, the A8 down producer
+    /// ([`Gpu::qwen4_moe_rotate128_i8`]) reserves its sidecar generation but launches nothing, so the
+    /// down GEMM consumes the bytes the previous generation (the gate/up sidecar) left in the shared
+    /// int8 scratch: a stale scratch generation.
+    #[cfg(feature = "lab")]
+    pub fn lab_plant_a8_stale_down_sidecar(&mut self, armed: bool) {
+        self.lab_a8_stale_down_sidecar = armed;
+    }
+
     /// Allocate the strict kernel-timing event pool outside the measured
     /// window. Errors when a pool is already held so a prepared pool is never
     /// silently dropped (event-destroy errors would be unobservable under Drop).
@@ -3043,6 +3074,12 @@ impl Gpu {
         // bind_thread: skip — host-only owner quarantine must not invoke HIP.
         self.retained_quarantine.mark(reason);
         self.retain_unknown_replay_owners();
+    }
+
+    /// Why this device refuses all GPU work until process restart, if it does.
+    pub fn quarantined(&self) -> Option<String> {
+        // bind_thread: skip — host-only state query; binding would refuse here.
+        self.retained_quarantine.check().err()
     }
 
     #[inline]
@@ -3423,6 +3460,8 @@ impl Gpu {
             #[cfg(feature = "lab")]
             lab_kernel_fault: LabKernelFaultCountdown::default(),
             #[cfg(feature = "lab")]
+            lab_a8_stale_down_sidecar: false,
+            #[cfg(feature = "lab")]
             lab_projection_observer: None,
             #[cfg(feature = "lab")]
             lab_launch_observer: None,
@@ -3457,6 +3496,8 @@ impl Gpu {
                 ggml: Default::default(),
                 q8x_act: None,
                 mq6_fp8_x_rot: None,
+                hc_mixed_f16: None,
+                hc_mixed_f16_of: None,
                 fp16_x_scratch: None,
                 fp16_x_scratch_bytes: 0,
                 lane_wmma_scratch: None,
@@ -3538,6 +3579,7 @@ impl Gpu {
             iu4_verify_load: false,
             qwen4_trunk_iu4: false,
             qwen4_trunk_iu4_prefill_scope: false,
+            qwen4_q8_prefill_wmma: false,
             mq3v2_symmetric: false,
             residual_fold_arm: None,
             residual_fold_pending: None,
@@ -3598,6 +3640,7 @@ impl Gpu {
             prefill_invariant_scope: false,
             slots_decode_scope: false,
             ordinary_prefill_scope: false,
+            short_prefill_scope: false,
             wide_verify_rows: 0,
             lane_row_exact_scope: false,
             prefill_lwmma_dense_hold: false,
@@ -4500,6 +4543,60 @@ impl Gpu {
         )
     }
 
+    /// Lab only: launch through the product funnel ([`Self::launch_maybe_blob`])
+    /// from a pre-built kernarg image. `args` lists `(offset, size)` of exactly
+    /// the explicit kernel arguments in offset order (the HIP kernelParams
+    /// path); at most 32. No heap allocation on the launch path: the parameter
+    /// pointers live in a stack array and point into `kernarg`, which is only
+    /// copied inside the blob closure (run when recording/observing).
+    #[cfg(feature = "lab")]
+    pub fn lab_launch_funnel(
+        &mut self,
+        func_name: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem: u32,
+        kernarg: &[u8],
+        args: &[(u32, u32)],
+    ) -> HipResult<()> {
+        const MAX_ARGS: usize = 32;
+        if args.len() > MAX_ARGS {
+            return Err(HipError::new(
+                1,
+                "lab_launch_funnel: more than 32 explicit kernel arguments",
+            ));
+        }
+        let mut params = [std::ptr::null_mut::<std::ffi::c_void>(); MAX_ARGS];
+        for (slot, &(offset, size)) in params.iter_mut().zip(args) {
+            let end = offset as usize + size as usize;
+            if end > kernarg.len() {
+                return Err(HipError::new(
+                    1,
+                    "lab_launch_funnel: kernel argument range outside the kernarg image",
+                ));
+            }
+            // SAFETY: `offset` is inside `kernarg` (checked above); HIP only
+            // reads through kernelParams.
+            *slot = unsafe { kernarg.as_ptr().add(offset as usize) } as *mut std::ffi::c_void;
+        }
+        self.launch_maybe_blob(
+            func_name,
+            grid,
+            block,
+            shared_mem,
+            &mut params[..args.len()],
+            || {
+                let mut blob = hip_bridge::KernargBlob::with_capacity(kernarg.len());
+                for chunk in kernarg.chunks(4) {
+                    let mut word = [0u8; 4];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    blob.push_u32(u32::from_le_bytes(word));
+                }
+                blob
+            },
+        )
+    }
+
     /// [`Self::launch_maybe_blob`] for a launch whose kernarg carries dynamic
     /// words (railgun design §1.6: words are declared by the composer at the
     /// launch site). The declaration reaches the railgun shadow observer only;
@@ -4577,6 +4674,13 @@ impl Gpu {
         blob_builder: impl FnOnce() -> hip_bridge::KernargBlob,
     ) -> HipResult<()> {
         self.refuse_retained_quarantine()?;
+        // A short launch inside a gfx1201 dispatch-cliff window gets one guarded extra workgroup
+        // (audited kernels only; a launch with a position-bound grid keeps its recorded grid).
+        let grid = if bindings.grid.is_none() {
+            crate::dispatch_cliff::padded_grid(self.arch_caps.is_gfx1201(), func_name, grid, block)
+        } else {
+            grid
+        };
         Self::launch_dump_note(func_name, grid, block);
         self.ensure_route_modules_preloaded()?;
         // Fail closed before the recorder / capture tapes see the launch: an
@@ -4903,6 +5007,11 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_route_modules_preloaded()?;
+        let grid = if bindings.grid.is_none() {
+            crate::dispatch_cliff::padded_grid(self.arch_caps.is_gfx1201(), func_name, grid, block)
+        } else {
+            grid
+        };
         // Fail closed before the recorder / capture tapes see the launch.
         self.hip
             .validate_launch_grid(grid)
@@ -6120,9 +6229,13 @@ impl Gpu {
 
     /// Row admission of a bulk prefill producer: the historic `n >= 64` outside the ordinary
     /// prefill intent; any positive actual extent inside it (the physical-extent half of the
-    /// decision stays with the callee's own bounds).
+    /// decision stays with the callee's own bounds). None inside the short prompt prefill
+    /// ([`Self::short_prefill_scope`]).
     #[inline]
     pub(crate) fn prefill_rows_admit(&self, n: usize) -> bool {
+        if self.short_prefill_scope {
+            return false;
+        }
         n >= 64 || (n > 0 && self.ordinary_prefill_active())
     }
 
@@ -9179,10 +9292,13 @@ impl Gpu {
             .ok_or_else(|| HipError::new(0, "upload_f32_host: byte size overflowed"))?;
         // Host-mapped: system RAM the kernels read over PCIe, at no device-heap
         // cost (see `alloc_host_mapped_tensor`).
-        let mut tensor = self.alloc_host_mapped_tensor(byte_size, shape, DType::F32)?;
+        let tensor = self.alloc_host_mapped_tensor(byte_size, shape, DType::F32)?;
         let bytes =
             unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-        unsafe { self.hip.memcpy_htod(&tensor.buf, bytes)? }
+        if let Err(error) = self.hip.memcpy_htod(&tensor.buf, bytes) {
+            let _ = self.free_tensor(tensor);
+            return Err(error);
+        }
         Ok(tensor)
     }
 
@@ -9201,21 +9317,21 @@ impl Gpu {
     pub fn upload_f16_bits(&mut self, data: &[u16], shape: &[usize]) -> HipResult<GpuTensor> {
         HTOD_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bind_thread()?;
-        let tensor = self.alloc_weight_tensor(shape, DType::F16)?;
-        let want = tensor.numel();
-        if data.len() != want {
-            return Err(hip_bridge::HipError::new(
-                0,
-                &format!(
-                    "upload_f16_bits: {} words for a {want}-element {shape:?} tensor",
-                    data.len()
-                ),
-            ));
-        }
-        let bytes =
-            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
-        self.hip.memcpy_htod(&tensor.buf, bytes)?;
-        Ok(tensor)
+        self.alloc_weight_then_init(shape, DType::F16, |hip, _stream, tensor| {
+            let want = tensor.numel();
+            if data.len() != want {
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    &format!(
+                        "upload_f16_bits: {} words for a {want}-element {shape:?} tensor",
+                        data.len()
+                    ),
+                ));
+            }
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+            hip.memcpy_htod(&tensor.buf, bytes)
+        })
     }
 
     /// Allocate an F32 tensor filled with a constant `value` (host-side fill +
@@ -9433,6 +9549,52 @@ impl Gpu {
         if let Some(stream) = stream {
             self.hip.stream_synchronize(stream)?;
         }
+        self.take_device_wait_error()
+    }
+
+    /// [`Self::dtoh_stream_ordered_batch`] through the reusable pinned buffer: every part is
+    /// queued as an async copy on [`Self::steady_copy_stream`] (the null stream when there is
+    /// none) and the host waits once, then copies out. One wait instead of one per part; the
+    /// plain batch when the pinned readback is off, a graph is captured or a replay records.
+    #[track_caller]
+    pub fn dtoh_pinned_batch(
+        &self,
+        parts: &mut [(&hip_bridge::DeviceBuffer, &mut [u8])],
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !self.steady_readback_pinned_on || self.graphs.capture_mode || self.replay.is_recording()
+        {
+            return self.dtoh_stream_ordered_batch(parts);
+        }
+        let total: usize = parts.iter().map(|(_, dst)| dst.len()).sum();
+        let stream = self.steady_copy_stream();
+        let mut guard = self
+            .steady_readback_pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|b| b.size() < total) {
+            // First use or (rare) growth; the old buffer drains in its Drop.
+            *guard = None;
+            *guard = Some(self.hip.transfer_buffer(total.max(64 * 1024))?);
+        }
+        let buf = guard.as_mut().expect("pinned readback buffer");
+        let mut offset = 0;
+        for (src, dst) in parts.iter() {
+            if let Err(error) = buf.download_async(&self.hip, src, offset, dst.len(), stream) {
+                // Retire the copies already queued before reporting the failure.
+                let _ = buf.complete(&self.hip);
+                return Err(error);
+            }
+            offset += dst.len();
+        }
+        buf.complete(&self.hip)?;
+        let bytes = buf.as_bytes_mut();
+        let mut offset = 0;
+        for (_, dst) in parts.iter_mut() {
+            dst.copy_from_slice(&bytes[offset..offset + dst.len()]);
+            offset += dst.len();
+        }
+        drop(guard);
         self.take_device_wait_error()
     }
 
@@ -10047,6 +10209,106 @@ impl Gpu {
                 blob.push_ptr(w_ptr);
                 blob.push_ptr(h_ptr);
                 blob.push_i32(n_i);
+                blob.push_i32(k_i);
+                blob
+            },
+        )
+    }
+
+    /// Routed (per-expert) batched Hessian accumulation, one launch for every expert:
+    ///
+    /// * `unit[e,i,j] += Σ_s x[sel[s],i]·x[sel[s],j]`
+    /// * `weighted[e,i,j] += Σ_s w[s]·x[sel[s],i]·x[sel[s],j]`
+    ///
+    /// with `s` over `offsets[e]..offsets[e+1]`. `x` is `[rows, k]` F32; `sel` (`i32`,
+    /// one per routed entry, sorted by expert), `w` (`f32`, the same order) and `offsets`
+    /// (`i32`, `experts + 1`) describe the routing. `unit` / `weighted` are
+    /// `[experts, k, k]` F32, ADDED into (caller zeroes once); either may be `None`
+    /// (skipped), and `weighted` needs `w`. Only each block's upper triangle (tile column
+    /// >= tile row) is accumulated; the lower triangle stays as it was, and a reader
+    /// mirrors it when it writes the matrix out. Experts with no
+    /// entries cost one early-exit block per tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calib_hessian_routed_f32(
+        &mut self,
+        x: &GpuTensor,
+        sel: &GpuTensor,
+        w: Option<&GpuTensor>,
+        offsets: &GpuTensor,
+        unit: Option<&GpuTensor>,
+        weighted: Option<&GpuTensor>,
+        experts: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        if weighted.is_some() && w.is_none() {
+            return Err(HipError::new(
+                0,
+                "calib_hessian_routed_f32: a weighted accumulator needs the weights",
+            ));
+        }
+        if experts == 0 || experts > 65535 || k == 0 || k > i32::MAX as usize {
+            return Err(HipError::new(
+                0,
+                &format!("calib_hessian_routed_f32: bad geometry experts={experts} k={k}"),
+            ));
+        }
+        let block_bytes = k
+            .checked_mul(k)
+            .and_then(|elements| elements.checked_mul(experts))
+            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| HipError::new(0, "calib_hessian_routed_f32: accumulator overflows"))?;
+        for (name, tensor) in [("unit", unit), ("weighted", weighted)] {
+            if tensor.is_some_and(|t| t.buf.size() < block_bytes) {
+                return Err(HipError::new(
+                    0,
+                    &format!("calib_hessian_routed_f32: {name} accumulator smaller than {experts} x {k} x {k} F32"),
+                ));
+            }
+        }
+        if offsets.buf.size() < (experts + 1) * std::mem::size_of::<i32>() {
+            return Err(HipError::new(
+                0,
+                "calib_hessian_routed_f32: offsets hold fewer than experts + 1 entries",
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "calib_reduce",
+            crate::kernels::CALIB_REDUCE_SRC,
+            "calib_hessian_routed_f32",
+        )?;
+        let x_ptr = x.buf.as_ptr();
+        let sel_ptr = sel.buf.as_ptr();
+        let w_ptr = w.map_or(std::ptr::null_mut::<c_void>(), |t| t.buf.as_ptr());
+        let off_ptr = offsets.buf.as_ptr();
+        let a_ptr = unit.map_or(std::ptr::null_mut::<c_void>(), |t| t.buf.as_ptr());
+        let b_ptr = weighted.map_or(std::ptr::null_mut::<c_void>(), |t| t.buf.as_ptr());
+        let k_i = k as i32;
+        let tile = 16u32;
+        let tiles = (k as u32).div_ceil(tile);
+        let mut params: Vec<*mut c_void> = vec![
+            &x_ptr as *const _ as *mut c_void,
+            &sel_ptr as *const _ as *mut c_void,
+            &w_ptr as *const _ as *mut c_void,
+            &off_ptr as *const _ as *mut c_void,
+            &a_ptr as *const _ as *mut c_void,
+            &b_ptr as *const _ as *mut c_void,
+            &k_i as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "calib_hessian_routed_f32",
+            [tiles, tiles, experts as u32],
+            [tile, tile, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(x_ptr);
+                blob.push_ptr(sel_ptr);
+                blob.push_ptr(w_ptr);
+                blob.push_ptr(off_ptr);
+                blob.push_ptr(a_ptr);
+                blob.push_ptr(b_ptr);
                 blob.push_i32(k_i);
                 blob
             },

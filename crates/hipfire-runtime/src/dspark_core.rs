@@ -360,6 +360,18 @@ pub trait DsparkCommittedBody {
     fn can_draft(&self) -> bool {
         true
     }
+    /// The mechanism name a drafting body runs under (stats, proof lines).
+    fn mechanism(&self) -> &'static str {
+        "dspark"
+    }
+    /// Whether this body's learned blocks verify through the target's exact
+    /// batched window ([`SpecTarget::set_batched_verify`]) instead of the lazy
+    /// one-row walk. `false` (the DSpark body's default) keeps the walk, which
+    /// pays one target forward per emitted token; a body whose proposals are
+    /// accepted deeply enough to repay the all-rows window opts in.
+    fn verify_learned_in_window(&self) -> bool {
+        false
+    }
     /// Committed rows ingested so far; the next anchor sits at this position.
     fn committed_len(&self) -> usize;
     /// Exclusive bound on the absolute positions a drafted block may occupy.
@@ -1250,6 +1262,8 @@ pub struct DsparkDrafter {
     ar_windows: usize,
     /// Adaptive block-size controller.
     block_controller: crate::dspark_block_controller::BlockController,
+    /// Measured spec → AR break-even line ([`Self::with_retire_break_even`]).
+    retire: Option<crate::spec_retire::BreakEven>,
 }
 
 /// The proposal binding a [`DsparkDrafter`] drives, fixed at build time.
@@ -1554,6 +1568,17 @@ impl DsparkDrafter {
         Ok(self)
     }
 
+    /// State this drafter's measured spec → AR break-even line for the card ×
+    /// KV codec it runs on ([`crate::spec_retire::BreakEven`], priced by that
+    /// cell's measured AR and window clocks). `None`, the build default, leaves
+    /// the route's default: the shared [`crate::spec_retire::DEFAULT_BREAK_EVEN`]
+    /// on the generic speculative loop, no retirement on the Inkling route
+    /// (which has no measured line). `HIPFIRE_SPEC_RETIRE` overrides either per run.
+    pub fn with_retire_break_even(mut self, line: Option<crate::spec_retire::BreakEven>) -> Self {
+        self.retire = line;
+        self
+    }
+
     /// One window of the committed-context binding: draft from the body's
     /// committed rows `[0, position)`, verify `[seed, drafts..]`, commit the
     /// accepted prefix, then ingest exactly the consumed rows (seed + accepted
@@ -1668,8 +1693,11 @@ impl DsparkDrafter {
         let t_rest;
         // A copy window is expected to be accepted in a long run: it may take
         // the target's exact batched engine (the hint is cleared on every exit
-        // from the verify, the window's own state is the target's).
-        target.set_batched_verify(copy_window);
+        // from the verify, the window's own state is the target's). A learned
+        // block takes it when its body opts in
+        // ([`DsparkCommittedBody::verify_learned_in_window`]).
+        let learned_in_window = !drafts.is_empty() && c.body.verify_learned_in_window();
+        target.set_batched_verify(copy_window || learned_in_window);
         let acc = if let Some(sw) = self.sampled.as_mut() {
             // Sampled: the target forwards each row lazily as the rejection
             // walk reads it (see `SampledWindow::verify`).
@@ -1745,7 +1773,8 @@ impl MtpDrafter for DsparkDrafter {
         match &self.binding {
             // A committed body that cannot draft is the copy-only route.
             DsparkBinding::Committed(c) if !c.body.can_draft() => "copy",
-            _ => "dspark",
+            DsparkBinding::Committed(c) => c.body.mechanism(),
+            DsparkBinding::Legacy(_) => "dspark",
         }
     }
 
@@ -2455,6 +2484,58 @@ impl MtpDrafter for DsparkDrafter {
             && cfg.temp > 0.0)
             .then(|| SampledWindow::new(&cfg));
     }
+
+    fn mtp_supports_ar_step(&self) -> bool {
+        // A learned producer on the committed binding: its one-row window is
+        // the AR step. A copy-only body has no learned producer to retire
+        // and its non-copy windows already are one-row steps.
+        matches!(&self.binding, DsparkBinding::Committed(c) if c.body.can_draft())
+    }
+
+    /// One target row at `position` with `seed`, run as the committed
+    /// binding's own one-row window ([`Self::committed_step`] with `k = 0`:
+    /// no copy proposal, no draft, the target's tapped one-row verify, its
+    /// consumed row's taps ingested). The producer's committed context and
+    /// the target therefore stay exactly as a one-row window leaves them, so
+    /// the request can retire, continue, hit the terminal settle (repair /
+    /// flush) and leave a prompt-cache state the next request drafts from.
+    /// Greedy: the target's argmax of that row, the row AR forwards. Sampled:
+    /// `p_0` under the request's policy and history (penalties as AR applies
+    /// them) drawn with the request's RNG, which is AR's law; a rejection
+    /// walk over zero proposals reduces to exactly that draw.
+    fn mtp_ar_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+    ) -> Result<u32, String> {
+        if !self.mtp_supports_ar_step() {
+            return Err("DsparkDrafter: this binding has no AR step".into());
+        }
+        let eos = target.eos_token();
+        let window = self.committed_step(gpu, target, position, seed, 0, eos, emitted)?;
+        match window.committed.as_slice() {
+            [token] if window.accepted == 0 && window.drafts_generated == 0 => Ok(*token),
+            other => Err(format!(
+                "dspark committed AR step committed {} tokens (accepted {}, drafts {}), expected exactly one",
+                other.len(),
+                window.accepted,
+                window.drafts_generated
+            )),
+        }
+    }
+
+    fn mtp_supports_sampled_ar_step(&self) -> bool {
+        // The committed binding's sampled one-row window draws from the
+        // request's own `p_0` (see `mtp_ar_step`): law-exact.
+        self.mtp_supports_ar_step() && self.supports_temp
+    }
+
+    fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
+        self.retire
+    }
 }
 
 /// Build the generic DSpark speculator wrapping any [`DsparkBody`]. The
@@ -2515,6 +2596,7 @@ pub fn build_dspark_speculator(
         copy: None,
         dspark_windows: 0,
         ar_windows: 0,
+        retire: None,
         block_controller,
     }))
 }
@@ -2527,12 +2609,15 @@ pub fn build_dspark_speculator(
 /// [`DsparkTapSchema`] rows in [`SpecTarget::verify_block_capture_gpu`].
 /// `copy` arms the n-gram copy lane ([`crate::copy_lane`]); with a body that
 /// [cannot draft](DsparkCommittedBody::can_draft) it is the whole route.
+/// `retire` states the route's measured spec → AR line for this card × KV
+/// codec ([`DsparkDrafter::with_retire_break_even`]; `None` states none).
 pub fn build_dspark_committed_speculator(
     body: Box<dyn DsparkCommittedBody>,
     ctx_capacity: usize,
     copy: Option<crate::copy_lane::CopyLane>,
+    retire: Option<crate::spec_retire::BreakEven>,
 ) -> Result<Box<dyn Speculator>, String> {
-    let drafter = new_dspark_committed_drafter(body, ctx_capacity);
+    let drafter = new_dspark_committed_drafter(body, ctx_capacity).with_retire_break_even(retire);
     let drafter = match copy {
         Some(lane) => drafter.with_copy_lane(lane)?,
         None => drafter,
@@ -2575,6 +2660,7 @@ pub fn new_dspark_committed_drafter(
         dspark_windows: 0,
         ar_windows: 0,
         // Never consulted by the committed binding (fixed width).
+        retire: None,
         block_controller: crate::dspark_block_controller::BlockController::new(
             block.max(1),
             1,
@@ -2782,5 +2868,152 @@ mod sampled_tests {
             ..request(0.7)
         };
         assert_eq!(SampledWindow::new(&pen).history.window(), 16);
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    //! The committed binding's spec → AR retirement surface (CPU only). The
+    //! one-row window it retires to is covered on the GPU by the `k = 0`
+    //! state check of `hipfire-arch-inkling2/tests/dspark_body_oracle.rs`
+    //! and, end to end, by the served greedy-digest check with a forced
+    //! early `HIPFIRE_SPEC_RETIRE`.
+    use super::*;
+    use crate::spec_retire::BreakEven;
+
+    struct Body {
+        can_draft: bool,
+        /// The body opts its learned blocks into the batched window and names
+        /// itself `dflash2` (the Inkling DFlash 2 body's two overrides).
+        learned_window: bool,
+        schema: DsparkTapSchema,
+    }
+
+    impl Body {
+        fn new(can_draft: bool) -> Box<Self> {
+            Self::with_window(can_draft, false)
+        }
+        fn with_window(can_draft: bool, learned_window: bool) -> Box<Self> {
+            Box::new(Self {
+                can_draft,
+                learned_window,
+                schema: DsparkTapSchema {
+                    taps: vec![5],
+                    dim: 4,
+                },
+            })
+        }
+    }
+
+    impl DsparkCommittedBody for Body {
+        fn tap_schema(&self) -> &DsparkTapSchema {
+            &self.schema
+        }
+        fn block_size(&self) -> usize {
+            8
+        }
+        fn proposal_capacity(&self) -> usize {
+            7
+        }
+        fn can_draft(&self) -> bool {
+            self.can_draft
+        }
+        fn mechanism(&self) -> &'static str {
+            if self.learned_window {
+                "dflash2"
+            } else {
+                "dspark"
+            }
+        }
+        fn verify_learned_in_window(&self) -> bool {
+            self.learned_window
+        }
+        fn committed_len(&self) -> usize {
+            0
+        }
+        fn position_capacity(&self) -> usize {
+            4096
+        }
+        fn ingest_committed(
+            &mut self,
+            _gpu: &mut Gpu,
+            _taps: &GpuTensor,
+            _start: usize,
+            _rows: usize,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+        fn truncate_committed(&mut self, _gpu: &mut Gpu, _len: usize) -> Result<(), String> {
+            unreachable!()
+        }
+        fn draft_block(
+            &mut self,
+            _gpu: &mut Gpu,
+            _seed: u32,
+            _position: usize,
+            _x_head: &GpuTensor,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+        fn score_block_with(
+            &mut self,
+            _gpu: &mut Gpu,
+            _x_head: &GpuTensor,
+            _seed: u32,
+            _k: usize,
+            _pick: Option<&mut DraftPick<'_>>,
+        ) -> Result<DraftResult, String> {
+            unreachable!()
+        }
+        fn reset(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
+            Ok(())
+        }
+        fn free(self: Box<Self>, _gpu: &mut Gpu) {}
+    }
+
+    #[test]
+    fn a_drafting_committed_body_has_a_greedy_and_a_law_exact_sampled_ar_step() {
+        let drafter = new_dspark_committed_drafter(Body::new(true), 4096);
+        assert!(drafter.mtp_supports_ar_step());
+        assert!(drafter.mtp_supports_sampled_ar_step());
+    }
+
+    #[test]
+    fn a_copy_only_body_has_no_learned_producer_to_retire() {
+        let drafter = new_dspark_committed_drafter(Body::new(false), 4096);
+        assert!(!drafter.mtp_supports_ar_step());
+        assert!(!drafter.mtp_supports_sampled_ar_step());
+    }
+
+    #[test]
+    fn a_body_opts_its_learned_blocks_into_the_window_and_names_its_mechanism() {
+        // The default body (the bundled DSpark): the walk, named dspark.
+        let default = Body::new(true);
+        assert!(!default.verify_learned_in_window());
+        assert_eq!(default.mechanism(), "dspark");
+        assert_eq!(new_dspark_committed_drafter(default, 4096).name(), "dspark");
+        // A body that opts in (the DFlash 2 body): the window, named for what ran.
+        let learned = Body::with_window(true, true);
+        assert!(learned.verify_learned_in_window());
+        let drafter = new_dspark_committed_drafter(learned, 4096);
+        assert_eq!(drafter.name(), "dflash2");
+        // The copy-only route has no learned block whatever the body says.
+        assert_eq!(
+            new_dspark_committed_drafter(Body::with_window(false, true), 4096).name(),
+            "copy"
+        );
+    }
+
+    #[test]
+    fn the_retire_line_is_the_shared_default_until_a_measured_line_is_stated() {
+        let drafter = new_dspark_committed_drafter(Body::new(true), 4096);
+        assert_eq!(drafter.mtp_retire_break_even(), None);
+        let line = BreakEven {
+            base: 3.0,
+            per_1k_ctx: 0.2,
+            per_row: 0.1,
+        };
+        let drafter = drafter.with_retire_break_even(Some(line));
+        assert_eq!(drafter.mtp_retire_break_even(), Some(line));
     }
 }

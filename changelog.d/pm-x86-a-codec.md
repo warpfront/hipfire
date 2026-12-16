@@ -1,0 +1,3 @@
+### Changes
+
+- **PeaceMaker x86-64 backend: the authored-form codec (build-time only).** `peacemaker-x86` now has the A-form table with per-row feature legality, a typed decoder and encoder for the nineteen authored forms (VEX2/VEX3/EVEX, SIB/RIP, `disp8*N`, preserved non-canonical choices), an ELF64 `ET_REL` extract/splice adapter, a per-register byte-level effects model with a leaf ABI verifier, an x86-semantics interpreter of lifted code with an independent scalar law, and the `qt53` k=640 recipe. `tests/forms.rs` checks every A form against a committed ROCm `llvm-mc` receipt (`tests/fixtures/qt53-mc.json`); its regeneration is an ignored test that needs ROCm's `llvm-mc`. Nothing is wired into dispatch, and no runtime code changes.

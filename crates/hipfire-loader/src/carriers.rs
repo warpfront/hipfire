@@ -766,8 +766,9 @@ impl Carrier for Qwen4Carrier {
     }
 
     fn load(&self, src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedModel, String> {
-        // A chunk chosen by an earlier expert-parallel load never leaks into
-        // this one: the EP plan below sets it again when it moves the chunk.
+        // A chunk chosen by an earlier load (the expert-parallel auto-fit or a
+        // residency-first rung) never leaks into this one: the plan below sets
+        // it again when it moves the chunk.
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_auto_prefill_chunk(None);
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_tail_borrow_plan(None);
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_dedicated_exchange_root(false);
@@ -823,8 +824,7 @@ impl Carrier for Qwen4Carrier {
             ));
         }
         let ep = hipfire_config::topology::qwen4_ep()?;
-        let native_mtp =
-            crate::admission::qwen4_native_mtp(ctx.spec, &ctx.gpu.arch, ctx.path, ctx.pp, 1, ep)?;
+        let native_mtp = crate::admission::qwen4_mtp_requested(ctx.spec, ctx.pp, ep);
         let max_k = qwen4_native_mtp_k(ctx.spec, &ctx.gpu.arch);
         let options = crate::admission::SourceAdmissionOptions {
             spec: ctx.spec,
@@ -1091,6 +1091,7 @@ impl Carrier for Qwen4Carrier {
                         meta.tokenizer.special_token_id("</think>"),
                         true,
                         verify_rows,
+                        loaded.bundle.spec_verify_rows_cap(),
                         loaded.bundle.state_format().gdn,
                         loaded.measured_load_identity.clone(),
                     )
@@ -1403,14 +1404,56 @@ fn qwen4_dflash2_speculator(
             config.hidden, config.vocab_size, bundle.config.hidden_size, bundle.config.vocab_size
         ));
     }
-    let speculator =
-        hipfire_runtime::dflash2_spec::build_dflash2_speculator(gpu, draft, bundle, max_seq, block)
-            .map_err(|error| format!("qwen4: DFlash2 speculator: {error}"))?;
+    let lookup = qwen4_dflash2_lookup_lane(&gpu.arch_caps, block);
+    let speculator = hipfire_runtime::dflash2_spec::build_dflash2_speculator_with_lookup(
+        gpu, draft, bundle, max_seq, block, lookup,
+    )
+    .map_err(|error| format!("qwen4: DFlash2 speculator: {error}"))?;
     eprintln!(
         "  qwen4 DFlash2 speculator: {draft} (block {block}, target layers {:?}, verify rows {verify_rows})",
         config.target_layer_ids
     );
     Ok(speculator)
+}
+
+/// `speculation.dflash_lookup = auto` on the generic Qwen4 DFlash2 chain:
+/// armed only on the GPUs whose paired screen against the neural-only window
+/// cleared the landing rule (`qwen4/DF2-PROMPT-LOOKUP.md`: gfx1201, the R9700).
+/// `on`/`off` decide every GPU.
+fn qwen4_dflash2_lookup_auto(caps: &rdna_compute::arch_caps::ArchCaps) -> bool {
+    caps.is_gfx1201()
+}
+
+/// The request-local verbatim-copy lane of the generic Qwen4 DFlash2 chain
+/// (`speculation.dflash_lookup`), or `None` when the key resolves off; logs
+/// the outcome. A window takes at most `block - 1` copy candidates.
+fn qwen4_dflash2_lookup_lane(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    block: usize,
+) -> Option<hipfire_runtime::copy_lane::CopyLane> {
+    let on =
+        hipfire_config::dflash_lookup_policy().unwrap_or_else(|| qwen4_dflash2_lookup_auto(caps));
+    if !on {
+        eprintln!("  qwen4 DFlash2 lookup: off");
+        return None;
+    }
+    let rows = block.min(hipfire_runtime::spec_lookup::LOOKUP_MAX_ROWS);
+    match hipfire_runtime::copy_lane::CopyLane::new_wide(
+        hipfire_config::ngram_mod_copy_triple(),
+        rows,
+    ) {
+        Ok(lane) => {
+            eprintln!(
+                "  qwen4 DFlash2 lookup: on (copy windows, take_cap={})",
+                rows - 1
+            );
+            Some(lane)
+        }
+        Err(error) => {
+            eprintln!("  qwen4 DFlash2 lookup: unavailable ({error})");
+            None
+        }
+    }
 }
 
 /// The generic speculator around the native Qwen4 MTP head, with the load log
@@ -1436,6 +1479,7 @@ fn qwen4_native_mtp_speculator(
     think_close: Option<u32>,
     ngram_modifier: bool,
     verify_rows: usize,
+    physical_verify_rows: usize,
     gdn: hipfire_arch_qwen4::GdnStateFormat,
     measured_load_identity: Option<
         std::sync::Arc<hipfire_arch_qwen4::measured_identity::Qwen4MeasuredLoadIdentity>,
@@ -1504,6 +1548,7 @@ fn qwen4_native_mtp_speculator(
         think_close,
         ngram,
         copy_lane,
+        (verify_rows, physical_verify_rows),
         gdn,
         measured_load_identity,
     )
@@ -2771,6 +2816,26 @@ type Qwen4DecideAuto = (
     Option<u64>,
 );
 
+/// The `auto` placement's observation from the free VRAM and the load's
+/// placement census (`None`: a pipeline band, which has no single-rank census).
+/// The one place the census becomes the decision's inputs, so the placement
+/// reads exactly the census the load settled on.
+fn qwen4_auto_inputs(
+    free: u64,
+    census: Option<Qwen4PlacementCensus>,
+) -> Result<Qwen4DecideAuto, String> {
+    let (non_expert, layer_experts, reserve, mtp_bytes, gather_bytes) =
+        census.ok_or("qwen4: pipeline band has no single-rank placement census")?;
+    Ok((
+        free,
+        non_expert,
+        layer_experts,
+        reserve,
+        mtp_bytes,
+        gather_bytes,
+    ))
+}
+
 /// Policy facts already selected by their I/O/admission owners.
 struct Qwen4PlacementPolicy {
     band: bool,
@@ -2890,6 +2955,7 @@ fn qwen4_decide_placement(
 /// Inputs the shared placement preview is sized from: the owning census plus
 /// the actual capacity/native/policy context both callpaths already hold.
 /// Plain data, never a new planner type.
+#[derive(Clone, Copy)]
 struct Qwen4SharedPlacementInputs {
     stage_enabled: bool,
     num_hidden_layers: usize,
@@ -3031,6 +3097,107 @@ fn qwen4_shared_auto_whole_layers(
             (staged_layers.min(base_layers), staged_plan)
         };
     Ok((layers, plan, *charges))
+}
+
+/// The placement census one residency-first rung is judged on: replicated
+/// non-expert bytes, one expert layer's bytes, the reserve, and its native MTP
+/// and QSA gather parts (the shape [`qwen4_placement_inputs`] returns).
+type Qwen4PlacementCensus = (
+    u64,
+    u64,
+    hipfire_arch_qwen4::expert_residency::AutoReserve,
+    Option<u64>,
+    Option<u64>,
+);
+
+/// The number of trunk expert layers the unset-layer placement keeps in VRAM for `census`
+/// (`inputs.num_hidden_layers`: every trunk layer): the fully resident verdict exactly as
+/// [`qwen4_decide_placement`] takes it, else the whole-layer `auto` count
+/// ([`qwen4_shared_auto_whole_layers`], the staged charges the load applies). `inputs` carries
+/// the load's capacity and policy facts; its census-derived fields are replaced from `census`.
+/// A census no placement can hold (even with every expert in host RAM) keeps none.
+fn qwen4_resident_trunk_layers(
+    inputs: &Qwen4SharedPlacementInputs,
+    routed_bytes: u64,
+    census: &Qwen4PlacementCensus,
+) -> Result<usize, String> {
+    use hipfire_arch_qwen4::expert_residency as residency;
+    let (non_expert, layer_experts, reserve, ..) = *census;
+    let inputs = Qwen4SharedPlacementInputs {
+        non_expert,
+        layer_experts,
+        reserve_base: reserve.placement_bytes(false),
+        ..*inputs
+    };
+    let tables = qwen4_expert_table_bytes(
+        false,
+        (
+            inputs.num_hidden_layers,
+            inputs.num_experts,
+            inputs.expert_keep,
+        ),
+    )?;
+    let available = inputs
+        .free_bytes
+        .checked_sub(tables)
+        .ok_or("no device budget after expert tables")?;
+    let fit = residency::resident_fit(
+        available,
+        non_expert,
+        routed_bytes,
+        layer_experts,
+        reserve.bytes(),
+    )?;
+    if fit.fits {
+        return Ok(inputs.num_hidden_layers);
+    }
+    let charges = qwen4_shared_charges(layer_experts, true, inputs.slab_stage, 0)?;
+    Ok(qwen4_shared_auto_whole_layers(&inputs, &charges)
+        .map_or(0, |(layers, ..)| layers.min(inputs.num_hidden_layers)))
+}
+
+/// Whether the unset-layer placement keeps every trunk expert layer in VRAM for `census`
+/// ([`qwen4_resident_trunk_layers`] covers them all).
+fn qwen4_places_every_layer(
+    inputs: &Qwen4SharedPlacementInputs,
+    routed_bytes: u64,
+    census: &Qwen4PlacementCensus,
+) -> Result<bool, String> {
+    Ok(qwen4_resident_trunk_layers(inputs, routed_bytes, census)? >= inputs.num_hidden_layers)
+}
+
+/// Residency-first placement: the prefill chunk below `requested` that keeps the most trunk
+/// expert layers resident, chosen by `policy`
+/// ([`hipfire_arch_qwen4::expert_residency::residency_first_chunk`]): the largest rung at which
+/// every layer is resident, or under `layers_first` the rung placing the most. Returns the rung,
+/// the census sized at it and the trunk layers it keeps. `None` when the request already places
+/// every layer, or no rung improves on it (the load then keeps its request and today's
+/// placement, S1 selection included). `census_at(rows)` is the load's own placement census at a
+/// chunk of `rows` rows.
+fn qwen4_residency_first(
+    requested: usize,
+    inputs: &Qwen4SharedPlacementInputs,
+    routed_bytes: u64,
+    policy: hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy,
+    mut census_at: impl FnMut(usize) -> Result<Qwen4PlacementCensus, String>,
+) -> Result<Option<(usize, Qwen4PlacementCensus, usize)>, String> {
+    let mut judged = Vec::new();
+    let rows = hipfire_arch_qwen4::expert_residency::residency_first_chunk(
+        requested,
+        inputs.num_hidden_layers,
+        policy,
+        |rows| {
+            let census = census_at(rows)?;
+            let layers = qwen4_resident_trunk_layers(inputs, routed_bytes, &census)?;
+            judged.push((rows, census, layers));
+            Ok(layers)
+        },
+    )?;
+    Ok(rows.and_then(|rows| {
+        judged
+            .into_iter()
+            .find(|&(judged_rows, ..)| judged_rows == rows)
+    }))
 }
 
 /// Checked tables/mirrors owner: base pointer/codec tables plus the separate
@@ -5560,13 +5727,14 @@ pub fn qwen4_preload_resource_plan(
     // ordinary-resolved (C populates spec from the runtime config); the
     // effective values below are what the plan charges and reports.
     let effective_native_mtp =
-        crate::admission::qwen4_native_mtp(shared.spec, &gpu.arch, &shared.path, 1, 1, 1)
+        crate::admission::qwen4_native_mtp(shared.spec.mtp, &gpu.arch, hfq, &config.profile)
             .and_then(|native| {
                 crate::admission::qwen4_native_mtp_for_head(
                     native,
                     shared.spec.mtp,
                     config.mtp.is_some(),
                     config.profile.id(),
+                    config.profile.mtp_measured_ar_floor(&gpu.arch),
                 )
             })
             .map_err(|error| format!("qwen4 preload plan: native MTP: {error}"))?;
@@ -6584,6 +6752,7 @@ fn preload_s1_union(
         expert_parallel: false,
         pipeline_band: false,
         routed_experts,
+        sealed_route: s1::load_has_sealed_route(weights, config),
         expert_keep: config.expert_keep.is_some(),
         explicit_vram_layers: explicit,
         hotset_sidecar,
@@ -7103,28 +7272,48 @@ fn load_qwen4_rank_unscoped(
     // The profile is known: the head-free MTP and developer-PLE refusals
     // happen here, before any allocation (source admission applies the
     // same checks).
+    if band.is_none() && ep.is_none() {
+        native_mtp &= crate::admission::qwen4_native_mtp(
+            ctx.spec.mtp,
+            &ctx.gpu.arch,
+            &hfq,
+            &receipt.config.profile,
+        )?;
+    }
     let requested_native_mtp = native_mtp;
     let head_native_mtp = crate::admission::qwen4_native_mtp_for_head(
         native_mtp,
         ctx.spec.mtp,
         receipt.config.mtp.is_some(),
         receipt.config.profile.id(),
+        receipt.config.profile.mtp_measured_ar_floor(&ctx.gpu.arch),
     )?;
     // Only the output band of a PP load attaches the head (and only its
     // manifest declares the MTP weights it binds).
     native_mtp = qwen4_rank_native_mtp(head_native_mtp, band);
     if requested_native_mtp && !head_native_mtp {
-        eprintln!(
-            "  qwen4 native MTP: off (profile {} has no MTP head)",
-            receipt.config.profile.id()
-        );
-        hipfire_config::load_summary::note(
-            hipfire_config::load_summary::Facet::SpecOff,
-            format!(
-                "MTP off: profile {} has no MTP head",
+        if receipt.config.mtp.is_none() {
+            eprintln!(
+                "  qwen4 native MTP: off (profile {} has no MTP head)",
                 receipt.config.profile.id()
-            ),
-        );
+            );
+            hipfire_config::load_summary::note(
+                hipfire_config::load_summary::Facet::SpecOff,
+                format!(
+                    "MTP off: profile {} has no MTP head",
+                    receipt.config.profile.id()
+                ),
+            );
+        } else {
+            // The head is present and `speculation.mtp` is auto: the profile
+            // declares no measured AR floor on this GPU (the load-summary note
+            // is recorded by the policy itself).
+            eprintln!(
+                "  qwen4 native MTP: off (profile {} declares no measured AR floor on {}; speculation.mtp = on attaches the head)",
+                receipt.config.profile.id(),
+                ctx.gpu.arch
+            );
+        }
     }
     if let Some(note) = crate::admission::qwen4_developer_ple_policy(
         receipt.config.profile.is_flash_next(),
@@ -7770,55 +7959,24 @@ fn load_qwen4_rank_unscoped(
     // Geometry alone is not admission. In particular the existing head/spill
     // policy can leave a fully resident load's native-MTP census absent; do
     // not materialize a predicted ring that its owning reserve did not admit.
-    let capture_plan_admitted = match (placement_inputs, planned_capture) {
-        (Some((_, _, reserve, Some(_), _)), Some((gdn, rows))) => {
-            hipfire_arch_qwen4::mtp_spec::qwen4_capture_bytes(
-                &config,
-                gdn,
-                rows,
-                config.n_linear_layers(),
-            )
-            .is_some_and(|bytes| bytes > 0 && reserve.census.mtp >= bytes)
-        }
-        _ => false,
-    };
+    let capture_plan_admitted_for =
+        |inputs: Option<Qwen4PlacementCensus>| match (inputs, planned_capture) {
+            (Some((_, _, reserve, Some(_), _)), Some((gdn, rows))) => {
+                hipfire_arch_qwen4::mtp_spec::qwen4_capture_bytes(
+                    &config,
+                    gdn,
+                    rows,
+                    config.n_linear_layers(),
+                )
+                .is_some_and(|bytes| bytes > 0 && reserve.census.mtp >= bytes)
+            }
+            _ => false,
+        };
+    let capture_plan_admitted = capture_plan_admitted_for(placement_inputs);
     if band.is_none() && planned_capture.is_some() && !capture_plan_admitted {
         eprintln!("  qwen4 native capture: not preallocated (owning native-MTP census {:?} does not admit the requested capture; the existing pre-load head/spill policy must reserve it)",
             placement_inputs.as_ref().map(|inputs| inputs.2.census.mtp));
     }
-    // What `auto` sizes its placement from: free VRAM, the non-expert and
-    // per-layer expert bytes, and the reserve (with its native MTP and
-    // QSA gather parts) at `placement_chunk`. Unified memory charges context
-    // arenas as committed (VMM: the first chunk's pages; legacy: all of
-    // `max_seq`), never their virtual extent; a discrete card charges legacy
-    // storage of `max_seq` whatever the backend, so VMM growth stays inside
-    // the reserve and placement matches legacy.
-    let auto_inputs_at = |chunk_rows: usize| -> Result<
-        (
-            u64,
-            u64,
-            u64,
-            residency::AutoReserve,
-            Option<u64>,
-            Option<u64>,
-        ),
-        String,
-    > {
-        let (free, _) = ctx
-            .gpu
-            .device_mem_info()
-            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
-        let (non_expert, layer_experts, reserve, mtp_bytes, gather_bytes) =
-            placement_inputs.ok_or("qwen4: pipeline band has no single-rank placement census")?;
-        Ok((
-            free as u64,
-            non_expert,
-            layer_experts,
-            reserve,
-            mtp_bytes,
-            gather_bytes,
-        ))
-    };
     // (`auto_inputs` is defined after the S1 selection below.)
     // What a whole-layer placement keeps free beyond the reserve: the safety
     // margin and, on a slab load that allocates them (`staged`), the two
@@ -7950,7 +8108,164 @@ fn load_qwen4_rank_unscoped(
     // measure (the class is unknown until the probe runs). The admission's own
     // free sample is taken after the initialization.
     let slowlink_pre_init_free = std::cell::Cell::new(None::<u64>);
-    let slowlink_profile = {
+    // Residency-first prefill chunk. An exact gfx1100 on a measured narrow host link requests an
+    // 8192-row chunk, and the forward census sized for it (6195 MiB on the 35B) can push expert
+    // layers into host RAM that fit once the chunk is smaller. When the request does not place
+    // every trunk expert layer but a smaller rung of the admission ladder does, the load takes the
+    // largest such rung: the census, the S1 verdict, the lane store and the forward all read it
+    // (the forward's rung search starts from it and can only go lower), so the reservation is
+    // honoured. Only the unset-layer whole-layer `auto` placement on one discrete card takes part;
+    // an explicit chunk or layer count, a hot set, `whole-first`, a forced S1, expert parallelism,
+    // pipeline bands, unified memory and every arch without the narrow-link chunk default (which
+    // also keeps decode-share, admitted on exact gfx1201 only, out) keep their request.
+    // When no rung places every layer the request, its placement and the S1 selection are
+    // untouched.
+    let residency_first = if band.is_none()
+        && ep.is_none()
+        && ep_reserve.is_none()
+        && expert_vram_layers.is_none()
+        && !use_ranges
+        && routed_experts
+        && config.expert_keep.is_none()
+        && explicit.is_none()
+        && hotset_path.is_none()
+        && whole_first != hotsets::WholeFirstDecision::Active
+        && slowlink_mode != hipfire_arch_qwen4::slowlink_admission::SlowlinkMode::Force
+        && rdna_compute::expert_capabilities::narrow_link_prefill_chunk_rows(&ctx.gpu.arch)
+            .is_some()
+        && !hipfire_arch_qwen4::gpu_forward::qwen4_prefill_chunk_rows_pinned()
+    {
+        let (free, _) = ctx
+            .gpu
+            .device_mem_info()
+            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+        let routed_bytes =
+            residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
+                .map_err(|error| format!("qwen4: {error}"))?;
+        let stage_enabled = residency::expert_stage_placement_enabled(&ctx.gpu.arch);
+        let inputs = Qwen4SharedPlacementInputs {
+            stage_enabled,
+            num_hidden_layers: config.num_hidden_layers,
+            num_experts: config.num_experts,
+            moe_layers: residency::moe_layer_count(&config),
+            recipe_is_slab: slab_stage,
+            use_ranges,
+            slab_stage,
+            borrowed_donors: stage_enabled
+                && matches!(
+                    manifest.identity.recipe,
+                    hipfire_arch_qwen4::weights::Qwen4TierRecipe::FlashNextPacked { .. }
+                ),
+            whole_first,
+            explicit,
+            expert_keep: false,
+            // Replaced from each rung's census.
+            non_expert: 0,
+            layer_experts: 0,
+            reserve_base: 0,
+            free_bytes: free as u64,
+        };
+        // The 35B-A3B declares no sealed S1 route (`window_route_serves_geometry`), so no S1
+        // profile can take the load: its residency-first search runs the layers-first policy
+        // (down to 1024 rows, the rung placing the most layers when none places them all).
+        let policy = if hipfire_arch_qwen4::slowlink_admission::load_has_sealed_route(
+            &manifest.weights,
+            &config,
+        ) {
+            hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy::ALL_OR_NOTHING
+        } else {
+            hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy::LAYERS_FIRST
+        };
+        qwen4_residency_first(placement_chunk, &inputs, routed_bytes, policy, |rows| {
+            let mut census = qwen4_placement_inputs(
+                &*ctx.gpu,
+                &config,
+                &manifest.weights,
+                &bytes_of,
+                backend,
+                use_ranges,
+                ctx.max_seq,
+                vmm_granularity,
+                ctx.spec,
+                max_k,
+                placement_native_mtp,
+                routed_experts,
+                state_format,
+                scratch_mode,
+                &ep_spans,
+                rows,
+                Qwen4PlacementForward::Ordinary,
+                &hc8_plan,
+                vision_reserve_bytes,
+            )?;
+            census.0 = census.0.saturating_add(overlay_extra_bytes).saturating_add(
+                qwen4_single_lane_store_bytes(
+                    shared,
+                    &config,
+                    state_format,
+                    rows,
+                    placement_native_mtp,
+                )?,
+            );
+            Ok(census)
+        })?
+    } else {
+        None
+    };
+    let residency_first_rows = residency_first.as_ref().map(|(rows, ..)| *rows);
+    let residency_first_every_layer = residency_first
+        .as_ref()
+        .is_some_and(|(_, _, layers)| *layers >= config.num_hidden_layers);
+    let (placement_chunk, placement_inputs, capture_plan_admitted) = match residency_first {
+        Some((rows, census, layers)) => {
+            let free_mib = ctx
+                .gpu
+                .device_mem_info()
+                .map_or(0, |(free, _)| free as u64 / MIB);
+            if layers >= config.num_hidden_layers {
+                eprintln!(
+                    "  qwen4 residency-first placement: every expert layer is resident at a {rows}-row prefill chunk (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                    census.2.bytes() / MIB,
+                );
+            } else {
+                eprintln!(
+                    "  qwen4 residency-first placement: {layers} of {} trunk expert layers are resident at a {rows}-row prefill chunk, the most any chunk rung keeps (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                    config.num_hidden_layers,
+                    census.2.bytes() / MIB,
+                );
+            }
+            hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_auto_prefill_chunk(Some(rows));
+            (rows, Some(census), capture_plan_admitted_for(Some(census)))
+        }
+        None => (placement_chunk, placement_inputs, capture_plan_admitted),
+    };
+    // What `auto` sizes its placement from: free VRAM and the placement census
+    // ([`qwen4_auto_inputs`]) at `placement_chunk`. Defined AFTER the
+    // residency-first swap above on purpose: it must read the census of the chunk
+    // the load actually takes, never the request's. Unified memory charges context
+    // arenas as committed (VMM: the first chunk's pages; legacy: all of
+    // `max_seq`), never their virtual extent; a discrete card charges legacy
+    // storage of `max_seq` whatever the backend, so VMM growth stays inside
+    // the reserve and placement matches legacy.
+    let auto_inputs_at = |_chunk_rows: usize| -> Result<Qwen4DecideAuto, String> {
+        let (free, _) = ctx
+            .gpu
+            .device_mem_info()
+            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+        qwen4_auto_inputs(free as u64, placement_inputs)
+    };
+    let slowlink_profile = if let Some(rows) = residency_first_rows {
+        if residency_first_every_layer {
+            eprintln!(
+                "  qwen4 slow-link prefill (S1): not selected (every expert layer is resident at a {rows}-row prefill chunk: nothing streams); incumbent placement unchanged"
+            );
+        } else {
+            eprintln!(
+                "  qwen4 slow-link prefill (S1): not selected (the residency-first chunk of {rows} rows keeps the most expert layers resident); incumbent placement unchanged"
+            );
+        }
+        None
+    } else {
         use hipfire_arch_qwen4::slowlink_admission as s1;
         let chunk_rows_env = hipfire_config::developer_var("HIPFIRE_PREFILL_CHUNK_ROWS").ok();
         let stage_env = ctx.gpu.flags.qwen4_expert_stage.clone();
@@ -7963,6 +8278,7 @@ fn load_qwen4_rank_unscoped(
             expert_parallel: ep.is_some() || expert_vram_layers.is_some(),
             pipeline_band: band.is_some(),
             routed_experts,
+            sealed_route: s1::load_has_sealed_route(&manifest.weights, &config),
             expert_keep: config.expert_keep.is_some(),
             explicit_vram_layers: explicit.is_some(),
             hotset_sidecar: hotset_path.is_some(),
@@ -11215,6 +11531,7 @@ fn load_qwen4_pp_bundle(
             shared.spec.mtp,
             config.mtp.is_some(),
             config.profile.id(),
+            config.profile.mtp_measured_ar_floor(&daemon.arch),
         )?;
         let native_mtp_inputs = native_mtp.then(|| q4::expert_residency::NativeMtpCensusInputs {
             max_k: shared.max_k,
@@ -11482,8 +11799,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
             "qwen4: topology.pp has no automatic context sizing; set memory.max_seq".into(),
         );
     }
-    let native_mtp =
-        crate::admission::qwen4_native_mtp(ctx.spec, &ctx.gpu.arch, ctx.path, pp, 1, ep)?;
+    let native_mtp = crate::admission::qwen4_mtp_requested(ctx.spec, pp, ep);
     crate::admission::qwen4_pp_mtp_ngram_refusal(
         pp,
         native_mtp,
@@ -11535,6 +11851,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
             meta.tokenizer.special_token_id("</think>"),
             false,
             rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows(&ctx.gpu.arch),
+            bundle.spec_verify_rows_cap(),
             bundle.state_format().gdn,
             None,
         )
@@ -13170,20 +13487,45 @@ impl Carrier for MinimaxCarrier {
 // the copy lane armed is the copy-only route (mechanism=copy); `--spec dspark`
 // always needs the sidecar. `auto` and `off` open no file and arm nothing
 // (`MTP_MEASURED_AR_FLOOR = false`: no measured price beats AR).
+//
+// `--spec dflash` / `speculation.dflash = on` is the second explicit route:
+// Inco's DFlash 2 draft (a `dflash_convert` HFQ named by `--model-draft` /
+// `developer.dflash_draft` / `HIPFIRE_DFLASH_DRAFT`, or the registry draft the
+// CLI wires) bound to this trunk by its identity manifest
+// (`<draft stem>.manifest.json` beside the draft, pulled with it;
+// `HIPFIRE_INKLING_DFLASH2_MANIFEST` overrides). It needs both, refuses on any
+// identity mismatch, and drafts every window the copy lane does not take; those
+// blocks verify through the exact batched window (mechanism=dflash2).
+//
+// `speculation.dflash = auto` (the registry default of `inkling2:mini-mq4-xts`,
+// with no DSpark head asked) arms the same route when the draft is wired and
+// the GPU is one it was measured on (`dflash2_auto_measured`: exact gfx1201,
+// gfx1100, gfx1151), with that GPU × KV codec's measured retirement line and,
+// on gfx1201, the window tape. A missing draft, an unmeasured GPU, a missing
+// manifest or a draft the manifest refuses keeps plain AR with one info line;
+// `off` never arms.
 
-/// Whether the load explicitly asks for the Inkling draft head.
+/// Whether the load explicitly asks for an Inkling draft: the paired DSpark
+/// head (`mtp` / `dspark`) or the DFlash 2 draft (`dflash`).
 pub(crate) fn inkling2_spec_requested(spec: &SpecLoadCfg) -> bool {
-    spec.mtp == Some(true) || spec.dspark == Some(true)
+    spec.mtp == Some(true) || spec.dspark == Some(true) || spec.dflash == Some(true)
 }
 
 /// What an explicit Inkling speculation ask attaches.
 pub(crate) enum Inkling2SpecPlan {
-    /// Nothing (`auto` / `off`).
-    Off,
+    /// Nothing (`auto` / `off`). `declined`: why `speculation.dflash = auto`
+    /// did not take the wired draft (a missing manifest, an identity refusal).
+    Off { declined: Option<String> },
     /// The validated paired sidecar; the copy lane rides it when armed.
     Dspark {
         path: std::path::PathBuf,
         weights: Box<hipfire_arch_inkling2::InklingDsparkWeights>,
+        copy: bool,
+    },
+    /// The validated DFlash 2 draft and manifest; the copy lane rides it when
+    /// armed.
+    Dflash2 {
+        dflash: Box<Inkling2Dflash2>,
         copy: bool,
     },
     /// No sidecar, copy lane armed: the copy-only route.
@@ -13198,27 +13540,73 @@ fn inkling2_copy_possible() -> bool {
 }
 
 /// The decision of an Inkling speculation ask, from what is on disk and
-/// whether the n-gram copy lane is armed: nothing (`auto` / `off`), the paired
-/// sidecar (the copy lane riding it when armed), the copy-only route, or a
-/// missing sidecar the ask cannot do without.
+/// whether the n-gram copy lane is armed: nothing (`auto` / `off`), the DFlash
+/// 2 draft (`speculation.dflash = on`, or `auto` armed on a measured GPU), the
+/// paired sidecar (the copy lane riding it when armed), the copy-only route,
+/// or a missing sidecar the ask cannot do without.
 #[derive(Debug, PartialEq, Eq)]
 enum Inkling2SpecAsk {
     Off,
+    Dflash2,
     Dspark,
     CopyOnly,
     Missing,
 }
 
-/// `--spec dspark` always needs the paired sidecar; `--spec mtp` without one
-/// is the copy-only route when the copy lane is armed. A present sidecar is
-/// always attached (and validated by the caller).
+/// What `speculation.dflash = auto` does on an Inkling load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inkling2DflashAuto {
+    /// Not an auto ask: `speculation.dflash` is on or off, or the DSpark head
+    /// is asked (`--spec mtp` / `--spec dspark`).
+    NotAuto,
+    /// No DFlash 2 draft is wired: the registry draft is not pulled, or the
+    /// trunk is not the registry tier that pairs it.
+    NoDraft,
+    /// The GPU is not one the route was measured to win on.
+    Unmeasured,
+    /// Arm the DFlash 2 route.
+    Arm,
+}
+
+/// Whether the load leaves `speculation.dflash` on `auto` with no DSpark head
+/// asked: the only ask under which the DFlash 2 route arms by default.
+fn inkling2_dflash_auto_ask(spec: &SpecLoadCfg) -> bool {
+    spec.dflash.is_none() && spec.mtp != Some(true) && spec.dspark != Some(true)
+}
+
+/// [`Inkling2DflashAuto`] for this ask, whether a draft is wired, and the GPU.
+pub(crate) fn inkling2_dflash_auto(
+    spec: &SpecLoadCfg,
+    draft_wired: bool,
+    gpu_arch: &str,
+) -> Inkling2DflashAuto {
+    if !inkling2_dflash_auto_ask(spec) {
+        Inkling2DflashAuto::NotAuto
+    } else if !draft_wired {
+        Inkling2DflashAuto::NoDraft
+    } else if !hipfire_arch_inkling2::dflash2_body::dflash2_auto_measured(gpu_arch) {
+        Inkling2DflashAuto::Unmeasured
+    } else {
+        Inkling2DflashAuto::Arm
+    }
+}
+
+/// `--spec dflash` (or `auto_armed`: [`Inkling2DflashAuto::Arm`]) is the DFlash
+/// 2 route; `--spec dspark` always needs the paired sidecar; `--spec mtp`
+/// without one is the copy-only route when the copy lane is armed. A present
+/// sidecar is always attached (and validated by the caller).
 fn inkling2_spec_ask(
     spec: &SpecLoadCfg,
     sidecar_present: bool,
     copy_armed: bool,
+    auto_armed: bool,
 ) -> Inkling2SpecAsk {
-    if !inkling2_spec_requested(spec) {
+    if auto_armed && inkling2_dflash_auto_ask(spec) {
+        Inkling2SpecAsk::Dflash2
+    } else if !inkling2_spec_requested(spec) {
         Inkling2SpecAsk::Off
+    } else if spec.dflash == Some(true) {
+        Inkling2SpecAsk::Dflash2
     } else if sidecar_present {
         Inkling2SpecAsk::Dspark
     } else if spec.dspark != Some(true) && copy_armed {
@@ -13228,25 +13616,41 @@ fn inkling2_spec_ask(
     }
 }
 
-/// Resolve what the explicit ask attaches. `copy_armed`: the copy lane is
-/// armed for this GPU (`hipfire_config::mtp_ngram_copy_enabled_for_arch`).
+/// Resolve what the ask attaches. `copy_armed`: the copy lane is armed for
+/// this GPU (`hipfire_config::mtp_ngram_copy_enabled_for_arch`). `auto_armed`:
+/// `speculation.dflash = auto` arms the DFlash 2 route on this GPU
+/// ([`Inkling2DflashAuto::Arm`]).
 ///
 /// * a sidecar beside the trunk is validated (an invalid one always fails the
 ///   load) and attached, the copy lane riding it when armed;
 /// * no sidecar: `--spec dspark` fails; `--spec mtp` with the copy lane armed
 ///   is the copy-only route, else it fails naming both fixes.
+/// * `--spec dflash`: the DFlash 2 draft and its manifest are bound to this
+///   trunk file ([`inkling2_open_dflash2`]); any mismatch or a missing input
+///   fails the load. Armed by `auto`, the same refusal declines the route
+///   instead (`Off` with the reason) and the load runs plain AR.
 ///
 /// Read-only: nothing is allocated on the GPU, so every refusal leaves the
 /// process as it was.
 pub(crate) fn inkling2_spec_plan(
     src: &ModelSource,
     trunk_path: &str,
+    draft_path: Option<&str>,
     spec: &SpecLoadCfg,
     copy_armed: bool,
+    auto_armed: bool,
 ) -> Result<Inkling2SpecPlan, String> {
     let sidecar = inkling2_dspark_sidecar_path(trunk_path);
-    match inkling2_spec_ask(spec, sidecar.is_ok(), copy_armed) {
-        Inkling2SpecAsk::Off => Ok(Inkling2SpecPlan::Off),
+    match inkling2_spec_ask(spec, sidecar.is_ok(), copy_armed, auto_armed) {
+        Inkling2SpecAsk::Off => Ok(Inkling2SpecPlan::Off { declined: None }),
+        Inkling2SpecAsk::Dflash2 => {
+            let manifest = inkling2_dflash2_manifest_path(draft_path);
+            inkling2_dflash2_plan(
+                inkling2_open_dflash2(src, draft_path, manifest.as_deref()),
+                spec.dflash == Some(true),
+                copy_armed,
+            )
+        }
         Inkling2SpecAsk::Dspark => {
             let (path, weights) = inkling2_open_dspark(src, trunk_path)?;
             Ok(Inkling2SpecPlan::Dspark {
@@ -13268,13 +13672,55 @@ pub(crate) fn inkling2_spec_plan(
     }
 }
 
+/// The DFlash 2 plan from the opened draft: a refusal fails the load under an
+/// explicit `speculation.dflash = on`, and declines the route to plain AR (with
+/// the reason) when `auto` armed it.
+fn inkling2_dflash2_plan(
+    opened: Result<Inkling2Dflash2, String>,
+    explicit_on: bool,
+    copy: bool,
+) -> Result<Inkling2SpecPlan, String> {
+    match opened {
+        Ok(dflash) => Ok(Inkling2SpecPlan::Dflash2 {
+            dflash: Box::new(dflash),
+            copy,
+        }),
+        Err(reason) if !explicit_on => Ok(Inkling2SpecPlan::Off {
+            declined: Some(reason),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
 /// The load-summary reason an Inkling load attaches no draft head.
-fn inkling2_spec_off_note(spec: &SpecLoadCfg) -> String {
-    if spec.mtp == Some(false) || spec.dspark == Some(false) {
-        "MTP off: speculation=off".to_string()
-    } else {
-        "MTP off: auto keeps AR (mtp_measured_ar_floor=false); --spec mtp / --spec dspark attaches the paired DSpark head"
-            .to_string()
+fn inkling2_spec_off_note(
+    spec: &SpecLoadCfg,
+    auto: Inkling2DflashAuto,
+    gpu_arch: &str,
+    declined: Option<&str>,
+) -> String {
+    if let Some(reason) = declined {
+        return format!("DFlash 2 off: auto declined the wired draft ({reason}); plain AR");
+    }
+    match auto {
+        Inkling2DflashAuto::NoDraft => {
+            "DFlash 2 off: auto has no draft wired (`hipfire pull inkling2:mini` installs inkling2-mini-dflash2.hfq and its manifest); plain AR"
+                .to_string()
+        }
+        Inkling2DflashAuto::Unmeasured => format!(
+            "DFlash 2 off: auto arms it only on gfx1201 / gfx1100 / gfx1151 where it was measured, not on {gpu_arch}; plain AR (--spec dflash opts in)"
+        ),
+        Inkling2DflashAuto::NotAuto | Inkling2DflashAuto::Arm
+            if spec.mtp == Some(false)
+                || spec.dspark == Some(false)
+                || spec.dflash == Some(false) =>
+        {
+            "MTP off: speculation=off".to_string()
+        }
+        Inkling2DflashAuto::NotAuto | Inkling2DflashAuto::Arm => {
+            "MTP off: auto keeps AR (mtp_measured_ar_floor=false); --spec mtp / --spec dspark attaches the paired DSpark head"
+                .to_string()
+        }
     }
 }
 
@@ -13357,6 +13803,93 @@ pub(crate) fn inkling2_open_dspark(
     Ok((path, weights))
 }
 
+/// The developer variable naming the DFlash 2 identity manifest
+/// (`spec2-dflash2-identity/1`) the draft is bound by, overriding the manifest
+/// beside the draft.
+pub(crate) const INKLING2_DFLASH2_MANIFEST_VAR: &str = "HIPFIRE_INKLING_DFLASH2_MANIFEST";
+
+/// The manifest the draft is bound by: the developer override when set, else
+/// `<draft stem>.manifest.json` beside the draft (pulled with it) when that
+/// file exists. `None`: neither.
+fn inkling2_dflash2_manifest_path(draft_path: Option<&str>) -> Option<String> {
+    hipfire_config::developer_var(INKLING2_DFLASH2_MANIFEST_VAR)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .or_else(|| {
+            let beside =
+                hipfire_config::memory::dflash_manifest_path(std::path::Path::new(draft_path?));
+            beside.is_file().then(|| beside.display().to_string())
+        })
+}
+
+/// A DFlash 2 draft bound to the trunk it was admitted against.
+pub(crate) struct Inkling2Dflash2 {
+    pub(crate) draft_path: std::path::PathBuf,
+    pub(crate) manifest: hipfire_arch_inkling2::dflash2_body::InklingDflash2Manifest,
+    pub(crate) draft: hipfire_runtime::hfq::HfqFile,
+    pub(crate) identity: hipfire_arch_inkling2::InklingDsparkTargetIdentity,
+}
+
+/// The refusal of `speculation.dflash = on` without a draft path.
+const INKLING2_DFLASH2_NEEDS_DRAFT: &str = "inkling2: DFlash (speculation.dflash = on) needs the converted DFlash 2 draft HFQ (`--model-draft`, developer.dflash_draft or HIPFIRE_DFLASH_DRAFT); turn it off to load Inkling-2-Mini";
+
+/// The two inputs of the DFlash 2 route: the converted draft's path and the
+/// identity manifest's. Either missing is an error naming the setting that
+/// supplies it.
+fn inkling2_dflash2_inputs<'a>(
+    draft_path: Option<&'a str>,
+    manifest_path: Option<&'a str>,
+) -> Result<(&'a str, &'a str), String> {
+    let Some(draft_path) = draft_path else {
+        return Err(INKLING2_DFLASH2_NEEDS_DRAFT.into());
+    };
+    let Some(manifest_path) = manifest_path else {
+        let beside = hipfire_config::memory::dflash_manifest_path(std::path::Path::new(draft_path));
+        return Err(format!(
+            "inkling2: the DFlash 2 route needs its identity manifest `{}` beside the draft (`hipfire pull` installs it with the draft), or {INKLING2_DFLASH2_MANIFEST_VAR} naming the `spec2-dflash2-identity/1` manifest of this trunk and draft",
+            beside.display()
+        ));
+    };
+    Ok((draft_path, manifest_path))
+}
+
+/// Resolve and validate the DFlash 2 draft against `src`, the trunk file it
+/// must pair with: the manifest's embedding / embed-norm / unembed digests
+/// against the trunk's, and the converted draft's block width, mask id, taps,
+/// selector geometry, window, softcap mode and feature width against the
+/// manifest (`InklingDflash2Manifest::bind_check`). Read-only: nothing is
+/// allocated on the GPU, so every refusal leaves the process as it was. A
+/// missing draft path or manifest path is an error naming the setting.
+pub(crate) fn inkling2_open_dflash2(
+    src: &ModelSource,
+    draft_path: Option<&str>,
+    manifest_path: Option<&str>,
+) -> Result<Inkling2Dflash2, String> {
+    let (draft_path, manifest_path) = inkling2_dflash2_inputs(draft_path, manifest_path)?;
+    let ModelSource::Hfq(trunk) = src else {
+        return Err(
+            "inkling2: the DFlash 2 draft needs a single HFQ trunk (a safetensors directory has no identity to bind)"
+                .into(),
+        );
+    };
+    let manifest = hipfire_arch_inkling2::dflash2_body::InklingDflash2Manifest::load(
+        std::path::Path::new(manifest_path),
+    )?;
+    let identity = hipfire_arch_inkling2::InklingDsparkTargetIdentity::from_trunk(
+        trunk,
+        hipfire_arch_inkling2::InklingDsparkSource::mini(),
+    )?;
+    let draft = hipfire_runtime::hfq::HfqFile::open(std::path::Path::new(draft_path))
+        .map_err(|e| format!("inkling2: cannot open the DFlash 2 draft {draft_path}: {e}"))?;
+    manifest.bind_check(&identity, &draft)?;
+    Ok(Inkling2Dflash2 {
+        draft_path: std::path::PathBuf::from(draft_path),
+        manifest,
+        draft,
+        identity,
+    })
+}
+
 /// What an attached Inkling speculation route means for the load, said once:
 /// the mechanism that runs, the missing floor, that the route loses to AR on
 /// non-copy text, the copy lane when armed, and whether the one-row rows keep
@@ -13401,17 +13934,7 @@ fn inkling2_note_spec_attached(
             );
         }
     }
-    if hipfire_arch_inkling2::retained_tapped_qualified(bundle, gpu) {
-        eprintln!(
-            "[inkling2] retained PM4 default kept with the speculation route attached: the one-row rows run the tapped PM4 tape (inkling2_redline_default, tapped identity qualified on {}); plain-AR requests keep their own tape",
-            gpu.arch
-        );
-    } else {
-        eprintln!(
-            "[inkling2] retained PM4 default not applicable with the speculation route attached on {}: the one-row rows run eager (the tapped PM4 identity is qualified on gfx1201 and gfx1100 only)",
-            gpu.arch
-        );
-    }
+    inkling2_note_retained_pm4(bundle, gpu);
     let lane_summary = copy.map_or_else(String::new, |(n_match, n_min, n_max)| {
         format!(", copy lane {n_match}/{n_min}/{n_max} (point-mass q, request-local index, exact batched window)")
     });
@@ -13425,6 +13948,96 @@ fn inkling2_note_spec_attached(
                 "mtp route, mechanism=copy (no sidecar){lane_summary}, mtp_measured_ar_floor=false, gains only on text that repeats its context"
             ),
         },
+    );
+}
+
+/// The retained-PM4 sentence of a draft-attached load: whether the one-row
+/// rows keep the tapped PM4 tape or run eager.
+fn inkling2_note_retained_pm4(
+    bundle: &hipfire_arch_inkling2::Inkling2Bundle,
+    gpu: &rdna_compute::Gpu,
+) {
+    if hipfire_arch_inkling2::retained_tapped_qualified(bundle, gpu) {
+        eprintln!(
+            "[inkling2] retained PM4 default kept with the speculation route attached: the one-row rows run the tapped PM4 tape (inkling2_redline_default, tapped identity qualified on {}); plain-AR requests keep their own tape",
+            gpu.arch
+        );
+    } else {
+        eprintln!(
+            "[inkling2] retained PM4 default not applicable with the speculation route attached on {}: the one-row rows run eager (the tapped PM4 identity is qualified on gfx1201 and gfx1100 only)",
+            gpu.arch
+        );
+    }
+}
+
+/// What an attached DFlash 2 route means for the load, said once: the draft,
+/// whether `auto` or an explicit `on` armed it, the retirement line, and
+/// whether the window tape runs.
+#[allow(clippy::too_many_arguments)]
+fn inkling2_note_dflash2_attached(
+    bundle: &hipfire_arch_inkling2::Inkling2Bundle,
+    gpu: &rdna_compute::Gpu,
+    draft: &std::path::Path,
+    copy: Option<(usize, usize, usize)>,
+    window_bytes: u64,
+    armed_by_auto: bool,
+    retire: Option<hipfire_runtime::spec_retire::BreakEven>,
+    window_tape: bool,
+) {
+    let name = draft.file_name().map_or_else(
+        || draft.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let lane = copy.map_or_else(
+        || "copy lane off".to_string(),
+        |(n_match, n_min, n_max)| format!("copy lane armed (triple {n_match}/{n_min}/{n_max})"),
+    );
+    eprintln!(
+        "[inkling2] speculation attached: route=dflash mechanism=dflash2 draft={name} K<=7, {lane}, {} MiB window journal arena; windows without a copy hit draft a block and verify it through the exact batched window: greedy exact, sampled by rejection (sparse top-16 q), mtp_measured_ar_floor=false",
+        window_bytes >> 20
+    );
+    let armed = if armed_by_auto {
+        format!(
+            "armed by speculation.dflash = auto on {} (measured faster than plain decode there; speculation.dflash = off opts out)",
+            gpu.arch
+        )
+    } else {
+        "armed by speculation.dflash = on".to_string()
+    };
+    let line = retire.map_or_else(
+        || {
+            format!(
+                "no measured spec-retire line on {} (HIPFIRE_SPEC_RETIRE states one)",
+                gpu.arch
+            )
+        },
+        |line| {
+            format!(
+                "spec-retire line {} + {}·L/1k tokens per window (HIPFIRE_SPEC_RETIRE overrides)",
+                line.base, line.per_1k_ctx
+            )
+        },
+    );
+    // The tape is qualified only where it was measured (exact gfx1201); elsewhere
+    // the arch refuses it and the window runs eager.
+    let window = if window_tape
+        && hipfire_arch_inkling2::dflash2_body::dflash2_window_tape_auto(&gpu.arch)
+    {
+        "retained window tape"
+    } else {
+        "eager window"
+    };
+    eprintln!("[inkling2] DFlash 2 {armed}; {line}; {window}");
+    inkling2_note_retained_pm4(bundle, gpu);
+    let lane_summary = copy.map_or_else(String::new, |(n_match, n_min, n_max)| {
+        format!(", copy lane {n_match}/{n_min}/{n_max} (point-mass q, request-local index, exact batched window)")
+    });
+    hipfire_config::load_summary::note(
+        hipfire_config::load_summary::Facet::SpecOn,
+        format!(
+            "dflash route, mechanism=dflash2 ({name}), K<=7 blocks through the exact batched window (greedy exact, sampled by rejection){lane_summary}, {window}, {}",
+            if armed_by_auto { "armed by auto" } else { "explicit" }
+        ),
     );
 }
 
@@ -13443,6 +14056,11 @@ impl Carrier for Inkling2Carrier {
     fn weight_slab_default(&self, _gpu_arch: &str) -> Option<hip_bridge::SlabMode> {
         Some(hip_bridge::SlabMode::Up64M)
     }
+    fn prepare_load(&self, gpu: &rdna_compute::Gpu) -> Result<(), String> {
+        // Exact gfx1100 with the kill switch off and a receipt corpus present or buildable: the registry records from here
+        // (before the slab scope and the first model allocation; slab packing stays on). A no-op elsewhere.
+        hipfire_arch_inkling2::decode_serve::owned_registry_prelude(gpu)
+    }
     fn caps(&self) -> saddle_core::caps::ArchCaps {
         // Text-only single-stream AR. `generate_inkling` splits the model's
         // protocol-framed thinking and answer messages by token id into the
@@ -13455,6 +14073,11 @@ impl Carrier for Inkling2Carrier {
     }
     fn sampling_defaults(&self) -> saddle_core::sampling::SamplingDefaults {
         saddle_core::sampling::SamplingDefaults::new(1.0, 1.0, 1.0)
+    }
+    fn owns_dflash_draft_admission(&self) -> bool {
+        // The DFlash 2 draft is bound by its identity manifest in
+        // `admit_source`; the Qwen-family lm-head admission does not apply.
+        true
     }
     fn admit_source(
         &self,
@@ -13470,7 +14093,16 @@ impl Carrier for Inkling2Carrier {
             // which knows its GPU, makes the final call); an invalid one always
             // fails.
             let sidecar = inkling2_dspark_sidecar_path(path);
-            match inkling2_spec_ask(&options.spec, sidecar.is_ok(), inkling2_copy_possible()) {
+            match inkling2_spec_ask(
+                &options.spec,
+                sidecar.is_ok(),
+                inkling2_copy_possible(),
+                false,
+            ) {
+                Inkling2SpecAsk::Dflash2 => {
+                    let manifest = inkling2_dflash2_manifest_path(draft_path);
+                    inkling2_open_dflash2(source, draft_path, manifest.as_deref())?;
+                }
                 Inkling2SpecAsk::Dspark => {
                     inkling2_open_dspark(source, path)?;
                 }
@@ -13493,18 +14125,23 @@ impl Carrier for Inkling2Carrier {
         draft_path: Option<&str>,
         options: crate::admission::SourceAdmissionOptions,
     ) -> Result<(), String> {
-        // Single-GPU only. The one speculation route is the explicit paired
+        // Single-GPU only. The explicit speculation routes are the paired
         // DSpark head (`--spec mtp` / `speculation.mtp = on` or `--spec dspark` /
-        // `speculation.dspark = on`); every other spec ask, adaptive KV, or
-        // foreign drafter must refuse here — without this, `--spec ngram` would
-        // silently run AR (the default `admit_options` returns `Ok`).
+        // `speculation.dspark = on`) and the DFlash 2 draft (`--spec dflash` /
+        // `speculation.dflash = on` with the draft path); every other spec ask,
+        // adaptive KV, or foreign drafter must refuse here — without this,
+        // `--spec ngram` would silently run AR (the default `admit_options`
+        // returns `Ok`). A draft path arms the DFlash 2 route under
+        // `speculation.dflash = on`, and under `auto` with no DSpark head asked
+        // on a measured GPU (the load decides; elsewhere it runs AR); with
+        // `off` or beside a DSpark ask it is refused.
         let spec = options.spec;
+        let dflash2 = spec.dflash == Some(true);
         let unsupported = [
             (
-                draft_path.is_some(),
-                "draft model (draft_path; inkling2's only draft is its paired DSpark sidecar)",
+                draft_path.is_some() && !dflash2 && !inkling2_dflash_auto_ask(&spec),
+                "draft model (draft_path; inkling2's drafts are the paired DSpark sidecar and, with speculation.dflash = on or auto, the DFlash 2 draft)",
             ),
-            (spec.dflash == Some(true), "DFlash (speculation.dflash)"),
             (
                 spec.ngram_draft == Some(true),
                 "n-gram draft (speculation.ngram_draft)",
@@ -13520,6 +14157,17 @@ impl Carrier for Inkling2Carrier {
                 "inkling2: unsupported option(s): {}; turn them off to load Inkling-2-Mini",
                 unsupported.join(", ")
             ));
+        }
+        if dflash2 {
+            if draft_path.is_none() {
+                return Err(INKLING2_DFLASH2_NEEDS_DRAFT.into());
+            }
+            if spec.mtp == Some(true) || spec.dspark == Some(true) {
+                return Err(
+                    "inkling2: DFlash (speculation.dflash = on) and the paired DSpark head (speculation.mtp / speculation.dspark = on) are different mechanisms; turn one off"
+                        .into(),
+                );
+            }
         }
         Ok(())
     }
@@ -13556,24 +14204,65 @@ impl Carrier for Inkling2Carrier {
             expert_count_override: ctx.deepseek4_experts_per_token.is_some(),
         };
         self.admit_options(ctx.draft_path, options)?;
-        // The explicit route is resolved against this trunk file BEFORE any
-        // weight is uploaded: a foreign or renamed sidecar fails the load with
-        // nothing allocated, and so does a missing one unless `--spec mtp` runs
-        // copy-only (copy lane armed on this GPU). `auto` / `off` open no file
-        // and arm nothing.
-        let copy_armed = inkling2_spec_requested(&ctx.spec)
+        // The route is resolved against this trunk file BEFORE any weight is
+        // uploaded: a foreign or renamed sidecar fails the load with nothing
+        // allocated, and so does a missing one unless `--spec mtp` runs
+        // copy-only (copy lane armed on this GPU). `off` opens no file and arms
+        // nothing; `auto` opens the wired DFlash 2 draft only on a measured GPU
+        // and runs AR on any refusal.
+        let auto = inkling2_dflash_auto(&ctx.spec, ctx.draft_path.is_some(), &ctx.gpu.arch);
+        let auto_armed = auto == Inkling2DflashAuto::Arm;
+        let copy_armed = (inkling2_spec_requested(&ctx.spec) || auto_armed)
             && hipfire_config::mtp_ngram_copy_enabled_for_arch(
                 hipfire_arch_inkling2::ARCH_ID,
                 &ctx.gpu.arch,
             );
-        let plan = inkling2_spec_plan(&src, ctx.path, &ctx.spec, copy_armed)?;
-        if matches!(plan, Inkling2SpecPlan::Off) {
-            hipfire_config::load_summary::note(
-                hipfire_config::load_summary::Facet::SpecOff,
-                inkling2_spec_off_note(&ctx.spec),
+        let mut plan = inkling2_spec_plan(
+            &src,
+            ctx.path,
+            ctx.draft_path,
+            &ctx.spec,
+            copy_armed,
+            auto_armed,
+        )?;
+        if let Inkling2SpecPlan::Off { declined } = &plan {
+            let note = inkling2_spec_off_note(&ctx.spec, auto, &ctx.gpu.arch, declined.as_deref());
+            if declined.is_some() || auto == Inkling2DflashAuto::Unmeasured {
+                eprintln!("[inkling2] {note}");
+            }
+            hipfire_config::load_summary::note(hipfire_config::load_summary::Facet::SpecOff, note);
+        }
+        let session_domain = match &src {
+            ModelSource::Hfq(hfq) => Some(hipfire_runtime::serve_contract::CacheDomain::for_model(
+                hfq,
+                &meta.tokenizer,
+                meta.chat_template.as_deref(),
+                "inkling2",
+                ctx.gpu.device_id,
+            )),
+            ModelSource::Dir(_) => None,
+        };
+        let mut bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
+        // The engine loop's prompt snapshots (the legacy route restarts cold
+        // every turn and never reads them).
+        let session_budget = hipfire_config::memory::session_cache_bytes();
+        let snapshots = hipfire_runtime::session_cache::SessionState::snapshot_scope(
+            &bundle,
+            hipfire_runtime::session_cache::SessionRoute::Ar,
+        )
+        .is_some();
+        if let Some(domain) = session_domain.filter(|_| session_budget > 0 && snapshots) {
+            bundle.attach_session_cache(hipfire_runtime::session_cache::SessionCache::new(
+                domain,
+                session_budget,
+            ));
+            eprintln!(
+                "  inkling2 session cache: {} MiB budget, {} MiB per {}-token snapshot",
+                session_budget >> 20,
+                bundle.session_snapshot_bytes() >> 20,
+                hipfire_arch_inkling2::session::SESSION_STRIDE,
             );
         }
-        let mut bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
         // Load summary states the route that actually runs: the KV codec the
         // load holds (F16 unless `--kv-mode q8` was admitted) and the prefill
         // route (blocked at the rung the load's VRAM admitted, or one prompt
@@ -13609,47 +14298,107 @@ impl Carrier for Inkling2Carrier {
             hipfire_arch_inkling2::ARCH_ID,
             &ctx.gpu.arch,
         );
-        let (sidecar_path, sidecar_weights, copy) = match &plan {
-            Inkling2SpecPlan::Off => (None, None, None),
-            Inkling2SpecPlan::Dspark {
-                path,
-                weights,
-                copy,
-            } => (
-                Some(path.as_path()),
-                Some(weights.as_ref()),
+        let (draft, copy) = match &plan {
+            Inkling2SpecPlan::Off { .. } => (None, None),
+            Inkling2SpecPlan::Dspark { weights, copy, .. } => (
+                Some(crate::spec_build::Inkling2Draft::Dspark(weights.as_ref())),
                 copy.then_some(copy_triple),
             ),
-            Inkling2SpecPlan::CopyOnly => (None, None, Some(copy_triple)),
+            Inkling2SpecPlan::Dflash2 { dflash, copy } => (
+                Some(crate::spec_build::Inkling2Draft::Dflash2 {
+                    manifest: &dflash.manifest,
+                    draft: &dflash.draft,
+                    trunk: &dflash.identity,
+                }),
+                copy.then_some(copy_triple),
+            ),
+            Inkling2SpecPlan::CopyOnly => (
+                Some(crate::spec_build::Inkling2Draft::CopyOnly),
+                Some(copy_triple),
+            ),
         };
-        let speculator = if matches!(plan, Inkling2SpecPlan::Off) {
-            None
+        // `speculation.inkling_window_tape = auto` runs the tape where the
+        // DFlash 2 route was measured with it (gfx1201); the measured
+        // retirement line is the route's on this GPU × KV codec.
+        let dflash2 = matches!(plan, Inkling2SpecPlan::Dflash2 { .. });
+        let window_tape = ctx.spec.inkling_window_tape.unwrap_or(
+            dflash2 && hipfire_arch_inkling2::dflash2_body::dflash2_window_tape_auto(&ctx.gpu.arch),
+        );
+        let retire = if dflash2 {
+            hipfire_arch_inkling2::dflash2_body::dflash2_retire_line(
+                &ctx.gpu.arch,
+                bundle
+                    .gpu_state
+                    .as_ref()
+                    .map_or(hipfire_arch_inkling2::Inkling2KvCodec::F16, |gs| {
+                        gs.kv_codec
+                    }),
+            )
         } else {
-            match crate::spec_build::build_inkling2_speculator(
-                ctx.gpu,
-                sidecar_weights,
-                &mut bundle,
-                ctx.max_seq,
-                copy,
-            ) {
-                Ok(speculator) => {
-                    let window_bytes = bundle
-                        .gpu_state
-                        .as_ref()
-                        .and_then(|gs| gs.spec_window.as_ref())
-                        .map_or(
-                            0,
-                            hipfire_arch_inkling2::spec_target::verify_window::VerifyWindow::bytes,
-                        );
-                    inkling2_note_spec_attached(&bundle, ctx.gpu, sidecar_path, copy, window_bytes);
-                    Some(speculator)
-                }
-                Err(error) => {
-                    hipfire_runtime::arch_model::ArchModel::free_gpu(Box::new(bundle), ctx.gpu);
-                    return Err(error);
+            None
+        };
+        let speculator = match draft {
+            None => None,
+            Some(draft) => {
+                match crate::spec_build::build_inkling2_speculator(
+                    ctx.gpu,
+                    draft,
+                    &mut bundle,
+                    ctx.max_seq,
+                    copy,
+                    window_tape,
+                    retire,
+                ) {
+                    Ok(speculator) => {
+                        let window_bytes = bundle
+                            .gpu_state
+                            .as_ref()
+                            .and_then(|gs| gs.spec_window.as_ref())
+                            .map_or(
+                                0,
+                                hipfire_arch_inkling2::spec_target::verify_window::VerifyWindow::bytes,
+                            );
+                        match &plan {
+                            Inkling2SpecPlan::Dflash2 { dflash, .. } => {
+                                inkling2_note_dflash2_attached(
+                                    &bundle,
+                                    ctx.gpu,
+                                    &dflash.draft_path,
+                                    copy,
+                                    window_bytes,
+                                    auto_armed,
+                                    retire,
+                                    window_tape,
+                                );
+                            }
+                            Inkling2SpecPlan::Dspark { path, .. } => inkling2_note_spec_attached(
+                                &bundle,
+                                ctx.gpu,
+                                Some(path.as_path()),
+                                copy,
+                                window_bytes,
+                            ),
+                            _ => inkling2_note_spec_attached(
+                                &bundle,
+                                ctx.gpu,
+                                None,
+                                copy,
+                                window_bytes,
+                            ),
+                        }
+                        Some(speculator)
+                    }
+                    Err(error) => {
+                        hipfire_runtime::arch_model::ArchModel::free_gpu(Box::new(bundle), ctx.gpu);
+                        return Err(error);
+                    }
                 }
             }
         };
+        // The draft's tensors are on the device: drop its file mapping.
+        if let Inkling2SpecPlan::Dflash2 { dflash, .. } = &mut plan {
+            dflash.draft.drop_mmap();
+        }
         Ok(LoadedModel {
             state: Some(Box::new(bundle)),
             speculator,
@@ -16868,6 +17617,7 @@ mod qwen4_slowlink_tests {
             expert_parallel: false,
             pipeline_band: false,
             routed_experts: true,
+            sealed_route: true,
             expert_keep: false,
             explicit_vram_layers: false,
             hotset_sidecar: false,
@@ -17917,6 +18667,7 @@ mod qwen4_preload_plan_tests {
                 forward: 0,
                 f16_shadows: 0,
                 shared_i8_shadows: 0,
+                decode_q8_copies: 0,
                 workspace: std::array::from_fn(|_| ("fixture", 0)),
                 qsa_selector: 0,
                 mtp: 0,
@@ -19735,33 +20486,39 @@ mod inkling2_spec_tests {
         let auto = cfg(None, None);
         let off = cfg(Some(false), Some(false));
         for copy in [false, true] {
-            // `auto` / `off` open nothing and arm nothing, whatever is on disk.
+            // Unarmed `auto` and `off` open nothing and arm nothing, whatever is on disk.
             for sidecar in [false, true] {
                 assert_eq!(
-                    inkling2_spec_ask(&auto, sidecar, copy),
+                    inkling2_spec_ask(&auto, sidecar, copy, false),
                     Inkling2SpecAsk::Off
                 );
-                assert_eq!(inkling2_spec_ask(&off, sidecar, copy), Inkling2SpecAsk::Off);
+                assert_eq!(
+                    inkling2_spec_ask(&off, sidecar, copy, false),
+                    Inkling2SpecAsk::Off
+                );
             }
             // A sidecar beside the trunk is always the DSpark mechanism.
-            assert_eq!(inkling2_spec_ask(&mtp, true, copy), Inkling2SpecAsk::Dspark);
             assert_eq!(
-                inkling2_spec_ask(&dspark, true, copy),
+                inkling2_spec_ask(&mtp, true, copy, false),
+                Inkling2SpecAsk::Dspark
+            );
+            assert_eq!(
+                inkling2_spec_ask(&dspark, true, copy, false),
                 Inkling2SpecAsk::Dspark
             );
             // `--spec dspark` never runs without its sidecar.
             assert_eq!(
-                inkling2_spec_ask(&dspark, false, copy),
+                inkling2_spec_ask(&dspark, false, copy, false),
                 Inkling2SpecAsk::Missing
             );
         }
         // `--spec mtp` without a sidecar: the copy-only route iff the lane is armed.
         assert_eq!(
-            inkling2_spec_ask(&mtp, false, true),
+            inkling2_spec_ask(&mtp, false, true, false),
             Inkling2SpecAsk::CopyOnly
         );
         assert_eq!(
-            inkling2_spec_ask(&mtp, false, false),
+            inkling2_spec_ask(&mtp, false, false, false),
             Inkling2SpecAsk::Missing
         );
     }
@@ -19814,10 +20571,237 @@ mod inkling2_spec_tests {
             let error = c.admit_options(None, opts).expect_err(name);
             assert!(error.contains(name), "{name}: {error}");
         }
+        // A draft path beside `dflash = off`, or beside a DSpark ask, is refused.
+        for opts in [
+            options(|s| s.dflash = Some(false)),
+            options(|s| s.mtp = Some(true)),
+            options(|s| s.dspark = Some(true)),
+        ] {
+            let error = c
+                .admit_options(Some("draft.hfq"), opts)
+                .expect_err("a draft beside off or the DSpark head");
+            assert!(error.contains("draft model"), "{error}");
+        }
+        // Under `auto` the wired DFlash 2 draft is admitted: the load decides per GPU.
+        assert!(c.admit_options(Some("draft.hfq"), options(|_| {})).is_ok());
+    }
+
+    #[test]
+    fn dflash_on_needs_its_draft_and_off_never_takes_one() {
+        let c = Inkling2Carrier;
+        // `speculation.dflash = on` with the draft path is admitted.
+        assert!(c
+            .admit_options(Some("draft.hfq"), options(|s| s.dflash = Some(true)))
+            .is_ok());
+        // `on` without the draft is refused, naming the setting and the draft.
         let error = c
-            .admit_options(Some("draft.hfq"), options(|_| {}))
-            .expect_err("a foreign draft model");
+            .admit_options(None, options(|s| s.dflash = Some(true)))
+            .expect_err("dflash on without a draft");
+        assert!(
+            error.contains("DFlash") && error.contains("DFlash 2 draft"),
+            "{error}"
+        );
+        // A draft path under `off` never arms the route.
+        let error = c
+            .admit_options(Some("draft.hfq"), options(|s| s.dflash = Some(false)))
+            .expect_err("a draft with dflash = off");
         assert!(error.contains("draft model"), "{error}");
+        // The DSpark head and the DFlash 2 draft are different mechanisms.
+        for (mtp, dspark) in [(Some(true), None), (None, Some(true))] {
+            let error = c
+                .admit_options(
+                    Some("draft.hfq"),
+                    options(|s| {
+                        s.dflash = Some(true);
+                        s.mtp = mtp;
+                        s.dspark = dspark;
+                    }),
+                )
+                .expect_err("two mechanisms");
+            assert!(error.contains("different mechanisms"), "{error}");
+        }
+        // Every other ask stays refused with the draft route on.
+        let error = c
+            .admit_options(
+                Some("draft.hfq"),
+                options(|s| {
+                    s.dflash = Some(true);
+                    s.ngram_draft = Some(true);
+                }),
+            )
+            .expect_err("n-gram beside dflash");
+        assert!(error.contains("n-gram"), "{error}");
+    }
+
+    #[test]
+    fn the_dflash_ask_is_its_own_route_and_unarmed_auto_opens_nothing() {
+        let on = SpecLoadCfg {
+            dflash: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        assert!(inkling2_spec_requested(&on));
+        // A paired sidecar beside the trunk does not turn it into the DSpark route.
+        for sidecar in [false, true] {
+            for copy in [false, true] {
+                for auto_armed in [false, true] {
+                    assert_eq!(
+                        inkling2_spec_ask(&on, sidecar, copy, auto_armed),
+                        Inkling2SpecAsk::Dflash2
+                    );
+                }
+            }
+        }
+        for dflash in [None, Some(false)] {
+            let cfg = SpecLoadCfg {
+                dflash,
+                ..SpecLoadCfg::default()
+            };
+            assert!(!inkling2_spec_requested(&cfg));
+            assert_eq!(
+                inkling2_spec_ask(&cfg, true, true, false),
+                Inkling2SpecAsk::Off
+            );
+        }
+    }
+
+    #[test]
+    fn dflash_auto_arms_on_the_measured_gpus_with_a_wired_draft_only() {
+        let auto = SpecLoadCfg::default();
+        for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+            assert_eq!(
+                inkling2_dflash_auto(&auto, true, arch),
+                Inkling2DflashAuto::Arm,
+                "{arch}"
+            );
+            // A missing draft keeps AR.
+            assert_eq!(
+                inkling2_dflash_auto(&auto, false, arch),
+                Inkling2DflashAuto::NoDraft,
+                "{arch}"
+            );
+        }
+        for arch in ["gfx1200", "gfx1101", "gfx1150", "gfx1030", "gfx942"] {
+            assert_eq!(
+                inkling2_dflash_auto(&auto, true, arch),
+                Inkling2DflashAuto::Unmeasured,
+                "{arch}"
+            );
+        }
+        // Explicit asks override auto: `off` (`--spec off` lowers every mode
+        // off), `on`, and the DSpark head (`--spec mtp` / `--spec dspark`).
+        let spec_off = SpecLoadCfg {
+            dflash: Some(false),
+            mtp: Some(false),
+            dspark: Some(false),
+            ..SpecLoadCfg::default()
+        };
+        let dflash_off = SpecLoadCfg {
+            dflash: Some(false),
+            ..SpecLoadCfg::default()
+        };
+        let dflash_on = SpecLoadCfg {
+            dflash: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        let spec_mtp = SpecLoadCfg {
+            dflash: None,
+            mtp: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        let spec_dspark = SpecLoadCfg {
+            dspark: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        for (i, cfg) in [&spec_off, &dflash_off, &dflash_on, &spec_mtp, &spec_dspark]
+            .into_iter()
+            .enumerate()
+        {
+            for arch in ["gfx1201", "gfx1100", "gfx1151", "gfx1030"] {
+                assert_eq!(
+                    inkling2_dflash_auto(cfg, true, arch),
+                    Inkling2DflashAuto::NotAuto,
+                    "case {i} {arch}"
+                );
+            }
+        }
+        // Armed auto is the DFlash 2 route whatever sidecar or copy lane is
+        // present; explicit `off` and the DSpark asks never take it.
+        for sidecar in [false, true] {
+            for copy in [false, true] {
+                assert_eq!(
+                    inkling2_spec_ask(&auto, sidecar, copy, true),
+                    Inkling2SpecAsk::Dflash2
+                );
+                assert_eq!(
+                    inkling2_spec_ask(&spec_off, sidecar, copy, true),
+                    Inkling2SpecAsk::Off
+                );
+                assert_eq!(
+                    inkling2_spec_ask(&dflash_off, sidecar, copy, true),
+                    Inkling2SpecAsk::Off
+                );
+            }
+        }
+        assert_eq!(
+            inkling2_spec_ask(&spec_mtp, true, false, true),
+            Inkling2SpecAsk::Dspark
+        );
+        assert_eq!(
+            inkling2_spec_ask(&spec_dspark, true, false, true),
+            Inkling2SpecAsk::Dspark
+        );
+    }
+
+    #[test]
+    fn dflash_auto_declines_to_ar_where_explicit_on_fails() {
+        // No manifest beside the draft (and no override): the inputs refusal
+        // names the expected file; `on` fails the load with it, armed `auto`
+        // declines to plain AR with the same reason.
+        let dir = scratch_dir("auto-decline");
+        let draft = dir.join("inkling2-mini-dflash2.hfq");
+        touch(&draft);
+        let draft_str = draft.to_str().unwrap();
+        assert_eq!(inkling2_dflash2_manifest_path(Some(draft_str)), None);
+        let refusal = || inkling2_dflash2_inputs(Some(draft_str), None).unwrap_err();
+        let error = refusal();
+        assert!(
+            error.contains("inkling2-mini-dflash2.manifest.json"),
+            "{error}"
+        );
+        match inkling2_dflash2_plan(Err(refusal()), true, false) {
+            Err(failed) => assert_eq!(failed, error),
+            Ok(_) => panic!("dflash on without a manifest must fail the load"),
+        }
+        for copy in [false, true] {
+            match inkling2_dflash2_plan(Err(refusal()), false, copy) {
+                Ok(Inkling2SpecPlan::Off {
+                    declined: Some(reason),
+                }) => assert_eq!(reason, error),
+                Ok(_) => panic!("armed auto must decline, not attach"),
+                Err(failed) => panic!("armed auto must not fail the load: {failed}"),
+            }
+        }
+        // With the manifest beside the draft the inputs resolve to it.
+        let manifest = dir.join("inkling2-mini-dflash2.manifest.json");
+        touch(&manifest);
+        assert_eq!(
+            inkling2_dflash2_manifest_path(Some(draft_str)).as_deref(),
+            manifest.to_str()
+        );
+        assert_eq!(inkling2_dflash2_manifest_path(None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_dflash2_route_names_the_missing_draft_or_manifest() {
+        let error = inkling2_dflash2_inputs(None, Some("manifest.json")).unwrap_err();
+        assert!(error.contains("DFlash 2 draft"), "{error}");
+        let error = inkling2_dflash2_inputs(Some("draft.hfq"), None).unwrap_err();
+        assert!(error.contains(INKLING2_DFLASH2_MANIFEST_VAR), "{error}");
+        assert_eq!(
+            inkling2_dflash2_inputs(Some("draft.hfq"), Some("manifest.json")),
+            Ok(("draft.hfq", "manifest.json"))
+        );
     }
 
     #[test]
@@ -19897,13 +20881,428 @@ mod inkling2_spec_tests {
 
     #[test]
     fn off_and_auto_summaries_say_why_no_file_was_opened() {
-        let off = inkling2_spec_off_note(&SpecLoadCfg {
-            mtp: Some(false),
-            dspark: Some(false),
-            ..SpecLoadCfg::default()
-        });
-        assert!(off.contains("off"), "{off}");
-        let auto = inkling2_spec_off_note(&SpecLoadCfg::default());
-        assert!(auto.contains("mtp_measured_ar_floor=false"), "{auto}");
+        let off = inkling2_spec_off_note(
+            &SpecLoadCfg {
+                mtp: Some(false),
+                dspark: Some(false),
+                dflash: Some(false),
+                ..SpecLoadCfg::default()
+            },
+            Inkling2DflashAuto::NotAuto,
+            "gfx1201",
+            None,
+        );
+        assert!(off.contains("speculation=off"), "{off}");
+        let no_draft = inkling2_spec_off_note(
+            &SpecLoadCfg::default(),
+            Inkling2DflashAuto::NoDraft,
+            "gfx1201",
+            None,
+        );
+        assert!(
+            no_draft.contains("hipfire pull inkling2:mini"),
+            "{no_draft}"
+        );
+        let unmeasured = inkling2_spec_off_note(
+            &SpecLoadCfg::default(),
+            Inkling2DflashAuto::Unmeasured,
+            "gfx1030",
+            None,
+        );
+        assert!(unmeasured.contains("gfx1030"), "{unmeasured}");
+        let declined = inkling2_spec_off_note(
+            &SpecLoadCfg::default(),
+            Inkling2DflashAuto::Arm,
+            "gfx1100",
+            Some("identity mismatch"),
+        );
+        assert!(declined.contains("identity mismatch"), "{declined}");
+        let mtp_auto = inkling2_spec_off_note(
+            &SpecLoadCfg {
+                dflash: Some(false),
+                mtp: None,
+                ..SpecLoadCfg::default()
+            },
+            Inkling2DflashAuto::NotAuto,
+            "gfx1201",
+            None,
+        );
+        assert!(mtp_auto.contains("off"), "{mtp_auto}");
+    }
+}
+
+/// The residency-first chunk choice on the 35B-A3B model's own census: a 24 GiB card (24,560 MiB
+/// total, 24,376 MiB free after the HIP context) at the default 32K context on a narrow host
+/// link, where the 8192-row request charges a 6195 MiB forward.
+#[cfg(test)]
+mod qwen4_residency_first_tests {
+    use super::*;
+    use hipfire_arch_qwen4::expert_residency as residency;
+    use hipfire_arch_qwen4::gpu_forward::{qwen4_forward_device_bytes, Qwen4ForwardScratchMode};
+
+    const MIB: u64 = 1 << 20;
+    const FREE: u64 = 24_376 * MIB;
+    const NON_EXPERT: u64 = 3_260 * MIB;
+    const LAYER_EXPERTS: u64 = 408 * MIB;
+    const TRUNK_LAYERS: usize = 40;
+    /// The 40 trunk layers plus the MTP head's: 16,728 MiB of routed experts.
+    const ROUTED: u64 = 41 * LAYER_EXPERTS;
+    const REQUESTED: usize = 8192;
+    const SEALED: residency::ResidencyFirstPolicy = residency::ResidencyFirstPolicy::ALL_OR_NOTHING;
+    const A3B: residency::ResidencyFirstPolicy = residency::ResidencyFirstPolicy::LAYERS_FIRST;
+
+    fn config() -> hipfire_arch_qwen4::Qwen4Config {
+        hipfire_arch_qwen4::Qwen4Config::from_nested_json(include_str!(
+            "../../hipfire-arch-qwen4/tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .expect("35B fixture admits")
+    }
+
+    /// The chunk-independent census terms of the load (QSA context 460, request state 173,
+    /// F16 weight shadows 644, QSA selector 80, HIP runtime 704 MiB) with the forward scratch
+    /// and kernel workspace of `rows` from their owning queries; native MTP off.
+    fn census_at(rows: usize) -> Result<Qwen4PlacementCensus, String> {
+        let config = config();
+        let dims = rdna_compute::scratch::Qwen4PrefillWorkspaceDims {
+            hidden_size: config.hidden_size,
+            moe_intermediate_size: config.moe_intermediate_size,
+            num_experts: config.num_experts,
+            top_k: config.num_experts_per_tok,
+            hc_count: config.hc_count,
+            hc_lowrank: config.hc_lowrank,
+            gdn_format: None,
+            routed_i4: true,
+            include_short_tails: true,
+        };
+        let census = residency::ReserveCensus {
+            qsa_context: 460 * MIB,
+            state: 173 * MIB,
+            forward: qwen4_forward_device_bytes(&config, rows, Qwen4ForwardScratchMode::Full)
+                .ok_or("forward bytes overflow")?,
+            f16_shadows: 644 * MIB,
+            shared_i8_shadows: 0,
+            decode_q8_copies: 0,
+            workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(rows, &dims)
+                .ok_or("workspace bytes overflow")?,
+            qsa_selector: 80 * MIB,
+            mtp: 0,
+            gather: 0,
+            runtime: 704 * MIB,
+        };
+        Ok((
+            NON_EXPERT,
+            LAYER_EXPERTS,
+            residency::AutoReserve::new(None, census)?,
+            None,
+            None,
+        ))
+    }
+
+    fn inputs(free: u64) -> Qwen4SharedPlacementInputs {
+        Qwen4SharedPlacementInputs {
+            stage_enabled: true,
+            num_hidden_layers: TRUNK_LAYERS,
+            num_experts: 256,
+            moe_layers: TRUNK_LAYERS + 1,
+            recipe_is_slab: false,
+            use_ranges: false,
+            slab_stage: false,
+            borrowed_donors: true,
+            whole_first: hipfire_arch_qwen4::expert_hotset::WholeFirstDecision::Inactive,
+            explicit: None,
+            expert_keep: false,
+            non_expert: 0,
+            layer_experts: 0,
+            reserve_base: 0,
+            free_bytes: free,
+        }
+    }
+
+    /// Layers the incumbent `auto` placement keeps at `rows` (the request's own census).
+    fn auto_layers(free: u64, rows: usize) -> usize {
+        let (non_expert, layer_experts, reserve, ..) = census_at(rows).unwrap();
+        let base = Qwen4SharedPlacementInputs {
+            non_expert,
+            layer_experts,
+            reserve_base: reserve.placement_bytes(false),
+            ..inputs(free)
+        };
+        let charges = qwen4_shared_charges(layer_experts, true, false, 0).unwrap();
+        qwen4_shared_auto_whole_layers(&base, &charges).unwrap().0
+    }
+
+    #[test]
+    fn the_census_reproduces_the_logged_forward_reserve_and_the_incumbent_placement() {
+        let (.., reserve, _, _) = census_at(REQUESTED).unwrap();
+        assert_eq!(reserve.census.forward / MIB, 6195);
+        // 2061 MiB of fixed terms + 6195.7 MiB forward + 188 MiB kernel workspace.
+        assert_eq!(reserve.bytes() / MIB, 8444);
+        // The request keeps only 29 layers (the 512 MiB margin on top of that reserve): the
+        // placement the residency-first rung must not make worse.
+        assert_eq!(auto_layers(FREE, REQUESTED), 29);
+        assert!(
+            !qwen4_places_every_layer(&inputs(FREE), ROUTED, &census_at(REQUESTED).unwrap())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_24_gib_card_at_32k_takes_the_2048_rung_and_places_every_layer() {
+        let mut asked = Vec::new();
+        let (rows, census, _) =
+            qwen4_residency_first(REQUESTED, &inputs(FREE), ROUTED, SEALED, |rows| {
+                asked.push(rows);
+                census_at(rows)
+            })
+            .unwrap()
+            .expect("a smaller rung places every layer");
+        // The request, then 4096 (does not fit), then 2048.
+        assert_eq!(asked, [8192, 4096, 2048]);
+        assert_eq!(rows, 2048);
+        // 2061 MiB fixed + 1628 MiB forward + 47 MiB workspace + 512 MiB margin = 4249 MiB; the
+        // 40 trunk layers (16,320 MiB) and the 3260 MiB trunk leave 4796 MiB.
+        let (non_expert, layer_experts, reserve, ..) = census;
+        assert_eq!(reserve.census.forward / MIB, 1628);
+        assert_eq!(reserve.bytes() / MIB, 3737);
+        let charged = (reserve.bytes() + 512 * MIB) / MIB;
+        assert_eq!(charged, 4249);
+        let left = FREE / MIB - non_expert / MIB - TRUNK_LAYERS as u64 * (layer_experts / MIB);
+        assert_eq!(left, 4796);
+        assert!(charged <= left);
+        // The census the load then places from keeps every layer, whichever way the
+        // placement reads it: fully resident (the MTP head's 408 MiB too) ...
+        let fit = residency::resident_fit(
+            FREE - qwen4_expert_table_bytes(false, (TRUNK_LAYERS, 256, false)).unwrap(),
+            non_expert,
+            ROUTED,
+            layer_experts,
+            reserve.bytes(),
+        )
+        .unwrap();
+        assert!(fit.fits);
+        // ... and the whole-layer count covers all 40 trunk layers.
+        assert_eq!(auto_layers(FREE, rows), TRUNK_LAYERS);
+    }
+
+    #[test]
+    fn a_card_with_room_for_the_4096_rung_keeps_the_largest_rung_that_fits() {
+        // 40 trunk layers + trunk + the 4096 census (5307 MiB) + margin (5819 MiB), 1 MiB over.
+        let free = (NON_EXPERT + 40 * LAYER_EXPERTS) / MIB * MIB + 5_819 * MIB + MIB;
+        let (rows, ..) = qwen4_residency_first(REQUESTED, &inputs(free), ROUTED, SEALED, census_at)
+            .unwrap()
+            .expect("4096 places every layer");
+        assert_eq!(rows, 4096);
+    }
+
+    #[test]
+    fn when_no_rung_places_every_layer_the_request_and_its_placement_stay() {
+        // 20,000 MiB: the 2048 rung needs 3260 + 16,320 + 4249 = 23,829 MiB.
+        let free = 20_000 * MIB;
+        let mut asked = Vec::new();
+        let picked = qwen4_residency_first(REQUESTED, &inputs(free), ROUTED, SEALED, |rows| {
+            asked.push(rows);
+            census_at(rows)
+        })
+        .unwrap();
+        assert!(picked.is_none());
+        assert_eq!(asked, [8192, 4096, 2048]);
+        // The incumbent placement is whatever it was at the request.
+        assert_eq!(auto_layers(free, REQUESTED), 19);
+    }
+
+    #[test]
+    fn a_request_that_already_places_every_layer_is_unchanged() {
+        // A 48 GiB card holds the request's own census.
+        let free = 49_152 * MIB;
+        let mut asked = Vec::new();
+        let picked = qwen4_residency_first(REQUESTED, &inputs(free), ROUTED, SEALED, |rows| {
+            asked.push(rows);
+            census_at(rows)
+        })
+        .unwrap();
+        assert!(picked.is_none());
+        assert_eq!(asked, [8192]);
+    }
+
+    #[test]
+    fn a_default_chunk_at_the_floor_never_reads_a_census() {
+        for requested in [2048, 1536] {
+            let picked = qwen4_residency_first(requested, &inputs(FREE), ROUTED, SEALED, |_| {
+                panic!("no rung below the floor")
+            })
+            .unwrap();
+            assert!(picked.is_none());
+        }
+        for requested in [1024, 768] {
+            let picked = qwen4_residency_first(requested, &inputs(FREE), ROUTED, A3B, |_| {
+                panic!("no rung below the layers-first floor")
+            })
+            .unwrap();
+            assert!(picked.is_none());
+        }
+    }
+
+    /// The 35B-A3B at a 131,104-token context on the same 24 GiB card, with the terms of the
+    /// typed-chunk loads that logged their placement (24,522 MiB free, 2,912 MiB of trunk
+    /// weights, QSA context 1,840 MiB; the other census terms are `census_at`'s). `census_at`
+    /// approximates the loads' own census to a few MiB, so the free memory here is the value (62
+    /// MiB under the logged one) at which every rung keeps the logged layer count: the logged
+    /// 24,522 MiB keeps 40 layers at 1536 rows in this fixture, the loads kept 39.
+    const FREE_LONG: u64 = 24_460 * MIB;
+    const NON_EXPERT_LONG: u64 = 2_912 * MIB;
+
+    fn census_long(rows: usize, qsa_context: u64) -> Result<Qwen4PlacementCensus, String> {
+        let (_, layer_experts, reserve, mtp, gather) = census_at(rows)?;
+        let mut census = reserve.census;
+        census.qsa_context = qsa_context;
+        Ok((
+            NON_EXPERT_LONG,
+            layer_experts,
+            residency::AutoReserve::new(None, census)?,
+            mtp,
+            gather,
+        ))
+    }
+
+    fn layers_long(rows: usize, qsa_context: u64) -> usize {
+        qwen4_resident_trunk_layers(
+            &inputs(FREE_LONG),
+            ROUTED,
+            &census_long(rows, qsa_context).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// The trunk layers each chunk rung keeps at the 131K context are the ones the loads logged
+    /// (`layers 0..N in VRAM`): 27 at the 8192-row request, 35 at 4096, 39 at 2048 and 1536,
+    /// every layer at 1024.
+    #[test]
+    fn the_131k_context_census_keeps_the_logged_layers_and_all_of_them_only_at_1024_rows() {
+        let layers = |rows| layers_long(rows, 1_840 * MIB);
+        assert_eq!(
+            [8192, 4096, 2048, 1536, 1024].map(layers),
+            [27, 35, 39, 39, 40]
+        );
+    }
+
+    #[test]
+    fn layers_first_takes_the_1024_rung_at_131k_where_the_sealed_policy_keeps_the_request() {
+        let census = |rows| census_long(rows, 1_840 * MIB);
+        let mut asked = Vec::new();
+        let (rows, picked, layers) =
+            qwen4_residency_first(REQUESTED, &inputs(FREE_LONG), ROUTED, A3B, |rows| {
+                asked.push(rows);
+                census(rows)
+            })
+            .unwrap()
+            .expect("1024 rows places every layer");
+        assert_eq!((rows, layers), (1024, TRUNK_LAYERS));
+        assert_eq!(asked, [8192, 4096, 2048, 1536, 1024]);
+        // The census handed back is the rung's own.
+        let (.., reserve, _, _) = picked;
+        assert_eq!(
+            reserve.census.forward,
+            census(1024).unwrap().2.census.forward
+        );
+        assert_eq!(reserve.census.qsa_context, 1_840 * MIB);
+        assert!(
+            qwen4_residency_first(REQUESTED, &inputs(FREE_LONG), ROUTED, SEALED, census)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A context no rung holds every layer for (QSA context 3,680 MiB, a 262K-token load): the
+    /// layers-first policy still takes the rung that keeps the most layers, the sealed policy
+    /// keeps the request and its placement.
+    #[test]
+    fn layers_first_takes_the_rung_keeping_the_most_layers_when_none_keeps_them_all() {
+        let long = 3_680 * MIB;
+        let layers = |rows| layers_long(rows, long);
+        let request = layers(REQUESTED);
+        let rungs = [4096, 2048, 1536, 1024];
+        assert!(
+            rungs.iter().all(|&rows| layers(rows) < TRUNK_LAYERS),
+            "no rung may hold every layer"
+        );
+        let most = rungs.iter().map(|&rows| layers(rows)).max().unwrap();
+        assert!(most > request, "{most} vs {request}");
+        let (rows, _, kept) =
+            qwen4_residency_first(REQUESTED, &inputs(FREE_LONG), ROUTED, A3B, |rows| {
+                census_long(rows, long)
+            })
+            .unwrap()
+            .expect("a smaller rung keeps more layers");
+        assert_eq!(kept, most);
+        assert_eq!(layers(rows), most);
+        // The larger rung wins a tie.
+        assert!(rungs
+            .iter()
+            .filter(|&&other| layers(other) == most)
+            .all(|&other| other <= rows));
+        assert!(
+            qwen4_residency_first(REQUESTED, &inputs(FREE_LONG), ROUTED, SEALED, |rows| {
+                census_long(rows, long)
+            })
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    /// The placement decision of the load for `census` on the 24 GiB card: the same
+    /// `qwen4_decide_placement` call the loader makes, its auto inputs from
+    /// `qwen4_auto_inputs` over the census the load settled on.
+    fn decide(census: Qwen4PlacementCensus) -> Qwen4DecidedPlacement {
+        qwen4_decide_placement(
+            Qwen4PlacementPolicy {
+                band: false,
+                hotset: false,
+                admitted_s1: None,
+                ep_agreed: None,
+                use_ranges: false,
+                explicit: None,
+                slowlink_bytes: 0,
+                table_geometry: (TRUNK_LAYERS, 256, false),
+            },
+            || Ok(ROUTED),
+            || qwen4_auto_inputs(FREE, Some(census)),
+            || false,
+        )
+        .unwrap()
+    }
+
+    /// The placement that decides `layers 0..N in VRAM` reads the rung's census, not the
+    /// request's: its forward term is the rung's 1628 MiB and it keeps every expert resident,
+    /// where the request's census (6195 MiB forward) leaves the 29-layer placement.
+    #[test]
+    fn the_placement_decision_reads_the_census_of_the_chosen_rung() {
+        let (rows, rung_census, _) =
+            qwen4_residency_first(REQUESTED, &inputs(FREE), ROUTED, SEALED, census_at)
+                .unwrap()
+                .expect("a smaller rung places every layer");
+        assert_eq!(rows, 2048);
+
+        let chosen = decide(rung_census);
+        let (.., reserve, _, _) = chosen.measured.expect("the auto inputs were read");
+        assert_eq!(reserve.census.forward / MIB, 1628);
+        assert_eq!(chosen.reserve.unwrap() / MIB, 3737 + 512);
+        // Fully resident: no whole-layer placement is applied at all.
+        assert_eq!(chosen.policy, None);
+
+        let requested = decide(census_at(REQUESTED).unwrap());
+        let (.., reserve, _, _) = requested.measured.expect("the auto inputs were read");
+        assert_eq!(reserve.census.forward / MIB, 6195);
+        assert_eq!(requested.policy, Some(residency::ExpertVramLayers::Auto));
+        assert_eq!(auto_layers(FREE, REQUESTED), 29);
+    }
+
+    #[test]
+    fn the_auto_inputs_are_the_census_they_are_given() {
+        let census = census_at(2048).unwrap();
+        let observed = qwen4_auto_inputs(FREE, Some(census)).unwrap();
+        assert_eq!(observed.0, FREE);
+        assert_eq!(observed.2, LAYER_EXPERTS);
+        assert_eq!(observed.3.census.forward, census.2.census.forward);
+        assert!(qwen4_auto_inputs(FREE, None).is_err());
     }
 }

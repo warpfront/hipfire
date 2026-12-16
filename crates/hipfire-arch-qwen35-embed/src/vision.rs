@@ -26,7 +26,7 @@ use hipfire_arch_qwen35_vl::qwen35_vl::{
     VisionLayerWeights, VisionWeights,
 };
 use hipfire_runtime::loader_api::ModelSource;
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 
 /// Vision tensors are kept raw by the quantizer (F16 under
 /// `--include-vision`), but a compressed tower is decoded the same way the
@@ -210,6 +210,39 @@ fn host_vec(src: &ModelSource, name: &str, n: usize) -> Result<Vec<f32>, String>
     Ok(v)
 }
 
+/// Own uploads until the whole tower can be returned. Uploads complete
+/// synchronously, so an unpublished tensor can be released on any load error.
+struct VisionUploads<'a> {
+    gpu: &'a mut Gpu,
+    tensors: Vec<Option<GpuTensor>>,
+}
+
+impl VisionUploads<'_> {
+    fn load(
+        &mut self,
+        upload: impl FnOnce(&mut Gpu) -> Result<GpuTensor, String>,
+    ) -> Result<usize, String> {
+        let tensor = upload(self.gpu)?;
+        let slot = self.tensors.len();
+        self.tensors.push(Some(tensor));
+        Ok(slot)
+    }
+
+    fn take<const N: usize>(&mut self, group: [usize; N]) -> [GpuTensor; N] {
+        group.map(|slot| self.tensors[slot].take().expect("vision tensor taken once"))
+    }
+}
+
+impl Drop for VisionUploads<'_> {
+    fn drop(&mut self) {
+        for tensor in self.tensors.drain(..).rev().flatten() {
+            if let Err(error) = self.gpu.free_tensor(tensor) {
+                eprintln!("qwen35-embed: release unpublished vision tensor: {error}");
+            }
+        }
+    }
+}
+
 /// Load the tower into the qwen35-vl weight set (see module docs for why
 /// this isn't `qwen35_vl::load_vision_weights`).
 pub fn load_vision_weights(
@@ -237,108 +270,112 @@ pub fn load_vision_weights(
         ));
     }
     let h = vis.hidden_size;
+    let pos_embed = host_vec(src, "pos_embed.weight", vis.num_position_embeddings * h)?;
+    let mut uploads = VisionUploads {
+        gpu,
+        tensors: Vec::new(),
+    };
+    let load_vec = |uploads: &mut VisionUploads<'_>, name: &str, n| {
+        uploads.load(|gpu| up_vec(gpu, src, offload, name, n))
+    };
+    let load_lin = |uploads: &mut VisionUploads<'_>, name: &str| {
+        uploads.load(|gpu| up_lin(gpu, src, offload, name))
+    };
     let mut layers = Vec::with_capacity(vis.num_layers);
     let mut layer_mats = Vec::with_capacity(vis.num_layers);
     for i in 0..vis.num_layers {
         let p = format!("blocks.{i}");
-        let norm1_w = up_vec(gpu, src, offload, &format!("{p}.norm1.weight"), h)?;
-        let norm1_b = up_vec(gpu, src, offload, &format!("{p}.norm1.bias"), h)?;
-        let qkv_b = up_vec(gpu, src, offload, &format!("{p}.attn.qkv.bias"), 3 * h)?;
-        let proj_b = up_vec(gpu, src, offload, &format!("{p}.attn.proj.bias"), h)?;
-        let norm2_w = up_vec(gpu, src, offload, &format!("{p}.norm2.weight"), h)?;
-        let norm2_b = up_vec(gpu, src, offload, &format!("{p}.norm2.bias"), h)?;
-        let fc1_b = up_vec(
-            gpu,
-            src,
-            offload,
-            &format!("{p}.mlp.linear_fc1.bias"),
-            vis.mlp_dim,
-        )?;
-        let fc2_b = up_vec(gpu, src, offload, &format!("{p}.mlp.linear_fc2.bias"), h)?;
-        layers.push(VisionLayerWeights {
-            norm1_w,
-            norm1_b,
-            qkv_b,
-            proj_b,
-            norm2_w,
-            norm2_b,
-            fc1_b,
-            fc2_b,
-            // Packed (not K-padded): the shared tower routes a packed fc2
-            // with `mlp_dim % 64 != 0` through `gemm_f16_wmma_mb8`.
-            fc2_ld: vis.mlp_dim,
-        });
+        layers.push([
+            load_vec(&mut uploads, &format!("{p}.norm1.weight"), h)?,
+            load_vec(&mut uploads, &format!("{p}.norm1.bias"), h)?,
+            load_vec(&mut uploads, &format!("{p}.attn.qkv.bias"), 3 * h)?,
+            load_vec(&mut uploads, &format!("{p}.attn.proj.bias"), h)?,
+            load_vec(&mut uploads, &format!("{p}.norm2.weight"), h)?,
+            load_vec(&mut uploads, &format!("{p}.norm2.bias"), h)?,
+            load_vec(
+                &mut uploads,
+                &format!("{p}.mlp.linear_fc1.bias"),
+                vis.mlp_dim,
+            )?,
+            load_vec(&mut uploads, &format!("{p}.mlp.linear_fc2.bias"), h)?,
+        ]);
         if !streamed {
-            layer_mats.push(VisionLayerMats {
-                qkv_w: up_lin(gpu, src, offload, &format!("{p}.attn.qkv.weight"))?,
-                proj_w: up_lin(gpu, src, offload, &format!("{p}.attn.proj.weight"))?,
-                fc1_w: up_lin(gpu, src, offload, &format!("{p}.mlp.linear_fc1.weight"))?,
-                fc2_w: up_lin(gpu, src, offload, &format!("{p}.mlp.linear_fc2.weight"))?,
-            });
+            layer_mats.push([
+                load_lin(&mut uploads, &format!("{p}.attn.qkv.weight"))?,
+                load_lin(&mut uploads, &format!("{p}.attn.proj.weight"))?,
+                load_lin(&mut uploads, &format!("{p}.mlp.linear_fc1.weight"))?,
+                load_lin(&mut uploads, &format!("{p}.mlp.linear_fc2.weight"))?,
+            ]);
         }
     }
     let merge_dim = h * vis.spatial_merge_size * vis.spatial_merge_size;
-    let patch_embed_w = up_lin(gpu, src, offload, "patch_embed.proj.weight")?;
-    let patch_embed_b = up_vec(gpu, src, offload, "patch_embed.proj.bias", h)?;
-    let pos_embed = host_vec(src, "pos_embed.weight", vis.num_position_embeddings * h)?;
-    let merger_norm_w = up_vec(gpu, src, offload, "merger.norm.weight", h)?;
-    let merger_norm_b = up_vec(gpu, src, offload, "merger.norm.bias", h)?;
-    let merger_fc1_b = up_vec(gpu, src, offload, "merger.linear_fc1.bias", merge_dim)?;
-    let merger_fc2_b = up_vec(
-        gpu,
-        src,
-        offload,
-        "merger.linear_fc2.bias",
-        vis.out_hidden_size,
-    )?;
+    let patch_embed_w = load_lin(&mut uploads, "patch_embed.proj.weight")?;
+    let patch_embed_b = load_vec(&mut uploads, "patch_embed.proj.bias", h)?;
+    let merger_norm_w = load_vec(&mut uploads, "merger.norm.weight", h)?;
+    let merger_norm_b = load_vec(&mut uploads, "merger.norm.bias", h)?;
+    let merger_fc1_b = load_vec(&mut uploads, "merger.linear_fc1.bias", merge_dim)?;
+    let merger_fc2_b = load_vec(&mut uploads, "merger.linear_fc2.bias", vis.out_hidden_size)?;
     let mats = if streamed {
-        let stream = TowerStream::from_f16_loader(vis, gpu, vis.mlp_dim, |name| {
+        let stream = TowerStream::from_f16_loader(vis, uploads.gpu, vis.mlp_dim, |name| {
             let bare = name.strip_prefix("model.visual.").ok_or_else(|| {
                 hip_bridge::HipError::new(1, "unexpected embedding tower matrix name")
             })?;
             let (words, _) = linear_f16(src, bare).map_err(|e| hip_bridge::HipError::new(1, &e))?;
             Ok(words.into_iter().flat_map(u16::to_le_bytes).collect())
-        });
-        match stream {
-            Ok(stream) => TowerMats::Streamed(stream),
-            Err(e) => {
-                // The streamer frees its partial staging allocations. Return
-                // our already-uploaded small tensors too if source conversion
-                // or staging allocation fails, just like the shared VL load.
-                for layer in layers {
-                    for tensor in [
-                        layer.norm1_w,
-                        layer.norm1_b,
-                        layer.qkv_b,
-                        layer.proj_b,
-                        layer.norm2_w,
-                        layer.norm2_b,
-                        layer.fc1_b,
-                        layer.fc2_b,
-                    ] {
-                        let _ = gpu.free_tensor(tensor);
-                    }
-                }
-                for tensor in [
-                    patch_embed_w,
-                    patch_embed_b,
-                    merger_norm_w,
-                    merger_norm_b,
-                    merger_fc1_b,
-                    merger_fc2_b,
-                ] {
-                    let _ = gpu.free_tensor(tensor);
-                }
-                return Err(format!("qwen35-embed: stream vision weights: {e}"));
-            }
-        }
+        })
+        .map_err(|e| format!("qwen35-embed: stream vision weights: {e}"))?;
+        TowerMats::Streamed(stream)
     } else {
+        let merger = [
+            load_lin(&mut uploads, "merger.linear_fc1.weight")?,
+            load_lin(&mut uploads, "merger.linear_fc2.weight")?,
+        ];
+        let [merger_fc1_w, merger_fc2_w] = uploads.take(merger);
         TowerMats::Resident {
-            layers: layer_mats,
-            merger_fc1_w: up_lin(gpu, src, offload, "merger.linear_fc1.weight")?,
-            merger_fc2_w: up_lin(gpu, src, offload, "merger.linear_fc2.weight")?,
+            layers: layer_mats
+                .into_iter()
+                .map(|group| {
+                    let [qkv_w, proj_w, fc1_w, fc2_w] = uploads.take(group);
+                    VisionLayerMats {
+                        qkv_w,
+                        proj_w,
+                        fc1_w,
+                        fc2_w,
+                    }
+                })
+                .collect(),
+            merger_fc1_w,
+            merger_fc2_w,
         }
     };
+    let [patch_embed_w, patch_embed_b, merger_norm_w, merger_norm_b, merger_fc1_b, merger_fc2_b] =
+        uploads.take([
+            patch_embed_w,
+            patch_embed_b,
+            merger_norm_w,
+            merger_norm_b,
+            merger_fc1_b,
+            merger_fc2_b,
+        ]);
+    let layers = layers
+        .into_iter()
+        .map(|group| {
+            let [norm1_w, norm1_b, qkv_b, proj_b, norm2_w, norm2_b, fc1_b, fc2_b] =
+                uploads.take(group);
+            VisionLayerWeights {
+                norm1_w,
+                norm1_b,
+                qkv_b,
+                proj_b,
+                norm2_w,
+                norm2_b,
+                fc1_b,
+                fc2_b,
+                // The shared tower's GEMM handles the original packed K pitch.
+                fc2_ld: vis.mlp_dim,
+            }
+        })
+        .collect();
     eprintln!("  qwen35-embed vision: {residency:?}");
     Ok(VisionWeights {
         patch_embed_w,
@@ -513,6 +550,91 @@ mod tests {
         )
         .unwrap();
         parse_config(config_from_metadata(&v)).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a HIP device"]
+    fn missing_merger_weight_releases_tower_uploads() {
+        let mut cfg = pplx_cfg();
+        let vision = cfg.vision.as_mut().unwrap();
+        vision.num_layers = 1;
+        vision.hidden_size = 64;
+        vision.mlp_dim = 64;
+        vision.out_hidden_size = 64;
+        vision.num_position_embeddings = 1;
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-embed-vision-rollback-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let tensors = [
+            ("pos_embed.weight", &[1, 64][..]),
+            ("blocks.0.norm1.weight", &[64][..]),
+            ("blocks.0.norm1.bias", &[64][..]),
+            ("blocks.0.attn.qkv.bias", &[192][..]),
+            ("blocks.0.attn.proj.bias", &[64][..]),
+            ("blocks.0.norm2.weight", &[64][..]),
+            ("blocks.0.norm2.bias", &[64][..]),
+            ("blocks.0.mlp.linear_fc1.bias", &[64][..]),
+            ("blocks.0.mlp.linear_fc2.bias", &[64][..]),
+            ("blocks.0.attn.qkv.weight", &[192, 64][..]),
+            ("blocks.0.attn.proj.weight", &[64, 64][..]),
+            ("blocks.0.mlp.linear_fc1.weight", &[64, 64][..]),
+            ("blocks.0.mlp.linear_fc2.weight", &[64, 64][..]),
+            ("patch_embed.proj.weight", &[64, 1536][..]),
+            ("patch_embed.proj.bias", &[64][..]),
+            ("merger.norm.weight", &[64][..]),
+            ("merger.norm.bias", &[64][..]),
+            ("merger.linear_fc1.bias", &[256][..]),
+            ("merger.linear_fc2.bias", &[64][..]),
+            ("merger.linear_fc1.weight", &[256, 256][..]),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut offset = 0;
+        for (name, shape) in tensors {
+            let end = offset + shape.iter().product::<usize>() * size_of::<f32>();
+            header.insert(
+                format!("visual.{name}"),
+                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [offset, end]}),
+            );
+            offset = end;
+        }
+        let mut header = serde_json::to_vec(&header).unwrap();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.resize(file.len() + offset, 0);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen3_5","architectures":["Qwen3_5Model"]}"#,
+        )
+        .unwrap();
+        let src = ModelSource::from_path(dir.to_str().unwrap()).unwrap();
+        hip_bridge::registry::enable_programmatic();
+        let mut gpu = Gpu::init().expect("HIP device");
+        gpu.drain_pool();
+        let before = hip_bridge::registry::live_allocations();
+        let live_views = gpu.hip.slab_stats().live_views;
+        let host_mappings = gpu.host_mapped_count();
+        assert!(gpu.upload_f16_bits(&[0], &[2]).is_err());
+        gpu.drain_pool();
+        assert_eq!(gpu.hip.slab_stats().live_views, live_views);
+        assert_eq!(hip_bridge::registry::live_allocations(), before);
+        for mode in ["resident", "auto"] {
+            for _ in 0..2 {
+                let error = load_vision_weights(&mut gpu, &src, &cfg, mode)
+                    .err()
+                    .expect("missing second merger matrix must fail");
+                assert!(error.contains("merger.linear_fc2.weight"), "{error}");
+                gpu.drain_pool();
+                assert_eq!(gpu.hip.slab_stats().live_views, live_views, "{mode}");
+                assert_eq!(hip_bridge::registry::live_allocations(), before, "{mode}");
+                assert_eq!(gpu.host_mapped_count(), host_mappings, "{mode}");
+            }
+        }
+        drop(src);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

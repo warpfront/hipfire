@@ -46,10 +46,10 @@
 //! the step interpreter's fusions apply exactly where the singleton's do.
 //!
 //! The PLE convolution splits the same way: its stateless key / value projections are the
-//! row-local stage [`StageName::PleProject`] (gated to exact gfx1201 and exact gfx942 by
+//! row-local stage [`StageName::PleProject`] (gated to exact gfx1151, gfx1201 and gfx942 by
 //! `FeatureFlags::qwen4_lane_ple_project_enabled`; BF16 weights and a total row count one
 //! row-exact launch covers: ONE launch each over every lane's rows, `gemv_bf16_xf32_x4_rows_exact`
-//! on gfx1201 and the BF16 MFMA trunk route on gfx942, written in place into the lanes' own
+//! on gfx1151 / gfx1201 and the BF16 MFMA trunk route on gfx942, written in place into the lanes' own
 //! key / value slices), and only the gate / norm / convolution tail
 //! ([`StageName::PleConv`], `GroupedDepthwiseOp::projected`) runs per lane on the lane's own
 //! convolution state.
@@ -106,7 +106,7 @@
 //! scope emits exactly the operations it always did.
 
 use crate::bundle::Qwen4Bundle;
-use crate::config::LayerType;
+use crate::config::{LayerType, Qwen4Profile};
 use crate::gpu_forward::ep_wave::{
     ep_wave_expected_moe_calls, ep_wave_joint_for_lanes, ep_wave_layer_moe, ep_wave_partial_mask,
     ep_wave_policy_for, ep_wave_refusal, ep_wave_route, ep_wave_scope_rows, ep_wave_tile_exchange,
@@ -181,7 +181,7 @@ pub enum StageName {
     /// (stateless: the grouped gate / norm / convolution tail that consumes
     /// them is [`StageName::PleConv`], per lane). Placed on its own all-rows
     /// segment when the BF16 projections run one row-exact launch over every row
-    /// (gated to exact gfx1201 and exact gfx942 by
+    /// (gated to exact gfx1151, gfx1201 and gfx942 by
     /// `FeatureFlags::qwen4_lane_ple_project_enabled`).
     PleProject,
 }
@@ -410,6 +410,15 @@ pub const GFX1201_SINGLE_MQ4XTS_RECEIPT: &str =
 pub const GFX1201_PLE_PROJECT_RECEIPT: &str =
     "g0 reread/runs/oracle1 j8313 2026-11-06 gfx1201 bf16 ple key/value lanes2-8 rows4-48";
 
+/// Byte-oracle receipt behind the gfx1151 PLE key / value projection row-twin proof
+/// (`PleProject([BF16, BF16])`, single-device domain): the lane-wide projection is ONE
+/// `gemv_bf16_xf32_x4_rows_exact` launch per weight over every lane's rows. Under the
+/// invariant prefill profile, `fn_lane_oracle --policy production` (`ple_project=once`) on the
+/// Flash-Next mq4-xts fixture (BF16 PLE weights) matched every lane's logits and state bytes
+/// with the singleton forward at 2 / 4 / 8 lanes.
+pub const GFX1151_PLE_PROJECT_RECEIPT: &str =
+    "HIPF-699 fn_lane_oracle runs/ple 2026-12-05 gfx1151 flash-next mq4-xts bf16 ple key/value lanes2-8";
+
 /// G0 oracle receipt behind the gfx942 single-device stock-FP8 row-twin proofs
 /// (`fn_lane_oracle --g0 --controls`, one MI300X, `qwen3.8-flash-next.stock-fp8.hfq`
 /// sha256 `650e7f43…`, contexts 512/2048, 64 steps): the combined production
@@ -435,6 +444,49 @@ pub enum LaneTopology {
     Single,
     Pp,
     Ep,
+}
+
+/// The 35B lane recipe is evidenced on this arch only (HIPF-924 G0 and lane
+/// gate on gfx1151); other archs have no receipt yet.
+const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151"];
+
+/// Profile admission of [`crate::lane::Qwen4LaneStore::new`]. The store is
+/// the one place lanes are built, so it guards both loop drivers (engine and
+/// legacy VMM batch).
+///
+/// - Flash-Next profiles run every lane route (AR, native MTP, external verify,
+///   single-card, PP and EP) on every arch.
+/// - Qwen4-35B-A3B runs single-card AR, native MTP and external-verify
+///   (DFlash2) lanes on gfx1151 only: other archs and PP / EP topologies are
+///   refused with a stated reason until evidenced.
+/// - Synthetic profiles never run lanes.
+pub(crate) fn admit_lane_profile(
+    profile: &Qwen4Profile,
+    arch: &str,
+    topology: LaneTopology,
+) -> Result<(), String> {
+    if profile.is_flash_next() {
+        return Ok(());
+    }
+    if profile.is_moe_35b() {
+        if !MOE_35B_LANE_ARCHS.contains(&arch) {
+            return Err(format!(
+                "{} lanes run only on {MOE_35B_LANE_ARCHS:?}, not {arch} (no lane receipt)",
+                profile.id()
+            ));
+        }
+        if topology != LaneTopology::Single {
+            return Err(format!(
+                "{} lanes run only the single-card topology, not {topology:?}",
+                profile.id()
+            ));
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "lanes run only the Flash-Next and Qwen4-35B-A3B profiles, not {}",
+        profile.id()
+    ))
 }
 
 /// How the step's routed experts are bound.
@@ -637,6 +689,13 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
         StageRoute::Any,
         LANE_ALL_TOPOLOGIES,
         GFX1151_LANE_RECEIPT,
+    ),
+    proof(
+        "gfx1151",
+        StageName::PleProject,
+        StageRoute::PleProject([DType::BF16; 2]),
+        LANE_SINGLE_ONLY,
+        GFX1151_PLE_PROJECT_RECEIPT,
     ),
     proof(
         "gfx1201",
@@ -1357,6 +1416,10 @@ pub struct LaneOutputs<'a> {
     /// head, today's layout. Only an AR / verify step of the output band takes a shard (refused
     /// for prefill waves, recorded or captured steps).
     pub vocab_shard: Option<VocabShardView>,
+    /// The DFlash2 drafter's feature rows of every row of a single-card AR /
+    /// verify step ([`Qwen4LayerCapture`] from row 0, lanes concatenated);
+    /// `None`: no capture.
+    pub(crate) layer_capture: Option<crate::gpu_forward::Qwen4LayerCapture>,
 }
 
 /// Which logits a prefill wave writes.
@@ -2095,6 +2158,85 @@ impl MoeStepHooks for HcAllRowsScope {
     }
 }
 
+/// The DFlash2 layer capture of a lane step ([`LaneOutputs::layer_capture`]):
+/// each `(step, slot, first row, mixed)` target either is the attention HC
+/// write of the layer after a captured one (`mixed` `None`), before which its
+/// rows' streams hold that layer's completed output and are averaged over the
+/// HC streams, or follows that layer's attention HC read (`mixed` its rows'
+/// mixed read, one F32 row each), copied as is. Either lands in `slot` of
+/// `rows` from the target's first row.
+struct LaneCapture<'h> {
+    targets: &'h [(*const (), usize, usize, Option<GpuTensor>)],
+    rows: &'h GpuTensor,
+    slots: usize,
+    hc: usize,
+    hidden: usize,
+    bf16: bool,
+    fired: &'h std::cell::Cell<usize>,
+}
+
+/// The hooks a lane program runs with: the all-rows scope and the DFlash2
+/// capture, either or both.
+struct LaneStepHooks<'h> {
+    scope: Option<HcAllRowsScope>,
+    capture: Option<LaneCapture<'h>>,
+}
+
+impl MoeStepHooks for LaneStepHooks<'_> {
+    fn before_moe(&mut self, _gpu: &mut Gpu) -> Result<(), hipfire_dispatch::types::DispatchError> {
+        Ok(())
+    }
+    fn after_moe(&mut self, _gpu: &mut Gpu) -> Result<(), hipfire_dispatch::types::DispatchError> {
+        Ok(())
+    }
+    fn before_step(
+        &mut self,
+        gpu: &mut Gpu,
+        step: &Step<'_>,
+    ) -> Result<(), hipfire_dispatch::types::DispatchError> {
+        if let Some(scope) = self.scope.as_mut() {
+            scope.before_step(gpu, step)?;
+        }
+        let Some(capture) = self.capture.as_ref() else {
+            return Ok(());
+        };
+        let at = step as *const Step<'_> as *const ();
+        for (target, slot, begin, mixed) in capture.targets {
+            if *target != at {
+                continue;
+            }
+            let (input, rows, hc, bf16) = match (mixed, step) {
+                (Some(mixed), _) => (mixed, mixed.numel() / capture.hidden, 1, false),
+                (None, Step::HyperWrite(op)) => (op.input, op.rows, capture.hc, capture.bf16),
+                (None, _) => {
+                    return Err(hipfire_dispatch::types::DispatchError::Hip(
+                        "DFlash2 lane capture point is not an HC write".into(),
+                    ));
+                }
+            };
+            let stride = capture.slots * capture.hidden;
+            rdna_compute::tensor_ops::hc_mean_capture_f32(
+                gpu,
+                input,
+                &capture.rows.sub_offset(begin * stride, rows * stride),
+                rows,
+                hc,
+                capture.hidden,
+                stride,
+                slot * capture.hidden,
+                bf16,
+            )
+            .map_err(|error| {
+                hipfire_dispatch::types::DispatchError::Hip(format!(
+                    "DFlash2 lane capture: {error}"
+                ))
+            })?;
+            capture.fired.set(capture.fired.get() + 1);
+        }
+        Ok(())
+    }
+}
+
 /// The row views one segment's operations bind: every row-indexed scratch
 /// tensor offset to the segment's first row, extending to the end of its
 /// allocation (exactly what a singleton forward of these rows sees from row
@@ -2705,10 +2847,22 @@ fn forward_lanes_with(
     // kernels (`HIPFIRE_FN_LANE_PM_ROWS`, column-identical to the 1-row
     // incumbents); every other forward keeps the incumbents.
     let rows_scope = std::mem::replace(&mut gpu.lane_rows_scope, true);
+    // Each lane row reproduces the QSA arithmetic its singleton tile latches
+    // (HIPF-1082): the recorded reference when the AR runs the retained body or
+    // the verify-tape keys are armed. A lane step left eager split-K attention
+    // there, so k > 1 rows drifted from the k = 1 request. No production caller
+    // runs inside `with_lane` / `ep_wave_run` today; the toggle guards a future
+    // caller there, because the reference is the singleton's (outside the lane
+    // scope).
+    let lane_scope = std::mem::replace(&mut forward.lane_scope, false);
+    let reference = forward.tile_verify_reference(bundle, gpu);
+    forward.lane_scope = lane_scope;
+    let prior_reference = gpu.set_qwen4_verify_reference(reference);
     // A wide-class group (`HIPFIRE_QWEN4_EP_SAMPLED_WIDE_VERIFY`) runs with the
     // verify scope CLOSED: its rows take the ordinary routes of their width
     // (grouped expert-union MoE, prefill-class dense), never the row-exact twins.
     let result = forward_lanes_scoped(gpu, &mut forward, bundle, lanes, out, policy);
+    gpu.set_qwen4_verify_reference(prior_reference);
     gpu.lane_rows_scope = rows_scope;
     gpu.qwen4_scope = scope;
     bundle.execution = Some(forward);
@@ -2770,11 +2924,21 @@ fn forward_wave_with(
         .ok_or_else(|| invalid("Qwen4 forward resources are not attached"))?;
     // gfx942 single device (P2): the lane tile's canonical prefill routing and F16 clamp.
     let g942 = crate::lane_exec::g942_wave::wave_applies(gpu, bundle);
-    if g942 {
+    // gfx1151 exact lanes (`serve.batch_exact`, or a joint lane prompt: `lane_exact`): the wave
+    // enters the serial exact lane tile's own scopes (`Qwen4GpuForward::enter_tile_scopes`, the
+    // ordinary-prefill intent), so every lane's rows take the singleton chunk program's recipe
+    // whatever the wave's total rows.
+    let exact_tile = !g942
+        && forward.ep.is_none()
+        && gpu.arch_caps.is_gfx1151()
+        && (forward.lane_exact
+            || hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off);
+    if g942 || exact_tile {
         lanes
             .iter_mut()
             .for_each(|lane| lane.state.clamp_f16_valid());
     }
+    let total_rows: usize = lanes.iter().map(|lane| lane.tokens.len()).sum();
     let mut rows: Vec<LaneRows<'_>> = lanes
         .iter_mut()
         .map(|lane| LaneRows {
@@ -2787,16 +2951,32 @@ fn forward_wave_with(
         })
         .collect();
     let scope = std::mem::replace(&mut gpu.qwen4_scope, true);
-    let invariant = (rdna_compute::prefill_invariant::prefill_pm_invariant_enabled()
-        && gpu.arch == "gfx1151")
-        || g942;
-    let invariant = std::mem::replace(&mut gpu.prefill_invariant_scope, invariant);
+    let tile = exact_tile.then(|| {
+        let prior = (
+            std::mem::replace(&mut forward.prefill_scope, true),
+            std::mem::replace(&mut forward.lane_scope, true),
+        );
+        (prior, forward.enter_tile_scopes(gpu, total_rows).0)
+    });
+    let invariant = tile.is_none().then(|| {
+        let on = (rdna_compute::prefill_invariant::prefill_pm_invariant_enabled()
+            && gpu.arch == "gfx1151")
+            || g942;
+        std::mem::replace(&mut gpu.prefill_invariant_scope, on)
+    });
     let result = if forward.ep.is_some() {
         forward_wave_ep(gpu, &mut forward, bundle, &mut rows, out)
     } else {
         forward_lanes_scoped(gpu, &mut forward, bundle, &mut rows, out, policy)
     };
-    gpu.prefill_invariant_scope = invariant;
+    if let Some(prior) = invariant {
+        gpu.prefill_invariant_scope = prior;
+    }
+    if let Some(((prefill, lane), saved)) = tile {
+        crate::gpu_forward::Qwen4GpuForward::leave_tile_scopes(gpu, saved);
+        forward.prefill_scope = prefill;
+        forward.lane_scope = lane;
+    }
     gpu.qwen4_scope = scope;
     bundle.execution = Some(forward);
     result
@@ -2902,14 +3082,8 @@ fn forward_lanes_scoped(
         }
         _ => {}
     }
-    // Lanes are the Flash-Next route: the stage policy, row sharing and
-    // decode copies are evidenced for its recipe only.
-    if !bundle.config.profile.is_flash_next() {
-        return Err(invalid(format!(
-            "lane steps run only the Flash-Next profile, not {}",
-            bundle.config.profile.id()
-        )));
-    }
+    // Profile admission is the lane store's (`admit_lane_profile`): a step
+    // only runs lanes of an admitted store.
     // An automatic-default D2 split executes only on a non-prefill lane step.
     fwd.ensure_cpu_splice_eager(gpu, !out.prefill())?;
     let cpu_splice = fwd.has_cpu_deferred_experts();
@@ -3368,7 +3542,7 @@ fn forward_lanes_scoped(
     }
     // The PLE key / value projections of every lane run ONCE over all `n` rows, on their own
     // all-rows segment (the lane-wide `PleProject` stage, gated by
-    // `FeatureFlags::qwen4_lane_ple_project_enabled`: exact gfx1201 and exact gfx942), instead
+    // `FeatureFlags::qwen4_lane_ple_project_enabled`: exact gfx1151, gfx1201 and gfx942), instead
     // of once per lane. The PLE rows and the key / value
     // scratch are laid out row after row in lane order (`SegViews`: dedicated fields address
     // row `begin` at `begin * width`, the compact PLE arena members at a pitch equal to their
@@ -3448,7 +3622,8 @@ fn forward_lanes_scoped(
     }
     // PLE rows (input band only): one fetch of every lane's ids (each hashed
     // from its own history), started now so it overlaps the program build.
-    // The lane route is Flash-Next-only, which always carries PLE.
+    // Every admitted lane profile carries PLE (Flash-Next sidecar or table
+    // rows, Qwen4-35B-A3B embedded shard rows).
     let mut ple = if band_scope.input {
         let ple_owner = bundle
             .ple
@@ -3643,6 +3818,7 @@ fn forward_lanes_scoped(
                         rdna_compute::gemm::QWEN4_MOE_SYM_IU4_MIN_ROWS
                     },
                     None,
+                    false,
                 )?);
             }
             desc_sets.push(descs);
@@ -3906,6 +4082,25 @@ fn forward_lanes_scoped(
             with_ple_project(&mut program);
         }
         let mut steps: Vec<Step<'_>> = Vec::with_capacity(program.len() * lanes.len() * 2);
+        // DFlash2 layer capture of an AR / verify step (`LaneOutputs::layer_capture`):
+        // `(step, slot, first row, mixed read)` of every capture point, see the HC
+        // read and the HC write below.
+        let capture = ar_out.and_then(|out| out.layer_capture.as_ref());
+        if let Some(capture) = capture {
+            if sp_views.is_some() || prefill {
+                return Err(invalid(
+                    "a DFlash2 lane capture runs on a single-card AR step only",
+                ));
+            }
+            if capture
+                .layers
+                .iter()
+                .any(|&l| l + 1 >= config.num_hidden_layers)
+            {
+                return Err(invalid("a DFlash2 lane capture of the last trunk layer"));
+            }
+        }
+        let mut capture_at: Vec<(usize, usize, usize, Option<GpuTensor>)> = Vec::new();
         let mut qsa_commits: Vec<QsaCommit> = Vec::new();
         // Capture written in place (exact gfx1201): a verify lane's GDN
         // qkv in-projection that runs as its own launch over exactly that lane's rows writes the
@@ -4033,6 +4228,23 @@ fn forward_lanes_scoped(
                                 hidden: config.hidden_size,
                                 low_rank: dims.hc_lowrank,
                             }));
+                            // DFlash2 mixed-read capture (Qwen4-35B-A3B): the attention
+                            // read of the layer after a captured one, taken before the
+                            // next step as the singleton forward does (`Qwen4LayerCapture`).
+                            if let Some(capture) =
+                                capture.filter(|c| c.mixed_read && !mlp && layer > 0)
+                            {
+                                if let Some(slot) =
+                                    capture.layers.iter().position(|&l| l + 1 == layer)
+                                {
+                                    capture_at.push((
+                                        steps.len(),
+                                        slot,
+                                        seg.begin,
+                                        Some(mixed.sub_offset(0, hc_rows * config.hidden_size)),
+                                    ));
+                                }
+                            }
                             // Sequence-parallel wave: the mixer and the MoE read every row.
                             if let Some(sp) = sp {
                                 steps.push(Step::RowGather(RowGatherOp {
@@ -4076,6 +4288,18 @@ fn forward_lanes_scoped(
                                 ),
                             };
                             sp_streams_partial |= sp.is_some();
+                            // DFlash2 capture: right before the attention write of
+                            // the layer after a captured one, these rows' streams
+                            // hold the captured layer's completed output.
+                            if let Some(capture) =
+                                capture.filter(|c| !c.mixed_read && !mlp && layer > 0)
+                            {
+                                if let Some(slot) =
+                                    capture.layers.iter().position(|&l| l + 1 == layer)
+                                {
+                                    capture_at.push((steps.len(), slot, seg.begin, None));
+                                }
+                            }
                             steps.push(Step::HyperWrite(HyperWriteOp {
                                 ar: if mlp {
                                     crate::trunk_route::ffn_writer()
@@ -4393,7 +4617,7 @@ fn forward_lanes_scoped(
                             // prefill wave seals at its routed rows so a 1-row
                             // lane takes the prefill MoE under the profile.
                             let Qwen4FfnBinding::Moe(moe) = descs[layer - band_first].ffn else {
-                                return Err(invalid("lane steps run only the Flash-Next MoE FFN"));
+                                return Err(invalid("lane steps run only a MoE FFN"));
                             };
                             // The D2 executor is bound only on a non-prefill
                             // step over a whole narrow window (see
@@ -4633,20 +4857,44 @@ fn forward_lanes_scoped(
         // The all-rows HC steps run under the wide few-row scope (`HcAllRowsScope`); every other
         // step keeps the step's own.
         let prior_wide = gpu.wide_verify_rows;
+        let capture_targets: Vec<(*const (), usize, usize, Option<GpuTensor>)> = capture_at
+            .into_iter()
+            .map(|(at, slot, begin, mixed)| {
+                (
+                    &steps[at] as *const Step<'_> as *const (),
+                    slot,
+                    begin,
+                    mixed,
+                )
+            })
+            .collect();
+        let capture_fired = std::cell::Cell::new(0usize);
         let execute = |gpu: &mut Gpu, steps: &[Step<'_>]| {
-            let result = if hc_seg.is_some() {
-                let mut scope = HcAllRowsScope {
+            let mut hooks = LaneStepHooks {
+                scope: hc_seg.is_some().then_some(HcAllRowsScope {
                     rows: n,
                     prior: prior_wide,
                     exact: exact_scope,
                     moe: moe_all,
-                };
-                let result = execute_validated_steps_with_moe_hooks(gpu, &ctx, steps, &mut scope);
-                gpu.set_wide_verify_rows(prior_wide);
-                result
+                }),
+                capture: capture.map(|capture| LaneCapture {
+                    targets: &capture_targets,
+                    rows: &capture.rows,
+                    slots: capture.layers.len(),
+                    hc: dims.hc_count,
+                    hidden: config.hidden_size,
+                    bf16: bf16_state,
+                    fired: &capture_fired,
+                }),
+            };
+            let result = if hooks.scope.is_some() || hooks.capture.is_some() {
+                execute_validated_steps_with_moe_hooks(gpu, &ctx, steps, &mut hooks)
             } else {
                 execute_validated_steps(gpu, &ctx, steps)
             };
+            if hooks.scope.is_some() {
+                gpu.set_wide_verify_rows(prior_wide);
+            }
             result.map_err(|error| {
                 Qwen4GpuForwardError::Dispatch(format!("execute lane program: {error:?}"))
             })
@@ -4733,6 +4981,15 @@ fn forward_lanes_scoped(
             }
         }
         execute(gpu, &steps[split..])?;
+        if capture_fired.get() != capture_targets.len()
+            || (capture.is_some() && capture_targets.is_empty())
+        {
+            return Err(invalid(format!(
+                "DFlash2 lane capture fired {} of {} points",
+                capture_fired.get(),
+                capture_targets.len()
+            )));
+        }
 
         // Wide hidden capture: every row's final streams, lanes concatenated
         // (the singleton verify's `wide_hidden_capture` copy).
@@ -5061,6 +5318,7 @@ fn ep_moe_probe_scoped(
             gpu.few_row_limit(),
             rdna_compute::gemm::QWEN4_MOE_SYM_IU4_MIN_ROWS,
             None,
+            false,
         )?;
         let Qwen4FfnBinding::Moe(moe) = desc.ffn else {
             return Err(invalid(format!(
@@ -5349,25 +5607,17 @@ mod tests {
     fn row_twin_table_has_one_row_per_shared_stage_arch_and_domain() {
         let shared = shared_stages();
         assert_eq!(shared.len(), 13);
-        // gfx1151: one all-topology row per shared stage. gfx1201: one PP row
+        // gfx1151: one all-topology row per shared stage but `ple_project`, plus one
+        // single-device `ple_project` row (its own receipt). gfx1201: one PP row
         // and one EP row per shared stage, plus the second PP MoE row (the
         // mq3 slab class), the two EP Q8F16 QSA overlay rows (qsa_in x4,
         // qsa_out) and the three EP Q8F16 trunk rows (gdn_in x4, gdn_out,
         // head), and the two EP HC8 rows (hc_read, final_hyper). gfx942: one
         // single-device row per shared stage (the stock-FP8 receipt). gfx1201
         // single card: one row per shared stage but the MoE and `ple_project`.
-        // `ple_project` (the lane-wide PLE key / value projection) has no gfx1151 row: its flag is
-        // exact-gfx1201-only, so gfx1151 carries one row per shared stage but that one.
         assert_eq!(
             LANE_ROW_TWIN_PROOFS.len(),
-            (shared.len() - 1)
-                + 2 * shared.len()
-                + 1
-                + 2
-                + 3
-                + 2
-                + shared.len()
-                + (shared.len() - 2)
+            shared.len() + 2 * shared.len() + 1 + 2 + 3 + 2 + shared.len() + (shared.len() - 2)
         );
         for arch in ["gfx1151", "gfx1201", "gfx942"] {
             for stage in StageName::ALL {
@@ -5381,6 +5631,7 @@ mod tests {
                         })
                         .collect();
                     let expected = match (arch, topology) {
+                        ("gfx1151", LaneTopology::Single) => shared.contains(&stage),
                         ("gfx1151", _) => shared.contains(&stage) && stage != StageName::PleProject,
                         ("gfx1201", LaneTopology::Pp) => shared.contains(&stage),
                         ("gfx1201", LaneTopology::Ep) => shared.contains(&stage),
@@ -5420,6 +5671,11 @@ mod tests {
                     for proof in rows {
                         assert!(!proof.receipt.is_empty());
                         match (arch, topology) {
+                            ("gfx1151", _) if stage == StageName::PleProject => {
+                                assert_eq!(proof.route, StageRoute::PleProject([DType::BF16; 2]));
+                                assert_eq!(proof.domain, [LaneTopology::Single]);
+                                assert_eq!(proof.receipt, GFX1151_PLE_PROJECT_RECEIPT);
+                            }
                             ("gfx1151", _) => {
                                 assert_eq!(proof.route, StageRoute::Any);
                                 assert_eq!(proof.domain, ALL_TOPOLOGIES);
@@ -5561,24 +5817,31 @@ mod tests {
                 (diverse.clone(), true),
             ] {
                 let resolution = LaneStagePolicy::for_bound_routes("gfx1151", topology, &routes);
-                // No gfx1151 row for the PLE project stage (exact-gfx1201 flag): the one stage
-                // that stays per lane there.
-                assert_eq!(
-                    resolution.policy,
-                    production_without(&[StageName::PleProject]),
-                    "{topology:?}"
-                );
-                assert_eq!(
-                    fallback_stages(&resolution),
-                    [StageName::PleProject],
-                    "{topology:?}"
-                );
-                assert_stateful_reasons(&resolution);
-                let expected: &[&str] = if populated {
-                    &[GFX1151_LANE_RECEIPT]
+                // The PLE project stage has a gfx1151 row only on a single device, for the BF16
+                // key / value pair: elsewhere it is the one stage that stays per lane.
+                let ple_routes = &routes[StageName::PleProject.index()];
+                let ple_shared = topology == LaneTopology::Single
+                    && ple_routes
+                        .iter()
+                        .all(|route| *route == StageRoute::PleProject([DType::BF16; 2]));
+                let (policy, fallback): (LaneStagePolicy, &[StageName]) = if ple_shared {
+                    (LaneStagePolicy::production(), &[])
                 } else {
-                    &[]
+                    (
+                        production_without(&[StageName::PleProject]),
+                        &[StageName::PleProject],
+                    )
                 };
+                assert_eq!(resolution.policy, policy, "{topology:?}");
+                assert_eq!(fallback_stages(&resolution), fallback, "{topology:?}");
+                assert_stateful_reasons(&resolution);
+                let mut expected: Vec<&str> = Vec::new();
+                if populated {
+                    expected.push(GFX1151_LANE_RECEIPT);
+                }
+                if ple_shared && !ple_routes.is_empty() {
+                    expected.push(GFX1151_PLE_PROJECT_RECEIPT);
+                }
                 assert_eq!(resolution.receipts, expected, "{topology:?}");
             }
         }
@@ -8501,6 +8764,55 @@ mod tests {
                 !d.hc_all && !d.all_stages && !d.moe_all,
                 "{groups:?}: {d:?}"
             );
+        }
+    }
+
+    /// HIPF-924/HIPF-925/HIPF-926: Flash-Next profiles run lanes on every arch
+    /// and topology; Qwen4-35B-A3B runs single-card lanes (AR, native MTP and
+    /// external verify) on gfx1151 only and refuses other archs, PP and EP with
+    /// a stated reason; synthetic profiles never run lanes.
+    #[test]
+    fn lane_profile_admission_guards_35b_to_gfx1151_single_card() {
+        use crate::config::{Qwen4EquationSource, Qwen4SyntheticProfile};
+        let topologies = [LaneTopology::Single, LaneTopology::Pp, LaneTopology::Ep];
+        for profile in [
+            Qwen4Profile::FlashNext,
+            Qwen4Profile::FlashNextArOnly,
+            Qwen4Profile::FlashNextStockMtp,
+        ] {
+            for arch in ["gfx1151", "gfx1201", "gfx1100"] {
+                for &topology in &topologies {
+                    assert_eq!(
+                        admit_lane_profile(&profile, arch, topology),
+                        Ok(()),
+                        "{profile:?} {arch} {topology:?}"
+                    );
+                }
+            }
+        }
+        let moe = Qwen4Profile::Moe35bA3b;
+        let refused = |arch, topology, why: &str| {
+            let err = admit_lane_profile(&moe, arch, topology).expect_err("35B route refused");
+            assert!(err.contains(moe.id()) && err.contains(why), "{err}");
+        };
+        assert_eq!(
+            admit_lane_profile(&moe, "gfx1151", LaneTopology::Single),
+            Ok(())
+        );
+        for arch in ["gfx1201", "gfx1150", "gfx1152", "gfx1100"] {
+            refused(arch, LaneTopology::Single, arch);
+        }
+        for topology in [LaneTopology::Pp, LaneTopology::Ep] {
+            refused("gfx1151", topology, "single-card");
+        }
+        let synthetic = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
+            id: "dev".into(),
+            equation_source: Qwen4EquationSource::PinnedUpstream,
+        });
+        for &topology in &topologies {
+            let err = admit_lane_profile(&synthetic, "gfx1151", topology)
+                .expect_err("synthetic profile refused");
+            assert!(err.contains(synthetic.id()), "{err}");
         }
     }
 }

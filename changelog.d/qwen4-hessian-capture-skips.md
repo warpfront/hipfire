@@ -1,0 +1,3 @@
+### Tools: Qwen4 Hessian capture skips work it does not observe
+
+- **Changed: `qwen4_kld hessian` no longer runs forward work whose result the capture never reads.** With `--hess-split even|odd` the windows of the other parity are not run at all, and each window's forward stops right after the MoE step of the pass's last selected layer (no later layers, final hyper or LM head), so a window costs in proportion to that layer index instead of the whole model. Captured `.hfhs` bytes are unchanged. A split run's sidecar now reports `windows_skipped` and `parity_counts_complete: false`, and the skipped parity's `count_even` / `count_odd` reads 0 (take it from the run that accumulated that parity).

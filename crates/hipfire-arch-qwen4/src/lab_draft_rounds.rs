@@ -398,11 +398,10 @@ pub(crate) fn probe_round(
     let config = bundle.config.clone();
     let mut inputs = Vec::with_capacity(n);
     for (lane, &(token, position)) in lanes.iter().zip(ops) {
-        let spec = lane
-            .spec
-            .as_ref()
-            .ok_or_else(|| "probe: drafting lane lost its MTP state".to_string())?;
-        let window = spec
+        if lane.spec.is_none() {
+            return Err("probe: drafting lane lost its MTP state".into());
+        }
+        let window = lane
             .window
             .as_ref()
             .ok_or_else(|| "probe: draft op without a pending window".to_string())?;

@@ -935,6 +935,15 @@ mod tests {
             })),
             16
         );
+        assert_eq!(derive_arch_id(&json!({ "model_type": "qwen4_moe" })), 16);
+        assert_eq!(
+            derive_arch_id(&json!({
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "text_config": { "model_type": "qwen4_moe_text" }
+            })),
+            16
+        );
     }
 
     /// A diffusers FLUX transformer component config (`model_type: "flux"`)

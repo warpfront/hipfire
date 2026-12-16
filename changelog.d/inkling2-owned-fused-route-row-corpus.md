@@ -1,0 +1,3 @@
+### Changes
+
+- **Inkling-2 owned decode (lab, `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1`): the first load builds and reads the fused route-row receipt corpus instead of declining.** With the fused switch on, the owned scope launches the guarded fused route-row kernel, but the per-user corpus was built from the split program (the owned route-row pair), so the build failed on a missing hot-cache entry and the owned route declined load-sticky (`no receipt corpus: the local build failed`); even with a corpus the fused node had no receipt. The corpus program is now the matching fused list (`inkling2-owned-decode-{f16,q8}-fused-{gfx1100,gfx1201}`) and the corpus-provisioning prelude loads the fused module before the build. The default (split) mode is unchanged.

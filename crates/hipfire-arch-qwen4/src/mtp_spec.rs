@@ -24,6 +24,7 @@ use crate::mtp_gpu::{
 #[cfg(any(test, feature = "reference-parity"))]
 use crate::reference_mtp::{MtpError, Qwen4MtpState};
 use crate::state::Qwen4StateSnapshot;
+use hipfire_runtime::batch_exact::RequestClass;
 use hipfire_runtime::device_mesh::DimKind;
 use hipfire_runtime::multi_gpu::executor::MeshRoute;
 use hipfire_runtime::multi_gpu::Gpus;
@@ -513,10 +514,10 @@ pub fn window_to_spec_step(window: MtpWindow) -> Result<SpecStep, String> {
 pub struct Qwen4SpecScratch {
     block_size: usize,
     target_snapshot: Option<TargetTicket>,
-    /// The pre-window ticket of the last committed window (start, end)
-    /// kept for [`SpecTarget::repair_committed_prefix`]; the next snapshot,
-    /// reset or restore supersedes it.
-    retained: Option<(Qwen4StateSnapshot, usize, usize)>,
+    /// The pre-window ticket of the last committed window (start, end, the
+    /// verified block's rows) kept for [`SpecTarget::repair_committed_prefix`];
+    /// the next snapshot, reset or restore supersedes it.
+    retained: Option<(Qwen4StateSnapshot, usize, usize, usize)>,
     #[cfg(feature = "reference-parity")]
     fault_after_snapshot: Option<usize>,
     #[cfg(feature = "reference-parity")]
@@ -924,8 +925,15 @@ impl Qwen4Bundle {
             Qwen4Ops::Single(gpu) => {
                 let ple_normed = ple_normed
                     .ok_or_else(|| "Qwen4 local row rollback has no PLE rows".to_string())?;
-                self.rollback_verify_rows_retain_with(gpu, ticket.local()?, keep, block, ple_normed)
-                    .map_err(|error| error.to_string())
+                self.rollback_verify_rows_retain_with(
+                    gpu,
+                    ticket.local()?,
+                    keep,
+                    block.len(),
+                    block,
+                    ple_normed,
+                )
+                .map_err(|error| error.to_string())
             }
             Qwen4Ops::Mesh(gpus) => self
                 .pp_window_repair_keep(gpus, &ticket.mesh()?, keep, block)
@@ -1033,7 +1041,7 @@ impl Qwen4Bundle {
     /// Physical CPU-owned verify storage, including the seed. A legacy load
     /// retains its default window; an admitted+prewarmed load uses its actual
     /// reserved extent. Qualification remains a separate per-call bound.
-    pub(crate) fn spec_verify_rows_cap(&self) -> usize {
+    pub fn spec_verify_rows_cap(&self) -> usize {
         let storage = self.cpu_storage_capacity_rows();
         let cpu = self.has_cpu_deferred_experts() || storage > 0;
         let default = spec_verify_rows_cap(cpu);
@@ -1124,7 +1132,14 @@ impl Qwen4Bundle {
         if !mesh {
             // The verify leaves per-row rollback points, so a rejected suffix is
             // dropped without re-running the accepted rows (armed before the
-            // snapshot: the GDN states then need no copy).
+            // snapshot: the GDN states then need no copy). An open prompt stream
+            // is sealed first: the ticket must hold the sealed state (the forward's
+            // own seal comes after the ticket and would leave it stale).
+            if self.state.gdn_stream_open() {
+                self.seal_gdn_streams(ops.gpu()?).map_err(|error| {
+                    format!("Qwen4 verify block: seal the GDN stream before the ticket: {error}")
+                })?;
+            }
             self.state.row_capture_armed =
                 block.len() >= 2 && self.state.row_capture_rows() >= block.len();
             let snapshot = match self.snapshot(ops.gpu()?) {
@@ -1325,6 +1340,22 @@ impl Qwen4Bundle {
                 self.state.max_seq_len
             ));
         }
+        // A staged DFlash2 continuation retains the session turn's reused
+        // prefix so cancellation can restore both lane owners to that mark.
+        let prefill_rewind = !reset
+            && capture
+            && start_pos > 0
+            && self.session_hold_dflash_prefill_start(start_pos, end_pos);
+        let prefix_len = if prefill_rewind {
+            hidden_out.as_deref().map_or(0, |out| out.len())
+        } else {
+            0
+        };
+        let prefix_rows = if prefill_rewind {
+            prefix_len / self.dflash_row_width()
+        } else {
+            0
+        };
         let max_chunk = self
             .execution
             .as_ref()
@@ -1347,9 +1378,17 @@ impl Qwen4Bundle {
         }
         let mut offset = 0usize;
         let mut last_argmax = None;
+        let mut trimmed_protected_suffix = false;
         while offset < tokens.len() {
             if abort() {
-                self.reset_recurrent(gpu)?;
+                if prefill_rewind {
+                    if offset > 0 {
+                        self.session_rewind_dflash_prefill_start(gpu, start_pos, end_pos)
+                            .map_err(|error| error.to_string())?;
+                    }
+                } else {
+                    self.reset_recurrent(gpu)?;
+                }
                 return Ok(SpecAdvance::Aborted);
             }
             self.poll_npu_trunk(gpu)
@@ -1374,13 +1413,16 @@ impl Qwen4Bundle {
                 self.read_dflash_capture(gpu, rows, out)
                     .map_err(|error| error.to_string())?;
                 // A long prompt keeps only the rows the draft reads.
-                self.trim_dflash_rows(out);
+                trimmed_protected_suffix |= self.trim_dflash_rows(out, prefix_rows);
             }
             if self.session_next_boundary() == Some(start_pos + end) {
                 self.spec_advance_session_boundary(gpu, start_pos + end)
                     .map_err(|e| e.to_string())?;
             }
             offset = end;
+            if prefill_rewind {
+                hipfire_runtime::prefill_progress::report(offset, tokens.len());
+            }
         }
         if self.state.position != end_pos {
             return Err(format!(
@@ -1396,6 +1438,13 @@ impl Qwen4Bundle {
         } else {
             None
         };
+        if trimmed_protected_suffix {
+            // Middle suffix rows were dropped, so the protected prefix is no
+            // longer contiguous with the captured tail.
+            if let Some(out) = hidden_out.as_deref_mut() {
+                out.drain(..prefix_len);
+            }
+        }
         Ok(SpecAdvance::Ready {
             last_argmax: last_argmax.expect("non-empty spec advance produced no argmax"),
             last_logits,
@@ -1757,9 +1806,17 @@ impl SpecTarget for Qwen4Bundle {
         scratch: &mut dyn SpecScratch,
         hidden_out: Option<&mut Vec<f32>>,
     ) -> Result<Vec<u32>, String> {
+        let hidden_out = hidden_out.filter(|_| self.dflash.is_some());
+        if hidden_out.is_some() {
+            // The capture readback is queued ahead of the head, not after the
+            // top-1 read.
+            self.arm_dflash_capture_prefetch(block.len());
+        }
         let picks =
-            self.verify_block_rows(&mut Qwen4Ops::Single(gpu), block, position, scratch, true)?;
-        if let Some(out) = hidden_out.filter(|_| self.dflash.is_some()) {
+            self.verify_block_rows(&mut Qwen4Ops::Single(gpu), block, position, scratch, true);
+        self.disarm_dflash_capture_prefetch();
+        let picks = picks?;
+        if let Some(out) = hidden_out {
             self.read_dflash_capture(gpu, block.len(), out)
                 .map_err(|error| error.to_string())?;
         }
@@ -1832,6 +1889,19 @@ impl SpecTarget for Qwen4Bundle {
             .map_err(|error| error.to_string())
     }
 
+    fn lm_head_topk_ranked_device(
+        &mut self,
+        gpu: &mut Gpu,
+        hidden_rows: &GpuTensor,
+        n: usize,
+        k: usize,
+        ids: &GpuTensor,
+        vals: &GpuTensor,
+    ) -> Result<bool, String> {
+        self.dflash_lm_head_topk_ranked(gpu, hidden_rows, n, k, ids, vals)
+            .map_err(|error| error.to_string())
+    }
+
     fn commit_prefix(
         &mut self,
         gpu: &mut Gpu,
@@ -1880,7 +1950,7 @@ impl SpecTarget for Qwen4Bundle {
             self.validate_commit(snapshot)
                 .map_err(|error| error.to_string())?;
             self.retain_target_validated(snapshot);
-            scratch.retained = Some((snapshot, position, committed_end));
+            scratch.retained = Some((snapshot, position, committed_end, block.len()));
             return Ok(());
         }
         // A verify that left per-row rollback points (row capture armed for
@@ -1898,7 +1968,7 @@ impl SpecTarget for Qwen4Bundle {
             self.validate_commit(snapshot)
                 .map_err(|error| error.to_string())?;
             self.retain_target_validated(snapshot);
-            scratch.retained = Some((snapshot, position, committed_end));
+            scratch.retained = Some((snapshot, position, committed_end, block.len()));
         } else {
             self.restore(gpu, snapshot)
                 .map_err(|error| error.to_string())?;
@@ -1927,7 +1997,7 @@ impl SpecTarget for Qwen4Bundle {
         position: usize,
         replay: &[u32],
     ) -> Result<bool, String> {
-        let Some((ticket, start, end)) = scratch
+        let Some((ticket, start, end, rows)) = scratch
             .as_any_mut()
             .downcast_mut::<Qwen4SpecScratch>()
             .ok_or("Qwen4 repair_committed_prefix: scratch is not Qwen4SpecScratch")?
@@ -1948,14 +2018,39 @@ impl SpecTarget for Qwen4Bundle {
             }
             return Ok(false);
         }
-        let replayed = self
-            .restore_retain(gpu, ticket)
-            .map_err(|error| format!("Qwen4 terminal repair restore: {error}"))
-            .and_then(|()| {
-                // The drafter keeps the window's feature rows: no capture.
-                self.spec_forward_rows(gpu, replay, self.dflash.is_none())
-                    .map_err(|error| format!("Qwen4 terminal repair replay: {error}"))
-            });
+        // A verify that left per-row rollback points (row capture armed for
+        // its block, as `commit_prefix` decides) keeps the replayed rows by
+        // re-running their captured recurrence row by row, which is AR's
+        // arithmetic: one unarmed replay block requantizes a Q8 GDN state
+        // once per launch, so its bytes would depend on the grouping.
+        let replayed = if rows >= 2 && self.state.row_capture_rows() >= rows {
+            if start + replay.len() == end {
+                // The committed window already ends at the stop.
+                Ok(())
+            } else {
+                self.lane_ple_normed_rows(0, rows)
+                    .and_then(|ple_normed| {
+                        self.rollback_verify_rows_retain_with(
+                            gpu,
+                            ticket,
+                            replay.len(),
+                            rows,
+                            replay,
+                            &ple_normed,
+                        )
+                    })
+                    .map_err(|error| format!("Qwen4 terminal repair rollback: {error}"))
+            }
+        } else {
+            self.restore_retain(gpu, ticket)
+                .map_err(|error| format!("Qwen4 terminal repair restore: {error}"))
+                .and_then(|()| {
+                    // The drafter keeps the window's feature rows: no capture.
+                    self.spec_forward_rows(gpu, replay, self.dflash.is_none())
+                        .map(|_| ())
+                        .map_err(|error| format!("Qwen4 terminal repair replay: {error}"))
+                })
+        };
         if self.validate_commit(ticket).is_ok() {
             self.commit_validated(ticket);
         }
@@ -3712,11 +3807,19 @@ struct WindowSpan {
 /// pre-window pending hidden (the target hidden of `span.start - 1`, which
 /// the seed's head row pairs with): the replay needs it after the window
 /// moved `pending_hidden` on.
+///
+/// `captured_rows` is `Some(R)` only where the window's verify was armed for
+/// row capture over `R` rows: its captured recurrence inputs then repair any
+/// kept prefix from the window's entry ticket. `one_row` marks a window whose
+/// target rows ran one forward each (the interleaved routes), so a
+/// token-by-token replay is its own arithmetic.
 #[derive(Clone, Copy)]
 struct RetainedWindow {
     span: WindowSpan,
     target: TargetTicket,
     head: HeadTicket,
+    captured_rows: Option<usize>,
+    one_row: bool,
 }
 
 /// The tokens a terminal repair replays after restoring `span`'s pre-window
@@ -3747,6 +3850,8 @@ pub struct Qwen4MtpDrafter {
     /// remains the incumbent chooser's starting point.
     explicit_mtp_k: Option<usize>,
     ctx_capacity: usize,
+    /// Row-exact and physical verify limits of the placed load, for admission only.
+    admission_rows: (usize, usize),
     /// Rows a 2+ row verify forward of the target runs row-exact on this GPU
     /// ([`Qwen4Bundle::row_exact_verify_rows`]); the copy lane's n-gram take
     /// cap is one below it. Starts at the few-row limit and, with
@@ -3768,6 +3873,7 @@ pub struct Qwen4MtpDrafter {
     /// Prompt rows one chunked prefill call may capture; mirrors the attached
     /// forward's chunk capacity and sizes the spec hidden capture buffer.
     prefill_rows: usize,
+    prefill_rewind: Option<usize>,
     /// Recent agreement per draft depth as decayed (accepted, compared)
     /// counts (see `observe_agreement`); picks the verify route and draft
     /// depth when `HIPFIRE_MTP_INCREMENTAL` is unset.
@@ -3781,7 +3887,7 @@ pub struct Qwen4MtpDrafter {
     sampled: Option<SampledVerify>,
     /// Row-batched operator buffers of the batched prompt-fill Append pass
     /// (`HIPFIRE_QWEN4_MTP_BATCHED_FILL`); `None` where the pass cannot run
-    /// (see `Qwen4MtpGpu::append_rows_supported`) or has not been enabled yet.
+    /// (see `Qwen4MtpGpu::append_rows_route`) or has not been enabled yet.
     append_scratch: Option<MtpAppendScratch>,
     /// Chat end-of-turn token (`<|im_end|>`). Windows stop at it instead of
     /// the config EOS so an accepted end-of-turn stays pending for the
@@ -3950,6 +4056,8 @@ pub struct Qwen4MtpDrafter {
     /// or a lab forced-cost window is armed; the off path stores nothing.
     derived_margins: Option<Vec<Option<f32>>>,
     #[cfg(feature = "reference-parity")]
+    lab_force_accept: Option<usize>,
+    #[cfg(feature = "reference-parity")]
     lab_force_drafts: Option<usize>,
     #[cfg(feature = "reference-parity")]
     lab_copy_enabled: Option<bool>,
@@ -3983,6 +4091,57 @@ impl Qwen4MtpDrafter {
         self.lab_force_drafts = drafts;
         self.refresh_chooser_capacity();
         Ok(())
+    }
+
+    /// Pin the next batched native windows' accepted-draft count (the target
+    /// state and the head keep exactly `accepted + 1` rows, whatever the
+    /// verdict said): a state-transaction qualification hook. The committed
+    /// tokens are the first `accepted` drafts and the verdict's last
+    /// committed token. Clearing restores the verdict.
+    pub fn lab_force_window_accept(&mut self, accepted: Option<usize>) {
+        self.lab_force_accept = accepted;
+    }
+
+    /// Planted fault: the retained window is treated as not captured (its
+    /// verify ran without row capture), the state a capture ring narrower
+    /// than the window would leave. Returns whether a window was retained.
+    pub fn lab_plant_uncaptured_retained(&mut self) -> bool {
+        self.retained
+            .as_mut()
+            .map(|window| window.captured_rows = None)
+            .is_some()
+    }
+
+    /// The sampled request's draw stream position, `None` for a greedy
+    /// request: a twin that skips a window resumes the same draws.
+    pub fn lab_sampled_rng(&self) -> Option<hipfire_runtime::spec_sampling::SpecRng> {
+        self.sampled.as_ref().map(|state| state.rng)
+    }
+
+    /// Resume the sampled request's draw stream at `rng`. Returns whether a
+    /// sampled request is configured.
+    pub fn lab_set_sampled_rng(&mut self, rng: hipfire_runtime::spec_sampling::SpecRng) -> bool {
+        self.sampled.as_mut().map(|state| state.rng = rng).is_some()
+    }
+
+    /// `acceptance` with the pinned accepted count applied, when one is set
+    /// and fits the window's drafts.
+    fn lab_pinned_acceptance(
+        forced: Option<usize>,
+        acceptance: GreedyAccept,
+        drafts: &[u32],
+    ) -> GreedyAccept {
+        let Some(accepted) = forced.filter(|&a| a <= drafts.len()) else {
+            return acceptance;
+        };
+        let bonus = acceptance.committed.last().copied().unwrap_or_default();
+        let mut committed = drafts[..accepted].to_vec();
+        committed.push(bonus);
+        GreedyAccept {
+            committed,
+            accepted,
+            hit_eos: false,
+        }
     }
 
     /// Gate copy offers without clearing either pool or resetting evidence.
@@ -4205,6 +4364,8 @@ struct FloorPending {
     k: usize,
     /// The drafter's first batched window at this drafted depth.
     first_use: bool,
+    /// This verify opened a retained-body recording.
+    recorded: bool,
 }
 
 /// What [`Qwen4MtpDrafter::ngram_hit`] decided for one window that had a pool
@@ -5479,7 +5640,28 @@ impl Qwen4MtpDrafter {
     }
 }
 
+/// A naive sampled request's lane sampler at its promotion: `seed` is the AR
+/// sampler RNG state its next draw takes; `request_class` preserves the client
+/// seed class separately from sampler ownership and wide eligibility.
+pub(crate) fn naive_promoted_sampling(
+    cfg: &SpecRequestConfig,
+    request_class: RequestClass,
+) -> crate::lane::LaneSampling {
+    crate::lane::LaneSampling {
+        temperature: cfg.temp,
+        top_p: cfg.top_p,
+        top_k: cfg.top_k,
+        min_p: (cfg.min_p > 0.0).then_some(cfg.min_p),
+        seed: hipfire_runtime::llama::sampler_rng_snapshot(),
+        seeded: request_class == RequestClass::SeededSampled,
+    }
+}
+
 impl Qwen4MtpDrafter {
+    fn derived_requested() -> bool {
+        hipfire_config::developer_var("HIPFIRE_QWEN4_MTP_DERIVED_K").as_deref() == Ok("1")
+    }
+
     pub fn new(max_k: usize, ctx_capacity: usize, end_of_turn: Option<u32>) -> Self {
         let max_k = max_k.clamp(1, DERIVED_MAX_DRAFTS);
         let capacity =
@@ -5490,11 +5672,16 @@ impl Qwen4MtpDrafter {
             max_k,
             explicit_mtp_k: None,
             ctx_capacity,
+            admission_rows: (
+                rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS,
+                usize::MAX,
+            ),
             request: SpecRequestConfig::default(),
             scratch: None,
             pending_hidden: None,
             row_hidden: None,
             prefill_rows: 0,
+            prefill_rewind: None,
             agreement: vec![AGREEMENT_PRIOR; capacity],
             sampled_enabled: true,
             sampled_mode: SampledMode::from_env(),
@@ -5543,6 +5730,8 @@ impl Qwen4MtpDrafter {
             derived_position: None,
             measured_load_identity: None,
             derived_margins: None,
+            #[cfg(feature = "reference-parity")]
+            lab_force_accept: None,
             #[cfg(feature = "reference-parity")]
             lab_force_drafts: None,
             #[cfg(feature = "reference-parity")]
@@ -5609,12 +5798,42 @@ impl Qwen4MtpDrafter {
         self
     }
 
+    /// Only the resident batch prompt has a lane to park the rewound state.
+    pub fn set_prefill_rewind(&mut self, start: Option<usize>) {
+        self.prefill_rewind = start;
+    }
+
     /// `HIPFIRE_MTP_SAMPLED_MODE=naive` resolved at construction. Under
     /// `topology.pp` that mode is refused (its draws come from the
     /// process-wide AR sampler), so the router keeps such sampled requests on
     /// the PP AR producer.
     pub fn sampled_mode_is_naive(&self) -> bool {
         matches!(self.sampled_mode, Ok(SampledMode::Naive))
+    }
+
+    /// Verify sampled requests with [`SampledMode::Naive`], whatever
+    /// `HIPFIRE_MTP_SAMPLED_MODE` says: an engine load whose window lanes
+    /// draw naive (`lane_exec`) runs its resident windows on the same rule, so
+    /// a request parked mid-turn continues the singleton's seeded stream.
+    pub fn force_sampled_naive(&mut self) {
+        self.sampled_mode = Ok(SampledMode::Naive);
+    }
+
+    /// The configured sampled request as a naive lane sampler whose `seed` is
+    /// the AR sampler RNG state its next draw takes (the process-wide stream
+    /// the naive verify draws from). `None`: greedy. `Err`: a Leviathan
+    /// request, whose stream no lane continues.
+    pub fn naive_lane_sampling(
+        &self,
+        request_class: RequestClass,
+    ) -> Result<Option<crate::lane::LaneSampling>, String> {
+        let Some(state) = self.sampled.as_ref() else {
+            return Ok(None);
+        };
+        if !state.naive {
+            return Err("a sampled window lane needs the naive sampled verify".into());
+        }
+        Ok(Some(naive_promoted_sampling(&self.request, request_class)))
     }
 
     /// The configured request carries a non-neutral repeat / presence /
@@ -5776,11 +5995,12 @@ impl Qwen4MtpDrafter {
         }
         if self.append_scratch.is_none() && mtp_fill_scratch_wanted(ops.gpu()?) {
             let bundle = Self::bundle(target)?;
-            if bundle.mtp_append_rows_supported(ops.gpu()?) {
-                let rows = MTP_FILL_ROWS.min(prefill_rows);
-                // With an MTP lane store staged, this scratch is a view of the store's own (same
-                // shape: `MTP_FILL_ROWS.min(chunk)` rows). The lane store and this drafter are
-                // never in use at the same time: both run on the one driver thread and the one
+            if let Some(route) = bundle.mtp_append_route(ops.gpu()?) {
+                let rows = route.fill_rows().min(prefill_rows);
+                // With an MTP lane store staged, this scratch is a view of the store's own
+                // (same route and shape: `route.fill_rows().min(chunk)` rows). The lane store
+                // and this drafter are never in use at the same time: both run on the one
+                // driver thread and the one
                 // stream of the bundle's single forward scratch, and no scratch tensor carries
                 // state between two passes (see `MtpAppendScratch::shared_view`). A longer prompt
                 // chunk than the lane store's id capacity takes the per-sub-chunk id upload
@@ -5790,10 +6010,12 @@ impl Qwen4MtpDrafter {
                     .filter(|view| view.rows() >= rows);
                 let scratch = match shared {
                     Some(view) => view,
-                    None => MtpAppendScratch::new(ops.gpu()?, &bundle.config, rows, prefill_rows)
-                        .map_err(|error| {
-                        format!("Qwen4 MTP append scratch allocation: {error}")
-                    })?,
+                    None => {
+                        MtpAppendScratch::new(ops.gpu()?, &bundle.config, rows, prefill_rows, route)
+                            .map_err(|error| {
+                                format!("Qwen4 MTP append scratch allocation: {error}")
+                            })?
+                    }
                 };
                 self.append_scratch = Some(scratch);
             }
@@ -6537,6 +6759,13 @@ impl Qwen4MtpDrafter {
             return Ok((TargetTicket::Mesh(window), HeadTicket::Mesh(window)));
         }
         let gpu = ops.gpu()?;
+        // A prompt leaves the GDN stream open: seal it before the ticket, so the
+        // snapshot holds the sealed state a rollback restores.
+        if bundle.state.gdn_stream_open() {
+            bundle.seal_gdn_streams(gpu).map_err(|error| {
+                format!("Qwen4 window: seal the GDN stream before the ticket: {error}")
+            })?;
+        }
         let target_ticket = bundle.snapshot(gpu).map_err(|error| error.to_string())?;
         match bundle.mtp_snapshot(gpu) {
             Ok(head_ticket) => Ok((
@@ -6611,10 +6840,101 @@ impl Qwen4MtpDrafter {
                 },
                 target: target_ticket,
                 head: head_ticket,
+                captured_rows: None,
+                one_row: true,
             });
         } else {
             bundle.ops_release_window(target_ticket, head_ticket);
         }
+    }
+
+    /// Whether `window`'s terminal repair takes the sampled error-feedback
+    /// paths: a sampled request on a GDN state that carries a live residual.
+    /// Their state must equal the per-token chain's, which an unarmed
+    /// multi-row launch (one requantization at the launch's end) does not.
+    fn repair_uses_ef_paths(&self, bundle: &Qwen4Bundle) -> bool {
+        self.sampled.is_some() && bundle.state.gdn_format().has_residual()
+    }
+
+    /// Both owners (every band and the head, under a mesh) back to
+    /// `window`'s start, its tickets staying active.
+    fn restore_window_owners(
+        ops: &mut Qwen4Ops<'_>,
+        bundle: &mut Qwen4Bundle,
+        window: RetainedWindow,
+    ) -> Result<(), String> {
+        match (window.target, window.head) {
+            (TargetTicket::Mesh(ticket), HeadTicket::Mesh(_)) => {
+                // Every band and the head back to the window's start in one
+                // aggregate restore (the ticket stays valid), then the same
+                // replay forward over every band.
+                bundle
+                    .pp_window_restore(ops.gpus()?, &ticket, true)
+                    .map_err(|error| format!("Qwen4 terminal repair window restore: {error}"))
+            }
+            (TargetTicket::Local(target_ticket), HeadTicket::Local(head_ticket)) => {
+                bundle
+                    .restore_retain(ops.gpu()?, target_ticket)
+                    .map_err(|error| format!("Qwen4 terminal repair target restore: {error}"))?;
+                bundle
+                    .mtp_restore_retain(ops.gpu()?, head_ticket)
+                    .map_err(|error| format!("Qwen4 terminal repair head restore: {error}"))
+            }
+            _ => Err("Qwen4 terminal repair: target and head tickets disagree".to_string()),
+        }
+    }
+
+    /// The head's rows for `replay` after a repair: the head is back at
+    /// `start`, its seed row pairs with the hidden of `start - 1` that the
+    /// window saved, each later row with the spec hidden row before it
+    /// ([`fill_head_rows`]); `pending_hidden` ends on the last replayed row.
+    fn refill_head_after_repair(
+        &mut self,
+        ops: &mut Qwen4Ops<'_>,
+        bundle: &mut Qwen4Bundle,
+        replay: &[u32],
+        start: usize,
+    ) -> Result<(), String> {
+        let row_hidden = self
+            .row_hidden
+            .as_ref()
+            .ok_or_else(|| "Qwen4 MTP row hidden is not allocated".to_string())?;
+        let pending = self
+            .pending_hidden
+            .as_ref()
+            .ok_or_else(|| "Qwen4 MTP pending hidden is not allocated".to_string())?;
+        let saved = self
+            .retained_pending
+            .as_ref()
+            .ok_or_else(|| "Qwen4 MTP retained pending hidden is not allocated".to_string())?;
+        ops.gpu()?
+            .copy_d2d(saved, pending, pending.byte_size())
+            .map_err(|error| format!("Qwen4 terminal repair pending restore: {error}"))?;
+        fill_head_rows(
+            bundle,
+            ops.gpu()?,
+            self.append_scratch.as_mut(),
+            row_hidden,
+            pending,
+            replay,
+            start,
+        )
+        .map_err(|error| format!("Qwen4 terminal repair head fill: {error}"))?;
+        bundle
+            .copy_spec_hidden_row_to(ops.gpu()?, replay.len() - 1, pending)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Target and head positions after a repair must both sit at `end`.
+    fn check_repair_end(bundle: &Qwen4Bundle, end: usize) -> Result<(), String> {
+        let head = bundle.mtp_position().map_err(|error| error.to_string())?;
+        if bundle.state.position != end || head != end {
+            return Err(format!(
+                "Qwen4 terminal repair ended at target={} mtp={head}, expected {end}",
+                bundle.state.position
+            ));
+        }
+        Ok(())
     }
 
     /// The restore-and-replay body of [`MtpDrafter::mtp_repair_terminal_prefix`]:
@@ -6625,6 +6945,12 @@ impl Qwen4MtpDrafter {
     /// (`retained_pending`; `pending_hidden` has moved on since), each later
     /// row with the replayed row before it. The retained tickets stay active
     /// for the caller to release.
+    ///
+    /// A sampled request on an error-feedback GDN state never takes the
+    /// unarmed multi-row replay: a captured window repairs from its entry
+    /// ticket by the captured recurrence ([`Self::repair_captured_prefix`]),
+    /// any other replays token by token ([`Self::replay_window_tokens`]; the
+    /// caller refused a multi-row window that is not a one-row window).
     fn replay_window_prefix(
         &mut self,
         ops: &mut Qwen4Ops<'_>,
@@ -6636,73 +6962,105 @@ impl Qwen4MtpDrafter {
         let end = start + replay.len();
         let bundle = Self::bundle(target)?;
         bundle.require_spec_verify_rows(replay.len(), "Qwen4 terminal repair replay")?;
-        match (window.target, window.head) {
-            (TargetTicket::Mesh(ticket), HeadTicket::Mesh(_)) => {
-                // Every band and the head back to the window's start in one
-                // aggregate restore (the ticket stays valid), then the same
-                // replay forward over every band.
-                bundle
-                    .pp_window_restore(ops.gpus()?, &ticket, true)
-                    .map_err(|error| format!("Qwen4 terminal repair window restore: {error}"))?;
-            }
-            (TargetTicket::Local(target_ticket), HeadTicket::Local(head_ticket)) => {
-                bundle
-                    .restore_retain(ops.gpu()?, target_ticket)
-                    .map_err(|error| format!("Qwen4 terminal repair target restore: {error}"))?;
-                bundle
-                    .mtp_restore_retain(ops.gpu()?, head_ticket)
-                    .map_err(|error| format!("Qwen4 terminal repair head restore: {error}"))?;
-            }
-            _ => return Err("Qwen4 terminal repair: target and head tickets disagree".to_string()),
+        if self.repair_uses_ef_paths(bundle) {
+            return match window.captured_rows {
+                Some(rows) => self.repair_captured_prefix(ops, target, window, rows, replay),
+                None => self.replay_window_tokens(ops, target, window, replay),
+            };
         }
+        Self::restore_window_owners(ops, bundle, window)?;
         // `replay` is never empty: a repair needs a consumed token.
         bundle
             .ops_spec_rows(ops, replay, false)
             .map_err(|error| format!("Qwen4 terminal repair replay: {error}"))?;
-        {
-            let row_hidden = self
-                .row_hidden
-                .as_ref()
-                .ok_or_else(|| "Qwen4 MTP row hidden is not allocated".to_string())?;
-            let pending = self
-                .pending_hidden
-                .as_ref()
-                .ok_or_else(|| "Qwen4 MTP pending hidden is not allocated".to_string())?;
-            let saved = self
-                .retained_pending
-                .as_ref()
-                .ok_or_else(|| "Qwen4 MTP retained pending hidden is not allocated".to_string())?;
-            // The head is back at `start`: its row pairs with the hidden of
-            // `start - 1`, which the window saved.
-            ops.gpu()?
-                .copy_d2d(saved, pending, pending.byte_size())
-                .map_err(|error| format!("Qwen4 terminal repair pending restore: {error}"))?;
-            fill_head_rows(
-                bundle,
-                ops.gpu()?,
-                self.append_scratch.as_mut(),
-                row_hidden,
-                pending,
-                replay,
-                start,
-            )
-            .map_err(|error| format!("Qwen4 terminal repair head fill: {error}"))?;
+        self.refill_head_after_repair(ops, bundle, replay, start)?;
+        Self::check_repair_end(bundle, end)
+    }
+
+    /// A captured window's repair: the kept end already at the replay's end
+    /// keeps both owners; otherwise the target re-rolls from the window's
+    /// entry ticket with the original `rows` and the replay as the kept
+    /// prefix (the captured recurrence, as the window's own partial keep),
+    /// and the head restores to the window's start and refills from the
+    /// verify's own hidden rows.
+    fn repair_captured_prefix(
+        &mut self,
+        ops: &mut Qwen4Ops<'_>,
+        target: &mut dyn SpecTarget,
+        window: RetainedWindow,
+        rows: usize,
+        replay: &[u32],
+    ) -> Result<(), String> {
+        let start = window.span.start;
+        let end = start + replay.len();
+        let bundle = Self::bundle(target)?;
+        if end != window.span.end {
+            let (TargetTicket::Local(target_ticket), HeadTicket::Local(head_ticket)) =
+                (window.target, window.head)
+            else {
+                return Err(
+                    "Qwen4 terminal repair: a captured window has local tickets".to_string()
+                );
+            };
+            let ple_normed = bundle
+                .lane_ple_normed_rows(0, rows)
+                .map_err(|error| error.to_string())?;
+            bundle
+                .rollback_verify_rows_retain_with(
+                    ops.gpu()?,
+                    target_ticket,
+                    replay.len(),
+                    rows,
+                    replay,
+                    &ple_normed,
+                )
+                .map_err(|error| format!("Qwen4 terminal repair rollback: {error}"))?;
+            bundle
+                .mtp_restore_retain(ops.gpu()?, head_ticket)
+                .map_err(|error| format!("Qwen4 terminal repair head restore: {error}"))?;
+            self.refill_head_after_repair(ops, bundle, replay, start)?;
         }
+        Self::check_repair_end(bundle, end)
+    }
+
+    /// Both owners back to the window's start, then `replay` one token at a
+    /// time as [`Self::mtp_forced_advance_ops`] advances them: one target
+    /// row forward, the head's teacher-forced append, the row's hidden as the
+    /// next pending.
+    fn replay_window_tokens(
+        &mut self,
+        ops: &mut Qwen4Ops<'_>,
+        target: &mut dyn SpecTarget,
+        window: RetainedWindow,
+        replay: &[u32],
+    ) -> Result<(), String> {
+        let start = window.span.start;
+        let end = start + replay.len();
+        let bundle = Self::bundle(target)?;
+        Self::restore_window_owners(ops, bundle, window)?;
         let pending = self
             .pending_hidden
             .as_ref()
             .ok_or_else(|| "Qwen4 MTP pending hidden is not allocated".to_string())?;
-        bundle
-            .copy_spec_hidden_row_to(ops.gpu()?, replay.len() - 1, pending)
-            .map_err(|error| error.to_string())?;
-        let head = bundle.mtp_position().map_err(|error| error.to_string())?;
-        if bundle.state.position != end || head != end {
-            return Err(format!(
-                "Qwen4 terminal repair ended at target={} mtp={head}, expected {end}",
-                bundle.state.position
-            ));
+        let saved = self
+            .retained_pending
+            .as_ref()
+            .ok_or_else(|| "Qwen4 MTP retained pending hidden is not allocated".to_string())?;
+        ops.gpu()?
+            .copy_d2d(saved, pending, pending.byte_size())
+            .map_err(|error| format!("Qwen4 terminal repair pending restore: {error}"))?;
+        for (index, &token) in replay.iter().enumerate() {
+            bundle
+                .ops_capture_token(ops, token, true)
+                .map_err(|error| format!("Qwen4 terminal repair token replay: {error}"))?;
+            bundle
+                .mtp_append_token(ops.gpu()?, token, Some(pending), start + index)
+                .map_err(|error| error.to_string())?;
+            bundle
+                .copy_spec_hidden_row_to(ops.gpu()?, 0, pending)
+                .map_err(|error| error.to_string())?;
         }
-        Ok(())
+        Self::check_repair_end(bundle, end)
     }
 
     /// Observe one timed calibration-path AR token (the request's
@@ -6756,6 +7114,8 @@ impl Qwen4MtpDrafter {
     /// binds, `HIPFIRE_MODULE_LOAD_AUDIT`) and would otherwise price its
     /// depth out for the whole request; a later first use of a row count
     /// binds five row-specialised symbols (~0-2 ms).
+    /// A verify that opens a retained-body recording is also observed
+    /// unpriced because setup time cannot price steady-state replays.
     fn finish_floor_window(
         &mut self,
         bypass: bool,
@@ -6763,6 +7123,7 @@ impl Qwen4MtpDrafter {
         window: WindowStats,
         k: usize,
         start: Instant,
+        recorded: bool,
     ) {
         self.stats.mtp_windows += 1;
         let first_use = route == NativeWindow::Batched && {
@@ -6782,6 +7143,7 @@ impl Qwen4MtpDrafter {
             window,
             k,
             first_use,
+            recorded,
         });
     }
 
@@ -6798,7 +7160,11 @@ impl Qwen4MtpDrafter {
         let Some(pending) = self.floor_pending.take() else {
             return;
         };
-        let priced_us = if pending.first_use { f32::NAN } else { us };
+        let priced_us = if pending.first_use || pending.recorded {
+            f32::NAN
+        } else {
+            us
+        };
         self.floor.observe_window(
             pending.route,
             pending.window,
@@ -6809,6 +7175,7 @@ impl Qwen4MtpDrafter {
         if floor_trace_enabled() {
             let event = match pending.route {
                 NativeWindow::Interleaved => "native_interleaved",
+                NativeWindow::Batched if pending.recorded => "native_batched_record",
                 NativeWindow::Batched if pending.first_use => "native_batched_first_use",
                 NativeWindow::Batched => "native_batched",
             };
@@ -6839,7 +7206,7 @@ impl Qwen4MtpDrafter {
         k: usize,
     ) {
         let stats = WindowStats::of(window, window.drafts_generated);
-        self.finish_floor_window(bypass, route, stats, k, Instant::now());
+        self.finish_floor_window(bypass, route, stats, k, Instant::now(), false);
         self.price_floor_window(us);
     }
 
@@ -6871,10 +7238,22 @@ impl Qwen4MtpDrafter {
         self.floor.retired() || self.floor_needs_calibration()
     }
 
+    /// Append the head rows a retired request owes ([`HeadLag`]) before a
+    /// promotion moves its head into a lane that owes rows itself: the lane
+    /// starts with its head at the target.
+    pub(crate) fn catch_up_head_for_promotion(
+        &mut self,
+        gpu: &mut Gpu,
+        bundle: &mut Qwen4Bundle,
+    ) -> Result<(), String> {
+        self.catch_up_head(&mut Qwen4Ops::Single(gpu), bundle)
+    }
+
     /// What a promoted singleton hands its lane: the next window's row-0
     /// hidden, the per-depth agreement and whether the floor retired the
-    /// request (the head then lags the target, so the lane must stay
-    /// head-free). Err when no prefill ran (the drafter holds no pending
+    /// request (the head then lags the target, so the lane is head-free
+    /// unless [`Self::catch_up_head_for_promotion`] ran first). Err when no
+    /// prefill ran (the drafter holds no pending
     /// hidden). The drafter keeps no in-flight window state between windows;
     /// an active target snapshot in its verify scratch is a ticket of the
     /// bundle's trunk arena, which `Qwen4Bundle::prepare_promotion` refuses
@@ -6893,6 +7272,28 @@ impl Qwen4MtpDrafter {
         })
     }
 
+    /// The reverse of [`Self::promotion_parts`] for a lane record that
+    /// continues live: its next row's head hidden becomes this drafter's.
+    /// A drafter that never ran a prefill holds no pending hidden yet: a load
+    /// whose first prompts all took a joint lane prefill (HIPF-892) continues
+    /// its first record here. The buffer takes the lane's shape;
+    /// `ensure_resources` keeps it and adds the rest of the request
+    /// resources at the next window.
+    pub fn adopt_pending_hidden(&mut self, gpu: &mut Gpu, from: &GpuTensor) -> Result<(), String> {
+        if self.pending_hidden.is_none() {
+            self.pending_hidden = Some(
+                gpu.zeros(&from.shape, from.dtype)
+                    .map_err(|error| format!("Qwen4 MTP pending hidden allocation: {error}"))?,
+            );
+        }
+        let pending = self.pending_hidden()?;
+        if pending.byte_size() != from.byte_size() {
+            return Err("Qwen4 MTP lane record: pending hidden size differs".to_string());
+        }
+        gpu.copy_d2d(from, pending, from.byte_size())
+            .map_err(|error| format!("Qwen4 MTP lane record pending hidden: {error}"))
+    }
+
     /// Developer-forced route that bypasses the floor.
     fn floor_forced() -> bool {
         matches!(
@@ -6903,7 +7304,9 @@ impl Qwen4MtpDrafter {
 
     /// Report one finished external window: `drafts` offered, `emitted`
     /// tokens committed, `wall_us` of its whole window (drafting, verify and
-    /// commit).  Counts toward the shared probe budget, prices external
+    /// commit).  A window that records or prepares a retained verify body is
+    /// observed unpriced; its later replay is priced normally.
+    /// Counts toward the shared probe budget, prices external
     /// windows separately from the native agreement, and feeds the realized
     /// mixture of all windows.  A request stays alive on a losing native
     /// route only while external windows are measured and unblocked and the
@@ -6917,6 +7320,7 @@ impl Qwen4MtpDrafter {
         emitted: usize,
         wall_us: f32,
         drafts: usize,
+        recorded: bool,
     ) -> bool {
         // With the copy lane, the first takeover of a candidate count binds
         // that row count's specialised verify symbols, as the first native
@@ -6934,21 +7338,30 @@ impl Qwen4MtpDrafter {
         if !self.floor_enabled || self.follower {
             return false;
         }
+        let priced_us = if first_use || recorded {
+            f32::NAN
+        } else {
+            wall_us
+        };
         let stop = if self.copy_lane {
-            let priced_us = if first_use { f32::NAN } else { wall_us };
             self.floor
                 .observe_external_copy(emitted, priced_us, drafts, &self.agreement)
         } else {
             self.floor
-                .observe_external(emitted, wall_us, drafts, &self.agreement)
+                .observe_external(emitted, priced_us, drafts, &self.agreement)
         };
         if floor_trace_enabled() {
+            let event = if recorded {
+                "external_record"
+            } else {
+                "external"
+            };
             eprintln!(
                 "{}",
                 self.floor.trace_line(
                     FLOOR_TRACE_PREFIX,
                     &self.agreement,
-                    "external",
+                    event,
                     wall_us,
                     emitted,
                     drafts
@@ -7339,6 +7752,10 @@ impl Qwen4MtpDrafter {
         let wall_start = probe
             .as_ref()
             .map_or_else(Instant::now, |probe| probe.start);
+        let record_serial_before = Self::bundle(target)?
+            .execution
+            .as_ref()
+            .map_or(0, |forward| forward.retained_record_serial());
         let candidates = std::mem::take(&mut self.ngram_candidates);
         let window = self.takeover_window(
             gpu,
@@ -7352,12 +7769,17 @@ impl Qwen4MtpDrafter {
         );
         self.ngram_candidates = candidates;
         let window = window?;
+        let recorded = Self::bundle(target)?
+            .execution
+            .as_ref()
+            .map_or(0, |forward| forward.retained_record_serial())
+            != record_serial_before;
         let wall_us = if self.floor_enabled && !Self::floor_forced() {
             synced_elapsed_us(gpu, wall_start)?
         } else {
             f32::NAN
         };
-        self.finish_takeover(&window, wall_us);
+        self.finish_takeover(&window, wall_us, recorded);
         Ok(window)
     }
 
@@ -7367,7 +7789,7 @@ impl Qwen4MtpDrafter {
     /// takeovers for the rest of the request. Without the copy lane it also
     /// updates the takeover yield (`ngram_yield`) and feeds the pool's
     /// low-acceptance clear (`observe_result`).
-    fn finish_takeover(&mut self, window: &MtpWindow, wall_us: f32) {
+    fn finish_takeover(&mut self, window: &MtpWindow, wall_us: f32, recorded: bool) {
         if !self.copy_lane {
             let decay = self.agreement_decay;
             self.ngram_yield.0 = self.ngram_yield.0 * decay + window.committed.len() as f32;
@@ -7387,6 +7809,7 @@ impl Qwen4MtpDrafter {
                 window.committed.len(),
                 wall_us,
                 window.drafts_generated,
+                recorded,
             )
         {
             self.ngram_active = false;
@@ -7490,6 +7913,16 @@ impl Qwen4MtpDrafter {
                     .rollback_verify_rows_retain(gpu, target_snapshot, consumed, &block)
                     .map_err(|error| error.to_string())?;
             } else if consumed < block.len() {
+                // A sampled error-feedback target never replays several rows
+                // as one unarmed launch (its residual would requantize once at
+                // the launch's end, not per token): the window fails closed.
+                if consumed > 1 && sampled.is_some() && bundle.state.gdn_format().has_residual() {
+                    return Err(format!(
+                        "Qwen4 MTP takeover: a sampled error-feedback window of {} rows has no \
+                         captured rows to keep {consumed} of",
+                        block.len()
+                    ));
+                }
                 timers.mark(gpu, "target_replay");
                 bundle
                     .restore_retain(gpu, target_snapshot)
@@ -7565,6 +7998,9 @@ impl Qwen4MtpDrafter {
                 .map_err(|error| error.to_string())?;
             target_scratch.target_snapshot = None;
             snapshot = None;
+            let captured_rows = (block.len() >= 2
+                && bundle.state.row_capture_rows() >= block.len())
+            .then_some(block.len());
             self.retained = Some(RetainedWindow {
                 span: WindowSpan {
                     start: position,
@@ -7573,6 +8009,8 @@ impl Qwen4MtpDrafter {
                 },
                 target: TargetTicket::Local(target_snapshot),
                 head: HeadTicket::Local(mtp_ticket),
+                captured_rows,
+                one_row: false,
             });
             emitted_len = acceptance.committed.len();
             Ok(MtpWindow {
@@ -7887,8 +8325,7 @@ pub(crate) fn lane_fill_split_take() -> Option<(f64, f64)> {
 /// leaving `pending` on the chunk's last
 /// row. Returns the trunk pick when `needs_pick`. The boundary, session and
 /// pick bookkeeping stay with the caller; `abort` is polled before every
-/// sub-chunk (or row) and a hit resets the target and breaks. Every rows pass is
-/// [`MtpFillContext::PromptFill`].
+/// sub-chunk (or row); a hit breaks so the caller can rewind or reset.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mtp_prefill_chunk(
     bundle: &mut Qwen4Bundle,
@@ -8087,7 +8524,6 @@ pub(crate) fn mtp_append_prefill_chunk(
         let mut off = 1;
         while off < chunk.len() {
             if abort() {
-                bundle.ops_reset(ops)?;
                 return Ok(ControlFlow::Break(()));
             }
             let n = (chunk.len() - off).min(sub_rows);
@@ -8139,7 +8575,6 @@ pub(crate) fn mtp_append_prefill_chunk(
     } else {
         for (index, &token) in chunk.iter().enumerate() {
             if abort() {
-                bundle.ops_reset(ops)?;
                 return Ok(ControlFlow::Break(()));
             }
             let position = pos
@@ -8189,9 +8624,12 @@ fn fill_head_rows(
     if rest.is_empty() {
         return Ok(());
     }
-    match fill
-        .filter(|fill| rest.len() >= 2 && rest.len() <= fill.rows() && mtp_batched_fill_enabled())
-    {
+    match fill.filter(|fill| {
+        rest.len() >= 2
+            && rest.len() <= fill.rows()
+            && fill.decode_fill()
+            && mtp_batched_fill_enabled()
+    }) {
         Some(fill) => bundle
             .mtp_append_rows(
                 gpu,
@@ -8410,7 +8848,11 @@ pub(crate) fn prepare_native_window(
     // Token `block[row + 1]` pairs with verify hidden row `row`: the batched
     // fill reads those rows in place; the per-row loop stages each in
     // `pending_hidden` first. Both leave `pending_hidden` to the copy below.
-    match fill.filter(|fill| target_accept_len >= 2 && target_accept_len <= fill.scratch.rows()) {
+    match fill.filter(|fill| {
+        fill.scratch.decode_fill()
+            && target_accept_len >= 2
+            && target_accept_len <= fill.scratch.rows()
+    }) {
         Some(fill) => {
             let kept = &block[1..=target_accept_len];
             let ids = picks.lane_uploaded_token_ids(fill.ids_row + 1, kept);
@@ -8539,6 +8981,36 @@ impl Qwen4MtpDrafter {
             self.g942_gemv = false;
             self.g942_depth = Ok(None);
         }
+    }
+
+    /// Exact gfx1201 or exact gfx1151 with the verify tapes
+    /// (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`) armed for every verify row count
+    /// this request can run (its native drafts and n-gram takes, `2..=` the
+    /// proposal capacity plus the seed, within the load's row cap): the
+    /// request runs with the AR floor off, the floor-off chooser
+    /// `HIPFIRE_MTP_AR_FLOOR=0` selects. Measured on the R9700 and on Halo
+    /// (Qwen4-35B-A3B, tapes 2-8): the wall-clock floor prices the keys'
+    /// record windows (R9700 13-28 ms, Halo 29-47 ms, against ~10.5 / ~26 ms
+    /// replayed), so near-tied depths flip and it explores deeper row counts
+    /// on them (on the R9700 it also retires prose); with the floor off the
+    /// retained windows beat AR on every measured domain, prose included.
+    /// Latched before the request's first plan; `configure_request` re-arms
+    /// the flag for the next request.
+    fn bind_tape_floor(&mut self, gpu: &Gpu, target: &mut dyn SpecTarget) -> Result<(), String> {
+        let caps = &gpu.arch_caps;
+        if self.floor_enabled && Self::tape_floor_off_arch(caps.is_gfx1151(), caps.is_gfx1201()) {
+            let rows = 2..=self.proposal_capacity().min(self.draft_rows_cap()) + 1;
+            if Self::bundle(target)?.verify_tapes_cover_rows(gpu, rows) {
+                self.floor_enabled = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// The arches [`Self::bind_tape_floor`] turns the floor off on, each
+    /// measured with tapes 2-8: exact gfx1201 (R9700) and exact gfx1151 (Halo).
+    fn tape_floor_off_arch(is_gfx1151: bool, is_gfx1201: bool) -> bool {
+        is_gfx1151 || is_gfx1201
     }
 
     /// Every timing- or host-state-dependent decision of the next window,
@@ -9168,6 +9640,7 @@ impl Qwen4MtpDrafter {
                 stats,
                 k,
                 window_start,
+                false,
             );
             return Ok(window);
         }
@@ -9224,6 +9697,7 @@ impl Qwen4MtpDrafter {
         let mut accepted_drafts = 0usize;
         let mut drafts_verified = 0usize;
         let mut emitted_len = 0usize;
+        let mut verify_recorded = false;
         let mut sampled = self.sampled.take();
         let result = (|| -> Result<NativeOutcome, String> {
             if self.derived_margins_active() {
@@ -9291,6 +9765,8 @@ impl Qwen4MtpDrafter {
                 }
                 margins.push(margin);
                 drafts.push(input);
+                known.push(input);
+                Self::bundle(target)?.warm_ple_rows(&known);
                 let drafted = drafts.len();
                 // The actual head-step margin is causal evidence the moment it
                 // is read: store it before any prune or re-solve, so the lab
@@ -9309,10 +9785,6 @@ impl Qwen4MtpDrafter {
                 }
                 if self.derived_loop_active() && !self.derived_resolve(drafted) {
                     break;
-                }
-                if index + 1 < k_max {
-                    known.push(input);
-                    Self::bundle(target)?.warm_ple_rows(&known);
                 }
             }
             let k = drafts.len();
@@ -9336,6 +9808,10 @@ impl Qwen4MtpDrafter {
                 .scratch
                 .as_mut()
                 .ok_or_else(|| "Qwen4 native MTP verify scratch is not allocated".to_string())?;
+            let verify_serial_before = picks
+                .execution
+                .as_ref()
+                .map_or(0, |forward| forward.retained_record_serial());
             let mut target_picks = if skip_picks {
                 // Resident acceptance reads this window's logits on the
                 // device: no argmax pick is downloaded or consulted.
@@ -9355,6 +9831,11 @@ impl Qwen4MtpDrafter {
                 }
                 target_picks
             };
+            verify_recorded = picks
+                .execution
+                .as_ref()
+                .map_or(0, |forward| forward.retained_record_serial())
+                != verify_serial_before;
             // `accept`: the target-row work (penalty prepass, row downloads,
             // host distributions) apart from the verify forward.
             timers.mark(ops.gpu()?, "accept");
@@ -9366,6 +9847,9 @@ impl Qwen4MtpDrafter {
                 Some(s) => s.accept_leviathan(ops.gpu()?, picks, &drafts, false, eos)?,
                 None => accept_native_greedy(&drafts, &target_picks, Some(eos))?,
             };
+            #[cfg(feature = "reference-parity")]
+            let acceptance =
+                Self::lab_pinned_acceptance(self.lab_force_accept, acceptance, &drafts);
             accepted_drafts = acceptance.accepted;
             drafts_verified = drafts.len();
             emitted_len = acceptance.committed.len();
@@ -9429,6 +9913,19 @@ impl Qwen4MtpDrafter {
                         .map_err(|error| error.to_string())?,
                 )
             };
+            let kept_rows = target_commit_accept_len(&acceptance) + 1;
+            if kept_rows > 1
+                && kept_rows < block.len()
+                && sampled.is_some()
+                && picks.state.gdn_format().has_residual()
+                && !picks.ops_ring_eligible(target_snapshot, block.len())
+            {
+                return Err(format!(
+                    "Qwen4 native MTP: a sampled error-feedback window of {} rows has no \
+                     captured rows to keep {kept_rows} of",
+                    block.len()
+                ));
+            }
             let window = finish_native_window(
                 picks,
                 ops,
@@ -9449,6 +9946,17 @@ impl Qwen4MtpDrafter {
             )?;
             target_scratch.target_snapshot = None;
             snapshot = None;
+            // Armed exactly where the verify armed row capture
+            // (`verify_block_rows`): a local ticket over two or more rows the
+            // capture ring covers.
+            let captured_rows = match target_snapshot {
+                TargetTicket::Local(_)
+                    if block.len() >= 2 && picks.state.row_capture_rows() >= block.len() =>
+                {
+                    Some(block.len())
+                }
+                _ => None,
+            };
             self.retained = Some(RetainedWindow {
                 span: WindowSpan {
                     start: position,
@@ -9457,6 +9965,8 @@ impl Qwen4MtpDrafter {
                 },
                 target: target_snapshot,
                 head: mtp_ticket,
+                captured_rows,
+                one_row: false,
             });
             Ok(NativeOutcome::Window(window))
         })();
@@ -9497,7 +10007,14 @@ impl Qwen4MtpDrafter {
                 k_max
             };
             let stats = WindowStats::of(window, cap);
-            self.finish_floor_window(!floor_active, NativeWindow::Batched, stats, k, window_start);
+            self.finish_floor_window(
+                !floor_active,
+                NativeWindow::Batched,
+                stats,
+                k,
+                window_start,
+                verify_recorded,
+            );
         }
         if timers.enabled() {
             let window_us = synced_wall_us(ops.gpu()?, window_start);
@@ -9703,12 +10220,31 @@ impl Qwen4MtpDrafter {
                 .session_restore_boundary_hidden(ops.gpu()?, pending)
                 .map_err(|error| error.to_string())?;
         }
+        let rewind = !ops.is_mesh()
+            && start_pos > 0
+            && self.prefill_rewind == Some(start_pos)
+            && Self::bundle(target)?.session_hold_mtp_prefill_start(&prompt_tokens[..start_pos]);
         // Field borrows (not `pending_hidden()`): the batched fill below also
         // borrows `append_scratch` mutably.
         let pending = self
             .pending_hidden
             .as_ref()
             .ok_or_else(|| "Qwen4 MTP pending hidden is not allocated".to_string())?;
+        let cancel = |ops: &mut Qwen4Ops<'_>,
+                      target: &mut dyn SpecTarget|
+         -> Result<PrefillOutcome, String> {
+            let bundle = Self::bundle(target)?;
+            if rewind {
+                bundle.session_rewind_mtp_prefill(
+                    ops.gpu()?,
+                    &prompt_tokens[..start_pos],
+                    pending,
+                )?;
+            } else {
+                bundle.ops_reset(ops)?;
+            }
+            Ok(PrefillOutcome::Aborted)
+        };
         // Unfiltered: `mtp_prefill_chunk` decides per chunk whether the
         // scratch is used (batched fill, or the DET prompt fill).
         let mut batched_scratch = self.append_scratch.as_mut();
@@ -9824,8 +10360,7 @@ impl Qwen4MtpDrafter {
                 Ok(None) => {}
                 Err(error) => {
                     if aborted.get() {
-                        Self::bundle(target)?.ops_reset(ops)?;
-                        return Ok(PrefillOutcome::Aborted);
+                        return cancel(ops, target);
                     }
                     // The transaction restored target and head to the entry
                     // state; put the entry `pending` hidden back with them,
@@ -9848,8 +10383,7 @@ impl Qwen4MtpDrafter {
         }
         while pos < prompt_tokens.len() {
             if abort() {
-                Self::bundle(target)?.ops_reset(ops)?;
-                return Ok(PrefillOutcome::Aborted);
+                return cancel(ops, target);
             }
             // A chunk ends at the session cache's next snapshot boundary when
             // one lies inside the natural chunk, else at the natural chunk end.
@@ -9891,7 +10425,7 @@ impl Qwen4MtpDrafter {
                 abort,
             )?
             else {
-                return Ok(PrefillOutcome::Aborted);
+                return cancel(ops, target);
             };
             // Target and head both hold the exact state at `end` only now: a
             // due snapshot boundary is reported here, after the forward and the
@@ -10023,9 +10557,17 @@ impl Qwen4MtpDrafter {
         };
         let replay = terminal_repair_replay(window.span, window_start, window_seed, consumed);
         let bundle = Self::bundle(target)?;
+        // A sampled error-feedback window of several rows that was not
+        // captured has no exact repair (its replay would be an unarmed
+        // multi-row launch): the caller's reset path, nothing touched.
+        let fail_closed = self.repair_uses_ef_paths(bundle)
+            && window.captured_rows.is_none()
+            && !window.one_row
+            && replay.as_ref().is_some_and(|rows| rows.len() > 1);
         let usable = replay
             .as_ref()
             .is_some_and(|rows| rows.len() <= bundle.spec_verify_rows_cap())
+            && !fail_closed
             && bundle.ep_mesh().is_none()
             && bundle.state.position == window.span.end
             && bundle
@@ -10481,6 +11023,7 @@ impl MtpDrafter for Qwen4MtpDrafter {
         // window's resource pass sets them again (to the same values).
         self.bind_arch(gpu);
         self.bind_spec_rows(target)?;
+        self.bind_tape_floor(gpu, target)?;
         let rows = Self::bundle(target)?.row_exact_verify_rows(gpu);
         if self.copy_lane {
             self.row_exact_rows = rows;
@@ -10733,6 +11276,26 @@ impl MtpDrafter for Qwen4MtpDrafter {
         capacity.min(self.draft_rows_cap())
     }
 
+    fn request_proposal_capacity(&self, cfg: &SpecRequestConfig) -> usize {
+        let (row_exact, physical) = self.admission_rows;
+        let exact_drafts = row_exact.min(physical).saturating_sub(1);
+        let limit = self.explicit_mtp_k.unwrap_or(DERIVED_MAX_DRAFTS);
+        let mut width = self.max_k.min(limit).min(exact_drafts);
+        // A derived request can fall back to the incumbent after identity binding.
+        if Self::derived_requested() && !self.follower && cfg.temp.is_finite() && cfg.temp <= 1e-6 {
+            width = width.max(limit.min(exact_drafts));
+        }
+        if let (true, Some(config)) = (cfg.allow_ngram_modifier, self.ngram_config) {
+            let ngram = if self.copy_lane {
+                qwen4_ngram_take_cap(&config, row_exact)
+            } else {
+                config.n_max
+            };
+            width = width.max(ngram.min(physical.saturating_sub(1)));
+        }
+        width
+    }
+
     fn ctx_capacity(&self) -> usize {
         self.ctx_capacity
     }
@@ -10812,12 +11375,10 @@ impl MtpDrafter for Qwen4MtpDrafter {
         }
         self.stats.mtp_ngram = self.ngram_active;
         self.trace_request(&cfg);
-        let derived =
-            hipfire_config::developer_var("HIPFIRE_QWEN4_MTP_DERIVED_K").as_deref() == Ok("1");
         if let Some(scratch) = self.derived_margins.as_mut() {
             scratch.clear();
         }
-        self.derived_configure(&cfg, derived);
+        self.derived_configure(&cfg, Self::derived_requested());
         self.refresh_chooser_capacity();
         self.push_replay(ReplayOp::Configure(cfg));
     }
@@ -10854,6 +11415,7 @@ pub fn build_qwen4_mtp_speculator(
     think_close: Option<u32>,
     ngram: Option<NgramModConfig>,
     copy_lane: bool,
+    admission_rows: (usize, usize),
     gdn: crate::GdnStateFormat,
     measured_load_identity: Option<
         std::sync::Arc<crate::measured_identity::Qwen4MeasuredLoadIdentity>,
@@ -10865,6 +11427,9 @@ pub fn build_qwen4_mtp_speculator(
         .with_copy_lane(copy_lane)
         .with_sampled_allowed(qwen4_mtp_sampled_allowed(gdn))
         .with_measured_load_identity(measured_load_identity);
+    drafter.admission_rows = admission_rows;
+    (drafter.row_exact_rows, drafter.spec_rows_cap) = admission_rows;
+    drafter.verify_row_limit = drafter.row_exact_rows;
     drafter.think_close = think_close;
     Box::new(MtpSpeculator::new(drafter))
 }
@@ -10999,7 +11564,7 @@ pub(crate) fn mtp_batched_fill_enabled() -> bool {
 /// Whether this GPU's prompt fill wants the Append scratch: batched fill on,
 /// or the DET prompt fill in force (exact gfx1151, which uses the scratch even
 /// with batched fill off). The head's own support
-/// ([`Qwen4Bundle::mtp_append_rows_supported`]) still applies.
+/// ([`Qwen4Bundle::mtp_append_route`]) still applies.
 pub(crate) fn mtp_fill_scratch_wanted(gpu: &Gpu) -> bool {
     mtp_batched_fill_enabled() || mtp_append_det_enabled(gpu)
 }
@@ -11613,6 +12178,21 @@ mod tests {
         drafter.ngram_active = true;
         let pool = drafter.refuse_unsupported_under_pp().unwrap_err();
         assert!(pool.contains("n-gram"), "{pool}");
+    }
+    #[test]
+    fn naive_promoted_sampling_keeps_the_client_seed_class() {
+        let cfg = SpecRequestConfig {
+            temp: 0.8,
+            ..SpecRequestConfig::default()
+        };
+        for (request_class, seeded) in [
+            (RequestClass::SeededSampled, true),
+            (RequestClass::UnseededSampled, false),
+        ] {
+            let sampling = naive_promoted_sampling(&cfg, request_class);
+            assert_eq!(sampling.seeded, seeded);
+            assert_eq!(sampling.request_class(), request_class);
+        }
     }
     use crate::reference_mtp::MtpQsaGeometry;
     use hipfire_runtime::spec_sampling::sample_residual;
@@ -12762,6 +13342,7 @@ mod tests {
             None,
             None,
             false,
+            (8, usize::MAX),
             GdnStateFormat::Q8Ef,
             None,
         );
@@ -12784,14 +13365,47 @@ mod tests {
         let plain = Qwen4MtpDrafter::new(3, 4096, None);
         assert!(plain.sampled_enabled);
         for gdn in [GdnStateFormat::Q8, GdnStateFormat::F32] {
-            let speculator =
-                build_qwen4_mtp_speculator(3, None, 4096, None, None, None, false, gdn, None);
+            let speculator = build_qwen4_mtp_speculator(
+                3,
+                None,
+                4096,
+                None,
+                None,
+                None,
+                false,
+                (8, usize::MAX),
+                gdn,
+                None,
+            );
             assert!(speculator.supports_temp_verify(), "{gdn:?}");
             assert!(!speculator.requires_greedy(), "{gdn:?}");
             let gated = Qwen4MtpDrafter::new(3, 4096, None)
                 .with_sampled_allowed(qwen4_mtp_sampled_allowed(gdn));
             assert_eq!(gated.sampled_enabled, plain.sampled_enabled, "{gdn:?}");
         }
+    }
+
+    #[test]
+    fn admission_width_belongs_to_the_incoming_request() {
+        let mut drafter = Qwen4MtpDrafter::new(2, 512, None)
+            .with_ngram(Some(qwen4_ngram_mod_config((2, 2, 7)).unwrap()))
+            .with_copy_lane(true);
+        let native = SpecRequestConfig {
+            temp: 0.8,
+            ..SpecRequestConfig::default()
+        };
+        let ngram = SpecRequestConfig {
+            allow_ngram_modifier: true,
+            ..native
+        };
+        assert_eq!(drafter.request_proposal_capacity(&ngram), 7);
+        drafter.configure_request(ngram);
+        assert_eq!(drafter.proposal_capacity(), 7);
+        assert_eq!(drafter.request_proposal_capacity(&native), 2);
+        assert_eq!(drafter.proposal_capacity(), 7);
+        drafter.configure_request(native);
+        assert_eq!(drafter.proposal_capacity(), 2);
+        assert_eq!(drafter.request_proposal_capacity(&ngram), 7);
     }
 
     #[test]
@@ -12806,7 +13420,7 @@ mod tests {
         for drafter in [&mut leader, &mut replica] {
             drafter.floor.seed_calibrated(1_000_000.0);
             drafter.floor_observe_native(false, NativeWindow::Interleaved, &window, 10.0, 1);
-            assert!(!drafter.floor_observe_external_window(2, 10.0, 1));
+            assert!(!drafter.floor_observe_external_window(2, 10.0, 1, false));
         }
         assert_eq!(leader.floor.diagnostics().observed, 2);
         assert_eq!(replica.floor.diagnostics().observed, 0);
@@ -13389,8 +14003,8 @@ mod tests {
     fn floor_optout_external_windows_never_stop_takeover_or_retire() {
         let mut drafter = floor_drafter(false);
         for _ in 0..(4 * FLOOR_PROBE_WINDOWS) {
-            assert!(!drafter.floor_observe_external_window(0, f32::INFINITY, 4));
-            assert!(!drafter.floor_observe_external_window(1, 1.0e9, 4));
+            assert!(!drafter.floor_observe_external_window(0, f32::INFINITY, 4, false));
+            assert!(!drafter.floor_observe_external_window(1, 1.0e9, 4, false));
         }
         assert!(!drafter.floor.retired());
         assert_eq!(drafter.floor.diagnostics().probes, 0);
@@ -13414,6 +14028,15 @@ mod tests {
         assert_eq!(drafter.floor.diagnostics().probes, 0);
     }
 
+    /// Tape-covered requests run with the floor off on exact gfx1151 and
+    /// exact gfx1201 only; every other arch keeps the floor.
+    #[test]
+    fn tape_floor_off_arch_is_exact_gfx1151_or_gfx1201() {
+        assert!(Qwen4MtpDrafter::tape_floor_off_arch(true, false));
+        assert!(Qwen4MtpDrafter::tape_floor_off_arch(false, true));
+        assert!(!Qwen4MtpDrafter::tape_floor_off_arch(false, false));
+    }
+
     /// The first batched window a drafter runs at a drafted depth (the
     /// process's first verify at that row count, one-time kernel work
     /// included) spends a probe but is not priced; later windows at that
@@ -13428,6 +14051,18 @@ mod tests {
         assert_eq!(drafter.floor.diagnostics().batched[3], (0.0, 0.0));
         assert_eq!(drafter.floor.diagnostics().fit, [0.0; 5]);
         assert_eq!(drafter.floor.diagnostics().probes, 1);
+        let recorded = window(3, 3);
+        drafter.finish_floor_window(
+            false,
+            NativeWindow::Batched,
+            WindowStats::of(&recorded, 3),
+            7,
+            Instant::now(),
+            true,
+        );
+        drafter.price_floor_window(60_000.0);
+        assert_eq!(drafter.floor.diagnostics().batched[3], (0.0, 0.0));
+        assert_eq!(drafter.floor.diagnostics().probes, 2);
         drafter.floor_observe_native(false, NativeWindow::Batched, &window(3, 3), 75_000.0, 7);
         assert_eq!(drafter.floor.diagnostics().batched[3], (75_000.0, 1.0));
         drafter.floor_observe_native(false, NativeWindow::Interleaved, &window(1, 2), 40_000.0, 7);
@@ -13459,7 +14094,7 @@ mod tests {
         drafter.floor.observe_calibration(30.0, &bad);
         let mut stopped = false;
         for _ in 0..30 {
-            if drafter.floor_observe_external_window(1, 1.0e9, 4) {
+            if drafter.floor_observe_external_window(1, 1.0e9, 4, false) {
                 stopped = true;
                 break;
             }
@@ -14600,7 +15235,7 @@ mod tests {
                     drafts_generated: candidates.len(),
                 };
                 let us = halo_takeover_us(candidates.len());
-                drafter.finish_takeover(&window, us);
+                drafter.finish_takeover(&window, us, false);
                 let take = candidates.len();
                 (
                     CopyWindow::Takeover {
@@ -15058,13 +15693,49 @@ mod tests {
         drafter.copy_lane = true;
         drafter.floor.observe_calibration(ar, &drafter.agreement);
         for _ in 0..3 {
-            drafter.floor_observe_external_window(8, 90_000.0, 7);
+            drafter.floor_observe_external_window(8, 90_000.0, 7, false);
         }
         let decay = drafter.floor.diagnostics().decay;
         let (sum, windows) = drafter.floor.diagnostics().external_depth[7];
         assert!((windows - (1.0 + decay)).abs() < 1e-5, "{windows}");
         assert!((sum - 90_000.0 * (1.0 + decay)).abs() < 1.0, "{sum}");
         assert_eq!(drafter.ngram_warm_depths, 1 << 7);
+    }
+
+    #[test]
+    fn takeover_record_or_prepare_at_a_depth_is_unpriced_but_replay_is_priced() {
+        let window = window(1, 3);
+        for copy_lane in [false, true] {
+            let mut drafter = floor_drafter(true).with_copy_lane(copy_lane);
+            drafter.floor.seed_calibrated(1_000_000.0);
+
+            // The first use keeps its existing price/warm-depth behavior.
+            drafter.finish_takeover(&window, 100_000.0, false);
+            let first = drafter.floor.diagnostics();
+            if copy_lane {
+                assert_eq!(first.external, (0.0, 0.0));
+                assert_eq!(drafter.ngram_warm_depths, 1 << 3);
+            } else {
+                assert_eq!(first.external, (100_000.0, 2.0));
+            }
+
+            // Preparing a retained record at the same depth spends a probe
+            // but must not contaminate the steady-state price.
+            drafter.finish_takeover(&window, 900_000.0, true);
+            let recorded = drafter.floor.diagnostics();
+            assert_eq!(recorded.external, first.external);
+            assert_eq!(recorded.probes, first.probes + 1);
+
+            // The same-depth replay is an ordinary priced external window.
+            drafter.finish_takeover(&window, 80_000.0, false);
+            let replay = drafter.floor.diagnostics();
+            assert!(replay.external.0 > recorded.external.0);
+            assert!(replay.external.1 > recorded.external.1);
+            assert_eq!(replay.probes, recorded.probes + 1);
+            assert_eq!(drafter.request_stats().ngram_mod_windows, 3);
+            assert_eq!(drafter.request_stats().ngram_mod_drafts, 9);
+            assert_eq!(drafter.request_stats().ngram_mod_accepted, 3);
+        }
     }
 
     /// A prompt holding `span`, and for every five-token window of
@@ -15213,12 +15884,12 @@ mod tests {
             accepted: 0,
             drafts_generated: 4,
         };
-        drafter.finish_takeover(&wasted, halo_takeover_us(4));
+        drafter.finish_takeover(&wasted, halo_takeover_us(4), false);
         assert!(
             drafter.ngram_active,
             "an unpriced takeover cannot block the lane"
         );
-        drafter.finish_takeover(&wasted, halo_takeover_us(4));
+        drafter.finish_takeover(&wasted, halo_takeover_us(4), false);
         assert!(!drafter.ngram_active && drafter.floor.retired());
         assert_eq!(drafter.request_stats().ngram_mod_windows, 2);
         assert!(drafter.request_stats().mtp_retired);

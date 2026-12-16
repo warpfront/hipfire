@@ -1378,20 +1378,28 @@ impl KernelCompiler {
             return;
         }
         let manifest = artifact.with_extension("radiowave.json");
-        let already_valid = std::fs::read(artifact)
-            .ok()
-            .zip(std::fs::read_to_string(&manifest).ok())
-            .is_some_and(|(code, encoded)| {
-                CodeObjectCertification::from_json(&code, &encoded).is_ok_and(|certification| {
-                    certification.manifest().scheduler_profile == self.scheduler_profile_for(name)
+        let is_valid = || {
+            std::fs::read(artifact)
+                .ok()
+                .zip(std::fs::read_to_string(&manifest).ok())
+                .is_some_and(|(code, encoded)| {
+                    CodeObjectCertification::from_json(&code, &encoded).is_ok_and(|certification| {
+                        certification.manifest().scheduler_profile
+                            == self.scheduler_profile_for(name)
+                    })
                 })
-            });
-        if already_valid {
+        };
+        if is_valid() {
             return;
         }
 
         let source = artifact.with_extension("hip");
         if !source.is_file() {
+            return;
+        }
+        let lock = stem_publish_lock(&manifest);
+        let _certifying = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if is_valid() {
             return;
         }
         if let Err(error) = self.certify_radiowave(name, &source, artifact, &manifest) {
@@ -2919,7 +2927,7 @@ mod tests {
             "#!/bin/sh\necho 'fake hipcc failure' >&2\nexit 1\n".to_string()
         } else {
             format!(
-                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncp \"{}\" \"$out\"\n",
+                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\n[ -n \"$out\" ] || exit 0\ncp \"{}\" \"$out\"\n",
                 blob_path.display()
             )
         };
@@ -3299,7 +3307,7 @@ mod tests {
         write_executable(
             &hipcc,
             &format!(
-                "#!/bin/sh\necho x >> \"{}\"\nsleep 0.3\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf COMPILED > \"$out\"\n",
+                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\n[ -n \"$out\" ] || exit 0\necho x >> \"{}\"\nsleep 0.3\nprintf COMPILED > \"$out\"\n",
                 calls.display()
             ),
         );

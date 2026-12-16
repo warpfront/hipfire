@@ -34,8 +34,12 @@
 //! `dflash2_terminal_stop_inside_window_repairs_on_flash_next` checks the same
 //! repair on the DFlash2 route (draft named by
 //! `HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT`): every keep inside a fully accepted
-//! window leaves the state byte-equal to the same rows forced in the repair's
-//! grouping (the replay as one block, then the flush row).
+//! window leaves the state byte-equal to the same history as AR decodes it
+//! and continues with AR's tokens.
+//!
+//! `dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next` checks the
+//! same on an engine-loop DFlash2 lane: the lane trims its window to the stop
+//! and its record continues on the resident state.
 //!
 //! Each test loads Flash-Next (tens of GiB of pinned host memory), so run them
 //! one per process thread and only inside a fabric hold that declares that
@@ -71,14 +75,18 @@ use hipfire_arch_qwen4::bundle::{session_snapshot_bytes, Qwen4Bundle};
 use hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter;
 use hipfire_arch_qwen4::{admit_hfqm_artifact, GdnStateFormat, Qwen4KvBackend, Qwen4StateFormat};
 use hipfire_runtime::arch_model::ArchModel;
+use hipfire_runtime::batch_exact::RequestClass;
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::{HfqFile, HfqModelSource};
+use hipfire_runtime::mesh_family::{LaneWindow, MeshLanes};
 use hipfire_runtime::model_source::SourcePayload;
+use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::serve_contract::CacheDomain;
 use hipfire_runtime::session_cache::{SessionCache, SessionRoute, SessionState, SnapshotParts};
-use hipfire_runtime::spec::{MtpDrafter, SpecStep, SpecTarget, Speculator};
+use hipfire_runtime::spec::{MtpDrafter, SpecAdvance, SpecStep, SpecTarget, Speculator};
 use hipfire_runtime::tokenizer::Tokenizer;
 use hipfire_runtime::weight_store::{fulfill_manifest_from_payloads, WeightOrigin};
+use rdna_compute::gdn_stream::GdnScanAlgorithm;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -170,29 +178,55 @@ fn assert_resolved_gdn_state(bundle: &Qwen4Bundle, request: &str, state_format: 
 }
 
 /// SHA-256 of every part of the live state at `position` on `route`: the
-/// metadata, each fixed part, then the valid rows of each row stream.
+/// metadata, each fixed part, then the valid rows of each row stream. A GDN
+/// stream carry's pending tiles digest only their first `pending_rows` rows:
+/// the rows past them are dead (whatever an earlier forward left there) and
+/// never read before they are rewritten.
 fn state_digests(
     bundle: &mut Qwen4Bundle,
     gpu: &mut Gpu,
     route: SessionRoute,
     position: usize,
 ) -> Vec<[u8; 32]> {
-    let recurrent_bytes: Vec<usize> = bundle
-        .state
-        .gdn
-        .iter()
-        .map(|layer| layer.recurrent.byte_size())
-        .collect();
+    // Per GDN layer: its first fixed part (the recurrent state) and size, and
+    // the live byte ranges of its carry's pending tiles, by buffer.
+    let mut first_part = 0;
+    let mut recurrent = Vec::new();
+    let mut live_ranges = Vec::new();
+    for layer in &bundle.state.gdn {
+        recurrent.push((first_part, layer.recurrent.byte_size()));
+        first_part += 2 + usize::from(layer.ef_residual.is_some());
+        if let Some(carry) = &layer.carry {
+            // tile_entry, pending_conv, pending_params.
+            first_part += 3;
+            // The WY16 tiles are row-major `[micro_rows, ..]` (conv) and
+            // `[2, micro_rows, ..]` (gate rows, then beta rows); other scan
+            // layouts digest whole.
+            if carry.plan.algorithm != GdnScanAlgorithm::Wy16 {
+                continue;
+            }
+            let tile = carry.plan.micro_rows;
+            let rows = carry.meta().pending_rows as usize;
+            let conv_row = carry.pending_conv.byte_size() / tile;
+            live_ranges.push((
+                std::ptr::from_ref(&carry.pending_conv.buf),
+                vec![(0, rows * conv_row)],
+            ));
+            let half = carry.pending_params.byte_size() / 2;
+            let params_row = half / tile;
+            live_ranges.push((
+                std::ptr::from_ref(&carry.pending_params.buf),
+                vec![(0, rows * params_row), (half, rows * params_row)],
+            ));
+        }
+    }
     let SnapshotParts { meta, layout } =
         SessionState::snapshot_parts(bundle, route, position).expect("state parts");
-    // Fixed parts are `[recurrent, conv]` per GDN layer first: the digested
-    // recurrent bytes are exactly the resolved format's state.
-    for (layer, bytes) in recurrent_bytes.iter().enumerate() {
+    // The digested recurrent bytes are exactly the resolved format's state.
+    for (layer, &(part, bytes)) in recurrent.iter().enumerate() {
         assert_eq!(
-            layout.fixed[2 * layer].bytes,
-            *bytes,
-            "snapshot part {} is not GDN layer {layer}'s recurrent state",
-            2 * layer
+            layout.fixed[part].bytes, bytes,
+            "snapshot part {part} is not GDN layer {layer}'s recurrent state"
         );
     }
     gpu.hip.device_synchronize().expect("sync");
@@ -208,11 +242,22 @@ fn state_digests(
                 .map(|stream| (stream.buf, 0, stream.rows * stream.row_bytes)),
         );
     for (buf, offset, bytes) in ranges {
-        let mut host = vec![0u8; bytes];
-        gpu.hip
-            .memcpy_dtoh_at(&mut host, buf, offset)
-            .expect("download state part");
-        digests.push(Sha256::digest(&host).into());
+        let whole = [(offset, bytes)];
+        let spans = live_ranges
+            .iter()
+            .find(|(live, _)| std::ptr::eq(*live, buf))
+            .map_or(&whole[..], |(_, spans)| &spans[..]);
+        let mut hash = Sha256::new();
+        for &(offset, bytes) in spans {
+            let mut host = vec![0u8; bytes];
+            if bytes > 0 {
+                gpu.hip
+                    .memcpy_dtoh_at(&mut host, buf, offset)
+                    .expect("download state part");
+            }
+            hash.update(&host);
+        }
+        digests.push(hash.finalize().into());
     }
     digests
 }
@@ -511,8 +556,21 @@ fn load(turn_snapshots: bool, budget: u64, disk: Option<&Path>) -> Loaded {
         .unwrap_or_else(|| panic!("{MODEL_ENV} must name qwen3.8-flash-next-gptq3.mq4"));
     let mut hfq = HfqFile::open(&model).expect("open model");
     let tokenizer = Tokenizer::from_hfq_metadata(&hfq.metadata_json).expect("tokenizer");
-    let receipt = admit_hfqm_artifact(&hfq).expect("admission");
     let mut gpu = Gpu::init().expect("GPU");
+    // A split base (mq4-xts) keeps its PLE rows in a `.ple-q4` / `.ple-q8`
+    // sidecar beside it; an embedded-rows base resolves to itself.
+    hipfire_runtime::ple_sidecar::resolve_and_attach_ple_rows(
+        &mut hfq,
+        &model,
+        hipfire_config::memory::ple_format(),
+        &gpu.arch,
+        hipfire_runtime::ple_sidecar::ResolvePolicy {
+            derive_missing_q4: false,
+            progress: None,
+        },
+    )
+    .expect("PLE rows");
+    let receipt = admit_hfqm_artifact(&hfq).expect("admission");
     let domain = CacheDomain::for_model(&hfq, &tokenizer, None, "qwen4", gpu.device_id);
     // The loader's forward scratch plan, decided from the actual payload
     // while the mapping is readable.
@@ -552,7 +610,7 @@ fn load(turn_snapshots: bool, budget: u64, disk: Option<&Path>) -> Loaded {
     .expect("state format");
     let vocab = receipt.config.vocab_size;
     let backend = Qwen4KvBackend::automatic(&gpu);
-    let mut bundle = Qwen4Bundle::assemble_with_metadata(
+    let mut bundle = Qwen4Bundle::assemble_with_ple_rows(
         receipt.config,
         &receipt.manifest.identity.recipe,
         transaction,
@@ -560,8 +618,10 @@ fn load(turn_snapshots: bool, budget: u64, disk: Option<&Path>) -> Loaded {
         &mut gpu,
         MAX_SEQ,
         receipt.ple,
+        receipt.ple_rows,
         state_format,
         backend,
+        None,
     )
     .expect("assemble");
     bundle.set_turn_snapshots(turn_snapshots);
@@ -1366,13 +1426,14 @@ fn dflash2_window(
 }
 
 /// A terminal stop inside a fully accepted DFlash2 window on Qwen4
-/// (`Speculator::repair_terminal_prefix`: the target restores the retained
-/// pre-window ticket and replays the seed plus the first `n - 1` consumed
-/// tokens; the caller flushes the `n`-th) leaves the target state
-/// byte-identical to the same history forced in the repair's grouping (the
-/// pre-window rows one at a time, the replay as one block, then the flush
-/// row), for every keep `n` from the first row to the whole window, and the
-/// live continuation of the next turn (seed and first window) matches. It
+/// (`Speculator::repair_terminal_prefix`: the target keeps the seed plus the
+/// first `n - 1` consumed tokens of the retained window, from the verify's
+/// captured rows; the caller flushes the `n`-th) leaves the target state
+/// byte-identical to the same history as AR decodes it (every generated row
+/// through the target's decode route, the stop row through the same forced
+/// advance), for every keep `n` from the first row to the whole window, and
+/// the live continuation of the next turn (seed and first window) emits AR's
+/// tokens. It
 /// also checks the ticket's lifetime: a drafter refusal keeps it, a repair
 /// runs once, a forced advance or a target reset ends it (the target refuses
 /// and is unchanged), and the next window replaces it.
@@ -1389,6 +1450,7 @@ fn dflash2_terminal_stop_inside_window_repairs_on_flash_next() {
         mut bundle,
         mut gpu,
         tokenizer,
+        vocab,
         ..
     } = load(false, u64::MAX >> 1, None);
     let mut speculator = hipfire_runtime::dflash2_spec::build_dflash2_speculator(
@@ -1495,38 +1557,7 @@ fn dflash2_terminal_stop_inside_window_repairs_on_flash_next() {
         "the next window replaces the ticket"
     );
 
-    // Continue `history` live with `suffix`: the seed and the first window.
-    let continue_live =
-        |spec: &mut dyn Speculator, bundle: &mut Qwen4Bundle, gpu: &mut Gpu, history: &[u32]| {
-            let next: Vec<u32> = history.iter().chain(&suffix).copied().collect();
-            let seed = spec
-                .prefill(
-                    gpu,
-                    bundle,
-                    &next,
-                    &suffix,
-                    history.len(),
-                    true,
-                    None,
-                    &never,
-                )
-                .and_then(|outcome| outcome.into_first_token())
-                .expect("live continuation");
-            let w = spec
-                .step(
-                    gpu,
-                    bundle,
-                    next.len(),
-                    seed,
-                    &[seed],
-                    None,
-                    0.0,
-                    usize::MAX,
-                )
-                .expect("continuation window");
-            (seed, w.emit.to_vec())
-        };
-
+    let logits = gpu.alloc_tensor(&[vocab], DType::F32).expect("AR logits");
     let mut mismatches = Vec::new();
     for n in 1..=emit.len() {
         rerun(spec, &mut bundle, &mut gpu);
@@ -1539,56 +1570,619 @@ fn dflash2_terminal_stop_inside_window_repairs_on_flash_next() {
                 .expect("terminal flush"),
             "n {n}: the drafter advances the flush itself"
         );
-        let history: Vec<u32> = a.iter().chain(&before).chain(&emit[..n]).copied().collect();
-        let got = state_digests(&mut bundle, &mut gpu, SessionRoute::Ar, history.len());
-        let got_next = continue_live(spec, &mut bundle, &mut gpu, &history);
-
-        // Reference: the same history forced in the repair's grouping. Single
-        // rows are the DFlash2 verify's own rounding (row capture), so the
-        // pre-window rows go one at a time.
-        spec.prefill(&mut gpu, &mut bundle, &a, &a, 0, false, None, &never)
-            .expect("reference prefill");
-        // The window's rows go through as the repair runs them: the replay as
-        // one block (an unarmed multi-row block rounds unlike single rows),
-        // then the flush.
-        let replay: Vec<u32> = std::iter::once(seed)
-            .chain(emit[..n - 1].iter().copied())
-            .collect();
-        let rows = before[..before.len() - 1]
-            .iter()
-            .enumerate()
-            .map(|(i, token)| (a.len() + i, std::slice::from_ref(token)))
-            .chain([(start, replay.as_slice()), (start + n, &emit[n - 1..n])]);
-        for (position, tokens) in rows {
-            assert!(
-                spec.on_forced_advance(&mut gpu, &mut bundle, tokens, position, &never)
-                    .expect("teacher-forced rows"),
-                "n {n}: the reference advance runs on the drafter"
-            );
-        }
-        let want = state_digests(&mut bundle, &mut gpu, SessionRoute::Ar, history.len());
-        let want_next = continue_live(spec, &mut bundle, &mut gpu, &history);
-
-        let parts: Vec<usize> = (0..want.len().max(got.len()))
-            .filter(|&i| want.get(i) != got.get(i))
-            .collect();
-        println!(
-            "n {n}: history {} differing state parts {parts:?} of {}; next repaired {got_next:?} \
-             reference {want_next:?}",
-            history.len(),
-            want.len()
-        );
-        if !parts.is_empty() || got_next != want_next {
-            mismatches.push((n, parts, got_next, want_next));
+        let turn = DflashTurn {
+            prompt: &a,
+            before: &before,
+            window: &emit,
+            suffix: &suffix,
+        };
+        if let Some(mismatch) = turn.against_ar(spec, &mut bundle, &mut gpu, &logits, n) {
+            mismatches.push((n, mismatch));
         }
     }
     assert!(
         mismatches.is_empty(),
-        "a repaired DFlash2 terminal differs from the teacher-forced reference \
-         (n, differing state parts (0 = metadata), repaired next, reference next): {mismatches:?}"
+        "a repaired DFlash2 terminal differs from AR \
+         (n, differing state parts (0 = metadata), repaired next, AR next): {mismatches:?}"
     );
+    gpu.free_tensor(logits).expect("free logits");
     speculator.free(&mut gpu);
     bundle.free_gpu(&mut gpu).expect("free bundle");
+}
+
+/// A DFlash2 turn that generated `before` (ending with the window's seed)
+/// after `prompt`, then the greedy `window`; the next turn sends `suffix`.
+struct DflashTurn<'a> {
+    prompt: &'a [u32],
+    before: &'a [u32],
+    window: &'a [u32],
+    suffix: &'a [u32],
+}
+
+/// The differing state parts (0 = metadata), the live next turn (seed and
+/// first window) and the reference's next turn.
+type TurnMismatch = (Vec<usize>, (u32, Vec<u32>), (u32, Vec<u32>));
+
+/// The state digests of a turn and its next turn (seed and first window).
+type TurnEnd = (Vec<[u8; 32]>, (u32, Vec<u32>));
+
+impl DflashTurn<'_> {
+    /// The turn's history through `window[n - 1]`.
+    fn history(&self, n: usize) -> Vec<u32> {
+        self.prompt
+            .iter()
+            .chain(self.before)
+            .chain(&self.window[..n])
+            .copied()
+            .collect()
+    }
+
+    /// The turn stopped on `window[n - 1]` and the resident state holds its
+    /// history live: its state digests, then the next turn continued live
+    /// with `suffix`.
+    fn live(
+        &self,
+        spec: &mut dyn Speculator,
+        bundle: &mut Qwen4Bundle,
+        gpu: &mut Gpu,
+        n: usize,
+    ) -> TurnEnd {
+        let never = || false;
+        let history = self.history(n);
+        let got = state_digests(bundle, gpu, SessionRoute::Ar, history.len());
+        let next: Vec<u32> = history.iter().chain(self.suffix).copied().collect();
+        let seed = spec
+            .prefill(
+                gpu,
+                bundle,
+                &next,
+                self.suffix,
+                history.len(),
+                true,
+                None,
+                &never,
+            )
+            .and_then(|outcome| outcome.into_first_token())
+            .expect("live continuation");
+        let w = spec
+            .step(
+                gpu,
+                bundle,
+                next.len(),
+                seed,
+                &[seed],
+                None,
+                0.0,
+                usize::MAX,
+            )
+            .expect("continuation window");
+        (got, (seed, w.emit.to_vec()))
+    }
+
+    /// `None` when `got` and `want` agree; prints the comparison.
+    fn compare(&self, n: usize, got: TurnEnd, want: TurnEnd) -> Option<TurnMismatch> {
+        let parts: Vec<usize> = (0..want.0.len().max(got.0.len()))
+            .filter(|&i| want.0.get(i) != got.0.get(i))
+            .collect();
+        println!(
+            "n {n}: history {} differing state parts {parts:?} of {}; next repaired {:?} \
+             reference {:?}",
+            self.history(n).len(),
+            want.0.len(),
+            got.1,
+            want.1
+        );
+        (!parts.is_empty() || got.1 != want.1).then_some((parts, got.1, want.1))
+    }
+
+    /// [`Self::live`] against the same history as AR decodes it. `None`:
+    /// byte-identical state and AR's next tokens.
+    fn against_ar(
+        &self,
+        spec: &mut dyn Speculator,
+        bundle: &mut Qwen4Bundle,
+        gpu: &mut Gpu,
+        logits: &GpuTensor,
+        n: usize,
+    ) -> Option<TurnMismatch> {
+        let never = || false;
+        let history = self.history(n);
+        let got = self.live(spec, bundle, gpu, n);
+        // Reference: the same history as AR decodes it. The prompt prefill is
+        // the run's own; every generated row goes through the target's decode
+        // route one at a time (the DFlash2 verify's armed rows and the
+        // repair's captured-row rollback reproduce it row by row) and the stop
+        // row through the target's forced advance, the route the run's flush
+        // takes. Rows teacher-forced through the drafter are no AR reference:
+        // on gfx11 they take the canonical GDN prefill stream, not decode.
+        spec.prefill(
+            gpu,
+            bundle,
+            self.prompt,
+            self.prompt,
+            0,
+            false,
+            None,
+            &never,
+        )
+        .expect("reference prefill");
+        for &token in self.before.iter().chain(&self.window[..n - 1]) {
+            bundle
+                .forward_token(gpu, token, logits, None)
+                .expect("AR row");
+        }
+        SpecTarget::spec_advance(
+            bundle,
+            gpu,
+            &self.window[n - 1..n],
+            history.len() - 1,
+            false,
+            &never,
+            None,
+        )
+        .expect("reference stop row");
+        let want = state_digests(bundle, gpu, SessionRoute::Ar, history.len());
+        // Greedy speculative decoding emits AR's tokens: the same continuation
+        // as AR decodes it on the target alone. The suffix runs through the
+        // target's own forced advance (the route the drafter's continuation
+        // prefill runs it on), its pick is the seed, then greedy decode rows.
+        let seed = match SpecTarget::spec_advance(
+            bundle,
+            gpu,
+            self.suffix,
+            history.len(),
+            false,
+            &never,
+            None,
+        )
+        .expect("AR continuation prefill")
+        {
+            SpecAdvance::Ready { last_argmax, .. } => last_argmax,
+            SpecAdvance::Aborted => panic!("AR continuation prefill aborted"),
+        };
+        bundle
+            .forward_token(gpu, seed, logits, None)
+            .expect("AR continuation seed row");
+        let tokens: Vec<u32> = (0..got.1 .1.len())
+            .map(|_| {
+                bundle
+                    .forward_token_or_argmax(gpu, None, logits)
+                    .expect("AR continuation row")
+            })
+            .collect();
+        let want_next = (seed, tokens);
+        self.compare(n, got, (want, want_next))
+    }
+}
+
+/// The engine-loop lane variant of
+/// `dflash2_terminal_stop_inside_window_repairs_on_flash_next`: the request
+/// runs its DFlash2 windows in an engine lane ([`MeshLanes::park_window`],
+/// [`MeshLanes::step_windows`]). A stop on the `n`-th token of a full window
+/// trims the lane ([`MeshLanes::trim_window`], for every token but the last),
+/// and the record continues on the resident state ([`MeshLanes::unpark`],
+/// which flushes the stop row through the drafter's forced advance). For
+/// every `n` the state is byte-identical to the same history run through a
+/// lane window that ends at the stop (`n - 1` drafts), and the next turn's
+/// seed and first window are the same: the bytes do not depend on the window
+/// grouping. A lane row is not AR's decode row (`serve.batch_exact` off), so
+/// the full window's distance from AR is printed for reference only.
+///
+/// `cargo test -p hipfire-arch-qwen4 --release --test session_cache_hw --
+/// --ignored dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next`
+/// with `HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT` naming the DFlash2 draft.
+/// The control `HIPFIRE_SESSION_CACHE_LANE_TRIM=off` skips the trim and must
+/// fail.
+#[test]
+#[ignore = "needs a HIP GPU, HIPFIRE_SESSION_CACHE_MODEL and HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT"]
+fn dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next() {
+    check_full_lane_window(false);
+}
+
+/// A full commit crosses the draft's 4096-row eviction threshold. A stop
+/// after one token and a one-token follow-up still need feature row 2048.
+#[test]
+#[ignore = "needs a HIP GPU, HIPFIRE_SESSION_CACHE_MODEL and HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT"]
+fn dflash2_lane_terminal_stop_preserves_live_draft_at_eviction_boundary() {
+    check_full_lane_window(true);
+}
+
+fn check_full_lane_window(at_eviction: bool) {
+    let draft = std::env::var(DFLASH2_DRAFT_ENV)
+        .unwrap_or_else(|_| panic!("{DFLASH2_DRAFT_ENV} must name the Flash-Next DFlash2 draft"));
+    let trim = std::env::var("HIPFIRE_SESSION_CACHE_LANE_TRIM").as_deref() != Ok("off");
+    let Loaded {
+        mut bundle,
+        gpu,
+        tokenizer,
+        vocab,
+        ..
+    } = load(false, u64::MAX >> 1, None);
+    let mut gpus = Gpus::single(gpu, bundle.config.num_hidden_layers);
+    let mut speculator = hipfire_runtime::dflash2_spec::build_dflash2_speculator(
+        &mut gpus.devices[0],
+        &draft,
+        &mut bundle,
+        MAX_SEQ,
+        8,
+    )
+    .expect("DFlash2 speculator");
+    // The daemon's staging: one draft block per lane window.
+    let rows = speculator
+        .block_size()
+        .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS);
+    bundle
+        .stage_lanes_external(
+            &mut gpus.devices[0],
+            1,
+            1,
+            rows,
+            tokenizer.special_token_id("<|im_end|>"),
+        )
+        .expect("DFlash2 lanes");
+    let spec = speculator.as_mut();
+    let never = || false;
+    // The text and continuation of the singleton test.
+    let text: Vec<String> = (1..=1700).map(|i| i.to_string()).collect();
+    let a = tokenizer.encode(&text.join(", "));
+    let a = if at_eviction {
+        &a[a.len() - 4093..]
+    } else {
+        &a[..]
+    };
+    let suffix = tokenizer.encode(" And now count backwards from 50:");
+    let suffix = if at_eviction {
+        &suffix[..1]
+    } else {
+        &suffix[..]
+    };
+
+    // The request's prompt on the resident state, then its windows in lane
+    // `tag`, window `i` with at most `cap(i)` drafts, until `pick`: the
+    // window's index, the generated tokens before it (ending with its seed)
+    // and its committed tokens.
+    let lane_window = |spec: &mut dyn Speculator,
+                       bundle: &mut Qwen4Bundle,
+                       gpus: &mut Gpus,
+                       tag: u64,
+                       cap: &dyn Fn(usize) -> usize,
+                       pick: &dyn Fn(usize, &LaneWindow) -> bool| {
+        let first = spec
+            .prefill(&mut gpus.devices[0], bundle, a, a, 0, false, None, &never)
+            .and_then(|outcome| outcome.into_first_token())
+            .expect("DFlash2 prefill");
+        MeshLanes::park_window(
+            bundle,
+            gpus,
+            tag,
+            a,
+            &[first],
+            spec,
+            512,
+            RequestClass::Greedy,
+        )
+        .expect("lane park");
+        spec.reset(&mut gpus.devices[0])
+            .expect("parked drafter reset");
+        let mut stream = vec![first];
+        for index in 0..64 {
+            let window = MeshLanes::step_windows(bundle, gpus, &[(tag, cap(index))])
+                .expect("lane window")
+                .pop()
+                .expect("one lane window");
+            if pick(index, &window) {
+                return (index, stream, window.committed);
+            }
+            stream.extend_from_slice(&window.committed);
+        }
+        panic!("no DFlash2 lane window in 64 matched");
+    };
+    let whole = |_: usize| usize::MAX;
+
+    // A full window: every draft accepted.
+    let (k, before, window) = lane_window(spec, &mut bundle, &mut gpus, 0, &whole, &|_, w| {
+        w.committed.len() == rows
+    });
+    MeshLanes::free_lane(&mut bundle, 0);
+    println!(
+        "lane window {k} at {}: seed {}, committed {window:?}, trim {trim}",
+        a.len() + before.len() - 1,
+        before.last().unwrap()
+    );
+    let turn = DflashTurn {
+        prompt: a,
+        before: &before,
+        window: &window,
+        suffix,
+    };
+    let mut mismatches = Vec::new();
+    if at_eviction {
+        assert_eq!(
+            (k, window.len()),
+            (0, 8),
+            "the first commit must cross 4096"
+        );
+    }
+    let last = if at_eviction { 1 } else { window.len() };
+    for n in 1..=last {
+        if n == window.len() {
+            // No stop inside: nothing to trim, the run is its own reference.
+            // Its distance from AR (a lane row is not AR's decode row) is
+            // printed only.
+            let tag = 2 * n as u64;
+            let (_, again, w) =
+                lane_window(spec, &mut bundle, &mut gpus, tag, &whole, &|i, _| i == k);
+            assert_eq!((again, w), (before.clone(), window.clone()));
+            println!("n {n}: no trim; the lane route against AR (informational):");
+            MeshLanes::unpark(
+                &mut bundle,
+                &mut gpus,
+                tag,
+                &turn.history(n),
+                Some(&mut *spec),
+            )
+            .expect("full window record");
+            let logits = gpus.devices[0]
+                .alloc_tensor(&[vocab], DType::F32)
+                .expect("AR logits");
+            let _ = turn.against_ar(spec, &mut bundle, &mut gpus.devices[0], &logits, n);
+            gpus.devices[0].free_tensor(logits).expect("free logits");
+            continue;
+        }
+        // Run window `k` in lane `tag` with at most `drafts` drafts; its
+        // record then continues on the resident state with the first `n`
+        // committed tokens.
+        let mut lane_turn = |tag: u64, drafts: usize, trim_to: Option<usize>| {
+            let cap = |i: usize| if i == k { drafts } else { usize::MAX };
+            let (_, again, w) =
+                lane_window(spec, &mut bundle, &mut gpus, tag, &cap, &|i, _| i == k);
+            assert_eq!(
+                (again.as_slice(), w.as_slice()),
+                (
+                    before.as_slice(),
+                    &window[..drafts.min(window.len() - 1) + 1]
+                ),
+                "the rerun reproduces the window"
+            );
+            if let Some(kept) = trim_to {
+                MeshLanes::trim_window(&mut bundle, &mut gpus, tag, kept).expect("terminal trim");
+            }
+            let history = turn.history(n);
+            MeshLanes::unpark(&mut bundle, &mut gpus, tag, &history, Some(&mut *spec))
+                .map(|()| turn.live(spec, &mut bundle, &mut gpus.devices[0], n))
+                .map_err(|error| {
+                    MeshLanes::free_lane(&mut bundle, tag);
+                    format!("unpark: {error:?}")
+                })
+        };
+        // The engine trims a full window that the request stops inside.
+        let got = match lane_turn(2 * n as u64, usize::MAX, trim.then_some(n)) {
+            Ok(got) => got,
+            Err(error) => {
+                println!("n {n}: the record does not continue: {error}");
+                mismatches.push((n, error));
+                continue;
+            }
+        };
+        let want = lane_turn(2 * n as u64 + 1, n - 1, None).expect("reference lane window");
+        if let Some(mismatch) = turn.compare(n, got, want) {
+            mismatches.push((n, format!("{mismatch:?}")));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "a trimmed DFlash2 lane terminal differs from a lane window that ends at the stop \
+         (n, differing state parts (0 = metadata), repaired next, reference next): {mismatches:?}"
+    );
+    let gpu = &mut gpus.devices[0];
+    speculator.free(gpu);
+    bundle.free_gpu(gpu).expect("free bundle");
+}
+
+/// `dflash2_lane_terminal_stop_inside_window_repairs_on_flash_next` on the
+/// paths a stop sequence takes in production: a partially accepted window
+/// (the commit rolls back to the consumed rows, then the trim rolls back
+/// again to the kept rows) on the second of two lanes in one epoch (its
+/// rows start at `row_begin > 0`), at window index 2 or later. For every
+/// keep `n` in `1..consumed` the trimmed lane's record continues with the
+/// same state and next turn as the same epoch with that lane's window capped
+/// to `n - 1` drafts (a window that ends at the stop). The control
+/// `HIPFIRE_SESSION_CACHE_LANE_TRIM=off` must fail.
+#[cfg(feature = "lab")]
+#[test]
+#[ignore = "needs a HIP GPU, HIPFIRE_SESSION_CACHE_MODEL and HIPFIRE_SESSION_CACHE_DFLASH2_DRAFT"]
+fn dflash2_lane_terminal_stop_partial_window_second_lane_on_flash_next() {
+    let draft = std::env::var(DFLASH2_DRAFT_ENV)
+        .unwrap_or_else(|_| panic!("{DFLASH2_DRAFT_ENV} must name the Flash-Next DFlash2 draft"));
+    let trim = std::env::var("HIPFIRE_SESSION_CACHE_LANE_TRIM").as_deref() != Ok("off");
+    let Loaded {
+        mut bundle,
+        gpu,
+        tokenizer,
+        ..
+    } = load(false, u64::MAX >> 1, None);
+    let mut gpus = Gpus::single(gpu, bundle.config.num_hidden_layers);
+    let mut speculator = hipfire_runtime::dflash2_spec::build_dflash2_speculator(
+        &mut gpus.devices[0],
+        &draft,
+        &mut bundle,
+        MAX_SEQ,
+        8,
+    )
+    .expect("DFlash2 speculator");
+    let rows = speculator
+        .block_size()
+        .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS);
+    let eos = tokenizer
+        .special_token_id("<|im_end|>")
+        .expect("Flash-Next EOS");
+    bundle
+        .stage_lanes_external(&mut gpus.devices[0], 2, 2, rows, Some(eos))
+        .expect("DFlash2 lanes");
+    let spec = speculator.as_mut();
+    let never = || false;
+    // Lane 0 counts (whole windows); lane 1 writes prose (partial windows).
+    let count: Vec<String> = (1..=300).map(|i| i.to_string()).collect();
+    let prompts = [
+        tokenizer.encode(&count.join(", ")),
+        tokenizer.encode(
+            "Write a detailed essay about the history of the printing press in Europe, \
+             its inventors, the spread of printed books and its effect on science and religion.\n\n",
+        ),
+    ];
+    let suffix = tokenizer.encode(" Now summarize that in one sentence:");
+
+    // Find a rejected draft on lane 1, or replay that epoch with a draft cap.
+    // Return the epoch, both streams through their seeds and the two windows.
+    type Picked = (usize, Vec<Vec<u32>>, Vec<Vec<u32>>);
+    let epochs = |spec: &mut dyn Speculator,
+                  bundle: &mut Qwen4Bundle,
+                  gpus: &mut Gpus,
+                  tags: [u64; 2],
+                  replay: Option<(usize, usize)>|
+     -> Picked {
+        let mut streams = Vec::new();
+        for (prompt, &tag) in prompts.iter().zip(&tags) {
+            let first = spec
+                .prefill(
+                    &mut gpus.devices[0],
+                    bundle,
+                    prompt,
+                    prompt,
+                    0,
+                    false,
+                    None,
+                    &never,
+                )
+                .and_then(|outcome| outcome.into_first_token())
+                .expect("DFlash2 prefill");
+            MeshLanes::park_window(
+                bundle,
+                gpus,
+                tag,
+                prompt,
+                &[first],
+                spec,
+                2048,
+                RequestClass::Greedy,
+            )
+            .expect("lane park");
+            spec.reset(&mut gpus.devices[0])
+                .expect("parked drafter reset");
+            streams.push(vec![first]);
+        }
+        for index in 0..256 {
+            let drafts = match replay {
+                Some((epoch, cap)) if epoch == index => cap,
+                _ => usize::MAX,
+            };
+            let windows =
+                MeshLanes::step_windows(bundle, gpus, &[(tags[0], usize::MAX), (tags[1], drafts)])
+                    .expect("lane epoch");
+            // A short proposal can be fully accepted. Only a shorter commit
+            // without EOS proves that a rejected draft caused the first rollback.
+            let picked = match replay {
+                Some((epoch, _)) => index == epoch,
+                None => {
+                    index >= 2
+                        && !windows[1].committed.contains(&eos)
+                        && bundle
+                            .lab_retained_window_rows(tags[1])
+                            .is_some_and(|(begin, width)| {
+                                begin > 0 && (3..width).contains(&windows[1].committed.len())
+                            })
+                }
+            };
+            if picked {
+                return (
+                    index,
+                    streams,
+                    windows.into_iter().map(|w| w.committed).collect(),
+                );
+            }
+            for (stream, w) in streams.iter_mut().zip(windows) {
+                stream.extend_from_slice(&w.committed);
+            }
+        }
+        panic!("no DFlash2 lane epoch in 256 matched");
+    };
+    let (k, before, windows) = epochs(spec, &mut bundle, &mut gpus, [0, 1], None);
+    let (row_begin, verified_rows) = bundle.lab_retained_window_rows(1).expect("retained verify");
+    let window = &windows[1];
+    assert!(row_begin > 0 && window.len() < verified_rows);
+    println!(
+        "epoch {k}: lane 1 at {}: seed {}, row_begin {row_begin}, committed {window:?} of {verified_rows} verified rows, trim {trim}",
+        prompts[1].len() + before[1].len() - 1,
+        before[1].last().unwrap()
+    );
+    MeshLanes::free_lane(&mut bundle, 0);
+    MeshLanes::free_lane(&mut bundle, 1);
+    let turn = DflashTurn {
+        prompt: &prompts[1],
+        before: &before[1],
+        window,
+        suffix: &suffix,
+    };
+    let mut mismatches = Vec::new();
+    let mut tag = 2;
+    for n in 1..window.len() {
+        // The epoch `k` with lane 1 capped to `drafts`; lane 1's record then
+        // continues on the resident state with the first `n` tokens.
+        let mut lane_turn = |drafts: usize, trim_to: Option<usize>| {
+            let tags = [tag, tag + 1];
+            tag += 2;
+            let (_, again, w) = epochs(spec, &mut bundle, &mut gpus, tags, Some((k, drafts)));
+            assert_eq!(again, before, "the rerun reproduces the history");
+            if trim_to.is_some() {
+                assert_eq!(
+                    bundle.lab_retained_window_rows(tags[1]),
+                    Some((row_begin, verified_rows))
+                );
+            }
+            assert_eq!(
+                (w[0].as_slice(), w[1].as_slice()),
+                (
+                    windows[0].as_slice(),
+                    &window[..drafts.min(window.len() - 1) + 1]
+                ),
+                "the rerun reproduces the epoch"
+            );
+            if let Some(kept) = trim_to {
+                MeshLanes::trim_window(&mut bundle, &mut gpus, tags[1], kept)
+                    .expect("terminal trim");
+            }
+            let history = turn.history(n);
+            let live =
+                MeshLanes::unpark(&mut bundle, &mut gpus, tags[1], &history, Some(&mut *spec))
+                    .map(|()| turn.live(spec, &mut bundle, &mut gpus.devices[0], n))
+                    .map_err(|error| {
+                        MeshLanes::free_lane(&mut bundle, tags[1]);
+                        format!("unpark: {error:?}")
+                    });
+            MeshLanes::free_lane(&mut bundle, tags[0]);
+            live
+        };
+        let got = match lane_turn(usize::MAX, trim.then_some(n)) {
+            Ok(got) => got,
+            Err(error) => {
+                println!("n {n}: the record does not continue: {error}");
+                mismatches.push((n, error));
+                continue;
+            }
+        };
+        let want = lane_turn(n - 1, None).expect("reference lane window");
+        if let Some(mismatch) = turn.compare(n, got, want) {
+            mismatches.push((n, format!("{mismatch:?}")));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "a trimmed partial DFlash2 lane window differs from a lane window that ends at the stop \
+         (n, differing state parts (0 = metadata), repaired next, reference next): {mismatches:?}"
+    );
+    let gpu = &mut gpus.devices[0];
+    speculator.free(gpu);
+    bundle.free_gpu(gpu).expect("free bundle");
 }
 
 #[cfg(feature = "reference-parity")]

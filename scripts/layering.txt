@@ -25,6 +25,7 @@
  0 peacemaker-cdna
  0 peacemaker-ir
  0 peacemaker-npu
+ 0 peacemaker-x86
  0 radiowave
  0 redline
  0 railgun-corpus

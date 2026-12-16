@@ -96,6 +96,10 @@ cargo build --release
 # → target/release/daemon   (from crates/hipfire-daemon/src/main.rs, [[bin]] name = "daemon")
 # No-GPU local check (cargo check + Rust tests + pytest):
 ./scripts/no-gpu-ci.sh
+# Unit tests of the crates a diff touches, of their dependents and of railgun-cert,
+# via cargo-nextest (cargo install --locked cargo-nextest), built with the `ci`
+# profile, GPU hidden; --no-rdeps skips the dependents. The full suite stays in CI:
+./scripts/dev/test-changed.py origin/beta
 # Wire the pre-commit hook once per clone (sets core.hooksPath=.githooks):
 ./scripts/install-hooks.sh
 ```
@@ -107,7 +111,9 @@ advisory in CI, but `scripts/pre-commit-ci.sh` runs both (the workspace must be
 rustfmt-clean, and clippy fails on its deny-by-default lints). A daily
 workflow refreshes `registry/v1.json`. There is no GPU CI runner yet — the
 **GPU-bound correctness/perf gates run locally** (the pre-commit hook fires the
-relevant ones when staged files match the kernel/serve/spec/pp hotspot globs).
+relevant ones when staged files match the kernel/serve/spec/pp hotspot globs;
+`HIPFIRE_PRECOMMIT_GPU=1` forces them on, any other value skips them, and they
+are off by default where the halo GPU lock (`~/.halo-gpu.lock`) exists).
 The gate suite is documented in the sections below; `scripts/gates.sh` is the
 unified wrapper. Conventions: `scripts/pre-commit-ci.sh` on the final commit
 and `cargo test -p railgun-cert` for every Rust change ([`AGENTS.md`](AGENTS.md)

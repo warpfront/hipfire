@@ -124,6 +124,20 @@ pub fn terminal_prefix_replay(window_seed: u32, consumed: &[u32]) -> SmallVec<[u
     replay
 }
 
+/// [`SpecTarget::repair_committed_prefix`] of a pure-attention target, whose
+/// verify already wrote the KV rows of every committed window token: the
+/// repaired end (`position` + `replay` rows) when `replay` fits in the window
+/// the last `commit_prefix` committed (`committed` = its `position +
+/// accept_len`, so `accept_len + 1` rows ran). `None`: nothing to repair.
+pub fn dense_terminal_repair(
+    position: usize,
+    replay_len: usize,
+    committed: usize,
+) -> Option<usize> {
+    let end = position + replay_len;
+    (replay_len > 0 && end <= committed + 1).then_some(end)
+}
+
 /// Outcome of the shared greedy accept-prefix rule ([`accept_greedy_prefix`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GreedyAccept {
@@ -480,6 +494,25 @@ pub trait SpecTarget {
         _n: usize,
     ) -> Result<GpuTensor, String> {
         Err("target does not expose a device lm_head over hidden".into())
+    }
+
+    /// A ranked draft head: enqueue the per-row top-`k` of the target's head over `n` hidden
+    /// rows into `ids` (`[n, k]` i32 stored in an F32 tensor) and `vals` (`[n, k]` F32), the
+    /// result [`lm_head_logits_device`](Self::lm_head_logits_device) followed by the raw top-K
+    /// of each row would give, without reading the whole head. `Ok(true)`: enqueued. A row the
+    /// ranked head cannot certify carries `-1` in its first id, and the caller then falls back
+    /// to the dense logits for the window. `Ok(false)` (the default): this target has no ranked
+    /// head, nothing was enqueued, the caller takes the dense logits.
+    fn lm_head_topk_ranked_device(
+        &mut self,
+        _gpu: &mut Gpu,
+        _hidden_rows: &GpuTensor,
+        _n: usize,
+        _k: usize,
+        _ids: &GpuTensor,
+        _vals: &GpuTensor,
+    ) -> Result<bool, String> {
+        Ok(false)
     }
 
     /// Like [`verify_block`](Self::verify_block), but returns the FULL per-position
@@ -1187,6 +1220,11 @@ pub trait Speculator {
     /// uses it for capacity checks and the decode-loop overflow guard.
     fn block_size(&self) -> usize;
 
+    /// Proposal margin for an incoming request, before it owns the drafter.
+    fn request_block_size(&self, _cfg: &SpecRequestConfig) -> usize {
+        self.block_size()
+    }
+
     /// The target's usable context capacity (for the loop overflow guard).
     fn ctx_capacity(&self) -> usize;
 
@@ -1817,6 +1855,11 @@ pub trait MtpDrafter {
         self.k()
     }
 
+    /// Proposal margin for admission, independent of the preceding request.
+    fn request_proposal_capacity(&self, _cfg: &SpecRequestConfig) -> usize {
+        self.proposal_capacity()
+    }
+
     /// Target context capacity (for the loop overflow guard).
     fn ctx_capacity(&self) -> usize;
 
@@ -1854,6 +1897,47 @@ pub trait MtpDrafter {
 
     /// [`Speculator::token_logits`] of this drafter. Default `None`.
     fn token_logits(&self, _index: usize) -> Option<&[f32]> {
+        None
+    }
+
+    /// Whether [`Self::mtp_ar_step`] is implemented: a target-only one-row
+    /// step that keeps every drafter-local per-position state in step with
+    /// the committed rows. [`Speculator::supports_ar_step`] forwards it, so
+    /// the spec-retire policy ([`crate::spec_retire`]) only arms for a drafter
+    /// that can carry a retired request as plain AR. Default `false`.
+    fn mtp_supports_ar_step(&self) -> bool {
+        false
+    }
+
+    /// One target-only token for a retired request: `seed` at `position`
+    /// through the target's one-row path, no draft, the drafter's committed
+    /// state advanced over that one row, returning the next token (the target's
+    /// argmax, or a draw from the request's sampling law when
+    /// [`Self::mtp_supports_sampled_ar_step`]). `emitted` is the committed
+    /// stream with `seed` last, as [`Self::mtp_step`] receives it.
+    fn mtp_ar_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+    ) -> Result<u32, String> {
+        let _ = (gpu, target, position, seed, emitted);
+        Err(format!("{}: drafter has no AR step", self.name()))
+    }
+
+    /// Whether [`Self::mtp_ar_step`] draws a temperature > 0 request with the
+    /// request's own law (see [`Speculator::supports_sampled_ar_step`]).
+    /// Default `false`: greedy AR steps only.
+    fn mtp_supports_sampled_ar_step(&self) -> bool {
+        false
+    }
+
+    /// The drafter's measured spec → AR break-even line
+    /// ([`Speculator::retire_break_even`]). Default `None`: the shared
+    /// [`crate::spec_retire::DEFAULT_BREAK_EVEN`].
+    fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
         None
     }
 }
@@ -2050,6 +2134,10 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
         // when armed), not the structural MTP head width alone.
         self.arch.proposal_capacity()
     }
+
+    fn request_block_size(&self, cfg: &SpecRequestConfig) -> usize {
+        self.arch.request_proposal_capacity(cfg)
+    }
     fn ctx_capacity(&self) -> usize {
         self.arch.ctx_capacity()
     }
@@ -2086,13 +2174,43 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
 
     /// Native MTP decides speculate-vs-AR inside its own step: Qwen4's
     /// measured floor (depth, copy and timing owner), or no AR step at all
-    /// (qwen35 MTP). The driver arms no retire policy for it.
+    /// (qwen35 MTP); the driver arms no retire policy for it. A drafter with
+    /// an AR step ([`MtpDrafter::mtp_supports_ar_step`], the Inkling committed
+    /// DSpark route) owns no floor: the driver's count-based
+    /// [`crate::spec_retire`] policy retires it through [`Speculator::ar_step`].
     fn floor_control(&mut self) -> FloorControl<'_> {
-        FloorControl::Producer
+        if self.arch.mtp_supports_ar_step() {
+            FloorControl::Unsupported
+        } else {
+            FloorControl::Producer
+        }
     }
 
     fn token_logits(&self, index: usize) -> Option<&[f32]> {
         self.arch.token_logits(index)
+    }
+
+    fn supports_ar_step(&self) -> bool {
+        self.arch.mtp_supports_ar_step()
+    }
+
+    fn ar_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+    ) -> Result<u32, String> {
+        self.arch.mtp_ar_step(gpu, target, position, seed, emitted)
+    }
+
+    fn supports_sampled_ar_step(&self) -> bool {
+        self.arch.mtp_supports_sampled_ar_step()
+    }
+
+    fn retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
+        self.arch.mtp_retire_break_even()
     }
 }
 
@@ -2527,6 +2645,17 @@ impl PldMatcher {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dense_terminal_repair_keeps_only_rows_the_window_ran() {
+        // A window at 10 committed accept_len 3: rows 10..=13 ran.
+        assert_eq!(dense_terminal_repair(10, 2, 13), Some(12));
+        assert_eq!(dense_terminal_repair(10, 4, 13), Some(14));
+        assert_eq!(dense_terminal_repair(10, 5, 13), None);
+        assert_eq!(dense_terminal_repair(10, 0, 13), None);
+        // The state moved on (reset): its committed end sits before the window.
+        assert_eq!(dense_terminal_repair(10, 1, 0), None);
+    }
+
     // Locks the load-bearing loop contract: the daemon advances `position` by
     // `emit.len()`, NOT by `accepted`. For a chain window that accepted 2 of 4
     // drafts, emit is `[d0, d1, bonus]` (len 3 = accepted + 1) and the next
@@ -2746,6 +2875,106 @@ mod tests {
         // A prompt-end descriptor is the drafter's alone to advertise: the
         // adapter forwards it, and a checkpoint position never implies one.
         assert_eq!(spec.prompt_end_checkpoint(), Some((4_096, 0xE17D)));
+    }
+
+    #[test]
+    fn mtp_adapter_forwards_the_drafters_ar_step_and_retire_line() {
+        struct Drafter {
+            ar: bool,
+            sampled_ar: bool,
+            line: Option<crate::spec_retire::BreakEven>,
+        }
+
+        impl MtpDrafter for Drafter {
+            fn mtp_prefill(
+                &mut self,
+                _gpu: &mut Gpu,
+                _target: &mut dyn SpecTarget,
+                _prompt_tokens: &[u32],
+                _fill_tokens: &[u32],
+                _start_pos: usize,
+                _cache_hit: bool,
+                _abort: &dyn Fn() -> bool,
+            ) -> Result<PrefillOutcome, String> {
+                unreachable!()
+            }
+
+            fn mtp_step(
+                &mut self,
+                _gpu: &mut Gpu,
+                _target: &mut dyn SpecTarget,
+                _position: usize,
+                _seed: u32,
+                _emitted: &[u32],
+                _k: usize,
+                _eos: u32,
+                _grammar: Option<&mut dyn SpecGrammar>,
+            ) -> Result<MtpWindow, String> {
+                unreachable!()
+            }
+
+            fn mtp_reset(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn mtp_free(self: Box<Self>, _gpu: &mut Gpu) {}
+
+            fn k(&self) -> usize {
+                4
+            }
+
+            fn ctx_capacity(&self) -> usize {
+                32_768
+            }
+
+            fn requires_greedy(&self) -> bool {
+                false
+            }
+
+            fn mtp_supports_ar_step(&self) -> bool {
+                self.ar
+            }
+
+            fn mtp_supports_sampled_ar_step(&self) -> bool {
+                self.sampled_ar
+            }
+
+            fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
+                self.line
+            }
+        }
+
+        // A drafter without an AR step keeps the producer-owned floor: the
+        // driver arms no retire policy for it.
+        let mut plain = MtpSpeculator::new(Drafter {
+            ar: false,
+            sampled_ar: false,
+            line: None,
+        });
+        assert!(!plain.supports_ar_step());
+        assert!(!plain.supports_sampled_ar_step());
+        assert_eq!(plain.retire_break_even(), None);
+        assert!(matches!(plain.floor_control(), FloorControl::Producer));
+
+        // A drafter with one is forwarded as is: the count-based retire
+        // policy owns its speculate-vs-AR decision, with the drafter's line.
+        let line = crate::spec_retire::BreakEven {
+            base: 2.0,
+            per_1k_ctx: 0.25,
+            per_row: 0.0,
+        };
+        let mut retiring = MtpSpeculator::new(Drafter {
+            ar: true,
+            sampled_ar: true,
+            line: Some(line),
+        });
+        assert!(retiring.supports_ar_step());
+        assert!(retiring.supports_sampled_ar_step());
+        assert_eq!(retiring.retire_break_even(), Some(line));
+        assert!(matches!(
+            retiring.floor_control(),
+            FloorControl::Unsupported
+        ));
     }
 
     // ── SpecEmit seam types ─────────────────────────────────────────────────

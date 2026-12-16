@@ -464,6 +464,152 @@ impl Gpu {
         result
     }
 
+    /// Gemma4 batched weighted RMSNorm for independent Q, K, and optional V
+    /// heads. `q_heads` and `kv_heads` count all tokens; each tensor is in-place.
+    pub fn gemma4_rmsnorm_qkv_f32(
+        &mut self,
+        q: &GpuTensor,
+        qw: &GpuTensor,
+        k: &GpuTensor,
+        kw: &GpuTensor,
+        v: &GpuTensor,
+        vw: Option<&GpuTensor>,
+        q_heads: usize,
+        kv_heads: usize,
+        n: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemma4_rmsnorm_f32",
+            kernels::GEMMA4_RMSNORM_F32_SRC,
+            "gemma4_rmsnorm_qkv_f32",
+        )?;
+
+        let q_ptr = q.buf.as_ptr();
+        let qw_ptr = qw.buf.as_ptr();
+        let k_ptr = k.buf.as_ptr();
+        let kw_ptr = kw.buf.as_ptr();
+        let v_ptr = v.buf.as_ptr();
+        let vw_ptr = vw.map_or(std::ptr::null_mut(), |w| w.buf.as_ptr());
+        let q_heads_val = q_heads as i32;
+        let kv_heads_val = kv_heads as i32;
+        let n_val = n as i32;
+        let eps_val = eps;
+        let v_heads = if vw.is_some() { kv_heads } else { 0 };
+        let heads = q_heads + kv_heads + v_heads;
+
+        let mut params: [*mut c_void; 10] = [
+            &q_ptr as *const _ as *mut c_void,
+            &qw_ptr as *const _ as *mut c_void,
+            &k_ptr as *const _ as *mut c_void,
+            &kw_ptr as *const _ as *mut c_void,
+            &v_ptr as *const _ as *mut c_void,
+            &vw_ptr as *const _ as *mut c_void,
+            &q_heads_val as *const _ as *mut c_void,
+            &kv_heads_val as *const _ as *mut c_void,
+            &n_val as *const _ as *mut c_void,
+            &eps_val as *const _ as *mut c_void,
+        ];
+
+        let block_size = 256u32.min(n as u32);
+        let shared_mem = block_size * 4;
+        let bytes = crate::profile::rmsnorm_bytes(heads * n);
+        let timer =
+            crate::profile::begin_timer(&self.hip, "rmsnorm", "gemma4_rmsnorm_qkv_f32", bytes);
+        let result = self.launch_maybe_blob(
+            "gemma4_rmsnorm_qkv_f32",
+            [heads as u32, 1, 1],
+            [block_size, 1, 1],
+            shared_mem,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(q_ptr);
+                b.push_ptr(qw_ptr);
+                b.push_ptr(k_ptr);
+                b.push_ptr(kw_ptr);
+                b.push_ptr(v_ptr);
+                b.push_ptr(vw_ptr);
+                b.push_i32(q_heads_val);
+                b.push_i32(kv_heads_val);
+                b.push_i32(n_val);
+                b.push_f32(eps_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// Gemma4 batched RMSNorm plus a non-aliasing residual add, byte-identical
+    /// to `rmsnorm_batched` followed by an f32 residual add.
+    /// `x`, `w`, `residual`, and `out` must not alias.
+    pub fn gemma4_rmsnorm_residual_f32(
+        &mut self,
+        x: &GpuTensor,
+        w: &GpuTensor,
+        residual: &GpuTensor,
+        out: &GpuTensor,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemma4_rmsnorm_f32",
+            kernels::GEMMA4_RMSNORM_F32_SRC,
+            "gemma4_rmsnorm_residual_f32",
+        )?;
+
+        let x_ptr = x.buf.as_ptr();
+        let w_ptr = w.buf.as_ptr();
+        let residual_ptr = residual.buf.as_ptr();
+        let out_ptr = out.buf.as_ptr();
+        let rows_val = rows as i32;
+        let n_val = n as i32;
+        let eps_val = eps;
+        let mut params: [*mut c_void; 7] = [
+            &x_ptr as *const _ as *mut c_void,
+            &w_ptr as *const _ as *mut c_void,
+            &residual_ptr as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &rows_val as *const _ as *mut c_void,
+            &n_val as *const _ as *mut c_void,
+            &eps_val as *const _ as *mut c_void,
+        ];
+
+        let block_size = 256u32.min(n as u32);
+        let shared_mem = block_size * 4;
+        let bytes = crate::profile::rmsnorm_bytes(rows * n);
+        let timer =
+            crate::profile::begin_timer(&self.hip, "rmsnorm", "gemma4_rmsnorm_residual_f32", bytes);
+        let result = self.launch_maybe_blob(
+            "gemma4_rmsnorm_residual_f32",
+            [rows as u32, 1, 1],
+            [block_size, 1, 1],
+            shared_mem,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(x_ptr);
+                b.push_ptr(w_ptr);
+                b.push_ptr(residual_ptr);
+                b.push_ptr(out_ptr);
+                b.push_i32(rows_val);
+                b.push_i32(n_val);
+                b.push_f32(eps_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// Fused sandwich post-norm + residual-add (gemma4 L4):
     ///   out[r,i] = residual[r,i] + rmsnorm(x[r,i], weight[i])
     /// Collapses the (rmsnorm_f32 -> memcpy(out<-residual) -> add_inplace_f32)
@@ -9828,5 +9974,70 @@ mod gdn_qk_head_ratio_tests {
         assert!(check_gdn_qk_head_ratio("op", 32, 2).is_ok());
         assert!(check_gdn_qk_head_ratio("op", 32, 0).is_err());
         assert!(check_gdn_qk_head_ratio("op", 30, 4).is_err());
+    }
+}
+
+#[cfg(test)]
+mod gemma4_rmsnorm_exact_tests {
+    use super::{DType, Gpu};
+
+    fn signed_values(len: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let magnitude = ((state >> 8) as f32) * (1.0 / 16_777_216.0);
+                if state & 0x8000_0000 == 0 {
+                    magnitude
+                } else {
+                    -magnitude
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151"]
+    fn gemma4_residual_norm_matches_norm_then_add_bits() {
+        const ROWS: usize = 3;
+        const N: usize = 2560;
+        const EPS: f32 = 1e-6;
+        let mut gpu = Gpu::init().expect("gpu init");
+        assert_eq!(gpu.arch, "gfx1151");
+
+        let x = signed_values(ROWS * N, 0x1357_9bdf);
+        let w = signed_values(N, 0x2468_ace1);
+        let residual = signed_values(ROWS * N, 0xfedc_ba98);
+        let x_gpu = gpu.upload_f32(&x, &[ROWS, N]).expect("upload x");
+        let w_gpu = gpu.upload_f32(&w, &[N]).expect("upload weight");
+        let residual_gpu = gpu
+            .upload_f32(&residual, &[ROWS, N])
+            .expect("upload residual");
+        let expected = gpu
+            .upload_f32(&residual, &[ROWS, N])
+            .expect("upload expected residual");
+        let norm = gpu
+            .alloc_tensor(&[ROWS, N], DType::F32)
+            .expect("alloc norm");
+        let got = gpu
+            .alloc_tensor(&[ROWS, N], DType::F32)
+            .expect("alloc fused output");
+
+        gpu.rmsnorm_batched(&x_gpu, &w_gpu, &norm, ROWS, N, EPS)
+            .expect("reference rmsnorm");
+        gpu.add_inplace_f32(&expected, &norm)
+            .expect("reference residual add");
+        gpu.gemma4_rmsnorm_residual_f32(&x_gpu, &w_gpu, &residual_gpu, &got, ROWS, N, EPS)
+            .expect("fused residual rmsnorm");
+
+        let expected = gpu.download_f32(&expected).expect("download expected");
+        let got = gpu.download_f32(&got).expect("download fused");
+        for (i, (expected, got)) in expected.iter().zip(&got).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "mismatch at element {i}: got {got:?}, expected {expected:?}"
+            );
+        }
     }
 }

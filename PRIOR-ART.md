@@ -375,6 +375,81 @@ conversations evicts rather than hits. Engines that ship a slot pool
 
 ---
 
+## 11. PeaceMaker — native ISA emitter and assembler
+
+| | |
+|---|---|
+| First ISA-layer commit (`hipfire-isa`, predecessor crate) | `9d12600595` (2026-09-25) "Add ACO post-RA text interchange" |
+| Typed AMDGPU ISA builder core                | `794f0450e4` (2026-09-25) "Add typed AMDGPU ISA builder core and fold probe" |
+| Custom ISA toolchain + shape certification   | `0a673eed3a` (2026-09-25) "Add custom ISA toolchain, shape certification and cache identity" |
+| Builder-emitted iu4 GEMM generators          | `9ac77ec74e` (2026-09-25) "hipfire-isa: builder-emitted iu4 GEMM generators (K128 control + T256 tile)" |
+| ISA audit + scheduler sweep (`peacemaker` binary) | `83369571a3` (2026-09-25) "Add peacemaker ISA audit and scheduler sweep" |
+| Crate scaffold + gfx1201 typed opcode table  | `f3af73fe45` (2026-09-26) "Scaffold peacemaker crates and gfx1201 typed opcode table" |
+| gfx1201 typed machine codec                  | `6b983fd573` (2026-09-26) "Implement gfx1201 typed machine codec and KT48 snapshot" |
+| lift / emit wiring                           | `d4eac35c31` (2026-09-26) "C7: lift_object/emit/lift_text wiring and KT48 T1-T9 integration suite" |
+| gfx1100 / gfx1151 typed ISA census           | `256d2056bf` (2026-09-28) "peacemaker: seed gfx1100 and gfx1151 typed ISA census" |
+| Typed authoring core (`peacemaker-author`)   | `e3c727c6ac` (2026-10-01) "feat(pm): M0 typed core (peacemaker-author) over the hipfire-isa builder; port iu4_v2c/iu4_v2b/iu4_gemm" |
+| PM-emitted sym IU4 MoE, gfx1151 + gfx1201    | `68d3af53ec` (2026-10-01) merge of `0480d39e5` |
+| First PM gfx942 (CDNA) kernels               | `d041f6ec0f` (2026-10-14) "peacemaker-isa kernels/cdna: first PM gfx942 kernels with HIP twins, Tier C in emulation" |
+| CPU-emulator hardware differential           | `c93e4b3645` (2026-10-22) "feat(peacemaker-rip): hardware differential for the CPU emulator" |
+| PM twin of the A3B fp8 Q-resident FA2 prefill attention | `1a17d661a3` (2026-11-06) |
+| Originator                                   | Kaden Schutt |
+| Contributors (below the 30 % threshold)      | Björn Bösel (`peacemaker-isa`, `peacemaker-author`) and others named in `git log` on the canonical paths |
+| Canonical files                              | `crates/peacemaker-isa/`, `crates/peacemaker-author/`, `crates/peacemaker-ir/`, `crates/peacemaker-lift/`, `crates/peacemaker-rip/`, `crates/peacemaker-cdna/`, `crates/peacemaker-npu/` |
+
+PeaceMaker is hipfire's own ISA-level kernel emitter and assembler. It
+began on 2026-09-25 as a typed AMDGPU instruction builder with a
+custom toolchain and per-shape certification inside `hipfire-isa`, and
+was split into the `peacemaker-*` crates on 2026-09-26. The crates
+contain:
+
+- a typed opcode table, machine codec and IR for gfx1201, later
+  extended with gfx1100, gfx1151 and gfx942 (CDNA) censuses and
+  constructors,
+- a lift path that decodes a code object into the typed IR and an emit
+  path that lowers it back to machine code,
+- `peacemaker-author`, a typed authoring layer (LDS region states,
+  rings, barriers, wait tokens, wave and workgroup scopes) over the
+  builder,
+- `peacemaker-rip`, a CPU emulator for authored kernels, with a
+  differential against hardware,
+- hipfire kernels authored through it (for example the `fa2_*`
+  attention kernels and the IU4 / MQ6 GEMM families), shipped as
+  certified code-object bundles.
+
+---
+
+## 12. Railgun — certified typed dispatch programs
+
+| | |
+|---|---|
+| First `railgun`-named commit (gfx11 boundary-cost microbenchmark) | `f6d2da4b14` (2026-09-29) |
+| E0: gfx1201 bulk DeltaNet snapshot, two-launch GDN replay         | `0d47eab94a` (2026-09-29) |
+| D8: DFlash rollback without the DeltaNet restore copy (default off) | `8a4ebe1f95` (2026-09-29) |
+| S1: `railgun`, `railgun-cert`, `railgun-corpus`, `railgun-jitcorpus` crates | `923f0f22d3` (2026-10-01) "railgun S1: offline crates from railgun/m1p 7fda2ae81 (no runtime linkage)" |
+| Runtime half (MC / MR / G0 / M1 shadow / M2 check / M1' pacing) | `3612f0b007` (2026-10-02) merge of `165f57069` |
+| `railgun::npu` (XDNA2 / AIE2P stack folded in, dark)              | `c8fb82c224` (2026-10-04) |
+| Explicit native MQ6 programs on gfx1151                           | `c53f5a62e8` (2026-10-25) — HUSRCF |
+| Pinned PM-object registration, async submit/wait, resource kinds  | `e2ddbd1bb5` (2026-11-05) |
+| Originator                                                        | Kaden Schutt |
+| Contributors (below the 30 % threshold)                           | Björn Bösel (`railgun-cert`), HUSRCF (`railgun`) |
+| Canonical files                                                   | `crates/railgun/`, `crates/railgun-cert/`, `crates/railgun-corpus/`, `crates/railgun-jitcorpus/` |
+
+Railgun is a set of crates that describe a model step as a typed
+dispatch program, certify that program against a recording inventory of
+the launch sites it replaces, and replay it. The `railgun-cert` crate
+holds the inventory and the funnel counts, `railgun-corpus` and
+`railgun-jitcorpus` hold the corpus of code objects and JIT modules a
+program may reference, and `railgun::npu` carries the NPU program path.
+The runtime half is opt-in and covers the observation (G0), shadow
+(M1), check (M2) and pacing (M1') modes. D8 and E0 are the first
+program-level changes, both byte-identical to the path they replace.
+
+Railgun is distinct from Redline (§9): Redline is the retained PM4
+capture/replay layer, and Railgun is the typed program and its
+certification.
+
+---
 
 ## Provenance verification
 

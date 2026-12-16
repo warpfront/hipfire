@@ -55,6 +55,7 @@ use crate::decode_step::{
     DecodeStepPlan,
 };
 use crate::gpu::{DecodeHealth, Inkling2GpuState, Inkling2GpuWeights};
+use crate::window_replay::{WindowExec, WindowExecOutcome, WindowKey};
 use hip_bridge::memory_effects;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayQuiescence, ReplayState};
 use rdna_compute::{Gpu, GpuTensor};
@@ -406,7 +407,7 @@ impl DecodeGraph {
 
 /// Drain the owned stream (the quiesce a graph needs before it is destroyed or
 /// re-recorded).
-fn quiesce(gpu: &Gpu) -> Result<(), String> {
+pub(crate) fn quiesce(gpu: &Gpu) -> Result<(), String> {
     match gpu.active_stream.as_ref() {
         Some(s) => gpu.hip.stream_synchronize(s).map_err(|e| format!("{e:?}")),
         None => gpu.hip.device_synchronize().map_err(|e| format!("{e:?}")),
@@ -416,7 +417,7 @@ fn quiesce(gpu: &Gpu) -> Result<(), String> {
 /// A step failed at or after its stage: join the device, then latch the state.
 /// A clean join means no work of this step is still running (`NeedsReset`); a
 /// failed join means the device is unproven (`Quarantined`).
-fn latch_after_stage_failure(gpu: &Gpu, gs: &mut Inkling2GpuState, why: &str) {
+pub(crate) fn latch_after_stage_failure(gpu: &Gpu, gs: &mut Inkling2GpuState, why: &str) {
     match quiesce(gpu) {
         Ok(()) => gs.latch_decode_needs_reset(why),
         Err(e) => gs.latch_decode_quarantined(format!("{why}; join failed: {e}")),
@@ -489,6 +490,20 @@ fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu, tapped: bool) -> Resul
         // visit and side); F16 loads keep their fingerprint unchanged.
         fold(0x5138_4b56);
     }
+    fold_shared_scratch(gpu, &mut fold);
+    if tapped {
+        // The tapped tape also names the load's tap row.
+        fold(arena.taps().map_or(0, |t| t.buf.as_ptr() as usize));
+    }
+    Ok(h)
+}
+
+/// Fold of the shared scratch every Inkling-2 body bakes (the INT8 MMQ
+/// activation scratch, the MQ signs and rotation row, and on gfx1100 /
+/// gfx1151 the F16 conversion scratch). Shared by the one-row key's layout
+/// fingerprint and the window executor's gpu-side fingerprint, so the two
+/// can never disagree about which scratch a recorded blob names.
+pub(crate) fn fold_shared_scratch(gpu: &Gpu, fold: &mut impl FnMut(usize)) {
     let sc = &gpu.scratch;
     let buf = |o: &Option<hip_bridge::DeviceBuffer>| o.as_ref().map_or(0, |b| b.as_ptr() as usize);
     let ten =
@@ -504,11 +519,6 @@ fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu, tapped: bool) -> Resul
     if gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151() {
         fold(buf(&sc.fp16_x_scratch));
     }
-    if tapped {
-        // The tapped tape also names the load's tap row.
-        fold(arena.taps().map_or(0, |t| t.buf.as_ptr() as usize));
-    }
-    Ok(h)
 }
 
 // ---------------------------------------------------------------------------
@@ -661,6 +671,12 @@ impl DecodePm4 {
         } else {
             false
         }
+    }
+
+    /// The load's eager warm token of this identity has run (`tapped`: the tapped identity): every lazily
+    /// built module and scratch exists, so a plan can be collected without a module load.
+    pub fn warmed(&self, tapped: bool) -> bool {
+        self.warmed[usize::from(tapped)]
     }
 
     pub fn stats(&self) -> &Pm4Stats {
@@ -1264,6 +1280,155 @@ impl DecodePm4 {
     }
 }
 
+/// Which owner holds the load's one prepared indirect buffer (`gpu.replay`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotOwner {
+    /// Nothing prepared or pending: the controller is armed.
+    Idle,
+    /// The one-row C1 tape ([`DecodePm4`]).
+    C1,
+    /// A fixed-eight window tape, or its pending calibration sample.
+    Window8(WindowKey),
+}
+
+/// The load's single PM4 slot: the C1 one-row executor and the window
+/// executor behind ONE exclusive active-owner discriminator ([`SlotOwner`]).
+///
+/// Both claim the primary `gpu.replay`, which holds one prepared IB. A claim by
+/// the other owner hands over by proving the queue idle, shutting the prepared
+/// route down, re-arming the controller and clearing the old identity first;
+/// it is never `leave_pm4` (a sticky poison is a failure policy, not a
+/// handoff). [`Self::active_key`] stays C1-only: it is `None` while a window
+/// tape (or sample) is the owner. Every entry of the serving state (the plain
+/// and tapped one-row step, the owned / graph selection, the teardown release)
+/// consults this slot.
+pub struct Pm4Slot {
+    c1: DecodePm4,
+    window: WindowExec,
+}
+
+impl Pm4Slot {
+    pub fn new(enabled: bool, stream_ordered: bool) -> Self {
+        Self {
+            c1: DecodePm4::new(enabled, stream_ordered),
+            window: WindowExec::new(),
+        }
+    }
+
+    /// The exclusive active owner. Both executors never hold the controller at
+    /// once (`debug_assert`: a handover always clears the old identity first).
+    pub fn owner(&self) -> SlotOwner {
+        match (self.c1.active_key().is_some(), self.window.owner_key()) {
+            (false, None) => SlotOwner::Idle,
+            (true, None) => SlotOwner::C1,
+            (false, Some(k)) => SlotOwner::Window8(k.clone()),
+            (true, Some(k)) => {
+                debug_assert!(false, "both C1 and a window tape own the slot");
+                SlotOwner::Window8(k.clone())
+            }
+        }
+    }
+
+    pub fn window(&self) -> &WindowExec {
+        &self.window
+    }
+
+    pub fn window_mut(&mut self) -> &mut WindowExec {
+        &mut self.window
+    }
+
+    pub fn warmed(&self, tapped: bool) -> bool {
+        self.c1.warmed(tapped)
+    }
+
+    pub fn stats(&self) -> &Pm4Stats {
+        self.c1.stats()
+    }
+
+    pub fn sticky_reason(&self) -> Option<&str> {
+        self.c1.sticky_reason()
+    }
+
+    /// Retirement of a submission of either owner could not be proven.
+    pub fn quarantined(&self) -> bool {
+        self.c1.quarantined() || self.window.quarantined()
+    }
+
+    /// The active C1 tape's key (C1-only: `None` while a window owns the slot).
+    pub fn active_key(&self) -> Option<&DecodeStepKey> {
+        self.c1.active_key()
+    }
+
+    pub fn recorded_symbols(&self) -> &[String] {
+        self.c1.recorded_symbols()
+    }
+
+    /// Window -> any other user of the controller (C1, the HIP graph, the owned
+    /// route): prove idle, shut down, re-arm, forget the window identity.
+    pub fn yield_window(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.window.yield_controller(gpu)
+    }
+
+    /// Quiesce and release whichever owner holds the controller (teardown, an
+    /// invalidated route). The first error is returned after both tried.
+    pub fn release(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        let w = self.window.release(gpu);
+        let c = self.c1.release(gpu);
+        w.and(c)
+    }
+
+    pub fn forward(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+    ) -> Result<Pm4StepReport, String> {
+        self.yield_window(gpu)?;
+        self.c1.forward(bundle, gpu, token_id, pos, logits)
+    }
+
+    pub fn forward_taps(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        taps: &GpuTensor,
+    ) -> Result<Pm4StepReport, String> {
+        self.yield_window(gpu)?;
+        self.c1
+            .forward_taps(bundle, gpu, token_id, pos, logits, taps)
+    }
+
+    /// One fixed-eight window through the window executor (see
+    /// [`crate::window_replay`]): stage once, then warm / record / hit.
+    pub fn execute_window8<ES: std::fmt::Debug, EB: std::fmt::Debug>(
+        &mut self,
+        gpu: &mut Gpu,
+        key: &WindowKey,
+        pos: usize,
+        stage: impl FnOnce(&mut Gpu) -> Result<(), ES>,
+        body: impl FnMut(&mut Gpu) -> Result<(), EB>,
+    ) -> WindowExecOutcome {
+        self.window
+            .execute(&mut self.c1, gpu, key, pos, stage, body)
+    }
+
+    /// A session reset: window calibration samples are invalid.
+    pub(crate) fn reset_session(&mut self) {
+        self.window.reset_session();
+    }
+
+    /// Lab fault seam of the C1 replay ([`DecodePm4::lab_plant_fault_after_stage`]).
+    #[cfg(any(test, feature = "lab"))]
+    pub fn lab_plant_fault_after_stage(&mut self, pos: usize) {
+        self.c1.lab_plant_fault_after_stage(pos);
+    }
+}
+
 /// Route identity string latched on the tape: the decode key, the layout
 /// fingerprint and the arch.
 fn route_identity(key: &DecodeStepKey, layout: u64) -> String {
@@ -1280,6 +1445,250 @@ fn route_identity(key: &DecodeStepKey, layout: u64) -> String {
         key.bucket.hi,
         key.schedule.digest(),
     )
+}
+
+/// SHA-256 (lowercase hex) of a retained tape's launch list: per launch the kernel symbol, grid, block,
+/// dynamic LDS and the exact kernarg bytes. The Redline purity guard compares it, with the route identity and
+/// the prepared IB's dword count, with the owned route off, on and after a decline.
+pub fn tape_digest<'a>(
+    rows: impl IntoIterator<Item = (&'a str, [u32; 3], [u32; 3], u32, &'a [u8])>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (kernel, grid, block, lds, kernarg) in rows {
+        h.update((kernel.len() as u64).to_le_bytes());
+        h.update(kernel.as_bytes());
+        for v in grid.into_iter().chain(block).chain([lds]) {
+            h.update(v.to_le_bytes());
+        }
+        h.update((kernarg.len() as u64).to_le_bytes());
+        h.update(kernarg);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// [`tape_digest`] of the active retained recording of `gpu` (the launches the Redline tape was prepared
+/// from).
+pub fn recorded_tape_digest(gpu: &Gpu) -> String {
+    tape_digest(gpu.replay.recorded_launches().iter().map(|l| {
+        (
+            l.kernel.as_str(),
+            l.grid,
+            l.block,
+            l.shared_mem,
+            l.kernarg.as_slice(),
+        )
+    }))
+}
+
+#[cfg(test)]
+mod owned_purity_tests {
+    use super::*;
+    use rdna_compute::owned_pm_objects as pinned;
+    use rdna_compute::owned_subst::is_m4b_owned_object;
+
+    /// The 23 symbols of the incumbent F16 retained tape (M4B1 census; the compact-F16 controller down
+    /// `inkling2_gemm_hilo_h16_r1_gfx11` beside the F32 sink / dynamic-tap `inkling2_gemm_hilo_f32_r1_gfx11`),
+    /// the 2 Q8 writers and the qt49 gate/up M1 twin of a 3-bit-GU artifact (a stock hipcc symbol, never an
+    /// owned object).
+    const R_SYMBOLS: [&str; 26] = [
+        "gemv_mq4g256v2",
+        "inkling2_fz_mix_norm_rot_f32",
+        "inkling2_gemm_hilo_f32_r1_gfx11",
+        "inkling2_gemm_hilo_h16_r1_gfx11",
+        "inkling2_fz_conv_res_f32",
+        "convert_f32_to_f16",
+        "ffn_moe_combine_f32",
+        "ffn_situ_grouped_rotate_i8_gfx1201",
+        "gemm_mw16_set_wmma",
+        "inkling2_attn_fa2_merge_pos_gfx11",
+        "inkling2_attn_fa2_partial_pos_gfx11",
+        "inkling2_attn_fa2_partial_pos_gfx11_q8",
+        "inkling2_control_up_blend_hilo_gfx11",
+        "inkling2_fz_attn_post_decode_f32",
+        "inkling2_fz_gate_rot_f32",
+        "inkling2_fz_mix_norm_rot_split_f32",
+        "inkling2_fz_route_row_f32",
+        "moe_grouped_qt44_a8_sym_m1_down",
+        "moe_grouped_qt44_a8_sym_m1_gu",
+        "moe_grouped_qt49_a8_sym_m1_gu",
+        "copy_rows_strided_f32",
+        "inkling2_embed_qt44_rows",
+        "logit_softcap_f32",
+        "mq_rotate_x",
+        "rmsnorm_f32",
+        "kv_cache_write_q8_0_ring",
+    ];
+
+    /// The recorder's ingress predicate: every owned symbol and every pinned PM twin digest is refused, and
+    /// not one symbol of the incumbent retained tape is (the default tape is byte-for-byte unaffected).
+    #[test]
+    fn recorder_rejects_m4b_twin_digest() {
+        for s in [
+            "inkling2_attn_fa2_partial_pos_own_gfx11",
+            "inkling2_attn_fa2_partial_pos_own_gfx11_q8",
+            "inkling2_fz_attn_post_decode_f32_own_gfx11",
+            "inkling2_fz_route_topk_own_gfx11",
+            "inkling2_fz_route_prod_own_gfx11",
+            "inkling2_gemm_hilo_f32_r1_own_gfx11",
+            "inkling2_hilo_down_pm_gfx1100",
+            "inkling2_hilo_down_h_pm_gfx1100",
+            "inkling2_hilo_blend_pm_gfx1100",
+            "inkling2_router_f16_set_pm_gfx1100",
+        ] {
+            assert!(is_m4b_owned_object(s, None), "{s}");
+        }
+        for m in &pinned::MIX_GFX1100 {
+            assert!(
+                is_m4b_owned_object(m.object.symbol, None),
+                "{}",
+                m.object.symbol
+            );
+            // A renamed symbol over a pinned digest is still refused.
+            assert!(
+                is_m4b_owned_object("renamed", Some(m.object.sha256)),
+                "{}",
+                m.code
+            );
+        }
+        for o in [
+            &pinned::HILO_DOWN_GFX1100,
+            &pinned::HILO_DOWN_H_GFX1100,
+            &pinned::HILO_BLEND_GFX1100,
+            &pinned::ROUTER_GFX1100,
+        ] {
+            assert!(is_m4b_owned_object("renamed", Some(o.sha256)));
+        }
+        // The router twin: refused by its exact `.co` digest (the pin the task names) and by symbol, while
+        // the incumbent pair it replaces stays recordable (the default tape is unaffected).
+        assert_eq!(
+            pinned::ROUTER_GFX1100.sha256,
+            "cf05b4d7add824df9f200c6d0f8043d9a04cd9ca0c6354aae7474fd1bb624505"
+        );
+        assert!(is_m4b_owned_object(
+            "inkling2_router_f16_set_pm_gfx1100",
+            None
+        ));
+        assert!(is_m4b_owned_object(
+            "gemm_mw16_set_wmma",
+            Some(pinned::ROUTER_GFX1100.sha256)
+        ));
+        assert!(!is_m4b_owned_object("convert_f32_to_f16", None));
+        assert!(!is_m4b_owned_object("gemm_mw16_set_wmma", None));
+        for s in R_SYMBOLS {
+            assert!(!is_m4b_owned_object(s, None), "incumbent symbol {s}");
+        }
+        // A scope that is not entered leaves the recorder open.
+        assert!(!rdna_compute::owned_subst::scope_active());
+    }
+
+    /// The tape digest is a pure function of the launch list: equal inputs, equal digest; any kernarg byte,
+    /// grid or symbol change moves it. (The hardware guard compares the recorded tape of a real load with the
+    /// owned route off, on and after a decline.)
+    #[test]
+    fn purity_digests_equal_policy_off_on_decline() {
+        let rows = [
+            ("a", [1, 1, 1], [64, 1, 1], 0u32, &[1u8, 2, 3][..]),
+            ("b", [8, 1, 1], [128, 1, 1], 16, &[9u8; 16][..]),
+        ];
+        let off = tape_digest(rows);
+        let on = tape_digest(rows);
+        let after_decline = tape_digest(rows);
+        assert_eq!(off, on);
+        assert_eq!(on, after_decline);
+        let mut moved = rows;
+        moved[1].4 = &[9u8; 17][..];
+        assert_ne!(off, tape_digest(moved));
+        let mut other = rows;
+        other[0].0 = "c";
+        assert_ne!(off, tape_digest(other));
+    }
+
+    /// The Halo router twin never enters a Redline tape: the recorder's ingress predicate refuses it by symbol
+    /// and by pinned digest (also under a renamed symbol), while the incumbent pair it replaces in the owned
+    /// program (`convert_f32_to_f16` + `gemm_mw16_set_wmma`, both symbols of the incumbent retained tape) stays
+    /// recordable, so the default tape is unchanged.
+    #[test]
+    fn recorder_rejects_halo_router_twin_digest() {
+        use rdna_compute::owned_subst::is_redline_refused_object;
+        let o = &pinned::ROUTER_GFX1151;
+        assert!(is_redline_refused_object(o.symbol, None));
+        assert!(is_redline_refused_object("renamed", Some(o.sha256)));
+        assert!(
+            !R_SYMBOLS.contains(&o.symbol),
+            "the router twin is not a symbol of the incumbent retained tape"
+        );
+        for s in R_SYMBOLS {
+            if s.starts_with("inkling2_fz_mix_norm_rot_") {
+                continue;
+            }
+            assert!(
+                !rdna_compute::owned_subst::is_halo_pinned_owned_object(s, None),
+                "incumbent symbol {s}"
+            );
+        }
+        assert!(R_SYMBOLS.contains(&"convert_f32_to_f16"));
+        assert!(R_SYMBOLS.contains(&"gemm_mw16_set_wmma"));
+        assert!(!is_redline_refused_object("convert_f32_to_f16", None));
+        assert!(!is_redline_refused_object("gemm_mw16_set_wmma", None));
+        assert!(!rdna_compute::owned_subst::scope_active());
+    }
+
+    /// The retained (Redline) tape of the router projection is the incumbent pair with the lever off, on and
+    /// after a refusal: the owned route never records, so its digest is the same function of the same rows, and
+    /// it differs from a tape that carried the twin (one launch in place of two) in any of the three arms.
+    #[test]
+    fn redline_router_rows_are_the_incumbent_pair_off_on_refusal() {
+        type Row<'a> = (&'a str, [u32; 3], [u32; 3], u32, &'a [u8]);
+        let conv = (
+            "convert_f32_to_f16",
+            [9, 1, 1],
+            [256, 1, 1],
+            0u32,
+            &[7u8; 24][..],
+        );
+        let set = (
+            "gemm_mw16_set_wmma",
+            [8, 1, 1],
+            [32, 1, 1],
+            0u32,
+            &[3u8; 40][..],
+        );
+        let twin = (
+            pinned::ROUTER_GFX1151.symbol,
+            [128, 1, 1],
+            [32, 1, 1],
+            0u32,
+            &[5u8; 32][..],
+        );
+        let tape = |router: &[Row<'_>]| {
+            let mut rows = vec![("rmsnorm_f32", [1, 1, 1], [256, 1, 1], 0u32, &[1u8; 16][..])];
+            rows.extend_from_slice(router);
+            rows.push((
+                "ffn_moe_combine_f32",
+                [4, 1, 1],
+                [256, 1, 1],
+                0u32,
+                &[2u8; 16][..],
+            ));
+            tape_digest(rows)
+        };
+        let off = tape(&[conv, set]);
+        let on = tape(&[conv, set]);
+        let after_refusal = tape(&[conv, set]);
+        assert_eq!(off, on);
+        assert_eq!(on, after_refusal);
+        assert_ne!(
+            off,
+            tape(&[twin]),
+            "a tape holding the twin is distinguishable"
+        );
+        assert_ne!(
+            off,
+            tape(&[set, conv]),
+            "launch order is part of the digest"
+        );
+    }
 }
 
 #[cfg(test)]

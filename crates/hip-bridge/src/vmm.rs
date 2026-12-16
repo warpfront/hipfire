@@ -3454,14 +3454,19 @@ mod tests {
     }
 
     /// ROCm/rocm-systems#11693 with the VA reused explicitly: one 64 MiB
-    /// reservation, and per iteration a fresh physical handle mapped at it,
-    /// filled by a kernel, copied device-to-device by the GPU, read back and
-    /// unmapped. On the in-tree amdgpu (CPU-written page tables) the remapped
-    /// VA keeps translating to the previous handle for ~1-2 ms, so without
-    /// the flush some iterations read back zeros or the previous pattern
-    /// (gfx1100 and gfx1201). The default poke detects the reuse
-    /// (`ffi::vmm_tlb`) and flushes; `HIPFIRE_VMM_TLB_POKE=0` is the control
-    /// expected to fail there. 300 iterations.
+    /// reservation and a bounded pool of three pre-created 64 MiB physical
+    /// handles (`h0`, `h1`, `h2`) so no `hipMemCreate` runs inside the reuse
+    /// loop (a `hipMemCreate` inside the loop masks the stale translation on
+    /// gfx1151). Iteration 0 maps `h0`, and iterations `1..iters` alternate
+    /// `h1` and `h2`, filling through `va`, copying device-to-device, reading
+    /// back and unmapping. On the in-tree amdgpu (CPU-written page tables) the
+    /// remapped VA keeps translating to the previous handle, so without the
+    /// flush iterations read back stale pages (gfx1100 and gfx1201), or on UMA
+    /// (gfx1151) every write through the reused VA silently clobbers `h0`.
+    /// Verifying `h0` through a fresh VA after the loop catches that silent
+    /// clobber too. The default poke detects the reuse (`ffi::vmm_tlb`) and
+    /// flushes; `HIPFIRE_VMM_TLB_POKE=0` is the control expected to fail. 300
+    /// iterations.
     #[test]
     #[ignore = "requires a HIP device with VMM support (select the card with ROCR_VISIBLE_DEVICES)"]
     fn vmm_va_reuse_reads_back_its_own_pages_hw() {
@@ -3475,6 +3480,11 @@ mod tests {
         let va = hip.mem_address_reserve(size, gran).unwrap();
         let access = [HipMemAccessDesc::read_write_device(device)];
         let copy = hip.malloc(size).unwrap();
+        let handles = [
+            hip.mem_create(size, &prop).unwrap(),
+            hip.mem_create(size, &prop).unwrap(),
+            hip.mem_create(size, &prop).unwrap(),
+        ];
         let pokes_before = crate::vmm_tlb_pokes();
         let probe = 4096;
         let offsets: Vec<usize> = (0..16)
@@ -3482,7 +3492,11 @@ mod tests {
             .collect();
         let mut corrupt = Vec::new();
         for iter in 0..iters {
-            let handle = hip.mem_create(size, &prop).unwrap();
+            let handle = if iter == 0 {
+                handles[0]
+            } else {
+                handles[1 + (iter % 2)]
+            };
             // SAFETY: `va..+size` is this test's reservation, unmapped at this
             // point; `handle` covers `size`.
             unsafe { hip.mem_map(va, size, handle) }.unwrap();
@@ -3514,19 +3528,48 @@ mod tests {
             }
             // SAFETY: mapped above, nothing in flight (synchronized).
             unsafe { hip.mem_unmap(va, size) }.unwrap();
-            // SAFETY: no mapped range references `handle` any more.
-            unsafe { hip.mem_release(handle) }.unwrap();
         }
+        // SAFETY: no mapped range references handles 1 or 2 any more.
+        unsafe { hip.mem_release(handles[1]) }.unwrap();
+        // SAFETY: no mapped range references handle 2 any more.
+        unsafe { hip.mem_release(handles[2]) }.unwrap();
+        // Verify handle 0 through a fresh, never-reused VA: on UMA (gfx1151)
+        // both writes and readbacks through `va` traverse the stale TLB, so
+        // checking handle 0 through a fresh VA catches writes redirected into
+        // handle 0 after iter 0 unmapped it.
+        let mut first_clobbered = 0usize;
+        let verify_va = hip.mem_address_reserve(size, gran).unwrap();
+        // SAFETY: `verify_va..+size` is a fresh reservation; `handles[0]` is live.
+        unsafe { hip.mem_map(verify_va, size, handles[0]) }.unwrap();
+        // SAFETY: mapped just above.
+        unsafe { hip.mem_set_access(verify_va, size, &access) }.unwrap();
+        // SAFETY: mapped read-write and outlives `first_buf`.
+        let first_buf = unsafe { DeviceBuffer::from_raw(verify_va, size) };
+        let want0 = 0x5a00_0000i32.to_ne_bytes();
+        for &off in &offsets {
+            let mut words = vec![0u8; probe];
+            hip.memcpy_dtoh_at(&mut words, &first_buf, off).unwrap();
+            first_clobbered += words
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|w| **w != want0)
+                .count();
+        }
+        // SAFETY: mapped above, synchronized.
+        unsafe { hip.mem_unmap(verify_va, size) }.unwrap();
+        // SAFETY: no mapped range references `handles[0]` any more.
+        unsafe { hip.mem_release(handles[0]) }.unwrap();
         hip.free(copy).unwrap();
         let pokes = crate::vmm_tlb_pokes() - pokes_before;
         println!(
-            "vmm_va_reuse: {} / {iters} iterations corrupted, {pokes} TLB pokes, first {:?}",
+            "vmm_va_reuse: {} / {iters} iterations corrupted, {first_clobbered} handle-0 words clobbered, {pokes} TLB pokes, first {:?}",
             corrupt.len(),
             corrupt.iter().take(5).collect::<Vec<_>>()
         );
         assert!(
-            corrupt.is_empty(),
-            "{} / {iters} iterations read stale pages through a reused VA ({pokes} pokes)",
+            corrupt.is_empty() && first_clobbered == 0,
+            "{} / {iters} iterations read stale pages and {first_clobbered} handle-0 words were clobbered through a reused VA ({pokes} pokes)",
             corrupt.len()
         );
     }
@@ -3534,27 +3577,54 @@ mod tests {
     /// A poke while a global-mode capture is open would call `hipMalloc`, which
     /// HIP refuses there and which invalidates the capture. The poke refuses
     /// instead: the map fails, and the capture still ends cleanly. Outside the
-    /// capture the same poke runs.
+    /// capture the same poke runs. Tests `Mode::Forced` on every device, and
+    /// `Mode::Auto` on covered architectures (including fresh maps on
+    /// `VMM_TLB_POKE_FRESH_ARCHS`).
     #[test]
     #[ignore = "requires a HIP device with VMM support (select the card with ROCR_VISIBLE_DEVICES)"]
     fn vmm_tlb_poke_refuses_while_a_global_capture_is_open_hw() {
         use crate::ffi::vmm_tlb;
         let (hip, device) = vmm_hw_device();
         let access = [HipMemAccessDesc::read_write_device(device)];
+        let arch = hip.get_arch(device).unwrap();
+        let covered = vmm_tlb::VMM_TLB_POKE_ARCHS.contains(&arch.as_str());
+        let fresh_arch = vmm_tlb::VMM_TLB_POKE_FRESH_ARCHS.contains(&arch.as_str());
         let stream = hip.stream_create().unwrap();
         hip.stream_begin_capture(&stream, 0).unwrap();
         let err = hip
             .vmm_tlb_poke(&access, vmm_tlb::Mode::Forced, false)
-            .expect_err("a poke inside a global capture must refuse");
+            .expect_err("a forced poke inside a global capture must refuse");
         assert_eq!(err.code, vmm_tlb::HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED);
         assert!(err.to_string().contains("refused"), "{err}");
+        if covered {
+            let err = hip
+                .vmm_tlb_poke(&access, vmm_tlb::Mode::Auto, true)
+                .expect_err("an auto reuse poke inside a global capture must refuse");
+            assert_eq!(err.code, vmm_tlb::HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            assert!(err.to_string().contains("refused"), "{err}");
+        }
+        if fresh_arch {
+            let err = hip
+                .vmm_tlb_poke(&access, vmm_tlb::Mode::Auto, false)
+                .expect_err(
+                    "an auto fresh-map poke on a guarded arch inside a capture must refuse",
+                );
+            assert_eq!(err.code, vmm_tlb::HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            assert!(err.to_string().contains("refused"), "{err}");
+        }
         let graph = hip
             .stream_end_capture(&stream)
             .expect("the refused poke must leave the capture valid");
         hip.graph_destroy(graph).unwrap();
         let before = crate::vmm_tlb_pokes();
         hip.vmm_tlb_poke(&access, vmm_tlb::Mode::Forced, false)
-            .expect("outside the capture the poke runs");
+            .expect("outside the capture the forced poke runs");
         assert_eq!(crate::vmm_tlb_pokes(), before + 1);
+        if fresh_arch {
+            let before_auto = crate::vmm_tlb_pokes();
+            hip.vmm_tlb_poke(&access, vmm_tlb::Mode::Auto, false)
+                .expect("outside the capture the auto fresh-map poke runs");
+            assert_eq!(crate::vmm_tlb_pokes(), before_auto + 1);
+        }
     }
 }

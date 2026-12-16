@@ -23,8 +23,8 @@ use hipfire_dispatch::pipeline::gated_mlp::{
 };
 use hipfire_dispatch::pipeline::sandwich::{
     KvProjection, KvRoute, ParallelMoeMlpOp, PerLayerInputOp, Rope, RopeKind, RoutedExperts,
-    RoutedScratch, SandwichAttentionOp, SandwichKv, SandwichRoute, SandwichStream, ScaleOp,
-    SoftcapOp,
+    RoutedScratch, RowLanes, SandwichAttentionOp, SandwichKv, SandwichRoute, SandwichStream,
+    ScaleOp, SoftcapOp,
 };
 use hipfire_dispatch::pipeline::{GemvInput, RowsRoute, Step};
 use hipfire_dispatch::types::RotationPlan;
@@ -270,6 +270,20 @@ pub(crate) struct Resident<'a> {
     /// Ones vector of the larger head dim (weight-less V norm).
     pub v_norm_ones: &'a GpuTensor,
     pub flash_partials: &'a GpuTensor,
+    /// Engine lanes: the caches are lane-major arenas and batch row `r` is
+    /// lane `r` (or the lane `row_lanes` names) at its own position
+    /// (`KvRoute::Lanes`); `None` = one position-indexed sequence.
+    pub lanes: Option<LaneKv<'a>>,
+}
+
+/// Lane layout of [`Resident::lanes`]: lane `l` owns the `capacity` rows
+/// from row `l * capacity`; rows outside `active_mask` neither write nor
+/// attend.
+#[derive(Clone, Copy)]
+pub(crate) struct LaneKv<'a> {
+    pub capacity: usize,
+    pub active_mask: u64,
+    pub row_lanes: Option<RowLanes<'a>>,
 }
 
 /// Which cache slot a layer attends, and whether it writes its own row.
@@ -526,7 +540,7 @@ pub(crate) struct ProgramBinding<'a> {
     pub resident: Resident<'a>,
     pub rows: usize,
     pub position: usize,
-    /// Per-row i32 positions (`rows > 1`).
+    /// Per-row i32 positions of a prefill or verify; decode reads `pos_buf`.
     pub positions: Option<&'a GpuTensor>,
     pub scratch: LayerScratch<'a>,
 }
@@ -542,12 +556,12 @@ impl<'a> ProgramBinding<'a> {
             residual: self.scratch.residual,
             normed: self.scratch.normed,
             out: None,
-            // One row decodes. A batch (prefill or verify share one body)
-            // takes the Wide ladder, which does not tell the two apart.
-            route: if self.rows == 1 {
-                RowsRoute::Decode
-            } else {
+            // Per-row positions select the batched route at any row count
+            // (prefill and verify share one body on the Wide ladder).
+            route: if self.positions.is_some() {
                 RowsRoute::Prefill
+            } else {
+                RowsRoute::Decode
             },
             kernels: SandwichRoute::Wide,
             bf16: None,
@@ -566,13 +580,14 @@ impl<'a> ProgramBinding<'a> {
         let geo = &self.geo;
         let r = &self.resident;
         let sc = &self.scratch;
+        let stream = self.stream();
         let (kv, attn): (&KvCache, _) = match w.layer_type {
             LayerType::Sliding => (r.kv_sliding, geo.sliding),
             LayerType::Full => (r.kv_full, geo.full),
         };
         let kv_weights = w.kv.filter(|_| kv_slot.writes);
         steps.push(Step::SandwichAttention(SandwichAttentionOp {
-            stream: self.stream(),
+            stream,
             position: self.position,
             n_heads: geo.n_heads,
             n_kv_heads: attn.n_kv_heads,
@@ -593,11 +608,20 @@ impl<'a> ProgramBinding<'a> {
                 v_cache: &kv.v_gpu[kv_slot.slot],
                 physical_cap: kv.physical_cap,
                 window: attn.window,
-                route: KvRoute::Tier {
-                    tier: kv.tier_inputs(),
-                    givens_cos: kv.givens_cos.as_ref(),
-                    givens_sin: kv.givens_sin.as_ref(),
-                    flash_partials: r.flash_partials,
+                route: match r.lanes {
+                    Some(lanes) => KvRoute::Lanes {
+                        lane_capacity: lanes.capacity,
+                        active_mask: lanes.active_mask,
+                        row_lanes: lanes.row_lanes,
+                        // Sized for 64 rows at the lane capacity (`max_seq`).
+                        flash_partials: Some(r.flash_partials),
+                    },
+                    None => KvRoute::Tier {
+                        tier: kv.tier_inputs(),
+                        givens_cos: kv.givens_cos.as_ref(),
+                        givens_sin: kv.givens_sin.as_ref(),
+                        flash_partials: r.flash_partials,
+                    },
                 },
             },
             pos_buf: r.pos_buf,
@@ -628,7 +652,7 @@ impl<'a> ProgramBinding<'a> {
             activation: Activation::GeluTanh,
             storage: MlpStorage::F32,
             output,
-            ladder: MlpLadder::SandwichWide,
+            ladder: MlpLadder::SandwichWide(stream.route),
             scratch: GatedMlpScratch {
                 gate: sc.gate,
                 up: sc.up,
@@ -649,7 +673,7 @@ impl<'a> ProgramBinding<'a> {
                     .as_ref()
                     .ok_or_else(|| format!("gemma4 layer {layer_idx}: missing MoE scratch"))?;
                 steps.push(Step::ParallelMoeMlp(ParallelMoeMlpOp {
-                    stream: self.stream(),
+                    stream,
                     mlp: mlp(MlpOutput::Write(sc.mlp_out)),
                     dense_post_norm: &moe.post_feedforward_layernorm_1,
                     post_norm: w.post_ffn_norm,
@@ -678,7 +702,7 @@ impl<'a> ProgramBinding<'a> {
                 .as_ref()
                 .ok_or_else(|| format!("gemma4 layer {layer_idx}: missing PLE scratch"))?;
             steps.push(Step::PerLayerInput(PerLayerInputOp {
-                stream: self.stream(),
+                stream,
                 layer: layer_idx,
                 layer_width: geo.ple_width,
                 n_layers: geo.n_layers,

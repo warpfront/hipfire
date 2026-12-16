@@ -623,28 +623,26 @@ fn stream_weights(
     let final_norm = upload_vec_f32(gpu, src, "norm.weight", h, true)?;
     let dense = load_dense(gpu, src, cfg)?;
 
-    // Vision tower, when the checkpoint has one.
-    let vision = if vision_mode != "off"
-        && cfg.vision.is_some()
-        && names::read(src, "patch_embed.proj.weight", true).is_ok()
-    {
-        Some(crate::vision::load_vision_weights(
-            gpu,
-            src,
-            cfg,
-            vision_mode,
-        )?)
-    } else {
-        None
-    };
-
-    Ok(EmbedWeights {
+    let mut weights = EmbedWeights {
         embed_table,
         layers,
         final_norm,
         dense,
-        vision,
-    })
+        vision: None,
+    };
+    if vision_mode != "off"
+        && cfg.vision.is_some()
+        && names::read(src, "patch_embed.proj.weight", true).is_ok()
+    {
+        match crate::vision::load_vision_weights(gpu, src, cfg, vision_mode) {
+            Ok(vision) => weights.vision = Some(vision),
+            Err(error) => {
+                weights.free_gpu(gpu);
+                return Err(error);
+            }
+        }
+    }
+    Ok(weights)
 }
 
 impl EmbedWeights {

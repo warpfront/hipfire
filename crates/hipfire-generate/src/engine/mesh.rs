@@ -24,6 +24,8 @@ pub struct MeshForwards<'a> {
 }
 
 impl Forwards for MeshForwards<'_> {
+    /// The next prompt epoch from `rows.start`, of at most `rows.len()` rows
+    /// where the family can cut its prompt there.
     fn prefill(&mut self, rows: Range<usize>) -> Result<(usize, Option<Vec<f32>>), String> {
         if self.family.position() != rows.start {
             return Err(format!(
@@ -32,9 +34,13 @@ impl Forwards for MeshForwards<'_> {
                 self.family.position()
             ));
         }
-        let (end, logits) =
-            self.runner
-                .prompt_epoch(self.request, &mut *self.family, self.gpus, self.prompt)?;
+        let (end, logits) = self.runner.prompt_epoch(
+            self.request,
+            &mut *self.family,
+            self.gpus,
+            self.prompt,
+            rows.len(),
+        )?;
         if logits.is_some() {
             self.prompt_done = Some(Instant::now());
             self.family.reserve_decode(self.gpus, self.budget);
@@ -43,9 +49,14 @@ impl Forwards for MeshForwards<'_> {
     }
 
     fn decode(&mut self, token: Option<u32>, top1: bool) -> Result<(u32, Next), String> {
-        let (ran, out) =
-            self.runner
-                .decode_epoch(self.request, &mut *self.family, self.gpus, token, top1)?;
+        let (ran, out) = self.runner.decode_epoch(
+            self.request,
+            &mut *self.family,
+            self.gpus,
+            token,
+            top1,
+            true,
+        )?;
         let next = match out {
             DecodeOut::Top1(id) => Next::Top1(id),
             DecodeOut::Logits(row) => Next::Logits(row),

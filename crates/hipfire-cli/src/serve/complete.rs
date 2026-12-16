@@ -2788,9 +2788,12 @@ pub(crate) fn complete_request_attempt(
         None => engine_clone.generate(&generate, &mut on_event),
     };
     if let Err(error) = &gen_result {
-        if error.to_string().contains("process restart required") {
+        let error = error.to_string();
+        if error.contains("process restart required") || error.contains("unload/reload required") {
             // The daemon exits after reporting a sticky GPU fault. Reap it now
-            // so the next request respawns it instead of racing that exit.
+            // so the next request respawns it instead of racing that exit. A
+            // poisoned or quarantined load stays alive and refuses every
+            // generate; the respawn is the unload/reload it asks for.
             drop(engine_clone);
             shared
                 .runtime
@@ -3686,7 +3689,8 @@ pub(crate) fn completion_json(completion: &Completion) -> serde_json::Value {
 /// tokens; drafted/rejected spec tokens never count). Terminator policy is
 /// per arch and pinned, not unified, for 0.4.1: Qwen AR/spec/batch count the
 /// EOS token, DS4 AR/spec and LFM batch do not
-/// (`spec_usage_counts_eos_for_qwen_not_ds4`).
+/// (`spec_usage_counts_eos_for_qwen_not_ds4`). The engine loop
+/// (`generation.engine_loop = engine`) never counts it, singleton or batch.
 pub(crate) fn completion_usage(completion: &Completion) -> serde_json::Value {
     let cached_tokens = completion
         .done
@@ -3753,6 +3757,9 @@ pub(crate) fn completion_timings(completion: &Completion) -> serde_json::Value {
         "mtp_depth_offered": done.get("mtp_depth_offered"),
         "mtp_depth_reached": done.get("mtp_depth_reached"),
         "mtp_depth_accepted": done.get("mtp_depth_accepted"),
+        "dflash_lookup_windows": done.get("dflash_lookup_windows"),
+        "dflash_lookup_drafts": done.get("dflash_lookup_drafts"),
+        "dflash_lookup_accepted": done.get("dflash_lookup_accepted"),
         "mtp_copy_windows": done.get("mtp_copy_windows"),
         "mtp_copy_drafts": done.get("mtp_copy_drafts"),
         "mtp_copy_accepted": done.get("mtp_copy_accepted"),
@@ -4977,8 +4984,10 @@ mod tests {
         .unwrap();
         assert!(unsup_ok.get("thinking_enabled").is_none());
         assert!(res_unsup_ok.warnings.is_empty());
+        // An explicit effort the template does not advertise is a request error that lists
+        // the supported values (it is never mapped to the default).
         let mut qwen_unknown = serde_json::json!({});
-        let qwen_unknown_resolution = apply_http_reasoning_request(
+        let qwen_unknown_error = apply_http_reasoning_request(
             &serde_json::json!({ "reasoning_effort": "ultra" }),
             &resolved,
             &mut qwen_unknown,
@@ -4986,13 +4995,14 @@ mod tests {
             true,
             &qwen_supported,
         )
-        .unwrap();
-        assert_eq!(qwen_unknown["reasoning_effort"], "medium");
-        assert_eq!(
-            qwen_unknown_resolution.effective_effort.as_deref(),
-            Some("medium")
+        .unwrap_err()
+        .to_string();
+        assert!(
+            qwen_unknown_error.contains("'ultra'")
+                && qwen_unknown_error.contains("supported values"),
+            "{qwen_unknown_error}"
         );
-        assert!(!qwen_unknown_resolution.warnings.is_empty());
+        assert!(qwen_unknown.get("reasoning_effort").is_none());
         assert!(apply_http_reasoning_request(
             &serde_json::json!({ "max_think_tokens": 999999 }),
             &resolved,
@@ -5021,18 +5031,21 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("thinking.type") && w.contains("dropped")));
-        let mut qwen_high = serde_json::json!({});
-        let res_qhigh = apply_http_reasoning_request(
+        // `high` is not mapped to `xhigh`: the ladder lacks it, so the request is refused.
+        let high_error = apply_http_reasoning_request(
             &serde_json::json!({ "reasoning_effort": "high" }),
             &resolved,
-            &mut qwen_high,
+            &mut serde_json::json!({}),
             ReasoningContract::QwenJinja,
             true,
             &qwen_supported,
         )
-        .unwrap();
-        assert_eq!(qwen_high["reasoning_effort"], "xhigh");
-        assert!(!res_qhigh.warnings.is_empty());
+        .unwrap_err()
+        .to_string();
+        assert!(
+            high_error.contains("'high'") && high_error.contains("supported values"),
+            "{high_error}"
+        );
         let completion = Completion {
             id: "chatcmpl_test".into(),
             created: 7,
@@ -5219,12 +5232,11 @@ mod tests {
         }
     }
 
-    /// Raw-template layer stays `xhigh` when the variable is undefined; the
-    /// CLI resolver supplies a concrete `medium`, which must render exactly like
-    /// an explicit `reasoning_effort: "medium"` request and differently from
-    /// the raw (undefined) xhigh default.
+    /// Raw-template layer stays `xhigh` when the variable is undefined; on a ladder that
+    /// advertises `medium` the CLI resolver supplies it, which must render exactly like an
+    /// explicit `reasoning_effort: "medium"` request and differently from the raw default.
     #[test]
-    fn qwen_effort_resolved_medium_renders_like_explicit_medium() {
+    fn qwen_effort_unset_renders_medium_where_advertised_else_the_template_default() {
         use hipfire_config::{resolve, NamedLayer};
         use hipfire_runtime::prompt_frame::{JinjaChatFrame, Message, Role};
         use hipfire_runtime::tokenizer::Tokenizer;
@@ -5280,14 +5292,28 @@ mod tests {
             serde_json::json!({ "reasoning_effort": "medium" }),
             &builtin,
         );
+        // Qwen3.8's ladder advertises `medium`: the unset default stays `medium` and renders
+        // exactly like an explicit `medium`, differently from the raw (undefined) xhigh default.
         assert_eq!(default_req["reasoning_effort"], "medium");
         let default_render = render(&default_req);
         assert_eq!(default_render, render(&explicit_req));
         assert!(default_render.contains("[I:MEDIUM]"));
-        // Raw template default (effort undefined) is untouched: xhigh.
         let raw_render = render(&serde_json::json!({ "thinking_enabled": true }));
         assert!(raw_render.contains("[I:XHIGH]"));
         assert_ne!(default_render, raw_render);
+        // A ladder without `medium` (Qwen4-35B-A3B's) omits the variable: its own default renders.
+        let mut no_medium_req = serde_json::json!({});
+        apply_http_reasoning_request(
+            &serde_json::json!({}),
+            &builtin,
+            &mut no_medium_req,
+            saddle_core::caps::ReasoningContract::QwenJinja,
+            true,
+            &["xhigh".to_string(), "high".to_string(), "low".to_string()],
+        )
+        .unwrap();
+        assert!(no_medium_req.get("reasoning_effort").is_none());
+        assert_eq!(render(&no_medium_req), raw_render);
         // Thinking off: effort omitted, closed think block, no instructions.
         let (off_req, _) =
             qwen_effort_request(serde_json::json!({ "enable_thinking": false }), &builtin);

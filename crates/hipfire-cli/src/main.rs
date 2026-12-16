@@ -36,9 +36,9 @@ use std::os::unix::process::CommandExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
@@ -66,6 +66,7 @@ mod prefill_progress;
 mod process_identity;
 mod pull_count;
 mod pull_select;
+mod qualify;
 mod serve;
 mod setup;
 mod spill;
@@ -118,6 +119,8 @@ pub(crate) enum Commands {
     Bench(BenchArgs),
     /// SKU capacity emulation: list profiles, validate a profile, or estimate a target.
     Emu(emu::EmuArgs),
+    /// Run on-request host qualifiers (`--g4`: the veto-only G4 sentinel probe; `--owned <MODEL>`: vet a model's owned decode programs).
+    Qualify(qualify::QualifyArgs),
     /// Measure this host's GPU share for a split offload step.
     OffloadBench(OffloadBenchArgs),
     /// Measure this host's link, CPU and GPU rates and save them for the engine.
@@ -812,12 +815,16 @@ pub(crate) struct BenchArgs {
     /// Hold EOS and stop sequences inactive until this many tokens were
     /// generated (the daemon's vLLM-compatible `min_tokens`), so every measured
     /// run decodes a fixed length even on a prompt the model would end early.
-    /// Clamped to each request's own `max_tokens`. Absent leaves the request
-    /// unchanged.
+    /// Clamped to each request's own `max_tokens`. The `--concurrency` sweep
+    /// sends it on every request (warmups included) and refuses it with
+    /// `--backend slots` and `both`: the multi-slot engine has no such gate.
+    /// The daemon also refuses it on `--backend batch` routes that have no
+    /// such gate (for example the VMM lanes); that refusal fails the run at
+    /// the first warmup. Absent leaves the request unchanged.
     #[arg(long = "min-tokens")]
     min_tokens: Option<usize>,
-    /// Send this wire `seed` on every standard-bench generate request
-    /// (warmups and measured runs). Absent sends no seed.
+    /// Send this wire `seed` on every generate request (warmups and measured
+    /// runs, the `--concurrency` sweep included). Absent sends no seed.
     #[arg(long, value_name = "U64")]
     seed: Option<u64>,
     /// Sweep closed-loop concurrency levels, e.g. `1,2,4,8`: at each level K,
@@ -847,6 +854,10 @@ pub(crate) struct BenchArgs {
     /// 48 `betterbench`); request i is prompt i modulo the shape's list.
     #[arg(long, value_name = "N")]
     num_prompts: Option<usize>,
+    /// `--concurrency` system message for every conversation (overrides
+    /// `prompt.system`).
+    #[arg(long)]
+    system: Option<String>,
     /// `--concurrency` sampling temperature (default 0 `steady`, 0.7
     /// `betterbench`).
     #[arg(long)]
@@ -1078,7 +1089,16 @@ impl Paths {
 }
 
 fn main() {
-    finish_command(run());
+    if env::args_os().nth(1).as_deref() == Some(OsStr::new("__bench-parse-wire")) {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        finish_command(parse_wire_lines(
+            stdin.lock(),
+            io::BufWriter::new(stdout.lock()),
+        ));
+    } else {
+        finish_command(run());
+    }
 }
 
 fn finish_command(result: Result<()>) {
@@ -1090,9 +1110,36 @@ fn finish_command(result: Result<()>) {
     }
     if let Err(error) = result {
         eprintln!("hipfire: {error:#}");
-        std::process::exit(1);
+        let code = error
+            .downcast_ref::<qualify::QualifyExit>()
+            .map_or(1, |exit| exit.code);
+        std::process::exit(code);
     }
 }
+
+fn parse_wire_lines(mut reader: impl BufRead, mut writer: impl Write) -> Result<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        // Stop at the same read error as the live reader, but fail offline
+        // replay: a prefix cannot rule out terminals later in the sealed tape.
+        if reader
+            .read_line(&mut line)
+            .context("read complete wire tape")?
+            == 0
+        {
+            break;
+        }
+        serde_json::to_writer(
+            &mut writer,
+            &hipfire_client::parse_wire_line(&line).unwrap_or(serde_json::Value::Null),
+        )?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse_from(env::args_os().map(|argument| {
         if argument == "-md" {
@@ -1140,6 +1187,7 @@ fn run() -> Result<()> {
         Some(Commands::Ps(output)) => ps_command(&paths, output),
         Some(Commands::Bench(args)) => bench_command(&paths, args),
         Some(Commands::Emu(args)) => emu::emu_command(&paths, args),
+        Some(Commands::Qualify(args)) => qualify::qualify_command(&paths, args),
         Some(Commands::OffloadBench(args)) => offload_bench_command(&paths, args),
         Some(Commands::Calibrate(args)) => calibrate::calibrate_command(&paths, args),
         Some(Commands::Profile(args)) => profile_command(&paths, args),
@@ -2131,6 +2179,23 @@ fn pull_with_all_pins(
             args.force,
         );
     }
+    // A DFlash draft's identity manifest is a client pin keyed by the draft
+    // (`DFLASH_MANIFEST_PINS`): it rides with the paired draft, or with the
+    // draft entry itself, and installs beside it where the loader looks.
+    if let Some(manifest) =
+        hipfire_registry::dflash_manifest_in(entry, hipfire_registry::DFLASH_MANIFEST_PINS)
+    {
+        if entry.dflash.is_none() || choice.draft {
+            fetch_registry_sidecar(
+                &VerifiedCache::in_home(&paths.root),
+                "DFlash manifest",
+                manifest.repo,
+                &manifest.sidecar,
+                &paths.models.join(&manifest.sidecar.file),
+                args.force,
+            );
+        }
+    }
     // The trunk overlay and expert hot set are not registry fields: the client
     // carries their pins, keyed by the exact base artifact (`TRUNK_OVERLAY_PINS`,
     // `EXPERT_HOTSET_PINS`). A served grandfathered monolithic is a different
@@ -2653,6 +2718,11 @@ fn rm_with_sidecar_pins(
                     .map(|(other_tag, _)| other_tag.as_str())
                     .collect();
                 if keepers.is_empty() {
+                    // The draft's identity manifest goes with it.
+                    let manifest = hipfire_config::memory::dflash_manifest_path(&sidecar_path);
+                    if manifest.is_file() {
+                        targets.insert(manifest);
+                    }
                     targets.insert(sidecar_path);
                 } else {
                     kept_sidecar = Some((sidecar.file.clone(), keepers.join(", ")));
@@ -2892,6 +2962,60 @@ fn rm_with_sidecar_pins(
         eprintln!("keeping shared PLE sidecar {file}: still linked by {keepers}");
     }
     Ok(())
+}
+
+/// Stdout of a daemon-direct `hipfire run` turn.
+///
+/// A semantic-contract-v2 route (Inkling-2-Mini's message frames, the Qwen
+/// router) sends its thinking as `reasoning` events and only the answer as
+/// `token` events. The stream prints both, as `run_via_http` prints both SSE
+/// kinds; printing only `token` left a turn that spent its whole budget
+/// thinking with an empty stdout. `content` is the answer alone, as the served
+/// `message.content` (`--json`, `--no-stream`).
+struct RunStdout<W: Write> {
+    out: W,
+    stream: bool,
+    content: String,
+    /// The streamed line ended at `commit_ready`, before the commit is sent,
+    /// so later daemon stderr never lands on it.
+    line_ended: bool,
+}
+
+impl<W: Write> RunStdout<W> {
+    fn new(out: W, stream: bool) -> Self {
+        Self {
+            out,
+            stream,
+            content: String::new(),
+            line_ended: false,
+        }
+    }
+
+    fn on_event(&mut self, event: &serde_json::Value) -> std::io::Result<()> {
+        let text = event.get("text").and_then(serde_json::Value::as_str);
+        match (event.get("type").and_then(serde_json::Value::as_str), text) {
+            (Some("token"), Some(text)) => {
+                self.content.push_str(text);
+                self.print(text)?;
+            }
+            (Some("reasoning"), Some(text)) => self.print(text)?,
+            (Some("commit_ready"), _) if self.stream && !self.line_ended => {
+                writeln!(self.out)?;
+                self.out.flush()?;
+                self.line_ended = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn print(&mut self, text: &str) -> std::io::Result<()> {
+        if self.stream {
+            self.out.write_all(text.as_bytes())?;
+            self.out.flush()?;
+        }
+        Ok(())
+    }
 }
 
 fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
@@ -3190,13 +3314,9 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
         &supported_efforts,
     )?;
 
-    let mut content = String::new();
-    let stream = !args.no_stream && !args.json;
-    // End the streamed answer's line at `commit_ready`, before the commit is
-    // sent, so later daemon stderr never lands on the answer's line.
-    let mut line_ended = false;
+    let mut stdout = RunStdout::new(std::io::stdout(), !args.no_stream && !args.json);
     // Prefill progress redraws one stderr line, only on a terminal and never
-    // under `--json`; it is erased before the first token is written.
+    // under `--json`; it is erased before the first text is written.
     let mut prefill = prefill_progress::PrefillLine::new(
         !args.json && std::io::stderr().is_terminal(),
         Instant::now(),
@@ -3213,25 +3333,11 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
                     }
                 }
             }
-            Some("token") => {
+            Some("token" | "reasoning" | "commit_ready") => {
                 if let Some(erase) = prefill.clear() {
                     eprint!("{erase}");
                 }
-                if let Some(text) = event.get("text").and_then(serde_json::Value::as_str) {
-                    content.push_str(text);
-                    if stream {
-                        print!("{text}");
-                        std::io::stdout().flush()?;
-                    }
-                }
-            }
-            Some("commit_ready") if stream && !line_ended => {
-                if let Some(erase) = prefill.clear() {
-                    eprint!("{erase}");
-                }
-                println!();
-                std::io::stdout().flush()?;
-                line_ended = true;
+                stdout.on_event(event)?;
             }
             _ => {}
         }
@@ -3249,15 +3355,15 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
         println!(
             "{}",
             serde_json::to_string(&serde_json::json!({
-                "content": content,
+                "content": stdout.content,
                 "tokens": done.get("tokens").and_then(serde_json::Value::as_u64),
                 "tok_s": done.get("tok_s").and_then(serde_json::Value::as_f64),
                 "finish_reason": done.get("finish_reason"),
             }))?
         );
     } else if args.no_stream {
-        println!("{content}");
-    } else if !line_ended {
+        println!("{}", stdout.content);
+    } else if !stdout.line_ended {
         println!();
     }
     if args.stats && !args.json {
@@ -3953,6 +4059,17 @@ fn format_run_stats(tokens: Option<u64>, timings: &serde_json::Value) -> String 
         .any(|key| timings.get(key).and_then(serde_json::Value::as_bool) == Some(true));
     if (!has_route || speculative) && timings.get("tau").is_some_and(|value| !value.is_null()) {
         footer.push_str(&format!(" tau={}", metric("tau", 2)));
+    }
+    // The generic DFlash2 verbatim-copy lookup (`speculation.dflash_lookup`):
+    // present only when it is armed.
+    let count = |key: &str| timings.get(key).and_then(serde_json::Value::as_u64);
+    if let Some(windows) = count("dflash_lookup_windows") {
+        footer.push_str(&format!(
+            " lookup_windows={windows} lookup_drafts={} lookup_accepted={} windows={}",
+            count("dflash_lookup_drafts").unwrap_or(0),
+            count("dflash_lookup_accepted").unwrap_or(0),
+            count("cycles").map_or_else(|| "n/a".to_owned(), |c| c.to_string()),
+        ));
     }
     footer
 }
@@ -5205,6 +5322,12 @@ pub(crate) fn load_params(
         "dflash_mode": config_string(resolved, "speculation.dflash")?,
         "vision_mode": config_string(resolved, "vision.mode")?,
         "dflash_adaptive_b": config_bool(resolved, "speculation.dflash_adaptive_b")?,
+        // `auto` (the default; the loader decides per GPU and route) or an
+        // explicit bool.
+        "inkling_window_tape": match config_value(resolved, "speculation.inkling_window_tape")? {
+            hipfire_config::ConfigValue::Bool(on) => serde_json::json!(on),
+            _ => serde_json::json!("auto"),
+        },
         // `auto` or a fixed width (schema-validated); the daemon resolves
         // `auto` against the route it actually stages.
         "dflash_block": match config_value(resolved, "speculation.dflash_block")? {
@@ -5850,6 +5973,85 @@ pub(crate) struct ReasoningResolution {
 /// `xhigh`; this CLI resolution layer supplies the concrete value.
 const QWEN_JINJA_DEFAULT_EFFORT: &str = "medium";
 
+/// The effort an effort-native QwenJinja request forwards to the template.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct QwenJinjaEffort {
+    /// `None` omits `reasoning_effort`, so the template's own default renders.
+    pub effort: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Resolve the effort of an effort-native QwenJinja request against the efforts the loaded
+/// template advertises (`supported`, empty when the probe found none).
+///
+/// * No explicit effort: hipfire's default `medium` when the template advertises it (or
+///   advertises nothing); otherwise the variable is omitted so the template's own default renders.
+/// * An explicit effort is forwarded only when the template advertises that exact value; the
+///   one spelling alias `med` resolves to an advertised `medium`. No rung is mapped to another.
+/// * An explicit effort the template lacks is an `Err` naming the supported values.
+/// * With nothing advertised the legacy ladder applies (`low|medium|xhigh` verbatim,
+///   `minimal`/`med`/`high`/`max` to the nearest rung, anything else to `medium`).
+pub(crate) fn qwen_jinja_effort_decision(
+    explicit: Option<&str>,
+    supported: &[String],
+) -> std::result::Result<QwenJinjaEffort, String> {
+    let take = |effort: &str, warning: Option<String>| {
+        Ok(QwenJinjaEffort {
+            effort: Some(effort.to_owned()),
+            warning,
+        })
+    };
+    let advertised = |value: &str| supported.iter().any(|e| e == value);
+    let Some(raw) = explicit else {
+        if supported.is_empty() || advertised(QWEN_JINJA_DEFAULT_EFFORT) {
+            return take(QWEN_JINJA_DEFAULT_EFFORT, None);
+        }
+        return Ok(QwenJinjaEffort {
+            effort: None,
+            warning: None,
+        });
+    };
+    if advertised(raw) {
+        return take(raw, None);
+    }
+    if supported.is_empty() {
+        let nearest = match raw {
+            "minimal" => Some("low"),
+            "med" => Some("medium"),
+            "high" | "max" => Some("xhigh"),
+            _ => None,
+        };
+        return match (raw, nearest) {
+            ("low" | "medium" | "xhigh", _) => take(raw, None),
+            (_, Some(target)) => take(
+                target,
+                Some(format!(
+                    "reasoning_effort '{raw}' normalized to {target} (qwen_jinja ladder is low|medium|xhigh)"
+                )),
+            ),
+            ("native", None) => take(
+                QWEN_JINJA_DEFAULT_EFFORT,
+                Some(format!(
+                    "reasoning_effort 'native' is not a supported effort value for effort-native qwen_jinja: expected low|medium|xhigh; using default {QWEN_JINJA_DEFAULT_EFFORT}"
+                )),
+            ),
+            (_, None) => take(
+                QWEN_JINJA_DEFAULT_EFFORT,
+                Some(format!(
+                    "reasoning_effort '{raw}' normalized to qwen_jinja default {QWEN_JINJA_DEFAULT_EFFORT}"
+                )),
+            ),
+        };
+    }
+    if raw == "med" && advertised("medium") {
+        return take("medium", None);
+    }
+    Err(format!(
+        "reasoning_effort '{raw}' is not supported by this model; supported values: {}",
+        supported.join(", ")
+    ))
+}
+
 pub(crate) fn apply_http_reasoning_request(
     body: &serde_json::Value,
     resolved: &hipfire_config::ResolvedConfig,
@@ -6400,80 +6602,30 @@ pub(crate) fn apply_http_reasoning_request(
                     ));
                 }
                 effective_effort = None;
-            } else if has_explicit_effort || config_effort_is_explicit {
-                let raw = effort_raw
+            } else {
+                // The template owns its ladder: an unset/auto effort resolves to the model's
+                // own default (the variable is omitted when the template does not take
+                // hipfire's usual `medium`), and an explicit effort the template lacks is a
+                // request error that names the supported values.
+                let explicit = effort_raw
                     .filter(|value| *value != "auto")
                     .map(str::to_owned)
-                    .unwrap_or_else(|| config_effort.clone());
-                if raw == "auto" {
-                    effective_effort = Some(QWEN_JINJA_DEFAULT_EFFORT.to_string());
-                    request["reasoning_effort"] = serde_json::json!(QWEN_JINJA_DEFAULT_EFFORT);
-                } else {
-                    match raw.as_str() {
-                        "low" | "medium" | "xhigh" => {
-                            if !supported_efforts.is_empty() && !supported_efforts.contains(&raw) {
-                                push_warn(format!(
-                                    "reasoning_effort '{}' dropped: not in supported {:?}",
-                                    raw, supported_efforts
-                                ));
-                                effective_effort = Some(QWEN_JINJA_DEFAULT_EFFORT.to_string());
-                                request["reasoning_effort"] =
-                                    serde_json::json!(QWEN_JINJA_DEFAULT_EFFORT);
-                            } else {
-                                effective_effort = Some(raw.clone());
-                                request["reasoning_effort"] = serde_json::json!(raw);
-                            }
+                    .or_else(|| {
+                        (config_effort_is_explicit && config_effort != "auto")
+                            .then(|| config_effort.clone())
+                    });
+                match qwen_jinja_effort_decision(explicit.as_deref(), supported_efforts) {
+                    Ok(decision) => {
+                        if let Some(warning) = decision.warning {
+                            push_warn(warning);
                         }
-                        "high" | "max" | "minimal" | "med" => {
-                            // Off-ladder aliases normalize to the nearest
-                            // supported tier instead of dropping to the
-                            // default, so intent-ordered clients
-                            // (minimal<low<medium<high<xhigh<max) keep their
-                            // ordering. When the model's advertised ladder
-                            // excludes the nearest tier, fall as before.
-                            let nearest: &str = match raw.as_str() {
-                                "minimal" => "low",
-                                "med" => "medium",
-                                _ => "xhigh",
-                            };
-                            let target = if !supported_efforts.is_empty()
-                                && !supported_efforts.iter().any(|e| e == nearest)
-                            {
-                                QWEN_JINJA_DEFAULT_EFFORT
-                            } else {
-                                nearest
-                            };
-                            push_warn(format!(
-                                "reasoning_effort '{}' normalized to {target} (qwen_jinja ladder is low|medium|xhigh)",
-                                raw
-                            ));
-                            effective_effort = Some(target.to_string());
-                            request["reasoning_effort"] = serde_json::json!(target);
-                        }
-                        "native" => {
-                            push_warn(format!(
-                                "reasoning_effort 'native' is not a supported effort value for effort-native qwen_jinja: expected low|medium|xhigh; using default {}",
-                                QWEN_JINJA_DEFAULT_EFFORT
-                            ));
-                            effective_effort = Some(QWEN_JINJA_DEFAULT_EFFORT.to_string());
-                            request["reasoning_effort"] =
-                                serde_json::json!(QWEN_JINJA_DEFAULT_EFFORT);
-                        }
-                        other => {
-                            push_warn(format!(
-                                "reasoning_effort '{}' normalized to qwen_jinja default {}",
-                                other, QWEN_JINJA_DEFAULT_EFFORT
-                            ));
-                            effective_effort = Some(QWEN_JINJA_DEFAULT_EFFORT.to_string());
-                            request["reasoning_effort"] =
-                                serde_json::json!(QWEN_JINJA_DEFAULT_EFFORT);
+                        if let Some(value) = decision.effort {
+                            request["reasoning_effort"] = serde_json::json!(value);
+                            effective_effort = Some(value);
                         }
                     }
+                    Err(message) => serve::bail_invalid!("{message}"),
                 }
-            } else {
-                let default = QWEN_JINJA_DEFAULT_EFFORT.to_string();
-                effective_effort = Some(default.clone());
-                request["reasoning_effort"] = serde_json::json!(default);
             }
         }
         ReasoningContract::DeepSeek4 => {
@@ -6661,8 +6813,7 @@ fn launch_tui(paths: &Paths, arguments: &[String]) -> Result<()> {
             installed.is_file().then_some(installed)
         })
         .or_else(|| {
-            let workspace =
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/hipfire-tui");
+            let workspace = build_checkout()?.join("target/release/hipfire-tui");
             workspace.is_file().then_some(workspace)
         })
         .or_else(|| find_on_path("hipfire-tui"))
@@ -7233,9 +7384,9 @@ fn bench_command(paths: &Paths, args: BenchArgs) -> Result<()> {
 /// when `--concurrency` is given; the single-stream path above is untouched.
 fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Result<()> {
     use crate::bench_concurrency::{
-        betterbench_workload, failed_overlap_cells, parse_concurrency, render_json, render_table,
-        steady_workload, sweep_backend, BackendSel, BenchShape, Driver, Point, WorkloadSel,
-        STEADY_DEFAULT_MAX_TOKENS,
+        betterbench_workload, check_min_tokens_backend, failed_overlap_cells, parse_concurrency,
+        render_json, render_table, steady_workload, sweep_backend, BackendSel, BenchShape, Driver,
+        Point, WorkloadSel, STEADY_DEFAULT_MAX_TOKENS,
     };
 
     let points = parse_concurrency(spec)?;
@@ -7246,6 +7397,10 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
         "batch" => BackendSel::Batch,
         _ => BackendSel::Both,
     };
+    if std::env::var_os("TAP_PENDING_OUT").is_some() && matches!(backend_sel, BackendSel::Both) {
+        bail!("TAP_PENDING_OUT requires selecting one concurrency backend");
+    }
+    check_min_tokens_backend(args.min_tokens.map_or(0, |n| n as u64), backend_sel)?;
     let arms: Vec<WorkloadSel> = match args.workload.as_str() {
         "stateless" => vec![WorkloadSel::Stateless],
         "multiturn" => vec![WorkloadSel::Multiturn],
@@ -7281,14 +7436,19 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
     if let Some(t) = args.temperature {
         workload.sampling.temperature = t;
     }
-    // The load-time knobs `hipfire serve` reads from the same configuration:
-    // its default system prompt and the VMM batch route parameters.
+    // `--seed` reaches the concurrency sweep too: a seeded sampled sweep is
+    // reproducible per request (C1 == CN is checkable at temperature > 0).
+    if args.seed.is_some() {
+        workload.sampling.seed = args.seed;
+    }
+    workload.sampling.min_tokens = args.min_tokens.map_or(0, |n| n as u64);
+    // Resolve `prompt.system` and the VMM batch settings the same way as `serve`.
     let registry = load_registry(&paths.registry).registry;
     let (tag, entry) = registry_entry_for_path(paths, &registry, &args.model)
         .map(|(tag, entry)| (Some(tag.to_owned()), Some(entry.clone())))
         .unwrap_or((None, None));
     let resolved = resolved_for_model(paths, &args.model, tag.as_deref(), entry.as_ref())?;
-    if let Some(system) = request_string(&resolved, "prompt.system", None)? {
+    if let Some(system) = request_string(&resolved, "prompt.system", args.system.clone())? {
         workload.inject_system(&system);
     }
 
@@ -7310,6 +7470,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
     eprintln!("  sampling:    {:?}", workload.sampling);
 
     let mut out: Vec<Point> = Vec::new();
+    let mut tap_report = None;
 
     // The backends run STRICTLY SEQUENTIALLY, and the scopes below enforce
     // it. Each holds a full copy of the model's weights -- 18.7 GB for a
@@ -7338,6 +7499,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
             Ok(mut d) => {
                 eprintln!("  slots backend up ({max_k} slots)");
                 let r = sweep_backend(&mut d, &workload, &arms, &points, args.runs, &mut out);
+                tap_report = d.take_tap_report();
                 // Free the weights before the next backend loads its own copy,
                 // even on the error path.
                 drop(d);
@@ -7361,6 +7523,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
         let mut d = Driver::sequential(engine, max_k, args.reasoning_on);
         eprintln!("  noslots backend up (one request at a time)");
         let r = sweep_backend(&mut d, &workload, &arms, &points, args.runs, &mut out);
+        tap_report = d.take_tap_report();
         drop(d);
         r?;
     }
@@ -7387,17 +7550,23 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
                     field("continuous_batch_spec_mode"),
                     field("continuous_batch_row_budget"),
                 );
-                sweep_backend(&mut d, &workload, &arms, &points, args.runs, &mut out)?;
+                let r = sweep_backend(&mut d, &workload, &arms, &points, args.runs, &mut out);
+                tap_report = d.take_tap_report();
+                r?;
             }
             Err(e) => eprintln!("  batch backend unavailable: {e}"),
         }
     }
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&render_json(&out, shape))?
-        );
+        let mut report = render_json(&out, shape);
+        if let Some((tap_pending, tap_warmup_keys)) = tap_report {
+            report["tap_pending"] = serde_json::json!(tap_pending);
+            report["tap_warmup_keys"] = serde_json::json!(tap_warmup_keys);
+            report["tap_invocation"] = serde_json::json!(env::var("TAP_INVOCATION")?);
+            report["tap_num_prompts"] = serde_json::json!(workload.measure.len());
+        }
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!("{}", render_table(&out, shape));
     }
@@ -8605,6 +8774,7 @@ fn profile_command(paths: &Paths, args: ProfileArgs) -> Result<()> {
             bench_shape: "steady".to_owned(),
             bb_corpus: None,
             num_prompts: None,
+            system: None,
             temperature: None,
             prompt: Vec::new(),
             prompt_file: None,
@@ -8720,24 +8890,41 @@ fn profile_command(paths: &Paths, args: ProfileArgs) -> Result<()> {
     Ok(())
 }
 
+/// Checkout root of an executable at `<checkout>/target/<profile>/<exe>`.
+fn checkout_of(exe: &Path) -> Option<&Path> {
+    let target = exe.parent()?.parent()?;
+    if target.file_name()? != "target" {
+        return None;
+    }
+    target.parent()
+}
+
+/// Checkout that built the running binary, found at run time: `env!("CARGO_MANIFEST_DIR")`
+/// would embed the build path and make the binary's md5 depend on the checkout location.
+/// The `crates/hipfire-cli/Cargo.toml` filter rejects a `target/` that belongs to another project.
+fn build_checkout() -> Option<PathBuf> {
+    checkout_of(&env::current_exe().ok()?)
+        .filter(|checkout| checkout.join("crates/hipfire-cli/Cargo.toml").is_file())
+        .map(Path::to_path_buf)
+}
+
 fn version_command(paths: &Paths, output: OutputArgs) -> Result<()> {
     let installed = paths.root.join("src");
     let (source_kind, source) = if installed.join("Cargo.toml").is_file() {
-        ("managed", installed)
+        ("managed", Some(installed))
     } else {
-        (
-            "build checkout",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
-        )
+        build_checkout().map_or(("unknown", None), |path| ("build checkout", Some(path)))
     };
-    let source = fs::canonicalize(&source).unwrap_or(source);
-    let source_commit = git_output(&source, &["rev-parse", "--verify", "HEAD"]).ok();
-    let source_ref = git_output(&source, &["describe", "--tags", "--exact-match", "HEAD"])
-        .ok()
-        .or_else(|| git_output(&source, &["symbolic-ref", "--short", "HEAD"]).ok());
-    let source_dirty = git_output(&source, &["status", "--porcelain"])
-        .ok()
-        .map(|status| !status.is_empty());
+    let source = source.map(|path| fs::canonicalize(&path).unwrap_or(path));
+    let git = |args: &[&str]| {
+        source
+            .as_deref()
+            .and_then(|path| git_output(path, args).ok())
+    };
+    let source_commit = git(&["rev-parse", "--verify", "HEAD"]);
+    let source_ref = git(&["describe", "--tags", "--exact-match", "HEAD"])
+        .or_else(|| git(&["symbolic-ref", "--short", "HEAD"]));
+    let source_dirty = git(&["status", "--porcelain"]).map(|status| !status.is_empty());
     let source_matches_build = source_commit
         .as_deref()
         .filter(|_| BUILD_COMMIT != "unknown")
@@ -8789,7 +8976,13 @@ fn version_command(paths: &Paths, output: OutputArgs) -> Result<()> {
         }
     );
     println!("  build target: {BUILD_TARGET}");
-    println!("  source:       {source_kind} {}", source.display());
+    println!(
+        "  source:       {source_kind}{}",
+        source
+            .as_deref()
+            .map(|path| format!(" {}", path.display()))
+            .unwrap_or_default()
+    );
     println!(
         "  source ref:   {}",
         source_ref.as_deref().unwrap_or("unknown")
@@ -8891,7 +9084,12 @@ fn update_command(paths: &Paths, args: UpdateArgs) -> Result<()> {
                 paths.root.join("src").display()
             );
         }
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+        build_checkout().ok_or_else(|| {
+            anyhow!(
+                "this binary does not run from a build checkout's target/ directory; \
+                 update it with git or install a managed copy"
+            )
+        })?
     };
     let repo = fs::canonicalize(&repo).unwrap_or(repo);
     let current_branch = git_output(&repo, &["symbolic-ref", "--short", "HEAD"]).ok();
@@ -9813,12 +10011,11 @@ fn find_workspace_binary(paths: &Paths, name: &str) -> Option<PathBuf> {
         name.to_owned()
     };
     [
-        paths.root.join("bin").join(&exe),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/release")
-            .join(&exe),
+        Some(paths.root.join("bin").join(&exe)),
+        build_checkout().map(|checkout| checkout.join("target/release").join(&exe)),
     ]
     .into_iter()
+    .flatten()
     .find(|path| path.is_file())
     .or_else(|| find_on_path(&exe))
 }
@@ -10354,8 +10551,13 @@ pub(crate) fn find_daemon(paths: &Paths) -> Option<PathBuf> {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
-    find_daemon_in(paths, exe_dir.as_deref(), &workspace, cfg!(windows))
+    let workspace = build_checkout().map(|checkout| checkout.join("target"));
+    find_daemon_in(
+        paths,
+        exe_dir.as_deref(),
+        workspace.as_deref(),
+        cfg!(windows),
+    )
 }
 
 /// Daemon binary name candidates, most preferred first.
@@ -10381,7 +10583,7 @@ fn daemon_bin_names(windows: bool) -> &'static [&'static str] {
 fn find_daemon_in(
     paths: &Paths,
     exe_dir: Option<&std::path::Path>,
-    workspace: &std::path::Path,
+    workspace: Option<&std::path::Path>,
     windows: bool,
 ) -> Option<PathBuf> {
     let mut candidates = Vec::new();
@@ -10390,8 +10592,10 @@ fn find_daemon_in(
             candidates.push(dir.join(name));
         }
         candidates.push(paths.root.join("bin").join(name));
-        candidates.push(workspace.join("release").join(name));
-        candidates.push(workspace.join("debug").join(name));
+        if let Some(workspace) = workspace {
+            candidates.push(workspace.join("release").join(name));
+            candidates.push(workspace.join("debug").join(name));
+        }
     }
     candidates.into_iter().find(|path| path.is_file())
 }
@@ -10955,6 +11159,29 @@ fn registry_source(source: RegistrySource) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn bench_wire_parser_preserves_lines_and_stops_at_invalid_utf8() {
+        let mut output = Vec::new();
+        parse_wire_lines(
+            std::io::Cursor::new(&b" {\"a\":1} \n\nnot-json\n{\"b\":2}\n"[..]),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output, b"{\"a\":1}\nnull\nnull\n{\"b\":2}\n");
+
+        output.clear();
+        let err = parse_wire_lines(
+            std::io::Cursor::new(&b"{\"a\":1}\n\xff\n{\"b\":2}\n"[..]),
+            &mut output,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(output, b"{\"a\":1}\n");
+    }
+
     /// The Givens asym KV names and the `asymN`/`turboN` aliases were removed in
     /// 0.5.0: `--kv-k` rejects them naming the removal and the replacement,
     /// while `fwhtN` / `q8` stay accepted.
@@ -11382,6 +11609,59 @@ mod tests {
         assert!(err.to_string().contains("--format mq4 only"), "{err:#}");
         assert!(Cli::try_parse_from(["hipfire", "quantize", "m", "--tier", "bogus"]).is_err());
     }
+    /// Daemon events of one turn, `hipfire run` stdout fed through
+    /// [`RunStdout`] (streamed or not): (stdout, content).
+    fn run_stdout_of(events: &[serde_json::Value], stream: bool) -> (String, String) {
+        let mut stdout = RunStdout::new(Vec::new(), stream);
+        for event in events {
+            stdout.on_event(event).unwrap();
+        }
+        (String::from_utf8(stdout.out).unwrap(), stdout.content)
+    }
+
+    #[test]
+    fn run_prints_reasoning_events_and_keeps_content_the_answer() {
+        let reasoning = |text: &str| serde_json::json!({"type": "reasoning", "id": "run", "text": text, "attempt_id": 1});
+        let token = |text: &str| serde_json::json!({"type": "token", "id": "run", "text": text, "attempt_id": 1});
+        let gen_start = serde_json::json!({"type": "gen_start", "id": "run", "attempt_id": 1});
+        let commit_ready =
+            serde_json::json!({"type": "commit_ready", "id": "run", "attempt_id": 1});
+        // A semantic-v2 turn cut by its budget while still thinking (an
+        // Inkling-2-Mini `--temp 0` turn): only `reasoning` events. This
+        // printed an empty line before.
+        let thinking = [
+            gen_start.clone(),
+            reasoning("The user wants"),
+            reasoning(" a short poem."),
+            commit_ready.clone(),
+        ];
+        assert_eq!(
+            run_stdout_of(&thinking, true),
+            ("The user wants a short poem.\n".to_owned(), String::new())
+        );
+        // Thinking then an answer: the stream prints both, in order, as
+        // `run_via_http` prints both SSE kinds; content is the answer alone.
+        let answered = [
+            gen_start,
+            reasoning("Rain."),
+            token("Rain falls"),
+            token(" softly."),
+            commit_ready,
+        ];
+        assert_eq!(
+            run_stdout_of(&answered, true),
+            (
+                "Rain.Rain falls softly.\n".to_owned(),
+                "Rain falls softly.".to_owned()
+            )
+        );
+        // `--no-stream` / `--json` write nothing here and keep the answer.
+        assert_eq!(
+            run_stdout_of(&answered, false),
+            (String::new(), "Rain falls softly.".to_owned())
+        );
+    }
+
     #[test]
     fn run_stats_are_authoritative_and_missing_is_not_wall_rate() {
         assert_eq!(
@@ -12049,7 +12329,7 @@ mod tests {
         let workspace = paths.root.join("target");
         fs::create_dir_all(&workspace).unwrap();
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, true),
+            find_daemon_in(&paths, None, Some(&workspace), true),
             Some(bin.join("daemon.exe"))
         );
         fs::remove_dir_all(&paths.root).unwrap();
@@ -12065,7 +12345,7 @@ mod tests {
         let workspace = paths.root.join("target");
         fs::create_dir_all(&workspace).unwrap();
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, true),
+            find_daemon_in(&paths, None, Some(&workspace), true),
             Some(bin.join("daemon"))
         );
         fs::remove_dir_all(&paths.root).unwrap();
@@ -12083,7 +12363,7 @@ mod tests {
         fs::create_dir_all(workspace.join("release")).unwrap();
         fs::write(workspace.join("release").join("daemon.exe"), b"dev").unwrap();
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, true),
+            find_daemon_in(&paths, None, Some(&workspace), true),
             Some(bin.join("daemon.exe"))
         );
         fs::remove_dir_all(&paths.root).unwrap();
@@ -12098,7 +12378,7 @@ mod tests {
         fs::write(release.join("daemon"), b"").unwrap();
         let workspace = paths.root.join("target");
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, false),
+            find_daemon_in(&paths, None, Some(&workspace), false),
             Some(release.join("daemon"))
         );
         fs::remove_dir_all(&paths.root).unwrap();
@@ -12120,24 +12400,47 @@ mod tests {
         let workspace = paths.root.join("target");
         fs::create_dir_all(&workspace).unwrap();
         assert_eq!(
-            find_daemon_in(&paths, Some(&archive), &workspace, false),
+            find_daemon_in(&paths, Some(&archive), Some(&workspace), false),
             Some(archive.join("daemon"))
         );
         assert_eq!(
-            find_daemon_in(&paths, Some(&archive), &workspace, true),
+            find_daemon_in(&paths, Some(&archive), Some(&workspace), true),
             Some(archive.join("daemon.exe"))
         );
         // No sibling daemon: falls through to the hipfire home.
         let empty = paths.root.join("elsewhere");
         fs::create_dir_all(&empty).unwrap();
         assert_eq!(
-            find_daemon_in(&paths, Some(&empty), &workspace, false),
+            find_daemon_in(&paths, Some(&empty), Some(&workspace), false),
             Some(bin.join("daemon"))
         );
         assert_eq!(
-            find_daemon_in(&paths, None, &workspace, false),
+            find_daemon_in(&paths, None, Some(&workspace), false),
             Some(bin.join("daemon"))
         );
+        fs::remove_dir_all(&paths.root).unwrap();
+    }
+
+    #[test]
+    fn checkout_of_needs_a_target_profile_dir() {
+        assert_eq!(
+            checkout_of(Path::new("/w/hipfire/target/release/hipfire")),
+            Some(Path::new("/w/hipfire"))
+        );
+        assert_eq!(
+            checkout_of(Path::new("/w/hipfire/target/debug/hipfire")),
+            Some(Path::new("/w/hipfire"))
+        );
+        assert_eq!(checkout_of(Path::new("/home/u/.hipfire/bin/hipfire")), None);
+    }
+
+    #[test]
+    fn find_daemon_skips_the_source_tree_without_a_build_checkout() {
+        let paths = test_paths("daemon-no-checkout");
+        let release = paths.root.join("target").join("release");
+        fs::create_dir_all(&release).unwrap();
+        fs::write(release.join("daemon"), b"").unwrap();
+        assert_eq!(find_daemon_in(&paths, None, None, false), None);
         fs::remove_dir_all(&paths.root).unwrap();
     }
 
@@ -17898,22 +18201,34 @@ effort = "high"
     }
 
     /// A daemon that exits (crash, or a sticky GPU fault after which it exits
-    /// 75) is respawned and the next request is served.
+    /// 75) is respawned and the next request is served. A daemon whose load is
+    /// quarantined or poisoned stays up but refuses every generate: serve
+    /// reaps it, so the next request runs on a fresh load.
     #[cfg(unix)]
     #[test]
     fn serve_respawns_a_daemon_that_exited() {
         let h = Task11HttpHarness::spawn("respawn");
         let ok = h.base_body("t11-stop-text", false);
         assert_eq!(post_status(h.port(), &ok).0, 200);
-        for fault in ["t11-premature-eof", "t20-gpu-poison"] {
+        let faults = [
+            "t11-premature-eof",
+            "t20-gpu-poison",
+            "t20-engine-quarantine",
+            "t20-batch-poison",
+        ];
+        for fault in faults {
             let (status, _, text) = post_status(h.port(), &h.base_body(fault, false));
             assert_ne!(status, 200, "{fault}: {text}");
             let (status, _, text) = post_status(h.port(), &ok);
             assert_eq!(status, 200, "after {fault}: {text}");
         }
         let log = h.read_requests_log();
-        assert_eq!(Task11HttpHarness::ops_of_type(&log, "configure").len(), 3);
-        assert_eq!(Task11HttpHarness::ops_of_type(&log, "load").len(), 3);
+        let spawns = 1 + faults.len();
+        assert_eq!(
+            Task11HttpHarness::ops_of_type(&log, "configure").len(),
+            spawns
+        );
+        assert_eq!(Task11HttpHarness::ops_of_type(&log, "load").len(), spawns);
         assert_eq!(serve_health(h.port()).0, 200);
     }
 
@@ -20069,6 +20384,7 @@ effort = "high"
             bench_shape: "steady".to_owned(),
             bb_corpus: None,
             num_prompts: None,
+            system: None,
             temperature: None,
             prompt,
             prompt_file,
@@ -21066,15 +21382,10 @@ effort = "high"
     }
 
     #[test]
-    fn http_reasoning_qwen_jinja_off_ladder_effort_normalizes_to_nearest() {
+    fn http_reasoning_qwen_jinja_effort_is_never_mapped_across_rungs() {
         let resolved = resolve(Vec::<NamedLayer>::new()).unwrap();
         let supported = vec!["low".to_string(), "medium".to_string(), "xhigh".to_string()];
-        for (raw, want) in [
-            ("high", "xhigh"),
-            ("max", "xhigh"),
-            ("med", "medium"),
-            ("minimal", "low"),
-        ] {
+        let request = |raw: &str, advertised: &[String]| {
             let mut req = serde_json::json!({});
             let res = apply_http_reasoning_request(
                 &serde_json::json!({ "reasoning_effort": raw }),
@@ -21082,31 +21393,42 @@ effort = "high"
                 &mut req,
                 ReasoningContract::QwenJinja,
                 true,
-                &supported,
-            )
-            .unwrap();
+                advertised,
+            );
+            res.map(|res| (req, res))
+        };
+        // The spelling alias `med` resolves to the advertised `medium`.
+        let (req, res) = request("med", &supported).unwrap();
+        assert_eq!(req["reasoning_effort"], "medium");
+        assert_eq!(res.effective_effort.as_deref(), Some("medium"));
+        // Cross-rung rewrites are errors that list the supported values.
+        for raw in ["high", "max", "minimal"] {
+            let error = request(raw, &supported).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("'{raw}'")) && error.contains("low, medium, xhigh"),
+                "{raw}: {error}"
+            );
+        }
+        let restricted = vec!["low".to_string(), "medium".to_string()];
+        let error = request("high", &restricted).unwrap_err().to_string();
+        assert!(
+            error.contains("'high'") && error.contains("low, medium"),
+            "{error}"
+        );
+        // A template that advertises nothing keeps the legacy table.
+        for (raw, want) in [
+            ("high", "xhigh"),
+            ("max", "xhigh"),
+            ("med", "medium"),
+            ("minimal", "low"),
+        ] {
+            let (req, res) = request(raw, &[]).unwrap();
             assert_eq!(req["reasoning_effort"], want, "{raw}");
-            assert_eq!(res.effective_effort.as_deref(), Some(want), "{raw}");
             assert!(
                 res.warnings.iter().any(|w| w.contains("normalized")),
                 "{raw}"
             );
         }
-        // A restricted ladder that excludes the nearest tier still falls to the
-        // qwen_jinja default.
-        let restricted = vec!["low".to_string(), "medium".to_string()];
-        let mut req = serde_json::json!({});
-        let res = apply_http_reasoning_request(
-            &serde_json::json!({ "reasoning_effort": "high" }),
-            &resolved,
-            &mut req,
-            ReasoningContract::QwenJinja,
-            true,
-            &restricted,
-        )
-        .unwrap();
-        assert_eq!(req["reasoning_effort"], "medium");
-        assert_eq!(res.effective_effort.as_deref(), Some("medium"));
     }
 
     #[test]
@@ -21245,18 +21567,35 @@ effort = "high"
     #[test]
     fn http_reasoning_qwen_native_effort_value_native_warns_and_falls_back_to_medium() {
         let resolved = resolve(Vec::<NamedLayer>::new()).unwrap();
+        let body = serde_json::json!({
+            "reasoning_effort": "native",
+            "max_think_tokens": 2048
+        });
+        // A template that advertises its ladder rejects the unsupported value outright.
         let supported = ["low".to_string(), "medium".to_string(), "xhigh".to_string()];
+        let error = apply_http_reasoning_request(
+            &body,
+            &resolved,
+            &mut serde_json::json!({}),
+            ReasoningContract::QwenJinja,
+            true,
+            &supported,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("'native'") && error.contains("low, medium, xhigh"),
+            "{error}"
+        );
+        // With nothing advertised the legacy fallback to the default stays.
         let mut req = serde_json::json!({});
         let res = apply_http_reasoning_request(
-            &serde_json::json!({
-                "reasoning_effort": "native",
-                "max_think_tokens": 2048
-            }),
+            &body,
             &resolved,
             &mut req,
             ReasoningContract::QwenJinja,
             true,
-            &supported,
+            &[],
         )
         .unwrap();
         assert_eq!(req["reasoning_effort"], "medium");
@@ -21272,6 +21611,37 @@ effort = "high"
         assert!(warning.contains("not a supported effort value"));
         assert!(warning.contains("low|medium|xhigh"));
         assert!(warning.contains("medium"));
+    }
+
+    /// No explicit effort sends `medium` where the template advertises it or advertises
+    /// nothing, and omits the variable only where `medium` is unsupported.
+    #[test]
+    fn http_reasoning_unset_effort_omits_the_variable_only_without_medium() {
+        let resolved = resolve(Vec::<NamedLayer>::new()).unwrap();
+        let request_for = |supported: &[String]| {
+            let mut req = serde_json::json!({});
+            let res = apply_http_reasoning_request(
+                &serde_json::json!({}),
+                &resolved,
+                &mut req,
+                ReasoningContract::QwenJinja,
+                true,
+                supported,
+            )
+            .unwrap();
+            (req, res)
+        };
+        for ladder in [
+            vec![],
+            vec!["low".to_string(), "medium".to_string(), "xhigh".to_string()],
+        ] {
+            let (req, res) = request_for(&ladder);
+            assert_eq!(req["reasoning_effort"], "medium", "{ladder:?}");
+            assert_eq!(res.effective_effort.as_deref(), Some("medium"));
+        }
+        let (req, res) = request_for(&["xhigh".into(), "high".into(), "low".into()]);
+        assert!(req.get("reasoning_effort").is_none());
+        assert_eq!(res.effective_effort, None);
     }
 
     #[test]
@@ -25803,5 +26173,94 @@ effort = "high"
         assert_eq!(status, 404, "{text}");
         assert!(text.contains("serve.allow_request_paths"), "{text}");
         assert_eq!(load_count(&h), 1);
+    }
+}
+
+#[cfg(test)]
+mod qwen_jinja_effort_decision_tests {
+    use super::*;
+
+    fn efforts(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn sent(result: std::result::Result<QwenJinjaEffort, String>) -> Option<String> {
+        result.expect("accepted").effort
+    }
+
+    /// No explicit effort sends hipfire's default `medium` whenever the template advertises it
+    /// (Qwen3.8's `low`/`medium`/`xhigh` ladder: unchanged) or advertises nothing; only a
+    /// template without `medium` (Qwen4-35B-A3B's `xhigh`/`high`/`low`) gets the variable
+    /// omitted so its own default renders.
+    #[test]
+    fn an_unset_effort_sends_medium_unless_the_template_lacks_it() {
+        for ladder in [efforts(&[]), efforts(&["low", "medium", "xhigh"])] {
+            let decision = qwen_jinja_effort_decision(None, &ladder).unwrap();
+            assert_eq!(decision.effort.as_deref(), Some("medium"), "{ladder:?}");
+            assert_eq!(decision.warning, None);
+        }
+        for ladder in [efforts(&["xhigh", "high", "low"]), efforts(&["xhigh"])] {
+            let decision = qwen_jinja_effort_decision(None, &ladder).unwrap();
+            assert_eq!(decision.effort, None, "{ladder:?}");
+            assert_eq!(decision.warning, None);
+        }
+    }
+
+    /// An explicit effort is forwarded only when the template advertises that exact value; any
+    /// other is an error listing the supported values, and no rung is mapped to another
+    /// (`medium` is never `high`, `high` never `xhigh`, `minimal` never `low`).
+    #[test]
+    fn an_unsupported_explicit_effort_names_the_supported_values() {
+        let ladder = efforts(&["xhigh", "high", "low"]);
+        for raw in ["xhigh", "high", "low"] {
+            assert_eq!(
+                sent(qwen_jinja_effort_decision(Some(raw), &ladder)).as_deref(),
+                Some(raw)
+            );
+        }
+        for raw in ["medium", "med", "minimal", "max", "native", "bogus"] {
+            let error = qwen_jinja_effort_decision(Some(raw), &ladder).unwrap_err();
+            assert!(
+                error.contains(&format!("'{raw}'")) && error.contains("xhigh, high, low"),
+                "{raw}: {error}"
+            );
+        }
+        let qwen38 = efforts(&["low", "medium", "xhigh"]);
+        for raw in ["high", "max", "minimal"] {
+            assert!(
+                qwen_jinja_effort_decision(Some(raw), &qwen38).is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    /// `med` is a pure spelling alias of an advertised `medium`; with nothing advertised the
+    /// whole legacy table stays.
+    #[test]
+    fn only_a_spelling_alias_resolves_and_an_unprobed_template_keeps_the_legacy_table() {
+        assert_eq!(
+            sent(qwen_jinja_effort_decision(
+                Some("med"),
+                &efforts(&["low", "medium", "xhigh"])
+            ))
+            .as_deref(),
+            Some("medium")
+        );
+        for (raw, want) in [
+            ("low", "low"),
+            ("medium", "medium"),
+            ("xhigh", "xhigh"),
+            ("high", "xhigh"),
+            ("max", "xhigh"),
+            ("minimal", "low"),
+            ("med", "medium"),
+            ("native", "medium"),
+        ] {
+            assert_eq!(
+                sent(qwen_jinja_effort_decision(Some(raw), &[])).as_deref(),
+                Some(want),
+                "{raw} unprobed"
+            );
+        }
     }
 }

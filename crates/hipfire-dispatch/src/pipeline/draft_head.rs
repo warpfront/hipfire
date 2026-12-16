@@ -327,11 +327,15 @@ fn plan(
             DType::Q8_0 | DType::BF16 | DType::MQ6G256V2 | DType::MQ5G256V2
         ) && format != head_dtype
     });
-    // The re-score kernel reads Q8_0 or MQ6G256V2 rows at K = 2560.
+    // The re-score kernels read Q8_0 or MQ6G256V2 rows at K = 2560, and
+    // MQ6G256V2 rows at K = 2048 (the Qwen4-35B-A3B head).
     let rescore = policy.rescore
         && copy_format.is_some()
-        && matches!(head_dtype, DType::Q8_0 | DType::MQ6G256V2)
-        && layout.hidden == 2560;
+        && match layout.hidden {
+            2560 => matches!(head_dtype, DType::Q8_0 | DType::MQ6G256V2),
+            2048 => head_dtype == DType::MQ6G256V2,
+            _ => false,
+        };
     let front = if rescore && layout.front < layout.special {
         layout.front
     } else {
@@ -659,6 +663,7 @@ impl DraftHead {
                     hip(gpu.gemv_mq2g256v2_xbatch(copy, &x, &y, ranked, hidden, count))?;
                     let rows_batched = gpu.flags.qwen4_draft_topk8_rows_enabled()
                         && head.dtype == DType::MQ6G256V2
+                        && hidden == 2560
                         && self.partial.as_ref().is_some_and(|partial| {
                             partial.byte_size() >= TOPK8_ROWS_MAX * Gpu::TOPK8_PARTIAL_BYTES
                         });
@@ -676,12 +681,13 @@ impl DraftHead {
                                 if take == 1 {
                                     let logits_row = logits_rows.sub_offset(first * ranked, ranked);
                                     let rotated = rotation_rows.sub_offset(first * hidden, hidden);
-                                    hip(gpu.topk8_rescore_k2560(
+                                    hip(gpu.topk8_rescore_k(
                                         &logits_row,
                                         ranked,
                                         order,
                                         head,
                                         &rotated,
+                                        hidden,
                                         partial,
                                         &out,
                                     ))?;
@@ -757,12 +763,13 @@ impl DraftHead {
                             } else {
                                 &rotated
                             };
-                            hip(gpu.topk8_rescore_k2560(
+                            hip(gpu.topk8_rescore_k(
                                 &logits_row,
                                 ranked,
                                 order,
                                 head,
                                 x,
+                                hidden,
                                 partial,
                                 &out,
                             ))?;
@@ -837,7 +844,16 @@ impl DraftHead {
             } else {
                 &self.rotation
             };
-            hip(gpu.topk8_rescore_k2560(&self.logits, ranked, order, head, x, partial, top1_out))?;
+            hip(gpu.topk8_rescore_k(
+                &self.logits,
+                ranked,
+                order,
+                head,
+                x,
+                self.hidden,
+                partial,
+                top1_out,
+            ))?;
         } else {
             execute_argmax(gpu, &self.logits, top1_out, 1, ranked)?;
         }
@@ -933,7 +949,7 @@ impl DraftHead {
         } else {
             &self.rotation
         };
-        hip(gpu.topk8_rescore_only(&partial, head, x, top1_out))
+        hip(gpu.topk8_rescore_only_k(&partial, head, x, self.hidden, top1_out))
     }
 
     /// [`Self::draft_rows_enqueue`]'s batched class on this rank's half of the ranked rows: each
@@ -1004,7 +1020,7 @@ impl DraftHead {
             } else {
                 &rotated
             };
-            hip(gpu.topk8_rescore_only(&partial, head, x, &out))?;
+            hip(gpu.topk8_rescore_only_k(&partial, head, x, self.hidden, &out))?;
         }
         Ok(())
     }

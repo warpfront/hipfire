@@ -559,6 +559,200 @@ impl Gpu {
         result
     }
 
+    /// Admission of [`Self::inkling2_router_prefill_fused`]: exact gfx1201,
+    /// 128 experts, top-8, 32-row token blocks (`n % 32 == 0`), `n >= 512` (the
+    /// slot count at which `moe_scatter_fused_k8` itself takes the stable
+    /// multi-workgroup form, so every map stays byte-equal to the incumbent's),
+    /// `k % 128 == 0` (one 128-wide K chunk per pipeline stage) and 16-byte
+    /// aligned operands.
+    pub fn inkling2_router_prefill_fused_admitted(
+        &self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        top_k: usize,
+    ) -> bool {
+        self.arch_caps.is_gfx1201()
+            && m == 128
+            && top_k == 8
+            && k != 0
+            && k % 128 == 0
+            && n % 32 == 0
+            && n >= 512
+            && w.buf.size() >= m * k * 2
+            && x.buf.size() >= n * k * 4
+            && (w.buf.as_ptr() as usize).is_multiple_of(16)
+            && (x.buf.as_ptr() as usize).is_multiple_of(16)
+    }
+
+    /// Inkling-2 blocked-prefill router as two launches: F16 projection
+    /// (`gemm_f16_wmma_n16_gfx12`'s WMMA chain, logits kept in LDS), sigmoid +
+    /// correction-bias score, ordered top-8 (smaller id on a tie),
+    /// renormalised original scores, the per-block scatter histogram and the
+    /// -1 fills (`inkling2_router_fused_gfx12`), then the stable placement that
+    /// builds counts, offsets, tile ids, the sorted slots and the inverse map
+    /// (`inkling2_route_place_gfx12`, ascending flat slot within each expert).
+    /// Bitwise the outputs of `gemm_f16_wmma_cols_gfx12` +
+    /// `ffn_moe_router_topk_f32` (`SigmoidBiasRenorm`) + `moe_scatter_fused_k8`
+    /// for the same inputs; the logits tensor is not produced and no global
+    /// atomic append order exists. `part` is `n / 32 * 128` words of scratch.
+    /// See [`Self::inkling2_router_prefill_fused_admitted`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_router_prefill_fused(
+        &mut self,
+        w: &GpuTensor,                   // [128, k] F16
+        x: &GpuTensor,                   // [n, k] F32
+        correction_bias: &GpuTensor,     // [128] F32
+        topk_indices: &GpuTensor,        // [n * 8] i32, out
+        topk_weights: &GpuTensor,        // [n * 8] f32, out
+        part: &GpuTensor,                // [n / 32 * 128] i32, scratch
+        expert_token_counts: &GpuTensor, // [128] i32, out: padded
+        expert_offsets: &GpuTensor,      // [129] i32, out
+        sorted_slot_index: &GpuTensor,   // [m_total_max] i32, out
+        expert_tile_ids: &GpuTensor,     // [m_total_max / block_m] i32, out
+        inverse_perm: &GpuTensor,        // [n * 8] i32, out
+        k: usize,
+        n: usize,
+        m_total_max: usize,
+        block_m: usize,
+        eps: f32,
+        scale: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        const E: usize = 128;
+        const TOPK: usize = 8;
+        let refuse = |msg: String| {
+            Err(hip_bridge::HipError::new(
+                0,
+                &format!("inkling2_router_prefill_fused: {msg}"),
+            ))
+        };
+        if !self.inkling2_router_prefill_fused_admitted(w, x, E, k, n, TOPK) {
+            return refuse(format!("shape k={k} n={n} not admitted on {}", self.arch));
+        }
+        let slots = n * TOPK;
+        let groups = n / 32;
+        if block_m == 0
+            || m_total_max % block_m != 0
+            || m_total_max < slots
+            || i32::try_from(m_total_max.max(k).max(slots)).is_err()
+            || correction_bias.buf.size() < E * 4
+            || topk_indices.buf.size() < slots * 4
+            || topk_weights.buf.size() < slots * 4
+            || part.buf.size() < groups * E * 4
+            || expert_token_counts.buf.size() < E * 4
+            || expert_offsets.buf.size() < (E + 1) * 4
+            || sorted_slot_index.buf.size() < m_total_max * 4
+            || expert_tile_ids.buf.size() < (m_total_max / block_m) * 4
+            || inverse_perm.buf.size() < slots * 4
+            || !(correction_bias.buf.as_ptr() as usize).is_multiple_of(4)
+        {
+            return refuse(format!(
+                "extents n={n} m_total_max={m_total_max} block_m={block_m}"
+            ));
+        }
+        const MODULE: &str = "inkling2_router_fused_gfx12";
+        for symbol in ["inkling2_router_fused_gfx12", "inkling2_route_place_gfx12"] {
+            self.ensure_kernel(MODULE, kernels::INKLING2_ROUTER_FUSED_GFX12_SRC, symbol)?;
+        }
+        let wp = w.buf.as_ptr();
+        let xp = x.buf.as_ptr();
+        let bp = correction_bias.buf.as_ptr();
+        let ip = topk_indices.buf.as_ptr();
+        let tw = topk_weights.buf.as_ptr();
+        let partp = part.buf.as_ptr();
+        let cp = expert_token_counts.buf.as_ptr();
+        let op = expert_offsets.buf.as_ptr();
+        let sp = sorted_slot_index.buf.as_ptr();
+        let tp = expert_tile_ids.buf.as_ptr();
+        let invp = inverse_perm.buf.as_ptr();
+        let (ki, ni, mtm, bm) = (k as i32, n as i32, m_total_max as i32, block_m as i32);
+        let mut params: Vec<*mut c_void> = vec![
+            &wp as *const _ as *mut c_void,
+            &xp as *const _ as *mut c_void,
+            &bp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &tw as *const _ as *mut c_void,
+            &partp as *const _ as *mut c_void,
+            &sp as *const _ as *mut c_void,
+            &tp as *const _ as *mut c_void,
+            &ki as *const _ as *mut c_void,
+            &ni as *const _ as *mut c_void,
+            &mtm as *const _ as *mut c_void,
+            &bm as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+        ];
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "gemm",
+            "inkling2_router_fused_gfx12",
+            E * k * 2 + n * k * 4 + slots * 8,
+        );
+        let mut result = self.launch_maybe_blob(
+            "inkling2_router_fused_gfx12",
+            [groups as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(wp);
+                b.push_ptr(xp);
+                b.push_ptr(bp);
+                b.push_ptr(ip);
+                b.push_ptr(tw);
+                b.push_ptr(partp);
+                b.push_ptr(sp);
+                b.push_ptr(tp);
+                b.push_i32(ki);
+                b.push_i32(ni);
+                b.push_i32(mtm);
+                b.push_i32(bm);
+                b.push_f32(eps);
+                b.push_f32(scale);
+                b
+            },
+        );
+        if result.is_ok() {
+            let mut params: Vec<*mut c_void> = vec![
+                &ip as *const _ as *mut c_void,
+                &partp as *const _ as *mut c_void,
+                &cp as *const _ as *mut c_void,
+                &op as *const _ as *mut c_void,
+                &sp as *const _ as *mut c_void,
+                &tp as *const _ as *mut c_void,
+                &invp as *const _ as *mut c_void,
+                &bm as *const _ as *mut c_void,
+            ];
+            result = self.launch_maybe_blob(
+                "inkling2_route_place_gfx12",
+                [groups as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &mut params,
+                || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(ip);
+                    b.push_ptr(partp);
+                    b.push_ptr(cp);
+                    b.push_ptr(op);
+                    b.push_ptr(sp);
+                    b.push_ptr(tp);
+                    b.push_ptr(invp);
+                    b.push_i32(bm);
+                    b
+                },
+            );
+        }
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// Path 2 down combine. Per (token, m) iterates K_TOP slots via
     /// `inverse_perm[token*K_TOP + k]`, applies topk_weights, and += into
     /// `x_residual`. No atomic contention (each (token, m) is owned by
@@ -1946,7 +2140,7 @@ impl Gpu {
         // token), recording and graph capture keep the incumbent symbol.
         let fast = self.route_rows(tokens) > 1
             && self.flags.qwen4_router_fast_enabled()
-            && !self.replay.is_recording()
+            && !self.replay.blocks_eager_verify_routes()
             && !self.graphs.capture_mode;
         let func: &str = if fast {
             "moe_router_softmax_top10_f32_fast"
@@ -2814,6 +3008,421 @@ impl Gpu {
         result.map(|()| true)
     }
 
+    /// The fused E256/top-8 router + scatter launch ([`Gpu::moe_route_scatter_k8_wave`]) is admitted for
+    /// this call: exact gfx1201, the block-wide-scan scatter (not the `HIPFIRE_QWEN4_MOE_SCATTER_SCAN=0`
+    /// serial walk), 1..=8 rows (one router workgroup), the fixed E256/top-8 grammar and a scatter that
+    /// the single-workgroup kernel would take (not the stable multi-launch one). The launch has no
+    /// cross-workgroup state, so it records and replays like any single-CTA kernel. Pure: reads flags
+    /// and device state only.
+    pub fn moe_route_scatter_k8_admitted(
+        &self,
+        rows: usize,
+        n_experts: usize,
+        k_top: usize,
+    ) -> bool {
+        self.arch_caps.is_gfx1201()
+            && self.arch_caps.is_wave32()
+            && !self.flags.qwen4_moe_scatter_serial_walk()
+            && (1..=8).contains(&rows)
+            && n_experts == 256
+            && k_top == 8
+            && self
+                .moe_scatter_stable_groups(rows * k_top, n_experts)
+                .is_none()
+    }
+
+    /// Qwen4 35B-A3B's E256/top-8 router and grouped scatter as ONE launch (single CTA of 256
+    /// threads: wave `w` routes row `w`, a workgroup barrier, then the scatter body over the
+    /// `rows * 8` slots). Outputs are byte for byte those of
+    /// [`Gpu::moe_router_softmax_topk_k8_multirow_prefill`] followed by [`Gpu::moe_scatter_fused_k8`]
+    /// (`topk_idx`, `topk_w`, the five scatter tables), the slots of one expert's bucket in ascending
+    /// order. Returns `Ok(false)` and launches nothing when [`Gpu::moe_route_scatter_k8_admitted`] is
+    /// false or the logits are not 16-byte aligned (the router's float4 loads): the caller runs the
+    /// two-launch chain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_scatter_k8_wave(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        rows: usize,
+        norm_topk: bool,
+        expert_token_counts: &GpuTensor,
+        expert_offsets: &GpuTensor,
+        sorted_slot_index: &GpuTensor,
+        expert_tile_ids: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        n_experts: usize,
+        k_top: usize,
+        grouped_rows: usize,
+        block_m: usize,
+    ) -> HipResult<bool> {
+        self.moe_route_scatter_k8_wave_impl(
+            false,
+            logits,
+            topk_idx,
+            topk_w,
+            rows,
+            norm_topk,
+            expert_token_counts,
+            expert_offsets,
+            sorted_slot_index,
+            expert_tile_ids,
+            inverse_perm,
+            n_experts,
+            k_top,
+            grouped_rows,
+            block_m,
+        )
+    }
+
+    /// [`Gpu::moe_route_scatter_k8_wave`] of the Qwen4 BF16 recipe
+    /// (`moe_route_scatter_k8_wave_bf16rt`): the router phase rounds each logit through BF16 as it
+    /// loads it and each stored top-k weight, so the launch is bitwise `bf16_round_trip_f32` over the
+    /// logits rows, the plain fused launch, then `bf16_round_trip_f32` over the `rows * 8` weights.
+    /// `logits` is left unrounded; the scatter tables are the plain launch's. Same admission, grid and
+    /// kernarg ABI as the plain entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_scatter_k8_wave_bf16rt(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        rows: usize,
+        norm_topk: bool,
+        expert_token_counts: &GpuTensor,
+        expert_offsets: &GpuTensor,
+        sorted_slot_index: &GpuTensor,
+        expert_tile_ids: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        n_experts: usize,
+        k_top: usize,
+        grouped_rows: usize,
+        block_m: usize,
+    ) -> HipResult<bool> {
+        self.moe_route_scatter_k8_wave_impl(
+            true,
+            logits,
+            topk_idx,
+            topk_w,
+            rows,
+            norm_topk,
+            expert_token_counts,
+            expert_offsets,
+            sorted_slot_index,
+            expert_tile_ids,
+            inverse_perm,
+            n_experts,
+            k_top,
+            grouped_rows,
+            block_m,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_scatter_k8_wave_impl(
+        &mut self,
+        bf16rt: bool,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        rows: usize,
+        norm_topk: bool,
+        expert_token_counts: &GpuTensor,
+        expert_offsets: &GpuTensor,
+        sorted_slot_index: &GpuTensor,
+        expert_tile_ids: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        n_experts: usize,
+        k_top: usize,
+        grouped_rows: usize,
+        block_m: usize,
+    ) -> HipResult<bool> {
+        if !self.moe_route_scatter_k8_admitted(rows, n_experts, k_top)
+            || !(logits.buf.as_ptr() as usize).is_multiple_of(16)
+        {
+            return Ok(false);
+        }
+        self.bind_thread()?;
+        let func = if bf16rt {
+            "moe_route_scatter_k8_wave_bf16rt"
+        } else {
+            "moe_route_scatter_k8_wave"
+        };
+        if bf16rt {
+            self.ensure_kernel(
+                "moe_route_scatter_k8_wave_bf16rt",
+                kernels::moe_route_scatter_k8_wave_bf16rt_src(),
+                "moe_route_scatter_k8_wave_bf16rt",
+            )?;
+        } else {
+            self.ensure_kernel(
+                "moe_route_scatter_k8_wave",
+                kernels::moe_route_scatter_k8_wave_src(),
+                "moe_route_scatter_k8_wave",
+            )?;
+        }
+        let lp = logits.buf.as_ptr();
+        let ip = topk_idx.buf.as_ptr();
+        let wp = topk_w.buf.as_ptr();
+        let n_rows = rows as i32;
+        let norm = i32::from(norm_topk);
+        let cp = expert_token_counts.buf.as_ptr();
+        let op = expert_offsets.buf.as_ptr();
+        let sp = sorted_slot_index.buf.as_ptr();
+        let tp = expert_tile_ids.buf.as_ptr();
+        let invp = inverse_perm.buf.as_ptr();
+        let gr = grouped_rows as i32;
+        let bm = block_m as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &lp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &wp as *const _ as *mut c_void,
+            &n_rows as *const _ as *mut c_void,
+            &norm as *const _ as *mut c_void,
+            &cp as *const _ as *mut c_void,
+            &op as *const _ as *mut c_void,
+            &sp as *const _ as *mut c_void,
+            &tp as *const _ as *mut c_void,
+            &invp as *const _ as *mut c_void,
+            &gr as *const _ as *mut c_void,
+            &bm as *const _ as *mut c_void,
+        ];
+        // The scatter's dynamic histogram LDS (256 ints); the router keeps its rows in registers.
+        let lds_bytes = (n_experts * 4) as u32;
+        let bytes = (rows * n_experts
+            + rows * k_top * 2
+            + rows * k_top
+            + 2 * n_experts
+            + 2 * rows * k_top
+            + n_experts)
+            * 4;
+        let timer = crate::profile::begin_timer(&self.hip, "elementwise", func, bytes);
+        let result =
+            self.launch_maybe_blob(func, [1, 1, 1], [256, 1, 1], lds_bytes, &mut params, || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(lp);
+                b.push_ptr(ip);
+                b.push_ptr(wp);
+                b.push_i32(n_rows);
+                b.push_i32(norm);
+                b.push_ptr(cp);
+                b.push_ptr(op);
+                b.push_ptr(sp);
+                b.push_ptr(tp);
+                b.push_ptr(invp);
+                b.push_i32(gr);
+                b.push_i32(bm);
+                b
+            });
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result.map(|()| true)
+    }
+
+    /// The fused E256/top-8 wave64 router + scatter launch ([`Gpu::moe_route_scatter_k8_wave64_exact`]) is
+    /// admitted for this call: exact gfx1151, 1..=8 rows (one wave64 per row in one workgroup) and the
+    /// fixed E256/top-8 grammar. The scatter is the single-workgroup kernel gfx1151 launches (the stable
+    /// multi-launch twin is exact-gfx1201 only). The launch has no cross-workgroup state, so it records
+    /// and replays like any single-CTA kernel. Pure: reads device state only.
+    pub fn moe_route_scatter_k8_w64_admitted(
+        &self,
+        rows: usize,
+        n_experts: usize,
+        k_top: usize,
+    ) -> bool {
+        self.arch_caps.is_gfx1151() && (1..=8).contains(&rows) && n_experts == 256 && k_top == 8
+    }
+
+    /// Qwen4 35B-A3B's E256/top-8 router and grouped scatter as ONE launch on exact gfx1151 (single CTA
+    /// of 512 threads: wave64 `w` routes row `w` with the body of
+    /// `moe_router_softmax_topk_k8_wave64_exact`, a workgroup barrier, then the scatter body over the
+    /// `rows * 8` slots). Outputs are byte for byte those of `rows` launches of
+    /// [`Gpu::moe_router_softmax_topk_k8_wave64_exact`] followed by [`Gpu::moe_scatter_fused_k8`]
+    /// (`topk_idx`, `topk_w`, the five scatter tables), the slots of one expert's bucket in ascending
+    /// order. Returns `Ok(false)` and launches nothing when [`Gpu::moe_route_scatter_k8_w64_admitted`]
+    /// is false: the caller runs the per-row chain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_scatter_k8_wave64_exact(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        rows: usize,
+        norm_topk: bool,
+        expert_token_counts: &GpuTensor,
+        expert_offsets: &GpuTensor,
+        sorted_slot_index: &GpuTensor,
+        expert_tile_ids: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        n_experts: usize,
+        k_top: usize,
+        grouped_rows: usize,
+        block_m: usize,
+    ) -> HipResult<bool> {
+        self.moe_route_scatter_k8_wave64_exact_impl(
+            false,
+            logits,
+            topk_idx,
+            topk_w,
+            rows,
+            norm_topk,
+            expert_token_counts,
+            expert_offsets,
+            sorted_slot_index,
+            expert_tile_ids,
+            inverse_perm,
+            n_experts,
+            k_top,
+            grouped_rows,
+            block_m,
+        )
+    }
+
+    /// [`Gpu::moe_route_scatter_k8_wave64_exact`] of the Qwen4 BF16 recipe
+    /// (`moe_route_scatter_k8_wave64_exact_bf16rt`): the router phase rounds each logit through BF16
+    /// as it loads it and each stored top-k weight, so the launch is bitwise `bf16_round_trip_f32`
+    /// over the logits rows, the plain fused launch, then `bf16_round_trip_f32` over the `rows * 8`
+    /// weights. `logits` is left unrounded; the scatter tables are the plain launch's. Same
+    /// admission, grid and kernarg ABI as the plain entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_scatter_k8_wave64_exact_bf16rt(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        rows: usize,
+        norm_topk: bool,
+        expert_token_counts: &GpuTensor,
+        expert_offsets: &GpuTensor,
+        sorted_slot_index: &GpuTensor,
+        expert_tile_ids: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        n_experts: usize,
+        k_top: usize,
+        grouped_rows: usize,
+        block_m: usize,
+    ) -> HipResult<bool> {
+        self.moe_route_scatter_k8_wave64_exact_impl(
+            true,
+            logits,
+            topk_idx,
+            topk_w,
+            rows,
+            norm_topk,
+            expert_token_counts,
+            expert_offsets,
+            sorted_slot_index,
+            expert_tile_ids,
+            inverse_perm,
+            n_experts,
+            k_top,
+            grouped_rows,
+            block_m,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_scatter_k8_wave64_exact_impl(
+        &mut self,
+        bf16rt: bool,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        rows: usize,
+        norm_topk: bool,
+        expert_token_counts: &GpuTensor,
+        expert_offsets: &GpuTensor,
+        sorted_slot_index: &GpuTensor,
+        expert_tile_ids: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        n_experts: usize,
+        k_top: usize,
+        grouped_rows: usize,
+        block_m: usize,
+    ) -> HipResult<bool> {
+        if !self.moe_route_scatter_k8_w64_admitted(rows, n_experts, k_top) {
+            return Ok(false);
+        }
+        self.bind_thread()?;
+        let func = if bf16rt {
+            "moe_route_scatter_k8_wave64_exact_bf16rt"
+        } else {
+            "moe_route_scatter_k8_wave64_exact"
+        };
+        if bf16rt {
+            self.ensure_kernel(
+                "moe_route_scatter_k8_wave64_exact_bf16rt",
+                kernels::moe_route_scatter_k8_wave64_exact_bf16rt_src(),
+                "moe_route_scatter_k8_wave64_exact_bf16rt",
+            )?;
+        } else {
+            self.ensure_kernel(
+                "moe_route_scatter_k8_wave64_exact",
+                kernels::moe_route_scatter_k8_wave64_exact_src(),
+                "moe_route_scatter_k8_wave64_exact",
+            )?;
+        }
+        let lp = logits.buf.as_ptr();
+        let ip = topk_idx.buf.as_ptr();
+        let wp = topk_w.buf.as_ptr();
+        let n_rows = rows as i32;
+        let norm = i32::from(norm_topk);
+        let cp = expert_token_counts.buf.as_ptr();
+        let op = expert_offsets.buf.as_ptr();
+        let sp = sorted_slot_index.buf.as_ptr();
+        let tp = expert_tile_ids.buf.as_ptr();
+        let invp = inverse_perm.buf.as_ptr();
+        let gr = grouped_rows as i32;
+        let bm = block_m as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &lp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &wp as *const _ as *mut c_void,
+            &n_rows as *const _ as *mut c_void,
+            &norm as *const _ as *mut c_void,
+            &cp as *const _ as *mut c_void,
+            &op as *const _ as *mut c_void,
+            &sp as *const _ as *mut c_void,
+            &tp as *const _ as *mut c_void,
+            &invp as *const _ as *mut c_void,
+            &gr as *const _ as *mut c_void,
+            &bm as *const _ as *mut c_void,
+        ];
+        // The scatter's dynamic histogram LDS (256 ints); the router keeps its rows in registers.
+        let lds_bytes = (n_experts * 4) as u32;
+        let bytes = (rows * n_experts
+            + rows * k_top * 2
+            + rows * k_top
+            + 2 * n_experts
+            + 2 * rows * k_top
+            + n_experts)
+            * 4;
+        let timer = crate::profile::begin_timer(&self.hip, "elementwise", func, bytes);
+        let result =
+            self.launch_maybe_blob(func, [1, 1, 1], [512, 1, 1], lds_bytes, &mut params, || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(lp);
+                b.push_ptr(ip);
+                b.push_ptr(wp);
+                b.push_i32(n_rows);
+                b.push_i32(norm);
+                b.push_ptr(cp);
+                b.push_ptr(op);
+                b.push_ptr(sp);
+                b.push_ptr(tp);
+                b.push_ptr(invp);
+                b.push_i32(gr);
+                b.push_i32(bm);
+                b
+            });
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result.map(|()| true)
+    }
+
     /// X8a: the scatter launch also writes the owner tile mask ([`Gpu::moe_scatter_fused_top10_pmask`]).
     /// Exact gfx1201, the block-wide-scan scatter (not the `HIPFIRE_QWEN4_MOE_SCATTER_SCAN=0` serial walk),
     /// eager launch. Pure: reads flags and device state only.
@@ -3609,7 +4218,7 @@ impl Gpu {
         // pick's x (bitwise the one-row kernel).
         let r4 = k == 640
             && self.flags.qwen4_moe_down_r4_enabled()
-            && !self.replay.is_recording()
+            && !self.replay.blocks_eager_verify_routes()
             && !self.graphs.capture_mode;
         // DESIGN F1: drop-zero planar experts bind the planar twin module (same ABI, grid and
         // arithmetic); the physical row-tile PM twin reads the shipped layout only.
@@ -3903,7 +4512,17 @@ impl Gpu {
         // F16 WMMA grouped down, 8.6 -> 5.4 ms at 1131 tokens.  Not
         // bit-exact (F16 dequant/inputs); gated by KLD against the BF16
         // source like the gate/up arm.
-        if x_row_div == 1 && self.qwen4_moe_down_wmma_applies(m, k, x_src_rows) {
+        if x_row_div == 1
+            && (self.qwen4_moe_down_wmma_applies(m, k, x_src_rows)
+                || crate::gemm::qwen4_moe_down_wmma_35b_applies(
+                    self.arch_caps.has_wmma_w32(),
+                    self.mq4_experts_planar,
+                    m,
+                    k,
+                    x_row_div,
+                    self.route_rows(x_src_rows),
+                ))
+        {
             // Uncached: the activation buffer is reused with new contents per layer.
             let xp = self.convert_fp16_x_uncached(x_src, x_src_rows * k)?;
             return self.gemm_mq4g128v2_moe_grouped_wmma_gfx1151(
@@ -3956,6 +4575,31 @@ impl Gpu {
             && m == 2560
             && k == 640
             && self.route_rows(x_src_rows) >= 10 * crate::gemm::QWEN4_F16_WMMA_MIN_TOKENS
+    }
+
+    /// Whether the 35B-A3B grouped k8 prefill of `tokens` rows runs the F16 WMMA SwiGLU-epilogue
+    /// chain ([`crate::gemm::qwen4_moe_wmma_chain_35b_shape`]) on this device: exact gfx1151 or
+    /// exact gfx1100 with the BF16-input slot-ops combine object, eager (no Redline recording, no
+    /// graph capture). The operand and policy half (dtypes, recipe, call shape, the typed developer
+    /// key) is the dispatch decision's.
+    pub fn qwen4_moe_wmma_chain_35b_applies(
+        &self,
+        gate_up: (usize, usize),
+        down: (usize, usize),
+        k_top: usize,
+        tokens: usize,
+    ) -> bool {
+        crate::gemm::qwen4_moe_wmma_chain_35b_shape(
+            crate::gemm::qwen4_moe_wmma_chain_arch(&self.arch_caps),
+            self.arch_caps.has_wmma_w32(),
+            self.mq4_experts_planar,
+            gate_up,
+            down,
+            k_top,
+            self.route_rows(tokens),
+        ) && self.moe_slot_ops_available()
+            && !self.replay.is_recording()
+            && !self.graphs.capture_mode
     }
 
     /// Whether a `rows`-row grouped Flash-Next MoE prefill takes the F16 WMMA arm end to

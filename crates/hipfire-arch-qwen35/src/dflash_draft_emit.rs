@@ -98,7 +98,7 @@ pub const SCALAR_DRAFT_SEED: &str = "draft_seed";
 const SLIDING_ATTENTION_SYMBOL: &str = "attention_dflash_sliding_f32";
 /// `attention_dflash_sliding_f32` kernarg offsets (`attention.rs`
 /// `attention_dflash_sliding_f32`): q,k,v,out ptrs, then b,l,nh,nkv,hd,scale,
-/// ts,cs,sw.
+/// ts,cs,sw,causal (causal sits at offset 68, constant per draft).
 const ATTN_OFF_B: usize = 32;
 const ATTN_OFF_L: usize = 36;
 const ATTN_OFF_HD: usize = 48;

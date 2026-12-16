@@ -35,10 +35,18 @@ pub const EXPERT_IU4_MIN_ROWS: usize = 1;
 /// (`acc = fma(w, v, acc)` from `+0.0`, then `residual += acc`), with no extra
 /// rounding of the combined residual and no atomics. This is a separate numerical
 /// candidate, not bit-exact to an F16 incumbent route.
+///
+/// [`ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine`] is the same boundary with int8 per-128
+/// activations: the FWHT256 and FWHT128 rotations feed `block_i8_128` records
+/// (`d = RN(amax / 127)`, `q = clamp(rint(RN(x / d)), -127, 127)`) and the GEMMs are the signed-IU8
+/// twins that fold the exact int32 chain per K128 epoch. The SwiGLU rounding, the BF16 slots and the
+/// ordered combine are those of the A4 route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertNumerics {
-    /// BF16 slot boundaries, F32 ordered top-k combine.
+    /// A4 (int4 per-128 activation), BF16 slot boundaries, F32 ordered top-k combine.
     SymmetricBf16SlotsF32OrderedCombine,
+    /// A8 (int8 per-128 activation), BF16 slot boundaries, F32 ordered top-k combine.
+    SymmetricA8Bf16SlotsF32OrderedCombine,
 }
 
 /// Expert recipe and geometry of one MoE layer family.

@@ -17,15 +17,25 @@ pub mod copy_body;
 pub mod decode_replay;
 pub mod decode_serve;
 pub mod decode_step;
+pub mod dflash2_body;
 pub mod dspark_body;
 pub mod dspark_weights;
 pub mod forward;
 pub mod gpu;
 pub mod gpu_forward;
 pub mod gpu_prefill;
+pub mod lanes;
+pub mod mesh_family;
 pub mod oracle;
+pub mod owned_load_report;
+pub mod owned_program;
+pub mod owned_route;
+pub mod owned_selfcheck;
+pub mod railgun_decode;
+pub mod session;
 pub mod spec_target;
 pub mod weights;
+pub mod window_replay;
 
 /// Producer capability: the DSpark draft head (`spec_target::InklingSlotGuard`
 /// target, the paired `<stem>-dspark.<ext>` sidecar) has no measured
@@ -40,10 +50,11 @@ pub use arch_model::{Inkling2Bundle, Inkling2State};
 pub use carrier::{load_inkling2_bundle, INKLING2_MAX_CONTEXT, INKLING2_NATIVE_CONTEXT};
 pub use config::{LoopConfig, ARCH_ID, MTP_SIDECAR_ARCH_ID};
 pub use decode_serve::{
-    admit_row, forward_plain_ar_gpu, forward_plain_ar_gpu_taps, gfx1151_unpinned_eager,
-    release_decode_graph, retained_default_qualified, retained_facts, retained_tapped_qualified,
-    serve_stats, DecodeBackend, DecodeServe, EagerReason, ServeCounts, ServeRoute, ServeStats,
-    PM4_DEFAULT_ON, PM4_TAPPED_DEFAULT_ON,
+    admit_row, enable_window_tape, forward_plain_ar_gpu, forward_plain_ar_gpu_taps,
+    gfx1151_unpinned_eager, release_decode_graph, restore_decode_serve, retained_default_qualified,
+    retained_facts, retained_tapped_qualified, serve_stats, take_decode_serve, window_stats,
+    DecodeBackend, DecodeServe, EagerReason, OwnedDecodePolicy, ServeCounts, ServeRoute,
+    ServeStats, PM4_DEFAULT_ON, PM4_TAPPED_DEFAULT_ON,
 };
 pub use decode_step::{
     copy_decode_taps_out, enqueue_decode_body, enqueue_decode_body_trace, ensure_decode_arena,

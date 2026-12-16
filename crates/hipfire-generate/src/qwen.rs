@@ -2688,7 +2688,7 @@ fn spec_session_route(
 /// ([`plan_resumable`]), 0 = cold. Host-only.
 ///
 /// [`plan_resumable`]: hipfire_runtime::session_cache::plan_resumable
-fn plan_spec_session(
+pub(crate) fn plan_spec_session(
     model: &dyn hipfire_runtime::arch_model::ArchModel,
     spec: &dyn hipfire_runtime::spec::Speculator,
     prompt: &[u32],
@@ -3399,6 +3399,8 @@ pub fn generate_dflash(
     request_seed: u64,
     reasoning_effort: Option<&str>,
     enable_thinking: bool,
+    // The caller's route is `Qwen4Spec`: the load is a Qwen4 model.
+    is_qwen4: bool,
     // Returns false in exactly one case: the request does not fit the loaded
     // speculator's reported ctx capacity (draft-side structures are capped at
     // load — see DEFAULT_DFLASH_CTX_CAP) — and NO output/events were emitted,
@@ -3445,7 +3447,10 @@ pub fn generate_dflash(
     // takeover, DFlash/DSpark, naive sampled mode or penalties); anything
     // else is refused here, before the prompt plan or any state mutation.
     // Handled (true): the caller must not also emit an AR response.
-    let pp_mesh = m.qwen4().is_some_and(|bundle| bundle.pp_mesh_active());
+    let pp_mesh = m
+        .state
+        .as_deref()
+        .is_some_and(|state| state.pipeline_mesh());
     if pp_mesh {
         let native_naive = m
             .speculator
@@ -3485,7 +3490,6 @@ pub fn generate_dflash(
     // DFlash is single-turn by construction — `seq_pos` is reset to 0
     // below before seed_target_hidden_from_prompt runs — so we never
     // need to guard on `seq_pos == 0` here.
-    let is_qwen4 = m.qwen4().is_some();
     // LFM2.5 (arch_id 11) REQUIRES its embedded Jinja chat_template — the
     // hand-rolled Plain ChatML path omits LFM2's `<|startoftext|>` BOS and
     // produces garbage (Plain only if the .hfq carries no template, e.g. an
@@ -3637,7 +3641,6 @@ pub fn generate_dflash(
         .as_ref()
         .map_or(usize::MAX, |s| s.ctx_capacity())
         .min(admitted);
-    let spec_block_size = m.speculator.as_ref().map(|s| s.block_size()).unwrap_or(0);
 
     // Prompt-cache plan (native DFlash reuse). Decide whether this turn is a
     // pure extension of the cached conversation. On a HIT we reuse target KV
@@ -3779,6 +3782,37 @@ pub fn generate_dflash(
         let _ = stdout.flush();
         return true;
     }
+    let sampler = SamplerConfig {
+        temperature: temp,
+        top_p,
+        repeat_penalty,
+        repeat_window,
+        presence_penalty,
+        frequency_penalty,
+        blocked_tokens: Vec::new(),
+        top_k,
+        min_p: Some(min_p),
+    };
+    // `None` only without a speculator (the spec route requires one).
+    let (spec_config, spec_block_size) = m.speculator.as_deref().map_or((None, 0), |drafter| {
+        let config = qwen_spec_config(
+            m.arch_id,
+            pp_mesh,
+            !is_qwen4 && m.raon().is_some(),
+            drafter,
+            &gpu.arch,
+            &sampler,
+            request_seed,
+            !stop.is_empty(),
+            cactus_delta,
+        );
+        let width = if is_qwen4 {
+            drafter.request_block_size(&config)
+        } else {
+            drafter.block_size()
+        };
+        (Some(config), width)
+    });
     // Shared margin with the `generate_spec` hard guard below: prompt +
     // budget + one draft block must fit, so any request the loop would refuse
     // falls back to AR here instead of erroring after `gen_start`.
@@ -3799,6 +3833,11 @@ pub fn generate_dflash(
                 spec_ctx_capacity
             ),
         );
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::SpecToAr,
+            "prompt + budget + one draft block exceed the drafter's context",
+        );
         // The AR body below continues the live state.
         settle_deferred_spec_seed(m, gpu);
         return false;
@@ -3813,6 +3852,74 @@ pub fn generate_dflash(
             !cache_disabled && prompt_end_exact(conversation_tokens, &prompt_tokens, prompt_end)
         }
     };
+    // G12: native Qwen4 MTP / DFlash2, Raon DFlash2, and LLaMA / Qwen2 spec
+    // routes on the engine loop when the flag is set and the load admits it;
+    // a decline (nothing emitted) keeps the loop below.
+    let engine_route = if is_qwen4 {
+        Some(crate::ar::GenerationRoute::Qwen4Spec)
+    } else if m.raon().is_some() {
+        Some(crate::ar::GenerationRoute::RaonSpec)
+    } else if m.llama().is_some() {
+        Some(crate::ar::GenerationRoute::LlamaSpec)
+    } else if crate::ar::active_generation_route() == Some(crate::ar::GenerationRoute::Qwen2Spec) {
+        Some(crate::ar::GenerationRoute::Qwen2Spec)
+    } else {
+        None
+    }
+    .filter(|&route| crate::engine::runs_on_engine(route));
+    if let (Some(config), Some(route)) = (spec_config, engine_route) {
+        let keep_all_eos = matches!(
+            route,
+            crate::ar::GenerationRoute::RaonSpec
+                | crate::ar::GenerationRoute::LlamaSpec
+                | crate::ar::GenerationRoute::Qwen2Spec
+        );
+        let mut eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
+        if !keep_all_eos {
+            eos = vec![eos.first().copied().unwrap_or(0)];
+        } else if let Some(im_end) = im_end_token {
+            if !eos.contains(&im_end) {
+                eos.push(im_end);
+            }
+        }
+        let protocol = crate::engine::chatml::ChatMl {
+            started_in_think,
+            tools: tools.is_some(),
+            stop,
+            min_tokens,
+            max_think_tokens,
+            eos: &eos,
+        };
+        let request = crate::engine::run::Request {
+            sampler,
+            max_tokens,
+            seed: request_seed as u32,
+            opened: false,
+            context_fit: false,
+            spec: Some(crate::engine::spec::SpecRequest {
+                config,
+                stamp: qwen_spec_engine_done,
+            }),
+            // The drafter samples a speculative request and applies
+            // `SpecRequestConfig::penalty_generated_only` itself.
+            generated_only_penalties: false,
+        };
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            route,
+            &prompt_tokens,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return true,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
     // The previous turn's deferred terminal seed (`LoadedModel::spec_deferred_seed`):
     // a cold prefill resets the state the seed extends, so it is dropped unfed
     // and this prefill never waits for its forward; every reuse of the live
@@ -3945,39 +4052,9 @@ pub fn generate_dflash(
     // (`EmitSpec::Qwen35`), and the epilogue (asst-turn cache store + `done`
     // envelope). A future ds4 wrapper (Phase 4 T4c-2) builds its DSML render +
     // ds4 cache plan + `EmitSpec::Deepseek4` and writes its own ds4 `done`.
-    //
-    // Thread the request's sampling into the speculator BEFORE the step loop.
-    // SpecRequestConfig is installed once; greedy (temp 0) is unchanged.
-    // ngram-mod takeovers ride every MTP request the producer can verify
-    // (greedy or sampled, thinking on or off) when `speculation.mtp_ngram`
-    // (env HIPFIRE_MTP_NGRAM) resolves on for this model and GPU: `auto`, the
-    // default, arms native Qwen4 MTP on gfx1151/gfx1201 only.
-    // Raon's AR producer penalizes generated tokens only
-    // (`penalty_generated_only`); the speculative route must follow.
-    let penalty_generated_only = m.raon().is_some();
-    if let Some(spec) = m.speculator.as_mut() {
-        spec.configure_request(SpecRequestConfig {
-            temp,
-            top_p,
-            top_k,
-            min_p,
-            cactus_delta,
-            rng_seed: request_seed,
-            allow_ngram_modifier: spec_name == "mtp"
-                && !pp_mesh
-                && hipfire_config::mtp_ngram_enabled_for_arch(m.arch_id, &gpu.arch),
-            repeat_penalty,
-            repeat_window,
-            presence_penalty,
-            frequency_penalty,
-            // A stop sequence can end a native Qwen4 window strictly inside it;
-            // the drafter keeps its pre-window target/head snapshots reopenable
-            // for `repair_terminal_prefix` only when the request may need that.
-            stop_sequences: !stop.is_empty(),
-            // The Qwen spec routes emit no logprobs.
-            logprobs: false,
-            penalty_generated_only,
-        });
+    // The request's sampling (`spec_config`) reaches the speculator here.
+    if let (Some(spec), Some(config)) = (m.speculator.as_mut(), spec_config) {
+        spec.configure_request(config);
     }
     let prefill_tokens_full = prefill_tokens.len();
     // The Jinja prompt can open `<think>` without emitting that token during
@@ -4186,6 +4263,12 @@ pub fn generate_dflash(
                         m.speculator.as_ref().map(|s| s.request_stats()),
                     );
                 }
+                if spec_name == "dflash2" {
+                    dflash_lookup_done_fields(
+                        &mut pending_done,
+                        m.speculator.as_ref().map(|s| s.request_stats()),
+                    );
+                }
                 // Stage canonical calls before handshake so pure-tool HTTP
                 // terminals are complete at commit_ready. Final done is identical.
                 stage_terminal_tool_calls(&mut pending_done, finish_reason, wire_tool_calls);
@@ -4332,6 +4415,12 @@ pub fn generate_dflash(
                 m.speculator.as_ref().map(|s| s.request_stats()),
             );
         }
+        if spec_name == "dflash2" {
+            dflash_lookup_done_fields(
+                &mut pending_done,
+                m.speculator.as_ref().map(|s| s.request_stats()),
+            );
+        }
         stage_terminal_tool_calls(&mut pending_done, finish_reason, &wire_calls);
         let decision = await_client_terminal_commit(stdout, id, &pending_done);
         let intended_release = finish_reason == "tool_calls" && !wire_calls.is_empty();
@@ -4388,12 +4477,87 @@ fn spec_retire_done_fields(done: &mut serde_json::Value, run: &SpecRun) {
     }
 }
 
+/// The Qwen speculator's request configuration: the request's sampler and
+/// seed, installed once before the windows (greedy, temperature 0, is
+/// unchanged). ngram-mod takeovers ride every native MTP request the
+/// producer can verify when `speculation.mtp_ngram` (env HIPFIRE_MTP_NGRAM)
+/// resolves on for this model and GPU (`auto`, the default, arms native
+/// Qwen4 MTP on gfx1151/gfx1201 only), never under a pipeline mesh. A stop
+/// sequence can end a native Qwen4 window strictly inside it: the drafter
+/// then keeps its pre-window snapshots reopenable for
+/// `repair_terminal_prefix`. Raon's AR producer penalizes generated tokens
+/// only (`penalty_generated_only`); the speculative route follows. The Qwen
+/// spec routes emit no logprobs. The caller names the load's facts
+/// (`arch_id`, `pp_mesh`, `penalty_generated_only`), so the engine route
+/// reaches no bundle downcast.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen_spec_config(
+    arch_id: u32,
+    pp_mesh: bool,
+    penalty_generated_only: bool,
+    drafter: &dyn Speculator,
+    gpu_arch: &str,
+    sampler: &SamplerConfig,
+    seed: u64,
+    stop_sequences: bool,
+    cactus_delta: f32,
+) -> SpecRequestConfig {
+    let mtp = drafter.name() == "mtp";
+    SpecRequestConfig {
+        temp: sampler.temperature,
+        top_p: sampler.top_p,
+        top_k: sampler.top_k,
+        min_p: sampler.min_p.unwrap_or(0.0),
+        cactus_delta,
+        rng_seed: seed,
+        allow_ngram_modifier: mtp
+            && !pp_mesh
+            && hipfire_config::mtp_ngram_enabled_for_arch(arch_id, gpu_arch),
+        repeat_penalty: sampler.repeat_penalty,
+        repeat_window: sampler.repeat_window,
+        presence_penalty: sampler.presence_penalty,
+        frequency_penalty: sampler.frequency_penalty,
+        stop_sequences,
+        logprobs: false,
+        penalty_generated_only,
+    }
+}
+
+/// The Qwen spec route's speculative `done` fields for an engine-loop
+/// request, as the legacy wrapper writes them: `dflash`, `tau` (accepted
+/// drafts per window), `cycles` (windows), the retirement fields and, for
+/// native MTP, [`qwen_mtp_done_fields`].
+pub(crate) fn qwen_spec_engine_done(
+    done: &mut serde_json::Value,
+    s: &crate::engine::spec::SpecDone,
+) {
+    let t = &s.tally;
+    let tau = if t.windows > 0 {
+        t.accepted as f64 / t.windows as f64
+    } else {
+        0.0
+    };
+    done["dflash"] = true.into();
+    done["tau"] = ((tau * 100.0).round() / 100.0).into();
+    done["cycles"] = t.windows.into();
+    if let Some(at) = t.retired_at {
+        done["spec_retired"] = true.into();
+        done["spec_retired_at"] = at.into();
+    }
+    if t.retired_at.is_some() || t.ar_steps > 0 {
+        done["ar_tokens"] = t.ar_steps.into();
+    }
+    if s.drafter == "mtp" {
+        qwen_mtp_done_fields(done, t.accepted, s.stats);
+    }
+}
+
 /// Break-even line of the spec → AR retirement policy: `HIPFIRE_SPEC_RETIRE`
 /// (`raw`) when set (see [`hipfire_runtime::spec_retire::parse_break_even`]),
 /// else the drafter's measured line (`drafter`), else the shared default. A
 /// malformed value turns retirement off and says so, rather than guessing a
 /// line.
-fn spec_retire_break_even(
+pub(crate) fn spec_retire_break_even(
     raw: Option<&str>,
     drafter: Option<hipfire_runtime::spec_retire::BreakEven>,
 ) -> Option<hipfire_runtime::spec_retire::BreakEven> {
@@ -8842,6 +9006,34 @@ pub fn qwen_dflash_done_value(
     })
 }
 
+/// The verbatim-copy lookup fields of a generic DFlash2 `done`
+/// (`speculation.dflash_lookup`): the windows that verified copy candidates
+/// in place of the neural draft, the candidates they offered and the ones
+/// accepted. Absent when the lookup is not armed.
+fn dflash_lookup_done_fields(
+    done: &mut serde_json::Value,
+    stats: Option<hipfire_runtime::spec::MtpRequestStats>,
+) {
+    let (Some(obj), Some(stats)) = (done.as_object_mut(), stats) else {
+        return;
+    };
+    if !stats.mtp_ngram {
+        return;
+    }
+    obj.insert(
+        "dflash_lookup_windows".into(),
+        serde_json::json!(stats.ngram_mod_windows),
+    );
+    obj.insert(
+        "dflash_lookup_drafts".into(),
+        serde_json::json!(stats.ngram_mod_drafts),
+    );
+    obj.insert(
+        "dflash_lookup_accepted".into(),
+        serde_json::json!(stats.ngram_mod_accepted),
+    );
+}
+
 /// The native MTP fields of a spec-route `done` (`spec_name == "mtp"`):
 /// `mtp: true` in place of `dflash`; `accepted`, the drafts accepted over
 /// every window, so `tau = accepted / cycles` exactly; the n-gram-mod
@@ -11767,8 +11959,9 @@ pub fn generate_qwen4_ar(
 ) {
     let route = crate::ar::GenerationRoute::Qwen4Ar;
     let Some((vocab_size, eos_token)) = m
-        .qwen4()
-        .map(|bundle| (bundle.config.vocab_size, bundle.config.eos_token_id))
+        .state
+        .as_deref()
+        .and_then(|state| Some((state.vocab_size(), state.eos_ids().first().copied()?)))
     else {
         emit_active_attempt_error(
             stdout,
@@ -11834,7 +12027,7 @@ pub fn generate_qwen4_ar(
             stop,
             min_tokens,
             max_think_tokens,
-            eos: vec![eos_token],
+            eos: &[eos_token],
         };
         let request = crate::engine::run::Request {
             sampler: hipfire_runtime::sampler::SamplerConfig {
@@ -11850,6 +12043,10 @@ pub fn generate_qwen4_ar(
             },
             max_tokens,
             seed: request_seed,
+            opened: false,
+            context_fit: false,
+            spec: None,
+            generated_only_penalties: false,
         };
         match crate::engine::run::run(
             m,
@@ -11863,7 +12060,7 @@ pub fn generate_qwen4_ar(
         ) {
             crate::engine::run::Outcome::Served => return,
             crate::engine::run::Outcome::Declined(reason) => {
-                eprintln!("[engine] {} declined, legacy loop: {reason}", route.name());
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
             }
         }
     }
@@ -12536,7 +12733,7 @@ pub fn drop_deferred_spec_seed(m: &mut LoadedModel) {
 /// Qwen4 model. The mesh form mirrors `MtpSpeculator::prefill`: a cache hit
 /// fills the suffix from `prefill_start`, a miss fills the whole prompt.
 #[allow(clippy::too_many_arguments)]
-fn spec_prefill(
+pub(crate) fn spec_prefill(
     pp: Option<&mut hipfire_runtime::multi_gpu::Gpus>,
     gpu: &mut rdna_compute::Gpu,
     spec: &mut dyn Speculator,
@@ -12640,7 +12837,7 @@ fn spec_step(
 /// pipeline-parallel Qwen4 model. The mesh drafter always advances the target
 /// itself: `Ok(false)` would send the caller to the single-card
 /// `spec_advance`, which a mesh bundle cannot run, so it is an error here.
-fn spec_forced_advance(
+pub(crate) fn spec_forced_advance(
     pp: Option<&mut hipfire_runtime::multi_gpu::Gpus>,
     gpu: &mut rdna_compute::Gpu,
     spec: &mut dyn Speculator,
@@ -12665,7 +12862,7 @@ fn spec_forced_advance(
 /// `Speculator::repair_terminal_prefix` of the spec loop, on the mesh for a
 /// pipeline-parallel Qwen4 model (`Ok(false)` leaves the caller on its reset
 /// or realign path).
-fn spec_repair_terminal_prefix(
+pub(crate) fn spec_repair_terminal_prefix(
     pp: Option<&mut hipfire_runtime::multi_gpu::Gpus>,
     gpu: &mut rdna_compute::Gpu,
     spec: &mut dyn Speculator,
@@ -12685,7 +12882,7 @@ fn spec_repair_terminal_prefix(
 /// an unrepaired terminal (`after_terminal`) or before a prefix-realign
 /// replay; the first failure's message, if any. On the mesh both are the
 /// all-band reset (a Qwen4 target's terminal reset is its ordinary reset).
-fn spec_reset_for_realign(
+pub(crate) fn spec_reset_for_realign(
     pp: Option<&mut hipfire_runtime::multi_gpu::Gpus>,
     gpu: &mut rdna_compute::Gpu,
     spec: &mut dyn Speculator,

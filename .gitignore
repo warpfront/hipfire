@@ -1,6 +1,8 @@
 # Build output (not binaries shipped in releases)
 /target
 *.o
+# PeaceMaker x86 M0 fixture: the committed rustc object (never linked or run).
+!crates/peacemaker-x86/tests/fixtures/qt53.o
 *.so
 *.dll
 

@@ -541,6 +541,37 @@ impl PackedTargetHead {
             44, packed, HIDDEN,
         ))
     }
+
+    /// The trunk head's raw logits over ALL [`PADDED_VOCAB`] rows for `rows`
+    /// rows of `x`, into `out` (`[rows, PADDED_VOCAB]`). The same GEMV/GEMM
+    /// as [`InklingTargetHead::unembed`] before its compaction; used only by
+    /// the DFlash 2 oracle's padded-vocabulary negative control.
+    pub fn unembed_padded(
+        &mut self,
+        gpu: &mut Gpu,
+        x: &GpuTensor,
+        rows: usize,
+        out: &GpuTensor,
+    ) -> Result<(), String> {
+        if rows == 0 || rows > K_MAX {
+            return Err(format!(
+                "inkling dspark: padded unembed of {rows} rows outside 1..={K_MAX}"
+            ));
+        }
+        let xv = view(x, 0, &[rows, HIDDEN]);
+        let y = view(out, 0, &[rows, PADDED_VOCAB]);
+        if rows == 1 {
+            weight_gemv(
+                gpu,
+                &self.unembed,
+                &view(&xv, 0, &[HIDDEN]),
+                &view(&y, 0, &[PADDED_VOCAB]),
+            )
+            .map_err(hip("padded unembed gemv"))
+        } else {
+            weight_gemm(gpu, &self.unembed, &xv, &y, rows).map_err(hip("padded unembed gemm"))
+        }
+    }
 }
 
 impl InklingTargetHead for PackedTargetHead {

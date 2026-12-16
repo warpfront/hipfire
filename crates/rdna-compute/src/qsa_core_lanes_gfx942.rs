@@ -508,7 +508,7 @@ mod tests {
             for eager in [true, false] {
                 assert_eq!(
                     super::super::qsa_decode_attention_policy_with(
-                        &caps, format, 256, 24, 2, 2051, eager,
+                        &caps, format, 256, 24, 2, 2051, 2051, eager,
                     ),
                     QsaDecodeAttentionPolicy::PerHead,
                     "{format:?} eager={eager}"

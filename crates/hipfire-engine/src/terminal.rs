@@ -782,13 +782,17 @@ pub fn batch_apply_terminal_control(kind: &str, id: &str, attempt_id: u64) {
 }
 
 pub fn batch_check_abort(id: &str, attempt_id: u64, generation: BatchGeneration) -> bool {
+    batch_check_abort_key(&AttemptKey::new(id, attempt_id), generation)
+}
+
+/// Poll an active admission without rebuilding its request key.
+pub fn batch_check_abort_key(key: &AttemptKey, generation: BatchGeneration) -> bool {
     let cell = batch_terminal_control();
     let g = cell.mu.lock().unwrap();
-    let key = AttemptKey::new(id, attempt_id);
-    if let Some(entry) = g.entries.get(&key) {
+    if let Some(entry) = g.entries.get(key) {
         return entry.generation == generation && entry.abort_latched;
     }
-    g.handoffs.get(&key).is_some_and(|handoff| {
+    g.handoffs.get(key).is_some_and(|handoff| {
         handoff.admission == generation && !handoff.adopted && handoff.abort_latched
     })
 }
@@ -1455,26 +1459,27 @@ pub fn emit_staged_terminal_done_outcome(
             claimed = true;
         }
     }
-    let stamped;
-    let pending_done = match pending_done.as_object() {
-        Some(obj) if !obj.contains_key("loop") => {
-            let mut obj = obj.clone();
-            stamp_legacy_loop(&mut obj);
-            stamped = serde_json::Value::Object(obj);
-            &stamped
-        }
-        _ => pending_done,
-    };
-    let delivered = writeln!(stdout, "{}", pending_done).is_ok() && stdout.flush().is_ok();
+    let mut stamped = pending_done.clone();
+    if let Some(obj) = stamped.as_object_mut() {
+        stamp_legacy_loop(obj);
+    }
+    let delivered = writeln!(stdout, "{}", stamped).is_ok() && stdout.flush().is_ok();
     TerminalEmitOutcome::new(claimed, delivered)
 }
 
 /// G12: every staged terminal names the loop that produced it. The engine
 /// loop stages its own `"loop": "engine"`, so a missing field is a legacy
-/// loop. Applied to `commit_ready` and `done` alike, so the client sees the
-/// same payload in both.
+/// loop. A request that fell back from the route it asked for lists why
+/// (`fallback`, [`hipfire_runtime::semantic::note_fallback`]). Applied to
+/// `commit_ready` and `done` alike, so the client sees the same payload in
+/// both.
 fn stamp_legacy_loop(obj: &mut serde_json::Map<String, serde_json::Value>) {
     obj.entry("loop").or_insert_with(|| "legacy".into());
+    let attempt_id = obj
+        .get("attempt_id")
+        .and_then(|value| value.as_u64())
+        .unwrap_or_else(active_attempt_id);
+    hipfire_runtime::semantic::stamp_fallback(obj, attempt_id);
 }
 
 /// The `commit_ready` of a staged `done`: the same payload (the `loop` stamp
@@ -1526,6 +1531,26 @@ pub fn think_continuation() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HIPF-631: a staged legacy terminal carries its request's fallback on
+    /// `commit_ready`; a request on its route (another id) carries none.
+    #[test]
+    fn commit_ready_names_the_request_fallback() {
+        use hipfire_runtime::semantic::{begin_fallback, note_fallback};
+        begin_fallback("r", 3);
+        note_fallback("r", 3, "engine_to_legacy", "a speculator is attached");
+        let staged = serde_json::json!({"type": "done", "id": "r", "attempt_id": 3});
+        let ready = commit_ready_envelope(&staged).unwrap();
+        assert_eq!(ready["loop"], "legacy");
+        assert_eq!(ready["fallback"][0]["kind"], "engine_to_legacy");
+        let other =
+            serde_json::json!({"type": "done", "id": "s", "attempt_id": 3, "loop": "engine"});
+        assert!(commit_ready_envelope(&other)
+            .unwrap()
+            .get("fallback")
+            .is_none());
+        begin_fallback("r", 3);
+    }
 
     #[test]
     fn commit_effects_commit_preserves_intended_flags() {

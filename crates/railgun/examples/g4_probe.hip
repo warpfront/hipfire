@@ -38,7 +38,7 @@ struct P {
 
 enum Flag : u32 { FIRST_WRITER = 1, RECORD_KEYS = 2, CLASSIFY_OLD = 4 };
 // Counter slots per trial.
-enum Slot : u32 { OK = 0, OLD = 1, FUTURE = 2, FIRSTV = 3, OTHER = 4, CHECKED = 5, SLOTS = 8 };
+enum Slot : u32 { OK = 0, OLD = 1, FUTURE = 2, FIRSTV = 3, OTHER = 4, CHECKED = 5, SLOTS = 16 };
 #define FIRST_XOR 0x5a5a5a5au
 #define WG 256
 
@@ -220,4 +220,194 @@ extern "C" __global__ __launch_bounds__(WG) void g4_consume_s(P p) {
 extern "C" __global__ __launch_bounds__(WG) void g4_indep(P p) {
     u32 i = blockIdx.x * WG + threadIdx.x;
     if (i < 4096) p.aux[i] = p.aux[i] * 1664525u + 1013904223u + p.epoch;
+}
+
+// Plant: `g4_produce` with one wrong word (word 5 of the footprint written as
+// `val ^ 1`), synchronization intact. The independent checker must report
+// exactly that word as OTHER in every consumer that covers it; it is never a
+// cache control. A separate kernel so `g4_produce` is unchanged.
+extern "C" __global__ __launch_bounds__(WG) void g4_produce_plant(P p) {
+    u32 w = blockIdx.x;
+    u32 part = (w + p.rot) % p.nwg;
+    record_key(p, 1, part);
+    u32 per = p.n / p.nwg;
+    u32 x = (p.flags & FIRST_WRITER) ? FIRST_XOR : 0u;
+    for (u32 j0 = threadIdx.x * 8; j0 < per; j0 += WG * 8) {
+        spin(p.delay);
+#pragma unroll
+        for (u32 k = 0; k < 8; ++k) {
+            u32 i = produce_index(p, part, j0 + k);
+            p.data[i] = val(p.epoch, i) ^ x ^ (i == 5u ? 1u : 0u);
+        }
+    }
+}
+
+// ───────────────────────── A8 sidecar motif (audit GFX12-WAR-AUDIT §4) ─────────────────────────
+//
+// The row falsifier for the gfx12 `war_pre_writer` boundary on the store shape of the real A8
+// sidecar writer (`ffn_situ_grouped_rotate_i8_gfx1201` -> `emit_i8_sidecar_from_producer8`,
+// block_i8_128 = 136 B = {f32 d, i32 s, i8 qs[128]}):
+//   * one wave (32 lanes) per (token, 256-group); half-wave h = lane >> 4 owns block
+//     (2 * group + h) * ntok + token; lane j stores one b64 at qs bytes 8j (dword 2 + 2j of the
+//     block) and lane 0 also the b64 header {d, s} at dword 0;
+//   * blocks are 136 B apart, so every 128 B line holds pieces of several blocks, and tokens
+//     t, t+1 (adjacent blocks) belong to waves `groups` apart in the grid (other WGPs): the
+//     hot overlapping subline. The real decode launch is ntok 8, groups 5: 80 blocks, 10880 B.
+// Dword i of the hot region holds val(e, i) at epoch e, as in the single-hop rows.
+//
+// Neighbour canaries: MCL dwords before and MCH after the hot region share its first and last
+// lines. A separate wave (rotated placement) rewrites them with cval(e, i) at the start of every
+// motif; they are never touched by the overwriter. A stale or clobbering line shows up as CBAD.
+//
+// Motif m (no System between motifs; one System opens a chain):
+//   canary(e); RAW; read_chk(e-1, delayed); X; produce_a8(e); RAW; consume_chk(e)
+// Every checked reader writes its own result row; rows are read only after completion.
+#define MCL 12u  // 48 B: canary-lo shares the first line with the first blocks
+#define MCH 32u  // 128 B: canary-hi shares the last line with the last block(s)
+#define BLK 34u  // dwords of one block_i8_128
+#define M_CBAD 8
+#define M_CCHK 9
+enum MFlag : u32 { M_CLASSIFY = 1, M_RECORD = 2, M_PLANT = 4 };
+
+struct M {
+    u32* data;    // hot region base (canary-lo first); hot dwords start at MCL
+    u32* result;  // this motif's counter row
+    u32* keys;    // placement keys (3 * nrd dwords) or null
+    u32* spare;
+    u32 nblk;     // blocks = 2 * groups * ntok
+    u32 ntok;
+    u32 groups;
+    u32 epoch;
+    u32 rot;      // producer / canary wave placement rotation
+    u32 rrot;     // reader / consumer region rotation
+    u32 flags;
+    u32 delay;
+    u32 nrd;      // reader / consumer workgroups
+    u32 total;    // MCL + BLK * nblk + MCH dwords
+    u32 cover;    // dwords per reader workgroup (total, or a slice)
+    u32 pad;
+};
+
+__device__ __forceinline__ u32 cval(u32 e, u32 i) { return val(e ^ 0xA5A5A5A5u, i) ^ 0x3C3C3C3Cu; }
+
+__device__ __forceinline__ void classify_m(u32 v, u32 i, u32 e, bool expect_old, const M& p, u32 c[10]) {
+    if (i < MCL || i >= p.total - MCH) {
+        c[M_CCHK]++;
+        if (v != cval(e, i)) c[M_CBAD]++;
+        return;
+    }
+    u32 now = val(e, i), old = val(e - 1, i);
+    u32 want = expect_old ? old : now;
+    if (v == want) c[OK]++;
+    else if (!expect_old && v == old) c[OLD]++;
+    else if (expect_old && v == now) c[FUTURE]++;
+    else if (v == (now ^ FIRST_XOR)) c[FIRSTV]++;
+    else c[OTHER]++;
+    c[CHECKED]++;
+}
+
+__device__ void m_flush(const M& p, const u32 c[10]) {
+#pragma unroll
+    for (int k = 1; k < 10; ++k) {
+        if (k == 6 || k == 7) continue;  // 7 is the warm-read sink
+        u32 t = wave_sum(c[k]);
+        if ((threadIdx.x & 31) == 0 && t) atomicAdd(&p.result[k], t);
+    }
+}
+
+__device__ __forceinline__ bool m_is_canary(const M& p, u32 i) { return i < MCL || i >= p.total - MCH; }
+
+extern "C" __global__ __launch_bounds__(WG) void g4_m_init(M p) {
+    for (u32 i = blockIdx.x * WG + threadIdx.x; i < p.total; i += p.nrd * WG)
+        p.data[i] = m_is_canary(p, i) ? (0xDEAD0000u ^ i) : val(p.epoch, i);
+}
+
+// Canary writer: one workgroup, chosen by the rotation, rewrites both canary ranges.
+extern "C" __global__ __launch_bounds__(WG) void g4_m_canary(M p) {
+    if (blockIdx.x != p.rot % p.nrd) return;
+    for (u32 k = threadIdx.x; k < MCL + MCH; k += WG) {
+        u32 i = k < MCL ? k : p.total - MCH + (k - MCL);
+        p.data[i] = cval(p.epoch, i);
+    }
+}
+
+// Placement key + 1 (the low 10 bits of HW_ID1 are masked off, so the shift loses nothing): the
+// host zeroes the keys per IB and treats 0 as "no wave wrote this entry".
+__device__ __forceinline__ void m_record(const M& p, u32 role, u32 index) {
+    if ((p.flags & M_RECORD) && p.keys && (threadIdx.x & 31) == 0 && index < p.nrd)
+        p.keys[role * p.nrd + index] = (hw_key() >> 10) + 1u;
+}
+
+// Checked (M_CLASSIFY: expects e-1 on the hot dwords, FUTURE if it sees e) or warm-only reader.
+extern "C" __global__ __launch_bounds__(WG) void g4_m_read(M p) {
+    u32 w = blockIdx.x;
+    m_record(p, 0, w);
+    u32 w2 = (w + p.rrot) % p.nrd;
+    u32 lo = p.cover == p.total ? 0u : w2 * p.cover;
+    u32 hi = lo + p.cover < p.total ? lo + p.cover : p.total;
+    u32 c[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    u32 sink = 0;
+    const u32x4* d = reinterpret_cast<const u32x4*>(p.data);
+    for (u32 q = lo / 4 + threadIdx.x; q < hi / 4; q += WG) {
+        spin(p.delay);
+        u32x4 v = d[q];
+        if (p.flags & M_CLASSIFY) {
+            u32 i = q * 4;
+            classify_m(v.x, i, p.epoch, true, p, c);
+            classify_m(v.y, i + 1, p.epoch, true, p, c);
+            classify_m(v.z, i + 2, p.epoch, true, p, c);
+            classify_m(v.w, i + 3, p.epoch, true, p, c);
+        } else {
+            sink ^= v.x ^ v.y ^ v.z ^ v.w;
+        }
+    }
+    if (p.flags & M_CLASSIFY) {
+        m_flush(p, c);
+    } else if (sink == 0x13579bdfu && threadIdx.x == 0) {
+        p.result[7] = sink;
+    }
+}
+
+// Checked consumer: expects this motif's value on the hot dwords and cval(e) on the canaries.
+extern "C" __global__ __launch_bounds__(WG) void g4_m_consume(M p) {
+    u32 w = blockIdx.x;
+    m_record(p, 2, w);
+    u32 w2 = (w + p.rrot) % p.nrd;
+    u32 lo = p.cover == p.total ? 0u : w2 * p.cover;
+    u32 hi = lo + p.cover < p.total ? lo + p.cover : p.total;
+    u32 c[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const u32x4* d = reinterpret_cast<const u32x4*>(p.data);
+    for (u32 q = lo / 4 + threadIdx.x; q < hi / 4; q += WG) {
+        u32x4 v = d[q];
+        u32 i = q * 4;
+        classify_m(v.x, i, p.epoch, false, p, c);
+        classify_m(v.y, i + 1, p.epoch, false, p, c);
+        classify_m(v.z, i + 2, p.epoch, false, p, c);
+        classify_m(v.w, i + 3, p.epoch, false, p, c);
+    }
+    m_flush(p, c);
+}
+
+// A8 sidecar overwriter: the store shape of `emit_i8_sidecar_from_producer8`, one wave per
+// (token, group), grid = ntok * groups, wave `blockIdx.x` rotated by `rot`. With M_PLANT the
+// word at hot dword 5 (qs piece j = 1 of block 0) is written `val ^ 1`.
+extern "C" __global__ __launch_bounds__(32) void g4_m_produce(M p) {
+    u32 nw = p.ntok * p.groups;
+    u32 w = (blockIdx.x + p.rot) % nw;
+    u32 token = w / p.groups;
+    u32 group = w % p.groups;
+    u32 lane = threadIdx.x;
+    u32 half = lane >> 4;
+    u32 j = lane & 15;
+    m_record(p, 1, blockIdx.x);
+    u32 b0 = MCL + BLK * ((2 * group + half) * p.ntok + token);
+    u32 i0 = b0 + 2 + 2 * j;
+    spin(p.delay);
+    uint2 v = make_uint2(val(p.epoch, i0), val(p.epoch, i0 + 1));
+    if (p.flags & M_PLANT) {
+        if (i0 == MCL + 5u) v.x ^= 1u;
+        if (i0 + 1 == MCL + 5u) v.y ^= 1u;
+    }
+    *reinterpret_cast<uint2*>(p.data + i0) = v;
+    if (j == 0) *reinterpret_cast<uint2*>(p.data + b0) = make_uint2(val(p.epoch, b0), val(p.epoch, b0 + 1));
 }

@@ -243,6 +243,19 @@ impl Gpu {
         moe_slot_ops_kernel(&self.arch).is_some()
     }
 
+    /// Load both embedded combine twins (v1 and, where present, v2) now, so the first combine launch
+    /// inside a Redline recording window loads no module. A device without the object is a no-op.
+    pub fn prewarm_moe_down_combine(&mut self) -> HipResult<()> {
+        self.bind_thread()?;
+        if let Some((image, symbol)) = moe_slot_ops_kernel(&self.arch) {
+            self.ensure_embedded_kernel(symbol, image, symbol)?;
+        }
+        if let Some((image, symbol)) = moe_slot_ops_v2_kernel(&self.arch) {
+            self.ensure_embedded_kernel(symbol, image, symbol)?;
+        }
+        Ok(())
+    }
+
     /// Grouped BF16-input down combine, certified builder kernel
     /// ([`MOE_DOWN_COMBINE_BF16IN_PM_GFX1201_SYMBOL`]), stream-ordered on the
     /// active stream.

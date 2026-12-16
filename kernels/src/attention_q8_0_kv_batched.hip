@@ -220,9 +220,11 @@ extern "C" __global__ void attention_q8_0_kv_batched(
 // Additive sibling of attention_q8_0_kv_batched's independent contract
 // (negative max_seq). Existing symbol/ABI above is untouched.
 //
-// Grid: [n_heads, batch_size, 1]  — physical lane = blockIdx.y
-// - active_mask bit b selects lane b (max 64 lanes; u64 mask).
-// - Inactive lanes return before any Q/KV pointer dereference or write.
+// Grid: [n_heads, batch_size, 1]  — batch row b = blockIdx.y
+// - active_mask bit b selects row b (max 64 rows; u64 mask).
+// - Inactive rows return before any Q/KV pointer dereference or write.
+// - Row b reads lane `row_lane ? row_lane[b] : b`: several rows of one lane
+//   (a speculative verify block) each take their own causal bound.
 // - lane_capacity is positive; each lane reads only its private
 //   [lane * capacity, (lane + 1) * capacity) Q8 cache slice.
 // - window == 0 -> full causal over [0, positions[b]+1)
@@ -241,7 +243,8 @@ extern "C" __global__ void attention_q8_0_kv_independent_masked_windowed(
     float scale_attn,
     int batch_size,
     unsigned long long active_mask,
-    int window
+    int window,
+    const int* __restrict__ row_lane            // [batch_size] or nullptr = row b
 ) {
     const int h = blockIdx.x;
     const int b = blockIdx.y;
@@ -267,8 +270,9 @@ extern "C" __global__ void attention_q8_0_kv_independent_masked_windowed(
     const int total_blocks_per_pos = n_kv_heads * blocks_per_head;
     const int kv_head_block_start = kv_h * blocks_per_head;
     const size_t lane_bytes = (size_t)lane_capacity * total_blocks_per_pos * 34;
-    const unsigned char* k_lane = k_cache + (size_t)b * lane_bytes;
-    const unsigned char* v_lane = v_cache + (size_t)b * lane_bytes;
+    const size_t lane = (row_lane != nullptr) ? (size_t)row_lane[b] : (size_t)b;
+    const unsigned char* k_lane = k_cache + lane * lane_bytes;
+    const unsigned char* v_lane = v_cache + lane * lane_bytes;
 
     float* scores = sdata;
     float* workspace = sdata + seq_len;

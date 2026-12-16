@@ -21,7 +21,7 @@ spec = importlib.util.spec_from_file_location(
 rg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rg)
 
-REPO = "test/split-flash"
+REPO = "hipfire-models/test-split-flash"
 BASE = "qwen3.8-flash-next-base.mq3-xts"
 Q4 = f"{BASE}.ple-q4"
 Q8 = f"{BASE}.ple-q8"

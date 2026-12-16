@@ -326,6 +326,10 @@ pub struct LoadShape<'a> {
     /// ([`window_route_of`], the panel/codec/kernel preflight and
     /// [`crate::slowlink_prefill::bind_at_load`]), never by recipe name.
     pub routed_experts: bool,
+    /// The load's sealed grouped route serves its routed-expert geometry
+    /// ([`load_has_sealed_route`]): a geometry with none (the Qwen4-35B-A3B aggregate layout)
+    /// declines S1 here, before the symmetric-IU4 header scan and the link probe.
+    pub sealed_route: bool,
     pub expert_keep: bool,
     /// `HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS` set explicitly.
     pub explicit_vram_layers: bool,
@@ -498,6 +502,10 @@ pub fn preflight(mode: SlowlinkMode, shape: &LoadShape<'_>) -> Result<(), Slowli
         (shape.expert_parallel, "expert parallelism"),
         (shape.pipeline_band, "pipeline parallelism"),
         (!shape.routed_experts, "no routed experts"),
+        (
+            !shape.sealed_route,
+            "routed-expert geometry with no sealed grouped route: the S1 window runs the sealed expert-slab or the sealed-geometry aggregate QT44/QT53 route only",
+        ),
         (shape.expert_keep, "expert-keep artifact"),
         (
             shape.explicit_vram_layers,
@@ -558,6 +566,32 @@ pub fn window_route_of(weights: &[hipfire_runtime::weight_manifest::WeightEntry]
         WindowRoute::Aggregate
     }
 }
+
+/// Whether the sealed route of `layout` serves the routed-expert geometry of `config`: a slab
+/// artifact's expert-slab route always declares its route policy, the aggregate QT44/QT53 route
+/// only for the geometry the sealed grouped kernels were built for
+/// ([`hipfire_dispatch::families::moe::sealed_grouped_route_geometry`]: Flash-Next, 512 experts,
+/// top-10, hidden 2560, routed width 640). A QT44/QT53 layer of any other geometry
+/// (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048, routed width 512) declares no route policy,
+/// so every S1 tile call refuses it ("the call declares neither the sealed expert-slab nor the
+/// aggregate QT44/QT53 route") and the load would run the incumbent route at the S1 tile's chunk
+/// while still paying the S1 census. S1 is declined for it before any charge.
+pub fn window_route_serves_geometry(layout: WindowRoute, config: &Qwen4Config) -> bool {
+    layout == WindowRoute::SlabIu4
+        || hipfire_dispatch::families::moe::sealed_grouped_route_geometry(
+            crate::gpu_forward::qwen4_route_geometry(config),
+        )
+}
+
+/// [`window_route_serves_geometry`] of a load's own manifest layout ([`window_route_of`]) and
+/// config: the value of [`LoadShape::sealed_route`].
+pub fn load_has_sealed_route(
+    weights: &[hipfire_runtime::weight_manifest::WeightEntry],
+    config: &Qwen4Config,
+) -> bool {
+    window_route_serves_geometry(window_route_of(weights), config)
+}
+
 /// The Qwen4 MoE programs' recipe keeps the BF16 storage boundaries the symmetric IU4 kernels
 /// implement (`MoeRecipe::SoftmaxGatedShared { bf16_round_trip: true, .. }` in `program.rs` and
 /// the forward's own params): the recipe fact of [`SymIu4RouteFacts`]. Every tile call still
@@ -2758,6 +2792,7 @@ pub struct StructuralShape {
     pub expert_parallel: bool,
     pub pipeline_band: bool,
     pub routed_experts: bool,
+    pub sealed_route: bool,
     pub expert_keep: bool,
     pub hotset_sidecar: bool,
     pub whole_first: bool,
@@ -2790,6 +2825,7 @@ impl<'a> LoadShape<'a> {
             expert_parallel: structural.expert_parallel,
             pipeline_band: structural.pipeline_band,
             routed_experts: structural.routed_experts,
+            sealed_route: structural.sealed_route,
             expert_keep: structural.expert_keep,
             explicit_vram_layers: explicit.is_some(),
             hotset_sidecar: structural.hotset_sidecar,
@@ -3251,6 +3287,7 @@ mod tests {
             expert_parallel: false,
             pipeline_band: false,
             routed_experts: true,
+            sealed_route: true,
             expert_keep: false,
             explicit_vram_layers: false,
             hotset_sidecar: false,
@@ -3936,6 +3973,7 @@ mod tests {
                 forward: state.forward,
                 f16_shadows,
                 shared_i8_shadows: 0,
+                decode_q8_copies: 0,
                 workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(tile, &dims)
                     .unwrap(),
                 qsa_selector: 0,
@@ -4805,6 +4843,7 @@ mod tests {
                     forward: 0,
                     f16_shadows: 0,
                     shared_i8_shadows: 0,
+                    decode_q8_copies: 0,
                     workspace,
                     qsa_selector: 0,
                     mtp: 0,
@@ -4867,6 +4906,7 @@ mod tests {
                 forward: 0,
                 f16_shadows: 0,
                 shared_i8_shadows: 0,
+                decode_q8_copies: 0,
                 workspace,
                 qsa_selector: 0,
                 mtp: 0,
@@ -5240,6 +5280,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The S1 window runs the sealed expert-slab route or the aggregate QT44/QT53 route of the
+    /// sealed geometry only: the Flash-Next geometry (512 experts, top-10, hidden 2560, routed
+    /// width 640) is served on every route, the Qwen4-35B-A3B geometry (256 experts, top-8,
+    /// hidden 2048, routed width 512) declares no sealed route policy, so its aggregate
+    /// layout is declined by `preflight` (the shape's `sealed_route`, before the source header
+    /// scan, the link probe and any S1 charge; a slab layout would still declare one) as an
+    /// unsupported mode, never a capacity refusal.
+    #[test]
+    fn slowlink_admission_declines_a_geometry_with_no_sealed_grouped_route() {
+        let flash_next = crate::config::compact_test_config();
+        assert_eq!(flash_next.num_experts, 512);
+        for layout in [WindowRoute::SlabIu4, WindowRoute::Aggregate] {
+            assert!(
+                window_route_serves_geometry(layout, &flash_next),
+                "{layout:?}"
+            );
+        }
+        let mut a3b = flash_next.clone();
+        a3b.hidden_size = 2048;
+        a3b.num_experts = 256;
+        a3b.num_experts_per_tok = 8;
+        a3b.moe_intermediate_size = 512;
+        a3b.shared_expert_intermediate_size = 512;
+        assert!(window_route_serves_geometry(WindowRoute::SlabIu4, &a3b));
+        assert!(!window_route_serves_geometry(WindowRoute::Aggregate, &a3b));
+        // One field off the sealed geometry is enough.
+        for edit in [
+            |c: &mut Qwen4Config| c.num_experts_per_tok = 8,
+            |c: &mut Qwen4Config| c.num_experts = 256,
+            |c: &mut Qwen4Config| c.moe_intermediate_size = 512,
+            |c: &mut Qwen4Config| c.hidden_size = 2048,
+        ] {
+            let mut config = flash_next.clone();
+            edit(&mut config);
+            assert!(
+                !window_route_serves_geometry(WindowRoute::Aggregate, &config),
+                "{config:?}"
+            );
+        }
+        assert!(!SlowlinkDecline::Unsupported("no sealed route").is_capacity());
+        // preflight declines a shape with no sealed route before any scan or probe.
+        assert_eq!(preflight(SlowlinkMode::Auto, &shape()), Ok(()));
+        assert_eq!(
+            preflight(
+                SlowlinkMode::Auto,
+                &LoadShape {
+                    sealed_route: false,
+                    ..shape()
+                }
+            ),
+            Err(SlowlinkDecline::Unsupported(
+                "routed-expert geometry with no sealed grouped route: the S1 window runs the sealed expert-slab or the sealed-geometry aggregate QT44/QT53 route only"
+            ))
+        );
+        let scanned = std::cell::Cell::new(false);
+        let probed = std::cell::Cell::new(false);
+        let selected = select_profile(
+            SlowlinkMode::Auto,
+            &LoadShape {
+                sealed_route: false,
+                ..shape()
+            },
+            || {
+                probed.set(true);
+                HostLink::Discrete { gbps: 7.0 }
+            },
+            |_| {
+                scanned.set(true);
+                Err(SlowlinkDecline::UnmeasuredLink)
+            },
+        );
+        assert!(matches!(selected, Ok(None)));
+        assert!(!scanned.get() && !probed.get());
     }
 
     /// The fixture every layout test sizes from is the real MQ4 model, not a

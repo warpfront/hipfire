@@ -23,6 +23,7 @@
 //! its binary instead of the hipcc objects for some modules. Those images are
 //! recorded too ([`ObjectOrigin::PmNative`]), keyed by image digest and with no
 //! compile recipe; their bytes ship under `native/<arch>/`, not in the pack.
+pub mod provision;
 pub mod receipt;
 pub mod window;
 

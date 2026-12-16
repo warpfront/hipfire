@@ -370,6 +370,13 @@ pub struct ScratchState {
     /// producer's rotated-row output, `[batch * k]`; the in-register producer
     /// never writes it). Lazily allocated, grown on demand, never shrunk.
     pub mq6_fp8_x_rot: Option<GpuTensor>,
+    /// F16 copy of the F32 `mixed` rows the gfx1201 HC read tail stores for the Qwen4-35B MoE input
+    /// (`Gpu::hyper_read_up_wmma_into_f16`), `[rows * hidden]`. Lazily allocated, grown on demand,
+    /// never shrunk.
+    pub hc_mixed_f16: Option<GpuTensor>,
+    /// The F32 buffer address and element count [`Self::hc_mixed_f16`] is the copy of, while no
+    /// launch rewrote it (`Gpu::take_hc_mixed_f16`).
+    pub hc_mixed_f16_of: Option<(usize, usize)>,
     pub fp16_x_scratch: Option<DeviceBuffer>,
     pub fp16_x_scratch_bytes: usize,
     /// Fixed-size split-K scratch of the lane WMMA route (`crate::lane_wmma`): allocated lazily on
@@ -1480,6 +1487,60 @@ pub(crate) fn note_scratch_growth() {
     SCRATCH_GROWTH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
+/// Freed scratch ranges `(epoch after the free, base, bytes)`, newest last,
+/// so a holder of retained pointers can tell whether a growth freed memory it
+/// names ([`freed_scratch_since`]). Bounded; the oldest entries drop first.
+static FREED_SCRATCH: std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+const FREED_SCRATCH_CAP: usize = 1024;
+
+/// The scratch ranges freed by growths after `epoch`, or `None` when the log
+/// no longer reaches back that far (treat every pointer as possibly freed).
+pub fn freed_scratch_since(epoch: u64) -> Option<Vec<(u64, u64)>> {
+    let log = FREED_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    freed_after(&log, log.len() == FREED_SCRATCH_CAP, epoch)
+}
+
+/// [`freed_scratch_since`] over a log snapshot; `full` says older entries
+/// may have dropped.
+fn freed_after(
+    log: &std::collections::VecDeque<(u64, u64, u64)>,
+    full: bool,
+    epoch: u64,
+) -> Option<Vec<(u64, u64)>> {
+    if full && log.front().is_some_and(|&(e, _, _)| e > epoch + 1) {
+        return None;
+    }
+    Some(
+        log.iter()
+            .filter(|&&(e, _, _)| e > epoch)
+            .map(|&(_, base, bytes)| (base, bytes))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn freed_after_keeps_only_later_epochs_and_refuses_a_dropped_prefix() {
+    let log: std::collections::VecDeque<_> = [(3, 0x10, 1), (4, 0x20, 2), (6, 0x30, 3)].into();
+    assert_eq!(
+        freed_after(&log, false, 3),
+        Some(vec![(0x20, 2), (0x30, 3)])
+    );
+    assert_eq!(freed_after(&log, false, 6), Some(vec![]));
+    assert_eq!(
+        freed_after(&log, false, 0),
+        Some(vec![(0x10, 1), (0x20, 2), (0x30, 3)])
+    );
+    // A full log whose oldest entry is newer than epoch + 1 may have dropped
+    // a free the caller needs.
+    assert_eq!(freed_after(&log, true, 1), None);
+    assert_eq!(
+        freed_after(&log, true, 2),
+        Some(vec![(0x10, 1), (0x20, 2), (0x30, 3)])
+    );
+}
+
 fn grow_scratch_buffer(
     hip: &HipRuntime,
     slot: &mut Option<DeviceBuffer>,
@@ -1496,7 +1557,13 @@ fn grow_scratch_buffer(
         // The caller invalidated captured graphs before delegating (see the
         // doc comment): no live graph embeds `old`, so sync + free is safe.
         hip.device_synchronize()?;
+        let (base, bytes) = (old.as_ptr() as u64, *have_bytes as u64);
         let _ = hip.free(old);
+        let mut log = FREED_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if log.len() == FREED_SCRATCH_CAP {
+            log.pop_front();
+        }
+        log.push_back((scratch_growth_epoch(), base, bytes));
     }
     *have_bytes = 0;
     let fresh = hip.malloc(needed)?;
@@ -1818,9 +1885,10 @@ pub fn qwen4_dense_gdn_admits(arch: &str, format: crate::tensor_ops::GdnStateFor
 }
 
 /// Head geometries `(key heads, value heads)` the dense GDN scan kernels (`fn_gdn_dense`; 128-wide
-/// heads, K = 4 convolution) are compiled for: the Flash-Next geometry and the rank-local geometry
-/// of the TP2 trunk shard (`HIPFIRE_QWEN4_EP_TRUNK_SHARD`: half the heads of each).
-pub const QWEN4_DENSE_GDN_GEOMETRIES: [(usize, usize); 2] = [(16, 48), (8, 24)];
+/// heads, K = 4 convolution) are compiled for: the Flash-Next geometry, the rank-local geometry
+/// of the TP2 trunk shard (`HIPFIRE_QWEN4_EP_TRUNK_SHARD`: half the heads of each) and the Qwen4
+/// 35B-A3B geometry (two value heads per key head).
+pub const QWEN4_DENSE_GDN_GEOMETRIES: [(usize, usize); 3] = [(16, 48), (8, 24), (16, 32)];
 
 /// Whether the dense GDN scan kernels take this head geometry: one of
 /// [`QWEN4_DENSE_GDN_GEOMETRIES`], 128-wide key and value heads, and the matching q | k | v
@@ -2138,6 +2206,38 @@ impl ScratchState {
                 buf: hip.malloc(needed_bytes)?,
                 shape: vec![min_elems],
                 dtype: DType::F32,
+            });
+        }
+        Ok(())
+    }
+
+    /// Ensure the HC read tail's F16 copy of `mixed` ([`Self::hc_mixed_f16`]) holds at least
+    /// `min_elems` F16 values (grow-on-demand like [`Self::ensure_mq6_fp8_x_rot`]: the `Gpu` caller
+    /// invalidated captured graphs first when it will grow). A growth drops the record of the old
+    /// contents.
+    pub fn ensure_hc_mixed_f16(
+        &mut self,
+        hip: &HipRuntime,
+        device_id: i32,
+        min_elems: usize,
+    ) -> HipResult<()> {
+        crate::graph::bind_thread(hip, device_id)?;
+        let needed_bytes = min_elems * 2;
+        let needs_grow = self
+            .hc_mixed_f16
+            .as_ref()
+            .is_none_or(|t| t.buf.size() < needed_bytes);
+        if needs_grow {
+            self.hc_mixed_f16_of = None;
+            if let Some(old) = self.hc_mixed_f16.take() {
+                hip.device_synchronize()?;
+                note_scratch_growth();
+                let _ = hip.free(old.buf);
+            }
+            self.hc_mixed_f16 = Some(GpuTensor {
+                buf: hip.malloc(needed_bytes)?,
+                shape: vec![min_elems],
+                dtype: DType::F16,
             });
         }
         Ok(())
@@ -4967,20 +5067,27 @@ mod prefill_workspace_tests {
     }
 
     /// The dense GDN scan's head geometry: the Flash-Next 16 / 48 pin of the incumbent route
-    /// (10240-wide) is unchanged, the TP2 trunk shard's rank-local 8 / 24 (5120-wide) is
-    /// admitted, everything else (other head counts, the 8 / 48 and 16 / 24 mixes, a head
-    /// width other than 128, a mismatched q | k | v width) keeps the incumbent recurrence.
+    /// (10240-wide) is unchanged, the TP2 trunk shard's rank-local 8 / 24 (5120-wide) and the
+    /// Qwen4 35B-A3B 16 / 32 (8192-wide) are admitted, everything else (other head counts, the
+    /// 8 / 48, 16 / 24 and 8 / 16 mixes, a head width other than 128, a mismatched q | k | v
+    /// width) keeps the incumbent recurrence.
     #[test]
-    fn dense_gdn_geometry_pins_flash_next_and_admits_the_rank_local_shard() {
+    fn dense_gdn_geometry_pins_flash_next_and_admits_the_shard_and_35b_shapes() {
         assert!(qwen4_dense_gdn_geometry_admits(16, 48, 128, 128, 10240));
         assert!(qwen4_dense_gdn_geometry_admits(8, 24, 128, 128, 5120));
+        assert!(qwen4_dense_gdn_geometry_admits(16, 32, 128, 128, 8192));
         for (kh, vh, kd, vd, qkv) in [
             (16, 48, 128, 128, 5120),
+            (16, 48, 128, 128, 8192),
             (8, 24, 128, 128, 10240),
+            (16, 32, 128, 128, 10240),
+            (16, 32, 128, 128, 5120),
             (8, 48, 128, 128, 8192),
             (16, 24, 128, 128, 7168),
+            (8, 16, 128, 128, 4096),
             (4, 12, 128, 128, 2560),
-            (16, 32, 128, 128, 8192),
+            (16, 32, 64, 128, 8192),
+            (16, 32, 128, 64, 8192),
             (16, 48, 64, 128, 10240),
             (16, 48, 128, 64, 10240),
             (0, 0, 128, 128, 0),
@@ -4990,9 +5097,10 @@ mod prefill_workspace_tests {
                 "{kh}/{vh} {kd}x{vd} qkv {qkv}"
             );
         }
-        // Every admitted geometry fits the 48-head upper bound the census charges.
+        // Every admitted geometry fits the 48-head upper bound the census charges (the A scratch
+        // row stride and the zero-entry EF plane scale with the value-head count).
         for (kh, vh) in QWEN4_DENSE_GDN_GEOMETRIES {
-            assert!(vh <= 48 && vh % kh == 0 && vh / kh == 3, "{kh}/{vh}");
+            assert!(vh <= 48 && vh % kh == 0, "{kh}/{vh}");
         }
     }
 

@@ -22,7 +22,79 @@ use crate::multi_gpu::Gpus;
 use crate::weight_manifest::{plan_manifest, StateEntry, WeightEntry};
 use hipfire_dispatch::pipeline::step_graph::StepGraph;
 use rdna_compute::{DType, GpuTensor};
+#[cfg(feature = "serve-fault-inject")]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Whether a lane-transfer operation refused before ownership moved or failed
+/// after its owners may have been modified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaneTransferError {
+    Refused(String),
+    Transferred(String),
+}
+
+impl std::fmt::Display for LaneTransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(message) | Self::Transferred(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for LaneTransferError {}
+
+impl From<String> for LaneTransferError {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
+impl From<&str> for LaneTransferError {
+    fn from(message: &str) -> Self {
+        Self::Refused(message.to_owned())
+    }
+}
+
+/// One-shot lane-transfer fault used by serve-fault-inject lab checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneTransferFault {
+    Park,
+    Unpark,
+}
+
+#[cfg(feature = "serve-fault-inject")]
+static LANE_TRANSFER_FAULTS: AtomicU8 = AtomicU8::new(0);
+
+impl LaneTransferFault {
+    #[cfg(feature = "serve-fault-inject")]
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Park => 1,
+            Self::Unpark => 2,
+        }
+    }
+}
+
+#[cfg(feature = "serve-fault-inject")]
+pub fn arm_lane_transfer_fault(fault: LaneTransferFault) {
+    LANE_TRANSFER_FAULTS.fetch_or(fault.bit(), Ordering::SeqCst);
+}
+
+/// Consume the requested one-shot fault. Normal builds inline this to `false`.
+#[inline]
+pub fn take_lane_transfer_fault(fault: LaneTransferFault) -> bool {
+    #[cfg(feature = "serve-fault-inject")]
+    {
+        let bit = fault.bit();
+        return LANE_TRANSFER_FAULTS.fetch_and(!bit, Ordering::SeqCst) & bit != 0;
+    }
+    #[cfg(not(feature = "serve-fault-inject"))]
+    {
+        let _ = fault;
+        false
+    }
+}
 
 /// The output rows one epoch's head writes on the mesh's output owner: the
 /// final row's logits, and optionally its device argmax.
@@ -69,11 +141,22 @@ pub trait MeshFamily {
     /// continuation) or, at 0, a reset state.
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()>;
     /// Rows of the next prompt epoch from [`Self::position`]: the family's
-    /// schedule unit (session boundary, forward chunk, coprocessor pair group).
-    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32]) -> Result<usize>;
-    /// The prompt epoch ending at `end` drained: capture a session boundary
-    /// there, and at the prompt end seal the prompt state.
+    /// schedule unit (session boundary, forward chunk, coprocessor pair group),
+    /// at most `limit` rows where cutting the prompt there leaves every row's
+    /// bytes unchanged (a family whose prompt bytes depend on its cuts keeps
+    /// its schedule).
+    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32], limit: usize) -> Result<usize>;
+    /// The prompt epoch ending at `end` is done (drained where
+    /// [`Self::prompt_epoch_drains`]): capture a session boundary there, and
+    /// at the prompt end seal the prompt state.
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()>;
+    /// Whether the prompt epoch ending at `end` drains before
+    /// [`Self::prompt_rows_done`]. A family whose unbounded epochs need no
+    /// host barrier returns `false` there, so its chunks queue back to back
+    /// (the prompt end always drains).
+    fn prompt_epoch_drains(&self, _end: usize) -> bool {
+        true
+    }
     /// After a failed prompt epoch: `Some(start)` when the family contained
     /// the fault (it latched the faulting route off) and the prompt reruns
     /// from `start`, `None` when the failure stands.
@@ -104,6 +187,220 @@ pub trait MeshFamily {
         input: EpochInput<'_>,
         run: &mut dyn FnMut(&mut dyn MeshStepBindings) -> Result<()>,
     ) -> Result<()>;
+
+    /// The family's multi-request decode epoch, when this load staged one:
+    /// decoding requests leave the resident state for lanes of their own, so
+    /// the resident state takes the next prompt while they decode.
+    fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
+        None
+    }
+}
+
+/// How a request picks the next token from its lane row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LanePick {
+    Top1,
+    GreedyLogits,
+    /// A sampled request with a client seed.
+    SeededLogits,
+    /// A sampled request without a client seed.
+    SampledLogits,
+}
+
+impl LanePick {
+    /// The request's `serve.batch_exact` class.
+    pub fn class(self) -> crate::batch_exact::RequestClass {
+        use crate::batch_exact::RequestClass;
+        match self {
+            Self::Top1 | Self::GreedyLogits => RequestClass::Greedy,
+            Self::SeededLogits => RequestClass::SeededSampled,
+            Self::SampledLogits => RequestClass::UnseededSampled,
+        }
+    }
+}
+
+/// One decode epoch over N requests, each in its own state slot (a lane) at
+/// its own position. A prompt runs on the resident state at the singleton's
+/// prompt cadence (hybrid state is chunking-sensitive) and the request moves
+/// into a lane once it decodes ([`Self::park`]); only cold prompts of a family
+/// that prefills them byte-equal to the singleton run in lanes, several in
+/// one joint forward ([`Self::prefill_joint`]). Families whose lane rows
+/// reproduce the singleton can also keep a finished lane as its conversation's
+/// live state ([`LaneRecord`], [`Self::unpark`]).
+/// A `Refused` transfer error leaves owners intact; `Transferred` means they
+/// may have changed and the caller must quarantine rather than retry.
+pub trait MeshLanes {
+    /// Requests the lanes hold at once.
+    fn lane_capacity(&self) -> usize;
+    /// Lanes no request or record holds.
+    fn free_lanes(&self) -> usize;
+    /// Lanes one [`Self::step_lanes`] runs at most.
+    fn lane_rows(&self) -> usize;
+    /// Move the resident request into a free lane as `tag`: it ran `prompt`
+    /// and then `ran` (its decoded tokens), its next row runs `seed`, and up
+    /// to `remaining` decode rows follow. The resident state is reset. A
+    /// finished conversation parks with `remaining` 0: its seed never runs.
+    fn park(
+        &mut self,
+        gpus: &mut Gpus,
+        tag: u64,
+        prompt: &[u32],
+        ran: &[u32],
+        seed: u32,
+        remaining: usize,
+    ) -> std::result::Result<(), LaneTransferError>;
+    /// The most rows a cold prompt may have to prefill in a lane of its own
+    /// ([`Self::prefill_joint`]) on `gpus`; 0: these lanes take no prompt.
+    fn joint_prompt_rows(&self, _gpus: &Gpus) -> usize {
+        0
+    }
+    /// Prefill each cold `(tag, prompt, remaining)` into a free lane of its
+    /// own as `tag`, the prompts together in joint forwards, each lane's
+    /// state and final logits row byte-equal to the singleton's prefill of
+    /// that prompt (a window lane's draft state too); up to `remaining`
+    /// decode rows follow. Returns, in order, each prompt's final logits row
+    /// ([`DecodeOut::Logits`]: the lane's next row runs the request's first
+    /// token, [`Self::step_lanes`] takes any token) or, on lanes that run
+    /// windows, the lane's own pick ([`DecodeOut::Top1`]: the seed of its
+    /// first [`Self::step_windows`]). The resident state is not touched.
+    /// `Refused`: no lane was taken.
+    fn prefill_joint(
+        &mut self,
+        _gpus: &mut Gpus,
+        _prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+        Err("these lanes take no prompt".into())
+    }
+    /// Move `tag`'s lane, holding a prefix of `tokens` (a committed
+    /// conversation; a window lane may leave its last pick unrun), back into
+    /// the resident state as its live state (the session adopts it); the
+    /// lane is freed. A window lane's draft state moves back into `drafter`
+    /// (the reverse of [`Self::park_window`]). The resident state must hold
+    /// no request.
+    fn unpark(
+        &mut self,
+        gpus: &mut Gpus,
+        tag: u64,
+        tokens: &[u32],
+        drafter: Option<&mut dyn crate::spec::Speculator>,
+    ) -> std::result::Result<(), LaneTransferError>;
+    /// Run one epoch of `(tag, token, pick)` lanes. Return each lane's argmax
+    /// or logits in input order. On `Err` the step's lanes are poisoned.
+    fn step_lanes(
+        &mut self,
+        gpus: &mut Gpus,
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Vec<DecodeOut>>;
+    /// Free `tag`'s lane (host only; the next park reuses its state).
+    fn free_lane(&mut self, tag: u64);
+    /// The position a cancelled request's lane rewinds to (its turn-start
+    /// snapshot): kept as the record of that prefix, [`Self::unpark`] restores
+    /// it. `None`: the lane cannot rewind and is freed.
+    fn rewind_point(&self, _tag: u64) -> Option<usize> {
+        None
+    }
+    /// The mark a [`Self::park`] of the resident request that ran `ran`
+    /// would take along (its [`Self::rewind_point`] after the park), without
+    /// moving anything. `None`: it would take none.
+    fn mark_for(&self, _ran: &[u32]) -> Option<usize> {
+        None
+    }
+    /// Whether a finished conversation's lane is kept as its record
+    /// ([`LaneRecord`]): a family whose decoded rows a cold turn would not
+    /// reproduce frees the lane instead.
+    fn keeps_records(&self) -> bool {
+        true
+    }
+    /// Whether every retained tape of this family is selected by the state
+    /// it names, so a park that moves the resident state keeps `Gpu::replay`
+    /// and the drafter reset does not re-arm it (HIPF-1126).
+    fn tapes_follow_states(&self) -> bool {
+        false
+    }
+    /// Whether these lanes run speculative windows: a request parks with its
+    /// drafter's state ([`Self::park_window`]) and steps in windows
+    /// ([`Self::step_windows`]).
+    fn windows(&self) -> bool {
+        false
+    }
+    /// Whether an AR request parks into these lanes ([`Self::park`]); by
+    /// default only lanes that run no windows take one.
+    fn ar_lanes(&self) -> bool {
+        !self.windows()
+    }
+    /// Whether a drained resident request at `position` can move to a
+    /// conversation record that keeps its first `keep` tokens (its turn's
+    /// mark, or `position`). Refuse before the engine gives up another record
+    /// to make room.
+    fn can_park_record(
+        &self,
+        _position: usize,
+        _keep: usize,
+        drafter: Option<&mut (dyn crate::spec::Speculator + 'static)>,
+    ) -> bool {
+        self.windows() == drafter.is_some()
+    }
+    /// Whether a sampled speculative request may park into a window lane
+    /// (the lane continues its seeded stream).
+    fn sampled_windows(&self) -> bool {
+        false
+    }
+    /// [`Self::park`] of a speculative request at a window boundary: it ran
+    /// `prompt` and every `emitted` token but the last, its next window's
+    /// seed; `drafter` holds its draft state, which moves into the lane (the
+    /// caller resets the drafter after).
+    fn park_window(
+        &mut self,
+        _gpus: &mut Gpus,
+        _tag: u64,
+        _prompt: &[u32],
+        _emitted: &[u32],
+        _drafter: &mut dyn crate::spec::Speculator,
+        _remaining: usize,
+        _request_class: crate::batch_exact::RequestClass,
+    ) -> std::result::Result<(), LaneTransferError> {
+        Err("these lanes run no speculative windows".into())
+    }
+    /// One epoch of windows: every `(tag, drafts)` lane verifies at most
+    /// `drafts` drafts on its pending seed; returns, in order, each lane's
+    /// committed tokens (the last is its next seed). On `Err` the step's
+    /// lanes are poisoned (free them).
+    fn step_windows(
+        &mut self,
+        _gpus: &mut Gpus,
+        _rows: &[(u64, usize)],
+    ) -> Result<Vec<LaneWindow>> {
+        Err("these lanes run no speculative windows".into())
+    }
+    /// The request of lane `tag` stopped on the `kept`-th committed token of
+    /// its last [`Self::step_windows`] window, before the window's last
+    /// token. Keep only the rows before the stop token, which becomes the
+    /// lane's unrun last pick: the singleton's
+    /// `Speculator::repair_terminal_prefix`. Call it right after the window's
+    /// step. After a trim, only [`Self::unpark`] or [`Self::free_lane`] may
+    /// follow: the lane is no longer at its window's end. By default the lane
+    /// keeps the whole window. On `Err` free the lane.
+    fn trim_window(&mut self, _gpus: &mut Gpus, _tag: u64, _kept: usize) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// One lane's window ([`MeshLanes::step_windows`]).
+pub struct LaneWindow {
+    pub committed: Vec<u32>,
+    /// The lane ran an AR row (a floor-retired lane), not a window. A
+    /// window that verifies its seed only is still a window, as on the
+    /// singleton.
+    pub ar: bool,
+    pub accepted: usize,
+}
+
+/// A committed conversation `tokens` whose state stays in lane `tag` (a
+/// window lane may leave its last pick unrun): its next turn continues it
+/// live ([`MeshLanes::unpark`]).
+pub struct LaneRecord {
+    pub tag: u64,
+    pub tokens: Vec<u32>,
 }
 
 /// What a decode epoch leaves for choosing the next token.
@@ -135,10 +432,14 @@ pub struct MeshRunner {
     /// An epoch submission failed after it may have enqueued work that no
     /// ticket covers: nothing counts as drained until a successful reset.
     unsettled: bool,
-    /// A failed device synchronization quarantined the mesh. Persistent for
-    /// this runner (the load): every later engine request is refused. Routes
-    /// that do not run on the engine are not gated by it.
+    /// The refusal for all work on this load, once quarantined. Persistent
+    /// for this runner (the load). A failed device synchronization, or a lane
+    /// transfer that faulted the device: the device carries the quarantine
+    /// too, so every route, load and unload on it refuses until restart. An
+    /// unattested lane transfer on a healthy device: unload and load clear it.
     quarantined: Option<String>,
+    /// Committed conversations kept in the family's lanes, oldest first.
+    pub records: Vec<LaneRecord>,
 }
 
 /// One request's output buffers on the mesh's output owner.
@@ -163,6 +464,7 @@ impl MeshRunner {
             outstanding: Vec::new(),
             unsettled: false,
             quarantined: None,
+            records: Vec::new(),
         })
     }
 
@@ -170,15 +472,34 @@ impl MeshRunner {
         &self.mesh
     }
 
-    /// Why this load's mesh refuses all work (a failed synchronization).
+    /// The refusal every request on this load gets, once quarantined.
     pub fn quarantined(&self) -> Option<&str> {
         self.quarantined.as_deref()
+    }
+
+    /// Refuse all further work on this load: state moved outside an epoch
+    /// (a lane transfer) and was not attested. On a healthy device a new load
+    /// clears it; a transfer whose GPU work faulted or quarantined a device
+    /// needs a process restart (the daemon exits 75 on its next loop).
+    pub fn quarantine(&mut self, gpus: &Gpus, reason: String) {
+        let device_dead = gpus.mesh_quarantined()
+            || crate::reset_core::gpu_poison().is_some()
+            || gpus.devices.iter().any(|gpu| gpu.quarantined().is_some());
+        let remedy = if device_dead {
+            "process restart required"
+        } else {
+            "unload/reload required"
+        };
+        self.quarantined
+            .get_or_insert_with(|| format!("engine mesh quarantined; {remedy}: {reason}"));
     }
 
     /// Record a quarantine `gpus` reports, so it outlives this request's lend.
     fn note_quarantine(&mut self, gpus: &Gpus, error: &str) {
         if gpus.mesh_quarantined() && self.quarantined.is_none() {
-            self.quarantined = Some(error.to_string());
+            self.quarantined = Some(format!(
+                "engine mesh quarantined; process restart required: {error}"
+            ));
         }
     }
 
@@ -189,8 +510,8 @@ impl MeshRunner {
         if gpus.mesh.epoch() != self.mesh.epoch() {
             return Err("the request's devices carry a different mesh than the runner".into());
         }
-        if let Some(reason) = &self.quarantined {
-            return Err(format!("engine mesh quarantined until restart: {reason}"));
+        if let Some(message) = &self.quarantined {
+            return Err(message.clone());
         }
         family.admit(gpus)?;
         if gpus.mesh_output_owner().is_none() {
@@ -259,8 +580,8 @@ impl MeshRunner {
             return Err("an epoch failed mid-submission; the device is not drained".into());
         }
         // A quarantined device was never proven idle: the outputs stay leaked.
-        if let Some(reason) = &self.quarantined {
-            return Err(format!("engine mesh quarantined until restart: {reason}"));
+        if let Some(message) = &self.quarantined {
+            return Err(message.clone());
         }
         if self.outstanding.is_empty() {
             return Ok(());
@@ -272,17 +593,19 @@ impl MeshRunner {
         result
     }
 
-    /// Run the next prompt epoch; returns its end and, at the prompt end,
-    /// the final row's logits.
+    /// Run the next prompt epoch, of at most `limit` rows where the family's
+    /// prompt allows that cut ([`MeshFamily::next_prompt_rows`]); returns its
+    /// end and, at the prompt end, the final row's logits.
     pub fn prompt_epoch(
         &mut self,
         request: &MeshRequest,
         family: &mut dyn MeshFamily,
         gpus: &mut Gpus,
         prompt: &[u32],
+        limit: usize,
     ) -> Result<(usize, Option<Vec<f32>>)> {
         let start = family.position();
-        let rows = family.next_prompt_rows(gpus, prompt)?;
+        let rows = family.next_prompt_rows(gpus, prompt, limit)?;
         let end = start
             .checked_add(rows)
             .filter(|&end| rows > 0 && end <= prompt.len())
@@ -300,7 +623,9 @@ impl MeshRunner {
             head,
             None,
         )?;
-        self.settle(gpus)?;
+        if last || family.prompt_epoch_drains(end) {
+            self.settle(gpus)?;
+        }
         family.prompt_rows_done(gpus, prompt, end)?;
         let logits = if last {
             Some(self.read_logits(request, gpus)?)
@@ -311,10 +636,11 @@ impl MeshRunner {
     }
 
     /// One decode epoch of `token`, or with `None` of the device argmax of
-    /// the previous row; returns the token it ran. With `top1` on a family
-    /// with device-token decode nothing drains: the next epoch reads this
-    /// row's argmax on the device ([`DecodeOut::Device`]). Otherwise the
-    /// epoch drains and the row's argmax (`top1`) or the row comes back.
+    /// the previous row (a device-token family only); returns the token it
+    /// ran. With `top1` and `keep` on a device-token family nothing drains:
+    /// the next epoch reads this row's argmax on the device
+    /// ([`DecodeOut::Device`]). Otherwise the epoch drains and the row's
+    /// argmax (`top1`) or the row comes back.
     pub fn decode_epoch(
         &mut self,
         request: &MeshRequest,
@@ -322,39 +648,38 @@ impl MeshRunner {
         gpus: &mut Gpus,
         token: Option<u32>,
         top1: bool,
+        keep: bool,
     ) -> Result<(u32, DecodeOut)> {
-        if top1 && family.device_token_decode() {
-            let head = EpochHead {
-                logits: &request.logits,
-                top1: None,
-            };
-            let device = token.is_none().then_some(&request.logits);
-            let placeholder = [token.unwrap_or(0)];
-            self.epoch(
-                family,
-                gpus,
-                &placeholder,
-                MeshRoute::Decode,
-                Some(head),
-                device,
-            )?;
-            let ran = match token {
-                Some(token) => token,
-                None => family.decoded_token()?,
-            };
-            return Ok((ran, DecodeOut::Device));
+        let device = token.is_none().then_some(&request.logits);
+        if device.is_some() && !family.device_token_decode() {
+            return Err("a host-token decode epoch needs its token".into());
         }
-        let token = token.ok_or("a host-token decode epoch needs its token")?;
+        let placeholder = [token.unwrap_or(0)];
+        let keep = top1 && keep && family.device_token_decode();
         let head = EpochHead {
             logits: &request.logits,
-            top1: top1.then_some(&request.top1),
+            top1: (top1 && !keep).then_some(&request.top1),
         };
-        self.epoch(family, gpus, &[token], MeshRoute::Decode, Some(head), None)?;
+        self.epoch(
+            family,
+            gpus,
+            &placeholder,
+            MeshRoute::Decode,
+            Some(head),
+            device,
+        )?;
+        let ran = match token {
+            Some(token) => token,
+            None => family.decoded_token()?,
+        };
+        if keep {
+            return Ok((ran, DecodeOut::Device));
+        }
         self.settle(gpus)?;
         if !top1 {
             return self
                 .read_logits(request, gpus)
-                .map(|row| (token, DecodeOut::Logits(row)));
+                .map(|row| (ran, DecodeOut::Logits(row)));
         }
         let bytes = gpus.devices[request.owner]
             .download_raw_bytes(&request.top1)
@@ -363,7 +688,7 @@ impl MeshRunner {
             .get(..4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or("top-1 readback is short")?;
-        Ok((token, DecodeOut::Top1(id)))
+        Ok((ran, DecodeOut::Top1(id)))
     }
 
     /// Bring a poisoned mesh back after a contained fault: drain every device
@@ -520,4 +845,117 @@ fn provision_one_owner(gpus: &mut Gpus, n_layers: usize) -> Result<()> {
     let placement = BandPlacement::uniform(&gpus.mesh, n_layers)?;
     // No edge or TP group exists; the capacity only has to be valid.
     gpus.provision_mesh_edges(&admitted, &placement, 16)
+}
+
+/// [`MeshLanes::mark_for`] of a dense-KV family that keeps only its resident
+/// turn's start (`turn_start`, the reused prefix of the turn's prompt): a
+/// park of the request that ran `ran` rewinds there. `None` on a cold turn
+/// (start 0) or a start not inside `ran`.
+pub fn dense_turn_mark(turn_start: usize, ran: &[u32]) -> Option<usize> {
+    (turn_start > 0 && turn_start < ran.len()).then_some(turn_start)
+}
+
+/// Declarative whole-trunk step graph for a dense-attention KV-only transformer
+/// (`Embed`, `n_layers` x (`Attend` + `GatedMlp`), optional `Project` and
+/// `Argmax`). Shared by one-owner dense families (LLaMA, Qwen2, dots-ocr).
+pub fn dense_kv_step_graph(
+    label: &str,
+    n_layers: usize,
+    dim: usize,
+    kv_dim: usize,
+    vocab_size: usize,
+    head: bool,
+    top1: bool,
+) -> Result<StepGraph> {
+    use hipfire_dispatch::pipeline::step_graph::{
+        OpDecl, OpKind, ResourceClass, ResourceDecl, SplitRule, StateClass,
+    };
+    if n_layers == 0 {
+        return Err(format!("{label} step graph: 0 layers"));
+    }
+    if top1 && !head {
+        return Err(format!(
+            "{label} step graph: top-1 rows require the LM head"
+        ));
+    }
+    let error = |e| format!("{label} step graph: {e}");
+    let mut graph = StepGraph::new();
+    let mut resource = |class: ResourceClass, shape: &[usize]| {
+        graph
+            .add_resource(ResourceDecl {
+                class,
+                shape: shape.to_vec(),
+                alias: None,
+            })
+            .map_err(error)
+    };
+    let x = resource(ResourceClass::Activation, &[dim])?;
+    let tokens = resource(ResourceClass::Input, &[1])?;
+    let logits = resource(ResourceClass::Output, &[vocab_size])?;
+    let top1_rows = resource(ResourceClass::Output, &[1])?;
+    let mut kv = Vec::with_capacity(n_layers);
+    for layer in 0..n_layers {
+        kv.push(resource(
+            ResourceClass::State {
+                class: StateClass::Kv,
+                layer,
+            },
+            &[kv_dim],
+        )?);
+    }
+    let mut ops = Vec::with_capacity(1 + n_layers * 2 + 2);
+    let mut op = |kind, layer, reads: Vec<_>, writes: Vec<_>| {
+        ops.push(OpDecl {
+            kind,
+            layer: Some(layer),
+            rule: SplitRule::Opaque,
+            reads,
+            writes,
+        })
+    };
+    op(OpKind::Embed, 0, vec![tokens], vec![x]);
+    for (layer, &layer_kv) in kv.iter().enumerate() {
+        op(OpKind::Attend, layer, vec![x, layer_kv], vec![x, layer_kv]);
+        op(OpKind::GatedMlp, layer, vec![x], vec![x]);
+    }
+    if head {
+        op(OpKind::Project, n_layers - 1, vec![x], vec![logits]);
+        if top1 {
+            op(OpKind::Argmax, n_layers - 1, vec![logits], vec![top1_rows]);
+        }
+    }
+    for decl in ops {
+        graph.add_op(decl).map_err(error)?;
+    }
+    Ok(graph)
+}
+
+#[cfg(test)]
+mod dense_kv_graph_tests {
+    use super::{dense_kv_step_graph, dense_turn_mark};
+
+    #[test]
+    fn dense_turn_mark_is_the_turn_start_inside_ran() {
+        let ran = [1, 2, 3, 4, 5];
+        assert_eq!(dense_turn_mark(3, &ran), Some(3));
+        assert_eq!(dense_turn_mark(0, &ran), None);
+        assert_eq!(dense_turn_mark(5, &ran), None);
+        assert_eq!(dense_turn_mark(4, &ran[..3]), None);
+    }
+
+    #[test]
+    fn dense_kv_step_graph_rejects_zero_layers_and_headless_top1() {
+        assert!(dense_kv_step_graph("test", 0, 128, 64, 1000, true, false).is_err());
+        assert!(dense_kv_step_graph("test", 2, 128, 64, 1000, false, true).is_err());
+    }
+
+    #[test]
+    fn dense_kv_step_graph_op_counts_match_head_and_top1_flags() {
+        let no_head = dense_kv_step_graph("test", 3, 128, 64, 1000, false, false).unwrap();
+        assert_eq!(no_head.ops().len(), 1 + 3 * 2);
+        let with_head = dense_kv_step_graph("test", 3, 128, 64, 1000, true, false).unwrap();
+        assert_eq!(with_head.ops().len(), 1 + 3 * 2 + 1);
+        let with_top1 = dense_kv_step_graph("test", 3, 128, 64, 1000, true, true).unwrap();
+        assert_eq!(with_top1.ops().len(), 1 + 3 * 2 + 2);
+    }
 }

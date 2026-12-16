@@ -11,12 +11,13 @@
 //! position-indexed and never rewritten below the position, so a snapshot
 //! stores only the rows above its parent.
 //!
-//! Every reuse point is a position on the cold prefill chunk grid whose rows
-//! a cold prefill wrote, so a cached turn is byte-identical to a cold one:
-//! a conversation's next turn resumes at the previous prompt rounded down to
-//! the prefill width (the resident snapshot) and recomputes the rest of that
-//! prompt and the decoded reply. Decode and batched prefill write different
-//! KV bits, so the decoded rows are never reused.
+//! The grid path reuses prompt KV up to a prefill chunk boundary. Short AR
+//! prompts on gfx1151 can also reuse the prefix through a prior turn marker.
+//! The short recipe captures that prefix at the natural prompt end and keeps
+//! it separate from grid snapshots. Neither path captures decoded rows.
+
+mod lanes;
+mod mesh_family;
 
 use crate::config::Gemma4Config;
 use crate::forward;
@@ -63,6 +64,20 @@ fn grid_boundaries(width: usize, prompt: &[u32], after: usize, up_to: usize) -> 
     boundaries
 }
 
+/// Whether a snapshot of a shorter prompt restores cold-exact state for a
+/// longer one at prefill `width`. The cache resumes a longer prompt at a
+/// shorter prompt's grid end, which falls inside one of the longer prompt's
+/// 256-row chunks; the KV bytes equal a cold prefill only when every chunk
+/// starts on a 64-row edge. Two gfx1151 kernel facts set the 64 (Loki
+/// HIPF-679): dense MQ4V2 projections take IU4 only at n >= 64 rows
+/// (`prefill_rows_admit`, F16 WMMA below), and sliding-window prefill
+/// attention puts each row group's key-tile origin relative to the chunk
+/// start. Change either and `tests/session_cache_hw.rs` fails. Per-token
+/// prefill splits anywhere.
+pub fn cache_exact_width(width: usize) -> bool {
+    width == 1 || width % 64 == 0
+}
+
 /// Published Gemma 4 owner (arch_id 13).
 pub struct Gemma4Bundle {
     pub config: Gemma4Config,
@@ -72,9 +87,14 @@ pub struct Gemma4Bundle {
     pub eos_tok: u32,
     /// Rows per prefill forward (1 = per-token decode).
     prefill_rows: usize,
+    short_ar_prefill_limit: usize,
     /// Prefill snapshot cache shared by every session plus this
     /// conversation's committed live state; `None` = off.
     session: Option<SessionDriver>,
+    /// The KV state the engine loop's step program declares.
+    mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
+    /// The engine loop's lanes, when the load staged a continuous batch.
+    lanes: Option<lanes::Gemma4Lanes>,
 }
 
 /// Bytes of one position of one Q8_0 cache slot (K or V): 34-byte blocks of
@@ -100,13 +120,23 @@ impl Gemma4Bundle {
             );
             prefill_rows = 1;
         }
+        if !cache_exact_width(prefill_rows) {
+            eprintln!(
+                "  gemma4: prefill width {prefill_rows} is not 1 or a multiple of 64; session cache off"
+            );
+        }
+        let short_ar_prefill_limit =
+            forward::short_ar_prefill_limit(&config, &weights, &state, gpu, prefill_rows);
         Self {
             eos_tok: config.eos_token,
+            mesh_state: mesh_family::gemma4_state_manifest(&config),
             config,
             weights,
             state,
             prefill_rows,
+            short_ar_prefill_limit,
             session: None,
+            lanes: None,
         }
     }
 
@@ -136,6 +166,11 @@ impl Gemma4Bundle {
         Some(result)
     }
 
+    fn capture_prompt_prefix(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.with_session(|session, bundle| session.capture_deferred_prefill(gpu, bundle))
+            .unwrap_or(Ok(()))
+    }
+
     /// Prefill the canonical `prompt` on `route`, skipping the `reused`
     /// tokens `ArchModel::session_plan` returned: resume at the resident
     /// snapshot, restore a cached one, or start cold, then run the rest in
@@ -148,6 +183,21 @@ impl Gemma4Bundle {
         reused: usize,
         route: SessionRoute,
     ) -> Result<Vec<f32>, String> {
+        self.prefill_abortable(gpu, prompt, reused, route, &|| false)
+            .map(|logits| logits.expect("a never-abort prefill finishes"))
+    }
+
+    /// [`Self::prefill`] that polls `abort` before every forward segment (the
+    /// snapshot-boundary cadence, so the chunks are the same); `None`: the
+    /// client aborted, the state holds a partial prompt.
+    pub fn prefill_abortable(
+        &mut self,
+        gpu: &mut Gpu,
+        prompt: &[u32],
+        reused: usize,
+        route: SessionRoute,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>, String> {
         if reused >= prompt.len() {
             return Err(format!(
                 "gemma4 prefill: reusing {reused} of {} prompt tokens leaves nothing to compute",
@@ -169,15 +219,33 @@ impl Gemma4Bundle {
         }
         let mut pos = reused;
         loop {
+            if abort() {
+                return Ok(None);
+            }
             let boundary = self.session.as_ref().and_then(SessionDriver::next_boundary);
             let stop = boundary.unwrap_or(prompt.len()).min(prompt.len());
             if stop == prompt.len() {
-                let logits = self.forward_rows(gpu, &prompt[pos..], pos)?;
+                let logits = if route == SessionRoute::Ar
+                    && forward::try_short_ar_prefill_device(
+                        &self.config,
+                        &self.weights,
+                        &mut self.state,
+                        gpu,
+                        &prompt[pos..],
+                        pos,
+                        self.prefill_rows,
+                    )? {
+                    gpu.download_f32(&self.state.logits)
+                        .map_err(|e| format!("gemma4 short prefill download logits: {e:?}"))?
+                } else {
+                    self.forward_rows(gpu, &prompt[pos..], pos)?
+                };
                 if boundary == Some(stop) {
                     self.with_session(|session, bundle| session.at_boundary(gpu, bundle, prompt))
                         .unwrap_or(Ok(()))?;
                 }
-                return Ok(logits);
+                self.capture_prompt_prefix(gpu)?;
+                return Ok(Some(logits));
             }
             self.forward_rows_silent(gpu, &prompt[pos..stop], pos)?;
             self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..stop]))
@@ -280,16 +348,42 @@ fn meta_position(meta: &[u8]) -> Result<usize, String> {
 }
 
 impl SessionState for Gemma4Bundle {
-    /// One scope for both routes: the drafter keeps no state and the target
-    /// prefills the same way on either. The prefill width is part of it
-    /// because batched and per-token prefill write different KV bits.
+    /// The grid paths share a scope. The short AR recipe uses a separate
+    /// scope because its KV bytes can differ from the grid path.
     fn snapshot_scope(&self, _route: SessionRoute) -> Option<String> {
-        (self.state.kv_sliding.quant_q8 && self.state.kv_full.quant_q8)
-            .then(|| format!("gemma4/rows{}", self.prefill_rows))
+        (self.state.kv_sliding.quant_q8
+            && self.state.kv_full.quant_q8
+            && cache_exact_width(self.prefill_rows))
+        .then(|| format!("gemma4/rows{}", self.prefill_rows))
     }
 
     fn snapshot_boundaries(&self, prompt: &[u32], after: usize, up_to: usize) -> Vec<usize> {
         grid_boundaries(self.prefill_rows, prompt, after, up_to)
+    }
+
+    fn deferred_prefill_marker(&self, route: SessionRoute, prompt_len: usize) -> Option<u32> {
+        (route == SessionRoute::Ar && prompt_len <= self.short_ar_prefill_limit)
+            .then_some(self.eos_tok)
+    }
+
+    fn deferred_prefill_parts(
+        &mut self,
+        route: SessionRoute,
+        position: usize,
+        end: usize,
+    ) -> Result<SnapshotParts<'_>, String> {
+        if self.deferred_prefill_marker(route, end).is_none()
+            || self.state.n_tokens != end
+            || position > end
+        {
+            return Err(format!(
+                "gemma4 session capture: invalid short prompt at {position}/{end}"
+            ));
+        }
+        Ok(SnapshotParts {
+            meta: (position as u64).to_le_bytes().to_vec(),
+            layout: self.layout(position),
+        })
     }
 
     fn snapshot_parts(
@@ -363,6 +457,33 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
     fn arch_key(&self) -> &'static str {
         "gemma4"
     }
+    /// The config's `<eos>`, then the end-of-turn id resolved at load.
+    fn eos_ids(&self) -> Vec<u32> {
+        vec![self.config.eos_token, self.eos_tok]
+    }
+    fn bos_id(&self) -> Option<u32> {
+        Some(self.config.bos_token)
+    }
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        Gemma4Bundle::engine_lanes_sampled(self)
+    }
+    fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        Gemma4Bundle::engine_lanes_exact(self, row_budget)
+    }
+    fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        Some(Gemma4Bundle::stage_engine_lanes(
+            self, gpu, n, sampled, drafter,
+        ))
+    }
     fn kv_cache_mut(&mut self) -> Option<&mut KvCache> {
         // Two caches (sliding + full) and no basis for preferring one.
         None
@@ -398,13 +519,32 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
             session.clear(gpu);
         }
         b.state.free_gpu(gpu);
+        if let Some(lanes) = b.lanes {
+            lanes.free_gpu(gpu);
+        }
         b.weights.free_gpu(gpu);
+    }
+    fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
+        Some(self)
+    }
+    fn spec_target(&mut self) -> Option<&mut dyn hipfire_runtime::spec::SpecTarget> {
+        Some(self)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{grid_boundaries, prefill_rows_for_arch, SESSION_STRIDE};
+    use super::{cache_exact_width, grid_boundaries, prefill_rows_for_arch, SESSION_STRIDE};
+
+    #[test]
+    fn session_cache_only_at_64_row_exact_widths() {
+        for width in [1, 64, 128, 192, 256] {
+            assert!(cache_exact_width(width), "{width}");
+        }
+        for width in [8, 32, 48, 96, 100] {
+            assert!(!cache_exact_width(width), "{width}");
+        }
+    }
 
     #[test]
     fn validated_arches_default_to_batched_prefill() {

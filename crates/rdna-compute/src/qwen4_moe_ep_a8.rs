@@ -199,6 +199,105 @@ pub fn ep_a8_reserve_shapes(
     ]
 }
 
+/// `[gate/up, down]` entries a chain of `grouped_rows` grouped rows launches (the developer tile-run width
+/// override included), so a log names exactly what runs; `None` for an unbuilt width.
+pub fn ep_a8_chain_symbols(planar: bool, grouped_rows: usize) -> Option<[&'static str; 2]> {
+    let width = |down| (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(down, grouped_rows));
+    Some([
+        ep_a8_gate_up_symbol(planar, width(false))?,
+        ep_a8_down_symbol(planar, width(true))?,
+    ])
+}
+
+/// Whether the Qwen4 generic-route A8 routed-expert prefill is on when `kernel.qwen4_moe_ep_a8`
+/// (`HIPFIRE_QWEN4_MOE_EP_A8`) is unset. The key is the one switch of every A8 MoE chain: the Flash-Next
+/// EP chain reads its own `auto`, the generic route (a QT44/QT53 geometry the sealed Flash-Next kernels do
+/// not serve, Qwen4-35B-A3B) reads this default; `false` kills it, `true` forces it on.
+pub const QWEN4_GENERIC_MOE_A8_DEFAULT: bool = true;
+
+/// Pure form of [`Gpu::qwen4_generic_moe_a8_requested`]: exact gfx1201, the combine's slot-op object
+/// present, the expert IU4 route not explicitly killed (`HIPFIRE_MOE_SYM_IU4=0` / `HIPFIRE_IU4_PREFILL=0`
+/// keeps the F32 expert route whatever the A8 key says), and the key (`None`: [`QWEN4_GENERIC_MOE_A8_DEFAULT`]).
+fn generic_a8_requested(
+    arch: &str,
+    flag: Option<bool>,
+    iu4_killed: bool,
+    slot_ops_available: bool,
+) -> bool {
+    gu_a8_enabled(arch)
+        && slot_ops_available
+        && !iu4_killed
+        && flag.unwrap_or(QWEN4_GENERIC_MOE_A8_DEFAULT)
+}
+
+/// Bytes the shared int8 sidecar must hold for one A8 chain of `rows` tokens: the larger of the gate and the
+/// down reservation ([`ep_a8_reserve_shapes`]); `None` on overflow.
+pub fn ep_a8_scratch_bytes(
+    rows: usize,
+    k_top: usize,
+    hidden: usize,
+    intermediate: usize,
+) -> Option<usize> {
+    let [(gk, gn), (dk, dn)] = ep_a8_reserve_shapes(rows, k_top, hidden, intermediate);
+    let bytes = |k: usize, n: usize| {
+        k.div_ceil(128)
+            .checked_mul(n)?
+            .checked_mul(BLOCK_I8_128_BYTES)
+    };
+    Some(bytes(gk, gn)?.max(bytes(dk, dn)?))
+}
+
+/// Pure form of [`Gpu::qwen4_moe_a8_scratch_ready`]: the sidecar exists and holds `rows` tokens of both
+/// producers, so no producer grows it (and invalidates a capture) inside the chain.
+pub fn ep_a8_scratch_ready(
+    usable_bytes: Option<usize>,
+    rows: usize,
+    k_top: usize,
+    hidden: usize,
+    intermediate: usize,
+) -> bool {
+    match (
+        usable_bytes,
+        ep_a8_scratch_bytes(rows, k_top, hidden, intermediate),
+    ) {
+        (Some(have), Some(need)) => have >= need,
+        _ => false,
+    }
+}
+
+impl Gpu {
+    /// Whether the generic-route (non-Flash-Next geometry) routed-expert prefill runs the A8 chain
+    /// ([`ep_a8_gate_up_shape_ok`] / [`ep_a8_down_shape_ok`] kernels over the shipped qt44/qt53 groups):
+    /// [`generic_a8_requested`] over this device's key, IU4 kill and slot-op object. The per-layer verdict
+    /// (symmetric headers verified, geometry, no slab / FP8) is the arch crate's binding; the per-call
+    /// verdict (Path 2, eager launch, resident experts, scratch) is the dispatch decision's.
+    pub fn qwen4_generic_moe_a8_requested(&self) -> bool {
+        generic_a8_requested(
+            &self.arch,
+            self.flags.qwen4_moe_ep_a8,
+            self.moe_sym_iu4_disabled(),
+            self.moe_slot_ops_available(),
+        )
+    }
+
+    /// Whether the shared int8 sidecar already covers an A8 chain of `rows` tokens (min of the tracked
+    /// reservation and the live buffer, like the A4 sidecars' preflight): the chain never grows scratch.
+    pub fn qwen4_moe_a8_scratch_ready(
+        &self,
+        rows: usize,
+        k_top: usize,
+        hidden: usize,
+        intermediate: usize,
+    ) -> bool {
+        let usable = self
+            .scratch
+            .int8_mmq_x_scratch
+            .as_ref()
+            .map(|buf| buf.size().min(self.scratch.int8_mmq_x_scratch_bytes));
+        ep_a8_scratch_ready(usable, rows, k_top, hidden, intermediate)
+    }
+}
+
 fn err(what: &str) -> HipError {
     HipError::new(0, what)
 }
@@ -319,7 +418,44 @@ impl Gpu {
                 crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS.saturating_mul(k_top),
             )?;
         }
-        Ok(())
+        // Everything the chain would otherwise compile, load or upload on first use (module
+        // builds, the FWHT sign tables) happens here, never inside a Redline recording window.
+        self.prewarm_qwen4_moe_ep_a8()
+    }
+
+    /// Load every kernel entry of the A8 chain (both producers and the eight GEMM entries, planar
+    /// or not) and the FWHT sign tables of both producers, so a first launch inside a recording
+    /// window compiles nothing, allocates nothing and records no upload. Exact gfx1201 only.
+    pub fn prewarm_qwen4_moe_ep_a8(&mut self) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1201() {
+            return Ok(());
+        }
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_mq_signs_128()?;
+        self.ensure_kernel(
+            "mq_rotate_x_i8_gfx12",
+            kernels::MQ_ROTATE_X_I8_GFX12_SRC,
+            "mq_rotate_x_i8_gfx12",
+        )?;
+        self.ensure_kernel(
+            EP_A8_ROTATE128_MODULE,
+            kernels::QWEN4_MOE_ROTATE128_I8_SRC,
+            EP_A8_ROTATE128_SYMBOL,
+        )?;
+        for planar in [false, true] {
+            for nt in EP_A8_GATE_UP_NTS {
+                let func = ep_a8_gate_up_symbol(planar, nt)
+                    .ok_or_else(|| err("prewarm: unbuilt gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, func)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let func = ep_a8_down_symbol(planar, nt)
+                    .ok_or_else(|| err("prewarm: unbuilt down tile-run width"))?;
+                self.ensure_kernel(EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, func)?;
+            }
+        }
+        self.prewarm_moe_down_combine()
     }
 
     /// Gate/up A8 producer of the EP chain: [`Gpu::qwen4_moe_rotate256_i4`]'s FWHT256 with the
@@ -379,6 +515,10 @@ impl Gpu {
             EP_A8_ROTATE128_SYMBOL,
         )?;
         let reservation = self.reserve_int8_mmq(ep_a8_down_reserve_k(k), total_slots)?;
+        #[cfg(feature = "lab")]
+        if self.lab_a8_stale_down_sidecar {
+            return Ok(Int8MmqPrepared::from_reservation(reservation));
+        }
         let hp = h.buf.as_ptr();
         let sp = sorted.buf.as_ptr();
         let xp = reservation.ptr();
@@ -946,5 +1086,68 @@ mod tests {
         assert!(gu_a8_enabled("gfx1201"));
         assert!(!gu_a8_enabled("gfx1151"));
         assert!(!gu_a8_enabled(""));
+    }
+
+    /// The Qwen4-35B-A3B generic route (256 experts, top-8, hidden 2048, intermediate 512) is inside the
+    /// kernels' launch shapes: the host checks are the only extent constraints (no baked K / M / top-k).
+    #[test]
+    fn shape_admission_admits_the_35b_geometry() {
+        // gate/up M = 2 * 512, K = 2048; down M = 2048, K = 512 (four K128 epochs).
+        for grouped_rows in [16, 32, 4096, 16384] {
+            assert!(
+                ep_a8_gate_up_shape_ok(1024, 2048, grouped_rows, 8),
+                "{grouped_rows}"
+            );
+            assert!(
+                ep_a8_down_shape_ok(2048, 512, grouped_rows, 1),
+                "{grouped_rows}"
+            );
+        }
+        // an intermediate that is not a multiple of 64 splits no whole CTA of gate rows
+        assert!(!ep_a8_gate_up_shape_ok(2 * 480, 2048, 4096, 8));
+        assert_eq!(ep_a8_down_reserve_k(512), 512);
+    }
+
+    /// The generic-route request: exact gfx1201 with the combine's slot ops, never under an IU4 kill, the key
+    /// forcing it on (`true`) or off (`false`) over the default.
+    #[test]
+    fn generic_request_needs_gfx1201_slot_ops_no_iu4_kill_and_the_key() {
+        assert_eq!(
+            generic_a8_requested("gfx1201", None, false, true),
+            QWEN4_GENERIC_MOE_A8_DEFAULT
+        );
+        assert!(generic_a8_requested("gfx1201", Some(true), false, true));
+        assert!(!generic_a8_requested("gfx1201", Some(false), false, true));
+        assert!(!generic_a8_requested("gfx1201", Some(true), true, true));
+        assert!(!generic_a8_requested("gfx1201", Some(true), false, false));
+        for arch in ["gfx1100", "gfx1151", "gfx1200", "gfx942", ""] {
+            assert!(
+                !generic_a8_requested(arch, Some(true), false, true),
+                "{arch}"
+            );
+        }
+    }
+
+    /// The scratch preflight needs both producers' reservations in the one shared sidecar and refuses an
+    /// absent, short or overflowing one.
+    #[test]
+    fn scratch_preflight_covers_the_larger_sidecar_of_both_producers() {
+        // 35B, 4096-row chunk: gate 2048 / 128 * 4096 * 136, down 512 / 128 * 32768 * 136.
+        let gate = 2048 / 128 * 4096 * BLOCK_I8_128_BYTES;
+        let down = 512 / 128 * 32768 * BLOCK_I8_128_BYTES;
+        let need = gate.max(down);
+        assert_eq!(ep_a8_scratch_bytes(4096, 8, 2048, 512), Some(need));
+        assert!(ep_a8_scratch_ready(Some(need), 4096, 8, 2048, 512));
+        assert!(!ep_a8_scratch_ready(Some(need - 1), 4096, 8, 2048, 512));
+        assert!(!ep_a8_scratch_ready(None, 4096, 8, 2048, 512));
+        assert!(ep_a8_scratch_ready(Some(need), 1, 8, 2048, 512));
+        assert_eq!(ep_a8_scratch_bytes(usize::MAX, 8, 2048, 512), None);
+        assert!(!ep_a8_scratch_ready(
+            Some(usize::MAX),
+            usize::MAX,
+            8,
+            2048,
+            512
+        ));
     }
 }

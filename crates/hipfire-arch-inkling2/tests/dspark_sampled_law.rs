@@ -48,8 +48,9 @@
 //! cargo test --release -p hipfire-arch-inkling2 --test dspark_sampled_law -- --ignored --nocapture
 //! ```
 
+use hipfire_arch_inkling2::dflash2_body::choose_candidate;
 use hipfire_arch_inkling2::dspark_body::TAP_ROW;
-use hipfire_arch_inkling2::spec_target::verify_window::WindowRows;
+use hipfire_arch_inkling2::spec_target::verify_window::{WindowLease, WindowRows};
 use hipfire_arch_inkling2::spec_target::{InklingSpecTarget, InklingTapForward};
 use hipfire_runtime::copy_lane::CopyLane;
 use hipfire_runtime::dspark_core::{
@@ -66,6 +67,8 @@ const EOS: u32 = 250;
 const TOP_K: u32 = 4;
 /// Draft proposals per window (the body's `proposal_capacity`).
 const K: usize = 3;
+/// Candidates per step of the DFlash-2-shaped body (its sparse support).
+const SPARSE_S: usize = 6;
 /// Tokens whose joint law is compared.
 const DEPTH: usize = 3;
 const PROMPT: [u32; 6] = [7, 19, 33, 48, 101, 17];
@@ -209,6 +212,21 @@ struct FakeFwd {
     /// Windows run / rows published, for the arms' coverage asserts.
     windows_run: usize,
     rows_published: usize,
+    /// The resident-rows forward (the product's `RowsOnDemand` contract): a
+    /// sampled window returns a lease and no host rows and no picks, and
+    /// serves its rows one at a time while the window is unpublished.
+    resident: bool,
+    /// Planted fault of the resident path: row `r` is served as row `r - 1`.
+    resident_fault: bool,
+    /// The open resident window: its lease and rows.
+    resident_rows: Option<(WindowLease, Vec<Vec<f32>>)>,
+    /// The last resolved window's lease (must be refused from then on).
+    stale: Option<WindowLease>,
+    next_ticket: u64,
+    /// Rows pulled through `read_window_logit_row` / rows a resident window
+    /// held: the lazy walk reads fewer than it forwarded.
+    rows_read: usize,
+    rows_resident: usize,
 }
 
 impl InklingTapForward for FakeFwd {
@@ -264,18 +282,55 @@ impl InklingTapForward for FakeFwd {
             "window entry is the committed prefix"
         );
         let mut rows = WindowRows::default();
+        let mut resident = Vec::new();
         for i in 0..tokens.len() {
             let mut hist = self.fed[..position].to_vec();
             hist.extend_from_slice(&tokens[..=i]);
             let logits = target_logits(&hist, self.eos_boost);
+            if want_logits && self.resident {
+                // Sampled on the resident path: no pick, no host row.
+                resident.push(logits);
+                continue;
+            }
             rows.picks.push(argmax(&logits));
             if want_logits {
                 rows.logits.push(logits);
             }
         }
+        if want_logits && self.resident {
+            self.next_ticket += 1;
+            let lease = WindowLease::new(1, self.next_ticket, position, tokens.len());
+            self.rows_resident += tokens.len();
+            self.resident_rows = Some((lease, resident));
+            rows.lease = Some(lease);
+        }
         self.window = Some((position, tokens.to_vec()));
         self.windows_run += 1;
         Ok(rows)
+    }
+
+    fn read_window_logit_row(
+        &mut self,
+        _gpu: &mut Gpu,
+        lease: &WindowLease,
+        row: usize,
+        host: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        let Some((open, rows)) = self.resident_rows.as_ref() else {
+            return Err("no open resident window".into());
+        };
+        if open != lease || row >= rows.len() {
+            return Err("stale lease or row out of range".into());
+        }
+        let src = if self.resident_fault {
+            row.saturating_sub(1)
+        } else {
+            row
+        };
+        host.clear();
+        host.extend_from_slice(&rows[src]);
+        self.rows_read += 1;
+        Ok(())
     }
 
     fn publish_window(&mut self, _gpu: &mut Gpu, keep: usize) -> Result<(), String> {
@@ -283,17 +338,24 @@ impl InklingTapForward for FakeFwd {
         self.fed.truncate(start);
         self.fed.extend_from_slice(&tokens[..keep]);
         self.rows_published += keep;
+        if let Some((lease, _)) = self.resident_rows.take() {
+            self.stale = Some(lease);
+        }
         Ok(())
     }
 
     fn abort_window(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
         self.window = None;
+        if let Some((lease, _)) = self.resident_rows.take() {
+            self.stale = Some(lease);
+        }
         Ok(())
     }
 
     fn reset_state(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
         self.fed.clear();
         self.window = None;
+        self.resident_rows = None;
         Ok(())
     }
 
@@ -314,6 +376,11 @@ struct FakeBody {
     eos_boost: f32,
     /// `false`: the copy-only route (no drafting body).
     drafts: bool,
+    /// A DFlash-2-shaped body: each step's proposal law is sparse (the top
+    /// `SPARSE_S` draft candidates, `-inf` elsewhere, through the real
+    /// `dflash2_body::choose_candidate`) and learned blocks verify through
+    /// the target's batched window.
+    sparse: bool,
 }
 
 impl DsparkCommittedBody for FakeBody {
@@ -328,6 +395,16 @@ impl DsparkCommittedBody for FakeBody {
     }
     fn can_draft(&self) -> bool {
         self.drafts
+    }
+    fn mechanism(&self) -> &'static str {
+        if self.sparse {
+            "dflash2"
+        } else {
+            "dspark"
+        }
+    }
+    fn verify_learned_in_window(&self) -> bool {
+        self.sparse
     }
     fn committed_len(&self) -> usize {
         self.len
@@ -370,10 +447,22 @@ impl DsparkCommittedBody for FakeBody {
         let mut tokens = Vec::with_capacity(k);
         let mut prev = seed;
         for step in 0..k {
-            let mut row = draft_logits(prev, self.eos_boost);
-            let token = match pick.as_mut() {
-                Some(f) => f(step, &mut row)?,
-                None => argmax(&row),
+            let token = if self.sparse {
+                // The DFlash 2 shape: candidates are the draft row's top
+                // `SPARSE_S` (descending, ties by id), scored by its logits.
+                let logits = draft_logits(prev, self.eos_boost);
+                let mut order: Vec<usize> = (0..V).collect();
+                order.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap().then(a.cmp(&b)));
+                let ids: Vec<u32> = order[..SPARSE_S].iter().map(|&i| i as u32).collect();
+                let scores: Vec<f32> = ids.iter().map(|&i| logits[i as usize]).collect();
+                let mut row = vec![f32::NEG_INFINITY; V];
+                choose_candidate(&mut row, &mut pick, step, &ids, &scores)?
+            } else {
+                let mut row = draft_logits(prev, self.eos_boost);
+                match pick.as_mut() {
+                    Some(f) => f(step, &mut row)?,
+                    None => argmax(&row),
+                }
             };
             tokens.push(token);
             prev = token;
@@ -406,6 +495,23 @@ fn spec_request(
     seed: u64,
     wrong_history: bool,
 ) -> Seq {
+    spec_request_retiring(gpu, drafter, target, prompt, sc, seed, wrong_history, None)
+}
+
+/// [`spec_request`] with the spec → AR retirement forced: after
+/// `retire_after` speculative windows every further token is the drafter's AR
+/// step (`mtp_ar_step`), as the driver runs a retired request. `None`: never.
+#[allow(clippy::too_many_arguments)]
+fn spec_request_retiring(
+    gpu: &mut Gpu,
+    drafter: &mut impl MtpDrafter,
+    target: &mut InklingSpecTarget<FakeFwd>,
+    prompt: &[u32],
+    sc: &Scenario,
+    seed: u64,
+    wrong_history: bool,
+    retire_after: Option<usize>,
+) -> Seq {
     drafter.configure_request(sc.request(seed));
     let never = || false;
     let first = match drafter
@@ -417,6 +523,7 @@ fn spec_request(
     };
     let mut emitted = vec![first];
     let mut position = prompt.len();
+    let mut windows = 0usize;
     while emitted.len() < DEPTH && *emitted.last().unwrap() != EOS {
         let seed_tok = *emitted.last().unwrap();
         let history = if wrong_history {
@@ -424,6 +531,15 @@ fn spec_request(
         } else {
             &emitted[..]
         };
+        if retire_after.is_some_and(|n| windows >= n) {
+            let token = drafter
+                .mtp_ar_step(gpu, target, position, seed_tok, history)
+                .expect("ar step");
+            position += 1;
+            emitted.push(token);
+            continue;
+        }
+        windows += 1;
         let w = drafter
             .mtp_step(gpu, target, position, seed_tok, history, K, EOS, None)
             .expect("window");
@@ -538,13 +654,15 @@ fn bar_two_sample(n: usize) -> f64 {
 }
 
 /// The routes under law test: the DSpark body alone (A4), the DSpark body with
-/// the copy lane (a copy hit wins, else the body drafts), and the copy-only
-/// route (a copy hit, else one target row).
+/// the copy lane (a copy hit wins, else the body drafts), the copy-only route
+/// (a copy hit, else one target row), and the DFlash-2-shaped sparse-`q` body
+/// (top-`SPARSE_S` candidates, learned blocks through the batched window).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arm {
     Dspark,
     DsparkCopy,
     CopyOnly,
+    DflashSparse,
 }
 
 impl Arm {
@@ -553,12 +671,13 @@ impl Arm {
             Arm::Dspark => "dspark",
             Arm::DsparkCopy => "dspark+copy",
             Arm::CopyOnly => "copy-only",
+            Arm::DflashSparse => "dflash-sparse",
         }
     }
 
     fn prompt(self) -> Vec<u32> {
         match self {
-            Arm::Dspark => PROMPT.to_vec(),
+            Arm::Dspark | Arm::DflashSparse => PROMPT.to_vec(),
             _ => copy_prompt(),
         }
     }
@@ -588,11 +707,12 @@ fn make_drafter(eos_boost: f32, arm: Arm) -> hipfire_runtime::dspark_core::Dspar
             len: 0,
             eos_boost,
             drafts: arm != Arm::CopyOnly,
+            sparse: arm == Arm::DflashSparse,
         }),
         1 << 20,
     );
     match arm {
-        Arm::Dspark => drafter,
+        Arm::Dspark | Arm::DflashSparse => drafter,
         // n_match 1 so a short prompt offers copy hits at almost every window.
         _ => drafter
             .with_copy_lane(CopyLane::new((1, 1, 63), K + 1).expect("copy lane"))
@@ -601,6 +721,17 @@ fn make_drafter(eos_boost: f32, arm: Arm) -> hipfire_runtime::dspark_core::Dspar
 }
 
 fn make_target(eos_boost: f32, arm: Arm) -> InklingSpecTarget<FakeFwd> {
+    make_target_with(eos_boost, arm, false, false)
+}
+
+/// [`make_target`] whose window serves its sampled rows through the resident
+/// lease contract; `fault` plants the row-shift fault on that path.
+fn make_target_with(
+    eos_boost: f32,
+    arm: Arm,
+    resident: bool,
+    fault: bool,
+) -> InklingSpecTarget<FakeFwd> {
     InklingSpecTarget::new(FakeFwd {
         fed: Vec::new(),
         last: None,
@@ -609,12 +740,31 @@ fn make_target(eos_boost: f32, arm: Arm) -> InklingSpecTarget<FakeFwd> {
         window: None,
         windows_run: 0,
         rows_published: 0,
+        resident,
+        resident_fault: fault,
+        resident_rows: None,
+        stale: None,
+        next_ticket: 0,
+        rows_read: 0,
+        rows_resident: 0,
     })
 }
 
 /// The law claim of one arm: the first `DEPTH` tokens of the speculative
 /// stream have AR's law under every scenario.
 fn law_of_arm(gpu: &mut Gpu, arm: Arm) {
+    law_of_arm_retiring(gpu, arm, None);
+}
+
+/// [`law_of_arm`] with the retirement forced after `retire_after` windows.
+fn law_of_arm_retiring(gpu: &mut Gpu, arm: Arm, retire_after: Option<usize>) {
+    law_of_arm_with(gpu, arm, retire_after, false);
+}
+
+/// [`law_of_arm_retiring`] with the target's sampled window serving its rows
+/// through the resident lease contract (`resident`): no host rows, no picks,
+/// one row read on demand per row the rejection walk asks for.
+fn law_of_arm_with(gpu: &mut Gpu, arm: Arm, retire_after: Option<usize>, resident: bool) {
     println!(
         "[law] arch={} arm={} N={N} K={K} depth={DEPTH} top_k={TOP_K}",
         gpu.arch,
@@ -626,11 +776,11 @@ fn law_of_arm(gpu: &mut Gpu, arm: Arm) {
         let total: f64 = exact.values().sum();
         assert!((total - 1.0).abs() < 1e-4, "exact law mass {total}");
         let mut drafter = make_drafter(sc.eos_boost, arm);
-        let mut target = make_target(sc.eos_boost, arm);
+        let mut target = make_target_with(sc.eos_boost, arm, resident, false);
 
         let spec_seqs: Vec<Seq> = (0..N)
             .map(|i| {
-                spec_request(
+                spec_request_retiring(
                     gpu,
                     &mut drafter,
                     &mut target,
@@ -638,10 +788,11 @@ fn law_of_arm(gpu: &mut Gpu, arm: Arm) {
                     &sc,
                     1_000 + i as u64,
                     false,
+                    retire_after,
                 )
             })
             .collect();
-        if arm != Arm::Dspark {
+        if arm != Arm::Dspark && retire_after.is_none() {
             // The lane did its work: windows ran through the batched seam and
             // rows were published (a copy-armed arm that never proposed would
             // prove nothing).
@@ -657,6 +808,29 @@ fn law_of_arm(gpu: &mut Gpu, arm: Arm) {
                 fwd.windows_run
             );
             assert!(fwd.rows_published > fwd.windows_run, "no copy row accepted");
+            if resident {
+                println!(
+                    "[law]   resident rows held {} read {}",
+                    fwd.rows_resident, fwd.rows_read
+                );
+                assert!(fwd.rows_read > 0, "{}: no resident row was read", sc.name);
+                assert!(
+                    fwd.rows_read < fwd.rows_resident,
+                    "{}: the lazy walk pulled every resident row ({} of {})",
+                    sc.name,
+                    fwd.rows_read,
+                    fwd.rows_resident
+                );
+                // The resolved window's lease is refused from then on.
+                let stale = fwd.stale.expect("a resolved resident window");
+                let mut host = Vec::new();
+                assert!(
+                    fwd.read_window_logit_row(gpu, &stale, 0, &mut host)
+                        .is_err(),
+                    "{}: a stale lease was served",
+                    sc.name
+                );
+            }
         }
         // One seeding, then N consecutive requests: AR's own stream (a reseed
         // per request would sample the first xorshift outputs of nearby seeds).
@@ -723,9 +897,63 @@ fn copy_only_stream_has_the_ar_law() {
     law_of_arm(&mut gpu, Arm::CopyOnly);
 }
 
+/// The DFlash-2-shaped route: each proposal's law is the draft row restricted
+/// to its top `SPARSE_S` candidates (zero elsewhere) under the request policy,
+/// built by the real `dflash2_body::choose_candidate`, and the learned blocks
+/// verify through the batched window. The stream must still have AR's law.
+#[test]
+#[ignore = "needs a GPU"]
+fn dflash_shaped_sparse_q_stream_has_the_ar_law() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    law_of_arm(&mut gpu, Arm::DflashSparse);
+}
+
+/// The DFlash-2-shaped route on the RESIDENT head path: the window's sampled
+/// rows stay behind a ticket-scoped lease (no host rows, no picks) and the
+/// rejection walk pulls only the rows its verdict reads, one at a time. The
+/// stream must still have AR's law, fewer rows than the window held must have
+/// been read, and the resolved window's lease must be refused.
+#[test]
+#[ignore = "needs a GPU"]
+fn dflash_shaped_sparse_q_stream_has_the_ar_law_on_the_resident_path() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    law_of_arm_with(&mut gpu, Arm::DflashSparse, None, true);
+}
+
+/// The copy lane's windows on the resident head path (copy-armed DSpark and
+/// copy-only): same claim.
+#[test]
+#[ignore = "needs a GPU"]
+fn copy_windows_have_the_ar_law_on_the_resident_path() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    law_of_arm_with(&mut gpu, Arm::DsparkCopy, None, true);
+    law_of_arm_with(&mut gpu, Arm::CopyOnly, None, true);
+}
+
+/// Planted fault on the resident path (row `r` served as row `r - 1`): the law
+/// must FAIL the exact bar on the DFlash-2-shaped arm (the route this path
+/// serves; measured TV 0.7468 at n=3 against a 0.0391 bar), or the
+/// resident-path law test has no power. The copy arms are not asked to see it:
+/// the same fault on the `dspark+copy` arm measured TV 0.0067, inside the bar
+/// (not distinguishable at this N); the resident rows of those arms are
+/// checked bit for bit against fresh C1 on the real window instead
+/// (`eager_argmax`).
+#[test]
+#[ignore = "needs a GPU"]
+fn planted_resident_row_shift_fails_the_bar() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    planted_control_on(&mut gpu, Arm::DflashSparse, false, true);
+}
+
 /// The planted control: the same pipeline with a wrong penalty history must
 /// FAIL the exact-law bar, or the bar above proves nothing (every arm).
 fn planted_control(gpu: &mut Gpu, arm: Arm, wrong_history: bool) {
+    planted_control_on(gpu, arm, wrong_history, false);
+}
+
+/// [`planted_control`] with the resident path's row-shift fault planted
+/// (`resident_fault`: the resident window serves row `r - 1` for row `r`).
+fn planted_control_on(gpu: &mut Gpu, arm: Arm, wrong_history: bool, resident_fault: bool) {
     let sc = SCENARIOS[1];
     let prompt = arm.prompt();
     let exact = ar_exact(&prompt, &sc);
@@ -744,7 +972,7 @@ fn planted_control(gpu: &mut Gpu, arm: Arm, wrong_history: bool) {
         tv(&prefix_law(&exact, 2), &prefix_law(&unpenalized, 2))
     );
     let mut drafter = make_drafter(sc.eos_boost, arm);
-    let mut target = make_target(sc.eos_boost, arm);
+    let mut target = make_target_with(sc.eos_boost, arm, resident_fault, resident_fault);
     let seqs: Vec<Seq> = (0..N)
         .map(|i| {
             spec_request(
@@ -783,6 +1011,7 @@ fn planted_wrong_history_fails_the_bar() {
     planted_control(&mut gpu, Arm::Dspark, true);
     planted_control(&mut gpu, Arm::DsparkCopy, true);
     planted_control(&mut gpu, Arm::CopyOnly, true);
+    planted_control(&mut gpu, Arm::DflashSparse, true);
 }
 
 /// Seeded requests replay exactly, run to run; another seed draws differently.
@@ -790,7 +1019,12 @@ fn planted_wrong_history_fails_the_bar() {
 #[ignore = "needs a GPU"]
 fn seeded_requests_are_reproducible() {
     let mut gpu = Gpu::init().expect("gpu init");
-    for arm in [Arm::Dspark, Arm::DsparkCopy, Arm::CopyOnly] {
+    for arm in [
+        Arm::Dspark,
+        Arm::DsparkCopy,
+        Arm::CopyOnly,
+        Arm::DflashSparse,
+    ] {
         let prompt = arm.prompt();
         for sc in SCENARIOS {
             let mut drafter = make_drafter(sc.eos_boost, arm);
@@ -934,5 +1168,172 @@ fn greedy_copy_stream_is_ar_and_leaves_no_trace() {
             "[greedy] {}: copy candidates offered {tot_drafts} accepted {tot_accepted}",
             arm.name()
         );
+    }
+}
+
+// ── spec → AR retirement (S2 retire slice) ──────────────────────────────────
+//
+// A retired request continues with `MtpDrafter::mtp_ar_step`: the committed
+// binding's own one-row window. Claims, at the driver level over the same
+// synthetic language:
+//
+// 1. Sampled: with retirement forced before the first window (`Some(0)`) and
+//    after one window (`Some(1)`), the first `DEPTH` tokens keep AR's law
+//    (same pre-declared bars; `supports_sampled_ar_step` rests on this).
+// 2. A planted wrong-history AR step must exceed the exact-law bar (power).
+// 3. Greedy: a request retired after `n` windows emits AR's chain byte for
+//    byte, the draft context and the target hold exactly the committed rows
+//    (the fake body asserts in-order ingest; the fake forward's committed
+//    prefix is checked), and the AR steps are counted as one-row windows.
+
+#[test]
+#[ignore = "needs a GPU"]
+fn retired_sampled_stream_has_the_ar_law() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    for arm in [Arm::Dspark, Arm::DsparkCopy] {
+        for retire_after in [0usize, 1] {
+            println!("[retire-law] retire_after={retire_after}");
+            law_of_arm_retiring(&mut gpu, arm, Some(retire_after));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn planted_wrong_history_ar_step_fails_the_bar() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    let sc = SCENARIOS[1];
+    let prompt = Arm::Dspark.prompt();
+    let exact = ar_exact(&prompt, &sc);
+    let mut drafter = make_drafter(sc.eos_boost, Arm::Dspark);
+    let mut target = make_target(sc.eos_boost, Arm::Dspark);
+    let seqs: Vec<Seq> = (0..N)
+        .map(|i| {
+            spec_request_retiring(
+                &mut gpu,
+                &mut drafter,
+                &mut target,
+                &prompt,
+                &sc,
+                1_000 + i as u64,
+                true,
+                Some(0),
+            )
+        })
+        .collect();
+    let law = counts(&seqs);
+    let mut exceeded = false;
+    for n in 1..=DEPTH {
+        let d = tv(&prefix_law(&law, n), &prefix_law(&exact, n));
+        println!(
+            "[control] retired wrong_history n={n}: TV(spec,exact)={d:.4} (bar {:.4})",
+            bar_exact(n)
+        );
+        exceeded |= d > bar_exact(n);
+    }
+    assert!(
+        exceeded,
+        "the planted AR-step control stayed inside the bar: the test has no power"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn retired_greedy_stream_is_ar_and_leaves_no_trace() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    let greedy = Scenario {
+        name: "greedy",
+        temp: 0.0,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_window: 0,
+        presence: 0.0,
+        frequency: 0.0,
+        eos_boost: 0.0,
+    };
+    for arm in [Arm::Dspark, Arm::DsparkCopy] {
+        let prompt = arm.prompt();
+        let mut drafter = make_drafter(0.0, arm);
+        let mut target = make_target(0.0, arm);
+        for retire_after in [0usize, 1, 3, 8] {
+            let want_len = 48usize;
+            drafter.configure_request(greedy.request(retire_after as u64));
+            let never = || false;
+            let first = match drafter
+                .mtp_prefill(&mut gpu, &mut target, &prompt, &prompt, 0, false, &never)
+                .expect("prefill")
+            {
+                PrefillOutcome::Ready { first_token } => first_token,
+                PrefillOutcome::Aborted => unreachable!(),
+            };
+            let mut emitted = vec![first];
+            let mut position = prompt.len();
+            let (mut windows, mut ar_steps) = (0usize, 0usize);
+            while emitted.len() < want_len && *emitted.last().unwrap() != EOS {
+                let seed_tok = *emitted.last().unwrap();
+                if windows >= retire_after {
+                    let t = drafter
+                        .mtp_ar_step(&mut gpu, &mut target, position, seed_tok, &emitted)
+                        .expect("ar step");
+                    position += 1;
+                    emitted.push(t);
+                    ar_steps += 1;
+                    continue;
+                }
+                windows += 1;
+                let w = drafter
+                    .mtp_step(
+                        &mut gpu,
+                        &mut target,
+                        position,
+                        seed_tok,
+                        &emitted,
+                        K,
+                        EOS,
+                        None,
+                    )
+                    .expect("window");
+                position += w.committed.len();
+                emitted.extend_from_slice(&w.committed);
+            }
+            let mut conv = prompt.clone();
+            let mut ar = Vec::new();
+            while ar.len() < emitted.len() {
+                let t = argmax(&target_logits(&conv, 0.0));
+                conv.push(t);
+                ar.push(t);
+            }
+            assert_eq!(
+                emitted,
+                ar,
+                "{} retire_after={retire_after}: greedy stream is AR's",
+                arm.name()
+            );
+            if *emitted.last().unwrap() != EOS {
+                assert_eq!(
+                    target.forward().fed,
+                    conv[..prompt.len() + emitted.len() - 1].to_vec(),
+                    "{} retire_after={retire_after}: the committed prefix is AR's",
+                    arm.name()
+                );
+            }
+            let stats = drafter.request_stats();
+            assert!(
+                stats.ar_windows >= ar_steps,
+                "{} retire_after={retire_after}: {ar_steps} AR steps, {} one-row windows counted",
+                arm.name(),
+                stats.ar_windows
+            );
+            println!(
+                "[retire-greedy] {} retire_after={retire_after}: tokens {} spec windows {windows} ar steps {ar_steps}",
+                arm.name(),
+                emitted.len()
+            );
+            assert!(
+                ar_steps > 0 || *emitted.last().unwrap() == EOS,
+                "{} retire_after={retire_after}: no AR step ran",
+                arm.name()
+            );
+        }
     }
 }

@@ -59,6 +59,9 @@ required-features = ["lab"]
 name = "bench_moe_grouped_qt44_iu4"
 required-features = ["lab"]
 [[example]]
+name = "dispatch_cliff_pad"
+required-features = ["lab"]
+[[example]]
 name = "npu_trunk_glue_check"
 required-features = ["lab"]
 [[example]]
@@ -80,6 +83,10 @@ required-features = ["lab"]
 
 [[example]]
 name = "bf16_allrows_oracle"
+required-features = ["lab"]
+
+[[example]]
+name = "bf16_rows35_bench"
 required-features = ["lab"]
 
 # Hardware smoke of weight slabs (HIPFIRE_WEIGHT_SLAB): packing, readback,
@@ -1127,6 +1134,10 @@ name = "mq6_r8_pk_oracle"
 required-features = ["lab"]
 
 [[example]]
+name = "q8g_tile_oracle"
+required-features = ["lab"]
+
+[[example]]
 name = "bf16_rows_pm_oracle"
 required-features = ["lab"]
 
@@ -1191,6 +1202,10 @@ required-features = ["deltanet"]
 
 [[example]]
 name = "moe_router_topk_multirow_oracle"
+required-features = ["lab"]
+
+[[example]]
+name = "moe_route_scatter_k8_oracle"
 required-features = ["lab"]
 
 [[example]]
@@ -1299,6 +1314,16 @@ required-features = ["lab"]
 
 [[example]]
 name = "mq6_railgun_oracle"
+required-features = ["lab"]
+
+# I2 / D1: exact gfx1151 RAW/WAR/WAW eager oracle (no executor); `--features lab`.
+[[example]]
+name = "railgun_gfx1151_owned"
+required-features = ["lab"]
+
+# Halo slice 0a: owned one-IB-per-token falsifier on exact gfx1151; `--features lab`.
+[[example]]
+name = "halo0a_transport"
 required-features = ["lab"]
 
 [[example]]
@@ -1432,4 +1457,13 @@ required-features = ["lab"]
 # Q8 flash-attention head_dim=96 probe (needs a GPU).
 [[example]]
 name = "q8_flash_head96_test"
+required-features = ["lab"]
+
+[[example]]
+name = "bench_q8_decode35"
+required-features = ["lab"]
+
+# Gemma 4 lane kernel oracle (HIPF-545); run with --features lab.
+[[example]]
+name = "verify_gemma4_lanes"
 required-features = ["lab"]

@@ -553,9 +553,10 @@ fn assemble_layer(
     if experts == 0 {
         return invalid(format!("{prefix}: no routed expert tensors"));
     }
-    if mode == Qwen4Mode::Production && experts as u64 != ROUTED_EXPERTS {
+    if mode == Qwen4Mode::Production && experts as u64 != FLASH_NEXT_PINS.routed_experts {
         return invalid(format!(
-            "{prefix}: has {experts} routed experts, production requires {ROUTED_EXPERTS}"
+            "{prefix}: has {experts} routed experts, production requires {}",
+            FLASH_NEXT_PINS.routed_experts
         ));
     }
     for (label, map) in [
@@ -595,11 +596,12 @@ fn assemble_layer(
         ));
     }
     if mode == Qwen4Mode::Production
-        && (gate_rows != GATE_UP_INTERMEDIATE / 2 || hidden != HIDDEN_WIDTH)
+        && (gate_rows != FLASH_NEXT_PINS.gate_up_rows / 2 || hidden != FLASH_NEXT_PINS.hidden_width)
     {
         return invalid(format!(
-            "{prefix}: gate_proj is [{gate_rows}, {hidden}], production requires [{}, {HIDDEN_WIDTH}]",
-            GATE_UP_INTERMEDIATE / 2
+            "{prefix}: gate_proj is [{gate_rows}, {hidden}], production requires [{}, {}]",
+            FLASH_NEXT_PINS.gate_up_rows / 2,
+            FLASH_NEXT_PINS.hidden_width
         ));
     }
     let gate_shape = [gate_rows, hidden];
@@ -748,10 +750,13 @@ fn plan_stock_entries(
         }
         if let Some(shard) = ple_shard_index(&name) {
             require_dtype(&tensor, FP8_DTYPE, "PLE shard")?;
-            if tensor.shape.len() != 2 || tensor.shape[1] != PLE_ROW_WIDTH || tensor.shape[0] == 0 {
+            if tensor.shape.len() != 2
+                || tensor.shape[1] != FLASH_NEXT_PINS.ple_row_width
+                || tensor.shape[0] == 0
+            {
                 return invalid(format!(
-                    "PLE shard {name} has shape {:?}, expected [rows, {PLE_ROW_WIDTH}]",
-                    tensor.shape
+                    "PLE shard {name} has shape {:?}, expected [rows, {}]",
+                    tensor.shape, FLASH_NEXT_PINS.ple_row_width
                 ));
             }
             census.f8_ple += 1;
@@ -818,18 +823,19 @@ fn plan_stock_entries(
             .iter()
             .filter(|(dtype, _)| !matches!(dtype.as_str(), "F8_E4M3" | "BF16" | "I64"))
             .collect();
+        let ple_shard_count = FLASH_NEXT_PINS.ple_shard_count;
         if f8 != STOCK_F8_TENSORS
             || bf != STOCK_BF16_TENSORS
             || i64s != STOCK_I64_TENSORS
             || !other.is_empty()
             || census.f8_routed != STOCK_F8_ROUTED
-            || census.f8_ple != PLE_SHARD_COUNT as u64
+            || census.f8_ple != ple_shard_count as u64
             || census.f8_mtp != STOCK_F8_MTP
         {
             return invalid(format!(
                 "stock FP8 production census mismatch: F8_E4M3 {f8} (routed {}, PLE {}, mtp {}), \
                  BF16 {bf}, I64 {i64s}, other {other:?}; expected F8_E4M3 {STOCK_F8_TENSORS} \
-                 (routed {STOCK_F8_ROUTED}, PLE {PLE_SHARD_COUNT}, mtp {STOCK_F8_MTP}), \
+                 (routed {STOCK_F8_ROUTED}, PLE {ple_shard_count}, mtp {STOCK_F8_MTP}), \
                  BF16 {STOCK_BF16_TENSORS}, I64 {STOCK_I64_TENSORS}",
                 census.f8_routed, census.f8_ple, census.f8_mtp
             ));
@@ -975,17 +981,26 @@ fn plan_stock_entries(
         }
     }
     if mode == Qwen4Mode::Production {
-        if ple_codes.len() != PLE_SHARD_COUNT {
+        if ple_codes.len() != FLASH_NEXT_PINS.ple_shard_count {
             return invalid(format!(
-                "stock-fp8 requires {PLE_SHARD_COUNT} PLE shards, found {}",
+                "stock-fp8 requires {} PLE shards, found {}",
+                FLASH_NEXT_PINS.ple_shard_count,
                 ple_codes.len()
             ));
         }
         for (shard, tensor) in &ple_codes {
-            if tensor.shape != [PLE_ROWS_PER_SHARD, PLE_ROW_WIDTH] {
+            if tensor.shape
+                != [
+                    FLASH_NEXT_PINS.ple_shard_rows,
+                    FLASH_NEXT_PINS.ple_row_width,
+                ]
+            {
                 return invalid(format!(
-                    "PLE shard {} has shape {:?}, expected [{PLE_ROWS_PER_SHARD}, {PLE_ROW_WIDTH}]",
-                    tensor.name, tensor.shape
+                    "PLE shard {} has shape {:?}, expected [{}, {}]",
+                    tensor.name,
+                    tensor.shape,
+                    FLASH_NEXT_PINS.ple_shard_rows,
+                    FLASH_NEXT_PINS.ple_row_width
                 ));
             }
             if let Some(index) = index {
@@ -1025,8 +1040,11 @@ fn plan_stock_entries(
         }
         let (bits, _) = ple_scale_cache[&scale_name];
         let rows = codes.shape[0];
-        let data_len = pt_tensor_bytes(usize_of(rows, "PLE rows")?, PLE_ROW_WIDTH as usize)
-            .ok_or_else(|| Qwen4Error::Invalid(format!("{} payload overflows", codes.name)))?
+        let data_len = pt_tensor_bytes(
+            usize_of(rows, "PLE rows")?,
+            FLASH_NEXT_PINS.ple_row_width as usize,
+        )
+        .ok_or_else(|| Qwen4Error::Invalid(format!("{} payload overflows", codes.name)))?
             as u64;
         ple_entries.push(StockEntry {
             name: codes.name.clone(),
@@ -1067,7 +1085,7 @@ fn plan_stock_entries(
         })?;
         let expected_len = match role {
             I64Role::Multipliers => 3,
-            I64Role::VocabSizes | I64Role::Offsets => PLE_HEAD_COUNT,
+            I64Role::VocabSizes | I64Role::Offsets => FLASH_NEXT_PINS.ple_head_count,
         };
         let values = read_i64_array(&source, expected_len)?;
         if let Some(index) = index {
@@ -1099,6 +1117,7 @@ fn plan_stock_entries(
         &ple_metadata.multipliers,
         &ple_metadata.vocab_sizes,
         &ple_metadata.prefix_offsets,
+        &PleGeometry::flash_next(),
     )?;
 
     let ple_shards = ple_entries.len();
@@ -1127,7 +1146,7 @@ fn production_index(config: &Value) -> Result<ManifestIndex, Qwen4Error> {
     let manifest = Qwen4Manifest::build(&config).map_err(|error| {
         Qwen4Error::Invalid(format!("Qwen4 manifest could not be built: {error}"))
     })?;
-    ManifestIndex::build(&manifest)
+    ManifestIndex::build(&manifest, &PleGeometry::flash_next())
 }
 
 // --------------------------------------------------------------------- FP8 scan
@@ -1438,7 +1457,13 @@ fn validate_stock_entry_len(
     data_len: u64,
 ) -> Result<(), Qwen4Error> {
     match quant_type {
-        16 | QWEN4_I64_QUANT_TYPE => validate_output_entry_len(name, quant_type, shape, data_len),
+        16 | QWEN4_I64_QUANT_TYPE => validate_output_entry_len(
+            name,
+            quant_type,
+            shape,
+            data_len,
+            &PleGeometry::flash_next(),
+        ),
         FP8E4M3B128_QUANT_TYPE => {
             let [experts, rows, k] = shape else {
                 return invalid(format!("{name} qt=55 shape {shape:?} is not [E, R, K]"));
@@ -1517,7 +1542,7 @@ fn build_recipe(
         "version": 3,
         "id": STOCK_FP8_RECIPE_ID,
         "stacked_experts": true,
-        "routing": {"num_experts": geometry.experts, "top_k": ROUTER_TOP_K},
+        "routing": {"num_experts": geometry.experts, "top_k": FLASH_NEXT_PINS.router_top_k},
         "matrix": {"trunk": []},
         "gate_up": {
             "quant_type": FP8E4M3B128_QUANT_TYPE, "format": "FP8E4M3B128",
@@ -1656,6 +1681,7 @@ pub(crate) fn write_stock_fp8_artifact(
         recipe,
         streaming,
         &inventory.ple_metadata,
+        &PleGeometry::flash_next(),
         tokenizer.as_ref(),
     )?;
     let stream_entries: Vec<hipfire_runtime::hfq::HfqStreamEntry> = inventory

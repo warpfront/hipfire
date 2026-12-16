@@ -21,7 +21,7 @@
 //! prefill route, one row included (`program::seal_moe_for_layer`).
 
 use crate::bundle::Qwen4Bundle;
-use crate::config::{LayerType, Qwen4Config, Qwen4FfnConfig};
+use crate::config::{LayerType, Qwen4Config, Qwen4FfnConfig, Qwen4Profile};
 use crate::ep_seal::Qwen4EpRankSeal;
 use crate::expert_ep_units::{
     ep_unit_layer_balance, ep_unit_pin_plane, EpLayerState, EpUnitLayerBalance, EpUnitLayerMap,
@@ -44,17 +44,17 @@ use crate::weights::{
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::families::moe::{
-    MoeDtypes, MoeEpMode, MoeNormalization, MoeParams, MoeRecipe, MoeRouteCapability,
-    MoeRouteFormats, MoeRouteGeometry, MoeRoutePolicy, MoeRowGather, MoeSharedDecode,
-    MoeSharedDtypes, MoeSharedWeights, MoeStageTables, MoeTileExchange, MoeTileExchangeParams,
-    RoutedExpertWeights, MOE_GROUPED_BLOCK_M,
+    sealed_grouped_route_geometry, MoeDtypes, MoeEpMode, MoeNormalization, MoeParams, MoeRecipe,
+    MoeRouteCapability, MoeRouteFormats, MoeRouteGeometry, MoeRoutePolicy, MoeRowGather,
+    MoeSharedDecode, MoeSharedDtypes, MoeSharedWeights, MoeStageTables, MoeTileExchange,
+    MoeTileExchangeParams, RoutedExpertWeights, MOE_GROUPED_BLOCK_M,
 };
+use hipfire_dispatch::families::moe_expert_iu4::{ExpertIu4Spec, ExpertNumerics};
 use hipfire_dispatch::pipeline::gated_mlp::{
     Activation, GatedMlpOp, GatedMlpScratch, MlpLadder, MlpOutput, MlpStorage,
 };
 use hipfire_dispatch::pipeline::sealed_moe::{
-    retained_body_action, specialized_sealed_moe_retained_admission, RetainedBodyAction,
-    SealedMoeCall, SpecializedRouteAdmission,
+    specialized_sealed_moe_retained_admission, SealedMoeCall, SpecializedRouteAdmission,
 };
 use hipfire_dispatch::pipeline::{
     execute_embedding, execute_validated_steps, execute_validated_steps_with_moe_hooks,
@@ -63,13 +63,17 @@ use hipfire_dispatch::pipeline::{
     GroupedDepthwiseOp, HyperReadOp, HyperWriteOp, IndexedAttentionMode, IndexedAttentionOp,
     IndexedAttentionState, MixerPhase, MoeStepHooks, QsaSpSelect, RowGatherOp, Step,
 };
+use hipfire_dispatch::retained_bodies::{
+    qwen4_retained_admission, BodyKey, BodyReplay, RetainedBodies, QWEN4_GDN_SLOT_IDENTITY_KEY,
+};
 use hipfire_dispatch::types::dtype_rotation_plan;
 use hipfire_dispatch::types::DispatchError;
 use hipfire_runtime::external_rows::{RowFetch, RowTicket};
 use hipfire_runtime::multi_gpu::executor::MeshRoute;
 use hipfire_runtime::weight_manifest::ExpertSourceLayout;
 use rdna_compute::moe::{qwen4_ep_owner_pins_check, Qwen4EpOwnerTables};
-use rdna_compute::replay::{ReplayState, ShadowBodyRoute};
+use rdna_compute::replay::ReplayState;
+use rdna_compute::retained_keys::CaptureKind;
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{DType, Gpu, GpuTensor, TrunkFamily};
 use smallvec::SmallVec;
@@ -177,9 +181,12 @@ pub fn qwen4_prefill_chunk_requested(
     })
 }
 
-/// The prefill chunk the current expert-parallel load's auto-fit chose
-/// (`0` = none). One expert-parallel load decides it once, before any rank
-/// allocates ([`qwen4_set_ep_auto_prefill_chunk`]); every later reader of the
+/// The prefill chunk the current load's auto-fit chose (`0` = none). An
+/// expert-parallel load decides it once, before any rank allocates
+/// ([`qwen4_set_ep_auto_prefill_chunk`]); a single-device load whose
+/// residency-first placement
+/// ([`crate::expert_residency::residency_first_chunk`]) took a smaller rung
+/// than the request sets it the same way. Every later reader of the
 /// requested chunk (each rank's placement and forward, the lane staging, the
 /// loader's census) then sees the same value an explicit
 /// `HIPFIRE_PREFILL_CHUNK_ROWS` would give, without the operator pinning it.
@@ -187,7 +194,7 @@ pub fn qwen4_prefill_chunk_requested(
 static EP_AUTO_PREFILL_CHUNK_ROWS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Set (`Some(rows)`) or clear (`None`) the expert-parallel auto-fit chunk.
+/// Set (`Some(rows)`) or clear (`None`) the auto-fit chunk.
 /// Every Qwen4 load clears it before planning, so a chunk chosen for one
 /// model never leaks into the next load of the process.
 pub fn qwen4_set_ep_auto_prefill_chunk(rows: Option<usize>) {
@@ -327,10 +334,6 @@ pub(crate) fn qwen4_prefill_chunk_rungs(requested: usize) -> impl Iterator<Item 
 /// final row only. Actual admission also requires allocated forward scratch.
 pub(crate) const QWEN4_SPEC_VERIFY_ROWS: usize = hipfire_config::QWEN4_VERIFY_MAX_ROWS;
 
-/// Route-identity key under which a retained tape latches the GDN recurrent
-/// slot it was recorded at (an ASCII tag; MoE keys are table addresses).
-const QWEN4_GDN_SLOT_IDENTITY_KEY: u64 = u64::from_be_bytes(*b"qwen4gdn");
-
 /// Rows a verify forward on this GPU runs row-exact (each row bitwise the
 /// sequential single-row decode): the per-arch value of
 /// [`rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows`] (the
@@ -352,9 +355,8 @@ pub(crate) fn qwen4_row_exact_verify_rows(gpu: &Gpu) -> usize {
 /// is closed in it and in its replays. No Qwen4 production path opens a
 /// hipGraph capture (`graphs.capture_mode` is set only by oracle examples);
 /// it is folded into [`Self::Recorded`] because it closes the same routes.
-/// A verify forward (2+ rows) is never a retained candidate
-/// (`n == 1` in the `eligible` predicate of `forward_chunk_scoped`), so it
-/// always launches eager.
+/// Verify uses the same arithmetic reference as AR. It launches eagerly unless
+/// an admitted verify key records or replays its body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Qwen4ArLaunch {
     /// Eager HIP launches (retained backend off or poisoned, or the bundle is
@@ -368,8 +370,8 @@ pub(crate) enum Qwen4ArLaunch {
 ///
 /// `retained_candidate` is the bundle-level part of `forward_chunk_scoped`'s
 /// `eligible` predicate (no EP, Flash-Next profile, no lane scope, no QSA tap,
-/// no QSA projection hook); the per-call parts (`n == 1`, no wide-hidden
-/// capture, no invariant scope) are assumed to hold for the AR forward this
+/// no QSA projection hook); the per-call parts (`n == 1`, no
+/// invariant scope) are assumed to hold for the AR forward this
 /// verify is compared against. Only [`ReplayState::Hip`] /
 /// [`ReplayState::Fallback`] (the `hip_body` states) or `request == Hip` run AR
 /// eager; every other state (`Armed`: the next eligible forward records;
@@ -396,35 +398,6 @@ pub(crate) fn qwen4_ar_launch(
     Qwen4ArLaunch::Recorded
 }
 
-/// Admission of the Qwen4 retained body on this controller and arch: `admission`
-/// unless the transport is known not to prepare the tape, which refuses before
-/// anything records. The measurement-only diagnostic capture never prepares, so
-/// it is not refused. One answer for the boundary and `ar_launch_reference`.
-pub(crate) fn qwen4_retained_admission(
-    replay: &rdna_compute::replay::ReplayController,
-    arch: &str,
-    admission: SpecializedRouteAdmission,
-) -> SpecializedRouteAdmission {
-    // The GDN conv carries a position kernarg; the gfx1151 MQ6 LM-head GEMV
-    // (gemv_mq6g256v2_k2560_u2) uses scratch, and gfx11 PM4 decode parity is HIPF-254.
-    const NEEDS: rdna_compute::replay::RetainedTapeNeeds =
-        rdna_compute::replay::RetainedTapeNeeds {
-            position_kernargs: true,
-            gfx10_11_pm4_unvalidated: true,
-        };
-    match (admission, replay.transport_refusal(arch, NEEDS)) {
-        (SpecializedRouteAdmission::Admitted, Some(reason)) => {
-            SpecializedRouteAdmission::Refused { reason }
-        }
-        (admission, _) => admission,
-    }
-}
-
-/// Appended to every Qwen4 fallback after a recording forward.
-const RECORDED_FORWARD_NOTE: &str = "the forward that recorded the tape ran on the recorded \
-     route, so its output (and the state it wrote) may not be byte-identical to plain HIP; \
-     later forwards are plain HIP";
-
 /// The QSA arithmetic reference a non-prefill tile latches, at every row
 /// count: a multi-row verify launches eagerly but must reproduce the AR
 /// arithmetic, and a one-row forward that runs on HIP while the retained route
@@ -442,6 +415,55 @@ pub(crate) fn qwen4_tile_verify_reference(
 }
 pub(crate) fn qwen4_spec_logit_rows(max_chunk: usize) -> usize {
     QWEN4_SPEC_VERIFY_ROWS.min(max_chunk)
+}
+
+/// QSA host commits of one forward: `(ordinal, full_len, raw_len, pooled_len,
+/// selected_len, position)` per indexed-attention step.
+type QsaCommits = SmallVec<[(usize, usize, usize, usize, usize, usize); QWEN4_QSA_INLINE_CAPACITY]>;
+
+/// What a built step program leaves for the code after it (cut points, dump
+/// boundaries, capture steps); empty until the plan is built.
+#[derive(Default)]
+struct PlanAux {
+    capture_at: SmallVec<[(usize, usize); 8]>,
+    dump_ends: Vec<(usize, usize, bool)>,
+    hessian_layers: Vec<usize>,
+    hessian_truncated: bool,
+    cut_steps: [usize; MAX_CUT_LAYERS],
+    cut_count: usize,
+}
+
+/// The QSA commits a program's `IndexedAttention` steps declare, read off the
+/// built steps.
+fn qsa_commits_from_steps(steps: &[Step<'_>]) -> Result<QsaCommits, Qwen4GpuForwardError> {
+    let mut qsa_commits = QsaCommits::new();
+    for step in steps {
+        if let Step::IndexedAttention(op) = step {
+            if qsa_commits.len() >= QWEN4_QSA_INLINE_CAPACITY {
+                return Err(invalid("Qwen4 QSA commit inline capacity exhausted"));
+            }
+            let (full_len, raw_len, pooled_len, selected_len, position) =
+                op.next_lengths().map_err(|error| {
+                    Qwen4GpuForwardError::Dispatch(format!("derive Qwen4 QSA state: {error:?}"))
+                })?;
+            qsa_commits.push((
+                qsa_commits.len(),
+                full_len,
+                raw_len,
+                pooled_len,
+                selected_len,
+                position,
+            ));
+        }
+    }
+    Ok(qsa_commits)
+}
+
+// Below this point the QSA program omits the pool launch.
+fn retained_pool_ready(position: usize, rows: usize, compress: usize) -> bool {
+    position
+        .checked_add(rows)
+        .is_some_and(|end| end >= compress)
 }
 
 /// Qualified numeric verify width: the Single Flash-Next scope keeps `rows`;
@@ -1308,6 +1330,15 @@ pub(crate) fn dense_ref<'a>(
 /// requires), or the gfx942 qt=55 [`MoeRouteCapability::Fp8B128Grouped`]
 /// route, whose routed gate_up and down formats are both `FP8E4M3B128`.
 ///
+/// `None` is the declaration of a geometry the sealed fixed-shape grouped
+/// kernels were not built for ([`sealed_grouped_route_geometry`]: the
+/// Flash-Next 512-expert / top-10 / 2560 / 640 shape): a QT44/QT53 layer of any
+/// other expert geometry (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048,
+/// intermediate 512) declares no route policy, so dispatch lowers it through
+/// the generic k8 route and the QT44/QT53 routed-down fallback instead of
+/// refusing it.  The slab and stock-FP8 declarations keep their policy so the
+/// dispatch seal refuses a geometry they do not serve.
+///
 /// `slab_cold_codec` is a sealed expert-slab layer's cold codec id (W3 = 1,
 /// E8P = 3), read from the layer's load-time slab metadata
 /// ([`Qwen4MoeLayerRuntime::slab_cold_codec`], no table scan); `None` for an
@@ -1318,22 +1349,20 @@ fn qwen4_route_policy(
     capability: MoeRouteCapability,
     slab_cold_codec: Option<u8>,
     expert_keep_mask: usize,
-) -> MoeRoutePolicy {
+) -> Option<MoeRoutePolicy> {
     let (routed_gate_up, routed_down) = if capability.is_fp8_grouped() {
         (DType::FP8E4M3B128, DType::FP8E4M3B128)
     } else {
         (DType::MQ4G256V2, DType::MQ4G128V2)
     };
-    MoeRoutePolicy {
+    let geometry = qwen4_route_geometry(config);
+    if !qwen4_declares_route_policy(capability, geometry) {
+        return None;
+    }
+    Some(MoeRoutePolicy {
         expert_keep_mask,
         capability,
-        geometry: MoeRouteGeometry {
-            experts: config.num_experts,
-            top_k: config.num_experts_per_tok,
-            hidden: config.hidden_size,
-            routed_intermediate: config.moe_intermediate_size,
-            shared_intermediate: config.shared_expert_intermediate_size,
-        },
+        geometry,
         formats: MoeRouteFormats {
             router: DType::BF16,
             shared_selector: DType::BF16,
@@ -1344,8 +1373,131 @@ fn qwen4_route_policy(
             routed_down,
         },
         slab_cold_codec,
+    })
+}
+
+/// The routed-expert geometry of `config` as the sealed route policy states it.
+pub(crate) fn qwen4_route_geometry(config: &Qwen4Config) -> MoeRouteGeometry {
+    MoeRouteGeometry {
+        experts: config.num_experts,
+        top_k: config.num_experts_per_tok,
+        hidden: config.hidden_size,
+        routed_intermediate: config.moe_intermediate_size,
+        shared_intermediate: config.shared_expert_intermediate_size,
     }
 }
+
+/// Whether a layer of `capability` over `geometry` declares a [`MoeRoutePolicy`]
+/// ([`qwen4_route_policy`] is `Some`): always for the slab and stock-FP8
+/// declarations, and for a QT44/QT53 declaration exactly when the sealed grouped
+/// kernels serve the geometry ([`sealed_grouped_route_geometry`]).
+pub(crate) fn qwen4_declares_route_policy(
+    capability: MoeRouteCapability,
+    geometry: MoeRouteGeometry,
+) -> bool {
+    !capability.is_qt44_qt53_grouped()
+        || capability.is_slab()
+        || sealed_grouped_route_geometry(geometry)
+}
+
+/// The symmetric routed-expert capability of a QT44/QT53 layer that declares NO sealed route
+/// policy ([`qwen4_declares_route_policy`] false: a routed-expert geometry the Flash-Next
+/// fixed-shape kernels were not built for, e.g. Qwen4-35B-A3B's 256 experts / top-8 / hidden
+/// 2048 / intermediate 512). Such a layer lowers through the generic Path-2 prefill; the
+/// capability binds the shared expert route (`MoePrefillParams::expert_iu4`, the grouped
+/// prefill the Qwen3.5 MoE arch binds), which replaces exactly its routed gate/up,
+/// SwiGLU+rotation, down and combine stages and leaves the router and shared expert stages
+/// untouched. Without it the layer's QT44/QT53 routed experts run the F32 expert route.
+///
+/// Two numerics are available, both over the same symmetric grid and the same BF16 slot
+/// boundaries and ordered combine:
+///
+/// * A4 (int4 per-128 activations), on the explicit opt-in (`developer.moe_sym_iu4 = true`,
+///   [`rdna_compute::gemm::moe_sym_iu4_opted_in`]) for every layer, or, with that key unset,
+///   for the layers of the profile's A4 set ([`generic_layer_a4`]): its activations
+///   measurably cost quality, so the set is what the per-layer KLD sweep allows. `opted_in`
+///   is the layer's verdict.
+/// * A8 (int8 per-128 activations, the `qwen4_moe_ep_a8` chain kernels, shape-generic in
+///   K / M / top-k), when `a8` ([`Gpu::qwen4_generic_moe_a8_requested`] taken at load: exact
+///   gfx1201 and `kernel.qwen4_moe_ep_a8` not off) and the layer's int8 scratch was reserved
+///   for the chunk cap.
+///
+/// The A4 selection is an explicit request and wins over A8 when both are set.
+///
+/// `Some` only for a layer whose final expert headers were verified symmetric at load
+/// (`symmetric`, which is true only when the route was requested on a capable device and the
+/// scratch was reserved for the chunk cap), and never for a sealed-slab or stock-FP8 layer or a
+/// geometry the sealed route serves (Flash-Next keeps its route and numerics unchanged).
+/// Keyed on geometry and format, not on a profile or model name; the spec's own geometry
+/// requirements (`ExpertIu4Spec::validate`) refuse any extent the kernels cannot take.
+pub(crate) fn generic_route_expert_iu4(
+    slab: bool,
+    fp8: bool,
+    symmetric: bool,
+    opted_in: bool,
+    a8: bool,
+    geometry: MoeRouteGeometry,
+) -> Option<(ExpertIu4Spec, bool)> {
+    if slab
+        || fp8
+        || !symmetric
+        || !(opted_in || a8)
+        || qwen4_declares_route_policy(MoeRouteCapability::Qt44Qt53Grouped, geometry)
+    {
+        return None;
+    }
+    let spec = ExpertIu4Spec {
+        experts: u32::try_from(geometry.experts).ok()?,
+        top_k: u32::try_from(geometry.top_k).ok()?,
+        hidden: u32::try_from(geometry.hidden).ok()?,
+        intermediate: u32::try_from(geometry.routed_intermediate).ok()?,
+        gate_up_codec: DType::MQ4G256V2,
+        down_codec: DType::MQ4G128V2,
+        numerics: if opted_in {
+            ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine
+        } else {
+            ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine
+        },
+    };
+    spec.validate().ok()?;
+    Some((spec, true))
+}
+
+/// Whether a layer of the generic route takes the A4 numerics when the A4 selection is made
+/// per layer: an explicit `developer.moe_sym_iu4` (`global`) is the layer-wide verdict (`true`
+/// every layer A4, `false` none), and only when it is unset does `set` (the profile's layer
+/// set, or the lab override) choose, layer by layer. A layer outside the set runs A8.
+pub(crate) fn generic_layer_a4(
+    global: Option<bool>,
+    set: rdna_compute::LayerSet,
+    layer: usize,
+) -> bool {
+    global.unwrap_or_else(|| set.contains(layer))
+}
+
+/// Whether a layer's expert capability takes the A4 numerics in a call: an explicit layer-wide
+/// opt-in always; the per-layer A4 choice ([`generic_layer_a4`]) for a prompt prefill, but not
+/// for a verify / append window (`verify_window`) when the layer can run A8 (`a8`): that window
+/// stays on the A8 numerics, the A4 set being a prefill choice.
+pub(crate) fn generic_window_a4(
+    opted_in: bool,
+    layer_a4: bool,
+    a8: bool,
+    verify_window: bool,
+) -> bool {
+    opted_in || (layer_a4 && !(verify_window && a8))
+}
+
+/// Whether the Q8_0 trunk projections of a prefill wider than the few-row window take the F16
+/// WMMA GEMM ([`Gpu::qwen4_q8_prefill_wmma`]): a MoE profile whose routed-expert geometry the
+/// sealed Flash-Next kernels do not serve ([`sealed_grouped_route_geometry`]; Qwen4-35B-A3B).
+/// The Flash-Next geometry keeps the F32-exact scalar route (its Q8F16 trunk overlay is
+/// unchanged), as does every dense profile.
+pub(crate) fn q8_trunk_prefill_wmma_declared(config: &Qwen4Config) -> bool {
+    matches!(config.ffn, Qwen4FfnConfig::Moe { .. })
+        && !sealed_grouped_route_geometry(qwen4_route_geometry(config))
+}
+
 pub(crate) fn program_dims(config: &Qwen4Config) -> Qwen4ProgramDims {
     Qwen4ProgramDims {
         hidden: config.hidden_size,
@@ -1397,12 +1549,160 @@ pub(crate) fn router_columns(dims: Qwen4ProgramDims) -> usize {
     }
 }
 
-/// Q8_0 decode copies per layer (`Qwen4GpuForward::decode_q8`).
-pub(crate) const DECODE_Q8_PER_LAYER: usize = 7;
+/// Decode copies per layer (`Qwen4GpuForward::decode_q8`): [HC attn down, attn up, mlp down,
+/// mlp up, shared gate, up, down, router, shared-expert selector].
+pub(crate) const DECODE_Q8_PER_LAYER: usize = 9;
+
+/// The leading slots (HC mixers and shared expert) the `Q8_0` kind builds.
+pub(crate) const DECODE_Q8_BASE_SLOTS: usize = 7;
+
+/// Which decode copies a forward builds ([`qwen4_decode_q8_copies`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeCopyKind {
+    /// The first [`DECODE_Q8_BASE_SLOTS`] sources as `Q8_0` (Flash-Next on gfx1151).
+    Q8Full,
+    /// All [`DECODE_Q8_PER_LAYER`] sources as `Q8G256` ([`rdna_compute::gemv_q8g`]): the four HC
+    /// mixers, the shared expert's gate, up and down, the router and the shared-expert selector
+    /// (exact gfx1201 and gfx1151).
+    Q8g,
+}
+
+impl DecodeCopyKind {
+    /// The leading slots of each layer this kind fills.
+    pub(crate) const fn slots(self) -> usize {
+        match self {
+            DecodeCopyKind::Q8Full => DECODE_Q8_BASE_SLOTS,
+            DecodeCopyKind::Q8g => DECODE_Q8_PER_LAYER,
+        }
+    }
+}
+
+/// Which per-layer decode copies a forward of `profile` on `caps` builds
+/// ([`Qwen4GpuForward::decode_q8`], [`DECODE_Q8_PER_LAYER`] slots per trunk layer), `None` for
+/// none. The one rule both the forward's allocation and the reserve census
+/// ([`crate::expert_residency::decode_q8_charge_at`]) read, so they cannot disagree.
+///
+/// - Flash-Next: gfx1151 only, all seven as `Q8_0` (the packed non-stock recipe additionally
+///   gates the sources at the build site, and a band refuses the copies there).
+/// - Qwen4-35B-A3B on gfx1151 and gfx1201: the four HC mixers, the shared expert's gate, up and
+///   down, the router and the shared-expert selector as `Q8G256` (the Q8_0 kernels lose to the
+///   BF16 ones on gfx1201: one byte load per lane per block; on gfx1151 the Q8G256 copies replace
+///   the Q8_0 ones and add the router and selector), over a whole single-scope model and no
+///   expert-parallel load (the lane routes admit BF16 HC mixers and shared experts there).
+///
+/// Every other profile or architecture (gfx1100 included) builds none. The build site still
+/// requires every source to be BF16 with `k % 32 == 0` (`k % 256 == 0` for `Q8G256`).
+pub(crate) fn qwen4_decode_q8_copies(
+    profile: &Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    single_scope: bool,
+) -> Option<DecodeCopyKind> {
+    if caps.is_gfx1151() && profile.is_flash_next() {
+        Some(DecodeCopyKind::Q8Full)
+    } else if (caps.is_gfx1201() || caps.is_gfx1151())
+        && profile.is_moe_35b()
+        && single_scope
+        && !hipfire_config::topology::qwen4_ep().is_ok_and(|ep| ep >= 2)
+    {
+        Some(DecodeCopyKind::Q8g)
+    } else {
+        None
+    }
+}
+
+/// The BF16 sources of one MoE trunk layer's decode copies, in `decode_q8` slot order (attn HC
+/// down / up, mlp HC down / up, shared gate / up / down, router, selector); `None` for a layer
+/// without an MoE FFN.
+pub(crate) fn decode_q8_layer_sources(
+    layer: &Qwen4LayerWeights,
+) -> Option<[&TensorRef; DECODE_Q8_PER_LAYER]> {
+    let moe = layer.ffn.moe()?;
+    Some([
+        &layer.attn_hyper.input_mix_down,
+        &layer.attn_hyper.input_mix_up,
+        &layer.mlp_hyper.input_mix_down,
+        &layer.mlp_hyper.input_mix_up,
+        &moe.shared_gate,
+        &moe.shared_up,
+        &moe.shared_down,
+        &moe.gate,
+        &moe.shared_gate_scalar,
+    ])
+}
+
+/// Decode copies of the native MTP head (`Qwen4MtpGpu::decode_q8`), `Q8G256` like the trunk's:
+/// the first [`DECODE_Q8_PER_LAYER`] slots are the trunk layout (attn HC down / up, mlp HC down /
+/// up, shared gate / up / down, router, selector), then the final HC read's down / up and the two
+/// FC projections.
+pub(crate) const HEAD_DECODE_Q8_SLOTS: usize = DECODE_Q8_PER_LAYER + 4;
+
+/// Whether the native MTP head of `profile` on `caps` builds [`HEAD_DECODE_Q8_SLOTS`] `Q8G256`
+/// decode copies of its BF16 GEMV weights: the Qwen4-35B-A3B on exact gfx1201 only (the head step
+/// reads them once per draft; the verify and AR trunk never bind them). The load additionally
+/// refuses them for an expert-parallel head and a batched head round (`MtpRowsScratch`), whose row
+/// stages stay bitwise the one-row step by reading the BF16 sources.
+pub(crate) fn qwen4_head_decode_copies(
+    profile: &Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+) -> bool {
+    caps.is_gfx1201() && profile.is_moe_35b()
+}
+
+/// The BF16 sources of the head's decode copies in slot order ([`HEAD_DECODE_Q8_SLOTS`]); `None`
+/// for a head without an MoE FFN.
+pub(crate) fn head_decode_q8_sources(
+    mtp: &crate::weights::Qwen4MtpWeights,
+) -> Option<[&TensorRef; HEAD_DECODE_Q8_SLOTS]> {
+    let moe = mtp.ffn.moe()?;
+    Some([
+        &mtp.attn_hyper.input_mix_down,
+        &mtp.attn_hyper.input_mix_up,
+        &mtp.mlp_hyper.input_mix_down,
+        &mtp.mlp_hyper.input_mix_up,
+        &moe.shared_gate,
+        &moe.shared_up,
+        &moe.shared_down,
+        &moe.gate,
+        &moe.shared_gate_scalar,
+        &mtp.final_hyper.input_mix_down,
+        &mtp.final_hyper.input_mix_up,
+        &mtp.fc_embedding,
+        &mtp.fc_hidden,
+    ])
+}
+
+/// Whether the `Q8G256` kernels serve decode-copy `slot` (the layout of [`HEAD_DECODE_Q8_SLOTS`],
+/// whose first nine are the trunk's) of an `[m, k]` source: HC down `[256, 8192]` (slots 0, 2,
+/// 9), HC up `[8192, 256]` (1, 3, 10), shared down `[2048, 512]` (6), the FC projections
+/// (11, 12) the plain rows GEMV, the rest the four-part `K = 2048` launch.
+pub(crate) fn q8g_decode_slot_admits(slot: usize, m: usize, k: usize) -> bool {
+    match slot {
+        0 | 2 | 9 => Gpu::gemv_q8g_hc_down_admits(m, k, 1),
+        1 | 3 | 10 | 11 | 12 => Gpu::gemv_q8g_rows_admits(m, k, 1),
+        6 => Gpu::gemv_q8g_sadd_admits(m, k) && Gpu::gemv_q8g_rows_admits(m, k, 1),
+        _ => Gpu::gemv_q8g_multi_admits(m, k, 1),
+    }
+}
+
+/// The placeholder of a decode-copy slot the forward does not build: an empty, non-owning tensor
+/// that [`decode_copy`] never binds and the teardown never frees.
+pub(crate) fn absent_decode_copy() -> GpuTensor {
+    GpuTensor {
+        // SAFETY: owns no allocation, is never read or freed.
+        buf: unsafe { hip_bridge::DeviceBuffer::from_raw(std::ptr::null_mut(), 0) },
+        shape: vec![0],
+        dtype: DType::Raw,
+    }
+}
+
+/// Whether `copy` is a built decode copy (not an [`absent_decode_copy`]).
+pub(crate) fn decode_copy_is_built(copy: &GpuTensor) -> bool {
+    copy.buf.size() != 0
+}
 
 /// A decode-shaped forward's projection (one token, or the few rows of a
-/// speculative verify, which must match it bitwise): its Q8_0 decode copy
-/// (`Qwen4GpuForward::decode_q8`) when one exists. `rows` is the routing row
+/// speculative verify, which must match it bitwise): its decode copy
+/// (`Qwen4GpuForward::decode_q8`, `Q8_0` or `Q8G256`) when one exists. `rows` is the routing row
 /// count (`Gpu::route_rows`) and `few_row_limit` the architecture's admitted
 /// exact cap (`Gpu::few_row_limit`): the existing copy binds exactly while
 /// `rows <= few_row_limit`; nothing is allocated or requantized per call.
@@ -1414,10 +1714,10 @@ pub(crate) fn decode_copy<'a>(
     source: WeightRef<'a>,
 ) -> WeightRef<'a> {
     match copies.get(index) {
-        Some(buf) if rows <= few_row_limit => WeightRef {
+        Some(buf) if decode_copy_is_built(buf) && rows <= few_row_limit => WeightRef {
             buf,
-            dtype: DType::Q8_0,
-            row_stride: row_stride(DType::Q8_0, source.k),
+            dtype: buf.dtype,
+            row_stride: row_stride(buf.dtype, source.k),
             ..source
         },
         _ => source,
@@ -1531,7 +1831,8 @@ pub(crate) fn qwen4_ple_rows_f16(
 /// `decode_q8` / `rows`: the forward's Q8_0 decode copies and row count; a
 /// forward of at most `few_row_limit` rows (`Gpu::few_row_limit`) binds this
 /// layer's shared-expert copies.  `moe` is the
-/// layer's MoE runtime and is `Some` exactly for a MoE FFN.
+/// layer's MoE runtime and is `Some` exactly for a MoE FFN. `verify_window`: the forward is a
+/// few-row verify / append window, not a prompt prefill chunk ([`Qwen4MoeLayerRuntime::expert_iu4`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layer_desc<'a>(
     weights: &'a Qwen4Weights,
@@ -1543,6 +1844,7 @@ pub(crate) fn layer_desc<'a>(
     few_row_limit: usize,
     sym_floor: usize,
     stage: Option<&'a Qwen4ExpertStage>,
+    verify_window: bool,
 ) -> Result<Qwen4LayerDescription<'a>, Qwen4GpuForwardError> {
     let attention = match layer.kind {
         LayerType::LinearAttention => Qwen4AttentionWeights::Linear(gdn_desc(
@@ -1581,7 +1883,7 @@ pub(crate) fn layer_desc<'a>(
                 )
             };
             let shared = MoeSharedWeights {
-                selector: moe.shared_scalar.dispatch_ref(),
+                selector: copy(8, &moe.shared_scalar),
                 gate: copy(4, &moe.shared_gate),
                 up: copy(5, &moe.shared_up),
                 down: copy(6, &moe.shared_down),
@@ -1600,7 +1902,7 @@ pub(crate) fn layer_desc<'a>(
                 table: &moe.table,
                 cache: &moe.cache,
                 routed_experts: moe,
-                router: moe.router.dispatch_ref(),
+                router: copy(7, &moe.router),
                 shared,
                 experts_all_gate_up_mq4: moe.experts_all_gate_up_mq4,
                 expert_gate_up_dtypes: moe
@@ -1626,6 +1928,7 @@ pub(crate) fn layer_desc<'a>(
                 row_gather: None,
                 shared_down_out: None,
                 tile_exchange: None,
+                expert_iu4: moe.expert_iu4(config, verify_window),
             })
         }
         _ => {
@@ -1718,6 +2021,17 @@ pub(crate) struct Qwen4MoeLayerRuntime {
     /// [`MoeRouteCapability::Qt44Qt53GroupedSymmetric`]. False unless the
     /// opt-in route was requested.
     symmetric: bool,
+    /// The generic-route A8 expert prefill ([`generic_route_expert_iu4`]) is wanted for this layer:
+    /// `Gpu::qwen4_generic_moe_a8_requested` at load AND the layer verified symmetric. Set once by
+    /// the single-card load after [`Self::verify_symmetric`], which also reserves the int8 sidecar;
+    /// false for every layer that load never reached (EP ranks, borrowed tiers).
+    generic_a8: bool,
+    /// The layer takes the A4 (int4-activation) numerics of the generic route: the per-layer
+    /// selection of [`generic_layer_a4`] (the profile's layer set or the lab override, never
+    /// against an explicit `developer.moe_sym_iu4`) AND the layer verified symmetric. Set once
+    /// by the single-card load beside [`Self::generic_a8`]; an explicit `developer.moe_sym_iu4 =
+    /// true` binds A4 on every layer regardless (read live in [`Self::expert_iu4`]).
+    generic_a4: bool,
     /// The layer's routed experts are the stock-FP8 recipe's qt=55
     /// `FP8E4M3B128` blocks (set by `build` from the immutable accessor
     /// tables). Such a layer always declares
@@ -1851,25 +2165,42 @@ impl Qwen4MoeLayerRuntime {
             .map_err(invalid)
     }
 
-    fn validate_cache_replay_binding(&self) -> Result<(), Qwen4GpuForwardError> {
-        if self.mutable_residency.is_none() {
+    fn validate_retained_binding(&self, verify: bool) -> Result<(), Qwen4GpuForwardError> {
+        if !verify && self.mutable_residency.is_none() {
             return Ok(());
         }
         let bound = BoundMoeExperts::from_cache(&self.table, &self.cache)
-            .map_err(|error| invalid(format!("exact-cache retained binding: {error:?}")))?;
-        hipfire_dispatch::pipeline::sealed_moe::validate_retained_moe_binding(
-            &bound,
-            self,
-            &self.expert_gate_up_ptrs,
-            &self.expert_down_ptrs,
-            None,
-            None,
-            Some(hipfire_dispatch::families::moe::MoePointerEntries {
-                gate_up: &self.expert_gate_up_entries,
-                down: &self.expert_down_entries,
-            }),
-        )
-        .map_err(|error| invalid(format!("exact-cache retained binding: {error:?}")))
+            .map_err(|error| invalid(format!("retained expert binding: {error:?}")))?;
+        use hipfire_dispatch::pipeline::sealed_moe::{
+            validate_retained_frozen_moe_binding, validate_retained_moe_binding,
+        };
+        let entries = hipfire_dispatch::families::moe::MoePointerEntries {
+            gate_up: &self.expert_gate_up_entries,
+            down: &self.expert_down_entries,
+        };
+        let result = if verify {
+            // Frozen pointer tables are uploaded from these mirrors and have no writers.
+            validate_retained_frozen_moe_binding(
+                &bound,
+                self,
+                &self.expert_gate_up_ptrs,
+                &self.expert_down_ptrs,
+                None,
+                self.slab.as_ref().and_then(|slab| slab.codec_tags.as_ref()),
+                entries,
+            )
+        } else {
+            validate_retained_moe_binding(
+                &bound,
+                self,
+                &self.expert_gate_up_ptrs,
+                &self.expert_down_ptrs,
+                None,
+                None,
+                Some(entries),
+            )
+        };
+        result.map_err(|error| invalid(format!("retained expert binding: {error:?}")))
     }
 
     /// The layer's routed experts live in pinned host memory (every expert of
@@ -2193,6 +2524,8 @@ pub(crate) mod ep_reserve_scratch;
 pub(crate) mod ep_tail_borrow;
 pub(crate) mod ep_wave;
 pub mod g942_lanes;
+#[cfg(test)]
+mod t0_oracle;
 pub use ep_tail_borrow::{
     parse_ep_tail_borrow_knob, qwen4_ep_tail_borrow_forward_bytes, qwen4_ep_tail_borrow_plan,
     qwen4_set_ep_tail_borrow_plan, resolve_ep_tail_borrow, EpTailBorrowFacts, EpTailBorrowKnob,
@@ -4869,10 +5202,55 @@ impl Qwen4MoeLayerRuntime {
         )
     }
 
+    /// The generic-route symmetric expert capability this layer binds into its prefill MoE
+    /// ([`generic_route_expert_iu4`]): `None` for every layer that declares a sealed route
+    /// policy (Flash-Next geometry, slab, stock FP8) and for any layer not verified symmetric.
+    ///
+    /// `verify_window` is a few-row window: 2..=`Gpu::few_row_limit` physical rows, the bound of
+    /// the decode-exact few-row routes (8, or the eager verify scope's wider rows). That is the
+    /// native-MTP verify window and the agent-turn append (both reach this route through
+    /// forwards of at most that many rows); a prompt prefill chunk is far wider, and only its
+    /// final ragged tail can fall inside. The profile's per-layer A4 set is a prompt-prefill
+    /// choice: its added verify KLD is over the verify budget, so such a window keeps the A8
+    /// numerics on every layer that can run them. An explicit `developer.moe_sym_iu4` opt-in is
+    /// the developer's layer-wide verdict and still holds.
+    pub(crate) fn expert_iu4(
+        &self,
+        config: &Qwen4Config,
+        verify_window: bool,
+    ) -> Option<(ExpertIu4Spec, bool)> {
+        let a4 = generic_window_a4(
+            rdna_compute::gemm::moe_sym_iu4_opted_in(),
+            self.generic_a4,
+            self.generic_a8,
+            verify_window,
+        );
+        generic_route_expert_iu4(
+            self.slab.is_some(),
+            self.fp8,
+            self.symmetric,
+            a4,
+            self.generic_a8,
+            qwen4_route_geometry(config),
+        )
+    }
+
     /// Whether the layer's routed experts are qt=55 stock-FP8 tables (the
     /// gfx942 [`MoeRouteCapability::Fp8B128Grouped`] route).
     pub(crate) fn is_fp8(&self) -> bool {
         self.fp8
+    }
+
+    /// The layer's own router and shared-expert projections, as a decode MoE call binds them
+    /// without copies ([`MoeDecodeCopies`]).
+    pub(crate) fn own_decode_weights(&self) -> MoeDecodeCopies<'_> {
+        MoeDecodeCopies {
+            router: self.router.dispatch_ref(),
+            selector: self.shared_scalar.dispatch_ref(),
+            gate: self.shared_gate.dispatch_ref(),
+            up: self.shared_up.dispatch_ref(),
+            down: self.shared_down.dispatch_ref(),
+        }
     }
 
     /// The sealed expert-slab layer's cold codec for its route policy
@@ -6117,6 +6495,8 @@ impl Qwen4MoeLayerRuntime {
             expert_gate_up_entries: gate_entries,
             expert_down_entries: down_entries,
             symmetric: false,
+            generic_a8: false,
+            generic_a4: false,
             fp8: fp8_tables.is_some(),
             host_mapped: local_host_mapped,
             static_owners,
@@ -6568,6 +6948,8 @@ impl Qwen4MoeLayerRuntime {
             expert_gate_up_entries: gate_entries,
             expert_down_entries: down_entries,
             symmetric: false,
+            generic_a8: false,
+            generic_a4: false,
             fp8: false,
             host_mapped,
             static_owners: false,
@@ -7855,11 +8237,24 @@ pub(crate) struct Qwen4MoeScratch<'a> {
     pub(crate) down_expanded: &'a GpuTensor,
 }
 
+/// The router, shared-expert selector and shared gate / up / down a decode MoE call reads in
+/// place of the runtime's own projections: the MTP head's `Q8G256` decode copies.
+#[derive(Clone, Copy)]
+pub(crate) struct MoeDecodeCopies<'a> {
+    pub(crate) router: WeightRef<'a>,
+    pub(crate) selector: WeightRef<'a>,
+    pub(crate) gate: WeightRef<'a>,
+    pub(crate) up: WeightRef<'a>,
+    pub(crate) down: WeightRef<'a>,
+}
+
 /// Seal the one-row decode MoE of a QT44/QT53 `runtime` for a caller's step
 /// list (the MTP head); the caller clears `output` with a preceding
 /// `Step::Clear`. A stock-FP8 runtime has no indexed decode route (its decode
 /// is the grouped prefill route, sealed by `program::seal_moe_for_layer`) and
 /// is refused here: the MTP head seals it through [`seal_moe_rows`] at one row.
+/// `copies` replaces the runtime's router and shared-expert projections.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_moe_decode<'a>(
     ctx: &'a DispatchCtx,
     config: &Qwen4Config,
@@ -7868,8 +8263,16 @@ pub(crate) fn seal_moe_decode<'a>(
     input: &'a GpuTensor,
     output: &'a GpuTensor,
     scratch: Qwen4MoeScratch<'a>,
+    copies: Option<MoeDecodeCopies<'a>>,
     row_gather: Option<&'a dyn MoeRowGather>,
 ) -> Result<SealedMoeCall<'a>, Qwen4GpuForwardError> {
+    let router_ref = copies.map_or_else(|| runtime.router.dispatch_ref(), |c| c.router);
+    let shared = MoeSharedWeights {
+        selector: copies.map_or_else(|| runtime.shared_scalar.dispatch_ref(), |c| c.selector),
+        gate: copies.map_or_else(|| runtime.shared_gate.dispatch_ref(), |c| c.gate),
+        up: copies.map_or_else(|| runtime.shared_up.dispatch_ref(), |c| c.up),
+        down: copies.map_or_else(|| runtime.shared_down.dispatch_ref(), |c| c.down),
+    };
     if runtime.fp8 {
         return Err(invalid(
             "qt=55 FP8 experts have no indexed decode route; seal them through \
@@ -7877,12 +8280,12 @@ pub(crate) fn seal_moe_decode<'a>(
         ));
     }
     let dtypes = MoeDtypes {
-        router: runtime.router.dtype,
+        router: router_ref.dtype,
         shared: Some(MoeSharedDtypes {
-            selector: runtime.shared_scalar.dtype,
-            gate: runtime.shared_gate.dtype,
-            up: runtime.shared_up.dtype,
-            down: runtime.shared_down.dtype,
+            selector: shared.selector.dtype,
+            gate: shared.gate.dtype,
+            up: shared.up.dtype,
+            down: shared.down.dtype,
         }),
         experts_all_gate_up_mq4: runtime
             .experts
@@ -7902,12 +8305,6 @@ pub(crate) fn seal_moe_decode<'a>(
         per_expert_gate_up: None,
         per_expert_down: None,
     };
-    let shared = MoeSharedWeights {
-        selector: runtime.shared_scalar.dispatch_ref(),
-        gate: runtime.shared_gate.dispatch_ref(),
-        up: runtime.shared_up.dispatch_ref(),
-        down: runtime.shared_down.dispatch_ref(),
-    };
     let params = MoeParams {
         dtypes,
         mq2_lloyd: None,
@@ -7916,7 +8313,7 @@ pub(crate) fn seal_moe_decode<'a>(
             shared_after_combine: true,
         },
         // Single-token decode/MTP binding: never the symmetric IU4 prefill arm.
-        route_policy: Some(qwen4_route_policy(
+        route_policy: qwen4_route_policy(
             config,
             &shared,
             MoeRouteCapability::Qt44Qt53Grouped,
@@ -7925,7 +8322,7 @@ pub(crate) fn seal_moe_decode<'a>(
                 .expert_keep_mask
                 .as_ref()
                 .map_or(0, |mask| mask.buf.as_ptr() as usize),
-        )),
+        ),
         normalization: MoeNormalization::Provided,
         batch_size: 1,
         hidden: config.hidden_size,
@@ -7943,7 +8340,7 @@ pub(crate) fn seal_moe_decode<'a>(
         x_residual: output,
         routed_out: None,
         skip_shared: false,
-        router: runtime.router.dispatch_ref(),
+        router: router_ref,
         shared: Some(MoeSharedDecode {
             weights: shared,
             intermediate: config.shared_expert_intermediate_size,
@@ -8064,6 +8461,7 @@ pub(crate) fn seal_moe_rows<'a>(
             .filter(|_| ep_lane_shared_down(rows))
             .map(|(_, shared_down)| shared_down),
         tile_exchange: None,
+        expert_iu4: runtime.expert_iu4(config, false),
     };
     let seal_started = qwen4_profile_start();
     let sealed =
@@ -10256,6 +10654,24 @@ impl<'a> LayerPhaseEnv<'a> {
         Ok((step, rows_f16))
     }
 
+    /// The PLE row precision [`Self::ple_step`] lowers, without building the step.
+    pub(crate) fn ple_rows_f16(
+        &self,
+        gpu: &Gpu,
+        ple_weights: &crate::weights::PleWeights,
+    ) -> Result<bool, Qwen4GpuForwardError> {
+        let bundle = self.bundle;
+        let ple = ple_desc(&bundle.weights, ple_weights)?;
+        Ok(qwen4_ple_rows_f16(
+            gpu,
+            self.bf16_state,
+            self.dims.hc_count,
+            bundle.config.hidden_size,
+            &ple,
+            self.rows,
+        ))
+    }
+
     /// The layer's prefix: attention HC read, the mixer (GDN or QSA), the
     /// attention HC write and the MLP HC read. After it the prepared MLP input
     /// is in `scratch.hc_mixed`.
@@ -10638,9 +11054,10 @@ pub type Qwen4QsaTap =
 /// DFlash2 target features of the forwards that run while it is set
 /// ([`Qwen4Bundle`]'s capturing spec entries arm and clear it): the completed
 /// output of each listed trunk layer, averaged over its hyper-connection
-/// streams, into that layer's slot of `rows[row..]` (F32, `layers.len() *
-/// hidden` per row). Captured eagerly between the interpreter's steps, so the
-/// step program and its fusions are the ones the forward runs without it.
+/// streams (or, with `mixed_read`, the next layer's HC mixed read), into that
+/// layer's slot of `rows[row..]` (F32, `layers.len() * hidden` per row).
+/// Captured eagerly between the interpreter's steps, so the step program and
+/// its fusions are the ones the forward runs without it.
 pub(crate) struct Qwen4LayerCapture {
     /// Zero-based trunk layers, ascending; `layer + 1` is never the PLE layer.
     pub(crate) layers: SmallVec<[usize; 8]>,
@@ -10648,6 +11065,47 @@ pub(crate) struct Qwen4LayerCapture {
     pub(crate) rows: GpuTensor,
     /// Request row the running tile starts at (the tile loops set it).
     pub(crate) row: usize,
+    /// Capture `hc_mixed` (the read of layer `layer + 1`, written by the HC
+    /// read step right before the capture point) instead of the stream mean
+    /// ([`crate::config::Qwen4Profile::dflash2_mixed_read`]).
+    pub(crate) mixed_read: bool,
+}
+
+/// The capture a verify forward carries, as its retained key sees it: the MTP
+/// wide hidden or the DFlash2 layer capture (mixed read, layers, capture buffer
+/// address). `None` when the forward captures nothing, captures both, or a
+/// layer-capture tile starts past row 0 (a verify window never does; the tape
+/// would bake a shifted address): such a forward is not admitted.
+pub(crate) fn verify_capture_kind(
+    wide_hidden: bool,
+    layer_capture: Option<&Qwen4LayerCapture>,
+) -> Option<CaptureKind> {
+    verify_capture_kind_of(
+        wide_hidden,
+        layer_capture.map(|capture| {
+            (
+                capture.mixed_read,
+                capture.layers.as_slice(),
+                capture.rows.buf.as_ptr() as usize,
+                capture.row,
+            )
+        }),
+    )
+}
+
+fn verify_capture_kind_of(
+    wide_hidden: bool,
+    layers: Option<(bool, &[usize], usize, usize)>,
+) -> Option<CaptureKind> {
+    match (wide_hidden, layers) {
+        (true, None) => Some(CaptureKind::WideHidden),
+        (false, Some((mixed_read, layers, base, 0))) => Some(CaptureKind::Layers {
+            mixed_read,
+            layers: layers.to_vec(),
+            base,
+        }),
+        _ => None,
+    }
 }
 
 /// The interpreter hook of a [`Qwen4LayerCapture`] forward: right before
@@ -11314,6 +11772,109 @@ impl DonorLoan {
     }
 }
 
+/// Verify-body keys from `HIPFIRE_QWEN4_VERIFY_TAPE_ROWS=<rows>|<lo>-<hi>|<a>,<b>`
+/// (HIPF-297): one retained PM4 tape per (verify rows, GDN capture-ring half),
+/// owned by [`rdna_compute::retained_keys::RetainedKeys`].
+/// `HIPFIRE_QWEN4_VERIFY_TAPE_ROUTES=0` keeps the eager-only verify routes
+/// (lane-rows PM, router `_fast`, MoE down r4) out of the tapes;
+/// `HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP` sets the positions between a key's two
+/// calibration recordings (default 1).
+/// With the knob unset, exact gfx1201 and exact gfx1151 arm rows 2..=8: measured
+/// against the knob off, R9700 MTP mean5 169 to 197 tok/s (x1.16) and DFlash x1.06,
+/// Halo MTP +8.9%. Greedy text is not byte-identical to the knob off on every route:
+/// gfx1151 Flash-Next DFlash2 changes ids (HIPF-1062). Every other arch keeps the
+/// keys off. An explicit value wins; `off`, `0` or an empty value disarms the keys,
+/// and each tile then latches the AR launch reference (today's pre-default behavior).
+/// Any other parsed value, even one that can never admit a key (`ROWS=9`, `ROWS=1`,
+/// or a GPU that is not exact gfx1151 or gfx1201), latches the recorded QSA
+/// reference for every decode tile: that is the keys-armed eager reference the
+/// evidence compares against.
+fn qwen4_verify_tape_rows(spec: Option<&str>, arch: &str) -> Option<Vec<usize>> {
+    let spec = match spec {
+        Some(spec) => spec,
+        None if matches!(arch, "gfx1201" | "gfx1151") => "2-8",
+        None => return None,
+    };
+    let spec = spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("off") || spec == "0" {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for part in spec.split(',') {
+        let (lo, hi) = part.split_once('-').unwrap_or((part, part));
+        let (lo, hi) = (
+            lo.trim().parse::<usize>().ok()?,
+            hi.trim().parse::<usize>().ok()?,
+        );
+        for r in lo.max(2)..=hi {
+            if !rows.contains(&r) {
+                rows.push(r);
+            }
+        }
+    }
+    Some(rows)
+}
+
+fn qwen4_verify_tapes_from_env(arch: &str) -> Option<rdna_compute::retained_keys::RetainedKeys> {
+    let spec = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROWS").ok();
+    let rows = qwen4_verify_tape_rows(spec.as_deref(), arch)?;
+    let routes = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROUTES")
+        .map_or(true, |value| value != "0");
+    let cal_gap = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP")
+        .ok()
+        .and_then(|gap| gap.parse().ok())
+        .unwrap_or(1);
+    eprintln!("[qwen4-verify-tape] armed rows={rows:?} routes={routes} cal_gap={cal_gap}");
+    Some(rdna_compute::retained_keys::RetainedKeys::new(
+        rows, routes, cal_gap,
+    ))
+}
+
+/// Test-only planted fault: bind the ring-half tape of the first half to every
+/// half (no tape selection, no identity gate). Only the T0 oracle sets it.
+#[cfg(test)]
+pub(crate) static PLANT_WRONG_HALF_TAPE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn plant_wrong_half_tape() -> bool {
+    #[cfg(test)]
+    if PLANT_WRONG_HALF_TAPE.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
+    // Lab builds: the verify-key oracle example plants the same fault from its environment
+    // (`rdna_compute::retained_keys` then serves each half from the other half's key).
+    #[cfg(feature = "lab")]
+    if hipfire_config::developer_bool("HIPFIRE_LAB_PLANT_WRONG_HALF_TAPE", false) {
+        return true;
+    }
+    false
+}
+
+/// The ring only grows, so its row count identifies its allocation within a state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ArTapeCapture {
+    state_id: u64,
+    ring_rows: usize,
+    slot: usize,
+    scratch_epoch: u64,
+}
+
+impl ArTapeCapture {
+    fn obsolete(self, current: Self) -> bool {
+        self.scratch_epoch != current.scratch_epoch
+            || (self.state_id == current.state_id && self.ring_rows != current.ring_rows)
+            || (self.state_id != current.state_id && self.slot == current.slot)
+    }
+}
+
+struct ParkedTape(rdna_compute::replay::ReplayController);
+
+// SAFETY: a parked tape is only driven from the thread that owns the load's
+// `Gpu` (every entry point takes `&mut Gpu`); it crosses threads only together
+// with the forward that holds it and is never aliased. Teardown proves it idle
+// before release (`Qwen4GpuForward::free_gpu`).
+unsafe impl Send for ParkedTape {}
+
 /// Reusable production forward owner.  Construct it once per assembled bundle
 /// and use `forward_token`/`forward_chunk` repeatedly; both methods share the
 /// exact same chunk implementation.
@@ -11357,6 +11918,11 @@ pub struct Qwen4GpuForward {
     /// route-free token, with no route collection.
     cache_prompt_active: bool,
     cache_replay_quiescent: Cell<bool>,
+    /// Metadata for the AR tape on `Gpu::replay`.
+    active_retained_tape: Option<ArTapeCapture>,
+    /// Retained tapes parked while another tape owns `Gpu::replay`, keyed by
+    /// state, capture-ring generation, and live GDN slot.
+    retained_tapes: Vec<(ArTapeCapture, ParkedTape)>,
     cpu_deferred_experts: bool,
     /// Trunk layers armed for the D2 tier split (a distinct numerical mode:
     /// never counted in `cpu_deferred_experts`).
@@ -11375,11 +11941,13 @@ pub struct Qwen4GpuForward {
     /// `moe` holds the per-layer decode tables, there is no G2 expert stage,
     /// and no forward records or replays a retained body.
     pub(crate) ep: Option<Qwen4ForwardEp>,
-    /// `DECODE_Q8_PER_LAYER` per layer [HC attn down, attn up, mlp down, mlp
-    /// up, shared gate, up, down]: BF16 matrices requantized to Q8_0 for
-    /// single-token forwards (gfx1151). Batch-1 decode streams every weight
-    /// once per token, and these are ~1.7 GB of it; Q8_0 halves that at a
-    /// decode KLD inside the noise band (HC 0.0743 -> 0.0754, shared +0.0007
+    /// `DECODE_Q8_PER_LAYER` slots per layer [HC attn down, attn up, mlp down, mlp
+    /// up, shared gate, up, down, router, selector]: BF16 matrices requantized for single-token forwards and the
+    /// few-row verify ([`qwen4_decode_q8_copies`]: all seven as Q8_0 for Flash-Next on gfx1151;
+    /// all nine as Q8G256 for the Qwen4-35B-A3B on gfx1201 and gfx1151). Batch-1
+    /// decode streams every weight
+    /// once per token, and these are ~1.7 GB of it on Flash-Next; Q8_0 halves that at a
+    /// decode KLD inside the noise band (Flash-Next: HC 0.0743 -> 0.0754, shared +0.0007
     /// over 32 chunks). Prefill keeps the BF16 source for its WMMA routes and
     /// the exact multi-row arms short prompts take.
     pub(crate) decode_q8: Vec<GpuTensor>,
@@ -11390,6 +11958,9 @@ pub struct Qwen4GpuForward {
     /// DFlash2 target-feature capture of the forwards that run while it is
     /// set; `None` everywhere else (see [`Qwen4LayerCapture`]).
     pub(crate) layer_capture: Option<Qwen4LayerCapture>,
+    /// Routed-expert Hessian capture of the forwards that run while it is set
+    /// ([`crate::hessian_capture`]); `None` everywhere else.
+    pub(crate) hessian: Option<crate::hessian_capture::HessianCapture>,
     /// `HIPFIRE_QWEN4_CUT_LAYERS`, read once at construction: when set, the
     /// program runs as separate interpreter runs split at these layers (eager
     /// only; no retained replay).
@@ -11406,6 +11977,10 @@ pub struct Qwen4GpuForward {
     /// then never a retained-body candidate, so it neither records nor
     /// replays the singleton's tape (whose pointers name the resident state).
     pub(crate) lane_scope: bool,
+    /// Set only while a joint lane prompt runs ([`crate::lane_exec::prefill_joint`]): its lane
+    /// prefill takes the ordinary-prefill intent whatever `serve.batch_exact` says, so every
+    /// lane's rows are the singleton chunk program's.
+    pub(crate) lane_exact: bool,
     /// The route the most recent EP lane prefill tile took (`lane_scope` forwards under EP
     /// only): diagnostic for the `HIPFIRE_CB_PHASES` per-tile line, never read by a decision.
     pub(crate) lane_tile_note: Option<ep_reserve_forward::LaneTileNote>,
@@ -11465,6 +12040,12 @@ pub struct Qwen4GpuForward {
     /// the duration of one prompt tile: [`Self::tile_moe`] then reads
     /// `moe_borrow[borrow_view]`.
     pub(crate) borrow_runtimes_active: bool,
+    retained: RetainedBodies,
+    /// Lab oracle seam: the keys stay armed (every tile still latches the
+    /// recorded QSA reference) but admit nothing, so a window runs the
+    /// keys-armed eager route from the same prestate.
+    #[cfg(feature = "lab")]
+    pub(crate) lab_verify_tape_paused: bool,
     /// The class view of the running prompt tile.
     pub(crate) borrow_view: usize,
     /// `Some` on an `HIPFIRE_EP_RESERVE_DECOUPLE=1` load: the 4096-row prompt plan,
@@ -13512,13 +14093,39 @@ impl Qwen4GpuForward {
                 && gpu.qwen4_moe_sym_iu4_requested()
             {
                 let mut verified = 0usize;
+                let a8_wanted = gpu.qwen4_generic_moe_a8_requested();
+                let a4_set = gpu
+                    .flags
+                    .qwen4_moe_iu4_layers
+                    .unwrap_or_else(|| bundle.config.profile.moe_iu4_layers(&gpu.arch_caps));
+                let a4_global = rdna_compute::gemm::moe_sym_iu4_global();
+                let mut a8_layers = 0usize;
+                let mut a4_layers = 0usize;
                 for layer in moe.iter_mut().flatten() {
                     verified += usize::from(layer.verify_symmetric(gpu, &bundle.config)?);
+                    layer.generic_a8 = a8_wanted && layer.symmetric;
+                    layer.generic_a4 =
+                        layer.symmetric && generic_layer_a4(a4_global, a4_set, layer.label);
+                    // Both numerics' int8/int4 scratch is reserved below for whichever layers
+                    // bind it: the A4 sidecars always, the int8 sidecar when any layer is A8.
+                    if let Some((spec, _)) = layer.expert_iu4(&bundle.config, false) {
+                        match spec.numerics {
+                            ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine => a8_layers += 1,
+                            ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine => a4_layers += 1,
+                        }
+                    }
                 }
                 eprintln!(
                     "  qwen4 symmetric IU4 MoE: {verified}/{} layers verified symmetric",
                     moe_count
                 );
+                if a4_layers + a8_layers > 0 {
+                    eprintln!(
+                        "  qwen4 generic MoE expert prefill numerics: A4 {a4_layers}/{moe_count} \
+                         layers, A8 {a8_layers}/{moe_count} layers (A4 layer set {a4_set}, \
+                         developer.moe_sym_iu4 {a4_global:?})"
+                    );
+                }
                 // The compact scratch has no buffer for the F32 route of a
                 // layer that is not symmetric: never run it silently.  An
                 // all-slab load is not on the symmetric route (its K2 GEMMs
@@ -13546,6 +14153,22 @@ impl Qwen4GpuForward {
                         bundle.config.hidden_size,
                         bundle.config.moe_intermediate_size,
                     )?;
+                    // The int8 sidecar also serves the verify / append windows of every layer
+                    // that can run A8, the profile's A4-set layers included.
+                    if a8_layers > 0 || a8_wanted {
+                        // The generic-route A8 expert prefill's int8 sidecar, load-bound like the
+                        // A4 one (no lazy growth inside a forward).
+                        gpu.reserve_qwen4_moe_ep_a8(
+                            max_chunk,
+                            bundle.config.num_experts_per_tok,
+                            bundle.config.hidden_size,
+                            bundle.config.moe_intermediate_size,
+                        )?;
+                        eprintln!(
+                            "  qwen4 generic MoE A8 expert prefill (kernel.qwen4_moe_ep_a8): \
+                             {a8_layers}/{moe_count} layers bound"
+                        );
+                    }
                 }
             }
             // Symmetric-MQ6 x int8-activation trunk route (`HIPFIRE_QWEN4_TRUNK_A8`, gfx1201):
@@ -13619,6 +14242,7 @@ impl Qwen4GpuForward {
                     }
                 }
             }
+            gpu.qwen4_q8_prefill_wmma = q8_trunk_prefill_wmma_declared(&bundle.config);
             if flash_next {
                 (trunk_zba, trunk_a4) = prepare_trunk_iu4(gpu, bundle)?;
                 if ep.is_none()
@@ -13705,41 +14329,81 @@ impl Qwen4GpuForward {
                 )?;
             }
             // Stock-FP8 always reads source BF16 for decode and prefill.
-            // Q8 copies remain the gfx1151 packed Flash-Next bandwidth recipe.
+            // The decode copies are the gfx1151 packed Flash-Next and Qwen4-35B-A3B
+            // decode bandwidth recipe, and the Qwen4-35B-A3B HC mixers and shared expert on
+            // gfx1201 ([`qwen4_decode_q8_copies`]; the census reads the same rule).
+            let copies =
+                qwen4_decode_q8_copies(&bundle.config.profile, &gpu.arch_caps, single_scope);
+            // The sources of the slots the kind builds (the leading `slots()` of every layer).
+            let built_slots = copies.map_or(0, DecodeCopyKind::slots);
             let mut source_refs = Vec::new();
             if flash_next && !bundle.weights.manifest.identity.recipe.is_stock_fp8() {
                 for layer in &bundle.weights.layer_refs {
-                    let moe = layer
-                        .ffn
-                        .moe()
-                        .ok_or_else(|| invalid("Flash-Next layer without an MoE FFN"))?;
-                    source_refs.extend([
-                        &layer.attn_hyper.input_mix_down,
-                        &layer.attn_hyper.input_mix_up,
-                        &layer.mlp_hyper.input_mix_down,
-                        &layer.mlp_hyper.input_mix_up,
-                        &moe.shared_gate,
-                        &moe.shared_up,
-                        &moe.shared_down,
-                    ]);
+                    source_refs.extend(
+                        decode_q8_layer_sources(layer)
+                            .ok_or_else(|| invalid("Flash-Next layer without an MoE FFN"))?
+                            .into_iter()
+                            .take(built_slots),
+                    );
                 }
+            } else if copies.is_some() && bundle.config.profile.is_moe_35b() {
+                // All or nothing: the slot index is `layer * DECODE_Q8_PER_LAYER + slot`, so a
+                // layer without an MoE FFN builds no copies at all.
+                let layers = bundle
+                    .weights
+                    .layer_refs
+                    .iter()
+                    .map(decode_q8_layer_sources)
+                    .collect::<Option<Vec<_>>>();
+                source_refs.extend(
+                    layers
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|layer| layer.into_iter().take(built_slots)),
+                );
             }
             let sources = source_refs
                 .into_iter()
                 .map(|reference| dense_ref(&bundle.weights, reference))
                 .collect::<Result<Vec<_>, _>>()?;
-            if gpu.arch_caps.is_gfx1151()
-                && sources
-                    .iter()
-                    .all(|weight| weight.dtype == DType::BF16 && weight.k % 32 == 0)
-            {
+            // Every source BF16 with `k % 32 == 0`; the `Q8G256` copies also the shapes its
+            // kernels serve (HC down `[256, 8192]`, HC up `[8192, 256]`, shared gate / up
+            // `[512, 2048]`, shared down `[2048, 512]`).
+            let admitted = |kind: DecodeCopyKind| {
+                sources.iter().enumerate().all(|(index, weight)| {
+                    let slot = index % kind.slots();
+                    weight.dtype == DType::BF16
+                        && weight.k % 32 == 0
+                        && match (kind, slot) {
+                            (DecodeCopyKind::Q8Full, _) => true,
+                            (DecodeCopyKind::Q8g, slot) => {
+                                q8g_decode_slot_admits(slot, weight.m, weight.k)
+                            }
+                        }
+                })
+            };
+            if let Some(kind) = copies.filter(|kind| admitted(*kind)) {
                 if !single_scope {
                     return Err(invalid(
-                        "a pipeline-parallel band refuses the gfx1151 Q8 decode copies",
+                        "a pipeline-parallel band refuses the Q8 decode copies",
                     ));
                 }
-                for weight in sources {
-                    decode_q8.push(gpu.quantize_bf16_q8_0(weight.buf, weight.m, weight.k)?);
+                let built = kind.slots();
+                for (index, weight) in sources.into_iter().enumerate() {
+                    decode_q8.push(match kind {
+                        DecodeCopyKind::Q8Full => {
+                            gpu.quantize_bf16_q8_0(weight.buf, weight.m, weight.k)?
+                        }
+                        DecodeCopyKind::Q8g => {
+                            gpu.quantize_bf16_q8g256(weight.buf, weight.m, weight.k)?
+                        }
+                    });
+                    // The slots past the kind's own hold placeholders, so a layer's copies sit
+                    // at `layer * DECODE_Q8_PER_LAYER + slot`.
+                    if index % built == built - 1 {
+                        decode_q8
+                            .extend((built..DECODE_Q8_PER_LAYER).map(|_| absent_decode_copy()));
+                    }
                 }
             }
             if let Some(path) = hipfire_config::developer_var(ROUTE_TRACE_ENV)
@@ -13801,7 +14465,11 @@ impl Qwen4GpuForward {
                 let _ = ep.free_gpu(gpu);
             }
             gpu.qwen4_trunk_iu4 = false;
-            for tensor in decode_q8.into_iter().chain(trunk_zba.into_iter().flatten()) {
+            for tensor in decode_q8
+                .into_iter()
+                .filter(decode_copy_is_built)
+                .chain(trunk_zba.into_iter().flatten())
+            {
                 let _ = gpu.free_tensor(tensor);
             }
             if let Some(trace) = route_trace {
@@ -13867,8 +14535,13 @@ impl Qwen4GpuForward {
             cache_host_prefill_active: false,
             cache_prompt_active: false,
             cache_replay_quiescent: Cell::new(true),
+            active_retained_tape: None,
+            retained_tapes: Vec::new(),
             borrow_class_rows,
             borrow_runtimes_active: false,
+            retained: RetainedBodies::new(qwen4_verify_tapes_from_env(&gpu.arch)),
+            #[cfg(feature = "lab")]
+            lab_verify_tape_paused: false,
             borrow_view: 0,
             decode_q8,
             route_trace,
@@ -13877,7 +14550,9 @@ impl Qwen4GpuForward {
             trunk_a4,
             qsa_tap: None,
             layer_capture: None,
+            hessian: None,
             lane_scope: false,
+            lane_exact: false,
             lane_tile_note: None,
             wave_route: None,
             prefill_scope: false,
@@ -15091,6 +15766,64 @@ impl Qwen4GpuForward {
         }
     }
 
+    pub(crate) fn set_verify_lane_count(&mut self, max_lanes: usize) {
+        self.retained.set_verify_lane_count(max_lanes);
+    }
+
+    /// Whether the verify-tape keys (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`) are
+    /// armed for every verify row count in `rows` on this card. A mesh
+    /// segment never admits a key.
+    pub(crate) fn verify_tapes_cover_rows(
+        &self,
+        gpu: &Gpu,
+        rows: std::ops::RangeInclusive<usize>,
+    ) -> bool {
+        self.mesh_segment.is_none() && self.retained.verify_covers_rows(gpu, rows)
+    }
+
+    /// Lab: the verify keys stop admitting (`paused`) or resume; `false`
+    /// when no knob armed keys. Every tile keeps the recorded QSA reference
+    /// either way, so a paused window is the keys-armed eager route.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_pause_verify_keys(&mut self, paused: bool) -> bool {
+        self.lab_verify_tape_paused = paused;
+        self.retained.verify_armed()
+    }
+
+    /// Lab: what the verify key of this shape and capture does with its next forward.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_verify_key_window(
+        &self,
+        gpu: &Gpu,
+        rows: usize,
+        identity: usize,
+        capture: &rdna_compute::retained_keys::CaptureKind,
+        position: usize,
+        layout: hipfire_dispatch::retained_bodies::RetainedStorageLayout,
+    ) -> Option<rdna_compute::retained_keys::KeyWindow> {
+        self.retained
+            .verify_key_window(gpu, rows, identity, capture, position, layout)
+    }
+
+    /// Lab: `(rows, identity, stats)` of every verify key and the keys still
+    /// pending a recording.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_verify_key_report(
+        &self,
+    ) -> Option<(
+        Vec<(usize, usize, rdna_compute::retained_keys::KeyStats)>,
+        Vec<(usize, usize)>,
+    )> {
+        self.retained.verify_key_report()
+    }
+
+    /// The scratch a verify window writes besides the capture state, for the
+    /// lab poison / digest oracle.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_window_scratch(&self) -> Vec<(&'static str, &GpuTensor)> {
+        vec![("ple_normed", &self.scratch.ple_normed)]
+    }
+
     fn cache_prefill_stage_min_rows(&self, gpu: &Gpu) -> usize {
         self.expert_stage.as_ref().map_or_else(
             || qwen4_expert_stage_min_rows(gpu, self.scratch.max_chunk).0,
@@ -15478,6 +16211,17 @@ impl Qwen4GpuForward {
     /// Called by the bundle before it releases state, trunk weights or the
     /// weight store. Unknown PM4 quiescence must retain that whole owner set.
     pub(crate) fn preflight_free_gpu(&mut self, gpu: &mut Gpu) -> Result<(), hip_bridge::HipError> {
+        if let Some(reason) = gpu.quarantined() {
+            // A key release may have installed another controller after quarantine.
+            gpu.quarantine_retained_replay_owners(reason.clone());
+            return Err(hip_bridge::HipError::new(
+                999,
+                &format!(
+                    "Qwen4 model teardown refused after retained replay quarantine: {reason}; \
+                     process restart required"
+                ),
+            ));
+        }
         if let Some(cache) = self.expert_cache.as_mut() {
             if let Err(error) = cache.shutdown(gpu) {
                 let reason =
@@ -15485,7 +16229,10 @@ impl Qwen4GpuForward {
                 // The model bundle is not the sole owner: VMM registrations,
                 // pinned words and retained tapes also live on Gpu.
                 gpu.quarantine_retained_replay_owners(reason.clone());
-                return Err(hip_bridge::HipError::new(999, &reason));
+                return Err(hip_bridge::HipError::new(
+                    999,
+                    &format!("{reason}; process restart required"),
+                ));
             }
         }
         if let Some(routes) = self.cache_routes.as_mut() {
@@ -15510,6 +16257,21 @@ impl Qwen4GpuForward {
         // uploads: the device is drained once, before any layer releases its
         // executor (the layers drain again before freeing their buffers).
         let cpu_split_layers = self.cpu_split_layers;
+        // Parked retained tapes hold prepared queues: prove them idle and
+        // release them before the scratch their tapes name goes.
+        let mut retained_tapes = std::mem::take(&mut self.retained_tapes);
+        if !retained_tapes.is_empty() {
+            gpu.hip.device_synchronize()?;
+            for (identity, tape) in &mut retained_tapes {
+                if let Err(failure) = tape.0.shutdown() {
+                    tracing::warn!(
+                        "qwen4 parked retained tape {identity:?} did not quiesce: {}",
+                        failure.error
+                    );
+                }
+            }
+        }
+        drop(retained_tapes);
         // EP tail borrow: an open epoch is closed (restored locally, no rendezvous) and the
         // resident bank put back BEFORE the tail pool the borrowed bank views is released with
         // `ep` below (`Qwen4ForwardEp::free_gpu`).
@@ -15651,7 +16413,12 @@ impl Qwen4GpuForward {
             }
         }
         gpu.qwen4_trunk_iu4 = false;
-        for tensor in decode_q8.into_iter().chain(trunk_zba.into_iter().flatten()) {
+        gpu.qwen4_q8_prefill_wmma = false;
+        for tensor in decode_q8
+            .into_iter()
+            .filter(decode_copy_is_built)
+            .chain(trunk_zba.into_iter().flatten())
+        {
             if let Err(error) = gpu.free_tensor(tensor) {
                 first.get_or_insert(error);
             }
@@ -16313,6 +17080,10 @@ impl Qwen4GpuForward {
         final_chunk
     }
 
+    pub(crate) fn retained_record_serial(&self) -> u64 {
+        self.retained.record_serial()
+    }
+
     /// Effective arithmetic/storage limit for eager verify. QSA follows the
     /// actual AR reference bound at window entry, including recorded AR; it
     /// does not impose an eager/recorded mismatch fallback. Nondefault MQ4
@@ -16339,6 +17110,113 @@ impl Qwen4GpuForward {
         qwen4_scoped_verify_rows(rows, eligible_single_fn, self.native_mtp_cpu_window_rows())
     }
 
+    /// Most tapes of one state, on `Gpu::replay` or parked: one per GDN ring
+    /// half, and a spare for a slot the ring does not name. The engine loop
+    /// moves the resident state through the lane cells (HIPF-1126), so a load
+    /// keeps this many for each state it holds.
+    const RETAINED_TAPES_PER_STATE: usize = 4;
+
+    /// The tapes parked beside the one on `Gpu::replay`, by identity.
+    #[cfg(test)]
+    pub(crate) fn parked_retained_tapes(
+        &self,
+    ) -> impl Iterator<Item = (String, &rdna_compute::replay::ReplayController)> {
+        self.retained_tapes
+            .iter()
+            .map(|(identity, tape)| (format!("{:#x}", identity.slot), &tape.0))
+    }
+
+    /// Release every parked tape (test: a fresh lifecycle per arm).
+    #[cfg(test)]
+    pub(crate) fn reset_parked_retained_tapes(&mut self) {
+        for (_, tape) in &mut self.retained_tapes {
+            let _ = tape.0.shutdown();
+        }
+        self.retained_tapes.clear();
+        self.active_retained_tape = None;
+    }
+
+    /// Keep the epoch from capture, not the epoch at which a tape is parked.
+    fn select_retained_tape(
+        parked: &mut Vec<(ArTapeCapture, ParkedTape)>,
+        active_tape: &mut Option<ArTapeCapture>,
+        gpu: &mut Gpu,
+        current: ArTapeCapture,
+        room: usize,
+    ) {
+        if plant_wrong_half_tape() {
+            return;
+        }
+        if gpu.replay.state() == ReplayState::Fallback {
+            let reason = gpu
+                .replay
+                .fallback_reason()
+                .unwrap_or("the active retained tape was poisoned")
+                .to_owned();
+            for (_, tape) in parked.iter_mut() {
+                tape.0.poison(reason.clone());
+            }
+            return;
+        }
+        if gpu
+            .replay
+            .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)
+            .is_none()
+        {
+            *active_tape = Some(current);
+            return;
+        }
+        let Some(active) = *active_tape else {
+            // A rebuilt bundle must validate the old controller's bindings, not park it.
+            return;
+        };
+        if active == current && !gpu.replay.binding_refresh_pending() {
+            return;
+        }
+        // Scratch addresses can be reused, and not every launch has typed bindings.
+        // Drop obsolete controllers before counting the remaining slots.
+        parked.retain(|(capture, _)| !capture.obsolete(current));
+        if active.obsolete(current) || gpu.replay.binding_refresh_pending() {
+            gpu.replay.rearm_after_layout_growth();
+            *active_tape = Some(current);
+            return;
+        }
+        let incoming = match parked.iter().position(|(held, _)| *held == current) {
+            Some(index) => parked.swap_remove(index).1 .0,
+            None if parked.len() < room => {
+                let mut tape = rdna_compute::replay::ReplayController::from_config();
+                tape.configure_model_default(true);
+                tape.set_host_cpu_weights(gpu.owns_host_cpu_weights());
+                tape
+            }
+            None => return,
+        };
+        let outgoing = std::mem::replace(&mut gpu.replay, incoming);
+        parked.push((active, ParkedTape(outgoing)));
+        *active_tape = Some(current);
+    }
+
+    /// The QSA arithmetic reference a decode tile latches: a multi-row verify
+    /// remains eager but must reproduce the singleton AR arithmetic that would
+    /// run at this exact boundary, and so must a one-row forward the retained
+    /// route hands to HIP. HIPF-297: with the verify-tape keys armed, every
+    /// decode tile takes the recorded arithmetic its tape bakes in, so replayed
+    /// and eager windows agree (as Redline+MTP does through the AR tape).
+    /// A decode lane step binds the same reference (HIPF-1082).
+    pub(crate) fn tile_verify_reference(
+        &self,
+        bundle: &Qwen4Bundle,
+        gpu: &Gpu,
+    ) -> Option<rdna_compute::prefill_invariant::Qwen4VerifyReference> {
+        qwen4_tile_verify_reference(self.prefill_scope, || {
+            if self.retained.verify_armed() {
+                Qwen4ArLaunch::Recorded
+            } else {
+                self.ar_launch_reference(bundle, gpu)
+            }
+        })
+    }
+
     /// The singleton continuation's eligibility, not this multi-row call's.
     /// Keep the bundle terms in sync with the retained-body boundary below.
     pub(crate) fn ar_launch_reference(&self, bundle: &Qwen4Bundle, gpu: &Gpu) -> Qwen4ArLaunch {
@@ -16356,7 +17234,7 @@ impl Qwen4GpuForward {
                 bundle.config.moe_intermediate_size,
                 bundle.config.num_experts_per_tok,
             )
-            && bundle.config.profile.is_flash_next()
+            && bundle.config.profile.is_pinned_production()
             && !self.lane_scope
             && self.qsa_tap.is_none()
             && self.mesh_route_rows.is_none()
@@ -16366,7 +17244,7 @@ impl Qwen4GpuForward {
             && !matches!(
                 qwen4_retained_admission(
                     &gpu.replay,
-                    &gpu.arch,
+                    &gpu.arch_caps,
                     specialized_sealed_moe_retained_admission(),
                 ),
                 SpecializedRouteAdmission::Refused { .. }
@@ -16498,10 +17376,11 @@ impl Qwen4GpuForward {
         Ok(view(&self.scratch.streams, 0, elements))
     }
 
-    /// Refuse every route a mesh forward must not take: retained replay,
-    /// expert staging/EP, lanes, developer taps, and the NPU trunk on a band
-    /// that does not own the whole model (its pairs run layer-major across
-    /// every layer).
+    /// Refuse every route a mesh forward must not take: expert staging/EP,
+    /// lanes, developer taps, and on a band that does not own the whole model
+    /// (its pairs run layer-major across every layer) the NPU trunk and a
+    /// retained replay body. A whole-model band's Decode is the Single decode
+    /// program, which records and replays the retained body itself.
     fn check_mesh_admission(
         &self,
         bundle: &Qwen4Bundle,
@@ -16531,7 +17410,7 @@ impl Qwen4GpuForward {
             Some(CUT_LAYERS_ENV)
         } else if self.lane_scope {
             Some("lane scope")
-        } else if !matches!(gpu.replay.state(), ReplayState::Hip | ReplayState::Fallback) {
+        } else if mesh_band_refuses_retained(&self.scope, gpu.replay.state()) {
             Some("a retained replay body")
         } else {
             None
@@ -16813,8 +17692,11 @@ impl Qwen4GpuForward {
         self.validate_tokens(bundle, tokens)?;
         let prior = (self.prefill_scope, self.mesh_route_rows);
         self.prefill_scope = route == MeshRoute::Prefill;
-        self.mesh_route_rows = Some(route_rows);
-        self.mesh_segment = Some(segment);
+        // A whole-model Decode runs as the Single decode (`forward_token_or_argmax`),
+        // so the retained body records and replays it exactly as on the legacy loop.
+        let single_decode = mesh_decode_is_single(route, &self.scope, &ops, &full);
+        self.mesh_route_rows = (!single_decode).then_some(route_rows);
+        self.mesh_segment = (!single_decode).then_some(segment);
         let result = self.forward_chunk_inner(
             bundle,
             gpu,
@@ -16857,6 +17739,7 @@ impl Qwen4GpuForward {
         // prefill wave (`wave_route` set) keeps the product routes under its routing-row cap, and
         // a distribution-equivalent lane tile (`serve.batch_exact` off) the product routes.
         let lane_distribution = self.lane_scope
+            && !self.lane_exact
             && hipfire_config::qwen4_lane_row_exact() == hipfire_config::LaneRowExact::Off;
         let ordinary_scope = ordinary_prefill_applies(
             self.prefill_scope,
@@ -17165,7 +18048,7 @@ impl Qwen4GpuForward {
                     if let Err(wait) = gpu.hip.device_synchronize() {
                         let reason = format!("{error}; cache cancellation HIP wait failed: {wait}");
                         gpu.quarantine_retained_replay_owners(reason.clone());
-                        return Err(invalid(reason));
+                        return Err(invalid(format!("{reason}; process restart required")));
                     }
                     // SAFETY: the typed retained proof and successful HIP wait
                     // cover all readers. Unknown submission drops and quarantines.
@@ -17179,9 +18062,10 @@ impl Qwen4GpuForward {
                             })?;
                     }
                 } else {
-                    gpu.quarantine_retained_replay_owners(format!(
-                        "{error}; exact-cache retained queue has unknown quiescence"
-                    ));
+                    let reason =
+                        format!("{error}; exact-cache retained queue has unknown quiescence");
+                    gpu.quarantine_retained_replay_owners(reason.clone());
+                    return Err(invalid(format!("{reason}; process restart required")));
                 }
             }
             return Err(error);
@@ -17238,7 +18122,7 @@ impl Qwen4GpuForward {
                 result.as_ref().err().map(context).unwrap_or_default()
             );
             gpu.quarantine_retained_replay_owners(reason.clone());
-            return Err(invalid(reason));
+            return Err(invalid(format!("{reason}; process restart required")));
         }
         if let Err(wait) = gpu.hip.device_synchronize() {
             let reason = format!(
@@ -17246,7 +18130,7 @@ impl Qwen4GpuForward {
                 result.as_ref().err().map(context).unwrap_or_default()
             );
             gpu.quarantine_retained_replay_owners(reason.clone());
-            return Err(invalid(reason));
+            return Err(invalid(format!("{reason}; process restart required")));
         }
         // SAFETY: no retained queue submitted (quiescence proven above) and the HIP wait
         // retired every reader of the tile.
@@ -17445,13 +18329,8 @@ impl Qwen4GpuForward {
                 )));
             }
         }
-        // Latch before installing this call's routing scopes: a multi-row
-        // verify remains eager but must reproduce the singleton AR arithmetic
-        // that would run at this exact boundary, and so must a one-row forward
-        // the retained route hands to HIP.
-        let verify_reference = qwen4_tile_verify_reference(self.prefill_scope, || {
-            self.ar_launch_reference(bundle, gpu)
-        });
+        // Latch before installing this call's routing scopes.
+        let verify_reference = self.tile_verify_reference(bundle, gpu);
         #[cfg(feature = "lab")]
         if tokens.len() >= 2 && verify_reference.is_some() {
             self.last_verify_reference = verify_reference;
@@ -17472,6 +18351,53 @@ impl Qwen4GpuForward {
         let prior_rows_scope = gpu.lane_rows_scope;
         gpu.lane_rows_scope |= wide_verify > 0;
         let prior_verify_reference = gpu.set_qwen4_verify_reference(verify_reference);
+        #[cfg(feature = "lab")]
+        let tapes_paused = self.lab_verify_tape_paused;
+        #[cfg(not(feature = "lab"))]
+        let tapes_paused = false;
+        // A body recorded under an armed verify writes the capture ring's
+        // other half; the key (rows, live slot) does not say armed. A
+        // multi-row forward the capture ring could have armed but did not
+        // (a terminal repair or a non-ring replay at a recorded width) must
+        // never match that key: it runs eager.
+        let unarmed_in_ring = tokens.len() >= 2
+            && tokens.len() <= bundle.state.row_capture_rows()
+            && !bundle.state.row_capture_armed;
+        let capture = (!tapes_paused
+            && !unarmed_in_ring
+            && !self.prefill_scope
+            && self.expert_cache.is_none()
+            && self.mesh_segment.is_none()
+            && retained_pool_ready(
+                bundle.state.position,
+                tokens.len(),
+                bundle.config.indexer_compress_ratio,
+            ))
+        .then(|| verify_capture_kind(wide_hidden_capture.is_some(), self.layer_capture.as_ref()))
+        .flatten();
+        if let Some(capture) = capture {
+            self.retained.admit_verify(
+                gpu,
+                BodyKey {
+                    rows: tokens.len(),
+                    live_slot: bundle
+                        .state
+                        .gdn
+                        .first()
+                        .map(|layer| layer.recurrent.buf.as_ptr() as usize),
+                },
+                &capture,
+                bundle.state.position,
+                hipfire_dispatch::retained_bodies::RetainedStorageLayout {
+                    state_id: bundle.state.retained_state_id(),
+                    ring_rows: bundle.state.row_capture_rows(),
+                    output_generation: bundle.spec_hidden_generation,
+                    // The layer-capture base is part of `capture` itself.
+                    output_base: wide_hidden_capture
+                        .map_or(0, |hidden| hidden.buf.as_ptr() as usize),
+                },
+            );
+        }
         let result = self.forward_chunk_scoped(
             bundle,
             gpu,
@@ -17482,6 +18408,7 @@ impl Qwen4GpuForward {
             wide_hidden_capture,
             output_policy,
         );
+        self.retained.release(gpu);
         Self::leave_tile_scopes(gpu, scopes);
         gpu.set_wide_verify_rows(prior_wide_verify);
         gpu.lane_rows_scope = prior_rows_scope;
@@ -17546,11 +18473,17 @@ impl Qwen4GpuForward {
                 self.scratch.max_chunk
             )));
         }
+        let verify = self.retained.verify_active();
         self.scratch.note_forward_rows(n);
         // The router fault row is the absolute token position for a prefill / verify
         // chunk. A one-token decode forward may be captured or retained, which bakes
         // the launch's row base in, so it reports row 0 (position = decode step).
-        gpu.set_router_row_base(if n > 1 { bundle.state.position } else { 0 });
+        // A recorded verify key replays at every position: its fault row is 0 too.
+        gpu.set_router_row_base(if n > 1 && !verify {
+            bundle.state.position
+        } else {
+            0
+        });
         // Before anything can read a donor a failed staged forward left
         // overwritten (decode included).
         if let Some(stage) = self.expert_stage.as_ref() {
@@ -18118,21 +19051,17 @@ impl Qwen4GpuForward {
         let ctx = DispatchCtx::new(gpu)
             .with_batch_size(route_n)
             .with_cpu_wide_verify(cpu_wide_verify);
-        // Heap, not an inline SmallVec: 384 inline steps are ~567 KiB, and the `attempt`
-        // closure below moves `steps`, so the frame held three copies (~1.7 MiB). That
-        // overflowed the 2 MiB stack of an EP peer rank's worker thread in a chunk forward.
-        let mut steps: Vec<Step<'_>> = Vec::with_capacity(step_capacity);
-        // `HIPFIRE_QWEN4_PLE_FUSE`: the PLE rows are staged straight as F16 for
-        // the BF16 key/value projections (decided once; the step op and the
-        // staging closure agree on it).
-        let mut ple_rows_f16 = false;
         // `HIPFIRE_CHUNK_DUMP_DIR` (developer diagnostic; off by default).
         let chunk_dump = crate::chunk_dump::config().filter(|_| route_n > 1);
-        let mut dump_ends: Vec<(usize, usize, bool)> = Vec::new();
-        // `HIPFIRE_QWEN4_CUT_LAYERS`: step index at which each listed layer starts.
+        // Hessian capture stops the program after the last layer it observes (the later layers
+        // and the head feed nothing the capture reads). Not with a staged expert set, whose
+        // later-layer refills the program would leave unjoined.
+        let hessian_stop = self
+            .hessian
+            .as_ref()
+            .filter(|_| expert_stage.is_none() && segment.is_none())
+            .and_then(|capture| capture.last_layer());
         let cut_layers = self.cut_layers;
-        let mut cut_steps = [0usize; MAX_CUT_LAYERS];
-        let mut cut_count = 0usize;
         // One typed per-layer step builder serves this chunk-major program and the S1
         // layer-major prompt schedule (`crate::slowlink_prefill`): the phase methods of
         // `LayerPhaseEnv` are the only place those steps are lowered.
@@ -18165,210 +19094,312 @@ impl Qwen4GpuForward {
             .as_ref()
             .map(|capture| capture.layers.clone())
             .unwrap_or_default();
-        let mut capture_at: SmallVec<[(usize, usize); 8]> = SmallVec::new();
-        for layer_index in band.clone() {
-            if let Some(cuts) = cut_layers.as_ref() {
-                if cuts.contains(layer_index) {
-                    cut_steps[cut_count] = steps.len();
-                    cut_count += 1;
-                }
-            }
-            let layer = bundle
-                .weights
-                .layer(layer_index)
-                .ok_or_else(|| invalid(format!("layer {layer_index} is not owned by this band")))?;
-            if ple_layer_index == Some(layer_index) {
-                let ple_weights = layer
-                    .ple
-                    .as_ref()
+        // The PLE staging reads the row precision before any step exists.
+        let ple_rows_f16 = match ple_layer_index.filter(|index| band.contains(index)) {
+            Some(index) => {
+                let ple_weights = bundle
+                    .weights
+                    .layer(index)
+                    .and_then(|layer| layer.ple.as_ref())
                     .ok_or_else(|| invalid("PLE weights missing"))?;
-                if steps.len() >= layer_env.step_limit() {
-                    return Err(invalid(
-                        "Qwen4 generic layer program inline capacity exhausted",
-                    ));
-                }
-                // Sequence-parallel chunk: the PLE depthwise conv reads and writes EVERY row of
-                // the streams, but each rank holds only its own rows current: rejoin them first.
-                // (At the band's first layer the streams are still the replicated embedding.)
-                if let Some(sp) = layer_env.sp.filter(|_| layer_index != band.start) {
-                    steps.push(Step::RowGather(RowGatherOp {
-                        tensor: &self.scratch.streams,
-                        f32_bf16: !bf16_state,
-                        row_elems: dims.wide(),
-                        rows: sp.rows.n,
-                        exec: sp.exec,
-                    }));
-                }
-                let (ple_step, rows_f16) =
-                    layer_env.ple_step(gpu, ple_weights, ple_head_count, ple_row_width)?;
-                ple_rows_f16 = rows_f16;
-                steps.push(ple_step);
+                layer_env.ple_rows_f16(gpu, ple_weights)?
             }
-
-            // Balanced ownership: a host-mapped trunk layer of a gathered EP
-            // forward (one row, or few rows) binds its live runtime, whose
-            // tables the layer's owner assignment rewrites after routing.
-            // Every other layer keeps the static EP table (or the full table
-            // for chunk forwards). `ep.balanced` is empty unless the env
-            // lever was on at attach, so off binds exactly what it always did.
-            let balanced_live = ep
-                .filter(|_| ep_gathered)
-                .and_then(|ep| ep.balanced.get(layer_index))
-                .and_then(Option::as_ref)
-                .map(|balanced| &balanced.live);
-            let layer_moe = select_layer_moe(
-                balanced_live,
-                ep.map(|ep| ep.moe_full.get(layer_index)),
-                route_n > 1 && !ep_few_rows,
-                tile_route.is_some() || trunk_chunk_partial,
-                tile_moe.get(layer_index).and_then(Option::as_ref),
-            );
-            if let Some(stage) = expert_stage {
-                stage.prepare_runtime(gpu, layer_index, layer_moe)?;
-            }
-            let mut description = layer_desc(
-                &bundle.weights,
-                layer,
-                layer_moe,
-                &config,
-                &self.decode_q8,
-                route_n,
-                few_row_limit,
-                gpu.qwen4_moe_sym_iu4_floor,
-                // Staged expert tables never replace the live table.
-                expert_stage.filter(|_| balanced_live.is_none()),
-            )?;
-            if let (Some(gather), Qwen4FfnBinding::Moe(binding)) = (ep_gather, &mut description.ffn)
-            {
-                binding.row_gather = Some(gather);
-                if ep_few_rows {
-                    // The gather buffer is the combine's `down_expanded`; the
-                    // unfused shared down writes the ordinary scratch.
-                    binding.shared_down_out = Some(&self.scratch.moe_down_expanded);
-                }
-            }
-            if let (Some(route), Some(mask), Qwen4FfnBinding::Moe(binding)) = (
-                partial_mask_route,
-                partial_mask_exchange.as_ref(),
-                &mut description.ffn,
-            ) {
-                // Partial mask: drop the non-owned experts' tiles from the grouped launches
-                // (their rows are zero-filled); no exchange, the all-reduce completes the FFN.
-                binding.tile_exchange = Some(MoeTileExchangeParams {
-                    exchange: mask,
-                    tile_ids_owned: &route.tile_ids_owned,
-                });
-            }
-            if let (Some(route), Qwen4FfnBinding::Moe(binding)) = (tile_route, &mut description.ffn)
-            {
-                if let Some(hook) = route.hook.as_deref() {
-                    binding.tile_exchange = Some(MoeTileExchangeParams {
-                        exchange: hook,
-                        tile_ids_owned: &route.tile_ids_owned,
-                    });
-                }
-            }
-            // DFlash2 layer capture of the previous layer: keyed by this
-            // layer's mixer, the step after `push_mixer_prefix`'s HC read.
-            let captured_slot = layer_index
-                .checked_sub(1)
-                .and_then(|previous| capture_layers.iter().position(|&l| l == previous));
-            if let Some(slot) = captured_slot {
-                if ple_layer_index == Some(layer_index) {
-                    return Err(invalid(format!(
-                        "DFlash2 layer capture of layer {} would include the PLE layer",
-                        layer_index - 1
-                    )));
-                }
-                capture_at.push((steps.len() + 1, slot));
-            }
-            layer_env.push_mixer_prefix(&mut steps, layer_index, layer, &description)?;
-
-            match &description.ffn {
-                Qwen4FfnBinding::Moe(moe) => {
-                    // The D2 executor gate sees the whole routing window plus
-                    // this call's qualified width and allocated capacity, so a
-                    // call whose real rows are not its whole routing window (a
-                    // short tail of a long prefill) or that is wider than the
-                    // qualified cap is bound to a view of the runtime this
-                    // layer actually selected (`layer_moe`: balanced live, EP
-                    // full chunk, or static) with no executor. The view must be
-                    // of that same runtime: its table and cache were bound to
-                    // it, and the seal compares them. An admitted whole-window
-                    // 1..64-row verify keeps one forward with full-window
-                    // state/capture, never chunked.
-                    let mut moe = *moe;
-                    let verify_rows = qwen4_row_exact_verify_rows(gpu);
-                    let lab_armed =
-                        !self.prefill_scope && n >= 2 && Self::cpu_lab_override_present(gpu);
-                    moe.routed_experts =
-                        bind_routed_view(layer_moe, moe.routed_experts, |runtime| {
-                            runtime.routed_view(
-                                !self.prefill_scope,
-                                n,
-                                route_n,
-                                lab_armed,
-                                verify_rows,
-                            )
-                        });
-                    layer_env.moe_steps(
-                        &mut steps,
-                        &ctx,
-                        moe,
-                        ep_scratches.as_ref().map_or(&scratch_desc, |parity| {
-                            &parity[qwen4_ep_buffer_index(layer_index, config.num_hidden_layers)]
-                        }),
-                    )?;
-                }
-                Qwen4FfnBinding::Dense(dense) => {
-                    steps.push(layer_env.dense_step(dense));
-                }
-            }
-
-            steps.push(layer_env.mlp_write_step(&description, &self.scratch.ffn_output));
-            if chunk_dump.is_some_and(|dump| dump.wants(layer_index)) {
-                let bf16_grouped = layer_moe.is_some_and(|moe| moe.symmetric)
-                    && gpu.qwen4_moe_sym_iu4_applies(route_n);
-                dump_ends.push((layer_index, steps.len(), bf16_grouped));
-            }
-        }
-        // Sequence-parallel chunk: the final hyper read, the head and the wide-hidden capture
-        // read every row of the streams.
-        if let Some(sp) = layer_env.sp {
-            steps.push(Step::RowGather(RowGatherOp {
-                tensor: &self.scratch.streams,
-                f32_bf16: !bf16_state,
-                row_elems: dims.wide(),
-                rows: sp.rows.n,
-                exec: sp.exec,
-            }));
-        }
+            None => false,
+        };
         let capture_last = capture_layers
             .iter()
             .position(|&layer| layer + 1 == band.end);
-        if capture_at.len() + usize::from(capture_last.is_some()) != capture_layers.len()
-            || capture_layers.len() > 32
-        {
-            return Err(invalid(format!(
-                "DFlash2 layer capture {capture_layers:?} is outside trunk layers {}..{}",
-                band.start, band.end
-            )));
-        }
-        validate_steps(gpu, &steps).map_err(|error| {
-            Qwen4GpuForwardError::Dispatch(format!("preflight Qwen4 typed program: {error:?}"))
-        })?;
+        // The typed step program of this forward. A retained replay never runs
+        // the steps, so a verify window builds it only when the replay is not
+        // taken (see `plan_deferrable`).
+        let build_plan = |gpu: &mut Gpu| -> Result<(Vec<Step<'_>>, PlanAux), Qwen4GpuForwardError> {
+            // Heap, not an inline SmallVec: 384 inline steps are ~567 KiB, and the `attempt`
+            // closure below moves `steps`, so the frame held three copies (~1.7 MiB). That
+            // overflowed the 2 MiB stack of an EP peer rank's worker thread in a chunk forward.
+            let mut steps: Vec<Step<'_>> = Vec::with_capacity(step_capacity);
+            // `HIPFIRE_CHUNK_DUMP_DIR` boundaries (developer diagnostic; off by default).
+            let mut dump_ends: Vec<(usize, usize, bool)> = Vec::new();
+            // Layer index of each `Step::Moe` of this program, kept only while the routed-expert
+            // Hessian capture is attached (`crate::hessian_capture`).
+            let mut hessian_layers: Vec<usize> = Vec::new();
+            let mut hessian_truncated = false;
+            // `HIPFIRE_QWEN4_CUT_LAYERS`: step index at which each listed layer starts.
+            let mut cut_steps = [0usize; MAX_CUT_LAYERS];
+            let mut cut_count = 0usize;
+            let mut capture_at: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+            for layer_index in band.clone() {
+                if let Some(cuts) = cut_layers.as_ref() {
+                    if cuts.contains(layer_index) {
+                        cut_steps[cut_count] = steps.len();
+                        cut_count += 1;
+                    }
+                }
+                let layer = bundle.weights.layer(layer_index).ok_or_else(|| {
+                    invalid(format!("layer {layer_index} is not owned by this band"))
+                })?;
+                if ple_layer_index == Some(layer_index) {
+                    let ple_weights = layer
+                        .ple
+                        .as_ref()
+                        .ok_or_else(|| invalid("PLE weights missing"))?;
+                    if steps.len() >= layer_env.step_limit() {
+                        return Err(invalid(
+                            "Qwen4 generic layer program inline capacity exhausted",
+                        ));
+                    }
+                    // Sequence-parallel chunk: the PLE depthwise conv reads and writes EVERY row of
+                    // the streams, but each rank holds only its own rows current: rejoin them first.
+                    // (At the band's first layer the streams are still the replicated embedding.)
+                    if let Some(sp) = layer_env.sp.filter(|_| layer_index != band.start) {
+                        steps.push(Step::RowGather(RowGatherOp {
+                            tensor: &self.scratch.streams,
+                            f32_bf16: !bf16_state,
+                            row_elems: dims.wide(),
+                            rows: sp.rows.n,
+                            exec: sp.exec,
+                        }));
+                    }
+                    let (ple_step, rows_f16) =
+                        layer_env.ple_step(gpu, ple_weights, ple_head_count, ple_row_width)?;
+                    debug_assert_eq!(rows_f16, ple_rows_f16);
+                    steps.push(ple_step);
+                }
+
+                // Balanced ownership: a host-mapped trunk layer of a gathered EP
+                // forward (one row, or few rows) binds its live runtime, whose
+                // tables the layer's owner assignment rewrites after routing.
+                // Every other layer keeps the static EP table (or the full table
+                // for chunk forwards). `ep.balanced` is empty unless the env
+                // lever was on at attach, so off binds exactly what it always did.
+                let balanced_live = ep
+                    .filter(|_| ep_gathered)
+                    .and_then(|ep| ep.balanced.get(layer_index))
+                    .and_then(Option::as_ref)
+                    .map(|balanced| &balanced.live);
+                let layer_moe = select_layer_moe(
+                    balanced_live,
+                    ep.map(|ep| ep.moe_full.get(layer_index)),
+                    route_n > 1 && !ep_few_rows,
+                    tile_route.is_some() || trunk_chunk_partial,
+                    tile_moe.get(layer_index).and_then(Option::as_ref),
+                );
+                if let Some(stage) = expert_stage {
+                    stage.prepare_runtime(gpu, layer_index, layer_moe)?;
+                }
+                let mut description = layer_desc(
+                    &bundle.weights,
+                    layer,
+                    layer_moe,
+                    &config,
+                    &self.decode_q8,
+                    route_n,
+                    few_row_limit,
+                    gpu.qwen4_moe_sym_iu4_floor,
+                    // Staged expert tables never replace the live table.
+                    expert_stage.filter(|_| balanced_live.is_none()),
+                    // A few-row window (2..=`Gpu::few_row_limit` physical rows: the native-MTP verify
+                    // window and the agent-turn append, never a prompt prefill chunk) keeps the A8
+                    // numerics on every layer; the profile's per-layer A4 set is for prefill. The
+                    // physical row count, not `route_n`: the invariant prefill scope reports the
+                    // canonical chunk as the routing rows of a short append.
+                    (2..=few_row_limit).contains(&n),
+                )?;
+                if let (Some(gather), Qwen4FfnBinding::Moe(binding)) =
+                    (ep_gather, &mut description.ffn)
+                {
+                    binding.row_gather = Some(gather);
+                    if ep_few_rows {
+                        // The gather buffer is the combine's `down_expanded`; the
+                        // unfused shared down writes the ordinary scratch.
+                        binding.shared_down_out = Some(&self.scratch.moe_down_expanded);
+                    }
+                }
+                if let (Some(route), Some(mask), Qwen4FfnBinding::Moe(binding)) = (
+                    partial_mask_route,
+                    partial_mask_exchange.as_ref(),
+                    &mut description.ffn,
+                ) {
+                    // Partial mask: drop the non-owned experts' tiles from the grouped launches
+                    // (their rows are zero-filled); no exchange, the all-reduce completes the FFN.
+                    binding.tile_exchange = Some(MoeTileExchangeParams {
+                        exchange: mask,
+                        tile_ids_owned: &route.tile_ids_owned,
+                    });
+                }
+                if let (Some(route), Qwen4FfnBinding::Moe(binding)) =
+                    (tile_route, &mut description.ffn)
+                {
+                    if let Some(hook) = route.hook.as_deref() {
+                        binding.tile_exchange = Some(MoeTileExchangeParams {
+                            exchange: hook,
+                            tile_ids_owned: &route.tile_ids_owned,
+                        });
+                    }
+                }
+                // DFlash2 layer capture of the previous layer: keyed by this
+                // layer's mixer, the step after `push_mixer_prefix`'s HC read.
+                let captured_slot = layer_index
+                    .checked_sub(1)
+                    .and_then(|previous| capture_layers.iter().position(|&l| l == previous));
+                if let Some(slot) = captured_slot {
+                    if ple_layer_index == Some(layer_index) {
+                        return Err(invalid(format!(
+                            "DFlash2 layer capture of layer {} would include the PLE layer",
+                            layer_index - 1
+                        )));
+                    }
+                    capture_at.push((steps.len() + 1, slot));
+                }
+                layer_env.push_mixer_prefix(&mut steps, layer_index, layer, &description)?;
+
+                match &description.ffn {
+                    Qwen4FfnBinding::Moe(moe) => {
+                        // The D2 executor gate sees the whole routing window plus
+                        // this call's qualified width and allocated capacity, so a
+                        // call whose real rows are not its whole routing window (a
+                        // short tail of a long prefill) or that is wider than the
+                        // qualified cap is bound to a view of the runtime this
+                        // layer actually selected (`layer_moe`: balanced live, EP
+                        // full chunk, or static) with no executor. The view must be
+                        // of that same runtime: its table and cache were bound to
+                        // it, and the seal compares them. An admitted whole-window
+                        // 1..64-row verify keeps one forward with full-window
+                        // state/capture, never chunked.
+                        let mut moe = *moe;
+                        let verify_rows = qwen4_row_exact_verify_rows(gpu);
+                        let lab_armed =
+                            !self.prefill_scope && n >= 2 && Self::cpu_lab_override_present(gpu);
+                        moe.routed_experts =
+                            bind_routed_view(layer_moe, moe.routed_experts, |runtime| {
+                                runtime.routed_view(
+                                    !self.prefill_scope,
+                                    n,
+                                    route_n,
+                                    lab_armed,
+                                    verify_rows,
+                                )
+                            });
+                        layer_env.moe_steps(
+                            &mut steps,
+                            &ctx,
+                            moe,
+                            ep_scratches.as_ref().map_or(&scratch_desc, |parity| {
+                                &parity
+                                    [qwen4_ep_buffer_index(layer_index, config.num_hidden_layers)]
+                            }),
+                        )?;
+                        if self.hessian.is_some() {
+                            hessian_layers.push(layer_index);
+                        }
+                    }
+                    Qwen4FfnBinding::Dense(dense) => {
+                        steps.push(layer_env.dense_step(dense));
+                    }
+                }
+
+                if hessian_stop == Some(layer_index) {
+                    // Hessian capture: nothing after this layer's MoE step is observed.
+                    hessian_truncated = true;
+                    break;
+                }
+                steps.push(layer_env.mlp_write_step(&description, &self.scratch.ffn_output));
+                if chunk_dump.is_some_and(|dump| dump.wants(layer_index)) {
+                    let bf16_grouped = layer_moe.is_some_and(|moe| moe.symmetric)
+                        && gpu.qwen4_moe_sym_iu4_applies(route_n);
+                    dump_ends.push((layer_index, steps.len(), bf16_grouped));
+                }
+            }
+            // Sequence-parallel chunk: the final hyper read, the head and the wide-hidden capture
+            // read every row of the streams.
+            if let Some(sp) = layer_env.sp {
+                steps.push(Step::RowGather(RowGatherOp {
+                    tensor: &self.scratch.streams,
+                    f32_bf16: !bf16_state,
+                    row_elems: dims.wide(),
+                    rows: sp.rows.n,
+                    exec: sp.exec,
+                }));
+            }
+            if self.layer_capture.as_ref().is_some_and(|c| c.mixed_read) && capture_last.is_some() {
+                return Err(invalid(
+                    "DFlash2 mixed-read capture cannot capture the last trunk layer",
+                ));
+            }
+            if capture_at.len() + usize::from(capture_last.is_some()) != capture_layers.len()
+                || capture_layers.len() > 32
+            {
+                return Err(invalid(format!(
+                    "DFlash2 layer capture {capture_layers:?} is outside trunk layers {}..{}",
+                    band.start, band.end
+                )));
+            }
+            validate_steps(gpu, &steps).map_err(|error| {
+                Qwen4GpuForwardError::Dispatch(format!("preflight Qwen4 typed program: {error:?}"))
+            })?;
+            Ok((
+                steps,
+                PlanAux {
+                    capture_at,
+                    dump_ends,
+                    hessian_layers,
+                    hessian_truncated,
+                    cut_steps,
+                    cut_count,
+                },
+            ))
+        };
+        // Nothing before the replay attempt reads the steps of a whole-window
+        // verify forward on the plain single-rank route, and the QSA commit is
+        // a function of the layer state alone, so the plan is built only when
+        // the replay is not taken.
+        let plan_deferrable = verify
+            && n > 1
+            && segment.is_none()
+            && expert_stage.is_none()
+            && ep.is_none()
+            && sp_views.is_none()
+            && !mesh_run
+            && !self.prefill_scope
+            && !self.lane_scope
+            && self.hessian.is_none()
+            && chunk_dump.is_none()
+            && self.cut_layers.is_none()
+            && self.qsa_tap.is_none();
+        let (mut steps, mut aux) = if plan_deferrable {
+            (Vec::new(), PlanAux::default())
+        } else {
+            build_plan(gpu)?
+        };
         // A retained replay does not execute host code inside its steps. Derive
         // the same QSA commit for either route before any forward-side effects.
-        let mut qsa_commits: SmallVec<
-            [(usize, usize, usize, usize, usize, usize); QWEN4_QSA_INLINE_CAPACITY],
-        > = SmallVec::new();
-        for step in &steps {
-            if let Step::IndexedAttention(op) = step {
+        let qsa_commits: QsaCommits = if plan_deferrable {
+            let mut qsa_commits = QsaCommits::new();
+            for layer_index in band.clone() {
+                let layer = bundle.weights.layer(layer_index).ok_or_else(|| {
+                    invalid(format!("layer {layer_index} is not owned by this band"))
+                })?;
+                if !matches!(layer.kind, LayerType::FullAttention) {
+                    continue;
+                }
                 if qsa_commits.len() >= QWEN4_QSA_INLINE_CAPACITY {
                     return Err(invalid("Qwen4 QSA commit inline capacity exhausted"));
                 }
+                let state = bundle
+                    .state
+                    .qsa_local(layer_index)
+                    .and_then(|slot| bundle.state.qsa.get(slot))
+                    .ok_or_else(|| invalid("QSA state slot missing"))?;
                 let (full_len, raw_len, pooled_len, selected_len, position) =
-                    op.next_lengths().map_err(|error| {
+                    hipfire_dispatch::pipeline::indexed_next_lengths(
+                        &IndexedAttentionMode::Full,
+                        state.position,
+                        state.selected_len,
+                        state.selected_capacity,
+                        dims.indexer_budget,
+                        dims.indexer_compress_ratio,
+                        n,
+                    )
+                    .map_err(|error| {
                         Qwen4GpuForwardError::Dispatch(format!("derive Qwen4 QSA state: {error:?}"))
                     })?;
                 qsa_commits.push((
@@ -18380,7 +19411,10 @@ impl Qwen4GpuForward {
                     position,
                 ));
             }
-        }
+            qsa_commits
+        } else {
+            qsa_commits_from_steps(&steps)?
+        };
         // A mesh segment executes only its steps; the QSA commit above is of
         // the whole program and lands with the last segment.
         if let Some(segment) = segment.as_ref().filter(|s| !(s.first && s.last)) {
@@ -18392,7 +19426,7 @@ impl Qwen4GpuForward {
                     steps.len()
                 )));
             }
-            if !dump_ends.is_empty() {
+            if !aux.dump_ends.is_empty() {
                 return Err(invalid(
                     "the chunk dump (HIPFIRE_CHUNK_DUMP_DIR) cannot run a mesh segment",
                 ));
@@ -18606,7 +19640,7 @@ impl Qwen4GpuForward {
             let ple_split = steps
                 .iter()
                 .position(|step| matches!(step, Step::GroupedDepthwise(_)))
-                .filter(|_| n > 1 || device_token.is_some());
+                .filter(|_| (n > 1 && !verify) || device_token.is_some());
             let deferred = ple_split.is_some();
             let mut readback = self.token_readback.as_mut();
             let history = &bundle.state.ple_history;
@@ -18675,53 +19709,65 @@ impl Qwen4GpuForward {
                 stage_ple(gpu)?;
             }
 
-            // ── Retained-body boundary ────────────────────────────────────────
-            // Everything above materialises this forward's inputs — token ids,
-            // embeddings, HC stream init, and the PLE staging/upload/gather — and
-            // stays outside a retained tape, so it runs on both the HIP path and a
-            // replay. Everything below is the body the tape covers, and this
-            // boundary owns the whole per-forward retained-body lifecycle (arm,
-            // route, close, prepare) so any driver — the generation loop, a
-            // benchmark carrier — leaves the controller in a defined state.
-            //
-            // Eligible only for a plain single-token continuation: the wide-hidden
-            // capture is the speculative-verify shape and must never enter the tape.
-            // Developer profiles never record: their dense FFN's `silu_f32`
-            // launch bypasses the Redline recorder (census 82 launched / 80
-            // recorded on tiny-dense-dev-gpu, card B) and the per-row GDN conv
-            // carries a position kernarg linear AQL cannot rebind.
+            // Inputs and PLE staging above execute before either retained body.
+            // A one-row forward copies its wide-hidden row after the window
+            // closes, so the capture stays outside the tape; a multi-row forward
+            // enters only as an admitted verify key.
             //
             // MTP verify windows move every GDN layer's recurrent state between
             // capture-ring slots (`set_gdn_live`), and a tape bakes the slot it
-            // was recorded at: a forward whose live slot differs runs on HIP.
-            let gdn_slot = gpu
-                .replay
-                .is_enabled()
-                .then(|| bundle.state.gdn.first())
-                .flatten()
-                .map(|layer| format!("{:#x}", layer.recurrent.buf.as_ptr() as usize));
+            // was recorded at. The ring-half selector below swaps in the one-row
+            // tape of the live half; the owner refuses any other slot.
+            // Developer profiles never record: their dense FFN's `silu_f32`
+            // launch bypasses the Redline recorder and the per-row GDN conv
+            // carries a position kernarg linear AQL cannot rebind. The load-time
+            // retained default is decided before the profile is known, so the
+            // retained-body owner refuses an armed controller with a logged reason.
+            let developer_profile = !config.profile.is_pinned_production();
             let eligible = bundle.image_context.is_none()
-                && n == 1
-                && gpu
-                    .replay
-                    .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)
-                    .is_none_or(|latched| gdn_slot.as_deref() == Some(latched))
+                && !self.prefill_scope
+                && retained_pool_ready(next_position, n, config.indexer_compress_ratio)
                 && (self.expert_cache.is_none() || self.cache_active)
                 && self.ep.is_none()
                 && !cpu_deferred_experts
-                && config.profile.is_flash_next()
                 && !self.lane_scope
                 && !gpu.prefill_invariant_scope
-                && wide_hidden_capture.is_none()
+                // The wide-hidden capture rides the tape on a one-row forward
+                // (T0) and on an admitted verify key (HIPF-297); so does the
+                // DFlash2 layer capture, on an admitted verify key only (its
+                // capture launches are recorded between the steps and keyed by
+                // `CaptureKind::Layers`).
                 && self.qsa_tap.is_none()
                 && !mesh_run
                 && self.cut_layers.is_none()
-                && self.layer_capture.is_none()
+                && (self.layer_capture.is_none() || verify)
+                && self.hessian.is_none()
                 && !hipfire_dispatch::pipeline::qsa_projection_hook_installed()
                 // A BorrowPrefill tile (a one-row prompt tail continuing a
                 // dirty epoch included) never replays or records a decode
                 // body: its tape names canonical donor addresses.
                 && !self.borrow_runtimes_active;
+            // An admitted verify key already owns `Gpu::replay` (HIPF-297):
+            // the ring-half selector picks only among one-row AR tapes.
+            let live_slot = bundle.state.gdn.first().map(|layer| layer.recurrent.buf.as_ptr() as usize);
+            if eligible && n == 1 && !verify && gpu.replay.is_enabled() {
+                if let Some(slot) = live_slot {
+                // The resident state and every lane cell it can trade places with.
+                let states = 1 + bundle.lanes().map_or(0, |store| store.max_lanes());
+                Self::select_retained_tape(
+                    &mut self.retained_tapes,
+                    &mut self.active_retained_tape,
+                    gpu,
+                    ArTapeCapture {
+                        state_id: bundle.state.retained_state_id(),
+                        ring_rows: bundle.state.row_capture_rows(),
+                        slot,
+                        scratch_epoch: rdna_compute::scratch::scratch_growth_epoch(),
+                    },
+                    Self::RETAINED_TAPES_PER_STATE * states - 1,
+                );
+                }
+            }
             // `HIPFIRE_QWEN4_CUT_LAYERS` is the cut-safe eager schedule: refuse
             // every route that would execute the program some other way.
             if cut_layers.is_some() {
@@ -18744,163 +19790,99 @@ impl Qwen4GpuForward {
                     )));
                 }
             }
-            gpu.replay.set_forward_eligible(eligible);
-            // A manual shadow controller states the executor directly: one prepared
-            // tape is compared across the exact-kernarg HIP oracle, the retained
-            // transport, and ordinary HIP. The shadow arms never record, so they do
-            // not run the production lifecycle below.
-            let shadow_route = if eligible {
-                gpu.replay.shadow_body_route()
-            } else {
-                None
-            };
-            if shadow_route.is_none() {
-                let admission = qwen4_retained_admission(
-                    &gpu.replay,
-                    &gpu.arch,
-                    specialized_sealed_moe_retained_admission(),
-                );
-                match retained_body_action(eligible, gpu.replay.state(), admission) {
-                    RetainedBodyAction::Ineligible => {}
-                    RetainedBodyAction::Refuse { reason } => {
-                        // The route cannot be retained: poison before the body so this
-                        // and every later forward runs on HIP.
-                        gpu.replay.poison(reason);
-                        eprintln!(
-                            "[redline] qwen4: retained body not armed on {} ({} transport): \
-                             {reason}; running plain HIP, output is byte-identical to \
-                             HIPFIRE_REPLAY_BACKEND=hip",
-                            gpu.arch,
-                            gpu.replay.transport_name()
-                        );
-                    }
-                    RetainedBodyAction::Arm { diagnostic } => {
-                        diagnostic_capture = diagnostic;
-                        // The fused GDN rotation's arrival counters are zeroed once,
-                        // on first use; materialize them before the window opens so
-                        // that memset is not state the tape would have to replay.
-                        rdna_compute::tensor_ops::ensure_gdn_pair_counters(gpu)?;
-                        gpu.replay
-                            .begin_auto_capture_if_armed()
-                            .map_err(|reason| invalid(reason))?;
-                        if let Some(slot) = gdn_slot.as_deref() {
-                            if gpu.replay.is_recording() {
-                                gpu.replay
-                                    .note_route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY, slot)
-                                    .map_err(invalid)?;
-                            }
+            // SAFETY: inputs are staged above. The bundle owns the live tape
+            // allocations, and the binding checks below verify the MoE tables.
+            let routed = unsafe {
+                self.retained.try_replay(
+                    gpu,
+                    BodyKey {
+                        rows: n,
+                        live_slot,
+                    },
+                    BodyReplay {
+                        position: next_position,
+                        eligible,
+                        deferred_ple: ple_split.is_some(),
+                        donor_resident,
+                        wait_aql: self.expert_cache.is_some(),
+                        developer_profile,
+                        planted_wrong_half: plant_wrong_half_tape(),
+                        staged: expert_stage.is_some(),
+                    },
+                    &mut diagnostic_capture,
+                    &self.cache_replay_quiescent,
+                    invalid,
+                    || {
+                        for layer in tile_moe.iter().flatten() {
+                            layer.validate_retained_binding(verify)?;
                         }
-                    }
-                    RetainedBodyAction::Route => {}
-                }
-            }
-            let pm4_route = match shadow_route {
-                Some(ShadowBodyRoute::Plan) => gpu.replay.prepared_pm4_plan_ready(),
-                Some(_) => false,
-                None => gpu.replay.should_route_pm4(),
-            };
-            let aql_route = match shadow_route {
-                Some(ShadowBodyRoute::Plan) => gpu.replay.prepared_aql_plan_ready(),
-                Some(_) => false,
-                None => gpu.replay.should_route_aql(),
-            };
-            if ple_split.is_some() && (pm4_route || aql_route || shadow_route.is_some()) {
-                return Err(invalid("Qwen4 retained body with deferred PLE staging"));
-            }
-            if pm4_route || aql_route || shadow_route == Some(ShadowBodyRoute::HipOracle) {
-                // The replayed tape (retained transport or the recorded-HIP
-                // oracle) never runs the HIP body's per-call identity notes:
-                // validate the complete captured binding (tables, codec digests,
-                // arena generations) here, before any retained submit.
-                let moe = tile_moe;
-                for layer in moe.iter().flatten() {
-                    layer.validate_cache_replay_binding()?;
-                }
-                if let Err(reason) = gpu.replay.validate_route_identities(|key| {
-                    if key == QWEN4_GDN_SLOT_IDENTITY_KEY {
-                        return gdn_slot.as_deref();
-                    }
-                    moe.iter().flatten()
-                        .flat_map(|layer| layer.retained_identities.iter())
-                        .find(|(bound, _)| *bound == key)
-                        .map(|(_, identity)| identity.as_str())
-                }) {
-                    gpu.replay.poison(format!("Qwen4 retained route binding changed: {reason}"));
-                    return Err(invalid(format!("Qwen4 retained replay refused: {reason}")));
-                }
-            }
-            // A retained replay never runs while the donor tail is borrowed:
-            // `share_require_resident` ran at `forward_chunk_inner` entry for
-            // every call that is not a borrowed prompt tile, and a borrowed
-            // tile (>= 512 rows) is never retained-eligible.
-            debug_assert!(
-                !(pm4_route || aql_route || shadow_route == Some(ShadowBodyRoute::HipOracle))
-                    || donor_resident,
-                "a retained replay was submitted while the donor tail is not resident"
-            );
-            if pm4_route || (self.expert_cache.is_some() && aql_route) {
-                // Preserve beta's PM4 staging wait. Cache route-ID reset also
-                // requires the wait before AQL; cache-off AQL adds no wait.
-                // Drain only staging so expert fills can continue to overlap.
-                let staging_sync = match gpu.active_stream.as_ref() {
-                    Some(stream) => gpu.hip.stream_synchronize(stream),
-                    None => gpu.hip.stream_synchronize_default(),
-                };
-                if let Err(error) = staging_sync {
-                    gpu.replay
-                        .poison(format!("Qwen4 retained staging-stream sync failed: {error}"));
-                    return Err(invalid(format!(
-                        "Qwen4 retained replay refused: staging-stream sync before retained replay failed: {error}"
-                    )));
-                }
-            }
-            let routed = if pm4_route {
-                // SAFETY: the boundary above staged every host input the tape's
-                // recorded launches read, and every pointer in the tape is owned by
-                // this bundle for the plan's lifetime. `replay_pm4_routed` is the
-                // plain PM4 replay unless railgun check mode
-                // (`HIPFIRE_RAILGUN_CHECK`) is on.
-                self.cache_replay_quiescent.set(false);
-                match unsafe { gpu.replay_pm4_routed_checked(next_position) } {
-                    Ok(_) => { self.cache_replay_quiescent.set(true); true },
-                    Err(failure) => {
-                        self.cache_replay_quiescent.set(failure.quiescence == rdna_compute::replay::ReplayQuiescence::Proven);
-                        let reason = failure.error;
-                        gpu.replay.poison(format!("Qwen4 PM4 replay failed: {reason}"));
-                        return Err(invalid(format!("Qwen4 retained replay failed: {reason}")));
-                    }
-                }
-            } else if shadow_route == Some(ShadowBodyRoute::HipOracle) {
-                // The exact-kernarg oracle: re-execute the recorded HIP launch
-                // sequence. This is the arm that proves the tape names the dispatches
-                // ordinary HIP issues, not merely that some retained transport runs.
-                let launches = gpu.replay.retained_body_launches();
-                match gpu.replay_recorded_hip_prefix_at(launches, next_position) {
-                    Ok(_) => true,
-                    Err(reason) => {
-                        return Err(invalid(format!(
-                            "Qwen4 recorded-HIP oracle failed: {reason}"
-                        )));
-                    }
-                }
-            } else if aql_route {
-                // SAFETY: same contract as the PM4 route above.
-                self.cache_replay_quiescent.set(false);
-                match unsafe { gpu.replay.replay_linear_aql(next_position) } {
-                    Ok(_) => { self.cache_replay_quiescent.set(true); true },
-                    Err(reason) => {
-                        gpu.replay.poison(format!("Qwen4 AQL replay failed: {reason}"));
-                        return Err(invalid(format!("Qwen4 retained replay failed: {reason}")));
-                    }
-                }
-            } else {
-                false
-            };
+                        Ok(())
+                    },
+                    || {
+                        tile_moe
+                            .iter()
+                            .flatten()
+                            .flat_map(|layer| layer.retained_identities.iter())
+                            .map(|(key, identity)| (*key, identity.as_str()))
+                    },
+                )
+            }?;
 
             if !routed {
+                if plan_deferrable {
+                    (steps, aux) = build_plan(gpu)?;
+                    debug_assert_eq!(qsa_commits_from_steps(&steps)?, qsa_commits);
+                }
+                let PlanAux {
+                    capture_at,
+                    dump_ends,
+                    hessian_layers,
+                    cut_steps,
+                    cut_count,
+                    ..
+                } = &aux;
+                let cut_count = *cut_count;
                 // Parity harness only: a QSA projection hook counts slots from
                 // each forward's first QSA step (no-op with no hook installed).
                 hipfire_dispatch::pipeline::reset_qsa_projection_slot();
+                // Routed-expert Hessian capture (`crate::hessian_capture`): the observer of the
+                // sealed MoE's raw SwiGLU rows stays installed for this forward, and the MoE
+                // steps of the selected layers accumulate right after they run.
+                let _hessian_tap = match self.hessian.as_ref() {
+                    Some(capture) => {
+                        if self.layer_capture.is_some() {
+                            return Err(invalid(
+                                "the Hessian capture cannot run with the DFlash2 layer capture",
+                            ));
+                        }
+                        Some(capture.install_tap().map_err(|error| {
+                            invalid(format!("Hessian capture: {error}"))
+                        })?)
+                    }
+                    None => None,
+                };
+                let mut hess_hooks = match self.hessian.as_ref() {
+                    Some(capture) => Some(crate::hessian_capture::HessianHooks {
+                        capture: capture.clone(),
+                        layers: hessian_layers.clone(),
+                        ordinal: 0,
+                        rows: n,
+                        hc_mixed: self.scratch.hc_mixed.sub_offset(0, n * config.hidden_size),
+                        // `moe_topk_indices` is a `DType::Raw` tensor (one element = one
+                        // byte): view `rows * top_k` i32 entries by their byte extent.
+                        topk_indices: self.scratch.moe_topk_indices.sub_offset(
+                            0,
+                            n * config.num_experts_per_tok * std::mem::size_of::<i32>()
+                                / self.scratch.moe_topk_indices.dtype.size(),
+                        ),
+                        topk_weights: self.scratch.moe_topk_weights.sub_offset(
+                            0,
+                            n * config.num_experts_per_tok * std::mem::size_of::<f32>()
+                                / self.scratch.moe_topk_weights.dtype.size(),
+                        ),
+                    }),
+                    None => None,
+                };
                 let mut capture_hooks =
                     self.layer_capture.as_ref().map(|capture| LayerCaptureHooks {
                         targets: capture_at
@@ -18908,23 +19890,31 @@ impl Qwen4GpuForward {
                             .map(|&(at, slot)| (&steps[at] as *const Step<'_> as *const (), slot))
                             .collect(),
                         fired: 0,
-                        streams: &self.scratch.streams,
+                        // The mixed read is one F32 row per position: a one-stream mean.
+                        streams: if capture.mixed_read {
+                            &self.scratch.hc_mixed
+                        } else {
+                            &self.scratch.streams
+                        },
                         rows: capture.rows.sub_offset(
                             capture.row * capture_layers.len() * config.hidden_size,
                             n * capture_layers.len() * config.hidden_size,
                         ),
                         n,
-                        hc: dims.hc_count,
+                        hc: if capture.mixed_read { 1 } else { dims.hc_count },
                         hidden: config.hidden_size,
                         slots: capture_layers.len(),
-                        bf16: bf16_state,
+                        bf16: bf16_state && !capture.mixed_read,
                     });
                 let mut execute = |gpu: &mut Gpu, steps: &[Step<'_>]| {
-                    match capture_hooks.as_mut() {
-                        Some(hooks) => {
+                    match (capture_hooks.as_mut(), hess_hooks.as_mut()) {
+                        (Some(hooks), _) => {
                             execute_validated_steps_with_moe_hooks(gpu, &ctx, steps, hooks)
                         }
-                        None => execute_validated_steps(gpu, &ctx, steps),
+                        (None, Some(hooks)) => {
+                            execute_validated_steps_with_moe_hooks(gpu, &ctx, steps, hooks)
+                        }
+                        (None, None) => execute_validated_steps(gpu, &ctx, steps),
                     }
                     .map_err(|error| {
                         Qwen4GpuForwardError::Dispatch(format!(
@@ -18994,7 +19984,12 @@ impl Qwen4GpuForward {
                         error: None,
                         capture: capture_hooks
                             .as_mut()
-                            .map(|hooks| hooks as &mut dyn MoeStepHooks),
+                            .map(|hooks| hooks as &mut dyn MoeStepHooks)
+                            .or_else(|| {
+                                hess_hooks
+                                    .as_mut()
+                                    .map(|hooks| hooks as &mut dyn MoeStepHooks)
+                            }),
                     };
                     let mut run = |gpu: &mut Gpu, steps: &[Step<'_>]| {
                         execute_validated_steps_with_moe_hooks(gpu, &ctx, steps, &mut hooks)
@@ -19166,7 +20161,13 @@ impl Qwen4GpuForward {
                 }
             }
 
-            if let Some(capture) = wide_hidden_capture.as_ref().filter(|_| last) {
+            // A one-row forward copies its wide row after the window closes (below):
+            // the copy is a device copy on the f32 stream path, which the tape cannot
+            // replay, and its destination would otherwise be part of the tape.
+            if let Some(capture) = wide_hidden_capture
+                .as_ref()
+                .filter(|_| last && n != 1)
+            {
                 let wide_elements = n * wide;
                 let source = view(&self.scratch.streams, 0, wide_elements);
                 let destination = f32_view(capture, 0, wide_elements);
@@ -19177,6 +20178,12 @@ impl Qwen4GpuForward {
                         &destination,
                         wide_elements,
                     )?;
+                } else if verify {
+                    // A device copy cannot enter the tape: a recorded kernel
+                    // copy, which a replay already ran.
+                    if !routed {
+                        gpu.copy_f32_buffer(&destination, &source, wide_elements)?;
+                    }
                 } else {
                     gpu.copy_d2d(&source, &destination, source.byte_size())?;
                 }
@@ -19186,7 +20193,14 @@ impl Qwen4GpuForward {
             // top-1, whose addresses change per request, and it runs on HIP below on
             // every route, so the tape must not replay it a second time.
             gpu.replay.mark_body_end();
-            if let Some(requested_rows) = requested_rows.filter(|_| last) {
+            // The capture rows are complete: queue their pinned readback now, so it
+            // runs ahead of the head and the host's top-1 wait covers it.
+            if let Some(capture) = self.layer_capture.as_ref().filter(|_| last) {
+                bundle
+                    .prefetch_dflash_capture(gpu, &capture.rows, n)
+                    .map_err(|error| invalid(error.to_string()))?;
+            }
+            if let Some(requested_rows) = requested_rows.filter(|_| last && !aux.hessian_truncated) {
                 let final_hyper = final_hyper
                     .as_ref()
                     .ok_or_else(|| invalid("Qwen4 final hyper disappeared before execution"))?;
@@ -19317,12 +20331,13 @@ impl Qwen4GpuForward {
                 bundle.state.position = next_position
                     .checked_add(n)
                     .ok_or_else(|| invalid("Qwen4 forward position overflows at commit"))?;
-                // Close the retained window this forward opened, report the census
-                // and install (or refuse) the prepared plan. This is the only place
-                // that knows both ends of one recorded body, so the window can never
-                // outlive the forward that opened it.
-                if gpu.replay.should_auto_finalize_capture() {
-                    finish_qwen4_capture(gpu, diagnostic_capture);
+                self.retained.finish(gpu, next_position, diagnostic_capture);
+                if n == 1 {
+                    if let Some(capture) = wide_hidden_capture {
+                        let wide = dims.wide();
+                        let destination = f32_view(capture, 0, wide);
+                        self.copy_last_wide_hidden_to(gpu, &config, &destination)?;
+                    }
                 }
                 if traced {
                     self.write_route_trace(gpu, next_position)?;
@@ -19343,13 +20358,7 @@ impl Qwen4GpuForward {
                     )),
                     _ => error,
                 };
-                if gpu.replay.is_recording() {
-                    // A capture window that failed inside the body must not keep
-                    // failing every later forward.
-                    gpu.replay
-                        .poison("qwen4 capture failed; later forwards fall back to HIP");
-                    eprintln!("[redline] qwen4 capture failed; later forwards fall back to HIP");
-                }
+                self.retained.abort(gpu);
                 let aborted = match ple.as_mut() {
                     Some(ple) => ple.abort(),
                     None => Ok(0),
@@ -19361,81 +20370,6 @@ impl Qwen4GpuForward {
                     ))),
                 }
             }
-        }
-    }
-}
-
-/// Close a recorded Qwen4 body: census, then install the prepared plan, or refuse
-/// it for a measurement-only capture.
-///
-/// Prepare failure after a successful HIP warmup poisons the route (sticky
-/// fallback) rather than failing the request that already produced output; a
-/// window that launched more kernels than it recorded is one such failure.
-/// The plan covers the retained body only (`mark_body_end`): the head runs on
-/// HIP after every replay.
-fn finish_qwen4_capture(gpu: &mut Gpu, diagnostic_capture: bool) {
-    let effects = gpu.replay.capture_window_effects();
-    let summary = gpu.replay.capture_summary();
-    eprintln!(
-        "[redline] qwen4 capture census: computed={} recorded={} \
-         unique_kernels={} sequence_hash={:016x}",
-        effects.launches, summary.launch_count, summary.unique_kernel_count, summary.sequence_hash
-    );
-    eprintln!(
-        "[redline] qwen4 capture census: effects inside window — htod={} dtod={} dtoh={} memset={}",
-        effects.htod, effects.dtod, effects.dtoh, effects.memset
-    );
-    if !effects.replayable() {
-        eprintln!(
-            "[redline] qwen4 capture census: effect-incomplete — {} device copy(ies), {} readback(s) \
-             and {} memset(s) inside the window are state the tape cannot replay; prepare refuses it",
-            effects.dtod, effects.dtoh, effects.memset
-        );
-    }
-    if diagnostic_capture {
-        let reason =
-            "diagnostic specialized-MoE capture only; no plan installed (the model runs on \
-                      HIP)";
-        gpu.replay.poison(reason);
-        eprintln!("[redline] qwen4: {reason}");
-        return;
-    }
-    if let Err(reason) = gpu.hip.device_synchronize() {
-        let reason = format!("qwen4 capture sync failed: {reason:?}");
-        gpu.replay.poison(reason.clone());
-        eprintln!(
-            "[redline] qwen4 capture could not be closed or prepared: {reason}; \
-             {RECORDED_FORWARD_NOTE}"
-        );
-        return;
-    }
-    if let Err(reason) = gpu.replay.finish_capture() {
-        gpu.replay.poison(reason.clone());
-        eprintln!(
-            "[redline] qwen4 capture could not be closed or prepared: {reason}; \
-             {RECORDED_FORWARD_NOTE}"
-        );
-        return;
-    }
-    let launches = gpu.replay.retained_body_launches();
-    let prepared = if gpu.replay.uses_pm4_transport() {
-        gpu.replay
-            .prepare_pm4_prefix(gpu.device_id as usize, launches)
-            .map(|_| ())
-    } else {
-        gpu.replay
-            .prepare_linear_aql_prefix(gpu.device_id as usize, launches)
-            .map(|_| ())
-    };
-    match prepared {
-        Ok(()) => eprintln!(
-            "[redline] qwen4 retained body prepared: transport={} dispatches={launches}",
-            gpu.replay.transport_name()
-        ),
-        Err(reason) => {
-            let reason = format!("Redline prepare after warmup failed: {reason}");
-            gpu.replay.poison(reason.clone());
-            eprintln!("[redline] falling back to HIP: {reason}; {RECORDED_FORWARD_NOTE}");
         }
     }
 }
@@ -19452,13 +20386,94 @@ mod wide_verify_guard_tests {
         ReplayBackendRequest as Request, ReplayController, ReplayState as State,
     };
 
+    #[test]
+    fn retained_ar_invalidates_reused_addresses_and_only_the_replaced_ring() {
+        use super::ArTapeCapture;
+        let captured = ArTapeCapture {
+            state_id: 1,
+            ring_rows: 4,
+            slot: 123,
+            scratch_epoch: 7,
+        };
+        let sibling = ArTapeCapture {
+            state_id: 2,
+            slot: 456,
+            ..captured
+        };
+        let grown = ArTapeCapture {
+            scratch_epoch: 8,
+            ..captured
+        };
+        assert!(captured.obsolete(grown));
+        assert!(sibling.obsolete(grown));
+        let new_ring = ArTapeCapture {
+            ring_rows: 8,
+            ..captured
+        };
+        assert!(captured.obsolete(new_ring));
+        assert!(!sibling.obsolete(new_ring));
+        assert!(captured.obsolete(ArTapeCapture {
+            state_id: 2,
+            ..captured
+        }));
+        assert!(!captured.obsolete(captured));
+    }
+
+    #[test]
+    fn retained_body_requires_the_first_pool_launch() {
+        use super::retained_pool_ready;
+        assert!(!retained_pool_ready(2, 1, 4));
+        assert!(retained_pool_ready(3, 1, 4));
+        assert!(!retained_pool_ready(0, 3, 4));
+        assert!(retained_pool_ready(1, 3, 4));
+    }
+
+    /// HIPF-783: a forced stage threshold stages a verify wider than the
+    /// eight-row recording limit. The staged forward neither records nor routes
+    /// a replay, because a replay skips the per-layer stage refills.
+    #[test]
+    fn staged_wide_verify_neither_records_nor_replays() {
+        use hipfire_dispatch::retained_bodies::{body_eligible, BodyReplay};
+        let (min_rows, _) = super::resolve_expert_stage_min_rows("gfx1151", 8192, false, Some("9"));
+        assert_eq!(min_rows, 9);
+        // Every verify of `min_rows` rows or more stages at this threshold.
+        for rows in min_rows..=rdna_compute::prefill_invariant::WIDE_VERIFY_MAX_ROWS {
+            for staged in [false, true] {
+                let replay = BodyReplay {
+                    position: 64,
+                    eligible: true,
+                    deferred_ple: false,
+                    donor_resident: true,
+                    wait_aql: false,
+                    developer_profile: false,
+                    planted_wrong_half: false,
+                    staged,
+                };
+                let eligible = body_eligible(&replay, rows, true);
+                assert_eq!(eligible, !staged, "rows {rows}");
+                // The verify-key controller: the eligibility gates both the
+                // window open and `should_route_pm4`/`should_route_aql`.
+                let mut verify = ReplayController::new_auto_pm4();
+                verify.set_forward_eligible(eligible);
+                verify.begin_auto_capture_if_armed().unwrap();
+                assert_eq!(verify.is_recording(), !staged, "rows {rows}");
+            }
+        }
+    }
+
     /// HIPF-225: the transports that cannot prepare the Qwen4 tape are refused
     /// before recording; the diagnostic census still records.
     #[test]
     fn retained_admission_refuses_unpreparable_transports() {
+        let caps = |arch: &str| {
+            rdna_compute::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            )
+        };
         let refused = |c: &ReplayController, arch| {
             matches!(
-                qwen4_retained_admission(c, arch, Admission::Admitted),
+                qwen4_retained_admission(c, &caps(arch), Admission::Admitted),
                 Admission::Refused { .. }
             )
         };
@@ -19467,10 +20482,14 @@ mod wide_verify_guard_tests {
             ReplayController::new_manual_pm4(),
         );
         assert!(refused(&aql, "gfx1151") && refused(&aql, "gfx1201"));
-        assert!(refused(&pm4, "gfx1151") && refused(&pm4, "gfx1100"));
-        assert!(!refused(&pm4, "gfx1201"));
+        for arch in ["gfx1100", "gfx1101", "gfx1103", "gfx1030"] {
+            assert!(refused(&pm4, arch), "{arch}");
+        }
+        for arch in ["gfx1150", "gfx1151", "gfx1152", "gfx1201"] {
+            assert!(!refused(&pm4, arch), "{arch}");
+        }
         assert_eq!(
-            qwen4_retained_admission(&aql, "gfx1151", Admission::DiagnosticCapture),
+            qwen4_retained_admission(&aql, &caps("gfx1151"), Admission::DiagnosticCapture),
             Admission::DiagnosticCapture
         );
     }
@@ -21032,7 +22051,145 @@ mod d2_split_enabled_tests {
 }
 
 #[cfg(test)]
+mod verify_capture_kind_tests {
+    use super::{verify_capture_kind_of, CaptureKind};
+
+    /// The MTP wide hidden and the DFlash2 layer capture are distinct key
+    /// identities; a forward with no capture, both captures, or a layer-capture
+    /// tile past row 0 is not admitted; every part of the layer capture
+    /// (mixed read, layers, buffer address) changes the identity.
+    #[test]
+    fn capture_kinds_are_distinct_and_fail_closed() {
+        let layers = [19usize, 23, 27];
+        let dflash = verify_capture_kind_of(false, Some((true, &layers, 0x1000, 0)));
+        assert_eq!(
+            dflash,
+            Some(CaptureKind::Layers {
+                mixed_read: true,
+                layers: layers.to_vec(),
+                base: 0x1000
+            })
+        );
+        let mtp = verify_capture_kind_of(true, None);
+        assert_eq!(mtp, Some(CaptureKind::WideHidden));
+        assert_ne!(mtp, dflash);
+        assert_eq!(verify_capture_kind_of(false, None), None);
+        assert_eq!(
+            verify_capture_kind_of(true, Some((true, &layers, 0x1000, 0))),
+            None
+        );
+        assert_eq!(
+            verify_capture_kind_of(false, Some((true, &layers, 0x1000, 3))),
+            None
+        );
+        for other in [
+            verify_capture_kind_of(false, Some((false, &layers, 0x1000, 0))),
+            verify_capture_kind_of(false, Some((true, &layers[..2], 0x1000, 0))),
+            verify_capture_kind_of(false, Some((true, &layers, 0x2000, 0))),
+        ] {
+            assert_ne!(other, dflash);
+        }
+    }
+}
+
+/// Whether a mesh forward runs as the Single decode (`forward_token_or_argmax`):
+/// a Decode of the whole program on a band that owns the whole model. Only
+/// such a forward may record or replay the retained body (HIPF-1022).
+fn mesh_decode_is_single(
+    route: MeshRoute,
+    scope: &Qwen4BandScope,
+    ops: &std::ops::Range<u32>,
+    full: &std::ops::Range<u32>,
+) -> bool {
+    route == MeshRoute::Decode && scope.input && scope.output && ops == full
+}
+
+/// Whether a mesh band refuses the device's replay `state`: an armed retained
+/// body is refused only on a band that does not own the whole model.
+fn mesh_band_refuses_retained(scope: &Qwen4BandScope, state: ReplayState) -> bool {
+    !(scope.input && scope.output) && !matches!(state, ReplayState::Hip | ReplayState::Fallback)
+}
+
+#[cfg(test)]
+mod mesh_retained_tests {
+    use super::{mesh_band_refuses_retained, mesh_decode_is_single, MeshRoute, ReplayState};
+    use crate::weights::Qwen4BandScope;
+
+    const BANDS: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];
+
+    fn scope((input, output): (bool, bool)) -> Qwen4BandScope {
+        Qwen4BandScope {
+            band: 0..4,
+            input,
+            output,
+        }
+    }
+
+    #[test]
+    fn only_a_whole_model_full_program_decode_is_single() {
+        let full = 0..10;
+        for route in [MeshRoute::Decode, MeshRoute::Prefill, MeshRoute::Verify] {
+            for band in BANDS {
+                for ops in [0..10, 0..5, 5..10] {
+                    let want = route == MeshRoute::Decode && band == (true, true) && ops == full;
+                    assert_eq!(
+                        mesh_decode_is_single(route, &scope(band), &ops, &full),
+                        want,
+                        "{route:?} band {band:?} ops {ops:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_partial_band_refuses_an_armed_retained_body() {
+        use ReplayState::*;
+        for band in BANDS {
+            for state in [
+                Hip,
+                Armed,
+                RecordingWarmup,
+                Captured,
+                ShadowValidated,
+                Ready,
+                Fallback,
+            ] {
+                let want = band != (true, true) && !matches!(state, Hip | Fallback);
+                assert_eq!(
+                    mesh_band_refuses_retained(&scope(band), state),
+                    want,
+                    "band {band:?} state {state:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn verify_tape_default_rows_by_arch() {
+        let all: Vec<usize> = (2..=8).collect();
+        for (spec, arch, want) in [
+            (None, "gfx1201", Some(all.clone())),
+            (None, "gfx1151", Some(all.clone())),
+            (None, "gfx1100", None),
+            (Some("2-8"), "gfx1201", Some(all.clone())),
+            (Some("3,5"), "gfx1100", Some(vec![3, 5])),
+            (Some("4-6"), "gfx1151", Some(vec![4, 5, 6])),
+            (Some("off"), "gfx1201", None),
+            (Some("0"), "gfx1151", None),
+            (Some(""), "gfx1201", None),
+        ] {
+            assert_eq!(
+                super::qwen4_verify_tape_rows(spec, arch),
+                want,
+                "{spec:?} {arch}"
+            );
+        }
+    }
+
     /// A decode/verify forward seals open GDN streams at the top of `forward_chunk_inner`,
     /// before every route it hands off to (EP reserve / tail, expert cache, the tile whose scoped
     /// body arms the replay recorder), so no recorded body contains the one-time seal (pinned on
@@ -24695,5 +25852,346 @@ mod seal_view_identity_tests {
             }
             assert_eq!(repeats > 0, layers % 2 == 1);
         }
+    }
+}
+
+/// Route-declaration and scratch-plan decisions at the Qwen4-35B-A3B geometry (256 experts,
+/// top-8, hidden 2048, intermediate 512): CPU-only, no device.
+#[cfg(test)]
+mod moe_35b_forward_tests {
+    use super::*;
+    use crate::config::compact_test_config;
+
+    fn config_35b() -> Qwen4Config {
+        Qwen4Config::from_nested_json(include_str!("../tests/fixtures/qwen4_35b_a3b_config.json"))
+            .expect("35B fixture admits")
+    }
+
+    /// The sealed fixed-shape grouped route is declared for Flash-Next exactly as before and
+    /// not for the 35B, whose QT44/QT53 layers lower through the generic route; the slab and
+    /// stock-FP8 declarations keep their policy at every geometry so dispatch refuses them
+    /// loudly rather than serving them generically.
+    #[test]
+    fn only_the_flash_next_geometry_declares_the_sealed_qt44_qt53_policy() {
+        let flash_next = qwen4_route_geometry(&compact_test_config());
+        assert_eq!(
+            (
+                flash_next.experts,
+                flash_next.top_k,
+                flash_next.hidden,
+                flash_next.routed_intermediate,
+                flash_next.shared_intermediate,
+            ),
+            (512, 10, 2560, 640, 640)
+        );
+        let moe_35b = qwen4_route_geometry(&config_35b());
+        assert_eq!(
+            (
+                moe_35b.experts,
+                moe_35b.top_k,
+                moe_35b.hidden,
+                moe_35b.routed_intermediate,
+                moe_35b.shared_intermediate,
+            ),
+            (256, 8, 2048, 512, 512)
+        );
+        for capability in [
+            MoeRouteCapability::Qt44Qt53Grouped,
+            MoeRouteCapability::Qt44Qt53GroupedSymmetric,
+        ] {
+            assert!(qwen4_declares_route_policy(capability, flash_next));
+            assert!(!qwen4_declares_route_policy(capability, moe_35b));
+        }
+        for capability in [
+            MoeRouteCapability::SlabCodecGrouped,
+            MoeRouteCapability::Fp8B128Grouped,
+        ] {
+            assert!(qwen4_declares_route_policy(capability, flash_next));
+            assert!(qwen4_declares_route_policy(capability, moe_35b));
+        }
+    }
+
+    /// Route selection of the generic-route symmetric-IU4 (A4) expert capability: bound exactly for
+    /// an opted-in verified-symmetric QT44/QT53 layer whose geometry declares no sealed route
+    /// policy (the 35B, with the exact spec the A3B-class route validates), and never for the
+    /// Flash-Next geometry (it keeps its sealed route and numerics), a slab or stock-FP8 layer, or
+    /// a layer not verified symmetric.
+    #[test]
+    fn the_generic_route_binds_the_expert_iu4_capability_only_for_an_opted_in_35b_class_layer() {
+        let flash_next = qwen4_route_geometry(&compact_test_config());
+        let moe_35b = qwen4_route_geometry(&config_35b());
+        let (spec, verified) = generic_route_expert_iu4(false, false, true, true, false, moe_35b)
+            .expect("an opted-in verified symmetric 35B layer binds the capability");
+        assert!(verified);
+        assert_eq!(
+            (spec.experts, spec.top_k, spec.hidden, spec.intermediate),
+            (256, 8, 2048, 512)
+        );
+        assert_eq!(
+            (spec.gate_up_codec, spec.down_codec),
+            (DType::MQ4G256V2, DType::MQ4G128V2)
+        );
+        assert_eq!(
+            spec.numerics,
+            ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine
+        );
+        assert_eq!(spec.validate(), Ok(()));
+        // Default (no explicit opt-in, no A8): the F32 expert route, whatever the verdict.
+        for symmetric in [false, true] {
+            assert_eq!(
+                generic_route_expert_iu4(false, false, symmetric, false, false, moe_35b),
+                None
+            );
+        }
+        // Not verified symmetric (including an unrequested route, which verifies nothing).
+        assert_eq!(
+            generic_route_expert_iu4(false, false, false, true, false, moe_35b),
+            None
+        );
+        // Flash-Next geometry: the sealed route owns the layer, whatever the verdict.
+        for (symmetric, opted_in) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(
+                generic_route_expert_iu4(false, false, symmetric, opted_in, false, flash_next),
+                None
+            );
+        }
+        // Slab and stock-FP8 layers are their own routes at every geometry.
+        assert_eq!(
+            generic_route_expert_iu4(true, false, true, true, false, moe_35b),
+            None
+        );
+        assert_eq!(
+            generic_route_expert_iu4(false, true, true, true, false, moe_35b),
+            None
+        );
+        // A geometry the spec refuses binds nothing (intermediate not a multiple of 128).
+        let odd = MoeRouteGeometry {
+            routed_intermediate: 200,
+            ..moe_35b
+        };
+        assert_eq!(
+            generic_route_expert_iu4(false, false, true, true, false, odd),
+            None
+        );
+    }
+
+    /// Per-layer A4 selection precedence: an explicit `developer.moe_sym_iu4` is the layer-wide
+    /// verdict (`true` every layer, `false` none, whatever the set says); only an unset key lets
+    /// the layer set choose. The chosen verdict then picks the numerics layer by layer: a layer in
+    /// the set binds A4, the others A8, and the profile's gfx1201 default set is layers 18-39.
+    #[test]
+    fn the_a4_selection_is_per_layer_and_an_explicit_global_key_outranks_the_set() {
+        use rdna_compute::LayerSet;
+        let set = LayerSet::parse("0-4,10").unwrap();
+        for layer in 0..40 {
+            let member = layer <= 4 || layer == 10;
+            assert_eq!(generic_layer_a4(None, set, layer), member, "{layer}");
+            assert!(
+                generic_layer_a4(Some(true), LayerSet::EMPTY, layer),
+                "{layer}"
+            );
+            assert!(generic_layer_a4(Some(true), set, layer), "{layer}");
+            assert!(
+                !generic_layer_a4(Some(false), LayerSet::ALL, layer),
+                "{layer}"
+            );
+            assert!(!generic_layer_a4(Some(false), set, layer), "{layer}");
+            assert!(!generic_layer_a4(None, LayerSet::EMPTY, layer), "{layer}");
+            assert!(generic_layer_a4(None, LayerSet::ALL, layer), "{layer}");
+        }
+        // The layer verdict reaches the bound numerics.
+        let moe_35b = qwen4_route_geometry(&config_35b());
+        let numerics = |a4: bool| {
+            generic_route_expert_iu4(false, false, true, a4, true, moe_35b)
+                .expect("a verified 35B layer binds")
+                .0
+                .numerics
+        };
+        for layer in 0..40usize {
+            let want = if generic_layer_a4(None, set, layer) {
+                ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine
+            } else {
+                ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine
+            };
+            assert_eq!(
+                numerics(generic_layer_a4(None, set, layer)),
+                want,
+                "{layer}"
+            );
+        }
+        // The profile declares its set on gfx1201 only, and only for the 35B.
+        let profile = crate::config::Qwen4Profile::Moe35bA3b;
+        let caps = |arch: &str| {
+            rdna_compute::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            )
+        };
+        assert_eq!(
+            profile.moe_iu4_layers(&caps("gfx1201")),
+            crate::config::QWEN4_35B_IU4_LAYERS_GFX1201
+        );
+        let default = profile.moe_iu4_layers(&caps("gfx1201"));
+        for layer in 0..40usize {
+            let member = layer >= 18;
+            assert_eq!(generic_layer_a4(None, default, layer), member, "{layer}");
+        }
+        assert_eq!(default.len(), 22);
+        for arch in ["gfx1100", "gfx1151"] {
+            assert!(profile.moe_iu4_layers(&caps(arch)).is_empty(), "{arch}");
+        }
+        assert!(crate::config::Qwen4Profile::FlashNext
+            .moe_iu4_layers(&caps("gfx1201"))
+            .is_empty());
+    }
+
+    /// A native-MTP verify / append window keeps the A8 numerics on every A8-capable layer: the
+    /// profile's per-layer A4 set is a prompt-prefill choice (its added verify KLD is over the
+    /// verify budget). An explicit layer-wide opt-in still holds, and a layer that cannot run A8
+    /// keeps its A4 numerics rather than losing the route.
+    #[test]
+    fn a_verify_window_takes_a8_where_the_a4_set_would_apply() {
+        // (explicit opt-in, layer in the A4 set, A8 available, verify window) -> A4
+        for (opt_in, a4, a8, window, want) in [
+            (false, true, true, false, true),
+            (false, true, true, true, false),
+            (false, true, false, true, true),
+            (false, false, true, true, false),
+            (false, false, true, false, false),
+            (true, true, true, true, true),
+            (true, false, true, true, true),
+        ] {
+            assert_eq!(
+                generic_window_a4(opt_in, a4, a8, window),
+                want,
+                "opt_in={opt_in} a4={a4} a8={a8} window={window}"
+            );
+        }
+    }
+
+    /// Route selection of the generic-route A8 expert capability: bound for a verified-symmetric
+    /// QT44/QT53 layer of the 35B geometry when the load asked for it (`a8`), with the A8 numerics
+    /// and the same validated spec as the A4 arm; the explicit A4 opt-in wins when both are set;
+    /// never for the Flash-Next geometry, a slab or stock-FP8 layer, an unverified layer, or when
+    /// the load did not ask (non-gfx1201, killed key: the F32 expert route).
+    #[test]
+    fn the_generic_route_binds_the_a8_expert_capability_only_for_a_verified_35b_class_layer() {
+        let flash_next = qwen4_route_geometry(&compact_test_config());
+        let moe_35b = qwen4_route_geometry(&config_35b());
+        let a8 = ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine;
+        let (spec, verified) = generic_route_expert_iu4(false, false, true, false, true, moe_35b)
+            .expect("a verified symmetric 35B layer binds the A8 capability when asked");
+        assert!(verified);
+        assert_eq!(spec.numerics, a8);
+        assert_eq!(
+            (spec.experts, spec.top_k, spec.hidden, spec.intermediate),
+            (256, 8, 2048, 512)
+        );
+        assert_eq!(
+            (spec.gate_up_codec, spec.down_codec),
+            (DType::MQ4G256V2, DType::MQ4G128V2)
+        );
+        assert_eq!(spec.validate(), Ok(()));
+        // The explicit A4 opt-in is honored over A8.
+        let (spec, _) = generic_route_expert_iu4(false, false, true, true, true, moe_35b)
+            .expect("the A4 opt-in still binds");
+        assert_eq!(
+            spec.numerics,
+            ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine
+        );
+        // Not asked (non-gfx1201 device, key off): the F32 expert route.
+        assert_eq!(
+            generic_route_expert_iu4(false, false, true, false, false, moe_35b),
+            None
+        );
+        // Not verified symmetric.
+        assert_eq!(
+            generic_route_expert_iu4(false, false, false, false, true, moe_35b),
+            None
+        );
+        // Flash-Next geometry keeps its sealed route and numerics, whatever the verdict.
+        for (symmetric, opted_in, a8_on) in [
+            (true, false, true),
+            (true, true, true),
+            (false, false, true),
+            (true, true, false),
+        ] {
+            assert_eq!(
+                generic_route_expert_iu4(false, false, symmetric, opted_in, a8_on, flash_next),
+                None
+            );
+        }
+        // Slab and stock-FP8 layers are their own routes.
+        assert_eq!(
+            generic_route_expert_iu4(true, false, true, false, true, moe_35b),
+            None
+        );
+        assert_eq!(
+            generic_route_expert_iu4(false, true, true, false, true, moe_35b),
+            None
+        );
+        // A geometry the spec refuses binds nothing.
+        let odd = MoeRouteGeometry {
+            routed_intermediate: 200,
+            ..moe_35b
+        };
+        assert_eq!(
+            generic_route_expert_iu4(false, false, true, false, true, odd),
+            None
+        );
+        // The A8 kernels' own launch shapes admit the bound geometry.
+        assert!(rdna_compute::qwen4_moe_ep_a8::ep_a8_gate_up_shape_ok(
+            2 * 512,
+            2048,
+            16,
+            8
+        ));
+        assert!(rdna_compute::qwen4_moe_ep_a8::ep_a8_down_shape_ok(
+            2048, 512, 16, 1
+        ));
+    }
+
+    /// The Q8_0 trunk prefill takes the F16 WMMA GEMM for a MoE geometry the sealed
+    /// Flash-Next kernels do not serve (the 35B) and keeps the F32-exact scalar GEMM for the
+    /// Flash-Next geometry (and for any dense profile).
+    #[test]
+    fn the_q8_trunk_prefill_f16_route_is_declared_only_off_the_flash_next_geometry() {
+        assert!(q8_trunk_prefill_wmma_declared(&config_35b()));
+        assert!(!q8_trunk_prefill_wmma_declared(&compact_test_config()));
+    }
+
+    /// The Full forward scratch plan is geometry-driven: it plans for the 35B at the decode,
+    /// verify and prefill chunk widths with the routed buffers sized from top-8 / 512, and
+    /// the 35B never takes the compact (Flash-Next-only) mode's terms.
+    #[test]
+    fn the_full_scratch_plan_follows_the_35b_geometry() {
+        let config = config_35b();
+        for rows in [1usize, 8, 512, 4096] {
+            let (slots, _) =
+                Qwen4GpuForwardScratch::plan(&config, rows, Qwen4ForwardScratchMode::Full)
+                    .unwrap_or_else(|error| panic!("{rows} rows: {error}"));
+            assert_eq!(slots.len(), ScratchField::COUNT);
+            let elements = |field: ScratchField| slots[field as usize].elements;
+            assert_eq!(elements(ScratchField::RouterLogits), rows * 256);
+            assert_eq!(elements(ScratchField::MoeTopkWeights), rows * 8);
+            assert_eq!(elements(ScratchField::MoeRotBatch), rows * 8 * 512);
+            assert_eq!(elements(ScratchField::MoeDownExpanded), rows * 8 * 2048);
+            assert_eq!(elements(ScratchField::HcLow), rows * 256);
+            assert_eq!(elements(ScratchField::Streams), rows * 4 * 2048);
+            assert_eq!(elements(ScratchField::GdnA), rows * 32);
+        }
+        assert!(
+            Qwen4GpuForwardScratch::device_bytes(&config, 512, Qwen4ForwardScratchMode::Full)
+                .is_ok()
+        );
+        let terms = CompactScratchTerms {
+            exact_gfx1201: true,
+            sym_iu4_requested: true,
+            source_symmetric: true,
+            source_slab: false,
+            ple_key_value_bf16: true,
+            flash_next_profile: config.profile.is_packed_flash_next(),
+        };
+        assert_eq!(terms.mode(), Qwen4ForwardScratchMode::Full);
     }
 }

@@ -421,9 +421,8 @@ impl ContinuousBatchScheduler {
 
     /// Commit a ready lane while retaining its keyed terminal registry entry.
     ///
-    /// Continuous-batch callers use this when a staged `done` still needs to
-    /// claim the request-owned terminal slot. They must clear the entry after
-    /// the terminal writer has claimed and emitted the envelope.
+    /// For a staged `done`, claim the request-owned terminal slot, retire
+    /// the matching registry entry, then publish the envelope.
     pub fn commit_lane_retain_terminal(
         &mut self,
         lane: usize,
@@ -911,13 +910,14 @@ pub struct VmmBatchParams {
 pub fn parse_vmm_batch_params(params: Option<&serde_json::Value>) -> Option<VmmBatchParams> {
     let v = params?.get("serve_vmm_batch")?;
     let flag = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
-    let num = |k: &str, d: u64| v.get(k).and_then(|x| x.as_u64()).unwrap_or(d) as usize;
+    let num = |k: &str, d: u64| v.get(k).and_then(|x| x.as_u64()).unwrap_or(d);
     Some(VmmBatchParams {
         spec: flag("spec", true),
         nonexact: flag("nonexact", false),
         sampled: flag("sampled", false),
-        max_batch_tokens: num("max_batch_tokens", 4096).max(1),
-        prefill_min_tokens: num("prefill_min_tokens", 1).max(1),
+        max_batch_tokens: num("max_batch_tokens", 4096)
+            .clamp(1, hipfire_config::MAX_SERVE_BATCH_TOKENS) as usize,
+        prefill_min_tokens: num("prefill_min_tokens", 1).max(1) as usize,
     })
 }
 
@@ -1403,5 +1403,20 @@ mod request_seed_tests {
         // raw client reusing (id, attempt_id) across cohorts never replays.
         let k = key("cb-reuse", 1);
         assert_ne!(request_rng_u64(&k, None), request_rng_u64(&k, None));
+    }
+}
+
+#[cfg(test)]
+mod vmm_batch_params_tests {
+    use super::*;
+
+    #[test]
+    fn wire_row_budget_respects_config_bounds() {
+        let max = hipfire_config::MAX_SERVE_BATCH_TOKENS;
+        for (requested, expected) in [(0, 1), (2, 2), (max, max), (u64::MAX, max)] {
+            let params = serde_json::json!({"serve_vmm_batch": {"max_batch_tokens": requested}});
+            let parsed = parse_vmm_batch_params(Some(&params)).unwrap();
+            assert_eq!(parsed.max_batch_tokens, expected as usize);
+        }
     }
 }

@@ -232,6 +232,7 @@ developer_callsite	*	HIPFIRE_GDN_SCAN_OUT#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_GDN_SCAN_OUT_EMU#developer_var=is_err
 developer_callsite	*	HIPFIRE_GDN_SCAN_OUT_EMU#developer_var=is_ok
 developer_callsite	*	HIPFIRE_GDN_SCAN_OUT_EMU#developer_var=ok
+developer_callsite	*	HIPFIRE_GEMMA4_EAGLE#developer_var=ok.as_deref.!=Some("1")
 developer_callsite	*	HIPFIRE_GEMMA4_EAGLE#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	HIPFIRE_GEMMA4_LOGIT_TRACE_DIR#developer_var_os=-
 developer_callsite	*	HIPFIRE_GEMMA4_LOGIT_TRACE_FULL_STEPS#developer_var=unwrap_or_default
@@ -331,9 +332,18 @@ developer_callsite	*	HIPFIRE_HC_CTRL_T1024#developer_bool=false
 developer_callsite	*	HIPFIRE_HIPCC#developer_var_os=filter.map
 developer_callsite	*	HIPFIRE_HIP_WAIT#developer_var=-
 developer_callsite	*	HIPFIRE_IMG_PROFILE#developer_var=is_ok_and
+developer_callsite	*	HIPFIRE_INKLING2_OWNED_DECODE#developer_var=ok.as_deref
+developer_callsite	*	HIPFIRE_INKLING_DFLASH2_MANIFEST#developer_var=ok.filter.or_else
+developer_callsite	*	HIPFIRE_INK_PF_DN_V2#developer_bool=true
+developer_callsite	*	HIPFIRE_INK_PF_GU_V2#developer_bool=true
 developer_callsite	*	HIPFIRE_JIT_JOBS#developer_var=ok
 developer_callsite	*	HIPFIRE_JIT_JOBS#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_KV_V#developer_var=ok
+developer_callsite	*	HIPFIRE_LAB_INKLING2_HALO_ROUTER_PM#developer_var=ok.as_deref
+developer_callsite	*	HIPFIRE_LAB_INKLING2_OWNED_CORPUS#developer_var_os=filter
+developer_callsite	*	HIPFIRE_LAB_INKLING2_OWNED_LEDGER#developer_var=as_deref.==Ok("1")
+developer_callsite	*	HIPFIRE_LAB_INKLING2_OWNED_SELFCHECK_PLANT#developer_var=ok
+developer_callsite	*	HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_LAB_MTP_DRAFT_TRACE#developer_var=ok.filter
 developer_callsite	*	HIPFIRE_LAB_MTP_EXPERT_TRACE#developer_var=-
 developer_callsite	*	HIPFIRE_LAB_MTP_ROUNDS_PROBE_DIR#developer_var=is_ok_and
@@ -341,6 +351,7 @@ developer_callsite	*	HIPFIRE_LAB_MTP_ROUNDS_PROBE_DIR#developer_var=map_err
 developer_callsite	*	HIPFIRE_LAB_MTP_ROUNDS_PROBE_MAX#developer_var=ok.and_then.unwrap_or(usize::MAX)
 developer_callsite	*	HIPFIRE_LAB_MTP_ROUNDS_PROBE_REPS#developer_var=ok.and_then.unwrap_or(0)
 developer_callsite	*	HIPFIRE_LAB_MTP_STALE_FILL#developer_var=ok
+developer_callsite	*	HIPFIRE_LAB_PLANT_WRONG_HALF_TAPE#developer_bool=false
 developer_callsite	*	HIPFIRE_LANE_ADMIT_COALESCE_MS#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_LAUNCH_DUMP#developer_var=ok.and_then.unwrap_or(0)
 developer_callsite	*	HIPFIRE_LDS_EPI_DIRECT#developer_var=as_deref.==Ok("1")
@@ -468,6 +479,7 @@ developer_callsite	*	HIPFIRE_QWEN4_D2_DEFAULT#developer_typed_bool=-
 developer_callsite	*	HIPFIRE_QWEN4_DECODE_SHARE_LOG#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_DECODE_SHARE_SYNC#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_DECODE_SHARE_VERIFY#developer_bool=false
+developer_callsite	*	HIPFIRE_QWEN4_DFLASH2_RANK_HEAD#developer_typed_bool=-
 developer_callsite	*	HIPFIRE_QWEN4_EP_LANE_AR_FLOOR#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_EP_SAMPLED_WIDE_VERIFY#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_EP_TAIL_BORROW_LOG#developer_bool=false
@@ -499,7 +511,6 @@ developer_callsite	*	HIPFIRE_QWEN4_G942_QSA_ROW_IMAGE#developer_var=-
 developer_callsite	*	HIPFIRE_QWEN4_G942_ROWS16_GRID_IMAGE#developer_var=-
 developer_callsite	*	HIPFIRE_QWEN4_GDN_PREFILL#developer_var=unwrap_or_default
 developer_callsite	*	HIPFIRE_QWEN4_LANES_ON_D2#developer_bool=false
-developer_callsite	*	HIPFIRE_QWEN4_LANE_COMMIT_FILL#developer_bool=true
 developer_callsite	*	HIPFIRE_QWEN4_LANE_COPY_LANES#developer_var=ok.and_then.unwrap_or(COPY_WIDE_LANES)
 developer_callsite	*	HIPFIRE_QWEN4_LANE_COST_TRACE#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_LANE_LAB_ROUTES#developer_var=as_deref.map
@@ -517,6 +528,7 @@ developer_callsite	*	HIPFIRE_QWEN4_MOE_DOWN_C8_PM_BLOCKS#developer_var=ok.and_th
 developer_callsite	*	HIPFIRE_QWEN4_MOE_EP_A8_NT#developer_var=ok.and_then
 developer_callsite	*	HIPFIRE_QWEN4_MOE_GU_C8_PM_BLOCKS#developer_var=ok.and_then.map
 developer_callsite	*	HIPFIRE_QWEN4_MOE_SYM_DOWN_RR#developer_var=ok.as_deref
+developer_callsite	*	HIPFIRE_QWEN4_MOE_WMMA_CHAIN#developer_typed_bool=-
 developer_callsite	*	HIPFIRE_QWEN4_MTP_DERIVED_K#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_QWEN4_MTP_DEVICE_ACCEPT#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_QWEN4_MTP_G942_DEPTH#developer_var=ok.as_deref
@@ -555,6 +567,9 @@ developer_callsite	*	HIPFIRE_QWEN4_TRUNK_IU4#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_QWEN4_TRUNK_OVERLAY#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_QWEN4_TRUNK_TIER#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_QWEN4_TURN_SNAPSHOTS#developer_bool=false
+developer_callsite	*	HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP#developer_var=ok.and_then.unwrap_or(1)
+developer_callsite	*	HIPFIRE_QWEN4_VERIFY_TAPE_ROUTES#developer_var=map_or(true, |value| value != "0")
+developer_callsite	*	HIPFIRE_QWEN4_VERIFY_TAPE_ROWS#developer_var=ok
 developer_callsite	*	HIPFIRE_QWEN4_WIDE_GROUPED_DOWN#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_WIDE_GROUPED_MOE#developer_bool=false
 developer_callsite	*	HIPFIRE_QWEN4_WIDE_VERIFY_ROWS#developer_var=ok.as_deref
@@ -596,6 +611,7 @@ developer_callsite	*	HIPFIRE_SLOTS_PAGED_PAGES#developer_var=ok.and_then
 developer_callsite	*	HIPFIRE_SPEC_PHASES#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	HIPFIRE_SPEC_RETIRE#developer_var=is_ok
 developer_callsite	*	HIPFIRE_SPEC_RETIRE#developer_var=ok
+developer_callsite	*	HIPFIRE_SPEC_RETIRE#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_STATE_QUANT#developer_var=unwrap_or_default
 developer_callsite	*	HIPFIRE_STEADY_READBACK_PINNED#developer_bool=true
 developer_callsite	*	HIPFIRE_TARGET_ARCH#developer_var=ok.filter.unwrap_or(detected_arch)

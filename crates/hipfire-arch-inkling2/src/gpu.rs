@@ -11,7 +11,8 @@
 //!
 //! Load path mirrors `hipfire-arch-cohere2moe` (`load_wt` / `wt_from_raw` /
 //! `load_f32` / `LoadTransaction`): quantized tensors stay packed on the GPU,
-//! one-dimensional keeps land as F32, and a mid-load failure frees everything
+//! one-dimensional keeps land as F32, the loop controllers stay their on-disk F16
+//! halves (`load_f16_compact`), and a mid-load failure frees everything
 //! already allocated via [`LoadTx`]'s `Drop`.
 //!
 //! Binding decisions from the brief (do not "simplify" these away):
@@ -129,8 +130,16 @@ pub fn swa_window_len(pos: usize, rows: usize) -> usize {
 /// plus the relative-bias distances, both read from the position tags (the
 /// slot index no longer implies position once the ring wraps). Fails closed
 /// on a tag mismatch (out-of-order write) instead of mis-addressing keys.
+///
+/// `staged_from`: keys at positions `>= staged_from` are the rows of the step
+/// in flight. Their tags are published only after the whole step succeeded
+/// ([`Inkling2GpuState::commit_step_rows`]), so they are not read from `tags`:
+/// each such key carries its own position by construction (the step writes its
+/// rows in order). Every earlier key is checked against the committed tags.
+/// `usize::MAX` = nothing staged.
 pub fn swa_gather_map(
     tags: &[u32],
+    staged_from: usize,
     pos: usize,
     rows: usize,
 ) -> Result<(Vec<i32>, Vec<i32>), String> {
@@ -150,11 +159,13 @@ pub fn swa_gather_map(
     for k in 0..n_kv {
         let key_pos = start + k;
         let slot = swa_slot(key_pos, rows);
-        let tag = tags[slot] as usize;
-        if tag != key_pos {
-            return Err(format!(
-                "inkling2: SWA tag mismatch at slot {slot}: tag {tag} != key_pos {key_pos}"
-            ));
+        if key_pos < staged_from {
+            let tag = tags[slot] as usize;
+            if tag != key_pos {
+                return Err(format!(
+                    "inkling2: SWA tag mismatch at slot {slot}: tag {tag} != key_pos {key_pos}"
+                ));
+            }
         }
         slots.push(slot as i32);
         dists.push((pos - key_pos) as i32);
@@ -168,8 +179,10 @@ pub const VRAM_SLACK_BYTES: u64 = 128 << 20;
 // ── Load helpers (cohere2moe shape) ───────────────────────────────────────
 
 /// Quant type -> GPU dtype. cohere2moe's table plus `44 => MQ4G256V2` (every
-/// dense tensor in `inkling2-mini-mq4.hfq`) and `47 => MQ6G256V2` (admitted,
-/// unused by this artifact).
+/// dense tensor in `inkling2-mini-mq4.hfq`), `47 => MQ6G256V2` (admitted,
+/// unused by this artifact) and `49 => MQ3G256V2` (symmetric qt49: admitted for
+/// the routed-expert gate_up of the typed layout only, [`wt_from_raw`] refuses it
+/// by tensor name anywhere else).
 fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
     match qt {
         1 => Ok(DType::F16),
@@ -187,6 +200,7 @@ fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
         30 => Ok(DType::MQ4G256Lloyd),
         44 => Ok(DType::MQ4G256V2),
         47 => Ok(DType::MQ6G256V2),
+        49 => Ok(DType::MQ3G256V2),
         other => Err(format!("inkling2: unsupported quant_type {other}")),
     }
 }
@@ -209,6 +223,7 @@ fn encoded_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
         | DType::MQ2G256Lloyd
         | DType::MQ3G256Lloyd
         | DType::MQ4G256Lloyd => 256,
+        DType::MQ3G256V2 => 256,
         other => return Err(format!("inkling2: no encoded row formula for {other:?}")),
     };
     if k % group_k != 0 {
@@ -216,13 +231,57 @@ fn encoded_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
             "{dtype:?} weights require K divisible by {group_k}, got K={k}"
         ));
     }
+    if dtype == DType::MQ3G256V2 {
+        // `DType::row_bytes` has no MQ3G256V2 arm: 104 B per 256-group.
+        return Ok(k / 256 * rdna_compute::MQ3G256V2_GROUP_BYTES);
+    }
     dtype
         .row_bytes(k)
         .ok_or_else(|| format!("{dtype:?} encoded row byte length for K={k} overflows"))
 }
 
+/// Repack equal-length qt49 wire tensors into the GPU layout (`moe_grouped_qt49_a8::repack_planes`), one tensor after
+/// the other in `out` (resized to `wires.len()` tensors; the buffer is reused across layers), across threads: the
+/// repack is ~4 GB/s per core and a full 3-bit gate/up load is several GB.
+fn repack_qt49_tensors(wires: &[&[u8]], out: &mut Vec<u8>) -> Result<(), String> {
+    let Some(first) = wires.first() else {
+        out.clear();
+        return Ok(());
+    };
+    let per = first.len();
+    if per == 0
+        || per % rdna_compute::MQ3G256V2_GROUP_BYTES != 0
+        || wires.iter().any(|w| w.len() != per)
+    {
+        return Err(format!(
+            "inkling2: qt49 tensors must all be whole {}-byte-group tensors of {per} bytes",
+            rdna_compute::MQ3G256V2_GROUP_BYTES
+        ));
+    }
+    out.resize(per * wires.len(), 0);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |p| p.get())
+        .clamp(1, 16)
+        .min(wires.len());
+    let per_thread = wires.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        for (ws, os) in wires
+            .chunks(per_thread)
+            .zip(out.chunks_mut(per_thread * per))
+        {
+            s.spawn(move || {
+                for (w, o) in ws.iter().zip(os.chunks_mut(per)) {
+                    rdna_compute::moe_grouped_qt49_a8::repack_planes(w, o);
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
 /// Validate + upload one packed tensor. Returns the weight and the exact GPU
-/// bytes (the accounting source of truth, not allocator rounding).
+/// bytes (the accounting source of truth, not allocator rounding). A qt49 tensor is uploaded in the
+/// GPU layout (`moe_grouped_qt49_a8::repack_planes` of the wire bytes, same length).
 fn wt_from_raw(
     gpu: &mut Gpu,
     name: &str,
@@ -231,7 +290,26 @@ fn wt_from_raw(
     m: usize,
     k: usize,
 ) -> Result<(WeightTensor, u64), String> {
+    wt_from_raw_in(gpu, name, qt, data, None, m, k)
+}
+
+/// [`wt_from_raw`] with the qt49 GPU-layout bytes already repacked by the caller (`qt49_planes`, same length as
+/// `data`: a slice of [`repack_qt49_tensors`]); `None` repacks `data` here. Ignored for every other wire type.
+fn wt_from_raw_in(
+    gpu: &mut Gpu,
+    name: &str,
+    qt: u8,
+    data: &[u8],
+    qt49_planes: Option<&[u8]>,
+    m: usize,
+    k: usize,
+) -> Result<(WeightTensor, u64), String> {
     let dtype = dtype_for_quant_type(qt)?;
+    if dtype == DType::MQ3G256V2 && crate::weights::routed_gate_up_unit(name).is_none() {
+        return Err(format!(
+            "inkling2: {name} is qt49; qt49 is admitted only for routed-expert gate_up tensors"
+        ));
+    }
     let row_stride = encoded_row_bytes(dtype, k)?;
     let expected = row_stride
         .checked_mul(m)
@@ -242,8 +320,26 @@ fn wt_from_raw(
             data.len()
         ));
     }
+    let repacked: Vec<u8>;
+    let device_bytes: &[u8] = match (dtype, qt49_planes) {
+        (DType::MQ3G256V2, Some(p)) if p.len() == data.len() => p,
+        (DType::MQ3G256V2, Some(p)) => {
+            return Err(format!(
+                "inkling2: {name} repacked qt49 bytes {} != {} wire bytes",
+                p.len(),
+                data.len()
+            ))
+        }
+        (DType::MQ3G256V2, None) => {
+            let mut v = vec![0u8; data.len()];
+            rdna_compute::moe_grouped_qt49_a8::repack_planes(data, &mut v);
+            repacked = v;
+            &repacked
+        }
+        _ => data,
+    };
     let buf = gpu
-        .upload_raw(data, &[data.len()])
+        .upload_raw(device_bytes, &[device_bytes.len()])
         .map_err(|e| format!("inkling2: upload {name}: {e:?}"))?;
     Ok((
         WeightTensor {
@@ -301,6 +397,68 @@ fn load_f32(
         .upload_f32(&vals, shape)
         .map_err(|e| format!("inkling2: upload {name}: {e:?}"))?;
     Ok((tensor, bytes))
+}
+
+/// Index of the first non-finite half (`Inf` or `NaN`: exponent field all ones) in little-endian F16
+/// `bytes`, or `None` when every half is finite (`-0` and the subnormals included).
+fn first_non_finite_half(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .chunks_exact(2)
+        .position(|c| u16::from_le_bytes([c[0], c[1]]) & 0x7c00 == 0x7c00)
+}
+
+/// Whether a stored controller tensor is eligible for the compact F16 backing: the stored type is F16
+/// (qt1) with exactly `shape` elements and every half is finite. The compact kernels feed a half as the
+/// hi weight operand with `lo = +0`, which is the hi/lo split of the widened value only for finite
+/// halves. An ineligible tensor fails the load; there is no F32 fallback route.
+fn check_compact_controller(
+    name: &str,
+    quant_type: u8,
+    data: &[u8],
+    shape: &[usize],
+) -> Result<(), String> {
+    if quant_type != 1 {
+        return Err(format!(
+            "inkling2: controller {name} must be F16 (qt1), got qt={quant_type} (no F32 fallback route)"
+        ));
+    }
+    let want: usize = shape.iter().product();
+    if data.len() != want * 2 {
+        return Err(format!(
+            "inkling2: controller {name} has {} bytes, expected {} for {shape:?} F16",
+            data.len(),
+            want * 2
+        ));
+    }
+    if let Some(i) = first_non_finite_half(data) {
+        return Err(format!(
+            "inkling2: controller {name} half {i} is not finite (compact F16 controllers are finite-only)"
+        ));
+    }
+    Ok(())
+}
+
+/// Load one loop-controller tensor as the compact F16 backing: the on-disk halves land in VRAM
+/// verbatim (one `[shape]` buffer per tensor, no F32 copy), and every consumer widens them in
+/// register. Eligibility is [`check_compact_controller`].
+fn load_f16_compact(
+    gpu: &mut Gpu,
+    weights: &Inkling2Weights,
+    name: &str,
+    shape: &[usize],
+) -> Result<(GpuTensor, u64), String> {
+    let t = weights
+        .get(name)
+        .ok_or_else(|| format!("inkling2: missing tensor {name}"))?;
+    check_compact_controller(name, t.info.quant_type, &t.data, shape)?;
+    let tensor = gpu
+        .alloc_weight_tensor(shape, DType::F16)
+        .map_err(|e| format!("inkling2: alloc {name}: {e:?}"))?;
+    if let Err(e) = gpu.hip.memcpy_htod(&tensor.buf, &t.data) {
+        let _ = gpu.free_tensor(tensor);
+        return Err(format!("inkling2: upload {name}: {e:?}"));
+    }
+    Ok((tensor, t.data.len() as u64))
 }
 
 // ── FWHT-256 + MQ4G256V2 repack (down_proj ragged-K) ──────────────────────
@@ -545,6 +703,7 @@ impl Drop for LoadTx {
             return;
         }
         let gpu = unsafe { &mut *self.gpu };
+        let parked_before = gpu.pool_parked_bytes();
         for owner in self.owners.drain(..).rev().flatten() {
             match owner {
                 PendingOwner::Tensor(t) => {
@@ -553,13 +712,31 @@ impl Drop for LoadTx {
                 PendingOwner::Weight(w) => w.free_all(gpu),
             }
         }
+        // The quantized weight uploads (`Gpu::upload_raw`) are direct
+        // `hipMalloc`s that never reclaim the pool (the F32 keeps go through
+        // `alloc_tensor`, which does). A load whose weights are not
+        // slab-packed (allocation registry on, `HIPFIRE_WEIGHT_SLAB=off`, a
+        // plan tape) owns each tensor as its own allocation, and
+        // `free_tensor` parks every one of at most `MAX_PARKED_BYTES` in the
+        // pool instead of returning it to HIP: a rolled-back load (a refused
+        // KV admission, a failed prefill floor) would leave all of its
+        // weights parked, and an in-process retry then could not allocate its
+        // own weights beside them (gfx1100 lab arm: 19,069 MiB parked, the
+        // retry's `hipMalloc` failed in layer 6). A packed load's slab views
+        // are released by the scope close that follows this drop. Return what
+        // the rollback parked to HIP now.
+        if gpu.pool_parked_bytes() > parked_before {
+            gpu.drain_pool();
+        }
     }
 }
 
 // ── Bundle types ──────────────────────────────────────────────────────────
 
 /// One loop controller triple: `down [rank, 2*n_embd]`, `gain`/`forget`
-/// `[n_embd, rank]`, verbatim HFQ layout (matches `oracle::control`).
+/// `[n_embd, rank]`, verbatim HFQ layout (matches `oracle::control`). Every
+/// tensor is the compact F16 backing: the on-disk halves, one buffer each, widened
+/// in register by every consumer (there is no F32 copy).
 pub struct Inkling2Controller {
     pub down: GpuTensor,
     pub gain: GpuTensor,
@@ -595,6 +772,10 @@ impl Inkling2Expert {
 /// the down tail exactly 1.0); the pointer tables are `n_experts` `u64`s of raw
 /// device addresses, in the form the indexed launchers expect.
 pub struct Inkling2XtsLayer {
+    /// Wire dtype of every expert's gate_up buffer of this layer: `MQ4G256V2` (qt44) or
+    /// `MQ3G256V2` (qt49 symmetric, a listed [`crate::config::Qt49Units`] unit). One per
+    /// (layer, site): all 128 experts share it. The down buffers are `MQ4G256V2` always.
+    pub gu_dtype: DType,
     pub gu_awq: GpuTensor,
     pub down_awq: GpuTensor,
     /// entry e -> expert e's `[2*inter, n_embd]` qt44 gate_up buffer.
@@ -1169,8 +1350,31 @@ fn xts_route_capability(
             dense == n,
             experts == n && geometry_ok,
             &inputs,
-            crate::gpu_prefill::PREFILL_ROUTES_DEFAULT,
+            crate::gpu_prefill::prefill_routes_default(&inputs.arch),
         ),
+    }
+}
+
+/// Whether a load that carries qt49 (`MQ3G256V2`) gate_up experts has a route that can run them:
+/// the blocked body's grouped W3A8 core (prefill, and decode through the one-row twin) only.
+/// Not product routes for this artifact, and refused here by name: the scalar prefill + decode loop
+/// (its expanded `xts_expert_stage` has no qt49 GEMV), the row-exact oracle mode (expanded indexed
+/// chain), and the grouped A4 / FP8 / F16 expert tiers (no qt49 kernel; gfx1201-only or weight-only
+/// cores outside the A8 product tier). Pure.
+pub fn qt49_routes_admitted(caps: &XtsRouteCapability) -> Result<(), String> {
+    match caps.prefill {
+        None => Err(
+            "inkling2: qt49 gate_up experts need the blocked A8 expert route, but this device/load has \
+             no blocked prefill (the scalar loop's expanded expert stage has no qt49 kernel)"
+                .to_string(),
+        ),
+        Some(r) if r.experts != hipfire_dispatch::pipeline::PrefillActTier::A8 => Err(format!(
+            "inkling2: qt49 gate_up experts run only the grouped W3A8 core, but the expert tier resolved to \
+             {:?} (the grouped A4 / FP8 / F16 cores have no qt49 kernel; leave the \
+             HIPFIRE_IU4_PREFILL / HIPFIRE_MOE_SYM_IU4 knobs at their defaults)",
+            r.experts
+        )),
+        Some(_) => Ok(()),
     }
 }
 
@@ -1363,9 +1567,11 @@ pub struct Inkling2GpuState {
     pub fa2_oacc: GpuTensor,
     /// Read-only full-attention τ table of this load: `[max_seq - log_floor]`
     /// F32, entry `i` = [`Inkling2Config::full_attention_tau`]`(log_floor + i)`.
-    /// `None` when every position sits below the floor (no non-unit row).
-    /// Built once at load, never re-uploaded per step; recorded decode tapes
-    /// bind its address (released before it).
+    /// `None` when every position sits below the floor (no non-unit row;
+    /// [`OwnedCapClass::AtOrBelowFloor`]). An exact-size allocation of its own,
+    /// never a weight-slab view ([`upload_tau_table`]). Built once at load,
+    /// never re-uploaded per step; recorded decode tapes bind its address
+    /// (released before it).
     pub tau_table: Option<GpuTensor>,
     /// `log_floor` of [`Self::tau_table`].
     pub tau_floor: u32,
@@ -1401,6 +1607,19 @@ pub struct Inkling2GpuState {
     /// A request's spec target moves it out for the request and back at its
     /// end.
     pub spec_window: Option<crate::spec_target::verify_window::VerifyWindow>,
+    /// The engine-loop manifest of this state: per visit slot its KV rows and
+    /// its conv history ([`crate::mesh_family`]).
+    pub mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
+    /// The host logits row of the engine loop's epochs, reused per epoch.
+    pub engine_logits: Vec<f32>,
+    /// The engine loop's prompt snapshot cache ([`crate::session`]); `None`
+    /// when the load attached none.
+    pub session: Option<hipfire_runtime::session_cache::SessionDriver>,
+    /// The engine loop's staged lanes ([`crate::lanes`]); `None` without.
+    pub lanes: Option<crate::lanes::Inkling2Lanes>,
+    /// Lab fault seam ([`Self::lab_plant_eager_fault`]): `(pos, visit)`.
+    #[cfg(any(test, feature = "lab"))]
+    planted_eager_fault: Option<(usize, usize)>,
 }
 
 /// Device memory a load keeps free past its KV state: the blocked prefill's
@@ -1438,6 +1657,66 @@ fn device_alloc_bytes(bytes: u64) -> u64 {
     }
 }
 
+/// The two shapes of the decode program a load builds, by KV capacity. Every other fact the capacity carries
+/// (the plane extents, the τ table length, the ring row counts, the FA2 grid width) is a kernel argument or a
+/// binding size, none of which the mixed-profile digest (`railgun::g4::mixed_profile_digest`) covers, so the
+/// program digest of a bucket depends on the capacity through this class alone (census:
+/// `receipts/g4mixed/capdigest`). The class is a pure function of `(max_seq, log_floor)` and is closed: every
+/// `max_seq` of a load (`1..=INKLING2_NATIVE_CONTEXT`) has exactly one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OwnedCapClass {
+    /// `max_seq <= log_floor`: no position has a non-unit τ, the load has no τ table, and the fused attention
+    /// producers of the full visits take a null τ operand (no effect on it in the program).
+    AtOrBelowFloor,
+    /// `max_seq > log_floor`: the load has a τ table (an allocation of its own, [`upload_tau_table`]) that every
+    /// full-attention producer reads: one more read-only resource and one more read effect on each of the 8
+    /// full-attention nodes.
+    AboveFloor,
+}
+
+impl OwnedCapClass {
+    /// Stable name (the census and the inventory tool print it).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AtOrBelowFloor => "at-or-below-floor",
+            Self::AboveFloor => "above-floor",
+        }
+    }
+}
+
+/// The [`OwnedCapClass`] of a load of `max_seq` rows on a model whose τ floor is `log_floor`
+/// ([`Inkling2Config::log_floor`]). The τ table exists exactly when this is [`OwnedCapClass::AboveFloor`].
+pub const fn owned_cap_class(max_seq: usize, log_floor: usize) -> OwnedCapClass {
+    if max_seq > log_floor {
+        OwnedCapClass::AboveFloor
+    } else {
+        OwnedCapClass::AtOrBelowFloor
+    }
+}
+
+/// Upload the full-attention τ table as an allocation of its own: an exact-size device allocation, never a
+/// weight-slab view. The owned decode program identifies a resource by its probed allocation, so a view names
+/// the weight slab it was packed into: a table of `4 * (max_seq - log_floor)` bytes went to a slab chosen by
+/// its size (a few bytes, caps just above the floor: the last slab, which also holds the head weights, so the
+/// τ operand and the head's reads were one resource; 96 KiB at cap 32,768: the slab of an earlier layer), and
+/// the program digest followed the capacity through that packing. An allocation of its own is one resource
+/// of its own at every capacity.
+fn upload_tau_table(gpu: &mut Gpu, vals: &[f32]) -> Result<GpuTensor, String> {
+    let t = gpu
+        .alloc_tensor_exact(&[vals.len()], DType::F32)
+        .map_err(|e| format!("{e:?}"))?;
+    if t.buf.is_slab_view() {
+        let _ = gpu.free_tensor(t);
+        return Err("the tau table allocation is a weight-slab view".into());
+    }
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    if let Err(e) = gpu.hip.memcpy_htod(&t.buf, &bytes) {
+        let _ = gpu.free_tensor(t);
+        return Err(format!("{e:?}"));
+    }
+    Ok(t)
+}
+
 /// Device bytes of the per-visit state at `max_seq`: K+V of every visit
 /// (global visits `max_seq` rows, SWA rings `min(max_seq, 1024)`), conv states
 /// and the τ table, in u64. F16: one `[rows, head_dim]` plane per KV head and
@@ -1463,6 +1742,91 @@ pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize, codec: Inkling2KvCod
     let conv = (cfg.loop_cfg.n_slot() * (cfg.conv_kernel - 1) * INKLING2_CONV_WIDTH * 4) as u64;
     let tau = device_alloc_bytes(max_seq.saturating_sub(cfg.log_floor) as u64 * 4);
     planes + conv + tau
+}
+
+/// Outcome of [`plan_kv_admission`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KvAdmission {
+    /// The state fits the device's free memory as HIP reports it.
+    Fits,
+    /// The state fits only when the pool-parked bytes are counted free. The
+    /// planes of a Q8 state ([`alloc_q8_plane`]: an exact `hipMalloc`) do not
+    /// reclaim the pool (the F16 planes and the τ table go through the pool
+    /// allocator, which drains on out-of-memory), so the caller returns the
+    /// pool to HIP before the first allocation and re-plans against what HIP
+    /// then reports (see [`plan_kv_admission`] with nothing parked).
+    FitsAfterDrain,
+    /// Over the budget: the largest `max_seq` the same budget admits.
+    Refused(KvRefusal),
+}
+
+/// A refused KV admission (the figures of the load refusal message).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KvRefusal {
+    /// State bytes the request needs.
+    pub need: u64,
+    /// Free device bytes less the working reserve.
+    pub budget: u64,
+    /// The working reserve ([`state_reserve_bytes`]).
+    pub reserve: u64,
+    /// Largest `max_seq` whose state fits the budget (0 when none does).
+    pub reachable: usize,
+}
+
+impl KvRefusal {
+    /// The load refusal. The tail `this device admits max_seq <= N` is parsed
+    /// by the capacity harness (`tests/longctx_cap_hw.rs`).
+    pub(crate) fn message(&self, max_seq: usize) -> String {
+        format!(
+            "inkling2: max_seq {max_seq} needs {} MiB of KV state, over the {} MiB free after weights less the {} MiB working reserve; this device admits max_seq <= {}",
+            self.need >> 20,
+            self.budget >> 20,
+            self.reserve >> 20,
+            self.reachable
+        )
+    }
+}
+
+/// KV admission of `max_seq` rows against `device_free` bytes (HIP's free
+/// figure after the weights are resident, whatever their layout: a packed
+/// load and an unpacked one, e.g. with the allocation registry on, leave
+/// different free memory and are priced by what HIP reports) and
+/// `pool_parked` bytes parked in the pool, with `reserve` kept free for the
+/// prefill scratch, the decode arena and the pool. `state_bytes(rows)` is the
+/// state's device bytes at `rows`; it grows with `rows`.
+pub(crate) fn plan_kv_admission(
+    max_seq: usize,
+    device_free: u64,
+    pool_parked: u64,
+    reserve: u64,
+    state_bytes: impl Fn(usize) -> u64,
+) -> KvAdmission {
+    let need = state_bytes(max_seq);
+    if need <= device_free.saturating_sub(reserve) {
+        return KvAdmission::Fits;
+    }
+    let budget = device_free
+        .saturating_add(pool_parked)
+        .saturating_sub(reserve);
+    if need <= budget {
+        return KvAdmission::FitsAfterDrain;
+    }
+    // Bytes grow with rows: binary search the largest fit.
+    let (mut lo, mut hi) = (0usize, max_seq);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if state_bytes(mid) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    KvAdmission::Refused(KvRefusal {
+        need,
+        budget,
+        reserve,
+        reachable: lo,
+    })
 }
 
 /// One Q8_0 KV plane of exactly `bytes` (a whole number of 1088 B rows: the Q8
@@ -1524,30 +1888,32 @@ impl Inkling2GpuState {
         // must fit the device's free memory with the working reserve left for
         // prefill scratch, the decode arena and the pool. Refused with the
         // requested and reachable rows instead of failing mid-allocation.
-        let need = kv_state_bytes(cfg, max_seq, kv_codec);
+        let reserve = state_reserve_bytes(cfg);
         if let Ok((free, _)) = gpu.device_mem_info() {
-            // Pool-parked buffers count as used to HIP but are returned to
-            // it before any allocation fails: they are free for this state.
-            let free = free as u64 + gpu.pool_parked_bytes() as u64;
-            let reserve = state_reserve_bytes(cfg);
-            let budget = free.saturating_sub(reserve);
-            if need > budget {
-                // Bytes grow with rows: binary search the largest fit.
-                let (mut lo, mut hi) = (0usize, max_seq);
-                while lo < hi {
-                    let mid = lo + (hi - lo).div_ceil(2);
-                    if kv_state_bytes(cfg, mid, kv_codec) <= budget {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
+            let state_bytes = |rows: usize| kv_state_bytes(cfg, rows, kv_codec);
+            let mut plan = plan_kv_admission(
+                max_seq,
+                free as u64,
+                gpu.pool_parked_bytes() as u64,
+                reserve,
+                &state_bytes,
+            );
+            if plan == KvAdmission::FitsAfterDrain {
+                // Admitted on the pool-parked bytes: return them to HIP
+                // before the first allocation (the exact Q8 planes allocate
+                // straight from HIP and cannot reclaim the pool; the pooled
+                // F16 planes and the τ table could), then admit against what
+                // HIP reports with nothing parked.
+                gpu.drain_pool();
+                plan = match gpu.device_mem_info() {
+                    Ok((free, _)) => {
+                        plan_kv_admission(max_seq, free as u64, 0, reserve, &state_bytes)
                     }
-                }
-                return Err(format!(
-                    "inkling2: max_seq {max_seq} needs {} MiB of KV state, over the {} MiB free after weights less the {} MiB working reserve; this device admits max_seq <= {lo}",
-                    need >> 20,
-                    budget >> 20,
-                    reserve >> 20
-                ));
+                    Err(_) => KvAdmission::Fits,
+                };
+            }
+            if let KvAdmission::Refused(refusal) = plan {
+                return Err(refusal.message(max_seq));
             }
         }
         let mut k_cache = Vec::with_capacity(n_slot);
@@ -1687,17 +2053,17 @@ impl Inkling2GpuState {
                 return Err(format!("inkling2: invalid log_floor {}", cfg.log_floor));
             }
         };
-        let tau_table = if max_seq > cfg.log_floor {
+        let tau_table = if owned_cap_class(max_seq, cfg.log_floor) == OwnedCapClass::AboveFloor {
             let vals: Vec<f32> = (cfg.log_floor..max_seq)
                 .map(|p| cfg.full_attention_tau(p))
                 .collect();
-            match gpu.upload_f32(&vals, &[vals.len()]) {
+            match upload_tau_table(gpu, &vals) {
                 Ok(t) => Some(t),
                 Err(e) => {
                     let _ = gpu.free_tensor(fa2_lse);
                     let _ = gpu.free_tensor(fa2_oacc);
                     free_partial(&mut k_cache, &mut v_cache, &mut conv, gpu);
-                    return Err(format!("inkling2: tau table upload: {e:?}"));
+                    return Err(format!("inkling2: tau table upload: {e}"));
                 }
             }
         } else {
@@ -1727,6 +2093,12 @@ impl Inkling2GpuState {
             verify_open: false,
             decode_health: DecodeHealthLatch::default(),
             spec_window: None,
+            mesh_state: crate::mesh_family::inkling2_state_manifest(cfg, kv_codec.name()),
+            engine_logits: Vec::new(),
+            session: None,
+            lanes: None,
+            #[cfg(any(test, feature = "lab"))]
+            planted_eager_fault: None,
         })
     }
 
@@ -1765,6 +2137,9 @@ impl Inkling2GpuState {
         }
         self.decode_health.cleared_by_reset();
         self.seq_pos = 0;
+        if let Some(serve) = self.decode_serve.as_mut() {
+            serve.reset_session();
+        }
         Ok(())
     }
 
@@ -1787,6 +2162,80 @@ impl Inkling2GpuState {
     /// Retirement could not be proven (a join or release failed).
     pub fn latch_decode_quarantined(&mut self, reason: impl Into<String>) {
         self.decode_health.quarantine(reason);
+    }
+
+    /// Swap the per-request state (KV planes, conv histories, cursors, tags,
+    /// `seq_pos` and decode health) with `other`, a state of the same shape:
+    /// the load's scratch, arena and serve state stay where they are
+    /// ([`crate::lanes`]).
+    pub(crate) fn swap_request_state(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.k_cache, &mut other.k_cache);
+        std::mem::swap(&mut self.v_cache, &mut other.v_cache);
+        std::mem::swap(&mut self.conv, &mut other.conv);
+        std::mem::swap(&mut self.visit_cap, &mut other.visit_cap);
+        std::mem::swap(&mut self.visit_pos_tags, &mut other.visit_pos_tags);
+        std::mem::swap(&mut self.seq_pos, &mut other.seq_pos);
+        std::mem::swap(&mut self.decode_health, &mut other.decode_health);
+    }
+
+    /// Publish the host cursors of a successful eager step of `n` rows from
+    /// `p`, every visit at once: the trailing `min(n, ring)` rows' position
+    /// tags (slot `pos % ring`), the KV cursor `p + n` and `seq_pos`. The ONE
+    /// publication site of the stock eager decode and prefill: no visit moves a
+    /// tag, cursor or `seq_pos` while the step runs (a failed step leaves them
+    /// as it found them, and latches [`DecodeHealth::NeedsReset`]), exactly as
+    /// [`crate::decode_step::finish_decode_step`] does for the frozen body.
+    pub(crate) fn commit_step_rows(&mut self, p: usize, n: usize) {
+        for v in 0..self.visit_rows.len() {
+            let ring = self.visit_rows[v];
+            for i in n.saturating_sub(ring)..n {
+                let pos = p + i;
+                self.visit_pos_tags[v][pos % ring] = pos as u32;
+            }
+            self.visit_cap[v] = p + n;
+        }
+        self.seq_pos = p + n;
+    }
+
+    /// Lab fault seam (compiled only under `cfg(test)` / the `lab` feature; the
+    /// product build has none): the next eager step (scalar, blocked or
+    /// row-exact; decode or prefill) whose rows cover `pos` fails as visit
+    /// `visit` begins, after the visits before it have written their KV rows and
+    /// conv state. One-shot.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn lab_plant_eager_fault(&mut self, pos: usize, visit: usize) {
+        self.planted_eager_fault = Some((pos, visit));
+    }
+
+    /// Fails with the planted fault if one is armed for this visit of the step
+    /// of `n` rows from `p`.
+    #[cfg(any(test, feature = "lab"))]
+    pub(crate) fn eager_fault_check(
+        &mut self,
+        p: usize,
+        n: usize,
+        visit: usize,
+    ) -> Result<(), String> {
+        match self.planted_eager_fault {
+            Some((pos, v)) if v == visit && (p..p + n).contains(&pos) => {
+                self.planted_eager_fault = None;
+                Err(format!(
+                    "inkling2 eager: planted host fault at pos {pos}, visit {visit}"
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "lab")))]
+    #[inline(always)]
+    pub(crate) fn eager_fault_check(
+        &mut self,
+        _p: usize,
+        _n: usize,
+        _visit: usize,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     /// A state with no device memory, for CPU tests of the decode gates. Its
@@ -1817,10 +2266,21 @@ impl Inkling2GpuState {
             verify_open: false,
             decode_health: DecodeHealthLatch::default(),
             spec_window: None,
+            mesh_state: Vec::new(),
+            engine_logits: Vec::new(),
+            session: None,
+            lanes: None,
+            planted_eager_fault: None,
         }
     }
 
     pub fn free_gpu(mut self, gpu: &mut Gpu) {
+        if let Some(lanes) = self.lanes.take() {
+            lanes.free_gpu(gpu);
+        }
+        if let Some(mut session) = self.session.take() {
+            session.clear(gpu);
+        }
         if let Some(mut s) = self.decode_serve.take() {
             if !s.release(gpu) {
                 // Retirement of a retained PM4 submission is unproven: the
@@ -1958,6 +2418,7 @@ impl Drop for SymFlagGuard {
 
 /// Transaction slots of one XTS layer's decode tables (see [`Inkling2XtsLayer`]).
 struct XtsTableSlots {
+    gu_dtype: DType,
     gu_awq: usize,
     down_awq: usize,
     gu_ptrs: usize,
@@ -2016,10 +2477,41 @@ fn xts_attach_awq(
     Ok(())
 }
 
-/// Upload one XTS layer's routed experts directly (qt44 gate_up `[2*inter, e]`,
-/// qt44 down `[e, phys]` row stride 680 B, NO repack) plus the per-expert F32
-/// AWQ vectors and the four device pointer tables, all held by `tx`.
-/// Returns the `(gate_up, down)` weight slots and the table slots.
+/// Upload one device pointer table (`n_experts` little-endian `u64`s) as an allocation of its own: an
+/// exact-size `hipMalloc`, never a weight-slab view and never a pool checkout. The owned decode program
+/// (`railgun_decode` / `owned_program`) binds a table through its whole probed allocation, and the registry then
+/// holds one `Malloc` entry per table; a view at any slab offset (offset zero included) would not be one.
+/// Costs nothing: a packed view is 4 KiB aligned and a `hipMalloc` of at most 1 MiB is charged in 4 KiB granules,
+/// so the 1,024-byte tables take the same 4 KiB either way. Every arch, every arm.
+fn upload_pointer_table(gpu: &Gpu, data: &[u8]) -> Result<GpuTensor, String> {
+    gpu.bind_thread()
+        .map_err(|e| format!("bind thread: {e:?}"))?;
+    let buf = gpu
+        .hip
+        .malloc(data.len())
+        .map_err(|e| format!("hipMalloc({}): {e:?}", data.len()))?;
+    if buf.is_slab_view() || buf.size() != data.len() {
+        let _ = gpu.hip.free(buf);
+        return Err("the pointer table allocation is not an exact-size hipMalloc".into());
+    }
+    if let Err(e) = gpu.hip.memcpy_htod(&buf, data) {
+        // A never-pooled allocation: `hip.free`, not `free_tensor`.
+        let _ = gpu.hip.free(buf);
+        return Err(format!("{e:?}"));
+    }
+    Ok(GpuTensor {
+        buf,
+        shape: vec![data.len()],
+        dtype: DType::Raw,
+    })
+}
+
+/// Upload one XTS layer's routed experts directly (gate_up `[2*inter, e]` qt44, or qt49 for a
+/// listed [`crate::config::Qt49Units`] layer, uploaded in the GPU layout `repack_planes(wire)` while the
+/// certified wire bytes stay untouched; qt44 down `[e, phys]` row stride 680 B, NO repack)
+/// plus the per-expert F32 AWQ vectors and the four device pointer tables, all held by `tx`.
+/// All 128 experts of the layer's gate_up share one wire quant type (the certifier checked it;
+/// re-checked here per tensor). Returns the `(gate_up, down)` weight slots and the table slots.
 fn xts_upload_layer(
     tx: &mut LoadTx,
     weights: &Inkling2Weights,
@@ -2027,32 +2519,49 @@ fn xts_upload_layer(
     il: usize,
     bytes: &mut u64,
     tensors: &mut usize,
+    qt49_planes: &mut Vec<u8>,
 ) -> Result<(Vec<(usize, usize)>, XtsTableSlots), String> {
     let e = cfg.n_embd;
     let (_, phys) = crate::weights::xts_down_dims(cfg);
     let n = cfg.n_experts;
     let p = format!("model.llm.layers.{il}.");
+    let gu_qt: u8 = if cfg.qt49.gate_up_is_qt49(il) { 49 } else { 44 };
+    let gu_dtype = dtype_for_quant_type(gu_qt)?;
     let mut slots = Vec::with_capacity(n);
     let mut gu_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
     let mut dn_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
+    // qt49: the layer's 128 gate_up tensors in the GPU layout (`repack_planes` of the wire bytes, repacked across
+    // threads into `qt49_planes`, one buffer the caller reuses across layers); the certified wire bytes in
+    // `weights` are never touched.
+    let mut qt49_per = 0usize;
+    if gu_dtype == DType::MQ3G256V2 {
+        let mut wires: Vec<&[u8]> = Vec::with_capacity(n);
+        for ex in 0..n {
+            wires.push(&raw(weights, &format!("{p}mlp.experts.{ex}.gate_up_proj.weight"))?.data);
+        }
+        repack_qt49_tensors(&wires, qt49_planes)?;
+        qt49_per = wires.first().map_or(0, |w| w.len());
+    }
     let mut gu_awq: Vec<f32> = Vec::with_capacity(n * e);
     let mut dn_awq: Vec<f32> = Vec::with_capacity(n * phys);
     for ex in 0..n {
         let gname = format!("{p}mlp.experts.{ex}.gate_up_proj.weight");
         let dname = format!("{p}mlp.experts.{ex}.down_proj.weight");
-        for (name, m, k) in [(&gname, 2 * cfg.inter, e), (&dname, e, phys)] {
+        for (name, qt, m, k) in [(&gname, gu_qt, 2 * cfg.inter, e), (&dname, 44u8, e, phys)] {
             let t = raw(weights, name)?;
             let shape: Vec<usize> = t.info.shape.iter().map(|&d| d as usize).collect();
-            if t.info.quant_type != 44 || shape != [m, k] {
+            if t.info.quant_type != qt || shape != [m, k] {
                 return Err(format!(
-                    "inkling2 xts: {name} must be qt44 [{m}, {k}], got qt={} {shape:?}",
+                    "inkling2 xts: {name} must be qt{qt} [{m}, {k}], got qt={} {shape:?}",
                     t.info.quant_type
                 ));
             }
         }
         let gt = raw(weights, &gname)?;
         let g = unsafe { &mut *tx.gpu };
-        let (gate_up, gb) = wt_from_raw(g, &gname, 44, &gt.data, 2 * cfg.inter, e)?;
+        let planes = (gu_dtype == DType::MQ3G256V2)
+            .then(|| &qt49_planes[ex * qt49_per..(ex + 1) * qt49_per]);
+        let (gate_up, gb) = wt_from_raw_in(g, &gname, gu_qt, &gt.data, planes, 2 * cfg.inter, e)?;
         *bytes += gb;
         *tensors += 1;
         gu_ptrs.extend_from_slice(&(gate_up.buf.buf.as_ptr() as u64).to_ne_bytes());
@@ -2093,9 +2602,8 @@ fn xts_upload_layer(
     let dn_awq_ptrs = row_ptrs(dn_awq_base, 4 * phys);
     let mut table = |tx: &mut LoadTx, data: &[u8]| -> Result<usize, String> {
         let g = unsafe { &mut *tx.gpu };
-        let t = g
-            .upload_raw(data, &[data.len()])
-            .map_err(|e2| format!("inkling2: upload layer {il} pointer table: {e2:?}"))?;
+        let t = upload_pointer_table(g, data)
+            .map_err(|e2| format!("inkling2: upload layer {il} pointer table: {e2}"))?;
         *bytes += data.len() as u64;
         *tensors += 1;
         Ok(tx.hold_tensor(t))
@@ -2107,6 +2615,7 @@ fn xts_upload_layer(
     Ok((
         slots,
         XtsTableSlots {
+            gu_dtype,
             gu_awq: gu_awq_slot,
             down_awq: dn_awq_slot,
             gu_ptrs: gu_ptrs_slot,
@@ -2239,6 +2748,19 @@ pub fn upload(
             self.tensors += 1;
             Ok(t)
         }
+        // Upload one loop-controller tensor as the compact F16 backing (qt1 + all-finite).
+        fn f16c(
+            &mut self,
+            gpu: &mut Gpu,
+            weights: &Inkling2Weights,
+            name: &str,
+            shape: &[usize],
+        ) -> Result<GpuTensor, String> {
+            let (t, bytes) = load_f16_compact(gpu, weights, name, shape)?;
+            self.bytes += bytes;
+            self.tensors += 1;
+            Ok(t)
+        }
         // Upload one pre-transformed conv ([C,1,K] or [K,C] -> [K,C] F32).
         fn conv(
             &mut self,
@@ -2286,12 +2808,22 @@ pub fn upload(
     // NOTE: each `let g = ...` shadows the previous borrow, which ends at
     // the `up_*` call that consumes it.
     let mut layer_slots = Vec::with_capacity(cfg.n_phys);
+    // host buffer of one layer's qt49 gate_up tensors in the GPU layout, reused across layers
+    let mut qt49_planes: Vec<u8> = Vec::new();
     let xts = cfg.mq4_layout.is_xts();
     if xts && weights.xts.is_none() {
         return Err(
             "inkling2: typed XTS layout without a load-time certificate (Inkling2Weights::load certifies it)"
                 .into(),
         );
+    }
+    // qt49 gate_up has exactly one executing route (grouped W3A8 in the blocked body, prefill and
+    // one-row decode); refuse the load before any upload when this device/flag set cannot run it.
+    if let Some(cert) = weights.xts.as_ref() {
+        if cert.layers.iter().any(|l| l.gate_up_qt == 49) {
+            let caps = xts_route_capability(cert, cfg, &*gpu);
+            qt49_routes_admitted(&caps)?;
+        }
     }
     // Certified (`weights.xts`): every qt44 attention / expert / unembed header
     // was verified symmetric on the host, so the device-level symmetric
@@ -2458,21 +2990,21 @@ pub fn upload(
             let mut arr = [[0usize; 3]; 4];
             for (ci, cname) in ["attn", "k", "v", "mlp"].iter().enumerate() {
                 let g = unsafe { &mut *tx.gpu };
-                arr[ci][0] = tx.hold_tensor(acc.f32t(
+                arr[ci][0] = tx.hold_tensor(acc.f16c(
                     g,
                     weights,
                     &nm(&format!("controllers.{cname}.down_weight")),
                     &[cfg.loop_cfg.gate_rank, 2 * e],
                 )?);
                 let g = unsafe { &mut *tx.gpu };
-                arr[ci][1] = tx.hold_tensor(acc.f32t(
+                arr[ci][1] = tx.hold_tensor(acc.f16c(
                     g,
                     weights,
                     &nm(&format!("controllers.{cname}.gain_weight")),
                     &[e, cfg.loop_cfg.gate_rank],
                 )?);
                 let g = unsafe { &mut *tx.gpu };
-                arr[ci][2] = tx.hold_tensor(acc.f32t(
+                arr[ci][2] = tx.hold_tensor(acc.f16c(
                     g,
                     weights,
                     &nm(&format!("controllers.{cname}.forget_weight")),
@@ -2518,8 +3050,15 @@ pub fn upload(
 
         let mut experts = Vec::with_capacity(cfg.n_experts);
         let xts_slots = if xts {
-            let (slots, tables) =
-                xts_upload_layer(&mut tx, weights, cfg, il, &mut acc.bytes, &mut acc.tensors)?;
+            let (slots, tables) = xts_upload_layer(
+                &mut tx,
+                weights,
+                cfg,
+                il,
+                &mut acc.bytes,
+                &mut acc.tensors,
+                &mut qt49_planes,
+            )?;
             experts.extend(slots);
             Some(tables)
         } else {
@@ -2756,6 +3295,7 @@ pub fn upload(
             experts,
             xts: match s.xts {
                 Some(x) => Some(Inkling2XtsLayer {
+                    gu_dtype: x.gu_dtype,
                     gu_awq: take_t(&mut tx, x.gu_awq)?,
                     down_awq: take_t(&mut tx, x.down_awq)?,
                     gu_ptrs: take_t(&mut tx, x.gu_ptrs)?,
@@ -2854,6 +3394,55 @@ mod tests {
         assert!(q8 < f16, "{q8} < {f16}");
     }
 
+    /// The cap class is the τ-floor predicate: a total pure function whose boundary is `log_floor` (the τ table
+    /// exists exactly above it, which is also where `kv_state_bytes` starts to charge it), and the classes are
+    /// the whole range of a load.
+    #[test]
+    fn the_owned_cap_class_is_the_tau_floor_predicate() {
+        use OwnedCapClass::{AboveFloor, AtOrBelowFloor};
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let floor = cfg.log_floor;
+        assert_eq!(floor, 8192, "Inkling-2-Mini");
+        // The caps of the inventories and the largest one the card admits at Q8 (532,480), the default load (4,096),
+        // the native context.
+        for (max_seq, want) in [
+            (1usize, AtOrBelowFloor),
+            (128, AtOrBelowFloor),
+            (2053, AtOrBelowFloor),
+            (4096, AtOrBelowFloor),
+            (4100, AtOrBelowFloor),
+            (8191, AtOrBelowFloor),
+            (8192, AtOrBelowFloor),
+            (8193, AboveFloor),
+            (8200, AboveFloor),
+            (16384, AboveFloor),
+            (32768, AboveFloor),
+            (65536, AboveFloor),
+            (131072, AboveFloor),
+            (262144, AboveFloor),
+            (532_480, AboveFloor),
+            (crate::INKLING2_MAX_CONTEXT, AboveFloor),
+            (crate::INKLING2_NATIVE_CONTEXT, AboveFloor),
+        ] {
+            assert_eq!(owned_cap_class(max_seq, floor), want, "max_seq {max_seq}");
+            // The τ table is charged by `kv_state_bytes` exactly in the class that builds it.
+            let tau_rows = max_seq.saturating_sub(floor);
+            assert_eq!(tau_rows > 0, want == AboveFloor, "max_seq {max_seq}");
+        }
+        // Monotone and total: one switch, at the floor, over the whole load range.
+        let mut prev = AtOrBelowFloor;
+        let mut switches = 0;
+        for max_seq in (1..=crate::INKLING2_NATIVE_CONTEXT).step_by(4097) {
+            let c = owned_cap_class(max_seq, floor);
+            switches += usize::from(c != prev);
+            assert!(c >= prev, "the class never goes back at {max_seq}");
+            prev = c;
+        }
+        assert_eq!((switches, prev), (1, AboveFloor));
+        assert_eq!(AtOrBelowFloor.name(), "at-or-below-floor");
+        assert_eq!(AboveFloor.name(), "above-floor");
+    }
+
     #[test]
     fn kv_codec_parses_the_load_override_and_names_the_refusal() {
         assert_eq!(
@@ -2892,6 +3481,66 @@ mod tests {
     fn encoded_rows_reject_ragged_k() {
         assert!(encoded_row_bytes(DType::MQ4G256V2, 1152).is_err());
         assert_eq!(encoded_row_bytes(DType::MQ4G256V2, 1280).unwrap(), 5 * 136);
+    }
+
+    #[test]
+    fn qt49_is_a_gate_up_only_wire_with_104_byte_groups() {
+        assert_eq!(dtype_for_quant_type(49).unwrap(), DType::MQ3G256V2);
+        // 9 groups of 104 B per 2304-wide gate_up row; 2304 rows = 2,156,544 B per expert.
+        assert_eq!(encoded_row_bytes(DType::MQ3G256V2, 2304).unwrap(), 9 * 104);
+        assert_eq!(2304 * 9 * 104, 2_156_544);
+        assert!(encoded_row_bytes(DType::MQ3G256V2, 1152).is_err());
+        // 3072 gate_up tensors, each 663,552 B smaller than its qt44 form (2,820,096 B).
+        assert_eq!(3072 * (2_820_096 - 2_156_544), 2_038_431_744);
+        // the name gate: routed gate_up weights only
+        assert!(crate::weights::routed_gate_up_unit(
+            "model.llm.layers.3.mlp.experts.9.gate_up_proj.weight"
+        )
+        .is_some());
+        for no in [
+            "model.llm.layers.3.mlp.experts.9.down_proj.weight",
+            "model.llm.layers.3.attn.wq_du.weight",
+            "model.llm.unembed.weight",
+        ] {
+            assert!(crate::weights::routed_gate_up_unit(no).is_none(), "{no}");
+        }
+    }
+
+    /// The layer repack is `repack_planes` per tensor, in tensor order, however the work is split across threads.
+    #[test]
+    fn qt49_layer_repack_is_the_per_tensor_repack_in_order() {
+        use rdna_compute::moe_grouped_qt49_a8::repack_planes;
+        let per = 104 * 9 * 3;
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        };
+        let tensors: Vec<Vec<u8>> = (0..37)
+            .map(|_| (0..per).map(|_| next()).collect())
+            .collect();
+        let wires: Vec<&[u8]> = tensors.iter().map(|t| t.as_slice()).collect();
+        let mut got = vec![0xAAu8; 5]; // the buffer is reused: stale contents and length do not matter
+        repack_qt49_tensors(&wires, &mut got).unwrap();
+        let mut want = vec![0u8; per * tensors.len()];
+        for (t, o) in tensors.iter().zip(want.chunks_mut(per)) {
+            repack_planes(t, o);
+        }
+        assert_eq!(got, want);
+        assert_ne!(
+            got[8..per],
+            tensors[0][8..per],
+            "the planes differ from the wire bits"
+        );
+        // a ragged or non-group-multiple tensor set is refused, not a panic inside a worker
+        let short = vec![0u8; per - 104];
+        let mixed: Vec<&[u8]> = vec![&tensors[0], &short];
+        assert!(repack_qt49_tensors(&mixed, &mut got).is_err());
+        let odd = vec![0u8; 100];
+        assert!(repack_qt49_tensors(&[odd.as_slice()], &mut got).is_err());
+        assert!(repack_qt49_tensors(&[], &mut got).is_ok() && got.is_empty());
     }
 
     #[test]
@@ -3058,6 +3707,175 @@ mod tests {
         // Small blocks (F16 SWA head planes, conv): the bytes themselves.
         assert_eq!(device_alloc_bytes(1024 * 256), 1024 * 256);
         assert_eq!(device_alloc_bytes(1 << 20), 1 << 20);
+    }
+
+    /// Plan `max_seq` rows of `codec` on a card whose KV budget (HIP free
+    /// after the weights, less the working reserve) is `budget_mib`.
+    fn plan_on_budget(
+        cfg: &Inkling2Config,
+        codec: Inkling2KvCodec,
+        max_seq: usize,
+        budget_mib: u64,
+        parked: u64,
+    ) -> KvAdmission {
+        let reserve = state_reserve_bytes(cfg);
+        plan_kv_admission(
+            max_seq,
+            (budget_mib << 20) + reserve,
+            parked,
+            reserve,
+            |rows| kv_state_bytes(cfg, rows, codec),
+        )
+    }
+
+    #[test]
+    fn kv_admission_prices_what_hip_reports_after_the_weights() {
+        // gfx1100 24 GiB receipts (job j6749, `longctx_cap_hw`, request
+        // 1,048,576): the budget is what HIP reports free after the weights,
+        // less the working reserve. Packed weights (64m slabs) leave 8,979
+        // MiB, the unpacked layout of the lab arm (allocation registry on:
+        // one `hipMalloc` per tensor) leaves 3,567 MiB. The planner is
+        // layout-blind: it prices the memory that is left, so the lab arm is
+        // admitted at what it really has.
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        assert_eq!(state_reserve_bytes(&cfg) >> 20, 1592);
+        for (codec, budget_mib, reachable) in [
+            (Inkling2KvCodec::F16, 8979u64, 278_528usize),
+            (Inkling2KvCodec::Q8, 8979, 530_070),
+            (Inkling2KvCodec::F16, 3567, 106_496),
+            (Inkling2KvCodec::Q8, 3567, 204_318),
+        ] {
+            let KvAdmission::Refused(r) =
+                plan_on_budget(&cfg, codec, crate::INKLING2_NATIVE_CONTEXT, budget_mib, 0)
+            else {
+                panic!("{codec:?} {budget_mib}: the native context must not fit");
+            };
+            assert_eq!(r.budget >> 20, budget_mib);
+            assert_eq!(r.reachable, reachable, "{codec:?} budget {budget_mib} MiB");
+            assert!(r
+                .message(crate::INKLING2_NATIVE_CONTEXT)
+                .ends_with(&format!("this device admits max_seq <= {reachable}")));
+            // The named rows are the boundary: they fit, one more does not,
+            // and the planner agrees on both.
+            let budget = r.budget;
+            assert!(kv_state_bytes(&cfg, reachable, codec) <= budget);
+            assert!(kv_state_bytes(&cfg, reachable + 1, codec) > budget);
+            assert_eq!(
+                plan_on_budget(&cfg, codec, reachable, budget_mib, 0),
+                KvAdmission::Fits
+            );
+            assert!(matches!(
+                plan_on_budget(&cfg, codec, reachable + 1, budget_mib, 0),
+                KvAdmission::Refused(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn kv_admission_counts_parked_bytes_only_through_a_drain() {
+        // One byte per row of state, a 1,000,000 B working reserve.
+        let state = |rows: usize| rows as u64;
+        let reserve = 1_000_000u64;
+        let plan = |max_seq: usize, free: u64, parked: u64| {
+            plan_kv_admission(max_seq, free, parked, reserve, state)
+        };
+        // Fits what HIP reports: no drain, parked bytes irrelevant.
+        assert_eq!(plan(500_000, 1_500_000, 0), KvAdmission::Fits);
+        assert_eq!(plan(500_000, 1_500_000, 9_000_000), KvAdmission::Fits);
+        assert_eq!(plan(500_000, 1_500_001, 0), KvAdmission::Fits);
+        // One byte over HIP's free: admitted only on the parked bytes, so
+        // the caller must return them to HIP first.
+        assert_eq!(plan(500_001, 1_500_000, 1), KvAdmission::FitsAfterDrain);
+        assert_eq!(
+            plan(1_500_000, 1_500_000, 1_000_000),
+            KvAdmission::FitsAfterDrain
+        );
+        // After the drain nothing is parked and HIP reports the freed bytes:
+        // the same request is `Fits` when the drain returned them, and an
+        // explicit refusal when it did not.
+        assert_eq!(plan(1_500_000, 2_500_000, 0), KvAdmission::Fits);
+        assert_eq!(
+            plan(1_500_000, 1_500_000, 0),
+            KvAdmission::Refused(KvRefusal {
+                need: 1_500_000,
+                budget: 500_000,
+                reserve,
+                reachable: 500_000,
+            })
+        );
+        // A refusal names the credited budget (parked bytes included) and
+        // the rows that budget holds.
+        assert_eq!(
+            plan(2_000_000, 1_500_000, 400_000),
+            KvAdmission::Refused(KvRefusal {
+                need: 2_000_000,
+                budget: 900_000,
+                reserve,
+                reachable: 900_000,
+            })
+        );
+        // Free memory below the reserve admits no rows at all.
+        assert_eq!(
+            plan(10, 999_999, 0),
+            KvAdmission::Refused(KvRefusal {
+                need: 10,
+                budget: 0,
+                reserve,
+                reachable: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn kv_admission_after_a_rolled_back_unpacked_load_needs_the_weights_returned() {
+        // The lab arm's retry: a refused load at the native context rolls its
+        // 13 GiB of unpacked weights back into the pool (19,069 MiB charged,
+        // all of it parked) and HIP reports only the unrelated remainder
+        // free. Admission on the parked bytes is not an admission: it asks
+        // for the drain, and refuses once the drain returned nothing.
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let reserve = state_reserve_bytes(&cfg);
+        let parked = 19_069u64 << 20;
+        for codec in [Inkling2KvCodec::F16, Inkling2KvCodec::Q8] {
+            let need = kv_state_bytes(&cfg, 106_496, codec);
+            let free = 1u64 << 30; // below the reserve: nothing fits unparked
+            let state = |rows: usize| kv_state_bytes(&cfg, rows, codec);
+            assert_eq!(
+                plan_kv_admission(106_496, free, parked, reserve, state),
+                KvAdmission::FitsAfterDrain,
+                "{codec:?}"
+            );
+            assert!(matches!(
+                plan_kv_admission(106_496, free, 0, reserve, state),
+                KvAdmission::Refused(_)
+            ));
+            assert_eq!(
+                plan_kv_admission(106_496, free + parked, 0, reserve, state),
+                KvAdmission::Fits,
+                "{codec:?} need {} MiB",
+                need >> 20
+            );
+        }
+    }
+
+    #[test]
+    fn unpacked_expert_tensors_cost_a_granule_each() {
+        // Why the registry-on (unpacked) load leaves 5.4 GiB less free than
+        // the packed one: every routed-expert tensor is its own `hipMalloc`,
+        // and ROCr charges one above 1 MiB in whole 2 MiB granules. Mini
+        // typed-XTS: gate_up `[2 * inter, n_embd]` qt44 (136 B per 256
+        // weights) and down `[n_embd, 1280]` qt44, 24 layers x 128 experts.
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let (_, phys) = crate::weights::xts_down_dims(&cfg);
+        let gate_up = 2 * cfg.inter * (cfg.n_embd / 256) * 136;
+        let down = cfg.n_embd * (phys / 256) * 136;
+        assert_eq!((gate_up, down), (2_820_096, 1_566_720));
+        let charge = hip_bridge::device_alloc_charge;
+        assert_eq!(charge(gate_up), 4 << 20);
+        assert_eq!(charge(down), 2 << 20);
+        let tensors = cfg.n_phys * cfg.n_experts;
+        let waste = tensors * ((charge(gate_up) - gate_up) + (charge(down) - down));
+        assert_eq!(waste, 5580 << 20);
     }
 
     #[test]
@@ -3317,6 +4135,29 @@ mod xts_gpu_tests {
     }
 
     #[test]
+    fn default_prefill_routes_are_a4_dense_on_gfx11_only() {
+        use crate::gpu_prefill::{prefill_routes_default, PrefillRoutes};
+        use hipfire_dispatch::pipeline::PrefillActTier::*;
+        let rt = |dense, experts| PrefillRoutes { dense, experts };
+        let r = |f: &XtsRouteInputs| {
+            resolve_prefill_routes(true, true, f, prefill_routes_default(&f.arch))
+        };
+        // No knob set: A4/A8 where it is faster, A8/A8 elsewhere.
+        assert_eq!(r(&inputs("gfx1100")), Some(rt(A4, A8)));
+        assert_eq!(r(&inputs("gfx1151")), Some(rt(A4, A8)));
+        assert_eq!(r(&inputs("gfx1201")), Some(rt(A8, A8)));
+        for arch in ["gfx1030", "gfx906", "gfx942", "gfx1200"] {
+            assert_eq!(prefill_routes_default(arch), rt(A8, A8), "{arch}");
+        }
+        // Kill path: the A8 opt-in restores A8/A8 on gfx11.
+        for arch in ["gfx1100", "gfx1151"] {
+            let mut f = inputs(arch);
+            f.a8_prefill_forced = true;
+            assert_eq!(r(&f), Some(rt(A8, A8)), "{arch}");
+        }
+    }
+
+    #[test]
     fn route_resolution_truth_table() {
         use XtsRouteState::*;
         // Capable device, defaults: W4A4 and symmetric-IU4 by capability; A8 is opt-in.
@@ -3384,6 +4225,39 @@ mod xts_gpu_tests {
             moe_sym_iu4: sym,
             moe_a8: a8,
             prefill: Some(crate::gpu_prefill::PrefillRoutes::F16),
+        }
+    }
+
+    #[test]
+    fn qt49_gate_up_runs_only_the_blocked_a8_route() {
+        use crate::gpu_prefill::PrefillRoutes;
+        use hipfire_dispatch::pipeline::PrefillActTier as T;
+        use XtsRouteState::*;
+        let mut c = cap(Admitted, Admitted, Admitted);
+        // no blocked prefill on the device: the scalar loop has no qt49 expert stage
+        c.prefill = None;
+        assert!(qt49_routes_admitted(&c)
+            .unwrap_err()
+            .contains("no blocked prefill"));
+        for experts in [T::F16, T::A4, T::Fp8] {
+            c.prefill = Some(PrefillRoutes {
+                dense: T::A8,
+                experts,
+            });
+            let e = qt49_routes_admitted(&c).unwrap_err();
+            assert!(
+                e.contains("only the grouped W3A8 core") && e.contains(&format!("{experts:?}")),
+                "{e}"
+            );
+        }
+        c.prefill = Some(PrefillRoutes {
+            dense: T::F16,
+            experts: T::A8,
+        });
+        qt49_routes_admitted(&c).unwrap();
+        for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+            c.prefill = Some(crate::gpu_prefill::prefill_routes_default(arch));
+            qt49_routes_admitted(&c).unwrap();
         }
     }
 
@@ -3483,13 +4357,15 @@ mod xts_gpu_tests {
         let mut tx = LoadTx::new(&mut gpu);
         let (mut bytes, mut nt) = (0u64, 0usize);
         let (slots, tabs) =
-            xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt).expect("xts upload");
+            xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt, &mut Vec::new())
+                .expect("xts upload");
         let mut weights_held = Vec::new();
         for (g, d) in slots {
             weights_held.push(tx.take_weight(g).unwrap());
             weights_held.push(tx.take_weight(d).unwrap());
         }
         let xl = Inkling2XtsLayer {
+            gu_dtype: tabs.gu_dtype,
             gu_awq: tx.take_tensor(tabs.gu_awq).unwrap(),
             down_awq: tx.take_tensor(tabs.down_awq).unwrap(),
             gu_ptrs: tx.take_tensor(tabs.gu_ptrs).unwrap(),
@@ -3591,7 +4467,7 @@ mod xts_gpu_tests {
         {
             let mut tx = LoadTx::new(&mut gpu);
             let (mut bytes, mut nt) = (0u64, 0usize);
-            let err = xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt)
+            let err = xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt, &mut Vec::new())
                 .err()
                 .expect("must fail");
             assert!(
@@ -3600,6 +4476,14 @@ mod xts_gpu_tests {
             );
             // tx drops here uncommitted and frees everything it held.
         }
+        // The rollback freed unpacked weights (no slab scope is open here):
+        // `free_tensor` parks them, so the rollback must have returned them
+        // to HIP (`LoadTx::drop`), not left them in the pool.
+        assert_eq!(
+            gpu.pool_parked_bytes(),
+            0,
+            "a rolled-back unpacked load left its weights parked in the pool"
+        );
         let t = gpu
             .alloc_tensor(&[16], DType::F32)
             .expect("device still usable");
@@ -3784,5 +4668,191 @@ mod decode_health_tests {
         assert_eq!(gs.decode_health(), DecodeHealth::NeedsReset);
         gs.latch_decode_quarantined("join failed");
         assert_eq!(gs.decode_health(), DecodeHealth::Quarantined);
+    }
+
+    #[test]
+    fn swap_request_state_isolates_decode_health() {
+        let mut resident = Inkling2GpuState::cpu_stub();
+        let mut lane = Inkling2GpuState::cpu_stub();
+        resident.seq_pos = 12;
+        lane.seq_pos = 5;
+
+        // Swap lane into resident, latch NeedsReset on the failed step, then
+        // swap back: the latch belongs to the lane and resident stays Usable.
+        resident.swap_request_state(&mut lane);
+        assert_eq!(resident.seq_pos, 5);
+        resident.latch_decode_needs_reset("lane step failed");
+        resident.swap_request_state(&mut lane);
+        assert_eq!(resident.seq_pos, 12);
+        assert_eq!(resident.decode_health(), DecodeHealth::Usable);
+        assert_eq!(lane.seq_pos, 5);
+        assert_eq!(lane.decode_health(), DecodeHealth::NeedsReset);
+
+        // Quarantined follows the same rule.
+        resident.swap_request_state(&mut lane);
+        assert_eq!(resident.decode_health(), DecodeHealth::NeedsReset);
+        resident.latch_decode_quarantined("lane join failed");
+        resident.swap_request_state(&mut lane);
+        assert_eq!(resident.decode_health(), DecodeHealth::Usable);
+        assert_eq!(lane.decode_health(), DecodeHealth::Quarantined);
+    }
+}
+
+#[cfg(test)]
+mod commit_step_tests {
+    use super::*;
+
+    /// A device-free state with an SWA ring of 8 rows and a full visit of 32.
+    fn stub() -> Inkling2GpuState {
+        let mut gs = Inkling2GpuState::cpu_stub();
+        gs.visit_rows = vec![8, 32];
+        gs.visit_pos_tags = vec![vec![0; 8], vec![0; 32]];
+        gs.visit_cap = vec![0, 0];
+        gs
+    }
+
+    #[test]
+    fn one_row_step_publishes_tag_cursor_and_seq_pos_together() {
+        let mut gs = stub();
+        for pos in 0..12 {
+            gs.commit_step_rows(pos, 1);
+            assert_eq!(gs.seq_pos, pos + 1);
+            assert_eq!(gs.visit_cap, vec![pos + 1, pos + 1]);
+            assert_eq!(gs.visit_pos_tags[0][pos % 8], pos as u32);
+            assert_eq!(gs.visit_pos_tags[1][pos], pos as u32);
+        }
+    }
+
+    #[test]
+    fn a_block_wider_than_the_ring_keeps_only_the_trailing_rows() {
+        let mut gs = stub();
+        gs.commit_step_rows(0, 20);
+        assert_eq!((gs.seq_pos, gs.visit_cap.clone()), (20, vec![20, 20]));
+        // Ring of 8: rows 12..20 survive, each in slot `pos % 8`.
+        for pos in 12..20 {
+            assert_eq!(gs.visit_pos_tags[0][pos % 8], pos as u32);
+        }
+        // The full visit holds every row.
+        for pos in 0..20 {
+            assert_eq!(gs.visit_pos_tags[1][pos], pos as u32);
+        }
+        // The next block reads true positions through the staged gather map.
+        let (slots, dists) = swa_gather_map(&gs.visit_pos_tags[0], 20, 20, 8).unwrap();
+        assert_eq!(slots.len(), 8);
+        assert_eq!(dists[0], 7);
+    }
+
+    #[test]
+    fn planted_fault_is_one_shot_and_moves_no_cursor() {
+        // The lab seam fails a step before it commits; the cursors stay as the
+        // last committed step left them.
+        let mut gs = stub();
+        gs.commit_step_rows(0, 5);
+        let before = (gs.seq_pos, gs.visit_cap.clone(), gs.visit_pos_tags.clone());
+        let planted = gs.eager_fault_check(5, 1, 3);
+        assert!(planted.is_ok(), "nothing armed");
+        gs.lab_plant_eager_fault(5, 3);
+        // Armed for another visit / another position: no fault.
+        assert!(gs.eager_fault_check(5, 1, 2).is_ok());
+        assert!(gs.eager_fault_check(6, 1, 3).is_ok());
+        // Armed visit and covered position: one fault, then disarmed.
+        let e = gs.eager_fault_check(4, 3, 3).unwrap_err();
+        assert!(e.contains("planted host fault at pos 5, visit 3"), "{e}");
+        assert!(gs.eager_fault_check(4, 3, 3).is_ok(), "one-shot");
+        assert_eq!(
+            (gs.seq_pos, gs.visit_cap.clone(), gs.visit_pos_tags.clone()),
+            before
+        );
+    }
+}
+
+#[cfg(test)]
+mod compact_controller_tests {
+    use super::*;
+
+    /// The incumbent hi/lo split of one F32 value (`hl_split` of `rdna-compute/src/inkling2_hilo.rs`):
+    /// `hi = f16(v)` (round to nearest even), `lo = f16((v - hi) * 2048)`.
+    fn hl_split(v: f32) -> (u16, u16) {
+        let hi = half::f16::from_f32(v);
+        let lo = half::f16::from_f32((v - hi.to_f32()) * 2048.0);
+        (hi.to_bits(), lo.to_bits())
+    }
+
+    /// The exhaustive 65,536-pattern widen oracle, host side: the compact kernels feed a stored half
+    /// as `hi` with `lo = +0`; that must equal `hl_split(widen(h))` for every finite half (normals,
+    /// subnormals, `+0` and `-0`), and the loader must refuse exactly the non-finite ones. (The GPU
+    /// side of the same oracle is `rdna-compute/tests/inkling2_h1_compact_hw.rs`.)
+    #[test]
+    fn every_finite_half_splits_to_itself_and_plus_zero_and_the_rest_are_refused() {
+        let (mut finite, mut refused) = (0usize, 0usize);
+        let (mut neg_zero, mut subnormal) = (0usize, 0usize);
+        for bits in 0..=u16::MAX {
+            let h = half::f16::from_bits(bits);
+            let bytes = bits.to_le_bytes();
+            let non_finite = first_non_finite_half(&bytes).is_some();
+            assert_eq!(non_finite, !h.is_finite(), "pattern {bits:#06x}");
+            if non_finite {
+                refused += 1;
+                continue;
+            }
+            finite += 1;
+            let wide = h.to_f32();
+            // The widen is exact and keeps the sign of zero.
+            assert_eq!(half::f16::from_f32(wide).to_bits(), bits, "{bits:#06x}");
+            assert_eq!(wide.is_sign_negative(), bits & 0x8000 != 0, "{bits:#06x}");
+            assert_eq!(hl_split(wide), (bits, 0), "pattern {bits:#06x}");
+            neg_zero += (bits == 0x8000) as usize;
+            subnormal += (bits & 0x7c00 == 0 && bits & 0x3ff != 0) as usize;
+        }
+        assert_eq!(finite, 65_536 - 2 * 1024);
+        assert_eq!(refused, 2 * 1024);
+        assert_eq!((neg_zero, subnormal), (1, 2 * 1023));
+    }
+
+    #[test]
+    fn the_first_non_finite_half_is_named() {
+        let halves = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|h| h.to_le_bytes()).collect() };
+        assert_eq!(first_non_finite_half(&[]), None);
+        assert_eq!(
+            first_non_finite_half(&halves(&[0x3c00, 0x8000, 0x0001, 0x7bff, 0xfbff])),
+            None
+        );
+        assert_eq!(
+            first_non_finite_half(&halves(&[0x3c00, 0x7c00, 0x7e00])),
+            Some(1)
+        );
+        assert_eq!(first_non_finite_half(&halves(&[0x3c00, 0xfc01])), Some(1));
+        assert_eq!(first_non_finite_half(&halves(&[0xfe00])), Some(0));
+    }
+
+    #[test]
+    fn only_a_finite_qt1_tensor_of_the_exact_shape_is_eligible() {
+        let halves = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|h| h.to_le_bytes()).collect() };
+        let ok = halves(&[0x3c00, 0x8000, 0x0001, 0x7bff, 0x0000, 0xfbff]);
+        assert!(check_compact_controller("w", 1, &ok, &[2, 3]).is_ok());
+        // Not F16 (F32 qt2, Q8 qt3): no silent F32 route.
+        for qt in [0u8, 2, 3, 13] {
+            let e = check_compact_controller("w", qt, &ok, &[2, 3]).unwrap_err();
+            assert!(
+                e.contains("must be F16") && e.contains("no F32 fallback"),
+                "{e}"
+            );
+        }
+        // Wrong element count.
+        assert!(check_compact_controller("w", 1, &ok, &[2, 2]).is_err());
+        assert!(check_compact_controller("w", 1, &ok[..10], &[2, 3]).is_err());
+        // A non-finite half anywhere fails the load, naming the tensor and the half.
+        for bad in [0x7c00u16, 0xfc00, 0x7e00, 0xffff] {
+            for at in 0..6 {
+                let mut v = vec![0x3c00u16; 6];
+                v[at] = bad;
+                let e =
+                    check_compact_controller("layer6.gain", 1, &halves(&v), &[2, 3]).unwrap_err();
+                assert!(
+                    e.contains("layer6.gain") && e.contains(&format!("half {at}")),
+                    "{e}"
+                );
+            }
+        }
     }
 }

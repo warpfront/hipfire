@@ -22,8 +22,9 @@
 //! expert chain and the decode attention per row) reproduces the scalar loop
 //! bit for bit, state included. [`PrefillMode::BLOCKED`] changes four named
 //! arithmetic sites: the dense linears (weight-only WMMA GEMM, X rounded to
-//! F16), the F32 controller / sink / dynamic-tap projections (hi/lo-F16 WMMA
-//! GEMMs, `rdna_compute::inkling2_hilo`), the routed experts (grouped
+//! F16), the controller (compact F16 weights, widened in register, bitwise the F32 weights'), sink
+//! and dynamic-tap projections (hi/lo-F16 WMMA GEMMs, `rdna_compute::inkling2_hilo`), the routed
+//! experts (grouped
 //! weight-only WMMA) and the attention (blocked causal FA2, hi/lo Q/P, no
 //! partition merge). The router stays bitwise (the `mb8` chain per tile).
 //! A one-row block (decode, [`forward_decode_gpu`]) commits its key/value
@@ -38,12 +39,24 @@
 //! re-quantizing), so no early query loses a pre-block key to a later row's
 //! ring write.
 //!
+//! **Cursors.** The KV rows and the conv history are written in place as the
+//! visits run, but the position tags, the per-visit KV cursors and `seq_pos`
+//! are published together, once, after the block succeeded and its head rows
+//! are read back ([`Inkling2GpuState::commit_step_rows`]); the block's own
+//! rows are staged in the gather maps, not read from the tags. A block that
+//! fails after its first visit therefore moves no cursor, joins the device and
+//! latches the state `NeedsReset` (`DecodeHealth`): no retry on a prefix the
+//! failed step may have modified, a session reset re-admits it. The scalar
+//! decode ([`crate::gpu_forward::forward_token_gpu`]) is transactional the same
+//! way, and so is the frozen decode ([`crate::decode_step::finish_decode_step`]).
+//!
 //! **Routes.** Stage 1 executes the F16 dense route and the grouped
 //! weight-only experts; [`PrefillRoutes`] names the activation tier of each
 //! site. Typed-XTS loads on gfx1201, gfx1100 and gfx1151; anything else keeps the scalar loop.
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
+use crate::decode_replay::latch_after_stage_failure;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
 use crate::gpu::{
     swa_gather_map, swa_slot, swa_window_len, Inkling2Controller, Inkling2GpuLayer,
@@ -79,8 +92,23 @@ use std::ffi::c_void;
 use std::sync::{Arc, LazyLock};
 
 mod window;
+mod window_frozen;
+mod window_plan;
 pub use window::{
-    forward_window_rows, forward_window_rows_traced, WindowHead, WindowJournal, WindowSites,
+    forward_window_rows, forward_window_rows_traced, raw8_admission, raw8_stream_offset_bytes,
+    window_argmax_strided, WindowDense, WindowHead, WindowHeadBuf, WindowJournal, WindowSites,
+    RAW8_ROWS,
+};
+#[doc(hidden)]
+pub use window::{head_faults, WINDOW_KERNELS_SRC};
+pub use window_frozen::{
+    enqueue_window_body, plan_window8, plant_head_decoys, stage_window8, window_picks_postlude,
+    WindowArena8, WindowPlan8, WindowPlanError,
+};
+pub use window_plan::{
+    admit_window8, window_end_spans, window_sites_bits, window_visit_split_cap, WindowAdmission,
+    WindowBucket, WindowBuckets, WindowInput8, WindowKeyParts, WindowLayout, WindowRecipe,
+    WindowRefusal, IO_ROWS_OFFSET, WINDOW_ABI_REV, WINDOW_BUCKET_CUTS, WINDOW_ROWS,
 };
 
 /// Renormalization epsilon of the sigmoid + bias router.
@@ -118,6 +146,44 @@ extern "C" __global__ void ink_pf_gemv_f32_rows(
     for (int rr = 0; rr < PF_GR; ++rr) sum[rr] = 0.0f;
     for (int k = t; k < K; k += bs) {
         const float a = A[m * K + k];
+#pragma unroll
+        for (int rr = 0; rr < PF_GR; ++rr) {
+            if (r0 + rr < rows) sum[rr] += a * x[(size_t)(r0 + rr) * x_ld + k];
+        }
+    }
+#pragma unroll
+    for (int rr = 0; rr < PF_GR; ++rr) sdata[rr * bs + t] = sum[rr];
+    __syncthreads();
+    for (int s = bs / 2; s > 0; s >>= 1) {
+        if (t < s) {
+#pragma unroll
+            for (int rr = 0; rr < PF_GR; ++rr) sdata[rr * bs + t] += sdata[rr * bs + t + s];
+        }
+        __syncthreads();
+    }
+    if (t < PF_GR && r0 + t < rows) y[(size_t)(r0 + t) * y_ld + m] = sdata[t * bs];
+}
+
+// `ink_pf_gemv_f32_rows` over the compact F16 controller weights: the weight is read as a half and
+// widened in register (`(float)h` is exact), the same lane-strided K loop and shared-memory tree, so
+// each y is bitwise the F32 kernel's over the widened weights.
+extern "C" __global__ void ink_pf_gemv_h16w_rows(
+    const _Float16* __restrict__ A,
+    const float* __restrict__ x, int x_ld,
+    float* __restrict__ y, int y_ld,
+    int M, int K, int rows)
+{
+    extern __shared__ float sdata[];
+    const int m = blockIdx.x;
+    const int r0 = blockIdx.y * PF_GR;
+    const int t = threadIdx.x;
+    const int bs = blockDim.x;
+    if (m >= M) return;
+    float sum[PF_GR];
+#pragma unroll
+    for (int rr = 0; rr < PF_GR; ++rr) sum[rr] = 0.0f;
+    for (int k = t; k < K; k += bs) {
+        const float a = (float)A[m * K + k];
 #pragma unroll
         for (int rr = 0; rr < PF_GR; ++rr) {
             if (r0 + rr < rows) sum[rr] += a * x[(size_t)(r0 + rr) * x_ld + k];
@@ -347,17 +413,83 @@ __global__ void ink_pf_rotate_awq_slots_i8(
 }
 "#;
 
-const PF_SYMBOLS: [&str; 4] = [
+const PF_SYMBOLS: [&str; 5] = [
     "ink_pf_gemv_f32_rows",
+    "ink_pf_gemv_h16w_rows",
     "ink_pf_kv_commit_f16",
     "ink_pf_rotate_awq_slots",
     "ink_pf_rotate_awq_slots_i8",
 ];
 
+/// Prefill expert producers v2 (`kernels/src/inkling2_prefill_producers_gfx1201.hip`): gfx1201 twins of the gate/up producer
+/// (`ink_pf_rotate_awq_slots_i8`) and of the grouped SiTU down producer
+/// (`ffn_situ_grouped_rotate_i8_gfx1201`), byte-identical to them.
+const INKLING2_PF_V2_MODULE: &str = "inkling2_gpu_prefill_producers";
+const INKLING2_PF_V2_HIP_SRC: &str = rdna_compute::kernels::INKLING2_PREFILL_PRODUCERS_GFX1201_SRC;
+const PF_V2_GU_SYMBOL: &str = "ink_pf_rotate_awq_sorted_i8_v2";
+const PF_V2_DN_SYMBOL: &str = "ink_pf_situ_down_i8_v2";
+
+/// `HIPFIRE_INK_PF_GU_V2` (developer, default on): blocked A8 gfx1201 prefill runs the v2 (expert-sorted) gate/up producer.
+/// `=0` keeps `ink_pf_rotate_awq_slots_i8`.
+static PRODUCER_GU_V2: LazyLock<bool> =
+    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_INK_PF_GU_V2", true));
+/// `HIPFIRE_INK_PF_DN_V2` (developer, default on): blocked A8 gfx1201 prefill runs the v2 SiTU down producer
+/// when the down shape admits it. `=0` keeps `ffn_situ_grouped_rotate_i8_gfx1201`.
+static PRODUCER_DN_V2: LazyLock<bool> =
+    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_INK_PF_DN_V2", true));
+
+fn pf_v2_enabled(gpu: &Gpu) -> bool {
+    gpu.arch_caps.is_gfx1201() && (*PRODUCER_GU_V2 || *PRODUCER_DN_V2)
+}
+
+/// Whether this launch's grouped A8 SiTU down producer is the v2 twin [`PF_V2_DN_SYMBOL`]: the one predicate
+/// the launch follows ([`situ_down_v2_for`] under this process's `HIPFIRE_INK_PF_DN_V2` and the thread's owned
+/// substitution scope).
+pub fn situ_down_v2(gpu: &Gpu, cfg: &crate::config::Inkling2Config) -> bool {
+    situ_down_v2_for(
+        gpu.arch_caps.is_gfx1201(),
+        *PRODUCER_DN_V2,
+        rdna_compute::owned_subst::scope_active(),
+        cfg,
+    )
+}
+
+/// [`situ_down_v2`] with its inputs explicit. Inside the owned decode scope (`owned_scope`) the producer is
+/// always the grouped `ffn_situ_grouped_rotate_i8_gfx1201` (byte-identical output): railgun certifies it and
+/// not the v2 twin, whose pointer-table reads are base-memory-derived, so the owned program, its census and
+/// its corpus program name the grouped node whatever the switch. Elsewhere (prefill, retained and eager
+/// decode) the v2 twin runs when the switch is on, the arch is exact gfx1201 and the down shape admits it
+/// (last group half padding 1152 -> 1280, F32 betas the kernel's multiply-by-reciprocal / IEEE-divide pair
+/// covers).
+pub fn situ_down_v2_for(
+    gfx1201: bool,
+    switch: bool,
+    owned_scope: bool,
+    cfg: &crate::config::Inkling2Config,
+) -> bool {
+    let (inter, phys) = crate::weights::xts_down_dims(cfg);
+    gfx1201
+        && switch
+        && !owned_scope
+        && inter % 256 == 128
+        && phys == inter + 128
+        && MOE_GROUPED_BLOCK_M % 2 == 0
+        && cfg.situ_beta.is_finite()
+        && cfg.situ_beta != 0.0
+        && cfg.situ_linear_beta.is_finite()
+        && cfg.situ_linear_beta != 0.0
+}
+
 pub(crate) fn ensure_pf_kernels(gpu: &mut Gpu) -> Result<(), String> {
     for sym in PF_SYMBOLS {
         gpu.ensure_kernel_public(INKLING2_PF_MODULE, INKLING2_PF_HIP_SRC, sym)
             .map_err(|e| format!("inkling2 prefill: kernel {sym}: {e:?}"))?;
+    }
+    if pf_v2_enabled(gpu) {
+        for sym in [PF_V2_GU_SYMBOL, PF_V2_DN_SYMBOL] {
+            gpu.ensure_kernel_public(INKLING2_PF_V2_MODULE, INKLING2_PF_V2_HIP_SRC, sym)
+                .map_err(|e| format!("inkling2 prefill: kernel {sym}: {e:?}"))?;
+        }
     }
     Ok(())
 }
@@ -610,12 +742,22 @@ impl PrefillRoutes {
     }
 }
 
-/// Routes the blocked prefill runs when no Qwen activation knob is set
-/// ([`crate::gpu::resolve_prefill_routes`]).
-pub const PREFILL_ROUTES_DEFAULT: PrefillRoutes = PrefillRoutes {
-    dense: PrefillActTier::A8,
-    experts: PrefillActTier::A8,
-};
+/// Routes the blocked prefill runs on `arch` when no Qwen activation knob is set
+/// ([`crate::gpu::resolve_prefill_routes`]). gfx1100/gfx1151 run dense A4 over
+/// A8 experts: pp2048 ×1.025 (gfx1100) / ×1.045 (gfx1151) over A8/A8 at a KLD
+/// cost inside the Qwen margin. gfx1201 keeps A8/A8: its dense A4 is slower
+/// (×0.91). The gfx11 A8 opt-in (`kernel.gfx11_a8_prefill` /
+/// `HIPFIRE_GFX11_A8_PREFILL`) restores A8/A8.
+pub fn prefill_routes_default(arch: &str) -> PrefillRoutes {
+    let dense = match arch {
+        "gfx1100" | "gfx1151" => PrefillActTier::A4,
+        _ => PrefillActTier::A8,
+    };
+    PrefillRoutes {
+        dense,
+        experts: PrefillActTier::A8,
+    }
+}
 
 /// Whether [`forward_prefill_gpu`] runs the blocked path for this load: gfx1201/gfx1100/gfx1151,
 /// typed-XTS layout (symmetric qt44 + AWQ sidecars, F16 router), Mini geometry,
@@ -856,6 +998,26 @@ impl PrefillScratch {
         }
     }
 
+    /// Non-owning `rows`-row scratch over caller-owned regions (the window arena's
+    /// N-row slices, sized by [`Self::sizes`]). Never passed to [`Self::free`].
+    pub(crate) fn window_views(
+        rows: usize,
+        x_rot: GpuTensor,
+        y_gu: GpuTensor,
+        y_dn: GpuTensor,
+        msg: GpuTensor,
+        embed: GpuTensor,
+    ) -> Self {
+        Self {
+            rows,
+            x_rot,
+            y_gu,
+            y_dn,
+            msg,
+            embed,
+        }
+    }
+
     /// Device bytes held.
     pub fn bytes(&self) -> u64 {
         [&self.x_rot, &self.y_gu, &self.y_dn, &self.msg, &self.embed]
@@ -988,6 +1150,54 @@ fn check_decode_pos(bundle: &Inkling2Bundle, pos: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// [`forward_prefill_gpu`] that writes the last row's unpadded logits directly
+/// into `dst` on the device (no D2H download and no H2D re-upload). Falls back
+/// to the scalar loop plus one upload when the blocked prefill is unavailable.
+pub(crate) fn forward_prefill_device_head(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    ids: &[u32],
+    start_pos: usize,
+    dst: &GpuTensor,
+) -> Result<(), String> {
+    if !prefill_supported(bundle, gpu) {
+        let mut row = Vec::new();
+        scalar_prefill(bundle, gpu, ids, start_pos, PrefillLogits::Last(&mut row))?;
+        return crate::lanes::upload_row(gpu, &row, dst);
+    }
+    let routes = bundle
+        .gpu_state
+        .as_ref()
+        .map(|s| s.prefill_routes)
+        .unwrap_or(PrefillRoutes::F16);
+    let block_rows = prefill_chunk_rows(bundle, gpu);
+    prefill_impl(
+        bundle,
+        gpu,
+        ids,
+        start_pos,
+        PrefillLogits::None,
+        PrefillMode::BLOCKED,
+        routes,
+        block_rows,
+        None,
+        None,
+        Some(dst),
+    )
+}
+
+/// One decode step whose unpadded logits go directly into `dst` on the device.
+pub(crate) fn forward_decode_device_head(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    token_id: u32,
+    pos: usize,
+    dst: &GpuTensor,
+) -> Result<(), String> {
+    check_decode_pos(bundle, pos)?;
+    forward_prefill_device_head(bundle, gpu, &[token_id], pos, dst)
+}
+
 /// One decode step: `token_id` at `pos` (the session cursor), host logits of
 /// the unpadded vocab. Runs the blocked body at one row when
 /// [`prefill_supported`] (the load's prefill routes: dense GEMV at M=1, routed
@@ -1055,6 +1265,7 @@ pub fn forward_prefill_gpu_taps(
         block_rows,
         None,
         Some(taps),
+        None,
     )
 }
 
@@ -1095,7 +1306,7 @@ pub fn forward_prefill_gpu_with(
     trace: Option<&mut Vec<Vec<f32>>>,
 ) -> Result<(), String> {
     prefill_impl(
-        bundle, gpu, ids, start_pos, logits, mode, routes, block_rows, trace, None,
+        bundle, gpu, ids, start_pos, logits, mode, routes, block_rows, trace, None, None,
     )
 }
 
@@ -1113,6 +1324,7 @@ fn prefill_impl(
     block_rows: usize,
     mut trace: Option<&mut Vec<Vec<f32>>>,
     taps: Option<&GpuTensor>,
+    device_head: Option<&GpuTensor>,
 ) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
@@ -1188,6 +1400,7 @@ fn prefill_impl(
             block_rows,
             trace,
             taps,
+            device_head,
         );
         gpu.ordinary_prefill_exit(ordinary);
         gpu.flags = saved;
@@ -1212,6 +1425,7 @@ fn prefill_blocks(
     block_rows: usize,
     mut trace: Option<&mut Vec<Vec<f32>>>,
     taps: Option<&GpuTensor>,
+    device_head: Option<&GpuTensor>,
 ) -> Result<(), String> {
     let n = ids.len();
     let mut done = 0usize;
@@ -1220,15 +1434,20 @@ fn prefill_blocks(
         let block = &ids[done..done + take];
         let p = start_pos + done;
         let last_block = done + take == n;
-        let want = match &*logits {
-            PrefillLogits::None => HeadRows::None,
-            PrefillLogits::Last(_) if last_block => HeadRows::Last,
-            PrefillLogits::Last(_) => HeadRows::None,
-            PrefillLogits::Rows { from, .. } => {
-                if p + take > *from {
-                    HeadRows::From(from.saturating_sub(p))
-                } else {
-                    HeadRows::None
+        let blk_device_head = if last_block { device_head } else { None };
+        let want = if blk_device_head.is_some() {
+            HeadRows::Last
+        } else {
+            match &*logits {
+                PrefillLogits::None => HeadRows::None,
+                PrefillLogits::Last(_) if last_block => HeadRows::Last,
+                PrefillLogits::Last(_) => HeadRows::None,
+                PrefillLogits::Rows { from, .. } => {
+                    if p + take > *from {
+                        HeadRows::From(from.saturating_sub(p))
+                    } else {
+                        HeadRows::None
+                    }
                 }
             }
         };
@@ -1254,9 +1473,24 @@ fn prefill_blocks(
             frozen: None,
             taps: blk_taps.as_ref(),
             win: None,
+            lanes: None,
+            device_head: blk_device_head,
         };
         let mut o = Owned::default();
         let r = drive_block(gpu, &ctx, gs, block, &mut o, want, trace.as_deref_mut());
+        // A block that failed after its first visit began leaves KV rows and
+        // conv state written in place and the host cursors at the block's
+        // start: no retry on that prefix (B0). Join the device, then latch;
+        // only a session reset re-admits.
+        if o.touched {
+            if let Err(e) = &r {
+                latch_after_stage_failure(
+                    gpu,
+                    gs,
+                    &format!("eager prefill block at pos {p} ({take} rows) failed: {e}"),
+                );
+            }
+        }
         o.free(gpu);
         if let Some(m) = row_maps {
             m.free(gpu);
@@ -1459,7 +1693,9 @@ fn dup_into(gpu: &mut Gpu, src: &GpuTensor, dst: &GpuTensor, n: usize) -> Result
 // Row-batched primitives
 // ---------------------------------------------------------------------------
 
-/// `y [rows, M] = x [rows, K] . A^T`, singleton `gemv_f32` arithmetic per row.
+/// `y [rows, M] = x [rows, K] . A^T`, singleton `gemv_f32` arithmetic per row. `A` is F32, or the
+/// compact F16 controller backing (widened in register by `ink_pf_gemv_h16w_rows`, bitwise the F32
+/// kernel over the widened weight).
 #[allow(clippy::too_many_arguments)]
 fn gemv_rows(
     gpu: &mut Gpu,
@@ -1472,7 +1708,16 @@ fn gemv_rows(
     k: usize,
     rows: usize,
 ) -> Result<(), String> {
-    if a.buf.size() < m * k * 4 {
+    let (sym, elem_bytes) = match a.dtype {
+        DType::F32 => ("ink_pf_gemv_f32_rows", 4),
+        DType::F16 => ("ink_pf_gemv_h16w_rows", 2),
+        other => {
+            return Err(format!(
+                "inkling2 prefill: gemv weight dtype {other:?} (F32 or compact F16 only)"
+            ))
+        }
+    };
+    if a.buf.size() < m * k * elem_bytes {
         return Err("inkling2 prefill: gemv weight too small".into());
     }
     let bs = 256usize.min(k);
@@ -1487,7 +1732,7 @@ fn gemv_rows(
     b.push_i32(rows as i32);
     launch(
         gpu,
-        "ink_pf_gemv_f32_rows",
+        sym,
         [grid_u32(m, "gemv")?, grid_u32(rows.div_ceil(8), "gemv")?, 1],
         [bs as u32, 1, 1],
         (8 * bs * 4) as u32,
@@ -1771,6 +2016,7 @@ fn dense_q8_route(
     };
     c.mode.gemm
         && c.win.is_none()
+        && c.lanes.is_none()
         && n > 1
         && c.frozen.is_none()
         && c.routes.dense == PrefillActTier::A8
@@ -2025,28 +2271,54 @@ fn router_rows(
 // One visit over a block of rows
 // ---------------------------------------------------------------------------
 
-/// State access of a visit: the live state (stock prefill/decode, which stores
-/// tags and cursors as it goes) or the frozen decode body, which only reads it.
-enum Gs<'a> {
+/// State access of a visit: the live state (stock prefill/decode, which writes
+/// KV rows and conv state in place but publishes tags and cursors only after
+/// the whole block succeeded) or the frozen decode body, which only reads it.
+enum Gs<'a, 'b> {
     Live(&'a mut Inkling2GpuState),
     Frozen(&'a Inkling2GpuState),
+    Lanes(&'a mut [&'b mut Inkling2GpuState]),
 }
 
-impl std::ops::Deref for Gs<'_> {
+impl std::ops::Deref for Gs<'_, '_> {
     type Target = Inkling2GpuState;
     fn deref(&self) -> &Inkling2GpuState {
         match self {
             Gs::Live(g) => g,
             Gs::Frozen(g) => g,
+            Gs::Lanes(ls) => ls[0],
         }
     }
 }
 
-impl Gs<'_> {
+impl<'b> Gs<'_, 'b> {
     fn live(&mut self) -> Result<&mut Inkling2GpuState, String> {
         match self {
             Gs::Live(g) => Ok(&mut **g),
-            Gs::Frozen(_) => Err("inkling2 decode: the frozen body cannot mutate state".into()),
+            Gs::Frozen(_) | Gs::Lanes(_) => {
+                Err("inkling2 decode: cannot borrow single live state here".into())
+            }
+        }
+    }
+
+    fn lanes(&self) -> Result<&[&'b mut Inkling2GpuState], String> {
+        match self {
+            Gs::Lanes(ls) => Ok(ls),
+            _ => Err("inkling2 lane decode: missing lane states".into()),
+        }
+    }
+
+    fn check_eager_fault(&mut self, p: usize, rows: usize, visit: usize) -> Result<(), String> {
+        match self {
+            Gs::Live(g) => g.eager_fault_check(p, rows, visit),
+            Gs::Lanes(ls) => {
+                for lgs in ls.iter_mut() {
+                    let pos = lgs.seq_pos;
+                    lgs.eager_fault_check(pos, 1, visit)?;
+                }
+                Ok(())
+            }
+            Gs::Frozen(_) => Ok(()),
         }
     }
 }
@@ -2061,6 +2333,15 @@ pub(crate) struct FrozenVisit<'a> {
     pub visit_out: &'a GpuTensor,
     /// `[n_embd]` F32 destination of the block push (first visit of a block).
     pub push_dst: Option<&'a GpuTensor>,
+}
+
+/// Pre-uploaded gather maps and Q8 positions for one shared multi-lane decode
+/// forward ([`forward_lane_rows`]). Row `b` belongs to lane state `b` in
+/// [`Gs::Lanes`].
+struct LaneRowSet<'a> {
+    maps: &'a [RowMaps],
+    /// Pre-uploaded `[n]` i32 positions for Q8 KV writes (`None` on F16 KV).
+    q8_pos: Option<&'a GpuTensor>,
 }
 
 struct BlockCtx<'a> {
@@ -2081,6 +2362,12 @@ struct BlockCtx<'a> {
     /// Exact verify window (N rows, per-site tile or per-row C1); `None` on
     /// every stock path.
     win: Option<&'a window::WindowCtx<'a>>,
+    /// Shared multi-lane decode epoch: per-row states and gather maps; `None`
+    /// on every single-sequence path.
+    lanes: Option<&'a LaneRowSet<'a>>,
+    /// Device destination for the last row's unpadded logits (`HeadRows::Last`
+    /// only; avoids D2H + H2D round-trip on the engine loop).
+    device_head: Option<&'a GpuTensor>,
 }
 
 struct VisitOut {
@@ -2105,11 +2392,10 @@ fn run_visit_rows(
     visit: usize,
     phys: usize,
     msgs: Option<Msgs<'_>>,
-    gs: &mut Inkling2GpuState,
+    g: &mut Gs<'_, '_>,
 ) -> Result<VisitOut, String> {
     let mut ar = Arena::default();
-    let mut g = Gs::Live(gs);
-    match visit_body(gpu, c, layer, x, blocks, visit, phys, msgs, &mut g, &mut ar) {
+    match visit_body(gpu, c, layer, x, blocks, visit, phys, msgs, g, &mut ar) {
         Ok((vo, push)) => {
             let visit_out = ar.take(vo);
             let push = push.map(|p| ar.take(p));
@@ -2123,6 +2409,136 @@ fn run_visit_rows(
     }
 }
 
+/// Per-lane attention epilogue (K/V short conv + clip + V head-norm + Q/Rel
+/// clip + τ scaling + KV cache write) for a shared multi-lane decode epoch.
+#[allow(clippy::too_many_arguments)]
+fn attn_post_lanes(
+    gpu: &mut Gpu,
+    cfg: &Inkling2Config,
+    layer: &Inkling2GpuLayer,
+    states: &[&mut Inkling2GpuState],
+    lctx: &LaneRowSet<'_>,
+    ar: &mut Arena,
+    visit: usize,
+    swa: bool,
+    q: T,
+    r: T,
+    k_raw: T,
+    v_raw: T,
+    dyn_kv: Option<(T, T, usize)>,
+) -> Result<(), String> {
+    let n = states.len();
+    let nh = cfg.n_head;
+    let nkv = cfg.n_head_kv;
+    let hd = cfg.head_dim;
+    let ekv = nkv * hd;
+    let eattn = nh * hd;
+    let erel = nh * cfg.n_rel;
+    let eps = cfg.rms_norm_eps;
+    let kv_q8 = states[0].kv_codec.is_q8();
+    let kv_f32 = if kv_q8 {
+        Some((
+            ar.f32(gpu, ekv, "lane_k_conv")?,
+            ar.f32(gpu, ekv, "lane_vc")?,
+        ))
+    } else {
+        None
+    };
+    for b in 0..n {
+        let lgs = &*states[b];
+        let pos = lgs.seq_pos;
+        let ring = lgs.visit_rows[visit];
+        if !swa && pos + 1 > ring {
+            return Err(format!(
+                "inkling2 lane decode: visit {visit} KV overflow at pos {pos} (rows {ring})"
+            ));
+        }
+        check_pre_block_tags(lgs, visit, swa, pos)?;
+        let planes_short = if kv_q8 {
+            [&lgs.k_cache[visit], &lgs.v_cache[visit]].iter().any(|pl| {
+                pl.first()
+                    .is_none_or(|t| t.buf.size() < ring * INKLING2_Q8_ROW_BYTES)
+            })
+        } else {
+            (0..nkv).any(|h| {
+                [&lgs.k_cache[visit], &lgs.v_cache[visit]]
+                    .iter()
+                    .any(|c| c.get(h).is_none_or(|t| t.buf.size() < ring * hd * 2))
+            })
+        };
+        if planes_short {
+            return Err(format!(
+                "inkling2 lane decode: visit {visit} KV cache planes"
+            ));
+        }
+        let qb = view(ar.get(q), b * eattn, &[eattn])?;
+        let rb = view(ar.get(r), b * erel, &[erel])?;
+        let kb = view(ar.get(k_raw), b * ekv, &[ekv])?;
+        let vb = view(ar.get(v_raw), b * ekv, &[ekv])?;
+        let dkb = dyn_kv
+            .map(|(dk, _, dw)| view(ar.get(dk), b * dw, &[dw]))
+            .transpose()?;
+        let dvb = dyn_kv
+            .map(|(_, dv, dw)| view(ar.get(dv), b * dw, &[dw]))
+            .transpose()?;
+        let kv16 = if kv_q8 {
+            None
+        } else {
+            let slot = swa_slot(pos, ring);
+            let at =
+                |t: &GpuTensor| t.buf.as_ptr().wrapping_byte_add(slot * hd * 2) as *const c_void;
+            Some(FzKv16 {
+                k: std::array::from_fn(|h| lgs.k_cache[visit].get(h).map_or(std::ptr::null(), at)),
+                v: std::array::from_fn(|h| lgs.v_cache[visit].get(h).map_or(std::ptr::null(), at)),
+                row_ld: 0,
+            })
+        };
+        let post = Inkling2FzAttnPost {
+            q: &qb,
+            q_scale: &layer.q_clip,
+            qk_clip: cfg.qk_clip,
+            rel: &rb,
+            rel_scale: &layer.rel_clip,
+            rel_clip: cfg.rel_clip,
+            k_raw: &kb,
+            v_raw: &vb,
+            k_sw: &layer.k_conv,
+            v_sw: &layer.v_conv,
+            dyn_kv: match (dyn_kv, dkb.as_ref(), dvb.as_ref()) {
+                (Some((_, _, dw)), Some(dk), Some(dv)) => Some((dk, dv, dw)),
+                _ => None,
+            },
+            conv_scale: if swa { 1.0 / 5.0f32.sqrt() } else { 1.0 / 3.0 },
+            state: &lgs.conv[visit],
+            state_stride: INKLING2_CONV_WIDTH,
+            k_off: 0,
+            v_off: ekv,
+            state_update: true,
+            v_eps: eps,
+            k_f32: kv_f32.map(|(k, _)| ar.get(k)),
+            v_f32: kv_f32.map(|(_, v)| ar.get(v)),
+            kv16,
+            rows: 1,
+            nh,
+            nkv,
+            tau: lgs.tau_operand(swa),
+            pos0: pos,
+        };
+        hip(gpu.inkling2_fz_attn_post(&post), "lane attention epilogue")?;
+        if let Some((k32, v32)) = kv_f32 {
+            let pos_buf = lctx
+                .q8_pos
+                .ok_or("inkling2 lane decode: missing Q8 position buffer")?
+                .buf
+                .byte_view(b * 4, 4);
+            for (src, planes) in [(k32, &lgs.k_cache[visit]), (v32, &lgs.v_cache[visit])] {
+                write_q8_row(gpu, &planes[0], ar.get(src), &pos_buf, swa, ring, nkv, hd)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn visit_body(
     gpu: &mut Gpu,
@@ -2133,7 +2549,7 @@ fn visit_body(
     visit: usize,
     phys: usize,
     msgs: Option<Msgs<'_>>,
-    gs: &mut Gs<'_>,
+    gs: &mut Gs<'_, '_>,
     ar: &mut Arena,
 ) -> Result<(T, Option<T>), String> {
     let cfg = c.cfg;
@@ -2149,6 +2565,8 @@ fn visit_body(
     let eps = cfg.rms_norm_eps;
     let swa = cfg.swa_layers[phys];
     let ne = n * e;
+    // Frozen window overlay (slice 1A): the visit's fixed destinations and grid capacity.
+    let fwin = c.win.and_then(|w| w.frozen.as_ref());
 
     // --- attention inputs: AttnRes mix (visit 0 / phys 0 takes x itself),
     // loop controllers (pass > 0), input norms and the dense AWQ+FWHT
@@ -2314,8 +2732,10 @@ fn visit_body(
     // Projections. One row (gfx1201): q, k, v, rel and the output gate in one
     // launch, each bitwise its singleton GEMV.
     let q = ar.f32(gpu, n * eattn, "q")?;
-    let k_raw = ar.f32(gpu, n * ekv, "k_raw")?;
-    let v_raw = ar.f32(gpu, n * ekv, "v_raw")?;
+    // The four raw conv producers (k, v, attention-out, MoE) are the journal's
+    // `Raw8` payload when the window records it (`window::raw_stream`).
+    let k_raw = window::raw_stream(gpu, c, ar, visit, 0, "k_raw")?;
+    let v_raw = window::raw_stream(gpu, c, ar, visit, 1, "v_raw")?;
     let r = ar.f32(gpu, n * erel, "r")?;
     let gate = ar.f32(gpu, n * eattn, "gate")?;
     let projs = [
@@ -2331,7 +2751,13 @@ fn visit_body(
             .iter()
             .map(|&(wt, x, y)| (wt, ar.get(x), ar.get(y)))
             .collect();
-        window::dense_group(gpu, w.sites.dense, &ps, n)?;
+        window::dense_group(gpu, w.dense, w.sites.dense, &ps, n)?;
+    } else if c.lanes.is_some() {
+        let ps: Vec<_> = projs
+            .iter()
+            .map(|&(wt, x, y)| (wt, ar.get(x), ar.get(y)))
+            .collect();
+        window::dense_group(gpu, WindowDense::PmTile, true, &ps, n)?;
     } else if one_row_proj {
         let ps: Vec<_> = projs
             .iter()
@@ -2378,247 +2804,277 @@ fn visit_body(
         n,
         gemm,
     )?;
-    let ring = gs.visit_rows[visit];
-    if c.frozen.is_none() && !swa && p + n > ring {
-        return Err(format!(
-            "inkling2 prefill: visit {visit} KV overflow at pos {} (rows {ring})",
-            p + n - 1
-        ));
-    }
-    // K/V convs (static on SWA; plus the dynamic taps on full layers), K clip,
-    // V head-norm, the K/V stores and the Q / Rel clips: one launch. Where the
-    // K/V land: the cache slot (one-row block, committed before its decode
-    // attention), F16 staging planes (blocked attention, committed after it)
-    // or F32 rows (row-exact attention writes them per row).
-    let one_row = c.mode.blocked_attn && (c.row_maps.is_some() || c.frozen.is_some());
-    if c.mode.blocked_attn && c.frozen.is_none() {
-        check_pre_block_tags(gs, visit, swa, p)?;
-    }
-    let kv_q8 = gs.kv_codec.is_q8();
-    let plane = nkv * n * hd;
-    let staged = if c.mode.blocked_attn && !one_row {
-        Some(if kv_q8 {
-            // Q8 stage: the block rows as a Q8_0 plane (row i = block row i,
-            // 1088 B each), written by the shared batched writer.
-            (
-                ar.alloc(gpu, &[n * INKLING2_Q8_ROW_BYTES], DType::Raw, "k_stage")?,
-                ar.alloc(gpu, &[n * INKLING2_Q8_ROW_BYTES], DType::Raw, "v_stage")?,
-            )
-        } else {
-            (
-                ar.alloc(gpu, &[plane], DType::F16, "k_stage")?,
-                ar.alloc(gpu, &[plane], DType::F16, "v_stage")?,
-            )
-        })
-    } else {
-        None
-    };
-    // F32 K/V rows: the row-exact attention writes them per row; a Q8 load's
-    // blocked and one-row sites also take the producer's F32 rows to the
-    // shared Q8_0 writers (one quantization of the F32 value, no F16 hop).
-    let kv_f32 = if !c.mode.blocked_attn || kv_q8 {
-        Some((ar.f32(gpu, n * ekv, "k_conv")?, ar.f32(gpu, n * ekv, "vc")?))
-    } else {
-        None
-    };
-    let kv16 = if kv_q8 {
-        None
-    } else if one_row {
-        // Frozen decode passes the plane BASES: the device forms the slot.
-        let slot = if c.frozen.is_some() {
-            0
-        } else {
-            swa_slot(p, ring)
-        };
-        let at = |t: &GpuTensor| t.buf.as_ptr().wrapping_byte_add(slot * hd * 2) as *const c_void;
-        Some(FzKv16 {
-            k: std::array::from_fn(|h| gs.k_cache[visit].get(h).map_or(std::ptr::null(), at)),
-            v: std::array::from_fn(|h| gs.v_cache[visit].get(h).map_or(std::ptr::null(), at)),
-            row_ld: 0,
-        })
-    } else {
-        staged.map(|(ks, vs)| {
-            let at = |t: T, h: usize| {
-                ar.get(t).buf.as_ptr().wrapping_byte_add(h * n * hd * 2) as *const c_void
-            };
-            FzKv16 {
-                k: std::array::from_fn(|h| if h < nkv { at(ks, h) } else { std::ptr::null() }),
-                v: std::array::from_fn(|h| if h < nkv { at(vs, h) } else { std::ptr::null() }),
-                row_ld: hd,
-            }
-        })
-    };
-    let planes_short = one_row
-        && if kv_q8 {
-            [&gs.k_cache[visit], &gs.v_cache[visit]].iter().any(|pl| {
-                pl.first()
-                    .is_none_or(|t| t.buf.size() < ring * INKLING2_Q8_ROW_BYTES)
-            })
-        } else {
-            (0..nkv).any(|h| {
-                [&gs.k_cache[visit], &gs.v_cache[visit]]
-                    .iter()
-                    .any(|c| c.get(h).is_none_or(|t| t.buf.size() < ring * hd * 2))
-            })
-        };
-    if planes_short {
-        return Err(format!("inkling2 prefill: visit {visit} KV cache planes"));
-    }
-    let post = Inkling2FzAttnPost {
-        q: ar.get(q),
-        q_scale: &layer.q_clip,
-        qk_clip: cfg.qk_clip,
-        rel: ar.get(r),
-        rel_scale: &layer.rel_clip,
-        rel_clip: cfg.rel_clip,
-        k_raw: ar.get(k_raw),
-        v_raw: ar.get(v_raw),
-        k_sw: &layer.k_conv,
-        v_sw: &layer.v_conv,
-        dyn_kv: dyn_kv.map(|(dk, dv, dw)| (ar.get(dk), ar.get(dv), dw)),
-        conv_scale: if swa { 1.0 / 5.0f32.sqrt() } else { 1.0 / 3.0 },
-        state: &gs.conv[visit],
-        state_stride: INKLING2_CONV_WIDTH,
-        k_off: 0,
-        v_off: ekv,
-        state_update: n == 1,
-        v_eps: eps,
-        k_f32: kv_f32.map(|(k, _)| ar.get(k)),
-        v_f32: kv_f32.map(|(_, v)| ar.get(v)),
-        kv16,
-        rows: n,
-        nh,
-        nkv,
-        // Full visits: clipped Q/Rel of row `p + b` (frozen decode: the
-        // device position) times the load's τ table at and past the floor.
-        tau: gs.tau_operand(swa),
-        pos0: p,
-    };
-    hip(
-        match c.frozen {
-            Some(f) => gpu.inkling2_fz_attn_post_decode(
-                &post,
-                Inkling2DecodeAddr {
-                    pos: f.pos,
-                    ring_rows: ring as u32,
-                },
-            ),
-            None => gpu.inkling2_fz_attn_post(&post),
-        },
-        "attention epilogue",
-    )?;
-    // Q8 KV: the producer left the F32 K/V rows; the shared writers quantize
-    // them once into the cache slot (one-row block: the host position, or the
-    // frozen body's device position) or the block's Q8 stage plane.
-    if kv_q8 && c.mode.blocked_attn {
-        let (k32, v32) = kv_f32.ok_or("inkling2 prefill: Q8 KV needs the F32 K/V rows")?;
-        if let Some(f) = c.frozen {
-            for (src, planes) in [(k32, &gs.k_cache[visit]), (v32, &gs.v_cache[visit])] {
-                write_q8_row(gpu, &planes[0], ar.get(src), &f.pos.buf, swa, ring, nkv, hd)?;
-            }
-        } else if one_row {
-            let pos_t = ar.push(upload_pooled_raw(
+    // Attention epilogue + attention.
+    let attn_heads = ar.f32(gpu, n * eattn, "attn_heads")?;
+    if let Some(lctx) = c.lanes {
+        let lstates = gs.lanes()?;
+        attn_post_lanes(
+            gpu, cfg, layer, lstates, lctx, ar, visit, swa, q, r, k_raw, v_raw, dyn_kv,
+        )?;
+        for b in 0..n {
+            attn_one_row(
                 gpu,
-                &(p as i32).to_le_bytes(),
-                "kv position",
-            )?);
-            for (src, planes) in [(k32, &gs.k_cache[visit]), (v32, &gs.v_cache[visit])] {
-                write_q8_row(
+                cfg,
+                layer,
+                lstates[b],
+                ar,
+                &lctx.maps[b],
+                b,
+                visit,
+                q,
+                r,
+                sinks,
+                attn_heads,
+            )?;
+        }
+    } else {
+        let ring = gs.visit_rows[visit];
+        if c.frozen.is_none() && !swa && p + n > ring {
+            return Err(format!(
+                "inkling2 prefill: visit {visit} KV overflow at pos {} (rows {ring})",
+                p + n - 1
+            ));
+        }
+        // K/V convs (static on SWA; plus the dynamic taps on full layers), K clip,
+        // V head-norm, the K/V stores and the Q / Rel clips: one launch. Where the
+        // K/V land: the cache slot (one-row block, committed before its decode
+        // attention), F16 staging planes (blocked attention, committed after it)
+        // or F32 rows (row-exact attention writes them per row).
+        let one_row = c.mode.blocked_attn && (c.row_maps.is_some() || c.frozen.is_some());
+        if c.mode.blocked_attn && c.frozen.is_none() && fwin.is_none() {
+            check_pre_block_tags(gs, visit, swa, p)?;
+        }
+        let kv_q8 = gs.kv_codec.is_q8();
+        let plane = nkv * n * hd;
+        let staged = if c.mode.blocked_attn && !one_row {
+            Some(if kv_q8 {
+                // Q8 stage: the block rows as a Q8_0 plane (row i = block row i,
+                // 1088 B each), written by the shared batched writer.
+                (
+                    ar.alloc(gpu, &[n * INKLING2_Q8_ROW_BYTES], DType::Raw, "k_stage")?,
+                    ar.alloc(gpu, &[n * INKLING2_Q8_ROW_BYTES], DType::Raw, "v_stage")?,
+                )
+            } else {
+                (
+                    ar.alloc(gpu, &[plane], DType::F16, "k_stage")?,
+                    ar.alloc(gpu, &[plane], DType::F16, "v_stage")?,
+                )
+            })
+        } else {
+            None
+        };
+        // F32 K/V rows: the row-exact attention writes them per row; a Q8 load's
+        // blocked and one-row sites also take the producer's F32 rows to the
+        // shared Q8_0 writers (one quantization of the F32 value, no F16 hop).
+        let kv_f32 = if !c.mode.blocked_attn || kv_q8 {
+            Some((ar.f32(gpu, n * ekv, "k_conv")?, ar.f32(gpu, n * ekv, "vc")?))
+        } else {
+            None
+        };
+        let kv16 = if kv_q8 {
+            None
+        } else if one_row {
+            // Frozen decode passes the plane BASES: the device forms the slot.
+            let slot = if c.frozen.is_some() {
+                0
+            } else {
+                swa_slot(p, ring)
+            };
+            let at =
+                |t: &GpuTensor| t.buf.as_ptr().wrapping_byte_add(slot * hd * 2) as *const c_void;
+            Some(FzKv16 {
+                k: std::array::from_fn(|h| gs.k_cache[visit].get(h).map_or(std::ptr::null(), at)),
+                v: std::array::from_fn(|h| gs.v_cache[visit].get(h).map_or(std::ptr::null(), at)),
+                row_ld: 0,
+            })
+        } else {
+            staged.map(|(ks, vs)| {
+                let at = |t: T, h: usize| {
+                    ar.get(t).buf.as_ptr().wrapping_byte_add(h * n * hd * 2) as *const c_void
+                };
+                FzKv16 {
+                    k: std::array::from_fn(|h| if h < nkv { at(ks, h) } else { std::ptr::null() }),
+                    v: std::array::from_fn(|h| if h < nkv { at(vs, h) } else { std::ptr::null() }),
+                    row_ld: hd,
+                }
+            })
+        };
+        let planes_short = one_row
+            && if kv_q8 {
+                [&gs.k_cache[visit], &gs.v_cache[visit]].iter().any(|pl| {
+                    pl.first()
+                        .is_none_or(|t| t.buf.size() < ring * INKLING2_Q8_ROW_BYTES)
+                })
+            } else {
+                (0..nkv).any(|h| {
+                    [&gs.k_cache[visit], &gs.v_cache[visit]]
+                        .iter()
+                        .any(|c| c.get(h).is_none_or(|t| t.buf.size() < ring * hd * 2))
+                })
+            };
+        if planes_short {
+            return Err(format!("inkling2 prefill: visit {visit} KV cache planes"));
+        }
+        let post = Inkling2FzAttnPost {
+            q: ar.get(q),
+            q_scale: &layer.q_clip,
+            qk_clip: cfg.qk_clip,
+            rel: ar.get(r),
+            rel_scale: &layer.rel_clip,
+            rel_clip: cfg.rel_clip,
+            k_raw: ar.get(k_raw),
+            v_raw: ar.get(v_raw),
+            k_sw: &layer.k_conv,
+            v_sw: &layer.v_conv,
+            dyn_kv: dyn_kv.map(|(dk, dv, dw)| (ar.get(dk), ar.get(dv), dw)),
+            conv_scale: if swa { 1.0 / 5.0f32.sqrt() } else { 1.0 / 3.0 },
+            state: &gs.conv[visit],
+            state_stride: INKLING2_CONV_WIDTH,
+            k_off: 0,
+            v_off: ekv,
+            state_update: n == 1,
+            v_eps: eps,
+            k_f32: kv_f32.map(|(k, _)| ar.get(k)),
+            v_f32: kv_f32.map(|(_, v)| ar.get(v)),
+            kv16,
+            rows: n,
+            nh,
+            nkv,
+            // Full visits: clipped Q/Rel of row `p + b` (frozen decode: the
+            // device position) times the load's τ table at and past the floor.
+            tau: gs.tau_operand(swa),
+            // The frozen window reads its rows' positions on the device (`pos[b]`).
+            pos0: if fwin.is_some() { 0 } else { p },
+        };
+        hip(
+            match (c.frozen, fwin) {
+                (Some(f), _) => gpu.inkling2_fz_attn_post_decode(
+                    &post,
+                    Inkling2DecodeAddr {
+                        pos: f.pos,
+                        ring_rows: ring as u32,
+                    },
+                ),
+                (None, Some(_)) => gpu.inkling2_fz_attn_post_window(
+                    &post,
+                    &c.win.expect("frozen window overlay without a window").pos,
+                ),
+                (None, None) => gpu.inkling2_fz_attn_post(&post),
+            },
+            "attention epilogue",
+        )?;
+        // Q8 KV: the producer left the F32 K/V rows; the shared writers quantize
+        // them once into the cache slot (one-row block: the host position, or the
+        // frozen body's device position) or the block's Q8 stage plane.
+        if kv_q8 && c.mode.blocked_attn {
+            let (k32, v32) = kv_f32.ok_or("inkling2 prefill: Q8 KV needs the F32 K/V rows")?;
+            if let Some(f) = c.frozen {
+                for (src, planes) in [(k32, &gs.k_cache[visit]), (v32, &gs.v_cache[visit])] {
+                    write_q8_row(gpu, &planes[0], ar.get(src), &f.pos.buf, swa, ring, nkv, hd)?;
+                }
+            } else if one_row {
+                let pos_t = ar.push(upload_pooled_raw(
                     gpu,
-                    &planes[0],
-                    ar.get(src),
-                    &ar.get(pos_t).buf,
-                    swa,
-                    ring,
-                    nkv,
-                    hd,
-                )?;
-            }
-        } else if let Some((ks, vs)) = staged {
-            let rows_idx: Vec<u8> = (0..n as i32).flat_map(|i| i.to_le_bytes()).collect();
-            let pos_t = ar.push(upload_pooled_raw(gpu, &rows_idx, "kv stage rows")?);
-            for (src, dst) in [(k32, ks), (v32, vs)] {
-                hip(
-                    gpu.kv_cache_write_q8_0_batched(
-                        ar.get(dst),
+                    &(p as i32).to_le_bytes(),
+                    "kv position",
+                )?);
+                for (src, planes) in [(k32, &gs.k_cache[visit]), (v32, &gs.v_cache[visit])] {
+                    write_q8_row(
+                        gpu,
+                        &planes[0],
                         ar.get(src),
-                        ar.get(pos_t),
+                        &ar.get(pos_t).buf,
+                        swa,
+                        ring,
                         nkv,
                         hd,
-                        n,
-                    ),
-                    "kv q8 stage write",
-                )?;
+                    )?;
+                }
+            } else if let Some((ks, vs)) = staged {
+                // The frozen window keeps the immutable `[0..N)` stage-row indices in its arena;
+                // the eager window uploads them here.
+                let uploaded;
+                let idx: &GpuTensor = match fwin {
+                    Some(f) => f.q8_rows,
+                    None => {
+                        let rows_idx: Vec<u8> =
+                            (0..n as i32).flat_map(|i| i.to_le_bytes()).collect();
+                        uploaded = ar.push(upload_pooled_raw(gpu, &rows_idx, "kv stage rows")?);
+                        ar.get(uploaded)
+                    }
+                };
+                for (src, dst) in [(k32, ks), (v32, vs)] {
+                    hip(
+                        gpu.kv_cache_write_q8_0_batched(ar.get(dst), ar.get(src), idx, nkv, hd, n),
+                        "kv q8 stage write",
+                    )?;
+                }
             }
         }
-    }
-    if one_row && c.frozen.is_none() {
-        kv_tags(gs.live()?, visit, p, 1);
-    }
-    // Attention.
-    let attn_heads = ar.f32(gpu, n * eattn, "attn_heads")?;
-    if let Some(f) = c.frozen {
-        attn_one_row_pos(gpu, cfg, layer, gs, f, visit, ar, q, r, sinks, attn_heads)?;
-    } else {
-        match (c.row_maps, staged, kv_f32) {
-            (_, Some(st), _) if c.win.is_some() => window::attn_rows(
-                gpu,
-                cfg,
-                layer,
-                gs.live()?,
-                ar,
-                c.win.expect("window"),
-                visit,
-                p,
-                n,
-                q,
-                r,
-                sinks,
-                st,
-                attn_heads,
-            )?,
-            (Some(maps), _, _) if one_row => attn_one_row(
-                gpu, cfg, layer, gs, ar, maps, 0, visit, q, r, sinks, attn_heads,
-            )?,
-            (_, Some(st), _) => attn_blocked(
-                gpu,
-                cfg,
-                layer,
-                gs.live()?,
-                ar,
-                visit,
-                swa,
-                p,
-                n,
-                q,
-                r,
-                sinks,
-                st,
-                attn_heads,
-            )?,
-            (_, _, Some((k_conv, vc))) => attn_row_exact(
-                gpu,
-                cfg,
-                layer,
-                gs.live()?,
-                ar,
-                visit,
-                swa,
-                p,
-                n,
-                q,
-                r,
-                sinks,
-                k_conv,
-                vc,
-                attn_heads,
-            )?,
-            _ => return Err("inkling2 prefill: no attention route".into()),
+        // Attention.
+        if let Some(f) = c.frozen {
+            attn_one_row_pos(gpu, cfg, layer, gs, f, visit, ar, q, r, sinks, attn_heads)?;
+        } else {
+            match (c.row_maps, staged, kv_f32) {
+                (_, Some(st), _) if c.win.is_some() => window::attn_rows(
+                    gpu,
+                    cfg,
+                    layer,
+                    &**gs,
+                    ar,
+                    c.win.expect("window"),
+                    visit,
+                    p,
+                    n,
+                    q,
+                    r,
+                    sinks,
+                    st,
+                    attn_heads,
+                )?,
+                (Some(maps), _, _) if one_row => attn_one_row(
+                    gpu, cfg, layer, gs, ar, maps, 0, visit, q, r, sinks, attn_heads,
+                )?,
+                (_, Some(st), _) => attn_blocked(
+                    gpu,
+                    cfg,
+                    layer,
+                    gs.live()?,
+                    ar,
+                    visit,
+                    swa,
+                    p,
+                    n,
+                    q,
+                    r,
+                    sinks,
+                    st,
+                    attn_heads,
+                )?,
+                (_, _, Some((k_conv, vc))) => attn_row_exact(
+                    gpu,
+                    cfg,
+                    layer,
+                    gs.live()?,
+                    ar,
+                    visit,
+                    swa,
+                    p,
+                    n,
+                    q,
+                    r,
+                    sinks,
+                    k_conv,
+                    vc,
+                    attn_heads,
+                )?,
+                _ => return Err("inkling2 prefill: no attention route".into()),
+            }
         }
     }
     // Output gate (sigmoid · mul folded into the `wo` producer), projection,
     // post conv + residual.
-    if !one_row_proj && c.win.is_none() {
+    if !one_row_proj && c.win.is_none() && c.lanes.is_none() {
         if q8 {
             linear_q8(gpu, &layer.wgate, ar.get(rot_g), ar.get(gate), n)?;
         } else {
@@ -2664,7 +3120,7 @@ fn visit_body(
             "gate producer",
         )?;
     }
-    let wo_out = ar.f32(gpu, ne, "wo_out")?;
+    let wo_out = window::raw_stream(gpu, c, ar, visit, 2, "wo_out")?;
     // The frozen decode folds the post conv + residual into the o GEMV
     // (`inkling2_fz_gemv_conv_res`, bitwise the two launches below) on the
     // exact cards whose [`one_row_glue`] selects it.
@@ -2675,7 +3131,18 @@ fn visit_body(
     } else if let Some(w) = c.win {
         window::dense_single(
             gpu,
+            w.dense,
             w.sites.dense,
+            &layer.wo,
+            ar.get(rot_o),
+            ar.get(wo_out),
+            n,
+        )?;
+    } else if c.lanes.is_some() {
+        window::dense_single(
+            gpu,
+            WindowDense::PmTile,
+            true,
             &layer.wo,
             ar.get(rot_o),
             ar.get(wo_out),
@@ -2688,15 +3155,22 @@ fn visit_body(
     // conv output as cur; the others add it to x.
     let has_push = phys % cfg.attn_res_block == 0;
     let push = if has_push {
-        match c.frozen {
-            Some(f) => {
+        match (c.frozen, fwin) {
+            (Some(f), _) => {
                 let dst = f
                     .push_dst
                     .ok_or("inkling2 decode: push visit without a bank destination")?;
                 dup_into(gpu, x, dst, ne)?;
                 Some(ar.push(view(dst, 0, &[ne])?))
             }
-            None => {
+            (None, Some(f)) => {
+                let dst = f
+                    .push_dst
+                    .ok_or("inkling2 window: push visit without a bank destination")?;
+                dup_into(gpu, x, dst, ne)?;
+                Some(ar.push(view(dst, 0, &[ne])?))
+            }
+            (None, None) => {
                 let t = dup(gpu, x, ne, "block push")?;
                 Some(ar.push(t))
             }
@@ -2706,7 +3180,30 @@ fn visit_body(
     };
     let cur = ar.f32(gpu, ne, "cur")?;
     let res = if has_push { None } else { Some(x) };
-    if fold_o {
+    if c.lanes.is_some() {
+        let lstates = gs.lanes()?;
+        for b in 0..n {
+            let wo_b = view(ar.get(wo_out), b * e, &[e])?;
+            let res_b = res.map(|t| view(t, b * e, &[e])).transpose()?;
+            let cur_b = view(ar.get(cur), b * e, &[e])?;
+            hip(
+                gpu.inkling2_fz_conv_res(
+                    &wo_b,
+                    &layer.attn_post_conv,
+                    &lstates[b].conv[visit],
+                    INKLING2_CONV_WIDTH,
+                    2 * ekv,
+                    e,
+                    1.0 / 5.0f32.sqrt(),
+                    res_b.as_ref(),
+                    &cur_b,
+                    1,
+                    true,
+                ),
+                "attn post conv (lane)",
+            )?;
+        }
+    } else if fold_o {
         let wo = &layer.wo;
         if wo.gpu_dtype != DType::MQ4G256V2 || wo.awq_scale.is_none() || wo.m != e {
             return Err(format!(
@@ -2825,76 +3322,128 @@ fn visit_body(
     let n_exp = cfg.n_experts;
     let k_top = cfg.n_expert_used;
     let router_logits = ar.f32(gpu, n * n_exp, "router_logits")?;
-    router_rows(
-        gpu,
-        &layer.router,
-        &view(ar.get(ffn_normed), 0, &[n, e])?,
-        ar.get(router_logits),
-        n,
-        gemm,
-    )?;
+    // Fused exact chain (gfx1201 blocked A8 prefill, V2 change 13): the F16
+    // projection, score, ordered top-8 and scatter maps come from one launch in
+    // `experts_rows`; the logits are not produced.
+    let fused = c.win.is_none()
+        && c.frozen.is_none()
+        && gemm
+        && c.mode.grouped
+        && c.routes.experts == PrefillActTier::A8
+        && gpu.flags.gfx12_producer_quant_fused_enabled()
+        && layer.router.gpu_dtype == DType::F16
+        && layer.router.m == n_exp
+        && layer.router.k == e
+        && k_top == 8
+        && layer.router_bias.is_some()
+        && gpu.inkling2_router_prefill_fused_admitted(
+            &layer.router.buf,
+            ar.get(ffn_normed),
+            n_exp,
+            e,
+            n,
+            k_top,
+        );
+    if !fused {
+        router_rows(
+            gpu,
+            &layer.router,
+            &view(ar.get(ffn_normed), 0, &[n, e])?,
+            ar.get(router_logits),
+            n,
+            gemm,
+        )?;
+    }
     let topk_idx = ar.f32(gpu, n * k_top, "topk_idx")?;
     let topk_w = ar.f32(gpu, n * k_top, "topk_w")?;
-    let moe_raw = ar.f32(gpu, ne, "moe_raw")?;
+    let moe_raw = window::raw_stream(gpu, c, ar, visit, 3, "moe_raw")?;
     let route = Route {
         logits: router_logits,
         idx: topk_idx,
         w: topk_w,
+        fused,
     };
     match c.win {
         Some(w) => window::experts(gpu, c, w, layer, ar, ffn_normed, route, moe_raw)?,
         None => experts_rows(gpu, c, layer, ar, ffn_normed, route, moe_raw)?,
     }
-    let visit_out = match c.frozen {
-        Some(f) => ar.push(view(f.visit_out, 0, &[ne])?),
-        None => ar.f32(gpu, ne, "visit_out")?,
+    let visit_out = match (c.frozen, fwin) {
+        (Some(f), _) => ar.push(view(f.visit_out, 0, &[ne])?),
+        (None, Some(f)) => ar.push(view(f.visit_out, 0, &[ne])?),
+        (None, None) => ar.f32(gpu, ne, "visit_out")?,
     };
-    hip(
-        gpu.inkling2_fz_conv_res(
-            ar.get(moe_raw),
-            &layer.mlp_post_conv,
-            &gs.conv[visit],
-            INKLING2_CONV_WIDTH,
-            2 * ekv + e,
-            e,
-            1.0 / 5.0f32.sqrt(),
-            Some(ar.get(cur)),
-            ar.get(visit_out),
-            n,
-            n == 1,
-        ),
-        "moe post conv",
-    )?;
-    // A multi-row visit advances its four conv histories once every conv has
-    // read the old ones (a one-row visit shifted them in its conv launches).
-    if n > 1 {
+    if c.lanes.is_some() {
+        let lstates = gs.lanes()?;
+        for b in 0..n {
+            let moe_b = view(ar.get(moe_raw), b * e, &[e])?;
+            let cur_b = view(ar.get(cur), b * e, &[e])?;
+            let vo_b = view(ar.get(visit_out), b * e, &[e])?;
+            hip(
+                gpu.inkling2_fz_conv_res(
+                    &moe_b,
+                    &layer.mlp_post_conv,
+                    &lstates[b].conv[visit],
+                    INKLING2_CONV_WIDTH,
+                    2 * ekv + e,
+                    e,
+                    1.0 / 5.0f32.sqrt(),
+                    Some(&cur_b),
+                    &vo_b,
+                    1,
+                    true,
+                ),
+                "moe post conv (lane)",
+            )?;
+        }
+    } else {
         hip(
-            gpu.inkling2_fz_conv_state(
-                &[
-                    (ar.get(k_raw), 0, ekv),
-                    (ar.get(v_raw), ekv, ekv),
-                    (ar.get(wo_out), 2 * ekv, e),
-                    (ar.get(moe_raw), 2 * ekv + e, e),
-                ],
+            gpu.inkling2_fz_conv_res(
+                ar.get(moe_raw),
+                &layer.mlp_post_conv,
                 &gs.conv[visit],
                 INKLING2_CONV_WIDTH,
+                2 * ekv + e,
+                e,
+                1.0 / 5.0f32.sqrt(),
+                Some(ar.get(cur)),
+                ar.get(visit_out),
                 n,
+                n == 1,
             ),
-            "conv history",
+            "moe post conv",
         )?;
-        if let Some(j) = c.win.and_then(|w| w.journal.as_ref()) {
-            window::journal_conv(
-                gpu,
-                j,
-                visit,
-                &[
-                    (ar.get(k_raw), 0, ekv),
-                    (ar.get(v_raw), ekv, ekv),
-                    (ar.get(wo_out), 2 * ekv, e),
-                    (ar.get(moe_raw), 2 * ekv + e, e),
-                ],
-                n,
+        // A multi-row visit advances its four conv histories once every conv has
+        // read the old ones (a one-row visit shifted them in its conv launches).
+        if n > 1 {
+            hip(
+                gpu.inkling2_fz_conv_state(
+                    &[
+                        (ar.get(k_raw), 0, ekv),
+                        (ar.get(v_raw), ekv, ekv),
+                        (ar.get(wo_out), 2 * ekv, e),
+                        (ar.get(moe_raw), 2 * ekv + e, e),
+                    ],
+                    &gs.conv[visit],
+                    INKLING2_CONV_WIDTH,
+                    n,
+                ),
+                "conv history",
             )?;
+            // `Snapshots` encoding only: `Raw8` keeps the producers' rows instead.
+            if let Some(j) = c.win.and_then(|w| w.journal.as_ref()).filter(|j| !j.raw8) {
+                window::journal_conv(
+                    gpu,
+                    j,
+                    visit,
+                    &[
+                        (ar.get(k_raw), 0, ekv),
+                        (ar.get(v_raw), ekv, ekv),
+                        (ar.get(wo_out), 2 * ekv, e),
+                        (ar.get(moe_raw), 2 * ekv + e, e),
+                    ],
+                    n,
+                )?;
+            }
         }
     }
     Ok((visit_out, push))
@@ -2930,8 +3479,9 @@ fn attn_row_exact(
     for i in 0..n {
         let pos = p + i;
         let wpos = if swa { swa_slot(pos, rows) } else { pos };
-        gs.visit_pos_tags[visit][wpos] = pos as u32;
-        let (slots, dists) = swa_gather_map(&gs.visit_pos_tags[visit], pos, rows)?;
+        // Tags and cursors are published once per block (`drive_block`): the
+        // block's own rows `p..` are staged, not read from the tags.
+        let (slots, dists) = swa_gather_map(&gs.visit_pos_tags[visit], p, pos, rows)?;
         let n_kv = slots.len();
         let dist_bytes: Vec<u8> = dists.iter().flat_map(|d| d.to_le_bytes()).collect();
         let dist = hip(gpu.upload_raw(&dist_bytes, &[dist_bytes.len()]), "dist")?;
@@ -3000,7 +3550,6 @@ fn attn_row_exact(
                 )?;
             }
         }
-        gs.visit_cap[visit] = pos + 1;
         let qv = view(ar.get(q), i * eattn, &[nh, hd])?;
         let out = view(ar.get(attn_heads), i * eattn, &[eattn])?;
         if gs.attn_fa2 {
@@ -3066,8 +3615,9 @@ pub(crate) fn check_pre_block_tags(
     Ok(())
 }
 
-/// Commit the staged block to the cache ring and its position tags: only the
-/// trailing `ring` rows survive a block wider than the ring.
+/// Commit the staged block's rows to the cache ring: only the trailing `ring`
+/// rows survive a block wider than the ring. The position tags and cursors
+/// follow once the whole block succeeded (`drive_block`).
 #[allow(clippy::too_many_arguments)]
 fn kv_commit(
     gpu: &mut Gpu,
@@ -3113,7 +3663,6 @@ fn kv_commit(
         0,
         b,
     )?;
-    kv_tags(gs, visit, p, n);
     Ok(())
 }
 
@@ -3150,7 +3699,6 @@ fn kv_commit_q8(
             )?;
         }
     }
-    kv_tags(gs, visit, p, n);
     Ok(())
 }
 
@@ -3166,20 +3714,9 @@ fn upload_pooled_raw(gpu: &mut Gpu, bytes: &[u8], what: &str) -> Result<GpuTenso
     Ok(t)
 }
 
-/// Position tags and cursor of `n` rows from `p` stored in the cache ring of
-/// `visit` (only the trailing `ring` rows survive a block wider than the ring).
-fn kv_tags(gs: &mut Inkling2GpuState, visit: usize, p: usize, n: usize) {
-    let ring = gs.visit_rows[visit];
-    for i in n.saturating_sub(ring)..n {
-        let pos = p + i;
-        gs.visit_pos_tags[visit][swa_slot(pos, ring)] = pos as u32;
-    }
-    gs.visit_cap[visit] = p + n;
-}
-
 /// Blocked attention over the block's F16-staged K/V (`[nkv, n, hd]`): the
 /// causal FA2 prefill over cache (pre-block) + staging (in-block) keys, then
-/// the block's commit to the cache ring and its position tags. The caller
+/// the block's commit to the cache ring. The caller
 /// checked the pre-block tags before staging.
 #[allow(clippy::too_many_arguments)]
 fn attn_blocked(
@@ -3375,6 +3912,9 @@ struct Route {
     logits: T,
     idx: T,
     w: T,
+    /// The fused router chain owns this visit's projection, top-k and scatter
+    /// maps (`logits` is never written); only [`experts_rows`] honours it.
+    fused: bool,
 }
 
 /// Device pointers of the two MQ sign tables (ensured).
@@ -3417,6 +3957,18 @@ fn experts_rows(
         .xts
         .as_ref()
         .ok_or("inkling2 prefill: layer without the typed-XTS tables")?;
+    // qt49 (`MQ3G256V2`) gate_up runs the grouped W3A8 core only: the expanded indexed chain of the
+    // row-exact mode and the grouped A4 / FP8 / F16 tiers have no qt49 kernel and are not product
+    // routes for a 3-bit-GU artifact (the load refuses them: `gpu::qt49_routes_admitted`).
+    if xl.gu_dtype == DType::MQ3G256V2
+        && !(c.mode.grouped && c.routes.experts == PrefillActTier::A8)
+    {
+        return Err(format!(
+            "inkling2 prefill: qt49 gate_up experts run only the grouped A8 core (mode grouped={}, experts tier {:?}); \
+             the expanded indexed chain and the A4/FP8/F16 grouped tiers have no qt49 kernel",
+            c.mode.grouped, c.routes.experts
+        ));
+    }
     let n = c.rows;
     let e = cfg.n_embd;
     let inter = cfg.inter;
@@ -3436,7 +3988,52 @@ fn experts_rows(
         && c.mode.grouped
         && c.routes.experts == PrefillActTier::A8
         && gpu.flags.gfx12_producer_quant_fused_enabled();
-    if !route_row {
+    // Fused router (`Route::fused`): the projection already ran inside this
+    // launch's kernel, which also writes every scatter map.
+    let fused_bufs = if route.fused {
+        if !fused_gu || route_row {
+            return Err("inkling2 prefill: fused router without the fused A8 producer".to_string());
+        }
+        let m_total = grouped_moe_m_total_bound(slots, n_exp);
+        let bufs = (
+            ar.f32(gpu, n_exp, "moe_counts")?,
+            ar.f32(gpu, n_exp + 1, "moe_offsets")?,
+            ar.f32(gpu, m_total, "moe_sorted")?,
+            ar.f32(gpu, m_total / MOE_GROUPED_BLOCK_M, "moe_tiles")?,
+            ar.f32(gpu, slots, "moe_inv")?,
+        );
+        let part = ar.f32(gpu, n / 32 * n_exp, "router_part")?;
+        let bias = layer
+            .router_bias
+            .as_ref()
+            .ok_or("inkling2 prefill: fused router without a correction bias")?;
+        hip(
+            gpu.inkling2_router_prefill_fused(
+                &layer.router.buf,
+                ar.get(ffn_normed),
+                bias,
+                ar.get(topk_idx),
+                ar.get(topk_w),
+                ar.get(part),
+                ar.get(bufs.0),
+                ar.get(bufs.1),
+                ar.get(bufs.2),
+                ar.get(bufs.3),
+                ar.get(bufs.4),
+                e,
+                n,
+                m_total,
+                MOE_GROUPED_BLOCK_M,
+                INKLING2_ROUTE_EPS,
+                cfg.route_scale,
+            ),
+            "router fused",
+        )?;
+        Some(bufs)
+    } else {
+        None
+    };
+    if !route.fused && !route_row {
         hip(
             gpu.ffn_moe_router_topk_f32(&MoeRouterTopK {
                 kind: RouterKind::SigmoidBiasRenorm {
@@ -3550,14 +4147,20 @@ fn experts_rows(
         true => {
             let tier = c.routes.experts;
             let m_total = grouped_moe_m_total_bound(slots, n_exp);
-            let counts = ar.f32(gpu, n_exp, "moe_counts")?;
-            let offsets = ar.f32(gpu, n_exp + 1, "moe_offsets")?;
-            let sorted = ar.f32(gpu, m_total, "moe_sorted")?;
-            let tiles = ar.f32(gpu, m_total / MOE_GROUPED_BLOCK_M, "moe_tiles")?;
-            let inv = ar.f32(gpu, slots, "moe_inv")?;
+            let (counts, offsets, sorted, tiles, inv) = match fused_bufs {
+                Some(b) => b,
+                None => (
+                    ar.f32(gpu, n_exp, "moe_counts")?,
+                    ar.f32(gpu, n_exp + 1, "moe_offsets")?,
+                    ar.f32(gpu, m_total, "moe_sorted")?,
+                    ar.f32(gpu, m_total / MOE_GROUPED_BLOCK_M, "moe_tiles")?,
+                    ar.f32(gpu, slots, "moe_inv")?,
+                ),
+            };
             let y_gu = ar.push(view(&c.scratch.y_gu, 0, &[m_total * 2 * inter])?);
             let gu_tables = GroupedQt44Tables {
                 expert_weight_ptrs: &xl.gu_ptrs,
+                weight_dtype: xl.gu_dtype,
                 expert_tile_ids: ar.get(tiles),
                 expert_offsets: ar.get(offsets),
                 sorted_slot_index: ar.get(sorted),
@@ -3591,38 +4194,67 @@ fn experts_rows(
                     } else {
                         // Blocked A8 gfx1201: scatter, then the producer quantizes
                         // straight into the A8 sidecar (no f32 `x_rot` round trip).
-                        hip(
-                            gpu.moe_scatter_fused_k8(
-                                ar.get(topk_idx),
-                                ar.get(counts),
-                                ar.get(offsets),
-                                ar.get(sorted),
-                                ar.get(tiles),
-                                ar.get(inv),
-                                slots,
-                                n_exp,
-                                m_total,
-                                MOE_GROUPED_BLOCK_M,
-                            ),
-                            "moe scatter",
-                        )?;
+                        // The fused router already ran the whole scatter.
+                        if !route.fused {
+                            hip(
+                                gpu.moe_scatter_fused_k8(
+                                    ar.get(topk_idx),
+                                    ar.get(counts),
+                                    ar.get(offsets),
+                                    ar.get(sorted),
+                                    ar.get(tiles),
+                                    ar.get(inv),
+                                    slots,
+                                    n_exp,
+                                    m_total,
+                                    MOE_GROUPED_BLOCK_M,
+                                ),
+                                "moe scatter",
+                            )?;
+                        }
                         let reservation = hip(gpu.reserve_int8_mmq(e, slots), "int8 reserve")?;
                         let (s1, s2) = mq_signs_ptrs(gpu)?;
                         let mut b = KernargBlob::new();
+                        // v2 (byte-identical twin): expert-sorted waves over the scatter tables.
+                        let gu_v2 = gpu.arch_caps.is_gfx1201()
+                            && *PRODUCER_GU_V2
+                            && MOE_GROUPED_BLOCK_M > 0
+                            && m_total % MOE_GROUPED_BLOCK_M == 0;
                         b.push_ptr(ptr(ar.get(ffn_normed)));
                         b.push_ptr(reservation.ptr() as *const c_void);
                         b.push_ptr(ptr(&xl.gu_awq_ptrs));
-                        b.push_ptr(ptr(ar.get(topk_idx)));
-                        b.push_ptr(s1);
-                        b.push_ptr(s2);
-                        b.push_i32(e as i32);
-                        b.push_i32(n_exp as i32);
-                        b.push_i32(k_top as i32);
-                        b.push_i32(slots as i32);
+                        let grid = if gu_v2 {
+                            b.push_ptr(ptr(ar.get(sorted)));
+                            b.push_ptr(ptr(ar.get(tiles)));
+                            b.push_ptr(ptr(ar.get(inv)));
+                            b.push_ptr(s1);
+                            b.push_ptr(s2);
+                            b.push_i32(e as i32);
+                            b.push_i32(n_exp as i32);
+                            b.push_i32(k_top as i32);
+                            b.push_i32(slots as i32);
+                            b.push_i32(m_total as i32);
+                            b.push_i32(MOE_GROUPED_BLOCK_M as i32);
+                            // tile x group waves, then one wave per 32 slots for the unrouted-slot zero blocks
+                            (m_total / MOE_GROUPED_BLOCK_M) * (e / 256) + slots.div_ceil(32)
+                        } else {
+                            b.push_ptr(ptr(ar.get(topk_idx)));
+                            b.push_ptr(s1);
+                            b.push_ptr(s2);
+                            b.push_i32(e as i32);
+                            b.push_i32(n_exp as i32);
+                            b.push_i32(k_top as i32);
+                            b.push_i32(slots as i32);
+                            (e / 256) * slots
+                        };
                         launch(
                             gpu,
-                            "ink_pf_rotate_awq_slots_i8",
-                            [grid_u32((e / 256) * slots, "awq slots i8")?, 1, 1],
+                            if gu_v2 {
+                                PF_V2_GU_SYMBOL
+                            } else {
+                                "ink_pf_rotate_awq_slots_i8"
+                            },
+                            [grid_u32(grid, "awq slots i8")?, 1, 1],
                             [32, 1, 1],
                             0,
                             b,
@@ -3692,6 +4324,7 @@ fn experts_rows(
             };
             let dn_tables = GroupedQt44Tables {
                 expert_weight_ptrs: &xl.down_ptrs,
+                weight_dtype: DType::MQ4G256V2,
                 expert_tile_ids: ar.get(tiles),
                 expert_offsets: ar.get(offsets),
                 sorted_slot_index: ar.get(sorted),
@@ -3701,28 +4334,64 @@ fn experts_rows(
                     // SiTU + down AWQ + pad + FWHT + block_i8_128 in one launch (bitwise the
                     // three-stage chain + `ensure_int8_mmq_x`), straight into the A8 sidecar.
                     let reservation = hip(gpu.reserve_int8_mmq(phys, slots), "int8 reserve")?;
-                    let prepared = hip(
-                        gpu.ffn_activation_grouped_rotate_i8_f32(
-                            &FfnActivationGroupedI8 {
-                                activation: situ,
-                                y_grouped: ar.get(y_gu),
-                                sorted_slot_index: ar.get(sorted),
-                                expert_tile_ids: ar.get(tiles),
-                                x_out: None,
-                                m_total,
-                                block_m: MOE_GROUPED_BLOCK_M,
-                                logical_n: inter,
-                                phys_n: phys,
-                                total_slots: slots,
-                                round_inputs: false,
-                                round_output: false,
-                                awq_table: Some(&xl.down_awq_ptrs),
-                                n_experts: n_exp,
-                            },
-                            reservation,
-                        ),
-                        "grouped situ i8",
-                    )?;
+                    let (situ_beta, situ_linear_beta) = (cfg.situ_beta, cfg.situ_linear_beta);
+                    // v2 twin (byte-identical) when [`situ_down_v2`] selects it for this launch; the grouped
+                    // row count is a multiple of the (even) block, so even.
+                    let dn_v2 = situ_down_v2(gpu, cfg) && m_total % 2 == 0;
+                    let prepared = if dn_v2 {
+                        let (s1, s2) = mq_signs_ptrs(gpu)?;
+                        let mut b = KernargBlob::new();
+                        b.push_ptr(ptr(ar.get(y_gu)));
+                        b.push_ptr(ptr(ar.get(sorted)));
+                        b.push_ptr(ptr(ar.get(tiles)));
+                        b.push_ptr(ptr(&xl.down_awq_ptrs));
+                        b.push_ptr(s1);
+                        b.push_ptr(s2);
+                        b.push_ptr(reservation.ptr() as *const c_void);
+                        b.push_i32(m_total as i32);
+                        b.push_i32(MOE_GROUPED_BLOCK_M as i32);
+                        b.push_i32(inter as i32);
+                        b.push_i32(n_exp as i32);
+                        b.push_i32(slots as i32);
+                        b.push_f32(situ_beta);
+                        b.push_f32(situ_linear_beta);
+                        launch(
+                            gpu,
+                            PF_V2_DN_SYMBOL,
+                            [
+                                grid_u32(m_total * (inter / 256) + m_total / 2, "situ down v2")?,
+                                1,
+                                1,
+                            ],
+                            [32, 1, 1],
+                            0,
+                            b,
+                        )?;
+                        Int8MmqPrepared::from_reservation(reservation)
+                    } else {
+                        hip(
+                            gpu.ffn_activation_grouped_rotate_i8_f32(
+                                &FfnActivationGroupedI8 {
+                                    activation: situ,
+                                    y_grouped: ar.get(y_gu),
+                                    sorted_slot_index: ar.get(sorted),
+                                    expert_tile_ids: ar.get(tiles),
+                                    x_out: None,
+                                    m_total,
+                                    block_m: MOE_GROUPED_BLOCK_M,
+                                    logical_n: inter,
+                                    phys_n: phys,
+                                    total_slots: slots,
+                                    round_inputs: false,
+                                    round_output: false,
+                                    awq_table: Some(&xl.down_awq_ptrs),
+                                    n_experts: n_exp,
+                                },
+                                reservation,
+                            ),
+                            "grouped situ i8",
+                        )?
+                    };
                     let xq = hip(
                         gpu.int8_mmq_prepared_ptr(&prepared, phys, slots),
                         "int8 prepared",
@@ -3833,6 +4502,9 @@ struct Owned {
     prelude_blocks: Vec<GpuTensor>,
     prev_blocks: Vec<GpuTensor>,
     prev_out: Option<GpuTensor>,
+    /// The first visit began: session state (conv, KV rows) may have been
+    /// written in place, so a failed block latches the state.
+    touched: bool,
 }
 
 impl Owned {
@@ -3863,12 +4535,13 @@ enum HeadRows {
 fn step(
     gpu: &mut Gpu,
     c: &BlockCtx<'_>,
-    gs: &mut Inkling2GpuState,
+    gs: &mut Gs<'_, '_>,
     o: &mut Owned,
     visit: usize,
     core_i: Option<usize>,
     trace: &mut Option<&mut Vec<Vec<f32>>>,
 ) -> Result<(), String> {
+    gs.check_eager_fault(c.p, c.rows, visit)?;
     let cfg = c.cfg;
     let gw = c.gw;
     let phys = cfg.loop_cfg.layer_phys(visit);
@@ -3934,17 +4607,16 @@ fn step(
     Ok(())
 }
 
-/// One block: embed, 48 visits, then the head on the requested rows. Returns
-/// `(position, unpadded logits)` per head row; advances `gs.seq_pos`.
-fn drive_block(
+/// Embed + all 48 visits for a block of `c.rows` rows (single sequence or
+/// multi-lane decode epoch). Leaves `o.x` and `o.blocks` ready for the head.
+fn drive_trunk(
     gpu: &mut Gpu,
     c: &BlockCtx<'_>,
-    gs: &mut Inkling2GpuState,
+    gs: &mut Gs<'_, '_>,
     ids: &[u32],
     o: &mut Owned,
-    head: HeadRows,
     mut trace: Option<&mut Vec<Vec<f32>>>,
-) -> Result<Vec<(usize, Vec<f32>)>, String> {
+) -> Result<(), String> {
     let cfg = c.cfg;
     let gw = c.gw;
     let n = c.rows;
@@ -3982,6 +4654,8 @@ fn drive_block(
     let r = gpu.rmsnorm_batched(&emb, &gw.embed_norm, &tok, n, e, cfg.rms_norm_eps);
     o.x = Some(tok);
     hip(r, "embed norm")?;
+    // From here a visit may write KV rows and the conv state in place.
+    o.touched = true;
     let mut visit = 0usize;
     for _ in 0..cfg.loop_cfg.core_start {
         step(gpu, c, gs, o, visit, None, &mut trace)?;
@@ -4039,11 +4713,31 @@ fn drive_block(
             cfg.loop_cfg.n_slot()
         ));
     }
+    Ok(())
+}
+
+/// One block: embed, 48 visits, then the head on the requested rows. Returns
+/// `(position, unpadded logits)` per head row; advances `gs.seq_pos`.
+fn drive_block(
+    gpu: &mut Gpu,
+    c: &BlockCtx<'_>,
+    gs: &mut Inkling2GpuState,
+    ids: &[u32],
+    o: &mut Owned,
+    head: HeadRows,
+    trace: Option<&mut Vec<Vec<f32>>>,
+) -> Result<Vec<(usize, Vec<f32>)>, String> {
+    let mut g = Gs::Live(gs);
+    drive_trunk(gpu, c, &mut g, ids, o, trace)?;
+    let gs = g.live()?;
     if let Some(taps) = c.taps {
         tap_final(gpu, c, o, head, taps)?;
     }
     let heads = head_rows(gpu, c, o, head)?;
-    gs.seq_pos = c.p + n;
+    // Publish the cursors only now, after the head rows are read back: a failed
+    // block moves none of them (the caller latches the state, see
+    // `prefill_blocks`).
+    gs.commit_step_rows(c.p, c.rows);
     Ok(heads)
 }
 
@@ -4224,12 +4918,27 @@ fn head_rows(
             let hv = view(ar.get(hidden), done * e, &[take, e])?;
             head_logits(gpu, cfg, gw, &hv, ar.get(logits), take, c.mode.gemm)?;
             if take == 1 {
-                // One row (decode, `Last`): download the unpadded row itself.
-                let row = hip(
-                    gpu.download_f32(&view(ar.get(logits), 0, &[cfg.unpadded_vocab_size])?),
-                    "logits download",
-                )?;
-                out.push((c.p + r0 + done, row));
+                if let Some(dst) = c.device_head {
+                    // Engine loop: copy the unpadded row directly into the
+                    // runner's device head (no D2H / H2D round-trip).
+                    hip(
+                        gpu.memcpy_dtod_at_auto(
+                            &dst.buf,
+                            0,
+                            &ar.get(logits).buf,
+                            0,
+                            cfg.unpadded_vocab_size * 4,
+                        ),
+                        "device logits copy",
+                    )?;
+                } else {
+                    // One row (decode, `Last`): download the unpadded row itself.
+                    let row = hip(
+                        gpu.download_f32(&view(ar.get(logits), 0, &[cfg.unpadded_vocab_size])?),
+                        "logits download",
+                    )?;
+                    out.push((c.p + r0 + done, row));
+                }
             } else {
                 let host = hip(
                     gpu.download_f32(&view(ar.get(logits), 0, &[take * vocab])?),
@@ -4246,6 +4955,276 @@ fn head_rows(
     })();
     ar.free(gpu);
     r
+}
+
+/// Final mix, norm, LM head + softcap and per-row argmax / logits readback for
+/// one shared multi-lane decode epoch (`c.rows` lanes, at most 64).
+fn lane_head_outs(
+    gpu: &mut Gpu,
+    c: &BlockCtx<'_>,
+    o: &Owned,
+    need_logits: &[bool],
+    top1_buf: &GpuTensor,
+) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, String> {
+    use hipfire_runtime::mesh_family::DecodeOut;
+    let cfg = c.cfg;
+    let gw = c.gw;
+    let n = c.rows;
+    let e = cfg.n_embd;
+    let vocab = cfg.vocab_size;
+    let unpadded = cfg.unpadded_vocab_size;
+    if gw.output_query.buf.size() / 4 != e {
+        return Err(format!(
+            "inkling2 lane decode: output_query len {} != {e}",
+            gw.output_query.buf.size() / 4
+        ));
+    }
+    if top1_buf.buf.size() < n * 4 {
+        return Err(format!(
+            "inkling2 lane decode: top1 buffer {} B < {} B",
+            top1_buf.buf.size(),
+            n * 4
+        ));
+    }
+    let x = o.x.as_ref().ok_or("inkling2 lane decode: missing x")?;
+    let mut ar = Arena::default();
+    let r = (|| -> Result<Vec<DecodeOut>, String> {
+        let mut states = Vec::with_capacity(o.blocks.len() + 1);
+        for b in o.blocks.iter().chain(std::iter::once(x)) {
+            states.push(view(b, 0, &[n, e])?);
+        }
+        let refs: Vec<&GpuTensor> = states.iter().collect();
+        let hidden = ar.f32(gpu, n * e, "lane_hidden")?;
+        head_hidden(gpu, cfg, gw, &refs, ar.get(hidden), n)?;
+        let logits = ar.f32(gpu, n * vocab, "lane_logits")?;
+        if gw.unembed.gpu_dtype == DType::MQ4G256V2 {
+            hip(gpu.ensure_mq_signs(), "mq signs")?;
+            let x_rot = ar.f32(gpu, n * gw.unembed.k, "lane_head_rot")?;
+            hip(
+                hipfire_runtime::llama::rotate_x_mq_batched_for(
+                    gpu,
+                    &gw.unembed,
+                    ar.get(hidden),
+                    ar.get(x_rot),
+                    gw.unembed.k,
+                    n,
+                ),
+                "lane head rotate",
+            )?;
+            window::dense_single(
+                gpu,
+                WindowDense::PmTile,
+                true,
+                &gw.unembed,
+                ar.get(x_rot),
+                ar.get(logits),
+                n,
+            )?;
+            hip(
+                gpu.logit_softcap_f32(ar.get(logits), n * vocab, cfg.softcap),
+                "softcap",
+            )?;
+        } else {
+            head_logits(gpu, cfg, gw, ar.get(hidden), ar.get(logits), n, c.mode.gemm)?;
+        }
+        let mut any_top1 = false;
+        for (b, &want_logits) in need_logits.iter().enumerate() {
+            if !want_logits {
+                let row = view(ar.get(logits), b * vocab, &[unpadded])?;
+                let slot = GpuTensor {
+                    buf: top1_buf.buf.byte_view(b * 4, 4),
+                    shape: vec![4],
+                    dtype: DType::Raw,
+                };
+                hip(
+                    gpu.argmax_f32_batched(&row, &slot, unpadded, 1),
+                    "lane argmax",
+                )?;
+                any_top1 = true;
+            }
+        }
+        let top1_bytes = if any_top1 {
+            let slice = GpuTensor {
+                buf: top1_buf.buf.byte_view(0, n * 4),
+                shape: vec![n * 4],
+                dtype: DType::Raw,
+            };
+            hip(gpu.download_raw_bytes(&slice), "lane argmax readback")?
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(n);
+        for (b, &want_logits) in need_logits.iter().enumerate() {
+            if want_logits {
+                let row = hip(
+                    gpu.download_f32(&view(ar.get(logits), b * vocab, &[unpadded])?),
+                    "lane logits download",
+                )?;
+                out.push(DecodeOut::Logits(row));
+            } else {
+                let id = top1_bytes
+                    .get(b * 4..b * 4 + 4)
+                    .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+                    .ok_or_else(|| "inkling2 lane argmax readback is short".to_string())?;
+                out.push(DecodeOut::Top1(id));
+            }
+        }
+        Ok(out)
+    })();
+    ar.free(gpu);
+    r
+}
+
+/// One shared decode epoch over `lanes.len() >= 2` independent lanes in a
+/// single forward through all 48 visits and the LM head, reading the model
+/// weights once. Each lane decodes `tokens[b]` at its own `seq_pos` against
+/// its own KV planes and conv histories.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_lane_rows(
+    cfg: &Inkling2Config,
+    gw: &Inkling2GpuWeights,
+    scratch: &PrefillScratch,
+    routes: PrefillRoutes,
+    gpu: &mut Gpu,
+    lanes: &mut [&mut Inkling2GpuState],
+    tokens: &[u32],
+    need_logits: &[bool],
+    top1_buf: &GpuTensor,
+) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, String> {
+    let n = lanes.len();
+    if n < 2 || n > 64 {
+        return Err(format!(
+            "inkling2 lane decode: row count {n} outside 2..=64"
+        ));
+    }
+    if tokens.len() != n || need_logits.len() != n {
+        return Err("inkling2 lane decode: mismatched lane row lengths".into());
+    }
+    if n > scratch.rows {
+        return Err(format!(
+            "inkling2 lane decode: {n} rows exceeds prefill scratch ({})",
+            scratch.rows
+        ));
+    }
+    if !blocked_prefill_arch(&gpu.arch_caps) {
+        return Err(format!(
+            "inkling2 lane decode: blocked sites are not available on {}",
+            gpu.arch
+        ));
+    }
+    if gw.layers.iter().any(|l| l.xts.is_none()) {
+        return Err("inkling2 lane decode: needs the typed-XTS layout".into());
+    }
+    let mode = PrefillMode::BLOCKED;
+    prefill_routes_executable(&gpu.arch_caps, routes, mode).map_err(|e| {
+        format!(
+            "inkling2 lane decode: {} cannot run {routes:?}: {e}",
+            gpu.arch
+        )
+    })?;
+    let codec0 = lanes[0].kv_codec;
+    for (b, lgs) in lanes.iter().enumerate() {
+        if lgs.verify_open {
+            return Err(format!(
+                "inkling2 lane decode: lane row {b} has an open verify window"
+            ));
+        }
+        lgs.check_decode_health()?;
+        if lgs.seq_pos + 1 > lgs.max_seq {
+            return Err(format!(
+                "inkling2 lane decode: lane row {b} pos {} beyond max_seq {}",
+                lgs.seq_pos, lgs.max_seq
+            ));
+        }
+        if lgs.kv_codec != codec0 {
+            return Err("inkling2 lane decode: mixed KV codecs in one epoch".into());
+        }
+        if tokens[b] as usize >= cfg.unpadded_vocab_size {
+            return Err("inkling2 lane decode: token outside vocabulary".into());
+        }
+    }
+    ensure_kernels(gpu)?;
+    ensure_pf_kernels(gpu)?;
+    let mut maps = Vec::with_capacity(n);
+    for lgs in lanes.iter() {
+        match RowMaps::upload(gpu, lgs, lgs.seq_pos) {
+            Ok(m) => maps.push(m),
+            Err(e) => {
+                for m in maps {
+                    m.free(gpu);
+                }
+                return Err(e);
+            }
+        }
+    }
+    let q8_pos = if codec0.is_q8() {
+        let pos_bytes: Vec<u8> = lanes
+            .iter()
+            .flat_map(|lgs| (lgs.seq_pos as i32).to_le_bytes())
+            .collect();
+        match upload_pooled_raw(gpu, &pos_bytes, "lane kv positions") {
+            Ok(t) => Some(t),
+            Err(e) => {
+                for m in maps {
+                    m.free(gpu);
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let saved = pin_dense_route(gpu, routes.dense);
+    let mut o = Owned::default();
+    let r = {
+        let lctx = LaneRowSet {
+            maps: &maps,
+            q8_pos: q8_pos.as_ref(),
+        };
+        let ctx = BlockCtx {
+            cfg,
+            gw,
+            scratch,
+            mode,
+            routes,
+            rows: n,
+            p: 0,
+            row_maps: None,
+            frozen: None,
+            taps: None,
+            win: None,
+            lanes: Some(&lctx),
+            device_head: None,
+        };
+        let mut g = Gs::Lanes(lanes);
+        drive_trunk(gpu, &ctx, &mut g, tokens, &mut o, None)
+            .and_then(|()| lane_head_outs(gpu, &ctx, &o, need_logits, top1_buf))
+    };
+    gpu.flags = saved;
+    if o.touched {
+        if let Err(e) = &r {
+            for lgs in lanes.iter_mut() {
+                latch_after_stage_failure(
+                    gpu,
+                    lgs,
+                    &format!("shared lane decode ({n} rows) failed: {e}"),
+                );
+            }
+        }
+    }
+    o.free(gpu);
+    if let Some(t) = q8_pos {
+        let _ = gpu.free_tensor(t);
+    }
+    for m in maps {
+        m.free(gpu);
+    }
+    let outs = r?;
+    for lgs in lanes.iter_mut() {
+        let pos = lgs.seq_pos;
+        lgs.commit_step_rows(pos, 1);
+    }
+    Ok(outs)
 }
 
 // ---------------------------------------------------------------------------
@@ -4333,6 +5312,8 @@ pub(crate) fn frozen_visit(
         frozen: Some(f),
         taps: None,
         win: None,
+        lanes: None,
+        device_head: None,
     };
     let mut g = Gs::Frozen(gs);
     visit_body(

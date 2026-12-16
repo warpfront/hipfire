@@ -898,29 +898,6 @@ fn rsqrtf_rn(b: &mut Builder, dst: u8, x: u8, t: [u8; 2], m: u8) -> R {
     a(b, format!("v_cndmask_b32_e64 v{dst}, v{t0}, v{t1}, s{m}"))
 }
 
-/// hipcc `expf(x)` (OCML: `x * log2e` split into hi/lo, `v_exp_f32`, `v_ldexp_f32`, underflow / overflow
-/// selects). `t` four scratch VGPRs, `m` one lane mask. `dst` may alias `x`.
-fn expf_rn(b: &mut Builder, dst: u8, x: u8, t: [u8; 4], m: u8) -> R {
-    let [t0, t1, t2, t3] = t;
-    a(b, format!("v_mul_f32_e32 v{t0}, 0x3fb8aa3b, v{x}"))?;
-    a(b, format!("v_xor_b32_e32 v{t1}, 0x80000000, v{t0}"))?;
-    a(b, format!("v_rndne_f32_e32 v{t2}, v{t0}"))?;
-    a(b, format!("v_fmac_f32_e32 v{t1}, 0x3fb8aa3b, v{x}"))?;
-    a(b, format!("v_sub_f32_e32 v{t0}, v{t0}, v{t2}"))?;
-    a(b, format!("v_fmac_f32_e32 v{t1}, 0x32a5705f, v{x}"))?;
-    a(b, format!("v_cvt_i32_f32_e32 v{t2}, v{t2}"))?;
-    a(b, format!("v_add_f32_e32 v{t0}, v{t0}, v{t1}"))?;
-    a(b, format!("v_exp_f32_e32 v{t0}, v{t0}"))?;
-    a(b, format!("v_ldexp_f32 v{t3}, v{t0}, v{t2}"))?;
-    a(b, format!("v_cmp_ngt_f32_e64 s{m}, 0xc2ce8ed0, v{x}"))?;
-    a(b, format!("v_cndmask_b32_e64 v{t3}, 0, v{t3}, s{m}"))?;
-    a(b, format!("v_cmp_nlt_f32_e64 s{m}, 0x42b17218, v{x}"))?;
-    a(
-        b,
-        format!("v_cndmask_b32_e64 v{dst}, 0x7f800000, v{t3}, s{m}"),
-    )
-}
-
 // ---- global row access -------------------------------------------------------
 /// Nine loads (`i = t + 256 j`) from the row at `ptr` into `dst(j)`; `tmp` a scratch pair. A gfx11
 /// global offset reaches +-4 KiB, so the row is rebased every four elements.
@@ -1455,7 +1432,7 @@ fn mix(b: &mut Builder, lab: &mut Lab, mode: Mode, trees: [&Tree; 2]) -> R {
         }
         let w = V_W0 + st;
         a(b, format!("v_sub_f32_e32 v{w}, v{w}, v{mx}"))?;
-        expf_rn(b, w, w, [V_T0, V_T0 + 1, V_T0 + 2, V_T0 + 3], S_M0)?;
+        crate::libm::expf(b, w, w, [V_T0, V_T0 + 1, V_T0 + 2, V_T0 + 3], S_M0)?;
         a(b, format!("v_add_f32_e32 v{sum}, v{sum}, v{w}"))?;
         if st > 0 {
             b.label(&skip)?;

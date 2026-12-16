@@ -513,6 +513,67 @@ pub const INKLING2_ATTN_FA2_PARTIAL_POS_GFX11: &str = "inkling2_attn_fa2_partial
 /// gfx11 device-position merge kernel symbol (grid `[24, 1, 1]`).
 pub const INKLING2_ATTN_FA2_MERGE_POS_GFX11: &str = "inkling2_attn_fa2_merge_pos_gfx11";
 
+/// Owned (M4b whole-step program) gfx1100 device-position partial: a separately
+/// named twin of [`INKLING2_ATTN_FA2_PARTIAL_POS_GFX11`] (same operands, 200 B
+/// ABI, grid `[split_cap, 8, 1]`, split / tile / mask / relative-bias order and
+/// arithmetic) whose K/V plane roots are the eight constant-offset kernarg
+/// dwords each, chosen by a scalar select on the KV head, so every vector load
+/// is based on a certifiable kernarg root. Source
+/// `kernels/src/inkling2_attn_fa2_decode_own.gfx11.hip`; the merge is
+/// [`INKLING2_ATTN_FA2_MERGE_POS_GFX11`]. Only
+/// [`Gpu::inkling2_attn_decode_fa2_pos_owned`] / `_q8_owned` launch it.
+pub const INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11: &str = "inkling2_attn_fa2_partial_pos_own_gfx11";
+
+/// Q8_0 KV build of [`INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11`].
+pub const INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11_Q8: &str =
+    "inkling2_attn_fa2_partial_pos_own_gfx11_q8";
+
+/// Module of [`INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11`] (partial only).
+pub const INKLING2_ATTN_FA2_POS_OWN_GFX11_MODULE: &str = "inkling2_attention_fa2_pos_own_gfx11";
+
+/// Module of [`INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11_Q8`] (partial only).
+pub const INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_MODULE: &str =
+    "inkling2_attention_fa2_pos_own_gfx11_q8";
+
+pub const INKLING2_ATTN_FA2_POS_OWN_GFX11_HIP_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_own.gfx11.hip");
+pub const INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_HIP_SRC: &str = concat!(
+    "#define INK_KV_Q8 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_own.gfx11.hip")
+);
+
+/// Flat gfx1201 (R9700) device-position partial: the stock
+/// [`INKLING2_ATTN_FA2_PARTIAL_POS`] body with the two by-value `KvPlanes`
+/// tables replaced by 16 separate 8-byte root parameters (same 200 B kernarg
+/// bytes, grid and arithmetic) and a scalar select on the KV head, so every K/V
+/// load is based on a certifiable kernarg root. Source
+/// `kernels/src/inkling2_attn_fa2_decode_flat.gfx1201.hip`; the merge is
+/// [`INKLING2_ATTN_FA2_MERGE_POS`]. Only [`Gpu::inkling2_attn_decode_fa2_pos_owned`]
+/// / `_q8_owned` launch it, on exact gfx1201.
+pub const INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201: &str =
+    "inkling2_attn_fa2_partial_pos_flat_gfx1201";
+
+/// Q8_0 KV build of [`INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201`].
+pub const INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201_Q8: &str =
+    "inkling2_attn_fa2_partial_pos_flat_gfx1201_q8";
+
+/// Module of [`INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201`] (partial + merge, as the stock pos module).
+pub const INKLING2_ATTN_FA2_POS_FLAT_GFX1201_MODULE: &str =
+    "inkling2_attention_fa2_pos_flat_gfx1201";
+
+/// Module of [`INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201_Q8`].
+pub const INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_MODULE: &str =
+    "inkling2_attention_fa2_pos_flat_gfx1201_q8";
+
+pub const INKLING2_ATTN_FA2_POS_FLAT_GFX1201_HIP_SRC: &str = concat!(
+    "#define INK_FA2_POS 1\n#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_flat.gfx1201.hip")
+);
+pub const INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_HIP_SRC: &str = concat!(
+    "#define INK_KV_Q8 1\n#define INK_FA2_POS 1\n#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_flat.gfx1201.hip")
+);
+
 /// Modules, sources and symbols of the FA2 decode kernels of one exact target.
 struct Fa2Target {
     /// Plain (`Fa2Bias::Rows`) partial and the merge share this module.
@@ -994,7 +1055,10 @@ impl Gpu {
     /// both derive the actual split count from the device position. Fails
     /// closed off gfx1201, gfx1100 and gfx1151.
     pub fn inkling2_attn_decode_fa2_pos(&mut self, a: &Inkling2Fa2DecodePos<'_>) -> HipResult<()> {
-        self.inkling2_attn_decode_fa2_pos_impl(a, false)
+        if crate::owned_subst::active(crate::owned_subst::Subst::AttnPartial) {
+            return self.inkling2_attn_decode_fa2_pos_owned(a);
+        }
+        self.inkling2_attn_decode_fa2_pos_impl(a, false, false)
     }
 
     /// [`Gpu::inkling2_attn_decode_fa2_pos`] over Q8_0 K/V: `a.k_cache` /
@@ -1005,13 +1069,41 @@ impl Gpu {
         &mut self,
         a: &Inkling2Fa2DecodePos<'_>,
     ) -> HipResult<()> {
-        self.inkling2_attn_decode_fa2_pos_impl(a, true)
+        if crate::owned_subst::active(crate::owned_subst::Subst::AttnPartial) {
+            return self.inkling2_attn_decode_fa2_pos_q8_owned(a);
+        }
+        self.inkling2_attn_decode_fa2_pos_impl(a, true, false)
+    }
+
+    /// [`Gpu::inkling2_attn_decode_fa2_pos`] with the OWNED partial
+    /// ([`INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11`]): same operands, args
+    /// struct, grid, kernarg bytes and results; the merge is the incumbent's.
+    /// Called only by the owned decode collection. Fails closed off exact
+    /// gfx1100, gfx1151 and gfx1201 (gfx1201 binds the flat object,
+    /// [`INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201`]).
+    pub fn inkling2_attn_decode_fa2_pos_owned(
+        &mut self,
+        a: &Inkling2Fa2DecodePos<'_>,
+    ) -> HipResult<()> {
+        self.inkling2_attn_decode_fa2_pos_impl(a, false, true)
+    }
+
+    /// [`Gpu::inkling2_attn_decode_fa2_pos_q8`] with the OWNED Q8_0 partial
+    /// ([`INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11_Q8`]; on exact gfx1201
+    /// [`INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201_Q8`]). Fails closed off
+    /// exact gfx1100, gfx1151 and gfx1201.
+    pub fn inkling2_attn_decode_fa2_pos_q8_owned(
+        &mut self,
+        a: &Inkling2Fa2DecodePos<'_>,
+    ) -> HipResult<()> {
+        self.inkling2_attn_decode_fa2_pos_impl(a, true, true)
     }
 
     fn inkling2_attn_decode_fa2_pos_impl(
         &mut self,
         a: &Inkling2Fa2DecodePos<'_>,
         q8: bool,
+        owned: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
         let bad = |m: String| {
@@ -1031,6 +1123,13 @@ impl Gpu {
                 self.arch
             ));
         };
+        // The owned objects: exact gfx1100 / gfx1151 (the own twins) or exact gfx1201 (the flat objects).
+        if owned && crate::owned_subst::OwnedArch::of(&self.arch_caps).is_none() {
+            return bad(format!(
+                "owned partial: exact gfx1100, gfx1151 or gfx1201 only, not {}",
+                self.arch
+            ));
+        }
         if q8 {
             if a.k_cache.len() != 1 || a.v_cache.len() != 1 {
                 return bad("q8: need one Q8 K plane and one Q8 V plane".into());
@@ -1068,10 +1167,33 @@ impl Gpu {
         {
             return bad("operand too small".into());
         }
-        let (pm, ps, pk) = if q8 {
-            (t.q8.pos.0, t.q8.pos.1, t.q8.partial_pos)
-        } else {
-            (t.pos.0, t.pos.1, t.partial_pos)
+        let r9 = matches!(
+            crate::owned_subst::OwnedArch::of(&self.arch_caps),
+            Some(crate::owned_subst::OwnedArch::Gfx1201)
+        );
+        let (pm, ps, pk) = match (q8, owned, r9) {
+            (false, false, _) => (t.pos.0, t.pos.1, t.partial_pos),
+            (true, false, _) => (t.q8.pos.0, t.q8.pos.1, t.q8.partial_pos),
+            (false, true, true) => (
+                INKLING2_ATTN_FA2_POS_FLAT_GFX1201_MODULE,
+                INKLING2_ATTN_FA2_POS_FLAT_GFX1201_HIP_SRC,
+                INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201,
+            ),
+            (true, true, true) => (
+                INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_MODULE,
+                INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_HIP_SRC,
+                INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201_Q8,
+            ),
+            (false, true, false) => (
+                INKLING2_ATTN_FA2_POS_OWN_GFX11_MODULE,
+                INKLING2_ATTN_FA2_POS_OWN_GFX11_HIP_SRC,
+                INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11,
+            ),
+            (true, true, false) => (
+                INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_MODULE,
+                INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_HIP_SRC,
+                INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11_Q8,
+            ),
         };
         self.ensure_kernel(pm, ps, pk)?;
         self.ensure_kernel(t.pos.0, t.pos.1, t.merge_pos)?;

@@ -196,6 +196,8 @@ dtype_table! {
     MQ4G256V2P = 65, MQ4G128V2P = 66,
     // Qwen4 HC8 sidecar weight (qt 57; exact gfx1201, never in a shared qwen35 weight file; additive tag).
     HC8E4M3Row = 67,
+    // Qwen4 gfx1201 HC decode copy (Q8G256; never in a shared qwen35 weight file; additive tag).
+    Q8G256 = 68,
 }
 
 fn embd_tag(f: EmbeddingFormat) -> SwResult<u8> {

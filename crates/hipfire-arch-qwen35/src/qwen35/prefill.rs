@@ -384,12 +384,23 @@ fn dense_layers_are_uniform_symmetric_mq3v2(weights: &Qwen35Weights) -> bool {
 }
 
 /// Symmetric qt49 dense model with an enabled A4 or A8 projection route: the
-/// widened (8192-row) chunk, its A4/A8 projection scratch sizing and the GDN
-/// chunk scan all key on this one predicate.
+/// widened (8192-row) chunk and its A4/A8 projection scratch sizing key on this
+/// predicate. Dense GDN chunk-scan (`Scan64`) admission additionally gates on
+/// [`mq3_gdn_scan_arch_admitted`] so gfx1151 keeps the sequential GDN stream
+/// (avoiding the ~1% `gemv_mq3g256v2_residual` decode regression, #1228).
 fn mq3_wide_route(gpu: &Gpu, weights: &Qwen35Weights) -> bool {
     dense_layers_are_uniform_symmetric_mq3v2(weights)
         && (gpu.flags.mq3v25_a8_enabled(gpu.mq3v2_symmetric)
             || gpu.flags.mq3v25_a4_enabled(gpu.mq3v2_symmetric))
+}
+
+/// Architectures where symmetric qt49 dense models also admit the `Scan64` GDN
+/// chunk scan. Exact gfx1100 and gfx1201 keep `Scan64`; gfx1151 keeps
+/// `Sequential` so `HIPFIRE_MQ3V25_A4` does not pull in the `Scan64` recipe
+/// that costs ~1.2% on single-token decode (#1228 / HIPF-580).
+#[inline]
+fn mq3_gdn_scan_arch_admitted(caps: &rdna_compute::arch_caps::ArchCaps) -> bool {
+    caps.is_gfx1100() || caps.is_gfx1201()
 }
 
 /// Activation-projection sizing family of the widened route for projection
@@ -1431,6 +1442,59 @@ fn wrapper_virtual_credit_bytes(
         .and_then(|rows| resident_moe_owner_bytes(config, rows))
         .unwrap_or(0)
 }
+/// Whether a `gfx1151` symmetric qt49 call fits inside the legacy single-chunk
+/// ceiling (`n <= legacy_max_batch <= 512`) while a widened chunk request is
+/// active (`chunk_rows_requested > 512`). When true, the call stays on the
+/// incumbent non-widened path instead of querying widened capacity or retaining
+/// a widened PBS. Short calls (`pp44`, `pp127`, `pp256`) cannot benefit from
+/// chunks wider than `n`, and skipping widened admission avoids 18 ms per-call
+/// UMA capacity overhead while `n > legacy_max_batch` (e.g. `pp4096`) still
+/// widens. Requests at or below 512 rows (`chunk_rows_requested <= 512`) fall
+/// through to `ordinary_prefill_chunk_limit_with_facts` so explicit sub-256
+/// chunk limits stay enforced with no UMA capacity query.
+#[inline]
+fn gfx1151_mq3_short_call_skips_widen(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    mq3_wide: bool,
+    n: usize,
+    legacy_max_batch: usize,
+    chunk_rows_requested: usize,
+) -> bool {
+    caps.is_gfx1151()
+        && mq3_wide
+        && chunk_rows_requested > WIDENED_COMMIT_ROWS
+        && legacy_max_batch <= WIDENED_COMMIT_ROWS
+        && n <= legacy_max_batch
+}
+
+/// Whether the dense widened wrapper should omit the implicit cached PBS for an
+/// `n`-row call. On gfx1151 symmetric qt49 (`mq3_wide`), calls handled by
+/// [`gfx1151_mq3_short_call_skips_widen`] that fit the cached PBS keep it;
+/// every other arch and model keeps the existing `n > 0` behavior.
+#[inline]
+fn dense_widened_omits_physical_pbs(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    mq3_wide: bool,
+    n: usize,
+    legacy_max_batch: usize,
+    chunk_rows_requested: usize,
+    physical: Option<usize>,
+) -> bool {
+    if physical.is_some_and(|rows| n <= rows)
+        && gfx1151_mq3_short_call_skips_widen(
+            caps,
+            mq3_wide,
+            n,
+            legacy_max_batch,
+            chunk_rows_requested,
+        )
+    {
+        false
+    } else {
+        n > 0
+    }
+}
+
 ///
 /// Production wrapper step: gather the real facts, run the shared
 /// [`OrdinaryWrapperGate`] and [`plan_wrapper_pbs`] (the default-fits fact is
@@ -1476,7 +1540,14 @@ fn ordinary_wrapper_pbs_prepare(
         kv_cache.ensure_mapped_capacity(gpu, required_tokens)?;
     }
     let dense_widened =
-        n > 0 && ordinary_dense_widen_statically_admitted(gpu, weights, config, dn_state);
+        dense_widened_omits_physical_pbs(
+            &gpu.arch_caps,
+            mq3_wide_route(gpu, weights),
+            n,
+            prefill_max_batch_for_model(gpu, weights),
+            prefill_chunk_rows_requested(gpu),
+            physical,
+        ) && ordinary_dense_widen_statically_admitted(gpu, weights, config, dn_state);
     let fp8_chunk512 = fp8_chunk512_for_gpu(gpu);
     let default_moe_fits = gate.needs_default_fit(dense_widened) && {
         let moe = resident_moe_static_facts(gpu, weights, config, dn_state);
@@ -3967,6 +4038,7 @@ fn forward_prefill_batch_with_pbs_opts_inner(
     // always wins. Every parameter below comes from `plan_ordinary_prefill`,
     // the same planner the CPU installed-artifact tests call.
     let moe_facts = resident_moe_static_facts(gpu, weights, config, dn_state);
+    let chunk_rows_requested = prefill_chunk_rows_requested(gpu);
     let plan = plan_ordinary_prefill(
         &OrdinaryPlanRequest {
             call: ordinary_call_facts(
@@ -3982,11 +4054,20 @@ fn forward_prefill_batch_with_pbs_opts_inner(
             n,
             max_batch,
             explicit_max_batch: explicit_prefill_max_batch(),
-            chunk_rows_requested: prefill_chunk_rows_requested(gpu),
+            chunk_rows_requested,
             moe_request: moe_facts.request,
             moe_static_admitted: resident_moe_static_decision(&moe_facts).is_some(),
         },
         || {
+            if gfx1151_mq3_short_call_skips_widen(
+                &gpu.arch_caps,
+                mq3_wide_route(gpu, weights),
+                n,
+                max_batch,
+                chunk_rows_requested,
+            ) {
+                return Ok(max_batch);
+            }
             let cached = scratch.widened_prefill_batch.borrow();
             ordinary_prefill_chunk_limit_with_facts(
                 gpu,
@@ -6181,7 +6262,7 @@ fn gdn_q8_state_complete(dn_state: &DeltaNetState) -> bool {
 /// predicate and the projection-route flags. Pure so the dtype/arch truth table is testable.
 #[derive(Clone, Copy)]
 struct GdnDenseScanDtypeInputs<'a> {
-    arch: &'a str,
+    caps: &'a rdna_compute::arch_caps::ArchCaps,
     /// [`mq3_wide_route`].
     mq3_wide: bool,
     /// Every dense layer's projections are MQ4G256V2.
@@ -6197,18 +6278,20 @@ struct GdnDenseScanDtypeInputs<'a> {
 impl GdnDenseScanDtypeInputs<'_> {
     /// The qkvza dtype the dense scan reads, or `None` when no admitted qkvza producer
     /// exists. Each dtype must have its own admitted producer; the A4/A8 flags cannot enable
-    /// a qt44 scan when the MQ4 projection route is off. gfx1201 admits both MQ4V2 projection
-    /// routes (iu4-direct, or the FP8-WMMA qkvza `IU4=0` arm). Lloyd (qt52) is admitted on
-    /// exact gfx1100/gfx1151, where its qkvza producer is the MMQ-LUT route; mixed files
-    /// (not every dense layer Lloyd) stay sequential.
+    /// a qt44 scan when the MQ4 projection route is off. Symmetric MQ3V2 admits the dense
+    /// scan on exact gfx1100/gfx1201 only (`mq3_gdn_scan_arch_admitted`): gfx1151 keeps the
+    /// sequential GDN stream so A4 does not regress decode (#1228). gfx1201 admits both
+    /// MQ4V2 projection routes (iu4-direct, or the FP8-WMMA qkvza `IU4=0` arm). Lloyd (qt52)
+    /// is admitted on exact gfx1100/gfx1151, where its qkvza producer is the MMQ-LUT route;
+    /// mixed files (not every dense layer Lloyd) stay sequential.
     fn qkvza_dtype(self) -> Option<DType> {
-        if self.mq3_wide {
+        if self.mq3_wide && mq3_gdn_scan_arch_admitted(self.caps) {
             Some(DType::MQ3G256V2)
         } else if self.all_mq4v2
-            && (self.iu4_prefill || (self.arch == "gfx1201" && self.mq4v2_fp8_qkvza))
+            && (self.iu4_prefill || (self.caps.is_gfx1201() && self.mq4v2_fp8_qkvza))
         {
             Some(DType::MQ4G256V2)
-        } else if self.all_lloyd && matches!(self.arch, "gfx1100" | "gfx1151") {
+        } else if self.all_lloyd && (self.caps.is_gfx1100() || self.caps.is_gfx1151()) {
             Some(DType::MQ4G256V2Lloyd)
         } else {
             None
@@ -6243,7 +6326,7 @@ fn gdn_dense_scan_static_admitted(
         return None;
     }
     GdnDenseScanDtypeInputs {
-        arch: gpu.arch.as_str(),
+        caps: &gpu.arch_caps,
         mq3_wide: mq3_wide_route(gpu, weights),
         all_mq4v2: dense_layers_are_all_mq4v2(weights),
         all_lloyd: dense_layers_have_projection_dtype(weights, DType::MQ4G256V2Lloyd),
@@ -8726,21 +8809,27 @@ mod tests {
     }
 
     /// Dense scan qkvza dtype: an all-Lloyd file is admitted on gfx1100/gfx1151 only, a
-    /// mixed file is refused, and the MQ3/MQ4V2 arms (gfx1201 included) keep beta's table.
+    /// mixed file is refused, symmetric MQ3V2 admits Scan64 on exact gfx1100/gfx1201 only
+    /// (gfx1151 stays sequential so A4 does not regress decode, #1228), and MQ4V2 keeps
+    /// beta's table.
     #[test]
     fn gdn_dense_scan_dtype_truth_table() {
         for arch in ["gfx1100", "gfx1151", "gfx1201", "gfx1200", "gfx942"] {
+            let caps = rdna_compute::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            );
             for mask in 0u8..32 {
                 let bit = |i: u8| mask & (1 << i) != 0;
                 let inputs = GdnDenseScanDtypeInputs {
-                    arch,
+                    caps: &caps,
                     mq3_wide: bit(0),
                     all_mq4v2: bit(1),
                     all_lloyd: bit(2),
                     iu4_prefill: bit(3),
                     mq4v2_fp8_qkvza: bit(4),
                 };
-                let want = if inputs.mq3_wide {
+                let want = if inputs.mq3_wide && matches!(arch, "gfx1100" | "gfx1201") {
                     Some(DType::MQ3G256V2)
                 } else if inputs.all_mq4v2
                     && (inputs.iu4_prefill || (arch == "gfx1201" && inputs.mq4v2_fp8_qkvza))
@@ -8755,7 +8844,7 @@ mod tests {
             }
             // A mixed file (neither predicate holds) never admits, whatever the flags.
             let mixed = GdnDenseScanDtypeInputs {
-                arch,
+                caps: &caps,
                 mq3_wide: false,
                 all_mq4v2: false,
                 all_lloyd: false,
@@ -8763,6 +8852,13 @@ mod tests {
                 mq4v2_fp8_qkvza: true,
             };
             assert_eq!(mixed.qkvza_dtype(), None, "arch={arch}");
+            // Symmetric MQ3V2: admitted on exact gfx1100/gfx1201 only; gfx1151 stays sequential.
+            let mq3 = GdnDenseScanDtypeInputs {
+                mq3_wide: true,
+                ..mixed
+            };
+            let mq3_want = matches!(arch, "gfx1100" | "gfx1201").then_some(DType::MQ3G256V2);
+            assert_eq!(mq3.qkvza_dtype(), mq3_want, "arch={arch}");
             // All-Lloyd: admitted exactly on gfx1100/gfx1151; gfx1201 stays sequential.
             let lloyd = GdnDenseScanDtypeInputs {
                 all_lloyd: true,
@@ -8770,6 +8866,133 @@ mod tests {
             };
             let lloyd_want = matches!(arch, "gfx1100" | "gfx1151").then_some(DType::MQ4G256V2Lloyd);
             assert_eq!(lloyd.qkvza_dtype(), lloyd_want, "arch={arch}");
+        }
+    }
+
+    /// gfx1151 symmetric MQ3V2 skips widened admission (and keeps any implicit
+    /// cached PBS) for calls that fit a single legacy chunk (<= 256 rows) while
+    /// a widened chunk request (> 512) is active, and still widens longer calls
+    /// (> 256). Explicit sub-512 chunk requests, explicit ceilings above 512,
+    /// other arches, and non-MQ3 models keep the existing rule.
+    #[test]
+    fn gfx1151_mq3_short_calls_keep_physical_pbs_while_wide_calls_widen() {
+        let caps_for = |arch: &str| {
+            rdna_compute::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            )
+        };
+        let halo = caps_for("gfx1151");
+        assert!(!dense_widened_omits_physical_pbs(
+            &halo,
+            true,
+            0,
+            256,
+            8192,
+            Some(512)
+        ));
+        for n in [1, 44, 127, 128, 256] {
+            assert!(
+                gfx1151_mq3_short_call_skips_widen(&halo, true, n, 256, 8192),
+                "gfx1151 mq3 short n={n} must skip widened admission"
+            );
+            assert!(
+                !dense_widened_omits_physical_pbs(&halo, true, n, 256, 8192, Some(512)),
+                "gfx1151 mq3 short n={n} must keep cached physical PBS"
+            );
+        }
+        // Exact boundary: n == physical keeps cached physical PBS.
+        assert!(!dense_widened_omits_physical_pbs(
+            &halo,
+            true,
+            256,
+            256,
+            8192,
+            Some(256)
+        ));
+        for n in [257, 512, 1023, 4096, 8192] {
+            assert!(
+                !gfx1151_mq3_short_call_skips_widen(&halo, true, n, 256, 8192),
+                "gfx1151 mq3 wide n={n} must enter widened admission"
+            );
+            assert!(
+                dense_widened_omits_physical_pbs(&halo, true, n, 256, 8192, Some(512)),
+                "gfx1151 mq3 wide n={n} must omit cached physical PBS to widen"
+            );
+        }
+        // Explicit chunk_rows_requested <= 512 (e.g. HIPFIRE_PREFILL_CHUNK_ROWS=64 or 512)
+        // must not skip into max_batch; > 512 (513, 8192) still skips on short calls.
+        for req in [64, 256, 512] {
+            assert!(
+                !gfx1151_mq3_short_call_skips_widen(&halo, true, 127, 256, req),
+                "chunk_rows_requested={req} must fall through to chunk-limit planner"
+            );
+            assert!(
+                dense_widened_omits_physical_pbs(&halo, true, 127, 256, req, Some(512)),
+                "chunk_rows_requested={req} must not override physical PBS rule"
+            );
+        }
+        assert!(gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 127, 256, 513
+        ));
+        // Exact boundary on legacy_max_batch <= WIDENED_COMMIT_ROWS (512 vs 513).
+        assert!(gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 256, 512, 8192
+        ));
+        assert!(gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 512, 512, 8192
+        ));
+        assert!(!gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 256, 513, 8192
+        ));
+        assert!(!gfx1151_mq3_short_call_skips_widen(
+            &halo, true, 256, 1024, 8192
+        ));
+        // Without a cached physical PBS (reuse off) or when n exceeds it, wrapper leaves it to inner.
+        assert!(dense_widened_omits_physical_pbs(
+            &halo, true, 44, 256, 8192, None
+        ));
+        assert!(dense_widened_omits_physical_pbs(
+            &halo,
+            true,
+            256,
+            256,
+            8192,
+            Some(128)
+        ));
+        // Non-MQ3 models on gfx1151 and other arches keep existing behavior.
+        assert!(!gfx1151_mq3_short_call_skips_widen(
+            &halo, false, 44, 512, 8192
+        ));
+        assert!(dense_widened_omits_physical_pbs(
+            &halo,
+            false,
+            44,
+            512,
+            8192,
+            Some(512)
+        ));
+        for arch in ["gfx1100", "gfx1201", "gfx1200"] {
+            let caps = caps_for(arch);
+            assert!(!gfx1151_mq3_short_call_skips_widen(
+                &caps, true, 44, 256, 8192
+            ));
+            assert!(dense_widened_omits_physical_pbs(
+                &caps,
+                true,
+                44,
+                256,
+                8192,
+                Some(512)
+            ));
+            assert!(!dense_widened_omits_physical_pbs(
+                &caps,
+                true,
+                0,
+                256,
+                8192,
+                Some(512)
+            ));
         }
     }
 

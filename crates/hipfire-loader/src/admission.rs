@@ -219,26 +219,8 @@ pub fn qwen4_kv_adaptive_requested(value: Option<&str>) -> bool {
     value.is_some_and(|value| !value.is_empty() && value != "off")
 }
 
-/// Whether a Qwen4 load attaches its native MTP head. The executable HFQM
-/// manifest always carries the validated head, and Qwen4 declares a measured
-/// AR floor ([`hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR`]), so `auto`
-/// (`None`) attaches it and `Some(false)` keeps AR. The retained Redline
-/// default (the MQ4R SKU identity, never a file name)
-/// owns the load instead: its tape is the single-row AR forward, which no MTP
-/// window runs, so `auto` stays AR there and an explicit `Some(true)` refuses.
-/// Under expert parallelism (`ep` > 1) and pipeline parallelism (`pp` > 1) the
-/// head is attached only on an explicit request: `Some(true)` admits it (EP:
-/// the drafter is replicated on every rank; PP: the output band owns the one
-/// head), while `auto` (`None`) and `Some(false)` stay AR, so the EP/PP
-/// default and flag-off bytes are unchanged.
-pub(crate) fn qwen4_native_mtp(
-    spec: SpecLoadCfg,
-    gpu_arch: &str,
-    path: &str,
-    pp: usize,
-    tp: usize,
-    ep: usize,
-) -> Result<bool, String> {
+/// Preliminary request only. The admitted profile and SKU decide single-device eligibility.
+pub(crate) fn qwen4_mtp_requested(spec: SpecLoadCfg, pp: usize, ep: usize) -> bool {
     use hipfire_config::load_summary::{note, Facet};
     if pp > 1 || ep > 1 {
         let on = spec.mtp == Some(true);
@@ -252,43 +234,45 @@ pub(crate) fn qwen4_native_mtp(
                 },
             );
         }
-        return Ok(on);
+        return on;
     }
-    let route = hipfire_runtime::route_sku::resolve_path(std::path::Path::new(path), None)?
-        .map(|route| route.sku);
-    qwen4_native_mtp_routed(spec, gpu_arch, route, pp, tp, ep)
+    spec.mtp != Some(false)
 }
 
-/// [`qwen4_native_mtp`] with the file's route SKU already resolved.
-pub(crate) fn qwen4_native_mtp_routed(
-    spec: SpecLoadCfg,
+/// Use the same open artifact for the SKU and the admitted profile.
+pub(crate) fn qwen4_native_mtp(
+    spec_mtp: Option<bool>,
+    gpu_arch: &str,
+    hfq: &hipfire_runtime::hfq::HfqFile,
+    profile: &hipfire_arch_qwen4::config::Qwen4Profile,
+) -> Result<bool, String> {
+    let route = hipfire_runtime::route_sku::resolve(hfq, None)?.map(|route| route.sku);
+    qwen4_native_mtp_routed(spec_mtp, gpu_arch, route, profile)
+}
+
+fn qwen4_native_mtp_routed(
+    spec_mtp: Option<bool>,
     gpu_arch: &str,
     route: Option<hipfire_runtime::route_sku::RouteSku>,
-    pp: usize,
-    tp: usize,
-    ep: usize,
+    profile: &hipfire_arch_qwen4::config::Qwen4Profile,
 ) -> Result<bool, String> {
     use hipfire_config::load_summary::{note, Facet};
-    // Qwen4 is not a Qwen3.5-dense trunk: no dense-weights admission applies.
-    // The question is whether a native-MTP load would take the retained route.
-    let retained = hipfire_runtime::config::retained_redline_default(
+    let retained = hipfire_runtime::config::qwen4_mq4r_excludes_mtp(
         gpu_arch,
-        "qwen4",
         route,
-        None,
-        pp,
-        tp,
-        ep,
-        hipfire_runtime::config::AttachedDraft::NativeMtp,
+        1,
+        1,
+        1,
+        profile.is_flash_next(),
     );
     let floor = hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR;
-    let verdict = qwen4_native_mtp_for_floor(spec.mtp, retained, floor);
+    let verdict = qwen4_native_mtp_for_floor(spec_mtp, retained, floor);
     if verdict == Ok(false) {
         note(
             Facet::SpecOff,
             format!(
                 "MTP off: {}",
-                qwen4_mtp_off_reason(spec.mtp, retained, floor)
+                qwen4_mtp_off_reason(spec_mtp, retained, floor)
             ),
         );
     }
@@ -344,14 +328,29 @@ pub(crate) fn qwen4_native_mtp_for_floor(
 /// profile declares one (`config.mtp`).  `auto` turns off for a head-free
 /// profile; an explicit `speculation.mtp = "on"` (`--spec mtp`) is refused
 /// rather than guessed, before any allocation.  A profile with the head keeps
-/// the policy decision [`qwen4_native_mtp`] made.
+/// the policy decision [`qwen4_native_mtp`] made, except that `auto` follows
+/// the profile's own declared measured AR floor on the loaded GPU
+/// (`Qwen4Profile::mtp_measured_ar_floor`, `measured_ar_floor` here): the
+/// producer-wide declaration [`qwen4_native_mtp`] reads covers Flash-Next,
+/// while a model measured separately (Qwen4-35B-A3B) arms `auto` only where its
+/// own A/B was measured.  An explicit `on` ignores the floor.
 pub(crate) fn qwen4_native_mtp_for_head(
     native_mtp: bool,
     spec_mtp: Option<bool>,
     has_mtp_head: bool,
     profile: &str,
+    measured_ar_floor: bool,
 ) -> Result<bool, String> {
     match (has_mtp_head, spec_mtp) {
+        (true, None) if native_mtp && !measured_ar_floor => {
+            hipfire_config::load_summary::note(
+                hipfire_config::load_summary::Facet::SpecOff,
+                format!(
+                    "MTP off: no measured AR floor for {profile} on this GPU (speculation.mtp=auto)"
+                ),
+            );
+            Ok(false)
+        }
         (true, _) => Ok(native_mtp),
         (false, Some(true)) => Err(format!(
             "qwen4: native MTP (--spec mtp) was requested, but profile {profile} has no MTP head; \
@@ -1298,11 +1297,17 @@ pub fn admit_qwen4_source(
         .map_err(|error| format!("qwen4: {error}"))?;
     // The profile is known now: the head-free and developer-PLE refusals
     // happen here, before any weight is allocated or any model torn down.
+    let native_mtp = if effective_mesh.pp == 1 && effective_mesh.ep == 1 {
+        qwen4_native_mtp(spec_mtp, gpu_arch, hfq, &receipt.config.profile)? && native_mtp
+    } else {
+        native_mtp
+    };
     let native_mtp = qwen4_native_mtp_for_head(
         native_mtp,
         spec_mtp,
         receipt.config.mtp.is_some(),
         receipt.config.profile.id(),
+        receipt.config.profile.mtp_measured_ar_floor(gpu_arch),
     )?;
     // The recipe's device admission: a stock-FP8 artifact needs FP8 expert
     // kernels (gfx942 only), one device and every routed expert resident.
@@ -3492,7 +3497,7 @@ pub fn admit_source_with_options(
         // `topology.ep` (kill switch included) was resolved once above,
         // before any teardown, and is re-resolved identically by the carrier
         // at load.
-        let native_mtp = qwen4_native_mtp(options.spec, gpu_arch, path, pp, tp, ep)?;
+        let native_mtp = qwen4_mtp_requested(options.spec, pp, ep);
         let spec_mtp = options.spec.mtp;
         let carrier =
             crate::carrier_for(arch_id).ok_or_else(|| "no carrier for qwen4".to_string())?;
@@ -3811,7 +3816,14 @@ pub fn admit_source_with_options(
     if vision_path.is_some() {
         has_vision = true;
     }
-    if let ModelSource::Hfq(hfq) = &source {
+    // These are the Qwen-family verifier's lm-head and weight-format admissions
+    // for a DFlash draft. A carrier that admits its draft itself declares it
+    // (`Carrier::owns_dflash_draft_admission`; Inkling-2-Mini's DFlash 2 route
+    // verifies through its own exact batched window and binds the draft by its
+    // identity manifest), and they do not apply to it.
+    let carrier_owns_draft =
+        crate::carrier_for(arch_id).is_some_and(|c| c.owns_dflash_draft_admission());
+    if let (ModelSource::Hfq(hfq), false) = (&source, carrier_owns_draft) {
         df_lash_lm_head_admission(hfq, draft_path, gpu_arch)?;
         if draft_path.is_some() {
             let mq3_supported = crate::is_dflash_lm_head_wmma_arch(gpu_arch) && arch_id == 5;
@@ -4657,53 +4669,39 @@ mod tests {
             mtp,
             ..SpecLoadCfg::default()
         };
-        let (hfq, mq4r) = ("m/qwen3.8-flash-next.mq4", "m/qwen3.8-flash-next.mq4r");
-        assert_eq!(
-            qwen4_native_mtp(with(None), "gfx1151", hfq, 1, 1, 1),
-            Ok(true)
-        );
-        assert_eq!(
-            qwen4_native_mtp(with(Some(false)), "gfx1151", hfq, 1, 1, 1),
-            Ok(false)
-        );
-        assert_eq!(
-            qwen4_native_mtp(with(Some(true)), "gfx1151", hfq, 1, 1, 1),
-            Ok(true)
-        );
-        // An MQ4R-SKU load on a retained-default GPU is the retained AR route.
+        use hipfire_arch_qwen4::config::Qwen4Profile::{FlashNext, Moe35bA3b};
         let sku = Some(hipfire_runtime::route_sku::RouteSku::Mq4r);
-        let routed = |mtp, gpu_arch: &str, route| {
-            qwen4_native_mtp_routed(with(mtp), gpu_arch, route, 1, 1, 1)
-        };
+        let routed =
+            |mtp, gpu_arch: &str, route| qwen4_native_mtp_routed(mtp, gpu_arch, route, &FlashNext);
+        assert_eq!(routed(None, "gfx1151", None), Ok(true));
+        assert_eq!(routed(Some(false), "gfx1151", None), Ok(false));
+        assert_eq!(routed(Some(true), "gfx1151", None), Ok(true));
+        let moe = |mtp| qwen4_native_mtp_routed(mtp, "gfx1151", sku, &Moe35bA3b);
+        assert_eq!(moe(None), Ok(false));
+        assert!(moe(Some(true)).is_err());
+        assert_eq!(moe(Some(false)), Ok(false));
+        assert_eq!(
+            qwen4_native_mtp_routed(None, "gfx1151", None, &Moe35bA3b),
+            Ok(true)
+        );
         assert_eq!(routed(None, "gfx1201", sku), Ok(false));
         assert!(routed(Some(true), "gfx1201", sku).is_err());
-        // gfx1100/gfx1151 never retain Qwen4 (HIPF-254): the head stays on.
-        for gpu_arch in ["gfx1100", "gfx1151"] {
-            assert_eq!(routed(None, gpu_arch, sku), Ok(true));
-        }
+        // gfx1100 never retains Qwen4 (HIPF-254): the head stays on. On
+        // gfx1151 the head shares the one-row AR tape, so an MQ4R load keeps
+        // MTP like any other load (HIPF-1142): `auto` and `on` attach it.
+        assert_eq!(routed(None, "gfx1100", sku), Ok(true));
+        assert_eq!(routed(None, "gfx1151", sku), Ok(true));
+        assert_eq!(routed(Some(true), "gfx1151", sku), Ok(true));
+        assert_eq!(routed(Some(false), "gfx1151", sku), Ok(false));
         // Off the retained-default GPUs the SKU does not claim the load.
         assert_eq!(routed(None, "gfx1030", sku), Ok(true));
-        // The file name never claims it: a `.mq4r` name with no SKU is not the
-        // retained AR route, so MTP stays default-on even on gfx1201.
-        assert_eq!(
-            qwen4_native_mtp(with(None), "gfx1201", mq4r, 1, 1, 1),
-            Ok(true)
-        );
+        assert_eq!(routed(None, "gfx1201", None), Ok(true));
         // Expert parallelism attaches the head only on an explicit `on`:
         // `auto`/off stay AR.
         for ep in [2, 4] {
-            assert_eq!(
-                qwen4_native_mtp(with(None), "gfx1201", hfq, 1, 1, ep),
-                Ok(false)
-            );
-            assert_eq!(
-                qwen4_native_mtp(with(Some(false)), "gfx1201", hfq, 1, 1, ep),
-                Ok(false)
-            );
-            assert_eq!(
-                qwen4_native_mtp(with(Some(true)), "gfx1201", hfq, 1, 1, ep),
-                Ok(true)
-            );
+            assert!(!qwen4_mtp_requested(with(None), 1, ep));
+            assert!(!qwen4_mtp_requested(with(Some(false)), 1, ep));
+            assert!(qwen4_mtp_requested(with(Some(true)), 1, ep));
         }
     }
 
@@ -4977,29 +4975,78 @@ mod tests {
 
     #[test]
     fn qwen4_head_free_profile_turns_auto_mtp_off_and_refuses_an_explicit_request() {
-        // A profile with the head keeps the policy decision.
-        assert_eq!(qwen4_native_mtp_for_head(true, None, true, "p"), Ok(true));
+        // A profile with the head (and a declared floor) keeps the policy decision.
         assert_eq!(
-            qwen4_native_mtp_for_head(false, Some(false), true, "p"),
+            qwen4_native_mtp_for_head(true, None, true, "p", true),
+            Ok(true)
+        );
+        assert_eq!(
+            qwen4_native_mtp_for_head(false, Some(false), true, "p", true),
             Ok(false)
         );
         assert_eq!(
-            qwen4_native_mtp_for_head(true, Some(true), true, "p"),
+            qwen4_native_mtp_for_head(true, Some(true), true, "p", true),
             Ok(true)
         );
         // No head: auto and `off` resolve to AR, `--spec mtp` is refused.
-        assert_eq!(qwen4_native_mtp_for_head(true, None, false, "p"), Ok(false));
         assert_eq!(
-            qwen4_native_mtp_for_head(false, Some(false), false, "p"),
+            qwen4_native_mtp_for_head(true, None, false, "p", true),
             Ok(false)
         );
-        let error = qwen4_native_mtp_for_head(true, Some(true), false, "tiny-dense").unwrap_err();
+        assert_eq!(
+            qwen4_native_mtp_for_head(false, Some(false), false, "p", true),
+            Ok(false)
+        );
+        let error =
+            qwen4_native_mtp_for_head(true, Some(true), false, "tiny-dense", true).unwrap_err();
         assert!(
             error.contains("--spec mtp")
                 && error.contains("tiny-dense")
                 && error.contains("no MTP head"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn qwen4_35b_head_arms_auto_only_where_its_floor_was_measured_and_flash_next_is_unchanged() {
+        use hipfire_arch_qwen4::config::{Qwen4Profile, QWEN4_35B_MTP_FLOOR_ARCHS};
+        let decide = |profile: &Qwen4Profile, arch: &str, native: bool, spec_mtp: Option<bool>| {
+            qwen4_native_mtp_for_head(
+                native,
+                spec_mtp,
+                true,
+                profile.id(),
+                profile.mtp_measured_ar_floor(arch),
+            )
+        };
+        let gpus = ["gfx1201", "gfx1151", "gfx1100", "gfx942"];
+        // Flash-Next: the producer's declaration on every GPU, `auto` arms the head.
+        for profile in [
+            Qwen4Profile::FlashNext,
+            Qwen4Profile::FlashNextArOnly,
+            Qwen4Profile::FlashNextStockMtp,
+        ] {
+            for arch in gpus {
+                assert!(profile.mtp_measured_ar_floor(arch), "{arch}");
+                assert_eq!(decide(&profile, arch, true, None), Ok(true), "{arch}");
+                assert_eq!(decide(&profile, arch, true, Some(true)), Ok(true));
+                assert_eq!(decide(&profile, arch, false, Some(false)), Ok(false));
+            }
+        }
+        // Qwen4-35B-A3B: the artifact carries the head, `auto` arms it on the GPUs
+        // its floor was measured on and keeps plain AR everywhere else.
+        let moe = Qwen4Profile::Moe35bA3b;
+        assert_eq!(QWEN4_35B_MTP_FLOOR_ARCHS, ["gfx1201", "gfx1151", "gfx1100"]);
+        for arch in gpus {
+            let measured = QWEN4_35B_MTP_FLOOR_ARCHS.contains(&arch);
+            assert_eq!(moe.mtp_measured_ar_floor(arch), measured, "{arch}");
+            assert_eq!(decide(&moe, arch, true, None), Ok(measured), "{arch}");
+            // An explicit request ignores the floor; off and an AR-only policy
+            // verdict (retained route, EP/PP topology) stay AR.
+            assert_eq!(decide(&moe, arch, true, Some(true)), Ok(true), "{arch}");
+            assert_eq!(decide(&moe, arch, false, Some(false)), Ok(false), "{arch}");
+            assert_eq!(decide(&moe, arch, false, None), Ok(false), "{arch}");
+        }
     }
 
     #[test]
@@ -8070,32 +8117,11 @@ mod qwen4_pp_admission_tests {
             ..SpecLoadCfg::default()
         };
         for pp in [2usize, 6, 8] {
-            for arch in ["gfx1100", "gfx1201"] {
-                // `auto` and `off` keep the explicit AR default.
-                assert_eq!(
-                    qwen4_native_mtp(with(None), arch, "m/fn.mq4", pp, 1, 1),
-                    Ok(false)
-                );
-                assert_eq!(
-                    qwen4_native_mtp(with(Some(false)), arch, "m/fn.mq4", pp, 1, 1),
-                    Ok(false)
-                );
-                // An explicit request attaches the output band's head, also
-                // for a `.mq4r` name (no retained route exists under PP).
-                for path in ["m/fn.mq4", "m/fn.mq4r"] {
-                    assert_eq!(
-                        qwen4_native_mtp(with(Some(true)), arch, path, pp, 1, 1),
-                        Ok(true),
-                        "{arch} pp {pp} {path}"
-                    );
-                }
-            }
+            assert!(!qwen4_mtp_requested(with(None), pp, 1));
+            assert!(!qwen4_mtp_requested(with(Some(false)), pp, 1));
+            assert!(qwen4_mtp_requested(with(Some(true)), pp, 1));
         }
-        // Single is unchanged.
-        assert_eq!(
-            qwen4_native_mtp(with(None), "gfx1151", "m/qwen3.8-flash-next.mq4", 1, 1, 1),
-            Ok(true)
-        );
+        assert!(qwen4_mtp_requested(with(None), 1, 1));
         // The request boundary admits MTP on a PP mesh and still refuses the
         // meshes it never admitted.
         for pp in 2..=8usize {

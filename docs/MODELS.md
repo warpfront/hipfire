@@ -166,9 +166,11 @@ Other Flash-Next identities, retained for provenance and not the default:
 | `qwen3.8:flash-next-mq6q8-pleq8` | `qwen3.8-flash-next.mq6q8-pleq8` | 125.5 | 128 | **Retired**; earlier rung; existing verified local file still supported |
 
 Only the tags marked **Retired** are retired (these two and, since 0.5.0, the
-dense `qwen3.6:27b` and its draft `qwen3.6:27b-draft`). New clients refuse
+dense `qwen3.6:27b`, its draft `qwen3.6:27b-draft` and Raufaser's
+`inkling2:mini-mq4`). New clients refuse
 `hipfire pull <retired-tag>` and name the replacement (`qwen3.8:flash-next`;
-`qwen3.8:27b` / `qwen3.8:27b-draft-mq4` for the 3.6 27B pair);
+`qwen3.8:27b` / `qwen3.8:27b-draft-mq4` for the 3.6 27B pair;
+`inkling2:mini-mq4-xts` for the Inkling RTN);
 this also applies when the old file is already installed or `--force` is used.
 `run` and `serve` accept the old tag, bare filename or installed model path
 after SHA-256 and size verification, without redownloading it. An explicit
@@ -292,6 +294,35 @@ resolved monolithic is hashed once: the result is cached by path, device,
 inode, size and mtime in `<HIPFIRE_HOME>/cache/verified-artifacts.json`, so
 later loads skip the 125 GB read until the file changes.
 
+### Qwen 4 35B-A3B (arch 16)
+
+| Tag | File (wire registry) | Size GB | Min VRAM | Notes |
+|---|---|---:|---:|---|
+| `qwen4:35b-a3b-mq4-xts` (aliases `qwen4`, `qwen4:35b-a3b`) | `qwen4-35b-a3b.mq4-xts` | 42.37 | 32 | Default. Symmetric Hessian-GPTQ routed experts (gate/up MQ4G256V2, down MQ4G128V2), MQ6G256V2 trunk; paired DFlash2 draft `qwen4-35b-a3b-dflash2.mq4v2.hfq` |
+| `qwen4:35b-a3b-mq4-xts-rtn-sym` | `qwen4-35b-a3b.mq4-xts-rtn-sym` | 42.74 | 32 | First published file: symmetric RTN routed experts (no calibration), Q8F16 trunk, `lm_head` MQ6G256V2 |
+
+Both files are monolithic: the 128 PLE n-gram shards (Q8 rows, 21.76 GB) and the
+native MTP head (31 `mtp.*` tensors from upstream `Qwen/Qwen4-35B-A3B` revision
+`c93e56b8`) are inside the file, so there is no PLE or MTP sidecar. Neither
+carries the vision tower. They load through the same arch-16 loader as
+Flash-Next.
+
+- **Speculation.** The in-file MTP head arms under the default
+  `speculation.mtp = auto` on gfx1201, gfx1151 and gfx1100 (the GPUs its measured
+  AR floor covers); other GPUs run plain AR unless `--spec mtp`. The default tag
+  declares the DFlash2 draft (396,882,944 B, also the tag `qwen4:35b-a3b-draft`),
+  which `hipfire pull` fetches with the trunk; it runs with `--spec dflash` and is
+  not the default route (the `dflash_mode` schema default stays `off` for this tag).
+- **Quality.** KLD against the BF16 source, 24 chunks, code24 (24 x 512) and
+  WikiText-2 (24 x 2048) references, `qwen4_kld eval`: gfx1201 prompt route
+  0.0477 / 0.0844, decode route 0.0434 / 0.0720; gfx1151 prompt route
+  0.0406 / 0.0629, decode route 0.0396 / 0.0627. The pins (`.kldseq` hashes,
+  evaluator build) are in [`fixtures.md`](fixtures.md#qwen4-35b-a3b-arch-16-quality-pins)
+  and the one-command reproduction is `kld/VERIFY.md` in
+  `hipfire-models/qwen4-35b-a3b`.
+- **Build.** The default tag needs hipfire at or after `a392714c71` (the MTP
+  prompt fill on the head's Q8G256 decode copies).
+
 ### DFlash draft artifacts (registry)
 
 | Tag | File | Size GB | Min VRAM | Pairs with (by name) |
@@ -306,10 +337,14 @@ later loads skip the 125 GB read until the file changes.
 | `qwen3.8:27b-draft-mq5` | `qwen38-27b-dflash-mq5.hfq` | 1.43 | 16 | `qwen3.8:27b*` (same-bit alt) |
 | `qwen3.8:27b-draft-mq6` | `qwen38-27b-dflash-mq6.hfq` | 1.66 | 16 | `qwen3.8:27b*` (same-bit alt) |
 | `muse-glimmer:draft` | `muse-glimmer-30b-dflash.mq4` | 1.36 | 26 | `muse-glimmer` / `muse-glimmer:fast` (no filename auto-pairing: attach with `HIPFIRE_DFLASH_DRAFT`) |
+| `qwen4:35b-a3b-draft` | `qwen4-35b-a3b-dflash2.mq4v2.hfq` | 0.40 | 32 | `qwen4:35b-a3b-mq4-xts` (DFlash2, `--spec dflash`) |
 
 DSpark draft sidecars are declared on the DeepSeek V4 Flash entries (`deepseek-v4-flash` → `deepseek-v4-flash-0731-dspark.mq2r`, `deepseek-v4-flash:mq2lloyd` → `deepseek-v4-flash-0731-dspark.mq2lloyd`, `deepseek-v4-flash-preview` → `deepseek-v4-flash-dspark.mq2lloyd`); the preview entry also declares an MTP sidecar (`deepseek-v4-flash-mtp.mq2lloyd`). `speculation` accepts `dspark` ([`CONFIG.md`](CONFIG.md#speculative-decode)); see [`GLOSSARY.md`](GLOSSARY.md) for the DSpark path.
 
-The Inkling-2-Mini default trunk (`inkling2:mini-mq4-xts`, artifact C) declares a `dspark` sidecar, `inkling2-mini-dspark.hfq` (739,130,272 bytes), pulled with the trunk and pinned to it: it is never listed as a standalone trunk, and it opens only for an explicit `--spec mtp` / `speculation.mtp = on` / `--spec dspark` (the registry slot resolves the same file the loader expects beside the trunk, `<stem>-dspark.hfq`; `inkling2-mini-dspark.mq4-xts` is also accepted). That route attaches the bundled draft head through the shared MTP stack (route `mtp`, mechanism `dspark`, K<=7). It is **exact for greedy decoding and slower than AR**: measured 70 vs 108 tok/s on gfx1201, 46.5 vs 72.4 on gfx1100, 31.8 vs 41.9 on gfx1151. `auto` stays AR (no measured AR floor, `mtp_measured_ar_floor = false`), the retained PM4 default is withheld while a drafter is attached (logged), and sampled requests are verified by rejection sampling (law-equivalent, not seed-equivalent; K fixed per request). See [`CONFIG.md`](CONFIG.md#speculative-decode).
+The Inkling-2-Mini default trunk (`inkling2:mini-mq4-xts`, artifact C) declares two draft sidecars, pulled with the trunk and pinned to it (neither is listed as a standalone trunk):
+
+- **DFlash 2** (`dflash`): `inkling2-mini-dflash2.hfq` (990,032,896 bytes, Inco's `incoai/Inkling-2-Mini-DFlash2`, Apache-2.0, converted to HFQ; also `inkling2:mini-draft`) and its identity manifest `inkling2-mini-dflash2.manifest.json`, which binds the draft to this trunk. The tag lowers `speculation.dflash = auto`, which arms it on exact gfx1201, gfx1100 and gfx1151 (route `dflash`, mechanism `dflash2`, K<=7, the measured retirement line per GPU × KV codec, the window tape on gfx1201): 1.21-1.40× owned plain decode over a 64-prompt mix on both KV codecs, greedy output identical to `--spec off`. Other GPUs and a load without the draft run plain AR; `speculation.dflash = off` opts out. Raufaser's `inkling2:mini-mq4` pairs no draft.
+- **DSpark** (`dspark`): `inkling2-mini-dspark.hfq` (739,130,272 bytes). It opens only for an explicit `--spec mtp` / `speculation.mtp = on` / `--spec dspark` (the registry slot resolves the same file the loader expects beside the trunk, `<stem>-dspark.hfq`; `inkling2-mini-dspark.mq4-xts` is also accepted). That route attaches the bundled draft head through the shared MTP stack (route `mtp`, mechanism `dspark`, K<=7). It is **exact for greedy decoding and slower than AR**: measured 70 vs 108 tok/s on gfx1201, 46.5 vs 72.4 on gfx1100, 31.8 vs 41.9 on gfx1151. `auto` never attaches it (no measured AR floor, `mtp_measured_ar_floor = false`), the retained PM4 default is withheld while a drafter is attached (logged), and sampled requests are verified by rejection sampling (law-equivalent, not seed-equivalent; K fixed per request). See [`CONFIG.md`](CONFIG.md#speculative-decode).
 
 Draft **loading** is registry-driven: `hipfire pull <tag>` fetches the draft sidecar alongside the target, and `dflash_mode` / `speculation` ([`CONFIG.md`](CONFIG.md), [`env-vars.md`](env-vars.md)) decides what happens next — the schema default `dflash_mode` is **`off`** (pull ≠ enable) with one registry-scoped exception: the Qwen3.8-27B tiers that declare a paired draft (`qwen3.8:27b` and the `mq3*` / `mq4*` / `mq5*` tiers) get `auto` from the registry layer, so the draft is used when its file is present and the load keeps MTP `auto` when it is absent (which arms the head when the dense load passes the load-time context check and runs AR otherwise; `--spec mtp` always arms it; an explicit `dflash_mode=off` wins; [`CONFIG.md`](CONFIG.md#qwen38-27b-paired-dflash-default)). The `mq5*` tiers also set `dflash_min_vram_gb: 28`: on a device with less total VRAM (a 24 GB card), `auto` skips their draft with one log line, because the draft plus KV growth runs out of memory there at ~5k context (#1151). The `mq3*` tiers set `dflash_min_vram_gb: 18`: on a 16 GB card the mq3 draft leaves about 1.9K tokens of context (the 8-turn chain fails at turn 3), while a 20 GB card runs the chain to 35.5K with it. `dflash_mode on` still forces either draft. The `mq4*` tiers carry no floor (a 24 GB card reports 23.98 GiB and keeps its draft). The `mq6*` tiers declare no draft. Elsewhere `auto` uses the sidecar when present (AR otherwise); `on` requires it and fails the load without it. Override the sidecar with `developer.dflash_draft` / `HIPFIRE_DFLASH_DRAFT` or `run --model-draft`. Watch for `DFlash draft loaded:` in load output. Several tags may share one `dflash.file`; `hipfire rm` keeps that file while another installed declarer still needs it ([`CLI.md`](CLI.md)).
 
@@ -368,8 +403,8 @@ A separate, optional Flash-Next EP2 sidecar, `<model file name>.ep.hot-units` (t
 | `deepseek-v4-flash:mq2lloyd` | `deepseek-v4-flash-0731.mq2lloyd` | 86.2 | 96 | Previous default (MQ2-Lloyd), retained; KV `f32`; DSpark sidecar |
 | `deepseek-v4-flash-preview` | `deepseek-v4-flash.mq2lloyd` | 82 | 96 | Prior preview package, retained under an explicit preview identity; declares MTP and DSpark sidecars. Same tensor census as `deepseek-v4-flash:mq2lloyd` but a different file (`nwoolmer/hipfire-deepseek-v4-flash`, sha256 `ab8a8900…` vs 0731 `521c9687…`), so it is not an alias |
 | `minimax-m2.7` | `MiniMax-M2.7.mq2` | 79.2 | 96 | arch_id=10 Mixtral-style MoE |
-| `inkling2:mini-mq4-xts` | `inkling2-mini.mq4-xts` | 14.44 | 16 | Inkling-2-Mini arch_id=24, MQ4V2 XT symmetric (H2 GPTQ + AWQ, F16 routers); **default Inkling** (`inkling2`, `inkling2:mini`); paired KLD vs the RTN on gfx1201: WT2 0.0202 vs 0.0328, code24 0.0144 vs 0.0229; text-only, single-stream; speculation off unless asked: declares the paired `dspark` sidecar `inkling2-mini-dspark.hfq` (see below) |
-| `inkling2:mini-mq4` | `inkling2-mini-mq4.hfq` | 13.93 | 16 | Inkling-2-Mini uniform MQ4 RTN by Raufaser (`Raufaser/Inkling-2-Mini-hipfire-MQ4`), the first Inkling-2 artifact |
+| `inkling2:mini-mq4-xts` | `inkling2-mini.mq4-xts` | 14.44 | 16 | Inkling-2-Mini arch_id=24, MQ4V2 XT symmetric (H2 GPTQ + AWQ, F16 routers); **default Inkling** (`inkling2`, `inkling2:mini`); paired KLD vs the RTN on gfx1201: WT2 0.0202 vs 0.0328, code24 0.0144 vs 0.0229; text-only, single-stream; declares the paired DFlash 2 draft `inkling2-mini-dflash2.hfq` (armed by `auto` on gfx1201 / gfx1100 / gfx1151) and the `dspark` sidecar `inkling2-mini-dspark.hfq` (see below) |
+| `inkling2:mini-mq4` | `inkling2-mini-mq4.hfq` | 13.93 | 16 | **Retired** in 0.5.0; Raufaser's uniform MQ4 RTN (`Raufaser/Inkling-2-Mini-hipfire-MQ4`, the first Inkling-2 artifact). The upstream repo deleted the file on 2026-12-04, so it is no longer downloadable at all; replacement `inkling2:mini-mq4-xts`; a verified local copy still loads (retirement rules under Flash-Next) |
 | `north-mini-code` | `north-mini-code.mq4.hfq` | 16 | 24 | Cohere2-MoE arch_id=12; registry `sampling` block is **inert metadata** today |
 | `vibethinker:3b` | `vibethinker-3b.mq4.hfq` | 1.82 | 3.5 | Qwen2 MQ4 |
 | `vibethinker:3b-mq6` | `vibethinker-3b.mq6.hfq` | 2.51 | 5.0 | Qwen2 MQ6 |
@@ -709,6 +744,7 @@ downloads). **Partial table** — for the complete surface read that file or run
 | `inkling2` / `inkling2:mini` | `inkling2:mini-mq4-xts` |
 | `qwen3.8:fast` / `qwen3.8:27b-fast` | `qwen3.8:27b-mq4-xt` |
 | `qwen3.8:draft` / `qwen3.8:27b-draft` | `qwen3.8:27b-draft-mq4` |
+| `qwen4` / `qwen4:35b-a3b` | `qwen4:35b-a3b-mq4-xts` |
 | `muse-glimmer:latest` / `muse-glimmer:quality` / `muse-glimmer:30b` | `muse-glimmer` |
 | `qwen3` | `qwen3:8b` |
 | `carnice` | `carnice:9b` |
@@ -748,8 +784,8 @@ Runtime dispatch uses HFQ `arch_id` ([`architecture-ids.md`](architecture-ids.md
 | Gemma4 unified-assistant (EAGLE drafter) | 22 | `hipfire-arch-gemma4` `drafter` | *(no registry tag; drafter gated off)* |
 | Muse Glimmer (dense text) | 14 | `hipfire-arch-muse-glimmer` | `muse-glimmer`, `muse-glimmer:fast` (draft: arch 23) |
 | Maple-Preview (ternary MoE) | 15 | `hipfire-arch-maple` | `maple-preview` |
-| Qwen3.8-Flash-Next / Qwen4 experimental | 16 | `hipfire-arch-qwen4` | `qwen3.8:flash-next*` |
-| Inkling-2-Mini (looped MoE) | 24 | `hipfire-arch-inkling2` | `inkling2:mini`, `inkling2:mini-mq4` |
+| Qwen3.8-Flash-Next / Qwen4 | 16 | `hipfire-arch-qwen4` | `qwen3.8:flash-next*`, `qwen4:35b-a3b*` |
+| Inkling-2-Mini (looped MoE) | 24 | `hipfire-arch-inkling2` | `inkling2:mini`, `inkling2:mini-mq4-xts` |
 | FLUX.1 MMDiT | 40 | `hipfire-arch-diffusion` | `flux.schnell:1`, `flux.dev:1` |
 
 **Dense LFM2.5 is supported on arch_id 11.** The LFM config parser treats `num_experts == 0` as dense SwiGLU on every layer (`crates/hipfire-arch-lfm2moe/src/config.rs`). Do **not** claim dense LFM is unsupported.
