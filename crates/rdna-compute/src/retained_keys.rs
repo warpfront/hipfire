@@ -1196,7 +1196,9 @@ mod tests {
     fn the_qsa_program_class_is_part_of_the_key_identity() {
         let long = (S.0, S.1, true);
         let mut keys = RetainedKeys::new(vec![3], true, 1);
-        let wide = CaptureKind::WideHidden;
+        let wide = CaptureKind::WideHidden {
+            recipe: VerifyRecipe::Grouped,
+        };
         keys.keys.push(RetainedKey {
             identity: 7,
             ..key(true, None)
