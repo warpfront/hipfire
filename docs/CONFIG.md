@@ -772,10 +772,10 @@ On the 35B-A3B profile temperature > 0 requests run AR instead of native MTP
 unless the load is on a *qualified cell* (architecture × GDN state format that
 passed the row-exact verify gates): the grouped multi-row verify logits differ
 from one-row decode, and sampled native MTP on them failed the AR law on
-measured hardware (gfx1201 and gfx1151). Nothing is qualified until a cell
-passes its gates, so every 35B-A3B load logs `qwen4 native MTP sampled: off for
-the 35B-A3B profile on this cell (sampled requests run AR; greedy MTP stays
-on)`. On a qualified cell a sampled request verifies each window with the
+measured hardware (gfx1201 and gfx1151). The qualified cells are gfx1201 with
+the Q8 or F32 GDN state; every other 35B-A3B load logs `qwen4 native MTP
+sampled: off for the 35B-A3B profile on this cell (sampled requests run AR;
+greedy MTP stays on)`. On a qualified cell a sampled request verifies each window with the
 routed MoE run one row at a time exactly as AR decodes it, so the verify rows
 equal AR's and the AR law holds; the load logs `qwen4 native MTP sampled: on
 for the 35B-A3B profile (row-exact verify, up to N rows per window; ...)`, and a
