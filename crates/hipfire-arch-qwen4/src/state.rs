@@ -7374,6 +7374,35 @@ mod tests {
         }
     }
 
+    /// A canonical AR lane (no snapshot mirror) prefills its prompt, so it allocates the live
+    /// half of the stream carry: the same per-layer tensors and edge staging as the resident,
+    /// without the mirror half a snapshot-capable state adds. A carry-less kind charges nothing.
+    #[test]
+    fn an_ar_lane_charges_the_live_stream_carry_without_its_mirror() {
+        let config = crate::config::compact_test_config();
+        let layers = 3usize;
+        let sizes = |kind, mirror| {
+            Qwen4State::gdn_stream_allocation_sizes(&config, kind, layers, mirror).unwrap()
+        };
+        let total = |sizes: &[u64]| sizes.iter().sum::<u64>();
+        assert!(sizes(GdnStreamKind::None, StateMirror::Absent).is_empty());
+        assert!(sizes(GdnStreamKind::None, StateMirror::Snapshot).is_empty());
+        for kind in [GdnStreamKind::Wy16, GdnStreamKind::Scan64] {
+            let layer: u64 = gdn_carry::carry_layer_specs(&config, kind)
+                .iter()
+                .map(|&(_, elements, dtype)| (elements * dtype.size()) as u64)
+                .sum();
+            let live = sizes(kind, StateMirror::Absent);
+            let mirrored = sizes(kind, StateMirror::Snapshot);
+            assert!(total(&live) >= layers as u64 * layer, "{kind:?}");
+            assert_eq!(
+                total(&mirrored) - total(&live),
+                layers as u64 * layer,
+                "{kind:?}: the snapshot mirror adds one more copy of every layer's carry"
+            );
+        }
+    }
+
     /// A tensor over fake device memory: only pointers are compared, nothing is dereferenced
     /// or freed.
     fn fake_tensor(address: usize) -> GpuTensor {
