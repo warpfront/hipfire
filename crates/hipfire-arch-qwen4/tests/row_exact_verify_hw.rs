@@ -107,7 +107,8 @@ wooden stool and a thermos of tea, and sat for an hour watching the water move p
 /// Source of the `longctx4k` prefix text: the repository's own configuration reference,
 /// so the prefix is reproducible from the commit under test and needs no shared path.
 const LONGCTX_SOURCE: &str = include_str!("../../../docs/CONFIG.md");
-const LONGCTX_LEAD: &str = "Read the following document and then answer the question at the end.\n\n";
+const LONGCTX_LEAD: &str =
+    "Read the following document and then answer the question at the end.\n\n";
 
 // ------------------------------------------------------------------------------------------
 // Load and rig
@@ -183,7 +184,10 @@ fn load(model: &str, state_quant: &str) -> (Qwen4Bundle, Gpu, Tokenizer) {
     };
     let loaded =
         load_qwen4_rank(&mut gpu, None, &shared, None, Some(session), source).expect("load");
-    assert!(loaded.native_mtp, "the product load declined the native MTP head");
+    assert!(
+        loaded.native_mtp,
+        "the product load declined the native MTP head"
+    );
     (loaded.bundle, gpu, tokenizer)
 }
 
@@ -325,7 +329,10 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
         rdna_compute::replay::ReplayBackendRequest::Auto => Backend::Auto,
         other => panic!("replay backend {other:?} is not an arm of this test"),
     };
-    assert_eq!(resolved, backend, "{BACKEND_ENV} resolved to another backend");
+    assert_eq!(
+        resolved, backend,
+        "{BACKEND_ENV} resolved to another backend"
+    );
 
     // The grouped-route test forces the Unqualified plan; every other test runs the plan the
     // load qualified (no lab override). The cell table starts empty, so `cell_qualified` is
@@ -339,7 +346,8 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
         assert_eq!(bundle.moe35b_verify_plan(), Moe35bVerifyPlan::Unqualified);
     } else {
         match bundle.moe35b_verify_plan() {
-            Moe35bVerifyPlan::BatchedRows { max_rows } | Moe35bVerifyPlan::DecodeRows { max_rows }
+            Moe35bVerifyPlan::BatchedRows { max_rows }
+            | Moe35bVerifyPlan::DecodeRows { max_rows }
                 if usize::from(max_rows) >= MAX_ROWS => {}
             other => panic!("the load's verify plan {other:?} does not cover {MAX_ROWS} rows"),
         }
@@ -352,7 +360,9 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
     let wide = bundle.config.hc_count * bundle.config.hidden_size;
     let layers = bundle.config.num_hidden_layers;
     let logits = gpu.zeros(&[vocab], DType::F32).expect("logits tensor");
-    let hidden_stage = gpu.zeros(&[wide], DType::F32).expect("hidden staging tensor");
+    let hidden_stage = gpu
+        .zeros(&[wide], DType::F32)
+        .expect("hidden staging tensor");
     let drafter = production_drafter(&bundle, &tokenizer, &gpu, forced_plan);
     if forced_plan {
         println!("ADMISSION cell table is empty: the sampled decision is taken as for a qualified cell, for this acceptance run only");
@@ -410,7 +420,11 @@ impl Rig {
     fn finish(mut self, name: &str) {
         if let Some(dir) = &self.out {
             std::fs::create_dir_all(dir).expect("out dir");
-            let path = dir.join(format!("{name}-{}-{}.tsv", self.state_tag, self.backend.name()));
+            let path = dir.join(format!(
+                "{name}-{}-{}.tsv",
+                self.state_tag,
+                self.backend.name()
+            ));
             std::fs::write(&path, self.lines.join("\n")).expect("write receipt");
         }
         let failures = std::mem::take(&mut self.failures);
@@ -468,7 +482,10 @@ impl Rig {
         self.bundle
             .forward_token(&mut self.gpu, token, &self.logits, None)
             .expect("forward_token");
-        let logits = self.gpu.download_f32(&self.logits).expect("download logits");
+        let logits = self
+            .gpu
+            .download_f32(&self.logits)
+            .expect("download logits");
         let hidden = oracle::dev_ar_hidden_row(&self.bundle, &mut self.gpu, &self.hidden_stage)
             .expect("AR hidden");
         (bits(&logits), bits(&hidden))
@@ -514,7 +531,11 @@ impl Rig {
                 keys.iter()
                     .filter(|(r, _, _)| *r == rows)
                     .fold((0, 0, 0), |acc, (_, _, s)| {
-                        (acc.0 + s.records, acc.1 + s.replays, acc.2 + s.replay_hip_launches)
+                        (
+                            acc.0 + s.records,
+                            acc.1 + s.replays,
+                            acc.2 + s.replay_hip_launches,
+                        )
                     })
             })
             .unwrap_or((0, 0, 0))
@@ -707,7 +728,13 @@ impl Rig {
 
     /// Compare window rows with the AR chain rows starting at `base`; returns the number
     /// of mismatching words in (logits, hidden).
-    fn compare_window(&self, obs: &Observed, rows: usize, chain: &ArChain, base: usize) -> (usize, usize) {
+    fn compare_window(
+        &self,
+        obs: &Observed,
+        rows: usize,
+        chain: &ArChain,
+        base: usize,
+    ) -> (usize, usize) {
         let (mut bad_logits, mut bad_hidden) = (0, 0);
         for r in 0..rows {
             let got = &obs.logits[r * self.vocab..(r + 1) * self.vocab];
@@ -741,7 +768,10 @@ impl Rig {
                         "replayed window sealed a prefill MoE call (layer {layer} rows {sealed}: {label})"
                     ));
                 }
-                Ok(format!("replay launches=0 routes_built={}", obs.routes.len()))
+                Ok(format!(
+                    "replay launches=0 routes_built={}",
+                    obs.routes.len()
+                ))
             }
             Class::Eager if rows == 1 && obs.routes.is_empty() => {
                 // A one-row window may run the AR body: no program is built, nothing to count.
@@ -759,7 +789,11 @@ impl Rig {
                 seen.sort_unstable();
                 seen.dedup();
                 if seen.len() != self.layers {
-                    return Err(format!("route log covers {} layers of {}", seen.len(), self.layers));
+                    return Err(format!(
+                        "route log covers {} layers of {}",
+                        seen.len(),
+                        self.layers
+                    ));
                 }
                 Ok(format!("decode x{rows}x{}", self.layers))
             }
@@ -788,7 +822,9 @@ impl Rig {
                 })
                 .sum();
             if bad != 0 {
-                self.fail(format!("AR chain {name} pass {i} differs from pass 0 in {bad} words"));
+                self.fail(format!(
+                    "AR chain {name} pass {i} differs from pass 0 in {bad} words"
+                ));
             }
         }
         self.emit(format!(
@@ -797,9 +833,9 @@ impl Rig {
             first.tokens
         ));
         match self.backend {
-            Backend::Hip if replays != 0 => {
-                self.fail(format!("AR {name}: {replays} retained replays under backend hip"))
-            }
+            Backend::Hip if replays != 0 => self.fail(format!(
+                "AR {name}: {replays} retained replays under backend hip"
+            )),
             Backend::Auto if replays == 0 => self.fail(format!(
                 "AR {name}: no retained AR replay under backend auto, the tape arm did not run"
             )),
@@ -827,7 +863,9 @@ impl Rig {
                 }
             },
             (Backend::Auto, None) => {
-                self.fail(format!("{OUT_ENV} is required for the auto arm (the eager reference lives there)"));
+                self.fail(format!(
+                    "{OUT_ENV} is required for the auto arm (the eager reference lives there)"
+                ));
                 None
             }
         };
@@ -841,7 +879,9 @@ impl Rig {
                         + word_diffs(&eager.hidden[row], &first.hidden[row]).len()
                 })
                 .sum();
-            self.emit(format!("AR-EAGER-VS-TAPE prefix={name} mismatching_words={bad}"));
+            self.emit(format!(
+                "AR-EAGER-VS-TAPE prefix={name} mismatching_words={bad}"
+            ));
             if bad != 0 {
                 self.fail(format!("AR {name}: tape differs from eager in {bad} words"));
             }
@@ -904,7 +944,9 @@ impl Rig {
                 ));
             }
             if let Err(why) = proof {
-                self.fail(format!("G1 {name} {tag} R={rows} window={w} route proof: {why}"));
+                self.fail(format!(
+                    "G1 {name} {tag} R={rows} window={w} route proof: {why}"
+                ));
             }
             self.commit_keep_one(&block, position);
         }
@@ -922,7 +964,11 @@ impl Rig {
             let block: Vec<u32> = chain.tokens[..rows].to_vec();
             let obs = self.verify_window(&block, Qwen4TargetIntent::Ordinary);
             let (bad_l, bad_h) = self.compare_window(&obs, rows, chain, 0);
-            let grouped = obs.routes.iter().filter(|(_, _, l)| l.starts_with("prefill")).count();
+            let grouped = obs
+                .routes
+                .iter()
+                .filter(|(_, _, l)| l.starts_with("prefill"))
+                .count();
             self.emit(format!(
                 "NEGATIVE-CONTROL grouped R={rows} logits_bad_words={bad_l} hidden_bad_words={bad_h} prefill_route_calls={grouped}"
             ));
@@ -937,7 +983,10 @@ impl Rig {
             self.fail("negative control: the grouped recipe matched AR on the fixture, the oracle cannot fail".into());
         }
         if prefill_calls == 0 {
-            self.fail("negative control: the Ordinary windows never sealed the grouped prefill route".into());
+            self.fail(
+                "negative control: the Ordinary windows never sealed the grouped prefill route"
+                    .into(),
+            );
         }
     }
 }
@@ -1046,7 +1095,11 @@ impl Rig {
         let mut consumed: Vec<u32> = Vec::new();
         let mut seed = seed0;
         let mut committed_all: Vec<Vec<u32>> = Vec::new();
-        let mut run = |rig: &mut Rig, win: Win, emitted: &mut Vec<u32>, seed: &mut u32| -> Result<Vec<u32>, String> {
+        let mut run = |rig: &mut Rig,
+                       win: Win,
+                       emitted: &mut Vec<u32>,
+                       seed: &mut u32|
+         -> Result<Vec<u32>, String> {
             let position = rig.position();
             let committed = rig.drafter_window(win, position, *seed, emitted, eos)?;
             // The target consumed the seed and the accepted drafts; the last committed token is pending.
@@ -1061,7 +1114,15 @@ impl Rig {
                 if self.bundle.state.lab_next_verify_ring_half() == Some(half) {
                     break;
                 }
-                let committed = run(self, Win { drafts: 1, accept: 1 }, &mut emitted, &mut seed)?;
+                let committed = run(
+                    self,
+                    Win {
+                        drafts: 1,
+                        accept: 1,
+                    },
+                    &mut emitted,
+                    &mut seed,
+                )?;
                 committed_all.push(committed);
             }
             if self.bundle.state.lab_next_verify_ring_half() != Some(half) {
@@ -1102,7 +1163,13 @@ impl Rig {
     fn g2_cell(&mut self, label: &str, prefix_index: usize, want_half: Option<u8>, script: &[Win]) {
         let prefix = self.prefixes[prefix_index].tokens.clone();
         let _ = lab_route::take_routes();
-        let left = match self.run_script(&prefix, want_half, script, sampled_request(0x5eed_0001), NO_EOS) {
+        let left = match self.run_script(
+            &prefix,
+            want_half,
+            script,
+            sampled_request(0x5eed_0001),
+            NO_EOS,
+        ) {
             Ok(left) => left,
             Err(why) => {
                 self.fail(format!("G2 {label}: script failed: {why}"));
@@ -1110,7 +1177,10 @@ impl Rig {
             }
         };
         let routes = lab_route::take_routes();
-        let bad_routes = routes.iter().filter(|(_, _, l)| l.starts_with("prefill")).count();
+        let bad_routes = routes
+            .iter()
+            .filter(|(_, _, l)| l.starts_with("prefill"))
+            .count();
         let (a1, a2, successor) = self.next_two(left.pending);
         let (b1, b2, twin_successor) = self.twin_next_two(&prefix, &left);
         let d1 = word_diffs(&a1, &b1).len();
@@ -1125,7 +1195,9 @@ impl Rig {
             ));
         }
         if bad_routes != 0 {
-            self.fail(format!("G2 {label} {script:?}: {bad_routes} window MoE calls were not single-row decode"));
+            self.fail(format!(
+                "G2 {label} {script:?}: {bad_routes} window MoE calls were not single-row decode"
+            ));
         }
     }
 }
@@ -1137,7 +1209,11 @@ fn g2_rollback_matrix() {
     for half in 0..2u8 {
         for rows in 2..=MAX_ROWS {
             for keep in 1..=rows {
-                let label = if keep == rows { "full_keep" } else { "partial_keep" };
+                let label = if keep == rows {
+                    "full_keep"
+                } else {
+                    "partial_keep"
+                };
                 rig.g2_cell(
                     &format!("rca36 R={rows} keep={keep} {label}"),
                     0,
@@ -1172,12 +1248,39 @@ fn g2_named_cases() {
     let mut rig = rig("g2_named_cases");
 
     // RCA W3 history: two R3/keep-1 windows, then the fork the RCA found (R1 versus R2).
-    let history = [Win { drafts: 2, accept: 0 }, Win { drafts: 2, accept: 0 }];
+    let history = [
+        Win {
+            drafts: 2,
+            accept: 0,
+        },
+        Win {
+            drafts: 2,
+            accept: 0,
+        },
+    ];
     for (name, tail) in [
         ("w3_history_only", None),
-        ("w3_fork_r1", Some(Win { drafts: 0, accept: 0 })),
-        ("w3_fork_r2_keep1", Some(Win { drafts: 1, accept: 0 })),
-        ("w3_fork_r2_keep2", Some(Win { drafts: 1, accept: 1 })),
+        (
+            "w3_fork_r1",
+            Some(Win {
+                drafts: 0,
+                accept: 0,
+            }),
+        ),
+        (
+            "w3_fork_r2_keep1",
+            Some(Win {
+                drafts: 1,
+                accept: 0,
+            }),
+        ),
+        (
+            "w3_fork_r2_keep2",
+            Some(Win {
+                drafts: 1,
+                accept: 1,
+            }),
+        ),
     ] {
         let mut script = history.to_vec();
         script.extend(tail);
@@ -1199,10 +1302,22 @@ impl Rig {
         // Make sure the key of every width under test exists and has been used.
         for rows in 2..=5usize {
             let script = [
-                Win { drafts: rows - 1, accept: 0 },
-                Win { drafts: rows - 1, accept: 0 },
-                Win { drafts: rows - 1, accept: 0 },
-                Win { drafts: rows - 1, accept: 0 },
+                Win {
+                    drafts: rows - 1,
+                    accept: 0,
+                },
+                Win {
+                    drafts: rows - 1,
+                    accept: 0,
+                },
+                Win {
+                    drafts: rows - 1,
+                    accept: 0,
+                },
+                Win {
+                    drafts: rows - 1,
+                    accept: 0,
+                },
             ];
             let _ = self.run_script(&prefix, None, &script, sampled_request(7), NO_EOS);
         }
@@ -1212,7 +1327,9 @@ impl Rig {
             let keys_before = self.key_table();
             let _ = lab_route::take_routes();
             let block = chain.tokens[..rows].to_vec();
-            let prior = self.bundle.set_target_intent(Qwen4TargetIntent::NativeExact);
+            let prior = self
+                .bundle
+                .set_target_intent(Qwen4TargetIntent::NativeExact);
             let result = oracle::dev_unarmed_rows(&mut self.bundle, &mut self.gpu, &block);
             self.bundle.set_target_intent(prior);
             let routes = lab_route::take_routes();
@@ -1226,7 +1343,9 @@ impl Rig {
             };
             let got = bits(&logits);
             let per_row: Vec<usize> = (0..rows)
-                .map(|r| word_diffs(&got[r * self.vocab..(r + 1) * self.vocab], &chain.logits[r]).len())
+                .map(|r| {
+                    word_diffs(&got[r * self.vocab..(r + 1) * self.vocab], &chain.logits[r]).len()
+                })
                 .collect();
             let bad: usize = per_row.iter().sum();
             let decode = routes
@@ -1239,7 +1358,9 @@ impl Rig {
                 keys_before == keys_after
             ));
             if bad != 0 {
-                self.fail(format!("unarmed repair R={rows}: {bad} logits words differ from AR"));
+                self.fail(format!(
+                    "unarmed repair R={rows}: {bad} logits words differ from AR"
+                ));
             }
             if decode != rows * self.layers || routes.len() != decode {
                 self.fail(format!(
@@ -1249,7 +1370,9 @@ impl Rig {
                 ));
             }
             if keys_before != keys_after {
-                self.fail(format!("unarmed repair R={rows}: a retained key recorded or replayed"));
+                self.fail(format!(
+                    "unarmed repair R={rows}: a retained key recorded or replayed"
+                ));
             }
             self.intent_is_clear("unarmed repair");
         }
@@ -1262,17 +1385,24 @@ impl Rig {
         let prefix = self.prefixes[0].tokens.clone();
         for drafts in [3usize, 6] {
             // Learn the drafts of the full-keep window, then make the second accepted draft the EOS.
-            let probe = Win { drafts, accept: drafts };
-            let first = match self.run_script(&prefix, None, &[probe], sampled_request(0xe05), NO_EOS) {
-                Ok(left) => left,
-                Err(why) => {
-                    self.fail(format!("EOS probe window failed: {why}"));
-                    continue;
-                }
+            let probe = Win {
+                drafts,
+                accept: drafts,
             };
+            let first =
+                match self.run_script(&prefix, None, &[probe], sampled_request(0xe05), NO_EOS) {
+                    Ok(left) => left,
+                    Err(why) => {
+                        self.fail(format!("EOS probe window failed: {why}"));
+                        continue;
+                    }
+                };
             let committed = first.committed.last().cloned().unwrap_or_default();
             if committed.len() < 3 {
-                self.fail(format!("EOS probe committed only {} tokens", committed.len()));
+                self.fail(format!(
+                    "EOS probe committed only {} tokens",
+                    committed.len()
+                ));
                 continue;
             }
             let eos = committed[1];
@@ -1284,9 +1414,17 @@ impl Rig {
     /// Terminal repair at every consumed length of a full-keep R4 window (no EOS): the repaired
     /// state must equal the sequential AR state. Diagnostic breadth for the cases above.
     fn g2_repair_sweep(&mut self) {
-        let probe = Win { drafts: 3, accept: 3 };
+        let probe = Win {
+            drafts: 3,
+            accept: 3,
+        };
         for n_rows in 1..=4usize {
-            self.g2_repair_cell(&format!("sweep R4 consumed={n_rows}"), probe, NO_EOS, n_rows);
+            self.g2_repair_cell(
+                &format!("sweep R4 consumed={n_rows}"),
+                probe,
+                NO_EOS,
+                n_rows,
+            );
         }
     }
 
@@ -1306,7 +1444,10 @@ impl Rig {
             }
         };
         if n_rows == 0 || n_rows > window.len() {
-            self.fail(format!("{label}: window committed {} tokens, repair wanted {n_rows}", window.len()));
+            self.fail(format!(
+                "{label}: window committed {} tokens, repair wanted {n_rows}",
+                window.len()
+            ));
             return;
         }
         let repaired = self.drafter.mtp_repair_terminal_prefix(
@@ -1318,7 +1459,9 @@ impl Rig {
         );
         self.intent_is_clear("terminal repair");
         if !matches!(repaired, Ok(true)) {
-            self.fail(format!("{label}: terminal repair of {n_rows} rows returned {repaired:?}"));
+            self.fail(format!(
+                "{label}: terminal repair of {n_rows} rows returned {repaired:?}"
+            ));
             return;
         }
         let mut consumed = vec![seed0];
@@ -1369,10 +1512,21 @@ impl Rig {
 
     /// `max_abs=<largest logit difference> argmax_equal=<same top-1>` of two logits rows as bits.
     fn logit_gap(a: &[u32], b: &[u32]) -> String {
-        let row = |bits: &[u32]| bits.iter().map(|w| f32::from_bits(*w)).collect::<Vec<f32>>();
+        let row = |bits: &[u32]| {
+            bits.iter()
+                .map(|w| f32::from_bits(*w))
+                .collect::<Vec<f32>>()
+        };
         let (fa, fb) = (row(a), row(b));
-        let max_abs = fa.iter().zip(&fb).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-        format!("max_abs={max_abs:.4} argmax_equal={}", argmax(&fa) == argmax(&fb))
+        let max_abs = fa
+            .iter()
+            .zip(&fb)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        format!(
+            "max_abs={max_abs:.4} argmax_equal={}",
+            argmax(&fa) == argmax(&fb)
+        )
     }
 
     /// An armed n-row grouped verify of `block` kept whole at the live prefill: the rows' logits and
@@ -1410,7 +1564,8 @@ impl Rig {
         let chain = self.ar_greedy(&prefix, MAX_ROWS);
         for rows in 2..=5usize {
             let block = chain.tokens[..rows].to_vec();
-            let (armed_logits, armed1, armed2, pending) = self.grouped_armed_reference(&prefix, &block, None);
+            let (armed_logits, armed1, armed2, pending) =
+                self.grouped_armed_reference(&prefix, &block, None);
             self.prefill(&prefix, greedy_request());
             let _ = lab_route::take_routes();
             let result = oracle::dev_unarmed_rows(&mut self.bundle, &mut self.gpu, &block);
@@ -1449,7 +1604,8 @@ impl Rig {
                 .collect();
             let next_gap = Self::logit_gap(&u1, &armed1);
             // The scale of grouped-versus-AR drift the route already ships with.
-            let scale = Self::logit_gap(&armed_logits[self.vocab..2 * self.vocab], &chain.logits[1]);
+            let scale =
+                Self::logit_gap(&armed_logits[self.vocab..2 * self.vocab], &chain.logits[1]);
             self.emit(format!(
                 "GROUPED unarmed_vs_armed R={rows} rows_bad_words={per_row:?} next1_bad_words={d1} next2_bad_words={d2} decode_calls={decode} sealed_calls={} row_gaps(1..)={row_gaps:?} next1_gap[{next_gap}] (scale: armed_grouped_row1_vs_ar[{scale}])",
                 routes.len()
@@ -1467,7 +1623,10 @@ impl Rig {
     /// equal those after an armed n-row grouped verify of the replayed block kept whole.
     fn g2_grouped_terminal_repair(&mut self) {
         let prefix = self.prefixes[0].tokens.clone();
-        let probe = Win { drafts: 3, accept: 3 };
+        let probe = Win {
+            drafts: 3,
+            accept: 3,
+        };
         for n_rows in 1..=4usize {
             let seed0 = self.prefill(&prefix, greedy_request());
             let position = self.position();
@@ -1479,7 +1638,10 @@ impl Rig {
                 }
             };
             if n_rows > window.len() {
-                self.fail(format!("grouped repair n={n_rows}: window committed {} tokens", window.len()));
+                self.fail(format!(
+                    "grouped repair n={n_rows}: window committed {} tokens",
+                    window.len()
+                ));
                 continue;
             }
             let repaired = self.drafter.mtp_repair_terminal_prefix(
@@ -1491,7 +1653,9 @@ impl Rig {
             );
             self.intent_is_clear("grouped terminal repair");
             if !matches!(repaired, Ok(true)) {
-                self.fail(format!("grouped repair n={n_rows}: terminal repair returned {repaired:?}"));
+                self.fail(format!(
+                    "grouped repair n={n_rows}: terminal repair returned {repaired:?}"
+                ));
                 continue;
             }
             let pending = window[n_rows - 1];
@@ -1543,7 +1707,10 @@ fn g2_mixed_recipe() {
     let prefix = rig.prefixes[0].tokens.clone();
     let rows = 4usize;
     let windows = 8usize;
-    let full = Win { drafts: rows - 1, accept: rows - 1 };
+    let full = Win {
+        drafts: rows - 1,
+        accept: rows - 1,
+    };
     let script = vec![full; windows];
 
     // The AR twin is built from the sampled phase's tokens, below.
@@ -1588,7 +1755,10 @@ fn g2_mixed_recipe() {
     };
 
     let key_rows = |rig: &Rig| -> Vec<(usize, usize, u32, u32)> {
-        rig.key_table().into_iter().filter(|k| k.0 == rows).collect()
+        rig.key_table()
+            .into_iter()
+            .filter(|k| k.0 == rows)
+            .collect()
     };
 
     // Phase 1: greedy (grouped recipe).
@@ -1608,7 +1778,10 @@ fn g2_mixed_recipe() {
     if rig.backend == Backend::Auto {
         // Each recipe owns one key per ring half: two greedy keys, then two sampled ones.
         if keys_g1.len() != 2 {
-            rig.fail(format!("greedy phase left {} R{rows} keys, wanted 2 (ring halves)", keys_g1.len()));
+            rig.fail(format!(
+                "greedy phase left {} R{rows} keys, wanted 2 (ring halves)",
+                keys_g1.len()
+            ));
         }
         if keys_s.len() != 4 {
             rig.fail(format!(
@@ -1620,16 +1793,25 @@ fn g2_mixed_recipe() {
                 rig.fail("the sampled windows touched the greedy keys".into());
             }
             if keys_s[2..].iter().any(|k| k.2 == 0 || k.3 == 0) {
-                rig.fail("the sampled windows did not both record and replay their own keys".into());
+                rig.fail(
+                    "the sampled windows did not both record and replay their own keys".into(),
+                );
             }
         }
         if keys_g2.len() != 4 {
-            rig.fail(format!("greedy again left {} R{rows} keys, wanted 4", keys_g2.len()));
+            rig.fail(format!(
+                "greedy again left {} R{rows} keys, wanted 4",
+                keys_g2.len()
+            ));
         } else if keys_s.len() == 4 {
             if keys_g2[2..] != keys_s[2..] {
                 rig.fail("the second greedy phase touched the sampled keys".into());
             }
-            if keys_g2[..2].iter().zip(&keys_s[..2]).any(|(after, before)| after.3 <= before.3) {
+            if keys_g2[..2]
+                .iter()
+                .zip(&keys_s[..2])
+                .any(|(after, before)| after.3 <= before.3)
+            {
                 rig.fail("the second greedy phase never replayed the greedy keys".into());
             }
         }
@@ -1640,12 +1822,17 @@ fn g2_mixed_recipe() {
         .iter()
         .filter(|(_, sealed, l)| *sealed == 1 && l.starts_with("decode"))
         .count();
-    let grouped = sampled_routes.iter().filter(|(_, _, l)| l.starts_with("prefill")).count();
+    let grouped = sampled_routes
+        .iter()
+        .filter(|(_, _, l)| l.starts_with("prefill"))
+        .count();
     rig.emit(format!(
         "G2 mixed sampled_route decode_calls={decode} prefill_calls={grouped} windows={windows}"
     ));
     if grouped != 0 {
-        rig.fail(format!("sampled windows sealed {grouped} grouped prefill MoE calls"));
+        rig.fail(format!(
+            "sampled windows sealed {grouped} grouped prefill MoE calls"
+        ));
     }
     let twin = {
         let mut tokens = sampled.consumed.clone();
@@ -1657,10 +1844,18 @@ fn g2_mixed_recipe() {
         for (r, got) in window_rows.iter().enumerate() {
             let bad = word_diffs(got, &twin.logits[at + r]).len();
             if bad != 0 {
-                rig.fail(format!("sampled window {w} row {r}: {bad} logits words differ from AR"));
+                rig.fail(format!(
+                    "sampled window {w} row {r}: {bad} logits words differ from AR"
+                ));
             }
         }
-        rig.emit(format!("G2 mixed sampled window={w} rows_equal_ar={}", window_rows.iter().enumerate().all(|(r, got)| got == &twin.logits[at + r])));
+        rig.emit(format!(
+            "G2 mixed sampled window={w} rows_equal_ar={}",
+            window_rows
+                .iter()
+                .enumerate()
+                .all(|(r, got)| got == &twin.logits[at + r])
+        ));
         at += sampled.committed[w].len();
     }
 
@@ -1670,7 +1865,9 @@ fn g2_mixed_recipe() {
     }
     for (w, (a, b)) in greedy1_rows.iter().zip(&greedy2_rows).enumerate() {
         if a != b {
-            rig.fail(format!("greedy window {w}: logits differ between the first and second greedy phase"));
+            rig.fail(format!(
+                "greedy window {w}: logits differ between the first and second greedy phase"
+            ));
         }
     }
     rig.emit(format!(

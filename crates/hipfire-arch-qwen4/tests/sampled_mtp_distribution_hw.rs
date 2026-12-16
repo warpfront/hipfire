@@ -448,7 +448,9 @@
 
 use hipfire_arch_qwen4::bundle::Qwen4Bundle;
 use hipfire_arch_qwen4::expert_residency as residency;
-use hipfire_arch_qwen4::mtp_spec::{build_qwen4_mtp_speculator, qwen4_ngram_mod_config, Qwen4MtpDrafter};
+use hipfire_arch_qwen4::mtp_spec::{
+    build_qwen4_mtp_speculator, qwen4_ngram_mod_config, Qwen4MtpDrafter,
+};
 use hipfire_arch_qwen4::Qwen4KvBackend;
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::{HfqFile, HfqModelSource};
@@ -1620,7 +1622,8 @@ fn production_drafter(
     copy_lane: bool,
     max_seq: usize,
 ) -> Result<Qwen4MtpDrafter, String> {
-    let verify_rows = rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows(&loaded.gpu.arch);
+    let verify_rows =
+        rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows(&loaded.gpu.arch);
     println!(
         "ADMISSION arch={} gdn={:?} moe_35b={} verify_plan={:?} cell_qualified={} verify_rows={verify_rows}",
         loaded.gpu.arch,
@@ -2971,7 +2974,11 @@ impl Evidence {
         self.mtp_windows += run.stats.mtp_windows;
         self.ar_windows += run.stats.ar_windows;
         self.ngram_windows += run.stats.ngram_mod_windows;
-        for window in run.windows.iter().filter(|w| is_native_window(w) && w.drafts > 0) {
+        for window in run
+            .windows
+            .iter()
+            .filter(|w| is_native_window(w) && w.drafts > 0)
+        {
             self.native_draft_windows += 1;
             *self.draft_window_rows.entry(window.drafts + 1).or_default() += 1;
         }
@@ -3098,7 +3105,11 @@ fn short_arm_coverage(
     // Batched windows: the native windows that drafted, on a route that verifies them as one
     // multi-row forward (every arm but the interleaved one, which runs one target row per step).
     let draft_windows = count("native_draft_windows");
-    let batched = if arm_route(arm) == Some("1") { 0 } else { draft_windows };
+    let batched = if arm_route(arm) == Some("1") {
+        0
+    } else {
+        draft_windows
+    };
     let line = format!(
         "{arm}: trials={trials} steps={} mtp_windows={} ar_windows={ar} ngram_windows={} retired_trials={retired} calibration_first_window_trials={calibrated} no_window_trials={no_window} batched_windows={batched} draft_windows={draft_windows} draft_window_rows={} drafted={} accepted={}\n",
         count("steps"),
