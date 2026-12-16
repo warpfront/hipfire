@@ -1137,6 +1137,10 @@ byte-identical to the same request run alone: the tile leaves a GDN recurrent
 state that differs from the singleton prefill's, so its text can diverge from
 the singleton's after some tokens (greedy included). EP2 lanes are unchanged.
 
+Qwen4-35B-A3B on gfx1151 lanes with the MoE stage per lane (`moe=lane`): the
+once-over-all-rows MoE is not byte-identical to the singleton's one-row MoE on
+that model (#1360), so only Flash-Next keeps the shared MoE.
+
 - **Enable:** `serve.vmm_batch = true` (`HIPFIRE_SERVE_VMM_BATCH=1`) **and**
   `serve.continuous_batch_size >= 2` (`HIPFIRE_CONTINUOUS_BATCH_SIZE`); the
   row budget per step is `serve.max_batch_tokens`. The QSA context backend must

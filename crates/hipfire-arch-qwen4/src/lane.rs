@@ -2523,8 +2523,20 @@ impl Qwen4LaneStore {
             None => {
                 let facts = gather_stage_facts(bundle);
                 let routes = derive_stage_routes(&gpu.arch, &facts);
-                let resolution =
-                    LaneStagePolicy::for_bound_routes(&gpu.arch, facts.topology, &routes);
+                let proof_profile =
+                    crate::gpu_forward_lanes::LaneProofProfile::of(&bundle.config.profile)
+                        .ok_or_else(|| {
+                            format!(
+                                "lane store: profile {} has no lane proof profile",
+                                bundle.config.profile.id()
+                            )
+                        })?;
+                let resolution = LaneStagePolicy::for_bound_routes(
+                    &gpu.arch,
+                    facts.topology,
+                    proof_profile,
+                    &routes,
+                );
                 let evidence = resolution.receipts.join(",");
                 eprintln!(
                     "{}",

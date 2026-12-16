@@ -295,6 +295,7 @@ pub const LANE_MAX_ROWS: usize = 8;
 /// and argmax — produced the per-lane bytes once over all rows; the stateful
 /// cores stay per lane. S0's chunk-vs-singles mismatch therefore lives in the
 /// multi-row GDN/QSA cores of consecutive positions, which a lane never runs.
+/// The MoE claim is Flash-Next's: the proof table narrows that row by profile.
 pub const STAGE_SHARE: [(StageName, StageShare); 16] = [
     (StageName::Embed, StageShare::OnceAllRows),
     (StageName::PleRows, StageShare::OnceAllRows),
@@ -447,7 +448,9 @@ pub enum LaneTopology {
 }
 
 /// The 35B lane recipe is evidenced on this arch only (HIPF-924 G0 and lane
-/// gate on gfx1151); other archs have no receipt yet.
+/// gate on gfx1151); other archs have no receipt yet. The sealed-MoE share is
+/// Flash-Next's alone (#1360: the 35B's once-over-all-rows MoE is not the
+/// singleton), so the 35B runs its MoE per lane.
 const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151"];
 
 /// Profile admission of [`crate::lane::Qwen4LaneStore::new`]. The store is
@@ -568,9 +571,48 @@ pub struct RowTwinProof {
     pub route: StageRoute,
     pub domain: &'static [LaneTopology],
     pub receipt: &'static str,
+    /// Model profiles the receipt evidences (a receipt's domain is a profile:
+    /// the 35B classifies as the same expert class as packed Flash-Next, so a
+    /// route alone cannot tell them apart).
+    pub profiles: &'static [LaneProofProfile],
 }
 
+/// The model profile a row-twin proof is evidenced on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneProofProfile {
+    FlashNext,
+    Moe35b,
+}
+
+impl LaneProofProfile {
+    /// `None` for a profile that never runs lanes ([`admit_lane_profile`]).
+    pub fn of(profile: &Qwen4Profile) -> Option<Self> {
+        if profile.is_flash_next() {
+            Some(Self::FlashNext)
+        } else if profile.is_moe_35b() {
+            Some(Self::Moe35b)
+        } else {
+            None
+        }
+    }
+}
+
+const LANE_ALL_PROFILES: &[LaneProofProfile] =
+    &[LaneProofProfile::FlashNext, LaneProofProfile::Moe35b];
+const LANE_FLASH_NEXT_ONLY: &[LaneProofProfile] = &[LaneProofProfile::FlashNext];
+
 const fn proof(
+    arch: &'static str,
+    stage: StageName,
+    route: StageRoute,
+    domain: &'static [LaneTopology],
+    receipt: &'static str,
+) -> RowTwinProof {
+    proof_for(LANE_ALL_PROFILES, arch, stage, route, domain, receipt)
+}
+
+const fn proof_for(
+    profiles: &'static [LaneProofProfile],
     arch: &'static str,
     stage: StageName,
     route: StageRoute,
@@ -583,6 +625,7 @@ const fn proof(
         route,
         domain,
         receipt,
+        profiles,
     }
 }
 
@@ -662,7 +705,8 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
         LANE_ALL_TOPOLOGIES,
         GFX1151_LANE_RECEIPT,
     ),
-    proof(
+    proof_for(
+        LANE_FLASH_NEXT_ONLY,
         "gfx1151",
         StageName::Moe,
         StageRoute::Any,
@@ -1149,6 +1193,7 @@ pub struct LanePolicyResolution {
 fn resolve_with_proofs(
     arch: &str,
     topology: LaneTopology,
+    profile: LaneProofProfile,
     routes: &LaneStageRoutes,
     proofs: &[RowTwinProof],
 ) -> LanePolicyResolution {
@@ -1166,13 +1211,18 @@ fn resolve_with_proofs(
         }
         let rows: Vec<&RowTwinProof> = proofs
             .iter()
-            .filter(|row| row.arch == arch && row.stage == stage && row.domain.contains(&topology))
+            .filter(|row| {
+                row.arch == arch
+                    && row.stage == stage
+                    && row.domain.contains(&topology)
+                    && row.profiles.contains(&profile)
+            })
             .collect();
         if rows.is_empty() {
             per_lane.push((
                 stage,
                 format!(
-                    "arch {arch:?} topology {topology:?} has no row-twin proof for stage {}",
+                    "arch {arch:?} topology {topology:?} profile {profile:?} has no row-twin proof for stage {}",
                     stage.key()
                 ),
             ));
@@ -1222,6 +1272,7 @@ fn resolve_with_proofs(
                     && row.arch == arch
                     && row.stage == stage
                     && row.domain.contains(&topology)
+                    && row.profiles.contains(&profile)
             })
         };
         let Some(missing) = StageName::ALL
@@ -1274,9 +1325,10 @@ impl LaneStagePolicy {
     pub fn for_bound_routes(
         arch: &str,
         topology: LaneTopology,
+        profile: LaneProofProfile,
         routes: &LaneStageRoutes,
     ) -> LanePolicyResolution {
-        resolve_with_proofs(arch, topology, routes, LANE_ROW_TWIN_PROOFS)
+        resolve_with_proofs(arch, topology, profile, routes, LANE_ROW_TWIN_PROOFS)
     }
 
     /// The G0-evidenced share table: every row-local stage shared. It is not
@@ -5603,6 +5655,74 @@ mod tests {
             })
     }
 
+    /// #1360: the 35B classifies as the same packed expert class as Flash-Next, so
+    /// the gfx1151 MoE receipt is narrowed by profile, not route. Only that row is
+    /// Flash-Next-only; every other row evidences both profiles.
+    #[test]
+    fn gfx1151_moe_row_is_flash_next_only() {
+        for proof in LANE_ROW_TWIN_PROOFS {
+            let expected: &[LaneProofProfile] =
+                if proof.arch == "gfx1151" && proof.stage == StageName::Moe {
+                    &[LaneProofProfile::FlashNext]
+                } else {
+                    &[LaneProofProfile::FlashNext, LaneProofProfile::Moe35b]
+                };
+            assert_eq!(
+                proof.profiles,
+                expected,
+                "{} {}",
+                proof.arch,
+                proof.stage.key()
+            );
+        }
+    }
+
+    #[test]
+    fn gfx1151_35b_runs_its_moe_per_lane_and_flash_next_is_unchanged() {
+        let packed = moe_route(LaneExpertRoute::ResidentPacked, true);
+        let mut with_packed = LaneStageRoutes::default();
+        with_packed[StageName::Moe.index()] = vec![packed];
+        for topology in ALL_TOPOLOGIES {
+            for routes in [
+                LaneStageRoutes::default(),
+                table_routes("gfx1151", topology),
+                pp2_mq2_routes(),
+                ep_production_routes(),
+                with_packed.clone(),
+            ] {
+                let flash = LaneStagePolicy::for_bound_routes(
+                    "gfx1151",
+                    topology,
+                    LaneProofProfile::FlashNext,
+                    &routes,
+                );
+                let moe35 = LaneStagePolicy::for_bound_routes(
+                    "gfx1151",
+                    topology,
+                    LaneProofProfile::Moe35b,
+                    &routes,
+                );
+                assert_eq!(flash.policy.share(StageName::Moe), StageShare::OnceAllRows);
+                assert_eq!(
+                    moe35.policy,
+                    flash
+                        .policy
+                        .with(StageName::Moe, StageShare::PerLane)
+                        .unwrap(),
+                    "{topology:?}"
+                );
+                let reason = reason_of(&moe35, StageName::Moe);
+                assert!(
+                    reason.contains("moe") && reason.contains("Moe35b"),
+                    "{reason}"
+                );
+                assert!(!fallback_stages(&flash).contains(&StageName::Moe));
+                assert!(fallback_stages(&moe35).contains(&StageName::Moe));
+                assert_stateful_reasons(&moe35);
+            }
+        }
+    }
+
     #[test]
     fn row_twin_table_has_one_row_per_shared_stage_arch_and_domain() {
         let shared = shared_stages();
@@ -5816,7 +5936,12 @@ mod tests {
                 (ep_production_routes(), true),
                 (diverse.clone(), true),
             ] {
-                let resolution = LaneStagePolicy::for_bound_routes("gfx1151", topology, &routes);
+                let resolution = LaneStagePolicy::for_bound_routes(
+                    "gfx1151",
+                    topology,
+                    LaneProofProfile::FlashNext,
+                    &routes,
+                );
                 // The PLE project stage has a gfx1151 row only on a single device, for the BF16
                 // key / value pair: elsewhere it is the one stage that stays per lane.
                 let ple_routes = &routes[StageName::PleProject.index()];
@@ -5869,7 +5994,12 @@ mod tests {
                 ..
             }]
         ));
-        let resolution = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Pp, &routes);
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(resolution.policy, LaneStagePolicy::production());
         assert_eq!(resolution.receipts, [GFX1201_PP2_MQ2_RECEIPT]);
         assert!(fallback_stages(&resolution).is_empty());
@@ -5880,6 +6010,7 @@ mod tests {
         let empty = LaneStagePolicy::for_bound_routes(
             "gfx1201",
             LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
             &LaneStageRoutes::default(),
         );
         assert_eq!(empty.policy, LaneStagePolicy::production());
@@ -5904,7 +6035,12 @@ mod tests {
         ] {
             let mut routes = base.clone();
             routes[StageName::PleProject.index()] = vec![pair];
-            let resolution = LaneStagePolicy::for_bound_routes("gfx1201", topology, &routes);
+            let resolution = LaneStagePolicy::for_bound_routes(
+                "gfx1201",
+                topology,
+                LaneProofProfile::FlashNext,
+                &routes,
+            );
             assert_eq!(
                 resolution.policy,
                 LaneStagePolicy::production(),
@@ -5926,7 +6062,12 @@ mod tests {
                 // One bad instance among proven ones refuses the stage.
                 let mut routes = base.clone();
                 routes[StageName::PleProject.index()] = vec![pair, bad];
-                let resolution = LaneStagePolicy::for_bound_routes("gfx1201", topology, &routes);
+                let resolution = LaneStagePolicy::for_bound_routes(
+                    "gfx1201",
+                    topology,
+                    LaneProofProfile::FlashNext,
+                    &routes,
+                );
                 assert_eq!(
                     fallback_stages(&resolution),
                     [StageName::PleProject],
@@ -5952,7 +6093,12 @@ mod tests {
             ("gfx1151", LaneTopology::Ep),
             ("gfx1100", LaneTopology::Pp),
         ] {
-            let resolution = LaneStagePolicy::for_bound_routes(arch, topology, &routes);
+            let resolution = LaneStagePolicy::for_bound_routes(
+                arch,
+                topology,
+                LaneProofProfile::FlashNext,
+                &routes,
+            );
             assert_eq!(
                 resolution.policy.share(StageName::PleProject),
                 StageShare::PerLane,
@@ -5998,7 +6144,12 @@ mod tests {
             table[StageName::Moe.index()][1],
             routes[StageName::Moe.index()][0]
         );
-        let resolution = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Pp, &routes);
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(resolution.policy, LaneStagePolicy::production());
         assert_eq!(
             resolution.receipts,
@@ -6017,14 +6168,24 @@ mod tests {
             let mut other = routes.clone();
             other[StageName::Moe.index()] =
                 vec![moe_route(LaneExpertRoute::ResidentMq3Slab, decode_admitted)];
-            let resolution = LaneStagePolicy::for_bound_routes("gfx1201", topology, &other);
+            let resolution = LaneStagePolicy::for_bound_routes(
+                "gfx1201",
+                topology,
+                LaneProofProfile::FlashNext,
+                &other,
+            );
             assert!(
                 fallback_stages(&resolution).contains(&StageName::Moe),
                 "{topology:?} {decode_admitted}"
             );
         }
         // gfx1151 keeps its own Any rows; an unproven arch never inherits.
-        let other_arch = LaneStagePolicy::for_bound_routes("gfx1100", LaneTopology::Pp, &routes);
+        let other_arch = LaneStagePolicy::for_bound_routes(
+            "gfx1100",
+            LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(other_arch.policy, LaneStagePolicy::all_per_lane());
     }
 
@@ -6057,8 +6218,12 @@ mod tests {
     #[test]
     fn gfx1201_single_shares_the_flash_next_trunk_and_keeps_moe_per_lane() {
         let routes = single_mq4xts_routes();
-        let resolution =
-            LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Single, &routes);
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(
             resolution.policy,
             production_without(&[StageName::Moe, StageName::PleProject])
@@ -6083,7 +6248,12 @@ mod tests {
             DType::MQ4G256V2,
             DType::MQ4G256V2,
         ]));
-        let mixed = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Single, &mixed);
+        let mixed = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &mixed,
+        );
         assert_eq!(
             fallback_stages(&mixed),
             [StageName::GdnInProj, StageName::Moe, StageName::PleProject]
@@ -6096,6 +6266,7 @@ mod tests {
         let empty = LaneStagePolicy::for_bound_routes(
             "gfx1201",
             LaneTopology::Single,
+            LaneProofProfile::FlashNext,
             &LaneStageRoutes::default(),
         );
         assert_eq!(
@@ -6108,8 +6279,12 @@ mod tests {
         for stage in shared_stages() {
             unclassified[stage.index()] = vec![StageRoute::Unclassified];
         }
-        let unclassified =
-            LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Single, &unclassified);
+        let unclassified = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &unclassified,
+        );
         assert_eq!(unclassified.policy, LaneStagePolicy::all_per_lane());
         assert!(unclassified.receipts.is_empty());
         assert_eq!(fallback_stages(&unclassified), shared_stages());
@@ -6210,7 +6385,12 @@ mod tests {
         assert_eq!(table[StageName::FinalHyper.index()][1], hc8);
         assert_eq!(table[StageName::Moe.index()], [ep_moe()]);
 
-        let resolution = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &routes);
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(resolution.policy, LaneStagePolicy::production());
         assert_eq!(resolution.receipts, [GFX1201_EP2_MQ4_RECEIPT]);
         assert!(fallback_stages(&resolution).is_empty());
@@ -6222,6 +6402,7 @@ mod tests {
             let resolution = LaneStagePolicy::for_bound_routes(
                 "gfx1201",
                 LaneTopology::Ep,
+                LaneProofProfile::FlashNext,
                 &ep2_mq4_routes(vec![ep_moe(); layers]),
             );
             assert_eq!(resolution.policy, LaneStagePolicy::production(), "{layers}");
@@ -6230,13 +6411,22 @@ mod tests {
         }
 
         // A rank owning no MoE instance keeps MoE shared (its row exists).
-        let no_moe =
-            LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &ep2_mq4_routes(vec![]));
+        let no_moe = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
+            &ep2_mq4_routes(vec![]),
+        );
         assert_eq!(no_moe.policy, LaneStagePolicy::production());
         assert_eq!(no_moe.receipts, [GFX1201_EP2_MQ4_RECEIPT]);
 
         // The table's own routes and a band owning nothing resolve likewise.
-        let from_table = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &table);
+        let from_table = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
+            &table,
+        );
         assert_eq!(from_table.policy, LaneStagePolicy::production());
         assert_eq!(
             from_table.receipts,
@@ -6251,6 +6441,7 @@ mod tests {
         let empty = LaneStagePolicy::for_bound_routes(
             "gfx1201",
             LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
             &LaneStageRoutes::default(),
         );
         assert_eq!(empty.policy, LaneStagePolicy::production());
@@ -6280,6 +6471,7 @@ mod tests {
             let resolution = LaneStagePolicy::for_bound_routes(
                 "gfx1201",
                 LaneTopology::Ep,
+                LaneProofProfile::FlashNext,
                 &ep2_q8_overlay_routes(q8_layers),
             );
             assert_eq!(
@@ -6299,6 +6491,7 @@ mod tests {
         let mq6 = LaneStagePolicy::for_bound_routes(
             "gfx1201",
             LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
             &ep2_q8_overlay_routes(0),
         );
         assert_eq!(mq6.receipts, [GFX1201_EP2_MQ4_RECEIPT]);
@@ -6312,8 +6505,12 @@ mod tests {
         let mq6 = DType::MQ6G256V2;
         // Other topologies have no Q8 row.
         for topology in [LaneTopology::Pp, LaneTopology::Single] {
-            let resolution =
-                LaneStagePolicy::for_bound_routes("gfx1201", topology, &ep2_q8_overlay_routes(12));
+            let resolution = LaneStagePolicy::for_bound_routes(
+                "gfx1201",
+                topology,
+                LaneProofProfile::FlashNext,
+                &ep2_q8_overlay_routes(12),
+            );
             for stage in [StageName::QsaInProj, StageName::QsaOutProj] {
                 assert_eq!(
                     resolution.policy.share(stage),
@@ -6326,7 +6523,12 @@ mod tests {
         // One Q8 member among MQ6 ones is not the registered x4 group.
         let mut mixed = ep2_q8_overlay_routes(12);
         mixed[StageName::QsaInProj.index()].push(StageRoute::QsaIn([mq6, q8, mq6, mq6]));
-        let resolution = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &mixed);
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
+            &mixed,
+        );
         assert_eq!(fallback_stages(&resolution), [StageName::QsaInProj]);
         assert!(reason_of(&resolution, StageName::QsaInProj).contains("has no row-twin proof"));
         assert_eq!(
@@ -6337,7 +6539,12 @@ mod tests {
         // stage's row: the final hyper-connection read has none.
         let mut other = ep2_q8_overlay_routes(12);
         other[StageName::FinalHyper.index()] = vec![StageRoute::Projection(q8)];
-        let resolution = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &other);
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
+            &other,
+        );
         assert_eq!(fallback_stages(&resolution), [StageName::FinalHyper]);
     }
 
@@ -6371,6 +6578,7 @@ mod tests {
             let resolution = LaneStagePolicy::for_bound_routes(
                 "gfx1201",
                 LaneTopology::Ep,
+                LaneProofProfile::FlashNext,
                 &ep2_q8_full_routes(gdn, head, qsa),
             );
             let tag = format!("gdn {gdn} head {head} qsa {qsa}");
@@ -6398,7 +6606,12 @@ mod tests {
         let mq6 = DType::MQ6G256V2;
         let mut mixed = ep2_q8_full_routes(36, true, 12);
         mixed[StageName::GdnInProj.index()].push(StageRoute::GdnIn([q8, mq6, mq6, mq6]));
-        let resolution = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &mixed);
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
+            &mixed,
+        );
         assert_eq!(fallback_stages(&resolution), [StageName::GdnInProj]);
         assert!(reason_of(&resolution, StageName::GdnInProj).contains("has no row-twin proof"));
         // Other topologies have no Q8 GDN / head row.
@@ -6406,6 +6619,7 @@ mod tests {
             let resolution = LaneStagePolicy::for_bound_routes(
                 "gfx1201",
                 topology,
+                LaneProofProfile::FlashNext,
                 &ep2_q8_full_routes(36, true, 12),
             );
             for stage in [StageName::GdnInProj, StageName::GdnOutProj, StageName::Head] {
@@ -6463,8 +6677,12 @@ mod tests {
         ];
         for moe in cases {
             let routes = ep2_mq4_routes(moe.clone());
-            let resolution =
-                LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &routes);
+            let resolution = LaneStagePolicy::for_bound_routes(
+                "gfx1201",
+                LaneTopology::Ep,
+                LaneProofProfile::FlashNext,
+                &routes,
+            );
             assert_eq!(fallback_stages(&resolution), [StageName::Moe], "{moe:?}");
             assert_eq!(
                 resolution.policy,
@@ -6504,18 +6722,33 @@ mod tests {
         assert_ne!(pp[StageName::Moe.index()][0], ep[StageName::Moe.index()][0]);
 
         // PP routes (MoE = resident MQ2 slab) under EP: only MoE falls back.
-        let pp_under_ep = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &pp);
+        let pp_under_ep = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
+            &pp,
+        );
         assert_eq!(fallback_stages(&pp_under_ep), [StageName::Moe]);
         assert_eq!(pp_under_ep.policy, production_without(&[StageName::Moe]));
         assert_eq!(pp_under_ep.receipts, [GFX1201_EP2_MQ4_RECEIPT]);
 
         // EP routes under PP keep citing the PP receipt only, never EP's, and
         // the EP MoE class is not admitted there.
-        let ep_under_pp = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Pp, &ep);
+        let ep_under_pp = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
+            &ep,
+        );
         assert_eq!(fallback_stages(&ep_under_pp), [StageName::Moe]);
         assert_eq!(ep_under_pp.policy, production_without(&[StageName::Moe]));
         assert_eq!(ep_under_pp.receipts, [GFX1201_PP2_MQ2_RECEIPT]);
-        let pp_resolution = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Pp, &pp);
+        let pp_resolution = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
+            &pp,
+        );
         assert_eq!(pp_resolution.policy, LaneStagePolicy::production());
         assert_eq!(pp_resolution.receipts, [GFX1201_PP2_MQ2_RECEIPT]);
 
@@ -6524,7 +6757,12 @@ mod tests {
         // MoE (no Single row) and the lane-wide PLE projection (no Single row)
         // stay per lane.
         for routes in [&ep, &pp] {
-            let single = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Single, routes);
+            let single = LaneStagePolicy::for_bound_routes(
+                "gfx1201",
+                LaneTopology::Single,
+                LaneProofProfile::FlashNext,
+                routes,
+            );
             assert_eq!(
                 fallback_stages(&single),
                 [StageName::Moe, StageName::PleProject]
@@ -6579,8 +6817,12 @@ mod tests {
         for (stage, route) in mutations {
             let mut routes = base.clone();
             routes[stage.index()] = vec![route];
-            let resolution =
-                LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &routes);
+            let resolution = LaneStagePolicy::for_bound_routes(
+                "gfx1201",
+                LaneTopology::Ep,
+                LaneProofProfile::FlashNext,
+                &routes,
+            );
             assert_eq!(fallback_stages(&resolution), [stage], "{stage:?} {route:?}");
             assert_eq!(
                 resolution.policy,
@@ -6623,8 +6865,12 @@ mod tests {
             for position in [0, 7, base[stage.index()].len() - 1] {
                 let mut routes = base.clone();
                 routes[stage.index()][position] = bad;
-                let resolution =
-                    LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &routes);
+                let resolution = LaneStagePolicy::for_bound_routes(
+                    "gfx1201",
+                    LaneTopology::Ep,
+                    LaneProofProfile::FlashNext,
+                    &routes,
+                );
                 assert_eq!(
                     fallback_stages(&resolution),
                     [stage],
@@ -6639,10 +6885,19 @@ mod tests {
     fn gfx1201_ep_receipts_dedup_and_combine_across_mixed_proof_domains() {
         // The real table cites the EP receipt exactly once for all twelve
         // stages, and the PP table still cites only the PP receipt.
-        let table =
-            LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Ep, &ep_production_routes());
+        let table = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
+            &ep_production_routes(),
+        );
         assert_eq!(table.receipts, [GFX1201_EP2_MQ4_RECEIPT]);
-        let pp = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Pp, &pp2_mq2_routes());
+        let pp = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
+            &pp2_mq2_routes(),
+        );
         assert_eq!(pp.receipts, [GFX1201_PP2_MQ2_RECEIPT]);
 
         // A stage admitted by rows from different proof domains cites each
@@ -6657,6 +6912,7 @@ mod tests {
             route,
             domain,
             receipt,
+            profiles: LANE_ALL_PROFILES,
         };
         let proofs = [
             row(
@@ -6694,7 +6950,13 @@ mod tests {
             StageRoute::Projection(DType::F16),
         ];
         routes[StageName::Argmax.index()] = vec![StageRoute::Argmax(DType::F32)];
-        let resolution = resolve_with_proofs("gfx9996", LaneTopology::Ep, &routes, &proofs);
+        let resolution = resolve_with_proofs(
+            "gfx9996",
+            LaneTopology::Ep,
+            LaneProofProfile::FlashNext,
+            &routes,
+            &proofs,
+        );
         assert_eq!(resolution.receipts, ["A", "C", "B"]);
         for stage in [StageName::Embed, StageName::PleRows, StageName::Head] {
             assert_eq!(resolution.policy.share(stage), StageShare::OnceAllRows);
@@ -6707,7 +6969,13 @@ mod tests {
         assert!(!resolution.receipts.contains(&"P"));
         // Under Single the Head BF16 instance has no row: Head falls back and
         // its C receipt is dropped with it.
-        let single = resolve_with_proofs("gfx9996", LaneTopology::Single, &routes, &proofs);
+        let single = resolve_with_proofs(
+            "gfx9996",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &routes,
+            &proofs,
+        );
         assert_eq!(single.policy.share(StageName::Head), StageShare::PerLane);
         assert_eq!(single.receipts, ["A"]);
     }
@@ -6754,8 +7022,12 @@ mod tests {
         for (stage, route) in mutations {
             let mut routes = base.clone();
             routes[stage.index()] = vec![route];
-            let resolution =
-                LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Pp, &routes);
+            let resolution = LaneStagePolicy::for_bound_routes(
+                "gfx1201",
+                LaneTopology::Pp,
+                LaneProofProfile::FlashNext,
+                &routes,
+            );
             assert_eq!(fallback_stages(&resolution), [stage], "{stage:?} {route:?}");
             assert_eq!(
                 resolution.policy,
@@ -6784,10 +7056,17 @@ mod tests {
             route: StageRoute::Unclassified,
             domain: &[LaneTopology::Single],
             receipt: "T-unclassified",
+            profiles: LANE_ALL_PROFILES,
         }];
         let mut routes = LaneStageRoutes::default();
         routes[StageName::Head.index()] = vec![StageRoute::Unclassified];
-        let resolution = resolve_with_proofs("gfx9997", LaneTopology::Single, &routes, &proofs);
+        let resolution = resolve_with_proofs(
+            "gfx9997",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &routes,
+            &proofs,
+        );
         assert_eq!(resolution.policy, LaneStagePolicy::all_per_lane());
         assert!(resolution.receipts.is_empty());
         assert!(reason_of(&resolution, StageName::Head).contains("unclassified"));
@@ -6798,6 +7077,7 @@ mod tests {
         let resolution = LaneStagePolicy::for_bound_routes(
             "gfx942",
             LaneTopology::Single,
+            LaneProofProfile::FlashNext,
             &g942_stock_fp8_routes(),
         );
         assert_eq!(resolution.policy, LaneStagePolicy::production());
@@ -6810,8 +7090,12 @@ mod tests {
     fn gfx942_proofs_bind_only_single_device_and_the_fp8_expert_class() {
         // PP / EP topologies have no gfx942 row: every stage per lane.
         for topology in [LaneTopology::Pp, LaneTopology::Ep] {
-            let resolution =
-                LaneStagePolicy::for_bound_routes("gfx942", topology, &g942_stock_fp8_routes());
+            let resolution = LaneStagePolicy::for_bound_routes(
+                "gfx942",
+                topology,
+                LaneProofProfile::FlashNext,
+                &g942_stock_fp8_routes(),
+            );
             assert_eq!(
                 resolution.policy,
                 LaneStagePolicy::all_per_lane(),
@@ -6829,8 +7113,12 @@ mod tests {
         ] {
             let mut routes = g942_stock_fp8_routes();
             routes[StageName::Moe.index()] = vec![moe];
-            let resolution =
-                LaneStagePolicy::for_bound_routes("gfx942", LaneTopology::Single, &routes);
+            let resolution = LaneStagePolicy::for_bound_routes(
+                "gfx942",
+                LaneTopology::Single,
+                LaneProofProfile::FlashNext,
+                &routes,
+            );
             assert_eq!(
                 resolution.policy,
                 LaneStagePolicy::all_per_lane(),
@@ -6841,8 +7129,12 @@ mod tests {
             assert!(reason_of(&resolution, StageName::Head).contains("combined policy"));
         }
         // An MQ trunk on gfx942 is not the proven route: nothing is shared.
-        let resolution =
-            LaneStagePolicy::for_bound_routes("gfx942", LaneTopology::Single, &pp2_mq2_routes());
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx942",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &pp2_mq2_routes(),
+        );
         assert_eq!(resolution.policy, LaneStagePolicy::all_per_lane());
         assert!(resolution.receipts.is_empty());
     }
@@ -6854,8 +7146,12 @@ mod tests {
         for missing in shared_stages() {
             let mut routes = g942_stock_fp8_routes();
             routes[missing.index()] = vec![StageRoute::Unclassified];
-            let resolution =
-                LaneStagePolicy::for_bound_routes("gfx942", LaneTopology::Single, &routes);
+            let resolution = LaneStagePolicy::for_bound_routes(
+                "gfx942",
+                LaneTopology::Single,
+                LaneProofProfile::FlashNext,
+                &routes,
+            );
             assert_eq!(
                 resolution.policy,
                 LaneStagePolicy::all_per_lane(),
@@ -6866,10 +7162,20 @@ mod tests {
         }
         let mut routes = g942_stock_fp8_routes();
         routes[StageName::PleProject.index()].clear();
-        let resolution = LaneStagePolicy::for_bound_routes("gfx942", LaneTopology::Single, &routes);
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx942",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(resolution.policy, LaneStagePolicy::production());
         routes[StageName::Head.index()] = vec![StageRoute::Projection(DType::Q8_0)];
-        let resolution = LaneStagePolicy::for_bound_routes("gfx942", LaneTopology::Single, &routes);
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx942",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(resolution.policy, LaneStagePolicy::all_per_lane());
     }
 
@@ -6882,7 +7188,12 @@ mod tests {
                     table_routes("gfx1151", topology),
                     LaneStageRoutes::default(),
                 ] {
-                    let resolution = LaneStagePolicy::for_bound_routes(arch, topology, &routes);
+                    let resolution = LaneStagePolicy::for_bound_routes(
+                        arch,
+                        topology,
+                        LaneProofProfile::FlashNext,
+                        &routes,
+                    );
                     assert_eq!(
                         resolution.policy,
                         LaneStagePolicy::all_per_lane(),
@@ -6909,10 +7220,17 @@ mod tests {
             route: StageRoute::Projection(DType::BF16),
             domain: &[LaneTopology::Single],
             receipt: "T-head",
+            profiles: LANE_ALL_PROFILES,
         }];
         let mut routes = LaneStageRoutes::default();
         routes[StageName::Head.index()] = vec![StageRoute::Projection(DType::BF16)];
-        let resolution = resolve_with_proofs("gfx9999", LaneTopology::Single, &routes, &proofs);
+        let resolution = resolve_with_proofs(
+            "gfx9999",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &routes,
+            &proofs,
+        );
         assert_eq!(
             resolution.policy,
             LaneStagePolicy::all_per_lane()
@@ -6929,17 +7247,40 @@ mod tests {
         assert_stateful_reasons(&resolution);
 
         // The row binds its arch, domain and route only.
-        let other_topology = resolve_with_proofs("gfx9999", LaneTopology::Pp, &routes, &proofs);
+        let other_topology = resolve_with_proofs(
+            "gfx9999",
+            LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
+            &routes,
+            &proofs,
+        );
         assert_eq!(other_topology.policy, LaneStagePolicy::all_per_lane());
-        let other_arch = resolve_with_proofs("gfx1201", LaneTopology::Single, &routes, &proofs);
+        let other_arch = resolve_with_proofs(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &routes,
+            &proofs,
+        );
         assert_eq!(other_arch.policy, LaneStagePolicy::all_per_lane());
         let mut other_dtype = LaneStageRoutes::default();
         other_dtype[StageName::Head.index()] = vec![StageRoute::Projection(DType::F16)];
-        let mismatch = resolve_with_proofs("gfx9999", LaneTopology::Single, &other_dtype, &proofs);
+        let mismatch = resolve_with_proofs(
+            "gfx9999",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &other_dtype,
+            &proofs,
+        );
         assert_eq!(mismatch.policy, LaneStagePolicy::all_per_lane());
         assert!(mismatch.receipts.is_empty());
         // The public table is unaffected.
-        let public = LaneStagePolicy::for_bound_routes("gfx9999", LaneTopology::Single, &routes);
+        let public = LaneStagePolicy::for_bound_routes(
+            "gfx9999",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(public.policy, LaneStagePolicy::all_per_lane());
     }
 
@@ -6951,7 +7292,12 @@ mod tests {
         let resolve = |head: Vec<StageRoute>| {
             let mut routes = base.clone();
             routes[StageName::Head.index()] = head;
-            LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Pp, &routes)
+            LaneStagePolicy::for_bound_routes(
+                "gfx1201",
+                LaneTopology::Pp,
+                LaneProofProfile::FlashNext,
+                &routes,
+            )
         };
         let all = resolve(vec![mq6, mq6]);
         assert_eq!(all.policy, LaneStagePolicy::production());
@@ -6973,7 +7319,12 @@ mod tests {
         let moe = base[StageName::Moe.index()][0];
         let mut routes = base.clone();
         routes[StageName::Moe.index()] = vec![moe, moe];
-        let both = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Pp, &routes);
+        let both = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(both.policy, LaneStagePolicy::production());
         routes[StageName::Moe.index()] = vec![
             moe,
@@ -6983,7 +7334,12 @@ mod tests {
                 decode_admitted: true,
             },
         ];
-        let second = LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Pp, &routes);
+        let second = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Pp,
+            LaneProofProfile::FlashNext,
+            &routes,
+        );
         assert_eq!(fallback_stages(&second), [StageName::Moe]);
     }
 
@@ -6996,6 +7352,7 @@ mod tests {
             route,
             domain: SINGLE,
             receipt,
+            profiles: LANE_ALL_PROFILES,
         };
         let proofs = [
             row(StageName::Embed, StageRoute::Any, "R1"),
@@ -7014,7 +7371,13 @@ mod tests {
         ];
         // Argmax mismatches its only row, so its receipt is not cited.
         routes[StageName::Argmax.index()] = vec![StageRoute::Argmax(DType::F16)];
-        let resolution = resolve_with_proofs("gfx9998", LaneTopology::Single, &routes, &proofs);
+        let resolution = resolve_with_proofs(
+            "gfx9998",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &routes,
+            &proofs,
+        );
         assert_eq!(resolution.receipts, ["R1", "R3", "R2"]);
         for stage in [StageName::Embed, StageName::PleRows, StageName::Head] {
             assert_eq!(resolution.policy.share(stage), StageShare::OnceAllRows);
