@@ -1368,7 +1368,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "dspark-capture-safe-verify-body",
         predicates: &[DeclaredCaptureBody, IsRecording, CaptureMode],
-        condition: "DS4 DSpark verify body parameter `capture_safe` (spec_impl.rs:155-230; forward.rs forward_prefill_batch_chunk_impl, carried by rows_program.rs RowsWindow into push_attention / compressed_attention_rows and the hipfire-dispatch pipeline/mla/{rows,attention}.rs operations) and dspark_requires_typed_device_copy = is_recording() || capture_mode || force_blob_path (forward.rs)",
+        condition: "DS4 DSpark verify body parameter `capture_safe` (spec_impl.rs:155-230; forward.rs forward_prefill_batch_chunk_impl, carried by rows_program.rs RowsWindow into push_attention / compressed_attention_rows and the hipfire-dispatch pipeline/mla/{rows,attention}.rs operations) and dspark_requires_typed_device_copy = is_recording() || capture_mode || force_blob_path (forward.rs). Independent AR rows require this fixed-grid body in validate_for_gpu even though forward_lane_rows refuses graph capture.",
         effect: KernelSelection,
         switches: "capture_safe: fixed-node body (host-sized compressed/top-k grids at max, typed device copies); ordinary: host-sized grids, direct top-k",
         kernels: &[],
@@ -2394,6 +2394,12 @@ pub const SITES: &[Site] = &[
     },
     Site {
         file: "hipfire-arch-deepseek4/src/forward.rs",
+        function: "forward_lane_rows",
+        occurrences: 1,
+        decisions: &["eager-only-refusals"],
+    },
+    Site {
+        file: "hipfire-arch-deepseek4/src/forward.rs",
         function: "forward_prefill_batch_chunk_impl",
         occurrences: 2,
         decisions: &["dspark-capture-safe-verify-body"],
@@ -2407,7 +2413,7 @@ pub const SITES: &[Site] = &[
     Site {
         file: "hipfire-arch-deepseek4/src/rows_program.rs",
         function: "compressed_attention_rows",
-        occurrences: 9,
+        occurrences: 12,
         decisions: &["dspark-capture-safe-verify-body"],
     },
     Site {
@@ -2449,6 +2455,12 @@ pub const SITES: &[Site] = &[
     Site {
         file: "hipfire-dispatch/src/pipeline/mla/attention.rs",
         function: "execute_swa_ring_write",
+        occurrences: 2,
+        decisions: &["dspark-capture-safe-verify-body"],
+    },
+    Site {
+        file: "hipfire-dispatch/src/pipeline/mla/attention.rs",
+        function: "validate_for_gpu",
         occurrences: 2,
         decisions: &["dspark-capture-safe-verify-body"],
     },
