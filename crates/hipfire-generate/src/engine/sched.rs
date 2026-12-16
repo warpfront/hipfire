@@ -504,8 +504,8 @@ impl Scheduler {
         // ones hold theirs for the burst ([`Emit::holds_first`]).
         let later = self.prompt_rows > 0;
         if let Some(rows) = prompt {
-            // A snapshot drain must not hold ready tokens. Do not send ahead
-            // if a new lane could displace a committed row from this epoch.
+            // Stream before a snapshot drain, but not when an early token
+            // could wait another tick for its forward.
             if has_lanes && b.lane_capacity() <= b.lane_rows().max(1) {
                 self.stream_ready_ar(b);
             }
@@ -1006,6 +1006,8 @@ mod tests {
         sampled: Vec<usize>,
         /// `(a, b)`: the client aborts `b` while `a` prefills (mid-tick).
         abort_during_prefill: Option<(usize, usize)>,
+        /// The client aborts this lane during the next resident admission.
+        abort_during_begin: Option<usize>,
         /// The client aborts this request inside its final speculative advance.
         abort_during_advance: Option<usize>,
         /// Requests that decode in speculative windows of 3 greedy tokens.
@@ -1171,6 +1173,9 @@ mod tests {
 
         fn begin(&mut self, idx: usize, concurrent: bool) -> Result<RequestRun, String> {
             self.prompt_starts.push((idx, concurrent));
+            if let Some(other) = self.abort_during_begin.take() {
+                self.aborted.insert(other, true);
+            }
             self.state.insert(idx, Vec::new());
             let len = self.prompts[&idx].len();
             let sampler = if self.sampled.contains(&idx) {
@@ -2031,6 +2036,63 @@ mod tests {
             b.calls,
             vec![Call::Emit(0), Call::Prefill(2), Call::Lanes(vec![0])]
         );
+    }
+
+    #[test]
+    fn ready_ar_lanes_stream_before_prefill_only_when_the_epoch_fits() {
+        for (rows, fail, abort) in [
+            (1, false, false),
+            (3, false, false),
+            (3, true, false),
+            (3, false, true),
+        ] {
+            let mut b = fake(&[vec![1], vec![2], vec![3; 3 * CHUNK]], 3, 3);
+            b.eos = u32::MAX;
+            let mut s = Scheduler::default();
+            s.admit(0);
+            s.admit(1);
+            assert!(s.tick(&mut b).is_empty());
+            assert_eq!(b.emitted[&0].len(), 1);
+            assert_eq!(b.emitted[&1].len(), 1);
+
+            s.admit(2);
+            b.calls.clear();
+            b.rows = rows;
+            if fail {
+                b.emit_fails.push(0);
+            }
+            b.abort_during_begin = abort.then_some(0);
+            let ended = s.tick(&mut b);
+            let expected = match (rows, fail, abort) {
+                (1, _, _) => vec![Call::Prefill(2), Call::Emit(0), Call::Lanes(vec![0])],
+                (_, true, _) => vec![
+                    Call::Emit(0),
+                    Call::Emit(1),
+                    Call::Prefill(2),
+                    Call::Lanes(vec![1]),
+                ],
+                (_, _, true) => vec![Call::Emit(1), Call::Prefill(2), Call::Lanes(vec![1])],
+                _ => vec![
+                    Call::Emit(0),
+                    Call::Emit(1),
+                    Call::Prefill(2),
+                    Call::Lanes(vec![0, 1]),
+                ],
+            };
+            assert_eq!(b.calls, expected);
+            if fail || abort {
+                assert_eq!(ended.len(), 1);
+                assert_eq!(ended[0].idx, 0);
+                assert_eq!(ended[0].generated, 1);
+                if fail {
+                    assert!(matches!(ended[0].exit, Exit::Failed(_)));
+                } else {
+                    assert_eq!(ended[0].exit, Exit::Aborted);
+                }
+            } else {
+                assert!(ended.is_empty());
+            }
+        }
     }
 
     #[test]
