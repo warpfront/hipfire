@@ -11,6 +11,8 @@ use hipfire_runtime::batch_exact::ExactAck;
 use hipfire_runtime::mesh_family::{DecodeOut, LanePick, LaneTransferError, MeshLanes};
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::spec::Speculator;
+use rdna_compute::replay::{ReplayBackendRequest, ReplayController, ReplayState};
+use rdna_compute::scratch::scratch_growth_epoch;
 use rdna_compute::{DType, Gpu};
 
 const MAX_LANES: usize = 64;
@@ -18,15 +20,49 @@ const MAX_LANES: usize = 64;
 struct Lane {
     state: DeepseekV4State,
     tag: Option<u64>,
+    // A drained AR tape names this state's buffers and the shared scratch at this epoch.
+    tape: Option<(u64, ReplayController)>,
 }
+
 impl Lane {
     fn swap_resident(&mut self, gpu: &mut Gpu, resident: &mut DeepseekV4State) {
         std::mem::swap(resident, &mut self.state);
         resident.ar_forward_warmed_up = false;
         self.state.ar_forward_warmed_up = false;
-        // Both HIP graphs and retained replay embed the old resident's addresses.
         gpu.invalidate_graph_state();
-        gpu.replay.rearm_after_layout_growth();
+        let epoch = scratch_growth_epoch();
+        let incoming = self.tape.take().filter(|(saved, _)| *saved == epoch);
+        let status = gpu.replay.state();
+        if status == ReplayState::Fallback {
+            return; // A poisoned controller must stay installed.
+        }
+        if !gpu.replay.automatic_lifecycle_enabled()
+            || !gpu.replay.uses_pm4_transport()
+            || gpu.replay.request() != ReplayBackendRequest::Auto
+            || !matches!(status, ReplayState::Ready | ReplayState::Armed)
+            || (status == ReplayState::Ready && !gpu.replay.prepared_pm4_plan_ready())
+            || gpu.replay.binding_refresh_pending()
+        {
+            gpu.replay.rearm_after_layout_growth();
+            return;
+        }
+        if status == ReplayState::Ready {
+            // AR waits for PM4 completion before returning logits. Only idle tapes park.
+            let next = incoming.map_or_else(
+                || {
+                    let mut next = ReplayController::from_config();
+                    next.configure_model_default(true);
+                    next.set_host_cpu_weights(gpu.owns_host_cpu_weights());
+                    next
+                },
+                |(_, tape)| tape,
+            );
+            self.tape = Some((epoch, std::mem::replace(&mut gpu.replay, next)));
+        } else if let Some((_, tape)) = incoming {
+            gpu.replay = tape;
+        }
+        // A restored tape must not attest the previous request's replays.
+        gpu.replay.begin_replay_observation_window();
     }
 }
 
@@ -39,6 +75,7 @@ pub struct Deepseek4Lanes {
 impl Deepseek4Lanes {
     pub(crate) fn free_gpu(self, gpu: &mut Gpu) {
         for lane in self.lanes {
+            drop(lane.tape);
             lane.state.free_gpu(gpu);
         }
     }
@@ -46,6 +83,9 @@ impl Deepseek4Lanes {
 
 fn device(gpus: &mut Gpus) -> std::result::Result<&mut Gpu, LaneTransferError> {
     match gpus.devices.as_mut_slice() {
+        [gpu] if gpu.quarantined().is_some() => Err(LaneTransferError::Transferred(
+            "DeepSeek V4 device is quarantined".into(),
+        )),
         [gpu] => Ok(gpu),
         _ => Err(LaneTransferError::Refused(
             "DeepSeek V4 engine lanes require one device".into(),
@@ -102,7 +142,11 @@ impl Deepseek4Bundle {
             state.compressor_cache_dtype = self.state.compressor_cache_dtype;
             state.compressor_cache_access_devices = self.state.compressor_cache_access_devices;
             state.compressor_cache_access_count = self.state.compressor_cache_access_count;
-            lanes.push(Lane { state, tag: None });
+            lanes.push(Lane {
+                state,
+                tag: None,
+                tape: None,
+            });
         }
         self.lanes = Some(Deepseek4Lanes { lanes, sampled });
         Ok(())
@@ -259,6 +303,8 @@ impl MeshLanes for Deepseek4Bundle {
             if lane.state.n_tokens != lane.state.live_tokens.len() as u64 {
                 return Err(format!("DeepSeek V4 lane {tag} has stale token metadata"));
             }
+            // The row forward can grow compressor buffers while its AR tape is parked.
+            lane.tape = None;
             tokens[i] = token;
             states.push(&mut lane.state);
         }

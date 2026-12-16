@@ -2409,6 +2409,12 @@ pub const SITES: &[Site] = &[
         decisions: &["eager-only-refusals"],
     },
     Site {
+        file: "hipfire-arch-deepseek4/src/lanes.rs",
+        function: "swap_resident",
+        occurrences: 1,
+        decisions: &["capture-safe-invalidation"],
+    },
+    Site {
         file: "hipfire-arch-deepseek4/src/rows_program.rs",
         function: "<item>",
         occurrences: 1,
