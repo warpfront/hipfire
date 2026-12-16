@@ -26,8 +26,10 @@ pub const OUT_PANEL_N: usize = 512;
 pub const OUT_PANEL_K: usize = 6144;
 /// qwen3.8-27b dense in-projections: K = 5120 (the hidden size) on the G80 N512 program, 512-column panels.
 pub const DENSE_PANEL_K: usize = 5120;
+/// Reduction dimension of the Qwen4-35B-A3B in-projection programs (the model width).
+pub const Q35_PANEL_K: usize = 2048;
 /// Number of [`Shape`]s; every per-shape table is indexed by [`Shape::index`].
-pub const SHAPES: usize = 6;
+pub const SHAPES: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     GdnIn,
@@ -38,6 +40,10 @@ pub enum Shape {
     DenseGdnIn,
     /// 27B full-attention in-projection, fused gated q 12288 + k 1024 + v 1024 = 14336 columns.
     DenseFaIn,
+    /// Qwen4-35B-A3B GDN in-projection (K = 2048), fused qkv 8192 + z 4096 + a 32 + b 32 = 12352 columns, 10 panels.
+    Q35GdnIn,
+    /// Qwen4-35B-A3B QSA in-projection (K = 2048), fused q 8192 + k 512 + v 512 + idx 640 = 9856 columns, 8 panels.
+    Q35QsaIn,
 }
 impl Shape {
     pub const ALL: [Shape; SHAPES] = [
@@ -47,6 +53,8 @@ impl Shape {
         Self::QsaO,
         Self::DenseGdnIn,
         Self::DenseFaIn,
+        Self::Q35GdnIn,
+        Self::Q35QsaIn,
     ];
     /// Flash-Next out projections (the residual-wide K = 6144 programs).
     pub fn is_out(self) -> bool {
@@ -54,7 +62,7 @@ impl Shape {
     }
     /// Runs the G80 N512 program (512-row waves, 512-column panels, the `a_out` A arena); otherwise the N1280 one.
     pub fn is_n512(self) -> bool {
-        !matches!(self, Self::GdnIn | Self::QsaIn)
+        !matches!(self, Self::GdnIn | Self::QsaIn | Self::Q35GdnIn | Self::Q35QsaIn)
     }
     pub fn panels(self) -> usize {
         match self {
@@ -63,6 +71,8 @@ impl Shape {
             Self::GdnOut | Self::QsaO => 5,
             Self::DenseGdnIn => 33,
             Self::DenseFaIn => 28,
+            Self::Q35GdnIn => 10,
+            Self::Q35QsaIn => 8,
         }
     }
     /// Columns of one panel: 1280 (N1280 shapes) or 512 (N512 shapes).
@@ -79,6 +89,7 @@ impl Shape {
             Self::GdnIn | Self::QsaIn => PANEL_K,
             Self::GdnOut | Self::QsaO => OUT_PANEL_K,
             Self::DenseGdnIn | Self::DenseFaIn => DENSE_PANEL_K,
+            Self::Q35GdnIn | Self::Q35QsaIn => Q35_PANEL_K,
         }
     }
     pub fn pitch(self) -> usize {

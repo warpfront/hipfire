@@ -86,6 +86,96 @@ pub static FLASH_NEXT: StageMap = StageMap {
     contract: EpilogueContract::Bf16Direct,
 };
 
+/// Reduction dimension of every Qwen4-35B-A3B trunk in-projection (the model width).
+pub const TRUNK_K_35B: usize = 2048;
+
+const FAMILY_DECLS_35B: [FamilyDecl; 8] = [
+    FamilyDecl {
+        name: "gdn_qkv",
+        kind: 0,
+        cols: 8192,
+    },
+    FamilyDecl {
+        name: "gdn_z",
+        kind: 0,
+        cols: 4096,
+    },
+    FamilyDecl {
+        name: "gdn_a",
+        kind: 0,
+        cols: 32,
+    },
+    FamilyDecl {
+        name: "gdn_b",
+        kind: 0,
+        cols: 32,
+    },
+    FamilyDecl {
+        name: "qsa_q",
+        kind: 1,
+        cols: 8192,
+    },
+    FamilyDecl {
+        name: "qsa_k",
+        kind: 1,
+        cols: 512,
+    },
+    FamilyDecl {
+        name: "qsa_v",
+        kind: 1,
+        cols: 512,
+    },
+    FamilyDecl {
+        name: "qsa_idx",
+        kind: 1,
+        cols: 640,
+    },
+];
+
+/// Qwen4-35B-A3B's op-level stage map: 30 GDN and 10 QSA layers (K = 2048); the families, groups and contract of
+/// [`FLASH_NEXT`] with narrower columns (GDN 12352 = 10 panels, QSA 9856 = 8 panels).
+pub static QWEN4_35B: StageMap = StageMap {
+    tag: "npu-trunk",
+    kinds: [
+        LayerKindDecl {
+            name: "gdn",
+            layers: 30,
+            in_k: TRUNK_K_35B,
+            out_family: "gdn.out",
+        },
+        LayerKindDecl {
+            name: "qsa",
+            layers: 10,
+            in_k: TRUNK_K_35B,
+            out_family: "qsa.o",
+        },
+    ],
+    families: &FAMILY_DECLS_35B,
+    groups: [
+        GroupDecl {
+            name: "qkv",
+            kind: 0,
+            families: 0x01,
+        },
+        GroupDecl {
+            name: "zab",
+            kind: 0,
+            families: 0x0e,
+        },
+        GroupDecl {
+            name: "q",
+            kind: 1,
+            families: 0x10,
+        },
+        GroupDecl {
+            name: "kvidx",
+            kind: 1,
+            families: 0xe0,
+        },
+    ],
+    contract: EpilogueContract::Bf16Direct,
+};
+
 impl From<FamilyMask> for FamilySet {
     fn from(mask: FamilyMask) -> Self {
         FamilySet(u32::from(mask.bits()))
