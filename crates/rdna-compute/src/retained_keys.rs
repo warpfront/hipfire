@@ -45,7 +45,10 @@ use redline_dispatch::aql::SerialPm4Queue;
 /// of another (a grouped greedy body for an exact sampled window, and the reverse).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerifyRecipe {
-    /// The incumbent grouped MoE over all window rows (documented approximate against AR).
+    /// The grouped MoE over all window rows: approximate against AR, except where the load's
+    /// exact plan is the grouped program itself (gfx1151, whose few-row gate/up stage is the
+    /// seed-matched split launch and equals the single-row decode row for row). There greedy and
+    /// sampled windows share this one recipe and its one key set.
     Grouped,
     /// One indexed decode MoE call per row: the rows of the window are the AR model's.
     DecodeRows,

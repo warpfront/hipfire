@@ -846,9 +846,13 @@ pub const QWEN4_FORWARD_HEADROOM_BYTES: u64 = 1 << 30;
 /// each row is the AR model's. `BatchedRows` runs the same per-row singleton calls with the
 /// stages that are row independent bit for bit (the FWHT256 rotation, the router/selector/shared
 /// gate and up projections, and the shared expert's activation, down and scaled add) launched
-/// once for all rows: bit-equal to `DecodeRows`, with fewer launches. `max_rows` is the most rows
-/// one window may have. The load qualification returns `BatchedRows`; `DecodeRows` is the
-/// unbatched comparison plan, which no load selects (the lab forces it).
+/// once for all rows: bit-equal to `DecodeRows`, with fewer launches. `GroupedExact` is the
+/// grouped few-row MoE program itself, which is the AR model's row for row where its gate/up
+/// stage is the seed-matched split launch (gfx1151): its recipe is [`VerifyRecipe::Grouped`], so
+/// a load has one recipe and one key set whatever the request. `max_rows` is the most rows one
+/// window may have. The load qualification returns `GroupedExact` on gfx1151 and `BatchedRows`
+/// on gfx1201; `DecodeRows` is the unbatched comparison plan, which no load selects (the lab
+/// forces it).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Moe35bVerifyPlan {
     #[default]
@@ -859,6 +863,9 @@ pub enum Moe35bVerifyPlan {
     BatchedRows {
         max_rows: u8,
     },
+    GroupedExact {
+        max_rows: u8,
+    },
 }
 
 impl Moe35bVerifyPlan {
@@ -866,7 +873,9 @@ impl Moe35bVerifyPlan {
     pub const fn exact_max_rows(self) -> Option<u8> {
         match self {
             Self::Unqualified => None,
-            Self::DecodeRows { max_rows } | Self::BatchedRows { max_rows } => Some(max_rows),
+            Self::DecodeRows { max_rows }
+            | Self::BatchedRows { max_rows }
+            | Self::GroupedExact { max_rows } => Some(max_rows),
         }
     }
 
@@ -876,6 +885,7 @@ impl Moe35bVerifyPlan {
             Self::Unqualified => None,
             Self::DecodeRows { .. } => Some(VerifyRecipe::DecodeRows),
             Self::BatchedRows { .. } => Some(VerifyRecipe::BatchedRows),
+            Self::GroupedExact { .. } => Some(VerifyRecipe::Grouped),
         }
     }
 }
@@ -942,8 +952,9 @@ pub fn moe35b_cell_qualified(
 pub(crate) struct Moe35bPlanFacts {
     /// The Qwen4-35B-A3B profile.
     pub(crate) moe_35b: bool,
-    /// gfx1201 or gfx1151 (`arch_caps`).
-    pub(crate) arch_supported: bool,
+    /// The cell architecture of the load (`arch_caps`); `None` for an architecture the
+    /// row-exact verify has no route on.
+    pub(crate) arch: Option<Moe35bCellArch>,
     /// One whole-model band on one GPU: no EP, PP, mesh, TP, reserve or tail borrow.
     pub(crate) single_gpu: bool,
     /// Every MoE layer reads resident, immutable expert tables: no expert cache, decode
@@ -958,32 +969,41 @@ pub(crate) struct Moe35bPlanFacts {
     /// A rows=R binding of every MoE layer equals its rows=1 binding (decode copies, route
     /// policy) for every R the plan admits.
     pub(crate) bindings_equal: bool,
+    /// Every MoE layer's expert tables are uniform MQ4G256V2 gate/up and MQ4G128V2 down: the
+    /// few-row grouped chain of the load runs the seed-matched split gate/up and the ninepath
+    /// down, whose every row is the single-row decode (`GroupedExact`).
+    pub(crate) grouped_exact_tables: bool,
     /// Rows the verify scratch allocated (the spec logit rows).
     pub(crate) allocated_rows: usize,
 }
 
-/// The verify plan of a load: `BatchedRows { max_rows: min(8, allocated) }` for the production
-/// single-GPU 35B geometry on gfx1201 and gfx1151, `Unqualified` for everything else. The
+/// The verify plan of a load for the production single-GPU 35B geometry: on gfx1201
+/// `BatchedRows { max_rows: min(8, allocated) }`; on gfx1151 `GroupedExact` of the same rows
+/// when the expert tables admit the seed-matched grouped chain
+/// ([`Moe35bPlanFacts::grouped_exact_tables`]); `Unqualified` for everything else. The
 /// per-cell promotion table ([`moe35b_cell_qualified`]) is separate: the plan says the route
 /// exists on this load, the table says the cell passed its gates.
 pub(crate) fn moe35b_verify_plan_of(facts: &Moe35bPlanFacts) -> Moe35bVerifyPlan {
     let max_rows = facts
         .allocated_rows
         .min(rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS);
-    if facts.moe_35b
-        && facts.arch_supported
+    if !(facts.moe_35b
         && facts.single_gpu
         && facts.resident_immutable_tables
         && facts.no_cpu_experts
         && facts.no_taps
         && facts.bindings_equal
-        && max_rows >= 2
+        && max_rows >= 2)
     {
-        Moe35bVerifyPlan::BatchedRows {
-            max_rows: max_rows as u8,
+        return Moe35bVerifyPlan::Unqualified;
+    }
+    let max_rows = max_rows as u8;
+    match facts.arch {
+        Some(Moe35bCellArch::Gfx1201) => Moe35bVerifyPlan::BatchedRows { max_rows },
+        Some(Moe35bCellArch::Gfx1151) if facts.grouped_exact_tables => {
+            Moe35bVerifyPlan::GroupedExact { max_rows }
         }
-    } else {
-        Moe35bVerifyPlan::Unqualified
+        Some(Moe35bCellArch::Gfx1151) | None => Moe35bVerifyPlan::Unqualified,
     }
 }
 
@@ -1023,10 +1043,11 @@ pub(crate) struct VerifyWindowFacts {
 /// The MoE recipe of one target forward. The intent is the typed latch and decides alone:
 /// `Ordinary` runs the grouped recipe; `NativeExact` runs the plan's row-exact recipe
 /// ([`Moe35bVerifyPlan::exact_recipe`]: one singleton decode MoE call per row, `BatchedRows`
-/// batching the row-independent stages) for a whole non-prefill window of `2..=max_rows` rows
-/// whose routing rows are its rows. A prefill tile and a one-row forward keep their recipe (the
-/// one-row forward is the actual decode). Any other `NativeExact` window is an error: never a
-/// grouped fallback.
+/// batching the row-independent stages; the grouped program itself for `GroupedExact`, whose
+/// intent changes the row cap and the window checks, never the recipe or the key) for a whole
+/// non-prefill window of `2..=max_rows` rows whose routing rows are its rows. A prefill tile and
+/// a one-row forward keep their recipe (the one-row forward is the actual decode). Any other
+/// `NativeExact` window is an error: never a grouped fallback.
 pub(crate) fn verify_recipe_decision(
     plan: Moe35bVerifyPlan,
     intent: Qwen4TargetIntent,
@@ -5466,8 +5487,9 @@ impl Qwen4MoeLayerRuntime {
 
     /// Whether this layer is a plain resident layer of an immutable single-card table: not
     /// host-mapped, split, owned by a peer, tiered, slab, stock-FP8, masked or under mutable
-    /// residency, with no CPU-owned experts. The row-exact verify recipe
-    /// ([`Moe35bVerifyPlan::BatchedRows`]) qualifies only on loads whose every MoE layer is.
+    /// residency, with no CPU-owned experts. The row-exact verify recipes
+    /// ([`Moe35bVerifyPlan::BatchedRows`], [`Moe35bVerifyPlan::GroupedExact`]) qualify only on
+    /// loads whose every MoE layer is.
     pub(crate) fn moe35b_resident_immutable(&self) -> bool {
         !self.host_mapped
             && !self.static_owners
@@ -5482,6 +5504,17 @@ impl Qwen4MoeLayerRuntime {
             && self.slab.is_none()
             && !self.fp8
             && self.expert_keep_mask.is_none()
+    }
+
+    /// Whether every routed expert of this layer is uniform MQ4G256V2 gate/up and MQ4G128V2
+    /// down (shipped layouts): the tables the few-row grouped chain runs through the
+    /// seed-matched split gate/up and the ninepath down ([`Moe35bVerifyPlan::GroupedExact`]).
+    pub(crate) fn moe35b_uniform_mq4_experts(&self) -> bool {
+        !self.experts.is_empty()
+            && self.experts.iter().all(|expert| {
+                expert.gate_up.dtype.shipped_layout() == DType::MQ4G256V2
+                    && expert.down.dtype.shipped_layout() == DType::MQ4G128V2
+            })
     }
 
     /// The generic-route symmetric expert capability this layer binds into its prefill MoE
@@ -17697,7 +17730,7 @@ impl Qwen4GpuForward {
         let geometry = qwen4_route_geometry(config);
         Moe35bPlanFacts {
             moe_35b: config.profile.is_moe_35b(),
-            arch_supported: Moe35bCellArch::of(&gpu.arch_caps).is_some(),
+            arch: Moe35bCellArch::of(&gpu.arch_caps),
             single_gpu: self.scope == Qwen4BandScope::single(config)
                 && self.ep.is_none()
                 && self.ep_reserve.is_none()
@@ -17732,6 +17765,12 @@ impl Qwen4GpuForward {
                     max_rows,
                 )
             }),
+            grouped_exact_tables: self.moe_count() > 0
+                && self
+                    .moe
+                    .iter()
+                    .flatten()
+                    .all(Qwen4MoeLayerRuntime::moe35b_uniform_mq4_experts),
             allocated_rows,
         }
     }
@@ -17750,8 +17789,9 @@ impl Qwen4GpuForward {
         }
     }
 
-    /// Lab: replace the plan after load. `Unqualified` always; `DecodeRows` and `BatchedRows`
-    /// only up to what the load qualified (every check but the cell table), and only before any
+    /// Lab: replace the plan after load. `Unqualified` always; `DecodeRows`, `BatchedRows` and
+    /// `GroupedExact` only up to what the load qualified (every check but the cell table;
+    /// `GroupedExact` only where the load qualified `GroupedExact`), and only before any
     /// verify key exists.
     #[cfg(feature = "lab")]
     pub(crate) fn lab_force_moe35b_verify_plan(
@@ -17766,6 +17806,16 @@ impl Qwen4GpuForward {
             return Err(
                 "a verify key already exists; the plan must be set before the first".into(),
             );
+        }
+        if matches!(plan, Moe35bVerifyPlan::GroupedExact { .. })
+            && !matches!(
+                self.moe35b_facts.as_ref().map(moe35b_verify_plan_of),
+                Some(Moe35bVerifyPlan::GroupedExact { .. })
+            )
+        {
+            return Err(format!(
+                "this load does not qualify the grouped-exact plan, not {plan:?}"
+            ));
         }
         if let Some(max_rows) = plan.exact_max_rows() {
             let qualified = self
@@ -22851,12 +22901,13 @@ mod row_exact_verify_tests {
     fn qualified_facts() -> Moe35bPlanFacts {
         Moe35bPlanFacts {
             moe_35b: true,
-            arch_supported: true,
+            arch: Some(Moe35bCellArch::Gfx1201),
             single_gpu: true,
             resident_immutable_tables: true,
             no_cpu_experts: true,
             no_taps: true,
             bindings_equal: true,
+            grouped_exact_tables: true,
             allocated_rows: 8,
         }
     }
@@ -22869,9 +22920,9 @@ mod row_exact_verify_tests {
         shared_intermediate: 512,
     };
 
-    /// (a) The plan is `BatchedRows { min(8, allocated) }` only when every term of the production
-    /// single-GPU 35B geometry holds; every term alone refuses it. The load never selects
-    /// `DecodeRows`.
+    /// (a) The plan is `BatchedRows { min(8, allocated) }` on gfx1201 only when every term of
+    /// the production single-GPU 35B geometry holds; every term alone refuses it. The load
+    /// never selects `DecodeRows`.
     #[test]
     fn plan_qualifies_only_the_production_single_gpu_geometry() {
         assert_eq!(
@@ -22902,7 +22953,7 @@ mod row_exact_verify_tests {
         }
         let refusals: [fn(&mut Moe35bPlanFacts); 7] = [
             |f| f.moe_35b = false,
-            |f| f.arch_supported = false,
+            |f| f.arch = None,
             |f| f.single_gpu = false,
             |f| f.resident_immutable_tables = false,
             |f| f.no_cpu_experts = false,
@@ -22918,6 +22969,60 @@ mod row_exact_verify_tests {
                 "term {index} alone must refuse the plan"
             );
         }
+    }
+
+    /// (a) On gfx1151 the plan is `GroupedExact` of the same rows, under every term of the
+    /// gfx1201 plan and the expert-table term; without the tables it is `Unqualified` (never
+    /// `BatchedRows`), and another architecture never gets it.
+    #[test]
+    fn gfx1151_plan_is_grouped_exact_when_the_tables_admit_the_seed_matched_chain() {
+        let halo = Moe35bPlanFacts {
+            arch: Some(Moe35bCellArch::Gfx1151),
+            ..qualified_facts()
+        };
+        let plan = moe35b_verify_plan_of(&halo);
+        assert_eq!(plan, Moe35bVerifyPlan::GroupedExact { max_rows: 8 });
+        assert_eq!(plan.exact_max_rows(), Some(8));
+        assert_eq!(plan.exact_recipe(), Some(VerifyRecipe::Grouped));
+        for (allocated, expected) in [(64, 8), (5, 5), (2, 2)] {
+            let facts = Moe35bPlanFacts {
+                allocated_rows: allocated,
+                ..halo
+            };
+            assert_eq!(
+                moe35b_verify_plan_of(&facts),
+                Moe35bVerifyPlan::GroupedExact { max_rows: expected },
+                "{allocated} allocated rows"
+            );
+        }
+        let refusals: [fn(&mut Moe35bPlanFacts); 7] = [
+            |f| f.moe_35b = false,
+            |f| f.single_gpu = false,
+            |f| f.resident_immutable_tables = false,
+            |f| f.no_cpu_experts = false,
+            |f| f.no_taps = false,
+            |f| f.bindings_equal = false,
+            |f| f.grouped_exact_tables = false,
+        ];
+        for (index, refuse) in refusals.iter().enumerate() {
+            let mut facts = halo;
+            refuse(&mut facts);
+            assert_eq!(
+                moe35b_verify_plan_of(&facts),
+                Moe35bVerifyPlan::Unqualified,
+                "term {index} alone must refuse the plan"
+            );
+        }
+        // The expert-table term is a gfx1151 term only: gfx1201 runs the per-row plan on any
+        // tables.
+        let r9700 = Moe35bPlanFacts {
+            grouped_exact_tables: false,
+            ..qualified_facts()
+        };
+        assert_eq!(
+            moe35b_verify_plan_of(&r9700),
+            Moe35bVerifyPlan::BatchedRows { max_rows: 8 }
+        );
     }
 
     /// (a) Only gfx1201 and gfx1151 are cell architectures, exactly the cells in the promotion
@@ -23029,7 +23134,7 @@ mod row_exact_verify_tests {
         let exact = Qwen4TargetIntent::NativeExact;
         let ordinary = Qwen4TargetIntent::Ordinary;
         type Plan = fn(u8) -> Moe35bVerifyPlan;
-        let plans: [(Plan, VerifyRecipe); 2] = [
+        let plans: [(Plan, VerifyRecipe); 3] = [
             (
                 |max_rows| Moe35bVerifyPlan::DecodeRows { max_rows },
                 VerifyRecipe::DecodeRows,
@@ -23037,6 +23142,10 @@ mod row_exact_verify_tests {
             (
                 |max_rows| Moe35bVerifyPlan::BatchedRows { max_rows },
                 VerifyRecipe::BatchedRows,
+            ),
+            (
+                |max_rows| Moe35bVerifyPlan::GroupedExact { max_rows },
+                VerifyRecipe::Grouped,
             ),
         ];
         for (plan_of, recipe) in plans {
@@ -23214,6 +23323,27 @@ mod row_exact_verify_tests {
         assert_ne!(grouped, decode_rows);
         assert_ne!(grouped, batched_rows);
         assert_ne!(decode_rows, batched_rows);
+    }
+
+    /// A `GroupedExact` plan has one recipe and one key set per load: its exact window and an
+    /// ordinary window name the same capture kind (the grouped key), so no key of the other
+    /// intent is ever recorded or touched.
+    #[test]
+    fn grouped_exact_plan_has_a_single_key_set() {
+        let plan = Moe35bVerifyPlan::GroupedExact { max_rows: 8 };
+        for rows in 2..=8 {
+            let key = |intent| {
+                verify_capture_kind_of(
+                    Some(verify_recipe_decision(plan, intent, &window(rows)).unwrap()),
+                    None,
+                )
+            };
+            assert_eq!(
+                key(Qwen4TargetIntent::NativeExact),
+                key(Qwen4TargetIntent::Ordinary),
+                "{rows} rows"
+            );
+        }
     }
 }
 

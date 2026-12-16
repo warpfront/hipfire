@@ -35,6 +35,8 @@ pub mod slab_moe_decode;
 pub mod slab_route;
 pub mod slowlink_prefill;
 pub mod sp_layer;
+#[cfg(feature = "test-utils")]
+pub use moe_program::gu_screen;
 pub use moe_program::{
     execute_gated_ffn, execute_grouped_moe, grouped_moe_iu4_shape_admits, grouped_moe_site_tiers,
     grouped_qt44_gemm_prepared, grouped_qt44_gemm_tier, CastPolicy, CombineOrder, FfnActivation,
@@ -8585,19 +8587,49 @@ fn prefill_qt53_row_exact_gate_up_stage(
         .checked_mul(p.k_top)
         .and_then(|slots| slots.checked_mul(p.mi))
         .ok_or_else(|| DispatchError::Hip("qt53 row-exact gate/up extent overflows".into()))?;
-    hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_batched(
-        p.expert_gate_up_ptrs,
-        p.topk_indices,
-        p.x_rot_batch,
-        p.gate_batch,
-        p.up_batch,
-        2 * p.mi,
-        p.gate_up_k,
-        p.k_top,
-        p.batch_size,
-    ))?;
-    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.gate_batch, 0, active)))?;
-    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.up_batch, 0, active)))?;
+    #[cfg(feature = "test-utils")]
+    let incumbent_control = moe_program::gu_screen::incumbent_control();
+    #[cfg(not(feature = "test-utils"))]
+    let incumbent_control = false;
+    if moe_program::qt53_row_exact_gate_up_split_rows_admits(
+        &moe_program::Qt53RowExactGateUpSplitRowsFacts {
+            is_gfx1151: gpu.arch_caps.is_gfx1151(),
+            routed_gate_up: p.dtypes.routed_gate_up,
+            gate_up_k: p.gate_up_k,
+            mi: p.mi,
+            k_top: p.k_top,
+            batch_size: p.batch_size,
+            incumbent_control,
+        },
+    ) {
+        // Seed-matched split: each row's gate and up planes are bitwise the single-row paired
+        // launch, the BF16 rounding rides the store.
+        hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt(
+            p.expert_gate_up_ptrs,
+            p.topk_indices,
+            p.x_rot_batch,
+            p.gate_batch,
+            p.up_batch,
+            2 * p.mi,
+            p.gate_up_k,
+            p.k_top,
+            p.batch_size,
+        ))?;
+    } else {
+        hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_batched(
+            p.expert_gate_up_ptrs,
+            p.topk_indices,
+            p.x_rot_batch,
+            p.gate_batch,
+            p.up_batch,
+            2 * p.mi,
+            p.gate_up_k,
+            p.k_top,
+            p.batch_size,
+        ))?;
+        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.gate_batch, 0, active)))?;
+        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.up_batch, 0, active)))?;
+    }
     Ok(())
 }
 

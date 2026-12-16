@@ -26,13 +26,14 @@
 //! reference is missing. The variables are the existing harness ones; this file adds
 //! none.
 //!
-//! The load runs the product single-GPU 35B path. The per-cell qualification table
-//! starts empty, so `cell_qualified` is false and the sampled admission is taken as for
-//! a qualified cell for this acceptance run only. The test runs the plan the load
-//! qualified (`BatchedRows` for the production cell, reported as `plan=` in SETUP); no lab
-//! override. Under `BatchedRows` the route log holds the per-row single-row decode seals
-//! (the batched FWHT, gate-side and shared tail stages seal no route of their own), so the
-//! decode-call count is rows x layers there as for `DecodeRows`.
+//! The load runs the product single-GPU 35B path. The test runs the plan the load qualified
+//! (reported as `plan=` in SETUP); no lab override. A cell the table has not qualified takes
+//! the sampled admission as for a qualified one for this acceptance run only. Under
+//! `BatchedRows` (gfx1201) the route log holds the per-row single-row decode seals (the batched
+//! FWHT, gate-side and shared tail stages seal no route of their own), so the decode-call count
+//! is rows x layers there as for `DecodeRows`. Under `GroupedExact` (gfx1151) the exact program
+//! is the grouped few-row chain with the seed-matched split gate/up: one sealed prefill MoE
+//! call of the window's rows per layer, one recipe and one key set per load.
 //!
 //! # G1 (`g1_native_verify_equals_ar`)
 //!
@@ -68,8 +69,9 @@
 //!   eagerly: the key counters do not move), and an accepted EOS left pending followed
 //!   by a terminal repair.
 //! - `g2_mixed_recipe`: greedy R4 windows, sampled R4 windows at the same slot, greedy
-//!   again: two keys, the sampled logits equal AR, the greedy ones equal their own
-//!   earlier greedy twin.
+//!   again: two keys (one per recipe and ring half), the sampled logits equal AR, the greedy
+//!   ones equal their own earlier greedy twin. Under `GroupedExact` there is one recipe: the
+//!   three phases share the two keys of the ring halves and none is recorded anew.
 
 use hipfire_arch_qwen4::bundle::{Moe35bVerifyPlan, Qwen4Bundle, Qwen4TargetIntent};
 use hipfire_arch_qwen4::lab_route;
@@ -78,6 +80,7 @@ use hipfire_arch_qwen4::mtp_spec::{
 };
 use hipfire_arch_qwen4::wide_verify_oracle as oracle;
 use hipfire_arch_qwen4::{GdnStateFormat, Qwen4KvBackend};
+use hipfire_dispatch::pipeline::gu_screen;
 use hipfire_loader::{load_qwen4_rank, Qwen4RankShared, Qwen4SessionSeed};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::loader_api::{ModelSource, SpecLoadCfg};
@@ -348,6 +351,7 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
         match bundle.moe35b_verify_plan() {
             Moe35bVerifyPlan::BatchedRows { max_rows }
             | Moe35bVerifyPlan::DecodeRows { max_rows }
+            | Moe35bVerifyPlan::GroupedExact { max_rows }
                 if usize::from(max_rows) >= MAX_ROWS => {}
             other => panic!("the load's verify plan {other:?} does not cover {MAX_ROWS} rows"),
         }
@@ -624,6 +628,14 @@ impl ArChain {
     }
 }
 
+/// A sealed prefill MoE call of the grouped few-row chain that carries the exact program: not
+/// the grouped FP16 WMMA route and not the expert IU4 numerics (`lab_route_label`).
+fn row_exact_prefill_label(label: &str) -> bool {
+    label.starts_with("prefill")
+        && label.contains("grouped_fp16=false")
+        && label.ends_with("expert_iu4_numerics=None")
+}
+
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
 }
@@ -745,6 +757,15 @@ impl Rig {
         (bad_logits, bad_hidden)
     }
 
+    /// The load runs the grouped few-row program as its exact plan ([`Moe35bVerifyPlan::GroupedExact`],
+    /// gfx1151): one recipe, one key set, the seed-matched split gate/up inside the grouped MoE.
+    fn grouped_exact(&self) -> bool {
+        matches!(
+            self.bundle.moe35b_verify_plan(),
+            Moe35bVerifyPlan::GroupedExact { .. }
+        )
+    }
+
     /// The route proof of one window of `rows` rows built under the exact recipe.
     fn route_proof(&self, obs: &Observed, rows: usize) -> Result<String, String> {
         let decode = obs
@@ -776,6 +797,33 @@ impl Rig {
             Class::Eager if rows == 1 && obs.routes.is_empty() => {
                 // A one-row window may run the AR body: no program is built, nothing to count.
                 Ok("R1 window built no program (AR body)".to_string())
+            }
+            Class::Record | Class::Eager if self.grouped_exact() && rows >= 2 => {
+                // The grouped few-row chain: one sealed prefill MoE call of the window's rows per
+                // layer, never the grouped FP16 WMMA or expert IU4 route, no decode call.
+                let calls = obs
+                    .routes
+                    .iter()
+                    .filter(|(_, sealed, label)| *sealed == rows && row_exact_prefill_label(label))
+                    .count();
+                if calls != self.layers || obs.routes.len() != calls {
+                    return Err(format!(
+                        "window sealed {calls} row-exact grouped MoE calls of {rows} rows among {} sealed calls, wanted {} (one per layer, nothing else)",
+                        obs.routes.len(),
+                        self.layers
+                    ));
+                }
+                let mut seen: Vec<usize> = obs.routes.iter().map(|(l, _, _)| *l).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                if seen.len() != self.layers {
+                    return Err(format!(
+                        "route log covers {} layers of {}",
+                        seen.len(),
+                        self.layers
+                    ));
+                }
+                Ok(format!("grouped-exact x{}", self.layers))
             }
             Class::Record | Class::Eager => {
                 let want = rows * self.layers;
@@ -953,8 +1001,12 @@ impl Rig {
         let _ = self.bundle.lab_pause_verify_keys(false);
     }
 
-    /// The grouped recipe (intent `Ordinary`, keys paused) must differ from AR on the fixture.
+    /// The grouped recipe (intent `Ordinary`, keys paused) must differ from AR on the fixture;
+    /// where the exact plan is the grouped program (gfx1151) the control is the incumbent
+    /// split gate/up (lab switch), whose seeds differ from the single-row decode.
     fn g1_negative_control(&mut self, chain: &ArChain) {
+        let incumbent = self.grouped_exact();
+        gu_screen::set_incumbent_control(incumbent);
         let prefix = self.prefixes[0].tokens.clone();
         let mut differing = 0usize;
         let mut prefill_calls = 0usize;
@@ -970,7 +1022,7 @@ impl Rig {
                 .filter(|(_, _, l)| l.starts_with("prefill"))
                 .count();
             self.emit(format!(
-                "NEGATIVE-CONTROL grouped R={rows} logits_bad_words={bad_l} hidden_bad_words={bad_h} prefill_route_calls={grouped}"
+                "NEGATIVE-CONTROL grouped incumbent_split={incumbent} R={rows} logits_bad_words={bad_l} hidden_bad_words={bad_h} prefill_route_calls={grouped}"
             ));
             differing += bad_l + bad_h;
             prefill_calls += grouped;
@@ -979,8 +1031,16 @@ impl Rig {
                 .expect("abandon");
             let _ = self.bundle.lab_pause_verify_keys(false);
         }
+        gu_screen::set_incumbent_control(false);
         if differing == 0 {
-            self.fail("negative control: the grouped recipe matched AR on the fixture, the oracle cannot fail".into());
+            self.fail(format!(
+                "negative control: the {} matched AR on the fixture, the oracle cannot fail",
+                if incumbent {
+                    "incumbent split gate/up"
+                } else {
+                    "grouped recipe"
+                }
+            ));
         }
         if prefill_calls == 0 {
             self.fail(
@@ -1177,9 +1237,12 @@ impl Rig {
             }
         };
         let routes = lab_route::take_routes();
+        let grouped_exact = self.grouped_exact();
         let bad_routes = routes
             .iter()
-            .filter(|(_, _, l)| l.starts_with("prefill"))
+            .filter(|(_, _, l)| {
+                l.starts_with("prefill") && !(grouped_exact && row_exact_prefill_label(l))
+            })
             .count();
         let (a1, a2, successor) = self.next_two(left.pending);
         let (b1, b2, twin_successor) = self.twin_next_two(&prefix, &left);
@@ -1196,7 +1259,7 @@ impl Rig {
         }
         if bad_routes != 0 {
             self.fail(format!(
-                "G2 {label} {script:?}: {bad_routes} window MoE calls were not single-row decode"
+                "G2 {label} {script:?}: {bad_routes} window MoE calls were neither single-row decode nor the row-exact grouped chain of the plan"
             ));
         }
     }
@@ -1348,13 +1411,25 @@ impl Rig {
                 })
                 .collect();
             let bad: usize = per_row.iter().sum();
-            let decode = routes
-                .iter()
-                .filter(|(_, sealed, l)| *sealed == 1 && l.starts_with("decode"))
-                .count();
+            let grouped_exact = self.grouped_exact();
+            let exact_calls = if grouped_exact {
+                routes
+                    .iter()
+                    .filter(|(_, sealed, l)| *sealed == rows && row_exact_prefill_label(l))
+                    .count()
+            } else {
+                routes
+                    .iter()
+                    .filter(|(_, sealed, l)| *sealed == 1 && l.starts_with("decode"))
+                    .count()
+            };
+            let want_calls = if grouped_exact {
+                self.layers
+            } else {
+                rows * self.layers
+            };
             self.emit(format!(
-                "G2 unarmed_repair R={rows} logits_bad_words={bad} per_row={per_row:?} decode_calls={decode} (want {}) keys_untouched={}",
-                rows * self.layers,
+                "G2 unarmed_repair R={rows} logits_bad_words={bad} per_row={per_row:?} exact_route_calls={exact_calls} (want {want_calls}) keys_untouched={}",
                 keys_before == keys_after
             ));
             if bad != 0 {
@@ -1362,11 +1437,10 @@ impl Rig {
                     "unarmed repair R={rows}: {bad} logits words differ from AR"
                 ));
             }
-            if decode != rows * self.layers || routes.len() != decode {
+            if exact_calls != want_calls || routes.len() != exact_calls {
                 self.fail(format!(
-                    "unarmed repair R={rows}: {decode} decode of {} sealed calls, wanted {}",
-                    routes.len(),
-                    rows * self.layers
+                    "unarmed repair R={rows}: {exact_calls} exact-route calls of {} sealed calls, wanted {want_calls}",
+                    routes.len()
                 ));
             }
             if keys_before != keys_after {
@@ -1775,7 +1849,40 @@ fn g2_mixed_recipe() {
         "G2 mixed keys after greedy={keys_g1:?} after sampled={keys_s:?} after greedy again={keys_g2:?}"
     ));
 
-    if rig.backend == Backend::Auto {
+    if rig.backend == Backend::Auto && rig.grouped_exact() {
+        // One recipe, one key set per load (gfx1151): the sampled windows at the greedy slot
+        // run the greedy keys, no key of another recipe exists.
+        if keys_g1.len() != 2 {
+            rig.fail(format!(
+                "greedy phase left {} R{rows} keys, wanted 2 (ring halves)",
+                keys_g1.len()
+            ));
+        }
+        for (phase, keys) in [("sampled", &keys_s), ("greedy again", &keys_g2)] {
+            if keys.len() != 2 {
+                rig.fail(format!(
+                    "{phase} phase left {} R{rows} keys, wanted the same 2 (one recipe)",
+                    keys.len()
+                ));
+            } else if keys_g1.len() == 2
+                && keys.iter().zip(&keys_g1).any(|(after, before)| {
+                    after.1 != before.1 || after.2 != before.2 || after.3 < before.3
+                })
+            {
+                rig.fail(format!(
+                    "{phase} windows recorded a new key body or lost replays: {keys:?} after {keys_g1:?}"
+                ));
+            }
+        }
+        if keys_s.len() == 2 && keys_g2.len() == 2 {
+            if keys_s.iter().zip(&keys_g1).any(|(s, g)| s.3 <= g.3) {
+                rig.fail("the sampled windows never replayed the greedy keys".into());
+            }
+            if keys_g2.iter().zip(&keys_s).any(|(g, s)| g.3 <= s.3) {
+                rig.fail("the second greedy phase never replayed the shared keys".into());
+            }
+        }
+    } else if rig.backend == Backend::Auto {
         // Each recipe owns one key per ring half: two greedy keys, then two sampled ones.
         if keys_g1.len() != 2 {
             rig.fail(format!(
@@ -1829,7 +1936,17 @@ fn g2_mixed_recipe() {
     rig.emit(format!(
         "G2 mixed sampled_route decode_calls={decode} prefill_calls={grouped} windows={windows}"
     ));
-    if grouped != 0 {
+    if rig.grouped_exact() {
+        let bad = sampled_routes
+            .iter()
+            .filter(|(_, sealed, l)| !(*sealed == rows && row_exact_prefill_label(l)))
+            .count();
+        if bad != 0 {
+            rig.fail(format!(
+                "sampled windows sealed {bad} MoE calls that are not the row-exact grouped chain"
+            ));
+        }
+    } else if grouped != 0 {
         rig.fail(format!(
             "sampled windows sealed {grouped} grouped prefill MoE calls"
         ));

@@ -15,6 +15,7 @@
 
 use crate::spec::MtpWindow;
 use crate::spec_prices::{PinnedPrices, LOAD_PRICE_WINDOW_ROWS};
+use rdna_compute::retained_keys::VerifyRecipe;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -255,13 +256,14 @@ pub enum DecodeRowsArch {
     Gfx1151,
 }
 
-/// Fixed window-cost prior of the Qwen4-35B-A3B row-exact verify plan the
-/// load qualifies (`BatchedRows`), one per card: what its windows cost over
+/// Fixed window-cost prior of the Qwen4-35B-A3B per-row verify plans
+/// (`BatchedRows`, which gfx1201 qualifies), one per card: what its windows cost over
 /// the grouped windows the shared [`window_cost`](Floor::new) tables were
 /// fitted on. The row-exact plan runs each row's routed experts as the AR
 /// decode call (the row-independent stages batched), so a row costs more than
 /// the grouped verify's marginal row and the sampled chooser must not price it
-/// with the grouped table. A constant of the load, never measured per request.
+/// with the grouped table. The `GroupedExact` plan (gfx1151) is the grouped window and
+/// takes no delta ([`exact_window_prior`]). A constant of the load, never measured per request.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecodeRowsPrior {
     /// One product AR token, in ms: the unit of a window cost.
@@ -299,6 +301,22 @@ pub const fn decode_rows_prior(arch: DecodeRowsArch) -> &'static DecodeRowsPrior
     match arch {
         DecodeRowsArch::Gfx1201 => &DECODE_ROWS_PRIOR_GFX1201,
         DecodeRowsArch::Gfx1151 => &DECODE_ROWS_PRIOR_GFX1151,
+    }
+}
+
+/// The window-cost prior of an exact plan whose MoE recipe is `recipe` on `arch`: the measured
+/// per-row delta of [`decode_rows_prior`] for the per-row recipes (`DecodeRows`,
+/// `BatchedRows`), and none for `Grouped`, whose exact window is the grouped program itself (the
+/// gfx1151 seed-matched split gate/up window costs what the grouped window did), so the depth
+/// chooser prices it with the grouped table.
+pub fn exact_window_prior(arch: DecodeRowsArch, recipe: VerifyRecipe) -> DecodeRowsPrior {
+    let measured = *decode_rows_prior(arch);
+    match recipe {
+        VerifyRecipe::Grouped => DecodeRowsPrior {
+            extra_ms: [0.0; DECODE_ROWS_PRIOR_DEPTHS + 1],
+            ..measured
+        },
+        VerifyRecipe::DecodeRows | VerifyRecipe::BatchedRows => measured,
     }
 }
 
@@ -5322,6 +5340,22 @@ mod tests {
         let wide = decode_rows_window_cost([1.0f32; 10], &DECODE_ROWS_PRIOR_GFX1201);
         let marginal = (4.23 - 3.05) / 6.406;
         assert!((wide[9] - wide[7] - 2.0 * marginal).abs() < 1e-5);
+    }
+
+    #[test]
+    fn grouped_exact_prior_is_the_grouped_table_and_the_per_row_priors_are_measured() {
+        for arch in [DecodeRowsArch::Gfx1201, DecodeRowsArch::Gfx1151] {
+            let grouped = exact_window_prior(arch, VerifyRecipe::Grouped);
+            assert_eq!(grouped.ar_ms, decode_rows_prior(arch).ar_ms);
+            assert_eq!(
+                decode_rows_window_cost(WINDOW_COST, &grouped),
+                WINDOW_COST,
+                "{arch:?}"
+            );
+            for recipe in [VerifyRecipe::DecodeRows, VerifyRecipe::BatchedRows] {
+                assert_eq!(exact_window_prior(arch, recipe), *decode_rows_prior(arch));
+            }
+        }
     }
 
     #[test]

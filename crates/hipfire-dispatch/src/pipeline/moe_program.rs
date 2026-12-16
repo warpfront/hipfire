@@ -6009,6 +6009,57 @@ pub(super) fn generic_qt53_row_exact_ninepath_admits(f: &GenericQt53RowExactNine
         )
 }
 
+/// Pure facts deciding whether the row-exact QT44/QT53 prefill chain's gate/up stage runs the
+/// seed-matched single launch `gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt` instead of the
+/// batched split launch plus its two BF16 round trips.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Qt53RowExactGateUpSplitRowsFacts {
+    pub(super) is_gfx1151: bool,
+    pub(super) routed_gate_up: rdna_compute::DType,
+    pub(super) gate_up_k: usize,
+    pub(super) mi: usize,
+    pub(super) k_top: usize,
+    pub(super) batch_size: usize,
+    /// Lab control arm only (`gu_screen::incumbent_control`); false in every product build.
+    pub(super) incumbent_control: bool,
+}
+
+/// Pure admission of the seed-matched split gate/up launch: exact gfx1151, uniform MQ4G256V2
+/// gate/up, hidden 2048, intermediate 512, top-8, one to eight rows (the kernel's own host
+/// checks). Every row's gate and up planes are bitwise the single-row paired launch.
+pub(super) fn qt53_row_exact_gate_up_split_rows_admits(
+    f: &Qt53RowExactGateUpSplitRowsFacts,
+) -> bool {
+    !f.incumbent_control
+        && f.is_gfx1151
+        && f.routed_gate_up == rdna_compute::DType::MQ4G256V2
+        && f.gate_up_k == 2048
+        && f.mi == 512
+        && f.k_top == 8
+        && (1..=8).contains(&f.batch_size)
+}
+
+/// Lab switch of the seed-matched split gate/up (UNION-GU-VERDICT section 2.4): the control arm
+/// of the exactness gates selects the incumbent batched split plus two round trips, which is
+/// known to differ from the single-row decode. Process-global on purpose, like `lab_route`: the
+/// acceptance runs are single-threaded and the product forward has no per-call lab argument.
+#[cfg(feature = "test-utils")]
+pub mod gu_screen {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static INCUMBENT_CONTROL: AtomicBool = AtomicBool::new(false);
+
+    /// Select the incumbent batched split plus two round trips (control arm) for the few-row
+    /// stage; `false` (the default) is the product selection.
+    pub fn set_incumbent_control(on: bool) {
+        INCUMBENT_CONTROL.store(on, Ordering::SeqCst);
+    }
+
+    pub fn incumbent_control() -> bool {
+        INCUMBENT_CONTROL.load(Ordering::SeqCst)
+    }
+}
+
 /// Whether a hipGraph capture is active (`graphs.capture_mode`, verify capture or
 /// replay capture). Informational: the route is capture-safe (one cached plan, a
 /// preflight that never grows scratch, fixed-pointer launches) and admitted.
@@ -6708,6 +6759,43 @@ mod tests {
         assert!(refused(|f| f.down_m = 2560));
         assert!(refused(|f| f.down_k = 256));
         assert!(refused(|f| f.n_exp = 0));
+    }
+
+    fn qt53_row_exact_gate_up_split_rows_facts() -> Qt53RowExactGateUpSplitRowsFacts {
+        Qt53RowExactGateUpSplitRowsFacts {
+            is_gfx1151: true,
+            routed_gate_up: rdna_compute::DType::MQ4G256V2,
+            gate_up_k: 2048,
+            mi: 512,
+            k_top: 8,
+            batch_size: 4,
+            incumbent_control: false,
+        }
+    }
+
+    #[test]
+    fn qt53_row_exact_gate_up_split_rows_admits_exact_shape_and_arch() {
+        assert!(qt53_row_exact_gate_up_split_rows_admits(
+            &qt53_row_exact_gate_up_split_rows_facts()
+        ));
+        for rows in 1..=8 {
+            let mut facts = qt53_row_exact_gate_up_split_rows_facts();
+            facts.batch_size = rows;
+            assert!(qt53_row_exact_gate_up_split_rows_admits(&facts));
+        }
+        let refused = |f: fn(&mut Qt53RowExactGateUpSplitRowsFacts)| {
+            let mut facts = qt53_row_exact_gate_up_split_rows_facts();
+            f(&mut facts);
+            !qt53_row_exact_gate_up_split_rows_admits(&facts)
+        };
+        assert!(refused(|f| f.is_gfx1151 = false));
+        assert!(refused(|f| f.routed_gate_up = rdna_compute::DType::MQ4G256));
+        assert!(refused(|f| f.gate_up_k = 4096));
+        assert!(refused(|f| f.mi = 256));
+        assert!(refused(|f| f.k_top = 4));
+        assert!(refused(|f| f.batch_size = 0));
+        assert!(refused(|f| f.batch_size = 9));
+        assert!(refused(|f| f.incumbent_control = true));
     }
 
     #[test]

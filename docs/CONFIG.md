@@ -772,16 +772,20 @@ On the 35B-A3B profile temperature > 0 requests run AR instead of native MTP
 unless the load is on a *qualified cell* (architecture × GDN state format that
 passed the row-exact verify gates): the grouped multi-row verify logits differ
 from one-row decode, and sampled native MTP on them failed the AR law on
-measured hardware (gfx1201 and gfx1151). The qualified cells are gfx1201 with
-the Q8 or F32 GDN state; every other 35B-A3B load logs `qwen4 native MTP
+measured hardware (gfx1201 and gfx1151). The qualified cells are gfx1201 and
+gfx1151, each with the Q8 or F32 GDN state; every other 35B-A3B load logs `qwen4 native MTP
 sampled: off for the 35B-A3B profile on this cell (sampled requests run AR;
 greedy MTP stays on)`. On a qualified cell a sampled request verifies each window with the
-routed MoE run one row at a time exactly as AR decodes it, so the verify rows
+routed MoE run exactly as AR decodes it, so the verify rows
 equal AR's and the AR law holds; the load logs `qwen4 native MTP sampled: on
 for the 35B-A3B profile (row-exact verify, up to N rows per window; ...)`, and a
-sampled window never offers more than N rows. The row-exact rows cost more than
-the grouped ones, so a sampled request is priced with a per-arch window-cost
-prior (measured gfx1201 and gfx1151 deltas) and retires to plain sampled AR
+sampled window never offers more than N rows. On gfx1201 that is one row at a
+time (the rows cost more than the grouped ones); on gfx1151 it is the grouped
+few-row MoE itself, whose gate/up stage is a seed-matched split launch that is
+bitwise the single-row decode, so the window costs what a grouped window costs
+and one recipe and one retained key set serve every request of the load. A
+sampled request is priced with a per-arch window-cost
+prior (the measured gfx1201 delta; the grouped table on gfx1151) and retires to plain sampled AR
 when its own acceptance counts price native MTP below AR. The rule uses token
 counts and those fixed priors only, never wall-clock time, so a seeded request
 makes the same choices on every run: it retires when no draft depth's expected

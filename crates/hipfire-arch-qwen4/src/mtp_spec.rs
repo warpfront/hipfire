@@ -43,7 +43,7 @@ use hipfire_runtime::spec_economics::{
     valid_us, Action, NativeWindow, WindowStats, AGREEMENT_PRIOR, DEFAULT_DECAY,
 };
 use hipfire_runtime::spec_economics::{
-    decode_rows_prior, decode_rows_window_cost, pinned_prices_from_cost, DecodeRowsArch,
+    decode_rows_window_cost, exact_window_prior, pinned_prices_from_cost, DecodeRowsArch,
     FloorObservation,
 };
 use hipfire_runtime::spec_economics::{
@@ -60,6 +60,7 @@ use hipfire_runtime::spec_sampling::{
     DraftVerdict, PenaltyHistory, SampleSpec, SparseDist, SpecRng,
 };
 use rdna_compute::profile::{unix_micros, Span, SpanProfiler};
+use rdna_compute::retained_keys::VerifyRecipe;
 use rdna_compute::spec_sampling_cpu_ar::{
     spec_cpu_ar_alloc_f32, spec_cpu_ar_alloc_u32, SpecCpuArPolicy, SpecDistRows, SPEC_CPU_AR_CAP,
     SPEC_CPU_AR_EOS_NONE,
@@ -3724,6 +3725,7 @@ pub(crate) struct ReplicaParams {
     copy_lane: bool,
     sampled_enabled: bool,
     exact_sampled_rows: Option<usize>,
+    exact_recipe: Option<VerifyRecipe>,
 }
 
 /// The host-visible part of a window every EP rank must agree on:
@@ -3892,6 +3894,9 @@ pub struct Qwen4MtpDrafter {
     /// `None`: no exact cell, so a sampled request runs the ordinary verify
     /// and no row cap applies. A greedy request never reads it.
     exact_sampled_rows: Option<usize>,
+    /// The MoE recipe of the exact cell's plan ([`Qwen4SampledMtp::AllowedExact`]): prices
+    /// the exact windows ([`Self::exact_window_cost`]). `None` with `exact_sampled_rows`.
+    exact_recipe: Option<VerifyRecipe>,
     /// `HIPFIRE_MTP_SAMPLED_MODE`, resolved at construction; an invalid
     /// value fails sampled requests with its message.
     sampled_mode: Result<SampledMode, String>,
@@ -3980,8 +3985,9 @@ pub struct Qwen4MtpDrafter {
     /// native depth.
     g942: bool,
     /// The 35B-A3B row-exact plan's window-cost table of the bound arch
-    /// ([`MTP_WINDOW_COST`] plus the measured `BatchedRows` window delta,
-    /// [`decode_rows_window_cost`]); `None` until [`Self::bind_arch`] or on an
+    /// ([`MTP_WINDOW_COST`] plus the measured window delta of the plan's recipe: `BatchedRows`
+    /// costs more than grouped, `Grouped` nothing, [`exact_window_prior`]); `None` until
+    /// [`Self::bind_arch`] or on an
     /// arch without a prior. Read only while a sampled request runs the exact
     /// plan ([`Self::exact_cost`]).
     exact_window_cost: Option<[f32; MTP_WINDOW_COST.len()]>,
@@ -5708,6 +5714,7 @@ impl Qwen4MtpDrafter {
             agreement: vec![AGREEMENT_PRIOR; capacity],
             sampled_enabled: true,
             exact_sampled_rows: None,
+            exact_recipe: None,
             sampled_mode: SampledMode::from_env(),
             sampled: None,
             append_scratch: None,
@@ -5829,6 +5836,7 @@ impl Qwen4MtpDrafter {
     pub fn with_sampled_decision(mut self, decision: Qwen4SampledMtp) -> Self {
         self.sampled_enabled &= decision.allowed();
         self.exact_sampled_rows = decision.exact_rows();
+        self.exact_recipe = decision.exact_recipe();
         self
     }
 
@@ -9152,17 +9160,20 @@ impl Qwen4MtpDrafter {
         self.ngram_row_cost = Self::ngram_row_cost_for(gpu);
         self.agreement_decay = singleton_agreement_decay(&gpu.arch);
         self.floor.set_decay(self.agreement_decay);
-        self.exact_window_cost = if self.exact_sampled_rows.is_some() {
-            let arch = if gpu.arch_caps.is_gfx1201() {
-                Some(DecodeRowsArch::Gfx1201)
-            } else if gpu.arch_caps.is_gfx1151() {
-                Some(DecodeRowsArch::Gfx1151)
-            } else {
-                None
-            };
-            arch.map(|arch| decode_rows_window_cost(MTP_WINDOW_COST, decode_rows_prior(arch)))
-        } else {
-            None
+        self.exact_window_cost = match (self.exact_sampled_rows, self.exact_recipe) {
+            (Some(_), Some(recipe)) => {
+                let arch = if gpu.arch_caps.is_gfx1201() {
+                    Some(DecodeRowsArch::Gfx1201)
+                } else if gpu.arch_caps.is_gfx1151() {
+                    Some(DecodeRowsArch::Gfx1151)
+                } else {
+                    None
+                };
+                arch.map(|arch| {
+                    decode_rows_window_cost(MTP_WINDOW_COST, &exact_window_prior(arch, recipe))
+                })
+            }
+            _ => None,
         };
         self.exact_retire_bind();
         self.g942 = gpu.arch_caps.is_gfx942();
@@ -9509,6 +9520,7 @@ impl Qwen4MtpDrafter {
             copy_lane: self.copy_lane,
             sampled_enabled: self.sampled_enabled,
             exact_sampled_rows: self.exact_sampled_rows,
+            exact_recipe: self.exact_recipe,
         }
     }
 
@@ -9519,6 +9531,7 @@ impl Qwen4MtpDrafter {
             .with_copy_lane(params.copy_lane);
         replica.sampled_enabled = params.sampled_enabled;
         replica.exact_sampled_rows = params.exact_sampled_rows;
+        replica.exact_recipe = params.exact_recipe;
         replica.follower = true;
         replica
     }
@@ -11688,8 +11701,12 @@ pub enum Qwen4SampledMtp {
     Allowed,
     /// The 35B-A3B profile on a qualified cell: a sampled request verifies
     /// each window row by row against the AR model ([`Qwen4TargetIntent::NativeExact`])
-    /// and offers at most `max_rows` rows (seed included) per window.
-    AllowedExact { max_rows: usize },
+    /// and offers at most `max_rows` rows (seed included) per window. `recipe` is the MoE
+    /// recipe of the cell's exact plan ([`Moe35bVerifyPlan::exact_recipe`]).
+    AllowedExact {
+        max_rows: usize,
+        recipe: VerifyRecipe,
+    },
     /// Sampled requests run AR.
     Refused(Qwen4SampledRefusal),
 }
@@ -11703,7 +11720,15 @@ impl Qwen4SampledMtp {
     /// The most rows a sampled window may verify on the exact route.
     pub fn exact_rows(self) -> Option<usize> {
         match self {
-            Self::AllowedExact { max_rows } => Some(max_rows),
+            Self::AllowedExact { max_rows, .. } => Some(max_rows),
+            Self::Allowed | Self::Refused(_) => None,
+        }
+    }
+
+    /// The MoE recipe of the exact plan; `None` where the load has no exact plan.
+    pub fn exact_recipe(self) -> Option<VerifyRecipe> {
+        match self {
+            Self::AllowedExact { recipe, .. } => Some(recipe),
             Self::Allowed | Self::Refused(_) => None,
         }
     }
@@ -11713,7 +11738,7 @@ impl Qwen4SampledMtp {
     pub fn load_note(self) -> Option<String> {
         match self {
             Self::Allowed => None,
-            Self::AllowedExact { max_rows } => Some(format!(
+            Self::AllowedExact { max_rows, .. } => Some(format!(
                 "qwen4 native MTP sampled: on for the 35B-A3B profile (row-exact verify, up to {max_rows} rows per window; greedy windows verify grouped rows and can differ from AR)"
             )),
             Self::Refused(Qwen4SampledRefusal::GdnQ8Ef) => Some(
@@ -11732,8 +11757,8 @@ impl Qwen4SampledMtp {
 /// profile until its law is verified on a GPU (the match is exhaustive so a
 /// new format forces a decision here). Every profile but the 35B-A3B keeps
 /// sampled verification. The 35B-A3B profile is allowed only when its load
-/// plan is a row-exact one ([`Moe35bVerifyPlan::exact_max_rows`]: `BatchedRows` or
-/// `DecodeRows`) **and** its cell passed qualification (`cell_qualified`), with at least two
+/// plan is a row-exact one ([`Moe35bVerifyPlan::exact_max_rows`]: `BatchedRows`, `GroupedExact`
+/// or `DecodeRows`) **and** its cell passed qualification (`cell_qualified`), with at least two
 /// rows; a plan without a qualified cell, or a qualified cell without the exact plan, is
 /// refused.
 pub fn qwen4_mtp_sampled_decision(
@@ -11751,10 +11776,13 @@ pub fn qwen4_mtp_sampled_decision(
     if !profile.is_moe_35b() {
         return Qwen4SampledMtp::Allowed;
     }
-    match plan.exact_max_rows() {
-        Some(max_rows) if cell_qualified && max_rows >= 2 => Qwen4SampledMtp::AllowedExact {
-            max_rows: usize::from(max_rows),
-        },
+    match (plan.exact_max_rows(), plan.exact_recipe()) {
+        (Some(max_rows), Some(recipe)) if cell_qualified && max_rows >= 2 => {
+            Qwen4SampledMtp::AllowedExact {
+                max_rows: usize::from(max_rows),
+                recipe,
+            }
+        }
         _ => Qwen4SampledMtp::Refused(Qwen4SampledRefusal::Moe35bUnqualified),
     }
 }
@@ -13671,7 +13699,7 @@ mod tests {
     #[test]
     fn sampled_decision_matrix_admits_35b_only_on_a_qualified_exact_cell() {
         use crate::GdnStateFormat::{Q8Ef, F32, Q8};
-        use Moe35bVerifyPlan::{BatchedRows, DecodeRows, Unqualified};
+        use Moe35bVerifyPlan::{BatchedRows, DecodeRows, GroupedExact, Unqualified};
         use Qwen4SampledMtp::{Allowed, AllowedExact, Refused};
         use Qwen4SampledRefusal::{GdnQ8Ef, Moe35bUnqualified};
         let plans = [
@@ -13682,6 +13710,9 @@ mod tests {
             BatchedRows { max_rows: 1 },
             BatchedRows { max_rows: 4 },
             BatchedRows { max_rows: 8 },
+            GroupedExact { max_rows: 1 },
+            GroupedExact { max_rows: 4 },
+            GroupedExact { max_rows: 8 },
         ];
         // Every profile but the 35B-A3B keeps the policy that predates the
         // plan: only `q8_ef` is refused, whatever the plan or qualification.
@@ -13712,6 +13743,7 @@ mod tests {
                     let want = match (plan.exact_max_rows(), qualified) {
                         (Some(max_rows), true) if max_rows >= 2 => AllowedExact {
                             max_rows: usize::from(max_rows),
+                            recipe: plan.exact_recipe().unwrap(),
                         },
                         _ => Refused(Moe35bUnqualified),
                     };
@@ -13740,7 +13772,24 @@ mod tests {
         use Qwen4SampledRefusal::{GdnQ8Ef, Moe35bUnqualified};
         let cells = [
             (Allowed, true, None, false),
-            (AllowedExact { max_rows: 6 }, true, Some(6), true),
+            (
+                AllowedExact {
+                    max_rows: 6,
+                    recipe: VerifyRecipe::BatchedRows,
+                },
+                true,
+                Some(6),
+                true,
+            ),
+            (
+                AllowedExact {
+                    max_rows: 6,
+                    recipe: VerifyRecipe::Grouped,
+                },
+                true,
+                Some(6),
+                true,
+            ),
             (Refused(GdnQ8Ef), false, None, true),
             (Refused(Moe35bUnqualified), false, None, true),
         ];
@@ -13768,7 +13817,11 @@ mod tests {
         let note = |d: Qwen4SampledMtp| d.load_note().unwrap();
         assert!(note(Refused(GdnQ8Ef)).contains("q8_ef"));
         assert!(note(Refused(Moe35bUnqualified)).contains("sampled requests run AR"));
-        assert!(note(AllowedExact { max_rows: 6 }).contains("row-exact verify, up to 6 rows"));
+        assert!(note(AllowedExact {
+            max_rows: 6,
+            recipe: VerifyRecipe::BatchedRows
+        })
+        .contains("row-exact verify, up to 6 rows"));
     }
 
     fn sampled_cfg(temp: f32) -> SpecRequestConfig {
@@ -13781,7 +13834,10 @@ mod tests {
 
     #[test]
     fn exact_cell_caps_and_tags_only_sampled_requests() {
-        let exact = Qwen4SampledMtp::AllowedExact { max_rows: 4 };
+        let exact = Qwen4SampledMtp::AllowedExact {
+            max_rows: 4,
+            recipe: VerifyRecipe::BatchedRows,
+        };
         let mut drafter = Qwen4MtpDrafter::new(7, 4096, None).with_sampled_decision(exact);
         drafter.sampled_mode = Ok(SampledMode::Leviathan);
 
@@ -13839,8 +13895,12 @@ mod tests {
     /// `rows` rows, as `bind_arch` binds it.
     fn exact_priced_drafter(rows: usize) -> Qwen4MtpDrafter {
         use hipfire_runtime::spec_economics::DECODE_ROWS_PRIOR_GFX1201;
-        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None)
-            .with_sampled_decision(Qwen4SampledMtp::AllowedExact { max_rows: rows });
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None).with_sampled_decision(
+            Qwen4SampledMtp::AllowedExact {
+                max_rows: rows,
+                recipe: VerifyRecipe::BatchedRows,
+            },
+        );
         drafter.sampled_mode = Ok(SampledMode::Leviathan);
         drafter.exact_window_cost = Some(decode_rows_window_cost(
             MTP_WINDOW_COST,
