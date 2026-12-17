@@ -17,6 +17,8 @@ const HEAD_DIM: usize = 128;
 const MAX_KEEP: usize = rdna_compute::dflash_gdn_replay::DFLASH_GDN_REPLAY_MAX_STEPS;
 const CONV_HISTORY: usize = 3;
 const MAX_GRID_ROWS: usize = 65_535;
+// The largest state index is value_heads * HEAD_DIM^2 - 1.
+const MAX_GDN_STATE_HEADS: usize = (i32::MAX as usize + 1) / (HEAD_DIM * HEAD_DIM);
 
 /// One lane's snapshot or live Q8 GDN state.
 #[derive(Clone, Copy)]
@@ -119,6 +121,15 @@ fn checked_bytes(count: usize, width: usize, what: &'static str) -> Result<usize
     count.checked_mul(width).ok_or_else(|| invalid(what))
 }
 
+fn checked_value_dim(value_heads: usize) -> Result<usize, DispatchError> {
+    if value_heads > MAX_GDN_STATE_HEADS {
+        return Err(invalid(
+            "value-head count exceeds signed GDN state indexing limit",
+        ));
+    }
+    Ok(value_heads * HEAD_DIM)
+}
+
 struct Tables {
     pre: Vec<DflashReplayPreTapeLaneFrom>,
     gdn: Vec<GdnLayerTapeLaneFrom>,
@@ -144,7 +155,7 @@ fn make_tables(op: &GdnTapeRollbackOp<'_>) -> Result<Tables, DispatchError> {
         return Err(invalid("invalid GQA head counts"));
     }
     let key_dim = checked_bytes(op.key_heads, HEAD_DIM, "key dimension overflow")?;
-    let value_dim = checked_bytes(op.value_heads, HEAD_DIM, "value dimension overflow")?;
+    let value_dim = checked_value_dim(op.value_heads)?;
     let qkv_dim = key_dim
         .checked_mul(2)
         .and_then(|n| n.checked_add(value_dim))
@@ -457,4 +468,18 @@ pub fn execute_gdn_tape_rollback(
         )
     }
     .map_err(|e| DispatchError::Hip(format!("gdn tape rollback: launch kernels: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_state_element_must_fit_a_signed_kernel_index() {
+        assert_eq!(
+            checked_value_dim(131_072).unwrap() * HEAD_DIM - 1,
+            i32::MAX as usize
+        );
+        assert!(checked_value_dim(131_073).is_err());
+    }
 }

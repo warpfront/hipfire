@@ -16,13 +16,16 @@
 //!   (`copy_regions`) and runs `gated_delta_rollback_layers_ef` (one launch per layer); F32
 //!   and Q8 run `gated_delta_rollback_layers` (one launch over the layers). Then it repairs
 //!   convolution history from the snapshot and captured inputs.
-//! * candidate (world B): ONE `execute_gdn_rollback` over every lane.
+//! * candidate (world B): ONE `execute_gdn_rollback` over every lane. Its pointer tables are
+//!   scratch outputs; the probe poisons them with valid pointers from an equal-geometry lane.
 //!
 //! Round `t` gives lane `i` `keep = 1 + (t + i) % rows_i` (every keep in `1..=rows`, mixed
 //! across lanes), new recurrence and convolution inputs, and a Q8 frame for each lane.
 //! Compare bytes after each round: the target slot of every ring, every residual plane and
 //! history; at the end, every whole ring. Negative controls (a lane one keep longer, two lanes'
 //! swapped) must differ. `--time`: the per-lane route against the step, lanes x format.
+//! Run with `HIPFIRE_NULL_STREAM_LEDGER=deny` to fail if grouped replay submits work to the
+//! null stream.
 //!
 //! `cargo run --release -p hipfire-dispatch --features test-utils --example gdn_rollback_lanes_oracle --
 //!    [--time] [--seed U64]`
@@ -147,7 +150,7 @@ struct Layer {
     residual: Option<(GpuTensor, GpuTensor)>,
 }
 
-/// One lane: its layers and device tables.
+/// One lane's typed layers and pointer tables. Grouped replay rewrites the tables from the layers.
 struct Lane {
     layers: Vec<Layer>,
     table: GpuTensor,
@@ -390,7 +393,7 @@ fn reference(
 }
 
 /// The step (world B) over every lane. `copies` false keeps only the residual restores.
-/// `swap` names a lane with lane 0's rows that trades its tables with lane 0 (control).
+/// `swap` exchanges one equal-row lane's typed state and pointer tables with lane 0 (control).
 #[allow(clippy::too_many_arguments)]
 fn candidate(
     gpu: &mut Gpu,
@@ -709,6 +712,9 @@ fn rollback_case(
         &format!("{label} invalid BF16 copy"),
         true,
     );
+    let twin = (1..rows.len())
+        .find(|&j| rows[j] == rows[0])
+        .expect("a lane with lane 0's rows");
     let rounds = rows.iter().copied().max().unwrap();
     let (mut keeps, mut positions) = (Vec::new(), Vec::new());
     for t in 0..rounds {
@@ -746,7 +752,39 @@ fn rollback_case(
         if let Some(guard) = discard_guard.as_deref() {
             fill(gpu, &discard, guard);
         }
-        candidate(gpu, format, b, &keeps, &positions, &discard, true, None);
+        if t == 0 {
+            // Swap only the scratch contents. The normal state comparison below still applies.
+            let mut swapped = Vec::new();
+            for i in [0, twin] {
+                swapped.push((&b[i].table, bytes(gpu, &b[i].table)));
+                if let Some(residuals) = &b[i].residuals {
+                    swapped.push((residuals, bytes(gpu, residuals)));
+                }
+            }
+            let (left, right) = swapped.split_at(swapped.len() / 2);
+            for ((x, a), (y, b)) in left.iter().zip(right) {
+                assert_ne!(a, b);
+                fill(gpu, x, b);
+                fill(gpu, y, a);
+            }
+            let stream = gpu.hip.stream_create_non_blocking().expect("probe stream");
+            let previous = gpu.active_stream.replace(stream);
+            {
+                let _step = hip_bridge::null_stream::steady_step();
+                candidate(gpu, format, b, &keeps, &positions, &discard, true, None);
+            }
+            let stream = std::mem::replace(&mut gpu.active_stream, previous).unwrap();
+            gpu.hip.stream_synchronize(&stream).expect("sync probe");
+            gpu.hip
+                .stream_destroy(stream)
+                .expect("destroy probe stream");
+            for (table, expected) in swapped {
+                assert_eq!(bytes(gpu, table), expected, "{label}: stale table");
+            }
+            println!("{label}: rebuilt stale tables on nonblocking stream");
+        } else {
+            candidate(gpu, format, b, &keeps, &positions, &discard, true, None);
+        }
         if let Some(guard) = discard_guard.as_deref() {
             let changed = bytes(gpu, &discard)
                 .iter()
@@ -782,9 +820,6 @@ fn rollback_case(
     );
     sync_world(gpu, a, b);
     rep.check(&format!("{label} reset"), world_diff(gpu, a, b, None, slot));
-    let twin = (1..rows.len())
-        .find(|&j| rows[j] == rows[0])
-        .expect("a lane with lane 0's rows");
     candidate(
         gpu,
         format,
