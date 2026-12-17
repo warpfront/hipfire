@@ -12182,13 +12182,14 @@ pub(crate) fn native_mtp_window_rows(max_k: usize) -> usize {
     max_k.clamp(1, QWEN4_SPEC_VERIFY_ROWS - 1) + 1
 }
 
-/// Device bytes the first speculative request of a native MTP load of
-/// `max_seq` tokens allocates once and keeps (after the head attached): the
-/// verify hidden rows (`max_k + 1` rows or one `chunk_rows` forward chunk,
-/// whichever is larger; `on` reserves two chunks), the pending, row and retained-pending hidden
-/// carries, with
-/// `row_capture` (format, ring rows) the GDN capture ring, and with
-/// `batched_fill` the batched prompt-fill scratch and one chunk of prompt ids.
+/// Device bytes the native-MTP census reserves for the first speculative
+/// request of a load with `max_seq` tokens: verify hidden rows (`max_k + 1`
+/// rows or one `chunk_rows` forward chunk, whichever is larger). A candidate
+/// for NPU pairs reserves two chunks because `auto` may arm after the census.
+/// The runtime allocates only one chunk when `auto` is refused.
+/// The reserve also includes the pending, row, and retained-pending hidden
+/// carries; the GDN capture ring when `row_capture` is set; and the prompt-fill
+/// scratch and one chunk of prompt ids when `batched_fill` is true.
 pub fn native_mtp_request_bytes(
     config: &crate::Qwen4Config,
     max_seq: usize,
@@ -12219,6 +12220,52 @@ pub fn native_mtp_request_bytes_ring(
     row_capture: Option<(crate::GdnStateFormat, usize)>,
     batched_fill: bool,
 ) -> Option<u64> {
+    native_mtp_request_bytes_ring_with_pipeline(
+        config,
+        ring_config,
+        max_seq,
+        chunk_rows,
+        max_k,
+        row_capture,
+        batched_fill,
+        None,
+    )
+}
+
+/// [`native_mtp_request_bytes`] sized for the pipeline that the attached
+/// bundle actually uses. Pass `false` when auto refused the paired pipeline.
+/// Automatic context reduction does not shrink the attached prefill chunk.
+pub fn native_mtp_request_bytes_for_pipeline(
+    config: &crate::Qwen4Config,
+    chunk_rows: usize,
+    max_k: usize,
+    row_capture: Option<(crate::GdnStateFormat, usize)>,
+    batched_fill: bool,
+    npu_trunk_pipelined: bool,
+) -> Option<u64> {
+    native_mtp_request_bytes_ring_with_pipeline(
+        config,
+        config,
+        chunk_rows,
+        chunk_rows,
+        max_k,
+        row_capture,
+        batched_fill,
+        Some(npu_trunk_pipelined),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_mtp_request_bytes_ring_with_pipeline(
+    config: &crate::Qwen4Config,
+    ring_config: &crate::Qwen4Config,
+    max_seq: usize,
+    chunk_rows: usize,
+    max_k: usize,
+    row_capture: Option<(crate::GdnStateFormat, usize)>,
+    batched_fill: bool,
+    npu_trunk_pipelined: Option<bool>,
+) -> Option<u64> {
     native_mtp_request_allocation_sizes_ring(
         config,
         ring_config,
@@ -12227,6 +12274,7 @@ pub fn native_mtp_request_bytes_ring(
         max_k,
         row_capture,
         batched_fill,
+        npu_trunk_pipelined,
     )?
     .into_iter()
     .try_fold(0u64, |total, bytes| total.checked_add(bytes))
@@ -12255,6 +12303,7 @@ pub(crate) fn native_mtp_request_allocation_sizes(
         max_k,
         row_capture,
         batched_fill,
+        None,
     )
 }
 
@@ -12262,6 +12311,7 @@ pub(crate) fn native_mtp_request_allocation_sizes(
 /// (the trunk's own config) while the carries and the prompt-fill scratch stay under `config`.
 /// `ring_config` is `config` everywhere but an EP trunk-shard census, where the ring is the
 /// rank-local (half the value heads) one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn native_mtp_request_allocation_sizes_ring(
     config: &crate::Qwen4Config,
     ring_config: &crate::Qwen4Config,
@@ -12270,22 +12320,24 @@ pub(crate) fn native_mtp_request_allocation_sizes_ring(
     max_k: usize,
     row_capture: Option<(crate::GdnStateFormat, usize)>,
     batched_fill: bool,
+    npu_trunk_pipelined: Option<bool>,
 ) -> Option<Vec<u64>> {
+    use hipfire_runtime::coproc::Mode;
     let rows = native_mtp_window_rows(max_k);
     let hidden_row = config
         .hc_count
         .checked_mul(config.hidden_size)?
         .checked_mul(std::mem::size_of::<f32>())?;
-    let verify_rows = crate::bundle::spec_hidden_capacity_rows(
-        rows.max(max_seq.min(chunk_rows)),
-        chunk_rows,
-        hipfire_runtime::coproc::Mode::from_config(
-            crate::npu_trunk::SWITCH,
-            hipfire_runtime::coproc::Mode::Auto,
-        )
-        .ok()
-            == Some(hipfire_runtime::coproc::Mode::On),
-    )?;
+    let hidden_rows = rows.max(max_seq.min(chunk_rows));
+    let verify_rows = match npu_trunk_pipelined {
+        Some(pipelined) => {
+            crate::bundle::spec_hidden_capacity_rows(hidden_rows, chunk_rows, pipelined)?
+        }
+        None => {
+            let mode = Mode::from_config(crate::npu_trunk::SWITCH, Mode::Auto).ok()?;
+            native_mtp_hidden_rows(config, hidden_rows, chunk_rows, mode)?
+        }
+    };
     let mut sizes = vec![
         u64::try_from(verify_rows.checked_mul(hidden_row)?).ok()?,
         u64::try_from(hidden_row).ok()?,
@@ -12312,6 +12364,19 @@ pub(crate) fn native_mtp_request_allocation_sizes_ring(
     }
     sizes.retain(|&bytes| bytes > 0);
     Some(sizes)
+}
+
+fn native_mtp_hidden_rows(
+    config: &crate::Qwen4Config,
+    rows: usize,
+    chunk: usize,
+    mode: hipfire_runtime::coproc::Mode,
+) -> Option<usize> {
+    // At census time the device and calibration checks can still refuse a pair.
+    let pairable = chunk == 8192
+        && (config.profile.is_flash_next() || config.profile.is_moe_35b())
+        && !mode.is_off();
+    crate::bundle::spec_hidden_capacity_rows(rows, chunk, pairable)
 }
 
 #[cfg(any(test, feature = "reference-parity"))]
@@ -12343,6 +12408,29 @@ mod tests {
 
     fn sum(sizes: &[u64]) -> u64 {
         sizes.iter().sum()
+    }
+
+    /// NPU auto reserves both hidden banks for a supported 8K chunk. The
+    /// final bundle can report one bank when the paired pipeline was refused.
+    #[test]
+    fn native_mtp_auto_reserve_covers_armed_and_refused_pipeline() {
+        let config = crate::Qwen4Config::from_nested_json(include_str!(
+            "../tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .expect("35B config");
+        use hipfire_runtime::coproc::Mode;
+        let reserve = |chunk, mode| native_mtp_hidden_rows(&config, chunk, chunk, mode).unwrap();
+        let allocation =
+            |armed| crate::bundle::spec_hidden_capacity_rows(8192, 8192, armed).unwrap();
+        assert_eq!(reserve(8192, Mode::Auto), allocation(true));
+        assert_eq!(reserve(8192, Mode::On), allocation(true));
+        assert_eq!(reserve(8192, Mode::Emulate), allocation(true));
+        assert_eq!(reserve(8192, Mode::Off), allocation(false));
+        assert_eq!(reserve(4096, Mode::Auto), 4096);
+        assert_eq!(
+            (allocation(true) - allocation(false)) * config.hc_count * config.hidden_size * 4,
+            256 << 20
+        );
     }
 
     /// The per-allocation request inventory is the byte query's own plan:

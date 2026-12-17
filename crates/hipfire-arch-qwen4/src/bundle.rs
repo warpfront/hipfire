@@ -2740,7 +2740,8 @@ impl Qwen4Bundle {
         self.execution.as_ref().map(|forward| forward.scratch.mode)
     }
 
-    pub(crate) fn npu_trunk_pipelined(&self) -> bool {
+    /// Whether the attached forward actually uses the NPU trunk pair pipeline.
+    pub fn npu_trunk_pipelined(&self) -> bool {
         self.execution
             .as_ref()
             .is_some_and(|f| f.npu_trunk_pipelined())
@@ -2823,11 +2824,10 @@ impl Qwen4Bundle {
             next,
             after: next.and_then(|next| self.session_boundary_after(next)),
         };
-        let planned = self
-            .execution
-            .as_ref()
-            .is_some_and(|f| f.npu_trunk_pair(position, end - position, chunk).is_some());
-        crate::gpu_forward::qwen4_prefill_segment_rows(position, end, chunk, boundaries, planned)
+        if let Some(forward) = &self.execution {
+            return forward.prefill_segment_rows(position, end, chunk, boundaries);
+        }
+        crate::gpu_forward::qwen4_prefill_segment_rows(position, end, chunk, boundaries, false)
     }
 
     fn spec_prefill_capacity(&self, chunk: usize) -> usize {
@@ -8920,8 +8920,8 @@ mod tests {
     }
 }
 
-/// The correctness twin retains one-chunk capture; only actual NPU pipelining
-/// needs simultaneous A/B hidden rows.
+/// Runtime allocation follows the loaded plan. The census reserves both banks
+/// for `auto`, which may be refused before the runtime attaches that plan.
 pub(crate) fn spec_hidden_capacity_rows(
     rows: usize,
     chunk: usize,
