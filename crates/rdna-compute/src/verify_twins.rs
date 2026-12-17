@@ -39,6 +39,7 @@ pub fn seg_twin_source(
     twin_define: &str,
     edits: &[(&str, &str)],
 ) -> HipResult<String> {
+    let src = kernels::lf_kernel_source(src);
     let entry = format!("extern \"C\" __global__ void {kernel}(");
     if src.matches(&entry).count() != 1 {
         return Err(seg_err(format!(
@@ -58,7 +59,8 @@ pub fn seg_twin_source(
         }
         body = body.replacen(from, to, 1);
     }
-    Ok(format!("#define {twin_define} 1\n{body}\n{SEG_TWINS_SRC}"))
+    let wrapper = kernels::lf_kernel_source(SEG_TWINS_SRC);
+    Ok(format!("#define {twin_define} 1\n{body}\n{wrapper}"))
 }
 
 /// The fp8 scalar-batched attention's two inner loops issue one dependent
@@ -296,5 +298,27 @@ impl Gpu {
                 b
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_twin_line_endings() {
+        kernels::exact_source_assembly_tests::check_twin_line_endings(
+            kernels::ATTENTION_FP8_E4M3_KV_BATCHED_SRC,
+            |src| {
+                seg_twin_source(
+                    src,
+                    "attention_fp8_e4m3_kv_batched",
+                    "HIPFIRE_SEGS_ATTN_FP8",
+                    ATTN_FP8_LOAD_EDITS,
+                )
+            },
+        );
+        let module = seg_twin_module_source(ATTN_FP8_KV_BATCHED_SEGS).unwrap();
+        assert!(!module.contains("\r\n"));
     }
 }

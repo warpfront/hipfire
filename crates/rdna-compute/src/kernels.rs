@@ -5078,7 +5078,7 @@ fn assemble_qwen4_moe_sym_check_gfx1100(src: &str) -> String {
 pub const QWEN4_MOE_SCATTER_STABLE_TOP10_SRC: &str =
     include_str!("../../../kernels/src/qwen4_moe_scatter_stable_top10.hip");
 /// Keep exact-text rewrites and their output independent of historical CRLF checkouts.
-fn lf_kernel_source(src: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn lf_kernel_source(src: &str) -> std::borrow::Cow<'_, str> {
     if src.contains("\r\n") {
         std::borrow::Cow::Owned(src.replace("\r\n", "\n"))
     } else {
@@ -5099,8 +5099,23 @@ fn strip_exact_arch_guard(src: &str, guard: &str) -> String {
 }
 
 #[cfg(test)]
-mod exact_source_assembly_tests {
+pub(crate) mod exact_source_assembly_tests {
     use super::*;
+
+    pub(crate) fn check_twin_line_endings(
+        src: &str,
+        assemble: impl Fn(&str) -> hip_bridge::HipResult<String>,
+    ) {
+        let lf = src.replace("\r\n", "\n");
+        let expected = assemble(&lf).unwrap();
+        assert!(!expected.contains("\r\n"), "wrapper must also use LF");
+        let crlf = lf.replace('\n', "\r\n");
+        // Rust-generated prefixes can be LF even when include_str! embeds CRLF.
+        let mixed = crlf.replacen("\r\n", "\n", 1);
+        assert_eq!(assemble(&crlf).unwrap(), expected);
+        assert_eq!(assemble(&mixed).unwrap(), expected);
+        assert!(assemble(&format!("{lf}\n{crlf}")).is_err());
+    }
 
     #[test]
     fn crlf_sources_produce_the_same_gfx1100_kernel_text() {
