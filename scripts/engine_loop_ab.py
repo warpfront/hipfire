@@ -1020,9 +1020,8 @@ def seal_self_test():
             p.stdin.write(b'{"type": "load"}\n')
             p.stdin.close()
             start = time.monotonic()
-            assert sealed_tape(d / "wire", "seal-self-test", start + SEAL_WAIT_S) == b"reply\n"
+            assert sealed_capture(d / "wire", "seal-self-test") == (b"reply\n", b'{"type": "load"}\n')
             assert time.monotonic() - start > 5, "the seal did not arrive late"
-            assert sealed_tape(d / "wire.in", "seal-self-test", start + SEAL_WAIT_S) == b'{"type": "load"}\n'
         # Fail closed: a seal that never arrives, another invocation, another digest.
         tape = d / "t.jsonl"
         tape.write_bytes(b"x\n")
@@ -1046,6 +1045,24 @@ def seal_self_test():
         refused("inv " + "0" * 64 + "\n", "digest differs")
         Path(f"{tape}.complete").write_text(f"inv {good}\n")
         assert sealed_tape(tape, "inv", time.monotonic()) == b"x\n"
+        # The two tapes share one wait: the output seal arrives at 0.6 s, the request seal never.
+        # A separate wait for each tape would end at 1.6 s, not at 1.0 s.
+        wire = d / "w.jsonl"
+        wire.write_bytes(b"y\n")
+        Path(f"{wire}.in").write_bytes(b"z\n")
+        seal = "inv " + hashlib.sha256(b"y\n").hexdigest() + "\n"
+        timer = threading.Timer(0.6, Path(f"{wire}.complete").write_text, [seal])
+        start = time.monotonic()
+        timer.start()
+        try:
+            sealed_capture(wire, "inv", wait=1.0)
+        except ValueError as err:
+            assert "w.jsonl.in: capture did not complete" in str(err), err
+        else:
+            raise AssertionError("a capture without a request seal was accepted")
+        finally:
+            timer.join()
+        assert 0.9 < time.monotonic() - start < 1.3, time.monotonic() - start
 
 
 def self_test():
@@ -2565,6 +2582,12 @@ def sealed_tape(path, invocation, deadline):
     return data
 
 
+def sealed_capture(wire, invocation, wait=SEAL_WAIT_S):
+    """Output and request tape of one capture, verified inside one shared wait."""
+    deadline = time.monotonic() + wait
+    return sealed_tape(wire, invocation, deadline), sealed_tape(Path(f"{wire}.in"), invocation, deadline)
+
+
 def parse_wire(cli, data):
     """Decode LF frames with the exact parser from the bench binary."""
     parsed = subprocess.run([cli, "__bench-parse-wire"], input=data, capture_output=True)
@@ -2958,9 +2981,7 @@ def read_conc_capture(wire, order, report, log, cli, backend, invocation, proven
         raise ValueError("invalid CLI planned prompt count")
     check_conc_report(report, backend)
     # Verify both retained byte sequences before replaying either.
-    deadline = time.monotonic() + SEAL_WAIT_S
-    output = sealed_tape(wire, invocation, deadline)
-    requests = sealed_tape(Path(f"{wire}.in"), invocation, deadline)
+    output, requests = sealed_capture(wire, invocation)
     inputs = parse_wire(cli, requests)
     submitted = wire_submissions(inputs)
     lines = parse_wire(cli, output)
