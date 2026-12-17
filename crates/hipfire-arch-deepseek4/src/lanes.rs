@@ -7,10 +7,13 @@
 use crate::deepseek4::{CompressorCachePlacement, DeepseekV4State};
 use crate::forward;
 use crate::spec_impl::Deepseek4Bundle;
-use hipfire_runtime::batch_exact::ExactAck;
-use hipfire_runtime::mesh_family::{DecodeOut, LanePick, LaneTransferError, MeshLanes};
+use hipfire_config::LaneRowExact;
+use hipfire_runtime::lane_store::{
+    LaneAlloc, LaneBackingPolicy, LaneDrafter, LaneEpoch, LaneStateFamily, LaneStore,
+};
+use hipfire_runtime::mesh_family::{DecodeOut, LanePick, LaneRows, LaneSlots, LaneTransferError};
 use hipfire_runtime::multi_gpu::Gpus;
-use hipfire_runtime::spec::Speculator;
+use hipfire_runtime::spec::{SpecTarget, Speculator};
 use rdna_compute::replay::{ReplayBackendRequest, ReplayController, ReplayState};
 use rdna_compute::scratch::scratch_growth_epoch;
 use rdna_compute::{DType, Gpu};
@@ -19,7 +22,6 @@ const MAX_LANES: usize = 64;
 
 struct Lane {
     state: DeepseekV4State,
-    tag: Option<u64>,
     // A drained AR tape names this state's buffers and the shared scratch at this epoch.
     tape: Option<(u64, ReplayController)>,
 }
@@ -69,9 +71,10 @@ impl Lane {
 }
 
 /// DeepSeek V4's independent autoregressive lane cache states.
+#[derive(Default)]
 pub struct Deepseek4Lanes {
     lanes: Vec<Lane>,
-    sampled: bool,
+    store: Option<LaneStore>,
 }
 
 impl Deepseek4Lanes {
@@ -79,6 +82,9 @@ impl Deepseek4Lanes {
         for lane in self.lanes {
             drop(lane.tape);
             lane.state.free_gpu(gpu);
+        }
+        if let Some(store) = self.store {
+            store.free_gpu(gpu);
         }
     }
 }
@@ -110,26 +116,30 @@ impl Deepseek4Bundle {
         self.state.compressor_cache_placement == CompressorCachePlacement::Replicated
             && self.state.compressor_cache_dtype == DType::F32
     }
+}
 
-    pub fn stage_engine_lanes(
+impl LaneStateFamily for Deepseek4Bundle {
+    fn lane_slots(&self, _gpu: &mut Gpu, _n: usize) -> Result<LaneSlots, String> {
+        // G9 owns the SWA, compressor and indexer buffers in each descriptor.
+        Ok(LaneSlots {
+            arenas: Vec::new(),
+            lane_capacity: self.config.max_position_embeddings,
+        })
+    }
+
+    fn alloc_lane_state(
         &mut self,
         gpu: &mut Gpu,
         n: usize,
-        sampled: bool,
-        drafter: Option<&mut dyn Speculator>,
-    ) -> Result<(), String> {
-        if self.lanes.is_some() {
-            return Err("DeepSeek V4 engine lanes are already staged".into());
-        }
-        if drafter.is_some() {
-            return Err("DeepSeek V4 engine lanes do not support speculation".into());
-        }
+        _slots: &LaneSlots,
+        exact: LaneRowExact,
+    ) -> Result<LaneAlloc, String> {
         if !(2..=MAX_LANES).contains(&n) {
             return Err(format!(
                 "DeepSeek V4 lane count {n} outside 2..={MAX_LANES}"
             ));
         }
-        if hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off {
+        if exact != LaneRowExact::Off {
             return Err("DeepSeek V4 engine lanes require serve.batch_exact=off".into());
         }
         if !gpu.arch_caps.is_gfx1151() || gpu.graphs.capture_mode || !self.replicated_f32_cache() {
@@ -155,94 +165,60 @@ impl Deepseek4Bundle {
             state.compressor_cache_dtype = self.state.compressor_cache_dtype;
             state.compressor_cache_access_devices = self.state.compressor_cache_access_devices;
             state.compressor_cache_access_count = self.state.compressor_cache_access_count;
-            lanes.push(Lane {
-                state,
-                tag: None,
-                tape: None,
-            });
+            lanes.push(Lane { state, tape: None });
         }
-        self.lanes = Some(Deepseek4Lanes { lanes, sampled });
-        Ok(())
-    }
-
-    pub fn engine_lanes_sampled(&self) -> Option<bool> {
-        self.lanes.as_ref().map(|lanes| lanes.sampled)
-    }
-
-    pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
-        self.lanes
-            .as_ref()
-            .map(|lanes| ExactAck::of(lanes.sampled, row_budget, |_, _, _| false))
-    }
-}
-
-impl MeshLanes for Deepseek4Bundle {
-    fn lane_capacity(&self) -> usize {
-        self.lanes.as_ref().map_or(0, |lanes| lanes.lanes.len())
-    }
-
-    fn free_lanes(&self) -> usize {
-        self.lanes.as_ref().map_or(0, |lanes| {
-            lanes.lanes.iter().filter(|lane| lane.tag.is_none()).count()
+        self.lanes.lanes = lanes;
+        Ok(LaneAlloc {
+            policy: LaneBackingPolicy::DescriptorSwap,
+            shared: true,
         })
     }
 
-    fn lane_rows(&self) -> usize {
-        self.lane_capacity()
+    fn free_lane_state(&mut self, gpu: &mut Gpu) {
+        std::mem::take(&mut self.lanes).free_gpu(gpu);
+    }
+
+    fn lane_store(&self) -> Option<&LaneStore> {
+        self.lanes.store.as_ref()
+    }
+
+    fn lane_store_mut(&mut self) -> &mut Option<LaneStore> {
+        &mut self.lanes.store
     }
 
     fn keeps_records(&self) -> bool {
         true
     }
 
-    fn park(
+    fn transfer_to_lane(
         &mut self,
         gpus: &mut Gpus,
-        tag: u64,
+        lane: usize,
+        rows: usize,
         prompt: &[u32],
         ran: &[u32],
-        _seed: u32,
-        _remaining: usize,
     ) -> std::result::Result<(), LaneTransferError> {
+        if rows != prompt.len() + ran.len() {
+            return Err(LaneTransferError::Refused(format!(
+                "DeepSeek V4 lane transfer of {rows} rows needs their tokens"
+            )));
+        }
         let gpu = device(gpus)?;
-        let position = prompt.len().checked_add(ran.len()).ok_or_else(|| {
-            LaneTransferError::Refused("DeepSeek V4 lane position overflow".into())
-        })?;
-        if u64::try_from(position).ok() != Some(self.state.n_tokens) {
-            return Err(LaneTransferError::Refused(format!(
-                "DeepSeek V4 park: resident state has {} tokens, expected {position}",
-                self.state.n_tokens
-            )));
-        }
-        let lanes = self.lanes.as_mut().ok_or_else(|| {
-            LaneTransferError::Refused("no DeepSeek V4 engine lanes staged".into())
-        })?;
-        if lanes.lanes.iter().any(|lane| lane.tag == Some(tag)) {
-            return Err(LaneTransferError::Refused(format!(
-                "DeepSeek V4 lane tag {tag} is already active"
-            )));
-        }
-        let lane = lanes
-            .lanes
-            .iter_mut()
-            .find(|lane| lane.tag.is_none())
-            .ok_or_else(|| LaneTransferError::Refused("no free DeepSeek V4 engine lane".into()))?;
-
+        let lane = self.lanes.lanes.get_mut(lane).ok_or("invalid G9 lane")?;
         self.state.live_tokens.clear();
-        self.state.live_tokens.reserve(position);
+        self.state.live_tokens.reserve(prompt.len() + ran.len());
         self.state.live_tokens.extend_from_slice(prompt);
         self.state.live_tokens.extend_from_slice(ran);
         lane.swap_resident(gpu, &mut self.state);
-        lane.tag = Some(tag);
         self.state.n_tokens = 0;
         self.state.live_tokens.clear();
         Ok(())
     }
 
-    fn unpark(
+    fn transfer_to_resident(
         &mut self,
         gpus: &mut Gpus,
-        tag: u64,
+        lane: usize,
         tokens: &[u32],
         drafter: Option<&mut dyn Speculator>,
     ) -> std::result::Result<(), LaneTransferError> {
@@ -252,112 +228,113 @@ impl MeshLanes for Deepseek4Bundle {
             ));
         }
         let gpu = device(gpus)?;
-        let lanes = self.lanes.as_mut().ok_or_else(|| {
-            LaneTransferError::Refused("no DeepSeek V4 engine lanes staged".into())
-        })?;
-        let lane = lanes
-            .lanes
-            .iter_mut()
-            .find(|lane| lane.tag == Some(tag))
-            .ok_or_else(|| {
-                LaneTransferError::Refused(format!("no DeepSeek V4 lane holds {tag}"))
-            })?;
-        if usize::try_from(lane.state.n_tokens).ok() != Some(tokens.len())
-            || lane.state.live_tokens != tokens
-        {
-            return Err(LaneTransferError::Refused(format!(
-                "DeepSeek V4 lane {tag} does not hold exactly {} cached tokens",
-                tokens.len()
-            )));
+        let lane = self.lanes.lanes.get_mut(lane).ok_or("invalid G9 lane")?;
+        if lane.state.n_tokens != tokens.len() as u64 || lane.state.live_tokens != tokens {
+            return Err(LaneTransferError::Refused(
+                "DeepSeek V4 requires the full cached token sequence".into(),
+            ));
         }
 
         lane.swap_resident(gpu, &mut self.state);
         lane.state.n_tokens = 0;
         lane.state.live_tokens.clear();
-        lane.tag = None;
         Ok(())
     }
 
-    fn step_lanes(
+    /// DeepSeek V4 lanes run no speculative windows: staging with a drafter fails.
+    fn runs_windows(&self) -> bool {
+        false
+    }
+
+    fn fork_drafter(
+        &self,
+        _gpu: &mut Gpu,
+        _spec: &mut dyn Speculator,
+    ) -> Result<Box<dyn LaneDrafter>, String> {
+        Err("DeepSeek V4 engine lanes do not support speculation".into())
+    }
+
+    fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {
+        unreachable!("DeepSeek V4 engine lanes run no speculative windows (runs_windows is false)")
+    }
+
+    fn verify_lanes(
         &mut self,
+        _gpu: &mut Gpu,
+        _tokens: &[u32],
+        _rows: &LaneRows<'_>,
+        _picks: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        Err("DeepSeek V4 engine lanes do not support speculation".into())
+    }
+}
+
+impl LaneEpoch for Deepseek4Bundle {
+    fn resident_position(&self) -> usize {
+        self.state.n_tokens as usize
+    }
+
+    fn device_head_vocab(&self) -> Option<usize> {
+        // The typed G9 forward returns host logits, including for greedy rows.
+        None
+    }
+
+    fn run_lane_step(
+        &mut self,
+        store: &LaneStore,
         gpus: &mut Gpus,
+        indices: &[usize],
         rows: &[(u64, u32, LanePick)],
     ) -> Result<Vec<DecodeOut>, String> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
         let gpu = device(gpus).map_err(|error| error.to_string())?;
-        let lanes = self
-            .lanes
-            .as_mut()
-            .ok_or("no DeepSeek V4 engine lanes staged")?;
+        let lanes = &mut self.lanes.lanes;
         let pbs = self
             .pbs
             .as_mut()
             .ok_or("DeepSeek V4 lane scratch is missing")?;
-        let width = lanes.lanes.len();
-        if rows.len() > width {
+        if indices.len() != rows.len() || rows.len() > lanes.len() {
             return Err("DeepSeek V4 epoch exceeds the staged lane count".into());
         }
 
         // Take each state once, in scheduler order. A duplicate tag cannot alias a row.
         let mut available: [Option<&mut Lane>; MAX_LANES] = [const { None }; MAX_LANES];
-        for (slot, lane) in available.iter_mut().zip(&mut lanes.lanes) {
+        for (slot, lane) in available.iter_mut().zip(lanes) {
             *slot = Some(lane);
         }
         let mut tokens = [0; MAX_LANES];
         let mut states = Vec::with_capacity(rows.len());
-        for (i, &(tag, token, _)) in rows.iter().enumerate() {
-            let lane = available[..width]
-                .iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|lane| lane.tag == Some(tag)))
+        for (i, (&index, &(_, token, _))) in indices.iter().zip(rows).enumerate() {
+            let lane = available
+                .get_mut(index)
                 .and_then(Option::take)
-                .ok_or_else(|| format!("missing or duplicate DeepSeek V4 lane {tag}"))?;
-            if lane.state.n_tokens != lane.state.live_tokens.len() as u64 {
-                return Err(format!("DeepSeek V4 lane {tag} has stale token metadata"));
+                .ok_or("invalid or duplicate DeepSeek V4 lane")?;
+            if lane.state.n_tokens != store.position(index) as u64
+                || lane.state.live_tokens.len() != store.position(index)
+            {
+                return Err(format!("DeepSeek V4 lane {index} has a stale position"));
             }
             // The row forward can grow compressor buffers while its AR tape is parked.
             lane.tape = None;
             tokens[i] = token;
             states.push(&mut lane.state);
         }
-        let result = forward::forward_lane_rows(
+        let logits = forward::forward_lane_rows(
             &self.config,
             &self.weights,
             &mut states,
             gpu,
             pbs,
             &tokens[..rows.len()],
-        );
-        match result {
-            Ok(logits) if logits.len() == rows.len() => {
-                for (state, &(_, token, _)) in states.into_iter().zip(rows) {
-                    state.live_tokens.push(token);
-                }
-                Ok(logits.into_iter().map(DecodeOut::Logits).collect())
-            }
-            failed => {
-                // A failed dispatch can leave partial writes in every active cache.
-                for &(tag, _, _) in rows {
-                    self.free_lane(tag);
-                }
-                Err(failed
-                    .err()
-                    .unwrap_or_else(|| "wrong DeepSeek V4 logits row count".into()))
-            }
+        )?;
+        if logits.len() != rows.len() {
+            return Err("wrong DeepSeek V4 logits row count".into());
         }
-    }
-
-    fn free_lane(&mut self, tag: u64) {
-        if let Some(lane) = self
-            .lanes
-            .as_mut()
-            .and_then(|lanes| lanes.lanes.iter_mut().find(|lane| lane.tag == Some(tag)))
-        {
-            lane.tag = None;
-            lane.state.n_tokens = 0;
-            lane.state.live_tokens.clear();
-            lane.state.ar_forward_warmed_up = false;
+        for (state, &(_, token, _)) in states.into_iter().zip(rows) {
+            state.live_tokens.push(token);
         }
+        Ok(logits.into_iter().map(DecodeOut::Logits).collect())
     }
 }

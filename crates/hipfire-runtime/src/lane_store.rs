@@ -4,13 +4,12 @@
 
 //! The engine loop's lane store (HIPF-917 F1): one [`MeshLanes`] over every
 //! family that allocates and moves its lane state ([`LaneStateFamily`]) and
-//! binds lane epochs ([`EpochInput::lanes`]).
+//! supplies a lane epoch ([`LaneEpoch`]).
 //!
-//! The runtime owns which request holds which lane, each lane's position,
-//! the split of a step's rows into one shared forward and the row-exact rows
-//! (`serve.batch_exact`), the epoch shape of the backing policy, and the
-//! head rows. The family owns its lane buffers, the moves of request state
-//! into and out of a lane, and the kernels of each [`EpochRecipe`].
+//! The runtime owns request-to-lane assignment and positions. The mesh adapter
+//! also splits shared and row-exact steps and manages optional device head
+//! rows; another [`LaneEpoch`] can run its typed forward directly. Families
+//! own lane buffers and request-state transfers.
 
 use crate::batch_exact::{
     class_row_exact, decode_lane_row_exact, ExactAck, LanePhase, RequestClass,
@@ -53,9 +52,30 @@ pub struct LaneAlloc {
     pub shared: bool,
 }
 
-/// The lane-state hooks of a family on the runtime's [`MeshLanes`]: the
-/// family allocates and moves its lanes' state, the runtime runs the epochs.
-pub trait LaneStateFamily: MeshFamily {
+/// Runtime hooks for a lane epoch. A family may use the mesh adapter below
+/// or run typed lane forwards without implementing [`MeshFamily`].
+pub trait LaneEpoch {
+    /// Committed rows of the resident state.
+    fn resident_position(&self) -> usize;
+    /// Vocabulary size of the device head. `None` selects a host head, which
+    /// is supported only for shared, non-window DescriptorSwap lanes with
+    /// `serve.batch_exact` off.
+    fn device_head_vocab(&self) -> Option<usize>;
+    /// Run one step. `lanes` aligns with `rows` and contains no duplicates;
+    /// return one output per row in input order. Host-head failures release
+    /// participating tags; mesh failures keep the existing poisoned lanes.
+    fn run_lane_step(
+        &mut self,
+        store: &LaneStore,
+        gpus: &mut Gpus,
+        lanes: &[usize],
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Vec<DecodeOut>>;
+}
+
+/// Lane-state hooks for [`MeshLanes`]: the family allocates and moves state;
+/// [`LaneEpoch`] supplies each step.
+pub trait LaneStateFamily: LaneEpoch {
     /// Allocate the slot-owned bases. The store frees them after the
     /// family's non-owning views, including on a failed stage.
     fn lane_slots(&self, gpu: &mut Gpu, n: usize) -> Result<LaneSlots>;
@@ -74,12 +94,16 @@ pub trait LaneStateFamily: MeshFamily {
     fn lane_store(&self) -> Option<&LaneStore>;
     fn lane_store_mut(&mut self) -> &mut Option<LaneStore>;
     /// Move the resident rows (including a cached seed) into the free
-    /// lane. `Refused` leaves the resident state intact.
+    /// lane. `prompt` and `ran` are the tokens of the committed rows, for a
+    /// family that keeps them with its lane state. `Refused` leaves the
+    /// resident state intact.
     fn transfer_to_lane(
         &mut self,
         gpus: &mut Gpus,
         lane: usize,
         rows: usize,
+        prompt: &[u32],
+        ran: &[u32],
     ) -> std::result::Result<(), LaneTransferError>;
     /// Move lane `lane`, a prefix of `tokens`, back into the resident state
     /// as its live state (and its draft state into `drafter`). Only for
@@ -98,6 +122,12 @@ pub trait LaneStateFamily: MeshFamily {
     /// [`MeshLanes::keeps_records`].
     fn keeps_records(&self) -> bool {
         false
+    }
+    /// Whether the lanes can run speculative windows. A family that returns
+    /// `false` never gets a window pool: staging with a drafter fails, so the
+    /// window hooks below are never called.
+    fn runs_windows(&self) -> bool {
+        true
     }
     /// Fork the model-specific drafter. Token-only drafters need no family hook.
     fn fork_drafter(
@@ -133,6 +163,10 @@ pub fn stage_lanes<F: LaneStateFamily>(
     if family.lane_store().is_some() {
         return Err("engine lanes are already staged".into());
     }
+    if drafter.is_some() && !family.runs_windows() {
+        return Err("these engine lanes run no speculative windows".into());
+    }
+    let head_vocab = family.device_head_vocab();
     let exact = hipfire_config::qwen4_lane_row_exact();
     let slots = family.lane_slots(gpu, n)?;
     let mut alloc = match family.alloc_lane_state(gpu, n, &slots, exact) {
@@ -144,15 +178,20 @@ pub fn stage_lanes<F: LaneStateFamily>(
     };
     // A padded tile's `active_mask` holds 64 lanes.
     alloc.shared &= alloc.policy == LaneBackingPolicy::DescriptorSwap || n <= 64;
-    let vocab = family.vocab_size();
     let windows = if let Some(spec) = drafter {
-        match WindowPool::new(
-            family,
-            gpu,
-            spec,
-            n,
-            alloc.shared && exact == LaneRowExact::Off,
-        ) {
+        // Window lanes verify on the device head.
+        let pool = match head_vocab {
+            Some(vocab) => WindowPool::new(
+                family,
+                gpu,
+                spec,
+                n,
+                alloc.shared && exact == LaneRowExact::Off,
+                vocab,
+            ),
+            None => Err("window lanes require a device head".into()),
+        };
+        match pool {
             Ok(pool) => Some(pool),
             Err(error) => {
                 family.free_lane_state(gpu);
@@ -163,9 +202,17 @@ pub fn stage_lanes<F: LaneStateFamily>(
     } else {
         None
     };
+    if head_vocab.is_none() && !supports_host_head(alloc, exact) {
+        family.free_lane_state(gpu);
+        slots.free_gpu(gpu);
+        return Err(
+            "host lane heads require shared DescriptorSwap lanes with batch_exact off".into(),
+        );
+    }
+    let vocab = head_vocab.unwrap_or(0);
     finish_stage(
         (family, gpu, slots),
-        windows.is_some(),
+        windows.is_some() || head_vocab.is_none(),
         |(_, gpu, _), buffer| {
             let len = match buffer {
                 HeadBuffer::Logits => n * vocab,
@@ -185,12 +232,16 @@ pub fn stage_lanes<F: LaneStateFamily>(
                 slots,
                 sampled,
                 exact,
-                vocab,
+                vocab: head_vocab,
                 head,
                 windows,
             });
         },
     )
+}
+
+fn supports_host_head(alloc: LaneAlloc, exact: LaneRowExact) -> bool {
+    alloc.policy == LaneBackingPolicy::DescriptorSwap && alloc.shared && exact == LaneRowExact::Off
 }
 
 /// Load acknowledgement for the store's admitted classes and row budget.
@@ -226,15 +277,15 @@ impl LaneSlots {
     }
 }
 
-/// The runtime half of staged lanes: the lane table, the epoch policy and
-/// the head rows every epoch writes.
+/// The runtime half of staged lanes: the lane table, epoch policy, and
+/// optional device head rows every epoch writes.
 pub struct LaneStore {
     lanes: Vec<Lane>,
     alloc: LaneAlloc,
     slots: LaneSlots,
     sampled: bool,
     exact: LaneRowExact,
-    vocab: usize,
+    vocab: Option<usize>,
     head: Option<ArHead>,
     windows: Option<WindowPool>,
 }
@@ -255,14 +306,14 @@ enum HeadBuffer {
 /// Once views exist, only publication or the final release can consume the bases.
 fn finish_stage<C, T, E: std::fmt::Debug>(
     mut state: C,
-    windows: bool,
+    headless: bool,
     mut allocate: impl FnMut(&mut C, HeadBuffer) -> Result<T, E>,
     free_logits: impl FnOnce(&mut C, T),
     free_views: impl FnOnce(&mut C),
     free_bases: impl FnOnce(C),
     publish: impl FnOnce(C, Option<ArHead<T>>),
 ) -> Result<()> {
-    if windows {
+    if headless {
         publish(state, None);
         return Ok(());
     }
@@ -340,6 +391,18 @@ impl LaneStore {
             .ok_or_else(|| format!("no engine lane holds request {tag}"))
     }
 
+    fn resolve_lanes(&self, rows: &[(u64, u32, LanePick)]) -> Result<Vec<usize>> {
+        let mut lanes = Vec::with_capacity(rows.len());
+        for &(tag, ..) in rows {
+            let lane = self.lane_of(tag)?;
+            if lanes.contains(&lane) {
+                return Err(format!("lane {lane} appears more than once in a step"));
+            }
+            lanes.push(lane);
+        }
+        Ok(lanes)
+    }
+
     pub fn position(&self, lane: usize) -> usize {
         self.lanes[lane].position
     }
@@ -355,32 +418,71 @@ impl LaneStore {
         self.lanes.iter().filter(|lane| lane.tag.is_none()).count()
     }
 
+    fn park_lane_index(&self, tag: u64) -> std::result::Result<usize, LaneTransferError> {
+        if self.lanes.iter().any(|lane| lane.tag == Some(tag)) {
+            return Err(LaneTransferError::Refused(format!(
+                "request {tag} already holds an engine lane"
+            )));
+        }
+        self.lanes
+            .iter()
+            .position(|lane| lane.tag.is_none())
+            .ok_or_else(|| LaneTransferError::Refused("no free engine lane".into()))
+    }
+
     fn release(&mut self, tag: u64) {
         if let Some(lane) = self.lanes.iter_mut().find(|lane| lane.tag == Some(tag)) {
             *lane = Lane::default();
         }
     }
 
-    /// One step of `rows` (`(tag, token, pick)`, each lane once) on
-    /// `family`: the shared rows as one [`EpochRecipe::LaneRows`] epoch, the
-    /// rest as one [`EpochRecipe::ExactLaneRows`] epoch, in that order.
-    fn step<F: MeshFamily + ?Sized>(
+    /// Step `rows` once per lane. Resolve tags before dispatch and commit
+    /// positions only after a complete result in input order.
+    fn step<F: LaneEpoch + ?Sized>(
         &mut self,
         family: &mut F,
         gpus: &mut Gpus,
         rows: &[(u64, u32, LanePick)],
     ) -> Result<Vec<DecodeOut>> {
+        let lanes = self.resolve_lanes(rows)?;
+        let result = family.run_lane_step(self, gpus, &lanes, rows);
+        let outs = match result {
+            Ok(outs) if outs.len() == rows.len() => outs,
+            failed => {
+                if self.vocab.is_none() {
+                    // A host forward may have written any of its rows before it failed.
+                    for &lane in &lanes {
+                        self.lanes[lane] = Lane::default();
+                    }
+                }
+                return Err(failed
+                    .err()
+                    .unwrap_or_else(|| "wrong lane output count".into()));
+            }
+        };
+        for &lane in &lanes {
+            self.lanes[lane].position += 1;
+        }
+        Ok(outs)
+    }
+
+    fn mesh_step<F: MeshFamily + ?Sized>(
+        &self,
+        family: &mut F,
+        gpus: &mut Gpus,
+        lanes: &[usize],
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Vec<DecodeOut>> {
         let head = self.head.as_ref().ok_or("window lanes have no AR head")?;
-        let lanes = rows
-            .iter()
-            .map(|&(tag, ..)| self.lane_of(tag))
-            .collect::<Result<Vec<_>>>()?;
+        let vocab = self
+            .vocab
+            .ok_or("mesh lane step has no device head vocabulary")?;
         let mut picks: Vec<LanePick> = rows.iter().map(|row| row.2).collect();
         let (shared, exact) = plan_step(
             self.alloc.policy,
             self.alloc.shared,
             self.exact,
-            &lanes,
+            lanes,
             &picks,
         );
         let mut outs: Vec<Option<DecodeOut>> = rows.iter().map(|_| None).collect();
@@ -449,7 +551,7 @@ impl LaneStore {
                 Vec::new()
             };
             let logits = if want_logits {
-                gpu.download_f32(&head.logits.try_sub_offset(0, n * self.vocab)?)
+                gpu.download_f32(&head.logits.try_sub_offset(0, n * vocab)?)
                     .map_err(|e| format!("lane logits readback: {e:?}"))?
             } else {
                 Vec::new()
@@ -457,16 +559,31 @@ impl LaneStore {
             for (&i, &row) in members.iter().zip(&tile_rows) {
                 outs[i] = Some(match picks[row] {
                     LanePick::Top1 => DecodeOut::Top1(top1[row]),
-                    _ => {
-                        DecodeOut::Logits(logits[row * self.vocab..(row + 1) * self.vocab].to_vec())
-                    }
+                    _ => DecodeOut::Logits(logits[row * vocab..(row + 1) * vocab].to_vec()),
                 });
             }
         }
-        for &lane in &lanes {
-            self.lanes[lane].position += 1;
-        }
         Ok(outs.into_iter().flatten().collect())
+    }
+}
+
+impl<F: MeshFamily + ?Sized> LaneEpoch for F {
+    fn resident_position(&self) -> usize {
+        self.position()
+    }
+
+    fn device_head_vocab(&self) -> Option<usize> {
+        Some(self.vocab_size())
+    }
+
+    fn run_lane_step(
+        &mut self,
+        store: &LaneStore,
+        gpus: &mut Gpus,
+        lanes: &[usize],
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Vec<DecodeOut>> {
+        store.mesh_step(self, gpus, lanes, rows)
     }
 }
 
@@ -540,28 +657,31 @@ fn run_lane_epoch<F: MeshFamily + ?Sized>(
     })
 }
 
-/// Move the resident request, `position` rows in, into a free lane as
-/// `tag`, with `seed` its next row.
+/// Move the resident state after `prompt` and `ran` into a free lane as `tag`,
+/// with `seed` its next row.
 fn park_lane<F: LaneStateFamily + ?Sized>(
     family: &mut F,
     gpus: &mut Gpus,
     tag: u64,
-    position: usize,
+    prompt: &[u32],
+    ran: &[u32],
     seed: u32,
     window: Option<(&mut dyn Speculator, &[u32])>,
 ) -> std::result::Result<(), LaneTransferError> {
-    if family.position() != position {
+    let position = prompt.len().checked_add(ran.len()).ok_or_else(|| {
+        LaneTransferError::Refused("park: token count overflows lane position".into())
+    })?;
+    let resident_position = family.resident_position();
+    if resident_position != position {
         return Err(LaneTransferError::Refused(format!(
             "park: the resident state sits at {}, not after its {position} tokens",
-            family.position()
+            resident_position
         )));
     }
-    let store = family.lane_store().ok_or("no engine lanes staged")?;
-    let lane = store
-        .lanes
-        .iter()
-        .position(|lane| lane.tag.is_none())
-        .ok_or("no free engine lane")?;
+    let lane = family
+        .lane_store()
+        .ok_or("no engine lanes staged")?
+        .park_lane_index(tag)?;
     if let Some((spec, emitted)) = window {
         let pool = family
             .lane_store_mut()
@@ -571,7 +691,7 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
         let fork = &mut pool.drafters[lane];
         fork.park(one_owner(gpus)?, spec, emitted)?;
         let rows = position + usize::from(fork.cached_seed());
-        if let Err(error) = family.transfer_to_lane(gpus, lane, rows) {
+        if let Err(error) = family.transfer_to_lane(gpus, lane, rows, prompt, ran) {
             let pool = family
                 .lane_store_mut()
                 .as_mut()
@@ -581,12 +701,11 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
             return Err(error);
         }
     } else {
-        family.transfer_to_lane(gpus, lane, position)?;
+        family.transfer_to_lane(gpus, lane, position, prompt, ran)?;
     }
-    let store = family
-        .lane_store_mut()
-        .as_mut()
-        .ok_or("no engine lanes staged")?;
+    let store = family.lane_store_mut().as_mut().ok_or_else(|| {
+        LaneTransferError::Transferred("engine lane store disappeared after transfer".into())
+    })?;
     store.lanes[lane] = Lane {
         tag: Some(tag),
         position,
@@ -618,7 +737,7 @@ impl<F: LaneStateFamily> MeshLanes for F {
         seed: u32,
         _remaining: usize,
     ) -> std::result::Result<(), LaneTransferError> {
-        park_lane(self, gpus, tag, prompt.len() + ran.len(), seed, None)
+        park_lane(self, gpus, tag, prompt, ran, seed, None)
     }
 
     fn unpark(
@@ -638,9 +757,10 @@ impl<F: LaneStateFamily> MeshLanes for F {
             )));
         }
         self.transfer_to_resident(gpus, lane, tokens, drafter)?;
-        if let Some(store) = self.lane_store_mut() {
-            store.release(tag);
-        }
+        let store = self.lane_store_mut().as_mut().ok_or_else(|| {
+            LaneTransferError::Transferred("engine lane store disappeared after transfer".into())
+        })?;
+        store.release(tag);
         Ok(())
     }
 
@@ -686,9 +806,10 @@ impl<F: LaneStateFamily> MeshLanes for F {
         _remaining: usize,
         _request_class: RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
-        let seed = *emitted.last().ok_or("a window lane parks with its seed")?;
-        let position = prompt.len() + emitted.len() - 1;
-        park_lane(self, gpus, tag, position, seed, Some((drafter, emitted)))
+        let (&seed, ran) = emitted
+            .split_last()
+            .ok_or("a window lane parks with its seed")?;
+        park_lane(self, gpus, tag, prompt, ran, seed, Some((drafter, emitted)))
     }
 
     fn step_windows(&mut self, gpus: &mut Gpus, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
@@ -704,10 +825,39 @@ impl<F: LaneStateFamily> MeshLanes for F {
 
 #[cfg(test)]
 mod tests {
-    use super::{lane_rows_exact, plan_step, LaneBackingPolicy};
+    use super::{
+        lane_rows_exact, plan_step, Lane, LaneAlloc, LaneBackingPolicy, LaneSlots, LaneStore,
+        LaneTransferError,
+    };
     use crate::mesh_family::LanePick::{GreedyLogits, SampledLogits, SeededLogits, Top1};
     use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
     use LaneBackingPolicy::{ArenaCopy, DescriptorSwap};
+
+    fn store_with_tags(tags: &[Option<u64>]) -> LaneStore {
+        LaneStore {
+            lanes: tags
+                .iter()
+                .map(|&tag| Lane {
+                    tag,
+                    position: 0,
+                    seed: 0,
+                })
+                .collect(),
+            alloc: LaneAlloc {
+                policy: DescriptorSwap,
+                shared: true,
+            },
+            slots: LaneSlots {
+                arenas: Vec::new(),
+                lane_capacity: 0,
+            },
+            sampled: false,
+            exact: Off,
+            vocab: None,
+            head: None,
+            windows: None,
+        }
+    }
 
     #[test]
     fn stage_releases_views_before_bases_and_publishes_only_complete_stores() {
@@ -752,6 +902,42 @@ mod tests {
                 assert_eq!(allocations, 0);
             }
         }
+    }
+
+    #[test]
+    fn host_head_requires_shared_descriptor_lanes_with_exact_off() {
+        let alloc = LaneAlloc {
+            policy: DescriptorSwap,
+            shared: true,
+        };
+        assert!(super::supports_host_head(alloc, Off));
+        assert!(!super::supports_host_head(
+            LaneAlloc {
+                policy: ArenaCopy,
+                ..alloc
+            },
+            Off
+        ));
+        assert!(!super::supports_host_head(
+            LaneAlloc {
+                shared: false,
+                ..alloc
+            },
+            Off
+        ));
+        assert!(!super::supports_host_head(alloc, Greedy));
+    }
+
+    #[test]
+    fn lane_steps_reject_duplicate_rows_and_parks_reject_duplicate_tags() {
+        let store = store_with_tags(&[Some(7), None]);
+        assert!(store
+            .resolve_lanes(&[(7, 11, Top1), (7, 12, Top1)])
+            .is_err());
+        assert!(matches!(
+            store.park_lane_index(7),
+            Err(LaneTransferError::Refused(_))
+        ));
     }
 
     /// The `beta` Gemma 4 tile rule (HIPF-545, HIPF-1007 S4): sparse pairs

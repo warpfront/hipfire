@@ -1937,7 +1937,10 @@ impl<'a> Ctx<'a> {
                 }
                 None => Err("the load staged no engine lanes".to_string()),
             },
-            Place::Lane => self.lanes().map(|lanes| lanes.free_lane(live.tag)),
+            Place::Lane => match self.runner.quarantined() {
+                Some(reason) => Err(reason.to_owned()),
+                None => self.lanes().map(|lanes| lanes.free_lane(live.tag)),
+            },
             Place::Queued => Ok(()),
         };
         // Rolled back (or kept): the next request may take the resident state.
@@ -2588,7 +2591,16 @@ impl Batch for Ctx<'_> {
             .state
             .engine_lanes()
             .ok_or("the load staged no engine lanes")?
-            .step_lanes(gpus, &tagged)?;
+            .step_lanes(gpus, &tagged)
+            .inspect_err(|_| {
+                // G9 has no mesh ticket. A partial forward must drain before slot reuse.
+                if self.route == GenerationRoute::Deepseek4Ar {
+                    if let Err(error) = gpus.devices[0].hip.device_synchronize() {
+                        self.runner
+                            .quarantine(gpus, format!("G9 lane drain: {error:?}"));
+                    }
+                }
+            })?;
         Ok(outs
             .into_iter()
             .map(|out| match out {

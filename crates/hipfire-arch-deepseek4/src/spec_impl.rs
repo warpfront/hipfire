@@ -41,7 +41,7 @@ pub struct Deepseek4Bundle {
     pub state: DeepseekV4State,
     pub eos_tok: u32,
     pub pbs: Option<PrefillBatchScratch>,
-    pub lanes: Option<Deepseek4Lanes>,
+    pub lanes: Deepseek4Lanes,
 }
 
 /// Thin verify scratch for the DSpark `DsparkDrafter` path. It carries no GPU

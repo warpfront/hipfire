@@ -274,6 +274,8 @@ impl LaneStateFamily for MapleBundle {
         _gpus: &mut Gpus,
         lane: usize,
         _position: usize,
+        _prompt: &[u32],
+        _ran: &[u32],
     ) -> std::result::Result<(), LaneTransferError> {
         let staged = self.lanes.as_mut().ok_or("no maple engine lanes staged")?;
         let kv = staged

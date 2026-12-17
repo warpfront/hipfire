@@ -13328,7 +13328,7 @@ impl Carrier for Deepseek4Carrier {
                 state,
                 eos_tok,
                 pbs: Some(pbs),
-                lanes: None,
+                lanes: Default::default(),
             })),
             speculator,
             ..LoadedModel::skeleton(

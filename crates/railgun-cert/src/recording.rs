@@ -2404,7 +2404,7 @@ pub const SITES: &[Site] = &[
     },
     Site {
         file: "hipfire-arch-deepseek4/src/lanes.rs",
-        function: "stage_engine_lanes",
+        function: "alloc_lane_state",
         occurrences: 1,
         decisions: &["eager-only-refusals"],
     },

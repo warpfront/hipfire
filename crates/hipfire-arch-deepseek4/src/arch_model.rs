@@ -5,6 +5,7 @@
 //! `ArchModel` implementations for DeepSeek V4 bundles.
 
 use hipfire_runtime::arch_model::ArchModel;
+use hipfire_runtime::lane_store::{stage_lanes, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::MeshLanes;
 use hipfire_runtime::session_cache::SessionRoute;
@@ -104,14 +105,14 @@ impl ArchModel for Deepseek4Bundle {
     }
 
     fn engine_lanes_sampled(&self) -> Option<bool> {
-        Deepseek4Bundle::engine_lanes_sampled(self)
+        self.lane_store().map(LaneStore::sampled)
     }
 
     fn engine_lanes_exact(
         &self,
         row_budget: usize,
     ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
-        Deepseek4Bundle::engine_lanes_exact(self, row_budget)
+        self.lane_store().map(|store| store.rows_exact(row_budget))
     }
 
     fn stage_engine_lanes(
@@ -121,13 +122,11 @@ impl ArchModel for Deepseek4Bundle {
         sampled: bool,
         drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
     ) -> Option<Result<(), String>> {
-        Some(Deepseek4Bundle::stage_engine_lanes(
-            self, gpu, n, sampled, drafter,
-        ))
+        Some(stage_lanes(self, gpu, n, sampled, drafter))
     }
 
     fn engine_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
-        self.lanes.as_ref()?;
+        self.lane_store()?;
         Some(self)
     }
 
@@ -156,9 +155,7 @@ impl ArchModel for Deepseek4Bundle {
             lanes,
             ..
         } = *self;
-        if let Some(lanes) = lanes {
-            lanes.free_gpu(gpu);
-        }
+        lanes.free_gpu(gpu);
         state.free_gpu(gpu);
         weights.free_gpu(gpu);
         if let Some(pbs) = pbs {

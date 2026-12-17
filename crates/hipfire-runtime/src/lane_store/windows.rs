@@ -76,6 +76,7 @@ impl WindowPool {
         spec: &mut dyn Speculator,
         n: usize,
         shared: bool,
+        vocab: usize,
     ) -> Result<Self> {
         let mut pool = Self {
             drafters: Vec::with_capacity(n),
@@ -105,15 +106,16 @@ impl WindowPool {
                 WindowCapture::Hidden { dim } => gpu
                     .zeros(&[count * dim], DType::F32)
                     .map(|rows| Output::Hidden { rows, dim }),
-                WindowCapture::Picks => gpu
-                    .alloc_tensor(&[count * family.vocab_size()], DType::F32)
-                    .and_then(|logits| match gpu.alloc_tensor(&[count], DType::F32) {
-                        Ok(top1) => Ok(Output::Picks(ArHead { logits, top1 })),
-                        Err(error) => {
-                            let _ = gpu.free_tensor(logits);
-                            Err(error)
-                        }
-                    }),
+                WindowCapture::Picks => {
+                    gpu.alloc_tensor(&[count * vocab], DType::F32)
+                        .and_then(|logits| match gpu.alloc_tensor(&[count], DType::F32) {
+                            Ok(top1) => Ok(Output::Picks(ArHead { logits, top1 })),
+                            Err(error) => {
+                                let _ = gpu.free_tensor(logits);
+                                Err(error)
+                            }
+                        })
+                }
             };
             match output {
                 Ok(output) => pool.output = Some(output),
@@ -173,7 +175,7 @@ impl LaneStore {
             blocks.push((lane, k));
         }
         let shared = shares_verify(self.shared(), self.exact(), blocks.len(), count);
-        let resident = family.position();
+        let resident = family.resident_position();
         let mut windows = Vec::with_capacity(blocks.len());
         let capacity = if shared { count } else { 0 };
         let mut tokens = Vec::with_capacity(capacity);
@@ -322,7 +324,7 @@ mod tests {
             },
             sampled: false,
             exact: LaneRowExact::Off,
-            vocab: 16,
+            vocab: Some(16),
             head: None,
             windows: None,
         };
