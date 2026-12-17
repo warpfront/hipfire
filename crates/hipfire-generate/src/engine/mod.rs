@@ -150,22 +150,27 @@ pub fn load_admits_default_route(
 /// `None`) by [`auto_runs_engine`].
 pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>) {
     let lane_gated = model.is_some_and(|m| {
-        auto_runs_engine(m.gemma4().is_some(), m.qwen4().map(|b| &b.config.profile))
+        auto_runs_engine(
+            m.gemma4().is_some() || m.maple().is_some(),
+            m.qwen4().map(|b| &b.config.profile),
+        )
     });
     hipfire_runtime::config::set_engine_loop_auto(lane_gated);
 }
 
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
-/// HIPF-545/HIPF-700/HIPF-911) and Qwen4 Flash-Next (AR, native MTP, DFlash2;
-/// HIPF-522/HIPF-865). The lane gates ran on gfx1151 with Gemma 4 26B-A4B and
-/// packed Flash-Next `mq4-xts`; Björn approved the flip by family (HIPF-1016
-/// D1). Every other family (Qwen4-35B-A3B included) keeps its own loop until
-/// its lane gate passes.
+/// HIPF-545/HIPF-700/HIPF-911) and Maple-Preview (AR; HIPF-1284), passed as
+/// `family`, and Qwen4 Flash-Next (AR, native MTP, DFlash2; HIPF-522/HIPF-865).
+/// The lane gates ran on gfx1151 with Gemma 4 26B-A4B, packed Flash-Next
+/// `mq4-xts` and Maple-Preview `mq2lloydu`. Björn approved the Gemma 4 and
+/// Flash-Next flip by family (HIPF-1016 D1); the HIPF-1284 cutover admits
+/// Maple-Preview after its gates. Every other family (Qwen4-35B-A3B included)
+/// keeps its own loop until its lane gate passes.
 fn auto_runs_engine(
-    gemma4: bool,
+    family: bool,
     qwen4: Option<&hipfire_arch_qwen4::config::Qwen4Profile>,
 ) -> bool {
-    gemma4 || qwen4.is_some_and(|p| p.is_flash_next())
+    family || qwen4.is_some_and(|p| p.is_flash_next())
 }
 
 /// Decide the newly loaded model's loop ([`select_auto_loop`]), configure
@@ -1173,7 +1178,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_runs_engine_only_for_gemma4_and_qwen4_flash_next() {
+    fn auto_runs_engine_only_for_gemma4_maple_and_qwen4_flash_next() {
         use hipfire_arch_qwen4::config::{
             Qwen4EquationSource, Qwen4Profile as P, Qwen4SyntheticProfile,
         };
@@ -1187,7 +1192,7 @@ mod tests {
         for p in [P::Moe35bA3b, synthetic] {
             assert!(!auto_runs_engine(false, Some(&p)), "{p:?}");
         }
-        assert!(auto_runs_engine(true, None), "Gemma 4");
+        assert!(auto_runs_engine(true, None), "Gemma 4 or Maple-Preview");
         assert!(
             !auto_runs_engine(false, None),
             "Raon, Inkling-2-Mini and every other family"
