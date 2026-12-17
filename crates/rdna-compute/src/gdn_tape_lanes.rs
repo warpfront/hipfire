@@ -203,19 +203,7 @@ impl Gpu {
                 "gdn tape rollback: caller table buffer is too small",
             ));
         }
-        match self.active_stream.as_ref() {
-            Some(stream) => {
-                self.hip
-                    .memcpy_htod_async(&pre_table.buf, pre_bytes, stream)?;
-                self.hip
-                    .memcpy_htod_async(&gdn_table.buf, gdn_bytes, stream)?;
-                self.hip.stream_synchronize(stream)
-            }
-            None => {
-                self.hip.memcpy_htod(&pre_table.buf, pre_bytes)?;
-                self.hip.memcpy_htod(&gdn_table.buf, gdn_bytes)
-            }
-        }
+        self.upload_gdn_tables(&[(pre_table, pre_bytes), (gdn_table, gdn_bytes)])
     }
 
     /// Launch the preamble and Q8 recurrence over lane-major rows.
