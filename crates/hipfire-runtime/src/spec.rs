@@ -2517,7 +2517,10 @@ impl NgramCache {
     #[inline]
     pub fn predict(&self, a: u32, b: u32) -> Option<(u32, u32)> {
         let map = self.bigram.get(&(a, b))?;
-        let (&tok, &cnt) = map.iter().max_by_key(|(_, &c)| c)?;
+        // Equal counts take the lowest token: HashMap order differs per instance.
+        let (&tok, &cnt) = map
+            .iter()
+            .max_by_key(|&(&t, &c)| (c, std::cmp::Reverse(t)))?;
         if cnt >= self.min_count {
             Some((tok, cnt))
         } else {
@@ -2658,6 +2661,15 @@ impl PldMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ngram_ties_pick_the_lowest_token_in_every_cache() {
+        for _ in 0..32 {
+            let mut cache = NgramCache::new(1);
+            cache.observe_many(&[1, 2, 23, 1, 2, 22, 1, 2, 24]);
+            assert_eq!(cache.predict(1, 2), Some((22, 1)));
+        }
+    }
 
     #[test]
     fn dense_terminal_repair_keeps_only_rows_the_window_ran() {
