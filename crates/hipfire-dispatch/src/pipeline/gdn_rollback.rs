@@ -36,8 +36,10 @@ pub struct GdnRollbackLane<'a> {
     pub rounded: &'a [CopyRegion<'a>],
 }
 
-/// The verify rollback of every lane: the lanes share the geometry, the state format and
-/// `discard`, and never share a ring, a residual plane or a copy destination.
+/// Lanes share geometry, format and the `discard` output. Each lane needs exclusive
+/// writable scratch for `recurrence.table` and Q8Ef `recurrence.residuals`. These
+/// tables must not overlap each other, layer state, `discard` or any copy range.
+/// Lanes never share a ring, residual plane or copy destination.
 pub struct GdnRollbackOp<'a> {
     pub lanes: &'a [GdnRollbackLane<'a>],
     /// Scratch for the gfx942 F32 fallback, at least `[max keep, value_heads * 128]` F32.

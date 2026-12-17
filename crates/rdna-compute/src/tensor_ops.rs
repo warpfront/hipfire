@@ -25571,10 +25571,15 @@ mod gdn_q8ef_tests {
         assert!(op.validate_with_copies(&[ring_write], &[]).is_err());
         assert!(op.validate_with_copies(&[], &[ring_write]).is_err());
 
-        let validate = |layer: GatedDeltaRollbackLayer<'_>| {
+        for dst in [&table_a.buf, &residual_table_a.buf] {
+            let write = CopyRegion { dst, ..partial };
+            assert!(op.validate_with_copies(&[write], &[]).is_err());
+        }
+
+        let validate_lane = |layer: GatedDeltaRollbackLayer<'_>, main, residual| {
             let lane_b = GatedDeltaRollbackLane {
-                table: &table_b,
-                residuals: Some(&residual_table_b),
+                table: main,
+                residuals: Some(residual),
                 layers: std::slice::from_ref(&layer),
                 ..lane_a
             };
@@ -25584,7 +25589,15 @@ mod gdn_q8ef_tests {
             }
             .validate()
         };
-        validate(layer_b[0]).unwrap();
+        let validate_tables = |main, residual| validate_lane(layer_b[0], main, residual);
+        validate_tables(&table_b, &residual_table_b).unwrap();
+        assert!(validate_tables(&table_a, &residual_table_b).is_err());
+        assert!(validate_tables(&table_b, &residual_table_a).is_err());
+        let on_ring = table(0x200008, 16);
+        assert!(validate_tables(&on_ring, &residual_table_b).is_err());
+        assert!(validate_tables(&table_b, &on_ring).is_err());
+
+        let validate = |layer| validate_lane(layer, &table_b, &residual_table_b);
         assert!(validate(GatedDeltaRollbackLayer {
             recurrence: &recurrence_b,
             ring: &ring_a,
