@@ -24,10 +24,8 @@
 //!      compares output bits, then drops the window and requires the output
 //!      bits to change. A one-row lane takes the decode writer there, so only
 //!      block slabs must be BIT-equal.
-//!   2b. Q8: the slot rows are within `CPU_TOL` of an f64 CPU attention over
-//!      the lane's slab. When the one-sequence kernel is off by more than
-//!      `TOL` while the slot rows match the CPU, the line names the
-//!      one-sequence kernel as off and the case passes.
+//!      Q8 slot rows must also match f64 CPU attention over the lane's
+//!      slab within `CPU_TOL`.
 //!
 //! Checks of `Step::SandwichAttention` (Q8 projections on the Wide ladder):
 //!   3. attend-only (KV sharing, `kv_proj: None`): both arenas stay
@@ -848,18 +846,8 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             }
         }
     }
-    // With a CPU reference (Q8) it decides: the slot rows must match it, and a
-    // one-sequence kernel that is off it too is a finding of that kernel, not
-    // of the slot route. Without one, the one-sequence kernel is the reference.
-    let cpu_ok = cpu_slot <= CPU_TOL;
-    let seq_in_tol = seq_bits && finite && seq_abs <= TOL;
-    let hipf_1156 = gpu.arch == "gfx1151"
-        && tier == Tier::Q8
-        && (s.hd, s.nh, s.nkv, s.window) == (256, 16, 8, 0)
-        && matches!(lname, "verify4x4" | "mixed64");
-    let seq_ok =
-        !one_seq || seq_in_tol || (hipf_1156 && seq_bits && finite && cpu_ok && cpu_seq > CPU_TOL);
-    ok &= lane_bits && seq_ok && (tier != Tier::Q8 || cpu_ok);
+    let seq_ok = !one_seq || (seq_bits && finite && seq_abs <= TOL);
+    ok &= lane_bits && seq_ok && (tier != Tier::Q8 || cpu_slot <= CPU_TOL);
     println!(
         "  {} {:<11} {:<5} {lname:<9} rows {n:>2}: 1-lane bit-equal={lane_bits} | 1-seq {}{}",
         if ok { "PASS" } else { "FAIL" },
@@ -873,14 +861,7 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             "n/a (no one-sequence windowed kernel)".into()
         },
         if tier == Tier::Q8 {
-            format!(
-                " | cpu: slots max_abs={cpu_slot:.3e} 1-seq max_abs={cpu_seq:.3e}{}",
-                if !seq_in_tol && cpu_seq > CPU_TOL {
-                    " (ONE-SEQUENCE KERNEL OFF THE CPU REFERENCE)"
-                } else {
-                    ""
-                }
-            )
+            format!(" | cpu: slots max_abs={cpu_slot:.3e} 1-seq max_abs={cpu_seq:.3e}")
         } else {
             String::new()
         }
