@@ -2054,6 +2054,7 @@ mod hw_tests {
             None,
         )
         .unwrap();
+        dn.seal_streams(&mut gpu, rows).unwrap();
         let mut plain_rows = vec![download(&gpu, &s.logits, vocab)];
         let mut forced = Vec::new();
         for step in 0..GREEDY {
