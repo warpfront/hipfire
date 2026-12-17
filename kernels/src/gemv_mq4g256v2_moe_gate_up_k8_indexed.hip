@@ -170,13 +170,20 @@ extern "C" __global__ void HIPFIRE_MQ4V2_GATE_UP_KERNEL(
         const float pfx##0 = pfx##v0.x, pfx##1 = pfx##v0.y, pfx##2 = pfx##v0.z, pfx##3 = pfx##v0.w; \
         const float pfx##4 = pfx##v1.x, pfx##5 = pfx##v1.y, pfx##6 = pfx##v1.z, pfx##7 = pfx##v1.w
 
+    // The gfx1151 split BF16 kernel must reproduce this first rounding, not
+    // the compiler's choice of which multiply to contract (HIPF-1447).
+    #if defined(__gfx1151__) && defined(MQ4V2_GATE_UP_BF16RT)
+    #define FIRST_PAIR(w0, x0, w1, x1) __fmaf_rn(w0, x0, __fmul_rn(w1, x1))
+    #else
+    #define FIRST_PAIR(w0, x0, w1, x1) ((w0) * (x0) + (w1) * (x1))
+    #endif
     #define DOG_X8(gp, a, pfx) do { \
         unsigned int h = *(const unsigned int*)((gp) + hoff); \
         float sc = __half2float(__ushort_as_half((unsigned short)(h & 0xFFFFu))); \
         float zp = __half2float(__ushort_as_half((unsigned short)(h >> 16))); \
         unsigned int pk = *(const unsigned int*)((gp) + 8 + boff); \
-        (a) += (sc * (float)((pk) & 0xFu)         + zp) * pfx##0 \
-             + (sc * (float)(((pk) >> 4) & 0xFu)  + zp) * pfx##1 \
+        (a) += FIRST_PAIR(sc * (float)(pk & 0xFu) + zp, pfx##0, \
+                          sc * (float)((pk >> 4) & 0xFu) + zp, pfx##1) \
              + (sc * (float)(((pk) >> 8) & 0xFu)  + zp) * pfx##2 \
              + (sc * (float)(((pk) >> 12) & 0xFu) + zp) * pfx##3 \
              + (sc * (float)(((pk) >> 16) & 0xFu) + zp) * pfx##4 \
@@ -205,6 +212,7 @@ extern "C" __global__ void HIPFIRE_MQ4V2_GATE_UP_KERNEL(
         DOG_X8(gate_ptr + (g + 3) * 136, gacc3, xd);
         DOG_X8(up_ptr + (g + 3) * 136, uacc3, xd);
     }
+    #undef FIRST_PAIR
 
     // Tail: at most 3 groups; sequential load is fine.
     #define LOAD_X8(b) \

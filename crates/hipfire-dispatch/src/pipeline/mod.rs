@@ -36,8 +36,6 @@ pub mod slab_moe_decode;
 pub mod slab_route;
 pub mod slowlink_prefill;
 pub mod sp_layer;
-#[cfg(feature = "test-utils")]
-pub use moe_program::gu_screen;
 pub use moe_program::{
     execute_gated_ffn, execute_grouped_moe, grouped_moe_iu4_shape_admits, grouped_moe_site_tiers,
     grouped_qt44_gemm_prepared, grouped_qt44_gemm_tier, CastPolicy, CombineOrder, FfnActivation,
@@ -8602,10 +8600,6 @@ fn prefill_qt53_row_exact_gate_up_stage(
         .checked_mul(p.k_top)
         .and_then(|slots| slots.checked_mul(p.mi))
         .ok_or_else(|| DispatchError::Hip("qt53 row-exact gate/up extent overflows".into()))?;
-    #[cfg(feature = "test-utils")]
-    let incumbent_control = moe_program::gu_screen::incumbent_control();
-    #[cfg(not(feature = "test-utils"))]
-    let incumbent_control = false;
     if moe_program::qt53_row_exact_gate_up_split_rows_admits(
         &moe_program::Qt53RowExactGateUpSplitRowsFacts {
             is_gfx1151: gpu.arch_caps.is_gfx1151(),
@@ -8614,7 +8608,6 @@ fn prefill_qt53_row_exact_gate_up_stage(
             mi: p.mi,
             k_top: p.k_top,
             batch_size: p.batch_size,
-            incumbent_control,
         },
     ) {
         // Seed-matched split: each row's gate and up planes are bitwise the single-row paired

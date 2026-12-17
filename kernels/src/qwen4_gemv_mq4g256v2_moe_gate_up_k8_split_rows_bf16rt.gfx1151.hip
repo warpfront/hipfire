@@ -7,20 +7,16 @@
 //
 // The ABI and grid are the batched split kernel's
 // (qwen4_gemv_mq4g256v2_moe_gate_up_k8_indexed_batched.hip): grid (M, K_TOP, N), 32 threads,
-// one output row per wave, no LDS. The group dot is written the way the single-row paired
-// kernel (gemv_mq4g256v2_moe_gate_up_k8_indexed.hip) compiles on gfx1151, with the contraction
-// pinned by explicit __fmul_rn / __fmaf_rn so no toolchain change can move it:
+// one output row per wave, no LDS. Both planes use the paired BF16 kernel's
+// explicit first rounding on gfx1151:
 //
 //   w_i  = fma(scale, (float)nibble_i, zero)
-//   gate rows (row < M/2): e = w0*x0; e = fma(w1, x1, e); then fma terms 2..7 in order
-//   up rows:               e = w1*x1; e = fma(w0, x0, e); then fma terms 2..7 in order
+//   e = w1*x1; e = fma(w0, x0, e); then fma terms 2..7 in order
 //   acc[g & 3] += e; lane value (acc0 + acc1) + (acc2 + acc3); then shfl_down 16, 8, 4, 2, 1.
 //
 // Both stored values are rounded through BF16 once, in the store, with the expression of
 // kernels/src/bf16_round_trip.hip: each row equals one launch of
 // gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt for that row alone.
-//
-// The gate/up choice is block-uniform and taken once, outside the group loop.
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -106,8 +102,12 @@ extern "C" __global__ void gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt(
     const char* __restrict__ row_ptr = A + (long long)row * 8 * 136;
 
     float acc;
+    #ifdef MQ4V2_GU_SEED_CONTROL
+    // Lab negative control: the old split rounded term 0 first on gate only.
     if (row < mi) acc = split_rows_lane_dot<true>(row_ptr, x_row, tid);
-    else          acc = split_rows_lane_dot<false>(row_ptr, x_row, tid);
+    else
+    #endif
+    acc = split_rows_lane_dot<false>(row_ptr, x_row, tid);
     for (int offset = 16; offset > 0; offset >>= 1)
         acc += __shfl_down(acc, offset);
 

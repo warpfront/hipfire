@@ -3765,10 +3765,18 @@ pub fn gemv_mq4g256v2_moe_gate_up_k8_indexed_batched_src(is_gfx1151: bool) -> &'
 
 /// Seed-matched split gate/up of the Qwen4 35B-A3B few-row MoE stage on exact gfx1151
 /// (`gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt`): the batched split kernel's ABI and
-/// grid with the single-row paired kernel's per-stream dot (gate seeds on term 0, up on
-/// term 1, contraction pinned) and both stored values rounded through BF16 in the store.
+/// grid with term 1 rounded first on both planes, as in the paired BF16 kernel.
 pub const QWEN4_GEMV_MQ4G256V2_MOE_GATE_UP_K8_SPLIT_ROWS_BF16RT_GFX1151_SRC: &str = include_str!(
     "../../../kernels/src/qwen4_gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt.gfx1151.hip"
+);
+
+#[cfg(feature = "lab")]
+pub(crate) const GU_SEED_CONTROL_SRC: &str = concat!(
+    "#define MQ4V2_GU_SEED_CONTROL 1\n",
+    "#define gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt gu_seed_control\n",
+    include_str!(
+        "../../../kernels/src/qwen4_gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt.gfx1151.hip"
+    )
 );
 
 /// Qwen4 top-10 alias of the proven qt44 batched gate/up body.  The source

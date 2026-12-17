@@ -6020,8 +6020,6 @@ pub(super) struct Qt53RowExactGateUpSplitRowsFacts {
     pub(super) mi: usize,
     pub(super) k_top: usize,
     pub(super) batch_size: usize,
-    /// Lab control arm only (`gu_screen::incumbent_control`); false in every product build.
-    pub(super) incumbent_control: bool,
 }
 
 /// Pure admission of the seed-matched split gate/up launch: exact gfx1151, uniform MQ4G256V2
@@ -6030,34 +6028,12 @@ pub(super) struct Qt53RowExactGateUpSplitRowsFacts {
 pub(super) fn qt53_row_exact_gate_up_split_rows_admits(
     f: &Qt53RowExactGateUpSplitRowsFacts,
 ) -> bool {
-    !f.incumbent_control
-        && f.is_gfx1151
+    f.is_gfx1151
         && f.routed_gate_up == rdna_compute::DType::MQ4G256V2
         && f.gate_up_k == 2048
         && f.mi == 512
         && f.k_top == 8
         && (1..=8).contains(&f.batch_size)
-}
-
-/// Lab switch of the seed-matched split gate/up (UNION-GU-VERDICT section 2.4): the control arm
-/// of the exactness gates selects the incumbent batched split plus two round trips, which is
-/// known to differ from the single-row decode. Process-global on purpose, like `lab_route`: the
-/// acceptance runs are single-threaded and the product forward has no per-call lab argument.
-#[cfg(feature = "test-utils")]
-pub mod gu_screen {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static INCUMBENT_CONTROL: AtomicBool = AtomicBool::new(false);
-
-    /// Select the incumbent batched split plus two round trips (control arm) for the few-row
-    /// stage; `false` (the default) is the product selection.
-    pub fn set_incumbent_control(on: bool) {
-        INCUMBENT_CONTROL.store(on, Ordering::SeqCst);
-    }
-
-    pub fn incumbent_control() -> bool {
-        INCUMBENT_CONTROL.load(Ordering::SeqCst)
-    }
 }
 
 /// Whether a hipGraph capture is active (`graphs.capture_mode`, verify capture or
@@ -6816,7 +6792,6 @@ mod tests {
             mi: 512,
             k_top: 8,
             batch_size: 4,
-            incumbent_control: false,
         }
     }
 
@@ -6842,7 +6817,6 @@ mod tests {
         assert!(refused(|f| f.k_top = 4));
         assert!(refused(|f| f.batch_size = 0));
         assert!(refused(|f| f.batch_size = 9));
-        assert!(refused(|f| f.incumbent_control = true));
     }
 
     #[test]

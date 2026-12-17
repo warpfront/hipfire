@@ -11,6 +11,22 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
+/// Reproduce the old split gate seed without changing the route under test.
+#[cfg(feature = "lab")]
+pub mod gu_screen {
+    thread_local! {
+        static CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub fn set_incumbent_control(on: bool) {
+        CONTROL.set(on);
+    }
+
+    pub(super) fn incumbent_control() -> bool {
+        CONTROL.get()
+    }
+}
+
 /// Lower row bound of the Qwen4 lane WMMA route ([`Gpu::lane_wmma_applies`]); the upper
 /// bound is [`WIDE_VERIFY_MAX_ROWS`]. Measured on R9700 layer 4 cold: HC down/up and the dense BF16 rows beat the
 /// SIMT all-rows kernels from 16 rows; <= 8-row decode/verify keeps the bitwise SIMT path.
@@ -17368,11 +17384,17 @@ impl Gpu {
         }
         self.bind_thread()?;
         self.require_shipped_mq4_experts(WHAT)?;
-        self.ensure_kernel(
+        let (name, source) = (
             WHAT,
             kernels::QWEN4_GEMV_MQ4G256V2_MOE_GATE_UP_K8_SPLIT_ROWS_BF16RT_GFX1151_SRC,
-            WHAT,
-        )?;
+        );
+        #[cfg(feature = "lab")]
+        let (name, source) = if gu_screen::incumbent_control() {
+            ("gu_seed_control", kernels::GU_SEED_CONTROL_SRC)
+        } else {
+            (name, source)
+        };
+        self.ensure_kernel(name, source, name)?;
         let pp = expert_ptrs.buf.as_ptr();
         let ip = topk_indices.buf.as_ptr();
         let xp = x.buf.as_ptr();
@@ -17395,9 +17417,9 @@ impl Gpu {
         ];
         // Same 136 B/group stride as qt13, so the qt13 byte estimate is exact.
         let bytes = batch_size * k_top * (crate::profile::gemv_hfq4g256_bytes(m, k) + m * 4);
-        let timer = crate::profile::begin_timer(&self.hip, "gemv", WHAT, bytes);
+        let timer = crate::profile::begin_timer(&self.hip, "gemv", name, bytes);
         let result = self.launch_maybe_blob(
-            WHAT,
+            name,
             [m as u32, k_top as u32, batch_size as u32],
             [32, 1, 1],
             0,

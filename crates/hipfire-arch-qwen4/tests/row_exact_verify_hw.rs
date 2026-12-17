@@ -80,13 +80,12 @@ use hipfire_arch_qwen4::mtp_spec::{
 };
 use hipfire_arch_qwen4::wide_verify_oracle as oracle;
 use hipfire_arch_qwen4::{GdnStateFormat, Qwen4KvBackend};
-use hipfire_dispatch::pipeline::gu_screen;
 use hipfire_loader::{load_qwen4_rank, Qwen4RankShared, Qwen4SessionSeed};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::loader_api::{ModelSource, SpecLoadCfg};
 use hipfire_runtime::spec::{MtpDrafter, SpecRequestConfig, SpecScratch, SpecTarget};
 use hipfire_runtime::tokenizer::Tokenizer;
-use rdna_compute::{DType, Gpu, GpuTensor};
+use rdna_compute::{gemv::gu_screen, DType, Gpu, GpuTensor};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -1002,8 +1001,7 @@ impl Rig {
     }
 
     /// The grouped recipe (intent `Ordinary`, keys paused) must differ from AR on the fixture;
-    /// where the exact plan is the grouped program (gfx1151) the control is the incumbent
-    /// split gate/up (lab switch), whose seeds differ from the single-row decode.
+    /// on gfx1151 the lab control restores the old split's term-0 gate seed.
     fn g1_negative_control(&mut self, chain: &ArChain) {
         let incumbent = self.grouped_exact();
         gu_screen::set_incumbent_control(incumbent);

@@ -9,14 +9,14 @@
 //! (`gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt`), one per row, at the production geometry
 //! (M = 1024, K = 2048, 256 distinct experts, top-8), N = 1..=8.
 //!
-//! The CONTROL is the incumbent split (`gemv_mq4g256v2_moe_gate_up_k8_indexed_batched`) plus two
-//! `bf16_round_trip_f32` launches. It must differ from the reference in the gate plane and
-//! never in the up plane; otherwise the reference pin is wrong and the run proves nothing.
+//! The CONTROL is the candidate split with the incumbent term-0 gate order selected through the lab
+//! control switch, plus two `bf16_round_trip_f32` launches. It must differ from the paired reference
+//! in the gate plane and never in the up plane; otherwise the reference pin is wrong.
 //!
 //! The discriminator puts `x0 = 1 + 2^-23`, `x1 = -x0` and nibbles 3, 3 (scale 1, zero 0, so
 //! `w0 = w1 = 3`) at one unroll position at a time (both loop trips, groups 0..=3, lanes 0, 15,
-//! 16, 31): the paired kernel and the candidate store `34000000` (gate) / `b4000000` (up), the
-//! incumbent split stores `b4000000` in both planes.
+//! 16, 31): the paired kernel and candidate store `b4000000` in both planes; the control stores
+//! `34000000` in the gate plane and `b4000000` in the up plane.
 //!
 //! `#[ignore]`d: needs an exact gfx1151 device, no model files.
 //!
@@ -419,12 +419,11 @@ fn launch_candidate(gpu: &mut Gpu, w: &Weights, rig: &Rig, n: usize) {
     .expect("candidate launch");
 }
 
-/// The incumbent split + two bf16 round trips over the N live rows of each plane.
+/// The incumbent-order candidate split + two bf16 round trips over the N live rows of each plane.
 fn launch_control(gpu: &mut Gpu, w: &Weights, rig: &Rig, n: usize) {
-    gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_batched(
-        &w.gu_ptrs, &rig.idx, &rig.x, &rig.gate, &rig.up, M, HIDDEN, K_TOP, n,
-    )
-    .expect("control launch");
+    rdna_compute::gemv::gu_screen::set_incumbent_control(true);
+    launch_candidate(gpu, w, rig, n);
+    rdna_compute::gemv::gu_screen::set_incumbent_control(false);
     gpu.bf16_round_trip_f32(&rig.gate.sub_offset(0, n * PLANE))
         .expect("control rt gate");
     gpu.bf16_round_trip_f32(&rig.up.sub_offset(0, n * PLANE))
@@ -723,12 +722,12 @@ fn o1_discriminator_every_unroll_position_hw() {
         (
             "paired",
             &reference,
-            0x3400_0000u32,
+            0xB400_0000u32,
             0xB400_0000u32,
             &mut ref_ok,
         ),
-        ("candidate", &cand, 0x3400_0000, 0xB400_0000, &mut cand_ok),
-        ("incumbent", &ctrl, 0xB400_0000, 0xB400_0000, &mut ctrl_ok),
+        ("candidate", &cand, 0xB400_0000, 0xB400_0000, &mut cand_ok),
+        ("control", &ctrl, 0x3400_0000, 0xB400_0000, &mut ctrl_ok),
     ] {
         for r in 0..n {
             for s in 0..K_TOP {
@@ -747,7 +746,7 @@ fn o1_discriminator_every_unroll_position_hw() {
         }
     }
     eprintln!(
-        "discriminator: 32 positions; paired {ref_ok} words 34000000/b4000000, candidate {cand_ok} words 34000000/b4000000, incumbent split {ctrl_ok} words b4000000/b4000000"
+        "discriminator: 32 positions; paired {ref_ok} words b4000000/b4000000, candidate {cand_ok} words b4000000/b4000000, control {ctrl_ok} words 34000000/b4000000"
     );
 }
 
@@ -781,7 +780,7 @@ fn o1_split_rows_timing_hw() {
             let ids = scenario_ids(kind, n, 9);
             let xs: Vec<Vec<f32>> = (0..n).map(|l| make_x(9, l)).collect();
             load_inputs(&mut gpu, &rig, &ids, &xs);
-            for arm in ["paired x N", "incumbent split + 2 RT", "candidate"] {
+            for arm in ["paired x N", "term-0 gate control + 2 RT", "candidate"] {
                 let run = |gpu: &mut Gpu| match arm {
                     "paired x N" => {
                         for r in 0..n {
@@ -797,7 +796,7 @@ fn o1_split_rows_timing_hw() {
                             .unwrap();
                         }
                     }
-                    "incumbent split + 2 RT" => launch_control(gpu, &w, &rig, n),
+                    "term-0 gate control + 2 RT" => launch_control(gpu, &w, &rig, n),
                     _ => launch_candidate(gpu, &w, &rig, n),
                 };
                 for _ in 0..20 {

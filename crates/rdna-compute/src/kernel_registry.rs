@@ -5188,6 +5188,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 kernels::QWEN4_GEMV_MQ4G256V2_MOE_GATE_UP_K8_SPLIT_ROWS_BF16RT_GFX1151_SRC,
                 ["gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt"]
             );
+            #[cfg(feature = "lab")]
+            add!(
+                "gu_seed_control",
+                kernels::GU_SEED_CONTROL_SRC,
+                ["gu_seed_control"]
+            );
         }
         // The 35B-A3B verify window's few-row router + scatter on exact gfx1151: every row's wave64
         // exact router (as a device function) and the scatter in one launch, so it compiles before
