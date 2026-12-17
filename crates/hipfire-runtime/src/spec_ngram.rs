@@ -61,6 +61,9 @@ pub struct NgramDrafter {
     /// The rendered prompt, kept so PLD/bigram see the full context (prompt +
     /// emitted) — PLD's biggest wins are copies from the prompt.
     prompt: Vec<u32>,
+    /// Each prompt starts a fresh bigram cache. Engine lanes cannot see the
+    /// other requests' output, so their singleton reference must not see it.
+    request_local: bool,
 }
 
 impl NgramDrafter {
@@ -79,13 +82,23 @@ impl NgramDrafter {
             ngram: NgramCache::new(min_count),
             pld,
             prompt: Vec::new(),
+            request_local: false,
         }
+    }
+
+    /// Forget earlier requests' bigrams at every prompt (HIPF-1465).
+    pub fn request_local(mut self) -> Self {
+        self.request_local = true;
+        self
     }
 }
 
 impl BlockDrafter for NgramDrafter {
     fn prefill_seed(&mut self, prompt_tokens: &[u32]) {
         self.prompt.clear();
+        if self.request_local {
+            self.ngram = NgramCache::new(self.ngram.min_count);
+        }
         self.prompt.extend_from_slice(prompt_tokens);
         self.ngram.observe_many(prompt_tokens);
     }
@@ -174,7 +187,10 @@ pub(crate) fn fork_lane(spec: &mut dyn Speculator) -> Option<NgramLane> {
         return None;
     }
     Some(NgramLane {
-        drafter: NgramDrafter::new(chain.drafter.ngram.min_count, chain.block_size),
+        drafter: NgramDrafter {
+            request_local: chain.drafter.request_local,
+            ..NgramDrafter::new(chain.drafter.ngram.min_count, chain.block_size)
+        },
         history: Vec::new(),
         max_drafts: chain.block_size - 1,
     })
@@ -668,5 +684,27 @@ mod tests {
         lane.unpark_state(&mut restored);
         assert_eq!(restored.prompt, prompt);
         assert_eq!(restored.propose(&emitted, 8, 3), proposal);
+    }
+
+    #[test]
+    fn request_local_drafter_forgets_earlier_requests_after_a_park() {
+        // Two earlier requests teach (20, 21) -> 22 with min_count 2.
+        let teach = |d: &mut NgramDrafter| {
+            for _ in 0..2 {
+                d.prefill_seed(&[10]);
+                d.observe(&[20, 21], &[22]);
+            }
+            d.prefill_seed(&[30]);
+            d.propose(&[20, 21], 21, 3)
+        };
+        assert_eq!(teach(&mut NgramDrafter::new(2, 4)), [22]);
+
+        let mut singleton =
+            ChainSpeculator::new(NgramDrafter::new(2, 4).request_local(), 4, 64, false);
+        assert!(teach(&mut singleton.drafter).is_empty());
+        // A park swaps the lane's fresh drafter into the singleton.
+        let mut lane = fork_lane(&mut singleton).expect("n-gram chain forks to a lane");
+        lane.park_state(&mut singleton.drafter, &[21]);
+        assert!(teach(&mut singleton.drafter).is_empty());
     }
 }

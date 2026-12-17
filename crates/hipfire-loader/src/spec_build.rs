@@ -320,8 +320,14 @@ pub fn build_speculator(
         // so a temp>0 request only takes the sampled n-gram path where the target
         // can actually sample; elsewhere it routes to AR.
         let samples = matches!(arch_id, 5 | 6);
+        let mut drafter = NgramDrafter::new(min_count, block_size);
+        // Gemma 4 n-gram runs on engine lanes: no bigrams from other requests
+        // (Björn, HIPF-1465 D9).
+        if arch_id == 13 {
+            drafter = drafter.request_local();
+        }
         return Some(Box::new(ChainSpeculator::new(
-            NgramDrafter::new(min_count, block_size),
+            drafter,
             block_size,
             ctx_capacity,
             samples,
