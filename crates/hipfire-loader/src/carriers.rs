@@ -5080,6 +5080,22 @@ fn qwen4_ep_lane_request(
     })
 }
 
+fn qwen4_single_lane_reservation_slots(
+    batch: hipfire_runtime::loader_api::BatchLoadRequest,
+    backend: hipfire_arch_qwen4::Qwen4KvBackend,
+    gfx1100_35b: bool,
+) -> Option<usize> {
+    use hipfire_arch_qwen4::lane::{GFX1100_AR_LANE_MAX, MAX_LANES};
+    let cap = if gfx1100_35b {
+        GFX1100_AR_LANE_MAX
+    } else {
+        MAX_LANES
+    };
+    batch
+        .lanes()
+        .filter(|&lanes| backend == hipfire_arch_qwen4::Qwen4KvBackend::Vmm && lanes <= cap)
+}
+
 /// Device bytes a single-device Qwen4 load reserves for the continuous-batch lane store the
 /// daemon stages after it (`batch_staging::stage_qwen4_lanes`, topology `single`); `0` without a
 /// lane request ([`hipfire_runtime::loader_api::BatchLoadRequest::lanes`]) or off the VMM
@@ -5091,20 +5107,34 @@ fn qwen4_ep_lane_request(
 /// attaches the MTP head (`native_mtp`; a developer `serve.batch_spec=false` then stages the
 /// smaller AR store inside the reservation), no copy lane (single-card lanes stay copy-off).
 fn qwen4_single_lane_store_bytes(
+    gpu_caps: &rdna_compute::arch_caps::ArchCaps,
     shared: &Qwen4RankShared,
     config: &hipfire_arch_qwen4::Qwen4Config,
     state_format: hipfire_arch_qwen4::Qwen4StateFormat,
     chunk_rows: usize,
     native_mtp: bool,
 ) -> Result<u64, String> {
-    let Some(lanes) = shared.batch.lanes() else {
+    let gfx1100_35b = gpu_caps.is_gfx1100() && config.profile.is_moe_35b();
+    let Some(lanes) =
+        qwen4_single_lane_reservation_slots(shared.batch, shared.backend, gfx1100_35b)
+    else {
         return Ok(0);
     };
-    if shared.backend != hipfire_arch_qwen4::Qwen4KvBackend::Vmm {
+    // A store the lab route is already known to refuse must not shrink the expert budget.
+    // A loaded MTP head is fine when the daemon stages an AR-only store beside it.
+    if gfx1100_35b
+        && (!hipfire_arch_qwen4::lane::gfx1100_ar_lane_candidate(
+            gpu_caps,
+            config,
+            state_format,
+            shared.backend,
+            lanes,
+        ) || (native_mtp && shared.batch.spec_k.is_some()))
+    {
         return Ok(0);
     }
     let row_budget = hipfire_arch_qwen4::ep::ep_lane_row_budget(shared.batch.row_budget, lanes);
-    let spec_k = native_mtp.then(|| {
+    let spec_k = (native_mtp && !gfx1100_35b).then(|| {
         shared
             .max_k
             .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS - 1)
@@ -7823,6 +7853,7 @@ fn load_qwen4_rank_unscoped(
     // whichever comes second runs the device out of memory (cp9 j8160).
     let lane_store_bytes = if ep.is_none() && band.is_none() {
         qwen4_single_lane_store_bytes(
+            &ctx.gpu.arch_caps,
             shared,
             &config,
             state_format,
@@ -8200,6 +8231,7 @@ fn load_qwen4_rank_unscoped(
             )?;
             census.0 = census.0.saturating_add(overlay_extra_bytes).saturating_add(
                 qwen4_single_lane_store_bytes(
+                    &ctx.gpu.arch_caps,
                     shared,
                     &config,
                     state_format,
@@ -17999,7 +18031,7 @@ mod qwen4_slowlink_tests {
 
 #[cfg(test)]
 mod ep_lane_reservation_tests {
-    use super::qwen4_ep_lane_request;
+    use super::{qwen4_ep_lane_request, qwen4_single_lane_reservation_slots};
     use hipfire_arch_qwen4::Qwen4KvBackend;
     use hipfire_runtime::loader_api::BatchLoadRequest;
 
@@ -18047,6 +18079,20 @@ mod ep_lane_reservation_tests {
             spec_k: None,
             spec_copy: false,
         }
+    }
+
+    #[test]
+    fn refused_gfx1100_35b_slots_are_not_reserved() {
+        let slots = |n, gfx1100_35b| {
+            qwen4_single_lane_reservation_slots(
+                request(true, n, 4096),
+                Qwen4KvBackend::Vmm,
+                gfx1100_35b,
+            )
+        };
+        assert_eq!(slots(4, true), Some(4));
+        assert_eq!(slots(5, true), None);
+        assert_eq!(slots(5, false), Some(5));
     }
 
     #[test]
