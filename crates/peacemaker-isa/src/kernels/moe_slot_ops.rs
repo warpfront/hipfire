@@ -45,8 +45,8 @@
 //! `v_add_f32` adds the accumulator to the residual (loaded there) and the sum is
 //! stored. There is no mask select, no clamped or dummy load.
 //!
-//! The same module file also holds the v2 combine (`moe_down_combine_grouped_bf16in_v2_pm_gfx1201`,
-//! module `moe_slot_ops_v2_pm_gfx1201`, kernel id `moe_slot_ops_v2_pm`): eight contiguous columns
+//! The same module file also holds the v2 combine (`moe_down_combine_grouped_bf16in_v2_pm_<arch>`, gfx1201 and gfx1151,
+//! module `moe_slot_ops_v2_pm_<arch>`, kernel id `moe_slot_ops_v2_pm`): eight contiguous columns
 //! per lane, grid `[n_tokens, dim / 2048, 1]`. v1 above, its contract and bundle are frozen; see
 //! the `v2` section at the end of the file.
 use super::common::{add64, add64_imm, mem, op, s, s_add_i32, smem, sop, sr, srd_tail, v, vr};
@@ -590,9 +590,12 @@ const V2_V_END: u8 = 24;
 /// SGPRs `s0..s43` (the v1 map minus the lane-mask pair at 44:45).
 const V2_S_END: u8 = 44;
 
-fn plan_v2() -> Result<RegPlan, String> {
+fn plan_v2(arch: Arch) -> Result<RegPlan, String> {
     let mut p = RegPlan::new(u16::from(V2_V_END), 104)?;
     p.s::<2>("kernarg_ptr", KARG, Live::Whole)?;
+    if !arch.gfx12() {
+        p.s::<2>("wg_ids_in", wg_in(arch)?.0, Live::Whole)?;
+    }
     for base in (8u8..40).step_by(8) {
         p.add_range(&format!("s_blk{base}"), Kind::S, base, 8, Live::Whole)?;
     }
@@ -603,11 +606,11 @@ fn plan_v2() -> Result<RegPlan, String> {
     Ok(p)
 }
 
-/// The builder-emitted v2 kernel (gfx1201 only; every other target is refused before any builder exists).
+/// The builder-emitted v2 kernel (gfx1201 and gfx1151; every other target is refused before any builder exists).
 pub fn emit_v2(arch: Arch) -> Result<Emitted, String> {
-    if arch != Arch::Gfx1201 {
+    if !matches!(arch, Arch::Gfx1201 | Arch::Gfx1151) {
         return Err(format!(
-            "{KERNEL_ID_V2}: built for gfx1201 only, not {}",
+            "{KERNEL_ID_V2}: built for gfx1201 and gfx1151 only, not {}",
             arch.name()
         ));
     }
@@ -624,9 +627,12 @@ pub fn emit_v2(arch: Arch) -> Result<Emitted, String> {
         wave32: true,
         cu_mode: false,
     };
-    let mut b = Builder::new(kspec, plan_v2()?);
+    let mut b = Builder::new(kspec, plan_v2(arch)?);
     b.enable_delay_alu();
-    kernel_v2(&mut Workgroup::<Gfx1201, Builder>::new(&mut b)?)?;
+    match arch {
+        Arch::Gfx1151 => kernel_v2(&mut Workgroup::<Gfx1151, Builder>::new(&mut b)?, arch)?,
+        _ => kernel_v2(&mut Workgroup::<Gfx1201, Builder>::new(&mut b)?, arch)?,
+    }
     b.finish()
 }
 
@@ -684,14 +690,20 @@ fn bstore128_s(b: &mut Builder, data: u8, voff: u8, desc: u8, soff: u8, imm: u32
     )
 }
 
-fn kernel_v2<T: Target>(wg: &mut Workgroup<'_, T, Builder>) -> R {
+fn kernel_v2<T: Target>(wg: &mut Workgroup<'_, T, Builder>, arch: Arch) -> R {
     let end = wg.exit(".Lcombine_v2_end")?;
     let b = wg.isa();
     smem(b, Y, 8, KARG, 0x00)?;
     smem(b, DIM, 4, KARG, 0x20)?;
-    // Workgroup ids: gfx12 `ttmp9` (x) and `ttmp7[15:0]` (y).
-    sop(b, format!("s_mov_b32 s{WGX}, ttmp9"), &[WGX], &[])?;
-    sop(b, format!("s_and_b32 s{WGY}, ttmp7, 0xffff"), &[WGY], &[])?;
+    // Workgroup ids: gfx12 `ttmp9` (x) and `ttmp7[15:0]` (y); gfx11 the system SGPRs after the declared user SGPRs.
+    if arch.gfx12() {
+        sop(b, format!("s_mov_b32 s{WGX}, ttmp9"), &[WGX], &[])?;
+        sop(b, format!("s_and_b32 s{WGY}, ttmp7, 0xffff"), &[WGY], &[])?;
+    } else {
+        let (x, y) = wg_in(arch)?;
+        sop(b, format!("s_mov_b32 s{WGX}, s{x}"), &[WGX], &[x])?;
+        sop(b, format!("s_mov_b32 s{WGY}, s{y}"), &[WGY], &[y])?;
+    }
     // t >= n_tokens: the workgroup returns before any access.
     let outside = cmp_wg(
         wg,
@@ -703,7 +715,7 @@ fn kernel_v2<T: Target>(wg: &mut Workgroup<'_, T, Builder>) -> R {
     let b = wg.isa();
     sop(
         b,
-        format!("{} s{T0}, s{KTOP}, -1", s_add_i32(Arch::Gfx1201)),
+        format!("{} s{T0}, s{KTOP}, -1", s_add_i32(arch)),
         &[T0],
         &[KTOP],
     )?;
@@ -873,7 +885,7 @@ fn kernel_v2<T: Target>(wg: &mut Workgroup<'_, T, Builder>) -> R {
         add64_imm(b, WP, 4)?;
         sop(
             b,
-            format!("{} s{KLEFT}, s{KLEFT}, -1", s_add_i32(Arch::Gfx1201)),
+            format!("{} s{KLEFT}, s{KLEFT}, -1", s_add_i32(arch)),
             &[KLEFT],
             &[KLEFT],
         )?;

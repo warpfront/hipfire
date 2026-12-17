@@ -74,8 +74,9 @@ pub enum PrefillRoute {
     /// beneath [`PrefillRoute::MoeRouterFusedPrefill`]. Unset follows its exact-gfx1201
     /// qualification.
     MoeRouterTopkMultirow,
-    /// `HIPFIRE_MOE_COMBINE_V2`: the IU4 grouped-expert combine runs the v2 BF16-input twin
-    /// (`moe_down_combine_grouped_bf16in_v2_pm_gfx1201`, eight contiguous columns per lane) in
+    /// `HIPFIRE_MOE_COMBINE_V2`: the IU4 grouped-expert combine and, with an explicit flag on gfx1151, the
+    /// 35B WMMA chain combine run the v2 BF16-input twin
+    /// (`moe_down_combine_grouped_bf16in_v2_pm_<arch>`, eight contiguous columns per lane) in
     /// place of v1. Unset follows its exact-gfx1201 qualification.
     MoeCombineV2,
     /// VRAM-resident symmetric IU4 routed experts take the
@@ -248,10 +249,10 @@ pub const QUALIFIED: [QualifiedCell; 15] = [
 /// * [`PrefillRoute::MoeRouterTopkMultirow`]: the same `moe_topk_renorm_k8_batched` registry
 ///   module and wave32 architectures as [`PrefillRoute::MoeRouterFusedPrefill`] (the wave-per-row
 ///   symbol `moe_router_softmax_topk_k8_wave` lives in that module); `Gpu::moe_router_topk_multirow_admitted` adds the shape.
-/// * [`PrefillRoute::MoeCombineV2`]: the exact-gfx1201 embedded v2 combine bundle
-///   `kernels::MOE_SLOT_OPS_V2_PM_GFX1201` (symbol `moe_down_combine_grouped_bf16in_v2_pm_gfx1201`)
+/// * [`PrefillRoute::MoeCombineV2`]: the embedded v2 combine bundles `kernels::MOE_SLOT_OPS_V2_PM_GFX1201`
+///   and `kernels::MOE_SLOT_OPS_V2_PM_GFX1151` (symbols `moe_down_combine_grouped_bf16in_v2_pm_<arch>`)
 ///   selected by `moe_slot_ops::moe_slot_ops_v2_kernel` (outside the HIP source registry); a test
-///   cross-checks this predicate against that bundle table.
+///   cross-checks this predicate against that bundle table. Only gfx1201 is qualified.
 /// * [`PrefillRoute::MoeIu4WideTiles`]: the NT8 gate/up and down exports
 ///   (`qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1201_nt8`, `qwen4_moe_down_iu4_sym_pm_gfx1201_nt8`) of
 ///   the embedded gfx1201 PeaceMaker bundle `kernels::QWEN4_MOE_IU4_SYM_PM_GFX1201`
@@ -300,7 +301,7 @@ pub fn raw_inventory(arch: &str, route: PrefillRoute) -> bool {
         PrefillRoute::MoeSharedPreparedIu4 => arch == "gfx1201",
         PrefillRoute::FaPrefillPm => arch == "gfx1201",
         PrefillRoute::MoeRouterTopkMultirow => matches!(arch, "gfx1100" | "gfx1151" | "gfx1201"),
-        PrefillRoute::MoeCombineV2 => arch == "gfx1201",
+        PrefillRoute::MoeCombineV2 => matches!(arch, "gfx1201" | "gfx1151"),
         PrefillRoute::MoeIu4WideTiles => arch == "gfx1201",
         PrefillRoute::PrefillIu4ProducerFused => arch == "gfx1201",
         PrefillRoute::FaPrefillPmQprep => arch == "gfx1201",
@@ -393,7 +394,7 @@ mod tests {
             PrefillRoute::MoeSharedPreparedIu4 => gfx1201,
             PrefillRoute::FaPrefillPm => gfx1201,
             PrefillRoute::MoeRouterTopkMultirow => gfx1201 || rdna,
-            PrefillRoute::MoeCombineV2 => gfx1201,
+            PrefillRoute::MoeCombineV2 => gfx1201 || arch == "gfx1151",
             PrefillRoute::MoeIu4WideTiles => gfx1201,
             PrefillRoute::PrefillIu4ProducerFused => gfx1201,
             PrefillRoute::FaPrefillPmQprep => gfx1201,
@@ -812,20 +813,33 @@ mod tests {
     }
 
     #[test]
-    fn combine_v2_is_qualified_exactly_where_its_bundle_exists() {
+    fn combine_v2_raw_inventory_is_exactly_where_its_bundle_exists() {
         let route = PrefillRoute::MoeCombineV2;
         for arch in ARCHES {
             let bundle = crate::moe_slot_ops::moe_slot_ops_v2_kernel(arch);
             assert_eq!(raw_inventory(arch, route), bundle.is_some(), "{arch}");
-            assert_eq!(raw_inventory(arch, route), arch == "gfx1201", "{arch}");
-            assert_eq!(qualified(arch, route), bundle.is_some(), "{arch}");
+            assert_eq!(
+                raw_inventory(arch, route),
+                matches!(arch, "gfx1201" | "gfx1151"),
+                "{arch}"
+            );
+            // Only gfx1201 carries a QUALIFIED row: gfx1151 has the bundle (explicit flag only)
+            // until its measured cell is recorded.
+            assert_eq!(qualified(arch, route), arch == "gfx1201", "{arch}");
             if let Some((image, symbol)) = bundle {
                 assert!(!image.is_empty(), "{arch}: empty v2 bundle");
-                assert_eq!(image, crate::kernels::MOE_SLOT_OPS_V2_PM_GFX1201);
-                assert_eq!(
-                    symbol,
-                    crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL
-                );
+                let (want_image, want_symbol) = match arch {
+                    "gfx1201" => (
+                        crate::kernels::MOE_SLOT_OPS_V2_PM_GFX1201,
+                        crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL,
+                    ),
+                    _ => (
+                        crate::kernels::MOE_SLOT_OPS_V2_PM_GFX1151,
+                        crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1151_SYMBOL,
+                    ),
+                };
+                assert_eq!(image, want_image, "{arch}");
+                assert_eq!(symbol, want_symbol, "{arch}");
             }
         }
     }

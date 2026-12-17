@@ -25,9 +25,9 @@
 //! lane, grid `[n_tokens, dim/2048, 1]`, `dim` a positive multiple of 2048),
 //! so the result must be byte-identical to v1, not merely close.
 //!
-//! Matrix (A3B shape): `n_tokens` in {512, 4096, 8192}, `dim` 2048,
+//! Matrix (A3B shape): `n_tokens` in {512, 2048, 4096, 8192}, `dim` 2048,
 //! `k_top` 8, `grouped_rows = n_tokens * k_top + 3840` (the `256 * 15` expert
-//! pad slack), four data kinds each:
+//! pad slack), five data kinds each:
 //! - `zero`: every BF16 value is +0 or -0, weights and residual finite random;
 //! - `random`: NaN/Inf-free BF16 over 2^-8..2^8 magnitudes, finite weights
 //!   (including +/-0) and residual (including +/-0);
@@ -41,9 +41,12 @@
 //! rows. `all_byte_identical` is true only if every residual word of v1 and v2
 //! match for every case; the first mismatch (case, flat word index, token,
 //! column, both words) is printed. The CPU law is also evaluated and reported
-//! (`v1_matches_cpu_law`, `v2_matches_cpu_law`), reported only: the pass
-//! criterion is v1 == v2, plus the `random` v1 launch having visibly changed
-//! the residual (a no-op v1/v2 pair cannot pass).
+//! (`v1_matches_cpu_law`, `v2_matches_cpu_law`): the pass criterion is v1 == v2 on every live
+//! word, both equal to the CPU law, the poison tails (extra NaN rows behind `y`, the weights, the
+//! permutation and the residual) untouched, the `random` v1 launch having visibly changed the
+//! residual, and the flipped-byte control (one exponent bit of one live `y` element) moving exactly
+//! the expected words. A fifth kind, `expert_sorted`, builds the inverse map the way the prefill
+//! scatter does (256 experts, expert-major tile-padded rows, NaN in every unreferenced row).
 //!
 //! Timing (random kind only): hipEvent pair around one launch, 5 warmups and
 //! 25 timed reps per arm, median / p10 / p90 in microseconds. Each arm owns a
@@ -54,7 +57,7 @@
 //!
 //! The whole GPU mode runs under a 120 s watchdog thread: past it the process
 //! prints a failed summary and exits 3. Exit 1 on a failed check, 2 on usage
-//! error; non-gfx1201 prints a skipped summary and exits 0.
+//! error; any arch other than gfx1201 and gfx1151 prints a skipped summary and exits 0.
 //!
 //! CPU-only modes initialise no GPU: `--plan` prints the matrix and the law;
 //! `--self-check` verifies the CPU law against an independent model of the v2
@@ -70,7 +73,7 @@
 //! cargo build --release -p rdna-compute --features lab --example moe_combine_v2_oracle
 //! cargo run --release -p rdna-compute --features lab --example moe_combine_v2_oracle -- --plan
 //! cargo run --release -p rdna-compute --features lab --example moe_combine_v2_oracle -- --self-check
-//! cargo run --release -p rdna-compute --features lab --example moe_combine_v2_oracle   # GPU, gfx1201
+//! cargo run --release -p rdna-compute --features lab --example moe_combine_v2_oracle   # GPU, gfx1201 or gfx1151
 //! ```
 //! `--n-tokens 512,4096` restricts the GPU/plan matrix to a subset.
 
@@ -80,7 +83,7 @@ use std::time::{Duration, Instant};
 const ORACLE: &str = "moe_combine_v2_oracle";
 const DIM: usize = 2048;
 const K_TOP: usize = 8;
-const N_TOKENS: [usize; 3] = [512, 4096, 8192];
+const N_TOKENS: [usize; 4] = [512, 2048, 4096, 8192];
 /// `256 * 15`: the expert pad slack of an A3B grouped layout.
 const GPU_PAD_ROWS: usize = 256 * 15;
 const BLOCK: usize = 256;
@@ -90,7 +93,7 @@ const LANE_COLS: usize = 8;
 const TILE_COLS: usize = BLOCK * LANE_COLS;
 const WARMUPS: usize = 5;
 const REPS: usize = 25;
-const DEADLINE_SECS: u64 = 120;
+const DEADLINE_SECS: u64 = 300;
 const SEED: u64 = 0x5EED_C0DE_0F2B_17A3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,14 +102,16 @@ enum Kind {
     Random,
     SlotGeRows,
     NegativeSentinel,
+    ExpertSorted,
 }
 
 impl Kind {
-    const ALL: [Kind; 4] = [
+    const ALL: [Kind; 5] = [
         Kind::Zero,
         Kind::Random,
         Kind::SlotGeRows,
         Kind::NegativeSentinel,
+        Kind::ExpertSorted,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -114,6 +119,7 @@ impl Kind {
             Kind::Random => "random",
             Kind::SlotGeRows => "slot_ge_rows",
             Kind::NegativeSentinel => "negative_sentinel",
+            Kind::ExpertSorted => "expert_sorted",
         }
     }
     fn skips(self) -> bool {
@@ -161,7 +167,7 @@ fn parse_args() -> Args {
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}; usage: [--plan] [--self-check] [--n-tokens 512,4096,8192]"
+                    "unknown argument {other:?}; usage: [--plan] [--self-check] [--n-tokens 512,2048,4096,8192]"
                 );
                 std::process::exit(2);
             }
@@ -220,7 +226,87 @@ fn skipped(slot: i32, rows: usize) -> bool {
     slot < 0 || slot as usize >= rows
 }
 
+/// Weights (every 11th a signed zero) and residual (every 7th -0, every 13th +0).
+fn gen_w_res(rng: &mut Rng, slots: usize, n: usize, dim: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut w: Vec<f32> = (0..slots).map(|_| rng.sym() * 0.5).collect();
+    for (i, v) in w.iter_mut().enumerate() {
+        if i % 11 == 0 {
+            *v = if (i / 11) % 2 == 0 { 0.0 } else { -0.0 };
+        }
+    }
+    let mut res: Vec<f32> = (0..n * dim).map(|_| rng.sym() * 4.0).collect();
+    for (i, v) in res.iter_mut().enumerate() {
+        if i % 7 == 0 {
+            *v = -0.0;
+        } else if i % 13 == 0 {
+            *v = 0.0;
+        }
+    }
+    (w, res)
+}
+
+/// A captured-style scatter: each token routes `k` distinct experts of 256 (skewed toward low ids),
+/// grouped rows are laid out expert-major in arrival order with every expert's block padded to a
+/// 16-row tile, so the inverse map is the structured, expert-clustered permutation of the real
+/// prefill scatter. Rows no slot references (tile padding, slack) hold NaN BF16: a stray read
+/// of one turns an output word into NaN.
+fn gen_expert_sorted(n: usize, dim: usize, k: usize, pad: usize, seed: u64) -> Case {
+    const EXPERTS: usize = 256;
+    const TILE: usize = 16;
+    let mut rng = Rng(seed);
+    let slots = n * k;
+    let mut count = vec![0usize; EXPERTS];
+    let mut expert_of = Vec::with_capacity(slots);
+    let mut pos_of = Vec::with_capacity(slots);
+    for _ in 0..n {
+        let mut chosen = [usize::MAX; K_TOP];
+        for kk in 0..k {
+            let e = loop {
+                let a = (rng.next() % EXPERTS as u64) as usize;
+                let b = (rng.next() % EXPERTS as u64) as usize;
+                let e = a.min(b);
+                if !chosen[..kk].contains(&e) {
+                    break e;
+                }
+            };
+            chosen[kk] = e;
+            expert_of.push(e);
+            pos_of.push(count[e]);
+            count[e] += 1;
+        }
+    }
+    let mut start = vec![0usize; EXPERTS];
+    let mut total = 0usize;
+    for e in 0..EXPERTS {
+        start[e] = total;
+        total += count[e].div_ceil(TILE) * TILE;
+    }
+    let rows = (slots + pad).max(total);
+    let perm: Vec<i32> = (0..slots)
+        .map(|s| (start[expert_of[s]] + pos_of[s]) as i32)
+        .collect();
+    let mut referenced = vec![false; rows];
+    for &p in &perm {
+        referenced[p as usize] = true;
+    }
+    let mut y = vec![0xFFFFu16; rows * dim];
+    for r in (0..rows).filter(|&r| referenced[r]) {
+        fill_bf16(&mut rng, &mut y[r * dim..(r + 1) * dim]);
+    }
+    let (w, res) = gen_w_res(&mut rng, slots, n, dim);
+    Case {
+        rows,
+        y,
+        perm,
+        w,
+        res,
+    }
+}
+
 fn gen_case(kind: Kind, n: usize, dim: usize, k: usize, pad: usize, seed: u64) -> Case {
+    if kind == Kind::ExpertSorted {
+        return gen_expert_sorted(n, dim, k, pad, seed);
+    }
     let mut rng = Rng(seed);
     let slots = n * k;
     let rows = slots + pad;
@@ -268,20 +354,7 @@ fn gen_case(kind: Kind, n: usize, dim: usize, k: usize, pad: usize, seed: u64) -
         }
     }
 
-    let mut w: Vec<f32> = (0..slots).map(|_| rng.sym() * 0.5).collect();
-    for (i, v) in w.iter_mut().enumerate() {
-        if i % 11 == 0 {
-            *v = if (i / 11) % 2 == 0 { 0.0 } else { -0.0 };
-        }
-    }
-    let mut res: Vec<f32> = (0..n * dim).map(|_| rng.sym() * 4.0).collect();
-    for (i, v) in res.iter_mut().enumerate() {
-        if i % 7 == 0 {
-            *v = -0.0;
-        } else if i % 13 == 0 {
-            *v = 0.0;
-        }
-    }
+    let (w, res) = gen_w_res(&mut rng, slots, n, dim);
     Case {
         rows,
         y,
@@ -575,7 +648,7 @@ fn self_check_once() -> (bool, u64, serde_json::Value) {
                     let neg = c.perm.iter().any(|&p| p < 0);
                     let ge = c.perm.iter().any(|&p| p >= 0 && p as usize >= c.rows);
                     let want = match kind {
-                        Kind::Zero | Kind::Random => (false, false),
+                        Kind::Zero | Kind::Random | Kind::ExpertSorted => (false, false),
                         Kind::SlotGeRows => (false, true),
                         Kind::NegativeSentinel => (true, false),
                     };
@@ -698,8 +771,8 @@ fn plan_json(args: &Args) -> serde_json::Value {
             "grid": "[n_tokens, dim/2048, 1]",
             "lane_columns": "gy*2048 + tid*8 .. +8 contiguous",
         },
-        "pass": "all_byte_identical (v1 == v2 on every residual word of every case)",
-        "reported_only": ["v1_matches_cpu_law", "v2_matches_cpu_law"],
+        "pass": "all_byte_identical (v1 == v2 on every live residual word of every case) AND v1/v2 equal the CPU law AND the poison tails behind y/perm/weights/residual are intact AND the flipped-byte control moves exactly the expected words",
+        "reported_only": [],
         "timing": { "warmups": WARMUPS, "reps": REPS, "stats": ["median", "p10", "p90"], "clock": "hipEvent", "unit": "us", "kind": "random" },
         "deadline_secs": DEADLINE_SECS,
         "cases": cases,
@@ -710,6 +783,7 @@ fn plan_json(args: &Args) -> serde_json::Value {
 
 struct Dev {
     y: GpuTensor,
+    y_src: GpuTensor,
     perm: GpuTensor,
     w: GpuTensor,
     res0: GpuTensor,
@@ -725,23 +799,53 @@ fn htod<T>(gpu: &Gpu, t: &GpuTensor, data: &[T]) {
     gpu.hip.memcpy_htod(&t.buf, bytes).expect("htod");
 }
 
+/// Poison tails: tensors are allocated with extra rows / tokens / slots of all-ones bytes (NaN in
+/// BF16 and F32; slot 0 for the permutation) that no launch may read into a result or write.
+const POISON_ROWS: usize = 64;
+const POISON_TOKENS: usize = 16;
+const POISON_SLOTS: usize = 64;
+
+fn with_tail<T: Copy>(data: &[T], tail: usize, fill: T) -> Vec<T> {
+    let mut v = Vec::with_capacity(data.len() + tail);
+    v.extend_from_slice(data);
+    v.resize(data.len() + tail, fill);
+    v
+}
+
 fn upload_case(gpu: &mut Gpu, c: &Case, n: usize, k: usize) -> Dev {
     // `inverse_perm` is i32 and `topk_weights` f32, both 4-byte elements; the
     // launchers only check byte spans, so the tensors are tagged F32.
     let y = gpu
-        .alloc_tensor(&[c.rows, DIM], DType::BF16)
+        .alloc_tensor(&[c.rows + POISON_ROWS, DIM], DType::BF16)
         .expect("alloc y");
-    let perm = gpu.alloc_tensor(&[n * k], DType::F32).expect("alloc perm");
-    let w = gpu.alloc_tensor(&[n * k], DType::F32).expect("alloc w");
-    let res0 = gpu.alloc_tensor(&[n, DIM], DType::F32).expect("alloc res0");
-    let res1 = gpu.alloc_tensor(&[n, DIM], DType::F32).expect("alloc res1");
-    let res2 = gpu.alloc_tensor(&[n, DIM], DType::F32).expect("alloc res2");
-    htod(gpu, &y, &c.y);
-    htod(gpu, &perm, &c.perm);
-    htod(gpu, &w, &c.w);
-    htod(gpu, &res0, &c.res);
+    let perm = gpu
+        .alloc_tensor(&[n * k + POISON_SLOTS], DType::F32)
+        .expect("alloc perm");
+    let w = gpu
+        .alloc_tensor(&[n * k + POISON_SLOTS], DType::F32)
+        .expect("alloc w");
+    let res0 = gpu
+        .alloc_tensor(&[n + POISON_TOKENS, DIM], DType::F32)
+        .expect("alloc res0");
+    let res1 = gpu
+        .alloc_tensor(&[n + POISON_TOKENS, DIM], DType::F32)
+        .expect("alloc res1");
+    let res2 = gpu
+        .alloc_tensor(&[n + POISON_TOKENS, DIM], DType::F32)
+        .expect("alloc res2");
+    let nan = f32::from_bits(0xFFFF_FFFF);
+    htod(gpu, &y, &with_tail(&c.y, POISON_ROWS * DIM, 0xFFFFu16));
+    htod(gpu, &perm, &with_tail(&c.perm, POISON_SLOTS, 0i32));
+    htod(gpu, &w, &with_tail(&c.w, POISON_SLOTS, nan));
+    htod(gpu, &res0, &with_tail(&c.res, POISON_TOKENS * DIM, nan));
+    // Pristine device copy of `y` for the after-write timing mode.
+    let y_src = gpu
+        .alloc_tensor(&[c.rows + POISON_ROWS, DIM], DType::BF16)
+        .expect("alloc y_src");
+    reset_res(gpu, &y_src, &y);
     Dev {
         y,
+        y_src,
         perm,
         w,
         res0,
@@ -751,7 +855,7 @@ fn upload_case(gpu: &mut Gpu, c: &Case, n: usize, k: usize) -> Dev {
 }
 
 fn free_dev(gpu: &mut Gpu, d: Dev) {
-    for t in [d.y, d.perm, d.w, d.res0, d.res1, d.res2] {
+    for t in [d.y, d.y_src, d.perm, d.w, d.res0, d.res1, d.res2] {
         gpu.free_tensor(t).expect("free");
     }
 }
@@ -822,23 +926,29 @@ fn stats_json(samples: &mut [f64]) -> serde_json::Value {
     })
 }
 
-/// One timed launch of an arm: restore its residual outside the event pair.
-fn time_arm(gpu: &mut Gpu, d: &Dev, v2: bool, n: usize, rows: usize) -> f64 {
+/// One timed launch of an arm: restore its residual outside the event pair. With `fresh_y` the
+/// grouped rows are first re-written by a device copy from the pristine `y_src` (outside the
+/// event pair, device-synchronised), so the launch reads `y` in the cache state a producer write
+/// leaves behind (the production combine runs right after the down GEMM wrote `y`).
+fn time_arm(gpu: &mut Gpu, d: &Dev, v2: bool, n: usize, rows: usize, fresh_y: bool) -> f64 {
     let dst = if v2 { &d.res2 } else { &d.res1 };
     let run: Launch = if v2 { launch_v2 } else { launch_v1 };
     reset_res(gpu, dst, &d.res0);
+    if fresh_y {
+        reset_res(gpu, &d.y, &d.y_src);
+    }
     event_us(gpu, |g| run(g, d, dst, n, rows))
 }
 
-fn time_case(gpu: &mut Gpu, d: &Dev, n: usize, rows: usize) -> serde_json::Value {
+fn time_pair(gpu: &mut Gpu, d: &Dev, n: usize, rows: usize, fresh_y: bool) -> serde_json::Value {
     let (mut t1, mut t2) = (Vec::new(), Vec::new());
     for rep in 0..WARMUPS + REPS {
         let (a, b) = if rep % 2 == 0 {
-            let a = time_arm(gpu, d, false, n, rows);
-            (a, time_arm(gpu, d, true, n, rows))
+            let a = time_arm(gpu, d, false, n, rows, fresh_y);
+            (a, time_arm(gpu, d, true, n, rows, fresh_y))
         } else {
-            let b = time_arm(gpu, d, true, n, rows);
-            (time_arm(gpu, d, false, n, rows), b)
+            let b = time_arm(gpu, d, true, n, rows, fresh_y);
+            (time_arm(gpu, d, false, n, rows, fresh_y), b)
         };
         if rep >= WARMUPS {
             t1.push(a);
@@ -847,20 +957,91 @@ fn time_case(gpu: &mut Gpu, d: &Dev, n: usize, rows: usize) -> serde_json::Value
     }
     let v1 = stats_json(&mut t1);
     let v2 = stats_json(&mut t2);
-    let ratio = v1["median_us"].as_f64().unwrap() / v2["median_us"].as_f64().unwrap();
-    serde_json::json!({ "v1": v1, "v2": v2, "v1_over_v2_median": ratio })
+    let (m1, m2) = (
+        v1["median_us"].as_f64().unwrap(),
+        v2["median_us"].as_f64().unwrap(),
+    );
+    serde_json::json!({
+        "v1": v1,
+        "v2": v2,
+        "v1_over_v2_median": m1 / m2,
+        "v2_saved_pct_of_v1": 100.0 * (1.0 - m2 / m1),
+    })
+}
+
+/// Both cache states: `back_to_back` (the same `y` read again, whatever the previous launch left
+/// resident) and `after_write` (`y` re-written just before each launch).
+fn time_case(gpu: &mut Gpu, d: &Dev, n: usize, rows: usize) -> serde_json::Value {
+    let mut j = time_pair(gpu, d, n, rows, false);
+    j["after_write"] = time_pair(gpu, d, n, rows, true);
+    j
 }
 
 struct CaseResult {
     json: serde_json::Value,
     identical: bool,
     effect_ok: bool,
+    laws_ok: bool,
+    poison_ok: bool,
+    control_ok: bool,
     first_mismatch: Option<serde_json::Value>,
 }
 
-fn run_case(gpu: &mut Gpu, kind: Kind, n: usize, seed: u64) -> CaseResult {
-    let c = gen_case(kind, n, DIM, K_TOP, GPU_PAD_ROWS, seed);
+/// One launch of the flipped-byte control. Flips one exponent bit of one live `y` element (a row
+/// some live slot reads, a nonzero weight), reruns v2 from the pristine residual, and requires
+/// that the output moved at exactly the expected (token, column) words, nowhere else, and equals
+/// the CPU law of the flipped input. `base` is the unflipped v2 output (live words). Restores `y`.
+fn flip_control(gpu: &mut Gpu, c: &mut Case, d: &Dev, n: usize, base: &[u32]) -> serde_json::Value {
     let rows = c.rows;
+    let live = n * DIM;
+    let Some(s) = (0..c.perm.len())
+        .rev()
+        .find(|&s| !skipped(c.perm[s], rows) && c.w[s] != 0.0)
+    else {
+        return serde_json::json!({ "pass": false, "error": "no live slot with a nonzero weight" });
+    };
+    let row = c.perm[s] as usize;
+    let col = (s * 131 + 17) % DIM;
+    let idx = row * DIM + col;
+    let tokens: Vec<usize> = (0..c.perm.len())
+        .filter(|&q| !skipped(c.perm[q], rows) && c.perm[q] as usize == row)
+        .map(|q| q / K_TOP)
+        .collect();
+    c.y[idx] ^= 0x2000;
+    htod(gpu, &d.y, &with_tail(&c.y, POISON_ROWS * DIM, 0xFFFFu16));
+    reset_res(gpu, &d.res2, &d.res0);
+    launch_v2(gpu, d, &d.res2, n, rows);
+    gpu.hip.device_synchronize().expect("sync flip");
+    let bytes = gpu.download_raw_bytes(&d.res2).expect("download flip");
+    let got: Vec<u32> = words(&bytes).collect();
+    let law = law_ref(c, DIM, K_TOP, n, Law::Exact);
+    let matches_law = got[..live] == law[..];
+    let changed: Vec<usize> = (0..live).filter(|&i| got[i] != base[i]).collect();
+    let hit = changed
+        .iter()
+        .any(|&i| i % DIM == col && i / DIM == s / K_TOP);
+    let only_expected = changed
+        .iter()
+        .all(|&i| i % DIM == col && tokens.contains(&(i / DIM)));
+    c.y[idx] ^= 0x2000;
+    htod(gpu, &d.y, &with_tail(&c.y, POISON_ROWS * DIM, 0xFFFFu16));
+    serde_json::json!({
+        "pass": matches_law && hit && only_expected,
+        "slot": s,
+        "row": row,
+        "column": col,
+        "token": s / K_TOP,
+        "changed_words": changed.len(),
+        "hit_expected_word": hit,
+        "only_expected_words_changed": only_expected,
+        "flipped_matches_cpu_law": matches_law,
+    })
+}
+
+fn run_case(gpu: &mut Gpu, kind: Kind, n: usize, seed: u64) -> CaseResult {
+    let mut c = gen_case(kind, n, DIM, K_TOP, GPU_PAD_ROWS, seed);
+    let rows = c.rows;
+    let live = n * DIM;
     let d = upload_case(gpu, &c, n, K_TOP);
     reset_res(gpu, &d.res1, &d.res0);
     reset_res(gpu, &d.res2, &d.res0);
@@ -874,9 +1055,16 @@ fn run_case(gpu: &mut Gpu, kind: Kind, n: usize, seed: u64) -> CaseResult {
     let w2: Vec<u32> = words(&b2).collect();
     let pristine: Vec<u32> = c.res.iter().map(|v| v.to_bits()).collect();
 
+    // The residual tensors carry POISON_TOKENS extra all-ones token rows: neither launch may write them.
+    let tail_intact = |w: &[u32]| {
+        w.len() == live + POISON_TOKENS * DIM && w[live..].iter().all(|&x| x == 0xFFFF_FFFF)
+    };
+    let poison_ok = tail_intact(&w1) && tail_intact(&w2);
+    let (l1, l2) = (&w1[..live], &w2[..live]);
+
     let mut mismatches = 0usize;
     let mut first = None;
-    for (i, (a, b)) in w1.iter().zip(&w2).enumerate() {
+    for (i, (a, b)) in l1.iter().zip(l2).enumerate() {
         if a != b {
             mismatches += 1;
             if first.is_none() {
@@ -893,14 +1081,21 @@ fn run_case(gpu: &mut Gpu, kind: Kind, n: usize, seed: u64) -> CaseResult {
             }
         }
     }
-    let identical = mismatches == 0 && w1.len() == w2.len();
-    // A no-op v1/v2 pair must not pass: the random kind has to move the residual.
-    let moved = w1.iter().zip(&pristine).filter(|(a, b)| a != b).count();
-    let effect_ok = kind != Kind::Random || moved > 0;
+    let identical = mismatches == 0;
+    // A no-op v1/v2 pair must not pass: the live kinds have to move the residual.
+    let moved = l1.iter().zip(&pristine).filter(|(a, b)| a != b).count();
+    let effect_ok = !matches!(kind, Kind::Random | Kind::ExpertSorted) || moved > 0;
 
     let law = law_ref(&c, DIM, K_TOP, n, Law::Exact);
-    let v1_law = w1 == law;
-    let v2_law = w2 == law;
+    let v1_law = l1 == &law[..];
+    let v2_law = l2 == &law[..];
+
+    let control = if matches!(kind, Kind::Random | Kind::ExpertSorted) {
+        Some(flip_control(gpu, &mut c, &d, n, l2))
+    } else {
+        None
+    };
+    let control_ok = control.as_ref().is_none_or(|j| j["pass"] == true);
 
     let mut json = serde_json::json!({
         "oracle": ORACLE,
@@ -915,6 +1110,8 @@ fn run_case(gpu: &mut Gpu, kind: Kind, n: usize, seed: u64) -> CaseResult {
         "launch_effect_ok": effect_ok,
         "v1_matches_cpu_law": v1_law,
         "v2_matches_cpu_law": v2_law,
+        "poison_tails_intact": poison_ok,
+        "flipped_byte_control": control,
     });
     if kind == Kind::Random {
         json["timing"] = time_case(gpu, &d, n, rows);
@@ -924,6 +1121,9 @@ fn run_case(gpu: &mut Gpu, kind: Kind, n: usize, seed: u64) -> CaseResult {
         json,
         identical,
         effect_ok,
+        laws_ok: v1_law && v2_law,
+        poison_ok,
+        control_ok,
         first_mismatch: first,
     }
 }
@@ -957,8 +1157,8 @@ fn gpu_main(args: &Args) -> i32 {
     start_watchdog();
     let mut gpu = Gpu::init().expect("Gpu::init");
     gpu.bind_thread().expect("bind");
-    if !gpu.arch_caps.is_gfx1201() {
-        eprintln!("SKIP: {ORACLE} requires exact gfx1201");
+    if !(gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151()) {
+        eprintln!("SKIP: {ORACLE} requires exact gfx1201 or gfx1151");
         println!(
             "{}",
             serde_json::json!({
@@ -971,9 +1171,26 @@ fn gpu_main(args: &Args) -> i32 {
         );
         return 0;
     }
+    if !gpu.moe_combine_v2_available() {
+        eprintln!("FAIL: {ORACLE}: no v2 combine bundle on {}", gpu.arch);
+        println!(
+            "{}",
+            serde_json::json!({
+                "oracle": ORACLE,
+                "record": "summary",
+                "arch": gpu.arch,
+                "pass": false,
+                "error": "no v2 combine bundle on this arch",
+            })
+        );
+        return 1;
+    }
 
     let mut all_identical = true;
     let mut effect_ok = true;
+    let mut laws_ok = true;
+    let mut poison_ok = true;
+    let mut control_ok = true;
     let mut first_mismatch: Option<serde_json::Value> = None;
     let mut timings = Vec::new();
     for &n in &args.n_tokens {
@@ -984,6 +1201,9 @@ fn gpu_main(args: &Args) -> i32 {
             println!("{}", r.json);
             all_identical &= r.identical;
             effect_ok &= r.effect_ok;
+            laws_ok &= r.laws_ok;
+            poison_ok &= r.poison_ok;
+            control_ok &= r.control_ok;
             if kind == Kind::Random {
                 timings.push(serde_json::json!({
                     "n_tokens": n,
@@ -995,7 +1215,7 @@ fn gpu_main(args: &Args) -> i32 {
             }
         }
     }
-    let pass = all_identical && effect_ok;
+    let pass = all_identical && effect_ok && laws_ok && poison_ok && control_ok;
     eprintln!("all_byte_identical: {all_identical}");
     println!(
         "{}",
@@ -1006,6 +1226,9 @@ fn gpu_main(args: &Args) -> i32 {
             "all_byte_identical": all_identical,
             "first_mismatch": first_mismatch,
             "launch_effect_ok": effect_ok,
+            "v1_and_v2_match_cpu_law": laws_ok,
+            "poison_tails_intact": poison_ok,
+            "flipped_byte_control_ok": control_ok,
             "timing": timings,
             "elapsed_s": t0.elapsed().as_secs_f64(),
             "pass": pass,

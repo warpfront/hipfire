@@ -8548,7 +8548,9 @@ fn prefill_wmma_chain_down_stage(
 /// BF16 grouped down rows widened to F32 and combined in ascending top-k slot order
 /// (`fma(w, v, acc)`), then `+=` into the target the Path-2 combine
 /// (`moe_down_combine_grouped_k8`) would use: the slot-ops BF16-input combine twin of the
-/// arch.
+/// arch. Runs the v2 twin only when `moe_program::wmma_chain_combine_v2_selected` admits it
+/// (`HIPFIRE_MOE_COMBINE_V2` resolved on, v2 bundle present, dim 2048, top-k 8, at least 512 rows);
+/// otherwise the v1 twin.
 fn prefill_wmma_chain_combine_stage(
     gpu: &mut Gpu,
     p: &crate::families::moe::MoePrefillParams<'_>,
@@ -8558,6 +8560,18 @@ fn prefill_wmma_chain_combine_stage(
     res.check_generic_route(None)?;
     let y = expert_iu4_bf16_view(p.y_down_grouped, grouped_rows, p.down_m, "WMMA down rows")?;
     let target = p.routed_out.unwrap_or(p.x_batch);
+    if moe_program::wmma_chain_combine_v2_selected(gpu, p, grouped_rows) {
+        return hip!(gpu.moe_down_combine_grouped_bf16in_v2_pm(
+            &y,
+            p.inverse_perm,
+            p.topk_weights,
+            target,
+            p.down_m,
+            p.k_top,
+            p.batch_size,
+            grouped_rows,
+        ));
+    }
     hip!(gpu.moe_down_combine_grouped_bf16in_pm(
         &y,
         p.inverse_perm,

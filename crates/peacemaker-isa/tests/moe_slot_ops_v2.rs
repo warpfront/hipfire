@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! A3B path-parity PM combine v2 (gfx1201 only): the ordered BF16 grouped expert combine with eight
-//! contiguous columns per lane, `moe_down_combine_grouped_bf16in_v2_pm_gfx1201` in module
-//! `moe_slot_ops_v2_pm_gfx1201`. v1 (`moe_slot_ops_pm`, its contract and bundle) is frozen and tested by
+//! A3B path-parity PM combine v2 (gfx1201 and gfx1151): the ordered BF16 grouped expert combine with eight
+//! contiguous columns per lane, `moe_down_combine_grouped_bf16in_v2_pm_<arch>` in module
+//! `moe_slot_ops_v2_pm_<arch>`. v1 (`moe_slot_ops_pm`, its contract and bundle) is frozen and tested by
 //! `tests/moe_slot_ops.rs`.
 //!
 //! Law (per `t = workgroup_id_x`, columns `m0..m0+8` with `m0 = workgroup_id_y * 2048 + 8 * tid`; return when
@@ -25,21 +25,31 @@ use std::sync::LazyLock;
 #[path = "support/rocm.rs"]
 mod rocm;
 
-const ARCH: Arch = Arch::Gfx1201;
-const MODULE: &str = "moe_slot_ops_v2_pm_gfx1201";
-const SYMBOL: &str = "moe_down_combine_grouped_bf16in_v2_pm_gfx1201";
-const V1_MODULE: &str = "moe_slot_ops_pm_gfx1201";
-const V1_SYMBOL: &str = "moe_down_combine_grouped_bf16in_pm_gfx1201";
+const ARCHS: [Arch; 2] = [Arch::Gfx1201, Arch::Gfx1151];
 const BLOCK: u32 = 256;
 const COLS: usize = 2048;
 const KERNARG_BYTES: usize = 48;
 /// Kernarg byte offsets (identical to v1): y, inverse_perm, topk_weights, x_residual, dim, k_top, grouped_rows, n_tokens.
 const OFFSETS: [u32; 8] = [0, 8, 16, 24, 32, 36, 40, 44];
 
-fn bundle_path() -> String {
+fn module(arch: Arch) -> String {
+    format!("moe_slot_ops_v2_pm_{}", arch.name())
+}
+fn symbol(arch: Arch) -> String {
+    format!("moe_down_combine_grouped_bf16in_v2_pm_{}", arch.name())
+}
+fn v1_module(arch: Arch) -> String {
+    format!("moe_slot_ops_pm_{}", arch.name())
+}
+fn v1_symbol(arch: Arch) -> String {
+    format!("moe_down_combine_grouped_bf16in_pm_{}", arch.name())
+}
+
+fn bundle_path(arch: Arch) -> String {
     format!(
-        "{}/../../kernels/{MODULE}.hxaco",
-        env!("CARGO_MANIFEST_DIR")
+        "{}/../../kernels/{}.hxaco",
+        env!("CARGO_MANIFEST_DIR"),
+        module(arch)
     )
 }
 
@@ -50,22 +60,34 @@ fn count(text: &str, mnemonic: &str) -> usize {
 }
 
 #[test]
-fn emission_is_deterministic_and_targets_gfx1201_only() {
-    let (a, b) = (ops::emit_v2(ARCH).unwrap(), ops::emit_v2(ARCH).unwrap());
+fn emission_is_deterministic_and_targets_gfx1201_and_gfx1151_only() {
+    for arch in ARCHS {
+        emission_on(arch);
+    }
+    // Every other architecture is refused, not silently emitted.
+    for arch in [Arch::Gfx1100, Arch::Gfx1150, Arch::Gfx942] {
+        assert!(ops::emit_v2(arch).is_err(), "{arch:?}");
+        assert!(ops::emit_module_v2(arch).is_err(), "{arch:?}");
+    }
+}
+
+fn emission_on(arch: Arch) {
+    let (symbol, v1_symbol) = (symbol(arch), v1_symbol(arch));
+    let (a, b) = (ops::emit_v2(arch).unwrap(), ops::emit_v2(arch).unwrap());
     assert_eq!(a.s_text, b.s_text);
     assert_eq!(a.proof.s_text_sha256, b.proof.s_text_sha256);
-    assert_eq!(ops::symbol_v2(ARCH), SYMBOL);
-    assert_eq!(ops::module_v2(ARCH), MODULE);
+    assert_eq!(ops::symbol_v2(arch), symbol);
+    assert_eq!(ops::module_v2(arch), module(arch));
     assert_eq!(ops::KERNEL_ID_V2, "moe_slot_ops_v2_pm");
-    assert!(a.s_text.contains(&format!("{SYMBOL}:")));
+    assert!(a.s_text.contains(&format!("{symbol}:")));
     assert_eq!(a.shape.barriers, 0);
     assert!(
         a.shape.next_free_vgpr <= 24 && a.shape.next_free_sgpr <= 44,
         "{:?}",
         a.shape
     );
-    let (m1, t1, p1) = ops::emit_module_v2(ARCH).unwrap();
-    let (m2, t2, p2) = ops::emit_module_v2(ARCH).unwrap();
+    let (m1, t1, p1) = ops::emit_module_v2(arch).unwrap();
+    let (m2, t2, p2) = ops::emit_module_v2(arch).unwrap();
     assert_eq!(m1.len(), 1);
     assert_eq!(m2.len(), 1);
     assert_eq!(t1, t2);
@@ -75,32 +97,30 @@ fn emission_is_deterministic_and_targets_gfx1201_only() {
         serde_json::to_string(&p1).unwrap(),
         serde_json::to_string(&p2).unwrap()
     );
-    assert!(t1.contains(&format!("{SYMBOL}:")));
-    assert!(!t1.contains(&format!("{V1_SYMBOL}:")), "v2 module holds v1");
-    // Every other architecture is refused, not silently emitted.
-    for arch in [Arch::Gfx1100, Arch::Gfx1151, Arch::Gfx942] {
-        assert!(ops::emit_v2(arch).is_err(), "{arch:?}");
-        assert!(ops::emit_module_v2(arch).is_err(), "{arch:?}");
-    }
+    assert!(t1.contains(&format!("{symbol}:")));
+    assert!(!t1.contains(&format!("{v1_symbol}:")), "v2 module holds v1");
 }
 
 /// v2 is alongside v1: v1's module, symbol and emission are unaffected and distinct from v2's.
 #[test]
 fn v2_is_a_separate_module_from_v1() {
-    assert_ne!(ops::module(ARCH), ops::module_v2(ARCH));
-    assert_ne!(ops::symbol(ARCH), ops::symbol_v2(ARCH));
-    assert_eq!(ops::module(ARCH), V1_MODULE);
-    assert_eq!(ops::symbol(ARCH), V1_SYMBOL);
-    let v1 = ops::emit_module(ARCH).unwrap().1;
-    assert!(v1.contains(&format!("{V1_SYMBOL}:")));
-    assert!(!v1.contains(&format!("{SYMBOL}:")));
-    assert_ne!(
-        bundle_path(),
-        format!(
-            "{}/../../kernels/{V1_MODULE}.hxaco",
-            env!("CARGO_MANIFEST_DIR")
-        )
-    );
+    for arch in ARCHS {
+        assert_ne!(ops::module(arch), ops::module_v2(arch));
+        assert_ne!(ops::symbol(arch), ops::symbol_v2(arch));
+        assert_eq!(ops::module(arch), v1_module(arch));
+        assert_eq!(ops::symbol(arch), v1_symbol(arch));
+        let v1 = ops::emit_module(arch).unwrap().1;
+        assert!(v1.contains(&format!("{}:", v1_symbol(arch))));
+        assert!(!v1.contains(&format!("{}:", symbol(arch))));
+        assert_ne!(
+            bundle_path(arch),
+            format!(
+                "{}/../../kernels/{}.hxaco",
+                env!("CARGO_MANIFEST_DIR"),
+                v1_module(arch)
+            )
+        );
+    }
 }
 
 /// Kernarg ABI of the v2 combine, identical to v1 (48 bytes): y_grouped_bf16, inverse_perm, topk_weights,
@@ -108,33 +128,36 @@ fn v2_is_a_separate_module_from_v1() {
 /// LDS / private / spills.
 #[test]
 fn kernarg_layout_and_resources_match_the_launcher() {
-    let text = ops::emit_module_v2(ARCH).unwrap().1;
-    let metadata = &text[text.find("amdhsa.kernels:").unwrap()..];
-    let got: Vec<u32> = metadata
-        .lines()
-        .filter_map(|l| {
-            l.trim()
-                .strip_prefix(".offset:")
-                .map(|v| v.trim().parse::<u32>().unwrap())
-        })
-        .collect();
-    assert_eq!(got, OFFSETS);
-    assert!(text.contains(&format!(".amdhsa_kernarg_size {KERNARG_BYTES}\n")));
-    assert!(text.contains(".amdhsa_group_segment_fixed_size 0\n"), "LDS");
-    assert!(
-        text.contains(".amdhsa_private_segment_fixed_size 0\n"),
-        "private"
-    );
-    assert!(text.contains(".group_segment_fixed_size: 0\n"), "LDS md");
-    assert!(
-        text.contains(".private_segment_fixed_size: 0\n"),
-        "private md"
-    );
-    assert!(text.contains(".vgpr_spill_count: 0\n"), "vgpr spills");
-    assert!(text.contains(".sgpr_spill_count: 0\n"), "sgpr spills");
-    assert!(text.contains(&format!(".max_flat_workgroup_size: {BLOCK}")));
-    assert!(text.contains(".wavefront_size: 32"));
-    assert!(text.contains(".symbol: ") && text.contains(&format!("{SYMBOL}.kd")));
+    for arch in ARCHS {
+        let symbol = symbol(arch);
+        let text = ops::emit_module_v2(arch).unwrap().1;
+        let metadata = &text[text.find("amdhsa.kernels:").unwrap()..];
+        let got: Vec<u32> = metadata
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix(".offset:")
+                    .map(|v| v.trim().parse::<u32>().unwrap())
+            })
+            .collect();
+        assert_eq!(got, OFFSETS);
+        assert!(text.contains(&format!(".amdhsa_kernarg_size {KERNARG_BYTES}\n")));
+        assert!(text.contains(".amdhsa_group_segment_fixed_size 0\n"), "LDS");
+        assert!(
+            text.contains(".amdhsa_private_segment_fixed_size 0\n"),
+            "private"
+        );
+        assert!(text.contains(".group_segment_fixed_size: 0\n"), "LDS md");
+        assert!(
+            text.contains(".private_segment_fixed_size: 0\n"),
+            "private md"
+        );
+        assert!(text.contains(".vgpr_spill_count: 0\n"), "vgpr spills");
+        assert!(text.contains(".sgpr_spill_count: 0\n"), "sgpr spills");
+        assert!(text.contains(&format!(".max_flat_workgroup_size: {BLOCK}")));
+        assert!(text.contains(".wavefront_size: 32"));
+        assert!(text.contains(".symbol: ") && text.contains(&format!("{symbol}.kd")));
+    }
 }
 
 /// Instruction census: eight fused multiply-adds (the loop body, one per column, never contracted), eight
@@ -143,7 +166,13 @@ fn kernarg_layout_and_resources_match_the_launcher() {
 /// `s_endpgm`.
 #[test]
 fn census_has_eight_fma_body_and_b128_memory_only() {
-    let e = ops::emit_v2(ARCH).unwrap();
+    for arch in ARCHS {
+        census_on(arch);
+    }
+}
+
+fn census_on(arch: Arch) {
+    let e = ops::emit_v2(arch).unwrap();
     let fma = count(&e.s_text, "v_fma_f32") + count(&e.s_text, "v_fmac_f32");
     assert_eq!(fma, 8, "eight fma bodies expected");
     assert_eq!(count(&e.s_text, "v_fmac_f32"), 0);
@@ -166,7 +195,7 @@ fn census_has_eight_fma_body_and_b128_memory_only() {
         ("v_and_b32_e32", 4),
         ("s_endpgm", 1),
     ] {
-        assert_eq!(count(&e.s_text, mnemonic), n, "{mnemonic}");
+        assert_eq!(count(&e.s_text, mnemonic), n, "{} {mnemonic}", arch.name());
     }
     assert_eq!(count(&e.s_text, "s_barrier_signal"), 0);
     assert_eq!(count(&e.s_text, "s_barrier_wait"), 0);
@@ -219,38 +248,44 @@ fn host_shape_validation_matches_the_kernel_domain() {
     }
 }
 
-/// The committed `kernels/moe_slot_ops_v2_pm_gfx1201.hxaco` (the object `rdna-compute` embeds as
-/// `MOE_SLOT_OPS_V2_PM_GFX1201`) must be exactly what the builder emits today (native writer, no ROCm needed;
-/// `peacemaker-isa emit --kernel moe_slot_ops_v2_pm --arch gfx1201 ... --bundle`).
+/// The committed `kernels/moe_slot_ops_v2_pm_<arch>.hxaco` (the object `rdna-compute` embeds as
+/// `MOE_SLOT_OPS_V2_PM_<ARCH>`) must be exactly what the builder emits today (native writer, no ROCm needed;
+/// `peacemaker-isa emit --kernel moe_slot_ops_v2_pm --arch <arch> ... --bundle`).
 #[test]
 fn committed_bundle_equals_fresh_emission() {
-    let path = bundle_path();
-    let committed = std::fs::read(&path).unwrap_or_else(|e| {
-        panic!("{path}: {e} (emit it: peacemaker-isa emit --kernel moe_slot_ops_v2_pm --arch gfx1201 ... --bundle)")
-    });
-    let (_, text, _) = ops::emit_module_v2(ARCH).unwrap();
-    let elf = peacemaker_isa::native::assemble(&text, ARCH).unwrap();
-    let fresh =
-        peacemaker_isa::native::bundle(&elf, ARCH, peacemaker_isa::native::DEFAULT_HOST_TARGET);
-    assert!(
-        committed == fresh,
-        "{MODULE}: fresh emission differs from the committed bundle {path}"
-    );
+    for arch in ARCHS {
+        let path = bundle_path(arch);
+        let committed = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!("{path}: {e} (emit it: peacemaker-isa emit --kernel moe_slot_ops_v2_pm --arch {} ... --bundle)", arch.name())
+        });
+        let (_, text, _) = ops::emit_module_v2(arch).unwrap();
+        let elf = peacemaker_isa::native::assemble(&text, arch).unwrap();
+        let fresh =
+            peacemaker_isa::native::bundle(&elf, arch, peacemaker_isa::native::DEFAULT_HOST_TARGET);
+        assert!(
+            committed == fresh,
+            "{}: fresh emission differs from the committed bundle {path}",
+            module(arch)
+        );
+    }
 }
 
 /// v1 is untouched by v2: its committed bundle is still exactly the v1 emission.
 #[test]
 fn v1_committed_bundle_is_unchanged_by_v2() {
-    let path = format!(
-        "{}/../../kernels/{V1_MODULE}.hxaco",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let committed = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let (_, text, _) = ops::emit_module(ARCH).unwrap();
-    let elf = peacemaker_isa::native::assemble(&text, ARCH).unwrap();
-    let fresh =
-        peacemaker_isa::native::bundle(&elf, ARCH, peacemaker_isa::native::DEFAULT_HOST_TARGET);
-    assert!(committed == fresh, "{V1_MODULE}: v1 bundle changed");
+    for arch in ARCHS {
+        let path = format!(
+            "{}/../../kernels/{}.hxaco",
+            env!("CARGO_MANIFEST_DIR"),
+            v1_module(arch)
+        );
+        let committed = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let (_, text, _) = ops::emit_module(arch).unwrap();
+        let elf = peacemaker_isa::native::assemble(&text, arch).unwrap();
+        let fresh =
+            peacemaker_isa::native::bundle(&elf, arch, peacemaker_isa::native::DEFAULT_HOST_TARGET);
+        assert!(committed == fresh, "{}: v1 bundle changed", v1_module(arch));
+    }
 }
 
 /// The same `.text` through the ROCm oracle's `llvm-mc` + `ld.lld`.
@@ -258,70 +293,75 @@ fn v1_committed_bundle_is_unchanged_by_v2() {
 fn committed_bundle_text_equals_oracle_link() {
     let _ = require_rocm_tool!("llvm-mc");
     let _ = require_rocm_tool!("ld.lld");
-    let committed = std::fs::read(bundle_path()).unwrap();
-    let text = ops::emit_module_v2(ARCH).unwrap().1;
-    assert!(
-        text_section(&link(&text, ARCH.name(), MODULE)) == text_section(&committed),
-        "{MODULE}: oracle-linked emission differs from the committed bundle"
-    );
+    for arch in ARCHS {
+        let committed = std::fs::read(bundle_path(arch)).unwrap();
+        let text = ops::emit_module_v2(arch).unwrap().1;
+        assert!(
+            text_section(&link(&text, arch.name(), &module(arch))) == text_section(&committed),
+            "{}: oracle-linked emission differs from the committed bundle",
+            module(arch)
+        );
+    }
 }
 
 /// The committed shape contract is exactly what `contract_v2()` derives from fresh emission
-/// (`peacemaker-isa emit --kernel moe_slot_ops_v2_pm ... --shape crates/peacemaker-isa/kernels/moe_slot_ops_v2_pm.gfx1201.contract.json`).
+/// (`peacemaker-isa emit --kernel moe_slot_ops_v2_pm ... --shape crates/peacemaker-isa/kernels/moe_slot_ops_v2_pm.<arch>.contract.json`).
 #[test]
 fn committed_contract_equals_fresh_contract() {
-    let path = format!(
-        "{}/kernels/moe_slot_ops_v2_pm.{}.contract.json",
-        env!("CARGO_MANIFEST_DIR"),
-        ARCH.name()
-    );
-    let committed: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
-            .unwrap();
-    let emitted = ops::emit_v2(ARCH).unwrap();
-    let fresh = ops::contract_v2(ARCH, &emitted);
-    assert_eq!(committed, fresh, "{path} is stale");
-    assert_eq!(committed["symbol"], SYMBOL);
-    assert_eq!(committed["group_segment_fixed_bytes"], 0);
-    assert_eq!(committed["launch_dynamic_lds_bytes"], 0);
-    assert_eq!(committed["require_wave32"], true);
-    assert_eq!(committed["require_zero_private"], true);
-    assert_eq!(committed["require_zero_spills"], true);
-    assert_eq!(committed["vgpr_max"], 24);
-    let forbidden: Vec<&str> = committed["forbidden"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    for want in ["scratch_*", "ds_*", "buffer_atomic_*"] {
-        assert!(forbidden.contains(&want), "contract does not forbid {want}");
-    }
-    // The contract pins the census asserted above.
-    for (name, n) in [
-        ("s_endpgm", 1),
-        ("v_fma_f32", 8),
-        ("v_add_f32_e32", 8),
-        ("buffer_load_b128", 3),
-        ("buffer_store_b128", 2),
-        ("buffer_load_u16", 0),
-        ("buffer_load_b32", 0),
-        ("buffer_store_b32", 0),
-    ] {
-        assert_eq!(committed["counts"][name], n, "contract pins {name}");
-    }
-    // v1's contract is a different file with different pins and is not overwritten.
-    let v1: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(format!(
-            "{}/kernels/moe_slot_ops_pm.{}.contract.json",
+    for arch in ARCHS {
+        let path = format!(
+            "{}/kernels/moe_slot_ops_v2_pm.{}.contract.json",
             env!("CARGO_MANIFEST_DIR"),
-            ARCH.name()
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(v1["symbol"], V1_SYMBOL);
-    assert_eq!(v1["counts"]["v_fma_f32"], 1);
+            arch.name()
+        );
+        let committed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
+                .unwrap();
+        let emitted = ops::emit_v2(arch).unwrap();
+        let fresh = ops::contract_v2(arch, &emitted);
+        assert_eq!(committed, fresh, "{path} is stale");
+        assert_eq!(committed["symbol"], symbol(arch));
+        assert_eq!(committed["group_segment_fixed_bytes"], 0);
+        assert_eq!(committed["launch_dynamic_lds_bytes"], 0);
+        assert_eq!(committed["require_wave32"], true);
+        assert_eq!(committed["require_zero_private"], true);
+        assert_eq!(committed["require_zero_spills"], true);
+        assert_eq!(committed["vgpr_max"], 24);
+        let forbidden: Vec<&str> = committed["forbidden"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for want in ["scratch_*", "ds_*", "buffer_atomic_*"] {
+            assert!(forbidden.contains(&want), "contract does not forbid {want}");
+        }
+        // The contract pins the census asserted above.
+        for (name, n) in [
+            ("s_endpgm", 1),
+            ("v_fma_f32", 8),
+            ("v_add_f32_e32", 8),
+            ("buffer_load_b128", 3),
+            ("buffer_store_b128", 2),
+            ("buffer_load_u16", 0),
+            ("buffer_load_b32", 0),
+            ("buffer_store_b32", 0),
+        ] {
+            assert_eq!(committed["counts"][name], n, "contract pins {name}");
+        }
+        // v1's contract is a different file with different pins and is not overwritten.
+        let v1: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(format!(
+                "{}/kernels/moe_slot_ops_pm.{}.contract.json",
+                env!("CARGO_MANIFEST_DIR"),
+                arch.name()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v1["symbol"], v1_symbol(arch));
+        assert_eq!(v1["counts"]["v_fma_f32"], 1);
+    }
 }
 
 fn link(text: &str, arch: &str, stem: &str) -> Vec<u8> {
@@ -383,9 +423,9 @@ fn text_section(bytes: &[u8]) -> Vec<u8> {
 
 // ---- CPU interpreter vs the host reference ------------------------------------
 
-fn lift() -> peacemaker_ir::Program {
-    let text = ops::emit_module_v2(ARCH).unwrap().1;
-    let elf = peacemaker_isa::native::assemble(&text, ARCH).unwrap();
+fn lift(arch: Arch) -> peacemaker_ir::Program {
+    let text = ops::emit_module_v2(arch).unwrap().1;
+    let elf = peacemaker_isa::native::assemble(&text, arch).unwrap();
     peacemaker_lift::lift_object(
         &elf,
         peacemaker_lift::Options {
@@ -395,25 +435,35 @@ fn lift() -> peacemaker_ir::Program {
     .unwrap()
     .program
 }
-static PROGRAM: LazyLock<peacemaker_ir::Program> = LazyLock::new(lift);
+static PROGRAMS: LazyLock<Vec<peacemaker_ir::Program>> =
+    LazyLock::new(|| ARCHS.iter().map(|&a| lift(a)).collect());
+fn program(arch: Arch) -> &'static peacemaker_ir::Program {
+    &PROGRAMS[ARCHS.iter().position(|&a| a == arch).unwrap()]
+}
 
 /// Every instruction of the module has interpreter semantics. A failure names the exact missing opcodes.
 #[test]
 fn interpreter_covers_the_module() {
-    let program = &*PROGRAM;
-    let mut missing = std::collections::BTreeSet::new();
-    for k in &program.kernels {
-        for id in &k.body.layout {
-            let i = k.body.insts.get(*id).unwrap();
-            let row = peacemaker_ir::isa::lookup_inst(program.target.arch, &i)
-                .ok()
-                .unwrap();
-            if peacemaker_ir::emu::semantic_class(row.name).is_none() {
-                missing.insert(row.name);
+    for arch in ARCHS {
+        let program = program(arch);
+        let mut missing = std::collections::BTreeSet::new();
+        for k in &program.kernels {
+            for id in &k.body.layout {
+                let i = k.body.insts.get(*id).unwrap();
+                let row = peacemaker_ir::isa::lookup_inst(program.target.arch, &i)
+                    .ok()
+                    .unwrap();
+                if peacemaker_ir::emu::semantic_class(row.name).is_none() {
+                    missing.insert(row.name);
+                }
             }
         }
+        assert!(
+            missing.is_empty(),
+            "{}: no interpreter semantics: {missing:?}",
+            arch.name()
+        );
     }
-    assert!(missing.is_empty(), "no interpreter semantics: {missing:?}");
 }
 
 struct Rng(u64);
@@ -536,14 +586,43 @@ fn map_with_tail(mem: &mut Memory, name: &str, va: u64, bytes: Vec<u8>, fill: u8
         .unwrap();
 }
 
+/// The launch on every architecture the module is emitted for; the architectures must agree
+/// word for word (a NaN agrees with any NaN). Returns the first architecture's residual.
+fn run(name: &str, c: &Case) -> Vec<u32> {
+    let mut first: Option<Vec<u32>> = None;
+    for arch in ARCHS {
+        let got = run_on(arch, &format!("{name} [{}]", arch.name()), c);
+        match &first {
+            None => first = Some(got),
+            Some(f) => {
+                assert_eq!(
+                    f.len(),
+                    got.len(),
+                    "{name}: length differs on {}",
+                    arch.name()
+                );
+                for (i, (&a, &b)) in f.iter().zip(&got).enumerate() {
+                    assert!(
+                        same(a, b),
+                        "{name}: {} differs from {} at word {i}: {a:#010x} vs {b:#010x}",
+                        arch.name(),
+                        ARCHS[0].name()
+                    );
+                }
+            }
+        }
+    }
+    first.unwrap()
+}
+
 /// One full grid. Returns the residual after the launch; asserts that every other buffer (kernarg, inputs, the
 /// poison behind every buffer) is untouched.
-fn run(name: &str, c: &Case) -> Vec<u32> {
+fn run_on(arch: Arch, name: &str, c: &Case) -> Vec<u32> {
     assert_eq!(c.y.len(), c.grouped_rows * c.dim);
     assert_eq!(c.inverse_perm.len(), c.n_tokens * c.k_top);
     assert_eq!(c.weights.len(), c.n_tokens * c.k_top);
     assert_eq!(c.x.len(), c.n_tokens * c.dim);
-    let emu = Emulator::new(&PROGRAM, SYMBOL).unwrap();
+    let emu = Emulator::new(program(arch), &symbol(arch)).unwrap();
     let mut kern = Vec::new();
     for p in [Y_VA, PERM_VA, WEIGHTS_VA, X_VA] {
         kern.extend(p.to_le_bytes());
@@ -982,6 +1061,84 @@ fn overlaunched_tokens_and_column_blocks_touch_nothing() {
     }
 }
 
+/// A captured-style inverse map: 40 tokens each route 8 distinct experts of 64 (skewed low), grouped rows
+/// are expert-major in arrival order with every expert block padded to a 16-row tile, a few slots are
+/// dropped (-1, a non-local expert), and every row no live slot references holds NaN BF16 so a stray row
+/// read poisons an output word.
+#[test]
+fn emulated_expert_sorted_map_with_unreferenced_nan_rows() {
+    let mut rng = Rng(0x0E0E_5EED_1234_5678);
+    let (dim, k_top, n_tokens) = (2048usize, 8usize, 40usize);
+    const EXPERTS: usize = 64;
+    const TILE: usize = 16;
+    let mut count = vec![0usize; EXPERTS];
+    let mut slot_rows = Vec::new();
+    for _ in 0..n_tokens {
+        let mut chosen: Vec<usize> = Vec::new();
+        while chosen.len() < k_top {
+            let a = rng.below(EXPERTS);
+            let b = rng.below(EXPERTS);
+            let e = a.min(b);
+            if !chosen.contains(&e) {
+                chosen.push(e);
+            }
+        }
+        for e in chosen {
+            slot_rows.push((e, count[e]));
+            count[e] += 1;
+        }
+    }
+    let mut start = vec![0usize; EXPERTS];
+    let mut total = 0usize;
+    for e in 0..EXPERTS {
+        start[e] = total;
+        total += count[e].div_ceil(TILE) * TILE;
+    }
+    let rows = total + 5;
+    let mut c = random_case(&mut rng, dim, k_top, n_tokens, rows);
+    c.inverse_perm = slot_rows
+        .iter()
+        .map(|&(e, p)| (start[e] + p) as i32)
+        .collect();
+    for i in (3..c.inverse_perm.len()).step_by(37) {
+        c.inverse_perm[i] = -1;
+    }
+    let mut referenced = vec![false; rows];
+    for &p in c.inverse_perm.iter().filter(|&&p| p >= 0) {
+        referenced[p as usize] = true;
+    }
+    for r in (0..rows).filter(|&r| !referenced[r]) {
+        for m in 0..dim {
+            c.y[r * dim + m] = 0xffff;
+        }
+    }
+    check("expert sorted", &c);
+}
+
+/// Flipped-byte control: flipping one exponent bit of one live `y` element moves exactly the one
+/// expected output word (token of the slot, that column) and the flipped launch equals the flipped
+/// reference, so the harness can see a single wrong byte.
+#[test]
+fn emulated_flipped_byte_control_moves_exactly_the_expected_word() {
+    let mut rng = Rng(0xF11B_0000_0000_0001);
+    let (dim, k_top, n_tokens, rows) = (2048usize, 8usize, 3usize, 24usize);
+    let mut c = random_case(&mut rng, dim, k_top, n_tokens, rows);
+    c.inverse_perm = (0..(n_tokens * k_top) as i32).collect();
+    for w in c.weights.iter_mut() {
+        *w = 0.5;
+    }
+    let before = run("control before", &c);
+    let (slot, col) = (11usize, 1234usize);
+    let row = c.inverse_perm[slot] as usize;
+    c.y[row * dim + col] ^= 0x2000;
+    let after = run("control after", &c);
+    let changed: Vec<usize> = (0..before.len())
+        .filter(|&i| !same(before[i], after[i]))
+        .collect();
+    assert_eq!(changed, vec![(slot / k_top) * dim + col]);
+    check("control flipped", &c);
+}
+
 #[cfg(feature = "toolchain")]
 mod toolchain {
     use super::*;
@@ -995,51 +1152,58 @@ mod toolchain {
     /// of the linked ELF, obligation-free.
     #[test]
     fn module_passes_certification() {
+        for arch in ARCHS {
+            module_passes_certification_on(arch);
+        }
+    }
+
+    fn module_passes_certification_on(arch: Arch) {
+        let symbol = symbol(arch);
         let _ = require_rocm_tool!("llvm-mc");
         let _ = require_rocm_tool!("ld.lld");
         let _ = require_rocm_tool!("clang-offload-bundler");
         let _ = require_rocm_tool!("llvm-objdump");
         let _ = require_rocm_tool!("llvm-readobj");
-        let (emitted, text, _) = ops::emit_module_v2(ARCH).unwrap();
+        let (emitted, text, _) = ops::emit_module_v2(arch).unwrap();
         for e in &emitted {
-            ledger_replay::replay_waits(&e.s_text, ARCH).unwrap();
+            ledger_replay::replay_waits(&e.s_text, arch).unwrap();
         }
         let dir = std::env::temp_dir().join(format!(
             "peacemaker-isa-moe-slot-ops-v2-cert-{}-{}",
-            ARCH.name(),
+            arch.name(),
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let s = dir.join("module.s");
         std::fs::write(&s, &text).unwrap();
         let toolchain = Toolchain::oracle();
-        let build = build(&toolchain, &s, &dir.join("module.hsaco"), ARCH.name()).unwrap();
-        let m7 = pm_check::m7(&build.elf, ARCH.name(), SYMBOL)
-            .unwrap_or_else(|e| panic!("{SYMBOL}: {e}"));
+        let build = build(&toolchain, &s, &dir.join("module.hsaco"), arch.name()).unwrap();
+        let m7 = pm_check::m7(&build.elf, arch.name(), &symbol)
+            .unwrap_or_else(|e| panic!("{symbol}: {e}"));
         assert_eq!(
             (m7["lift"].as_str(), &m7["obligations"]),
             (Some("byte-exact"), &serde_json::json!({})),
-            "{SYMBOL}: {m7}"
+            "{symbol}: {m7}"
         );
         let path = format!(
             "{}/kernels/moe_slot_ops_v2_pm.{}.contract.json",
             env!("CARGO_MANIFEST_DIR"),
-            ARCH.name()
+            arch.name()
         );
         let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(json, ops::contract_v2(ARCH, &emitted[0]), "{path} is stale");
+        assert_eq!(json, ops::contract_v2(arch, &emitted[0]), "{path} is stale");
         let contract = serde_json::from_slice(&raw).unwrap();
         certify(
             &toolchain,
             &build,
             &s,
-            ARCH.name(),
+            arch.name(),
             &dir.join("manifest.json"),
             Some(&contract),
             "test",
             "test",
         )
-        .unwrap_or_else(|e| panic!("{SYMBOL}: {e}"));
+        .unwrap_or_else(|e| panic!("{symbol}: {e}"));
     }
 }

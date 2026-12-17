@@ -20,9 +20,9 @@
 //! `acc = fma(w, v, acc)`. Then
 //! `x_residual[t * dim + m] = RN(x_residual[t * dim + m] + acc)`.
 //!
-//! v2 ([`Gpu::moe_down_combine_grouped_bf16in_v2_pm`], separate bundle
-//! `kernels/moe_slot_ops_v2_pm_gfx1201.hxaco`, symbol
-//! `moe_down_combine_grouped_bf16in_v2_pm_gfx1201`) has the same operands and
+//! v2 ([`Gpu::moe_down_combine_grouped_bf16in_v2_pm`], separate per-arch bundles
+//! `kernels/moe_slot_ops_v2_pm_gfx1201.hxaco` and `..._gfx1151.hxaco`, symbols
+//! `moe_down_combine_grouped_bf16in_v2_pm_<arch>`) has the same operands and
 //! per-column arithmetic, but each of the 256 lanes owns eight contiguous
 //! columns (one 16-byte BF16 group per slot), so the slot index and weight are
 //! uniform per wave and reused across the eight columns. Grid
@@ -58,6 +58,10 @@ pub const MOE_DOWN_COMBINE_BF16IN_MAX_K_TOP: usize = 8;
 /// twin (bundle `kernels/moe_slot_ops_v2_pm_gfx1201.hxaco`).
 pub const MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL: &str =
     "moe_down_combine_grouped_bf16in_v2_pm_gfx1201";
+/// The gfx1151 twin of [`MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL`] (bundle
+/// `kernels/moe_slot_ops_v2_pm_gfx1151.hxaco`).
+pub const MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1151_SYMBOL: &str =
+    "moe_down_combine_grouped_bf16in_v2_pm_gfx1151";
 /// Output columns of one v2 workgroup: 256 lanes x eight contiguous columns.
 pub const MOE_DOWN_COMBINE_V2_COLS_PER_BLOCK: usize = 2048;
 /// HIP's grid y extent limit.
@@ -111,11 +115,31 @@ pub fn moe_slot_ops_pm_names(arch: &str) -> Option<(&'static str, &'static str)>
     }
 }
 
+/// Bundle name and device symbol of the v2 slot-ops combine for `arch` (what the admission log names);
+/// `None` where no v2 builder object exists.
+pub fn moe_slot_ops_v2_pm_names(arch: &str) -> Option<(&'static str, &'static str)> {
+    match arch {
+        "gfx1151" => Some((
+            "moe_slot_ops_v2_pm_gfx1151",
+            MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1151_SYMBOL,
+        )),
+        "gfx1201" => Some((
+            "moe_slot_ops_v2_pm_gfx1201",
+            MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL,
+        )),
+        _ => None,
+    }
+}
+
 /// Embedded image and device symbol (also the module key) of the v2 combine
 /// bundle for `arch`; `None` where no builder object exists. The anchor of
 /// `PrefillRoute::MoeCombineV2`'s raw inventory.
 pub(crate) fn moe_slot_ops_v2_kernel(arch: &str) -> Option<(&'static [u8], &'static str)> {
     match arch {
+        "gfx1151" => Some((
+            kernels::MOE_SLOT_OPS_V2_PM_GFX1151,
+            MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1151_SYMBOL,
+        )),
         "gfx1201" => Some((
             kernels::MOE_SLOT_OPS_V2_PM_GFX1201,
             MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL,
@@ -343,7 +367,7 @@ impl Gpu {
         let refuse = |what: &str| Err(hip_bridge::HipError::new(0, &format!("{label}: {what}")));
         let Some((image, symbol)) = kernel else {
             return refuse(&format!(
-                "the slot-ops combine is a gfx1201 builder module (device is {}); no hipcc fallback",
+                "the slot-ops combine is a builder module (device is {}); no hipcc fallback",
                 self.arch
             ));
         };
@@ -520,15 +544,28 @@ mod tests {
     }
 
     #[test]
-    fn v2_kernel_selection_is_gfx1201_only_and_separate_from_v1() {
-        let (v2_image, v2_symbol) = moe_slot_ops_v2_kernel("gfx1201").unwrap();
-        let (v1_image, v1_symbol) = moe_slot_ops_kernel("gfx1201").unwrap();
-        assert_eq!(v2_symbol, MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL);
-        assert_eq!(v2_symbol, "moe_down_combine_grouped_bf16in_v2_pm_gfx1201");
-        assert_ne!(v2_symbol, v1_symbol);
-        assert_ne!(v2_image, v1_image, "v2 has its own bundle");
+    fn v2_kernel_selection_is_gfx1201_and_gfx1151_and_separate_from_v1() {
+        for (arch, want) in [
+            ("gfx1201", MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL),
+            ("gfx1151", MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1151_SYMBOL),
+        ] {
+            let (v2_image, v2_symbol) = moe_slot_ops_v2_kernel(arch).unwrap();
+            let (v1_image, v1_symbol) = moe_slot_ops_kernel(arch).unwrap();
+            assert_eq!(v2_symbol, want);
+            assert_eq!(
+                v2_symbol,
+                format!("moe_down_combine_grouped_bf16in_v2_pm_{arch}")
+            );
+            assert_ne!(v2_symbol, v1_symbol);
+            assert_ne!(v2_image, v1_image, "v2 has its own bundle");
+        }
+        assert_ne!(
+            moe_slot_ops_v2_kernel("gfx1201").unwrap().0,
+            moe_slot_ops_v2_kernel("gfx1151").unwrap().0,
+            "one bundle per arch"
+        );
         for arch in [
-            "gfx1200", "gfx1100", "gfx1101", "gfx1151", "gfx942", "gfx1030", "gfx11", "",
+            "gfx1200", "gfx1100", "gfx1101", "gfx1150", "gfx942", "gfx1030", "gfx11", "",
         ] {
             assert!(moe_slot_ops_v2_kernel(arch).is_none(), "{arch:?}");
         }
@@ -536,15 +573,17 @@ mod tests {
 
     #[test]
     fn v2_embedded_image_exports_the_launcher_symbol() {
-        let (image, symbol) = moe_slot_ops_v2_kernel("gfx1201").unwrap();
-        assert!(
-            image.windows(4).any(|w| w == b"\x7fELF"),
-            "no device ELF in the {symbol} bundle"
-        );
-        assert!(
-            image.windows(symbol.len()).any(|w| w == symbol.as_bytes()),
-            "{symbol} missing from its image"
-        );
+        for arch in ["gfx1201", "gfx1151"] {
+            let (image, symbol) = moe_slot_ops_v2_kernel(arch).unwrap();
+            assert!(
+                image.windows(4).any(|w| w == b"\x7fELF"),
+                "no device ELF in the {symbol} bundle"
+            );
+            assert!(
+                image.windows(symbol.len()).any(|w| w == symbol.as_bytes()),
+                "{symbol} missing from its image"
+            );
+        }
     }
 
     #[test]

@@ -6276,9 +6276,11 @@ pub(super) fn expert_iu4_log_line(
                 ),
                 plan,
             ) {
-                // v2 exists on gfx1201 only (its admission requires the raw inventory row).
-                "moe_slot_ops_v2_pm_gfx1201[moe_down_combine_grouped_bf16in_v2_pm_gfx1201]"
-                    .to_string()
+                // v2 exists on gfx1201 and gfx1151 (its admission requires the raw inventory row).
+                match rdna_compute::moe_slot_ops::moe_slot_ops_v2_pm_names(arch) {
+                    Some((bundle, symbol)) => format!("{bundle}[{symbol}]"),
+                    None => "unreported".to_string(),
+                }
             } else {
                 match rdna_compute::moe_slot_ops::moe_slot_ops_pm_names(arch) {
                     Some((bundle, symbol)) => format!("{bundle}[{symbol}]"),
@@ -6592,6 +6594,51 @@ pub(super) fn expert_iu4_combine_v2_selected(gpu: &Gpu, plan: &ExpertIu4Plan) ->
         &gpu.arch,
         gpu.moe_combine_v2_available(),
         plan,
+    )
+}
+
+/// Pure selection of the v2 combine twin for the admitted 35B WMMA prefill chain: the route flag
+/// resolves on `arch` (explicit `1`/`0` wins, unset follows qualification), the v2 bundle exists
+/// on the device (`available`), and the launch is the admitted chain shape (down width 2048, top-k
+/// 8, at least 512 rows) that the v2 kernel accepts. Anything else keeps v1. Independent of the
+/// IU4 admission: the chain runs when IU4 is not admitted.
+pub(super) fn wmma_chain_combine_v2_admits(
+    flag: Option<bool>,
+    arch: &str,
+    available: bool,
+    dim: usize,
+    k_top: usize,
+    rows: usize,
+    grouped_rows: usize,
+) -> bool {
+    use rdna_compute::prefill_route_capabilities::{enabled, PrefillRoute};
+    enabled(flag, arch, PrefillRoute::MoeCombineV2)
+        && available
+        && dim == 2048
+        && k_top == 8
+        && rows >= rdna_compute::gemm::QWEN4_F16_WMMA_MIN_TOKENS
+        && rdna_compute::moe_slot_ops::moe_combine_v2_shape_supported(
+            dim,
+            k_top,
+            rows,
+            grouped_rows,
+        )
+}
+
+/// Whether the WMMA-chain combine of this prefill call runs the v2 twin on `gpu`.
+pub(super) fn wmma_chain_combine_v2_selected(
+    gpu: &Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    grouped_rows: usize,
+) -> bool {
+    wmma_chain_combine_v2_admits(
+        *MOE_COMBINE_V2,
+        &gpu.arch,
+        gpu.moe_combine_v2_available(),
+        p.down_m,
+        p.k_top,
+        p.batch_size,
+        grouped_rows,
     )
 }
 
@@ -8482,6 +8529,79 @@ mod tests {
             plan.rows,
             plan.grouped_rows
         ));
+    }
+
+    #[test]
+    fn wmma_chain_combine_v2_is_the_admitted_35b_chain_shape_only() {
+        let (rows, grouped) = (2048usize, 2048 * 8 + 256 * 15);
+        // The admitted shape on an arch with the bundle: dim 2048, K=8, >= 512 rows.
+        assert!(wmma_chain_combine_v2_admits(
+            Some(true),
+            "gfx1151",
+            true,
+            2048,
+            8,
+            rows,
+            grouped
+        ));
+        assert!(wmma_chain_combine_v2_admits(
+            Some(true),
+            "gfx1151",
+            true,
+            2048,
+            8,
+            512,
+            512 * 8 + 256 * 15
+        ));
+        // Unset follows qualification: gfx1151 is not qualified (explicit flag only), gfx1201 is.
+        assert!(!wmma_chain_combine_v2_admits(
+            None, "gfx1151", true, 2048, 8, rows, grouped
+        ));
+        assert!(wmma_chain_combine_v2_admits(
+            None, "gfx1201", true, 2048, 8, rows, grouped
+        ));
+        // An explicit 0 kills it, a missing bundle keeps v1, gfx1100 has no bundle.
+        assert!(!wmma_chain_combine_v2_admits(
+            Some(false),
+            "gfx1151",
+            true,
+            2048,
+            8,
+            rows,
+            grouped
+        ));
+        assert!(!wmma_chain_combine_v2_admits(
+            Some(true),
+            "gfx1151",
+            false,
+            2048,
+            8,
+            rows,
+            grouped
+        ));
+        assert!(!wmma_chain_combine_v2_admits(
+            Some(true),
+            "gfx1100",
+            false,
+            2048,
+            8,
+            rows,
+            grouped
+        ));
+        // Other widths, other K and short rows keep v1 even when forced on.
+        for (dim, k, r) in [
+            (4096usize, 8usize, rows),
+            (1024, 8, rows),
+            (2048, 4, rows),
+            (2048, 1, rows),
+            (2048, 8, 511),
+            (2048, 8, 8),
+        ] {
+            assert!(
+                !wmma_chain_combine_v2_admits(Some(true), "gfx1151", true, dim, k, r, r * 8 + 3840),
+                "dim {dim} k {k} rows {r}"
+            );
+        }
     }
 }
 
