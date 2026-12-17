@@ -943,6 +943,15 @@ impl Qwen4Config {
         Self::parse_value(value, ParseMode::Production)
     }
 
+    /// Like runtime admission, but distinguish malformed metadata (`Err`) from
+    /// a complete config that fails the production profile checks (`Ok(None)`).
+    pub fn probe_metadata_json(json: &str) -> Result<Option<Self>, String> {
+        let value = serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
+        check_nested_envelope(&value)?;
+        let cfg = Self::parse_fields(&value, ParseMode::Production)?;
+        Ok(cfg.validate().is_ok().then_some(cfg))
+    }
+
     /// Parse the strict nested runtime envelope from HFQ metadata.
     pub fn from_nested_metadata_json(json: &str) -> Result<Self, String> {
         Self::from_nested_json(json)
@@ -980,6 +989,12 @@ impl Qwen4Config {
     }
 
     fn parse_value(value: &Value, mode: ParseMode) -> Result<Self, String> {
+        let cfg = Self::parse_fields(value, mode)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn parse_fields(value: &Value, mode: ParseMode) -> Result<Self, String> {
         let config = match value.get("config") {
             Some(config) => config,
             None => value,
@@ -1189,7 +1204,7 @@ impl Qwen4Config {
         let (num_experts, num_experts_per_tok, moe_intermediate_size, shared, norm_topk_prob) =
             ffn.scalar_mirror();
         let trunk_iu4_default = parse_trunk_iu4_default(value, &profile)?;
-        let cfg = Self {
+        Ok(Self {
             architecture_id: ARCH_ID,
             model_type,
             text_model_type: text_model_type.to_string(),
@@ -1255,9 +1270,7 @@ impl Qwen4Config {
             trunk_iu4_default,
             trunk_shard: None,
             mtp_head: None,
-        };
-        cfg.validate()?;
-        Ok(cfg)
+        })
     }
 
     /// Validate the profile: exact pinned Qwen3.8-Flash-Next geometry for

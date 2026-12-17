@@ -309,8 +309,11 @@ impl HostProbe for SystemProbe<'_> {
 
     fn model_trunk(&self, path: &Path) -> Result<Option<(String, u64)>, ()> {
         let hfq = HfqFile::open(path).map_err(|_| ())?;
-        let config = hipfire_arch_qwen4::Qwen4Config::from_metadata_json(&hfq.metadata_json)
-            .map_err(|_| ())?;
+        let Some(config) = hipfire_arch_qwen4::Qwen4Config::probe_metadata_json(&hfq.metadata_json)
+            .map_err(|_| ())?
+        else {
+            return Ok(None);
+        };
         let geometry = match TrunkGeometry::for_config(&config) {
             Ok(geometry) => geometry,
             Err(_) => return Ok(None),
@@ -346,6 +349,66 @@ mod tests {
     fn release(holder: File) {
         // SAFETY: valid descriptor owned by `holder`.
         assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) }, 0);
+    }
+
+    #[test]
+    fn system_probe_distinguishes_unmatched_unsupported_and_unreadable_models() {
+        use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqMemTensor};
+
+        let root = scratch("trunk");
+        let paths = Paths {
+            models: root.join("models"),
+            config: crate::ConfigPaths::under(&root),
+            registry: crate::RegistryPaths {
+                cache: root.join("registry.cache.json"),
+            },
+            root,
+        };
+        let probe = SystemProbe::new(&paths);
+        let path = paths.root.join("flash.mq4");
+        let write = |metadata: &str| {
+            write_hfqm_package_mem(
+                &path,
+                QWEN4_ARCH_ID,
+                metadata,
+                &[HfqMemTensor {
+                    name: "model.embed_tokens.weight".into(),
+                    quant_type: 1,
+                    shape: vec![4, 4],
+                    group_size: 0,
+                    data: vec![0; 32],
+                }],
+            )
+            .unwrap();
+        };
+        let mut config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../hipfire-arch-qwen4/tests/fixtures/qwen4_vision_config.json"
+        ))
+        .unwrap();
+        write(&config.to_string());
+        let (sha, pin) = probe.model_trunk(&path).unwrap().unwrap();
+        assert_eq!(pin, npu_trunk::trunk_pin_bytes_for(&FLASH_NEXT_GEOM));
+        let records = read_calibration_records(&paths.root.join("absent.json")).unwrap();
+        assert!(!records.iter().any(|(digest, _)| digest == &sha));
+
+        config["text_config"]["hidden_size"] = 2561.into();
+        write(&config.to_string());
+        assert_eq!(probe.model_trunk(&path), Ok(None));
+        // Unlike Flash-Next, 35B admits other widths before the trunk checks them.
+        let mut moe: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../hipfire-arch-qwen4/tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .unwrap();
+        moe["text_config"]["hidden_size"] = 3072.into();
+        let metadata = moe.to_string();
+        hipfire_arch_qwen4::Qwen4Config::from_metadata_json(&metadata).unwrap();
+        write(&metadata);
+        assert_eq!(probe.model_trunk(&path), Ok(None));
+        write("{}");
+        assert_eq!(probe.model_trunk(&path), Err(()));
+        std::fs::write(&path, b"HFQ").unwrap();
+        assert_eq!(probe.model_trunk(&path), Err(()));
+        std::fs::remove_dir_all(paths.root).unwrap();
     }
 
     #[test]

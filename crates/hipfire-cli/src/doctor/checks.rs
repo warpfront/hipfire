@@ -387,7 +387,7 @@ fn model(probe: &dyn HostProbe) -> (Check, Option<Matched>) {
         }
         seen.push(format!("{}…", sha.get(..8).unwrap_or(&sha)));
     }
-    let detail = if candidates.is_empty() {
+    let mut detail = if candidates.is_empty() {
         "no local Qwen4 (arch 16) model".to_owned()
     } else {
         let mut categories = Vec::new();
@@ -413,14 +413,13 @@ fn model(probe: &dyn HostProbe) -> (Check, Option<Matched>) {
             categories.join("; ")
         )
     };
-    (
-        fail(
-            "model",
-            detail,
-            "Pull a supported Qwen4 model, or restore a matching NPU trunk calibration.",
-        ),
-        None,
-    )
+    let fix = if !seen.is_empty() && records.iter().any(|(_, source)| *source == "file") {
+        detail.push_str("; active calibration file override replaces all built-in records");
+        "Remove the override or move the default npu-trunk/calibration.json aside to use built-ins."
+    } else {
+        "Pull a supported Qwen4 model, or restore a matching NPU trunk calibration."
+    };
+    (fail("model", detail, fix), None)
 }
 
 /// `gpu` is `None` when there is no gfx1151 GPU to probe.
@@ -1077,35 +1076,26 @@ mod tests {
         assert!(geometry.detail.contains("unsupported NPU trunk geometry"));
 
         let matched_model = probe.models[0].0.clone();
+        let model_file = |name: &str| LocalModelFile {
+            path: PathBuf::from(format!("/home/{FAKE_USER}/.hipfire/models/{name}")),
+            tag: None,
+        };
         probe.models = vec![
             (matched_model, Ok(Some("f".repeat(64)))),
-            (
-                LocalModelFile {
-                    path: PathBuf::from(format!(
-                        "/home/{FAKE_USER}/.hipfire/models/unsupported.hfq"
-                    )),
-                    tag: None,
-                },
-                Ok(None),
-            ),
-            (
-                LocalModelFile {
-                    path: PathBuf::from(format!(
-                        "/home/{FAKE_USER}/.hipfire/models/unreadable.hfq"
-                    )),
-                    tag: None,
-                },
-                Err(()),
-            ),
+            (model_file("unsupported-a.hfq"), Ok(None)),
+            (model_file("unsupported-b.hfq"), Ok(None)),
+            (model_file("unreadable-a.hfq"), Err(())),
+            (model_file("unreadable-b.hfq"), Err(())),
+            (model_file("unreadable-c.hfq"), Err(())),
         ];
         let outcome = run(&probe);
         let mixed = only_failure(&outcome, "model");
-        assert!(mixed.detail.contains("3 local Qwen4 model(s)"));
+        assert!(mixed.detail.contains("6 local Qwen4 model(s)"));
         assert!(mixed.detail.contains("1 without a matching calibration"));
         assert!(mixed
             .detail
-            .contains("1 with unsupported NPU trunk geometry"));
-        assert!(mixed.detail.contains("1 unreadable"));
+            .contains("2 with unsupported NPU trunk geometry"));
+        assert!(mixed.detail.contains("3 unreadable"));
         for (file, _) in &probe.models {
             assert!(!mixed.detail.contains(file.path.to_str().unwrap()));
         }
@@ -1114,6 +1104,19 @@ mod tests {
         let outcome = run(&probe);
         let check = only_failure(&outcome, "model");
         assert_eq!(check.detail, "no local Qwen4 (arch 16) model");
+    }
+
+    #[test]
+    fn model_names_an_unmatched_file_override_without_exposing_its_path() {
+        let mut probe = FakeProbe::healthy();
+        probe.records = Ok(vec![("f".repeat(64), "file")]);
+        let outcome = run(&probe);
+        let check = only_failure(&outcome, "model");
+        assert!(check.detail.contains("calibration file override"));
+        assert!(!check.detail.contains(FAKE_USER));
+        let fix = check.fix.as_deref().unwrap();
+        assert!(fix.contains("Remove the override"));
+        assert!(!fix.contains(FAKE_USER));
     }
 
     #[test]
@@ -1136,7 +1139,12 @@ mod tests {
             path: PathBuf::from("/fake/models/other.mq4"),
             tag: None,
         };
-        probe.models.insert(0, (other, Ok(Some("e".repeat(64)))));
+        let unreadable = LocalModelFile {
+            path: PathBuf::from(format!("/home/{FAKE_USER}/.hipfire/models/unreadable.hfq")),
+            tag: None,
+        };
+        probe.models.insert(0, (unreadable, Err(())));
+        probe.models.insert(1, (other, Ok(Some("e".repeat(64)))));
         let outcome = run(&probe);
         assert!(failed(&outcome).is_empty());
         let model = outcome.model.unwrap();
