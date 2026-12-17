@@ -68,6 +68,9 @@ pub fn drive(
     let _serving = m.ple_serving_guard();
     // Every RequestRun samples with its own config and RNG: no cohort gate.
     sched.per_lane_sampling = true;
+    if route == GenerationRoute::GlimmerAr {
+        super::glimmer::clear_handoffs();
+    }
     let state = m
         .state
         .as_deref_mut()
@@ -736,6 +739,8 @@ impl Driver {
         {
             drop(_scope);
             let handoff = handoff_started_in_think(sched, idx, &key, &req, route)?;
+            // The singleton prefills this render: its replay is resolved now.
+            super::glimmer::note_handoff(&key, &req.original_msg, &prompt);
             self.handoffs.push(handoff);
             return Ok(());
         }
@@ -2963,6 +2968,44 @@ mod tests {
             .map(|msg| tag(&msg))
             .collect();
         assert_eq!(order, ["A", "B", "generate"]);
+    }
+
+    /// HIPF-1456 S2: while a handoff waits, the driver drains no arrival: an
+    /// arrival the drain would consume (an invalid line) stays in the inbox,
+    /// behind the handoff.
+    #[test]
+    fn drain_gate_keeps_arrivals_behind_a_pending_handoff() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(DaemonMsg::ParseError("later".into())).unwrap();
+        let mut inbox = DaemonInbox::new(rx);
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        let mut model =
+            LoadedModel::skeleton(0, tokenizer, 2, 2, String::new(), Some("x".into()), None);
+        let mut sched = ContinuousBatchScheduler::new(2, 128);
+        let mut driver = qwen_driver();
+        let mut out = std::io::stdout();
+        let tags = |inbox: &mut DaemonInbox| -> Vec<String> {
+            std::iter::from_fn(|| inbox.try_recv().ok())
+                .map(|msg| match msg {
+                    DaemonMsg::ParseError(tag) => tag,
+                    _ => "other".into(),
+                })
+                .collect()
+        };
+        driver.handoffs.push(DaemonMsg::ParseError("A".into()));
+        driver
+            .arrivals(&mut sched, &mut model, &mut out, &mut inbox)
+            .unwrap();
+        publish_handoffs(&mut inbox, &mut driver.handoffs);
+        assert_eq!(tags(&mut inbox), ["A", "later"]);
+        // Without a pending handoff the drain consumes it (the gate is not inverted).
+        tx.send(DaemonMsg::ParseError("later".into())).unwrap();
+        driver
+            .arrivals(&mut sched, &mut model, &mut out, &mut inbox)
+            .unwrap();
+        assert!(tags(&mut inbox).is_empty());
     }
 
     /// HIPF-1377 B1 / HIPF-1385: a Glimmer prompt (as rendered at

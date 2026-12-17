@@ -36,7 +36,9 @@
   lane renders it, with its assistant-turn replay) and `max_tokens` come
   within the fit margin of `max_seq` goes to the singleton at assignment
   (and from there to the legacy loop at the last row), so a lane never
-  refuses or shortens a request that the legacy loop admits.
+  refuses or shortens a request that the legacy loop admits. The singleton
+  prefills the prompt that the lane rendered, so a peer turn committed in
+  between cannot change its replay.
 - **engine_loop_ab: Glimmer DFlash judgment** (HIPF-1363). The harness
   does not compare `dflash_profit_ratio`, because it is a wall-time ratio.
   The new route key `legacy_spec_eos` (intended diff 8) accepts the terminal

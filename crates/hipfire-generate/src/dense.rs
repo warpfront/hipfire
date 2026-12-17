@@ -4473,20 +4473,33 @@ pub fn generate_muse_glimmer(
     let glimmer_replay_lookups = std::cell::Cell::new(0usize);
 
     // ── Prompt build (same two-path branch as the gemma4 AR path) ──
-    let prompt_ids: Vec<u32> = match glimmer_prompt_ids(
-        m.tokenizer.as_ref().unwrap(),
-        m.chat_template.as_ref(),
-        &mut m.asst_turn_cache,
-        bos_tok,
+    // A request a Glimmer lane handed off prefills the prompt the lane rendered:
+    // a peer turn committed since then must not change its replay.
+    let handed_off = crate::engine::glimmer::take_handoff(
+        id,
+        active_attempt_id(),
         prompt,
         system_prompt,
-        reasoning_effort,
-        max_think_tokens,
-        tools,
         messages_history,
-        &glimmer_replay_hits,
-        &glimmer_replay_lookups,
-    ) {
+    );
+    let rendered = match handed_off {
+        Some(ids) => Ok(ids),
+        None => glimmer_prompt_ids(
+            m.tokenizer.as_ref().unwrap(),
+            m.chat_template.as_ref(),
+            &mut m.asst_turn_cache,
+            bos_tok,
+            prompt,
+            system_prompt,
+            reasoning_effort,
+            max_think_tokens,
+            tools,
+            messages_history,
+            &glimmer_replay_hits,
+            &glimmer_replay_lookups,
+        ),
+    };
+    let prompt_ids: Vec<u32> = match rendered {
         Ok(ids) => ids,
         Err(e) => {
             emit_error_with_id(stdout, id, e);
