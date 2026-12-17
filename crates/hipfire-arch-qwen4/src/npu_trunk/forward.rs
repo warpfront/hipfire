@@ -39,6 +39,7 @@ pub(super) struct NpuForward {
     request_cal: Option<(u64, coproc::Calibration)>,
     layers: Vec<NpuLayer>,
     emulation: Option<EmulationScratch>,
+    dtype: DType,
     // The pack producer writes compact activation sidecars in both modes.
     scales: [GpuTensor; 2],
     bank_b: Option<Qwen4GpuForwardScratch>,
@@ -313,6 +314,7 @@ enum PreparedLayers {
 pub(crate) struct PreparedTrunk {
     mode: Mode,
     geom: &'static TrunkGeometry,
+    dtype: DType,
     layers: PreparedLayers,
     download_ms: f64,
     pack_ms: f64,
@@ -336,11 +338,9 @@ fn trunk_route_name(default: Option<rdna_compute::TrunkIu4Default>) -> String {
     )
 }
 
-/// Why `auto` has no measured calibration record to bind for `geom` (`None`: it has one). A geometry with no built-in
-/// record (Qwen4-35B-A3B until its measured calibration ships) arms under `auto` only from a calibration file at the
-/// configured path; the forced modes (`emulate`, `on`) are its lab routes.
-fn calibration_record_missing(geom: &TrunkGeometry, route: &str) -> Option<String> {
-    if trunk::builtin_record_for(geom, route).is_some() {
+/// Refuse `auto` before the firmware probe if neither a built-in nor a file can supply the record.
+fn calibration_record_missing(geom: &TrunkGeometry, dtype: DType, route: &str) -> Option<String> {
+    if trunk::builtin_record_for(geom, dtype, route).is_some() {
         return None;
     }
     let path = hipfire_config::npu_trunk_calibration_path();
@@ -356,6 +356,7 @@ fn calibration_record_missing(geom: &TrunkGeometry, route: &str) -> Option<Strin
 
 fn match_calibration(
     geom: &TrunkGeometry,
+    dtype: DType,
     gpu: &Gpu,
     bundle: &Qwen4Bundle,
     route: &str,
@@ -370,9 +371,13 @@ fn match_calibration(
     ),
     String,
 > {
-    let (mut cal, source) =
-        trunk::load_calibration_for(geom, hipfire_config::npu_trunk_calibration_path(), route)
-            .map_err(|e| format!("calibration unavailable: {e}"))?;
+    let (mut cal, source) = trunk::load_calibration_for(
+        geom,
+        dtype,
+        hipfire_config::npu_trunk_calibration_path(),
+        route,
+    )
+    .map_err(|e| format!("calibration unavailable: {e}"))?;
     let index = bundle
         .npu_model_index
         .as_ref()
@@ -414,6 +419,7 @@ fn match_calibration(
 
 fn pack_stock(
     geom: &TrunkGeometry,
+    dtype: DType,
     mode: Mode,
     raw: Vec<(Shape, Vec<(usize, Vec<u8>)>)>,
     families: FamilyMask,
@@ -430,7 +436,8 @@ fn pack_stock(
                 .zip(mats)
                 .map(|(&(family, _, _), (m, bytes))| trunk::MatrixRef {
                     family,
-                    mq6: bytes,
+                    dtype,
+                    bytes,
                     m: *m,
                     k,
                 })
@@ -466,6 +473,7 @@ fn pack_stock(
                 debug_assert_eq!(*m, width as usize);
                 trunk::pack_matrix_direct(
                     bytes,
+                    dtype,
                     *m,
                     k,
                     &mut codes[col as usize * k..(col as usize + m) * k],
@@ -498,7 +506,7 @@ impl NpuForward {
             .map(|overlay| overlay.default)
             .or(bundle.config.trunk_iu4_default);
         // Selected by the eligibility check from the typed profile and the exact model dimensions.
-        let geom_cell = std::cell::Cell::new(None::<&'static TrunkGeometry>);
+        let geom_cell = std::cell::Cell::new(None);
         let result = coproc::admission::prepare_after_checks(
             || {
                 if *bundle.weights.band_scope()
@@ -512,13 +520,7 @@ impl NpuForward {
                 // The typed profile AND the exact dimensions (K, layer counts) pick the geometry; any other model
                 // refuses here, before any download, packing or NPU allocation.
                 let geom = TrunkGeometry::for_config(&bundle.config).map_err(fail)?;
-                geom_cell.set(Some(geom));
-                if mode == Mode::Auto {
-                    if let Some(reason) = calibration_record_missing(geom, &trunk_route_name(route))
-                    {
-                        return Err(fail(reason));
-                    }
-                }
+                let mut source = None;
                 if mode != Mode::Emulate
                     && (rows != 8192
                         || scratch_mode != Qwen4ForwardScratchMode::Full
@@ -540,12 +542,31 @@ impl NpuForward {
                     for (reference, &family) in refs.into_iter().zip(shape.families()) {
                         let (width, k) = (geom.family_cols(family), geom.k());
                         let w = bundle.weights.resident(reference)?;
-                        if w.dtype != DType::MQ6G256V2 || reference.shape.as_slice() != [width, k] {
+                        let dtype = *source.get_or_insert(w.dtype);
+                        if !geom.admits_source(w.dtype) || w.dtype != dtype {
                             return Err(fail(format!(
-                                "{} requires stock MQ6G256V2 [{width},{k}]",
+                                "{}: unsupported or mixed {} source {:?} (first: {dtype:?})",
+                                reference.name, geom.name, w.dtype
+                            )));
+                        }
+                        if reference.shape.as_slice() != [width, k] {
+                            return Err(fail(format!("{} requires [{width},{k}]", reference.name)));
+                        }
+                        if w.buf.size() < trunk::source_bytes(dtype, width, k).map_err(fail)? {
+                            return Err(fail(format!(
+                                "{}: short {dtype:?} source buffer",
                                 reference.name
                             )));
                         }
+                    }
+                }
+                let dtype = source.ok_or_else(|| fail("no trunk projections"))?;
+                geom_cell.set(Some((geom, dtype)));
+                if mode == Mode::Auto {
+                    if let Some(reason) =
+                        calibration_record_missing(geom, dtype, &trunk_route_name(route))
+                    {
+                        return Err(fail(reason));
                     }
                 }
                 // The planner prices the map's layer counts and K: they must be this model's.
@@ -579,20 +600,27 @@ impl NpuForward {
                 }
             },
             |firmware| {
-                let geom = geom_cell
+                let (geom, dtype) = geom_cell
                     .get()
                     .expect("eligibility selected the trunk geometry");
                 if mode != Mode::Auto {
                     return Ok((None, FamilyMask::ALL, route));
                 }
                 let trunk_route = trunk_route_name(route);
-                let (cal, key, source, _) =
-                    match_calibration(geom, gpu, bundle, &trunk_route, mode, firmware.as_deref())
-                        .map_err(fail)?;
+                let (cal, key, source, _) = match_calibration(
+                    geom,
+                    dtype,
+                    gpu,
+                    bundle,
+                    &trunk_route,
+                    mode,
+                    firmware.as_deref(),
+                )
+                .map_err(fail)?;
                 Ok((Some((cal, key, source)), FamilyMask::ALL, route))
             },
             |(matched, families, overlay_route)| {
-                let geom = geom_cell
+                let (geom, dtype) = geom_cell
                     .get()
                     .expect("eligibility selected the trunk geometry");
                 let started = Instant::now();
@@ -610,7 +638,8 @@ impl NpuForward {
                         let m = reference.shape[0];
                         let bytes = if mode != Mode::Auto || families.contains(family) {
                             let w = bundle.weights.resident(reference)?;
-                            let mut bytes = vec![0; m * geom.k() / 256 * 200];
+                            let mut bytes =
+                                vec![0; trunk::source_bytes(dtype, m, geom.k()).map_err(fail)?];
                             gpu.hip.memcpy_dtoh(&mut bytes, &w.buf)?;
                             bytes
                         } else {
@@ -623,13 +652,14 @@ impl NpuForward {
                 let download_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let packing_started = Instant::now();
                 let layers = if mode == Mode::Auto {
-                    PreparedLayers::Packed(pack_stock(geom, mode, raw, families)?)
+                    PreparedLayers::Packed(pack_stock(geom, dtype, mode, raw, families)?)
                 } else {
                     PreparedLayers::Stock(raw)
                 };
                 let pack_ms = packing_started.elapsed().as_secs_f64() * 1000.0;
                 Ok(Some(PreparedTrunk {
                     geom,
+                    dtype,
                     mode,
                     layers,
                     download_ms,
@@ -683,6 +713,7 @@ impl NpuForward {
         };
         let PreparedTrunk {
             geom,
+            dtype,
             mode,
             layers,
             download_ms,
@@ -711,7 +742,7 @@ impl NpuForward {
         let matched = if mode == Mode::Auto {
             matched
         } else {
-            match match_calibration(geom, gpu, bundle, &trunk_route, mode, None) {
+            match match_calibration(geom, dtype, gpu, bundle, &trunk_route, mode, None) {
                 Ok((cal, key, source, selected)) => {
                     families = selected;
                     Some((cal, key, source))
@@ -747,7 +778,7 @@ impl NpuForward {
         let packing_started = Instant::now();
         let packed = match layers {
             PreparedLayers::Packed(packed) => packed,
-            PreparedLayers::Stock(raw) => pack_stock(geom, mode, raw, families)?,
+            PreparedLayers::Stock(raw) => pack_stock(geom, dtype, mode, raw, families)?,
         };
         pack_ms += packing_started.elapsed().as_secs_f64() * 1000.0;
         let started = Instant::now();
@@ -927,7 +958,9 @@ impl NpuForward {
             } else {
                 (None, Vec::new(), Vec::new())
             };
-            let zab_source = if pre_overlay {
+            let zab_source = if dtype == DType::Q8_0 {
+                "Q8_0-DtoH"
+            } else if pre_overlay {
                 "stock-MQ6-DtoH-before-overlay"
             } else {
                 "stock-MQ6-DtoH"
@@ -984,6 +1017,7 @@ impl NpuForward {
                 request_cal: None,
                 layers,
                 emulation,
+                dtype,
                 scales: [d0, d1],
                 bank_b,
                 runtime,
@@ -1327,7 +1361,15 @@ impl NpuForward {
             _ => return Err(fail("pack expected mixer")),
         };
         let map = self.shape_map(shape);
-        let x = gpu.rotate_x_mq_batched_f16(input, self.geom.k(), rows)?;
+        // Pack on the same stream before the next conversion reuses the shared F16 scratch.
+        let x = if self.dtype == DType::Q8_0 {
+            let elems = rows * self.geom.k();
+            let x = gpu.qwen4_f16_x_scratch(elems)?;
+            gpu.convert_f32_to_f16_into(input, &x, elems)?;
+            x
+        } else {
+            gpu.rotate_x_mq_batched_f16(input, self.geom.k(), rows)?
+        };
         if let Some(event) = prep_end {
             gpu.hip.event_record(event, gpu.active_stream.as_ref())?;
         }

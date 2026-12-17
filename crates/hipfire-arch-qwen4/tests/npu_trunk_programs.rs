@@ -3,9 +3,9 @@
 //! documented layout, not from the design), row bounds and rounding, sidecar bytes, and masked panel counts.
 //! Nothing here runs the simulator or touches a device.
 use hipfire_arch_qwen4::npu_trunk::{
-    build_out_programs, build_programs, build_programs_for_families, Family, FamilyMask,
-    NpuPrograms, Shape, FLASH_NEXT_GEOM, OUT_COLS, OUT_K, OUT_PANEL_COLS, PANEL_COLS,
-    QWEN4_35B_GEOM, TRUNK_K,
+    build_out_programs, build_program_for_rows, build_programs, build_programs_for_families,
+    Family, FamilyMask, NpuPrograms, Shape, FLASH_NEXT_GEOM, OUT_COLS, OUT_K, OUT_PANEL_COLS,
+    PANEL_COLS, QWEN4_35B_GEOM, TRUNK_K,
 };
 use hipfire_runtime::coproc::EpilogueContract;
 
@@ -380,4 +380,14 @@ fn rowmajor_programs_follow_the_geometry() {
     assert_eq!(b_gdn, [8192, 4096, 32, 32]);
     assert_eq!(fn_qsa, [12288, 512, 512, 640]);
     assert_eq!(b_qsa, [8192, 512, 512, 640]);
+    let (q35_gdn_pdi, q35_gdn_txn) =
+        build_program_for_rows(&QWEN4_35B_GEOM, Shape::GdnIn, 12_800, WAVE_M).unwrap();
+    let (q35_qsa_pdi, q35_qsa_txn) =
+        build_program_for_rows(&QWEN4_35B_GEOM, Shape::QsaIn, 10_240, WAVE_M).unwrap();
+    let (flash_pdi, flash_txn) =
+        build_program_for_rows(&FLASH_NEXT_GEOM, Shape::GdnIn, 16_640, WAVE_M).unwrap();
+    assert_eq!(q35_gdn_pdi, q35_qsa_pdi, "K2048 input shapes share a PDI");
+    assert_ne!(q35_gdn_pdi, flash_pdi, "K2048 and K2560 use distinct PDIs");
+    assert_ne!(q35_gdn_txn, flash_txn, "K2048 and K2560 use distinct TXNs");
+    assert!(!q35_qsa_txn.is_empty());
 }

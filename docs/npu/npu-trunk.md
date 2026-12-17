@@ -1,8 +1,9 @@
-# Flash-Next NPU trunk: CPU preparation
+# Qwen4 NPU trunk: CPU preparation
 
-The Qwen4 `npu_trunk` module owns CPU-only model preparation for hipfire 0.4.2;
-`peacemaker-npu` owns the numerical reference, panel layout and deployment builder.
-Neither preparation path opens hardware or schedules prefill.
+The Qwen4 `npu_trunk` module owns CPU-only model preparation for Flash-Next and
+Qwen4-35B-A3B. `peacemaker-npu` owns the numerical reference, panel layout and
+deployment builder. Neither preparation path opens hardware or schedules
+prefill.
 
 Qwen4 reads `fusions.npu_trunk` (env `HIPFIRE_QWEN4_NPU_TRUNK`) with
 `hipfire_runtime::coproc::Mode::from_config(SWITCH, Mode::Auto)`: `off`, `auto` (default), `on`, or `emulate`. Mode, containment, admission and pair geometry are shared in `hipfire_runtime::coproc`.
@@ -19,7 +20,7 @@ knob tables. Sections marked **historical** record design-time simulator work
 (including int8/I32 comparisons) that the BF16-direct route superseded; they are
 kept for provenance and are not current recommendations.
 
-* **Route.** Flash-Next (Qwen4) family B, K=2560, stock MQ6 shapes, single
+* **Flash-Next route.** Flash-Next (Qwen4) family B, K=2560, stock MQ6 shapes, single
   device without EP. The GDN (`GdnIn`) and QSA (`QsaIn`) trunk **input
   projections** run on the XDNA2 NPU in a two-bank, layer-major pipeline against
   the GPU. Mixer cores, output projections, HC, MoE and decode stay on the GPU.
@@ -460,6 +461,10 @@ The same trunk engine serves Qwen4-35B-A3B on gfx1151 with K = 2048.
   (k 512, v 512, idx 640), 9856 columns in 8 panels at pitch 10240. The
   epilogue is BF16-direct. The out-projections stay on the GPU.
 - **Route.** Stock route only; there is no trunk overlay for this model.
+- **Source formats.** All GDN and QSA input projections must use the same
+  source dtype. The trunk rejects mixed sources before it packs weights or opens the NPU.
+  `MQ6G256V2` uses rotated F16 activations. `Q8_0` uses unrotated F16 activations.
+  Both paths quantize each weight row to W8.
 - **Consume.** Arena-native: GDN and QSA read the BF16 arena in place, and only
   the QSA index-key tail is copied.
 - **Bank pairs.** 8192 rows plus up to 8192 rows.
@@ -467,11 +472,18 @@ The same trunk engine serves Qwen4-35B-A3B on gfx1151 with K = 2048.
   and `HIPFIRE_QWEN4_NPU_TRUNK` env. The developer variable
   `HIPFIRE_QWEN4_NPU_TRUNK_FAULT_CHAIN` exercises the fault chain: the first
   fault latches the route off and reruns the pair GPU-only.
-- **Calibration.** The built-in record `calibrations/halo-xdna2-35b-a3b-v1.json`
-  is keyed by arch gfx1151, build, model trunk index, bf16 epilogue and stock
-  route. Like the Flash-Next record, it rebinds the PCI address, NPU firmware
-  and kernel. Produce one with
+- **Calibration.** The built-in record
+  `calibrations/halo-xdna2-35b-a3b-v1.json` covers only `MQ6G256V2`; its model
+  trunk-index SHA-256 prefix is `fb8599ef30f0…`. The `Q8_0` source has index
+  SHA-256 prefix `424ffd24d193…`, but no built-in calibration yet. Under `auto`,
+  provide a matching calibration file or the trunk stays GPU-only. Forced `on`
+  and `emulate` can run without a matching record. The trunk index digest
+  distinguishes the two sources even though the group widths match.
+  Produce a record with
   `hipfire calibrate-npu-trunk --geometry qwen4-35b-a3b --from measurements.json --out ...`.
+
+The hardware and quality results below use the `MQ6G256V2` source. They do not
+qualify `Q8_0` performance or quality.
 
 Measured on Strix Halo at pp16384 with 8192-row chunks:
 

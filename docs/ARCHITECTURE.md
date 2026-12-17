@@ -261,29 +261,34 @@ Exact figures, memory arithmetic and the hardware-validation record live in
 
 ### Qwen4 NPU trunk (XDNA2)
 
-The Flash-Next family-B MQ6 trunk can run its projections on the XDNA2 NPU.
-This is **not** dark: `hipfire-arch-qwen4` depends on `peacemaker-npu` (panel
-programs, numerical reference) and, on Linux, on `railgun` with feature `npu`
-(amdxdna runtime), and `Qwen4Bundle` prepares the route at load
-(`prepare_npu_trunk`, `crates/hipfire-arch-qwen4/src/npu_trunk/`).
+The Flash-Next and Qwen4-35B-A3B trunks can run input projections on the XDNA2
+NPU. `hipfire-arch-qwen4` depends on `peacemaker-npu` for panel programs and
+the numerical reference. On Linux, it also uses `railgun` with feature `npu`
+for the amdxdna runtime. `Qwen4Bundle` prepares the route at load through
+`prepare_npu_trunk` in `crates/hipfire-arch-qwen4/src/npu_trunk/`.
 
 The mode is `fusions.npu_trunk` / `HIPFIRE_QWEN4_NPU_TRUNK`
-(`off|auto|on|emulate`) and **defaults to `auto`**. `auto` resolves silently to
+(`off|auto|on|emulate`) and defaults to `auto`. `auto` resolves silently to
 `off` on every architecture except gfx1151, with no NPU, index or calibration
-I/O. On gfx1151 it arms only for a single-device Flash-Next load (hidden size
-2560, stock MQ6G256V2 trunk projections, full 8192-row prefill scratch) when
-the NPU opens and a matching calibration
-(`HIPFIRE_QWEN4_NPU_TRUNK_CAL` / `fusions.npu_trunk_calibration`, else the
-compiled-in measured one) selects a nonempty family set; a load refusal logs one
-reason and stays GPU-only, while request-time errors stay fail-closed. `off` is
-the kill switch; forced `on`/`emulate` refuse other architectures. Details:
+I/O. On gfx1151, it arms only for eligible single-device loads without EP.
+Flash-Next requires K=2560 and stock MQ6G256V2 input projections. Qwen4-35B-A3B
+requires K=2048 and one source dtype, `MQ6G256V2` or `Q8_0`, across all GDN and
+QSA input projections. A mixed Q8_0/MQ6G256V2 source is refused. The MQ6 source
+uses rotated F16 activations; the Q8_0 source uses unrotated F16 activations.
+`auto` requires full 8192-row scratch, an open NPU and a matching calibration
+that selects at least one family. Set `fusions.npu_trunk_calibration` or
+`HIPFIRE_QWEN4_NPU_TRUNK_CAL` to supply a record. The built-in 35B record
+covers only MQ6. Without a matching file, Q8_0 stays GPU-only under `auto`.
+Forced `on` and `emulate` can run without a record. A load refusal under `auto`
+logs one reason and keeps the GPU route. `off` disables the NPU trunk.
+Forced `on` and `emulate` refuse an ineligible load or architecture. Details:
 [`npu/npu-trunk.md`](npu/npu-trunk.md), [`CONFIG.md`](CONFIG.md),
 [`env-vars.md`](env-vars.md). The rest of the NPU stack (`npu-tools`,
 `hipfire-xdna`, the AIE2P simulator, co-op prototypes) is experimental
 ([`npu/README.md`](npu/README.md)).
 
 The shared mode, stage-map type, containment, admission and pair geometry live in
-`hipfire_runtime::coproc`. The Flash-Next trunk consumes all of them; the qwen3.8-27b dense stage
+`hipfire_runtime::coproc`. Both Qwen4 geometries consume all of them; the qwen3.8-27b dense stage
 consumes the mode switch, the `StageMap` type and the pair schedule. Its switch is
 `fusions.qwen35_npu_trunk` / `HIPFIRE_QWEN35_NPU_TRUNK` (`off|auto|on|emulate`, default `off`;
 `auto` pairs where the built-in measured calibration prices a pair below GPU-only). `on` / `emulate` run the plain AR

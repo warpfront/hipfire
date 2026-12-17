@@ -2,15 +2,15 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! CPU weight preparation: MQ6G256V2 trunk matrices → W8 codes + per-row scales → the
+//! CPU weight preparation: stock MQ6G256V2 or Q8_0 trunk matrices → W8 codes + per-row scales → the
 //! G80 `B` stream the NPU reads (INTERFACES.md §0 and §1).
 //!
 //! # Numerics (bit-exact with the lab `npu_a8emu_wprep_w8`)
 //!
 //! Per output row `n` of a `[N][K]` matrix:
 //!
-//! * `w[k] = (q as f32) * f32(s_h) + f32(z_h)`: a separate multiply then add (Rust never
-//!   fuses), `h` the half of the 256-group;
+//! * MQ6G256V2 decodes `w[k] = (q as f32) * f32(s_h) + f32(z_h)` with separate multiply and add;
+//!   Q8_0 decodes `w[k] = (q as f32) * f32(s_h)` with a separate multiply;
 //! * `absmax = max |w|` (NaN-ignoring `max`, like `fmaxf`), `ws = ((absmax as f64) / 127.0) as f32`;
 //! * `w8 = clamp(round_ties_even(w / ws), -127, 127)` with an `f32` division; `ws == 0` gives
 //!   all-zero codes.
@@ -33,20 +33,25 @@ use peacemaker_npu::kernels::{gemm_g80::pack_b_bf16, w8a8_epi::w8_direct_row};
 
 use super::shapes::{
     ColumnMap, Family, FamilyMask, Shape, TrunkGeometry, OUT_COLS, OUT_K, OUT_PANEL_COLS,
-    PANEL_COLS,
+    PANEL_COLS, TRUNK_K,
 };
 use hipfire_runtime::coproc::EpilogueContract;
+
+use rdna_compute::DType;
 
 /// K covered by one MQ6G256V2 group.
 pub const GROUP_K: usize = 256;
 /// Bytes of one MQ6G256V2 group: four f16 header words and 192 payload bytes.
 pub const GROUP_BYTES: usize = 200;
+const Q8_0_BLOCK_K: usize = 32;
+const Q8_0_BLOCK_BYTES: usize = 34;
 
-/// One MQ6G256V2 projection matrix `[m][k]` of a layer.
+/// One stock trunk projection matrix `[m][k]` in the geometry's source dtype.
 #[derive(Clone, Copy, Debug)]
 pub struct MatrixRef<'a> {
     pub family: Family,
-    pub mq6: &'a [u8],
+    pub dtype: DType,
+    pub bytes: &'a [u8],
     pub m: usize,
     pub k: usize,
 }
@@ -104,6 +109,27 @@ const fn row_bytes(k: usize) -> usize {
     k / GROUP_K * GROUP_BYTES
 }
 
+fn source_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
+    match dtype {
+        DType::MQ6G256V2 if k > 0 && k % GROUP_K == 0 => Ok(row_bytes(k)),
+        DType::MQ6G256V2 => Err(format!(
+            "MQ6G256V2 requires positive K divisible by {GROUP_K}, got {k}"
+        )),
+        DType::Q8_0 if k > 0 && k % Q8_0_BLOCK_K == 0 => (k / Q8_0_BLOCK_K)
+            .checked_mul(Q8_0_BLOCK_BYTES)
+            .ok_or_else(|| format!("Q8_0 row bytes overflow for K={k}")),
+        DType::Q8_0 => Err(format!(
+            "Q8_0 requires positive K divisible by {Q8_0_BLOCK_K}, got {k}"
+        )),
+        other => Err(format!("unsupported NPU trunk source dtype {other:?}")),
+    }
+}
+
+pub(crate) fn source_bytes(dtype: DType, m: usize, k: usize) -> Result<usize, String> {
+    m.checked_mul(source_row_bytes(dtype, k)?)
+        .ok_or_else(|| format!("{m}x{k} {dtype:?} source extent overflows"))
+}
+
 /// `w[k] = (q as f32) * f32(s_h) + f32(z_h)` for one row.
 fn decode_row(row: &[u8], out: &mut [f32]) {
     debug_assert_eq!(row.len() / GROUP_BYTES * GROUP_K, out.len());
@@ -131,18 +157,41 @@ fn decode_row(row: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Quantize one row to W8 codes; `w` is a `k`-float scratch. Returns `ws`.
+/// Decode one Q8_0 row: each block is a little-endian f16 scale followed by 32 signed bytes.
+fn decode_q8_0_row(row: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(row.len() / Q8_0_BLOCK_BYTES * Q8_0_BLOCK_K, out.len());
+    for (block, dst) in row
+        .chunks_exact(Q8_0_BLOCK_BYTES)
+        .zip(out.chunks_exact_mut(Q8_0_BLOCK_K))
+    {
+        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for (dst, &code) in dst.iter_mut().zip(&block[2..]) {
+            *dst = (code as i8 as f32) * scale;
+        }
+    }
+}
+
+fn decode_source_row(dtype: DType, row: &[u8], out: &mut [f32]) {
+    match dtype {
+        DType::MQ6G256V2 => decode_row(row, out),
+        DType::Q8_0 => decode_q8_0_row(row, out),
+        _ => unreachable!("source dtype was validated"),
+    }
+}
+
+/// Quantize one MQ6G256V2 row to W8 codes; `w` is a `k`-float scratch. Returns `ws`.
 fn quantize_row(row: &[u8], w: &mut [f32], out: &mut [i8]) -> f32 {
-    quantize_scaled_row(row, w, out, false).0
+    quantize_scaled_row(DType::MQ6G256V2, row, w, out, false).0
 }
 
 fn quantize_scaled_row(
+    dtype: DType,
     row: &[u8],
     w: &mut [f32],
     out: &mut [i8],
     direct: bool,
 ) -> (f32, (u16, i16)) {
-    decode_row(row, w);
+    decode_source_row(dtype, row, w);
     if direct {
         return w8_direct_row(w, out);
     }
@@ -184,33 +233,30 @@ pub fn pack_matrix(mq6: &[u8], m: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
     (w8, ws)
 }
 
-/// Row-major direct-BF16 GPU twin of the resident panel quantizer, for any `k` that is a whole number of MQ6G256V2 groups
-/// (the trunk geometry's K; the caller validates it against the geometry).
-pub(crate) fn pack_matrix_direct(mq6: &[u8], m: usize, k: usize, output: &mut [u8]) {
-    assert!(
-        k > 0 && k % GROUP_K == 0,
-        "k must be a positive multiple of {GROUP_K}, got {k}"
+/// Row-major direct-BF16 W8 codes for one supported trunk source matrix.
+pub(crate) fn pack_matrix_direct(bytes: &[u8], dtype: DType, m: usize, k: usize, codes: &mut [u8]) {
+    let rb = source_row_bytes(dtype, k).expect("validated trunk source dtype and K");
+    assert_eq!(
+        bytes.len(),
+        source_bytes(dtype, m, k).expect("validated trunk extent")
     );
-    assert_eq!(mq6.len(), m * row_bytes(k));
-    assert_eq!(output.len(), m * k);
+    let code_len = m.checked_mul(k).expect("validated trunk code extent");
+    assert_eq!(codes.len(), code_len);
+    assert!(k <= TRUNK_K, "supported trunk K exceeds {TRUNK_K}");
     // i8/u8 have identical size/alignment and every bit pattern is valid.
     let codes =
-        unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<i8>(), output.len()) };
-    let mut row = vec![0.0f32; k];
-    for (raw, dst) in mq6
-        .chunks_exact(row_bytes(k))
-        .zip(codes.chunks_exact_mut(k))
-    {
-        quantize_scaled_row(raw, &mut row, dst, true);
+        unsafe { std::slice::from_raw_parts_mut(codes.as_mut_ptr().cast::<i8>(), codes.len()) };
+    let mut row = [0.0f32; TRUNK_K];
+    for (raw, dst) in bytes.chunks_exact(rb).zip(codes.chunks_exact_mut(k)) {
+        quantize_scaled_row(dtype, raw, &mut row[..k], dst, true);
     }
 }
 
-/// Validate `matrices` against `shape`/`families` of `geom` and return the selected ones in fused order.
+/// Validate `matrices` against `shape`/`families` of `geom` and return selected ones in fused order.
 ///
-/// Every present entry must belong to the shape and appear strictly in fused order (so no
-/// duplicates). Unselected entries may be absent and are not otherwise inspected; each
-/// selected family must appear exactly once with its full row count, the geometry's `K` and the exact
-/// MQ6G256V2 byte length.
+/// Every present entry must belong to the shape, appear strictly in fused order, and use one source
+/// dtype admitted by the geometry. Unselected entries may omit their extents; each selected family
+/// must appear exactly once with its full row count, the geometry's `K` and the exact source byte length.
 fn select<'m, 'a>(
     geom: &TrunkGeometry,
     shape: Shape,
@@ -219,10 +265,28 @@ fn select<'m, 'a>(
 ) -> Result<Vec<&'m MatrixRef<'a>>, String> {
     let order = shape.families();
     let mut prev: Option<usize> = None;
+    let mut source_dtype = None;
     for mat in matrices {
         let Some(pos) = order.iter().position(|&f| f == mat.family) else {
             return Err(format!("{} does not belong to shape {shape}", mat.family));
         };
+
+        if !geom.admits_source(mat.dtype) {
+            return Err(format!(
+                "{}: source dtype {:?} is not admitted by {}",
+                mat.family, mat.dtype, geom.name
+            ));
+        }
+        if let Some(expected) = source_dtype {
+            if expected != mat.dtype {
+                return Err(format!(
+                    "mixed source dtypes in {shape}: {expected:?} and {:?}",
+                    mat.dtype
+                ));
+            }
+        } else {
+            source_dtype = Some(mat.dtype);
+        }
         match prev {
             Some(p) if p == pos => {
                 return Err(format!("duplicate {} in shape {shape}", mat.family))
@@ -253,13 +317,14 @@ fn select<'m, 'a>(
         if mat.k != geom.k() {
             return Err(format!("{family}: expected K {}, got {}", geom.k(), mat.k));
         }
-        let want = mat.m * row_bytes(mat.k);
-        if mat.mq6.len() != want {
+        let want = source_bytes(mat.dtype, mat.m, mat.k)?;
+        if mat.bytes.len() != want {
             return Err(format!(
-                "{family}: expected {want} MQ6G256V2 bytes for {}x{}, got {}",
+                "{family}: expected {want} {:?} bytes for {}x{}, got {}",
+                mat.dtype,
                 mat.m,
                 mat.k,
-                mat.mq6.len()
+                mat.bytes.len()
             ));
         }
         selected.push(mat);
@@ -287,7 +352,7 @@ fn pack_validated(
     let mut b = vec![0i8; k * PANEL_COLS];
     let mut w = vec![0.0f32; k];
     let mut codes = vec![0i8; k];
-    let rb = row_bytes(k);
+    let rb = source_row_bytes(selected[0].dtype, k).expect("validated geometry source dtype");
     let mut out = Vec::with_capacity(panels);
     for p in 0..panels {
         b.fill(0);
@@ -296,8 +361,13 @@ fn pack_validated(
             let c0 = col0 as usize;
             for fused in c0.max(lo)..(c0 + cols as usize).min(hi) {
                 let (r, c) = (fused - c0, fused - lo);
-                let (scale, grid) =
-                    quantize_scaled_row(&mat.mq6[r * rb..(r + 1) * rb], &mut w, &mut codes, true);
+                let (scale, grid) = quantize_scaled_row(
+                    mat.dtype,
+                    &mat.bytes[r * rb..(r + 1) * rb],
+                    &mut w,
+                    &mut codes,
+                    true,
+                );
                 ws[fused] = scale;
                 scales[fused] = grid;
                 for (k, &v) in codes.iter().enumerate() {
@@ -382,11 +452,21 @@ pub fn pack_trunk_with_contract(
     layers: &[LayerTrunkRefs<'_>],
     families: FamilyMask,
 ) -> Result<PackedTrunk, String> {
+    let mut source_dtype = None;
     let maps = Shape::ALL.map(|s| geom.column_map(s, families));
     let mut jobs = Vec::new();
     for (i, layer) in layers.iter().enumerate() {
         let selected = select(geom, layer.shape, &layer.matrices, families)
             .map_err(|e| format!("layer {i}: {e}"))?;
+        if let Some(mat) = layer.matrices.first() {
+            let expected = *source_dtype.get_or_insert(mat.dtype);
+            if expected != mat.dtype {
+                return Err(format!(
+                    "layer {i}: mixed trunk source dtypes {expected:?} and {:?}",
+                    mat.dtype
+                ));
+            }
+        }
         if maps[layer.shape.index()].panel_count() > 0 {
             jobs.push((i, layer.shape, selected));
         }
@@ -472,8 +552,13 @@ fn pack_out_validated(design: &ArrayDesign, shape: Shape, mq6: &[u8]) -> PackedO
             let mut scales = Vec::with_capacity(OUT_PANEL_COLS);
             for c in 0..OUT_PANEL_COLS {
                 let row = p * OUT_PANEL_COLS + c;
-                let (scale, grid) =
-                    quantize_scaled_row(&mq6[row * rb..(row + 1) * rb], &mut w, &mut codes, true);
+                let (scale, grid) = quantize_scaled_row(
+                    DType::MQ6G256V2,
+                    &mq6[row * rb..(row + 1) * rb],
+                    &mut w,
+                    &mut codes,
+                    true,
+                );
                 ws.push(scale);
                 scales.push(grid);
                 for (k, &v) in codes.iter().enumerate() {
@@ -521,7 +606,7 @@ pub fn pack_out_layers(layers: &[(Shape, &[u8])]) -> Result<Vec<PackedOut>, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::super::shapes::{FLASH_NEXT_GEOM, QWEN4_35B_GEOM, TRUNK_K};
+    use super::super::shapes::{FLASH_NEXT_GEOM, QWEN4_35B_GEOM};
     use super::*;
 
     // ---- synthetic MQ6G256V2 data -------------------------------------------------------
@@ -623,10 +708,31 @@ mod tests {
     fn mref(family: Family, mq6: &[u8]) -> MatrixRef<'_> {
         MatrixRef {
             family,
-            mq6,
+            dtype: DType::MQ6G256V2,
+            bytes: mq6,
             m: FLASH_NEXT_GEOM.family_cols(family),
             k: TRUNK_K,
         }
+    }
+
+    fn mref_q8(family: Family, bytes: &[u8], m: usize, k: usize) -> MatrixRef<'_> {
+        MatrixRef {
+            family,
+            dtype: DType::Q8_0,
+            bytes,
+            m,
+            k,
+        }
+    }
+
+    #[test]
+    fn source_bytes_checks_layout_and_overflow() {
+        assert_eq!(source_bytes(DType::MQ6G256V2, 2, 256).unwrap(), 400);
+        assert_eq!(source_bytes(DType::Q8_0, 2, 32).unwrap(), 68);
+        assert!(source_bytes(DType::MQ6G256V2, 1, 32).is_err());
+        assert!(source_bytes(DType::Q8_0, 1, 33).is_err());
+        assert!(source_bytes(DType::F16, 1, 256).is_err());
+        assert!(source_bytes(DType::Q8_0, usize::MAX, 32).is_err());
     }
 
     // ---- scalar numerics ----------------------------------------------------------------
@@ -751,8 +857,13 @@ mod tests {
         let mut rows: Vec<(Vec<i8>, f32, (u16, i16))> = Vec::new();
         for &(f, mq6) in mats {
             for r in 0..FLASH_NEXT_GEOM.family_cols(f) {
-                let (ws, grid) =
-                    quantize_scaled_row(&mq6[r * rb..(r + 1) * rb], &mut w, &mut codes, true);
+                let (ws, grid) = quantize_scaled_row(
+                    DType::MQ6G256V2,
+                    &mq6[r * rb..(r + 1) * rb],
+                    &mut w,
+                    &mut codes,
+                    true,
+                );
                 rows.push((codes.clone(), ws, grid));
             }
         }
@@ -808,7 +919,8 @@ mod tests {
         let (k, v, idx) = (synth(512, 3), synth(512, 4), synth(640, 5));
         let placeholder = MatrixRef {
             family: Family::QsaQ,
-            mq6: &[],
+            dtype: DType::MQ6G256V2,
+            bytes: &[],
             m: 0,
             k: 0,
         };
@@ -881,7 +993,7 @@ mod tests {
         assert!(e.contains("K 2560"), "{e}");
         let e = err(&[
             MatrixRef {
-                mq6: &a[..a.len() - 1],
+                bytes: &a[..a.len() - 1],
                 ..ok_a
             },
             ok_b,
@@ -1098,19 +1210,25 @@ mod tests {
 
     // ---- Qwen4-35B-A3B geometry (K = 2048) -------------------------------------------------
 
-    fn mref_k(family: Family, mq6: &[u8], m: usize, k: usize) -> MatrixRef<'_> {
-        MatrixRef { family, mq6, m, k }
+    fn mref_k(family: Family, bytes: &[u8], m: usize, k: usize) -> MatrixRef<'_> {
+        MatrixRef {
+            family,
+            dtype: DType::MQ6G256V2,
+            bytes,
+            m,
+            k,
+        }
     }
 
     #[test]
-    fn pack_shape_q35_gdn_columns_and_panels() {
+    fn pack_shape_q35_gdn_columns_and_panels_for_mq6_and_q8() {
         let k = QWEN4_35B_GEOM.k();
         assert_eq!(k, 2048);
-        let (a, b) = (synth_k(32, k, 61), synth_k(32, k, 62));
-        assert_eq!(a.len(), 32 * k / 256 * 200);
+        let (a, b) = (synth_q8(32, k, 61), synth_q8(32, k, 62));
+        assert_eq!(a.len(), 32 * k / 32 * Q8_0_BLOCK_BYTES);
         let mats = [
-            mref_k(Family::GdnA, &a, 32, k),
-            mref_k(Family::GdnB, &b, 32, k),
+            mref_q8(Family::GdnA, &a, 32, k),
+            mref_q8(Family::GdnB, &b, 32, k),
         ];
         let mask = Family::GdnA | Family::GdnB;
         let packed = pack_shape(&QWEN4_35B_GEOM, Shape::GdnIn, &mats, mask).unwrap();
@@ -1123,6 +1241,16 @@ mod tests {
         assert_eq!(packed.ws.len(), 1280);
         assert_eq!(packed.scales.len(), 1280);
         assert_eq!(packed.map, QWEN4_35B_GEOM.column_map(Shape::GdnIn, mask));
+
+        let (a_mq6, b_mq6) = (synth_k(32, k, 71), synth_k(32, k, 72));
+        let mq6_mats = [
+            mref_k(Family::GdnA, &a_mq6, 32, k),
+            mref_k(Family::GdnB, &b_mq6, 32, k),
+        ];
+        let packed_mq6 = pack_shape(&QWEN4_35B_GEOM, Shape::GdnIn, &mq6_mats, mask).unwrap();
+        assert_eq!(packed_mq6.map, packed.map);
+        assert_eq!(packed_mq6.panels.len(), 1);
+        assert_eq!(packed_mq6.ws.len(), 1280);
 
         // Full GDN width: column map only (no packing of the huge matrices).
         let full = QWEN4_35B_GEOM.column_map(Shape::GdnIn, FamilyMask::ALL);
@@ -1169,17 +1297,68 @@ mod tests {
     }
 
     #[test]
-    fn pack_matrix_direct_is_k_generic() {
+    fn pack_shape_q35_refuses_mixed_source_types() {
+        let k = QWEN4_35B_GEOM.k();
+        let q8 = synth_q8(32, k, 69);
+        let mq6 = synth_k(32, k, 70);
+        let mats = [
+            mref_q8(Family::GdnA, &q8, 32, k),
+            mref_k(Family::GdnB, &mq6, 32, k),
+        ];
+        let e = pack_shape(
+            &QWEN4_35B_GEOM,
+            Shape::GdnIn,
+            &mats,
+            Family::GdnA | Family::GdnB,
+        )
+        .unwrap_err();
+        assert!(e.contains("mixed source dtypes"), "{e}");
+    }
+
+    #[test]
+    fn pack_trunk_rejects_mixed_source_dtypes_between_layers() {
+        let k = QWEN4_35B_GEOM.k();
+        let q8 = synth_q8(32, k, 73);
+        let mq6 = synth_k(32, k, 74);
+        let layers = [
+            LayerTrunkRefs {
+                shape: Shape::GdnIn,
+                matrices: vec![mref_q8(Family::GdnA, &q8, 32, k)],
+            },
+            LayerTrunkRefs {
+                shape: Shape::GdnIn,
+                matrices: vec![mref_k(Family::GdnA, &mq6, 32, k)],
+            },
+        ];
+        let e = pack_trunk(&QWEN4_35B_GEOM, &layers, Family::GdnA.into()).unwrap_err();
+        assert!(e.contains("mixed trunk source dtypes"), "{e}");
+    }
+
+    #[test]
+    fn pack_matrix_direct_is_k_generic_and_decodes_q8() {
         for k in [2048usize, TRUNK_K] {
             let m = 3;
             let mq6 = synth_k(m, k, 70 + k as u64);
-            assert_eq!(mq6.len(), m * k / 256 * 200);
+            assert_eq!(mq6.len(), m * k / 256 * GROUP_BYTES);
             let mut out = vec![0u8; m * k];
-            pack_matrix_direct(&mq6, m, k, &mut out);
+            pack_matrix_direct(&mq6, DType::MQ6G256V2, m, k, &mut out);
             assert!(out.iter().any(|&c| c != 0), "k {k}");
             let mut again = vec![0u8; m * k];
-            pack_matrix_direct(&mq6, m, k, &mut again);
+            pack_matrix_direct(&mq6, DType::MQ6G256V2, m, k, &mut again);
             assert_eq!(out, again, "k {k}");
+        }
+
+        let (m, k) = (3, 2048);
+        let source = synth_q8(m, k, 77);
+        let mut out = vec![0u8; m * k];
+        pack_matrix_direct(&source, DType::Q8_0, m, k, &mut out);
+        let rb = source_row_bytes(DType::Q8_0, k).unwrap();
+        for (row, got) in source.chunks_exact(rb).zip(out.chunks_exact(k)) {
+            let want: Vec<u8> = q8_direct_oracle(row, k)
+                .into_iter()
+                .map(|code| code as u8)
+                .collect();
+            assert_eq!(got, want);
         }
     }
 
@@ -1205,6 +1384,50 @@ mod tests {
             }
         }
         v
+    }
+
+    fn synth_q8(m: usize, k: usize, seed: usize) -> Vec<u8> {
+        assert!(k > 0 && k % Q8_0_BLOCK_K == 0);
+        let row_bytes = k / Q8_0_BLOCK_K * Q8_0_BLOCK_BYTES;
+        let mut source = vec![0u8; m * row_bytes];
+        let scales = [
+            0x3800u16, 0x3C00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700,
+        ];
+        for row in 0..m {
+            for (block_index, block) in source[row * row_bytes..(row + 1) * row_bytes]
+                .chunks_exact_mut(Q8_0_BLOCK_BYTES)
+                .enumerate()
+            {
+                if row == 1 {
+                    continue;
+                }
+                block[..2].copy_from_slice(&scales[block_index % scales.len()].to_le_bytes());
+                for (j, code) in block[2..].iter_mut().enumerate() {
+                    let value = ((row * 13 + block_index * 17 + j * 7 + seed) % 255) as i32 - 127;
+                    *code = value as i8 as u8;
+                }
+            }
+        }
+        source
+    }
+
+    fn q8_direct_oracle(row: &[u8], k: usize) -> Vec<i8> {
+        let mut values = Vec::with_capacity(k);
+        for block in row.chunks_exact(Q8_0_BLOCK_BYTES) {
+            let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            values.extend(block[2..].iter().map(|&code| (code as i8 as f32) * scale));
+        }
+        let absmax = values.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        if absmax == 0.0 {
+            return vec![0; k];
+        }
+        let raw = ((f64::from(absmax)) / 127.0) as f32;
+        let (mantissa, exponent) = peacemaker_npu::kernels::w8a8_epi::grid15_up(raw);
+        let ws = (f64::from(mantissa) * 2f64.powi(i32::from(exponent))) as f32;
+        values
+            .into_iter()
+            .map(|x| ((x / ws).round_ties_even() as i32).clamp(-127, 127) as i8)
+            .collect()
     }
 
     /// Independent direct-BF16 weight quantiser of one row (bit-stream decode, separate multiply and add, grid15-up scale,
