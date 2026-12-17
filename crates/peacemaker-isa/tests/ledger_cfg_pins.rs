@@ -362,7 +362,7 @@ const CDNA_CERTIFIED: [(&str, &[&str]); 34] = [
         "qwen4_g942_gdn_verify_hipcc_gfx942.co",
         &[
             "qwen4_g942_gdn_verify_capture_f32",
-            "qwen4_g942_gdn_verify_rollback_f32",
+            "qwen4_g942_gdn_verify_rollback_f32_v2",
             "qwen4_g942_gdn_verify_conv_params_k4",
             "qwen4_g942_gdn_verify_gate_batched",
         ],
@@ -371,7 +371,7 @@ const CDNA_CERTIFIED: [(&str, &[&str]); 34] = [
         "qwen4_g942_gdn_verify_pm_gfx942.hxaco",
         &[
             "qwen4_g942_gdn_verify_capture_f32",
-            "qwen4_g942_gdn_verify_rollback_f32",
+            "qwen4_g942_gdn_verify_rollback_f32_v2",
             "qwen4_g942_gdn_verify_conv_params_k4",
             "qwen4_g942_gdn_verify_gate_batched",
         ],

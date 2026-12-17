@@ -35,7 +35,7 @@ use hipfire_dispatch::pipeline::gdn_rollback::{
 use rdna_compute::tensor_ops::{
     copy_regions, copy_regions_bf16, gated_delta_rollback_layers, gated_delta_rollback_layers_ef,
     CopyRegion, GatedDeltaRollbackEf, GatedDeltaRollbackEfLayer, GatedDeltaRollbackLane,
-    GatedDeltaRollbackLayers, GdnStateFormat,
+    GatedDeltaRollbackLayer, GatedDeltaRollbackLayers, GdnStateFormat,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::time::Instant;
@@ -415,6 +415,20 @@ fn candidate(
             (plain, if copies { rounded } else { Vec::new() })
         })
         .collect();
+
+    let typed_layers: Vec<Vec<GatedDeltaRollbackLayer<'_>>> = lanes
+        .iter()
+        .map(|lane| {
+            lane.layers
+                .iter()
+                .map(|layer| GatedDeltaRollbackLayer {
+                    recurrence: &layer.recurrence,
+                    ring: &layer.ring,
+                    residual: layer.residual.as_ref().map(|(live, _)| live),
+                })
+                .collect()
+        })
+        .collect();
     let mut steps: Vec<GdnRollbackLane<'_>> = lanes
         .iter()
         .zip(&regions)
@@ -423,6 +437,7 @@ fn candidate(
             recurrence: GatedDeltaRollbackLane {
                 table: &lane.table,
                 residuals: lane.residuals.as_ref(),
+                layers: &typed_layers[i],
                 rows: lane.rows,
                 keep: keeps[i],
                 from: lane.from,
@@ -438,11 +453,17 @@ fn candidate(
             lanes[0].rows, lanes[j].rows,
             "the swap control needs equal rings"
         );
-        let (t0, r0) = (steps[0].recurrence.table, steps[0].recurrence.residuals);
+        let (t0, r0, l0) = (
+            steps[0].recurrence.table,
+            steps[0].recurrence.residuals,
+            steps[0].recurrence.layers,
+        );
         steps[0].recurrence.table = steps[j].recurrence.table;
         steps[0].recurrence.residuals = steps[j].recurrence.residuals;
+        steps[0].recurrence.layers = steps[j].recurrence.layers;
         steps[j].recurrence.table = t0;
         steps[j].recurrence.residuals = r0;
+        steps[j].recurrence.layers = l0;
     }
     execute_gdn_rollback(
         gpu,
@@ -529,6 +550,125 @@ fn sync_world(gpu: &mut Gpu, a: &[Lane], b: &[Lane]) {
     copy_regions(gpu, &regions).expect("world reset");
 }
 
+fn invalid_copy_is_atomic(
+    gpu: &mut Gpu,
+    format: GdnStateFormat,
+    lane: &Lane,
+    discard: &GpuTensor,
+    rep: &mut Report,
+    label: &str,
+    bad_rounded: bool,
+) {
+    let layer = &lane.layers[0];
+    let valid = CopyRegion {
+        dst: &layer.history.buf,
+        dst_offset: 0,
+        src: &layer.history_saved.buf,
+        src_offset: 0,
+        bytes: 4,
+    };
+    let copies = if bad_rounded {
+        vec![valid]
+    } else {
+        vec![
+            valid,
+            CopyRegion {
+                dst: &layer.history.buf,
+                dst_offset: layer.history.buf.size(),
+                src: &layer.history_saved.buf,
+                src_offset: 0,
+                bytes: 4,
+            },
+        ]
+    };
+    let rounded = if bad_rounded {
+        vec![CopyRegion {
+            dst: &layer.history.buf,
+            dst_offset: 4,
+            src: &layer.history_saved.buf,
+            src_offset: 2,
+            bytes: 4,
+        }]
+    } else {
+        Vec::new()
+    };
+    let typed_layers: Vec<_> = lane
+        .layers
+        .iter()
+        .map(|layer| GatedDeltaRollbackLayer {
+            recurrence: &layer.recurrence,
+            ring: &layer.ring,
+            residual: layer.residual.as_ref().map(|(live, _)| live),
+        })
+        .collect();
+    let lanes = [GdnRollbackLane {
+        recurrence: GatedDeltaRollbackLane {
+            table: &lane.table,
+            residuals: lane.residuals.as_ref(),
+            layers: &typed_layers,
+            rows: lane.rows,
+            keep: 1,
+            from: lane.from,
+            to: to_offset(lane, 1),
+            position: 0,
+        },
+        copies: &copies,
+        rounded: &rounded,
+    }];
+    let before: Vec<Vec<u8>> = lane
+        .layers
+        .iter()
+        .flat_map(|layer| {
+            let mut state = vec![bytes(gpu, &layer.ring), bytes(gpu, &layer.history)];
+            if let Some((residual, _)) = &layer.residual {
+                state.push(bytes(gpu, residual));
+            }
+            state
+        })
+        .collect();
+    let result = execute_gdn_rollback(
+        gpu,
+        &GdnRollbackOp {
+            lanes: &lanes,
+            discard,
+            format,
+            layers: lane.layers.len(),
+            qkv_width: QKV,
+            key_heads: NK,
+            value_heads: NV,
+        },
+    );
+    let expected_error = if bad_rounded {
+        "not aligned F32 words"
+    } else {
+        "copy destination exceeds its buffer"
+    };
+    if !result
+        .err()
+        .is_some_and(|error| error.to_string().contains(expected_error))
+    {
+        rep.fails += 1;
+        println!("FAIL {label}: invalid copy did not refuse with {expected_error}");
+    }
+    let after: Vec<Vec<u8>> = lane
+        .layers
+        .iter()
+        .flat_map(|layer| {
+            let mut state = vec![bytes(gpu, &layer.ring), bytes(gpu, &layer.history)];
+            if let Some((residual, _)) = &layer.residual {
+                state.push(bytes(gpu, residual));
+            }
+            state
+        })
+        .collect();
+    let changed = before
+        .iter()
+        .zip(&after)
+        .map(|(left, right)| left.iter().zip(right).filter(|(a, b)| a != b).count())
+        .sum();
+    rep.check(label, changed);
+}
+
 fn rollback_case(
     gpu: &mut Gpu,
     rng: &mut Rng,
@@ -551,6 +691,24 @@ fn rollback_case(
         Some(guard) => upload_as(gpu, guard, DType::F32),
         None => gpu.zeros(&[MAX_ROWS * VALUE], DType::F32).expect("discard"),
     };
+    invalid_copy_is_atomic(
+        gpu,
+        format,
+        &b[0],
+        &discard,
+        rep,
+        &format!("{label} invalid bounds copy"),
+        false,
+    );
+    invalid_copy_is_atomic(
+        gpu,
+        format,
+        &b[0],
+        &discard,
+        rep,
+        &format!("{label} invalid BF16 copy"),
+        true,
+    );
     let rounds = rows.iter().copied().max().unwrap();
     let (mut keeps, mut positions) = (Vec::new(), Vec::new());
     for t in 0..rounds {

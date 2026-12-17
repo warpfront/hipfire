@@ -2,16 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Kaden Schutt
 # hipfire — see LICENSE and NOTICE in the project root.
-"""Seal the immutable owner-provided gfx942 GDN verify-window anchor, without recompiling it.
+"""Seal the pinned gfx942 GDN verify-window anchor without recompiling it.
 
-The source and complete input bundle are pinned to owner commit 1b0d830afa.
-The owner compiled the module from the exact source bytes under the runtime
-basename qwen4_g942_gdn_verify.gfx942.hip with the recorded flags below. The
-committed anchor is the reproducible input, not a substitute compiler result.
-
-Explicit invocation only; tests consume committed artifacts. Supply either
---seal-bin (prebuilt hip_twin) or --build-wrapper (cargo build-slot prefix).
-No runtime dispatch, kernel source, launcher, or anchor instruction is changed.
+HIPF-1171: ROCm 10.1.0-3 compiled the v2 rollback module with FLAGS below.
+The checked-in bundle is the reproducible input. A new anchor requires new
+source, bundle and device ELF pins. Do not carry an old hardware receipt.
 """
 import argparse
 import hashlib
@@ -25,13 +20,12 @@ from pathlib import Path
 ARCH = "gfx942"
 STEM = "qwen4_g942_gdn_verify"
 SOURCE_REL = "kernels/src/qwen4_g942_gdn_verify.gfx942.hip"
-OWNER_COMMIT = "1b0d830afa"
-SOURCE_SHA = "cc4aff6a4571b5f70ea7c0630b513b0ea99ea6d5ce8352f6601295ea368dc76e"
-ANCHOR_SHA = "98b7f4176fb329bb0ec5b42a4e55434e46a24a0350967a17a85abe60a843b80c"
-ELF_SHA = "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f"
+SOURCE_SHA = "adfacbd3d46558cc96d555e53837d7013c3a06ccf9c2b6828cbb596642893d9b"
+ANCHOR_SHA = "66616402c6e8519ab1360c7c1e3f5e3b039445905788e7a1e05e9ff3ad96a1ee"
+ELF_SHA = "f7a8366bfdaa59aacc4749c50eeb06fbd502377194ffb9aebdd41e45a520ca65"
 SYMBOLS = (
     "qwen4_g942_gdn_verify_capture_f32",
-    "qwen4_g942_gdn_verify_rollback_f32",
+    "qwen4_g942_gdn_verify_rollback_f32_v2",
     "qwen4_g942_gdn_verify_conv_params_k4",
     "qwen4_g942_gdn_verify_gate_batched",
 )
@@ -58,9 +52,9 @@ def main():
     anchor = (args.anchor or root / "kernels" / f"{STEM}_hipcc_{ARCH}.co").resolve()
     output = (args.out_dir or root / "kernels").resolve()
     if digest(source) != SOURCE_SHA:
-        parser.error(f"{SOURCE_REL} differs from approved owner {OWNER_COMMIT}; obtain a new final anchor")
+        parser.error(f"{SOURCE_REL} differs from the pinned source; obtain a new final anchor")
     if digest(anchor) != ANCHOR_SHA:
-        parser.error("anchor differs from the approved full owner bundle")
+        parser.error("anchor differs from the pinned bundle")
     output.mkdir(parents=True, exist_ok=True)
     co = output / f"{STEM}_hipcc_{ARCH}.co"
     hxaco = output / f"{STEM}_pm_{ARCH}.hxaco"
@@ -89,16 +83,16 @@ def main():
         if (report["elf_sha256"] != ELF_SHA or hazards["checked"] is not True
                 or any(hazards[k] != 0 for k in ("findings", "blocking", "bypasses"))
                 or any(hazards["hazard"][k] != 0 for k in ("inserted_nops", "rewritten_instructions", "violations"))):
-            raise RuntimeError("not an exact, fully certified owner image")
+            raise RuntimeError("not an exact, fully certified image")
     if digest(source) != SOURCE_SHA or digest(co) != ANCHOR_SHA:
         raise RuntimeError("pinned inputs changed while sealing")
     doc = {
         "module": f"{STEM}_pm_{ARCH}", "arch": ARCH, "symbols": list(SYMBOLS),
         "source": {"path": SOURCE_REL, "bytes": source.stat().st_size,
-                   "sha256": SOURCE_SHA, "owner_commit": OWNER_COMMIT},
+                   "sha256": SOURCE_SHA},
         "compiler": {
             "flags": FLAGS, "runtime_source_basename": "qwen4_g942_gdn_verify.gfx942.hip",
-            "provenance": "Owner's immutable final anchor (1b0d830afa); this recipe does not recompile it",
+            "provenance": "HIPF-1171 rollback v2 anchor (ROCm 10.1.0-3); this recipe does not recompile it",
             "invocation": "hipcc <flags> -o <anchor.co> <source_dir>/qwen4_g942_gdn_verify.gfx942.hip",
         },
         "anchor": {"file": co.name, "bytes": co.stat().st_size,
