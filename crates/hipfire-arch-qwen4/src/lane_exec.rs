@@ -1798,14 +1798,14 @@ pub enum LabLanePrefillSealFault {
 #[cfg(feature = "lab")]
 impl LabLanePrefillSealFault {
     /// Return the number of seal decisions changed, not the number of tiles seen.
-    fn alter(self, completing: &mut Vec<usize>, tiles: usize) -> usize {
+    fn alter(self, completing: &mut Vec<usize>, prefill_lanes: usize) -> usize {
         let final_seals = completing.len();
         completing.clear();
         match self {
             Self::SkipFinal => final_seals,
             Self::SealEveryTile => {
-                completing.extend(0..tiles);
-                tiles - final_seals
+                completing.extend(0..prefill_lanes);
+                prefill_lanes - final_seals
             }
         }
     }

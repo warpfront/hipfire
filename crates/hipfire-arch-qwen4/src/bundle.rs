@@ -241,6 +241,9 @@ pub struct Qwen4Bundle {
     /// DFlash2 drafter's target layers and capture rows (`None`: no DFlash2
     /// drafter is armed; a forward then captures the MTP wide hidden).
     pub(crate) dflash: Option<crate::dflash_target::Qwen4DflashTarget>,
+    /// The carrier declined the optional gfx1100 AR store so its reservation
+    /// would not displace resident experts. Staging must honor that decision.
+    pub lab_lane_placement_refused: bool,
     /// Lab observation of every speculative forward's logits; unarmed it
     /// records nothing (`crate::lab_window`).
     #[cfg(feature = "lab")]
@@ -1090,6 +1093,7 @@ impl Qwen4Bundle {
             spec_hidden_generation: 0,
             spec_host_top1: Vec::new(),
             dflash: None,
+            lab_lane_placement_refused: false,
             #[cfg(feature = "lab")]
             lab_logits: crate::lab_window::LabLogitsTap::default(),
             #[cfg(feature = "lab")]

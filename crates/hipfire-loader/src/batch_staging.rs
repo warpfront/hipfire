@@ -703,6 +703,9 @@ fn stage_qwen4_lanes(
             "gfx1100 35B lab route allows at most {lab_max} lanes (requested {requested})"
         ));
     }
+    if bundle.lab_lane_placement_refused {
+        return refuse("gfx1100 35B lab store could not be reserved with resident packed experts");
+    }
     let topology = bundle.lane_topology();
     if let Some(why) =
         d2_single_card_lane_refusal(topology, bundle.split_layers().len(), lanes_on_d2_enabled())

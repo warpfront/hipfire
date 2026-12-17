@@ -1620,7 +1620,7 @@ pub struct Qwen4RankShared {
     /// The load's continuous-batching request (the daemon stages lanes after the load when it
     /// asks for them, [`hipfire_runtime::loader_api::BatchLoadRequest::lanes`]): decode-share is
     /// single-stream and refuses (a lane needs a scratch bank of its own), and a single-device
-    /// load reserves the lane store beside its census (`qwen4_single_lane_store_bytes`). The
+    /// load reserves the lane store beside its census (`qwen4_single_lane_store_reservation`). The
     /// default (no lanes) for every
     /// caller that stages no lanes.
     pub batch: hipfire_runtime::loader_api::BatchLoadRequest,
@@ -5096,8 +5096,34 @@ fn qwen4_single_lane_reservation_slots(
         .filter(|&lanes| backend == hipfire_arch_qwen4::Qwen4KvBackend::Vmm && lanes <= cap)
 }
 
-/// Device bytes a single-device Qwen4 load reserves for the continuous-batch lane store the
-/// daemon stages after it (`batch_staging::stage_qwen4_lanes`, topology `single`); `0` without a
+struct Qwen4SingleLaneReservation {
+    bytes: u64,
+    lanes: usize,
+    charge_rows: usize,
+    row_budget: usize,
+    spec_k: Option<usize>,
+}
+
+impl Qwen4SingleLaneReservation {
+    fn record(self) -> u64 {
+        let Self {
+            bytes,
+            lanes,
+            charge_rows,
+            row_budget,
+            spec_k,
+        } = self;
+        eprintln!(
+            "  qwen4 lane store: {} MiB reserved beside the census for {lanes} lanes ({charge_rows} rows charged per lane context, {}, row budget {row_budget})",
+            bytes >> 20,
+            spec_k.map_or_else(|| "AR lanes".to_string(), |k| format!("MTP lanes K={k}")),
+        );
+        bytes
+    }
+}
+
+/// Device bytes a single-device Qwen4 load may reserve for the continuous-batch lane store the
+/// daemon stages after it (`batch_staging::stage_qwen4_lanes`, topology `single`); `None` without a
 /// lane request ([`hipfire_runtime::loader_api::BatchLoadRequest::lanes`]) or off the VMM
 /// backend, which the staging refuses.
 /// The figure is the census the lane page budget earmarks for slots it has not allocated yet
@@ -5106,19 +5132,19 @@ fn qwen4_single_lane_reservation_slots(
 /// staging builds: native-MTP lanes of draft depth `max_k` clamped to the lane ring when the load
 /// attaches the MTP head (`native_mtp`; a developer `serve.batch_spec=false` then stages the
 /// smaller AR store inside the reservation), no copy lane (single-card lanes stay copy-off).
-fn qwen4_single_lane_store_bytes(
+fn qwen4_single_lane_store_reservation(
     gpu_caps: &rdna_compute::arch_caps::ArchCaps,
     shared: &Qwen4RankShared,
     config: &hipfire_arch_qwen4::Qwen4Config,
     state_format: hipfire_arch_qwen4::Qwen4StateFormat,
     chunk_rows: usize,
     native_mtp: bool,
-) -> Result<u64, String> {
+) -> Result<Option<Qwen4SingleLaneReservation>, String> {
     let gfx1100_35b = gpu_caps.is_gfx1100() && config.profile.is_moe_35b();
     let Some(lanes) =
         qwen4_single_lane_reservation_slots(shared.batch, shared.backend, gfx1100_35b)
     else {
-        return Ok(0);
+        return Ok(None);
     };
     // A store the lab route is already known to refuse must not shrink the expert budget.
     // A loaded MTP head is fine when the daemon stages an AR-only store beside it.
@@ -5131,7 +5157,7 @@ fn qwen4_single_lane_store_bytes(
             lanes,
         ) || (native_mtp && shared.batch.spec_k.is_some()))
     {
-        return Ok(0);
+        return Ok(None);
     }
     let row_budget = hipfire_arch_qwen4::ep::ep_lane_row_budget(shared.batch.row_budget, lanes);
     let spec_k = (native_mtp && !gfx1100_35b).then(|| {
@@ -5154,12 +5180,37 @@ fn qwen4_single_lane_store_bytes(
         None,
     )
     .ok_or("qwen4: single-device lane store device bytes overflow")?;
-    eprintln!(
-        "  qwen4 lane store: {} MiB reserved beside the census for {lanes} lanes ({charge_rows} rows charged per lane context, {}, row budget {row_budget})",
-        bytes >> 20,
-        spec_k.map_or_else(|| "AR lanes".to_string(), |k| format!("MTP lanes K={k}")),
-    );
-    Ok(bytes)
+    Ok(Some(Qwen4SingleLaneReservation {
+        bytes,
+        lanes,
+        charge_rows,
+        row_budget,
+        spec_k,
+    }))
+}
+
+/// Only buy the lab store if the ordinary whole-layer resident placement
+/// still fits. Return the charged census on success; the caller keeps the
+/// original census and declines staging on refusal.
+fn qwen4_reserve_resident_lab_lanes(
+    mut census: Qwen4PlacementCensus,
+    free: u64,
+    routed_bytes: u64,
+    table_geometry: (usize, usize, bool),
+    store_bytes: u64,
+) -> Result<Option<Qwen4PlacementCensus>, String> {
+    use hipfire_arch_qwen4::expert_residency::resident_fit;
+    let tables = qwen4_expert_table_bytes(false, table_geometry)?;
+    let (Some(available), Some(charged)) =
+        (free.checked_sub(tables), census.0.checked_add(store_bytes))
+    else {
+        return Ok(None);
+    };
+    if !resident_fit(available, charged, routed_bytes, census.1, census.2.bytes())?.fits {
+        return Ok(None);
+    }
+    census.0 = charged;
+    Ok(Some(census))
 }
 
 // ---------------------------------------------------------------------------
@@ -7851,8 +7902,12 @@ fn load_qwen4_rank_unscoped(
     // set leaves free only what the singleton's census charges, the store's slots then take the
     // singleton's lazily allocated prefill scratch and long context (or the other way round), and
     // whichever comes second runs the device out of memory (cp9 j8160).
-    let lane_store_bytes = if ep.is_none() && band.is_none() {
-        qwen4_single_lane_store_bytes(
+    // The lab store requires fully resident experts. Pick its ordinary
+    // singleton census (including any residency-first chunk) before asking
+    // whether that optional store can coexist with it.
+    let defer_lab_lane_reservation = ctx.gpu.arch_caps.is_gfx1100() && config.profile.is_moe_35b();
+    let lane_store_bytes = if ep.is_none() && band.is_none() && !defer_lab_lane_reservation {
+        qwen4_single_lane_store_reservation(
             &ctx.gpu.arch_caps,
             shared,
             &config,
@@ -7860,6 +7915,7 @@ fn load_qwen4_rank_unscoped(
             placement_chunk,
             placement_native_mtp,
         )?
+        .map_or(0, Qwen4SingleLaneReservation::record)
     } else {
         0
     };
@@ -8229,16 +8285,19 @@ fn load_qwen4_rank_unscoped(
                 &hc8_plan,
                 vision_reserve_bytes,
             )?;
-            census.0 = census.0.saturating_add(overlay_extra_bytes).saturating_add(
-                qwen4_single_lane_store_bytes(
+            census.0 = census.0.saturating_add(overlay_extra_bytes);
+            if !defer_lab_lane_reservation {
+                let lane_store_bytes = qwen4_single_lane_store_reservation(
                     &ctx.gpu.arch_caps,
                     shared,
                     &config,
                     state_format,
                     rows,
                     placement_native_mtp,
-                )?,
-            );
+                )?
+                .map_or(0, Qwen4SingleLaneReservation::record);
+                census.0 = census.0.saturating_add(lane_store_bytes);
+            }
             Ok(census)
         })?
     } else {
@@ -8248,7 +8307,7 @@ fn load_qwen4_rank_unscoped(
     let residency_first_every_layer = residency_first
         .as_ref()
         .is_some_and(|(_, _, layers)| *layers >= config.num_hidden_layers);
-    let (placement_chunk, placement_inputs, capture_plan_admitted) = match residency_first {
+    let (placement_chunk, mut placement_inputs, capture_plan_admitted) = match residency_first {
         Some((rows, census, layers)) => {
             let free_mib = ctx
                 .gpu
@@ -8271,6 +8330,47 @@ fn load_qwen4_rank_unscoped(
         }
         None => (placement_chunk, placement_inputs, capture_plan_admitted),
     };
+    let mut lab_lane_placement_refused = false;
+    let mut lab_lane_placement_free = None;
+    if defer_lab_lane_reservation && ep.is_none() && band.is_none() {
+        if let (Some(census), Some(reservation)) = (
+            placement_inputs.as_mut(),
+            qwen4_single_lane_store_reservation(
+                &ctx.gpu.arch_caps,
+                shared,
+                &config,
+                state_format,
+                placement_chunk,
+                placement_native_mtp,
+            )?,
+        ) {
+            // Use the same capacity observation for the optional store and
+            // the ensuing expert placement. A tiered hot set cannot use the
+            // resident-packed lane route even when its bytes would fit.
+            lab_lane_placement_free = ctx.gpu.device_mem_info().ok().map(|(free, _)| free as u64);
+            let charged = match lab_lane_placement_free {
+                Some(free) if hotset_path.is_none() => qwen4_reserve_resident_lab_lanes(
+                    *census,
+                    free,
+                    residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
+                        .map_err(|error| format!("qwen4: {error}"))?,
+                    (
+                        config.num_hidden_layers,
+                        config.num_experts,
+                        config.expert_keep.is_some(),
+                    ),
+                    reservation.bytes,
+                )?,
+                _ => None,
+            };
+            if let Some(charged) = charged {
+                *census = charged;
+                reservation.record();
+            } else {
+                lab_lane_placement_refused = true;
+            }
+        }
+    }
     // What `auto` sizes its placement from: free VRAM and the placement census
     // ([`qwen4_auto_inputs`]) at `placement_chunk`. Defined AFTER the
     // residency-first swap above on purpose: it must read the census of the chunk
@@ -8280,11 +8380,16 @@ fn load_qwen4_rank_unscoped(
     // storage of `max_seq` whatever the backend, so VMM growth stays inside
     // the reserve and placement matches legacy.
     let auto_inputs_at = |_chunk_rows: usize| -> Result<Qwen4DecideAuto, String> {
-        let (free, _) = ctx
-            .gpu
-            .device_mem_info()
-            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
-        qwen4_auto_inputs(free as u64, placement_inputs)
+        let free = match lab_lane_placement_free {
+            Some(free) => free,
+            None => {
+                ctx.gpu
+                    .device_mem_info()
+                    .map_err(|error| format!("qwen4: device memory query: {error}"))?
+                    .0 as u64
+            }
+        };
+        qwen4_auto_inputs(free, placement_inputs)
     };
     let slowlink_profile = if let Some(rows) = residency_first_rows {
         if residency_first_every_layer {
@@ -10144,6 +10249,7 @@ fn load_qwen4_rank_unscoped(
                 ctx.max_seq
             ),
         })?;
+    bundle.lab_lane_placement_refused = lab_lane_placement_refused;
     let cache_backed = bundle
         .weights
         .expert_tiers()
@@ -21168,6 +21274,88 @@ mod qwen4_residency_first_tests {
         .unwrap();
         assert!(picked.is_none());
         assert_eq!(asked, [8192]);
+    }
+
+    #[test]
+    fn lab_store_reservation_does_not_turn_a_resident_load_into_a_split() {
+        use hipfire_arch_qwen4::state::gdn_carry::GdnStreamKind;
+        use hipfire_arch_qwen4::{GdnStateFormat, Qwen4KvBackend, Qwen4StateFormat};
+        use rdna_compute::tensor_ops::QsaKvFormat;
+
+        let config = config();
+        let rows = 1536;
+        let census = census_at(rows).unwrap();
+        let format = Qwen4StateFormat {
+            qsa: QsaKvFormat::Q8,
+            gdn: GdnStateFormat::Q8,
+            gdn_stream: GdnStreamKind::Wy16,
+            ..Qwen4StateFormat::F32
+        };
+        let store = hipfire_arch_qwen4::ep::ep_lane_store_device_bytes(
+            &config,
+            format,
+            Qwen4KvBackend::Vmm,
+            8192,
+            hipfire_arch_qwen4::ep::ep_lane_commit_rows(rows),
+            2 * MIB as usize,
+            4,
+            4096,
+            None,
+            None,
+        )
+        .expect("four-slot AR store census");
+        assert!(store > 1);
+
+        let geometry = (config.num_hidden_layers, config.num_experts, false);
+        let routed = TRUNK_LAYERS as u64 * LAYER_EXPERTS;
+        let reserve = residency::resident_fit(0, census.0, routed, census.1, census.2.bytes())
+            .unwrap()
+            .reserve;
+        let combined = qwen4_expert_table_bytes(false, geometry).unwrap()
+            + census.0
+            + routed
+            + reserve
+            + store;
+        let place = |free, census| {
+            qwen4_decide_placement(
+                Qwen4PlacementPolicy {
+                    band: false,
+                    hotset: false,
+                    admitted_s1: None,
+                    ep_agreed: None,
+                    use_ranges: false,
+                    explicit: None,
+                    slowlink_bytes: 0,
+                    table_geometry: geometry,
+                },
+                || Ok(routed),
+                || qwen4_auto_inputs(free, Some(census)),
+                || false,
+            )
+            .unwrap()
+            .policy
+        };
+
+        let charged = qwen4_reserve_resident_lab_lanes(census, combined, routed, geometry, store)
+            .unwrap()
+            .expect("exact combined budget admits both");
+        assert_eq!(charged.0 - census.0, store);
+        assert!(place(combined, charged).is_none());
+
+        let tight = combined - 1;
+        assert!(
+            place(tight, charged).is_some(),
+            "old reservation forces a split"
+        );
+        assert!(
+            qwen4_reserve_resident_lab_lanes(census, tight, routed, geometry, store)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            place(tight, census).is_none(),
+            "decline the store, not resident placement"
+        );
     }
 
     #[test]
