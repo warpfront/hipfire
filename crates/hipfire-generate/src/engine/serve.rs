@@ -100,11 +100,23 @@ pub fn drive(
         result
     })
     .and_then(|result| result);
+    // Requests handed to the singleton at assignment, whatever the result:
+    // each owns its singleton transfer.
+    publish_handoffs(inbox, &mut driver.handoffs);
     // An unattested rollback poisons the batch: the daemon drops the scheduler.
     result.map_err(|error| match driver.poisoned {
         true => BatchDriveError::Poisoned(error),
         false => BatchDriveError::Gpu(error),
     })
+}
+
+/// The singleton serves the handed-off requests after the batch, first
+/// handed off first: a later one (whose overflow reset clears the turn
+/// cache) must not run before an earlier one renders its replay.
+fn publish_handoffs(inbox: &mut DaemonInbox, handoffs: &mut Vec<DaemonMsg>) {
+    for handoff in handoffs.drain(..).rev() {
+        inbox.push_front(handoff);
+    }
 }
 
 /// One admitted request's host side.
@@ -455,7 +467,8 @@ struct Driver {
     gpu_arch: String,
     /// A rollback was not attested: the resident state must never serve again.
     poisoned: bool,
-    /// Requests handed to the singleton at assignment, for the inbox front.
+    /// Requests handed to the singleton at assignment, in assignment order;
+    /// published to the inbox front when the batch drains ([`publish_handoffs`]).
     handoffs: Vec<DaemonMsg>,
 }
 
@@ -595,18 +608,24 @@ impl Driver {
         self.cancel_queued(sched, stdout);
         let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer missing")?;
         let batch_size = sched.max_batch;
-        let barrier = drain_qwen_batch_inbox(
-            sched,
-            m,
-            batch_size,
-            is_vmm_batch_request_eligible,
-            tokenizer,
-            m.chat_template.as_ref(),
-            self.route,
-            stdout,
-            inbox,
-            true,
-        )?;
+        // A pending handoff takes no new arrival behind it: the batch drains
+        // and the singleton serves it first; the inbox keeps the arrivals.
+        let barrier = if !self.handoffs.is_empty() {
+            None
+        } else {
+            drain_qwen_batch_inbox(
+                sched,
+                m,
+                batch_size,
+                is_vmm_batch_request_eligible,
+                tokenizer,
+                m.chat_template.as_ref(),
+                self.route,
+                stdout,
+                inbox,
+                true,
+            )?
+        };
         if let Some(barrier) = barrier {
             inbox.push_front(barrier);
         }
@@ -615,10 +634,7 @@ impl Driver {
             self.admit(sched, m, stdout, key, ticket)?;
             admitted = true;
         }
-        // The singleton serves them after this batch, in arrival order.
-        for handoff in self.handoffs.drain(..).rev() {
-            inbox.push_front(handoff);
-        }
+        // The handoffs wait in `self.handoffs` until the batch drains.
         Ok(admitted)
     }
 
@@ -2906,6 +2922,49 @@ mod tests {
         );
     }
 
+    /// HIPF-1404 S1: handoffs of two assignment passes reach the singleton
+    /// first handed off first, ahead of the inbox; while one is pending the
+    /// driver takes no arrival behind it.
+    #[test]
+    fn singleton_handoffs_keep_their_order_across_passes() {
+        let tag = |msg: &DaemonMsg| match msg {
+            DaemonMsg::ParseError(tag) => tag.clone(),
+            _ => "generate".into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let arrival = serde_json::json!({"type": "generate", "id": "later", "attempt_id": 1});
+        tx.send(DaemonMsg::Regular(arrival)).unwrap();
+        let mut inbox = DaemonInbox::new(rx);
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        let mut model =
+            LoadedModel::skeleton(0, tokenizer, 2, 2, String::new(), Some("x".into()), None);
+        let mut sched = ContinuousBatchScheduler::new(2, 128);
+        let mut driver = qwen_driver();
+        let mut out = std::io::stdout();
+        // Pass 1 handed A off; pass 2 (a slot freed) hands B off.
+        driver.handoffs.push(DaemonMsg::ParseError("A".into()));
+        driver.handoffs.push(DaemonMsg::ParseError("B".into()));
+        assert!(!driver
+            .arrivals(&mut sched, &mut model, &mut out, &mut inbox)
+            .unwrap());
+        assert!(
+            sched.inbox.is_empty(),
+            "an arrival was drained behind a handoff"
+        );
+        assert_eq!(
+            driver.handoffs.len(),
+            2,
+            "handoffs publish when the batch drains"
+        );
+        publish_handoffs(&mut inbox, &mut driver.handoffs);
+        let order: Vec<String> = std::iter::from_fn(|| inbox.try_recv().ok())
+            .map(|msg| tag(&msg))
+            .collect();
+        assert_eq!(order, ["A", "B", "generate"]);
+    }
+
     /// HIPF-1377 B1 / HIPF-1385: a Glimmer prompt (as rendered at
     /// assignment, with its replay) that stays on a lane gets its whole
     /// budget, fit or not (legacy admits it); one that may reach the last
@@ -2934,7 +2993,8 @@ mod tests {
                     );
                 }
             }
-            // The threshold itself: lanes keep everything below it.
+            // The threshold itself (not the render it is given: the GPU replay
+            // receipt covers the call site): lanes keep everything below it.
             let last_lane = cap - prompt - margin - 1;
             assert!(!glimmer_near_cap(prompt, last_lane, cap), "prompt {prompt}");
             assert!(
@@ -2944,7 +3004,7 @@ mod tests {
             // The legacy boundary never stays on the lanes.
             assert!(glimmer_near_cap(prompt, cap - prompt, cap));
         }
-        // HIPF-1385 repro: the replayed prompt (163 rows), not the bare one (82).
+        // Threshold at the HIPF-1385 repro lengths (replayed 163 rows, bare 82).
         assert!(!glimmer_near_cap(82, 3949, cap));
         assert!(glimmer_near_cap(163, 3949, cap));
         assert!(glimmer_near_cap(77, usize::MAX, cap));
